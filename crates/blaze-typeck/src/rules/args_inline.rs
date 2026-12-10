@@ -212,9 +212,19 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 *slot = true;
             }
         }
+        use crate::expr_buckets::ExprArchetype;
         let mut args: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
-        for &x in body.exprs {
-            match x {
+        let mut call_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let _ = self.expr_buckets.try_for_each_pair_sorted(
+            ExprArchetype::Call,
+            ExprArchetype::MethodCall,
+            |e| -> Result<(), core::convert::Infallible> {
+                call_ids.push(e);
+                Ok(())
+            },
+        );
+        for &e in call_ids.iter() {
+            match body.exprs[e.ix()] {
                 Expr::Call { args: list, .. } | Expr::MethodCall { args: list, .. } => {
                     for &a in body.expr_list(list)? {
                         let a = self.unparen(a)?;
@@ -224,23 +234,33 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         args.push(a);
                     }
                 }
-                Expr::Closure { params, .. } => {
-                    for &p in body.pat_list(params)? {
-                        if let Some(slot) = is_param.get_mut(p.ix()) {
-                            *slot = true;
-                        }
-                    }
-                }
                 _ => {}
             }
         }
-        // Each ADT's mark, asked once.
+        for &e in self.expr_buckets.of(ExprArchetype::Closure) {
+            if let Expr::Closure { params, .. } = body.exprs[e.ix()] {
+                for &p in body.pat_list(params)? {
+                    if let Some(slot) = is_param.get_mut(p.ix()) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+        // Each ADT's mark, asked once; sweep only `Struct` and `Record` archetypes in ascending `ExprId` order.
         let mut marks: Vec<(ItemKey, bool), Alloc<'a>> = Vec::new_in(alloc);
-        for (i, &x) in body.exprs.iter().enumerate() {
-            if !matches!(x, Expr::Struct { .. }) || is_arg.get(i).copied().unwrap_or(false) {
+        let mut struct_ids: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let _ = self.expr_buckets.try_for_each_pair_sorted(
+            ExprArchetype::Struct,
+            ExprArchetype::Record,
+            |e| -> Result<(), core::convert::Infallible> {
+                struct_ids.push(e);
+                Ok(())
+            },
+        );
+        for &e in struct_ids.iter() {
+            if is_arg.get(e.ix()).copied().unwrap_or(false) {
                 continue;
             }
-            let e = ExprId(i as u32);
             let t = self.expr_ty[e.ix()];
             if let Some(adt) = self.args_adt(t, &mut marks)? {
                 self.file_args(ArgsMisuse::Literal, adt, At::Expr(e));

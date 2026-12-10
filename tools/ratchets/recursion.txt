@@ -18,7 +18,6 @@ blaze-cert	58
 blaze-check	1
 blaze-cli	14
 blaze-cli-spec	1
-blaze-code-db	12
 blaze-codemod	1
 blaze-columns	1
 blaze-core	3
@@ -41,7 +40,6 @@ blaze-lir	4
 blaze-mcp	1
 blaze-parquet	1
 blaze-proc-macro	2
-blaze-project-ruby	2
 blaze-report	1
 blaze-script	7
 blaze-sh	19
@@ -50,7 +48,6 @@ blaze-sql	4
 blaze-state	2
 blaze-std	6
 blaze-verify	17
-blaze-ws-query	3
 gpu	31
 harness/harness	4
 harness/harness-chat-library	2

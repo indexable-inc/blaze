@@ -25,6 +25,8 @@ blaze-cbor.workspace = true
 blaze-leb128.workspace = true
 # A record's short digits in a refusal (`ImageError::NotGiven`).
 blaze-hex.workspace = true
+# Full 32-byte BLAKE3 integrity digest of embedded native library payloads (`bundle_archive`).
+blaze-blake3.workspace = true
 
 [dev-dependencies]
 # A test's root allocator (`blaze_own::testing::heap()`), in place of the global heap.

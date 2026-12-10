@@ -56,6 +56,7 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
         super_lets: &[],
         unsafe_blocks: &[],
         edition: Edition::E2021,
+        blaze_edition: None,
         expr_editions: &[],
         pat_editions: &[],
         record_expr_schemas: &[],
@@ -567,7 +568,7 @@ fn eval_reflect_call(
     type_args: &[PTy],
 ) -> u64 {
     let alloc = heap();
-    let paths = [BodyPath { scope: ScopeId(0), segments: List { start: 0, len: 1 }, lang: None, anchor: None }];
+    let paths = [BodyPath { scope: ScopeId(0), segments: List { start: 0, len: 1 }, lang: None, anchor: None, inferred_enum: false }];
     let segments = [Segment {
         name: Name::of(fn_name),
         generic_args: List { start: 0, len: u32::try_from(type_args.len()).unwrap_or(0) },

@@ -544,11 +544,13 @@ struct SyntheticBugOracle {
 }
 
 impl ShrinkOracle for SyntheticBugOracle {
+    type FailKind = FailKind;
+
     fn test_crate(
         &mut self,
         files: &BTreeMap<String, String>,
         _active_deps: &[String],
-    ) -> OracleVerdict {
+    ) -> OracleVerdict<FailKind> {
         let src = files.get("src/lib.rs").map_or("", String::as_str);
         if !zir_is_syntactically_valid(src, self.alloc) {
             return OracleVerdict {
@@ -667,10 +669,7 @@ fn perses_sim_case(tape: &Tape, plant: PersesPlant) -> Result<(), Broken<PersesB
         drift_cluster,
         alloc,
     };
-    let target = ShrinkTarget {
-        cluster_id: target_cluster.clone(),
-        require_valid_rust: false,
-    };
+    let target = ShrinkTarget::new(target_cluster.clone(), false);
 
     let report = match plant {
         PersesPlant::None => shrink_single_file_with_policy::<_, ShippedShrinkPolicy>(
@@ -736,11 +735,13 @@ struct PerfAnomalyMockOracle {
 }
 
 impl ShrinkOracle for PerfAnomalyMockOracle {
+    type FailKind = FailKind;
+
     fn test_crate(
         &mut self,
         files: &BTreeMap<String, String>,
         _active_deps: &[String],
-    ) -> OracleVerdict {
+    ) -> OracleVerdict<FailKind> {
         let src = files.get("src/lib.rs").map_or("", String::as_str);
         if !zir_is_syntactically_valid(src, self.alloc) {
             return OracleVerdict {
@@ -861,7 +862,7 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
     let target_cid =
         compute_cluster_id(PassLayer::L2CheckTypeckBorrow, &expected_fk, "perf_anomaly:typeck");
     let mut oracle = PerfAnomalyMockOracle { budgets, alloc };
-    let target = ShrinkTarget { cluster_id: target_cid.clone(), require_valid_rust: true };
+    let target = ShrinkTarget::new(target_cid.clone(), true);
     let report = shrink_single_file(&slow_src, &target, &mut oracle, alloc);
     assert!(report.reproduced_originally);
     assert_eq!(report.final_cluster_id.as_deref(), Some(target_cid.as_str()));
@@ -875,7 +876,7 @@ meter        accounted of the process's totals: instr 10 of 10 (100%) · most re
         &ReproHeaderMeta {
             original_crate: "slow-crate@0.1.0".to_owned(),
             cluster_id: target_cid.clone(),
-            fail_layer: PassLayer::L2CheckTypeckBorrow,
+            fail_layer: PassLayer::L2CheckTypeckBorrow.as_str().to_owned(),
             fail_kind_tag: "perf_anomaly".to_owned(),
             blast_radius: 17,
             direct_failures: 2,

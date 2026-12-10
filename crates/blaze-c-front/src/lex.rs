@@ -358,7 +358,7 @@ pub enum Keyword {
 impl Keyword {
     /// Classifies an identifier spelling according to `dialect` and `lang`.
     pub fn from_bytes(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<Keyword> {
-        let is_c23 = matches!(dialect, CDialect::Gnu23);
+        let is_c23 = dialect.is_c23();
         let is_cxx = matches!(lang, Lang::Cxx);
         match bytes {
             b"auto" => Some(Keyword::Auto),
@@ -1117,23 +1117,25 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
     let mut value: u64 = 0;
     let mut saw_digit = radix == 8; // leading `0` itself is a digit for octal `0`
     while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            i += 1;
-            continue;
+        let separator = bytes[i] == b'\'';
+        if separator && !saw_digit {
+            return None;
         }
+        let at = i + usize::from(separator);
+        let b = *bytes.get(at)?;
         let digit = match b {
             b'0'..=b'9' => (b - b'0') as u32,
             b'a'..=b'f' if radix == 16 => (b - b'a' + 10) as u32,
             b'A'..=b'F' if radix == 16 => (b - b'A' + 10) as u32,
+            _ if separator => return None,
             _ => break,
         };
         if digit >= radix {
             return None;
         }
         saw_digit = true;
-        value = value.wrapping_mul(radix as u64).wrapping_add(digit as u64);
-        i += 1;
+        value = value.checked_mul(radix as u64)?.checked_add(digit as u64)?;
+        i = at + 1;
     }
 
     if !saw_digit {
@@ -1166,7 +1168,7 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
                 if !seen_wb
                     && !seen_l
                     && j + 1 < suffix.len()
-                    && matches!(suffix[j + 1], b'b' | b'B') =>
+                    && matches!((suffix[j], suffix[j + 1]), (b'w', b'b') | (b'W', b'B')) =>
             {
                 seen_wb = true;
                 j += 2;
@@ -1175,8 +1177,7 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
         }
     }
 
-    // In C `#if`, values without `U` suffix that exceed `i64::MAX` promote to unsigned `uintmax_t`
-    // for hex/octal/binary literals (and on 64-bit targets for decimal overflow).
+    // In C `#if`, hex/octal/binary values without `U` that exceed `i64::MAX` are unsigned.
     if !unsigned && radix != 10 && value > i64::MAX as u64 {
         unsigned = true;
     }

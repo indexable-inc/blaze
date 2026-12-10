@@ -412,6 +412,18 @@ impl LirKeyCtx<'_> {
     }
 }
 
+pub(super) fn cold_flight_key(
+    key: CodeKey,
+    lir_only: bool,
+    lir_key_ctx: Option<LirKeyCtx<'_>>,
+) -> Option<CodeKey> {
+    if lir_only {
+        Some(CodeKey(blaze_ids::ContentId(lir_key_ctx?.key_for(lir_stub_ptr_key(key)))))
+    } else {
+        Some(key)
+    }
+}
+
 /// Builds the [`LirKeyCtx`] for walk `row` when stepping a keyed `RowKind::Instance` under
 /// `EmitMode::LirOnly` (matching `HomeLtoCache::lir_key` and `Walk::key_row`).
 pub(super) fn lir_key_ctx_for<'i>(
@@ -1292,8 +1304,9 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     most: usize,
     scratch: &mut Scratch<'a>,
     made_buf: &mut AVec<'_, u8>,
+    shared_alloc: SharedAlloc<'static>,
 ) -> Result<
-    (Stepped, bool, Option<[u8; 32]>, Option<Vec<u8, SharedAlloc<'static>>>),
+    (Stepped, bool, Option<[u8; 32]>, Option<Vec<u8, SharedAlloc<'static>>>, bool),
     blaze_ladder::body_ids::WalkError<RunError>,
 > {
     made_buf.clear();
@@ -1320,17 +1333,71 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
     };
     let pend = match begun {
         Ok((stepped, resolved_lir)) => {
-            return Ok((stepped, walk.edge_cache_hits() > hits_before, resolved_lir, None));
+            return Ok((stepped, walk.edge_cache_hits() > hits_before, resolved_lir, None, false));
         }
         Err(pend) => pend,
     };
-    if let Err(why) = verify_maker.make_order(pend.order(), proof, walk.name(row), made_buf) {
+    let order = pend.order();
+    let name = walk.name(row);
+    let mut captured_lir = None;
+    let mut adopted = false;
+    let flight_keys = pend.key().and_then(|key| {
+        cold_flight_key(key, lir_only_instance, lir_key_ctx).map(|flight_key| (key, flight_key))
+    });
+    let made = if let Some((root, (key, flight_key))) = codes.flight_root().zip(flight_keys) {
+        use crate::code_store::{CodeHandoff, single_flight_code_entry};
+        use crate::single_flight::FlightRunError;
+        use blaze_ladder::body_ids::{Make, WalkError};
+        use blaze_ladder::code_records::reads::Verdict;
+        let maker = core::cell::RefCell::new(&mut *verify_maker);
+        let verified = single_flight_code_entry(
+            root,
+            flight_key,
+            lir_only_instance,
+            |entry| {
+                let under = blaze_ladder::code_records::content_key(entry);
+                maker
+                    .borrow_mut()
+                    .verify_keyed(key, under, order.tabled, name, entry)
+                    .map(|verdict| matches!(verdict, Some(Verdict::Holds)))
+                    .map_err(|why| WalkError::Verify { tabled: order.tabled, why })
+            },
+            || {
+                let mut maker = maker.borrow_mut();
+                maker.make_order(order, proof, name, made_buf)?;
+                captured_lir = maker.take_captured_lir();
+                Ok(CodeHandoff::from_record(made_buf.as_slice(), captured_lir.as_deref(), lir_only_instance))
+            },
+        );
+        match verified {
+            Ok(Some(handoff)) => {
+                made_buf.extend_from_slice(&handoff.entry);
+                captured_lir = handoff.lir.map(|lir| {
+                    let mut bytes = Vec::with_capacity_in(lir.len(), shared_alloc);
+                    bytes.extend_from_slice(&lir);
+                    bytes
+                });
+                adopted = true;
+                Ok(())
+            }
+            Ok(None) => Ok(()),
+            Err(FlightRunError::Compile(why)) => Err(why),
+            Err(FlightRunError::Flight(_)) => Err(WalkError::Store(blaze_ladder::code_records::StoreError::Failed {
+                key: flight_key,
+                what: "waiting for or publishing a CodeKey single-flight handoff",
+            })),
+        }
+    } else {
+        let result = verify_maker.make_order(order, proof, name, made_buf);
+        captured_lir = verify_maker.take_captured_lir();
+        result
+    };
+    if let Err(why) = made {
         let _ = verify_maker.take_captured_lir();
         let _ = verify_maker.take_poly_artifact();
         let _ = walk.abandon::<RunError>(pend);
         return Err(why);
     }
-    let captured_lir = verify_maker.take_captured_lir();
     let poly_artifact = verify_maker.take_poly_artifact();
     let (stepped, resolved_lir) = {
         let mut store = LirOnlyCodeStore::new(codes, lir_only_instance, lir_key_ctx);
@@ -1349,7 +1416,7 @@ pub(super) fn step_row_serial_with_edges<'a, D: blaze_core::Driver>(
         )?;
         (one.stepped, store.resolved_lir_key())
     };
-    Ok((stepped, false, resolved_lir, captured_lir))
+    Ok((stepped, false, resolved_lir, captured_lir, adopted))
 }
 
 /// Bounded periodic CAS flusher for `walk_remaining_parallel` (Rules 3, 18).

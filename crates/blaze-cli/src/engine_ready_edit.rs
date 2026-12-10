@@ -51,9 +51,7 @@ pub(crate) fn file_tasks<'h>(outlined: &[crate::engine_tasks::Outlined<'_>], ski
     if heads {
         into.extend(crate::engine_heads::plan_items(outlined, external, alloc));
     }
-    if let Some(rules) = rules {
-        into.extend(crate::engine_lints::plan(outlined, external, rules, alloc));
-    }
+    into.extend(crate::engine_lints::plan(outlined, external, rules, alloc));
 }
 
 /// The driver a `check` runs an edit on (D187). Chosen once per request, before any task is

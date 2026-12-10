@@ -34,9 +34,6 @@
 #![deny(blaze::std_use)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod ask;
 pub mod counts;
 pub mod gate;

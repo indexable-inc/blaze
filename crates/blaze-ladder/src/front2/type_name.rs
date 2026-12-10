@@ -429,8 +429,8 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
         PNode::Char => out.push_str("char"),
         PNode::Str => out.push_str("str"),
         PNode::Never => out.push_str("!"),
-        PNode::Int(i) => out.push_str(int_name(i)),
-        PNode::Uint(u) => out.push_str(uint_name(u)),
+        PNode::Int(i) => push_int_name(out, i),
+        PNode::Uint(u) => push_uint_name(out, u),
         PNode::Float(f) => out.push_str(float_name(f)),
         PNode::Tuple(l) => {
             let Ok(parts) = tys.list(l) else { return false };
@@ -609,6 +609,11 @@ fn expand_ty<'a, 'n: 'a, S: NamesSource<'n>>(
                     IntTy::I128 => {
                         format_into(out, format_args!("{}", i128::from_le_bytes(b)));
                     }
+                    IntTy::Bits(w) => {
+                        let shift = 128 - u32::from(w.get());
+                        let v = ((bits << shift) as i128) >> shift;
+                        format_into(out, format_args!("{v}"));
+                    }
                 }
             }
             Some(PNode::Char) => match u32::try_from(bits).ok().and_then(char::from_u32) {
@@ -684,25 +689,27 @@ pub(crate) fn local_impl_header(text: &str) -> Option<&str> {
     head.get(at..)
 }
 
-const fn int_name(i: IntTy) -> &'static str {
+fn push_int_name(out: &mut String, i: IntTy) using alloc: Alloc<'_> {
     match i {
-        IntTy::Isize => "isize",
-        IntTy::I8 => "i8",
-        IntTy::I16 => "i16",
-        IntTy::I32 => "i32",
-        IntTy::I64 => "i64",
-        IntTy::I128 => "i128",
+        IntTy::Isize => out.push_str("isize"),
+        IntTy::I8 => out.push_str("i8"),
+        IntTy::I16 => out.push_str("i16"),
+        IntTy::I32 => out.push_str("i32"),
+        IntTy::I64 => out.push_str("i64"),
+        IntTy::I128 => out.push_str("i128"),
+        IntTy::Bits(w) => format_into(out, format_args!("i{}", w.get())),
     }
 }
 
-const fn uint_name(u: UintTy) -> &'static str {
+fn push_uint_name(out: &mut String, u: UintTy) using alloc: Alloc<'_> {
     match u {
-        UintTy::Usize => "usize",
-        UintTy::U8 => "u8",
-        UintTy::U16 => "u16",
-        UintTy::U32 => "u32",
-        UintTy::U64 => "u64",
-        UintTy::U128 => "u128",
+        UintTy::Usize => out.push_str("usize"),
+        UintTy::U8 => out.push_str("u8"),
+        UintTy::U16 => out.push_str("u16"),
+        UintTy::U32 => out.push_str("u32"),
+        UintTy::U64 => out.push_str("u64"),
+        UintTy::U128 => out.push_str("u128"),
+        UintTy::Bits(w) => format_into(out, format_args!("u{}", w.get())),
     }
 }
 

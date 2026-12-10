@@ -29,6 +29,12 @@ const VIEW_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "json", help: "Machine-readable JSON output", .. },
 ];
 
+const POWER_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "auto", help: "Automatic power and QoS policy", .. },
+    PossibleValue { name: "eco", help: "Energy-saving power and QoS policy", .. },
+    PossibleValue { name: "max", help: "Maximum-performance power and QoS policy", .. },
+];
+
 const CI_FORMAT_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "auto", help: "Detect CI environment automatically", .. },
     PossibleValue { name: "plain", help: "Plain text CI report", .. },
@@ -60,7 +66,15 @@ const SHELL_VALUES: &[PossibleValue<'static>] = &[
 ];
 
 const STORE_ACTION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "usage", help: "Visualize Blaze home and store disk usage (default)", .. },
     PossibleValue { name: "publish", help: "Publish signed toolchain records to a folder origin", .. },
+];
+
+const STORE_BY_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "hybrid", help: "Top-level $BLAZE_HOME buckets + store/ by record kind (default)", .. },
+    PossibleValue { name: "kind", help: "Aggregate store records and home buckets by semantic kind", .. },
+    PossibleValue { name: "path", help: "Filesystem directory hierarchy under $BLAZE_HOME", .. },
+    PossibleValue { name: "crate", help: "Group store, source, and PGO usage by crate or shelf bucket", .. },
 ];
 
 const TOP_FORMAT_VALUES: &[PossibleValue<'static>] = &[
@@ -92,6 +106,47 @@ const TARGET_TRIPLE_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue { name: "aarch64-pc-windows-msvc", help: "ARM64 Windows MSVC (COFF-PE32+)", .. },
     PossibleValue { name: "x86_64-pc-windows-msvc", help: "x86-64 Windows MSVC (COFF-PE32+)", .. },
     PossibleValue { name: "native", help: "Host target triple alias", hidden: true },
+];
+
+const EMIT_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "jit", help: "Lazy JIT CodeRecords in store + persisted PGO (default)", .. },
+    PossibleValue { name: "precompiled", help: "Eager parallel CodeRecords in store, zero AOT linking", .. },
+    PossibleValue { name: "bundle", help: "Self-contained portable CodeRecord bundle + PGO hot tier", .. },
+    PossibleValue {
+        name: "standalone",
+        help: "Standalone native Mach-O/ELF executable (full link on --release, incremental on dev)",
+        ..
+    },
+    PossibleValue {
+        name: "standalone:full",
+        help: "Standalone native executable with forced full link",
+        hidden: true,
+        ..
+    },
+    PossibleValue {
+        name: "standalone:incremental",
+        help: "Standalone native executable with incremental delta patch link",
+        hidden: true,
+        ..
+    },
+];
+
+const LTO_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue {
+        name: "thin",
+        help: "Item-incremental ThinLTO reusing cached optimized CodeRecords for unchanged functions (default)",
+        ..
+    },
+    PossibleValue {
+        name: "full",
+        help: "Whole-program LTO + ICF across all reachable functions (for explicit releases/benchmarks)",
+        ..
+    },
+];
+
+const REPL_EDITION_VALUES: &[PossibleValue<'static>] = &[
+    PossibleValue { name: "blaze-2026.11", help: "Blaze 2026.11 edition (implicit bstd prelude)", .. },
+    PossibleValue { name: "2024", help: "Standard Rust 2024 edition", .. },
 ];
 
 const TARGET_TRIPLES: OptSpec<'static> = OptSpec {
@@ -154,6 +209,7 @@ const DIR_POSITIONAL: &[PositionalSpec<'static>] = &[PositionalSpec {
 
 const CHECK_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "verify",
         help: "Run in-process CIC formal verification on #[blaze::theorem] and requires/ensures contracts after check",
@@ -227,6 +283,13 @@ const CHECK_OPTS: &[OptSpec<'static>] = &[
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "status-every",
         value_name: "SECS",
         help: "Emit periodic progress lines",
@@ -283,6 +346,7 @@ const CHECK_CMD: CommandSpec<'static> = CommandSpec {
 
 const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "bundle",
         help: "Embed all reachable JIT code in a self-contained executable",
@@ -304,6 +368,11 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
         ..
     },
     FlagSpec {
+        long: "incremental-link",
+        help: "Enable padded-slot + GOT incremental AOT linking even with `--release` (on by default for non-release AOT builds; `--release` alone emits compact zero-overhead direct-call binaries)",
+        ..
+    },
+    FlagSpec {
         long: "opt-all",
         help: "Optimize all functions with the optimizing backend in `--aot-experimental` (default optimizes hot/PGO paths only)",
         ..
@@ -311,7 +380,7 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "release",
         short: Some('r'),
-        help: "Deprecated: default `blaze build` / `--jit` uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
+        help: "With `--aot-experimental`, emit a compact zero-overhead direct-call release binary (no padding/GOT indirection unless `--incremental-link` is also passed)",
         ..
     },
     FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the built program", .. },
@@ -332,7 +401,35 @@ const BUILD_FLAGS: &[FlagSpec<'static>] = &[
     },
 ];
 
+const STACK_PROTECTOR: OptSpec<'static> = OptSpec {
+    long: "stack-protector",
+    value_name: "MODE",
+    default: Some("none"),
+    help: "Stack protection mode (only none is currently available for this command)",
+    possible_values: &[
+        PossibleValue { name: "none", .. },
+        PossibleValue { name: "strong", .. },
+        PossibleValue { name: "all", .. },
+    ],
+    ..
+};
+
 const BUILD_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
+    OptSpec {
+        long: "emit",
+        value_name: "MODE",
+        help: "Canonical build output mode (`jit`, `precompiled`, `bundle`, `standalone`); prefer `blaze repl` / `blaze eval` for multi-crate pipelines",
+        possible_values: EMIT_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "lto",
+        value_name: "MODE",
+        help: "Standalone AOT LTO mode (`thin` default item-incremental, `full` whole-program LTO + ICF)",
+        possible_values: LTO_VALUES,
+        ..
+    },
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -410,6 +507,13 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
     OptSpec { long: "status-every", value_name: "SECS", help: "Emit periodic non-TTY build progress lines", .. },
     OptSpec {
         long: "color",
@@ -462,17 +566,137 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
 
 const BUILD_CMD: CommandSpec<'static> = CommandSpec {
     name: "build",
-    about: "Build an executable (default/`--jit`: slot-based JIT + persisted PGO; `--aot-experimental`: experimental standalone AOT export)",
-    usage_args: "[dir] [options]",
+    about: "Build an executable (`--emit=jit|precompiled|bundle|standalone` or strict BuildSpec JSON `{...}`; use `blaze repl` / `blaze eval` for multi-crate pipelines)",
+    usage_args: "[dir|'{...}'] [--emit=<jit|precompiled|bundle|standalone>] [options]",
     flags: BUILD_FLAGS,
     opts: BUILD_OPTS,
     positionals: TARGET_DIR_POSITIONAL,
+    examples: &[
+        "blaze build --emit=precompiled -p app",
+        "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
+        "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+    ],
     accepts_passthrough: false,
+    ..
+};
+
+const PATCH_FLAGS: &[FlagSpec<'static>] = &[
+    NO_REFLECT_PATCHES,
+    FlagSpec {
+        long: "quiet",
+        short: Some('q'),
+        help: "Do not print patch summary lines",
+        ..
+    },
+    FlagSpec {
+        long: "emit-only",
+        help: "Write the `BZOV01` overlay file without executing `<TARGET_BIN>`",
+        ..
+    },
+    FlagSpec {
+        long: "no-activate-got",
+        help: "Do not activate GOT trampoline stubs in `<TARGET_BIN>` for functions still in-slot",
+        ..
+    },
+    FlagSpec {
+        long: "opt-all",
+        help: "Optimize dirty functions with the optimizing backend before emitting the overlay",
+        ..
+    },
+    FlagSpec { long: "allow-unsafe", help: "Allow `unsafe` code in the workspace", .. },
+    FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
+    FlagSpec { long: "offline", help: "Run without accessing the network", .. },
+];
+
+const PATCH_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "manifest-path",
+        value_name: "PATH",
+        help: "Path to Cargo.toml relative to repository root",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "package",
+        short: Some('p'),
+        value_name: "SPEC",
+        multiple: true,
+        help: "Package to compile dirty functions from",
+        completers: WORKSPACE_PACKAGE_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "bin",
+        value_name: "NAME",
+        help: "Binary target matching `<TARGET_BIN>`",
+        ..
+    },
+    OptSpec {
+        long: "slots",
+        value_name: "PATH",
+        help: "Explicit baseline `.blaze-slots` sidecar path (defaults to `<TARGET_BIN>.blaze-slots`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "overlay-out",
+        value_name: "PATH",
+        help: "Output `.bzov` overlay path (defaults to `<TARGET_BIN>.bzov`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+    OptSpec {
+        long: "color",
+        value_name: "WHEN",
+        help: "Colorize diagnostics",
+        possible_values: COLOR_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "view",
+        value_name: "MODE",
+        help: "Diagnostic output format",
+        possible_values: VIEW_VALUES,
+        ..
+    },
+    OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "origin",
+        value_name: "ORIGIN",
+        help: "Shared remote or folder record origin",
+        value_hint: ValueHint::Url,
+        ..
+    },
+    OptSpec {
+        long: "origin-key",
+        value_name: "HEX",
+        help: "Trusted Ed25519 public key for origin",
+        ..
+    },
+];
+
+const PATCH_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "TARGET_BIN",
+    help: "Baseline incremental AOT executable to patch and launch with `BLAZE_OVERLAY`",
+    value_hint: ValueHint::FilePath,
+    required: true,
+    ..
+}];
+
+const PATCH_CMD: CommandSpec<'static> = CommandSpec {
+    name: "patch",
+    about: "Compile dirty workspace functions into a `BZOV01` GOT-overlay against an existing AOT binary and launch it",
+    usage_args: "<target-bin> [options] [-- <args>...]",
+    flags: PATCH_FLAGS,
+    opts: PATCH_OPTS,
+    positionals: PATCH_POSITIONALS,
+    accepts_passthrough: true,
     ..
 };
 
 const RUN_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec {
         long: "quiet",
         short: Some('q'),
@@ -525,6 +749,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const RUN_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -624,6 +849,13 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "color",
         value_name: "WHEN",
         help: "Colorize diagnostics",
@@ -692,12 +924,19 @@ const RUN_CMD: CommandSpec<'static> = CommandSpec {
 
 const NO_REFLECT_PATCHES: FlagSpec<'static> = FlagSpec {
     long: "no-reflect-patches",
-    help: "Disable built-in #[blaze::reflect] comptime patches and compile real proc-macro crates",
+    help: "Disable built-in ecosystem patches for proc macros and build scripts",
+    ..
+};
+
+const NO_PATCHES: FlagSpec<'static> = FlagSpec {
+    long: "no-patches",
+    help: "Alias for --no-reflect-patches",
     ..
 };
 
 const TEST_FLAGS: &[FlagSpec<'static>] = &[
     NO_REFLECT_PATCHES,
+    NO_PATCHES,
     FlagSpec { long: "affected", help: "Run only tests transitively affected by changed items (default smart mode)", .. },
     FlagSpec { long: "all", help: "Force rerun of all selected tests regardless of affected cone or cached passes", .. },
     FlagSpec { long: "lib", help: "Test only this package's library unit tests", .. },
@@ -723,6 +962,7 @@ const TEST_FLAGS: &[FlagSpec<'static>] = &[
 ];
 
 const TEST_OPTS: &[OptSpec<'static>] = &[
+    STACK_PROTECTOR,
     OptSpec {
         long: "manifest-path",
         value_name: "PATH",
@@ -777,6 +1017,13 @@ const TEST_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
     OptSpec {
         long: "color",
         value_name: "WHEN",
@@ -881,6 +1128,13 @@ const CI_OPTS: &[OptSpec<'static>] = &[
         ..
     },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
+    OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
 ];
 
 const CI_CMD: CommandSpec<'static> = CommandSpec {
@@ -939,6 +1193,31 @@ const INSPECT_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
+const SIZE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "size",
+    about: "Report binary section and symbol sizes",
+    usage_args: "<bin> [--save-baseline <path>] [--diff <baseline>] [--json]",
+    flags: &[FlagSpec { long: "json", help: "Emit JSON", .. }],
+    opts: &[
+        OptSpec { long: "save-baseline", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Save the current report as JSON", .. },
+        OptSpec { long: "diff", value_name: "BASELINE", value_hint: ValueHint::FilePath, help: "Compare against a saved report", .. },
+    ],
+    positionals: &[PositionalSpec { name: "BIN", required: true, value_hint: ValueHint::FilePath, help: "Binary to analyze", .. }],
+    ..
+};
+
+const DOCTOR_CMD: CommandSpec<'static> = CommandSpec {
+    name: "doctor",
+    about: "Check store, installation, and filesystem health",
+    usage_args: "[--verify-store] [--json]",
+    flags: &[
+        FlagSpec { long: "verify-store", help: "Verify store segment and record contents", .. },
+        FlagSpec { long: "json", help: "Emit JSON", .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
 const PROVE_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "validate-lir",
@@ -963,6 +1242,11 @@ const PROVE_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec {
         long: "verify-all",
         help: "Verify Blaze's full stack: language safety, blaze-flow soundness, ARM64/store/scheduler, QF_ABV arrays, self-certifying LIR optimizer, worlds, and CEGIS",
+        ..
+    },
+    FlagSpec {
+        long: "tcb-audit",
+        help: "Emit a deterministic TCB audit table (blaze-tab/JSON) of every #[blaze::trust], unproven unsafe, extern FFI boundary, and proof coverage summary",
         ..
     },
     FlagSpec {
@@ -1184,6 +1468,13 @@ const WARM_TOOLCHAIN_OPTS: &[OptSpec<'static>] = &[
     OptSpec { long: "target", value_name: "TRIPLE", help: "Target triple to pre-warm (defaults to host)", .. },
     OptSpec { long: "workers", value_name: "N", help: "Maximum concurrent workers", .. },
     OptSpec {
+        long: "power",
+        value_name: "MODE",
+        help: "Power and QoS policy (auto, eco, max)",
+        possible_values: POWER_VALUES,
+        ..
+    },
+    OptSpec {
         long: "origin",
         value_name: "ORIGIN",
         help: "Shared remote or folder record origin",
@@ -1208,24 +1499,157 @@ const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const STORE_OPTS: &[OptSpec<'static>] = &[OptSpec {
-    long: "signer",
-    value_name: "KEY_FILE",
-    help: "File holding the signer's Ed25519 seed (64 hex digits)",
-    value_hint: ValueHint::FilePath,
+const SYSROOT_PACK_CMD: CommandSpec<'static> = CommandSpec {
+    name: "pack",
+    about: "Pack pinned std/bstd sysroot store records into a deterministic BZSB01 bundle",
+    usage_args: "--out <PATH> [--target <TRIPLE>] [--cfg <NAME>]",
+    opts: &[
+        OptSpec {
+            long: "out",
+            short: Some('o'),
+            value_name: "PATH",
+            help: "Destination `.bzsb01` bundle file path",
+            value_hint: ValueHint::FilePath,
+            ..
+        },
+        OptSpec {
+            long: "target",
+            value_name: "TRIPLE",
+            help: "Target triple recorded in bundle metadata (defaults to host)",
+            possible_values: TARGET_TRIPLE_VALUES,
+            ..
+        },
+        OptSpec {
+            long: "cfg",
+            value_name: "NAME",
+            default: Some("release"),
+            help: "Configuration label recorded in bundle metadata (default: release)",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
     ..
-}];
+};
+
+const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
+    name: "fetch",
+    about: "Stream, verify, and atomically install a BZSB01 sysroot bundle into ~/.blaze/store",
+    usage_args: "[--url <URL> | --file <PATH>] [--target <TRIPLE>] [--cfg <NAME>] [--digest <BLAKE3_HEX>] [--sha256 <SHA256_HEX>] [--quiet]",
+    flags: &[FlagSpec {
+        long: "quiet",
+        short: Some('q'),
+        help: "Suppress progress lines on stderr",
+        ..
+    }],
+    opts: &[
+        OptSpec {
+            long: "url",
+            value_name: "URL",
+            help: "HTTPS URL of a `.bzsb01` sysroot bundle (defaults to public R2 release URL)",
+            value_hint: ValueHint::Url,
+            ..
+        },
+        OptSpec {
+            long: "file",
+            value_name: "PATH",
+            help: "Local `.bzsb01` sysroot bundle file to stream-verify and install",
+            value_hint: ValueHint::FilePath,
+            ..
+        },
+        OptSpec {
+            long: "target",
+            value_name: "TRIPLE",
+            help: "Target triple to fetch and verify against bundle metadata (defaults to host)",
+            possible_values: TARGET_TRIPLE_VALUES,
+            ..
+        },
+        OptSpec {
+            long: "cfg",
+            value_name: "NAME",
+            default: Some("release"),
+            help: "Expected configuration label in bundle metadata (default: release)",
+            ..
+        },
+        OptSpec {
+            long: "digest",
+            value_name: "HEX",
+            help: "Expected 64-hex BZSB01 bundle BLAKE3 digest (verified before allocating)",
+            ..
+        },
+        OptSpec {
+            long: "sha256",
+            value_name: "HEX",
+            help: "Expected 64-hex SHA-256 digest of the `.bzsb01` wire stream (verified before committing)",
+            ..
+        },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const SYSROOT_CMD: CommandSpec<'static> = CommandSpec {
+    name: "sysroot",
+    about: "Pack or stream-fetch pre-indexed BZSB01 std/bstd sysroot bundles",
+    usage_args: "<pack|fetch> [options]",
+    subcommands: &[
+        SubcommandSpec { name: "pack", about: SYSROOT_PACK_CMD.about, spec: &SYSROOT_PACK_CMD, .. },
+        SubcommandSpec { name: "fetch", about: SYSROOT_FETCH_CMD.about, spec: &SYSROOT_FETCH_CMD, .. },
+    ],
+    examples: &[
+        "blaze sysroot fetch",
+        "blaze sysroot fetch --url https://blaze-releases.ix.dev/sysroot/<pin>/sysroot-aarch64-apple-darwin.bzsb01",
+        "blaze sysroot fetch --file ./sysroot-aarch64-apple-darwin.bzsb01",
+        "blaze sysroot pack --out ./sysroot-aarch64-apple-darwin.bzsb01",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const STORE_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "json", help: "Emit deterministic JSON storage usage report", .. },
+    FlagSpec { long: "tab", help: "Emit compact blaze-tab rows (non-TTY default)", .. },
+];
+
+const STORE_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        short: Some('d'),
+        long: "depth",
+        value_name: "N",
+        help: "Maximum tree depth to expand (default: 2)",
+        ..
+    },
+    OptSpec {
+        long: "top",
+        value_name: "N",
+        help: "Maximum visible rows before folding small entries into (other) (default: 24)",
+        ..
+    },
+    OptSpec {
+        long: "by",
+        value_name: "MODE",
+        help: "Grouping mode: hybrid (default), kind, path, crate",
+        possible_values: STORE_BY_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "signer",
+        value_name: "KEY_FILE",
+        help: "File holding the signer's Ed25519 seed (64 hex digits, for `blaze store publish`)",
+        value_hint: ValueHint::FilePath,
+        ..
+    },
+];
 
 const STORE_POSITIONALS: &[PositionalSpec<'static>] = &[
     PositionalSpec {
         name: "ACTION",
-        help: "Store operation",
+        help: "Store operation (`usage` default, or `publish`)",
         possible_values: STORE_ACTION_VALUES,
         ..
     },
     PositionalSpec {
         name: "FOLDER",
-        help: "Destination folder origin",
+        help: "Destination folder origin (for `publish`)",
         value_hint: ValueHint::DirPath,
         ..
     },
@@ -1233,51 +1657,75 @@ const STORE_POSITIONALS: &[PositionalSpec<'static>] = &[
 
 const STORE_CMD: CommandSpec<'static> = CommandSpec {
     name: "store",
-    about: "Publish signed toolchain records to a folder origin",
-    usage_args: "publish <folder> --signer <key file>",
+    about: "Visualize Blaze home/store disk usage or publish signed toolchain records",
+    usage_args: "[-d <N>] [--top <N>] [--by hybrid|kind|path|crate] [--json] | publish <folder> --signer <key file>",
+    flags: STORE_FLAGS,
     opts: STORE_OPTS,
     positionals: STORE_POSITIONALS,
+    examples: &[
+        "blaze store",
+        "blaze store -d 2 --by kind",
+        "blaze store --by path --top 20",
+        "blaze store --json",
+    ],
     accepts_passthrough: false,
     ..
 };
 
-const QUERY_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "json", help: "Emit deterministic JSON output", .. },
-    FlagSpec { long: "names", help: "Emit one matched package or symbol name per line", .. },
-];
+const QUERY_FLAGS: &[FlagSpec<'static>] = &[FlagSpec {
+    long: "json",
+    help: "Emit structured JSON instead of compact blaze-tab",
+    ..
+}];
 
 const QUERY_OPTS: &[OptSpec<'static>] = &[
-    OptSpec { long: "limit", value_name: "N", help: "Maximum results to emit", .. },
     OptSpec {
-        long: "package",
-        short: Some('p'),
+        long: "file",
+        short: Some('f'),
+        value_name: "PATH",
+        value_hint: ValueHint::FilePath,
+        help: "Read a Blaze REPL query script from a file (or - for stdin)",
+        ..
+    },
+    OptSpec {
+        long: "fuel",
+        value_name: "N",
+        help: "Deterministic execution fuel budget (1..=100000; default 25000)",
+        ..
+    },
+    OptSpec {
+        long: "branch",
         value_name: "NAME",
-        multiple: true,
-        completers: WORKSPACE_PACKAGE_COMPLETERS,
-        help: "Restrict query to matching workspace package(s)",
+        help: "Default branch name to evaluate against",
+        ..
+    },
+    OptSpec {
+        long: "snap-id",
+        value_name: "HEX",
+        help: "Default 64-char hex BLAKE3 snapshot digest to evaluate against",
         ..
     },
 ];
 
 const QUERY_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
     name: "EXPR",
-    required: true,
-    help: "Composable query (`sigs(T)`, `fields(T)`, `item(P)`, `callers(F)`, `pkg(G)`, `deps(..)`, `rdeps(..)`, `tests(nondet)`)",
+    help: "Blaze REPL expression to evaluate on ix Code DB (reads stdin when omitted and --file is not set)",
     ..
 }];
 
 const QUERY_CMD: CommandSpec<'static> = CommandSpec {
     name: "query",
-    about: "LLM-first composable workspace query (sigs, fields, items, callers, deps, tests)",
-    usage_args: "<expr> [--json | --names] [--limit <N>] [-p <pkg>]",
+    about: "Evaluate a Blaze REPL query on your organization's ix Code DB via /exec after opting in with blaze login",
+    usage_args: "[<expr>] [--file <PATH>] [--json] [--fuel <N>] [--branch <NAME>] [--snap-id <HEX>]",
     flags: QUERY_FLAGS,
     opts: QUERY_OPTS,
     positionals: QUERY_POSITIONALS,
     examples: &[
-        "blaze query 'sigs(Dir) & pkg(blaze-std)'",
-        "blaze query 'fields(Machine)' --json",
-        "blaze query 'deps(blaze-cli)' --names",
-        "blaze query 'tests(nondet) & pkg(blaze-cli)'",
+        "blaze query 'failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(10)'",
+        "blaze query 'callers(\"calc_fee\").project(\"canonical_path\", \"kind\")'",
+        "blaze query 'sigs().where(|s| s.kind == \"struct\").take(10)' --json",
+        "blaze query --file queries/drift.blz --branch main --fuel 50000",
+        "echo 'entropy()' | blaze query",
     ],
     accepts_passthrough: false,
     ..
@@ -1458,6 +1906,89 @@ const MAN_CMD: CommandSpec<'static> = CommandSpec {
         "blaze man | mandoc | less",
         "blaze man build",
         "blaze man --install",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const REPL_FLAGS: &[FlagSpec<'static>] = &[
+    FlagSpec { long: "json", help: "Emit structured JSON EvalResponse instead of compact blaze-tab", .. },
+    FlagSpec { long: "reset", help: "Clear bound variables and persistent items in the target session", .. },
+    FlagSpec { long: "close", help: "Shut down the warm background worker for `--session <name>`", .. },
+    FlagSpec { long: "sessions", help: "List active and file-backed REPL sessions for this workspace", .. },
+];
+
+const REPL_OPTS: &[OptSpec<'static>] = &[
+    OptSpec {
+        long: "eval",
+        short: Some('e'),
+        value_name: "EXPR",
+        help: "Evaluate a typed relational pipeline or Rust/bstd expression non-interactively and exit",
+        ..
+    },
+    OptSpec {
+        long: "session",
+        short: Some('s'),
+        value_name: "NAME",
+        help: "Named file-backed persistent session (`~/.blaze/repl/<ws>-<name>.blzrepl`, optional 0600 socket accelerator; or set `BLAZE_SESSION`)",
+        ..
+    },
+    OptSpec {
+        long: "edition",
+        value_name: "EDITION",
+        help: "REPL edition (`blaze-2026.11` or `2024`)",
+        possible_values: REPL_EDITION_VALUES,
+        ..
+    },
+    OptSpec {
+        long: "serve-session",
+        value_name: "NAME",
+        help: "Internal: run the idle-expiring private 0600 Unix socket accelerator for session NAME",
+        hidden: true,
+        ..
+    },
+    OptSpec {
+        long: "workspace",
+        value_name: "DIR",
+        help: "Workspace root directory for `--serve-session`",
+        hidden: true,
+        value_hint: ValueHint::DirPath,
+        ..
+    },
+];
+
+const REPL_CMD: CommandSpec<'static> = CommandSpec {
+    name: "repl",
+    about: "Primary typed Blaze interface: relational crate pipelines (`crates`, `fixpoint`, `sccs`, `BuildSpec`) + persistent JIT Rust REPL (compact `blaze-tab` off-TTY)",
+    usage_args: "[-e <expr>] [--session <name>] [--reset|--close|--sessions] [--json] [--edition <edition>]",
+    flags: REPL_FLAGS,
+    opts: REPL_OPTS,
+    examples: &[
+        "blaze repl",
+        "blaze repl -e 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
+        "blaze repl -e 'fixpoint(crates.package(\"blaze-air\"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).inspect()'",
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const EVAL_POSITIONALS: &[PositionalSpec<'static>] = &[PositionalSpec {
+    name: "EXPR",
+    help: "Typed relational pipeline or Rust/bstd expression to evaluate (reads stdin if omitted)",
+    ..
+}];
+
+const EVAL_CMD: CommandSpec<'static> = CommandSpec {
+    name: "eval",
+    about: "Primary stateful one-shot REPL evaluator (`--session <name>` / `BLAZE_SESSION` backed by `.blzrepl` + warm 0600 socket; outputs compact `blaze-tab`)",
+    usage_args: "[--session <name>] [--reset|--close|--sessions] [--json] [--edition <edition>] [expr]",
+    flags: REPL_FLAGS,
+    opts: REPL_OPTS,
+    positionals: EVAL_POSITIONALS,
+    examples: &[
+        "blaze eval --session dev 'let core = crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro)'",
+        "blaze eval --session dev 'core.build(.{ emit: Precompiled, profile: Release }).test(.{ filter: \"dst\" })'",
+        "blaze eval --sessions",
     ],
     accepts_passthrough: false,
     ..
@@ -2049,7 +2580,7 @@ const ROOT_OPTS: &[OptSpec<'static>] = &[
 
 const LOGIN_CMD: CommandSpec<'static> = CommandSpec {
     name: "login",
-    about: "Enable Org Code DB sync with a saved bearer token",
+    about: "Save credentials for your organization's ix Code DB",
     usage_args: "--org <ORG> [--url <URL>] [--token <TOKEN>]",
     opts: &[
         OptSpec { long: "url", value_name: "URL", help: "Code DB URL (or BLAZE_CODE_DB_URL)", .. },
@@ -2074,10 +2605,15 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
         ..
     },
     SubcommandSpec { name: "build", about: BUILD_CMD.about, spec: &BUILD_CMD, .. },
+    SubcommandSpec { name: "patch", about: PATCH_CMD.about, spec: &PATCH_CMD, .. },
     SubcommandSpec { name: "run", about: RUN_CMD.about, spec: &RUN_CMD, .. },
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
+    SubcommandSpec { name: "repl", about: REPL_CMD.about, spec: &REPL_CMD, .. },
+    SubcommandSpec { name: "eval", about: EVAL_CMD.about, spec: &EVAL_CMD, .. },
     SubcommandSpec { name: "ci", about: CI_CMD.about, spec: &CI_CMD, .. },
     SubcommandSpec { name: "inspect", about: INSPECT_CMD.about, spec: &INSPECT_CMD, .. },
+    SubcommandSpec { name: "size", about: SIZE_CMD.about, spec: &SIZE_CMD, .. },
+    SubcommandSpec { name: "doctor", about: DOCTOR_CMD.about, spec: &DOCTOR_CMD, .. },
     SubcommandSpec { name: "prove", about: PROVE_CMD.about, spec: &PROVE_CMD, .. },
     SubcommandSpec { name: "why", about: WHY_CMD.about, spec: &WHY_CMD, .. },
     SubcommandSpec { name: "explain", about: EXPLAIN_CMD.about, spec: &EXPLAIN_CMD, .. },
@@ -2091,6 +2627,7 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
         spec: &WARM_TOOLCHAIN_CMD,
         ..
     },
+    SubcommandSpec { name: "sysroot", about: SYSROOT_CMD.about, spec: &SYSROOT_CMD, .. },
     SubcommandSpec { name: "store", about: STORE_CMD.about, spec: &STORE_CMD, .. },
     SubcommandSpec { name: "completions", about: COMPLETIONS_CMD.about, spec: &COMPLETIONS_CMD, .. },
     SubcommandSpec { name: "man", about: MAN_CMD.about, spec: &MAN_CMD, .. },
@@ -2149,9 +2686,10 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
 
 const EXAMPLES: &[&str] = &[
     "blaze check",
-    "blaze build --jit -p app -o ./app",
-    "blaze run github:BurntSushi/ripgrep -- --version",
-    "blaze run -- --arg",
+    "blaze build --emit=precompiled -p app -o ./app",
+    "blaze build '{\"packages\":[\"app\"],\"emit\":\"precompiled\",\"profile\":\"release\"}'",
+    "blaze eval 'crates.rdeps(\"blaze-air\").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'",
+    "blaze repl",
     "blaze test",
 ];
 
@@ -2317,6 +2855,44 @@ mod tests {
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
 
     #[test]
+    fn size_and_doctor_accept_their_documented_options() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ParseOutcome::Matched(size) = parse_in(
+            &BLAZE_APP, &["size", "a.out", "--save-baseline", "new.json", "--diff", "old.json", "--json"], alloc,
+        ).expect("size command") else { panic!("expected size matches") };
+        bstd::test::assert_eq!(size.positional(0), Some("a.out"));
+        bstd::test::assert_eq!(size.opt("save-baseline"), Some("new.json"));
+        bstd::test::assert_eq!(size.opt("diff"), Some("old.json"));
+        assert!(size.flag("json"));
+        assert!(parse_in(&BLAZE_APP, &["size", "--json"], alloc).is_err());
+        let ParseOutcome::Matched(doctor) = parse_in(
+            &BLAZE_APP, &["doctor", "--verify-store", "--json"], alloc,
+        ).expect("doctor command") else { panic!("expected doctor matches") };
+        assert!(doctor.flag("verify-store"));
+        assert!(doctor.flag("json"));
+        assert!(parse_in(&BLAZE_APP, &["doctor", "--", "extra"], alloc).is_err());
+    }
+
+    #[test]
+    fn stack_protector_modes_are_validated_for_build_run_and_test() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for command in ["build", "run", "test"] {
+            let ParseOutcome::Matched(defaults) = parse_in(&BLAZE_APP, &[command], alloc)
+                .expect("command defaults") else { panic!("expected command matches") };
+            bstd::test::assert_eq!(defaults.opt("stack-protector"), Some("none"));
+            for mode in ["none", "strong", "all"] {
+                let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, &[command, "--stack-protector", mode], alloc)
+                    .expect("stack protector mode") else { panic!("expected command matches") };
+                bstd::test::assert_eq!(parsed.opt("stack-protector"), Some(mode));
+            }
+            let ParseOutcome::Matched(inline) = parse_in(&BLAZE_APP, &[command, "--stack-protector=strong"], alloc)
+                .expect("inline stack protector mode") else { panic!("expected command matches") };
+            bstd::test::assert_eq!(inline.opt("stack-protector"), Some("strong"));
+            assert!(parse_in(&BLAZE_APP, &[command, "--stack-protector", "invalid"], alloc).is_err());
+        }
+    }
+
+    #[test]
     fn affected_selection_flags_are_test_only() {
         let alloc = blaze_own::testing::heap().alloc();
         for (flag, name) in [("--affected", "affected"), ("--all", "all")] {
@@ -2368,6 +2944,29 @@ mod tests {
         };
         assert!(aot.flag("aot-experimental"));
         assert!(aot.flag("release"));
+
+        let Ok(ParseOutcome::Matched(inc)) = parse_in(
+            &BLAZE_APP,
+            &["build", "--aot-experimental", "--release", "--incremental-link", "-o", "./app"],
+            alloc,
+        ) else {
+            panic!("expected Matched for build --aot-experimental --release --incremental-link");
+        };
+        assert!(inc.flag("aot-experimental"));
+        assert!(inc.flag("release"));
+        assert!(inc.flag("incremental-link"));
+
+        let Ok(ParseOutcome::Matched(patch)) = parse_in(
+            &BLAZE_APP,
+            &["patch", "./my-blaze", "--emit-only", "--no-activate-got", "--", "check"],
+            alloc,
+        ) else {
+            panic!("expected Matched for patch ./my-blaze");
+        };
+        assert_eq!(patch.positional(0), Some("./my-blaze"));
+        assert!(patch.flag("emit-only"));
+        assert!(patch.flag("no-activate-got"));
+        assert_eq!(patch.passthrough(), &["check"]);
 
         assert!(matches!(
             parse_in(&BLAZE_APP, &["build", "--aot", "-o", "./app"], alloc),
@@ -2830,9 +3429,10 @@ mod tests {
             "  │  Did you mean   blaze run -- seize       │\n",
             "  ╰──────────────────────────────────────────╯\n",
             "\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc,\n",
-            "            peer, toolchain, warm-toolchain, store, completions, man, prof, top,\n",
-            "            query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
+            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why,\n",
+            "            explain, clean, gc, peer, toolchain, warm-toolchain, store,\n",
+            "            completions, man, prof, top, query, codemod, rpc, mcp, deploy, login,\n",
+            "            logout, update, env, home, os, self, version\n",
             "  run blaze --help for full usage\n",
         );
         assert_eq!(rp, expected_tty_plain);
@@ -2853,7 +3453,7 @@ mod tests {
         let expected_plain = concat!(
             "error: unknown command `tun`\n",
             "  fix: Did you mean `blaze run -- seize`\n",
-            "  commands: check, build, run, test, ci, inspect, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, update, env, home, os, self, version\n",
+            "  commands: check, build, run, test, ci, inspect, size, doctor, prove, why, explain, clean, gc, peer, toolchain, warm-toolchain, store, completions, man, prof, top, query, codemod, rpc, mcp, deploy, login, logout, update, env, home, os, self, version\n",
             "  run `blaze --help` for full usage\n",
         );
         assert_eq!(p, expected_plain);
@@ -3244,5 +3844,81 @@ mod tests {
         assert_eq!(os_rb.positional(0), Some("rollback"));
         assert_eq!(os_rb.positional(1), Some("3"));
         assert_eq!(os_rb.opt("platform"), Some("darwin"));
+    }
+
+    #[test]
+    fn repl_eval_and_build_emit_shorthand_parse_cleanly() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        for mode in ["jit", "precompiled", "bundle", "standalone", "standalone:full", "standalone:incremental"] {
+            let Ok(ParseOutcome::Matched(bld)) =
+                parse_in(&BLAZE_APP, &["build", "--emit", mode, "-p", "blaze-api"], alloc)
+            else {
+                panic!("expected Matched for `blaze build --emit {mode}`");
+            };
+            assert_eq!(bld.opt("emit"), Some(mode));
+        }
+        assert!(parse_in(&BLAZE_APP, &["build", "--emit=lazy"], alloc).is_err());
+
+        let Ok(ParseOutcome::Matched(repl)) = parse_in(
+            &BLAZE_APP,
+            &["repl", "-e", "crates.inspect()", "--session", "dev", "--json"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze repl -e ... --session dev --json`");
+        };
+        assert_eq!(repl.opt("eval"), Some("crates.inspect()"));
+        assert_eq!(repl.opt("session"), Some("dev"));
+        assert!(repl.flag("json"));
+
+        let Ok(ParseOutcome::Matched(ev)) = parse_in(
+            &BLAZE_APP,
+            &["eval", "--session", "ci", "crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze eval --session ci ...`");
+        };
+        assert_eq!(ev.opt("session"), Some("ci"));
+        assert_eq!(
+            ev.positional(0),
+            Some("crates.rdeps(\"blaze-air\").build(.{ emit: Precompiled })")
+        );
+
+        let Ok(ParseOutcome::Matched(sess)) = parse_in(&BLAZE_APP, &["eval", "--sessions"], alloc) else {
+            panic!("expected Matched for `blaze eval --sessions`");
+        };
+        assert!(sess.flag("sessions"));
+    }
+
+    #[test]
+    fn store_usage_and_publish_flags_parse_cleanly() {
+        let alloc = blaze_own::testing::heap().alloc();
+
+        let Ok(ParseOutcome::Matched(def)) = parse_in(&BLAZE_APP, &["store"], alloc) else {
+            panic!("expected Matched for `blaze store`");
+        };
+        assert_eq!(def.opt("depth"), None);
+        assert!(!def.flag("json"));
+
+        let Ok(ParseOutcome::Matched(usage)) = parse_in(
+            &BLAZE_APP,
+            &["store", "-d", "3", "--by", "kind", "--top", "16", "--json"],
+            alloc,
+        ) else {
+            panic!("expected Matched for `blaze store -d 3 --by kind --top 16 --json`");
+        };
+        assert_eq!(usage.opt("depth"), Some("3"));
+        assert_eq!(usage.opt("by"), Some("kind"));
+        assert_eq!(usage.opt("top"), Some("16"));
+        assert!(usage.flag("json"));
+
+        let Ok(ParseOutcome::Matched(pub_cmd)) =
+            parse_in(&BLAZE_APP, &["store", "publish", "/tmp/origin", "--signer", "key.hex"], alloc)
+        else {
+            panic!("expected Matched for `blaze store publish`");
+        };
+        assert_eq!(pub_cmd.positional(0), Some("publish"));
+        assert_eq!(pub_cmd.positional(1), Some("/tmp/origin"));
+        assert_eq!(pub_cmd.opt("signer"), Some("key.hex"));
     }
 }

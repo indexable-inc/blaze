@@ -940,9 +940,13 @@ fn repr_answer(r: ReprAttrs) -> ContentId {
 /// A type answer of `kind` (`Normalize`, `OpaqueHidden`): the type by its structure, or the
 /// refusal by its kind; the type's node stack in `scratch`.
 fn ty_answer(kind: ReadKind, answer: &Result<PTy, BuildError>, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
+    ty_answer_ref(kind, answer.as_ref().copied(), ground, scratch)
+}
+
+fn ty_answer_ref(kind: ReadKind, answer: Result<PTy, &BuildError>, ground: PTys<'_>, scratch: Alloc<'_>) -> Result<ContentId, Stop> {
     answer_with(kind, |w| match answer {
         Ok(t) => {
-            w.have_with(|w| term(w, *t, ground, scratch))?;
+            w.have_with(|w| term(w, t, ground, scratch))?;
             Ok(())
         }
         Err(why) => {
@@ -1118,9 +1122,17 @@ impl LayoutFacts for Recorded<'_, '_> {
         answer
     }
 
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
         let answer = self.world.facts().normalize(trait_, name, args, ground);
-        self.log.ask(ReadKind::Normalize, trait_, name.0, args, ty_answer(ReadKind::Normalize, &answer, ground.view(), self.log.alloc));
+        // Concrete recorded builds only emit `NormStep::Reduced`; digesting `step.ty()` preserves
+        // read-list compatibility with existing store certificates.
+        self.log.ask(
+            ReadKind::Normalize,
+            trait_,
+            name.0,
+            args,
+            ty_answer_ref(ReadKind::Normalize, answer.as_ref().map(|step| step.ty()), ground.view(), self.log.alloc),
+        );
         answer
     }
 
@@ -1286,6 +1298,13 @@ impl Adts for Recorded<'_, '_> {
         let answer = self.world.abi(item);
         self.log.ask(ReadKind::Abi, item, 0, &[], Ok(abi_answer(answer)));
         answer
+    }
+
+    fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        blaze_build::FnSigMeta {
+            c_variadic: self.c_variadic(item),
+            legacy_const_generics: self.legacy_const_generics(item),
+        }
     }
 
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {

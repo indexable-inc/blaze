@@ -693,4 +693,25 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
+    l("blaze::wildcard_in_ir_match", Deny, "detects wildcard arms in IR matches that hide unhandled variants")
+        .externally_loaded(),
+    l("blaze::swallowed_error_cause", Deny, "detects error conversions that discard the original cause")
+        .externally_loaded(),
+    // The source gates of Blaze editions. The token pass enforces their levels by edition.
+    l("blaze::blaze_edition_forget", Allow, "forbids `mem::forget` in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_proc_macro", Allow, "forbids procedural macro definitions and the `proc_macro` crate in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_macro_rules", Allow, "forbids `macro_rules!` definitions in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_deref_impl", Allow, "forbids user implementations of `Deref` and `DerefMut` in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_manual_future", Allow, "forbids manual future and pinning machinery in Blaze editions")
+        .externally_loaded(),
+    l("blaze::blaze_edition_as_cast", Allow, "forbids silent numeric and raw-pointer `as` casts in Blaze editions")
+        .externally_loaded(),
+    l("blaze::duplicate_container", Allow, "detects legacy duplicate container types and transitional `Cap*` aliases (`AVec`, `BVec`, `AString`, `FrameVec`, `UnmanagedVec`, `CapVec`, ...) superseded by the single canonical `using alloc: Alloc<'_>` containers (`Vec`, `String`, `Soa`, `Map`, `Set`, `Box`, `Buckets`, `Lists`, `BitCol`, `SmallTagCol`, `FlatMap`, `FlatSet`)")
+        .externally_loaded(),
+    l("blaze::chained_str_match", Warn, "detects `if`/`else if`/`else if` chains (>= 3 branches) testing the same target string with `.ends_with(...)`, `.starts_with(...)`, `.contains(...)`, or `== \"...\"`, where Blaze's compile-time DFA `match target { re\"...\" => ..., _ => ... }` belongs")
+        .externally_loaded(),
 ];

@@ -459,6 +459,8 @@ pub enum OwnError {
     Grants(GrantsError),
     /// The start list could not be read from the store (the store's own refusal).
     StartList(crate::start_list::ListError),
+    /// Pinning the store's open-generation segments via `map_all` failed before JIT execution.
+    StoreMap(blaze_cas::plain::LentError),
     /// The persisted `BPG1` PGO profile could not be read or failed integrity verification (Rule 3).
     Pgo(crate::pgo_store::PgoStoreError),
     FleetJumpStart(&'static str),
@@ -502,6 +504,7 @@ impl fmt::Display for OwnError {
             OwnError::HostGrant(error) => write!(f, "{rule}: {error}"),
             OwnError::Grants(error) => write!(f, "{rule}: {error}"),
             OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
+            OwnError::StoreMap(error) => write!(f, "{rule}: mapping store segments before JIT launch: {error}"),
             OwnError::Pgo(error) => write!(f, "{rule}: {error}"),
             OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
@@ -1095,6 +1098,11 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     };
     let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
     let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
+    // Pin every segment in this command's open store generation via `mmap` before entering the
+    // long-lived JIT demand loop (fulfilling `blaze-cas` `probe.rs`'s long-lived holder invariant):
+    // POSIX keeps mapped inodes readable even if a concurrent GC compacts later, and prevents
+    // `StoreError::Lost` (`LATE_MAP`) during multi-minute JIT warmups.
+    lent.map_all_par(&crate::store::CxPar::new(cx)).map_err(OwnError::StoreMap)?;
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
     with_brand(move |brand| {
@@ -2266,6 +2274,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         && boot_image_path.is_some()
         && listed == run_parent::ListHeld::Today
         && start_tally.resolved == 0
+        && tally.placed_evicted == 0
         && !tier_table.has_promoted()
         && !tier_table.has_newly_no_tierup();
     // Encode this run's start list before dropping `lazy` so we can build & persist both the
@@ -2615,6 +2624,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             }
         });
     }
+    // Collect every placed / first-answer code key before dropping `lazy` so BOTH `code.<list>`
+    // (`keep_program`) and `boot.<id>` (`keep_warm_boot_image_with_placed`) pin every placed
+    // row's verified content key across `Liveness::Reached` disk-cap GC.
+    let mut placed_cas_keys: std::vec::Vec<CasKey, _> = std::vec::Vec::new_in(*lent.alloc());
+    lazy.collect_placed_code_keys(&mut placed_cas_keys);
+    for group in needs.first().groups() {
+        placed_cas_keys.push(CasKey(group.code.key.0));
+    }
+    placed_cas_keys.sort_unstable();
+    placed_cas_keys.dedup();
     // The walk is over: what the code store served and made is final (the program root's half).
     drop(lazy);
     // A stderr line that fails before the run's own outcome is read is kept, not `?`-returned
@@ -2626,6 +2645,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         keep_unsaid(&mut unsaid, told);
     }
     let mut walked = codes.reached();
+    if let Err(why) = crate::store::roots::collect_code_keys_with_targets(lent, placed_cas_keys.as_slice(), &mut walked) {
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
+    }
     for &(_, ptr, rec) in boot_image_keys.iter() {
         walked.push(ptr);
         walked.push(rec);
@@ -2750,8 +2772,17 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         err.line(cx, format_args!("{crash}")).map_err(OwnError::Out)?;
     }
     // A clean run stays quiet on stderr so its output is the program's alone (`run_output.rs`);
-    // the profile always records `{tally}`.
-    let _ = tally;
+    // surface evicted placed-row recoveries explicitly so cache-miss self-healing is never silent.
+    if tally.placed_evicted > 0 {
+        err.line(
+            cx,
+            format_args!(
+                "blaze run: recovered {} evicted placed code cache entry(s) by recomputing",
+                tally.placed_evicted
+            ),
+        )
+        .map_err(OwnError::Out)?;
+    }
     // Keep observed slot counts and attributable witness contexts in BPG3.
     // A fully warm run with no new observations can keep the previous profile.
     let mut final_pgo_rec = existing_pgo_rec;
@@ -2933,10 +2964,30 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             told.map_err(OwnError::Out)?;
         }
     }
-    // Root each warm boot image under its own `WarmBootImage` GC root (`boot.<id>`).
-    for &(root_id, ptr, rec) in boot_image_keys.iter() {
-        if let Err(why) = crate::store::roots::keep_warm_boot_image(lent, &root_id, &[ptr, rec]) {
-            bstd::error::ignored(why, Ignore::KeptAfterRun);
+    // Root each warm boot image under its own `WarmBootImage` GC root (`boot.<id>`), grouping
+    // every `(ptr, rec)` pair sharing a `root_id` (both the `BZBI01` slab and its `WarmLaunchMeta`
+    // so the meta entry never overwrites the slab root) and pinning all placed-row verified code
+    // keys alongside the image so disk-cap GC cannot evict them while `boot.<id>` stays live.
+    if !boot_image_keys.is_empty() {
+        boot_image_keys.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut img_keys: std::vec::Vec<CasKey, _> = std::vec::Vec::new_in(*lent.alloc());
+        for group in boot_image_keys.chunk_by(|a, b| a.0 == b.0) {
+            let Some(&(root_id, _, _)) = group.first() else {
+                continue;
+            };
+            img_keys.clear();
+            for &(_, ptr, rec) in group {
+                img_keys.push(ptr);
+                img_keys.push(rec);
+            }
+            if let Err(why) = crate::store::roots::keep_warm_boot_image_with_placed(
+                lent,
+                &root_id,
+                img_keys.as_slice(),
+                placed_cas_keys.as_slice(),
+            ) {
+                bstd::error::ignored(why, Ignore::KeptAfterRun);
+            }
         }
     }
     // The toolchain's code this run made, and the toolchain's root renewed: std's compiled code
@@ -4629,6 +4680,7 @@ where
             enclosers: job.enclosers,
             lir_key_spec: None,
             verify_candidate: None,
+            code_flight: None,
         };
         let Some(pool) = self.pool.as_ref() else {
             return Err(LoopError::Parent(ParentError::NothingAsked));

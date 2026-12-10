@@ -34,7 +34,14 @@ pub(crate) fn literal<S: Sink>(p: &mut Parser<'_, S>) -> Option<CompletedMarker>
         return None;
     }
     let m = p.start();
-    p.bump_any();
+    if p.at_regex_string() {
+        p.error("regex pattern literals (`re\"...\"`) are only valid in pattern position under a Blaze edition");
+        p.bump_remap(REGEX_STRING);
+    } else if p.at_f_string() {
+        p.bump_remap(F_STRING);
+    } else {
+        p.bump_any();
+    }
     Some(m.complete(p, LITERAL))
 }
 
@@ -85,6 +92,9 @@ pub(super) fn atom_expr<S: Sink>(
     }
     if !r.forbid_structs && p.at_contextual_kw(T![defer]) && p.nth(1) == T!['{'] {
         return Some((defer_expr(p), BlockLike::Block));
+    }
+    if at_errdefer_expr(p, r) {
+        return Some(errdefer_expr(p));
     }
     if at_with_numeric_expr(p) {
         return Some((with_numeric_expr(p), BlockLike::Block));
@@ -184,6 +194,19 @@ pub(super) fn atom_expr<S: Sink>(
             stmt_list(p);
             m.complete(p, BLOCK_EXPR)
         }
+        // An explicit record value, including forms that also have a block spelling.
+        T![.] if la == T!['{'] && p.records_gate() => {
+            let m = p.start();
+            p.bump(T![.]);
+            record_expr_field_list(p);
+            m.complete(p, RECORD_EXPR)
+        }
+        // An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+        // `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
+        // Leading `.` followed by an identifier only occurs at the start of an atom; postfix
+        // field access (`expr.foo`), tuple indexing (`expr.0`), range operators (`..`, `..=`), and
+        // dot-brace records (`.{ .. }`) never reach this arm.
+        T![.] if la == IDENT && p.enum_literals_gate() => inferred_variant_expr(p, r),
         // blaze, under `#![blaze::records]`: `fn f() { open(p, { create: true, .. }); }`
         //
         // A record value: a struct literal's field list with no path before it.
@@ -216,6 +239,21 @@ pub(super) fn atom_expr<S: Sink>(
     let blocklike =
         if BlockLike::is_blocklike(done.kind()) { BlockLike::Block } else { BlockLike::NotBlock };
     Some((done, blocklike))
+}
+
+/// Parses `.Variant` (unit variant or tuple-variant callee for postfix `(...)`) or
+/// `.Variant { fields... }` (struct variant when structs are permitted).
+fn inferred_variant_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> CompletedMarker {
+    assert!(p.at(T![.]) && p.nth(1) == IDENT);
+    let m = p.start();
+    p.bump(T![.]);
+    name_ref(p);
+    if !r.forbid_structs && p.at(T!['{']) {
+        record_expr_field_list(p);
+        m.complete(p, RECORD_EXPR)
+    } else {
+        m.complete(p, PATH_EXPR)
+    }
 }
 
 // test tuple_expr
@@ -818,6 +856,40 @@ fn defer_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     p.bump_remap(T![defer]);
     block_expr(p);
     m.complete(p, DEFER_EXPR)
+}
+
+/// Whether `p` is positioned at a contextual Zig-style error-only cleanup expression:
+/// `errdefer { ... }` or `errdefer <expr>`.
+///
+/// Leaves ordinary identifiers (`let errdefer = 1;`, `errdefer(x)`, `errdefer.foo`, `errdefer + 1`)
+/// 100% untouched.
+fn at_errdefer_expr<S: Sink>(p: &Parser<'_, S>, r: Restrictions) -> bool {
+    if !p.at_contextual_kw(T![errdefer]) {
+        return false;
+    }
+    let next = p.nth(1);
+    if next == T!['{'] {
+        return !r.forbid_structs;
+    }
+    EXPR_FIRST.contains(next)
+        && !matches!(
+            next,
+            T!['('] | T!['['] | T![.] | T![&] | T![*] | T![-] | T![:] | T![<] | T![|] | T![!]
+        )
+}
+
+fn errdefer_expr<S: Sink>(p: &mut Parser<'_, S>) -> (CompletedMarker, BlockLike) {
+    assert!(p.at_contextual_kw(T![errdefer]));
+    let m = p.start();
+    p.bump_remap(T![errdefer]);
+    let blocklike = if p.at(T!['{']) {
+        block_expr(p);
+        BlockLike::Block
+    } else {
+        expr(p);
+        BlockLike::NotBlock
+    };
+    (m.complete(p, ERRDEFER_EXPR), blocklike)
 }
 
 fn at_with_numeric_expr<S: Sink>(p: &Parser<'_, S>) -> bool {

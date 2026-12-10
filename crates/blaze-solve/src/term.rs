@@ -44,6 +44,54 @@ pub enum IntTy {
     I64,
     I128,
     Isize,
+    /// Arbitrary bit-width signed integer `i<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
+}
+
+impl IntTy {
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        bits >= 1 && bits <= 127 && !matches!(bits, 8 | 16 | 32 | 64)
+    }
+
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::I8 => 0,
+            Self::I16 => 1,
+            Self::I32 => 2,
+            Self::I64 => 3,
+            Self::I128 => 4,
+            Self::Isize => 5,
+            Self::Bits(w) => 128 + w.get() as u32,
+        }
+    }
+
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::I8),
+            1 => Some(Self::I16),
+            2 => Some(Self::I32),
+            3 => Some(Self::I64),
+            4 => Some(Self::I128),
+            5 => Some(Self::Isize),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +102,54 @@ pub enum UintTy {
     U64,
     U128,
     Usize,
+    /// Arbitrary bit-width unsigned integer `u<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
+}
+
+impl UintTy {
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        IntTy::is_arbitrary_width(bits)
+    }
+
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::U8 => 0,
+            Self::U16 => 1,
+            Self::U32 => 2,
+            Self::U64 => 3,
+            Self::U128 => 4,
+            Self::Usize => 5,
+            Self::Bits(w) => 128 + w.get() as u32,
+        }
+    }
+
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::U8),
+            1 => Some(Self::U16),
+            2 => Some(Self::U32),
+            3 => Some(Self::U64),
+            4 => Some(Self::U128),
+            5 => Some(Self::Usize),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -84,13 +180,15 @@ impl ValTy {
     pub const USIZE: ValTy = ValTy::Uint(UintTy::Usize);
 
     /// One word for canonical forms: 0 `bool`, 1 `char`, 2..=7 the signed integers, 8..=13
-    /// the unsigned ones, in declaration order.
+    /// the unsigned ones, 14 enum, 129..=255 arbitrary signed, 257..=383 arbitrary unsigned.
     pub const fn code(self) -> u32 {
         match self {
             ValTy::Bool => 0,
             ValTy::Char => 1,
-            ValTy::Int(i) => 2 + i as u32,
-            ValTy::Uint(u) => 8 + u as u32,
+            ValTy::Int(IntTy::Bits(w)) => 128 + w.get() as u32,
+            ValTy::Int(i) => 2 + i.code(),
+            ValTy::Uint(UintTy::Bits(w)) => 256 + w.get() as u32,
+            ValTy::Uint(u) => 8 + u.code(),
             ValTy::Enum(_) => ValTy::ENUM_CODE,
         }
     }
@@ -108,6 +206,14 @@ impl ValTy {
             1 => Some(ValTy::Char),
             2..=7 => Some(ValTy::Int(INTS[(code - 2) as usize])),
             8..=13 => Some(ValTy::Uint(UINTS[(code - 8) as usize])),
+            129..=255 => match IntTy::bits((code - 128) as u8) {
+                Some(i) => Some(ValTy::Int(i)),
+                None => None,
+            },
+            257..=383 => match UintTy::bits((code - 256) as u8) {
+                Some(u) => Some(ValTy::Uint(u)),
+                None => None,
+            },
             _ => None,
         }
     }

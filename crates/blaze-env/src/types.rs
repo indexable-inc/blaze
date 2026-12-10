@@ -54,87 +54,358 @@ impl Show for Digest32 {
     }
 }
 
-macro_rules! digest_newtype {
-    ($(#[$meta:meta])* $name:ident) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-        pub struct $name(pub Digest32);
+/// Canonical BLAKE3 digest of an evaluated `RepoEnv`, `HomeSpec`, or `SystemSpec`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ManifestDigest(pub Digest32);
 
-        impl $name {
-            /// All-zero sentinel digest.
-            pub const ZERO: $name = $name(Digest32::ZERO);
+impl ManifestDigest {
+    /// All-zero sentinel digest.
+    pub const ZERO: ManifestDigest = ManifestDigest(Digest32::ZERO);
 
-            /// Constructs from raw 32 bytes.
-            #[inline]
-            pub const fn from_bytes(bytes: [u8; 32]) -> $name {
-                $name(Digest32::from_bytes(bytes))
-            }
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> ManifestDigest {
+        ManifestDigest(Digest32::from_bytes(bytes))
+    }
 
-            /// Returns the underlying 32 bytes.
-            #[inline]
-            pub const fn as_bytes(&self) -> &[u8; 32] {
-                self.0.as_bytes()
-            }
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
 
-            /// Returns `true` if all 32 bytes are zero.
-            #[inline]
-            pub fn is_zero(&self) -> bool {
-                self.0.is_zero()
-            }
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
 
-            /// Decodes 64 lowercase hex characters into this typed digest.
-            #[inline]
-            pub fn decode_hex(text: &str) -> Option<$name> {
-                Digest32::decode_hex(text).map($name)
-            }
-        }
-
-        impl Show for $name {
-            fn show<P: Put + ?Sized>(&self, out: &mut P) {
-                self.0.show(out);
-            }
-        }
-    };
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<ManifestDigest> {
+        Digest32::decode_hex(text).map(ManifestDigest)
+    }
 }
 
-digest_newtype!(
-    /// Canonical BLAKE3 digest of an evaluated `RepoEnv`, `HomeSpec`, or `SystemSpec`.
-    ManifestDigest
-);
-digest_newtype!(
-    /// Canonical BLAKE3 integrity seal over a `BLZENV01` lockfile body.
-    LockDigest
-);
-digest_newtype!(
-    /// BLAKE3 content digest of a `BZBT01` package or Blaze binary artifact.
-    ArtifactBlake3
-);
-digest_newtype!(
-    /// SHA-256 content digest of a fetched artifact.
-    ArtifactSha256
-);
-digest_newtype!(
-    /// BLAKE3 digest of a verified SLSA OIDC provenance attestation bundle.
-    SlsaAttestationDigest
-);
-digest_newtype!(
-    /// BLAKE3 digest of a tool's `.blzcap` capability manifest.
-    CapManifestDigest
-);
-digest_newtype!(
-    /// Content-addressed memoization key for `#[blaze::pure]` config evaluation:
-    /// `BLAKE3(canonical_source || host_target || read_inputs)`.
-    EvalCacheKey
-);
-digest_newtype!(
-    /// Content-addressed key for sub-ms built-in `direnv` delta short-circuiting:
-    /// `BLAKE3(global_lock || repo_lock || prev_state)`.
-    EnvCacheKey
-);
-digest_newtype!(
-    /// Content-addressed BLAKE3 closure digest of a `HomeSpec` or `SystemSpec` generation.
-    SystemDigest
-);
+impl Show for ManifestDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// Canonical BLAKE3 integrity seal over a `BLZENV01` lockfile body.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LockDigest(pub Digest32);
+
+impl LockDigest {
+    /// All-zero sentinel digest.
+    pub const ZERO: LockDigest = LockDigest(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> LockDigest {
+        LockDigest(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<LockDigest> {
+        Digest32::decode_hex(text).map(LockDigest)
+    }
+}
+
+impl Show for LockDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// BLAKE3 content digest of a `BZBT01` package or Blaze binary artifact.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ArtifactBlake3(pub Digest32);
+
+impl ArtifactBlake3 {
+    /// All-zero sentinel digest.
+    pub const ZERO: ArtifactBlake3 = ArtifactBlake3(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> ArtifactBlake3 {
+        ArtifactBlake3(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<ArtifactBlake3> {
+        Digest32::decode_hex(text).map(ArtifactBlake3)
+    }
+}
+
+impl Show for ArtifactBlake3 {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// SHA-256 content digest of a fetched artifact.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ArtifactSha256(pub Digest32);
+
+impl ArtifactSha256 {
+    /// All-zero sentinel digest.
+    pub const ZERO: ArtifactSha256 = ArtifactSha256(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> ArtifactSha256 {
+        ArtifactSha256(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<ArtifactSha256> {
+        Digest32::decode_hex(text).map(ArtifactSha256)
+    }
+}
+
+impl Show for ArtifactSha256 {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// BLAKE3 digest of a verified SLSA OIDC provenance attestation bundle.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SlsaAttestationDigest(pub Digest32);
+
+impl SlsaAttestationDigest {
+    /// All-zero sentinel digest.
+    pub const ZERO: SlsaAttestationDigest = SlsaAttestationDigest(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> SlsaAttestationDigest {
+        SlsaAttestationDigest(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<SlsaAttestationDigest> {
+        Digest32::decode_hex(text).map(SlsaAttestationDigest)
+    }
+}
+
+impl Show for SlsaAttestationDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// BLAKE3 digest of a tool's `.blzcap` capability manifest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CapManifestDigest(pub Digest32);
+
+impl CapManifestDigest {
+    /// All-zero sentinel digest.
+    pub const ZERO: CapManifestDigest = CapManifestDigest(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> CapManifestDigest {
+        CapManifestDigest(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<CapManifestDigest> {
+        Digest32::decode_hex(text).map(CapManifestDigest)
+    }
+}
+
+impl Show for CapManifestDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// Content-addressed memoization key for `#[blaze::pure]` config evaluation:
+/// `BLAKE3(canonical_source || host_target || read_inputs)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EvalCacheKey(pub Digest32);
+
+impl EvalCacheKey {
+    /// All-zero sentinel digest.
+    pub const ZERO: EvalCacheKey = EvalCacheKey(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> EvalCacheKey {
+        EvalCacheKey(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<EvalCacheKey> {
+        Digest32::decode_hex(text).map(EvalCacheKey)
+    }
+}
+
+impl Show for EvalCacheKey {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// Content-addressed key for sub-ms built-in `direnv` delta short-circuiting:
+/// `BLAKE3(global_lock || repo_lock || prev_state)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct EnvCacheKey(pub Digest32);
+
+impl EnvCacheKey {
+    /// All-zero sentinel digest.
+    pub const ZERO: EnvCacheKey = EnvCacheKey(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> EnvCacheKey {
+        EnvCacheKey(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<EnvCacheKey> {
+        Digest32::decode_hex(text).map(EnvCacheKey)
+    }
+}
+
+impl Show for EnvCacheKey {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
+
+/// Content-addressed BLAKE3 closure digest of a `HomeSpec` or `SystemSpec` generation.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct SystemDigest(pub Digest32);
+
+impl SystemDigest {
+    /// All-zero sentinel digest.
+    pub const ZERO: SystemDigest = SystemDigest(Digest32::ZERO);
+
+    /// Constructs from raw 32 bytes.
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; 32]) -> SystemDigest {
+        SystemDigest(Digest32::from_bytes(bytes))
+    }
+
+    /// Returns the underlying 32 bytes.
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        self.0.as_bytes()
+    }
+
+    /// Returns `true` if all 32 bytes are zero.
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.0.is_zero()
+    }
+
+    /// Decodes 64 lowercase hex characters into this typed digest.
+    #[inline]
+    pub fn decode_hex(text: &str) -> Option<SystemDigest> {
+        Digest32::decode_hex(text).map(SystemDigest)
+    }
+}
+
+impl Show for SystemDigest {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        self.0.show(out);
+    }
+}
 
 /// Monotonic transactional generation identifier for `blaze home` and `blaze os`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

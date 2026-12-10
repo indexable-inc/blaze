@@ -13,16 +13,21 @@ use core::{fmt, marker::PhantomData};
 #[path = "compile/mod.rs"]
 mod compiler;
 pub mod borrow;
+pub mod c_to_air;
 pub mod gpu;
+pub mod interp;
 pub mod lower_stage_b;
 pub mod native;
 pub mod no_panic;
 pub mod opt;
 pub mod polyhedral;
+pub mod progen;
+pub mod rule_data;
 mod record;
 pub mod secret_ct;
 mod sink;
 pub mod sink_bridge;
+pub mod transform;
 pub mod tys;
 mod verifier;
 

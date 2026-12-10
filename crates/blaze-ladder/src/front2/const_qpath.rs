@@ -546,6 +546,7 @@ pub(super) fn push_literal(out: &mut String<Alloc<'_>>, ty: PNode, bits: u128) -
                 // `isize` is 64 bits on every target blaze builds for (types.rs `end_value`).
                 tc::IntTy::I64 | tc::IntTy::Isize => 64,
                 tc::IntTy::I128 => 128,
+                tc::IntTy::Bits(b) => u32::from(b.get()),
             };
             let value = if width == 128 { bits as i128 } else { ((bits << (128 - width)) as i128) >> (128 - width) };
             if value < 0 {

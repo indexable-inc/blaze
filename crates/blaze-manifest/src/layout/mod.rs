@@ -171,6 +171,14 @@ pub enum Source<'a> {
     Outside(Text<'a>),
 }
 
+impl Source<'_> {
+    /// Whether this dependency resolves outside the workspace's members (a registry, git,
+    /// excluded path, or outside-anchor dependency).
+    pub const fn is_external(&self) -> bool {
+        !matches!(self, Source::Member(_))
+    }
+}
+
 /// A dependency of a member.
 #[derive(Clone)]
 pub struct Dependency<'a> {
@@ -189,6 +197,37 @@ pub struct Dependency<'a> {
     pub artifact: Option<ArtifactSpec<'a>>,
     /// The member's own line, also for an inherited one.
     pub span: Span,
+}
+
+impl Dependency<'_> {
+    /// Whether this is a normal `[dependencies]` (or `[target.<cfg>.dependencies]`) entry
+    /// resolving outside the workspace's members.
+    pub const fn is_external_normal(&self) -> bool {
+        matches!(self.kind, DepKind::Normal) && self.source.is_external()
+    }
+}
+
+/// Error reading `[workspace.metadata.blaze] warnings-as-errors` from a TOML table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarningsAsErrorsNotBool {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Reads the optional boolean `[workspace.metadata.blaze] warnings-as-errors` from the
+/// `[workspace.metadata.blaze]` table item (defaults to `false` when absent; returns the
+/// value's byte span when present with a non-boolean type).
+pub fn warnings_as_errors_from_table(blaze: &blaze_toml::Item<'_, '_, '_>) -> Result<bool, WarningsAsErrorsNotBool> {
+    let Some(item) = blaze.get("warnings-as-errors") else {
+        return Ok(false);
+    };
+    match item.as_bool() {
+        Some(on) => Ok(on),
+        None => {
+            let span = item.span();
+            Err(WarningsAsErrorsNotBool { start: span.start, end: span.end })
+        }
+    }
 }
 
 /// A feature: its name, what it turns on as written, and its line.
@@ -301,6 +340,10 @@ pub enum LayoutError<'a> {
     /// The manifest `package.workspace` names has no `[workspace]`.
     NotARoot { at: Span },
     Edition { at: Span, why: NoEdition },
+    /// A Blaze-edition package declares or auto-discovers a build script.
+    BlazeEditionBuildScript { package: Text<'a>, root: Text<'a>, at: Span },
+    /// A Blaze-edition package declares a proc-macro library.
+    BlazeEditionProcMacro { package: Text<'a>, at: Span },
     /// `workspace = true` for something the root's `[workspace]` does not offer.
     NotInherited { at: Span, key: &'static str },
     /// A path that leaves the anchor, or is absolute, where one cannot: a `members` glob, a
@@ -349,6 +392,19 @@ impl fmt::Display for LayoutError<'_> {
             LayoutError::Edition { at: span, why } => {
                 at(f, span)?;
                 write!(f, "the edition is {why}")
+            }
+            LayoutError::BlazeEditionBuildScript { package, root, at: span } => {
+                at(f, span)?;
+                write!(
+                    f,
+                    "the Blaze edition refuses build script `{}` in package `{}`. Replace it with compile-time Rust or declarative native inputs, or set `build = false` if it is unused",
+                    root.as_str(),
+                    package.as_str(),
+                )
+            }
+            LayoutError::BlazeEditionProcMacro { package, at: span } => {
+                at(f, span)?;
+                write!(f, "the Blaze edition refuses a procedural macro library in package `{}`. Use `#[blaze::reflect]` and `inline for` instead", package.as_str())
             }
             LayoutError::NotInherited { at: span, key } => {
                 at(f, span)?;
@@ -1032,6 +1088,16 @@ impl<'l, 'a> Passing<'l, 'a> {
                 },
             },
         };
+        if edition.is_blaze() {
+            if let Some(build) = build {
+                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+            }
+            if let Some(lib) = &lib
+                && lib.proc_macro
+            {
+                return Err(LayoutError::BlazeEditionProcMacro { package: package.name.clone_in(alloc), at: lib.span });
+            }
+        }
         let version = match &package.version {
             RawVersion::Absent => None,
             RawVersion::Written(version) => Some(version.clone_in(alloc)),

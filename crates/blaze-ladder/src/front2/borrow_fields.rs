@@ -6082,11 +6082,11 @@ fn hash_shape(h: &mut tc::StableHasher, shape: tc::Shape) {
         tc::Shape::Char => h.tag(1),
         tc::Shape::Int(i) => {
             h.tag(2);
-            h.tag(i as u8);
+            h.tag(i.code_u8());
         }
         tc::Shape::Uint(u) => {
             h.tag(3);
-            h.tag(u as u8);
+            h.tag(u.code_u8());
         }
         tc::Shape::Float(f) => {
             h.tag(4);
@@ -6171,11 +6171,11 @@ fn hash_pty_structural(tys: tc::PTys<'_>, root: tc::PTy, h: &mut tc::StableHashe
             Ok(tc::PNode::Char) => h.tag(2),
             Ok(tc::PNode::Int(i)) => {
                 h.tag(3);
-                h.tag(i as u8);
+                h.tag(i.code_u8());
             }
             Ok(tc::PNode::Uint(u)) => {
                 h.tag(4);
-                h.tag(u as u8);
+                h.tag(u.code_u8());
             }
             Ok(tc::PNode::Float(f)) => {
                 h.tag(5);

@@ -20,9 +20,40 @@ const COUNT: usize = SoftFloat::ALL.len();
 /// No place: the routine is not bound.
 const UNBOUND: u32 = u32::MAX;
 
+/// The routine's index in [`SoftFloat::ALL`].
+const fn routine_index(r: SoftFloat) -> usize {
+    match r {
+        SoftFloat::AddTf3 => 0,
+        SoftFloat::SubTf3 => 1,
+        SoftFloat::MulTf3 => 2,
+        SoftFloat::DivTf3 => 3,
+        SoftFloat::ExtendHfTf2 => 4,
+        SoftFloat::TruncTfHf2 => 5,
+        SoftFloat::ExtendSfTf2 => 6,
+        SoftFloat::ExtendDfTf2 => 7,
+        SoftFloat::TruncTfSf2 => 8,
+        SoftFloat::TruncTfDf2 => 9,
+        SoftFloat::FixTfDi => 10,
+        SoftFloat::FixTfTi => 11,
+        SoftFloat::FixUnsTfDi => 12,
+        SoftFloat::FixUnsTfTi => 13,
+        SoftFloat::FloatDiTf => 14,
+        SoftFloat::FloatTiTf => 15,
+        SoftFloat::FloatUnDiTf => 16,
+        SoftFloat::FloatUnTiTf => 17,
+        SoftFloat::EqTf2 => 18,
+        SoftFloat::LtTf2 => 19,
+        SoftFloat::LeTf2 => 20,
+        SoftFloat::GtTf2 => 21,
+        SoftFloat::GeTf2 => 22,
+        SoftFloat::UnordTf2 => 23,
+        SoftFloat::FmodF128 => 24,
+    }
+}
+
 /// Where each [`SoftFloat`] routine is among the caller's function references (the place an
 /// `Outside::Func(place)` names through the caller's [`crate::Names`]); an unbound routine has
-/// none. Indexed by `SoftFloat as usize` (the order of [`SoftFloat::ALL`]).
+/// none. Indexed in the order of [`SoftFloat::ALL`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RoutinePlaces {
     places: [u32; COUNT],
@@ -35,12 +66,12 @@ impl RoutinePlaces {
     /// Routine `r` is function reference `place` of the caller's names. `place` is not
     /// `u32::MAX` (no names table has that many references).
     pub fn bind(&mut self, r: SoftFloat, place: u32) {
-        self.places[r as usize] = place;
+        self.places[routine_index(r)] = place;
     }
 
     /// Where routine `r` is, if bound.
     pub fn place(&self, r: SoftFloat) -> Option<u32> {
-        match self.places[r as usize] {
+        match self.places[routine_index(r)] {
             UNBOUND => None,
             place => Some(place),
         }

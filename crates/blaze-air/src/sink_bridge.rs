@@ -5,14 +5,15 @@ use core::alloc::Allocator;
 
 pub use blaze_emit::opt::direct_isel::{DirectIselOpts, DirectIselOut};
 use blaze_emit::opt::direct_isel::{
-    DirectFastIselSink, DirectIselError, DirectIselStats, cold_direct_op,
+    DirectFastIselSink, DirectIselError, DirectIselStats, direct_call_admission,
+    direct_entry_admission, direct_op_admission, direct_slot_admitted, direct_type_admitted,
 };
 use blaze_emit::opt::misel::{MIseOpts, MIseStats, emit_mfunc_ssa_a64};
+use blaze_ids::Hasher;
 use blaze_lir::builder::{FuncSink, LirSink, Sink};
-use blaze_lir::func::{Conv, FnAttrs, LirTables, LirTablesView, NONE, SigId, SigRec, SlotId, SlotRec};
+use blaze_lir::func::{Conv, LirTables, LirTablesView, NONE, SigId, SlotId, SlotRec};
 use blaze_lir::op::{Field, Layout};
 use blaze_lir::simplify::{AegraphOpts, AegraphStats, SimplifyError, aegraph_optimize};
-use blaze_lir::ty::Form;
 use blaze_lir::{
     Block, BlockKind, BuildError, Flags, Func, Op, Ty, Value, Verified, VerifyError, View,
     verify_in,
@@ -21,7 +22,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, Sealed, encode, seal};
 pub use blaze_tier::Names;
-use blaze_tier::{Arch, CallClobbers, Machine, TierError};
+use blaze_tier::{Arch, CallClobbers, Machine, Named, Outside, RoutinePlaces, TierError};
 
 use crate::lower_stage_b::{
     StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
@@ -41,6 +42,8 @@ pub enum SinkBridgeError {
     Machine(TierError),
     Record(FormError),
     UnsupportedMachine(Machine),
+    OutlinedInternalFastCalls,
+    OutlinedHelpersRequireBundle,
     PointerWidth(u32),
     SinkBlock { expected: Block, actual: Block },
     SinkSlot { expected: SlotId, actual: SlotId },
@@ -392,12 +395,34 @@ pub struct ColdStageBEmission<'a> {
     pub stats: DirectIselStats,
 }
 
+pub struct OutlinedCodeRecord<'a> {
+    pub kind: crate::opt::OutlinedKind,
+    /// The helper's link name, carried by the tier's `Named::Symbol` variant.
+    pub symbol: Named<'static>,
+    pub record: Sealed<'a>,
+    place: u32,
+}
+
 pub struct HotStageBEmission<'a> {
     pub record: Sealed<'a>,
+    /// Bind these records by symbol when placing the primary record.
+    pub outlined_records: Vec<OutlinedCodeRecord<'a>>,
     pub clobbers: CallClobbers,
     pub aegraph_stats: AegraphStats,
     pub stage_b_opt_stats: crate::opt::StageBOptStats,
     pub machine_stats: MIseStats,
+}
+
+impl<'a> HotStageBEmission<'a> {
+    /// Releases the emission and all of its helper records.
+    pub fn drop_with(self, alloc: Alloc<'a>) {
+        drop_outlined_records(self.outlined_records, alloc);
+    }
+}
+
+fn drop_outlined_records(mut records: Vec<OutlinedCodeRecord<'_>>, alloc: Alloc<'_>) {
+    records.clear();
+    records.drop_with(alloc);
 }
 
 pub enum StageBEmission<'a> {
@@ -413,8 +438,21 @@ impl<'a> StageBEmission<'a> {
         }
     }
 
-    pub fn encode_bzcode10(&self, out: &mut AVec<'_, u8>) {
+    /// Releases the emission and any outlined helper records.
+    pub fn drop_with(self, alloc: Alloc<'a>) {
+        match self {
+            Self::Hot(hot) => hot.drop_with(alloc),
+            Self::Cold(_) => {}
+        }
+    }
+
+    /// Encodes a standalone record. Emissions with helpers require symbol binding.
+    pub fn encode_bzcode10(&self, out: &mut AVec<'_, u8>) -> Result<(), SinkBridgeError> {
+        if matches!(self, Self::Hot(hot) if !hot.outlined_records.is_empty()) {
+            return Err(SinkBridgeError::OutlinedHelpersRequireBundle);
+        }
         encode(self.record(), out);
+        Ok(())
     }
 }
 
@@ -531,7 +569,8 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         self.current = block;
     }
 
-    fn push_slot(&mut self, _: SlotRec) -> SlotId {
+    fn push_slot(&mut self, rec: SlotRec) -> SlotId {
+        self.eligible &= direct_slot_admitted(rec);
         let slot = SlotId(self.slots);
         self.slots += 1;
         slot
@@ -539,6 +578,7 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
 
     fn push_op(&mut self, _: Value, _: Op, _: Flags, ty: Ty, _: u32, _: &[u32], _: u32, _: u32) {
         self.tys.push(ty.0);
+        self.eligible = false;
     }
 
     fn push_op_with_tables(
@@ -546,8 +586,11 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         fixups: &[u32], _: u32, _: u32, tables: &LirTablesView<'_>,
     ) {
         self.tys.push(ty.0);
-        self.eligible = self.eligible
-            && direct_op_eligible(self.current, val, op, ty, data, extra, &self.tys, tables);
+        if !self.eligible {
+            return;
+        }
+        // The prepared direct path does not carry a TLS symbol directory.
+        self.eligible = direct_op_eligible(val, op, ty, data, extra, &self.tys, tables, false, None);
         if self.eligible {
             self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
         }
@@ -562,8 +605,9 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
     }
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
+        let view = tables.view();
         if !self.eligible || self.kinds.is_empty() || places.contains(&NONE)
-            || !direct_tables_eligible(&tables.view())
+            || !direct_tables_eligible(&view)
             || has_cycle(places, &self.edges, self.alloc)
         {
             return Ok(None);
@@ -589,7 +633,11 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
 /// Test the cold direct subset before replaying verified LIR into selection.
 /// The operand scan borrows the LIR columns. Only a layout-backward edge
 /// requires allocating scratch space to distinguish loops from acyclic CFGs.
-pub fn is_verified_lir_direct_eligible(lir: Verified<'_>, alloc: Alloc<'_>) -> bool {
+pub fn is_verified_lir_direct_eligible(
+    lir: Verified<'_>,
+    os: Option<blaze_tier::Os>,
+    alloc: Alloc<'_>,
+) -> bool {
     let view = lir.view();
     let tables = view.tables();
     if view.blocks() == 0 || !direct_tables_eligible(&tables) {
@@ -618,7 +666,7 @@ pub fn is_verified_lir_direct_eligible(lir: Verified<'_>, alloc: Alloc<'_>) -> b
                     (0, &view.extra[start..start + len])
                 }
             };
-            if !direct_op_eligible(block, val, op, view.ty(val), data, extra, view.tys, &tables) {
+            if !direct_op_eligible(val, op, view.ty(val), data, extra, view.tys, &tables, true, os) {
                 return false;
             }
         }
@@ -628,166 +676,44 @@ pub fn is_verified_lir_direct_eligible(lir: Verified<'_>, alloc: Alloc<'_>) -> b
 
 fn direct_tables_eligible(tables: &LirTablesView<'_>) -> bool {
     tables.head.ptr_bits == 64
-        && tables.head.attrs & FnAttrs::NAKED == 0
-        && direct_c_signature(tables, SigId(tables.head.sig))
-        && !tables.compound_tys.iter().copied().any(soft_float)
-        && tables.sig_params.iter().all(|param| direct_call_ty(Ty(param.ty)))
-}
-
-fn direct_c_signature(tables: &LirTablesView<'_>, id: SigId) -> bool {
-    tables.sigs.get(id.index()).is_some_and(|sig| {
-        sig.conv == Conv::C as u8 && sig.bits & SigRec::VARIADIC == 0
-    })
+        && tables.sigs.get(tables.head.sig as usize).is_some()
+        && direct_entry_admission(tables.head.attrs, tables.sig(SigId(tables.head.sig))).is_ok()
+        && tables.slots.iter().all(|&slot| direct_slot_admitted(slot))
+        && tables.compound_tys.iter().all(|&ty| direct_type_admitted(Ty(ty)))
+        && tables.sig_params.iter().all(|param| direct_type_admitted(Ty(param.ty)))
 }
 
 fn direct_op_eligible(
-    block: Block, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32],
-    tys: &[u16], tables: &LirTablesView<'_>,
+    val: Value, op: Op, ty: Ty, data: u32, extra: &[u32],
+    tys: &[u16], tables: &LirTablesView<'_>, has_tls: bool, os: Option<blaze_tier::Os>,
 ) -> bool {
     use blaze_lir::op::{Word, walk};
 
-    let value_ty = |word: u32| tys.get(word as usize).copied().map_or(Ty::NONE, Ty);
-    let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(word));
-    let data_ty = value_ty(data);
-    let permits_vectors = match op {
-        Op::Load | Op::Store | Op::Bitcast | Op::Icmp | Op::Select
-        | Op::Param | Op::Freeze | Op::Uninit | Op::Jump | Op::Br | Op::Switch
-        | Op::Vconst | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Bitmask => true,
-        _ => direct_vector_alu(op, ty),
-    };
-    if !cold_direct_op(op) || soft_float(ty.0) || (ty.is_vector() && !permits_vectors) {
+    let value_ty = |v: Value| tys.get(v.index()).copied().map_or(Ty::NONE, Ty);
+    if direct_op_admission(op, ty, data, extra, value_ty, has_tls).is_err() {
         return false;
     }
-    let supported = match op {
-        // These are Data(Value) conversions. Load and Store use the selector's
-        // supported value types, which includes Q128 and excludes lane masks.
-        Op::Sext | Op::Zext => direct_integer(data_ty) && direct_wide_integer(ty),
-        Op::Trunc => direct_wide_integer(data_ty) && direct_integer(ty),
-        Op::Load => direct_mem_ty(ty),
-        Op::Store => direct_mem_ty(operand_ty(0)),
-        Op::Bitcast => (direct_q128(data_ty) && direct_q128(ty))
-            || (direct_scalar(data_ty) && direct_scalar(ty)),
-        Op::Icmp => direct_wide_integer(operand_ty(1))
-            || (direct_vector128(operand_ty(1)) && direct_mask(ty)),
-        Op::Select => operand_ty(0) == Ty::I1 && direct_mem_ty(ty),
-        Op::Param if ty.is_vector() => block != Block(0) && direct_vector_reg(ty),
-        Op::Freeze | Op::Uninit if ty.is_vector() => direct_vector_reg(ty),
-        Op::Vconst => direct_vector128(ty),
-        Op::Splat | Op::Insert => direct_splat(ty),
-        Op::Extract => direct_splat(operand_ty(0)),
-        Op::Bitmask => direct_mask(data_ty),
-        Op::Shuffle => direct_vector128(ty)
-            && operand_ty(0) == ty && operand_ty(1) == ty
-            && matches!(ty.lanes(), 1 | 2 | 4 | 8 | 16)
-            && extra.get(3..).is_some_and(|mask| {
-                mask.len() == ty.lanes() as usize && mask.iter().all(|&lane| lane < 2 * ty.lanes())
-            }),
-        Op::Switch => direct_wide_integer(operand_ty(0)),
-        // The prepared direct path does not carry a TLS symbol directory.
-        Op::TlsAddr => false,
-        _ => true,
-    };
-    supported && match op.info().layout {
-        Layout::Data(Field::Value) => data < val.0 && (!data_ty.is_vector() || (permits_vectors && direct_vector_reg(data_ty))),
+    match op.info().layout {
+        Layout::Data(Field::Value) => data < val.0,
         Layout::Extra(fields) => {
             let mut supported = true;
             let walked = walk(extra, fields, ty, tys, &mut |word| {
                 match word {
-                    Word::Value(v) => {
-                        let operand = value_ty(v);
-                        supported &= v < val.0 && (!operand.is_vector()
-                            || (permits_vectors && direct_vector_reg(operand)));
+                    Word::Value(v) => supported &= v < val.0,
+                    Word::Of(Field::Sig, sig) => {
+                        let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
+                        supported &= tables.sigs.get(sig as usize).is_some()
+                            && direct_call_admission(tables.sig(SigId(sig)), tail, tables, os).is_ok();
                     }
-                    Word::Of(Field::Sig, sig) if matches!(
-                        op, Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect
-                    ) => {
-                        supported &= tables.sigs.get(sig as usize).is_some_and(|row| {
-                            row.conv == Conv::C as u8 && row.bits & SigRec::VARIADIC == 0
-                        }) && {
-                            let sig = tables.sig(SigId(sig));
-                            sig.params.iter().chain(sig.rets).all(|p| direct_call_ty(Ty(p.ty)))
-                                && (sig.rets.len() <= 1 || sig.rets.iter().all(|p| Ty(p.ty) != Ty::I128))
-                        };
-                    }
-                    _ => {}
+                    Word::Block(_) | Word::Of(..) => {}
                 }
                 Ok::<(), core::convert::Infallible>(())
             });
             supported && walked.is_ok_and(|words| words == extra.len())
         }
-        _ => true,
+        Layout::None | Layout::Data(_) => true,
     }
 }
-
-fn direct_integer(ty: Ty) -> bool {
-    matches!(ty, Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR)
-}
-
-fn direct_wide_integer(ty: Ty) -> bool {
-    direct_integer(ty) || ty == Ty::I128
-}
-
-fn direct_scalar(ty: Ty) -> bool {
-    direct_integer(ty) || matches!(ty, Ty::F32 | Ty::F64)
-}
-
-fn direct_call_ty(ty: Ty) -> bool {
-    direct_scalar(ty) || ty == Ty::I128
-}
-
-fn direct_vector128(ty: Ty) -> bool {
-    ty.form() == Form::Vector && ty.bits(64) == 128
-}
-
-fn direct_q128(ty: Ty) -> bool {
-    ty == Ty::I128 || direct_vector128(ty)
-}
-
-fn direct_mem_ty(ty: Ty) -> bool {
-    direct_scalar(ty) || direct_q128(ty)
-}
-
-fn direct_mask(ty: Ty) -> bool {
-    ty.form() == Form::Vector && ty.lane() == Ty::I1 && matches!(ty.lanes(), 2 | 4 | 8 | 16)
-}
-
-fn direct_vector_reg(ty: Ty) -> bool {
-    direct_vector128(ty) || direct_mask(ty)
-}
-
-fn direct_splat(ty: Ty) -> bool {
-    direct_vector128(ty)
-        && matches!(ty.lane(), Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128 | Ty::PTR | Ty::F32 | Ty::F64)
-}
-
-fn direct_vector_alu(op: Op, ty: Ty) -> bool {
-    if direct_mask(ty) {
-        return matches!(op, Op::And | Op::Or | Op::Xor | Op::Not);
-    }
-    if !direct_splat(ty) {
-        return false;
-    }
-    match ty.lane() {
-        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::PTR => matches!(
-            op,
-            Op::Add | Op::Sub | Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat
-            | Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax
-            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Neg | Op::Shl | Op::Lshr | Op::Ashr
-        ),
-        Ty::F32 | Ty::F64 => matches!(
-            op,
-            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Fneg | Op::Fabs | Op::Sqrt
-            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-        ),
-        _ => false,
-    }
-}
-
-fn soft_float(ty: u16) -> bool {
-    use blaze_lir::ty::Scalar;
-    matches!(Ty(ty).elem(), Scalar::F16 | Scalar::F128)
-}
-
 fn has_cycle(places: &[u32], edges: &[(Block, Block)], alloc: Alloc<'_>) -> bool {
     if edges.iter().all(|&(from, to)| places[from.index()] < places[to.index()]) {
         return false;
@@ -1021,7 +947,16 @@ fn optimize_stage_b<'a>(
     air: &impl AirLirStream,
     arch: Arch,
     alloc: Alloc<'a>,
-) -> Result<(Func<Alloc<'a>>, AegraphStats, crate::opt::StageBOptStats), SinkBridgeError> {
+) -> Result<(crate::opt::StageBOptOutput<'a>, AegraphStats), SinkBridgeError> {
+    optimize_stage_b_with_toggles(air, arch, crate::opt::StageBPassToggles::default(), alloc)
+}
+
+pub fn optimize_stage_b_with_toggles<'a>(
+    air: &impl AirLirStream,
+    arch: Arch,
+    toggles: crate::opt::StageBPassToggles,
+    alloc: Alloc<'a>,
+) -> Result<(crate::opt::StageBOptOutput<'a>, AegraphStats), SinkBridgeError> {
     let materialized;
     let view = if let Some(verified) = air.verified_lir() {
         verified.view()
@@ -1031,9 +966,30 @@ fn optimize_stage_b<'a>(
     };
     let optimized = aegraph_optimize(view, AegraphOpts::new(true), alloc)
         .map_err(SinkBridgeError::Simplify)?;
-    let stage_b = crate::opt::optimize_stage_b_default(optimized.func.view(), arch, alloc)
+    let config = crate::opt::StageBOptConfig::for_arch(arch, crate::opt::OptLevel::O3);
+    let stage_b = crate::opt::optimize_stage_b_pipeline_with_toggles(optimized.func.view(), &config, toggles, alloc)
         .map_err(SinkBridgeError::StageBOpt)?;
-    Ok((stage_b.func, optimized.stats, stage_b.stats))
+    Ok((stage_b, optimized.stats))
+}
+
+struct OutlinedNames<'n> {
+    names: &'n dyn Names,
+    records: &'n [OutlinedCodeRecord<'n>],
+}
+
+impl Names for OutlinedNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        if let Outside::Func(place) = of
+            && let Some(helper) = self.records.iter().find(|helper| helper.place == place)
+        {
+            return Some(helper.symbol);
+        }
+        self.names.name(of)
+    }
+
+    fn routines(&self) -> RoutinePlaces {
+        self.names.routines()
+    }
 }
 
 pub fn emit_stage_b_hot_func_sink<'a>(
@@ -1043,14 +999,77 @@ pub fn emit_stage_b_hot_func_sink<'a>(
     alloc: Alloc<'a>,
 ) -> Result<HotStageBEmission<'a>, SinkBridgeError> {
     check_machine(air, opts.machine)?;
-    let (func, aegraph_stats, stage_b_opt_stats) =
-        optimize_stage_b(air, opts.machine.arch, alloc)?;
+    let (stage_b, aegraph_stats) = optimize_stage_b(air, opts.machine.arch, alloc)?;
+    let crate::opt::StageBOptOutput { func, stats: stage_b_opt_stats, outlined_helpers, .. } = stage_b;
+    let outlined_helpers = LinearGuard::new(
+        outlined_helpers,
+        |helpers| crate::opt::drop_outlined_helpers(helpers, alloc),
+    );
     let verified = verify_in(func.view(), alloc).map_err(SinkBridgeError::Verify)?;
     opts.fast_mode = false;
+    let mut outlined_records = LinearGuard::new(
+        with alloc = alloc { Vec::new() },
+        |records| drop_outlined_records(records, alloc),
+    );
+    if !outlined_helpers.is_empty() {
+        // Outlining changes instruction indices in both the primary body and its helpers.
+        if !opts.internal_fast_calls.is_empty() {
+            return Err(SinkBridgeError::OutlinedInternalFastCalls);
+        }
+        opts.call_clobbers = &[];
+        let helper_opts = MIseOpts { internal_fast: false, ..opts };
+        let mut bytes = AVec::new_in(alloc);
+        // The tier exposes the symbol through its record API, while its type lives
+        // in blaze-code. Use an inferred symbol and replace its bytes with the digest.
+        let mut symbol_record = blaze_tier::Emitted::new_in(alloc);
+        let seed = symbol_record.outside("blaze-air/outlined-helper");
+        let mut link_symbol = symbol_record.targets[seed as usize].symbol;
+        for helper in outlined_helpers.as_slice() {
+            // The outlining pass excludes calls to synthesized helpers from extracted regions.
+            let body = verify_in(helper.func.view(), alloc).map_err(SinkBridgeError::Verify)?;
+            let (emitted, _, _) = emit_mfunc_ssa_a64(body, names, helper_opts, alloc)
+                .map_err(SinkBridgeError::Machine)?;
+            let record = seal(emitted).map_err(SinkBridgeError::Record)?;
+            let mut symbol = Hasher::new("blaze-air/outlined-helper");
+            symbol.update(&helper.ref_id.0.to_le_bytes());
+            match helper.kind {
+                crate::opt::OutlinedKind::FastPathSlow => {
+                    symbol.update(&[0]);
+                }
+                crate::opt::OutlinedKind::SeseCold(index) => {
+                    symbol.update(&[1]).update(&index.to_le_bytes());
+                }
+            }
+            // RefIds are local to a function. Include the canonical record so distinct
+            // helper bodies and external bindings cannot share a symbol by construction.
+            bytes.clear();
+            encode(&record, &mut bytes);
+            symbol.update(bytes.as_slice());
+            link_symbol.0 = symbol.finish().0;
+            let place = func.refs[helper.ref_id.index()].place;
+            with alloc = alloc {
+                outlined_records.push(OutlinedCodeRecord {
+                    kind: helper.kind,
+                    symbol: Named::Symbol(link_symbol),
+                    record,
+                    place,
+                });
+            }
+        }
+    }
+    let outlined_names = OutlinedNames { names, records: outlined_records.as_slice() };
+    let names = if outlined_records.is_empty() { names } else { &outlined_names };
     let (emitted, clobbers, machine_stats) = emit_mfunc_ssa_a64(verified, names, opts, alloc)
         .map_err(SinkBridgeError::Machine)?;
     let record = seal(emitted).map_err(SinkBridgeError::Record)?;
-    Ok(HotStageBEmission { record, clobbers, aegraph_stats, stage_b_opt_stats, machine_stats })
+    Ok(HotStageBEmission {
+        record,
+        outlined_records: LinearGuard::dismiss(outlined_records),
+        clobbers,
+        aegraph_stats,
+        stage_b_opt_stats,
+        machine_stats,
+    })
 }
 
 pub fn emit_stage_b_to_tier<'a>(
@@ -1090,7 +1109,7 @@ mod tests {
     use blaze_lir::func::{Conv, RefKind, SlotKind};
     use blaze_own::testing::heap;
     use blaze_sim::{Broken, Config, Planted, Tape};
-    use blaze_tier::{Named, Os, Outside, RoutinePlaces};
+    use blaze_tier::Os;
 
     struct FixtureNames;
 
@@ -1429,12 +1448,13 @@ mod tests {
 
         for emission in [&cold, &hot] {
             let mut bytes = AVec::new_in(alloc);
-            emission.encode_bzcode10(&mut bytes);
+            emission.encode_bzcode10(&mut bytes).expect("encode standalone record");
             let reopened = blaze_tier::record::read(&bytes).expect("open emitted bzcode10");
             assert_eq!(reopened.code(), &*emission.record().record().code);
         }
-        let (optimized, _, _) =
+        let (optimized, _) =
             optimize_stage_b(&verified, MACHINE.arch, alloc).expect("optimize XOR fixture");
+        let optimized = optimized.drop_helpers_with(alloc);
 
         let rich = rich_fixture(alloc);
         assert!(rich.stats().ssa_promoted_locals > 0);
@@ -1510,6 +1530,9 @@ mod tests {
             }
             Ok(())
         });
+        hot.drop_with(alloc);
+        cold.drop_with(alloc);
+        rich_hot.drop_with(alloc);
     }
 
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]

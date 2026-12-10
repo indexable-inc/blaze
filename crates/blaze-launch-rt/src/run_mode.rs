@@ -73,6 +73,7 @@
 
 use core::fmt;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::thread;
 
 use blaze_code::datum::{self, DatumError, DatumView, FillError, Place as DatumPlace};
 use blaze_code::eh::{self, EhError, Entry, Placed};
@@ -97,6 +98,145 @@ use blaze_run::{CodeRef, FindingsRef, Nanos, SlotId, ThreadId, Why};
 use crate::code_unwind::{self, Step};
 use crate::guarded::{Covariant, Guarded, guard};
 use crate::native_lib::{NativeError, PATH_MOST, RecordFiles};
+
+/// Minimum stack headroom (32 MiB) guaranteed for JIT guest execution so large fast-tier JIT
+/// frames or deep recursive passes (such as `blaze-scripts ratchets`, AST/MIR walkers) do not
+/// hit macOS's tiny 8 MiB default main-thread stack guard (`si_addr == sp`).
+pub const JIT_MIN_STACK_BYTES: usize = 32 << 20;
+/// Dedicated stack size (64 MiB) requested via `RLIMIT_STACK` on Linux or a scoped entry thread
+/// when the calling thread has less than [`JIT_MIN_STACK_BYTES`] (macOS's 8 MiB main thread).
+pub const JIT_ENTRY_STACK_BYTES: usize = 64 << 20;
+
+/// Raises the soft `RLIMIT_STACK` up to `min(JIT_ENTRY_STACK_BYTES, rlim_max)` on Linux where
+/// raising `RLIMIT_STACK` grows the main thread's stack ceiling immediately. Never lowers an
+/// already-larger limit and never fails startup if the kernel refuses; returns whether the soft
+/// limit was raised.
+pub fn ensure_jit_rlimit_stack() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let target = u64::try_from(JIT_ENTRY_STACK_BYTES).unwrap_or(u64::MAX);
+        if let Ok(cur) = blaze_sys::linux::host::prlimit64(0, blaze_sys::linux::host::Resource::STACK, None)
+            && cur.rlim_cur != blaze_sys::linux::host::RLIM_INFINITY
+            && cur.rlim_cur < target
+        {
+            let raised = if cur.rlim_max == blaze_sys::linux::host::RLIM_INFINITY {
+                target
+            } else {
+                target.min(cur.rlim_max)
+            };
+            if raised > cur.rlim_cur {
+                let next = blaze_sys::linux::host::Rlimit { rlim_cur: raised, rlim_max: cur.rlim_max };
+                return blaze_sys::linux::host::prlimit64(
+                    0,
+                    blaze_sys::linux::host::Resource::STACK,
+                    Some(&next),
+                )
+                .is_ok();
+            }
+        }
+    }
+    false
+}
+
+/// Returns the calling thread's effective stack size in bytes (`None` when unavailable).
+pub fn current_thread_stack_bytes() -> Option<usize> {
+    #[cfg(target_os = "macos")]
+    {
+        blaze_sys::posix::thread::this_thread_stack()
+            .ok()
+            .map(|range| range.high.saturating_sub(range.low))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if blaze_sys::linux::sample::gettid() == blaze_sys::posix::thread::getpid() {
+            // The Linux main thread's `[stack]` VMA grows lazily on page faults up to `RLIMIT_STACK`.
+            return blaze_sys::linux::host::prlimit64(0, blaze_sys::linux::host::Resource::STACK, None)
+                .ok()
+                .map(|lim| {
+                    if lim.rlim_cur == blaze_sys::linux::host::RLIM_INFINITY {
+                        usize::MAX
+                    } else {
+                        usize::try_from(lim.rlim_cur).unwrap_or(usize::MAX)
+                    }
+                });
+        }
+        blaze_sys::posix::thread::this_thread_stack()
+            .ok()
+            .map(|range| range.high.saturating_sub(range.low))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Pure decision for whether guest entry execution must move onto a dedicated
+/// [`JIT_ENTRY_STACK_BYTES`] (64 MiB) thread:
+/// - `Handed::Comptime` stays on the calling thread (host-layer TLS is bound there).
+/// - `force_main` (`BLAZE_JIT_MAIN_THREAD=1`) keeps the OS main thread when explicitly requested.
+/// - Otherwise moves to a 64 MiB stack thread whenever the current stack is below
+///   [`JIT_MIN_STACK_BYTES`] (32 MiB), preventing macOS's 8 MiB main-thread stack overflow.
+pub(crate) fn should_use_large_entry_thread(
+    handed: &Handed,
+    current_stack_bytes: Option<usize>,
+    force_main: bool,
+) -> bool {
+    if matches!(handed, Handed::Comptime(_)) || force_main {
+        return false;
+    }
+    current_stack_bytes.is_some_and(|bytes| bytes < JIT_MIN_STACK_BYTES)
+}
+
+/// Reads an optional `"1"` opt-out flag (`BLAZE_JIT_MAIN_THREAD`) on the single initial thread
+/// before launcher worker threads start.
+fn jit_main_thread_forced() -> bool {
+    // SAFETY: static NUL-terminated C string read while single-threaded before worker spawn.
+    let ptr = unsafe { blaze_sys::posix::proc::getenv(c"BLAZE_JIT_MAIN_THREAD".as_ptr()) };
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` is a non-null NUL-terminated C string returned by `getenv`.
+    unsafe { core::ffi::CStr::from_ptr(ptr) }.to_bytes() == b"1"
+}
+
+/// Runs `f` on a dedicated [`JIT_ENTRY_STACK_BYTES`] (64 MiB) thread whenever the calling thread
+/// has less than [`JIT_MIN_STACK_BYTES`] (32 MiB) of stack headroom (e.g. macOS's 8 MiB default
+/// main thread) and `allow_large_thread` is true; otherwise runs `f` directly inline.
+pub fn run_with_jit_stack<F, R>(allow_large_thread: bool, f: F) -> Result<R, &'static str>
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    let _raised = ensure_jit_rlimit_stack();
+    let needs_large = allow_large_thread
+        && current_thread_stack_bytes().is_some_and(|bytes| bytes < JIT_MIN_STACK_BYTES);
+    if !needs_large {
+        return Ok(f());
+    }
+    thread::scope(|scope| {
+        let handle = thread::Builder::new()
+            .name("blaze-jit-main".to_owned())
+            .stack_size(JIT_ENTRY_STACK_BYTES)
+            .spawn_scoped(scope, f)
+            .map_err(|_| "failed to spawn 64 MiB JIT entry thread")?;
+        handle.join().map_err(|_| "64 MiB JIT entry thread panicked")
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn run_on_tiny_stack<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    thread::Builder::new()
+        .name("tiny-caller-test".to_owned())
+        .stack_size(1 << 20)
+        .spawn(f)
+        .expect("spawn tiny caller")
+        .join()
+        .expect("tiny caller thread must complete without stack overflow")
+}
 
 /// The exit status of a program blaze stopped: it could not build or start it, or stopped it
 /// at a function it cannot build (decision D86: what `env` and `timeout` use for the tool's
@@ -538,6 +678,10 @@ pub enum RunModeError {
     Unwound,
     /// The warm boot image (`BZBI01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
     BootImage { why: &'static str },
+    /// The self-contained bundle archive (`BZBA01`) failed structural decoding or integrity verification.
+    BundleArchive(blaze_launch::bundle_archive::BundleArchiveError),
+    /// An embedded native library inside a self-contained bundle could not be verified, materialized, or opened.
+    BundleNative(crate::bundle_native::BundleNativeError),
 }
 
 impl From<WireError> for RunModeError {
@@ -680,6 +824,12 @@ impl fmt::Display for RunModeError {
             }
             RunModeError::BootImage { why } => {
                 write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZBI01) failed: {why}")
+            }
+            RunModeError::BundleArchive(why) => {
+                write!(f, "bundle archive (BZBA01) failed: {why}")
+            }
+            RunModeError::BundleNative(why) => {
+                write!(f, "bundle native library failed: {why}")
             }
         }
     }
@@ -3882,6 +4032,14 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     let boot_image: Option<(&[u8], Option<&[u8]>)> = boot_image_len
         .and_then(|len| boot_image_buf.get(..len))
         .map(|path| (path, boot_image_digest));
+    // Raise Linux `RLIMIT_STACK` up to 64 MiB (safe, never lowers) and check stack headroom
+    // while still single-threaded before spawning `blaze-run-control`.
+    let _raised = ensure_jit_rlimit_stack();
+    let use_large_entry_thread = should_use_large_entry_thread(
+        &handed,
+        current_thread_stack_bytes(),
+        jit_main_thread_forced(),
+    );
     // Register the Linux `atexit` teardown barrier BEFORE any guest `dlopen`, initializers, or
     // `main` run so glibc's LIFO `__exit_funcs` stack executes all guest `atexit` handlers first
     // (with `blaze-run-control` still alive to resolve lazy stubs) and quiesces `blaze-run-control`
@@ -3892,7 +4050,7 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
     let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> = crate::sys::Handoff::new();
     let ready: crate::sys::Handoff<Ready> = crate::sys::Handoff::new();
     let open_bridge = eager_native.then_some((&open_ask, &open_ans));
-    std::thread::scope(|scope| {
+    thread::scope(|scope| {
         let control = std::thread::Builder::new()
             .name("blaze-run-control".to_owned())
             .spawn_scoped(scope, || control(raw, source, entry, native, boot_image, bind, alloc, open_bridge, &ready));
@@ -3909,68 +4067,97 @@ pub fn run<S: RecordSource + RecordFiles + Sync, B: Bind + Send>(
         // The wait "run mode: the entry's stub written": the control thread answers at once,
         // with the thunk or with why it has none (and then returns, so the scope's join ends).
         let (thunk, shared, loaded) = ready.take()?;
-        let me = match crate::threads::adopt(&shared) {
-            Ok(me) => me,
-            Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
-        };
-        let _exit_quiesce = shared.arm_exit_quiesce();
-        // The native library's initializers, on this first thread, after the entry is numbered
-        // and before it is called (native_lib.rs step 5): an executable's order. They may call
-        // Rust words: each is a slot's thunk, served by the control thread, already in its loop.
-        if let Some(loaded) = loaded {
-            if let Err(why) = crate::native_lib::run_inits_with(loaded, argc, argv) {
-                drop(me);
-                shared.stop();
-                let _ = control.join();
-                return Err(why);
-            }
+
+        struct SendEntry {
+            handed: Handed,
+            argv: *const *const core::ffi::c_char,
         }
-        let exit = call_entry_with(thunk, handed, argc, argv);
-        match (exit, end) {
-            (EntryExit::Returned(status), End::Exit | End::ExitOrReturnUnwound) => {
-                // Flush hot tier-up counters and real per-slot call-count heat to the parent
-                // socket before `exit(status)` tears down the process, so short CLIs (< 50 ms)
-                // emit `TierUpUp::Request` and `TierUpUp::Heat` reliably (Rule 18 bounded).
-                shared.flush_and_wait(core::time::Duration::from_millis(50));
-                // The main thread stays a mutator to the end: `exit` runs the program's
-                // `atexit` functions and TLS destructors, which are its code and may trigger
-                // demand-compilation through the live control thread.
-                core::mem::forget(me);
-                exit_guest(status)
-            }
-            (EntryExit::Unwound, End::Exit) => {
-                // An uncaught guest panic unwound out of the entry (for instance a failing
-                // `#[test]` entered via `Handed::Unit`): guest destructors and the guest panic
-                // hook have already run. End the process cleanly with `SIGABRT` rather than
-                // letting the guest exception cross into `std::thread::scope`'s host
-                // `catch_unwind` (whose `panic_unwind` has a different `CANARY` and aborts with
-                // `"Rust cannot catch foreign exceptions"`).
-                core::mem::forget(me);
-                crate::observe::abort_process()
-            }
-            (EntryExit::Returned(status), End::Return) => {
-                // Flush hot counters & real call counts before stopping the control thread.
-                shared.flush_and_wait(core::time::Duration::from_millis(50));
-                // The control thread's loop ends at `Stop` (no code is placed after it: the
-                // program's one thread has returned). The wait "run mode: the control thread
-                // stops" is the join; it is bounded by the loop's next event, at most the
-                // reader's tick away. The mappings stay: the process's owner ends it.
-                // The thread's end is told first, so the loop sees it before `Stop`.
-                drop(me);
-                shared.stop();
-                if control.join().is_err() {
-                    return Err(RunModeError::Thread { what: "control (it panicked while stopping)" });
+        // SAFETY: `handed` (`HostTableAt`) and `argv` (process-lifetime leaked argv) remain live
+        // and immutable while the outer thread blocks in `join()` inside `thread::scope`.
+        unsafe impl Send for SendEntry {}
+
+        let shared_ref = &shared;
+        let run_entry = move |entry_args: SendEntry| -> Result<EntryExit, RunModeError> {
+            let adopted = match crate::threads::adopt_scoped(shared_ref) {
+                Ok(adopted) => adopted,
+                Err(_) => stop_with(format_args!("blaze: the program could not start: pthread_key_create failed")),
+            };
+            let _exit_quiesce = shared_ref.arm_exit_quiesce();
+            // The native library's initializers, on this entry thread, after the entry is numbered
+            // and before it is called (native_lib.rs step 5): an executable's order. They may call
+            // Rust words: each is a slot's thunk, served by the control thread, already in its loop.
+            if let Some(loaded) = loaded {
+                if let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv) {
+                    drop(adopted);
+                    return Err(why);
                 }
-                Ok(status)
             }
-            (EntryExit::Unwound, End::Return | End::ExitOrReturnUnwound) => {
-                drop(me);
-                shared.stop();
-                if control.join().is_err() {
-                    return Err(RunModeError::Thread { what: "control (it panicked while stopping)" });
+            let exit = call_entry_with(thunk, entry_args.handed, argc, entry_args.argv);
+            match (exit, end) {
+                (EntryExit::Returned(status), End::Exit | End::ExitOrReturnUnwound) => {
+                    // Flush hot tier-up counters and real per-slot call-count heat to the parent
+                    // socket before `exit(status)` tears down the process, so short CLIs (< 50 ms)
+                    // emit `TierUpUp::Request` and `TierUpUp::Heat` reliably (Rule 18 bounded).
+                    shared_ref.flush_and_wait(core::time::Duration::from_millis(50));
+                    // The entry thread stays a mutator to the end: `exit` runs the program's
+                    // `atexit` functions and TLS destructors, which are its code and may trigger
+                    // demand-compilation through the live control thread.
+                    core::mem::forget(adopted);
+                    exit_guest(status)
                 }
-                Err(RunModeError::Unwound)
+                (EntryExit::Unwound, End::Exit) => {
+                    // An uncaught guest panic unwound out of the entry (for instance a failing
+                    // `#[test]` entered via `Handed::Unit`): guest destructors and the guest panic
+                    // hook have already run. End the process cleanly with `SIGABRT` rather than
+                    // letting the guest exception cross into `thread::scope`'s host
+                    // `catch_unwind` (whose `panic_unwind` has a different `CANARY` and aborts with
+                    // `"Rust cannot catch foreign exceptions"`).
+                    core::mem::forget(adopted);
+                    crate::observe::abort_process()
+                }
+                (EntryExit::Returned(status), End::Return) => {
+                    // Flush hot counters & real call counts before stopping the control thread.
+                    shared_ref.flush_and_wait(core::time::Duration::from_millis(50));
+                    // Leave the sampler and drop the mutator before signalling `control` to stop.
+                    drop(adopted);
+                    Ok(EntryExit::Returned(status))
+                }
+                (EntryExit::Unwound, End::Return | End::ExitOrReturnUnwound) => {
+                    drop(adopted);
+                    Ok(EntryExit::Unwound)
+                }
             }
+        };
+
+        let entry_args = SendEntry { handed, argv };
+        let outcome = if use_large_entry_thread {
+            // macOS defaults the OS main thread to 8 MiB (non-growable post-exec), which large
+            // lazy-JIT frames or deep recursive passes (`blaze-scripts ratchets`) can overflow
+            // with `si_addr == sp`. Execute guest `main()` on a dedicated 64 MiB stack thread.
+            thread::scope(|entry_scope| {
+                let entry_thread = thread::Builder::new()
+                    .name("blaze-jit-main".to_owned())
+                    .stack_size(JIT_ENTRY_STACK_BYTES)
+                    .spawn_scoped(entry_scope, move || run_entry(entry_args));
+                match entry_thread {
+                    Ok(handle) => match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(RunModeError::Thread { what: "jit entry (panicked)" }),
+                    },
+                    Err(_) => Err(RunModeError::Thread { what: "jit entry (64 MiB stack)" }),
+                }
+            })
+        } else {
+            run_entry(entry_args)
+        };
+
+        shared.stop();
+        if control.join().is_err() {
+            return Err(RunModeError::Thread { what: "control (it panicked while stopping)" });
+        }
+        match outcome? {
+            EntryExit::Returned(status) => Ok(status),
+            EntryExit::Unwound => Err(RunModeError::Unwound),
         }
     })
 }
@@ -4104,9 +4291,11 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 /// nothing before tiers, piece 14), so a hang's report can say how many there were.
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
-/// Reads the entry symbol and calling convention of a verified bundle payload.
+/// Reads the entry symbol and calling convention of a verified `BZBA01` bundle archive payload.
 pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
-    let (flags, entry) = boot_image_rt::image_header(bytes)?;
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bytes)
+        .map_err(RunModeError::BundleArchive)?;
+    let (flags, entry) = boot_image_rt::image_header(archive.boot_image())?;
     let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
         0 => EntryForm::Unit,
         blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG => EntryForm::CMain,
@@ -4116,33 +4305,104 @@ pub fn bundle_start(bytes: &[u8]) -> Result<Start, RunModeError> {
     Ok(Start { entry, form })
 }
 
-/// Installs a complete BZBI01 image and runs its entry on the initial thread.
+/// Installs a complete `BZBA01` bundle archive (embedded native libraries + `BZBI01` boot image)
+/// and runs its entry on the initial thread.
 ///
-/// The caller checks the bundle digest before calling. The only outside symbols are
-/// those available in the process's loaded system libraries or owned by the launcher.
+/// The caller checks the outer `BZBUNDL1` digest before calling. Any embedded native libraries are
+/// verified by full 32-byte BLAKE3 digest, materialized into a user-private cache slot (or sealed
+/// Linux memfd), and opened before `BZBI01` rebasing so symbol resolution order matches `blaze run`.
 pub fn run_bundle(
     bytes: AVec<'_, u8>,
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
 ) -> Result<core::convert::Infallible, RunModeError> {
-    let (argc, argv) = match (start.form, handed) {
-        (EntryForm::CMain, Handed::CMain) => process_args(),
-        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => (0, core::ptr::null()),
+    let (entry_argc, entry_argv, init_argc, init_argv) = match (start.form, handed) {
+        (EntryForm::CMain, Handed::CMain) => {
+            let (argc, argv) = process_args();
+            (argc, argv, argc, argv)
+        }
+        (EntryForm::Unit, Handed::Unit) | (EntryForm::Hosted, Handed::Hosted(_)) => {
+            if cfg!(target_os = "linux") {
+                let (argc, argv) = process_args();
+                (0, core::ptr::null(), argc, argv)
+            } else {
+                (0, core::ptr::null(), 0, core::ptr::null())
+            }
+        }
         _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
     };
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(&bytes)
+        .map_err(RunModeError::BundleArchive)?;
     let unwind = personality::run_registry(queue)?;
     let alloc = queue.local();
     let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
-    boot_image_rt::load_image_bytes(&bytes, start.entry, &mut mode, &mut memory, true)?;
+
+    let opened_natives = crate::bundle_native::load_bundle_natives(
+        &archive,
+        blaze_launch::bundle_archive::host_target_triple(),
+        crate::bundle_native::DigestCheck::Verify,
+    )?;
+    let primary_native = if let Some(opened) = opened_natives {
+        memory.natives = Some(opened.natives);
+        opened.primary_index.zip(opened.primary_record)
+    } else {
+        None
+    };
+
+    boot_image_rt::load_image_bytes(archive.boot_image(), start.entry, &mut mode, &mut memory, true)?;
+
+    let loaded_inits = if let Some((primary_idx, primary_record)) = primary_native {
+        let entry = archive
+            .native(primary_idx)
+            .ok_or(RunModeError::BootImage { why: "BZBA01 primary native entry out of range" })?;
+        let mut word_slots: AVec<'_, crate::native_lib::NativeWordSlot> =
+            Vec::with_capacity_in(entry.word_count(), alloc);
+        for wi in 0..entry.word_count() {
+            let sym = entry
+                .word(wi)
+                .ok_or(RunModeError::BootImage { why: "BZBA01 native word out of range" })?;
+            let &word_slot = mode
+                .slots
+                .declared
+                .get(&sym)
+                .ok_or(RunModeError::BootImage { why: "BZBA01 native word symbol missing from BZBI01" })?;
+            word_slots.push(crate::native_lib::NativeWordSlot { slot: word_slot, is_new: false });
+        }
+        let mut natives = memory
+            .natives
+            .take()
+            .ok_or(RunModeError::BootImage { why: "BZBA01 native library handle missing before word binding" })?;
+        let loaded = match crate::native_lib::NativeLoad::start(
+            primary_record,
+            word_slots.as_slice(),
+            &mut natives,
+            &mut memory,
+        ) {
+            Ok(loaded) => loaded,
+            Err(RunModeError::Native(NativeError::Open { record })) => {
+                return Err(RunModeError::Native(crate::native_lib::open_refused(record, natives.said())));
+            }
+            Err(why) => return Err(why),
+        };
+        memory.natives = Some(natives);
+        Some(loaded)
+    } else {
+        None
+    };
+
     drop(bytes);
     drop(mode);
     drop(acts);
 
-    match call_entry_with(memory.thunk(slot), handed, argc, argv) {
+    if let Some(loaded) = loaded_inits {
+        crate::native_lib::run_inits_with(loaded, init_argc, init_argv)?;
+    }
+
+    match call_entry_with(memory.thunk(slot), handed, entry_argc, entry_argv) {
         EntryExit::Returned(status) => exit_guest(status),
         EntryExit::Unwound => crate::observe::abort_process(),
     }

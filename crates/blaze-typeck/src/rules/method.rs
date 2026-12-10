@@ -190,6 +190,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         // ("Coercion types": a fn item to a fn pointer) instead of making `F`
                         // the fn item's own type, which the field refuses (E0308).
                         self.on_soa_method_call(receiver, name)?;
+                        match pick.autoref {
+                            Autoref::Ref(Mutbl::Mut) => {
+                                self.smartcast_on_borrow(Mutbl::Mut, receiver)?;
+                            }
+                            Autoref::ByValue if pick.step == 0 && !matches!(self.view(recv), TyView::Ref(..)) => {
+                                self.smartcast_on_move(receiver)?;
+                            }
+                            Autoref::ByValue | Autoref::Ref(Mutbl::Not) | Autoref::ConstPtr => {}
+                        }
                         self.expected_inputs(f.expect, inputs, output, arg_ids)?;
                         self.start_args(f, e, arg_ids, inputs, output, 2, true)
                     }
@@ -718,7 +727,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.adjust.push((receiver, AdjustKind::Unsize, adjusted));
             }
         }
-        self.callees.push((e, pick.cand.item, args));
+        self.record_callee(e, pick.cand.item, args);
         self.check_convergent_callee(e, pick.cand.item)?;
         #[cfg(test)]
         let drop_clauses = self.plant == crate::machine::Plant::MethodClausesDropped;

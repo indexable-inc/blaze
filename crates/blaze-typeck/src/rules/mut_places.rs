@@ -76,7 +76,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn mut_places(&mut self) -> Result<(), Stop> {
         let shared_deref = AdjustKind::Deref { overloaded: Some(Mutbl::Not) };
         let any_deref = self.adjust.column::<1>().contains(&shared_deref);
-        let any_index = self.body.exprs.iter().any(|x| matches!(x, Expr::Index { .. }));
+        let any_index = self.expr_buckets.has(crate::expr_buckets::ExprArchetype::Index);
         if !any_deref && !any_index {
             return Ok(());
         }
@@ -315,7 +315,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         work.push(fp.pat);
                     }
                 }
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(false)

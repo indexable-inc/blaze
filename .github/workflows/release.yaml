@@ -106,21 +106,42 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu
-          path: dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.tar.xz*
+          path: |
+            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
+            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
+            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.bzsb01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu
-          path: dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.tar.xz*
+          path: |
+            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
+            dist/blaze-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
+            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.bzsb01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin
-          path: dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.tar.xz*
+          path: |
+            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
+            dist/blaze-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
+            dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
+            dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
+            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.bzsb01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == ''
@@ -138,7 +159,8 @@ jobs:
     timeout-minutes: 5
     env:
       BLAZE_RELEASE: ${{ needs.build.outputs.version }}
-      NAME: blaze-${{ needs.build.outputs.tag }}-x86_64-unknown-linux-gnu
+      TAG: ${{ needs.build.outputs.tag }}
+      TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -147,7 +169,7 @@ jobs:
         with:
           name: blaze-${{ needs.build.outputs.tag }}-x86_64-unknown-linux-gnu
           path: dist
-      - name: Verify and execute the packaged x86-64 compiler
+      - name: Verify single-file gzip stream and BZSB01 sysroot on x86-64
         run: |
           set -euo pipefail
           if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
@@ -160,12 +182,21 @@ jobs:
             sudo prlimit --pid "$$" --memlock=unlimited:unlimited
             ulimit -l unlimited
           fi
-          (cd dist && sha256sum -c "$NAME.tar.xz.sha256")
-          if ! command -v xz >/dev/null 2>&1; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends xz-utils
-          fi
-          tar -xJf "dist/$NAME.tar.xz"
-          bash .github/scripts/release-smoke.sh "$PWD/$NAME/blaze"
+          stage="$RUNNER_TEMP/smoke-bin"
+          mkdir -p "$stage"
+          for bin in blaze blaze-launcher blaze-fact-shim; do
+            base="${bin}-${TAG}-${TARGET}"
+            (cd dist && sha256sum -c "${base}.gz.sha256")
+            gzip -dc "dist/${base}.gz" > "$stage/${bin}"
+            want=$(awk '{print $1}' "dist/${base}.sha256")
+            got=$(sha256sum "$stage/${bin}" | awk '{print $1}')
+            [[ "$got" == "$want" ]] || { echo "::error::SHA-256 mismatch for ${bin}" >&2; exit 1; }
+            chmod 755 "$stage/${bin}"
+          done
+          sysroot="sysroot-${TAG}-${TARGET}.bzsb01"
+          (cd dist && sha256sum -c "${sysroot}.sha256")
+          timeout -k 10 120 "$stage/blaze" sysroot fetch --file "dist/${sysroot}" --target "$TARGET"
+          bash .github/scripts/release-smoke.sh "$stage/blaze"
 
   publish:
     needs: [build, smoke-x86_64]

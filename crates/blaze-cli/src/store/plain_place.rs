@@ -10,10 +10,10 @@
 //! [`Held<'m>`], whose bytes borrow the `Lent`, never the handle, so a later get (which may map
 //! another segment), a put (which may add a chunk) or a commit leaves them as they are.
 //!
-//! WRITES. A put is copied once into the arena; nothing touches the disk on the command's path,
-//! unless a checkpoint is due or the arena passes [`COMMIT_BYTES`]. While roots are staged,
-//! these flushes publish only payload segments under the command's lease. [`after_answer`]
-//! commits the remaining payloads and all staged roots in one manifest flip.
+//! WRITES. A put is copied once into the arena. When a checkpoint comes due or the arena
+//! passes [`COMMIT_BYTES`], a flush writes command-private mapped segments so the arena can
+//! be freed. [`after_answer`] publishes those segments, the remaining payloads, and all staged
+//! roots in one manifest flip.
 //!
 //! Generic over the driver (rule 78): the simulation in the tests, bstd's lent driver in the
 //! command (one driver a process: drive.md).
@@ -100,37 +100,37 @@ impl Joined {
 /// The store's effect tags on the lent driver (`PlainConfig::tags`).
 const STORE_TAGS: u64 = 1 << 50;
 
-/// Past this many uncommitted bytes in the arena, a put commits first.
-/// 32 MiB bounds the transient `Arena + lay_out` commit spike to ~64 MiB on large cold builds
+/// Past this many uncommitted bytes in the arena, a put stages the previous payloads first.
+/// 32 MiB bounds the transient `Arena + lay_out` spike to ~64 MiB on large cold builds
 /// while incremental edits (a few KB to a few MB) still commit once after the answer.
 pub(crate) const COMMIT_BYTES: u64 = 32 << 20;
 
-/// Answer-save batches share the same arena watermark as individual puts.
-pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = COMMIT_BYTES;
+/// Answer-save batches stage at this watermark.
+pub(crate) const ANSWER_BATCH_COMMIT_BYTES: u64 = 512 << 20;
 
 /// Minimum uncommitted arena size before a stage boundary (`flush_puts_if_large`) flushes eagerly
 /// so large cold-stage arenas (`Names`/`Heads`) free before the next stage allocates while tiny
 /// incremental edits stay in the shared `InArena` and commit once in `after_answer`.
-pub(crate) const STAGE_FLUSH_BYTES: u64 = 16 << 20;
+pub(crate) const STAGE_FLUSH_BYTES: u64 = COMMIT_BYTES;
 
-/// Uncommitted byte ceiling below which a zero-slice foreground `after_answer` commit runs
-/// directly on the calling thread (`Serial`) instead of fanning out onto the worker pool, avoiding
-/// thread-pool wake/join latency on 1-line incremental edits (~3-8 records, `< 256 KiB`) while
-/// preserving full parallel hashing/Bloom/TwoValues for larger cold commits.
+/// Uncommitted byte ceiling below which a zero-slice foreground `after_answer` commit with zero
+/// unmapped or unsealed prior segments runs directly on the calling thread (`Serial`) instead of
+/// passing `CxPar`, avoiding pool dispatch on tiny warm incremental edits (`< 256 KiB`) while
+/// never degenerating to single-threaded `check_parked_par` / `Verified::check_par` when any
+/// unmapped or unsealed segment exists.
 pub(crate) const SMALL_COMMIT_BYTES: u64 = 256 << 10;
 
 /// THE PUT PATH'S SEAM (blaze-cas plain/arena.rs, rule 78): where a reader finds a record this
-/// command put and has not committed. `AfterCommit` (today's): each phase commits its puts
+/// command put and has not staged. `AfterCommit`: each phase stages its puts
 /// (`CommandStore::commit_puts`) before the next phase's workers read them from a segment.
 /// `InArena`: the one copy a put makes is read in place by every reader and snapshot; a phase
-/// boundary is a checkpoint ([`PlainPlace::checkpoint`]: a commit only past [`COMMIT_BYTES`] or
+/// boundary is a checkpoint ([`PlainPlace::checkpoint`]: staging only past [`COMMIT_BYTES`] or
 /// [`CHECKPOINT_AGE_NS`]), and the commit after the answer writes the rest.
 pub(crate) const VISIBILITY: Visibility = Visibility::InArena { shared: blaze_mem::Kept(blaze_mem::Tag::Store) };
 
-/// Under `Visibility::InArena`, a phase boundary commits what is put when the oldest of it has
-/// waited this long (first value, accepted 2026-11-21): a command killed after a long phase
-/// keeps at most this much of its work uncommitted, while a command of a few seconds (an edit's
-/// check) writes ONE segment a namespace, after its answer. Only where a segment boundary falls
+/// Under `Visibility::InArena`, a phase boundary stages a batch once its oldest put has waited
+/// this long. A short incremental command generally writes one segment per namespace after
+/// its answer. Only where a segment boundary falls
 /// depends on it, never a record's bytes or key (blaze-cas plain/arena_tests.rs
 /// `checkpoints_at_any_points_give_the_same_records_and_answer_pointer`).
 pub(crate) const CHECKPOINT_AGE_NS: u64 = 30_000_000_000;
@@ -143,8 +143,12 @@ fn checkpoint_due(uncommitted: u64, waited_ns: u64, watermark: u64) -> bool {
 
 /// The stage-boundary flush rule (`checkpoint_tests` below): flush early at a stage boundary
 /// only when uncommitted puts have grown to at least [`STAGE_FLUSH_BYTES`].
-pub(crate) fn stage_flush_due(uncommitted: u64) -> bool {
-    uncommitted >= STAGE_FLUSH_BYTES
+fn stage_flush_due(uncommitted: u64, watermark: u64) -> bool {
+    uncommitted > 0 && uncommitted >= watermark
+}
+
+fn capped_watermark(watermark: u64, cap_bytes: u64) -> u64 {
+    watermark.min(cap_bytes / 2).max(1)
 }
 
 /// Why the store refused, by name (rule 19).
@@ -344,7 +348,7 @@ pub struct Counts {
     /// Segments mapped of those the head names.
     pub mapped: u32,
     pub named: u32,
-    /// Commits made on the command's path (the arena past [`COMMIT_BYTES`]).
+    /// Arena batches written on the command's path.
     pub commits: u32,
     pub segments_written: u32,
 }
@@ -366,14 +370,19 @@ pub struct PlainPlace<'m, D: Driver> {
 }
 
 impl<'m, D: Driver> PlainPlace<'m, D> {
-    /// A phase boundary under `Visibility::InArena`: a commit when what is put and not committed
+    /// A phase boundary under `Visibility::InArena`: stages the arena when it
     /// is past [`COMMIT_BYTES`], or has waited [`CHECKPOINT_AGE_NS`] since the first boundary
     /// that saw it; else nothing (the phase's records are read from the shared arena). Whether
-    /// it committed. Under `AfterCommit`, every boundary commits (today's).
+    /// it staged. Under `AfterCommit`, every boundary stages.
     pub fn checkpoint(&mut self) -> Result<bool, PlaceError> {
+        self.checkpoint_par(&Serial)
+    }
+
+    /// Parallel phase checkpoint.
+    pub fn checkpoint_par<P: Par>(&mut self, par: &P) -> Result<bool, PlaceError> {
         let uncommitted = self.lent.uncommitted_bytes();
         if self.lent.visibility() == Visibility::AfterCommit {
-            self.flush_intermediate_par(&Serial)?;
+            self.flush_intermediate_par(par)?;
             return Ok(true);
         }
         if uncommitted == 0 {
@@ -382,7 +391,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         let now = self.lent.wall_ns();
         let since = *self.aging_since.get_or_insert(now);
         if checkpoint_due(uncommitted, now.saturating_sub(since), self.watermark) {
-            self.flush_intermediate_par(&Serial)?;
+            self.flush_intermediate_par(par)?;
             return Ok(true);
         }
         Ok(false)
@@ -393,7 +402,10 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     }
 
     pub(crate) fn planted(lent: &'m Lent<D, StoreAlloc>, public_writer: bool, plant: PlacePlant) -> PlainPlace<'m, D> {
-        PlainPlace { lent, public_writer, plant, commits: 0, segments_written: 0, watermark: COMMIT_BYTES, aging_since: None }
+        PlainPlace {
+            lent, public_writer, plant, commits: 0, segments_written: 0,
+            watermark: capped_watermark(STAGE_FLUSH_BYTES, lent.cap_bytes()), aging_since: None,
+        }
     }
 
     /// Whether this machine is a trusted builder that may write [`Namespace::PUBLIC`].
@@ -443,33 +455,40 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         Ok(self.lent.with_bytes(&CasKey(key.0), |_tag, _ns, bytes| f(bytes))?)
     }
 
-    /// Commits uncommitted puts at a stage boundary only when they reach [`STAGE_FLUSH_BYTES`]
-    /// (16 MiB) — or past [`CHECKPOINT_AGE_NS`] via [`PlainPlace::checkpoint`], or always under
-    /// `Visibility::AfterCommit`. Frees large cold-stage arenas before the next stage allocates
-    /// while avoiding tiny intermediate segments and manifest flips on incremental edits (where
-    /// `Visibility::InArena` serves uncommitted puts in place across stages and [`after_answer`]
-    /// commits everything durably once). Returns `true` when a commit ran.
+    /// Stages arena puts at a stage boundary when they reach [`STAGE_FLUSH_BYTES`] or have
+    /// waited [`CHECKPOINT_AGE_NS`]. Under `Visibility::AfterCommit`, stages whenever the
+    /// arena has puts. Returns `true` when staging ran.
     pub fn flush_puts_if_large(&mut self) -> Result<bool, PlaceError> {
+        self.flush_puts_if_large_par(&Serial)
+    }
+
+    /// Parallel stage-boundary flush.
+    pub fn flush_puts_if_large_par<P: Par>(&mut self, par: &P) -> Result<bool, PlaceError> {
         let uncommitted = self.lent.uncommitted_bytes();
         if self.lent.visibility() == Visibility::AfterCommit {
             if uncommitted > 0 {
-                self.flush_intermediate_par(&Serial)?;
+                self.flush_intermediate_par(par)?;
                 return Ok(true);
             }
             return Ok(false);
         }
-        if stage_flush_due(uncommitted) {
-            self.flush_intermediate_par(&Serial)?;
+        if stage_flush_due(uncommitted, self.watermark) {
+            self.flush_intermediate_par(par)?;
             return Ok(true);
         }
-        self.checkpoint()
+        self.checkpoint_par(par)
     }
 
     /// Stage-boundary flush: delegates to [`PlainPlace::flush_puts_if_large`] so intermediate
     /// stages flush large (`>= STAGE_FLUSH_BYTES`) arenas while small edits stay in the shared
     /// `InArena` until [`after_answer`].
     pub fn flush_puts(&mut self) -> Result<(), PlaceError> {
-        let _ = self.flush_puts_if_large()?;
+        self.flush_puts_par(&Serial)
+    }
+
+    /// Parallel stage-boundary flush when the caller does not need its outcome.
+    pub fn flush_puts_par<P: Par>(&mut self, par: &P) -> Result<(), PlaceError> {
+        let _ = self.flush_puts_if_large_par(par)?;
         Ok(())
     }
 
@@ -575,6 +594,7 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         watermark: u64,
         par: &P,
     ) -> Result<usize, (usize, PlaceError)> {
+        let watermark = capped_watermark(watermark, lent.cap_bytes());
         let mut start = 0;
         while start < items.len() {
             if lent.uncommitted_bytes() > watermark {
@@ -753,11 +773,17 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
     }
 
     fn commit_intermediate<P: Par>(lent: &Lent<D, StoreAlloc>, par: &P) -> Result<Committed<StoreAlloc>, LentError> {
-        if lent.has_pending_roots() {
-            lent.flush_payloads_par(par)
-        } else {
-            lent.commit_par(par)
+        let cap = lent.cap_bytes();
+        if cap != u64::MAX
+            && lent.staged_bytes().saturating_add(lent.uncommitted_bytes()) > cap / 2
+        {
+            return if lent.has_pending_roots() {
+                lent.flush_payloads_par(par)
+            } else {
+                lent.commit_par(par)
+            };
         }
+        lent.stage_payloads_par(par)
     }
 
     fn note_commit(&mut self, committed: Committed<StoreAlloc>) {
@@ -766,9 +792,8 @@ impl<'m, D: Driver> PlainPlace<'m, D> {
         self.segments_written += u32::try_from(committed.segments.len()).unwrap_or(u32::MAX);
     }
 
-    /// A `Send + Sync` read-only snapshot of what is committed now, its list in `alloc`
-    /// (blaze-cas `Lent::snapshot_in`: every segment mapped first). The arena's puts not yet
-    /// committed are not in it.
+    /// A `Send + Sync` snapshot of committed and staged segments with its list in `alloc`.
+    /// Under `Visibility::InArena` it also sees the arena puts at the time of the snapshot.
     pub fn snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, PlaceError> {
         self.lent.snapshot_in(alloc).map_err(PlaceError::Snapshot)
     }
@@ -838,7 +863,7 @@ fn qos_now() -> Result<u32, PlaceError> {
 /// every copy a k-way merge streamed within blaze-cas `merge_holds_most`, 8 MiB of records,
 /// 1 MiB of index and 20 bytes an input at most at once); this
 /// command's lease let go of (its answer's roots, set before, keep what it made); the commit of
-/// what is left as one segment a namespace and ONE flip, which names the slice too; then, while
+/// what is left and the staged segments in one flip, which names the slice too; then, while
 /// blaze-cas `Plain::cleanup_goes_on` says so (only merges go on: a pruning slice ends the
 /// cleanup, and so does a sweep unless a namespace's merge is due next, which sweep mode plans
 /// before any sweep; so a cold build's dead records cost each command one slice),
@@ -857,15 +882,12 @@ fn qos_now() -> Result<u32, PlaceError> {
 /// - the fold: a size-tiered merge's copy (`stream_segment`), every byte of it hashed for its
 ///   footer's digest as it is written, records already committed included; its `map_all`
 ///   first (a parked segment of an earlier boot checked whole: a digest of every byte);
-/// - the commit: the arena's puts copied into one `Batch` a namespace (`Lent::commit`, a
-///   CRC-32C a record) and again into the layout (`lay_out`), the new segment's digest over
-///   all of it (`write_segment`, format.rs `seal_parts`), its writes, one flip; no sync
-///   unless durable;
+/// - the commit: the remaining arena puts copied into the layout, sealed and written, then
+///   published alongside the staged segments in one flip. The staged segments share one batch
+///   of barriers before the flip;
 /// - more slices: each a merge's copy (hashed as the fold's) and a flip of its own;
 /// - the seal: ONE `Effect::Barrier` (`F_BARRIERFSYNC`, Linux `fdatasync`) on EACH local
-///   segment of this boot not sealed yet (`Plain::seal`), this command's phase commits'
-///   (store.rs `commit_puts`) and a merge's copy among them, then one flip: the "fsync" calls
-///   of a store that is not durable are these.
+///   segment of this boot awaiting a seal (`Plain::seal`), then one flip.
 ///
 /// At [`AFTER_ANSWER_QOS`]: the class it ran at and the caller's are in [`AfterAnswer::qos`].
 pub fn after_answer<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u32) -> Result<AfterAnswer, PlaceError> {
@@ -895,7 +917,7 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
     #[cfg(not(target_os = "macos"))]
     let _ = lower_scoped;
     let cx = cx.span("store after answer");
-    // The put path's tally up to here: the phases' commits and every copy before the answer.
+    // The put path's tally up to here includes the phases' staging writes.
     let before = lent.put_tally();
     if slices > 0 {
         let _cx = cx.span("store after answer: fold a cleanup slice (map, merge copy hashed whole)");
@@ -910,10 +932,14 @@ fn after_answer_steps<D: Driver>(cx: &Cx, lent: &Lent<D, StoreAlloc>, slices: u3
     lent.release_lease();
     let committed = {
         let commit_cx = cx.span("store after answer: commit (batch copy, layout copy, segment digest, flip)");
-        if slices == 0 && lent.uncommitted_bytes() <= SMALL_COMMIT_BYTES {
-            // Fast foreground incremental commit: write only the small incremental segment + root
-            // delta manifest directly on the calling thread without waking worker threads, leaving
-            // index/tier compaction and exit-tail sealing to detached `blaze gc --background`.
+        if slices == 0
+            && lent.staged_segments_len() == 0
+            && lent.uncommitted_bytes() <= SMALL_COMMIT_BYTES
+            && !lent.has_unmapped_or_unsealed_segments()
+        {
+            // Fast foreground incremental commit: all existing segments are already mapped and
+            // sealed, so write only the small incremental segment + root delta manifest directly
+            // on the calling thread without waking worker threads.
             lent.commit_par(&Serial)?
         } else {
             let par = super::CxPar::new(&commit_cx);
@@ -1003,9 +1029,9 @@ mod checkpoint_tests {
         assert!(checkpoint_due(COMMIT_BYTES + 1, 0, COMMIT_BYTES), "past the bytes, at once");
         assert!(!checkpoint_due(COMMIT_BYTES, CHECKPOINT_AGE_NS - 1, COMMIT_BYTES), "at the bytes and under the age: not yet");
         assert!(checkpoint_due(1, CHECKPOINT_AGE_NS, COMMIT_BYTES), "one byte, waited the age");
-        assert!(!stage_flush_due(0), "zero bytes never triggers stage flush");
-        assert!(!stage_flush_due(STAGE_FLUSH_BYTES - 1), "below 16 MiB stays in shared arena");
-        assert!(stage_flush_due(STAGE_FLUSH_BYTES), "at 16 MiB flushes stage arena");
+        assert!(!stage_flush_due(0, STAGE_FLUSH_BYTES), "zero bytes never triggers stage flush");
+        assert!(!stage_flush_due(STAGE_FLUSH_BYTES - 1, STAGE_FLUSH_BYTES), "below the watermark stays in the shared arena");
+        assert!(stage_flush_due(STAGE_FLUSH_BYTES, STAGE_FLUSH_BYTES), "at the watermark stages the arena");
     }
 
     #[test]
@@ -1109,10 +1135,26 @@ mod qos_tests {
 
         let cfg2 = config(FileName::new("store").expect("a name"), &Settings::default(), Facts { boot: Some(2), nonce: 7778 }, alloc);
         let reopened = open(sim, cfg2, alloc).expect("reopen after small commit");
+        // Lazy reopen of an unsealed prior-boot segment MUST report unmapped/unsealed segments so
+        // `after_answer` passes `CxPar` rather than `&Serial` if verification is triggered.
+        assert!(
+            reopened.has_unmapped_or_unsealed_segments(),
+            "lazy reopen with unsealed prior-boot segment must not qualify for &Serial commit"
+        );
         for (k, expected) in items {
             let held = reopened.get(&blaze_cas::Key(k.0)).expect("get").expect("durable record");
             assert_eq!(held.bytes, expected);
         }
+        reopened.map_all().expect("map_all");
+        for _ in 0..2u8 {
+            if !reopened.seal_foreground().expect("seal_foreground") || !reopened.needs_seal() {
+                break;
+            }
+        }
+        assert!(
+            !reopened.has_unmapped_or_unsealed_segments(),
+            "once all segments are mapped and sealed, small commit may take &Serial fast path"
+        );
     }
 
     #[test]

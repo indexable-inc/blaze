@@ -18,6 +18,7 @@ doctest = false
 [dependencies]
 parser.workspace = true
 blaze-blake3.workspace = true
+blaze-comptime.workspace = true
 blaze-expand.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true

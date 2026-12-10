@@ -3,7 +3,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use pki_types::ServerName;
-use subtle::ConstantTimeEq;
 
 use super::client_conn::ClientConnectionData;
 use super::hs::{ClientContext, ClientHelloInput, ClientSessionValue};
@@ -1360,7 +1359,7 @@ impl State<ClientConnectionData> for ExpectFinished {
             .key_schedule
             .sign_server_finish(&handshake_hash);
 
-        let fin = match ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into()
+        let fin = match crate::ct::ct_eq(expect_verify_data.as_ref(), finished.bytes())
         {
             true => verify::FinishedMessageVerified::assertion(),
             false => {

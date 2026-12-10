@@ -27,7 +27,8 @@ use blaze_surface::{
 pub use crate::parser_edition;
 pub use crate::{
     Bodies, GenericsError, HeaderError, ImplHeader, body_paths, declared_lifetimes,
-    detect_blaze_extensions, impl_header, impl_may_dangle_params, nested, place_bytes, syntax_kind,
+    detect_blaze_extensions, impl_delegate_expr, impl_header, impl_may_dangle_params, nested,
+    place_bytes, syntax_kind,
     token_place,
 };
 pub use crate::{BpTree, BpTreeBuilder, BpTreeError, BpTreeView};
@@ -259,7 +260,18 @@ pub fn outline_auto_extensions<'a>(
     bodies: Bodies,
     alloc: Alloc<'a>,
 ) -> Outline<'a> {
-    outline_with_extensions(text, edition, bodies, detect_blaze_extensions(text), alloc)
+    outline_with_defaults(text, edition, bodies, Extensions::NONE, alloc)
+}
+
+/// Outlines a file with its unit's default extensions and the file's own attributes.
+pub fn outline_with_defaults<'a>(
+    text: &str,
+    edition: Edition,
+    bodies: Bodies,
+    defaults: Extensions,
+    alloc: Alloc<'a>,
+) -> Outline<'a> {
+    outline_with_extensions(text, edition, bodies, defaults.with(detect_blaze_extensions(text)), alloc)
 }
 
 /// [`outline_with`], its digests hashed by `C`: the seam [`SideBySide`] and its twin
@@ -743,13 +755,17 @@ mod extensions_tests {
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"2026.11\"]\nfn f() {}\n"),
-            Extensions::NONE
+            Extensions::ALL_BLAZE
         );
         assert_eq!(
             detect_blaze_extensions(
                 "#![blaze::edition = \"2026.11\"]\n#![blaze::compute]\nfn f() {}\n"
             ),
-            Extensions::COMPUTE,
+            Extensions::ALL_BLAZE,
+        );
+        assert_eq!(
+            detect_blaze_extensions("#![blaze::enum_literals]\nfn f() {}\n"),
+            Extensions::ENUM_LITERALS
         );
         assert_eq!(
             detect_blaze_extensions("#![blaze::edition = \"unknown\"]\nfn f() {}\n"),
@@ -790,6 +806,7 @@ mod extensions_tests {
             Extensions::COMPUTE,
             Extensions::NUMERIC,
             Extensions::SCHEDULE,
+            Extensions::ENUM_LITERALS,
             Extensions::BLAZE_2027,
         ];
         let surfaces = sets.map(|ext| {

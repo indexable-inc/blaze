@@ -1,0 +1,707 @@
+use core::time::Duration;
+
+use blaze_own::testing::heap as test_heap;
+use bstd::args::ArgList;
+use bstd::fs::{Content, Durable};
+use bstd::io::{Io, Limits, SimWorld};
+use bstd::mem::TASK_FRAME;
+use bstd::out::Out;
+use bstd::path::Path;
+use bstd::term::Tty;
+
+use super::{
+    AString, Alloc, Args, CliError, CodeDbHttpResponse, CodeDbQueryRequest, CodeDbQueryTransport,
+    Cx, ExecOutputFormat, MAX_EXEC_EXPR_BYTES, QueryStdin, QueryTransportError, ResponseBytes,
+    ResponseWireFormat, Status, classify_response_headers, command_with_transport_and_stdin,
+    resolve_opt_in_code_db_auth,
+};
+use crate::auth_command::run_login;
+use crate::store::remote_cas_client::with_remote_cas_session;
+
+const TOKEN: &str = "blz_tok_QUERY_TEST_SECRET";
+const ENDPOINT: &str = "https://pkg.ix.dev/orgs/acme";
+const EXEC_URL: &str = "https://pkg.ix.dev/_codedb/v1/orgs/acme/exec";
+const SAMPLE_SNAP_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+const SAMPLE_TAB_RESPONSE: &[u8] = b"canonical_path\tkind\nrun_order\tfn\n";
+const SAMPLE_JSON_RESPONSE: &[u8] = br#"{"ok":true,"org":"acme","format":"json","fuel_used":42,"fuel_limit":25000,"type":"table","columns":["canonical_path","kind"],"row_count":1,"rows":[{"canonical_path":"run_order","kind":"fn"}]}"#;
+
+struct ExpectedRequest {
+    body: &'static str,
+    format: ExecOutputFormat,
+}
+
+#[derive(Default)]
+struct RecordingTransport {
+    calls: usize,
+    expected: Option<ExpectedRequest>,
+    transport_err: Option<QueryTransportError>,
+    status: u16,
+    wire_format: Option<ResponseWireFormat>,
+    response: Option<&'static [u8]>,
+}
+
+impl CodeDbQueryTransport for RecordingTransport {
+    fn post(
+        &mut self,
+        _cx: &Cx,
+        request: &CodeDbQueryRequest<'_>,
+    ) -> Result<CodeDbHttpResponse, QueryTransportError> {
+        self.calls += 1;
+        let expected = self.expected.as_ref().expect("unexpected network call");
+        assert_eq!(request.url(), EXEC_URL);
+        assert_eq!(request.body(), expected.body);
+        assert_eq!(request.accept_header(), expected.format.accept_header());
+        let Ok(header) = request.token.authorization_header() else {
+            panic!("could not format authorization header");
+        };
+        assert_eq!(header.as_str(), std::format!("Authorization: Bearer {TOKEN}"));
+        assert!(!std::format!("{request:?}").contains(TOKEN));
+        assert!(!std::format!("{request}").contains(TOKEN));
+        #[cfg(feature = "fetch")]
+        {
+            let wire = request.to_http(test_heap().shared()).expect("HTTP request");
+            assert_eq!(wire.method, blaze_http::Method::Post);
+            assert!(wire.https_only);
+            assert_eq!(wire.url.as_str(), EXEC_URL);
+            assert_eq!(wire.body.as_slice(), request.body().as_bytes());
+            assert!(wire.headers.iter().any(|(name, value)| {
+                name.as_str() == "Content-Type" && value.as_str() == "application/json"
+            }));
+            assert!(wire.headers.iter().any(|(name, value)| {
+                name.as_str() == "Accept" && value.as_str() == expected.format.accept_header()
+            }));
+            assert!(wire.headers.iter().any(|(name, value)| {
+                name.as_str() == "Authorization"
+                    && Some(value.as_str()) == header.as_str().strip_prefix("Authorization: ")
+            }));
+            assert!(!std::format!("{wire:?}").contains(TOKEN));
+        }
+        if let Some(err) = self.transport_err {
+            return Err(err);
+        }
+        let status = if self.status == 0 { 200 } else { self.status };
+        let default_wire_format = if status == 200 {
+            match expected.format {
+                ExecOutputFormat::BlazeTab => ResponseWireFormat::BlazeTab,
+                ExecOutputFormat::Json => ResponseWireFormat::Json,
+            }
+        } else {
+            ResponseWireFormat::Json
+        };
+        let wire_format = self.wire_format.unwrap_or(default_wire_format);
+        let default_body = match expected.format {
+            ExecOutputFormat::BlazeTab => SAMPLE_TAB_RESPONSE,
+            ExecOutputFormat::Json => SAMPLE_JSON_RESPONSE,
+        };
+        let bytes = self.response.unwrap_or(default_body);
+        Ok(CodeDbHttpResponse {
+            status,
+            wire_format,
+            body: ResponseBytes::from_slice_in(bytes, test_heap().shared()),
+        })
+    }
+}
+
+struct RefusingStdin;
+
+impl QueryStdin for RefusingStdin {
+    fn read<'f>(&mut self, _alloc: Alloc<'f>) -> Result<AString<'f>, CliError> {
+        panic!("stdin must not be read for this invocation");
+    }
+}
+
+struct StaticStdin {
+    content: &'static str,
+    reads: usize,
+}
+
+impl StaticStdin {
+    fn new(content: &'static str) -> Self {
+        Self { content, reads: 0 }
+    }
+}
+
+impl QueryStdin for StaticStdin {
+    fn read<'f>(&mut self, alloc: Alloc<'f>) -> Result<AString<'f>, CliError> {
+        self.reads += 1;
+        Ok(AString::from_str_in(self.content, alloc))
+    }
+}
+
+fn args(argv: &[&str]) -> Args {
+    Args::from_list(ArgList::from_slices_in(argv, test_heap().shared()))
+}
+
+fn stdout(cx: &Cx, out: &Out, io: &Io) -> std::string::String {
+    out.flush(cx).expect("flush stdout");
+    std::string::String::from_utf8(io.script(|host| host.out.clone()).expect("stdout")).expect("utf8")
+}
+
+#[test]
+fn logged_out_shows_login_without_network_for_each_terminal_mode() {
+    for (tty, no_color) in [
+        (Tty::NotTerminal, false),
+        (Tty::Terminal(None), false),
+        (Tty::Terminal(None), true),
+    ] {
+        for (endpoint, token) in [
+            (None, None),
+            (Some(ENDPOINT), None),
+            (Some("https://pkg.ix.dev"), Some(TOKEN)),
+        ] {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.ttys[0] = tty;
+            if no_color {
+                world.env.push(("NO_COLOR".into(), "1".into()));
+            }
+            if let Some(endpoint) = endpoint {
+                world.env.push(("BLAZE_CODE_DB_URL".into(), endpoint.into()));
+            }
+            if let Some(token) = token {
+                world.env.push(("BLAZE_TOKEN".into(), token.into()));
+            }
+            let io = Io::simulated(world);
+            let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+            let fs = io.need_fs().expect("fs");
+            let out = io.need_out().expect("output");
+            let env = io.env();
+            let mut transport = RecordingTransport::default();
+            let mut stdin = RefusingStdin;
+            for argv in [&["blaze", "query"][..], &["blaze", "query", r#"callers("foo")"#]] {
+                let result = command_with_transport_and_stdin(
+                    &cx,
+                    &args(argv),
+                    &fs,
+                    env.as_ref(),
+                    &out,
+                    &mut transport,
+                    &mut stdin,
+                );
+                assert_eq!(result.expect("logged-out query"), Status::FAILED);
+            }
+            assert_eq!(transport.calls, 0);
+            let printed = stdout(&cx, &out, &io);
+            assert!(printed.contains("Connect to ix Code DB"));
+            assert!(printed.contains("blaze login --org '<ORG>' --url '<CODE_DB_URL>' --token '<TOKEN>'"));
+            assert!(printed.contains("BLAZE_CODE_DB_URL='<URL>/orgs/<ORG>' BLAZE_TOKEN='<TOKEN>' blaze query"));
+            assert!(printed.contains("FM-Index"));
+            assert!(printed.contains("/_codedb/v1/orgs/{org}/exec"));
+            assert!(!printed.contains(TOKEN));
+            if tty != Tty::NotTerminal && !no_color {
+                assert!(printed.contains('\u{1b}'));
+                assert!(!printed.contains('`'));
+            } else {
+                assert!(!printed.contains('\u{1b}'));
+            }
+        }
+    }
+}
+
+#[test]
+fn saved_login_and_environment_route_all_repl_queries_through_single_exec_endpoint() {
+    let queries: &[(&[&str], ExecOutputFormat, &str)] = &[
+        (
+            &[r#"failed_txs.where(|t| t.fail_kind == "BorrowError").take(10)"#],
+            ExecOutputFormat::BlazeTab,
+            r#"{"expr":"failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(10)","format":"blaze-tab"}"#,
+        ),
+        (
+            &[r#"callers("calc_fee").project("canonical_path", "kind")"#],
+            ExecOutputFormat::BlazeTab,
+            r#"{"expr":"callers(\"calc_fee\").project(\"canonical_path\", \"kind\")","format":"blaze-tab"}"#,
+        ),
+        (
+            &[r#"sigs().where(|s| s.kind == "struct").take(3)"#, "--json"],
+            ExecOutputFormat::Json,
+            r#"{"expr":"sigs().where(|s| s.kind == \"struct\").take(3)","format":"json"}"#,
+        ),
+        (
+            &["entropy()", "--fuel", "50000", "--branch", "main"],
+            ExecOutputFormat::BlazeTab,
+            r#"{"branch":"main","expr":"entropy()","format":"blaze-tab","fuel":50000}"#,
+        ),
+        (
+            &["drift()", "--json", "--snap-id", SAMPLE_SNAP_ID],
+            ExecOutputFormat::Json,
+            r#"{"expr":"drift()","format":"json","snap_id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+        ),
+        (
+            // Expressions starting with `{` are wrapped in the JSON envelope so ix never misparses them as an envelope.
+            &[r#"{ "a": 1 }"#],
+            ExecOutputFormat::BlazeTab,
+            r#"{"expr":"{ \"a\": 1 }","format":"blaze-tab"}"#,
+        ),
+    ];
+
+    for saved in [false, true] {
+        let mut world = SimWorld::new(2, Limits::USUAL);
+        if saved {
+            world.env.push(("HOME".into(), "/home".into()));
+        } else {
+            world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
+            world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
+        }
+        let io = Io::simulated(world);
+        let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("fs");
+        let out = io.need_out().expect("output");
+        let env = io.env();
+        if saved {
+            let login = args(&["blaze", "login", "--org", "acme", "--url", ENDPOINT, "--token", TOKEN]);
+            let mut rng = io.need_rng().expect("rng");
+            let result = run_login(&cx, &login, &fs, env.as_ref(), &mut rng, &out, test_heap());
+            assert_eq!(result.expect("save auth.json"), Status::OK);
+        }
+        with_remote_cas_session(
+            &cx, &fs, env.as_ref(), None, false, cx.frame(), test_heap(), |session| {
+                assert!(session.is_none(), "query credentials must not opt local builds into remote CAS");
+                Ok(())
+            },
+        )
+        .expect("local build cache mode");
+
+        let mut transport = RecordingTransport::default();
+        let mut stdin = RefusingStdin;
+        for &(query, format, body) in queries {
+            let mut argv = std::vec!["blaze", "query"];
+            argv.extend_from_slice(query);
+            transport.expected = Some(ExpectedRequest { body, format });
+            let result = command_with_transport_and_stdin(
+                &cx,
+                &args(&argv),
+                &fs,
+                env.as_ref(),
+                &out,
+                &mut transport,
+                &mut stdin,
+            );
+            assert_eq!(result.expect("query result"), Status::OK);
+        }
+        assert_eq!(transport.calls, queries.len());
+        let printed = stdout(&cx, &out, &io);
+        assert!(printed.contains("canonical_path\tkind\nrun_order\tfn\n"));
+        assert!(printed.contains(r#""format":"json""#));
+        assert!(!printed.contains(TOKEN));
+        assert!(!printed.contains("QUERY_TEST_SECRET"));
+    }
+}
+
+#[test]
+fn file_and_stdin_inputs_and_option_validation() {
+    let mut world = SimWorld::new(5, Limits::USUAL);
+    world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
+    world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
+    let io = Io::simulated(world);
+    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("fs");
+    let out = io.need_out().expect("output");
+    let env = io.env();
+
+    let script = "  failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(5)\n";
+    fs.root()
+        .publish(
+            &cx,
+            &Path::new("queries/borrow_errors.blz").expect("script path"),
+            Content::bytes(script.as_bytes()),
+            Durable::No,
+        )
+        .expect("write script");
+
+    let expected_body =
+        r#"{"expr":"failed_txs.where(|t| t.fail_kind == \"BorrowError\").take(5)","format":"blaze-tab"}"#;
+    let mut transport = RecordingTransport::default();
+    let mut refusing_stdin = RefusingStdin;
+
+    for argv in [
+        &["blaze", "query", "--file", "queries/borrow_errors.blz"][..],
+        &["blaze", "query", "-f", "./queries/borrow_errors.blz"][..],
+    ] {
+        transport.expected = Some(ExpectedRequest {
+            body: expected_body,
+            format: ExecOutputFormat::BlazeTab,
+        });
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &args(argv),
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut refusing_stdin,
+        );
+        assert_eq!(result.expect("file query"), Status::OK);
+    }
+    assert_eq!(transport.calls, 2);
+
+    // Omitted positional, `--file -`, and `-` all read from stdin.
+    let mut stdin = StaticStdin::new("  entropy()\n");
+    for (argv, format, body) in [
+        (
+            &["blaze", "query"][..],
+            ExecOutputFormat::BlazeTab,
+            r#"{"expr":"entropy()","format":"blaze-tab"}"#,
+        ),
+        (
+            &["blaze", "query", "--file", "-", "--json"][..],
+            ExecOutputFormat::Json,
+            r#"{"expr":"entropy()","format":"json"}"#,
+        ),
+        (
+            &["blaze", "query", "-"][..],
+            ExecOutputFormat::BlazeTab,
+            r#"{"expr":"entropy()","format":"blaze-tab"}"#,
+        ),
+    ] {
+        transport.expected = Some(ExpectedRequest { body, format });
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &args(argv),
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut stdin,
+        );
+        assert_eq!(result.expect("stdin query"), Status::OK);
+    }
+    assert_eq!(stdin.reads, 3);
+    assert_eq!(transport.calls, 5);
+
+    // Exact 32 KiB file succeeds (leading spaces trimmed before send); 32 KiB + 1 byte is refused.
+    let mut exact_limit = std::vec![b' '; MAX_EXEC_EXPR_BYTES - "entropy()".len()];
+    exact_limit.extend_from_slice(b"entropy()");
+    assert_eq!(exact_limit.len(), MAX_EXEC_EXPR_BYTES);
+    fs.root()
+        .publish(
+            &cx,
+            &Path::new("queries/exact_limit.blz").expect("exact path"),
+            Content::bytes(&exact_limit),
+            Durable::No,
+        )
+        .expect("write exact-limit script");
+    transport.expected = Some(ExpectedRequest {
+        body: r#"{"expr":"entropy()","format":"blaze-tab"}"#,
+        format: ExecOutputFormat::BlazeTab,
+    });
+    let ok_exact = command_with_transport_and_stdin(
+        &cx,
+        &args(&["blaze", "query", "--file", "queries/exact_limit.blz"]),
+        &fs,
+        env.as_ref(),
+        &out,
+        &mut transport,
+        &mut refusing_stdin,
+    );
+    assert_eq!(ok_exact.expect("exact 32 KiB script"), Status::OK);
+    assert_eq!(transport.calls, 6);
+
+    let over_limit = std::vec![b'a'; MAX_EXEC_EXPR_BYTES + 1];
+    fs.root()
+        .publish(
+            &cx,
+            &Path::new("queries/over_limit.blz").expect("over path"),
+            Content::bytes(&over_limit),
+            Durable::No,
+        )
+        .expect("write over-limit script");
+
+    // Invalid invocations are refused locally with zero extra network calls.
+    let calls_before = transport.calls;
+    let mut empty_stdin = StaticStdin::new("   \n\t ");
+    let invalid_cases: &[&[&str]] = &[
+        &["blaze", "query", "entropy()", "--file", "queries/borrow_errors.blz"],
+        &["blaze", "query", "--file", "queries/over_limit.blz"],
+        &["blaze", "query", "--file", "queries/bad\x1bname.blz"],
+        &["blaze", "query", "--file", TOKEN],
+        &["blaze", "query"],
+        &["blaze", "query", "   "],
+        &["blaze", "query", "entropy()", "--fuel", "0"],
+        &["blaze", "query", "entropy()", "--fuel", "100001"],
+        &["blaze", "query", "entropy()", "--fuel", "not-a-number"],
+        &["blaze", "query", "entropy()", "--branch", "../escape"],
+        &["blaze", "query", "entropy()", "--branch", "/main"],
+        &["blaze", "query", "entropy()", "--branch", "main/"],
+        &["blaze", "query", "entropy()", "--branch", "bad branch"],
+        &["blaze", "query", "entropy()", "--snap-id", "deadbeef"],
+        &["blaze", "query", "entropy()", "--snap-id", "0000000000000000000000000000000000000000000000000000000000000000"],
+        &["blaze", "query", "entropy()", "--snap-id", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"],
+    ];
+    for argv in invalid_cases {
+        let err = command_with_transport_and_stdin(
+            &cx,
+            &args(argv),
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut empty_stdin,
+        );
+        if let Err(ref e) = err {
+            assert!(!std::format!("{e}").contains(TOKEN));
+        }
+        match err {
+            Err(CliError::Usage(_)) => {}
+            other => panic!("expected usage error for {argv:?}, got {other:?}"),
+        }
+    }
+    assert_eq!(transport.calls, calls_before);
+}
+
+#[test]
+fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_leaking_token() {
+    let mut world = SimWorld::new(6, Limits::USUAL);
+    world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
+    world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
+    let io = Io::simulated(world);
+    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("fs");
+    let out = io.need_out().expect("output");
+    let env = io.env();
+
+    let tab_query = args(&["blaze", "query", "entropy()"]);
+    let json_query = args(&["blaze", "query", "entropy()", "--json"]);
+    let tab_body = r#"{"expr":"entropy()","format":"blaze-tab"}"#;
+    let json_body = r#"{"expr":"entropy()","format":"json"}"#;
+
+    let mut transport = RecordingTransport::default();
+    let mut stdin = RefusingStdin;
+
+    let error_cases: &[(u16, &[u8], &[&str])] = &[
+        (
+            401,
+            br#"{"error":"InvalidAuthToken","detail":"bearer token expired","api_index":"/_api/v1"}"#,
+            &["HTTP 401", "InvalidAuthToken", "bearer token expired", "blaze login"],
+        ),
+        (
+            403,
+            br#"{"ok":false,"error":"InsufficientScope","detail":"operation 'record_failed_tx' requires Scope::Deploy"}"#,
+            &["HTTP 403 InsufficientScope", "Scope::Deploy", "record_failed_tx"],
+        ),
+        (
+            403,
+            br#"{"error":"CrossTenantAccessDenied"}"#,
+            &["HTTP 403 CrossTenantAccessDenied", "acme", "blaze login"],
+        ),
+        (
+            422,
+            br#"{"ok":false,"error":"FuelExhausted","fuel_used":25000,"fuel_limit":25000,"detail":"deterministic execution fuel exhausted (25000/25000)"}"#,
+            &["HTTP 422 FuelExhausted", "25000/25000", "--fuel", ".take"],
+        ),
+        (
+            422,
+            br#"{"ok":false,"error":"ExecRowLimitExceeded","detail":"result table exceeded maximum row limit (8192)"}"#,
+            &["HTTP 422 ExecRowLimitExceeded", "8192", ".take"],
+        ),
+        (
+            400,
+            br#"{"ok":false,"error":"ExecParseError","detail":"line1\r\nline2\tforged"}"#,
+            &["HTTP 400", "ExecParseError", "line1 line2 forged"],
+        ),
+        (
+            401,
+            br#"{"error":"InvalidAuthToken","detail":"reflected \u0062lz_tok_QUERY_TEST_SECRET"}"#,
+            &["HTTP 401", "blaze login"],
+        ),
+    ];
+
+    for &(status, resp_body, needles) in error_cases {
+        let before_len = stdout(&cx, &out, &io).len();
+        transport.expected = Some(ExpectedRequest { body: tab_body, format: ExecOutputFormat::BlazeTab });
+        transport.status = status;
+        transport.wire_format = None;
+        transport.response = Some(resp_body);
+        transport.transport_err = None;
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &tab_query,
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut stdin,
+        );
+        assert_eq!(result.expect("http error status"), Status::FAILED);
+        let full = stdout(&cx, &out, &io);
+        let delta = &full[before_len..];
+        assert!(!delta.contains('\r'), "CR leaked on HTTP {status}:\n{delta:?}");
+        assert_eq!(delta.matches('\n').count(), 1, "error diagnostic must be single-line on HTTP {status}:\n{delta:?}");
+        for needle in needles {
+            assert!(delta.contains(needle), "status {status} output missing `{needle}`:\n{delta}");
+        }
+        assert!(!delta.contains(TOKEN), "token leaked on HTTP {status}:\n{delta}");
+        assert!(!delta.contains("QUERY_TEST_SECRET"), "secret leaked on HTTP {status}:\n{delta}");
+    }
+
+    // Header wire-format classification matches ix's Content-Type + X-Blaze-Format contract.
+    assert_eq!(
+        classify_response_headers(&[
+            ("Content-Type", "text/tab-separated-values; charset=utf-8"),
+            ("X-Blaze-Format", "blaze-tab"),
+        ]),
+        ResponseWireFormat::BlazeTab,
+    );
+    assert_eq!(
+        classify_response_headers(&[("Content-Type", "application/json")]),
+        ResponseWireFormat::Json,
+    );
+    assert_eq!(
+        classify_response_headers(&[("Content-Type", "text/html; charset=utf-8")]),
+        ResponseWireFormat::Other,
+    );
+    assert_eq!(
+        classify_response_headers(&[("Content-Type", "text/tab-separated-values; charset=utf-8")]),
+        ResponseWireFormat::Other,
+    );
+
+    // Unsafe or wrong-format 200 blaze-tab responses are refused.
+    transport.status = 200;
+    for (wire_format, unsafe_tab) in [
+        (ResponseWireFormat::BlazeTab, b"col\nblz_tok_QUERY_TEST_SECRET\n".as_slice()),
+        (ResponseWireFormat::BlazeTab, b"col\n\x1b[31mred\x1b[0m\n".as_slice()),
+        (ResponseWireFormat::BlazeTab, b"col\nval\roverwrite\n".as_slice()),
+        (ResponseWireFormat::BlazeTab, &[0xff, 0xfe, b'\n']),
+        (ResponseWireFormat::Json, SAMPLE_JSON_RESPONSE),
+        (ResponseWireFormat::Other, b"<html>proxy error</html>".as_slice()),
+    ] {
+        transport.expected = Some(ExpectedRequest { body: tab_body, format: ExecOutputFormat::BlazeTab });
+        transport.wire_format = Some(wire_format);
+        transport.response = Some(unsafe_tab);
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &tab_query,
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut stdin,
+        );
+        assert_eq!(result.expect("unsafe tab refusal"), Status::FAILED);
+    }
+
+    // Unsafe, wrong-format, or non-ok 200 JSON responses are refused.
+    for (wire_format, unsafe_json) in [
+        (ResponseWireFormat::Json, br#"{"ok":true,"token":"blz_tok_QUERY_TEST_SECRET"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"token":"\u0062lz_tok_QUERY_TEST_SECRET"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"\u0062lz_tok_QUERY_TEST_SECRET":true}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"ansi":"\u001b[31m"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":false,"error":"FuelExhausted"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"items":[]}"#.as_slice()),
+        (ResponseWireFormat::Json, b"not JSON".as_slice()),
+        (ResponseWireFormat::BlazeTab, SAMPLE_TAB_RESPONSE),
+        (ResponseWireFormat::Other, SAMPLE_JSON_RESPONSE),
+    ] {
+        transport.expected = Some(ExpectedRequest { body: json_body, format: ExecOutputFormat::Json });
+        transport.wire_format = Some(wire_format);
+        transport.response = Some(unsafe_json);
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &json_query,
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut stdin,
+        );
+        assert_eq!(result.expect("unsafe json refusal"), Status::FAILED);
+    }
+    transport.wire_format = None;
+
+    // Transport failures map cleanly without leaking credentials.
+    for err in [QueryTransportError::RequestFailed, QueryTransportError::TimedOut] {
+        transport.expected = Some(ExpectedRequest { body: tab_body, format: ExecOutputFormat::BlazeTab });
+        transport.transport_err = Some(err);
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &tab_query,
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut stdin,
+        );
+        assert_eq!(result.expect("transport error"), Status::FAILED);
+        assert!(!std::format!("{err} {err:?}").contains(TOKEN));
+    }
+
+    let printed = stdout(&cx, &out, &io);
+    assert!(printed.contains("invalid or unsafe blaze-tab response"));
+    assert!(printed.contains("invalid or unsafe JSON response"));
+    assert!(printed.contains("could not complete the Code DB request"));
+    assert!(printed.contains("Code DB request timed out"));
+    assert!(!printed.contains(TOKEN));
+    assert!(!printed.contains("QUERY_TEST_SECRET"));
+}
+
+#[test]
+fn manifests_exclude_local_code_db_crates() {
+    let manifests = [
+        ("workspace", include_str!("../../../../Cargo.toml")),
+        ("blaze-cli", include_str!("../../Cargo.toml")),
+        ("blaze-typeck", include_str!("../../../blaze-typeck/Cargo.toml")),
+    ];
+    for (name, manifest) in manifests {
+        for removed in [
+            "blaze-code-db",
+            "blaze_code_db",
+            "blaze-ws-query",
+            "blaze_ws_query",
+            "blaze-project",
+            "blaze_project",
+        ] {
+            assert!(!manifest.contains(removed), "{name} still references {removed}");
+        }
+    }
+}
+
+#[test]
+fn code_db_environment_token_is_scoped_to_its_org_and_origin() {
+    let mut world = SimWorld::new(3, Limits::USUAL);
+    world.env.push(("BLAZE_CODE_DB_URL".into(), ENDPOINT.into()));
+    world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
+    let io = Io::simulated(world);
+    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+    let env = io.env();
+    let fs = io.need_fs().expect("fs");
+    for (endpoint, has_token) in [
+        (ENDPOINT, true),
+        ("https://pkg.ix.dev/orgs/another", false),
+        ("https://another.example/orgs/acme", false),
+        ("https://pkg.ix.dev", false),
+    ] {
+        let auth = resolve_opt_in_code_db_auth(&cx, &fs, env.as_ref(), Some(endpoint), cx.frame())
+            .expect("resolve explicit endpoint")
+            .expect("explicit endpoint present");
+        assert_eq!(auth.bearer_token.is_some(), has_token);
+    }
+}
+
+#[test]
+fn plaintext_query_endpoint_is_refused_before_transport() {
+    let mut world = SimWorld::new(4, Limits::USUAL);
+    world.env.push(("BLAZE_CODE_DB_URL".into(), "http://localhost:8080/orgs/acme".into()));
+    world.env.push(("BLAZE_TOKEN".into(), TOKEN.into()));
+    let io = Io::simulated(world);
+    let cx = io.cx(Duration::from_secs(30), TASK_FRAME).expect("context");
+    let fs = io.need_fs().expect("fs");
+    let env = io.env();
+    let out = io.need_out().expect("output");
+    let mut transport = RecordingTransport::default();
+    let mut stdin = RefusingStdin;
+    let refused = command_with_transport_and_stdin(
+        &cx,
+        &args(&["blaze", "query", "entropy()"]),
+        &fs,
+        env.as_ref(),
+        &out,
+        &mut transport,
+        &mut stdin,
+    );
+    match refused {
+        Err(CliError::Usage(msg)) => {
+            assert_eq!(msg, "blaze query: the Code DB endpoint must use HTTPS");
+        }
+        other => panic!("expected HTTPS refusal, got {other:?}"),
+    }
+    assert_eq!(transport.calls, 0);
+}

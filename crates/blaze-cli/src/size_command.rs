@@ -1,0 +1,644 @@
+//! Binary section and symbol accounting. Only the command driver touches files or the terminal.
+
+mod demangle;
+mod formats;
+
+use core::cmp::{Ordering, Reverse};
+use core::fmt::Write as _;
+
+use blaze_cli_spec::blaze_app::BLAZE_APP;
+use blaze_own::{AString, AVec, Alloc, Heap};
+use blaze_report::frame::{self, Background, Caps, Choice, Colour, Form};
+use blaze_report::palette::{Depth, Ground, Token};
+use blaze_report::ui::{Theme, fmt_bytes};
+use bstd::Cx;
+use bstd::args::Args;
+use bstd::cli::{ParseOutcome, parse_in};
+use bstd::data::{Int, Map, Value};
+use bstd::entry::Status;
+use bstd::env::Env;
+use bstd::fs::{Content, Dir, Durable, Fs, ReadWrite};
+use bstd::mem::{Bytes, Frame, Tag};
+use bstd::out::Out;
+use bstd::path::Path;
+
+use crate::CliError;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    MachO,
+    Elf,
+    Pe32,
+    Pe32Plus,
+}
+
+impl Format {
+    fn label(self) -> &'static str {
+        match self {
+            Self::MachO => "Mach-O 64",
+            Self::Elf => "ELF 64",
+            Self::Pe32 => "PE32",
+            Self::Pe32Plus => "PE32+",
+        }
+    }
+
+    fn parse(label: &str) -> Option<Self> {
+        [Self::MachO, Self::Elf, Self::Pe32, Self::Pe32Plus]
+            .into_iter()
+            .find(|format| format.label() == label)
+    }
+}
+
+struct Row<'a> {
+    name: AString<'a>,
+    section: AString<'a>,
+    bytes: u64,
+}
+
+impl Row<'_> {
+    fn key(&self) -> (&str, &str) {
+        (self.section.as_str(), self.name.as_str())
+    }
+}
+
+struct SizeReport<'a> {
+    total: u64,
+    format: Format,
+    sections: AVec<'a, Row<'a>>,
+    symbols: AVec<'a, Row<'a>>,
+}
+
+impl SizeReport<'_> {
+    fn sort(&mut self) {
+        for rows in [&mut self.sections, &mut self.symbols] {
+            rows.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.key().cmp(&b.key())));
+        }
+    }
+}
+
+struct Delta<'r> {
+    section: &'r str,
+    name: &'r str,
+    before: Option<u64>,
+    after: Option<u64>,
+}
+
+impl Delta<'_> {
+    fn bytes(&self) -> i128 {
+        i128::from(self.after.unwrap_or(0)) - i128::from(self.before.unwrap_or(0))
+    }
+
+    fn status(&self) -> &'static str {
+        match (self.before, self.after, self.bytes().cmp(&0)) {
+            (None, Some(_), _) => "added",
+            (Some(_), None, _) => "removed",
+            (_, _, Ordering::Greater) => "grew",
+            (_, _, Ordering::Less) => "shrank",
+            _ => "unchanged",
+        }
+    }
+}
+
+struct SizeDiff<'r, 'a> {
+    total: Delta<'static>,
+    sections: AVec<'a, Delta<'r>>,
+    symbols: AVec<'a, Delta<'r>>,
+}
+
+impl SizeDiff<'_, '_> {
+    fn percent(&self) -> Option<f64> {
+        let before = self.total.before?;
+        (before != 0).then(|| (self.total.bytes() as f64) * 100.0 / (before as f64))
+    }
+}
+
+fn diff_rows<'r, 'a>(
+    before: &'r [Row<'_>],
+    after: &'r [Row<'_>],
+    include_unchanged: bool,
+    alloc: Alloc<'a>,
+) -> Option<AVec<'a, Delta<'r>>> {
+    fn by_key<'r, 'a>(rows: &'r [Row<'_>], alloc: Alloc<'a>) -> AVec<'a, ((&'r str, &'r str), u64)> {
+        let mut out = AVec::with_capacity_in(rows.len(), alloc);
+        out.extend(rows.iter().map(|row| (row.key(), row.bytes)));
+        out.sort_unstable_by_key(|row| row.0);
+        out
+    }
+
+    fn take_key(rows: &mut &[((&str, &str), u64)], key: (&str, &str)) -> Option<Option<u64>> {
+        let mut bytes = None::<u64>;
+        while let Some((&(found, size), tail)) = (*rows).split_first() {
+            if found != key {
+                break;
+            }
+            bytes = Some(bytes.unwrap_or(0).checked_add(size)?);
+            *rows = tail;
+        }
+        Some(bytes)
+    }
+
+    let before = by_key(before, alloc);
+    let after = by_key(after, alloc);
+    let (mut old, mut new) = (before.as_slice(), after.as_slice());
+    let mut deltas = AVec::new_in(alloc);
+    while let Some((section, name)) = old.first().into_iter().chain(new.first()).map(|row| row.0).min() {
+        let before = take_key(&mut old, (section, name))?;
+        let after = take_key(&mut new, (section, name))?;
+        if include_unchanged || before != after {
+            deltas.push(Delta { section, name, before, after });
+        }
+    }
+    deltas.sort_unstable_by_key(|row| (Reverse(row.bytes().unsigned_abs()), row.section, row.name));
+    Some(deltas)
+}
+
+fn diff<'r, 'a>(before: &'r SizeReport<'_>, after: &'r SizeReport<'_>, alloc: Alloc<'a>) -> Option<SizeDiff<'r, 'a>> {
+    Some(SizeDiff {
+        total: Delta { section: "", name: "Total", before: Some(before.total), after: Some(after.total) },
+        sections: diff_rows(&before.sections, &after.sections, true, alloc)?,
+        symbols: diff_rows(&before.symbols, &after.symbols, false, alloc)?,
+    })
+}
+
+fn object<'a, const N: usize>(fields: [(&str, Value<Alloc<'a>>); N], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    let mut map = Map::new_in(alloc);
+    for (name, value) in fields {
+        drop(map.insert(AString::from_str_in(name, alloc), value));
+    }
+    Value::Map(map)
+}
+
+fn text<'a>(s: &str, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    Value::Text(AString::from_str_in(s, alloc))
+}
+
+fn number<'a>(n: u64) -> Value<Alloc<'a>> {
+    Value::Int(Int::from_u64(n))
+}
+
+fn encode_json<'a>(value: &Value<Alloc<'a>>, alloc: Alloc<'a>) -> Result<AString<'a>, CliError> {
+    let json = bstd::json::to_string_in(value, bstd::json::WriteOptions::COMPACT, alloc)
+        .map_err(|_| CliError::Text { what: "blaze size: could not encode JSON" })?;
+    // Keep literal drawing characters out even when a user-controlled symbol contains them.
+    // Escaping them leaves the JSON values unchanged on a baseline round trip.
+    if !json.chars().any(|ch| matches!(ch, '\u{2500}'..='\u{257f}')) {
+        return Ok(json);
+    }
+    let mut escaped = AString::with_capacity_in(json.len(), alloc);
+    for ch in json.chars() {
+        if matches!(ch, '\u{2500}'..='\u{257f}') {
+            write!(escaped, "\\u{:04x}", u32::from(ch)).expect("writing to a string");
+        } else {
+            escaped.push(ch);
+        }
+    }
+    Ok(escaped)
+}
+
+fn report_rows_json<'a>(rows: &[Row<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    let mut list = AVec::with_capacity_in(rows.len(), alloc);
+    for row in rows {
+        list.push(object([
+            ("name", text(row.name.as_str(), alloc)),
+            ("section", text(row.section.as_str(), alloc)),
+            ("bytes", number(row.bytes)),
+        ], alloc));
+    }
+    Value::List(list)
+}
+
+fn render_size_json<'a>(report: &SizeReport<'_>, alloc: Alloc<'a>) -> Result<AString<'a>, CliError> {
+    encode_json(&object([
+        ("total_bytes", number(report.total)),
+        ("format", text(report.format.label(), alloc)),
+        ("sections", report_rows_json(&report.sections, alloc)),
+        ("top_symbols", report_rows_json(&report.symbols, alloc)),
+    ], alloc), alloc)
+}
+
+fn parse_report_rows<'a>(value: &Value<Alloc<'_>>, symbols: bool, alloc: Alloc<'a>) -> Option<AVec<'a, Row<'a>>> {
+    let list = value.as_list()?;
+    let mut rows = AVec::with_capacity_in(list.len(), alloc);
+    for item in list {
+        let row = item.as_map()?;
+        if row.len() != 3 {
+            return None;
+        }
+        let name = row.get("name")?.as_str()?;
+        let section = row.get("section")?.as_str()?;
+        if name.is_empty() || symbols == section.is_empty() {
+            return None;
+        }
+        rows.push(Row {
+            name: AString::from_str_in(name, alloc),
+            section: AString::from_str_in(section, alloc),
+            bytes: row.get("bytes")?.as_u64()?,
+        });
+    }
+    Some(rows)
+}
+
+fn parse_baseline<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Option<SizeReport<'a>> {
+    let value = bstd::json::read_in(bytes, bstd::json::Limits::SHIPPED, alloc).ok()?;
+    let root = value.as_map()?;
+    if root.len() != 4 {
+        return None;
+    }
+    let total = root.get("total_bytes")?.as_u64()?;
+    if total == 0 {
+        return None;
+    }
+    Some(SizeReport {
+        total,
+        format: Format::parse(root.get("format")?.as_str()?)?,
+        sections: parse_report_rows(root.get("sections")?, false, alloc)?,
+        symbols: parse_report_rows(root.get("top_symbols")?, true, alloc)?,
+    })
+}
+
+fn delta_json<'a>(row: &Delta<'_>, alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    let bytes = row.bytes();
+    let signed = if let Ok(nonnegative) = u64::try_from(bytes) {
+        number(nonnegative)
+    } else if let Ok(negative) = i64::try_from(bytes) {
+        Value::Int(Int::from_i64(negative))
+    } else {
+        // The data model's integers cover u64 and i64. Keep wider negative deltas exact.
+        Value::Text(blaze_own::format_in!(alloc, "{bytes}"))
+    };
+    object([
+        ("name", text(row.name, alloc)),
+        ("section", text(row.section, alloc)),
+        ("before_bytes", row.before.map_or(Value::Null, number)),
+        ("after_bytes", row.after.map_or(Value::Null, number)),
+        ("delta_bytes", signed),
+        ("status", text(row.status(), alloc)),
+    ], alloc)
+}
+
+fn diff_rows_json<'a>(rows: &[Delta<'_>], alloc: Alloc<'a>) -> Value<Alloc<'a>> {
+    let mut list = AVec::with_capacity_in(rows.len(), alloc);
+    for row in rows {
+        list.push(delta_json(row, alloc));
+    }
+    Value::List(list)
+}
+
+fn render_diff_json<'a>(diff: &SizeDiff<'_, '_>, alloc: Alloc<'a>) -> Result<AString<'a>, CliError> {
+    encode_json(&object([
+        ("total", delta_json(&diff.total, alloc)),
+        ("delta_percent", diff.percent().map_or(Value::Null, Value::Float)),
+        ("sections", diff_rows_json(&diff.sections, alloc)),
+        ("symbols", diff_rows_json(&diff.symbols, alloc)),
+    ], alloc), alloc)
+}
+
+const HUMAN_SYMBOL_LIMIT: usize = 25;
+
+fn write_name(out: &mut AString<'_>, section: &str, name: &str) {
+    if !section.is_empty() {
+        write!(out, "{}  ", section.escape_debug()).expect("writing to a string");
+    }
+    writeln!(out, "{}", name.escape_debug()).expect("writing to a string");
+}
+
+fn render_size_human<'a>(report: &SizeReport<'_>, caps: Caps, alloc: Alloc<'a>) -> AString<'a> {
+    let mut out = AString::new_in(alloc);
+    let heading = blaze_own::format_in!(alloc, "{}  {}", report.format.label(), fmt_bytes(report.total));
+    if caps.form == Form::Frames {
+        frame::message(&mut out, blaze_report::Severity::Note, heading.as_str(), &[], caps);
+    } else {
+        writeln!(out, "{heading}").expect("writing to a string");
+    }
+    for (title, rows, limit) in [
+        ("Sections", report.sections.as_slice(), usize::MAX),
+        ("Top symbols", report.symbols.as_slice(), HUMAN_SYMBOL_LIMIT),
+    ] {
+        writeln!(out, "\n{title}\n{:>12} {:>8}  Name", "Size", "% of file").expect("writing to a string");
+        for row in rows.iter().take(limit) {
+            let percent = row.bytes as f64 * 100.0 / report.total as f64;
+            write!(out, "{:>12} {:>7.2}%  ", fmt_bytes(row.bytes), percent).expect("writing to a string");
+            write_name(&mut out, row.section.as_str(), row.name.as_str());
+        }
+        if rows.len() > limit {
+            writeln!(out, "  {} more symbols", rows.len() - limit).expect("writing to a string");
+        }
+    }
+    out
+}
+
+fn delta_column(row: &Delta<'_>, theme: &Theme, out: &mut AString<'_>) {
+    let delta = row.bytes();
+    let token = match delta.cmp(&0) {
+        Ordering::Less => Token::Success,
+        Ordering::Equal => Token::Dim,
+        Ordering::Greater => Token::Failure,
+    };
+    let alloc = *out.allocator();
+    let field = blaze_own::format_in!(alloc, "{delta:>+22}");
+    out.push_str(&theme.paint(token, field.as_str()));
+}
+
+fn render_diff_human<'a>(diff: &SizeDiff<'_, '_>, caps: Caps, alloc: Alloc<'a>) -> AString<'a> {
+    let theme = Theme {
+        depth: match caps.colour {
+            Colour::None => Depth::None,
+            Colour::Ansi16 => Depth::Ansi16,
+            Colour::Ansi256 => Depth::Ansi256,
+            Colour::True => Depth::True,
+        },
+        ground: if caps.background == Background::Light { Ground::Light } else { Ground::Dark },
+        width: usize::from(caps.width),
+    };
+    let mut out = AString::new_in(alloc);
+    out.push_str("Total delta (B) ");
+    delta_column(&diff.total, &theme, &mut out);
+    if let Some(percent) = diff.percent() {
+        write!(out, "  ({percent:+.2}%)").expect("writing to a string");
+    }
+    out.push('\n');
+    for (title, rows) in [("Sections", diff.sections.as_slice()), ("Changed symbols", diff.symbols.as_slice())] {
+        writeln!(out, "\n{title}\n{:>22}  {:<9}  Name", "Delta (B)", "Status").expect("writing to a string");
+        for row in rows {
+            delta_column(row, &theme, &mut out);
+            write!(out, "  {:<9}  ", row.status()).expect("writing to a string");
+            write_name(&mut out, row.section, row.name);
+        }
+    }
+    out
+}
+
+fn file_location(cx: &Cx, fs: &Fs, raw: &str, alloc: Alloc<'_>) -> Result<(Dir<ReadWrite>, Path), CliError> {
+    let is_separator = |ch| ch == '/' || (cfg!(windows) && ch == '\\');
+    if matches!(raw.rsplit(is_separator).next(), None | Some("" | "." | "..")) {
+        return Err(CliError::Usage("blaze size: expected a file path"));
+    }
+    let absolute = blaze_paths::strip_absolute_prefix(raw)
+        .filter(|_| cfg!(windows) || raw.starts_with('/'));
+    if cfg!(windows) && absolute.is_none() && raw.starts_with('\\') {
+        return Err(CliError::Usage("blaze size: use a workspace-relative or drive-absolute path"));
+    }
+    let relative = absolute.unwrap_or(raw);
+    let mut normalized = AString::with_capacity_in(relative.len(), alloc);
+    for part in relative.split(is_separator) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(part);
+    }
+    let Some(relative) = absolute else {
+        return Ok((fs.root(), Path::new(normalized.as_str())?));
+    };
+    let root = &raw[..raw.len() - relative.len()];
+    let Some((folder, leaf)) = normalized.rsplit_once('/') else {
+        return Err(CliError::Usage("blaze size: absolute paths must name a file below a directory"));
+    };
+    let dir = fs.home(cx, root, &Path::new(folder)?)
+        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
+    Ok((dir, Path::new(leaf)?))
+}
+
+fn read_input<T>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    decode: impl FnOnce(&[u8]) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    let file = dir.open_read(cx, path)?;
+    let Some(stat) = dir.stat(cx, path)? else {
+        return Err(CliError::Text { what: "blaze size: input vanished before reading" });
+    };
+    let size = stat.len;
+    let Some(reserve) = usize::try_from(size).ok().and_then(|size| size.checked_add(64 << 10)) else {
+        return Err(CliError::Text { what: "blaze size: input exceeds this machine's address space" });
+    };
+    // This command reads arbitrary binaries, which can exceed the normal request frame.
+    // The input bytes die as soon as the parser has copied the names it needs.
+    let input = Frame::with_reserve(reserve, Tag::Other)
+        .map_err(|_| CliError::Text { what: "blaze size: could not reserve input memory" })?;
+    let mut bytes = Bytes::new_in(&input, "blaze size input");
+    if file.read_all(cx, &mut bytes)? as u64 != size {
+        return Err(CliError::Text { what: "blaze size: input length changed while reading" });
+    }
+    decode(bytes.as_slice())
+}
+
+pub(crate) fn run(cx: &Cx, args: &Args, fs: &Fs, env: Option<&Env>, out: &Out, heap: &Heap) -> Result<Status, CliError> {
+    let alloc = heap.alloc();
+    let mut argv = AVec::with_capacity_in(args.len().saturating_sub(1), alloc);
+    argv.extend(args.each().skip(1));
+    let ParseOutcome::Matched(parsed) = parse_in(&BLAZE_APP, &argv, alloc).map_err(crate::parse_error_to_cli)? else {
+        return crate::print_help(cx, Some("size"), out);
+    };
+    let &[bin] = parsed.positionals() else {
+        return Err(CliError::Usage("blaze size requires exactly one binary path"));
+    };
+    let (bin_dir, bin_path) = file_location(cx, fs, bin, alloc)?;
+    let mut report = read_input(cx, &bin_dir, &bin_path, |bytes| match formats::analyze(bytes, alloc) {
+        Some(report) => Ok(report),
+        None => Err(CliError::Text { what: "blaze size: malformed or unsupported binary (expected Mach-O 64, ELF 64, or PE)" }),
+    })?;
+    report.sort();
+
+    let baseline = if let Some(path) = parsed.opt("diff") {
+        let (dir, path) = file_location(cx, fs, path, alloc)?;
+        Some(read_input(cx, &dir, &path, |bytes| match parse_baseline(bytes, alloc) {
+            Some(baseline) => Ok(baseline),
+            None => Err(CliError::Text { what: "blaze size: invalid baseline JSON" }),
+        })?)
+    } else {
+        None
+    };
+
+    let rendered = if let Some(baseline) = &baseline {
+        let Some(diff) = diff(baseline, &report, alloc) else {
+            return Err(CliError::Text { what: "blaze size: aggregate size overflows the byte count" });
+        };
+        if parsed.flag("json") {
+            render_diff_json(&diff, alloc)?
+        } else {
+            render_diff_human(&diff, crate::print::report_caps(env, out, Choice::Auto)?, alloc)
+        }
+    } else if parsed.flag("json") {
+        render_size_json(&report, alloc)?
+    } else {
+        render_size_human(&report, crate::print::report_caps(env, out, Choice::Auto)?, alloc)
+    };
+    if let Some(path) = parsed.opt("save-baseline") {
+        let (dir, path) = file_location(cx, fs, path, alloc)?;
+        if let (Some(input), Some(output)) = (bin_dir.stat(cx, &bin_path)?, dir.stat(cx, &path)?)
+            && (input.stamp.dev, input.stamp.ino) == (output.stamp.dev, output.stamp.ino)
+        {
+            return Err(CliError::Usage("blaze size: baseline output would overwrite the input binary"));
+        }
+        let json = render_size_json(&report, alloc)?;
+        if json.len() > bstd::json::Limits::SHIPPED.most_bytes {
+            return Err(CliError::Text { what: "blaze size: report exceeds the baseline JSON input limit" });
+        }
+        dir.publish(cx, &path, Content::bytes(json.as_bytes()), Durable::Yes)?;
+    }
+    out.write_all(cx, rendered.as_bytes())?;
+    if !rendered.ends_with('\n') {
+        out.write_all(cx, b"\n")?;
+    }
+    Ok(Status::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::Erased;
+    use bstd::args::ArgList;
+    use bstd::io::{Io, Limits, SimWorld};
+
+    #[derive(Clone, Copy)]
+    enum TestIgnore {
+        UnexpectedInAssert,
+    }
+
+    impl bstd::error::Why for TestIgnore {
+        fn id(self) -> &'static str {
+            match self {
+                TestIgnore::UnexpectedInAssert => {
+                    "unexpected-in-assert: test assertion formatted an unexpected error before panicking"
+                }
+            }
+        }
+    }
+
+    fn fixture<'a>(total: u64, symbols: &[(&str, u64)], alloc: Alloc<'a>) -> SizeReport<'a> {
+        let mut sections = AVec::new_in(alloc);
+        sections.push(Row {
+            name: AString::from_str_in(".text", alloc),
+            section: AString::new_in(alloc),
+            bytes: total / 2,
+        });
+        let mut rows = AVec::new_in(alloc);
+        for &(name, bytes) in symbols {
+            rows.push(Row { name: AString::from_str_in(name, alloc), section: AString::from_str_in(".text", alloc), bytes });
+        }
+        let mut report = SizeReport { format: Format::Elf, total, sections, symbols: rows };
+        report.sort();
+        report
+    }
+
+    fn delta_oracle(diff: &SizeDiff<'_, '_>) -> bool {
+        let expected = [
+            ("gone", -19, "removed"),
+            ("growing", 16, "grew"),
+            ("fresh", 11, "added"),
+            ("shrinking", -7, "shrank"),
+        ];
+        diff.total.bytes() == 100
+            && diff.percent() == Some(50.0)
+            && diff.sections.len() == 1
+            && diff.sections[0].name == ".text"
+            && diff.sections[0].bytes() == 50
+            && diff.symbols.len() == expected.len()
+            && diff.symbols.iter().zip(expected).all(|(row, expected)| (row.name, row.bytes(), row.status()) == expected)
+    }
+
+    fn diff_fixtures<'a>(alloc: Alloc<'a>) -> (SizeReport<'a>, SizeReport<'a>) {
+        (
+            fixture(200, &[("gone", 19), ("growing", 4), ("shrinking", 10), ("same", 1)], alloc),
+            fixture(300, &[("growing", 20), ("shrinking", 3), ("fresh", 11), ("same", 1)], alloc),
+        )
+    }
+
+    #[test]
+    fn saved_baseline_round_trips_into_a_complete_diff() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let (before, after) = diff_fixtures(alloc);
+        let baseline = render_size_json(&before, alloc).expect("saved JSON");
+        let reopened = parse_baseline(baseline.as_bytes(), alloc).expect("baseline");
+        assert_eq!(render_size_json(&reopened, alloc).expect("JSON"), baseline);
+        assert!(delta_oracle(&diff(&reopened, &after, alloc).expect("diff")));
+        assert!(parse_baseline(baseline.as_bytes().split_last().expect("JSON bytes").1, alloc).is_none());
+        assert!(parse_baseline(br#"{"total_bytes":1,"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[]}"#, alloc).is_none());
+        assert!(parse_baseline(br#"{"total_bytes":1,"format":"ELF 64","sections":[],"top_symbols":[],"extra":false}"#, alloc).is_none());
+    }
+
+    #[test]
+    fn command_saves_a_baseline_and_reads_it_back_for_json_diff() {
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("files");
+        let out = io.need_out().expect("stdout");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let args = |words: &[&str]| Args::from_list(ArgList::from_slices_in(words, alloc));
+
+        let mut elf = [0; 128];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[20] = 1;
+        elf[52] = 64;
+        let bin = Path::new("program").expect("path");
+        let dir = fs.root();
+        let extra = args(&["blaze", "size", "program", "--", "extra"]);
+        match run(&cx, &extra, &fs, None, &out, heap) {
+            Err(CliError::Usage(_)) => {}
+            Err(err) => {
+                let shown = std::format!("{err:?}");
+                bstd::error::ignored(err, TestIgnore::UnexpectedInAssert);
+                panic!("expected CliError::Usage, got Err({shown})");
+            }
+            Ok(status) => panic!("expected CliError::Usage, got Ok({status:?})"),
+        }
+        dir.publish(&cx, &bin, Content::bytes(&elf[..64]), Durable::No).expect("initial binary");
+        let save = args(&["blaze", "size", "program", "--save-baseline", "baseline.json", "--json"]);
+        assert_eq!(run(&cx, &save, &fs, None, &out, heap).expect("save baseline"), Status::OK);
+        io.script(|host| host.out.clear()).expect("stdout");
+
+        dir.publish(&cx, &bin, Content::bytes(&elf), Durable::No).expect("updated binary");
+        let compare = args(&["blaze", "size", "program", "--diff", "baseline.json", "--json"]);
+        assert_eq!(run(&cx, &compare, &fs, None, &out, heap).expect("diff baseline"), Status::OK);
+        let output = io.script(|host| host.out.clone()).expect("stdout");
+        let erased = Erased::new(cx.frame());
+        let value = bstd::json::read_in(&output, bstd::json::Limits::SHIPPED, erased.handle()).expect("diff JSON");
+        let root = value.as_map().expect("diff object");
+        let total = root.get("total").and_then(Value::as_map).expect("total object");
+        assert_eq!(total.get("delta_bytes").and_then(Value::as_i64), Some(64));
+        assert_eq!(root.get("delta_percent").and_then(Value::as_f64), Some(100.0));
+    }
+
+    #[test]
+    fn json_preserves_names_without_terminal_chrome() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let report = fixture(100, &[("name\u{1b}╭│", 2)], alloc);
+        let size = render_size_json(&report, alloc).expect("size JSON");
+        let parsed = parse_baseline(size.as_bytes(), alloc).expect("baseline");
+        assert_eq!(parsed.symbols[0].name.as_str(), "name\u{1b}╭│");
+        let before = fixture(100, &[], alloc);
+        let change = diff(&before, &report, alloc).expect("diff");
+        let diff = render_diff_json(&change, alloc).expect("diff JSON");
+        for out in [&size, &diff] {
+            assert!(!out.contains('\x1b') && !out.contains('╭') && !out.contains('│'));
+            assert!(bstd::json::read_in(out.as_bytes(), bstd::json::Limits::SHIPPED, alloc).is_ok());
+        }
+        let removed = Delta { section: ".text", name: "large", before: Some(u64::MAX), after: None };
+        let json = delta_json(&removed, alloc);
+        let row = json.as_map().expect("delta object");
+        assert_eq!(row.get("delta_bytes").and_then(Value::as_str), Some("-18446744073709551615"));
+    }
+
+    #[test]
+    fn the_oracle_catches_inverted_size_diff_sign() {
+        let frame = Frame::with_reserve(1 << 20, Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let (before, after) = diff_fixtures(alloc);
+        let mut changed = diff(&before, &after, alloc).expect("diff");
+        assert!(delta_oracle(&changed));
+        for row in &mut changed.symbols {
+            core::mem::swap(&mut row.before, &mut row.after);
+        }
+        assert!(!delta_oracle(&changed));
+    }
+}

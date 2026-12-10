@@ -1656,15 +1656,329 @@ pub(crate) fn check_datum_purity(bytes: &[u8]) -> Result<(), NotKept> {
     check_datum_purity_detail(bytes).map_err(|(why, _)| why)
 }
 
+/// Lexicographically sorted allowlist of provably pure external C/runtime symbols:
+/// safepoint poll page, strictly monotonic process-relative clocks (`Instant::now()`, D81),
+/// memory/allocator, IEEE-754 math, compiler-rt builtins, single-process sync/TLS/scheduling,
+/// and unwind hooks.
+/// Note: `write`/`writev`/`fstat`/`isatty`/`mmap`/`sysconf` are intentionally NOT listed
+/// because they can target arbitrary fds or observe host state without dynamic interception.
+static PURE_OUTSIDE_SYMBOLS: &[&str] = &[
+    "_Unwind_Backtrace",
+    "_Unwind_DeleteException",
+    "_Unwind_GetCFA",
+    "_Unwind_GetDataRelBase",
+    "_Unwind_GetIP",
+    "_Unwind_GetIPInfo",
+    "_Unwind_GetLanguageSpecificData",
+    "_Unwind_GetRegionStart",
+    "_Unwind_GetTextRelBase",
+    "_Unwind_RaiseException",
+    "_Unwind_Resume",
+    "_Unwind_SetGR",
+    "_Unwind_SetIP",
+    "___chkstk_darwin",
+    "__addtf3",
+    "__ashlti3",
+    "__ashrti3",
+    "__assert_fail",
+    "__assert_rtn",
+    "__bswapdi2",
+    "__bswapsi2",
+    "__bzero",
+    "__chkstk",
+    "__clzdi2",
+    "__clzsi2",
+    "__clzti2",
+    "__ctzdi2",
+    "__ctzsi2",
+    "__ctzti2",
+    "__cxa_thread_atexit_impl",
+    "__divmodti4",
+    "__divtf3",
+    "__divti3",
+    "__dso_handle",
+    "__eqtf2",
+    "__errno_location",
+    "__error",
+    "__extenddftf2",
+    "__extendhfsf2",
+    "__extendsftf2",
+    "__fixdfti",
+    "__fixsfti",
+    "__fixtfdi",
+    "__fixtfsi",
+    "__fixtfti",
+    "__fixunsdfti",
+    "__fixunssfti",
+    "__fixunstfdi",
+    "__fixunstfsi",
+    "__fixunstfti",
+    "__floatditf",
+    "__floatsitf",
+    "__floattidf",
+    "__floattisf",
+    "__floattitf",
+    "__floatunditf",
+    "__floatunsitf",
+    "__floatuntidf",
+    "__floatuntisf",
+    "__floatuntitf",
+    "__getf2",
+    "__gnu_f2h_ieee",
+    "__gnu_h2f_ieee",
+    "__gttf2",
+    "__letf2",
+    "__lshrti3",
+    "__lttf2",
+    "__memcpy_chk",
+    "__memmove_chk",
+    "__memset_chk",
+    "__modti3",
+    "__mulodi4",
+    "__mulosi4",
+    "__muloti4",
+    "__multf3",
+    "__multi3",
+    "__netf2",
+    "__popcountdi2",
+    "__popcountsi2",
+    "__popcountti2",
+    "__powidf2",
+    "__powisf2",
+    "__powitf2",
+    "__rust_probestack",
+    "__sincos_stret",
+    "__sincosf_stret",
+    "__subtf3",
+    "__truncdfhf2",
+    "__truncsfhf2",
+    "__trunctfdf2",
+    "__trunctfsf2",
+    "__udivmodti4",
+    "__udivti3",
+    "__umodti3",
+    "__unordtf2",
+    "__xpg_strerror_r",
+    "_exit",
+    "_tlv_atexit",
+    "_tlv_bootstrap",
+    "abort",
+    "acos",
+    "acosf",
+    "acosh",
+    "acoshf",
+    "aligned_alloc",
+    "asin",
+    "asinf",
+    "asinh",
+    "asinhf",
+    "atan",
+    "atan2",
+    "atan2f",
+    "atanf",
+    "atanh",
+    "atanhf",
+    "bcmp",
+    "blaze_poll_page",
+    "bzero",
+    "calloc",
+    "cbrt",
+    "cbrtf",
+    "ceil",
+    "ceilf",
+    "copysign",
+    "copysignf",
+    "cos",
+    "cosf",
+    "cosh",
+    "coshf",
+    "dispatch_release",
+    "dispatch_semaphore_create",
+    "dispatch_semaphore_signal",
+    "dispatch_semaphore_wait",
+    "erf",
+    "erfc",
+    "erfcf",
+    "erff",
+    "exit",
+    "exp",
+    "exp2",
+    "exp2f",
+    "expf",
+    "expm1",
+    "expm1f",
+    "fabs",
+    "fabsf",
+    "fdim",
+    "fdimf",
+    "floor",
+    "floorf",
+    "fma",
+    "fmaf",
+    "fmax",
+    "fmaxf",
+    "fmin",
+    "fminf",
+    "fmod",
+    "fmodf",
+    "free",
+    "frexp",
+    "frexpf",
+    "gai_strerror",
+    "hypot",
+    "hypotf",
+    "ilogb",
+    "ilogbf",
+    "ldexp",
+    "ldexpf",
+    "lgamma",
+    "lgamma_r",
+    "lgammaf",
+    "lgammaf_r",
+    "log",
+    "log10",
+    "log10f",
+    "log1p",
+    "log1pf",
+    "log2",
+    "log2f",
+    "logb",
+    "logbf",
+    "logf",
+    "mach_absolute_time",
+    "mach_approximate_time",
+    "mach_continuous_time",
+    "mach_error_string",
+    "mach_timebase_info",
+    "malloc",
+    "malloc_good_size",
+    "malloc_size",
+    "malloc_usable_size",
+    "memalign",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmem",
+    "memmove",
+    "memrchr",
+    "memset",
+    "memset_pattern16",
+    "memset_pattern4",
+    "memset_pattern8",
+    "modf",
+    "modff",
+    "nearbyint",
+    "nearbyintf",
+    "nextafter",
+    "nextafterf",
+    "os_sync_wait_on_address",
+    "os_sync_wake_by_address_all",
+    "os_sync_wake_by_address_any",
+    "os_unfair_lock_assert_not_owner",
+    "os_unfair_lock_assert_owner",
+    "os_unfair_lock_lock",
+    "os_unfair_lock_trylock",
+    "os_unfair_lock_unlock",
+    "posix_memalign",
+    "pow",
+    "powf",
+    "pthread_attr_destroy",
+    "pthread_attr_getguardsize",
+    "pthread_attr_getstack",
+    "pthread_attr_init",
+    "pthread_attr_setstacksize",
+    "pthread_cond_broadcast",
+    "pthread_cond_destroy",
+    "pthread_cond_init",
+    "pthread_cond_signal",
+    "pthread_cond_wait",
+    "pthread_condattr_destroy",
+    "pthread_condattr_init",
+    "pthread_equal",
+    "pthread_get_stackaddr_np",
+    "pthread_get_stacksize_np",
+    "pthread_getattr_np",
+    "pthread_getspecific",
+    "pthread_key_create",
+    "pthread_key_delete",
+    "pthread_mutex_destroy",
+    "pthread_mutex_init",
+    "pthread_mutex_lock",
+    "pthread_mutex_trylock",
+    "pthread_mutex_unlock",
+    "pthread_mutexattr_destroy",
+    "pthread_mutexattr_gettype",
+    "pthread_mutexattr_init",
+    "pthread_mutexattr_settype",
+    "pthread_once",
+    "pthread_rwlock_destroy",
+    "pthread_rwlock_init",
+    "pthread_rwlock_rdlock",
+    "pthread_rwlock_unlock",
+    "pthread_rwlock_wrlock",
+    "pthread_rwlockattr_destroy",
+    "pthread_rwlockattr_init",
+    "pthread_self",
+    "pthread_setspecific",
+    "pthread_yield_np",
+    "realloc",
+    "reallocf",
+    "remainder",
+    "remainderf",
+    "remquo",
+    "remquof",
+    "rint",
+    "rintf",
+    "round",
+    "roundeven",
+    "roundevenf",
+    "roundf",
+    "scalbln",
+    "scalblnf",
+    "scalbn",
+    "scalbnf",
+    "sched_yield",
+    "sigaddset",
+    "sigemptyset",
+    "sin",
+    "sincos",
+    "sincosf",
+    "sinf",
+    "sinh",
+    "sinhf",
+    "sqrt",
+    "sqrtf",
+    "strchr",
+    "strcmp",
+    "strerror_r",
+    "strlen",
+    "strncmp",
+    "strnlen",
+    "strrchr",
+    "strstr",
+    "tan",
+    "tanf",
+    "tanh",
+    "tanhf",
+    "tgamma",
+    "tgammaf",
+    "trunc",
+    "truncf",
+    "valloc",
+];
+
 pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
+    if PURE_OUTSIDE_SYMBOLS.binary_search(&raw).is_ok() {
+        return Ok(());
+    }
     match raw {
         // Wall-clock reads, ambiguous clock-id reads, and sleeps.
         // Note: `clock_gettime` and `clock_gettime_nsec_np` accept `CLOCK_REALTIME` (wall clock)
         // as well as monotonic clocks; because this static checker does not inspect the `clk_id`
         // argument, they stay `NotKept::Clock` (rule 21). Strictly monotonic symbols
         // (`mach_absolute_time`, `mach_continuous_time`, `mach_approximate_time`,
-        // `mach_timebase_info`) are classified `Ok(())` below, matching `blaze-run/src/oscall.rs`
-        // (`Kind::ClockMonotonic => Rule::Own`, D81).
+        // `mach_timebase_info`) are classified `Ok(())` in `PURE_OUTSIDE_SYMBOLS` above,
+        // matching `blaze-run/src/oscall.rs` (`Kind::ClockMonotonic => Rule::Own`, D81).
         "clock_gettime"
         | "gettimeofday"
         | "time"
@@ -1694,317 +2008,6 @@ pub(crate) fn classify_outside_symbol(raw: &str) -> Result<(), NotKept> {
         | "sendmsg"
         | "recvmsg"
         | "getaddrinfo" => Err(NotKept::Network),
-
-        // Blaze runtime safepoint poll page (emitted on loop back-edges for deadline checks).
-        "blaze_poll_page" => Ok(()),
-
-        // Strictly monotonic process-relative clocks (`Instant::now()`, `oscall.rs` `Rule::Own`, D81).
-        "mach_absolute_time"
-        | "mach_continuous_time"
-        | "mach_approximate_time"
-        | "mach_timebase_info" => Ok(()),
-
-        // Provably pure memory, allocator, IEEE-754 math, compiler-rt builtins, single-process
-        // sync/TLS/scheduling, and unwind hooks.
-        // Note: `write`/`writev`/`fstat`/`isatty`/`mmap`/`sysconf` are intentionally NOT listed
-        // because they can target arbitrary fds or observe host state without dynamic interception.
-        "memcpy"
-        | "memmove"
-        | "memset"
-        | "memcmp"
-        | "bcmp"
-        | "bzero"
-        | "__bzero"
-        | "strlen"
-        | "strnlen"
-        | "memchr"
-        | "memrchr"
-        | "memmem"
-        | "strcmp"
-        | "strncmp"
-        | "strchr"
-        | "strrchr"
-        | "strstr"
-        | "memset_pattern16"
-        | "memset_pattern8"
-        | "memset_pattern4"
-        | "__memcpy_chk"
-        | "__memmove_chk"
-        | "__memset_chk"
-        | "malloc"
-        | "calloc"
-        | "realloc"
-        | "reallocf"
-        | "valloc"
-        | "free"
-        | "posix_memalign"
-        | "aligned_alloc"
-        | "memalign"
-        | "malloc_usable_size"
-        | "malloc_size"
-        | "malloc_good_size"
-        | "fabs"
-        | "fabsf"
-        | "sin"
-        | "cos"
-        | "tan"
-        | "asin"
-        | "acos"
-        | "atan"
-        | "atan2"
-        | "sinh"
-        | "cosh"
-        | "tanh"
-        | "asinh"
-        | "acosh"
-        | "atanh"
-        | "exp"
-        | "exp2"
-        | "expm1"
-        | "log"
-        | "log2"
-        | "log10"
-        | "log1p"
-        | "pow"
-        | "sqrt"
-        | "cbrt"
-        | "hypot"
-        | "fma"
-        | "fmod"
-        | "fmax"
-        | "fmin"
-        | "fdim"
-        | "floor"
-        | "ceil"
-        | "trunc"
-        | "round"
-        | "roundeven"
-        | "rint"
-        | "nearbyint"
-        | "copysign"
-        | "ldexp"
-        | "frexp"
-        | "modf"
-        | "remainder"
-        | "remquo"
-        | "scalbn"
-        | "scalbln"
-        | "erf"
-        | "erfc"
-        | "tgamma"
-        | "lgamma"
-        | "lgamma_r"
-        | "ilogb"
-        | "logb"
-        | "nextafter"
-        | "sincos"
-        | "__sincos_stret"
-        | "sinf"
-        | "cosf"
-        | "tanf"
-        | "asinf"
-        | "acosf"
-        | "atanf"
-        | "atan2f"
-        | "sinhf"
-        | "coshf"
-        | "tanhf"
-        | "asinhf"
-        | "acoshf"
-        | "atanhf"
-        | "expf"
-        | "exp2f"
-        | "expm1f"
-        | "logf"
-        | "log2f"
-        | "log10f"
-        | "log1pf"
-        | "powf"
-        | "sqrtf"
-        | "cbrtf"
-        | "hypotf"
-        | "fmaf"
-        | "fmodf"
-        | "fmaxf"
-        | "fminf"
-        | "fdimf"
-        | "floorf"
-        | "ceilf"
-        | "truncf"
-        | "roundf"
-        | "roundevenf"
-        | "rintf"
-        | "nearbyintf"
-        | "copysignf"
-        | "ldexpf"
-        | "frexpf"
-        | "modff"
-        | "remainderf"
-        | "remquof"
-        | "scalbnf"
-        | "scalblnf"
-        | "erff"
-        | "erfcf"
-        | "tgammaf"
-        | "lgammaf"
-        | "lgammaf_r"
-        | "ilogbf"
-        | "logbf"
-        | "nextafterf"
-        | "sincosf"
-        | "__sincosf_stret"
-        | "__udivti3"
-        | "__divti3"
-        | "__modti3"
-        | "__umodti3"
-        | "__udivmodti4"
-        | "__divmodti4"
-        | "__multi3"
-        | "__muloti4"
-        | "__mulodi4"
-        | "__mulosi4"
-        | "__ashlti3"
-        | "__ashrti3"
-        | "__lshrti3"
-        | "__addtf3"
-        | "__subtf3"
-        | "__multf3"
-        | "__divtf3"
-        | "__eqtf2"
-        | "__netf2"
-        | "__lttf2"
-        | "__letf2"
-        | "__gttf2"
-        | "__getf2"
-        | "__unordtf2"
-        | "__fixtfsi"
-        | "__fixtfdi"
-        | "__fixtfti"
-        | "__fixunstfsi"
-        | "__fixunstfdi"
-        | "__fixunstfti"
-        | "__fixsfti"
-        | "__fixdfti"
-        | "__fixunssfti"
-        | "__fixunsdfti"
-        | "__floatsitf"
-        | "__floatditf"
-        | "__floattitf"
-        | "__floatunsitf"
-        | "__floatunditf"
-        | "__floatuntitf"
-        | "__floattisf"
-        | "__floattidf"
-        | "__floatuntisf"
-        | "__floatuntidf"
-        | "__extendsftf2"
-        | "__extenddftf2"
-        | "__trunctfsf2"
-        | "__trunctfdf2"
-        | "__extendhfsf2"
-        | "__truncsfhf2"
-        | "__truncdfhf2"
-        | "__gnu_h2f_ieee"
-        | "__gnu_f2h_ieee"
-        | "__powisf2"
-        | "__powidf2"
-        | "__powitf2"
-        | "__clzsi2"
-        | "__clzdi2"
-        | "__clzti2"
-        | "__ctzsi2"
-        | "__ctzdi2"
-        | "__ctzti2"
-        | "__popcountsi2"
-        | "__popcountdi2"
-        | "__popcountti2"
-        | "__bswapsi2"
-        | "__bswapdi2"
-        | "__chkstk"
-        | "___chkstk_darwin"
-        | "__rust_probestack"
-        | "_tlv_bootstrap"
-        | "_tlv_atexit"
-        | "__cxa_thread_atexit_impl"
-        | "__dso_handle"
-        | "sched_yield"
-        | "pthread_yield_np"
-        | "pthread_equal"
-        | "pthread_key_create"
-        | "pthread_getspecific"
-        | "pthread_setspecific"
-        | "pthread_key_delete"
-        | "pthread_mutex_init"
-        | "pthread_mutex_lock"
-        | "pthread_mutex_trylock"
-        | "pthread_mutex_unlock"
-        | "pthread_mutex_destroy"
-        | "pthread_mutexattr_init"
-        | "pthread_mutexattr_settype"
-        | "pthread_mutexattr_gettype"
-        | "pthread_mutexattr_destroy"
-        | "pthread_rwlock_init"
-        | "pthread_rwlock_rdlock"
-        | "pthread_rwlock_wrlock"
-        | "pthread_rwlock_unlock"
-        | "pthread_rwlock_destroy"
-        | "pthread_rwlockattr_init"
-        | "pthread_rwlockattr_destroy"
-        | "pthread_cond_init"
-        | "pthread_cond_wait"
-        | "pthread_cond_signal"
-        | "pthread_cond_broadcast"
-        | "pthread_cond_destroy"
-        | "pthread_condattr_init"
-        | "pthread_condattr_destroy"
-        | "pthread_once"
-        | "pthread_self"
-        | "pthread_attr_init"
-        | "pthread_attr_destroy"
-        | "pthread_attr_getstack"
-        | "pthread_attr_getguardsize"
-        | "pthread_attr_setstacksize"
-        | "pthread_get_stackaddr_np"
-        | "pthread_get_stacksize_np"
-        | "pthread_getattr_np"
-        | "os_unfair_lock_lock"
-        | "os_unfair_lock_trylock"
-        | "os_unfair_lock_unlock"
-        | "os_unfair_lock_assert_owner"
-        | "os_unfair_lock_assert_not_owner"
-        | "os_sync_wait_on_address"
-        | "os_sync_wake_by_address_any"
-        | "os_sync_wake_by_address_all"
-        | "dispatch_release"
-        | "dispatch_semaphore_create"
-        | "dispatch_semaphore_signal"
-        | "dispatch_semaphore_wait"
-        | "_Unwind_Backtrace"
-        | "_Unwind_Resume"
-        | "_Unwind_RaiseException"
-        | "_Unwind_DeleteException"
-        | "_Unwind_GetCFA"
-        | "_Unwind_GetDataRelBase"
-        | "_Unwind_GetIP"
-        | "_Unwind_GetIPInfo"
-        | "_Unwind_GetLanguageSpecificData"
-        | "_Unwind_GetRegionStart"
-        | "_Unwind_GetTextRelBase"
-        | "_Unwind_SetGR"
-        | "_Unwind_SetIP"
-        | "abort"
-        | "exit"
-        | "_exit"
-        | "__assert_rtn"
-        | "__assert_fail"
-        | "__error"
-        | "__errno_location"
-        | "mach_error_string"
-        | "gai_strerror"
-        | "strerror_r"
-        | "__xpg_strerror_r"
-        | "sigaddset"
-        | "sigemptyset" => Ok(()),
 
         _ => Err(NotKept::Foreign),
     }

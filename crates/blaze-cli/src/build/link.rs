@@ -27,7 +27,7 @@ use super::report_build_activity;
 
 /// Sidecar file suffix for incremental executable patching.
 
-pub(super) const SLOTS_SIDECAR_SUFFIX: &str = ".blaze-slots";
+pub(crate) const SLOTS_SIDECAR_SUFFIX: &str = ".blaze-slots";
 
 /// Upper bound on changed functions eligible for incremental patching.
 pub(super) const MACHO_DELTA_MAX_CHANGED_FNS: usize = 256;
@@ -35,6 +35,7 @@ pub(super) const MACHO_DELTA_MAX_CHANGED_FNS: usize = 256;
 /// Reason the incremental baseline could not be reused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum DeltaSkipNote {
+    CompactRelease,
     NoBaseline,
     CorruptSidecar(SlotTableCodecError),
     MissingSlotMeta,
@@ -48,12 +49,32 @@ pub(super) enum DeltaSkipNote {
     InputsChanged,
     FunctionSetChanged,
     TooManyChanged { changed: usize, total: usize },
+    RequestedFullLink,
     Refused(DeltaRefusal),
+}
+
+/// Selects the AOT executable layout policy:
+/// - Shipped `--release` builds use `IncrementalLayoutConfig::COMPACT` (0.0% runtime overhead,
+///   pure direct `BL`/LTO calls, no padding or local function GOT).
+/// - Non-release local AOT dev builds and explicit `--incremental-link` (including with
+///   `--release` for local compiler iteration) use `IncrementalLayoutConfig::PADDED`.
+pub(super) const fn select_incremental_layout(
+    release: bool,
+    incremental_link: bool,
+) -> IncrementalLayoutConfig {
+    if incremental_link || !release {
+        IncrementalLayoutConfig::PADDED
+    } else {
+        IncrementalLayoutConfig::COMPACT
+    }
 }
 
 impl fmt::Display for DeltaSkipNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            DeltaSkipNote::CompactRelease => {
+                f.write_str("compact --release build (0.0% overhead; pass --incremental-link for padded-slot patching)")
+            }
             DeltaSkipNote::NoBaseline => f.write_str("no prior executable or BLZSLT01 sidecar"),
             DeltaSkipNote::CorruptSidecar(err) => write!(f, "invalid BLZSLT01 sidecar: {err}"),
             DeltaSkipNote::MissingSlotMeta => f.write_str("BLZSLT01 sidecar lacks per-slot metadata"),
@@ -68,6 +89,9 @@ impl fmt::Display for DeltaSkipNote {
             DeltaSkipNote::FunctionSetChanged => f.write_str("reached function set changed"),
             DeltaSkipNote::TooManyChanged { changed, total } => {
                 write!(f, "{changed}/{total} functions changed (exceeds delta threshold)")
+            }
+            DeltaSkipNote::RequestedFullLink => {
+                f.write_str("full link requested (`emit: standalone { link: full }`)")
             }
             DeltaSkipNote::Refused(refusal) => write!(f, "{refusal}"),
         }
@@ -367,8 +391,10 @@ pub(super) fn link_export_program(
     platform: Platform,
     output_path: &str,
     program_in: &RecordsProgramIn<'_>,
+    incremental_layout: IncrementalLayoutConfig,
     export_workers: usize,
     link_began: bstd::clock::Instant,
+    link_mode: blaze_api::LinkMode,
     phases: &Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
     frame: &Frame,
@@ -387,16 +413,23 @@ pub(super) fn link_export_program(
     };
     let slot_path = crate::guarded::format_scratch(heap.alloc(), format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"));
     #[cfg(unix)]
-    let output_lock = if cx.is_simulated() {
+    let output_lock = if cx.is_simulated() || !incremental_layout.enabled {
         None
     } else {
         ensure_output_parent_dir(cx, fs, output_path, heap)?;
         Some(OutputLock::acquire(slot_path.0.as_str(), heap.shared()).map_err(|err| err.into_cli_error(heap))?)
     };
     let delta_runner = CliExportRunner { progress: None, ..export_runner };
-    let (exported, link_times, delta_report, next_slot_table_bytes) = match try_incremental_patch_link(
-        cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
-    )? {
+    let patch_attempt = match (link_mode, incremental_layout.enabled) {
+        (_, false) => IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::CompactRelease },
+        (blaze_api::LinkMode::Full, true) => {
+            IncrementalPatchAttempt::NeedFullLink { reason: DeltaSkipNote::RequestedFullLink }
+        }
+        (blaze_api::LinkMode::Incremental, true) => try_incremental_patch_link(
+            cx, fs, platform, output_path, slot_path.0.as_str(), program_in, frame, heap, &delta_runner,
+        )?,
+    };
+    let (exported, link_times, delta_report, next_slot_table_bytes) = match patch_attempt {
         IncrementalPatchAttempt::Patched {
             exported, encoded_slots, link_times, patched_fns, total_fns, touched_pages, relocated_fns,
         } => (
@@ -407,13 +440,13 @@ pub(super) fn link_export_program(
         ),
         IncrementalPatchAttempt::NeedFullLink { reason } => {
             let _link_span = cx.span("export: parallel slice output");
-            if !cfg!(unix) || cx.is_simulated() {
+            if !cfg!(unix) || cx.is_simulated() || !incremental_layout.enabled {
                 ensure_output_parent_dir(cx, fs, output_path, heap)?;
             }
             let alloc = heap.alloc();
             let export = |sink: &mut HostSliceOutputSink<'_>| {
                 blaze_export::export_records_par_into_slices_with_slots(
-                    program_in, &[], platform, IncrementalLayoutConfig::PADDED, sink, alloc, &export_runner,
+                    program_in, &[], platform, incremental_layout, sink, alloc, &export_runner,
                 )
             };
             let (result, stamp) = if cx.is_simulated() {
@@ -421,7 +454,7 @@ pub(super) fn link_export_program(
                     .map_err(|e| e.into_cli_error(heap))?;
                 let mut sink = SimSliceOutputSink { cx, dir, path, alloc };
                 (blaze_export::export_records_par_into_slices_with_slots(
-                    program_in, &[], platform, IncrementalLayoutConfig::PADDED, &mut sink, alloc, &export_runner,
+                    program_in, &[], platform, incremental_layout, &mut sink, alloc, &export_runner,
                 ), FileStamp::default())
             } else {
                 let mut sink = HostSliceOutputSink {
@@ -434,13 +467,17 @@ pub(super) fn link_export_program(
             let (exported, link_times, slots) = result
                 .map_err(|e| e.into_cli_error(heap))?
                 .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
-            let next_slot_table_bytes = match slots {
-                Some(mut slots) => {
-                    slots.set_file_stamp(stamp);
-                    slots.set_commit_state(PatchCommitState::Clean);
-                    Some(encode_slots(&slots, frame, heap)?)
+            let next_slot_table_bytes = if incremental_layout.enabled {
+                match slots {
+                    Some(mut slots) => {
+                        slots.set_file_stamp(stamp);
+                        slots.set_commit_state(PatchCommitState::Clean);
+                        Some(encode_slots(&slots, frame, heap)?)
+                    }
+                    None => None,
                 }
-                None => None,
+            } else {
+                None
             };
             (exported, link_times, DeltaLinkReport::FullLink { reason }, next_slot_table_bytes)
         }
@@ -461,7 +498,7 @@ struct OutputLock {
 impl OutputLock {
     fn acquire(sidecar_path: &str, shared: SharedAlloc<'static>) -> Result<Self, OutputIoWorkerError> {
         use blaze_sys::Errno;
-        use blaze_sys::posix::io::{FlockOp, OpenFlags, flock, open};
+        use blaze_sys::posix::io::{LockOp, OpenFlags, flock, open};
 
         let path = crate::guarded::format_scratch(shared.local(), format_args!("{sidecar_path}.lock"));
         let path = path.0.as_str();
@@ -471,7 +508,7 @@ impl OutputLock {
         let fd = open(sys_path, flags, 0o644)
             .map_err(|errno| executable_io(path, "open output lock", errno, shared))?;
         loop {
-            match flock(fd.fd(), FlockOp::Exclusive) {
+            match flock(fd.fd(), LockOp::EXCLUSIVE) {
                 Ok(()) => return Ok(Self { _fd: fd }),
                 Err(Errno::Intr) => continue,
                 Err(errno) => return Err(executable_io(path, "lock output", errno, shared)),
@@ -1081,6 +1118,47 @@ pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap
         .map_err(|err| err.into_cli_error(heap))
 }
 
+pub(super) fn with_output_lock(
+    cx: &Cx,
+    fs: &Fs,
+    output_path: &str,
+    heap: &'static blaze_own::Heap,
+    publish: impl FnOnce() -> bool,
+) -> bool {
+    #[cfg(unix)]
+    {
+        match ensure_output_parent_dir(cx, fs, output_path, heap) {
+            Ok(()) => {}
+            Err(err) => {
+                #[derive(Clone, Copy)]
+                struct ReplayLockPrepFailed;
+
+                impl bstd::error::Why for ReplayLockPrepFailed {
+                    fn id(self) -> &'static str {
+                        "replay-lock-prep-failed: returning false skips replay and falls through to the full build path which surfaces the output-path error"
+                    }
+                }
+
+                bstd::error::ignored(err, ReplayLockPrepFailed);
+                return false;
+            }
+        }
+        let sidecar = crate::guarded::format_scratch(
+            heap.alloc(),
+            format_args!("{output_path}{SLOTS_SIDECAR_SUFFIX}"),
+        );
+        let Ok(_lock) = OutputLock::acquire(sidecar.0.as_str(), heap.shared()) else {
+            return false;
+        };
+        publish()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (cx, fs, output_path, heap, publish);
+        false
+    }
+}
+
 /// Atomically publishes a JIT or bundle executable and sets its executable mode on Unix.
 pub(super) fn write_executable(cx: &Cx, fs: &Fs, output_path: &str, bytes: &[u8], heap: &'static blaze_own::Heap) -> Result<(), CliError> {
     #[cfg(unix)]
@@ -1587,4 +1665,265 @@ fn patch_cloned_executable(
         let _ = unlink_at(CWD, dst, Unlink::File);
     }
     result
+}
+
+/// Summary of one `blaze patch` `BZOV01` overlay emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EmittedOverlay {
+    pub(crate) dirty_fns: usize,
+    pub(crate) total_fns: usize,
+    pub(crate) activated_got_stubs: usize,
+    pub(crate) in_slot_without_stub: usize,
+    pub(crate) overlay_bytes: usize,
+}
+
+/// Compiles dirty functions from `program_in` into a `BZOV01` GOT-overlay against
+/// `target_bin` + `slots_path`, optionally activating GOT trampoline stubs in `target_bin` for
+/// any dirty function that is still in-slot (`at == home_at`), and atomically writes `overlay_out`.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "overlay emitter joins fs, target binary, sidecar, output path, ProgramIn, and allocators")]
+pub(super) fn emit_bzov01_overlay_for_program(
+    cx: &Cx,
+    fs: &Fs,
+    workers: core::num::NonZeroU32,
+    platform: Platform,
+    target_bin: &str,
+    slots_path: &str,
+    overlay_out: &str,
+    activate_got: bool,
+    program_in: &RecordsProgramIn<'_>,
+    link_began: bstd::clock::Instant,
+    phases: &Phases,
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> Result<EmittedOverlay, CliError> {
+    let alloc = heap.alloc();
+    let shared = heap.shared();
+    let decode_err = |what: &'static str, msg: core::fmt::Arguments<'_>| -> CliError {
+        box_err(
+            ExportCliError::Decode {
+                symbol: [0; 32],
+                what,
+                shown: owned_fmt(msg, frame, alloc),
+            },
+            heap,
+        )
+    };
+
+    if overlay_out == target_bin || overlay_out == slots_path {
+        return Err(CliError::Usage(
+            "`--overlay-out` must not point to the target executable or its `.blaze-slots` sidecar",
+        ));
+    }
+
+    let slot_raw = read_slot_table_shared(cx, fs, slots_path, shared)
+        .map_err(|e| e.into_cli_error(heap))?
+        .ok_or_else(|| {
+            decode_err(
+                "BZOV01 baseline sidecar",
+                format_args!(
+                    "missing baseline slot sidecar `{slots_path}` (build `{target_bin}` with `--aot-experimental` or `--aot-experimental --release --incremental-link`)"
+                ),
+            )
+        })?;
+    let mut slots = SlotTable::decode(slot_raw.as_slice(), alloc)
+        .map_err(|err| decode_err("BLZSLT01 sidecar decode", format_args!("{err}")))?;
+    drop(slot_raw);
+
+    if slots.commit_state() == PatchCommitState::InProgress {
+        return Err(decode_err(
+            "BLZSLT01 commit state",
+            format_args!("baseline `{slots_path}` records an interrupted patch commit; rebuild `{target_bin}` cleanly"),
+        ));
+    }
+    if slots.platform() != platform {
+        return Err(decode_err(
+            "BLZSLT01 platform",
+            format_args!(
+                "baseline `{target_bin}` platform {:?} does not match current target {platform:?}",
+                slots.platform()
+            ),
+        ));
+    }
+    if !slots.is_incremental_padded() || slots.fn_got_at() == 0 {
+        return Err(decode_err(
+            "BLZSLT01 incremental layout",
+            format_args!(
+                "baseline `{target_bin}` was built compact without GOT slots; rebuild with `--aot-experimental` or `--aot-experimental --release --incremental-link`"
+            ),
+        ));
+    }
+    if !slots.has_full_meta() {
+        return Err(decode_err(
+            "BLZSLT01 metadata",
+            format_args!("baseline `{slots_path}` lacks per-slot metadata"),
+        ));
+    }
+
+    let total_fns = program_in.functions.len();
+    let changed = with alloc = alloc {
+        scan_delta_changed_functions(program_in.functions, &slots)
+    }
+    .map_err(|note| decode_err("BZOV01 dirty function scan", format_args!("{note}")))?;
+
+    // Strict ABI-hash verification for every dirty function BEFORE activating any stubs or writing.
+    let mut overlay_entries = AVec::with_capacity_in(changed.len(), alloc);
+    let mut need_activation = AVec::new_in(alloc);
+    for &(symbol, record) in changed.as_slice() {
+        let slot = slots.slot_of(symbol).ok_or_else(|| {
+            decode_err("BZOV01 symbol lookup", format_args!("function {symbol} absent from `{slots_path}`"))
+        })?;
+        let abi_hash = blaze_export::compute_record_abi_hash(symbol, record, None);
+        if abi_hash != slot.abi_hash {
+            return Err(decode_err(
+                "BZOV01 ABI hash mismatch",
+                format_args!(
+                    "function {symbol} ABI hash changed relative to `{target_bin}`; a full relink is required"
+                ),
+            ));
+        }
+        overlay_entries.push(blaze_export::OverlayEntryIn {
+            symbol,
+            expected_abi_hash: abi_hash,
+            record,
+        });
+        if slot.at == slot.home_at {
+            need_activation.push(blaze_export::PatchEdit { symbol, record, abi_hash });
+        }
+    }
+
+    let mut activated_got_stubs = 0usize;
+    let mut in_slot_without_stub = need_activation.len();
+    if activate_got && !need_activation.is_empty() {
+        let runner = CliExportRunner {
+            cx,
+            workers,
+            shared,
+            phases,
+            began: link_began,
+            progress: None,
+        };
+        #[cfg(unix)]
+        let _output_lock = if cx.is_simulated() {
+            None
+        } else {
+            Some(OutputLock::acquire(slots_path, shared).map_err(|err| err.into_cli_error(heap))?)
+        };
+        let (dir, path) = output_location(cx, fs, target_bin, shared)
+            .map_err(|e| e.into_cli_error(heap))?;
+        let mapped = dir
+            .map_read(cx, &path)
+            .map_err(|e| OutputIoWorkerError::ReadOutput(e).into_cli_error(heap))?;
+        let mut batch = match blaze_export::plan_records_par_activate_got_stubs(
+            mapped.bytes(),
+            &slots,
+            need_activation.as_slice(),
+            alloc,
+            &runner,
+        )
+        .map_err(|e| box_err(ExportCliError::Export(e), heap))?
+        {
+            IncrementalPatchResult::Patched(batch) => batch,
+            IncrementalPatchResult::RequiresFullLink(reason) => {
+                return Err(decode_err(
+                    "BZOV01 GOT stub activation",
+                    format_args!("cannot activate GOT stubs in `{target_bin}`: {reason}"),
+                ));
+            }
+        };
+        if cx.is_simulated() {
+            let mut image = AVec::new_in(alloc);
+            image.extend_from_slice(mapped.bytes());
+            drop(mapped);
+            blaze_export::apply_patch_batch_to_slice(image.as_mut_slice(), &batch)
+                .map_err(|e| box_err(ExportCliError::Export(e), heap))?;
+            let written = dir
+                .reserve(cx, &path, image.len() as u64, |buf| {
+                    buf.copy_from_slice(image.as_slice());
+                    Ok::<_, core::convert::Infallible>(image.len() as u64)
+                })
+                .map_err(|e| box_err(ExportCliError::WriteOutput(e), heap))?;
+            match written {
+                Ok(()) => {}
+                Err(never) => match never {},
+            }
+        } else {
+            drop(mapped);
+            #[cfg(unix)]
+            {
+                let expected = batch.updated_slots.file_stamp();
+                let stamp = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        if platform == Platform::MacosArm64 {
+                            patch_cloned_executable(cx, target_bin, expected, &batch, shared)
+                                .map_err(|e| e.into_cli_error(heap))?
+                        } else {
+                            let Some(fd) = open_executable_for_patch(target_bin, Some(expected), shared)
+                                .map_err(|e| e.into_cli_error(heap))?
+                            else {
+                                return Err(decode_err(
+                                    "BZOV01 GOT stub activation",
+                                    format_args!("`{target_bin}` is currently running (ETXTBSY); stop it or pass --no-activate-got"),
+                                ));
+                            };
+                            let mut in_progress = slots.clone_in(alloc);
+                            in_progress.set_commit_state(PatchCommitState::InProgress);
+                            let sealed_bytes = encode_slots(&in_progress, frame, heap)?;
+                            publish_slot_table(cx, fs, slots_path, sealed_bytes.as_slice(), Durable::Yes, shared)
+                                .map_err(|e| e.into_cli_error(heap))?;
+                            patch_opened_executable(cx, target_bin, fd, false, &batch, shared)
+                                .map_err(|e| e.into_cli_error(heap))?
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let Some(fd) = open_executable_for_patch(target_bin, Some(expected), shared)
+                            .map_err(|e| e.into_cli_error(heap))?
+                        else {
+                            return Err(decode_err(
+                                "BZOV01 GOT stub activation",
+                                format_args!("`{target_bin}` is currently running (ETXTBSY); stop it or pass --no-activate-got"),
+                            ));
+                        };
+                        let mut in_progress = slots.clone_in(alloc);
+                        in_progress.set_commit_state(PatchCommitState::InProgress);
+                        let sealed_bytes = encode_slots(&in_progress, frame, heap)?;
+                        publish_slot_table(cx, fs, slots_path, sealed_bytes.as_slice(), Durable::Yes, shared)
+                            .map_err(|e| e.into_cli_error(heap))?;
+                        patch_opened_executable(cx, target_bin, fd, false, &batch, shared)
+                            .map_err(|e| e.into_cli_error(heap))?
+                    }
+                };
+                batch.updated_slots.set_file_stamp(stamp);
+            }
+        }
+        batch.updated_slots.set_commit_state(PatchCommitState::Clean);
+        let updated_slots_bytes = encode_slots(&batch.updated_slots, frame, heap)?;
+        publish_slot_table(cx, fs, slots_path, updated_slots_bytes.as_slice(), Durable::Yes, shared)
+            .map_err(|e| e.into_cli_error(heap))?;
+        activated_got_stubs = batch.relocated_atoms;
+        in_slot_without_stub = 0;
+        slots = batch.updated_slots;
+    }
+
+    let overlay_bytes = blaze_export::encode_overlay(
+        platform,
+        slots.binary_uuid(),
+        slots.generation(),
+        overlay_entries.as_slice(),
+        alloc,
+    )
+    .map_err(|err| decode_err("BZOV01 overlay encode", format_args!("{err}")))?;
+    ensure_output_parent_dir(cx, fs, overlay_out, heap)?;
+    publish_slot_table(cx, fs, overlay_out, overlay_bytes.as_slice(), Durable::No, shared)
+        .map_err(|e| e.into_cli_error(heap))?;
+
+    Ok(EmittedOverlay {
+        dirty_fns: overlay_entries.len(),
+        total_fns,
+        activated_got_stubs,
+        in_slot_without_stub,
+        overlay_bytes: overlay_bytes.len(),
+    })
 }

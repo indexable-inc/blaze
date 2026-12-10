@@ -104,6 +104,8 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+pub use crate::normalize::NormStep;
+
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::guard;
@@ -288,13 +290,13 @@ pub trait LayoutFacts {
 
     /// The projection `<args[0] as trait_<args[1..]>>::name` (as `PNode::Alias` holds it) at
     /// concrete arguments, normalized by the front end's solver: `args` are types of `ground`
-    /// with no parameter and no projection inside; the answer is interned in `ground` and holds
-    /// no projection (the build still checks, and normalizes one it meets again: normalize.rs).
+    /// with no parameter and no projection inside; the answer is interned in `ground` and
+    /// distinguishes [`NormStep::Reduced`] from [`NormStep::Irreducible`] (normalize.rs).
     /// The default, and an answer the solver cannot give: [`crate::BuildError::Projection`]
     /// naming it. The Reference, "Associated Items", "Associated types". Here, not on `Adts`,
     /// because layout grounds a field of projection type too and reads only these facts; the
     /// walk reaches it through `Adts::facts`.
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, crate::BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<NormStep, crate::BuildError> {
         let _ = (args, ground);
         Err(crate::BuildError::Projection { trait_, name })
     }
@@ -1385,6 +1387,18 @@ fn smallest_range(values: &mut [u128], bits: u32) -> WrappingRange {
     best
 }
 
+/// Exact bit placement of a field inside a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]`
+/// carrying arbitrary bit-width integer fields).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BitFieldSpan {
+    /// Bit offset from the start of the enclosing struct (LSB-first).
+    pub bit_offset: u32,
+    /// Exact logical bit width (`1..=127`).
+    pub bit_width: u16,
+    /// `true` for two's-complement signed (`i<N>`), `false` for unsigned (`u<N>`) or `bool`.
+    pub signed: bool,
+}
+
 /// The layouts of one program's ground types, made on demand.
 pub struct Layouts<A: Allocator + Clone> {
     rows: Vec<Layout, A>,
@@ -1392,6 +1406,8 @@ pub struct Layouts<A: Allocator + Clone> {
     /// `O(max_ty_index)`, so per-function `Layouts` over a large shared ground table stays tiny).
     by_ty: crate::instance::PtyMap<u32, A>,
     offsets: Vec<u64, A>,
+    /// Sparse bit-level spans keyed by `self.offsets` slot (`first + field`) for bit-packed structs.
+    bit_fields: Vec<(u32, BitFieldSpan), A>,
     variant_rows: Vec<LayoutId, A>,
     discrs: Vec<i128, A>,
     /// (a struct row's `Fields::Struct::first`, the row of its last field): every struct or
@@ -1420,6 +1436,7 @@ fn int_prim_for(i: IntTy, ptr_bytes: u8) -> Prim {
         IntTy::I64 => 8,
         IntTy::Isize => ptr_bytes,
         IntTy::I128 => 16,
+        IntTy::Bits(_) => i.storage_bytes(ptr_bytes * 8),
     };
     Prim::Int { bytes, signed: true }
 }
@@ -1432,8 +1449,24 @@ fn uint_prim_for(u: UintTy, ptr_bytes: u8) -> Prim {
         UintTy::U64 => 8,
         UintTy::Usize => ptr_bytes,
         UintTy::U128 => 16,
+        UintTy::Bits(_) => u.storage_bytes(ptr_bytes * 8),
     };
     Prim::Int { bytes, signed: false }
+}
+
+fn int_valid_range(i: IntTy, ptr_bytes: u8) -> Option<WrappingRange> {
+    let IntTy::Bits(w) = i else { return None };
+    let width = u32::from(w.get());
+    let storage_bits = u32::from(i.storage_bits(ptr_bytes * 8));
+    let m = mask(storage_bits);
+    let max = (1u128 << (width - 1)) - 1;
+    let min = ((-(1i128 << (width - 1))) as u128) & m;
+    Some(WrappingRange { start: min, end: max })
+}
+
+fn uint_valid_range(u: UintTy) -> Option<WrappingRange> {
+    let UintTy::Bits(w) = u else { return None };
+    Some(WrappingRange { start: 0, end: mask(u32::from(w.get())) })
 }
 
 /// The smallest integer holding `min..=max`: signed when `min` is negative.
@@ -1494,6 +1527,7 @@ impl<A: Allocator + Copy> Layouts<A> {
             rows: Vec::new_in(alloc),
             by_ty: crate::instance::PtyMap::new_in(alloc),
             offsets: Vec::new_in(alloc),
+            bit_fields: Vec::new_in(alloc),
             variant_rows: Vec::new_in(alloc),
             discrs: Vec::new_in(alloc),
             dyn_inner: Vec::new_in(alloc),
@@ -1538,6 +1572,19 @@ impl<A: Allocator + Clone> Layouts<A> {
             Fields::Array { stride, count, .. } if u64::from(field) < count => Some(stride * u64::from(field)),
             _ => None,
         }
+    }
+
+    /// Exact bit placement of field `field` inside a bit-packed struct (`None` for ordinary
+    /// byte-addressed structs).
+    pub fn field_bit_layout(&self, id: LayoutId, field: u32) -> Option<BitFieldSpan> {
+        let Fields::Struct { first, len } = self.rows.get(id.0 as usize)?.fields else {
+            return None;
+        };
+        if field >= len {
+            return None;
+        }
+        let slot = first + field;
+        self.bit_fields.iter().find(|&&(k, _)| k == slot).map(|&(_, span)| span)
     }
 
     /// Variant `v` of an enum with a tag: its fields at their offsets in the enum. An enum of
@@ -2011,8 +2058,8 @@ impl<A: Allocator + Clone> Layouts<A> {
         let layout = match node {
             PNode::Bool => prim(Prim::Int { bytes: 1, signed: false }, Some(WrappingRange { start: 0, end: 1 })),
             PNode::Char => prim(Prim::Int { bytes: 4, signed: false }, Some(WrappingRange { start: 0, end: 0x10FFFF })),
-            PNode::Int(i) => prim(int_prim_for(i, ptr_bytes_u8), None),
-            PNode::Uint(u) => prim(uint_prim_for(u, ptr_bytes_u8), None),
+            PNode::Int(i) => prim(int_prim_for(i, ptr_bytes_u8), int_valid_range(i, ptr_bytes_u8)),
+            PNode::Uint(u) => prim(uint_prim_for(u, ptr_bytes_u8), uint_valid_range(u)),
             PNode::Float(f) => prim(
                 match f {
                     FloatTy::F16 => Prim::F16,
@@ -2459,7 +2506,21 @@ impl<A: Allocator + Clone> Layouts<A> {
                 let [variant] = adt.variants else { return Err(Refusal::Malformed("a struct without exactly one variant")) };
                 let fields = parts.get(variant.fields.range()).ok_or(Refusal::Malformed("a struct's fields past their column"))?;
                 let fix_last = struct_tail_may_unsize(&adt, facts)?;
-                let mut u = if attrs.transparent { self.transparent(fields)? } else { self.univariant(fields, Order::Decreasing, attrs, 0, 0, fix_last, cx.scratch)? };
+                let bit_packed = !attrs.transparent
+                    && (attrs.packed == Some(0) || attrs.wire_version.is_some())
+                    && fields.iter().any(|&p| {
+                        matches!(
+                            cx.ground.view().node(p),
+                            Ok(PNode::Int(IntTy::Bits(_)) | PNode::Uint(UintTy::Bits(_)))
+                        )
+                    });
+                let mut u = if attrs.transparent {
+                    self.transparent(fields)?
+                } else if bit_packed {
+                    self.bit_packed_struct(fields, attrs, cx)?
+                } else {
+                    self.univariant(fields, Order::Decreasing, attrs, 0, 0, fix_last, cx.scratch)?
+                };
                 let range = facts.valid_range(key).map_err(Missing::head)?;
                 if range.start.is_some() || range.end.is_some() {
                     let narrow = |s: Scalar| {
@@ -2531,6 +2592,71 @@ impl<A: Allocator + Clone> Layouts<A> {
             }
             AdtKind::Enum => self.enum_(t, key, &adt, attrs, facts, parts, cx.scratch),
         }
+    }
+
+    /// Exact LSB-first bit-packed struct layout for `#[repr(packed)]` / `#[repr(wire)]` structs
+    /// carrying arbitrary bit-width integer fields (`u1`..`u127` / `i1`..`i127`).
+    fn bit_packed_struct(&mut self, parts: &[PTy], attrs: ReprAttrs, cx: &LayoutCx<'_, '_>) -> Result<Uni, Refusal> {
+        let first = self.offsets.len() as u32;
+        self.offsets.resize(self.offsets.len() + parts.len(), 0);
+        let ptr_bits = self.ptr_bytes * 8;
+        let view = cx.ground.view();
+        let mut bit_cursor: u32 = 0;
+        let mut uninhabited = false;
+        for (i, &p) in parts.iter().enumerate() {
+            let id = self.done(p).ok_or(Refusal::Malformed("a field not laid out"))?;
+            let l = *self.get(id);
+            if l.tail != Tail::Sized {
+                return Err(Refusal::Unsupported("an unsized field in a bit-packed struct"));
+            }
+            uninhabited |= l.uninhabited;
+            let slot = first + i as u32;
+            match view.node(p).map_err(|_| Refusal::Malformed("a field type past the ground table"))? {
+                PNode::Bool => {
+                    self.offsets[slot as usize] = u64::from(bit_cursor / 8);
+                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: 1, signed: false }));
+                    bit_cursor = bit_cursor.checked_add(1).ok_or(Refusal::TooLarge)?;
+                }
+                PNode::Int(int_ty) => {
+                    let w = u16::from(int_ty.bit_width(ptr_bits));
+                    self.offsets[slot as usize] = u64::from(bit_cursor / 8);
+                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: w, signed: true }));
+                    bit_cursor = bit_cursor.checked_add(u32::from(w)).ok_or(Refusal::TooLarge)?;
+                }
+                PNode::Uint(uint_ty) => {
+                    let w = u16::from(uint_ty.bit_width(ptr_bits));
+                    self.offsets[slot as usize] = u64::from(bit_cursor / 8);
+                    self.bit_fields.push((slot, BitFieldSpan { bit_offset: bit_cursor, bit_width: w, signed: false }));
+                    bit_cursor = bit_cursor.checked_add(u32::from(w)).ok_or(Refusal::TooLarge)?;
+                }
+                _ => {
+                    bit_cursor = bit_cursor.checked_add(7).ok_or(Refusal::TooLarge)? & !7;
+                    self.offsets[slot as usize] = u64::from(bit_cursor / 8);
+                    let field_bits = u32::try_from(l.size)
+                        .ok()
+                        .and_then(|b| b.checked_mul(8))
+                        .ok_or(Refusal::TooLarge)?;
+                    bit_cursor = bit_cursor.checked_add(field_bits).ok_or(Refusal::TooLarge)?;
+                }
+            }
+        }
+        let raw_bytes = u64::from(bit_cursor.checked_add(7).ok_or(Refusal::TooLarge)? / 8);
+        let align = attrs.align.unwrap_or(0);
+        let size = align_up(raw_bytes, align)?;
+        Ok(Uni {
+            call_ty: None,
+            niche_scalar: false,
+            thin_data_ptr: false,
+            first,
+            len: parts.len() as u32,
+            size,
+            align,
+            tail: Tail::Sized,
+            uninhabited,
+            niche: None,
+            scalar: None,
+            pair: None,
+        })
     }
 
     fn transparent(&mut self, fields: &[PTy]) -> Result<Uni, Refusal> {

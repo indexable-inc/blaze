@@ -134,6 +134,7 @@ pub(crate) fn is_elision_candidate(unit: &Unit<'_>, lock: &Lock<'_>) -> bool {
     let name = unit.name.as_str();
     matches!(unit.kind, UnitKind::ProcMacro)
         && is_patched_crate(name)
+        && blaze_proc_macro::patches::supports_proc_macro_version(name, unit.version.as_str())
         // The catalog cannot tell which derive_more exports the unit's features enable.
         && !matches!(normalize_crate_name(name).as_str(), "derive_more" | "derive_more_impl")
         && lock.packages.get(unit.package.index()).is_some_and(|package| {
@@ -181,9 +182,10 @@ pub(crate) fn compute_elided_proc_macros(
         pending.clear();
         pending.extend_from_slice(&reverse[at]);
         let mut covered = true;
+        let label = std::format!("{} {}", unit.name.as_str(), unit.version.as_str());
         let mut check_source = |text: &str, edition: Edition| {
             !has_source_indirection(text, edition, scratch)
-                && matches!(check_sources_elision(unit.name.as_str(), &[(text, edition)], scratch), ElisionVerdict::Elided { .. })
+                && matches!(check_sources_elision(&label, &[(text, edition)], scratch), ElisionVerdict::Elided { .. })
         };
         while let Some(consumer) = pending.pop() {
             if core::mem::replace(&mut visited[consumer], true) {
@@ -721,7 +723,16 @@ pub(crate) fn run<'b>(
         Err(ModuleError::Missing { name: package, version, key }) => {
             if let Some(inputs) = compile {
                 let _compile_cx = cx.span("macro module: self-compile proc-macro to native shared library");
-                match crate::native_module_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot) {
+                match crate::native_module_compile::single_flight_proc_macro(
+                    &modules,
+                    &key,
+                    || match identity.with_id(|id| find_module(&modules, id)) {
+                        Ok((_, digest)) => Ok(Some(digest)),
+                        Err(ModuleError::Missing { .. }) => Ok(None),
+                        Err(error) => Err(crate::native_module_compile::SelfCompileError::StoreError(error.to_string())),
+                    },
+                    || crate::native_module_compile::compile_proc_macro(&cx, &modules, inputs, identity, listed.dep_probes, slot),
+                ) {
                     Ok(module_sha256) => {
                         let mut made = Made::new_in(name, held);
                         made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());

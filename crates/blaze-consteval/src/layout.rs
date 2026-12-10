@@ -227,6 +227,8 @@ pub(crate) fn int_size(n: PNode, ptr_bytes: u64) -> Option<u64> {
         PNode::Int(IntTy::I64) | PNode::Uint(UintTy::U64) => 8,
         PNode::Int(IntTy::Isize) | PNode::Uint(UintTy::Usize) => ptr_bytes,
         PNode::Int(IntTy::I128) | PNode::Uint(UintTy::U128) => 16,
+        PNode::Int(IntTy::Bits(w)) => u64::from(IntTy::Bits(w).storage_bytes(64)),
+        PNode::Uint(UintTy::Bits(w)) => u64::from(UintTy::Bits(w).storage_bytes(64)),
         _ => return None,
     })
 }

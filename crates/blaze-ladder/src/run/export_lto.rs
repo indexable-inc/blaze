@@ -21,7 +21,7 @@ use blaze_lir::{
     func::{Conv, FnAttrs, Inline, ParamKind, RefId, RefKind, SigId, SigRec},
     inline::InlinePolicy,
     op::{Word, walk},
-    pgo::PgoRecordError,
+    pgo::{PgoRecordError, PgoSiteTable},
     simplify::SimplifyError,
     verify,
 };
@@ -85,11 +85,9 @@ pub enum NoPgoBehavior {
     /// Explicit `--opt-all` behavior without PGO: optimize every non-`#[cold]`,
     /// non-`#[noreturn]` function with full ThinLTO + Zero-ABI + `EmitProfile::Opt`.
     OptAll,
-    /// Default for unprofiled `--aot-experimental` / `--release`: route loop-bearing functions to
-    /// [`blaze_emit::EmitProfile::MidOpt`] (`aegraph` + LICM + BCE + `mra` — 2.64× faster than
-    /// full 25-pass `Opt`, zero `superopt_a64`/mach-egraph/GEMM/SMS) while emitting loop-free
-    /// straight-line bodies (including loop-free `#[inline(always)]` and large-frame bodies) with
-    /// [`blaze_emit::EmitProfile::Fast`] (`mra_fast`, Rule 16).
+    /// Default for unprofiled export: use [`blaze_emit::EmitProfile::Opt`] for nested,
+    /// multi-block, and explicitly inlined loop cores, [`blaze_emit::EmitProfile::MidOpt`]
+    /// for simpler loops, and [`blaze_emit::EmitProfile::Fast`] for straight-line bodies.
     StaticLoopsOnly,
     /// Keep all unprofiled functions at `EmitProfile::Fast`.
     FastOnly,
@@ -98,24 +96,14 @@ pub enum NoPgoBehavior {
 /// Tiering policy for standalone `--aot-experimental` / `--release` export codegen and ThinLTO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AotTierPolicy {
-    /// Default `--aot-experimental` / `--release`:
-    /// - When a persisted `BPG1` PGO profile IS loaded (`pgo_bytes.is_some()`): runs full
-    ///   ThinLTO + Zero-ABI + `EmitProfile::Opt` strictly for PGO-hot symbols
-    ///   (`weight >= min_pgo_weight`), routes unprofiled loop functions (`pgo_w == 0` when
-    ///   `promote_unprofiled_loops` is true) to `EmitProfile::MidOpt`, and emits genuinely cold
-    ///   and loop-free bodies with `EmitProfile::Fast`.
-    /// - When NO PGO profile is loaded (`pgo_bytes.is_none()`): governed explicitly by
-    ///   `without_pgo` (default [`NoPgoBehavior::StaticLoopsOnly`], routing loop-bearing bodies
-    ///   to `EmitProfile::MidOpt` and keeping loop-free cold bodies on `EmitProfile::Fast`; pass
-    ///   `--opt-all` to opt every non-cold body with `EmitProfile::Opt`).
+    /// Default export policy. With persisted PGO, bodies at or above the cumulative cutoff
+    /// use `EmitProfile::Opt`. Executed loops below the cutoff use `Opt` for static hot cores
+    /// and `MidOpt` for simpler loops. Without persisted PGO, `without_pgo` selects the policy.
     PgoGated {
-        /// Minimum persisted PGO weight strictly above `STATIC_STRAIGHT_LINE_WEIGHT` (10)
-        /// to promote to `EmitProfile::Opt` when a PGO profile is loaded (default: `100`,
-        /// matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`).
+        /// Ceiling on the effective persisted weight cutoff for `EmitProfile::Opt`.
+        /// Defaults to 100, matching `pgo_store::JIT_EXECUTED_BODY_WEIGHT`.
         min_pgo_weight: u64,
-        /// Under a partial persisted PGO profile (`pgo_bytes.is_some()`), route unprofiled
-        /// loop-bearing functions (`pgo_w == 0` and `loop_heat.max_depth > 0`) to
-        /// `EmitProfile::MidOpt` (keeping `EmitProfile::Opt` strictly on PGO-hot functions).
+        /// Apply static loop tiering to zero-weight bodies under a partial PGO profile.
         promote_unprofiled_loops: bool,
         /// Explicit policy when no persisted PGO profile is loaded (`pgo_bytes.is_none()`).
         without_pgo: NoPgoBehavior,
@@ -149,11 +137,85 @@ impl AotTierPolicy {
     }
 }
 
+pub const PGO_HOT_COVERAGE_NUM: u64 = 95;
+pub const PGO_HOT_COVERAGE_DEN: u64 = 100;
+
+/// Finds the lightest body needed to cover 95% of persisted execution weight,
+/// capped by the configured threshold. Bodies tied at the cutoff qualify together.
+pub fn pgo_cumulative_hot_cutoff(
+    pgo: &PgoSiteTable<SharedAlloc<'static>>,
+    min_pgo_weight: u64,
+    alloc: Alloc<'_>,
+) -> u64 {
+    if min_pgo_weight == 0 {
+        return 0;
+    }
+    let bodies = pgo.body_entries();
+    let mut weights = with alloc = alloc {
+        guard(CapVec::with_capacity(bodies.len()), alloc)
+    };
+    let mut total = 0u128;
+    for entry in bodies.iter().filter(|entry| entry.weight > 0) {
+        total += u128::from(entry.weight);
+        with alloc = alloc {
+            weights.0.push(entry.weight);
+        }
+    }
+    // Both tables are sorted by BodyId. An explicit weight, including zero,
+    // takes precedence over a body's call-site weights.
+    let mut explicit = bodies.iter().peekable();
+    let mut sites = pgo.site_entries().iter().peekable();
+    while let Some(first) = sites.next() {
+        let body = first.caller;
+        let mut weight = first.weight;
+        while let Some(site) = sites.next_if(|site| site.caller == body) {
+            weight = weight.saturating_add(site.weight);
+        }
+        while explicit.next_if(|entry| entry.body < body).is_some() {}
+        if weight > 0 && !explicit.peek().is_some_and(|entry| entry.body == body) {
+            total += u128::from(weight);
+            with alloc = alloc {
+                weights.0.push(weight);
+            }
+        }
+    }
+    weights.0.sort_unstable_by(|a, b| b.cmp(a));
+    // ceil(total * num / den), without multiplying the entire total.
+    let num = u128::from(PGO_HOT_COVERAGE_NUM);
+    let den = u128::from(PGO_HOT_COVERAGE_DEN);
+    let target = total / den * num + (total % den * num).div_ceil(den);
+    let mut accumulated = 0u128;
+    for &weight in weights.0.iter() {
+        accumulated += u128::from(weight);
+        if accumulated >= target {
+            return weight.min(min_pgo_weight).max(1);
+        }
+    }
+    min_pgo_weight
+}
+
+/// LTO strategy for standalone native export (`LtoMode::Thin` default vs `LtoMode::Full`).
+#[derive(Clone, Copy, PartialEq, Eq, Default, Hash, Debug)]
+pub enum ExportLtoMode {
+    /// Default item-incremental ThinLTO: keys each optimized function's store `CodeRecord`
+    /// strictly by `(item_lir_hash, direct_callee_inline_summaries, opt_tier, target)` with
+    /// 1-hop summary-tracked inlining and zero global whole-program state invalidation.
+    #[default]
+    Thin,
+    /// Whole-program LTO + ICF across all reachable functions (bottom-up Tarjan SCC Merkle cache,
+    /// multi-hop inlining, cross-SCC Zero-ABI / `CallClobbers` / escape propagation, deferred
+    /// dead-stripping, and pre-emit ICF dedup) for explicit releases and benchmarks.
+    Full,
+}
+
 /// Configuration for [`optimize_export_all_par_cached`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct ExportLtoOpts<'b> {
     /// Target host machine features (typically from [`export_machine`]).
     pub machine: Machine,
+    /// Standalone LTO mode: [`ExportLtoMode::Thin`] (default item-incremental) or
+    /// [`ExportLtoMode::Full`] (explicit whole-program LTO + ICF).
+    pub lto_mode: ExportLtoMode,
     /// Maximum LIR instruction count for keeping a non-workspace callee in the LTO module.
     pub max_callee_insts: usize,
     /// Maximum LIR instruction count for keeping a `#[inline(always)]` non-workspace callee.
@@ -180,13 +242,12 @@ pub struct ExportLtoOpts<'b> {
 }
 
 impl ExportLtoOpts<'static> {
-    /// Release export defaults: non-cold library callers kept up to `32_768` pre-SROA LIR insts
-    /// and aggressive cross-function inlining (`lto_optimize_module_par` enforces `Inline::Never`
-    /// and `policy.max_callee_insts` when deciding whether a body may be inlined into its own
-    /// callers).
+    /// Release export defaults: item-incremental [`ExportLtoMode::Thin`] with non-cold library
+    /// callers kept up to `32_768` pre-SROA LIR insts and summary-tracked cross-function inlining.
     pub fn for_export(isa: Isa) -> Self {
         Self {
             machine: export_machine(isa),
+            lto_mode: ExportLtoMode::Thin,
             max_callee_insts: 512,
             max_always_inline_insts: 1024,
             max_caller_insts: 32_768,
@@ -205,6 +266,12 @@ impl ExportLtoOpts<'static> {
             tier_policy: AotTierPolicy::pgo_gated_default(),
             in_memory_lir: None,
         }
+    }
+
+    /// Explicit whole-program LTO + ICF export configuration ([`ExportLtoMode::Full`]) for final
+    /// milestone releases and benchmarks.
+    pub fn for_export_full(isa: Isa) -> Self {
+        Self { lto_mode: ExportLtoMode::Full, ..Self::for_export(isa) }
     }
 }
 
@@ -343,7 +410,11 @@ pub struct ExportLtoTimes {
     pub lir_misses: usize,
     pub emit_hits: usize,
     pub emit_misses: usize,
-    /// Bodies emitted through full 25-pass `EmitProfile::Opt` (PGO-hot or `--opt-all`).
+    /// Item-incremental ThinLTO (`LtoMode::Thin`) cached `CodeRecord` hits (0 ms re-opt).
+    pub lto_thin_cache_hits: usize,
+    /// Item-incremental ThinLTO (`LtoMode::Thin`) functions re-optimized & recompiled.
+    pub lto_thin_recompiled: usize,
+    /// Bodies emitted through full 25-pass `EmitProfile::Opt`.
     pub hot_pgo_opt_bodies: usize,
     /// Bodies emitted through lean `EmitProfile::MidOpt` (`aegraph` + LICM + BCE + `mra`).
     pub mid_opt_bodies: usize,
@@ -506,6 +577,11 @@ impl InMemoryLirSlab {
 /// copies, and zero syscalls. Records written later in the same LTO run that are absent from the
 /// snapshot return `false` here and fall back to the coordinator's [`ExportLtoCache`].
 pub trait ExportLtoSyncReader: Sync {
+    /// Monotonic nanoseconds for measuring worker phases.
+    fn now_ns(&self) -> u64 {
+        0
+    }
+
     /// Probes `key` in parallel; if found, invokes `on_hit(bytes)` with the borrowed record bytes
     /// and returns `true`, else returns `false`.
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool;
@@ -615,7 +691,7 @@ const SEC_TLS: usize = 6;
 const SEC_TRAPS: usize = 7;
 const SEC_C_TEXT: usize = 8;
 const SEC_DECLARED: usize = 9;
-pub use all_crates::LTO_SCC_CACHE_MAGIC;
+pub use all_crates::{LTO_SCC_CACHE_MAGIC, LTO_THIN_SUMMARY_MAGIC};
 /// Hash domain for canonical [`LtoProducerId`] derivation (Rule 21, Rule 54).
 const LTO_ID_DOMAIN: &str = "blaze v2 lto producer id 2";
 /// Hash domain for cached pre-LTO [`BuiltLir`] keys (Rule 21, Rule 54; v2 binds strongly-typed

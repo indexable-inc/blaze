@@ -2028,53 +2028,55 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 cc.rs.push(dst);
             }
             C::Struct(e) => {
-                let (fields, base, is_record) = match self.expr_c(cc, e)? {
-                    Expr::Struct { fields, base, .. } => (fields, base, false),
-                    Expr::Record { fields, base } => (fields, base, true),
+                let (fields, base) = match self.expr_c(cc, e)? {
+                    Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => (fields, base),
                     _ => return Err(malformed("a struct task")),
                 };
+                if blaze_typeck::zir::multi_spread_bases(&body, e, base).is_some() {
+                    return Err(Stop::Refused(Refusal::Unsupported {
+                        what: "multi-spread record literals in const evaluation",
+                    }));
+                }
                 let t = self.ety_c(cc, e)?;
                 let base_r = match base {
                     blaze_typeck::StructBase::Expr(_) => Some(self.pop_r(cc)?),
-                    // `S { a: 1, .. }` (RFC 3681) builds as a literal; its unwritten fields
-                    // are added below from their defaults.
+                    // `S { a: 1, .. }` / `S { a: 1 }` / `.{ a: 1 }` (RFC 3681 / Blaze edition):
+                    // builds as a literal; its unwritten fields are added below from their defaults.
                     blaze_typeck::StructBase::None | blaze_typeck::StructBase::Defaults => None,
                 };
                 let inits = body.field_inits.get(fields.range()).ok_or(malformed("field inits past their column"))?;
                 let at = cc.rs.len().checked_sub(inits.len()).ok_or(malformed("the value stack ran out"))?;
                 let mut vals: Vec<(u32, Reg, PTy), Alloc<'a>> = Vec::new_in(self.alloc);
-                let (variant, field_count, default_args) = if is_record {
-                    let PNode::Record(schema, flist) = self.node(t)? else {
-                        return Err(malformed("a record expression of a type that is not a structural record"));
-                    };
-                    let slice = cc.rs.get(at..).ok_or(malformed("the value stack ran out"))?;
-                    for (fi, &r) in inits.iter().zip(slice.iter()) {
-                        let idx = self.record_field_index_c(cc, schema, fi.name)?;
-                        vals.push((idx, r, PTy(0)));
+                let (variant, field_count, default_args) = match self.node(t)? {
+                    PNode::Record(schema, flist) => {
+                        let slice = cc.rs.get(at..).ok_or(malformed("the value stack ran out"))?;
+                        for (fi, &r) in inits.iter().zip(slice.iter()) {
+                            let idx = self.record_field_index_c(cc, schema, fi.name)?;
+                            vals.push((idx, r, PTy(0)));
+                        }
+                        let count = usize::try_from(flist.len).map_err(|_| malformed("a record field count past `usize`"))?;
+                        (0u32, count, List::EMPTY)
                     }
-                    let count = usize::try_from(flist.len).map_err(|_| malformed("a record field count past `usize`"))?;
-                    (0u32, count, List::EMPTY)
-                } else {
-                    let PNode::Adt(key, args) = self.node(t)? else {
-                        return Err(malformed("a struct expression of a type that is not an ADT"));
-                    };
-                    let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
-                    let variant = match self.expr_def_c(cc, e) {
-                        Some(Def::Ctor { variant, .. }) => variant,
-                        _ => 0,
-                    };
-                    let v = adt.variants.get(variant as usize).ok_or(malformed("a variant past its ADT"))?;
-                    let names = adt.fields.get(v.fields.range()).ok_or(malformed("fields past their ADT"))?;
-                    if adt.kind == AdtKind::Union && inits.len() != 1 {
-                        return Err(malformed("a union expression of other than one field"));
+                    PNode::Adt(key, args) => {
+                        let adt = self.world.adt(key).ok_or(Stop::Refused(Refusal::Missing { what: "ADT definition", item: key }))?;
+                        let variant = match self.expr_def_c(cc, e) {
+                            Some(Def::Ctor { variant, .. }) => variant,
+                            _ => 0,
+                        };
+                        let v = adt.variants.get(variant as usize).ok_or(malformed("a variant past its ADT"))?;
+                        let names = adt.fields.get(v.fields.range()).ok_or(malformed("fields past their ADT"))?;
+                        if adt.kind == AdtKind::Union && inits.len() != 1 {
+                            return Err(malformed("a union expression of other than one field"));
+                        }
+                        let slice = cc.rs.get(at..).ok_or(malformed("the value stack ran out"))?;
+                        for (fi, &r) in inits.iter().zip(slice.iter()) {
+                            let idx = names.iter().position(|f| f.name == fi.name).ok_or(malformed("a field name its variant lacks"))?;
+                            let idx = u32::try_from(idx).map_err(|_| malformed("a field index past `u32`"))?;
+                            vals.push((idx, r, PTy(0)));
+                        }
+                        (variant, names.len(), args)
                     }
-                    let slice = cc.rs.get(at..).ok_or(malformed("the value stack ran out"))?;
-                    for (fi, &r) in inits.iter().zip(slice.iter()) {
-                        let idx = names.iter().position(|f| f.name == fi.name).ok_or(malformed("a field name its variant lacks"))?;
-                        let idx = u32::try_from(idx).map_err(|_| malformed("a field index past `u32`"))?;
-                        vals.push((idx, r, PTy(0)));
-                    }
-                    (variant, names.len(), args)
+                    _ => return Err(malformed("a struct or record expression of a type that is not an ADT or structural record")),
                 };
                 cc.rs.truncate(at);
                 // RFC 3681: each field `S { a: 1, .. }` does not write is its default
@@ -2628,6 +2630,11 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                 cc.tasks.push(C::Eval(elem, Mode::Value));
             }
             Expr::Struct { fields, base, .. } | Expr::Record { fields, base } => {
+                if blaze_typeck::zir::multi_spread_bases(&body, e, base).is_some() {
+                    return Err(Stop::Refused(Refusal::Unsupported {
+                        what: "multi-spread record literals in const evaluation",
+                    }));
+                }
                 cc.tasks.push(C::Struct(e));
                 if let Some(b) = base.expr() {
                     cc.tasks.push(C::Eval(b, Mode::Place));
@@ -3352,6 +3359,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
                         self.to_list(cc, fail, j);
                     }
                 }
+                Pat::Regex { .. } => return Err(unsupported("a regex pattern (`re\"...\"`) in a constant")),
                 Pat::TupleStruct { elems, rest, .. } => {
                     let Some(Def::Ctor { variant, .. }) = self.pat_def_c(cc, p) else { return Err(malformed("a tuple-struct pattern with no constructor")) };
                     self.if_variant(cc, code, pl, t, variant, fail)?;

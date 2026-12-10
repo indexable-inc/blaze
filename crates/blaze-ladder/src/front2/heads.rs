@@ -1857,6 +1857,42 @@ pub(super) struct FreeBodyHead<'s, 'n> {
 }
 
 impl FnHead<'_> {
+    /// Canonical lowering signature metadata projected from this function head.
+    ///
+    /// Every `Adts` / `FrontEnd` projection reads signature flags through this single home so
+    /// `EffectLowerFacts`, `Front2Program`, and `LazyProgram` cannot drift on `c_variadic`,
+    /// `legacy_const_generics`, or future signature flags.
+    pub fn sig_meta(&self) -> blaze_build::FnSigMeta<'_> {
+        blaze_build::FnSigMeta {
+            c_variadic: self.c_variadic.then_some(self.inputs.len() as u32),
+            legacy_const_generics: &self.legacy_const_generics,
+        }
+    }
+
+    /// Canonical type-checker [`tc::FnSig`] view of this function head, destructuring
+    /// [`Self::sig_meta`] exhaustively so no signature flag can be silently dropped.
+    pub fn fn_sig<'s>(&'s self, output: PTy, types: tc::PTys<'s>) -> tc::FnSig<'s> {
+        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } = self.sig_meta();
+        tc::FnSig {
+            parent_count: self.parent,
+            own_count: self.own,
+            declared_count: self.declared,
+            self_param: self.self_param,
+            header: self.header,
+            c_variadic: c_variadic.is_some(),
+            legacy_const_generics,
+            param_views: &self.param_views,
+            inputs: &self.inputs,
+            output,
+            types,
+            using_params: &self.using_params,
+            explicit_empty_using: self.explicit_empty_using,
+            return_region: self.return_regions.first().copied(),
+            return_regions: &self.return_regions,
+            param_regions: &self.param_regions,
+        }
+    }
+
     /// The constant evaluator asks this after resolving the callee. The intrinsic table and
     /// lang-item index supply its identity. Its qualifiers and body flag come from the head.
     pub(super) fn const_call<'n>(&self, names: impl NamesSource<'n>, index: &super::index::Index<'n>) -> blaze_consteval::FnKind {
@@ -1890,6 +1926,32 @@ pub struct CtorSig {
     pub generics: u32,
     pub inputs: blaze_own::Vec<PTy, Alloc<'static>>,
     pub output: PTy,
+}
+
+impl CtorSig {
+    /// Canonical type-checker [`tc::FnSig`] view of this tuple constructor.
+    pub fn fn_sig<'s>(&'s self, types: tc::PTys<'s>) -> tc::FnSig<'s> {
+        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } =
+            blaze_build::FnSigMeta::default();
+        tc::FnSig {
+            parent_count: 0,
+            own_count: self.generics,
+            declared_count: self.generics,
+            self_param: false,
+            header: tc::FnPtrHeader::RUST,
+            c_variadic: c_variadic.is_some(),
+            legacy_const_generics,
+            param_views: &[],
+            inputs: &self.inputs,
+            output: self.output,
+            types,
+            using_params: &[],
+            explicit_empty_using: false,
+            return_region: None,
+            return_regions: &[],
+            param_regions: &[],
+        }
+    }
 }
 
 /// An impl member fn's visibility as written (the Reference, "Visibility and privacy"), with
@@ -3957,6 +4019,8 @@ struct Member<'n> {
     /// The macro call in the container's body whose expansion it is in (its tokens' marks are
     /// that expansion's: front2 item_site.rs `member_marks`).
     written_by: Option<LibKey>,
+    /// True when `text` is synthesized inline (e.g. a trait-delegation forwarding method).
+    text_inline: bool,
 }
 
 impl Member<'_> {
@@ -3994,7 +4058,7 @@ using alloc: Alloc<'a>
         }
         match m.detail {
             Some(detail) => with alloc = alloc {
-                out.0.push(Member { lib: m.key, name: m.name.unwrap_or(""), detail, text: m.text, written_by: m.written_by });
+                out.0.push(Member { lib: m.key, name: m.name.unwrap_or(""), detail, text: m.text, written_by: m.written_by, text_inline: false });
             },
             None => {
                 names.gap("a member's outline detail beyond its kind (heads.rs: members)", Some(m.key));
@@ -5504,14 +5568,14 @@ impl<'n> Store<'n> {
             (Want::Fn(_), ItemDetail::Fn { .. } | ItemDetail::Const { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None)
+                self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None, false)
             }
             // A static's head is its type, as a const's, and its mutability (the Reference,
             // "Static items": "Mutable statics", `static mut`).
             (Want::Fn(_), ItemDetail::Static { .. }) => {
                 let env = Env { module, params: &[], bounds: Bounds::Done(&[]), self_: SelfTy::None, self_assoc: &[], anon: &[], consts: &[], body: None };
                 let marks = self.marks(names, key, text).map_err(|why| HeadError::Item(key, why))?;
-                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None);
+                let made = self.fn_head(names, keys, key, key, ck, None, &env, 0, 0, &[], &[], &v, text, detail, marks, false, None, false);
                 if made.is_ok() {
                     let m = if v.head[head::FLAGS] & sig::MUT != 0 { tc::Mutbl::Mut } else { tc::Mutbl::Not };
                     self.statics.insert(ck, m);
@@ -6443,6 +6507,9 @@ impl<'n> Store<'n> {
             }
             if is_blaze_attr(path, "drop_with") {
                 flags |= tc::TraitFlags::DROP_WITH;
+            }
+            if is_blaze_attr(path, "coherent") {
+                flags |= tc::TraitFlags::COHERENT;
             }
         }
         let alloc = self.tys.alloc();
@@ -7796,6 +7863,36 @@ impl<'n> Store<'n> {
             })
             .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))??;
         }
+        // Kotlin-grade trait delegation (`impl Trait for Wrapper by self.inner { ... }` / `;`):
+        // register every non-overridden `self`-taking trait method in `fns` so `assoc_item` and
+        // `resolve_instance` dispatch to the synthesized forwarding method (`Want::MemberFn`).
+        if v.delegate_expr().is_some()
+            && let Some((trait_lib, _)) = written
+        {
+            let trait_ms = with alloc = alloc { members(names, trait_lib) }
+                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))?;
+            for tm in trait_ms.0.iter() {
+                if !matches!(tm.detail, ItemDetail::Fn { .. }) {
+                    continue;
+                }
+                let tname = Name::of(tm.name);
+                if fns.iter().any(|(n, _)| *n == tname) {
+                    continue;
+                }
+                tm.record_signature_if_fn(names);
+                with_lowered_in(&mut scratch, names, trait_lib, tm.text, blaze_zir::body::ItemContext::TopLevel, |tmv| -> Result<(), Why> {
+                    if tmv.cfg_out() || !member_fn::takes_self(tmv)? {
+                        return Ok(());
+                    }
+                    let mk = keys.member(ck, MemberKind::Fn, tm.name).map_err(|c| Why::Program(format!("{c}").into_boxed_str(), whole))?;
+                    fns.push((tname, mk));
+                    fn_self.push(true);
+                    fn_vis.push(MemberVis::Public);
+                    Ok(())
+                })
+                .map_err(|e| Why::Program(format!("{e}").into_boxed_str(), whole))??;
+            }
+        }
         self.put_parse_scratch(scratch);
         let env = Env { self_assoc: &assoc, ..env };
         let mut preds = Preds::new_in(scope.clone_in(alloc));
@@ -8121,7 +8218,7 @@ impl<'n> Store<'n> {
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
     fn member_fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &ZirBodyView<'_>, member: &Member<'n>, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
         names.read_member_signature(member.lib, member.written_by);
-        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable) {
+        match self.fn_head(names, keys, lib, member.lib, key, container, outer, parent, parent_linear, parent_effects, inherited, v, member.text, member.detail, marks, container_const, container_const_unstable, member.text_inline) {
             Err(why @ (Why::Need(_) | Why::NeedConst(..))) => Err(why),
             Err(why) => {
                 self.fn_gaps.insert(key, why);
@@ -8192,6 +8289,17 @@ impl<'n> Store<'n> {
             let mut spread_ok = true;
             for &row in rows {
                 let f = lf::Field::decode(row)?;
+                if f.omitted {
+                    if let Some(nm) = f.name {
+                        let raw = v.name_text(nm)?;
+                        let text = raw.strip_prefix("r#").unwrap_or(raw);
+                        let name = Name::of(text);
+                        if let Some(pos) = merged.0.iter().position(|(_, existing, _)| *existing == name) {
+                            let _ = merged.0.remove_shift(pos);
+                        }
+                    }
+                    continue;
+                }
                 match f.name {
                     Some(nm) => {
                         let text = v.name_text(nm)?;
@@ -8353,7 +8461,7 @@ impl<'n> Store<'n> {
     /// `inherited` its container's clauses, `v` its own text's, `marks` its text's tokens'
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
-    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>) -> Result<(), Why> {
+    fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: &Env<'_>, parent: u32, parent_linear: u64, parent_effects: &[(u32, blaze_effects::ItemRow)], inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>, text_inline: bool) -> Result<(), Why> {
         let alloc = self.tys.alloc();
         let mut ps = blaze_own::Vec::with_capacity_in(outer.params.len(), alloc);
         ps.extend_from_slice(outer.params);
@@ -9163,7 +9271,7 @@ impl<'n> Store<'n> {
                 lib,
                 text,
                 text_prefix,
-                text_inline: false,
+                text_inline,
                 container,
                 parent,
                 own,

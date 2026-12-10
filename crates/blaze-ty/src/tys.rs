@@ -1304,6 +1304,16 @@ impl<'a> Tys<'a> {
     pub fn pred_ambiguous(&mut self) -> Pred {
         self.pred(ty::P_AMBIGUOUS, 0, 0)
     }
+
+    /// Exports every non-predicate type in this arena into a canonical, hash-consed Enum-SoA
+    /// [`crate::InternPool`] ready for 1-cycle equality and zero-copy `blaze-format` snapshots.
+    pub fn snapshot_intern_pool(
+        &self,
+    ) -> Result<crate::intern_pool::InternPool, crate::intern_pool::InternPoolError>
+    using alloc: Alloc<'_>
+    {
+        crate::intern_pool::InternPool::try_from_tys(self)
+    }
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
     if is_const && p.eat(T![_]) {
         // test anonymous_const
         // const _: u32 = 0;
+    } else if is_const {
+        assoc_name(p);
     } else {
         // test_err anonymous_static
         // static _: i32 = 5;
@@ -50,7 +52,9 @@ fn const_or_static<S: Sink>(p: &mut Parser<'_, S>, m: Marker, is_const: bool) {
         p.error("missing type for `static`");
     }
     if p.eat(T![=]) {
-        expressions::expr(p);
+        p.without_comptime_for(|p| {
+            expressions::expr(p);
+        });
     }
 
     if is_const {

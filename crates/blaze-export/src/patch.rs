@@ -5,8 +5,8 @@ use blaze_own::{AVec, Alloc};
 use blaze_tier::record::RelocKind;
 
 use crate::layout::{
-    RelocationSites, SlotTableView, emit_function, emit_got_stub, fill_traps, hash_fn_code,
-    hash_raw_record, hash_record_relro, hash_record_unwind,
+    RelocationSites, SlotTableView, compute_record_abi_hash, emit_function, emit_got_stub,
+    fill_traps, hash_fn_code, hash_raw_record, hash_record_relro, hash_record_unwind,
 };
 use crate::{
     DeltaRefusal, ExportError, ExportRunner, IncrementalPatchResult, PatchBatch, PatchCommitState,
@@ -15,6 +15,22 @@ use crate::{
 
 use DeltaRefusal as Refusal;
 use IncrementalPatchResult::{Patched, RequiresFullLink};
+
+/// One function replacement paired with its expected 32-byte ABI signature digest.
+#[derive(Clone, Copy)]
+pub struct PatchEdit<'r> {
+    pub symbol: Symbol,
+    pub record: RecordView<'r>,
+    pub abi_hash: [u8; 32],
+}
+
+impl<'r> PatchEdit<'r> {
+    /// Builds a [`PatchEdit`] whose `abi_hash` is computed from `(symbol, record)` via
+    /// [`compute_record_abi_hash`].
+    pub fn from_record(symbol: Symbol, record: RecordView<'r>) -> Self {
+        Self { symbol, record, abi_hash: compute_record_abi_hash(symbol, record, None) }
+    }
+}
 
 fn image_range(image: &[u8], at: u64, len: u64) -> Option<&[u8]> {
     let start = usize::try_from(at).ok()?;
@@ -60,7 +76,38 @@ pub fn plan_records_par_incremental_patch<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<IncrementalPatchResult<'a>, ExportError> {
-    Ok(match plan(prev_binary, prev_slots, changed, alloc, runner) {
+    let mut edits = AVec::with_capacity_in(changed.len(), alloc);
+    for &(symbol, record) in changed {
+        edits.push(PatchEdit::from_record(symbol, record));
+    }
+    plan_records_par_incremental_patch_checked(prev_binary, prev_slots, edits.as_slice(), alloc, runner)
+}
+
+/// Plans disjoint patches with explicit per-symbol `abi_hash` verification against `prev_slots`.
+pub fn plan_records_par_incremental_patch_checked<'a, R: ExportRunner>(
+    prev_binary: &[u8],
+    prev_slots: &SlotTable<'_>,
+    changed: &[PatchEdit<'_>],
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<IncrementalPatchResult<'a>, ExportError> {
+    Ok(match plan(prev_binary, prev_slots, changed, false, alloc, runner) {
+        Ok(batch) => Patched(batch),
+        Err(reason) => RequiresFullLink(reason),
+    })
+}
+
+/// Plans a minimal patch that promotes any in-slot (`at == home_at`) edited functions onto
+/// overflow-relocated GOT trampolines so subsequent `BZOV01` startup overlays redirect every
+/// caller purely in memory without touching the executable on disk again.
+pub fn plan_records_par_activate_got_stubs<'a, R: ExportRunner>(
+    prev_binary: &[u8],
+    prev_slots: &SlotTable<'_>,
+    changed: &[PatchEdit<'_>],
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<IncrementalPatchResult<'a>, ExportError> {
+    Ok(match plan(prev_binary, prev_slots, changed, true, alloc, runner) {
         Ok(batch) => Patched(batch),
         Err(reason) => RequiresFullLink(reason),
     })
@@ -69,7 +116,8 @@ pub fn plan_records_par_incremental_patch<'a, R: ExportRunner>(
 fn plan<'a, R: ExportRunner>(
     image: &[u8],
     previous: &SlotTable<'_>,
-    changed: &[(Symbol, RecordView<'_>)],
+    changed: &[PatchEdit<'_>],
+    force_got_trampoline: bool,
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<PatchBatch<'a>, Refusal> {
@@ -104,25 +152,33 @@ fn plan<'a, R: ExportRunner>(
     }
     let mut edits = AVec::new_in(alloc);
     edits.extend_from_slice(changed);
-    edits.sort_unstable_by_key(|edit| edit.0);
-    if let Some(pair) = edits.windows(2).find(|p| p[0].0 == p[1].0) {
-        return Err(Refusal::RelocLayoutChanged { symbol: pair[0].0 });
+    edits.sort_unstable_by_key(|edit| edit.symbol);
+    if let Some(pair) = edits.windows(2).find(|p| p[0].symbol == p[1].symbol) {
+        return Err(Refusal::RelocLayoutChanged { symbol: pair[0].symbol });
     }
     // Install incoming interior references before allocating any moves. An edit
     // earlier in symbol order must also see references added by later edits.
-    for &(symbol, record) in edits.iter() {
-        validate_relocations(previous.view(), &mut batch.updated_slots, symbol, record)?;
+    for edit in edits.iter() {
+        validate_relocations(previous.view(), &mut batch.updated_slots, edit.symbol, edit.record)?;
     }
 
     let mut splits = AVec::new_in(alloc);
     splits.push(0);
     let mut placements = AVec::new_in(alloc);
     let mut moves = AVec::new_in(alloc);
-    for &(symbol, record) in edits.iter() {
+    for edit in edits.iter() {
+        let (symbol, record) = (edit.symbol, edit.record);
         let idx = previous.slot_index(symbol).ok_or(Refusal::FunctionNotInSlots { symbol })?;
         let old = previous.slots()[idx];
         let meta = previous.slot_meta(idx);
         let len = record.code().len() as u64;
+        if edit.abi_hash != old.abi_hash {
+            return Err(Refusal::AbiMismatch {
+                symbol,
+                expected: old.abi_hash,
+                actual: edit.abi_hash,
+            });
+        }
         if old.shared_slot {
             return Err(Refusal::FoldedSlotShared { symbol });
         }
@@ -148,7 +204,8 @@ fn plan<'a, R: ExportRunner>(
         if image_range(image, old.at, old.code_len).map(hash_fn_code) != Some(old.code_digest) {
             return Err(Refusal::ImageMismatch);
         }
-        let (at, cap) = if len <= old.slot_cap {
+        let needs_move = len > old.slot_cap || (force_got_trampoline && old.at == old.home_at);
+        let (at, cap) = if !needs_move {
             (old.at, old.slot_cap)
         } else {
             let overflow = Refusal::SlotOverflow { symbol, need: len, have: old.slot_cap };
@@ -179,7 +236,8 @@ fn plan<'a, R: ExportRunner>(
     let edits = edits.as_slice();
     let placements = placements.as_slice();
     runner.map_splits_mut(batch.buffers_mut().1.as_mut_slice(), &splits, &mut results, |i, out| {
-        let (symbol, record) = edits[i];
+        let edit = edits[i];
+        let (symbol, record) = (edit.symbol, edit.record);
         let (_, at, _) = placements[i];
         let (code, padding) = out.split_at_mut(record.code().len());
         let sites = RelocationSites {
@@ -199,12 +257,12 @@ fn plan<'a, R: ExportRunner>(
         Ok(hash_fn_code(code))
     });
     batch.link_times.reloc_ns = runner.now_ns().saturating_sub(reloc_started);
-    for ((&(idx, at, cap), &(_, record)), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {
+    for ((&(idx, at, cap), edit), result) in placements.iter().zip(edits.iter()).zip(results.iter()) {
         let digest = result.ok_or(Refusal::ImageMismatch)??;
         let slot = batch.updated_slots.slot_mut(idx).ok_or(Refusal::ImageMismatch)?;
         slot.at = at;
         slot.slot_cap = cap;
-        batch.updated_slots.update_slot(idx, record.code().len() as u64, digest, hash_raw_record(record.bytes()));
+        batch.updated_slots.update_slot(idx, edit.record.code().len() as u64, digest, hash_raw_record(edit.record.bytes()));
     }
 
     // A later allocation can reuse all or part of a slot freed earlier in this batch.

@@ -158,8 +158,8 @@ fn text_bytes(
     let len = match items.identity(key) {
         Ok(Some(id)) => match id.at {
             Some(At::File(at)) if at == file => item_len(id.outline),
-            Some(At::Expansion(_)) => items.item(key).ok().flatten().and_then(|row| row.text).map_or(0, |span| span.len),
-            _ => 0,
+            Some(At::Expansion(_) | At::File(_)) => items.item(key).ok().flatten().and_then(|row| row.text).map_or(0, |span| span.len),
+            None => 0,
         },
         _ => {
             let lens = members.get_or_insert_with(|| member_lens(items, g));
@@ -232,13 +232,13 @@ fn list_owed_files<'n, 'a>(
     use blaze_scope::resolve::At;
     use blaze_surface::ItemKind;
 
-    let mut files: blaze_own::AVec<'a, (u32, Option<&'n str>)> = blaze_own::AVec::with_capacity_in(owed_files.len(), alloc);
+    let mut cur_file: Option<(u32, Option<&'n str>)> = None;
     let mut start_in = |file: u32, text: &str| -> Option<u32> {
-        let base = match files.iter().find(|(f, _)| *f == file) {
-            Some((_, base)) => *base,
-            None => {
+        let base = match cur_file {
+            Some((f, base)) if f == file => base,
+            _ => {
                 let base = BodySource::own_file(records, file);
-                files.push((file, base));
+                cur_file = Some((file, base));
                 base
             }
         }?;
@@ -2756,8 +2756,9 @@ fn execute_member_job<'f, 'r, 'snap>(
                 let file_outline = usize::try_from(outline_at).ok().and_then(|idx| ctx.outlined.get(idx));
                 let read = match (records.file_now(0, file), NamesSource::edition_of(records, 0)) {
                     (Some(text), Some(edition)) => {
+                        let file_edition = work::FileEdition { syntax: edition, blaze: records.blaze_edition(0) };
                         let reused_view = file_outline
-                            .filter(|one| one.edition == edition.byte())
+                            .filter(|one| one.edition == file_edition.byte())
                             .and_then(|one| one.made.as_ref().ok())
                             .and_then(|record| {
                                 let payload = record.payload_bytes().ok()?;
@@ -4884,9 +4885,9 @@ fn file_labels<'f>(cx: &Cx, root: &Dir<ReadWrite>, outlined: &[crate::engine_tas
         crate::work::Unread::Text(_) | crate::work::Unread::Changed => LabelLost::NotText,
     })?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| LabelLost::NotText)?;
-    let edition = blaze_surface::Edition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
+    let edition = work::FileEdition::from_byte(one.edition).ok_or(LabelLost::NoEdition { byte: one.edition })?;
     let erased = blaze_own::Erased::new(frame);
-    let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
+    let outline = crate::multi_target::outline(text, edition, erased.handle());
     let mut found = Vec::new_in(frame);
     for item in outline.items().iter() {
         if work::checked_body(&outline, item).is_none() && !work::expansion_entry(&outline, item, text) {
@@ -5889,9 +5890,10 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: impl Into<work::FileEdition>,
         pin: DepFilePin,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
+        let edition = edition.into();
         let ed = edition.byte();
         let hash = Self::slot_hash(world_at, index, ed);
         let check_surface = self.check_slot_surface();
@@ -5966,10 +5968,11 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: impl Into<work::FileEdition>,
         pin: DepFilePin,
         bump: blaze_own::Bump<'n>,
     ) -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
+        let edition = edition.into();
         let ed = edition.byte();
         let hash = Self::slot_hash(world_at, index, ed);
         let digest = digest.unwrap_or_else(|| ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes()));
@@ -5978,7 +5981,9 @@ impl DependencyFiles {
         blaze_mem::frame::task(bstd::mem::Tag::Parse, |scratch| -> Result<ColdDepOutline<'n>, blaze_scope::items_record::ItemsRecordError> {
             let erased = blaze_own::Erased::new(scratch);
             let alloc = erased.handle();
-            let outline = blaze_zir::file_items::outline(text, edition, alloc);
+            let outline = blaze_zir::file_items::outline_with_extensions(
+                text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), alloc,
+            );
             let raw = outline.to_file_items(text, digest, alloc)
                 .map_err(|why| blaze_scope::items_record::ItemsRecordError::FileItemsBuild { file: index, why })?;
             let surface = outline.surface();
@@ -6055,7 +6060,7 @@ impl DependencyFiles {
         pin: DepFilePin,
         bump: blaze_own::Bump<'n>,
     ) -> Result<blaze_scope::items_record::CurrentFile<'n>, blaze_scope::items_record::ItemsRecordError> {
-        self.get_or_outline_with_cx(snapshot, world_at, index, text, digest, expected_surface, edition, pin, None, None, bump)
+        self.get_or_outline_with_cx(snapshot, world_at, index, text, digest, expected_surface, edition.into(), pin, None, None, bump)
     }
 
     #[expect(clippy::too_many_arguments, reason = "dependency file lookup: snapshot, identity, text, digest, expected surface, edition, pin, clock, cx, bump")]
@@ -6067,7 +6072,7 @@ impl DependencyFiles {
         text: &'n str,
         digest: Option<ContentId>,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         pin: DepFilePin,
         clock: Option<&Clock>,
         cx: Option<&Cx>,
@@ -6269,7 +6274,8 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         index: u32,
         path: blaze_scope::package_path::PackagePath<'_>,
         surface: ContentId,
-        edition: blaze_surface::Edition,
+        syntax: blaze_surface::Edition,
+        blaze: Option<edition::BlazeEdition>,
         bump: blaze_own::Bump<'n>,
     ) -> Result<Option<blaze_scope::items_record::CurrentFile<'n>>, blaze_scope::items_record::ItemsRecordError> {
         let Some(package) = self.packages.get(krate) else { return Ok(None) };
@@ -6277,7 +6283,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
         if let Some(real) = full.strip_prefix("/0/")
             && (!self.has_unread_outlines || outline_exists(self.outlines, real, self.alloc))
         {
-            return self.inner.file_items(krate, index, path, surface, edition, bump);
+            return self.inner.file_items(krate, index, path, surface, syntax, blaze, bump);
         }
         let Some(text) = blaze_scope::resolve::SourceTexts::read(self.texts, krate, &full) else {
             return Ok(None);
@@ -6318,7 +6324,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
             crate::front_load::pack_entry_digest(self.texts, &full)
         };
         let Some(&world_at) = self.world_ats.get(krate) else {
-            return blaze_scope::items_record::CurrentFile::from_text(index, text, edition, bump).map(Some);
+            return blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, syntax, blaze, bump).map(Some);
         };
         let pin = if full.starts_with("/0/") {
             DepFilePin::LocalOnly
@@ -6335,7 +6341,7 @@ impl<'n> blaze_ladder::front2::source::Load<'n> for BodiesLoad<'n> {
                 text,
                 digest,
                 surface,
-                edition,
+                work::FileEdition { syntax, blaze },
                 pin,
                 Some(self.clock),
                 Some(self.texts.cx),
@@ -6729,6 +6735,8 @@ pub(crate) struct Prepared<'s, 'f, 'r> {
     found: Option<Found<'f, 'r>>,
     /// The bodies to check, by (member, file, name).
     ones: &'f [One<'f>],
+    /// Sorted `(task.planned.name, index in ones)` for O(log N) lookup in `BodyRunner` and `join_ready`.
+    ones_by_name: &'f [(Name, usize)],
     outlined: &'s [Outlined<'s>],
     root: &'s Dir<ReadWrite>,
     fs: &'s bstd::fs::Fs,
@@ -6823,7 +6831,7 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         text: &'s str,
         verify_digest: bool,
         bump: blaze_own::Bump<'s>,
@@ -6838,7 +6846,7 @@ impl crate::front_load::OpenByNeed for LazyScopeRecords<'_> {
         nfiles: usize,
         file: u32,
         expected_surface: ContentId,
-        edition: blaze_surface::Edition,
+        edition: work::FileEdition,
         text: &'s str,
         known_digest: Option<ContentId>,
         verify_digest: bool,
@@ -6919,6 +6927,8 @@ pub(crate) struct BodyRunner<'v, 'f, 'r> {
     plants: RowPlants,
     /// The bodies this setup left to check, by (member, file, name).
     ones: &'v [One<'f>],
+    /// Sorted `(task.planned.name, index in ones)` for O(log N) lookup.
+    ones_by_name: &'v [(Name, usize)],
     clock: &'v Clock,
     /// The request's scope records opened by need ([`Prepared::scope_records`]): every run's
     /// crates past its member ([`GroupCrates::ByNeed`]) are opened here at their first question.
@@ -6983,11 +6993,17 @@ impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
         }
     }
 
+    fn find_one(&self, name: Name) -> Option<&'v One<'f>> {
+        let pos = self.ones_by_name.binary_search_by_key(&name, |&(n, _)| n).ok()?;
+        let &(_, at) = self.ones_by_name.get(pos)?;
+        self.ones.get(at)
+    }
+
     /// The member's own `CrateScope` cell (`Stage::Names`) for `body`: what `BodyKind::run`
     /// peeks before opening scope crates or typechecking so a body scheduled in the same tick as
     /// `FileItems` (`Stage::Outlines`) parks in O(1) instead of running twice.
     pub(crate) fn own_scope_cell(&self, body: Name) -> Option<CellId> {
-        let one = self.ones.iter().find(|one| one.task.planned.name == body)?;
+        let one = self.find_one(body)?;
         let group = self.groups.get(usize::try_from(one.group).ok()?)?;
         Some(CellId { of: group.own, cell: WHOLE })
     }
@@ -6997,7 +7013,7 @@ impl<'v, 'f, 'r> BodyRunner<'v, 'f, 'r> {
     /// did not leave to check is refused, naming it.
     pub(crate) fn run_body<'a, R: CellDigests>(&self, cx: &Cx, reads: &R, task: &Task, alloc: SharedAlloc<'a>) -> Result<BodyRun<'a, 'f>, NotInSetup> {
         let name = task.planned.name;
-        let one = self.ones.iter().find(|one| one.task.planned.name == name).ok_or(NotInSetup { body: name, what: "not a body its phase's setup left to check (engine_bodies.rs `prepare`)" })?;
+        let one = self.find_one(name).ok_or(NotInSetup { body: name, what: "not a body its phase's setup left to check (engine_bodies.rs `prepare`)" })?;
         let shared = self.over(reads);
         let mut run = BodyRun { out: Buffer::new_in(alloc), ran: SVec::new_in(alloc), findings: RunOut::new(alloc), tally: crate::engine_seeds::SeedTally::default(), span: (0, 0) };
         let began = crate::engine_times::ns(self.clock.now().since_start());
@@ -7037,6 +7053,7 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
             unread_digests: self.unread_digests.as_deref().map(blaze_own::Vec::as_slice),
             plants: self.plants,
             ones: self.ones,
+            ones_by_name: self.ones_by_name,
             clock: self.clock,
             by_need,
             dep_files: &self.dep_files,
@@ -7179,25 +7196,14 @@ impl<'s, 'f, 'r> Prepared<'s, 'f, 'r> {
         self.dep_files.persist(cx, store, &mut stage.member_rows, self.heap)?;
         let mut entries: SVec<'a, &[One<'f>]> = SVec::with_capacity_in(runs.len(), alloc);
         let mut buffers: SVec<'a, (Buffer<'a>, SVec<'a, Ran<'f>>, RunOut<'a>)> = SVec::with_capacity_in(runs.len(), alloc);
-        let ones_by_name: Option<SVec<'a, (Name, usize)>> = if self.ones.len() > 8 && runs.len() > 1 {
-            let mut idx: SVec<'a, (Name, usize)> = SVec::with_capacity_in(self.ones.len(), alloc);
-            idx.extend(self.ones.iter().enumerate().map(|(at, one)| (one.task.planned.name, at)));
-            idx.sort_unstable_by_key(|&(name, _)| name);
-            Some(idx)
-        } else {
-            None
-        };
         for run in runs.into_iter() {
             stage.seeds.add(&run.tally);
             times.job(crate::engine_times::Step::BodiesRun, run.span.0, run.span.1);
             // The run's one entry: its body's `One` (`run_body` runs one, never a slice).
-            let one = run.ran.first().and_then(|ran| match ones_by_name.as_ref() {
-                Some(idx) => idx
-                    .binary_search_by_key(&ran.name, |&(name, _)| name)
-                    .ok()
-                    .and_then(|pos| idx.get(pos))
-                    .and_then(|&(_, at)| self.ones.get(at)),
-                None => self.ones.iter().find(|one| one.task.planned.name == ran.name),
+            let one = run.ran.first().and_then(|ran| {
+                let pos = self.ones_by_name.binary_search_by_key(&ran.name, |&(name, _)| name).ok()?;
+                let &(_, at) = self.ones_by_name.get(pos)?;
+                self.ones.get(at)
             });
             entries.push(one.map_or(&[][..], core::slice::from_ref));
             buffers.push((run.out, run.ran, run.findings));
@@ -7766,6 +7772,7 @@ impl<'f> BodiesStage<'f> {
                 pack_outlines: stage.pack_outlines.as_ref().map(blaze_own::Share::share),
                 found: None,
                 ones: &[],
+                ones_by_name: &[],
                 outlined: handles.outlined,
                 root: handles.root,
                 fs: &handles.env.fs,
@@ -8011,6 +8018,10 @@ impl<'f> BodiesStage<'f> {
         // 3. Your code first is the next piece (end-state.md D157); today: by member, file, name.
         ones.sort_unstable_by_key(|one| (one.group, one.file, one.task.planned.name));
         let ones: &'f [One<'f>] = ones.into_bump_slice();
+        let mut ones_by_name: Vec<(Name, usize), &'f Frame> = Vec::with_capacity_in(ones.len(), frame);
+        ones_by_name.extend(ones.iter().enumerate().map(|(at, one)| (one.task.planned.name, at)));
+        ones_by_name.sort_unstable_by_key(|&(name, _)| name);
+        let ones_by_name: &'f [(Name, usize)] = ones_by_name.into_bump_slice();
         if let Some(found) = found.as_mut() {
             for one in ones {
                 if let Some(group) = usize::try_from(one.group).ok().and_then(|idx| found.groups.get_mut(idx)) {
@@ -8036,6 +8047,7 @@ impl<'f> BodiesStage<'f> {
             pack_outlines: self.pack_outlines.as_ref().map(blaze_own::Share::share),
             found,
             ones,
+            ones_by_name,
             outlined: handles.outlined,
             root: handles.root,
             fs: &handles.env.fs,
@@ -8226,20 +8238,22 @@ impl<'f> BodiesStage<'f> {
             }
             self.seeds.add(&tally);
         } else if !runs.is_empty() {
-            // Sort each group's runs by descending cost, keeping the result slots independent
-            // of dispatch. Seed workers by the heaviest run in each crate, then by total work.
-            let mut keyed: SVec<'p, (u32, u64, usize)> = SVec::with_capacity_in(runs.len(), at_phase);
+            // Sort each group's runs strictly descending by predicted body byte size, tie-broken
+            // deterministically by `ItemKey` (then original slot `at`) for reproducible LPT
+            // heaviest-first dispatch at t = 0.
+            let mut keyed: SVec<'p, (u32, u64, Option<ItemKey>, usize)> = SVec::with_capacity_in(runs.len(), at_phase);
             for (at, &run) in runs.iter().enumerate() {
                 let group = run.first().map_or(0, |one| one.group);
                 let cost: u64 = run.iter().map(|one| predicted(one.costs, 0, one.items.len())).sum();
-                keyed.push((group, cost, at));
+                let tie_key = run.first().and_then(|one| one.items.first().copied());
+                keyed.push((group, cost, tie_key, at));
             }
-            keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+            lpt_sort_group_runs(&mut keyed);
             let mut group_runs_buf: SVec<'p, usize> = SVec::with_capacity_in(runs.len(), at_phase);
             let mut group_suffix_buf: SVec<'p, u64> = SVec::with_capacity_in(runs.len().saturating_mul(2), at_phase);
             let mut group_ranges = SVec::new_in(at_phase);
             let mut pos = 0usize;
-            while let Some(&(group, heaviest, _)) = keyed.get(pos) {
+            while let Some(&(group, heaviest, _, _)) = keyed.get(pos) {
                 let mut end = pos + 1;
                 while keyed.get(end).is_some_and(|entry| entry.0 == group) {
                     end += 1;
@@ -8248,12 +8262,12 @@ impl<'f> BodiesStage<'f> {
                 let s_start = group_suffix_buf.len();
                 let mut total_cost = 0u64;
                 if let Some(slice) = keyed.get(pos..end) {
-                    for &(_, cost, at) in slice {
+                    for &(_, cost, _, at) in slice {
                         group_runs_buf.push(at);
                         total_cost = total_cost.saturating_add(cost);
                     }
                     let mut rem = total_cost;
-                    for &(_, cost, _) in slice {
+                    for &(_, cost, _, _) in slice {
                         group_suffix_buf.push(rem);
                         rem = rem.saturating_sub(cost);
                     }
@@ -8995,7 +9009,7 @@ impl<'f> BodiesStage<'f> {
         }
         if one.found.len != 0 {
             let file = outlined.get(one.file as usize).ok_or(EngineCheckError::Unplaced { body: name, what: "its file is none of the planner's outlines" })?;
-            let edition = blaze_surface::Edition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?;
+            let edition = work::FileEdition::from_byte(file.edition).ok_or(EngineCheckError::Unplaced { body: name, what: "its file's edition byte is no edition" })?.syntax;
             let start = one.found.start as usize;
             let findings = self.findings.as_deref().and_then(|all| all.get(start..start + one.found.len as usize))
                 .ok_or(EngineCheckError::Unplaced { body: name, what: "its finding range is outside the Bodies stage's list" })?;
@@ -9532,7 +9546,18 @@ impl<'f> BodiesStage<'f> {
         let items = self.items;
         let tasks = self.item_tasks;
         let _ = writeln!(into, "bodies: {items} item bodies checked in {tasks} task(s); {} body(ies) a macro wrote that no entry covers", self.uncovered);
+        let max_single_ns = if self.cost_fit.longest.0 > 0 {
+            self.cost_fit.longest.0
+        } else {
+            checked.first().map_or(0, |one| one.0)
+        };
+        let tail = lpt_tail_stats(max_single_ns, sum, self.wall_ns, workers);
         let _ = writeln!(into, "bodies: us a body: sum {}, median {}; {} bodies a CPU second; phase wall {} us against {} us of body CPU ({parallel:.1}x)", sum / 1000, median / 1000, per_cpu_s, self.wall_ns / 1000, sum / 1000);
+        let _ = writeln!(
+            into,
+            "bodies: lpt tail: bodies_max_single_ms={:.1} bodies_lpt_tail_ratio={:.2} (wall_over_ideal={:.2}x)",
+            tail.bodies_max_single_ms, tail.bodies_lpt_tail_ratio, tail.wall_over_ideal,
+        );
         if self.cost.rounds > 0 || self.cost.ns.iter().any(|&ns| ns > 0) {
             let parts_ns: u64 = self.cost.ns.iter().copied().sum();
             let _ = write!(into, "bodies: cost parts (us / entries): total {} us;", parts_ns / 1000);
@@ -10524,10 +10549,44 @@ fn try_claim_unclaimed(queues: &[GroupQueue<'_>], idx: usize) -> Option<(usize, 
     }
 }
 
-/// Claim long runs globally before spending a worker on crate affinity. For shorter runs,
-/// spread out across unclaimed crates first, then help the busiest active crate.
+/// Deterministic LPT (Longest-Processing-Time-First) tail summary emitted into `.blaze/profile.txt`
+/// so single-core straggler bodies surface immediately in `runs.last().bottlenecks()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BodyLptTailStats {
+    bodies_max_single_ms: f64,
+    /// Ratio of the single slowest body to total phase wall time (`max_single_ns / wall_ns`).
+    /// Approaches `1.0` when a single straggler body dominates the entire `Bodies` phase.
+    bodies_lpt_tail_ratio: f64,
+    /// Phase wall time divided by ideal parallel time (`wall_ns / (sum_cpu_ns / workers)`).
+    wall_over_ideal: f64,
+}
+
+fn lpt_tail_stats(max_single_ns: u64, sum_cpu_ns: u64, wall_ns: u64, workers: NonZeroU32) -> BodyLptTailStats {
+    let bodies_max_single_ms = max_single_ns as f64 / 1e6;
+    let bodies_lpt_tail_ratio = if wall_ns == 0 { 0.0 } else { max_single_ns as f64 / wall_ns as f64 };
+    let ideal_ns = sum_cpu_ns as f64 / f64::from(workers.get().max(1));
+    let wall_over_ideal = if ideal_ns <= 0.0 { 0.0 } else { wall_ns as f64 / ideal_ns };
+    BodyLptTailStats { bodies_max_single_ms, bodies_lpt_tail_ratio, wall_over_ideal }
+}
+
+/// Deterministic LPT (Longest-Processing-Time-First) sort of `(group, predicted_bytes, tie_key, run_slot)`:
+/// groups adjacent runs by member group, and within each group sorts strictly descending by
+/// estimated body byte size, tie-broken deterministically by `ItemKey` then original slot.
+fn lpt_sort_group_runs(keyed: &mut [(u32, u64, Option<ItemKey>, usize)]) {
+    keyed.sort_unstable_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+}
+
+/// Claim every medium/heavy run (`>= SINGLE_BODY_BYTES`) globally heaviest-first at `t = 0` and
+/// on group switches so all heavy bodies launch immediately while small bodies pack around them.
+/// For tiny runs (`< SINGLE_BODY_BYTES`), spread out across unclaimed crates first, then help the
+/// busiest active crate.
 fn claim_group_work(queues: &[GroupQueue<'_>], preferred: Option<usize>) -> Option<(usize, usize)> {
-    while let Some((idx, slot)) = heaviest_run(queues, SLICE_BYTES) {
+    while let Some((idx, slot)) = heaviest_run(queues, SINGLE_BODY_BYTES) {
         let q = &queues[idx];
         q.active_workers.fetch_add(1, Ordering::Relaxed);
         if let Some(at) = q.claim(slot) {
@@ -10730,10 +10789,10 @@ impl<'d, 'a, 'b, 'f> StretchDriver<'d, 'a, 'b, 'f> {
                         let next_at = loop {
                             let slot = queue.cursor.load(Ordering::Relaxed);
                             queue.next_cost(slot)?;
-                            if let Some((idx, head)) = heaviest_run(queues, SLICE_BYTES)
+                            if let Some((idx, head)) = heaviest_run(queues, SINGLE_BODY_BYTES)
                                 && (!core::ptr::eq(*queue, &queues[idx]) || slot != head)
                             {
-                                // Yield the warm stretch while a heavier run is still waiting.
+                                // Yield the warm stretch while a heavier medium/heavy run is still waiting.
                                 return None;
                             }
                             if let Some(at) = queue.claim(slot) {
@@ -12828,6 +12887,9 @@ fn found_of<'s>(line: &Line<'_>, written: Option<Unplaced<'_>>, item: Option<(&s
         return syntax_found(line, written, item, scratch).map(Some);
     }
     let (rule, code) = match &line.what {
+        SaidWhat::Type { code } if *code == blaze_typeck::DiagCode::BlazeEditionForget.code() => {
+            (crate::lints::number_of(blaze_lint::Rule::BlazeEditionForget), None)
+        }
         SaidWhat::Type { code } => (crate::body_types::TYPES, Some(*code)),
         SaidWhat::Borrow { code } => (crate::body_types::BORROWS, Some(*code)),
         SaidWhat::Lint { lint } => match blaze_lint::Rule::from_name(lint) {
@@ -13548,7 +13610,7 @@ where
         let host_items = blaze_scope::items_record::ItemsRecord::from_verified_with_files(
             proof,
             alloc,
-            move |index, _, _, _| items.current_file(index).map(Some),
+            move |index, _, _, _, _| items.current_file(index).map(Some),
         );
         let expansions = self.fb.alloc_val(crate::front_load::OwnExpansionSlices(self.load));
         let host = self.fb.alloc_val(
@@ -14949,7 +15011,7 @@ mod worker_frame_caps_tests {
         let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(
             aligned(&items_bytes, bump),
             alloc,
-            move |index, _, _, _| {
+            move |index, _, _, _, _| {
                 let Some(&file) = usize::try_from(index).ok().and_then(|i| files_slice.get(i)) else {
                     return Ok(None);
                 };
@@ -15732,5 +15794,75 @@ mod worker_frame_caps_tests {
         let rev = run_order(true);
         assert_eq!(fwd.as_slice(), rev.as_slice(), "Rule 25: widened CellId set must be order-independent");
         assert_eq!(fwd.len(), 5 + 2 + 1 + 1, "5 own + 2 dep_fine + 1 dep_wide(WHOLE) + 1 dep_whole(WHOLE)");
+    }
+
+    #[test]
+    fn lpt_body_dispatch_orders_heaviest_first_with_deterministic_item_key_tiebreak() {
+        let ik = |n: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[0] = n;
+            ItemKey(ContentId(bytes))
+        };
+        // Same group: unsorted `[100B, 50_000B, 200B, 10_000B]` plus equal-size tie-break pair.
+        let mut keyed = [
+            (0u32, 100u64, Some(ik(4)), 0usize),
+            (0u32, 50_000u64, Some(ik(1)), 1usize),
+            (0u32, 200u64, Some(ik(3)), 2usize),
+            (0u32, 10_000u64, Some(ik(9)), 3usize),
+            (0u32, 10_000u64, Some(ik(2)), 4usize),
+        ];
+        lpt_sort_group_runs(&mut keyed);
+        let ordered_sizes: [u64; 5] = [keyed[0].1, keyed[1].1, keyed[2].1, keyed[3].1, keyed[4].1];
+        assert_eq!(ordered_sizes, [50_000, 10_000, 10_000, 200, 100]);
+        // Tie at 10_000B breaks deterministically by ascending `ItemKey`.
+        assert_eq!(keyed[1].2, Some(ik(2)));
+        assert_eq!(keyed[2].2, Some(ik(9)));
+
+        // Cross-group `claim_group_work` dispatches all heavy/medium runs (>= SINGLE_BODY_BYTES)
+        // globally heaviest-first at t = 0 before spreading onto tiny runs.
+        let g0_runs = [10usize, 11usize];
+        let g0_suffix = [52_048u64, 2_048u64, 0u64]; // 50_000B then 2_048B (between 1KiB and 4KiB)
+        let g1_runs = [20usize, 21usize];
+        let g1_suffix = [10_200u64, 200u64, 0u64]; // 10_000B then 200B
+        let g2_runs = [30usize];
+        let g2_suffix = [100u64, 0u64]; // 100B
+        let queues = [
+            GroupQueue {
+                group: 0,
+                runs: &g0_runs,
+                suffix_cost: &g0_suffix,
+                cursor: CachePadded::new(AtomicUsize::new(0)),
+                active_workers: CachePadded::new(AtomicUsize::new(0)),
+            },
+            GroupQueue {
+                group: 1,
+                runs: &g1_runs,
+                suffix_cost: &g1_suffix,
+                cursor: CachePadded::new(AtomicUsize::new(0)),
+                active_workers: CachePadded::new(AtomicUsize::new(0)),
+            },
+            GroupQueue {
+                group: 2,
+                runs: &g2_runs,
+                suffix_cost: &g2_suffix,
+                cursor: CachePadded::new(AtomicUsize::new(0)),
+                active_workers: CachePadded::new(AtomicUsize::new(0)),
+            },
+        ];
+        // Workers claiming at t = 0 launch 50_000B, 10_000B, 2_048B strictly descending!
+        assert_eq!(claim_group_work(&queues, Some(2)), Some((0, 10)));
+        assert_eq!(claim_group_work(&queues, Some(2)), Some((1, 20)));
+        assert_eq!(claim_group_work(&queues, Some(2)), Some((0, 11)));
+        // Remaining tiny runs (< SINGLE_BODY_BYTES) respect preferred group / unclaimed spread.
+        assert_eq!(claim_group_work(&queues, Some(2)), Some((2, 30)));
+        assert_eq!(claim_group_work(&queues, None), Some((1, 21)));
+        assert_eq!(claim_group_work(&queues, None), None);
+
+        // LPT tail telemetry flags single-core straggler dominance cleanly.
+        let workers = NonZeroU32::new(18).expect("non-zero");
+        let stats = lpt_tail_stats(36_000_000_000, 180_000_000_000, 40_000_000_000, workers);
+        assert!((stats.bodies_max_single_ms - 36_000.0).abs() < 1e-6);
+        assert!((stats.bodies_lpt_tail_ratio - 0.9).abs() < 1e-6);
+        assert!((stats.wall_over_ideal - 4.0).abs() < 1e-6);
     }
 }

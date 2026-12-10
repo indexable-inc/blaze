@@ -29,13 +29,29 @@
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
 
+use core::cell::RefCell;
 use core::mem::{align_of, size_of};
 
 use blaze_int::Int;
 use blaze_machine::Request;
 
+use crate::block::{
+    Aligned, AlignedMut, BlockError, BlockIo, BlockIoExt, BlockKind, BlockOp, BlockSize,
+    Lba as BlockLba,
+};
 use crate::digest::Blake3;
 use crate::own::Capability;
+
+pub mod time_travel;
+
+pub use self::time_travel::{
+    DELTA_MAGIC, DeltaApplyReport, DeltaSink, DeltaSummary, HostAdminGrant, HostRetentionAdmin,
+    MAX_BITMAP_PAGES, MAX_LOGICAL_BLOCKS, MAX_SNAP_LABEL_LEN, MAX_SNAPSHOTS, NANOS_PER_DAY,
+    NANOS_PER_HOUR, NANOS_PER_WEEK, PruneReport, RADIX_FANOUT, ReadOnlySnapshot, RetentionPolicy,
+    SUPERBLOCK_MAGIC, SliceDeltaSink, SnapId, SnapshotControl, SnapshotMeta, TimeTravelCommitPhase,
+    TimeTravelError, TimeTravelPlant, TimeTravelSuperblock, TimeTravelVolume, VerifiedSuperblock,
+    VolumeWriter,
+};
 
 // ============================================================================
 // Part 1: The 4 Minimal Hardware `BlockVol` Primitives
@@ -333,6 +349,10 @@ pub enum StorageError {
     InvalidSlot { slot: u16, slots: usize },
     /// Verified page carried a different [`PageKind`] than the caller required.
     UnexpectedPageKind { lba: Lba, expected: PageKind, found: PageKind },
+    /// Mutation (write or trim) attempted on a read-only snapshot or volume view.
+    ReadOnly,
+    /// Underlying [`BlockIo`] driver error (OS errno, power loss, or misaligned/re-entrant access).
+    IoError { lba: Lba, op: BlockOp, errno: u16 },
 }
 
 impl From<BatchFull> for StorageError {
@@ -511,6 +531,172 @@ pub trait BlockDriver {
 
     /// Executes a linear space-reclamation [`BlockTrimReq`].
     fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError>;
+}
+
+/// Zero-cost adapter exposing any `bstd::block::BlockIo` driver (`MappedFileIo`, `DirectIo`,
+/// `SimBlockIo`, `DeviceBlockIo`) as a [`BlockDriver`].
+///
+/// Uses `core::cell::RefCell` solely to bridge [`BlockDriver::read_block`]'s `&self` signature to
+/// [`BlockIo::read_blocks`]'s `&mut self` without `unsafe` or heap allocation. Mutable batch and
+/// sync paths (`&mut self`) access the inner driver directly via `RefCell::get_mut`.
+///
+/// Because [`BlockIo`] has no physical discard/punch-hole operation, `IoOp::Trim` and
+/// [`BlockDriver::execute_trim`] validate range bounds and act as advisory no-ops returning `0`
+/// physically reclaimed blocks.
+pub struct BlockIoDriver<B> {
+    inner: RefCell<B>,
+    capacity_blocks: u64,
+}
+
+impl<B: BlockIo> BlockIoDriver<B> {
+    /// Wraps any [`BlockIo`] driver with an explicit 4 KiB block capacity.
+    #[inline]
+    #[must_use]
+    pub const fn new(io: B, capacity_blocks: u64) -> Self {
+        Self { inner: RefCell::new(io), capacity_blocks }
+    }
+
+    /// Wraps any [`BlockIoExt`] driver (`MappedFileIo`, `DirectIo`, `SimBlockIo`, `DeviceBlockIo`),
+    /// reading its exact 4 KiB block capacity from [`BlockIoExt::total_blocks`].
+    #[inline]
+    #[must_use]
+    pub fn from_ext(io: B) -> Self
+    where
+        B: BlockIoExt,
+    {
+        let capacity_blocks = io.total_blocks().0;
+        Self { inner: RefCell::new(io), capacity_blocks }
+    }
+
+    /// Mutable access to the wrapped [`BlockIo`] driver (e.g., to trigger `SimBlockIo::crash` or
+    /// `MappedFileIo::grow`).
+    #[inline]
+    pub fn inner_mut(&mut self) -> &mut B {
+        self.inner.get_mut()
+    }
+
+    /// Updates the cached block capacity after growing the underlying driver (e.g. `MappedFileIo::grow`).
+    #[inline]
+    pub fn set_capacity_blocks(&mut self, capacity_blocks: u64) {
+        self.capacity_blocks = capacity_blocks;
+    }
+
+    /// Unwraps and returns the inner [`BlockIo`] driver.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> B {
+        self.inner.into_inner()
+    }
+}
+
+fn map_block_error(lba: Lba, err: BlockError) -> StorageError {
+    match err.kind {
+        BlockKind::Past { .. } => StorageError::OutOfBounds,
+        BlockKind::NoHead => StorageError::NoValidSuperblock,
+        BlockKind::Corrupt { .. } => {
+            StorageError::CorruptPage { lba, expected_lba: lba, checksum_mismatch: true }
+        }
+        BlockKind::Errno { code, .. } => StorageError::IoError { lba, op: err.op, errno: code },
+        BlockKind::OtherBlock { .. }
+        | BlockKind::NotAtomic { .. }
+        | BlockKind::Unreadable { .. }
+        | BlockKind::Short { .. }
+        | BlockKind::Fs(_)
+        | BlockKind::Sim(_)
+        | BlockKind::Shape(_)
+        | BlockKind::Facts(_)
+        | BlockKind::Unbuilt { .. }
+        | BlockKind::Stopped(_)
+        | BlockKind::WalFull
+        | BlockKind::InvalidArg { .. }
+        | BlockKind::PowerLoss => StorageError::IoError { lba, op: err.op, errno: 0 },
+    }
+}
+
+impl<B: BlockIo> BlockDriver for BlockIoDriver<B> {
+    #[inline]
+    fn capacity_blocks(&self) -> u64 {
+        self.capacity_blocks
+    }
+
+    fn read_block(&self, lba: Lba, dst: &mut Block4K) -> Result<(), StorageError> {
+        if lba.as_u64() >= self.capacity_blocks {
+            return Err(StorageError::OutOfBounds);
+        }
+        let Ok(mut io) = self.inner.try_borrow_mut() else {
+            return Err(StorageError::IoError { lba, op: BlockOp::Read, errno: 0 });
+        };
+        let aligned = AlignedMut::new(dst.as_bytes_mut(), BlockSize::PAGE)
+            .map_err(|_| StorageError::IoError { lba, op: BlockOp::Read, errno: 0 })?;
+        io.read_blocks(BlockLba(lba.as_u64()), aligned).map_err(|e| map_block_error(lba, e))
+    }
+
+    fn execute_batch<const CAP: usize>(
+        &mut self,
+        req: BlockBatchReq<CAP>,
+        slots: &mut [Block4K],
+    ) -> Result<BatchDone, StorageError> {
+        let batch = req.into_batch();
+        let io = self.inner.get_mut();
+        let mut completed = 0u16;
+        for &op in batch.as_slice() {
+            match op {
+                IoOp::Read { lba, slot } => {
+                    if lba.as_u64() >= self.capacity_blocks {
+                        return Err(StorageError::OutOfBounds);
+                    }
+                    let slot_idx = usize::from(slot);
+                    let Some(buf) = slots.get_mut(slot_idx) else {
+                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
+                    };
+                    let aligned = AlignedMut::new(buf.as_bytes_mut(), BlockSize::PAGE)
+                        .map_err(|_| StorageError::IoError { lba, op: BlockOp::Read, errno: 0 })?;
+                    io.read_blocks(BlockLba(lba.as_u64()), aligned)
+                        .map_err(|e| map_block_error(lba, e))?;
+                }
+                IoOp::Write { lba, slot } => {
+                    if lba.as_u64() >= self.capacity_blocks {
+                        return Err(StorageError::OutOfBounds);
+                    }
+                    let slot_idx = usize::from(slot);
+                    let Some(buf) = slots.get(slot_idx) else {
+                        return Err(StorageError::InvalidSlot { slot, slots: slots.len() });
+                    };
+                    let aligned = Aligned::new(buf.as_bytes(), BlockSize::PAGE)
+                        .map_err(|_| StorageError::IoError { lba, op: BlockOp::Write, errno: 0 })?;
+                    io.write_blocks(BlockLba(lba.as_u64()), aligned)
+                        .map_err(|e| map_block_error(lba, e))?;
+                }
+                IoOp::Trim { start, count } => {
+                    let Some(end) = start.as_u64().checked_add(u64::from(count)) else {
+                        return Err(StorageError::OutOfBounds);
+                    };
+                    if end > self.capacity_blocks {
+                        return Err(StorageError::OutOfBounds);
+                    }
+                }
+            }
+            completed = completed.saturating_add(1);
+        }
+        Ok(BatchDone { completed })
+    }
+
+    fn execute_sync(&mut self, req: BlockSyncReq) -> Result<(), StorageError> {
+        req.consume();
+        self.inner.get_mut().sync_all().map_err(|e| map_block_error(Lba(0), e))
+    }
+
+    fn execute_trim(&mut self, req: BlockTrimReq) -> Result<u32, StorageError> {
+        let (start, count) = req.into_parts();
+        let Some(end) = start.as_u64().checked_add(u64::from(count)) else {
+            return Err(StorageError::OutOfBounds);
+        };
+        if end > self.capacity_blocks {
+            return Err(StorageError::OutOfBounds);
+        }
+        // `BlockIo` does not expose physical punch-hole discard; report 0 blocks physically trimmed.
+        Ok(0)
+    }
 }
 
 // ============================================================================
@@ -2832,6 +3018,13 @@ mod tests {
                     .field("expected", expected)
                     .field("found", found)
                     .finish(),
+                StorageError::ReadOnly => f.write_str("ReadOnly"),
+                StorageError::IoError { lba, op, errno } => f
+                    .debug_struct("IoError")
+                    .field("lba", lba)
+                    .field("op", op)
+                    .field("errno", errno)
+                    .finish(),
             }
         }
     }
@@ -3420,5 +3613,27 @@ mod tests {
             replica.write_unsynced(lba, &buf).expect("write dirty to replica");
         }
         replica.sync_platter().expect("sync replica");
+    }
+
+    #[test]
+    fn block_io_driver_bridges_sim_block_io_to_cow_kv() {
+        let sim_io = crate::block::SimBlockIo::new_4k(
+            crate::block::Blocks(32),
+            12345,
+            std::alloc::System,
+        )
+        .expect("sim block io");
+        let mut drv = super::BlockIoDriver::from_ext(sim_io);
+        assert_eq!(drv.capacity_blocks(), 32);
+
+        let vol = BlockVol::<32>::grant_for_host();
+        let mut kv = CowKv::format(vol, &mut drv).expect("format over BlockIoDriver");
+        kv.put(b"hello", b"block-io-bridge").expect("put");
+        let receipt = kv.commit(vol, &mut drv).expect("commit");
+        assert_eq!(receipt.generation, 2);
+
+        let recovered = CowKv::recover(&drv).expect("recover over BlockIoDriver");
+        let got = recovered.get(&drv, b"hello").expect("get");
+        assert_eq!(got.as_slice(), b"block-io-bridge");
     }
 }

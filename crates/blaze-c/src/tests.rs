@@ -15,7 +15,7 @@
 //!   values not compared).
 
 use core::fmt;
-use std::{format, string::String as StdString, vec::Vec as StdVec};
+use alloc::{format, string::String as StdString, vec::Vec as StdVec};
 
 use blaze_ids::ContentId;
 use blaze_own::{AVec, Alloc};

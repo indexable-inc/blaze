@@ -8,6 +8,226 @@ impl body::Cfg for TestCfg {
 }
 
 #[test]
+fn blaze_edition_records_lower_from_deferred_bodies() {
+    use body::{Expr, ExprId, FieldInit, StructBase};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"fn literals(a: u32, b: &str, base: ()) {
+                    .{ a: 1, b: "hi" };
+                    .{ a, b };
+                    .{ a: 1, ..base };
+                    .{ .. };
+                    .{};
+                    { a: 1 };
+                }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }.expect("record literals outline");
+    let lowered = file.lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("record literals lower");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+    let mut records = (0..view.exprs.len()).filter_map(|i| {
+        match view.expr(ExprId(i as u32)).expect("expression row") {
+            Expr::Record { fields, base } => Some((fields, base)),
+            _ => None,
+        }
+    });
+    for (names, shorthand, rest) in [
+        (&["a", "b"][..], false, ""),
+        (&["a", "b"][..], true, ""),
+        (&["a"][..], false, "base"),
+        (&[][..], false, ".."),
+        (&[][..], false, ""),
+        (&["a"][..], false, ""),
+    ] {
+        let (fields, base) = records.next().expect("record expression");
+        assert_eq!(fields.len as usize, names.len());
+        if !names.is_empty() {
+            for (&row, expected_name) in view.rows(fields).unwrap().iter().zip(names) {
+                let field = FieldInit::decode(row).unwrap();
+                assert_eq!(view.name_text(field.name).unwrap(), *expected_name);
+                assert_eq!(field.shorthand, shorthand);
+            }
+        }
+        match (rest, base) {
+            ("", StructBase::None) | ("..", StructBase::Defaults) => {}
+            ("base", StructBase::Expr(id)) => {
+                assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), "base");
+            }
+            other => panic!("unexpected record rest: {other:?}"),
+        }
+    }
+    assert!(records.next().is_none());
+    drop(lowered);
+    file.drop_with(alloc);
+}
+
+#[test]
+fn blaze_edition_inferred_enum_variants_lower_to_zir() {
+    use body::{Expr, ExprId, FieldInit, FieldPat, InferredVariantPat, Pat, PatId, StructBase};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"fn variants(mode: Mode) -> u32 {
+                let _ = .Precompiled;
+                let _ = .Some(42);
+                let _ = .Standalone { link: .Incremental };
+                match mode {
+                    .Jit => 1,
+                    .Some(x) => x,
+                    .Standalone { link } => link,
+                }
+            }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }
+    .expect("inferred variants outline");
+    let lowered = file
+        .lower_item_body(0, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("inferred variants lower");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+
+    let mut expr_variants = (0..view.exprs.len()).filter_map(|i| {
+        match view.expr(ExprId(i as u32)).expect("expr row") {
+            Expr::InferredVariant { name, fields, base } => {
+                Some((view.name_text(name).unwrap(), fields, base))
+            }
+            _ => None,
+        }
+    });
+    // .Precompiled (unit)
+    let (n0, f0, b0) = expr_variants.next().expect("unit variant");
+    assert_eq!((n0, f0, b0), ("Precompiled", None, StructBase::None));
+    // .Some (tuple callee of Call)
+    let (n1, f1, b1) = expr_variants.next().expect("tuple variant callee");
+    assert_eq!((n1, f1, b1), ("Some", None, StructBase::None));
+    // .Incremental (nested inside .Standalone { link: .Incremental })
+    let (n2, f2, b2) = expr_variants.next().expect("nested field variant");
+    assert_eq!((n2, f2, b2), ("Incremental", None, StructBase::None));
+    // .Standalone { link: .Incremental }
+    let (n3, f3, b3) = expr_variants.next().expect("struct variant");
+    assert_eq!(n3, "Standalone");
+    assert_eq!(b3, StructBase::None);
+    let flist = f3.expect("struct variant fields");
+    assert_eq!(flist.len, 1);
+    let fi = FieldInit::decode(view.rows(flist).unwrap()[0]).unwrap();
+    assert_eq!(view.name_text(fi.name).unwrap(), "link");
+    assert!(expr_variants.next().is_none());
+
+    let mut pat_variants = (0..view.pats.len()).filter_map(|i| {
+        match view.pat(PatId(i as u32)).expect("pat row") {
+            Pat::InferredVariant { name, kind } => Some((view.name_text(name).unwrap(), kind)),
+            _ => None,
+        }
+    });
+    assert_eq!(pat_variants.next(), Some(("Jit", InferredVariantPat::Unit)));
+    match pat_variants.next() {
+        Some(("Some", InferredVariantPat::Tuple { elems, rest: None })) => assert_eq!(elems.len, 1),
+        other => panic!("expected tuple variant pat, got {other:?}"),
+    }
+    match pat_variants.next() {
+        Some(("Standalone", InferredVariantPat::Struct { fields, rest: false })) => {
+            assert_eq!(fields.len, 1);
+            let fp = FieldPat::decode(view.rows(fields).unwrap()[0]).unwrap();
+            assert_eq!(view.name_text(fp.name).unwrap(), "link");
+        }
+        other => panic!("expected struct variant pat, got {other:?}"),
+    }
+    assert!(pat_variants.next().is_none());
+    drop(lowered);
+    file.drop_with(alloc);
+}
+
+#[test]
+fn regex_patterns_lower_to_zir_and_round_trip() {
+    use body::{Pat, PatId};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let src = r##"fn route(path: &str) -> u32 {
+        match path {
+            re".*\.tar\.gz" => 1,
+            re"/v(?<ver>[0-9]+)" => 2,
+            re#"/quoted/"x""# => 3,
+            _ => 0,
+        }
+    }"##;
+
+    let lowered = body::lower_body_with_extensions(
+        src,
+        body::Edition::E2024,
+        extensions,
+        &mut TestCfg,
+        &mut body::NoModule,
+        alloc,
+    )
+    .expect("regex match body lowers");
+    let view = lowered.view();
+    assert!(view.diags.is_empty(), "unexpected diagnostics: {:?}", view.diags);
+
+    let mut regex_pats = (0..view.pats.len()).filter_map(|i| {
+        match view.pat(PatId(i as u32)).expect("pat row") {
+            Pat::Regex { pattern, hashes } => {
+                // Verify encode/decode round-trip on the decoded form directly.
+                let encoded = Pat::Regex { pattern, hashes }.encode();
+                assert_eq!(Pat::decode(encoded), Ok(Pat::Regex { pattern, hashes }));
+                Some((view.name_text(pattern).expect("regex pattern text"), hashes))
+            }
+            _ => None,
+        }
+    });
+
+    assert_eq!(regex_pats.next(), Some((r".*\.tar\.gz", 0)));
+    assert_eq!(regex_pats.next(), Some((r"/v(?<ver>[0-9]+)", 0)));
+    assert_eq!(regex_pats.next(), Some((r#"/quoted/"x""#, 1)));
+    assert_eq!(regex_pats.next(), None);
+}
+
+#[test]
+fn typed_comptime_string_signatures_and_bodies_lower() {
+    use body::{Param, TypeId, TypeRef, head, machine::sig};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    for (text, comptime_param, ret) in [
+        ("comptime fn route_id(s: &str) -> u32 { 1 }", false, "u32"),
+        ("comptime fn parse_tag(comptime tag: &str) -> usize { 0 }", true, "usize"),
+    ] {
+        let signature = body::lower_signature_with_extensions(
+            text, body::Edition::E2024, extensions, &mut TestCfg, alloc,
+        ).expect("typed comptime signature");
+        let view = signature.view();
+        assert!(view.diags.is_empty(), "{:?}", view.diags);
+        assert_ne!(view.head[head::FLAGS] & sig::COMPTIME, 0);
+        let [row] = view.rows(view.list(head::PARAMS)).unwrap() else { panic!("one parameter") };
+        let param = Param::decode(*row).unwrap();
+        assert_eq!(param.flags.is_comptime(), comptime_param);
+        let TypeRef::Ref { inner, .. } = view.ty(param.ty.unwrap()).unwrap() else {
+            panic!("reference parameter");
+        };
+        assert_eq!(view.text_at(view.type_range(inner).unwrap()).unwrap(), "str");
+        let ret_ty = TypeId(view.head_opt(head::TY).unwrap());
+        assert_eq!(view.text_at(view.type_range(ret_ty).unwrap()).unwrap(), ret);
+
+        let lowered = body::lower_body_with_extensions(
+            text, body::Edition::E2024, extensions, &mut TestCfg, &mut body::NoModule, alloc,
+        ).expect("typed comptime body");
+        let body = lowered.view();
+        assert!(body.diags.is_empty(), "{:?}", body.diags);
+        assert_ne!(body.head[head::FLAGS] & sig::COMPTIME, 0);
+    }
+}
+
+#[test]
 fn item_body_feed_matches_eager_outlined_and_text_inputs() {
     #[derive(Default)]
     struct Calls(u32);
@@ -658,4 +878,197 @@ fn core_corpus_records_and_digests() {
 #[test]
 fn lir_corpus_records_and_digests() {
     corpus_records_and_digests("blaze-lir", 1);
+}
+
+#[test]
+fn record_type_omission_and_multi_spread_lower_to_zir() {
+    use body::{Expr, ExprId, Field, FieldInit, StructBase, TypeId, TypeRef, head};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let extensions = parser::BlazeEdition::Blaze2026_11.default_extensions();
+    let file = with alloc = alloc {
+        lower_file(
+            br#"type Composed = { ..A, ..B, -b, -c, d: i32 };
+                fn merge(a: A, b: B) {
+                    .{ ..a, ..b };
+                    .{ ..a, ..b, c: 3 };
+                    .{ c: 3, ..a, ..b };
+                    .{ a: 1, ..a };
+                }"#,
+            Edition::Edition2024,
+            extensions,
+        )
+    }
+    .expect("record ops outline");
+
+    // 1. Type-level record omission `{ ..A, ..B, -b, -c, d: i32 }`.
+    let sig = file
+        .lower_item_signature(0, &mut TestCfg, alloc)
+        .expect("record omission signature");
+    let sig_view = sig.view();
+    assert!(sig_view.diags.is_empty(), "{:?}", sig_view.diags);
+    let root_ty = TypeId(sig_view.head_opt(head::TY).expect("type alias target"));
+    let TypeRef::Record(fields) = sig_view.ty(root_ty).expect("record type") else {
+        panic!("expected TypeRef::Record");
+    };
+    let rows = sig_view.rows(fields).expect("field rows");
+    assert_eq!(rows.len(), 5);
+    let decoded: std::vec::Vec<_> = rows
+        .iter()
+        .map(|&row| {
+            let f = Field::decode(row).expect("field");
+            let nm = f.name.map(|n| sig_view.name_text(n).expect("name text"));
+            (nm, f.omitted)
+        })
+        .collect();
+    assert_eq!(
+        decoded,
+        [
+            (None, false),
+            (None, false),
+            (Some("b"), true),
+            (Some("c"), true),
+            (Some("d"), false),
+        ]
+    );
+    assert_eq!(sig_view.name_text_of(body::Name::of("d")).expect("lookup"), Some("d"));
+    drop(sig);
+
+    // 2. Value-level multi-spread `.{ ..a, ..b }`, `.{ ..a, ..b, c: 3 }`, `.{ c: 3, ..a, ..b }`
+    //    alongside zero-bloat single-base `.{ a: 1, ..a }`.
+    let body = file
+        .lower_item_body(1, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("multi-spread body");
+    let view = body.view();
+    assert!(view.diags.is_empty(), "{:?}", view.diags);
+    let mut records = (0..view.exprs.len()).filter_map(|i| {
+        let id = u32::try_from(i).ok()?;
+        if let Expr::Record { fields, base } = view.expr(ExprId(id)).expect("expr") {
+            Some((fields, base))
+        } else {
+            None
+        }
+    });
+
+    for (expected_fields, expected_spreads) in [
+        (&[][..], &["a", "b"][..]),
+        (&["c"][..], &["a", "b"][..]),
+        (&["c"][..], &["a", "b"][..]),
+        (&["a"][..], &["a"][..]),
+    ] {
+        let (fields, base) = records.next().expect("record expr");
+        let got_fields: std::vec::Vec<_> = view
+            .rows(fields)
+            .expect("field inits")
+            .iter()
+            .map(|&r| {
+                let fi = FieldInit::decode(r).expect("field init");
+                view.name_text(fi.name).expect("field name")
+            })
+            .collect();
+        assert_eq!(got_fields, expected_fields);
+        match (expected_spreads.len(), base) {
+            (1, StructBase::Expr(id)) => {
+                assert_eq!(view.text_at(view.expr_range(id).unwrap()).unwrap(), expected_spreads[0]);
+            }
+            (n, StructBase::Spreads(list)) if n >= 2 => {
+                let ids = view.ids(list).expect("spread ids");
+                let got_spreads: std::vec::Vec<_> = ids
+                    .iter()
+                    .map(|&id| view.text_at(view.expr_range(ExprId(id)).unwrap()).unwrap())
+                    .collect();
+                assert_eq!(got_spreads, expected_spreads);
+            }
+            other => panic!("unexpected multi-spread base: {other:?}"),
+        }
+    }
+    assert!(records.next().is_none());
+    drop(body);
+    file.drop_with(alloc);
+}
+
+#[test]
+fn elvis_pipe_errdefer_fstring_and_delegation_lower_cleanly_in_zir() {
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Elvis `?:` + `try { ... }` desugar into Option `match` + `Try` lang items with zero errors.
+    let elvis_src = "fn f(a: Option<i32>, u: Option<U>) -> i32 { let _ = a ?: 7; try { u?.profile?.age } ?: expensive() }";
+    let elvis_body = body::lower_body(elvis_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("elvis body lowers");
+    let ev = elvis_body.view();
+    assert!(ev.diags.is_empty(), "elvis diags: {:?}", ev.diags);
+    assert!(ev.unhandled.is_empty(), "elvis unhandled: {:?}", ev.unhandled);
+    assert!(ev.langs & body::LangItem::OptionSome.bit() != 0, "elvis must reference Option::Some");
+    assert!(ev.langs & body::LangItem::OptionNone.bit() != 0, "elvis must reference Option::None");
+    assert!(ev.langs & body::LangItem::TryTraitFromOutput.bit() != 0, "try block must reference Try::from_output");
+
+    // 2. Pipe `x |> double |> add(3)` desugars directly to nested `Expr::Call` (`add(double(x), 3)`).
+    let pipe_src = "fn f(x: i32) -> i32 { x |> double |> add(3) }";
+    let pipe_body = body::lower_body(pipe_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("pipe body lowers");
+    let pv = pipe_body.view();
+    assert!(pv.diags.is_empty(), "pipe diags: {:?}", pv.diags);
+    assert!(pv.unhandled.is_empty(), "pipe unhandled: {:?}", pv.unhandled);
+    let mut call_arg_counts = std::vec::Vec::new();
+    for i in 0..pv.exprs.len() {
+        let e = pv.expr(body::ExprId(i as u32)).expect("expr");
+        assert!(!matches!(e, body::Expr::Binary { .. }), "pipe must not remain a Binary node");
+        if let body::Expr::Call { args, .. } = e {
+            call_arg_counts.push(args.len);
+        }
+    }
+    assert_eq!(call_arg_counts, std::vec![1, 2], "expected double(x) [1 arg] and add(double(x), 3) [2 args]");
+
+    // 3. `errdefer` emits `Stmt::Let` + `Stmt::Expr(Expr::Defer(..))` directly inside the block's
+    //    statement list, plus `Try::branch` disarming on `Ok`/`Some` returns and root tail.
+    let errdefer_src = "fn load() -> Result<i32, ()> { errdefer { cleanup(); } if fail() { return Err(()); } Ok(1) }";
+    let errdefer_body = body::lower_body(errdefer_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("errdefer body lowers");
+    let dv = errdefer_body.view();
+    assert!(dv.diags.is_empty(), "errdefer diags: {:?}", dv.diags);
+    assert!(dv.unhandled.is_empty(), "errdefer unhandled: {:?}", dv.unhandled);
+    let root = body::ExprId(dv.head_opt(body::head::ROOT).expect("root expr"));
+    let body::Expr::Block { stmts: root_stmts, .. } = dv.expr(root).expect("root block") else {
+        panic!("expected root block");
+    };
+    let root_stmt_ids = dv.ids(root_stmts).expect("root stmt ids");
+    let mut saw_let = false;
+    let mut saw_defer_stmt = false;
+    for &sid in root_stmt_ids {
+        match dv.stmt(body::StmtId(sid)).expect("stmt") {
+            body::Stmt::Let { .. } => saw_let = true,
+            body::Stmt::Expr { expr, .. } if matches!(dv.expr(expr), Ok(body::Expr::Defer(_))) => {
+                saw_defer_stmt = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_let && saw_defer_stmt, "errdefer must place both armed-flag let and Expr::Defer in root block stmts");
+    assert!(dv.langs & body::LangItem::TryTraitBranch.bit() != 0, "errdefer return/tail must check Try::branch");
+    assert!(dv.langs & body::LangItem::TryTraitFromOutput.bit() != 0, "errdefer ok path must use Try::from_output");
+    assert!(dv.langs & body::LangItem::TryTraitFromResidual.bit() != 0, "errdefer err path must use FromResidual");
+
+    // 4. `f"hello \u{1f600} {user.name} ({items.len():x}) {'a: loop { break 'a 1; }}"` lowers to
+    //    `Expr::FormatArgs` keeping `\u{1f600}` intact as text and not splitting on `'a:`.
+    let fstr_src = r#"fn fmt_user(user: &U, items: &[i32]) { let _ = f"hello \u{1f600} {user.name} ({items.len():x}) {'a: loop { break 'a 1; }}"; }"#;
+    let fstr_body = body::lower_body(fstr_src, body::Edition::E2024, &mut TestCfg, &mut body::NoModule, alloc)
+        .expect("f-string body lowers");
+    let fv = fstr_body.view();
+    assert!(fv.diags.is_empty(), "f-string diags: {:?}", fv.diags);
+    assert!(fv.unhandled.is_empty(), "f-string unhandled: {:?}", fv.unhandled);
+    let fmt_row = (0..fv.exprs.len()).find_map(|i| match fv.expr(body::ExprId(i as u32)) {
+        Ok(body::Expr::FormatArgs { row }) => Some(row),
+        _ => None,
+    }).expect("f-string must lower to Expr::FormatArgs");
+    let fa = fv.format_args(fv.row(fmt_row).expect("row")).expect("FormatArgs");
+    assert_eq!(fa.args.len, 3, "expected 3 interpolated expression args");
+    assert_eq!(fa.pieces.len, 6, "expected 3 text pieces + 3 arg pieces");
+
+    // 5. Trait delegation signature stores `delegate_expr` in `head::DELEGATE`.
+    let del_src = "impl Greeter for Wrapper by self.inner;";
+    let del_sig = body::lower_signature(del_src, body::Edition::E2024, &mut TestCfg, alloc)
+        .expect("delegated impl signature lowers");
+    let sv = del_sig.view();
+    assert!(sv.diags.is_empty(), "delegated impl diags: {:?}", sv.diags);
+    assert_eq!(sv.delegate_expr(), Some("self.inner"));
 }

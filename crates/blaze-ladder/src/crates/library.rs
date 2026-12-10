@@ -12,9 +12,8 @@
 use blaze_own::Bump;
 use blaze_scope::apart::{Apart, ApartError};
 use blaze_scope::resolve::{CrateInput, Names};
-use blaze_scope::task::Serial;
 
-use super::{Inputs, Shared, Texts, Toolchain, UserCrate};
+use super::{Inputs, ScratchSerial, Shared, Texts, Toolchain, UserCrate};
 
 /// Every toolchain unit's names, and the inputs they were resolved from.
 pub struct Library<'t> {
@@ -24,11 +23,13 @@ pub struct Library<'t> {
 
 impl<'t> Library<'t> {
     /// The names of every crate of `crates` (`inputs.crates()`) but the program's (index 0),
-    /// on this thread (`Serial`: no thread is started). `inputs`' program crate is a stand-in:
-    /// its name and edition are read, its files are not.
+    /// on this thread (`ScratchSerial`: no thread is started, with resetting expansion & solver
+    /// scratch frames). `inputs`' program crate is a stand-in: its name and edition are read,
+    /// its files are not.
     /// The names are held in `bump`, the caller's arena, alive as long as the library.
     pub fn solve(inputs: &'t Inputs<'t>, crates: &[CrateInput<'t>], bump: Bump<'t>) -> Result<Library<'t>, ApartError<'t>> {
-        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &Serial, bump)?;
+        let scratch = ScratchSerial::new();
+        let apart = Apart::solve(crates, 0, inputs.sysroot, &inputs.texts, &scratch, bump)?;
         Ok(Library { inputs, apart })
     }
 
@@ -56,6 +57,7 @@ impl<'t> Library<'t> {
     /// `crates()`): the program's crate resolved now, over the library. What
     /// [`Inputs::resolve`] answers for the same program.
     pub fn names(&self, inputs: &Inputs<'t>, crates: &[CrateInput<'t>]) -> Result<Names<'t>, ApartError<'t>> {
-        self.apart.finish(crates, &inputs.texts, &Serial)
+        let scratch = ScratchSerial::new();
+        self.apart.finish(crates, &inputs.texts, &scratch)
     }
 }

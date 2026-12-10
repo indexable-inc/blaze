@@ -44,6 +44,7 @@ use blaze_lir::{Scalar, Ty, Value};
 use super::{EmitError, FloatWidth, Pass};
 use crate::Os;
 use crate::enc::{self, FP, Reg, SP, Size, X9, X16};
+use crate::opt::soft_fp_abi::FpAbiTarget;
 
 /// One stacked argument's place: its offset in the area and the bytes it takes there (1, 2, 4,
 /// 8 or 16).
@@ -84,11 +85,8 @@ impl Nsaa {
     /// The place of the next stacked argument, of type `ty` (the module's rule for `os`).
     pub(crate) fn place(&mut self, ty: Ty) -> Option<Stacked> {
         let n = natural(ty)?;
-        let bytes = match self.os {
-            Os::MacOs => n,
-            Os::Linux => n.max(8),
-        };
-        let at = self.next.next_multiple_of(bytes);
+        let bytes = FpAbiTarget::Aapcs64 { apple: self.os == Os::MacOs }.stack_slot(n);
+        let at = self.next.checked_next_multiple_of(bytes)?;
         self.next = at.checked_add(bytes)?;
         Some(Stacked { at, bytes })
     }

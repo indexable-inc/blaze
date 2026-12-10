@@ -95,7 +95,20 @@ impl Fact {
 
     /// Its place in per-fact counters.
     pub const fn index(self) -> usize {
-        self as usize
+        match self {
+            Fact::Head => 0,
+            Fact::Members => 1,
+            Fact::ImplsOf => 2,
+            Fact::Inherent => 3,
+            Fact::Lang => 4,
+            Fact::Outline => 5,
+            Fact::HiddenType => 6,
+            Fact::ConstValue => 7,
+        }
+    }
+
+    pub(crate) const fn byte(self) -> u8 {
+        self.index().to_le_bytes()[0]
     }
 
     pub const fn name(self) -> &'static str {
@@ -180,7 +193,7 @@ impl Need {
 
     pub fn key(&self) -> NeedKey {
         let mut bytes = [0u8; 1 + 32 + 16];
-        bytes[0] = self.fact as u8;
+        bytes[0] = self.fact.byte();
         bytes[1..33].copy_from_slice(&self.subject.0.0);
         bytes[33..].copy_from_slice(&self.detail.0);
         NeedKey(ContentId::of(NEED_DOMAIN, &bytes))

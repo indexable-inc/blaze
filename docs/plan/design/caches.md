@@ -17,6 +17,9 @@ row marked † had its doc read and not its producer, and its cells are that doc
 command's memory ceiling (rule 50). "By key" in *invalidation* means nothing is ever removed
 or overwritten: a changed input makes another key.
 
+The local source overlay keeps file bytes and edit deltas in memory. Semantic indexing lives in
+private ix Code DB and is accessed through `blaze query` after `blaze login`.
+
 ## The caches
 
 | cache | grain | value, and what its key holds | invalidation | after a restart | bound | defect, owner |
@@ -91,7 +94,6 @@ a file under `crates/` that names SipHash, `DefaultHasher`, `RandomState`, `FxHa
 | `crates/blaze-bstd-convert/src/catalog.rs` | `FxHasher` | names | rewrite catalog naming `rustc_hash::FxHasher` for migration to `bstd::hash::FixedHasher` |
 | `crates/blaze-build/src/walk/unwind_share.rs` | FNV-1a, 64 bits | probe | in-memory open-addressed `CleanupShare` slot hash (`step_key_hash`); full `StepKey` compared after |
 | `crates/blaze-cas/src/re_pgm.rs` | FNV-1a, 64 bits | integrity | Validates the persisted learned index header and payload. |
-| `crates/blaze-code-db/src/fst.rs` | FNV-1a, 64 bits | probe | In-memory probe for FST state deduplication. The full signature is compared after probing. |
 | `crates/blaze-cert/src/cic_solver.rs` | FNV-1a, 64 bits | probe | in-memory proof certificate summary fingerprint over theorem name and `.export` bytes |
 | `crates/blaze-cert/src/coind_cegis.rs` | FNV-1a, 64 bits | probe | in-memory open-addressed `ObsEquivPool` observational-equivalence probe hash; full signature vector compared after |
 | `crates/blaze-env/src/dsl.rs` | `RandomState` | names | denylist of banned ambient/impure identifiers in `PureBlazeEval` |

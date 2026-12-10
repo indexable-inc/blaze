@@ -1121,6 +1121,7 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
                 | T::ConstValue { .. } | T::ConstParam(_) | T::Foreign(_)
                 | T::I8 | T::I16 | T::I32 | T::I64 | T::I128 | T::Isize
                 | T::U8 | T::U16 | T::U32 | T::U64 | T::U128 | T::Usize
+                | T::BitInt { .. }
                 | T::F16 | T::F32 | T::F64 | T::F128 => Shape::Scalar,
                 _ => Shape::Other,
             };
@@ -1284,11 +1285,13 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
             PNode::Int(blaze_typeck::IntTy::I32) => Some((true, 32)),
             PNode::Int(blaze_typeck::IntTy::I64 | blaze_typeck::IntTy::Isize) => Some((true, 64)),
             PNode::Int(blaze_typeck::IntTy::I128) => Some((true, 128)),
+            PNode::Int(blaze_typeck::IntTy::Bits(w)) => Some((true, u32::from(w.get()))),
             PNode::Uint(blaze_typeck::UintTy::U8) => Some((false, 8)),
             PNode::Uint(blaze_typeck::UintTy::U16) => Some((false, 16)),
             PNode::Uint(blaze_typeck::UintTy::U32) => Some((false, 32)),
             PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize) => Some((false, 64)),
             PNode::Uint(blaze_typeck::UintTy::U128) => Some((false, 128)),
+            PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some((false, u32::from(w.get()))),
             _ => None,
         }
     }
@@ -1318,6 +1321,8 @@ impl<P: EffectProvider> EffectFacts for CheckedEffectFacts<'_, '_, '_, P> {
             | PNode::Uint(blaze_typeck::UintTy::U64 | blaze_typeck::UintTy::Usize)
             | PNode::Float(blaze_typeck::FloatTy::F64) => Some(8),
             PNode::Int(blaze_typeck::IntTy::I128) | PNode::Uint(blaze_typeck::UintTy::U128) => Some(16),
+            PNode::Int(blaze_typeck::IntTy::Bits(w)) => Some(u64::from(blaze_typeck::IntTy::Bits(w).storage_bytes(64))),
+            PNode::Uint(blaze_typeck::UintTy::Bits(w)) => Some(u64::from(blaze_typeck::UintTy::Bits(w).storage_bytes(64))),
             _ => None,
         }
     }

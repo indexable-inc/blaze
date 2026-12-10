@@ -363,23 +363,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         inherited: &[(PatId, CaptureKind)],
         exprs: &mut Vec<ExprId, Alloc<'a>>,
         pats: &mut Vec<PatId, Alloc<'a>>,
-        whole: &mut Vec<bool, Alloc<'a>>,
+        whole: &mut super::closure::PatEpochSet<'a>,
     ) -> Result<Option<bool>, Stop> {
         exprs.clear();
         pats.clear();
         if !rows.is_empty() {
             whole.clear();
-            whole.resize(self.body.pats.len(), false);
             for &(p, mode) in inherited {
                 if let Ok(i) = self.captures[rows.clone()].binary_search_by_key(&p, |&(_, pat, _)| pat)
                     && self.captures[rows.start + i].2 == mode
                 {
-                    whole[p.ix()] = true;
+                    whole.insert(p);
                 }
             }
             self.mark_whole_capture(capture, rows, body, None, whole)?;
         }
-        let needs_places = self.captures[rows.clone()].iter().any(|&(_, p, _)| !whole[p.ix()]);
+        let needs_places = self.captures[rows.clone()].iter().any(|&(_, p, _)| !whole.contains(p));
         exprs.push(body);
         let mut steps = 0;
         let mut suspends = false;
@@ -455,7 +454,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         }
                         &[]
                     }
-                    Expr::Struct { fields, .. } => {
+                    Expr::Struct { fields, .. } | Expr::Record { fields, .. } => {
                         for field in self.body.field_init_list(fields)? {
                             self.mark_whole_capture(capture, rows, field.expr, None, whole)?;
                         }
@@ -479,7 +478,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
         for i in rows.clone() {
             let p = self.captures[i].1;
-            if !whole[p.ix()] {
+            if !whole.contains(p) {
                 return Ok(None);
             }
         }
@@ -492,7 +491,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         rows: &Range<usize>,
         value: ExprId,
         mut borrow: Option<Mutbl>,
-        whole: &mut [bool],
+        whole: &mut super::closure::PatEpochSet<'a>,
     ) -> Result<(), Stop> {
         let mut place = value;
         if capture == Capture::Move {
@@ -518,7 +517,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // by-value argument that undergoes a coercion.
         if capture == Capture::Move {
             if self.captures[rows.start + i].2 == CaptureKind::ByValue {
-                whole[p.ix()] = true;
+                whole.insert(p);
             }
             return Ok(());
         }
@@ -537,7 +536,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 && self.lang(LangItem::OwnedBox)? != Some(adt)
                 && self.captures[rows.start + i].2 == CaptureKind::ByRef
             {
-                whole[p.ix()] = true;
+                whole.insert(p);
             }
             return Ok(());
         }
@@ -560,7 +559,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             (Capture::Ref, None) => CaptureKind::ByRef,
         };
         if self.captures[rows.start + i].2 == mode {
-            *whole.get_mut(p.ix()).ok_or(CheckError::Malformed(Malformed::Pat(p)))? = true;
+            if !whole.insert_checked(p) {
+                return Err(CheckError::Malformed(Malformed::Pat(p)).into());
+            }
         }
         Ok(())
     }
@@ -684,7 +685,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn pat_children(&self, p: PatId, pats: &mut Vec<PatId, Alloc<'a>>) -> Result<(), Stop> {
         let b = self.body;
         match b.pat(p)? {
-            Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+            Pat::Missing | Pat::Wild | Pat::Bind { sub: None, .. } | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
             Pat::Bind { sub: Some(s), .. } | Pat::Ref { inner: s, .. } => pats.push(s),
             Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Or { alts: elems } | Pat::Slice { elems, .. } => {
                 pats.extend_from_slice(b.pat_list(elems)?);

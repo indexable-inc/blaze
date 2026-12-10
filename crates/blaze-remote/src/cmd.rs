@@ -748,3 +748,72 @@ pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) ->
     rows.push(row("cache key list", verdict, said, fix));
     rows
 }
+
+/// Typed failure unpacking a `BZSB01` pre-warmed store bundle straight into `~/.blaze/store`.
+#[derive(Debug)]
+pub enum StoreBundleInstallError {
+    Bundle(crate::store_bundle::StoreBundleError),
+    Put(blaze_cas::plain::PutError),
+    Store(StoreError),
+}
+
+impl fmt::Display for StoreBundleInstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bundle(err) => write!(f, "install store bundle: {err}"),
+            Self::Put(err) => write!(f, "install store bundle batch staging failed: {err:?}"),
+            Self::Store(err) => write!(f, "install store bundle commit failed: {err}"),
+        }
+    }
+}
+
+impl core::error::Error for StoreBundleInstallError {}
+
+/// Atomically unpack and verify a `BZSB01` (`BZWC01`-backed) pre-indexed sysroot/CAS store bundle
+/// directly into a plain store root (`~/.blaze/store`) with verify-once semantics.
+///
+/// 1. Enforces optional authenticated [`crate::store_bundle::StoreBundleExpect`] and
+///    [`crate::store_bundle::StoreBundleLimits`] BEFORE allocating.
+/// 2. Verifies the bundle BLAKE3 digest and EVERY segment's streaming `BLPS` digest ONCE.
+/// 3. Stages all verified records into an isolated local [`blaze_cas::plain::Batch`] — on any
+///    staging error, the batch is dropped and the store is untouched.
+/// 4. Opens `root` and commits the verified batch in ONE atomic generation flip.
+pub fn install_store_bundle<SA: core::alloc::Allocator + Clone>(
+    root: &Path,
+    store_settings: &StoreSettings,
+    bundle: &[u8],
+    expected: Option<crate::store_bundle::StoreBundleExpect<'_>>,
+    limits: crate::store_bundle::StoreBundleLimits,
+    alloc: Alloc<'_>,
+    store_alloc: SA,
+) -> Result<crate::store_bundle::StoreBundleHeader, StoreBundleInstallError> {
+    let mut batch: Option<blaze_cas::plain::Batch> = None;
+    let mut put_err: Option<blaze_cas::plain::PutError> = None;
+    let header = crate::store_bundle::unpack_store_bundle_checked(bundle, expected, limits, alloc, |verified| {
+        let ns = verified.described().namespace;
+        let dst = batch.get_or_insert_with(|| blaze_cas::plain::Batch::new(ns));
+        for (key, tag, payload) in verified.iter() {
+            if let Err(err) = dst.put(blaze_cas::Key(key), tag, payload) {
+                if let Some(prev) = blaze_own::replace_linear(&mut put_err, Some(err)) {
+                    match prev {
+                        blaze_cas::plain::PutError::Mismatch(_)
+                        | blaze_cas::plain::PutError::TooLong { .. }
+                        | blaze_cas::plain::PutError::NotWritable { .. }
+                        | blaze_cas::plain::PutError::Machine { .. } => {}
+                    }
+                }
+                return Err("batch put failed");
+            }
+        }
+        Ok(())
+    });
+    if let Some(err) = put_err {
+        return Err(StoreBundleInstallError::Put(err));
+    }
+    let header = header.map_err(StoreBundleInstallError::Bundle)?;
+    if let Some(batch) = batch {
+        let mut driven = Driven::open(root, store_settings, store_alloc).map_err(StoreBundleInstallError::Store)?;
+        driven.commit(&[&batch]).map_err(StoreBundleInstallError::Store)?;
+    }
+    Ok(header)
+}

@@ -28,14 +28,15 @@ blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
+blaze-comptime.workspace = true
 blaze-zir.workspace = true
 blaze-surface.workspace = true
 blaze-format-core.workspace = true
 blaze-machine.workspace = true
 blaze-formal.workspace = true
-blaze-code-db.workspace = true
 blaze-lint-defs.workspace = true
 blaze-phf.workspace = true
+blaze-regex.workspace = true
 edition.workspace = true
 
 [features]

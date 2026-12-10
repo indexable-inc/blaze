@@ -230,6 +230,7 @@ pub use opt::{
     RecordTier, ReferenceRoute, ScratchOrder, Selector, SelectorChoice, SfiEmitConfig, Optimizer,
     OptRecordAbiOpts, OptRecordMade,
     choose_a64_route,
+    apply_trap_sources,
     abi::{AbiFnInput, CallConvKind, ModuleAbiPlan, ZeroAbiOpts, ZeroAbiStats, plan_module_abi},
     can_use_internal_fast_a64, emit_opt_record_for_machine,
     emit_opt_record_for_machine_with_abi, emit_opt_record_for_machine_with_profile_and_abi, emit_opt_record_measured,

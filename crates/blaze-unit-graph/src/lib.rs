@@ -122,6 +122,7 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
+pub mod cfg_matrix;
 mod extra;
 pub mod implicit;
 pub mod input;
@@ -140,6 +141,10 @@ use edition::PackageEdition;
 
 /// A package's `CARGO_PKG_*` metadata and `-Z bindeps` artifact specs: their home is blaze-manifest's layout.
 pub use blaze_manifest::layout::{ArtifactKind, ArtifactSpec, DepKind, PackageMeta, PackageMetaVars};
+pub use cfg_matrix::{
+    CfgAtomSpec, CfgConstraints, CfgImplication, CfgMatrixError, CfgMatrixPlan, CfgSlice,
+    OwnedCfgAtom, UnreachableCfg, plan_cfg_matrix,
+};
 pub use extra::{Extra, ExtraUnit};
 pub use implicit::{Implicit, Prelude, StdIs, Sysroot, ToolchainUnit, implicit};
 pub use input::{Ask, Bin, CfgAtom, Dep, DepSource, FeatureDef, FeatureValue, HostFeatureSide, HostUnitAsk, HostUnitKind, Lib, NoResolver, OutsidePatch, Package, Platform, Resolver, TargetDesc};
@@ -149,13 +154,19 @@ pub use sources::{ExternalRecords, Open, Records, SourceError, StoreSources};
 /// Text in the caller's allocator.
 pub type Text<'a> = String<Alloc<'a>>;
 
+/// Retain the low 32 bits when putting an index or count in a u32 field.
+fn low_u32(value: usize) -> u32 {
+    let bytes = value.to_le_bytes();
+    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+}
+
 /// A unit: its position in [`UnitGraph::units`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct UnitId(pub u32);
 
 impl UnitId {
     pub fn index(self) -> usize {
-        self.0 as usize
+        usize::try_from(self.0).expect("unit ID fits in usize")
     }
 }
 

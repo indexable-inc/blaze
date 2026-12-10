@@ -1009,6 +1009,13 @@ fn classify_leaf_pnode(
             UintTy::U64 => RecordFieldKind::U64,
             UintTy::U128 => RecordFieldKind::U128,
             UintTy::Usize => RecordFieldKind::PlatformInt { signed: false },
+            UintTy::Bits(w) => match UintTy::Bits(w).storage_bits(64) {
+                8 => RecordFieldKind::U8,
+                16 => RecordFieldKind::U16,
+                32 => RecordFieldKind::U32,
+                64 => RecordFieldKind::U64,
+                _ => RecordFieldKind::U128,
+            },
         })),
         PNode::Int(int_ty) => Ok(Some(match int_ty {
             IntTy::I8 => RecordFieldKind::I8,
@@ -1017,6 +1024,13 @@ fn classify_leaf_pnode(
             IntTy::I64 => RecordFieldKind::I64,
             IntTy::I128 => RecordFieldKind::I128,
             IntTy::Isize => RecordFieldKind::PlatformInt { signed: true },
+            IntTy::Bits(w) => match IntTy::Bits(w).storage_bits(64) {
+                8 => RecordFieldKind::I8,
+                16 => RecordFieldKind::I16,
+                32 => RecordFieldKind::I32,
+                64 => RecordFieldKind::I64,
+                _ => RecordFieldKind::I128,
+            },
         })),
         PNode::Ref(mutbl, _) => Ok(Some(RecordFieldKind::Pointer {
             kind: match mutbl {

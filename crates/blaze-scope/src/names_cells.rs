@@ -597,20 +597,26 @@ fn files_digest(items: &ItemsRecord<'_>) -> Result<Option<ContentId>, ItemsRecor
     Ok(Some(h.finish()))
 }
 
-/// What `Extensions(krate)` holds: the bitmask of `#![blaze::...]` syntax extensions enabled at
-/// the top of the crate's root file (`blaze_zir::detect_blaze_extensions`); `None` (absent)
-/// when none are enabled.
+/// What `Extensions(krate)` holds: the Blaze edition and the combined syntax extension bits
+/// from the edition defaults and the crate root's `#![blaze::...]` attributes.
 fn extensions_digest<'a>(items: &ItemsRecord<'a>, read: ReadText<'_, 'a>) -> Result<Option<ContentId>, ItemsRecordError> {
-    let bits = match items.file_surface(0)? {
+    let std = items.std_is();
+    let edition = std.blaze_edition();
+    let written = match items.file_surface(0)? {
         Some(file) => read(TextOf::File { index: 0, path: file.path })
-            .map(blaze_zir::detect_blaze_extensions)
-            .map_or(0, |ext| ext.bits()),
-        None => 0,
-    };
-    if bits == 0 {
+            .map(blaze_zir::detect_blaze_extensions),
+        None => None,
+    }.unwrap_or(blaze_zir::Extensions::NONE);
+    let bits = std.default_extensions().with(written).bits();
+    if bits == 0 && edition.is_none() {
         return Ok(None);
     }
-    Ok(Some(Hasher::of(&DIGESTS).update(&[19, bits]).finish()))
+    let mut digest = Hasher::of(&DIGESTS);
+    digest.update(&[19, bits]);
+    if let Some(edition) = edition {
+        digest.part(edition.manifest().as_bytes());
+    }
+    Ok(Some(digest.finish()))
 }
 
 /// What `CfgAtoms(krate)` holds: every `(name, value)` cfg atom of the crate in record order

@@ -613,7 +613,7 @@ pub(crate) fn why(
     serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
 }
 
-const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
+const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--power auto|eco|max] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
 
 const WARM_WORKSPACE_TOML: &[u8] = b"[workspace]\nmembers = [\"std_probe\", \"bstd_probe\", \"pm_probe\"]\nresolver = \"2\"\n";
 const WARM_STD_TOML: &[u8] = b"[package]\nname = \"std_probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
@@ -756,6 +756,12 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
                 at += 1;
                 let parsed = raw.parse::<NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a positive integer"))?;
                 flags.workers = Some(parsed);
+            }
+            ("power", Some(raw)) => flags.power = crate::parse_power(raw)?,
+            ("power", None) => {
+                let raw = args.get(at).ok_or_else(|| CliError::Usage("--power takes auto, eco, or max"))?;
+                at += 1;
+                flags.power = crate::parse_power(raw)?;
             }
             ("origin", None) => {
                 let raw = args.get(at).ok_or_else(|| CliError::Usage(WARM_TOOLCHAIN_USAGE))?;
@@ -1452,16 +1458,25 @@ fn edge_at<'l, R>(
     let (checkout_at, member): (&str, &str) = (located.at, located.member);
     let root = located.root;
     let active_source_tree = located.source_tree.unwrap_or_else(|| {
-        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(cx, &root, user_home_dir, frame, heap))
+        std::sync::Arc::new(crate::source_tree::SourceTree::open_local(&root, heap))
     });
     let _source_tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(active_source_tree));
-    let cores = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
-    let workers = flags.workers.unwrap_or(NonZeroU32::new(cores).unwrap_or(NonZeroU32::MIN));
+    let worker_lease = crate::acquire_swarm_workers(cx, fs, flags, host, env, home_root)?;
+    let workers = worker_lease.workers;
     let target = flags.target_triple()?;
     let target_given = flags.target.is_some();
     let darwin_sysroot_env = var("BLAZE_SYSROOT_AARCH64_APPLE_DARWIN")?;
     let target_sysroot_var = blaze_build_script::toolchain::pinned_sysroot_env_var(target.as_str(), heap.alloc());
     let target_sysroot_env = var(target_sysroot_var.as_str())?;
+    // Keep an explicitly set empty flag variable distinct too. The graph only hashes the cfgs
+    // the flags changed, while their presence alone disables declarative build scripts.
+    let target_rustflags_var = blaze_manifest::rustflags::target_variable(target.as_str(), heap.alloc());
+    let rustflags = blaze_manifest::rustflags::RustflagsEnv {
+        encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
+        plain: var("RUSTFLAGS")?,
+        build: var("CARGO_BUILD_RUSTFLAGS")?,
+        target: var(target_rustflags_var.as_str())?,
+    };
     let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), flags.reflect_patches());
     let tools = tools_with_request_policy(
         crate::engine_store::tools(&crate::home::tools(&producers, crate::lints::Lints::NONE.rules)),
@@ -1469,6 +1484,7 @@ fn edge_at<'l, R>(
         crate::units::active_manifest_path(frame),
         target,
     );
+    let tools = crate::engine_scripts::tools_with_script_patch_policy(tools, flags.reflect_patches(), rustflags);
     phases.mark_cx(cx, "open checkout: the host's facts and the tools' producers", frame);
     // The fetch environment's facts, read at the edge as `check` reads them (main.rs).
     let cargo_home = match (var("CARGO_HOME")?, var("HOME")?) {
@@ -1522,20 +1538,13 @@ fn edge_at<'l, R>(
     // stale). Every served read takes it from `place`.
     let served = crate::engine_script_reads::Served::at_edge(cx.is_simulated(), checkout_at, frame).map_err(EngineCheckError::ServedRoot)?;
     phases.mark_cx(cx, "open checkout: the checkout's root resolved (one realpath)", frame);
-    // cargo's `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` for the requested compilation target (rustflags.rs).
-    let target_rustflags_var = blaze_manifest::rustflags::target_variable(target.as_str(), heap.alloc());
     let max_store_bytes = crate::gc::budget_from_env(env)?;
     let place = Place {
         checkout: served.root_text().unwrap_or(checkout_at),
         served,
         cert_file,
         cert_dir,
-        rustflags: blaze_manifest::rustflags::RustflagsEnv {
-            encoded: var("CARGO_ENCODED_RUSTFLAGS")?,
-            plain: var("RUSTFLAGS")?,
-            build: var("CARGO_BUILD_RUSTFLAGS")?,
-            target: var(target_rustflags_var.as_str())?,
-        },
+        rustflags,
         home: user_home_dir,
         blaze_home: blaze_home_dir,
         max_store_bytes,
@@ -1740,6 +1749,12 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) lazy_dep_bodies: bool,
     pub(crate) defer_target_bodies: bool,
     pub(crate) eager_target_bodies_skipped: u32,
+    /// Demand policy active for this standing check (`AllWorkspaceBodies` vs `ReachableFromEntry`).
+    pub(crate) demand: CheckDemand<'r>,
+    /// Number of `Stage::Bodies` tasks actually entered during check (Rule 23 causal counter).
+    pub(crate) bodies_checked: u32,
+    /// Total unreachable `Stage::Bodies` tasks skipped (`eager_dep_bodies_skipped + eager_target_bodies_skipped`).
+    pub(crate) bodies_skipped_unreachable: u32,
 }
 
 /// Borrowed lazy macOS SDK handle handed to start-time proc-macro runners (`RunProcs`) so
@@ -1892,19 +1907,87 @@ impl CheckScope<'_> {
     pub(crate) fn is_whole(self) -> bool {
         matches!(self, CheckScope::Whole)
     }
+
+    /// Whether this scope builds test/example/bench targets and activates the selected roots'
+    /// `[dev-dependencies]` (`CheckScope::Whole` and `CheckScope::Test`), vs building only
+    /// non-test library/binary targets (`CheckScope::Bin` and `CheckScope::Export`).
+    pub(crate) fn includes_tests(self) -> bool {
+        matches!(self, CheckScope::Whole | CheckScope::Test { .. })
+    }
+}
+
+/// Default entry item names for executable targets under [`CheckDemand::ReachableFromEntry`].
+pub(crate) const DEFAULT_ENTRY_ITEMS: &[&str] = &["main"];
+
+/// Demand policy controlling which `Stage::Bodies` tasks are checked during a request.
+///
+/// - `blaze check`, `blaze ci`, and `blaze test` use [`CheckDemand::AllWorkspaceBodies`] so every
+///   body in the selected workspace/test crates is checked thoroughly.
+/// - `blaze build` and `blaze run` (executable targets) use [`CheckDemand::ReachableFromEntry`],
+///   checking only bodies transitively reachable from the entry root(s) plus soundness roots
+///   (`#[start]`, `#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`,
+///   `#[global_allocator]`, `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, anonymous
+///   `const _`, and macro-expansion items) while writing 100% identical per-item store keys to
+///   `AllWorkspaceBodies` (Rule 21).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckDemand<'f> {
+    /// Thoroughly check every body in the selected workspace/test crates.
+    AllWorkspaceBodies,
+    /// Check only bodies transitively reachable from `entry_crate` / `entry_root` and
+    /// `entry_items` (plus soundness roots).
+    ReachableFromEntry {
+        entry_crate: &'f str,
+        entry_root: &'f str,
+        entry_items: &'f [&'f str],
+    },
+}
+
+/// Whether this check invocation runs lints (`Run` for `blaze check` / `blaze ci`, `Skip` for
+/// `blaze build` / `blaze run` / `blaze test`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckLints {
+    Run,
+    Skip,
+}
+
+impl CheckLints {
+    #[inline]
+    pub(crate) const fn from_skip(skip_lints: bool) -> CheckLints {
+        if skip_lints { CheckLints::Skip } else { CheckLints::Run }
+    }
+}
+
+impl<'f> CheckDemand<'f> {
+    /// Derives the canonical demand policy from `(scope, lints)`.
+    #[inline]
+    pub(crate) fn from_scope(scope: CheckScope<'f>, lints: CheckLints) -> CheckDemand<'f> {
+        match (lints, scope) {
+            (CheckLints::Skip, CheckScope::Bin { package, root } | CheckScope::Export { package, root }) => {
+                CheckDemand::ReachableFromEntry {
+                    entry_crate: package,
+                    entry_root: root,
+                    entry_items: DEFAULT_ENTRY_ITEMS,
+                }
+            }
+            _ => CheckDemand::AllWorkspaceBodies,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_reachable_only(self) -> bool {
+        matches!(self, CheckDemand::ReachableFromEntry { .. })
+    }
 }
 
 /// Whether this check defers eager `Stage::Bodies` on non-target transitive workspace dependency
 /// crates to demand-driven `SharedTyping` during `walk` (`blaze build`/`run`/`export` via
-/// `check_for_start` under `CheckScope::Bin`, where `skip_lints == true`).
+/// `check_for_start` under `CheckScope::Bin` / `CheckScope::Export`, where `skip_lints == true`).
 ///
-/// Target-package units (`list.package(at) == package`) ALWAYS run eager `Stage::Bodies` so every
-/// type/borrow error in the user's own crate (even in unused functions) is reported immediately,
-/// while `blaze check` (`CheckScope::Whole`, `skip_lints == false`) and `blaze test` remain 100%
-/// eager across all checked crates.
+/// `blaze check` (`CheckScope::Whole`, `skip_lints == false`) and `blaze test` remain 100% eager
+/// across all checked crates (`CheckDemand::AllWorkspaceBodies`).
 #[inline]
 pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> bool {
-    skip_lints && matches!(scope, CheckScope::Bin { .. } | CheckScope::Export { .. })
+    CheckDemand::from_scope(scope, CheckLints::from_skip(skip_lints)).is_reachable_only()
 }
 
 /// How a start command (`blaze run`, `blaze test`, `blaze export`) asks [`check_for_start`] to
@@ -3663,6 +3746,9 @@ pub(crate) fn open_pinned_standing<R>(
         lazy_dep_bodies: matches!(scope, CheckScope::Bin { .. }),
         defer_target_bodies: false,
         eager_target_bodies_skipped: 0,
+        demand: CheckDemand::from_scope(scope, CheckLints::Skip),
+        bodies_checked: 0,
+        bodies_skipped_unreachable: 0,
     };
     let started = start(standing, phases, rng);
     if let Some(fault) = impl_shelf.fault() {
@@ -5076,6 +5162,9 @@ fn check_and_open<R>(
                         lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
                         defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
                         eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
+                        demand: if checked.used_whole_root { CheckDemand::AllWorkspaceBodies } else { CheckDemand::from_scope(check_scope, CheckLints::from_skip(skip_lints)) },
+                        bodies_checked: checked.bodies_checked,
+                        bodies_skipped_unreachable: checked.bodies_skipped_unreachable,
                     })
                 }
                 _ => None,
@@ -5091,7 +5180,15 @@ fn check_and_open<R>(
                 member,
             };
             if flags.stats && matches!(mode, OpenMode::Start { .. }) {
-                err.line(cx, format_args!("blaze: {}", print::reflect_patch_stats_line(checked.reflect_patches)))?;
+                err.line(
+                    cx,
+                    format_args!(
+                        "blaze: bodies_checked={} bodies_skipped_unreachable={}; {}",
+                        checked.bodies_checked,
+                        checked.bodies_skipped_unreachable,
+                        print::reflect_patch_stats_line(checked.reflect_patches),
+                    ),
+                )?;
             }
             let started = then(ci_ctx, phases, rng);
             if let Some(fault) = impl_shelf.as_ref().and_then(|s| s.fault()) {
@@ -5140,13 +5237,11 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     let micros = (in_main_ns / 1_000) % 1_000;
     bstd::mem::format_in!(
         frame,
-        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}",
-        checked.entered,
-        checked.tasks,
-        checked.puts,
-        checked.pages_written,
-        print::reflect_patch_stats_line(checked.reflect_patches),
-        print::PROFILE,
+        "blaze: {} of {} task(s) entered, {} record(s) put, {} page(s) written, bodies_checked={}, bodies_skipped_unreachable={}, certificate {certificate}; {ms}.{micros:03} ms in main; {}; {}{}",
+        checked.entered, checked.tasks, checked.puts, checked.pages_written,
+        checked.bodies_checked, checked.bodies_skipped_unreachable,
+        print::reflect_patch_stats_line(checked.reflect_patches), print::PROFILE,
+        crate::phases::SwarmStats,
     )
 }
 
@@ -5289,7 +5384,7 @@ pub(crate) struct Opts<'f> {
     /// Which workspace units to check (`Whole` for `blaze check` / `blaze ci`, or the selected
     /// target's transitive closure for scoped `blaze test` / `blaze run` / `blaze export`).
     pub(crate) scope: CheckScope<'f>,
-    /// Skip `Stage::Lints` planning and execution when downstream consumers use `Lints::NONE`
+    /// Skip optional lints when downstream consumers use `Lints::NONE`
     /// (`check_for_start` in `blaze build`/`run`/`test`/`export`), while recording
     /// `Printed::lints_skipped = true` so `blaze check` (`skip_lints = false`) never falsely
     /// certifies from a lint-skipped answer.
@@ -5361,7 +5456,13 @@ pub(crate) struct Checked {
     /// Number of non-target transitive workspace dependency `Stage::Bodies` tasks skipped by
     /// demand-driven dependency body checking (`is_lazy_dep_bodies`, Rule 23 causal counter).
     pub(crate) eager_dep_bodies_skipped: u32,
+    /// Number of target-package `Stage::Bodies` tasks skipped as unreachable under
+    /// [`CheckDemand::ReachableFromEntry`] (or deferred to export walk under `CheckScope::Export`).
     pub(crate) eager_target_bodies_skipped: u32,
+    /// Number of `Stage::Bodies` tasks entered during this request (Rule 23 causal counter).
+    pub(crate) bodies_checked: u32,
+    /// Total unreachable `Stage::Bodies` tasks skipped (`eager_dep_bodies_skipped + eager_target_bodies_skipped`).
+    pub(crate) bodies_skipped_unreachable: u32,
     /// The `Lint` tasks entered this request and their findings (engine_lints.rs `seen`).
     pub(crate) lints: crate::engine_lints::LintsSeen,
     /// The bodies in files no member crate's module tree reaches (engine_bodies.rs
@@ -7030,7 +7131,8 @@ fn checking<'f, 's: 'f>(
     // phase path, the phase setup. Each in a single `own_frame` returning a heap-boxed struct so
     // none of the setup's locals, closures, or 14-field outputs sit on `checking`'s debug stack
     // frame under the stages (rule 54).
-    let lazy_dep_bodies = is_lazy_dep_bodies(check_scope, skip_lints);
+    let demand = CheckDemand::from_scope(check_scope, CheckLints::from_skip(skip_lints));
+    let lazy_dep_bodies = demand.is_reachable_only();
     let mut ready_preflight = None;
     if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. }) && !crate::engine_units::ready_lays_out() {
         let attempt = own_frame(|| -> Result<Result<blaze_own::Box<CheckedSetup<'_, '_>, blaze_own::Alloc<'static>>, crate::engine_ready_edit::ReadyRefused>, CliError> {
@@ -7147,8 +7249,32 @@ fn checking<'f, 's: 'f>(
             let eager_bodies = lazy_dep_bodies
                 .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
                 .flatten();
-            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) =
-                prune_start_bodies(&mut planned, check_scope, plan_list, reach, scoped.as_ref(), eager_bodies.as_ref(), frame, heap);
+            if ready_edit_splits_eager_target(
+                demand,
+                plan_list,
+                reach,
+                eager_bodies.as_ref(),
+                &outlined,
+                &deferred,
+                followed,
+                frame,
+            ) {
+                return Ok(Err(ReadyRefused::Members { unit: None }));
+            }
+            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) = prune_start_bodies(
+                cx,
+                root,
+                &mut planned,
+                check_scope,
+                demand,
+                plan_list,
+                reach,
+                scoped.as_ref(),
+                eager_bodies.as_ref(),
+                &outlined,
+                frame,
+                heap,
+            );
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7290,13 +7416,22 @@ fn checking<'f, 's: 'f>(
             // override applies, read back `UnitGraph`/`CrateList`/units rows directly from `stored`
             // without running `crate::units::lay(...)` (`Layout` directory walks + member manifest
             // reads). Falls back to `units::lay` only when `!stood` or any verification misses.
+            //
+            // Non-test scopes (`CheckScope::Bin` / `CheckScope::Export`, where
+            // `!check_scope.includes_tests()`) must NEVER read back a `whole_root` `UnitGraph`
+            // (`own_whole == true`), because `whole_root` was resolved with `Ask { roots: ALL,
+            // tests: true }` (unifying sibling members' optional features and test/dev deps into
+            // shared library units). Once the scoped `Bin`/`Export` root has its own stored
+            // answer (`!own_whole`), it hits standing read-back normally.
+            let can_read_back_standing_graph = base == crate::engine_ready_edit::StoredBase::Own
+                && (!own_whole || check_scope.includes_tests());
             let mut standing_read_back = match (
                 stood.as_ref(),
                 stored.as_ref(),
                 followed_kept.as_ref(),
                 last_root,
                 last_lines.as_ref(),
-                base == crate::engine_ready_edit::StoredBase::Own,
+                can_read_back_standing_graph,
             ) {
                 (Some(_), Some(last_stored), Some(followed), Some(last_r), Some(lines), true) => {
                     try_read_back_units_without_layout(
@@ -7326,6 +7461,25 @@ fn checking<'f, 's: 'f>(
                     (None, Some(hit.lock), Some(hit.members), hit.discovered)
                 }
                 None => {
+                    // Bind the exact active package selection and test/dev-dep policy from
+                    // `check_scope` for both `units::lay` (macro/script sweep pruning) and
+                    // `Graph::of` (`Ask::roots` + `Ask::tests`), even when the command selected
+                    // a target without `-p` (e.g. `blaze build --bin blaze`).
+                    let include_tests = check_scope.includes_tests();
+                    let single_pkg = match check_scope {
+                        CheckScope::Bin { package, .. } | CheckScope::Export { package, .. } => [package],
+                        CheckScope::Whole | CheckScope::Test { .. } => [""],
+                    };
+                    let scope_packages: &[&str] = match check_scope {
+                        CheckScope::Whole => &[],
+                        CheckScope::Test { packages, .. } => packages,
+                        CheckScope::Bin { .. } | CheckScope::Export { .. } => &single_pkg[..],
+                    };
+                    let _scope_guard = crate::units::ActivePackagesGuard::enter_with_tests(
+                        scope_packages,
+                        include_tests,
+                        heap.shared(),
+                    );
                     // PHASE-MEM-DEBT(Units): the layout's manifests on the process heap (units.rs `lay`, `heap:
                     // &'static Heap`): the request's, read by every stage's plan.
                     let mut laid_here = crate::units::lay(cx, root, &stamps, &mut rows, toolchain, heap, frame, erased.handle())?;
@@ -7347,7 +7501,7 @@ fn checking<'f, 's: 'f>(
                     // rows and read back the sealed crate list BEFORE invoking `dev_profile_panic`,
                     // `target_of` (×2), or `Graph::of` (each of which re-opens the
                     // toolchain manifest and hashes the entire lockfile + member package set).
-                    let mut discovered = match (stood.as_ref(), stored.as_ref(), base == crate::engine_ready_edit::StoredBase::Own) {
+                    let mut discovered = match (stood.as_ref(), stored.as_ref(), can_read_back_standing_graph) {
                         (Some(_), Some(last_stored), true) => {
                             try_read_back_units_without_graph(cx, &mut store, &laid_here, units, tools, last_stored, &records, &env, request, frame)?
                         }
@@ -7385,7 +7539,7 @@ fn checking<'f, 's: 'f>(
                                 )?;
                                 // PHASE-MEM-DEBT(Units): the unit graph on the process heap (graph.rs `Graph::of`,
                                 // `heap: &'static Heap`): the request's; the graph is a record (`discover` puts it).
-                                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, true, heap, frame));
+                                laid_here.graph = Some(crate::graph::Graph::of(parts, lockfile, units, target, host, include_tests, heap, frame));
                             }
                             phases.mark_cx(cx, "plan (the graph's inputs: the profile's panic, the target's and the host's cfg)", frame);
                             let answer_units = AnswerUnits { stored: stored.as_ref(), records: &records, alloc: request };
@@ -7646,8 +7800,20 @@ fn checking<'f, 's: 'f>(
             let eager_bodies = lazy_dep_bodies
                 .then(|| plan_list.and_then(|list| ScopedUnits::of_target_package(check_scope, list, scoped.as_ref(), heap.alloc())))
                 .flatten();
-            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) =
-                prune_start_bodies(&mut planned, check_scope, plan_list, reach, scoped.as_ref(), eager_bodies.as_ref(), frame, heap);
+            let (eager_dep_bodies_skipped, eager_target_bodies_skipped) = prune_start_bodies(
+                cx,
+                root,
+                &mut planned,
+                check_scope,
+                demand,
+                plan_list,
+                reach,
+                scoped.as_ref(),
+                eager_bodies.as_ref(),
+                &outlined,
+                frame,
+                heap,
+            );
             if unsafe_policy.forbids_non_blessed() {
                 for one in planned.iter_mut() {
                     if one.name.kind == Kind::BodyCheck {
@@ -7712,11 +7878,11 @@ fn checking<'f, 's: 'f>(
     let eager_dep_bodies_skipped = setup.eager_dep_bodies_skipped;
     let eager_target_bodies_skipped = setup.eager_target_bodies_skipped;
     let resplit_sidecars = &setup.resplit_sidecars;
-    let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new(linting.rules, tools.0[blaze_drive::Kind::Lint.index()].0));
-    if skip_lints {
-        setup.lint_texts.clear();
-    } else {
-        for (file, source, bytes) in setup.lint_texts.drain(..) {
+    let mut lints = made_boxed(heap, || crate::engine_lints::LintsStage::new((!skip_lints).then_some(linting.rules), tools.0[blaze_drive::Kind::Lint.index()].0));
+    for (file, source, bytes) in setup.lint_texts.drain(..) {
+        if !skip_lints || outlined.binary_search_by_key(&file, |one| one.name).ok().is_some_and(|at| {
+            work::FileEdition::from_byte(outlined[at].edition).is_some_and(|edition| edition.blaze.is_some())
+        }) {
             lints.keep_text(file, source, bytes);
         }
     }
@@ -8127,7 +8293,7 @@ fn checking<'f, 's: 'f>(
     let scope = cx.scope();
     let mut pipeline = crate::engine_scripts::Pipeline::new(&scope, job_frame, job_alloc.handle(), &handles);
     // What the names say of the found files, set once by the drive ([`serve_found`]).
-    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, eager_bodies, served: core::cell::OnceCell::new() };
+    let serving = ServeFound { rules: (!skip_lints).then_some(linting.rules), unsafe_policy, skipped: &skipped.files, external: &skipped.external, places: &file_places, scope: check_scope, demand, eager_bodies, skipped_counts: core::cell::Cell::new(None), served: core::cell::OnceCell::new() };
     // The drive's state, made once and placed in the request's frame: every stage from here is
     // a call taking it by `&mut`, so this frame holds its pointer and each stage's temporaries
     // die with its call (rule 54; [`Drive`]).
@@ -8315,7 +8481,7 @@ fn checking<'f, 's: 'f>(
         }
         // Re-verify carried `CrateScope` records and their owned children right before printing
         // (`*printed_out = true`), catching any mid-run concurrent compaction that swept a base
-        // segment after a phase `flush_puts()` adopted a newer manifest so `StoredRecovery` can
+        // segment after a phase `flush_puts_par(cx)` adopted a newer manifest so `StoredRecovery` can
         // still retry cleanly before any output is emitted.
         if !restored_scopes.is_empty() {
             let mut scope_check_buf: Vec<blaze_cas::Key, _> = Vec::new_in(heap.alloc());
@@ -8693,6 +8859,19 @@ fn checking<'f, 's: 'f>(
         // are on the process heap.
         let mut kept = blaze_own::Vec::new_in(heap.alloc());
         kept.extend(because.iter().copied());
+        let (final_dep_skipped, final_target_skipped) = serving
+            .skipped_counts
+            .get()
+            .unwrap_or((eager_dep_bodies_skipped, eager_target_bodies_skipped));
+        // Under `CheckScope::Export`, `final_target_skipped` counts target bodies deferred to
+        // `build/mod.rs`'s export walk (including `main` and its callees), NOT bodies proven
+        // unreachable during check. `build/mod.rs` computes the exact reachable vs unreachable
+        // split after the export walk completes.
+        let bodies_skipped_unreachable = if matches!(check_scope, CheckScope::Export { .. }) {
+            final_dep_skipped
+        } else {
+            final_dep_skipped.saturating_add(final_target_skipped)
+        };
         Ok(blaze_own::Box::new_in(Checked {
             status,
             failures: shown.counts.failures.saturating_add(tally.failures),
@@ -8719,8 +8898,10 @@ fn checking<'f, 's: 'f>(
             #[cfg(test)]
             store_mapped_all: _store_mapped_all,
             signatures_entered,
-            eager_dep_bodies_skipped,
-            eager_target_bodies_skipped,
+            eager_dep_bodies_skipped: final_dep_skipped,
+            eager_target_bodies_skipped: final_target_skipped,
+            bodies_checked: report.stages[blaze_engine::Stage::Bodies.index()].entered,
+            bodies_skipped_unreachable,
             lints: lints.seen(&outlined),
             ownerless: (bodies.ownerless, bodies.ownerless_paths(&outlined)),
             files: *file_counts,
@@ -9402,6 +9583,8 @@ fn certificate_checked(
         signatures_entered: 0,
         eager_dep_bodies_skipped: 0,
         eager_target_bodies_skipped: 0,
+        bodies_checked: 0,
+        bodies_skipped_unreachable: 0,
         lints: crate::engine_lints::LintsSeen::default(),
         ownerless: (0, std::vec::Vec::new_in(std::alloc::Global)),
         files: Files::default(),
@@ -9500,74 +9683,45 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
 /// and where it leaves its answer ([`Served`]) for the drive and the answer's tail. One reference
 /// in [`Drive`], so the drive stays small.
 struct ServeFound<'d, 'r> {
-    /// The lint rules a file's plan names (engine_ready_edit.rs `file_tasks`), or `None` when
-    /// `Stage::Lints` is skipped (`check_for_start`).
+    /// The optional lint rules a file's plan names (engine_ready_edit.rs `file_tasks`).
     rules: Option<blaze_lint::RuleSet>,
     /// Policy governing `unsafe` blocks/items in dynamically found `BodyCheck` tasks (Rule 21).
     unsafe_policy: crate::names::UnsafePolicy,
     /// The files of skipped targets only, sorted (their bodies are not planned).
     skipped: &'d [Name],
     /// The files of non-member checkout path packages only, sorted (outlined for `CrateScope`,
-    /// never planned for bodies, heads or lints).
+    /// never planned for bodies or heads).
     external: &'d [Name],
     /// Each file's place from the walk ([`plan`]): a found file's names its last flags.
     places: &'d [(Name, blaze_engine::pages::FilePlace)],
+    /// Active check scope and demand policy so dynamically discovered files follow the exact same
+    /// demand-driven body pruning as initial setup.
+    scope: CheckScope<'d>,
+    demand: CheckDemand<'d>,
     /// Target-package subset of `scoped` when demand-driven dependency body checking is active
     /// (`is_lazy_dep_bodies`), so dynamically discovered dependency files also skip eager `Stage::Bodies`.
     eager_bodies: Option<&'d ScopedUnits>,
+    /// Updated `(eager_dep_bodies_skipped, eager_target_bodies_skipped)` recorded if `serve_found`
+    /// re-prunes the plan after discovering computed modules.
+    skipped_counts: core::cell::Cell<Option<(u32, u32)>>,
     /// Set once, by [`serve_found`], only when what the names said moves the plan.
     served: core::cell::OnceCell<Served<'r>>,
 }
 
-/// Filters out `Kind::BodyCheck` tasks in `planned` whose file is reached ONLY by non-target
-/// transitive workspace dependency crates (when `is_lazy_dep_bodies` is active for `CheckScope::Bin`),
-/// returning the number of skipped `Stage::Bodies` tasks (Rule 23 causal counter).
-///
-/// Every target-package unit (`eager_bodies.allows(at)`) keeps 100% of its `Kind::BodyCheck` tasks
-/// so all type/borrow errors in the user's own crate (even in unused functions) are still reported
-/// immediately, while non-target workspace dependency crates retain their `Outlines`, `Scripts`,
-/// `Names`, and `Heads` (`ImplBucket` + `Signature`) tasks and defer body checking to demand-driven
-/// `SharedTyping` during `walk`.
-fn prune_start_bodies(
-    planned: &mut SVec<'_, Planned>,
-    scope: CheckScope<'_>,
-    list: Option<&blaze_world::crate_list::CrateList<'_>>,
-    reach: Option<&crate::engine_body_plan::Reach>,
-    scoped: Option<&ScopedUnits>,
-    eager_bodies: Option<&ScopedUnits>,
-    frame: &Frame,
-    heap: &'static blaze_own::Heap,
-) -> (u32, u32) {
-    if let CheckScope::Export { package, root } = scope {
-        let target = list.and_then(|list| ScopedUnits::of_target_package(
-            CheckScope::Bin { package, root }, list, scoped, heap.alloc(),
-        ));
-        let deps = prune_lazy_dep_body_tasks(planned, list, reach, target.as_ref(), frame);
-        let targets = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
-        (deps, targets)
-    } else {
-        (prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame), 0)
-    }
-}
-
-fn prune_lazy_dep_body_tasks(
-    planned: &mut SVec<'_, Planned>,
+/// Computes the per-reach-rank eagerness bitmask for `eager_bodies`. Returns `None` when
+/// `list`/`reach`/`eager_bodies` are absent or no rank in `reach` belongs to `eager_bodies`.
+fn eager_rank_mask<'f>(
     list: Option<&blaze_world::crate_list::CrateList<'_>>,
     reach: Option<&crate::engine_body_plan::Reach>,
     eager_bodies: Option<&ScopedUnits>,
-    frame: &Frame,
-) -> u32 {
-    if eager_bodies.is_some_and(|eager| eager.allowed.is_empty()) {
-        let before = planned.len();
-        planned.retain(|one| one.name.kind != Kind::BodyCheck);
-        return u32::try_from(before - planned.len()).unwrap_or(u32::MAX);
-    }
+    frame: &'f Frame,
+) -> Option<blaze_own::Vec<bool, &'f Frame>> {
     let (Some(list), Some(reach), Some(eager_bodies)) = (list, reach, eager_bodies) else {
-        return 0;
+        return None;
     };
     let rank_count = usize::try_from(reach.len()).unwrap_or(0);
     if rank_count == 0 {
-        return 0;
+        return None;
     }
     let mut eager_rank = blaze_own::Vec::from_elem_in(false, rank_count, frame);
     let mut any_eager = false;
@@ -9583,22 +9737,1347 @@ fn prune_lazy_dep_body_tasks(
             }
         }
     }
-    if !any_eager {
-        return 0;
+    any_eager.then_some(eager_rank)
+}
+
+#[inline]
+fn file_in_eager_ranks(reach: &crate::engine_body_plan::Reach, eager_rank: &[bool], file: Name) -> bool {
+    reach.ranks(file).iter().any(|&(_, rank)| {
+        usize::try_from(rank)
+            .ok()
+            .and_then(|idx| eager_rank.get(idx).copied())
+            .unwrap_or(false)
+    })
+}
+
+/// On the `Ready` edit path under [`CheckDemand::ReachableFromEntry`], an edit inside a
+/// multi-file target package can add a call from an edited file (in `outlined`) to a previously
+/// unreachable function in an unedited file (still in `deferred`). Defer such cross-file target
+/// edits to the phase path (which reads back `UnitGraph` standing in `<1 ms` and runs BFS over
+/// all target-package files), while single-file target edits and dep-only edits stay on `Ready`.
+#[expect(clippy::too_many_arguments, reason = "ready-path reachability completeness check over demand, reach, outlined, deferred, and sweep rows")]
+fn ready_edit_splits_eager_target(
+    demand: CheckDemand<'_>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    eager_bodies: Option<&ScopedUnits>,
+    outlined: &[Outlined<'_>],
+    deferred: &[u32],
+    followed: &sweep::Followed<'_>,
+    frame: &Frame,
+) -> bool {
+    if !demand.is_reachable_only() || deferred.is_empty() {
+        return false;
     }
+    let Some(reach_ref) = reach else {
+        return false;
+    };
+    let Some(eager_rank) = eager_rank_mask(list, reach, eager_bodies, frame) else {
+        return false;
+    };
+    let edited_touches_eager = outlined
+        .iter()
+        .any(|one| file_in_eager_ranks(reach_ref, eager_rank.as_slice(), one.name));
+    if !edited_touches_eager {
+        return false;
+    }
+    deferred.iter().any(|&at| {
+        usize::try_from(at)
+            .ok()
+            .and_then(|idx| followed.now.rows.get(idx))
+            .is_some_and(|leaf| {
+                let file = Name::file(followed.now.path(leaf).as_bytes());
+                file_in_eager_ranks(reach_ref, eager_rank.as_slice(), file)
+            })
+    })
+}
+
+/// Filters `Kind::BodyCheck` tasks in `planned` according to `scope` and `demand`, returning
+/// `(eager_dep_bodies_skipped, eager_target_bodies_skipped)` (Rule 23 causal counters):
+/// - `CheckDemand::AllWorkspaceBodies` (`blaze check`, `blaze test`): skips 0 bodies.
+/// - `CheckScope::Export` (`blaze build --aot-experimental`): skips dep bodies and defers all
+///   target bodies to `build/mod.rs`'s demand-driven reachability walk.
+/// - `CheckDemand::ReachableFromEntry` under `CheckScope::Bin` (`blaze build` / `blaze run`):
+///   skips non-target workspace dep bodies (deferred to `SharedTyping`) AND prunes unreachable
+///   target-package bodies via [`compute_reachable_body_names`], preserving 100% identical
+///   per-item `Name`/`source`/`task.key` records for every checked body (Rule 21).
+#[expect(clippy::too_many_arguments, reason = "demand-driven body pruning over plan, scope/demand, crate list, reach, outlined files, and checkout root")]
+fn prune_start_bodies(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    planned: &mut SVec<'_, Planned>,
+    scope: CheckScope<'_>,
+    demand: CheckDemand<'_>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    scoped: Option<&ScopedUnits>,
+    eager_bodies: Option<&ScopedUnits>,
+    outlined: &[Outlined<'_>],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> (u32, u32) {
+    if matches!(demand, CheckDemand::AllWorkspaceBodies) {
+        return (0, 0);
+    }
+    if let CheckScope::Export { package, root: bin_root } = scope {
+        let target = list.and_then(|list| ScopedUnits::of_target_package(
+            CheckScope::Bin { package, root: bin_root }, list, scoped, heap.alloc(),
+        ));
+        let deps = prune_lazy_dep_body_tasks(planned, list, reach, target.as_ref(), frame);
+        let targets = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
+        return (deps, targets);
+    }
+    let deps = prune_lazy_dep_body_tasks(planned, list, reach, eager_bodies, frame);
+    let targets = match demand {
+        CheckDemand::AllWorkspaceBodies => 0,
+        CheckDemand::ReachableFromEntry { entry_root, entry_items, .. } => {
+            prune_unreachable_entry_body_tasks(
+                cx,
+                root,
+                planned,
+                list,
+                reach,
+                eager_bodies,
+                outlined,
+                entry_root,
+                entry_items,
+                frame,
+                heap,
+            )
+        }
+    };
+    (deps, targets)
+}
+
+fn prune_lazy_dep_body_tasks(
+    planned: &mut SVec<'_, Planned>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    eager_bodies: Option<&ScopedUnits>,
+    frame: &Frame,
+) -> u32 {
+    if eager_bodies.is_some_and(|eager| eager.allowed.is_empty()) {
+        let before = planned.len();
+        planned.retain(|one| one.name.kind != Kind::BodyCheck);
+        return u32::try_from(before - planned.len()).unwrap_or(u32::MAX);
+    }
+    let Some(reach_ref) = reach else {
+        return 0;
+    };
+    let Some(eager_rank) = eager_rank_mask(list, reach, eager_bodies, frame) else {
+        return 0;
+    };
     let before = planned.len();
     planned.retain(|one| {
         if one.name.kind != Kind::BodyCheck {
             return true;
         }
-        let ranks = reach.ranks(one.file);
-        ranks.is_empty()
-            || ranks.iter().any(|&(_, rank)| {
-                usize::try_from(rank)
-                    .ok()
-                    .and_then(|idx| eager_rank.get(idx).copied())
-                    .unwrap_or(false)
-            })
+        let ranks = reach_ref.ranks(one.file);
+        ranks.is_empty() || file_in_eager_ranks(reach_ref, eager_rank.as_slice(), one.file)
+    });
+    u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
+}
+
+/// One outlined source file handed into the pure sans-IO reachability core
+/// ([`compute_reachable_body_names`]).
+struct ReachableSourceFile<'a> {
+    name: Name,
+    path: &'a str,
+    view: blaze_surface::FileItemsView<'a>,
+    text: &'a str,
+    /// Sorted base `Kind::BodyCheck` part names emitted by this file's outline.
+    body_parts: &'a [Name],
+}
+
+/// Pure sans-IO result of [`compute_reachable_body_names`].
+struct ReachablePlan<'a> {
+    /// Sorted, deduplicated base `Kind::BodyCheck` names reachable from entry + soundness roots.
+    reachable_bases: blaze_own::Vec<Name, &'a Frame>,
+    /// Sorted, deduplicated set of ALL base `Kind::BodyCheck` names positively mapped to an
+    /// outline item. Any planned task whose base name is absent from `mapped_bases` is retained
+    /// conservatively (fail-closed — only positively-mapped unreachable items are pruned).
+    mapped_bases: blaze_own::Vec<Name, &'a Frame>,
+}
+
+#[inline]
+fn is_rust_keyword_or_prim(ident: &str) -> bool {
+    matches!(
+        ident,
+        "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "while" | "loop"
+            | "return" | "pub" | "crate" | "self" | "super" | "in" | "as" | "where"
+            | "struct" | "enum" | "union" | "impl" | "trait" | "const" | "static"
+            | "type" | "mod" | "use" | "move" | "ref" | "true" | "false" | "unsafe"
+            | "async" | "await" | "break" | "continue" | "extern" | "dyn"
+            | "bool" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "f32" | "f64"
+            | "char" | "str"
+    )
+}
+
+/// Traits whose methods can be invoked implicitly by the compiler (drop glue, operators,
+/// indexing, deref, formatting, closures, futures, iterators, `?`, global allocator, coercion)
+/// without their method name appearing in the caller's tokens.
+#[inline]
+fn is_implicit_trait(name: &str) -> bool {
+    matches!(
+        name,
+        "Drop" | "DropWith" | "Deref" | "DerefMut" | "Index" | "IndexMut"
+            | "Fn" | "FnMut" | "FnOnce" | "AsyncFn" | "AsyncFnMut" | "AsyncFnOnce"
+            | "Future" | "IntoFuture" | "Iterator" | "IntoIterator"
+            | "Try" | "FromResidual" | "Termination"
+            | "Display" | "Debug" | "LowerHex" | "UpperHex" | "Octal" | "Binary"
+            | "Pointer" | "LowerExp" | "UpperExp"
+            | "PartialEq" | "Eq" | "PartialOrd" | "Ord" | "Hash"
+            | "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" | "Not"
+            | "BitAnd" | "BitOr" | "BitXor" | "Shl" | "Shr"
+            | "AddAssign" | "SubAssign" | "MulAssign" | "DivAssign" | "RemAssign"
+            | "BitAndAssign" | "BitOrAssign" | "BitXorAssign" | "ShlAssign" | "ShrAssign"
+            | "From" | "Into" | "TryFrom" | "TryInto" | "AsRef" | "AsMut"
+            | "Borrow" | "BorrowMut" | "Clone" | "Copy" | "Default" | "Error"
+            | "GlobalAlloc" | "Allocator" | "Write" | "Read"
+            | "CoerceUnsized" | "DispatchFromDyn"
+    )
+}
+
+#[inline]
+fn is_soundness_attr_name(name: &str, multi_segment: bool) -> bool {
+    matches!(
+        name,
+        "start" | "no_mangle" | "export_name" | "used" | "link_section" | "linkage"
+            | "global_allocator" | "panic_handler" | "alloc_error_handler"
+            | "lang" | "rustc_std_internal_symbol" | "ctor" | "dtor"
+    ) || (multi_segment && matches!(name, "main" | "entry"))
+}
+
+/// Recursively walks comma-separated attribute meta items inside `#[...]`, `unsafe(...)`, and
+/// `cfg_attr(<pred>, ...)` (to arbitrary nesting depth) to detect linker/runtime soundness roots.
+fn attr_meta_list_has_soundness_root(tokens: &[(blaze_lex::TokenKind, &str)]) -> bool {
+    use blaze_lex::TokenKind;
+    let mut start = 0usize;
+    let mut depth = 0u32;
+    let mut idx = 0usize;
+    while idx <= tokens.len() {
+        let at_split = if idx == tokens.len() {
+            true
+        } else {
+            match tokens[idx].0 {
+                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
+                    depth += 1;
+                    false
+                }
+                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                    depth = depth.saturating_sub(1);
+                    false
+                }
+                TokenKind::Comma if depth == 0 => true,
+                _ => false,
+            }
+        };
+        if at_split {
+            let item = &tokens[start..idx];
+            if attr_meta_item_has_soundness_root(item) {
+                return true;
+            }
+            start = idx + 1;
+        }
+        idx += 1;
+    }
+    false
+}
+
+fn attr_meta_item_has_soundness_root(item: &[(blaze_lex::TokenKind, &str)]) -> bool {
+    use blaze_lex::TokenKind;
+    if item.is_empty() {
+        return false;
+    }
+    let mut pos = 0usize;
+    let mut last_seg: Option<&str> = None;
+    let mut multi_seg = false;
+    while pos < item.len() {
+        match item[pos] {
+            (TokenKind::Ident | TokenKind::RawIdent, word) => {
+                let ident = word.strip_prefix("r#").unwrap_or(word);
+                last_seg = Some(ident);
+                pos += 1;
+            }
+            (TokenKind::Colon, _) => {
+                if last_seg.is_some() {
+                    multi_seg = true;
+                }
+                pos += 1;
+            }
+            _ => break,
+        }
+    }
+    let Some(seg) = last_seg else {
+        return false;
+    };
+    if is_soundness_attr_name(seg, multi_seg) {
+        return true;
+    }
+    if multi_seg || !matches!(seg, "unsafe" | "cfg_attr") {
+        return false;
+    }
+    if !matches!(item.get(pos), Some((TokenKind::OpenParen, _))) {
+        return false;
+    }
+    let inner_start = pos + 1;
+    let mut depth = 1u32;
+    let mut scan = inner_start;
+    let mut inner_end = item.len();
+    while scan < item.len() {
+        match item[scan].0 {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => depth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    inner_end = scan;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        scan += 1;
+    }
+    let inner = &item[inner_start..inner_end];
+    if seg == "unsafe" {
+        return attr_meta_list_has_soundness_root(inner);
+    }
+    // `cfg_attr(<predicate>, <attr1>, <attr2>, ...)`: skip the predicate up to the first depth-0 comma.
+    let mut pdepth = 0u32;
+    for (at, &(kind, _)) in inner.iter().enumerate() {
+        match kind {
+            TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => pdepth += 1,
+            TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                pdepth = pdepth.saturating_sub(1);
+            }
+            TokenKind::Comma if pdepth == 0 => {
+                return attr_meta_list_has_soundness_root(&inner[at + 1..]);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` when an outer attribute marks a linker/runtime soundness root (`#[start]`,
+/// `#[no_mangle]`, `#[export_name]`, `#[used]`, `#[link_section]`, `#[global_allocator]`,
+/// `#[panic_handler]`, `#[alloc_error_handler]`, `#[lang]`, `#[ctor]`, `#[dtor]`,
+/// `#[unsafe(no_mangle)]`, arbitrarily nested `#[cfg_attr(..., cfg_attr(..., unsafe(no_mangle)))]`,
+/// or `#[tokio::main]` / `#[blaze::entry]`).
+fn is_soundness_root_attr(attr_text: &str, frame: &Frame) -> bool {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+    let mut tokens: blaze_own::Vec<(TokenKind, &str), &Frame> = blaze_own::Vec::new_in(frame);
+    let mut pos = 0usize;
+    for tok in tokenize(attr_text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let start = pos;
+        let len = usize::try_from(tok.len).unwrap_or(0);
+        pos = pos.saturating_add(len);
+        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            continue;
+        }
+        if let Some(word) = attr_text.get(start..pos) {
+            tokens.push((tok.kind, word));
+        }
+    }
+    let slice = tokens.as_slice();
+    let Some(open) = slice.iter().position(|&(k, _)| k == TokenKind::OpenBracket) else {
+        return attr_meta_list_has_soundness_root(slice);
+    };
+    let Some(close) = slice.iter().rposition(|&(k, _)| k == TokenKind::CloseBracket) else {
+        return attr_meta_list_has_soundness_root(&slice[open + 1..]);
+    };
+    if close <= open {
+        return false;
+    }
+    attr_meta_list_has_soundness_root(&slice[open + 1..close])
+}
+
+#[inline]
+fn is_ident_start_char(c: char) -> bool {
+    c == '_' || c.is_alphabetic()
+}
+
+#[inline]
+fn is_ident_continue_char(c: char) -> bool {
+    c == '_' || c.is_alphanumeric()
+}
+
+/// Extracts Rust 2021+ implicit format-string identifier captures (`"{IDENT}"`, `"{CAFÉ:?}"`)
+/// AND width/precision `$`-parameter captures (`"{:WIDTH$}"`, `"{:.PREC$}"`) from a string
+/// literal without heap allocation.
+fn scan_format_captures<'a>(lit: &'a str, emit: &mut impl FnMut(&'a str)) {
+    let bytes = lit.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            if bytes.get(i + 1) == Some(&b'{') {
+                i += 2;
+                continue;
+            }
+            let inner_start = i + 1;
+            let mut end = inner_start;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < bytes.len()
+                && let Some(inner) = lit.get(inner_start..end)
+            {
+                let (arg_part, spec_part) = match inner.find(':') {
+                    Some(colon) => (&inner[..colon], Some(&inner[colon + 1..])),
+                    None => (inner, None),
+                };
+                let mut arg_chars = arg_part.chars();
+                if let Some(first) = arg_chars.next()
+                    && is_ident_start_char(first)
+                    && arg_chars.all(is_ident_continue_char)
+                    && !is_rust_keyword_or_prim(arg_part)
+                {
+                    emit(arg_part);
+                }
+                if let Some(spec) = spec_part {
+                    // Scan for `<ident>$` width/precision parameter captures (e.g. `WIDTH$`, `.PREC$`).
+                    let mut chars = spec.char_indices().peekable();
+                    while let Some((start_idx, ch)) = chars.next() {
+                        if is_ident_start_char(ch) {
+                            let mut stop_idx = start_idx + ch.len_utf8();
+                            while let Some(&(next_idx, next_ch)) = chars.peek() {
+                                if is_ident_continue_char(next_ch) {
+                                    stop_idx = next_idx + next_ch.len_utf8();
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                            if matches!(chars.peek(), Some(&(_, '$')))
+                                && let Some(ident) = spec.get(start_idx..stop_idx)
+                                && !is_rust_keyword_or_prim(ident)
+                            {
+                                emit(ident);
+                            }
+                        }
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Zero-allocation streaming identifier extractor over a Rust source slice (`blaze_lex::tokenize`).
+/// Automatically skips comments and whitespace while capturing raw idents and format captures.
+fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
+    use blaze_lex::{Cpu, FrontmatterAllowed, LiteralKind, TokenKind, tokenize};
+    let mut pos = 0usize;
+    for tok in tokenize(slice, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let start = pos;
+        let len = usize::try_from(tok.len).unwrap_or(0);
+        pos = pos.saturating_add(len);
+        match tok.kind {
+            TokenKind::Ident => {
+                if let Some(word) = slice.get(start..pos)
+                    && !is_rust_keyword_or_prim(word)
+                {
+                    emit(word);
+                }
+            }
+            TokenKind::RawIdent => {
+                if let Some(word) = slice.get(start..pos) {
+                    let unraw = word.strip_prefix("r#").unwrap_or(word);
+                    if !unraw.is_empty() {
+                        emit(unraw);
+                    }
+                }
+            }
+            TokenKind::Literal { kind: LiteralKind::Str { .. } | LiteralKind::RawStr { .. }, .. } => {
+                if let Some(word) = slice.get(start..pos) {
+                    scan_format_captures(word, emit);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts `orig as alias` rename edges from a `use` item's text into `aliases` as `(alias, orig)`.
+fn extract_use_aliases<'a>(use_text: &'a str, aliases: &mut blaze_own::Vec<(&'a str, &'a str), &Frame>) {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+    let mut pos = 0usize;
+    let mut prev_ident: Option<&'a str> = None;
+    let mut saw_as = false;
+    for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let start = pos;
+        let len = usize::try_from(tok.len).unwrap_or(0);
+        pos = pos.saturating_add(len);
+        match tok.kind {
+            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
+            TokenKind::Ident | TokenKind::RawIdent => {
+                let Some(word) = use_text.get(start..pos) else { continue };
+                let ident = word.strip_prefix("r#").unwrap_or(word);
+                if saw_as {
+                    if let Some(orig) = prev_ident.take()
+                        && ident != "_"
+                        && !is_rust_keyword_or_prim(ident)
+                        && !is_rust_keyword_or_prim(orig)
+                    {
+                        aliases.push((ident, orig));
+                    }
+                    saw_as = false;
+                } else if ident == "as" {
+                    saw_as = true;
+                } else {
+                    prev_ident = Some(ident);
+                }
+            }
+            _ => {
+                saw_as = false;
+                if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
+                    prev_ident = None;
+                }
+            }
+        }
+    }
+}
+
+struct ParsedImplHeader<'a> {
+    trait_name: Option<&'a str>,
+    uncertain: bool,
+}
+
+#[inline]
+fn is_arrow_gt(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
+    at > 0 && matches!(tokens[at - 1].0, blaze_lex::TokenKind::Minus | blaze_lex::TokenKind::Eq)
+}
+
+#[inline]
+fn is_path_prefix(tokens: &[(blaze_lex::TokenKind, &str)], at: usize) -> bool {
+    matches!(tokens.get(at + 1), Some((blaze_lex::TokenKind::Colon, _)))
+        && matches!(tokens.get(at + 2), Some((blaze_lex::TokenKind::Colon, _)))
+}
+
+/// Parses an `impl` header (`impl<...> [Trait<...> for] SelfTy<...> [where ...]`), returning
+/// `ParsedImplHeader` (with `trait_name` and fail-closed `uncertain` flag) and pushing every
+/// concrete non-keyword, non-generic-param, non-module-prefix type identifier mentioned in the
+/// `Self` type or trait generic arguments into `header_types`.
+fn parse_impl_header<'a>(
+    sig: &'a str,
+    header_types: &mut blaze_own::Vec<&'a str, &Frame>,
+    frame: &Frame,
+) -> ParsedImplHeader<'a> {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+    let mut tokens: blaze_own::Vec<(TokenKind, &'a str), &Frame> = blaze_own::Vec::new_in(frame);
+    let mut pos = 0usize;
+    for tok in tokenize(sig, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let start = pos;
+        let len = usize::try_from(tok.len).unwrap_or(0);
+        pos = pos.saturating_add(len);
+        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            continue;
+        }
+        if let Some(word) = sig.get(start..pos) {
+            tokens.push((tok.kind, word));
+        }
+    }
+    let slice = tokens.as_slice();
+    let mut idx = 0usize;
+    let mut bracket_depth = 0u32;
+    let mut found_impl = false;
+    while idx < slice.len() {
+        match slice[idx] {
+            (TokenKind::OpenBracket, _) => bracket_depth += 1,
+            (TokenKind::CloseBracket, _) => bracket_depth = bracket_depth.saturating_sub(1),
+            (TokenKind::Ident, "impl") if bracket_depth == 0 => {
+                found_impl = true;
+                idx += 1;
+                break;
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+    if !found_impl {
+        return ParsedImplHeader { trait_name: None, uncertain: true };
+    }
+    let mut generic_params: blaze_own::Vec<&'a str, &Frame> = blaze_own::Vec::new_in(frame);
+    let mut uncertain = false;
+    if matches!(slice.get(idx), Some((TokenKind::Lt, _))) {
+        let mut depth = 0u32;
+        let mut paren_depth = 0u32;
+        let mut expect_param = true;
+        while idx < slice.len() {
+            match slice[idx] {
+                (TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => paren_depth += 1,
+                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+                (TokenKind::Lt, _) if paren_depth == 0 => {
+                    depth += 1;
+                    if depth == 1 {
+                        expect_param = true;
+                    }
+                }
+                (TokenKind::Gt, _) if paren_depth == 0 && !is_arrow_gt(slice, idx) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        idx += 1;
+                        break;
+                    }
+                }
+                (TokenKind::Comma, _) if depth == 1 && paren_depth == 0 => {
+                    expect_param = true;
+                }
+                (TokenKind::Colon | TokenKind::Eq, _) if depth == 1 && paren_depth == 0 => {
+                    expect_param = false;
+                }
+                (TokenKind::Ident | TokenKind::RawIdent, word) if depth == 1 && paren_depth == 0 && expect_param => {
+                    let ident = word.strip_prefix("r#").unwrap_or(word);
+                    if ident != "const" {
+                        generic_params.push(ident);
+                        expect_param = false;
+                    }
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        if depth != 0 || paren_depth != 0 {
+            uncertain = true;
+        }
+    }
+    let head_start = idx;
+    let mut head_end = slice.len();
+    let mut for_at: Option<usize> = None;
+    let mut depth = 0u32;
+    for at in head_start..slice.len() {
+        match slice[at] {
+            (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => depth += 1,
+            (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => depth = depth.saturating_sub(1),
+            (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
+                depth = depth.saturating_sub(1);
+            }
+            (TokenKind::Ident, "where") if depth == 0 => {
+                head_end = at;
+                break;
+            }
+            (TokenKind::Ident, "for") if depth == 0 && for_at.is_none() => {
+                for_at = Some(at);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        uncertain = true;
+    }
+    let trait_name = for_at.and_then(|for_idx| {
+        let mut d = 0u32;
+        let mut last = None;
+        for at in head_start..for_idx {
+            match slice[at] {
+                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
+                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
+                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
+                    d = d.saturating_sub(1);
+                }
+                (TokenKind::Ident | TokenKind::RawIdent, word) if d == 0 => {
+                    let ident = word.strip_prefix("r#").unwrap_or(word);
+                    if !is_rust_keyword_or_prim(ident) {
+                        last = Some(ident);
+                    }
+                }
+                _ => {}
+            }
+        }
+        last
+    });
+    let mut push_type_ident = |at: usize, word: &'a str| {
+        if is_path_prefix(slice, at) {
+            return;
+        }
+        let ident = word.strip_prefix("r#").unwrap_or(word);
+        if !is_rust_keyword_or_prim(ident)
+            && !generic_params.iter().any(|&p| p == ident)
+            && trait_name != Some(ident)
+            && !header_types.iter().any(|&t| t == ident)
+        {
+            header_types.push(ident);
+        }
+    };
+    if let Some(for_idx) = for_at {
+        // Collect concrete type arguments inside trait `<...>` (never module prefixes like `std::fmt`).
+        let mut d = 0u32;
+        for at in head_start..for_idx {
+            match slice[at] {
+                (TokenKind::Lt | TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace, _) => d += 1,
+                (TokenKind::Gt, _) if !is_arrow_gt(slice, at) => d = d.saturating_sub(1),
+                (TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace, _) => {
+                    d = d.saturating_sub(1);
+                }
+                (TokenKind::Ident | TokenKind::RawIdent, word) if d > 0 => push_type_ident(at, word),
+                _ => {}
+            }
+        }
+        // Collect concrete type identifiers in the `Self` type (`for_idx + 1 .. head_end`).
+        for at in (for_idx + 1)..head_end {
+            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
+                push_type_ident(at, slice[at].1);
+            }
+        }
+    } else {
+        for at in head_start..head_end {
+            if matches!(slice[at].0, TokenKind::Ident | TokenKind::RawIdent) {
+                push_type_ident(at, slice[at].1);
+            }
+        }
+    }
+    ParsedImplHeader { trait_name, uncertain }
+}
+
+#[inline]
+fn range_in_sorted_by_key<'a, V>(slice: &'a [(&'a str, V)], key: &str) -> &'a [(&'a str, V)] {
+    let lo = slice.partition_point(|&(k, _)| k < key);
+    let hi = slice.partition_point(|&(k, _)| k <= key);
+    &slice[lo..hi]
+}
+
+/// Pure sans-IO demand-driven BFS/Kahn reachability core (Rule 14): computes the exact set of
+/// base `Kind::BodyCheck` names in `files` transitively reachable from `entry_root` + `entry_items`
+/// and all runtime/linker soundness roots (`#[start]`, `#[no_mangle]`, `#[export_name]`,
+/// `#[used]`, `#[link_section]`, `#[global_allocator]`, `#[panic_handler]`,
+/// `#[alloc_error_handler]`, `#[lang]`, anonymous `const _`, and macro-call expansions).
+///
+/// Unreachable function/const/static bodies are NEVER lexed (only their `FileItemsView` headers
+/// are indexed, hitting `O(reachable_bytes + item_headers)`). Returns `None` (fail-closed) when
+/// `files` contain `BodyCheck` items yet zero entry/soundness roots were identified.
+fn compute_reachable_body_names<'a, 'f>(
+    files: &[ReachableSourceFile<'a>],
+    entry_root: &str,
+    entry_items: &[&str],
+    frame: &'f Frame,
+) -> Option<ReachablePlan<'f>> {
+    use blaze_surface::{Item, ItemIndex, ItemKind};
+
+    struct Node<'a> {
+        file_idx: usize,
+        item: Item,
+        name: &'a str,
+        parent: Option<usize>,
+        end_node: usize,
+        base_body_name: Option<Name>,
+    }
+
+    struct ImplInfo<'a> {
+        node_id: usize,
+        trait_name: Option<&'a str>,
+        implicit_trait: bool,
+        has_local_type: bool,
+        has_member_macro: bool,
+    }
+
+    let entry_file_name = Name::file(entry_root.as_bytes());
+    let total_entries: usize = files.iter().map(|f| f.view.len()).sum();
+    let mut nodes: blaze_own::Vec<Node<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
+    let mut by_ident: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::with_capacity_in(total_entries, frame);
+    let mut defined_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut use_aliases: blaze_own::Vec<(&'a str, &'a str), &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut impl_nodes: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut mapped_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
+
+    // Step A: Build item table & symbol indexes from `FileItemsView` headers (0 body lexing!).
+    for (fi, file) in files.iter().enumerate() {
+        let base_node = nodes.len();
+        for (raw_idx, entry) in file.view.items().enumerate() {
+            let item_idx = ItemIndex(u32::try_from(raw_idx).unwrap_or(u32::MAX));
+            let item = entry.item;
+            let unraw = blaze_scope::task::unraw(entry.name);
+            let parent = item.parent.map(|p| base_node + p.at());
+            let end_node = base_node + item.end.at();
+            let base_body_name = if !file.body_parts.is_empty()
+                && (crate::work::checked_body_view(file.view, &item).is_some()
+                    || crate::work::expansion_entry_view(file.view, &item, file.text))
+            {
+                let candidate = crate::work::body_name_from_chain(
+                    file.name,
+                    crate::signature::stored_chain(file.view, item_idx),
+                );
+                if file.body_parts.binary_search(&candidate).is_ok() {
+                    mapped_bases.push(candidate);
+                    Some(candidate)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let node_id = nodes.len();
+            nodes.push(Node {
+                file_idx: fi,
+                item,
+                name: unraw,
+                parent,
+                end_node,
+                base_body_name,
+            });
+            match item.kind() {
+                ItemKind::Function
+                | ItemKind::Const
+                | ItemKind::Static
+                | ItemKind::Struct
+                | ItemKind::Enum
+                | ItemKind::Union
+                | ItemKind::TypeAlias
+                | ItemKind::Trait
+                | ItemKind::TraitAlias
+                | ItemKind::MacroRules
+                | ItemKind::Macro2 => {
+                    if !unraw.is_empty() {
+                        by_ident.push((unraw, node_id));
+                    }
+                    if matches!(item.kind(), ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias)
+                        && !unraw.is_empty()
+                    {
+                        defined_types.insert(unraw);
+                    }
+                }
+                ItemKind::Variant => {
+                    if !unraw.is_empty()
+                        && let Some(enum_node) = parent
+                    {
+                        by_ident.push((unraw, enum_node));
+                    }
+                }
+                ItemKind::Impl => {
+                    impl_nodes.push(node_id);
+                }
+                ItemKind::Use => {
+                    if let Some(use_slice) = item.range.get(file.text) {
+                        extract_use_aliases(use_slice, &mut use_aliases);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    mapped_bases.sort_unstable();
+    mapped_bases.dedup();
+    if mapped_bases.is_empty() {
+        return Some(ReachablePlan {
+            reachable_bases: blaze_own::Vec::new_in(frame),
+            mapped_bases,
+        });
+    }
+
+    by_ident.sort_unstable();
+    by_ident.dedup();
+    use_aliases.sort_unstable();
+    use_aliases.dedup();
+
+    // Index `impl` blocks by header type/trait names (lexing ONLY the tiny impl signature!),
+    // resolving trait aliases through `use_aliases` so `use core::ops::Drop as Cleanup; impl Cleanup for Guard`
+    // is still classified as an implicit trait.
+    let mut impl_infos: blaze_own::Vec<ImplInfo<'a>, &'f Frame> = blaze_own::Vec::with_capacity_in(impl_nodes.len(), frame);
+    let mut impls_by_type: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut impls_by_trait: blaze_own::Vec<(&'a str, usize), &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut header_types: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut alias_stack: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut alias_seen: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    for &node_id in impl_nodes.iter() {
+        let node = &nodes[node_id];
+        let file = &files[node.file_idx];
+        let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+        header_types.clear();
+        let parsed = parse_impl_header(sig_slice, &mut header_types, frame);
+        let trait_name = parsed.trait_name;
+        let impl_idx = impl_infos.len();
+        let mut implicit_trait = parsed.uncertain;
+        if let Some(tr) = trait_name {
+            alias_stack.clear();
+            alias_seen.clear();
+            alias_stack.push(tr);
+            while let Some(cur) = alias_stack.pop() {
+                if !alias_seen.insert(cur) {
+                    continue;
+                }
+                impls_by_trait.push((cur, impl_idx));
+                if is_implicit_trait(cur) {
+                    implicit_trait = true;
+                }
+                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), cur) {
+                    alias_stack.push(orig);
+                }
+            }
+        }
+        let has_member_macro = (node_id + 1..node.end_node.min(nodes.len()))
+            .any(|child| nodes[child].item.kind() == ItemKind::MacroCall && nodes[child].base_body_name.is_some());
+        let mut has_local_type = false;
+        for &ty_ident in header_types.iter() {
+            if defined_types.contains(ty_ident) {
+                has_local_type = true;
+            }
+            impls_by_type.push((ty_ident, impl_idx));
+        }
+        impl_infos.push(ImplInfo {
+            node_id,
+            trait_name,
+            implicit_trait,
+            has_local_type,
+            has_member_macro,
+        });
+    }
+
+    impls_by_type.sort_unstable();
+    impls_by_type.dedup();
+    impls_by_trait.sort_unstable();
+    impls_by_trait.dedup();
+
+    // Step B: Seed Wave 0 (entry points + linker/runtime soundness roots).
+    let mut visited_nodes = blaze_own::Vec::from_elem_in(false, nodes.len(), frame);
+    let mut activated_impls = blaze_own::Vec::from_elem_in(false, impl_infos.len(), frame);
+    let mut visited_idents: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut reached_types: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut reached_traits: blaze_own::BTreeSet<&'a str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut next_frontier: blaze_own::Vec<usize, &'f Frame> = blaze_own::Vec::new_in(frame);
+    let mut pending_idents: blaze_own::Vec<&'a str, &'f Frame> = blaze_own::Vec::new_in(frame);
+
+    let seed_node = |node_id: usize, visited_nodes: &mut [bool], frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
+        if let Some(slot) = visited_nodes.get_mut(node_id)
+            && !*slot
+        {
+            *slot = true;
+            frontier.push(node_id);
+        }
+    };
+
+    let activate_impl = |impl_idx: usize,
+                         impl_infos: &[ImplInfo<'a>],
+                         nodes: &[Node<'a>],
+                         activated_impls: &mut [bool],
+                         visited_nodes: &mut [bool],
+                         target_frontier: &mut blaze_own::Vec<usize, &'f Frame>| {
+        if activated_impls[impl_idx] {
+            return;
+        }
+        activated_impls[impl_idx] = true;
+        let impl_node = impl_infos[impl_idx].node_id;
+        let end = nodes[impl_node].end_node.min(nodes.len());
+        if !visited_nodes[impl_node] {
+            visited_nodes[impl_node] = true;
+            target_frontier.push(impl_node);
+        }
+        for child in (impl_node + 1)..end {
+            if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
+                visited_nodes[child] = true;
+                target_frontier.push(child);
+            }
+        }
+    };
+
+    let mut entry_file_has_bodies = false;
+    let mut entry_fn_seeded = false;
+    for (node_id, node) in nodes.iter().enumerate() {
+        let file = &files[node.file_idx];
+        let is_entry_file = file.name == entry_file_name || file.path == entry_root;
+        if is_entry_file && node.base_body_name.is_some() {
+            entry_file_has_bodies = true;
+        }
+        let mut is_root = false;
+        if is_entry_file
+            && node.item.kind() == ItemKind::Function
+            && entry_items.contains(&node.name)
+            && node.parent.is_none_or(|p| nodes[p].item.kind() == ItemKind::Module)
+        {
+            is_root = true;
+            entry_fn_seeded = true;
+        }
+        if !is_root && node.base_body_name.is_some() {
+            let has_root_attr = file.view.attrs(&node.item).any(|attr| {
+                !attr.inner
+                    && !matches!(attr.kind, blaze_surface::AttrKind::Doc | blaze_surface::AttrKind::Cfg)
+                    && is_soundness_root_attr(node.item.text(file.text, attr.range), frame)
+            });
+            let is_anon_const = node.item.kind() == ItemKind::Const && node.item.name.is_none();
+            let is_macro_call = node.item.kind() == ItemKind::MacroCall;
+            if has_root_attr || is_anon_const || is_macro_call {
+                is_root = true;
+            }
+        }
+        if is_root {
+            seed_node(node_id, visited_nodes.as_mut_slice(), &mut frontier);
+        }
+    }
+
+    // Handle re-exported entry point in `entry_root` independently of attribute roots
+    // (e.g. `mod inner; pub use inner::entry as alias; pub use alias as main;`), following
+    // alias chains to a fixed point.
+    if !entry_fn_seeded {
+        for node in nodes.iter() {
+            let file = &files[node.file_idx];
+            if (file.name == entry_file_name || file.path == entry_root)
+                && node.item.kind() == ItemKind::Use
+                && let Some(use_slice) = node.item.range.get(file.text)
+            {
+                scan_idents_in_slice(use_slice, &mut |ident| {
+                    if entry_items.contains(&ident) {
+                        pending_idents.push(ident);
+                    }
+                });
+            }
+        }
+        alias_seen.clear();
+        for &seed_ident in pending_idents.iter() {
+            alias_stack.clear();
+            alias_stack.push(seed_ident);
+            while let Some(ident) = alias_stack.pop() {
+                if !alias_seen.insert(ident) {
+                    continue;
+                }
+                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
+                    alias_stack.push(orig);
+                }
+                for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
+                    seed_node(target, visited_nodes.as_mut_slice(), &mut frontier);
+                }
+            }
+        }
+        pending_idents.clear();
+    }
+
+    for (impl_idx, info) in impl_infos.iter().enumerate() {
+        if info.implicit_trait && !info.has_local_type {
+            activate_impl(
+                impl_idx,
+                impl_infos.as_slice(),
+                nodes.as_slice(),
+                activated_impls.as_mut_slice(),
+                visited_nodes.as_mut_slice(),
+                &mut frontier,
+            );
+        }
+    }
+
+    if frontier.is_empty() && entry_file_has_bodies {
+        return None;
+    }
+
+    // Step C: BFS / Kahn frontier waves (lazy lexing of reached items ONLY!).
+    while !frontier.is_empty() {
+        next_frontier.clear();
+        pending_idents.clear();
+
+        for &node_id in frontier.iter() {
+            let node = &nodes[node_id];
+            let file = &files[node.file_idx];
+
+            if let Some(parent_id) = node.parent
+                && nodes[parent_id].item.kind() == ItemKind::Impl
+                && !visited_nodes[parent_id]
+            {
+                visited_nodes[parent_id] = true;
+                next_frontier.push(parent_id);
+            }
+
+            match node.item.kind() {
+                ItemKind::Impl => {
+                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+                    scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
+                }
+                ItemKind::Trait | ItemKind::TraitAlias => {
+                    // Activate default-method / associated-const bodies on any reached trait.
+                    let end = node.end_node.min(nodes.len());
+                    for child in (node_id + 1)..end {
+                        if nodes[child].base_body_name.is_some() && !visited_nodes[child] {
+                            visited_nodes[child] = true;
+                            next_frontier.push(child);
+                        }
+                    }
+                    if !node.name.is_empty() && reached_traits.insert(node.name) {
+                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), node.name) {
+                            let info = &impl_infos[impl_idx];
+                            if !info.has_local_type
+                                || info.implicit_trait
+                                || impls_by_type
+                                    .iter()
+                                    .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
+                            {
+                                activate_impl(
+                                    impl_idx,
+                                    impl_infos.as_slice(),
+                                    nodes.as_slice(),
+                                    activated_impls.as_mut_slice(),
+                                    visited_nodes.as_mut_slice(),
+                                    &mut next_frontier,
+                                );
+                            }
+                        }
+                    }
+                    let sig_slice = node.item.in_file(node.item.signature).get(file.text).unwrap_or("");
+                    scan_idents_in_slice(sig_slice, &mut |ident| pending_idents.push(ident));
+                }
+                ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::TypeAlias => {
+                    if !node.name.is_empty() && reached_types.insert(node.name) {
+                        for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), node.name) {
+                            let info = &impl_infos[impl_idx];
+                            if info.implicit_trait
+                                || info.has_member_macro
+                                || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
+                            {
+                                activate_impl(
+                                    impl_idx,
+                                    impl_infos.as_slice(),
+                                    nodes.as_slice(),
+                                    activated_impls.as_mut_slice(),
+                                    visited_nodes.as_mut_slice(),
+                                    &mut next_frontier,
+                                );
+                            }
+                        }
+                    }
+                    if let Some(full) = node.item.range.get(file.text) {
+                        scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
+                    }
+                }
+                ItemKind::Function
+                | ItemKind::Const
+                | ItemKind::Static
+                | ItemKind::MacroCall
+                | ItemKind::MacroRules
+                | ItemKind::Macro2 => {
+                    if let Some(full) = node.item.range.get(file.text) {
+                        scan_idents_in_slice(full, &mut |ident| pending_idents.push(ident));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for &raw_ident in pending_idents.iter() {
+            alias_stack.clear();
+            alias_stack.push(raw_ident);
+            while let Some(ident) = alias_stack.pop() {
+                if !visited_idents.insert(ident) {
+                    continue;
+                }
+                for &(_, orig) in range_in_sorted_by_key(use_aliases.as_slice(), ident) {
+                    alias_stack.push(orig);
+                }
+                for &(_, target) in range_in_sorted_by_key(by_ident.as_slice(), ident) {
+                    if !visited_nodes[target] {
+                        visited_nodes[target] = true;
+                        next_frontier.push(target);
+                    }
+                }
+                if !range_in_sorted_by_key(impls_by_trait.as_slice(), ident).is_empty()
+                    && reached_traits.insert(ident)
+                {
+                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_trait.as_slice(), ident) {
+                        let info = &impl_infos[impl_idx];
+                        if !info.has_local_type
+                            || info.implicit_trait
+                            || impls_by_type
+                                .iter()
+                                .any(|&(ty, idx)| idx == impl_idx && reached_types.contains(ty))
+                        {
+                            activate_impl(
+                                impl_idx,
+                                impl_infos.as_slice(),
+                                nodes.as_slice(),
+                                activated_impls.as_mut_slice(),
+                                visited_nodes.as_mut_slice(),
+                                &mut next_frontier,
+                            );
+                        }
+                    }
+                }
+                if !range_in_sorted_by_key(impls_by_type.as_slice(), ident).is_empty()
+                    && reached_types.insert(ident)
+                {
+                    for &(_, impl_idx) in range_in_sorted_by_key(impls_by_type.as_slice(), ident) {
+                        let info = &impl_infos[impl_idx];
+                        if info.implicit_trait
+                            || info.has_member_macro
+                            || info.trait_name.is_some_and(|tr| reached_traits.contains(tr))
+                        {
+                            activate_impl(
+                                impl_idx,
+                                impl_infos.as_slice(),
+                                nodes.as_slice(),
+                                activated_impls.as_mut_slice(),
+                                visited_nodes.as_mut_slice(),
+                                &mut next_frontier,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        core::mem::swap(&mut frontier, &mut next_frontier);
+    }
+
+    // Step D: Collect sorted base `Kind::BodyCheck` names for every reached body-bearing node.
+    let mut reachable_bases: blaze_own::Vec<Name, &'f Frame> = blaze_own::Vec::new_in(frame);
+    for (node_id, node) in nodes.iter().enumerate() {
+        if visited_nodes[node_id]
+            && let Some(base_name) = node.base_body_name
+        {
+            reachable_bases.push(base_name);
+        }
+    }
+    reachable_bases.sort_unstable();
+    reachable_bases.dedup();
+    if reachable_bases.is_empty() && !mapped_bases.is_empty() {
+        return None;
+    }
+    Some(ReachablePlan {
+        reachable_bases,
+        mapped_bases,
+    })
+}
+
+/// Thin IO driver over [`compute_reachable_body_names`]: reads the target package's outlined
+/// files, computes the reachable `Kind::BodyCheck` task set (preserving multi-unit views via
+/// `blaze_drive::view::Production`), and prunes unreachable target-package `Kind::BodyCheck`
+/// tasks from `planned` while leaving every kept task's `Name`/`source`/`task.key` 100% intact.
+#[expect(clippy::too_many_arguments, reason = "demand-driven target body pruner over checkout root, plan, crate list, reach, outlined files, and entry spec")]
+fn prune_unreachable_entry_body_tasks(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    planned: &mut SVec<'_, Planned>,
+    list: Option<&blaze_world::crate_list::CrateList<'_>>,
+    reach: Option<&crate::engine_body_plan::Reach>,
+    eager_bodies: Option<&ScopedUnits>,
+    outlined: &[Outlined<'_>],
+    entry_root: &str,
+    entry_items: &[&str],
+    frame: &Frame,
+    heap: &'static blaze_own::Heap,
+) -> u32 {
+    let Some(reach_ref) = reach else {
+        return 0;
+    };
+    let Some(eager_rank) = eager_rank_mask(list, reach, eager_bodies, frame) else {
+        return 0;
+    };
+    let scratch = match Frame::new(bstd::mem::Tag::Query) {
+        Ok(scratch) => scratch,
+        Err(_) => return 0,
+    };
+    let mut eager_file_indices: blaze_own::Vec<usize, &Frame> = blaze_own::Vec::new_in(&scratch);
+    let mut eager_file_names: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(&scratch);
+    for (idx, one) in outlined.iter().enumerate() {
+        if file_in_eager_ranks(reach_ref, eager_rank.as_slice(), one.name) {
+            eager_file_indices.push(idx);
+            eager_file_names.push(one.name);
+        }
+    }
+    if eager_file_indices.is_empty() {
+        return 0;
+    }
+    eager_file_names.sort_unstable();
+    eager_file_names.dedup();
+
+    let mut owned_texts: blaze_own::Vec<&str, &Frame> =
+        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
+    let mut owned_parts: blaze_own::Vec<blaze_own::Vec<Name, &Frame>, &Frame> =
+        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
+    for &idx in eager_file_indices.iter() {
+        let one = &outlined[idx];
+        let Ok(record) = &one.made else { return 0 };
+        if crate::data_include::is_data(one.edition) {
+            owned_texts.push("");
+            owned_parts.push(blaze_own::Vec::new_in(&scratch));
+            continue;
+        }
+        let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else { return 0 };
+        let mut raw = bstd::mem::Bytes::new_in(&scratch, "demand-driven reachability file text");
+        if crate::sweep::read_checkout_file(cx, root, path_str, &mut raw).is_err() {
+            return 0;
+        }
+        // Fail-closed if the file changed on disk after outlining (ranges in `FileItemsView`
+        // would no longer correspond to these bytes).
+        let raw_digest = blaze_ids::ContentId::of(crate::sweep::FILE_DOMAIN, raw.as_slice());
+        if crate::engine_tasks::edition_source(raw_digest, one.edition) != one.source {
+            return 0;
+        }
+        let Ok(text_str) = core::str::from_utf8(raw.as_slice()) else { return 0 };
+        owned_texts.push(scratch.alloc_str(text_str));
+        let mut parts: blaze_own::Vec<Name, &Frame> = blaze_own::Vec::new_in(&scratch);
+        for part in record.parts.iter() {
+            if matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_))) {
+                parts.push(part.name);
+            }
+        }
+        parts.sort_unstable();
+        parts.dedup();
+        owned_parts.push(parts);
+    }
+
+    let mut source_files: blaze_own::Vec<ReachableSourceFile<'_>, &Frame> =
+        blaze_own::Vec::with_capacity_in(eager_file_indices.len(), &scratch);
+    for (slot, &idx) in eager_file_indices.iter().enumerate() {
+        let one = &outlined[idx];
+        if crate::data_include::is_data(one.edition) {
+            continue;
+        }
+        let Ok(record) = &one.made else { return 0 };
+        let Ok(payload) = record.payload_bytes() else { return 0 };
+        let Ok(view) = blaze_surface::FileItemsView::read(payload) else { return 0 };
+        let Ok(path_str) = core::str::from_utf8(one.path.as_slice()) else { return 0 };
+        source_files.push(ReachableSourceFile {
+            name: one.name,
+            path: path_str,
+            view,
+            text: owned_texts[slot],
+            body_parts: owned_parts[slot].as_slice(),
+        });
+    }
+
+    let Some(plan) = compute_reachable_body_names(source_files.as_slice(), entry_root, entry_items, &scratch) else {
+        return 0;
+    };
+
+    let mut reachable_tasks: blaze_own::Vec<Name, &Frame> =
+        blaze_own::Vec::with_capacity_in(plan.reachable_bases.len(), &scratch);
+    let mut views: blaze_own::Vec<blaze_drive::view::ViewKey, blaze_own::Alloc<'static>> =
+        blaze_own::Vec::new_in(heap.alloc());
+    for &idx in eager_file_indices.iter() {
+        let one = &outlined[idx];
+        let Ok(record) = &one.made else { continue };
+        let cuts = crate::engine_plan_cfg::file_cuts(one, heap.alloc());
+        for part in record.parts.iter() {
+            // Keep every body part that is either positively reachable OR not mapped to any
+            // outline node (fail-closed: never drop unmapped body parts).
+            if matches!((part.name.kind, part.locate), (Kind::BodyCheck, Locate::Source(_)))
+                && (plan.reachable_bases.binary_search(&part.name).is_ok()
+                    || plan.mapped_bases.binary_search(&part.name).is_err())
+            {
+                let cut = crate::engine_plan_cfg::part_cut(cuts.as_ref(), part);
+                reach_ref.views_into(one.name, cut, &mut views);
+                if views.is_empty() {
+                    reachable_tasks.push(part.name);
+                } else {
+                    for at in 0..views.len() {
+                        let view = <blaze_drive::view::Production as blaze_drive::view::ViewPlan>::view_of(&views, at);
+                        reachable_tasks.push(blaze_drive::view::at_view(part.name, view));
+                    }
+                }
+            }
+        }
+    }
+    reachable_tasks.sort_unstable();
+    reachable_tasks.dedup();
+
+    let before = planned.len();
+    planned.retain(|one| {
+        if one.name.kind != Kind::BodyCheck {
+            return true;
+        }
+        if eager_file_names.binary_search(&one.file).is_err() {
+            return true;
+        }
+        reachable_tasks.binary_search(&one.name).is_ok()
     });
     u32::try_from(before.saturating_sub(planned.len())).unwrap_or(u32::MAX)
 }
@@ -10695,11 +12174,10 @@ where
     {
         serve_found(rq, engine, store, read, records)?;
         *pipelined_dag = None;
-        // Flush only large uncommitted Names/Outlines arenas (>= `STAGE_FLUSH_BYTES`, 16 MiB)
-        // before Heads/Bodies begin; small edits remain in the shared `InArena` (visible to all
-        // downstream readers and snapshots) and commit once durably in `after_answer`.
+        // Stage due Names/Outlines puts in parallel into command-private mapped segments
+        // before Heads/Bodies begin (32 MiB watermark or checkpoint age); publish in `after_answer`.
         let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(clock));
-        store.flush_puts()?;
+        store.flush_puts_par(cx)?;
     }
     if prior.is_none() && mixed.is_none() && !*upstream_sealed {
         seal_upstream(rq, engine, pipeline, store, heads_once, heads_lazy, upstream_sealed)?;
@@ -11164,7 +12642,21 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     }
     let mut plan_now: SVec<'r, Planned> = SVec::new_in(alloc);
     crate::engine_ready_edit::file_tasks(&merged, &skipped_now, &external_now, true, serve.rules.as_ref(), reach, alloc, &mut plan_now);
-    let _ = prune_lazy_dep_body_tasks(&mut plan_now, Some(list), reach, serve.eager_bodies, &scratch);
+    let (served_deps_skipped, served_targets_skipped) = prune_start_bodies(
+        cx,
+        rq.root,
+        &mut plan_now,
+        serve.scope,
+        serve.demand,
+        Some(list),
+        reach,
+        rq.scoped,
+        serve.eager_bodies,
+        &merged,
+        &scratch,
+        rq.heap,
+    );
+    serve.skipped_counts.set(Some((served_deps_skipped, served_targets_skipped)));
     if serve.unsafe_policy.forbids_non_blessed() {
         for one in plan_now.iter_mut() {
             if one.name.kind == Kind::BodyCheck {
@@ -11174,6 +12666,30 @@ fn serve_found<'d, 'f, 'r, 's, 'w, 'm>(
     }
     if rq.scoped.is_some() && !skipped_now.is_empty() {
         plan_now.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped_now.binary_search(&one.file).is_ok()));
+    }
+    // Under `CheckDemand::ReachableFromEntry`, a newly discovered module can call a previously
+    // pruned helper in an existing target file outside `affected`. Reconcile any live file whose
+    // `Kind::BodyCheck` task set changed so `Engine::plan_file` admits newly reachable bodies
+    // before `Stage::Heads`.
+    if serve.demand.is_reachable_only() {
+        plan_now.sort_unstable_by_key(|one| (one.file, one.name));
+        for one in merged.iter() {
+            if affected.contains(&one.name) {
+                continue;
+            }
+            let before_bodies = file_group(rq.planned, one.name)
+                .iter()
+                .filter(|t| t.name.kind == Kind::BodyCheck)
+                .map(|t| t.name);
+            let now_bodies = file_group(&plan_now, one.name)
+                .iter()
+                .filter(|t| t.name.kind == Kind::BodyCheck)
+                .map(|t| t.name);
+            if !before_bodies.eq(now_bodies) {
+                affected.insert(one.name);
+                live.insert(one.name);
+            }
+        }
     }
     // The request's plan: each affected file's tasks of the stages `file_tasks` plans are
     // today's; a dropped file has none.
@@ -11804,7 +13320,7 @@ fn bodies_phase<'r, 'm, 'p>(
 /// What [`checking`] drives, decided by engine_ready_edit.rs `choose_driver` and `decide_ready`: the phase path's engine
 /// over every task, or the ready path's start, its engine made once the wake has scoped it to
 /// the entering names ([`ready_drive`]).
-#[allow(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
+#[expect(clippy::large_enum_variant, reason = "one value a request, moved once into its drive")]
 enum Driving<'r> {
     Phases(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy),
     Ready(Answer<'r>),
@@ -11831,7 +13347,7 @@ type BoxedEngine<'r> = blaze_own::Box<Engine<'r, Everything>, blaze_own::Alloc<'
 
 /// What the drive left for [`checking`]'s tail: the phase path's engine, to be finished, or
 /// the ready drive's finished answer.
-#[allow(clippy::large_enum_variant, reason = "one value a request, moved once into the tail")]
+#[expect(clippy::large_enum_variant, reason = "one value a request, moved once into the tail")]
 enum Drove<'r> {
     Phases(BoxedEngine<'r>, crate::engine_ready_edit::PhasesWhy),
     Ready(ReadyDrove<'r>),
@@ -12638,7 +14154,7 @@ fn read_needed<'h>(
     outlined.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let mut unread_files: SVec<'h, Name> = SVec::new_in(alloc);
     for ((want, _, _), was_taken) in deferred.iter().zip(taken.iter()) {
-        if !*was_taken {
+        if !*was_taken && outlined.binary_search_by(|one| one.name.cmp(&want.name)).is_err() {
             unread_files.push(want.name);
         }
     }
@@ -12646,7 +14162,7 @@ fn read_needed<'h>(
         let mut out: SVec<'h, Name> = SVec::new_in(alloc);
         if let Some(last) = last_lines {
             for ((want, _, flags), was_taken) in deferred.iter().zip(taken.iter()) {
-                if *was_taken {
+                if *was_taken || outlined.binary_search_by(|one| one.name.cmp(&want.name)).is_ok() {
                     continue;
                 }
                 let slot = slot_str(want.slot, Some(want.name), "read_needed")?;
@@ -12819,7 +14335,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         let put_now = crate::engine_store::put_all(cx, &mut *store, &mut put, Stage::Outlines, ledger, mem.alloc())?;
         drop(put);
         if put_now > 0 {
-            store.commit_puts()?;
+            store.commit_puts_par(cx)?;
         }
         puts += put_now;
     }
@@ -12863,19 +14379,6 @@ fn ready_pre_heads<'f, 'r, 'm>(
         }
     }
 
-    let handles = crate::engine_bodies::Handles {
-        root,
-        env,
-        graph,
-        names: names_inputs,
-        outlined: &outlined[..],
-        workers,
-        clock: phases.clock(),
-        board,
-        tool: body_tool,
-        scoped,
-    };
-
     for _wave in 0..MAX_READY_HEAD_WAVES {
         let mut wave_tasks: SVec<'r, Task> = SVec::new_in(alloc);
         for task in entering_tasks.iter() {
@@ -12887,6 +14390,68 @@ fn ready_pre_heads<'f, 'r, 'm>(
         }
         if wave_tasks.is_empty() {
             break;
+        }
+        // Ensure every entering `Signature` task file and the complete transitive module tree of
+        // every member unit whose `BLZMEMB` reach includes that file are loaded into `outlined`
+        // before `heads.run_phase` runs (covers both `stands_below` members on wave 0 and
+        // deferred downstream crates woken on wave 1+, while keeping untouched standing siblings
+        // deferred so `OutlineReachMode::PartialReady` skips them in O(1)).
+        if slots.is_some()
+            && !deferred.is_empty()
+            && let (Some(followed_ref), Some(root_dir)) = (followed, last_root)
+        {
+            let g = heap.alloc();
+            let mut wave_sig_files: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+            for task in wave_tasks.iter() {
+                if task.planned.name.kind == Kind::Signature && task.planned.file.kind == Kind::FileItems {
+                    wave_sig_files.push(task.planned.file);
+                }
+            }
+            wave_sig_files.sort_unstable();
+            wave_sig_files.dedup();
+            if !wave_sig_files.is_empty() {
+                let mut wave_closed: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+                if let Some(reach) = bodies.reach() {
+                    reach.roots_reaching(wave_sig_files.as_slice(), &mut wave_closed);
+                }
+                let before_len = outlined.len();
+                let start_ans = stored.answer();
+                let kept_read = Kept { slots: &[], answer: &start_ans, records, stored: Some(stored), tools, read: core::sync::atomic::AtomicU32::new(0) };
+                let unread = read_needed(
+                    cx,
+                    root,
+                    stamps,
+                    &kept_read,
+                    store,
+                    deferred,
+                    followed_ref,
+                    root_dir,
+                    last_lines,
+                    (wave_closed.as_slice(), wave_sig_files.as_slice()),
+                    true,
+                    outlined,
+                    file_counts,
+                    workers,
+                    Some(lint_rules),
+                    alloc,
+                )?;
+                if outlined.len() > before_len {
+                    let mut unread_files: Vec<Name, blaze_own::Alloc<'static>> = Vec::with_capacity_in(unread.files.len(), g);
+                    unread_files.extend_from_slice(&unread.files);
+                    let has_body_tasks = entering_tasks.iter().any(|task| task.planned.name.kind == Kind::BodyCheck);
+                    let mut unread_digests: blaze_own::Vec<(blaze_own::String<SharedAlloc<'static>>, blaze_ids::ContentId), SharedAlloc<'static>> = blaze_own::Vec::new_in(heap.shared());
+                    if !unread_files.is_empty() && has_body_tasks {
+                        for row in followed_ref.now.rows.iter() {
+                            if row.kind == crate::sweep::LeafKind::Slot && !row.absent() {
+                                unread_digests.push((blaze_own::String::from_str_in(followed_ref.now.path(row), heap.shared()), row.id));
+                            }
+                        }
+                        unread_digests.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                    }
+                    bodies.unread_outlines(unread_files, (!unread_digests.is_empty()).then(|| blaze_own::Arc::new_in(unread_digests, heap.shared())));
+                    *unread_notes = unread.notes;
+                }
+            }
         }
         // Build a scoped pre-engine holding today's edited `FileItems` + `Given` + already-run
         // heads so `wave_engine.view()` serves exact fresh cells beside all standing rows.
@@ -12960,6 +14525,18 @@ fn ready_pre_heads<'f, 'r, 'm>(
                 _ => break,
             }
         }
+        let handles = crate::engine_bodies::Handles {
+            root,
+            env,
+            graph,
+            names: names_inputs,
+            outlined: &outlined[..],
+            workers,
+            clock: phases.clock(),
+            board,
+            tool: body_tool,
+            scoped,
+        };
         let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *bodies;
         let mut head_buf = Buffer::new_in(alloc);
         heads.run_phase(
@@ -12979,7 +14556,9 @@ fn ready_pre_heads<'f, 'r, 'm>(
             &heads_snaps,
             &mut heads_lazy,
             &heads_once,
+            crate::engine_body_plan::OutlineReachMode::PartialReady,
         )?;
+        drop(handles);
         if let Some(&name) = names_missing.get() {
             return Err(EngineCheckError::MissingRecord { name }.into());
         }
@@ -13013,7 +14592,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         put_now += heads.put_listings(cx, &mut *store, ledger, Stage::Heads)?;
         put_now += heads_once.put_dependencies(cx, &mut *store, ledger)?;
         if put_now > 0 {
-            store.commit_puts()?;
+            store.commit_puts_par(cx)?;
             heads_once.committed(store.snapshot_in(heap.shared())?);
         }
         puts += put_now;
@@ -13064,7 +14643,6 @@ fn ready_pre_heads<'f, 'r, 'm>(
     heads.finish_once(heads_once.counts(), heads_once.put_keys(), heap.shared());
     drop(heads_once);
     heads.release_construction(store.snapshot()?, heap.alloc());
-    drop(handles);
     pre_heads.sort_unstable_by_key(|one| one.done.name);
     let row = mem.end();
     board.phase_mem(row.stage, phase_mem.add(row));
@@ -13431,7 +15009,7 @@ fn ready_put<'m>(
     put_now += rq.heads.put_listings(cx, &mut *store, &mut *rq.ledger, stage)?;
     if put_now > 0 {
         let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
-        store.commit_puts()?;
+        store.commit_puts_par(cx)?;
     }
     rq.ledger.merged(stage, crate::store::Store::kept(&*store));
     rq.board.merged(stage, rq.ledger.memory.stages[stage.index()]);
@@ -13499,7 +15077,7 @@ where
             }
         }
     }
-    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once)
+    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once, crate::engine_body_plan::OutlineReachMode::Complete)
 }
 
 /// The phase's records to the store, sorted by key, committed before the next phase reads
@@ -13646,11 +15224,9 @@ fn put_phase<'m>(
         put_now += once.put_dependencies(cx, &mut *store, &mut *rq.ledger)?;
     }
     rq.puts += put_now;
-    // Checkpoint/flush at stage boundaries: `store.flush_puts()` delegates to
-    // `PlainPlace::flush_puts_if_large()` (16 MiB threshold), freeing large cold-stage `Names` /
-    // `Heads` arenas before the next stage allocates while letting small incremental edits stay in
-    // the shared `InArena` (visible to snapshots and in-process readers across stages) until one
-    // durable commit in `after_answer`.
+    // Parallel checkpoints and stage-boundary `store.flush_puts_par(cx)` stage due puts into
+    // command-private mapped segments (32 MiB watermark or checkpoint age), freeing large
+    // cold-stage `Names` / `Heads` arenas before the next stage allocates; publish in `after_answer`.
     let flush_stage_end = matches!(phase.stage, Stage::Names | Stage::Heads) && !engine.has_pending_stage(phase.stage);
     if put_now > 0 || flush_stage_end {
         {
@@ -13658,9 +15234,9 @@ fn put_phase<'m>(
             let _flush = board.enter_coordinator(CoordinatorOp::FlushStore, board.now(&rq.env.clock));
             let _cx = cx.span("store: a phase's commit on the command thread (batch copy, layout copy, segment digest, flip, map)");
             if flush_stage_end {
-                store.flush_puts()?;
+                store.flush_puts_par(cx)?;
             } else {
-                store.commit_puts()?;
+                store.commit_puts_par(cx)?;
             }
         }
         if phase.stage == Stage::Heads
@@ -15108,7 +16684,6 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn plan<'h, 'm>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -16965,7 +18540,8 @@ fn outline_one_extra<'h>(
         let outline_source = want.outline_source(source, flags);
         return Ok((Outlined { name: want.name, path, source, outline_source, edition: want.edition, made: Ok(made) }, probed, OutlineExtra::default()));
     }
-    let effective_lints = if want.external { None } else { lints };
+    let blaze_edition = work::FileEdition::from_byte(want.edition).is_some_and(|edition| edition.blaze.is_some());
+    let effective_lints = if want.external && !blaze_edition { None } else { lints };
     let edition_source_id = crate::engine_tasks::edition_source(raw_source, want.edition);
     let outline_source = want.outline_source(edition_source_id, flags);
     let mut extra = OutlineExtra::default();
@@ -16994,9 +18570,11 @@ fn outline_one_extra<'h>(
         }
         if let Ok(text) = core::str::from_utf8(bytes.as_slice())
             && u32::try_from(text.len()).is_ok()
-            && let Some(edition) = blaze_surface::Edition::from_byte(want.edition)
+            && let Some(file_edition) = work::FileEdition::from_byte(want.edition)
         {
-            let plain_rust = blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
+            let edition = file_edition.syntax;
+            let plain_rust = file_edition.blaze.is_none()
+                && blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
             if text.len() >= HUGE_FILE_RESPLIT_BYTES && plain_rust {
                 // Isolate large-file fast-path scratch allocations from the task's bump frame so
                 // a `None` fallthrough (e.g., `mod foo;` / `include`) or unwind never leaks frame
@@ -17169,7 +18747,11 @@ mod r4_tests {
     use bstd::path::Path;
     use bstd::test::BUDGET;
 
-    use super::{CheckScope, Opts, Place, REQUEST_FRAME, check, manifest_dir_for, resolve_test_target_selection};
+    use super::{
+        CheckDemand, CheckLints, CheckScope, Checked, Opts, Place, REQUEST_FRAME, check,
+        is_soundness_root_attr, manifest_dir_for, parse_impl_header,
+        resolve_test_target_selection, scan_format_captures, stats_line,
+    };
     use crate::phases::Phases;
     use crate::test_args::TestTargetFilter;
 
@@ -17523,18 +19105,19 @@ mod r4_tests {
         assert!(prof2.contains(LAYOUT_SPAN), "manifest edit must record units::lay in profile:\n{prof2}");
     }
 
-    /// Rule 23 causal test for Front-End Speedrun Part 2 (demand-driven dependency body checking):
-    /// 1. Under `CheckScope::Bin` + `skip_lints = true` (what `check_for_start` runs for
-    ///    `blaze build` / `blaze run` / `--aot-experimental`), `dep_lib`'s 11 functions (`used` +
-    ///    `dead_0..dead_9`) plan **0** eager `Stage::Bodies` tasks (`eager_dep_bodies_skipped == 11`),
-    ///    while `app`'s own 2 bodies (`main` + `app_unused`) ARE eagerly checked.
+    /// Rule 23 causal test for demand-driven reachable-only body checking:
+    /// 1. Under `CheckScope::Bin` + `skip_lints = true` (`CheckDemand::ReachableFromEntry`),
+    ///    `dep_lib`'s 11 functions (`used` + `dead_0..dead_9`) AND `app`'s unreachable `app_unused`
+    ///    skip eager `Stage::Bodies` (`eager_dep_bodies_skipped == 11`,
+    ///    `eager_target_bodies_skipped == 1`, `bodies_checked == 1`, `bodies_skipped_unreachable == 12`).
     /// 2. Repeat start hits the fast certificate (`entered == 0`).
-    /// 3. `blaze check` (`CheckScope::Whole`, `skip_lints = false`) is 100% unchanged: it NEVER
-    ///    falsely certifies from the `Bin` start answer and eagerly checks ALL 11 `dep_lib` bodies.
-    /// 4. Target-package Rule 4 parity: a type error AND a borrow error inside `app`'s own UNUSED
-    ///    function are STILL caught eagerly by `CheckScope::Bin` + `skip_lints = true`.
-    /// 5. Causal proof on `dep_lib::dead_0`: planting a type error inside unused `dep_lib::dead_0`
-    ///    does NOT enter `dep_lib` bodies during `CheckScope::Bin` start (`eager_dep_bodies_skipped == 11`),
+    /// 3. `blaze check` (`CheckScope::Whole`, `CheckDemand::AllWorkspaceBodies`, `skip_lints = false`)
+    ///    never falsely certifies from the `Bin` answer, reuses `main` via identical per-item store
+    ///    keys, skips 0 bodies, and checks all remaining bodies (`app_unused` + 11 `dep_lib`).
+    /// 4. Reachable target errors (type error + borrow error inside a helper called from `main`)
+    ///    ARE caught eagerly by `CheckScope::Bin` + `skip_lints = true`.
+    /// 5. Causal proof on unreachable `dep_lib::dead_0`: planting a type error inside unused
+    ///    `dep_lib::dead_0` does NOT enter `dep_lib` bodies during `CheckScope::Bin` start,
     ///    while `blaze check` (`CheckScope::Whole`) catches it eagerly.
     #[test]
     fn demand_driven_dep_bodies_skips_dep_stage_bodies_catches_target_errors_and_preserves_blaze_check() {
@@ -17586,7 +19169,8 @@ fn main() { let _ = dep_lib::used(); }
 
         // 1. Cold `check_for_start` (`CheckScope::Bin` + `skip_lints = true`):
         //    0 eager `Stage::Bodies` tasks for `dep_lib` (`eager_dep_bodies_skipped == 11`),
-        //    only `app`'s 2 bodies entered, and `dep_lib` heads still ran.
+        //    `app_unused` skipped as unreachable (`eager_target_bodies_skipped == 1`),
+        //    only `main` entered (`bodies_checked == 1`), and `dep_lib` heads still ran.
         let (bin_errs, bin_cold) = run_check_opts(&io, toolchain, bin_scope, true, None);
         assert_eq!((bin_errs, bin_cold.failures), (0, 0), "cold bin start must be clean");
         assert_eq!(
@@ -17594,8 +19178,20 @@ fn main() { let _ = dep_lib::used(); }
             "all 11 dep_lib bodies (used + dead_0..dead_9) must skip eager Stage::Bodies"
         );
         assert_eq!(
-            bin_cold.stages[blaze_engine::Stage::Bodies.index()].entered, 2,
-            "only app's 2 bodies (main + app_unused) may enter eager Stage::Bodies; dep_lib must have 0"
+            bin_cold.eager_target_bodies_skipped, 1,
+            "unreachable app_unused must skip eager Stage::Bodies under ReachableFromEntry"
+        );
+        assert_eq!(
+            bin_cold.bodies_checked, 1,
+            "only main may enter eager Stage::Bodies; dep_lib and app_unused must be skipped"
+        );
+        assert_eq!(
+            bin_cold.bodies_skipped_unreachable, 12,
+            "bodies_skipped_unreachable must sum dep (11) + unreachable target (1)"
+        );
+        assert_eq!(
+            bin_cold.stages[blaze_engine::Stage::Bodies.index()].entered, 1,
+            "only main may enter eager Stage::Bodies"
         );
         assert!(
             bin_cold.stages[blaze_engine::Stage::Heads.index()].entered > 0,
@@ -17608,43 +19204,45 @@ fn main() { let _ = dep_lib::used(); }
         assert!(bin_repeat.certified, "repeat bin start must hit certificate");
         assert_eq!(bin_repeat.entered, 0);
 
-        // 3. `blaze check` (`CheckScope::Whole`, `skip_lints = false`) is 100% unchanged:
-        //    never certifies from `CheckScope::Bin`, skips 0 dep bodies, checks all 11 dep_lib bodies!
+        // 3. `blaze check` (`CheckScope::Whole`, `skip_lints = false`) is 100% thorough:
+        //    never certifies from `CheckScope::Bin`, skips 0 bodies, reuses `main` by identical
+        //    per-item store key, and checks all 12 previously unvisited bodies!
         let (whole_errs, whole_checked) = run_check_opts(&io, toolchain, CheckScope::Whole, false, None);
         assert_eq!((whole_errs, whole_checked.failures), (0, 0));
         assert!(!whole_checked.certified, "blaze check must never certify from a narrower Bin start answer");
         assert_eq!(whole_checked.eager_dep_bodies_skipped, 0, "blaze check must skip 0 dep bodies");
+        assert_eq!(whole_checked.bodies_skipped_unreachable, 0, "blaze check must skip 0 unreachable bodies");
         assert!(
-            whole_checked.stages[blaze_engine::Stage::Bodies.index()].entered >= 11,
-            "blaze check must eagerly check all 11 dep_lib bodies (entered={})",
+            whole_checked.stages[blaze_engine::Stage::Bodies.index()].entered >= 12,
+            "blaze check must eagerly check app_unused + all 11 dep_lib bodies (entered={})",
             whole_checked.stages[blaze_engine::Stage::Bodies.index()].entered
         );
 
-        // 4. Target-package Rule 4 parity (type error in unused `app` fn caught eagerly).
+        // 4. Reachable target type error (called from `main`) caught eagerly by `CheckScope::Bin`.
         io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(
             &io,
             "app/src/main.rs",
-            "fn app_unused() -> u32 { true }\nfn main() { let _ = dep_lib::used(); }\n",
+            "fn app_helper() -> u32 { true }\nfn main() { let _ = app_helper(); let _ = dep_lib::used(); }\n",
         );
         let (target_ty_errs, target_ty_checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
         assert!(
             target_ty_errs > 0,
-            "type error in app's own unused fn must be caught eagerly by check_for_start (errs={target_ty_errs}, status={:?})",
+            "type error in reachable app_helper must be caught eagerly by check_for_start (errs={target_ty_errs}, status={:?})",
             target_ty_checked.status
         );
 
-        // 5. Target-package Rule 4 parity (borrow error in unused `app` fn caught eagerly).
+        // 5. Reachable target borrow error (called from `main`) caught eagerly by `CheckScope::Bin`.
         io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
         write_file(
             &io,
             "app/src/main.rs",
-            "fn app_unused() -> u32 { let mut x = 1u32; let r1 = &mut x; let r2 = &mut x; *r1 = 2; *r2 = 3; x }\nfn main() { let _ = dep_lib::used(); }\n",
+            "fn app_helper() -> u32 { let mut x = 1u32; let r1 = &mut x; let r2 = &mut x; *r1 = 2; *r2 = 3; x }\nfn main() { let _ = app_helper(); let _ = dep_lib::used(); }\n",
         );
         let (target_bc_errs, target_bc_checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
         assert!(
             target_bc_errs > 0,
-            "borrow error in app's own unused fn must be caught eagerly by check_for_start (errs={target_bc_errs}, status={:?})",
+            "borrow error in reachable app_helper must be caught eagerly by check_for_start (errs={target_bc_errs}, status={:?})",
             target_bc_checked.status
         );
 
@@ -17673,6 +19271,254 @@ fn main() { let _ = dep_lib::used(); }
             dead_whole_errs > 0,
             "blaze check (CheckScope::Whole) must still eagerly catch dep_lib::dead_0's type error"
         );
+    }
+
+    /// Rule 23 causal test for Track U36 (Demand-Driven Reachable-Only Body Checking):
+    /// A package `app` with `src/main.rs` calling `app::used()` in `src/lib.rs`, alongside 200
+    /// uncalled functions `unused_0..unused_199`:
+    /// 1. Under `CheckDemand::ReachableFromEntry` (`CheckScope::Bin` + `skip_lints = true`):
+    ///    - `bodies_checked <= 5` (exact: 2 — `main` and `used`)
+    ///    - `bodies_skipped_unreachable >= 195` (exact: 200 — `unused_0..unused_199`)
+    ///    - `stats_line` reports both `bodies_checked=` and `bodies_skipped_unreachable=`.
+    /// 2. Immediately running `blaze check` (`CheckDemand::AllWorkspaceBodies`) after `blaze build`:
+    ///    - Proves 100% identical per-item store keys (Rule 21): `main` and `used` hit cache with
+    ///      0 re-entries, so ONLY the 200 unvisited functions enter (`bodies_checked == 200`, NOT 202),
+    ///      and `bodies_skipped_unreachable == 0`.
+    /// 3. Cold `CheckDemand::AllWorkspaceBodies` in a fresh checkout checks all 202 bodies!
+    #[test]
+    fn demand_driven_reachable_build_skips_200_unused_functions_and_shares_store_keys() {
+        use core::fmt::Write as _;
+
+        let io = Io::simulated(SimWorld::new(136, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+
+        let mut lib_src = std::string::String::from("pub fn used() -> u32 { 42 }\n");
+        for i in 0..200u32 {
+            let _ = writeln!(lib_src, "pub fn unused_{i}() -> u32 {{ {i} + 1 }}");
+        }
+        let main_src = "fn main() { let _ = app::used(); }\n";
+        // Disable unit-test targets explicitly so `CheckScope::Whole` has a 1:1 view per function
+        // (exact 202 total bodies: `main` + `app::used` + `unused_0..unused_199`).
+        let manifest = "\
+[package]
+name = \"app\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[lib]
+test = false
+
+[[bin]]
+name = \"app\"
+path = \"src/main.rs\"
+test = false
+";
+        let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+
+        // Checkout A: ReachableFromEntry (`blaze build`/`run`), then AllWorkspaceBodies (`blaze check`).
+        write_file_in(&io, "wt_build", "Cargo.toml", manifest);
+        write_file_in(&io, "wt_build", "Cargo.lock", lock);
+        write_file_in(&io, "wt_build", "src/lib.rs", &lib_src);
+        write_file_in(&io, "wt_build", "src/main.rs", main_src);
+
+        let bin_scope = CheckScope::Bin { package: "app", root: "src/main.rs" };
+        assert!(CheckDemand::from_scope(bin_scope, CheckLints::Skip).is_reachable_only());
+        assert_eq!(CheckDemand::from_scope(CheckScope::Whole, CheckLints::Run), CheckDemand::AllWorkspaceBodies);
+
+        let (bin_errs, bin_checked) = run_check_in(&io, "wt_build", toolchain, bin_scope, true, None);
+        assert_eq!((bin_errs, bin_checked.failures), (0, 0), "reachable-only bin check must be clean");
+        assert!(
+            bin_checked.bodies_checked <= 5,
+            "ReachableFromEntry must check <= 5 bodies (got bodies_checked={})",
+            bin_checked.bodies_checked
+        );
+        assert_eq!(bin_checked.bodies_checked, 2, "only main and app::used should be checked");
+        assert!(
+            bin_checked.bodies_skipped_unreachable >= 195,
+            "ReachableFromEntry must skip >= 195 unreachable bodies (got {})",
+            bin_checked.bodies_skipped_unreachable
+        );
+        assert_eq!(
+            bin_checked.bodies_skipped_unreachable, 200,
+            "all 200 unused_0..unused_199 functions must be skipped"
+        );
+        let stats_frame = Frame::new(bstd::mem::Tag::Query).expect("stats frame");
+        let stats_text = stats_line(&bin_checked, 1_500_000, &stats_frame);
+        assert!(
+            stats_text.as_str().contains("bodies_checked=2, bodies_skipped_unreachable=200"),
+            "stats_line must emit bodies_checked and bodies_skipped_unreachable: {}",
+            stats_text.as_str()
+        );
+
+        // Immediately run `blaze check` (`AllWorkspaceBodies`) on the same checkout:
+        // `main` and `app::used` MUST hit cache via identical per-item store keys, so ONLY the
+        // 200 remaining unvisited functions enter `Stage::Bodies`!
+        let (whole_after_errs, whole_after) = run_check_in(&io, "wt_build", toolchain, CheckScope::Whole, false, None);
+        assert_eq!((whole_after_errs, whole_after.failures), (0, 0), "blaze check after build must be clean");
+        assert_eq!(whole_after.bodies_skipped_unreachable, 0, "AllWorkspaceBodies must skip 0 bodies");
+        assert_eq!(
+            whole_after.bodies_checked, 200,
+            "main + app::used must reuse identical per-item store keys from ReachableFromEntry (0 re-entries; only 200 unvisited bodies checked, got {})",
+            whole_after.bodies_checked
+        );
+
+        // Cold AllWorkspaceBodies on a fresh store must check all 202 bodies!
+        let io_cold = Io::simulated(SimWorld::new(137, Limits::USUAL));
+        let tc_cold = install_test_shelf(&io_cold);
+        write_file_in(&io_cold, "wt_cold", "Cargo.toml", manifest);
+        write_file_in(&io_cold, "wt_cold", "Cargo.lock", lock);
+        write_file_in(&io_cold, "wt_cold", "src/lib.rs", &lib_src);
+        write_file_in(&io_cold, "wt_cold", "src/main.rs", main_src);
+
+        let (cold_errs, cold_whole) = run_check_in(&io_cold, "wt_cold", tc_cold, CheckScope::Whole, false, None);
+        assert_eq!((cold_errs, cold_whole.failures), (0, 0));
+        assert_eq!(cold_whole.bodies_skipped_unreachable, 0);
+        assert_eq!(
+            cold_whole.bodies_checked, 202,
+            "cold AllWorkspaceBodies must check all 202 bodies (main + used + 200 unused)"
+        );
+    }
+
+    /// Rule 23 causal soundness test for `CheckDemand::ReachableFromEntry`:
+    /// Verifies that soundness roots (`#[no_mangle]`, `#[used]`, `#[unsafe(no_mangle)]`),
+    /// implicit `Drop` glue (`impl Drop for Guard` -> `cleanup()`), and renamed imports
+    /// (`use crate::real_helper as aliased`) are ALWAYS checked during `blaze build`, while
+    /// genuinely unreachable functions remain skipped.
+    #[test]
+    fn demand_driven_reachable_checks_soundness_roots_drop_glue_and_use_aliases() {
+        let io = Io::simulated(SimWorld::new(138, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let lib_src = "\
+pub struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) {
+        cleanup();
+    }
+}
+fn cleanup() -> u32 { 1 }
+pub fn real_helper() -> u32 { 2 }
+#[unsafe(no_mangle)]
+pub extern \"C\" fn exported_symbol() -> u32 { 3 }
+#[used]
+static KEPT_STATIC: u32 = 4;
+pub fn dead_0() -> u32 { 0 }
+pub fn dead_1() -> u32 { 1 }
+";
+        let main_src = "\
+use app::real_helper as aliased_helper;
+fn main() {
+    let _g = app::Guard;
+    let _ = aliased_helper();
+}
+";
+        write_file(&io, "Cargo.toml", manifest);
+        write_file(&io, "Cargo.lock", lock);
+        write_file(&io, "src/lib.rs", lib_src);
+        write_file(&io, "src/main.rs", main_src);
+
+        let bin_scope = CheckScope::Bin { package: "app", root: "src/main.rs" };
+        let (errs, checked) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert_eq!((errs, checked.failures), (0, 0));
+        // Reachable: main, Drop::drop, cleanup, real_helper, exported_symbol, KEPT_STATIC = 6.
+        // Skipped: dead_0, dead_1 = 2.
+        assert_eq!(checked.bodies_checked, 6, "main + Drop::drop + cleanup + aliased real_helper + #[no_mangle] + #[used] must all be checked");
+        assert_eq!(checked.bodies_skipped_unreachable, 2, "dead_0 and dead_1 must remain skipped");
+
+        // Plant a type error in `cleanup()` (only reachable via implicit Drop glue — `"drop"` never
+        // appears in `main`!): `CheckScope::Bin` MUST catch it eagerly!
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+        write_file(&io, "src/lib.rs", &lib_src.replace("fn cleanup() -> u32 { 1 }", "fn cleanup() -> u32 { true }"));
+        let (drop_errs, _) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(drop_errs > 0, "type error in helper reached via implicit Drop glue must be caught eagerly");
+
+        // Plant a type error in `#[unsafe(no_mangle)] exported_symbol`: MUST be caught eagerly!
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+        write_file(
+            &io,
+            "src/lib.rs",
+            &lib_src.replace("pub extern \"C\" fn exported_symbol() -> u32 { 3 }", "pub extern \"C\" fn exported_symbol() -> u32 { true }"),
+        );
+        let (export_errs, _) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(export_errs > 0, "type error in #[unsafe(no_mangle)] root must be caught eagerly");
+
+        // Plant a type error in `#[used] static KEPT_STATIC`: MUST be caught eagerly!
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+        write_file(&io, "src/lib.rs", &lib_src.replace("static KEPT_STATIC: u32 = 4;", "static KEPT_STATIC: u32 = true;"));
+        let (used_errs, _) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(used_errs > 0, "type error in #[used] static root must be caught eagerly");
+    }
+
+    /// Rule 23 causal test for multi-file target edits under `CheckDemand::ReachableFromEntry`:
+    /// Editing `src/main.rs` to call a previously-unreachable function in unedited `src/lib.rs`
+    /// MUST discover and check that newly reachable function (catching its type error) while still
+    /// skipping the remaining unreachable functions.
+    #[test]
+    fn demand_driven_multifile_edit_discovers_newly_reachable_lib_fn() {
+        use core::fmt::Write as _;
+
+        let io = Io::simulated(SimWorld::new(139, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+
+        let mut lib_src = std::string::String::from(
+            "pub fn used() -> u32 { 1 }\npub fn later_used() -> u32 { true }\n",
+        );
+        for i in 0..20u32 {
+            let _ = writeln!(lib_src, "pub fn unused_{i}() -> u32 {{ {i} }}");
+        }
+        write_file(&io, "Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+        write_file(&io, "Cargo.lock", "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n");
+        write_file(&io, "src/lib.rs", &lib_src);
+        write_file(&io, "src/main.rs", "fn main() { let _ = app::used(); }\n");
+
+        let bin_scope = CheckScope::Bin { package: "app", root: "src/main.rs" };
+        let (cold_errs, cold) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert_eq!((cold_errs, cold.failures), (0, 0), "uncalled later_used with type error must be skipped initially");
+        assert_eq!(cold.bodies_checked, 2);
+        assert_eq!(cold.bodies_skipped_unreachable, 21);
+
+        // Edit `src/main.rs` to call `app::later_used()` (leaving `src/lib.rs` untouched):
+        // must discover and check `later_used` and report its type error!
+        io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
+        write_file(&io, "src/main.rs", "fn main() { let _ = app::used(); let _ = app::later_used(); }\n");
+        let (edit_errs, edited) = run_check_opts(&io, toolchain, bin_scope, true, None);
+        assert!(edit_errs > 0, "newly reachable app::later_used type error must be caught on edit");
+        assert_eq!(edited.bodies_skipped_unreachable, 20, "remaining 20 unused functions must stay skipped");
+    }
+
+    /// Direct sans-IO unit tests for the demand-driven reachability parsers:
+    /// - arbitrarily nested `#[cfg_attr(..., cfg_attr(..., unsafe(no_mangle)))]`
+    /// - `impl<F: Fn() -> u32> std::ops::Drop for crate::foo::Guard<F>` (`->` arrow inside generics,
+    ///   zero module-prefix pollution in `header_types`)
+    /// - Unicode and `$`-width/precision format-string captures (`"{CAFÉ:WIDTH$.PREC$}"`).
+    #[test]
+    fn reachable_parsers_handle_nested_cfg_attr_fn_bounds_and_format_width() {
+        let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+        assert!(is_soundness_root_attr("#[no_mangle]", &frame));
+        assert!(is_soundness_root_attr("#[unsafe(export_name = \"foo\")]", &frame));
+        assert!(is_soundness_root_attr(
+            "#[cfg_attr(unix, cfg_attr(target_os = \"macos\", unsafe(no_mangle)))]",
+            &frame,
+        ));
+        assert!(is_soundness_root_attr("#[tokio::main]", &frame));
+        assert!(!is_soundness_root_attr("#[allow(dead_code)]", &frame));
+        assert!(!is_soundness_root_attr("#[cfg(feature = \"no_mangle\")]", &frame));
+
+        let mut header_types: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&frame);
+        let parsed = parse_impl_header(
+            "impl<F: Fn() -> u32> std::ops::Drop for crate::foo::Guard<F>",
+            &mut header_types,
+            &frame,
+        );
+        assert_eq!(parsed.trait_name, Some("Drop"));
+        assert!(!parsed.uncertain);
+        assert_eq!(header_types.as_slice(), &["Guard"]);
+
+        let mut captures: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&frame);
+        scan_format_captures("\"{CAFÉ:WIDTH$.PREC$} {{escaped}} {0}\"", &mut |id| captures.push(id));
+        assert_eq!(captures.as_slice(), &["CAFÉ", "WIDTH", "PREC"]);
     }
 
     /// Regression + Rule 23 causal test for false-positive `error[unused-dependency]` when a
@@ -17855,6 +19701,178 @@ fn main() { let _ = dep_lib::used(); }
         let (errs_b_edit, b_edit) = run_check_in(&io, "wt_b", toolchain, CheckScope::Whole, false, None);
         assert_eq!((errs_b_edit, b_edit.failures), (0, 0));
         assert!(b_edit.entered > 0 && b_edit.entered <= 4, "1-file edit in wt_b should enter <= 4 tasks, got {} (vs cold {})", b_edit.entered, cold_a.entered);
+    }
+
+    /// End-to-end prevent-by-construction test for pruning unreachable `[dev-dependencies]` and
+    /// disabled optional `build.rs` scripts across `CheckScope::Bin`, `CheckScope::Export`, and
+    /// `CheckScope::Test`:
+    /// - `app` (`[[bin]] app`) depends on `dep_a` and has `[dev-dependencies] app_dev`.
+    /// - `dep_a` has `[dev-dependencies] broken_dev` (with `build.rs`) and disabled optional
+    ///   `opt_dep` (with `build.rs`).
+    /// - `other` enables `dep_a/opt_dep`.
+    ///
+    /// Proves:
+    /// 1. `CheckScope::Bin` (`blaze build -p app --bin app`) and `CheckScope::Export`
+    ///    (`blaze build --aot-experimental -p app --bin app`) plan 0 `Stage::Scripts` tasks and
+    ///    enter 0 build scripts, succeeding cleanly even when `app_dev` has a type error or
+    ///    `build.rs` and `broken_dev`/`opt_dep` have `build.rs`.
+    /// 2. `CheckScope::Test { packages: &["app"], .. }` (`blaze test -p app`) includes `app`'s
+    ///    own `[dev-dependencies]` (`app_dev`), while STILL planning 0 `Stage::Scripts` tasks for
+    ///    `dep_a`'s `[dev-dependencies]` (`broken_dev`) and disabled `opt_dep`.
+    #[test]
+    fn bin_scope_prunes_dev_and_disabled_opt_build_scripts_and_test_scope_keeps_only_root_dev_deps() {
+        let scripts_planned = |checked: &Checked| -> u32 {
+            checked
+                .phases
+                .iter()
+                .filter(|(p, _, _)| p.stage == blaze_engine::Stage::Scripts)
+                .map(|(_, planned, _)| *planned)
+                .sum()
+        };
+
+        let io = Io::simulated(SimWorld::new(107, Limits::USUAL));
+        let toolchain = install_test_shelf(&io);
+
+        let seed = |dir: &str, app_dev_has_script: bool| {
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"app\", \"dep_a\", \"app_dev\", \"broken_dev\", \"opt_dep\", \"other\"]\nresolver = \"2\"\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "Cargo.lock",
+                "\
+version = 4
+
+[[package]]
+name = \"app\"
+version = \"0.1.0\"
+dependencies = [\"app_dev\", \"dep_a\"]
+
+[[package]]
+name = \"app_dev\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"broken_dev\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"dep_a\"
+version = \"0.1.0\"
+dependencies = [\"broken_dev\", \"opt_dep\"]
+
+[[package]]
+name = \"opt_dep\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"other\"
+version = \"0.1.0\"
+dependencies = [\"dep_a\"]
+",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[bin]]\nname = \"app\"\npath = \"src/main.rs\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\" }\n\n[dev-dependencies]\napp_dev = { path = \"../app_dev\" }\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "app/src/main.rs",
+                "fn main() { let _ = dep_a::val(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn uses_own_dev_dep() { let _: u32 = app_dev::helper(); }\n}\n",
+            );
+            write_file_in(
+                &io,
+                dir,
+                "dep_a/Cargo.toml",
+                "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nopt_dep = { path = \"../opt_dep\", optional = true }\n\n[dev-dependencies]\nbroken_dev = { path = \"../broken_dev\" }\n",
+            );
+            write_file_in(&io, dir, "dep_a/src/lib.rs", "pub fn val() -> u32 { 42 }\n");
+            if app_dev_has_script {
+                write_file_in(
+                    &io,
+                    dir,
+                    "app_dev/Cargo.toml",
+                    "[package]\nname = \"app_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+                );
+                write_file_in(&io, dir, "app_dev/build.rs", "fn main() {}\n");
+            } else {
+                write_file_in(
+                    &io,
+                    dir,
+                    "app_dev/Cargo.toml",
+                    "[package]\nname = \"app_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+                );
+            }
+            write_file_in(&io, dir, "app_dev/src/lib.rs", "pub fn helper() -> u32 { 7 }\n");
+            write_file_in(
+                &io,
+                dir,
+                "broken_dev/Cargo.toml",
+                "[package]\nname = \"broken_dev\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+            );
+            write_file_in(&io, dir, "broken_dev/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            write_file_in(&io, dir, "broken_dev/src/lib.rs", "pub fn broken() {}\n");
+            write_file_in(
+                &io,
+                dir,
+                "opt_dep/Cargo.toml",
+                "[package]\nname = \"opt_dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\nbuild = \"build.rs\"\n",
+            );
+            write_file_in(&io, dir, "opt_dep/build.rs", "fn main() { panic!(\"must never run\"); }\n");
+            write_file_in(&io, dir, "opt_dep/src/lib.rs", "pub fn opt() {}\n");
+            write_file_in(
+                &io,
+                dir,
+                "other/Cargo.toml",
+                "[package]\nname = \"other\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep_a = { path = \"../dep_a\", features = [\"opt_dep\"] }\n",
+            );
+            write_file_in(&io, dir, "other/src/lib.rs", "pub fn o() -> u32 { dep_a::val() }\n");
+        };
+
+        // Workspace A: `app_dev` has no build.rs; `broken_dev` and `opt_dep` DO have build.rs.
+        seed("ws_a", false);
+        let bin_scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
+        let (bin_errs, bin_checked) = run_check_in(&io, "ws_a", toolchain, bin_scope, true, None);
+        assert_eq!((bin_errs, bin_checked.failures), (0, 0), "build -p app --bin app must succeed cleanly");
+        assert_eq!(scripts_planned(&bin_checked), 0, "build -p app --bin app must plan 0 Stage::Scripts tasks");
+        assert_eq!(bin_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        let export_scope = CheckScope::Export { package: "app", root: "app/src/main.rs" };
+        let (exp_errs, exp_checked) = run_check_in(&io, "ws_a", toolchain, export_scope, true, None);
+        assert_eq!((exp_errs, exp_checked.failures), (0, 0), "export -p app --bin app must succeed cleanly");
+        assert_eq!(scripts_planned(&exp_checked), 0, "export -p app --bin app must plan 0 Stage::Scripts tasks");
+        assert_eq!(exp_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        // `blaze test -p app`: includes `app`'s own `[dev-dependencies]` (`app_dev` compiles cleanly
+        // for `#[cfg(test)]`), while STILL planning 0 build scripts for `broken_dev` and `opt_dep`!
+        let test_scope = CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
+        let (test_errs, test_checked) = run_check_in(&io, "ws_a", toolchain, test_scope, false, None);
+        assert_eq!(
+            (test_errs, test_checked.failures),
+            (0, 0),
+            "test -p app must include app's own dev-dep `app_dev` cleanly while excluding broken_dev/opt_dep"
+        );
+        assert_eq!(
+            scripts_planned(&test_checked),
+            0,
+            "test -p app must plan 0 build scripts for dep_a's broken_dev or disabled opt_dep"
+        );
+        assert_eq!(test_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
+
+        // Workspace B: even when `app`'s OWN `[dev-dependencies]` (`app_dev`) has a `build.rs`,
+        // `CheckScope::Bin` (`blaze build -p app --bin app`) still plans 0 build scripts!
+        seed("ws_b", true);
+        let (bin_b_errs, bin_b_checked) = run_check_in(&io, "ws_b", toolchain, bin_scope, true, None);
+        assert_eq!((bin_b_errs, bin_b_checked.failures), (0, 0), "build -p app --bin app must exclude app's own dev-dep build.rs");
+        assert_eq!(scripts_planned(&bin_b_checked), 0, "build -p app --bin app must plan 0 Stage::Scripts tasks even when app_dev has build.rs");
+        assert_eq!(bin_b_checked.stages[blaze_engine::Stage::Scripts.index()].entered, 0);
     }
 }
 

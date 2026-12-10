@@ -34,9 +34,9 @@ use blaze_own::{Alloc, Vec};
 use crate::assembly::{Cand, Cx, Goal, Source, Step};
 use crate::error::{Limit, Malformed, SolveError, Stop};
 use crate::eval::{Answer, Solver};
-use crate::facts::{AdtFlags, Ask, Facts, ImplHeader, ImplPolarity, Log, Portable, Read, TraitFlags};
+use crate::facts::{AdtFlags, Ask, Facts, ImplFlags, ImplHeader, ImplPolarity, Log, Portable, Read, TraitFlags};
 use crate::fold::{self, Inst, Scratch};
-use crate::term::{AliasKind, Certainty, Def, GoalSource, List, Polarity, Pred, Ty, TyKind, TypingMode, Var, VarKind};
+use crate::term::{AliasKind, Certainty, Def, GoalSource, Lang, List, Polarity, Pred, Ty, TyKind, TypingMode, Var, VarKind};
 use crate::trait_goals::TraitGoal;
 use crate::tys::{Relate, Tys};
 
@@ -87,6 +87,10 @@ pub enum Orphan {
     /// The impl's type parameter at this index is reachable before the first local type
     /// (`OrphanCheckErr::UncoveredTyParams`: the first parameter met in the uncovered type).
     UncoveredParam(u32),
+    /// A `#[blaze::scoped_impl]` attempted to scope an intrinsic soundness trait
+    /// (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) or a
+    /// `#[blaze::coherent]` marker trait, which MUST remain globally coherent.
+    CoherentTraitNotScopable,
 }
 
 /// Whether two impl headers can apply to one type (rustc_trait_selection traits/coherence.rs
@@ -109,6 +113,65 @@ pub enum Permit {
     Marker,
     /// One impl is a `#[rustc_reservation_impl]`, which overlaps with nothing.
     Reservation,
+    /// At least one impl is a `#[blaze::scoped_impl]` of a non-coherent behavioral trait,
+    /// which never enters ambient global trait selection and therefore cannot overlap globals.
+    ScopedImpl,
+}
+
+/// Whether `trait_` (or any transitive supertrait) is an intrinsic soundness trait (`Copy`,
+/// `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `MetaSized`, `PointeeSized`, `Unpin`, `Destruct`,
+/// `Freeze`) or explicitly marked `#[blaze::coherent]`: such traits MUST stay globally coherent
+/// and can never be scoped via `with` or `#[blaze::scoped_impl]`.
+///
+/// Note: `Sized` / `MetaSized` / `PointeeSized` are checked on `trait_` directly (not on
+/// supertraits) so ordinary behavioral traits declaring `trait MyOrd: Sized` remain scopable.
+pub fn is_coherent_or_intrinsic<F: Facts, L: Log + ?Sized>(
+    ask: &Ask<'_, F>,
+    reads: &mut L,
+    trait_: Def,
+) -> Result<bool, Stop> {
+    const MAX_SUPERTRAITS: usize = 64;
+    let mut stack = [Def(0); MAX_SUPERTRAITS];
+    let mut seen = [Def(0); MAX_SUPERTRAITS];
+    stack[0] = trait_;
+    seen[0] = trait_;
+    let mut sp = 1usize;
+    let mut seen_len = 1usize;
+    let mut first = true;
+
+    while sp > 0 {
+        sp -= 1;
+        let cur = stack[sp];
+        let is_root = first;
+        first = false;
+        let def = ask.trait_def(reads, cur)?;
+        if def.flags.has(TraitFlags::COHERENT) {
+            return Ok(true);
+        }
+        let is_intrinsic_lang = match def.lang {
+            Some(
+                Lang::Copy | Lang::Drop | Lang::Destruct | Lang::Send | Lang::Sync | Lang::Unpin,
+            ) => true,
+            Some(Lang::Sized | Lang::MetaSized | Lang::PointeeSized) if is_root => true,
+            _ => false,
+        };
+        if is_intrinsic_lang {
+            return Ok(true);
+        }
+        for &sup in def.supertraits {
+            if let Pred::Trait { trait_: sup_tr, .. } = sup
+                && !seen[..seen_len].contains(&sup_tr)
+                && seen_len < MAX_SUPERTRAITS
+                && sp < MAX_SUPERTRAITS
+            {
+                seen[seen_len] = sup_tr;
+                seen_len += 1;
+                stack[sp] = sup_tr;
+                sp += 1;
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The term is a type variable, placeholder or bound type somewhere inside
@@ -556,6 +619,13 @@ fn fresh_header<'a, T: Tys>(
 /// Leaves `tys` as it found it.
 pub fn orphan_check<T: Tys, F: Facts>(tys: &mut T, facts: &Ask<'_, F>, reads: &mut Vec<Read, Alloc<'_>>, impl_: Def) -> Result<Orphan, Stop> {
     let h = facts.impl_header(reads, impl_)?;
+    if h.flags.has(ImplFlags::SCOPED) {
+        if is_coherent_or_intrinsic(facts, reads, h.trait_)? {
+            return Ok(Orphan::CoherentTraitNotScopable);
+        }
+        // Scoped behavioral impls are never global ambient defaults, so they bypass orphan rules.
+        return Ok(Orphan::Ok);
+    }
     // "If the *trait* is local to the crate, ok."
     if facts.is_local(reads, h.trait_)? {
         return Ok(Orphan::Ok);
@@ -725,6 +795,12 @@ pub fn permitted<F: Facts>(ask: &Ask<'_, F>, reads: &mut Vec<Read, Alloc<'_>>, a
         (ImplPolarity::Reservation, _) | (_, ImplPolarity::Reservation) => return Ok(Some(Permit::Reservation)),
         (ImplPolarity::Positive, ImplPolarity::Negative) | (ImplPolarity::Negative, ImplPolarity::Positive) => return Ok(None),
         (ImplPolarity::Positive, ImplPolarity::Positive) | (ImplPolarity::Negative, ImplPolarity::Negative) => {}
+    }
+    if (ha.flags.has(ImplFlags::SCOPED) || hb.flags.has(ImplFlags::SCOPED))
+        && !is_coherent_or_intrinsic(ask, reads, ha.trait_)?
+        && !is_coherent_or_intrinsic(ask, reads, hb.trait_)?
+    {
+        return Ok(Some(Permit::ScopedImpl));
     }
     let marker_a = ask.trait_def(reads, ha.trait_)?.flags.has(TraitFlags::MARKER);
     let marker_b = ask.trait_def(reads, hb.trait_)?.flags.has(TraitFlags::MARKER);

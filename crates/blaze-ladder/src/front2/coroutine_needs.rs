@@ -462,7 +462,7 @@ mod tests {
         fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> { Err(Missing { item: key }) }
         fn discriminant(&self, adt: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> { Err(Missing { item: adt }) }
         fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> { Err(Missing { item: key }) }
-        fn normalize(&self, _trait_: ItemKey, _name: Name, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+        fn normalize(&self, _trait_: ItemKey, _name: Name, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
             Err(BuildError::Malformed { what: "unused" })
         }
         fn closure(&self, _owner: ItemKey, _ordinal: u32) -> Option<ClosureFacts<'_>> { None }
@@ -531,7 +531,7 @@ mod tests {
             fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> { Err(Missing { item: key }) }
             fn discriminant(&self, adt: ItemKey, _variant: u32) -> Result<Option<i128>, Missing> { Err(Missing { item: adt }) }
             fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> { Err(Missing { item: key }) }
-            fn normalize(&self, _trait_: ItemKey, _name: Name, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+            fn normalize(&self, _trait_: ItemKey, _name: Name, _args: &[PTy], _ground: &mut PortableTys<'_>) -> Result<blaze_build::NormStep, BuildError> {
                 Err(BuildError::Malformed { what: "unused" })
             }
             fn closure(&self, _owner: ItemKey, _ordinal: u32) -> Option<ClosureFacts<'_>> { None }

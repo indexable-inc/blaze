@@ -25,7 +25,7 @@ use blaze_ty::syscall_ty::{
     check_syscall_policy,
 };
 
-use crate::body::{Expr, Pat};
+use crate::body::Pat;
 use crate::diag::At;
 use crate::error::{CheckError, Stop};
 use crate::ids::{ExprId, ItemKey, Name};
@@ -943,13 +943,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`TypedFinding::CapabilityInSansIo`] for any `#![blaze::sans_io]` ADT storing a
     /// `#[blaze::capability]` field directly or transitively.
     pub(crate) fn capability_in_sans_io(&mut self) -> Result<(), Stop> {
+        use crate::expr_buckets::ExprArchetype;
+        if !self.expr_buckets.has(ExprArchetype::Struct) && !self.expr_buckets.has(ExprArchetype::Record) {
+            return Ok(());
+        }
         let alloc = self.alloc;
+        let mut targets: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
+        let _ = self.expr_buckets.try_for_each_pair_sorted(
+            ExprArchetype::Struct,
+            ExprArchetype::Record,
+            |e| -> Result<(), core::convert::Infallible> {
+                targets.push(e);
+                Ok(())
+            },
+        );
         let mut checked: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-        for (i, &x) in self.body.exprs.iter().enumerate() {
-            if !matches!(x, Expr::Struct { .. }) {
-                continue;
-            }
-            let e = ExprId(i as u32);
+        for &e in targets.iter() {
             let t = self.expr_ty[e.ix()];
             let TyView::Adt(adt, _) = self.view(t) else {
                 continue;
@@ -978,8 +987,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// suspension point inside a `#![blaze::sans_io]` body (unless marked `#[blaze::capability]`)
     /// with [`TypedFinding::SuspendInSansIo`].
     pub(crate) fn suspend_in_sans_io(&mut self) -> Result<(), Stop> {
-        // Zero-cost fast path: skip immediately if this body contains no `.do` expressions.
-        if !self.body.exprs.iter().any(|x| matches!(x, Expr::Do(_))) {
+        use crate::expr_buckets::ExprArchetype;
+        // O(1) fast path: skip immediately if this body contains no `.do` expressions.
+        if !self.expr_buckets.has(ExprArchetype::Do) {
             return Ok(());
         }
         let owner = self.body.owner;
@@ -987,12 +997,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if !attrs.is_sans_io() || attrs.is_capability() {
             return Ok(());
         }
-        for (i, &x) in self.body.exprs.iter().enumerate() {
-            if matches!(x, Expr::Do(_)) {
-                let Ok(idx) = u32::try_from(i) else { continue };
-                let at = self.range_of(At::Expr(ExprId(idx)));
-                self.typed_findings.push(TypedFinding::SuspendInSansIo { owner, at });
-            }
+        for &e in self.expr_buckets.of(ExprArchetype::Do) {
+            let at = self.range_of(At::Expr(e));
+            self.typed_findings.push(TypedFinding::SuspendInSansIo { owner, at });
         }
         Ok(())
     }

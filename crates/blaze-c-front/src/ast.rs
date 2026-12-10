@@ -8,13 +8,15 @@
 //!
 //! Every node is addressed by a `4 B` [`NodeId`] handle; every buffer is a branded
 //! [`UnmanagedVec`] freed via [`DropWith`] / [`Ast::free`].
+//! In parsed rows, omitted flags are zero and `NONE` denotes an absent operand or symbol.
+//! A layout written as `extra[...]` stores the starting [`ExtraIdx`] of those words.
 
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_c::NONE;
+use blaze_c::{CSafetyMode, NONE};
 use blaze_own::{AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedVec};
 
 use crate::pp::Sym;
@@ -70,71 +72,118 @@ impl NodeRange {
 #[repr(u8)]
 pub enum NodeKind {
     // Declarations
+    /// `lhs = declarations.start`, `rhs = declarations.len`.
     TranslationUnit = 0,
+    /// `lhs = name Sym`, `rhs = type NodeId`.
     TypedefDecl = 1,
+    /// `lhs = name Sym`, `rhs = extra[type, initializer-or-NONE]`, `flags = DeclFlags` bits.
     VarDecl = 2,
+    /// `lhs = name Sym`, `rhs = extra[return type, params.start, params.len, body-or-NONE]`.
+    /// `flags` is the safety override: 0 inherits, 1 checked, 2 raw, 3 SFI.
     FnDecl = 3,
+    /// `lhs = name Sym or NONE`, `rhs = type NodeId`. For an ellipsis, both are NONE and
+    /// `flags = 1`.
     ParamDecl = 4,
+    /// `flags = is_union`, `lhs = tag Sym or NONE`, `rhs = extra[fields.start, fields.len]`.
     RecordDecl = 5,
+    /// `lhs = name Sym or NONE`, `rhs = type NodeId` for `flags = 0`, or
+    /// `rhs = extra[type, bit-field width]` for `flags = 1`.
     FieldDecl = 6,
     EnumDecl = 7,
     EnumeratorDecl = 8,
     StaticAssert = 9,
     AsmDecl = 10,
+    /// Translation-unit marker for an explicitly packed record definition.
+    /// `lhs = alignment in bytes`, `rhs = NONE` and the span identifies the affected record.
     PragmaPack = 11,
     NamespaceDecl = 12,
 
     // Type specifiers / declarators
+    /// `flags = BuiltinTyKind` in the low byte and qualifiers in the high byte.
+    /// `lhs = bit width or NONE`, `rhs = NONE`.
     TyBuiltin = 20,
+    /// `flags = qualifiers`, `lhs = pointee type`, `rhs = NONE`.
     TyPointer = 21,
     TyReference = 22,
+    /// `lhs = element type`, `rhs = length expression-or-NONE`.
     TyArray = 23,
+    /// `lhs = return type`, `rhs = extra[params.start, params.len]`, `flags = variadic`.
     TyFunction = 24,
+    /// `lhs = name Sym`, `rhs = NONE`.
     TyNamed = 25,
+    /// `flags = is_union`, `lhs = tag Sym or NONE`, `rhs = record declaration-or-NONE`.
     TyRecord = 26,
     TyEnum = 27,
     TyTypeof = 28,
     TyAtomic = 29,
     TyComplex = 30,
+    /// `lhs = qualified type`, `rhs = NONE`, `flags = qualifier bits`.
     TyAttributed = 31,
 
     // Statements
+    /// `lhs = statements.start`, `rhs = statements.len`.
     StmtCompound = 40,
+    /// `lhs = expression`, `rhs = NONE`.
     StmtExpr = 41,
+    /// `lhs = condition`, `rhs = extra[then statement, else statement-or-NONE]`.
     StmtIf = 42,
     StmtSwitch = 43,
     StmtCase = 44,
     StmtDefault = 45,
+    /// `lhs = condition`, `rhs = body`.
     StmtWhile = 46,
+    /// `lhs = body`, `rhs = condition`.
     StmtDoWhile = 47,
+    /// `lhs = initializer-or-NONE`, `rhs = extra[condition-or-NONE, step-or-NONE, body]`.
     StmtFor = 48,
+    /// `lhs = expression-or-NONE`, `rhs = NONE`.
     StmtReturn = 49,
+    /// No payload. Both operands are NONE.
     StmtBreak = 50,
+    /// No payload. Both operands are NONE.
     StmtContinue = 51,
     StmtGoto = 52,
     StmtLabel = 53,
+    /// Inline assembly marker. Both operands are NONE and the span covers the statement.
     StmtAsm = 54,
+    /// No payload. Both operands are NONE.
     StmtEmpty = 55,
 
     // Expressions
+    /// `flags` stores unsigned in bit 0 and LP64 wide integer rank in bit 1.
+    /// `lhs = low 32 bits`, `rhs = high 32 bits`.
     ExprIntLit = 60,
     ExprFloatLit = 61,
+    /// `lhs = character value as u32`, `rhs = NONE`.
     ExprCharLit = 62,
     ExprStrLit = 63,
+    /// `lhs = boolean value (0 or 1)`, `rhs = NONE`.
     ExprBoolLit = 64,
+    /// `lhs = 0`, `rhs = NONE`.
     ExprNullptr = 65,
+    /// `lhs = name Sym`, `rhs = NONE`.
     ExprIdent = 66,
+    /// `flags = UnaryOp`, `lhs = operand`, `rhs = NONE`.
     ExprUnary = 67,
+    /// `flags = BinaryOp`, `lhs = left expression`, `rhs = right expression`.
     ExprBinary = 68,
+    /// `lhs = condition`, `rhs = extra[then expression, else expression]`.
     ExprTernary = 69,
+    /// `lhs = callee`, `rhs = extra[args.start, args.len]`.
     ExprCall = 70,
+    /// `lhs = base expression`, `rhs = index expression`.
     ExprIndex = 71,
+    /// `flags = is_arrow`, `lhs = base expression`, `rhs = field name Sym`.
     ExprMember = 72,
+    /// `lhs = target type`, `rhs = expression`.
     ExprCast = 73,
     ExprCompoundLit = 74,
+    /// `lhs = initializers.start`, `rhs = initializers.len`.
     ExprInitList = 75,
     ExprDesignatedInit = 76,
+    /// `lhs = operand expression`, `rhs = NONE`.
     ExprSizeofExpr = 77,
+    /// `lhs = operand type`, `rhs = NONE`.
     ExprSizeofType = 78,
     ExprAlignofType = 79,
     ExprOffsetof = 80,
@@ -271,6 +320,75 @@ pub struct NodeRow {
     pub span: Span,
 }
 
+/// Qualifier and storage bits for variable declarations. The low qualifier bits also
+/// describe pointer and attributed types, and occupy the high byte of builtin type flags.
+pub struct DeclFlags;
+
+impl DeclFlags {
+    pub const CONST: u16 = 1 << 0;
+    pub const VOLATILE: u16 = 1 << 1;
+    pub const RESTRICT: u16 = 1 << 2;
+    pub const STATIC: u16 = 1 << 3;
+    pub const EXTERN: u16 = 1 << 4;
+    pub const INLINE: u16 = 1 << 5;
+}
+
+/// Decoded function declaration. A prototype has a NONE body.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FnDecl {
+    pub name: Sym,
+    pub safety: Option<CSafetyMode>,
+    pub ret_ty: NodeId,
+    pub params: NodeRange,
+    pub body: NodeId,
+}
+
+/// Decoded function type.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct FunctionTy {
+    pub ret_ty: NodeId,
+    pub params: NodeRange,
+    pub variadic: bool,
+}
+
+/// Decoded variable declaration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct VarDecl {
+    pub name: Sym,
+    pub flags: u16,
+    pub ty: NodeId,
+    pub init: NodeId,
+}
+
+/// Decoded branches of an if statement. An absent else branch is NONE.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct IfArms {
+    pub then_stmt: NodeId,
+    pub else_stmt: NodeId,
+}
+
+/// Decoded for statement. Omitted initializer, condition, and step are NONE.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ForStmt {
+    pub init: NodeId,
+    pub cond: NodeId,
+    pub step: NodeId,
+    pub body: NodeId,
+}
+
+pub(crate) struct AstCheckpoint {
+    nodes: usize,
+    extra: usize,
+    lists: usize,
+    roots: usize,
+}
+
+struct Children<'a> {
+    before: [NodeId; 3],
+    list: &'a [NodeId],
+    after: NodeId,
+}
+
 /// Compact Struct-of-Arrays AST arena with **zero stored allocators** (`128 B` header).
 ///
 /// Every column is an [`UnmanagedVec`] freed via [`Ast::free`] or [`DropWith::drop_with`].
@@ -318,6 +436,26 @@ impl<'id> Ast<'id> {
     #[inline]
     pub fn roots(&self) -> &[NodeId] {
         self.roots.as_slice()
+    }
+
+    pub(crate) fn checkpoint(&self) -> AstCheckpoint {
+        AstCheckpoint {
+            nodes: self.len(),
+            extra: self.extra.len(),
+            lists: self.node_lists.len(),
+            roots: self.roots.len(),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, checkpoint: AstCheckpoint) {
+        self.tags.truncate(checkpoint.nodes);
+        self.flags.truncate(checkpoint.nodes);
+        self.lhs.truncate(checkpoint.nodes);
+        self.rhs.truncate(checkpoint.nodes);
+        self.spans.truncate(checkpoint.nodes);
+        self.extra.truncate(checkpoint.extra);
+        self.node_lists.truncate(checkpoint.lists);
+        self.roots.truncate(checkpoint.roots);
     }
 
     /// Extra payload words slice.
@@ -566,9 +704,522 @@ impl<'id> Ast<'id> {
         self.push_node(alloc, NodeKind::StmtCompound, 0, stmts.start, stmts.len, span)
     }
 
+    /// Pushes a [`NodeKind::TranslationUnit`] row.
+    pub fn push_translation_unit<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        declarations: NodeRange,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TranslationUnit, 0, declarations.start, declarations.len, span)
+    }
+
+    /// Pushes a [`NodeKind::TypedefDecl`] row.
+    pub fn push_typedef_decl<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: Sym,
+        ty: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TypedefDecl, 0, name.0, ty.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ParamDecl`] row.
+    pub fn push_param_decl<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: Sym,
+        ty: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ParamDecl, 0, name.0, ty.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ParamDecl`] row marking an ellipsis.
+    pub fn push_variadic_param<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ParamDecl, 1, NONE, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::TyArray`] row.
+    pub fn push_array_ty<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        elem: NodeId,
+        len: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TyArray, 0, elem.0, len.0, span)
+    }
+
+    /// Pushes a [`NodeKind::TyRecord`] row.
+    pub fn push_record_ty<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        is_union: bool,
+        name: Sym,
+        decl: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TyRecord, u16::from(is_union), name.0, decl.0, span)
+    }
+
+    /// Pushes a [`NodeKind::TyNamed`] row.
+    pub fn push_named_ty<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: Sym,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TyNamed, 0, name.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::TyAttributed`] row.
+    pub fn push_qualified_ty<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        ty: NodeId,
+        quals: u8,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::TyAttributed, u16::from(quals), ty.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtExpr`] row.
+    pub fn push_expr_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        expr: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtExpr, 0, expr.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtWhile`] row.
+    pub fn push_while_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        cond: NodeId,
+        body: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtWhile, 0, cond.0, body.0, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtDoWhile`] row.
+    pub fn push_do_while_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        body: NodeId,
+        cond: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtDoWhile, 0, body.0, cond.0, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtReturn`] row.
+    pub fn push_return_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        expr: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtReturn, 0, expr.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtBreak`] row.
+    pub fn push_break_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtBreak, 0, NONE, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtContinue`] row.
+    pub fn push_continue_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtContinue, 0, NONE, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtAsm`] row.
+    pub fn push_asm_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtAsm, 0, NONE, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtEmpty`] row.
+    pub fn push_empty_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::StmtEmpty, 0, NONE, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprIndex`] row.
+    pub fn push_index<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        base: NodeId,
+        index: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprIndex, 0, base.0, index.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprMember`] row.
+    pub fn push_member<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        base: NodeId,
+        field: Sym,
+        is_arrow: bool,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprMember, u16::from(is_arrow), base.0, field.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprCast`] row.
+    pub fn push_cast<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        target: NodeId,
+        expr: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprCast, 0, target.0, expr.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprSizeofType`] row.
+    pub fn push_sizeof_type<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        ty: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprSizeofType, 0, ty.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprSizeofExpr`] row.
+    pub fn push_sizeof_expr<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        expr: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprSizeofExpr, 0, expr.0, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprInitList`] row.
+    pub fn push_init_list<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        items: NodeRange,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprInitList, 0, items.start, items.len, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprCharLit`] row.
+    pub fn push_char_lit<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        ch: u32,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprCharLit, 0, ch, NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprBoolLit`] row.
+    pub fn push_bool_lit<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        value: bool,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprBoolLit, 0, u32::from(value), NONE, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprNullptr`] row.
+    pub fn push_nullptr<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        self.push_node(alloc, NodeKind::ExprNullptr, 0, 0, NONE, span)
+    }
+
+    /// Pushes a function definition or prototype (NONE body).
+    pub fn push_fn_decl<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: Sym,
+        safety: Option<CSafetyMode>,
+        ret_ty: NodeId,
+        params: NodeRange,
+        body: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let flags = safety.map_or(0, |mode| u16::from(mode.tag_byte()) + 1);
+        let extra = self.push_extra(alloc, &[ret_ty.0, params.start, params.len, body.0])?;
+        self.push_node(alloc, NodeKind::FnDecl, flags, name.0, extra.0, span)
+    }
+
+    /// Pushes a [`NodeKind::TyFunction`] row.
+    pub fn push_function_ty<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        ret_ty: NodeId,
+        params: NodeRange,
+        variadic: bool,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let extra = self.push_extra(alloc, &[params.start, params.len])?;
+        self.push_node(alloc, NodeKind::TyFunction, u16::from(variadic), ret_ty.0, extra.0, span)
+    }
+
+    /// Pushes a [`NodeKind::VarDecl`] row.
+    pub fn push_var_decl<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        name: Sym,
+        flags: u16,
+        ty: NodeId,
+        init: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let extra = self.push_extra(alloc, &[ty.0, init.0])?;
+        self.push_node(alloc, NodeKind::VarDecl, flags, name.0, extra.0, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtIf`] row.
+    pub fn push_if_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        cond: NodeId,
+        then_stmt: NodeId,
+        else_stmt: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let extra = self.push_extra(alloc, &[then_stmt.0, else_stmt.0])?;
+        self.push_node(alloc, NodeKind::StmtIf, 0, cond.0, extra.0, span)
+    }
+
+    /// Pushes a [`NodeKind::StmtFor`] row.
+    pub fn push_for_stmt<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        init: NodeId,
+        cond: NodeId,
+        step: NodeId,
+        body: NodeId,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let extra = self.push_extra(alloc, &[cond.0, step.0, body.0])?;
+        self.push_node(alloc, NodeKind::StmtFor, 0, init.0, extra.0, span)
+    }
+
+    /// Pushes a [`NodeKind::ExprCall`] row.
+    pub fn push_call<A: Allocator>(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+        callee: NodeId,
+        args: NodeRange,
+        span: Span,
+    ) -> Result<NodeId, AstError> {
+        let extra = self.push_extra(alloc, &[args.start, args.len])?;
+        self.push_node(alloc, NodeKind::ExprCall, 0, callee.0, extra.0, span)
+    }
+
+    /// Reads an exact extra payload beginning at `idx`.
+    pub fn extra_words<const N: usize>(&self, idx: ExtraIdx) -> Option<[u32; N]> {
+        let start = idx.0 as usize;
+        self.extra().get(start..start.checked_add(N)?)?.try_into().ok()
+    }
+
+    /// Reads the function declaration at `id`.
+    pub fn fn_decl(&self, id: NodeId) -> Option<FnDecl> {
+        let row = self.get(id)?;
+        if row.kind != NodeKind::FnDecl {
+            return None;
+        }
+        let safety = match row.flags {
+            0 => None,
+            1 => Some(CSafetyMode::CheckedPointers),
+            2 => Some(CSafetyMode::RawC),
+            3 => Some(CSafetyMode::LeanSfi),
+            _ => return None,
+        };
+        let [ret_ty, start, len, body] = self.extra_words(ExtraIdx(row.rhs))?;
+        Some(FnDecl {
+            name: Sym(row.lhs),
+            safety,
+            ret_ty: NodeId(ret_ty),
+            params: NodeRange { start, len },
+            body: NodeId(body),
+        })
+    }
+
+    /// Reads the function type at `id`.
+    pub fn function_ty(&self, id: NodeId) -> Option<FunctionTy> {
+        let row = self.get(id)?;
+        if row.kind != NodeKind::TyFunction {
+            return None;
+        }
+        let [start, len] = self.extra_words(ExtraIdx(row.rhs))?;
+        Some(FunctionTy {
+            ret_ty: NodeId(row.lhs),
+            params: NodeRange { start, len },
+            variadic: row.flags != 0,
+        })
+    }
+
+    /// Reads the variable declaration at `id`.
+    pub fn var_decl(&self, id: NodeId) -> Option<VarDecl> {
+        let row = self.get(id)?;
+        if row.kind != NodeKind::VarDecl {
+            return None;
+        }
+        let [ty, init] = self.extra_words(ExtraIdx(row.rhs))?;
+        Some(VarDecl {
+            name: Sym(row.lhs),
+            flags: row.flags,
+            ty: NodeId(ty),
+            init: NodeId(init),
+        })
+    }
+
+    /// Reads the child list of a translation unit, block, initializer, record, or call.
+    pub fn node_range(&self, id: NodeId) -> Option<NodeRange> {
+        let row = self.get(id)?;
+        match row.kind {
+            NodeKind::TranslationUnit | NodeKind::StmtCompound | NodeKind::ExprInitList => {
+                Some(NodeRange { start: row.lhs, len: row.rhs })
+            }
+            NodeKind::RecordDecl | NodeKind::ExprCall => {
+                let [start, len] = self.extra_words(ExtraIdx(row.rhs))?;
+                Some(NodeRange { start, len })
+            }
+            _ => None,
+        }
+    }
+
+    /// Reads the branch children of an if statement at `id`.
+    pub fn if_arms(&self, id: NodeId) -> Option<IfArms> {
+        let row = self.get(id)?;
+        if row.kind != NodeKind::StmtIf {
+            return None;
+        }
+        let [then_stmt, else_stmt] = self.extra_words(ExtraIdx(row.rhs))?;
+        Some(IfArms { then_stmt: NodeId(then_stmt), else_stmt: NodeId(else_stmt) })
+    }
+
+    /// Reads the for statement at `id`.
+    pub fn for_stmt(&self, id: NodeId) -> Option<ForStmt> {
+        let row = self.get(id)?;
+        if row.kind != NodeKind::StmtFor {
+            return None;
+        }
+        let [cond, step, body] = self.extra_words(ExtraIdx(row.rhs))?;
+        Some(ForStmt {
+            init: NodeId(row.lhs),
+            cond: NodeId(cond),
+            step: NodeId(step),
+            body: NodeId(body),
+        })
+    }
+
     // -----------------------------------------------------------------------------------------
     // Iterative, Depth-Bounded Traversal (Zero Call-Stack Recursion)
     // -----------------------------------------------------------------------------------------
+
+    fn children(&self, row: NodeRow) -> Children<'_> {
+        let mut children = Children { before: [NodeId::NONE; 3], list: &[], after: NodeId::NONE };
+        let lhs = NodeId(row.lhs);
+        let rhs = NodeId(row.rhs);
+        let extra = ExtraIdx(row.rhs);
+        match row.kind {
+            NodeKind::ExprUnary
+            | NodeKind::ExprMember
+            | NodeKind::ExprSizeofType
+            | NodeKind::ExprSizeofExpr
+            | NodeKind::TyPointer
+            | NodeKind::TyReference
+            | NodeKind::TyAtomic
+            | NodeKind::TyAttributed
+            | NodeKind::StmtExpr
+            | NodeKind::StmtReturn => {
+                children.before[0] = lhs;
+            }
+            NodeKind::TyRecord | NodeKind::TypedefDecl | NodeKind::ParamDecl => {
+                children.before[0] = rhs;
+            }
+            NodeKind::ExprBinary
+            | NodeKind::ExprIndex
+            | NodeKind::ExprCast
+            | NodeKind::TyArray
+            | NodeKind::StmtWhile
+            | NodeKind::StmtDoWhile => {
+                children.before[0] = lhs;
+                children.before[1] = rhs;
+            }
+            NodeKind::ExprTernary | NodeKind::StmtIf => {
+                children.before[0] = lhs;
+                if let Some([then_node, else_node]) = self.extra_words(extra) {
+                    children.before[1] = NodeId(then_node);
+                    children.before[2] = NodeId(else_node);
+                }
+            }
+            NodeKind::StmtFor => {
+                children.before[0] = lhs;
+                if let Some([cond, step, body]) = self.extra_words(extra) {
+                    children.before[1] = NodeId(cond);
+                    children.before[2] = NodeId(step);
+                    children.after = NodeId(body);
+                }
+            }
+            NodeKind::FnDecl => {
+                if let Some([ret_ty, start, len, body]) = self.extra_words(extra) {
+                    children.before[0] = NodeId(ret_ty);
+                    children.list = self.list(NodeRange { start, len });
+                    children.after = NodeId(body);
+                }
+            }
+            NodeKind::TyFunction | NodeKind::ExprCall | NodeKind::RecordDecl => {
+                if row.kind != NodeKind::RecordDecl {
+                    children.before[0] = lhs;
+                }
+                if let Some([start, len]) = self.extra_words(extra) {
+                    children.list = self.list(NodeRange { start, len });
+                }
+            }
+            NodeKind::FieldDecl if row.flags == 0 => {
+                children.before[0] = rhs;
+            }
+            NodeKind::FieldDecl | NodeKind::VarDecl => {
+                if let Some([ty, expression]) = self.extra_words(extra) {
+                    children.before[0] = NodeId(ty);
+                    children.before[1] = NodeId(expression);
+                }
+            }
+            NodeKind::StmtCompound | NodeKind::ExprInitList | NodeKind::TranslationUnit => {
+                children.list = self.list(NodeRange { start: row.lhs, len: row.rhs });
+            }
+            _ => {}
+        }
+        children
+    }
 
     /// Visits `root` and all descendants in preorder using an explicit branded work stack,
     /// enforcing `depth <= MOST_DEPTH` (`AstError::DepthExceeded`).
@@ -599,84 +1250,14 @@ impl<'id> Ast<'id> {
             visited += 1;
 
             let next_depth = depth.saturating_add(1);
-            // Push children in reverse order so preorder visits left-to-right!
-            match row.kind {
-                NodeKind::ExprUnary | NodeKind::TyPointer | NodeKind::TyReference | NodeKind::TyAtomic => {
-                    let child = NodeId(row.lhs);
-                    if child.is_some() {
-                        stack.try_push(alloc, (child, next_depth))?;
-                    }
-                }
-                NodeKind::ExprBinary
-                | NodeKind::ExprIndex
-                | NodeKind::ExprCast
-                | NodeKind::TyArray => {
-                    let right = NodeId(row.rhs);
-                    let left = NodeId(row.lhs);
-                    if right.is_some() {
-                        stack.try_push(alloc, (right, next_depth))?;
-                    }
-                    if left.is_some() {
-                        stack.try_push(alloc, (left, next_depth))?;
-                    }
-                }
-                NodeKind::ExprTernary => {
-                    let base = row.rhs as usize;
-                    if let Some(&else_raw) = self.extra.get(base + 1)
-                        && else_raw != NONE
-                    {
-                        stack.try_push(alloc, (NodeId(else_raw), next_depth))?;
-                    }
-                    if let Some(&then_raw) = self.extra.get(base)
-                        && then_raw != NONE
-                    {
-                        stack.try_push(alloc, (NodeId(then_raw), next_depth))?;
-                    }
-                    let cond = NodeId(row.lhs);
-                    if cond.is_some() {
-                        stack.try_push(alloc, (cond, next_depth))?;
-                    }
-                }
-                NodeKind::RecordDecl => {
-                    let base = row.rhs as usize;
-                    if let (Some(&start), Some(&len)) = (self.extra.get(base), self.extra.get(base + 1)) {
-                        let range = NodeRange { start, len };
-                        for &child in self.list(range).iter().rev() {
-                            if child.is_some() {
-                                stack.try_push(alloc, (child, next_depth))?;
-                            }
-                        }
-                    }
-                }
-                NodeKind::FieldDecl => {
-                    if row.flags == 0 {
-                        let ty = NodeId(row.rhs);
-                        if ty.is_some() {
-                            stack.try_push(alloc, (ty, next_depth))?;
-                        }
-                    } else {
-                        let base = row.rhs as usize;
-                        if let Some(&bf) = self.extra.get(base + 1)
-                            && bf != NONE
-                        {
-                            stack.try_push(alloc, (NodeId(bf), next_depth))?;
-                        }
-                        if let Some(&ty) = self.extra.get(base)
-                            && ty != NONE
-                        {
-                            stack.try_push(alloc, (NodeId(ty), next_depth))?;
-                        }
-                    }
-                }
-                NodeKind::StmtCompound | NodeKind::ExprInitList | NodeKind::TranslationUnit => {
-                    let range = NodeRange { start: row.lhs, len: row.rhs };
-                    for &child in self.list(range).iter().rev() {
-                        if child.is_some() {
-                            stack.try_push(alloc, (child, next_depth))?;
-                        }
-                    }
-                }
-                _ => {}
+            let children = self.children(row);
+            // Reverse the push order so preorder visits children left to right.
+            for child in core::iter::once(children.after)
+                .chain(children.list.iter().rev().copied())
+                .chain(children.before.into_iter().rev())
+                .filter(|child| child.is_some())
+            {
+                stack.try_push(alloc, (child, next_depth))?;
             }
         }
         Ok(visited)

@@ -1,6 +1,5 @@
 [package]
 name = "blaze-sql"
-workspace = "../../apps"
 description = "blaze's typed SQL, the checker (docs/plan/design/sql.md): one statement of a SQL subset is lexed, parsed, typed against a schema and rendered for an engine, with named parameters only; sans-IO and pure, so the compiler runs it at compile time"
 publish = false
 

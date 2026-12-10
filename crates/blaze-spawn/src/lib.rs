@@ -22,9 +22,6 @@
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod answer;
 /// The digests a request and an answer hold: one home for the proc-macro route and the sandbox.
 pub mod digest;
@@ -210,7 +207,8 @@ impl<'b> Take<'b> {
 
     pub(crate) fn bytes(&mut self) -> Result<&'b [u8], Malformed> {
         let len = self.u32()?;
-        self.slice(len as usize)
+        let len = usize::try_from(len).map_err(|_| Malformed::EndsAt(self.at))?;
+        self.slice(len)
     }
 
     pub(crate) fn str(&mut self, field: &'static str) -> Result<&'b str, Malformed> {

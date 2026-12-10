@@ -6,27 +6,27 @@
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --channel canary
 #   curl -fsSL https://ix.dev/blaze | sh -s -- --version 0.2
 #
-# It downloads the release built for this machine (macOS on Apple silicon, Linux on x86-64 or
-# ARM64) from https://blaze-releases.ix.dev (docs/release.md, "Where the bytes are"), checks it
-# against the checksums published with it, puts `blaze` and the programs
-# it runs in ${BLAZE_HOME:-~/.blaze}/bin, and has blaze download the Rust it builds
-# with, once (125 to 160 MB; none when rustup already has it). It never asks anything. Running it
-# again installs the newest release of the channel over the one there.
+# It streams the single-file gzipped release binary built for this machine (macOS on Apple silicon,
+# Linux on x86-64 or ARM64) from https://blaze-releases.ix.dev directly through `gzip -dc`, checks
+# SHA-256 against the release's SHA256SUMS, installs `blaze` atomically into ${BLAZE_HOME:-~/.blaze}/bin,
+# and invokes `blaze sysroot fetch` to stream the pre-indexed BZSB01 std/bstd sysroot bundle straight
+# into ${BLAZE_HOME:-~/.blaze}/store (zero tar, zero xz, zero loose .rs untar storms). It never asks
+# anything. Running it again installs the newest release of the channel over the one there.
 #
 #   --channel C        stable (the default: releases that passed the heavy tests) or canary (the
 #                      newest release, a prerelease until it is promoted); or BLAZE_CHANNEL=C.
 #                      docs/release.md says what each is.
 #   --version V        install release V (or BLAZE_VERSION=V), whatever the channel
-#   --no-toolchain     download Rust at the first build instead (BLAZE_NO_TOOLCHAIN=1)
+#   --no-toolchain     skip streaming the BZSB01 sysroot bundle during install (BLAZE_NO_TOOLCHAIN=1)
 #   --no-completions   do not install shell completions (BLAZE_NO_COMPLETIONS=1)
 #   --no-man           do not install manual pages (BLAZE_NO_MAN=1)
 #   --verbose          say each step
 #   --yes, -y          accepted; nothing is asked anyway
 #
 # BLAZE_RELEASES=https://... installs from another place laid out as blaze's (what blaze reads
-# too: <it>/v<version>/<asset>, <it>/channels/<channel>).
-# BLAZE_ARCHIVE=file installs that archive, a build of blaze laid out as a release's, instead of
-# downloading one.
+# too: <it>/v<version>/<asset>, <it>/channels/<channel>, <it>/sysroot/<pin>/sysroot-<target>.bzsb01).
+# BLAZE_ARCHIVE=file installs that local single-file `.gz` stream or executable `blaze` binary
+# instead of downloading one.
 
 set -eu
 
@@ -144,10 +144,16 @@ esac
 
 if command -v curl >/dev/null 2>&1; then
     fetch() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$2" "$1"; }
+    stream_url() { curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$1"; }
 elif command -v wget >/dev/null 2>&1; then
     fetch() { wget -q -O "$2" "$1"; }
+    stream_url() { wget -q -O - "$1"; }
 else
     fail "downloading blaze needs curl or wget, and neither is installed."
+fi
+
+if ! command -v gzip >/dev/null 2>&1; then
+    fail "streaming blaze binaries needs gzip, and it is not installed."
 fi
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -164,18 +170,61 @@ tmp=$(mktemp -d 2>/dev/null || mktemp -d -t blaze)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 130' INT TERM
 
+staged="$tmp/staged"
+mkdir -p "$staged"
+
+sha256sums_lookup() {
+    awk -v n="$1" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS"
+}
+
+is_sha256_hex() {
+    case "$1" in
+        *[!0-9a-f]*) return 1 ;;
+    esac
+    [ "${#1}" -eq 64 ]
+}
+
+stream_gz_binary() {
+    _url="$1"
+    _label="$2"
+    _want_sha="$3"
+    _dst="$4"
+    is_sha256_hex "$_want_sha" ||
+        fail "invalid SHA-256 entry in SHA256SUMS for $_label." "$_want_sha"
+    step "streaming $_label"
+    if ! stream_url "$_url" 2>"$tmp/error" | gzip -dc > "$_dst" 2>>"$tmp/error" || [ ! -s "$_dst" ]; then
+        fail "streaming $_label stopped before it finished; running this again retries it." \
+            "$(cat "$tmp/error")
+$_url"
+    fi
+    _got_sha=$(sha256 "$_dst")
+    [ "$_got_sha" = "$_want_sha" ] ||
+        fail "the streamed binary did not match the release checksum, so it was not installed. Running this again downloads it again." \
+            "$_label: sha256 $_got_sha, the release's SHA256SUMS says $_want_sha"
+    chmod 755 "$_dst"
+}
+
 if [ -n "$ARCHIVE" ]; then
-    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a release's archive, such as blaze-v0.2-$target.tar.xz."
+    [ -f "$ARCHIVE" ] || fail "there is no file $ARCHIVE to install blaze from." "BLAZE_ARCHIVE names a single-file blaze-<ver>-$target.gz stream or executable blaze binary."
     asset=$(basename "$ARCHIVE")
     tag=""
     say "Installing blaze from $asset for $machine..."
-    cp "$ARCHIVE" "$tmp/$asset"
+    case "$ARCHIVE" in
+        *.gz)
+            gzip -dc "$ARCHIVE" > "$staged/blaze" 2>"$tmp/error" ||
+                fail "could not decompress $ARCHIVE with gzip." "$(cat "$tmp/error")"
+            ;;
+        *)
+            cp "$ARCHIVE" "$staged/blaze"
+            ;;
+    esac
+    chmod 755 "$staged/blaze"
 else
     releases="$RELEASES"
 
     # The release: the one asked for, else the one the channel's pointer names
-    # (<releases>/channels/<channel>: its version and a newline, which release.yaml, promote.yaml
-    # and yank.yaml keep at the channel's newest release that is not yanked).
+    # (<releases>/channels/<channel>: its version and a newline, which release.yaml keeps
+    # at the channel's newest release).
     if [ -n "$VERSION" ]; then
         tag="v${VERSION#v}"
     else
@@ -201,60 +250,37 @@ $releases/channels/$CHANNEL"
 $releases/$tag/SHA256SUMS"
     fi
 
-    # Releases ship .tar.xz (multi-threaded xz, ~3x smaller than gzip); fall back to .tar.gz only
-    # for historical releases that did not publish .tar.xz.
-    xz_asset="blaze-$tag-$target.tar.xz"
-    gz_asset="blaze-$tag-$target.tar.gz"
-    has_xz=0
-    has_gz=0
-    if awk -v n="$xz_asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then has_xz=1; fi
-    if awk -v n="$gz_asset" '$2 == n || $2 == "*" n { found = 1 } END { exit !found }' "$tmp/SHA256SUMS"; then has_gz=1; fi
-    if [ "$has_xz" -eq 1 ]; then
-        if command -v xz >/dev/null 2>&1 || tar --version 2>/dev/null | grep -q bsdtar; then
-            asset="$xz_asset"
-        elif [ "$has_gz" -eq 1 ]; then
-            step "no xz here: downloading the larger .tar.gz"
-            asset="$gz_asset"
-        else
-            fail "unpacking $xz_asset needs xz (or bsdtar), and neither is installed." \
-                "Install xz-utils (Debian/Ubuntu) or xz (Fedora/Alpine) and run this again."
-        fi
-    elif [ "$has_gz" -eq 1 ]; then
-        asset="$gz_asset"
-    else
-        fail "blaze release $tag has no build for $machine." "Its files: https://github.com/$REPO/releases/tag/$tag"
+    bin_base="blaze-$tag-$target"
+    gz_asset="${bin_base}.gz"
+    want_bin_sha=$(sha256sums_lookup "$bin_base")
+    has_gz=$(sha256sums_lookup "$gz_asset")
+    if [ -z "$has_gz" ] || [ -z "$want_bin_sha" ]; then
+        fail "blaze release $tag has no streaming single-file binary ($gz_asset) for $machine." \
+            "Its files: https://github.com/$REPO/releases/tag/$tag"
     fi
-    want=$(awk -v n="$asset" '$2 == n || $2 == "*" n { print $1; exit }' "$tmp/SHA256SUMS")
 
     shown="blaze ${tag#v}"
     if [ -z "$VERSION" ] && [ "$CHANNEL" = canary ]; then shown="$shown (canary)"; fi
     say "Installing $shown for $machine..."
-    step "downloading $asset"
-    fetch "$releases/$tag/$asset" "$tmp/$asset" 2>"$tmp/error" ||
-        fail "the download of blaze stopped before it finished; running this again retries it." \
-            "$(cat "$tmp/error")
-$releases/$tag/$asset"
-    got=$(sha256 "$tmp/$asset")
-    [ "$got" = "$want" ] ||
-        fail "the download is not the file the release published, so it was not installed. Running this again downloads it again." \
-            "$asset: sha256 $got, the release's SHA256SUMS says $want"
+
+    stream_gz_binary "$releases/$tag/$gz_asset" "$gz_asset" "$want_bin_sha" "$staged/blaze"
+
+    for comp in blaze-launcher blaze-fact-shim; do
+        comp_base="${comp}-${tag}-${target}"
+        comp_gz="${comp_base}.gz"
+        comp_sha=$(sha256sums_lookup "$comp_base")
+        comp_has_gz=$(sha256sums_lookup "$comp_gz")
+        if [ -n "$comp_sha" ] && [ -n "$comp_has_gz" ]; then
+            stream_gz_binary "$releases/$tag/$comp_gz" "$comp_gz" "$comp_sha" "$staged/$comp"
+        fi
+    done
+
+    sysroot_asset="sysroot-$tag-$target.bzsb01"
+    want_sysroot_sha=$(sha256sums_lookup "$sysroot_asset")
 fi
 
-mkdir "$tmp/unpacked"
-# -o: as root, tar gives files the archive's owner, which a container's user namespace may not have.
-# tar tells .tar.xz from .tar.gz itself.
-tar -xof "$tmp/$asset" -C "$tmp/unpacked" 2>"$tmp/error" ||
-    fail "the downloaded archive could not be unpacked." "$(cat "$tmp/error")"
-# The archive's one folder, whatever the file is named.
-set -- "$tmp/unpacked"/*/
-if [ $# -ne 1 ] || [ ! -d "$1" ]; then
-    fail "$asset is not a blaze release's archive: it does not hold one folder of programs." \
-        "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
-fi
-unpacked="${1%/}"
-[ -x "$unpacked/blaze" ] ||
-    fail "$asset is not a blaze release's archive: it has no blaze in $(basename "$unpacked")." \
-        "Download blaze-<version>-$target.tar.xz from https://github.com/$REPO/releases and name it in BLAZE_ARCHIVE."
+[ -x "$staged/blaze" ] ||
+    fail "staged blaze binary is missing or not executable."
 
 # ---------------------------------------------------------------------------------------------
 # Installing
@@ -263,11 +289,8 @@ blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
 bin="$blaze_home/bin"
 mkdir -p "$bin" 2>"$tmp/error" || fail "blaze's folder could not be made." "$(cat "$tmp/error")"
 
-# Each program is copied beside its place and renamed into it, so that a daemon running the
-# one before goes on running it, and is replaced by the next command.
-# `blaze` itself is installed under a versioned filename (`blaze-<version>`) with an atomic
-# `blaze -> blaze-<version>` symlink so macOS Activity Monitor, `top`, `ps`, and crash reports
-# show the exact version in the process name while sibling binaries stay beside it in `$bin`.
+# Each program is copied beside its place and renamed into it, so that a process running the
+# one before goes on running it, and is replaced atomically for the next command.
 put() {
     cp "$1" "$bin/.$2.blaze-new"
     chmod 755 "$bin/.$2.blaze-new"
@@ -276,25 +299,24 @@ put() {
 blaze_ver=""
 if [ -n "$tag" ]; then
     blaze_ver="${tag#v}"
-elif [ -x "$unpacked/blaze" ]; then
-    blaze_ver=$("$unpacked/blaze" --version 2>/dev/null | awk '{print $2; exit}' || true)
+elif [ -x "$staged/blaze" ]; then
+    blaze_ver=$("$staged/blaze" --version 2>/dev/null | awk '{print $2; exit}' || true)
 fi
 promoted=0
-if "$unpacked/blaze" self --help >/dev/null 2>&1; then
+if "$staged/blaze" self --help >/dev/null 2>&1; then
     step "promoting blaze to a binary generation"
-    set -- self promote "$unpacked/blaze" --verified
+    set -- self promote "$staged/blaze" --verified
     if [ -n "$blaze_ver" ]; then set -- "$@" --version "$blaze_ver"; fi
-    if [ -f "$unpacked/blaze-launcher" ]; then set -- "$@" --launcher "$unpacked/blaze-launcher"; fi
-    if [ -f "$unpacked/blaze-fact-shim" ]; then set -- "$@" --fact-shim "$unpacked/blaze-fact-shim"; fi
-    BLAZE_HOME="$blaze_home" "$unpacked/blaze" "$@" >"$tmp/promote" 2>"$tmp/error" ||
+    if [ -f "$staged/blaze-launcher" ]; then set -- "$@" --launcher "$staged/blaze-launcher"; fi
+    if [ -f "$staged/blaze-fact-shim" ]; then set -- "$@" --fact-shim "$staged/blaze-fact-shim"; fi
+    BLAZE_HOME="$blaze_home" "$staged/blaze" "$@" >"$tmp/promote" 2>"$tmp/error" ||
         fail "blaze's binary generation could not be installed." "$(cat "$tmp/error")"
     promoted=1
 else
-    # Archived binaries without `self` retain the atomic versioned install path.
     case "$blaze_ver" in
         [0-9]*)
             step "installing blaze-$blaze_ver (linked from blaze)"
-            put "$unpacked/blaze" "blaze-$blaze_ver"
+            put "$staged/blaze" "blaze-$blaze_ver"
             rm -f "$bin/.blaze.blaze-new"
             ln -s "blaze-$blaze_ver" "$bin/.blaze.blaze-new"
             mv -f "$bin/.blaze.blaze-new" "$bin/blaze"
@@ -306,56 +328,17 @@ else
             ;;
         *)
             step "installing blaze"
-            put "$unpacked/blaze" "blaze"
+            put "$staged/blaze" "blaze"
             ;;
     esac
 fi
-for program in "$unpacked"/*; do
-    base=$(basename "$program")
-    case "$base" in
-        blaze | blaze-[0-9]*) continue ;;
-        blaze-launcher | blaze-fact-shim)
-            if [ "$promoted" -eq 1 ]; then continue; fi
-            ;;
-    esac
-    if [ -f "$program" ] && [ -x "$program" ]; then
-        step "installing $base"
-        put "$program" "$base"
-    fi
-done
-# The explorer core the daemon serves the page, read from beside its binary (a release before
-# 2026-11 has none, and its daemon reads none).
-if [ -f "$unpacked/explore-core.wasm" ]; then
-    step "installing explore-core.wasm"
-    cp "$unpacked/explore-core.wasm" "$bin/.explore-core.wasm.blaze-new"
-    chmod 644 "$bin/.explore-core.wasm.blaze-new"
-    mv -f "$bin/.explore-core.wasm.blaze-new" "$bin/explore-core.wasm"
-fi
-
-# blaze's updates (docs/install.md, "Updates"): the blaze installed last runs, so a default an
-# earlier `blaze update` installed goes; and a canary install has `blaze update` follow canary,
-# unless its settings name a channel already.
-
-# The pinned toolchain shelf (content-addressed BLAKE3 manifest + std/bstd source packs),
-# bundled in release archives so `blaze warm-toolchain` and builds work on a bare HOME.
-if [ -d "$unpacked/toolchain" ]; then
-    shelf="$blaze_home/toolchain"
-    mkdir -p "$shelf" 2>"$tmp/error" || fail "blaze's toolchain shelf could not be made." "$(cat "$tmp/error")"
-    shelf_new=0
-    shelf_kept=0
-    for entry in "$unpacked/toolchain"/*; do
-        [ -f "$entry" ] || continue
-        name=$(basename "$entry")
-        if [ -f "$shelf/$name" ]; then
-            shelf_kept=$((shelf_kept + 1))
-            continue
+if [ "$promoted" -eq 0 ]; then
+    for comp in blaze-launcher blaze-fact-shim; do
+        if [ -f "$staged/$comp" ] && [ -x "$staged/$comp" ]; then
+            step "installing $comp"
+            put "$staged/$comp" "$comp"
         fi
-        cp "$entry" "$shelf/.$name.blaze-new"
-        chmod 644 "$shelf/.$name.blaze-new"
-        mv -f "$shelf/.$name.blaze-new" "$shelf/$name"
-        shelf_new=$((shelf_new + 1))
     done
-    step "installed toolchain shelf in $shelf ($shelf_new new, $shelf_kept already there)"
 fi
 
 rm -f "$blaze_home/default"
@@ -383,15 +366,26 @@ if [ "$CHANNEL" = canary ] && [ -z "$VERSION" ] && ! { [ -f "$blaze_home/config.
 fi
 
 # ---------------------------------------------------------------------------------------------
-# The Rust blaze builds with
+# Streaming BZSB01 std/bstd sysroot into ~/.blaze/store (zero tar, zero xz, zero loose .rs files)
 
-# blaze downloads its own copy, once, unless rustup has the one it builds with.
 if [ -n "$NO_TOOLCHAIN" ]; then
-    step "Rust (the nightly blaze pins) is downloaded at the first build"
-elif "$bin/blaze" toolchain >"$tmp/toolchain"; then
-    step "$(cat "$tmp/toolchain")"
+    step "BZSB01 sysroot stream skipped (--no-toolchain); run \`blaze sysroot fetch\` anytime"
 else
-    fail "blaze is installed, but the Rust it builds with could not be downloaded; the first build tries again."
+    say "Streaming pre-indexed std/bstd sysroot into $blaze_home/store..."
+    if [ -n "${tag:-}" ] && [ -n "${want_sysroot_sha:-}" ]; then
+        is_sha256_hex "$want_sysroot_sha" ||
+            fail "invalid SHA-256 entry in SHA256SUMS for $sysroot_asset." "$want_sysroot_sha"
+        if BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch \
+            --url "$releases/$tag/$sysroot_asset" --sha256 "$want_sysroot_sha" >"$tmp/sysroot"; then
+            step "$(cat "$tmp/sysroot")"
+        else
+            fail "blaze is installed, but streaming the verified BZSB01 sysroot bundle failed; run \`blaze sysroot fetch\` to retry."
+        fi
+    elif BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch >"$tmp/sysroot"; then
+        step "$(cat "$tmp/sysroot")"
+    else
+        fail "blaze is installed, but streaming the BZSB01 sysroot bundle failed; run \`blaze sysroot fetch\` to retry."
+    fi
 fi
 
 if [ -z "$NO_MAN" ]; then

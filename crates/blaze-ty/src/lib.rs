@@ -52,6 +52,8 @@ mod relate;
 pub mod context_ty;
 pub mod effect_ty;
 pub mod inline_closure;
+pub mod intern_pool;
+pub mod lit_union;
 pub mod mode_ty;
 pub mod numeric_contract;
 pub mod out_ref_ty;
@@ -77,6 +79,15 @@ pub use cx::{Outlives, Snapshot, TyCx};
 pub use error::{FoldError, TypeError};
 pub use flags::{Flags, markers};
 pub use infer::{VarId, VarSnapshot, Vars};
+pub use lit_union::{
+    LiteralAtom, LiteralAtomKind, LiteralUnionError, LiteralUnionLayout, LiteralUnionSet,
+    LiteralUnionTagWidth, LiteralWidenPlan, MAX_LITERAL_UNION_ATOMS, MAX_U8_LITERAL_UNION_ATOMS,
+};
+pub use intern_pool::{
+    InferUnifyTable, InferVar, InternIdx, InternPool, InternPoolError, InternPoolSnapshot,
+    InternPoolStats, InternPoolView, PoolContentHash, PoolKey, PoolMemoryBytes, TyClass, TyTag,
+    UnifyError, UnifySnapshot,
+};
 pub use fold::{AllInvariant, BoundTo, VarianceOf};
 pub use ids::{
     Arg, ArgKind, Const, Def, FloatTy, InferTy, IntTy, List, Mutability, Node, Pred, Region, Ty, UintTy, Universe,

@@ -324,7 +324,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         let mut own_passes = Vec::with_capacity_in(sig.inputs.len() + 1, self.alloc);
         let mut callee_passes =
             Vec::with_capacity_in(sig.inputs.len() + 1 + tables.len(), self.alloc);
-        for &ty in sig.inputs {
+        for ty in sig.call_inputs() {
             let concrete = self.ground_sig(sig.types, ty)?;
             let layout = self.layout(concrete)?;
             let pass = self.pass_of(concrete)?;
@@ -342,8 +342,8 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
             .ground
             .intern_list(self.subst.args)
             .map_err(|_| self.malformed("the ground table is full"))?;
-        let tracked = self.adts.track_caller(Instance { item: owner, args }, self.subst.ground)?
-            == Some(true);
+        let tracked = sig.tracks_caller()
+            || self.adts.using_caps(Instance { item: owner, args }, self.subst.ground)?.tracks_caller();
         if tracked {
             own_passes.push(POINTER);
             callee_passes.push(POINTER);

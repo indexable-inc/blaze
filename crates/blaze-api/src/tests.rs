@@ -7,11 +7,16 @@ use blaze_data::{Kind, Shape};
 use blaze_own::{Alloc, String, Vec, format_in};
 
 use crate::{
-    ApiDecodeError, CommandStats, CompileMode, DEFAULT_WHY_LIMIT, DebugOpts, Diagnostic,
-    DiagnosticSeverity, Request, Response, ResponseError, SafetyPolicy, Target, WhyQuery,
-    decode_compile_mode_json, decode_request_json, decode_request_tab, decode_response_json,
-    encode_compile_mode_json, encode_request_json, encode_request_tab, encode_response_json,
-    encode_response_tab,
+    ApiDecodeError, BuildSpec, CfgMatrixMode, CheckSpec, CommandStats, CompileMode,
+    DEFAULT_WHY_LIMIT, DebugOpts, Diagnostic, DiagnosticSeverity, EmitMode, LinkMode, LtoMode,
+    Profile, Request, Response, ResponseError, RunSpec, SafetyPolicy, Target, TestSpec, WhyQuery,
+    decode_build_spec_json, decode_build_spec_tab, decode_check_spec_json, decode_check_spec_tab,
+    decode_compile_mode_json, decode_emit_mode_json, decode_request_json, decode_request_tab,
+    decode_response_json, decode_run_spec_json, decode_test_spec_json, decode_test_spec_tab,
+    encode_build_spec_json, encode_build_spec_tab, encode_check_spec_json, encode_check_spec_tab,
+    encode_compile_mode_json, encode_emit_mode_json, encode_request_json, encode_request_tab,
+    encode_response_json, encode_response_tab, encode_run_spec_json, encode_test_spec_json,
+    encode_test_spec_tab,
 };
 
 fn heap() -> Alloc<'static> {
@@ -410,4 +415,362 @@ fn response_json_and_tab_round_trip() {
     let err_json = encode_response_json(&err_resp, a);
     let err_back = decode_response_json(err_json.as_str(), a).expect("decode err response");
     assert_eq!(err_back, err_resp);
+}
+
+#[test]
+fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
+    let a = heap();
+
+    // 1. Default empty BuildSpec -> Dev + Jit.
+    let minimal: BuildSpec<_> = decode_build_spec_json("{}", a).expect("minimal BuildSpec");
+    assert_eq!(minimal.profile, Profile::Dev);
+    assert_eq!(minimal.emit, EmitMode::Jit);
+    assert!(minimal.packages.is_empty());
+
+    // 2. All EmitMode variants: jit, precompiled, bundle, standalone (default link by profile).
+    let jit = decode_build_spec_json(r#"{"emit":"jit"}"#, a).expect("jit");
+    assert_eq!(jit.emit, EmitMode::Jit);
+
+    let pre = decode_build_spec_json(
+        r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release","workers":8}"#,
+        a,
+    )
+    .expect("precompiled release");
+    assert_eq!(pre.emit, EmitMode::Precompiled);
+    assert_eq!(pre.profile, Profile::Release);
+    assert_eq!(pre.workers, Some(8));
+    assert_eq!(pre.packages.len(), 2);
+    assert_eq!(pre.packages[0].as_str(), "blaze-api");
+    assert_eq!(pre.packages[1].as_str(), "blaze-repl");
+
+    // Round-trip JSON + TAB.
+    let pre_json = encode_build_spec_json(&pre, a);
+    assert_eq!(decode_build_spec_json(pre_json.as_str(), a).expect("rt json"), pre);
+    let pre_tab = encode_build_spec_tab(&pre, a);
+    assert_eq!(decode_build_spec_tab(pre_tab.as_str(), a).expect("rt tab"), pre);
+
+    // 3. Bundle mode.
+    let bundle = decode_build_spec_json(r#"{"emit":"bundle","pgo_profile":"ci.blzpgo"}"#, a)
+        .expect("bundle");
+    assert_eq!(bundle.emit, EmitMode::Bundle);
+    assert_eq!(bundle.pgo_profile.as_ref().map(|s| s.as_str()), Some("ci.blzpgo"));
+
+    // 4. Standalone defaults link=Incremental on Dev, link=Full on Release, and lto=Thin on both!
+    let sa_dev = decode_build_spec_json(r#"{"emit":"standalone"}"#, a).expect("standalone dev");
+    assert_eq!(sa_dev.emit, EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin });
+
+    let sa_rel = decode_build_spec_json(
+        r#"{"emit":"standalone","profile":"release"}"#,
+        a,
+    )
+    .expect("standalone release");
+    assert_eq!(sa_rel.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin });
+
+    // 5. Explicit standalone link/lto object forms override defaults cleanly.
+    let sa_explicit = decode_build_spec_json(
+        r#"{"emit":{"kind":"standalone","link":"incremental"},"profile":"release","opt_all":true}"#,
+        a,
+    )
+    .expect("standalone explicit incremental");
+    assert_eq!(
+        sa_explicit.emit,
+        EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
+    );
+    assert!(sa_explicit.opt_all);
+
+    let sa_full_lto = decode_build_spec_json(
+        r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
+        a,
+    )
+    .expect("standalone explicit full lto");
+    assert_eq!(sa_full_lto.emit, EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full });
+    let sa_full_json = encode_build_spec_json(&sa_full_lto, a);
+    assert_eq!(
+        decode_build_spec_json(sa_full_json.as_str(), a).expect("rt standalone full json"),
+        sa_full_lto
+    );
+    let sa_full_tab = encode_build_spec_tab(&sa_full_lto, a);
+    assert_eq!(
+        decode_build_spec_tab(sa_full_tab.as_str(), a).expect("rt standalone full tab"),
+        sa_full_lto
+    );
+
+    let sa_nested_default = decode_build_spec_json(
+        r#"{"emit":{"standalone":{}},"profile":"release"}"#,
+        a,
+    )
+    .expect("standalone nested default");
+    assert_eq!(
+        sa_nested_default.emit,
+        EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
+    );
+
+    // 6. Standalone EmitMode JSON codec and CLI shorthand parser.
+    assert_eq!(decode_emit_mode_json(r#""precompiled""#, a).expect("emit pre"), EmitMode::Precompiled);
+    assert_eq!(
+        encode_emit_mode_json(
+            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin },
+            a,
+        )
+        .as_str(),
+        r#"{"kind":"standalone","link":"full","lto":"thin"}"#
+    );
+    assert_eq!(
+        encode_emit_mode_json(
+            EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Full },
+            a,
+        )
+        .as_str(),
+        r#"{"kind":"standalone","link":"full","lto":"full"}"#
+    );
+    assert_eq!(
+        EmitMode::parse_cli_shorthand("standalone", Profile::Release).expect("cli rel"),
+        EmitMode::Standalone { link: LinkMode::Full, lto: LtoMode::Thin }
+    );
+    assert_eq!(
+        EmitMode::parse_cli_shorthand("standalone", Profile::Dev).expect("cli dev"),
+        EmitMode::Standalone { link: LinkMode::Incremental, lto: LtoMode::Thin }
+    );
+    assert_eq!(
+        EmitMode::parse_cli_shorthand("precompiled", Profile::Dev).expect("cli pre"),
+        EmitMode::Precompiled
+    );
+    assert!(EmitMode::parse_cli_shorthand("lazy", Profile::Dev).is_err());
+
+    // Standalone CLI argv carries canonical `--emit` + `--lto`.
+    let sa_argv = sa_full_lto.to_cli_argv_in(a);
+    let sa_slices: Vec<&str, _> = {
+        let mut v = Vec::with_capacity_in(sa_argv.len(), a);
+        for s in sa_argv.iter() {
+            v.push(s.as_str());
+        }
+        v
+    };
+    assert_eq!(
+        sa_slices.as_slice(),
+        &["blaze", "build", "--emit", "standalone:full", "--lto", "full", "--release"]
+    );
+
+    // 7. Single-invocation batched CLI argv conversion.
+    let argv = pre.to_cli_argv_in(a);
+    let slices: Vec<&str, _> = {
+        let mut v = Vec::with_capacity_in(argv.len(), a);
+        for s in argv.iter() {
+            v.push(s.as_str());
+        }
+        v
+    };
+    assert_eq!(
+        slices.as_slice(),
+        &[
+            "blaze",
+            "build",
+            "-p",
+            "blaze-api",
+            "-p",
+            "blaze-repl",
+            "--emit",
+            "precompiled",
+            "--release",
+            "--workers",
+            "8",
+        ]
+    );
+
+    // 8. BuildSpec -> Request uses Target::Packages for multi-crate batches.
+    let req = pre.to_request_in(a);
+    match &req {
+        Request::Build { target, mode, .. } => {
+            assert_eq!(target, &Target::packages(&["blaze-api", "blaze-repl"], a));
+            assert_eq!(*mode, CompileMode::Jit { eager: true });
+        }
+        other => panic!("expected Request::Build, got {other:?}"),
+    }
+    round_trip_request(&req);
+}
+
+#[test]
+fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
+    let a = heap();
+
+    // Unknown top-level field.
+    let err = decode_build_spec_json(r#"{"emit":"jit","bogus":true}"#, a)
+        .expect_err("unknown key must be refused");
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+    let msg = format_in!(a, "{err}");
+    assert!(msg.as_str().contains(r#"unknown field "bogus""#), "{msg}");
+
+    // Invalid emit variant string (e.g. "lazy").
+    let err = decode_build_spec_json(r#"{"emit":"lazy"}"#, a)
+        .expect_err("invalid emit string must be refused");
+    assert_eq!(err.path(), Some("emit"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+    let msg = format_in!(a, "{err}");
+    assert!(msg.as_str().contains(r#""jit""#), "{msg}");
+    assert!(msg.as_str().contains(r#""precompiled""#), "{msg}");
+    assert!(msg.as_str().contains(r#""bundle""#), "{msg}");
+    assert!(msg.as_str().contains(r#""standalone""#), "{msg}");
+
+    // Bogus link mode on standalone.
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"standalone","link":"turbo"}}"#, a)
+        .expect_err("invalid link mode must be refused");
+    assert_eq!(err.path(), Some("emit.link"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+    let msg = format_in!(a, "{err}");
+    assert!(msg.as_str().contains(r#""full""#), "{msg}");
+    assert!(msg.as_str().contains(r#""incremental""#), "{msg}");
+
+    // Bogus lto mode on standalone (both internally and externally tagged forms) refused strictly.
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"standalone","lto":"ultra"}}"#, a)
+        .expect_err("invalid lto mode must be refused");
+    assert_eq!(err.path(), Some("emit.lto"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+    let msg = format_in!(a, "{err}");
+    assert!(msg.as_str().contains(r#""thin""#), "{msg}");
+    assert!(msg.as_str().contains(r#""full""#), "{msg}");
+
+    let err = decode_build_spec_json(
+        r#"{"emit":{"standalone":{"link":"full","lto":"fat"}}}"#,
+        a,
+    )
+    .expect_err("invalid nested lto mode must be refused");
+    assert_eq!(err.path(), Some("emit.standalone.lto"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+
+    // `link` or `lto` on non-standalone emit mode is refused as unknown field.
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","link":"full"}}"#, a)
+        .expect_err("link on jit must be refused");
+    assert_eq!(err.path(), Some("emit"));
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+
+    let err = decode_build_spec_json(r#"{"emit":{"kind":"jit","lto":"full"}}"#, a)
+        .expect_err("lto on jit must be refused");
+    assert_eq!(err.path(), Some("emit"));
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+
+    // `opt_all: true` on non-standalone emit mode is refused.
+    let err = decode_build_spec_json(r#"{"emit":"precompiled","opt_all":true}"#, a)
+        .expect_err("opt_all on precompiled must be refused");
+    assert_eq!(err.path(), Some("opt_all"));
+    assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+
+    // Both `out` and `out_dir` refused.
+    let err = decode_build_spec_json(r#"{"out":"./a","out_dir":"./dist"}"#, a)
+        .expect_err("both out and out_dir must be refused");
+    assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+
+    // `workers: 0` refused.
+    let err = decode_build_spec_json(r#"{"workers":0}"#, a)
+        .expect_err("workers=0 must be refused");
+    assert_eq!(err.path(), Some("workers"));
+    assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+
+    // Invalid profile value refused.
+    let err = decode_build_spec_json(r#"{"profile":"fast"}"#, a)
+        .expect_err("invalid profile must be refused");
+    assert_eq!(err.path(), Some("profile"));
+    assert_eq!(err.shape(), Some(Shape::UnknownVariant));
+}
+
+#[test]
+fn test_check_and_run_specs_round_trip_and_validate() {
+    let a = heap();
+
+    let test_spec: TestSpec<_> = decode_test_spec_json(
+        r#"{"packages":["blaze-api","blaze-repl"],"filter":"dst","workers":4,"fail_fast":true}"#,
+        a,
+    )
+    .expect("test spec");
+    assert_eq!(test_spec.filter.as_ref().map(|s| s.as_str()), Some("dst"));
+    assert_eq!(test_spec.workers, Some(4));
+    assert_eq!(test_spec.fail_fast, Some(true));
+    let json = encode_test_spec_json(&test_spec, a);
+    assert_eq!(decode_test_spec_json(json.as_str(), a).expect("rt test json"), test_spec);
+    let tab = encode_test_spec_tab(&test_spec, a);
+    assert_eq!(decode_test_spec_tab(tab.as_str(), a).expect("rt test tab"), test_spec);
+
+    let check_spec: CheckSpec<_> = decode_check_spec_json(
+        r#"{"packages":["blaze-api"],"verify":true,"allow_unsafe":false}"#,
+        a,
+    )
+    .expect("check spec");
+    let check_json = encode_check_spec_json(&check_spec, a);
+    assert_eq!(decode_check_spec_json(check_json.as_str(), a).expect("rt check"), check_spec);
+
+    let run_spec: RunSpec<_> = decode_run_spec_json(
+        r#"{"packages":["demo"],"bin":"app","args":["--port","8080"]}"#,
+        a,
+    )
+    .expect("run spec");
+    let run_json = encode_run_spec_json(&run_spec, a);
+    assert_eq!(decode_run_spec_json(run_json.as_str(), a).expect("rt run"), run_spec);
+
+    // Unknown field on TestSpec refused.
+    let err = decode_test_spec_json(r#"{"filter":"dst","emit":"jit"}"#, a)
+        .expect_err("emit on TestSpec must be refused");
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
+
+    // Invalid Target::Packages lists refused (empty, empty element, duplicate).
+    assert!(
+        decode_request_json(r#"{"cmd":"check","target":{"kind":"packages","names":[]}}"#, a)
+            .is_err()
+    );
+    assert!(
+        decode_request_json(r#"{"cmd":"check","target":{"kind":"packages","names":[""]}}"#, a)
+            .is_err()
+    );
+    assert!(
+        decode_request_json(
+            r#"{"cmd":"check","target":{"kind":"packages","names":["a","a"]}}"#,
+            a
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn check_spec_certify_and_cfg_matrix_defaults_codecs_and_argv() {
+    let a = heap();
+
+    // Default CheckSpec has certify == false and matrix == CfgMatrixMode::Default (0 ms overhead).
+    let def = CheckSpec::default_in(a);
+    assert!(!def.certify);
+    assert_eq!(def.matrix, CfgMatrixMode::Default);
+    let def_argv = def.to_cli_argv_in(a);
+    assert!(!def_argv.iter().any(|s| s.as_str() == "--certify"));
+    assert!(!def_argv.iter().any(|s| s.as_str() == "--all-cfgs"));
+
+    // Empty JSON decodes to the same zero-overhead defaults.
+    let from_empty = decode_check_spec_json("{}", a).expect("empty check spec");
+    assert!(!from_empty.certify);
+    assert_eq!(from_empty.matrix, CfgMatrixMode::Default);
+    assert_eq!(from_empty, def);
+
+    // Explicit opt-in: certify + all_cfgs round-trips via strict JSON & TAB and emits CLI flags.
+    let opt_in = decode_check_spec_json(
+        r#"{"packages":["blaze-cert"],"certify":true,"matrix":"all_cfgs"}"#,
+        a,
+    )
+    .expect("opt-in check spec");
+    assert!(opt_in.certify);
+    assert_eq!(opt_in.matrix, CfgMatrixMode::AllCfgs);
+
+    let json = encode_check_spec_json(&opt_in, a);
+    assert!(json.as_str().contains(r#""certify":true"#));
+    assert!(json.as_str().contains(r#""matrix":"all_cfgs""#));
+    assert_eq!(decode_check_spec_json(json.as_str(), a).expect("rt json"), opt_in);
+
+    let tab = encode_check_spec_tab(&opt_in, a);
+    assert_eq!(decode_check_spec_tab(tab.as_str(), a).expect("rt tab"), opt_in);
+
+    let argv = opt_in.to_cli_argv_in(a);
+    assert!(argv.iter().any(|s| s.as_str() == "--certify"));
+    assert!(argv.iter().any(|s| s.as_str() == "--all-cfgs"));
+
+    // Invalid matrix variant is strictly refused.
+    assert!(decode_check_spec_json(r#"{"matrix":"everything"}"#, a).is_err());
+    // Unknown field on CheckSpec is strictly refused.
+    let err = decode_check_spec_json(r#"{"certify":true,"unknown_flag":1}"#, a)
+        .expect_err("unknown field must be refused");
+    assert_eq!(err.shape(), Some(Shape::UnknownFields { count: 1 }));
 }

@@ -71,7 +71,9 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// 12: `Question::ConstCall` (tag 26) for const-check `E0015` and `#[rustc_const_unstable]` gating.
 /// 13: 8-byte-aligned header & column offsets (`COL_ALIGN = 8`, zero-verified padding) for direct
 /// zero-copy `mmap` slices via [`CheckedRecord::open`].
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd13";
+/// 14: `UsingPassMode::CanonicalDefault { witness_adt, by_ref }` (tags 7..=8) and
+/// `UsingPassMode::Unsize { reborrow }` (tags 9..=10) in `Col::CallUsingArgs` (same 33B width).
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd14";
 
 /// Alignment of the header end and every column start in `bzchkd13` (zero-padded).
 pub const COL_ALIGN: usize = 8;
@@ -425,46 +427,16 @@ fn mutbl_of(g: &Get<'_>, t: u8) -> Result<Mutbl, E> {
     }
 }
 fn int_tag(i: IntTy) -> u8 {
-    match i {
-        IntTy::Isize => 0,
-        IntTy::I8 => 1,
-        IntTy::I16 => 2,
-        IntTy::I32 => 3,
-        IntTy::I64 => 4,
-        IntTy::I128 => 5,
-    }
+    i.code_u8()
 }
 fn int_of(g: &Get<'_>, t: u8) -> Result<IntTy, E> {
-    Ok(match t {
-        0 => IntTy::Isize,
-        1 => IntTy::I8,
-        2 => IntTy::I16,
-        3 => IntTy::I32,
-        4 => IntTy::I64,
-        5 => IntTy::I128,
-        _ => return Err(g.bad(t)),
-    })
+    IntTy::of_code(u32::from(t)).ok_or_else(|| g.bad(t))
 }
 fn uint_tag(u: UintTy) -> u8 {
-    match u {
-        UintTy::Usize => 0,
-        UintTy::U8 => 1,
-        UintTy::U16 => 2,
-        UintTy::U32 => 3,
-        UintTy::U64 => 4,
-        UintTy::U128 => 5,
-    }
+    u.code_u8()
 }
 fn uint_of(g: &Get<'_>, t: u8) -> Result<UintTy, E> {
-    Ok(match t {
-        0 => UintTy::Usize,
-        1 => UintTy::U8,
-        2 => UintTy::U16,
-        3 => UintTy::U32,
-        4 => UintTy::U64,
-        5 => UintTy::U128,
-        _ => return Err(g.bad(t)),
-    })
+    UintTy::of_code(u32::from(t)).ok_or_else(|| g.bad(t))
 }
 fn float_tag(f: FloatTy) -> u8 {
     match f {
@@ -1456,6 +1428,10 @@ fn encode_rows<'b>(c: &Checked<'_>, stalled_proved: bool, alloc: Alloc<'b>) -> R
             UsingPassMode::Reborrow { mutbl: Mutbl::Mut } => (4, ItemKey(0)),
             UsingPassMode::Convert { fn_key, reborrow: false } => (5, fn_key),
             UsingPassMode::Convert { fn_key, reborrow: true } => (6, fn_key),
+            UsingPassMode::CanonicalDefault { witness_adt, by_ref: false } => (7, witness_adt),
+            UsingPassMode::CanonicalDefault { witness_adt, by_ref: true } => (8, witness_adt),
+            UsingPassMode::Unsize { reborrow: false } => (9, ItemKey(0)),
+            UsingPassMode::Unsize { reborrow: true } => (10, ItemKey(0)),
         };
         p.u8(tag);
         p.ty(a.target_ty);
@@ -2140,6 +2116,10 @@ impl<'r> CheckedRecord<'r> {
                 4 => UsingPassMode::Reborrow { mutbl: Mutbl::Mut },
                 5 => UsingPassMode::Convert { fn_key, reborrow: false },
                 6 => UsingPassMode::Convert { fn_key, reborrow: true },
+                7 => UsingPassMode::CanonicalDefault { witness_adt: fn_key, by_ref: false },
+                8 => UsingPassMode::CanonicalDefault { witness_adt: fn_key, by_ref: true },
+                9 => UsingPassMode::Unsize { reborrow: false },
+                10 => UsingPassMode::Unsize { reborrow: true },
                 t => return Err(E::Tag { column: Col::CallUsingArgs.name(), row: cu_row, tag: t }),
             };
             call_using_args.push(ResolvedUsingArg { call, ordinal, binding, pass, target_ty });

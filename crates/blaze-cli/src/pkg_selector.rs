@@ -1,29 +1,24 @@
-//! Shared workspace package-graph discovery, sans-IO git `changed()` detection, and composable
-//! `-p <SPEC>` query expansion (Rule 30: one home shared by `blaze query`, `check`, `build`,
-//! `run`, and `test`).
+//! Offline workspace package selectors and git `changed()` detection.
 //!
 //! Zero-IO fast path: when every `-p` argument satisfies [`is_plain_package_name`] (e.g.
 //! `-p blaze-cli`), [`expand_package_specs`] returns [`ExpandedPackages::Plain`] without reading
 //! `Cargo.toml` or `.git`. When any `-p` argument uses glob or query syntax (`blaze-*`,
 //! `deps(blaze-cli)`, `rdeps(changed()) - blaze-gui`), the workspace graph is loaded once via
-//! `bstd::fs::Dir` and git status is inspected via `blaze_build_script::git::answer` ONLY when
-//! [`QueryExpr::uses_changed`] is `true`.
+//! `bstd::fs::Dir` and git status is inspected via `blaze_build_script::git::answer` only when
+//! the selector includes `changed()`.
 
-use blaze_build_script::git::{self, FileKind, FileStat, GitFiles, Question, Vcs};
+use blaze_build_script::git::{self, FileKind, FileStat, GitFiles, LinkUnread, Question, Vcs};
 use blaze_own::{AString, AVec, Alloc, Box as OwnBox, String as OwnString, Vec as OwnVec};
-use blaze_ws_query::parser::is_plain_package_name;
-use blaze_ws_query::{
-    EvalContext, QueryExpr, QueryResult, WorkspaceGraph, evaluate, glob_match, parse_query,
-    parse_workspace_excludes, parse_workspace_members,
-};
+use blaze_toml::{Document, Item, Limits};
 use bstd::Cx;
 use bstd::fs::{Dir, EntryKind, FsError, FsKind, ReadWrite};
+use bstd::glob::Pattern;
 use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::CliError;
 
-/// Maximum workspace member manifests scanned when building the package graph (Rule 18).
+/// Maximum workspace member manifests scanned when building the package graph.
 pub(crate) const MAX_WORKSPACE_MEMBERS: usize = 512;
 
 /// Maximum bytes read from any single `Cargo.toml` manifest.
@@ -58,6 +53,453 @@ pub(crate) enum ExpandedPackages<'f> {
     },
 }
 
+fn invalid_manifest(path: &str, text: &str, error: &blaze_toml::Error) -> CliError {
+    CliError::UsageText(crate::format_usage_text(&format_args!(
+        "could not read package selectors from {path}: {}",
+        error.display(text)
+    )))
+}
+
+fn workspace_patterns(
+    workspace: Option<Item<'_, '_, '_>>,
+    key: &str,
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, AString<'static>>, CliError> {
+    let mut patterns = OwnVec::new_in(alloc);
+    if let Some(list) = workspace.and_then(|table| table.get(key)) {
+        let invalid = || CliError::UsageText(crate::format_usage_text(&format_args!(
+            "package selector: workspace.{key} must be an array of strings"
+        )));
+        if list.kind() != blaze_toml::Kind::Array {
+            return Err(invalid());
+        }
+        for entry in list.children() {
+            let value = entry.as_str().ok_or_else(invalid)?;
+            patterns.push(OwnString::from_str_in(value, alloc));
+        }
+    }
+    Ok(patterns)
+}
+
+type WorkspacePaths = AVec<'static, (AString<'static>, AString<'static>)>;
+
+fn workspace_paths(
+    workspace: Option<Item<'_, '_, '_>>,
+    alloc: Alloc<'static>,
+) -> WorkspacePaths {
+    let mut paths = OwnVec::new_in(alloc);
+    if let Some(deps) = workspace.and_then(|table| table.get("dependencies")) {
+        for dep in deps.children() {
+            if let Some(path) = dep.get("path").and_then(|item| item.as_str()) {
+                paths.push((
+                    OwnString::from_str_in(dep.key(), alloc),
+                    OwnString::from_str_in(path, alloc),
+                ));
+            }
+        }
+    }
+    paths
+}
+
+/// Resolves a manifest path relative to its directory and refuses paths outside the checkout.
+fn resolve_dir(base: &str, path: &str, alloc: Alloc<'static>) -> Option<AString<'static>> {
+    if path.starts_with('/') || path.as_bytes().get(1) == Some(&b':') || path.contains(['\\', '\0']) {
+        return None;
+    }
+    let mut dir = OwnString::from_str_in(base, alloc);
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." if dir.is_empty() => return None,
+            ".." => dir.truncate(dir.rfind('/').unwrap_or(0)),
+            _ => {
+                if !dir.is_empty() {
+                    dir.push('/');
+                }
+                dir.push_str(part);
+            }
+        }
+    }
+    Some(dir)
+}
+
+struct WorkspacePackage {
+    name: AString<'static>,
+    dir: AString<'static>,
+    // The dependency directories are normalized relative to the workspace root.
+    deps: AVec<'static, AString<'static>>,
+}
+
+struct WorkspaceGraph {
+    // Sorted by name before selector evaluation.
+    packages: AVec<'static, WorkspacePackage>,
+}
+
+impl WorkspaceGraph {
+    fn add_package(
+        &mut self,
+        dir: &str,
+        root: Item<'_, '_, '_>,
+        inherited_paths: &WorkspacePaths,
+        alloc: Alloc<'static>,
+    ) -> Result<(), CliError> {
+        let Some(package) = root.get("package") else {
+            return Ok(());
+        };
+        let Some(name) = package
+            .get("name")
+            .and_then(|item| item.as_str())
+            .filter(|name| !name.is_empty())
+        else {
+            return Err(CliError::Usage("package selector: [package] requires a nonempty string name"));
+        };
+        if self.packages.iter().any(|pkg| pkg.name.as_str() == name) {
+            return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                "package selector: duplicate workspace package name {name}"
+            ))));
+        }
+        let mut deps = OwnVec::new_in(alloc);
+        let mut collect = |parent: Item<'_, '_, '_>| {
+            for section in ["dependencies", "dev-dependencies", "build-dependencies"] {
+                if let Some(table) = parent.get(section) {
+                    for dep in table.children() {
+                        let source = if dep.get("workspace").and_then(|item| item.as_bool()) == Some(true) {
+                            inherited_paths.iter()
+                                .find(|(alias, _)| alias.as_str() == dep.key())
+                                .map(|(_, path)| ("", path.as_str()))
+                        } else {
+                            dep.get("path").and_then(|item| item.as_str()).map(|path| (dir, path))
+                        };
+                        // A registry or git dependency with the same name as a workspace
+                        // member still belongs to a different source.
+                        if let Some((base, path)) = source
+                            && let Some(resolved) = resolve_dir(base, path, alloc)
+                        {
+                            deps.push(resolved);
+                        }
+                    }
+                }
+            }
+        };
+        collect(root);
+        if let Some(targets) = root.get("target") {
+            for target in targets.children() {
+                collect(target);
+            }
+        }
+        deps.sort_unstable_by(|a, b| a.as_str().cmp(b.as_str()));
+        deps.dedup_by(|a, b| a.as_str() == b.as_str());
+        self.packages.push(WorkspacePackage {
+            name: OwnString::from_str_in(name, alloc),
+            dir: OwnString::from_str_in(dir, alloc),
+            deps,
+        });
+        Ok(())
+    }
+
+    fn index_of_dir(&self, dir: &str) -> Option<usize> {
+        self.packages.iter().position(|pkg| pkg.dir.as_str() == dir)
+    }
+
+    fn changed_packages(&self, paths: &[AString<'_>], alloc: Alloc<'static>) -> PackageSet {
+        let mut changed = self.empty_set(alloc);
+        for path in paths {
+            let path = path.as_str().trim_start_matches("./");
+            let owner = self
+                .packages
+                .iter()
+                .enumerate()
+                .filter(|(_, pkg)| {
+                    let dir = pkg.dir.as_str();
+                    dir.is_empty()
+                        || path == dir
+                        || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))
+                })
+                .max_by_key(|(_, pkg)| pkg.dir.len());
+            if let Some((i, _)) = owner {
+                changed[i] = true;
+            }
+        }
+        changed
+    }
+
+    fn empty_set(&self, alloc: Alloc<'static>) -> PackageSet {
+        OwnVec::from_elem_in(false, self.packages.len(), alloc)
+    }
+
+    fn traverse(&self, seeds: &[bool], reverse: bool, alloc: Alloc<'static>) -> PackageSet {
+        let mut pending = OwnVec::new_in(alloc);
+        for (i, &selected) in seeds.iter().enumerate() {
+            if selected {
+                pending.push(i);
+            }
+        }
+        let mut reached = self.empty_set(alloc);
+        let mut cursor = 0;
+        while let Some(&next) = pending.get(cursor) {
+            cursor += 1;
+            let mut visit = |i: usize| {
+                if !core::mem::replace(&mut reached[i], true) && !seeds[i] {
+                    pending.push(i);
+                }
+            };
+            if reverse {
+                let dir = self.packages[next].dir.as_str();
+                for (i, pkg) in self.packages.iter().enumerate() {
+                    if pkg.deps.binary_search_by(|dep| dep.as_str().cmp(dir)).is_ok() {
+                        visit(i);
+                    }
+                }
+            } else {
+                for dep in self.packages[next].deps.iter() {
+                    if let Some(i) = self.index_of_dir(dep.as_str()) {
+                        visit(i);
+                    }
+                }
+            }
+        }
+        reached
+    }
+}
+
+fn is_plain_package_name(spec: &str) -> bool {
+    spec.as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && !spec.ends_with('-')
+        && spec.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Matches `*` (zero or more characters) and `?` (one character).
+fn glob_match(mut pattern: &str, mut text: &str) -> bool {
+    let mut star = None;
+    while let Some(ch) = text.chars().next() {
+        if let Some(after_star) = pattern.strip_prefix('*') {
+            star = Some((after_star, text));
+            pattern = after_star;
+        } else if pattern.starts_with('?') || pattern.starts_with(ch) {
+            let consumed = if pattern.starts_with('?') { 1 } else { ch.len_utf8() };
+            pattern = &pattern[consumed..];
+            text = &text[ch.len_utf8()..];
+        } else if let Some((after_star, last_text)) = star {
+            let Some(consumed) = last_text.chars().next() else {
+                return false;
+            };
+            text = &last_text[consumed.len_utf8()..];
+            star = Some((after_star, text));
+            pattern = after_star;
+        } else {
+            return false;
+        }
+    }
+    pattern.bytes().all(|b| b == b'*')
+}
+
+type PackageSet = AVec<'static, bool>;
+
+#[derive(Clone, Copy)]
+enum SetOp {
+    Union,
+    Intersection,
+    Difference,
+}
+
+enum Expr<'a> {
+    Pattern(&'a str),
+    Changed,
+    Dependencies {
+        reverse: bool,
+        input: OwnBox<Expr<'a>, Alloc<'static>>,
+    },
+    Set(SetOp, OwnBox<Expr<'a>, Alloc<'static>>, OwnBox<Expr<'a>, Alloc<'static>>),
+}
+
+impl Expr<'_> {
+    fn evaluate(
+        &self,
+        graph: &WorkspaceGraph,
+        changed: &[bool],
+        alloc: Alloc<'static>,
+    ) -> PackageSet {
+        match self {
+            Self::Pattern(pattern) => {
+                let mut selected = graph.empty_set(alloc);
+                for (i, pkg) in graph.packages.iter().enumerate() {
+                    selected[i] = glob_match(pattern, pkg.name.as_str());
+                }
+                selected
+            }
+            Self::Changed => {
+                let mut selected = OwnVec::new_in(alloc);
+                selected.extend_from_slice(changed);
+                selected
+            }
+            Self::Dependencies { reverse, input } => {
+                let seeds = input.evaluate(graph, changed, alloc);
+                graph.traverse(seeds.as_slice(), *reverse, alloc)
+            }
+            Self::Set(op, left, right) => {
+                let mut selected = left.evaluate(graph, changed, alloc);
+                let other = right.evaluate(graph, changed, alloc);
+                for (a, &b) in selected.iter_mut().zip(other.iter()) {
+                    *a = match op {
+                        SetOp::Union => *a || b,
+                        SetOp::Intersection => *a && b,
+                        SetOp::Difference => *a && !b,
+                    };
+                }
+                selected
+            }
+        }
+    }
+}
+
+struct SelectorParser<'a> {
+    rest: &'a str,
+    input_len: usize,
+    remaining_nodes: usize,
+    uses_changed: bool,
+    alloc: Alloc<'static>,
+}
+
+impl<'a> SelectorParser<'a> {
+    fn parse(spec: &'a str, alloc: Alloc<'static>) -> Result<(Expr<'a>, bool), CliError> {
+        let mut parser = Self {
+            rest: spec,
+            input_len: spec.len(),
+            remaining_nodes: 256,
+            uses_changed: false,
+            alloc,
+        };
+        let expr = parser.expression(0)?;
+        if !parser.rest.trim().is_empty() {
+            return Err(parser.error("unexpected trailing tokens"));
+        }
+        Ok((expr, parser.uses_changed))
+    }
+
+    fn error(&self, message: &str) -> CliError {
+        let offset = self.input_len - self.rest.len();
+        CliError::UsageText(crate::format_usage_text(&format_args!(
+            "package selector at byte {offset}: {message}"
+        )))
+    }
+
+    fn node(&mut self) -> Result<(), CliError> {
+        self.remaining_nodes = self
+            .remaining_nodes
+            .checked_sub(1)
+            .ok_or_else(|| self.error("expression is too complex"))?;
+        Ok(())
+    }
+
+    fn eat(&mut self, token: char) -> bool {
+        self.rest = self.rest.trim_start();
+        if let Some(rest) = self.rest.strip_prefix(token) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn close(&mut self) -> Result<(), CliError> {
+        if self.eat(')') {
+            Ok(())
+        } else {
+            Err(self.error("expected a closing parenthesis"))
+        }
+    }
+
+    /// Intersection binds more tightly than union and difference. Hyphens inside bare names
+    /// are literal, so use spaces or call boundaries to separate a difference.
+    fn expression(&mut self, min_precedence: u8) -> Result<Expr<'a>, CliError> {
+        let mut left = self.atom()?;
+        loop {
+            self.rest = self.rest.trim_start();
+            let (op, precedence) = match self.rest.as_bytes().first() {
+                Some(b'|') => (SetOp::Union, 1),
+                Some(b'-') => (SetOp::Difference, 1),
+                Some(b'&') => (SetOp::Intersection, 2),
+                _ => break,
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            self.node()?;
+            self.rest = &self.rest[1..];
+            let right = self.expression(precedence + 1)?;
+            left = Expr::Set(
+                op,
+                OwnBox::new_in(left, self.alloc),
+                OwnBox::new_in(right, self.alloc),
+            );
+        }
+        Ok(left)
+    }
+
+    fn atom(&mut self) -> Result<Expr<'a>, CliError> {
+        self.node()?;
+        if self.eat('(') {
+            let grouped = self.expression(0)?;
+            self.close()?;
+            return Ok(grouped);
+        }
+
+        let len = self
+            .rest
+            .bytes()
+            .take_while(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'*' | b'?'))
+            .count();
+        let bare = self.rest[..len].trim_end_matches('-');
+        if bare.is_empty() || bare.starts_with('-') {
+            return Err(self.error("expected a package name, glob, or package function"));
+        }
+        self.rest = &self.rest[bare.len()..];
+        if !self.eat('(') {
+            return Ok(Expr::Pattern(bare));
+        }
+        match bare {
+            "pkg" => {
+                let Some((pattern, rest)) = self.rest.split_once(')') else {
+                    return Err(self.error("expected a closing parenthesis after pkg"));
+                };
+                let pattern = pattern.trim();
+                let pattern = pattern
+                    .strip_prefix('"')
+                    .and_then(|p| p.strip_suffix('"'))
+                    .or_else(|| pattern.strip_prefix('\'').and_then(|p| p.strip_suffix('\'')))
+                    .unwrap_or(pattern);
+                if pattern.is_empty() || pattern.contains(['(', '"', '\'']) {
+                    return Err(self.error("pkg requires a package name or glob"));
+                }
+                self.rest = rest;
+                Ok(Expr::Pattern(pattern))
+            }
+            "deps" | "rdeps" => {
+                let input = self.expression(0)?;
+                self.close()?;
+                Ok(Expr::Dependencies {
+                    reverse: bare == "rdeps",
+                    input: OwnBox::new_in(input, self.alloc),
+                })
+            }
+            "changed" => {
+                if !self.eat(')') {
+                    return Err(self.error("changed() takes no arguments"));
+                }
+                self.uses_changed = true;
+                Ok(Expr::Changed)
+            }
+            "sigs" | "fields" | "item" | "callers" | "tests" | "search" | "context" | "entropy"
+            | "drift" => Err(self.error(
+                "source predicates are unavailable in -p; use blaze query for semantic queries",
+            )),
+            _ => Err(self.error("unknown package function; expected pkg, deps, rdeps, or changed")),
+        }
+    }
+}
+
 /// Reads a single UTF-8 file up to `max_bytes` from `root` into `alloc`, reusing `read_buf`.
 /// Returns `None` if the path is invalid, absent, a directory, larger than `max_bytes`,
 /// non-UTF-8, or fails with an ignored scan IO error.
@@ -71,19 +513,12 @@ pub(crate) fn read_utf8_bounded<'a, W: bstd::error::Why>(
     ignore: W,
 ) -> Option<OwnString<Alloc<'a>>> {
     let path = Path::new(rel_path).ok()?;
-    match root.stat(cx, &path) {
-        Ok(Some(meta)) if !meta.dir && usize::try_from(meta.len).is_ok_and(|n| n <= max_bytes) => {}
-        Ok(_) => return None,
-        Err(err) => {
-            bstd::error::ignored(err, ignore);
-            return None;
-        }
-    }
     read_buf.clear();
-    match root.read_all(cx, &path, read_buf) {
-        Ok(_) => core::str::from_utf8(read_buf.as_slice())
+    match root.read_range_confined(cx, &path, 0, max_bytes.saturating_add(1), read_buf) {
+        Ok(_) if read_buf.as_slice().len() <= max_bytes => core::str::from_utf8(read_buf.as_slice())
             .ok()
             .map(|text| OwnString::from_str_in(text, alloc)),
+        Ok(_) => None,
         Err(err) => {
             bstd::error::ignored(err, ignore);
             None
@@ -91,147 +526,288 @@ pub(crate) fn read_utf8_bounded<'a, W: bstd::error::Why>(
     }
 }
 
+/// Discovers workspace member directory paths from `root_toml` using the same `blaze_toml`
+/// manifest parser and glob expansion as `-p` package selectors.
+pub(crate) fn discover_workspace_member_dirs(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    root_toml: &str,
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, AString<'static>>, CliError> {
+    let (has_workspace, raw_members, raw_excludes) =
+        Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
+            let workspace = doc.root().get("workspace");
+            Ok::<_, CliError>((
+                workspace.is_some(),
+                workspace_patterns(workspace, "members", alloc)?,
+                workspace_patterns(workspace, "exclude", alloc)?,
+            ))
+        })
+        .map_err(|error| invalid_manifest("Cargo.toml", root_toml, &error))??;
+    if !has_workspace {
+        return Ok(OwnVec::new_in(alloc));
+    }
+    let mut excludes = OwnVec::with_capacity_in(raw_excludes.len(), alloc);
+    for raw in raw_excludes.iter() {
+        excludes.push(member_pattern(raw.as_str(), alloc)?);
+    }
+    let member_dirs = expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
+    let mut out = OwnVec::with_capacity_in(member_dirs.len(), alloc);
+    for member in member_dirs {
+        out.push(member.dir);
+    }
+    Ok(out)
+}
+
+fn expand_member_patterns(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    raw_members: &[AString<'static>],
+    excludes: &[MemberPattern<'_>],
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, MemberDir>, CliError> {
+    let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
+    let mut member_dirs = OwnVec::new_in(alloc);
+    for raw in raw_members.iter() {
+        let pattern = member_pattern(raw.as_str(), alloc)?;
+        let explicit = !pattern.parts.iter().any(Pattern::has_metachars);
+        for dir in pattern.expand(cx, root, alloc)? {
+            if explicit || !is_excluded(dir.as_str()) {
+                add_member_dir(&mut member_dirs, dir, explicit)?;
+            }
+        }
+    }
+    Ok(member_dirs)
+}
+
 /// Loads the workspace package graph from `Cargo.toml` and all member manifests under `root`.
-pub(crate) fn load_workspace_graph(
+fn load_workspace_graph(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     read_buf: &mut Bytes<'_>,
     alloc: Alloc<'static>,
-) -> Result<WorkspaceGraph<Alloc<'static>>, CliError> {
-    let Some(root_toml) = read_utf8_bounded(
-        cx,
-        root,
-        "Cargo.toml",
-        MAX_MANIFEST_BYTES,
-        read_buf,
-        alloc,
-        Ignore::ManifestScanIo,
-    ) else {
-        return Err(CliError::Text {
-            what: "workspace query: no readable Cargo.toml found in workspace root",
-        });
-    };
-
-    let mut graph = WorkspaceGraph::new_in(alloc);
-    let _ = graph.add_cargo_toml("", root_toml.as_str(), alloc);
-
-    let raw_members = parse_workspace_members(root_toml.as_str(), alloc);
-    let raw_excludes = parse_workspace_excludes(root_toml.as_str(), alloc);
-    let member_dirs = expand_member_dirs(
-        cx,
-        root,
-        raw_members.as_slice(),
-        raw_excludes.as_slice(),
-        alloc,
-    );
-
-    let mut manifest_paths: OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> =
-        OwnVec::with_capacity_in(member_dirs.len(), alloc);
-    for dir_name in member_dirs.as_slice() {
-        let mut manifest_path = OwnString::with_capacity_in(dir_name.len() + 11, alloc);
-        manifest_path.push_str(dir_name.as_str());
-        manifest_path.push_str("/Cargo.toml");
-        manifest_paths.push(manifest_path);
+) -> Result<WorkspaceGraph, CliError> {
+    let root_manifest = bstd::path!("Cargo.toml");
+    read_buf.clear();
+    root.read_range_confined(cx, &root_manifest, 0, MAX_MANIFEST_BYTES + 1, read_buf)?;
+    if read_buf.as_slice().len() > MAX_MANIFEST_BYTES {
+        return Err(CliError::Usage("package selector: root Cargo.toml exceeds the manifest size limit"));
     }
-    let mut path_refs: OwnVec<&str, Alloc<'static>> =
-        OwnVec::with_capacity_in(manifest_paths.len(), alloc);
-    for path in manifest_paths.as_slice() {
-        path_refs.push(path.as_str());
-    }
+    let root_toml = core::str::from_utf8(read_buf.as_slice())
+        .map_err(|_| CliError::Usage("package selector: root Cargo.toml must contain valid UTF-8"))?;
 
-    let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
-    let mut total_manifest_bytes = 0usize;
-    let max_total = MAX_MANIFEST_BYTES.saturating_mul(MAX_WORKSPACE_MEMBERS);
-    loader.read_batch_utf8_lenient(
-        cx,
-        path_refs.as_slice(),
-        MAX_MANIFEST_BYTES,
-        max_total,
-        &mut total_manifest_bytes,
-        read_buf,
-        Ignore::ManifestScanIo,
-        |idx, toml| {
-            if let Some(dir_name) = member_dirs.as_slice().get(idx) {
-                let _ = graph.add_cargo_toml(dir_name.as_str(), toml, alloc);
+    let mut graph = WorkspaceGraph { packages: OwnVec::new_in(alloc) };
+    let (has_workspace, raw_members, raw_excludes, inherited_paths) =
+        Document::with_parsed(root_toml, Limits::CARGO, alloc, |doc| {
+            let workspace = doc.root().get("workspace");
+            let inherited_paths = workspace_paths(workspace, alloc);
+            graph.add_package("", doc.root(), &inherited_paths, alloc)?;
+            Ok::<_, CliError>((
+                workspace.is_some(),
+                workspace_patterns(workspace, "members", alloc)?,
+                workspace_patterns(workspace, "exclude", alloc)?,
+                inherited_paths,
+            ))
+        })
+        .map_err(|error| invalid_manifest("Cargo.toml", root_toml, &error))??;
+    if has_workspace {
+        let mut excludes = OwnVec::with_capacity_in(raw_excludes.len(), alloc);
+        for raw in raw_excludes.iter() {
+            excludes.push(member_pattern(raw.as_str(), alloc)?);
+        }
+        let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
+        let mut member_dirs =
+            expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
+
+        let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
+        let mut total_manifest_bytes = 0usize;
+        let max_total = MAX_MANIFEST_BYTES * MAX_WORKSPACE_MEMBERS;
+        let mut scanned_dirs = 0;
+        let mut scanned_packages = 0;
+        loop {
+            for package in &graph.packages[scanned_packages..] {
+                for dir in package.deps.iter() {
+                    if !is_excluded(dir.as_str()) {
+                        add_member_dir(&mut member_dirs, dir.clone_in(alloc), true)?;
+                    }
+                }
             }
-        },
-    );
-
+            scanned_packages = graph.packages.len();
+            let pending = &mut member_dirs[scanned_dirs..];
+            if pending.is_empty() {
+                break;
+            }
+            let mut manifest_paths = OwnVec::with_capacity_in(pending.len(), alloc);
+            for member in pending.iter() {
+                let mut path = member.dir.clone_in(alloc);
+                path.push_str("/Cargo.toml");
+                manifest_paths.push(path);
+            }
+            let mut path_refs = OwnVec::with_capacity_in(pending.len(), alloc);
+            path_refs.extend(manifest_paths.iter().map(OwnString::as_str));
+            let mut read = OwnVec::from_elem_in(false, pending.len(), alloc);
+            let mut invalid = None;
+            loader.read_batch_utf8_lenient(
+                cx,
+                path_refs.as_slice(),
+                MAX_MANIFEST_BYTES,
+                max_total,
+                &mut total_manifest_bytes,
+                read_buf,
+                Ignore::ManifestScanIo,
+                |idx, toml| {
+                    read[idx] = true;
+                    if invalid.is_none() {
+                        let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
+                            graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths, alloc)
+                        });
+                        let new_err = match parsed {
+                            Ok(Ok(())) => None,
+                            Ok(Err(err)) => Some(err),
+                            Err(error) => Some(invalid_manifest(path_refs[idx], toml, &error)),
+                        };
+                        if let Some(err) = new_err
+                            && let Some(prev) = blaze_own::replace_linear(&mut invalid, Some(err))
+                        {
+                            bstd::error::ignored(prev, Ignore::ManifestScanIo);
+                        }
+                    }
+                },
+            );
+            if let Some(error) = invalid {
+                return Err(error);
+            }
+            // Only an absent manifest may be skipped for a broad glob. The lenient reader
+            // also skips unreadable, oversized, and non-UTF-8 files; those are errors even
+            // when the member directory was discovered through a glob.
+            for (idx, member) in pending.iter_mut().enumerate() {
+                if read[idx] {
+                    continue;
+                }
+                if !member.required
+                    && root.look(cx, &Path::new(path_refs[idx])?)?.look.kind == EntryKind::Gone
+                {
+                    member.missing_manifest = true;
+                    continue;
+                }
+                return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                    "package selector: no readable workspace manifest at {}", path_refs[idx]
+                ))));
+            }
+            scanned_dirs = member_dirs.len();
+        }
+    }
+    graph.packages.sort_unstable_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
     Ok(graph)
 }
 
-/// Expands `[workspace].members` entries (including single-level `dir/*` globs) while applying
-/// `[workspace].exclude` patterns (with explicit member entries overriding excludes, matching
-/// Cargo semantics).
-pub(crate) fn expand_member_dirs(
-    cx: &Cx,
-    root: &Dir<ReadWrite>,
-    members: &[OwnString<Alloc<'static>>],
-    excludes: &[OwnString<Alloc<'static>>],
-    alloc: Alloc<'static>,
-) -> OwnVec<OwnString<Alloc<'static>>, Alloc<'static>> {
-    let mut dirs = OwnVec::new_in(alloc);
+struct MemberDir {
+    dir: AString<'static>,
+    required: bool,
+    missing_manifest: bool,
+}
 
-    let is_excluded = |candidate: &str| -> bool {
-        excludes.iter().any(|ex| {
-            let pat = ex.as_str().trim_start_matches("./").trim_end_matches('/');
-            !pat.is_empty() && (pat == candidate || glob_match(pat, candidate))
-        })
-    };
+fn member_limit() -> CliError {
+    CliError::Usage("package selector: workspace member discovery exceeded 512 directories")
+}
 
-    for raw in members {
-        if dirs.len() >= MAX_WORKSPACE_MEMBERS {
-            break;
+fn add_member_dir(
+    members: &mut AVec<'static, MemberDir>,
+    dir: AString<'static>,
+    required: bool,
+) -> Result<(), CliError> {
+    if dir.is_empty() {
+        return Ok(());
+    }
+    if let Some(member) = members.iter_mut().find(|member| member.dir.as_str() == dir.as_str()) {
+        if required && member.missing_manifest {
+            return Err(CliError::UsageText(crate::format_usage_text(&format_args!(
+                "package selector: no readable workspace manifest at {}/Cargo.toml", dir.as_str()
+            ))));
         }
-        let clean = raw.as_str().trim_start_matches("./").trim_end_matches('/');
-        if clean.is_empty() || clean == "." {
-            continue;
+        member.required |= required;
+        return Ok(());
+    }
+    if members.len() >= MAX_WORKSPACE_MEMBERS {
+        return Err(member_limit());
+    }
+    members.push(MemberDir { dir, required, missing_manifest: false });
+    Ok(())
+}
+
+struct MemberPattern<'a> {
+    parts: AVec<'static, Pattern<'a, Alloc<'static>>>,
+}
+
+fn member_pattern<'a>(raw: &'a str, alloc: Alloc<'static>) -> Result<MemberPattern<'a>, CliError> {
+    let mut parts = OwnVec::new_in(alloc);
+    if raw.starts_with('/') || raw.as_bytes().get(1) == Some(&b':') || raw.contains(['\\', '\0']) {
+        return Err(CliError::Usage("package selector: workspace member patterns must be checkout-relative"));
+    }
+    for part in raw.split('/').filter(|part| !matches!(*part, "" | ".")) {
+        if matches!(part, ".." | "**") {
+            return Err(CliError::Usage("package selector: workspace member patterns cannot contain .. or ** components"));
         }
-        if let Some(parent) = clean.strip_suffix("/*") {
-            if parent.contains('*') || parent.contains('?') || parent.contains('[') {
-                continue;
-            }
-            let Ok(parent_path) = Path::new(parent) else {
-                continue;
-            };
-            let entries = match root.entries(cx, &parent_path) {
-                Ok(Some(e)) => e,
-                Ok(None) => continue,
-                Err(err) => {
-                    bstd::error::ignored(err, Ignore::ManifestScanIo);
-                    continue;
-                }
-            };
-            for i in 0..entries.len() {
-                if dirs.len() >= MAX_WORKSPACE_MEMBERS {
-                    break;
-                }
-                if entries.kind(i) != EntryKind::Dir {
-                    continue;
-                }
-                let mut member = OwnString::with_capacity_in(parent.len() + 1 + entries.name(i).len(), alloc);
-                member.push_str(parent);
-                member.push('/');
-                member.push_str(entries.name(i));
-                if !is_excluded(member.as_str())
-                    && !dirs.as_slice().iter().any(|d: &OwnString<Alloc<'_>>| d.as_str() == member.as_str())
-                {
-                    dirs.push(member);
-                }
-            }
-        } else if !clean.contains('*')
-            && !clean.contains('?')
-            && !clean.contains('[')
-            && Path::new(clean).is_ok()
-            && !dirs.as_slice().iter().any(|d| d.as_str() == clean)
-        {
-            // Explicit member entries override workspace `exclude` (matching Cargo semantics),
-            // while still enforcing relative workspace containment via `Path::new`.
-            dirs.push(OwnString::from_str_in(clean, alloc));
-        }
+        parts.push(Pattern::new_in(part, alloc).map_err(|error| {
+            CliError::UsageText(crate::format_usage_text(&format_args!(
+                "package selector: invalid workspace member pattern {raw:?}: {error}"
+            )))
+        })?);
+    }
+    Ok(MemberPattern { parts })
+}
+
+impl MemberPattern<'_> {
+    fn excludes(&self, dir: &str) -> bool {
+        let mut names = dir.split('/');
+        !self.parts.is_empty()
+            && self.parts.iter().all(|pattern| names.next().is_some_and(|name| pattern.matches(name)))
     }
 
-    dirs
+    fn expand(
+        &self,
+        cx: &Cx,
+        root: &Dir<ReadWrite>,
+        alloc: Alloc<'static>,
+    ) -> Result<AVec<'static, AString<'static>>, CliError> {
+        let mut dirs = OwnVec::new_in(alloc);
+        dirs.push(OwnString::new_in(alloc));
+        for part in self.parts.iter() {
+            let mut next = OwnVec::new_in(alloc);
+            for dir in dirs {
+                if !part.has_metachars() {
+                    next.push(join_dir(dir, part.as_str()));
+                    continue;
+                }
+                let entries = if dir.is_empty() {
+                    root.own_entries(cx)?
+                } else {
+                    let Some(entries) = root.entries_confined(cx, &Path::new(dir.as_str())?)? else {
+                        continue;
+                    };
+                    entries
+                };
+                for i in 0..entries.len() {
+                    if entries.kind(i) == EntryKind::Dir && part.matches(entries.name(i)) {
+                        if next.len() >= MAX_WORKSPACE_MEMBERS {
+                            return Err(member_limit());
+                        }
+                        next.push(join_dir(dir.clone_in(alloc), entries.name(i)));
+                    }
+                }
+            }
+            dirs = next;
+        }
+        Ok(dirs)
+    }
+}
+
+fn join_dir(mut base: AString<'static>, name: &str) -> AString<'static> {
+    if !base.is_empty() {
+        base.push('/');
+    }
+    base.push_str(name);
+    base
 }
 
 /// Sans-IO [`GitFiles`] adapter over a checkout root [`Dir<ReadWrite>`], using `Dir::look` for
@@ -241,13 +817,13 @@ pub(crate) fn expand_member_dirs(
 struct CheckoutGitFiles<'a> {
     cx: &'a Cx,
     root: &'a Dir<ReadWrite>,
-    frame: &'a Frame,
+    bytes: Bytes<'a>,
     io_error: Option<FsError>,
 }
 
 impl<'a> CheckoutGitFiles<'a> {
     fn new(cx: &'a Cx, root: &'a Dir<ReadWrite>, frame: &'a Frame) -> Self {
-        Self { cx, root, frame, io_error: None }
+        Self { cx, root, bytes: Bytes::new_in(frame, "package selector git read"), io_error: None }
     }
 
     fn record_error(&mut self, err: FsError) {
@@ -282,10 +858,10 @@ impl GitFiles for CheckoutGitFiles<'_> {
         if meta.dir {
             return false;
         }
-        let mut bytes = Bytes::new_in(self.frame, "pkg_selector git read");
-        match self.root.read_all(self.cx, &path, &mut bytes) {
+        self.bytes.clear();
+        match self.root.read_all_confined(self.cx, &path, &mut self.bytes) {
             Ok(_) => {
-                into.extend_from_slice(bytes.as_slice());
+                into.extend_from_slice(self.bytes.as_slice());
                 true
             }
             Err(err) if err.kind == FsKind::NotFound => false,
@@ -315,24 +891,35 @@ impl GitFiles for CheckoutGitFiles<'_> {
         if meta.dir || at.checked_add(len).is_none_or(|end| end > meta.len) {
             return false;
         }
-        let file = match self.root.open_read(self.cx, &path) {
-            Ok(file) => file,
-            Err(err) if err.kind == FsKind::NotFound => return false,
-            Err(err) => {
-                self.record_error(err);
-                return false;
-            }
-        };
-        let mut bytes = Bytes::new_in(self.frame, "pkg_selector git read_range");
-        match file.read_at(self.cx, at, count, &mut bytes) {
+        self.bytes.clear();
+        match self.root.read_range_confined(self.cx, &path, at, count, &mut self.bytes) {
             Ok(read) if read == count => {
-                into.extend_from_slice(bytes.as_slice());
+                into.extend_from_slice(self.bytes.as_slice());
                 true
             }
             Ok(_) => false,
+            Err(err) if err.kind == FsKind::NotFound => false,
             Err(err) => {
                 self.record_error(err);
                 false
+            }
+        }
+    }
+
+    fn read_link(&mut self, rel: &str, into: &mut AVec<'_, u8>) -> Result<(), LinkUnread> {
+        let Some(path) = Self::plain_path(rel) else {
+            return Err(LinkUnread::NotALink);
+        };
+        self.bytes.clear();
+        match self.root.read_link(self.cx, &path, &mut self.bytes) {
+            Ok(_) => {
+                into.extend_from_slice(self.bytes.as_slice());
+                Ok(())
+            }
+            Err(err) if err.kind == FsKind::NotFound => Err(LinkUnread::NotALink),
+            Err(err) => {
+                self.record_error(err);
+                Err(LinkUnread::Unreadable)
             }
         }
     }
@@ -398,7 +985,7 @@ impl GitFiles for CheckoutGitFiles<'_> {
             let Ok(path) = Path::new(trimmed) else {
                 return;
             };
-            match self.root.entries(self.cx, &path) {
+            match self.root.entries_confined(self.cx, &path) {
                 Ok(Some(e)) => e,
                 Ok(None) => return,
                 Err(err) if err.kind == FsKind::NotFound => return,
@@ -420,40 +1007,11 @@ impl GitFiles for CheckoutGitFiles<'_> {
     }
 }
 
-/// Strips optional git porcelain quoting (`"..."`) and basic C escapes (`\"`, `\\`) from a path.
-fn unquote_porcelain<'a>(raw: &str, alloc: Alloc<'a>) -> AString<'a> {
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        let mut out = OwnString::with_capacity_in(bytes.len() - 2, alloc);
-        let inner = &raw[1..raw.len() - 1];
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('\\') => out.push('\\'),
-                    Some('"') => out.push('"'),
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => out.push('\\'),
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return out;
-    }
-    OwnString::from_str_in(raw, alloc)
-}
-
-/// Detects modified, staged, deleted, and untracked checkout-relative file paths using blaze's
+/// Detects modified, deleted, and untracked checkout-relative file paths using blaze's
 /// pure sans-IO git status implementation (`blaze_build_script::git::answer`).
 ///
 /// Fails with a typed [`CliError`] if `root` is not inside a readable git repository or if git
-/// status cannot be evaluated (Rule 3: never silently return an empty list for `changed()`).
+/// status cannot be evaluated, including staged changes the status reader cannot prove.
 pub(crate) fn detect_changed_files<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -462,7 +1020,7 @@ pub(crate) fn detect_changed_files<'a>(
 ) -> Result<AVec<'a, AString<'a>>, CliError> {
     let mut files = CheckoutGitFiles::new(cx, root, frame);
     let answer = git::answer(
-        Question::Status { untracked: true, all: false },
+        Question::Status { untracked: true, all: true },
         "",
         Vcs::Served,
         &mut files,
@@ -483,17 +1041,10 @@ pub(crate) fn detect_changed_files<'a>(
     }
 
     let mut out: AVec<'a, AString<'a>> = OwnVec::new_in(alloc);
-    for line in answer.stdout.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let rest = &line[3..];
-        if let Some((old, new)) = rest.split_once(" -> ") {
-            out.push(unquote_porcelain(old, alloc));
-            out.push(unquote_porcelain(new, alloc));
-        } else {
-            out.push(unquote_porcelain(rest, alloc));
-        }
+    // The served status emits one plain path after a three-byte status prefix. A literal
+    // " -> " is valid inside that path. The reader refuses paths that need quoting.
+    for path in answer.stdout.lines().filter_map(|line| line.get(3..)) {
+        out.push(OwnString::from_str_in(path, alloc));
     }
     out.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     out.dedup_by(|a, b| a.as_str() == b.as_str());
@@ -504,8 +1055,8 @@ pub(crate) fn detect_changed_files<'a>(
 /// path when every spec is a plain package name) or [`ExpandedPackages::Query`] (evaluated
 /// against the workspace package graph and, if `changed()` is referenced, git status).
 ///
-/// Multiple `-p` specs are combined via set union (`|`). Source-only queries (`sigs`, `fields`,
-/// `item`, `callers`, `tests`) are rejected with a typed error (Rule 3).
+/// Multiple `-p` specs are combined via set union (`|`). Source predicates are rejected
+/// during parsing, before reading any manifests or git metadata.
 pub(crate) fn expand_package_specs<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -517,62 +1068,37 @@ pub(crate) fn expand_package_specs<'f>(
         return Ok(ExpandedPackages::Plain);
     }
 
-    let mut combined: Option<QueryExpr<Alloc<'static>>> = None;
+    let mut expressions = OwnVec::with_capacity_in(specs.len(), alloc);
+    let mut uses_changed = false;
     for &spec in specs {
-        let expr = parse_query(spec, alloc)
-            .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
-        if expr.needs_sources() {
-            return Err(CliError::Usage(
-                "`-p` selector only accepts package-graph expressions (`pkg`, `deps`, `rdeps`, `changed`, globs, `|`, `&`, `-`); use `blaze query` for source queries",
-            ));
-        }
-        combined = Some(match combined {
-            None => expr,
-            Some(prev) => QueryExpr::Union(
-                OwnBox::new_in(prev, alloc),
-                OwnBox::new_in(expr, alloc),
-            ),
-        });
+        let (expr, needs_changed) = SelectorParser::parse(spec, alloc)?;
+        expressions.push(expr);
+        uses_changed |= needs_changed;
     }
-    let Some(expr) = combined else {
-        return Ok(ExpandedPackages::Plain);
-    };
 
     let mut read_buf = Bytes::new_in(frame, "pkg_selector manifest read");
     let graph = load_workspace_graph(cx, root, &mut read_buf, alloc)?;
-    let changed_owned = if expr.uses_changed() {
-        detect_changed_files(cx, root, frame, alloc)?
+    let changed = if uses_changed {
+        let paths = detect_changed_files(cx, root, frame, alloc)?;
+        graph.changed_packages(paths.as_slice(), alloc)
     } else {
-        OwnVec::new_in(alloc)
+        graph.empty_set(alloc)
     };
-    let changed_refs = with alloc = alloc {
-        let mut refs = crate::guarded::Scratch::with_capacity(changed_owned.len());
-        for path in changed_owned.as_slice() {
-            refs.push(path.as_str());
+
+    let mut selected = graph.empty_set(alloc);
+    for expr in expressions.iter() {
+        let result = expr.evaluate(&graph, changed.as_slice(), alloc);
+        for (a, &b) in selected.iter_mut().zip(result.iter()) {
+            *a |= b;
         }
-        refs
-    };
-
-    let ctx = EvalContext {
-        graph: &graph,
-        files: &[],
-        changed_files: changed_refs.as_slice(),
-    };
-    let result = evaluate(&expr, &ctx, alloc)
-        .map_err(|err| CliError::UsageText(crate::format_usage_text(&err)))?;
-    let QueryResult::Packages(hits) = result else {
-        return Err(CliError::Usage(
-            "`-p` selector must evaluate to a set of workspace packages",
-        ));
-    };
-
-    let mut names: OwnVec<&'f str, &'f Frame> = OwnVec::with_capacity_in(hits.len(), frame);
-    for hit in hits.as_slice() {
-        let s: &'f str = OwnString::from_str_in(hit.name.as_str(), frame).into_bump_str();
-        names.push(s);
     }
-    names.sort_unstable();
-    names.dedup();
+    let mut names: OwnVec<&'f str, &'f Frame> = OwnVec::new_in(frame);
+    for (pkg, &keep) in graph.packages.iter().zip(selected.iter()) {
+        if keep {
+            names.push(OwnString::from_str_in(pkg.name.as_str(), frame).into_bump_str());
+        }
+    }
+
     Ok(ExpandedPackages::Query {
         packages: names.into_bump_slice(),
         total_members: graph.packages.len(),
@@ -631,6 +1157,10 @@ mod tests {
     const SAMPLE_ROOT_CARGO: &[u8] = br#"
 [workspace]
 members = ["crates/*"]
+exclude = ["crates/excluded"]
+
+[workspace.dependencies]
+core-alias = { path = "crates/core", package = "blaze-core-pkg" }
 "#;
     const SAMPLE_CORE_CARGO: &[u8] = br#"
 [package]
@@ -642,8 +1172,8 @@ version = "0.1.0"
 name = "blaze-cli-pkg"
 version = "0.1.0"
 
-[dependencies]
-blaze-core-pkg = { path = "../core" }
+[target.'cfg(unix)'.dev-dependencies]
+core-alias.workspace = true
 "#;
     const SAMPLE_GUI_CARGO: &[u8] = br#"
 [package]
@@ -737,6 +1267,18 @@ blaze-core-pkg = { path = "../core" }
         let res = expand_package_specs(&cx, &root, &["blaze-cli", "blaze_core"], frame, alloc)
             .expect("plain fast path");
         assert_eq!(res, ExpandedPackages::Plain);
+
+        for predicate in [
+            "sigs(Dir)", "fields(Dir)", "item(read)", "callers(read)", "tests()",
+            "search(read)", "context(fs)", "entropy()", "drift()",
+        ] {
+            let err = expand_package_specs(&cx, &root, &[predicate], frame, alloc)
+                .expect_err("source predicate must fail before reading manifests");
+            let crate::CliError::UsageText(text) = err else {
+                panic!("expected a selector usage error");
+            };
+            assert!(text.as_str().contains("use blaze query"));
+        }
     }
 
     #[test]
@@ -749,6 +1291,12 @@ blaze-core-pkg = { path = "../core" }
         let alloc = blaze_own::testing::heap().alloc();
 
         setup_sample_workspace(&cx, &root);
+        write_sim_file(
+            &cx,
+            &root,
+            "crates/excluded/Cargo.toml",
+            b"[package]\nname = \"blaze-excluded\"\n",
+        );
 
         let ExpandedPackages::Query { packages, total_members } =
             expand_package_specs(&cx, &root, &["blaze-* - blaze-gui-pkg"], frame, alloc)
@@ -774,6 +1322,18 @@ blaze-core-pkg = { path = "../core" }
             panic!("expected Query");
         };
         assert_eq!(deps, &["blaze-core-pkg"]);
+
+        let ExpandedPackages::Query { packages: composed, .. } = expand_package_specs(
+            &cx,
+            &root,
+            &["(pkg('blaze-???-pkg') & rdeps(blaze-core-pkg)) - blaze-gui-pkg", "blaze-core-pkg"],
+            frame,
+            alloc,
+        )
+        .expect("composed query") else {
+            panic!("expected Query");
+        };
+        assert_eq!(composed, &["blaze-cli-pkg", "blaze-core-pkg"]);
 
         // Empty query match returns empty slice (caller turns into `PickError::EmptySelector`).
         let ExpandedPackages::Query { packages: empty, .. } =

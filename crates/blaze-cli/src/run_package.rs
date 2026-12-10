@@ -112,7 +112,7 @@ pub(crate) struct Located<'f> {
     /// (e.g. `Some("workspaces/w/Cargo.toml")`); `None` when `root` IS the workspace root.
     pub(crate) manifest: Option<&'f str>,
     /// Optional pre-populated [`crate::source_tree::SourceTree`] (e.g. zero-unpack remote GitHub
-    /// PACK v2 streamed directly into `blaze-code-db`'s `BaseTree`).
+    /// PACK v2 decoded directly into an in-memory source tree).
     pub(crate) source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>>,
 }
 

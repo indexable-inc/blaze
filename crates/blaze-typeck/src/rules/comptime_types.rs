@@ -1,0 +1,2094 @@
+//! Comptime structural type resolution (`type UserPatch = Partial(User);`, blanket trait
+//! associated types `impl<T: Reflect> HasPartial for T { type Patch = Partial(T); }`) and
+//! `comptime for f in T::FIELDS { ... }` impl-block expansion (`blaze-typeck::rules::comptime_types`).
+//!
+//! Strictly gated on Blaze editions / [`Extensions`]: plain Rust crates (`edition = "2015"`..`"2024"`,
+//! [`Extensions::NONE`]) never trigger comptime structural type synthesis or `comptime for`
+//! expansion.
+//!
+//! Pure `#![no_std]`, `#![blaze::sans_io]`, `#![forbid(unsafe_code)]`, zero stored allocators
+//! (`CapVec` + `using alloc: Alloc<'_>` + `DropWith<Alloc<'_>>`).
+
+#![blaze::sans_io]
+
+use core::fmt;
+
+use blaze_comptime::{
+    AssocItemTemplate, ComptimeType, ComptimeTypeArena, EnumRepr, ExpandedAssocList, ImplForError,
+    StructRepr, SynthesizedEnumKey, SynthesizedStructKey, TextSpan, TypeKey, TypeSynthesisError,
+    expand_impl_for_into, recompute_expansion_digest, synthesize_diff, synthesize_key_of,
+    synthesize_mapped_fields, synthesize_omit, synthesize_partial, synthesize_pick,
+    synthesize_required, synthesize_soa_columns,
+};
+use blaze_own::cap::{Box as CapBox, Vec as CapVec};
+use blaze_own::{Alloc, DropWith, LinearGuard, TextHead};
+use blaze_zir::{
+    ItemIdx, ItemKind, ZirSlab, ZirView, expand_impl_for_to_slab, extract_comptime_for_blocks,
+    extract_comptime_for_template_items, extract_comptime_type_alias, extract_explicit_impl_items,
+    extract_impl_receiver_name, synthesize_struct_slab,
+};
+use edition::{Edition as SyntaxEdition, Extensions};
+
+use crate::ids::{ItemKey, Name};
+
+/// Maximum nesting depth for recursive comptime type expressions such as
+/// `Required<Partial<Omit<User, "password">>>` (Rule 18).
+pub const MAX_TYPE_EXPR_DEPTH: usize = 16;
+
+/// Returns `true` iff comptime structural types and `comptime for` in `impl` blocks are enabled
+/// for this crate's [`Extensions`]. Plain Rust (`Extensions::NONE`) is always `false`.
+#[inline]
+pub const fn comptime_types_enabled(ext: Extensions) -> bool {
+    !ext.is_none()
+}
+
+/// Strategy backing a registered `comptime fn(T: Type) -> Type` struct constructor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ComptimeStructTransform {
+    /// Built-in `Partial(T)` / `Partial<T>`: wraps every field of `T` in `Option<F>`.
+    Partial,
+    /// Built-in `Required(T)` / `Required<T>`: unwraps `Option<F>` fields back to `F`.
+    Required,
+    /// Built-in `Diff(T)` / `Diff<T>`: wraps every field of `T` in `Option<F>` under `Diff`'s key.
+    Diff,
+    /// Built-in `SoaColumns(T)` / `SoaColumns<T>`: wraps every field of `T` in `Vec<F>`.
+    SoaColumns,
+    /// User-defined `comptime fn` applying generic wrapper `Wrap<f.ty>` with explicit [`StructRepr`].
+    WrapGeneric {
+        fn_key: TypeKey,
+        repr: StructRepr,
+        ctor_key: TypeKey,
+        ctor_name: TextHead<64>,
+    },
+}
+
+/// One registered `comptime fn(T: Type) -> Type` entry in [`ComptimeTypeResolver`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RegisteredComptimeFn {
+    pub name: TextHead<64>,
+    pub transform: ComptimeStructTransform,
+}
+
+/// Blanket trait associated type `impl<T: Reflect> Trait for T { type Assoc = Fn(T); }`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BlanketAssocType {
+    pub trait_key: ItemKey,
+    pub assoc_name: Name,
+    pub fn_name: TextHead<64>,
+    pub requires_reflect: bool,
+}
+
+/// Typed diagnostic emitted when resolving a comptime structural type or `comptime for` block fails.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ComptimeTypeError {
+    /// Feature requires a Blaze edition (`blaze-2026.11` / `blaze-2027`) or Blaze extensions.
+    RequiresBlazeEdition,
+    /// Item is not a comptime structural type alias (`type Alias = ComptimeFn(Arg);`).
+    NotAComptimeTypeAlias { item: ItemIdx },
+    /// Referenced `comptime fn` is not registered.
+    UnknownComptimeFn { name: TextHead<64> },
+    /// Blanket associated type `(trait_key, assoc_name)` is not registered.
+    UnknownBlanketAssocType { trait_key: ItemKey, assoc_name: Name },
+    /// Target type does not implement `Reflect` (no reflected `T::FIELDS` metadata).
+    TargetNotReflectable { target_name: TextHead<64> },
+    /// `comptime for` iterable expression did not name `<Target>::FIELDS`.
+    UnsupportedIterable { iter_text: TextHead<64> },
+    /// `impl` block contained no `comptime for` block.
+    NoComptimeForBlock { impl_item: ItemIdx },
+    /// Underlying structural type synthesis failure (duplicate field, bad ident, cycle, ...).
+    Synthesis(TypeSynthesisError),
+    /// Underlying `comptime for` expansion failure (bad ident, method collision, ...).
+    ImplFor(ImplForError),
+    /// Comptime type expression syntax was malformed (e.g. unquoted key or mismatched delimiters).
+    InvalidTypeExpr { expr: TextHead<64> },
+    /// Type expression evaluated to a non-struct (`KeyOf` enum or `FieldType`) where a struct was required.
+    ExpectedStructResult { expr: TextHead<64> },
+    /// Direct ZIR slab registration failed.
+    ZirRegistrationFailed,
+    /// Explicit allocator refused growth.
+    AllocFailed,
+}
+
+impl From<TypeSynthesisError> for ComptimeTypeError {
+    #[inline]
+    fn from(err: TypeSynthesisError) -> Self {
+        Self::Synthesis(err)
+    }
+}
+
+impl From<ImplForError> for ComptimeTypeError {
+    #[inline]
+    fn from(err: ImplForError) -> Self {
+        Self::ImplFor(err)
+    }
+}
+
+impl fmt::Display for ComptimeTypeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::RequiresBlazeEdition => f.write_str(
+                "comptime structural types and `comptime for` in `impl` blocks require a Blaze edition",
+            ),
+            Self::NotAComptimeTypeAlias { item } => {
+                write!(f, "ZIR item {} is not a comptime structural type alias", item.0)
+            }
+            Self::UnknownComptimeFn { name } => {
+                write!(f, "unknown comptime type constructor `{}`", name.kept())
+            }
+            Self::UnknownBlanketAssocType { trait_key, assoc_name } => write!(
+                f,
+                "no blanket comptime associated type registered for trait {:?}, assoc {:?}",
+                trait_key, assoc_name
+            ),
+            Self::TargetNotReflectable { target_name } => write!(
+                f,
+                "type `{}` does not satisfy `Reflect` (no reflected `::FIELDS` metadata)",
+                target_name.kept()
+            ),
+            Self::UnsupportedIterable { iter_text } => write!(
+                f,
+                "`comptime for` iterable `{}` must be `<Type>::FIELDS`",
+                iter_text.kept()
+            ),
+            Self::NoComptimeForBlock { impl_item } => {
+                write!(f, "impl item {} contains no `comptime for` block", impl_item.0)
+            }
+            Self::Synthesis(err) => write!(f, "{err}"),
+            Self::ImplFor(err) => write!(f, "{err}"),
+            Self::InvalidTypeExpr { expr } => {
+                write!(f, "invalid comptime type expression `{}`", expr.kept())
+            }
+            Self::ExpectedStructResult { expr } => {
+                write!(f, "comptime type expression `{}` does not evaluate to a struct", expr.kept())
+            }
+            Self::ZirRegistrationFailed => {
+                f.write_str("failed to register comptime-synthesized item directly into ZIR")
+            }
+            Self::AllocFailed => {
+                f.write_str("allocator refused growth during comptime type resolution")
+            }
+        }
+    }
+}
+
+/// Result of resolving a comptime structural type alias or blanket trait associated type directly
+/// into a first-class [`ZirSlab`] and deterministic [`ItemKey`].
+pub struct ResolvedComptimeStruct {
+    /// Deterministic `blaze-typeck` [`ItemKey`] derived from [`SynthesizedStructKey`].
+    pub item_key: ItemKey,
+    /// Deterministic content-addressed [`SynthesizedStructKey`].
+    pub struct_key: SynthesizedStructKey,
+    /// Interned comptime type handle inside [`ComptimeTypeResolver::arena`].
+    pub ty: ComptimeType,
+    /// Number of synthesized struct fields.
+    pub field_count: usize,
+    /// `true` iff this evaluation hit the content-addressed cache in [`ComptimeTypeArena`].
+    pub cache_hit: bool,
+    /// Validated first-class [`ZirSlab`] holding the synthesized `ItemKind::Struct` and fields.
+    pub slab: ZirSlab,
+}
+
+impl fmt::Debug for ResolvedComptimeStruct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedComptimeStruct")
+            .field("item_key", &self.item_key)
+            .field("struct_key", &self.struct_key)
+            .field("ty", &self.ty)
+            .field("field_count", &self.field_count)
+            .field("cache_hit", &self.cache_hit)
+            .finish()
+    }
+}
+
+impl DropWith<Alloc<'_>> for ResolvedComptimeStruct {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.slab.drop_with(alloc);
+    }
+}
+
+/// Result of evaluating `KeyOf<T>` in type position: a compact 1-byte `#[repr(u8)]` synthesized
+/// enum carrying compile-time field metadata (`field_name`, `field_index`, `field_ty_id`, `byte_offset`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResolvedComptimeEnum {
+    /// Deterministic `blaze-typeck` [`ItemKey`] derived from [`SynthesizedEnumKey`].
+    pub item_key: ItemKey,
+    /// Deterministic content-addressed [`SynthesizedEnumKey`].
+    pub enum_key: SynthesizedEnumKey,
+    /// Interned comptime type handle inside [`ComptimeTypeResolver::arena`].
+    pub ty: ComptimeType,
+    /// Number of synthesized unit variants (one per field of `T`).
+    pub variant_count: usize,
+    /// Enum discriminant representation (`EnumRepr::U8` for `KeyOf<T>`).
+    pub repr: EnumRepr,
+    /// `true` iff this evaluation hit the content-addressed cache in [`ComptimeTypeArena`].
+    pub cache_hit: bool,
+}
+
+/// Result of evaluating `FieldType<T, "k">` / `T["k"]` indexed access in type position.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ResolvedFieldType {
+    /// Resolved field [`ComptimeType`] handle inside [`ComptimeTypeResolver::arena`].
+    pub ty: ComptimeType,
+    /// Deterministic [`TypeKey`] of the resolved field type.
+    pub ty_key: TypeKey,
+    /// Target struct handle that was indexed.
+    pub target: ComptimeType,
+    /// Field key name that was indexed.
+    pub field_name: TextHead<64>,
+}
+
+/// Unified outcome of evaluating any comptime type expression in type position
+/// (`Partial<T>`, `Required<T>`, `Pick<T, ...>`, `Omit<T, ...>`, `KeyOf<T>`,
+/// `FieldType<T, "k">` / `T["k"]`, `Diff<T>`, `SoaColumns<T>`).
+///
+/// The `Struct` variant boxes [`ResolvedComptimeStruct`] (which owns a multi-column [`ZirSlab`])
+/// in a zero-stored-allocator [`CapBox`] so `ResolvedComptimeType` stays compact and avoids
+/// `clippy::large_enum_variant`.
+pub enum ResolvedComptimeType {
+    Struct(CapBox<ResolvedComptimeStruct>),
+    KeyOfEnum(ResolvedComptimeEnum),
+    FieldType(ResolvedFieldType),
+}
+
+impl fmt::Debug for ResolvedComptimeType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Struct(s) => f.debug_tuple("Struct").field(&**s).finish(),
+            Self::KeyOfEnum(en) => f.debug_tuple("KeyOfEnum").field(en).finish(),
+            Self::FieldType(ft) => f.debug_tuple("FieldType").field(ft).finish(),
+        }
+    }
+}
+
+impl DropWith<Alloc<'_>> for ResolvedComptimeType {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::Struct(s) => s.drop_with_alloc_inner(alloc),
+            Self::KeyOfEnum(_) | Self::FieldType(_) => {}
+        }
+    }
+}
+
+/// Result of expanding all `comptime for f in T::FIELDS { ... }` blocks inside an `impl` directly
+/// into a validated [`ZirSlab`].
+pub struct ResolvedImplFor {
+    pub impl_item: ItemIdx,
+    pub expanded_count: usize,
+    pub digest: [u8; 32],
+    pub slab: ZirSlab,
+}
+
+impl fmt::Debug for ResolvedImplFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedImplFor")
+            .field("impl_item", &self.impl_item)
+            .field("expanded_count", &self.expanded_count)
+            .field("digest_prefix", &&self.digest[..4])
+            .finish()
+    }
+}
+
+impl DropWith<Alloc<'_>> for ResolvedImplFor {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.slab.drop_with(alloc);
+    }
+}
+
+/// Type-checker resolver bridging [`ComptimeTypeArena`], registered `comptime fn(T: Type) -> Type`
+/// transforms, blanket `impl<T: Reflect> Trait for T { type Assoc = Fn(T); }` templates, and
+/// direct [`ZirSlab`] registration.
+pub struct ComptimeTypeResolver {
+    pub arena: ComptimeTypeArena,
+    fns: CapVec<RegisteredComptimeFn>,
+    blanket_assocs: CapVec<BlanketAssocType>,
+    alias_names: CapVec<u8>,
+    resolved_aliases: CapVec<(TextSpan, ComptimeType)>,
+}
+
+impl ComptimeTypeResolver {
+    /// Creates an empty resolver with built-in `Partial`, `Required`, `Diff`, and `SoaColumns`
+    /// constructors pre-registered (alongside built-in `KeyOf`, `FieldType`, `Pick`, `Omit`, and
+    /// `T["key"]` indexed access in [`Self::eval_type_expr`]).
+    pub fn with_builtins() -> Result<Self, ComptimeTypeError> using alloc: Alloc<'_> {
+        let mut resolver = LinearGuard::new(
+            Self {
+                arena: ComptimeTypeArena::new(),
+                fns: CapVec::new(),
+                blanket_assocs: CapVec::new(),
+                alias_names: CapVec::new(),
+                resolved_aliases: CapVec::new(),
+            },
+            move |r: Self| r.drop_with(alloc),
+        );
+        resolver.register_fn("Partial", ComptimeStructTransform::Partial)?;
+        resolver.register_fn("Required", ComptimeStructTransform::Required)?;
+        resolver.register_fn("Diff", ComptimeStructTransform::Diff)?;
+        resolver.register_fn("SoaColumns", ComptimeStructTransform::SoaColumns)?;
+        Ok(LinearGuard::dismiss(resolver))
+    }
+
+    /// Registers a `comptime fn(T: Type) -> Type` constructor by name.
+    pub fn register_fn(
+        &mut self,
+        name: &str,
+        transform: ComptimeStructTransform,
+    ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        self.fns
+            .try_push(RegisteredComptimeFn { name: TextHead::of(name), transform })
+            .map_err(|_| ComptimeTypeError::AllocFailed)
+    }
+
+    /// Borrows an interned alias name stored in `self.alias_names`.
+    #[inline]
+    fn alias_str(&self, span: TextSpan) -> &str {
+        let lo = usize::try_from(span.start).unwrap_or(usize::MAX);
+        let len = usize::try_from(span.len).unwrap_or(0);
+        let hi = lo.saturating_add(len);
+        match self.alias_names.as_slice().get(lo..hi) {
+            Some(bytes) => core::str::from_utf8(bytes).unwrap_or(""),
+            None => "",
+        }
+    }
+
+    /// Binds a type alias name of arbitrary length to a resolved [`ComptimeType`] so downstream
+    /// comptime type expressions (`Required<UserPatch>`, `PublicUser["email"]`,
+    /// `KeyOf<PublicUser>`) can reference it directly without 64-byte truncation.
+    pub fn register_alias(
+        &mut self,
+        name: &str,
+        ty: ComptimeType,
+    ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        if name.is_empty() {
+            return Ok(());
+        }
+        let mut existing_idx = None;
+        for (i, &(span, _)) in self.resolved_aliases.as_slice().iter().enumerate() {
+            if self.alias_str(span) == name {
+                existing_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(i) = existing_idx {
+            self.resolved_aliases.as_mut_slice()[i].1 = ty;
+            return Ok(());
+        }
+        let saved_names = self.alias_names.len();
+        let start = u32::try_from(saved_names).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        let len = u32::try_from(name.len()).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        self.alias_names
+            .try_extend_from_slice(name.as_bytes())
+            .map_err(|_| ComptimeTypeError::AllocFailed)?;
+        if self.resolved_aliases.try_push((TextSpan { start, len }, ty)).is_err() {
+            self.alias_names.truncate(saved_names);
+            return Err(ComptimeTypeError::AllocFailed);
+        }
+        Ok(())
+    }
+
+    /// Resolves a named struct target (either a registered `#[blaze::reflect]` source struct or
+    /// a previously resolved comptime type alias).
+    fn lookup_target_ty(&self, name: &str) -> Option<ComptimeType> {
+        if let Some(entry) = self.arena.source_struct_by_name(name) {
+            return Some(entry.ty);
+        }
+        self.resolved_aliases
+            .as_slice()
+            .iter()
+            .find(|&&(span, _)| self.alias_str(span) == name)
+            .map(|&(_, ty)| ty)
+    }
+
+    /// Looks up a registered `comptime fn` transform, allowing exact matches or canonical
+    /// `blaze::comptime::*` / `bstd::reflect::*` prefixes (never unrelated module paths).
+    fn lookup_registered_fn(&self, fn_name: &str) -> Option<ComptimeStructTransform> {
+        let canonical_builtin = strip_builtin_prefix(fn_name);
+        self.fns
+            .as_slice()
+            .iter()
+            .find(|f| {
+                f.name.kept() == fn_name
+                    || canonical_builtin.is_some_and(|short| f.name.kept() == short)
+            })
+            .map(|f| f.transform)
+    }
+
+    /// Finalizes a synthesized struct handle into a validated [`ResolvedComptimeStruct`] and
+    /// registers `alias_name` for chained type-position references.
+    fn finish_resolved_struct(
+        &mut self,
+        alias_name: &str,
+        synth_ty: ComptimeType,
+        cache_hit: bool,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        let entry = *self
+            .arena
+            .get_synthesized_by_ty(synth_ty)
+            .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+        let field_count = usize::try_from(entry.fields_len).unwrap_or(usize::MAX);
+        let slab = LinearGuard::new(
+            synthesize_struct_slab(alias_name, &entry, &self.arena, edition, extensions)
+                .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?,
+            move |s: ZirSlab| s.drop_with(alloc),
+        );
+        self.register_alias(alias_name, synth_ty)?;
+
+        Ok(ResolvedComptimeStruct {
+            item_key: ItemKey(entry.key.type_id_u128()),
+            struct_key: entry.key,
+            ty: synth_ty,
+            field_count,
+            cache_hit,
+            slab: LinearGuard::dismiss(slab),
+        })
+    }
+
+    /// Registers a blanket trait associated type (`impl<T: Reflect> Trait for T { type Assoc = Fn(T); }`).
+    pub fn register_blanket_assoc_type(
+        &mut self,
+        trait_key: ItemKey,
+        assoc_name: Name,
+        fn_name: &str,
+        requires_reflect: bool,
+    ) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+        self.blanket_assocs
+            .try_push(BlanketAssocType {
+                trait_key,
+                assoc_name,
+                fn_name: TextHead::of(fn_name),
+                requires_reflect,
+            })
+            .map_err(|_| ComptimeTypeError::AllocFailed)
+    }
+
+    /// Evaluates `comptime_fn_name(target_struct_name)` and registers the synthesized struct
+    /// directly into a validated first-class [`ZirSlab`].
+    pub fn eval_struct_call(
+        &mut self,
+        alias_name: &str,
+        fn_name: &str,
+        target_name: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let transform = self.lookup_registered_fn(fn_name).ok_or_else(|| {
+            ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(fn_name) }
+        })?;
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+
+        let hits_before = self.arena.cache_hits();
+        let synth_ty = self.apply_struct_transform(transform, target_ty)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)
+    }
+
+    fn apply_struct_transform(
+        &mut self,
+        transform: ComptimeStructTransform,
+        target_ty: ComptimeType,
+    ) -> Result<ComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        let ty = match transform {
+            ComptimeStructTransform::Partial => synthesize_partial(&mut self.arena, target_ty)?,
+            ComptimeStructTransform::Required => synthesize_required(&mut self.arena, target_ty)?,
+            ComptimeStructTransform::Diff => synthesize_diff(&mut self.arena, target_ty)?,
+            ComptimeStructTransform::SoaColumns => {
+                synthesize_soa_columns(&mut self.arena, target_ty)?
+            }
+            ComptimeStructTransform::WrapGeneric { fn_key, repr, ctor_key, ctor_name } => {
+                synthesize_mapped_fields(&mut self.arena, fn_key, target_ty, repr, |a, fty, al| {
+                    with alloc = al { a.generic_app(ctor_key, ctor_name.kept(), &[fty]) }
+                })?
+            }
+        };
+        Ok(ty)
+    }
+
+    /// Evaluates `Pick<target_name, keys>` and registers the synthesized struct into a [`ZirSlab`].
+    pub fn eval_pick(
+        &mut self,
+        alias_name: &str,
+        target_name: &str,
+        keys: &[&str],
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        let hits_before = self.arena.cache_hits();
+        let synth_ty = synthesize_pick(&mut self.arena, target_ty, keys)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)
+    }
+
+    /// Evaluates `Omit<target_name, keys>` and registers the synthesized struct into a [`ZirSlab`].
+    pub fn eval_omit(
+        &mut self,
+        alias_name: &str,
+        target_name: &str,
+        keys: &[&str],
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        let hits_before = self.arena.cache_hits();
+        let synth_ty = synthesize_omit(&mut self.arena, target_ty, keys)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)
+    }
+
+    /// Evaluates `Required<target_name>` and registers the synthesized struct into a [`ZirSlab`].
+    pub fn eval_required(
+        &mut self,
+        alias_name: &str,
+        target_name: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        self.eval_struct_call(alias_name, "Required", target_name, edition, extensions)
+    }
+
+    /// Evaluates `KeyOf<target_name>` into a compact 1-byte `#[repr(u8)]` synthesized enum
+    /// carrying compile-time field metadata (`field_name`, `field_index`, `field_ty_id`, `byte_offset`).
+    pub fn eval_key_of(
+        &mut self,
+        target_name: &str,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeEnum, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        self.eval_key_of_ty(target_ty)
+    }
+
+    fn eval_key_of_ty(
+        &mut self,
+        target_ty: ComptimeType,
+    ) -> Result<ResolvedComptimeEnum, ComptimeTypeError> using alloc: Alloc<'_> {
+        let hits_before = self.arena.cache_hits();
+        let enum_ty = synthesize_key_of(&mut self.arena, target_ty)?;
+        let cache_hit = self.arena.cache_hits() > hits_before;
+        let entry = *self
+            .arena
+            .get_synthesized_enum_by_ty(enum_ty)
+            .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+        Ok(ResolvedComptimeEnum {
+            item_key: ItemKey(entry.key.type_id_u128()),
+            enum_key: entry.key,
+            ty: enum_ty,
+            variant_count: usize::try_from(entry.variants_len).unwrap_or(usize::MAX),
+            repr: entry.repr,
+            cache_hit,
+        })
+    }
+
+    /// Evaluates `FieldType<target_name, key_name>` / `target_name["key_name"]` indexed access.
+    pub fn eval_field_type(
+        &self,
+        target_name: &str,
+        key_name: &str,
+        extensions: Extensions,
+    ) -> Result<ResolvedFieldType, ComptimeTypeError> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let target_ty = self.lookup_target_ty(target_name).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(target_name) }
+        })?;
+        self.eval_field_type_ty(target_ty, key_name)
+    }
+
+    fn eval_field_type_ty(
+        &self,
+        target_ty: ComptimeType,
+        key_name: &str,
+    ) -> Result<ResolvedFieldType, ComptimeTypeError> {
+        let field_ty = self.arena.field_type(target_ty, key_name)?;
+        let ty_key = self
+            .arena
+            .key_of(field_ty)
+            .ok_or(ComptimeTypeError::ZirRegistrationFailed)?;
+        Ok(ResolvedFieldType {
+            ty: field_ty,
+            ty_key,
+            target: target_ty,
+            field_name: TextHead::of(key_name),
+        })
+    }
+
+    /// Evaluates any type-position comptime expression:
+    /// - `Partial<T>` / `Partial(T)`
+    /// - `Required<T>` / `Required(T)` (including nested `Required<Partial<User>>`)
+    /// - `Pick<T, "a", "b">` / `Pick<T, ["a", "b"]>` / `Pick(T, ...)`
+    /// - `Omit<T, "password">` / `Omit<T, ["password"]>` / `Omit(T, ...)`
+    /// - `KeyOf<T>` / `KeyOf(T)`
+    /// - `FieldType<T, "id">` / `FieldType(T, "id")` / `T["id"]` (including `Partial<User>["email"]`)
+    /// - `Diff<T>`, `SoaColumns<T>`, and user-registered `WrapGeneric` constructors.
+    pub fn eval_type_expr(
+        &mut self,
+        alias_name: &str,
+        expr: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        self.eval_type_expr_inner(alias_name, expr, edition, extensions, true)
+    }
+
+    fn eval_type_expr_inner(
+        &mut self,
+        alias_name: &str,
+        expr: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+        record_non_struct_alias: bool,
+    ) -> Result<ResolvedComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let mut clean_buf = LinearGuard::new(
+            CapVec::<u8>::new(),
+            move |v: CapVec<u8>| with alloc = alloc { v.free() },
+        );
+        strip_rust_comments(expr, &mut clean_buf)?;
+        let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
+        if trimmed.is_empty() {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) });
+        }
+
+        // 1. Indexed access `T["key"]` (including chained `Partial<User>["email"]`).
+        if let Some((base_expr, index_expr)) = split_indexed_access(trimmed) {
+            let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
+                ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
+            })?;
+            let target_ty = self.eval_nested_ty(base_expr, 1)?;
+            let field = self.eval_field_type_ty(target_ty, key_name)?;
+            if record_non_struct_alias {
+                self.register_alias(alias_name, field.ty)?;
+            }
+            return Ok(ResolvedComptimeType::FieldType(field));
+        }
+
+        // 2. Type constructor application `Head<args..>` or `Head(args..)`.
+        let Some((head, inner)) = split_type_app(trimmed) else {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+        };
+        let mut compact_head = LinearGuard::new(
+            CapVec::<u8>::new(),
+            move |v: CapVec<u8>| with alloc = alloc { v.free() },
+        );
+        normalize_path_head(head, &mut compact_head)?;
+        let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+        let short = canonical_builtin_head(norm_head);
+
+        let mut args = LinearGuard::new(
+            CapVec::<&str>::new(),
+            move |v: CapVec<&str>| with alloc = alloc { v.free() },
+        );
+        split_top_level_commas(inner, &mut args)?;
+
+        match short {
+            "KeyOf" => {
+                if args.len() != 1 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+                }
+                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let resolved = self.eval_key_of_ty(target_ty)?;
+                if record_non_struct_alias {
+                    self.register_alias(alias_name, resolved.ty)?;
+                }
+                Ok(ResolvedComptimeType::KeyOfEnum(resolved))
+            }
+            "FieldType" => {
+                if args.len() != 2 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+                }
+                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
+                    ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
+                })?;
+                let resolved = self.eval_field_type_ty(target_ty, key_name)?;
+                if record_non_struct_alias {
+                    self.register_alias(alias_name, resolved.ty)?;
+                }
+                Ok(ResolvedComptimeType::FieldType(resolved))
+            }
+            "Pick" | "Omit" => {
+                if args.len() < 2 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+                }
+                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let mut keys = LinearGuard::new(
+                    CapVec::<&str>::new(),
+                    move |v: CapVec<&str>| with alloc = alloc { v.free() },
+                );
+                parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                let hits_before = self.arena.cache_hits();
+                let synth_ty = if short == "Pick" {
+                    synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?
+                } else {
+                    synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?
+                };
+                let cache_hit = self.arena.cache_hits() > hits_before;
+                let resolved =
+                    self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)?;
+                let boxed = CapBox::try_new(resolved).map_err(|r| {
+                    r.value.drop_with(alloc);
+                    ComptimeTypeError::AllocFailed
+                })?;
+                Ok(ResolvedComptimeType::Struct(boxed))
+            }
+            _ => {
+                let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
+                    ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
+                })?;
+                if args.len() != 1 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) });
+                }
+                let target_ty = self.eval_nested_ty(args.as_slice()[0], 1)?;
+                let hits_before = self.arena.cache_hits();
+                let synth_ty = self.apply_struct_transform(transform, target_ty)?;
+                let cache_hit = self.arena.cache_hits() > hits_before;
+                let resolved =
+                    self.finish_resolved_struct(alias_name, synth_ty, cache_hit, edition, extensions)?;
+                let boxed = CapBox::try_new(resolved).map_err(|r| {
+                    r.value.drop_with(alloc);
+                    ComptimeTypeError::AllocFailed
+                })?;
+                Ok(ResolvedComptimeType::Struct(boxed))
+            }
+        }
+    }
+
+    /// Recursively evaluates a nested type expression inside a comptime call
+    /// (e.g. `Partial<User>` inside `Required<Partial<User>>` or `Omit<User, "password">`
+    /// inside `Omit<User, "password">["email"]`).
+    fn eval_nested_ty(
+        &mut self,
+        expr: &str,
+        depth: usize,
+    ) -> Result<ComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        if depth > MAX_TYPE_EXPR_DEPTH {
+            return Err(ComptimeTypeError::Synthesis(TypeSynthesisError::DepthLimitExceeded {
+                max_depth: MAX_TYPE_EXPR_DEPTH,
+            }));
+        }
+        let trimmed = expr.trim();
+        if trimmed.is_empty() {
+            return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(expr) });
+        }
+
+        if let Some((base_expr, index_expr)) = split_indexed_access(trimmed) {
+            let key_name = parse_quoted_key(index_expr).ok_or_else(|| {
+                ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
+            })?;
+            let base_ty = self.eval_nested_ty(base_expr, depth + 1)?;
+            return Ok(self.arena.field_type(base_ty, key_name)?);
+        }
+
+        if let Some((head, inner)) = split_type_app(trimmed) {
+            let mut compact_head = LinearGuard::new(
+                CapVec::<u8>::new(),
+                move |v: CapVec<u8>| with alloc = alloc { v.free() },
+            );
+            normalize_path_head(head, &mut compact_head)?;
+            let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+            let short = canonical_builtin_head(norm_head);
+            let mut args = LinearGuard::new(
+                CapVec::<&str>::new(),
+                move |v: CapVec<&str>| with alloc = alloc { v.free() },
+            );
+            split_top_level_commas(inner, &mut args)?;
+            return match short {
+                "KeyOf" => {
+                    if args.len() != 1 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    Ok(synthesize_key_of(&mut self.arena, target_ty)?)
+                }
+                "FieldType" => {
+                    if args.len() != 2 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let key_name = parse_quoted_key(args.as_slice()[1]).ok_or_else(|| {
+                        ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(trimmed) }
+                    })?;
+                    Ok(self.arena.field_type(target_ty, key_name)?)
+                }
+                "Pick" | "Omit" => {
+                    if args.len() < 2 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    let mut keys = LinearGuard::new(
+                        CapVec::<&str>::new(),
+                        move |v: CapVec<&str>| with alloc = alloc { v.free() },
+                    );
+                    parse_key_args(&args.as_slice()[1..], trimmed, &mut keys)?;
+                    if short == "Pick" {
+                        Ok(synthesize_pick(&mut self.arena, target_ty, keys.as_slice())?)
+                    } else {
+                        Ok(synthesize_omit(&mut self.arena, target_ty, keys.as_slice())?)
+                    }
+                }
+                _ => {
+                    let transform = self.lookup_registered_fn(norm_head).ok_or_else(|| {
+                        ComptimeTypeError::UnknownComptimeFn { name: TextHead::of(norm_head) }
+                    })?;
+                    if args.len() != 1 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr {
+                            expr: TextHead::of(trimmed),
+                        });
+                    }
+                    let target_ty = self.eval_nested_ty(args.as_slice()[0], depth + 1)?;
+                    self.apply_struct_transform(transform, target_ty)
+                }
+            };
+        }
+
+        self.lookup_target_ty(trimmed).ok_or_else(|| {
+            ComptimeTypeError::TargetNotReflectable { target_name: TextHead::of(trimmed) }
+        })
+    }
+
+    /// Returns `true` when `rhs` (after stripping comments) names a known comptime type
+    /// expression (`KeyOf`, `FieldType`, `Pick`, `Omit`, `T["k"]`, or a registered `comptime fn`).
+    fn is_known_comptime_type_expr(&self, rhs: &str) -> Result<bool, ComptimeTypeError>
+    using alloc: Alloc<'_>
+    {
+        let mut clean_buf = LinearGuard::new(
+            CapVec::<u8>::new(),
+            move |v: CapVec<u8>| with alloc = alloc { v.free() },
+        );
+        strip_rust_comments(rhs, &mut clean_buf)?;
+        let trimmed = core::str::from_utf8(clean_buf.as_slice()).unwrap_or("").trim();
+        if split_indexed_access(trimmed).is_some_and(|(_, idx)| parse_quoted_key(idx).is_some()) {
+            return Ok(true);
+        }
+        let Some((head, _)) = split_type_app(trimmed) else {
+            return Ok(false);
+        };
+        let mut compact_head = LinearGuard::new(
+            CapVec::<u8>::new(),
+            move |v: CapVec<u8>| with alloc = alloc { v.free() },
+        );
+        normalize_path_head(head, &mut compact_head)?;
+        let norm_head = core::str::from_utf8(compact_head.as_slice()).unwrap_or(head);
+        let short = canonical_builtin_head(norm_head);
+        Ok(matches!(short, "KeyOf" | "FieldType" | "Pick" | "Omit")
+            || self.lookup_registered_fn(norm_head).is_some())
+    }
+
+    /// Resolves any type-position comptime type alias directly from a lowered [`ZirView`],
+    /// supporting `Partial<T>`, `Required<T>`, `Pick<T, ...>`, `Omit<T, ...>`, `KeyOf<T>`,
+    /// `FieldType<T, "k">`, `T["k"]`, and call-syntax `Partial(T)`.
+    pub fn resolve_type_expr_alias(
+        &mut self,
+        view: ZirView<'_>,
+        alias_item: ItemIdx,
+    ) -> Result<ResolvedComptimeType, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(view.extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let Some((alias_name, rhs)) = extract_type_alias_rhs(view, alias_item) else {
+            return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
+        };
+        if !self.is_known_comptime_type_expr(rhs)? {
+            return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
+        }
+        self.eval_type_expr_inner(alias_name, rhs, view.edition, view.extensions, true)
+    }
+
+    /// Resolves a concrete struct-producing comptime type alias (`type UserPatch = Partial(User);`,
+    /// `type UserPatch = Partial<User>;`, `type PublicUser = Omit<User, "password">;`,
+    /// `type UserFull = Required<Partial<User>>;`) directly from a lowered [`ZirView`],
+    /// synthesizing its struct definition straight into a [`ZirSlab`].
+    pub fn resolve_type_alias(
+        &mut self,
+        view: ZirView<'_>,
+        alias_item: ItemIdx,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(view.extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        if let Some(call) = extract_comptime_type_alias(view, alias_item) {
+            let short = canonical_builtin_head(call.fn_name);
+            let is_simple_single_arg = !matches!(short, "Pick" | "Omit" | "KeyOf" | "FieldType")
+                && !call.arg_text.contains(',')
+                && !call.arg_text.contains('<')
+                && !call.arg_text.contains('(')
+                && !call.arg_text.contains('[')
+                && !call.arg_text.contains("//")
+                && !call.arg_text.contains("/*");
+            if is_simple_single_arg {
+                return self.eval_struct_call(
+                    call.alias_name,
+                    call.fn_name,
+                    call.arg_text,
+                    view.edition,
+                    view.extensions,
+                );
+            }
+        }
+        let Some((alias_name, rhs)) = extract_type_alias_rhs(view, alias_item) else {
+            return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
+        };
+        if !self.is_known_comptime_type_expr(rhs)? {
+            return Err(ComptimeTypeError::NotAComptimeTypeAlias { item: alias_item });
+        }
+        match self.eval_type_expr_inner(alias_name, rhs, view.edition, view.extensions, false)? {
+            ResolvedComptimeType::Struct(boxed) => Ok(boxed.into_inner()),
+            ResolvedComptimeType::KeyOfEnum(_) | ResolvedComptimeType::FieldType(_) => {
+                Err(ComptimeTypeError::ExpectedStructResult { expr: TextHead::of(rhs) })
+            }
+        }
+    }
+
+    /// Instantiates a blanket trait associated type (`impl<T: Reflect> HasPartial for T { type
+    /// Patch = Partial(T); }`) at a concrete reflected type `target_name`.
+    pub fn resolve_blanket_assoc_type(
+        &mut self,
+        trait_key: ItemKey,
+        assoc_name: Name,
+        alias_name: &str,
+        target_name: &str,
+        edition: SyntaxEdition,
+        extensions: Extensions,
+    ) -> Result<ResolvedComptimeStruct, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let blanket = self
+            .blanket_assocs
+            .as_slice()
+            .iter()
+            .copied()
+            .find(|b| b.trait_key == trait_key && b.assoc_name == assoc_name)
+            .ok_or(ComptimeTypeError::UnknownBlanketAssocType { trait_key, assoc_name })?;
+
+        if blanket.requires_reflect && self.arena.source_struct_by_name(target_name).is_none() {
+            return Err(ComptimeTypeError::TargetNotReflectable {
+                target_name: TextHead::of(target_name),
+            });
+        }
+
+        self.eval_struct_call(
+            alias_name,
+            blanket.fn_name.kept(),
+            target_name,
+            edition,
+            extensions,
+        )
+    }
+
+    /// Expands ALL `comptime for f in <Target>::FIELDS { ... }` blocks inside `impl_item` of
+    /// `view` directly into a validated first-class [`ZirSlab`], checking every interpolated
+    /// identifier and rejecting collisions within loops, across loops, and against explicit items.
+    pub fn resolve_impl_for_block(
+        &self,
+        view: ZirView<'_>,
+        impl_item: ItemIdx,
+    ) -> Result<ResolvedImplFor, ComptimeTypeError> using alloc: Alloc<'_> {
+        if !comptime_types_enabled(view.extensions) {
+            return Err(ComptimeTypeError::RequiresBlazeEdition);
+        }
+        let blocks = LinearGuard::new(
+            extract_comptime_for_blocks(view, impl_item),
+            move |v| with alloc = alloc { v.free() },
+        );
+        if blocks.as_slice().is_empty() {
+            return Err(ComptimeTypeError::NoComptimeForBlock { impl_item });
+        }
+
+        let explicit_items = LinearGuard::new(
+            extract_explicit_impl_items(view, impl_item, blocks.as_slice()),
+            move |v| with alloc = alloc { v.free() },
+        );
+
+        let mut expanded = LinearGuard::new(
+            ExpandedAssocList::new(),
+            move |list: ExpandedAssocList| list.drop_with(alloc),
+        );
+
+        let mut fallback_target = "";
+        for &block in blocks.as_slice() {
+            let target_name = block
+                .iter_target
+                .strip_suffix("::FIELDS")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ComptimeTypeError::UnsupportedIterable {
+                    iter_text: TextHead::of(block.iter_target),
+                })?;
+            if fallback_target.is_empty() {
+                fallback_target = target_name;
+            }
+
+            let target_ty = self
+                .arena
+                .source_struct_by_name(target_name)
+                .map(|entry| entry.ty)
+                .ok_or_else(|| ComptimeTypeError::TargetNotReflectable {
+                    target_name: TextHead::of(target_name),
+                })?;
+
+            let tmpl_items = LinearGuard::new(
+                extract_comptime_for_template_items(view, block),
+                move |v| with alloc = alloc { v.free() },
+            );
+
+            let mut templates = LinearGuard::new(
+                CapVec::<AssocItemTemplate<'_>>::new(),
+                move |v: CapVec<AssocItemTemplate<'_>>| with alloc = alloc { v.free() },
+            );
+            for item in tmpl_items.as_slice() {
+                templates
+                    .try_push(AssocItemTemplate {
+                        kind: item.kind,
+                        vis: item.vis,
+                        name_template: item.name_template,
+                        body_snippet: item.body_snippet,
+                    })
+                    .map_err(|_| ComptimeTypeError::AllocFailed)?;
+            }
+
+            expand_impl_for_into(
+                &self.arena,
+                target_ty,
+                block.loop_var,
+                templates.as_slice(),
+                explicit_items.as_slice(),
+                &mut expanded,
+            )?;
+        }
+
+        recompute_expansion_digest(&mut expanded);
+        let expanded_count = expanded.len();
+        let digest = expanded.digest();
+        let impl_receiver = extract_impl_receiver_name(view, impl_item).unwrap_or(fallback_target);
+        let slab = expand_impl_for_to_slab(impl_receiver, &expanded, view.edition, view.extensions)
+            .map_err(|_| ComptimeTypeError::ZirRegistrationFailed)?;
+
+        Ok(ResolvedImplFor { impl_item, expanded_count, digest, slab })
+    }
+}
+
+impl DropWith<Alloc<'_>> for ComptimeTypeResolver {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.arena.drop_with(alloc);
+        self.fns.drop_with(alloc);
+        self.blanket_assocs.drop_with(alloc);
+        self.alias_names.drop_with(alloc);
+        self.resolved_aliases.drop_with(alloc);
+    }
+}
+
+/// Strips Rust `//...` line comments and nested `/* ... */` block comments from `s` into `out`
+/// while preserving double-quoted string literals verbatim (replacing comments with a space so
+/// neighboring tokens stay separated).
+fn strip_rust_comments(s: &str, out: &mut CapVec<u8>) -> Result<(), ComptimeTypeError>
+using alloc: Alloc<'_>
+{
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut block_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if block_depth > 0 {
+            if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                block_depth = block_depth.saturating_add(1);
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                block_depth -= 1;
+                i += 2;
+                if block_depth == 0 {
+                    out.try_push(b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
+                }
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if in_str {
+            out.try_push(b).map_err(|_| ComptimeTypeError::AllocFailed)?;
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.try_push(b' ').map_err(|_| ComptimeTypeError::AllocFailed)?;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+        }
+        out.try_push(b).map_err(|_| ComptimeTypeError::AllocFailed)?;
+        i += 1;
+    }
+    if block_depth != 0 {
+        return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+    }
+    Ok(())
+}
+
+/// Normalizes optional whitespace around `::` in a type constructor path head
+/// (`blaze :: comptime :: Partial` -> `blaze::comptime::Partial`).
+fn normalize_path_head(head: &str, out: &mut CapVec<u8>) -> Result<(), ComptimeTypeError>
+using alloc: Alloc<'_>
+{
+    for (idx, seg) in head.split("::").enumerate() {
+        if idx > 0 {
+            out.try_extend_from_slice(b"::").map_err(|_| ComptimeTypeError::AllocFailed)?;
+        }
+        out.try_extend_from_slice(seg.trim().as_bytes())
+            .map_err(|_| ComptimeTypeError::AllocFailed)?;
+    }
+    Ok(())
+}
+
+/// Returns `true` when `head` is a syntactically valid Rust path head (supports `::`, optional
+/// whitespace around `::`, raw `r#ident`, and Unicode identifiers; refuses `dyn Fn`).
+fn is_valid_type_app_head(head: &str) -> bool {
+    let trimmed = head.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut saw_segment = false;
+    for (idx, seg) in trimmed.split("::").enumerate() {
+        let s = seg.trim();
+        if s.is_empty() {
+            // Allow leading `::foo` only at segment 0.
+            if idx == 0 {
+                continue;
+            }
+            return false;
+        }
+        if s.chars().any(char::is_whitespace) {
+            return false;
+        }
+        saw_segment = true;
+    }
+    saw_segment
+}
+
+/// Strips canonical built-in module prefixes (`blaze::comptime::` or `bstd::reflect::`).
+#[inline]
+fn strip_builtin_prefix(fn_name: &str) -> Option<&str> {
+    fn_name
+        .strip_prefix("blaze::comptime::")
+        .or_else(|| fn_name.strip_prefix("bstd::reflect::"))
+}
+
+/// Returns the short built-in name if `fn_name` is bare or prefixed with `blaze::comptime::` /
+/// `bstd::reflect::` (never stripping unrelated module paths like `bogus::Partial`).
+#[inline]
+fn canonical_builtin_head(fn_name: &str) -> &str {
+    strip_builtin_prefix(fn_name).unwrap_or(fn_name)
+}
+
+/// Extracts `(alias_name, rhs_text)` from a lowered `ItemKind::Type` item in `view`
+/// (supports `Partial<User>`, `Omit<User, "password">`, `FieldType<User, "id">`, `User["id"]`,
+/// `KeyOf<User>`, `Required<Partial<User>>`, and call syntax `Partial(User)`).
+fn extract_type_alias_rhs<'a>(view: ZirView<'a>, item: ItemIdx) -> Option<(&'a str, &'a str)> {
+    if view.extensions.is_none() {
+        return None;
+    }
+    let idx = usize::try_from(item.0).ok()?;
+    if ItemKind::from_byte(*view.item_kind.get(idx)?) != Some(ItemKind::Type) {
+        return None;
+    }
+    let toks = *view.item_tokens.get(idx)?;
+    let start = usize::try_from(toks.start).ok()?;
+    let end = usize::try_from(toks.end).ok()?;
+    if end <= start || end > view.token_ranges.len() {
+        return None;
+    }
+
+    // Locate top-level `type` keyword (skipping outer attributes `#[...]`).
+    let mut type_kw = None;
+    let mut attr_depth = 0u32;
+    for t in start..end {
+        match view.raw_token_text(t) {
+            "[" | "(" | "{" => attr_depth = attr_depth.saturating_add(1),
+            "]" | ")" | "}" => attr_depth = attr_depth.saturating_sub(1),
+            "type" if attr_depth == 0 => {
+                type_kw = Some(t);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let after_type = type_kw? + 1;
+
+    // Locate top-level `=` outside delimiters and `<...>`.
+    let mut eq_at = None;
+    let mut delim_depth = 0u32;
+    let mut angle_depth = 0u32;
+    let mut prev = "";
+    for t in after_type..end {
+        let tok = view.raw_token_text(t);
+        match tok {
+            "[" | "(" | "{" => delim_depth = delim_depth.saturating_add(1),
+            "]" | ")" | "}" => delim_depth = delim_depth.saturating_sub(1),
+            "<" if delim_depth == 0 => angle_depth = angle_depth.saturating_add(1),
+            ">" if delim_depth == 0 && prev != "-" && prev != "=" => {
+                angle_depth = angle_depth.saturating_sub(1);
+            }
+            "=" if delim_depth == 0 && angle_depth == 0 => {
+                eq_at = Some(t);
+                break;
+            }
+            _ => {}
+        }
+        prev = tok;
+    }
+    let rhs_start = eq_at? + 1;
+    if rhs_start >= end {
+        return None;
+    }
+
+    // Scan RHS up to top-level `;` or `where`.
+    let mut rhs_end = end;
+    let mut r_delim = 0u32;
+    let mut r_angle = 0u32;
+    let mut r_prev = "";
+    for t in rhs_start..end {
+        let tok = view.raw_token_text(t);
+        match tok {
+            "[" | "(" | "{" => r_delim = r_delim.saturating_add(1),
+            "]" | ")" | "}" => r_delim = r_delim.saturating_sub(1),
+            "<" if r_delim == 0 => r_angle = r_angle.saturating_add(1),
+            ">" if r_delim == 0 && r_prev != "-" && r_prev != "=" => {
+                r_angle = r_angle.saturating_sub(1);
+            }
+            ";" | "where" if r_delim == 0 && r_angle == 0 => {
+                rhs_end = t;
+                break;
+            }
+            _ => {}
+        }
+        r_prev = tok;
+    }
+    if rhs_end <= rhs_start {
+        return None;
+    }
+
+    let lo = usize::try_from(view.token_ranges[rhs_start].start).ok()?;
+    let hi = usize::try_from(view.token_ranges[rhs_end - 1].end).ok()?;
+    let rhs = core::str::from_utf8(view.strings.get(lo..hi)?).ok()?.trim();
+    if rhs.is_empty() {
+        return None;
+    }
+    Some((view.item_name_text(idx), rhs))
+}
+
+/// Parses a single double-quoted field key literal (`"email"` -> `Some("email")`), rejecting
+/// unquoted tokens or unescaped quotes/backslashes.
+fn parse_quoted_key(s: &str) -> Option<&str> {
+    let t = s.trim();
+    let inner = t.strip_prefix('"')?.strip_suffix('"')?;
+    if inner.bytes().any(|b| b == b'"' || b == b'\\') {
+        return None;
+    }
+    Some(inner)
+}
+
+/// Splits top-level comma-separated arguments inside `<...>` / `(...)` / `[...]`, respecting
+/// nested delimiters and double-quoted string literals.
+fn split_top_level_commas<'a>(
+    s: &'a str,
+    out: &mut CapVec<&'a str>,
+) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+    let bytes = s.as_bytes();
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'<' => angle = angle.saturating_add(1),
+            b'>' => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                if prev != b'-' && prev != b'=' {
+                    if angle == 0 {
+                        return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+                    }
+                    angle -= 1;
+                }
+            }
+            b'(' => paren = paren.saturating_add(1),
+            b')' => {
+                if paren == 0 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+                }
+                paren -= 1;
+            }
+            b'[' => bracket = bracket.saturating_add(1),
+            b']' => {
+                if bracket == 0 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+                }
+                bracket -= 1;
+            }
+            b'{' => brace = brace.saturating_add(1),
+            b'}' => {
+                if brace == 0 {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+                }
+                brace -= 1;
+            }
+            b',' if angle == 0 && paren == 0 && bracket == 0 && brace == 0 => {
+                let seg = s[start..i].trim();
+                if seg.is_empty() {
+                    return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+                }
+                out.try_push(seg).map_err(|_| ComptimeTypeError::AllocFailed)?;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+
+    if in_str || angle != 0 || paren != 0 || bracket != 0 || brace != 0 {
+        return Err(ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(s) });
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.try_push(tail).map_err(|_| ComptimeTypeError::AllocFailed)?;
+    }
+    Ok(())
+}
+
+/// Parses `Pick`/`Omit` key arguments in either variadic form (`"id", "email"`) or bracketed
+/// list form (`["id", "email"]`).
+fn parse_key_args<'a>(
+    raw_args: &[&'a str],
+    full_expr: &str,
+    out: &mut CapVec<&'a str>,
+) -> Result<(), ComptimeTypeError> using alloc: Alloc<'_> {
+    if raw_args.len() == 1 {
+        let single = raw_args[0].trim();
+        if let Some(inner) = single.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            let mut items = LinearGuard::new(
+                CapVec::<&str>::new(),
+                move |v: CapVec<&str>| with alloc = alloc { v.free() },
+            );
+            split_top_level_commas(inner, &mut items)?;
+            for &item in items.as_slice() {
+                let key = parse_quoted_key(item).ok_or_else(|| {
+                    ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(full_expr) }
+                })?;
+                out.try_push(key).map_err(|_| ComptimeTypeError::AllocFailed)?;
+            }
+            return Ok(());
+        }
+    }
+    for &arg in raw_args {
+        let key = parse_quoted_key(arg).ok_or_else(|| {
+            ComptimeTypeError::InvalidTypeExpr { expr: TextHead::of(full_expr) }
+        })?;
+        out.try_push(key).map_err(|_| ComptimeTypeError::AllocFailed)?;
+    }
+    Ok(())
+}
+
+/// Splits a trailing indexed-access expression `Base["key"]` into `("Base", "\"key\"")`.
+fn split_indexed_access(expr: &str) -> Option<(&str, &str)> {
+    let t = expr.trim();
+    let bytes = t.as_bytes();
+    if bytes.last() != Some(&b']') {
+        return None;
+    }
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut angle = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut open_idx: Option<usize> = None;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'<' => angle = angle.saturating_add(1),
+            b'>' => {
+                let prev = if i > 0 { bytes[i - 1] } else { 0 };
+                if prev != b'-' && prev != b'=' {
+                    if angle == 0 {
+                        return None;
+                    }
+                    angle -= 1;
+                }
+            }
+            b'(' => paren = paren.saturating_add(1),
+            b')' => {
+                if paren == 0 {
+                    return None;
+                }
+                paren -= 1;
+            }
+            b'{' => brace = brace.saturating_add(1),
+            b'}' => {
+                if brace == 0 {
+                    return None;
+                }
+                brace -= 1;
+            }
+            b'[' => {
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 {
+                    open_idx = Some(i);
+                }
+                bracket = bracket.saturating_add(1);
+            }
+            b']' => {
+                if bracket == 0 {
+                    return None;
+                }
+                bracket -= 1;
+                if angle == 0 && paren == 0 && bracket == 0 && brace == 0 && i + 1 < bytes.len() {
+                    open_idx = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    let open = open_idx?;
+    if open == 0 || in_str || angle != 0 || paren != 0 || bracket != 0 || brace != 0 {
+        return None;
+    }
+    let base = t[..open].trim();
+    let index = t[open + 1..t.len() - 1].trim();
+    if base.is_empty() || index.is_empty() {
+        return None;
+    }
+    Some((base, index))
+}
+
+/// Splits a type application `Head<Inner>` or `Head(Inner)` into `("Head", "Inner")` when the
+/// opening delimiter closes cleanly at the very end of `expr`.
+fn split_type_app(expr: &str) -> Option<(&str, &str)> {
+    let t = expr.trim();
+    let bytes = t.as_bytes();
+    let mut open_pos = None;
+    let mut open_delim = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'<' || b == b'(' {
+            open_pos = Some(i);
+            open_delim = b;
+            break;
+        }
+        if matches!(b, b'>' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b',' | b';' | b'=') {
+            return None;
+        }
+    }
+    let open = open_pos?;
+    let close_delim = if open_delim == b'<' { b'>' } else { b')' };
+    if bytes.last() != Some(&close_delim) {
+        return None;
+    }
+
+    let head = t[..open].trim();
+    if !is_valid_type_app_head(head) {
+        return None;
+    }
+
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (i, &b) in bytes[open..].iter().enumerate() {
+        let abs_i = open + i;
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_str = true;
+            continue;
+        }
+        if b == open_delim {
+            depth += 1;
+        } else if b == close_delim {
+            let prev = if abs_i > 0 { bytes[abs_i - 1] } else { 0 };
+            if close_delim == b'>' && (prev == b'-' || prev == b'=') {
+                continue;
+            }
+            if depth == 0 {
+                return None;
+            }
+            depth -= 1;
+            if depth == 0 && abs_i + 1 != bytes.len() {
+                return None;
+            }
+        }
+    }
+    if in_str || depth != 0 {
+        return None;
+    }
+    Some((head, t[open + 1..t.len() - 1].trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_comptime::{FieldDesc, IdentError, ImplForError, PrimType, StructRepr, TypeExprKind};
+    use blaze_zir::lower_file;
+    use edition::{BlazeEdition, Edition};
+
+    use super::*;
+
+    fn test_alloc() -> Alloc<'static> {
+        blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn end_to_end_partial_blanket_assoc_soa_and_impl_for_expansion() {
+        let alloc = test_alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            type UserPatch = Partial(User);
+            type ParticleCols = SoaColumns(Particle);
+            impl<T: Reflect> HasPartial for T {
+                type Patch = Partial(T);
+            }
+            impl User {
+                pub fn count(&self) -> usize { 2 }
+                comptime for f in User::FIELDS {
+                    pub fn {f.name}(&self) -> &f.ty { &self.[f] }
+                    pub fn set_{f.name}(&mut self, val: f.ty) { self.[f] = val; }
+                }
+            }
+        "#;
+
+        with alloc = alloc {
+            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let view = file.view();
+
+            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
+            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            let f32_ty = resolver.arena.prim(PrimType::F32).unwrap();
+            let bool_ty = resolver.arena.prim(PrimType::Bool).unwrap();
+
+            resolver
+                .arena
+                .register_source_struct(
+                    "User",
+                    TypeKey::of_named("app::User"),
+                    StructRepr::Rust,
+                    &[
+                        FieldDesc::pub_field("id", u64_ty),
+                        FieldDesc::pub_field("active", bool_ty),
+                    ],
+                )
+                .unwrap();
+            resolver
+                .arena
+                .register_source_struct(
+                    "Particle",
+                    TypeKey::of_named("sim::Particle"),
+                    StructRepr::C,
+                    &[
+                        FieldDesc::pub_field("x", f32_ty),
+                        FieldDesc::pub_field("y", f32_ty),
+                    ],
+                )
+                .unwrap();
+
+            // 1. Concrete `type UserPatch = Partial(User);`
+            let patch = resolver.resolve_type_alias(view, ItemIdx(0)).expect("UserPatch");
+            assert!(!patch.cache_hit);
+            assert_eq!(patch.field_count, 2);
+            assert_eq!(patch.slab.file.item_name_text(0), "UserPatch");
+            assert_eq!(patch.slab.file.item_name_text(1), "id");
+            assert_eq!(patch.slab.file.item_name_text(2), "active");
+            let synth_entry = resolver.arena.get_synthesized(patch.struct_key).unwrap();
+            let synth_fields = resolver.arena.synthesized_fields(synth_entry);
+            assert_eq!(resolver.arena.kind_of(synth_fields[0].ty), Some(TypeExprKind::OptionOf(u64_ty)));
+            assert_eq!(resolver.arena.kind_of(synth_fields[1].ty), Some(TypeExprKind::OptionOf(bool_ty)));
+
+            // 2. Blanket trait associated type `impl<T: Reflect> HasPartial for T { type Patch = Partial(T); }`
+            let has_partial = ItemKey(0x1111_2222_3333_4444);
+            let patch_name = Name::of("Patch");
+            resolver
+                .register_blanket_assoc_type(has_partial, patch_name, "Partial", true)
+                .unwrap();
+            let blanket_patch = resolver
+                .resolve_blanket_assoc_type(
+                    has_partial,
+                    patch_name,
+                    "UserHasPartialPatch",
+                    "User",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("blanket <User as HasPartial>::Patch");
+            // Exact same deterministic SynthesizedStructKey & ItemKey -> cache hit!
+            assert!(blanket_patch.cache_hit);
+            assert_eq!(blanket_patch.struct_key, patch.struct_key);
+            assert_eq!(blanket_patch.item_key, patch.item_key);
+            assert_eq!(resolver.arena.cache_hits(), 1);
+
+            // Non-Reflect target refused cleanly.
+            let non_reflect = resolver.resolve_blanket_assoc_type(
+                has_partial,
+                patch_name,
+                "OpaquePatch",
+                "Opaque",
+                Edition::Edition2024,
+                ext,
+            );
+            assert!(matches!(non_reflect, Err(ComptimeTypeError::TargetNotReflectable { .. })));
+
+            // 3. `type ParticleCols = SoaColumns(Particle);`
+            let cols = resolver.resolve_type_alias(view, ItemIdx(1)).expect("ParticleCols");
+            assert_eq!(cols.field_count, 2);
+            assert_eq!(cols.slab.file.item_name_text(0), "ParticleCols");
+            let cols_entry = resolver.arena.get_synthesized(cols.struct_key).unwrap();
+            let cols_fields = resolver.arena.synthesized_fields(cols_entry);
+            assert_eq!(resolver.arena.kind_of(cols_fields[0].ty), Some(TypeExprKind::VecOf(f32_ty)));
+            assert_eq!(resolver.arena.kind_of(cols_fields[1].ty), Some(TypeExprKind::VecOf(f32_ty)));
+
+            // 4. `comptime for f in User::FIELDS { ... }` expands directly into validated ZirSlab!
+            let impl_idx = (0..view.item_kind.len())
+                .rev()
+                .find(|&i| view.item_kind[i] == ItemKind::Impl as u8)
+                .expect("impl User");
+            let expanded = resolver
+                .resolve_impl_for_block(view, ItemIdx(impl_idx as u32))
+                .expect("expand impl User");
+            assert_eq!(expanded.expanded_count, 4);
+            expanded.slab.view().validate().expect("valid expanded ZIR");
+            assert_eq!(expanded.slab.file.item_name_text(1), "id");
+            assert_eq!(expanded.slab.file.item_name_text(2), "set_id");
+            assert_eq!(expanded.slab.file.item_name_text(3), "active");
+            assert_eq!(expanded.slab.file.item_name_text(4), "set_active");
+
+            // 5. Unrelated qualified path `bogus::Partial(User)` is refused (never hijacks built-in).
+            let bogus_err = resolver.eval_struct_call(
+                "Bogus",
+                "bogus::Partial",
+                "User",
+                Edition::Edition2024,
+                ext,
+            );
+            assert!(matches!(bogus_err, Err(ComptimeTypeError::UnknownComptimeFn { .. })));
+
+            // 6. Plain Rust `edition = "2024"` (`Extensions::NONE`) is strictly rejected/unaffected.
+            let plain_file =
+                lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
+                    .expect("plain Rust");
+            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0));
+            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+
+            plain_file.drop_with(alloc);
+            expanded.drop_with(alloc);
+            cols.drop_with(alloc);
+            blanket_patch.drop_with(alloc);
+            patch.drop_with(alloc);
+            resolver.drop_with(alloc);
+            file.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn impl_for_expands_multiple_loops_preserves_receiver_and_catches_cross_loop_collisions() {
+        let alloc = test_alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+
+        // Two non-colliding `comptime for` loops inside `impl Wrapper` iterating `User::FIELDS`.
+        let src_multi = br#"
+            impl Wrapper {
+                comptime for f in User::FIELDS {
+                    pub fn {f.name}(&self) -> &f.ty { &self.inner.[f] }
+                }
+                comptime for f in User::FIELDS {
+                    pub fn set_{f.name}(&mut self, v: f.ty) { self.inner.[f] = v; }
+                }
+            }
+        "#;
+
+        // Cross-loop collision: second loop emits `{f.name}` again.
+        let src_cross_col = br#"
+            impl Wrapper {
+                comptime for f in User::FIELDS {
+                    pub fn {f.name}(&self) -> &f.ty { &self.inner.[f] }
+                }
+                comptime for f in User::FIELDS {
+                    pub fn {f.name}(&self) -> &f.ty { &self.inner.[f] }
+                }
+            }
+        "#;
+
+        with alloc = alloc {
+            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
+            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            resolver
+                .arena
+                .register_source_struct(
+                    "User",
+                    TypeKey::of_named("app::User"),
+                    StructRepr::Rust,
+                    &[FieldDesc::pub_field("id", u64_ty)],
+                )
+                .unwrap();
+
+            let f_multi = lower_file(src_multi, Edition::Edition2024, ext).expect("lower multi");
+            let res = resolver.resolve_impl_for_block(f_multi.view(), ItemIdx(0)).unwrap();
+            assert_eq!(res.expanded_count, 2);
+            assert_eq!(res.slab.file.item_name_text(0), "Wrapper");
+            assert_eq!(res.slab.file.item_name_text(1), "id");
+            assert_eq!(res.slab.file.item_name_text(2), "set_id");
+
+            let f_col =
+                lower_file(src_cross_col, Edition::Edition2024, ext).expect("lower cross col");
+            let err = resolver.resolve_impl_for_block(f_col.view(), ItemIdx(0)).unwrap_err();
+            assert!(matches!(
+                err,
+                ComptimeTypeError::ImplFor(ImplForError::CollidingMethodName {
+                    method_name,
+                    first_field,
+                    second_field,
+                }) if method_name.kept() == "id"
+                    && first_field.kept() == "id"
+                    && second_field.kept() == "id"
+            ));
+
+            f_col.drop_with(alloc);
+            res.drop_with(alloc);
+            f_multi.drop_with(alloc);
+            resolver.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn impl_for_rejects_colliding_and_invalid_method_names_end_to_end() {
+        let alloc = test_alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+
+        // Collision with an explicit method `id` on `impl User`.
+        let src_collision = br#"
+            impl User {
+                pub fn id(&self) -> u64 { 0 }
+                comptime for f in User::FIELDS {
+                    pub fn {f.name}(&self) -> &f.ty { &self.[f] }
+                }
+            }
+        "#;
+
+        // Invalid generated method name starting with digit (`{f.index}_get`).
+        let src_invalid = br#"
+            impl User {
+                comptime for f in User::FIELDS {
+                    pub fn {f.index}_get(&self) -> &f.ty { &self.[f] }
+                }
+            }
+        "#;
+
+        with alloc = alloc {
+            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
+            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            resolver
+                .arena
+                .register_source_struct(
+                    "User",
+                    TypeKey::of_named("app::User"),
+                    StructRepr::Rust,
+                    &[FieldDesc::pub_field("id", u64_ty)],
+                )
+                .unwrap();
+
+            let file_col = lower_file(src_collision, Edition::Edition2024, ext).expect("lower col");
+            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0));
+            assert!(matches!(
+                err_col,
+                Err(ComptimeTypeError::ImplFor(ImplForError::CollidingExistingMethod {
+                    method_name,
+                    field_name,
+                })) if method_name.kept() == "id" && field_name.kept() == "id"
+            ));
+
+            let file_bad = lower_file(src_invalid, Edition::Edition2024, ext).expect("lower bad");
+            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0));
+            assert!(matches!(
+                err_bad,
+                Err(ComptimeTypeError::ImplFor(ImplForError::InvalidGeneratedIdent {
+                    reason: IdentError::InvalidStart { ch: '0' },
+                    ..
+                }))
+            ));
+
+            file_col.drop_with(alloc);
+            file_bad.drop_with(alloc);
+            resolver.drop_with(alloc);
+        }
+    }
+
+    #[test]
+    fn type_position_keyof_field_type_indexed_access_pick_omit_partial_and_required() {
+        let alloc = test_alloc();
+        let ext = BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            type PublicUser = Omit<User, "password">;
+            type UserPatch = Partial<User>;
+            type UserId = FieldType<User, "id">;
+            type UserSummary = Pick<User, "id", "email">;
+            type UserFull = Required<Partial<User>>;
+            type UserKeys = KeyOf<User>;
+        "#;
+
+        with alloc = alloc {
+            let file = lower_file(src, Edition::Edition2024, ext).expect("lower Blaze file");
+            let view = file.view();
+
+            let mut resolver = ComptimeTypeResolver::with_builtins().unwrap();
+            let u64_ty = resolver.arena.prim(PrimType::U64).unwrap();
+            let str_ty = resolver.arena.string().unwrap();
+            let bool_ty = resolver.arena.prim(PrimType::Bool).unwrap();
+            let opt_str_ty = resolver.arena.option_of(str_ty).unwrap();
+
+            let user_ty = resolver
+                .arena
+                .register_source_struct(
+                    "User",
+                    TypeKey::of_named("app::User"),
+                    StructRepr::Rust,
+                    &[
+                        FieldDesc::pub_field("id", u64_ty),
+                        FieldDesc::pub_field("email", str_ty),
+                        FieldDesc::private_field("password", str_ty),
+                        FieldDesc::pub_field("active", bool_ty),
+                    ],
+                )
+                .unwrap();
+
+            // 1. `type PublicUser = Omit<User, "password">;`
+            let public_user = resolver.resolve_type_alias(view, ItemIdx(0)).expect("PublicUser");
+            assert_eq!(public_user.field_count, 3);
+            assert_eq!(public_user.slab.file.item_name_text(0), "PublicUser");
+            assert_eq!(public_user.slab.file.item_name_text(1), "id");
+            assert_eq!(public_user.slab.file.item_name_text(2), "email");
+            assert_eq!(public_user.slab.file.item_name_text(3), "active");
+
+            // 2. `type UserPatch = Partial<User>;`
+            let user_patch = resolver.resolve_type_alias(view, ItemIdx(1)).expect("UserPatch");
+            assert_eq!(user_patch.field_count, 4);
+            assert_eq!(user_patch.slab.file.item_name_text(0), "UserPatch");
+
+            // 3. `type UserId = FieldType<User, "id">;`
+            let user_id = resolver.resolve_type_expr_alias(view, ItemIdx(2)).expect("UserId");
+            assert!(matches!(
+                user_id,
+                ResolvedComptimeType::FieldType(f) if f.ty == u64_ty && f.field_name.kept() == "id"
+            ));
+
+            // 4. `type UserSummary = Pick<User, "id", "email">;`
+            let summary = resolver.resolve_type_alias(view, ItemIdx(3)).expect("UserSummary");
+            assert_eq!(summary.field_count, 2);
+            assert_eq!(summary.slab.file.item_name_text(1), "id");
+            assert_eq!(summary.slab.file.item_name_text(2), "email");
+
+            // 5. `type UserFull = Required<Partial<User>>;` -> exact structural inverse of Partial!
+            let full = resolver.resolve_type_alias(view, ItemIdx(4)).expect("UserFull");
+            assert_eq!(full.field_count, 4);
+            assert!(resolver.arena.structurally_equal_fields(full.ty, user_ty));
+
+            // 6. `type UserKeys = KeyOf<User>;` -> compact 1-byte #[repr(u8)] enum.
+            let keys = resolver.resolve_type_expr_alias(view, ItemIdx(5)).expect("UserKeys");
+            assert!(matches!(
+                keys,
+                ResolvedComptimeType::KeyOfEnum(en)
+                    if en.repr == EnumRepr::U8 && en.variant_count == 4
+            ));
+
+            // 7. Indexed access `User["email"]`, chained `Partial<User>["email"]`, and alias
+            //    chaining `UserPatch["email"]` + `Required<UserPatch>` + `Pick<User, ["id", "email"]>`.
+            let indexed_email = resolver
+                .eval_type_expr("UserEmail", "User[\"email\"]", Edition::Edition2024, ext)
+                .expect("User[\"email\"]");
+            assert!(matches!(
+                indexed_email,
+                ResolvedComptimeType::FieldType(f) if f.ty == str_ty
+            ));
+
+            let partial_email = resolver
+                .eval_type_expr(
+                    "PatchEmail",
+                    "Partial<User>[\"email\"]",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("Partial<User>[\"email\"]");
+            assert!(matches!(
+                partial_email,
+                ResolvedComptimeType::FieldType(f) if f.ty == opt_str_ty
+            ));
+
+            let alias_req = resolver
+                .eval_required("RestoredUser", "UserPatch", Edition::Edition2024, ext)
+                .expect("Required<UserPatch>");
+            assert!(resolver.arena.structurally_equal_fields(alias_req.ty, user_ty));
+
+            let bracket_pick = resolver
+                .eval_type_expr(
+                    "BracketPick",
+                    "Pick<User, [\"id\", \"email\"]>",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("Pick<User, [\"id\", \"email\"]>");
+            assert!(matches!(
+                &bracket_pick,
+                ResolvedComptimeType::Struct(s) if s.field_count == 2 && s.cache_hit
+            ));
+
+            // 8. Misspelled key `"emial"` rejected with diagnostic suggesting `"email"`.
+            let typo = resolver
+                .eval_type_expr("BadField", "User[\"emial\"]", Edition::Edition2024, ext)
+                .unwrap_err();
+            assert!(matches!(
+                typo,
+                ComptimeTypeError::Synthesis(TypeSynthesisError::UnknownFieldKey {
+                    suggestion: Some(hint),
+                    ..
+                }) if hint.kept() == "email"
+            ));
+
+            // 9. Comments inside RHS, >64-byte alias names, non-leaking failed `resolve_type_alias`,
+            //    and unbalanced delimiter rejection.
+            let commented = resolver
+                .eval_type_expr(
+                    "CommentedPublicUser",
+                    "Omit<User, /* secret */ \"password\">",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .expect("commented Omit");
+            assert!(matches!(&commented, ResolvedComptimeType::Struct(s) if s.field_count == 3));
+
+            let long_alias =
+                "VeryLongPublicUserAliasNameExceedingSixtyFourBytesToProveNoTruncationHappens";
+            let long_res = resolver
+                .eval_omit(long_alias, "User", &["password"], Edition::Edition2024, ext)
+                .expect("long alias");
+            let long_email = resolver
+                .eval_field_type(long_alias, "email", ext)
+                .expect("lookup >64-byte alias");
+            assert_eq!(long_email.ty, str_ty);
+
+            // `resolve_type_alias` on `type UserKeys = KeyOf<User>;` returns ExpectedStructResult
+            // and must NOT register `"UserKeys"` as an alias on error.
+            let fresh_src = b"type LeakedCheckKeys = KeyOf<User>;";
+            let fresh_file = lower_file(fresh_src, Edition::Edition2024, ext).expect("lower keys");
+            let non_struct_err = resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0));
+            assert!(matches!(non_struct_err, Err(ComptimeTypeError::ExpectedStructResult { .. })));
+            assert!(resolver.lookup_target_ty("LeakedCheckKeys").is_none());
+
+            // Malformed unbalanced delimiters return InvalidTypeExpr, not TargetNotReflectable.
+            let bad_delim = resolver.eval_type_expr(
+                "BadDelim",
+                "User)>[\"id\"]",
+                Edition::Edition2024,
+                ext,
+            );
+            assert!(matches!(bad_delim, Err(ComptimeTypeError::InvalidTypeExpr { .. })));
+
+            // 10. Plain Rust (`Extensions::NONE`) strictly rejected.
+            let plain_err = resolver.eval_type_expr(
+                "PlainOmit",
+                "Omit<User, \"password\">",
+                Edition::Edition2024,
+                Extensions::NONE,
+            );
+            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+
+            fresh_file.drop_with(alloc);
+            long_res.drop_with(alloc);
+            commented.drop_with(alloc);
+            bracket_pick.drop_with(alloc);
+            alias_req.drop_with(alloc);
+            partial_email.drop_with(alloc);
+            indexed_email.drop_with(alloc);
+            keys.drop_with(alloc);
+            full.drop_with(alloc);
+            summary.drop_with(alloc);
+            user_id.drop_with(alloc);
+            user_patch.drop_with(alloc);
+            public_user.drop_with(alloc);
+            resolver.drop_with(alloc);
+            file.drop_with(alloc);
+        }
+    }
+}

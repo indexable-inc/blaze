@@ -30,17 +30,16 @@ use crate::policy::{
 
 /// Unwraps a `Result<T, E>` without requiring `E: core::fmt::Debug` (zero `core::fmt`) and
 /// preserving linear `T` values without dropping them through a non-linear generic.
-macro_rules! ok {
-    ($res:expr) => {
-        match $res {
-            Ok(v) => v,
-            Err(e) => {
-                let mut msg = FixedString::<256>::new();
-                Show::show(&e, &mut msg);
-                panic!("unexpected Err: {}", msg.as_str());
-            }
+#[track_caller]
+fn ok<T, E: Show>(#[blaze::consumes] res: Result<T, E>) -> T {
+    match res {
+        Ok(v) => v,
+        Err(e) => {
+            let mut msg = FixedString::<256>::new();
+            Show::show(&e, &mut msg);
+            panic!("unexpected Err: {}", msg.as_str());
         }
-    };
+    }
 }
 
 /// Unwraps an expected `Err(E)` without requiring `T: core::fmt::Debug` (for non-linear `T`).
@@ -54,16 +53,18 @@ fn must_err<T, E>(res: Result<T, E>) -> E {
 
 /// Unwraps an expected `Err(E)` when `T` is a linear type (`DropWith`), consuming `Ok(v)` via
 /// `free(alloc)` before panicking so linear checking passes cleanly.
-macro_rules! must_err_linear {
-    ($res:expr, $alloc:expr) => {
-        match $res {
-            Ok(v) => {
-                v.free($alloc);
-                panic!("expected Err, got Ok");
-            }
-            Err(e) => e,
+#[track_caller]
+fn must_err_manifest<'id, 'a>(
+    res: Result<crate::manifest::VerifiedCapManifest<'id>, ManifestError>,
+    alloc: &BrandedAlloc<'id, Alloc<'a>>,
+) -> ManifestError {
+    match res {
+        Ok(v) => {
+            v.free(alloc);
+            panic!("expected Err, got Ok");
         }
-    };
+        Err(e) => e,
+    }
 }
 
 /// Runs `f` with a leak-checked [`Counting`] allocator wrapped in [`Erased`] + [`BrandedAlloc`],
@@ -82,13 +83,13 @@ fn run_leak_checked<R>(f: impl for<'id, 'a> FnOnce(&BrandedAlloc<'id, Alloc<'a>>
 fn fs_segment_boundary_traversal_and_sensitive_paths() {
     run_leak_checked(|alloc| {
         let mut policy = LinearGuard::new(
-            ok!(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
+            ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
         // Explicit deny on `/app/data/private` (deny beats allow).
-        ok!(policy.deny_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/app/data/private")), alloc));
+        ok(policy.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app/data/private")), alloc));
 
-        let cloned = ok!(policy.try_clone_in(alloc));
+        let cloned = ok(policy.try_clone_in(alloc));
         let table = match CrateCapabilityTable::new(CrateId::ROOT, "main", cloned) {
             Ok(t) => t,
             Err((p, _)) => {
@@ -138,11 +139,11 @@ fn fs_segment_boundary_traversal_and_sensitive_paths() {
             CapabilityPolicy::remote_run_default(),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
-        ok!(root_allowed.allow_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
+        ok(root_allowed.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
         let t2 = match CrateCapabilityTable::new(
             CrateId::ROOT,
             "main",
-            ok!(root_allowed.try_clone_in(alloc)),
+            ok(root_allowed.try_clone_in(alloc)),
         ) {
             Ok(t) => t,
             Err((p, _)) => {
@@ -187,43 +188,43 @@ fn cloud_metadata_ips_and_secret_env_blocking() {
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
         // Grant broad 169.254.0.0/16 and *.google.internal — metadata endpoints MUST still be denied!
-        ok!(policy.allow_net(
+        ok(policy.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::CidrV4(ok!(CidrV4::new([169, 254, 0, 0], 16))),
+                HostPattern::CidrV4(ok(CidrV4::new([169, 254, 0, 0], 16))),
                 PortRange::any(),
             ),
             alloc,
         ));
-        ok!(policy.allow_net(
+        ok(policy.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::SuffixDomain(ok!(FixedHost::from_suffix_domain("google.internal"))),
+                HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain("google.internal"))),
                 PortRange::any(),
             ),
             alloc,
         ));
-        ok!(policy.allow_net(
+        ok(policy.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::ExactHost(ok!(FixedHost::from_host("fd00:ec2::254"))),
+                HostPattern::ExactHost(ok(FixedHost::from_host("fd00:ec2::254"))),
                 PortRange::any(),
             ),
             alloc,
         ));
-        ok!(policy.allow_net(
+        ok(policy.allow_net(
             NetRule::new(NetKind::Connect, HostPattern::LoopbackOnly, PortRange::single(8080)),
             alloc,
         ));
 
         // Allow safe env and one explicitly allowlisted secret env.
-        ok!(policy.allow_env(ok!(EnvRule::new("TERM")), alloc));
-        ok!(policy.allow_env(ok!(EnvRule::new("EXPLICIT_API_KEY")), alloc));
+        ok(policy.allow_env(ok(EnvRule::new("TERM")), alloc));
+        ok(policy.allow_env(ok(EnvRule::new("EXPLICIT_API_KEY")), alloc));
 
         let table = match CrateCapabilityTable::new(
             CrateId::ROOT,
             "main",
-            ok!(policy.try_clone_in(alloc)),
+            ok(policy.try_clone_in(alloc)),
         ) {
             Ok(t) => t,
             Err((p, _)) => {
@@ -287,7 +288,7 @@ fn cloud_metadata_ips_and_secret_env_blocking() {
 #[test]
 fn per_crate_isolation_and_attenuated_dep_grants() {
     run_leak_checked(|alloc| {
-        let root_policy = ok!(CapabilityPolicy::workspace_dev_default("/work/proj", alloc));
+        let root_policy = ok(CapabilityPolicy::workspace_dev_default("/work/proj", alloc));
         let mut table = match CrateCapabilityTable::new(CrateId::ROOT, "main", root_policy) {
             Ok(t) => t,
             Err((p, _)) => {
@@ -301,7 +302,7 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
         let unregistered_id = CrateId(99);
 
         // Register `serde_json` as default pure dependency (ZERO capabilities).
-        ok!(table.register_pure_dependency(serde_id, "serde_json", alloc));
+        ok(table.register_pure_dependency(serde_id, "serde_json", alloc));
 
         // Try granting `helper_id` wider capabilities (`/` + network + proc) — table MUST
         // attenuate it down to `root_policy` (`/work/proj` only, zero net, zero proc)!
@@ -309,15 +310,15 @@ fn per_crate_isolation_and_attenuated_dep_grants() {
             CapabilityPolicy::allow_all(),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
-        ok!(overbroad.allow_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
-        ok!(table.grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
+        ok(overbroad.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/")), alloc));
+        ok(table.grant_crate_attenuated(helper_id, "helper", &overbroad, alloc));
 
         let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
             b.free(alloc);
         });
 
         // `main` allowed inside `/work/proj` and `TERM`.
-        let grant = ok!(broker.check_fs(CrateId::ROOT, FsAccess::Read, "/work/proj/Cargo.toml"));
+        let grant = ok(broker.check_fs(CrateId::ROOT, FsAccess::Read, "/work/proj/Cargo.toml"));
         assert!(grant.crate_id() == CrateId::ROOT);
         assert!(grant.audit_seq() == 1);
         assert!(broker.check_env(CrateId::ROOT, "TERM").is_ok());
@@ -349,55 +350,55 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
     run_leak_checked(|alloc| {
         // Build two policies with identical rules inserted in OPPOSITE orders.
         let mut p1 = LinearGuard::new(
-            ok!(CapabilityPolicy::workspace_dev_default("/app", alloc)),
+            ok(CapabilityPolicy::workspace_dev_default("/app", alloc)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
-        ok!(p1.allow_fs(ok!(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
-        ok!(p1.allow_fs(ok!(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
-        ok!(p1.deny_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/app/secrets")), alloc));
-        ok!(p1.allow_net(
+        ok(p1.allow_fs(ok(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
+        ok(p1.allow_fs(ok(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
+        ok(p1.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app/secrets")), alloc));
+        ok(p1.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::SuffixDomain(ok!(FixedHost::from_suffix_domain("example.com"))),
-                ok!(PortRange::new(443, 8443)),
+                HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain("example.com"))),
+                ok(PortRange::new(443, 8443)),
             ),
             alloc,
         ));
-        ok!(p1.allow_net(
+        ok(p1.allow_net(
             NetRule::new(NetKind::Listen, HostPattern::LoopbackOnly, PortRange::single(3000)),
             alloc,
         ));
-        ok!(p1.allow_proc(ok!(ProcRule::new("git")), alloc));
+        ok(p1.allow_proc(ok(ProcRule::new("git")), alloc));
 
         let mut p2 = LinearGuard::new(
             CapabilityPolicy::remote_run_default(),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
         p2.limits = ResourceLimits::workspace_dev_default();
-        ok!(p2.allow_fs(ok!(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
-        ok!(p2.allow_fs(ok!(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
-        ok!(p2.allow_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/app")), alloc));
-        ok!(p2.deny_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/app/secrets")), alloc));
-        ok!(p2.allow_net(
+        ok(p2.allow_fs(ok(FsRule::new(FsAccess::Write, "/tmp/out")), alloc));
+        ok(p2.allow_fs(ok(FsRule::new(FsAccess::Read, "/var/cache")), alloc));
+        ok(p2.allow_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app")), alloc));
+        ok(p2.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/app/secrets")), alloc));
+        ok(p2.allow_net(
             NetRule::new(NetKind::Listen, HostPattern::LoopbackOnly, PortRange::single(3000)),
             alloc,
         ));
-        ok!(p2.allow_net(
+        ok(p2.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::SuffixDomain(ok!(FixedHost::from_suffix_domain("example.com"))),
-                ok!(PortRange::new(443, 8443)),
+                HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain("example.com"))),
+                ok(PortRange::new(443, 8443)),
             ),
             alloc,
         ));
-        ok!(p2.allow_env(ok!(EnvRule::new("NO_COLOR")), alloc));
-        ok!(p2.allow_env(ok!(EnvRule::new("TZ")), alloc));
-        ok!(p2.allow_env(ok!(EnvRule::new("LANG")), alloc));
-        ok!(p2.allow_env(ok!(EnvRule::new("TERM")), alloc));
-        ok!(p2.allow_proc(ok!(ProcRule::new("git")), alloc));
+        ok(p2.allow_env(ok(EnvRule::new("NO_COLOR")), alloc));
+        ok(p2.allow_env(ok(EnvRule::new("TZ")), alloc));
+        ok(p2.allow_env(ok(EnvRule::new("LANG")), alloc));
+        ok(p2.allow_env(ok(EnvRule::new("TERM")), alloc));
+        ok(p2.allow_proc(ok(ProcRule::new("git")), alloc));
 
-        let bytes1 = LinearGuard::new(ok!(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
-        let bytes2 = LinearGuard::new(ok!(encode_blzcap(&p2, alloc)), |v| v.free(alloc));
+        let bytes1 = LinearGuard::new(ok(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
+        let bytes2 = LinearGuard::new(ok(encode_blzcap(&p2, alloc)), |v| v.free(alloc));
 
         // Canonical deterministic encoding: byte-identical regardless of insertion order!
         assert!(bytes1.as_slice().starts_with(&BLZCAP_MAGIC));
@@ -405,24 +406,24 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
 
         // Verified decode round-trips cleanly.
         let verified = LinearGuard::new(
-            ok!(decode_blzcap(bytes1.as_slice(), alloc)),
+            ok(decode_blzcap(bytes1.as_slice(), alloc)),
             |m| m.free(alloc),
         );
         let re_encoded =
-            LinearGuard::new(ok!(encode_blzcap(verified.policy(), alloc)), |v| v.free(alloc));
+            LinearGuard::new(ok(encode_blzcap(verified.policy(), alloc)), |v| v.free(alloc));
         assert!(re_encoded.as_slice() == bytes1.as_slice());
 
         // Reject truncated input.
         assert!(
-            must_err_linear!(decode_blzcap(&bytes1.as_slice()[..10], alloc), alloc)
+            must_err_manifest(decode_blzcap(&bytes1.as_slice()[..10], alloc), alloc)
                 == ManifestError::Truncated
         );
 
         // Reject corrupted payload with recomputed magic mismatch.
-        let mut bad_magic = LinearGuard::new(ok!(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
+        let mut bad_magic = LinearGuard::new(ok(encode_blzcap(&p1, alloc)), |v| v.free(alloc));
         bad_magic.as_mut_slice()[0] = b'X';
         assert!(
-            must_err_linear!(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
+            must_err_manifest(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
                 == ManifestError::DigestMismatch
         );
         // Recompute digest over bad magic -> caught as InvalidMagic.
@@ -430,7 +431,7 @@ fn blzcap_manifest_canonical_round_trip_and_validation() {
         let bad_digest = blaze_blake3::hash(&bad_magic.as_slice()[..plen]);
         bad_magic.as_mut_slice()[plen..].copy_from_slice(&bad_digest);
         assert!(
-            must_err_linear!(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
+            must_err_manifest(decode_blzcap(bad_magic.as_slice(), alloc), alloc)
                 == ManifestError::InvalidMagic
         );
     });
@@ -448,7 +449,7 @@ fn actionable_zero_fmt_denial_formatter() {
             }
         };
         let dep = CrateId(7);
-        ok!(table.register_pure_dependency(dep, "serde_json", alloc));
+        ok(table.register_pure_dependency(dep, "serde_json", alloc));
         let mut broker = LinearGuard::new(CapabilityBroker::new(table), |b: CapabilityBroker<'_>| {
             b.free(alloc);
         });
@@ -491,14 +492,14 @@ fn actionable_zero_fmt_denial_formatter() {
 fn seatbelt_sbpl_and_linux_landlock_synthesis() {
     run_leak_checked(|alloc| {
         let mut policy = LinearGuard::new(
-            ok!(CapabilityPolicy::workspace_dev_default("/work/app", alloc)),
+            ok(CapabilityPolicy::workspace_dev_default("/work/app", alloc)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
-        ok!(policy.deny_fs(ok!(FsRule::new(FsAccess::ReadWrite, "/work/app/private")), alloc));
-        ok!(policy.allow_net(
+        ok(policy.deny_fs(ok(FsRule::new(FsAccess::ReadWrite, "/work/app/private")), alloc));
+        ok(policy.allow_net(
             NetRule::new(
                 NetKind::Connect,
-                HostPattern::ExactHost(ok!(FixedHost::from_host("api.example.com"))),
+                HostPattern::ExactHost(ok(FixedHost::from_host("api.example.com"))),
                 PortRange::single(443),
             ),
             alloc,
@@ -522,7 +523,7 @@ fn seatbelt_sbpl_and_linux_landlock_synthesis() {
         assert!(allow_pos < deny_pos);
 
         let plan =
-            LinearGuard::new(ok!(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
+            LinearGuard::new(ok(synthesize_linux_landlock(&policy, alloc)), |p| p.free(alloc));
         assert!(plan.abi_version == LANDLOCK_ABI_VERSION);
         assert!(plan.handled_access_fs != 0);
         assert!(plan.handled_access_net != 0);
@@ -617,19 +618,19 @@ fn draw_host_pattern(tape: &Tape) -> HostPattern {
     match tape.below(4, "host_pat_kind") {
         0 => {
             let h = *tape.pick(&SAMPLE_HOSTS, "exact_host").unwrap();
-            HostPattern::ExactHost(ok!(FixedHost::from_host(h)))
+            HostPattern::ExactHost(ok(FixedHost::from_host(h)))
         }
         1 => {
             let s = *tape.pick(&SAMPLE_SUFFIXES, "suffix_domain").unwrap();
-            HostPattern::SuffixDomain(ok!(FixedHost::from_suffix_domain(s)))
+            HostPattern::SuffixDomain(ok(FixedHost::from_suffix_domain(s)))
         }
         2 => HostPattern::LoopbackOnly,
         _ => {
             let cidr = match tape.below(4, "cidr_choice") {
-                0 => ok!(CidrV4::new([127, 0, 0, 0], 8)),
-                1 => ok!(CidrV4::new([127, 0, 1, 0], 24)),
-                2 => ok!(CidrV4::new([10, 0, 0, 0], 8)),
-                _ => ok!(CidrV4::new([169, 254, 0, 0], 16)),
+                0 => ok(CidrV4::new([127, 0, 0, 0], 8)),
+                1 => ok(CidrV4::new([127, 0, 1, 0], 24)),
+                2 => ok(CidrV4::new([10, 0, 0, 0], 8)),
+                _ => ok(CidrV4::new([169, 254, 0, 0], 16)),
             };
             HostPattern::CidrV4(cidr)
         }
@@ -640,9 +641,9 @@ fn draw_port_range(tape: &Tape) -> PortRange {
     let a = *tape.pick(&SAMPLE_PORTS, "port_a").unwrap();
     let b = *tape.pick(&SAMPLE_PORTS, "port_b").unwrap();
     if a <= b {
-        ok!(PortRange::new(a, b))
+        ok(PortRange::new(a, b))
     } else {
-        ok!(PortRange::new(b, a))
+        ok(PortRange::new(b, a))
     }
 }
 
@@ -666,13 +667,13 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
     for _ in 0..n_fs_allow {
         let path = *tape.pick(&SAMPLE_PATHS, "fs_allow_path").unwrap();
         let access = draw_fs_access(tape, "fs_allow_access");
-        ok!(p.allow_fs(ok!(FsRule::new(access, path)), alloc));
+        ok(p.allow_fs(ok(FsRule::new(access, path)), alloc));
     }
     let n_fs_deny = tape.below(3, "n_fs_deny");
     for _ in 0..n_fs_deny {
         let path = *tape.pick(&SAMPLE_PATHS, "fs_deny_path").unwrap();
         let access = draw_fs_access(tape, "fs_deny_access");
-        ok!(p.deny_fs(ok!(FsRule::new(access, path)), alloc));
+        ok(p.deny_fs(ok(FsRule::new(access, path)), alloc));
     }
 
     let n_net_allow = tape.below(4, "n_net_allow");
@@ -680,36 +681,36 @@ fn draw_policy<'id, A: core::alloc::Allocator>(
         let kind = draw_net_kind(tape, "net_allow_kind");
         let host = draw_host_pattern(tape);
         let port = draw_port_range(tape);
-        ok!(p.allow_net(NetRule::new(kind, host, port), alloc));
+        ok(p.allow_net(NetRule::new(kind, host, port), alloc));
     }
     let n_net_deny = tape.below(3, "n_net_deny");
     for _ in 0..n_net_deny {
         let kind = draw_net_kind(tape, "net_deny_kind");
         let host = draw_host_pattern(tape);
         let port = draw_port_range(tape);
-        ok!(p.deny_net(NetRule::new(kind, host, port), alloc));
+        ok(p.deny_net(NetRule::new(kind, host, port), alloc));
     }
 
     let n_env_allow = tape.below(4, "n_env_allow");
     for _ in 0..n_env_allow {
         let var = *tape.pick(&SAMPLE_ENVS, "env_allow_var").unwrap();
-        ok!(p.allow_env(ok!(EnvRule::new(var)), alloc));
+        ok(p.allow_env(ok(EnvRule::new(var)), alloc));
     }
     let n_env_deny = tape.below(3, "n_env_deny");
     for _ in 0..n_env_deny {
         let var = *tape.pick(&SAMPLE_ENVS, "env_deny_var").unwrap();
-        ok!(p.deny_env(ok!(EnvRule::new(var)), alloc));
+        ok(p.deny_env(ok(EnvRule::new(var)), alloc));
     }
 
     let n_proc_allow = tape.below(3, "n_proc_allow");
     for _ in 0..n_proc_allow {
         let exe = *tape.pick(&SAMPLE_PROCS, "proc_allow_exe").unwrap();
-        ok!(p.allow_proc(ok!(ProcRule::new(exe)), alloc));
+        ok(p.allow_proc(ok(ProcRule::new(exe)), alloc));
     }
     let n_proc_deny = tape.below(2, "n_proc_deny");
     for _ in 0..n_proc_deny {
         let exe = *tape.pick(&SAMPLE_PROCS, "proc_deny_exe").unwrap();
-        ok!(p.deny_proc(ok!(ProcRule::new(exe)), alloc));
+        ok(p.deny_proc(ok(ProcRule::new(exe)), alloc));
     }
 
     p
@@ -724,11 +725,11 @@ fn check_monotone_attenuation_case(tape: &Tape, plant: CapPlant) -> Result<(), B
             p.free(alloc);
         });
         let att = LinearGuard::new(
-            ok!(parent.attenuate_planted(&child, alloc, plant)),
+            ok(parent.attenuate_planted(&child, alloc, plant)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
         let att_comm = LinearGuard::new(
-            ok!(child.attenuate_planted(&parent, alloc, plant)),
+            ok(child.attenuate_planted(&parent, alloc, plant)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
 
@@ -744,9 +745,9 @@ fn check_monotone_attenuation_case(tape: &Tape, plant: CapPlant) -> Result<(), B
         }
 
         // Verify .blzcap round-trip preserves exact decisions.
-        let encoded = LinearGuard::new(ok!(encode_blzcap(&att, alloc)), |v| v.free(alloc));
+        let encoded = LinearGuard::new(ok(encode_blzcap(&att, alloc)), |v| v.free(alloc));
         let decoded = LinearGuard::new(
-            ok!(decode_blzcap(encoded.as_slice(), alloc)),
+            ok(decode_blzcap(encoded.as_slice(), alloc)),
             |m| m.free(alloc),
         );
 
@@ -904,10 +905,10 @@ fn the_oracle_catches_skipped_metadata_ip_deny() {
 fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
     run_leak_checked(|alloc| {
         let policy = LinearGuard::new(
-            ok!(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
+            ok(CapabilityPolicy::workspace_dev_default("/app/data", alloc)),
             |p: CapabilityPolicy<'_>| p.free(alloc),
         );
-        let mut bytes = LinearGuard::new(ok!(encode_blzcap(&policy, alloc)), |v| v.free(alloc));
+        let mut bytes = LinearGuard::new(ok(encode_blzcap(&policy, alloc)), |v| v.free(alloc));
 
         // Flip a bit in the 32-byte BLAKE3 trailer.
         let last = bytes.len() - 1;
@@ -915,14 +916,14 @@ fn the_oracle_catches_corrupted_blzcap_blake3_trailer() {
 
         // Real decoder MUST reject corrupted BLAKE3 trailer.
         assert!(
-            must_err_linear!(decode_blzcap(bytes.as_slice(), alloc), alloc)
+            must_err_manifest(decode_blzcap(bytes.as_slice(), alloc), alloc)
                 == ManifestError::DigestMismatch
         );
 
         // Planted bug `SkipManifestTrailerVerify` falsely accepts the corrupted trailer -> proves
         // the BLAKE3 verification oracle is load-bearing!
         let falsely_accepted = LinearGuard::new(
-            ok!(decode_blzcap_planted(
+            ok(decode_blzcap_planted(
                 bytes.as_slice(),
                 alloc,
                 CapPlant::SkipManifestTrailerVerify,

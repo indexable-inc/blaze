@@ -862,7 +862,7 @@ pub fn tokenize_significant<A: Allocator + Copy>(
     let mut offset = 0usize;
 
     for tok in tokenize(src, FrontmatterAllowed::No, Cpu::BASELINE) {
-        let len = tok.len as usize;
+        let len = usize::try_from(tok.len).expect("token length fits in usize");
         let start = offset;
         let end = offset.saturating_add(len);
         offset = end;
@@ -1545,7 +1545,7 @@ fn find_string_literal_edits<A: Allocator + Copy>(
             continue;
         };
         let raw = tok_str(src, tok);
-        if (suffix_start as usize) != raw.len() {
+        if usize::try_from(suffix_start).expect("literal suffix offset fits in usize") != raw.len() {
             continue;
         }
         decoded.clear();
@@ -1589,7 +1589,7 @@ fn decode_rust_string_literal<A: Allocator>(
 ) -> Result<bool, CodemodError> {
     match kind {
         LiteralKind::RawStr { n_hashes: Some(n) } => {
-            let hashes = n as usize;
+            let hashes = usize::from(n);
             let prefix_len = 2usize.saturating_add(hashes);
             let suffix_len = 1usize.saturating_add(hashes);
             if raw.len() < prefix_len.saturating_add(suffix_len) {
@@ -1930,7 +1930,8 @@ fn find_use_insertion(src: &str) -> UseInsertion {
     let next_raw = |iter: &mut blaze_lex::Tokens<'_>, offset: &mut usize| -> Option<(TokenKind, usize, usize)> {
         let tok = iter.next()?;
         let start = *offset;
-        let end = start.saturating_add(tok.len as usize);
+        let len = usize::try_from(tok.len).expect("token length fits in usize");
+        let end = start.saturating_add(len);
         *offset = end;
         Some((tok.kind, start, end))
     };
@@ -2259,6 +2260,50 @@ const LEGACY_TYPE_SPECS: &[LegacyTypeSpec] = &[
     LegacyTypeSpec { legacy: "UnmanagedSet", canonical: "Set", max_type_args: None },
     LegacyTypeSpec { legacy: "IndexMap", canonical: "OrderMap", max_type_args: Some(2) },
     LegacyTypeSpec { legacy: "IndexSet", canonical: "OrderSet", max_type_args: Some(1) },
+    LegacyTypeSpec { legacy: "ASoa", canonical: "Soa", max_type_args: None },
+    LegacyTypeSpec { legacy: "AMap", canonical: "Map", max_type_args: None },
+    LegacyTypeSpec { legacy: "ASet", canonical: "Set", max_type_args: None },
+    LegacyTypeSpec { legacy: "BMap", canonical: "Map", max_type_args: None },
+    LegacyTypeSpec { legacy: "BSet", canonical: "Set", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedBox", canonical: "Box", max_type_args: None },
+    LegacyTypeSpec { legacy: "ABuckets", canonical: "Buckets", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameBuckets", canonical: "Buckets", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedBuckets", canonical: "Buckets", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameBucketWriter", canonical: "BucketWriter", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedBucketWriter", canonical: "BucketWriter", max_type_args: None },
+    LegacyTypeSpec { legacy: "ALists", canonical: "Lists", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameLists", canonical: "Lists", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedLists", canonical: "Lists", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameVecIdx", canonical: "VecIdx", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedVecIdx", canonical: "VecIdx", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameStringIdx", canonical: "StringIdx", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedStringIdx", canonical: "StringIdx", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedOpenRow", canonical: "OpenRow", max_type_args: Some(1) },
+    LegacyTypeSpec { legacy: "FrameBitCol", canonical: "BitCol", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "UnmanagedBitCol", canonical: "BitCol", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "FrameSmallTagCol", canonical: "SmallTagCol", max_type_args: None },
+    LegacyTypeSpec { legacy: "UnmanagedSmallTagCol", canonical: "SmallTagCol", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameSortedMap", canonical: "FlatMap", max_type_args: None },
+    LegacyTypeSpec { legacy: "FrameSortedSet", canonical: "FlatSet", max_type_args: None },
+    LegacyTypeSpec { legacy: "SortedMap", canonical: "FlatMap", max_type_args: Some(2) },
+    LegacyTypeSpec { legacy: "SortedSet", canonical: "FlatSet", max_type_args: Some(1) },
+    LegacyTypeSpec { legacy: "CapVec", canonical: "Vec", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapString", canonical: "String", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "CapMap", canonical: "Map", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapSet", canonical: "Set", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapBox", canonical: "Box", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapSoa", canonical: "Soa", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapOrderMap", canonical: "OrderMap", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapOrderSet", canonical: "OrderSet", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapDeque", canonical: "VecDeque", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapBTreeMap", canonical: "BTreeMap", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapBTreeSet", canonical: "BTreeSet", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapBuckets", canonical: "Buckets", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapLists", canonical: "Lists", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapBitCol", canonical: "BitCol", max_type_args: Some(0) },
+    LegacyTypeSpec { legacy: "CapSmallTagCol", canonical: "SmallTagCol", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapFlatMap", canonical: "FlatMap", max_type_args: None },
+    LegacyTypeSpec { legacy: "CapFlatSet", canonical: "FlatSet", max_type_args: None },
 ];
 
 struct CallInRewrite {
@@ -2529,7 +2574,33 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
             }
         }
 
-        // 3. Legacy container type names (`AVec<'_, T>`, `FrameMap<'a, K, V>`, `HashMap<K, V, A>`, ...)
+        // 3. Redundant import aliases such as `use blaze_own::cap::Vec as CapVec;`.
+        let alias_followed_by_use_end = tokens.get(i + 3).is_none_or(|t| {
+            matches!(t.kind, TokenKind::Comma | TokenKind::CloseBrace | TokenKind::Semi)
+        });
+        let alias_preceded_by_dot = i > start_idx && tokens[i - 1].kind == TokenKind::Dot;
+        if i + 2 < clamped_end
+            && !alias_preceded_by_dot
+            && alias_followed_by_use_end
+            && is_ident_tok(tok.kind)
+            && tokens[i + 1].kind == TokenKind::Ident
+            && tokens[i + 1].text(src) == "as"
+            && is_ident_tok(tokens[i + 2].kind)
+            && let Some(spec) = lookup_legacy_type(tokens[i + 2].text(src))
+            && spec.canonical == tok.text(src)
+        {
+            edits
+                .try_push(SpanEdit {
+                    byte_start: tok.start,
+                    byte_end: tokens[i + 2].end,
+                    replacement: String::try_from_str_in(spec.canonical, alloc)?,
+                })
+                .map_err(|r| r.why)?;
+            i += 3;
+            continue;
+        }
+
+        // 4. Legacy container type names (`AVec<'_, T>`, `FrameMap<'a, K, V>`, `HashMap<K, V, A>`, ...)
         if is_ident_tok(tok.kind)
             && let Some(spec) = lookup_legacy_type(tok.text(src))
         {
@@ -2555,13 +2626,19 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                 {
                     let gen_args =
                         split_top_level_commas(tokens, lt_idx + 1, gt_idx, true, alloc)?;
-                    // Strip leading lifetime parameters (`'a`, `'_`, `'id`).
+                    // Strip leading lifetime parameters (`'a`, `'_`, `'id`), preserving the
+                    // single borrow lifetime on `UnmanagedOpenRow<'a, 'id, T, A>` -> `OpenRow<'a, T>`.
                     let mut first_type_idx = 0usize;
                     while first_type_idx < gen_args.len()
                         && is_lifetime_arg(tokens, gen_args[first_type_idx])
                     {
                         first_type_idx += 1;
                     }
+                    let kept_lifetime = if spec.legacy == "UnmanagedOpenRow" && first_type_idx > 0 {
+                        Some(gen_args[0])
+                    } else {
+                        None
+                    };
                     let remaining = &gen_args.as_slice()[first_type_idx..];
                     let keep_len = match spec.max_type_args {
                         Some(max_n) => remaining.len().min(max_n),
@@ -2570,13 +2647,18 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
 
                     let mut repl = String::new_in(alloc);
                     repl.try_push_str(spec.canonical)?;
-                    if keep_len > 0 {
+                    if kept_lifetime.is_some() || keep_len > 0 {
                         if turbofish {
                             repl.try_push_str("::")?;
                         }
                         repl.try_push('<')?;
-                        for (arg_i, arg) in remaining[..keep_len].iter().enumerate() {
-                            if arg_i > 0 {
+                        let mut wrote = 0usize;
+                        if let Some(lf) = kept_lifetime {
+                            repl.try_push_str(src.get(lf.byte_start..lf.byte_end).unwrap_or(""))?;
+                            wrote += 1;
+                        }
+                        for arg in &remaining[..keep_len] {
+                            if wrote > 0 {
                                 repl.try_push_str(", ")?;
                             }
                             let rewritten = rewrite_migrate_subrange(
@@ -2590,6 +2672,7 @@ fn find_migrate_using_alloc_edits_depth<A: Allocator + Copy>(
                                 alloc,
                             )?;
                             repl.try_push_str(rewritten.as_str())?;
+                            wrote += 1;
                         }
                         repl.try_push('>')?;
                     }
@@ -2679,7 +2762,7 @@ fn write_json_str(out: &mut impl fmt::Write, s: &str) -> fmt::Result {
             '\t' => out.write_str("\\t")?,
             '\u{08}' => out.write_str("\\b")?,
             '\u{0C}' => out.write_str("\\f")?,
-            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32)?,
+            c if c < '\u{20}' => write!(out, "\\u{:04x}", u32::from(c))?,
             other => out.write_char(other)?,
         }
     }
@@ -3108,6 +3191,72 @@ fn build(alloc: Alloc<'_>) {
         assert!(out.contains("nested.push(String::from_str(\"hi\"));"));
 
         // Idempotence: running `migrate-using-alloc` a second time produces zero edits.
+        let again = apply_migrate_using_alloc_in("src/state.rs", out, a).expect("second pass");
+        assert!(again.is_none(), "second pass must be a no-op (idempotent)");
+    }
+
+    #[test]
+    fn builtin_migrate_using_alloc_rewrites_container_aliases_idempotently() {
+        let a = heap();
+        let src = r#"use blaze_own::cap::{Vec as CapVec, String as CapString, Box as CapBox};
+use blaze_hash::cap::Map as CapMap;
+
+struct State<'a, 'id> {
+    items: CapVec<u32>,
+    label: CapString,
+    map: CapMap<u32, u64>,
+    set: CapSet<u32>,
+    boxed: CapBox<CapVec<u32>>,
+    frame_buckets: FrameBuckets<'a, u32, 4>,
+    unmanaged_buckets: UnmanagedBuckets<'id, u32, 4>,
+    frame_lists: FrameLists<'a, u32>,
+    unmanaged_lists: UnmanagedLists<'id, u32>,
+    frame_bits: FrameBitCol<'a>,
+    unmanaged_bits: UnmanagedBitCol<'id>,
+    frame_tags: FrameSmallTagCol<'a, 2>,
+    unmanaged_tags: UnmanagedSmallTagCol<'id, 2>,
+    frame_sorted_map: FrameSortedMap<'a, u32, u64>,
+    frame_sorted_set: FrameSortedSet<'a, u32>,
+    sorted_map: SortedMap<u32, u64, Alloc<'a>>,
+    sorted_set: SortedSet<u32, Alloc<'a>>,
+    indexed_vec: FrameVecIdx<'a, u32, u16>,
+    indexed_str: UnmanagedStringIdx<'id, u16>,
+    open_row: UnmanagedOpenRow<'a, 'id, u32, Alloc<'a>>,
+}
+"#;
+        let expected = r#"use blaze_own::cap::{Vec, String, Box};
+use blaze_hash::cap::Map;
+
+struct State<'a, 'id> {
+    items: Vec<u32>,
+    label: String,
+    map: Map<u32, u64>,
+    set: Set<u32>,
+    boxed: Box<Vec<u32>>,
+    frame_buckets: Buckets<u32, 4>,
+    unmanaged_buckets: Buckets<u32, 4>,
+    frame_lists: Lists<u32>,
+    unmanaged_lists: Lists<u32>,
+    frame_bits: BitCol,
+    unmanaged_bits: BitCol,
+    frame_tags: SmallTagCol<2>,
+    unmanaged_tags: SmallTagCol<2>,
+    frame_sorted_map: FlatMap<u32, u64>,
+    frame_sorted_set: FlatSet<u32>,
+    sorted_map: FlatMap<u32, u64>,
+    sorted_set: FlatSet<u32>,
+    indexed_vec: VecIdx<u32, u16>,
+    indexed_str: StringIdx<u16>,
+    open_row: OpenRow<'a, u32>,
+}
+"#;
+
+        let plan = apply_migrate_using_alloc_in("src/state.rs", src, a)
+            .expect("first pass succeeds")
+            .expect("matches found");
+        let out = plan.rewritten.as_str();
+        assert_eq!(out, expected);
+
         let again = apply_migrate_using_alloc_in("src/state.rs", out, a).expect("second pass");
         assert!(again.is_none(), "second pass must be a no-op (idempotent)");
     }

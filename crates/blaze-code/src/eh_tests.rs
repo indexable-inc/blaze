@@ -65,7 +65,6 @@ fn rows_round_trip_and_every_break_is_refused() {
         let got = unwind::from_raw_rows(*frame, &bytes, 8 * 4, false).err();
         assert_eq!(got, Some(*want), "rows {pads:?}");
     }
-    println!("unwind rows: frame and 3 rows back as written; 3 broken words and {} broken rows refused", cases.len());
 }
 
 // The reader: DWARF 5 section 6.4 and the LSB's `.eh_frame`, then `find_eh_action`'s steps.
@@ -113,7 +112,7 @@ struct Unwound {
 fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let alloc = blaze_own::testing::heap().alloc();
     let mut r = Bytes { b, at: 0 };
-    let cie_len = r.u32() as usize;
+    let cie_len = usize::try_from(r.u32()).expect("CIE length fits usize");
     let cie_end = 4 + cie_len;
     assert_eq!(r.u32(), 0, "CIE id");
     assert_eq!(r.u8(), 1, "CIE version");
@@ -129,7 +128,7 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
     let ret_reg = r.uleb();
     assert!(ret_reg == 30 || ret_reg == 16, "unexpected return address register {ret_reg}");
     assert_eq!(aug[0], b'z');
-    let aug_len = r.uleb() as usize;
+    let aug_len = usize::try_from(r.uleb()).expect("CIE augmentation length fits usize");
     let aug_end = r.at + aug_len;
     let mut personality = None;
     let mut has_lsda = false;
@@ -144,20 +143,20 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
                 has_lsda = true;
             }
             b'R' => assert_eq!(r.u8(), eh::ABSPTR),
-            other => panic!("augmentation letter {}", other as char),
+            other => panic!("augmentation letter {}", char::from(other)),
         }
     }
     assert_eq!(r.at, aug_end);
     let cie_program = (r.at, cie_end);
     r.at = cie_end;
     let fde = r.at;
-    let fde_len = r.u32() as usize;
+    let fde_len = usize::try_from(r.u32()).expect("FDE length fits usize");
     let fde_end = fde + 4 + fde_len;
-    let back = r.u32() as usize;
+    let back = usize::try_from(r.u32()).expect("CIE pointer offset fits usize");
     assert_eq!(fde + 4 - back, 0, "the FDE's CIE pointer reaches its CIE");
     let pc_begin = r.u64();
     let pc_range = r.u64();
-    let aug_len = r.uleb() as usize;
+    let aug_len = usize::try_from(r.uleb()).expect("FDE augmentation length fits usize");
     let lsda = match has_lsda {
         true => {
             assert_eq!(aug_len, 8);
@@ -185,19 +184,19 @@ fn unwind_at(b: &[u8], pc: u64) -> Unwound {
                     }
                 }
                 (0x80, _) => {
-                    let off = p.uleb() as i64 * data_align;
+                    let off = p.uleb().cast_signed() * data_align;
                     saved.retain(|s: &(u64, i64)| s.0 != u64::from(op & 0x3f));
                     saved.push((u64::from(op & 0x3f), off));
                 }
                 (_, eh::CFA_OFFSET_EXTENDED) => {
                     let reg = p.uleb();
-                    let off = p.uleb() as i64 * data_align;
+                    let off = p.uleb().cast_signed() * data_align;
                     saved.retain(|s: &(u64, i64)| s.0 != reg);
                     saved.push((reg, off));
                 }
-                (_, eh::CFA_DEF_CFA) => cfa = (p.uleb(), p.uleb() as i64),
+                (_, eh::CFA_DEF_CFA) => cfa = (p.uleb(), p.uleb().cast_signed()),
                 (_, eh::CFA_DEF_CFA_REGISTER) => cfa.0 = p.uleb(),
-                (_, eh::CFA_DEF_CFA_OFFSET) => cfa.1 = p.uleb() as i64,
+                (_, eh::CFA_DEF_CFA_OFFSET) => cfa.1 = p.uleb().cast_signed(),
                 (_, eh::CFA_NOP) => {}
                 _ => panic!("call frame instruction {op:#x}"),
             }
@@ -223,7 +222,7 @@ enum Found {
 /// instruction").
 fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
     let ip = ret - 1;
-    let mut r = Bytes { b, at: (lsda - ENTRY_AT) as usize };
+    let mut r = Bytes { b, at: usize::try_from(lsda - ENTRY_AT).expect("LSDA offset fits usize") };
     let start_encoding = r.u8();
     assert_eq!(start_encoding, eh::OMIT);
     let lpad_base = func_start;
@@ -233,7 +232,7 @@ fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
     }
     let call_site_encoding = r.u8();
     assert_eq!(call_site_encoding, eh::UDATA4);
-    let call_site_table_length = r.uleb() as usize;
+    let call_site_table_length = usize::try_from(r.uleb()).expect("call-site table length fits usize");
     let action_table = r.at + call_site_table_length;
     while r.at < action_table {
         let cs_start = u64::from(r.u32());
@@ -251,7 +250,7 @@ fn find_action(b: &[u8], lsda: u64, func_start: u64, ret: u64) -> Found {
             if cs_action_entry == 0 {
                 return Found::Cleanup(lpad);
             }
-            let mut a = Bytes { b, at: action_table + cs_action_entry as usize - 1 };
+            let mut a = Bytes { b, at: action_table + usize::try_from(cs_action_entry).expect("action entry offset fits usize") - 1 };
             let ttype_index = a.sleb();
             let next_action = a.sleb();
             return match (next_action, ttype_index) {
@@ -288,7 +287,7 @@ fn check(insts: u32, frame: Frame, rows: &[Row], planted: &[Row], unlisted: &[u3
     let b = out;
     let body = unwind_at(&b, CODE_AT + u64::from(frame.prologue()));
     assert_eq!((body.pc_begin, body.pc_range), (CODE_AT, u64::from(insts) * 4));
-    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + at as u64));
+    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + u64::try_from(at).expect("LSDA offset fits u64")));
     for r in rows {
         let found = match body.lsda {
             Some(lsda) => find_action(&b, lsda, body.pc_begin, CODE_AT + u64::from(r.start + r.len)),
@@ -343,7 +342,6 @@ fn three_functions_read_back() {
     let one_row = [row(20, 40, Action::Cleanup)];
     let read = unwind::of_rows(Some(Frame::PLAIN), &one_row, 16 * 4).unwrap();
     assert_eq!(eh::entry(&read, placed, &mut out), Err(EhError::NoPersonality));
-    println!("eh: 3 functions' CIE, FDE and LSDA read back as the personality reads them");
 }
 
 #[test]
@@ -363,7 +361,7 @@ fn x86_64_eh_entry_encodes_sysv_amd64_cfa_and_lsda() {
     assert_eq!((after_push_rbp.cfa, &after_push_rbp.saved[..]), ((7, 16), &[(6, -16), (16, -8)][..]));
     let body = unwind_at(&out, CODE_AT + 7);
     assert_eq!((body.cfa, &body.saved[..]), ((6, 16), &[(3, -24), (6, -16), (12, -32), (16, -8)][..]));
-    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + at as u64));
+    assert_eq!(body.lsda, made.lsda.map(|at| ENTRY_AT + u64::try_from(at).expect("LSDA offset fits u64")));
     assert_eq!(find_action(&out, body.lsda.unwrap(), CODE_AT, CODE_AT + 12), Found::Cleanup(CODE_AT + 19));
 }
 
@@ -375,5 +373,4 @@ fn a_pad_one_instruction_late_is_caught() {
     check(16, Frame::PLAIN, &rows, &rows, &[]).unwrap();
     let caught = check(16, Frame::PLAIN, &rows, &late, &[]).unwrap_err();
     assert!(caught.contains("the call at 20 finds Terminate, not Cleanup("), "{caught}");
-    println!("eh: a pad one instruction late is caught: {caught}");
 }

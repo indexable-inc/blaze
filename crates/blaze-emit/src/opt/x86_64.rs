@@ -33,6 +33,7 @@ use super::enc_x64::{
 };
 use super::layout::{compute_block_layout, compute_block_layout_with_pgo, compute_fast_block_layout};
 use super::lir_helpers::{self, is_fp_ty, is_vec128_ty, is_vec256_ty, is_vec512_ty, is_vec_mask_ty};
+use super::stack_protect::{self, LINUX_X86_64_CANARY_OFFSET, StackProtectorMode};
 use super::release_opts::{MagicUdiv64, compute_magic_udiv64, dense_switch_plan, detect_tail_calls_x64};
 
 /// `asm!` blocks (x86_64/asm.rs).
@@ -1871,6 +1872,7 @@ struct X64EmitCtx<'b, 'a> {
     frame_delta: i32,
     cs_bytes: i32,
     frame_bytes: i32,
+    stack_guard_disp: Option<i32>,
     win64_byval_base: i32,
     spill_base: i32,
     xmm_save_base: i32,
@@ -2364,7 +2366,15 @@ pub(crate) fn emit_opt_x64_with_stats<'a>(
     fast_mode: bool,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, fast_mode, None, None, alloc)
+    emit_opt_x64_inner(view, names, call_mode, features, fast_mode, None, None, StackProtectorMode::None, alloc)
+}
+
+pub(super) fn emit_opt_x64_with_stack_protector<'a>(
+    view: &View<'_>, names: &dyn Names, features: u64, fast_mode: bool,
+    mode: StackProtectorMode, alloc: Alloc<'a>,
+) -> Result<Emitted<'a>, TierError> {
+    emit_opt_x64_inner(*view, names, CallMode::GotSlot, features, fast_mode, None, None, mode, alloc)
+        .map(|(emitted, _)| emitted)
 }
 
 /// Emits native x86-64 machine code using optional PGO branch weights
@@ -2379,7 +2389,7 @@ pub(crate) fn emit_opt_x64_with_pgo<'a>(
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, false, branch_weights, None, alloc).map(|(em, _)| em)
+    emit_opt_x64_inner(view, names, call_mode, features, false, branch_weights, None, StackProtectorMode::None, alloc).map(|(em, _)| em)
 }
 
 /// Emits native x86-64 machine code using an optional persisted `BPG2` profile (`Bpg2View`,
@@ -2394,7 +2404,7 @@ pub(crate) fn emit_opt_x64_with_bpg2<'a>(
     bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
-    emit_opt_x64_inner(view, names, call_mode, features, false, None, bpg2, alloc).map(|(em, _)| em)
+    emit_opt_x64_inner(view, names, call_mode, features, false, None, bpg2, StackProtectorMode::None, alloc).map(|(em, _)| em)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal x86-64 emitter taking explicit fast_mode, PGO, BPG2, and allocator")]
@@ -2406,6 +2416,7 @@ fn emit_opt_x64_inner<'a>(
     fast_mode: bool,
     branch_weights: Option<&dyn Fn(usize, usize) -> Option<(u64, u64)>>,
     bpg2: Option<(Bpg2View<'_>, Bpg2BodyKey)>,
+    stack_protector: StackProtectorMode,
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     if (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
@@ -3589,6 +3600,7 @@ fn emit_opt_x64_inner<'a>(
         loc_of,
         is_loop_header,
         block_byte_off,
+        stack_protector,
         alloc,
     )?;
     Ok((emitted, stats))
@@ -3626,11 +3638,13 @@ fn emit_x64_body<'a>(
     loc_of: &[X64Loc],
     is_loop_header: &[bool],
     block_byte_off: &mut [usize],
+    stack_protector: StackProtectorMode,
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
     let mut code: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(len * 6 + 32, alloc);
     let mut patches: Vec<Rel32Patch, Alloc<'a>> = Vec::new_in(alloc);
     let mut jt_patches: Vec<JumpTablePatch, Alloc<'a>> = Vec::new_in(alloc);
+    let mut guard_patches = Vec::new_in(alloc);
     let mut out = Emitted::new_in(alloc);
     out.is_x86_64 = true;
 
@@ -3657,10 +3671,10 @@ fn emit_x64_body<'a>(
     };
     let raw_frame = xmm_save_base_u64 + u64::try_from(saved_cs_xmm.len()).unwrap_or(0) * 16;
     let has_landing = (0..view.blocks()).any(|b| view.block_kind(Block(u32_of(b))).is_landing());
-    let needs_frame = has_calls || has_landing || has_dyn_alloca || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
+    let mut needs_frame = has_calls || has_landing || has_dyn_alloca || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
     // SysV64/Win64: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
-    let frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
+    let mut frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
         0
     } else {
         let mut f = raw_frame.next_multiple_of(16);
@@ -3671,6 +3685,23 @@ fn emit_x64_body<'a>(
             }
         }
         i32::try_from(f).map_err(|_| TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" })?
+    };
+
+    let guard_plan = stack_protect::stack_protector_policy(&view, stack_protector)
+        .place(frame_bytes as u32)
+        .ok_or(TierError::Refused { tier: TIER, inst: None, what: "stack protector frame overflow" })?;
+    let stack_guard_disp = if guard_plan.needs_guard {
+        if func_abi != X64Abi::SysV64 {
+            return Err(TierError::Refused { tier: TIER, inst: None, what: "stack protector requires the Linux SysV runtime" });
+        }
+        needs_frame = true;
+        frame_bytes = frame_bytes.checked_add(guard_plan.frame_delta as i32)
+            .ok_or(TierError::Refused { tier: TIER, inst: None, what: "stack protector frame overflow" })?;
+        // The guard is immediately above the padded RSP-relative locals, spills and XMM
+        // saves, and immediately below the RBP-relative push area.
+        Some(guard_plan.guard_slot_offset as i32 - frame_bytes - i32_of(saved_cs.len()) * 8)
+    } else {
+        None
     };
 
     if needs_frame {
@@ -3705,6 +3736,9 @@ fn emit_x64_body<'a>(
         if frame_bytes > 0 {
             x64::alu_ri(&mut code, true, 5, RSP, frame_bytes); // sub rsp, frame_bytes
         }
+        if let Some(disp) = stack_guard_disp {
+            stack_protect::emit_x86_64_prologue_canary(&mut code, disp, LINUX_X86_64_CANARY_OFFSET);
+        }
         for (k, &x) in saved_cs_xmm.iter().enumerate() {
             let off = xmm_save_base.wrapping_add(i32_of(k).wrapping_mul(16));
             x64::movdqu_store(&mut code, x, RSP, off);
@@ -3734,6 +3768,7 @@ fn emit_x64_body<'a>(
         frame_delta,
         cs_bytes: cs_bytes_i32,
         frame_bytes,
+        stack_guard_disp,
         win64_byval_base,
         spill_base,
         xmm_save_base,
@@ -3997,6 +4032,7 @@ fn emit_x64_body<'a>(
                 &mut out,
                 &mut patches,
                 &mut jt_patches,
+                &mut guard_patches,
                 &mut gpr_moves,
                 &mut xmm_moves,
                 &mut const_writes,
@@ -4039,6 +4075,20 @@ fn emit_x64_body<'a>(
         out.pads.push(pad);
     }
 
+    if !guard_patches.is_empty() {
+        let cold_offset = code.len();
+        let got = call_mode == CallMode::GotSlot;
+        let at = stack_protect::emit_x86_64_fail_block(&mut code, got);
+        let target = resolve_x64_c_routine(stack_protect::STACK_CHK_FAIL, &mut out);
+        let kind = if got { RelocKind::GotPc32 } else { RelocKind::Pc32 };
+        out.relocs.push(Reloc { at: u32_of(at), in_relro: false, kind, target, addend: -4 });
+        for &disp_at in guard_patches.iter() {
+            if i32::try_from(cold_offset - (disp_at + 4)).is_err() {
+                return Err(TierError::TooLarge { tier: TIER, what: "stack protector failure branch" });
+            }
+            patch_rel32(&mut code, disp_at, cold_offset);
+        }
+    }
     out.code = code;
     Ok(out)
 }
@@ -8494,6 +8544,7 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
     out: &mut Emitted<'a>,
     patches: &mut Vec<Rel32Patch, Alloc<'a>>,
     jt_patches: &mut Vec<JumpTablePatch, Alloc<'a>>,
+    guard_patches: &mut Vec<usize, Alloc<'a>>,
     gpr_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
     xmm_moves: &mut Vec<(X64Loc, X64Loc), Alloc<'a>>,
     const_writes: &mut Vec<(X64Loc, u64), Alloc<'a>>,
@@ -9417,6 +9468,10 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     let is_direct = matches!(op, Op::Call | Op::TailCall | Op::Invoke);
                     let is_explicit_tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
                     let is_tail = !is_invoke && (is_explicit_tail || at_bool(&tail_calls, inst));
+                    if is_tail && let Some(disp) = ctx.stack_guard_disp {
+                        // R11 also carries an indirect tail target after argument moves.
+                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut code, disp, LINUX_X86_64_CANARY_OFFSET));
+                    }
                     let direct_target = if is_direct {
                         let rec = view.reference(RefId(at_u32(view.extra, at)));
                         Some(resolve_x64_outside(names, Outside::Func(rec.place), Space::Func, true, out, inst)?)
@@ -10004,6 +10059,9 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                                 _ => {}
                             }
                         }
+                    }
+                    if let Some(disp) = ctx.stack_guard_disp {
+                        guard_patches.push(stack_protect::emit_x86_64_epilogue_check(&mut code, disp, LINUX_X86_64_CANARY_OFFSET));
                     }
                     emit_epilogue(&mut code);
                     x64::ret(&mut code);

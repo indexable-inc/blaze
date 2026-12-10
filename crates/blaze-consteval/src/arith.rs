@@ -27,6 +27,7 @@ pub(crate) fn int_bits(i: IntTy) -> u32 {
         IntTy::I32 => 32,
         IntTy::I64 | IntTy::Isize => 64,
         IntTy::I128 => 128,
+        IntTy::Bits(w) => u32::from(w.get()),
     }
 }
 
@@ -37,6 +38,7 @@ fn uint_bits(u: UintTy) -> u32 {
         UintTy::U32 => 32,
         UintTy::U64 | UintTy::Usize => 64,
         UintTy::U128 => 128,
+        UintTy::Bits(w) => u32::from(w.get()),
     }
 }
 

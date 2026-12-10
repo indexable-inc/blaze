@@ -32,7 +32,7 @@
 //! [`BodyWorld::assoc_item`]: super::world_items::BodyWorld
 
 use blaze_id::ItemKey as LibKey;
-use blaze_surface::ItemKind;
+use blaze_surface::{Edition, ItemDetail, ItemKind};
 use blaze_typeck::Name;
 
 use super::source::NamesSource;
@@ -42,7 +42,8 @@ use super::source::NamesSource;
 /// made from has that name. No text is read, no head made, nothing allocated.
 ///
 /// A container with no member row has no members (`NamesSource::each_member`'s `false`; the
-/// head's `members` reads it as the empty list too), so it declares none.
+/// head's `members` reads it as the empty list too), so it declares none. Used by inherent-impl
+/// filtering (`check.rs`) where inherent impls can never delegate and must stay 100% text-free.
 pub(super) fn may_declare<'n, S: NamesSource<'n>>(names: S, owner: LibKey, name: Name) -> bool {
     let mut found = false;
     names.each_member(owner, &mut |m| {
@@ -56,4 +57,23 @@ pub(super) fn may_declare<'n, S: NamesSource<'n>>(names: S, owner: LibKey, name:
         }
     });
     found
+}
+
+/// Like [`may_declare`], for trait/impl `assoc_item` lookup (`world_items.rs`): also admits a
+/// trait delegation `impl Trait for T by <expr>` whose forwarding methods are synthesized when
+/// the impl head is lowered rather than written as explicit member rows.
+pub(super) fn may_declare_assoc<'n, S: NamesSource<'n>>(names: S, owner: LibKey, name: Name) -> bool {
+    if may_declare(names, owner, name) {
+        return true;
+    }
+    if names.detail_of(owner) == Some(ItemDetail::Impl)
+        && let Some(item_text) = names.signature_text_of(owner)
+    {
+        let edition = names.crate_of(owner).and_then(|c| names.edition_of(c)).unwrap_or(Edition::E2024);
+        let header = item_text.impl_header.unwrap_or(item_text.text);
+        if blaze_zir::impl_delegate_expr(header, edition).is_some() {
+            return true;
+        }
+    }
+    false
 }

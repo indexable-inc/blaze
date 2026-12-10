@@ -30,6 +30,7 @@ pub mod machine;
 pub mod module;
 pub mod package_env;
 pub mod parts;
+pub mod patches;
 pub mod record;
 pub mod sandbox;
 pub mod vfs;

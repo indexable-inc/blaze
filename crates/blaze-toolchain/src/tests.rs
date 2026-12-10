@@ -37,7 +37,7 @@ fn sample() -> (AVec<'static, u8>, AVec<'static, AVec<'static, u8>>) {
             dir: "core",
             role: Role::Core,
             pack_kind: 3,
-            pack_len: library.len() as u64,
+            pack_len: u64::try_from(library.len()).expect("pack length fits u64"),
             pack: digest(&library),
         },
         CrateIn {
@@ -49,7 +49,7 @@ fn sample() -> (AVec<'static, u8>, AVec<'static, AVec<'static, u8>>) {
             dir: "crates/blaze-std",
             role: Role::Bstd,
             pack_kind: 3,
-            pack_len: workspace.len() as u64,
+            pack_len: u64::try_from(workspace.len()).expect("pack length fits u64"),
             pack: digest(&workspace),
         },
     ];
@@ -103,7 +103,7 @@ fn a_record_refuses_another_id_and_any_changed_byte() {
 
 #[test]
 fn hex_parses_what_it_prints() {
-    let bytes: [u8; 32] = core::array::from_fn(|i| (i * 37) as u8);
+    let bytes: [u8; 32] = core::array::from_fn(|i| (i * 37).to_le_bytes()[0]);
     let hex = Hex::of(&bytes);
     assert_eq!(parse_hex(hex.as_str().as_bytes()), Some(bytes));
     let line = blaze_own::format_in!(heap(), "{hex}\n");
@@ -125,11 +125,12 @@ impl Shelf for Memory {
     }
     fn size(&mut self, name: &str) -> Result<Option<u64>, &'static str> {
         assert!(parse_hex(name.as_bytes()).is_some(), "a shelf is asked only for hex names: {name}");
-        Ok(self.0.get(name).map(|b| b.len() as u64))
+        Ok(self.0.get(name).map(|b| u64::try_from(b.len()).expect("shelf length fits u64")))
     }
     fn read(&mut self, name: &str, size: u64) -> Result<AVec<'static, u8>, &'static str> {
         let bytes = self.0.get(name).ok_or("gone")?;
-        Ok(AVec::from_slice_in(&bytes[..bytes.len().min(size as usize)], heap()))
+        let size = usize::from_le_bytes(core::array::from_fn(|i| size.to_le_bytes()[i]));
+        Ok(AVec::from_slice_in(&bytes[..bytes.len().min(size)], heap()))
     }
 }
 

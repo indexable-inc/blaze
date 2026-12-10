@@ -59,6 +59,8 @@ struct TraitRow {
     lang: Option<LangItem>,
     /// `auto trait`: implemented structurally where no impl could apply.
     auto: bool,
+    /// Additional trait flags (`TraitFlags::COHERENT`, `TraitFlags::DROP_WITH`, etc.).
+    flags: TraitFlags,
     supers: Vec<PClause>,
     assoc: Vec<AssocTyDef>,
     /// Its members' dyn-compatibility facts, known: each associated type and fn as made,
@@ -165,6 +167,8 @@ pub struct Fx {
     crate_features: blaze_own::Vec<Name, Alloc<'static>>,
     /// Whether this fixture crate enables `#![feature(staged_api)]`.
     staged_api: bool,
+    /// Per-ADT field default constant keys (`World::field_defaults`).
+    field_defaults: HashMap<ItemKey, Vec<Option<ItemKey>>>,
 }
 
 /// The shape an impl's self type is bucketed by; `None` for a blanket impl.
@@ -251,6 +255,7 @@ impl Fx {
             allow_const_fn_unstable: blaze_own::Vec::new_in(alloc),
             crate_features: blaze_own::Vec::new_in(alloc),
             staged_api: false,
+            field_defaults: HashMap::new(),
         }
     }
 
@@ -295,6 +300,11 @@ impl Fx {
 
     fn legacy_of(&self, f: ItemKey) -> &[u32] {
         self.legacy.iter().find(|(k, _)| *k == f).map_or(&[] as &[u32], |(_, at)| at.as_slice())
+    }
+
+    /// Declares default constant keys for ADT `adt`'s fields (`World::field_defaults`).
+    pub fn set_field_defaults(&mut self, adt: ItemKey, defaults: &[Option<ItemKey>]) {
+        self.field_defaults.insert(adt, defaults.to_vec());
     }
 
     /// Declares partial-borrow parameter views on `f` (`&self.{a, mut b}`, `&T.{...}`).
@@ -764,7 +774,7 @@ impl Fx {
             .collect();
         let assoc = assoc.iter().map(|&n| AssocTyDef { name: Name::of(n), item: ItemKey(crate::infer::assoc_def(key, Name::of(n))), default: None }).collect();
         let defaults = std::vec![None; generics.saturating_sub(1) as usize];
-        self.traits.push(TraitRow { key, generics, lang: None, auto: false, supers, assoc, dyn_members, defaults });
+        self.traits.push(TraitRow { key, generics, lang: None, auto: false, flags: TraitFlags::default(), supers, assoc, dyn_members, defaults });
         self.paths.push((std::vec![Name::of(name)], Def::Trait(key)));
         key
     }
@@ -789,6 +799,23 @@ impl Fx {
     pub fn auto(&mut self, k: ItemKey) {
         if let Some(t) = self.traits.iter_mut().find(|t| t.key == k) {
             t.auto = true;
+        }
+    }
+
+    /// Marks `trait_` as `#[blaze::coherent]` (`TraitFlags::COHERENT`).
+    pub fn coherent(&mut self, k: ItemKey) {
+        if let Some(t) = self.traits.iter_mut().find(|t| t.key == k) {
+            t.flags.0 |= TraitFlags::COHERENT;
+        }
+    }
+
+    /// Sets a default type on associated type `assoc_name` of `trait_`.
+    pub fn set_assoc_default(&mut self, trait_: ItemKey, assoc_name: &str, default: PTy) {
+        let name = Name::of(assoc_name);
+        if let Some(t) = self.traits.iter_mut().find(|t| t.key == trait_)
+            && let Some(a) = t.assoc.iter_mut().find(|a| a.name == name)
+        {
+            a.default = Some(default);
         }
     }
 
@@ -1246,6 +1273,13 @@ impl World for Fx {
         }))
     }
 
+    fn field_defaults(&self, _: Seal, adt: ItemKey) -> Fetch<&[Option<ItemKey>]> {
+        if self.withheld.contains(&crate::world::Question::FieldDefaults(adt)) {
+            return Err(Missing);
+        }
+        Ok(self.field_defaults.get(&adt).map_or(&[] as &[Option<ItemKey>], |v| v.as_slice()))
+    }
+
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         if let Some(v) = self.buckets.get(&(trait_, shape)) {
             return Ok(v);
@@ -1379,7 +1413,7 @@ impl World for Fx {
     fn trait_def(&self, _: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
         Ok(self.trait_row(trait_).map(|t| TraitDef {
             generics: t.generics,
-            flags: TraitFlags(if t.auto { TraitFlags::AUTO } else { 0 }),
+            flags: TraitFlags(t.flags.0 | if t.auto { TraitFlags::AUTO } else { 0 }),
             lang: t.lang,
             supertraits: &t.supers,
             assoc_types: &t.assoc,
@@ -1452,6 +1486,8 @@ pub struct Bb {
     unsafe_blocks: Vec<ExprId>,
     /// The body's edition (`BodyView::edition`), 2021 unless [`Bb::body_edition`] says.
     edition: Edition,
+    /// The package Blaze edition (`BodyView::blaze_edition`), `None` unless [`Bb::blaze_edition`] says.
+    blaze_edition: Option<edition::BlazeEdition>,
     /// The expressions [`Bb::expr_edition`] marks as written in another edition, ascending,
     /// and the runs `BodyView::expr_editions` made of them against `edition`.
     expr_marks: Vec<(ExprId, Edition)>,
@@ -1500,6 +1536,7 @@ impl Bb {
             call_arg_ints: Vec::new(),
             unsafe_blocks: Vec::new(),
             edition: Edition::E2021,
+            blaze_edition: None,
             expr_marks: Vec::new(),
             expr_editions: Vec::new(),
             pat_marks: Vec::new(),
@@ -1565,6 +1602,37 @@ impl Bb {
             Ok(i) => self.for_indices_loops[i] = entry,
             Err(i) => self.for_indices_loops.insert(i, entry),
         }
+    }
+
+    /// Sets the body's Blaze edition (`BodyView::blaze_edition`).
+    pub fn blaze_edition(&mut self, ed: Option<edition::BlazeEdition>) {
+        self.blaze_edition = ed;
+    }
+
+    /// An anonymous record / inferred struct literal with explicit `..` defaults (`{ a: x, .. }`).
+    pub fn record_lit_defaults(&mut self, fields: &[(&str, ExprId)]) -> ExprId {
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        self.e(Expr::Record { fields: flist, base: crate::body::StructBase::Defaults })
+    }
+
+    /// A nominal struct literal with explicit `..` defaults (`S { a: x, .. }`).
+    pub fn struct_lit_defaults(&mut self, segments: &[&str], fields: &[(&str, ExprId)]) -> ExprId {
+        let start = self.segments.len() as u32;
+        for s in segments {
+            self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
+        }
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        self.e(Expr::Struct { path, fields: flist, base: crate::body::StructBase::Defaults })
     }
 
     /// The body as written in edition `ed`; the marked expressions and patterns keep theirs.
@@ -1663,7 +1731,7 @@ impl Bb {
         let start = self.segments.len() as u32;
         self.segments.push(Segment { name: Name::of(name), generic_args, has_args: true });
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1674,7 +1742,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1686,7 +1754,7 @@ impl Bb {
         }
         let at = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: None, ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
@@ -1715,7 +1783,7 @@ impl Bb {
         }
         let path = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: None, ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         let at = self.pats.len() as u32;
         self.pats.push(Pat::Path(PathIdx(path)));
         self.pat_ranges.push(Range { start: 1000 + at, end: 1001 + at });
@@ -1727,22 +1795,49 @@ impl Bb {
         let tstart = self.segments.len() as u32;
         self.segments.push(Segment { name: Name::of(tr), generic_args: List::EMPTY, has_args: false });
         let tpath = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start: tstart, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         let start = self.segments.len() as u32;
         for s in segments {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let at = self.paths.len() as u32;
         let anchor = Some(crate::body::Anchor { ty, trait_: Some(PathIdx(tpath)), ty_range: Range::default() });
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor, inferred_enum: false });
         self.e(Expr::Path(PathIdx(at)))
     }
 
     /// A desugaring's path to the lang item `l` (no segments).
     fn lang_path_idx(&mut self, l: LangItem) -> PathIdx {
         let at = self.paths.len() as u32;
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List::EMPTY, lang: Some(l), anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List::EMPTY, lang: Some(l), anchor: None, inferred_enum: false });
         PathIdx(at)
+    }
+
+    /// A leading-dot inferred enum variant expression `.Variant` (unit or tuple callee).
+    pub fn inferred_variant(&mut self, variant: &str) -> ExprId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let at = self.paths.len() as u32;
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        self.e(Expr::Path(PathIdx(at)))
+    }
+
+    /// A leading-dot inferred enum struct variant expression `.Variant { fields.. }`.
+    pub fn inferred_variant_struct(&mut self, variant: &str, fields: &[(&str, ExprId)], base: Option<ExprId>) -> ExprId {
+        let start = self.segments.len() as u32;
+        self.segments.push(Segment { name: Name::of(variant), generic_args: List::EMPTY, has_args: false });
+        let path = PathIdx(self.paths.len() as u32);
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: true });
+        let fstart = self.field_inits.len() as u32;
+        for &(name, expr) in fields {
+            self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
+        }
+        let flist = List { start: fstart, len: fields.len() as u32 };
+        let base = match base {
+            Some(e) => crate::body::StructBase::Expr(e),
+            None => crate::body::StructBase::None,
+        };
+        self.e(Expr::Struct { path, fields: flist, base })
     }
 
     /// A value path to the lang item `l`, as a desugaring writes it.
@@ -1871,7 +1966,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let fstart = self.field_inits.len() as u32;
         for &(name, expr) in fields {
             self.field_inits.push(crate::body::FieldInit { name: Name::of(name), expr });
@@ -1890,7 +1985,7 @@ impl Bb {
             self.segments.push(Segment { name: Name::of(s), generic_args: List::EMPTY, has_args: false });
         }
         let path = PathIdx(self.paths.len() as u32);
-        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None });
+        self.paths.push(BodyPath { scope: ScopeId(0), segments: List { start, len: segments.len() as u32 }, lang: None, anchor: None, inferred_enum: false });
         let fstart = self.field_pats.len() as u32;
         for &(name, pat) in fields {
             self.field_pats.push(crate::body::FieldPat { name: Name::of(name), pat });
@@ -1996,6 +2091,7 @@ impl Bb {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: self.blaze_edition,
             params: &self.params,
             root,
             exprs: &self.exprs,
@@ -2135,24 +2231,26 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
         PNode::Bool => return String::from("bool"),
         PNode::Char => return String::from("char"),
         PNode::Int(i) => {
-            return String::from(match i {
-                IntTy::Isize => "isize",
-                IntTy::I8 => "i8",
-                IntTy::I16 => "i16",
-                IntTy::I32 => "i32",
-                IntTy::I64 => "i64",
-                IntTy::I128 => "i128",
-            });
+            return match i {
+                IntTy::Isize => String::from("isize"),
+                IntTy::I8 => String::from("i8"),
+                IntTy::I16 => String::from("i16"),
+                IntTy::I32 => String::from("i32"),
+                IntTy::I64 => String::from("i64"),
+                IntTy::I128 => String::from("i128"),
+                IntTy::Bits(w) => format!("i{}", w.get()),
+            };
         }
         PNode::Uint(u) => {
-            return String::from(match u {
-                UintTy::Usize => "usize",
-                UintTy::U8 => "u8",
-                UintTy::U16 => "u16",
-                UintTy::U32 => "u32",
-                UintTy::U64 => "u64",
-                UintTy::U128 => "u128",
-            });
+            return match u {
+                UintTy::Usize => String::from("usize"),
+                UintTy::U8 => String::from("u8"),
+                UintTy::U16 => String::from("u16"),
+                UintTy::U32 => String::from("u32"),
+                UintTy::U64 => String::from("u64"),
+                UintTy::U128 => String::from("u128"),
+                UintTy::Bits(w) => format!("u{}", w.get()),
+            };
         }
         PNode::Float(f) => {
             return String::from(match f {
@@ -2218,22 +2316,28 @@ pub fn show(fx: &Fx, t: PTys<'_>, p: PTy) -> String {
             Task::Ty(cur) => match *t.get(cur).expect("a shown type in its table") {
                 PNode::Bool => out.push_str("bool"),
                 PNode::Char => out.push_str("char"),
-                PNode::Int(i) => out.push_str(match i {
-                    IntTy::Isize => "isize",
-                    IntTy::I8 => "i8",
-                    IntTy::I16 => "i16",
-                    IntTy::I32 => "i32",
-                    IntTy::I64 => "i64",
-                    IntTy::I128 => "i128",
-                }),
-                PNode::Uint(u) => out.push_str(match u {
-                    UintTy::Usize => "usize",
-                    UintTy::U8 => "u8",
-                    UintTy::U16 => "u16",
-                    UintTy::U32 => "u32",
-                    UintTy::U64 => "u64",
-                    UintTy::U128 => "u128",
-                }),
+                PNode::Int(i) => match i {
+                    IntTy::Isize => out.push_str("isize"),
+                    IntTy::I8 => out.push_str("i8"),
+                    IntTy::I16 => out.push_str("i16"),
+                    IntTy::I32 => out.push_str("i32"),
+                    IntTy::I64 => out.push_str("i64"),
+                    IntTy::I128 => out.push_str("i128"),
+                    IntTy::Bits(w) => {
+                        let _ = write!(out, "i{}", w.get());
+                    }
+                },
+                PNode::Uint(u) => match u {
+                    UintTy::Usize => out.push_str("usize"),
+                    UintTy::U8 => out.push_str("u8"),
+                    UintTy::U16 => out.push_str("u16"),
+                    UintTy::U32 => out.push_str("u32"),
+                    UintTy::U64 => out.push_str("u64"),
+                    UintTy::U128 => out.push_str("u128"),
+                    UintTy::Bits(w) => {
+                        let _ = write!(out, "u{}", w.get());
+                    }
+                },
                 PNode::Float(f) => out.push_str(match f {
                     FloatTy::F16 => "f16",
                     FloatTy::F32 => "f32",

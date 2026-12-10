@@ -4,7 +4,6 @@ use alloc::vec::Vec;
 
 pub(super) use client_hello::CompleteClientHelloHandling;
 use pki_types::{CertificateDer, UnixTime};
-use subtle::ConstantTimeEq;
 
 use super::hs::{self, HandshakeHashOrBuffer, ServerContext};
 use super::server_conn::ServerConnectionData;
@@ -115,7 +114,7 @@ mod client_hello {
             let real_binder =
                 key_schedule.resumption_psk_binder_key_and_sign_verify_data(&handshake_hash);
 
-            ConstantTimeEq::ct_eq(real_binder.as_ref(), binder).into()
+            crate::ct::ct_eq(real_binder.as_ref(), binder)
         }
 
         fn attempt_tls13_ticket_decryption(
@@ -1397,7 +1396,7 @@ impl State<ServerConnectionData> for ExpectFinished {
             .key_schedule
             .sign_client_finish(&handshake_hash, cx.common);
 
-        let fin = match ConstantTimeEq::ct_eq(expect_verify_data.as_ref(), finished.bytes()).into()
+        let fin = match crate::ct::ct_eq(expect_verify_data.as_ref(), finished.bytes())
         {
             true => verify::FinishedMessageVerified::assertion(),
             false => {

@@ -29,20 +29,6 @@ fn t(s: &str) -> Txt {
     String::from_str_in(s, a())
 }
 
-/// `format_in!` in the test heap.
-macro_rules! format_t {
-    ($($arg:tt)*) => {
-        blaze_own::format_in!(a(), $($arg)*)
-    };
-}
-
-/// `vec_in!` in the test heap.
-macro_rules! vec_t {
-    ($($value:tt)*) => {
-        blaze_own::vec_in![a(); $($value)*]
-    };
-}
-
 /// A value's text (its `Display`) in the test heap: a `&str` copied, a version or a note shown.
 trait Own {
     fn own(&self) -> Txt;
@@ -50,7 +36,7 @@ trait Own {
 
 impl<T: fmt::Display + ?Sized> Own for T {
     fn own(&self) -> Txt {
-        format_t!("{}", self)
+        blaze_own::format_in!(a(), "{}", self)
     }
 }
 
@@ -76,13 +62,13 @@ fn forever<T: 'static>(value: T) -> &'static T {
 /// it into its own `String` (blaze-sim's test API still holds the global heap's; no `std` path is
 /// named here, so the tests are ready for the blaze edition once its tests are built: S5b).
 fn oracle(why: fmt::Arguments<'_>) -> Broke {
-    Broke::oracle(format_t!("{}", why).as_str())
+    Broke::oracle(blaze_own::format_in!(a(), "{}", why).as_str())
 }
 
 /// The harness gone wrong (see [`oracle`]): `Broke::Harness` has no constructor from text, so the
 /// text is converted by `From<&str>` into the variant's own `String`.
 fn harness(why: fmt::Arguments<'_>) -> Broke {
-    Broke::Harness(format_t!("{}", why).as_str().into())
+    Broke::Harness(blaze_own::format_in!(a(), "{}", why).as_str().into())
 }
 
 /// tempo-primitives and reth-codecs in miniature: dev-dependency unification (src/tests/dev_unify.rs).
@@ -243,7 +229,7 @@ impl P {
             features.push(FeatureDef { name: t(name), values: vs });
         }
         for d in self.deps.iter().filter(|d| d.optional) {
-            let named = self.features.iter().any(|(_, vs)| vs.iter().any(|v| *v == format_t!("dep:{}", d.key)));
+            let named = self.features.iter().any(|(_, vs)| vs.iter().any(|v| *v == blaze_own::format_in!(a(), "dep:{}", d.key)));
             let exists = features.iter().any(|f: &FeatureDef<'_>| f.name.as_str() == d.key);
             if !named && !exists {
                 let mut vs = Vec::new_in(a());
@@ -277,7 +263,7 @@ impl P {
             for f in required.iter() {
                 required_features.push(t(f));
             }
-            bins.push(Bin { name: t(b), root: t(&format_t!("src/bin/{b}.rs")), required_features });
+            bins.push(Bin { name: t(b), root: t(&blaze_own::format_in!(a(), "src/bin/{b}.rs")), required_features });
         }
         let mut extras = Vec::new_in(a());
         for (kind, name, required) in self.extras.iter() {
@@ -291,7 +277,7 @@ impl P {
                 ExtraKind::Example => "examples",
                 ExtraKind::Bench => "benches",
             };
-            extras.push(Extra { kind: *kind, name: t(name), root: t(&format_t!("{dir}/{name}.rs")), harness: true, test: *kind == ExtraKind::Test, required_features });
+            extras.push(Extra { kind: *kind, name: t(name), root: t(&blaze_own::format_in!(a(), "{dir}/{name}.rs")), harness: true, test: *kind == ExtraKind::Test, required_features });
         }
         Package {
             name: t(&self.name),
@@ -318,7 +304,7 @@ impl P {
 fn lock_text(world: &[P]) -> Txt {
     let mut out = t("version = 4\n");
     for p in world {
-        out.push_str(&format_t!("\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version));
+        out.push_str(&blaze_own::format_in!(a(), "\n[[package]]\nname = \"{}\"\nversion = \"{}\"\n", p.name, p.version));
         if !p.member {
             out.push_str("source = \"registry+https://github.com/rust-lang/crates.io-index\"\n");
             out.push_str("checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n");
@@ -333,7 +319,7 @@ fn lock_text(world: &[P]) -> Txt {
             let Some(q) = fits.first() else { continue };
             entries.push(match same.len() {
                 1 => q.name.clone(),
-                _ => format_t!("{} {}", q.name, q.version),
+                _ => blaze_own::format_in!(a(), "{} {}", q.name, q.version),
             });
         }
         entries.sort_unstable();
@@ -341,7 +327,7 @@ fn lock_text(world: &[P]) -> Txt {
         if !entries.is_empty() {
             out.push_str("dependencies = [\n");
             for e in entries {
-                out.push_str(&format_t!(" \"{e}\",\n"));
+                out.push_str(&blaze_own::format_in!(a(), " \"{e}\",\n"));
             }
             out.push_str("]\n");
         }
@@ -443,18 +429,18 @@ fn lines(graph: &UnitGraph<'_>) -> Vs<Txt> {
             let kind = match &u.kind {
                 UnitKind::Lib => "lib".own(),
                 UnitKind::ProcMacro => "proc-macro".own(),
-                UnitKind::Bin(b) => format_t!("bin:{b}"),
+                UnitKind::Bin(b) => blaze_own::format_in!(a(), "bin:{b}"),
                 UnitKind::BuildScript => "build".own(),
                 UnitKind::Test { bin: None } => "test".own(),
-                UnitKind::Test { bin: Some(b) } => format_t!("test:{b}"),
-                UnitKind::IntegrationTest(x) => format_t!("integration-test:{}", x.name),
-                UnitKind::Example(x) => format_t!("example:{}", x.name),
-                UnitKind::Bench(x) => format_t!("bench:{}", x.name),
+                UnitKind::Test { bin: Some(b) } => blaze_own::format_in!(a(), "test:{b}"),
+                UnitKind::IntegrationTest(x) => blaze_own::format_in!(a(), "integration-test:{}", x.name),
+                UnitKind::Example(x) => blaze_own::format_in!(a(), "example:{}", x.name),
+                UnitKind::Bench(x) => blaze_own::format_in!(a(), "bench:{}", x.name),
             };
             let side = if u.for_host { "host" } else { "target" };
             let fs: Vs<&str> = u.features.iter().map(|f| f.as_str()).collect_in(a());
-            let ds: Vs<Txt> = u.deps.iter().map(|d| format_t!("{}={}", d.name, graph.units[d.unit.index()].name)).collect_in(a());
-            format_t!("{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(&fs, ","), join(&ds, ","))
+            let ds: Vs<Txt> = u.deps.iter().map(|d| blaze_own::format_in!(a(), "{}={}", d.name, graph.units[d.unit.index()].name)).collect_in(a());
+            blaze_own::format_in!(a(), "{} {} {kind} {side} [{}] -> {}", u.name, u.version, join(&fs, ","), join(&ds, ","))
         })
         .collect_in(a())
 }
@@ -480,7 +466,7 @@ fn slash_turns_on_the_dependency_and_its_implicit_feature() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [default,fast,x] -> x=x".own(),
             "x 1.0.0 lib target [simd] -> ".own(),
         ]
@@ -508,7 +494,7 @@ fn dep_colon_makes_no_implicit_feature() {
         pkg("lib").feature("tls", &["dep:x"]).dep(dep("x").optional()),
         pkg("x"),
     ];
-    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), vec_t!["lib 1.0.0 lib target [tls] -> x=x".own()]);
+    assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "lib "), blaze_own::vec_in![a(); "lib 1.0.0 lib target [tls] -> x=x".own()]);
 }
 
 /// A binary whose `required-features` are not all on is no unit (the Cargo Book, "Cargo
@@ -535,11 +521,11 @@ fn required_features_skip_a_binary() {
         ok(&world(required), o).into_iter().filter(|l| l.contains(" bin:")).collect_in(a())
     };
     let off = opts(Resolver::V2);
-    assert_eq!(bins(&off, &["localnet"]), vec_t!["app 1.0.0 bin:app target [] -> app=app".own()]);
-    let on = Opts { features: vec_t!["localnet".own()], ..opts(Resolver::V2) };
+    assert_eq!(bins(&off, &["localnet"]), blaze_own::vec_in![a(); "app 1.0.0 bin:app target [] -> app=app".own()]);
+    let on = Opts { features: blaze_own::vec_in![a(); "localnet".own()], ..opts(Resolver::V2) };
     assert_eq!(
         bins(&on, &["localnet"]),
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 bin:app target [localnet] -> app=app,nix=nix".own(),
             "app 1.0.0 bin:app-localnet target [localnet] -> app=app,nix=nix".own(),
         ]
@@ -553,7 +539,7 @@ fn required_features_skip_a_binary() {
     }
     // `nix/signal`: nix on (by `localnet`) but without `signal` skips; with it, a unit.
     assert_eq!(bins(&on, &["nix/signal"]).len(), 1, "nix lacks `signal`: the binary is skipped");
-    let signal = Opts { features: vec_t!["localnet".own(), "nix/signal".own()], ..opts(Resolver::V2) };
+    let signal = Opts { features: blaze_own::vec_in![a(); "localnet".own(), "nix/signal".own()], ..opts(Resolver::V2) };
     assert_eq!(bins(&signal, &["nix/signal"]).len(), 2, "nix has `signal`: the binary is a unit");
 }
 
@@ -579,16 +565,16 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     let tests = Opts { tests: true, ..opts(Resolver::V2) };
     let graph = solve(&world, &tests).unwrap_or_else(|e| panic!("{e}"));
     let extras: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains("integration-test:") || l.contains("example:") || l.contains("bench:")).collect_in(a());
-    assert_eq!(extras, vec_t!["turso 1.0.0 integration-test:plain target [] -> turso=turso".own()], "only the target with nothing required");
+    assert_eq!(extras, blaze_own::vec_in![a(); "turso 1.0.0 integration-test:plain target [] -> turso=turso".own()], "only the target with nothing required");
     let said: Vs<(LeftOutKind, &str, Vs<&str>)> =
         graph.left_out.iter().map(|l| (l.kind, l.name.as_str(), l.off.iter().map(|f| f.as_str()).collect_in(a()))).collect_in(a());
     assert_eq!(
         said,
-        vec_t![
-            (LeftOutKind::Bin, "turso-sync", vec_t!["sync"]),
-            (LeftOutKind::Example, "both", vec_t!["bench", "sync"]),
-            (LeftOutKind::Example, "sync_example", vec_t!["sync"]),
-            (LeftOutKind::Bench, "logical_log_serialization", vec_t!["bench"]),
+        blaze_own::vec_in![a();
+            (LeftOutKind::Bin, "turso-sync", blaze_own::vec_in![a(); "sync"]),
+            (LeftOutKind::Example, "both", blaze_own::vec_in![a(); "bench", "sync"]),
+            (LeftOutKind::Example, "sync_example", blaze_own::vec_in![a(); "sync"]),
+            (LeftOutKind::Bench, "logical_log_serialization", blaze_own::vec_in![a(); "bench"]),
         ],
         "each skip is said, with what is off"
     );
@@ -600,7 +586,7 @@ fn required_features_skip_a_test_example_or_bench_and_say_so() {
     let back = record::decode(&bytes, a()).expect("the record decodes");
     assert_eq!(back.graph.left_out, graph.left_out, "the record holds the left-out targets");
 
-    let on = Opts { features: vec_t!["bench".own(), "sync".own()], ..tests.clone() };
+    let on = Opts { features: blaze_own::vec_in![a(); "bench".own(), "sync".own()], ..tests.clone() };
     let graph = solve(&world, &on).unwrap_or_else(|e| panic!("{e}"));
     let made: Vs<Txt> = lines(&graph).into_iter().filter(|l| l.contains("example:") || l.contains("bench:") || l.contains(" bin:")).collect_in(a());
     assert_eq!(made.len(), 4, "TWIN: with the features on every target is a unit: {made:?}");
@@ -621,17 +607,17 @@ fn weak_feature_waits_for_its_dependency() {
         pkg("app").member().feature("default", &["x?/simd"]).dep(dep("x").optional()),
         pkg("x").feature("simd", &[]),
     ];
-    assert_eq!(ok(&off, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [default] -> ".own()]);
+    assert_eq!(ok(&off, &opts(Resolver::V2)), blaze_own::vec_in![a(); "app 1.0.0 lib target [default] -> ".own()]);
     let planted = Opts { plant: Plant::WeakEnables, ..opts(Resolver::V2) };
     let got = match solve(&off, &planted) {
         Ok(g) => lines(&g),
         Err(e) => panic!("{e}"),
     };
-    assert_ne!(got, vec_t!["app 1.0.0 lib target [default] -> ".own()], "the planted bug went unseen");
+    assert_ne!(got, blaze_own::vec_in![a(); "app 1.0.0 lib target [default] -> ".own()], "the planted bug went unseen");
     // On: the weak value comes before or after the dependency is turned on.
     for order in [["x?/simd", "x"], ["x", "x?/simd"]] {
         let on = [pkg("app").member().feature("default", &order).dep(dep("x").optional()), pkg("x").feature("simd", &[])];
-        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), vec_t!["x 1.0.0 lib target [simd] -> ".own()]);
+        assert_eq!(features_of(&ok(&on, &opts(Resolver::V2)), "x "), blaze_own::vec_in![a(); "x 1.0.0 lib target [simd] -> ".own()]);
     }
 }
 
@@ -789,9 +775,9 @@ fn integration_tests_examples_and_benches_are_units() {
 fn defaults_and_their_unification() {
     let s = pkg("s").feature("default", &["std"]).feature("std", &[]);
     let alone = [pkg("app").member().dep(dep("s").no_default()), s.clone()];
-    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&ok(&alone, &opts(Resolver::V2)), "s "), blaze_own::vec_in![a(); "s 1.0.0 lib target [] -> ".own()]);
     let both = [pkg("app").member().dep(dep("s").no_default()).dep(dep("b")), pkg("b").dep(dep("s")), s];
-    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), vec_t!["s 1.0.0 lib target [default,std] -> ".own()]);
+    assert_eq!(features_of(&ok(&both, &opts(Resolver::V2)), "s "), blaze_own::vec_in![a(); "s 1.0.0 lib target [default,std] -> ".own()]);
 }
 
 /// Rule 4: the command line's flags.
@@ -803,16 +789,16 @@ fn command_line_flags() {
     ];
     let mut o = opts(Resolver::V2);
     o.no_default_features = true;
-    assert_eq!(features_of(&ok(&world, &o), "app "), vec_t!["app 1.0.0 lib target [] -> s=s".own()]);
-    o.features = vec_t!["b".own(), "s/y".own()];
+    assert_eq!(features_of(&ok(&world, &o), "app "), blaze_own::vec_in![a(); "app 1.0.0 lib target [] -> s=s".own()]);
+    o.features = blaze_own::vec_in![a(); "b".own(), "s/y".own()];
     let got = ok(&world, &o);
-    assert_eq!(features_of(&got, "app "), vec_t!["app 1.0.0 lib target [b] -> s=s".own()]);
-    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [x,y] -> ".own()]);
+    assert_eq!(features_of(&got, "app "), blaze_own::vec_in![a(); "app 1.0.0 lib target [b] -> s=s".own()]);
+    assert_eq!(features_of(&got, "s "), blaze_own::vec_in![a(); "s 1.0.0 lib target [x,y] -> ".own()]);
     let mut all = opts(Resolver::V2);
     all.all_features = true;
-    assert_eq!(features_of(&ok(&world, &all), "app "), vec_t!["app 1.0.0 lib target [a,b,default] -> s=s".own()]);
+    assert_eq!(features_of(&ok(&world, &all), "app "), blaze_own::vec_in![a(); "app 1.0.0 lib target [a,b,default] -> s=s".own()]);
     let mut none = opts(Resolver::V2);
-    none.features = vec_t!["nope".own()];
+    none.features = blaze_own::vec_in![a(); "nope".own()];
     assert!(matches!(solve(&world, &none), Err(UnitError::NoRootHasFeature { .. })));
 }
 
@@ -825,7 +811,7 @@ fn diamond_unifies() {
         pkg("c").dep(dep("d").features(&["two"])),
         pkg("d").feature("one", &[]).feature("two", &[]).feature("three", &[]),
     ];
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), vec_t!["d 1.0.0 lib target [one,two] -> ".own()]);
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V2)), "d "), blaze_own::vec_in![a(); "d 1.0.0 lib target [one,two] -> ".own()]);
 }
 
 /// Rule 6 and 12: under resolver 1 a build-dependency's features reach the normal dependency
@@ -838,7 +824,7 @@ fn resolver_1_against_2_on_a_build_dependency() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V1)),
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 build host [] -> s=s".own(),
             "s 1.0.0 lib target [std] -> ".own(),
@@ -847,7 +833,7 @@ fn resolver_1_against_2_on_a_build_dependency() {
     );
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 build host [] -> s=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
@@ -873,7 +859,7 @@ fn proc_macro_dependencies_are_decoupled() {
     let got = ok(&world, &opts(Resolver::V2));
     assert_eq!(
         got,
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> m=m,s=s".own(),
             "m 1.0.0 proc-macro host [] -> s=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
@@ -927,12 +913,12 @@ fn target_specific_dependencies() {
         pkg("s").feature("win", &[]),
         pkg("w"),
     ];
-    assert_eq!(ok(&world, &opts(Resolver::V2)), vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
-    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
+    assert_eq!(ok(&world, &opts(Resolver::V2)), blaze_own::vec_in![a(); "app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&ok(&world, &opts(Resolver::V1)), "s "), blaze_own::vec_in![a(); "s 1.0.0 lib target [win] -> ".own()]);
     let on_windows = Opts { target: windows(), ..opts(Resolver::V2) };
     let got = ok(&world, &on_windows);
-    assert_eq!(features_of(&got, "s "), vec_t!["s 1.0.0 lib target [win] -> ".own()]);
-    assert_eq!(features_of(&got, "w "), vec_t!["w 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(features_of(&got, "s "), blaze_own::vec_in![a(); "s 1.0.0 lib target [win] -> ".own()]);
+    assert_eq!(features_of(&got, "w "), blaze_own::vec_in![a(); "w 1.0.0 lib target [] -> ".own()]);
     // A target name.
     let named = [pkg("app").member().dep(dep("w").on("x86_64-pc-windows-msvc")), pkg("w")];
     assert_eq!(ok(&named, &opts(Resolver::V2)).len(), 1);
@@ -948,13 +934,13 @@ fn dev_dependencies_only_with_tests() {
         pkg("t"),
     ];
     let calm = ok(&world, &opts(Resolver::V2));
-    assert_eq!(calm, vec_t!["app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
+    assert_eq!(calm, blaze_own::vec_in![a(); "app 1.0.0 lib target [] -> s=s".own(), "s 1.0.0 lib target [] -> ".own()]);
     let leaked = ok(&world, &Opts { plant: Plant::DevLeaks, ..opts(Resolver::V2) });
     assert_ne!(features_of(&leaked, "s "), features_of(&calm, "s "), "the planted leak went unseen");
     let tests = ok(&world, &Opts { tests: true, ..opts(Resolver::V2) });
     assert_eq!(
         tests,
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> s=s".own(),
             "app 1.0.0 test target [] -> s=s,t=t".own(),
             "s 1.0.0 lib target [dev] -> ".own(),
@@ -973,7 +959,7 @@ fn a_dev_dependency_on_the_tested_library_is_two_units_not_a_cycle() {
     let world = [pkg("app").member().dep(dep("h").dev()), pkg("h").dep(dep("app"))];
     assert_eq!(
         ok(&world, &Opts { tests: true, ..opts(Resolver::V2) }),
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> ".own(),
             "app 1.0.0 test target [] -> h=h".own(),
             "h 1.0.0 lib target [] -> app=app".own(),
@@ -992,7 +978,7 @@ fn renamed_and_two_versions() {
     ];
     assert_eq!(
         ok(&world, &opts(Resolver::V2)),
-        vec_t![
+        blaze_own::vec_in![a();
             "app 1.0.0 lib target [] -> s=s,s_two=s".own(),
             "s 1.0.0 lib target [] -> ".own(),
             "s 2.0.0 lib target [new] -> ".own(),
@@ -1010,7 +996,7 @@ fn bins_depend_on_their_library() {
     };
     assert_eq!(
         lines(&graph),
-        vec_t!["app 1.0.0 lib target [] -> here=here".own(), "app 1.0.0 bin:cli target [] -> app=app,here=here".own(), "here 1.0.0 lib target [] -> ".own()]
+        blaze_own::vec_in![a(); "app 1.0.0 lib target [] -> here=here".own(), "app 1.0.0 bin:cli target [] -> app=app,here=here".own(), "here 1.0.0 lib target [] -> ".own()]
     );
 }
 
@@ -1069,7 +1055,7 @@ fn unit_cfgs() {
             .cfg
             .iter()
             .map(|c| match &c.value {
-                Some(v) => format_t!("{}=\"{}\"", c.name, v),
+                Some(v) => blaze_own::format_in!(a(), "{}=\"{}\"", c.name, v),
                 None => c.name.own(),
             })
             .collect_in(a())
@@ -1080,7 +1066,7 @@ fn unit_cfgs() {
     // `mac()` lists no panic atom.
     assert_eq!(
         text(1),
-        vec_t![
+        blaze_own::vec_in![a();
             "debug_assertions",
             "feature=\"default\"",
             "feature=\"x\"",
@@ -1101,7 +1087,7 @@ fn unit_cfgs() {
 /// values name what exists; `p0` is the one member.
 fn draw_world(tape: &Tape) -> Vs<P> {
     let n = 2 + tape.index(5, "packages");
-    let mut world: Vs<P> = (0..n).map(|i| pkg(&format_t!("p{i}"))).collect_in(a());
+    let mut world: Vs<P> = (0..n).map(|i| pkg(&blaze_own::format_in!(a(), "p{i}"))).collect_in(a());
     world[0].member = true;
     for i in (0..n).rev() {
         world[i].proc_macro = i > 0 && tape.index(5, "proc-macro") == 0;
@@ -1111,7 +1097,7 @@ fn draw_world(tape: &Tape) -> Vs<P> {
                 continue;
             }
             let child_features: Vs<Txt> = world[j].features.iter().map(|f| f.0.clone()).collect_in(a());
-            let mut d = dep(&format_t!("p{j}"));
+            let mut d = dep(&blaze_own::format_in!(a(), "p{j}"));
             d.optional = tape.bool("optional");
             d.default_features = tape.bool("defaults");
             d.kind = match tape.index(4, "kind") {
@@ -1133,10 +1119,10 @@ fn draw_world(tape: &Tape) -> Vs<P> {
             for _ in 0..tape.index(3, "values") {
                 let deps = world[i].deps.clone();
                 match tape.index(4, "value kind") {
-                    0 if k > 0 => values.push(format_t!("f{}", tape.index(k, "earlier feature"))),
+                    0 if k > 0 => values.push(blaze_own::format_in!(a(), "f{}", tape.index(k, "earlier feature"))),
                     1 if deps.iter().any(|d| d.optional) => {
                         let opt: Vs<&D> = deps.iter().filter(|d| d.optional).collect_in(a());
-                        values.push(format_t!("dep:{}", tape.one_of(&opt, "dep").key));
+                        values.push(blaze_own::format_in!(a(), "dep:{}", tape.one_of(&opt, "dep").key));
                     }
                     2 | 3 if !deps.is_empty() => {
                         let d = tape.one_of(&deps, "dep");
@@ -1146,16 +1132,16 @@ fn draw_world(tape: &Tape) -> Vs<P> {
                             continue;
                         }
                         let weak = if d.optional && tape.bool("weak") { "?" } else { "" };
-                        values.push(format_t!("{}{weak}/{}", d.key, tape.one_of(&fs, "dep feature")));
+                        values.push(blaze_own::format_in!(a(), "{}{weak}/{}", d.key, tape.one_of(&fs, "dep feature")));
                     }
                     _ => {}
                 }
             }
-            world[i].features.push((format_t!("f{k}"), values));
+            world[i].features.push((blaze_own::format_in!(a(), "f{k}"), values));
         }
         if !world[i].features.is_empty() && tape.bool("has default") {
             let f = tape.one_of(&world[i].features, "default").0.clone();
-            world[i].features.push(("default".own(), vec_t![f]));
+            world[i].features.push(("default".own(), blaze_own::vec_in![a(); f]));
         }
     }
     world
@@ -1298,11 +1284,11 @@ fn the_record_round_trips_and_is_one_bytes() {
 /// A two-member workspace's files, `a` asking `b` for `features`; `a`'s manifest carries
 /// `extra` (lines that change no resolution: a description, a comment, a key order).
 fn workspace_files(features: &str, extra: &str) -> Vs<(Txt, Txt)> {
-    vec_t![
+    blaze_own::vec_in![a();
         ("Cargo.toml".own(), "[workspace]\nmembers = [\"a\", \"b\"]\nresolver = \"2\"\n".own()),
         (
             "a/Cargo.toml".own(),
-            format_t!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n"),
+            blaze_own::format_in!(a(), "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[dependencies]\nb = {{ path = \"../b\", features = [{features}] }}\n"),
         ),
         ("a/src/lib.rs".own(), String::new_in(a())),
         ("b/Cargo.toml".own(), "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nx = []\ny = []\n".own()),
@@ -1329,7 +1315,7 @@ fn lay_out_files(files: &[(Txt, Txt)], source: &mut record::Source) -> blaze_man
                 Need::Listing(dir) => {
                     let prefix = match dir.is_empty() {
                         true => String::new_in(a()),
-                        false => format_t!("{dir}/"),
+                        false => blaze_own::format_in!(a(), "{dir}/"),
                     };
                     let mut entries: Vs<Entry<'_>> = Vec::new_in(a());
                     for (path, _) in files.iter() {
@@ -1435,8 +1421,8 @@ version = \"0.1.0\"
 ";
     let lock = Lock::read(lock_text.as_bytes(), a()).expect("lock");
     let app_id = lock.named("app").next().expect("app");
-    let foo1_id = lock.named("foo").find(|id| format_t!("{}", lock.package(*id).version) == "1.0.0").expect("foo 1.0.0");
-    let foo2_id = lock.named("foo").find(|id| format_t!("{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
+    let foo1_id = lock.named("foo").find(|id| blaze_own::format_in!(a(), "{}", lock.package(*id).version) == "1.0.0").expect("foo 1.0.0");
+    let foo2_id = lock.named("foo").find(|id| blaze_own::format_in!(a(), "{}", lock.package(*id).version) == "2.0.0").expect("foo 2.0.0");
     let helper_id = lock.named("helper").next().expect("helper");
 
     let empty_pkg = |name: &str, deps: Vs<Dep<'static>>| -> Package<'static> {
@@ -1472,21 +1458,21 @@ version = \"0.1.0\"
 
     let app_pkg = empty_pkg(
         "app",
-        vec_t![
+        blaze_own::vec_in![a();
             make_dep("foo", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("1.0")) }),
             make_dep("foo2", "foo", DepKind::Normal, DepSource::Registry { req: Some(t("2.0")) }),
         ],
     );
     let foo1_pkg = empty_pkg(
         "foo",
-        vec_t![
+        blaze_own::vec_in![a();
             make_dep("helper", "helper", DepKind::Normal, DepSource::Path),
             // Not in Cargo.lock: must be ignored because foo 1.0.0 is NOT a workspace member.
             make_dep("missing_dev", "missing_dev", DepKind::Dev, DepSource::Registry { req: Some(t("1.0")) }),
         ],
     );
-    let foo2_pkg = empty_pkg("foo", vec_t![]);
-    let helper_pkg = empty_pkg("helper", vec_t![]);
+    let foo2_pkg = empty_pkg("foo", blaze_own::vec_in![a();]);
+    let helper_pkg = empty_pkg("helper", blaze_own::vec_in![a();]);
 
     let mut roots = Vec::new_in(a());
     roots.push(app_id);
@@ -1506,7 +1492,7 @@ version = \"0.1.0\"
         Pass::Done(g) => g,
         Pass::Need(_) | Pass::Partial(_) => panic!("graph should resolve cleanly"),
     };
-    let summary: Vs<Txt> = graph.units.iter().map(|u| format_t!("{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind)).collect_in(a());
+    let summary: Vs<Txt> = graph.units.iter().map(|u| blaze_own::format_in!(a(), "{} {} {:?}", u.name.as_str(), u.version.as_str(), u.kind)).collect_in(a());
     assert!(summary.iter().any(|s| s == "foo 1.0.0 Lib"), "patched foo 1.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "foo 2.0.0 Lib"), "registry foo 2.0.0 missing: {summary:?}");
     assert!(summary.iter().any(|s| s == "helper 0.1.0 Lib"), "transitive helper missing: {summary:?}");
@@ -1522,7 +1508,7 @@ version = \"0.1.0\"
         Pass::Need(ids) => {
             for id in ids.iter().copied() {
                 if id == foo2_id {
-                    missing.package(id, Some(empty_pkg("foo", vec_t![]))).expect("foo2");
+                    missing.package(id, Some(empty_pkg("foo", blaze_own::vec_in![a();]))).expect("foo2");
                 } else {
                     missing.package(id, None).expect("unreadable");
                 }
@@ -1598,7 +1584,7 @@ version = \"0.0.0\"
     let shell = |bgit: DepSource<'static>| {
         pkg(
             "shell",
-            vec_t![line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
+            blaze_own::vec_in![a(); line("bgit", None, bgit), line("winonly", Some("cfg(windows)"), DepSource::OutsideAnchor { path: t("../winonly") })],
         )
     };
     let target = mac();
@@ -1627,7 +1613,7 @@ version = \"0.0.0\"
     let asked = ask();
     let mut res = Resolution::new(&lock, &target, &target, &asked, Resolver::V2, a());
     res.member(shell_id, shell(DepSource::Path)).expect("member shell");
-    res.package(bgit_id, Some(pkg("bgit", vec_t![]))).expect("path package bgit");
+    res.package(bgit_id, Some(pkg("bgit", blaze_own::vec_in![a();]))).expect("path package bgit");
     let graph = match res.pass().expect("pass") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("asked for {} package(s) with every reached package answered", ids.len()),
@@ -1715,7 +1701,7 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            vec_t![
+            blaze_own::vec_in![a();
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") }),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
@@ -1723,8 +1709,8 @@ dependencies = [
         ),
     )
     .expect("app");
-    res.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
-    res.package(remote_id, Some(make_pkg("remote", vec_t![]))).expect("remote");
+    res.package(inner_id, Some(make_pkg("inner", blaze_own::vec_in![a();]))).expect("inner");
+    res.package(remote_id, Some(make_pkg("remote", blaze_own::vec_in![a();]))).expect("remote");
     match res.pass() {
         Err(UnitError::PathOutsideAnchor { package, dep, path }) => {
             assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../vendor/cfg-if"));
@@ -1736,7 +1722,7 @@ dependencies = [
 
     // 2. Local package with answered `DepSource::OutsideAnchor` (`../../../libs/inner`) AND
     //    answered `[patch.crates-io]` (`cfg-if`) resolves cleanly!
-    res.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
+    res.package(cfg_if_id, Some(make_pkg("cfg-if", blaze_own::vec_in![a();]))).expect("cfg-if");
     let graph = match res.pass().expect("pass with answered external path packages") {
         Pass::Done(graph) => graph,
         Pass::Need(ids) => panic!("unexpected Need: {ids:?}"),
@@ -1755,7 +1741,7 @@ dependencies = [
         app_id,
         make_pkg(
             "app",
-            vec_t![
+            blaze_own::vec_in![a();
                 dep_line("cfg-if", DepSource::Registry { req: Some(t("1")) }),
                 dep_line("inner", DepSource::Path),
                 dep_line("remote", DepSource::Registry { req: Some(t("1")) }),
@@ -1763,11 +1749,11 @@ dependencies = [
         ),
     )
     .expect("app");
-    sec.package(cfg_if_id, Some(make_pkg("cfg-if", vec_t![]))).expect("cfg-if");
-    sec.package(inner_id, Some(make_pkg("inner", vec_t![]))).expect("inner");
+    sec.package(cfg_if_id, Some(make_pkg("cfg-if", blaze_own::vec_in![a();]))).expect("cfg-if");
+    sec.package(inner_id, Some(make_pkg("inner", blaze_own::vec_in![a();]))).expect("inner");
     sec.package(
         remote_id,
-        Some(make_pkg("remote", vec_t![dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
+        Some(make_pkg("remote", blaze_own::vec_in![a(); dep_line("inner", DepSource::OutsideAnchor { path: t("../../../libs/inner") })])),
     )
     .expect("remote");
     match sec.pass() {
@@ -1841,14 +1827,14 @@ version = "2.0.0"
     };
     let app_pkg = make_pkg(
         "app",
-        vec_t![
+        blaze_own::vec_in![a();
             make_dep("foo_a", "https://example.com/a/foo.git"),
             make_dep("foo_b", "https://example.com/b/foo"),
         ],
         None,
     );
-    let foo1_pkg = make_pkg("foo", vec_t![], Some("https://example.com/a/foo"));
-    let foo2_pkg = make_pkg("foo", vec_t![], Some("https://example.com/b/foo.git"));
+    let foo1_pkg = make_pkg("foo", blaze_own::vec_in![a();], Some("https://example.com/a/foo"));
+    let foo2_pkg = make_pkg("foo", blaze_own::vec_in![a();], Some("https://example.com/b/foo.git"));
 
     let target = mac();
     let mut roots = Vec::new_in(a());
@@ -1873,7 +1859,7 @@ version = "2.0.0"
 /// panic=unwind override) and rejects extra, missing, or unsorted cfg atoms with `NotItsCfg`.
 #[test]
 fn record_encode_cfg_is_accepts_valid_and_rejects_mutated() {
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         pkg("app").member().feature("f1", &[]).dep(dep("pm")),
         pkg("pm").proc_macro(),
     ];
@@ -1937,7 +1923,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         // 0: app (has normal dep `normal_only` and build-dep `rustix_like`)
         pkg("app")
             .member()
@@ -1980,7 +1966,7 @@ fn host_units_resolves_target_specific_renamed_deps_weak_features_and_dep_build_
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2055,7 +2041,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         // 0: app depends on `shared` normally with `feat_a` AND as a build-dep with `feat_b`.
         pkg("app")
             .member()
@@ -2094,7 +2080,7 @@ fn host_units_preserves_target_and_host_build_script_feature_namespaces_distinct
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2132,7 +2118,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         // 0: app has normal dep `normal_only` (must NOT be walked) and two platform-specific build-deps.
         pkg("app")
             .member()
@@ -2161,7 +2147,7 @@ fn host_units_resolver_v1_unifies_features_from_inactive_linux_and_active_wasi_b
     let mut wasm_res = Resolution::for_host_units(&lock, &wasi_desc, wasm_roots, Resolver::V1, a());
     wasm_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        wasm_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        wasm_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let wasm_graph = match wasm_res.pass().expect("wasi resolver 1 pass") {
         Pass::Done(g) => g,
@@ -2202,7 +2188,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         // 0: app depends on proc-macro `pm`
         pkg("app").member().dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (with default+std features)
@@ -2219,7 +2205,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2233,7 +2219,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
         .expect("host libc build script");
     assert_eq!(host_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(host_graph.host_unit_side(UnitId(host_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(host_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert!(host_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Seed cross-platform host-unit resolution from all BuildScript/ProcMacro units of host_graph.
@@ -2251,7 +2237,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2274,7 +2260,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
         .find(|(_, u)| u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript)
         .expect("wasi libc build script");
     assert_eq!(wasm_libc_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(wasm_graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert!(wasm_libc_bs.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
 
     // Encode/decode round-trip must preserve `feature_side == HostFeatureSide::Host` even with no server.
@@ -2282,7 +2268,7 @@ fn host_only_build_script_preserves_host_feature_side_without_server_and_across_
     let decoded = record::decode(&encoded, a()).expect("decode wasm graph");
     let decoded_bs = &decoded.graph.units[wasm_libc_idx];
     assert_eq!(decoded_bs.feature_side, HostFeatureSide::Host);
-    assert_eq!(decoded.graph.host_unit_side(UnitId(wasm_libc_idx as u32)), HostFeatureSide::Host);
+    assert_eq!(decoded.graph.host_unit_side(UnitId(u32::try_from(wasm_libc_idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
     assert_eq!(
         record::encode(&decoded.graph, &decoded.target, &decoded.host, a()).expect("re-encode").as_slice(),
         encoded.as_slice()
@@ -2306,7 +2292,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         // 0: app depends on `libc` (Target) and `pm` (ProcMacro)
         pkg("app").member().dep(dep("libc")).dep(dep("pm")),
         // 1: pm depends on `libc` ONLY under `cfg(unix)` (Host) with the exact same default+std features
@@ -2323,7 +2309,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V2, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2344,7 +2330,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2364,7 +2350,7 @@ fn dual_side_same_feature_build_scripts_stay_distinct_without_servers() {
         for (idx, u) in graph.units.iter().enumerate() {
             if u.name.as_str() == "libc" && u.kind == UnitKind::BuildScript {
                 assert!(u.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
-                sides.push(graph.host_unit_side(UnitId(idx as u32)));
+                sides.push(graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))));
             }
         }
         sides.sort();
@@ -2389,7 +2375,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         TargetDesc::new("wasm32-wasip1", cfg, a())
     };
 
-    let ps = vec_t![
+    let ps = blaze_own::vec_in![a();
         pkg("app").member().dep(dep("pm")),
         pkg("pm").proc_macro().build().dep(dep("helper")),
         pkg("helper").feature("default", &["std"]).feature("std", &[]),
@@ -2403,7 +2389,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     let mut host_res = Resolution::new(&lock, &linux_desc, &linux_desc, &ask, Resolver::V1, a());
     host_res.member(LockId(0), ps[0].facts()).expect("app");
     for i in 1..ps.len() {
-        host_res.package(LockId(i as u32), Some(ps[i].facts())).expect("pkg");
+        host_res.package(LockId(u32::try_from(i).expect("package index fits in u32")), Some(ps[i].facts())).expect("pkg");
     }
     let host_graph = match host_res.pass().expect("host pass") {
         Pass::Done(g) => g,
@@ -2414,11 +2400,11 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     for (idx, unit) in host_graph.units.iter().enumerate() {
         let kind = match unit.kind {
             UnitKind::BuildScript => {
-                assert_eq!(host_graph.host_unit_side(UnitId(idx as u32)), HostFeatureSide::Target);
+                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
                 HostUnitKind::BuildScript
             }
             UnitKind::ProcMacro => {
-                assert_eq!(host_graph.host_unit_side(UnitId(idx as u32)), HostFeatureSide::Host);
+                assert_eq!(host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))), HostFeatureSide::Host);
                 HostUnitKind::ProcMacro
             }
             _ => continue,
@@ -2430,7 +2416,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         wasm_roots.push(HostUnitAsk {
             package: unit.package,
             kind,
-            side: host_graph.host_unit_side(UnitId(idx as u32)),
+            side: host_graph.host_unit_side(UnitId(u32::try_from(idx).expect("unit index fits in u32"))),
             features,
         });
     }
@@ -2455,7 +2441,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         .enumerate()
         .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
         .expect("wasm pm build script");
-    assert_eq!(wasm_graph.host_unit_side(UnitId(pm_bs_idx as u32)), HostFeatureSide::Target);
+    assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(pm_bs_idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
 }
 
 /// Issue #601 (`-Z bindeps`): a workspace containing a member with an artifact dependency loads
@@ -2616,7 +2602,7 @@ version = "0.1.0"
     //    `DepKind::Build`, and `ArtifactKind::Bin`.
     match resolve_root("app", false, &[], &target) {
         Err(err @ UnitError::ArtifactDependency { .. }) => {
-            let msg = format_t!("{err}");
+            let msg = blaze_own::format_in!(a(), "{err}");
             assert!(msg.as_str().contains("app"), "error should name crate `app`: {msg}");
             assert!(msg.as_str().contains("tool"), "error should name dep `tool`: {msg}");
             assert!(msg.as_str().contains("build-dependencies"), "error should name table: {msg}");
@@ -2661,10 +2647,162 @@ version = "0.1.0"
 
     // 6. Platform-gated artifact dep (`cfg(windows)`) succeeds on macOS, fails narrowly on Windows.
     assert!(matches!(resolve_root("app-win", false, &[], &target), Ok(Pass::Done(_))));
-    let windows = TargetDesc::new("x86_64-pc-windows-msvc", vec_t![CfgAtom::flag("windows", a())], a());
+    let windows = TargetDesc::new("x86_64-pc-windows-msvc", blaze_own::vec_in![a(); CfgAtom::flag("windows", a())], a());
     assert!(matches!(
         resolve_root("app-win", false, &[], &windows),
         Err(UnitError::ArtifactDependency { ref package, ref dep, kind: DepKind::Normal, .. })
             if package.as_str() == "app-win" && dep.as_str() == "tool"
     ));
+}
+
+/// Regression + prevent-by-construction test for workspace-member transitive `[dev-dependencies]`
+/// and disabled optional `build.rs` pruning:
+/// - `app` (member, `[[bin]] app`) depends normally on workspace member `dep_a`, and has
+///   `[dev-dependencies] app_dev` (with `build.rs`).
+/// - `dep_a` (member) depends normally on `shared`, has disabled optional `opt_dep` (with
+///   `build.rs`), and has `[dev-dependencies] broken_dev` (with `build.rs`, marked `missing` to
+///   prove it is not even fetched/requested!) plus `[dev-dependencies] shared = { features = ["dev_only"] }`.
+/// - `other` (member) enables `dep_a/opt_dep`.
+///
+/// Proves:
+/// 1. `blaze build -p app --bin app` (`roots = [app]`, `tests = false`): 0 units and 0
+///    `UnitKind::BuildScript` for `broken_dev`, `opt_dep`, `app_dev`, and `other`; `shared` does
+///    not activate `dev_only`; neither `broken_dev` nor `opt_dep` is ever requested via `Pass::Need`.
+/// 2. `blaze test -p app` (`roots = [app]`, `tests = true`): `app`'s own `[dev-dependencies]`
+///    (`app_dev` + its `BuildScript`) ARE included, while `dep_a`'s `[dev-dependencies]`
+///    (`broken_dev` + `shared/dev_only`) and disabled `opt_dep` are STILL strictly excluded!
+/// 3. Negative control (`roots = [dep_a]`, `tests = true`): when `dep_a` itself is selected for
+///    tests, its `[dev-dependencies]` (`broken_dev` + `shared/dev_only`) ARE reached.
+/// 4. Rule 21 keys: `Source` produces distinct keys for `(roots=[app], tests=false)`,
+///    `(roots=[app], tests=true)`, and `(roots=[all], tests=true)`.
+#[test]
+fn scoped_root_prunes_transitive_member_dev_deps_and_disabled_optional_build_scripts() {
+    let world = [
+        pkg("app")
+            .member()
+            .bin("app")
+            .dep(dep("dep_a"))
+            .dep(dep("app_dev").dev()),
+        pkg("dep_a")
+            .member()
+            .dep(dep("shared"))
+            .dep(dep("opt_dep").optional())
+            .dep(dep("broken_dev").dev())
+            .dep(dep("shared").dev().features(&["dev_only"])),
+        pkg("shared").feature("dev_only", &[]),
+        pkg("app_dev").build(),
+        pkg("broken_dev").build().missing(),
+        pkg("opt_dep").build().missing(),
+        pkg("other").member().dep(dep("dep_a").features(&["opt_dep"])),
+    ];
+
+    let text = lock_text(&world);
+    let lock = Lock::read(text.as_bytes(), a()).expect("fixture lock");
+    let id_of = |name: &str| lock.named(name).next().unwrap_or_else(|| panic!("lock missing {name}"));
+    let target = mac();
+    let host = mac();
+
+    let settle_roots = |root_names: &[&str], tests: bool| -> (Pass<'static>, record::Source) {
+        let mut roots = Vec::new_in(a());
+        for &name in root_names {
+            roots.push(id_of(name));
+        }
+        let ask = Ask { roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests };
+        let mut src = record::Source::new();
+        src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&ask);
+        let mut res = Resolution::new(&lock, &target, &host, &ask, Resolver::V2, a());
+        for p in world.iter().filter(|p| p.member) {
+            res.member(id_of(&p.name), p.facts()).expect("member");
+        }
+        for _ in 0..16 {
+            match res.pass().expect("pass") {
+                Pass::Need(needs) => {
+                    for id in needs.iter() {
+                        let locked = lock.package(*id);
+                        let p = world.iter().find(|p| p.name.as_str() == locked.name.as_str()).expect("pkg");
+                        res.package(*id, (!p.missing).then(|| p.facts())).expect("package");
+                    }
+                }
+                settled => return (settled, src),
+            }
+        }
+        panic!("resolution did not settle");
+    };
+
+    // 1. `blaze build -p app --bin app` (`roots = [app]`, `tests = false`):
+    //    0 units and 0 build scripts for `broken_dev`, `opt_dep`, `app_dev`, and `other`.
+    let (build_pass, build_src) = settle_roots(&["app"], false);
+    let build_graph = match build_pass {
+        Pass::Done(g) => g,
+        Pass::Partial(p) => panic!("build -p app must not reach missing dev/opt deps: {:?}", p.missing()),
+        Pass::Need(_) => unreachable!(),
+    };
+    for forbidden in ["broken_dev", "opt_dep", "app_dev", "other"] {
+        assert!(
+            !build_graph.units.iter().any(|u| u.name.as_str() == forbidden),
+            "build -p app must plan 0 units for `{forbidden}`, got: {:#?}",
+            lines(&build_graph),
+        );
+    }
+    assert_eq!(
+        build_graph.units.iter().filter(|u| matches!(u.kind, UnitKind::BuildScript)).count(),
+        0,
+        "build -p app must plan 0 build scripts, got: {:#?}",
+        lines(&build_graph),
+    );
+    let shared_build = build_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    assert!(shared_build.features.is_empty(), "dep_a dev feature must not leak into shared: {:?}", shared_build.features);
+
+    // 2. `blaze test -p app` (`roots = [app]`, `tests = true`):
+    //    includes `app`'s own `[dev-dependencies]` (`app_dev` + its build.rs), while STILL
+    //    excluding `dep_a`'s `[dev-dependencies]` (`broken_dev` + `shared/dev_only`) and `opt_dep`.
+    let (test_pass, test_src) = settle_roots(&["app"], true);
+    let test_graph = match test_pass {
+        Pass::Done(g) => g,
+        Pass::Partial(p) => panic!("test -p app must not reach dep_a's missing broken_dev or opt_dep: {:?}", p.missing()),
+        Pass::Need(_) => unreachable!(),
+    };
+    assert!(
+        test_graph.units.iter().any(|u| u.name.as_str() == "app_dev" && u.kind == UnitKind::Lib),
+        "test -p app must include app's own dev-dependency `app_dev`: {:#?}",
+        lines(&test_graph),
+    );
+    assert!(
+        test_graph.units.iter().any(|u| u.name.as_str() == "app_dev" && u.kind == UnitKind::BuildScript),
+        "test -p app must include app_dev's build script: {:#?}",
+        lines(&test_graph),
+    );
+    for forbidden in ["broken_dev", "opt_dep", "other"] {
+        assert!(
+            !test_graph.units.iter().any(|u| u.name.as_str() == forbidden),
+            "test -p app must still plan 0 units for `{forbidden}`, got: {:#?}",
+            lines(&test_graph),
+        );
+    }
+    let shared_test = test_graph.units.iter().find(|u| u.name.as_str() == "shared").expect("shared unit");
+    assert!(
+        shared_test.features.is_empty(),
+        "dep_a's transitive dev-dep feature `dev_only` must NOT leak into `shared` during `test -p app`: {:?}",
+        shared_test.features,
+    );
+
+    // 3. Negative control: selecting `dep_a` itself for tests DOES reach `broken_dev` (missing -> Partial).
+    let (dep_test_pass, _) = settle_roots(&["dep_a"], true);
+    match dep_test_pass {
+        Pass::Partial(p) => assert_eq!(p.missing(), &[id_of("broken_dev")]),
+        Pass::Done(g) => panic!("selecting dep_a with tests=true should reach missing broken_dev, got: {:#?}", lines(&g)),
+        Pass::Need(_) => unreachable!(),
+    }
+
+    // 4. Rule 21 cache-key separation: build -p app != test -p app != whole workspace.
+    let mut all_roots = Vec::new_in(a());
+    for p in world.iter().filter(|p| p.member) {
+        all_roots.push(id_of(&p.name));
+    }
+    let whole_ask = Ask { roots: all_roots, features: Vec::new_in(a()), all_features: false, no_default_features: false, tests: true };
+    let mut whole_src = record::Source::new();
+    whole_src.lock(text.as_bytes()).platform("target", &target).platform("host", &host).ask(&whole_ask);
+    assert_ne!(build_src.finish(), test_src.finish(), "build -p app and test -p app must have distinct UnitGraph keys");
+    assert_ne!(test_src.finish(), whole_src.finish(), "test -p app and whole workspace must have distinct UnitGraph keys");
+    assert_ne!(build_src.finish(), whole_src.finish(), "build -p app and whole workspace must have distinct UnitGraph keys");
 }

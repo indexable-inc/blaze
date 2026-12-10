@@ -168,8 +168,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// emits [`TypedFinding::LocalBorrowAcrossDo`] whenever a reference to a local variable of
     /// this body is live across an [`Expr::Do`] suspension point.
     pub(crate) fn local_borrow_across_do(&mut self) -> Result<(), Stop> {
-        // Zero-cost fast path for bodies that contain no `.do` expressions.
-        if !self.body.exprs.iter().any(|e| matches!(e, Expr::Do(_))) {
+        use crate::expr_buckets::ExprArchetype;
+        // O(1) fast path for bodies that contain no `.do` expressions.
+        if !self.expr_buckets.has(ExprArchetype::Do) {
             return Ok(());
         }
         let alloc = self.alloc;
@@ -188,12 +189,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // (each closure/async block is its own suspension scope).
         let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(alloc);
         roots.push(self.body.root);
-        for expr in self.body.exprs.iter() {
-            match *expr {
-                Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } => roots.push(body),
-                _ => {}
-            }
-        }
+        let _ = self.expr_buckets.try_for_each_pair_sorted(
+            ExprArchetype::Closure,
+            ExprArchetype::AsyncBlock,
+            |e| -> Result<(), core::convert::Infallible> {
+                match self.body.exprs[e.ix()] {
+                    Expr::Closure { body, .. } | Expr::AsyncBlock { body, .. } => roots.push(body),
+                    _ => {}
+                }
+                Ok(())
+            },
+        );
 
         let mut emitted: Vec<(Name, Range), Alloc<'a>> = Vec::new_in(alloc);
         for &root in roots.iter() {
@@ -794,7 +800,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             match self.body.pat(p)? {
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Regex { .. } => {}
                 Pat::Bind { ann, sub, .. } => {
                     // Shadowing / re-binding clears any prior edges on this `PatId`.
                     state.retain(|edge| edge.holder != p);

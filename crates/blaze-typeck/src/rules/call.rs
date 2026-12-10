@@ -112,7 +112,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let ty = self.ty.shallow_resolve(ty);
             match self.view(ty) {
                 TyView::Closure(ce, _) => {
-                    if let Some(k) = self.closures.iter().find(|c| c.expr == ce).and_then(|c| c.expected_kind) {
+                    if let Some(k) = self.closure_expected_kind_of(ce) {
                         min_kind = Some(match min_kind {
                             Some(prev) => prev.max(k),
                             None => k,
@@ -165,7 +165,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             };
             let output = self.project(owner, args, Name::of(method.result), Cause::Expr(e))?;
             if let Some(m) = self.reads.assoc_item(tr, Name::of(method.method))? {
-                self.callees.push((e, m.item, args));
+                self.record_callee(e, m.item, args);
             }
             if let Some(mutbl) = method.borrow {
                 let borrowed = self.mk(TyView::Ref(mutbl, t))?;
@@ -196,12 +196,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(None)
     }
 
+    /// Returns whether `e` (peeling parentheses) is a leading-dot inferred enum variant path
+    /// (`.Variant` as the callee of `.Variant(args...)`).
+    fn is_inferred_variant_callee(&self, mut e: ExprId) -> Result<bool, Stop> {
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(e)? {
+                crate::body::Expr::Paren(inner) => e = inner,
+                crate::body::Expr::Path(p) => return Ok(self.body.path(p)?.inferred_enum),
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn expr_call(&mut self, f: Frame, e: ExprId, callee: ExprId, args: List) -> Result<Flow, Stop> {
         let arg_ids = self.body.expr_list(args)?;
         match f.state {
             0 => {
+                let callee_expect = if self.is_inferred_variant_callee(callee)? {
+                    f.expect
+                } else {
+                    Expectation::None
+                };
                 self.resume(f, 1)?;
-                self.push_expr(callee, Expectation::None, Then::Nothing)?;
+                self.push_expr(callee, callee_expect, Then::Nothing)?;
                 Ok(Flow::Wait)
             }
             1 => {
@@ -211,7 +229,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let sig = match self.view(step.ty) {
                         TyView::FnDef(k, fargs) => match self.fn_def_sig(k, fargs, Cause::Expr(e))? {
                             Some((inputs, output)) => {
-                                self.callees.push((e, k, fargs));
+                                self.record_callee(e, k, fargs);
                                 self.check_convergent_callee(e, k)?;
                                 // Strip trailing `using` capability parameters from explicit call
                                 // inputs; they are resolved lexically in `check_using_and_regions`.
@@ -303,6 +321,61 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 // The arguments at legacy const generic positions give the callee's constants.
                 self.bind_legacy_consts(e, callee, arg_ids)?;
                 Ok(Flow::Done(f.u))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::FnPtrHeader;
+    use crate::portable::PNode;
+    use crate::{BodyView, Def, DiagCode, Edition, InferCtx, LangItem, Needs, Outcome, check};
+    use edition::PackageEdition;
+
+    #[test]
+    fn blaze_edition_refuses_the_resolved_forget_even_under_another_name() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let unit = world.unit();
+        let signature = world.list(&[unit, unit]);
+        let pointer = world.ty(PNode::FnPtr(signature, FnPtrHeader::RUST));
+        world.func("take_pointer", 0, &[pointer], unit, std::vec![]);
+        let forget = world.func("core_mem_forget", 0, &[unit], unit, std::vec![]);
+        world.use_path("alias", Def::Fn(forget));
+        world.func("forget", 0, &[unit], unit, std::vec![]);
+        let owner = world.func("caller", 0, &[], unit, std::vec![]);
+        world.lang(LangItem::MemForget, forget);
+        world.finish();
+
+        for (written, manifest_edition, as_value, refused) in [
+            ("alias", "blaze-2026.11", false, true),
+            ("alias", "blaze-2027", false, true),
+            ("alias", "2024", false, false),
+            ("forget", "blaze-2026.11", false, false),
+            ("alias", "blaze-2026.11", true, true),
+            ("alias", "2024", true, false),
+        ] {
+            let edition = PackageEdition::of_manifest(manifest_edition).expect("package edition");
+            let mut body = Bb::new();
+            body.body_edition(Edition::E2024);
+            let callee = body.path(&[written]);
+            let root = if as_value {
+                let take_pointer = body.path(&["take_pointer"]);
+                body.call(take_pointer, &[callee])
+            } else {
+                let argument = body.tuple(&[]);
+                body.call(callee, &[argument])
+            };
+            let view = BodyView { blaze_edition: edition.blaze, ..body.view(owner, root) };
+            let mut types = InferCtx::new_in(alloc);
+            let Outcome::Done(checked) = check(&view, &world, &mut types, &Needs::new_in(alloc), alloc).expect("check") else {
+                panic!("fixture has all facts");
+            };
+            assert_eq!(checked.diags.len(), usize::from(refused), "{written}, {manifest_edition}, as value: {as_value}");
+            if refused {
+                assert_eq!(checked.diags[0].code, DiagCode::BlazeEditionForget);
             }
         }
     }

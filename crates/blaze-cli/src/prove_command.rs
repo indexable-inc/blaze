@@ -54,7 +54,13 @@ use blaze_manifest::layout::{
 use blaze_own::cap::String as CapString;
 #[cfg(test)]
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, Erased};
+use blaze_own::{Alloc, BrandedAlloc, Erased, LinearGuard, with_brand};
+use blaze_verify::{
+    BodyDigest, CmpOp, EntryParamFacts, EntryParamKind, ExprId as VerifyExprId, IntSort, ItemId,
+    Model, ModelKey, PredId as VerifyPredId, ProofDb, ProofDbLimits, ProofKey, SpecDigest,
+    UnsafeCachedDischarge, UnsafeObligation, UnsafeObligationKind, VarId, VerifyIr, VerifyLimits,
+    prove_or_reuse_unsafe_obligation, synthesize_valid_entry_assumptions,
+};
 use blaze_report::frame::Choice;
 use blaze_report::frame::plain::View;
 use bstd::args::Args;
@@ -151,6 +157,7 @@ struct ProveCliArgs<'a, 'f> {
     synthesize: bool,
     verify_language: bool,
     verify_all: bool,
+    tcb_audit: bool,
     verify_pcc: Option<&'a str>,
     export_certs: Option<&'a str>,
     emit_pcc: Option<&'a str>,
@@ -360,6 +367,7 @@ fn parse_prove_args<'a, 'f>(
         synthesize: parsed.flag("synthesize"),
         verify_language: parsed.flag("verify-language"),
         verify_all: parsed.flag("verify-all"),
+        tcb_audit: parsed.flag("tcb-audit"),
         verify_pcc: parsed.opt("verify-pcc"),
         export_certs: parsed.opt("export-certs"),
         emit_pcc: parsed.opt("emit-pcc"),
@@ -370,15 +378,20 @@ fn parse_prove_args<'a, 'f>(
     })
 }
 
-/// Formats a 32-byte BLAKE3 digest as lowercase 64-character hex in `alloc`.
-fn blake3_hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Guarded<'a, CapString> {
-    let digest = blaze_blake3::hash(bytes);
+/// Formats 32 raw bytes as lowercase 64-character hex in `alloc`.
+fn bytes_to_hex<'a>(digest: &[u8; 32], alloc: Alloc<'a>) -> Guarded<'a, CapString> {
     let mut out = with alloc = alloc { guard(CapString::with_capacity(64), alloc) };
-    for b in digest {
+    for &b in digest {
         with alloc = out.1 { out.0.push(char::from(HEX[usize::from(b >> 4)])) };
         with alloc = out.1 { out.0.push(char::from(HEX[usize::from(b & 0x0f)])) };
     }
     out
+}
+
+/// Formats a 32-byte BLAKE3 digest as lowercase 64-character hex in `alloc`.
+fn blake3_hex<'a>(bytes: &[u8], alloc: Alloc<'a>) -> Guarded<'a, CapString> {
+    let digest = blaze_blake3::hash(bytes);
+    bytes_to_hex(&digest, alloc)
 }
 
 /// Converts a `ProveVerdict` (in any scratch allocator lifetime `'v`) into a structured
@@ -2004,12 +2017,92 @@ fn is_blaze_constant_time_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'
     is_exact_attr(tree, attr, "#[blaze::constant_time]", alloc)
 }
 
-/// Checks whether an `ATTR` node is `#[blaze::trust]` or `#[blaze::trust(...)]`.
+/// Unquotes a Rust string literal (`"..."`, `r"..."`, `r#"..."#`), returning its inner text.
+fn unquote_rust_str(lit: &str) -> Option<&str> {
+    let trimmed = lit.trim();
+    let rest = if let Some(after_r) = trimmed.strip_prefix('r') {
+        after_r.trim_matches('#')
+    } else {
+        trimmed
+    };
+    rest.strip_prefix('"')?.strip_suffix('"')
+}
+
+/// Canonical parser for outer `#[blaze::trust(unsafe, reason = "<non-empty>")]` attributes
+/// (matching `blaze-lint`'s `trust_unsafe_well_formed` with zero spelling drift, Rule 30).
+///
+/// Rejects inner `#![blaze::trust(..)]`, missing `unsafe`, missing `reason`, and empty `reason`.
+fn extract_blaze_trust_reason<'a>(
+    tree: &CstTree<'_, '_>,
+    attr: u32,
+    alloc: Alloc<'a>,
+) -> Option<Guarded<'a, CapString>> {
+    // Inner `#![blaze::trust(..)]` is crate-level only and does not discharge local unsafe sites.
+    if tree.first_child_of_kind(attr, SyntaxKind::BANG).is_some() {
+        return None;
+    }
+    let meta = tree.first_child_of_kind(attr, SyntaxKind::TOKEN_TREE_META)?;
+    let path = tree.first_child_of_kind(meta, SyntaxKind::PATH)?;
+    let mut path_text = guard(CapString::new(), alloc);
+    tree.collect_text(path, &mut path_text, 0);
+    if path_text.0.as_str() != "blaze::trust" {
+        return None;
+    }
+    let tt = tree.first_child_of_kind(meta, SyntaxKind::TOKEN_TREE)?;
+    let mut toks: Scratch<'_, (SyntaxKind, &str)> = with alloc = alloc { Scratch::new() };
+    for ch in tree.children(tt) {
+        let Some(nd) = tree.get(ch) else { continue };
+        if matches!(nd.kind, SyntaxKind::L_PAREN | SyntaxKind::R_PAREN) {
+            continue;
+        }
+        with alloc = alloc { toks.push((nd.kind, nd.text)) };
+    }
+    let slice = toks.as_slice();
+    let mut j = 0usize;
+    let mut has_unsafe = false;
+    let mut reason_str: Option<&str> = None;
+    while j < slice.len() {
+        let (k, text) = slice[j];
+        if (k == SyntaxKind::UNSAFE_KW || (k == SyntaxKind::IDENT && text == "unsafe")) && !has_unsafe {
+            has_unsafe = true;
+            j += 1;
+        } else if k == SyntaxKind::IDENT && text == "reason" && reason_str.is_none() {
+            let Some(&(SyntaxKind::EQ, _)) = slice.get(j + 1) else {
+                return None;
+            };
+            let Some(&(val_k, val_text)) = slice.get(j + 2) else {
+                return None;
+            };
+            if val_k != SyntaxKind::STRING {
+                return None;
+            }
+            let inner = unquote_rust_str(val_text)?.trim();
+            if inner.is_empty() {
+                return None;
+            }
+            reason_str = Some(inner);
+            j += 3;
+        } else {
+            return None;
+        }
+        if j < slice.len() {
+            if slice[j].0 == SyntaxKind::COMMA {
+                j += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    if has_unsafe {
+        reason_str.map(|r| copy_text(r, alloc))
+    } else {
+        None
+    }
+}
+
+/// Checks whether an `ATTR` node is a canonical outer `#[blaze::trust(unsafe, reason = "<non-empty>")]`.
 fn is_blaze_trust_attr(tree: &CstTree<'_, '_>, attr: u32, alloc: Alloc<'_>) -> bool {
-    let mut text = guard(CapString::new(), alloc);
-    tree.collect_text(attr, &mut text, 0);
-    let s = text.0.as_str();
-    s == "#[blaze::trust]" || s.starts_with("#[blaze::trust(")
+    extract_blaze_trust_reason(tree, attr, alloc).is_some()
 }
 
 /// Checks whether an `ATTR` node enables `#![deny(blaze::implicit_overflow)]` / `forbid`.
@@ -3343,20 +3436,568 @@ fn body_has_arith_ops(tree: &CstTree<'_, '_>, node: u32, depth: u32) -> bool {
     false
 }
 
+/// Returns the trimmed source slice covered by `node_id`.
+fn node_source<'s>(tree: &CstTree<'s, '_>, node_id: u32) -> &'s str {
+    let Some(nd) = tree.get(node_id) else { return "" };
+    let Ok(start) = usize::try_from(nd.start) else { return "" };
+    let Ok(end) = usize::try_from(nd.end) else { return "" };
+    tree.source.get(start..end).unwrap_or("").trim()
+}
+
+/// Telemetry counters for `blaze-verify` modular unsafe-proof discharge (Rule 23).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct UnsafeProveTelemetry {
+    pub(crate) fresh_proofs: usize,
+    pub(crate) cache_hits: usize,
+}
+
+/// Returns `true` iff a `#[blaze::proof(<pred>)]` predicate is a vacuous literal `true`
+/// (even wrapped in redundant parentheses/whitespace).
+fn is_vacuous_proof_pred(pred_src: &str) -> bool {
+    let mut s = pred_src.trim();
+    loop {
+        if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            s = inner.trim();
+            continue;
+        }
+        break;
+    }
+    s == "true"
+}
+
+/// Modular specification summary of an `unsafe fn` declared in the current source file/module.
+///
+/// `spec_digest` is computed strictly over `(name, signature, requires, ensures)` and **never**
+/// hashes the callee's body (Rule 21), so editing a callee body preserves caller `ProofKey`s.
+struct UnsafeCalleeEntry<'s, 'a> {
+    name: &'s str,
+    param_names: Scratch<'a, &'s str>,
+    requires_srcs: Scratch<'a, Guarded<'a, CapString>>,
+    spec_digest: SpecDigest,
+}
+
+/// Collects every `unsafe fn` declaration in `tree` together with its parameter names,
+/// `requires(...)` / inline parameter refinement predicates, and body-independent [`SpecDigest`].
+fn collect_unsafe_callees<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    alloc: Alloc<'a>,
+) -> Scratch<'a, UnsafeCalleeEntry<'s, 'a>> {
+    let mut out: Scratch<'a, UnsafeCalleeEntry<'s, 'a>> = with alloc = alloc { Scratch::new() };
+    for (idx, node) in tree.nodes.as_slice().iter().enumerate() {
+        if node.kind != SyntaxKind::FN {
+            continue;
+        }
+        let Ok(fn_id) = u32::try_from(idx) else {
+            continue;
+        };
+        if tree.first_child_of_kind(fn_id, SyntaxKind::UNSAFE_KW).is_none() {
+            continue;
+        }
+        let Some(name) = tree
+            .first_child_of_kind(fn_id, SyntaxKind::NAME)
+            .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+        else {
+            continue;
+        };
+
+        let mut param_names: Scratch<'a, &'s str> = with alloc = alloc { Scratch::new() };
+        let mut requires_srcs: Scratch<'a, Guarded<'a, CapString>> = with alloc = alloc { Scratch::new() };
+        let mut spec_buf = copy_text("unsafe_fn:", alloc);
+        with alloc = spec_buf.1 { spec_buf.0.push_str(name) };
+
+        if let Some(param_list) = tree.first_child_of_kind(fn_id, SyntaxKind::PARAM_LIST) {
+            with alloc = spec_buf.1 { spec_buf.0.push('(') };
+            with alloc = spec_buf.1 { spec_buf.0.push_str(node_source(tree, param_list)) };
+            with alloc = spec_buf.1 { spec_buf.0.push(')') };
+            for c in tree.children(param_list) {
+                if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                    continue;
+                }
+                let pname = tree
+                    .first_child_of_kind(c, SyntaxKind::IDENT_PAT)
+                    .and_then(|pat| tree.find_token(pat, SyntaxKind::IDENT, 0))
+                    .unwrap_or("_");
+                with alloc = alloc { param_names.push(pname) };
+                for pc in tree.children(c) {
+                    let Some(pn) = tree.get(pc) else { continue };
+                    if pn.kind == SyntaxKind::SPEC_CLAUSE {
+                        for expr_node in tree.children(pc) {
+                            if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                                let src = node_source(tree, expr_node);
+                                if !src.is_empty() {
+                                    with alloc = alloc { requires_srcs.push(copy_text(src, alloc)) };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ret_node) = tree.first_child_of_kind(fn_id, SyntaxKind::RET_TYPE) {
+            with alloc = spec_buf.1 { spec_buf.0.push_str("->") };
+            with alloc = spec_buf.1 { spec_buf.0.push_str(node_source(tree, ret_node)) };
+        }
+        for c in tree.children(fn_id) {
+            let Some(ch) = tree.get(c) else { continue };
+            if ch.kind != SyntaxKind::SPEC_CLAUSE {
+                continue;
+            }
+            with alloc = spec_buf.1 { spec_buf.0.push('|') };
+            with alloc = spec_buf.1 { spec_buf.0.push_str(node_source(tree, c)) };
+            let Some(kw_id) = tree.children(c).next() else { continue };
+            if tree.get(kw_id).is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW) {
+                for expr_node in tree.children(c) {
+                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind)) {
+                        let src = node_source(tree, expr_node);
+                        if !src.is_empty() {
+                            with alloc = alloc { requires_srcs.push(copy_text(src, alloc)) };
+                        }
+                    }
+                }
+            }
+        }
+        let spec_digest = SpecDigest::from_bytes(spec_buf.0.as_bytes());
+        with alloc = alloc {
+            out.push(UnsafeCalleeEntry { name, param_names, requires_srcs, spec_digest })
+        };
+    }
+    out
+}
+
+/// Active path-sensitive branch or early-return guard dominating an `unsafe { ... }` block.
+#[derive(Clone, Copy)]
+struct PathGuard<'s> {
+    cond_src: &'s str,
+    negated: bool,
+}
+
+/// Local `let name = init_src;` binding visible at an `unsafe { ... }` block.
+#[derive(Clone, Copy)]
+struct LocalBinding<'s> {
+    name: &'s str,
+    init_src: &'s str,
+}
+
+/// Concrete unsafe operation extracted from inside an `unsafe { ... }` block.
+enum ExtractedUnsafeOp<'s, 'a> {
+    /// Call to a local `unsafe fn` with `requires(...)` safety preconditions.
+    CalleeRequires {
+        callee_idx: usize,
+        args: Scratch<'a, &'s str>,
+        span_offset: u32,
+    },
+    /// Raw pointer dereference (`*p`).
+    RawDeref {
+        ptr_expr: &'s str,
+        span_offset: u32,
+    },
+    /// Pointer intrinsic/method (`ptr::read`, `ptr::write`, `ptr::copy`, `ptr::copy_nonoverlapping`,
+    /// `ptr::add`, `ptr::offset`, `as_ref`, `as_mut`, `read_volatile`, `write_volatile`,
+    /// `Atomic*::from_ptr`).
+    PtrOp {
+        op_name: &'s str,
+        ptr_expr: &'s str,
+        offset_expr: Option<&'s str>,
+        dst_expr: Option<&'s str>,
+        needs_non_null: bool,
+        needs_aligned: bool,
+        needs_in_bounds: bool,
+        needs_valid_bits: bool,
+        needs_no_mut_alias: bool,
+        span_offset: u32,
+    },
+    /// `slice.get_unchecked(idx)` or `slice.get_unchecked_mut(idx)`.
+    SliceUnchecked {
+        recv_expr: &'s str,
+        idx_expr: &'s str,
+        is_mut: bool,
+        span_offset: u32,
+    },
+    /// `slice::from_raw_parts(ptr, len)` or `slice::from_raw_parts_mut(ptr, len)`.
+    SliceFromRawParts {
+        ptr_expr: &'s str,
+        len_expr: &'s str,
+        is_mut: bool,
+        span_offset: u32,
+    },
+    /// `core::mem::transmute(...)` / `transmute(...)`.
+    Transmute {
+        span_offset: u32,
+    },
+    /// `core::intrinsics::assume(cond)` / `assume(cond)` or `unreachable_unchecked()`.
+    Assume {
+        cond_expr: Option<&'s str>,
+        span_offset: u32,
+    },
+}
+
 /// Discovered `unsafe { ... }` block inside a function body together with any attached
-/// `#[blaze::proof(<pred>)]` predicate or `#[blaze::trust(...)]` marker.
-struct DiscoveredUnsafe<'s> {
+/// `#[blaze::proof(<pred>)]` predicate, `#[blaze::trust(unsafe, reason = "..")]` marker,
+/// dominating path guards, local bindings, and extracted unsafe operations.
+struct DiscoveredUnsafe<'s, 'a> {
+    span_offset: u32,
     proof_pred: Option<&'s str>,
     has_trust: bool,
+    path_guards: Scratch<'a, PathGuard<'s>>,
+    locals: Scratch<'a, LocalBinding<'s>>,
+    ops: Scratch<'a, ExtractedUnsafeOp<'s, 'a>>,
+}
+
+/// Returns `true` if `block_node` unconditionally diverges (`return`, `break`, `continue`,
+/// or `panic!`/`unreachable!`), allowing an enclosing `if cond { ... }` statement to contribute
+/// `!cond` to subsequent statements in the same block.
+fn block_unconditionally_diverges(tree: &CstTree<'_, '_>, block_node: u32) -> bool {
+    let Some(stmt_list) = tree.first_child_of_kind(block_node, SyntaxKind::STMT_LIST) else {
+        return false;
+    };
+    for c in tree.children(stmt_list) {
+        let Some(nd) = tree.get(c) else { continue };
+        match nd.kind {
+            SyntaxKind::RETURN_EXPR | SyntaxKind::BREAK_EXPR | SyntaxKind::CONTINUE_EXPR => {
+                return true;
+            }
+            SyntaxKind::EXPR_STMT => {
+                if tree.first_child_of_kind(c, SyntaxKind::RETURN_EXPR).is_some()
+                    || tree.first_child_of_kind(c, SyntaxKind::BREAK_EXPR).is_some()
+                    || tree.first_child_of_kind(c, SyntaxKind::CONTINUE_EXPR).is_some()
+                {
+                    return true;
+                }
+                if let Some(mac) = tree.first_child_of_kind(c, SyntaxKind::MACRO_EXPR) {
+                    let src = node_source(tree, mac);
+                    if src.starts_with("panic!")
+                        || src.starts_with("unreachable!")
+                        || src.starts_with("todo!")
+                    {
+                        return true;
+                    }
+                }
+            }
+            SyntaxKind::MACRO_EXPR => {
+                let src = node_source(tree, c);
+                if src.starts_with("panic!")
+                    || src.starts_with("unreachable!")
+                    || src.starts_with("todo!")
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Collects direct expression arguments from an `ARG_LIST` node.
+fn collect_arg_slices<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    call_or_method: u32,
+    alloc: Alloc<'a>,
+) -> Scratch<'a, &'s str> {
+    let mut args: Scratch<'a, &'s str> = with alloc = alloc { Scratch::new() };
+    let Some(arg_list) = tree.first_child_of_kind(call_or_method, SyntaxKind::ARG_LIST) else {
+        return args;
+    };
+    for c in tree.children(arg_list) {
+        if tree.get(c).is_some_and(|nd| is_expr_kind(nd.kind)) {
+            let s = node_source(tree, c);
+            if !s.is_empty() {
+                with alloc = alloc { args.push(s) };
+            }
+        }
+    }
+    args
+}
+
+/// Returns the final path segment (e.g. `core::ptr::read` -> `"read"`).
+fn last_path_segment(path: &str) -> &str {
+    let trimmed = path.trim();
+    let without_turbo = match trimmed.find("::<") {
+        Some(pos) => trimmed.get(..pos).unwrap_or(trimmed),
+        None => trimmed,
+    };
+    without_turbo.rsplit("::").next().unwrap_or(without_turbo).trim()
+}
+
+/// Returns `true` if `expr_node` is a call/method returning a safe reference whose immediate `*`
+/// deref should not be double-counted as a raw pointer dereference.
+fn is_safe_ref_returning_expr(
+    tree: &CstTree<'_, '_>,
+    expr_node: u32,
+    callees: &[UnsafeCalleeEntry<'_, '_>],
+) -> bool {
+    let Some(nd) = tree.get(expr_node) else { return false };
+    match nd.kind {
+        SyntaxKind::METHOD_CALL_EXPR => {
+            let method = tree
+                .first_child_of_kind(expr_node, SyntaxKind::NAME_REF)
+                .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))
+                .unwrap_or("");
+            matches!(method, "get_unchecked" | "get_unchecked_mut" | "as_ref" | "as_mut")
+        }
+        SyntaxKind::CALL_EXPR => {
+            if let Some(callee_expr) = tree
+                .children(expr_node)
+                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+            {
+                let callee_name = last_path_segment(node_source(tree, callee_expr));
+                callees.iter().any(|entry| entry.name == callee_name)
+            } else {
+                false
+            }
+        }
+        SyntaxKind::PAREN_EXPR => tree
+            .children(expr_node)
+            .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+            .is_some_and(|inner| is_safe_ref_returning_expr(tree, inner, callees)),
+        _ => false,
+    }
+}
+
+/// Extracts concrete unsafe operations inside an `unsafe { ... }` block (item-relative offsets).
+fn extract_unsafe_ops_rec<'s, 'a>(
+    tree: &CstTree<'s, 'a>,
+    node: u32,
+    fn_start: u32,
+    callees: &[UnsafeCalleeEntry<'s, 'a>],
+    depth: u32,
+    alloc: Alloc<'a>,
+    out: &mut Scratch<'a, ExtractedUnsafeOp<'s, 'a>>,
+) {
+    if depth >= MAX_EXPR_DEPTH {
+        return;
+    }
+    let Some(nd) = tree.get(node) else {
+        return;
+    };
+    if nd.kind == SyntaxKind::FN {
+        return;
+    }
+    let span_offset = nd.start.saturating_sub(fn_start);
+
+    match nd.kind {
+        SyntaxKind::CALL_EXPR => {
+            if let Some(callee_expr) = tree
+                .children(node)
+                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+            {
+                let callee_raw = node_source(tree, callee_expr);
+                let callee_seg = last_path_segment(callee_raw);
+                let args = collect_arg_slices(tree, node, alloc);
+
+                if let Some(callee_idx) = callees.iter().position(|e| e.name == callee_seg) {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::CalleeRequires {
+                            callee_idx,
+                            args,
+                            span_offset,
+                        })
+                    };
+                } else if callee_seg == "transmute" {
+                    with alloc = alloc { out.push(ExtractedUnsafeOp::Transmute { span_offset }) };
+                } else if callee_seg == "assume" {
+                    let cond_expr = args.as_slice().first().copied();
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::Assume { cond_expr, span_offset })
+                    };
+                } else if callee_seg == "unreachable_unchecked" {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::Assume { cond_expr: None, span_offset })
+                    };
+                } else if callee_seg == "from_raw_parts" || callee_seg == "from_raw_parts_mut" {
+                    if let (Some(&ptr_expr), Some(&len_expr)) =
+                        (args.as_slice().first(), args.as_slice().get(1))
+                    {
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::SliceFromRawParts {
+                                ptr_expr,
+                                len_expr,
+                                is_mut: callee_seg == "from_raw_parts_mut",
+                                span_offset,
+                            })
+                        };
+                    }
+                } else if callee_seg == "from_ptr" && callee_raw.contains("Atomic") {
+                    if let Some(&ptr_expr) = args.as_slice().first() {
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::PtrOp {
+                                op_name: "Atomic::from_ptr",
+                                ptr_expr,
+                                offset_expr: None,
+                                dst_expr: None,
+                                needs_non_null: true,
+                                needs_aligned: true,
+                                needs_in_bounds: true,
+                                needs_valid_bits: false,
+                                needs_no_mut_alias: false,
+                                span_offset,
+                            })
+                        };
+                    }
+                } else if matches!(
+                    callee_seg,
+                    "read" | "read_unaligned" | "read_volatile" | "write" | "write_unaligned"
+                        | "write_volatile" | "copy" | "copy_nonoverlapping"
+                ) {
+                    if let Some(&ptr_expr) = args.as_slice().first() {
+                        let is_write = matches!(
+                            callee_seg,
+                            "write" | "write_unaligned" | "write_volatile"
+                        );
+                        let is_copy = matches!(callee_seg, "copy" | "copy_nonoverlapping");
+                        let is_unaligned = matches!(callee_seg, "read_unaligned" | "write_unaligned");
+                        let dst_expr = if is_copy { args.as_slice().get(1).copied() } else { None };
+                        let offset_expr = if is_copy { args.as_slice().get(2).copied() } else { None };
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::PtrOp {
+                                op_name: callee_seg,
+                                ptr_expr,
+                                offset_expr,
+                                dst_expr,
+                                needs_non_null: true,
+                                needs_aligned: !is_unaligned,
+                                needs_in_bounds: true,
+                                needs_valid_bits: callee_seg == "read" || callee_seg == "read_unaligned",
+                                needs_no_mut_alias: is_write || callee_seg == "copy_nonoverlapping",
+                                span_offset,
+                            })
+                        };
+                    }
+                }
+            }
+        }
+        SyntaxKind::METHOD_CALL_EXPR => {
+            let recv_expr = tree
+                .children(node)
+                .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+                .map(|c| node_source(tree, c))
+                .unwrap_or("");
+            let method = tree
+                .first_child_of_kind(node, SyntaxKind::NAME_REF)
+                .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))
+                .unwrap_or("");
+            let args = collect_arg_slices(tree, node, alloc);
+
+            if !recv_expr.is_empty() {
+                match method {
+                    "get_unchecked" | "get_unchecked_mut" => {
+                        if let Some(&idx_expr) = args.as_slice().first() {
+                            with alloc = alloc {
+                                out.push(ExtractedUnsafeOp::SliceUnchecked {
+                                    recv_expr,
+                                    idx_expr,
+                                    is_mut: method == "get_unchecked_mut",
+                                    span_offset,
+                                })
+                            };
+                        }
+                    }
+                    "read" | "read_unaligned" | "read_volatile" | "as_ref" => {
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::PtrOp {
+                                op_name: method,
+                                ptr_expr: recv_expr,
+                                offset_expr: None,
+                                dst_expr: None,
+                                needs_non_null: true,
+                                needs_aligned: method != "read_unaligned",
+                                needs_in_bounds: true,
+                                needs_valid_bits: method != "read_volatile",
+                                needs_no_mut_alias: false,
+                                span_offset,
+                            })
+                        };
+                    }
+                    "write" | "write_unaligned" | "write_volatile" | "as_mut" => {
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::PtrOp {
+                                op_name: method,
+                                ptr_expr: recv_expr,
+                                offset_expr: None,
+                                dst_expr: None,
+                                needs_non_null: true,
+                                needs_aligned: method != "write_unaligned",
+                                needs_in_bounds: true,
+                                needs_valid_bits: false,
+                                needs_no_mut_alias: true,
+                                span_offset,
+                            })
+                        };
+                    }
+                    "add" | "offset" | "sub" => {
+                        if let Some(&offset_expr) = args.as_slice().first() {
+                            with alloc = alloc {
+                                out.push(ExtractedUnsafeOp::PtrOp {
+                                    op_name: method,
+                                    ptr_expr: recv_expr,
+                                    offset_expr: Some(offset_expr),
+                                    dst_expr: None,
+                                    needs_non_null: true,
+                                    needs_aligned: false,
+                                    needs_in_bounds: true,
+                                    needs_valid_bits: false,
+                                    needs_no_mut_alias: false,
+                                    span_offset,
+                                })
+                            };
+                        }
+                    }
+                    "copy_to" | "copy_to_nonoverlapping" | "copy_from" | "copy_from_nonoverlapping" => {
+                        let dst_expr = args.as_slice().first().copied();
+                        let count_expr = args.as_slice().get(1).copied();
+                        with alloc = alloc {
+                            out.push(ExtractedUnsafeOp::PtrOp {
+                                op_name: method,
+                                ptr_expr: recv_expr,
+                                offset_expr: count_expr,
+                                dst_expr,
+                                needs_non_null: true,
+                                needs_aligned: true,
+                                needs_in_bounds: true,
+                                needs_valid_bits: false,
+                                needs_no_mut_alias: method.contains("nonoverlapping") || method.contains("copy_from"),
+                                span_offset,
+                            })
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        SyntaxKind::PREFIX_EXPR => {
+            if tree.first_child_of_kind(node, SyntaxKind::STAR).is_some()
+                && let Some(inner) = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))
+                && !is_safe_ref_returning_expr(tree, inner, callees)
+            {
+                let ptr_expr = node_source(tree, inner);
+                if !ptr_expr.is_empty() {
+                    with alloc = alloc {
+                        out.push(ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset })
+                    };
+                }
+            }
+        }
+        _ => {}
+    }
+
+    for c in tree.children(node) {
+        extract_unsafe_ops_rec(tree, c, fn_start, callees, depth + 1, alloc, out);
+    }
 }
 
 fn collect_unsafe_blocks_rec<'s, 'a>(
     tree: &CstTree<'s, 'a>,
     node: u32,
     parent: Option<u32>,
+    fn_start: u32,
+    callees: &[UnsafeCalleeEntry<'s, 'a>],
+    guards: &mut Scratch<'a, PathGuard<'s>>,
+    locals: &mut Scratch<'a, LocalBinding<'s>>,
     depth: u32,
     alloc: Alloc<'a>,
-    out: &mut Scratch<'a, DiscoveredUnsafe<'s>>,
+    out: &mut Scratch<'a, DiscoveredUnsafe<'s, 'a>>,
 ) {
     if depth >= MAX_EXPR_DEPTH {
         return;
@@ -3367,6 +4008,46 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
     if n.kind == SyntaxKind::FN {
         return;
     }
+
+    // Track `if cond { ... } else { ... }` branch conditions cleanly.
+    if n.kind == SyntaxKind::IF_EXPR {
+        let mut exprs = [NO_NODE; 3];
+        let mut count = 0usize;
+        for c in tree.children(node) {
+            if tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)) {
+                if count < 3 {
+                    exprs[count] = c;
+                }
+                count += 1;
+            }
+        }
+        if count >= 2 {
+            let cond_src = node_source(tree, exprs[0]);
+            collect_unsafe_blocks_rec(
+                tree, exprs[0], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+            );
+            let saved_g = guards.len();
+            if !cond_src.is_empty() {
+                with alloc = alloc { guards.push(PathGuard { cond_src, negated: false }) };
+            }
+            collect_unsafe_blocks_rec(
+                tree, exprs[1], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+            );
+            guards.truncate(saved_g);
+            if count >= 3 && exprs[2] != NO_NODE {
+                let saved_else = guards.len();
+                if !cond_src.is_empty() {
+                    with alloc = alloc { guards.push(PathGuard { cond_src, negated: true }) };
+                }
+                collect_unsafe_blocks_rec(
+                    tree, exprs[2], Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+                );
+                guards.truncate(saved_else);
+            }
+            return;
+        }
+    }
+
     if n.kind == SyntaxKind::BLOCK_EXPR
         && tree.first_child_of_kind(node, SyntaxKind::UNSAFE_KW).is_some()
     {
@@ -3398,10 +4079,1274 @@ fn collect_unsafe_blocks_rec<'s, 'a>(
                 }
             }
         }
-        with alloc = alloc { out.push(DiscoveredUnsafe { proof_pred, has_trust }) };
+        let mut snapped_guards: Scratch<'a, PathGuard<'s>> =
+            with alloc = alloc { Scratch::with_capacity(guards.len()) };
+        for &g in guards.as_slice() {
+            with alloc = alloc { snapped_guards.push(g) };
+        }
+        let mut snapped_locals: Scratch<'a, LocalBinding<'s>> =
+            with alloc = alloc { Scratch::with_capacity(locals.len()) };
+        for &lb in locals.as_slice() {
+            with alloc = alloc { snapped_locals.push(lb) };
+        }
+        let mut ops: Scratch<'a, ExtractedUnsafeOp<'s, 'a>> = with alloc = alloc { Scratch::new() };
+        extract_unsafe_ops_rec(tree, node, fn_start, callees, depth + 1, alloc, &mut ops);
+        let span_offset = n.start.saturating_sub(fn_start);
+        with alloc = alloc {
+            out.push(DiscoveredUnsafe {
+                span_offset,
+                proof_pred,
+                has_trust,
+                path_guards: snapped_guards,
+                locals: snapped_locals,
+                ops,
+            })
+        };
+        return;
     }
+
+    if n.kind == SyntaxKind::STMT_LIST {
+        let saved_g = guards.len();
+        let saved_l = locals.len();
+        for c in tree.children(node) {
+            let Some(ch) = tree.get(c) else { continue };
+            collect_unsafe_blocks_rec(
+                tree, c, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+            );
+            // Record `let name = init;` bindings for subsequent statements.
+            if ch.kind == SyntaxKind::LET_STMT {
+                let mut bname: Option<&'s str> = None;
+                let mut saw_eq = false;
+                let mut init_src: Option<&'s str> = None;
+                for lc in tree.children(c) {
+                    let Some(lnd) = tree.get(lc) else { continue };
+                    match lnd.kind {
+                        SyntaxKind::IDENT_PAT if !saw_eq => {
+                            bname = tree.find_token(lc, SyntaxKind::IDENT, 0);
+                        }
+                        SyntaxKind::EQ => saw_eq = true,
+                        k if saw_eq && is_expr_kind(k) => {
+                            init_src = Some(node_source(tree, lc));
+                        }
+                        _ => {}
+                    }
+                }
+                if let (Some(name), Some(init_src)) = (bname, init_src)
+                    && !init_src.is_empty()
+                {
+                    with alloc = alloc { locals.push(LocalBinding { name, init_src }) };
+                }
+            }
+            // Record early-return guard `if cond { return ...; }` as `!cond` for subsequent stmts.
+            let if_node = if ch.kind == SyntaxKind::IF_EXPR {
+                Some(c)
+            } else if ch.kind == SyntaxKind::EXPR_STMT {
+                tree.first_child_of_kind(c, SyntaxKind::IF_EXPR)
+            } else {
+                None
+            };
+            if let Some(if_id) = if_node {
+                let mut exprs = [NO_NODE; 3];
+                let mut count = 0usize;
+                for ic in tree.children(if_id) {
+                    if tree.get(ic).is_some_and(|ind| is_expr_kind(ind.kind)) {
+                        if count < 3 {
+                            exprs[count] = ic;
+                        }
+                        count += 1;
+                    }
+                }
+                if count == 2 && block_unconditionally_diverges(tree, exprs[1]) {
+                    let cond_src = node_source(tree, exprs[0]);
+                    if !cond_src.is_empty() {
+                        with alloc = alloc { guards.push(PathGuard { cond_src, negated: true }) };
+                    }
+                }
+            }
+        }
+        guards.truncate(saved_g);
+        locals.truncate(saved_l);
+        return;
+    }
+
     for c in tree.children(node) {
-        collect_unsafe_blocks_rec(tree, c, Some(node), depth + 1, alloc, out);
+        collect_unsafe_blocks_rec(
+            tree, c, Some(node), fn_start, callees, guards, locals, depth + 1, alloc, out,
+        );
+    }
+}
+
+/// Symbolic parameter descriptor inside one `VerifyIr` session (for `ValidEntryArgs` + lowering).
+struct FnParamModel<'s> {
+    name: &'s str,
+    val_var: Option<VarId>,
+    non_null: Option<VarId>,
+    aligned: Option<VarId>,
+    live: Option<VarId>,
+    valid_bits: Option<VarId>,
+    no_mut_alias: Option<VarId>,
+    slice_len: Option<VarId>,
+}
+
+/// Classifies a Rust parameter type string into its [`EntryParamKind`] and optional [`IntSort`].
+fn classify_param_type_str(raw: &str) -> (EntryParamKind, Option<IntSort>) {
+    let s = raw.trim();
+    // Strip leading pattern/refinement wrapper `T is ...`.
+    let base = match s.find(" is ") {
+        Some(pos) => s.get(..pos).unwrap_or(s).trim(),
+        None => s,
+    };
+    if base == "()" {
+        return (EntryParamKind::Zst, None);
+    }
+    if base.starts_with("*mut") {
+        return (EntryParamKind::RawPtr { is_mut: true }, None);
+    }
+    if base.starts_with("*const") {
+        return (EntryParamKind::RawPtr { is_mut: false }, None);
+    }
+    if let Some(rest) = base.strip_prefix('&') {
+        let rest = rest.trim();
+        // Strip optional lifetime `'a `.
+        let rest = if rest.starts_with('\'') {
+            match rest.find(|c: char| c.is_ascii_whitespace()) {
+                Some(pos) => rest.get(pos..).unwrap_or("").trim(),
+                None => rest,
+            }
+        } else {
+            rest
+        };
+        let (is_mut, inner) = if let Some(after_mut) = rest.strip_prefix("mut")
+            && after_mut.chars().next().is_some_and(|c| c.is_ascii_whitespace() || c == '[' || c == '(')
+        {
+            (true, after_mut.trim())
+        } else {
+            (false, rest)
+        };
+        if inner.starts_with('[') && inner.ends_with(']') {
+            let kind = if is_mut {
+                EntryParamKind::MutSlice { elem_align: 1 }
+            } else {
+                EntryParamKind::SharedSlice { elem_align: 1 }
+            };
+            return (kind, None);
+        }
+        if !is_mut && (inner.starts_with("UnsafeCell<") || inner.contains("::UnsafeCell<")) {
+            return (EntryParamKind::UnsafeCellRef { align: 1 }, None);
+        }
+        let is_zst = inner == "()";
+        let kind = if is_mut {
+            EntryParamKind::MutRef { align: 1, is_zst }
+        } else {
+            EntryParamKind::SharedRef { align: 1, is_zst }
+        };
+        return (kind, None);
+    }
+    if base.starts_with("NonNull<") || base.contains("::NonNull<") {
+        return (EntryParamKind::NonNullPtr { align: 1 }, None);
+    }
+    let sort = match base {
+        "u8" => Some(IntSort::Range { min: 0, max: 255 }),
+        "u16" => Some(IntSort::Range { min: 0, max: 65_535 }),
+        "u32" => Some(IntSort::Range { min: 0, max: 4_294_967_295 }),
+        "u64" => Some(IntSort::U64),
+        "usize" => Some(IntSort::Nat),
+        "i8" => Some(IntSort::Range { min: -128, max: 127 }),
+        "i16" => Some(IntSort::Range { min: -32_768, max: 32_767 }),
+        "i32" => Some(IntSort::Range { min: -2_147_483_648, max: 2_147_483_647 }),
+        "i64" | "isize" => Some(IntSort::I64),
+        "bool" => Some(IntSort::Range { min: 0, max: 1 }),
+        _ => None,
+    };
+    (EntryParamKind::Scalar, sort)
+}
+
+/// Allocates symbolic variables in `ir` for every parameter of `fn_node` and synthesizes
+/// automatic `ValidEntryArgs` entry assumptions.
+fn build_fn_verify_params<'id, 's, 'a>(
+    tree: &CstTree<'s, 'a>,
+    fn_node: u32,
+    ir: &mut VerifyIr<'id>,
+    branded: &BrandedAlloc<'id, Alloc<'_>>,
+    alloc: Alloc<'a>,
+) -> Option<(Scratch<'a, FnParamModel<'s>>, VerifyPredId)> {
+    let mut models: Scratch<'a, FnParamModel<'s>> = with alloc = alloc { Scratch::new() };
+    let mut facts: Scratch<'a, EntryParamFacts> = with alloc = alloc { Scratch::new() };
+    let bool_sort = IntSort::Range { min: 0, max: 1 };
+
+    if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
+        for c in tree.children(param_list) {
+            if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                continue;
+            }
+            let pname = tree
+                .first_child_of_kind(c, SyntaxKind::IDENT_PAT)
+                .and_then(|pat| tree.find_token(pat, SyntaxKind::IDENT, 0))
+                .unwrap_or("_");
+            let ty_src = tree
+                .children(c)
+                .find(|&ch| tree.get(ch).is_some_and(|nd| is_type_kind(nd.kind)))
+                .map(|ty_n| node_source(tree, ty_n))
+                .unwrap_or("");
+            let (kind, opt_sort) = classify_param_type_str(ty_src);
+
+            match kind {
+                EntryParamKind::Scalar => {
+                    let sort = opt_sort.unwrap_or(IntSort::Int);
+                    let val_var = ir.add_var(pname, sort, branded).ok()?;
+                    with alloc = alloc {
+                        models.push(FnParamModel {
+                            name: pname,
+                            val_var: Some(val_var),
+                            non_null: None,
+                            aligned: None,
+                            live: None,
+                            valid_bits: None,
+                            no_mut_alias: None,
+                            slice_len: None,
+                        })
+                    };
+                }
+                EntryParamKind::SharedRef { .. }
+                | EntryParamKind::MutRef { .. }
+                | EntryParamKind::SharedSlice { .. }
+                | EntryParamKind::MutSlice { .. }
+                | EntryParamKind::NonNullPtr { .. }
+                | EntryParamKind::UnsafeCellRef { .. }
+                | EntryParamKind::RawPtr { .. }
+                | EntryParamKind::Zst => {
+                    let mk_name = |suffix: &str| {
+                        let mut s = copy_text(pname, alloc);
+                        with alloc = s.1 { s.0.push_str(suffix) };
+                        s
+                    };
+                    let nn = ir.add_var(mk_name("_non_null").0.as_str(), bool_sort, branded).ok()?;
+                    let al = ir.add_var(mk_name("_aligned").0.as_str(), bool_sort, branded).ok()?;
+                    let lv = ir.add_var(mk_name("_live").0.as_str(), bool_sort, branded).ok()?;
+                    let vb = ir.add_var(mk_name("_valid_bits").0.as_str(), bool_sort, branded).ok()?;
+                    let nma = ir.add_var(mk_name("_no_mut_alias").0.as_str(), bool_sort, branded).ok()?;
+                    let slen = if matches!(
+                        kind,
+                        EntryParamKind::SharedSlice { .. } | EntryParamKind::MutSlice { .. }
+                    ) {
+                        Some(ir.add_var(mk_name("_len").0.as_str(), IntSort::Nat, branded).ok()?)
+                    } else {
+                        None
+                    };
+                    with alloc = alloc {
+                        facts.push(EntryParamFacts {
+                            kind,
+                            non_null: Some(nn),
+                            aligned: Some(al),
+                            live: Some(lv),
+                            valid_bits: Some(vb),
+                            no_mut_alias: Some(nma),
+                            slice_len: slen,
+                        })
+                    };
+                    with alloc = alloc {
+                        models.push(FnParamModel {
+                            name: pname,
+                            val_var: None,
+                            non_null: Some(nn),
+                            aligned: Some(al),
+                            live: Some(lv),
+                            valid_bits: Some(vb),
+                            no_mut_alias: Some(nma),
+                            slice_len: slen,
+                        })
+                    };
+                }
+            }
+        }
+    }
+
+    let entry_pred = synthesize_valid_entry_assumptions(ir, facts.as_slice(), branded).ok()?;
+    Some((models, entry_pred))
+}
+
+/// Lowers Rust expressions and predicates into `blaze_verify::VerifyIr` with structural AST-level
+/// parameter substitution, slice `.len()`, pointer `.is_null()` / `.is_aligned()`, and local
+/// pointer provenance aliases (`c.get()`, `s.as_ptr()`, `r as *const _`).
+struct VerifyLowerCtx<'id, 'r, 's, 'a> {
+    ir: &'r mut VerifyIr<'id>,
+    branded: &'r BrandedAlloc<'id, Alloc<'a>>,
+    params: &'r [FnParamModel<'s>],
+    locals: &'r [LocalBinding<'s>],
+    local_vars: Scratch<'a, (&'s str, VarId)>,
+    extra_vars: Scratch<'a, (Guarded<'a, CapString>, VarId)>,
+    alloc: Alloc<'a>,
+}
+
+impl<'id, 'r, 's, 'a> VerifyLowerCtx<'id, 'r, 's, 'a> {
+    fn find_param(&self, name: &str) -> Option<&'r FnParamModel<'s>> {
+        self.params.iter().find(|p| p.name == name)
+    }
+
+    /// Resolves a pointer/slice/ref expression (including `c.get()`, `s.as_ptr()`, casts, and
+    /// local aliases) back to its originating [`FnParamModel`].
+    fn resolve_ptr_param(&self, expr_src: &str, depth: u32) -> Option<&'r FnParamModel<'s>> {
+        if depth >= 16 {
+            return None;
+        }
+        let mut s = expr_src.trim();
+        loop {
+            if let Some(inner) = s.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+                s = inner.trim();
+                continue;
+            }
+            if let Some(inner) = s.strip_prefix("&mut ") {
+                s = inner.trim();
+                continue;
+            }
+            if let Some(inner) = s.strip_prefix('&') {
+                s = inner.trim();
+                continue;
+            }
+            if let Some(pos) = s.rfind(" as ") {
+                s = s.get(..pos).unwrap_or(s).trim();
+                continue;
+            }
+            break;
+        }
+        // `c.get()`, `s.as_ptr()`, `s.as_mut_ptr()`, `nn.as_ptr()`
+        for suffix in [".get()", ".as_ptr()", ".as_mut_ptr()"] {
+            if let Some(recv) = s.strip_suffix(suffix) {
+                return self.resolve_ptr_param(recv, depth + 1);
+            }
+        }
+        // `UnsafeCell::get(c)`, `core::ptr::from_ref(r)`, `core::ptr::from_mut(r)`, `NonNull::from(r)`
+        if let Some(open) = s.find('(')
+            && s.ends_with(')')
+        {
+            let raw_head = s.get(..open).unwrap_or("").trim();
+            let head = last_path_segment(raw_head);
+            if raw_head.ends_with("NonNull::from")
+                || matches!(head, "get" | "from_ref" | "from_mut")
+            {
+                let inner = s.get(open + 1..s.len().saturating_sub(1)).unwrap_or("");
+                return self.resolve_ptr_param(inner, depth + 1);
+            }
+        }
+        if let Some(p) = self.find_param(s) {
+            return Some(p);
+        }
+        for lb in self.locals.iter().rev() {
+            if lb.name == s {
+                return self.resolve_ptr_param(lb.init_src, depth + 1);
+            }
+        }
+        None
+    }
+
+    fn lookup_var(&mut self, name: &str) -> Option<VarId> {
+        if let Some(p) = self.find_param(name)
+            && let Some(v) = p.val_var
+        {
+            return Some(v);
+        }
+        if let Some(&(_, v)) = self.local_vars.as_slice().iter().rev().find(|&&(n, _)| n == name) {
+            return Some(v);
+        }
+        if let Some((_, v)) = self
+            .extra_vars
+            .as_slice()
+            .iter()
+            .find(|(n, _)| n.0.as_str() == name)
+        {
+            return Some(*v);
+        }
+        let v = self.ir.add_var(name, IntSort::Int, self.branded).ok()?;
+        let stored = copy_text(name, self.alloc);
+        with alloc = self.alloc { self.extra_vars.push((stored, v)) };
+        Some(v)
+    }
+
+    fn lower_expr_src(
+        &mut self,
+        src: &str,
+        subst: &[(&str, &str)],
+        depth: u32,
+    ) -> Option<VerifyExprId> {
+        if depth >= 32 {
+            return None;
+        }
+        let tree = CstTree::parse_with_entry(src, TopEntryPoint::Expr, self.alloc);
+        let root = tree.nodes.as_slice().iter().enumerate().find_map(|(i, nd)| {
+            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
+                u32::try_from(i).ok()
+            } else {
+                None
+            }
+        })?;
+        self.lower_expr_node(&tree, root, subst, depth + 1)
+    }
+
+    fn lower_pred_src(
+        &mut self,
+        src: &str,
+        subst: &[(&str, &str)],
+        depth: u32,
+    ) -> Option<VerifyPredId> {
+        if depth >= 32 {
+            return None;
+        }
+        let tree = CstTree::parse_with_entry(src, TopEntryPoint::Expr, self.alloc);
+        let root = tree.nodes.as_slice().iter().enumerate().find_map(|(i, nd)| {
+            if is_expr_kind(nd.kind) && nd.kind != SyntaxKind::MACRO_EXPR {
+                u32::try_from(i).ok()
+            } else {
+                None
+            }
+        })?;
+        self.lower_pred_node(&tree, root, subst, depth + 1)
+    }
+
+    fn lower_expr_node(
+        &mut self,
+        tree: &CstTree<'_, '_>,
+        node: u32,
+        subst: &[(&str, &str)],
+        depth: u32,
+    ) -> Option<VerifyExprId> {
+        if depth >= 32 {
+            return None;
+        }
+        let nd = tree.get(node)?;
+        match nd.kind {
+            SyntaxKind::PAREN_EXPR => {
+                let inner = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                self.lower_expr_node(tree, inner, subst, depth + 1)
+            }
+            SyntaxKind::LITERAL => {
+                let tok_id = tree.children(node).next()?;
+                let tok = tree.get(tok_id)?;
+                match tok.kind {
+                    SyntaxKind::INT_NUMBER => {
+                        let (val, _) = parse_int_literal(tok.text, self.alloc).ok()?;
+                        self.ir.const_int(i128::from(val), self.branded).ok()
+                    }
+                    SyntaxKind::TRUE_KW => self.ir.const_int(1, self.branded).ok(),
+                    SyntaxKind::FALSE_KW => self.ir.const_int(0, self.branded).ok(),
+                    _ => None,
+                }
+            }
+            SyntaxKind::PATH_EXPR => {
+                let name = node_source(tree, node);
+                if let Some(&(_, arg_src)) = subst.iter().find(|&&(p, _)| p == name) {
+                    return self.lower_expr_src(arg_src, &[], depth + 1);
+                }
+                let var = self.lookup_var(name)?;
+                self.ir.var(var, self.branded).ok()
+            }
+            SyntaxKind::METHOD_CALL_EXPR => {
+                let recv = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let method = tree
+                    .first_child_of_kind(node, SyntaxKind::NAME_REF)
+                    .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
+                if method == "len" {
+                    let recv_raw = node_source(tree, recv);
+                    let resolved_recv = subst
+                        .iter()
+                        .find(|&&(p, _)| p == recv_raw)
+                        .map(|&(_, arg)| arg)
+                        .unwrap_or(recv_raw);
+                    if let Some(param) = self.resolve_ptr_param(resolved_recv, 0)
+                        && let Some(len_var) = param.slice_len
+                    {
+                        return self.ir.var(len_var, self.branded).ok();
+                    }
+                }
+                None
+            }
+            SyntaxKind::PREFIX_EXPR => {
+                let is_minus = tree.first_child_of_kind(node, SyntaxKind::MINUS).is_some();
+                if !is_minus {
+                    return None;
+                }
+                let inner = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let inner_e = self.lower_expr_node(tree, inner, subst, depth + 1)?;
+                self.ir.neg(inner_e, self.branded).ok()
+            }
+            SyntaxKind::BIN_EXPR => {
+                let mut exprs = [NO_NODE; 2];
+                let mut ecount = 0usize;
+                let mut op_kind = None;
+                for c in tree.children(node) {
+                    let Some(ch) = tree.get(c) else { continue };
+                    if is_expr_kind(ch.kind) {
+                        if ecount < 2 {
+                            exprs[ecount] = c;
+                        }
+                        ecount += 1;
+                    } else if matches!(ch.kind, SyntaxKind::PLUS | SyntaxKind::MINUS | SyntaxKind::STAR) {
+                        op_kind = Some(ch.kind);
+                    }
+                }
+                if ecount != 2 {
+                    return None;
+                }
+                let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
+                let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
+                match op_kind? {
+                    SyntaxKind::PLUS => self.ir.add(lhs, rhs, self.branded).ok(),
+                    SyntaxKind::MINUS => self.ir.sub(lhs, rhs, self.branded).ok(),
+                    SyntaxKind::STAR => self.ir.mul(lhs, rhs, self.branded).ok(),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_pred_node(
+        &mut self,
+        tree: &CstTree<'_, '_>,
+        node: u32,
+        subst: &[(&str, &str)],
+        depth: u32,
+    ) -> Option<VerifyPredId> {
+        if depth >= 32 {
+            return None;
+        }
+        let nd = tree.get(node)?;
+        match nd.kind {
+            SyntaxKind::PAREN_EXPR => {
+                let inner = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                self.lower_pred_node(tree, inner, subst, depth + 1)
+            }
+            SyntaxKind::LITERAL => {
+                let tok_id = tree.children(node).next()?;
+                let tok = tree.get(tok_id)?;
+                match tok.kind {
+                    SyntaxKind::TRUE_KW => self.ir.pred_true(self.branded).ok(),
+                    SyntaxKind::FALSE_KW => self.ir.pred_false(self.branded).ok(),
+                    _ => None,
+                }
+            }
+            SyntaxKind::PREFIX_EXPR => {
+                if tree.first_child_of_kind(node, SyntaxKind::BANG).is_some() {
+                    let inner = tree
+                        .children(node)
+                        .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                    let inner_p = self.lower_pred_node(tree, inner, subst, depth + 1)?;
+                    return self.ir.not(inner_p, self.branded).ok();
+                }
+                None
+            }
+            SyntaxKind::METHOD_CALL_EXPR => {
+                let recv = tree
+                    .children(node)
+                    .find(|&c| tree.get(c).is_some_and(|ch| is_expr_kind(ch.kind)))?;
+                let method = tree
+                    .first_child_of_kind(node, SyntaxKind::NAME_REF)
+                    .and_then(|nr| tree.find_token(nr, SyntaxKind::IDENT, 0))?;
+                let recv_raw = node_source(tree, recv);
+                let resolved_recv = subst
+                    .iter()
+                    .find(|&&(p, _)| p == recv_raw)
+                    .map(|&(_, arg)| arg)
+                    .unwrap_or(recv_raw);
+                let param = self.resolve_ptr_param(resolved_recv, 0)?;
+                match method {
+                    "is_null" => {
+                        let nn = param.non_null?;
+                        let lhs = self.ir.var(nn, self.branded).ok()?;
+                        let zero = self.ir.const_int(0, self.branded).ok()?;
+                        self.ir.eq(lhs, zero, self.branded).ok()
+                    }
+                    "is_aligned" => {
+                        let al = param.aligned?;
+                        let lhs = self.ir.var(al, self.branded).ok()?;
+                        let one = self.ir.const_int(1, self.branded).ok()?;
+                        self.ir.eq(lhs, one, self.branded).ok()
+                    }
+                    _ => None,
+                }
+            }
+            SyntaxKind::BIN_EXPR => {
+                let mut exprs = [NO_NODE; 2];
+                let mut ecount = 0usize;
+                let mut op_kind = None;
+                for c in tree.children(node) {
+                    let Some(ch) = tree.get(c) else { continue };
+                    if is_expr_kind(ch.kind) {
+                        if ecount < 2 {
+                            exprs[ecount] = c;
+                        }
+                        ecount += 1;
+                    } else if op_kind.is_none()
+                        && matches!(
+                            ch.kind,
+                            SyntaxKind::AMP2
+                                | SyntaxKind::PIPE2
+                                | SyntaxKind::L_ANGLE
+                                | SyntaxKind::LTEQ
+                                | SyntaxKind::EQ2
+                                | SyntaxKind::NEQ
+                                | SyntaxKind::R_ANGLE
+                                | SyntaxKind::GTEQ
+                        )
+                    {
+                        op_kind = Some(ch.kind);
+                    }
+                }
+                if ecount != 2 {
+                    return None;
+                }
+                match op_kind? {
+                    SyntaxKind::AMP2 => {
+                        let l = self.lower_pred_node(tree, exprs[0], subst, depth + 1)?;
+                        let r = self.lower_pred_node(tree, exprs[1], subst, depth + 1)?;
+                        self.ir.and(l, r, self.branded).ok()
+                    }
+                    SyntaxKind::PIPE2 => {
+                        let l = self.lower_pred_node(tree, exprs[0], subst, depth + 1)?;
+                        let r = self.lower_pred_node(tree, exprs[1], subst, depth + 1)?;
+                        self.ir.or(l, r, self.branded).ok()
+                    }
+                    SyntaxKind::L_ANGLE
+                    | SyntaxKind::LTEQ
+                    | SyntaxKind::EQ2
+                    | SyntaxKind::NEQ
+                    | SyntaxKind::R_ANGLE
+                    | SyntaxKind::GTEQ => {
+                        let cmp = match op_kind? {
+                            SyntaxKind::L_ANGLE => CmpOp::Lt,
+                            SyntaxKind::LTEQ => CmpOp::Le,
+                            SyntaxKind::EQ2 => CmpOp::Eq,
+                            SyntaxKind::NEQ => CmpOp::Ne,
+                            SyntaxKind::R_ANGLE => CmpOp::Gt,
+                            _ => CmpOp::Ge,
+                        };
+                        let lhs = self.lower_expr_node(tree, exprs[0], subst, depth + 1)?;
+                        let rhs = self.lower_expr_node(tree, exprs[1], subst, depth + 1)?;
+                        self.ir.cmp(cmp, lhs, rhs, self.branded).ok()
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Formats a `blaze_verify::Model` counterexample into `"inputs=[a=0, b=1]"`.
+fn format_verify_model<'a>(
+    ir: &VerifyIr<'_>,
+    model: &Model<'_>,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, CapString> {
+    let mut out = copy_text("inputs=[", alloc);
+    for (idx, binding) in model.bindings().iter().enumerate() {
+        if idx > 0 {
+            with alloc = out.1 { out.0.push_str(", ") };
+        }
+        match binding.key {
+            ModelKey::Var(v) => {
+                with alloc = out.1 {
+                    format_into(&mut out.0, format_args!("{}={}", ir.var_name(v), binding.value));
+                }
+            }
+            ModelKey::Len(v) => {
+                with alloc = out.1 {
+                    format_into(&mut out.0, format_args!("len({})={}", ir.var_name(v), binding.value));
+                }
+            }
+            ModelKey::App { func, arg } => {
+                with alloc = out.1 {
+                    format_into(
+                        &mut out.0,
+                        format_args!("{}({arg})={}", ir.func_name(func), binding.value),
+                    );
+                }
+            }
+            ModelKey::App2 { func, lhs, rhs } => {
+                with alloc = out.1 {
+                    format_into(
+                        &mut out.0,
+                        format_args!("{}({lhs},{rhs})={}", ir.func_name(func), binding.value),
+                    );
+                }
+            }
+        }
+    }
+    with alloc = out.1 { out.0.push(']') };
+    out
+}
+
+/// Discharges every extracted unsafe operation obligation inside `blk` using `blaze-verify`'s
+/// `ValidEntryArgs` synthesis, unbounded deductive solver, `ProofKernel`, and modular `ProofDb`
+/// (keyed strictly by caller body + caller spec + callee specs, never callee bodies).
+fn discharge_extracted_unsafe_ops<'id, 'a, 's>(
+    tree: &CstTree<'s, 'a>,
+    fn_node: u32,
+    item_name: &str,
+    blk: &DiscoveredUnsafe<'s, 'a>,
+    callees: &[UnsafeCalleeEntry<'s, 'a>],
+    alloc: Alloc<'a>,
+    branded: &BrandedAlloc<'id, Alloc<'a>>,
+    proof_db: &mut ProofDb<'id>,
+    telemetry: &mut UnsafeProveTelemetry,
+) -> ObligationReport<'a> {
+    let mut ir = LinearGuard::new(VerifyIr::new(VerifyLimits::SHIPPED), move |v: VerifyIr<'_>| {
+        v.free(branded);
+    });
+
+    let Some((params, entry_pred)) = build_fn_verify_params(tree, fn_node, &mut ir, branded, alloc)
+    else {
+        return report_refused(
+            item_name,
+            ObligationKind::UnsafeProof,
+            copy_text("failed to initialize `blaze-verify` parameter model for unsafe block", alloc),
+            alloc,
+        );
+    };
+
+    let mut caller_ctx = entry_pred;
+
+    // 1. Collect caller spec text (for modular ProofKey) and conjoin `requires` + param refinements
+    //    + dominating path guards + local `let` equalities into `caller_ctx`.
+    let mut caller_spec_buf = copy_text(item_name, alloc);
+    let mut lower = VerifyLowerCtx {
+        ir: &mut ir,
+        branded,
+        params: params.as_slice(),
+        locals: blk.locals.as_slice(),
+        local_vars: with alloc = alloc { Scratch::new() },
+        extra_vars: with alloc = alloc { Scratch::new() },
+        alloc,
+    };
+
+    if let Some(param_list) = tree.first_child_of_kind(fn_node, SyntaxKind::PARAM_LIST) {
+        with alloc = caller_spec_buf.1 { caller_spec_buf.0.push_str(node_source(tree, param_list)) };
+        for c in tree.children(param_list) {
+            if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                continue;
+            }
+            for pc in tree.children(c) {
+                if tree.get(pc).is_some_and(|nd| nd.kind == SyntaxKind::SPEC_CLAUSE) {
+                    for expr_node in tree.children(pc) {
+                        if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
+                            && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
+                            && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
+                        {
+                            caller_ctx = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for c in tree.children(fn_node) {
+        if tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::SPEC_CLAUSE) {
+            with alloc = caller_spec_buf.1 { caller_spec_buf.0.push('|') };
+            with alloc = caller_spec_buf.1 { caller_spec_buf.0.push_str(node_source(tree, c)) };
+            if let Some(kw_id) = tree.children(c).next()
+                && tree.get(kw_id).is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
+            {
+                for expr_node in tree.children(c) {
+                    if tree.get(expr_node).is_some_and(|nd| is_expr_kind(nd.kind))
+                        && let Some(p) = lower.lower_pred_src(node_source(tree, expr_node), &[], 0)
+                        && let Ok(next) = lower.ir.and(caller_ctx, p, branded)
+                    {
+                        caller_ctx = next;
+                    }
+                }
+            }
+        }
+    }
+    // Conjoin scalar local `let x = expr;` equalities (e.g. `let n = s.len();`).
+    for lb in blk.locals.as_slice() {
+        if let Some(rhs) = lower.lower_expr_src(lb.init_src, &[], 0)
+            && let Ok(var) = lower.ir.add_var(lb.name, IntSort::Int, branded)
+        {
+            with alloc = alloc { lower.local_vars.push((lb.name, var)) };
+            if let Ok(lhs) = lower.ir.var(var, branded)
+                && let Ok(eq) = lower.ir.eq(lhs, rhs, branded)
+                && let Ok(next) = lower.ir.and(caller_ctx, eq, branded)
+            {
+                caller_ctx = next;
+            }
+        }
+    }
+    // Conjoin dominating `if` / early-return path guards.
+    for g in blk.path_guards.as_slice() {
+        if let Some(mut p) = lower.lower_pred_src(g.cond_src, &[], 0) {
+            if g.negated {
+                if let Ok(np) = lower.ir.not(p, branded) {
+                    p = np;
+                } else {
+                    continue;
+                }
+            }
+            if let Ok(next) = lower.ir.and(caller_ctx, p, branded) {
+                caller_ctx = next;
+            }
+        }
+    }
+
+    // 2. Build concrete `(UnsafeObligationKind, VerifyPredId, label, optional callee spec digest)` list.
+    struct PendingObligation<'a> {
+        kind: UnsafeObligationKind,
+        span_offset: u32,
+        goal: Option<VerifyPredId>,
+        label: Guarded<'a, CapString>,
+        callee_spec: Option<SpecDigest>,
+    }
+
+    let mut pending: Scratch<'a, PendingObligation<'a>> = with alloc = alloc { Scratch::new() };
+
+    let push_ptr_flag = |pending: &mut Scratch<'a, PendingObligation<'a>>,
+                         lower: &mut VerifyLowerCtx<'id, '_, 's, 'a>,
+                         ptr_expr: &str,
+                         kind: UnsafeObligationKind,
+                         flag_label: &str,
+                         span_offset: u32| {
+        let mut label = copy_text(flag_label, alloc);
+        with alloc = label.1 { label.0.push_str(" on `") };
+        with alloc = label.1 { label.0.push_str(ptr_expr) };
+        with alloc = label.1 { label.0.push('`') };
+        let flag_var = lower.resolve_ptr_param(ptr_expr, 0).and_then(|param| match kind {
+            UnsafeObligationKind::PtrNonNull => param.non_null,
+            UnsafeObligationKind::PtrAligned => param.aligned,
+            UnsafeObligationKind::PtrInBounds => param.live,
+            UnsafeObligationKind::ValidBitPattern => param.valid_bits,
+            UnsafeObligationKind::NoMutableAlias => param.no_mut_alias,
+            UnsafeObligationKind::CustomInvariant => None,
+        });
+        let goal = flag_var.and_then(|var| {
+            let lhs = lower.ir.var(var, branded).ok()?;
+            let one = lower.ir.const_int(1, branded).ok()?;
+            lower.ir.eq(lhs, one, branded).ok()
+        });
+        with alloc = alloc {
+            pending.push(PendingObligation {
+                kind,
+                span_offset,
+                goal,
+                label,
+                callee_spec: None,
+            })
+        };
+    };
+
+    // If a non-vacuous `#[blaze::proof(Q)]` was explicitly attached, verify `caller_ctx => Q`
+    // as well (vacuous `#[blaze::proof(true)]` never suppresses extracted obligations!).
+    if let Some(pred_src) = blk.proof_pred
+        && !is_vacuous_proof_pred(pred_src)
+    {
+        let mut label = copy_text("#[blaze::proof(", alloc);
+        with alloc = label.1 { label.0.push_str(pred_src) };
+        with alloc = label.1 { label.0.push_str(")]") };
+        let goal = lower.lower_pred_src(pred_src, &[], 0);
+        with alloc = alloc {
+            pending.push(PendingObligation {
+                kind: UnsafeObligationKind::CustomInvariant,
+                span_offset: blk.span_offset,
+                goal,
+                label,
+                callee_spec: None,
+            })
+        };
+    }
+
+    for op in blk.ops.as_slice() {
+        match op {
+            ExtractedUnsafeOp::CalleeRequires { callee_idx, args, span_offset } => {
+                let Some(callee) = callees.get(*callee_idx) else {
+                    continue;
+                };
+                if callee.requires_srcs.is_empty() {
+                    let mut label = copy_text("unsafe fn `", alloc);
+                    with alloc = label.1 { label.0.push_str(callee.name) };
+                    with alloc = label.1 { label.0.push_str("` has no `requires(...)` safety contract") };
+                    with alloc = alloc {
+                        pending.push(PendingObligation {
+                            kind: UnsafeObligationKind::CustomInvariant,
+                            span_offset: *span_offset,
+                            goal: None,
+                            label,
+                            callee_spec: Some(callee.spec_digest),
+                        })
+                    };
+                    continue;
+                }
+                let mut subst: Scratch<'a, (&str, &str)> = with alloc = alloc { Scratch::new() };
+                for (p, a) in callee.param_names.as_slice().iter().zip(args.as_slice().iter()) {
+                    with alloc = alloc { subst.push((*p, *a)) };
+                }
+                for req in callee.requires_srcs.as_slice() {
+                    let goal = lower.lower_pred_src(req.0.as_str(), subst.as_slice(), 0);
+                    let mut label = copy_text("unsafe fn `", alloc);
+                    with alloc = label.1 { label.0.push_str(callee.name) };
+                    with alloc = label.1 { label.0.push_str("` requires `") };
+                    with alloc = label.1 { label.0.push_str(req.0.as_str()) };
+                    with alloc = label.1 { label.0.push('`') };
+                    with alloc = alloc {
+                        pending.push(PendingObligation {
+                            kind: UnsafeObligationKind::CustomInvariant,
+                            span_offset: *span_offset,
+                            goal,
+                            label,
+                            callee_spec: Some(callee.spec_digest),
+                        })
+                    };
+                }
+            }
+            ExtractedUnsafeOp::SliceUnchecked { recv_expr, idx_expr, is_mut, span_offset } => {
+                let slice_len_var = lower
+                    .resolve_ptr_param(recv_expr, 0)
+                    .and_then(|param| param.slice_len);
+                let bounds_goal = slice_len_var.and_then(|len_var| {
+                    let idx_e = lower.lower_expr_src(idx_expr, &[], 0)?;
+                    let zero = lower.ir.const_int(0, branded).ok()?;
+                    let len_e = lower.ir.var(len_var, branded).ok()?;
+                    let ge_zero = lower.ir.le(zero, idx_e, branded).ok()?;
+                    let lt_len = lower.ir.lt(idx_e, len_e, branded).ok()?;
+                    lower.ir.and(ge_zero, lt_len, branded).ok()
+                });
+                let mut label = copy_text("slice bounds `0 <= ", alloc);
+                with alloc = label.1 { label.0.push_str(idx_expr) };
+                with alloc = label.1 { label.0.push_str(" < ") };
+                with alloc = label.1 { label.0.push_str(recv_expr) };
+                with alloc = label.1 { label.0.push_str(".len()`") };
+                with alloc = alloc {
+                    pending.push(PendingObligation {
+                        kind: UnsafeObligationKind::PtrInBounds,
+                        span_offset: *span_offset,
+                        goal: bounds_goal,
+                        label,
+                        callee_spec: None,
+                    })
+                };
+                if *is_mut {
+                    push_ptr_flag(
+                        &mut pending,
+                        &mut lower,
+                        recv_expr,
+                        UnsafeObligationKind::NoMutableAlias,
+                        "no mutable alias",
+                        *span_offset,
+                    );
+                }
+            }
+            ExtractedUnsafeOp::SliceFromRawParts { ptr_expr, len_expr, is_mut, span_offset } => {
+                push_ptr_flag(
+                    &mut pending,
+                    &mut lower,
+                    ptr_expr,
+                    UnsafeObligationKind::PtrNonNull,
+                    "from_raw_parts non-null",
+                    *span_offset,
+                );
+                push_ptr_flag(
+                    &mut pending,
+                    &mut lower,
+                    ptr_expr,
+                    UnsafeObligationKind::PtrAligned,
+                    "from_raw_parts aligned",
+                    *span_offset,
+                );
+                let raw_parts_vars = lower
+                    .resolve_ptr_param(ptr_expr, 0)
+                    .and_then(|param| Some((param.live?, param.slice_len)));
+                let len_goal = raw_parts_vars.and_then(|(live, opt_slen)| {
+                    let live_e = lower.ir.var(live, branded).ok()?;
+                    let one = lower.ir.const_int(1, branded).ok()?;
+                    let live_ok = lower.ir.eq(live_e, one, branded).ok()?;
+                    let len_e = lower.lower_expr_src(len_expr, &[], 0)?;
+                    let zero = lower.ir.const_int(0, branded).ok()?;
+                    let nonneg = lower.ir.le(zero, len_e, branded).ok()?;
+                    let base_ok = lower.ir.and(live_ok, nonneg, branded).ok()?;
+                    if let Some(slen) = opt_slen {
+                        let slen_e = lower.ir.var(slen, branded).ok()?;
+                        let within = lower.ir.le(len_e, slen_e, branded).ok()?;
+                        lower.ir.and(base_ok, within, branded).ok()
+                    } else {
+                        Some(base_ok)
+                    }
+                });
+                let mut label = copy_text("from_raw_parts in-bounds `", alloc);
+                with alloc = label.1 { label.0.push_str(ptr_expr) };
+                with alloc = label.1 { label.0.push_str(", ") };
+                with alloc = label.1 { label.0.push_str(len_expr) };
+                with alloc = label.1 { label.0.push('`') };
+                with alloc = alloc {
+                    pending.push(PendingObligation {
+                        kind: UnsafeObligationKind::PtrInBounds,
+                        span_offset: *span_offset,
+                        goal: len_goal,
+                        label,
+                        callee_spec: None,
+                    })
+                };
+                if *is_mut {
+                    push_ptr_flag(
+                        &mut pending,
+                        &mut lower,
+                        ptr_expr,
+                        UnsafeObligationKind::NoMutableAlias,
+                        "from_raw_parts_mut no mutable alias",
+                        *span_offset,
+                    );
+                }
+            }
+            ExtractedUnsafeOp::RawDeref { ptr_expr, span_offset } => {
+                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrNonNull, "raw deref non-null", *span_offset);
+                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrAligned, "raw deref aligned", *span_offset);
+                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrInBounds, "raw deref live/in-bounds", *span_offset);
+                push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::ValidBitPattern, "raw deref valid bit pattern", *span_offset);
+            }
+            ExtractedUnsafeOp::PtrOp {
+                op_name,
+                ptr_expr,
+                offset_expr,
+                dst_expr,
+                needs_non_null,
+                needs_aligned,
+                needs_in_bounds,
+                needs_valid_bits,
+                needs_no_mut_alias,
+                span_offset,
+            } => {
+                if *needs_non_null {
+                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrNonNull, op_name, *span_offset);
+                }
+                if *needs_aligned {
+                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrAligned, op_name, *span_offset);
+                }
+                if *needs_in_bounds {
+                    if let Some(off) = offset_expr {
+                        let off_vars = lower
+                            .resolve_ptr_param(ptr_expr, 0)
+                            .and_then(|param| Some((param.live?, param.slice_len)));
+                        let off_goal = off_vars.and_then(|(live, opt_slen)| {
+                            let live_e = lower.ir.var(live, branded).ok()?;
+                            let one = lower.ir.const_int(1, branded).ok()?;
+                            let live_ok = lower.ir.eq(live_e, one, branded).ok()?;
+                            let off_e = lower.lower_expr_src(off, &[], 0)?;
+                            let zero = lower.ir.const_int(0, branded).ok()?;
+                            let ge_zero = lower.ir.le(zero, off_e, branded).ok()?;
+                            let base_ok = lower.ir.and(live_ok, ge_zero, branded).ok()?;
+                            if let Some(slen) = opt_slen {
+                                let slen_e = lower.ir.var(slen, branded).ok()?;
+                                let within = lower.ir.le(off_e, slen_e, branded).ok()?;
+                                lower.ir.and(base_ok, within, branded).ok()
+                            } else {
+                                Some(base_ok)
+                            }
+                        });
+                        let mut label = copy_text(op_name, alloc);
+                        with alloc = label.1 { label.0.push_str(" offset in-bounds `") };
+                        with alloc = label.1 { label.0.push_str(off) };
+                        with alloc = label.1 { label.0.push('`') };
+                        with alloc = alloc {
+                            pending.push(PendingObligation {
+                                kind: UnsafeObligationKind::PtrInBounds,
+                                span_offset: *span_offset,
+                                goal: off_goal,
+                                label,
+                                callee_spec: None,
+                            })
+                        };
+                    } else {
+                        push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::PtrInBounds, op_name, *span_offset);
+                    }
+                }
+                if *needs_valid_bits {
+                    push_ptr_flag(&mut pending, &mut lower, ptr_expr, UnsafeObligationKind::ValidBitPattern, op_name, *span_offset);
+                }
+                if *needs_no_mut_alias {
+                    let target = dst_expr.unwrap_or(ptr_expr);
+                    push_ptr_flag(&mut pending, &mut lower, target, UnsafeObligationKind::NoMutableAlias, op_name, *span_offset);
+                }
+                if let Some(dst) = dst_expr {
+                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrNonNull, op_name, *span_offset);
+                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrAligned, op_name, *span_offset);
+                    push_ptr_flag(&mut pending, &mut lower, dst, UnsafeObligationKind::PtrInBounds, op_name, *span_offset);
+                }
+            }
+            ExtractedUnsafeOp::Transmute { span_offset } => {
+                // `transmute` bit-pattern validity cannot be discharged without explicit proof or trust.
+                let goal = lower.ir.pred_false(branded).ok();
+                with alloc = alloc {
+                    pending.push(PendingObligation {
+                        kind: UnsafeObligationKind::ValidBitPattern,
+                        span_offset: *span_offset,
+                        goal,
+                        label: copy_text("transmute requires proved bit-pattern validity or #[blaze::trust(unsafe, reason = \"..\")]", alloc),
+                        callee_spec: None,
+                    })
+                };
+            }
+            ExtractedUnsafeOp::Assume { cond_expr, span_offset } => {
+                let (goal, label) = match cond_expr {
+                    Some(cond) => {
+                        let mut l = copy_text("assume(`", alloc);
+                        with alloc = l.1 { l.0.push_str(cond) };
+                        with alloc = l.1 { l.0.push_str("`)") };
+                        (lower.lower_pred_src(cond, &[], 0), l)
+                    }
+                    None => (
+                        lower.ir.pred_false(branded).ok(),
+                        copy_text("unreachable_unchecked() path must be provably unreachable", alloc),
+                    ),
+                };
+                with alloc = alloc {
+                    pending.push(PendingObligation {
+                        kind: UnsafeObligationKind::CustomInvariant,
+                        span_offset: *span_offset,
+                        goal,
+                        label,
+                        callee_spec: None,
+                    })
+                };
+            }
+        }
+    }
+
+    // 3. Discharge every pending obligation through `blaze-verify`'s solver + `ProofKernel` + `ProofDb`.
+    let caller_body_src = tree
+        .first_child_of_kind(fn_node, SyntaxKind::BLOCK_EXPR)
+        .map(|b| node_source(tree, b))
+        .unwrap_or("");
+    let caller_spec_digest = SpecDigest::from_bytes(caller_spec_buf.0.as_bytes());
+    let mut cert_hasher = blaze_blake3::Hasher::new();
+    let mut total_steps: u32 = 0;
+
+    for (ob_idx, pend) in pending.as_slice().iter().enumerate() {
+        let Some(goal_pred) = pend.goal else {
+            let mut msg = copy_text("unproven unsafe obligation: ", alloc);
+            with alloc = msg.1 { msg.0.push_str(pend.label.0.as_str()) };
+            return report_refused(item_name, ObligationKind::UnsafeProof, msg, alloc);
+        };
+        let Ok(implication) = lower.ir.implies(caller_ctx, goal_pred, branded) else {
+            return report_refused(
+                item_name,
+                ObligationKind::UnsafeProof,
+                copy_text("failed to build implication predicate in `blaze-verify`", alloc),
+                alloc,
+            );
+        };
+
+        // Mix obligation identity into caller body digest (still strictly independent of callee bodies!).
+        let mut body_key_buf = copy_text(caller_body_src, alloc);
+        with alloc = body_key_buf.1 {
+            format_into(
+                &mut body_key_buf.0,
+                format_args!("|ob:{}:{}:{}", pend.span_offset, pend.kind.wire_tag(), ob_idx),
+            );
+        }
+        let ob_body_digest = BodyDigest::from_bytes(body_key_buf.0.as_bytes());
+        let callee_specs_arr = pend.callee_spec.map(|d| [d]);
+        let callee_specs_slice: &[SpecDigest] = match callee_specs_arr.as_ref() {
+            Some(a) => a,
+            None => &[],
+        };
+        let proof_key = ProofKey::derive(ob_body_digest, caller_spec_digest, callee_specs_slice);
+        let mut ob = UnsafeObligation::new(
+            ItemId(fn_node),
+            pend.span_offset,
+            pend.kind,
+            implication,
+        );
+
+        match prove_or_reuse_unsafe_obligation(&mut ob, lower.ir, proof_key, proof_db, branded) {
+            Ok(UnsafeCachedDischarge::CacheHit { cert }) => {
+                telemetry.cache_hits += 1;
+                cert_hasher.update(cert.cert_digest().as_bytes());
+                total_steps = total_steps.saturating_add(1);
+            }
+            Ok(UnsafeCachedDischarge::ProvedAndCached { cert, backing_proof }) => {
+                telemetry.fresh_proofs += 1;
+                cert_hasher.update(cert.cert_digest().as_bytes());
+                total_steps = total_steps.saturating_add(backing_proof.vc_count().max(1));
+            }
+            Ok(UnsafeCachedDischarge::Counterexample { model, .. }) => {
+                let ce_text = format_verify_model(lower.ir, &model, alloc);
+                model.free(branded);
+                let mut reason = copy_text("violated unsafe obligation: ", alloc);
+                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
+                return ObligationReport {
+                    item: copy_text(item_name, alloc),
+                    kind: ObligationKind::UnsafeProof,
+                    status: ProveStatus::Refuted,
+                    axioms: with alloc = alloc { Scratch::new() },
+                    round_trip_verified: false,
+                    fuel_used: 0,
+                    proof_steps: 0,
+                    cert_blake3: None,
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: Some(ce_text),
+                    reason: Some(reason),
+                };
+            }
+            Ok(UnsafeCachedDischarge::Unknown { steps_used, .. }) => {
+                let mut reason = copy_text("could not discharge unsafe obligation: ", alloc);
+                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
+                return ObligationReport {
+                    item: copy_text(item_name, alloc),
+                    kind: ObligationKind::UnsafeProof,
+                    status: ProveStatus::Open,
+                    axioms: with alloc = alloc { Scratch::new() },
+                    round_trip_verified: false,
+                    fuel_used: steps_used,
+                    proof_steps: 0,
+                    cert_blake3: None,
+                    export_text: None,
+                    pcc_wire: None,
+                    synthesized_expr: None,
+                    counterexample: None,
+                    reason: Some(reason),
+                };
+            }
+            Err(_) => {
+                let mut reason = copy_text("proof kernel rejected unsafe obligation: ", alloc);
+                with alloc = reason.1 { reason.0.push_str(pend.label.0.as_str()) };
+                return report_refused(item_name, ObligationKind::UnsafeProof, reason, alloc);
+            }
+        }
+    }
+
+    let combined_digest = cert_hasher.finalize();
+    let digest_hex = bytes_to_hex(&combined_digest, alloc);
+    let mut note = guard(CapString::new(), alloc);
+    with alloc = note.1 {
+        format_into(
+            &mut note.0,
+            format_args!(
+                "discharged {} unsafe obligation(s) via blaze-verify ProofKernel + ProofDb (fresh={}, cached={})",
+                pending.len(),
+                telemetry.fresh_proofs,
+                telemetry.cache_hits,
+            ),
+        );
+    }
+    ObligationReport {
+        item: copy_text(item_name, alloc),
+        kind: ObligationKind::UnsafeProof,
+        status: ProveStatus::Proved,
+        axioms: with alloc = alloc { Scratch::new() },
+        round_trip_verified: true,
+        fuel_used: 0,
+        proof_steps: total_steps.max(1),
+        cert_blake3: Some(digest_hex),
+        export_text: None,
+        pcc_wire: None,
+        synthesized_expr: None,
+        counterexample: None,
+        reason: Some(note),
     }
 }
 
@@ -3480,28 +5425,49 @@ fn lower_unsafe_proof_obligation<'s, 'a>(
 }
 
 /// Audits every `unsafe { ... }` block inside `fn_node`:
-/// - `#[blaze::proof(P)]`: proves `requires ∧ param_wheres → P` via `bv_lrat` + `BLAZE-PCC-V1`.
+/// - When concrete unsafe operations or local `unsafe fn` calls with `requires(...)` are present
+///   (and not explicitly covered by `#[blaze::trust(unsafe, reason = "..")]`), discharges EVERY
+///   extracted obligation via `blaze-verify` (`ValidEntryArgs` + unbounded solver + `ProofKernel` +
+///   modular `ProofDb`), rejecting vacuous `#[blaze::proof(true)]` proofs!
+/// - Otherwise, for `#[blaze::proof(P)]`: proves `requires ∧ param_wheres → P` via `bv_lrat` + `BLAZE-PCC-V1`.
 /// - Unproven `unsafe` with no `#[blaze::proof]`, no fn contract, and no `#[blaze::trust]`:
 ///   when `crate_has_blaze_verify` is enabled (`#![feature(blaze_verify)]`), emits an explicit
 ///   `ObligationKind::UnsafeProof` `Refused` diagnostic; ordinary Rust files without
 ///   `#![feature(blaze_verify)]` are left unchanged (Rule 4 `superset-of-rust`).
-#[expect(clippy::too_many_arguments, reason = "unsafe-block verification carries CST, fn context, policy, and allocators")]
-fn prove_unsafe_blocks_in_fn<'a, 's>(
+fn prove_unsafe_blocks_in_fn<'id, 'a, 's>(
     tree: &CstTree<'s, 'a>,
     fn_node: u32,
     fn_name: &'s str,
     qual: &str,
     body_node: u32,
+    callees: &[UnsafeCalleeEntry<'s, 'a>],
     crate_has_blaze_verify: bool,
     fn_has_contract: bool,
     fn_has_trust: bool,
     opts: ProveOpts,
     alloc: Alloc<'a>,
     cic_alloc: Alloc<'s>,
+    branded: &BrandedAlloc<'id, Alloc<'a>>,
+    proof_db: &mut ProofDb<'id>,
+    telemetry: &mut UnsafeProveTelemetry,
     reports: &mut Scratch<'a, ObligationReport<'a>>,
 ) {
-    let mut blocks: Scratch<'a, DiscoveredUnsafe<'s>> = with alloc = alloc { Scratch::new() };
-    collect_unsafe_blocks_rec(tree, body_node, None, 0, alloc, &mut blocks);
+    let fn_start = tree.get(fn_node).map_or(0, |n| n.start);
+    let mut guards: Scratch<'a, PathGuard<'s>> = with alloc = alloc { Scratch::new() };
+    let mut locals: Scratch<'a, LocalBinding<'s>> = with alloc = alloc { Scratch::new() };
+    let mut blocks: Scratch<'a, DiscoveredUnsafe<'s, 'a>> = with alloc = alloc { Scratch::new() };
+    collect_unsafe_blocks_rec(
+        tree,
+        body_node,
+        None,
+        fn_start,
+        callees,
+        &mut guards,
+        &mut locals,
+        0,
+        alloc,
+        &mut blocks,
+    );
     if blocks.is_empty() {
         return;
     }
@@ -3514,7 +5480,50 @@ fn prove_unsafe_blocks_in_fn<'a, 's>(
             with alloc = item_name.1 { format_into(&mut item_name.0, format_args!("#{idx}")); }
         }
 
+        if blk.has_trust || fn_has_trust {
+            continue;
+        }
+
+        // If concrete unsafe operations (including modular `unsafe fn` calls with `requires(...)`,
+        // `slice::get_unchecked`, `ptr::read/write/copy/add`, raw `*p`, `transmute`, `assume`)
+        // were extracted, discharge EVERY obligation through `blaze-verify` + `ProofDb`!
+        let has_callee_op = blk.ops.as_slice().iter().any(|op| {
+            matches!(op, ExtractedUnsafeOp::CalleeRequires { .. })
+        });
+        let should_discharge_ops = !blk.ops.is_empty()
+            && (has_callee_op || crate_has_blaze_verify || blk.proof_pred.is_some() || fn_has_contract);
+
+        if should_discharge_ops {
+            let rep = discharge_extracted_unsafe_ops(
+                tree,
+                fn_node,
+                item_name.0.as_str(),
+                blk,
+                callees,
+                alloc,
+                branded,
+                proof_db,
+                telemetry,
+            );
+            with alloc = alloc { reports.push(rep) };
+            continue;
+        }
+
         if let Some(pred_src) = blk.proof_pred {
+            if is_vacuous_proof_pred(pred_src) {
+                with alloc = alloc {
+                    reports.push(report_refused(
+                        item_name.0.as_str(),
+                        ObligationKind::UnsafeProof,
+                        copy_text(
+                            "vacuous #[blaze::proof(true)] is refused: state a concrete safety invariant or mark an irreducible boundary with #[blaze::trust(unsafe, reason = \"..\")]",
+                            alloc,
+                        ),
+                        alloc,
+                    ))
+                };
+                continue;
+            }
             match lower_unsafe_proof_obligation(tree, fn_node, fn_name, pred_src, alloc, cic_alloc) {
                 Ok(thm_fn) => {
                     with alloc = alloc { reports.push(prove_cic_fn_bv_or_cic(
@@ -3535,7 +5544,7 @@ fn prove_unsafe_blocks_in_fn<'a, 's>(
                     )) };
                 }
             }
-        } else if crate_has_blaze_verify && !fn_has_contract && !blk.has_trust && !fn_has_trust {
+        } else if crate_has_blaze_verify && !fn_has_contract {
             with alloc = alloc { reports.push(report_refused(
                 item_name.0.as_str(),
                 ObligationKind::UnsafeProof,
@@ -3566,114 +5575,9 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
     let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
 
     while let Some(&b) = bytes.get(i) {
-        // 1. Line comment: `// ... \n`
-        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            i += 2;
-            while let Some(&c) = bytes.get(i) {
-                if c == b'\n' {
-                    break;
-                }
-                i += 1;
-            }
+        if let Some(next_i) = skip_rust_comment_or_literal(bytes, i) {
+            i = next_i;
             continue;
-        }
-
-        // 2. Nested block comment: `/* ... */`
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while depth > 0 {
-                let Some(&c) = bytes.get(i) else {
-                    break;
-                };
-                if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            continue;
-        }
-
-        // 3. Raw string literal: `r#"..."#`, `r"..."`, `br#"..."#`, `cr#"..."#`
-        let raw_prefix = if b == b'r' {
-            Some(i + 1)
-        } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
-            Some(i + 2)
-        } else {
-            None
-        };
-        if let Some(mut j) = raw_prefix {
-            let mut hashes = 0usize;
-            while bytes.get(j) == Some(&b'#') {
-                hashes += 1;
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b'"') {
-                j += 1;
-                while let Some(&c) = bytes.get(j) {
-                    if c == b'"' {
-                        let mut k = j + 1;
-                        let mut matched = 0usize;
-                        while matched < hashes && bytes.get(k) == Some(&b'#') {
-                            matched += 1;
-                            k += 1;
-                        }
-                        if matched == hashes {
-                            j = k;
-                            break;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-        }
-
-        // 4. Normal string literal: `"..."`
-        if b == b'"' {
-            i += 1;
-            while let Some(&c) = bytes.get(i) {
-                if c == b'\\' {
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                if c == b'"' {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-
-        // 5. Char literal (`'x'` or `'\x'`), avoiding Rust lifetimes (`'a`, `'static`)
-        if b == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\\') {
-                i += 2;
-                while let Some(&c) = bytes.get(i) {
-                    if c == b'\'' || c == b'\n' {
-                        break;
-                    }
-                    if c == b'\\' {
-                        i = i.saturating_add(2);
-                    } else {
-                        i += 1;
-                    }
-                }
-                if bytes.get(i) == Some(&b'\'') {
-                    i += 1;
-                }
-                continue;
-            } else if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\n') {
-                i += 3;
-                continue;
-            }
         }
 
         // 6. Named return type: `-> (ident:` (for `-> (r: T where ...)`)
@@ -3713,7 +5617,7 @@ pub(crate) fn source_may_have_verification_obligations(source: &str) -> bool {
             let word = bytes.get(start..i).unwrap_or_default();
             if matches!(
                 word,
-                b"blaze_verify" | b"ensures" | b"recommends" | b"decreases" | b"is"
+                b"blaze_verify" | b"requires" | b"ensures" | b"recommends" | b"decreases" | b"is"
             ) {
                 return true;
             }
@@ -3770,12 +5674,46 @@ pub(crate) fn prove_source_text<'a, 's>(
 ) where
     'a: 's,
 {
+    with_brand(|brand| {
+        let branded = BrandedAlloc::new(alloc, brand);
+        let mut proof_db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |db: ProofDb<'_>| {
+            db.free(&branded);
+        });
+        let mut telemetry = UnsafeProveTelemetry::default();
+        prove_source_text_with_db(
+            display_path,
+            source,
+            opts,
+            alloc,
+            &branded,
+            &mut proof_db,
+            &mut telemetry,
+            reports,
+        );
+    });
+}
+
+/// Same as [`prove_source_text`], threading a caller-owned modular [`ProofDb`] and telemetry
+/// sink so callers and Rule-23 tests can reuse cached certificates across callee body edits.
+pub(crate) fn prove_source_text_with_db<'id, 'a, 's>(
+    display_path: &str,
+    source: &'s str,
+    opts: ProveOpts,
+    alloc: Alloc<'a>,
+    branded: &BrandedAlloc<'id, Alloc<'a>>,
+    proof_db: &mut ProofDb<'id>,
+    telemetry: &mut UnsafeProveTelemetry,
+    reports: &mut Scratch<'a, ObligationReport<'a>>,
+) where
+    'a: 's,
+{
     if !source_may_have_verification_obligations(source) {
         return;
     }
     let cic_alloc: Alloc<'s> = alloc;
     let tree = CstTree::parse(source, alloc);
     let _ = tree.parse_errors;
+    let callees = collect_unsafe_callees(&tree, alloc);
 
     // Detect crate-level `#![deny(blaze::implicit_overflow)]` and `#![feature(blaze_verify)]`.
     let mut crate_deny_overflow = false;
@@ -3959,12 +5897,16 @@ pub(crate) fn prove_source_text<'a, 's>(
             fn_name,
             qual.0.as_str(),
             body_node,
+            callees.as_slice(),
             crate_has_blaze_verify,
             fn_has_contract,
             fn_has_trust,
             opts,
             alloc,
             cic_alloc,
+            branded,
+            proof_db,
+            telemetry,
             reports,
         );
 
@@ -5475,6 +7417,828 @@ fn parent_rel(rel: &str) -> &str {
     }
 }
 
+/// Classification of one Trusted Computing Base (TCB) boundary item discovered by
+/// `blaze prove --tcb-audit` (strictly covering and surpassing `anneal-audit`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum TcbEntryKind {
+    TrustedUnsafeBlock,
+    TrustedUnsafeFn,
+    TrustedUnsafeImpl,
+    UnprovenUnsafeBlock,
+    UnprovenUnsafeFn,
+    UnprovenUnsafeImpl,
+    ExternFfiBlock,
+    ExternFfiFn,
+}
+
+impl TcbEntryKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TcbEntryKind::TrustedUnsafeBlock => "trusted_unsafe_block",
+            TcbEntryKind::TrustedUnsafeFn => "trusted_unsafe_fn",
+            TcbEntryKind::TrustedUnsafeImpl => "trusted_unsafe_impl",
+            TcbEntryKind::UnprovenUnsafeBlock => "unproven_unsafe_block",
+            TcbEntryKind::UnprovenUnsafeFn => "unproven_unsafe_fn",
+            TcbEntryKind::UnprovenUnsafeImpl => "unproven_unsafe_impl",
+            TcbEntryKind::ExternFfiBlock => "extern_ffi_block",
+            TcbEntryKind::ExternFfiFn => "extern_ffi_fn",
+        }
+    }
+
+    pub const fn is_trusted(self) -> bool {
+        matches!(
+            self,
+            TcbEntryKind::TrustedUnsafeBlock
+                | TcbEntryKind::TrustedUnsafeFn
+                | TcbEntryKind::TrustedUnsafeImpl
+        )
+    }
+
+    pub const fn is_unproven(self) -> bool {
+        matches!(
+            self,
+            TcbEntryKind::UnprovenUnsafeBlock
+                | TcbEntryKind::UnprovenUnsafeFn
+                | TcbEntryKind::UnprovenUnsafeImpl
+        )
+    }
+
+    pub const fn is_extern_ffi(self) -> bool {
+        matches!(self, TcbEntryKind::ExternFfiBlock | TcbEntryKind::ExternFfiFn)
+    }
+}
+
+/// One deterministic row in the `blaze prove --tcb-audit` report.
+pub struct TcbAuditEntry<'a> {
+    pub file: Guarded<'a, CapString>,
+    pub item: Guarded<'a, CapString>,
+    pub kind: TcbEntryKind,
+    pub reason: Guarded<'a, CapString>,
+    pub blake3_hex: Guarded<'a, CapString>,
+    pub byte_offset: u32,
+}
+
+/// Proof coverage and TCB summary emitted by `blaze prove --tcb-audit`.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct TcbAuditSummary {
+    pub proved_sites: usize,
+    pub trusted_sites: usize,
+    pub unproven_sites: usize,
+    pub extern_ffi_sites: usize,
+    pub total_unsafe_sites: usize,
+    pub zero_axiom_verified_certs: usize,
+}
+
+/// Advances past a Rust line comment, nested block comment, raw string (`r#"..."#` / `br#"..."#`
+/// / `cr#"..."#`), regular string (`"..."`), or char literal (`'x'` / `'\x'`, preserving lifetimes)
+/// starting at byte `i`. Returns `Some(next_i)` if skipped, or `None` if `bytes[i]` is code.
+fn skip_rust_comment_or_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    let &b = bytes.get(i)?;
+    // 1. Line comment: `// ... \n`
+    if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+        let mut j = i + 2;
+        while let Some(&c) = bytes.get(j) {
+            j += 1;
+            if c == b'\n' {
+                break;
+            }
+        }
+        return Some(j);
+    }
+    // 2. Nested block comment: `/* ... */`
+    if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while depth > 0 {
+            let Some(&c) = bytes.get(j) else { break };
+            if c == b'/' && bytes.get(j + 1) == Some(&b'*') {
+                depth += 1;
+                j += 2;
+            } else if c == b'*' && bytes.get(j + 1) == Some(&b'/') {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    // 3. Raw string literal: `r#"..."#`, `r"..."`, `br#"..."#`, `cr#"..."#`
+    let raw_prefix = if b == b'r' {
+        Some(i + 1)
+    } else if (b == b'b' || b == b'c') && bytes.get(i + 1) == Some(&b'r') {
+        Some(i + 2)
+    } else {
+        None
+    };
+    if let Some(mut j) = raw_prefix {
+        let mut hashes = 0usize;
+        while bytes.get(j) == Some(&b'#') {
+            hashes += 1;
+            j += 1;
+        }
+        if bytes.get(j) == Some(&b'"') {
+            j += 1;
+            while let Some(&c) = bytes.get(j) {
+                if c == b'"' {
+                    let mut k = j + 1;
+                    let mut matched = 0usize;
+                    while matched < hashes && bytes.get(k) == Some(&b'#') {
+                        matched += 1;
+                        k += 1;
+                    }
+                    if matched == hashes {
+                        j = k;
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            return Some(j);
+        }
+    }
+    // 4. Normal string literal: `"..."`
+    if b == b'"' {
+        let mut j = i + 1;
+        while let Some(&c) = bytes.get(j) {
+            if c == b'\\' {
+                j = j.saturating_add(2);
+                continue;
+            }
+            if c == b'"' {
+                j += 1;
+                break;
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    // 5. Char literal (`'x'` or `'\x'`), avoiding Rust lifetimes (`'a`, `'static`)
+    if b == b'\'' {
+        if bytes.get(i + 1) == Some(&b'\\') {
+            let mut j = i + 2;
+            while let Some(&c) = bytes.get(j) {
+                if c == b'\'' || c == b'\n' {
+                    break;
+                }
+                if c == b'\\' {
+                    j = j.saturating_add(2);
+                } else {
+                    j += 1;
+                }
+            }
+            if bytes.get(j) == Some(&b'\'') {
+                j += 1;
+            }
+            return Some(j);
+        }
+        if bytes.get(i + 2) == Some(&b'\'') && bytes.get(i + 1) != Some(&b'\n') {
+            return Some(i + 3);
+        }
+    }
+    None
+}
+
+/// Fast zero-allocation lexical pre-filter returning `true` iff `source` contains any
+/// `unsafe` or `extern` token outside comments, raw/normal strings, and char literals.
+pub(crate) fn source_may_have_tcb_entries(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while let Some(&b) = bytes.get(i) {
+        if let Some(next_i) = skip_rust_comment_or_literal(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while bytes.get(i).is_some_and(|&c| is_ident_cont(c)) {
+                i += 1;
+            }
+            let word = bytes.get(start..i).unwrap_or_default();
+            if matches!(word, b"unsafe" | b"extern") {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Computes a deterministic 64-hex BLAKE3 audit digest for one TCB entry.
+fn tcb_entry_digest<'a>(
+    file: &str,
+    item: &str,
+    kind: TcbEntryKind,
+    reason: &str,
+    span_text: &str,
+    alloc: Alloc<'a>,
+) -> Guarded<'a, CapString> {
+    let mut h = blaze_blake3::Hasher::new();
+    h.update(b"blaze-tcb-audit-v1\0");
+    h.update(file.as_bytes());
+    h.update(b"\0");
+    h.update(item.as_bytes());
+    h.update(b"\0");
+    h.update(kind.as_str().as_bytes());
+    h.update(b"\0");
+    h.update(reason.as_bytes());
+    h.update(b"\0");
+    h.update(span_text.as_bytes());
+    let digest = h.finalize();
+    bytes_to_hex(&digest, alloc)
+}
+
+/// Walks a function body collecting `#[blaze::trust]` and unproven `unsafe { ... }` TCB entries.
+fn collect_tcb_unsafe_blocks_rec<'a>(
+    tree: &CstTree<'_, 'a>,
+    node: u32,
+    parent: Option<u32>,
+    display_path: &str,
+    fn_name: &str,
+    fn_has_contract: bool,
+    fn_has_trust: bool,
+    block_counter: &mut usize,
+    depth: u32,
+    alloc: Alloc<'a>,
+    out: &mut Scratch<'a, TcbAuditEntry<'a>>,
+) {
+    if depth >= MAX_EXPR_DEPTH {
+        return;
+    }
+    let Some(n) = tree.get(node) else {
+        return;
+    };
+    if n.kind == SyntaxKind::FN {
+        return;
+    }
+    if n.kind == SyntaxKind::BLOCK_EXPR
+        && tree.first_child_of_kind(node, SyntaxKind::UNSAFE_KW).is_some()
+    {
+        let mut proof_pred = None;
+        let mut trust_reason: Option<Guarded<'a, CapString>> = None;
+        for c in tree.children(node) {
+            if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                if proof_pred.is_none() {
+                    proof_pred = extract_blaze_proof_pred(tree, c, alloc);
+                }
+                if trust_reason.is_none() {
+                    trust_reason = extract_blaze_trust_reason(tree, c, alloc);
+                }
+            }
+        }
+        if let Some(p) = parent
+            && tree
+                .get(p)
+                .is_some_and(|pn| matches!(pn.kind, SyntaxKind::EXPR_STMT | SyntaxKind::LET_STMT))
+        {
+            for c in tree.children(p) {
+                if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                    if proof_pred.is_none() {
+                        proof_pred = extract_blaze_proof_pred(tree, c, alloc);
+                    }
+                    if trust_reason.is_none() {
+                        trust_reason = extract_blaze_trust_reason(tree, c, alloc);
+                    }
+                }
+            }
+        }
+        let idx = *block_counter;
+        *block_counter += 1;
+        let mut item = copy_text(fn_name, alloc);
+        with alloc = item.1 { format_into(&mut item.0, format_args!("::unsafe#{idx}")); }
+        let span_text = node_source(tree, node);
+        if let Some(reason) = trust_reason {
+            let digest = tcb_entry_digest(
+                display_path,
+                item.0.as_str(),
+                TcbEntryKind::TrustedUnsafeBlock,
+                reason.0.as_str(),
+                span_text,
+                alloc,
+            );
+            with alloc = alloc {
+                out.push(TcbAuditEntry {
+                    file: copy_text(display_path, alloc),
+                    item,
+                    kind: TcbEntryKind::TrustedUnsafeBlock,
+                    reason,
+                    blake3_hex: digest,
+                    byte_offset: n.start,
+                })
+            };
+        } else if !fn_has_trust
+            && !fn_has_contract
+            && proof_pred.is_none_or(is_vacuous_proof_pred)
+        {
+            let reason = copy_text("missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]", alloc);
+            let digest = tcb_entry_digest(
+                display_path,
+                item.0.as_str(),
+                TcbEntryKind::UnprovenUnsafeBlock,
+                reason.0.as_str(),
+                span_text,
+                alloc,
+            );
+            with alloc = alloc {
+                out.push(TcbAuditEntry {
+                    file: copy_text(display_path, alloc),
+                    item,
+                    kind: TcbEntryKind::UnprovenUnsafeBlock,
+                    reason,
+                    blake3_hex: digest,
+                    byte_offset: n.start,
+                })
+            };
+        }
+        return;
+    }
+    for c in tree.children(node) {
+        collect_tcb_unsafe_blocks_rec(
+            tree,
+            c,
+            Some(node),
+            display_path,
+            fn_name,
+            fn_has_contract,
+            fn_has_trust,
+            block_counter,
+            depth + 1,
+            alloc,
+            out,
+        );
+    }
+}
+
+/// Enumerates every `#[blaze::trust(unsafe, reason = "..")]`, unproven `unsafe` (`unsafe { .. }`,
+/// `unsafe fn`, `unsafe impl`), and `extern` FFI boundary in `source`.
+pub(crate) fn collect_tcb_audit_entries<'a>(
+    display_path: &str,
+    source: &str,
+    alloc: Alloc<'a>,
+    out: &mut Scratch<'a, TcbAuditEntry<'a>>,
+) {
+    if !source_may_have_tcb_entries(source) {
+        return;
+    }
+    let tree = CstTree::parse(source, alloc);
+    let _ = tree.parse_errors;
+
+    // Record byte ranges of all `EXTERN_BLOCK`s so foreign `unsafe fn` declarations inside
+    // `unsafe extern "C" { unsafe fn foo(); }` are never double-counted as separate Rust `unsafe fn`s.
+    let mut extern_ranges: Scratch<'a, (u32, u32)> = with alloc = alloc { Scratch::new() };
+    for node in tree.nodes.as_slice() {
+        if node.kind == SyntaxKind::EXTERN_BLOCK {
+            with alloc = alloc { extern_ranges.push((node.start, node.end)) };
+        }
+    }
+
+    for (idx, node) in tree.nodes.as_slice().iter().enumerate() {
+        let Ok(node_id) = u32::try_from(idx) else { continue };
+        match node.kind {
+            SyntaxKind::EXTERN_BLOCK => {
+                let abi_text = tree
+                    .first_child_of_kind(node_id, SyntaxKind::ABI)
+                    .map(|a| node_source(&tree, a))
+                    .unwrap_or("extern");
+                let mut fns_buf = copy_text(abi_text, alloc);
+                if let Some(items) = tree.first_child_of_kind(node_id, SyntaxKind::EXTERN_ITEM_LIST) {
+                    let mut first = true;
+                    for item_id in tree.children(items) {
+                        if tree.get(item_id).is_some_and(|ch| ch.kind == SyntaxKind::FN)
+                            && let Some(fname) = tree
+                                .first_child_of_kind(item_id, SyntaxKind::NAME)
+                                .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+                        {
+                            with alloc = fns_buf.1 {
+                                fns_buf.0.push_str(if first { ": " } else { ", " });
+                                fns_buf.0.push_str(fname);
+                            }
+                            first = false;
+                        }
+                    }
+                }
+                let span_text = node_source(&tree, node_id);
+                let reason = copy_text("extern FFI boundary", alloc);
+                let digest = tcb_entry_digest(
+                    display_path,
+                    fns_buf.0.as_str(),
+                    TcbEntryKind::ExternFfiBlock,
+                    reason.0.as_str(),
+                    span_text,
+                    alloc,
+                );
+                with alloc = alloc {
+                    out.push(TcbAuditEntry {
+                        file: copy_text(display_path, alloc),
+                        item: fns_buf,
+                        kind: TcbEntryKind::ExternFfiBlock,
+                        reason,
+                        blake3_hex: digest,
+                        byte_offset: node.start,
+                    })
+                };
+            }
+            SyntaxKind::IMPL => {
+                if tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none() {
+                    continue;
+                }
+                let mut proof_pred = None;
+                let mut trust_reason: Option<Guarded<'a, CapString>> = None;
+                for c in tree.children(node_id) {
+                    if tree.get(c).is_some_and(|ch| ch.kind == SyntaxKind::ATTR) {
+                        if proof_pred.is_none() {
+                            proof_pred = extract_blaze_proof_pred(&tree, c, alloc);
+                        }
+                        if trust_reason.is_none() {
+                            trust_reason = extract_blaze_trust_reason(&tree, c, alloc);
+                        }
+                    }
+                }
+                let span_text = node_source(&tree, node_id);
+                let header = match span_text.find('{') {
+                    Some(pos) => span_text.get(..pos).unwrap_or(span_text).trim(),
+                    None => span_text,
+                };
+                if let Some(reason) = trust_reason {
+                    let digest = tcb_entry_digest(
+                        display_path,
+                        header,
+                        TcbEntryKind::TrustedUnsafeImpl,
+                        reason.0.as_str(),
+                        span_text,
+                        alloc,
+                    );
+                    with alloc = alloc {
+                        out.push(TcbAuditEntry {
+                            file: copy_text(display_path, alloc),
+                            item: copy_text(header, alloc),
+                            kind: TcbEntryKind::TrustedUnsafeImpl,
+                            reason,
+                            blake3_hex: digest,
+                            byte_offset: node.start,
+                        })
+                    };
+                } else if proof_pred.is_none_or(is_vacuous_proof_pred) {
+                    let reason = copy_text(
+                        "missing #[blaze::proof(..)] or #[blaze::trust(unsafe, reason = \"..\")]",
+                        alloc,
+                    );
+                    let digest = tcb_entry_digest(
+                        display_path,
+                        header,
+                        TcbEntryKind::UnprovenUnsafeImpl,
+                        reason.0.as_str(),
+                        span_text,
+                        alloc,
+                    );
+                    with alloc = alloc {
+                        out.push(TcbAuditEntry {
+                            file: copy_text(display_path, alloc),
+                            item: copy_text(header, alloc),
+                            kind: TcbEntryKind::UnprovenUnsafeImpl,
+                            reason,
+                            blake3_hex: digest,
+                            byte_offset: node.start,
+                        })
+                    };
+                }
+            }
+            SyntaxKind::FN => {
+                // Skip foreign declarations already audited under their enclosing `EXTERN_BLOCK`
+                // (including Rust 2024 `unsafe extern "C" { unsafe fn foo(); }`).
+                if extern_ranges
+                    .as_slice()
+                    .iter()
+                    .any(|&(s, e)| node.start >= s && node.end <= e)
+                {
+                    continue;
+                }
+                if tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR).is_none()
+                    && tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_none()
+                    && tree.first_child_of_kind(node_id, SyntaxKind::ABI).is_none()
+                {
+                    continue;
+                }
+                let fn_name = tree
+                    .first_child_of_kind(node_id, SyntaxKind::NAME)
+                    .and_then(|n| tree.find_token(n, SyntaxKind::IDENT, 0))
+                    .unwrap_or("<anonymous>");
+                let is_unsafe_fn = tree.first_child_of_kind(node_id, SyntaxKind::UNSAFE_KW).is_some();
+                let abi_node = tree.first_child_of_kind(node_id, SyntaxKind::ABI);
+
+                let mut trust_reason: Option<Guarded<'a, CapString>> = None;
+                let mut has_requires = false;
+                let mut has_any_contract = false;
+                for c in tree.children(node_id) {
+                    let Some(ch) = tree.get(c) else { continue };
+                    if ch.kind == SyntaxKind::ATTR && trust_reason.is_none() {
+                        trust_reason = extract_blaze_trust_reason(&tree, c, alloc);
+                    } else if ch.kind == SyntaxKind::SPEC_CLAUSE {
+                        has_any_contract = true;
+                        if let Some(kw_id) = tree.children(c).next()
+                            && tree.get(kw_id).is_some_and(|k| k.kind == SyntaxKind::REQUIRES_KW)
+                        {
+                            has_requires = true;
+                        }
+                    }
+                }
+                if let Some(param_list) = tree.first_child_of_kind(node_id, SyntaxKind::PARAM_LIST) {
+                    for c in tree.children(param_list) {
+                        if !tree.get(c).is_some_and(|nd| nd.kind == SyntaxKind::PARAM) {
+                            continue;
+                        }
+                        for pc in tree.children(c) {
+                            if tree.get(pc).is_some_and(|pn| {
+                                matches!(pn.kind, SyntaxKind::SPEC_CLAUSE | SyntaxKind::PATTERN_TYPE)
+                            }) {
+                                has_requires = true;
+                                has_any_contract = true;
+                            }
+                        }
+                    }
+                }
+
+                let span_text = node_source(&tree, node_id);
+                if let Some(abi_id) = abi_node {
+                    let abi_str = node_source(&tree, abi_id);
+                    let mut reason = copy_text("extern FFI function (", alloc);
+                    with alloc = reason.1 { reason.0.push_str(abi_str) };
+                    with alloc = reason.1 { reason.0.push(')') };
+                    let digest = tcb_entry_digest(
+                        display_path,
+                        fn_name,
+                        TcbEntryKind::ExternFfiFn,
+                        reason.0.as_str(),
+                        span_text,
+                        alloc,
+                    );
+                    with alloc = alloc {
+                        out.push(TcbAuditEntry {
+                            file: copy_text(display_path, alloc),
+                            item: copy_text(fn_name, alloc),
+                            kind: TcbEntryKind::ExternFfiFn,
+                            reason,
+                            blake3_hex: digest,
+                            byte_offset: node.start,
+                        })
+                    };
+                }
+
+                let fn_has_trust = trust_reason.is_some();
+                if let Some(reason) = trust_reason {
+                    let digest = tcb_entry_digest(
+                        display_path,
+                        fn_name,
+                        TcbEntryKind::TrustedUnsafeFn,
+                        reason.0.as_str(),
+                        span_text,
+                        alloc,
+                    );
+                    with alloc = alloc {
+                        out.push(TcbAuditEntry {
+                            file: copy_text(display_path, alloc),
+                            item: copy_text(fn_name, alloc),
+                            kind: TcbEntryKind::TrustedUnsafeFn,
+                            reason,
+                            blake3_hex: digest,
+                            byte_offset: node.start,
+                        })
+                    };
+                } else if is_unsafe_fn && !has_requires {
+                    let reason = copy_text(
+                        "missing requires(..) contract or #[blaze::trust(unsafe, reason = \"..\")]",
+                        alloc,
+                    );
+                    let digest = tcb_entry_digest(
+                        display_path,
+                        fn_name,
+                        TcbEntryKind::UnprovenUnsafeFn,
+                        reason.0.as_str(),
+                        span_text,
+                        alloc,
+                    );
+                    with alloc = alloc {
+                        out.push(TcbAuditEntry {
+                            file: copy_text(display_path, alloc),
+                            item: copy_text(fn_name, alloc),
+                            kind: TcbEntryKind::UnprovenUnsafeFn,
+                            reason,
+                            blake3_hex: digest,
+                            byte_offset: node.start,
+                        })
+                    };
+                }
+
+                if let Some(body_node) = tree.first_child_of_kind(node_id, SyntaxKind::BLOCK_EXPR) {
+                    let mut block_counter = 0usize;
+                    collect_tcb_unsafe_blocks_rec(
+                        &tree,
+                        body_node,
+                        None,
+                        display_path,
+                        fn_name,
+                        has_any_contract,
+                        fn_has_trust,
+                        &mut block_counter,
+                        0,
+                        alloc,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Sorts TCB audit entries into canonical deterministic order `(file, byte_offset, item, kind)`.
+pub(crate) fn sort_tcb_audit_entries(entries: &mut [TcbAuditEntry<'_>]) {
+    entries.sort_unstable_by(|a, b| {
+        a.file
+            .0
+            .as_str()
+            .cmp(b.file.0.as_str())
+            .then_with(|| a.byte_offset.cmp(&b.byte_offset))
+            .then_with(|| a.item.0.as_str().cmp(b.item.0.as_str()))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+}
+
+/// Computes aggregate TCB and proof-coverage summary counts.
+pub(crate) fn summarize_tcb_audit(
+    entries: &[TcbAuditEntry<'_>],
+    reports: &[ObligationReport<'_>],
+) -> TcbAuditSummary {
+    let mut summary = TcbAuditSummary::default();
+    for entry in entries {
+        if entry.kind.is_trusted() {
+            summary.trusted_sites += 1;
+        } else if entry.kind.is_unproven() {
+            summary.unproven_sites += 1;
+        } else if entry.kind.is_extern_ffi() {
+            summary.extern_ffi_sites += 1;
+        }
+    }
+    for rep in reports {
+        if rep.kind == ObligationKind::UnsafeProof && rep.status == ProveStatus::Proved {
+            summary.proved_sites += 1;
+            if rep.axioms.is_empty() && rep.round_trip_verified && rep.cert_blake3.is_some() {
+                summary.zero_axiom_verified_certs += 1;
+            }
+        }
+    }
+    summary.total_unsafe_sites =
+        summary.proved_sites + summary.trusted_sites + summary.unproven_sites;
+    summary
+}
+
+/// Sanitizes a single `blaze-tab` cell (replacing raw `\t`/`\n`/`\r` with spaces).
+fn push_tab_cell(out: &mut Guarded<'_, CapString>, text: &str) {
+    for ch in text.chars() {
+        let safe = match ch {
+            '\t' | '\n' | '\r' => ' ',
+            other => other,
+        };
+        with alloc = out.1 { out.0.push(safe) };
+    }
+}
+
+/// Renders the `blaze prove --tcb-audit` report in canonical deterministic `blaze-tab` format.
+pub(crate) fn render_tcb_audit_tab<'f>(
+    entries: &[TcbAuditEntry<'_>],
+    reports: &[ObligationReport<'_>],
+    summary: &TcbAuditSummary,
+    frame: &'f Frame,
+) -> Guarded<'f, CapString> {
+    let mut out = with alloc = Alloc::of(frame) {
+        guard(CapString::with_capacity(entries.len().saturating_mul(160) + 256), alloc)
+    };
+    with alloc = out.1 { out.0.push_str("file\titem\tkind\treason\tblake3\n") };
+    for entry in entries {
+        push_tab_cell(&mut out, entry.file.0.as_str());
+        with alloc = out.1 { out.0.push('\t') };
+        push_tab_cell(&mut out, entry.item.0.as_str());
+        with alloc = out.1 { out.0.push('\t') };
+        push_tab_cell(&mut out, entry.kind.as_str());
+        with alloc = out.1 { out.0.push('\t') };
+        push_tab_cell(&mut out, entry.reason.0.as_str());
+        with alloc = out.1 { out.0.push('\t') };
+        push_tab_cell(&mut out, entry.blake3_hex.0.as_str());
+        with alloc = out.1 { out.0.push('\n') };
+    }
+    for rep in reports {
+        if rep.kind == ObligationKind::UnsafeProof && rep.status == ProveStatus::Proved {
+            let digest = rep
+                .cert_blake3
+                .as_ref()
+                .map(|d| d.0.as_str())
+                .unwrap_or("none");
+            with alloc = out.1 {
+                format_into(
+                    &mut out.0,
+                    format_args!(
+                        "# PROVED_CERT\t{}\taxioms={}\tround_trip={}\tblake3={digest}\n",
+                        rep.item.0.as_str(),
+                        rep.axioms.len(),
+                        if rep.round_trip_verified { "ok" } else { "no" },
+                    ),
+                );
+            }
+        }
+    }
+    with alloc = out.1 {
+        format_into(
+            &mut out.0,
+            format_args!(
+                "# COVERAGE\tproved={}\ttotal={}\ttrusted={}\tunproven={}\textern_ffi={}\tzero_axiom_certs={}\n",
+                summary.proved_sites,
+                summary.total_unsafe_sites,
+                summary.trusted_sites,
+                summary.unproven_sites,
+                summary.extern_ffi_sites,
+                summary.zero_axiom_verified_certs,
+            ),
+        );
+    }
+    out
+}
+
+/// Renders the `blaze prove --tcb-audit` report in canonical deterministic JSON format.
+pub(crate) fn render_tcb_audit_json<'f>(
+    entries: &[TcbAuditEntry<'_>],
+    reports: &[ObligationReport<'_>],
+    summary: &TcbAuditSummary,
+    frame: &'f Frame,
+) -> Guarded<'f, CapString> {
+    let mut out = with alloc = Alloc::of(frame) {
+        guard(CapString::with_capacity(entries.len().saturating_mul(220) + 256), alloc)
+    };
+    with alloc = out.1 { out.0.push_str("{\"tcb_entries\":[") };
+    for (idx, entry) in entries.iter().enumerate() {
+        if idx > 0 {
+            with alloc = out.1 { out.0.push(',') };
+        }
+        with alloc = out.1 { out.0.push_str("{\"file\":") };
+        write_json_escaped(&mut out, entry.file.0.as_str());
+        with alloc = out.1 { out.0.push_str(",\"item\":") };
+        write_json_escaped(&mut out, entry.item.0.as_str());
+        with alloc = out.1 { out.0.push_str(",\"kind\":") };
+        write_json_escaped(&mut out, entry.kind.as_str());
+        with alloc = out.1 { out.0.push_str(",\"reason\":") };
+        write_json_escaped(&mut out, entry.reason.0.as_str());
+        with alloc = out.1 { out.0.push_str(",\"blake3\":") };
+        write_json_escaped(&mut out, entry.blake3_hex.0.as_str());
+        with alloc = out.1 { out.0.push('}') };
+    }
+    with alloc = out.1 { out.0.push_str("],\"proved_certs\":[") };
+    let mut cert_idx = 0usize;
+    for rep in reports {
+        if rep.kind == ObligationKind::UnsafeProof && rep.status == ProveStatus::Proved {
+            if cert_idx > 0 {
+                with alloc = out.1 { out.0.push(',') };
+            }
+            cert_idx += 1;
+            with alloc = out.1 { out.0.push_str("{\"item\":") };
+            write_json_escaped(&mut out, rep.item.0.as_str());
+            with alloc = out.1 {
+                format_into(
+                    &mut out.0,
+                    format_args!(
+                        ",\"axioms\":{},\"round_trip_verified\":{},\"cert_blake3\":",
+                        rep.axioms.len(),
+                        rep.round_trip_verified,
+                    ),
+                );
+            }
+            match rep.cert_blake3.as_ref() {
+                Some(hex) => write_json_escaped(&mut out, hex.0.as_str()),
+                None => with alloc = out.1 { out.0.push_str("null") },
+            }
+            with alloc = out.1 { out.0.push('}') };
+        }
+    }
+    with alloc = out.1 {
+        format_into(
+            &mut out.0,
+            format_args!(
+                "],\"coverage\":{{\"proved\":{},\"total\":{},\"trusted\":{},\"unproven\":{},\"extern_ffi\":{},\"zero_axiom_verified_certs\":{}}}}}\n",
+                summary.proved_sites,
+                summary.total_unsafe_sites,
+                summary.trusted_sites,
+                summary.unproven_sites,
+                summary.extern_ffi_sites,
+                summary.zero_axiom_verified_certs,
+            ),
+        );
+    }
+    out
+}
+
 /// Streams a single `.rs` file from `dir` at `path`, checking size before reading (reusing
 /// `known_look` from a walk or batched `Dir::looks` when available to avoid redundant `stat`s),
 /// reusing `scratch` (peak O(1) file buffer, zero 64 MiB accumulation), running the fast
@@ -5496,8 +8260,44 @@ fn stream_verify_source_file<'f>(
     frame: &'f Frame,
     alloc: Alloc<'static>,
     stats: &mut VerifyScanStats,
+    receipt: Option<&mut ReceiptCollector<'f>>,
+    reports: &mut Scratch<'static, ObligationReport<'static>>,
+) -> Result<(), CliError> {
+    stream_verify_source_file_with_audit(
+        cx,
+        dir,
+        path,
+        display,
+        known_look,
+        size_policy,
+        prove_opts,
+        scratch,
+        err,
+        frame,
+        alloc,
+        stats,
+        receipt,
+        reports,
+        None,
+    )
+}
+
+fn stream_verify_source_file_with_audit<'f>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    path: &Path,
+    display: &str,
+    known_look: Option<Look>,
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
     mut receipt: Option<&mut ReceiptCollector<'f>>,
     reports: &mut Scratch<'static, ObligationReport<'static>>,
+    tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
 ) -> Result<(), CliError> {
     stats.files_walked += 1;
     let pre_stamp = if let Some(look) = known_look {
@@ -5560,6 +8360,9 @@ fn stream_verify_source_file<'f>(
     let text = core::str::from_utf8(scratch.as_slice()).map_err(|_| CliError::Text {
         what: "source file is not valid UTF-8",
     })?;
+    if let Some(audit_out) = tcb_audit {
+        collect_tcb_audit_entries(display, text, alloc, audit_out);
+    }
     if !source_may_have_verification_obligations(text) {
         return Ok(());
     }
@@ -5594,8 +8397,46 @@ fn stream_verify_walk<'f>(
     frame: &'f Frame,
     alloc: Alloc<'static>,
     stats: &mut VerifyScanStats,
+    receipt: Option<&mut ReceiptCollector<'f>>,
+    reports: &mut Scratch<'static, ObligationReport<'static>>,
+) -> Result<(), CliError> {
+    stream_verify_walk_with_audit(
+        cx,
+        dir,
+        start_rel,
+        start_kind,
+        prefix,
+        excluded_dirs,
+        size_policy,
+        prove_opts,
+        scratch,
+        err,
+        frame,
+        alloc,
+        stats,
+        receipt,
+        reports,
+        None,
+    )
+}
+
+fn stream_verify_walk_with_audit<'f>(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    start_rel: Option<&Path>,
+    start_kind: ReceiptEntryKind,
+    prefix: &str,
+    excluded_dirs: &[&str],
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &'f Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
     mut receipt: Option<&mut ReceiptCollector<'f>>,
     reports: &mut Scratch<'static, ObligationReport<'static>>,
+    mut tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
 ) -> Result<(), CliError> {
     if let Some(start) = start_rel {
         if let Some(rec) = receipt.as_deref_mut() {
@@ -5669,7 +8510,7 @@ fn stream_verify_walk<'f>(
             with alloc = s.1 { s.0.push_str(path.as_str()) };
             s
         };
-        stream_verify_source_file(
+        stream_verify_source_file_with_audit(
             cx,
             dir,
             path,
@@ -5684,6 +8525,7 @@ fn stream_verify_walk<'f>(
             stats,
             receipt.as_deref_mut(),
             reports,
+            tcb_audit.as_deref_mut(),
         )?;
     }
     Ok(())
@@ -5707,6 +8549,36 @@ fn stream_verify_target_path(
     stats: &mut VerifyScanStats,
     reports: &mut Scratch<'static, ObligationReport<'static>>,
 ) -> Result<(), CliError> {
+    stream_verify_target_path_with_audit(
+        cx,
+        fs,
+        raw,
+        size_policy,
+        prove_opts,
+        scratch,
+        err,
+        frame,
+        alloc,
+        stats,
+        reports,
+        None,
+    )
+}
+
+fn stream_verify_target_path_with_audit(
+    cx: &Cx,
+    fs: &Fs,
+    raw: &str,
+    size_policy: SizeLimitPolicy,
+    prove_opts: ProveOpts,
+    scratch: &mut Bytes<'_>,
+    err: &Out,
+    frame: &Frame,
+    alloc: Alloc<'static>,
+    stats: &mut VerifyScanStats,
+    reports: &mut Scratch<'static, ObligationReport<'static>>,
+    tcb_audit: Option<&mut Scratch<'static, TcbAuditEntry<'static>>>,
+) -> Result<(), CliError> {
     if raw.starts_with('/') {
         let trimmed = raw.trim_end_matches('/');
         let Some((folder, leaf)) = trimmed.rsplit_once('/') else {
@@ -5726,7 +8598,7 @@ fn stream_verify_target_path(
                 .map_err(|_| CliError::Text {
                     what: "prove target directory could not be opened",
                 })?;
-            return stream_verify_source_file(
+            return stream_verify_source_file_with_audit(
                 cx,
                 &dir,
                 &Path::new(leaf)?,
@@ -5741,6 +8613,7 @@ fn stream_verify_target_path(
                 stats,
                 None,
                 reports,
+                tcb_audit,
             );
         }
         let parent = if folder.is_empty() { "/" } else { folder };
@@ -5749,7 +8622,7 @@ fn stream_verify_target_path(
             .map_err(|_| CliError::Text {
                 what: "prove target directory could not be opened",
             })?;
-        return stream_verify_walk(
+        return stream_verify_walk_with_audit(
             cx,
             &dir,
             None,
@@ -5765,6 +8638,7 @@ fn stream_verify_target_path(
             stats,
             None,
             reports,
+            tcb_audit,
         );
     }
 
@@ -5776,7 +8650,7 @@ fn stream_verify_target_path(
         if let Ok(Some(meta)) = root.stat(cx, &src_path)
             && meta.dir
         {
-            return stream_verify_walk(
+            return stream_verify_walk_with_audit(
                 cx,
                 &root,
                 Some(&src_path),
@@ -5792,9 +8666,10 @@ fn stream_verify_target_path(
                 stats,
                 None,
                 reports,
+                tcb_audit,
             );
         }
-        return stream_verify_walk(
+        return stream_verify_walk_with_audit(
             cx,
             &root,
             None,
@@ -5810,12 +8685,13 @@ fn stream_verify_target_path(
             stats,
             None,
             reports,
+            tcb_audit,
         );
     }
 
     let rel_path = Path::new(cleaned.0.as_str())?;
     match root.stat(cx, &rel_path)? {
-        Some(meta) if meta.dir => stream_verify_walk(
+        Some(meta) if meta.dir => stream_verify_walk_with_audit(
             cx,
             &root,
             Some(&rel_path),
@@ -5831,8 +8707,9 @@ fn stream_verify_target_path(
             stats,
             None,
             reports,
+            tcb_audit,
         ),
-        Some(_) => stream_verify_source_file(
+        Some(_) => stream_verify_source_file_with_audit(
             cx,
             &root,
             &rel_path,
@@ -5847,6 +8724,7 @@ fn stream_verify_target_path(
             stats,
             None,
             reports,
+            tcb_audit,
         ),
         None => Err(CliError::Text {
             what: "prove target path not found",
@@ -7420,9 +10298,11 @@ pub(crate) fn run(
     };
 
     let mut reports: Scratch<'static, ObligationReport<'static>> = with alloc = alloc { Scratch::new() };
+    let mut tcb_entries: Scratch<'static, TcbAuditEntry<'static>> = with alloc = alloc { Scratch::new() };
 
-    // 1. Source files: run if paths were explicitly passed, OR if no built-in suite flag was set.
-    let scan_sources = !cli.paths.is_empty()
+    // 1. Source files: run if paths were explicitly passed, `--tcb-audit` is enabled, OR no built-in suite flag was set.
+    let scan_sources = cli.tcb_audit
+        || !cli.paths.is_empty()
         || (!cli.validate_lir
             && !cli.validate_worlds
             && !cli.synthesize
@@ -7433,7 +10313,7 @@ pub(crate) fn run(
         let mut scratch = Bytes::new_in(frame, "blaze prove source");
         let mut scan_stats = VerifyScanStats::default();
         if cli.paths.is_empty() {
-            stream_verify_target_path(
+            stream_verify_target_path_with_audit(
                 cx,
                 fs,
                 ".",
@@ -7445,10 +10325,11 @@ pub(crate) fn run(
                 alloc,
                 &mut scan_stats,
                 &mut reports,
+                if cli.tcb_audit { Some(&mut tcb_entries) } else { None },
             )?;
         } else {
             for &raw in cli.paths.as_slice() {
-                stream_verify_target_path(
+                stream_verify_target_path_with_audit(
                     cx,
                     fs,
                     raw,
@@ -7460,6 +10341,7 @@ pub(crate) fn run(
                     alloc,
                     &mut scan_stats,
                     &mut reports,
+                    if cli.tcb_audit { Some(&mut tcb_entries) } else { None },
                 )?;
             }
         }
@@ -7525,19 +10407,39 @@ pub(crate) fn run(
         counts.record(rep);
     }
 
-    emit_reports(
-        cx,
-        reports.as_slice(),
-        &counts,
-        cli.view,
-        cli.color,
-        cli.stats,
-        exported_count,
-        pcc_count,
-        out,
-        err,
-        frame,
-    )?;
+    if cli.tcb_audit {
+        sort_tcb_audit_entries(tcb_entries.as_mut_slice());
+        let summary = summarize_tcb_audit(tcb_entries.as_slice(), reports.as_slice());
+        let rendered = match cli.view {
+            View::Json => render_tcb_audit_json(
+                tcb_entries.as_slice(),
+                reports.as_slice(),
+                &summary,
+                frame,
+            ),
+            View::Person | View::Agent => render_tcb_audit_tab(
+                tcb_entries.as_slice(),
+                reports.as_slice(),
+                &summary,
+                frame,
+            ),
+        };
+        out.write_all(cx, rendered.0.as_bytes())?;
+    } else {
+        emit_reports(
+            cx,
+            reports.as_slice(),
+            &counts,
+            cli.view,
+            cli.color,
+            cli.stats,
+            exported_count,
+            pcc_count,
+            out,
+            err,
+            frame,
+        )?;
+    }
 
     if counts.all_proved() {
         Ok(Status::OK)
@@ -9421,5 +12323,259 @@ pub fn ordinary(x: u32) -> (u32, u32) {
         );
         assert!(!ws_caught.stats.warm_cache_hit);
         bstd::test::assert_eq!(ws_caught.stats.obligations, 1);
+    }
+
+    #[test]
+    fn e2e_anneal_unsafe_fn_callsite_requires_proved_and_refuses_vacuous_proof() {
+        let src = r#"
+unsafe fn read_at(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    idx
+}
+
+fn caller_proved_by_requires(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    unsafe { read_at(len, idx) }
+}
+
+fn caller_proved_by_branch(len: usize, idx: usize) -> usize {
+    if len > 0 && idx < len {
+        unsafe { read_at(len, idx) }
+    } else {
+        0
+    }
+}
+
+fn caller_unchecked_with_vacuous_proof(len: usize, idx: usize) -> usize {
+    #[blaze::proof(true)]
+    unsafe { read_at(len, idx) }
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = with alloc = alloc { Scratch::new() };
+        prove_source_text("callsite_requires.rs", src, test_opts(), alloc, &mut reports);
+
+        bstd::test::assert_eq!(
+            reports.len(),
+            3,
+            "expected 3 call-site unsafe proof reports (requires, branch, vacuous bad)",
+        );
+
+        let r0 = &reports[0];
+        assert_eq!(r0.item.0.as_str(), "callsite_requires.rs::caller_proved_by_requires::unsafe_proof");
+        assert_eq!(r0.kind, ObligationKind::UnsafeProof);
+        assert_eq!(r0.status, ProveStatus::Proved, "requires-guarded call must discharge");
+        assert!(r0.axioms.is_empty());
+        assert!(r0.round_trip_verified);
+        assert!(r0.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
+
+        let r1 = &reports[1];
+        assert_eq!(r1.item.0.as_str(), "callsite_requires.rs::caller_proved_by_branch::unsafe_proof");
+        assert_eq!(r1.status, ProveStatus::Proved, "branch-guarded call must discharge");
+        assert!(r1.cert_blake3.as_ref().is_some_and(|h| h.0.len() == 64));
+
+        let r2 = &reports[2];
+        assert_eq!(
+            r2.item.0.as_str(),
+            "callsite_requires.rs::caller_unchecked_with_vacuous_proof::unsafe_proof"
+        );
+        assert_eq!(
+            r2.status,
+            ProveStatus::Refuted,
+            "vacuous #[blaze::proof(true)] MUST NOT bypass unsafe fn requires(len > 0 && idx < len)",
+        );
+        assert!(
+            r2.counterexample.is_some(),
+            "refuted call-site precondition must report a concrete counterexample",
+        );
+        assert!(
+            r2.reason
+                .as_ref()
+                .is_some_and(|m| m.0.as_str().contains("read_at")),
+            "refuted reason must name callee `read_at`",
+        );
+    }
+
+    #[test]
+    fn e2e_anneal_valid_entry_args_safe_slice_and_ref_vs_raw_ptr_and_unsafe_cell() {
+        let src = r#"
+#![feature(blaze_verify)]
+
+fn safe_slice_get(s: &[u8], i: usize) -> u8 {
+    if i < s.len() {
+        unsafe { *s.get_unchecked(i) }
+    } else {
+        0
+    }
+}
+
+fn safe_ref_read(r: &u32) -> u32 {
+    unsafe { core::ptr::read(r) }
+}
+
+fn raw_ptr_deref_unproven(p: *const u32) -> u32 {
+    unsafe { *p }
+}
+
+fn unsafe_cell_unproven_write(c: &UnsafeCell<u32>, v: u32) {
+    unsafe { core::ptr::write(c.get(), v) }
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut reports = with alloc = alloc { Scratch::new() };
+        prove_source_text("valid_entry.rs", src, test_opts(), alloc, &mut reports);
+
+        bstd::test::assert_eq!(reports.len(), 4, "expected 4 unsafe proof reports");
+        assert_eq!(reports[0].status, ProveStatus::Proved, "safe_slice_get must discharge via ValidEntryArgs + branch guard");
+        assert_eq!(reports[1].status, ProveStatus::Proved, "safe_ref_read must discharge via ValidEntryArgs for &u32");
+        assert_eq!(reports[2].status, ProveStatus::Refuted, "raw *const u32 must fail without proof");
+        assert_eq!(reports[3].status, ProveStatus::Refuted, "&UnsafeCell write must fail without NoMutableAlias proof");
+    }
+
+    #[test]
+    fn e2e_anneal_modular_proof_db_cache_hit_on_callee_body_change() {
+        let v1 = r#"
+unsafe fn read_idx(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    idx
+}
+
+fn caller(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    unsafe { read_idx(len, idx) }
+}
+"#;
+        // Edit ONLY the callee body (same signature & same `requires`): caller ProofKey MUST stay identical!
+        let v2_same_spec = r#"
+unsafe fn read_idx(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    idx + 0
+}
+
+fn caller(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    unsafe { read_idx(len, idx) }
+}
+"#;
+        // Edit the callee `requires` spec: caller ProofKey MUST change and re-verify!
+        let v3_changed_spec = r#"
+unsafe fn read_idx(len: usize, idx: usize) -> usize
+    requires(len > 1 && idx < len)
+{
+    idx + 0
+}
+
+fn caller(len: usize, idx: usize) -> usize
+    requires(len > 0 && idx < len)
+{
+    unsafe { read_idx(len, idx) }
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        with_brand(|brand| {
+            let branded = BrandedAlloc::new(alloc, brand);
+            let mut db = LinearGuard::new(ProofDb::new(ProofDbLimits::SHIPPED), |d: ProofDb<'_>| {
+                d.free(&branded);
+            });
+
+            let mut t1 = UnsafeProveTelemetry::default();
+            let mut r1 = with alloc = alloc { Scratch::new() };
+            prove_source_text_with_db("mod_cache.rs", v1, test_opts(), alloc, &branded, &mut db, &mut t1, &mut r1);
+            bstd::test::assert_eq!(r1.len(), 1);
+            assert_eq!(r1[0].status, ProveStatus::Proved);
+            bstd::test::assert_eq!(t1.fresh_proofs, 1);
+            bstd::test::assert_eq!(t1.cache_hits, 0);
+
+            let mut t2 = UnsafeProveTelemetry::default();
+            let mut r2 = with alloc = alloc { Scratch::new() };
+            prove_source_text_with_db("mod_cache.rs", v2_same_spec, test_opts(), alloc, &branded, &mut db, &mut t2, &mut r2);
+            bstd::test::assert_eq!(r2.len(), 1);
+            assert_eq!(r2[0].status, ProveStatus::Proved);
+            bstd::test::assert_eq!(t2.cache_hits, 1, "callee body edit with same spec MUST hit modular ProofDb cache");
+            bstd::test::assert_eq!(t2.fresh_proofs, 0);
+            assert_eq!(r1[0].cert_blake3.as_ref().map(|s| s.0.as_str()), r2[0].cert_blake3.as_ref().map(|s| s.0.as_str()));
+
+            let mut t3 = UnsafeProveTelemetry::default();
+            let mut r3 = with alloc = alloc { Scratch::new() };
+            prove_source_text_with_db("mod_cache.rs", v3_changed_spec, test_opts(), alloc, &branded, &mut db, &mut t3, &mut r3);
+            bstd::test::assert_eq!(r3.len(), 1);
+            assert_eq!(r3[0].status, ProveStatus::Refuted, "strengthened callee requires must bust cache and refute caller");
+            bstd::test::assert_eq!(t3.cache_hits, 0);
+        });
+    }
+
+    #[test]
+    fn e2e_anneal_tcb_audit_enumerates_trust_unproven_and_extern_ffi_in_blaze_tab_and_json() {
+        let src = r#"
+extern "C" {
+    fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+}
+
+pub extern "C" fn callback(x: u32) -> u32 {
+    x
+}
+
+unsafe fn checked_op(n: usize) -> usize requires(n > 0) {
+    n
+}
+
+fn proved_caller(n: usize) -> usize requires(n > 0) {
+    unsafe { checked_op(n) }
+}
+
+fn trusted_boundary() -> u32 {
+    #[blaze::trust(unsafe, reason = "kernel syscall ABI")]
+    unsafe { 7 }
+}
+
+unsafe fn bare_unsafe_fn() {}
+
+unsafe impl Send for Handle {}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("tcb audit frame");
+        let mut reports = with alloc = alloc { Scratch::new() };
+        prove_source_text("src/ffi.rs", src, test_opts(), alloc, &mut reports);
+
+        let mut entries = with alloc = alloc { Scratch::new() };
+        collect_tcb_audit_entries("src/ffi.rs", src, alloc, &mut entries);
+        sort_tcb_audit_entries(entries.as_mut_slice());
+        let summary = summarize_tcb_audit(entries.as_slice(), reports.as_slice());
+
+        bstd::test::assert_eq!(summary.proved_sites, 1);
+        bstd::test::assert_eq!(summary.zero_axiom_verified_certs, 1);
+        bstd::test::assert_eq!(summary.trusted_sites, 1);
+        bstd::test::assert_eq!(summary.unproven_sites, 2);
+        bstd::test::assert_eq!(summary.extern_ffi_sites, 2);
+        bstd::test::assert_eq!(summary.total_unsafe_sites, 4);
+
+        let tab = render_tcb_audit_tab(entries.as_slice(), reports.as_slice(), &summary, &frame);
+        let tab_s = tab.0.as_str();
+        assert!(tab_s.starts_with("file\titem\tkind\treason\tblake3\n"), "missing blaze-tab header:\n{tab_s}");
+        assert!(tab_s.contains("extern_ffi_block\textern FFI boundary\t"), "missing extern block row:\n{tab_s}");
+        assert!(tab_s.contains("extern_ffi_fn\textern FFI function (extern \"C\")\t"), "missing extern fn row:\n{tab_s}");
+        assert!(tab_s.contains("trusted_unsafe_block\tkernel syscall ABI\t"), "missing #[blaze::trust] row:\n{tab_s}");
+        assert!(tab_s.contains("unproven_unsafe_fn\t"), "missing unproven unsafe fn row:\n{tab_s}");
+        assert!(tab_s.contains("unproven_unsafe_impl\t"), "missing unproven unsafe impl row:\n{tab_s}");
+        assert!(tab_s.contains("# PROVED_CERT\tsrc/ffi.rs::proved_caller::unsafe_proof\taxioms=0\tround_trip=ok\tblake3="), "missing proved cert line:\n{tab_s}");
+        assert!(tab_s.contains("# COVERAGE\tproved=1\ttotal=4\ttrusted=1\tunproven=2\textern_ffi=2\tzero_axiom_certs=1\n"), "missing coverage summary:\n{tab_s}");
+
+        // Determinism: identical inputs produce byte-identical blaze-tab and JSON output.
+        let tab2 = render_tcb_audit_tab(entries.as_slice(), reports.as_slice(), &summary, &frame);
+        assert_eq!(tab.0.as_str(), tab2.0.as_str());
+
+        let json = render_tcb_audit_json(entries.as_slice(), reports.as_slice(), &summary, &frame);
+        let json_s = json.0.as_str();
+        assert!(json_s.contains("\"tcb_entries\":["));
+        assert!(json_s.contains("\"kind\":\"trusted_unsafe_block\""));
+        assert!(json_s.contains("\"kind\":\"extern_ffi_block\""));
+        assert!(json_s.contains("\"proved_certs\":["));
+        assert!(json_s.contains("\"coverage\":{\"proved\":1,\"total\":4,\"trusted\":1,\"unproven\":2,\"extern_ffi\":2,\"zero_axiom_verified_certs\":1}"));
     }
 }

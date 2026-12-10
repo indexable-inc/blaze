@@ -64,15 +64,17 @@ use core::alloc::Allocator;
 use core::{
     cell::Cell,
     fmt,
+    marker::PhantomData,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
 };
 
 use blaze_core::wait::Clock;
+use blaze_int::Int as _;
 use blaze_own::Vec;
 
 use super::{
-    Held, Pending, Scope, Task, TaskError,
+    Held, Live, Pending, Scope, SupervisorScope, Task, TaskError,
     claim::Claim,
     outlast,
     ring::{self, EndRing},
@@ -413,11 +415,13 @@ struct Entry<'s, T> {
     task: Task<'s, T>,
 }
 
-/// Tasks of one scope to be joined together, in the order they end ([`Scope::batch`]). Every
-/// task spawned through it must be finished by [`Batch::join_each`], before its scope is.
+/// Tasks of one scope to be joined together, in the order they end ([`Scope::batch`] or
+/// [`SupervisorScope::batch`]). Every task spawned through it must be finished by
+/// [`Batch::join_each`], before its scope is.
 #[must_use = "a batch is finished with join_each(cx, ..)"]
 pub struct Batch<'s, 'p, T, A: Allocator> {
-    scope: &'s Scope<'p>,
+    live: &'s Live,
+    parent: PhantomData<&'p Cx>,
     /// By spawn index; `None` once delivered.
     open: Vec<Option<Entry<'s, T>>, A>,
     /// Spawns that ended with no job (run inline at the spawn): delivered from here.
@@ -427,22 +431,59 @@ pub struct Batch<'s, 'p, T, A: Allocator> {
     ring: EndRing<Header, A>,
 }
 
+impl Live {
+    /// An empty batch of this scope's tasks, of at most `capacity` (rule bounded-progress): its
+    /// ring and handles are made now, in `alloc`, and none grows after.
+    pub(super) fn batch<'s, 'p, T, A: Allocator + Clone>(
+        &'s self,
+        capacity: u32,
+        alloc: A,
+    ) -> Result<Batch<'s, 'p, T, A>, BatchError> {
+        let no_room = BatchError::NoRoom { scope: self.cx.name(), task: "(the batch's ring and handles)", held: 0 };
+        let cap_usize = capacity.widen_to::<usize>();
+        let Ok(ring) = EndRing::try_new_in(capacity, alloc.clone()) else {
+            return Err(no_room);
+        };
+        let mut open = Vec::new_in(alloc.clone());
+        if open.try_reserve(cap_usize).is_err() {
+            return Err(no_room);
+        }
+        let mut inline = Vec::new_in(alloc);
+        if inline.try_reserve(cap_usize).is_err() {
+            return Err(no_room);
+        }
+        Ok(Batch { live: self, parent: PhantomData, open, inline, next: 0, ring })
+    }
+
+    /// What this scope's joins did so far (the module's doc, "Counted").
+    pub(super) fn join_counts(&self) -> JoinCounts {
+        self.shared.as_ref().map_or_else(JoinCounts::default, |tally| tally.joins().counts())
+    }
+}
+
 impl<'p> Scope<'p> {
     /// An empty batch of this scope's tasks, of at most `capacity` (rule bounded-progress): its
     /// ring and handles are made now, in `alloc`, and none grows after.
     pub fn batch<T, A: Allocator + Clone>(&self, capacity: u32, alloc: A) -> Result<Batch<'_, 'p, T, A>, BatchError> {
-        let no_room = BatchError::NoRoom { scope: self.live.cx.name(), task: "(the batch's ring and handles)", held: 0 };
-        let ring = EndRing::try_new_in(capacity, alloc.clone()).map_err(|_| no_room)?;
-        let mut open = Vec::new_in(alloc.clone());
-        open.try_reserve(capacity as usize).map_err(|_| no_room)?;
-        let mut inline = Vec::new_in(alloc);
-        inline.try_reserve(capacity as usize).map_err(|_| no_room)?;
-        Ok(Batch { scope: self, open, inline, next: 0, ring })
+        self.live.batch(capacity, alloc)
     }
 
     /// What this scope's joins did so far (the module's doc, "Counted").
     pub fn join_counts(&self) -> JoinCounts {
-        self.live.shared.as_ref().map_or_else(JoinCounts::default, |tally| tally.joins().counts())
+        self.live.join_counts()
+    }
+}
+
+impl<'p> SupervisorScope<'p> {
+    /// An empty batch of this supervisor scope's tasks, of at most `capacity` (rule
+    /// bounded-progress): its ring and handles are made now, in `alloc`, and none grows after.
+    pub fn batch<T, A: Allocator + Clone>(&self, capacity: u32, alloc: A) -> Result<Batch<'_, 'p, T, A>, BatchError> {
+        self.live.batch(capacity, alloc)
+    }
+
+    /// What this supervisor scope's joins did so far (the module's doc, "Counted").
+    pub fn join_counts(&self) -> JoinCounts {
+        self.live.join_counts()
     }
 }
 
@@ -456,30 +497,30 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
         scratch: usize,
         task: impl FnOnce(&Cx) -> Result<T, E> + Send,
     ) -> Result<u32, BatchError> {
-        let scope: &'s Scope<'p> = self.scope;
+        let live: &'s Live = self.live;
         let index = self.next;
         let Some(next) = index.checked_add(1) else {
-            return Err(BatchError::TooMany { scope: scope.live.cx.name(), task: name });
+            return Err(BatchError::TooMany { scope: live.cx.name(), task: name });
         };
         // Room first (made at the batch's start for `capacity`): a spawned task's handle is
         // linear, so nothing is spawned that cannot be kept, and its ring has its slot.
         if index >= self.ring.capacity() {
-            return Err(BatchError::PastCapacity { scope: scope.live.cx.name(), task: name, capacity: self.ring.capacity() });
+            return Err(BatchError::PastCapacity { scope: live.cx.name(), task: name, capacity: self.ring.capacity() });
         }
         if self.open.try_reserve(1).is_err() || self.inline.try_reserve(1).is_err() {
-            return Err(BatchError::NoRoom { scope: scope.live.cx.name(), task: name, held: index });
+            return Err(BatchError::NoRoom { scope: live.cx.name(), task: name, held: index });
         }
         // The job this spawn makes takes the ring (task/ring.rs "Which tasks").
         let outer = ring::install(self.ring.end());
-        let task = scope.may_overlap(name, scratch, task);
+        let task = live.may_overlap(name, scratch, task);
         let in_ring = ring::restore(outer);
         match &task.held {
             Held::Queued(pending) => {
-                assert!(in_ring, "bstd::task::Batch of scope {}: task {name}'s job did not take the batch's ring", scope.live.cx.name());
+                assert!(in_ring, "bstd::task::Batch of scope {}: task {name}'s job did not take the batch's ring", live.cx.name());
                 pending.queued.set_tag(index);
             }
             Held::Ended(_) => {
-                assert!(!in_ring, "bstd::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring", scope.live.cx.name());
+                assert!(!in_ring, "bstd::task::Batch of scope {}: task {name} ended inline but a job took the batch's ring", live.cx.name());
                 self.inline.push(index);
             }
         }
@@ -503,19 +544,20 @@ impl<'s, 'p, T: Send, A: Allocator> Batch<'s, 'p, T, A> {
     /// scope's, runs queued tasks while it waits and parks only with nothing to run (the
     /// module's doc), until `cx`'s deadline and the abandon wait, as [`Task::join`].
     pub fn join_each(self, cx: &Cx, each: impl FnMut(Joined<T>)) {
-        let Batch { scope, open, inline, next, ring } = self;
-        let seat = match (cx.here(), scope.live.cx.pool()) {
+        let Batch { live, parent: _, open, inline, next, ring } = self;
+        let seat = match (cx.here(), live.cx.pool()) {
             (Here::Outside, Some(pool)) => pool.adopt(),
             _ => None,
         };
-        let mut run = Run { scope, cx, open, left: next as usize, inline, read: 0, seat, each, ring };
+        let left = next.widen_to::<usize>();
+        let mut run = Run { live, cx, open, left, inline, read: 0, seat, each, ring };
         drive(&mut run, HelpPlant::None);
     }
 }
 
 /// A batch being joined on the scope's thread.
-struct Run<'r, 's, 'p, T, A: Allocator, F> {
-    scope: &'s Scope<'p>,
+struct Run<'r, 's, T, A: Allocator, F> {
+    live: &'s Live,
     cx: &'r Cx,
     open: Vec<Option<Entry<'s, T>>, A>,
     /// The tasks not yet delivered.
@@ -530,11 +572,15 @@ struct Run<'r, 's, 'p, T, A: Allocator, F> {
     ring: EndRing<Header, A>,
 }
 
-impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, '_, T, A, F> {
+impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, T, A, F> {
     /// Hands on task `index`'s outcome: it ended.
     fn deliver(&mut self, index: u32) {
-        let scope = self.scope.live.cx.name();
-        let Some(Entry { index, task }) = self.open.get_mut(index as usize).and_then(blaze_own::take_option) else {
+        let scope = self.live.cx.name();
+        let entry = self
+            .open
+            .get_mut(index.widen_to::<usize>())
+            .and_then(blaze_own::take_option);
+        let Some(Entry { index, task }) = entry else {
             panic!("bstd::task::Batch of scope {scope}: the ring gave task {index}, which is not open in this batch");
         };
         let Task { name, held, unfinished, .. } = task;
@@ -549,7 +595,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Run<'_, '_, '_, T, A, F> {
     }
 }
 
-impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, '_, T, A, F> {
+impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, T, A, F> {
     fn open(&self) -> usize {
         self.left
     }
@@ -575,11 +621,11 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, '_, T, A, F> 
     }
 
     fn ended(&self) -> u64 {
-        self.scope.live.shared.as_ref().map_or(0, |tally| tally.joins().ended.load(Ordering::Acquire))
+        self.live.shared.as_ref().map_or(0, |tally| tally.joins().ended.load(Ordering::Acquire))
     }
 
     fn help(&mut self) -> Helped {
-        let live = &self.scope.live;
+        let live = self.live;
         match (live.cx.pool(), &live.shared) {
             (Some(pool), Some(tally)) => help_one(pool, tally, self.cx, self.seat.as_ref()),
             // No pool: every task ran inline at its spawn, so none is open to wait for.
@@ -588,7 +634,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, '_, T, A, F> 
     }
 
     fn park(&mut self, swept: u64) {
-        let live = &self.scope.live;
+        let live = self.live;
         let (Some(pool), Some(tally)) = (live.cx.pool(), &live.shared) else {
             panic!("bstd::task::Batch of scope {}: a task is open with no pool to wait on", live.cx.name());
         };
@@ -604,7 +650,7 @@ impl<T, A: Allocator, F: FnMut(Joined<T>)> Joining for Run<'_, '_, '_, T, A, F> 
 
 impl<T, A: Allocator> fmt::Debug for Batch<'_, '_, T, A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Batch").field("scope", &self.scope.live.cx.name()).field("spawned", &self.next).field("capacity", &self.ring.capacity()).finish()
+        f.debug_struct("Batch").field("scope", &self.live.cx.name()).field("spawned", &self.next).field("capacity", &self.ring.capacity()).finish()
     }
 }
 

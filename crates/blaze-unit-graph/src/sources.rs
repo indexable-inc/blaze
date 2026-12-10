@@ -170,13 +170,13 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         place.resize(lock.packages.len(), Where::Path);
         for (at, unit) in plan.units.iter().enumerate() {
             match unit {
-                plan::Unit::Crate { package, .. } => place[package.index()] = Where::Unit(at as u32),
+                plan::Unit::Crate { package, .. } => place[package.index()] = Where::Unit(crate::low_u32(at)),
                 plan::Unit::Git { commit, .. } => {
                     for (id, p) in lock.packages.iter().enumerate() {
                         if let LockSource::Git { commit: c, .. } = &p.source
                             && Oid::parse_hex(c.as_bytes()) == Some(*commit)
                         {
-                            place[id] = Where::Unit(at as u32);
+                            place[id] = Where::Unit(crate::low_u32(at));
                         }
                     }
                 }
@@ -190,7 +190,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
             // otherwise placed (a crates.io or https git package is never skipped).
             for id in lock.named(name) {
                 if !matches!(lock.package(id).source, LockSource::Path) && matches!(place[id.index()], Where::Path) {
-                    place[id.index()] = Where::Skipped(at as u32);
+                    place[id.index()] = Where::Skipped(crate::low_u32(at));
                 }
             }
         }

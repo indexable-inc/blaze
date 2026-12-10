@@ -34,7 +34,6 @@ exclude = [
     "crates/blaze-shell-config",
     "crates/blaze-site",
     "crates/blaze-sniff",
-    "crates/blaze-sql",
     "crates/blaze-sqlite",
     "crates/blaze-ssh",
     "crates/blaze-sysmon",
@@ -72,6 +71,10 @@ version = "0.20261105.4"
 # A build may not change Cargo.lock or blaze.lock, here as under CI: `blaze lock` changes them,
 # saying what moved (docs/plan/design/lock-policy.md).
 lock = "required"
+# Opt-in workspace warnings-as-errors: Blaze keeps warnings as warnings by default for external
+# users; Blaze's own workspace opts in so `blaze::external_crate_dep` warnings on
+# `edition = "blaze-2026.11"` members escalate to errors.
+warnings-as-errors = true
 # Every internal workspace member's shipped code must name no Rust `std` (blaze-cli units.rs
 # `std_look`): a member on `edition = "blaze-2026.11"` (its `std` is bstd), a pure proc macro, or
 # a LIBRARY on a Rust edition (no `[[bin]]`/`src/main.rs`, below bstd or not) whose root says
@@ -92,8 +95,6 @@ std-allow-rust = [
     "blaze-cas",
     "blaze-check",
     "blaze-cli",
-    "blaze-code",
-    "blaze-compute-quic",
     "blaze-consteval",
     "blaze-core",
     "blaze-data",
@@ -106,13 +107,11 @@ std-allow-rust = [
     "blaze-format-core",
     "blaze-http",
     "blaze-ids",
-    "blaze-item-merkle",
     "blaze-keyed",
     "blaze-ladder",
     "blaze-launch",
     "blaze-launch-rt",
     "blaze-launcher",
-    "blaze-lint-defs",
     "blaze-lir",
     "blaze-machine",
     "blaze-manifest",
@@ -130,9 +129,9 @@ std-allow-rust = [
     "blaze-script",
     "blaze-sim",
     "blaze-solve",
+    "blaze-sql",
     "blaze-std",
     "blaze-surface",
-    "blaze-text-size",
     "blaze-trace",
     "blaze-typeck",
     "blaze-url",
@@ -379,7 +378,6 @@ blaze-check = { path = "crates/blaze-check" }
 blaze-cli = { path = "crates/blaze-cli" }
 blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
-blaze-code-db = { path = "crates/blaze-code-db" }
 blaze-codemod = { path = "crates/blaze-codemod" }
 blaze-columns = { path = "crates/blaze-columns" }
 blaze-comptime = { path = "crates/blaze-comptime" }
@@ -389,6 +387,7 @@ blaze-cond = { path = "crates/blaze-cond" }
 blaze-consteval = { path = "crates/blaze-consteval" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-data = { path = "crates/blaze-data" }
+blaze-db = { path = "crates/blaze-db" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
@@ -453,13 +452,12 @@ blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
-blaze-project = { path = "crates/blaze-project" }
-blaze-project-ruby = { path = "crates/blaze-project-ruby" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }
 blaze-radix = { path = "crates/blaze-radix" }
 blaze-reclaim = { path = "crates/blaze-reclaim" }
 blaze-record = { path = "crates/blaze-record" }
+blaze-regex = { path = "crates/blaze-regex" }
 blaze-remote = { path = "crates/blaze-remote" }
 blaze-repl = { path = "crates/blaze-repl" }
 blaze-report = { path = "crates/blaze-report" }
@@ -481,6 +479,7 @@ blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
 blaze-spawn = { path = "crates/blaze-spawn" }
 blaze-spin = { path = "crates/blaze-spin" }
+blaze-sql = { path = "crates/blaze-sql" }
 blaze-state = { path = "crates/blaze-state" }
 blaze-std = { path = "crates/blaze-std" }
 blaze-surface = { path = "crates/blaze-surface" }
@@ -505,7 +504,6 @@ blaze-units = { path = "crates/blaze-units" }
 blaze-url = { path = "crates/blaze-url" }
 blaze-verify = { path = "crates/blaze-verify" }
 blaze-world = { path = "crates/blaze-world" }
-blaze-ws-query = { path = "crates/blaze-ws-query" }
 blaze-zir = { path = "crates/blaze-zir" }
 blaze-zstd = { path = "crates/blaze-zstd" }
 bytes = "1.11.1"

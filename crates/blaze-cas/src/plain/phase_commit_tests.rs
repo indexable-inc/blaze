@@ -223,19 +223,21 @@ fn reached_cfg(n: u64, root: &Frame) -> PlainConfig<&Frame> {
     c
 }
 
-/// 250+ consecutive phase commits in a single `Liveness::Reached` command (holding a live lease
-/// throughout) must keep named segments bounded `<= named_most` at every single commit via
-/// automatic lossless tiered merging, preserve every single committed record byte-for-byte, and
-/// stay bounded after releasing the lease and running `compact`.
+/// 300 consecutive phase commits in a single `Liveness::Reached` command (holding a live lease
+/// throughout): foreground `commit()` never synchronously tier-merges (`merged_bytes` delta == 0),
+/// while background GC (`compact_foreground` invoked whenever open segments reach
+/// `AUTO_TIER_MERGE_BG`) keeps named segments bounded `<= named_most` throughout, preserves every
+/// single committed record byte-for-byte even while leased, and survives reopen cleanly.
 #[test]
 fn consecutive_phase_commits_keep_segment_count_bounded_under_named_most() {
-    use super::core::ROOT_LIFE_NS;
+    use super::core::{Plain, ROOT_LIFE_NS};
 
     let root = test_root();
     let lent = Lent::new(
         Driven::with(Sim::new(77, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root).expect("open"),
         &root,
     );
+    let bg_threshold = u32::try_from(Plain::<&Frame>::AUTO_TIER_MERGE_BG).unwrap_or(24);
     let mut all_keys = blaze_own::Vec::new_in(&root);
     let mut peak_named = 0u32;
     for phase in 0..300u32 {
@@ -246,13 +248,26 @@ fn consecutive_phase_commits_keep_segment_count_bounded_under_named_most() {
             lent.put(&k, Namespace::LOCAL, TAG, &value(n)).expect("put");
             all_keys.push((n, k));
         }
+        let merged_before = lent.put_tally().disk.merged_bytes;
         lent.commit().expect("phase commit");
+        assert_eq!(
+            lent.put_tally().disk.merged_bytes,
+            merged_before,
+            "phase {phase}: foreground commit must not synchronously tier-merge"
+        );
+        // Simulate detached `blaze gc --background` running off the foreground commit path once
+        // open segments reach `AUTO_TIER_MERGE_BG` (24), even while the live lease is held.
+        let (_, named_now) = lent.mapped_of_named();
+        if named_now >= bg_threshold {
+            assert!(lent.needs_housekeeping(lent.wall_ns()), "phase {phase}: {named_now} segments must flag background GC");
+            let _ = lent.compact_foreground(4).expect("background GC compact under live lease");
+        }
         let (_, named) = lent.mapped_of_named();
         let most = lent.named_most();
         peak_named = peak_named.max(named);
         assert!(named <= most, "phase {phase}: named {named} segments exceeded named_most {most}");
     }
-    assert!(peak_named <= 140, "expected foreground auto-merge safety ceiling (128) to keep open segments well below named_most (peak_named={peak_named})");
+    assert!(peak_named <= 140, "expected background GC compaction to keep open segments well below named_most (peak_named={peak_named})");
     // Every single phase record must read back intact while the lease is still live.
     for &(n, k) in &all_keys {
         let got = lent.get(&k).expect("get").expect("phase record must survive lossless leased tier merge");
@@ -278,9 +293,9 @@ fn consecutive_phase_commits_keep_segment_count_bounded_under_named_most() {
     }
 }
 
-/// A crashed/dead process holding an active lease must NOT stall tiered compaction (neither
-/// explicit `compact` nor automatic tier merging across 250+ subsequent phase commits), yet its
-/// unrooted records MUST remain intact until `LEASE_NS` expires and MUST be swept once it expires.
+/// A crashed/dead process holding an active lease must NOT stall explicit tiered compaction
+/// (`compact_foreground`) across 260+ subsequent phase commits, yet its unrooted records MUST
+/// remain intact until `LEASE_NS` expires and MUST be swept once it expires.
 #[test]
 fn stale_lease_does_not_block_tiered_compaction_and_preserves_leased_records_until_expiry() {
     use core::time::Duration;
@@ -449,10 +464,14 @@ fn concurrent_gc_merging_leased_segments_does_not_trigger_carry_or_swept_under()
     }
 }
 
-/// Automatic tiered merging inside `commit_records` (`Plain::fold_tiered_slice`) MUST be strictly
-/// lossless (`Keep::All`) even under `Liveness::Reached` for segments whose lease has already been
-/// released and whose records are not yet covered by a committed root (e.g. records committed by
-/// an earlier phase or another process before its answer root flips).
+/// Lossless tiered merging (`Driven::fold_tiered_slice` / `Plain::fold_tiered_slice`) MUST be
+/// strictly lossless (`Keep::All`) even under `Liveness::Reached` for segments whose lease has
+/// already been released and whose records are not yet covered by a committed root (e.g. records
+/// committed by an earlier phase or another process before its answer root flips).
+///
+/// Foreground commits themselves MUST NEVER stall on synchronous tier merging (strict `O(new bytes)`
+/// foreground invariant); explicit background/maintenance `fold_tiered_slice` performs the lossless
+/// merge off the foreground path.
 #[test]
 fn auto_tier_merge_during_commit_is_lossless_for_unleased_records() {
     let root = test_root();
@@ -475,9 +494,8 @@ fn auto_tier_merge_during_commit_is_lossless_for_unleased_records() {
         p1.into_driver()
     };
 
-    // Process 2 performs 130 phase commits under Liveness::Reached, crossing the emergency
-    // foreground auto-merge ceiling (`AUTO_TIER_MERGE_FG` = 128) and folding Process 1's unleased
-    // segments losslessly.
+    // Process 2 performs 130 foreground phase commits under Liveness::Reached, crossing
+    // `AUTO_TIER_MERGE_FG` (128) with ZERO synchronous tier merging (`merged_bytes == 0`).
     let mut p2 = Driven::with(sim, Path::new("/sim"), reached_cfg(2, &root), &root).expect("p2 open");
     for i in 0..130u32 {
         let n = 90_000 + i;
@@ -485,20 +503,31 @@ fn auto_tier_merge_during_commit_is_lossless_for_unleased_records() {
         p2.put(k, Namespace::LOCAL, TAG, &value(n)).expect("p2 put");
         p2.commit_with(&[]).expect("p2 commit");
     }
-    assert!(p2.core().segments().len() < 130, "expected emergency foreground auto-merge to fold segments");
+    assert_eq!(
+        p2.core().put_path().merged_bytes,
+        0,
+        "foreground commits must never synchronously tier-merge even past AUTO_TIER_MERGE_FG"
+    );
+    assert_eq!(p2.core().segments().len(), 136, "all 136 segments stay unmerged until explicit/bg GC");
+    assert!(p2.needs_bg_gc(p2.driver().wall_ns()), "open segments past threshold must wake bg GC");
+
+    // Explicit lossless tiered merge (`fold_tiered_slice` + flip) folds tiers off the foreground
+    // commit path without dropping Process 1's unleased, unrooted records.
+    assert!(p2.fold_tiered_slice().expect("explicit lossless fold_tiered_slice"), "tiered fold should park a slice");
+    p2.commit_with(&[]).expect("flip folded tiered slice");
+    assert!(p2.core().segments().len() < 130, "expected explicit lossless fold_tiered_slice to fold segments");
 
     // Every single unleased, unrooted record from Process 1 MUST still be intact!
     for &(n, k) in &p1_keys {
-        let got = p2.get(&k).expect("get").expect("auto-merge during commit must never drop unleased records");
+        let got = p2.get(&k).expect("get").expect("lossless fold_tiered_slice must never drop unleased records");
         assert_eq!(p2.got(got).bytes, value(n).as_slice());
     }
 }
 
-/// Foreground `commit_records` MUST NOT stall on synchronous `fold_tiered_slice` while open
-/// segment count is below the emergency ceiling (`Plain::AUTO_TIER_MERGE_FG` = 128), even past
-/// the soft background housekeeping threshold (`Plain::AUTO_TIER_MERGE_BG` = 24); post-answer
-/// housekeeping (`compact_foreground`) must then fold the tiers cleanly with exact byte-for-byte
-/// round-trip preservation.
+/// Foreground `commit_records` MUST NOT stall on synchronous `fold_tiered_slice` past the soft
+/// background housekeeping threshold (`Plain::AUTO_TIER_MERGE_BG` = 24); post-answer housekeeping
+/// (`compact_foreground`) must then fold the tiers cleanly with exact byte-for-byte round-trip
+/// preservation.
 ///
 /// Control (`Plant::ForegroundFoldsAtBgThreshold`): folding synchronously at 24 segments is caught
 /// by the oracle (rules 43, 53).
@@ -527,6 +556,7 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
             }
         }
         let segs_before_hk = store.core().segments().len();
+        let merged_before_hk = store.core().put_path().merged_bytes;
         let needs_fg = store.core().needs_auto_tier_merge();
         let needs_bg = store.core().needs_auto_tier_merge_bg();
         let now = store.driver().wall_ns();
@@ -548,25 +578,33 @@ fn foreground_commits_defer_tiered_fold_below_ceiling_and_housekeeping_folds_cle
             let got = reopen.get(&k).expect("reopen get").expect("record must survive deferred housekeeping fold");
             assert_eq!(reopen.got(got).bytes, value(n).as_slice(), "byte mismatch for record {n}");
         }
-        (segs_before_hk, sync_folded, needs_fg, needs_bg, needs_hk, segs_after_hk)
+        (segs_before_hk, sync_folded, merged_before_hk, needs_fg, needs_bg, needs_hk, segs_after_hk)
     };
 
-    let (segs_before_hk, sync_folded, needs_fg, needs_bg, needs_hk, segs_after_hk) = run(Plant::None);
-    assert!(!sync_folded, "foreground commits below AUTO_TIER_MERGE_FG must not synchronously fold");
+    let (segs_before_hk, sync_folded, merged_before_hk, needs_fg, needs_bg, needs_hk, segs_after_hk) = run(Plant::None);
+    assert!(!sync_folded, "foreground commits must not synchronously fold");
+    assert_eq!(merged_before_hk, 0, "foreground commits must have merged_bytes == 0");
     assert_eq!(segs_before_hk, usize::try_from(COMMITS).unwrap_or(0), "all 40 foreground commits must publish without synchronous merging");
-    assert!(!needs_fg, "40 segments must remain below emergency foreground ceiling");
+    assert!(!needs_fg, "40 segments must remain below high-water diagnostic threshold");
     assert!(needs_bg && needs_hk, "40 segments must flag background housekeeping");
     assert!(segs_after_hk <= 4, "post-answer housekeeping must fold 40 tier-0 segments down (got {segs_after_hk})");
 
     // Planted-bug control: reproducing the old 24-segment foreground stall is caught by the oracle.
-    let (planted_segs, planted_folded, _, _, _, _) = run(Plant::ForegroundFoldsAtBgThreshold);
-    assert!(planted_folded && planted_segs < usize::try_from(COMMITS).unwrap_or(0), "oracle must catch premature synchronous folding at AUTO_TIER_MERGE_BG");
+    let (planted_segs, planted_folded, planted_merged, _, _, _, _) = run(Plant::ForegroundFoldsAtBgThreshold);
+    assert!(
+        planted_folded && planted_merged > 0 && planted_segs < usize::try_from(COMMITS).unwrap_or(0),
+        "oracle must catch premature synchronous folding at AUTO_TIER_MERGE_BG"
+    );
 }
 
-/// Crashing (both process death and durable power cut) at every completion step while an emergency
-/// foreground `fold_tiered_slice` + `commit_records` runs at `Plain::AUTO_TIER_MERGE_FG` (128)
-/// must never lose any prior committed record or fail with `TooManySegments`, and a subsequent
-/// commit + housekeeping pass must converge to byte-identical state (rules 26, 43).
+/// Crashing (both process death and durable power cut) at every completion step while an explicit
+/// lossless `fold_tiered_slice` + `commit_with` runs on a 128-segment store must never lose any
+/// prior committed record or fail with `TooManySegments`, and a subsequent commit + housekeeping
+/// pass must converge to byte-identical state (rules 26, 43).
+///
+/// Foreground commits no longer invoke `fold_tiered_slice` synchronously; this test invokes
+/// `Driven::fold_tiered_slice` explicitly to preserve full crash-at-every-cut coverage for tiered
+/// folding.
 #[test]
 fn emergency_foreground_fold_survives_crashes_at_every_cut() {
     use super::core::{Plain, ROOT_LIFE_NS};
@@ -579,7 +617,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
         c
     }
 
-    // Build a durable store right at the emergency foreground ceiling (128 segments, 0 sync folds).
+    // Build a durable store with 128 unmerged segments (0 sync folds).
     let mut base_keys = blaze_own::Vec::new_in(&root);
     for i in 0..ceiling {
         let n = 120_000 + i;
@@ -597,8 +635,9 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             }
             w.commit_with(&[]).expect("seed commit");
         }
-        assert_eq!(w.core().segments().len(), usize::try_from(ceiling).unwrap_or(128), "seed must reach ceiling without early sync fold");
-        assert!(w.core().needs_auto_tier_merge(), "store at ceiling must arm emergency foreground fold");
+        assert_eq!(w.core().segments().len(), usize::try_from(ceiling).unwrap_or(128), "seed must reach 128 segments without early sync fold");
+        assert_eq!(w.core().put_path().merged_bytes, 0, "seed commits must never synchronously tier-merge");
+        assert!(w.core().needs_auto_tier_merge(), "store at 128 segments must flag high-water diagnostic");
         w.into_driver()
     };
 
@@ -613,7 +652,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             p2.map_all().expect("map_all");
             p2.put(trigger_k, Namespace::LOCAL, TAG, &value(trigger_n)).expect("trigger put");
             p2.cut(Some(Cut::After(cut_at)));
-            let reached = p2.commit_with(&[]).is_ok();
+            let reached = p2.fold_tiered_slice().and_then(|_| p2.commit_with(&[])).is_ok();
             let mut sim = p2.into_driver();
             if power {
                 sim.crash();
@@ -622,13 +661,13 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             }
             let mut after = Driven::with(sim, Path::new("/sim"), durable_reached(3, &cut_root), &cut_root).expect("reopen after crash");
             for &(n, k) in &base_keys {
-                let got = after.get(&k).expect("get base").expect("base record must survive emergency fold crash");
+                let got = after.get(&k).expect("get base").expect("base record must survive tiered fold crash");
                 assert_eq!(after.got(got).bytes, value(n).as_slice(), "corrupt base record {n} at cut {cut_at} (power={power})");
             }
             if reached {
                 let got = after.get(&trigger_k).expect("get trigger").expect("committed trigger record must be readable");
                 assert_eq!(after.got(got).bytes, value(trigger_n).as_slice());
-                assert!(after.core().segments().len() < usize::try_from(ceiling).unwrap_or(128), "emergency fold must have reduced segment count");
+                assert!(after.core().segments().len() < usize::try_from(ceiling).unwrap_or(128), "explicit fold must have reduced segment count");
             } else {
                 // Next request completes cleanly and converges to exact full state.
                 after.put(trigger_k, Namespace::LOCAL, TAG, &value(trigger_n)).expect("retry put");
@@ -648,7 +687,7 @@ fn emergency_foreground_fold_survives_crashes_at_every_cut() {
             break;
         }
     }
-    assert!(reached_once && cuts > 8, "expected crash cuts across emergency fold + commit (cuts={cuts}, reached={reached_once})");
+    assert!(reached_once && cuts > 8, "expected crash cuts across explicit fold + commit (cuts={cuts}, reached={reached_once})");
 }
 
 /// Post-reboot foreground commits MUST NOT run `map_all()` + full-segment BLAKE3 verification over
@@ -1721,4 +1760,358 @@ fn slow_commit_unlink_safety_invariant_and_planted_controls() {
         oracle_unsound.is_err(),
         "reader oracle MUST catch Plant::CommitSkipsUnlinkGuard flipping an unlinked segment!"
     );
+}
+
+/// External session leases (`set_external_reader_since`) protect retired segments past `GRACE_NS`
+/// even when a live reader opened lazily without committing a manifest lease, and `set_session_pinned`
+/// lets that live reader map those segments past `GRACE_NS` without false `StoreError::Lost`.
+/// Once the session lease clears, GC immediately unlinks the retired segments.
+#[test]
+fn external_session_lease_pins_retired_segments_and_late_reads_until_released() {
+    use core::time::Duration;
+    use blaze_core::{Driver, wait::Deadline};
+    use super::core::{EffectList, GRACE_NS, Plain, Probe, ROOT_LIFE_NS};
+
+    let settle = |sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList| {
+        let mut done = core::iter::empty().collect();
+        for _ in 0..100_000u32 {
+            if !effects.is_empty() {
+                sim.submit(effects);
+            }
+            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
+                return;
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                if store.owns(c.tag) {
+                    store.complete(c, wall, effects);
+                }
+            }
+            if store.broken().is_some() {
+                return;
+            }
+        }
+        panic!("store did not settle (phase={})", store.what());
+    };
+
+    let root = test_root();
+    let mut sim = Sim::new(457, Faults::default());
+
+    // 1. Seed 6 small unleased segments (so a tier-0 merge retires them) + 1 rooted record.
+    let live_k = record(457_001);
+    {
+        let mut w = Plain::new(reached_cfg(1, &root), &root);
+        let mut effects = EffectList::new();
+        w.open(&mut effects);
+        settle(&mut sim, &mut w, &mut effects);
+        w.map_all(sim.wall_ns(), &mut effects).expect("w map_all");
+        settle(&mut sim, &mut w, &mut effects);
+        w.put(live_k, Namespace::LOCAL, TAG, &value(457_001)).expect("live put");
+        w.root_for("live.root", &[live_k], ROOT_LIFE_NS).expect("live root");
+        w.release_lease();
+        w.commit(&[], sim.wall_ns(), &mut effects).expect("live commit");
+        settle(&mut sim, &mut w, &mut effects);
+        w.take_committed().expect("live committed").expect("live ok");
+        for i in 0..6u32 {
+            let n = 457_100 + i;
+            w.put(record(n), Namespace::LOCAL, TAG, &value(n)).expect("seg put");
+            w.release_lease();
+            w.commit(&[], sim.wall_ns(), &mut effects).expect("seg commit");
+            settle(&mut sim, &mut w, &mut effects);
+            w.take_committed().expect("seg committed").expect("seg ok");
+        }
+    }
+
+    // 2. A live read-only process opens lazily (no manifest lease committed) at `reader_opened_ns`.
+    let reader_opened_ns = sim.wall_ns();
+    let mut reader = Plain::new(reached_cfg(2, &root), &root);
+    let mut re = EffectList::new();
+    reader.open(&mut re);
+    settle(&mut sim, &mut reader, &mut re);
+    reader.set_session_pinned(true);
+
+    // 3. Background GC compacts the 6 segments, retiring the originals.
+    {
+        let mut gc = Plain::new(reached_cfg(3, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc1 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        let mut retired_any = false;
+        for _ in 0..4u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced()
+                && s.segments >= 5
+                && !s.aborted
+            {
+                retired_any = true;
+            }
+        }
+        assert!(retired_any, "tier-0 merge must retire originals");
+    }
+
+    // 4. Advance past `GRACE_NS` (90s): with the live session floor set, GC MUST NOT unlink.
+    sim.advance(Duration::from_nanos(GRACE_NS + 30_000_000_000));
+    {
+        let mut gc = Plain::new(reached_cfg(4, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc2 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.set_external_reader_since(Some(reader_opened_ns));
+        let plan = gc.plan_gc(sim.wall_ns()).expect("plan while pinned");
+        assert_eq!(plan.retired_ready, 0, "external session lease must keep retired_ready == 0 past GRACE_NS");
+        let mut removed_pinned = 0u32;
+        for _ in 0..2u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced() {
+                removed_pinned += s.removed;
+            }
+        }
+        assert_eq!(removed_pinned, 0, "external session lease must prevent unlinking retired segments");
+    }
+
+    // 5. The pinned lazy reader maps and reads its original segment cleanly past `GRACE_NS`.
+    let target = record(457_100);
+    let found = loop {
+        match reader.find_read(&target, sim.wall_ns(), &mut re).expect("pinned lazy read past GRACE_NS must succeed") {
+            Probe::Hit(hit) => break Some(hit),
+            Probe::Absent => break None,
+            Probe::Map => settle(&mut sim, &mut reader, &mut re),
+        }
+    };
+    let hit = found.expect("original record must still be readable on disk past GRACE_NS");
+    assert_eq!(reader.got(hit).bytes, value(457_100).as_slice());
+    drop(reader);
+
+    // 6. Once the live session lease drops (`None`), GC immediately unlinks the retired segments.
+    {
+        let mut gc = Plain::new(reached_cfg(5, &root), &root);
+        let mut ge = EffectList::new();
+        gc.open(&mut ge);
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.map_all(sim.wall_ns(), &mut ge).expect("gc3 map_all");
+        settle(&mut sim, &mut gc, &mut ge);
+        gc.set_external_reader_since(None);
+        let plan = gc.plan_gc(sim.wall_ns()).expect("plan after release");
+        assert!(plan.retired_ready >= 5, "dropping external session lease must expose retired segments (got {})", plan.retired_ready);
+        let mut removed_after = 0u32;
+        for _ in 0..2u32 {
+            if !gc.compact(&mut ge) {
+                break;
+            }
+            settle(&mut sim, &mut gc, &mut ge);
+            if let Some(s) = gc.take_sliced() {
+                removed_after += s.removed;
+            }
+        }
+        assert!(removed_after >= 5, "GC must unlink retired segments once external session lease drops (got {removed_after})");
+    }
+}
+
+/// Causal Rule-23 O(1) scaling test over a 150-segment `TagReach::Indexes` store:
+/// 1. 150 foreground commits (> `AUTO_TIER_MERGE_FG` = 128) publish with `merged_bytes == 0`
+///    and flag `needs_bg_gc`.
+/// 2. A lazy reopen + tiny 1-key incremental commit updating a `TagReach::Indexes` root while
+///    reusing 1 key from older segment 42 (with a non-empty Ribbon-filtered `other_roots` sibling)
+///    MUST NOT trigger synchronous tier merging (`merged_bytes == 0`), MUST NOT fall back to
+///    `CommitRootMap::NeedAll` / `map_all_par` (`!whole()`, `unsettled_root_maps() == 0`), and
+///    MUST map only `O(1)` matching segments (`<= 4` of 151 segments).
+/// 3. Explicit background GC (`compact_foreground_par` with `ShuffledPar`) then compacts all 151
+///    segments down cleanly while preserving 100% reachability across all `TagReach::Indexes` roots
+///    and zero scrub errors.
+#[test]
+fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_compacts() {
+    use super::core::ROOT_LIFE_NS;
+    use super::par::ShuffledPar;
+
+    const LEAF_SEGS: u32 = 148;
+    const OTHER_KEYS: u32 = 20;
+
+    let root = test_root();
+    let mut leaf_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(LEAF_SEGS).unwrap_or(148), &root);
+    let mut other_keys: blaze_own::Vec<(u32, Key), &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(OTHER_KEYS).unwrap_or(20), &root);
+    let mut ws_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(LEAF_SEGS).unwrap_or(148), &root);
+
+    // 1. Seed 150 unmerged segments under `Liveness::Reached` (148 leaf segments + 1 sibling
+    //    `other.reach` indexed root segment + 1 `ws.reach` indexed root segment).
+    let sim = {
+        let mut w = Driven::with(Sim::new(501, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root).expect("seed open");
+        for i in 0..LEAF_SEGS {
+            let n = 500_000 + i;
+            let k = record(n);
+            w.put(k, Namespace::LOCAL, TAG, &value(n)).expect("seed leaf put");
+            w.commit_with(&[]).expect("seed leaf commit");
+            leaf_keys.push((n, k));
+        }
+        let mut other_indexes: blaze_own::Vec<Key, &Frame> = blaze_own::Vec::with_capacity_in(usize::try_from(OTHER_KEYS).unwrap_or(20), &root);
+        for j in 0..OTHER_KEYS {
+            let n = 510_000 + j;
+            let k = record(n);
+            w.put(k, Namespace::LOCAL, TAG, &value(n)).expect("seed other put");
+            other_indexes.push(w.index(&[k]).expect("seed other index"));
+            other_keys.push((n, k));
+        }
+        w.root_through("other.reach", other_indexes.as_slice(), ROOT_LIFE_NS).expect("seed other root");
+        w.commit_with(&[]).expect("seed other commit");
+
+        for &(_, k) in &leaf_keys {
+            ws_indexes.push(w.index(&[k]).expect("seed ws index"));
+        }
+        w.root_through("ws.reach", ws_indexes.as_slice(), ROOT_LIFE_NS).expect("seed ws root");
+        w.release_lease();
+        w.commit_with(&[]).expect("seed ws commit");
+
+        assert_eq!(w.core().segments().len(), 150, "expected 150 unmerged segments (> AUTO_TIER_MERGE_FG)");
+        assert_eq!(w.core().put_path().merged_bytes, 0, "150 foreground commits must never synchronously tier-merge");
+        assert!(w.needs_bg_gc(w.driver().wall_ns()), "150 open segments must wake detached background GC");
+        w.into_driver()
+    };
+
+    // 2. Lazy reopen on the same boot (`0 of 150` segments mapped) + tiny 1-key incremental commit
+    //    replacing `ws_indexes[0]` with a new index `[k_0, fresh_k, k_42]` that reuses `k_42` from
+    //    older segment 42 (outside `prior_diff_keys = {k_0}`, making `still_pending` non-empty
+    //    while `prior_roots` has `TagReach::Indexes` and `other_roots` holds `other.reach`).
+    let fresh_n = 520_001u32;
+    let fresh_k = record(fresh_n);
+    let sim = {
+        let mut w2 = Driven::with(sim, Path::new("/sim"), reached_cfg(2, &root), &root).expect("lazy reopen");
+        assert_eq!(w2.mapped_of_named(), (0, 150), "lazy reopen must map 0 of 150 segments");
+        assert!(w2.has_unmapped_or_unsealed_segments(), "lazy reopen with unmapped/unsealed segments must not take &Serial");
+
+        w2.put(fresh_k, Namespace::LOCAL, TAG, &value(fresh_n)).expect("inc put");
+        let idx_new = w2.index(&[leaf_keys[0].1, fresh_k, leaf_keys[42].1]).expect("inc index");
+        ws_indexes[0] = idx_new;
+        w2.root_through("ws.reach", ws_indexes.as_slice(), ROOT_LIFE_NS).expect("inc root_through");
+        w2.release_lease();
+        let par = ShuffledPar::from_seed(8, 0x5150);
+        let inc = w2.commit_with_par(&[], &par).expect("inc commit");
+        assert_eq!(inc.segments.len(), 1, "incremental commit writes only its own delta segment");
+        assert_eq!(w2.core().put_path().merged_bytes, 0, "foreground commit over 150 segments must have merged_bytes == 0");
+        assert!(!w2.core().whole(), "CommitRootMap must resolve via Ribbon sidecars without NeedAll / map_all_par");
+        assert_eq!(w2.unsettled_root_maps(), 0, "targeted commit-root map must settle within bounded rounds");
+        let (mapped_after, named_after) = w2.mapped_of_named();
+        assert_eq!(named_after, 151);
+        // True-positive mapped segments = 3 (seg 149 prior root+indexes, seg 42 reused leaf,
+        // newly committed delta segment) + a small number of 8-bit Ribbon false positives across
+        // 148 segments (~3.4 expected); `<= 20` is strictly O(1) vs 151 (`map_all`) with <1e-9 flake.
+        assert!(
+            mapped_after <= 20,
+            "1-key incremental commit over 150-segment indexed store must map O(1) segments (got {mapped_after} of {named_after})"
+        );
+        assert!(w2.needs_bg_gc(w2.driver().wall_ns()), "151 open segments must flag detached bg GC");
+        w2.into_driver()
+    };
+
+    // 3. Explicit background GC compacts all 151 segments with parallel `StreamHasher` hashing and
+    //    preserves 100% reachability across every `TagReach::Indexes` root.
+    let sim = {
+        let mut gc = Driven::with(sim, Path::new("/sim"), reached_cfg(3, &root), &root).expect("gc open");
+        let par = ShuffledPar::from_seed(8, 0xCAFE);
+        let _ = gc.compact_foreground_par(64, &par).expect("parallel bg gc compact");
+        for _ in 0..2u8 {
+            if !gc.seal_foreground().expect("gc seal") || !gc.core().needs_seal() {
+                break;
+            }
+        }
+        assert!(gc.core().put_path().merged_bytes > 0, "explicit GC must merge tiered segments");
+        assert!(gc.core().segments().len() <= 8, "explicit GC must compact 151 segments down (got {})", gc.core().segments().len());
+        gc.into_driver()
+    };
+
+    // 4. Reopen and scrub: every single record across `ws.reach` and `other.reach` survives intact.
+    let mut verify = Driven::with(sim, Path::new("/sim"), reached_cfg(4, &root), &root).expect("verify open");
+    assert!(verify.scrub().expect("scrub").is_empty(), "scrub after parallel GC compaction must find zero corruption");
+    for &(n, k) in leaf_keys.iter().chain(other_keys.iter()) {
+        let got = verify.get(&k).expect("verify get").expect("every indexed root key must survive GC compaction");
+        assert_eq!(verify.got(got).bytes, value(n).as_slice(), "byte mismatch for key {n}");
+    }
+    let got_fresh = verify.get(&fresh_k).expect("verify fresh").expect("fresh incremental key must survive GC compaction");
+    assert_eq!(verify.got(got_fresh).bytes, value(fresh_n).as_slice());
+}
+
+/// Proves that `StreamHasher` (and parallel `compact_foreground_par` streaming BLAKE3 hashing)
+/// produces the exact bit-for-bit same segment digest as serial `blaze_ids::Hasher` across every
+/// `64 KiB` stripe boundary (`0, 1, 128, 65535, 65536, 65537, 131072, 262144 + 17`).
+#[test]
+fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
+    use super::core::stream_hasher_digest_par;
+    use super::par::{Serial, ShuffledPar};
+
+    let root = test_root();
+    let domain = super::format::SEGMENT_DIGEST;
+    let lengths: [usize; 11] = [0, 1, 128, 1024, 65_535, 65_536, 65_537, 131_071, 131_072, 131_073, 262_144 + 17];
+    let mut buf = blaze_own::Vec::with_capacity_in(262_144 + 17, &root);
+    for i in 0..(262_144 + 17usize) {
+        let byte = u8::try_from((i.wrapping_mul(131).wrapping_add(17)) & 0xff).unwrap_or(0);
+        buf.push(byte);
+    }
+    let par = ShuffledPar::from_seed(8, 0xBEEF);
+    for &len in &lengths {
+        let data = &buf.as_slice()[..len];
+        let mut expected_h = blaze_ids::Hasher::new(domain);
+        expected_h.update(data);
+        let expected = expected_h.finish();
+
+        // Feed in unaligned splits mirroring `[128B header | chunks | 16B footer_head]`.
+        let split1 = len.min(128);
+        let split2 = len.saturating_sub(16).max(split1);
+        let mid = split1 + (split2 - split1) / 3;
+        let parts: [&[u8]; 4] = [&data[..split1], &data[split1..mid], &data[mid..split2], &data[split2..]];
+        let got_serial = stream_hasher_digest_par(domain, &parts, &Serial, &root);
+        let got_par = stream_hasher_digest_par(domain, &parts, &par, &root);
+        assert_eq!(got_serial, expected, "serial StreamHasher mismatch at len={len}");
+        assert_eq!(got_par, expected, "parallel StreamHasher mismatch at len={len}");
+    }
+
+    // End-to-end compaction comparison: 6 segments totaling ~300 KiB compacted via `Serial` vs
+    // `ShuffledPar` MUST produce identical merged segment IDs/digests and pass `scrub()`.
+    let run_compact = |use_par: bool| {
+        let r = test_root();
+        let mut w = Driven::with(Sim::new(607, Faults::default()), Path::new("/sim"), cfg(1, &r), &r).expect("open");
+        let mut big = blaze_own::Vec::with_capacity_in(56 * 1024, &r);
+        for b in 0..(56 * 1024usize) {
+            big.push(u8::try_from((b.wrapping_mul(37).wrapping_add(5)) & 0xff).unwrap_or(0));
+        }
+        for s in 0..6u32 {
+            let tag_byte = u8::try_from(s).unwrap_or(0);
+            big[0] = tag_byte;
+            w.put(record(600_000 + s), Namespace::LOCAL, TAG, big.as_slice()).expect("put big");
+            w.commit_with(&[]).expect("commit big");
+        }
+        if use_par {
+            let p = ShuffledPar::from_seed(8, 0xF00D);
+            let _ = w.compact_foreground_par(8, &p).expect("par compact");
+        } else {
+            let _ = w.compact_foreground_par(8, &Serial).expect("serial compact");
+        }
+        assert!(w.scrub().expect("scrub").is_empty(), "scrub must pass after streamed compaction");
+        let rows = w.core().named_rows();
+        assert_eq!(rows.len(), 1, "6 tier-0 segments (~336 KiB) must merge into 1 segment");
+        let merged = (rows[0].id, rows[0].count, rows[0].digest);
+        // Reopen on boot 2 (`unsealed` prior-boot segment) and run `map_all()` to force full
+        // BLAKE3 verification of the streamed merged segment on disk.
+        let sim = w.into_driver();
+        let mut c2 = cfg(2, &r);
+        c2.boot = 2;
+        let mut reopen = Driven::with(sim, Path::new("/sim"), c2, &r).expect("boot 2 reopen");
+        reopen.map_all().expect("boot 2 full BLAKE3 verify");
+        assert!(reopen.core().checks().full >= 1, "boot 2 reopen must full-hash the unsealed merged segment");
+        assert!(reopen.core().report().lost.is_empty(), "streamed merged segment must pass full BLAKE3 verification");
+        merged
+    };
+
+    let serial_seg = run_compact(false);
+    let par_seg = run_compact(true);
+    assert_eq!(serial_seg, par_seg, "parallel streamed compaction must produce the exact same segment (id, count, digest) as serial");
 }

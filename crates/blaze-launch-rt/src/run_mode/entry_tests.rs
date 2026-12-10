@@ -170,3 +170,52 @@ fn a_guest_unwind_with_foreign_canary_is_caught_at_the_entry_boundary() {
     assert!(DROPPED.load(Ordering::Relaxed), "phase 2 unwinding must run guest destructors before stopping at call_entry");
     assert!(!CLEANUP_CALLED.load(Ordering::Relaxed), "call_entry must not invoke _Unwind_DeleteException on a guest panic");
 }
+
+/// Causal proof (Bug 2 / Rule 23): `should_use_large_entry_thread` triggers on an 8 MiB main
+/// stack (macOS default) for `CMain`/`Unit`/`Hosted`, respects `Comptime` and `force_main`,
+/// and `run_with_jit_stack` provides >10 MiB of live recursive stack frames without overflowing
+/// an 8 MiB stack!
+#[test]
+fn jit_stack_headroom_policy_and_deep_large_frame_execution() {
+    use super::{
+        ComptimeArgs, JIT_ENTRY_STACK_BYTES, JIT_MIN_STACK_BYTES, run_on_tiny_stack,
+        run_with_jit_stack, should_use_large_entry_thread,
+    };
+
+    const MACOS_DEFAULT_STACK: usize = 8 << 20;
+    assert!(should_use_large_entry_thread(&Handed::CMain, Some(MACOS_DEFAULT_STACK), false));
+    assert!(should_use_large_entry_thread(&Handed::Unit, Some(MACOS_DEFAULT_STACK), false));
+    assert!(!should_use_large_entry_thread(&Handed::CMain, Some(JIT_ENTRY_STACK_BYTES), false));
+    assert!(!should_use_large_entry_thread(&Handed::CMain, Some(JIT_MIN_STACK_BYTES), false));
+    assert!(!should_use_large_entry_thread(&Handed::CMain, Some(MACOS_DEFAULT_STACK), true));
+    // SAFETY: zero-length comptime args for decision check only (never dereferenced).
+    let comptime = Handed::Comptime(unsafe { ComptimeArgs::new(0, core::ptr::null()) });
+    assert!(!should_use_large_entry_thread(&comptime, Some(MACOS_DEFAULT_STACK), false));
+
+    // Recursive function allocating 64 KiB per frame across 192 levels = 12 MiB of live stack,
+    // which would deterministically blow macOS's 8 MiB main stack (`si_addr == sp`).
+    #[inline(never)]
+    fn deep_stack_sum(depth: usize, seed: u64) -> u64 {
+        let mut buf = [0u8; 64 * 1024];
+        let idx = depth % buf.len();
+        buf[idx] = u8::try_from((seed.wrapping_add(u64::try_from(depth).unwrap_or(0))) & 0xff).unwrap_or(0);
+        let here = core::hint::black_box(u64::from(buf[idx]));
+        if depth == 0 {
+            here
+        } else {
+            here.wrapping_add(deep_stack_sum(depth - 1, seed.wrapping_add(1)))
+        }
+    }
+
+    // Run from a deliberately tiny 1 MiB thread so `run_with_jit_stack` MUST promote onto a
+    // 64 MiB stack thread on BOTH macOS and Linux!
+    let result = run_on_tiny_stack(|| {
+        run_with_jit_stack(true, || {
+            let got = deep_stack_sum(192, 7);
+            assert!(got > 0);
+            got
+        })
+        .expect("64 MiB JIT stack thread must start")
+    });
+    assert!(result > 0);
+}

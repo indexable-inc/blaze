@@ -929,7 +929,9 @@ pub struct LazyProgram<'n, S: NamesSource<'n> = &'n Names<'n>> {
     /// `InternalBindings`; the rule is seam_rules.rs's, shared with the whole program).
     internal_bindings: RefCell<front_end::InternalBindings<'n>>,
     /// Root crate indices defining this program's link closure for same-program export binding
-    /// (`front.index.scope()` over solved names; `{0} ∪ lang_crates` over per-program records).
+    /// (`front.index.scope()` over solved names; `{0}` over per-program records so unlinked
+    /// sysroot slots in `lang_crates` — such as toolchain `bstd` on a Rust-edition program in a
+    /// mixed-edition workspace — never leak into the program's link closure).
     export_roots: Covariant<'n, CapVec<usize>>,
     /// Explicitly injected host runtime shim crate indices (empty by default; `[shim_idx]` for
     /// self-compiled proc-macros) whose strong `#[no_mangle]` / `#[export_name]` exports
@@ -1083,12 +1085,24 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             *slot = (item, found.map(checker_of));
         }
         let mut export_roots = with alloc = alloc {
-            let mut roots = Covariant::new(CapVec::with_capacity(front.index.scope().len().saturating_add(1)), alloc);
-            roots.extend_from_slice(front.index.scope());
-            if seeded_heads && front.names.crate_count() > 0 && !roots.contains(&0) {
-                roots.push(0);
+            if seeded_heads {
+                // Over per-program records, crate 0 is the program's owner crate (`start.rs:166`),
+                // while `front.index.scope()` is `lang_crates` (which includes every loaded sysroot
+                // slot, e.g. toolchain `bstd` even when crate 0 is Rust-edition and never links it).
+                // Walking from `{0}` follows the program's actual extern prelude and `extern crate`
+                // edges without pulling in unlinked sysroot crates (preventing duplicate `blaze-sys`
+                // `#[no_mangle]` exports in workspaces that build both workspace `blaze-sys` and
+                // `#![no_std]` `edition = "blaze-2026.11"` crates).
+                let mut roots = Covariant::new(CapVec::with_capacity(1), alloc);
+                if front.names.crate_count() > 0 {
+                    roots.push(0);
+                }
+                roots
+            } else {
+                let mut roots = Covariant::new(CapVec::with_capacity(front.index.scope().len()), alloc);
+                roots.extend_from_slice(front.index.scope());
+                roots
             }
-            roots
         };
         export_roots.sort_unstable();
         dedup_sorted(&mut export_roots);

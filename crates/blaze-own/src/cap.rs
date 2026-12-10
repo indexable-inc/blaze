@@ -31,8 +31,8 @@ use core::{
     hash::{Hash, Hasher},
     iter::FusedIterator,
     marker::PhantomData,
-    mem::{self, DropGuard, ManuallyDrop, align_of, size_of},
-    ops::{Deref, DerefMut, Index, IndexMut, RangeBounds},
+    mem::{self, DropGuard, ManuallyDrop, MaybeUninit, align_of, size_of},
+    ops::{Bound, Deref, DerefMut, Index, IndexMut, RangeBounds},
     ptr::{self, NonNull},
     slice::{self, SliceIndex},
     str,
@@ -51,6 +51,7 @@ use crate::{
     planted::{NoPlant, Planted},
     segs,
     soa::{CloneColumns, ColumnAt, Columns, Iter as SoaIter},
+    sorted::{self, NotSorted},
     unmanaged_soa::RawSoa,
     vec::{Refused, out_of_bounds},
 };
@@ -132,6 +133,491 @@ impl<T, F: FnMut(T)> Drop for DrainFnGuard<T, F> {
         }
     }
 }
+
+/// Zero-stored-allocator bit-packed boolean column.
+///
+/// The unused high bits of the final word stay zero so word-wide operations can read every word.
+#[blaze::linear]
+#[repr(transparent)]
+pub struct BitCol {
+    tags: SmallTagCol<1>,
+}
+
+impl BitCol {
+    pub const fn new() -> Self {
+        Self { tags: SmallTagCol::new() }
+    }
+
+    pub fn try_with_capacity(bits: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { tags: SmallTagCol::try_with_capacity_for(bits, "BitCol")? })
+    }
+
+    #[track_caller]
+    pub fn with_capacity(bits: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(bits) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    pub fn try_from_elem(val: bool, len: usize) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let len_idx = packed_col_len("BitCol", 0, len)?;
+        let word_count = len.div_ceil(64);
+        let fill = if val { u64::MAX } else { 0 };
+        let mut words = CompactVec::try_from_elem(fill, word_count)?;
+        let tail = len % 64;
+        if val && tail != 0 {
+            words.as_mut_slice()[word_count - 1] = u64::MAX >> (64 - tail);
+        }
+        Ok(Self { tags: SmallTagCol { words, len: len_idx } })
+    }
+
+    #[track_caller]
+    pub fn from_elem(val: bool, len: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_from_elem(val, len) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tags.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty()
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.tags.capacity()
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.tags.words()
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<bool> {
+        self.tags.get(i).map(|tag| tag != 0)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn set(#[blaze::consumes] &mut self, i: usize, val: bool) {
+        assert!(i < self.len(), "BitCol::set: index {i} out of bounds for len {}", self.len());
+        self.tags.set_in_bounds(i, u8::from(val));
+    }
+
+    #[inline]
+    pub fn try_push(#[blaze::consumes] &mut self, val: bool) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.tags.try_push_tag(u8::from(val), "BitCol")
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn push(#[blaze::consumes] &mut self, val: bool) using alloc: Alloc<'_> {
+        if let Err(failure) = self.try_push(val) {
+            fail_in(failure, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<bool> {
+        self.tags.pop().map(|tag| tag != 0)
+    }
+
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.tags.try_reserve_for(additional, "BitCol")
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        if let Err(failure) = self.try_reserve(additional) {
+            fail_in(failure, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn clear(#[blaze::consumes] &mut self) {
+        self.tags.clear();
+    }
+
+    #[inline]
+    pub fn truncate(#[blaze::consumes] &mut self, new_len: usize) {
+        self.tags.truncate(new_len);
+    }
+
+    pub fn count_ones(&self) -> usize {
+        self.words().iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    pub fn count_zeros(&self) -> usize {
+        self.len() - self.count_ones()
+    }
+
+    /// Visits the ascending indices of set bits, skipping zero words.
+    pub fn ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words().iter().copied().enumerate().flat_map(|(i, mut word)| {
+            core::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                Some(i * 64 + bit)
+            })
+        })
+    }
+
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ones()
+    }
+
+    #[track_caller]
+    pub fn and_with(#[blaze::consumes] &mut self, other: &Self) {
+        assert_eq!(self.len(), other.len(), "BitCol::and_with: length mismatch");
+        for (lhs, rhs) in self.tags.words.as_mut_slice().iter_mut().zip(other.words()) {
+            *lhs &= *rhs;
+        }
+    }
+
+    #[track_caller]
+    pub fn or_with(#[blaze::consumes] &mut self, other: &Self) {
+        assert_eq!(self.len(), other.len(), "BitCol::or_with: length mismatch");
+        for (lhs, rhs) in self.tags.words.as_mut_slice().iter_mut().zip(other.words()) {
+            *lhs |= *rhs;
+        }
+    }
+
+    #[inline]
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { tags: self.tags.try_clone_in()? })
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self { tags: self.tags.clone_in() }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { tags } = self;
+        tags.free();
+    }
+}
+
+impl PartialEq for BitCol {
+    fn eq(&self, other: &Self) -> bool {
+        self.tags == other.tags
+    }
+}
+
+impl Eq for BitCol {}
+
+impl core::fmt::Debug for BitCol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BitCol")
+            .field("len", &self.len())
+            .field("ones", &self.count_ones())
+            .finish()
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for BitCol {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { tags } = self;
+        tags.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Bump<'a>> for BitCol {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { tags } = self;
+        tags.drop_with(cx);
+    }
+}
+
+impl<'a> DropWith<Arena<'a>> for BitCol {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { tags } = self;
+        tags.drop_with(cx);
+    }
+}
+
+/// Zero-stored-allocator column of packed 1-, 2-, or 4-bit tags.
+#[blaze::linear]
+pub struct SmallTagCol<const BITS: u32> {
+    words: CompactVec<u64>,
+    len: u32,
+}
+
+fn packed_col_len(what: &'static str, len: u32, additional: usize) -> Result<u32, AllocFailure> {
+    u32::try_from(additional)
+        .ok()
+        .and_then(|additional| len.checked_add(additional))
+        .ok_or(AllocFailure::CapacityOverflow { what, len: len as usize, additional })
+}
+
+impl<const BITS: u32> SmallTagCol<BITS> {
+    const VALID_BITS: () = assert!(
+        BITS == 1 || BITS == 2 || BITS == 4,
+        "SmallTagCol: BITS must be 1, 2, or 4"
+    );
+
+    pub const TAGS_PER_WORD: usize = {
+        let () = Self::VALID_BITS;
+        (64 / BITS) as usize
+    };
+
+    pub const MAX_TAG: u8 = {
+        let () = Self::VALID_BITS;
+        (1u8 << BITS) - 1
+    };
+
+    pub const fn new() -> Self {
+        let () = Self::VALID_BITS;
+        Self { words: CompactVec::new(), len: 0 }
+    }
+
+    fn try_with_capacity_for(tags: usize, what: &'static str) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        packed_col_len(what, 0, tags)?;
+        let words = CompactVec::try_with_capacity(tags.div_ceil(Self::TAGS_PER_WORD))?;
+        Ok(Self { words, len: 0 })
+    }
+
+    pub fn try_with_capacity(tags: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Self::try_with_capacity_for(tags, "SmallTagCol")
+    }
+
+    #[track_caller]
+    pub fn with_capacity(tags: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(tags) {
+            Ok(col) => col,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.words.capacity().saturating_mul(Self::TAGS_PER_WORD).min(u32::MAX as usize)
+    }
+
+    #[inline]
+    pub fn words(&self) -> &[u64] {
+        self.words.as_slice()
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<u8> {
+        if i >= self.len() {
+            return None;
+        }
+        let shift = (i % Self::TAGS_PER_WORD) as u32 * BITS;
+        Some(((self.words[i / Self::TAGS_PER_WORD] >> shift) as u8) & Self::MAX_TAG)
+    }
+
+    #[inline]
+    fn set_in_bounds(&mut self, i: usize, tag: u8) {
+        let shift = (i % Self::TAGS_PER_WORD) as u32 * BITS;
+        let mask = u64::from(Self::MAX_TAG) << shift;
+        let word = &mut self.words[i / Self::TAGS_PER_WORD];
+        *word = (*word & !mask) | (u64::from(tag) << shift);
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn set(#[blaze::consumes] &mut self, i: usize, tag: u8) {
+        assert!(i < self.len(), "SmallTagCol::set: index {i} out of bounds for len {}", self.len());
+        assert!(tag <= Self::MAX_TAG, "SmallTagCol::set: tag {tag} out of range");
+        self.set_in_bounds(i, tag);
+    }
+
+    #[inline]
+    fn try_push_tag(&mut self, tag: u8, what: &'static str) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let next_len = packed_col_len(what, self.len, 1)?;
+        let i = self.len();
+        let lane = i % Self::TAGS_PER_WORD;
+        if lane == 0 {
+            self.words.try_push(u64::from(tag)).map_err(|refused| refused.why)?;
+        } else {
+            self.words[i / Self::TAGS_PER_WORD] |= u64::from(tag) << (lane as u32 * BITS);
+        }
+        self.len = next_len;
+        Ok(())
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn try_push(#[blaze::consumes] &mut self, tag: u8) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        assert!(tag <= Self::MAX_TAG, "SmallTagCol::push: tag {tag} out of range");
+        self.try_push_tag(tag, "SmallTagCol")
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn push(#[blaze::consumes] &mut self, tag: u8) using alloc: Alloc<'_> {
+        if let Err(failure) = self.try_push(tag) {
+            fail_in(failure, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn pop(#[blaze::consumes] &mut self) -> Option<u8> {
+        let last = self.len().checked_sub(1)?;
+        let tag = self.get(last);
+        self.truncate(last);
+        tag
+    }
+
+    #[inline]
+    fn try_reserve_for(&mut self, additional: usize, what: &'static str) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let len = packed_col_len(what, self.len, additional)? as usize;
+        let words = len.div_ceil(Self::TAGS_PER_WORD);
+        let additional_words = words - self.words.len();
+        self.words.try_reserve(additional_words)
+    }
+
+    #[inline]
+    pub fn try_reserve(&mut self, additional: usize) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        self.try_reserve_for(additional, "SmallTagCol")
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn reserve(&mut self, additional: usize) using alloc: Alloc<'_> {
+        if let Err(failure) = self.try_reserve(additional) {
+            fail_in(failure, &alloc);
+        }
+    }
+
+    #[inline]
+    pub fn clear(#[blaze::consumes] &mut self) {
+        self.words.clear();
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn truncate(#[blaze::consumes] &mut self, new_len: usize) {
+        if new_len >= self.len() {
+            return;
+        }
+        let words = new_len.div_ceil(Self::TAGS_PER_WORD);
+        self.words.truncate(words);
+        let tail_bits = (new_len % Self::TAGS_PER_WORD) as u32 * BITS;
+        if tail_bits != 0 {
+            self.words[words - 1] &= u64::MAX >> (64 - tail_bits);
+        }
+        self.len = new_len as u32;
+    }
+
+    #[inline]
+    pub fn try_clone_in(&self) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { words: self.words.try_clone_in()?, len: self.len })
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
+        Self { words: self.words.clone_in(), len: self.len }
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { words, .. } = self;
+        words.free();
+    }
+}
+
+impl<const BITS: u32> PartialEq for SmallTagCol<BITS> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.words() == other.words()
+    }
+}
+
+impl<const BITS: u32> Eq for SmallTagCol<BITS> {}
+
+impl<const BITS: u32> core::fmt::Debug for SmallTagCol<BITS> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SmallTagCol")
+            .field("bits", &BITS)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl<'a, const BITS: u32> DropWith<Alloc<'a>> for SmallTagCol<BITS> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { words, .. } = self;
+        words.drop_with(cx);
+    }
+}
+
+impl<'a, const BITS: u32> DropWith<Bump<'a>> for SmallTagCol<BITS> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { words, .. } = self;
+        words.drop_with(cx);
+    }
+}
+
+impl<'a, const BITS: u32> DropWith<Arena<'a>> for SmallTagCol<BITS> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { words, .. } = self;
+        words.drop_with(cx);
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<BitCol>() == 24);
+    assert!(size_of::<SmallTagCol<2>>() == 24);
+};
 
 /// Zero-stored-allocator capability-threaded vector parameterized by index width `I: LenIdx`.
 ///
@@ -559,6 +1045,40 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         self.raw.truncate(0);
     }
 
+    /// Keeps the elements accepted by `keep` in order. If a predicate or destructor panics,
+    /// the elements it has yet to visit remain in the vector.
+    fn retain_mut(&mut self, mut keep: impl FnMut(&mut T) -> bool) {
+        let len = self.raw.len();
+        let base = self.raw.as_mut_ptr();
+        self.raw.len = I::ZERO;
+        let mut walk = DropGuard::new((0usize, 0usize), |(read, write)| {
+            let rest = len - read;
+            if read != write && rest != 0 {
+                // SAFETY: the unvisited suffix is initialized and fits over the gap.
+                unsafe { ptr::copy(base.add(read), base.add(write), rest) };
+            }
+            self.raw.len = I::from_usize(write + rest).unwrap();
+        });
+        while walk.0 < len {
+            let (read, write) = *walk;
+            // SAFETY: `read` is the index of the next initialized element.
+            let current = unsafe { base.add(read) };
+            // SAFETY: the current element is initialized and exclusively borrowed.
+            if keep(unsafe { &mut *current }) {
+                if read != write {
+                    // SAFETY: `write < read` and the destination is uninitialized.
+                    unsafe { ptr::copy_nonoverlapping(current, base.add(write), 1) };
+                }
+                walk.0 += 1;
+                walk.1 += 1;
+            } else {
+                walk.0 += 1;
+                // SAFETY: the element was removed from the initialized suffix before its drop.
+                unsafe { ptr::drop_in_place(current) };
+            }
+        }
+    }
+
     /// Drops all elements and releases the backing allocation, leaving an empty vector.
     #[inline]
     pub fn clear_and_free(#[blaze::consumes] &mut self) using alloc: Alloc<'_> {
@@ -848,6 +1368,27 @@ impl<T, I: LenIdx> VecIdx<T, I> {
             let elem = unsafe { drain.ptr.as_ptr().add(idx).read() };
             elem.drop_with(&mut *drain.cx);
         }
+    }
+}
+
+impl<T, I: LenIdx> VecIdx<MaybeUninit<T>, I> {
+    fn try_with_uninit_len(len: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        let mut slots = Self::try_with_capacity(len)?;
+        slots.raw.len = I::from_usize(len).expect("length fits reserved capacity");
+        Ok(slots)
+    }
+
+    /// Reinterprets the vector as initialized elements in O(1) without copying.
+    ///
+    /// # Safety
+    ///
+    /// Every element in `0..self.len()` must hold an initialized `T`.
+    #[inline]
+    #[blaze::consumes]
+    pub unsafe fn assume_init(self) -> VecIdx<T, I> {
+        let Self { raw } = self;
+        let ptr = I::Ptr::<T>::from_non_null(raw.ptr_non_null().cast());
+        VecIdx { raw: RawParts { ptr, len: raw.len, cap: raw.cap, _owns: PhantomData } }
     }
 }
 
@@ -4373,6 +4914,680 @@ impl<'a, T: Ord> DropWith<Arena<'a>> for Heap4<T> {
 }
 
 // =================================================================================================
+// Buckets<T, K> — fixed partitions in one backing allocation
+// =================================================================================================
+
+/// Fixed-count buckets stored consecutively in one allocation.
+#[blaze::linear]
+#[blaze::holds]
+pub struct Buckets<T, const K: usize> {
+    items: CompactVec<T>,
+    ends: [u32; K],
+}
+
+impl<T, const K: usize> Buckets<T, K> {
+    pub const fn new() -> Self {
+        Self { items: CompactVec::new(), ends: [0; K] }
+    }
+
+    /// Counts and scatters items in two passes, preserving order within each bucket.
+    #[track_caller]
+    pub fn try_from_tagged_slice(pairs: &[(usize, T)]) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        let mut counts = crate::buckets::BucketCounts::new();
+        for &(bucket, _) in pairs {
+            counts.try_inc(bucket)?;
+        }
+        let writer = BucketWriter::try_begin(counts)?;
+        let mut guard = crate::LinearGuard::new(writer, |writer| writer.drop_with(alloc));
+        for (bucket, item) in pairs {
+            guard.push(*bucket, item.clone());
+        }
+        Ok(crate::LinearGuard::dismiss(guard).finish())
+    }
+
+    #[track_caller]
+    pub fn from_tagged_slice(pairs: &[(usize, T)]) -> Self
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        match Self::try_from_tagged_slice(pairs) {
+            Ok(buckets) => buckets,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    pub const fn num_buckets(&self) -> usize {
+        K
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[track_caller]
+    pub fn bucket(&self, k: usize) -> &[T] {
+        &self.items[bucket_bounds(&self.ends, k)]
+    }
+
+    #[track_caller]
+    pub fn bucket_mut(#[blaze::consumes] &mut self, k: usize) -> &mut [T] {
+        let range = bucket_bounds(&self.ends, k);
+        &mut self.items[range]
+    }
+
+    pub fn as_slice(&self) -> &[T] {
+        self.items.as_slice()
+    }
+
+    pub fn as_mut_slice(#[blaze::consumes] &mut self) -> &mut [T] {
+        self.items.as_mut_slice()
+    }
+
+    pub const fn ends(&self) -> &[u32; K] {
+        &self.ends
+    }
+
+    pub fn iter(&self) -> crate::lists::Iter<'_, T> {
+        crate::lists::Iter::over(self.as_slice(), &self.ends)
+    }
+
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
+    #[blaze::consumes]
+    pub fn free_elements_with<'a>(self)
+    using alloc: Alloc<'a>
+    where
+        T: DropWith<Alloc<'a>>,
+    {
+        let Self { items, .. } = self;
+        items.drop_with_alloc_elems(alloc);
+    }
+}
+
+#[track_caller]
+fn bucket_bounds(ends: &[u32], k: usize) -> core::ops::Range<usize> {
+    let end = ends[k] as usize;
+    let start = if k == 0 { 0 } else { ends[k - 1] as usize };
+    start..end
+}
+
+impl<T: core::fmt::Debug, const K: usize> core::fmt::Debug for Buckets<T, K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Alloc<'a>> for Buckets<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { items, .. } = self;
+        items.drop_with(cx);
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Bump<'a>> for Buckets<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { items, .. } = self;
+        items.drop_with(cx);
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Arena<'a>> for Buckets<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { items, .. } = self;
+        items.drop_with(cx);
+    }
+}
+
+/// Scatters items directly into the final slots of a fixed set of buckets.
+#[blaze::linear]
+#[blaze::holds]
+pub struct BucketWriter<T, const K: usize> {
+    slots: CompactVec<MaybeUninit<T>>,
+    write_at: [u32; K],
+    ends: [u32; K],
+}
+
+impl<T, const K: usize> BucketWriter<T, K> {
+    pub fn try_begin(counts: crate::buckets::BucketCounts<K>) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_> {
+        let mut write_at = [0; K];
+        let mut ends = [0; K];
+        let mut total = 0u32;
+        for (k, &count) in counts.counts().iter().enumerate() {
+            write_at[k] = total;
+            total = total.checked_add(count).ok_or(AllocFailure::CapacityOverflow {
+                what: "Buckets items",
+                len: total as usize,
+                additional: count as usize,
+            })?;
+            ends[k] = total;
+        }
+        let slots = CompactVec::try_with_uninit_len(total as usize)?;
+        Ok(Self { slots, write_at, ends })
+    }
+
+    #[track_caller]
+    pub fn begin(counts: crate::buckets::BucketCounts<K>) -> Self using alloc: Alloc<'_> {
+        match Self::try_begin(counts) {
+            Ok(writer) => writer,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    #[track_caller]
+    pub fn push(#[blaze::consumes] &mut self, bucket: usize, #[blaze::consumes] item: T) {
+        let pos = self.write_at[bucket];
+        assert!(pos < self.ends[bucket], "BucketWriter::push: bucket {bucket} is full");
+        self.slots[pos as usize].write(item);
+        self.write_at[bucket] = pos + 1;
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.write_at == self.ends
+    }
+
+    /// Returns the writer unchanged if any bucket is still underfilled.
+    #[blaze::consumes]
+    pub fn try_finish(self) -> Result<Buckets<T, K>, Self> {
+        if !self.is_complete() {
+            return Err(self);
+        }
+        let Self { slots, ends, .. } = self;
+        // SAFETY: Every bucket reached its promised end, initializing every slot.
+        let items = unsafe { slots.assume_init() };
+        Ok(Buckets { items, ends })
+    }
+
+    #[track_caller]
+    #[blaze::consumes]
+    pub fn finish(self) -> Buckets<T, K> using alloc: Alloc<'_> {
+        match self.try_finish() {
+            Ok(buckets) => buckets,
+            Err(writer) => {
+                writer.abort();
+                panic!("BucketWriter::finish: not all buckets reached their promised count");
+            }
+        }
+    }
+
+    #[blaze::consumes]
+    pub fn abort(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
+    #[inline]
+    fn drop_written(slots: &mut [MaybeUninit<T>], write_at: &[u32; K], ends: &[u32; K]) {
+        if !mem::needs_drop::<T>() {
+            return;
+        }
+        let ptr = slots.as_mut_ptr().cast::<T>();
+        let drop_bucket = |k| {
+            let start = bucket_bounds(ends, k).start;
+            let len = write_at[k] as usize - start;
+            // SAFETY: The writer initialized exactly this prefix of bucket k. Each bucket
+            // is visited once, and the slice drop also tears down the tail on unwind.
+            unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(ptr.add(start), len)) };
+        };
+        let mut remaining = DropGuard::new(0..K, |rest| rest.for_each(drop_bucket));
+        for k in &mut *remaining {
+            drop_bucket(k);
+        }
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Alloc<'a>> for BucketWriter<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        let _dealloc = DeallocGuard {
+            ptr: raw.ptr_non_null().cast(),
+            layout: raw.current_layout(),
+            alloc: cx,
+        };
+        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Bump<'a>> for BucketWriter<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Bump<'a>) {
+        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+    }
+}
+
+impl<'a, T, const K: usize> DropWith<Arena<'a>> for BucketWriter<T, K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, _cx: Arena<'a>) {
+        let Self { slots: VecIdx { mut raw }, write_at, ends } = self;
+        Self::drop_written(raw.as_mut_slice(), &write_at, &ends);
+    }
+}
+
+// =================================================================================================
+// FlatMap and FlatSet — ordered collections backed by one compact vector
+// =================================================================================================
+
+/// A map with strictly increasing keys. Lookup takes logarithmic time, and insertion and
+/// removal may shift the entries after the affected key.
+#[blaze::linear]
+#[must_use]
+pub struct FlatMap<K, V> {
+    entries: CompactVec<(K, V)>,
+}
+
+impl<K, V> FlatMap<K, V> {
+    pub const fn new() -> Self {
+        Self { entries: CompactVec::new() }
+    }
+
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { entries: CompactVec::try_with_capacity(capacity)? })
+    }
+
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        Self { entries: CompactVec::with_capacity(capacity) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn iter(&self) -> sorted::Iter<'_, K, V> {
+        sorted::Iter::over(self.as_slice())
+    }
+
+    pub fn iter_mut(&mut self) -> sorted::IterMut<'_, K, V> {
+        sorted::IterMut::over(self.entries.as_mut_slice())
+    }
+
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> + ExactSizeIterator + '_ {
+        self.iter().map(|(key, _)| key)
+    }
+
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &V> + ExactSizeIterator + '_ {
+        self.iter().map(|(_, value)| value)
+    }
+
+    pub fn as_slice(&self) -> &[(K, V)] {
+        self.entries.as_slice()
+    }
+
+    #[blaze::consumes]
+    pub fn into_vec(self) -> CompactVec<(K, V)> {
+        let Self { entries } = self;
+        entries
+    }
+
+    pub fn first_key_value(&self) -> Option<(&K, &V)> {
+        self.iter().next()
+    }
+
+    pub fn last_key_value(&self) -> Option<(&K, &V)> {
+        self.iter().next_back()
+    }
+
+    pub fn pop_first(&mut self) -> Option<(K, V)> {
+        if self.is_empty() { None } else { Some(self.entries.remove_shift(0)) }
+    }
+
+    pub fn pop_last(&mut self) -> Option<(K, V)> {
+        self.entries.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        self.entries.retain_mut(|(key, value)| keep(key, value));
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { entries } = self;
+        entries.free();
+    }
+}
+
+impl<K: Ord, V> FlatMap<K, V> {
+    /// Takes over a strictly increasing vector. On an ordering error, frees the vector using
+    /// the capability that allocated it.
+    pub fn from_sorted(#[blaze::consumes] entries: CompactVec<(K, V)>) -> Result<Self, NotSorted>
+    using alloc: Alloc<'_> {
+        if let Some(error) = sorted::first_unsorted(entries.as_slice()) {
+            entries.free();
+            return Err(error);
+        }
+        Ok(Self { entries })
+    }
+
+    pub fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.get_key_value(key).map(|(_, value)| value)
+    }
+
+    pub fn get_mut<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+    {
+        let at = sorted::search(self.as_slice(), key).ok()?;
+        Some(&mut self.entries[at].1)
+    }
+
+    pub fn get_key_value<Q: Ord + ?Sized>(&self, key: &Q) -> Option<(&K, &V)>
+    where
+        K: Borrow<Q>,
+    {
+        let at = sorted::search(self.as_slice(), key).ok()?;
+        let (key, value) = &self.entries[at];
+        Some((key, value))
+    }
+
+    pub fn contains_key<Q: Ord + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        sorted::search(self.as_slice(), key).is_ok()
+    }
+
+    /// On allocation failure, returns the key and value and leaves the map unchanged.
+    pub fn try_insert(&mut self, key: K, value: V) -> Result<Option<V>, Refused<(K, V)>>
+    using alloc: Alloc<'_> {
+        match sorted::search(self.as_slice(), &key) {
+            Ok(at) => Ok(Some(mem::replace(&mut self.entries[at].1, value))),
+            Err(at) => self.entries.try_insert_shift(at, (key, value)).map(|()| None),
+        }
+    }
+
+    #[track_caller]
+    pub fn insert(&mut self, key: K, value: V) -> Option<V> using alloc: Alloc<'_> {
+        match self.try_insert(key, value) {
+            Ok(old) => old,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    pub fn remove<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+    {
+        self.remove_entry(key).map(|(_, value)| value)
+    }
+
+    pub fn remove_entry<Q: Ord + ?Sized>(&mut self, key: &Q) -> Option<(K, V)>
+    where
+        K: Borrow<Q>,
+    {
+        let at = sorted::search(self.as_slice(), key).ok()?;
+        Some(self.entries.remove_shift(at))
+    }
+
+    pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> sorted::Iter<'_, K, V>
+    where
+        K: Borrow<Q>,
+    {
+        let entries = self.as_slice();
+        sorted::Iter::over(&entries[sorted::range_of(entries, range)])
+    }
+}
+
+impl<'a, K, V> DropWith<Alloc<'a>> for FlatMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { entries } = self;
+        entries.drop_with(cx);
+    }
+}
+
+impl<'a, K, V> DropWith<Bump<'a>> for FlatMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { entries } = self;
+        entries.drop_with(cx);
+    }
+}
+
+impl<'a, K, V> DropWith<Arena<'a>> for FlatMap<K, V> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { entries } = self;
+        entries.drop_with(cx);
+    }
+}
+
+impl<K: core::fmt::Debug, V: core::fmt::Debug> core::fmt::Debug for FlatMap<K, V> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
+    }
+}
+
+/// A set with strictly increasing values. It has the same lookup and movement costs as
+/// [`FlatMap`].
+#[blaze::linear]
+#[must_use]
+pub struct FlatSet<K> {
+    values: CompactVec<K>,
+}
+
+impl<K> FlatSet<K> {
+    pub const fn new() -> Self {
+        Self { values: CompactVec::new() }
+    }
+
+    pub fn try_with_capacity(capacity: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'_> {
+        Ok(Self { values: CompactVec::try_with_capacity(capacity)? })
+    }
+
+    #[track_caller]
+    pub fn with_capacity(capacity: usize) -> Self using alloc: Alloc<'_> {
+        Self { values: CompactVec::with_capacity(capacity) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn iter(&self) -> slice::Iter<'_, K> {
+        self.as_slice().iter()
+    }
+
+    pub fn as_slice(&self) -> &[K] {
+        self.values.as_slice()
+    }
+
+    #[blaze::consumes]
+    pub fn into_vec(self) -> CompactVec<K> {
+        let Self { values } = self;
+        values
+    }
+
+    pub fn first(&self) -> Option<&K> {
+        self.as_slice().first()
+    }
+
+    pub fn last(&self) -> Option<&K> {
+        self.as_slice().last()
+    }
+
+    pub fn pop_first(&mut self) -> Option<K> {
+        if self.is_empty() { None } else { Some(self.values.remove_shift(0)) }
+    }
+
+    pub fn pop_last(&mut self) -> Option<K> {
+        self.values.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.values.clear();
+    }
+
+    pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
+        self.values.retain_mut(|value| keep(value));
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        let Self { values } = self;
+        values.free();
+    }
+}
+
+impl<K: Ord> FlatSet<K> {
+    /// Takes over a strictly increasing vector. On an ordering error, frees the vector using
+    /// the capability that allocated it.
+    pub fn from_sorted(#[blaze::consumes] values: CompactVec<K>) -> Result<Self, NotSorted>
+    using alloc: Alloc<'_> {
+        if let Some(at) = values.as_slice().windows(2).position(|pair| pair[0] >= pair[1]) {
+            values.free();
+            return Err(NotSorted { at: at + 1 });
+        }
+        Ok(Self { values })
+    }
+
+    fn find<Q: Ord + ?Sized>(&self, value: &Q) -> Result<usize, usize>
+    where
+        K: Borrow<Q>,
+    {
+        self.as_slice().binary_search_by(|held| held.borrow().cmp(value))
+    }
+
+    pub fn get<Q: Ord + ?Sized>(&self, value: &Q) -> Option<&K>
+    where
+        K: Borrow<Q>,
+    {
+        let at = self.find(value).ok()?;
+        Some(&self.values[at])
+    }
+
+    pub fn contains<Q: Ord + ?Sized>(&self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.find(value).is_ok()
+    }
+
+    /// On allocation failure, returns the value and leaves the set unchanged.
+    pub fn try_insert(&mut self, value: K) -> Result<bool, Refused<K>> using alloc: Alloc<'_> {
+        match self.find(&value) {
+            Ok(_) => Ok(false),
+            Err(at) => self.values.try_insert_shift(at, value).map(|()| true),
+        }
+    }
+
+    #[track_caller]
+    pub fn insert(&mut self, value: K) -> bool using alloc: Alloc<'_> {
+        match self.try_insert(value) {
+            Ok(inserted) => inserted,
+            Err(refused) => fail_in(refused.why, &alloc),
+        }
+    }
+
+    pub fn remove<Q: Ord + ?Sized>(&mut self, value: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        self.take(value).is_some()
+    }
+
+    pub fn take<Q: Ord + ?Sized>(&mut self, value: &Q) -> Option<K>
+    where
+        K: Borrow<Q>,
+    {
+        let at = self.find(value).ok()?;
+        Some(self.values.remove_shift(at))
+    }
+
+    pub fn range<Q: Ord + ?Sized, R: RangeBounds<Q>>(&self, range: R) -> slice::Iter<'_, K>
+    where
+        K: Borrow<Q>,
+    {
+        let values = self.as_slice();
+        let start = match range.start_bound() {
+            Bound::Included(value) => values.partition_point(|held| held.borrow() < value),
+            Bound::Excluded(value) => values.partition_point(|held| held.borrow() <= value),
+            Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(value) => values.partition_point(|held| held.borrow() <= value),
+            Bound::Excluded(value) => values.partition_point(|held| held.borrow() < value),
+            Bound::Unbounded => values.len(),
+        };
+        values[start..end.max(start)].iter()
+    }
+}
+
+impl<'a, K> DropWith<Alloc<'a>> for FlatSet<K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { values } = self;
+        values.drop_with(cx);
+    }
+}
+
+impl<'a, K> DropWith<Bump<'a>> for FlatSet<K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { values } = self;
+        values.drop_with(cx);
+    }
+}
+
+impl<'a, K> DropWith<Arena<'a>> for FlatSet<K> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { values } = self;
+        values.drop_with(cx);
+    }
+}
+
+impl<K: core::fmt::Debug> core::fmt::Debug for FlatSet<K> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_set().entries(self.iter()).finish()
+    }
+}
+
+// =================================================================================================
 // Packed<T, K> — zero-stored-allocator variable-width packed byte sequence
 // =================================================================================================
 
@@ -4787,6 +6002,304 @@ impl<T> Drop for Appender<'_, T> {
 }
 
 // =================================================================================================
+// Lists<T> — flat CSR ragged rows
+// =================================================================================================
+
+/// Ragged rows stored as concatenated items and exclusive `u32` row ends.
+///
+/// The ends are non-decreasing and never exceed the number of initialized items.
+/// An open row may append items beyond the last committed end.
+#[blaze::linear]
+#[blaze::holds]
+pub struct Lists<T> {
+    items: CompactVec<T>,
+    ends: CompactVec<u32>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Lists<u64>>() == 32);
+
+impl<T> Lists<T> {
+    /// Creates an empty list of rows without allocating.
+    #[inline]
+    pub const fn new() -> Self {
+        Self { items: CompactVec::new(), ends: CompactVec::new() }
+    }
+
+    /// Creates an empty list with room for `rows` rows and `items` total elements.
+    pub fn try_with_capacity(rows: usize, items: usize) -> Result<Self, AllocFailure>
+    using alloc: Alloc<'_>
+    {
+        let items = CompactVec::try_with_capacity(items)?;
+        let guard = crate::LinearGuard::new(items, |items| items.drop_with(alloc));
+        let ends = CompactVec::try_with_capacity(rows)?;
+        Ok(Self { items: crate::LinearGuard::dismiss(guard), ends })
+    }
+
+    /// Creates an empty list with the requested capacity, panicking on overflow or OOM.
+    #[track_caller]
+    pub fn with_capacity(rows: usize, items: usize) -> Self using alloc: Alloc<'_> {
+        match Self::try_with_capacity(rows, items) {
+            Ok(lists) => lists,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    /// Number of committed rows.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    /// Number of items across committed rows.
+    #[inline]
+    pub fn items_len(&self) -> usize {
+        self.ends.last().map_or(0, |&end| end as usize)
+    }
+
+    #[inline]
+    pub fn items(&self) -> &[T] {
+        &self.items.as_slice()[..self.items_len()]
+    }
+
+    #[inline]
+    pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
+        let len = self.items_len();
+        &mut self.items.as_mut_slice()[..len]
+    }
+
+    #[inline]
+    pub fn ends(&self) -> &[u32] {
+        self.ends.as_slice()
+    }
+
+    /// Returns the row at `row`, if present.
+    #[inline]
+    pub fn get(&self, row: usize) -> Option<&[T]> {
+        let end = *self.ends.get(row)? as usize;
+        let start = if row == 0 { 0 } else { self.ends[row - 1] as usize };
+        Some(&self.items.as_slice()[start..end])
+    }
+
+    /// Returns the row at `row`, panicking if the index is out of bounds.
+    #[inline]
+    #[track_caller]
+    pub fn row(&self, row: usize) -> &[T] {
+        match self.get(row) {
+            Some(items) => items,
+            None => out_of_bounds("Lists::row", row, self.len()),
+        }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> crate::lists::Iter<'_, T> {
+        crate::lists::Iter::over(self.items(), self.ends())
+    }
+
+    /// Appends a row from an iterator. The row is committed after all items have been appended.
+    pub fn try_push_row(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
+        self.ends.try_reserve(1)?;
+        let row = self.open_row();
+        row.lists.items.try_extend_from_iter(items)?;
+        row.try_finish()
+    }
+
+    #[track_caller]
+    pub fn push_row(&mut self, items: impl IntoIterator<Item = T>) -> usize using alloc: Alloc<'_> {
+        match self.try_push_row(items) {
+            Ok(row) => row,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    /// Appends a row cloned from a slice.
+    pub fn try_push_slice(&mut self, items: &[T]) -> Result<usize, AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        self.ends.try_reserve(1)?;
+        let mut row = self.open_row();
+        row.try_extend_from_slice(items)?;
+        row.try_finish()
+    }
+
+    #[track_caller]
+    pub fn push_slice(&mut self, items: &[T]) -> usize
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        match self.try_push_slice(items) {
+            Ok(row) => row,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+
+    /// Starts appending a row without allocating. Finish the row to publish it, or drop it
+    /// to roll back the appended items.
+    #[inline]
+    pub fn open_row(#[blaze::consumes] &mut self) -> OpenRow<'_, T> {
+        self.discard_unfinished_row();
+        OpenRow { lists: self }
+    }
+
+    #[inline]
+    fn discard_unfinished_row(&mut self) {
+        let committed_len = self.items_len();
+        self.items.truncate(committed_len);
+    }
+
+    /// Drops all items and clears all rows, retaining both backing buffers.
+    pub fn clear(&mut self) {
+        self.ends.clear();
+        self.items.clear();
+    }
+
+    /// Drops all items and releases both backing buffers.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+
+    /// Tears down nested elements with the active allocator and releases both backing buffers.
+    #[inline]
+    #[blaze::consumes]
+    pub fn free_elements_with<'a>(self)
+    using alloc: Alloc<'a>
+    where
+        T: DropWith<Alloc<'a>>,
+    {
+        let Self { items, ends } = self;
+        let _guard = crate::LinearGuard::new(ends, |ends| ends.drop_with(alloc));
+        items.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl<'a, T> DropWith<Alloc<'a>> for Lists<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Alloc<'a>) {
+        let Self { items, ends } = self;
+        let _guard = crate::LinearGuard::new(ends, |ends| ends.drop_with(cx));
+        items.drop_with(cx);
+    }
+}
+
+impl<'a, T> DropWith<Bump<'a>> for Lists<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Bump<'a>) {
+        let Self { items, ends } = self;
+        ends.drop_with(cx);
+        items.drop_with(cx);
+    }
+}
+
+impl<'a, T> DropWith<Arena<'a>> for Lists<T> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: Arena<'a>) {
+        let Self { items, ends } = self;
+        ends.drop_with(cx);
+        items.drop_with(cx);
+    }
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for Lists<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// An unfinished row. Dropping it rolls back any uncommitted items.
+#[must_use]
+pub struct OpenRow<'a, T> {
+    lists: &'a mut Lists<T>,
+}
+
+impl<T> OpenRow<'_, T> {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.lists.items.len() - self.lists.items_len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn try_push(
+        #[blaze::consumes] &mut self,
+        #[blaze::consumes] item: T,
+    ) -> Result<(), Refused<T>> using alloc: Alloc<'_> {
+        self.lists.items.try_push(item)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn push(#[blaze::consumes] &mut self, #[blaze::consumes] item: T)
+    using alloc: Alloc<'_>
+    {
+        self.lists.items.push(item);
+    }
+
+    #[inline]
+    pub fn try_extend_from_slice(&mut self, items: &[T]) -> Result<(), AllocFailure>
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        self.lists.items.try_extend_from_slice(items)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn extend_from_slice(&mut self, items: &[T])
+    using alloc: Alloc<'_>
+    where
+        T: Clone,
+    {
+        self.lists.items.extend_from_slice(items);
+    }
+
+    /// Commits the row and returns its index. Rolls it back if publishing the row end fails.
+    #[inline]
+    pub fn try_finish(self) -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
+        let row = self.lists.len();
+        let end = self.lists.items.len() as u32;
+        self.lists.ends.try_push(end).map_err(|refused| refused.why)?;
+        Ok(row)
+    }
+
+    #[inline]
+    #[track_caller]
+    pub fn finish(self) -> usize using alloc: Alloc<'_> {
+        match self.try_finish() {
+            Ok(row) => row,
+            Err(failure) => fail_in(failure, &alloc),
+        }
+    }
+}
+
+impl<T> Drop for OpenRow<'_, T> {
+    #[inline]
+    fn drop(&mut self) {
+        self.lists.discard_unfinished_row();
+    }
+}
+
+// =================================================================================================
 // ByteCursor<'a> — zero-stored-allocator byte append cursor over `&'a mut cap::Vec<u8>`
 // =================================================================================================
 
@@ -4942,6 +6455,223 @@ mod tests {
         cap::{Box, CompactString, CompactVec, SmallString, SmallVec, String, Vec, VecIdx},
         testing::{Counting, every_failure, heap},
     };
+
+    #[test]
+    fn cap_flat_map_and_set_roundtrip() {
+        use crate::cap::{FlatMap, FlatSet};
+
+        assert_eq!(size_of::<FlatMap<u32, u32>>(), size_of::<CompactVec<(u32, u32)>>());
+        assert_eq!(size_of::<FlatSet<u32>>(), size_of::<CompactVec<u32>>());
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        with alloc = handle {
+            let entries = CompactVec::from_slice(&[(1, 10), (3, 30)]);
+            let mut map = match FlatMap::from_sorted(entries) {
+                Ok(map) => map,
+                Err(error) => panic!("{error}"),
+            };
+            assert_eq!(map.try_insert(2, 20).unwrap(), None);
+            assert_eq!(map.insert(2, 21), Some(20));
+            *map.get_mut(&1).unwrap() += 1;
+            assert_eq!(map.range(1..3).last(), Some((&2, &21)));
+            map.retain(|key, value| {
+                *value += 1;
+                *key != 2
+            });
+            assert_eq!(map.as_slice(), &[(1, 12), (3, 31)]);
+            assert_eq!(map.pop_first(), Some((1, 12)));
+            map.into_vec().free();
+
+            let mut set = FlatSet::with_capacity(2);
+            assert!(set.try_insert(3).unwrap());
+            assert!(set.insert(1));
+            assert!(set.insert(2));
+            assert!(!set.insert(2));
+            assert_eq!(set.range(2..=3).next(), Some(&2));
+            assert!(set.remove(&1));
+            assert_eq!(set.pop_last(), Some(3));
+            assert_eq!(set.as_slice(), &[2]);
+            set.drop_with(handle);
+
+            let entries = CompactVec::from_slice(&[(2, 20), (1, 10)]);
+            match FlatMap::from_sorted(entries) {
+                Err(error) => assert_eq!(error.at, 1),
+                Ok(map) => {
+                    map.free();
+                    panic!("out-of-order map entries were accepted");
+                }
+            }
+            let values = CompactVec::from_slice(&[1, 1]);
+            match FlatSet::from_sorted(values) {
+                Err(error) => assert_eq!(error.at, 1),
+                Ok(set) => {
+                    set.free();
+                    panic!("duplicate set values were accepted");
+                }
+            }
+        };
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_flat_map_and_set_bump_drop_elision() {
+        use crate::cap::{FlatMap, FlatSet};
+
+        let mut inline = Inline::<1024>::new();
+        {
+            let erased = Erased::new(&inline);
+            let bump = erased.bump();
+            let map = with alloc = erased.handle() {
+                let mut map = FlatMap::new();
+                assert_eq!(map.insert(3, 5), None);
+                map
+            };
+            let set = with alloc = erased.handle() {
+                match FlatSet::from_sorted(CompactVec::from_slice(&[2, 4])) {
+                    Ok(set) => set,
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            map.drop_with(bump);
+            set.drop_with(bump);
+        }
+        inline.reset();
+    }
+
+    #[test]
+    fn cap_packed_columns_keep_tails_clear_and_free_storage() {
+        use crate::cap::{BitCol, SmallTagCol};
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let handle = erased.handle();
+        with alloc = handle {
+            let mut bits = BitCol::from_elem(true, 130);
+            assert_eq!(bits.words(), &[u64::MAX, u64::MAX, 3]);
+            bits.truncate(65);
+            bits.set(63, false);
+            bits.reserve(64);
+            assert!(bits.capacity() >= 129);
+            bits.push(false);
+            bits.push(true);
+            assert!(bits.ones().eq((0..63).chain([64, 66])));
+            assert_eq!(bits.count_ones(), 65);
+            assert_eq!(bits.pop(), Some(true));
+            assert_eq!(bits.get(66), None);
+            bits.drop_with(handle);
+
+            let mut tags = SmallTagCol::<2>::with_capacity(33);
+            for i in 0..33 {
+                tags.push((i % 4) as u8);
+            }
+            tags.set(32, 3);
+            assert_eq!(tags.words()[1], 3);
+            tags.reserve(33);
+            assert!(tags.capacity() >= 66);
+            tags.truncate(31);
+            tags.push(0);
+            assert_eq!(tags.get(31), Some(0));
+            assert_eq!(tags.pop(), Some(0));
+            tags.clear();
+            assert!(tags.words().is_empty());
+            tags.free();
+        };
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_packed_columns_drop_in_bump() {
+        use crate::cap::{BitCol, SmallTagCol};
+
+        let mut inline = Inline::<1024>::new();
+        {
+            let erased = Erased::new(&inline);
+            let (bits, tags) = with alloc = erased.handle() {
+                let bits = BitCol::from_elem(false, 65);
+                let mut tags = SmallTagCol::<4>::new();
+                tags.push(15);
+                (bits, tags)
+            };
+            bits.drop_with(erased.bump());
+            tags.drop_with(erased.bump());
+        }
+        inline.reset();
+    }
+
+    #[test]
+    fn cap_buckets_scatter_finish_and_abort() {
+        use super::{BucketWriter, Buckets};
+        use crate::BucketCounts;
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        let drops = core::cell::Cell::new(0);
+        with alloc = erased.handle() {
+            let mut buckets = Buckets::<_, 3>::from_tagged_slice(&[(2, 4), (0, 1), (2, 5)]);
+            assert_eq!(buckets.ends(), &[1, 1, 3]);
+            assert_eq!(buckets.iter().next_back(), Some(&[4, 5][..]));
+            buckets.bucket_mut(2)[0] = 3;
+            assert_eq!(buckets.as_slice(), &[1, 3, 5]);
+            buckets.free();
+
+            let mut writer = BucketWriter::begin(BucketCounts::from_array([1, 0, 2]));
+            writer.push(2, 5);
+            let mut writer = match writer.try_finish() {
+                Err(writer) => writer,
+                Ok(buckets) => {
+                    buckets.free();
+                    panic!("incomplete writer was sealed");
+                }
+            };
+            writer.push(0, 1);
+            writer.push(2, 6);
+            assert!(writer.is_complete());
+            let buckets = writer.finish();
+            assert_eq!(buckets.bucket(2), &[5, 6]);
+            buckets.free();
+
+            let mut writer = BucketWriter::begin(BucketCounts::from_array([2, 2]));
+            writer.push(0, CountDrop(&drops));
+            writer.push(1, CountDrop(&drops));
+            writer.abort();
+
+            match BucketWriter::<u8, 2>::try_begin(BucketCounts::from_array([u32::MAX, 1])) {
+                Err(crate::AllocFailure::CapacityOverflow { .. }) => {}
+                Err(failure) => panic!("unexpected failure: {failure:?}"),
+                Ok(writer) => {
+                    writer.abort();
+                    panic!("overflowing bucket counts were accepted");
+                }
+            }
+        };
+        assert_eq!(drops.get(), 2);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_buckets_bump_drop_elision() {
+        use super::{BucketWriter, Buckets};
+        use crate::BucketCounts;
+
+        let mut inline = Inline::<1024>::new();
+        let drops = core::cell::Cell::new(0);
+        {
+            let erased = Erased::new(&inline);
+            let bump = erased.bump();
+            let (buckets, writer) = with alloc = erased.handle() {
+                let buckets = Buckets::<_, 2>::from_tagged_slice(&[(1, 42u64)]);
+                let mut writer = BucketWriter::begin(BucketCounts::from_array([1, 2]));
+                writer.push(1, CountDrop(&drops));
+                (buckets, writer)
+            };
+            buckets.drop_with(bump);
+            writer.drop_with(bump);
+        }
+        assert_eq!(drops.get(), 1);
+        inline.reset();
+    }
 
     fn build_msg() -> Vec<u8> using alloc: Alloc<'_> {
         let mut v = Vec::with_capacity(64);
@@ -5407,6 +7137,103 @@ mod tests {
         fn drop(&mut self) {
             self.0.set(self.0.get() + 1);
         }
+    }
+
+    #[test]
+    fn cap_lists_open_and_committed_rows_leave_no_leaks() {
+        use crate::cap::Lists;
+
+        let counting = Counting::new(heap().alloc());
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut lists = Lists::with_capacity(2, 4);
+            assert_eq!(lists.push_slice(&[1u32, 2]), 0);
+            assert_eq!(lists.push_row([]), 1);
+            {
+                let mut row = lists.open_row();
+                assert!(row.is_empty());
+                row.try_push(3).unwrap();
+                row.extend_from_slice(&[4, 5]);
+                assert_eq!(row.len(), 3);
+                assert_eq!(row.try_finish().unwrap(), 2);
+            }
+            {
+                let mut unfinished = lists.open_row();
+                unfinished.push(6);
+            }
+            assert_eq!(lists.ends(), &[2, 2, 5]);
+            assert_eq!(lists.row(0), &[1, 2]);
+            assert_eq!(lists.get(3), None);
+            assert_eq!(lists.iter().next_back(), Some(&[3, 4, 5][..]));
+            lists.items_mut()[0] = 9;
+            assert_eq!(lists.items(), &[9, 2, 3, 4, 5]);
+            lists.clear();
+            assert!(lists.is_empty());
+            assert!(lists.items().is_empty());
+            lists.free();
+
+            let mut nested = Lists::new();
+            let mut row = nested.open_row();
+            row.push(CompactVec::from_slice(&[7u32, 8]));
+            assert_eq!(row.finish(), 0);
+            nested.free_elements_with();
+        };
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn cap_lists_allocator_failure_preserves_committed_rows() {
+        use crate::cap::Lists;
+
+        let events = every_failure(&heap().alloc(), |allocator| {
+            let erased = Erased::new(allocator);
+            with alloc = erased.handle() {
+                let mut lists = Lists::try_with_capacity(1, 1)?;
+                lists.push_row([1u32]);
+                let result = {
+                    let mut row = lists.open_row();
+                    match row.try_extend_from_slice(&[2, 3, 4]) {
+                        Ok(()) => row.try_finish(),
+                        Err(failure) => Err(failure),
+                    }
+                };
+                assert_eq!(lists.row(0), &[1]);
+                if result.is_err() {
+                    assert_eq!(lists.items(), &[1]);
+                    assert_eq!(lists.ends(), &[1]);
+                }
+                lists.free();
+                result
+            }
+        })
+        .expect("every allocation failure must leave zero leaks");
+        assert!(events >= 4);
+    }
+
+    #[test]
+    fn cap_lists_bump_drop_elision() {
+        use crate::cap::Lists;
+
+        let mut inline = Inline::<1024>::new();
+        {
+            let erased = Erased::new(&inline);
+            let bump = erased.bump();
+            let drops = core::cell::Cell::new(0);
+            let (copy, dropping) = with alloc = erased.handle() {
+                let mut copy = Lists::new();
+                copy.push_slice(&[1u64, 2]);
+                let mut dropping = Lists::new();
+                dropping.push_row([CountDrop(&drops), CountDrop(&drops)]);
+                (copy, dropping)
+            };
+            copy.drop_with(bump);
+            assert_eq!(drops.get(), 0);
+            dropping.drop_with(bump);
+            assert_eq!(drops.get(), 2);
+            assert!(inline.used() > 0);
+        }
+        inline.reset();
+        assert_eq!(inline.used(), 0);
     }
 
     fn run_raw_buf_roundtrip() -> (usize, usize) using alloc: Alloc<'_> {

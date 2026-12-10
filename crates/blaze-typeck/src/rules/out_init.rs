@@ -1236,11 +1236,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         block_ops.push(Vec::new_in(self.alloc));
         let entry = OutBlockId(0);
 
-        // Pre-scan break targets so labeled blocks targeted by `break 'lbl` get structured
-        // `LabeledBlock` scopes just like `Loop`.
+        // Pre-scan break targets via the body's `ExprArchetype::Break` bucket (zero full-body scan).
         let mut break_targets: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
-        for &node in self.body.exprs {
-            if let Expr::Break { target, .. } = node
+        for &e in self.expr_buckets.of(crate::expr_buckets::ExprArchetype::Break) {
+            if let Expr::Break { target, .. } = self.body.exprs[e.ix()]
                 && !break_targets.contains(&target)
             {
                 break_targets.push(target);

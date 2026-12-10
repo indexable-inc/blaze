@@ -810,7 +810,7 @@ pub struct FixBox<'a> {
     pub options: &'a [FixOption<'a>],
 }
 
-/// Returns the canonical actionable [`FixBox`] callout for a Blaze lint rule name, when that rule
+/// Returns the canonical actionable [`FixBox`] callout for a diagnostic rule name, when that rule
 /// ships a structured guidance box (rendered below its diagnostic frame in human views and as
 /// escape-free plain `fix:` lines in `Form::Lines`).
 pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
@@ -871,13 +871,227 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             code_lines: &["#[expect(blaze::alloc_in_loop, reason = \"cold path\")]"],
         },
     ];
+    const CHAINED_STR_MATCH_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Replace chained string `if`/`else if` with compile-time DFA `match`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "match name {",
+                "    re\".*\\.tar\\.gz\" => ...,",
+                "    re\".*\\.gz\" => ...,",
+                "    _ => ...,",
+                "}",
+            ],
+        },
+        FixOption {
+            label: "Silence intentionally dynamic or cold string chain",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[expect(blaze::chained_str_match, reason = \"...\")]"],
+        },
+    ];
+    const UNPROVEN_UNSAFE_OPTIONS: [FixOption<'static>; 2] = [
+        FixOption {
+            label: "Attach a machine-checked proof or `requires(...)` safety contract (verified by `blaze prove`)",
+            file_hint: "",
+            command: "blaze prove",
+            code_lines: &[
+                "#[blaze::proof(idx < slice.len())] // on `unsafe { ... }` or `unsafe impl`",
+                "unsafe fn read_at(slice: &[u8], idx: usize) requires(idx < slice.len())",
+            ],
+        },
+        FixOption {
+            label: "Mark an irreducible FFI/hardware trust boundary explicitly for `blaze prove --tcb-audit`",
+            file_hint: "",
+            command: "blaze prove --tcb-audit",
+            code_lines: &[
+                "#[blaze::trust(unsafe, reason = \"describe the irreducible hardware/FFI invariant\")]",
+            ],
+        },
+    ];
     match rule.as_bytes() {
         b"shared-lock" => Some(FixBox { title: "fix", options: &SHARED_LOCK_OPTIONS }),
         b"prefer-expect-over-allow" => Some(FixBox { title: "fix", options: &PREFER_EXPECT_OPTIONS }),
         b"collect-then-iter" => Some(FixBox { title: "fix", options: &COLLECT_THEN_ITER_OPTIONS }),
         b"alloc-in-loop" => Some(FixBox { title: "fix", options: &ALLOC_IN_LOOP_OPTIONS }),
-        _ => None,
+        b"chained-str-match" => Some(FixBox { title: "fix", options: &CHAINED_STR_MATCH_OPTIONS }),
+        b"unproven-unsafe" => Some(FixBox { title: "fix", options: &UNPROVEN_UNSAFE_OPTIONS }),
+        _ => edition_fix_box(rule),
     }
+}
+
+/// Hard edition gates ship migration guidance in machine views too.
+const fn edition_fix_box(rule: &str) -> Option<FixBox<'static>> {
+    const FORGET: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Call the consuming method on the `#[blaze::linear]` value",
+            file_hint: "",
+            command: "",
+            code_lines: &["ticket.finish();"],
+        },
+        FixOption {
+            label: "Suppress Rust-side drop only at an audited FFI ownership transfer",
+            file_hint: "",
+            command: "",
+            code_lines: &["let value = core::mem::ManuallyDrop::new(value);"],
+        },
+    ];
+    const PROC_MACRO: &[FixOption<'static>] = &[FixOption {
+        label: "Reflect the type and walk its fields at compile time",
+        file_hint: "",
+        command: "",
+        code_lines: &[
+            "#![feature(blaze_comptime)]",
+            "#[blaze::reflect]",
+            "struct Header { id: u32 }",
+            "fn visit(header: &Header) {",
+            "    inline for field in core::reflect::fields_of::<Header>() {",
+            "        let _ = &header.[field];",
+            "    }",
+            "}",
+        ],
+    }];
+    const MACRO_RULES: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Use a record literal for named data",
+            file_hint: "",
+            command: "",
+            code_lines: &["let route = .{ name: \"http\", port: 80u16 };"],
+        },
+        FixOption {
+            label: "Mark source types with `#[blaze::reflect]` for structural code generation",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[blaze::reflect]", "struct Header { id: u32 }"],
+        },
+        FixOption {
+            label: "Use a typed `comptime fn` to compute values",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "comptime fn port(name: &str) -> u16 {",
+                "    match name { \"http\" => 80, \"https\" => 443, _ => 0 }",
+                "}",
+            ],
+        },
+    ];
+    const DEREF_IMPL: &[FixOption<'static>] = &[FixOption {
+        label: "Expose the projection explicitly at each call site",
+        file_hint: "",
+        command: "",
+        code_lines: &["let bytes = buffer.as_slice();", "let name = label.as_str();", "let inner = wrapper.inner;"],
+    }];
+    const MANUAL_FUTURE: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Declare transitions in a verified `machine`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "machine Transfer {",
+                "    #[entry] state Ready { on Finish => Done, }",
+                "    state Done;",
+                "}",
+            ],
+        },
+        FixOption {
+            label: "Perform request steps with direct-style `.do`",
+            file_hint: "",
+            command: "",
+            code_lines: &["let answer = request.do;"],
+        },
+    ];
+    const BUILD_SCRIPT: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Generate tables in `comptime fn` and derive structure with `#[blaze::reflect]`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "comptime fn byte_masks() -> [u8; 3] { [1, 2, 4] }",
+                "const BYTE_MASKS: [u8; 3] = byte_masks();",
+            ],
+        },
+        FixOption {
+            label: "Use compiler target configuration for target probing",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[cfg(target_arch = \"aarch64\")]", "mod aarch64;"],
+        },
+        FixOption {
+            label: "Pin C, C++ or assembly inputs in the workspace manifest",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &[
+                "[workspace.metadata.blaze.native.codec]",
+                "pin = \"pins/codec.json\"",
+                "env = \"CODEC_PREFIX\"",
+                "packages = [\"codec-sys\"]",
+            ],
+        },
+        FixOption {
+            label: "Declare the library on the foreign interface",
+            file_hint: "",
+            command: "",
+            code_lines: &["#[link(name = \"codec\")]", "unsafe extern \"C\" {}"],
+        },
+        FixOption {
+            label: "Disable an unused script",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &["[package]", "build = false"],
+        },
+    ];
+    const AS_CAST: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Use lossless widening with `From`",
+            file_hint: "",
+            command: "",
+            code_lines: &["let wide = u64::from(x);"],
+        },
+        FixOption {
+            label: "Use checked narrowing or sign conversion with `TryFrom`",
+            file_hint: "",
+            command: "",
+            code_lines: &["let narrow = u32::try_from(x)?;"],
+        },
+        FixOption {
+            label: "Use explicit truncation, float bitcasts, or pointer `.cast()`",
+            file_hint: "",
+            command: "",
+            code_lines: &[
+                "let low = x.truncate();",
+                "let bits = f.to_bits();",
+                "let float = f32::from_bits(bits);",
+                "let ptr = raw.cast::<u8>();",
+            ],
+        },
+    ];
+    const EXTERNAL_CRATE_DEP: &[FixOption<'static>] = &[
+        FixOption {
+            label: "Use built-in `bstd` batteries or `blaze-sys` instead of an external crate",
+            file_hint: "src/lib.rs",
+            command: "",
+            code_lines: &["use bstd::json;", "use bstd::mem::Frame;"],
+        },
+        FixOption {
+            label: "Or depend on a workspace crate",
+            file_hint: "Cargo.toml",
+            command: "",
+            code_lines: &["[dependencies]", "my-crate.workspace = true"],
+        },
+    ];
+    let options = match rule.as_bytes() {
+        b"blaze-edition-forget" => FORGET,
+        b"blaze-edition-proc-macro" => PROC_MACRO,
+        b"blaze-edition-macro-rules" => MACRO_RULES,
+        b"blaze-edition-deref-impl" => DEREF_IMPL,
+        b"blaze-edition-manual-future" => MANUAL_FUTURE,
+        b"blaze-edition-build-script" => BUILD_SCRIPT,
+        b"blaze-edition-as-cast" => AS_CAST,
+        b"external-crate-dep" => EXTERNAL_CRATE_DEP,
+        _ => return None,
+    };
+    Some(FixBox { title: "fix", options })
 }
 
 /// Draws a prominent rounded green/teal-accented `fix` callout box (`╭─ fix ───...─╮`) in

@@ -231,6 +231,7 @@ const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 
 const SHDR: u64 = 64;
+const SHN_LORESERVE: u64 = 0xff00;
 const SHT_PROGBITS: u32 = 1;
 const SHT_STRTAB: u32 = 3;
 const SHF_WRITE: u64 = 0x1;
@@ -533,6 +534,7 @@ pub(crate) fn write_native_with_producer_for_direct_par_into_sink<R: ExportRunne
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&MergedElf<'_>>,
     producer: &str,
     seed: &[u8; 32],
@@ -541,7 +543,7 @@ pub(crate) fn write_native_with_producer_for_direct_par_into_sink<R: ExportRunne
     times: &mut ExportLinkTimes,
 ) -> Result<Result<([u8; 16], u64), ExportError>, S::Error> using alloc: Alloc<'_> {
     write_image_par_into_sink(
-        arch, laid, Some((members, text_plan)), eh, native, producer,
+        arch, laid, Some((members, text_plan)), eh, debug_line_bytes, native, producer,
         ElfKind::Executable(mode), seed, sink, runner, times,
     )
 }
@@ -638,7 +640,7 @@ fn write_image_par<R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
-    match write_image_par_into_sink(arch, laid, text_emit, eh, native, producer, kind, seed, &mut sink, runner, times) {
+    match write_image_par_into_sink(arch, laid, text_emit, eh, &[], native, producer, kind, seed, &mut sink, runner, times) {
         Ok(image) => image.map(|(id, _)| id),
         Err(never) => match never {},
     }
@@ -649,6 +651,7 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&MergedElf<'_>>,
     producer: &str,
     kind: ElfKind<'_>,
@@ -657,7 +660,7 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<Result<([u8; 16], u64), ExportError>, S::Error> using alloc: Alloc<'_> {
-    match plan_and_write_image_par(arch, laid, text_emit, eh, native, producer, kind, seed, sink, runner, times) {
+    match plan_and_write_image_par(arch, laid, text_emit, eh, debug_line_bytes, native, producer, kind, seed, sink, runner, times) {
         Ok(image) => image,
         Err(error) => Ok(Err(error)),
     }
@@ -668,6 +671,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&MergedElf<'_>>,
     producer: &str,
     kind: ElfKind<'_>,
@@ -1038,6 +1042,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             cur_rela += 24;
         }
     }
+    if relative != 0 && plant::on(Plant::CorruptRelocAddend) {
+        let addend_at = rela_start_usize + 16;
+        let addend = bytes::get64(&meta, addend_at);
+        bytes::set64(&mut meta, addend_at, addend.wrapping_add(8));
+    }
     if prog_bind_total > 0 {
         let mut done = LinearGuard::new(Vec::<Option<Result<(), ExportError>>>::from_elem(None, num_fblocks), move |v| v.drop_with(alloc));
         let bind_bytes = prog_bind_total * 24;
@@ -1144,21 +1153,34 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if meta_at + meta_len > 1 << 32 {
         return Err(ExportError::TooLarge { what: "the image's 4 GiB", len: meta_at + meta_len });
     }
-    // Non-alloc `.comment` section (compiler provenance stamp) + `.shstrtab` + section headers
-    // (null, `.comment`, `.shstrtab`, followed by any custom `#[link_section]` headers).
+    // Non-alloc `.comment`, optional `.debug_line`, and `.shstrtab` precede the section headers.
     let mut shstrtab = LinearGuard::new(Vec::<u8>::with_capacity(SHSTRTAB.len()), move |v| v.drop_with(alloc));
     shstrtab.extend_from_slice(SHSTRTAB);
+    let debug_line_shname = if debug_line_bytes.is_empty() {
+        None
+    } else {
+        let name_off = u32_of(shstrtab.len(), ".shstrtab offset")?;
+        shstrtab.extend_from_slice(b".debug_line\0");
+        Some(name_off)
+    };
     let mut custom_shname = LinearGuard::new(Vec::<u32>::with_capacity(laid.placed_sections.len()), move |v| v.drop_with(alloc));
     for sec in laid.placed_sections.iter() {
         custom_shname.push(u32_of(shstrtab.len(), ".shstrtab offset")?);
         shstrtab.extend_from_slice(sec.section.as_bytes());
         shstrtab.push(0);
     }
-    let shnum = 3u64.saturating_add(u64_of(laid.placed_sections.len(), "custom ELF sections")?);
+    let shnum = (3 + u64::from(debug_line_shname.is_some()))
+        .saturating_add(u64_of(laid.placed_sections.len(), "custom ELF sections")?);
+    // Counts at or above SHN_LORESERVE require extended section numbering.
+    if shnum >= SHN_LORESERVE {
+        return Err(ExportError::TooLarge { what: "e_shnum", len: shnum });
+    }
     let shnum16 = u16::try_from(shnum).map_err(|_| ExportError::TooLarge { what: "e_shnum", len: shnum })?;
     let comment_off = meta_off + meta_len;
     let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
-    let shstrtab_off = comment_off + comment_len;
+    let debug_line_off = comment_off + comment_len;
+    let debug_line_len = u64_of(debug_line_bytes.len(), ".debug_line length")?;
+    let shstrtab_off = debug_line_off + debug_line_len;
     let shstrtab_len = u64_of(shstrtab.len(), ".shstrtab length")?;
     let shoff = up(shstrtab_off + shstrtab_len, 8);
     let total_file_len = shoff + shnum * SHDR;
@@ -1264,7 +1286,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     bytes::u16(out, 56); // e_phentsize
     bytes::u16(out, phnum16);
     bytes::u16(out, 64); // e_shentsize
-    bytes::u16(out, shnum16); // e_shnum (null, .comment, .shstrtab, plus custom sections)
+    bytes::u16(out, shnum16); // e_shnum
     bytes::u16(out, 2); // e_shstrndx (.shstrtab)
     phdr(out, PT_PHDR, PF_R, EHDR, EHDR, PHDR * phnum, PHDR * phnum, 8);
     if has_interp {
@@ -1319,13 +1341,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     shdr(&mut section_headers, 0, 0, 0, 0, 0, 0, 0, 0);
     shdr(&mut section_headers, SHSTR_COMMENT_OFF, SHT_PROGBITS, SHF_MERGE | SHF_STRINGS, 0, comment_off, comment_len, 1, 1);
     shdr(&mut section_headers, SHSTR_SHSTRTAB_OFF, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_len, 1, 0);
+    if let Some(name_off) = debug_line_shname {
+        shdr(&mut section_headers, name_off, SHT_PROGBITS, 0, 0, debug_line_off, debug_line_len, 1, 0);
+    }
     for (sec, &name_off) in laid.placed_sections.iter().zip(custom_shname.iter()) {
         let flags = SHF_ALLOC | if sec.writable { SHF_WRITE } else { 0 };
         shdr(&mut section_headers, name_off, SHT_PROGBITS, flags, sec.at, sec.at, sec.len, u64::from(sec.align), 0);
     }
     let written_total = shoff + u64_of(section_headers.len(), "ELF section headers")?;
     if written_total != total_file_len {
-        return Err(ExportError::Remeasured { what: "the ELF file with .comment section headers", measured: total_file_len, written: written_total });
+        return Err(ExportError::Remeasured { what: "the ELF file with section headers", measured: total_file_len, written: written_total });
     }
 
     Ok(sink.emit(final_len, |out| {
@@ -1408,6 +1433,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         out.copy(meta_off, &meta, runner)?;
         out.copy(comment_off, producer.as_bytes(), runner)?;
+        if debug_line_shname.is_some() {
+            out.copy(debug_line_off, debug_line_bytes, runner)?;
+        }
         out.copy(shstrtab_off, &shstrtab, runner)?;
         out.copy(shoff, &section_headers, runner)?;
         times.write_ns = runner.now_ns().saturating_sub(t_write).saturating_sub(direct_reloc_ns);

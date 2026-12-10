@@ -970,7 +970,7 @@ pub fn canonicalize_surface_text<'id, A: Allocator>(
     let mut had_trivia = false;
 
     for tok in tokenize(text, FrontmatterAllowed::No, Cpu::SCALAR) {
-        let len = tok.len as usize;
+        let len = usize::try_from(tok.len).expect("token length fits in usize");
         let start = offset;
         let end = offset.saturating_add(len);
         offset = end;

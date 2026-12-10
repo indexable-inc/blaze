@@ -89,6 +89,8 @@ pub fn syntax_name(kind: SyntaxKind) -> Option<&'static str> {
         AWAIT_EXPR => "`.await`",
         DO_EXPR => "`.do`",
         DEFER_EXPR => "`defer`",
+        ERRDEFER_EXPR => "`errdefer`",
+        IMPL_DELEGATE => "a trait delegation `by` clause",
         USING_CLAUSE | USING_PARAM => "a `using` capability clause",
         WITH_EXPR | WITH_BINDING => "a `with` capability block",
         REGION_STMT => "a `region` declaration",

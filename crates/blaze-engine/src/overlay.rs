@@ -853,6 +853,18 @@ fn walked<C, T>(reads: impl Iterator<Item = (C, T)>, mut is: impl FnMut(&C) -> b
     (None, compared)
 }
 
+/// Loop-invariant cell state hoisted once per moved cell before scanning all of its readers in
+/// [`crate::Engine::readers_of_masked`], eliminating repeated `last.cell` / `moved_now` /
+/// `last.moved` lookups across thousands of readers.
+#[derive(Clone, Copy)]
+pub(crate) struct SawCell<C> {
+    id: CellId,
+    now: ContentId,
+    last_cell: Option<C>,
+    moved_now: bool,
+    last_moved: Serial,
+}
+
 /// The last answer `L` under this request's [`Work`] (the module's shadowing rules). `Sync`
 /// when `L` is: a phase's workers read it at once through the engine's `View`.
 pub struct Overlay<'a, L> {
@@ -1034,7 +1046,24 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         let Some(task) = self.last.task(&name) else { return Ok(None) };
         let Some(facts) = self.last_facts(task)? else { return Ok(None) };
         let mut reads = Vec::new_in(alloc);
-        if let Some(cells) = self.last.reads(task) {
+        let mut stale_seen: SVec<'a, (CellId, ContentId)> = Vec::new_in(alloc);
+        let has_seen = if self.plant != Plant::LinearSaw && !self.stale.is_empty() {
+            if let Some(seen_iter) = self.last.seen(task) {
+                for (cell, seen) in seen_iter {
+                    let id = self.id_of(cell, name)?;
+                    if self.stale.contains_key(&id) {
+                        stale_seen.push((id, seen));
+                    }
+                    reads.push(id);
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !has_seen && let Some(cells) = self.last.reads(task) {
             for cell in cells {
                 reads.push(self.id_of(cell, name)?);
             }
@@ -1051,15 +1080,44 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         defines.sort_unstable_by_key(|(cell, _)| *cell);
         // Its stale reads of counted cells leave the counts, asked while the row is still the
         // last answer's (the module's "Stale counts").
-        for id in reads.iter() {
-            if !self.stale.contains_key(id) {
-                continue;
-            }
-            let (saw, compared) = self.saw(name, *id, self.digest(id))?;
-            self.saw_calls += 1;
-            self.compared += u64::from(compared);
-            if saw == Some(false) {
-                self.unstale(*id)?;
+        if !self.stale.is_empty() {
+            if self.plant == Plant::LinearSaw {
+                for id in reads.iter() {
+                    if !self.stale.contains_key(id) {
+                        continue;
+                    }
+                    let (saw, compared) = self.saw(name, *id, self.digest(id))?;
+                    self.saw_calls += 1;
+                    self.compared += u64::from(compared);
+                    if saw == Some(false) {
+                        self.unstale(*id)?;
+                    }
+                }
+            } else if has_seen {
+                for &(id, seen) in stale_seen.iter() {
+                    self.saw_calls += 1;
+                    if seen != self.digest(&id) {
+                        self.unstale(id)?;
+                    }
+                }
+            } else {
+                let row_serial = Serial(facts.serial.0);
+                for id in reads.iter() {
+                    if !self.stale.contains_key(id) {
+                        continue;
+                    }
+                    self.saw_calls += 1;
+                    let saw = match self.last.cell(id) {
+                        None => false,
+                        Some(cell) if self.plant == Plant::GenSawIgnoresRequest => {
+                            self.last.moved(cell) <= row_serial
+                        }
+                        Some(cell) => !self.moved_now(id, cell) && self.last.moved(cell) <= row_serial,
+                    };
+                    if !saw {
+                        self.unstale(*id)?;
+                    }
+                }
             }
         }
         self.work.rows.insert(name, None);
@@ -1188,8 +1246,71 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         match self.work.cells.get(id) {
             None => false,
             Some(_) if self.plant == Plant::GenIdenticalMoves => true,
-            Some(now) => CellDigest::of(&now.map_or(ABSENT, |(digest, _)| digest)) != self.last.digest(cell),
+            Some(now) => !self.last.content_eq(cell, &now.map_or(ABSENT, |(digest, _)| digest)),
         }
+    }
+
+    /// Precomputes loop-invariant cell lookup state once before scanning `id`'s readers.
+    pub(crate) fn prepare_saw(&self, id: CellId, now: ContentId) -> SawCell<L::Cell> {
+        let last_cell = self.last.cell(&id);
+        let moved_now = last_cell.is_some_and(|cell| self.moved_now(&id, cell));
+        let last_moved = last_cell.map_or(Serial(0), |cell| self.last.moved(cell));
+        SawCell { id, now, last_cell, moved_now, last_moved }
+    }
+
+    /// [`Self::saw`] using precomputed loop-invariant [`SawCell`] state for `cell.id`.
+    pub(crate) fn saw_prepared(&self, reader: Name, cell: &SawCell<L::Cell>) -> Result<(Option<bool>, u32), EngineError> {
+        let linear = self.plant == Plant::LinearSaw;
+        if let Some(slot) = self.work.rows.get(&reader) {
+            let Some(row) = slot else { return Ok((None, 0)) };
+            let (seen, compared) = match linear {
+                true => walked(row.reads.iter().map(|(read, seen)| (*read, *seen)), |read| *read == cell.id),
+                false => row.read_of(&cell.id),
+            };
+            return Ok((Some(seen == Some(cell.now)), compared));
+        }
+        let Some(task) = self.last.task(&reader) else { return Ok((None, 0)) };
+        if !linear && cell.moved_now && self.plant != Plant::GenSawIgnoresRequest {
+            // Generation-checked rows store no seen digests: when `cell` already moved in this
+            // request, both `Found::ReadAt` and `Found::NotRead` evaluate to `Some(false)` without
+            // scanning `ROWS.reads` or decoding `row_facts_v7`.
+            if let Some(exists) = self.last.row_exists_if_gen_reads(task)? {
+                return Ok((exists.then_some(false), 0));
+            }
+        }
+        if !linear {
+            let Some(last_cell) = cell.last_cell else {
+                return Ok((self.last_facts(task)?.map(|_| false), 0));
+            };
+            let read = self.last.read_of(task, last_cell)?;
+            return Ok(match read.found {
+                Found::NotRead => (self.last_facts(task)?.map(|_| false), read.compared),
+                Found::Saw(seen) => (Some(seen == cell.now), read.compared),
+                Found::ReadAt(serial) if self.plant == Plant::GenSawIgnoresRequest => {
+                    (Some(cell.last_moved <= serial), read.compared)
+                }
+                Found::ReadAt(serial) => (Some(!cell.moved_now && cell.last_moved <= serial), read.compared),
+            });
+        }
+        let Some(facts) = self.last_facts(task)? else { return Ok((None, 0)) };
+        let Some(last_cell) = cell.last_cell else { return Ok((Some(false), 0)) };
+        let (found, compared) = match self.last.seen(task) {
+            Some(seen) => {
+                let (saw, compared) = walked(seen, |read| *read == last_cell);
+                (saw.map_or(Found::NotRead, Found::Saw), compared)
+            }
+            None => {
+                let (read, compared) = walked(self.last.reads(task).into_iter().flatten().map(|read| (read, ())), |read| *read == last_cell);
+                (read.map_or(Found::NotRead, |()| Found::ReadAt(Serial(facts.serial.0))), compared)
+            }
+        };
+        let saw = match found {
+            Found::NotRead => false,
+            Found::Saw(seen) => seen == cell.now,
+            Found::ReadAt(serial) if self.plant == Plant::GenSawIgnoresRequest => cell.last_moved <= serial,
+            Found::ReadAt(serial) => !cell.moved_now && cell.last_moved <= serial,
+        };
+        Ok((Some(saw), compared))
     }
 
     /// Whether `reader`'s row read `id` and saw `now`: `None` for no row (engine.rs `readers_of`
@@ -1207,35 +1328,8 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             };
             return Ok((Some(seen == Some(now)), compared));
         }
-        let Some(task) = self.last.task(&reader) else { return Ok((None, 0)) };
-        let Some(facts) = self.last_facts(task)? else { return Ok((None, 0)) };
-        let Some(cell) = self.last.cell(&id) else { return Ok((Some(false), 0)) };
-        let (found, compared) = match linear {
-            true => match self.last.seen(task) {
-                Some(seen) => {
-                    let (saw, compared) = walked(seen, |read| *read == cell);
-                    (saw.map_or(Found::NotRead, Found::Saw), compared)
-                }
-                None => {
-                    let (read, compared) = walked(self.last.reads(task).into_iter().flatten().map(|read| (read, ())), |read| *read == cell);
-                    (read.map_or(Found::NotRead, |()| Found::ReadAt(Serial(facts.serial.0))), compared)
-                }
-            },
-            false => {
-                let read = self.last.read_of(task, cell)?;
-                (read.found, read.compared)
-            }
-        };
-        // By generation: the row saw what the last answer held of the cell (no move after the
-        // row), and this request left the cell holding that (`moved_now`).
-        // `Plant::GenSawIgnoresRequest` drops the second.
-        let saw = match found {
-            Found::NotRead => false,
-            Found::Saw(seen) => seen == now,
-            Found::ReadAt(serial) if self.plant == Plant::GenSawIgnoresRequest => self.last.moved(cell) <= serial,
-            Found::ReadAt(serial) => !self.moved_now(&id, cell) && self.last.moved(cell) <= serial,
-        };
-        Ok((Some(saw), compared))
+        let prepared = self.prepare_saw(id, now);
+        self.saw_prepared(reader, &prepared)
     }
 
     // Cells (rule 2).
@@ -1307,8 +1401,59 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// filter attached) onto `out`.
     pub fn wake_with_mask_from_readers(&self, delta: CellDelta, candidates: &[Name], out: &mut SVec<'a, Name>) {
         let effective = delta.with_plant(self.plant);
-        for &reader in candidates.iter() {
-            let bloom = self.reader_bloom(&effective.id, reader);
+        if effective.mask.is_none() {
+            out.extend_from_slice(candidates);
+            return;
+        }
+        if candidates.len() <= 8 {
+            for &reader in candidates.iter() {
+                let bloom = self.reader_bloom(&effective.id, reader);
+                if effective.wakes_bloom(bloom) {
+                    out.push(reader);
+                }
+            }
+            return;
+        }
+        let alloc = self.work.alloc;
+        let mut blooms: SVec<'a, Option<ModBloom>> = Vec::with_capacity_in(candidates.len(), alloc);
+        blooms.resize(candidates.len(), None);
+        if let Some(cell) = self.last.cell(&effective.id) {
+            let mut query_tasks: SVec<'a, L::Task> = Vec::with_capacity_in(candidates.len(), alloc);
+            let mut query_indices: SVec<'a, usize> = Vec::with_capacity_in(candidates.len(), alloc);
+            let has_work_blooms = !self.work.reader_blooms.is_empty();
+            for (index, &reader) in candidates.iter().enumerate() {
+                if has_work_blooms
+                    && let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader))
+                {
+                    if let Some(slot) = blooms.get_mut(index) {
+                        *slot = overridden;
+                    }
+                    continue;
+                }
+                if let Some(task) = self.last.task(&reader) {
+                    query_tasks.push(task);
+                    query_indices.push(index);
+                }
+            }
+            if !query_tasks.is_empty() {
+                self.last.for_each_reader_bloom(cell, &query_tasks, |t_idx, bloom| {
+                    if let Some(&c_idx) = query_indices.get(t_idx)
+                        && let Some(slot) = blooms.get_mut(c_idx)
+                    {
+                        *slot = Some(bloom);
+                    }
+                });
+            }
+        } else if !self.work.reader_blooms.is_empty() {
+            for (index, &reader) in candidates.iter().enumerate() {
+                if let Some(&overridden) = self.work.reader_blooms.get(&(effective.id, reader))
+                    && let Some(slot) = blooms.get_mut(index)
+                {
+                    *slot = overridden;
+                }
+            }
+        }
+        for (&reader, &bloom) in candidates.iter().zip(blooms.iter()) {
             if effective.wakes_bloom(bloom) {
                 out.push(reader);
             }

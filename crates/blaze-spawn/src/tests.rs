@@ -33,7 +33,8 @@ fn id(n: u64) -> ContentId {
 fn tool(name: &str) -> Tool<'static> {
     let mut guest_path = s("/t/");
     guest_path.push_str(name);
-    Tool { name: s(name), digest: id(name.len() as u64).0, guest_path }
+    let len = u64::try_from(name.len()).expect("tool name length fits in u64");
+    Tool { name: s(name), digest: id(len).0, guest_path }
 }
 
 fn list<T>(items: impl IntoIterator<Item = T>) -> AVec<'static, T> {

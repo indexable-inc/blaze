@@ -1,7 +1,7 @@
 //! Sans-IO 4 KiB-page block storage seam (`BlockIo`) and planted-bug controls (`StoragePlant`).
 //!
 //! Designed in the TigerBeetle style: storage engines (`AlternatingSuperblock`, `RingWal`,
-//! `AppendSlab`, and higher-level transactional stores such as `blaze-code-db`) speak ONLY
+//! `AppendSlab`, and higher-level transactional stores) speak ONLY
 //! three synchronous 4 KiB-page operations (`read_blocks`, `write_blocks`, `sync_all`) over
 //! [`Aligned`] / [`AlignedMut`] buffers.
 //!

@@ -684,3 +684,1233 @@ fn split_snippet_units_and_session_main_helpers() {
     });
     counting.assert_empty();
 }
+
+// ---------------------------------------------------------------------------
+// Relational pipeline, Datalog fixpoint/SCCs, batched BuildSpec, and .blzrepl persistence tests
+// ---------------------------------------------------------------------------
+
+struct RecordingHost<'id> {
+    changed: UnmanagedVec<'id, UnmanagedString<'id>>,
+    check_calls: u32,
+    last_check_certify: Option<bool>,
+    last_check_matrix: Option<blaze_api::CfgMatrixMode>,
+    build_calls: u32,
+    test_calls: u32,
+    last_build_packages: UnmanagedVec<'id, UnmanagedString<'id>>,
+    last_build_emit: Option<blaze_api::EmitMode>,
+    last_build_profile: Option<blaze_api::Profile>,
+    last_test_packages: UnmanagedVec<'id, UnmanagedString<'id>>,
+    last_test_filter: Option<UnmanagedString<'id>>,
+    store_usage_calls: usize,
+    last_store_query: Option<crate::StoreUsageQuery>,
+    telemetry_calls: usize,
+    kpi_calls: usize,
+    ab_calls: usize,
+    profile_txt: Option<UnmanagedString<'id>>,
+    start_txt: Option<UnmanagedString<'id>>,
+    kpis_tab: Option<UnmanagedString<'id>>,
+    ab_obs: UnmanagedVec<'id, crate::AbPairObs>,
+    fail_build: bool,
+}
+
+impl<'id> RecordingHost<'id> {
+    const fn new() -> Self {
+        Self {
+            changed: UnmanagedVec::new(),
+            check_calls: 0,
+            last_check_certify: None,
+            last_check_matrix: None,
+            build_calls: 0,
+            test_calls: 0,
+            last_build_packages: UnmanagedVec::new(),
+            last_build_emit: None,
+            last_build_profile: None,
+            last_test_packages: UnmanagedVec::new(),
+            last_test_filter: None,
+            store_usage_calls: 0,
+            last_store_query: None,
+            telemetry_calls: 0,
+            kpi_calls: 0,
+            ab_calls: 0,
+            profile_txt: None,
+            start_txt: None,
+            kpis_tab: None,
+            ab_obs: UnmanagedVec::new(),
+            fail_build: false,
+        }
+    }
+
+    fn free<A: core::alloc::Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        self.changed.free_elements_with(alloc);
+        self.last_build_packages.free_elements_with(alloc);
+        self.last_test_packages.free_elements_with(alloc);
+        self.last_test_filter.drop_with(alloc);
+        self.profile_txt.drop_with(alloc);
+        self.start_txt.drop_with(alloc);
+        self.kpis_tab.drop_with(alloc);
+        self.ab_obs.free(alloc);
+    }
+}
+
+impl<'id, A: core::alloc::Allocator> crate::PipelineHost<'id, A> for RecordingHost<'id> {
+    fn changed_files(
+        &mut self,
+        _git_ref: Option<&str>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<UnmanagedVec<'id, UnmanagedString<'id>>, UnmanagedString<'id>> {
+        let mut out = UnmanagedVec::with_capacity_in(alloc, self.changed.len());
+        for f in self.changed.iter() {
+            out.push(alloc, f.clone_in(alloc));
+        }
+        Ok(out)
+    }
+
+    fn execute_check(
+        &mut self,
+        spec: &blaze_api::CheckSpec<blaze_own::Alloc<'_>>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> crate::ActionExecution<'id> {
+        self.check_calls += 1;
+        self.last_check_certify = Some(spec.certify);
+        self.last_check_matrix = Some(spec.matrix);
+        crate::ActionExecution::ok_in("checked ok", 5, alloc)
+    }
+
+    fn execute_build(
+        &mut self,
+        spec: &blaze_api::BuildSpec<blaze_own::Alloc<'_>>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> crate::ActionExecution<'id> {
+        self.build_calls += 1;
+        while let Some(s) = self.last_build_packages.pop() {
+            s.free(alloc);
+        }
+        for p in spec.packages.iter() {
+            self.last_build_packages.push(alloc, UnmanagedString::from_str_in(alloc, p.as_str()));
+        }
+        self.last_build_emit = Some(spec.emit);
+        self.last_build_profile = Some(spec.profile);
+        if self.fail_build {
+            crate::ActionExecution::err_in(1, "build failed", 12, alloc)
+        } else {
+            crate::ActionExecution::ok_in("built batch ok", 18, alloc)
+        }
+    }
+
+    fn execute_test(
+        &mut self,
+        spec: &blaze_api::TestSpec<blaze_own::Alloc<'_>>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> crate::ActionExecution<'id> {
+        self.test_calls += 1;
+        while let Some(s) = self.last_test_packages.pop() {
+            s.free(alloc);
+        }
+        for p in spec.packages.iter() {
+            self.last_test_packages.push(alloc, UnmanagedString::from_str_in(alloc, p.as_str()));
+        }
+        if let Some(old) = self.last_test_filter.take() {
+            old.free(alloc);
+        }
+        self.last_test_filter = spec
+            .filter
+            .as_ref()
+            .map(|f| UnmanagedString::from_str_in(alloc, f.as_str()));
+        crate::ActionExecution::ok_in("all dst tests passed", 9, alloc)
+    }
+
+    fn store_usage(
+        &mut self,
+        query: &crate::StoreUsageQuery,
+        format: crate::OutputFormat,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::TableValue<'id>, UnmanagedString<'id>> {
+        self.store_usage_calls += 1;
+        self.last_store_query = Some(*query);
+
+        let cols = ["path", "kind", "bytes", "human", "pct", "records", "reclaimable_bytes"];
+        let mut columns = UnmanagedVec::with_capacity_in(alloc, cols.len());
+        for c in cols {
+            columns.push(alloc, UnmanagedString::from_str_in(alloc, c));
+        }
+
+        let seed_rows: &[(&str, &str, i64, &str, i64, i64, i64)] = &[
+            ("store/CodeRecord", "CodeRecord", 120_000, "117K", 60, 42, 0),
+            ("store/AIR", "AIR", 40_000, "39K", 20, 18, 0),
+            ("store/reclaimable", "reclaimable", 20_000, "20K", 10, 5, 20_000),
+            ("bin", "dir", 20_000, "20K", 10, 2, 0),
+            ("repl", "dir", 0, "0B", 0, 0, 0),
+        ];
+        let mut rows = UnmanagedVec::with_capacity_in(alloc, seed_rows.len());
+        for &(path, kind, bytes, human, pct, records, reclaimable) in seed_rows {
+            let mut row = UnmanagedVec::with_capacity_in(alloc, cols.len());
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, path)));
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, kind)));
+            row.push(alloc, crate::CellValue::Int(bytes));
+            row.push(alloc, crate::CellValue::Text(UnmanagedString::from_str_in(alloc, human)));
+            row.push(alloc, crate::CellValue::Int(pct));
+            row.push(alloc, crate::CellValue::Int(records));
+            row.push(alloc, crate::CellValue::Int(reclaimable));
+            rows.push(alloc, row);
+        }
+
+        let tty_view = (format == crate::OutputFormat::Tty).then(|| {
+            UnmanagedString::from_str_in(
+                alloc,
+                " 117K ┌── CodeRecord │████████████▒▒▒▒▒▒▒▒│  60%\n 195K └── ~/.blaze   │████████████████████│ 100%",
+            )
+        });
+        Ok(crate::TableValue::with_tty_view(columns, rows, tty_view))
+    }
+
+    fn load_run_telemetry(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::RunTelemetry<'id>, UnmanagedString<'id>> {
+        self.telemetry_calls += 1;
+        Ok(crate::RunTelemetry {
+            profile_txt: self.profile_txt.as_ref().map(|s| s.clone_in(alloc)),
+            start_txt: self.start_txt.as_ref().map(|s| s.clone_in(alloc)),
+            logical_cores: 16,
+        })
+    }
+
+    fn load_kpi_ledger(
+        &mut self,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<crate::KpiLedger<'id>, UnmanagedString<'id>> {
+        self.kpi_calls += 1;
+        Ok(crate::KpiLedger {
+            repo_tab: self.kpis_tab.as_ref().map(|s| s.clone_in(alloc)),
+            local_tab: None,
+        })
+    }
+
+    fn run_ab(
+        &mut self,
+        _req: &crate::AbRequest<'id>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<UnmanagedVec<'id, crate::AbPairObs>, UnmanagedString<'id>> {
+        self.ab_calls += 1;
+        let mut out = UnmanagedVec::with_capacity_in(alloc, self.ab_obs.len());
+        for &o in self.ab_obs.iter() {
+            out.push(alloc, o);
+        }
+        Ok(out)
+    }
+}
+
+fn sample_workspace<'id, A: core::alloc::Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+) -> crate::WorkspaceCatalog<'id> {
+    // Dependency DAG:
+    //   blaze-air  (leaf, lib, blaze-2026.11)
+    //     <- blaze-lir       (lib, blaze-2026.11)
+    //     <- blaze-macros    (proc-macro, 2024)
+    //          <- blaze-app  (bin+lib, 2024, depends ONLY on blaze-macros!)
+    //     <- blaze-cli       (bin+lib, 2024, depends on blaze-lir + blaze-macros)
+    //   blaze-solo (isolated lib, 2024)
+    let mut crates = UnmanagedVec::new();
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-air", "crates/blaze-air", "blaze-2026.11", false, false, true, &[], alloc),
+    );
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-lir", "crates/blaze-lir", "blaze-2026.11", false, false, true, &["blaze-air"], alloc),
+    );
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-macros", "crates/blaze-macros", "2024", true, false, true, &["blaze-air"], alloc),
+    );
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-app", "crates/blaze-app", "2024", false, true, true, &["blaze-macros"], alloc),
+    );
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-cli", "crates/blaze-cli", "2024", false, true, true, &["blaze-lir", "blaze-macros"], alloc),
+    );
+    crates.push(
+        alloc,
+        crate::CrateRecord::new_in("blaze-solo", "crates/blaze-solo", "2024", false, false, true, &[], alloc),
+    );
+    crate::WorkspaceCatalog::from_crates(crates, alloc)
+}
+
+#[test]
+fn pipeline_rdeps_where_build_test_dispatches_single_parallel_batch() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        let code = r#"
+            crates
+              .rdeps("blaze-air")
+              .where(|c| !c.is_proc_macro)
+              .build(.{ emit: Precompiled, profile: Release })
+              .test(.{ filter: "dst" })
+        "#;
+        assert!(crate::is_pipeline_snippet(code, &env, &alloc));
+
+        let outcome = crate::eval_pipeline(
+            code,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("pipeline must succeed");
+
+        assert!(outcome.ok);
+        // CRITICAL: ONE single parallel batch per action (never N serial calls!).
+        assert_eq!(host.build_calls, 1, "must dispatch exactly 1 batched build");
+        assert_eq!(host.test_calls, 1, "must dispatch exactly 1 batched test");
+        assert_eq!(outcome.actions_dispatched, 2);
+
+        // BuildSpec carried exact EmitMode::Precompiled + Profile::Release + topo-ordered non-proc-macro rdeps.
+        assert_eq!(host.last_build_emit, Some(blaze_api::EmitMode::Precompiled));
+        assert_eq!(host.last_build_profile, Some(blaze_api::Profile::Release));
+        assert_eq!(host.last_build_packages.len(), 3);
+        // Deterministic topological order: blaze-lir comes before blaze-cli; blaze-macros excluded!
+        let build_names = [
+            host.last_build_packages[0].as_str(),
+            host.last_build_packages[1].as_str(),
+            host.last_build_packages[2].as_str(),
+        ];
+        assert!(build_names.contains(&"blaze-lir"));
+        assert!(build_names.contains(&"blaze-app"));
+        assert!(build_names.contains(&"blaze-cli"));
+        assert!(!build_names.contains(&"blaze-macros"));
+        let pos_lir = build_names.iter().position(|&n| n == "blaze-lir").unwrap();
+        let pos_cli = build_names.iter().position(|&n| n == "blaze-cli").unwrap();
+        assert!(pos_lir < pos_cli, "topological order must place blaze-lir before blaze-cli");
+
+        // TestSpec carried the exact same selected packages + filter "dst".
+        assert_eq!(host.last_test_packages.len(), 3);
+        assert_eq!(host.last_test_filter.as_ref().map(|s| s.as_str()), Some("dst"));
+
+        // Non-TTY / MCP output MUST be compact blaze-tab (no ANSI escapes, header once).
+        let rendered = outcome.rendered.as_str();
+        assert!(rendered.starts_with("[["), "expected blaze-tab table, got:\n{rendered}");
+        assert!(!rendered.contains('\x1b'), "non-TTY blaze-tab output must contain zero ANSI codes");
+        assert!(rendered.contains("precompiled"), "{rendered}");
+        assert!(rendered.contains("dst"), "{rendered}");
+
+        outcome.free(&alloc);
+
+        // Empty-set safety: matching 0 crates must dispatch 0 builds (never silently build workspace!).
+        let empty_out = crate::eval_pipeline(
+            r#"crates.named("no-such-crate-*").build(.{ emit: Precompiled })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("empty pipeline");
+        assert!(empty_out.ok);
+        assert_eq!(host.build_calls, 1, "empty CrateSet must NOT trigger a build");
+        assert_eq!(empty_out.actions_dispatched, 0);
+        assert!(empty_out.rendered.as_str().contains("skipped"), "{}", empty_out.rendered.as_str());
+        empty_out.free(&alloc);
+
+        // Fail-fast chaining: if build fails, chained .test(...) must not run.
+        host.fail_build = true;
+        let fail_out = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Standalone { link: Full }, profile: Release }).test(.{ filter: "dst" })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("fail-fast pipeline");
+        assert!(!fail_out.ok);
+        assert_eq!(host.build_calls, 2);
+        assert_eq!(host.test_calls, 1, "test must be skipped when chained build failed");
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
+        );
+        fail_out.free(&alloc);
+
+        // Leading-dot shorthand: `.Standalone` defaults to `LtoMode::Thin`, while
+        // `.Standalone(.{ link: .Full, lto: .Full })` and `LtoMode::Full` select whole-program LTO.
+        host.fail_build = false;
+        let thin_default = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone, profile: .Release })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("standalone default thin lto");
+        assert!(thin_default.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
+        );
+        thin_default.free(&alloc);
+
+        let full_explicit = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ link: .Full, lto: .Full }), profile: .Release })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("standalone explicit full lto");
+        assert!(full_explicit.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        full_explicit.free(&alloc);
+
+        let qualified_lto = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Standalone { link: Incremental, lto: LtoMode::Full } })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("qualified LtoMode::Full");
+        assert!(qualified_lto.ok);
+        assert_eq!(
+            host.last_build_emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Incremental,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        qualified_lto.free(&alloc);
+
+        // Invalid lto string and invalid qualified LtoMode variant must be refused strictly.
+        let bad_lto = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: .Standalone(.{ lto: "turbo" }) })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid lto string must be refused");
+        assert!(bad_lto.message.as_str().contains("invalid `lto` mode"), "{}", bad_lto.message.as_str());
+        bad_lto.free(&alloc);
+
+        let bad_qual = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Standalone { lto: LtoMode::Incremental } })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("LtoMode::Incremental must be refused");
+        assert!(
+            bad_qual.message.as_str().contains("LtoMode::Incremental"),
+            "{}",
+            bad_qual.message.as_str()
+        );
+        bad_qual.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn datalog_fixpoint_reachable_from_sccs_and_dual_tab_vs_tty_rendering() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        // 1. Conditional transitive reachability via `fixpoint`:
+        // Unlike `crates.rdeps("blaze-air").where(|c| !c.is_proc_macro)` (which includes `blaze-app`
+        // reachable through proc-macro `blaze-macros`), `fixpoint` stops at proc-macro edges!
+        let fp = crate::eval_pipeline(
+            r#"fixpoint(crates.package("blaze-air"), |s| s.direct_rdeps().where(|c| !c.is_proc_macro)).names()"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("fixpoint query");
+        let fp_text = fp.rendered.as_str();
+        assert!(fp_text.contains("blaze-air"), "{fp_text}");
+        assert!(fp_text.contains("blaze-lir"), "{fp_text}");
+        assert!(fp_text.contains("blaze-cli"), "{fp_text}");
+        assert!(!fp_text.contains("blaze-macros"), "proc-macro barrier must block traversal: {fp_text}");
+        assert!(!fp_text.contains("blaze-app"), "crate behind proc-macro barrier must NOT be reached: {fp_text}");
+        fp.free(&alloc);
+
+        // 2. Arbitrary edge predicate via `reachable_from`: follow deps ONLY into `blaze-2026.11` crates.
+        let reach = crate::eval_pipeline(
+            r#"reachable_from(crates.package("blaze-cli"), |a, b| a.depends_on(b) && b.edition == "blaze-2026.11").names()"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("reachable_from query");
+        let r_text = reach.rendered.as_str();
+        assert!(r_text.contains("blaze-cli"), "{r_text}");
+        assert!(r_text.contains("blaze-lir"), "{r_text}");
+        assert!(r_text.contains("blaze-air"), "{r_text}");
+        assert!(!r_text.contains("blaze-macros"), "{r_text}");
+        reach.free(&alloc);
+
+        // 3. Dual rendering: Tab (non-TTY/MCP) vs aligned human Tty table over exact same rows.
+        let tab_out = crate::eval_pipeline(
+            r#"crates.named("blaze-*").inspect().sort_by("name").take(2)"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("tab inspect");
+        assert!(tab_out.rendered.as_str().starts_with("[["), "{}", tab_out.rendered.as_str());
+        assert!(!tab_out.rendered.as_str().contains('\x1b'));
+        tab_out.free(&alloc);
+
+        let tty_out = crate::eval_pipeline(
+            r#"crates.named("blaze-*").inspect().sort_by("name").take(2)"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tty,
+            &alloc,
+        )
+        .expect("tty inspect");
+        assert!(tty_out.rendered.as_str().contains("────"), "expected aligned TTY header rule:\n{}", tty_out.rendered.as_str());
+        assert!(tty_out.rendered.as_str().contains("blaze-air"), "{}", tty_out.rendered.as_str());
+        tty_out.free(&alloc);
+
+        // 4. Iterative Tarjan SCC + cycle detection on a cyclic graph.
+        let mut cyc_crates = UnmanagedVec::new();
+        cyc_crates.push(&alloc, crate::CrateRecord::new_in("a", "crates/a", "2024", false, false, true, &["b"], &alloc));
+        cyc_crates.push(&alloc, crate::CrateRecord::new_in("b", "crates/b", "2024", false, false, true, &["a"], &alloc));
+        cyc_crates.push(&alloc, crate::CrateRecord::new_in("c", "crates/c", "2024", false, false, true, &["a"], &alloc));
+        let cyc_cat = crate::WorkspaceCatalog::from_crates(cyc_crates, &alloc);
+
+        let cycles = crate::eval_pipeline(
+            "crates.cycles()",
+            &cyc_cat,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("cycles query");
+        let cyc_text = cycles.rendered.as_str();
+        assert!(cyc_text.contains("true"), "expected is_cycle=true: {cyc_text}");
+        assert!(cyc_text.contains("[a b]"), "expected cycle [a b]: {cyc_text}");
+        assert!(!cyc_text.contains(" c"), "acyclic node c must not be in cycles: {cyc_text}");
+        cycles.free(&alloc);
+
+        // Strict error refusal on unknown BuildSpec field.
+        let bad = crate::eval_pipeline(
+            r#"crates.package("blaze-air").build(.{ emit: Precompiled, bogus: true })"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("unknown BuildSpec field must be refused");
+        assert!(bad.message.as_str().contains("bogus"), "{}", bad.message.as_str());
+        bad.free(&alloc);
+
+        cyc_cat.free(&alloc);
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn blzrepl_orthogonal_persistence_round_trip_reloads_bindings_closures_and_skips_ephemeral() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut host = RecordingHost::new();
+
+        // Session A: bind CrateSet, BuildSpec record, AST closure with capture, relocatable
+        // compiled closure (CodeId + env_bytes + using_caps), AND a non-persistent EphemeralHandle.
+        let snapshot_text = {
+            let mut env_a = crate::PipelineEnv::new();
+            let r1 = crate::eval_pipeline(
+                r#"let core = crates.rdeps("blaze-air").where(|c| !c.is_proc_macro)"#,
+                &catalog,
+                &mut env_a,
+                &mut host,
+                crate::OutputFormat::Tab,
+                &alloc,
+            )
+            .expect("bind core");
+            r1.free(&alloc);
+
+            let r2 = crate::eval_pipeline(
+                r#"let spec = .{ emit: Precompiled, profile: Release }"#,
+                &catalog,
+                &mut env_a,
+                &mut host,
+                crate::OutputFormat::Tab,
+                &alloc,
+            )
+            .expect("bind spec");
+            r2.free(&alloc);
+
+            let r3 = crate::eval_pipeline(
+                r#"let want_bins = |c| c.has_bin"#,
+                &catalog,
+                &mut env_a,
+                &mut host,
+                crate::OutputFormat::Tab,
+                &alloc,
+            )
+            .expect("bind closure");
+            r3.free(&alloc);
+
+            // Attach a relocatable compiled closure (CodeId + env_bytes + base_offset + using_caps).
+            let mut comp_params = UnmanagedVec::new();
+            comp_params.push(&alloc, UnmanagedString::from_str_in(&alloc, "c"));
+            let mut comp_using = UnmanagedVec::new();
+            comp_using.push(&alloc, UnmanagedString::from_str_in(&alloc, "fs:ro"));
+            let compiled_ref = crate::CompiledClosureRef::new_in(
+                [0xAB; 32],
+                &[0x10, 0x20, 0x30, 0x40],
+                0x80,
+                &["fs:ro", "clock"],
+                &alloc,
+            );
+            env_a.set(
+                "compiled_fn",
+                crate::PipelineValue::Closure(crate::PersistedClosure {
+                    params: comp_params,
+                    body_src: UnmanagedString::from_str_in(&alloc, "c.has_lib"),
+                    captures: UnmanagedVec::new(),
+                    using_caps: comp_using,
+                    compiled: Some(compiled_ref),
+                }),
+                &alloc,
+            );
+
+            // Bind an explicitly non-persistent runtime handle (must be skipped cleanly!).
+            env_a.set(
+                "live_job",
+                crate::PipelineValue::EphemeralHandle {
+                    kind: UnmanagedString::from_str_in(&alloc, "BuildJob"),
+                    label: UnmanagedString::from_str_in(&alloc, "pid-9999"),
+                },
+                &alloc,
+            );
+
+            let (snap, stats) = crate::encode_session_snapshot_json(
+                &env_a,
+                &catalog,
+                ReplEdition::Blaze2026_11,
+                4,
+                &alloc,
+            );
+            assert_eq!(stats.persisted_bindings, 4);
+            assert_eq!(stats.skipped_ephemeral, 1);
+            // Drop Session A completely!
+            env_a.free(&alloc);
+            snap
+        };
+
+        // Session B (cold restart!): reload `.blzrepl` snapshot and run follow-up pipeline!
+        let mut restored =
+            crate::decode_session_snapshot_json(snapshot_text.as_str(), &catalog, &alloc)
+                .expect("decode snapshot into fresh session");
+        snapshot_text.free(&alloc);
+
+        assert_eq!(restored.edition, ReplEdition::Blaze2026_11);
+        assert_eq!(restored.turn, 4);
+        assert!(restored.fingerprint_matched);
+        assert!(restored.env.get("live_job").is_none(), "ephemeral handle must not be persisted");
+
+        // Verify relocatable compiled closure survived byte-for-byte with its `using_caps`.
+        match restored.env.get("compiled_fn") {
+            Some(crate::PipelineValue::Closure(cl)) => {
+                let comp = cl.compiled.as_ref().expect("compiled closure ref preserved");
+                assert_eq!(comp.code_id, [0xAB; 32]);
+                assert_eq!(comp.env_bytes.as_slice(), &[0x10, 0x20, 0x30, 0x40]);
+                assert_eq!(comp.base_offset, 0x80);
+                assert_eq!(comp.using_caps.len(), 2);
+                assert_eq!(comp.using_caps[0].as_str(), "fs:ro");
+                assert_eq!(comp.using_caps[1].as_str(), "clock");
+            }
+            _ => panic!("expected restored compiled closure"),
+        }
+
+        // Evaluate follow-up expression using reloaded `core`, `want_bins`, and `spec`!
+        let follow = crate::eval_pipeline(
+            "core.where(want_bins).build(spec)",
+            &catalog,
+            &mut restored.env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("follow-up evaluation after reload");
+        assert!(follow.ok);
+        assert_eq!(host.build_calls, 1);
+        assert_eq!(host.last_build_emit, Some(blaze_api::EmitMode::Precompiled));
+        assert_eq!(host.last_build_profile, Some(blaze_api::Profile::Release));
+        assert_eq!(host.last_build_packages.len(), 2); // blaze-app + blaze-cli (both have bins!)
+        follow.free(&alloc);
+
+        restored.free(&alloc);
+        host.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn session_wire_validates_names_paths_and_round_trips_frames() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        assert!(crate::validate_session_name("dev").is_ok());
+        assert!(crate::validate_session_name("wave_3-ci").is_ok());
+        assert!(crate::validate_session_name("").is_err());
+        assert!(crate::validate_session_name("../escape").is_err());
+        assert!(crate::validate_session_name("a/b").is_err());
+        assert!(crate::validate_session_name("has space").is_err());
+
+        let ws = crate::workspace_hash_hex("/Volumes/Projects/blaze");
+        let snap_rel = crate::session_snapshot_rel(&ws, "dev", &alloc).expect("valid snapshot rel");
+        let sock_rel = crate::session_socket_rel(&ws, "dev", &alloc).expect("valid socket rel");
+        assert!(snap_rel.as_str().starts_with("repl/"));
+        assert!(snap_rel.as_str().ends_with("-dev.blzrepl"));
+        assert!(sock_rel.as_str().ends_with("-dev.sock"));
+        snap_rel.free(&alloc);
+        sock_rel.free(&alloc);
+        assert!(crate::session_snapshot_rel(&ws, "../bad", &alloc).is_err());
+        assert!(crate::session_socket_rel(b"NOTHEX123456", "dev", &alloc).is_err());
+
+        let req = crate::SessionRequest::Eval {
+            code: UnmanagedString::from_str_in(&alloc, "crates.count()"),
+            reset: false,
+            edition: Some(ReplEdition::Blaze2026_11),
+            format: crate::OutputFormat::Tab,
+        };
+        let encoded = crate::encode_session_request(&req, &alloc).expect("encode req");
+        req.free(&alloc);
+        let decoded = crate::decode_session_request(encoded.as_bytes(), &alloc).expect("decode req");
+        encoded.free(&alloc);
+        match decoded {
+            crate::SessionRequest::Eval { code, reset, edition, format } => {
+                assert_eq!(code.as_str(), "crates.count()");
+                assert!(!reset);
+                assert_eq!(edition, Some(ReplEdition::Blaze2026_11));
+                assert_eq!(format, crate::OutputFormat::Tab);
+                code.free(&alloc);
+            }
+            other => {
+                other.free(&alloc);
+                panic!("expected Eval");
+            }
+        }
+
+        // Unknown trailing field must reject cleanly with zero unmanaged memory leak!
+        let bad_req = crate::decode_session_request(
+            br#"{"op":"eval","code":"crates.count()","bogus":1}"#,
+            &alloc,
+        )
+        .expect_err("unknown field in session request must be refused");
+        bad_req.free(&alloc);
+
+        let pong = crate::SessionReply::Pong { turn: 3, bindings: 2, items: 1, idle_secs: 42 };
+        let enc_pong = crate::encode_session_reply(&pong, &alloc).expect("encode pong");
+        pong.free(&alloc);
+        let dec_pong = crate::decode_session_reply(enc_pong.as_bytes(), &alloc).expect("decode pong");
+        enc_pong.free(&alloc);
+        assert!(matches!(
+            dec_pong,
+            crate::SessionReply::Pong { turn: 3, bindings: 2, items: 1, idle_secs: 42 }
+        ));
+        dec_pong.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_store_usage_options_filter_sort_and_dual_rendering() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        assert!(crate::is_pipeline_snippet("store.usage()", &env, &alloc));
+        assert!(crate::is_pipeline_snippet(
+            "store.usage(.{ depth: 2, by: .Kind })",
+            &env,
+            &alloc
+        ));
+        assert!(crate::is_pipeline_snippet(
+            "let u = store.usage(.{ depth: 2 }).where(|r| r.bytes > 0).sort_by_desc(\"bytes\")",
+            &env,
+            &alloc
+        ));
+
+        // 1. Non-TTY / MCP (`OutputFormat::Tab`) emits pure `blaze-tab` with zero ANSI/box chrome.
+        let tab_out = crate::eval_pipeline(
+            "store.usage(.{ depth: 2, by: .Kind, top: 16 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("store.usage tab");
+        assert!(tab_out.ok);
+        assert_eq!(host.store_usage_calls, 1);
+        assert_eq!(
+            host.last_store_query,
+            Some(crate::StoreUsageQuery { depth: 2, top: 16, by: crate::StoreUsageBy::Kind })
+        );
+        let tab_s = tab_out.rendered.as_str();
+        assert!(!tab_s.contains('\x1b'), "Tab mode must contain zero ANSI: {tab_s}");
+        assert!(!tab_s.contains('█'), "Tab mode must not draw TTY bar blocks: {tab_s}");
+        assert!(tab_s.contains("path") && tab_s.contains("reclaimable_bytes"), "{tab_s}");
+        assert!(tab_s.contains("CodeRecord") && tab_s.contains("120000"), "{tab_s}");
+        tab_out.free(&alloc);
+
+        // 2. Interactive TTY (`OutputFormat::Tty`) renders the `dust`-style bar tree view directly.
+        let tty_out = crate::eval_pipeline(
+            "store.usage()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tty,
+            &alloc,
+        )
+        .expect("store.usage tty");
+        assert!(tty_out.ok);
+        assert_eq!(host.last_store_query, Some(crate::StoreUsageQuery::default()));
+        assert!(tty_out.rendered.as_str().contains("└── ~/.blaze"), "{}", tty_out.rendered.as_str());
+        assert!(tty_out.rendered.as_str().contains('█'), "{}", tty_out.rendered.as_str());
+        tty_out.free(&alloc);
+
+        // 3. Filtering & sorting via `.where(|r| r.bytes > 0).sort_by_desc("bytes")` works as a
+        //    first-class TableValue and drops the raw-tree tty_view so filtered rows render!
+        let filtered = crate::eval_pipeline(
+            "let u = store.usage(.{ depth: 2 }).where(|r| r.bytes > 0).sort_by_desc(\"bytes\")",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("filtered store.usage");
+        assert!(filtered.ok);
+        assert_eq!(filtered.bound_name.as_ref().map(|s| s.as_str()), Some("u"));
+        let fs = filtered.rendered.as_str();
+        assert!(!fs.contains("repl"), "zero-byte row should be filtered out: {fs}");
+        let pos_code = fs.find("CodeRecord").expect("CodeRecord present");
+        let pos_air = fs.find("AIR").expect("AIR present");
+        assert!(pos_code < pos_air, "expected bytes descending order: {fs}");
+        filtered.free(&alloc);
+
+        // Bound `u` in TTY renders the filtered table, NOT the unfiltered dust tree.
+        let bound_tty = crate::eval_pipeline(
+            "u",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tty,
+            &alloc,
+        )
+        .expect("bound u in tty");
+        assert!(!bound_tty.rendered.as_str().contains("└── ~/.blaze"));
+        assert!(bound_tty.rendered.as_str().contains("CodeRecord"));
+        bound_tty.free(&alloc);
+
+        // 4. Strict option validation refuses unknown keys and invalid `by` modes.
+        let bad_key = crate::eval_pipeline(
+            "store.usage(.{ bogus: 1 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("unknown option key must fail");
+        assert!(bad_key.message.as_str().contains("bogus"));
+        bad_key.free(&alloc);
+
+        let bad_by = crate::eval_pipeline(
+            "store.usage(.{ by: .Invalid })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid by mode must fail");
+        assert!(bad_by.message.as_str().contains("by"));
+        bad_by.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_check_certify_and_cfg_matrix_options_default_zero_overhead() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        // 1. Default `.check()` leaves `certify == false` and `matrix == Default` (0 ms overhead).
+        let def_out = crate::eval_pipeline(
+            "crates.check()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("default check");
+        assert!(def_out.ok);
+        assert_eq!(host.check_calls, 1);
+        assert_eq!(host.last_check_certify, Some(false));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::Default));
+        def_out.free(&alloc);
+
+        // 2. Opt-in certifying compilation: `crates.check(.{ certify: true })`.
+        let cert_out = crate::eval_pipeline(
+            "crates.check(.{ certify: true })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("certify check");
+        assert!(cert_out.ok);
+        assert_eq!(host.last_check_certify, Some(true));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::Default));
+        cert_out.free(&alloc);
+
+        // 3. Opt-in cfg matrix mode: `crates.check(.{ matrix: .AllCfgs })`.
+        let matrix_out = crate::eval_pipeline(
+            "crates.check(.{ matrix: .AllCfgs })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("all_cfgs matrix check");
+        assert!(matrix_out.ok);
+        assert_eq!(host.last_check_certify, Some(false));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::AllCfgs));
+        matrix_out.free(&alloc);
+
+        // 4. Combined with path-qualified enum: `crates.check(.{ certify: true, matrix: CfgMatrixMode::AllCfgs })`.
+        let both_out = crate::eval_pipeline(
+            "crates.check(.{ certify: true, matrix: CfgMatrixMode::AllCfgs })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("combined certify + matrix check");
+        assert!(both_out.ok);
+        assert_eq!(host.last_check_certify, Some(true));
+        assert_eq!(host.last_check_matrix, Some(blaze_api::CfgMatrixMode::AllCfgs));
+        both_out.free(&alloc);
+
+        // 5. Invalid `matrix` variant and non-boolean `certify` are strictly refused.
+        let bad_matrix = crate::eval_pipeline(
+            "crates.check(.{ matrix: .Bogus })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("invalid matrix variant must fail");
+        assert!(bad_matrix.message.as_str().contains("matrix"));
+        bad_matrix.free(&alloc);
+
+        let bad_certify = crate::eval_pipeline(
+            "crates.check(.{ certify: \"yes\" })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("non-bool certify must fail");
+        assert!(bad_certify.message.as_str().contains("certify"));
+        bad_certify.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_runs_last_bottlenecks_filter_sort_and_explain() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+        host.profile_txt = Some(UnmanagedString::from_str_in(
+            &alloc,
+            "phases       process start to runtime start 1000000 · runtime start to main 2000000 · open_store 15000000 · in main 950000000 (ns)\n\
+             phase used   front: user 180ms sys 20ms\n\
+             phase used   lto: user 720ms sys 30ms\n\
+             build phases mode=aot front=120ms walk=90ms (verify=35ms) lto=600ms assemble=45ms link=80ms io=25ms (compiled=120 cached=40 edge_hits=30 unkeyed=0 stubs=0)\n\
+             lto phases   bfs=15ms pgo=5ms inline=180ms prep=20ms emit=380ms (lir_hit=90/100 emit_hit=80/100 lto_thin_cache_hits=80 lto_thin_recompiled=20 hot_opt=0 mid_opt=10 cold_fast=240 direct_isel=50/100 lir_dedup=12)\n\
+             link phases  assemble=45ms eh_room=2ms order=5ms fold=8ms reloc=15ms fixups=3ms eh=2ms write=25ms uuid=1ms sign=14ms io=5ms\n",
+        ));
+
+        assert!(crate::is_pipeline_snippet("runs.last().bottlenecks()", &env, &alloc));
+        assert!(crate::is_pipeline_snippet(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\")",
+            &env,
+            &alloc
+        ));
+
+        // 1. `runs.last().bottlenecks()` ranks Lever #1 (`lto`) at row 0 and flags `cold_fast_leak`.
+        let bn = crate::eval_pipeline(
+            "runs.last().bottlenecks()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.last().bottlenecks()");
+        assert!(bn.ok);
+        assert_eq!(host.telemetry_calls, 1);
+        let s = bn.rendered.as_str();
+        for col in [
+            "phase",
+            "wall_ms",
+            "cpu_ms",
+            "avg_cores",
+            "effective_p_par",
+            "wasted_core_ms",
+            "floor_ms",
+            "floor_ratio",
+            "cold_fast_leak",
+            "max_recoverable_ms",
+        ] {
+            assert!(s.contains(col), "missing bottleneck column `{col}` in: {s}");
+        }
+        // Lever #1 (`lto`, wall=600ms) must appear before `front` (120ms) and `link` (80ms).
+        let pos_lto = s.find("lto").expect("lto present");
+        let pos_front = s.find("front").expect("front present");
+        let pos_link = s.find("link").expect("link present");
+        assert!(pos_lto < pos_front && pos_lto < pos_link, "expected lto as Lever #1: {s}");
+        assert!(s.contains("true"), "expected cold_fast_leak=true when hot_opt=0 & cold_fast=240: {s}");
+        bn.free(&alloc);
+
+        // 2. Direct query-planned filter + sort on `runs.last()`.
+        let filtered = crate::eval_pipeline(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\")",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("filtered runs.last()");
+        assert!(filtered.ok);
+        let fs = filtered.rendered.as_str();
+        assert!(fs.contains("lto"), "lto has floor_ratio > 10: {fs}");
+        assert!(fs.contains("io"), "io has floor_ratio = 25/0.5 = 50 > 10: {fs}");
+        filtered.free(&alloc);
+
+        // 3. `.explain()` renders Logical vs Optimized plan for the pipeline.
+        let exp = crate::eval_pipeline(
+            "runs.last().where(|r| r.floor_ratio > 10).sort_by_desc(\"max_recoverable_ms\").project([\"phase\", \"max_recoverable_ms\"]).take(2).explain()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.last() explain");
+        assert!(exp.ok);
+        let es = exp.rendered.as_str();
+        assert!(es.contains("== Logical Plan =="), "{es}");
+        assert!(es.contains("== Optimized Plan (bstd::frame) =="), "{es}");
+        assert!(es.contains("projected_cols=2"), "{es}");
+        assert!(es.contains("[pushed down]"), "{es}");
+        exp.free(&alloc);
+
+        // 4. `runs.spans()` exposes granular sub-phases (`lto.emit`, `link.write`).
+        let spans = crate::eval_pipeline(
+            "runs.spans()",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.spans()");
+        assert!(spans.ok);
+        assert!(spans.rendered.as_str().contains("lto.emit"), "{}", spans.rendered.as_str());
+        assert!(spans.rendered.as_str().contains("link.write"), "{}", spans.rendered.as_str());
+        spans.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let catalog = sample_workspace(&alloc);
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+
+        // 6 stable baseline observations (~2000ms) followed by a sharp +65% regression (~3300ms)
+        // in the exact same confounder stratum (`cold:c16:idle`).
+        host.kpis_tab = Some(UnmanagedString::from_str_in(
+            &alloc,
+            "[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];\n\
+              [r01 blaze_cli 2000.0 180.0 42.0 1800.0 48000000 96 590000 11.2 0.08 16 140 cold nominal 1796790001]\n\
+              [r02 blaze_cli 2010.0 182.0 43.0 1805.0 48000000 96 590500 11.1 0.08 16 145 cold nominal 1796790002]\n\
+              [r03 blaze_cli 1995.0 179.0 41.0 1798.0 48000000 96 590200 11.3 0.08 16 135 cold nominal 1796790003]\n\
+              [r04 blaze_cli 2005.0 181.0 42.0 1802.0 48000000 96 590400 11.2 0.08 16 150 cold nominal 1796790004]\n\
+              [r05 blaze_cli 1998.0 180.0 42.0 1800.0 48000000 96 590100 11.2 0.08 16 142 cold nominal 1796790005]\n\
+              [r06 blaze_cli 2002.0 181.0 42.0 1801.0 48000000 96 590300 11.2 0.08 16 138 cold nominal 1796790006]\n\
+              [r07 blaze_cli 3300.0 181.0 42.0 1850.0 48200000 96 595000 10.5 0.08 16 140 cold nominal 1796790007]\n\
+              [r08 blaze_cli 3320.0 182.0 43.0 1855.0 48200000 96 595100 10.4 0.08 16 145 cold nominal 1796790008]\n\
+              [r09 blaze_cli 3290.0 180.0 41.0 1848.0 48200000 96 595200 10.6 0.08 16 141 cold nominal 1796790009]\n\
+              [r01 hello_world 21000.0 140.0 135.0 110.0 3479552 17 1432 5.6 0.03 16 120 warm nominal 1796790001]]\n",
+        ));
+
+        // 1. `runs.kpis("blaze-cli").changepoints()` normalizes `-` to `_`, filters out hello_world,
+        //    and detects the BOCPD changepoint at r07 with non-confounded Pearl stratification!
+        let cp = crate::eval_pipeline(
+            "runs.kpis(\"blaze-cli\").changepoints().where(|r| r.alert == true)",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.kpis changepoints");
+        assert!(cp.ok);
+        assert_eq!(host.kpi_calls, 1);
+        let cps = cp.rendered.as_str();
+        assert!(cps.contains("r07"), "expected BOCPD changepoint alert at r07: {cps}");
+        assert!(!cps.contains("hello_world"), "crate filter must exclude hello_world: {cps}");
+        assert!(cps.contains("cold:c16:idle"), "expected Pearl back-door stratum: {cps}");
+        assert!(cps.contains("false"), "expected unconfounded shift (confounded=false): {cps}");
+        cp.free(&alloc);
+
+        // 2. `runs.ab(.{ a: "main", b: "HEAD", cmd: "...", pairs: 6 })` computes exact BF10 & verdict.
+        for (i, (a, b)) in [
+            (100.0, 82.0),
+            (102.0, 81.0),
+            (99.0, 80.0),
+            (101.0, 83.0),
+            (100.5, 81.5),
+            (99.5, 80.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.ab_obs.push(
+                &alloc,
+                crate::AbPairObs {
+                    pair_index: i,
+                    order_ab: i % 2 == 0,
+                    a_wall_ms: a,
+                    b_wall_ms: b,
+                },
+            );
+        }
+
+        let ab = crate::eval_pipeline(
+            "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"blaze check -p blaze-repl\", pairs: 6 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect("runs.ab");
+        assert!(ab.ok);
+        assert_eq!(host.ab_calls, 1);
+        let abs = ab.rendered.as_str();
+        assert!(abs.contains("CausalSpeedup"), "expected CausalSpeedup with large BF10: {abs}");
+        assert!(abs.contains("bayes_factor_10"), "{abs}");
+        assert!(abs.contains("hodges_lehmann_ms"), "{abs}");
+        ab.free(&alloc);
+
+        // 3. Unknown option key on `runs.ab(...)` is strictly refused.
+        let bad_ab = crate::eval_pipeline(
+            "runs.ab(.{ a: \"main\", b: \"HEAD\", cmd: \"true\", bogus: 1 })",
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+            &alloc,
+        )
+        .expect_err("unknown ab option must fail");
+        assert!(bad_ab.message.as_str().contains("bogus"));
+        bad_ab.free(&alloc);
+
+        host.free(&alloc);
+        env.free(&alloc);
+        catalog.free(&alloc);
+    });
+    counting.assert_empty();
+}

@@ -51,6 +51,8 @@ mod release_opts;
 mod sfi_meter;
 pub mod shrink_wrap;
 pub mod sme2;
+pub mod soft_fp_abi;
+pub mod stack_protect;
 mod x86_64;
 
 pub use lir_helpers::ScratchOrder;
@@ -2074,7 +2076,7 @@ impl Tier for Optimizer {
 
 /// Wires `TrapSource` metadata onto placeholder `TrapRow`s (`site == Some((0, ordinal))`) emitted
 /// by `misel`, preserving any already-resolved trap rows (such as x86-64 div-zero/overflow `ud2`s).
-fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
+pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], alloc: Alloc<'a>) {
     if emitted.traps.is_empty() {
         return;
     }
@@ -2097,14 +2099,7 @@ fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], alloc
 }
 
 fn has_f16_or_f128(view: &blaze_lir::View<'_>) -> bool {
-    let is_soft = |bits: u16| {
-        let ty = blaze_lir::Ty(bits);
-        ty.form() == blaze_lir::ty::Form::Scalar
-            && matches!(ty.elem(), blaze_lir::Scalar::F16 | blaze_lir::Scalar::F128)
-    };
-    view.tys.iter().any(|&b| is_soft(b))
-        || view.compound_tys.iter().any(|&b| is_soft(b))
-        || view.sig_params.iter().any(|p| is_soft(p.ty))
+    soft_fp_abi::has_scalar_soft_fp(view)
 }
 
 /// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
@@ -2509,9 +2504,7 @@ fn needs_pre_opt_legalize(view: &blaze_lir::View<'_>) -> bool {
     let is_non_native = |bits: u16| -> bool {
         let ty = blaze_lir::Ty(bits);
         match ty.form() {
-            blaze_lir::ty::Form::Scalar => {
-                matches!(ty.elem(), blaze_lir::Scalar::F16 | blaze_lir::Scalar::F128)
-            }
+            blaze_lir::ty::Form::Scalar => soft_fp_abi::scalar_soft_width(ty).is_some(),
             blaze_lir::ty::Form::Vector => {
                 let is_native_128 = ty.bits(64) == 128
                     && !matches!(
@@ -2721,6 +2714,7 @@ pub fn emit_opt_record_routed_with_bpg2<'a>(
         traps,
         Plant::None,
         bpg2,
+        stack_protect::StackProtectorMode::None,
         alloc,
     )
 }
@@ -2752,6 +2746,34 @@ pub fn emit_opt_record_routed<'a>(
     emit_opt_record_planted(func, names, routines, opts, opts.emit_profile(), traps, Plant::None, alloc)
 }
 
+/// Emit with stack protection using the Linux x86-64 C runtime's guard and
+/// failure handler.
+pub fn emit_opt_record_with_stack_protector<'a>(
+    func: Verified<'_>,
+    names: &dyn Names,
+    routines: &RoutinePlaces,
+    opts: OptRecordAbiOpts<'_>,
+    traps: &[TrapSource],
+    mode: stack_protect::StackProtectorMode,
+    alloc: Alloc<'a>,
+) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    if mode != stack_protect::StackProtectorMode::None
+        && (opts.machine.arch != Arch::X86_64 || opts.machine.os != blaze_tier::Os::Linux
+            || func.view().head.attrs & FnAttrs::NAKED != 0)
+    {
+        return Err(selector_refused(
+            if opts.machine.arch == Arch::Arm64 { Selector::Misel } else { Selector::X64 },
+            None,
+            blaze_tier::TierError::Refused {
+                tier: blaze_tier::TierName::Optimizer,
+                inst: None,
+                what: "stack protection requires Linux x86-64 and a compiler-managed frame",
+            },
+        ));
+    }
+    emit_opt_record_planted_with_bpg2(func, names, routines, opts, opts.emit_profile(), traps, Plant::None, None, mode, alloc)
+}
+
 /// [`emit_opt_record_routed`] with a test's `plant` ([`Plant`]).
 #[expect(clippy::too_many_arguments, reason = "internal routed record emitter with explicit profile and test plant")]
 pub(crate) fn emit_opt_record_planted<'a>(
@@ -2764,7 +2786,7 @@ pub(crate) fn emit_opt_record_planted<'a>(
     plant: Plant,
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
-    emit_opt_record_planted_with_bpg2(func, names, routines, opts, profile, traps, plant, None, alloc)
+    emit_opt_record_planted_with_bpg2(func, names, routines, opts, profile, traps, plant, None, stack_protect::StackProtectorMode::None, alloc)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal record emitter threading profile, plant, and optional BPG2 view")]
@@ -2777,6 +2799,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
     traps: &[TrapSource],
     plant: Plant,
     bpg2: Option<(bolt::Bpg2View<'_>, bolt::Bpg2BodyKey)>,
+    stack_protector: stack_protect::StackProtectorMode,
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
     let machine = opts.machine;
@@ -2815,7 +2838,7 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         }
         let x64_fast_mode = fast_mode || is_mega_fn(emit_v.view());
         let mut emitted =
-            x86_64::emit_opt_x64(emit_v.view(), names, CallMode::GotSlot, machine.features, x64_fast_mode, alloc)
+            x86_64::emit_opt_x64_with_stack_protector(&emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, alloc)
                 .map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         apply_trap_sources(&mut emitted, traps, alloc);
         let insts = u32::try_from(emitted.code.len())

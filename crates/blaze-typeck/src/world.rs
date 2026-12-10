@@ -243,6 +243,9 @@ impl TraitFlags {
     pub const SELF_STATIC: u32 = 1 << 7;
     /// `#[blaze::drop_with]`: contextual teardown trait (`DropWith<C>`) for `#[blaze::linear]` types.
     pub const DROP_WITH: u32 = 1 << 8;
+    /// `#[blaze::coherent]`: globally coherent soundness trait that can never be scoped via `with`
+    /// or `#[blaze::scoped_impl]`.
+    pub const COHERENT: u32 = 1 << 9;
 
     pub const fn has(self, bits: u32) -> bool {
         self.0 & bits != 0
@@ -301,6 +304,35 @@ impl ConstParams<'_> {
     }
 }
 
+/// Canonical classification of a `using` parameter name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsingCap {
+    Alloc,
+    CallerLocation,
+    Witness,
+    Custom(Name),
+}
+
+impl UsingCap {
+    pub const fn from_name(name: Name) -> Self {
+        match name {
+            UsingParam::ALLOC_NAME => Self::Alloc,
+            UsingParam::CALLER_LOCATION_NAME => Self::CallerLocation,
+            UsingParam::WITNESS_NAME => Self::Witness,
+            name => Self::Custom(name),
+        }
+    }
+
+    pub const fn name(self) -> Name {
+        match self {
+            Self::Alloc => UsingParam::ALLOC_NAME,
+            Self::CallerLocation => UsingParam::CALLER_LOCATION_NAME,
+            Self::Witness => UsingParam::WITNESS_NAME,
+            Self::Custom(name) => name,
+        }
+    }
+}
+
 /// One `using` capability parameter declared on a function signature (`using alloc: &Alloc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct UsingParam {
@@ -310,6 +342,29 @@ pub struct UsingParam {
     pub mutbl: Mutbl,
     /// 0-based index into `FnSig::inputs` (always trailing: `explicit_input_count()..inputs.len()`).
     pub param_index: u32,
+}
+
+impl UsingParam {
+    pub const ALLOC_NAME: Name = Name::of("alloc");
+    // Hidden ABI names cannot be written as source parameter identifiers.
+    pub const CALLER_LOCATION_NAME: Name = Name::of("$caller_location");
+    pub const WITNESS_NAME: Name = Name::of("$witness");
+
+    pub const fn cap(self) -> UsingCap {
+        UsingCap::from_name(self.name)
+    }
+
+    pub const fn from_cap(cap: UsingCap, mutbl: Mutbl, param_index: u32) -> Self {
+        Self { name: cap.name(), mutbl, param_index }
+    }
+
+    pub const fn caller_location(param_index: u32) -> Self {
+        Self::from_cap(UsingCap::CallerLocation, Mutbl::Not, param_index)
+    }
+
+    pub const fn witness(param_index: u32) -> Self {
+        Self::from_cap(UsingCap::Witness, Mutbl::Not, param_index)
+    }
 }
 
 /// A fn item's signature (a method's too), in its own portable table.
@@ -358,6 +413,26 @@ pub struct FnSig<'w> {
 }
 
 impl FnSig<'_> {
+    pub fn has_using_cap(&self, cap: UsingCap) -> bool {
+        self.using_params.iter().any(|param| param.cap() == cap)
+    }
+
+    pub fn tracks_caller(&self) -> bool {
+        self.caller_location_param().is_some()
+    }
+
+    pub fn caller_location_param(&self) -> Option<UsingParam> {
+        self.using_params.iter().copied().find(|param| param.cap() == UsingCap::CallerLocation)
+    }
+
+    /// Inputs handled by ordinary argument lowering. The caller-location pointer is
+    /// supplied by the call ABI.
+    pub fn call_inputs(&self) -> impl Iterator<Item = PTy> + '_ {
+        let hidden = self.caller_location_param().map(|param| param.param_index as usize);
+        self.inputs.iter().copied().enumerate()
+            .filter_map(move |(index, ty)| (hidden != Some(index)).then_some(ty))
+    }
+
     /// Number of user-written explicit parameters (`inputs.len() - using_params.len()`).
     #[inline]
     pub const fn explicit_input_count(&self) -> usize {
@@ -746,6 +821,9 @@ impl TypeAttrs {
     /// `#[blaze::soa]` on a struct: compiler-planned single-slab Structure-of-Arrays backed by
     /// `blaze_ty::soa_ty::SoaLayoutPlan` and `rules/soa_bounds::SoaLenEnv`. Bit 55.
     pub const SOA: u64 = 1 << 55;
+    /// `#[repr(wire)]` on a struct: deterministic little-endian wire layout (bit-packed when
+    /// carrying arbitrary bit-width integer fields). Bit 56.
+    pub const WIRE: u64 = 1 << 56;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
@@ -935,8 +1013,9 @@ impl TypeAttrs {
     pub const fn with_discr(self, d: DiscrRepr) -> Self {
         let code = match d {
             DiscrRepr::Unread => 0,
-            DiscrRepr::Int(i) => 1 + i as u64,
-            DiscrRepr::Uint(u) => 7 + u as u64,
+            DiscrRepr::Int(IntTy::Bits(_)) | DiscrRepr::Uint(UintTy::Bits(_)) => 0,
+            DiscrRepr::Int(i) => 1 + i.code() as u64,
+            DiscrRepr::Uint(u) => 7 + u.code() as u64,
         };
         TypeAttrs((self.0 & !Self::DISCR) | (code << 8))
     }
@@ -3089,11 +3168,11 @@ impl ContentHash for Def {
                     Prim::Str => h.tag(2),
                     Prim::Int(i) => {
                         h.tag(3);
-                        h.tag(i as u8);
+                        h.tag(i.code_u8());
                     }
                     Prim::Uint(u) => {
                         h.tag(4);
-                        h.tag(u as u8);
+                        h.tag(u.code_u8());
                     }
                     Prim::Float(f) => {
                         h.tag(5);

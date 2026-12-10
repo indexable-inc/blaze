@@ -5,33 +5,65 @@ die() { echo "::error::$*" >&2; exit 1; }
 
 targets=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin)
 if [[ "$ARM64_ONLY" == true ]]; then targets=(aarch64-unknown-linux-gnu); fi
+pinned_toolchain="${PINNED_TOOLCHAIN:-$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)}"
+[[ "$pinned_toolchain" =~ ^[0-9a-f]{64}$ ]] || die "invalid pinned toolchain digest: '$pinned_toolchain'"
+
+verify_sha256_sidecar() {
+  local file_name=$1
+  [[ -s "out/$file_name.sha256" ]] || die "missing checksum file for $file_name"
+  local hash file
+  read -r hash file < "out/$file_name.sha256"
+  [[ "$hash" =~ ^[0-9a-f]{64}$ && "$file" == "$file_name" ]] || die "invalid checksum for $file_name"
+  (cd out && printf '%s  %s\n' "$hash" "$file_name" | sha256sum -c -)
+}
+
+verify_gz_stream_sidecar() {
+  local base_name=$1
+  verify_sha256_sidecar "$base_name.gz"
+  [[ -s "out/$base_name.sha256" ]] || die "missing uncompressed binary checksum for $base_name"
+  local raw_hash raw_file actual_raw
+  read -r raw_hash raw_file < "out/$base_name.sha256"
+  [[ "$raw_hash" =~ ^[0-9a-f]{64}$ && "$raw_file" == "$base_name" ]] || die "invalid uncompressed checksum for $base_name"
+  actual_raw=$(gzip -dc "out/$base_name.gz" | sha256sum | awk '{print $1}')
+  [[ "$actual_raw" == "$raw_hash" ]] || die "decompressed SHA-256 mismatch for $base_name.gz (expected $raw_hash, got $actual_raw)"
+}
+
 all_present=true
 verified=0
 for target in "${targets[@]}"; do
-  archive="blaze-$TAG-$target.tar.xz"
-  if [[ ! -s "out/$archive" ]]; then
+  base="blaze-$TAG-$target"
+  if [[ ! -s "out/$base.gz" ]]; then
     all_present=false
     continue
   fi
-  # Require the paired checksum to name this exact archive.
-  [[ -s "out/$archive.sha256" ]] || die "missing checksum file for $archive"
-  read -r hash file < "out/$archive.sha256"
-  [[ "$hash" =~ ^[0-9a-f]{64}$ && "$file" == "$archive" ]] || die "invalid checksum for $archive"
-  (cd out && printf '%s  %s\n' "$hash" "$archive" | sha256sum -c -)
+  verify_gz_stream_sidecar "$base"
+  for companion in "blaze-launcher-$TAG-$target" "blaze-fact-shim-$TAG-$target"; do
+    [[ -s "out/$companion.gz" ]] || die "missing companion binary stream $companion.gz"
+    verify_gz_stream_sidecar "$companion"
+  done
+  sysroot="sysroot-$TAG-$target.bzsb01"
+  [[ -s "out/$sysroot" ]] || die "missing BZSB01 sysroot bundle $sysroot"
+  verify_sha256_sidecar "$sysroot"
   verified=$((verified + 1))
 done
-(( verified > 0 )) || die "no release archives match $TAG"
+(( verified > 0 )) || die "no release streaming assets match $TAG"
 if [[ "$all_present" != true && ( "$MAIN_CANARY" == true || "$ARM64_ONLY" == true || -z "$PUBLISH_FROM_RUN" ) ]]; then
-  die "missing required target archives for $TAG"
+  die "missing required target streaming assets for $TAG"
 fi
 if [[ "$all_present" != true ]]; then PROMOTE_STABLE=false; fi
 compgen -G 'out/library-*.tar.xz' >/dev/null || die "missing library archive"
 timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" '{"command": "sums", "dir": "out"}'
 timeout -k 30 900 "$BLAZE_SCRIPTS/r2_put" "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true}"
+timeout -k 30 900 "$BLAZE_SCRIPTS/r2_put" "{\"kind\": \"sysroot\", \"tag\": \"$TAG\", \"pin\": \"$pinned_toolchain\", \"dir\": \"out\", \"run\": true}"
 
 if [[ "$MAIN_CANARY" != true ]]; then
   shopt -s nullglob
-  ASSETS=(out/blaze-*.tar.xz out/blaze-*.tar.xz.sha256 out/SHA256SUMS out/B3SUMS out/library-*.tar.xz)
+  # `out/blaze-*.gz` and `out/blaze-*.sha256` already cover companion binaries and `.gz.sha256` sidecars.
+  ASSETS=(
+    out/blaze-*.gz out/blaze-*.sha256
+    out/sysroot-*.bzsb01 out/sysroot-*.bzsb01.sha256
+    out/SHA256SUMS out/B3SUMS out/library-*.tar.xz
+  )
   [ "${#ASSETS[@]}" -gt 0 ] || { echo "::error::no release assets found in out/" >&2; exit 1; }
   if timeout -k 30 60 gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
     timeout -k 30 300 gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"

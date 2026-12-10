@@ -1,3 +1,12 @@
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
 use edition::Edition;
 
 use super::*;
@@ -16,8 +25,8 @@ fn lint_ids_are_dense_and_round_trip() {
         assert_eq!(usize::from(id.0), at, "{}", lint.name);
         assert_eq!(id.index(), at, "{}", lint.name);
         assert_eq!(lint.id(), id, "{}", lint.name);
-        assert!(std::ptr::eq(id.lint(), lint), "{}", lint.name);
-        assert!(std::ptr::eq(id.alone()[0], lint), "{}", lint.name);
+        assert!(core::ptr::eq(id.lint(), lint), "{}", lint.name);
+        assert!(core::ptr::eq(id.alone()[0], lint), "{}", lint.name);
         assert_eq!(id.alone().len(), 1);
         // A copy of a lint keeps its id.
         let copy = *lint;
@@ -48,7 +57,7 @@ fn named_ids_are_the_lints_of_their_names() {
     ];
     for (id, name) in named {
         let found = lints().iter().find(|it| it.name == name).expect("a builtin lint");
-        assert!(std::ptr::eq(id.lint(), found), "{name}");
+        assert!(core::ptr::eq(id.lint(), found), "{name}");
         assert_eq!(id.lint().name, name);
     }
 }
@@ -82,8 +91,12 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // Then blaze-lint's 30 module rules (`blaze::discarded_error` .. `blaze::unproven_unsafe`),
     // less the unimplemented `blaze::dropped_error` that `blaze::discarded_error` replaced, plus
     // the 6 functional-style lints (`blaze::manual_any_all_find` ..
-    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`.
-    assert_eq!(blaze_lints().len(), 310);
+    // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
+    // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
+    // edition source gates, plus `blaze::duplicate_container` and `blaze::chained_str_match`.
+    assert_eq!(blaze_lints().len(), 320);
+    assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
+    assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
     assert!(!lint.is_externally_loaded);
     // The compiler's own and the release build's; blaze-lints loads every other.
@@ -126,7 +139,14 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         // `program_lifetime` is `deny` where it fires (below); the two that say where it would
         // pay are `blaze::suggest`'s.
         ("blaze::program_lifetime", false),
+        ("blaze::blaze_edition_forget", false),
+        ("blaze::blaze_edition_proc_macro", false),
+        ("blaze::blaze_edition_macro_rules", false),
+        ("blaze::blaze_edition_deref_impl", false),
+        ("blaze::blaze_edition_manual_future", false),
+        ("blaze::blaze_edition_as_cast", false),
     ];
+    assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {
         assert!(warns.iter().any(|(name, _)| *name == it.name), "`{}` says when it warns", it.name);
     }
@@ -157,6 +177,8 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         "blaze::pod_invariant",
         "blaze::zeroable_invariant",
         "blaze::prefer_expect_over_allow",
+        "blaze::wildcard_in_ir_match",
+        "blaze::swallowed_error_cause",
         // A dependency doing what the workspace did not grant it.
         "blaze::dependency_capability",
         "blaze::dependency_unsafe",
@@ -235,7 +257,7 @@ fn the_proc_macro_lints_are_a_group_of_the_edition_lints() {
         ["blaze::proc_macro_derive", "blaze::proc_macro_attribute", "blaze::proc_macro_fn_like"]
     );
     for it in macros.lints.iter() {
-        assert!(edition.lints.iter().any(|m| std::ptr::eq(*m, *it)), "{}", it.name);
+        assert!(edition.lints.iter().any(|m| core::ptr::eq(*m, *it)), "{}", it.name);
         assert!(it.is_externally_loaded, "{}: blaze-lints gives it", it.name);
     }
     assert_eq!(store.check("proc_macro", Some(BLAZE_TOOL)), Checked::Tool(macros.lints, None));
@@ -336,7 +358,7 @@ fn counts_are_rustcs() {
 
 #[test]
 fn names_are_unique_and_lowercase() {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = BTreeSet::new();
     for lint in all() {
         assert!(seen.insert(lint.name), "`{}` twice", lint.name);
         assert_eq!(lint.name, lint.name.to_lowercase());
@@ -811,7 +833,7 @@ fn every_name_is_found_as_by_a_scan() {
         let name = name.as_str();
         assert_eq!(lint(name).map(|it| it.name), by_scan::lint(name).map(|it| it.name), "{name:?}");
         assert!(
-            lint(name).zip(by_scan::lint(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            lint(name).zip(by_scan::lint(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(
@@ -820,13 +842,13 @@ fn every_name_is_found_as_by_a_scan() {
             "{name:?}"
         );
         assert!(
-            declared(name).zip(by_scan::declared(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            declared(name).zip(by_scan::declared(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         let group = group(name);
         assert_eq!(group.map(|it| it.name), by_scan::group(name).map(|it| it.name), "{name:?}");
         assert!(
-            group.zip(by_scan::group(name)).is_none_or(|(a, b)| std::ptr::eq(a, b)),
+            group.zip(by_scan::group(name)).is_none_or(|(a, b)| core::ptr::eq(a, b)),
             "{name:?}"
         );
         assert_eq!(named(name), by_scan::named(name), "{name:?}");
@@ -927,12 +949,12 @@ fn groups_are_as_built_by_name() {
         assert_eq!(group.alias_of, *alias_of);
         assert_eq!(group.lints.len(), lints.len(), "{name}");
         for (a, b) in group.lints.iter().zip(lints) {
-            assert!(std::ptr::eq(*a, *b), "{name}: {} and {}", a.name, b.name);
+            assert!(core::ptr::eq(*a, *b), "{name}: {} and {}", a.name, b.name);
         }
     }
     for group in groups().iter().chain([internal_group()]) {
         for lint in all() {
-            let listed = group.lints.iter().any(|it| std::ptr::eq(*it, lint));
+            let listed = group.lints.iter().any(|it| core::ptr::eq(*it, lint));
             assert_eq!(group.has(lint.id()), listed, "{} of {}", lint.name, group.name);
         }
         assert_eq!(group.members().iter().count(), group.lints.len(), "{}", group.name);
@@ -946,7 +968,7 @@ fn group_of_an_internal_lint() {
         let first = internal_group()
             .lints
             .iter()
-            .any(|it| std::ptr::eq(*it, lint))
+            .any(|it| core::ptr::eq(*it, lint))
             .then_some("rustc::internal");
         assert_eq!(store.group_of(lint), first, "{}", lint.name);
         assert_eq!(Store::default().group_of(lint), None, "{}", lint.name);
@@ -1024,9 +1046,9 @@ fn level_attrs_are_as_matched() {
 fn lint_sets_are_as_sets() {
     let mut rng = blaze_ids::rng::SplitMix64::new(0x6c69_6e74_7365_74);
     let mut set = LintSet::EMPTY;
-    let mut reference = std::collections::BTreeSet::new();
+    let mut reference = BTreeSet::new();
     for _ in 0..10_000 {
-        let id = LintId(rng.index(index::LINT_COUNT) as u16);
+        let id = LintId(u16::try_from(rng.index(index::LINT_COUNT)).expect("lint index fits u16"));
         match rng.below(3) {
             0 => {
                 set.remove(id);
@@ -1042,7 +1064,7 @@ fn lint_sets_are_as_sets() {
     assert_eq!(set.iter().collect::<Vec<_>>(), reference.iter().copied().collect::<Vec<_>>());
     assert_eq!(set.is_empty(), reference.is_empty());
     assert_eq!(reference.iter().copied().collect::<LintSet>(), set);
-    let last = LintId((index::LINT_COUNT - 1) as u16);
+    let last = LintId(u16::try_from(index::LINT_COUNT - 1).expect("lint index fits u16"));
     let mut edges = LintSet::EMPTY;
     edges.insert(LintId(0));
     edges.insert(LintId(63));
@@ -1102,7 +1124,7 @@ fn lint_options_are_rustcs_flags_in_order() {
 }
 
 /// Verifies default-warn perf lints (`blaze::shared_lock`, ...) and deny-by-default
-/// `blaze::prefer_expect_over_allow` are registered in `blaze::general`.
+/// correctness lints are registered in `blaze::general`.
 #[test]
 fn high_perf_warn_by_default_lints_are_registered_in_general() {
     let store = Store::default();
@@ -1124,12 +1146,12 @@ fn high_perf_warn_by_default_lints_are_registered_in_general() {
         assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
     }
 
-    let expect_lint = lint("blaze::prefer_expect_over_allow").expect("missing lint `blaze::prefer_expect_over_allow`");
-    assert_eq!(expect_lint.default_level, Level::Deny, "`blaze::prefer_expect_over_allow` must deny by default");
-    assert!(expect_lint.is_externally_loaded, "`blaze::prefer_expect_over_allow` is externally loaded by blaze-lint");
-    assert!(general.has(expect_lint.id()), "`blaze::prefer_expect_over_allow` must belong to `blaze::general`");
-    assert_eq!(
-        store.check("prefer_expect_over_allow", Some(BLAZE_TOOL)),
-        Checked::Tool(expect_lint.id().alone(), None)
-    );
+    for short in ["prefer_expect_over_allow", "wildcard_in_ir_match", "swallowed_error_cause"] {
+        let full = format!("blaze::{short}");
+        let entry = lint(&full).unwrap_or_else(|| panic!("missing lint `{full}`"));
+        assert_eq!(entry.default_level, Level::Deny, "`{full}` must deny by default");
+        assert!(entry.is_externally_loaded, "`{full}` is externally loaded by blaze-lint");
+        assert!(general.has(entry.id()), "`{full}` must belong to `blaze::general`");
+        assert_eq!(store.check(short, Some(BLAZE_TOOL)), Checked::Tool(entry.id().alone(), None));
+    }
 }

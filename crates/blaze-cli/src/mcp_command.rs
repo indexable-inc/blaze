@@ -11,7 +11,6 @@
 //! - Input frames are strictly bounded to [`blaze_mcp::MAX_MESSAGE_BYTES`] (4 MiB, Rule 18).
 
 use blaze_api::{DiagnosticSeverity, Response};
-use blaze_code_db::{LtHash, RustFile};
 use blaze_data::ToValue;
 use blaze_drive::Command;
 use blaze_mcp::{
@@ -23,10 +22,11 @@ use blaze_own::{
     Vec as OwnVec, replace_linear, with_brand,
 };
 use blaze_repl::{
-    EvalDiagnostic, EvalResponse, EvictReason, MetaCommand, RenderOpts, ReplEdition, ReplSession,
-    Snippet, VarAccess, render_session_main_rs, split_repl_output, split_snippet_units,
+    EvalDiagnostic, EvalResponse, EvictReason, MetaCommand, OutputFormat, PipelineEnv, RenderOpts,
+    ReplEdition, ReplSession, RestoredSession, Snippet, VarAccess, WorkspaceCatalog,
+    is_pipeline_snippet, render_session_main_rs, split_repl_output, split_snippet_units,
 };
-use blaze_surface::Edition;
+use blaze_zir::Edition;
 use bstd::args::Args;
 use bstd::clock::{Clock, Instant};
 use bstd::entry::Status;
@@ -41,7 +41,9 @@ use bstd::Cx;
 use std::sync::Arc;
 
 use crate::phases::Phases;
-use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
+use crate::source_tree::{ActiveSourceTreeGuard, RustFile, SourceTree};
+#[cfg(test)]
+use crate::source_tree::LtHash;
 use crate::{CapturePair, CliError, engine_start, rpc_execute_request};
 
 const TURN_MARKER: &str = "__BLAZE_REPL_TURN_START_7F3A9C__";
@@ -52,6 +54,7 @@ enum Ignore {
     CleanupCell,
     CleanupSessionDir,
     SaidInEval,
+    LoadWorkspaceCatalog,
 }
 
 impl bstd::error::Why for Ignore {
@@ -65,6 +68,9 @@ impl bstd::error::Why for Ignore {
             }
             Ignore::SaidInEval => {
                 "mcp-said-in-eval: CLI error already formatted and returned inside the JSON-RPC `blaze_eval` EvalResponse"
+            }
+            Ignore::LoadWorkspaceCatalog => {
+                "mcp-load-workspace-catalog: best-effort workspace catalog scan for MCP pipeline eval; falls back to empty catalog"
             }
         }
     }
@@ -115,37 +121,131 @@ struct WrittenCell<'a> {
     turn: u64,
 }
 
-struct ReplDriver<'id, 'a> {
+pub(crate) struct ReplDriver<'id, 'a> {
     session: ReplSession<'id>,
+    pipeline_env: PipelineEnv<'id>,
+    workspace_catalog: Option<WorkspaceCatalog<'id>>,
+    pipeline_turns: u64,
     committed_cells: OwnVec<CommittedCell<'a>, Alloc<'a>>,
     cached_files: CachedFiles<'a>,
     session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>,
     dir_initialized: bool,
     source_tree: Arc<SourceTree>,
+    #[cfg(test)]
     last_lthash: LtHash,
+    #[cfg(test)]
     last_delta_files: usize,
+    #[cfg(test)]
     last_delta_items: usize,
+    #[cfg(test)]
     overlay_delta_hits: u64,
 }
 
 impl<'id, 'a> ReplDriver<'id, 'a> {
-    fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>, heap: &'static Heap) -> Self {
+    pub(crate) fn new(session_rel: crate::guarded::Guarded<'a, blaze_own::cap::String>, raw_alloc: Alloc<'a>, heap: &'static Heap) -> Self {
         Self {
             session: ReplSession::new(ReplEdition::Rust2024),
+            pipeline_env: PipelineEnv::new(),
+            workspace_catalog: None,
+            pipeline_turns: 0,
             committed_cells: OwnVec::new_in(raw_alloc),
             cached_files: CachedFiles::new_in(raw_alloc),
             session_rel,
             dir_initialized: false,
             source_tree: Arc::new(SourceTree::new_virtual(heap)),
+            #[cfg(test)]
             last_lthash: LtHash::zero(),
+            #[cfg(test)]
             last_delta_files: 0,
+            #[cfg(test)]
             last_delta_items: 0,
+            #[cfg(test)]
             overlay_delta_hits: 0,
         }
     }
 
-    fn free(self, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
+    pub(crate) fn free(self, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
         self.session.free(alloc);
+        self.pipeline_env.free(alloc);
+        if let Some(cat) = self.workspace_catalog {
+            cat.free(alloc);
+        }
+    }
+
+    pub(crate) fn edition(&self) -> ReplEdition {
+        self.session.edition()
+    }
+
+    pub(crate) fn set_edition(&mut self, ed: ReplEdition) {
+        self.session.set_edition(ed);
+    }
+
+    pub(crate) fn turn(&self) -> u64 {
+        self.session.turn() + self.pipeline_turns
+    }
+
+    pub(crate) fn total_bindings(&self) -> usize {
+        self.session.vars().len() + self.pipeline_env.len()
+    }
+
+    pub(crate) fn items_count(&self) -> usize {
+        self.session.items().len()
+    }
+
+    pub(crate) fn pipeline_env(&self) -> &PipelineEnv<'id> {
+        &self.pipeline_env
+    }
+
+    pub(crate) fn workspace_catalog(&self) -> Option<&WorkspaceCatalog<'id>> {
+        self.workspace_catalog.as_ref()
+    }
+
+    pub(crate) fn set_workspace_catalog(
+        &mut self,
+        catalog: WorkspaceCatalog<'id>,
+        alloc: &BrandedAlloc<'id, Alloc<'a>>,
+    ) {
+        if let Some(old) = replace_linear(&mut self.workspace_catalog, Some(catalog)) {
+            old.free(alloc);
+        }
+    }
+
+    pub(crate) fn restore_pipeline_state(
+        &mut self,
+        restored: RestoredSession<'id>,
+        alloc: &BrandedAlloc<'id, Alloc<'a>>,
+    ) {
+        self.session.set_edition(restored.edition);
+        self.pipeline_turns = restored.turn;
+        let old = replace_linear(&mut self.pipeline_env, restored.env);
+        old.free(alloc);
+    }
+
+    pub(crate) fn reset_all(&mut self, cx: &Cx, fs: &Fs, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
+        self.reset_state(cx, fs, alloc);
+    }
+
+    pub(crate) fn cleanup_scratch(&mut self, cx: &Cx, fs: &Fs, raw_alloc: Alloc<'a>) {
+        if !self.dir_initialized {
+            return;
+        }
+        self.clear_generated_cells(cx, fs, raw_alloc);
+        let root = fs.root();
+        let base = self.session_rel.0.as_str();
+        for tail in ["Cargo.toml", "src/main.rs", "src/defs.rs", "src/state_rt.rs"] {
+            let rel = join_rel(base, tail, raw_alloc);
+            if let Ok(path) = Path::new(rel.0.as_str()) {
+                let _ = root.remove_unsynced(cx, &path, Unsynced::No);
+            }
+        }
+        let src_dir = join_rel(base, "src", raw_alloc);
+        if let Ok(path) = Path::new(src_dir.0.as_str()) {
+            let _ = root.remove_dir_unsynced(cx, &path, Unsynced::No);
+        }
+        if let Ok(path) = Path::new(base) {
+            let _ = root.remove_dir_unsynced(cx, &path, Unsynced::No);
+        }
+        self.dir_initialized = false;
     }
 
     fn clear_generated_cells(&mut self, cx: &Cx, fs: &Fs, alloc: Alloc<'a>) {
@@ -164,16 +264,22 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     fn reset_state(&mut self, cx: &Cx, fs: &Fs, alloc: &BrandedAlloc<'id, Alloc<'a>>) {
         let evicted = self.session.reset(alloc);
         evicted.free_elements_with(alloc);
+        self.pipeline_env.clear(alloc);
+        self.pipeline_turns = 0;
         self.clear_generated_cells(cx, fs, *alloc.alloc());
     }
 
     fn drain_overlay(&mut self) {
-        let mut items = 0;
-        let files = self.source_tree.drain_deltas(|delta| items += delta.items.len());
-        self.last_lthash = self.source_tree.workspace_lthash();
-        self.last_delta_files += files;
-        self.last_delta_items += items;
-        self.overlay_delta_hits = self.source_tree.overlay_stats().overlay_delta_hits;
+        #[cfg(test)]
+        {
+            let mut items = 0;
+            self.last_delta_files = self.source_tree.drain_deltas(|delta| items += delta.items.len());
+            self.last_delta_items = items;
+            self.last_lthash = self.source_tree.workspace_lthash();
+            self.overlay_delta_hits = self.source_tree.overlay_stats().overlay_delta_hits;
+        }
+        #[cfg(not(test))]
+        self.source_tree.drain_deltas(|_| {});
     }
 
     fn ensure_workspace(
@@ -208,10 +314,97 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         rng: &mut Rng,
         phases: &mut Phases,
         heap: &'static Heap,
-        alloc: &BrandedAlloc<'id, Alloc<'a>>,
-    ) -> EvalResponse<'id> {
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> EvalResponse<'id>
+    where
+        'a: 'static,
+    {
+        self.eval_formatted(
+            cx,
+            code,
+            reset,
+            edition,
+            OutputFormat::Tab,
+            fs,
+            env,
+            net,
+            host,
+            clock,
+            rng,
+            phases,
+            heap,
+            alloc,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "unified REPL/pipeline turn driver: explicit capabilities")]
+    pub(crate) fn eval_formatted(
+        &mut self,
+        cx: &Cx,
+        code: &str,
+        reset: bool,
+        edition: Option<ReplEdition>,
+        format: OutputFormat,
+        fs: &Fs,
+        env: Option<&Env>,
+        net: Option<&Net>,
+        host: &Host,
+        clock: &Clock,
+        rng: &mut Rng,
+        phases: &mut Phases,
+        heap: &'static Heap,
+        alloc: &BrandedAlloc<'id, Alloc<'static>>,
+    ) -> EvalResponse<'id>
+    where
+        'a: 'static,
+    {
+        if reset {
+            self.reset_state(cx, fs, alloc);
+        }
+        if let Some(ed) = edition {
+            self.session.set_edition(ed);
+        }
+
+        if is_pipeline_snippet(code, &self.pipeline_env, alloc) {
+            if self.workspace_catalog.is_none() {
+                let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root(), heap, alloc) {
+                    Ok(cat) => cat,
+                    Err(err) => {
+                        bstd::error::ignored(err, Ignore::LoadWorkspaceCatalog);
+                        WorkspaceCatalog::empty()
+                    }
+                };
+                self.workspace_catalog = Some(cat);
+            }
+            let Some(catalog) = self.workspace_catalog.as_ref() else {
+                unreachable!("workspace_catalog initialized above");
+            };
+            let next_turn = self.turn() + 1;
+            let resp = crate::repl_command::eval_pipeline_in_process(
+                cx,
+                code,
+                next_turn,
+                catalog,
+                &mut self.pipeline_env,
+                format,
+                fs,
+                env,
+                net,
+                host,
+                clock,
+                rng,
+                phases,
+                heap,
+                alloc,
+            );
+            if resp.ok {
+                self.pipeline_turns += 1;
+            }
+            return resp;
+        }
+
         self.eval_with_runner(
-            cx, code, reset, edition, fs, phases, heap, alloc,
+            cx, code, false, None, fs, phases, heap, alloc,
             |session, phases, out, err| {
                 let argv = ["blaze", "run", "--quiet", session];
                 let arg_list = bstd::args::ArgList::from_slices_in(&argv, heap.shared());
@@ -236,8 +429,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         alloc: &BrandedAlloc<'id, Alloc<'a>>,
         run: impl FnOnce(&str, &mut Phases, &Out, &Out) -> Result<Status, CliError>,
     ) -> EvalResponse<'id> {
-        self.last_delta_files = 0;
-        self.last_delta_items = 0;
         let response = self.eval_turn(cx, code, reset, edition, fs, phases, heap, alloc, run);
         self.drain_overlay();
         response
@@ -551,7 +742,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             }
             return EvalResponse {
                 ok: false,
-                turn: self.session.turn(),
+                turn: self.turn(),
                 value: None,
                 stdout: UnmanagedString::from_str_in(alloc, clean_stdout),
                 stderr: UnmanagedString::from_str_in(alloc, run_stderr.as_str()),
@@ -583,7 +774,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let (turn_stdout, value_opt) =
             split_repl_output(run_stdout.as_str(), TURN_MARKER, VALUE_MARKER);
         EvalResponse::ok(
-            self.session.turn(),
+            self.turn(),
             value_opt.map(|v| UnmanagedString::from_str_in(alloc, v)),
             UnmanagedString::from_str_in(alloc, turn_stdout),
             UnmanagedString::from_str_in(alloc, run_stderr.as_str()),
@@ -623,6 +814,8 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 raw_alloc,
             ),
             Snippet::Meta(MetaCommand::Reset) => {
+                self.pipeline_env.clear(alloc);
+                self.pipeline_turns = 0;
                 self.clear_generated_cells(cx, fs, raw_alloc);
                 OwnString::from_str_in("session reset", raw_alloc)
             }
@@ -643,12 +836,25 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 }
             }
             Snippet::Meta(MetaCommand::Bindings) => {
-                if self.session.vars().is_empty() {
+                if self.session.vars().is_empty() && self.pipeline_env.is_empty() {
                     OwnString::from_str_in("(no persistent bindings)", raw_alloc)
                 } else {
                     let mut buf = OwnString::new_in(raw_alloc);
-                    for (i, v) in self.session.vars().iter().enumerate() {
-                        if i > 0 {
+                    let mut count = 0usize;
+                    for b in self.pipeline_env.bindings() {
+                        if count > 0 {
+                            buf.push('\n');
+                        }
+                        buf.push_str(b.name.as_str());
+                        buf.push_str(": ");
+                        buf.push_str(b.value.type_name());
+                        if !b.value.is_persistent() {
+                            buf.push_str(" (ephemeral)");
+                        }
+                        count += 1;
+                    }
+                    for v in self.session.vars().iter() {
+                        if count > 0 {
                             buf.push('\n');
                         }
                         if v.mutable {
@@ -657,6 +863,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                         buf.push_str(v.name.as_str());
                         buf.push_str(": ");
                         buf.push_str(v.ty_text.as_str());
+                        count += 1;
                     }
                     buf
                 }
@@ -674,7 +881,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         outcome.free(alloc);
 
         EvalResponse::ok(
-            self.session.turn(),
+            self.turn(),
             Some(UnmanagedString::from_str_in(alloc, reply_text.as_str())),
             UnmanagedString::new(),
             UnmanagedString::new(),
@@ -741,7 +948,7 @@ fn write_file<'a>(
     // Both REPL editions parse with Rust 2024 syntax. The manifest selects the Blaze prelude.
     let rust = rel.ends_with(".rs").then_some(RustFile {
         crate_name: "blaze_repl_session",
-        edition: Edition::E2024,
+        edition: Edition::CURRENT,
     });
     source_tree.apply_edit(rel, content.as_bytes(), rust, None).map_err(|e| {
         let msg = bstd::mem::format_in!(cx.frame(), "failed indexing `{rel}`: {e}");
@@ -1113,7 +1320,7 @@ mod tests {
                             let path = entries.path(idx)?;
                             bytes.clear();
                             dir.read_all(cx, &path, &mut bytes)?;
-                            hash.add_contribution(&blaze_code_db::file_contribution(
+                            hash.add(&crate::source_tree::file_contribution(
                                 path.as_str(), bytes.as_slice(), path.as_str().ends_with(".rs"),
                             ));
                         }
@@ -1168,10 +1375,10 @@ mod tests {
                     &cx, code, false, None, &fs, &mut phases, heap, &alloc,
                     |_, _, _, _| {
                         ran = true;
-                        let local = SourceTree::open_local(&cx, &session_dir, None, cx.frame(), heap);
+                        let local = SourceTree::open_local(&session_dir, heap);
                         let _local_guard = ActiveSourceTreeGuard::enter(Some(Arc::new(local)));
                         let source = crate::source_tree::active_source_tree().expect("bound REPL tree");
-                        assert!(source.can_serve_authoritatively());
+                        assert!(!source.has_disk_backing());
                         // The simulated root lacks these generated paths. The engine's source
                         // reader must resolve them through the binding.
                         let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");

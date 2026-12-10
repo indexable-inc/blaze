@@ -738,6 +738,66 @@ fn new_rules_are_off_until_named() {
 }
 
 #[test]
+fn ir_and_error_cause_rules_are_registered_with_deny_defaults() {
+    for (rule, template, id, name, lint) in [
+        (Rule::WildcardInIrMatch, Template::WildcardInIrMatch, 99, "wildcard-in-ir-match", "wildcard_in_ir_match"),
+        (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
+    ] {
+        assert_eq!(rule.id(), id);
+        assert_eq!(template as u16, id + crate::rules::TEMPLATE_BASE);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(rule.name(), name);
+        assert_eq!(rule.lint(), Some(lint));
+        assert_eq!(Rule::from_name(name), Some(rule));
+        assert_eq!(Rule::from_lint(lint), Some(rule));
+        for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+            assert_eq!(step.rules().runs(rule), matches!(step, Step::Edition | Step::Strict));
+            assert_eq!(step.levels().of(rule), Level::Error);
+        }
+    }
+}
+
+#[test]
+fn duplicate_container_is_registered_and_opt_in() {
+    let rule = Rule::DuplicateContainer;
+    let template = Template::DuplicateContainer;
+    assert_eq!(rule.id(), 107);
+    assert_eq!(template as u16, 1107);
+    assert_eq!(template.rule(), rule);
+    assert_eq!(rule.name(), "duplicate-container");
+    assert_eq!(rule.lint(), Some("duplicate_container"));
+    assert_eq!(Rule::from_name("duplicate-container"), Some(rule));
+    assert_eq!(Rule::from_lint("duplicate_container"), Some(rule));
+
+    let marks = RootMarks::read("#![deny(blaze::duplicate_container)]\n");
+    for step in [Step::Rust, Step::Suggest, Step::Edition, Step::Strict] {
+        assert!(!step.rules().runs(rule));
+        assert!(step.rules().with(rule).runs(rule));
+        assert!(marks.rules(step.rules()).runs(rule));
+        assert_eq!(marks.levels(step.levels()).of(rule), Level::Error);
+    }
+}
+
+#[test]
+fn chained_str_match_is_registered_and_strict_enabled() {
+    let rule = Rule::ChainedStrMatch;
+    let template = Template::ChainedStrMatch;
+    assert_eq!(rule.id(), 108);
+    assert_eq!(template as u16, 1108);
+    assert_eq!(template.rule(), rule);
+    assert_eq!(rule.name(), "chained-str-match");
+    assert_eq!(rule.lint(), Some("chained_str_match"));
+    assert_eq!(Rule::from_name("chained-str-match"), Some(rule));
+    assert_eq!(Rule::from_lint("chained_str_match"), Some(rule));
+    assert!(Step::Strict.rules().runs(rule));
+    assert_eq!(Step::Strict.levels().of(rule), Level::Advice);
+
+    let marks = RootMarks::read("#![deny(blaze::chained_str_match)]\n");
+    assert!(marks.rules(Step::Rust.rules()).runs(rule));
+    assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+}
+
+#[test]
 fn process_static() {
     let rule = Rule::ProcessStatic;
     let only = RuleSet::only(&[rule]);
@@ -3379,13 +3439,25 @@ fn constant_time_scope_and_div_lint() {
 
 #[test]
 fn tok_size_and_word_table_invariants() {
-    use crate::sequences::{NO_WORD, SEQ_WORD_COUNT, SYMS, WORDS};
+    use crate::sequences::{
+        NO_WORD, SEQ_WORD_COUNT, SYMS, W_MAP_ERR, WC_MOD_ANY, WC_MOD_SWALLOWED_ERROR,
+        WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS,
+    };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
     assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
+    assert_eq!(WORDS[W_MAP_ERR as usize], "map_err");
+    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR;
+    assert_eq!(WC_MOD_ANY & new_classes, new_classes);
     // Every word in WORDS is unique.
     for (i, a) in WORDS.iter().enumerate() {
+        let expected = match *a {
+            "match" => WC_MOD_WILDCARD_IR,
+            "map_err" | "Err" => WC_MOD_SWALLOWED_ERROR,
+            _ => 0,
+        };
+        assert_eq!(WORD_CLASS[i] & new_classes, expected, "dispatch classes for {a}");
         for (j, b) in WORDS.iter().enumerate().skip(i + 1) {
             assert_ne!(a, b, "duplicate word in WORDS at {i} and {j}: {a}");
         }
@@ -3438,13 +3510,14 @@ fn unproven_unsafe_warns_even_with_safety_comment() {
         [("unproven-unsafe", "unsafe")]
     );
 
-    // Does NOT fire on `unsafe extern`, `#[unsafe(no_mangle)]`, `unsafe fn` signatures, or `unsafe impl`.
+    // Does NOT fire on `unsafe trait`, `unsafe extern { ... }`, `#[unsafe(no_mangle)]`,
+    // `unsafe fn(...)` function pointer types, string literals, or `#[test]` items.
     none(rule, &[
-        "unsafe fn f() {}",
-        "unsafe impl Send for S {}",
         "unsafe trait T {}",
         "unsafe extern \"C\" { fn c_call(); }",
         "#[unsafe(no_mangle)]\npub extern \"C\" fn exported() {}",
+        "type Callback = unsafe fn(u32) -> u32;",
+        "fn take(cb: unsafe extern \"C\" fn(i32)) { let _ = cb; }",
         "fn f() { let s = \"unsafe { g() }\"; }",
         "#[test]\nfn t() { unsafe { g() } }",
     ]);
@@ -3531,4 +3604,274 @@ fn local_blaze_trust_boundary_silences_unproven_unsafe() {
         found(&only, "fn f() {\n    #[blaze::trust(unsafe, reason = \"raw syscall\")]\n    unsafe { g() }\n    unsafe { h() }\n}", FILE),
         [("unproven-unsafe", "unsafe")]
     );
+}
+
+#[test]
+fn unproven_unsafe_covers_unsafe_fn_and_unsafe_impl() {
+    let rule = Rule::UnprovenUnsafe;
+    let only = RuleSet::only(&[rule]);
+
+    // Bare `unsafe fn`, `unsafe extern "C" fn`, and `unsafe impl` all warn by default.
+    for bad in [
+        "unsafe fn read_raw(p: *const u8) -> u8 { *p }",
+        // Parameter literally named `is` must NOT be misread as an `is` pattern-type refinement.
+        "unsafe fn read_raw_is(is: *const u8) -> u8 { *is }",
+        "pub unsafe extern \"C\" fn ffi_entry(x: u32) -> u32 { x }",
+        // `ensures` alone is not a caller-facing safety precondition for `unsafe fn`.
+        "unsafe fn f(x: u32) -> (r: u32) ensures(r >= x) { x }",
+        // `#[blaze::proof(..)]` alone is not a caller-facing `requires(..)` on `unsafe fn`.
+        "#[blaze::proof(true)]\nunsafe fn vacuous(x: u32) -> u32 { x }",
+        "unsafe impl Send for MyBox {}",
+        "unsafe impl<T: Send> Sync for MyBox<T> {}",
+    ] {
+        assert_eq!(
+            found(&only, bad, FILE),
+            [("unproven-unsafe", "unsafe")],
+            "expected unproven-unsafe on:\n{bad}",
+        );
+    }
+
+    // Discharged `unsafe fn` (`requires`, inline param refinement, `where` refinement, or `#[blaze::trust]`)
+    // and discharged `unsafe impl` (`#[blaze::proof]` or `#[blaze::trust]`) stay silent.
+    none(rule, &[
+        "unsafe fn read_at(len: usize, idx: usize) requires(len > 0 && idx < len) {}",
+        "unsafe fn read_at(len: usize, idx: usize) requires len > 0 && idx < len { unsafe { g() } }",
+        "unsafe fn read_refined(idx: usize where idx < 16) -> usize { idx }",
+        "unsafe fn read_pat(idx: u32 is 1..) -> u32 { idx }",
+        "#[blaze::trust(unsafe, reason = \"kernel ABI\")]\nunsafe fn raw_syscall() { unsafe { g() } }",
+        "#[blaze::proof(unique_ownership)]\nunsafe impl Send for MyBox {}",
+        "#[blaze::proof(unique_ownership)]\nunsafe impl<A, B> Send for Pair<A, B> where A: Send, B: Send {}",
+        "#[blaze::trust(unsafe, reason = \"immutable hardware handle\")]\nunsafe impl Sync for MyBox {}",
+    ]);
+
+    // Crisp actionable messages for `unsafe fn` and `unsafe impl`.
+    let alloc = blaze_own::testing::heap().alloc();
+    for (src, expected_sub) in [
+        ("unsafe fn f() {}", "`unsafe fn` has no machine-checked safety contract"),
+        ("unsafe impl Send for S {}", "`unsafe impl` has no machine-checked proof obligation"),
+    ] {
+        let mut out = Findings::new_in(alloc);
+        let _ = lint(&only, &Unit { text: src, holes: &[], scope: FILE }, alloc, &mut out).expect("lint");
+        assert_eq!(out.list.len(), 1, "expected 1 finding for {src}");
+        let mut msg = FixedString::<2048>::new();
+        show_message(&only, src, &out, &out.list[0], &mut msg);
+        assert!(msg.as_str().contains(expected_sub), "unexpected message: {}", msg.as_str());
+    }
+}
+
+#[test]
+fn blaze_edition_gates_refuse_only_the_opted_in_source() {
+    let strict = RootMarks::read("#![blaze::edition = \"2026.11\"]")
+        .inherited()
+        .under(RootMarks::NONE);
+    assert!(strict.blaze_edition);
+    assert!(RootMarks::read("#![blaze::edition=\"2027\"]").blaze_edition);
+    assert!(!RootMarks::read("#![blaze::edition = \"2024\"]").blaze_edition);
+    assert!(!RootMarks::read("#![blaze::edition = \"2027\" + x]").blaze_edition);
+    assert_eq!(strict.key().0[crate::LintLevels::KEY_BYTES], 1 << 7);
+    assert_eq!(strict.scope(FILE).key().base_bits() ^ FILE.key().base_bits(), 1u128 << 83);
+
+    let cases: &[(Rule, &[&str])] = &[
+        (Rule::BlazeEditionForget, &[
+            "fn take(x: T) { core::mem::forget(x); }",
+            "fn take(x: T) { ::std::mem::forget(x); }",
+            "fn take(x: T) { mem::r#forget(x); }",
+            "use other::mem::forget as leak;",
+            "use core::{fmt, mem::{swap, {forget as leak}}};",
+        ]),
+        (Rule::BlazeEditionProcMacro, &[
+            "#[proc_macro] pub fn make() {}",
+            "#[proc_macro_derive(Derive)] pub fn make() {}",
+            "#[proc_macro_attribute] pub fn make() {}",
+            "#[cfg_attr(any(feature = \"native\", test), proc_macro)] pub fn make() {}",
+            "extern crate proc_macro as pm;",
+            "use proc_macro::{TokenStream, Span};",
+            "type Stream = ::proc_macro::TokenStream;",
+        ]),
+        (Rule::BlazeEditionMacroRules, &[
+            "macro_rules! repeat { () => {} }",
+            "#[cfg(test)] macro_rules! r#repeat { () => {} }",
+        ]),
+        (Rule::BlazeEditionDerefImpl, &[
+            "impl Deref for A {}",
+            "impl<T: A> ::core::ops::Deref for Wrapper<T> {}",
+            "impl std::ops::DerefMut for A {}",
+            "impl ops::DerefMut for A {}",
+            "#[expect(blaze::blaze_edition_deref_impl, reason = \"try suppressing the gate\")] impl Deref for A {}",
+        ]),
+        (Rule::BlazeEditionManualFuture, &[
+            "impl<T> core::future::Future for A<T> {}",
+            "impl IntoFuture for A {}",
+            "impl Unpin for A {}",
+            "impl !Unpin for A {}",
+            "fn pin(t: T) { Pin::new_unchecked(t); }",
+            "fn pin(t: T) { core::pin::Pin::<T>::new_unchecked(t); }",
+            "fn poll(self: core::pin::Pin<&mut Self>, cx: &mut Context<'_>) {}",
+        ]),
+    ];
+    let base = Step::Rust.rules();
+    let plain = RootMarks::NONE;
+    for (rule, sources) in cases {
+        let suppressed = fixture_text(format_args!(
+            "#![expect(blaze::{}, reason = \"hard gates refuse local suppression\")]",
+            rule.lint().unwrap()
+        ));
+        let marks = strict.inherited().under(RootMarks::read(suppressed.as_str()));
+        assert!(marks.rules(base).runs(*rule));
+        assert_eq!(marks.levels(Levels::ADVICE).of(*rule), Level::Error);
+        assert_eq!(plain.levels(Levels::ADVICE).of(*rule), Level::Off);
+        let asked = base.with(*rule);
+        assert!(!plain.rules(asked).runs(*rule));
+        for &source in *sources {
+            let findings = found(&marks.rules(base), source, marks.scope(FILE));
+            assert_eq!(findings.len(), 1, "{source}");
+            assert_eq!(findings[0].0, rule.name(), "{source}");
+            // Even explicitly asking the low-level pass for the rule cannot enable the gate in Rust.
+            assert!(found(&asked, source, FILE).is_empty(), "{source}");
+        }
+    }
+
+    for source in [
+        "impl<T: Future + Deref> Wrapper<T> {}",
+        "impl Other for Future {}",
+        "fn poll(self: &mut Self) {}",
+        "fn poll(pinned: Pin<&mut A>) {}",
+        "fn f(ptr: &u8) -> u8 { *ptr }",
+        "fn f() { let _ = crate::other::mem::forget; }",
+        "fn f() -> impl Copy + use<> { crate::other::mem::forget(0) }",
+        "use core::mem::{swap, other::{forget}};",
+        "fn f() { write!(out, \"macro_rules! nope and Pin::new_unchecked\"); }",
+        "#[cfg_attr(proc_macro, inspect)] fn f() {}",
+    ] {
+        assert!(found(&strict.rules(base), source, strict.scope(FILE)).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn blaze_edition_scope_reaches_item_holes() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = Findings::new_in(alloc);
+    let text = "mod child { fn example() {} }";
+    let start = text.find("fn example").unwrap() as u32;
+    let holes = [Span::new(start, start + "fn example() {}".len() as u32)];
+    let scope = FILE.in_blaze_edition();
+    let unit = Unit { text, holes: &holes, scope };
+    let linted = lint(&Step::Rust.rules(), &unit, alloc, &mut out).expect("lint parent");
+    assert!(linted.children[0].blaze_edition);
+}
+
+#[test]
+fn first_wave_crate_sources_pass_the_blaze_edition_gates() {
+    let marks = RootMarks::NONE.with_blaze_edition(true);
+    let rules = marks.rules(Step::Rust.rules());
+    let scope = marks.scope(FILE);
+    for (path, source) in [
+        ("blaze-api/src/lib.rs", include_str!("../../blaze-api/src/lib.rs")),
+        ("blaze-api/src/tests.rs", include_str!("../../blaze-api/src/tests.rs")),
+        ("blaze-apple-sdk/src/lib.rs", include_str!("../../blaze-apple-sdk/src/lib.rs")),
+        ("blaze-apple-sdk/src/tests.rs", include_str!("../../blaze-apple-sdk/src/tests.rs")),
+        ("blaze-causal/src/graph.rs", include_str!("../../blaze-causal/src/graph.rs")),
+        ("blaze-causal/src/lib.rs", include_str!("../../blaze-causal/src/lib.rs")),
+        ("blaze-causal/src/model.rs", include_str!("../../blaze-causal/src/model.rs")),
+        ("blaze-causal/src/parquet.rs", include_str!("../../blaze-causal/src/parquet.rs")),
+        ("blaze-causal/src/tab.rs", include_str!("../../blaze-causal/src/tab.rs")),
+        ("blaze-causal/src/tests.rs", include_str!("../../blaze-causal/src/tests.rs")),
+        ("blaze-codemod/src/lib.rs", include_str!("../../blaze-codemod/src/lib.rs")),
+        ("blaze-compute-quic/src/lib.rs", include_str!("../../blaze-compute-quic/src/lib.rs")),
+        ("blaze-compute-quic/src/protocol.rs", include_str!("../../blaze-compute-quic/src/protocol.rs")),
+        ("blaze-compute-quic/src/scheduler.rs", include_str!("../../blaze-compute-quic/src/scheduler.rs")),
+        ("blaze-compute-quic/src/sim_tests.rs", include_str!("../../blaze-compute-quic/src/sim_tests.rs")),
+        ("blaze-compute-quic/src/unmanaged.rs", include_str!("../../blaze-compute-quic/src/unmanaged.rs")),
+        ("blaze-formal/src/cegar.rs", include_str!("../../blaze-formal/src/cegar.rs")),
+        ("blaze-formal/src/error.rs", include_str!("../../blaze-formal/src/error.rs")),
+        ("blaze-formal/src/lib.rs", include_str!("../../blaze-formal/src/lib.rs")),
+        ("blaze-formal/src/octagon.rs", include_str!("../../blaze-formal/src/octagon.rs")),
+        ("blaze-formal/src/plant.rs", include_str!("../../blaze-formal/src/plant.rs")),
+        ("blaze-formal/src/rely_guarantee.rs", include_str!("../../blaze-formal/src/rely_guarantee.rs")),
+        ("blaze-formal/src/sct.rs", include_str!("../../blaze-formal/src/sct.rs")),
+        ("blaze-formal/src/stutter.rs", include_str!("../../blaze-formal/src/stutter.rs")),
+        ("blaze-formal/src/tests.rs", include_str!("../../blaze-formal/src/tests.rs")),
+        ("blaze-formal/src/tv.rs", include_str!("../../blaze-formal/src/tv.rs")),
+        ("blaze-item-merkle/src/lib.rs", include_str!("../../blaze-item-merkle/src/lib.rs")),
+        ("blaze-item-merkle/src/node.rs", include_str!("../../blaze-item-merkle/src/node.rs")),
+        ("blaze-item-merkle/src/plant.rs", include_str!("../../blaze-item-merkle/src/plant.rs")),
+        ("blaze-item-merkle/src/sim_tests.rs", include_str!("../../blaze-item-merkle/src/sim_tests.rs")),
+        ("blaze-item-merkle/src/tree.rs", include_str!("../../blaze-item-merkle/src/tree.rs")),
+        ("blaze-mcp/src/lib.rs", include_str!("../../blaze-mcp/src/lib.rs")),
+        ("blaze-mcp/src/tests.rs", include_str!("../../blaze-mcp/src/tests.rs")),
+        ("blaze-pins/src/lib.rs", include_str!("../../blaze-pins/src/lib.rs")),
+        ("blaze-sfi-verify/src/constants_gen.rs", include_str!("../../blaze-sfi-verify/src/constants_gen.rs")),
+        ("blaze-sfi-verify/src/lib.rs", include_str!("../../blaze-sfi-verify/src/lib.rs")),
+        ("target-features/src/cpus.rs", include_str!("../../target-features/src/cpus.rs")),
+        ("target-features/src/cpus/table.rs", include_str!("../../target-features/src/cpus/table.rs")),
+        ("target-features/src/lib.rs", include_str!("../../target-features/src/lib.rs")),
+        ("target-features/src/multiversion.rs", include_str!("../../target-features/src/multiversion.rs")),
+        ("target-features/src/tests.rs", include_str!("../../target-features/src/tests.rs")),
+    ] {
+        assert!(found(&rules, source, scope).is_empty(), "{path}");
+    }
+}
+
+#[test]
+fn blaze_edition_as_cast_errors_on_blaze_edition_and_is_noop_on_rust() {
+    let rule = Rule::BlazeEditionAsCast;
+    assert_eq!(rule.id(), 106);
+    assert_eq!(Template::BlazeEditionAsCast as u16, 1106);
+    assert_eq!(Template::BlazeEditionAsCast.rule(), rule);
+    assert_eq!(rule.name(), "blaze-edition-as-cast");
+    assert_eq!(rule.lint(), Some("blaze_edition_as_cast"));
+    assert_eq!(Rule::from_name("blaze-edition-as-cast"), Some(rule));
+    assert_eq!(Rule::from_lint("blaze_edition_as_cast"), Some(rule));
+
+    let blaze = RootMarks::read("#![blaze::edition = \"2026.11\"]");
+    let rust = RootMarks::NONE;
+    assert_eq!(blaze.levels(Levels::ADVICE).of(rule), Level::Error);
+    assert_eq!(rust.levels(Levels::ADVICE).of(rule), Level::Off);
+    assert_eq!(rust.levels(Step::Strict.levels()).of(rule), Level::Off);
+    assert!(blaze.rules(Step::Edition.rules()).runs(rule));
+    assert!(blaze.rules(Step::Strict.rules()).runs(rule));
+    assert!(!rust.rules(Step::Edition.rules()).runs(rule));
+    assert!(!rust.rules(Step::Strict.rules()).runs(rule));
+    assert!(!rust.rules(RuleSet::only(&[rule])).runs(rule));
+
+    let expected_off = blaze
+        .inherited()
+        .under(RootMarks::read("#![expect(blaze::blaze_edition_as_cast, reason = \"migrating\")]"));
+    assert_eq!(expected_off.levels(Step::Strict.levels()).of(rule), Level::Off);
+
+    let only = RuleSet::only(&[rule]);
+    let blaze_scope = blaze.scope(FILE);
+    for (src, expected_span) in [
+        ("fn f(x: i64) -> u32 { x as u32 }", "as u32"),
+        ("fn f(x: u8) -> i8 { x as i8 }", "as i8"),
+        ("fn f(x: usize) -> isize { x as isize }", "as isize"),
+        ("fn f(x: i32) -> f64 { x as f64 }", "as f64"),
+        ("fn f(x: u8) -> char { x as char }", "as char"),
+        ("fn f(x: i64) -> u32 { x as (u32) }", "as (u32)"),
+        ("fn f(x: i64) -> u32 { x as core::primitive::u32 }", "as core::primitive::u32"),
+        ("fn f(x: i64) -> u32 { x as ::std::primitive::u32 }", "as ::std::primitive::u32"),
+        ("fn f(p: *const u8) -> *const u32 { p as *const u32 }", "as *const"),
+        ("fn f(p: *mut u8) -> *mut () { p as *mut () }", "as *mut"),
+        ("fn f(p: *const u8) -> *const u32 { p as (*const u32) }", "as (*const u32)"),
+    ] {
+        let hits = found(&only, src, blaze_scope);
+        assert_eq!(hits, [("blaze-edition-as-cast", expected_span)], "{src}");
+        // Complete no-op on Rust 2015-2024 even if explicitly asked!
+        assert!(found(&only, src, FILE).is_empty(), "Rust must allow {src}");
+    }
+
+    // Controls that must NEVER fire even on Blaze editions.
+    for clean in [
+        "use core::primitive::u32 as MyU32;",
+        "use foo::bar as baz;",
+        "fn f(x: u8) -> u32 { <u32 as core::convert::From<u8>>::from(x) }",
+        "fn f(x: &u8) -> &dyn core::fmt::Debug { x as &dyn core::fmt::Debug }",
+        "fn f(x: &[u8; 4]) -> &[u8] { x as &[u8] }",
+        "fn f(g: fn(u32) -> u32) -> fn(u32) -> u32 { g as fn(u32) -> u32 }",
+        "fn f(x: u32) -> u64 { u64::from(x) }",
+        "fn f(p: *const u8) -> *const u32 { p.cast::<u32>() }",
+        "fn f() -> &'static str { \"x as u32 and p as *const u8\" }",
+    ] {
+        assert!(found(&only, clean, blaze_scope).is_empty(), "false positive on {clean}");
+    }
 }

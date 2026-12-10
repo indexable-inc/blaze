@@ -166,8 +166,8 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
         PNode::Char => out.push_str("char"),
         PNode::Str => out.push_str("str"),
         PNode::Never => out.push_str("!"),
-        PNode::Int(i) => out.push_str(int_name(i)),
-        PNode::Uint(u) => out.push_str(uint_name(u)),
+        PNode::Int(i) => push_int_name(out, i),
+        PNode::Uint(u) => push_uint_name(out, u),
         PNode::Float(f) => out.push_str(float_name(f)),
         PNode::Tuple(l) => {
             let parts = list(l)?;
@@ -373,14 +373,34 @@ fn args(seq: &mut Vec<Piece>, list: &[PTy]) using alloc: blaze_own::Alloc<'_> {
     seq.push(Piece::Text(">"));
 }
 
-const fn int_name(i: IntTy) -> &'static str {
+fn push_width_name<A: Allocator>(out: &mut String<A>, prefix: u8, bits: u8) {
+    let mut buf = [0u8; 4];
+    buf[0] = prefix;
+    let mut len = 1usize;
+    if bits >= 100 {
+        buf[len] = b'0' + (bits / 100);
+        len += 1;
+    }
+    if bits >= 10 {
+        buf[len] = b'0' + ((bits / 10) % 10);
+        len += 1;
+    }
+    buf[len] = b'0' + (bits % 10);
+    len += 1;
+    if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+        out.push_str(s);
+    }
+}
+
+fn push_int_name<A: Allocator>(out: &mut String<A>, i: IntTy) {
     match i {
-        IntTy::Isize => "isize",
-        IntTy::I8 => "i8",
-        IntTy::I16 => "i16",
-        IntTy::I32 => "i32",
-        IntTy::I64 => "i64",
-        IntTy::I128 => "i128",
+        IntTy::Isize => out.push_str("isize"),
+        IntTy::I8 => out.push_str("i8"),
+        IntTy::I16 => out.push_str("i16"),
+        IntTy::I32 => out.push_str("i32"),
+        IntTy::I64 => out.push_str("i64"),
+        IntTy::I128 => out.push_str("i128"),
+        IntTy::Bits(w) => push_width_name(out, b'i', w.get()),
     }
 }
 
@@ -392,17 +412,19 @@ const fn int_bits(i: IntTy) -> u32 {
         IntTy::I32 => 32,
         IntTy::Isize | IntTy::I64 => 64,
         IntTy::I128 => 128,
+        IntTy::Bits(w) => w.get() as u32,
     }
 }
 
-const fn uint_name(u: UintTy) -> &'static str {
+fn push_uint_name<A: Allocator>(out: &mut String<A>, u: UintTy) {
     match u {
-        UintTy::Usize => "usize",
-        UintTy::U8 => "u8",
-        UintTy::U16 => "u16",
-        UintTy::U32 => "u32",
-        UintTy::U64 => "u64",
-        UintTy::U128 => "u128",
+        UintTy::Usize => out.push_str("usize"),
+        UintTy::U8 => out.push_str("u8"),
+        UintTy::U16 => out.push_str("u16"),
+        UintTy::U32 => out.push_str("u32"),
+        UintTy::U64 => out.push_str("u64"),
+        UintTy::U128 => out.push_str("u128"),
+        UintTy::Bits(w) => push_width_name(out, b'u', w.get()),
     }
 }
 

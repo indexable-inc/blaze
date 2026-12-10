@@ -32,6 +32,8 @@ blaze-unicode.workspace = true
 # JSON. The layout test's `expected.json` reads with them too.
 blaze-data.workspace = true
 blaze-json.workspace = true
+# The safety mode shared by package-native declarations and the C frontend.
+blaze-c.workspace = true
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator.

@@ -105,6 +105,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         // forbidden directly or transitively in `#[blaze::item_query]` parameters
         // (`blaze-typeck` rules/capability.rs, `TypeAttrs::COARSE_KEY`).
         KnownAttr { name: "coarse_key", state: State::Checked(Ownership), planned: Ownership },
+        // Globally coherent trait (`#[blaze::coherent]` on traits): never overridable via `with`
+        // scoped trait instances or `#[blaze::scoped_impl]` (Rule 1).
+        KnownAttr { name: "coherent", state: State::Checked(Traits), planned: Traits },
         // `linear`, `consumes`, `holds` and `must_handle` (linear.md, errors-must-be-handled.md
         // phase 2): checked by the borrow check's linearity pass (front2 borrow_linear.rs over
         // borrow lowering linear.rs), read from `AdtRow::linear` and `FnQualifiers::consumes`.
@@ -178,9 +181,10 @@ pub const KNOWN: [KnownAttr; 74] = {
         KnownAttr { name: "pod", state: State::Checked(Proofs), planned: Proofs },
         known("policy", Effects),
         known("program_lifetime", Effects),
-        // `#[blaze::proved(cert = "..")]`: verified proof certificate discharging an `unsafe`
-        // block, `unsafe fn`, or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
-        known("proved", Proofs),
+        // `#[blaze::proof(<pred>)]`: canonical machine-checked proof obligation discharging an
+        // `unsafe` block or `unsafe impl` (verified by `blaze prove`, checked by `blaze-lint`
+        // `unproven-unsafe`).
+        known("proof", Proofs),
         // `#[blaze::provide]` on `Provide<C>`: capability coercion trait supplying `using` params.
         KnownAttr { name: "provide", state: State::Checked(Ownership), planned: Ownership },
         // Pure function (`#[blaze::pure]` on fns): checked by effect analysis (`TypeAttrs::PURE`).
@@ -193,6 +197,9 @@ pub const KNOWN: [KnownAttr; 74] = {
         KnownAttr { name: "reflect", state: State::Checked(Comptime), planned: Comptime },
         known("renders_positions", Effects),
         known("sans_io", Effects),
+        // Scoped behavioral trait impl (`#[blaze::scoped_impl]` on impls): bypasses global orphan
+        // rules for non-intrinsic/non-coherent traits and is never selected globally (only via `with`).
+        KnownAttr { name: "scoped_impl", state: State::Checked(Traits), planned: Traits },
         known("sealed", Traits),
         known("simd", Codegen),
         // Structure-of-Arrays layout (`#[blaze::soa]` on structs): backed directly by
@@ -208,14 +215,10 @@ pub const KNOWN: [KnownAttr; 74] = {
         // against inferred syscall effects (`blaze-typeck` capability/syscall policy).
         KnownAttr { name: "syscalls", state: State::Checked(Effects), planned: Effects },
         known("theorem", Proofs),
+        // `#[blaze::trust(unsafe, reason = "..")]`: canonical irreducible FFI or hardware trust
+        // boundary discharging `blaze::unproven_unsafe` and audited by `blaze prove --tcb-audit`.
         known("trust", Effects),
-        // `#[blaze::trusted_axiom(reason = "..")]`: irreducible FFI or hardware trust boundary
-        // discharging `blaze::unproven_unsafe` (read by `blaze-lint` `unproven-unsafe`).
-        known("trusted_axiom", Proofs),
         known("uniq", Syntax),
-        // `#[blaze::unsafe_proved(..)]`: proof marker discharging an `unsafe` block, `unsafe fn`,
-        // or `unsafe impl` (read by `blaze-lint` `unproven-unsafe`).
-        known("unsafe_proved", Proofs),
         known("views", Syntax),
         // Compiler-verified all-zeroes bit-pattern validity (`#[blaze::zeroable]` on ADTs):
         // every field must permit the all-zero bit pattern (`blaze-typeck` rules/pod_check.rs).
@@ -335,14 +338,25 @@ mod tests {
     }
 
     #[test]
-    fn proved_trusted_axiom_and_unsafe_proved_are_known_proof_attrs() {
-        for name in ["proved", "trusted_axiom", "unsafe_proved"] {
-            let BlazeAttr::Known(idx) = classify(name) else {
-                panic!("expected `blaze::{name}` to classify as Known");
-            };
-            assert_eq!(
-                KNOWN[usize::from(idx)],
-                KnownAttr { name, state: State::Unchecked, planned: Stage::Proofs },
+    fn canonical_proof_and_trust_attrs_are_registered_without_legacy_drift() {
+        let BlazeAttr::Known(proof_idx) = classify("proof") else {
+            panic!("expected `blaze::proof` to classify as Known");
+        };
+        assert_eq!(
+            KNOWN[usize::from(proof_idx)],
+            KnownAttr { name: "proof", state: State::Unchecked, planned: Stage::Proofs },
+        );
+        let BlazeAttr::Known(trust_idx) = classify("trust") else {
+            panic!("expected `blaze::trust` to classify as Known");
+        };
+        assert_eq!(
+            KNOWN[usize::from(trust_idx)],
+            KnownAttr { name: "trust", state: State::Unchecked, planned: Stage::Effects },
+        );
+        for stale in ["proved", "trusted_axiom", "unsafe_proved"] {
+            assert!(
+                matches!(classify(stale), BlazeAttr::Unknown { .. }),
+                "stale legacy attribute `blaze::{stale}` must not remain in KNOWN",
             );
         }
     }

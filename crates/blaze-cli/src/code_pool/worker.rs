@@ -620,6 +620,7 @@ pub(crate) struct CompileRequest<G> {
     pub enclosers: LocalEnclosers,
     pub lir_key_spec: Option<LirKeySpec>,
     pub verify_candidate: Option<VerifyCandidate>,
+    pub code_flight: Option<(std::path::PathBuf, CodeKey, bool)>,
 }
 
 /// Successful completion of one [`CompileRequest`].
@@ -643,6 +644,7 @@ pub(crate) struct CompileOutcome<B = ()> {
     pub row: usize,
     pub symbol: [u8; 32],
     pub result: Result<CompileSuccess, CompileError>,
+    pub adopted_handoff: bool,
     pub pending: Option<B>,
     pub lir_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
     /// Publish only after the coordinator accepts this result with `Walk::finish`.
@@ -1082,6 +1084,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                             row: job.row,
                             symbol: job.symbol,
                             result: Err(CompileError::Fatal(err.message)),
+                            adopted_handoff: false,
                             pending: None,
                             lir_bytes: None,
                             poly_artifact: None,
@@ -1152,6 +1155,8 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
 
         let mut verify_ns = 0;
         let mut make_ns = 0;
+        let mut adopted_handoff = false;
+        let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
         let made = {
             let _span = wcx.span("blaze code_pool: worker compiles one entry");
             crate::work::unwinding(|| -> Result<ExecOk, WalkError<RunError>> {
@@ -1203,8 +1208,49 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     }
                 }
                 let sealed = PoolGrant::wrap(job.proof);
-                let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut make_ns);
-                job.order.make(&mut maker, &sealed, job.name.as_slice(), &mut scratch)?;
+                if let Some((root, flight_key, lir_only)) = &job.code_flight {
+                    use crate::code_store::{CodeHandoff, single_flight_code_entry};
+                    use crate::single_flight::FlightRunError;
+                    let make = core::cell::RefCell::new(&mut maker);
+                    let handed_off = single_flight_code_entry(
+                        root,
+                        *flight_key,
+                        *lir_only,
+                        |entry| {
+                            let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut verify_ns);
+                            Make::verify(&mut **make.borrow_mut(), job.order.tabled, job.name.as_slice(), entry)
+                                .map(|verdict| matches!(verdict, Some(Verdict::Holds)))
+                                .map_err(|why| WalkError::Verify { tabled: job.order.tabled, why })
+                        },
+                        || {
+                            let mut maker = make.borrow_mut();
+                            {
+                                let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut make_ns);
+                                job.order.make(&mut **maker, &sealed, job.name.as_slice(), &mut scratch)?;
+                            }
+                            lir_bytes = maker.take_captured_lir();
+                            Ok(CodeHandoff::from_record(scratch.as_slice(), lir_bytes.as_deref(), *lir_only))
+                        },
+                    ).map_err(|error| match error {
+                        FlightRunError::Compile(why) => why,
+                        FlightRunError::Flight(_) => WalkError::Store(blaze_ladder::code_records::StoreError::Failed {
+                            key: *flight_key,
+                            what: "waiting for or publishing a CodeKey single-flight handoff",
+                        }),
+                    })?;
+                    if let Some(handoff) = handed_off {
+                        scratch.extend_from_slice(&handoff.entry);
+                        lir_bytes = handoff.lir.map(|lir| {
+                            let mut bytes = Vec::with_capacity_in(lir.len(), shared);
+                            bytes.extend_from_slice(&lir);
+                            bytes
+                        });
+                        adopted_handoff = true;
+                    }
+                } else {
+                    let _timer = WalkPhaseTimer::start(|| clock.now_ns(), &mut make_ns);
+                    job.order.make(&mut maker, &sealed, job.name.as_slice(), &mut scratch)?;
+                }
                 Ok(ExecOk::Made)
             })
         };
@@ -1217,7 +1263,6 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
         }
 
         let mut sizes = None;
-        let mut lir_bytes: Option<Vec<u8, SharedAlloc<'static>>> = None;
         let last_poly_artifact = maker.take_poly_artifact();
         let mut poly_artifact = None;
         let mut dep_body_ir: Option<DepBodyIrRecord> = None;
@@ -1239,9 +1284,11 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                 } else {
                     let _ = maker.take_last_make();
                 }
-                lir_bytes = maker.take_captured_lir();
+                if !adopted_handoff && lir_bytes.is_none() {
+                    lir_bytes = maker.take_captured_lir();
+                }
                 poly_artifact = last_poly_artifact;
-                if job.order.kind == RowKind::Instance {
+                if !adopted_handoff && job.order.kind == RowKind::Instance {
                     dep_body_ir = crate::work::unwinding(|| {
                         source.maybe_encode_dep_body_ir(&mut maker, job.order.tabled, shared)
                     })
@@ -1318,6 +1365,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                         row: job.row,
                         symbol: job.symbol,
                         result,
+                        adopted_handoff,
                         pending,
                         lir_bytes,
                         poly_artifact,

@@ -43,8 +43,6 @@ struct Export<'a> {
     /// Each exported handle: its portable type, and whether it held an unresolved variable
     /// (then the portable type is the error type).
     cache: HashMap<Ty, (PTy, bool), Alloc<'a>>,
-    /// Lazily populated `ExprId -> closure ordinal` map for O(1) `closure_ordinal` lookups.
-    closure_ordinals: Option<Map<ExprId, u32, FixedState, Alloc<'a>>>,
     steps: u64,
     /// Whether E0282 was reported by writeback.
     reported: bool,
@@ -323,7 +321,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // A closure of this body is named by its ordinal at the owner's own parameters
             // (typeck.md, "A closure's identity"); its signature goes to `Checked::closures`.
             TyView::Closure(e, _) => {
-                let ordinal = self.closure_ordinal(ex, e)?;
+                let ordinal = self.closure_ordinal(e)?;
                 let mut ps: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(usize::try_from(self.own_params).unwrap_or(0), self.alloc);
                 for i in 0..self.own_params {
                     let is_const = self.own_consts.binary_search_by_key(&i, |&(index, _)| index).is_ok();
@@ -443,28 +441,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Closure `e`'s ordinal: the number of closure expressions before it in `ExprId` order
-    /// (typeck.md, "A closure's identity": nested closures count in the item's sequence).
+    /// (typeck.md, "A closure's identity": nested closures count in the item's sequence),
+    /// answered in `O(log C)` from the body's pre-bucketed `ExprArchetype::Closure` slice.
     #[inline(never)]
-    fn closure_ordinal(&self, ex: &mut Export<'a>, e: ExprId) -> Result<u32, CheckError> {
+    fn closure_ordinal(&self, e: ExprId) -> Result<u32, CheckError> {
         if e.ix() >= self.body.exprs.len() {
             return Err(CheckError::Malformed(crate::error::Malformed::Unreached(e)));
         }
-        let map = ex.closure_ordinals.get_or_insert_with(|| {
-            let mut m = Map::new(MapOpts { hasher: FixedState, alloc: self.alloc, capacity: None });
-            let mut ord = 0u32;
-            for (i, expr) in self.body.exprs.iter().enumerate() {
-                if matches!(expr, crate::body::Expr::Closure { .. }) {
-                    m.insert(ExprId(i as u32), ord);
-                    ord += 1;
-                }
-            }
-            m
-        });
-        if let Some(&ord) = map.get(&e) {
-            return Ok(ord);
-        }
-        let before = &self.body.exprs[..e.ix()];
-        Ok(before.iter().filter(|x| matches!(x, crate::body::Expr::Closure { .. })).count() as u32)
+        Ok(self.expr_buckets.closure_ordinal(e))
     }
 
     /// Marks every node in `0..=top` reachable from `top` and returns `Some(reached)` iff at
@@ -701,17 +685,69 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Stage 2: exports dense per-node type tables (`expr_ty`, `pat_ty`, `local_ty`).
+    /// Pre-classifies simple literals via a tight Enum-SoA batch sweep over
+    /// `expr_buckets.lit_columns()` and interns in exact ascending `ExprId` order so the
+    /// serialized `PortableTys` table stays bit-identical while skipping `self.export` on literals.
     #[inline(never)]
     fn wb_node_tys(
         &mut self,
         ex: &mut Export<'a>,
     ) -> Result<(Vec<PTy, Alloc<'a>>, Vec<PTy, Alloc<'a>>, Vec<PTy, Alloc<'a>>), CheckError> {
+        use crate::body::Lit;
+        const LIT_NONE: u8 = 0;
+        const LIT_BOOL: u8 = 1;
+        const LIT_CHAR: u8 = 2;
+        const LIT_STR: u8 = 3;
         let alloc = self.alloc;
-        let mut expr_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.expr_ty.len(), alloc);
-        for i in 0..self.expr_ty.len() {
-            let t = self.expr_ty[i];
-            let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps))?;
-            expr_ty.push(self.export(ex, t, At::Expr(ExprId(idx)))?);
+        let n_exprs = self.expr_ty.len();
+        let mut lit_tag: Vec<u8, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
+        lit_tag.resize(n_exprs, LIT_NONE);
+        let (lit_ids, lit_payloads) = self.expr_buckets.lit_columns();
+        for (&e, &lit) in lit_ids.iter().zip(lit_payloads.iter()) {
+            let ix = e.ix();
+            let t = self.expr_ty[ix];
+            match lit {
+                Lit::Bool(_) if t == self.common.bool_ => lit_tag[ix] = LIT_BOOL,
+                Lit::Char if t == self.common.char_ => lit_tag[ix] = LIT_CHAR,
+                Lit::Str if t == self.common.static_str => lit_tag[ix] = LIT_STR,
+                _ => {}
+            }
+        }
+        let mut expr_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(n_exprs, alloc);
+        let (mut bool_pty, mut char_pty, mut str_pty) = (None, None, None);
+        for i in 0..n_exprs {
+            let p = match lit_tag[i] {
+                LIT_BOOL => match bool_pty {
+                    Some(p) => p,
+                    None => {
+                        let p = self.export(ex, self.common.bool_, At::Expr(ExprId(i as u32)))?;
+                        bool_pty = Some(p);
+                        p
+                    }
+                },
+                LIT_CHAR => match char_pty {
+                    Some(p) => p,
+                    None => {
+                        let p = self.export(ex, self.common.char_, At::Expr(ExprId(i as u32)))?;
+                        char_pty = Some(p);
+                        p
+                    }
+                },
+                LIT_STR => match str_pty {
+                    Some(p) => p,
+                    None => {
+                        let p = self.export(ex, self.common.static_str, At::Expr(ExprId(i as u32)))?;
+                        str_pty = Some(p);
+                        p
+                    }
+                },
+                _ => {
+                    let t = self.expr_ty[i];
+                    let idx = u32::try_from(i).map_err(|_| CheckError::Limit(Limit::Steps))?;
+                    self.export(ex, t, At::Expr(ExprId(idx)))?
+                }
+            };
+            expr_ty.push(p);
         }
         let mut pat_ty: Vec<PTy, Alloc<'a>> = Vec::with_capacity_in(self.pat_ty.len(), alloc);
         for i in 0..self.pat_ty.len() {
@@ -892,11 +928,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             None
         };
         let mut closures: Closures<'a> = Soa::new_in(alloc);
-        for i in 0..self.body.exprs.len() {
-            let e = ExprId(i as u32);
-            if !matches!(self.body.exprs[i], crate::body::Expr::Closure { .. }) {
-                continue;
-            }
+        let closure_exprs = self.expr_buckets.of(crate::expr_buckets::ExprArchetype::Closure);
+        let mut closure_ids: Vec<ExprId, Alloc<'a>> = Vec::with_capacity_in(closure_exprs.len(), alloc);
+        closure_ids.extend_from_slice(closure_exprs);
+        for &e in closure_ids.iter() {
+            let i = e.ix();
             let (kind, upvars) = match &closure_kinds_map {
                 Some(m) => m.get(&e).copied().unwrap_or((ClosureKind::Fn, None)),
                 None => self
@@ -1053,8 +1089,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             binds.push(matches!(p, crate::body::Pat::Bind { .. }));
         }
         let mut holes: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(self.body.exprs.len(), alloc);
-        for e in self.body.exprs {
-            holes.push(matches!(e, crate::body::Expr::Missing));
+        holes.resize(self.body.exprs.len(), false);
+        for &e in self.expr_buckets.of(crate::expr_buckets::ExprArchetype::Missing) {
+            if let Some(slot) = holes.get_mut(e.ix()) {
+                *slot = true;
+            }
         }
         // A pattern hole (`Pat::Missing`: a tuple's or struct's `..`, in no list) has no
         // value, as an expression hole has none.
@@ -1257,7 +1296,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut ex = Export {
             out: PortableTys::new_in(alloc),
             cache: HashMap::new_in(alloc),
-            closure_ordinals: None,
             steps: 0,
             reported: false,
         };
@@ -1428,7 +1466,7 @@ mod tests {
         let child = machine.common.bool_;
         let children = machine.ty.mk_list(&[child]).expect("elements");
         let parent = machine.ty.mk(TyView::Tuple(children)).expect("tuple");
-        let mut ex = Export { out: PortableTys::new_in(alloc), cache: HashMap::new_in(alloc), closure_ordinals: None, steps: 0, reported: false };
+        let mut ex = Export { out: PortableTys::new_in(alloc), cache: HashMap::new_in(alloc), steps: 0, reported: false };
 
         // Plant the traversal bug: assemble the list before its child was visited.
         assert_eq!(machine.export_list(&mut ex, parent, children), Err(CheckError::Malformed(Malformed::WritebackChild { owner, parent, child })));

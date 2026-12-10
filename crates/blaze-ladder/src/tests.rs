@@ -121,6 +121,8 @@ fn every_node_kind_has_a_plain_name() {
         SyntaxKind::RECORD_TYPE,
         SyntaxKind::DO_EXPR,
         SyntaxKind::DEFER_EXPR,
+        SyntaxKind::ERRDEFER_EXPR,
+        SyntaxKind::IMPL_DELEGATE,
         SyntaxKind::USING_CLAUSE,
         SyntaxKind::USING_PARAM,
         SyntaxKind::WITH_EXPR,

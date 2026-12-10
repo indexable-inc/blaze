@@ -275,7 +275,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             return self.last.definer(cell).ok_or(AnswerError::UnknownCell { cell });
         }
         match cell.0 < self.cells() {
-            true => Ok(self.dict.definer((cell.0 - self.last.cells()) as usize)),
+            true => Ok(self.dict.definer(usize::try_from(cell.0 - self.last.cells()).expect("local cell index fits in usize"))),
             false => Err(AnswerError::UnknownCell { cell }),
         }
     }
@@ -317,7 +317,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         self.give_value(task)?;
         self.known_task(row.file)?;
         if reads.len() > MAX_READS_PER_ROW {
-            return Err(AnswerError::Cap { what: "reads a row", cap: MAX_READS_PER_ROW as u64 });
+            return Err(AnswerError::Cap { what: "reads a row", cap: u64::try_from(MAX_READS_PER_ROW).expect("read cap fits in u64") });
         }
         for cell in reads.iter() {
             if cell.0 >= self.cells() {
@@ -356,7 +356,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
         let width = if reads.is_empty() { 0 } else { bits(top - base) };
         put_u32(&mut packed, base);
         pack(&mut packed, reads.iter().map(|cell| cell.0), base, width);
-        let meta = reads.len() as u32 | (width << 24);
+        let meta = u32::try_from(reads.len()).expect("row read count is capped at 24 bits") | (width << 24);
         let mut kept: AVec<'m, (u32, [u8; DIGEST_BYTES])> = Vec::with_capacity_in(sorted.len(), self.alloc);
         for (cell, digest) in sorted.iter() {
             kept.push((cell.0, digest.0));
@@ -438,7 +438,7 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     /// [`AnswerError::CompactionOwed`], and nothing is written.
     pub fn finish(mut self, tree: &TreeDigest, summary: &[u8], lines: &LinesKey) -> Result<Effects<'m>, AnswerError> {
         if summary.len() > MAX_SUMMARY {
-            return Err(AnswerError::Cap { what: "summary bytes", cap: MAX_SUMMARY as u64 });
+            return Err(AnswerError::Cap { what: "summary bytes", cap: u64::try_from(MAX_SUMMARY).expect("summary cap fits in u64") });
         }
         let alloc = self.alloc;
         let serial = self.serial;
@@ -690,7 +690,7 @@ mod tests {
             findings: 0,
             record: Key(ContentId([4; 32])),
         };
-        let cells: std::vec::Vec<_> = (0..UNCHANGED + 2)
+        let cells: alloc::vec::Vec<_> = (0..UNCHANGED + 2)
             .map(|i| first.cell(producer, Cell(u128::from(i).to_le_bytes())).unwrap())
             .collect();
         let (removed, added) = (cells[0], cells[cells.len() - 1]);
@@ -706,7 +706,6 @@ mod tests {
         let mut reorder = RunWriter::new(Serial(2), alloc);
         reorder.row_reads(reader, Some(old), &reads);
         assert!(reorder.finish().unwrap().is_none(), "observation order leaves posting membership unchanged");
-        std::println!("reorder posting writes 0");
 
         *reads.last_mut().unwrap() = added;
         let mut next = Commit::new(&last, Plant::None, alloc);
@@ -714,9 +713,8 @@ mod tests {
         next.put_row(reader, &row, &reads, &[]).unwrap();
         writer.row_reads(reader, Some(old), &reads);
         let run = writer.finish().unwrap().unwrap();
-        let changes: std::vec::Vec<_> = RunView::open(&run, SegmentKind::Run, INPUT).unwrap().all().collect();
+        let changes: alloc::vec::Vec<_> = RunView::open(&run, SegmentKind::Run, INPUT).unwrap().all().collect();
         assert_eq!(changes, [(removed.0, reader.0, -1), (added.0, reader.0, 1)]);
-        std::println!("edit posting writes {}", changes.len());
         next.add_run(&run).unwrap();
         let edited = next.finish(&TreeDigest([2; 32]), &[], &LinesKey([0; 32])).unwrap();
         let reopened = AnswerView::open(edited.root(), |at| segment(&edited, at.id).or_else(|| segment(&base, at.id)), Plant::None, heap.shared()).unwrap();

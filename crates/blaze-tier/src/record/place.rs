@@ -80,7 +80,7 @@ pub fn place_resolved(
     // The slots first: the seal proved none shares a byte with a relocation or relro word.
     for i in 0..view.position_slots() {
         let row = view.position_slot(i);
-        let resolved = read32(values, (i * 4) as u64);
+        let resolved = read32(values, u64::try_from(i * 4).expect("position offset fits in u64"));
         if resolved == 0 {
             return Err(PlaceError::Site(ImageError::ZeroPosition { symbol, row }));
         }
@@ -108,11 +108,12 @@ pub fn place_resolved(
             RelocKind::Branch26 => {
                 let inst = expect(code, off, B_OR_BL, symbol, "b or bl")?;
                 let to = address(view, words, at, r)?;
-                let delta = to as i64 - pc as i64;
-                if delta % 4 != 0 || !(-(1i64 << 27)..(1i64 << 27)).contains(&delta) {
+                let delta = i128::from(to) - i128::from(pc);
+                if delta % 4 != 0 || !(-(1i128 << 27)..(1i128 << 27)).contains(&delta) {
                     return Err(PlaceError::Site(ImageError::OutOfReach { symbol, at: off, what: "b/bl (128 MiB)" }));
                 }
-                write32(code, off, (inst & 0xFC00_0000) | (((delta >> 2) as u32) & 0x03FF_FFFF));
+                let imm26 = u32::try_from((delta >> 2) & 0x03FF_FFFF).expect("branch immediate fits in 26 bits");
+                write32(code, off, (inst & 0xFC00_0000) | imm26);
             }
             RelocKind::GotPage21 => {
                 let inst = expect(code, off, ADRP, symbol, "adrp")?;
@@ -126,7 +127,7 @@ pub fn place_resolved(
             }
             RelocKind::Abs64 => {
                 let value = address(view, words, at, r)?;
-                let start = r.at as usize;
+                let start = usize::try_from(r.at).expect("validated record index fits in usize");
                 relro[start..start + 8].copy_from_slice(&value.to_le_bytes());
             }
             RelocKind::Pc32 => {
@@ -178,7 +179,7 @@ pub fn place_resolved(
             OWN_CODE => at.code,
             OWN_RELRO => at.relro,
             index => {
-                let target = view.target(index as usize);
+                let target = view.target(usize::try_from(index).expect("validated record index fits in usize"));
                 if target.space.is_outside() && word.addend != 0 {
                     return Err(PlaceError::Site(ImageError::OutsideAddend { symbol: target.symbol }));
                 }
@@ -186,7 +187,7 @@ pub fn place_resolved(
             }
         };
         let filled = value.wrapping_add_signed(word.addend);
-        let start = word.at as usize;
+        let start = usize::try_from(word.at).expect("validated record index fits in usize");
         relro[start..start + 8].copy_from_slice(&filled.to_le_bytes());
     }
     Ok(())
@@ -216,7 +217,7 @@ fn address(view: &RecordView<'_>, words: &mut dyn Words, at: At, r: Reloc) -> Re
     let base = match r.target {
         OWN_CODE => at.code,
         OWN_RELRO => at.relro,
-        index => words.value(view.target(index as usize))?,
+        index => words.value(view.target(usize::try_from(index).expect("validated record index fits in usize")))?,
     };
     Ok(base.wrapping_add_signed(r.addend))
 }
@@ -243,7 +244,8 @@ pub fn page_offset(inst: u32, scale: u8, to: u64, off: u64, symbol: Symbol) -> R
     if lo % align != 0 {
         return Err(PlaceError::Misaligned { symbol, what: "a page offset's target", at: to, align });
     }
-    Ok((inst & !(0xFFF << 10)) | (((lo >> scale) as u32) << 10))
+    let imm12 = u32::try_from(lo >> scale).expect("page offset fits in 12 bits");
+    Ok((inst & !(0xFFF << 10)) | (imm12 << 10))
 }
 
 /// The log2 of the bytes a load or store (unsigned offset) moves: `size`, or 4 for a 128-bit
@@ -267,7 +269,7 @@ pub fn calls(code: &[u8], ldr_at: u32) -> bool {
         return false;
     }
     let next = u64::from(ldr_at) + 4;
-    next + 4 <= code.len() as u64 && read32(code, next) == BLR.1 | (t << 5)
+    next + 4 <= u64::try_from(code.len()).expect("code length fits in u64") && read32(code, next) == BLR.1 | (t << 5)
 }
 
 /// Whether the `adrp` at `page` and the `ldr` at `off` are one GOT pair: same target and addend,
@@ -326,7 +328,7 @@ fn import_word(view: &RecordView<'_>, words: &mut dyn Words, i: usize, symbol: S
             mine
         }
     };
-    let target = view.target(r.target as usize);
+    let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));
     let word = words.word(target, call)?;
     if word % 8 != 0 {
         return Err(PlaceError::Misaligned { symbol, what: "a target's word", at: word, align: 8 });
@@ -352,14 +354,14 @@ pub fn trap_at(view: &RecordView<'_>, offset: u64) -> Option<blaze_code::trap::T
             if r.in_relro || u64::from(r.at) + 4 != offset {
                 continue;
             }
-            let r_at = r.at as usize;
+            let r_at = usize::try_from(r.at).expect("validated record index fits in usize");
             let is_call = match r.kind {
                 RelocKind::Pc32 => r_at >= 1 && code.get(r_at - 1) == Some(&0xE8),
                 RelocKind::GotPc32 => r_at >= 2 && code.get(r_at - 2..r_at) == Some(&[0xFF, 0x15]),
                 _ => false,
             };
             if is_call && r.target != OWN_CODE && r.target != OWN_RELRO {
-                let target = view.target(r.target as usize);
+                let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));
                 if target.space == Space::Func || target.space.is_outside() {
                     after = Some(target.symbol);
                 }
@@ -385,7 +387,7 @@ pub fn trap_at(view: &RecordView<'_>, offset: u64) -> Option<blaze_code::trap::T
                 _ => false,
             };
             if ended_here && r.target != OWN_CODE && r.target != OWN_RELRO {
-                let target = view.target(r.target as usize);
+                let target = view.target(usize::try_from(r.target).expect("validated record index fits in usize"));
                 if target.space == Space::Func || target.space.is_outside() {
                     after = Some(target.symbol);
                 }

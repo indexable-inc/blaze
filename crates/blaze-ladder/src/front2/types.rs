@@ -1904,14 +1904,34 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 let mut has_default = false;
                 let mut spread_defaults_tag: u64 = 0;
                 let mut row_tail: Option<PTy> = None;
-                for (i, &n) in rows.iter().enumerate() {
+                let mut kid_idx = 0usize;
+                for &n in rows.iter() {
                     let f = lf::Field::decode(n)?;
+                    if f.omitted {
+                        let Some(nm) = f.name else {
+                            return Err(Why::Unsupported("record type omission `-field` is missing a field name", r));
+                        };
+                        let raw = v.name_text(nm)?;
+                        let text = raw.strip_prefix("r#").unwrap_or(raw);
+                        let name = Name::of(text);
+                        if let Some(pos) = merged.iter().position(|(_, existing, _)| *existing == name) {
+                            let _ = merged.remove_shift(pos);
+                        } else {
+                            let omit_r = place(v, v.name_range(nm)).unwrap_or(r);
+                            return Err(Why::Unsupported(
+                                "record type omits a field that is not present in the merged spread",
+                                omit_r,
+                            ));
+                        }
+                        continue;
+                    }
                     if f.default.is_some() {
                         has_default = true;
                     }
-                    let Some(&kid_ty) = kids.get(i) else {
+                    let Some(&kid_ty) = kids.get(kid_idx) else {
                         return Err(Why::Unsupported("record field count mismatch", r));
                     };
+                    kid_idx += 1;
                     match f.name {
                         Some(nm) => {
                             let text = v.name_text(nm)?;
@@ -2372,8 +2392,20 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                 }
                 intern(tys, *n)
             }
-            // blaze-typeck's `IntTy` has the standard widths only.
-            Kind::WideInt { signed, bits } => Err(Why::NoCheckerType(format!("{}{bits}", if signed { "i" } else { "u" }).into_boxed_str(), r)),
+            Kind::WideInt { signed, bits } => {
+                if !kids.is_empty() {
+                    return Err(program(format!("`{shown}` takes no type arguments"), r));
+                }
+                let node = if signed {
+                    tc::IntTy::bits(bits).map(PNode::Int)
+                } else {
+                    tc::UintTy::bits(bits).map(PNode::Uint)
+                };
+                let Some(node) = node else {
+                    return Err(Why::NoCheckerType(format!("{}{bits}", if signed { "i" } else { "u" }).into_boxed_str(), r));
+                };
+                intern(tys, node)
+            }
             _ => Err(program(format!("`{shown}` is not a type"), r)),
         }
     }
@@ -3132,11 +3164,15 @@ pub(super) fn children_into(v: &ZirBodyView<'_>, t: lf::TypeId, out: &mut impl F
         lf::TypeRef::Macro(_) => {}
         lf::TypeRef::Pat { base, .. } => out(base),
         lf::TypeRef::Record(fields) => {
-            // Yield record field and spread types in written order so `make()` and
-            // `record_regions()` align `rows[i]` with `kids[i]` before expanding spreads and
-            // sorting into canonical alphabetical field-name order.
+            // Yield record field and spread types in written order (skipping `-field` omissions,
+            // which carry no field type) so `make()` and `record_regions()` align non-omitted
+            // rows with `kids` before expanding spreads, applying omissions, and sorting into
+            // canonical alphabetical field-name order.
             for &n in v.rows(fields)? {
-                out(lf::Field::decode(n)?.ty);
+                let f = lf::Field::decode(n)?;
+                if !f.omitted {
+                    out(f.ty);
+                }
             }
         }
         lf::TypeRef::For { binder, inner } => {
@@ -4190,9 +4226,24 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
         let tv = tys.view();
         let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
         let mut merged = Covariant::new(with alloc = alloc { CapVec::<(&str, Name, u32, u32)>::with_capacity(rows.len()) }, alloc);
-        for (i, &row) in rows.iter().enumerate() {
+        let mut kid_idx = 0usize;
+        for &row in rows.iter() {
             let f = lf::Field::decode(row)?;
-            let frag = soft!(s.kid(n, i).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+            if f.omitted {
+                let Some(nm) = f.name else {
+                    return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OtherForm, r)));
+                };
+                let raw = v.name_text(nm)?;
+                let text = raw.strip_prefix("r#").unwrap_or(raw);
+                let name = Name::of(text);
+                if let Some(pos) = merged.iter().position(|(_, existing, _, _)| *existing == name) {
+                    let _ = merged.remove_shift(pos);
+                }
+                continue;
+            }
+            let frag = soft!(s.kid(n, kid_idx).ok_or(RegionRefusal::not_laid(NotLaidWhy::Stack, r)));
+            let cur_kid = kid_idx;
+            kid_idx += 1;
             match f.name {
                 Some(nm) => {
                     let text = v.name_text(nm)?;
@@ -4204,7 +4255,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     }
                 }
                 None => {
-                    let Some(&kid_ty) = kids.get(i) else {
+                    let Some(&kid_ty) = kids.get(cur_kid) else {
                         return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::OutOfStep, r)));
                     };
                     let Some(PNode::Record(base_schema, base_list)) = tv.get(kid_ty).copied() else {

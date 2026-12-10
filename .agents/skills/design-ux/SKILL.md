@@ -1,11 +1,11 @@
 ---
 name: design-ux
-description: "CLI, TUI, and HTML/web design & UX standards for blaze: prominent copy-paste-ready FixBox callouts, Pen::code/Pen::inline_rich (zero raw backticks in colored TTY), semantic contrast & risk badges, aligned snippet stacking & cascade folding, pure machine views (Form::Lines, View::Agent, View::Json), blaze-screen zero-flash (< 150 ms RUN_QUIET_MS) synchronized EL-only live TUIs with scrollback-preserving exit, and zero-framework HTML5/CSS/JS views. Load before designing or editing any CLI diagnostic, blaze-report frame, blaze-screen TUI/progress view, blaze-project-* HTML view, site/ page, or interactive dashboard."
+description: "CLI, TUI, and HTML/web design & UX standards for blaze: prominent copy-paste-ready FixBox callouts, Pen::code/Pen::inline_rich (zero raw backticks in colored TTY), semantic contrast & risk badges, aligned snippet stacking & cascade folding, pure machine views (Form::Lines, View::Agent, View::Json), blaze-screen zero-flash (< 150 ms RUN_QUIET_MS) synchronized EL-only live TUIs with scrollback-preserving exit, and zero-framework HTML5/CSS/JS views. Load before designing or editing any CLI diagnostic, blaze-report frame, blaze-screen TUI/progress view, HTML projection, site/ page, or interactive dashboard."
 ---
 
 # Design & UX Standards (CLI, TUI, Web)
 
-Every human-facing surface in blaze obeys one discipline: **instant clarity for eyes, zero noise for pipes and agents, and zero ad-hoc drawing code**. Native macOS Flecs UI lives in the `flecs-ui` skill; this skill governs CLI diagnostics (`blaze-report`), live terminal views (`blaze-screen`), and HTML projections/sites (`blaze-project-*`, `site/`).
+Every human-facing surface in blaze obeys one discipline: **instant clarity for eyes, zero noise for pipes and agents, and zero ad-hoc drawing code**. Native macOS Flecs UI lives in the `flecs-ui` skill; this skill governs CLI diagnostics (`blaze-report`), live terminal views (`blaze-screen`), and HTML projections and sites.
 
 ## 1. Visual Hierarchy & Action Emphasis (CLI / `blaze-report`)
 
@@ -31,9 +31,9 @@ Every human-facing surface in blaze obeys one discipline: **instant clarity for 
 - **Transparency over silence:** Any operation exceeding `RUN_QUIET_MS` shows live phase, active workers, or JIT resolution (`Step::Activity`, `Step::Progress`, `Step::Dashboard`, with `WorkKind` separating external `build.rs`/`fetch`/`proc-macro` waits from Blaze's own compiler work) — never a frozen black box. Version/build banners show short git SHA and human-readable binary age (e.g. `blaze 30dd99f8 (2m ago)`) so users immediately know which binary they are running.
 - **Synchronized, flicker-free rendering:** Wrap every redraw in DEC synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`) with autowrap disabled (`\x1b[?7l`…`\x1b[?7h`), clamp every row strictly to `cols - 1` display columns via `blaze_unicode`, and clear only with EL (`\x1b[K` / `\x1b[2K`) in `crates/blaze-screen/src/{encode.rs, dashboard.rs}` — **never** full-screen clear (`\x1b[2J`).
 
-## 3. Web / HTML Projections & Dashboards (`blaze-project-*`, `site/`)
+## 3. Web / HTML Projections & Dashboards
 
-- **Zero-framework, self-contained HTML5/CSS/JS:** Projection readers and semantic diff viewers (see `crates/blaze-project-ruby/src/html_view.rs`) emit one standalone HTML document with inline semantic CSS tokens (`:root` variables) and tiny vanilla JS — zero React/bundler/CDN runtime dependencies, pure `#![no_std]` sans-IO generation.
+- **Zero-framework, self-contained HTML5/CSS/JS:** Projection readers and semantic diff viewers emit one standalone HTML document with inline semantic CSS tokens (`:root` variables) and tiny vanilla JS — zero React/bundler/CDN runtime dependencies, pure `#![no_std]` sans-IO generation.
 - **Apple / Linear / DHH typography & whitespace:** System UI sans (`-apple-system, BlinkMacSystemFont, "Inter", sans-serif`) for prose/chrome, `ui-monospace` for code/digests, calm dark-first contrast steps, crisp hairline borders, and generous breathing room (`line-height: 1.5`, card padding, restrained max reading width).
 - **Interactive clarity over inline syntax noise:**
   - Clickable semantic jump anchors (`#item-<hex16>`) for callers, callees, trait impls, type refs, and blast-radius items.

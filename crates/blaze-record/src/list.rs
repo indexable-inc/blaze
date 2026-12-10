@@ -114,7 +114,7 @@ impl fmt::Display for ListError {
                     true => write!(
                         f,
                         "a read-list of layout {}{}, where this blaze reads layout {}{}",
-                        word[6] as char, word[7] as char, ours[6] as char, ours[7] as char,
+                        char::from(word[6]), char::from(word[7]), char::from(ours[6]), char::from(ours[7]),
                     ),
                     false => write!(f, "not a read-list: its layout word is {found:#018x}"),
                 }
@@ -158,11 +158,11 @@ impl<'a> ListRef<'a> {
         }
         let (note_len, rest) = take_u32(rest)?;
         let (count, rest) = take_u32(rest)?;
-        let (note, reads) = take(rest, note_len as usize)?;
+        let (note, reads) = take(rest, usize::try_from(note_len).expect("u32 length fits usize"))?;
         let mut rest = reads;
         for _ in 0..count {
             let (len, after) = take_u32(rest)?;
-            (_, rest) = take(after, len as usize)?;
+            (_, rest) = take(after, usize::try_from(len).expect("u32 length fits usize"))?;
         }
         if !rest.is_empty() {
             return Err(ListError::Trailing);
@@ -176,7 +176,7 @@ impl<'a> ListRef<'a> {
 
     /// How many reads the list names.
     pub fn len(self) -> usize {
-        self.count as usize
+        usize::try_from(self.count).expect("u32 count fits usize")
     }
 
     pub fn is_empty(self) -> bool {
@@ -204,14 +204,14 @@ impl<'a> Iterator for Reads<'a> {
             return None;
         }
         let (len, after) = take_u32(self.rest).ok()?;
-        let (name, rest) = take(after, len as usize).ok()?;
+        let (name, rest) = take(after, usize::try_from(len).expect("u32 length fits usize")).ok()?;
         self.left -= 1;
         self.rest = rest;
         Some(name)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.left as usize, Some(self.left as usize))
+        (usize::try_from(self.left).expect("u32 count fits usize"), Some(usize::try_from(self.left).expect("u32 count fits usize")))
     }
 }
 

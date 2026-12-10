@@ -102,27 +102,7 @@ crates/blaze-cli/src/test_cache.rs	VERIFIED_VERSION	test decode_verified_refuses
 crates/blaze-cli/src/units.rs	MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	MEMBER_DEPS_MAGIC	none
 crates/blaze-cli/src/unused_deps.rs	SEMANTIC_DEPS_MAGIC	none
-crates/blaze-code-db/src/fst.rs	MAGIC	none
-crates/blaze-code-db/src/fst.rs	VERSION	none
 crates/blaze-code/src/datum.rs	DATUM_MAGIC	none
-crates/blaze-code-db/src/format.rs	ATTESTATION_MAGIC	none
-crates/blaze-code-db/src/format.rs	ATTESTATION_VERSION	none
-crates/blaze-code-db/src/format.rs	BLOB_MAGIC	none
-crates/blaze-code-db/src/format.rs	BLOB_VERSION	none
-crates/blaze-code-db/src/format.rs	INDEX_MAGIC	none
-crates/blaze-code-db/src/format.rs	INDEX_VERSION	none
-crates/blaze-code-db/src/format.rs	MODULE_MAGIC	none
-crates/blaze-code-db/src/format.rs	MODULE_VERSION	none
-crates/blaze-code-db/src/format.rs	REFS_MAGIC	none
-crates/blaze-code-db/src/format.rs	REFS_VERSION	none
-crates/blaze-code-db/src/format.rs	SNAPSHOT_MAGIC	none
-crates/blaze-code-db/src/format.rs	SNAPSHOT_VERSION	none
-crates/blaze-code-db/src/format.rs	SUPERBLOCK_MAGIC	none
-crates/blaze-code-db/src/format.rs	SUPERBLOCK_VERSION	none
-crates/blaze-code-db/src/ingest.rs	ITEM_META_MAGIC	none
-crates/blaze-code-db/src/store.rs	WAL_TX_MAGIC	none
-crates/blaze-code-db/src/sync.rs	SIGNED_REF_MAGIC	none
-crates/blaze-code-db/src/sync.rs	SYNC_MSG_MAGIC	not persisted: decentralized sync wire protocol message magic
 crates/blaze-drive/src/lib.rs	FORMATS	test earlier_answer_formats_are_rejected
 crates/blaze-drive/src/record.rs	MAGIC	none
 crates/blaze-emit/src/opt/bolt.rs	BPG2_MAGIC	none
@@ -175,6 +155,8 @@ crates/blaze-format-core/src/verified.rs	SCHEMA	none
 crates/blaze-format-core/src/writer.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SCHEMA	none
 crates/blaze-format/src/lib.rs	SPANS_SCHEMA	none
+crates/blaze-format/src/wire_codec.rs	MAGIC	test previous_magic_and_version_are_refused
+crates/blaze-format/src/wire_codec.rs	VERSION	test previous_magic_and_version_are_refused
 crates/blaze-http/src/h3/config.rs	VERSION	none
 crates/blaze-keyed/src/kind.rs	LAYOUT	none
 crates/blaze-keyed/src/kind.rs	VERSION	none
@@ -243,6 +225,8 @@ crates/blaze-remote/src/read/form.rs	FORMAT	test previous_format_is_refused
 crates/blaze-remote/src/read/form.rs	HEAD_MAGIC	none
 crates/blaze-remote/src/read/form.rs	MANIFEST_MAGIC	none
 crates/blaze-remote/src/read/form.rs	SUMMARY_MAGIC	none
+crates/blaze-remote/src/store_bundle.rs	BUNDLE_MAGIC	test previous_bundle_magic_and_version_are_refused
+crates/blaze-remote/src/store_bundle.rs	BUNDLE_VERSION	test previous_bundle_magic_and_version_are_refused
 crates/blaze-remote/src/wire_segment.rs	MAGIC	test previous_magic_and_version_are_refused
 crates/blaze-remote/src/wire_segment.rs	VERSION	test previous_magic_and_version_are_refused
 crates/blaze-run/src/head.rs	MAGIC	none

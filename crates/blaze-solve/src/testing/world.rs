@@ -951,6 +951,7 @@ impl World {
                     (attrs.fundamental, TraitFlags::FUNDAMENTAL),
                     (attrs.const_, TraitFlags::CONST),
                     (attrs.unsafe_, TraitFlags::UNSAFE),
+                    (attrs.coherent, TraitFlags::COHERENT),
                 ] {
                     if on {
                         flags |= bit;
@@ -1067,6 +1068,9 @@ impl World {
                 }
                 if attrs.const_ {
                     fl |= ImplFlags::CONST;
+                }
+                if attrs.scoped_impl {
+                    fl |= ImplFlags::SCOPED;
                 }
                 let polarity = if attrs.reservation {
                     ImplPolarity::Reservation

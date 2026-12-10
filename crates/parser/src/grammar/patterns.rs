@@ -330,6 +330,7 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
         // test type_path_in_pattern
         // fn main() { let <_>::Foo = (); }
         _ if paths::is_path_start(p) => path_or_macro_pat(p),
+        STRING if p.at_regex_string() => regex_pat(p),
         _ if is_literal_pat_start(p) => literal_pat(p),
 
         T![_] => wildcard_pat(p),
@@ -343,6 +344,10 @@ fn atom_pat<S: Sink>(p: &mut Parser<'_, S>, recovery_set: TokenSet) -> Option<Co
             record_pat_field_list(p);
             m.complete(p, RECORD_PAT)
         }
+        // blaze, under `edition = "blaze-2026.11"` / `#![blaze::enum_literals]`:
+        // `.Variant`, `.Variant(a, b)`, `.Variant { x, .. }`.
+        // Leading `..` and `..=` are handled in `pattern_single_r_here` before `atom_pat`.
+        T![.] if p.nth(1) == IDENT && p.enum_literals_gate() => inferred_variant_pat(p),
         T!['('] => tuple_pat(p),
         T!['['] => slice_pat(p),
         T![!] => not_null_pat(p),
@@ -374,8 +379,22 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(is_literal_pat_start(p));
     let m = p.start();
     p.eat(T![-]);
+    if p.at_f_string() {
+        p.error("interpolated string literals (`f\"...\"`) are not valid in pattern position");
+    }
     expressions::literal(p);
     m.complete(p, LITERAL_PAT)
+}
+
+/// Blaze 2040 raw-by-default regex pattern (`re"..."` / `re#"..."#`), gated on Blaze editions.
+fn regex_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(p.at_regex_string());
+    let m = p.start();
+    if !p.regex_pat_gate() {
+        p.error("regex pattern literals (`re\"...\"`) require a Blaze edition");
+    }
+    p.bump_remap(REGEX_STRING);
+    m.complete(p, REGEX_PAT)
 }
 
 // test path_part
@@ -385,6 +404,25 @@ fn literal_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
 //     let Bar { .. } = ();
 //     let Bar(..) = ();
 // }
+fn inferred_variant_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
+    assert!(p.at(T![.]) && p.nth(1) == IDENT);
+    let m = p.start();
+    p.bump(T![.]);
+    name_ref(p);
+    let kind = match p.current() {
+        T!['('] => {
+            tuple_pat_fields(p);
+            TUPLE_STRUCT_PAT
+        }
+        T!['{'] => {
+            record_pat_field_list(p);
+            RECORD_PAT
+        }
+        _ => PATH_PAT,
+    };
+    m.complete(p, kind)
+}
+
 fn path_or_macro_pat<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
     assert!(paths::is_path_start(p));
     let m = p.start();

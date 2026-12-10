@@ -729,25 +729,11 @@ fn hash_repr(h: &mut Hasher, repr: ReprAttrs) {
 }
 
 const fn int_tag(i: IntTy) -> u8 {
-    match i {
-        IntTy::Isize => 0,
-        IntTy::I8 => 1,
-        IntTy::I16 => 2,
-        IntTy::I32 => 3,
-        IntTy::I64 => 4,
-        IntTy::I128 => 5,
-    }
+    i.code_u8()
 }
 
 const fn uint_tag(u: UintTy) -> u8 {
-    match u {
-        UintTy::Usize => 0,
-        UintTy::U8 => 1,
-        UintTy::U16 => 2,
-        UintTy::U32 => 3,
-        UintTy::U64 => 4,
-        UintTy::U128 => 5,
-    }
+    u.code_u8()
 }
 
 const fn float_tag(f: FloatTy) -> u8 {

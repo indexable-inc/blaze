@@ -1,12 +1,6 @@
 //! Piece 0 holds types; these tests pin the data in it (the arm64 description) and the two small
 //! helpers a later piece would otherwise get wrong silently.
 
-extern crate std;
-
-use std::format;
-
-use blaze_own::Alloc;
-
 use crate::{ARM64, Emitted, Live, LoopHeader, Place, Reg, RegSet, TierError, TierName};
 
 /// The arm64 description's sets do not overlap where they must not: nothing allocatable is
@@ -34,7 +28,7 @@ fn arm64_sets_are_disjoint() {
 /// Expected: passes. Fails if `live_of` clamps.
 #[test]
 fn live_of_refuses_a_range_past_the_list() {
-    let mut out = Emitted::new_in(Alloc::global());
+    let mut out = Emitted::new_in(blaze_own::testing::heap().alloc());
     out.live.push(Live { value: 3, place: Place::Reg(Reg(19)) });
     assert_eq!(out.live_of(LoopHeader { at: 0, first: 0, count: 1 }).map(<[Live]>::len), Some(1));
     assert!(out.live_of(LoopHeader { at: 0, first: 0, count: 2 }).is_none());
@@ -45,5 +39,6 @@ fn live_of_refuses_a_range_past_the_list() {
 #[test]
 fn errors_name_the_tier() {
     let error = TierError::Refused { tier: TierName::Fast, inst: Some(7), what: "a vector shuffle" };
-    assert_eq!(format!("{error}"), "the fast tier refused instruction 7: a vector shuffle");
+    let rendered = blaze_own::format_in!(blaze_own::testing::heap().alloc(), "{error}");
+    assert_eq!(rendered.as_str(), "the fast tier refused instruction 7: a vector shuffle");
 }

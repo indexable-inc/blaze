@@ -74,6 +74,7 @@ pub fn detect_blaze_extensions(text: &str) -> Extensions {
                     "compute" => ext = ext.with(Extensions::COMPUTE),
                     "numeric" => ext = ext.with(Extensions::NUMERIC),
                     "schedule" => ext = ext.with(Extensions::SCHEDULE),
+                    "enum_literals" => ext = ext.with(Extensions::ENUM_LITERALS),
                     _ => {
                         if let Some(after_edition) = rest_attr.strip_prefix("edition")
                             && let Some(rhs) = after_edition.trim_start().strip_prefix('=')

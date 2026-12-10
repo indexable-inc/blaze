@@ -40,6 +40,7 @@ pub mod start;
 pub mod synthetic_item;
 pub mod tls;
 pub mod type_name;
+mod using_cap;
 pub mod vtable;
 
 #[cfg(test)]
@@ -55,12 +56,16 @@ use blaze_typeck::{
     PatId, PortableTys,
 };
 
-pub use air_lower::{LoweredAir, lower_checked_to_air, lower_closure_to_air};
+pub use air_lower::{
+    CalleeTarget, ContractAssumeMode, LoweredAir, lower_checked_to_air,
+    lower_checked_to_air_with_contracts, lower_closure_to_air,
+};
 pub use air_machine::build_do_machine_body;
 pub use air_stage_b::{
     AirCoroutine, AirStageB, ColdAirStageB, PreparedAirStageB, build_air_stage_b,
     prepare_air_stage_b_cold,
 };
+pub use using_cap::{UsingCap, UsingCapList, UsingCapQuery};
 pub use coroutine::{
     CoroutineFacts, CoroutineOf, DO_STATUS_ASK, DO_STATUS_DONE, DoMachineError, StateShape,
     coroutine_facts, coroutine_of, coroutines_in, has_do_exprs, identity as coroutine_identity,
@@ -81,7 +86,22 @@ pub use mono_outline::{
     LiveIn, MonoOutlinePlan, MonoOutlineStats, MonoRegion, MonoRegionKind, OutlineOpts,
     plan_mono_outlines,
 };
+pub use normalize::NormStep;
 pub use panic_const::PanicConst;
+
+/// Canonical function-signature lowering metadata for an item.
+///
+/// Bundling signature flags into one struct (rather than independent defaulted methods on [`Adts`])
+/// ensures every front-end / lowering projection propagates every signature flag exhaustively —
+/// adding a new field fails to compile at every producer or destructuring site that omits it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FnSigMeta<'a> {
+    /// For a C-variadic foreign fn (`fn printf(format: *const c_char, ...)`), its declared fixed
+    /// parameter count; `None` when not variadic.
+    pub c_variadic: Option<u32>,
+    /// `#[rustc_legacy_const_generics(i, ..)]` argument positions; empty otherwise.
+    pub legacy_const_generics: &'a [u32],
+}
 
 /// The instance being built: its generic arguments, types of `ground`, the program's one table
 /// of ground types. Every type the build lays out is first carried into `ground` with each
@@ -320,25 +340,33 @@ pub trait Adts {
         None
     }
 
+    /// Canonical function-signature lowering metadata (`c_variadic`, `legacy_const_generics`, ...).
+    ///
+    /// Worlds project all signature flags through this single struct (e.g. `FnHead::sig_meta`) so
+    /// adding a future signature flag fails to compile at every producer that omits it.
+    fn fn_sig_meta(&self, item: ItemKey) -> FnSigMeta<'_> {
+        let _ = item;
+        FnSigMeta::default()
+    }
+
     /// For a C-variadic foreign fn `item` (`fn printf(format: *const c_char, ...)`), its
     /// declared parameter count: a call's arguments past it are the `...` ones
-    /// (walk/c_variadic.rs). `None`: not variadic. The checker refuses more arguments than
-    /// declared to any other fn (E0061), so a world that does not know `...` (the default)
-    /// never sees such a call checked.
+    /// (walk/c_variadic.rs). `None`: not variadic. Delegates to [`Self::fn_sig_meta`] by default;
+    /// only granular read-log wrappers override this directly.
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {
-        let _ = item;
-        None
+        let FnSigMeta { c_variadic, legacy_const_generics: _ } = self.fn_sig_meta(item);
+        c_variadic
     }
 
     /// For fn item `item` with `#[rustc_legacy_const_generics(i, ..)]` (stdarch's
     /// `vget_lane_u64(v, 0)`), the positions of a call's arguments that are its own const
     /// generic arguments: the checker made them the callee's generic arguments (blaze-typeck
     /// rules/legacy_const.rs), so the call passes only the arguments at the other positions.
-    /// Empty for any other fn; a world that does not know the attribute (the default) never
-    /// sees such a call checked, as the checker refuses its count (E0061).
+    /// Delegates to [`Self::fn_sig_meta`] by default; only granular read-log wrappers override
+    /// this directly.
     fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        let _ = item;
-        &[]
+        let FnSigMeta { c_variadic: _, legacy_const_generics } = self.fn_sig_meta(item);
+        legacy_const_generics
     }
 
     /// The text of string literal `expr` of the body of `owner` (its escapes processed).
@@ -520,6 +548,25 @@ pub trait Adts {
     ) -> Result<Option<bool>, BuildError> {
         let _ = (instance, ground);
         Ok(None)
+    }
+
+    /// The capability ABI of a ground call target.
+    fn using_caps(
+        &self,
+        instance: Instance,
+        ground: &mut PortableTys<'_>,
+    ) -> Result<UsingCapQuery, BuildError> {
+        if let Some(target) = crate::mono_outline_of(instance, ground.view()) {
+            return Ok(UsingCapQuery::Known(target.caps));
+        }
+        if instance.item == MONO_OUTLINE_ITEM {
+            return Err(BuildError::Malformed { what: "an invalid monomorphic outline instance" });
+        }
+        Ok(match self.track_caller(instance, ground)? {
+            Some(true) => UsingCapQuery::Known(UsingCapList::CALLER_LOCATION),
+            Some(false) => UsingCapQuery::Known(UsingCapList::EMPTY),
+            None => UsingCapQuery::Unknown,
+        })
     }
 
     /// Whether the item declaration `item` itself carries `#[track_caller]`, without resolving a
@@ -1751,7 +1798,7 @@ pub fn build_witness_trampoline<A: Allocator + Copy>(
     shims::build_witness_trampoline(owner, sig, witness_target, tables, subst, adts, alloc)
 }
 
-/// Builds standalone monomorphic helper `region_index` outlined from generic `body`
+/// Builds the standalone monomorphic helper named by `target` from generic `body`
 /// (named by [`MONO_OUTLINE_ITEM`]).
 ///
 /// Built with **zero generic arguments** (`subst.args` must be empty): every monomorphization of
@@ -1760,7 +1807,7 @@ pub fn build_mono_outline<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
-    region_index: u32,
+    target: MonoOutlineTarget,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
@@ -1775,7 +1822,7 @@ pub fn build_mono_outline<A: Allocator + Copy>(
             what: "a monomorphic outlined helper built with non-empty generic arguments",
         });
     }
-    let air = mono_outline::lower_region(body, checked, sig, region_index, subst, adts, alloc)?;
+    let air = mono_outline::lower_region(body, checked, sig, target, subst, adts, alloc)?;
     build_function_air(air, body, subst, adts, alloc)
 }
 

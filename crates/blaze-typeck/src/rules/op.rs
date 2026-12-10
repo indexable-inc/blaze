@@ -23,10 +23,11 @@ use blaze_own::Alloc;
 use crate::body::{BinOp, Expr, UnOp};
 use crate::diag::{About, At, Because, DiagCode};
 use crate::error::Stop;
-use crate::ids::{ExprId, LangItem, Mutbl, Name};
+use crate::ids::{ExprId, IntTy, LangItem, Mutbl, Name, UintTy};
 use crate::machine::{Expectation, Flow, Frame, Machine, Then};
+use crate::portable::PNode;
 use crate::ty::{Cause, Goal, Ty, TyView, TypeCtx, Var, VarKind};
-use crate::world::{Def, World};
+use crate::world::{AdtKind, Def, TypeAttrs, World};
 
 use super::builtin_ops::{self, Decision, Yields};
 
@@ -207,7 +208,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         {
             let first_row = self.projected.len();
             let args = self.mk_list(&[lhs, rhs])?;
-            self.callees.push((e, m.item, args));
+            self.record_callee(e, m.item, args);
             if !assign && category(op) != Category::Comparison {
                 self.projected.push((e, tr, Some(Name::of("Output")), args));
             }
@@ -254,7 +255,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     pub(crate) fn expr_binary(&mut self, f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         if category(op) == Category::Shortcircuit {
-            return self.expr_lazy(f, lhs, rhs);
+            return self.expr_lazy(f, op, lhs, rhs);
         }
         self.binop(f, e, op, lhs, rhs, false)
     }
@@ -262,26 +263,30 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_assign_op(&mut self, f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             self.check_place_code(lhs, DiagCode::InvalidCompoundLhs)?;
+            self.smartcast_on_assign(lhs)?;
         }
         self.binop(f, e, op, lhs, rhs, true)
     }
 
     /// `&&` and `||`: the right side may not run, so its divergence is dropped.
-    fn expr_lazy(&mut self, mut f: Frame, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
+    fn expr_lazy(&mut self, mut f: Frame, op: BinOp, lhs: ExprId, rhs: ExprId) -> Result<Flow, Stop> {
         let b = self.common.bool_;
         match f.state {
             0 => {
+                self.smartcast_begin_cond();
                 self.resume(f, 1)?;
                 self.push_coercible(lhs, b)?;
                 Ok(Flow::Wait)
             }
             1 => {
                 f.b = u32::from(self.diverges);
+                self.smartcast_enter_shortcircuit_rhs(op, lhs)?;
                 self.resume(f, 2)?;
                 self.push_coercible(rhs, b)?;
                 Ok(Flow::Wait)
             }
             _ => {
+                self.smartcast_exit_shortcircuit_rhs();
                 self.diverges = f.b != 0;
                 Ok(Flow::Done(b))
             }
@@ -321,6 +326,20 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(())
     }
 
+    /// Returns whether `e` is a leading-dot inferred enum variant expression (`.Variant`,
+    /// `.Variant(args...)`, `.Variant { fields... }`, optionally wrapped in parentheses or `&`).
+    fn is_inferred_variant_expr(&self, mut e: ExprId) -> Result<bool, Stop> {
+        for _ in 0..=self.body.exprs.len() {
+            match self.body.expr(e)? {
+                Expr::Paren(inner) | Expr::Ref { operand: inner, .. } => e = inner,
+                Expr::Path(p) | Expr::Struct { path: p, .. } => return Ok(self.body.path(p)?.inferred_enum),
+                Expr::Call { callee, .. } => e = callee,
+                _ => return Ok(false),
+            }
+        }
+        Ok(false)
+    }
+
     /// `check_overloaded_binop` and the builtin fast path. `f.t` holds the left type, `f.u` the
     /// right variable, `f.a` the trait's output (a `Ty` index) and `f.b` what was done about
     /// the operator's trait (0: asked, does not hold; 1: registered; 2: no such lang trait;
@@ -329,6 +348,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn binop(&mut self, mut f: Frame, e: ExprId, op: BinOp, lhs: ExprId, rhs: ExprId, assign: bool) -> Result<Flow, Stop> {
         match f.state {
             0 => {
+                // Reversed comparison `.Variant == expr`: check `rhs` first so its known enum
+                // type flows into `lhs` as `Expectation::HasType(rhs_ty)`.
+                if !assign
+                    && category(op) == Category::Comparison
+                    && self.is_inferred_variant_expr(lhs)?
+                    && !self.is_inferred_variant_expr(rhs)?
+                {
+                    self.resume(f, 10)?;
+                    self.push_expr(rhs, Expectation::None, Then::Nothing)?;
+                    return Ok(Flow::Wait);
+                }
                 self.resume(f, 1)?;
                 self.push_expr(lhs, Expectation::None, Then::Nothing)?;
                 Ok(Flow::Wait)
@@ -349,11 +379,41 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 } else {
                     self.binop_lookup(&mut f, e, op, assign, rhs_var)?;
                 }
+                // Comparison with inferred variant `expr == .Variant`: supply `lhs_ty` as the
+                // expected enum type while still coercing the result to `rhs_var`.
+                let rhs_expect = if !assign
+                    && category(op) == Category::Comparison
+                    && self.is_inferred_variant_expr(rhs)?
+                {
+                    Expectation::HasType(lhs_ty)
+                } else {
+                    Expectation::HasType(rhs_var)
+                };
                 self.resume(f, 2)?;
-                self.push_expr(rhs, Expectation::HasType(rhs_var), Then::Coerce { to: rhs_var, two_phase: false })?;
+                self.push_expr(rhs, rhs_expect, Then::Coerce { to: rhs_var, two_phase: false })?;
                 Ok(Flow::Wait)
             }
-            _ => {
+            10 => {
+                let rhs_ty = self.try_structurally_resolve(self.ret)?;
+                f.u = rhs_ty;
+                self.resume(f, 11)?;
+                self.push_expr(lhs, Expectation::HasType(rhs_ty), Then::Nothing)?;
+                Ok(Flow::Wait)
+            }
+            state => {
+                if state == 11 {
+                    let lhs_ty = self.try_structurally_resolve(self.ret)?;
+                    f.t = lhs_ty;
+                    f.b = 0;
+                    f.a = self.common.err.0;
+                    let lhs_shape = builtin_ops::shape(self.view(lhs_ty));
+                    if builtin_ops::defers(op, assign, lhs_shape) {
+                        f.b = 3;
+                    } else {
+                        let rhs_ty = f.u;
+                        self.binop_lookup(&mut f, e, op, assign, rhs_ty)?;
+                    }
+                }
                 // rustc's `resolve_vars_with_obligations` on both sides: an operand whose type
                 // is a projection still pending (`count + t[1]`, `t[1]`'s type `<Table as
                 // Index<usize>>::Output`) is normalized BEFORE builtin is decided, so the
@@ -504,7 +564,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     // The operator is the trait's method at `[operand]` (`binop`'s row).
                     let name = if op == UnOp::Not { "not" } else { "neg" };
                     if let Some(m) = self.reads.assoc_item(tr, Name::of(name))? {
-                        self.callees.push((e, m.item, args));
+                        self.record_callee(e, m.item, args);
                     }
                     return Ok(Flow::Done(out));
                 }
@@ -527,8 +587,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// `&` (`raw` false: a reference) and `&raw` (`raw` true: a raw pointer).
-    fn expr_borrow(&mut self, f: Frame, _e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
+    fn expr_borrow(&mut self, f: Frame, e: ExprId, mutbl: Mutbl, operand: ExprId, raw: bool) -> Result<Flow, Stop> {
         if f.state == 0 {
+            self.smartcast_on_borrow(mutbl, operand)?;
             let hint = match f.expect.to_option() {
                 Some(t) => match self.view(t) {
                     TyView::Ref(_, inner) | TyView::Ptr(_, inner) => {
@@ -547,8 +608,89 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         if self.is_err(inner) {
             return Ok(Flow::Done(inner));
         }
+        self.check_bitfield_borrow(e, operand)?;
         let made = if raw { TyView::Ptr(mutbl, inner) } else { TyView::Ref(mutbl, inner) };
         Ok(Flow::Done(self.mk(made)?))
+    }
+
+    /// Rejects forming a direct reference (`&h.f` / `&mut h.f`) or raw pointer to a bit-packed
+    /// field whose bit offset is not byte-aligned or whose bit width is narrower than its storage
+    /// integer (`DiagCode::UnalignedBitfieldRef`, E0793).
+    fn check_bitfield_borrow(&mut self, borrow_expr: ExprId, operand: ExprId) -> Result<(), Stop> {
+        let mut cur = operand;
+        while let Expr::Paren(inner) = self.body.expr(cur)? {
+            cur = inner;
+        }
+        let (base, field_name) = match self.body.expr(cur)? {
+            Expr::Field { base, name } => (base, name),
+            Expr::TupleField { base, index } => (base, Name::of_index(index)),
+            _ => return Ok(()),
+        };
+        let Some(&base_ty) = self.expr_ty.get(base.ix()) else {
+            return Ok(());
+        };
+        let mut owner = self.try_structurally_resolve(base_ty)?;
+        for _ in 0..8 {
+            match self.view(owner) {
+                TyView::Ref(_, inner) | TyView::Ptr(_, inner) | TyView::OutRef(inner) => {
+                    owner = self.try_structurally_resolve(inner)?;
+                }
+                _ => break,
+            }
+        }
+        let TyView::Adt(adt_key, _) = self.view(owner) else {
+            return Ok(());
+        };
+        let attrs = self.reads.attrs(adt_key)?;
+        if (attrs.0 & (TypeAttrs::PACKED | TypeAttrs::WIRE)) == 0 {
+            return Ok(());
+        }
+        let Some(adt) = self.reads.adt(adt_key)? else {
+            return Ok(());
+        };
+        if adt.kind != AdtKind::Struct {
+            return Ok(());
+        }
+        let Some(variant) = adt.variants.first() else {
+            return Ok(());
+        };
+        let fields = adt.fields.get(variant.fields.range()).unwrap_or(&[]);
+        let has_bit_int = fields.iter().any(|f| {
+            matches!(
+                adt.types.get(f.ty).copied(),
+                Some(PNode::Int(IntTy::Bits(_)) | PNode::Uint(UintTy::Bits(_)))
+            )
+        });
+        if !has_bit_int {
+            return Ok(());
+        }
+        let mut bit_cursor: u32 = 0;
+        for f in fields {
+            let (width, storage_bits): (u32, u32) = match adt.types.get(f.ty).copied() {
+                Some(PNode::Bool) => (1, 8),
+                Some(PNode::Int(i)) => (u32::from(i.bit_width(64)), u32::from(i.storage_bits(64))),
+                Some(PNode::Uint(u)) => (u32::from(u.bit_width(64)), u32::from(u.storage_bits(64))),
+                _ => {
+                    bit_cursor = (bit_cursor + 7) & !7;
+                    if f.name == field_name {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
+            if f.name == field_name {
+                if bit_cursor % 8 != 0 || width != storage_bits {
+                    self.diag(
+                        DiagCode::UnalignedBitfieldRef,
+                        At::Expr(borrow_expr),
+                        About::found_named(owner, field_name),
+                    );
+                }
+                return Ok(());
+            }
+            bit_cursor = bit_cursor.saturating_add(width);
+        }
+        Ok(())
     }
 
     /// `&raw const place` is `*const T` and `&raw mut place` is `*mut T` for a place of type
@@ -564,6 +706,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_out_ref(&mut self, f: Frame, _e: ExprId, operand: ExprId) -> Result<Flow, Stop> {
         if f.state == 0 {
             self.check_place(operand)?;
+            self.smartcast_on_borrow(Mutbl::Mut, operand)?;
             let hint = match f.expect.to_option() {
                 Some(t) => match self.view(t) {
                     TyView::OutRef(inner) => {
@@ -612,6 +755,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         match f.state {
             0 => {
                 self.check_place(lhs)?;
+                self.smartcast_on_assign(lhs)?;
                 self.resume(f, 1)?;
                 self.push_expr(lhs, Expectation::None, Then::Nothing)?;
                 Ok(Flow::Wait)

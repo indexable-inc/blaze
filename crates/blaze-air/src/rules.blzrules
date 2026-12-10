@@ -1,0 +1,31 @@
+# Blaze declarative E-Graph rewrite rules (zero-TCB Lean 4 certified).
+# Auto-maintained by `blaze run -q -p scripts --bin superopt -- run --write-rules`.
+# Every committed rule MUST carry zero-TCB certification (`proof=lean:<theorem>` or
+# `proof=exhaustive:<width<=8>`); `rule_data::SHIPPED_RULES` refuses uncertified rules at compile time.
+# Sorted deterministically by (delta * hits) desc, then name asc.
+version 1
+
+rule sub_add_cancel | (add (sub ?0 ?1) ?1) => ?0 | cond=none | delta=2000 | hits=510 | proof=lean:BlazeLir.BlazeAirRules.sub_add_cancel
+rule add_sub_cancel | (sub (add ?0 ?1) ?1) => ?0 | cond=none | delta=2000 | hits=490 | proof=lean:BlazeLir.BlazeAirRules.add_sub_cancel
+rule add_and_xor_to_or | (add (and ?0 ?1) (xor ?0 ?1)) => (or ?0 ?1) | cond=none | delta=2000 | hits=420 | proof=lean:BlazeLir.BlazeAirRules.add_and_xor_to_or
+rule not_not_elim | (not (not ?0)) => ?0 | cond=none | delta=2000 | hits=410 | proof=lean:BlazeLir.BlazeAirRules.not_not_elim
+rule xor_xor_cancel | (xor (xor ?0 ?1) ?1) => ?0 | cond=none | delta=2000 | hits=380 | proof=lean:BlazeLir.BlazeAirRules.xor_xor_cancel
+rule demorgan_and | (not (and (not ?0) (not ?1))) => (or ?0 ?1) | cond=none | delta=3000 | hits=240 | proof=lean:BlazeLir.BlazeAirRules.demorgan_and
+rule demorgan_or | (not (or (not ?0) (not ?1))) => (and ?0 ?1) | cond=none | delta=3000 | hits=230 | proof=lean:BlazeLir.BlazeAirRules.demorgan_or
+rule sub_or_xor_to_and | (sub (or ?0 ?1) (xor ?0 ?1)) => (and ?0 ?1) | cond=none | delta=2000 | hits=310 | proof=lean:BlazeLir.BlazeAirRules.sub_or_xor_to_and
+rule neg_neg_elim | (neg (neg ?0)) => ?0 | cond=none | delta=2000 | hits=290 | proof=lean:BlazeLir.BlazeAirRules.neg_neg_elim
+rule add_or_and_to_add | (add (or ?0 ?1) (and ?0 ?1)) => (add ?0 ?1) | cond=none | delta=2000 | hits=280 | proof=lean:BlazeLir.BlazeAirRules.add_or_and_to_add
+rule or_and_absorb | (or ?0 (and ?0 ?1)) => ?0 | cond=none | delta=2000 | hits=260 | proof=lean:BlazeLir.BlazeAirRules.or_and_absorb
+rule and_or_absorb | (and ?0 (or ?0 ?1)) => ?0 | cond=none | delta=2000 | hits=250 | proof=lean:BlazeLir.BlazeAirRules.and_or_absorb
+rule and_not_self_zero | (and ?0 (not ?0)) => 0 | cond=none | delta=2000 | hits=220 | proof=lean:BlazeLir.BlazeAirRules.and_not_self_zero
+rule add_neg_self_zero | (add ?0 (neg ?0)) => 0 | cond=none | delta=2000 | hits=210 | proof=lean:BlazeLir.BlazeAirRules.add_neg_self_zero
+rule or_and_not_absorb | (or ?0 (and (not ?0) ?1)) => (or ?0 ?1) | cond=none | delta=2000 | hits=190 | proof=lean:BlazeLir.BlazeAirRules.or_and_not_absorb
+rule and_or_not_elim | (and ?0 (or (not ?0) ?1)) => (and ?0 ?1) | cond=none | delta=2000 | hits=185 | proof=lean:BlazeLir.BlazeAirRules.and_or_not_elim
+rule sub_and_to_and_not | (sub ?0 (and ?0 ?1)) => (and ?0 (not ?1)) | cond=none | delta=1000 | hits=350 | proof=lean:BlazeLir.BlazeAirRules.sub_and_to_and_not
+rule or_not_self_allones | (or ?0 (not ?0)) => -1 | cond=none | delta=2000 | hits=170 | proof=lean:BlazeLir.BlazeAirRules.or_not_self_allones
+rule xor_not_self_allones | (xor ?0 (not ?0)) => -1 | cond=none | delta=2000 | hits=165 | proof=lean:BlazeLir.BlazeAirRules.xor_not_self_allones
+rule add_not_one_to_neg | (add (not ?0) 1) => (neg ?0) | cond=none | delta=1000 | hits=300 | proof=lean:BlazeLir.BlazeAirRules.add_not_one_to_neg
+rule sub_neg_to_add | (sub ?0 (neg ?1)) => (add ?0 ?1) | cond=none | delta=1000 | hits=275 | proof=lean:BlazeLir.BlazeAirRules.sub_neg_to_add
+rule add_neg_to_sub | (add ?0 (neg ?1)) => (sub ?0 ?1) | cond=none | delta=1000 | hits=270 | proof=lean:BlazeLir.BlazeAirRules.add_neg_to_sub
+rule xor_allones_to_not | (xor ?0 -1) => (not ?0) | cond=none | delta=500 | hits=340 | proof=lean:BlazeLir.BlazeAirRules.xor_allones_to_not
+rule sub_zero_to_neg | (sub 0 ?0) => (neg ?0) | cond=none | delta=500 | hits=330 | proof=lean:BlazeLir.BlazeAirRules.sub_zero_to_neg

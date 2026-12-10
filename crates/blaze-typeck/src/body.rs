@@ -213,6 +213,8 @@ pub enum Pat {
     Slice { elems: List, rest: Option<u32> },
     /// `lo..=hi`, `lo..hi`, `lo..`, `..=hi`: each end a `Lit`, `NegLit` or `Path` pattern.
     Range { lo: Option<PatId>, hi: Option<PatId>, inclusive: bool },
+    /// `re"..."` / `re#"..."#`: raw regex pattern bytes stored at `asm_text[first..first + len]`.
+    Regex { first: u32, len: u32 },
 }
 
 /// A statement.
@@ -284,7 +286,9 @@ pub struct Segment {
 
 /// A path written in the body: its block scope and its segments (in `BodyView::segments`), or
 /// the lang item a desugaring names (`lang`, with no segments: rustc's `QPath::LangItem`),
-/// resolved by `World::lang_path` instead of by name.
+/// resolved by `World::lang_path` instead of by name. When `inferred_enum` is true, `segments`
+/// holds the single variant name of a Blaze inferred enum literal/pattern (`.Variant`), resolved
+/// bidirectionally from the expected enum type rather than lexical scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BodyPath {
     pub scope: ScopeId,
@@ -292,6 +296,8 @@ pub struct BodyPath {
     pub lang: Option<LangItem>,
     /// A qualified path's anchor (`<T as Tr>::x`, `<T>::x`): `segments` then follow it.
     pub anchor: Option<Anchor>,
+    /// Leading-dot inferred enum variant (`.Variant`, `.Variant(..)`, `.Variant { .. }`).
+    pub inferred_enum: bool,
 }
 
 /// The `<T as Tr>` or `<T>` that starts a qualified path (the Reference, "Qualified paths").
@@ -310,6 +316,8 @@ pub struct BodyView<'b> {
     /// The item whose body this is.
     pub owner: ItemKey,
     pub edition: Edition,
+    /// The package edition, where it opts into Blaze's clean-core rules.
+    pub blaze_edition: Option<edition::BlazeEdition>,
     /// The fn's parameter patterns, in order (empty for a const or static).
     pub params: &'b [PatId],
     /// The body's expression.
@@ -548,6 +556,11 @@ impl<'b> BodyView<'b> {
             start: first,
             len,
         }))
+    }
+
+    /// The `len` bytes of a `Pat::Regex` pattern at `first` in the body's text buffer.
+    pub fn regex_text_at(&self, first: u32, len: u32) -> Result<&'b str, CheckError> {
+        self.asm_text_at(first, len)
     }
 
     pub(crate) fn pat_list(&self, l: List) -> Result<&'b [PatId], CheckError> {

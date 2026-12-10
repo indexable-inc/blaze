@@ -163,6 +163,8 @@ pub enum PortableTy {
     U64,
     U128,
     Usize,
+    /// Arbitrary bit-width integer `u1`..`u127` / `i1`..`i127` (excluding standard widths `8, 16, 32, 64`).
+    BitInt { signed: bool, bits: u8 },
     F16,
     F32,
     F64,
@@ -238,6 +240,7 @@ pub mod ty_tag {
     pub const CAPABILITY: u8 = 36;
     pub const SECRET: u8 = 37;
     pub const ARRAY_GENERIC: u8 = 38;
+    pub const BIT_INT: u8 = 39;
 }
 
 blaze_format::record! {
@@ -283,6 +286,7 @@ pub fn encode_ty(ty: PortableTy) -> TyWords {
         U8 | U16 | U32 | U64 | U128 | Usize => {
             (UINT, [numeric_index(&UNSIGNED, ty), 0, 0, 0])
         }
+        BitInt { signed, bits } => (BIT_INT, [u32::from(signed), u32::from(bits), 0, 0]),
         F16 | F32 | F64 | F128 => (FLOAT, [numeric_index(&FLOATS, ty), 0, 0, 0]),
         SharedRef(t) => (REF, [0, t.0, 0, 0]),
         MutRef(t) => (REF, [1, t.0, 0, 0]),
@@ -341,6 +345,9 @@ fn decode_ty_form(words: TyWords) -> Option<PortableTy> {
         STR => Str,
         INT => *SIGNED.get(a as usize)?,
         UINT => *UNSIGNED.get(a as usize)?,
+        BIT_INT if a <= 1 && (1..=127).contains(&b) && !matches!(b, 8 | 16 | 32 | 64) => {
+            BitInt { signed: a == 1, bits: b as u8 }
+        }
         FLOAT => *FLOATS.get(a as usize)?,
         REF if a == 0 => SharedRef(AirTy(b)),
         REF if a == 1 => MutRef(AirTy(b)),
@@ -1329,6 +1336,7 @@ impl PortableTy {
             Unit | Bool | Char | Never | I8 | I16 | I32 | I64 | I128 | Isize | U8 | U16
             | U32 | U64 | U128 | Usize | F16 | F32 | F64 | F128 | Str | Param(_)
             | ConstParam(_) | Capability(_) => true,
+            BitInt { bits, .. } => (1..=127).contains(&bits) && !matches!(bits, 8 | 16 | 32 | 64),
         }
     }
 }
@@ -1357,7 +1365,12 @@ impl Columns<'_> {
         };
         for (index, entry) in self.refs.iter().enumerate() {
             if !name(Range { start: entry.name_start, end: entry.name_end })
-                || entry.kind > ref_kind::COROUTINE_OWNER || entry.flags & !ref_flags::ALL != 0
+                || !matches!(entry.kind, ref_kind::FN | ref_kind::METHOD | ref_kind::INTRINSIC
+                    | ref_kind::STATIC | ref_kind::CONST | ref_kind::ADT | ref_kind::TRAIT
+                    | ref_kind::OPAQUE | ref_kind::FOREIGN | ref_kind::CLOSURE_OWNER
+                    | ref_kind::COROUTINE_OWNER)
+                || entry.flags & !ref_flags::ALL != 0
+                || entry.flags & ref_flags::IS_THREAD_LOCAL != 0 && entry.kind != ref_kind::STATIC
                 || index > 0 && self.refs[index - 1].fingerprint().0 >= entry.fingerprint().0
             {
                 return Err(bad_row(BodyColumn::Refs, index));
@@ -1451,7 +1464,8 @@ impl Columns<'_> {
                 ConstKind::Item { item: id, args } | ConstKind::FnItem { item: id, args } => {
                     item(id) && args.fits(self.tys.lists.len())
                 }
-                ConstKind::StaticAddr(id) => item(id),
+                ConstKind::StaticAddr(id) => self.refs.get(id.index())
+                    .is_some_and(|entry| entry.kind == ref_kind::STATIC),
                 _ => true,
             }
         })?;
@@ -1544,7 +1558,10 @@ impl Columns<'_> {
             Value::Repeat { operand, count } => self.operand(operand) && count.index() < self.consts.len(),
             Value::SizeOf(id) | Value::AlignOf(id) => ty(id),
             Value::ThreadLocalAddr(id) => self.consts.get(id.index()).is_some_and(|constant| {
-                matches!(constant.kind, ConstKind::StaticAddr(_))
+                let ConstKind::StaticAddr(item) = constant.kind else { return false };
+                self.refs.get(item.index()).is_some_and(|entry| {
+                    entry.kind == ref_kind::STATIC && entry.flags & ref_flags::IS_THREAD_LOCAL != 0
+                })
             }),
             Value::OffsetOf { ty: id, fields } => ty(id) && fields.fits(self.data.len()),
             Value::FormatArgs { args, .. } => args.fits(self.operands.len()),
@@ -1958,6 +1975,48 @@ fn concrete_types<'a>(
 mod tests {
     use super::*;
     use blaze_own::{Heap, LinearGuard};
+
+    #[test]
+    fn check_rejects_invalid_reference_kinds_and_tls_addresses() {
+        let alloc = Heap::process().alloc();
+        with alloc = alloc {
+            for (kind, flags, tls, expected) in [
+                (ref_kind::STATIC, ref_flags::IS_THREAD_LOCAL, true, Ok(())),
+                (ref_kind::STATIC, 0, false, Ok(())),
+                (u16::MAX, 0, false, Err(bad_row(BodyColumn::Refs, 0))),
+                (ref_kind::FN, ref_flags::IS_THREAD_LOCAL, true, Err(bad_row(BodyColumn::Refs, 0))),
+                (ref_kind::FN, 0, false, Err(bad_row(BodyColumn::Constants, 0))),
+                (ref_kind::STATIC, 0, true, Err(bad_row(BodyColumn::Statements, 0))),
+            ] {
+                let mut types = PortableTys::new();
+                let unit = types.push(PortableTy::Unit);
+                let ptr = types.push(PortableTy::RawConst(unit));
+                let mut builder = AirBodyBuilder::new(types);
+                builder.refs.push(RefEntry::new(
+                    blaze_ids::Fingerprint(0), Range { start: 0, end: 0 }, 0, kind, flags,
+                ));
+                builder.locals.push(LocalDecl {
+                    ty: ptr, kind: LocalKind::Return, mutable: false, drop_context: None,
+                    region_alloc: false,
+                });
+                builder.places.push(Place { local: Local(0), parent: None, projection: None, ty: ptr });
+                builder.consts.push(ConstDecl { ty: ptr, kind: ConstKind::StaticAddr(ItemId(0)) });
+                let value = if tls {
+                    Value::ThreadLocalAddr(ConstId(0))
+                } else {
+                    Value::Use(Operand::Const(ConstId(0)))
+                };
+                let span = Span { lo: 0, hi: 0 };
+                builder.statements.push(Statement {
+                    kind: StmtKind::Assign { dest: PlaceId(0), value }, span,
+                });
+                builder.statements.push(Statement { kind: StmtKind::Return, span });
+                builder.blocks.push(BlockDecl { stmts: Range { start: 0, end: 2 }, kind: BlockKind::Normal });
+                let mut body = LinearGuard::new(builder.finish(), |body: AirBody| body.drop_with(alloc));
+                assert_eq!(body.check(), expected);
+            }
+        }
+    }
 
     #[test]
     fn portable_type_words_preserve_wide_lengths_and_reject_unused_bits() {

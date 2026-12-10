@@ -932,8 +932,9 @@ impl<'a> HomeRoot<'a> {
 pub struct Home {
     dir: Dir<ReadWrite>,
     bg_gc: crate::gc::BgGc,
-    #[cfg(target_os = "macos")]
+    simulated: bool,
     host_store_root: Option<std::path::PathBuf>,
+    session_lease: core::cell::RefCell<Option<crate::gc::SessionLease>>,
 }
 
 impl Home {
@@ -947,11 +948,12 @@ impl Home {
             Ok(dir) => Ok(Home {
                 dir,
                 bg_gc: crate::gc::BgGc::None,
-                #[cfg(target_os = "macos")]
+                simulated: cx.is_simulated(),
                 host_store_root: (!cx.is_simulated()).then(|| {
                     let base = root.format_subpath(blaze_paths::home::names::STORE, cx.frame());
                     std::path::PathBuf::from(base.as_str())
                 }),
+                session_lease: core::cell::RefCell::new(None),
             }),
             Err(error) => Err(CliError::Store(StoreFailure::Home(error))),
         }
@@ -974,13 +976,48 @@ impl Home {
     }
 
     pub(crate) fn host_store_root(&self) -> Option<&std::path::Path> {
-        #[cfg(target_os = "macos")]
-        {
-            self.host_store_root.as_deref()
+        self.host_store_root.as_deref()
+    }
+
+    /// Acquires a live-process session lease under `<HOME>/.blaze/store/locks/` so concurrent
+    /// background GC never unlinks store segments or recently written records while this process
+    /// is warming up or reading them.
+    pub(crate) fn acquire_session_lease(
+        &self,
+        cx: &Cx,
+        pid: u32,
+        nonce: u64,
+        opened_ns: u64,
+        alloc: StoreAlloc,
+    ) -> Result<(), CliError> {
+        let lease = crate::gc::acquire_session_lease(
+            cx,
+            &self.dir,
+            self.host_store_root().and_then(|p| p.to_str()),
+            pid,
+            nonce,
+            opened_ns,
+            alloc,
+        )?;
+        let mut slot = self.session_lease.borrow_mut();
+        if let Some(mut old) = slot.replace(lease) {
+            old.release(cx, &self.dir);
         }
-        #[cfg(not(target_os = "macos"))]
-        {
-            None
+        Ok(())
+    }
+
+    /// Releases this process's session lease file cleanly through `bstd::fs` (called right before
+    /// spawning detached background GC at command exit).
+    pub(crate) fn release_session_lease(&self, cx: &Cx) {
+        if let Some(mut lease) = self.session_lease.borrow_mut().take() {
+            lease.release(cx, &self.dir);
+        }
+    }
+
+    fn configure_store(&self, lent: &Lent<bstd::io::LentDriver, StoreAlloc>, settings: &Settings) {
+        lent.set_commit_durability(default_local_durability(settings));
+        if !self.simulated {
+            lent.set_staged_owner_check(&blaze_cas::plain::OsPidCheck);
         }
     }
 
@@ -996,7 +1033,7 @@ impl Home {
             alloc,
             &blaze_cas::plain::Serial,
         )?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 
@@ -1012,7 +1049,7 @@ impl Home {
             alloc,
             &par,
         )?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 
@@ -1024,7 +1061,7 @@ impl Home {
         let mut cfg = plain_place::config(dir, settings, facts, alloc);
         cfg.liveness = liveness;
         let lent = plain_place::open_par_at(driver, self.host_store_root(), cfg, alloc, &blaze_cas::plain::Serial)?;
-        lent.set_commit_durability(default_local_durability(settings));
+        self.configure_store(&lent, settings);
         Ok(lent)
     }
 }
@@ -1267,9 +1304,20 @@ pub fn open_for_command(
     // A trusted builder's store may name the public namespace ([`TRUSTED_BUILDER`]); a
     // developer's only its own. Budget defaults to 32 GiB unless overridden via env.
     let settings = Settings { max_store_bytes, trusted_writer: TRUSTED_BUILDER, ..Settings::default() };
+    // Publish a live-process session lease BEFORE opening the store so any concurrent background
+    // GC sees our open timestamp and never unlinks segments or freshly written records mid-run.
+    let session_pinned = if !cx.is_simulated() && host.pid() > 0 {
+        home.acquire_session_lease(cx, host.pid(), nonce, clock.wall().as_ns(), heap.alloc())?;
+        true
+    } else {
+        false
+    };
     let lent = home.open_store_par(cx, &settings, Facts { boot, nonce }, heap.alloc())?;
     if !cx.is_simulated() {
         lent.set_pid(host.pid());
+    }
+    if session_pinned {
+        lent.set_session_pinned(true);
     }
     let open_ns = ns(clock).saturating_sub(began);
     old_home(cx, &home, checkout_root, checkout, &lent, err)?;
@@ -1419,6 +1467,9 @@ pub fn after_answer_printed_with(
         };
         (after, commit_ns, spawn_bg)
     };
+    // Release our own process's session lease now that `lent` has committed and closed, before
+    // spawning detached background GC (other live `blaze` processes keep their own leases active).
+    home.release_session_lease(cx);
     if spawn_bg {
         let cx = cx.span("store after answer: spawn detached background gc");
         let _ = home.bg_gc.spawn(&cx, home.dir(), err);
@@ -1540,26 +1591,37 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(self.place.root(name)?.map(|held| held.bytes))
     }
 
-    /// A phase boundary (plain_place.rs `PlainPlace::checkpoint`, by the put path's seam
-    /// `VISIBILITY`). Under `AfterCommit`: what is put so far written now, one segment a
-    /// namespace and one flip, and every arena chunk no get lent from freed (blaze-cas
-    /// `Lent::commit`), so the next phase reads these records from a segment. Under `InArena`:
-    /// a commit only past `COMMIT_BYTES` or `CHECKPOINT_AGE_NS`; the next phase reads them in
-    /// place from the shared arena. A crash after a commit keeps its records, valid by their
-    /// keys; the answer's pointer is still written last, by the commit after the answer.
+    /// A phase boundary (`PlainPlace::checkpoint`): due puts are written to command-private
+    /// mapped segments, freeing arena chunks no get lent from. `COMMIT_BYTES` (32 MiB) and
+    /// `CHECKPOINT_AGE_NS` bound staging under `InArena`; `AfterCommit` stages every boundary.
+    /// The staged segments and remaining payloads are published by the commit after the answer.
     pub fn commit_puts(&mut self) -> Result<(), CliError> {
         self.place.checkpoint()?;
         Ok(())
     }
 
-    /// Commits any uncommitted puts immediately (even below `COMMIT_BYTES`) so the current shared
-    /// arena is freed before the next stage reads from committed file-backed segment mappings.
+    /// Parallel phase checkpoint with the same command-private staging as [`Self::commit_puts`].
+    pub fn commit_puts_par(&mut self, cx: &Cx) -> Result<(), CliError> {
+        let par = CxPar::new(cx);
+        self.place.checkpoint_par(&par)?;
+        Ok(())
+    }
+
+    /// Stages due puts at a stage boundary in command-private mapped segments, using the
+    /// 32 MiB stage watermark or checkpoint age; publication follows the answer.
     pub fn flush_puts(&mut self) -> Result<(), CliError> {
         self.place.flush_puts()?;
         Ok(())
     }
 
-    /// Number of shared arenas pinned past commit on this command's `Lent`.
+    /// Parallel stage-boundary staging with the same policy as [`Self::flush_puts`].
+    pub fn flush_puts_par(&mut self, cx: &Cx) -> Result<(), CliError> {
+        let par = CxPar::new(cx);
+        self.place.flush_puts_par(&par)?;
+        Ok(())
+    }
+
+    /// Number of arenas pinned past commit on this command's `Lent`.
     #[cfg(test)]
     pub fn kept_arenas(&self) -> usize {
         self.place.kept_arenas()
@@ -1715,13 +1777,12 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(fetched_total)
     }
 
-    /// A `Send + Sync` read-only snapshot of the records committed now (blaze-cas
+    /// A `Send + Sync` read-only snapshot of this command's local records (blaze-cas
     /// plain/snapshot.rs), its list of segments in `alloc`: the engine's phase loop takes one
-    /// after [`CommandStore::commit_puts`], hands `&Snapshot` to the stage's pool workers (who
+    /// after [`CommandStore::commit_puts_par`], hands `&Snapshot` to the stage's pool workers (who
     /// read records by key with it, in place, with no lock), and drops it at the stage's end.
-    /// Not in it: this command's puts since the last commit under `Visibility::AfterCommit`
-    /// (under `InArena` they are, from the shared arena), and any record an origin would serve
-    /// (a snapshot reads the local segments and the arena alone, never fetches).
+    /// Includes command-private staged segments, which remain unpublished until after the
+    /// answer. A snapshot never fetches records from an origin.
     pub fn snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, CliError> {
         Ok(self.place.snapshot_in(alloc)?)
     }

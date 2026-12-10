@@ -250,6 +250,14 @@ pub enum DiagCode {
     /// Multiple active lexical bindings in the innermost matching scope frame satisfy the
     /// required `using` capability ambiguously; `expected` names the ambiguous capability type.
     AmbiguousCapability,
+    /// Attempted to scope or override an intrinsic soundness trait (`Copy`, `Drop`, `DropWith`,
+    /// `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) or a `#[blaze::coherent]` marker trait via
+    /// `with` or a scoped behavioral trait `using` clause (Rule 1).
+    IntrinsicTraitNotScopable,
+    /// Two or more active `with` bindings in the same lexical scope frame ambiguously satisfy the
+    /// same scoped behavioral trait `using` requirement; `because` is [`Because::AmbiguousScoped`]
+    /// naming both conflicting `with` spans (Rule 4).
+    AmbiguousScopedInstance,
     /// A value tagged with a local lexical `region` escapes its defining scope (return, block
     /// tail, outer store, or escaping closure).
     RegionEscape,
@@ -299,6 +307,21 @@ pub enum DiagCode {
     /// Rule-74 `#[blaze::verified_by(verifier_fn)]` proof-token violation (`rules/verified_by.rs`):
     /// constructing a verified proof struct outside its sole authorized `verifier_fn`.
     VerifiedByViolation,
+    /// The value path resolves to the standard library's `mem::forget` in a Blaze edition.
+    BlazeEditionForget,
+    /// An inferred enum variant (`.Variant`) has no known expected type (unconstrained).
+    InferredVariantNeedsType,
+    /// An inferred enum variant (`.Variant`) is checked against a known non-enum type.
+    InferredVariantNotEnum,
+    /// An inferred enum variant (`.Variant`) names a variant that does not exist on the expected enum.
+    InferredVariantUnknown,
+    /// E0793: taking a direct reference (`&h.f` / `&mut h.f`) or raw pointer to a non-byte-aligned
+    /// bitfield in a bit-packed struct (`#[repr(packed)]` / `#[repr(wire)]` with arbitrary
+    /// bit-width integer fields).
+    UnalignedBitfieldRef,
+    /// Invalid or non-regular `re"..."` regex pattern (syntax error, backreference, lookaround,
+    /// unsupported anchor, or DFA state budget exceeded; `rules/match_exhaust.rs`).
+    InvalidRegexPattern,
 }
 
 impl DiagCode {
@@ -397,6 +420,8 @@ impl DiagCode {
             | DiagCode::OutRefInit
             | DiagCode::MissingCapability
             | DiagCode::AmbiguousCapability
+            | DiagCode::IntrinsicTraitNotScopable
+            | DiagCode::AmbiguousScopedInstance
             | DiagCode::RegionEscape
             | DiagCode::UnknownRegion
             | DiagCode::ImmovableMove
@@ -415,6 +440,12 @@ impl DiagCode {
             DiagCode::MachineVerificationFailed
             | DiagCode::ContractViolated
             | DiagCode::VerifiedByViolation => "E0000",
+            DiagCode::BlazeEditionForget => "blaze-edition-forget",
+            DiagCode::InferredVariantNeedsType => "E0282",
+            DiagCode::InferredVariantNotEnum => "E0308",
+            DiagCode::InferredVariantUnknown => "E0599",
+            DiagCode::UnalignedBitfieldRef => "E0793",
+            DiagCode::InvalidRegexPattern => "E0000",
         }
     }
 }
@@ -468,6 +499,10 @@ pub enum Because {
     DivergentBranch { branch_range: Range, actual: u8, required: u8 },
     /// E0015 or unstable const fn: a call refused inside a constant context (`rules/const_check.rs`).
     ConstCall(ConstCallOp),
+    /// Two active `with` bindings in the same scope frame ambiguously satisfy the same scoped
+    /// behavioral trait `using` requirement (`DiagCode::AmbiguousScopedInstance`); carries both
+    /// conflicting `with` binding names and item-relative spans.
+    AmbiguousScoped { first_name: Name, first_range: Range, second_name: Name, second_range: Range },
 }
 
 /// What a call inside a constant context violated (`rules/const_check.rs`).

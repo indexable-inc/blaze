@@ -450,6 +450,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     pub(crate) fn expr_if(&mut self, mut f: Frame, e: ExprId, cond: ExprId, then: ExprId, else_: Option<ExprId>) -> Result<Flow, Stop> {
         match f.state {
             0 => {
+                self.smartcast_begin_cond();
                 self.resume(f, 1)?;
                 self.push_has_type(cond, self.common.bool_)?;
                 Ok(Flow::Wait)
@@ -464,6 +465,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 let soa_scope = self.soa_len_env.push_scope();
                 self.soa_if_scopes.push(soa_scope);
                 self.narrow_if_cond_for_soa(cond)?;
+                self.smartcast_enter_if_then(cond)?;
                 f.expect = self.adjust_for_branches(f.expect);
                 self.resume(f, 2)?;
                 self.push_expr(then, f.expect, Then::Nothing)?;
@@ -474,18 +476,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.soa_len_env.pop_scope(soa_scope);
                 }
                 let then_ty = self.ret;
-                f.b |= u32::from(self.diverges) << 1;
+                let then_div = self.diverges;
+                f.b |= u32::from(then_div) << 1;
                 self.diverges = false;
                 let target = self.coercion_target(f.expect)?;
                 f.a = self.new_coerce_many(target)?;
                 self.coerce_many_push(f.a, Source::Expr(then), then_ty)?;
                 match else_ {
                     Some(els) => {
+                        self.smartcast_switch_to_else(then_div);
                         self.resume(f, 3)?;
                         self.push_expr(els, f.expect, Then::CoerceMany(f.a))?;
                         Ok(Flow::Wait)
                     }
                     None => {
+                        self.smartcast_finish_if_no_else(then_div);
                         if self.in_device_body {
                             self.uniformity.leave_scope();
                         }
@@ -500,6 +505,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     self.uniformity.leave_scope();
                 }
                 let else_div = self.diverges;
+                self.smartcast_finish_if_with_else(else_div);
                 self.diverges = (f.b & 1 != 0) || ((f.b & 2 != 0) && else_div);
                 Ok(Flow::Done(self.coerce_many_complete(f.a)?))
             }
@@ -543,13 +549,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             1 => {
                 f.t = self.ret;
                 if arm_list.is_empty() {
-                    if self.push_match_narrow(f.t)?
-                        && let Some(narrow) = self.match_narrow.pop()
-                        && let Some(&rem_v) = narrow.remaining.first()
-                    {
-                        let uncovered = self.ty.list_get(narrow.orig_members, rem_v);
-                        self.diag(DiagCode::NonExhaustiveMatch, At::Expr(e), About::expected(uncovered));
-                    }
                     return Ok(Flow::Done(self.common.never));
                 }
                 f.c = u32::from(self.diverges) | 2;
@@ -572,7 +571,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let unguarded = prev_arm.guard.is_none();
                     let pat = self.body.pat(prev_arm.pat)?;
                     match pat {
-                        Pat::Wild | Pat::Bind { ty: None, .. } => {
+                        Pat::Wild | Pat::Bind { sub: None, ty: None, .. } => {
                             if unguarded && let Some(narrow) = self.match_narrow.last_mut() {
                                 narrow.remaining.clear();
                             }
@@ -585,10 +584,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 blaze_own::Vec::with_capacity_in(alt_pats.len(), self.alloc);
                             for &ap in alt_pats {
                                 let alt_kind = self.body.pat(ap)?;
-                                if matches!(alt_kind, Pat::Wild | Pat::Bind { ty: None, .. }) {
+                                if matches!(alt_kind, Pat::Wild | Pat::Bind { sub: None, ty: None, .. }) {
                                     has_catchall = true;
                                     all_typed = false;
-                                } else {
+                                } else if matches!(alt_kind, Pat::Bind { sub: None, ty: Some(_), .. }) {
                                     let m = self
                                         .union_pats
                                         .iter()
@@ -599,15 +598,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                         Some(UnionPat::Variant(v)) => matched_vs.push(v),
                                         _ => all_typed = false,
                                     }
+                                } else {
+                                    all_typed = false;
                                 }
                             }
-                            if all_typed {
+                            if !matched_vs.is_empty() {
                                 let mut redundant_ty: Option<Ty> = None;
                                 if let Some(narrow) = self.match_narrow.last_mut() {
                                     let orig_members = narrow.orig_members;
                                     for &v in matched_vs.iter() {
                                         let present = narrow.remaining.iter().any(|&idx| idx == v);
-                                        if !present && redundant_ty.is_none() {
+                                        if all_typed && !present && redundant_ty.is_none() {
                                             redundant_ty = Some(self.ty.list_get(orig_members, v));
                                         }
                                         if unguarded {
@@ -618,11 +619,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                 if let Some(ty) = redundant_ty {
                                     self.diag(DiagCode::RedundantPattern, At::Pat(prev_arm.pat), About::found(ty));
                                 }
-                            } else if has_catchall && unguarded && let Some(narrow) = self.match_narrow.last_mut() {
+                            }
+                            if has_catchall && unguarded && let Some(narrow) = self.match_narrow.last_mut() {
                                 narrow.remaining.clear();
                             }
                         }
-                        Pat::Bind { ty: Some(_), .. } => {
+                        Pat::Bind { sub: None, ty: Some(_), .. } => {
                             let matched = self
                                 .union_pats
                                 .iter()
@@ -740,12 +742,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(Flow::Wait);
         }
         if f.c & 4 != 0 {
-            if let Some(narrow) = self.match_narrow.pop()
-                && let Some(&rem_v) = narrow.remaining.first()
-            {
-                let uncovered = self.ty.list_get(narrow.orig_members, rem_v);
-                self.diag(DiagCode::NonExhaustiveMatch, At::Expr(e), About::expected(uncovered));
-            }
+            self.match_narrow.pop();
             f.c &= !4;
         }
         f.expect = self.adjust_for_branches(f.expect);
@@ -785,6 +782,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 self.uniformity.enter_loop();
             }
             self.enter_for_indices_loop(e)?;
+            self.smartcast_enter_loop();
             self.resume(f, 1)?;
             self.push_has_type(body, self.common.unit)?;
             return Ok(Flow::Wait);
@@ -794,7 +792,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.uniformity.leave_scope();
         }
         let ctx = self.breaks.pop();
-        self.diverges = !ctx.is_some_and(|c| c.may_break);
+        let may_break = ctx.is_some_and(|c| c.may_break);
+        self.smartcast_exit_loop(may_break);
+        self.diverges = !may_break;
         Ok(Flow::Done(self.coerce_many_complete(f.a)?))
     }
 

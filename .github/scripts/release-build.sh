@@ -105,29 +105,41 @@ verify_canary() {
   fi
 }
 
-archive_target() {
-  local NAME=$1 xz_threads=$2
-  bounded 600 bash -o pipefail -c 'tar cf - "$1" | xz -6 -T"$2" > "dist/$1.tar.xz"' -- "$NAME" "$xz_threads"
-  (cd dist && sha256sum "$NAME.tar.xz" > "$NAME.tar.xz.sha256")
+compress_gz() {
+  local src=$1 dst=$2
+  if command -v pigz >/dev/null 2>&1; then
+    bounded 300 bash -o pipefail -c 'pigz -9 -c "$1" > "$2"' -- "$src" "$dst"
+  else
+    bounded 300 bash -o pipefail -c 'gzip -9 -c "$1" > "$2"' -- "$src" "$dst"
+  fi
+}
+
+package_single_bin() {
+  local src=$1 asset_base=$2
+  local raw_sha
+  raw_sha=$(sha256sum "$src" | awk '{print $1}')
+  printf '%s  %s\n' "$raw_sha" "$asset_base" > "dist/$asset_base.sha256"
+  compress_gz "$src" "dist/$asset_base.gz"
+  (cd dist && sha256sum "$asset_base.gz" > "$asset_base.gz.sha256")
+}
+
+package_target() {
+  local TARGET=$1 SRC="target/release/$1"
+  package_single_bin "$SRC/blaze" "blaze-v$BLAZE_RELEASE-$TARGET"
+  package_single_bin "$SRC/blaze-launcher" "blaze-launcher-v$BLAZE_RELEASE-$TARGET"
+  package_single_bin "$SRC/blaze-fact-shim" "blaze-fact-shim-v$BLAZE_RELEASE-$TARGET"
 }
 
 stage_target() {
-  local TARGET=$1 SRC="target/release/$1" NAME="blaze-v$BLAZE_RELEASE-$1"
+  local TARGET=$1 SRC="target/release/$1"
   verify_binary "$TARGET" "$SRC/blaze"
   verify_binary "$TARGET" "$SRC/blaze-launcher"
-
-  rm -rf "$NAME"
-  mkdir -p "$NAME"
-  cp LICENSE-APACHE LICENSE-MIT README.md "$NAME/"
-  install -m 755 "$SRC/blaze" "$NAME/blaze-$BLAZE_RELEASE"
-  install -m 755 "$SRC/blaze-launcher" "$SRC/blaze-fact-shim" "$NAME/"
-  ln -s "blaze-$BLAZE_RELEASE" "$NAME/blaze"
-  cp -R "$shelf" "$NAME/toolchain"
-  [[ -f "$NAME/toolchain/$pinned" ]] || die "bundled toolchain shelf missing pinned manifest $pinned for $TARGET"
-  chmod 644 "$NAME/toolchain/"*
+  chmod 755 "$SRC/blaze" "$SRC/blaze-launcher" "$SRC/blaze-fact-shim"
   if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
-    bash .github/scripts/release-smoke.sh "$PWD/$NAME/blaze"
+    bash .github/scripts/release-smoke.sh "$PWD/$SRC/blaze"
   fi
+  bounded 300 "$compiler" sysroot pack --out "dist/sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01" --target "$TARGET"
+  (cd dist && sha256sum "sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01" > "sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01.sha256")
 }
 
 use_native_compiler() {
@@ -181,19 +193,18 @@ case "$1" in
     fi
     build_targets "$((3600 * ${#targets_arr[@]}))" blaze-launcher blaze-launcher "${targets_arr[@]}"
 
-    # Overlap lightweight background xz/sha256 archiving across targets.
+    # Overlap background single-file gzip compression across targets (zero tar, zero xz).
     archive_pids=()
     archive_names=()
     for idx in "${!targets_arr[@]}"; do
       target=${targets_arr[idx]}
-      name="blaze-v$BLAZE_RELEASE-$target"
-      echo "::group::stage target ${target}"
+      echo "::group::stage & pack sysroot ${target}"
       stage_target "$target"
       echo "::endgroup::"
       if (( idx + 1 == ${#targets_arr[@]} )); then
-        archive_target "$name" 0
+        package_target "$target"
       else
-        archive_target "$name" 4 >"$RUNNER_TEMP/archive-${target}.log" 2>&1 &
+        package_target "$target" >"$RUNNER_TEMP/archive-${target}.log" 2>&1 &
         archive_pids+=("$!")
         archive_names+=("$target")
       fi

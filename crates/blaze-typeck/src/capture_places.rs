@@ -263,11 +263,13 @@ enum Task {
     Fru { expr: ExprId, base: ExprId },
 }
 
-/// A captured place being merged, with its mode.
+/// A captured place being merged, with its mode and intrusive per-root singly-linked list edge.
 #[derive(Clone, Copy, Debug)]
 struct Cap {
     place: PlaceRef,
     mode: PlaceMode,
+    next: u32,
+    alive: bool,
 }
 
 
@@ -287,8 +289,8 @@ pub(crate) struct CapturePlaces<'a> {
     owned_box: Option<ItemKey>,
     copy_trait: Option<ItemKey>,
     drop_trait: Option<ItemKey>,
-    bound: Vec<bool, Alloc<'a>>,
-    mentioned: Vec<bool, Alloc<'a>>,
+    bound: crate::rules::closure::PatEpochSet<'a>,
+    mentioned: crate::rules::closure::PatEpochSet<'a>,
     sweep: Vec<(ExprId, bool), Alloc<'a>>,
     exprs: Vec<ExprId, Alloc<'a>>,
     pats: Vec<PatId, Alloc<'a>>,
@@ -308,6 +310,13 @@ pub(crate) struct CapturePlaces<'a> {
     pat_ref_borrows: Vec<PlaceRef, Alloc<'a>>,
     caps: Vec<Cap, Alloc<'a>>,
     roots: Vec<PatId, Alloc<'a>>,
+    /// Generation-stamped `PatId -> index in roots` (`O(1)` root lookup & `O(1)` per-owner reset).
+    root_slot_epoch: Vec<u32, Alloc<'a>>,
+    root_slot: Vec<u32, Alloc<'a>>,
+    root_gen: u32,
+    /// Per-root intrusive singly-linked bucket heads and tails into `caps` (`u32::MAX` = empty).
+    root_head: Vec<u32, Alloc<'a>>,
+    root_tail: Vec<u32, Alloc<'a>>,
     /// Every widening of the body's owners, in the order made: owner, binding, why.
     widened: Vec<(ExprId, PatId, CaptureWiden), Alloc<'a>>,
     done_arena: Vec<Proj, Alloc<'a>>,
@@ -471,8 +480,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             owned_box: self.lang(LangItem::OwnedBox)?,
             copy_trait: self.lang(LangItem::Copy)?,
             drop_trait: self.lang(LangItem::Drop)?,
-            bound: Vec::new_in(alloc),
-            mentioned: Vec::new_in(alloc),
+            bound: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
+            mentioned: crate::rules::closure::PatEpochSet::new_in(self.body.pats.len(), alloc),
             sweep: Vec::new_in(alloc),
             exprs: Vec::new_in(alloc),
             pats: Vec::new_in(alloc),
@@ -488,6 +497,19 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             pat_ref_borrows: Vec::new_in(alloc),
             caps: Vec::new_in(alloc),
             roots: Vec::new_in(alloc),
+            root_slot_epoch: {
+                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
+                v.resize(self.body.pats.len(), 0u32);
+                v
+            },
+            root_slot: {
+                let mut v = Vec::with_capacity_in(self.body.pats.len(), alloc);
+                v.resize(self.body.pats.len(), 0u32);
+                v
+            },
+            root_gen: 1,
+            root_head: Vec::new_in(alloc),
+            root_tail: Vec::new_in(alloc),
             widened: Vec::new_in(alloc),
             done_arena: Vec::new_in(alloc),
             done_places: Vec::new_in(alloc),
@@ -603,6 +625,14 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         cp.pat_ref_borrows.clear();
         cp.caps.clear();
         cp.roots.clear();
+        cp.root_head.clear();
+        cp.root_tail.clear();
+        if cp.root_gen == u32::MAX {
+            cp.root_slot_epoch.fill(0);
+            cp.root_gen = 1;
+        } else {
+            cp.root_gen += 1;
+        }
         cp.tasks.clear();
         let mut kind = ClosureKind::Fn;
         if async_fn_root {
@@ -629,7 +659,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// own; answers whether `owner`'s own body awaits (not a nested owner's).
     fn mark_owner_bound(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId) -> Result<bool, Halt> {
         cp.bound.clear();
-        cp.bound.resize(self.body.pats.len(), false);
         cp.sweep.clear();
         cp.sweep.push((owner, false));
         let mut suspends = false;
@@ -660,7 +689,6 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
     /// borrow otherwise, merged with what the uses found.
     fn whole_bindings(&mut self, cp: &mut CapturePlaces<'a>, owner: ExprId, is_move: bool) -> Result<(), Halt> {
         cp.mentioned.clear();
-        cp.mentioned.resize(self.body.pats.len(), false);
         cp.sweep.clear();
         cp.sweep.push((owner, false));
         let mode = if is_move { PlaceMode::ByValue } else { PlaceMode::ImmBorrow };
@@ -671,10 +699,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             if let Expr::Local(p) = self.body.expr(e)?
-                && !cp.bound.get(p.ix()).copied().unwrap_or(true)
-                && !cp.mentioned[p.ix()]
+                && !cp.bound.contains_or_oob(p)
+                && !cp.mentioned.contains(p)
             {
-                cp.mentioned[p.ix()] = true;
+                cp.mentioned.insert(p);
                 let base_ty = self.ty.resolve(self.local_ty[p.ix()])?;
                 let place = PlaceRef { base: p, base_ty, start: cp.arena.len() as u32, len: 0 };
                 self.merge(cp, place, mode);
@@ -904,7 +932,10 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             if c != call {
                 continue;
             }
-            if cp.bound.get(binding.ix()).copied().unwrap_or(true) {
+            if matches!(pass, crate::columns::UsingPassMode::CanonicalDefault { .. }) {
+                continue;
+            }
+            if cp.bound.contains_or_oob(binding) {
                 continue;
             }
             let base_ty = self.ty.resolve(self.local_ty[binding.ix()])?;
@@ -919,9 +950,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
                 crate::columns::UsingPassMode::Borrow { mutbl: Mutbl::Not }
                 | crate::columns::UsingPassMode::Reborrow { mutbl: Mutbl::Not }
-                | crate::columns::UsingPassMode::Convert { .. } => {
+                | crate::columns::UsingPassMode::Convert { .. }
+                | crate::columns::UsingPassMode::Unsize { .. } => {
                     self.borrow(cp, place, PlaceMode::ImmBorrow);
                 }
+                crate::columns::UsingPassMode::CanonicalDefault { .. } => {}
             }
         }
         Ok(())
@@ -938,7 +971,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         let limit = self.arena_cap();
         for i in p.first..p.end {
             let c = cp.done_places[i as usize];
-            if cp.bound.get(c.base.ix()).copied().unwrap_or(true) {
+            if cp.bound.contains_or_oob(c.base) {
                 continue;
             }
             if cp.arena.len() + c.len as usize > limit {
@@ -991,7 +1024,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
         };
         let Some(p) = leaf else { return Ok(None) };
-        if cp.bound.get(p.ix()).copied().unwrap_or(true) {
+        if cp.bound.contains_or_oob(p) {
             return Ok(None);
         }
         let limit = self.arena_cap();
@@ -1433,8 +1466,8 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                         cp.pat_stack.push((c, sub, mode));
                     }
                 }
-                // A literal or a range is compared with the place: a read.
-                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow),
+                // A literal, range, or regex is compared with the place: a read.
+                Pat::Lit(_) | Pat::NegLit(_) | Pat::Range { .. } | Pat::Regex { .. } => self.borrow(cp, place, PlaceMode::ImmBorrow),
                 Pat::Path(_) => match cp.pat_def(p) {
                     Some(Def::Const(_)) => self.borrow(cp, place, PlaceMode::ImmBorrow),
                     Some(_) => {
@@ -1570,30 +1603,67 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
 
     /// `compute_min_captures` for one place: a captured descendant merges into it, or it merges
     /// into a captured ancestor or the same place, each in the stronger mode; else it is added.
+    /// Uses `O(1)` generation-stamped `PatId -> root_slot` lookup and intrusive per-root linked
+    /// buckets (`root_head`/`root_tail`/`Cap::next`), turning `O(K^2)` capture merging into `O(K)`.
     fn merge(&mut self, cp: &mut CapturePlaces<'a>, place: PlaceRef, mode: PlaceMode) {
-        if !cp.roots.contains(&place.base) {
+        let pix = place.base.ix();
+        let existing_root = if pix < cp.root_slot_epoch.len() && cp.root_slot_epoch[pix] == cp.root_gen {
+            Some(cp.root_slot[pix] as usize)
+        } else {
+            None
+        };
+        let Some(r) = existing_root else {
+            let r = cp.roots.len() as u32;
+            if pix < cp.root_slot_epoch.len() {
+                cp.root_slot_epoch[pix] = cp.root_gen;
+                cp.root_slot[pix] = r;
+            }
+            let ci = cp.caps.len() as u32;
             cp.roots.push(place.base);
-            cp.caps.push(Cap { place, mode });
+            cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
+            cp.root_head.push(ci);
+            cp.root_tail.push(ci);
             return;
-        }
+        };
         let mut place = place;
         let mut mode = mode;
         let mut descendant = false;
-        let mut i = 0;
-        while i < cp.caps.len() {
+        // Unlink dead descendants immediately during the walk so they never linger on future scans.
+        let mut prev: u32 = u32::MAX;
+        let mut cur = cp.root_head[r];
+        while cur != u32::MAX {
+            let i = cur as usize;
             let c = cp.caps[i];
-            if cp.relation(place, c.place) == Some(Ordering::Less) {
-                let (_, cut) = self.truncate(cp, c.place, c.mode, place.len);
-                mode = mode.max(cut);
-                cp.caps.remove_shift(i);
-                descendant = true;
+            let next = c.next;
+            if !c.alive || cp.relation(place, c.place) == Some(Ordering::Less) {
+                if c.alive {
+                    let (_, cut) = self.truncate(cp, c.place, c.mode, place.len);
+                    mode = mode.max(cut);
+                    cp.caps[i].alive = false;
+                    descendant = true;
+                }
+                if prev == u32::MAX {
+                    cp.root_head[r] = next;
+                } else {
+                    cp.caps[prev as usize].next = next;
+                }
+                if next == u32::MAX {
+                    cp.root_tail[r] = prev;
+                }
             } else {
-                i += 1;
+                prev = cur;
             }
+            cur = next;
         }
         if !descendant {
-            for i in 0..cp.caps.len() {
+            let mut cur = cp.root_head[r];
+            while cur != u32::MAX {
+                let i = cur as usize;
                 let c = cp.caps[i];
+                cur = c.next;
+                if !c.alive {
+                    continue;
+                }
                 match cp.relation(place, c.place) {
                     Some(Ordering::Equal) => {
                         cp.caps[i].mode = c.mode.max(mode);
@@ -1608,7 +1678,16 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                 }
             }
         }
-        cp.caps.push(Cap { place, mode });
+        let ci = cp.caps.len() as u32;
+        cp.caps.push(Cap { place, mode, next: u32::MAX, alive: true });
+        let tail = cp.root_tail[r];
+        if tail == u32::MAX {
+            cp.root_head[r] = ci;
+            cp.root_tail[r] = ci;
+        } else {
+            cp.caps[tail as usize].next = ci;
+            cp.root_tail[r] = ci;
+        }
     }
 
     /// Captures WHOLE each binding of `owner` one of whose merged places blaze-build does not
@@ -1622,9 +1701,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         for r in 0..cp.roots.len() {
             let root = cp.roots[r];
             let mut why = None;
-            for c in 0..cp.caps.len() {
-                let cap = cp.caps[c];
-                if cap.place.base == root && cap.place.len > 0 {
+            let mut cur = cp.root_head[r];
+            while cur != u32::MAX {
+                let cap = cp.caps[cur as usize];
+                cur = cap.next;
+                if cap.alive && cap.place.len > 0 {
                     why = self.widen_reason(cp, cap)?;
                     if why.is_some() {
                         break;
@@ -1633,22 +1714,26 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             }
             let Some(why) = why else { continue };
             let mut whole: Option<Cap> = None;
-            let mut i = 0;
-            while i < cp.caps.len() {
+            let mut cur = cp.root_head[r];
+            while cur != u32::MAX {
+                let i = cur as usize;
                 let cap = cp.caps[i];
-                if cap.place.base != root {
-                    i += 1;
+                cur = cap.next;
+                if !cap.alive {
                     continue;
                 }
                 let (place, mode) = self.truncate(cp, cap.place, cap.mode, 0);
                 whole = Some(match whole {
-                    Some(w) => Cap { place: w.place, mode: w.mode.max(mode) },
-                    None => Cap { place, mode },
+                    Some(w) => Cap { place: w.place, mode: w.mode.max(mode), next: u32::MAX, alive: true },
+                    None => Cap { place, mode, next: u32::MAX, alive: true },
                 });
-                cp.caps.remove_shift(i);
+                cp.caps[i].alive = false;
             }
             if let Some(w) = whole {
+                let ci = cp.caps.len() as u32;
                 cp.caps.push(w);
+                cp.root_head[r] = ci;
+                cp.root_tail[r] = ci;
                 cp.widened.push((owner, root, why));
             }
         }
@@ -1729,9 +1814,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         for r in 0..cp.roots.len() {
             let root = cp.roots[r];
             let from = cp.done_places.len();
-            for c in 0..cp.caps.len() {
-                let cap = cp.caps[c];
-                if cap.place.base != root {
+            let mut cur = cp.root_head[r];
+            while cur != u32::MAX {
+                let cap = cp.caps[cur as usize];
+                cur = cap.next;
+                if !cap.alive {
                     continue;
                 }
                 let t = cp.place_ty(cap.place);

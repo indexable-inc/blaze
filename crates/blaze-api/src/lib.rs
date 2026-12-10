@@ -39,8 +39,19 @@ use blaze_json::{
 use blaze_own::{AString, Alloc, String, Vec};
 use blaze_tab::{FromTabError, Limits as TabLimits, read_typed, write_typed};
 
+mod build_spec;
+
 #[cfg(test)]
 mod tests;
+
+pub use build_spec::{
+    ABuildSpec, ACheckSpec, ARunSpec, ATestSpec, BuildSpec, CfgMatrixMode, CheckSpec, EmitMode,
+    LinkMode, LtoMode, Profile, RunSpec, TestSpec, decode_build_spec_json, decode_build_spec_tab,
+    decode_check_spec_json, decode_check_spec_tab, decode_emit_mode_json, decode_run_spec_json,
+    decode_test_spec_json, decode_test_spec_tab, encode_build_spec_json, encode_build_spec_tab,
+    encode_check_spec_json, encode_check_spec_tab, encode_emit_mode_json, encode_run_spec_json,
+    encode_test_spec_json, encode_test_spec_tab,
+};
 
 /// Default row/root limit for [`WhyQuery::Summary`], [`WhyQuery::Top`], and [`WhyQuery::Wasted`]
 /// when `"limit"` is omitted in wire input.
@@ -66,11 +77,13 @@ pub type AResponse<'a> = Response<Alloc<'a>>;
 /// Internally tagged with `"kind"`:
 /// - `{"kind":"workspace"}`
 /// - `{"kind":"package","name":"<pkg>"}`
+/// - `{"kind":"packages","names":["<pkg1>","<pkg2>"]}`
 /// - `{"kind":"bin","name":"<bin>"}` or `{"kind":"bin","name":"<bin>","package":"<pkg>"}`
 /// - `{"kind":"test"}` with optional `"package"` and `"filter"`
 pub enum Target<A: Allocator> {
     Workspace,
     Package(String<A>),
+    Packages(Vec<String<A>, A>),
     Bin {
         package: Option<String<A>>,
         name: String<A>,
@@ -90,6 +103,18 @@ impl<A: Allocator> Target<A> {
     /// Construct [`Target::Package`] in `alloc`.
     pub fn package(name: &str, alloc: A) -> Self {
         Self::Package(String::from_str_in(name, alloc))
+    }
+
+    /// Construct [`Target::Packages`] from a slice of package names in `alloc`.
+    pub fn packages(names: &[&str], alloc: A) -> Self
+    where
+        A: Clone,
+    {
+        let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
+        for &name in names {
+            out.push(String::from_str_in(name, alloc.clone()));
+        }
+        Self::Packages(out)
     }
 
     /// Construct [`Target::Bin`] in `alloc`.
@@ -119,6 +144,13 @@ impl<A: Allocator> Target<A> {
         match self {
             Self::Workspace => Target::Workspace,
             Self::Package(name) => Target::Package(String::from_str_in(name.as_str(), alloc)),
+            Self::Packages(names) => {
+                let mut out = Vec::with_capacity_in(names.len(), alloc.clone());
+                for name in names.iter() {
+                    out.push(String::from_str_in(name.as_str(), alloc.clone()));
+                }
+                Target::Packages(out)
+            }
             Self::Bin { package, name } => Target::Bin {
                 package: package.as_ref().map(|p| String::from_str_in(p.as_str(), alloc.clone())),
                 name: String::from_str_in(name.as_str(), alloc),
@@ -136,6 +168,7 @@ impl<A: Allocator + Clone> Clone for Target<A> {
         match self {
             Self::Workspace => Self::Workspace,
             Self::Package(name) => Self::Package(name.clone()),
+            Self::Packages(names) => Self::Packages(names.clone()),
             Self::Bin { package, name } => Self::Bin { package: package.clone(), name: name.clone() },
             Self::Test { package, filter } => Self::Test { package: package.clone(), filter: filter.clone() },
         }
@@ -147,16 +180,20 @@ impl<A: Allocator, B: Allocator> PartialEq<Target<B>> for Target<A> {
         match (self, other) {
             (Self::Workspace, Target::Workspace) => true,
             (Self::Package(a), Target::Package(b)) => a.as_str() == b.as_str(),
+            (Self::Packages(a), Target::Packages(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == y.as_str())
+            }
             (Self::Bin { package: pa, name: na }, Target::Bin { package: pb, name: nb }) => {
                 opt_str_eq(pa, pb) && na.as_str() == nb.as_str()
             }
             (Self::Test { package: pa, filter: fa }, Target::Test { package: pb, filter: fb }) => {
                 opt_str_eq(pa, pb) && opt_str_eq(fa, fb)
             }
-            (Self::Workspace, Target::Package(_) | Target::Bin { .. } | Target::Test { .. })
-            | (Self::Package(_), Target::Workspace | Target::Bin { .. } | Target::Test { .. })
-            | (Self::Bin { .. }, Target::Workspace | Target::Package(_) | Target::Test { .. })
-            | (Self::Test { .. }, Target::Workspace | Target::Package(_) | Target::Bin { .. }) => false,
+            (Self::Workspace, Target::Package(_) | Target::Packages(_) | Target::Bin { .. } | Target::Test { .. })
+            | (Self::Package(_), Target::Workspace | Target::Packages(_) | Target::Bin { .. } | Target::Test { .. })
+            | (Self::Packages(_), Target::Workspace | Target::Package(_) | Target::Bin { .. } | Target::Test { .. })
+            | (Self::Bin { .. }, Target::Workspace | Target::Package(_) | Target::Packages(_) | Target::Test { .. })
+            | (Self::Test { .. }, Target::Workspace | Target::Package(_) | Target::Packages(_) | Target::Bin { .. }) => false,
         }
     }
 }
@@ -168,6 +205,7 @@ impl<A: Allocator> fmt::Debug for Target<A> {
         match self {
             Self::Workspace => f.write_str("Workspace"),
             Self::Package(name) => f.debug_tuple("Package").field(name).finish(),
+            Self::Packages(names) => f.debug_tuple("Packages").field(names).finish(),
             Self::Bin { package, name } => {
                 f.debug_struct("Bin").field("package", package).field("name", name).finish()
             }
@@ -874,18 +912,45 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 
 impl<A: Allocator + Clone> FromValue<A> for Target<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
-        c.fields(|f| match f.cursor("kind")?.one_of(&["workspace", "package", "bin", "test"])? {
+        c.fields(|f| match f.cursor("kind")?.one_of(&["workspace", "package", "packages", "bin", "test"])? {
             0 => Ok(Target::Workspace),
             1 => Ok(Target::Package(f.take("name")?)),
-            2 => Ok(Target::Bin {
+            2 => {
+                let names_cur = f.cursor("names")?;
+                let names: Vec<String<A>, A> = names_cur.get()?;
+                if names.is_empty() {
+                    return Err(names_cur.invalid(
+                        "Target::Packages.names",
+                        &"must contain at least one package name",
+                    ));
+                }
+                for i in 0..names.len() {
+                    if names[i].as_str().is_empty() {
+                        return Err(names_cur.invalid(
+                            "Target::Packages.names",
+                            &"package names must not be empty",
+                        ));
+                    }
+                    for j in (i + 1)..names.len() {
+                        if names[i].as_str() == names[j].as_str() {
+                            return Err(names_cur.invalid(
+                                "Target::Packages.names",
+                                &"package names must be distinct",
+                            ));
+                        }
+                    }
+                }
+                Ok(Target::Packages(names))
+            }
+            3 => Ok(Target::Bin {
                 package: f.take_opt("package")?,
                 name: f.take("name")?,
             }),
-            3 => Ok(Target::Test {
+            4 => Ok(Target::Test {
                 package: f.take_opt("package")?,
                 filter: f.take_opt("filter")?,
             }),
-            _ => unreachable!("`one_of` returns an index into the 4-element slice"),
+            _ => unreachable!("`one_of` returns an index into the 5-element slice"),
         })
     }
 }
@@ -900,6 +965,10 @@ impl<A: Allocator, B: Allocator + Clone> ToValue<B> for Target<A> {
             Self::Package(name) => {
                 put(&mut map, "kind", "package", &alloc);
                 put(&mut map, "name", name, &alloc);
+            }
+            Self::Packages(names) => {
+                put(&mut map, "kind", "packages", &alloc);
+                put(&mut map, "names", names, &alloc);
             }
             Self::Bin { package, name } => {
                 put(&mut map, "kind", "bin", &alloc);
@@ -1369,7 +1438,7 @@ pub fn encode_response_tab<'a, A: Allocator>(
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn opt_str_eq<A: Allocator, B: Allocator>(a: &Option<String<A>>, b: &Option<String<B>>) -> bool {
+pub(crate) fn opt_str_eq<A: Allocator, B: Allocator>(a: &Option<String<A>>, b: &Option<String<B>>) -> bool {
     match (a, b) {
         (Some(x), Some(y)) => x.as_str() == y.as_str(),
         (None, None) => true,
@@ -1377,7 +1446,7 @@ fn opt_str_eq<A: Allocator, B: Allocator>(a: &Option<String<A>>, b: &Option<Stri
     }
 }
 
-fn put<B: Allocator + Clone, T: ToValue<B> + ?Sized>(
+pub(crate) fn put<B: Allocator + Clone, T: ToValue<B> + ?Sized>(
     map: &mut Map<B>,
     key: &str,
     value: &T,
@@ -1386,7 +1455,7 @@ fn put<B: Allocator + Clone, T: ToValue<B> + ?Sized>(
     map.insert(String::from_str_in(key, alloc.clone()), value.to_value(alloc.clone()));
 }
 
-fn take_bool_or_false<A: Allocator + Clone>(
+pub(crate) fn take_bool_or_false<A: Allocator + Clone>(
     f: &Fields<'_, '_, '_, A>,
     key: &'static str,
 ) -> Result<bool, ShapeError<A>> {
@@ -1407,7 +1476,7 @@ fn take_u32_or_default<A: Allocator + Clone>(
     }
 }
 
-fn take_vec_or_empty<T: FromValue<A>, A: Allocator + Clone>(
+pub(crate) fn take_vec_or_empty<T: FromValue<A>, A: Allocator + Clone>(
     f: &Fields<'_, '_, '_, A>,
     key: &'static str,
     alloc: A,
@@ -1437,7 +1506,7 @@ fn take_safety_or_strict<A: Allocator + Clone>(
     }
 }
 
-fn take_debug_or_none<A: Allocator + Clone>(
+pub(crate) fn take_debug_or_none<A: Allocator + Clone>(
     f: &Fields<'_, '_, '_, A>,
 ) -> Result<DebugOpts, ShapeError<A>> {
     match f.cursor_opt("debug")? {

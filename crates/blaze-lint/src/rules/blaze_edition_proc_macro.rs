@@ -1,0 +1,60 @@
+use crate::{Rule, Template, TestBits, rules::{Kind, Module, Sink, View}};
+
+pub(crate) const RULE: Module = Module {
+    rule: Rule::BlazeEditionProcMacro,
+    template: Template::BlazeEditionProcMacro,
+    name: "blaze-edition-proc-macro",
+    lint: "blaze_edition_proc_macro",
+    version: 1,
+    exempt: TestBits::NONE,
+    kinds: &[Kind {
+        name: "blaze-edition-proc-macro",
+        message: "Blaze editions forbid defining or using procedural macros through the `proc_macro` crate.",
+    }],
+};
+
+pub(crate) fn check_at(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, i: usize) {
+    if !view.scope.blaze_edition {
+        return;
+    }
+    if view.punct(i, b'#') {
+        let open = if view.punct(i + 1, b'!') { i + 2 } else { i + 1 };
+        if view.punct(open, b'[') && let Some(close) = view.closing(open) {
+            check_attr(view, sink, open + 1, close, i);
+        }
+    } else if i >= 2 && view.is_ident(i - 2, "extern") && view.is_ident(i - 1, "crate") {
+        sink.report(view.span(i - 2, i), 0);
+    } else if view.colons(i + 1) && !view.has_path_prefix(i) {
+        sink.report(view.span(i, i), 0);
+    } else if i > 0 && view.is_ident(i - 1, "use") {
+        sink.report(view.span(i, i), 0);
+    }
+}
+
+/// Finds direct attribute heads and attributes introduced by `cfg_attr`.
+fn check_attr(view: &View<'_, '_>, sink: &mut Sink<'_, '_>, mut at: usize, end: usize, hash: usize) {
+    let mut head = true;
+    while at < end {
+        if head {
+            match view.path_ident(at) {
+                Some("proc_macro" | "proc_macro_derive" | "proc_macro_attribute") if !view.colons(at + 1) => {
+                    sink.report(view.span(hash, end), 0);
+                    return;
+                }
+                Some("cfg_attr") if view.punct(at + 1, b'(') => {
+                    // Skip the condition. Its identifiers and nested terms are not attributes.
+                    at += 2;
+                    while at < end && !view.punct(at, b',') && !view.punct(at, b')') {
+                        at = view.closing(at).unwrap_or(at) + 1;
+                    }
+                    head = view.punct(at, b',');
+                    at += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        head = view.punct(at, b',');
+        at = view.closing(at).unwrap_or(at) + 1;
+    }
+}

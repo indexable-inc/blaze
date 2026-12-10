@@ -85,6 +85,29 @@ fn select_build_mode_defaults_to_jit_accepts_aot_experimental_and_refuses_confli
 }
 
 #[test]
+fn select_incremental_layout_keeps_release_compact_and_enables_padded_for_dev_or_opt_in() {
+    assert_eq!(
+        link::select_incremental_layout(false, false),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+        "non-release local AOT dev builds must enable padded-slot incremental linking by default"
+    );
+    assert_eq!(
+        link::select_incremental_layout(true, false),
+        blaze_export::IncrementalLayoutConfig::COMPACT,
+        "shipped --release builds must use compact 0.0% overhead layout by default"
+    );
+    assert_eq!(
+        link::select_incremental_layout(true, true),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+        "--release --incremental-link must opt into padded-slot incremental linking"
+    );
+    assert_eq!(
+        link::select_incremental_layout(false, true),
+        blaze_export::IncrementalLayoutConfig::PADDED,
+    );
+}
+
+#[test]
 fn parse_build_target_and_shape_separate_all_five_targets() {
     for target in TargetTriple::ALL {
         let parsed = TargetTriple::resolve(Some(target.as_str())).expect("parse target");
@@ -1879,6 +1902,8 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
             lir_misses: 1,
             emit_hits: 998,
             emit_misses: 2,
+            lto_thin_cache_hits: 998,
+            lto_thin_recompiled: 2,
             hot_pgo_opt_bodies: 5,
             mid_opt_bodies: 20,
             cold_fast_bodies: 100,
@@ -1889,7 +1914,7 @@ fn format_lto_and_link_phases_lines_render_expected_fields() {
     );
     assert_eq!(
         lto_line.as_str(),
-        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 hot_opt=5 mid_opt=20 cold_fast=100 direct_isel=82/100 lir_dedup=15)"
+        "lto phases: bfs=12ms pgo=3ms inline=45ms prep=7ms emit=19ms (lir_hit=999/1000 emit_hit=998/1000 lto_thin_cache_hits=998 lto_thin_recompiled=2 hot_opt=5 mid_opt=20 cold_fast=100 direct_isel=82/100 lir_dedup=15)"
     );
 
     let mut link_line = String::new_in(erased.handle());
@@ -3431,8 +3456,9 @@ fn aot_link_publishes_cold_images_and_patches_warm_function_slots() {
                     producer: None,
                 };
                 let linked = link_export_program(
-                    cx, &fs, workers, &clock, platform, output, &program, 4,
-                    phases.now(), &phases, &blaze_screen::Unwatched, &frame, heap,
+                    cx, &fs, workers, &clock, platform, output, &program,
+                    blaze_export::IncrementalLayoutConfig::PADDED, 4,
+                    phases.now(), blaze_api::LinkMode::Incremental, &phases, &blaze_screen::Unwatched, &frame, heap,
                 ).expect("link and publish AOT executable");
                 assert_eq!(linked.link_times.aot_full_relink_count, (step == 0) as u64);
                 if step == 0 {
@@ -3587,7 +3613,11 @@ fn emit_tls_specials_if_row_present_skips_store_reads_and_x64_tls_is_detected() 
 }
 #[test]
 fn export_target_completeness_reuses_typing_and_checks_dead_bodies() {
-    let output = export_completeness_fixture("fn unreachable() -> u32 { 99 }", true);
+    let output = export_completeness_fixture(
+        "fn unreachable() -> u32 { 99 }",
+        true,
+        Some(crate::engine_check::CheckDemand::AllWorkspaceBodies),
+    );
     assert!(!output.is_empty(), "export did not publish an executable");
 
     #[cfg(unix)]
@@ -3626,11 +3656,34 @@ fn export_target_completeness_reuses_typing_and_checks_dead_bodies() {
         "fn outer() { fn bad_type() { let _: u32 = \"nope\"; } }",
         "const BAD: u32 = \"nope\";",
     ] {
-        assert!(export_completeness_fixture(bad_body, false).is_empty());
+        assert!(
+            export_completeness_fixture(
+                bad_body,
+                false,
+                Some(crate::engine_check::CheckDemand::AllWorkspaceBodies),
+            )
+            .is_empty()
+        );
     }
+
+    // Default `CheckDemand::ReachableFromEntry` for `blaze build`: dead uncalled functions are
+    // skipped without draining the whole crate, while the reachable executable builds cleanly.
+    let reachable_only = export_completeness_fixture(
+        "fn dead_unreachable() { let _: u32 = \"nope\"; }",
+        true,
+        None,
+    );
+    assert!(
+        !reachable_only.is_empty(),
+        "default ReachableFromEntry export must skip unreachable dead bodies"
+    );
 }
 
-fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<u8> {
+fn export_completeness_fixture(
+    extra: &str,
+    succeeds: bool,
+    demand_override: Option<crate::engine_check::CheckDemand<'static>>,
+) -> bstd::test::List<u8> {
     use bstd::fs::{Content, Durable};
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::{Bytes, TASK_FRAME};
@@ -3694,20 +3747,48 @@ fn export_completeness_fixture(extra: &str, succeeds: bool) -> bstd::test::List<
             &mut phases, heap, &flags, true, crate::engine_check::StartScope::Export(flags.select), None, None,
             |mut standing, phases, _| {
                 assert!(standing.defer_target_bodies);
-                assert!(standing.eager_target_bodies_skipped > 0);
+                assert_eq!(standing.eager_target_bodies_skipped, 3);
+                assert_eq!(standing.bodies_skipped_unreachable, 0);
+                assert!(standing.demand.is_reachable_only());
+                if let Some(demand) = demand_override {
+                    standing.demand = demand;
+                }
+                let expect_full_drain =
+                    matches!(standing.demand, crate::engine_check::CheckDemand::AllWorkspaceBodies);
                 assert_eq!(standing.errors, 0);
                 assert_eq!(standing.failures, 0);
                 let picked = standing.picked.expect("export target");
                 standing.place.sdk = Ok(sdk);
                 let summary = export_program(
-                    &cx, standing, &picked, &fs, Some("export-app"), TargetTriple::host().expect("supported host"),
-                    false, None, started, phases, &blaze_screen::Unwatched,
-                )?;
-                assert_eq!(summary.completeness.target_bodies_total, 3);
-                assert_eq!(summary.completeness.errors, 0);
-                assert_eq!(summary.completeness.timed_out, 0);
-                assert_eq!(summary.completeness.claimed_and_typed + summary.completeness.reused, 3);
-                assert!(summary.shared_front_stats.typed_hits > 0);
+                    &cx,
+                    standing,
+                    &picked,
+                    &fs,
+                    Some("export-app"),
+                    TargetTriple::host().expect("supported host"),
+                    false,
+                    select_incremental_layout(false, true),
+                    blaze_api::LinkMode::Incremental,
+                    blaze_api::LtoMode::Thin,
+                    None,
+                    started,
+                    phases,
+                    &blaze_screen::Unwatched,
+                    None,
+                )?.expect("export with replay disabled");
+                if expect_full_drain {
+                    assert_eq!(summary.completeness.target_bodies_total, 3);
+                    assert_eq!(summary.completeness.errors, 0);
+                    assert_eq!(summary.completeness.timed_out, 0);
+                    assert_eq!(summary.completeness.claimed_and_typed + summary.completeness.reused, 3);
+                    assert!(summary.shared_front_stats.typed_hits > 0);
+                    assert_eq!(summary.bodies_checked, 3);
+                    assert_eq!(summary.bodies_skipped_unreachable, 0);
+                } else {
+                    assert_eq!(summary.completeness.target_bodies_total, 0);
+                    assert_eq!(summary.bodies_checked, 2);
+                    assert_eq!(summary.bodies_skipped_unreachable, 1);
+                }
                 Ok(())
             },
         )

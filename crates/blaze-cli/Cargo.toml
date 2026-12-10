@@ -73,6 +73,8 @@ blaze-tier.workspace = true
 blaze-lir.workspace = true
 # In-process Lean 4 CIC formal verification kernel, LCF solver, and world induction proofs (`blaze prove`, `blaze check --verify`).
 blaze-cert.workspace = true
+# Fast `#![no_std]` unbounded deductive verifier, `ValidEntryArgs` synthesis, `UnsafeObligation`, and modular `ProofDb` (`blaze prove`).
+blaze-verify.workspace = true
 # `blaze build --aot-experimental` (engine_export.rs): experimental standalone native AArch64 executable writer (Mach-O on macOS,
 # ELF PIE on Linux), pure `#![no_std]` with zero third-party deps.
 blaze-export.workspace = true
@@ -95,7 +97,6 @@ blaze-causal.workspace = true
 # Instrumented `std` / capability-checked comptime runtime for safe native `build.rs` & proc macros.
 blaze-comptime-sys.workspace = true
 blaze-codemod.workspace = true
-blaze-ws-query.workspace = true
 # The run parent (run_parent.rs): the run wire to the launcher's run mode, the records' ISA, and
 # the BLAKE3 a record's file is named by (blaze-launch-rt `run_mode::Folder`).
 blaze-launch.workspace = true
@@ -159,9 +160,9 @@ blaze-core.workspace = true
 # A unit's and a refusal's words (`Show`), as blaze-fetch writes them.
 blaze-text.workspace = true
 # Unified source-tree engine (`BaseTree` + `DirtyOverlay` + remote GitHub PACK v2).
-blaze-code-db.workspace = true
 blaze-git.workspace = true
 blaze-git-fetch.workspace = true
+blaze-sha1.workspace = true
 # `check`'s lints (lints.rs): the rules over a file's lint units, their findings and words; the
 # root manifest's `[workspace.metadata.blaze] lints` step read with blaze-toml.
 blaze-lint.workspace = true
@@ -195,7 +196,6 @@ blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-tar.workspace = true
 blaze-deflate.workspace = true
 blaze-git-fetch.workspace = true
-blaze-sha1.workspace = true
 # The HTTP origin's test publishes a signed origin (`read::publish`, behind `sign`) of segments
 # sealed by blaze-cas.
 blaze-remote = { workspace = true, default-features = false, features = ["sign"] }

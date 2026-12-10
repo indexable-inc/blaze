@@ -259,4 +259,22 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn plain_rust_2024_user_struct_u5_is_untouched() {
+        let mut w = World::new();
+        let root = w.root(3, Edition::E2024);
+        w.cr(root).head.arbitrary_ints = false;
+        let user_u5 = w.item(root, "u5", Namespace::Types, DefKind::Other, V::Pub);
+        w.use_as(root, "u5", "alias_u5", V::Priv);
+        let sub = w.module(root, "sub", V::Pub);
+        w.use_(sub, "u5", V::Priv);
+        let s = match solve(&w, None) {
+            Ok(s) => s,
+            Err(e) => panic!("the driver failed: {e}"),
+        };
+        assert!(s.errors(root).is_empty(), "{:?}", s.errors(root));
+        assert_eq!(s.def(root, Namespace::Types, "alias_u5"), Some(user_u5));
+        assert_eq!(s.def(sub, Namespace::Types, "u5"), None, "u5 must not resolve as a builtin in plain Rust 2024");
+    }
 }

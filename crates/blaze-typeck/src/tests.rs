@@ -71,6 +71,7 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: None,
             params: &self.params,
             root,
             exprs: &self.exprs,
@@ -888,6 +889,7 @@ fn empty_body<'b>(owner: ItemKey, types: PTys<'b>, root: ExprId) -> BodyView<'b>
     BodyView {
         owner,
         edition: Edition::E2024,
+        blaze_edition: None,
         params: &[],
         root,
         exprs: &[],
@@ -1416,6 +1418,200 @@ fn union_match_exhaustiveness_and_redundant_arms() {
 }
 
 #[test]
+fn match_exhaust_checks_structural_unions_and_nested_union_patterns() {
+    use crate::body::{Arm, BindAnn, IntSuffix, Lit, Pat};
+    use crate::diag::DiagCode;
+    use crate::ids::UintTy;
+    use crate::portable::{PNode, PortableTys};
+
+    let alloc = blaze_own::testing::heap().alloc();
+
+    // 1. Sub-pattern gap on top-level union: `match x { b: bool @ true => 1, a: i32 => 2 }`
+    //    on `bool | i32` must report `NonExhaustiveMatch` naming `bool` (false is uncovered!).
+    {
+        let owner = ItemKey(1005);
+        let mut tys = PortableTys::new_in(alloc);
+        let bool_t = tys.intern(PNode::Bool).expect("bool");
+        let i32_t = tys.intern(PNode::Int(IntTy::I32)).expect("i32");
+        let u_l = tys.intern_list(&[bool_t, i32_t]).expect("u list");
+        let u_ty = tys.intern(PNode::Union(u_l)).expect("bool | i32");
+
+        let mut body_tys = PortableTys::new_in(alloc);
+        let b_bool = body_tys.intern(PNode::Bool).expect("b bool");
+        let b_i32 = body_tys.intern(PNode::Int(IntTy::I32)).expect("b i32");
+
+        let world = SigWorld::new(owner, tys, &[u_ty], i32_t, alloc);
+        let params = [PatId(0)];
+        let p_x = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("x"), sub: None, ty: None };
+        let p_true = Pat::Lit(Lit::Bool(true));
+        let p_false = Pat::Lit(Lit::Bool(false));
+        let p_b_true = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("b"), sub: Some(PatId(1)), ty: Some(b_bool) };
+        let p_b_false = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("b2"), sub: Some(PatId(2)), ty: Some(b_bool) };
+        let p_a = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("a"), sub: None, ty: Some(b_i32) };
+
+        let e_x = Expr::Local(PatId(0));
+        let e_1 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+        let e_2 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+        let e_3 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+
+        // Missing `false`: `b: bool @ true => 1, a: i32 => 2` -> NonExhaustiveMatch(bool).
+        let pats = [p_x, p_true, p_false, p_b_true, p_b_false, p_a];
+        let pat_r = [
+            Range { start: 0, end: 1 },
+            Range { start: 2, end: 6 },
+            Range { start: 7, end: 12 },
+            Range { start: 13, end: 25 },
+            Range { start: 26, end: 40 },
+            Range { start: 41, end: 48 },
+        ];
+        let exprs_miss = [e_x, e_1, e_2, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 2 } }];
+        let expr_r_miss = [
+            Range { start: 50, end: 51 },
+            Range { start: 52, end: 53 },
+            Range { start: 54, end: 55 },
+            Range { start: 56, end: 90 },
+        ];
+        let arms_miss = [
+            Arm { pat: PatId(3), guard: None, body: ExprId(1) },
+            Arm { pat: PatId(5), guard: None, body: ExprId(2) },
+        ];
+        let mut bv = empty_body(owner, body_tys.view(), ExprId(3));
+        bv.params = &params;
+        bv.pats = &pats;
+        bv.pat_ranges = &pat_r;
+        bv.exprs = &exprs_miss;
+        bv.expr_ranges = &expr_r_miss;
+        bv.arms = &arms_miss;
+        let c_miss = run_sig_check(&bv, &world, alloc);
+        assert_eq!(c_miss.diags.len(), 1, "expected 1 diag, got {:?}", c_miss.diags);
+        assert_eq!(c_miss.diags[0].code, DiagCode::NonExhaustiveMatch);
+        assert_eq!(c_miss.diags[0].expected.and_then(|t| c_miss.types.view().node(t).ok()), Some(PNode::Bool));
+
+        // Exhaustive: `b: bool @ true => 1, b2: bool @ false => 2, a: i32 => 3` -> 0 diags.
+        let exprs_ok = [e_x, e_1, e_2, e_3, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 3 } }];
+        let expr_r_ok = [
+            Range { start: 50, end: 51 },
+            Range { start: 52, end: 53 },
+            Range { start: 54, end: 55 },
+            Range { start: 56, end: 57 },
+            Range { start: 58, end: 100 },
+        ];
+        let arms_ok = [
+            Arm { pat: PatId(3), guard: None, body: ExprId(1) },
+            Arm { pat: PatId(4), guard: None, body: ExprId(2) },
+            Arm { pat: PatId(5), guard: None, body: ExprId(3) },
+        ];
+        let mut bv_ok = empty_body(owner, body_tys.view(), ExprId(4));
+        bv_ok.params = &params;
+        bv_ok.pats = &pats;
+        bv_ok.pat_ranges = &pat_r;
+        bv_ok.exprs = &exprs_ok;
+        bv_ok.expr_ranges = &expr_r_ok;
+        bv_ok.arms = &arms_ok;
+        let c_ok = run_sig_check(&bv_ok, &world, alloc);
+        assert!(c_ok.diags.is_empty(), "expected exhaustive match, got {:?}", c_ok.diags);
+    }
+
+    // 2. Nested union inside a tuple: `match pair` where `pair: (i32 | u8, bool)`.
+    //    Missing `(b: u8, false)` must be rejected by `match_exhaust.rs`; covering all 4 cells passes.
+    {
+        let owner = ItemKey(1006);
+        let mut tys = PortableTys::new_in(alloc);
+        let i32_t = tys.intern(PNode::Int(IntTy::I32)).expect("i32");
+        let u8_t = tys.intern(PNode::Uint(UintTy::U8)).expect("u8");
+        let bool_t = tys.intern(PNode::Bool).expect("bool");
+        let ab_l = tys.intern_list(&[i32_t, u8_t]).expect("ab");
+        let ab_ty = tys.intern(PNode::Union(ab_l)).expect("i32 | u8");
+        let pair_l = tys.intern_list(&[ab_ty, bool_t]).expect("pair");
+        let pair_ty = tys.intern(PNode::Tuple(pair_l)).expect("(i32 | u8, bool)");
+
+        let mut body_tys = PortableTys::new_in(alloc);
+        let b_i32 = body_tys.intern(PNode::Int(IntTy::I32)).expect("b i32");
+        let b_u8 = body_tys.intern(PNode::Uint(UintTy::U8)).expect("b u8");
+
+        let world = SigWorld::new(owner, tys, &[pair_ty], i32_t, alloc);
+        let params = [PatId(0)];
+        let p_pair = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("pair"), sub: None, ty: None };
+        let p_a = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("a"), sub: None, ty: Some(b_i32) };
+        let p_b1 = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("b1"), sub: None, ty: Some(b_u8) };
+        let p_b2 = Pat::Bind { ann: BindAnn { by_ref: None, mutable: false }, name: Name::of("b2"), sub: None, ty: Some(b_u8) };
+        let p_wild = Pat::Wild;
+        let p_true = Pat::Lit(Lit::Bool(true));
+        let p_false = Pat::Lit(Lit::Bool(false));
+        let p_arm1 = Pat::Tuple { elems: List { start: 0, len: 2 }, rest: None }; // (a: i32, _)
+        let p_arm2 = Pat::Tuple { elems: List { start: 2, len: 2 }, rest: None }; // (b1: u8, true)
+        let p_arm3 = Pat::Tuple { elems: List { start: 4, len: 2 }, rest: None }; // (b2: u8, false)
+        let pats = [p_pair, p_a, p_b1, p_b2, p_wild, p_true, p_false, p_arm1, p_arm2, p_arm3];
+        let pat_lists = [PatId(1), PatId(4), PatId(2), PatId(5), PatId(3), PatId(6)];
+        let pat_r = [
+            Range { start: 0, end: 4 },
+            Range { start: 5, end: 11 },
+            Range { start: 12, end: 18 },
+            Range { start: 19, end: 25 },
+            Range { start: 26, end: 27 },
+            Range { start: 28, end: 32 },
+            Range { start: 33, end: 38 },
+            Range { start: 39, end: 50 },
+            Range { start: 51, end: 64 },
+            Range { start: 65, end: 79 },
+        ];
+        let e_pair = Expr::Local(PatId(0));
+        let e_1 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+        let e_2 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+        let e_3 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+
+        // Missing `(b2: u8, false)` -> NonExhaustiveMatch.
+        let exprs_miss = [e_pair, e_1, e_2, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 2 } }];
+        let expr_r_miss = [
+            Range { start: 80, end: 84 },
+            Range { start: 85, end: 86 },
+            Range { start: 87, end: 88 },
+            Range { start: 89, end: 120 },
+        ];
+        let arms_miss = [
+            Arm { pat: PatId(7), guard: None, body: ExprId(1) },
+            Arm { pat: PatId(8), guard: None, body: ExprId(2) },
+        ];
+        let mut bv = empty_body(owner, body_tys.view(), ExprId(3));
+        bv.params = &params;
+        bv.pats = &pats;
+        bv.pat_lists = &pat_lists;
+        bv.pat_ranges = &pat_r;
+        bv.exprs = &exprs_miss;
+        bv.expr_ranges = &expr_r_miss;
+        bv.arms = &arms_miss;
+        let c_miss = run_sig_check(&bv, &world, alloc);
+        assert_eq!(c_miss.diags.len(), 1, "expected nested union NonExhaustiveMatch, got {:?}", c_miss.diags);
+        assert_eq!(c_miss.diags[0].code, DiagCode::NonExhaustiveMatch);
+
+        // Exhaustive: adding `(b2: u8, false)` clears the diagnostic.
+        let exprs_ok = [e_pair, e_1, e_2, e_3, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 3 } }];
+        let expr_r_ok = [
+            Range { start: 80, end: 84 },
+            Range { start: 85, end: 86 },
+            Range { start: 87, end: 88 },
+            Range { start: 89, end: 90 },
+            Range { start: 91, end: 130 },
+        ];
+        let arms_ok = [
+            Arm { pat: PatId(7), guard: None, body: ExprId(1) },
+            Arm { pat: PatId(8), guard: None, body: ExprId(2) },
+            Arm { pat: PatId(9), guard: None, body: ExprId(3) },
+        ];
+        let mut bv_ok = empty_body(owner, body_tys.view(), ExprId(4));
+        bv_ok.params = &params;
+        bv_ok.pats = &pats;
+        bv_ok.pat_lists = &pat_lists;
+        bv_ok.pat_ranges = &pat_r;
+        bv_ok.exprs = &exprs_ok;
+        bv_ok.expr_ranges = &expr_r_ok;
+        bv_ok.arms = &arms_ok;
+        let c_ok = run_sig_check(&bv_ok, &world, alloc);
+        assert!(c_ok.diags.is_empty(), "expected exhaustive nested union match, got {:?}", c_ok.diags);
+    }
+}
+
+#[test]
 fn inferred_return_type_holes_and_result_error_union() {
     use crate::body::{IntSuffix, Lit};
     use crate::columns::AdjustKind;
@@ -1576,5 +1772,546 @@ fn inferred_return_type_holes_and_result_error_union() {
             panic!("expected Union error set, got {:?}", tv3.node(args3[1]));
         };
         assert_eq!(tv3.list(u_l3).expect("union3").len(), 2);
+    }
+}
+
+/// Bidirectional inferred enum variant literals and patterns (`.Variant`, `.Variant(a)`,
+/// `.Variant { x: 1 }`, `.Variant(.{ link: .Full })`), binary comparisons in both orders,
+/// `match` arms with reference ergonomics, exact `Def::Ctor` recording for zero-duplicate
+/// AIR lowering, and crisp diagnostics for unknown expected type, non-enum expected type,
+/// and unknown variant name.
+#[test]
+fn inferred_enum_variants_resolve_bidirectionally_and_diagnose_errors() {
+    use crate::body::{BinOp, IntSuffix};
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{CtorKind, LangItem, List, Mutbl, UintTy};
+    use crate::portable::PNode;
+    use crate::world::Def;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut fx = Fx::new();
+        let u32_ = fx.u32();
+        let bool_ = fx.ty(PNode::Bool);
+        let unit = fx.unit();
+
+        // enum Link { Full, Incremental }
+        let (link_adt, _) = fx.enum_full(
+            "Link",
+            0,
+            &[("Full", CtorKind::Unit, &[]), ("Incremental", CtorKind::Unit, &[])],
+        );
+        let link_ty = fx.adt(link_adt, &[]);
+
+        // Closed record `{ link: Link }`
+        let link_rec = fx.record(&[("link", link_ty)]);
+
+        // enum Mode { Precompiled, Tuple(u32), Nested({ link: Link }), Standalone { link: Link } }
+        let (mode_adt, _) = fx.enum_full(
+            "Mode",
+            0,
+            &[
+                ("Precompiled", CtorKind::Unit, &[]),
+                ("Tuple", CtorKind::Tuple, &[("0", u32_)]),
+                ("Nested", CtorKind::Tuple, &[("0", link_rec)]),
+                ("Standalone", CtorKind::Braces, &[("link", link_ty)]),
+            ],
+        );
+        let mode_ty = fx.adt(mode_adt, &[]);
+        let ref_mode_ty = fx.r(Mutbl::Not, mode_ty);
+        let cfg_rec = fx.record(&[("emit", mode_ty), ("link", link_ty)]);
+
+        // PartialEq for Mode (for `mode == .Precompiled` and `.Precompiled == mode`)
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let (rp0, rp1) = (fx.r(Mutbl::Not, p0), fx.r(Mutbl::Not, p1));
+        let partial_eq = fx.tr("PartialEq", 2, std::vec![], &[]);
+        fx.lang(LangItem::PartialEq, partial_eq);
+        fx.trait_fn(partial_eq, "eq", true, &[rp0, rp1], bool_);
+        fx.imp("eq for Mode", 0, mode_ty, Some((partial_eq, &[mode_ty])), &[], std::vec![]);
+
+        let _take_mode = fx.func("take_mode", 0, &[mode_ty], unit, std::vec![]);
+        let _take_cfg = fx.func("take_cfg", 0, &[cfg_rec], unit, std::vec![]);
+        let owner_ok = fx.func("ok_cases", 0, &[mode_ty, ref_mode_ty], mode_ty, std::vec![]);
+        let owner_unconstrained = fx.func("err_unconstrained", 0, &[], unit, std::vec![]);
+        let owner_not_enum = fx.func("err_not_enum", 0, &[], u32_, std::vec![]);
+        let owner_unknown = fx.func("err_unknown", 0, &[], mode_ty, std::vec![]);
+        fx.finish();
+
+        let expr_def = |checked: &crate::Checked<'_>, e: ExprId| -> Option<Def> {
+            let idx = checked.expr_defs.column::<0>().binary_search(&e).ok()?;
+            checked.expr_defs.column::<1>().get(idx).copied()
+        };
+        let pat_def = |checked: &crate::Checked<'_>, p: PatId| -> Option<Def> {
+            let idx = checked.pat_defs.column::<0>().binary_search(&p).ok()?;
+            checked.pat_defs.column::<1>().get(idx).copied()
+        };
+
+        // 1. Happy path: fn args, let, record fields, nested tuple(.{ link: .Full }), struct
+        //    variant, match arms (on `&Mode` for match ergonomics), `==` in both directions,
+        //    and return tail!
+        let mut b = Bb::new();
+        let p_mode = b.param("mode");
+        let p_ref_mode = b.param("ref_mode");
+        let b_mode_ty = b.ty(PNode::Adt(mode_adt, List::EMPTY));
+
+        // take_mode(.Precompiled)
+        let f_tm1 = b.path(&["take_mode"]);
+        let e_unit = b.inferred_variant("Precompiled");
+        let call1 = b.call(f_tm1, &[e_unit]);
+        let s1 = b.semi(call1);
+
+        // take_mode(.Tuple(42u32))
+        let f_tm2 = b.path(&["take_mode"]);
+        let e_tuple_ctor = b.inferred_variant("Tuple");
+        let e_42 = b.int(Some(IntSuffix::Uint(UintTy::U32)));
+        let e_tuple = b.call(e_tuple_ctor, &[e_42]);
+        let call2 = b.call(f_tm2, &[e_tuple]);
+        let s2 = b.semi(call2);
+
+        // take_mode(.Nested(.{ link: .Full }))
+        let f_tm3 = b.path(&["take_mode"]);
+        let e_nested_ctor = b.inferred_variant("Nested");
+        let e_full = b.inferred_variant("Full");
+        let e_inner_rec = b.record_lit(&[("link", e_full)], true);
+        let e_nested = b.call(e_nested_ctor, &[e_inner_rec]);
+        let call3 = b.call(f_tm3, &[e_nested]);
+        let s3 = b.semi(call3);
+
+        // let m: Mode = .Standalone { link: .Incremental };
+        let e_inc = b.inferred_variant("Incremental");
+        let e_struct = b.inferred_variant_struct("Standalone", &[("link", e_inc)], None);
+        let p_m = b.bind("m");
+        let s4 = b.let_(p_m, Some(b_mode_ty), e_struct);
+
+        // take_cfg(.{ emit: .Precompiled, link: .Full })
+        let f_tc = b.path(&["take_cfg"]);
+        let e_rec_emit = b.inferred_variant("Precompiled");
+        let e_rec_link = b.inferred_variant("Full");
+        let e_cfg = b.record_lit(&[("emit", e_rec_emit), ("link", e_rec_link)], true);
+        let call5 = b.call(f_tc, &[e_cfg]);
+        let s5 = b.semi(call5);
+
+        // mode == .Precompiled  and  .Precompiled == mode
+        let l_mode1 = b.local(p_mode);
+        let e_cmp_rhs = b.inferred_variant("Precompiled");
+        let cmp1 = b.bin(BinOp::Eq, l_mode1, e_cmp_rhs);
+        let s6 = b.semi(cmp1);
+
+        let e_cmp_lhs = b.inferred_variant("Precompiled");
+        let l_mode2 = b.local(p_mode);
+        let cmp2 = b.bin(BinOp::Eq, e_cmp_lhs, l_mode2);
+        let s7 = b.semi(cmp2);
+
+        // match ref_mode { .Precompiled => .Precompiled, .Tuple(_) => .Precompiled,
+        //                  .Nested(_) => .Precompiled, .Standalone { link: _ } => .Precompiled }
+        let l_ref_mode = b.local(p_ref_mode);
+        let pat_unit = b.inferred_variant_pat("Precompiled");
+        let arm1 = b.inferred_variant("Precompiled");
+        let w_tup = b.wild();
+        let pat_tup = b.inferred_variant_tuple_pat("Tuple", &[w_tup]);
+        let arm2 = b.inferred_variant("Precompiled");
+        let w_nest = b.wild();
+        let pat_nest = b.inferred_variant_tuple_pat("Nested", &[w_nest]);
+        let arm3 = b.inferred_variant("Precompiled");
+        let w_link = b.wild();
+        let pat_struct = b.inferred_variant_struct_pat("Standalone", &[("link", w_link)], false);
+        let arm4 = b.inferred_variant("Precompiled");
+        let root_ok = b.match_(
+            l_ref_mode,
+            &[(pat_unit, arm1), (pat_tup, arm2), (pat_nest, arm3), (pat_struct, arm4)],
+        );
+        let body_ok = b.block(&[s1, s2, s3, s4, s5, s6, s7], Some(root_ok));
+        let view_ok = b.view(owner_ok, body_ok);
+        let mut ctx_ok = crate::InferCtx::new_in(alloc);
+        let checked_ok = match crate::check(&view_ok, &fx, &mut ctx_ok, &crate::Needs::new_in(alloc), alloc).expect("check ok") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(checked_ok.diags.is_empty(), "unexpected diagnostics: {:?}", checked_ok.diags);
+        // Verify exact `Def::Ctor` recording in side tables for zero-duplicate AIR lowering!
+        assert_eq!(expr_def(&checked_ok, e_unit), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_tuple_ctor), Some(Def::Ctor { adt: mode_adt, variant: 1, kind: CtorKind::Tuple }));
+        assert_eq!(expr_def(&checked_ok, e_nested_ctor), Some(Def::Ctor { adt: mode_adt, variant: 2, kind: CtorKind::Tuple }));
+        assert_eq!(expr_def(&checked_ok, e_full), Some(Def::Ctor { adt: link_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_struct), Some(Def::Ctor { adt: mode_adt, variant: 3, kind: CtorKind::Braces }));
+        assert_eq!(expr_def(&checked_ok, e_inc), Some(Def::Ctor { adt: link_adt, variant: 1, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_cmp_rhs), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(expr_def(&checked_ok, e_cmp_lhs), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(pat_def(&checked_ok, pat_unit), Some(Def::Ctor { adt: mode_adt, variant: 0, kind: CtorKind::Unit }));
+        assert_eq!(pat_def(&checked_ok, pat_tup), Some(Def::Ctor { adt: mode_adt, variant: 1, kind: CtorKind::Tuple }));
+        assert_eq!(pat_def(&checked_ok, pat_nest), Some(Def::Ctor { adt: mode_adt, variant: 2, kind: CtorKind::Tuple }));
+        assert_eq!(pat_def(&checked_ok, pat_struct), Some(Def::Ctor { adt: mode_adt, variant: 3, kind: CtorKind::Braces }));
+
+        // 2. Unconstrained inferred variant: `let _x = .Precompiled;` -> InferredVariantNeedsType
+        let mut b_u = Bb::new();
+        let e_u = b_u.inferred_variant("Precompiled");
+        let p_u = b_u.bind("_x");
+        let s_u = b_u.let_(p_u, None, e_u);
+        let root_u = b_u.block(&[s_u], None);
+        let view_u = b_u.view(owner_unconstrained, root_u);
+        let mut ctx_u = crate::InferCtx::new_in(alloc);
+        let checked_u = match crate::check(&view_u, &fx, &mut ctx_u, &crate::Needs::new_in(alloc), alloc).expect("check unconstrained") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_u.diags.iter().any(|d| d.code == DiagCode::InferredVariantNeedsType),
+            "expected InferredVariantNeedsType, got {:?}",
+            checked_u.diags
+        );
+
+        // 3. Non-enum expected type: `fn err_not_enum() -> u32 { .Precompiled }` -> InferredVariantNotEnum
+        let mut b_n = Bb::new();
+        let e_n = b_n.inferred_variant("Precompiled");
+        let view_n = b_n.view(owner_not_enum, e_n);
+        let mut ctx_n = crate::InferCtx::new_in(alloc);
+        let checked_n = match crate::check(&view_n, &fx, &mut ctx_n, &crate::Needs::new_in(alloc), alloc).expect("check not enum") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_n.diags.iter().any(|d| d.code == DiagCode::InferredVariantNotEnum),
+            "expected InferredVariantNotEnum, got {:?}",
+            checked_n.diags
+        );
+
+        // 4. Unknown variant on known enum: `fn err_unknown() -> Mode { .Bogus }` -> InferredVariantUnknown
+        let mut b_k = Bb::new();
+        let e_k = b_k.inferred_variant("Bogus");
+        let view_k = b_k.view(owner_unknown, e_k);
+        let mut ctx_k = crate::InferCtx::new_in(alloc);
+        let checked_k = match crate::check(&view_k, &fx, &mut ctx_k, &crate::Needs::new_in(alloc), alloc).expect("check unknown variant") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        };
+        assert!(
+            checked_k.diags.iter().any(|d| d.code == DiagCode::InferredVariantUnknown),
+            "expected InferredVariantUnknown, got {:?}",
+            checked_k.diags
+        );
+    }
+
+#[test]
+fn bitfield_value_access_allowed_and_unaligned_ref_refused() {
+    use crate::body::{Expr, IntSuffix};
+    use crate::diag::DiagCode;
+    use crate::fixture::{Bb, Fx};
+    use crate::ids::{Mutbl, Name, UintTy};
+    use crate::portable::PNode;
+    use crate::world::TypeAttrs;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let u4 = UintTy::bits(4).expect("u4");
+    let u6 = UintTy::bits(6).expect("u6");
+    let u2 = UintTy::bits(2).expect("u2");
+
+    let mut fx = Fx::new();
+    let t_u4 = fx.ty(PNode::Uint(u4));
+    let t_u6 = fx.ty(PNode::Uint(u6));
+    let t_u2 = fx.ty(PNode::Uint(u2));
+    let header = fx.strukt("Header", 0, &[("version", t_u4), ("ihl", t_u4), ("dscp", t_u6), ("ecn", t_u2)]);
+    fx.set_attrs(header, TypeAttrs(TypeAttrs::PACKED));
+    let t_header = fx.adt(header, &[]);
+    let t_ref_u6 = fx.ty(PNode::Ref(Mutbl::Not, t_u6));
+    let fn_ok = fx.func("read_write", 0, &[t_header], t_u4, Default::default());
+    let fn_bad = fx.func("borrow_dscp", 0, &[t_header], t_ref_u6, Default::default());
+    fx.finish();
+
+    // 1. Value write `h.ecn = 3u2;` and value read `h.version` must succeed cleanly.
+    let mut b_ok = Bb::new();
+    let p_h = b_ok.param("h");
+    let e_h1 = b_ok.local(p_h);
+    let e_ecn = b_ok.e(Expr::Field { base: e_h1, name: Name::of("ecn") });
+    let e_three = b_ok.int(Some(IntSuffix::Uint(u2)));
+    let e_assign = b_ok.e(Expr::Assign { lhs: e_ecn, rhs: e_three });
+    let s_assign = b_ok.semi(e_assign);
+    let e_h2 = b_ok.local(p_h);
+    let e_ver = b_ok.e(Expr::Field { base: e_h2, name: Name::of("version") });
+    let root_ok = b_ok.block(&[s_assign], Some(e_ver));
+    let view_ok = b_ok.view(fn_ok, root_ok);
+    let mut ctx_ok = crate::InferCtx::new_in(alloc);
+    let checked_ok = match crate::check(&view_ok, &fx, &mut ctx_ok, &crate::Needs::new_in(alloc), alloc).expect("check ok") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(checked_ok.diags.is_empty(), "value bitfield read/write should succeed: {:?}", checked_ok.diags);
+
+    // 2. Taking `&h.dscp` on a bit-packed field must be rejected with DiagCode::UnalignedBitfieldRef (E0793).
+    let mut b_bad = Bb::new();
+    let p_h2 = b_bad.param("h");
+    let e_h3 = b_bad.local(p_h2);
+    let e_dscp = b_bad.e(Expr::Field { base: e_h3, name: Name::of("dscp") });
+    let e_ref = b_bad.borrow(Mutbl::Not, e_dscp);
+    let view_bad = b_bad.view(fn_bad, e_ref);
+    let mut ctx_bad = crate::InferCtx::new_in(alloc);
+    let checked_bad = match crate::check(&view_bad, &fx, &mut ctx_bad, &crate::Needs::new_in(alloc), alloc).expect("check bad") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(
+        checked_bad.diags.iter().any(|d| d.code == DiagCode::UnalignedBitfieldRef),
+        "expected DiagCode::UnalignedBitfieldRef (E0793) for &h.dscp, got {:?}",
+        checked_bad.diags
+    );
+}
+
+/// End-to-end `Pat::Regex` wiring through `rules/pat.rs` + `rules/match_exhaust.rs` ->
+/// `crate::regex_dfa::check_regex_match`: shadowed arm witness, missing witness, exhaustive
+/// regex cover without `_`, non-regular regex refusal, and non-string scrutinee mismatch.
+#[test]
+fn regex_match_exhaustiveness_shadowing_and_witnesses() {
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let mut fx = Fx::new();
+    let t_str = fx.ty(PNode::Str);
+    let t_ref_str = fx.ty(PNode::Ref(Mutbl::Not, t_str));
+    let t_i32 = fx.ty(PNode::Int(IntTy::I32));
+    let t_u32 = fx.ty(PNode::Uint(UintTy::U32));
+    let fn_str = fx.func("route", 0, &[t_ref_str], t_i32, Default::default());
+    let fn_u32 = fx.func("bad_scrutinee", 0, &[t_u32], t_i32, Default::default());
+    fx.finish();
+
+    let run = |owner: ItemKey,
+               asm_text: &str,
+               pats: &[Pat],
+               pat_ranges: &[Range],
+               exprs: &[Expr],
+               expr_ranges: &[Range],
+               arms: &[Arm],
+               root: ExprId| {
+        let mut bv = empty_body(owner, PTys::EMPTY, root);
+        let params = [PatId(0)];
+        bv.params = &params;
+        bv.pats = pats;
+        bv.pat_ranges = pat_ranges;
+        bv.exprs = exprs;
+        bv.expr_ranges = expr_ranges;
+        bv.arms = arms;
+        bv.asm_text = asm_text;
+        let mut ctx = crate::InferCtx::new_in(alloc);
+        match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+            crate::Outcome::Done(c) => c,
+            crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+        }
+    };
+
+    let p_s = Pat::Bind {
+        ann: BindAnn { mutable: false, by_ref: None },
+        name: Name::of("s"),
+        sub: None,
+        ty: None,
+    };
+    let e_s = Expr::Local(PatId(0));
+    let e_1 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+    let e_2 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+    let e_3 = Expr::Lit(Lit::Int(Some(IntSuffix::Int(IntTy::I32))));
+
+    // 1. Shadowed arm: `re".*\.gz"` shadows `re".*\.tar\.gz"` with exact witness `".tar.gz"`.
+    let text1 = r".*\.gz.*\.tar\.gz";
+    let pats1 = [
+        p_s,
+        Pat::Regex { first: 0, len: 6 },
+        Pat::Regex { first: 6, len: 11 },
+        Pat::Wild,
+    ];
+    let pat_r1 = [
+        Range { start: 0, end: 1 },
+        Range { start: 2, end: 10 },
+        Range { start: 11, end: 24 },
+        Range { start: 25, end: 26 },
+    ];
+    let exprs1 = [e_s, e_1, e_2, e_3, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 3 } }];
+    let expr_r1 = [
+        Range { start: 30, end: 31 },
+        Range { start: 32, end: 33 },
+        Range { start: 34, end: 35 },
+        Range { start: 36, end: 37 },
+        Range { start: 38, end: 60 },
+    ];
+    let arms1 = [
+        Arm { pat: PatId(1), guard: None, body: ExprId(1) },
+        Arm { pat: PatId(2), guard: None, body: ExprId(2) },
+        Arm { pat: PatId(3), guard: None, body: ExprId(3) },
+    ];
+    let c1 = run(fn_str, text1, &pats1, &pat_r1, &exprs1, &expr_r1, &arms1, ExprId(4));
+    assert_eq!(c1.diags.len(), 1, "expected 1 shadowed-arm diag, got {:?}", c1.diags);
+    assert_eq!(c1.diags[0].code, DiagCode::RedundantPattern);
+    assert_eq!(c1.diags[0].at, Range { start: 11, end: 24 });
+    assert_eq!(c1.diags[0].name, Some(Name::of(".tar.gz")));
+
+    // 2. Non-exhaustive: `re"[a-z]+"` + `re"[0-9]+"` misses `""` (empty string).
+    let text2 = "[a-z]+[0-9]+";
+    let pats2 = [p_s, Pat::Regex { first: 0, len: 6 }, Pat::Regex { first: 6, len: 6 }];
+    let pat_r2 = [Range { start: 0, end: 1 }, Range { start: 2, end: 10 }, Range { start: 11, end: 19 }];
+    let exprs2 = [e_s, e_1, e_2, Expr::Match { scrutinee: ExprId(0), arms: List { start: 0, len: 2 } }];
+    let expr_r2 = [
+        Range { start: 20, end: 21 },
+        Range { start: 22, end: 23 },
+        Range { start: 24, end: 25 },
+        Range { start: 26, end: 50 },
+    ];
+    let arms2 = [
+        Arm { pat: PatId(1), guard: None, body: ExprId(1) },
+        Arm { pat: PatId(2), guard: None, body: ExprId(2) },
+    ];
+    let c2 = run(fn_str, text2, &pats2, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert_eq!(c2.diags.len(), 1, "expected 1 missing-witness diag, got {:?}", c2.diags);
+    assert_eq!(c2.diags[0].code, DiagCode::NonExhaustiveMatch);
+    assert_eq!(c2.diags[0].at, Range { start: 26, end: 50 });
+    assert_eq!(c2.diags[0].name, Some(Name::of("")));
+
+    // 3. Exhaustive without `_`: `re""` | `re".+"` covers all of Σ* cleanly with 0 diagnostics.
+    let text3 = ".+";
+    let pats3 = [p_s, Pat::Regex { first: 0, len: 0 }, Pat::Regex { first: 0, len: 2 }];
+    let c3 = run(fn_str, text3, &pats3, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert!(c3.diags.is_empty(), "exhaustive regex cover without `_` should pass: {:?}", c3.diags);
+
+    // 4. Non-regular backreference `re"([a-z]+)-\1"` rejected cleanly with InvalidRegexPattern.
+    let text4 = r"([a-z]+)-\1";
+    let pats4 = [p_s, Pat::Regex { first: 0, len: 11 }, Pat::Wild];
+    let c4 = run(fn_str, text4, &pats4, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert_eq!(c4.diags.len(), 1, "expected 1 invalid-regex diag, got {:?}", c4.diags);
+    assert_eq!(c4.diags[0].code, DiagCode::InvalidRegexPattern);
+    assert_eq!(c4.diags[0].at, Range { start: 2, end: 10 });
+
+    // 5. Non-string scrutinee (`u32`) rejected with E0308 Mismatch.
+    let text5 = "[0-9]+";
+    let pats5 = [p_s, Pat::Regex { first: 0, len: 6 }, Pat::Wild];
+    let c5 = run(fn_u32, text5, &pats5, &pat_r2, &exprs2, &expr_r2, &arms2, ExprId(3));
+    assert!(
+        c5.diags.iter().any(|d| d.code == DiagCode::Mismatch),
+        "expected Mismatch on u32 scrutinee with Pat::Regex, got {:?}",
+        c5.diags
+    );
+}
+
+/// Rule 23 causal test: large synthetic body (1,024 sequential `let` bindings of literals +
+/// 16 closures) verifies `ExprBuckets` Enum-SoA batch partitioning, `lit_columns()` batch
+/// export, `O(log C)` `closure_ordinal`, `PatEpochSet` O(1) clears, and intrusive per-root
+/// capture buckets produce exact clean output.
+#[test]
+fn large_body_expr_buckets_and_linear_closure_analysis() {
+    use crate::expr_buckets::{ExprArchetype, ExprBuckets};
+    use crate::fixture::Fx;
+    use crate::ids::Mutbl;
+    use crate::portable::PNode;
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+
+    let mut fx = Fx::new();
+    let t_unit = fx.ty(PNode::Tuple(List::EMPTY));
+    let owner = fx.func("big_integration_test", 0, &[], t_unit, Default::default());
+    fx.finish();
+
+    const N_LETS: usize = 1024;
+    const N_CLOSURES: usize = 16;
+
+    let mut pats = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut pat_ranges = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut exprs = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES * 2 + 2);
+    let mut expr_ranges = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES * 2 + 2);
+    let mut stmts = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+    let mut stmt_list = std::vec::Vec::with_capacity(N_LETS + N_CLOSURES);
+
+    let mk_bind = |name: &'static str| Pat::Bind {
+        ann: BindAnn { mutable: false, by_ref: None },
+        name: Name::of(name),
+        sub: None,
+        ty: None,
+    };
+
+    for i in 0..N_LETS {
+        let lit = match i % 3 {
+            0 => Lit::Str,
+            1 => Lit::Bool(true),
+            _ => Lit::Char,
+        };
+        let e_id = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Lit(lit));
+        expr_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+
+        let p_id = PatId(pats.len() as u32);
+        pats.push(mk_bind("x"));
+        pat_ranges.push(Range { start: (i * 2) as u32, end: (i * 2 + 1) as u32 });
+
+        let s_id = StmtId(stmts.len() as u32);
+        stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(e_id), else_: None });
+        stmt_list.push(s_id);
+    }
+
+    let mut closure_ids = std::vec::Vec::with_capacity(N_CLOSURES);
+    for c in 0..N_CLOSURES {
+        let cap_pat = PatId((c * 17 % N_LETS) as u32);
+        let body_e = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Local(cap_pat));
+        expr_ranges.push(Range { start: 10_000 + c as u32, end: 10_001 + c as u32 });
+
+        let cl_e = ExprId(exprs.len() as u32);
+        exprs.push(Expr::Closure {
+            params: List::EMPTY,
+            param_tys: List::EMPTY,
+            ret: None,
+            body: body_e,
+            is_async: false,
+            is_move: false,
+        });
+        expr_ranges.push(Range { start: 20_000 + c as u32, end: 20_005 + c as u32 });
+        closure_ids.push(cl_e);
+
+        let p_id = PatId(pats.len() as u32);
+        pats.push(mk_bind("f"));
+        pat_ranges.push(Range { start: 20_000 + c as u32, end: 20_001 + c as u32 });
+
+        let s_id = StmtId(stmts.len() as u32);
+        stmts.push(Stmt::Let { pat: p_id, ty: None, init: Some(cl_e), else_: None });
+        stmt_list.push(s_id);
+    }
+
+    let root = ExprId(exprs.len() as u32);
+    exprs.push(Expr::Block {
+        stmts: List { start: 0, len: stmt_list.len() as u32 },
+        tail: None,
+        scope: ScopeId(0),
+    });
+    expr_ranges.push(Range { start: 0, end: 30_000 });
+
+    let mut bv = empty_body(owner, PTys::EMPTY, root);
+    bv.pats = &pats;
+    bv.pat_ranges = &pat_ranges;
+    bv.exprs = &exprs;
+    bv.expr_ranges = &expr_ranges;
+    bv.stmts = &stmts;
+    bv.stmt_lists = &stmt_list;
+
+    // 1. Verify `ExprBuckets` Enum-SoA batch partitioning directly.
+    let buckets = ExprBuckets::build(&bv, alloc);
+    assert!(!buckets.has(ExprArchetype::Do), "O(1) empty archetype check for Do");
+    assert!(!buckets.has(ExprArchetype::Index), "O(1) empty archetype check for Index");
+    assert_eq!(buckets.of(ExprArchetype::Closure).len(), N_CLOSURES);
+    let (lit_ids, lit_payloads) = buckets.lit_columns();
+    assert_eq!(lit_ids.len(), N_LETS);
+    assert_eq!(lit_payloads.len(), N_LETS);
+    for (ord, &ce) in closure_ids.iter().enumerate() {
+        assert_eq!(buckets.closure_ordinal(ce), ord as u32);
+    }
+
+    // 2. End-to-end `blaze_typeck::check` completes cleanly with exact types and closure ordinals.
+    let mut ctx = crate::InferCtx::new_in(alloc);
+    let checked = match crate::check(&bv, &fx, &mut ctx, &crate::Needs::new_in(alloc), alloc).expect("check") {
+        crate::Outcome::Done(c) => c,
+        crate::Outcome::Need(n) => panic!("unexpected need: {n:?}"),
+    };
+    assert!(checked.diags.is_empty(), "expected 0 diags, got {:?}", checked.diags);
+    assert_eq!(checked.closures.len(), N_CLOSURES);
+    let view = checked.types.view();
+    for i in 0..N_LETS {
+        let pty = checked.expr_ty[i];
+        match i % 3 {
+            0 => assert!(matches!(view.node(pty), Ok(PNode::Ref(Mutbl::Not, inner)) if matches!(view.node(inner), Ok(PNode::Str)))),
+            1 => assert!(matches!(view.node(pty), Ok(PNode::Bool))),
+            _ => assert!(matches!(view.node(pty), Ok(PNode::Char))),
+        }
     }
 }

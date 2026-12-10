@@ -42,6 +42,7 @@ mod fetch;
 mod fix;
 mod front_load;
 mod gc;
+mod git_replay;
 mod grant_spec;
 mod guarded;
 mod home;
@@ -54,6 +55,7 @@ mod macro_files;
 mod macros;
 mod multi_target;
 mod mcp_command;
+mod repl_command;
 mod probe_checker;
 mod proc_callers;
 mod proc_env;
@@ -65,6 +67,7 @@ mod proc_runner;
 mod names;
 mod native_image;
 mod native_runner_c;
+mod native_cc_cache;
 mod native_sysroot;
 mod script_modules;
 mod scripts;
@@ -72,6 +75,7 @@ mod sdk;
 mod shell_assets;
 mod not_checked;
 mod par_split;
+mod patch_command;
 mod peer;
 mod pgo_guard;
 mod pgo_sketch;
@@ -87,6 +91,7 @@ mod pkg_picker;
 mod pkg_selector;
 mod query_command;
 mod codemod_command;
+mod single_flight;
 // Remote GitHub repository checkout cache (`github:owner/repo[@rev]`, `https://github.com/...`).
 mod remote_checkout;
 // `--grant <parameter>=<scope>` as bstd's host's `(kind, name)` (run.md; D104 lane's finding).
@@ -125,7 +130,9 @@ mod single_file;
 mod source_io;
 mod source_tree;
 mod store;
+mod store_usage;
 mod sweep;
+mod sysroot_stream;
 // The sweep's change detection from the system's journal of changes (plan row S1).
 mod journal_sweep;
 // The journal's checkpoint: a certificate's places, so a no-op replays only what came since (D150).
@@ -156,6 +163,8 @@ mod work;
 mod check_command;
 mod ci_command;
 mod inspect_command;
+mod doctor_command;
+mod size_command;
 mod prove_command;
 mod engine_answer;
 mod engine_answer_rows;
@@ -224,7 +233,7 @@ pub(crate) const WINDOWS_EXPERIMENTAL_BANNER: &str =
 /// Machine-consumed and installer-hook commands (`__complete`, `rpc`, `mcp`, `toolchain`) stay clean.
 #[cfg_attr(all(not(windows), not(test)), expect(dead_code, reason = "called on Windows hosts and asserted in tests"))]
 pub(crate) fn show_windows_banner(subcommand: &str) -> bool {
-    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain")
+    !matches!(subcommand, "__complete" | "rpc" | "mcp" | "toolchain" | "sysroot")
 }
 
 /// The variable `name` of the command's environment as read at its edge (rule 75): `None`
@@ -275,6 +284,7 @@ pub(crate) fn user_home<'e>(env: Option<&'e bstd::env::Env>) -> Result<Option<&'
 #[derive(Debug)]
 pub enum CliError {
     Usage(&'static str),
+    CpuSlots(blaze_core::cpu_slots::SlotBackendError),
     /// Dynamic usage refusal from `bstd::cli::parse_in` (unknown flag/command,
     /// invalid value, missing value, or disallowed passthrough), kept inline without heap allocation.
     UsageText(blaze_own::fixed::FixedString<160>),
@@ -401,6 +411,8 @@ pub enum CliError {
     Env(blaze_own::Box<env_cmd::EnvCliError, blaze_own::Alloc<'static>>),
     /// `blaze self` failed (bin_shelf.rs). Boxed in the process heap (`CliError`'s size cap).
     SelfShelf(blaze_own::Box<bin_shelf::BinShelfError, blaze_own::Alloc<'static>>),
+    /// `blaze sysroot` failed (sysroot_stream.rs). Boxed in the process heap (`CliError`'s size cap).
+    Sysroot(blaze_own::Box<sysroot_stream::SysrootError, blaze_own::Alloc<'static>>),
     /// `run` or `test` could not start from the engine's answer (engine_start.rs).
     Start(engine_start::StartError),
     /// `blaze inspect` failed (inspect_command.rs). Boxed in the process heap (`CliError`'s size).
@@ -528,6 +540,8 @@ impl fmt::Display for CliError {
             CliError::Deploy(error) => write!(f, "{error}"),
             CliError::Env(error) => write!(f, "{error}"),
             CliError::SelfShelf(error) => write!(f, "{error}"),
+            CliError::Sysroot(error) => write!(f, "{error}"),
+            CliError::CpuSlots(error) => write!(f, "could not reserve CPU slots: {error}"),
             CliError::Interrupted(by) => write!(f, "interrupted by {}", by.name()),
             CliError::Signals(error) => write!(f, "command signal handler: {error}"),
         }
@@ -623,9 +637,10 @@ pub(crate) struct Flags<'a> {
     pub(crate) raw_grants: std::vec::Vec<&'a str>,
     /// The words after `--`: the program's own arguments.
     program: std::vec::Vec<&'a str>,
-    /// `--workers N`: at most N of a batch's tasks at once (default: one per core). For
-    /// measuring how the work scales; it never changes a record.
+    /// `--workers N`: at most N of a batch's tasks at once, within the power and CPU slot budget.
+    /// It never changes a record.
     workers: Option<core::num::NonZeroU32>,
+    pub(crate) power: blaze_core::cores::PowerMode,
     /// `--status-every <seconds>`: `engine-check` writes one line of where it stands to stderr
     /// each interval (engine_status.rs `line`).
     status_every: Option<core::num::NonZeroU32>,
@@ -677,12 +692,29 @@ pub(crate) struct Flags<'a> {
     pub(crate) jit: bool,
     /// `--aot-experimental`: opt-in experimental standalone AOT native executable export (`blaze build`).
     pub(crate) aot_experimental: bool,
+    /// `--incremental-link`: enable padded-slot + GOT incremental AOT linking even with `--release`.
+    pub(crate) incremental_link: bool,
     /// `--opt-all`: optimize all functions with the optimizing backend in `blaze build --aot-experimental` (default optimizes hot/PGO paths only).
     pub(crate) opt_all: bool,
+    /// `--slots <path>`: explicit baseline `.blaze-slots` sidecar for `blaze patch`.
+    pub(crate) patch_slots: Option<&'a str>,
+    /// `--overlay-out <path>`: explicit output `.bzov` overlay path for `blaze patch`.
+    pub(crate) patch_overlay_out: Option<&'a str>,
+    /// `--emit-only`: write the `BZOV01` overlay without launching `<target-bin>` (`blaze patch`).
+    pub(crate) patch_emit_only: bool,
+    /// `--no-activate-got`: do not activate GOT stubs in `<target-bin>` (`blaze patch`).
+    pub(crate) patch_no_activate_got: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
     /// `--bundle`: build a self-contained JIT executable.
     pub(crate) bundle: bool,
+    /// `--emit=jit|precompiled|bundle|standalone`: canonical build output mode ADT.
+    pub(crate) emit: Option<blaze_api::EmitMode>,
+    /// Link mode for `EmitMode::Standalone` (`Full` default on `--release`, `Incremental` on dev).
+    pub(crate) link_mode: Option<blaze_api::LinkMode>,
+    /// `--lto=thin|full`: LTO mode for `EmitMode::Standalone` (`Thin` default item-incremental,
+    /// `Full` whole-program LTO + ICF).
+    pub(crate) lto_mode: Option<blaze_api::LtoMode>,
     /// `--allow-unsafe`: allow `unsafe` code in capability-checked builds/runs/tests/checks.
     pub(crate) allow_unsafe: bool,
     /// `--from-source` / `--require-attested`: prebuilt policy for remote `blaze run` (`prebuilt_run.rs`).
@@ -749,6 +781,7 @@ impl<'a> Flags<'a> {
             raw_grants: std::vec::Vec::new(),
             program: std::vec::Vec::new(),
             workers: None,
+            power: blaze_core::cores::PowerMode::Auto,
             status_every: None,
             subcommand: "check",
             packages: std::vec::Vec::new(),
@@ -769,9 +802,17 @@ impl<'a> Flags<'a> {
             release: false,
             jit: false,
             aot_experimental: false,
+            incremental_link: false,
             opt_all: false,
+            patch_slots: None,
+            patch_overlay_out: None,
+            patch_emit_only: false,
+            patch_no_activate_got: false,
             compile_all: false,
             bundle: false,
+            emit: None,
+            link_mode: None,
+            lto_mode: None,
             allow_unsafe: false,
             prebuilt_policy: blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt,
             pgo_profile: None,
@@ -826,6 +867,7 @@ impl<'a> Flags<'a> {
             || self.remote_cache.is_some()
             || self.jit
             || self.aot_experimental
+            || self.lto_mode.is_some()
             || self.opt_all
             || self.compile_all
             || self.bundle
@@ -899,20 +941,29 @@ impl<'a> Flags<'a> {
             out.push_str(" --remote-cache");
             push_shell_arg(&mut out, url);
         }
-        if self.jit {
-            out.push_str(" --jit");
+        if let Some(emit) = self.emit {
+            out.push_str(" --emit=");
+            out.push_str(emit.cli_str());
+        } else {
+            if self.jit {
+                out.push_str(" --jit");
+            }
+            if self.aot_experimental {
+                out.push_str(" --aot-experimental");
+            }
+            if self.compile_all {
+                out.push_str(" --compile-all");
+            }
+            if self.bundle {
+                out.push_str(" --bundle");
+            }
         }
-        if self.aot_experimental {
-            out.push_str(" --aot-experimental");
+        if let Some(lto) = self.lto_mode {
+            out.push_str(" --lto=");
+            out.push_str(lto.as_str());
         }
         if self.opt_all {
             out.push_str(" --opt-all");
-        }
-        if self.compile_all {
-            out.push_str(" --compile-all");
-        }
-        if self.bundle {
-            out.push_str(" --bundle");
         }
         if self.live {
             out.push_str(" --live");
@@ -1029,7 +1080,11 @@ fn parse_flags<'a>(args: &'a Args, package: impl FnMut(&'a str)) -> Result<Flags
     parse_flags_in(args, &frame, package)
 }
 
-pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: impl FnMut(&'a str)) -> Result<Flags<'a>, CliError> {
+pub(crate) fn parse_flags_in<'a>(
+    args: &'a Args,
+    frame: &Frame,
+    mut package: impl FnMut(&'a str),
+) -> Result<Flags<'a>, CliError> {
     if args.len() <= 1 {
         return Ok(Flags::empty());
     }
@@ -1047,6 +1102,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     };
     let mut flags = Flags::empty();
     flags.subcommand = parsed.active_command().name;
+    if matches!(parsed.opt("stack-protector"), Some("strong" | "all")) {
+        return Err(CliError::Usage("--stack-protector=strong and --stack-protector=all require code-generation support that this command does not yet have"));
+    }
     let positionals = parsed.pre_passthrough_positionals();
     if positionals.len() > 1 {
         return Err(CliError::Usage("one checkout directory at most"));
@@ -1124,7 +1182,7 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("no-verify") {
         flags.no_verify = true;
     }
-    if parsed.flag("no-reflect-patches") {
+    if parsed.flag("no-reflect-patches") || parsed.flag("no-patches") {
         flags.no_reflect_patches = true;
     }
     for spec in parsed.opt_all("grants", frame).map_err(|_| CliError::Text { what: "cannot allocate grants list" })? {
@@ -1166,14 +1224,65 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if parsed.flag("aot-experimental") {
         flags.aot_experimental = true;
     }
+    if parsed.flag("incremental-link") {
+        flags.incremental_link = true;
+    }
     if parsed.flag("opt-all") {
         flags.opt_all = true;
+    }
+    flags.patch_slots = parsed.opt("slots");
+    flags.patch_overlay_out = parsed.opt("overlay-out");
+    if parsed.flag("emit-only") {
+        flags.patch_emit_only = true;
+    }
+    if parsed.flag("no-activate-got") {
+        flags.patch_no_activate_got = true;
     }
     if parsed.flag("compile-all") {
         flags.compile_all = true;
     }
     if parsed.flag("bundle") {
         flags.bundle = true;
+    }
+    if let Some(lto_raw) = parsed.opt("lto") {
+        let Some(lto) = blaze_api::LtoMode::parse(lto_raw) else {
+            return Err(CliError::Usage("invalid `--lto` mode (valid: `thin`, `full`)"));
+        };
+        flags.lto_mode = Some(lto);
+    }
+    if let Some(emit_raw) = parsed.opt("emit") {
+        let profile = if flags.release { blaze_api::Profile::Release } else { blaze_api::Profile::Dev };
+        let emit_mode = blaze_api::EmitMode::parse_cli_shorthand(emit_raw, profile)
+            .map_err(CliError::Usage)?;
+        if flags.jit || flags.compile_all || flags.bundle || flags.aot_experimental {
+            return Err(CliError::Usage(
+                "pass either `--emit=<mode>` or legacy `--jit`/`--compile-all`/`--bundle`/`--aot-experimental`, not both",
+            ));
+        }
+        let emit_mode = match emit_mode {
+            blaze_api::EmitMode::Standalone { link, lto } => {
+                let effective_lto = flags.lto_mode.unwrap_or(lto);
+                flags.aot_experimental = true;
+                flags.link_mode = Some(link);
+                flags.lto_mode = Some(effective_lto);
+                blaze_api::EmitMode::Standalone { link, lto: effective_lto }
+            }
+            blaze_api::EmitMode::Jit => {
+                flags.jit = true;
+                blaze_api::EmitMode::Jit
+            }
+            blaze_api::EmitMode::Precompiled => {
+                flags.jit = true;
+                flags.compile_all = true;
+                blaze_api::EmitMode::Precompiled
+            }
+            blaze_api::EmitMode::Bundle => {
+                flags.jit = true;
+                flags.bundle = true;
+                blaze_api::EmitMode::Bundle
+            }
+        };
+        flags.emit = Some(emit_mode);
     }
     if parsed.flag("allow-unsafe") {
         flags.allow_unsafe = true;
@@ -1230,6 +1339,9 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
     if let Some(word) = parsed.opt("block-scopes") {
         flags.block_scopes = blaze_scope::surface::BlockScopes::parse(word).ok_or_else(|| CliError::Usage("--block-scopes is bodies or modules"))?;
     }
+    if let Some(word) = parsed.opt("power") {
+        flags.power = parse_power(word)?;
+    }
     if let Some(word) = parsed.opt("workers") {
         let n = word.parse::<core::num::NonZeroU32>().map_err(|_| CliError::Usage("--workers takes a count of at least 1"))?;
         flags.workers = Some(n);
@@ -1253,6 +1365,66 @@ pub(crate) fn parse_flags_in<'a>(args: &'a Args, frame: &Frame, mut package: imp
         flags.names_oracle = engine_names::NamesOracle::Blocks;
     }
     Ok(flags)
+}
+
+pub(crate) fn parse_power(word: &str) -> Result<blaze_core::cores::PowerMode, CliError> {
+    match blaze_core::cores::PowerMode::parse(word) {
+        Some(mode) => Ok(mode),
+        None => Err(CliError::Usage("--power takes auto, eco, or max")),
+    }
+}
+
+pub(crate) struct SwarmWorkerLease {
+    pub(crate) workers: core::num::NonZeroU32,
+    _slots: Option<blaze_core::cpu_slots::MachineCpuSlots>,
+}
+
+pub(crate) fn acquire_swarm_workers(
+    cx: &Cx,
+    fs: &bstd::fs::Fs,
+    flags: &Flags<'_>,
+    host: &bstd::host::Host,
+    env: Option<&bstd::env::Env>,
+    home: Option<crate::store::HomeRoot<'_>>,
+) -> Result<SwarmWorkerLease, CliError> {
+    use blaze_core::cores;
+    use core::num::NonZeroU32;
+
+    if cx.is_simulated() {
+        let total = u32::try_from(host.cores().get()).unwrap_or(u32::MAX);
+        let workers = flags.workers.unwrap_or(NonZeroU32::new(total).unwrap_or(NonZeroU32::MIN));
+        return Ok(SwarmWorkerLease { workers, _slots: None });
+    }
+
+    let is_ci = env_var(env, "CI")?.is_some_and(|v| !v.is_empty());
+    let has_display = cfg!(target_os = "linux")
+        && (env_var(env, "DISPLAY")?.is_some_and(|v| !v.is_empty())
+            || env_var(env, "WAYLAND_DISPLAY")?.is_some_and(|v| !v.is_empty()));
+    let setting = cores::parse(env_var(env, cores::VAR)?.map(std::ffi::OsStr::new))
+        .map_err(|_| CliError::Usage("BLAZE_CORES takes all or a positive integer"))?;
+    let host_env = cores::detect_host_environment(host.cores(), is_ci, has_display);
+    let plan = blaze_core::cores::Cores::resolve_power(flags.power, host_env, setting);
+    let _ = blaze_core::cores::apply_power_plan(&plan);
+    let budget = NonZeroU32::new(u32::try_from(plan.budget.get()).unwrap_or(u32::MAX))
+        .unwrap_or(NonZeroU32::MIN);
+    let requested = flags.workers.unwrap_or(budget).min(budget);
+    if !cfg!(any(target_os = "macos", target_os = "linux", windows)) {
+        return Ok(SwarmWorkerLease { workers: requested, _slots: None });
+    }
+    let Some(home) = home else { return Err(CliError::Store(crate::store::StoreFailure::NoHome)) };
+    // Use the store's private directory opening before creating any lock files within it.
+    let _private_home = crate::store::Home::of(cx, fs, Some(home))?;
+    let path = home.format_subpath("", cx.frame());
+    let slots = blaze_core::cpu_slots::MachineCpuSlots::acquire_up_to(
+        std::path::Path::new(path.as_str()),
+        blaze_core::cpu_slots::SlotLimits {
+            max_slots: u32::try_from(host_env.total_cores.get()).unwrap_or(u32::MAX),
+            max_poll_rounds: 100,
+        },
+        requested,
+    )
+    .map_err(CliError::CpuSlots)?;
+    Ok(SwarmWorkerLease { workers: slots.count(), _slots: Some(slots) })
 }
 
 pub(crate) fn choice(word: &str) -> Result<Choice, CliError> {
@@ -1360,6 +1532,14 @@ fn set_versioned_process_name() {
 
 fn main() -> bstd::entry::Exit {
     blaze_proc_macro::host::maybe_run_worker_and_exit();
+    #[cfg(unix)]
+    if let Err(err) = blaze_launch_rt::overlay::maybe_apply_env_overlay() {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("error: BLAZE_OVERLAY startup patch refused: {err}\n"),
+        );
+        return bstd::entry::Exit(bstd::entry::Status(1));
+    }
     set_versioned_process_name();
     #[cfg(windows)]
     {
@@ -1683,14 +1863,27 @@ fn command(
     if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
-    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self")
+    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
     }
     env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
-    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why") {
-        let path = extract_manifest_path(args)?;
+    // Thin CLI wrapper for strict JSON specs: `blaze build '{...}'`, `blaze test '{...}'`,
+    // `blaze run '{...}'`, `blaze check '{...}'` decode strictly via `blaze-api` (refusing
+    // unknown fields with a crisp `FixBox` hint) and lower into the exact same command core.
+    let expanded_json_args = if matches!(spec.name, "check" | "build" | "run" | "test") {
+        match expand_json_spec_args(cx, spec.name, args, err, heap)? {
+            JsonSpecExpansion::Passthrough => None,
+            JsonSpecExpansion::Expanded(synth) => Some(synth),
+            JsonSpecExpansion::ReportedError => return Ok(Status::FAILED),
+        }
+    } else {
+        None
+    };
+    let effective_args = expanded_json_args.as_ref().unwrap_or(args);
+    let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why" | "patch") {
+        let path = extract_manifest_path(effective_args)?;
         if let Some(raw) = path {
             let _ = units::manifest_start_dir(raw, cx.frame())?;
         }
@@ -1699,19 +1892,21 @@ fn command(
         None
     };
     let _manifest_guard = units::ActiveManifestGuard::enter(manifest_path, heap.shared());
-    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test") {
-        extract_packages(args, cx.frame())
+    let selected_packages = if matches!(spec.name, "check" | "build" | "run" | "test" | "patch") {
+        extract_packages(effective_args, cx.frame())
     } else {
         Vec::new_in(cx.frame())
     };
     let _packages_guard = units::ActivePackagesGuard::enter(selected_packages.as_slice(), heap.shared());
-    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, args);
+    let _live_slot = live_slot::LiveSlotGuard::from_command_args(cx, fs, env, spec.name, effective_args);
     match spec.name {
         // `check` IS the execution engine (check_command.rs over engine_check.rs): one checker
         // (rule 30). `engine-check` is its alias in `BLAZE_APP`.
-        "check" => check_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "check" => check_command::run(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "ci" => ci_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "inspect" => inspect_command::run(cx, args, fs, out, err, heap),
+        "size" => size_command::run(cx, args, fs, env, out, heap),
+        "doctor" => doctor_command::run(cx, args, fs, env, &clock, out),
         "prove" => prove_command::run(cx, args, fs, out, err, heap),
         "why" => engine_check::why(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         // Hidden: the edit path's forward wake over the stored answer, dry (D187; engine_dry.rs).
@@ -1720,12 +1915,15 @@ fn command(
         "engine-keys" => engine_dry::run(cx, args, fs, env, host, rng, out, err, phases, heap, engine_dry::Mode::Keys),
         // `run` and `test` start from the engine's answer (engine_start.rs, D147): the engine's
         // check, then the program or the tests over what it stored.
-        "run" => own_process::with_fleet_origin(cx, args, fs, env, net, heap, || {
-            engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
+        "run" => own_process::with_fleet_origin(cx, effective_args, fs, env, net, heap, || {
+            engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Run)
         }),
-        "test" => engine_start::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
+        "test" => engine_start::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap, Command::Test),
         // The commands are `check`, `build`, `run` and `test` (1:1 with Cargo).
-        "build" => build::command(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "build" => build::command(cx, effective_args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "patch" => patch_command::command(cx, args, fs, env, net, host, rng, out, err, phases, heap),
+        // Primary typed relational & stateful REPL interface (`blaze repl` and `blaze eval`).
+        "repl" | "eval" => repl_command::run(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
         "explain" => explain(cx, args.get(2), out),
         // The checkout's state, and with `--store` the home's store, removed (clean.rs).
         "clean" => clean::run(cx, fs, env, args, host, rng, out, heap),
@@ -1742,7 +1940,14 @@ fn command(
             Ok(Status::OK)
         }
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
-        "store" => store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap),
+        "sysroot" => sysroot_stream::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
+        "store" => {
+            if args.get(2) == Some("publish") {
+                store::publish_command::run(cx, args, fs, env, &clock, host, rng, out, err, heap)
+            } else {
+                store_usage::run(cx, args, fs, env, out, heap)
+            }
+        }
         "peer" => peer::run(cx, args, fs, env, net, &clock, rng, out),
         "completions" => shell_assets::completions(cx, args, fs, env, out, heap),
         "man" => shell_assets::man(cx, args, fs, env, out, heap),
@@ -1766,6 +1971,135 @@ fn command(
             suggestion: bstd::cli::suggest_subcommand(&blaze_cli_spec::blaze_app::BLAZE_APP, sub),
         })),
     }
+}
+
+enum JsonSpecExpansion {
+    Passthrough,
+    Expanded(Args),
+    ReportedError,
+}
+
+/// Thin CLI adapter for strict inline JSON specs (`blaze build '{...}'`, `blaze test '{...}'`,
+/// `blaze run '{...}'`, `blaze check '{...}'`).
+///
+/// If the first non-flag positional argument starts with `{`, decodes strictly via `blaze-api`
+/// (refusing unknown keys and illegal enum combos with a crisp `FixBox` hint) and converts into
+/// canonical internal argv over the exact same command core.
+fn expand_json_spec_args(
+    cx: &Cx,
+    sub: &str,
+    args: &Args,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<JsonSpecExpansion, CliError> {
+    let Some(first_arg) = args.get(2) else {
+        return Ok(JsonSpecExpansion::Passthrough);
+    };
+    let trimmed = first_arg.trim_start();
+    if !trimmed.starts_with('{') {
+        return Ok(JsonSpecExpansion::Passthrough);
+    }
+    if args.len() > 3 {
+        emit_json_spec_fix_box(
+            cx,
+            err,
+            sub,
+            "inline JSON spec cannot be mixed with extra CLI flags; put all options inside the JSON object",
+            heap,
+        )?;
+        return Ok(JsonSpecExpansion::ReportedError);
+    }
+    let alloc = heap.alloc();
+    let argv_owned = match sub {
+        "build" => match blaze_api::decode_build_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "test" => match blaze_api::decode_test_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "run" => match blaze_api::decode_run_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        "check" => match blaze_api::decode_check_spec_json(trimmed, alloc) {
+            Ok(spec) => spec.to_cli_argv_in(alloc),
+            Err(e) => {
+                let msg = bstd::mem::format_in!(cx.frame(), "{e}");
+                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                return Ok(JsonSpecExpansion::ReportedError);
+            }
+        },
+        _ => return Ok(JsonSpecExpansion::Passthrough),
+    };
+    let mut slices: Vec<&str, &Frame> = Vec::with_capacity_in(argv_owned.len(), cx.frame());
+    for word in argv_owned.iter() {
+        slices.push(word.as_str());
+    }
+    let arg_list = bstd::args::ArgList::from_slices_in(slices.as_slice(), heap.shared());
+    Ok(JsonSpecExpansion::Expanded(Args::from_list(arg_list)))
+}
+
+fn emit_json_spec_fix_box(
+    cx: &Cx,
+    err: &Out,
+    sub: &str,
+    detail: &str,
+    heap: &'static blaze_own::Heap,
+) -> Result<(), CliError> {
+    use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
+
+    let example_json = match sub {
+        "build" => {
+            r#"blaze build '{"packages":["blaze-api"],"emit":"precompiled","profile":"release"}'"#
+        }
+        "test" => r#"blaze test '{"packages":["blaze-api"],"filter":"dst"}'"#,
+        "run" => r#"blaze run '{"packages":["demo"],"bin":"app","args":["--help"]}'"#,
+        _ => r#"blaze check '{"packages":["blaze-api"]}'"#,
+    };
+    let example_repl = match sub {
+        "build" => {
+            r#"blaze eval 'crates.rdeps("blaze-air").where(|c| !c.is_proc_macro).build(.{ emit: Precompiled, profile: Release })'"#
+        }
+        "test" => r#"blaze eval 'crates.named("blaze-*").test(.{ filter: "dst" })'"#,
+        _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,
+    };
+
+    err.line(cx, format_args!("error: invalid `{sub}` JSON spec: {detail}"))?;
+    let mut rendered = blaze_own::AString::new_in(heap.alloc());
+    let caps = if err.is_terminal() { Caps::RICH } else { Caps::LINES };
+    let options = [
+        FixOption {
+            label: "Pass a valid strict JSON spec (emit: jit | precompiled | bundle | standalone)",
+            file_hint: "",
+            command: example_json,
+            code_lines: &[],
+        },
+        FixOption {
+            label: "Or use Blaze's primary typed relational REPL (`blaze eval` / `blaze repl`)",
+            file_hint: "",
+            command: example_repl,
+            code_lines: &[],
+        },
+    ];
+    fix_box(&mut rendered, &FixBox { title: "fix", options: &options }, caps);
+    if !rendered.is_empty() {
+        err.write_all(cx, rendered.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Extracts `--manifest-path <PATH>` or `--manifest-path=<PATH>` from `args` before any `--`
@@ -1925,6 +2259,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                     argv.push("-p");
                     argv.push(pkg.as_str());
                 }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                }
                 Target::Bin { .. } => {
                     return Err(RpcPlanError {
                         code: "invalid_target",
@@ -1963,6 +2310,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                 Target::Package(pkg) => {
                     argv.push("-p");
                     argv.push(pkg.as_str());
+                }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
                 }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
@@ -2019,6 +2379,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                     argv.push("-p");
                     argv.push(pkg.as_str());
                 }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
+                }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
                         argv.push("-p");
@@ -2059,6 +2432,19 @@ fn rpc_plan<'r, 'a>(req: &'r blaze_api::ARequest<'a>, alloc: blaze_own::Alloc<'a
                 Target::Package(pkg) => {
                     argv.push("-p");
                     argv.push(pkg.as_str());
+                }
+                Target::Packages(pkgs) => {
+                    if pkgs.is_empty() {
+                        return Err(RpcPlanError {
+                            code: "invalid_target",
+                            path: Some("target.names"),
+                            message: "target kind `packages` requires at least one package name; use `workspace` for all packages",
+                        });
+                    }
+                    for pkg in pkgs.iter() {
+                        argv.push("-p");
+                        argv.push(pkg.as_str());
+                    }
                 }
                 Target::Bin { package, name } => {
                     if let Some(pkg) = package {
@@ -2216,6 +2602,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Store(_)
         | CliError::BuildId(_)
         | CliError::Pool(_)
+        | CliError::CpuSlots(_)
         | CliError::ProcAnswers(_)
         | CliError::Clean(_)
         | CliError::Gc(_)
@@ -3675,7 +4062,11 @@ mod tests {
         use blaze_proc_macro::hook::ComptimePatch;
 
         for sub in ["check", "build", "run", "test"] {
-            for (extra, expected) in [(None, ComptimePatch::On), (Some("--no-reflect-patches"), ComptimePatch::Off)] {
+            for (extra, expected) in [
+                (None, ComptimePatch::On),
+                (Some("--no-reflect-patches"), ComptimePatch::Off),
+                (Some("--no-patches"), ComptimePatch::Off),
+            ] {
                 let mut world = SimWorld::new(1, Limits::USUAL);
                 world.args = ["blaze", sub].into_iter().chain(extra).map(Into::into).collect();
                 let args = Io::simulated(world).need_args().expect("args");
@@ -4115,6 +4506,7 @@ mod tests {
         assert_eq!(parse_rerun(&["blaze", "test"]), "test");
         assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
         assert_eq!(parse_rerun(&["blaze", "check", "--no-reflect-patches"]), "check --no-reflect-patches");
+        assert_eq!(parse_rerun(&["blaze", "check", "--no-patches"]), "check --no-reflect-patches");
         assert_eq!(
             parse_rerun(&["blaze", "test", "-p", "grep", "-p", "ignore", "--", "my_test"]),
             "test -p grep -p ignore -- my_test"
@@ -4151,5 +4543,154 @@ mod tests {
         } else {
             assert_eq!(resolved, Some(""));
         }
+    }
+
+    #[test]
+    fn cli_emit_shorthand_and_inline_json_build_spec_with_fix_box() {
+        let heap = blaze_own::testing::heap();
+        let make_args = |argv: &[&str]| -> Args {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = argv.iter().map(|&s| s.into()).collect();
+            Io::simulated(world).need_args().expect("args")
+        };
+
+        // 1. `--emit=jit|precompiled|bundle|standalone` maps 1-to-1 into Flags without flag soup.
+        let pre_args = make_args(&["blaze", "build", "--emit=precompiled", "-p", "blaze-api"]);
+        let pre = flags(&pre_args).expect("--emit=precompiled");
+        assert_eq!(pre.emit, Some(blaze_api::EmitMode::Precompiled));
+        assert!(pre.jit && pre.compile_all && !pre.aot_experimental && !pre.bundle);
+        let frame = Frame::with_reserve(1 << 16, bstd::mem::Tag::Other).expect("frame");
+        let pre_rerun = pre.rerun_command_in(&frame);
+        assert!(pre_rerun.contains("--emit=precompiled"), "{pre_rerun}");
+        assert!(!pre_rerun.contains("--compile-all"), "{pre_rerun}");
+
+        let bdl_args = make_args(&["blaze", "build", "--emit=bundle", "-p", "blaze-cli"]);
+        let bdl = flags(&bdl_args).expect("--emit=bundle");
+        assert_eq!(bdl.emit, Some(blaze_api::EmitMode::Bundle));
+        assert!(bdl.jit && bdl.bundle && !bdl.aot_experimental);
+
+        let sa_dev_args = make_args(&["blaze", "build", "--emit=standalone"]);
+        let sa_dev = flags(&sa_dev_args).expect("--emit=standalone dev");
+        assert_eq!(
+            sa_dev.emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Incremental,
+                lto: blaze_api::LtoMode::Thin,
+            })
+        );
+        assert!(sa_dev.aot_experimental);
+        assert_eq!(sa_dev.link_mode, Some(blaze_api::LinkMode::Incremental));
+        assert_eq!(sa_dev.lto_mode, Some(blaze_api::LtoMode::Thin));
+
+        let sa_rel_args = make_args(&["blaze", "build", "--emit=standalone", "--release"]);
+        let sa_rel = flags(&sa_rel_args).expect("--emit=standalone --release");
+        assert_eq!(
+            sa_rel.emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Thin,
+            })
+        );
+        assert_eq!(sa_rel.link_mode, Some(blaze_api::LinkMode::Full));
+        assert_eq!(sa_rel.lto_mode, Some(blaze_api::LtoMode::Thin));
+
+        let sa_full_lto_args = make_args(&["blaze", "build", "--emit=standalone", "--release", "--lto=full"]);
+        let sa_full_lto = flags(&sa_full_lto_args).expect("--emit=standalone --release --lto=full");
+        assert_eq!(
+            sa_full_lto.emit,
+            Some(blaze_api::EmitMode::Standalone {
+                link: blaze_api::LinkMode::Full,
+                lto: blaze_api::LtoMode::Full,
+            })
+        );
+        assert_eq!(sa_full_lto.lto_mode, Some(blaze_api::LtoMode::Full));
+        let sa_full_rerun = sa_full_lto.rerun_command_in(&frame);
+        assert!(sa_full_rerun.contains("--lto=full"), "{sa_full_rerun}");
+
+        let bad_lto_args = make_args(&["blaze", "build", "--emit=standalone", "--lto=ultra"]);
+        match flags(&bad_lto_args) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("invalid --lto must be refused strictly"),
+            Err(err) => panic!("unexpected error for invalid --lto: {err}"),
+        }
+
+        // Mixing `--emit=...` with legacy `--aot-experimental` / `--compile-all` is refused!
+        let mix1 = make_args(&["blaze", "build", "--emit=jit", "--aot-experimental"]);
+        match flags(&mix1) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("mixing --emit=jit and --aot-experimental must be refused"),
+            Err(err) => panic!("unexpected error for mix1: {err}"),
+        }
+        let mix2 = make_args(&["blaze", "build", "--emit=standalone", "--compile-all"]);
+        match flags(&mix2) {
+            Err(CliError::Usage(_)) => {}
+            Ok(_) => panic!("mixing --emit=standalone and --compile-all must be refused"),
+            Err(err) => panic!("unexpected error for mix2: {err}"),
+        }
+
+        // 2. Positional `{...}` strict JSON spec expansion + FixBox rejection on unknown keys.
+        let world = SimWorld::new(1, Limits::USUAL);
+        let io = Io::simulated(world);
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let err_out = io.need_err().expect("err");
+
+        let valid_args = make_args(&[
+            "blaze",
+            "build",
+            r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release"}"#,
+        ]);
+        match expand_json_spec_args(&cx, "build", &valid_args, &err_out, heap).expect("expand valid") {
+            JsonSpecExpansion::Expanded(synth) => {
+                let parsed = flags(&synth).expect("expanded BuildSpec args must parse cleanly");
+                assert_eq!(parsed.emit, Some(blaze_api::EmitMode::Precompiled));
+                assert!(parsed.release);
+                assert_eq!(parsed.packages, vec!["blaze-api", "blaze-repl"]);
+            }
+            _ => panic!("expected Expanded for valid BuildSpec JSON"),
+        }
+
+        let standalone_full_json = make_args(&[
+            "blaze",
+            "build",
+            r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
+        ]);
+        match expand_json_spec_args(&cx, "build", &standalone_full_json, &err_out, heap)
+            .expect("expand standalone full json")
+        {
+            JsonSpecExpansion::Expanded(synth) => {
+                let parsed = flags(&synth).expect("expanded standalone full args must parse cleanly");
+                assert_eq!(
+                    parsed.emit,
+                    Some(blaze_api::EmitMode::Standalone {
+                        link: blaze_api::LinkMode::Full,
+                        lto: blaze_api::LtoMode::Full,
+                    })
+                );
+                assert_eq!(parsed.lto_mode, Some(blaze_api::LtoMode::Full));
+                assert!(parsed.release);
+            }
+            _ => panic!("expected Expanded for valid standalone full BuildSpec JSON"),
+        }
+
+        let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);
+        let outcome = expand_json_spec_args(&cx, "build", &bad_args, &err_out, heap).expect("bad json");
+        assert!(matches!(outcome, JsonSpecExpansion::ReportedError));
+        let rendered_err = std::string::String::from_utf8(
+            io.script(|host| host.err.clone()).expect("a simulated host"),
+        )
+        .expect("UTF-8");
+        assert!(rendered_err.contains("invalid `build` JSON spec"), "{rendered_err}");
+        assert!(rendered_err.contains("blaze eval"), "{rendered_err}");
+
+        // 3. `Target::Packages` in `rpc_plan` dispatches ONE batched invocation with multiple `-p`.
+        let alloc = heap.alloc();
+        let multi = blaze_api::decode_request_json(
+            r#"{"cmd":"check","target":{"kind":"packages","names":["blaze-api","blaze-repl"]}}"#,
+            alloc,
+        )
+        .expect("decode multi-package check");
+        let plan = rpc_plan(&multi, alloc).expect("plan multi-package check");
+        assert!(plan.argv.as_slice().windows(2).any(|w| w == ["-p", "blaze-api"]));
+        assert!(plan.argv.as_slice().windows(2).any(|w| w == ["-p", "blaze-repl"]));
     }
 }

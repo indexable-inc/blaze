@@ -188,12 +188,15 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 name = "blaze-air"
 version = "0.0.0"
 dependencies = [
+ "blaze-c",
+ "blaze-c-front",
  "blaze-emit",
  "blaze-format",
  "blaze-ids",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
+ "blaze-sfi-verify",
  "blaze-sim",
  "blaze-tier",
  "blaze-zir",
@@ -264,6 +267,27 @@ version = "0.0.0"
 dependencies = [
  "blaze-own",
  "blaze-text",
+]
+
+[[package]]
+name = "blaze-c"
+version = "0.0.0"
+dependencies = [
+ "blaze-format-core",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-own",
+]
+
+[[package]]
+name = "blaze-c-front"
+version = "0.0.0"
+dependencies = [
+ "blaze-c",
+ "blaze-hash",
+ "blaze-ids",
+ "blaze-own",
 ]
 
 [[package]]
@@ -870,6 +894,7 @@ dependencies = [
 name = "blaze-manifest"
 version = "0.0.0"
 dependencies = [
+ "blaze-c",
  "blaze-cond",
  "blaze-data",
  "blaze-glob",
@@ -1006,6 +1031,14 @@ name = "blaze-reclaim"
 version = "0.0.0"
 dependencies = [
  "blaze-check",
+]
+
+[[package]]
+name = "blaze-regex"
+version = "0.0.0"
+dependencies = [
+ "blaze-hex",
+ "blaze-own",
 ]
 
 [[package]]
@@ -1291,6 +1324,7 @@ dependencies = [
  "blaze-pqc",
  "blaze-radix",
  "blaze-reclaim",
+ "blaze-regex",
  "blaze-report",
  "blaze-rng",
  "blaze-roots",

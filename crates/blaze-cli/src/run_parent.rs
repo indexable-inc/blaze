@@ -1662,17 +1662,21 @@ pub(crate) struct Tally {
     pub make_ns: u64,
     pub verify_ns: u64,
     pub need_serve_ns: u64,
+    /// Placed rows whose verified content key was absent from CAS (e.g. evicted by disk-cap GC)
+    /// and recovered cleanly via recomputation instead of wedging the store.
+    pub placed_evicted: u64,
 }
 
 impl fmt::Display for Tally {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{} compiled · {} cached ({} reached{})",
-            blaze_report::ui::fmt_count(self.made as u64),
-            blaze_report::ui::fmt_count(self.found as u64),
-            blaze_report::ui::fmt_count(self.reached as u64),
+            "{} compiled · {} cached ({} reached{}{})",
+            blaze_report::ui::fmt_count(u64::try_from(self.made).unwrap_or(u64::MAX)),
+            blaze_report::ui::fmt_count(u64::try_from(self.found).unwrap_or(u64::MAX)),
+            blaze_report::ui::fmt_count(u64::try_from(self.reached).unwrap_or(u64::MAX)),
             if self.unkeyed > 0 { std::format!(", {} unkeyed", self.unkeyed) } else { std::string::String::new() },
+            if self.placed_evicted > 0 { std::format!(", {} evicted-placed recovered", self.placed_evicted) } else { std::string::String::new() },
         )
     }
 }
@@ -2382,6 +2386,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             placed,
             ahead,
             told,
+            tally,
             in_flight,
             next_flight_seq,
             unknown_probes,
@@ -2397,7 +2402,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let mut row = started.walk.row_of(&code);
 
         // 1. Step placed rows on the way (already verified for today's run, Rule 74) directly
-        // from their verified `CodeKey` with zero `verify_instance` until `code` is reached.
+        // from their verified `CodeKey` with zero `verify_instance` until `code` is reached;
+        // if a placed entry was evicted from CAS, self-heal by recomputing it cleanly.
         let mut at = 0usize;
         while row.is_none() && at < started.walk.len() {
             if started.walk.how(at) == How::Waiting
@@ -2407,11 +2413,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     at += 1;
                     continue;
                 };
-                let sym = started.walk.symbol(r).0;
-                started
-                    .walk
-                    .step_placed::<RunError>(r, placed_key, &**store, front.form(), MOST_WALKED, &mut started.scratch)
-                    .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
                 row = started.walk.row_of(&code);
             }
             at += 1;
@@ -2433,8 +2435,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 let placed_key = Cleared::placed(&started.walk, placed.as_slice(), at)
                     .and_then(|cleared| cleared.into_placed_parts().2);
                 if let Some(key) = placed_key {
-                    started.walk.step_placed::<RunError>(at, key, &**store, front.form(), MOST_WALKED, &mut started.scratch)
-                        .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                    step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, at, key)?;
                 } else {
                     let tabled = started.walk.tabled(at);
                     let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, at, tabled);
@@ -2930,7 +2931,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     continue;
                 };
                 steps += 1;
-                if let Err(why) = started.walk.step_placed::<RunError>(
+                let rsym = started.walk.symbol(r).0;
+                match started.walk.step_placed::<RunError>(
                     r,
                     placed_key,
                     &*self.store,
@@ -2938,7 +2940,14 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     MOST_WALKED,
                     &mut started.scratch,
                 ) {
-                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                    Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                    Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                        remove_placed(&mut self.placed, rsym);
+                        self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                    }
+                    Err(why) => {
+                        bstd::error::ignored(why, Ignore::SpeculativePrewarm);
+                    }
                 }
             }
             placed_at += 1;
@@ -3028,7 +3037,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                                     continue;
                                 };
                                 steps += 1;
-                                if let Err(why) = started.walk.step_placed::<RunError>(
+                                let rsym = started.walk.symbol(r).0;
+                                match started.walk.step_placed::<RunError>(
                                     r,
                                     placed_key,
                                     &*self.store,
@@ -3036,10 +3046,17 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                                     MOST_WALKED,
                                     &mut started.scratch,
                                 ) {
-                                    bstd::error::ignored(why, Ignore::SpeculativePrewarm);
-                                } else {
-                                    with alloc = alloc {
-                                        expand_queue.push(r);
+                                    Ok(body_ids::PlacedStep::Stepped(_)) => {
+                                        with alloc = alloc {
+                                            expand_queue.push(r);
+                                        }
+                                    }
+                                    Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                                        remove_placed(&mut self.placed, rsym);
+                                        self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                                    }
+                                    Err(why) => {
+                                        bstd::error::ignored(why, Ignore::SpeculativePrewarm);
                                     }
                                 }
                                 continue;
@@ -3413,7 +3430,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if symbols.is_empty() {
             return Ok(out);
         }
-        let Lazy { front, folder, store, builder, alloc: lazy_alloc, started, ahead, .. } = self;
+        let Lazy { front, folder, store, builder, alloc: lazy_alloc, started, ahead, tally, .. } = self;
         let started = ensure(started, front, *lazy_alloc)?;
         let personality = started.start.head().personality;
         let builder = *builder;
@@ -3447,14 +3464,20 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         at += 1;
                         continue;
                     };
-                    let _ = started.walk.step_placed::<RunError>(
+                    match started.walk.step_placed::<RunError>(
                         row,
                         placed_key,
                         &**store,
                         front.form(),
                         MOST_WALKED,
                         &mut started.scratch,
-                    );
+                    ) {
+                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                            tally.placed_evicted = tally.placed_evicted.saturating_add(1);
+                        }
+                        Err(why) => bstd::error::ignored(why, Ignore::SpeculativeOverlay),
+                    }
                 }
                 at += 1;
             }
@@ -3883,14 +3906,22 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         at += 1;
                         continue;
                     };
-                    let _ = started.walk.step_placed::<RunError>(
+                    let rsym = started.walk.symbol(r).0;
+                    match started.walk.step_placed::<RunError>(
                         r,
                         placed_key,
                         &*self.store,
                         self.front.form(),
                         MOST_WALKED,
                         &mut started.scratch,
-                    );
+                    ) {
+                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                            remove_placed(&mut self.placed, rsym);
+                            self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                        }
+                        Err(why) => bstd::error::ignored(why, Ignore::OptTierUp),
+                    }
                 }
                 at += 1;
             }
@@ -3983,7 +4014,8 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         at += 1;
                         continue;
                     };
-                    if let Err(why) = started.walk.step_placed::<RunError>(
+                    let rsym = started.walk.symbol(r).0;
+                    match started.walk.step_placed::<RunError>(
                         r,
                         placed_key,
                         &*self.store,
@@ -3991,8 +4023,16 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         MOST_WALKED,
                         &mut started.scratch,
                     ) {
-                        bstd::error::ignored(why, Ignore::OptTierUp);
-                        return None;
+                        Ok(body_ids::PlacedStep::Stepped(_)) => {}
+                        Ok(body_ids::PlacedStep::Evicted { .. }) => {
+                            remove_placed(&mut self.placed, rsym);
+                            self.tally.placed_evicted = self.tally.placed_evicted.saturating_add(1);
+                            return None;
+                        }
+                        Err(why) => {
+                            bstd::error::ignored(why, Ignore::OptTierUp);
+                            return None;
+                        }
                     }
                 }
                 at += 1;
@@ -4082,6 +4122,14 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.placed(groups);
     }
 
+    /// Appends the CAS key of every currently-placed code row (`self.placed`) into `out` so
+    /// `keep_program` and `keep_warm_boot_image_with_placed` keep them reachable under GC.
+    pub(crate) fn collect_placed_code_keys<A: Allocator>(&self, out: &mut std::vec::Vec<blaze_cas::Key, A>) {
+        for &(_, _, key) in self.placed.iter() {
+            out.push(blaze_cas::Key(key.0));
+        }
+    }
+
     /// `groups` placed ahead from today's start list: each code row's symbol among the placed
     /// with the list's proof (the walk steps such a row only to reach a callee), each datum's
     /// among the statics told (a later record reaching it sends it again never), each row
@@ -4120,6 +4168,84 @@ impl<F: Front, D: Folder> crate::run_fault::Places for Lazy<'_, '_, F, D> {
     fn item(&mut self, item: ItemKey) -> crate::run_fault::Named {
         let maker = self.started.as_ref().and_then(|started| started.heavy.as_ref()).map(|heavy| &heavy.maker);
         self.front.named(maker, item, &[])
+    }
+}
+
+/// Removes `sym` from the sorted `placed` table while preserving sort order.
+fn remove_placed<A: Allocator>(placed: &mut Vec<([u8; 32], Runnable, CodeKey), A>, sym: [u8; 32]) {
+    if let Ok(pos) = placed.binary_search_by_key(&sym, |p| p.0) {
+        let _ = placed.remove_shift(pos);
+    }
+}
+
+/// Steps a placed row from its verified `placed_key` (Rule 74 `verify-once`, zero
+/// `verify_instance`). If the entry is absent from CAS (e.g. evicted by disk-cap GC), evicts
+/// the stale entry from `placed`, bumps `tally.placed_evicted`, and recomputes the row cleanly
+/// via [`Walk::one`] so its declared callees are expanded and the missing CAS entry self-heals.
+#[expect(clippy::too_many_arguments, reason = "placed-row self-healing step needs the walk, store, front end, builder, and tally")]
+fn step_placed_or_recompute<'a, F: Front>(
+    started: &mut Started<'a, F::Start, F::Ids, F::Maker>,
+    placed: &mut AVec<'a, ([u8; 32], Runnable, CodeKey)>,
+    front: &mut F,
+    store: &mut dyn CodeStore,
+    builder: &Builder,
+    tally: &mut Tally,
+    row: usize,
+    placed_key: CodeKey,
+) -> Result<(), ParentError> {
+    let sym = started.walk.symbol(row).0;
+    match started
+        .walk
+        .step_placed::<RunError>(row, placed_key, store, front.form(), MOST_WALKED, &mut started.scratch)
+        .map_err(|why| ParentError::Walk { symbol: sym, why })?
+    {
+        body_ids::PlacedStep::Stepped(_) => Ok(()),
+        body_ids::PlacedStep::Evicted { .. } => {
+            remove_placed(placed, sym);
+            tally.placed_evicted = tally.placed_evicted.saturating_add(1);
+            let tabled = started.walk.tabled(row);
+            let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
+            let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
+            let cleared = Cleared::gated(&started.walk, &heavy_ref.ids, row)?;
+            let (WalkRow(r), proof) = cleared.into_parts();
+            front.set_local_enclosers(&mut heavy_ref.maker, enclosers);
+            let stepped = crate::code_pool::CodePool::walk_one(
+                &mut started.walk,
+                r,
+                &heavy_ref.ids,
+                store,
+                builder,
+                &builder.producer,
+                &mut heavy_ref.maker,
+                &proof,
+                front.form(),
+                MOST_WALKED,
+                &mut started.scratch,
+            )
+            .map_err(|why| ParentError::Walk { symbol: sym, why })?
+            .stepped;
+            match stepped {
+                body_ids::Stepped::Found(_) => {}
+                body_ids::Stepped::Made(key) => {
+                    tally.made = tally.made.saturating_add(1);
+                    front.record_made(
+                        &mut heavy_ref.maker,
+                        &heavy_ref.ids,
+                        CodeSymbol(sym),
+                        tabled,
+                        started.walk.name(r),
+                        started.scratch.made(),
+                        key,
+                        builder,
+                    );
+                }
+                body_ids::Stepped::Unkeyed(_) => {
+                    tally.made = tally.made.saturating_add(1);
+                    tally.unkeyed = tally.unkeyed.saturating_add(1);
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -4622,11 +4748,7 @@ impl<F: Front, D: Folder> Resolve for Lazy<'_, '_, F, D> {
                     at += 1;
                     continue;
                 };
-                let sym = started.walk.symbol(r).0;
-                started
-                    .walk
-                    .step_placed::<RunError>(r, placed_key, &**store, front.form(), MOST_WALKED, &mut started.scratch)
-                    .map_err(|why| ParentError::Walk { symbol: sym, why })?;
+                step_placed_or_recompute(started, placed, front, &mut **store, &builder, tally, r, placed_key)?;
                 row = started.walk.row_of(&code);
             }
             at += 1;

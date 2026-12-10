@@ -27,9 +27,6 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-extern crate std;
-
 pub mod compute_gpu;
 pub mod compute_lir;
 pub mod compute_lower;

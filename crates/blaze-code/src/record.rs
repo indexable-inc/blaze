@@ -67,6 +67,18 @@ pub enum Space {
 }
 
 impl Space {
+    /// The tag stored in a record.
+    pub(crate) const fn byte(self) -> u8 {
+        match self {
+            Space::Func => 0,
+            Space::Static => 1,
+            Space::Vtable => 2,
+            Space::Tls => 3,
+            Space::Outside => 4,
+            Space::WeakOutside => 5,
+        }
+    }
+
     const ALL: [Space; 6] = [Space::Func, Space::Static, Space::Vtable, Space::Tls, Space::Outside, Space::WeakOutside];
 
     pub fn from_byte(byte: u8) -> Option<Space> {
@@ -236,7 +248,7 @@ pub struct Subject {
 impl Subject {
     /// The discriminants kept.
     pub fn shown(&self) -> &[u64] {
-        &self.discriminants[..(self.count as usize).min(SUBJECT_SHOWN)]
+        &self.discriminants[..usize::try_from(self.count).unwrap_or(usize::MAX).min(SUBJECT_SHOWN)]
     }
 }
 

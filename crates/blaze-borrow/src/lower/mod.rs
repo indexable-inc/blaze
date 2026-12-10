@@ -1018,6 +1018,10 @@ enum Task {
     /// A struct update's base is a `Cover::Above` captured place whose taken fields are held
     /// directly in the closure's projected environment (`struct_base_from_env`).
     StructBaseEnv(ExprId, ExprId),
+    /// One spread base of a multi-spread record literal (`.{ ..a, ..b, c: 3 }`), its value on
+    /// the stack: replaced by only the target fields won by spread index `u32`
+    /// (`record_spread_base`).
+    RecordSpreadBase(ExprId, u32),
     /// A base-less struct expression's defaulted fields (`S { a: 1, .. }`): one constant
     /// operand per field it takes from its defaults (`field_defaults`).
     FieldDefaults(ExprId),
@@ -1386,6 +1390,10 @@ struct Lower<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule = one_
     copy_inline: [core::cell::Cell<(u32, u8)>; INLINE_MEMO],
     drop_inline: [core::cell::Cell<(u32, u8)>; INLINE_MEMO],
     npos_inline: [core::cell::Cell<(u32, u32)>; INLINE_MEMO],
+    /// Lazy single-pass `ExprId -> direct parent ExprId` table (`u32::MAX` = no parent),
+    /// built once on demand in `O(exprs)` so closure expectation & write-order walks take
+    /// `O(depth)` instead of `O(exprs * depth)`.
+    expr_parents: core::cell::OnceCell<Vec<u32, A>>,
     /// Per pattern: the flow local of a binding (`Dense` for top-level, `Sparse` for nested).
     pat_local: PatLocals<A>,
     local_ty: Vec<TyD, A>,
@@ -1585,6 +1593,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             copy_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, 0u8))),
             drop_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, 0u8))),
             npos_inline: core::array::from_fn(|_| core::cell::Cell::new((u32::MAX, u32::MAX))),
+            expr_parents: core::cell::OnceCell::new(),
             pat_local,
             local_ty: Vec::new_in(alloc),
             local_origs: Vec::new_in(alloc),
@@ -5996,6 +6005,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             Task::FieldDone(e) => self.field_done(e),
             Task::StructBase(e) => self.struct_base(e),
             Task::StructBaseEnv(e, b) => self.struct_base_from_env(e, b),
+            Task::RecordSpreadBase(e, spread_idx) => self.record_spread_base(e, spread_idx),
             Task::FieldDefaults(e) => {
                 self.field_defaults(e);
                 Ok(())
@@ -6618,6 +6628,35 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     Some(a) => a,
                     None => return self.refuse(Form::Malformed, e),
                 };
+                if let Some(spreads) = blaze_typeck::zir::multi_spread_bases(body, e, base) {
+                    // Multi-spread structural record literal (`.{ ..a, ..b, c: 3 }`): evaluate
+                    // explicit written fields first (settling each before spreads run), then each
+                    // spread base once in left-to-right order, projecting only the target fields
+                    // won by that spread so overridden fields on earlier place bases stay unmoved.
+                    let winners = self.multi_spread_winners(e, fs, spreads)?;
+                    let Ok(fs_len) = u32::try_from(fs.len()) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    let Ok(win_len) = u32::try_from(winners.len()) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    let Some(n) = fs_len.checked_add(win_len) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    self.tasks.push(Task::AggDone(e, n));
+                    for (k, &spread_expr) in spreads.iter().enumerate().rev() {
+                        let Ok(k32) = u32::try_from(k) else {
+                            return self.refuse(Form::Malformed, e);
+                        };
+                        self.tasks.push(Task::RecordSpreadBase(e, k32));
+                        self.tasks.push(Task::Eval(spread_expr, false));
+                    }
+                    for f in fs.iter().rev() {
+                        self.tasks.push(Task::Settle(f.expr));
+                        self.tasks.push(Task::Eval(f.expr, false));
+                    }
+                    return Ok(());
+                }
                 // A struct update (`S { a: x, ..base }`, the Reference, "Functional update
                 // syntax"): the written fields in source order, then the base as a place, then
                 // one operand per field the update takes from it (`Checked::fru_fields`), each
@@ -6627,13 +6666,18 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 // A base-less `S { a: 1, .. }` (RFC 3681): each unwritten field is its default,
                 // a constant (`Checked::default_fields`): a value of no place, no borrow and no
                 // move; its operand is a constant of the field's type (`fru_fields` row).
+                let default_count = match base {
+                    blaze_typeck::StructBase::Expr(_) => 0,
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => {
+                        self.ck.default_fields_of(e).0.len() as u32
+                    }
+                };
                 let n = match base {
                     blaze_typeck::StructBase::Expr(_) => fs.len() as u32 + self.ck.fru_fields_of(e).0.len() as u32,
-                    blaze_typeck::StructBase::Defaults => fs.len() as u32 + self.ck.default_fields_of(e).0.len() as u32,
-                    blaze_typeck::StructBase::None => fs.len() as u32,
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => fs.len() as u32 + default_count,
                 };
                 self.tasks.push(Task::AggDone(e, n));
-                if base == blaze_typeck::StructBase::Defaults {
+                if default_count > 0 {
                     self.tasks.push(Task::FieldDefaults(e));
                 }
                 if let Some(b) = base.expr() {
@@ -6853,7 +6897,8 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 | Pat::NegLit(_)
                 | Pat::Path(_)
                 | Pat::Or { .. }
-                | Pat::Range { .. } => {}
+                | Pat::Range { .. }
+                | Pat::Regex { .. } => {}
             }
         }
         Ok(false)
@@ -8229,7 +8274,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                         pats.push(f.pat);
                     }
                 }
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(used_locals.iter().all(|p| bound_pats.scan_for(p).is_some()))
@@ -8386,6 +8431,165 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let ft = TyD::of(t);
             let fp = self.project(p, v.ty, Proj::Field(i), ft, drop_type, e)?;
             self.push_place(fp, ft);
+        }
+        Ok(())
+    }
+
+    /// For multi-spread record literal `e` (`.{ ..a, ..b, c: 3 }`), computes the winning
+    /// `(spread_idx, target_field_idx, src_field_idx, field_ty)` for every target field not
+    /// explicitly written in `fs`, using right-overrides-left spread precedence.
+    fn multi_spread_winners(
+        &self,
+        e: ExprId,
+        fs: &[blaze_typeck::FieldInit],
+        spreads: &[ExprId],
+    ) -> Result<Vec<(u32, u32, u32, PTy), A>, Refusal> {
+        let target_pty = self.expr_ty(e)?;
+        let PNode::Record(target_schema, target_list) = self.node(target_pty, e)? else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let Some(target_names) = self.tys.record_names(target_schema) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        if blaze_typeck::RecordSchema::is_open_arity(target_names.len(), target_list.len) {
+            return self.refuse(Form::Malformed, e);
+        }
+        let mut spread_schemas: Vec<(&[blaze_typeck::Name], &[PTy]), A> =
+            Vec::with_capacity_in(spreads.len(), self.alloc);
+        for &s in spreads {
+            let s_pty = self.adjusted_ty(s)?;
+            let PNode::Record(s_schema, s_list) = self.node(s_pty, e)? else {
+                return self.refuse(Form::Malformed, e);
+            };
+            let Some(s_names) = self.tys.record_names(s_schema) else {
+                return self.refuse(Form::Malformed, e);
+            };
+            if blaze_typeck::RecordSchema::is_open_arity(s_names.len(), s_list.len) {
+                return self.refuse(Form::Malformed, e);
+            }
+            let s_tys = self.list(s_list, e)?;
+            spread_schemas.push((s_names, s_tys));
+        }
+        let mut out: Vec<(u32, u32, u32, PTy), A> =
+            Vec::with_capacity_in(target_names.len(), self.alloc);
+        for (target_pos, &target_nm) in target_names.iter().enumerate() {
+            if fs.iter().any(|f| f.name == target_nm) {
+                continue;
+            }
+            let Ok(target_idx) = u32::try_from(target_pos) else {
+                return self.refuse(Form::Malformed, e);
+            };
+            for (k, &(s_names, s_tys)) in spread_schemas.iter().enumerate().rev() {
+                if let Some(pos) = s_names.iter().position(|&nm| nm == target_nm) {
+                    let Ok(k32) = u32::try_from(k) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    let Ok(src_idx) = u32::try_from(pos) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    let Some(&fty) = s_tys.get(pos) else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    out.push((k32, target_idx, src_idx, fty));
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Maps each operand index `j` pushed for `Expr::Record` (written fields in source order,
+    /// then spread/FRU/default fields in evaluation order) to its canonical field index in
+    /// `schema`'s sorted field list so `Lower::aggregate` relates each operand's lifetimes to
+    /// the exact target field slot.
+    fn record_operand_order(
+        &self,
+        e: ExprId,
+        schema: blaze_typeck::RecordSchema,
+        n: usize,
+    ) -> Result<Option<Vec<u32, A>>, Refusal> {
+        let Expr::Record { fields, base } = self.expr(e)? else {
+            return Ok(None);
+        };
+        let Some(target_names) = self.tys.record_names(schema) else {
+            return Ok(None);
+        };
+        let Some(fs) = self.body.field_inits.get(fields.range()) else {
+            return Ok(None);
+        };
+        let mut out: Vec<u32, A> = Vec::with_capacity_in(n, self.alloc);
+        for f in fs {
+            let Some(pos) = target_names.iter().position(|&nm| nm == f.name) else {
+                return Ok(None);
+            };
+            let Ok(idx) = u32::try_from(pos) else {
+                return Ok(None);
+            };
+            out.push(idx);
+        }
+        if let Some(spreads) = blaze_typeck::zir::multi_spread_bases(self.body, e, base) {
+            let winners = self.multi_spread_winners(e, fs, spreads)?;
+            for k in 0..spreads.len() {
+                let Ok(k32) = u32::try_from(k) else {
+                    return Ok(None);
+                };
+                for &(win_spread, target_idx, _, _) in winners.iter() {
+                    if win_spread == k32 {
+                        out.push(target_idx);
+                    }
+                }
+            }
+        } else {
+            match base {
+                blaze_typeck::StructBase::Expr(_) => {
+                    out.extend_from_slice(self.ck.fru_fields_of(e).0);
+                }
+                blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => {
+                    out.extend_from_slice(self.ck.default_fields_of(e).0);
+                }
+            }
+        }
+        if out.len() != n {
+            return Ok(None);
+        }
+        Ok(Some(out))
+    }
+
+    /// Pops one evaluated spread base of multi-spread record literal `e`, projecting only the
+    /// fields won by `spread_idx` and settling them before any subsequent spread evaluates.
+    fn record_spread_base(&mut self, e: ExprId, spread_idx: u32) -> Result<(), Refusal> {
+        let v = self.pop(e)?;
+        let p = self.as_place(v, e)?;
+        if v.ty.wrap.is_some() {
+            return self.refuse(Form::Malformed, e);
+        }
+        if !matches!(self.node(v.ty.ty, e)?, PNode::Record(..)) {
+            return self.refuse(Form::Malformed, e);
+        }
+        let Expr::Record { fields, base } = self.expr(e)? else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let Some(fs) = self.body.field_inits.get(fields.range()) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let Some(spreads) = blaze_typeck::zir::multi_spread_bases(self.body, e, base) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let Some(&spread_expr) = usize::try_from(spread_idx).ok().and_then(|i| spreads.get(i)) else {
+            return self.refuse(Form::Malformed, e);
+        };
+        let has_later_spread = usize::try_from(spread_idx).is_ok_and(|i| i + 1 < spreads.len());
+        let winners = self.multi_spread_winners(e, fs, spreads)?;
+        for (win_spread, _, src_idx, t) in winners {
+            if win_spread != spread_idx {
+                continue;
+            }
+            let ft = TyD::of(t);
+            let fp = self.project(p, v.ty, Proj::Field(src_idx), ft, false, e)?;
+            self.push_place(fp, ft);
+            if has_later_spread {
+                self.settle_operand(spread_expr)?;
+            }
         }
         Ok(())
     }
@@ -8731,10 +8935,12 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         // that field is (the type of `(a, b)` is `(A, B)`: nothing relates `A`'s lifetimes to
         // `B`'s). Every other aggregate (a struct or variant, whose field types the heads do not
         // give yet) is related as a call of unknown signature.
-        let elems: Option<&'c [PTy]> = match (ty.wrap, self.node(ty.ty, e)?) {
-            (None, PNode::Tuple(l) | PNode::Record(_, l)) => Some(self.list(l, e)?),
-            _ => None,
-        };
+        let (elems, record_schema): (Option<&'c [PTy]>, Option<blaze_typeck::RecordSchema>) =
+            match (ty.wrap, self.node(ty.ty, e)?) {
+                (None, PNode::Tuple(l)) => (Some(self.list(l, e)?), None),
+                (None, PNode::Record(schema, l)) => (Some(self.list(l, e)?), Some(schema)),
+                _ => (None, None),
+            };
         // A tuple-like constructor whose every field holding positions is declared as a bare
         // type parameter (`Some(T)`, `Ok(T)`, `Err(E)`; `Facts::field_param`): that field's
         // value is a value of the type argument, so it goes into the argument's own positions
@@ -8833,13 +9039,36 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
         }
         match elems {
             Some(tys) if !fmt && d.exact && tys.len() == vs.len() && self.plant != Plant::TupleUnified => {
-                let mut off = d.start;
-                for (j, &et) in tys.iter().enumerate() {
-                    let n = self.npos(et, e)?;
-                    if let At::Place(p) = vs[j].at {
-                        self.relate_at(p, off, n, TyD::of(et), e)?;
+                if let Some(schema) = record_schema
+                    && let Some(order) = self.record_operand_order(e, schema, vs.len())?
+                {
+                    let mut slots: Vec<(u32, u32), A> = Vec::with_capacity_in(tys.len(), self.alloc);
+                    let mut off = d.start;
+                    for &et in tys {
+                        let n = self.npos(et, e)?;
+                        slots.push((off, n));
+                        off += n;
                     }
-                    off += n;
+                    for (j, &target_idx) in order.iter().enumerate() {
+                        let Some(ti) = usize::try_from(target_idx).ok() else {
+                            return self.refuse(Form::Malformed, e);
+                        };
+                        let (Some(&(f_off, f_n)), Some(&et)) = (slots.get(ti), tys.get(ti)) else {
+                            return self.refuse(Form::Malformed, e);
+                        };
+                        if let At::Place(p) = vs[j].at {
+                            self.relate_at(p, f_off, f_n, TyD::of(et), e)?;
+                        }
+                    }
+                } else {
+                    let mut off = d.start;
+                    for (j, &et) in tys.iter().enumerate() {
+                        let n = self.npos(et, e)?;
+                        if let At::Place(p) = vs[j].at {
+                            self.relate_at(p, off, n, TyD::of(et), e)?;
+                        }
+                        off += n;
+                    }
                 }
             }
             _ if self.plant == Plant::TupleUnified => {
@@ -8903,8 +9132,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let ck = self.ck;
                 match base {
                     blaze_typeck::StructBase::Expr(_) => out.extend_from_slice(ck.fru_fields_of(e).0),
-                    blaze_typeck::StructBase::Defaults => out.extend_from_slice(ck.default_fields_of(e).0),
-                    blaze_typeck::StructBase::None => {}
+                    blaze_typeck::StructBase::Defaults | blaze_typeck::StructBase::None => {
+                        out.extend_from_slice(ck.default_fields_of(e).0);
+                    }
                 }
                 (adt, variant)
             }
@@ -9101,6 +9331,33 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             let using_args_slice = self.ck.call_using_args_of(e);
             if !using_args_slice.is_empty() {
                 for &arg in using_args_slice {
+                    if let UsingPassMode::CanonicalDefault { by_ref, .. } = arg.pass {
+                        // Rule 3: zero-sized canonical default witness synthesized at the call
+                        // site — borrows no user local binding; when passed by `&Witness`, borrow
+                        // the synthesized temporary so borrowck tracks its lifetime accurately.
+                        let target_d = TyD::of(arg.target_ty);
+                        if by_ref
+                            && let PNode::Ref(_, pointee) = self.node(arg.target_ty, e)?
+                            && !matches!(self.node(pointee, e)?, PNode::Dynamic(_))
+                        {
+                            let wt_ty = TyD::of(pointee);
+                            let wt = self.temp(wt_ty, e)?;
+                            self.name_local(wt, Identity::Temp(e, Role::Result));
+                            let wp = self.place_of(wt);
+                            self.b.assign(wp, Operand::Const, self.span(e));
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Borrow));
+                            self.borrow(wp, wt_ty, BorrowKind::Shared, tmp, e)?;
+                            sc.vs.push(Val { at: At::Place(self.place_of(tmp)), ty: target_d });
+                        } else {
+                            let tmp = self.temp(target_d, e)?;
+                            self.name_local(tmp, Identity::Temp(e, Role::Result));
+                            let tp = self.place_of(tmp);
+                            self.b.assign(tp, Operand::Const, self.span(e));
+                            sc.vs.push(Val { at: At::Place(tp), ty: target_d });
+                        }
+                        continue;
+                    }
                     let (pl, lt) = self.binding_place(arg.binding, e)?;
                     match arg.pass {
                         UsingPassMode::CopyLocal => {
@@ -9176,6 +9433,42 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                             }
                             sc.vs.push(Val { at: At::Place(rp), ty: target_d });
                         }
+                        UsingPassMode::Unsize { reborrow } => {
+                            let (src_place, src_ty) = if reborrow {
+                                let inner_ty = match self.node(lt.ty, e)? {
+                                    PNode::Ref(_, inner) => TyD::of(inner),
+                                    _ => return self.refuse(Form::Malformed, e),
+                                };
+                                let dp = self.deref(
+                                    Val { at: At::Place(pl), ty: lt },
+                                    inner_ty,
+                                    false,
+                                    None,
+                                    false,
+                                    e,
+                                )?;
+                                (dp, inner_ty)
+                            } else {
+                                (pl, lt)
+                            };
+                            let bt_ty = TyD { wrap: Some(Mutbl::Not), ty: src_ty.ty };
+                            let bt = self.temp(bt_ty, e)?;
+                            self.name_local(bt, Identity::Temp(e, Role::Borrow));
+                            self.borrow(src_place, src_ty, BorrowKind::Shared, bt, e)?;
+                            let target_d = TyD::of(arg.target_ty);
+                            let rt = self.temp(target_d, e)?;
+                            self.name_local(rt, Identity::Temp(e, Role::Result));
+                            let (bp, rp) = (self.place_of(bt), self.place_of(rt));
+                            self.b.aggregate(rp, &[Operand::Copy(bp)], self.span(e));
+                            if matches!(
+                                self.unsize_to_object(bp, bt_ty, rp, target_d, e)?,
+                                UnsizeDone::Fallback
+                            ) {
+                                self.unify(&[bp, rp]);
+                            }
+                            sc.vs.push(Val { at: At::Place(rp), ty: target_d });
+                        }
+                        UsingPassMode::CanonicalDefault { .. } => {}
                     }
                 }
             }
@@ -12890,7 +13183,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
             }
             match pat {
                 Pat::Missing => return self.refuse_pat(Form::Missing, p),
-                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
                 Pat::Bind { ann, sub, .. } => {
                     let lt = match self.ck.local_ty.get(p.ix()) {
                         Some(&t) => TyD::of(t),
@@ -13379,7 +13672,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 // Never cross `Pat::Ref` (which explicitly peels/resets default binding mode).
-                Pat::Ref { .. } | Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Ref { .. } | Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
             }
         }
         Ok(false)

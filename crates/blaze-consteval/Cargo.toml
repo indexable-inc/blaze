@@ -17,6 +17,8 @@ doctest = false
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types, `Def`, `Adt`.
 blaze-typeck.workspace = true
+# Typed comptime structural type construction (`Type::struct_from`, `SynthesizedStructKey`).
+blaze-comptime.workspace = true
 # `ground` (a type of another table at an instance's arguments) and `InstanceKey` (a fn
 # pointer's target in a record): the one home of both.
 blaze-build.workspace = true

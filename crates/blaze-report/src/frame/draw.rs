@@ -46,6 +46,7 @@ const ASCII: Glyphs = Glyphs {
     hook_right: "`-",
     hook_left: "-'",
 };
+const ASCII_WITHOUT_BACKTICKS: Glyphs = Glyphs { bottom: "'-", hook_right: "'-", ..ASCII };
 
 /// The narrowest a label wraps in to the right of its hook; narrower, it goes flush left.
 const LABEL_ROOM: u32 = 24;
@@ -185,6 +186,7 @@ pub(super) fn frames(
     let mut pen = Pen::new(out, caps);
     let mut at = 0;
     let mut lines: Option<(u32, Lines<'_>)> = None;
+    let mut shown_fixes = AVec::new_in(alloc);
     while at < order.len() {
         let first = &input.findings[order[at] as usize];
         let text = input.sources[first.file as usize].text;
@@ -216,26 +218,15 @@ pub(super) fn frames(
             break;
         };
         group(&mut pen, input, slice, file_lines, counts, alloc, plant, true, 0);
-        // Emit each unique lint FixBox once beneath the frame group it applies to.
-        let mut shown_shared_lock = false;
-        let mut shown_prefer_expect = false;
+        // Emit each rule's fix box once beneath the frame group it applies to.
+        shown_fixes.clear();
         for &idx in slice {
-            let Ok(finding_idx) = usize::try_from(idx) else {
-                continue;
-            };
-            let Some(finding) = input.findings.get(finding_idx) else {
-                continue;
-            };
-            let rule = finding.rule;
-            if let Some(callout) = super::lint_fix_box(rule) {
-                let dup = match rule.as_bytes() {
-                    b"shared-lock" => core::mem::replace(&mut shown_shared_lock, true),
-                    b"prefer-expect-over-allow" => core::mem::replace(&mut shown_prefer_expect, true),
-                    _ => false,
-                };
-                if !dup {
-                    fix_callout(pen.out, &callout, caps);
-                }
+            let rule = input.findings[idx as usize].rule;
+            if let Some(callout) = super::lint_fix_box(rule)
+                && !shown_fixes.contains(&rule)
+            {
+                shown_fixes.push(rule);
+                fix_callout(pen.out, &callout, caps);
             }
         }
         at = end;
@@ -255,7 +246,16 @@ fn group(
     min_gutter: u32,
 ) {
     let caps = pen.caps;
-    let glyphs = if caps.unicode { &UNICODE } else { &ASCII };
+    let colour = caps.colour != Colour::None;
+    let edition_gate = colour && group.iter().any(|&at| super::edition_fix_box(input.findings[at as usize].rule).is_some());
+    let hide_ticks = edition_gate || (colour && !with_headline);
+    let glyphs = if caps.unicode {
+        &UNICODE
+    } else if edition_gate {
+        &ASCII_WITHOUT_BACKTICKS
+    } else {
+        &ASCII
+    };
     let lead = &input.findings[group[0] as usize];
     let source = &input.sources[lead.file as usize];
     let text = source.text;
@@ -338,7 +338,7 @@ fn group(
                 it.severity == finding.severity && it.message == finding.message
             });
             if !said {
-                headline(pen, &frame, finding);
+                headline(pen, &frame, finding, hide_ticks);
             }
         }
     }
@@ -418,8 +418,7 @@ fn group(
         hung.sort_unstable_by_key(|label| label.at);
         hung.dedup_by(|later, first| later.text == first.text && later.ink == first.ink);
         hung.reverse();
-        let hide_label_ticks = !with_headline && caps.colour != Colour::None;
-        label_rows(pen, &frame, &hung, hide_label_ticks);
+        label_rows(pen, &frame, &hung, hide_ticks);
         for &(at, _, last) in fixes.iter() {
             if last == line {
                 fix(pen, &frame, &input.findings[at as usize], &mut cells);
@@ -772,7 +771,7 @@ fn label_rows(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, labels: &[Label<'_>]
 
 /// `error  the message`, wrapped at words under the message's first column, never leaving one
 /// word alone on its last row.
-fn headline(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, finding: &Finding<'_>) {
+fn headline(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, finding: &Finding<'_>, hide_ticks: bool) {
     let caps = pen.caps;
     let word = finding.severity.label();
     let ink = ink(finding.severity);
@@ -781,7 +780,7 @@ fn headline(pen: &mut Pen<'_, '_>, frame: &Frame<'_, '_>, finding: &Finding<'_>)
     let indent = word.len() as u32 + 2;
     let room = caps.width().saturating_sub(indent).max(1);
     let mut cells: AVec<'_, Cell<'_>> = AVec::new_in(frame.alloc);
-    words(&mut cells, finding.message, caps.unicode, false);
+    words(&mut cells, finding.message, caps.unicode, hide_ticks);
     let style = |class: Class| match class {
         Class::Code => Style::BOLD,
         Class::Tick => Style::DIM,
@@ -1115,6 +1114,10 @@ pub(crate) fn fix_callout(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
             let mut w = 2u32;
             if !opt.label.is_empty() {
                 w += safe_width(opt.label, unicode);
+                if caps.colour != Colour::None {
+                    let ticks = opt.label.bytes().filter(|&b| b == b'`').count() as u32;
+                    w -= ticks - ticks % 2;
+                }
             }
             if !opt.label.is_empty() && !opt.file_hint.is_empty() {
                 w += 3;
@@ -1178,7 +1181,7 @@ pub(crate) fn fix_callout(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
             let start = pen.cols;
             pen.spaces(2);
             if !opt.label.is_empty() {
-                pen.safe(label_style, opt.label);
+                pen.inline_rich(opt.label, label_style, cmd_style);
             }
             if !opt.label.is_empty() && !opt.file_hint.is_empty() {
                 pen.put(label_style, box_ch.dot, 3);

@@ -241,3 +241,45 @@ pub fn main() {}
     assert!(of(&got, "union_").contains("a union's field may not have a default"), "{lines}");
     assert_eq!(of(&got, "non_exhaustive"), "clean", "{lines}");
 }
+
+/// Blaze edition inline struct field defaults sugar: omitting defaulted fields works with zero
+/// `..` boilerplate on both nominal struct literals (`ConnectOpts { host: "ix.dev" }`) and
+/// inferred `.{ host: "ix.dev" }` literals against an expected braced struct type, while
+/// omitting a required field (`host`) still fails with E0063 (`MissingFields`).
+#[test]
+fn inline_defaults_autofill_without_dots_and_inferred_record_literals() {
+    const TEXT: &str = "pub struct ConnectOpts { pub host: &'static str, pub port: u16 = 443, pub tls: bool = true }
+pub enum Shape { Dot, Rect { w: u32 = 1, h: u32 } }
+pub fn connect(opts: ConnectOpts) -> u16 { opts.port }
+pub fn nominal() -> u16 { connect(ConnectOpts { host: \"ix.dev\" }) }
+pub fn override_port() -> u16 { connect(ConnectOpts { host: \"ix.dev\", port: 8443 }) }
+pub fn inferred() -> u16 { connect(.{ host: \"ix.dev\" }) }
+pub fn inferred_override() -> u16 { connect(.{ host: \"ix.dev\", port: 8443 }) }
+pub fn rect() -> Shape { Shape::Rect { h: 3 } }
+pub fn missing_nominal() -> u16 { connect(ConnectOpts { port: 8443 }) }
+pub fn missing_inferred() -> u16 { connect(.{ port: 8443 }) }
+pub fn main() {}
+";
+    let got = check_fns(
+        BLAZE,
+        TEXT,
+        &[
+            "nominal",
+            "override_port",
+            "inferred",
+            "inferred_override",
+            "rect",
+            "missing_nominal",
+            "missing_inferred",
+        ],
+    );
+    let lines = shown("inline_defaults", &got);
+    for n in ["nominal", "override_port", "inferred", "inferred_override", "rect"] {
+        assert_eq!(of(&got, n), "clean", "`{n}` must check clean\n{lines}");
+    }
+    for n in ["missing_nominal", "missing_inferred"] {
+        let out = of(&got, n);
+        assert!(out.starts_with("diags ") && out.matches("(MissingFields,").count() == 1, "`{n}` must report MissingFields\n{lines}");
+        assert!(out.contains("about `host`"), "`{n}` must name missing required field `host`\n{lines}");
+    }
+}

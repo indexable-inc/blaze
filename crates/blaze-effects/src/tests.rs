@@ -541,7 +541,7 @@ fn assert_folding_keeps_the_definition_of_a_temp_dropped_at_scope_exit() {
 }
 
 /// The bodies a refusal's chain walks for `word` (index into `EffectSet::WORDS`).
-fn chain_bodies(root: u128, word: usize) -> std::vec::Vec<u128> {
+fn chain_bodies(root: u128, word: usize) -> alloc::vec::Vec<u128> {
     let solver = solved(&WORLD, &[root]);
     let Some(s) = solver.summary(root) else { panic!("not settled") };
     let j = judge(s);
@@ -758,7 +758,7 @@ fn host_unseen_and_bound_marks_do_not_inject_device_effect() {
 }
 
 /// The bound arguments of `inst`'s scan.
-fn scan_of(inst: u128) -> std::vec::Vec<crate::scan::BoundArg<u128>> {
+fn scan_of(inst: u128) -> alloc::vec::Vec<crate::scan::BoundArg<u128>> {
     let mut src = Src { world: &WORLD };
     match src.ask(inst) {
         Ok(Answer::Have(Known::Scan(s))) => s.bound_args.iter().copied().collect(),

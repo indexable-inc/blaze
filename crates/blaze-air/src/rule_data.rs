@@ -1,0 +1,2335 @@
+//! Declarative, zero-TCB verified E-Graph rewrite rules as data (`rules.blzrules`).
+//!
+//! All shipped rules in [`SHIPPED_RULES`] are parsed and validated **at compile time** from
+//! `crates/blaze-air/src/rules.blzrules` via a zero-dependency, zero-allocation `const fn` parser.
+//! Any syntax error, unbound RHS variable, unguarded trapping RHS op, or rule lacking zero-TCB
+//! certification (`LeanVerified` or `ExhaustiveWidth(1..=8)`) fails compilation immediately.
+#![blaze::sans_io]
+
+use core::fmt;
+
+use blaze_lir::{Flags, Op, Ty, Value, View};
+
+use crate::opt::{FixupSite, FuncWriter, NONE_U32, width_mask};
+
+pub const MAX_RULES: usize = 128;
+pub const MAX_PAT_NODES: usize = 24;
+pub const MAX_SIDE_CONDS: usize = 4;
+pub const MAX_VARS: usize = 8;
+pub const MAX_CONSTS: usize = 8;
+pub const MAX_NAME_LEN: usize = 48;
+pub const MAX_THEOREM_LEN: usize = 80;
+pub const MAX_EXHAUSTIVE_WIDTH: u8 = 8;
+
+/// Fixed-capacity UTF-8 string valid in `const` and `#![no_std]` with zero heap allocation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SmallStr<const N: usize> {
+    buf: [u8; N],
+    len: u8,
+}
+
+impl<const N: usize> SmallStr<N> {
+    pub const fn empty() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    pub const fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > N || bytes.len() > u8::MAX as usize {
+            return None;
+        }
+        match core::str::from_utf8(bytes) {
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+        let mut buf = [0u8; N];
+        let mut i = 0;
+        while i < bytes.len() {
+            buf[i] = bytes[i];
+            i += 1;
+        }
+        Some(Self { buf, len: bytes.len() as u8 })
+    }
+
+    pub const fn as_bytes(&self) -> &[u8] {
+        self.buf.split_at(self.len as usize).0
+    }
+
+    pub const fn as_str(&self) -> &str {
+        match core::str::from_utf8(self.as_bytes()) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl<const N: usize> fmt::Display for SmallStr<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<const N: usize> fmt::Debug for SmallStr<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+/// Pure scalar integer/bitwise/select operations supported in declarative E-Graph rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AirOpKind {
+    Add,
+    Sub,
+    Mul,
+    Udiv,
+    Sdiv,
+    Urem,
+    Srem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    Ashr,
+    Rotl,
+    Rotr,
+    Umin,
+    Umax,
+    Smin,
+    Smax,
+    Neg,
+    Not,
+    Clz,
+    Ctz,
+    Popcnt,
+    Bswap,
+    Bitrev,
+    Select,
+}
+
+impl AirOpKind {
+    pub const fn from_lir_op(op: Op) -> Option<Self> {
+        match op {
+            Op::Add => Some(Self::Add),
+            Op::Sub => Some(Self::Sub),
+            Op::Mul => Some(Self::Mul),
+            Op::Udiv => Some(Self::Udiv),
+            Op::Sdiv => Some(Self::Sdiv),
+            Op::Urem => Some(Self::Urem),
+            Op::Srem => Some(Self::Srem),
+            Op::And => Some(Self::And),
+            Op::Or => Some(Self::Or),
+            Op::Xor => Some(Self::Xor),
+            Op::Shl => Some(Self::Shl),
+            Op::Lshr => Some(Self::Lshr),
+            Op::Ashr => Some(Self::Ashr),
+            Op::Rotl => Some(Self::Rotl),
+            Op::Rotr => Some(Self::Rotr),
+            Op::Umin => Some(Self::Umin),
+            Op::Umax => Some(Self::Umax),
+            Op::Smin => Some(Self::Smin),
+            Op::Smax => Some(Self::Smax),
+            Op::Neg => Some(Self::Neg),
+            Op::Not => Some(Self::Not),
+            Op::Clz => Some(Self::Clz),
+            Op::Ctz => Some(Self::Ctz),
+            Op::Popcnt => Some(Self::Popcnt),
+            Op::Bswap => Some(Self::Bswap),
+            Op::Bitrev => Some(Self::Bitrev),
+            Op::Select => Some(Self::Select),
+            _ => None,
+        }
+    }
+
+    pub const fn to_lir_op(self) -> Op {
+        match self {
+            Self::Add => Op::Add,
+            Self::Sub => Op::Sub,
+            Self::Mul => Op::Mul,
+            Self::Udiv => Op::Udiv,
+            Self::Sdiv => Op::Sdiv,
+            Self::Urem => Op::Urem,
+            Self::Srem => Op::Srem,
+            Self::And => Op::And,
+            Self::Or => Op::Or,
+            Self::Xor => Op::Xor,
+            Self::Shl => Op::Shl,
+            Self::Lshr => Op::Lshr,
+            Self::Ashr => Op::Ashr,
+            Self::Rotl => Op::Rotl,
+            Self::Rotr => Op::Rotr,
+            Self::Umin => Op::Umin,
+            Self::Umax => Op::Umax,
+            Self::Smin => Op::Smin,
+            Self::Smax => Op::Smax,
+            Self::Neg => Op::Neg,
+            Self::Not => Op::Not,
+            Self::Clz => Op::Clz,
+            Self::Ctz => Op::Ctz,
+            Self::Popcnt => Op::Popcnt,
+            Self::Bswap => Op::Bswap,
+            Self::Bitrev => Op::Bitrev,
+            Self::Select => Op::Select,
+        }
+    }
+
+    pub const fn arity(self) -> u8 {
+        match self {
+            Self::Neg | Self::Not | Self::Clz | Self::Ctz | Self::Popcnt | Self::Bswap | Self::Bitrev => 1,
+            Self::Select => 3,
+            _ => 2,
+        }
+    }
+
+    pub const fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::Add
+                | Self::Mul
+                | Self::And
+                | Self::Or
+                | Self::Xor
+                | Self::Umin
+                | Self::Umax
+                | Self::Smin
+                | Self::Smax
+        )
+    }
+
+    pub const fn may_trap(self) -> bool {
+        matches!(self, Self::Udiv | Self::Sdiv | Self::Urem | Self::Srem)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "mul",
+            Self::Udiv => "udiv",
+            Self::Sdiv => "sdiv",
+            Self::Urem => "urem",
+            Self::Srem => "srem",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            Self::Shl => "shl",
+            Self::Lshr => "lshr",
+            Self::Ashr => "ashr",
+            Self::Rotl => "rotl",
+            Self::Rotr => "rotr",
+            Self::Umin => "umin",
+            Self::Umax => "umax",
+            Self::Smin => "smin",
+            Self::Smax => "smax",
+            Self::Neg => "neg",
+            Self::Not => "not",
+            Self::Clz => "clz",
+            Self::Ctz => "ctz",
+            Self::Popcnt => "popcnt",
+            Self::Bswap => "bswap",
+            Self::Bitrev => "bitrev",
+            Self::Select => "select",
+        }
+    }
+
+    pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+        if bytes_eq(b, b"add") {
+            Some(Self::Add)
+        } else if bytes_eq(b, b"sub") {
+            Some(Self::Sub)
+        } else if bytes_eq(b, b"mul") {
+            Some(Self::Mul)
+        } else if bytes_eq(b, b"udiv") {
+            Some(Self::Udiv)
+        } else if bytes_eq(b, b"sdiv") {
+            Some(Self::Sdiv)
+        } else if bytes_eq(b, b"urem") {
+            Some(Self::Urem)
+        } else if bytes_eq(b, b"srem") {
+            Some(Self::Srem)
+        } else if bytes_eq(b, b"and") {
+            Some(Self::And)
+        } else if bytes_eq(b, b"or") {
+            Some(Self::Or)
+        } else if bytes_eq(b, b"xor") {
+            Some(Self::Xor)
+        } else if bytes_eq(b, b"shl") {
+            Some(Self::Shl)
+        } else if bytes_eq(b, b"lshr") {
+            Some(Self::Lshr)
+        } else if bytes_eq(b, b"ashr") {
+            Some(Self::Ashr)
+        } else if bytes_eq(b, b"rotl") {
+            Some(Self::Rotl)
+        } else if bytes_eq(b, b"rotr") {
+            Some(Self::Rotr)
+        } else if bytes_eq(b, b"umin") {
+            Some(Self::Umin)
+        } else if bytes_eq(b, b"umax") {
+            Some(Self::Umax)
+        } else if bytes_eq(b, b"smin") {
+            Some(Self::Smin)
+        } else if bytes_eq(b, b"smax") {
+            Some(Self::Smax)
+        } else if bytes_eq(b, b"neg") {
+            Some(Self::Neg)
+        } else if bytes_eq(b, b"not") {
+            Some(Self::Not)
+        } else if bytes_eq(b, b"clz") {
+            Some(Self::Clz)
+        } else if bytes_eq(b, b"ctz") {
+            Some(Self::Ctz)
+        } else if bytes_eq(b, b"popcnt") {
+            Some(Self::Popcnt)
+        } else if bytes_eq(b, b"bswap") {
+            Some(Self::Bswap)
+        } else if bytes_eq(b, b"bitrev") {
+            Some(Self::Bitrev)
+        } else if bytes_eq(b, b"select") {
+            Some(Self::Select)
+        } else {
+            None
+        }
+    }
+}
+
+/// Optional guard predicate on a matched constant pattern `#slot`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstPred {
+    Any,
+    IsPowerOfTwo,
+    NonZero,
+    /// Low-bit contiguous mask `2^k - 1` (`c != 0 && (c & (c + 1)) == 0`).
+    Mask,
+    /// Equals the instruction's scalar bit width.
+    BitWidth,
+    /// Strictly less than the instruction's scalar bit width (valid shift amount).
+    LessThanWidth,
+    /// All ones at the instruction's scalar bit width (`-1`).
+    AllOnes,
+    Exact(u64),
+}
+
+impl ConstPred {
+    pub const fn check(self, c: u128, width: u32) -> bool {
+        let wmask = width_mask(width);
+        let v = c & wmask;
+        match self {
+            Self::Any => true,
+            Self::IsPowerOfTwo => v != 0 && (v & (v - 1)) == 0,
+            Self::NonZero => v != 0,
+            Self::Mask => v != 0 && (v & v.wrapping_add(1)) == 0,
+            Self::BitWidth => v == width as u128,
+            Self::LessThanWidth => v < width as u128,
+            Self::AllOnes => v == wmask,
+            Self::Exact(e) => v == (e as u128 & wmask),
+        }
+    }
+}
+
+/// Compile-time constant-folding expression permitted on rule RHS (`(@add #0 #1)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ConstFoldOp {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Dec,
+    Ctz,
+    Neg,
+    Not,
+}
+
+impl ConstFoldOp {
+    pub const fn is_unary(self) -> bool {
+        matches!(self, Self::Dec | Self::Ctz | Self::Neg | Self::Not)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Sub => "sub",
+            Self::Mul => "mul",
+            Self::And => "and",
+            Self::Or => "or",
+            Self::Xor => "xor",
+            Self::Dec => "dec",
+            Self::Ctz => "ctz",
+            Self::Neg => "neg",
+            Self::Not => "not",
+        }
+    }
+
+    pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+        if bytes_eq(b, b"add") {
+            Some(Self::Add)
+        } else if bytes_eq(b, b"sub") {
+            Some(Self::Sub)
+        } else if bytes_eq(b, b"mul") {
+            Some(Self::Mul)
+        } else if bytes_eq(b, b"and") {
+            Some(Self::And)
+        } else if bytes_eq(b, b"or") {
+            Some(Self::Or)
+        } else if bytes_eq(b, b"xor") {
+            Some(Self::Xor)
+        } else if bytes_eq(b, b"dec") {
+            Some(Self::Dec)
+        } else if bytes_eq(b, b"ctz") {
+            Some(Self::Ctz)
+        } else if bytes_eq(b, b"neg") {
+            Some(Self::Neg)
+        } else if bytes_eq(b, b"not") {
+            Some(Self::Not)
+        } else {
+            None
+        }
+    }
+
+    pub const fn eval(self, a: u128, b: u128, width: u32) -> u128 {
+        let m = width_mask(width);
+        let ua = a & m;
+        let ub = b & m;
+        let r = match self {
+            Self::Add => ua.wrapping_add(ub),
+            Self::Sub => ua.wrapping_sub(ub),
+            Self::Mul => ua.wrapping_mul(ub),
+            Self::And => ua & ub,
+            Self::Or => ua | ub,
+            Self::Xor => ua ^ ub,
+            Self::Dec => ua.wrapping_sub(1),
+            Self::Ctz => ua.trailing_zeros() as u128,
+            Self::Neg => ua.wrapping_neg(),
+            Self::Not => !ua,
+        };
+        r & m
+    }
+}
+
+/// Index into [`PatExpr::nodes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PatIdx(pub u8);
+
+/// One node in a pattern DAG (`lhs` or `rhs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatNode {
+    /// Wildcard SSA variable `?slot` (`0..MAX_VARS`). Repeated occurrences enforce equality.
+    Var(u8),
+    /// Pattern constant `#slot` (`0..MAX_CONSTS`) guarded by [`ConstPred`].
+    Const { slot: u8, pred: ConstPred },
+    /// Exact unsigned integer literal (masked to instruction bit width).
+    Lit(u64),
+    /// Width-polymorphic all-ones literal (`-1`, i.e. `width_mask(width)`).
+    LitAllOnes,
+    /// Operation node referencing `arity` (`1..=3`) child indices in `args`.
+    Op { op: AirOpKind, args: [PatIdx; 3], arity: u8 },
+    /// RHS-only constant fold over matched LHS constant slots.
+    ConstFold { op: ConstFoldOp, lhs_slot: u8, rhs_slot: u8 },
+}
+
+/// Compact fixed-capacity pattern DAG valid in `const` and `#![no_std]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatExpr {
+    pub nodes: [PatNode; MAX_PAT_NODES],
+    pub len: u8,
+    pub root: PatIdx,
+}
+
+impl PatExpr {
+    pub const fn empty() -> Self {
+        Self { nodes: [PatNode::Lit(0); MAX_PAT_NODES], len: 0, root: PatIdx(0) }
+    }
+
+    pub const fn push(&mut self, node: PatNode) -> Option<PatIdx> {
+        let idx = self.len as usize;
+        if idx >= MAX_PAT_NODES {
+            return None;
+        }
+        self.nodes[idx] = node;
+        self.len += 1;
+        Some(PatIdx(idx as u8))
+    }
+
+    pub const fn root_node(&self) -> PatNode {
+        self.nodes[self.root.0 as usize]
+    }
+
+    pub const fn has_trapping_op(&self) -> bool {
+        let mut i = 0;
+        while i < self.len as usize {
+            if let PatNode::Op { op, .. } = self.nodes[i] {
+                if op.may_trap() {
+                    return true;
+                }
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+/// Target ISA bitmask for microarch-specific rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct IsaMask(pub u8);
+
+impl IsaMask {
+    pub const AARCH64: Self = Self(1 << 0);
+    pub const X86_64: Self = Self(1 << 1);
+    pub const RISCV64: Self = Self(1 << 2);
+    pub const ANY: Self = Self(0xFF);
+
+    pub const fn matches(self, target: Self) -> bool {
+        (self.0 & target.0) != 0
+    }
+}
+
+/// Soundness / microarch side condition required before a rule may fire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideCond {
+    None,
+    NoSignedWrap,
+    NoUnsignedWrap,
+    Exact,
+    InRange,
+    Disjoint,
+    WidthAtMost(u8),
+    WidthAtLeast(u8),
+    TargetIsa(IsaMask),
+    NonZero(u8),
+    NonNegative(u8),
+}
+
+/// Verification provenance carried by every [`DataRule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofTag {
+    /// Exhaustively checked over all bit patterns at fixed bit width `w <= 8` (zero SMT TCB).
+    ExhaustiveWidth(u8),
+    /// Fast search-time `QF_BV` SMT filter result (awaiting Lean 4 zero-TCB certification).
+    SmtVerified { solver_hash: u64 },
+    /// Zero-TCB Lean 4 kernel theorem (`BlazeLir.BlazeAirRules.<name>`).
+    LeanVerified { theorem: SmallStr<MAX_THEOREM_LEN> },
+    /// Differential fuzzing only — NEVER admitted into production rule tables!
+    DifferentialFuzz { cases: u32 },
+}
+
+/// Admission policy controlling which [`ProofTag`] variants are accepted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdmissionPolicy {
+    /// Production default: zero SMT TCB — ONLY `LeanVerified` or `ExhaustiveWidth(1..=8)`.
+    ZeroTcbLeanDefault,
+    /// Search-time preview: also permits `SmtVerified` (still unconditionally refuses `DifferentialFuzz`).
+    AllowSmtPreview,
+}
+
+impl ProofTag {
+    pub const fn is_zero_tcb_certified(&self) -> bool {
+        match *self {
+            Self::LeanVerified { theorem } => !theorem.is_empty(),
+            Self::ExhaustiveWidth(w) => w >= 1 && w <= MAX_EXHAUSTIVE_WIDTH,
+            Self::SmtVerified { .. } | Self::DifferentialFuzz { .. } => false,
+        }
+    }
+
+    pub const fn is_admitted(&self, policy: AdmissionPolicy) -> bool {
+        match *self {
+            Self::LeanVerified { theorem } => !theorem.is_empty(),
+            Self::ExhaustiveWidth(w) => w >= 1 && w <= MAX_EXHAUSTIVE_WIDTH,
+            Self::SmtVerified { .. } => matches!(policy, AdmissionPolicy::AllowSmtPreview),
+            Self::DifferentialFuzz { .. } => false,
+        }
+    }
+}
+
+/// One declarative E-Graph algebraic or target-specific rewrite rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataRule {
+    pub name: SmallStr<MAX_NAME_LEN>,
+    pub lhs: PatExpr,
+    pub rhs: PatExpr,
+    pub conds: [SideCond; MAX_SIDE_CONDS],
+    pub cond_len: u8,
+    pub cost_delta_milli: i32,
+    pub corpus_hits: u32,
+    pub proof: ProofTag,
+}
+
+impl DataRule {
+    pub const fn empty() -> Self {
+        Self {
+            name: SmallStr::empty(),
+            lhs: PatExpr::empty(),
+            rhs: PatExpr::empty(),
+            conds: [SideCond::None; MAX_SIDE_CONDS],
+            cond_len: 0,
+            cost_delta_milli: 0,
+            corpus_hits: 0,
+            proof: ProofTag::DifferentialFuzz { cases: 0 },
+        }
+    }
+
+    pub const fn cond_slice(&self) -> &[SideCond] {
+        self.conds.split_at(self.cond_len as usize).0
+    }
+}
+
+/// Fixed-capacity table of validated, admitted [`DataRule`]s.
+#[derive(Clone, Copy)]
+pub struct RuleTable {
+    rules: [DataRule; MAX_RULES],
+    len: usize,
+}
+
+impl RuleTable {
+    pub const fn empty() -> Self {
+        Self { rules: [DataRule::empty(); MAX_RULES], len: 0 }
+    }
+
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn as_slice(&self) -> &[DataRule] {
+        self.rules.split_at(self.len).0
+    }
+}
+
+/// Typed parse/validation error for `.blzrules` files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleParseError {
+    BadHeader { line: usize },
+    BadFieldCount { line: usize },
+    BadRulePrefix { line: usize },
+    InvalidName { line: usize },
+    MissingArrow { line: usize },
+    InvalidPattern { line: usize },
+    PatternTooLarge { line: usize },
+    BadCond { line: usize },
+    TooManyConds { line: usize },
+    BadDelta { line: usize },
+    BadHits { line: usize },
+    BadProof { line: usize },
+    UnverifiedRuleRejected { line: usize },
+    UnboundRhsVar { line: usize },
+    UnboundRhsConst { line: usize },
+    UnsoundTrappingRhs { line: usize },
+    TooManyRules { line: usize },
+}
+
+impl fmt::Display for RuleParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+/// Compile-time parsed and zero-TCB verified shipped rule table (`rules.blzrules`).
+pub const SHIPPED_RULES: RuleTable =
+    parse_rules_const(include_str!("rules.blzrules"), AdmissionPolicy::ZeroTcbLeanDefault);
+
+/// Parses `src` at compile time, panicking immediately on any malformed or uncertified rule.
+pub const fn parse_rules_const(src: &str, policy: AdmissionPolicy) -> RuleTable {
+    match parse_rules(src, policy) {
+        Ok(table) => table,
+        Err(RuleParseError::UnverifiedRuleRejected { .. }) => {
+            panic!("rules.blzrules contains a rule without zero-TCB proof certification")
+        }
+        Err(RuleParseError::UnsoundTrappingRhs { .. }) => {
+            panic!("rules.blzrules contains a rule introducing a trapping RHS operation")
+        }
+        Err(RuleParseError::UnboundRhsVar { .. }) => {
+            panic!("rules.blzrules contains a rule with an unbound RHS variable")
+        }
+        Err(RuleParseError::UnboundRhsConst { .. }) => {
+            panic!("rules.blzrules contains a rule with an unbound RHS constant")
+        }
+        Err(_) => panic!("rules.blzrules failed compile-time parse/validation"),
+    }
+}
+
+/// Parses and validates a `.blzrules` document under `policy`.
+pub const fn parse_rules(src: &str, policy: AdmissionPolicy) -> Result<RuleTable, RuleParseError> {
+    let bytes = src.as_bytes();
+    let mut table = RuleTable::empty();
+    let mut pos = 0usize;
+    let mut line_no = 0usize;
+    let mut seen_version = false;
+
+    while pos < bytes.len() {
+        let start = pos;
+        while pos < bytes.len() && bytes[pos] != b'\n' {
+            pos += 1;
+        }
+        let mut end = pos;
+        if pos < bytes.len() && bytes[pos] == b'\n' {
+            pos += 1;
+        }
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        line_no += 1;
+        let line = trim_bytes(slice_range(bytes, start, end));
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        if !seen_version {
+            if !bytes_eq(line, b"version 1") {
+                return Err(RuleParseError::BadHeader { line: line_no });
+            }
+            seen_version = true;
+            continue;
+        }
+        if table.len >= MAX_RULES {
+            return Err(RuleParseError::TooManyRules { line: line_no });
+        }
+        let rule = match parse_rule_line(line, line_no, policy) {
+            Ok(r) => r,
+            Err(e) => return Err(e),
+        };
+        table.rules[table.len] = rule;
+        table.len += 1;
+    }
+
+    if !seen_version {
+        return Err(RuleParseError::BadHeader { line: 1 });
+    }
+    Ok(table)
+}
+
+const fn parse_rule_line(
+    line: &[u8],
+    line_no: usize,
+    policy: AdmissionPolicy,
+) -> Result<DataRule, RuleParseError> {
+    let mut parts: [&[u8]; 6] = [b""; 6];
+    let mut part_idx = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= line.len() {
+        if i == line.len() || line[i] == b'|' {
+            if part_idx >= 6 {
+                return Err(RuleParseError::BadFieldCount { line: line_no });
+            }
+            parts[part_idx] = trim_bytes(slice_range(line, start, i));
+            part_idx += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if part_idx != 6 {
+        return Err(RuleParseError::BadFieldCount { line: line_no });
+    }
+
+    // Field 0: `rule <name>`
+    let Some(name_raw) = strip_prefix(parts[0], b"rule ") else {
+        return Err(RuleParseError::BadRulePrefix { line: line_no });
+    };
+    let name_bytes = trim_bytes(name_raw);
+    if name_bytes.is_empty() {
+        return Err(RuleParseError::InvalidName { line: line_no });
+    }
+    let Some(name) = SmallStr::<MAX_NAME_LEN>::from_bytes(name_bytes) else {
+        return Err(RuleParseError::InvalidName { line: line_no });
+    };
+
+    // Field 1: `<lhs> => <rhs>`
+    let Some(arrow) = find_subslice(parts[1], b"=>") else {
+        return Err(RuleParseError::MissingArrow { line: line_no });
+    };
+    let lhs_bytes = trim_bytes(slice_range(parts[1], 0, arrow));
+    let rhs_bytes = trim_bytes(slice_range(parts[1], arrow + 2, parts[1].len()));
+
+    let lhs = match parse_pat_expr(lhs_bytes, false, line_no) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    let rhs = match parse_pat_expr(rhs_bytes, true, line_no) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+
+    // Structural soundness checks: all RHS vars/consts must be bound by LHS;
+    // never introduce a trapping op on RHS unless LHS already contains a trapping op.
+    let (lhs_vars, lhs_consts) = collect_bindings(&lhs);
+    let (rhs_vars, rhs_consts) = collect_bindings(&rhs);
+    if (rhs_vars & !lhs_vars) != 0 {
+        return Err(RuleParseError::UnboundRhsVar { line: line_no });
+    }
+    if (rhs_consts & !lhs_consts) != 0 {
+        return Err(RuleParseError::UnboundRhsConst { line: line_no });
+    }
+    if rhs.has_trapping_op() && !lhs.has_trapping_op() {
+        return Err(RuleParseError::UnsoundTrappingRhs { line: line_no });
+    }
+
+    // Field 2: `cond=<none|c1,c2,...>`
+    let Some(cond_val) = strip_prefix(parts[2], b"cond=") else {
+        return Err(RuleParseError::BadCond { line: line_no });
+    };
+    let (conds, cond_len) = match parse_conds(trim_bytes(cond_val), line_no) {
+        Ok(c) => c,
+        Err(e) => return Err(e),
+    };
+
+    // Field 3: `delta=<i32>`
+    let Some(delta_val) = strip_prefix(parts[3], b"delta=") else {
+        return Err(RuleParseError::BadDelta { line: line_no });
+    };
+    let Some(cost_delta_milli) = parse_i32(trim_bytes(delta_val)) else {
+        return Err(RuleParseError::BadDelta { line: line_no });
+    };
+
+    // Field 4: `hits=<u32>`
+    let Some(hits_val) = strip_prefix(parts[4], b"hits=") else {
+        return Err(RuleParseError::BadHits { line: line_no });
+    };
+    let Some(corpus_hits) = parse_u32(trim_bytes(hits_val)) else {
+        return Err(RuleParseError::BadHits { line: line_no });
+    };
+
+    // Field 5: `proof=<tag>`
+    let Some(proof_val) = strip_prefix(parts[5], b"proof=") else {
+        return Err(RuleParseError::BadProof { line: line_no });
+    };
+    let proof = match parse_proof(trim_bytes(proof_val), line_no) {
+        Ok(p) => p,
+        Err(e) => return Err(e),
+    };
+    if !proof.is_admitted(policy) {
+        return Err(RuleParseError::UnverifiedRuleRejected { line: line_no });
+    }
+
+    Ok(DataRule { name, lhs, rhs, conds, cond_len, cost_delta_milli, corpus_hits, proof })
+}
+
+const fn collect_bindings(expr: &PatExpr) -> (u16, u16) {
+    let mut vars = 0u16;
+    let mut consts = 0u16;
+    let mut i = 0;
+    while i < expr.len as usize {
+        match expr.nodes[i] {
+            PatNode::Var(v) => vars |= 1u16 << v,
+            PatNode::Const { slot, .. } => consts |= 1u16 << slot,
+            PatNode::ConstFold { op, lhs_slot, rhs_slot } => {
+                consts |= 1u16 << lhs_slot;
+                if !op.is_unary() {
+                    consts |= 1u16 << rhs_slot;
+                }
+            }
+            PatNode::Lit(_) | PatNode::LitAllOnes | PatNode::Op { .. } => {}
+        }
+        i += 1;
+    }
+    (vars, consts)
+}
+
+const fn parse_pat_expr(bytes: &[u8], is_rhs: bool, line_no: usize) -> Result<PatExpr, RuleParseError> {
+    let mut expr = PatExpr::empty();
+    let (root, next) = match parse_pat_node(bytes, 0, &mut expr, is_rhs, line_no) {
+        Ok(v) => v,
+        Err(e) => return Err(e),
+    };
+    let rest = skip_ws(bytes, next);
+    if rest != bytes.len() {
+        return Err(RuleParseError::InvalidPattern { line: line_no });
+    }
+    expr.root = root;
+    Ok(expr)
+}
+
+const fn parse_pat_node(
+    bytes: &[u8],
+    pos: usize,
+    expr: &mut PatExpr,
+    is_rhs: bool,
+    line_no: usize,
+) -> Result<(PatIdx, usize), RuleParseError> {
+    let pos = skip_ws(bytes, pos);
+    if pos >= bytes.len() {
+        return Err(RuleParseError::InvalidPattern { line: line_no });
+    }
+    if bytes[pos] == b'(' {
+        let p = skip_ws(bytes, pos + 1);
+        let (tok, mut cur) = read_atom(bytes, p);
+        if tok.is_empty() {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        }
+        if tok[0] == b'@' {
+            if !is_rhs {
+                return Err(RuleParseError::InvalidPattern { line: line_no });
+            }
+            let Some(fold_op) = ConstFoldOp::from_bytes(slice_range(tok, 1, tok.len())) else {
+                return Err(RuleParseError::InvalidPattern { line: line_no });
+            };
+            let p1 = skip_ws(bytes, cur);
+            let (a_tok, c1) = read_atom(bytes, p1);
+            let Some((lhs_slot, _)) = parse_const_atom(a_tok) else {
+                return Err(RuleParseError::InvalidPattern { line: line_no });
+            };
+            let mut rhs_slot = 0u8;
+            cur = c1;
+            if !fold_op.is_unary() {
+                let p2 = skip_ws(bytes, cur);
+                let (b_tok, c2) = read_atom(bytes, p2);
+                let Some((rs, _)) = parse_const_atom(b_tok) else {
+                    return Err(RuleParseError::InvalidPattern { line: line_no });
+                };
+                rhs_slot = rs;
+                cur = c2;
+            }
+            cur = skip_ws(bytes, cur);
+            if cur >= bytes.len() || bytes[cur] != b')' {
+                return Err(RuleParseError::InvalidPattern { line: line_no });
+            }
+            let Some(idx) = expr.push(PatNode::ConstFold { op: fold_op, lhs_slot, rhs_slot }) else {
+                return Err(RuleParseError::PatternTooLarge { line: line_no });
+            };
+            return Ok((idx, cur + 1));
+        }
+
+        let Some(op) = AirOpKind::from_bytes(tok) else {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        };
+        let arity = op.arity();
+        let mut args = [PatIdx(0); 3];
+        let mut k = 0usize;
+        while k < arity as usize {
+            let (child, next_cur) = match parse_pat_node(bytes, cur, expr, is_rhs, line_no) {
+                Ok(v) => v,
+                Err(e) => return Err(e),
+            };
+            args[k] = child;
+            cur = next_cur;
+            k += 1;
+        }
+        cur = skip_ws(bytes, cur);
+        if cur >= bytes.len() || bytes[cur] != b')' {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        }
+        let Some(idx) = expr.push(PatNode::Op { op, args, arity }) else {
+            return Err(RuleParseError::PatternTooLarge { line: line_no });
+        };
+        return Ok((idx, cur + 1));
+    }
+
+    let (atom, next) = read_atom(bytes, pos);
+    if atom.is_empty() {
+        return Err(RuleParseError::InvalidPattern { line: line_no });
+    }
+    let node = if atom[0] == b'?' {
+        let Some(slot) = parse_u8(slice_range(atom, 1, atom.len())) else {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        };
+        if (slot as usize) >= MAX_VARS {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        }
+        PatNode::Var(slot)
+    } else if atom[0] == b'#' {
+        let Some((slot, pred)) = parse_const_atom(atom) else {
+            return Err(RuleParseError::InvalidPattern { line: line_no });
+        };
+        PatNode::Const { slot, pred }
+    } else if bytes_eq(atom, b"-1") {
+        PatNode::LitAllOnes
+    } else if let Some(val) = parse_u64(atom) {
+        PatNode::Lit(val)
+    } else {
+        return Err(RuleParseError::InvalidPattern { line: line_no });
+    };
+    let Some(idx) = expr.push(node) else {
+        return Err(RuleParseError::PatternTooLarge { line: line_no });
+    };
+    Ok((idx, next))
+}
+
+const fn parse_const_atom(atom: &[u8]) -> Option<(u8, ConstPred)> {
+    if atom.len() < 2 || atom[0] != b'#' {
+        return None;
+    }
+    let body = slice_range(atom, 1, atom.len());
+    let colon = find_byte(body, b':');
+    let (slot_bytes, pred) = match colon {
+        None => (body, ConstPred::Any),
+        Some(idx) => {
+            let sb = slice_range(body, 0, idx);
+            let pb = slice_range(body, idx + 1, body.len());
+            let p = if bytes_eq(pb, b"any") {
+                ConstPred::Any
+            } else if bytes_eq(pb, b"pow2") {
+                ConstPred::IsPowerOfTwo
+            } else if bytes_eq(pb, b"nz") {
+                ConstPred::NonZero
+            } else if bytes_eq(pb, b"mask") {
+                ConstPred::Mask
+            } else if bytes_eq(pb, b"bitwidth") {
+                ConstPred::BitWidth
+            } else if bytes_eq(pb, b"ltw") {
+                ConstPred::LessThanWidth
+            } else if bytes_eq(pb, b"allones") {
+                ConstPred::AllOnes
+            } else if let Some(ex) = strip_prefix(pb, b"exact=") {
+                match parse_u64(ex) {
+                    Some(v) => ConstPred::Exact(v),
+                    None => return None,
+                }
+            } else {
+                return None;
+            };
+            (sb, p)
+        }
+    };
+    let Some(slot) = parse_u8(slot_bytes) else {
+        return None;
+    };
+    if (slot as usize) >= MAX_CONSTS {
+        return None;
+    }
+    Some((slot, pred))
+}
+
+const fn parse_conds(
+    raw: &[u8],
+    line_no: usize,
+) -> Result<([SideCond; MAX_SIDE_CONDS], u8), RuleParseError> {
+    let mut out = [SideCond::None; MAX_SIDE_CONDS];
+    if raw.is_empty() || bytes_eq(raw, b"none") {
+        return Ok((out, 0));
+    }
+    let mut len = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i <= raw.len() {
+        if i == raw.len() || raw[i] == b',' {
+            if len >= MAX_SIDE_CONDS {
+                return Err(RuleParseError::TooManyConds { line: line_no });
+            }
+            let tok = trim_bytes(slice_range(raw, start, i));
+            let c = if bytes_eq(tok, b"nsw") {
+                SideCond::NoSignedWrap
+            } else if bytes_eq(tok, b"nuw") {
+                SideCond::NoUnsignedWrap
+            } else if bytes_eq(tok, b"exact") {
+                SideCond::Exact
+            } else if bytes_eq(tok, b"in_range") {
+                SideCond::InRange
+            } else if bytes_eq(tok, b"disjoint") {
+                SideCond::Disjoint
+            } else if let Some(w) = strip_prefix(tok, b"width<=") {
+                match parse_u8(w) {
+                    Some(v) if v > 0 => SideCond::WidthAtMost(v),
+                    _ => return Err(RuleParseError::BadCond { line: line_no }),
+                }
+            } else if let Some(w) = strip_prefix(tok, b"width>=") {
+                match parse_u8(w) {
+                    Some(v) if v > 0 => SideCond::WidthAtLeast(v),
+                    _ => return Err(RuleParseError::BadCond { line: line_no }),
+                }
+            } else if let Some(isa) = strip_prefix(tok, b"isa=") {
+                let mask = if bytes_eq(isa, b"any") {
+                    IsaMask::ANY
+                } else if bytes_eq(isa, b"aarch64") {
+                    IsaMask::AARCH64
+                } else if bytes_eq(isa, b"x86_64") {
+                    IsaMask::X86_64
+                } else if bytes_eq(isa, b"riscv64") {
+                    IsaMask::RISCV64
+                } else {
+                    return Err(RuleParseError::BadCond { line: line_no });
+                };
+                SideCond::TargetIsa(mask)
+            } else if let Some(inner) = strip_prefix(tok, b"nonzero(?") {
+                if inner.len() < 2 || inner[inner.len() - 1] != b')' {
+                    return Err(RuleParseError::BadCond { line: line_no });
+                }
+                match parse_u8(slice_range(inner, 0, inner.len() - 1)) {
+                    Some(slot) if (slot as usize) < MAX_VARS => SideCond::NonZero(slot),
+                    _ => return Err(RuleParseError::BadCond { line: line_no }),
+                }
+            } else if let Some(inner) = strip_prefix(tok, b"nonneg(?") {
+                if inner.len() < 2 || inner[inner.len() - 1] != b')' {
+                    return Err(RuleParseError::BadCond { line: line_no });
+                }
+                match parse_u8(slice_range(inner, 0, inner.len() - 1)) {
+                    Some(slot) if (slot as usize) < MAX_VARS => SideCond::NonNegative(slot),
+                    _ => return Err(RuleParseError::BadCond { line: line_no }),
+                }
+            } else {
+                return Err(RuleParseError::BadCond { line: line_no });
+            };
+            out[len] = c;
+            len += 1;
+            start = i + 1;
+        }
+        i += 1;
+    }
+    Ok((out, len as u8))
+}
+
+const fn parse_proof(raw: &[u8], line_no: usize) -> Result<ProofTag, RuleParseError> {
+    if let Some(thm) = strip_prefix(raw, b"lean:") {
+        if thm.is_empty() {
+            return Err(RuleParseError::BadProof { line: line_no });
+        }
+        match SmallStr::<MAX_THEOREM_LEN>::from_bytes(thm) {
+            Some(theorem) => Ok(ProofTag::LeanVerified { theorem }),
+            None => Err(RuleParseError::BadProof { line: line_no }),
+        }
+    } else if let Some(w) = strip_prefix(raw, b"exhaustive:") {
+        match parse_u8(w) {
+            Some(bits) if bits >= 1 && bits <= MAX_EXHAUSTIVE_WIDTH => {
+                Ok(ProofTag::ExhaustiveWidth(bits))
+            }
+            _ => Err(RuleParseError::UnverifiedRuleRejected { line: line_no }),
+        }
+    } else if let Some(h) = strip_prefix(raw, b"smt:") {
+        match parse_hex_u64(h) {
+            Some(solver_hash) => Ok(ProofTag::SmtVerified { solver_hash }),
+            None => Err(RuleParseError::BadProof { line: line_no }),
+        }
+    } else if let Some(c) = strip_prefix(raw, b"fuzz:") {
+        match parse_u32(c) {
+            Some(cases) => Ok(ProofTag::DifferentialFuzz { cases }),
+            None => Err(RuleParseError::BadProof { line: line_no }),
+        }
+    } else {
+        Err(RuleParseError::BadProof { line: line_no })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic Formatter (Round-Trip with `parse_rules`)
+// ---------------------------------------------------------------------------
+
+pub fn format_pat_expr(expr: &PatExpr, out: &mut impl fmt::Write) -> fmt::Result {
+    format_pat_node(expr, expr.root, out)
+}
+
+fn format_pat_node(expr: &PatExpr, idx: PatIdx, out: &mut impl fmt::Write) -> fmt::Result {
+    match expr.nodes[idx.0 as usize] {
+        PatNode::Var(v) => write!(out, "?{v}"),
+        PatNode::Const { slot, pred } => {
+            write!(out, "#{slot}")?;
+            match pred {
+                ConstPred::Any => Ok(()),
+                ConstPred::IsPowerOfTwo => out.write_str(":pow2"),
+                ConstPred::NonZero => out.write_str(":nz"),
+                ConstPred::Mask => out.write_str(":mask"),
+                ConstPred::BitWidth => out.write_str(":bitwidth"),
+                ConstPred::LessThanWidth => out.write_str(":ltw"),
+                ConstPred::AllOnes => out.write_str(":allones"),
+                ConstPred::Exact(v) => write!(out, ":exact={v}"),
+            }
+        }
+        PatNode::Lit(v) => write!(out, "{v}"),
+        PatNode::LitAllOnes => out.write_str("-1"),
+        PatNode::Op { op, args, arity } => {
+            write!(out, "({}", op.as_str())?;
+            for &arg in &args[..arity as usize] {
+                out.write_char(' ')?;
+                format_pat_node(expr, arg, out)?;
+            }
+            out.write_char(')')
+        }
+        PatNode::ConstFold { op, lhs_slot, rhs_slot } => {
+            if op.is_unary() {
+                write!(out, "(@{} #{lhs_slot})", op.as_str())
+            } else {
+                write!(out, "(@{} #{lhs_slot} #{rhs_slot})", op.as_str())
+            }
+        }
+    }
+}
+
+pub fn format_rule(rule: &DataRule, out: &mut impl fmt::Write) -> fmt::Result {
+    write!(out, "rule {} | ", rule.name)?;
+    format_pat_expr(&rule.lhs, out)?;
+    out.write_str(" => ")?;
+    format_pat_expr(&rule.rhs, out)?;
+    out.write_str(" | cond=")?;
+    if rule.cond_len == 0 {
+        out.write_str("none")?;
+    } else {
+        for (idx, cond) in rule.cond_slice().iter().enumerate() {
+            if idx > 0 {
+                out.write_char(',')?;
+            }
+            match *cond {
+                SideCond::None => out.write_str("none")?,
+                SideCond::NoSignedWrap => out.write_str("nsw")?,
+                SideCond::NoUnsignedWrap => out.write_str("nuw")?,
+                SideCond::Exact => out.write_str("exact")?,
+                SideCond::InRange => out.write_str("in_range")?,
+                SideCond::Disjoint => out.write_str("disjoint")?,
+                SideCond::WidthAtMost(w) => write!(out, "width<={w}")?,
+                SideCond::WidthAtLeast(w) => write!(out, "width>={w}")?,
+                SideCond::TargetIsa(m) => {
+                    let s = if m == IsaMask::AARCH64 {
+                        "aarch64"
+                    } else if m == IsaMask::X86_64 {
+                        "x86_64"
+                    } else if m == IsaMask::RISCV64 {
+                        "riscv64"
+                    } else {
+                        "any"
+                    };
+                    write!(out, "isa={s}")?;
+                }
+                SideCond::NonZero(v) => write!(out, "nonzero(?{v})")?,
+                SideCond::NonNegative(v) => write!(out, "nonneg(?{v})")?,
+            }
+        }
+    }
+    write!(out, " | delta={} | hits={} | proof=", rule.cost_delta_milli, rule.corpus_hits)?;
+    match rule.proof {
+        ProofTag::LeanVerified { theorem } => write!(out, "lean:{theorem}"),
+        ProofTag::ExhaustiveWidth(w) => write!(out, "exhaustive:{w}"),
+        ProofTag::SmtVerified { solver_hash } => write!(out, "smt:{solver_hash:016x}"),
+        ProofTag::DifferentialFuzz { cases } => write!(out, "fuzz:{cases}"),
+    }
+}
+
+pub fn format_table(table: &RuleTable, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_str("version 1\n\n")?;
+    for rule in table.as_slice() {
+        format_rule(rule, out)?;
+        out.write_char('\n')?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Colored E-Graph Rule Matcher & LIR Materializer
+// ---------------------------------------------------------------------------
+
+/// Bound variable & constant slots captured when matching a rule's LHS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatchedRhs {
+    pub expr: PatExpr,
+    pub vars: [u32; MAX_VARS],
+    pub consts: [u128; MAX_CONSTS],
+}
+
+/// Lowered rewrite action returned by [`match_first_rule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataRuleMatch {
+    Alias(u32),
+    ConstInt(u128),
+    BinaryWithConst { op: Op, lhs: u32, rhs_const: u128 },
+    Emit(MatchedRhs),
+}
+
+/// Successful match of an admitted [`DataRule`] at an instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataRuleHit {
+    pub outcome: DataRuleMatch,
+    pub used_color: bool,
+    pub rule_idx: u16,
+}
+
+/// Read-only environment provided by `egraph_bce` so `rule_data` stays decoupled from pass locals.
+pub trait RuleMatchEnv {
+    fn resolve_alias(&self, v: u32) -> u32;
+    fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool);
+    fn vars_equal(&self, a: u32, b: u32) -> (bool, bool);
+    fn is_nonzero(&self, v: u32) -> (bool, bool);
+    fn is_nonnegative(&self, v: u32) -> (bool, bool);
+    fn inspect_binconst(&self, v: u32) -> Option<(Op, u32, u128)>;
+    fn target_isa(&self) -> IsaMask {
+        IsaMask::ANY
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bindings {
+    vars: [u32; MAX_VARS],
+    var_set: u8,
+    consts: [u128; MAX_CONSTS],
+    const_set: u8,
+    used_color: bool,
+}
+
+impl Bindings {
+    const fn new() -> Self {
+        Self {
+            vars: [NONE_U32; MAX_VARS],
+            var_set: 0,
+            consts: [0; MAX_CONSTS],
+            const_set: 0,
+            used_color: false,
+        }
+    }
+}
+
+/// Matches the first admitted rule in `table` against `inst` in `view`.
+pub fn match_first_rule<E: RuleMatchEnv>(
+    table: &RuleTable,
+    view: View<'_>,
+    inst: usize,
+    env: &E,
+) -> Option<DataRuleHit> {
+    let ty = view.ty(Value(inst as u32));
+    if !ty.is_scalar() || !ty.is_int() {
+        return None;
+    }
+    let width = ty.bits(view.head.ptr_bits);
+    let root_op = AirOpKind::from_lir_op(view.op(inst))?;
+    let root_flags = view.flags(inst);
+
+    for (rule_idx, rule) in table.as_slice().iter().enumerate() {
+        if !rule.proof.is_zero_tcb_certified() {
+            continue;
+        }
+        // Fast root-op prefilter before touching operands or bindings.
+        if let PatNode::Op { op, .. } = rule.lhs.root_node() {
+            if op != root_op {
+                continue;
+            }
+        }
+        let mut binds = Bindings::new();
+        if !match_pat_at(
+            &rule.lhs,
+            rule.lhs.root,
+            inst as u32,
+            ty,
+            width,
+            view,
+            env,
+            &mut binds,
+            0,
+        ) {
+            continue;
+        }
+        if !check_side_conds(rule.cond_slice(), root_flags, width, env, &mut binds) {
+            continue;
+        }
+        let outcome = lower_rhs(&rule.rhs, &binds, width)?;
+        return Some(DataRuleHit {
+            outcome,
+            used_color: binds.used_color,
+            rule_idx: rule_idx as u16,
+        });
+    }
+    None
+}
+
+fn match_pat_at<E: RuleMatchEnv>(
+    pat: &PatExpr,
+    pidx: PatIdx,
+    val: u32,
+    expected_ty: Ty,
+    width: u32,
+    view: View<'_>,
+    env: &E,
+    binds: &mut Bindings,
+    depth: u8,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let rv = env.resolve_alias(val);
+    let vty = view.ty(Value(rv));
+    if vty != expected_ty {
+        return false;
+    }
+    let wmask = width_mask(width);
+
+    match pat.nodes[pidx.0 as usize] {
+        PatNode::Var(slot) => {
+            let bit = 1u8 << slot;
+            if (binds.var_set & bit) != 0 {
+                let prev = binds.vars[slot as usize];
+                let (eq, col) = env.vars_equal(prev, rv);
+                if eq {
+                    binds.used_color |= col;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                binds.vars[slot as usize] = rv;
+                binds.var_set |= bit;
+                true
+            }
+        }
+        PatNode::Const { slot, pred } => {
+            let (c_opt, col) = env.resolve_const(rv);
+            let Some((c, _)) = c_opt else {
+                return false;
+            };
+            let masked = c & wmask;
+            if !pred.check(masked, width) {
+                return false;
+            }
+            let bit = 1u8 << slot;
+            if (binds.const_set & bit) != 0 {
+                if binds.consts[slot as usize] != masked {
+                    return false;
+                }
+            } else {
+                binds.consts[slot as usize] = masked;
+                binds.const_set |= bit;
+            }
+            binds.used_color |= col;
+            true
+        }
+        PatNode::Lit(lit) => {
+            let (c_opt, col) = env.resolve_const(rv);
+            let Some((c, _)) = c_opt else {
+                return false;
+            };
+            if (c & wmask) == ((lit as u128) & wmask) {
+                binds.used_color |= col;
+                true
+            } else {
+                false
+            }
+        }
+        PatNode::LitAllOnes => {
+            let (c_opt, col) = env.resolve_const(rv);
+            let Some((c, _)) = c_opt else {
+                return false;
+            };
+            if (c & wmask) == wmask {
+                binds.used_color |= col;
+                true
+            } else {
+                false
+            }
+        }
+        PatNode::ConstFold { .. } => false,
+        PatNode::Op { op, args, arity } => {
+            // Check planned BinaryWithConst first so rules chain seamlessly.
+            if arity == 2 {
+                if let Some((bc_op, bc_lhs, bc_rhs_const)) = env.inspect_binconst(rv) {
+                    if AirOpKind::from_lir_op(bc_op) == Some(op) {
+                        let saved = *binds;
+                        if match_pat_at(
+                            pat,
+                            args[0],
+                            bc_lhs,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        ) && match_const_pat(pat.nodes[args[1].0 as usize], bc_rhs_const, width, binds)
+                        {
+                            return true;
+                        }
+                        *binds = saved;
+                        if op.is_commutative() {
+                            if match_const_pat(
+                                pat.nodes[args[0].0 as usize],
+                                bc_rhs_const,
+                                width,
+                                binds,
+                            ) && match_pat_at(
+                                pat,
+                                args[1],
+                                bc_lhs,
+                                expected_ty,
+                                width,
+                                view,
+                                env,
+                                binds,
+                                depth + 1,
+                            ) {
+                                return true;
+                            }
+                            *binds = saved;
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            if AirOpKind::from_lir_op(view.op(rv as usize)) != Some(op) {
+                return false;
+            }
+            let mut o = view.operands(rv as usize);
+            match arity {
+                1 => {
+                    let a = o.value().0;
+                    match_pat_at(pat, args[0], a, expected_ty, width, view, env, binds, depth + 1)
+                }
+                2 => {
+                    let a = o.value().0;
+                    let b = o.value().0;
+                    let saved = *binds;
+                    if match_pat_at(pat, args[0], a, expected_ty, width, view, env, binds, depth + 1)
+                        && match_pat_at(
+                            pat,
+                            args[1],
+                            b,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        )
+                    {
+                        return true;
+                    }
+                    *binds = saved;
+                    if op.is_commutative() {
+                        if match_pat_at(
+                            pat,
+                            args[0],
+                            b,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        ) && match_pat_at(
+                            pat,
+                            args[1],
+                            a,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        ) {
+                            return true;
+                        }
+                        *binds = saved;
+                    }
+                    false
+                }
+                3 => {
+                    // Select: cond has i1 type, true/false arms have expected_ty.
+                    let c = o.value().0;
+                    let t = o.value().0;
+                    let f = o.value().0;
+                    let c_ty = view.ty(Value(env.resolve_alias(c)));
+                    if !c_ty.is_scalar() || !c_ty.is_int() {
+                        return false;
+                    }
+                    let c_w = c_ty.bits(view.head.ptr_bits);
+                    let saved = *binds;
+                    if match_pat_at(pat, args[0], c, c_ty, c_w, view, env, binds, depth + 1)
+                        && match_pat_at(
+                            pat,
+                            args[1],
+                            t,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        )
+                        && match_pat_at(
+                            pat,
+                            args[2],
+                            f,
+                            expected_ty,
+                            width,
+                            view,
+                            env,
+                            binds,
+                            depth + 1,
+                        )
+                    {
+                        true
+                    } else {
+                        *binds = saved;
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+}
+
+fn match_const_pat(node: PatNode, c: u128, width: u32, binds: &mut Bindings) -> bool {
+    let wmask = width_mask(width);
+    let masked = c & wmask;
+    match node {
+        PatNode::Const { slot, pred } => {
+            if !pred.check(masked, width) {
+                return false;
+            }
+            let bit = 1u8 << slot;
+            if (binds.const_set & bit) != 0 {
+                binds.consts[slot as usize] == masked
+            } else {
+                binds.consts[slot as usize] = masked;
+                binds.const_set |= bit;
+                true
+            }
+        }
+        PatNode::Lit(lit) => masked == ((lit as u128) & wmask),
+        PatNode::LitAllOnes => masked == wmask,
+        _ => false,
+    }
+}
+
+fn check_side_conds<E: RuleMatchEnv>(
+    conds: &[SideCond],
+    root_flags: Flags,
+    width: u32,
+    env: &E,
+    binds: &mut Bindings,
+) -> bool {
+    for &cond in conds {
+        match cond {
+            SideCond::None => {}
+            SideCond::NoSignedWrap => {
+                if !root_flags.contains(Flags::NSW) {
+                    return false;
+                }
+            }
+            SideCond::NoUnsignedWrap => {
+                if !root_flags.contains(Flags::NUW) {
+                    return false;
+                }
+            }
+            SideCond::Exact => {
+                if !root_flags.contains(Flags::EXACT) {
+                    return false;
+                }
+            }
+            SideCond::InRange => {
+                if !root_flags.contains(Flags::IN_RANGE) {
+                    return false;
+                }
+            }
+            SideCond::Disjoint => {
+                if !root_flags.contains(Flags::DISJOINT) {
+                    return false;
+                }
+            }
+            SideCond::WidthAtMost(max_w) => {
+                if width > u32::from(max_w) {
+                    return false;
+                }
+            }
+            SideCond::WidthAtLeast(min_w) => {
+                if width < u32::from(min_w) {
+                    return false;
+                }
+            }
+            SideCond::TargetIsa(mask) => {
+                if !mask.matches(env.target_isa()) {
+                    return false;
+                }
+            }
+            SideCond::NonZero(slot) => {
+                if (binds.var_set & (1u8 << slot)) == 0 {
+                    return false;
+                }
+                let (ok, col) = env.is_nonzero(binds.vars[slot as usize]);
+                if !ok {
+                    return false;
+                }
+                binds.used_color |= col;
+            }
+            SideCond::NonNegative(slot) => {
+                if (binds.var_set & (1u8 << slot)) == 0 {
+                    return false;
+                }
+                let (ok, col) = env.is_nonnegative(binds.vars[slot as usize]);
+                if !ok {
+                    return false;
+                }
+                binds.used_color |= col;
+            }
+        }
+    }
+    true
+}
+
+fn eval_rhs_const(node: PatNode, binds: &Bindings, width: u32) -> Option<u128> {
+    let wmask = width_mask(width);
+    match node {
+        PatNode::Lit(v) => Some((v as u128) & wmask),
+        PatNode::LitAllOnes => Some(wmask),
+        PatNode::Const { slot, .. } => Some(binds.consts[slot as usize] & wmask),
+        PatNode::ConstFold { op, lhs_slot, rhs_slot } => {
+            Some(op.eval(binds.consts[lhs_slot as usize], binds.consts[rhs_slot as usize], width))
+        }
+        PatNode::Var(_) | PatNode::Op { .. } => None,
+    }
+}
+
+fn lower_rhs(rhs: &PatExpr, binds: &Bindings, width: u32) -> Option<DataRuleMatch> {
+    match rhs.root_node() {
+        PatNode::Var(slot) => Some(DataRuleMatch::Alias(binds.vars[slot as usize])),
+        n @ (PatNode::Lit(_) | PatNode::LitAllOnes | PatNode::Const { .. } | PatNode::ConstFold { .. }) => {
+            Some(DataRuleMatch::ConstInt(eval_rhs_const(n, binds, width)?))
+        }
+        PatNode::Op { op, args, arity: 2 } => {
+            if let (PatNode::Var(lhs_slot), Some(rc)) = (
+                rhs.nodes[args[0].0 as usize],
+                eval_rhs_const(rhs.nodes[args[1].0 as usize], binds, width),
+            ) {
+                return Some(DataRuleMatch::BinaryWithConst {
+                    op: op.to_lir_op(),
+                    lhs: binds.vars[lhs_slot as usize],
+                    rhs_const: rc,
+                });
+            }
+            Some(DataRuleMatch::Emit(MatchedRhs {
+                expr: *rhs,
+                vars: binds.vars,
+                consts: binds.consts,
+            }))
+        }
+        PatNode::Op { .. } => Some(DataRuleMatch::Emit(MatchedRhs {
+            expr: *rhs,
+            vars: binds.vars,
+            consts: binds.consts,
+        })),
+    }
+}
+
+/// Emits a general [`MatchedRhs`] DAG into `writer`, recording forward-value fixups.
+pub(crate) fn emit_matched_rhs(
+    rhs: MatchedRhs,
+    ty: Ty,
+    loc: u32,
+    writer: &mut FuncWriter<'_>,
+    val_map: &[u32],
+    resolve_alias: impl Fn(u32) -> u32,
+    push_fixup: &mut impl FnMut(FixupSite, u32),
+) -> u32 {
+    let width = ty.bits(writer.ptr_bits());
+    let wmask = width_mask(width);
+    let mut emitted = [NONE_U32; MAX_PAT_NODES];
+    let mut orig_var = [NONE_U32; MAX_PAT_NODES];
+
+    for i in 0..rhs.expr.len as usize {
+        match rhs.expr.nodes[i] {
+            PatNode::Var(slot) => {
+                let orig = resolve_alias(rhs.vars[slot as usize]);
+                emitted[i] = val_map[orig as usize];
+                orig_var[i] = orig;
+            }
+            PatNode::Lit(v) => {
+                emitted[i] = writer.iconst(ty, (v as u128) & wmask, loc).0;
+            }
+            PatNode::LitAllOnes => {
+                emitted[i] = writer.iconst(ty, wmask, loc).0;
+            }
+            PatNode::Const { slot, .. } => {
+                emitted[i] = writer.iconst(ty, rhs.consts[slot as usize] & wmask, loc).0;
+            }
+            PatNode::ConstFold { op, lhs_slot, rhs_slot } => {
+                let c = op.eval(rhs.consts[lhs_slot as usize], rhs.consts[rhs_slot as usize], width);
+                emitted[i] = writer.iconst(ty, c, loc).0;
+            }
+            PatNode::Op { op, args, arity } => {
+                let lir_op = op.to_lir_op();
+                match arity {
+                    1 => {
+                        let a_idx = args[0].0 as usize;
+                        let a_val = emitted[a_idx];
+                        let out_inst = writer.func.ops.len();
+                        let v = writer.unary(lir_op, Flags::NONE, ty, Value(a_val), loc);
+                        if a_val == NONE_U32 && orig_var[a_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Data(out_inst), orig_var[a_idx]);
+                        }
+                        emitted[i] = v.0;
+                    }
+                    2 => {
+                        let a_idx = args[0].0 as usize;
+                        let b_idx = args[1].0 as usize;
+                        let a_val = emitted[a_idx];
+                        let b_val = emitted[b_idx];
+                        let extra_pos = writer.func.extra.len();
+                        let v = writer.binary(
+                            lir_op,
+                            Flags::NONE,
+                            ty,
+                            Value(a_val),
+                            Value(b_val),
+                            loc,
+                        );
+                        if a_val == NONE_U32 && orig_var[a_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Extra(extra_pos), orig_var[a_idx]);
+                        }
+                        if b_val == NONE_U32 && orig_var[b_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Extra(extra_pos + 1), orig_var[b_idx]);
+                        }
+                        emitted[i] = v.0;
+                    }
+                    3 => {
+                        let c_idx = args[0].0 as usize;
+                        let t_idx = args[1].0 as usize;
+                        let f_idx = args[2].0 as usize;
+                        let c_val = emitted[c_idx];
+                        let t_val = emitted[t_idx];
+                        let f_val = emitted[f_idx];
+                        let extra_pos = writer.func.extra.len();
+                        writer.func.extra.push(c_val);
+                        writer.func.extra.push(t_val);
+                        writer.func.extra.push(f_val);
+                        let v = writer.push_raw(
+                            Op::Select,
+                            Flags::NONE,
+                            ty,
+                            extra_pos as u32,
+                            0,
+                            loc,
+                        );
+                        if c_val == NONE_U32 && orig_var[c_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Extra(extra_pos), orig_var[c_idx]);
+                        }
+                        if t_val == NONE_U32 && orig_var[t_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Extra(extra_pos + 1), orig_var[t_idx]);
+                        }
+                        if f_val == NONE_U32 && orig_var[f_idx] != NONE_U32 {
+                            push_fixup(FixupSite::Extra(extra_pos + 2), orig_var[f_idx]);
+                        }
+                        emitted[i] = v.0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    emitted[rhs.expr.root.0 as usize]
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Dependency `const fn` Byte Slice Utilities
+// ---------------------------------------------------------------------------
+
+const fn slice_range(bytes: &[u8], start: usize, end: usize) -> &[u8] {
+    let (_, tail) = bytes.split_at(start);
+    tail.split_at(end - start).0
+}
+
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+const fn trim_bytes(bytes: &[u8]) -> &[u8] {
+    let mut start = 0;
+    while start < bytes.len() && is_ws(bytes[start]) {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && is_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    slice_range(bytes, start, end)
+}
+
+const fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && is_ws(bytes[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+const fn read_atom(bytes: &[u8], start: usize) -> (&[u8], usize) {
+    let mut end = start;
+    while end < bytes.len() && !is_ws(bytes[end]) && bytes[end] != b'(' && bytes[end] != b')' {
+        end += 1;
+    }
+    (slice_range(bytes, start, end), end)
+}
+
+const fn strip_prefix<'a>(bytes: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if bytes.len() < prefix.len() {
+        return None;
+    }
+    let (head, tail) = bytes.split_at(prefix.len());
+    if bytes_eq(head, prefix) { Some(tail) } else { None }
+}
+
+const fn find_byte(bytes: &[u8], target: u8) -> Option<usize> {
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == target {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn find_subslice(bytes: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return None;
+    }
+    let last = bytes.len() - needle.len();
+    let mut i = 0;
+    while i <= last {
+        if bytes_eq(slice_range(bytes, i, i + needle.len()), needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        let d = (b - b'0') as u64;
+        let Some(mul) = acc.checked_mul(10) else {
+            return None;
+        };
+        let Some(next) = mul.checked_add(d) else {
+            return None;
+        };
+        acc = next;
+        i += 1;
+    }
+    Some(acc)
+}
+
+const fn parse_u32(bytes: &[u8]) -> Option<u32> {
+    match parse_u64(bytes) {
+        Some(v) if v <= u32::MAX as u64 => Some(v as u32),
+        _ => None,
+    }
+}
+
+const fn parse_u8(bytes: &[u8]) -> Option<u8> {
+    match parse_u64(bytes) {
+        Some(v) if v <= u8::MAX as u64 => Some(v as u8),
+        _ => None,
+    }
+}
+
+const fn parse_i32(bytes: &[u8]) -> Option<i32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes[0] == b'-' {
+        let Some(v) = parse_u64(slice_range(bytes, 1, bytes.len())) else {
+            return None;
+        };
+        if v <= (i32::MAX as u64) + 1 {
+            Some((v as i64).wrapping_neg() as i32)
+        } else {
+            None
+        }
+    } else {
+        match parse_u64(bytes) {
+            Some(v) if v <= i32::MAX as u64 => Some(v as i32),
+            _ => None,
+        }
+    }
+}
+
+const fn parse_hex_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let mut acc = 0u64;
+    let mut i = 0;
+    while i < bytes.len() {
+        let d = match bytes[i] {
+            b'0'..=b'9' => (bytes[i] - b'0') as u64,
+            b'a'..=b'f' => (bytes[i] - b'a' + 10) as u64,
+            b'A'..=b'F' => (bytes[i] - b'A' + 10) as u64,
+            _ => return None,
+        };
+        acc = (acc << 4) | d;
+        i += 1;
+    }
+    Some(acc)
+}
+
+// ---------------------------------------------------------------------------
+// Unit & DST Verification Tests (Zero `std`, Pure `blaze-own` + `blaze-sim`)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_lir::builder::{Builder, Param, Variadic};
+    use blaze_lir::eval::{Outcome as LirOutcome, Val as LirVal, run_in as lir_run_in};
+    use blaze_lir::func::{BlockKind, Conv};
+    use blaze_lir::{IntCond, Op, Ty};
+    use blaze_own::cap::String;
+    use blaze_own::testing::heap;
+    use blaze_own::{Alloc, DropWith};
+    use blaze_sim::{Broken, Config, Tape};
+
+    use crate::opt::egraph_bce::{EgraphBceFuel, optimize_egraph_and_bce};
+
+    struct CapStrWriter<'a> {
+        buf: String,
+        alloc: Alloc<'a>,
+    }
+
+    impl fmt::Write for CapStrWriter<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            with alloc = self.alloc {
+                self.buf.push_str(s);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct DataRuleMismatch(&'static str);
+
+    impl fmt::Display for DataRuleMismatch {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    #[test]
+    fn shipped_rules_are_zero_tcb_certified_and_round_trip() {
+        let alloc = heap();
+        assert_eq!(SHIPPED_RULES.len(), 24);
+        for rule in SHIPPED_RULES.as_slice() {
+            assert!(
+                rule.proof.is_zero_tcb_certified(),
+                "shipped rule `{}` must carry zero-TCB proof certification",
+                rule.name
+            );
+        }
+        let mut writer = CapStrWriter { buf: with alloc = alloc { String::new() }, alloc };
+        format_table(&SHIPPED_RULES, &mut writer).expect("format_table");
+        let reparsed = parse_rules(writer.buf.as_str(), AdmissionPolicy::ZeroTcbLeanDefault)
+            .expect("round-trip parse_rules");
+        assert_eq!(reparsed.len(), SHIPPED_RULES.len());
+        for (a, b) in SHIPPED_RULES.as_slice().iter().zip(reparsed.as_slice()) {
+            assert_eq!(a, b);
+        }
+        writer.buf.drop_with(alloc);
+    }
+
+    #[test]
+    fn admission_gate_rejects_unverified_and_ub_introducing_rules() {
+        let fuzz_doc = "version 1\nrule bad_fuzz | (add ?0 ?1) => (or ?0 ?1) | cond=none | delta=1000 | hits=10 | proof=fuzz:99999\n";
+        assert_eq!(
+            parse_rules(fuzz_doc, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::UnverifiedRuleRejected { line: 2 })
+        );
+        assert_eq!(
+            parse_rules(fuzz_doc, AdmissionPolicy::AllowSmtPreview).err(),
+            Some(RuleParseError::UnverifiedRuleRejected { line: 2 })
+        );
+
+        let smt_doc = "version 1\nrule smt_only | (not (not ?0)) => ?0 | cond=none | delta=1000 | hits=10 | proof=smt:0123456789abcdef\n";
+        assert_eq!(
+            parse_rules(smt_doc, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::UnverifiedRuleRejected { line: 2 })
+        );
+        assert!(parse_rules(smt_doc, AdmissionPolicy::AllowSmtPreview).is_ok());
+
+        let trap_rhs = "version 1\nrule intro_div | (add ?0 ?1) => (udiv ?0 ?1) | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
+        assert_eq!(
+            parse_rules(trap_rhs, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::UnsoundTrappingRhs { line: 2 })
+        );
+
+        let unbound_rhs = "version 1\nrule unbound | (not ?0) => ?1 | cond=none | delta=100 | hits=1 | proof=exhaustive:8\n";
+        assert_eq!(
+            parse_rules(unbound_rhs, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::UnboundRhsVar { line: 2 })
+        );
+
+        let wide_exhaustive = "version 1\nrule too_wide | (not (not ?0)) => ?0 | cond=none | delta=100 | hits=1 | proof=exhaustive:16\n";
+        assert_eq!(
+            parse_rules(wide_exhaustive, AdmissionPolicy::ZeroTcbLeanDefault).err(),
+            Some(RuleParseError::UnverifiedRuleRejected { line: 2 })
+        );
+    }
+
+    #[test]
+    fn side_cond_nsw_refuses_flagless_instruction() {
+        struct SimpleEnv;
+        impl RuleMatchEnv for SimpleEnv {
+            fn resolve_alias(&self, v: u32) -> u32 {
+                v
+            }
+            fn resolve_const(&self, _v: u32) -> (Option<(u128, u32)>, bool) {
+                (None, false)
+            }
+            fn vars_equal(&self, a: u32, b: u32) -> (bool, bool) {
+                (a == b, false)
+            }
+            fn is_nonzero(&self, _v: u32) -> (bool, bool) {
+                (false, false)
+            }
+            fn is_nonnegative(&self, _v: u32) -> (bool, bool) {
+                (false, false)
+            }
+            fn inspect_binconst(&self, _v: u32) -> Option<(Op, u32, u128)> {
+                None
+            }
+        }
+
+        let alloc = heap();
+        let nsw_table = parse_rules(
+            "version 1\nrule nsw_guard | (add ?0 ?1) => (or ?0 ?1) | cond=nsw | delta=1000 | hits=1 | proof=lean:BlazeLir.BlazeAirRules.add_and_xor_to_or\n",
+            AdmissionPolicy::ZeroTcbLeanDefault,
+        )
+        .expect("parse nsw rule");
+
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let plain_add = b.binary(Op::Add, Flags::NONE, x, y);
+        let nsw_add = b.binary(Op::Add, Flags::NSW, x, y);
+        let res = b.binary(Op::Xor, Flags::NONE, plain_add, nsw_add);
+        b.ret(&[res]);
+        let func = b.finish_verified().expect("valid func").into_func();
+
+        assert!(
+            match_first_rule(&nsw_table, func.view(), plain_add.index(), &SimpleEnv).is_none(),
+            "nsw-guarded rule must NOT match flagless Op::Add"
+        );
+        assert!(
+            match_first_rule(&nsw_table, func.view(), nsw_add.index(), &SimpleEnv).is_some(),
+            "nsw-guarded rule must match Op::Add with Flags::NSW"
+        );
+    }
+
+    #[test]
+    fn egraph_fires_data_rule_add_and_xor_to_or_and_preserves_semantics() {
+        let alloc = heap();
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let and_v = b.binary(Op::And, Flags::NONE, x, y);
+        let xor_v = b.binary(Op::Xor, Flags::NONE, x, y);
+        let sum_v = b.binary(Op::Add, Flags::NONE, and_v, xor_v);
+        b.ret(&[sum_v]);
+        let func = b.finish_verified().expect("valid func").into_func();
+
+        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
+            .expect("optimize_egraph_and_bce");
+        assert!(out.changed, "DataRule add_and_xor_to_or must fire");
+        assert!(out.stats.egraph_rewrites_applied >= 1);
+        let has_or = (0..out.func.view().len()).any(|i| out.func.view().op(i) == Op::Or);
+        assert!(has_or, "expected Op::Or emitted by DataRule add_and_xor_to_or");
+
+        let cases: &[(u64, u64)] = &[
+            (0, 0),
+            (0, u64::MAX),
+            (u64::MAX, u64::MAX),
+            (0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA),
+            (0xDEAD_BEEF_CAFE_BABE, 0x1234_5678_9ABC_DEF0),
+            (i64::MIN as u64, 1),
+        ];
+        for &(vx, vy) in cases {
+            let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
+            let before = lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before");
+            let after = lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after");
+            assert_eq!(before, after, "mismatch on ({vx:#x}, {vy:#x})");
+            match after {
+                LirOutcome::Returned(vals) => {
+                    assert_eq!(vals[0], LirVal::Int(u128::from(vx | vy)));
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn egraph_fires_data_rule_sub_add_cancel_and_demorgan() {
+        let alloc = heap();
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let sub_v = b.binary(Op::Sub, Flags::NONE, x, y);
+        let cancel_v = b.binary(Op::Add, Flags::NONE, sub_v, y);
+        let nx = b.unary(Op::Not, Flags::NONE, cancel_v);
+        let ny = b.unary(Op::Not, Flags::NONE, y);
+        let nand = b.binary(Op::And, Flags::NONE, nx, ny);
+        let res = b.unary(Op::Not, Flags::NONE, nand);
+        b.ret(&[res]);
+        let func = b.finish_verified().expect("valid func").into_func();
+
+        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
+            .expect("optimize_egraph_and_bce");
+        assert!(out.changed);
+        assert!(out.stats.egraph_rewrites_applied >= 2);
+
+        let args = [LirVal::Int(0x1357_9BDF_2468_ACE0), LirVal::Int(0xF0F0_0F0F_AA55_55AA)];
+        let before = lir_run_in(func.view(), &args, 10_000, alloc).expect("eval before");
+        let after = lir_run_in(out.func.view(), &args, 10_000, alloc).expect("eval after");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn egraph_fires_data_rule_with_colored_branch_equality() {
+        let alloc = heap();
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let then_b = b.create_block(BlockKind::Normal);
+        let else_b = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let y = b.param(Ty::I64);
+        let z = b.param(Ty::I64);
+        let cmp = b.icmp(IntCond::Eq, x, y);
+        b.br(Flags::NONE, cmp, (then_b, &[]), (else_b, &[]));
+        b.begin(then_b);
+        // Under branch color `x == y`, `(x & z) + (y ^ z)` matches `(add (and ?0 ?1) (xor ?0 ?1))`!
+        let a = b.binary(Op::And, Flags::NONE, x, z);
+        let c = b.binary(Op::Xor, Flags::NONE, y, z);
+        let s = b.binary(Op::Add, Flags::NONE, a, c);
+        b.ret(&[s]);
+        b.begin(else_b);
+        b.ret(&[z]);
+        let func = b.finish_verified().expect("valid func").into_func();
+
+        let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
+            .expect("optimize_egraph_and_bce");
+        assert!(out.changed);
+        assert!(out.stats.colored_branch_facts_used >= 1, "expected colored equality to enable DataRule");
+        let args_eq = [LirVal::Int(0xCAFE), LirVal::Int(0xCAFE), LirVal::Int(0x1234)];
+        assert_eq!(
+            lir_run_in(func.view(), &args_eq, 10_000, alloc).unwrap(),
+            lir_run_in(out.func.view(), &args_eq, 10_000, alloc).unwrap()
+        );
+    }
+
+    #[test]
+    fn dst_data_rules_preserve_exact_semantics_across_seeds() {
+        let alloc = heap();
+        blaze_sim::check(Config::cases(32), |tape: &Tape| -> Result<(), Broken<DataRuleMismatch>> {
+            let mut b = Builder::new_in(64, alloc);
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let y = b.param(Ty::I64);
+            let choice = tape.below(6, "data_rule_family");
+            let res = match choice {
+                0 => {
+                    let a = b.binary(Op::And, Flags::NONE, x, y);
+                    let c = b.binary(Op::Xor, Flags::NONE, x, y);
+                    b.binary(Op::Add, Flags::NONE, a, c)
+                }
+                1 => {
+                    let o = b.binary(Op::Or, Flags::NONE, x, y);
+                    let c = b.binary(Op::Xor, Flags::NONE, x, y);
+                    b.binary(Op::Sub, Flags::NONE, o, c)
+                }
+                2 => {
+                    let o = b.binary(Op::Or, Flags::NONE, x, y);
+                    let a = b.binary(Op::And, Flags::NONE, x, y);
+                    b.binary(Op::Add, Flags::NONE, o, a)
+                }
+                3 => {
+                    let a = b.binary(Op::And, Flags::NONE, x, y);
+                    b.binary(Op::Sub, Flags::NONE, x, a)
+                }
+                4 => {
+                    let nx = b.unary(Op::Not, Flags::NONE, x);
+                    let a = b.binary(Op::And, Flags::NONE, nx, y);
+                    b.binary(Op::Or, Flags::NONE, x, a)
+                }
+                _ => {
+                    let ny = b.unary(Op::Neg, Flags::NONE, y);
+                    b.binary(Op::Sub, Flags::NONE, x, ny)
+                }
+            };
+            b.ret(&[res]);
+            let func = b.finish_verified().expect("valid dst func").into_func();
+            let out = optimize_egraph_and_bce(func.view(), EgraphBceFuel::default(), alloc)
+                .map_err(|_| Broken::Oracle(DataRuleMismatch("egraph_bce failed")))?;
+            if out.stats.egraph_rewrites_applied == 0 {
+                return Err(Broken::Oracle(DataRuleMismatch("expected DataRule rewrite to fire")));
+            }
+            let vx = tape.int_in(0u64..=u64::MAX, "x");
+            let vy = tape.int_in(0u64..=u64::MAX, "y");
+            let args = [LirVal::Int(u128::from(vx)), LirVal::Int(u128::from(vy))];
+            let before = lir_run_in(func.view(), &args, 10_000, alloc)
+                .map_err(|_| Broken::Oracle(DataRuleMismatch("eval before failed")))?;
+            let after = lir_run_in(out.func.view(), &args, 10_000, alloc)
+                .map_err(|_| Broken::Oracle(DataRuleMismatch("eval after failed")))?;
+            if before != after {
+                return Err(Broken::Oracle(DataRuleMismatch(
+                    "DataRule changed observable LIR output",
+                )));
+            }
+            Ok(())
+        })
+        .expect("DST passed");
+    }
+}

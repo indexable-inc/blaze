@@ -17,14 +17,15 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_code::record::{Held, Space, TrapKind};
+use blaze_code::record::{Held, MOST_PART_ALIGN, Space, TrapKind};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
     LirTablesView, Op, Sink, Ty, Value,
-    func::{Conv, DataId, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind, SlotRec},
+    func::{Conv, DataId, FnAttrs, ParamKind, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, Vec};
-use blaze_tier::{CallClobbers, Emitted, Machine, Names, Outside, TierError, TierName};
+use blaze_tier::{CallClobbers, Emitted, Machine, Names, Os, Outside, TierError, TierName};
 
 use crate::pass::{BRK_DIV_OVERFLOW, BRK_DIV_ZERO, BRK_UNREACHABLE};
 
@@ -67,17 +68,283 @@ use super::mra::mra_fast::{allocate_mfunc_fast_with_traffic, allocate_mfunc_tpde
 const NONE_U32: u32 = u32::MAX;
 const MOST_SLOT_ALIGN: u8 = 12;
 
-/// Operations excluded by cold scalar tier policy before instruction selection.
+/// Whether a scalar element can be selected without soft-float legalization.
+pub fn direct_type_admitted(ty: Ty) -> bool {
+    !matches!(ty.elem(), blaze_lir::ty::Scalar::F16 | blaze_lir::ty::Scalar::F128)
+}
+
+/// Operation-only filter for callers that have not decoded operands or resolved names.
 pub fn cold_direct_op(op: Op) -> bool {
-    !matches!(
-        op,
-        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-            | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke | Op::InvokeIndirect | Op::Resume
-            | Op::Suspend | Op::Cancelled | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore
-            | Op::Gather | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
-            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
-            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
-    )
+    !matches!(direct_op_rule(op), DirectOpRule::Unsupported)
+}
+
+enum DirectOpRule {
+    Supported,
+    Unsupported,
+    Param,
+    IntAlu,
+    NarrowIntAlu,
+    FloatAlu,
+    Load,
+    Store,
+    Select,
+    IntExtend,
+    IntTruncate,
+    IntToFloat,
+    FloatToInt,
+    FloatConvert,
+    Bitcast,
+    IntCompare,
+    FloatCompare,
+    Overflow,
+    AtomicStore,
+    CompareExchange,
+    Freeze,
+    ScalarIdentity,
+    PtrAdd,
+    BulkMemory,
+    Switch,
+    Tls,
+    VectorResult,
+    VectorLanes,
+    VectorShuffle,
+    VectorExtract,
+    VectorMask,
+}
+
+fn direct_op_rule(op: Op) -> DirectOpRule {
+    match op {
+        Op::Load => DirectOpRule::Load,
+        Op::Store => DirectOpRule::Store,
+        Op::Select => DirectOpRule::Select,
+        Op::Zext | Op::Sext => DirectOpRule::IntExtend,
+        Op::Trunc => DirectOpRule::IntTruncate,
+        Op::UitoFp | Op::SitoFp => DirectOpRule::IntToFloat,
+        Op::FptoUi | Op::FptoSi => DirectOpRule::FloatToInt,
+        Op::Fpext | Op::Fptrunc => DirectOpRule::FloatConvert,
+        Op::Bitcast => DirectOpRule::Bitcast,
+        Op::Icmp => DirectOpRule::IntCompare,
+        Op::Fcmp => DirectOpRule::FloatCompare,
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::UmulOverflow | Op::SmulOverflow => DirectOpRule::Overflow,
+        Op::AtomicStore => DirectOpRule::AtomicStore,
+        Op::Cmpxchg => DirectOpRule::CompareExchange,
+        Op::Freeze => DirectOpRule::Freeze,
+        Op::PtrAddr | Op::Expose | Op::FromExposed => DirectOpRule::ScalarIdentity,
+        Op::PtrAdd => DirectOpRule::PtrAdd,
+        Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => DirectOpRule::BulkMemory,
+        Op::Switch => DirectOpRule::Switch,
+        Op::TlsAddr => DirectOpRule::Tls,
+        Op::Vconst => DirectOpRule::VectorResult,
+        Op::Splat | Op::Insert => DirectOpRule::VectorLanes,
+        Op::Shuffle => DirectOpRule::VectorShuffle,
+        Op::Extract => DirectOpRule::VectorExtract,
+        Op::Bitmask => DirectOpRule::VectorMask,
+        Op::Param => DirectOpRule::Param,
+        Op::Iconst | Op::IconstWide | Op::Add | Op::Sub | Op::Mul | Op::Neg
+            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
+            | Op::Rotl | Op::Rotr | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
+            | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
+            | Op::Bitrev => DirectOpRule::IntAlu,
+        Op::Umulhi | Op::Smulhi | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+            | Op::AtomicLoad | Op::AtomicRmw
+            => DirectOpRule::NarrowIntAlu,
+        Op::Fconst | Op::FconstWide | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv
+            | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
+            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+            => DirectOpRule::FloatAlu,
+        Op::TargetIntrinsic | Op::FrameAddress | Op::ReturnAddress
+            | Op::StackPointer | Op::DynAlloca | Op::Asm | Op::AsmBr | Op::Invoke
+            | Op::InvokeIndirect | Op::Resume | Op::Suspend | Op::Cancelled
+            | Op::Swizzle | Op::MaskedLoad | Op::MaskedStore | Op::Gather
+            | Op::Scatter | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+            | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+            | Op::ReduceFmin | Op::ReduceFmax | Op::AddrSpaceCast | Op::GpuBarrier
+            | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery => DirectOpRule::Unsupported,
+        Op::Null | Op::Uninit | Op::Assume
+            | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::SlotAddr
+            | Op::SlotLive | Op::SlotDead | Op::Fence | Op::Call | Op::CallIndirect
+            | Op::Project | Op::Jump | Op::Br | Op::Return
+            | Op::Unreachable | Op::Trap | Op::TailCall | Op::TailCallIndirect
+            | Op::StackSave | Op::StackRestore => DirectOpRule::Supported,
+    }
+}
+
+/// Shared operation admission for direct selection.
+pub fn direct_op_admission(
+    op: Op, ty: Ty, data: u32, extra: &[u32], value_ty: impl Fn(Value) -> Ty, has_tls: bool,
+) -> Result<(), &'static str> {
+    if !direct_type_admitted(ty) {
+        return Err("unsupported float type");
+    }
+    let operand_ty = |index: usize| extra.get(index).map_or(Ty::NONE, |&word| value_ty(Value(word)));
+    let data_ty = || value_ty(Value(data));
+    let check = |admitted: bool, what| admitted.then_some(()).ok_or(what);
+    let vector_alu = || vec128_alu_op(op, ty).is_some() || is_direct_vec64_alu(op, ty);
+    match direct_op_rule(op) {
+        DirectOpRule::Supported => Ok(()),
+        DirectOpRule::Unsupported => Err("outside DirectFastIselSink cold scalar subset"),
+        DirectOpRule::Param => check(is_supported_value_ty(ty)
+            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported block parameter type"),
+        DirectOpRule::IntAlu => check(is_scalar_int_or_ptr(ty) || ty == Ty::I128 || vector_alu(), "unsupported integer operation type"),
+        DirectOpRule::NarrowIntAlu => check(is_scalar_int_or_ptr(ty) || vector_alu(), "unsupported narrow integer operation type"),
+        DirectOpRule::FloatAlu => check(is_scalar_fp(ty) || vector_alu(), "unsupported float operation type"),
+        DirectOpRule::Load => check(is_supported_value_ty(ty), "non-scalar load"),
+        DirectOpRule::Store => check(is_supported_value_ty(operand_ty(0)), "non-scalar store"),
+        DirectOpRule::Select => {
+            check(operand_ty(0) == Ty::I1, "select requires a scalar predicate")?;
+            check(is_supported_value_ty(ty), "unsupported select result type")
+        }
+        DirectOpRule::IntExtend => check(is_scalar_int_or_ptr(data_ty())
+            && (is_scalar_int_or_ptr(ty) || ty == Ty::I128), "unsupported integer extension"),
+        DirectOpRule::IntTruncate => check(is_scalar_int_or_ptr(ty)
+            && (is_scalar_int_or_ptr(data_ty()) || data_ty() == Ty::I128), "unsupported integer truncation"),
+        DirectOpRule::IntToFloat => check(is_scalar_int_or_ptr(data_ty()) && is_scalar_fp(ty), "non-scalar int-to-fp"),
+        DirectOpRule::FloatToInt => check(is_scalar_fp(data_ty()) && is_scalar_int_or_ptr(ty), "non-scalar fp-to-int"),
+        DirectOpRule::FloatConvert => check(is_scalar_fp(data_ty()) && is_scalar_fp(ty), "non-f32/f64 fpext/fptrunc"),
+        DirectOpRule::Bitcast => {
+            let src = data_ty();
+            check((is_supported_scalar(src) && is_supported_scalar(ty)) || (is_q128_ty(src) && is_q128_ty(ty)),
+                "unsupported bitcast types")
+        }
+        DirectOpRule::IntCompare => {
+            let src = operand_ty(1);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128
+                || (is_vec128(src) && vec_mask_elem_size(ty).is_some()), "unsupported icmp operand type")
+        }
+        DirectOpRule::FloatCompare => check(is_scalar_fp(operand_ty(1)), "non-f32/f64 fcmp"),
+        DirectOpRule::Overflow => {
+            let src = operand_ty(0);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-scalar overflow arithmetic")
+        }
+        DirectOpRule::AtomicStore => check(is_scalar_int_or_ptr(operand_ty(0)), "non-scalar-64 atomic_store"),
+        DirectOpRule::CompareExchange => check(is_scalar_int_or_ptr(operand_ty(1)), "non-scalar-64 cmpxchg"),
+        DirectOpRule::Freeze => check(is_supported_value_ty(ty)
+            || vreg_class_for_ty(ty) == Some(VRegClass::Vec128), "unsupported freeze type"),
+        DirectOpRule::ScalarIdentity => check(is_supported_scalar(ty), "unsupported pointer cast type"),
+        DirectOpRule::PtrAdd => check(ty == Ty::PTR && is_scalar_int_or_ptr(operand_ty(1)), "unsupported ptr_add operands"),
+        DirectOpRule::BulkMemory => check(is_scalar_int_or_ptr(operand_ty(2)), "unsupported bulk memory length"),
+        DirectOpRule::Switch => {
+            let src = operand_ty(0);
+            check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-integer switch")
+        }
+        DirectOpRule::Tls => check(has_tls, "TLS symbol resolution is unavailable"),
+        DirectOpRule::VectorResult => check(is_vec128(ty), "expected a 128-bit vector result"),
+        DirectOpRule::VectorLanes => check(splat_kind_for_ty(ty).is_some(), "unsupported vector lanes"),
+        DirectOpRule::VectorShuffle => {
+            let lanes = ty.lanes();
+            check(is_vec128(ty) && operand_ty(0) == ty && operand_ty(1) == ty
+                && matches!(lanes, 1 | 2 | 4 | 8 | 16)
+                && extra.get(3..).is_some_and(|mask| {
+                    mask.len() == to_idx(lanes) && mask.iter().all(|&lane| lane < 2 * lanes)
+                }), "shuffle on unsupported vector type or mask")
+        }
+        DirectOpRule::VectorExtract => check(splat_kind_for_ty(operand_ty(0)).is_some(), "unsupported vector extract lanes"),
+        DirectOpRule::VectorMask => check(vec_mask_elem_size(data_ty()).is_some(), "unsupported vector mask lanes"),
+    }
+}
+
+fn is_direct_vec64_alu(op: Op, ty: Ty) -> bool {
+    matches!(splat_kind_for_ty(ty), Some(SplatKind::Int { elem_size: 3 }))
+        && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
+}
+
+/// Entry ABI checks and the return register masks used by the selector.
+pub fn direct_entry_admission(
+    attrs: u32, sig: Sig<'_>,
+) -> Result<(u32, u32), (Op, &'static str)> {
+    if attrs & FnAttrs::NAKED != 0 {
+        return Err((Op::Param, "naked function"));
+    }
+    if sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0 {
+        return Err((Op::Param, "non-C or variadic function signature"));
+    }
+    for param in sig.params {
+        match ParamKind::from_byte(param.kind) {
+            Some(ParamKind::Value | ParamKind::Sret) => {}
+            Some(ParamKind::Byval) => return Err((Op::Param, "byval entry parameter")),
+            None => return Err((Op::Param, "invalid entry parameter kind")),
+        }
+        let ty = Ty(param.ty);
+        if !is_supported_scalar(ty) && ty != Ty::I128 {
+            return Err((Op::Param, "unsupported block/function parameter type"));
+        }
+    }
+
+    direct_return_masks(sig.rets).map_err(|why| (Op::Return, why))
+}
+
+fn direct_return_masks(rets: &[blaze_lir::func::ParamRec]) -> Result<(u32, u32), &'static str> {
+    let mut gr = 0;
+    let mut fr = 0;
+    for ret in rets {
+        let ty = Ty(ret.ty);
+        if ty == Ty::I128 {
+            gr += 2;
+        } else if is_scalar_fp(ty) {
+            fr += 1;
+        } else if is_supported_scalar(ty) {
+            gr += 1;
+        } else {
+            return Err("unsupported return type");
+        }
+        if gr > 8 {
+            return Err("too many GPR return lanes");
+        }
+        if fr > 8 {
+            return Err("too many FP returns");
+        }
+    }
+    Ok(((1u32 << gr) - 1, (1u32 << fr) - 1))
+}
+
+/// Whether the direct selector can place this slot in its local stack frame.
+pub fn direct_slot_admitted(rec: SlotRec) -> bool {
+    match SlotKind::from_byte(rec.kind) {
+        Some(SlotKind::Temp | SlotKind::Named | SlotKind::ArgSpill) => rec.align <= MOST_SLOT_ALIGN,
+        Some(SlotKind::WorkgroupShared) | None => false,
+    }
+}
+
+/// Check the ABI of an outgoing C call before placing arguments. Planning without a target
+/// OS requires tail-call arguments to fit the stricter AAPCS64 register layout.
+pub fn direct_call_admission(
+    sig: Sig<'_>, tail: bool, tables: &LirTablesView<'_>, os: Option<Os>,
+) -> Result<(), &'static str> {
+    if sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0 {
+        return Err("non-C or variadic call signature");
+    }
+    let mut tail_abi = AbiWalk::new(os.unwrap_or(Os::Linux), false);
+    for param in sig.params {
+        let ty = Ty(param.ty);
+        if !is_supported_scalar(ty) && ty != Ty::I128 {
+            return Err("non-scalar call parameter type");
+        }
+        match ParamKind::from_byte(param.kind) {
+            Some(ParamKind::Value | ParamKind::Sret) => {}
+            Some(ParamKind::Byval) => {
+                if tail {
+                    return Err("byval tail call argument");
+                }
+                let facts = param.facts.checked_sub(1).and_then(|row| tables.param_facts.get(row as usize));
+                if ty != Ty::PTR || facts.is_none_or(|facts| facts.align > 4) {
+                    return Err("byval requires a pointer and alignment up to 16 bytes");
+                }
+            }
+            None => return Err("invalid call parameter kind"),
+        }
+        if tail && !matches!(tail_abi.next_param(param), Some(AbiLoc::Gpr(_) | AbiLoc::Fp(_) | AbiLoc::GprPair(..))) {
+            return Err("stacked tail call argument");
+        }
+    }
+    if sig.rets.len() > 1 && sig.rets.iter().any(|ret| Ty(ret.ty) == Ty::I128) {
+        return Err("i128 in a multi-return call");
+    }
+    direct_return_masks(sig.rets).map(|_| ())
 }
 
 #[inline]
@@ -336,6 +603,13 @@ pub struct DirectFastIselSink<'a> {
 
     // Stack slots & running outgoing call argument high-water mark.
     slot_rel_offs: Vec<u32, Alloc<'a>>,
+    slot_recs: Vec<SlotRec, Alloc<'a>>,
+    val_slot_prov: Vec<u32, Alloc<'a>>,
+    slot_events: Vec<(u32, u32), Alloc<'a>>,
+    slot_never_kill: Vec<bool, Alloc<'a>>,
+    first_event_slot: u32,
+    multi_event_slots: bool,
+    slot_prov_incomplete: bool,
     slots_cursor: u32,
     most_slot_align: u32,
     max_outgoing_args: u32,
@@ -399,6 +673,13 @@ impl<'a> DirectFastIselSink<'a> {
             ret_gpr_mask: 0,
             ret_fp_mask: 0,
             slot_rel_offs: Vec::new_in(alloc),
+            slot_recs: Vec::new_in(alloc),
+            val_slot_prov: Vec::new_in(alloc),
+            slot_events: Vec::new_in(alloc),
+            slot_never_kill: Vec::new_in(alloc),
+            first_event_slot: NONE_U32,
+            multi_event_slots: false,
+            slot_prov_incomplete: false,
             slots_cursor: 0,
             most_slot_align: 16,
             max_outgoing_args: 0,
@@ -884,7 +1165,13 @@ impl<'a> DirectFastIselSink<'a> {
                     what: "missing data row",
                 });
             };
-            let align_exp = u8_of(data.align).unwrap_or(0).min(12);
+            let Some(align_exp) = u8_of(data.align).filter(|&align| align <= MOST_PART_ALIGN) else {
+                return Err(DirectIselError::UnsupportedOp {
+                    op: Op::DataAddr,
+                    inst: inst.0,
+                    what: "data align > 4 KiB",
+                });
+            };
             let align = 1u32 << u32::from(align_exp);
             let cur = u32_of(self.relro.relro.len())
                 .ok_or(DirectIselError::Tier(TierError::TooLarge { tier: TierName::Optimizer, what: "relro" }))?;
@@ -1088,23 +1375,12 @@ impl<'a> DirectFastIselSink<'a> {
             self.fail_unsupported(op, val, "C tail call from a preserve-all function");
             return;
         }
-        if sig.conv != Conv::C as u8 || (sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0 {
-            self.fail_unsupported(op, val, "non-C or variadic call signature");
+        if let Err(what) = direct_call_admission(sig, tail, tables, Some(self.opts.machine.os)) {
+            self.fail_unsupported(op, val, what);
             return;
         }
         if arg_words.len() != sig.params.len() {
             self.fail_unsupported(op, val, "variadic or mismatched call arguments");
-            return;
-        }
-        for p in sig.params.iter().chain(sig.rets.iter()) {
-            let ty = Ty(p.ty);
-            if !is_supported_scalar(ty) && ty != Ty::I128 {
-                self.fail_unsupported(op, val, "non-scalar call parameter/return type");
-                return;
-            }
-        }
-        if sig.rets.len() > 1 && sig.rets.iter().any(|r| Ty(r.ty) == Ty::I128) {
-            self.fail_unsupported(op, val, "i128 in a multi-return call");
             return;
         }
 
@@ -1133,10 +1409,6 @@ impl<'a> DirectFastIselSink<'a> {
         let mut walk = AbiWalk::new(self.opts.machine.os, false);
         let mut byval_ptrs: Vec<(usize, MReg), Alloc<'a>> = Vec::new_in(self.alloc);
         if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) == Some(ParamKind::Byval)) {
-            if tail {
-                self.fail_unsupported(op, val, "byval tail call argument");
-                return;
-            }
             let Some(mut cursor) = sig.params.iter()
                 .try_for_each(|param| walk.next_param(param).map(|_| ()))
                 .and_then(|()| walk.stack.aligned16())
@@ -1150,10 +1422,7 @@ impl<'a> DirectFastIselSink<'a> {
                 if ParamKind::from_byte(param.kind) != Some(ParamKind::Byval) {
                     continue;
                 }
-                let Some(facts) = tables.facts(param).filter(|f| f.align <= 4 && Ty(param.ty) == Ty::PTR) else {
-                    self.fail_unsupported(op, val, "byval requires a pointer and alignment up to 16 bytes");
-                    return;
-                };
+                let facts = tables.facts(param).expect("admitted byval parameter has facts");
                 let Some((off, end)) = align_up_u32(cursor, 1 << facts.align)
                     .and_then(|off| off.checked_add(facts.size).map(|end| (off, end)))
                 else {
@@ -1191,10 +1460,6 @@ impl<'a> DirectFastIselSink<'a> {
             };
             let arg_val = Value(arg_w);
             let byval = byval_ptrs.next_if(|entry| entry.0 == idx).map(|entry| entry.1);
-            if tail && matches!(loc, AbiLoc::Stack { .. } | AbiLoc::Stack128 { .. }) {
-                self.fail_unsupported(op, val, "stacked tail call argument");
-                return;
-            }
             match loc {
                 AbiLoc::Gpr(r) => {
                     let sr = byval.unwrap_or_else(|| self.get_val(arg_val, true));
@@ -1512,6 +1777,264 @@ impl<'a> DirectFastIselSink<'a> {
         }
     }
 
+    #[inline]
+    fn push_slot_event(&mut self, mblk: u32, slot_raw: u32, dead: bool) {
+        if self.first_event_slot == NONE_U32 {
+            self.first_event_slot = slot_raw;
+        } else if self.first_event_slot != slot_raw {
+            self.multi_event_slots = true;
+        }
+        self.slot_events.push((mblk, (slot_raw << 1) | u32::from(dead)));
+    }
+
+    /// Records LIR stack-slot provenance (`SlotAddr` -> `PtrAdd`/`Freeze`/`PtrWithAddr`) and
+    /// per-`MBlock` `Live`/`Dead` events while streaming so [`Self::pack_slots_colored`] can
+    /// color disjoint/dead local stack slots before [`Self::resolve_deferred_defs`] patches them.
+    fn record_slot_op_events(&mut self, val: Value, op: Op, ty: Ty, data: u32, extra: &[u32]) {
+        if self.slot_recs.is_empty() || self.slot_prov_incomplete {
+            return;
+        }
+        let v_idx = val.index();
+        if self.val_slot_prov.len() <= v_idx {
+            self.val_slot_prov.resize(v_idx.saturating_add(1), NONE_U32);
+        }
+        let slot_count = self.slot_recs.len();
+        let mblk = self.cur_mblk.0;
+        if op == Op::SlotLive {
+            if to_idx(data) < slot_count {
+                self.push_slot_event(mblk, data, false);
+            }
+        } else if op == Op::SlotDead {
+            if to_idx(data) < slot_count {
+                self.push_slot_event(mblk, data, true);
+            }
+        } else if op == Op::SlotAddr {
+            if to_idx(data) < slot_count {
+                self.val_slot_prov[v_idx] = data;
+            }
+        } else if op == Op::PtrAdd || op == Op::PtrWithAddr {
+            if let Some(&src_raw) = extra.first() {
+                let src_idx = to_idx(src_raw);
+                if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
+                    self.val_slot_prov[v_idx] = inherited;
+                } else {
+                    self.slot_prov_incomplete = true;
+                }
+            }
+        } else if op == Op::Freeze {
+            let src_idx = to_idx(data);
+            if let Some(&inherited) = self.val_slot_prov.get(src_idx) {
+                self.val_slot_prov[v_idx] = inherited;
+            } else {
+                self.slot_prov_incomplete = true;
+            }
+        } else if op == Op::Switch {
+            let scrut = Value(extra.first().copied().unwrap_or(0));
+            let scrut_ty = self.vals.get(scrut.index()).map_or(Ty::NONE, |e| e.ty);
+            let scrut_words = to_idx(scrut_ty.const_words());
+            let mut mark_use = |this: &mut Self, v_raw: u32| {
+                let vi = to_idx(v_raw);
+                if let Some(&s_raw) = this.val_slot_prov.get(vi) {
+                    if s_raw != NONE_U32 {
+                        this.push_slot_event(mblk, s_raw, false);
+                        if let Some(nk) = this.slot_never_kill.get_mut(to_idx(s_raw)) {
+                            *nk = true;
+                        }
+                    }
+                } else {
+                    this.slot_prov_incomplete = true;
+                }
+            };
+            mark_use(self, scrut.0);
+            let def_argc = to_idx(extra.get(2).copied().unwrap_or(0));
+            if let Some(def_args) = extra.get(3..3 + def_argc) {
+                for &arg in def_args {
+                    mark_use(self, arg);
+                }
+            }
+            let mut pos = 3 + def_argc;
+            let n_cases = to_idx(extra.get(pos).copied().unwrap_or(0));
+            pos += 1;
+            for _ in 0..n_cases {
+                pos = pos.saturating_add(scrut_words).saturating_add(1);
+                let c_argc = to_idx(extra.get(pos).copied().unwrap_or(0));
+                pos += 1;
+                if let Some(c_args) = extra.get(pos..pos + c_argc) {
+                    for &arg in c_args {
+                        mark_use(self, arg);
+                    }
+                }
+                pos = pos.saturating_add(c_argc);
+            }
+        } else {
+            let layout = op.info().layout;
+            let words: &[u32] = match layout {
+                Layout::None => &[],
+                Layout::Data(_) => core::slice::from_ref(&data),
+                Layout::Extra(_) => extra,
+            };
+            let escapes = op == Op::Select || op.is_terminator();
+            let mut incomplete = false;
+            let val_slot_prov = &self.val_slot_prov;
+            let slot_events = &mut self.slot_events;
+            let slot_never_kill = &mut self.slot_never_kill;
+            let first_event_slot = &mut self.first_event_slot;
+            let multi_event_slots = &mut self.multi_event_slots;
+            let walked = walk::<()>(words, layout.fields(), ty, &[], &mut |w| {
+                if let Word::Value(v_raw) = w {
+                    let vi = to_idx(v_raw);
+                    if let Some(&s_raw) = val_slot_prov.get(vi) {
+                        if s_raw != NONE_U32 {
+                            if *first_event_slot == NONE_U32 {
+                                *first_event_slot = s_raw;
+                            } else if *first_event_slot != s_raw {
+                                *multi_event_slots = true;
+                            }
+                            slot_events.push((mblk, s_raw << 1));
+                            if escapes
+                                && let Some(nk) = slot_never_kill.get_mut(to_idx(s_raw))
+                            {
+                                *nk = true;
+                            }
+                        }
+                    } else {
+                        incomplete = true;
+                    }
+                }
+                Ok(())
+            });
+            if incomplete || walked.is_err() {
+                self.slot_prov_incomplete = true;
+            }
+        }
+    }
+
+    /// Runs lifetime-colored stack-slot packing (`crate::pass::frame::pack_slots_from_events`)
+    /// over `self.mfunc` for multi-slot frames > 1 KiB before [`Self::resolve_deferred_defs`]
+    /// patches `SlotAddr` and `slot_mem_fixups`, reclaiming disjoint/dead local stack bytes.
+    fn pack_slots_colored(&mut self) -> Result<(), DirectIselError> {
+        if self.slot_prov_incomplete
+            || !self.multi_event_slots
+            || self.slot_recs.len() <= 1
+            || self.slots_cursor <= 1024
+            || self.mfunc.block_order.is_empty()
+        {
+            return Ok(());
+        }
+        self.mfunc.rebuild_cfg(self.alloc);
+        let blocks = self.mfunc.block_order.len();
+        let total_mblocks = self.mfunc.block_insts.len();
+        let mut mblk_to_dense: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_mblocks, self.alloc);
+        mblk_to_dense.resize(total_mblocks, NONE_U32);
+        for (dense, &mb) in self.mfunc.block_order.iter().enumerate() {
+            if let Some(slot) = mblk_to_dense.get_mut(to_idx(mb.0)) {
+                *slot = u32_of(dense).unwrap_or(NONE_U32);
+            }
+        }
+
+        // Compute dense RPO over reachable `block_order` starting at block 0.
+        let mut visited: Vec<bool, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        visited.resize(blocks, false);
+        let mut postorder: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        let mut stack: Vec<(usize, usize), Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        visited[0] = true;
+        stack.push((0, 0));
+        while let Some((b, next_s)) = stack.pop() {
+            let mb = self.mfunc.block_order[b];
+            let succs = self.mfunc.block_succs(mb);
+            if next_s < succs.len() {
+                stack.push((b, next_s + 1));
+                let succ_mb = succs[next_s];
+                if let Some(&succ_dense) = mblk_to_dense.get(to_idx(succ_mb.0))
+                    && succ_dense != NONE_U32
+                {
+                    let sd = to_idx(succ_dense);
+                    if !visited[sd] {
+                        visited[sd] = true;
+                        stack.push((sd, 0));
+                    }
+                }
+            } else {
+                postorder.push(u32_of(b).unwrap_or(0));
+            }
+        }
+        postorder.reverse();
+
+        // Counting-sort recorded `(mblk, event)` pairs by dense block index preserving intra-block order.
+        let mut counts: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        counts.resize(blocks, 0);
+        let mut total_events = 0usize;
+        for &(mb_raw, _) in self.slot_events.iter() {
+            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
+                && dense != NONE_U32
+            {
+                counts[to_idx(dense)] = counts[to_idx(dense)].saturating_add(1);
+                total_events = total_events.saturating_add(1);
+            }
+        }
+        let mut event_start: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks + 1, self.alloc);
+        let mut cursor: u32 = 0;
+        for &c in counts.iter() {
+            event_start.push(cursor);
+            cursor = cursor.saturating_add(c);
+        }
+        event_start.push(cursor);
+
+        let mut write_at: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, self.alloc);
+        write_at.extend_from_slice(&event_start[..blocks]);
+        let mut events: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(total_events, self.alloc);
+        events.resize(total_events, 0);
+        for &(mb_raw, ev) in self.slot_events.iter() {
+            if let Some(&dense) = mblk_to_dense.get(to_idx(mb_raw))
+                && dense != NONE_U32
+            {
+                let d = to_idx(dense);
+                let pos = to_idx(write_at[d]);
+                write_at[d] = write_at[d].saturating_add(1);
+                if let Some(dst) = events.get_mut(pos) {
+                    *dst = ev;
+                }
+            }
+        }
+
+        let mfunc = &self.mfunc;
+        let packed = crate::pass::frame::pack_slots_from_events(
+            &self.slot_recs,
+            blocks,
+            &postorder,
+            |b, visit| {
+                let mb = mfunc.block_order[b];
+                for &succ_mb in mfunc.block_succs(mb) {
+                    if let Some(&sd) = mblk_to_dense.get(to_idx(succ_mb.0))
+                        && sd != NONE_U32
+                    {
+                        visit(to_idx(sd));
+                    }
+                }
+            },
+            &event_start,
+            &events,
+            &self.slot_never_kill,
+            0,
+            crate::pass::FRAME_LIMIT,
+            self.alloc,
+        )
+        .map_err(|_| DirectIselError::Tier(TierError::TooLarge {
+            tier: TierName::Optimizer,
+            what: "local stack slots",
+        }))?;
+        let packed_end = u32::try_from(packed.end).map_err(|_| {
+            DirectIselError::Tier(TierError::TooLarge {
+                tier: TierName::Optimizer,
+                what: "local stack slots",
+            })
+        })?;
+        self.slot_rel_offs.clear();
+        self.slot_rel_offs.extend_from_slice(&packed.slot_at);
+        self.slots_cursor = packed_end;
+        Ok(())
+    }
+
     fn stack_recipe_off(&self, slot: SlotId, disp: i64) -> i64 {
         // Recipe displacement is a wrapping machine pointer offset.
         (i64::from(self.max_outgoing_args) + i64::from(self.slot_rel_offs[slot.index()])).wrapping_add(disp)
@@ -1663,74 +2186,16 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
         if self.is_entry_block {
-            let fn_attrs = tables.head.attrs;
-            if (fn_attrs & blaze_lir::func::FnAttrs::NAKED) != 0 {
-                self.fail(DirectIselError::UnsupportedOp {
-                    op: Op::Param,
-                    inst: 0,
-                    what: "naked function",
-                });
-                return;
-            }
             self.entry_sig_id = SigId(tables.head.sig);
-            let fn_sig = tables.sig(self.entry_sig_id);
-            if fn_sig.conv != Conv::C as u8
-                || (fn_sig.bits & blaze_lir::func::SigRec::VARIADIC) != 0
-            {
-                self.fail(DirectIselError::UnsupportedOp {
-                    op: Op::Param,
-                    inst: 0,
-                    what: "non-C or variadic function signature",
-                });
-                return;
-            }
-            let mut ret_gpr_mask: u32 = 0;
-            let mut ret_fp_mask: u32 = 0;
-            let mut gr: u8 = 0;
-            let mut fr: u8 = 0;
-            for r in fn_sig.rets {
-                let ty = Ty(r.ty);
-                if ty == Ty::I128 {
-                    if gr > 6 {
-                        self.fail(DirectIselError::UnsupportedOp { op: Op::Return, inst: 0, what: "too many GPR return lanes" });
-                        return;
-                    }
-                    ret_gpr_mask |= 3u32 << u32::from(gr);
-                    gr += 2;
-                    continue;
-                }
-                if !is_supported_scalar(ty) {
-                    self.fail(DirectIselError::UnsupportedOp {
-                        op: Op::Return,
-                        inst: 0,
-                        what: "unsupported return type",
-                    });
+            let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
+                tables.head.attrs, tables.sig(self.entry_sig_id),
+            ) {
+                Ok(masks) => masks,
+                Err((op, what)) => {
+                    self.fail_unsupported(op, Value(0), what);
                     return;
                 }
-                if is_scalar_fp(ty) {
-                    if fr >= 8 {
-                        self.fail(DirectIselError::UnsupportedOp {
-                            op: Op::Return,
-                            inst: 0,
-                            what: "too many FP returns",
-                        });
-                        return;
-                    }
-                    ret_fp_mask |= 1u32 << u32::from(fr);
-                    fr += 1;
-                } else {
-                    if gr >= 8 {
-                        self.fail(DirectIselError::UnsupportedOp {
-                            op: Op::Return,
-                            inst: 0,
-                            what: "too many GPR returns",
-                        });
-                        return;
-                    }
-                    ret_gpr_mask |= 1u32 << u32::from(gr);
-                    gr += 1;
-                }
-            }
+            };
             self.ret_gpr_mask = ret_gpr_mask;
             self.ret_fp_mask = ret_fp_mask;
             self.mfunc.ret_live_gprs = DEFAULT_RET_LIVE_GPRS | ret_gpr_mask;
@@ -1741,7 +2206,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
     fn push_slot(&mut self, rec: SlotRec) -> SlotId {
         let id = u32_of(self.slot_rel_offs.len()).unwrap_or(u32::MAX);
-        if rec.kind == SlotKind::WorkgroupShared as u8 || rec.align > MOST_SLOT_ALIGN {
+        self.slot_recs.push(rec);
+        self.slot_never_kill.push(false);
+        if !direct_slot_admitted(rec) {
             self.fail(DirectIselError::UnsupportedOp {
                 op: Op::SlotAddr,
                 inst: self.vals_len_u32(),
@@ -1810,6 +2277,12 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if self.error.is_some() {
             return;
         }
+        let value_ty = |v: Value| self.vals.get(v.index()).map_or(Ty::NONE, |entry| entry.ty);
+        if let Err(what) = direct_op_admission(op, ty, data, extra, value_ty, true) {
+            self.fail_unsupported(op, val, what);
+            return;
+        }
+        self.record_slot_op_events(val, op, ty, data, extra);
 
         if op != Op::Param {
             self.flush_entry_params();
@@ -1837,9 +2310,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             return;
         }
 
-        if matches!(splat_kind_for_ty(ty), Some(SplatKind::Int { elem_size: 3 }))
-            && matches!(op, Op::Mul | Op::Smin | Op::Smax | Op::Umin | Op::Umax)
-        {
+        if is_direct_vec64_alu(op, ty) {
             let a = self.get_val(Value(extra[0]), false);
             let b = self.get_val(Value(extra[1]), false);
             let dst = self.alloc_res_vreg(val, ty).expect("supported 64-bit lane ALU result");
@@ -1993,7 +2464,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Vconst if is_vec128(ty) => {
+            Op::Vconst => {
                 let mut bytes = [0; 16];
                 for (chunk, word) in bytes.chunks_exact_mut(4).zip(extra) {
                     chunk.copy_from_slice(&word.to_le_bytes());
@@ -2003,11 +2474,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 self.vals[val.index()].vreg = reg.0;
             }
 
-            Op::Splat if is_vec128(ty) => {
-                let Some(kind) = splat_kind_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector splat lanes");
-                    return;
-                };
+            Op::Splat => {
+                let kind = splat_kind_for_ty(ty).expect("admitted splat lanes");
                 let source = self.get_val(Value(data), matches!(kind, SplatKind::Int { .. }));
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
@@ -2018,10 +2486,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Extract => {
                 let source = Value(extra[0]);
-                let Some(kind) = splat_kind_for_ty(self.vals[source.index()].ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector extract lanes");
-                    return;
-                };
+                let kind = splat_kind_for_ty(self.vals[source.index()].ty).expect("admitted extract lanes");
                 let source = self.get_val(source, false);
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, source, ty);
@@ -2030,11 +2495,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Insert if is_vec128(ty) => {
-                let Some(kind) = splat_kind_for_ty(ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector insert lanes");
-                    return;
-                };
+            Op::Insert => {
+                let kind = splat_kind_for_ty(ty).expect("admitted insert lanes");
                 let lane_value = self.get_val(Value(extra[1]), matches!(kind, SplatKind::Int { .. }));
                 if matches!(kind, SplatKind::Identity128) {
                     self.bind_alias(val, lane_value, ty);
@@ -2046,19 +2508,10 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
             }
 
-            Op::Shuffle if is_vec128(ty) => {
+            Op::Shuffle => {
                 let a = Value(extra[0]);
                 let b = Value(extra[1]);
                 let lanes = to_idx(ty.lanes());
-                if self.vals[a.index()].ty != ty
-                    || self.vals[b.index()].ty != ty
-                    || !matches!(lanes, 1 | 2 | 4 | 8 | 16)
-                    || extra[3..].len() != lanes
-                    || extra[3..].iter().any(|&lane| lane >= 2 * ty.lanes())
-                {
-                    self.fail_unsupported(op, val, "shuffle on unsupported vector type or mask");
-                    return;
-                }
                 let ar = self.get_val(a, false);
                 let br = self.get_val(b, false);
                 let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, lanes, &extra[3..], materialize_vec16_bytes_raw);
@@ -2067,10 +2520,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
 
             Op::Bitmask => {
                 let source = Value(data);
-                let Some(elem_size) = vec_mask_elem_size(self.vals[source.index()].ty) else {
-                    self.fail_unsupported(op, val, "unsupported vector mask lanes");
-                    return;
-                };
+                let elem_size = vec_mask_elem_size(self.vals[source.index()].ty).expect("admitted mask lanes");
                 let mask = self.get_val(source, false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
                     emit_vec_bitmask_raw(&mut self.mfunc, dst, mask, elem_size);
@@ -2858,10 +3308,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let c = Value(extra[0]);
                 let t = Value(extra[1]);
                 let f = Value(extra[2]);
-                if self.vals[c.index()].ty != Ty::I1 {
-                    self.fail_unsupported(op, val, "select requires a scalar predicate");
-                    return;
-                }
                 if is_vec128(ty) || (ty == Ty::I128
                     && self.vals[t.index()].vreg != NONE_U32
                     && self.vals[f.index()].vreg != NONE_U32)
@@ -2930,13 +3376,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Zext => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 && is_scalar_int_or_ptr(src_ty) {
+                if ty == Ty::I128 {
                     let lo = self.get_val(a, false);
                     self.bind_i128_pair(val, lo, MReg::XZR);
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 zext");
                     return;
                 }
                 if let Some(bits) = self.get_const_u64(a) {
@@ -2952,7 +3394,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Sext => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if ty == Ty::I128 && is_scalar_int_or_ptr(src_ty) {
+                if ty == Ty::I128 {
                     let ar = self.get_val(a, false);
                     let lo = emit_sign_extend_raw(&mut self.mfunc, ar, int_bits(src_ty), true);
                     let hi = self.mfunc.alloc_vreg(VRegClass::Gpr64);
@@ -2960,10 +3402,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                         MOp::Sbfm { dst: MReg::V(hi), rn: lo, immr: 63, imms: 63, wide: true }, MInstFlags::NONE,
                     );
                     self.bind_i128_pair(val, lo, MReg::V(hi));
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 sext");
                     return;
                 }
                 let from_bits = int_bits(src_ty);
@@ -3002,10 +3440,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), lo, bits);
                         }
                     }
-                    return;
-                }
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_int_or_ptr(ty) {
-                    self.fail_unsupported(op, val, "non-scalar-64 trunc");
                     return;
                 }
                 let to_bits = int_bits(ty);
@@ -3143,10 +3577,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::Load => {
-                if !is_supported_value_ty(ty) {
-                    self.fail_unsupported(op, val, "non-scalar load");
-                    return;
-                }
                 let ptr = Value(extra.first().copied().unwrap_or(0));
                 let off = extra.get(1).copied().unwrap_or(0).cast_signed();
                 let size = mem_size_for_ty(ty).unwrap_or(MemSize::X64);
@@ -3751,9 +4181,11 @@ impl<'a> DirectFastIselSink<'a> {
             });
         }
 
-        // 1. Finalize blocks and deferred address recipes with the outgoing argument area known.
+        // 1. Finalize blocks, color disjoint/dead local stack slots, and resolve deferred address
+        //    recipes with both the colored slot layout and the outgoing argument area known.
         self.emit_deferred_blocks();
         self.prune_unreachable_mblocks();
+        self.pack_slots_colored()?;
         let slot_fixups_patched = self.resolve_deferred_defs();
         self.mfunc.rebuild_cfg(self.alloc);
 
@@ -3896,14 +4328,114 @@ mod tests {
     use blaze_lir::{
         BlockKind, Builder, Flags, Full, IntCond, Op, Sink, Ty, Value, VerifiedFunc,
         builder::{MemAttrs, Param, Variadic},
-        func::{Conv, RefKind, SlotKind},
+        func::{Conv, Head, LirTables, ParamFactsRec, ParamKind, ParamRec, RefKind, Sig, SlotId, SlotKind, SlotRec},
     };
     use blaze_own::{Alloc, testing::heap};
     use blaze_tier::{Arch, Machine, Named, Names, Os, Outside, RoutinePlaces};
 
-    use super::{DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut};
+    use super::{
+        DirectFastIselSink, DirectIselError, DirectIselOpts, DirectIselOut, direct_call_admission,
+        direct_entry_admission, direct_op_admission, direct_slot_admitted,
+    };
     use crate::opt::CallMode;
     use crate::opt::misel::{MIseOpts, emit_mfunc_ssa_a64_with_verify};
+
+    #[test]
+    fn direct_admission_checks_abi_slots_and_tls() {
+        let returns = [
+            ParamRec { ty: Ty::I64.0, ..ParamRec::default() },
+            ParamRec { ty: Ty::I128.0, ..ParamRec::default() },
+        ];
+        let byval = [ParamRec {
+            ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default()
+        }];
+        let entry = Sig { conv: Conv::C as u8, bits: 0, params: &[], rets: &returns };
+        assert_eq!(direct_entry_admission(0, entry), Ok((0b111, 0)));
+        let excess_returns = [returns[1]; 5];
+        assert_eq!(
+            direct_entry_admission(0, Sig { rets: &excess_returns, ..entry }),
+            Err((Op::Return, "too many GPR return lanes")),
+        );
+        assert_eq!(
+            direct_entry_admission(0, Sig { params: &byval, ..entry }),
+            Err((Op::Param, "byval entry parameter")),
+        );
+
+        let mut tables = LirTables::new_in(Head::default(), heap().alloc());
+        tables.param_facts.push(ParamFactsRec { align: 4, size: 40, ..ParamFactsRec::default() });
+        let call = Sig { params: &byval, rets: &[], ..entry };
+        assert_eq!(direct_call_admission(call, false, &tables.view(), None), Ok(()));
+        assert_eq!(direct_call_admission(call, true, &tables.view(), None), Err("byval tail call argument"));
+        assert_eq!(
+            direct_call_admission(entry, false, &tables.view(), None),
+            Err("i128 in a multi-return call"),
+        );
+        let stacked = [returns[0]; 9];
+        let call = Sig { params: &stacked, rets: &[], ..entry };
+        assert_eq!(
+            direct_call_admission(call, true, &tables.view(), None),
+            Err("stacked tail call argument"),
+        );
+        let excess_returns = [returns[0]; 9];
+        assert_eq!(
+            direct_call_admission(Sig { rets: &excess_returns, ..entry }, false, &tables.view(), None),
+            Err("too many GPR return lanes"),
+        );
+
+        let slot = SlotRec { size: 16, align: 12, kind: SlotKind::Temp as u8, pad: [0; 2] };
+        assert!(direct_slot_admitted(slot));
+        assert!(!direct_slot_admitted(SlotRec { align: 13, ..slot }));
+        assert!(!direct_slot_admitted(SlotRec { kind: SlotKind::WorkgroupShared as u8, ..slot }));
+        for has_tls in [false, true] {
+            assert_eq!(
+                direct_op_admission(Op::TlsAddr, Ty::PTR, 0, &[], |_| Ty::NONE, has_tls).is_ok(),
+                has_tls,
+            );
+        }
+    }
+
+    #[test]
+    fn direct_admission_checks_operand_and_vector_shapes() {
+        use blaze_lir::ty::Scalar;
+
+        assert!(direct_op_admission(Op::Zext, Ty::I128, 0, &[], |_| Ty::I8, false).is_ok());
+        assert!(direct_op_admission(Op::Zext, Ty::I128, 0, &[], |_| Ty::F32, false).is_err());
+        for op in [
+            Op::Udiv, Op::Sdiv, Op::Urem, Op::Srem,
+            Op::UaddSat, Op::SaddSat, Op::UsubSat, Op::SsubSat,
+        ] {
+            assert!(direct_op_admission(op, Ty::I128, 0, &[0, 1], |_| Ty::I128, false).is_ok());
+        }
+        let narrow = Ty::vector(Scalar::I32, 2).unwrap();
+        let wide = Ty::vector(Scalar::I32, 4).unwrap();
+        assert!(direct_op_admission(Op::Add, narrow, 0, &[0, 1], |_| narrow, false).is_err());
+        assert!(direct_op_admission(Op::Add, wide, 0, &[0, 1], |_| wide, false).is_ok());
+        assert!(direct_op_admission(Op::Select, narrow, 0, &[0, 1, 2], |_| Ty::I1, false).is_err());
+        let admit_shuffle = |mask: &[u32]| direct_op_admission(Op::Shuffle, wide, 0, mask, |_| wide, false);
+        assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 7]).is_ok());
+        assert!(admit_shuffle(&[0, 1, 4, 0, 1, 2, 8]).is_err());
+    }
+
+    #[test]
+    fn direct_selection_rejects_data_alignment_above_record_limit() {
+        let alloc = heap().alloc();
+        let sink = DirectFastIselSink::new(
+            &TestNames, DirectIselOpts::new(MAC_A64, CallMode::DirectBl), alloc,
+        );
+        let mut b = Builder::<_, DirectFastIselSink<'_>>::with_sink(64, alloc, sink);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let data = b.data(&[0], u32::from(blaze_code::record::MOST_PART_ALIGN) + 1, &[]);
+        let addr = b.data_addr(data);
+        b.ret(&[addr]);
+        let selected = b.finish_sink().expect("LIR permits this data alignment");
+        assert!(matches!(
+            selected,
+            Err(DirectIselError::UnsupportedOp { op: Op::DataAddr, what: "data align > 4 KiB", .. })
+        ));
+    }
 
     struct TestNames;
     impl Names for TestNames {
@@ -6201,5 +6733,98 @@ mod tests {
         );
         assert!(dir_allocs.get() < func_allocs.get(), "DirectFastIselSink must cut end-to-end allocations");
         assert!(dir_bytes.get() < func_bytes.get(), "DirectFastIselSink must cut end-to-end bytes");
+    }
+
+    /// Causal proof (Bug 2 / Rule 23): `DirectFastIselSink` MUST color disjoint large stack slots
+    /// so sequential 1 MiB temporaries (12 MiB total uncolored — exceeding macOS's 8 MiB main
+    /// stack!) fold into a single ~1 MiB stack frame, while simultaneously-live overlapping slots
+    /// remain disjoint and execute bit-identically to the reference tier.
+    #[test]
+    fn direct_isel_colors_disjoint_large_stack_slots_and_preserves_overlapping_live_slots() {
+        let alloc = heap().alloc();
+
+        // 12 sequential disjoint 1 MiB slots = 12 MiB uncolored -> MUST color to < 2 MiB!
+        fn emit_disjoint_12mib_slots<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let mut slots = [SlotId(0); 12];
+            for s in &mut slots {
+                *s = b.slot(1 << 20, 4, SlotKind::Temp);
+            }
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let mut acc = b.param(Ty::I64);
+            for (i, &slot) in slots.iter().enumerate() {
+                b.slot_live(slot);
+                let p = b.slot_addr(slot);
+                let k = b.iconst(Ty::I64, u128::try_from(i).unwrap_or(0) + 1);
+                let val = b.binary(Op::Add, Flags::NONE, acc, k);
+                b.store(Flags::NONE, val, p, 0, MemAttrs::aligned(3));
+                let loaded = b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3));
+                b.slot_dead(slot);
+                acc = loaded;
+            }
+            b.ret(&[acc]);
+        }
+
+        // 2 overlapping 2 KiB slots live at the same time -> MUST stay disjoint (>= 4 KiB frame)!
+        fn emit_overlapping_live_slots<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>) {
+            let sig = b.sig(
+                Conv::C,
+                Variadic::No,
+                &[Param::of(Ty::I64), Param::of(Ty::I64)],
+                &[Param::of(Ty::I64)],
+            );
+            b.set_signature(sig);
+            let s0 = b.slot(2048, 4, SlotKind::Named);
+            let s1 = b.slot(2048, 4, SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I64);
+            let b_val = b.param(Ty::I64);
+            b.slot_live(s0);
+            b.slot_live(s1);
+            let p0 = b.slot_addr(s0);
+            let p1 = b.slot_addr(s1);
+            b.store(Flags::NONE, a, p0, 0, MemAttrs::aligned(3));
+            b.store(Flags::NONE, b_val, p1, 0, MemAttrs::aligned(3));
+            let r0 = b.load(Ty::I64, Flags::NONE, p0, 0, MemAttrs::aligned(3));
+            let r1 = b.load(Ty::I64, Flags::NONE, p1, 0, MemAttrs::aligned(3));
+            b.slot_dead(s0);
+            b.slot_dead(s1);
+            let sum = b.binary(Op::Add, Flags::NONE, r0, r1);
+            b.ret(&[sum]);
+        }
+
+        let dir_disjoint = compile_via_direct_sink(emit_disjoint_12mib_slots, alloc);
+        assert!(
+            dir_disjoint.emitted.frame < (2 << 20),
+            "12 sequential disjoint 1 MiB slots must color to < 2 MiB (got {} bytes)",
+            dir_disjoint.emitted.frame
+        );
+        assert!(
+            dir_disjoint.emitted.frame >= (1 << 20),
+            "colored frame must still hold one 1 MiB slot (got {} bytes)",
+            dir_disjoint.emitted.frame
+        );
+
+        let dir_overlap = compile_via_direct_sink(emit_overlapping_live_slots, alloc);
+        assert!(
+            dir_overlap.emitted.frame >= 4096,
+            "simultaneously-live 2 KiB slots must remain disjoint (got {} bytes)",
+            dir_overlap.emitted.frame
+        );
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "native ARM64 JIT verification of colored stack slots")]
+        unsafe {
+            let e_dis = blaze_launch_rt::exec::Executable::new(&dir_disjoint.emitted.code, 0).expect("map disjoint");
+            let f_dis: extern "C" fn(i64) -> i64 = e_dis.as_fn();
+            assert_eq!(f_dis(100), 100 + 78, "12 disjoint 1 MiB slots must execute without overflowing 8 MiB stack");
+
+            let e_ov = blaze_launch_rt::exec::Executable::new(&dir_overlap.emitted.code, 0).expect("map overlap");
+            let f_ov: extern "C" fn(i64, i64) -> i64 = e_ov.as_fn();
+            assert_eq!(f_ov(0x1111_2222, 0x3333_4444), 0x4444_6666);
+        }
     }
 }

@@ -1290,3 +1290,191 @@ fn a_struct_tail_nest_past_the_bound_is_refused_by_the_bound() {
     let t = g.adt(shallow, &[u64_ty]);
     lay(&w, &mut g, &mut ls, t).unwrap_or_else(|e| panic!("a four-deep tail nest is laid out: {e}"));
 }
+
+#[test]
+fn bit_packed_header_and_arbitrary_bit_width_layouts() {
+    let u1_ty = UintTy::bits(1).expect("u1");
+    let u2_ty = UintTy::bits(2).expect("u2");
+    let u3_ty = UintTy::bits(3).expect("u3");
+    let u4_ty = UintTy::bits(4).expect("u4");
+    let u6_ty = UintTy::bits(6).expect("u6");
+    let u7_ty = UintTy::bits(7).expect("u7");
+    let u24_ty = UintTy::bits(24).expect("u24");
+    let u65_ty = UintTy::bits(65).expect("u65");
+    let i3_ty = IntTy::bits(3).expect("i3");
+    let i5_ty = IntTy::bits(5).expect("i5");
+
+    let mut w = World::default();
+    let packed = ReprAttrs { packed: Some(0), ..ReprAttrs::RUST };
+    // `#[repr(packed)] struct Header { version: u4, ihl: u4, dscp: u6, ecn: u2 }` -> exact 2 bytes!
+    let header = w.strukt(
+        0,
+        &[
+            F::Leaf(PNode::Uint(u4_ty)),
+            F::Leaf(PNode::Uint(u4_ty)),
+            F::Leaf(PNode::Uint(u6_ty)),
+            F::Leaf(PNode::Uint(u2_ty)),
+        ],
+        packed,
+    );
+    // `#[repr(packed)] struct Flags { present: bool, writable: bool, level: u3, delta: i3 }` -> exact 1 byte!
+    let flags = w.strukt(
+        0,
+        &[
+            F::Leaf(PNode::Bool),
+            F::Leaf(PNode::Bool),
+            F::Leaf(PNode::Uint(u3_ty)),
+            F::Leaf(PNode::Int(i3_ty)),
+        ],
+        packed,
+    );
+    // Standard Rust `#[repr(packed)] struct Standard { flag: bool, a: u8, b: u32 }` stays byte-packed (6 bytes).
+    let standard = w.strukt(
+        0,
+        &[F::Leaf(PNode::Bool), F::Leaf(U8), F::Leaf(U32)],
+        packed,
+    );
+    // `enum Option<T> { None, Some(T) }` to verify arbitrary-width high-bit niches.
+    let option = w.def(AdtKind::Enum, 1, &[&[], &[F::P(0)]], ReprAttrs::RUST);
+
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+
+    // 1. Exact Header layout: size == 2, align == 1 (log2 == 0), exact bit offsets 0, 4, 8, 14.
+    let header_ty = g.adt(header, &[]);
+    let header_id = lay(&w, &mut g, &mut ls, header_ty).unwrap();
+    let header_layout = ls.get(header_id);
+    assert_eq!(header_layout.size, 2, "Header must pack into exactly 2 bytes");
+    assert_eq!(header_layout.align, 0, "Header must have 1-byte alignment");
+    assert_eq!(
+        ls.field_bit_layout(header_id, 0),
+        Some(super::BitFieldSpan { bit_offset: 0, bit_width: 4, signed: false })
+    );
+    assert_eq!(
+        ls.field_bit_layout(header_id, 1),
+        Some(super::BitFieldSpan { bit_offset: 4, bit_width: 4, signed: false })
+    );
+    assert_eq!(
+        ls.field_bit_layout(header_id, 2),
+        Some(super::BitFieldSpan { bit_offset: 8, bit_width: 6, signed: false })
+    );
+    assert_eq!(
+        ls.field_bit_layout(header_id, 3),
+        Some(super::BitFieldSpan { bit_offset: 14, bit_width: 2, signed: false })
+    );
+
+    // 2. Mixed bool + u3 + i3 packs into 1 byte with exact signedness & offsets.
+    let flags_ty = g.adt(flags, &[]);
+    let flags_id = lay(&w, &mut g, &mut ls, flags_ty).unwrap();
+    assert_eq!(ls.get(flags_id).size, 1);
+    assert_eq!(
+        ls.field_bit_layout(flags_id, 0),
+        Some(super::BitFieldSpan { bit_offset: 0, bit_width: 1, signed: false })
+    );
+    assert_eq!(
+        ls.field_bit_layout(flags_id, 3),
+        Some(super::BitFieldSpan { bit_offset: 5, bit_width: 3, signed: true })
+    );
+
+    // 3. Plain Rust `#[repr(packed)]` without arbitrary bit-width fields keeps standard byte layout.
+    let std_ty = g.adt(standard, &[]);
+    let std_id = lay(&w, &mut g, &mut ls, std_ty).unwrap();
+    assert_eq!(ls.get(std_id).size, 6);
+    assert_eq!(ls.field_offset(std_id, 0), Some(0));
+    assert_eq!(ls.field_offset(std_id, 1), Some(1));
+    assert_eq!(ls.field_offset(std_id, 2), Some(2));
+    assert_eq!(ls.field_bit_layout(std_id, 0), None);
+
+    // 4. Standalone arbitrary-width sizes & niche optimization (`Option<u7>`, `Option<u1>`, `Option<i5>` = 1 byte).
+    let t_u1 = g.n(PNode::Uint(u1_ty));
+    let t_u3 = g.n(PNode::Uint(u3_ty));
+    let t_u7 = g.n(PNode::Uint(u7_ty));
+    let t_u24 = g.n(PNode::Uint(u24_ty));
+    let t_u65 = g.n(PNode::Uint(u65_ty));
+    let t_i5 = g.n(PNode::Int(i5_ty));
+
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u1).unwrap()).size, 1);
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u3).unwrap()).size, 1);
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u24).unwrap()).size, 4);
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_u65).unwrap()).size, 16);
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, t_i5).unwrap()).size, 1);
+
+    let opt_u7 = g.adt(option, &[t_u7]);
+    let opt_u1 = g.adt(option, &[t_u1]);
+    let opt_i5 = g.adt(option, &[t_i5]);
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_u7).unwrap()).size, 1, "Option<u7> niche must fit in 1 byte");
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_u1).unwrap()).size, 1, "Option<u1> niche must fit in 1 byte");
+    assert_eq!(ls.get(lay(&w, &mut g, &mut ls, opt_i5).unwrap()).size, 1, "Option<i5> niche must fit in 1 byte");
+}
+
+#[test]
+fn union_layout_is_canonical_and_order_independent() {
+    let w = World::default();
+    let mut g = G::new();
+    let h = blaze_own::testing::heap();
+    let mut ls = Layouts::new_in(h.alloc());
+
+    let unit_t = g.tuple(&[]);
+    let bool_t = g.n(PNode::Bool);
+    let u8_t = g.n(U8);
+    let u16_t = g.n(PNode::Uint(UintTy::U16));
+    let u32_t = g.n(PNode::Uint(UintTy::U32));
+    let u64_t = g.n(PNode::Uint(UintTy::U64));
+    let never_t = g.n(PNode::Never);
+    let ref_u64_t = g.r(u64_t);
+
+    // Direct-tagged pairs: `u64 | u8` vs `u8 | u64` have identical size, align, and tag width.
+    let ab = g.t.intern_list(&[u64_t, u8_t]).unwrap();
+    let ba = g.t.intern_list(&[u8_t, u64_t]).unwrap();
+    let ab_ty = g.n(PNode::Union(ab));
+    let ba_ty = g.n(PNode::Union(ba));
+    let lay_ab = lay(&w, &mut g, &mut ls, ab_ty).unwrap();
+    let lay_ba = lay(&w, &mut g, &mut ls, ba_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_ab), (16, 8));
+    assert_eq!(size_align(&ls, lay_ba), size_align(&ls, lay_ab));
+    assert_eq!(ls.discriminant(lay_ab, 0), Some(0));
+    assert_eq!(ls.discriminant(lay_ab, 1), Some(1));
+    assert_eq!(ls.discriminant(lay_ba, 0), Some(0));
+    assert_eq!(ls.discriminant(lay_ba, 1), Some(1));
+
+    // 3-member direct-tagged unions: `u32 | u16 | u8` vs `u8 | u16 | u32`.
+    let abc = g.t.intern_list(&[u32_t, u16_t, u8_t]).unwrap();
+    let cba = g.t.intern_list(&[u8_t, u16_t, u32_t]).unwrap();
+    let abc_ty = g.n(PNode::Union(abc));
+    let cba_ty = g.n(PNode::Union(cba));
+    let lay_abc = lay(&w, &mut g, &mut ls, abc_ty).unwrap();
+    let lay_cba = lay(&w, &mut g, &mut ls, cba_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_abc), (8, 4));
+    assert_eq!(size_align(&ls, lay_cba), size_align(&ls, lay_abc));
+
+    // Niche-optimized pairs: `bool | ()` vs `() | bool` and `&u64 | ()` vs `() | &u64`.
+    let bu = g.t.intern_list(&[bool_t, unit_t]).unwrap();
+    let ub = g.t.intern_list(&[unit_t, bool_t]).unwrap();
+    let bu_ty = g.n(PNode::Union(bu));
+    let ub_ty = g.n(PNode::Union(ub));
+    let lay_bu = lay(&w, &mut g, &mut ls, bu_ty).unwrap();
+    let lay_ub = lay(&w, &mut g, &mut ls, ub_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_bu), (1, 1));
+    assert_eq!(size_align(&ls, lay_ub), (1, 1));
+
+    let ru = g.t.intern_list(&[ref_u64_t, unit_t]).unwrap();
+    let ur = g.t.intern_list(&[unit_t, ref_u64_t]).unwrap();
+    let ru_ty = g.n(PNode::Union(ru));
+    let ur_ty = g.n(PNode::Union(ur));
+    let lay_ru = lay(&w, &mut g, &mut ls, ru_ty).unwrap();
+    let lay_ur = lay(&w, &mut g, &mut ls, ur_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_ru), (8, 8));
+    assert_eq!(size_align(&ls, lay_ur), (8, 8));
+
+    // Uninhabited collapse: `u64 | !` vs `! | u64`.
+    let un = g.t.intern_list(&[u64_t, never_t]).unwrap();
+    let nu = g.t.intern_list(&[never_t, u64_t]).unwrap();
+    let un_ty = g.n(PNode::Union(un));
+    let nu_ty = g.n(PNode::Union(nu));
+    let lay_un = lay(&w, &mut g, &mut ls, un_ty).unwrap();
+    let lay_nu = lay(&w, &mut g, &mut ls, nu_ty).unwrap();
+    assert_eq!(size_align(&ls, lay_un), (8, 8));
+    assert_eq!(size_align(&ls, lay_nu), (8, 8));
+    assert_eq!(ls.get(lay_un).variants, Variants::Single { index: 0 });
+    assert_eq!(ls.get(lay_nu).variants, Variants::Single { index: 1 });
+}

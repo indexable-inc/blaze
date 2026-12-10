@@ -170,7 +170,7 @@ pub fn choose_placement(
         0
     } else {
         let scaled = u128::from(flops).saturating_mul(100) / u128::from(hbm_bytes);
-        scaled.min(u128::from(u64::MAX)) as u64
+        u64::try_from(scaled).unwrap_or(u64::MAX)
     };
 
     let cpu_est_ns = estimate_device_ns(flops, hbm_bytes, io_bytes, cpu);

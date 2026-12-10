@@ -22,7 +22,7 @@
 //! `declare_lint!`s, `register_builtins` and `register_internals`; `tests` holds their counts
 //! and hashes to rustc's.
 
-#![cfg_attr(not(test), no_std)]
+#![no_std]
 #![forbid(unsafe_code)]
 
 
@@ -55,6 +55,23 @@ pub use self::{
     options::{Args, LintOptions, OptionsError},
     set::LintSet,
 };
+
+// Const table indices are zero-extended explicitly; `From` is not const.
+const fn index_from_le_bytes<const N: usize>(bytes: [u8; N]) -> usize {
+    let mut index = [0; size_of::<usize>()];
+    let mut at = 0;
+    while at < N {
+        index[at] = bytes[at];
+        at += 1;
+    }
+    usize::from_le_bytes(index)
+}
+
+// Keep the low bits, matching the table builders' narrowing operation.
+const fn low_u16(value: usize) -> u16 {
+    let bytes = value.to_le_bytes();
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
 
 /// A lint level, in rustc's order: where one is capped, the lower wins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -458,7 +475,7 @@ impl LintId {
     /// The registered builtin, Blaze or Clippy lint named `name`, usable in constants.
     pub const fn named(name: &str) -> LintId {
         match index::scan(name, CLIPPY_END) {
-            Some(at) => LintId(at as u16),
+            Some(at) => LintId(low_u16(at)),
             None => panic!("a named `LintId` names no registered lint"),
         }
     }
@@ -478,7 +495,7 @@ impl LintId {
     /// Its index in the tables: `0..` the number of lints.
     #[inline]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        index_from_le_bytes(self.0.to_le_bytes())
     }
 
     /// `&'static [&'static Lint]` of it alone.

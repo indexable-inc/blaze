@@ -1,4 +1,4 @@
-//! The float widths the Reference tier takes: the one home of that answer (AGENTS.md rule 30).
+//! The float widths the Reference tier takes.
 //! Every scalar float type of LIR is one of them; `f32` and `f64` are computed in
 //! (pass/float.rs), `f16` and `f128` only moved.
 //!
@@ -36,10 +36,11 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Op, Scalar, Ty, Value, View};
+use blaze_lir::{Op, Ty, Value, View};
 
 use super::{EmitError, Pass, unsupported};
 use crate::enc::{self, Cond, SP, Size, X0, X1, X9, X10, X11};
+use crate::opt::soft_fp_abi::{RegWidth, fp_width};
 
 /// `v0`: where an `f16` conversion computes.
 const V0: u32 = 0;
@@ -58,29 +59,14 @@ pub(crate) enum FloatWidth {
 }
 
 impl FloatWidth {
-    /// The width of `ty` if it is a scalar float. Every scalar is named, so a new float
-    /// scalar in blaze-lir is a compile error here, not a quiet refusal.
+    /// The ABI width of `ty` if it is a scalar float.
     pub(crate) fn of(ty: Ty) -> Option<FloatWidth> {
-        if !ty.is_scalar() {
-            return None;
-        }
-        match ty.elem() {
-            Scalar::F16 => Some(FloatWidth::Half),
-            Scalar::F32 => Some(FloatWidth::Single),
-            Scalar::F64 => Some(FloatWidth::Double),
-            Scalar::F128 => Some(FloatWidth::Quad),
-            Scalar::None
-            | Scalar::I1
-            | Scalar::I8
-            | Scalar::I16
-            | Scalar::I32
-            | Scalar::I64
-            | Scalar::I128
-            | Scalar::Ptr
-            | Scalar::Tex2d
-            | Scalar::Sampler
-            | Scalar::Tlas => None,
-        }
+        Some(match fp_width(ty)? {
+            RegWidth::Bits16 => FloatWidth::Half,
+            RegWidth::Bits32 => FloatWidth::Single,
+            RegWidth::Bits64 => FloatWidth::Double,
+            RegWidth::Bits128 => FloatWidth::Quad,
+        })
     }
 
     /// Whether the tier computes in this width: `Some(double)` (pass/float.rs's flag: `false`

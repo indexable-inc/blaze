@@ -1238,6 +1238,22 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.commit_scoped_par(CommitScope::PayloadsOnly, par)
     }
 
+    /// Moves pending arena payloads into command-private mapped segments. A later commit
+    /// publishes them, while this command can already read them from their mappings.
+    pub fn stage_payloads_par<P: Par>(&self, par: &P) -> Result<Committed<A>, LentError> {
+        self.commit_scoped_par(CommitScope::StagePayloads, par)
+    }
+
+    /// Number of this command's mapped segments awaiting publication.
+    pub fn staged_segments_len(&self) -> usize {
+        self.inner.borrow().store.core().staged_segments_len()
+    }
+
+    /// Total bytes of this command's mapped segments awaiting publication.
+    pub fn staged_bytes(&self) -> u64 {
+        self.inner.borrow().store.core().staged_bytes()
+    }
+
     fn commit_scoped_par<P: Par>(&self, scope: CommitScope, par: &P) -> Result<Committed<A>, LentError> {
         let mut inner = self.inner.borrow_mut();
         let inner = &mut *inner;
@@ -1449,9 +1465,21 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.compact(slices).map_err(stopped("compacting"))
     }
 
+    /// Parallel twin of [`Lent::compact`]: runs compaction streaming BLAKE3 hashing and parked
+    /// segment verification through `par` (`Driven::compact_par`).
+    pub fn compact_par<P: Par>(&self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, LentError> {
+        self.inner.borrow_mut().store.compact_par(slices, par).map_err(stopped("compacting"))
+    }
+
     /// Foreground compaction at the calling thread's current priority (`Driven::compact_foreground`).
     pub fn compact_foreground(&self, slices: u32) -> Result<Vec<Sliced, A>, LentError> {
         self.inner.borrow_mut().store.compact_foreground(slices).map_err(stopped("compacting"))
+    }
+
+    /// Parallel twin of [`Lent::compact_foreground`]: runs compaction streaming BLAKE3 hashing and
+    /// parked segment verification through `par` (`Driven::compact_foreground_par`).
+    pub fn compact_foreground_par<P: Par>(&self, slices: u32, par: &P) -> Result<Vec<Sliced, A>, LentError> {
+        self.inner.borrow_mut().store.compact_foreground_par(slices, par).map_err(stopped("compacting"))
     }
 
     /// After the answer, before its commit: one cleanup slice written with no lock, which the
@@ -1579,14 +1607,30 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
         self.inner.borrow_mut().store.set_pid(pid);
     }
 
+    /// Supplies the PID probe used by GC for other processes' private staged files.
+    pub fn set_staged_owner_check(&self, check: &'static (dyn PidCheck + Sync)) {
+        self.inner.borrow_mut().store.set_staged_owner_check(check);
+    }
+
+    /// Sets the earliest active external session timestamp (`min(oldest_session_opened_ns,
+    /// now_ns - ACTIVE_SESSION_GRACE_NS)`) so GC never unlinks segments while live readers exist.
+    pub fn set_external_reader_since(&self, since_ns: Option<u64>) {
+        self.inner.borrow_mut().store.set_external_reader_since(since_ns);
+    }
+
+    /// Marks whether this process holds an active on-disk session lease acquired before open.
+    pub fn set_session_pinned(&self, pinned: bool) {
+        self.inner.borrow_mut().store.set_session_pinned(pinned);
+    }
+
     /// Probes same-boot leases via `check` and marks provably dead-PID leases for immediate GC
     /// reclamation ([`super::core::Plain::reclaim_dead_leases`]).
     pub fn reclaim_dead_leases(&self, check: &dyn PidCheck) -> u32 {
         self.inner.borrow_mut().store.reclaim_dead_leases(check)
     }
 
-    /// Whether [`Lent::commit`] has any uncommitted puts, pending roots, open stamps, or a
-    /// folded slice to write/flip.
+    /// Whether [`Lent::commit`] has any arena puts, staged segments, pending roots, open stamps,
+    /// or a folded slice to publish.
     pub fn needs_commit(&self) -> bool {
         let inner = self.inner.borrow();
         inner.committed < inner.order.len() || inner.store.core().needs_commit()
@@ -1595,6 +1639,12 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     /// Whether [`Lent::seal`] has any unsealed segments of this boot or pending open stamps.
     pub fn needs_seal(&self) -> bool {
         self.inner.borrow().store.core().needs_seal()
+    }
+
+    /// Whether any live local segment is unmapped, parked-unchecked, or unsealed
+    /// (`Plain::has_unmapped_or_unsealed_segments`).
+    pub fn has_unmapped_or_unsealed_segments(&self) -> bool {
+        self.inner.borrow().store.has_unmapped_or_unsealed_segments()
     }
 
     /// Records this process's commits carried forward (`Plain::carried`).

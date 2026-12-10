@@ -493,15 +493,23 @@ impl<'t> Inputs<'t> {
     }
 }
 
-/// Serial `Par` whose macro-expansion work runs in a reusable scratch `Frame` reset after each
-/// call (`Par::call_scratch`), preventing bump-arena exhaustion when resolving the toolchain.
+/// Soft cap retained in `ScratchSerial`'s per-call expansion frame after each reset.
+const SCRATCH_CALL_KEEP: usize = 2 << 20;
+
+/// Serial `Par` whose macro-expansion (`call_scratch`) and cell-solver (`solve_scratch`) work
+/// run in reusable scratch `Frame`s reset and trimmed after each step, preventing bump-arena
+/// exhaustion when resolving the 85-crate toolchain library.
 pub(crate) struct ScratchSerial {
-    frame: RefCell<Option<Frame>>,
+    call_frame: RefCell<Option<Frame>>,
+    solve_frame: RefCell<Option<Frame>>,
 }
 
 impl ScratchSerial {
     pub(crate) fn new() -> Self {
-        Self { frame: RefCell::new(Frame::new(Tag::Expand).ok()) }
+        Self {
+            call_frame: RefCell::new(Frame::new(Tag::Expand).ok()),
+            solve_frame: RefCell::new(Frame::new(Tag::Nameres).ok()),
+        }
     }
 }
 
@@ -511,7 +519,7 @@ impl Par for ScratchSerial {
     }
 
     fn call_scratch(&self, work: &mut dyn FnMut(blaze_own::Arena<'_>)) -> Scratch {
-        let Ok(mut slot) = self.frame.try_borrow_mut() else {
+        let Ok(mut slot) = self.call_frame.try_borrow_mut() else {
             return Scratch::Kept;
         };
         let Some(frame) = slot.as_mut() else {
@@ -521,6 +529,27 @@ impl Par for ScratchSerial {
             let erased = Erased::new(f);
             work(erased.arena());
         });
+        frame.trim(SCRATCH_CALL_KEEP);
+        Scratch::Reset
+    }
+
+    fn solve_scratch(&self, work: &mut dyn FnMut(Alloc<'_>)) -> Scratch {
+        let Ok(mut slot) = self.solve_frame.try_borrow_mut() else {
+            return Scratch::Kept;
+        };
+        let Some(frame) = slot.as_mut() else {
+            return Scratch::Kept;
+        };
+        frame.scope(|f| {
+            let erased = Erased::new(f);
+            work(erased.handle());
+        });
+        frame.trim(0);
+        if let Ok(mut call_slot) = self.call_frame.try_borrow_mut()
+            && let Some(call_frame) = call_slot.as_mut()
+        {
+            call_frame.trim(0);
+        }
         Scratch::Reset
     }
 }

@@ -231,24 +231,27 @@ enum Walked<'a> {
     Mem { targets: AVec<'a, Tgt> },
 }
 
-type Got<T, F> = Result<Answer<T, <F as EffectFacts>::Need>, ScanError<<F as EffectFacts>::Error>>;
-
-/// The value of an `Answer` result, or the need or the error returned from the function.
-macro_rules! have {
-    ($e:expr) => {
-        match $e {
-            Ok(Answer::Have(v)) => v,
-            Ok(Answer::Need(n)) => return Ok(Answer::Need(n)),
-            Err(e) => return Err(e),
-        }
-    };
+enum Exit<N, E> {
+    Need(N),
+    Err(ScanError<E>),
 }
 
-/// A facts call as a [`Got`].
-macro_rules! ask {
-    ($e:expr) => {
-        have!($e.map_err(ScanError::Fact))
-    };
+type Step<T, F> = Result<T, Exit<<F as EffectFacts>::Need, <F as EffectFacts>::Error>>;
+
+fn need_or<T, N, E>(r: Result<Answer<T, N>, E>) -> Result<T, Exit<N, E>> {
+    match r {
+        Ok(Answer::Have(v)) => Ok(v),
+        Ok(Answer::Need(n)) => Err(Exit::Need(n)),
+        Err(e) => Err(Exit::Err(ScanError::Fact(e))),
+    }
+}
+
+fn finish_got<T, N, E>(r: Result<T, Exit<N, E>>) -> Result<Answer<T, N>, ScanError<E>> {
+    match r {
+        Ok(v) => Ok(Answer::Have(v)),
+        Err(Exit::Need(n)) => Ok(Answer::Need(n)),
+        Err(Exit::Err(e)) => Err(e),
+    }
 }
 
 fn push_once<T: PartialEq>(into: &mut AVec<'_, T>, item: T) -> bool {
@@ -272,8 +275,8 @@ struct Walker<'b, 'f, 'a, F: EffectFacts> {
 }
 
 impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
-    fn shape(&self, ty: AirTy) -> Got<Shape, F> {
-        Ok(Answer::Have(ask!(self.facts.shape(ty))))
+    fn shape(&self, ty: AirTy) -> Step<Shape, F> {
+        need_or(self.facts.shape(ty))
     }
 
     /// The projections of `place` from its local up, in order.
@@ -311,7 +314,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         }
     }
 
-    fn walk(&self, place: PlaceId) -> Got<Walked<'a>, F> {
+    fn walk(&self, place: PlaceId) -> Step<Walked<'a>, F> {
         let (local, projs) = self.chain(place);
         let mut cur = Walked::Own { local };
         for &(parent, proj) in projs.iter() {
@@ -321,14 +324,14 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                     walked,
                 ) => walked,
                 (Proj::Index(_) | Proj::ConstIndex { .. }, walked) => {
-                    if !matches!(have!(self.shape(parent.ty)), Shape::Elem(_)) {
-                        return Err(ScanError::IndexOfNonArray { place, ty: parent.ty });
+                    if !matches!(self.shape(parent.ty)?, Shape::Elem(_)) {
+                        return Err(Exit::Err(ScanError::IndexOfNonArray { place, ty: parent.ty }));
                     }
                     walked
                 }
                 (Proj::Deref | Proj::DerefBox, walked) => {
-                    let Some(hop) = have!(self.shape(parent.ty)).hop() else {
-                        return Err(ScanError::DerefOfNonPointer { place, ty: parent.ty });
+                    let Some(hop) = self.shape(parent.ty)?.hop() else {
+                        return Err(Exit::Err(ScanError::DerefOfNonPointer { place, ty: parent.ty }));
                     };
                     let hop = if matches!(proj, Proj::DerefBox) { Mode::Excl } else { hop };
                     let mut targets = Vec::new_in(self.alloc);
@@ -357,12 +360,12 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                 }
             };
         }
-        Ok(Answer::Have(cur))
+        Ok(cur)
     }
 
     /// The pointer facts of the value stored at `place`.
-    fn value_ptrs(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Got<(), F> {
-        match have!(self.walk(place)) {
+    fn value_ptrs(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Step<(), F> {
+        match self.walk(place)? {
             Walked::Own { local, .. } => {
                 for f in self.ptrs[idx(local)].iter() {
                     push_once(into, *f);
@@ -386,12 +389,12 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                 }
             }
         }
-        Ok(Answer::Have(()))
+        Ok(())
     }
 
     /// The facts of a pointer to `place` (a borrow, a raw address).
-    fn address_of(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Got<(), F> {
-        match have!(self.walk(place)) {
+    fn address_of(&self, place: PlaceId, into: &mut AVec<'a, Fact>) -> Step<(), F> {
+        match self.walk(place)? {
             Walked::Own { local, .. } => {
                 push_once(into, Fact::Local(local));
             }
@@ -407,10 +410,10 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                 }
             }
         }
-        Ok(Answer::Have(()))
+        Ok(())
     }
 
-    fn operand_facts(&self, op: Operand, into: &mut AVec<'a, Fact>) -> Got<(), F> {
+    fn operand_facts(&self, op: Operand, into: &mut AVec<'a, Fact>) -> Step<(), F> {
         match op {
             Operand::Copy(p) | Operand::Move(p) => self.value_ptrs(p, into),
             Operand::Const(c) => {
@@ -420,42 +423,42 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                         Fact::Region { root: Root::Global, mode: Mode::Excl, how: How::Exact },
                     );
                 }
-                Ok(Answer::Have(()))
+                Ok(())
             }
         }
     }
 
     /// Whether a transmute or cast from `src` to `dst` makes a pointer the walk cannot follow.
-    fn makes_pointer_from_nothing(&self, src: Shape, dst: Shape) -> Got<bool, F> {
-        let holds_pointers = |s: Shape| -> Got<bool, F> {
-            Ok(Answer::Have(match s {
+    fn makes_pointer_from_nothing(&self, src: Shape, dst: Shape) -> Step<bool, F> {
+        let holds_pointers = |s: Shape| -> Step<bool, F> {
+            Ok(match s {
                 Shape::Scalar => false,
-                Shape::Elem(e) => !matches!(have!(self.shape(e)), Shape::Scalar),
+                Shape::Elem(e) => !matches!(self.shape(e)?, Shape::Scalar),
                 Shape::Ref { .. } | Shape::Ptr { .. } | Shape::Boxed { .. } | Shape::Other => true,
-            }))
+            })
         };
         if dst.hop().is_some() {
             // A pointer from a value that is no pointer: an address made of an integer.
-            return Ok(Answer::Have(src.hop().is_none()));
+            return Ok(src.hop().is_none());
         }
         // Two non-pointer types that may each hold pointers: what is inside is not followed.
-        Ok(Answer::Have(have!(holds_pointers(src)) && have!(holds_pointers(dst))))
+        Ok(holds_pointers(src)? && holds_pointers(dst)?)
     }
 
-    fn value_facts(&self, value: Value, into: &mut AVec<'a, Fact>) -> Got<(), F> {
+    fn value_facts(&self, value: Value, into: &mut AVec<'a, Fact>) -> Step<(), F> {
         match value {
             Value::Use(op) | Value::Repeat { operand: op, .. } => {
-                have!(self.operand_facts(op, into))
+                self.operand_facts(op, into)?
             }
-            Value::RawAddress { place, .. } => have!(self.address_of(place, into)),
+            Value::RawAddress { place, .. } => self.address_of(place, into)?,
             Value::Cast { kind, operand, ty } => {
-                have!(self.operand_facts(operand, into));
+                self.operand_facts(operand, into)?;
                 let made_up = match kind {
                     CastKind::FromExposedAddr => true,
                     CastKind::Transmute => {
-                        let src = have!(self.shape(operand_ty(self.body, operand)));
-                        let dst = have!(self.shape(ty));
-                        have!(self.makes_pointer_from_nothing(src, dst))
+                        let src = self.shape(operand_ty(self.body, operand))?;
+                        let dst = self.shape(ty)?;
+                        self.makes_pointer_from_nothing(src, dst)?
                     }
                     _ => false,
                 };
@@ -468,10 +471,10 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
             }
             Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
                 for op in self.body.operands[operands.range()].iter().copied() {
-                    have!(self.operand_facts(op, into));
+                    self.operand_facts(op, into)?;
                 }
             }
-            Value::Binary { op: BinOp::Offset, lhs, .. } => have!(self.operand_facts(lhs, into)),
+            Value::Binary { op: BinOp::Offset, lhs, .. } => self.operand_facts(lhs, into)?,
             Value::ThreadLocalAddr(_) => {
                 push_once(
                     into,
@@ -487,15 +490,15 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
             | Value::AlignOf(_)
             | Value::OffsetOf { .. } => {}
         }
-        Ok(Answer::Have(()))
+        Ok(())
     }
 
     /// Adds `facts` to what `dest` holds: its local's facts, or a local the store lands in. A
     /// store into memory of a root is not kept: a load from there is `Opaque`, bounded by the
     /// slot's type.
-    fn store(&mut self, dest: PlaceId, facts: &[Fact]) -> Got<bool, F> {
+    fn store(&mut self, dest: PlaceId, facts: &[Fact]) -> Step<bool, F> {
         let mut grew = false;
-        match have!(self.walk(dest)) {
+        match self.walk(dest)? {
             Walked::Own { local, .. } => {
                 for f in facts {
                     grew |= push_once(&mut self.ptrs[idx(local)], *f);
@@ -511,7 +514,7 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
                 }
             }
         }
-        Ok(Answer::Have(grew))
+        Ok(grew)
     }
 
     /// The locals reachable from `facts` through what the locals hold.
@@ -541,10 +544,10 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
         &mut self,
         args: impl Iterator<Item = Operand>,
         dest: Option<PlaceId>,
-    ) -> Got<bool, F> {
+    ) -> Step<bool, F> {
         let mut all = Vec::new_in(self.alloc);
         for op in args {
-            have!(self.operand_facts(op, &mut all));
+            self.operand_facts(op, &mut all)?;
         }
         let mut seen = Vec::new_in(self.alloc);
         self.reachable_locals(&all, &mut seen);
@@ -564,13 +567,13 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
             }
         }
         if let Some(d) = dest {
-            grew |= have!(self.store(d, &flowed));
+            grew |= self.store(d, &flowed)?;
         }
-        Ok(Answer::Have(grew))
+        Ok(grew)
     }
 
     /// Joins every row's facts until nothing grows.
-    fn settle(&mut self, reachable: &[bool]) -> Got<(), F> {
+    fn settle(&mut self, reachable: &[bool]) -> Step<(), F> {
         loop {
             let mut grew = false;
             let body = self.body;
@@ -583,36 +586,36 @@ impl<'b, 'f, 'a, F: EffectFacts> Walker<'b, 'f, 'a, F> {
             for row in rows {
                 if let Some((dest, value)) = assignment(body, row.kind) {
                     let mut f = Vec::new_in(self.alloc);
-                    have!(self.value_facts(value, &mut f));
-                    grew |= have!(self.store(dest, &f));
+                    self.value_facts(value, &mut f)?;
+                    grew |= self.store(dest, &f)?;
                     continue;
                 }
                 match row.kind {
                     StmtKind::BorrowPlace { dest, place, .. } => {
                         let mut f = Vec::new_in(self.alloc);
-                        have!(self.address_of(place, &mut f));
-                        grew |= have!(self.store(dest, &f));
+                        self.address_of(place, &mut f)?;
+                        grew |= self.store(dest, &f)?;
                     }
                     StmtKind::CallPoly { witness_args, using_args, args, dest, .. } => {
                         let args = operands(body, witness_args)
                             .chain(operands(body, using_args))
                             .chain(operands(body, args));
-                        grew |= have!(self.call_flows(args, dest));
+                        grew |= self.call_flows(args, dest)?;
                     }
                     StmtKind::Intrinsic { args, dest, .. } => {
-                        grew |= have!(self.call_flows(operands(body, args), dest))
+                        grew |= self.call_flows(operands(body, args), dest)?
                     }
                     StmtKind::TailCall { args, .. } => {
-                        grew |= have!(self.call_flows(operands(body, args), None))
+                        grew |= self.call_flows(operands(body, args), None)?
                     }
                     StmtKind::Suspend { kind: SuspendKind::Do { operand, dest }, .. } => {
-                        grew |= have!(self.call_flows(core::iter::once(operand), Some(dest)));
+                        grew |= self.call_flows(core::iter::once(operand), Some(dest))?;
                     }
                     _ => {}
                 }
             }
             if !grew {
-                return Ok(Answer::Have(()));
+                return Ok(());
             }
         }
     }
@@ -698,7 +701,15 @@ pub fn scan<'a, F: EffectFacts>(
     body: VerifiedAirBody<'_>,
     facts: &F,
     alloc: Alloc<'a>,
-) -> Got<Scan<'a, F::Inst>, F> {
+) -> Result<Answer<Scan<'a, F::Inst>, F::Need>, ScanError<F::Error>> {
+    finish_got(scan_inner(body, facts, alloc))
+}
+
+fn scan_inner<'a, F: EffectFacts>(
+    body: VerifiedAirBody<'_>,
+    facts: &F,
+    alloc: Alloc<'a>,
+) -> Step<Scan<'a, F::Inst>, F> {
     let body = body.view();
     let locals = body.locals.len();
     let mut ptrs = Vec::new_in(alloc);
@@ -712,7 +723,7 @@ pub fn scan<'a, F: EffectFacts>(
     let mut hops = Vec::new_in(alloc);
     for (local, decl) in body.locals.iter().enumerate().skip(1) {
         let LocalKind::Param(j) = decl.kind else { break };
-        let shape = have!(w.shape(decl.ty));
+        let shape = w.shape(decl.ty)?;
         hops.push(shape.hop());
         let fact = match shape {
             Shape::Scalar => None,
@@ -728,8 +739,8 @@ pub fn scan<'a, F: EffectFacts>(
         }
     }
     let ssa = build_ssa_consts(body, alloc);
-    let cfg = have!(compute_reachable(body, facts, &ssa, alloc));
-    have!(w.settle(&cfg.reachable));
+    let cfg = compute_reachable(body, facts, &ssa, alloc)?;
+    w.settle(&cfg.reachable)?;
 
     let mut out = Out {
         row: EffectSet::PURE,
@@ -747,7 +758,7 @@ pub fn scan<'a, F: EffectFacts>(
         for row in &body.statements[block.stmts.range()] {
             let at = row.span;
             if let Some((_, value)) = assignment(body, row.kind) {
-                have!(value_events(&w, value, at, &mut out));
+                value_events(&w, value, at, &mut out)?;
                 continue;
             }
             match row.kind {
@@ -757,7 +768,7 @@ pub fn scan<'a, F: EffectFacts>(
                         contextual: using_args,
                         explicit: args,
                     };
-                    have!(call_events(&w, callee, args, at, &mut out));
+                    call_events(&w, callee, args, at, &mut out)?;
                 }
                 StmtKind::Intrinsic { callee, args, .. } | StmtKind::TailCall { callee, args } => {
                     let args = CallOperands {
@@ -765,10 +776,10 @@ pub fn scan<'a, F: EffectFacts>(
                         contextual: Range::EMPTY,
                         explicit: args,
                     };
-                    have!(call_events(&w, callee, args, at, &mut out));
+                    call_events(&w, callee, args, at, &mut out)?;
                 }
                 StmtKind::DropPlace { place, .. } => {
-                    have!(drop_events(&w, place, None, DropStyle::Ordinary, at, &mut out));
+                    drop_events(&w, place, None, DropStyle::Ordinary, at, &mut out)?;
                 }
                 StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, .. } => {
                     let style = DropStyle::Contextual {
@@ -776,41 +787,41 @@ pub fn scan<'a, F: EffectFacts>(
                         is_bump_alloc,
                         needs_drop,
                     };
-                    have!(drop_events(&w, place, Some(ctx), style, at, &mut out));
+                    drop_events(&w, place, Some(ctx), style, at, &mut out)?;
                 }
                 StmtKind::Assert { cond, expected, msg, .. } => {
-                    have!(operand_events(&w, cond, at, &mut out));
-                    let holds = have!(eval_const_bool(body, facts, &ssa, cond, 0))
+                    operand_events(&w, cond, at, &mut out)?;
+                    let holds = eval_const_bool(body, facts, &ssa, cond, 0)?
                         .is_some_and(|v| v == expected);
                     if !holds {
                         for op in operands(body, msg) {
-                            have!(operand_events(&w, op, at, &mut out));
+                            operand_events(&w, op, at, &mut out)?;
                         }
                         out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Assert) });
                     }
                 }
                 StmtKind::RefineCheck { cond, .. } => {
-                    have!(operand_events(&w, cond, at, &mut out));
-                    if have!(eval_const_bool(body, facts, &ssa, cond, 0)) != Some(true) {
+                    operand_events(&w, cond, at, &mut out)?;
+                    if eval_const_bool(body, facts, &ssa, cond, 0)? != Some(true) {
                         out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Assert) });
                     }
                 }
                 StmtKind::SwitchInt { on, .. } | StmtKind::Assume(on) => {
-                    have!(operand_events(&w, on, at, &mut out))
+                    operand_events(&w, on, at, &mut out)?
                 }
                 StmtKind::Terminate => {
                     out.word(EffectSet::PANIC, Witness { at, cause: Cause::Op(Op::Abort) })
                 }
                 StmtKind::InlineAsm { operands: inputs, .. } => {
                     for op in operands(body, inputs) {
-                        have!(operand_events(&w, op, at, &mut out));
+                        operand_events(&w, op, at, &mut out)?;
                     }
                     let w = Witness { at, cause: Cause::Unseen(Unseen::Asm) };
                     out.word(EffectSet::HOST_ALL, w);
                 }
                 StmtKind::Suspend { kind, .. } => {
                     if let SuspendKind::Do { operand, .. } = kind {
-                        have!(operand_events(&w, operand, at, &mut out));
+                        operand_events(&w, operand, at, &mut out)?;
                     }
                     out.word(EffectSet::SUSPEND, Witness { at, cause: Cause::Op(Op::Suspend) });
                 }
@@ -841,7 +852,7 @@ pub fn scan<'a, F: EffectFacts>(
         out.word(EffectSet::DIVERGE, Witness { at, cause: Cause::Op(Op::Loop) });
     }
 
-    Ok(Answer::Have(Scan {
+    Ok(Scan {
         row: out.row,
         witness: out.witness,
         via: out.via,
@@ -850,7 +861,7 @@ pub fn scan<'a, F: EffectFacts>(
         subs: out.subs,
         bound_args: out.bound_args,
         trusted: EffectSet::PURE,
-    }))
+    })
 }
 
 struct CallOperands {
@@ -865,42 +876,43 @@ fn call_events<'a, F: EffectFacts>(
     args: CallOperands,
     at: Span,
     out: &mut Out<'a, F::Inst>,
-) -> Got<(), F> {
+) -> Step<(), F> {
     let callee = w.body.callees[callee.index()];
     let target = match callee {
         Callee::Value(op) => {
-            have!(operand_events(w, op, at, out));
-            ask!(w.facts.callable(operand_ty(w.body, op)))
+            operand_events(w, op, at, out)?;
+            need_or(w.facts.callable(operand_ty(w.body, op)))?
         }
         Callee::WitnessMethod { witness, .. } => {
-            have!(operand_events(w, witness, at, out));
-            ask!(w.facts.callee(callee))
+            operand_events(w, witness, at, out)?;
+            need_or(w.facts.callee(callee))?
         }
         Callee::FnItem { .. } | Callee::Method { .. } | Callee::Intrinsic { .. } => {
-            ask!(w.facts.callee(callee))
+            need_or(w.facts.callee(callee))?
         }
     };
     for op in operands(w.body, args.witness) {
-        have!(operand_events(w, op, at, out));
+        operand_events(w, op, at, out)?;
     }
     let mut subs = Vec::new_in(w.alloc);
     for (op, arg) in operands(w.body, args.contextual).zip(0u32..) {
-        have!(operand_events(w, op, at, out));
-        have!(arg_subs_of(w, op, arg, &mut subs));
+        operand_events(w, op, at, out)?;
+        arg_subs_of(w, op, arg, &mut subs)?;
     }
     for (op, arg) in operands(w.body, args.explicit).zip(0u32..) {
-        have!(operand_events(w, op, at, out));
-        let param = args.contextual.len().checked_add(arg).ok_or(ScanError::TooManySubs)?;
-        have!(arg_subs_of(w, op, param, &mut subs));
+        operand_events(w, op, at, out)?;
+        let param = args.contextual.len()
+            .checked_add(arg)
+            .ok_or(Exit::Err(ScanError::TooManySubs))?;
+        arg_subs_of(w, op, param, &mut subs)?;
         if !matches!(callee, Callee::Value(_))
-            && let Some(bound) = ask!(w.facts.bound(callee, arg))
+            && let Some(bound) = need_or(w.facts.bound(callee, arg))?
         {
-            let value = ask!(w.facts.callable(operand_ty(w.body, op)));
+            let value = need_or(w.facts.callable(operand_ty(w.body, op)))?;
             out.bound_args.push(BoundArg { at, arg, bound, value });
         }
     }
-    record_target(target, at, subs, out)?;
-    Ok(Answer::Have(()))
+    record_target(target, at, subs, out).map_err(Exit::Err)
 }
 
 fn drop_events<'a, F: EffectFacts>(
@@ -910,20 +922,20 @@ fn drop_events<'a, F: EffectFacts>(
     style: DropStyle,
     at: Span,
     out: &mut Out<'a, F::Inst>,
-) -> Got<(), F> {
+) -> Step<(), F> {
     let ty = w.body.places[place.index()].ty;
-    if let Some(target) = ask!(w.facts.drop_glue(ty, style)) {
+    if let Some(target) = need_or(w.facts.drop_glue(ty, style))? {
         let mut f = Vec::new_in(w.alloc);
-        have!(w.address_of(place, &mut f));
+        w.address_of(place, &mut f)?;
         let mut subs = Vec::new_in(w.alloc);
         subs_from_facts(w, &f, 0, Some(Mode::Excl), &mut subs);
         if let Some(local) = context {
-            let hop = have!(w.shape(w.body.locals[local.index()].ty)).hop();
+            let hop = w.shape(w.body.locals[local.index()].ty)?.hop();
             subs_from_facts(w, &w.ptrs[local.index()], 1, hop, &mut subs);
         }
-        record_target(target, at, subs, out)?;
+        record_target(target, at, subs, out).map_err(Exit::Err)?;
     }
-    Ok(Answer::Have(()))
+    Ok(())
 }
 
 /// Writes a call's target: a summary to substitute, or a row, or every word.
@@ -959,12 +971,12 @@ fn arg_subs_of<F: EffectFacts>(
     op: Operand,
     arg: u32,
     into: &mut AVec<'_, Sub>,
-) -> Got<(), F> {
+) -> Step<(), F> {
     let mut f = Vec::new_in(w.alloc);
-    have!(w.operand_facts(op, &mut f));
-    let hop = have!(w.shape(operand_ty(w.body, op))).hop();
+    w.operand_facts(op, &mut f)?;
+    let hop = w.shape(operand_ty(w.body, op))?.hop();
     subs_from_facts(w, &f, arg, hop, into);
-    Ok(Answer::Have(()))
+    Ok(())
 }
 
 /// Substitutions from a value's pointer facts, `hop` the value's own pointer hop (`None` for a
@@ -1018,11 +1030,11 @@ fn operand_events<F: EffectFacts>(
     op: Operand,
     at: Span,
     out: &mut Out<'_, F::Inst>,
-) -> Got<(), F> {
+) -> Step<(), F> {
     if let Operand::Const(c) = op {
         if let ConstKind::StaticAddr(item) = w.body.consts[c.index()].kind {
             let key = w.body.refs[item.index()].fingerprint();
-            let cause = match ask!(w.facts.static_kind(item)) {
+            let cause = match need_or(w.facts.static_kind(item))? {
                 StaticKind::Frozen => None,
                 StaticKind::Interior => Some(Op::InteriorStatic(key)),
                 StaticKind::Mutable => Some(Op::MutableStatic(key)),
@@ -1032,7 +1044,7 @@ fn operand_events<F: EffectFacts>(
             }
         }
     }
-    Ok(Answer::Have(()))
+    Ok(())
 }
 
 fn value_events<F: EffectFacts>(
@@ -1040,27 +1052,27 @@ fn value_events<F: EffectFacts>(
     value: Value,
     at: Span,
     out: &mut Out<'_, F::Inst>,
-) -> Got<(), F> {
+) -> Step<(), F> {
     match value {
         Value::Use(op) | Value::Repeat { operand: op, .. } | Value::Unary { operand: op, .. } => {
-            have!(operand_events(w, op, at, out));
+            operand_events(w, op, at, out)?;
         }
         Value::Binary { lhs, rhs, .. } | Value::CheckedBinary { lhs, rhs, .. } => {
-            have!(operand_events(w, lhs, at, out));
-            have!(operand_events(w, rhs, at, out));
+            operand_events(w, lhs, at, out)?;
+            operand_events(w, rhs, at, out)?;
         }
         Value::Aggregate { operands, .. } | Value::FormatArgs { args: operands, .. } => {
             for op in w.body.operands[operands.range()].iter().copied() {
-                have!(operand_events(w, op, at, out));
+                operand_events(w, op, at, out)?;
             }
         }
         Value::ThreadLocalAddr(_) => {
             out.word(EffectSet::STATE, Witness { at, cause: Cause::Op(Op::ThreadLocal) })
         }
         Value::Cast { kind, operand, ty } => {
-            have!(operand_events(w, operand, at, out));
-            let src = have!(w.shape(operand_ty(w.body, operand)));
-            let dst = have!(w.shape(ty));
+            operand_events(w, operand, at, out)?;
+            let src = w.shape(operand_ty(w.body, operand))?;
+            let dst = w.shape(ty)?;
             match kind {
                 CastKind::FromExposedAddr => {
                     out.word(EffectSet::STATE, Witness { at, cause: Cause::Op(Op::IntToPtr) })
@@ -1070,7 +1082,7 @@ fn value_events<F: EffectFacts>(
                 {
                     // The primitive: memory behind a shared pointer made writable.
                     let mut f = Vec::new_in(w.alloc);
-                    have!(w.operand_facts(operand, &mut f));
+                    w.operand_facts(operand, &mut f)?;
                     // The source is a shared pointer (the guard): its hop is `Shared`.
                     let hop = Mode::Shared;
                     let wit = Witness { at, cause: Cause::Op(Op::SharedToMut) };
@@ -1088,7 +1100,7 @@ fn value_events<F: EffectFacts>(
                     }
                 }
                 CastKind::Transmute => {
-                    if have!(w.makes_pointer_from_nothing(src, dst)) {
+                    if w.makes_pointer_from_nothing(src, dst)? {
                         let op = if dst.hop().is_some() { Op::IntToPtr } else { Op::Transmute };
                         out.word(EffectSet::STATE, Witness { at, cause: Cause::Op(op) });
                     }
@@ -1103,7 +1115,7 @@ fn value_events<F: EffectFacts>(
         | Value::AlignOf(_)
         | Value::OffsetOf { .. } => {}
     }
-    Ok(Answer::Have(()))
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1179,7 +1191,7 @@ fn compute_reachable<'a, F: EffectFacts>(
     facts: &F,
     ssa: &[Option<Option<Value>>],
     alloc: Alloc<'a>,
-) -> Got<Reachable<'a>, F> {
+) -> Step<Reachable<'a>, F> {
     let blocks = body.blocks.len();
     let mut cfg = Reachable {
         reachable: Vec::with_capacity_in(blocks, alloc),
@@ -1188,7 +1200,7 @@ fn compute_reachable<'a, F: EffectFacts>(
     cfg.reachable.resize(blocks, false);
     cfg.selected.resize(blocks, None);
     if blocks == 0 {
-        return Ok(Answer::Have(cfg));
+        return Ok(cfg);
     }
     let mut work = Vec::new_in(alloc);
     cfg.reachable[0] = true;
@@ -1196,7 +1208,7 @@ fn compute_reachable<'a, F: EffectFacts>(
     while let Some(block) = work.pop() {
         let term = terminator(body, block);
         let selected = if let StmtKind::SwitchInt { on, cases, otherwise } = term
-            && let Some(val) = have!(eval_const_scalar(body, facts, ssa, on, 0))
+            && let Some(val) = eval_const_scalar(body, facts, ssa, on, 0)?
         {
             let cases = &body.cases[cases.range()];
             let chosen = cases
@@ -1224,7 +1236,7 @@ fn compute_reachable<'a, F: EffectFacts>(
             }
         }
     }
-    Ok(Answer::Have(cfg))
+    Ok(cfg)
 }
 
 /// The span of a block on a cycle of the control-flow graph (normal edges, ordinary blocks),
@@ -1360,8 +1372,8 @@ fn eval_const_bool<F: EffectFacts>(
     ssa: &[Option<Option<Value>>],
     op: Operand,
     depth: usize,
-) -> Got<Option<bool>, F> {
-    Ok(Answer::Have(have!(eval_const_scalar(body, facts, ssa, op, depth)).map(|bits| bits != 0)))
+) -> Step<Option<bool>, F> {
+    Ok(eval_const_scalar(body, facts, ssa, op, depth)?.map(|bits| bits != 0))
 }
 
 fn eval_const_scalar<F: EffectFacts>(
@@ -1370,16 +1382,16 @@ fn eval_const_scalar<F: EffectFacts>(
     ssa: &[Option<Option<Value>>],
     op: Operand,
     depth: usize,
-) -> Got<Option<u128>, F> {
+) -> Step<Option<u128>, F> {
     if depth >= MAX_CONST_ASSERT_DEPTH {
-        return Ok(Answer::Have(None));
+        return Ok(None);
     }
     match op {
         Operand::Const(c) => match body.consts[c.index()].kind {
-            ConstKind::Scalar { bits } => Ok(Answer::Have(Some(bits))),
-            ConstKind::Item { item, .. } => Ok(Answer::Have(ask!(facts.const_item_scalar(item)))),
-            ConstKind::Param(ix) => Ok(Answer::Have(facts.const_param_scalar(ix))),
-            _ => Ok(Answer::Have(None)),
+            ConstKind::Scalar { bits } => Ok(Some(bits)),
+            ConstKind::Item { item, .. } => need_or(facts.const_item_scalar(item)),
+            ConstKind::Param(ix) => Ok(facts.const_param_scalar(ix)),
+            _ => Ok(None),
         },
         Operand::Copy(p) | Operand::Move(p) => {
             let row = body.places[p.index()];
@@ -1389,26 +1401,26 @@ fn eval_const_scalar<F: EffectFacts>(
                     && let Some(Some(Value::CheckedBinary { op: bop, lhs, rhs })) =
                         ssa.get(idx(prow.local.0)).copied().flatten()
                 {
-                    return Ok(Answer::Have(
-                        have!(eval_checked_overflow(body, facts, ssa, bop, lhs, rhs, depth + 1))
+                    return Ok(
+                        eval_checked_overflow(body, facts, ssa, bop, lhs, rhs, depth + 1)?
                             .map(u128::from),
-                    ));
+                    );
                 }
-                return Ok(Answer::Have(None));
+                return Ok(None);
             }
             if row.parent.is_some() {
-                return Ok(Answer::Have(None));
+                return Ok(None);
             }
             let Some(val) = ssa.get(idx(row.local.0)).copied().flatten().flatten() else {
-                return Ok(Answer::Have(None));
+                return Ok(None);
             };
             match val {
                 Value::Use(inner) => eval_const_scalar(body, facts, ssa, inner, depth + 1),
-                Value::SizeOf(ty) => Ok(Answer::Have(facts.type_size(ty).map(u128::from))),
+                Value::SizeOf(ty) => Ok(facts.type_size(ty).map(u128::from)),
                 Value::Unary { op: UnOp::Not, operand } => {
-                    let Some(v) = have!(eval_const_scalar(body, facts, ssa, operand, depth + 1))
+                    let Some(v) = eval_const_scalar(body, facts, ssa, operand, depth + 1)?
                     else {
-                        return Ok(Answer::Have(None));
+                        return Ok(None);
                     };
                     let ty = operand_ty(body, operand);
                     let out = if let Some((_, bits)) = facts.int_width(ty) {
@@ -1417,28 +1429,28 @@ fn eval_const_scalar<F: EffectFacts>(
                     } else if body.tys.get(ty) == Some(PortableTy::Bool) {
                         u128::from(v == 0)
                     } else {
-                        return Ok(Answer::Have(None));
+                        return Ok(None);
                     };
-                    Ok(Answer::Have(Some(out)))
+                    Ok(Some(out))
                 }
                 Value::Cast { kind: CastKind::IntToInt, operand, ty } => {
                     let Some(mut v) =
-                        have!(eval_const_scalar(body, facts, ssa, operand, depth + 1))
+                        eval_const_scalar(body, facts, ssa, operand, depth + 1)?
                     else {
-                        return Ok(Answer::Have(None));
+                        return Ok(None);
                     };
                     if let Some((true, src_bits)) = facts.int_width(operand_ty(body, operand)) {
-                        v = sign_extend(v, src_bits) as u128;
+                        v = sign_extend(v, src_bits).cast_unsigned();
                     }
                     let Some((_, dst_bits)) = facts.int_width(ty) else {
-                        return Ok(Answer::Have(None));
+                        return Ok(None);
                     };
                     let mask = if dst_bits >= 128 { u128::MAX } else { (1u128 << dst_bits) - 1 };
-                    Ok(Answer::Have(Some(v & mask)))
+                    Ok(Some(v & mask))
                 }
                 Value::Binary { op: bop, lhs, rhs } => {
-                    let l = have!(eval_const_scalar(body, facts, ssa, lhs, depth + 1));
-                    let r = have!(eval_const_scalar(body, facts, ssa, rhs, depth + 1));
+                    let l = eval_const_scalar(body, facts, ssa, lhs, depth + 1)?;
+                    let r = eval_const_scalar(body, facts, ssa, rhs, depth + 1)?;
                     let res = match bop {
                         BinOp::BitAnd => {
                             if l == Some(0) || r == Some(0) {
@@ -1489,7 +1501,7 @@ fn eval_const_scalar<F: EffectFacts>(
                                 } else {
                                     sa.checked_rem(sb)?
                                 };
-                                Some((out as u128) & mask)
+                                Some(out.cast_unsigned() & mask)
                             } else {
                                 let ua = a & mask;
                                 let ub = b & mask;
@@ -1501,9 +1513,9 @@ fn eval_const_scalar<F: EffectFacts>(
                         }),
                         _ => None,
                     };
-                    Ok(Answer::Have(res))
+                    Ok(res)
                 }
-                _ => Ok(Answer::Have(None)),
+                _ => Ok(None),
             }
         }
     }
@@ -1511,10 +1523,10 @@ fn eval_const_scalar<F: EffectFacts>(
 
 fn sign_extend(bits_val: u128, width: u32) -> i128 {
     if width >= 128 {
-        bits_val as i128
+        bits_val.cast_signed()
     } else {
         let shift = 128 - width;
-        ((bits_val << shift) as i128) >> shift
+        (bits_val << shift).cast_signed() >> shift
     }
 }
 
@@ -1535,30 +1547,30 @@ fn eval_checked_overflow<F: EffectFacts>(
     lhs: Operand,
     rhs: Operand,
     depth: usize,
-) -> Got<Option<bool>, F> {
+) -> Step<Option<bool>, F> {
     let Some((signed, bits)) = facts.int_width(operand_ty(body, lhs)) else {
-        return Ok(Answer::Have(None));
+        return Ok(None);
     };
     match bop {
         BinOp::Shl | BinOp::Shr => {
             // Shift overflow depends ONLY on the shift amount `rhs`, not on `lhs`.
-            let Some(r) = have!(eval_const_scalar(body, facts, ssa, rhs, depth)) else {
-                return Ok(Answer::Have(None));
+            let Some(r) = eval_const_scalar(body, facts, ssa, rhs, depth)? else {
+                return Ok(None);
             };
             if let Some((rhs_signed, rhs_bits)) = facts.int_width(operand_ty(body, rhs))
                 && rhs_signed
                 && sign_extend(r, rhs_bits) < 0
             {
-                return Ok(Answer::Have(Some(true)));
+                return Ok(Some(true));
             }
-            Ok(Answer::Have(Some(r >= u128::from(bits))))
+            Ok(Some(r >= u128::from(bits)))
         }
         BinOp::Add | BinOp::Sub | BinOp::Mul => {
-            let Some(l) = have!(eval_const_scalar(body, facts, ssa, lhs, depth)) else {
-                return Ok(Answer::Have(None));
+            let Some(l) = eval_const_scalar(body, facts, ssa, lhs, depth)? else {
+                return Ok(None);
             };
-            let Some(r) = have!(eval_const_scalar(body, facts, ssa, rhs, depth)) else {
-                return Ok(Answer::Have(None));
+            let Some(r) = eval_const_scalar(body, facts, ssa, rhs, depth)? else {
+                return Ok(None);
             };
             if signed {
                 let sa = sign_extend(l, bits);
@@ -1572,9 +1584,9 @@ fn eval_checked_overflow<F: EffectFacts>(
                     BinOp::Add => sa.checked_add(sb),
                     BinOp::Sub => sa.checked_sub(sb),
                     BinOp::Mul => sa.checked_mul(sb),
-                    _ => return Ok(Answer::Have(None)),
+                    _ => return Ok(None),
                 };
-                Ok(Answer::Have(Some(res.is_none_or(|v| v < min || v > max))))
+                Ok(Some(res.is_none_or(|v| v < min || v > max)))
             } else {
                 let mask = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
                 let a = l & mask;
@@ -1583,11 +1595,11 @@ fn eval_checked_overflow<F: EffectFacts>(
                     BinOp::Add => a.checked_add(b).is_none_or(|v| v > mask),
                     BinOp::Sub => a < b,
                     BinOp::Mul => a.checked_mul(b).is_none_or(|v| v > mask),
-                    _ => return Ok(Answer::Have(None)),
+                    _ => return Ok(None),
                 };
-                Ok(Answer::Have(Some(overflow)))
+                Ok(Some(overflow))
             }
         }
-        _ => Ok(Answer::Have(None)),
+        _ => Ok(None),
     }
 }

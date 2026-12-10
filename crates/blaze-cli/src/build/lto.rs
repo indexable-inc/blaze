@@ -11,10 +11,10 @@ use blaze_ladder::front2::source::NamesSource as _;
 use blaze_ladder::run::RunError;
 use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::export_lto::{
-    ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine,
-    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult, built_lir_cache_key,
-    decode_lto_scc_header, export_lto_run_dag_sequential, extract_direct_calls,
-    optimize_export_all_par_with_calls,
+    ExportLirBuilder, ExportLtoCache, ExportLtoDagOutputs, ExportLtoMachine, ExportLtoMode,
+    ExportLtoSyncReader, ExportLtoTimes, LtoProducerId, LtoProgressSink, LtoRowResult,
+    built_lir_cache_key, decode_lto_scc_header, export_lto_run_dag_sequential,
+    extract_direct_calls, optimize_export_all_par_with_calls,
 };
 use blaze_ladder::run::make_one::{EmitMode, MOST_WALKED};
 use blaze_own::{AVec, Alloc, Erased, SharedAlloc, Vec};
@@ -1070,9 +1070,17 @@ impl LtoProgressSink for CliLtoProgress<'_> {
 /// frontier reloads; Rule 16, Rule 51).
 struct HomeLtoSyncReader {
     snapshot: blaze_cas::plain::Snapshot<blaze_own::SharedAlloc<'static>>,
+    clock: bstd::clock::Clock,
+    began: bstd::clock::Instant,
 }
 
 impl ExportLtoSyncReader for HomeLtoSyncReader {
+    fn now_ns(&self) -> u64 {
+        self.clock.now().since(self.began).map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+        })
+    }
+
     fn get_slice_with(&self, key: [u8; 32], on_hit: &mut dyn FnMut(&[u8])) -> bool {
         let cas_key = blaze_cas::Key(blaze_ids::ContentId(key));
         match self.snapshot.get(&cas_key) {
@@ -1140,7 +1148,11 @@ impl<'c, 'm, 'w, 'o, 'i, 'id, 'p, 'f, 'r, 'g, D: blaze_core::Driver>
         let par = crate::store::CxPar::with_workers(cx, workers);
         let sync_reader = match lent.map_all_par(&par) {
             Ok(()) => match lent.snapshot_in(heap.shared()) {
-                Ok(snapshot) => Some(HomeLtoSyncReader { snapshot }),
+                Ok(snapshot) => Some(HomeLtoSyncReader {
+                    snapshot,
+                    clock: phases.clock().clone(),
+                    began,
+                }),
                 Err(why) => {
                     let shown = Self::format_display_in(&why, frame, heap);
                     bstd::error::ignored(why, Ignore::KeptAsWords);
@@ -1497,12 +1509,12 @@ impl ExportLirBuilder for NoFallbackLirBuilder<'_, '_, '_> {
 
 /// Resolves the effective [`AotTierPolicy`] for standalone AOT export (Rule 3, Rule 16):
 /// - `--opt-all` always optimizes every non-`#[cold]`, non-`#[noreturn]` function with `EmitProfile::Opt`.
-/// - Without `--opt-all` and WITH a persisted `BPG1` PGO profile, uses `PgoGated` tiering
-///   (`EmitProfile::Opt` strictly on PGO-hot functions, `EmitProfile::MidOpt` on unprofiled loops,
-///   `EmitProfile::Fast` on loop-free/cold bodies).
-/// - Without `--opt-all` and WITHOUT a PGO profile (`has_pgo == false`), resolves to
-///   `NoPgoBehavior::StaticLoopsOnly` so loop-bearing functions route to `EmitProfile::MidOpt`
-///   while loop-free cold functions take `EmitProfile::Fast`.
+/// - With a persisted `BPG1` profile, `PgoGated` promotes bodies at or above the 95% cumulative
+///   PGO weight cutoff to `EmitProfile::Opt`. The configured threshold caps the cutoff.
+/// - Below the cutoff, eligible static hot-loop cores take `EmitProfile::Opt` and eligible
+///   simple loops take `EmitProfile::MidOpt`.
+/// - Without a profile, `NoPgoBehavior::StaticLoopsOnly` promotes static hot-loop cores to
+///   `EmitProfile::Opt` and simple loops to `EmitProfile::MidOpt`. Other bodies use the baseline tier.
 pub(super) const fn select_export_tier_policy(
     opt_all: bool,
     has_pgo: bool,
@@ -1679,6 +1691,7 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     builder: &blaze_ladder::code_records::Builder,
     isa: blaze_emit::Isa,
     opt_all: bool,
+    lto_mode: blaze_api::LtoMode,
     maker_entry: Option<ItemKey>,
     maker_start: blaze_ladder::run::special::MakerStart,
     roots_entry: CodeSymbol,
@@ -1719,13 +1732,17 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     // `HomeCodeStore`).
     let lto_workers = usize::try_from(workers.get().min(cx.workers())).unwrap_or(1).max(1);
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Lto));
+    let lto_hint = match lto_mode {
+        blaze_api::LtoMode::Thin => "thin-lto",
+        blaze_api::LtoMode::Full => "full-lto",
+    };
     report_build_activity(
         watch,
         "lto",
         bin_label,
         Some((0, outcomes.len())),
         lto_workers,
-        "thin-lto",
+        lto_hint,
         0,
     );
     let alloc = heap.alloc();
@@ -1788,6 +1805,10 @@ pub(super) fn run_export_lto_phase<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     drop(current_pgo_identities);
     let _ = (prepared_pgo.stale_stats.total_stale_hits(), prepared_pgo.bpg2_loaded);
     let mut lto_opts = blaze_ladder::run::make_one::export_lto::ExportLtoOpts::for_export(isa);
+    lto_opts.lto_mode = match lto_mode {
+        blaze_api::LtoMode::Thin => ExportLtoMode::Thin,
+        blaze_api::LtoMode::Full => ExportLtoMode::Full,
+    };
     lto_opts.tier_policy = select_export_tier_policy(opt_all, prepared_pgo.bpg1.is_some());
     lto_opts.machine = export_lto_machine(isa);
     let lto_machine_features = lto_opts.machine.features;

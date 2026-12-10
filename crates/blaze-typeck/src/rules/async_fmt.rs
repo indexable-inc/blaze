@@ -175,7 +175,7 @@ impl<W: World, C: TypeCtx> Machine<'_, '_, '_, '_, W, C> {
         };
         let args = self.mk_list(&[t])?;
         self.register_trait(tr, args, Cause::Expr(e))?;
-        self.callees.push((e, into_future, args));
+        self.record_callee(e, into_future, args);
         // The future held while suspended here is part of the enclosing future's interior.
         let held = self.project(tr, args, Name::of("IntoFuture"), Cause::Expr(e))?;
         self.awaited.push((e, held));

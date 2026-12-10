@@ -8,7 +8,7 @@
 //! `dyld_chained_ptr_64_rebase`, `dyld_chained_ptr_64_bind`), the symbols' `<mach-o/nlist.h>`'s
 //! (`nlist_64`), the signature's [`crate::sign`].
 //!
-//! The file, in order (file offset = image offset for every region but `__LINKEDIT`):
+//! The file, in order:
 //!
 //! | segment | sections | protection | why |
 //! |---|---|---|---|
@@ -16,6 +16,7 @@
 //! | `__TEXT` | `__text` | r-x | the header and load commands, then the code |
 //! | `__DATA_CONST` | `__got`, `__const` | rw-, then r-- (`SG_READ_ONLY`) | C names' words, relro parts, read-only data |
 //! | `__DATA` | `__data`, `__bss` | rw- | writable and zeroed statics |
+//! | `__DWARF` (optional) | `__debug_line` | --- | DWARF line tables |
 //! | `__LINKEDIT` | none | r-- | the chained fixups, function starts, symbols, the signature last |
 //!
 //! Facts marked "to verify" are believed from the headers' documentation and are checked only
@@ -90,6 +91,7 @@ pub(crate) const S_REGULAR: u32 = 0;
 /// S_ATTR_LIVE_SUPPORT`.
 pub(crate) const S_EH_FRAME: u32 = 0x6800_000B;
 pub(crate) const S_ZEROFILL: u32 = 0x1;
+const S_ATTR_DEBUG: u32 = 0x0200_0000;
 const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6;
 const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9;
 
@@ -152,6 +154,16 @@ pub fn plan_for(native_libraries: Option<&[String]>) -> Plan {
 /// `__DATA_CONST` and `extra_data_sections` in `__DATA`.
 pub fn plan_for_with_sections(native_libraries: Option<&[String]>, extra_const_sections: usize, extra_data_sections: usize) -> Plan {
     Plan { page: PAGE, text_at: up(command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections), 16), const_head: 0 }
+}
+
+/// Reserve the additional segment and section commands before assigning function addresses.
+pub(crate) fn plan_for_with_debug_lines(
+    native_libraries: Option<&[String]>,
+    extra_const_sections: usize,
+    extra_data_sections: usize,
+) -> Plan {
+    let room = command_room_with_sections(native_libraries, extra_const_sections, extra_data_sections);
+    Plan { page: PAGE, text_at: up(room + segment_size(1), 16), const_head: 0 }
 }
 
 /// The layout plan for a Mach-O `MH_DYLIB` whose `LC_ID_DYLIB` carries `install_name`.
@@ -479,6 +491,12 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
         slots.push(entry?);
     }
     LinearGuard::dismiss(encoded).free();
+    if plant::on(Plant::CorruptRelocAddend)
+        && let Some((_, word)) = slots.iter_mut().find(|(_, word)| *word >> 63 == 0)
+    {
+        let target_mask = (1 << 36) - 1;
+        *word = (*word & !target_mask) | (word.wrapping_add(8) & target_mask);
+    }
 
     let mut blob = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     // `dyld_chained_fixups_header`, its offsets filled below.
@@ -995,6 +1013,7 @@ pub(crate) fn write_native_with_producer_direct_par_into_sink<R: ExportRunner, S
     members: &[Member<'_>],
     text_plan: &TextEmitPlan<'_>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
@@ -1005,7 +1024,7 @@ pub(crate) fn write_native_with_producer_direct_par_into_sink<R: ExportRunner, S
     times: &mut ExportLinkTimes,
 ) -> Result<Result<[u8; 16], ExportError>, S::Error> using alloc: Alloc<'_> {
     write_image_par_into_sink(
-        laid, Some((members, text_plan)), eh, native, symbol_names, identifier, producer,
+        laid, Some((members, text_plan)), eh, debug_line_bytes, native, symbol_names, identifier, producer,
         OutputKind::Executable, seed, sink, runner, times,
     )
 }
@@ -1094,7 +1113,7 @@ fn write_image_par<R: ExportRunner>(
     times: &mut ExportLinkTimes,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
-    match write_image_par_into_sink(laid, text_emit, eh, native, symbol_names, identifier, producer, kind, seed, &mut sink, runner, times) {
+    match write_image_par_into_sink(laid, text_emit, eh, &[], native, symbol_names, identifier, producer, kind, seed, &mut sink, runner, times) {
         Ok(image) => image,
         Err(never) => match never {},
     }
@@ -1104,6 +1123,7 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
@@ -1114,7 +1134,7 @@ fn write_image_par_into_sink<R: ExportRunner, S: EmitSink>(
     runner: &R,
     times: &mut ExportLinkTimes,
 ) -> Result<Result<[u8; 16], ExportError>, S::Error> using alloc: Alloc<'_> {
-    match plan_and_write_image_par(laid, text_emit, eh, native, symbol_names, identifier, producer, kind, seed, sink, runner, times) {
+    match plan_and_write_image_par(laid, text_emit, eh, debug_line_bytes, native, symbol_names, identifier, producer, kind, seed, sink, runner, times) {
         Ok(image) => image,
         Err(error) => Ok(Err(error)),
     }
@@ -1124,6 +1144,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     laid: &Laid<'_, '_>,
     text_emit: Option<(&[Member<'_>], &TextEmitPlan<'_>)>,
     eh: &EhSections,
+    debug_line_bytes: &[u8],
     native: Option<&Merged<'_>>,
     symbol_names: &[(Symbol, &str)],
     identifier: &str,
@@ -1226,6 +1247,29 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         });
         file_end = native_file + code + data_file;
         vm_end = m.end;
+    }
+
+    // Both ends are page-aligned. Keep __LINKEDIT last in VM, on disk, and in the chained starts
+    // segment list. The debug section is file-readable and has no runtime access or fixups.
+    let debug_file = file_end;
+    let debug_len = u64_of(debug_line_bytes.len(), "__DWARF,__debug_line")?;
+    if debug_len != 0 {
+        let overflow = ExportError::TooLarge { what: "__DWARF", len: u64::MAX };
+        let size = debug_len.checked_add(PAGE - 1).ok_or(overflow)? & !(PAGE - 1);
+        let next_file = file_end.checked_add(size).ok_or(overflow)?;
+        let next_vm = vm_end.checked_add(size).ok_or(overflow)?;
+        segs.push(Seg {
+            name: "__DWARF",
+            vm: vm_end,
+            vm_size: size,
+            file: debug_file,
+            file_size: size,
+            prot: 0,
+            flags: 0,
+            fixups: false,
+        });
+        file_end = next_file;
+        vm_end = next_vm;
     }
 
     // Build all non-`__LINKEDIT` sections once so both `LC_SEGMENT_64` and `n_sect` lookup
@@ -1684,6 +1728,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             "__TEXT" => cmds.segment(segment(seg, base), text_sections),
             "__DATA_CONST" => cmds.segment(segment(seg, base), const_sections.iter().copied()),
             "__DATA" => cmds.segment(segment(seg, base), data_sections.iter().copied()),
+            "__DWARF" => cmds.segment(segment(seg, base), [
+                section("__debug_line", seg.name, base, seg.vm, debug_len, seg.file, 0, S_ATTR_DEBUG),
+            ]),
             NATIVE_TEXT | NATIVE_DATA => {
                 let sects: &[Sect] = match native {
                     Some(m) if seg.name == NATIVE_TEXT => &m.code,
@@ -1764,6 +1811,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         out.copy(ver_at, producer.as_bytes(), runner)?;
         if let Some(m) = native {
             out.copy(native_file, m.bytes, runner)?;
+        }
+        if debug_len != 0 {
+            out.copy(debug_file, debug_line_bytes, runner)?;
         }
         out.copy(link_off, &link, runner)?;
 

@@ -132,6 +132,9 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::impure_combinator_capture",
             "blaze::manual_option_result_combinator",
             "blaze::prefer_expect_over_allow",
+            "blaze::wildcard_in_ir_match",
+            "blaze::swallowed_error_cause",
+            "blaze::chained_str_match",
         ],
     ),
     (
@@ -176,6 +179,12 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::mut_for_uniq_borrow",
             // Code written the way the edition wants it (docs/plan/design/facts.md).
             "blaze::program_lifetime",
+            "blaze::blaze_edition_forget",
+            "blaze::blaze_edition_proc_macro",
+            "blaze::blaze_edition_macro_rules",
+            "blaze::blaze_edition_deref_impl",
+            "blaze::blaze_edition_manual_future",
+            "blaze::blaze_edition_as_cast",
         ],
     ),
     (
@@ -358,6 +367,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::capability_shadowed",
             "blaze::query_option",
             "blaze::freestanding_bound",
+            "blaze::duplicate_container",
         ],
     ),
     // The cross-configuration reachability lints (docs/plan/design/conditions.md), also in

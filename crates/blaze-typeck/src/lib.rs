@@ -39,6 +39,7 @@ mod drop_impl;
 /// Dyn compatibility: the rule's one home (facts in, verdict out).
 pub mod dyn_compat;
 mod error;
+mod expr_buckets;
 mod filed;
 mod hash;
 mod ids;
@@ -57,6 +58,8 @@ mod portable;
 pub mod regions;
 /// What a head says of its lifetimes and how a reader asks for them (D148, piece L2).
 pub mod region_facts;
+/// Compile-time `re"..."` DFA exhaustiveness/shadowing prover and single-pass multi-arm matcher.
+pub mod regex_dfa;
 /// A kept check's read list asked again of today's world (read-addressed.md, "End state").
 mod replay;
 mod rules;
@@ -88,11 +91,13 @@ pub use infer::{InferCtx, InferCtxIn, InferSnapshot};
 pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
+pub use rules::comptime_types;
 pub use rules::contracts;
 pub use rules::drop_with;
 pub use rules::pure_inline;
+pub use rules::smartcast;
 pub use rules::machine_check;
-pub use rules::nbe_norm;
+pub use rules::pattern_domain;
 pub use rules::verified_by;
 pub use rules::async_fn::{EXTERNAL_WITNESS_GAP, INTERIOR_GAP};
 pub use rules::args_inline::{ArgsMisuse, PodAttrKind, TypedFinding};
@@ -129,6 +134,7 @@ pub use rules::suggest;
 pub use error::{CheckError, Limit, Malformed, ParamSite, Recorded, RegionColumnWhy, Stop, UndecidedLeaf};
 pub use filed::Filed;
 pub use hash::{ContentHash, StableHasher};
+pub use edition::BlazeEdition;
 pub use ids::{
     Abi, Edition, ExprId, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PatId, PathIdx, Range,
     RecordSchema, Safety, ScopeId, StmtId, UintTy,
@@ -141,7 +147,7 @@ pub use ty::{Cause, ClosureKind, FulfillError, FulfillErrorKind, Goal, Obligatio
 pub use world::{
     Adt, AdtHeader, AdtKind, AdtVariantNames, AliasDef, ArgsAfterSelf, Asking, SplitSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ClosureFacts, ConstCallStatus, CoroutineFacts, ConstHolds, ConstParams, CostClass, CostContract, CtorKind, Def, Fetch, Field, FnSig,
     Hidden, ImplHeader, ImplPolarity, InteriorIs, Missing, Needs, PClause, PathRes, Predicates, Prim, Question, ReadList, Reads, RecordKind, Seal, Shape, SyncCost,
-    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingParam, Variant, World, ground_args_digest,
+    TraitDef, TraitDefaults, TraitFlags, TraitMembers, TypeAttrs, DiscrRepr, UsingCap, UsingParam, Variant, World, ground_args_digest,
 };
 
 use machine::{Machine, Plant};

@@ -39,12 +39,16 @@ use crate::store::{Home, StoreFailure, TRUSTED_BUILDER, nonce};
 enum Ignore {
     /// A background gc not started, warned on stderr; the command's own work goes on.
     BackgroundGcWarned,
+    /// Best-effort cleanup of a process's own or stale dead-PID session lease file under
+    /// `store/locks/`; if already removed concurrently, dead-PID probing still reaps it.
+    SessionLeaseCleanup,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::BackgroundGcWarned => "background-gc-warned: the background gc is not started and that is warned on stderr with its cause; the command's own answer does not depend on it, and a refused warning line has nowhere else to go",
+            Ignore::SessionLeaseCleanup => "session-lease-cleanup: best-effort unlink of a session lease file under store/locks/ on process exit or dead-PID reaping; concurrent removal or ENOENT is harmless",
         }
     }
 }
@@ -67,6 +71,242 @@ pub(crate) const ENV_MAX_GB: &str = "BLAZE_STORE_MAX_GB";
 
 /// Lock file beneath `v2/store/` ensuring at most one GC process runs at a time.
 const GC_LOCK_LEAF: &str = "gc.lock";
+
+/// Directory beneath `<HOME>/.blaze/` holding per-process active reader/writer session leases
+/// (`session-<pid>-<nonce>.lease`) so background GC never unlinks segments or freshly written
+/// records while a live `blaze` or `blaze jit-exec` process is warming up or reading them.
+pub(crate) const STORE_LOCKS_DIR: &str = "store/locks";
+
+/// Minimum mtime/retirement grace window (10 minutes) enforced whenever any live `blaze` process
+/// holds a session lease under [`STORE_LOCKS_DIR`].
+pub(crate) const ACTIVE_SESSION_GRACE_NS: u64 = 10 * 60 * 1_000_000_000;
+
+/// Maximum bytes read from a session lease file (`pid=<u32>\nopened_ns=<u64>\n`).
+const SESSION_LEASE_READ_MOST: u64 = 256;
+
+/// Live-process session lease guard stored on [`Home`]: writes
+/// `<HOME>/.blaze/store/locks/session-<pid>-<nonce>.lease` before opening the store and removes
+/// it on explicit [`SessionLease::release`] (before spawning background GC) or on [`Drop`].
+pub(crate) struct SessionLease {
+    rel_path: blaze_own::String<StoreAlloc>,
+    /// NUL-terminated host path (`<HOME>/.blaze/store/locks/session-<pid>-<nonce>.lease\0`) for
+    /// best-effort drop cleanup if the process unwinds/exits before [`SessionLease::release`].
+    host_path_nul: Option<blaze_own::String<StoreAlloc>>,
+    released: bool,
+}
+
+impl SessionLease {
+    /// Explicitly removes this session lease file through `blaze_dir` so a subsequent
+    /// `blaze gc --background` spawned by this exiting process does not treat it as still active.
+    pub(crate) fn release(&mut self, cx: &Cx, blaze_dir: &Dir<ReadWrite>) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        if let Ok(path) = Path::new(self.rel_path.as_str())
+            && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
+        {
+            bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+        }
+        self.host_path_nul = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rel_path(&self) -> &str {
+        self.rel_path.as_str()
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        #[cfg(unix)]
+        if let Some(path) = self.host_path_nul.take()
+            && let Some(sys_path) = blaze_sys::Path::from_bytes_with_nul(path.as_bytes())
+            && let Err(error) = blaze_sys::posix::proc::unlink_at(
+                blaze_sys::posix::io::CWD,
+                sys_path,
+                blaze_sys::posix::proc::Unlink::File,
+            )
+        {
+            bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+        }
+    }
+}
+
+/// Publishes a live-process session lease file under `<HOME>/.blaze/store/locks/`.
+pub(crate) fn acquire_session_lease(
+    cx: &Cx,
+    blaze_dir: &Dir<ReadWrite>,
+    host_store_root: Option<&str>,
+    pid: u32,
+    nonce: u64,
+    opened_ns: u64,
+    alloc: StoreAlloc,
+) -> Result<SessionLease, CliError> {
+    let frame = cx.frame();
+    let leaf = bstd::mem::format_in!(frame, "session-{pid}-{nonce:016x}.lease");
+    let rel = bstd::mem::format_in!(frame, "{STORE_LOCKS_DIR}/{}", leaf.as_str());
+    let payload = bstd::mem::format_in!(frame, "pid={pid}\nopened_ns={opened_ns}\n");
+    let path = Path::new(rel.as_str())?;
+    blaze_dir.publish(cx, &path, bstd::fs::Content::bytes(payload.as_str().as_bytes()), bstd::fs::Durable::No)?;
+    let mut rel_path = blaze_own::String::new_in(alloc);
+    rel_path.push_str(rel.as_str());
+    let host_path_nul = host_store_root.map(|root| {
+        let mut full = blaze_own::String::new_in(alloc);
+        full.push_str(root.trim_end_matches('/'));
+        full.push_str("/locks/");
+        full.push_str(leaf.as_str());
+        full.push('\0');
+        full
+    });
+    Ok(SessionLease { rel_path, host_path_nul, released: false })
+}
+
+/// Pure parser for `<HOME>/.blaze/store/locks/session-<pid>-<nonce>.lease` contents.
+pub(crate) fn parse_session_lease(bytes: &[u8]) -> Option<(u32, u64)> {
+    let text = core::str::from_utf8(bytes).ok()?;
+    let mut pid: Option<u32> = None;
+    let mut opened_ns: Option<u64> = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("pid=") {
+            let parsed = rest.trim().parse::<u32>().ok()?;
+            if parsed > 0 {
+                pid = Some(parsed);
+            }
+        } else if let Some(rest) = line.strip_prefix("opened_ns=") {
+            opened_ns = Some(rest.trim().parse::<u64>().ok()?);
+        }
+    }
+    Some((pid?, opened_ns?))
+}
+
+/// Pure parser for the PID embedded in a `session-<pid>-<nonce>.lease` file name.
+fn parse_session_lease_name_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("session-")?.strip_suffix(".lease")?;
+    let (pid_str, _nonce) = rest.split_once('-')?;
+    let pid = pid_str.parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+/// Result of scanning `<HOME>/.blaze/store/locks/` for live `blaze` process session leases.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct ActiveSessions {
+    pub(crate) live_count: u32,
+    /// Earliest open timestamp across all live `blaze` sessions (`None` when none are active).
+    pub(crate) oldest_opened_ns: Option<u64>,
+    /// Number of dead-PID stale session lease files reaped during this scan.
+    pub(crate) stale_reaped: u32,
+}
+
+impl ActiveSessions {
+    /// Effective protection floor for GC unlinking and aux LRU eviction: when any live session
+    /// exists, protects every record/segment modified or retired at or after
+    /// `min(oldest_active_session_opened_ns, now_ns - ACTIVE_SESSION_GRACE_NS)`.
+    pub(crate) fn pin_cutoff_ns(self, now_ns: u64) -> Option<u64> {
+        self.oldest_opened_ns.map(|oldest| oldest.min(now_ns.saturating_sub(ACTIVE_SESSION_GRACE_NS)))
+    }
+}
+
+/// Scans `<HOME>/.blaze/store/locks/` for live session leases, reaping dead-PID stale files
+/// (unless `dry_run`) and conservatively preserving unreadable or unknown-liveness leases within
+/// [`blaze_cas::plain::LEASE_NS`].
+pub(crate) fn scan_session_leases(
+    cx: &Cx,
+    blaze_dir: &Dir<ReadWrite>,
+    now_ns: u64,
+    self_pid: Option<u32>,
+    probe: &impl PidProbe,
+    dry_run: bool,
+) -> ActiveSessions {
+    let mut out = ActiveSessions::default();
+    let Ok(locks_root) = Path::new(STORE_LOCKS_DIR) else {
+        return out;
+    };
+    let entries = match blaze_dir.entries(cx, &locks_root) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => return out,
+        Err(_) => {
+            // Unreadable locks directory: conservatively pin the recent grace window.
+            out.live_count = 1;
+            out.oldest_opened_ns = Some(now_ns.saturating_sub(ACTIVE_SESSION_GRACE_NS));
+            return out;
+        }
+    };
+    let frame = cx.frame();
+    let mut buf = bstd::mem::Bytes::new_in(frame, "gc session lease read");
+    let limit = entries.len().min(AUX_SWEEP_MOST);
+    for i in 0..limit {
+        if entries.kind(i) != EntryKind::File {
+            continue;
+        }
+        let name = entries.name(i);
+        if name.ends_with(".bstd-new") || !name.starts_with("session-") || !name.ends_with(".lease") {
+            continue;
+        }
+        let Ok(path) = entries.path(i) else {
+            continue;
+        };
+        let look = entries.look(i);
+        let mtime_ns = match look.kind {
+            EntryKind::File | EntryKind::Dir | EntryKind::Link | EntryKind::Other => look.modified_ns,
+            EntryKind::Gone => continue,
+            EntryKind::Unknown => match blaze_dir.stat(cx, &path) {
+                Ok(Some(st)) => st.stamp.modified_ns,
+                Ok(None) => continue,
+                Err(_) => now_ns,
+            },
+        };
+        let parsed = if entries.len_of(i) <= SESSION_LEASE_READ_MOST {
+            buf.clear();
+            match blaze_dir.read_all(cx, &path, &mut buf) {
+                Ok(_) => parse_session_lease(buf.as_slice()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let (pid_opt, opened_ns) = match parsed {
+            Some((pid, opened)) => (Some(pid), opened.min(mtime_ns)),
+            None => (parse_session_lease_name_pid(name), mtime_ns),
+        };
+        if pid_opt.is_some() && pid_opt == self_pid {
+            continue;
+        }
+        let state = pid_opt.map(|pid| probe.probe(pid));
+        match state {
+            Some(PidState::Alive) => {
+                out.live_count = out.live_count.saturating_add(1);
+                out.oldest_opened_ns = Some(out.oldest_opened_ns.map_or(opened_ns, |cur| cur.min(opened_ns)));
+            }
+            Some(PidState::Dead) => {
+                if !dry_run
+                    && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
+                {
+                    bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+                }
+                out.stale_reaped = out.stale_reaped.saturating_add(1);
+            }
+            Some(PidState::Unknown) | None => {
+                if now_ns.saturating_sub(mtime_ns) < blaze_cas::plain::LEASE_NS {
+                    out.live_count = out.live_count.saturating_add(1);
+                    out.oldest_opened_ns = Some(out.oldest_opened_ns.map_or(opened_ns, |cur| cur.min(opened_ns)));
+                } else {
+                    if !dry_run
+                        && let Err(error) = blaze_dir.remove(cx, &path, bstd::fs::Durable::No)
+                    {
+                        bstd::error::ignored(error, Ignore::SessionLeaseCleanup);
+                    }
+                    out.stale_reaped = out.stale_reaped.saturating_add(1);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// Maximum compaction/sweep slices per `blaze gc` invocation (rule 18: bounded progress).
 const GC_SLICES_MOST: u32 = 1024;
@@ -368,6 +608,26 @@ pub(crate) fn run_with(
     err: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<GcSummary, CliError> {
+    let probe = OsPidProbe;
+    run_with_probe(cx, fs, host, clock, rng, home_root, opts, &probe, out, err, heap)
+}
+
+/// Core `blaze gc` execution with an injected [`PidProbe`] seam (rule 78) so deterministic tests
+/// can verify live-process session leases and dead-PID lease reaping without OS PID flakiness.
+#[expect(clippy::too_many_arguments, reason = "gc runner edge: each argument one specific capability or seam")]
+pub(crate) fn run_with_probe(
+    cx: &Cx,
+    fs: &Fs,
+    host: &Host,
+    clock: &Clock,
+    rng: &mut Rng,
+    home_root: Option<crate::store::HomeRoot<'_>>,
+    opts: GcOpts,
+    probe: &impl PidProbe,
+    out: &Out,
+    err: &Out,
+    heap: &'static blaze_own::Heap,
+) -> Result<GcSummary, CliError> {
     #[cfg(target_os = "macos")]
     let _qos = if opts.background {
         Some(blaze_core::threads::qos::Lowered::at_most(blaze_core::threads::qos::Qos::Background).map_err(|e| CliError::Gc(GcError::Qos(e)))?)
@@ -415,9 +675,11 @@ pub(crate) fn run_with(
     let boot = crate::store::boot_or_said(cx, host, err)?;
     let facts = Facts { boot, nonce: nonce(rng) };
 
+    let pid = host.pid();
+    let self_pid = (!cx.is_simulated() && pid > 0).then_some(pid);
     let user_home_str = home_root.and_then(crate::store::HomeRoot::user_home_dir);
     if opts.dry_run {
-        return run_dry(cx, &home, user_home_str, &settings, facts, store_exists, now_ns, opts.all_formats, out, heap);
+        return run_dry(cx, &home, user_home_str, &settings, facts, store_exists, now_ns, self_pid, opts.all_formats, probe, out, heap);
     }
 
     let mut summary = GcSummary { cap_bytes, ..GcSummary::default() };
@@ -433,6 +695,9 @@ pub(crate) fn run_with(
         // manifest in-place and maps only delta segments from the concurrent writer so all
         // existing segment `mmap`s and `ReachCache` survive across conflict retries.
         let lent = home.open_store_with_liveness(&settings, facts, Liveness::Reached, heap.alloc())?;
+        // This process holds `gc.lock` exclusively, so no concurrent GC can unlink segments while
+        // it runs multi-slice compaction past `GRACE_NS`.
+        lent.set_session_pinned(true);
         if !cx.is_simulated() {
             lent.set_pid(host.pid());
         }
@@ -441,10 +706,14 @@ pub(crate) fn run_with(
         summary.bytes_before = lent.total_bytes();
         for attempt in 0..=GC_CONFLICT_RETRIES_MOST {
             crate::check_cancelled()?;
+            let cur_now_ns = clock.wall().as_ns();
+            let active_sessions = scan_session_leases(cx, home.dir(), cur_now_ns, self_pid, probe, false);
+            lent.set_external_reader_since(active_sessions.pin_cutoff_ns(cur_now_ns));
+            let par = crate::store::CxPar::new(cx);
             let ran = if opts.background {
-                lent.compact(remaining_slices)
+                lent.compact_par(remaining_slices, &par)
             } else {
-                lent.compact_foreground(remaining_slices)
+                lent.compact_foreground_par(remaining_slices, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
             let mut aborted = false;
@@ -467,6 +736,11 @@ pub(crate) fn run_with(
             }
             break;
         }
+        // Refresh live session leases before the final metadata-only unlink slice so any newly
+        // started `blaze` / `blaze jit-exec` process pins its open generation and recent writes.
+        let cur_now_ns = clock.wall().as_ns();
+        let active_sessions = scan_session_leases(cx, home.dir(), cur_now_ns, self_pid, probe, false);
+        lent.set_external_reader_since(active_sessions.pin_cutoff_ns(cur_now_ns));
         // Ensure any older retired files whose `GRACE_NS` elapsed before or during compaction
         // are unlinked via a zero-conflict metadata-only slice before exiting.
         if lent
@@ -475,10 +749,11 @@ pub(crate) fn run_with(
             .retired_ready
             > 0
         {
+            let par = crate::store::CxPar::new(cx);
             let cleanup = if opts.background {
-                lent.compact(1)
+                lent.compact_par(1, &par)
             } else {
-                lent.compact_foreground(1)
+                lent.compact_foreground_par(1, &par)
             }
             .map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
             for slice in &cleanup {
@@ -541,8 +816,8 @@ pub(crate) fn run_with(
     // snapshots (`bins/`, preserving `current`, `previous`, and last K = 5). When the store
     // budget is unlimited (`BLAZE_STORE_MAX_GB=0` / `--max-gb 0`), auxiliary caches are swept by
     // age only (no byte-cap eviction of live `build-script/files` outputs).
-    let probe = OsPidProbe;
-    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), user_home_str, now_ns, summary.cap_bytes, &probe, false, AuxSweepPlant::None);
+    let aux_now_ns = clock.wall().as_ns();
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), user_home_str, aux_now_ns, summary.cap_bytes, probe, false, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -606,7 +881,9 @@ fn run_dry(
     facts: Facts,
     store_exists: bool,
     now_ns: u64,
+    self_pid: Option<u32>,
     all_formats: bool,
+    probe: &impl PidProbe,
     out: &Out,
     heap: &'static blaze_own::Heap,
 ) -> Result<GcSummary, CliError> {
@@ -616,6 +893,8 @@ fn run_dry(
 
     if store_exists {
         let lent = home.open_store_with_liveness(settings, facts, Liveness::Reached, heap.alloc())?;
+        let active_sessions = scan_session_leases(cx, home.dir(), now_ns, self_pid, probe, true);
+        lent.set_external_reader_since(active_sessions.pin_cutoff_ns(now_ns));
         let pid_check: &dyn PidCheck = if cx.is_simulated() { &NoPidCheck } else { &OsPidCheck };
         let _reclaimed = lent.reclaim_dead_leases(pid_check);
         let plan = lent.plan_gc().map_err(|error| CliError::Store(StoreFailure::Place(PlaceError::Lent(error))))?;
@@ -679,8 +958,7 @@ fn run_dry(
         }
     }
 
-    let probe = OsPidProbe;
-    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_str, now_ns, summary.cap_bytes, &probe, true, AuxSweepPlant::None);
+    let aux = sweep_aux_for_budget_in_home(cx, home.dir(), home_str, now_ns, summary.cap_bytes, probe, true, AuxSweepPlant::None);
     summary.aux_files_removed = aux.files;
     summary.aux_bytes_freed = aux.bytes;
     summary.aux_unread = aux.unread;
@@ -898,6 +1176,10 @@ pub(crate) enum AuxSweepPlant {
     /// catches active-pack deletion.
     #[cfg(test)]
     IgnoreActiveToolchain,
+    /// Planted bug: ignores live session leases under `store/locks/`, proving the test oracle
+    /// catches active/recently-written record unlinking while a live process runs.
+    #[cfg(test)]
+    IgnoreSessionLease,
 }
 
 /// Counts from an auxiliary directory sweep.
@@ -1052,6 +1334,10 @@ struct AuxSweepCtx {
     limits: AuxLimits,
     sources_cap: u64,
     proc_macro_cap: u64,
+    /// Effective mtime protection cutoff from active session leases under `store/locks/`
+    /// (`min(oldest_active_session_opened_ns, now_ns - ACTIVE_SESSION_GRACE_NS)`). Entries
+    /// modified at or after this cutoff are NEVER unlinked by LRU eviction or expiry sweeps.
+    active_pin_since_ns: Option<u64>,
     dry_run: bool,
     plant: AuxSweepPlant,
     ops_budget: usize,
@@ -1059,8 +1345,35 @@ struct AuxSweepCtx {
 }
 
 impl AuxSweepCtx {
-    fn new(now_ns: u64, limits: AuxLimits, sources_cap: u64, proc_macro_cap: u64, dry_run: bool, plant: AuxSweepPlant) -> Self {
-        Self { now_ns, limits, sources_cap, proc_macro_cap, dry_run, plant, ops_budget: limits.max_ops, summary: AuxSummary::default() }
+    fn new(
+        now_ns: u64,
+        limits: AuxLimits,
+        sources_cap: u64,
+        proc_macro_cap: u64,
+        active_pin_since_ns: Option<u64>,
+        dry_run: bool,
+        plant: AuxSweepPlant,
+    ) -> Self {
+        Self {
+            now_ns,
+            limits,
+            sources_cap,
+            proc_macro_cap,
+            active_pin_since_ns,
+            dry_run,
+            plant,
+            ops_budget: limits.max_ops,
+            summary: AuxSummary::default(),
+        }
+    }
+
+    #[inline]
+    fn is_mtime_pinned(&self, mtime_ns: u64) -> bool {
+        #[cfg(test)]
+        if self.plant == AuxSweepPlant::IgnoreSessionLease {
+            return false;
+        }
+        self.active_pin_since_ns.is_some_and(|pin| mtime_ns >= pin)
     }
 
     #[inline]
@@ -1279,6 +1592,9 @@ fn evict_aux_lru(
         if total_bytes <= target || ctx.exhausted() {
             break;
         }
+        if ctx.is_mtime_pinned(entry.mtime_ns) {
+            continue;
+        }
         if entry.is_dir {
             let gone = ctx.remove_tree(cx, blaze_dir, &entry.path);
             total_bytes = total_bytes.saturating_sub(entry.bytes.max(gone.bytes));
@@ -1413,7 +1729,17 @@ fn sweep_aux_inner_in_home(
     dry_run: bool,
     plant: AuxSweepPlant,
 ) -> AuxSummary {
-    let mut ctx = AuxSweepCtx::new(now_ns, limits, sources_cap, proc_macro_cap, dry_run, plant);
+    let active_pin_since_ns =
+        scan_session_leases(cx, blaze_dir, now_ns, None, probe, dry_run).pin_cutoff_ns(now_ns);
+    let mut ctx = AuxSweepCtx::new(
+        now_ns,
+        limits,
+        sources_cap,
+        proc_macro_cap,
+        active_pin_since_ns,
+        dry_run,
+        plant,
+    );
     sweep_runs(cx, blaze_dir, probe, &mut ctx);
     sweep_test_tmp(cx, blaze_dir, probe, &mut ctx);
     sweep_scratch_tmp(cx, blaze_dir, probe, &mut ctx);
@@ -1987,7 +2313,7 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
         let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
             continue;
         };
-        if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS {
+        if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS && !ctx.is_mtime_pinned(mtime_ns) {
             ctx.remove_file(cx, blaze_dir, &path, len);
         } else if cap_bytes > 0 {
             total_bytes = total_bytes.saturating_add(len);
@@ -2128,7 +2454,7 @@ fn sweep_native_work(cx: &Cx, blaze_dir: &Dir<ReadWrite>, probe: &impl PidProbe,
                         };
                         mtime_ns
                     };
-                    let remove_now = dead_pid || ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS;
+                    let remove_now = dead_pid || (ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS && !ctx.is_mtime_pinned(mtime_ns));
                     match items.kind(i) {
                         EntryKind::Dir => {
                             if remove_now {
@@ -2205,7 +2531,7 @@ fn sweep_expired_dirs_shared_cap(
             let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
                 continue;
             };
-            let expired = ctx.now_ns.saturating_sub(mtime_ns) >= expiry_ns;
+            let expired = ctx.now_ns.saturating_sub(mtime_ns) >= expiry_ns && !ctx.is_mtime_pinned(mtime_ns);
             match entries.kind(i) {
                 EntryKind::Dir => {
                     if expired {
@@ -2246,7 +2572,7 @@ pub(crate) fn sweep_toolchain_packs(
     dry_run: bool,
     plant: AuxSweepPlant,
 ) -> AuxSummary {
-    let mut ctx = AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, dry_run, plant);
+    let mut ctx = AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, None, dry_run, plant);
     sweep_toolchain_packs_ctx(cx, blaze_dir, pinned, &mut ctx);
     ctx.summary
 }
@@ -2529,7 +2855,7 @@ mod unified_gc_tests {
         let probe = FixedPids(&[]);
 
         // Direct LRU cap check on `elf-inodes-v1` (cap 400B -> 75% low watermark 300B -> evicts oldest 2).
-        let mut lru_ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let mut lru_ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, None, false, AuxSweepPlant::None);
         super::sweep_expired_dirs_shared_cap(&cx, home.dir(), &[dir], CACHE_EXPIRY_NS, 400, &mut lru_ctx);
         assert_eq!(lru_ctx.summary.files, 2, "oldest 2 elf-inodes-v1 records must evict under cap");
         assert!(home.dir().stat(&cx, &Path::new(&std::format!("{dir}/old-rec")).expect("p")).expect("s").is_none());
@@ -2570,7 +2896,7 @@ mod unified_gc_tests {
         put("store/.metadata_never_index", b"");
 
         let now_ns = clock.wall().as_ns();
-        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, false, AuxSweepPlant::None);
+        let mut ctx = super::AuxSweepCtx::new(now_ns, AuxLimits::DEFAULT, SOURCES_MAX_BYTES, PROC_MACRO_MAX_BYTES, None, false, AuxSweepPlant::None);
         let entries = home.dir().entries(&cx, &Path::new("sources").expect("p")).expect("entries").expect("some");
         assert_eq!(entries.len(), 2);
         for i in 0..entries.len() {

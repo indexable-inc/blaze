@@ -61,6 +61,8 @@ struct BodyBuf {
     unsafe_blocks: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ExprId>>,
     /// The body's Rust edition (`BodyView::edition`, default 2024).
     edition: Edition,
+    /// The body's Blaze edition (`BodyView::blaze_edition`, default `None`).
+    blaze_edition: Option<blaze_typeck::BlazeEdition>,
 }
 
 impl BodyBuf {
@@ -92,6 +94,7 @@ impl BodyBuf {
             call_arg_ints: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             unsafe_blocks: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
             edition: Edition::E2024,
+            blaze_edition: None,
         }
     }
 
@@ -166,7 +169,7 @@ impl BodyBuf {
         }
         let at = self.paths.0.len() as u32;
         with alloc = blaze_own::testing::heap().alloc() {
-            self.paths.0.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None });
+            self.paths.0.push(BodyPath { scope: ScopeId(0), segments: List { start, len: 1 }, lang: None, anchor: None, inferred_enum: false });
         }
         PathIdx(at)
     }
@@ -238,6 +241,7 @@ impl BodyBuf {
         BodyView {
             owner,
             edition: self.edition,
+            blaze_edition: self.blaze_edition,
             params: &self.params.0,
             root,
             exprs: &self.exprs.0,
@@ -397,6 +401,8 @@ struct TestWorld {
     def_site: Option<crate::CallerSite<'static>>,
     /// The fns declared `#[unsafe(naked)]` (`Adts::fn_attrs`; tests/asm.rs).
     naked: crate::guarded::Guarded<'static, blaze_own::cap::Vec<ItemKey>>,
+    /// Per-ADT field default constant keys (`World::field_defaults`).
+    field_defaults: Vec<(ItemKey, Vec<Option<ItemKey>, Global>), Global>,
 }
 
 /// Where the call in the tracked-caller test is written (tests/track_caller.rs).
@@ -461,6 +467,7 @@ impl TestWorld {
             fn_trait_method: None,
             def_site: None,
             naked: crate::guarded::guard(blaze_own::cap::Vec::new(), alloc),
+            field_defaults: Vec::new_in(Global),
         }
     }
 
@@ -666,6 +673,14 @@ impl World for TestWorld {
 
     fn adt(&self, _: Seal, item: ItemKey) -> Fetch<Option<Adt<'_>>> {
         Ok(self.adt_of(item))
+    }
+
+    fn field_defaults(&self, _: Seal, adt: ItemKey) -> Fetch<&[Option<ItemKey>]> {
+        Ok(self
+            .field_defaults
+            .iter()
+            .find(|(k, _)| *k == adt)
+            .map_or(&[] as &[Option<ItemKey>], |(_, v)| v.as_slice()))
     }
 
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
@@ -881,14 +896,15 @@ impl LayoutFacts for TestWorld {
 
     /// The fixture solver: `<args[0] as Deref>::Target` by the rows of `projs`, compared as
     /// ground types (the ground table interns, so equal types are equal ids).
-    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<PTy, BuildError> {
+    fn normalize(&self, trait_: ItemKey, name: Name, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<crate::NormStep, BuildError> {
         let refused = BuildError::Projection { trait_, name };
         if trait_ != DEREF || name != Name::of("Target") || args.len() != 1 {
             return Err(refused);
         }
         for &(self_, target) in self.projs.0.iter() {
             if crate::ground(self.types.view(), self_, &[], ground, blaze_own::testing::heap().alloc(), self)? == args[0] {
-                return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self);
+                return crate::ground(self.types.view(), target, &[], ground, blaze_own::testing::heap().alloc(), self)
+                    .map(crate::NormStep::Reduced);
             }
         }
         Err(refused)
@@ -1028,8 +1044,16 @@ impl Adts for TestAdts<'_> {
         })
     }
 
-    fn legacy_const_generics(&self, item: ItemKey) -> &[u32] {
-        self.world.fns.0.iter().find(|f| f.key == item).map(|f| f.legacy_const_generics.0.as_slice()).unwrap_or(&[])
+    fn fn_sig_meta(&self, item: ItemKey) -> crate::FnSigMeta<'_> {
+        let legacy_const_generics = self
+            .world
+            .fns
+            .0
+            .iter()
+            .find(|f| f.key == item)
+            .map(|f| f.legacy_const_generics.0.as_slice())
+            .unwrap_or(&[]);
+        crate::FnSigMeta { c_variadic: None, legacy_const_generics }
     }
 
     /// The world's `extern "C"` fns are "C" (non-unwinding); every other unwinds.
@@ -1257,6 +1281,124 @@ fn air_stage_b_drops_only_on_the_initializing_branch() {
         blaze_lir::eval::run_in(stage.lir.view(), &[Val::Int(1)], 256, Global),
         Err(blaze_lir::eval::EvalError::Unsupported { op: blaze_lir::Op::Call, .. })
     ));
+}
+
+#[test]
+fn union_widen_lowers_and_remaps_tags_via_air_interp() {
+    use blaze_air::interp::{EvalMem, EvalOutcome, SimVal, eval_stage_b};
+    use blaze_air::opt::NoCallees;
+    use blaze_typeck::AdjustKind;
+
+    let run_case = |reversed_source: bool| {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = TestWorld::new();
+        let w_u32 = world.ty(PNode::Uint(UintTy::U32));
+        let w_u8 = world.ty(PNode::Uint(UintTy::U8));
+        let w_bool = world.ty(PNode::Bool);
+        let w_abc = world.types.intern_list(&[w_u32, w_u8, w_bool]).expect("abc list");
+        world.func(MAIN.0, "main", &[PNode::Bool], PNode::Union(w_abc));
+
+        let mut body = BodyBuf::new();
+        let cond_pat = body.bind("cond");
+        with alloc = alloc { body.params.0.push(cond_pat); }
+        let b_u32 = body.types.intern(PNode::Uint(UintTy::U32)).expect("b u32");
+        let b_u8 = body.types.intern(PNode::Uint(UintTy::U8)).expect("b u8");
+        let src_members = if reversed_source { [b_u8, b_u32] } else { [b_u32, b_u8] };
+        let b_src_list = body.types.intern_list(&src_members).expect("src union list");
+        let b_src_ty = body.types.intern(PNode::Union(b_src_list)).expect("src union ty");
+
+        let x_pat = body.bind("x");
+        let cond_e = body.local(cond_pat);
+        let lit_u32 = body.int(0x1234_5678, Some(IntSuffix::Uint(UintTy::U32)));
+        let lit_u8 = body.int(0x5A, Some(IntSuffix::Uint(UintTy::U8)));
+        let (then_val, else_val) = if reversed_source { (lit_u8, lit_u32) } else { (lit_u32, lit_u8) };
+        let then_blk = body.block(&[], Some(then_val));
+        let else_blk = body.block(&[], Some(else_val));
+        let if_expr = body.e(Expr::If { cond: cond_e, then: then_blk, else_: Some(else_blk) });
+        let ret_x = body.local(x_pat);
+        let root = body.block(
+            &[Stmt::Let { pat: x_pat, ty: Some(b_src_ty), init: Some(if_expr), else_: None }],
+            Some(ret_x),
+        );
+
+        let view = body.view(MAIN, root);
+        let mut infer = InferCtx::new_in(alloc);
+        let Outcome::Done(checked) =
+            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+                .expect("type check")
+        else {
+            panic!("union widen fixture needs additional facts");
+        };
+        assert!(checked.diags.is_empty(), "diags: {:?}", checked.diags);
+        assert!(
+            checked.adjusts.column::<1>().iter().any(|k| matches!(k, AdjustKind::UnionWiden)),
+            "expected AdjustKind::UnionWiden in {:?}",
+            checked.adjusts.column::<1>()
+        );
+
+        let sig = world.sig(MAIN).expect("fixture signature");
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let adts = TestAdts { world: &world, body: &body };
+        let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global)
+            .expect("UnionWiden lowers cleanly to verified Stage A AIR");
+        let air = blaze_own::LinearGuard::new(air, |air| blaze_own::DropWith::drop_with(air, alloc));
+        let stage = crate::build_air_stage_b(&air, &mut subst, &adts, None, alloc, Global)
+            .expect("UnionWiden lowers cleanly to verified Stage B LIR");
+
+        let g_u32 = subst.ground.intern(PNode::Uint(UintTy::U32)).expect("g u32");
+        let g_u8 = subst.ground.intern(PNode::Uint(UintTy::U8)).expect("g u8");
+        let g_bool = subst.ground.intern(PNode::Bool).expect("g bool");
+        let g_abc = subst.ground.intern_list(&[g_u32, g_u8, g_bool]).expect("g abc");
+        let g_abc_ty = subst.ground.intern(PNode::Union(g_abc)).expect("g abc ty");
+        let mut layouts = crate::layout::Layouts::new_in(Global);
+        let mut lcx = crate::layout::LayoutCx { ground: subst.ground, facts: &world, scratch: alloc };
+        let abc_lay = layouts.of(g_abc_ty, &mut lcx).expect("abc layout");
+        let abc_size = layouts.get(abc_lay).size as usize;
+        let abc_align = layouts.get(abc_lay).align;
+        let v0_lay = layouts.variant(abc_lay, 0).expect("variant 0");
+        let v1_lay = layouts.variant(abc_lay, 1).expect("variant 1");
+        let u32_off = layouts.field_offset(v0_lay, 0).expect("u32 offset") as usize;
+        let u8_off = layouts.field_offset(v1_lay, 0).expect("u8 offset") as usize;
+        let tag0 = layouts.tag_write(abc_lay, 0).expect("tag 0");
+        let tag1 = layouts.tag_write(abc_lay, 1).expect("tag 1");
+
+        // Evaluate `cond = true` and `cond = false` via `blaze_air::interp::eval_stage_b`.
+        for cond_val in [1u128, 0u128] {
+            let mut mem = blaze_own::LinearGuard::new(EvalMem::new(), |m| {
+                blaze_own::DropWith::drop_with(m, alloc)
+            });
+            let sret_buf = [0u8; 16];
+            let sret = mem.alloc_bytes(&sret_buf[..abc_size], false, abc_align, alloc);
+            let report = eval_stage_b(
+                stage.lir.view(),
+                &[SimVal::Ptr { alloc: sret.0, offset: 0 }, SimVal::Scalar(cond_val)],
+                &mut mem,
+                &NoCallees,
+                alloc,
+            );
+            assert!(
+                matches!(report.outcome, EvalOutcome::Returned(_, 0)),
+                "reversed={reversed_source} cond={cond_val}: unexpected outcome {:?}",
+                report.outcome
+            );
+            let bytes = mem.bytes(sret).expect("sret bytes");
+            let expect_u32 = (!reversed_source && cond_val == 1) || (reversed_source && cond_val == 0);
+            if expect_u32 {
+                assert_eq!(u128::from(bytes[tag0.offset as usize]), tag0.value);
+                let payload = u32::from_le_bytes(bytes[u32_off..u32_off + 4].try_into().unwrap());
+                assert_eq!(payload, 0x1234_5678);
+            } else {
+                assert_eq!(u128::from(bytes[tag1.offset as usize]), tag1.value);
+                assert_eq!(bytes[u8_off], 0x5A);
+            }
+        }
+    };
+
+    // 1. Order-preserving widening: `u32 | u8` -> `u32 | u8 | bool`.
+    run_case(false);
+    // 2. Order-independent tag-remapping widening: `u8 | u32` -> `u32 | u8 | bool` (`0 -> 1`, `1 -> 0`).
+    run_case(true);
 }
 
 #[test]
@@ -2966,6 +3108,88 @@ fn consts_are_built_from_their_records() {
     let root = b.e(Expr::Path(ok));
     let refused = build(&w, &b, root).err().unwrap_or_default();
     assert!(refused.contains("const item 0x1e"), "{refused}");
+}
+
+#[test]
+fn inline_struct_field_defaults_and_inferred_record_lower_exact_values() {
+    let mut w = TestWorld::new();
+    let u16_ = PNode::Uint(UintTy::U16);
+    let opts_key = ItemKey(70);
+    let port_default = ItemKey(71);
+    let tls_default = ItemKey(72);
+
+    w.func(1, "main", &[], U32);
+    w.strukt(opts_key.0, "ConnectOpts", &[("host", U32), ("port", u16_), ("tls", PNode::Bool)]);
+    w.func(port_default.0, "ConnectOpts::port::default", &[], u16_);
+    w.func(tls_default.0, "ConnectOpts::tls::default", &[], PNode::Bool);
+    w.consts.push((port_default, Some(record(&443u16.to_le_bytes(), 1))));
+    w.consts.push((tls_default, Some(record(&[1u8], 0))));
+    let mut defaults = Vec::new_in(Global);
+    defaults.extend_from_slice(&[None, Some(port_default), Some(tls_default)]);
+    w.field_defaults.push((opts_key, defaults));
+
+    // Helper: `let o: ConnectOpts = <lit>; o.host + o.port as u32 + o.tls as u32`
+    let build_and_eval = |make_lit: &dyn Fn(&mut BodyBuf) -> ExprId| -> u128 {
+        let mut b = BodyBuf::new();
+        b.blaze_edition = Some(blaze_typeck::BlazeEdition::Blaze2026_11);
+        let opts_ty = b.types.intern(PNode::Adt(opts_key, List::EMPTY)).expect("intern ConnectOpts");
+        let o = b.bind("o");
+        let lit = make_lit(&mut b);
+        let let_o = Stmt::Let { pat: o, ty: Some(opts_ty), init: Some(lit), else_: None };
+
+        let o_host = b.local(o);
+        let host = b.field(o_host, "host");
+        let o_port = b.local(o);
+        let port = b.field(o_port, "port");
+        let u32_ty = b.types.intern(U32).expect("intern u32");
+        let port_u32 = b.e(Expr::Cast { operand: port, ty: u32_ty });
+        let o_tls = b.local(o);
+        let tls = b.field(o_tls, "tls");
+        let tls_u32 = b.e(Expr::Cast { operand: tls, ty: u32_ty });
+
+        let sum1 = b.bin(BinOp::Add, host, port_u32);
+        let sum2 = b.bin(BinOp::Add, sum1, tls_u32);
+        let root = b.block(&[let_o], Some(sum2));
+        let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+        one(&built, &[])
+    };
+
+    // 1. `ConnectOpts { host: 10 }` (no `..`) -> `10 + 443 + 1 = 454`
+    let res_nominal = build_and_eval(&|b| {
+        let path = b.path("ConnectOpts");
+        let host = b.int(10, Some(IntSuffix::Uint(UintTy::U32)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+        }
+        b.e(Expr::Struct { path, fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_nominal, 454);
+
+    // 2. `.{ host: 20 }` against expected `ConnectOpts` -> `20 + 443 + 1 = 464`
+    let res_inferred = build_and_eval(&|b| {
+        let host = b.int(20, Some(IntSuffix::Uint(UintTy::U32)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+        }
+        b.e(Expr::Record { fields: List { start, len: 1 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_inferred, 464);
+
+    // 3. `ConnectOpts { host: 30, port: 8443 }` (override `port`, auto-fill `tls = true`) -> `30 + 8443 + 1 = 8474`
+    let res_override = build_and_eval(&|b| {
+        let path = b.path("ConnectOpts");
+        let host = b.int(30, Some(IntSuffix::Uint(UintTy::U32)));
+        let port = b.int(8443, Some(IntSuffix::Uint(UintTy::U16)));
+        let start = b.field_inits.0.len() as u32;
+        with alloc = blaze_own::testing::heap().alloc() {
+            b.field_inits.0.push(FieldInit { name: Name::of("host"), expr: host });
+            b.field_inits.0.push(FieldInit { name: Name::of("port"), expr: port });
+        }
+        b.e(Expr::Struct { path, fields: List { start, len: 2 }, base: blaze_typeck::StructBase::None })
+    });
+    assert_eq!(res_override, 8474);
 }
 
 /// lib.rs, "Fn pointers": `#[repr(C)] struct Answer { code: u32, value: u64 }` (16 bytes) and

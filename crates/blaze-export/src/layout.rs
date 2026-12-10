@@ -23,7 +23,7 @@
 //!    or code-loaded non-trap callbacks when none is), merged by bounded CDSort call affinity.
 //! 3. **Cold tail** (noreturn trap/panic stubs, their exclusive callees, and relro/vtable/data-only
 //!    targets never reached by direct calls), packed after all hot and warm code.
-//! Equal records (equal bytes: code, relro part, targets, names) are placed once.
+//! Function records equivalent after relocation normalization are placed once.
 //!
 //! Every address here is an image offset: the distance from the image's first byte (Mach-O's
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
@@ -41,6 +41,7 @@ use blaze_tier::record::stencil::{StencilDigest, stencil_digest};
 use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 
 use crate::error::ExportError;
+use crate::icf::{self, DataDedupPlan, IcfStats};
 use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
 use crate::par::{
     ExportLinkTimes, ExportRunner, SequentialExportRunner, alloc_zeroed, extend_zeros,
@@ -544,6 +545,30 @@ fn find_veneer(veneers: &[PlacedVeneer], pc: u64, target_addr: u64) -> Option<u6
     best.map(|(_, at)| at)
 }
 
+/// Finds a synthesized veneer in `veneers` (sorted ascending by `(target_addr, at)`) targeting
+/// `target_addr` within x86-64 `Pc32` (`±2 GiB`) reach of `pc`, choosing the nearest reachable one.
+#[inline]
+fn find_veneer_x64(veneers: &[PlacedVeneer], pc: u64, addend: i64, target_addr: u64) -> Option<u64> {
+    if veneers.is_empty() {
+        return None;
+    }
+    let start = veneers.partition_point(|v| v.target_addr < target_addr);
+    let mut best: Option<(u64, u64)> = None;
+    for v in veneers.get(start..)? {
+        if v.target_addr != target_addr {
+            break;
+        }
+        let delta = i128::from(v.at) + i128::from(addend) - i128::from(pc);
+        if i32::try_from(delta).is_ok() {
+            let dist = v.at.abs_diff(pc);
+            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
+                best = Some((dist, v.at));
+            }
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
 /// Counts how many members in `members` share an identical [`StencilDigest`] with an earlier
 /// member (`members.len() - unique_stencils`), recognizing identical-stencil generic
 /// monomorphizations whose `.text` differs only in external symbol bindings.
@@ -721,6 +746,8 @@ pub(crate) struct InitPlan<'a, 'r> {
     pub platform: Platform,
     /// Rust statics placed in custom `#[link_section = "..."]` sections (`linkme`, etc.).
     pub sections: &'a [SectionStatic<'r>],
+    /// Sorted symbols whose C exports require distinct addresses.
+    pub pinned_exports: &'a [Symbol],
 }
 
 impl Default for InitPlan<'_, '_> {
@@ -732,6 +759,7 @@ impl Default for InitPlan<'_, '_> {
             native_tail_len: 0,
             platform: Platform::LinuxArm64,
             sections: &[],
+            pinned_exports: &[],
         }
     }
 }
@@ -816,25 +844,41 @@ impl ConstAndData<'_> {
     }
 }
 
-/// Lays out the const region (writer's head, GOT, optional initializer array, TLS index words,
-/// TLS `VarRow` table, relro parts, read-only data & TLS templates) and the data region
-/// (writable data, optional TLS `Desc`, then zeroed data), refusing images past [`IMAGE_LIMIT`].
-fn lay_out_const_and_data<'r>(
-    members: &[Member<'_>],
-    order: &[u32],
-    rep: &[u32],
+struct CustomGroup<'r> {
+    segment: &'r str,
+    section: &'r str,
+    start: usize,
+    end: usize,
+    align: u32,
+    writable: bool,
+}
+
+#[blaze::linear]
+struct DatumSections<'r> {
+    is_init: CapVec<bool>,
+    is_custom: CapVec<bool>,
+    sorted_inits: CapVec<u32>,
+    custom_entries: CapVec<(&'r str, &'r str, Symbol, u32)>,
+    custom_groups: CapVec<CustomGroup<'r>>,
+    total_inits_bytes: u64,
+}
+
+impl DatumSections<'_> {
+    #[blaze::consumes]
+    fn free(self) using alloc: Alloc<'_> {
+        self.is_init.free();
+        self.is_custom.free();
+        self.sorted_inits.free();
+        self.custom_entries.free();
+        self.custom_groups.free();
+    }
+}
+
+fn plan_datum_sections<'r>(
     data: &[Data<'r>],
     by_target: &[u32],
-    imports_len: usize,
-    fn_got_count: usize,
-    tls_plan: Option<TlsPlan>,
     init_plan: InitPlan<'_, 'r>,
-    text_end: u64,
-    plan: Plan,
-    tail: u64,
-) -> Result<ConstAndData<'r>, ExportError> using alloc: Alloc<'_> {
-    let n = members.len();
-    let page = plan.page;
+) -> Result<DatumSections<'r>, ExportError> using alloc: Alloc<'_> {
     // Resolve, validate, deduplicate, and priority-sort Rust initializer statics (ascending
     // `.init_array.<N>` priority, then unsuffixed `.init_array` / `__mod_init_func`, tie-broken
     // by symbol for byte-exact determinism).
@@ -889,14 +933,6 @@ fn lay_out_const_and_data<'r>(
     // `(segment, section)` with elements ordered by ascending `Symbol` (Rule 25).
     let mut is_custom = LinearGuard::new(CapVec::from_elem(false, data.len()), move |v| v.drop_with(alloc));
     let mut custom_entries = LinearGuard::new(CapVec::with_capacity(init_plan.sections.len()), move |v| v.drop_with(alloc));
-    struct CustomGroup<'r> {
-        segment: &'r str,
-        section: &'r str,
-        start: usize,
-        end: usize,
-        align: u32,
-        writable: bool,
-    }
     let mut custom_groups = LinearGuard::new(CapVec::<CustomGroup<'r>>::new(), move |v| v.drop_with(alloc));
     if !init_plan.sections.is_empty() {
         for sec in init_plan.sections {
@@ -958,6 +994,39 @@ fn lay_out_const_and_data<'r>(
             g_start = g_end;
         }
     }
+    Ok(DatumSections {
+        is_init: LinearGuard::dismiss(is_init),
+        is_custom: LinearGuard::dismiss(is_custom),
+        sorted_inits: LinearGuard::dismiss(sorted_inits),
+        custom_entries: LinearGuard::dismiss(custom_entries),
+        custom_groups: LinearGuard::dismiss(custom_groups),
+        total_inits_bytes,
+    })
+}
+
+/// Lays out the const and data regions, refusing images past [`IMAGE_LIMIT`].
+fn lay_out_const_and_data<'r>(
+    members: &[Member<'_>],
+    order: &[u32],
+    rep: &[u32],
+    data: &[Data<'r>],
+    by_target: &[u32],
+    datum_sections: &DatumSections<'r>,
+    data_dedup: Option<&DataDedupPlan>,
+    imports_len: usize,
+    fn_got_count: usize,
+    tls_plan: Option<TlsPlan>,
+    init_plan: InitPlan<'_, 'r>,
+    text_end: u64,
+    plan: Plan,
+    tail: u64,
+) -> Result<ConstAndData<'r>, ExportError> using alloc: Alloc<'_> {
+    let n = members.len();
+    let page = plan.page;
+    let DatumSections {
+        is_init, is_custom, sorted_inits, custom_entries, custom_groups, total_inits_bytes,
+    } = datum_sections;
+    let total_inits_bytes = *total_inits_bytes;
     // Gather all `Space::Tls` data in deterministic symbol order (already sorted in `by_target`).
     let mut tls_targets = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
     for &d in by_target.iter() {
@@ -1009,10 +1078,14 @@ fn lay_out_const_and_data<'r>(
             Space::Func | Space::Outside | Space::WeakOutside => false,
         };
         if in_const {
+            if data_dedup.is_some_and(|dedup| to_idx(dedup.rep[idx]) != idx) {
+                continue;
+            }
             if est_konst == est_post_tables {
                 est_konst = up(const_at + est_konst, 16) - const_at;
             }
-            est_konst = up(const_at + est_konst, u64::from(datum.align)) - const_at + datum.bytes.len() as u64;
+            let align = data_dedup.map_or(datum.align, |dedup| dedup.effective_align[idx]);
+            est_konst = up(const_at + est_konst, u64::from(align)) - const_at + datum.bytes.len() as u64;
         } else if datum.target.space != Space::Tls && datum.place == DataPlace::Writable {
             est_data = up(est_data, u64::from(datum.align)) + datum.bytes.len() as u64;
         }
@@ -1119,10 +1192,20 @@ fn lay_out_const_and_data<'r>(
             Space::Func | Space::Outside | Space::WeakOutside => false,
         };
         if in_const {
+            if let Some(dedup) = data_dedup {
+                let canonical = to_idx(dedup.rep[idx]);
+                // Representatives precede their aliases in `by_target` order.
+                if canonical != idx {
+                    let at = data_home[canonical];
+                    data_home[idx] = at;
+                    continue;
+                }
+            }
             if konst.len() == post_tables {
                 pad_to(&mut konst, const_at, 16);
             }
-            pad_to(&mut konst, const_at, u64::from(datum.align));
+            let align = data_dedup.map_or(datum.align, |dedup| dedup.effective_align[idx]);
+            pad_to(&mut konst, const_at, u64::from(align));
             if let Some(slot) = data_home.get_mut(idx) {
                 *slot = const_at + konst.len() as u64;
             }
@@ -1529,6 +1612,7 @@ impl<'r> ConstAndData<'r> {
         home: &[u64],
         data: &[Data<'r>],
         by_target: &[u32],
+        data_dedup: Option<&DataDedupPlan>,
         entry_member: usize,
         plan: Plan,
         tail: u64,
@@ -1683,6 +1767,9 @@ impl<'r> ConstAndData<'r> {
             }
         }
         for &d in by_target.iter() {
+            if data_dedup.is_some_and(|dedup| dedup.rep[to_idx(d)] != d) {
+                continue;
+            }
             let datum = &data[d as usize];
             let base = data_home[d as usize];
             for w in datum.words {
@@ -3258,43 +3345,6 @@ pub(crate) fn lay_out_with_tls<'a, 'r>(
 }
 
 #[inline]
-fn fold_mix64(mut x: u64) -> u64 {
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
-
-#[inline]
-fn fold_mix_u64(h0: u64, h1: u64, w: u64) -> (u64, u64) {
-    let n0 = (h0 ^ w).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
-    let n1 = h1.wrapping_add(w.wrapping_mul(0xBF58_476D_1CE4_E5B9)).rotate_left(31);
-    (n0, n1)
-}
-
-#[inline]
-fn fold_mix_bytes(mut h0: u64, mut h1: u64, bytes: &[u8]) -> (u64, u64) {
-    let len_u64 = usize_to_u64(bytes.len());
-    (h0, h1) = fold_mix_u64(h0, h1, len_u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        (h0, h1) = fold_mix_u64(h0, h1, w);
-    }
-    let rem = chunks.remainder();
-    if !rem.is_empty() {
-        let mut tail = [0u8; 8];
-        if let Some(dst) = tail.get_mut(..rem.len()) {
-            dst.copy_from_slice(rem);
-        }
-        let w = u64::from_le_bytes(tail);
-        (h0, h1) = fold_mix_u64(h0, h1, w);
-    }
-    (h0, h1)
-}
-
-#[inline]
 const fn space_tag(space: Space) -> u64 {
     match space {
         Space::Func => 0,
@@ -3318,245 +3368,6 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
         RelocKind::Pc32 => 7,
         RelocKind::GotPc32 => 8,
     }
-}
-
-/// Fast deterministic 128-bit ICF bucket hash over EVERY field compared by [`same`] (`code`,
-/// `relro`, `targets`, `relocs`, `words`, `polls`, `unwind_frame`, `unwind_rows`).
-///
-/// Exact equality is always verified by [`same`] inside every non-trivial hash bucket, so this
-/// hash never affects soundness while eliminating false collisions between identical-code wrappers
-/// calling different targets and running ~40-50x faster than cryptographic hashing over 64 MiB+.
-fn fast_fold_hash(r: &RecordView<'_>) -> (u64, u64) {
-    let mut h0 = 0x243F_6A88_85A3_08D3u64;
-    let mut h1 = 0x1319_8A2E_0370_7344u64;
-    (h0, h1) = fold_mix_bytes(h0, h1, r.code());
-    (h0, h1) = fold_mix_bytes(h0, h1, r.relro());
-
-    let n_targets = r.targets();
-    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_targets));
-    for k in 0..n_targets {
-        let t = r.target(k);
-        (h0, h1) = fold_mix_u64(h0, h1, space_tag(t.space));
-        let b = &t.symbol.0;
-        let w0 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        let w1 = u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]]);
-        let w2 = u64::from_le_bytes([b[16], b[17], b[18], b[19], b[20], b[21], b[22], b[23]]);
-        let w3 = u64::from_le_bytes([b[24], b[25], b[26], b[27], b[28], b[29], b[30], b[31]]);
-        (h0, h1) = fold_mix_u64(h0, h1, w0 ^ w2.rotate_left(19));
-        (h0, h1) = fold_mix_u64(h0, h1, w1 ^ w3.rotate_left(37));
-    }
-
-    let n_relocs = r.relocs();
-    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_relocs));
-    for k in 0..n_relocs {
-        let rel = r.reloc(k);
-        let packed = u64::from(rel.at)
-            | (u64::from(rel.in_relro) << 32)
-            | (reloc_kind_tag(rel.kind) << 33);
-        (h0, h1) = fold_mix_u64(h0, h1, packed);
-        (h0, h1) = fold_mix_u64(h0, h1, u64::from(rel.target) ^ rel.addend.cast_unsigned().rotate_left(13));
-    }
-
-    let n_words = r.words();
-    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_words));
-    for k in 0..n_words {
-        let w = r.word(k);
-        (h0, h1) = fold_mix_u64(h0, h1, u64::from(w.at) | (u64::from(w.target) << 32));
-        (h0, h1) = fold_mix_u64(h0, h1, w.addend.cast_unsigned());
-    }
-
-    let n_polls = r.polls();
-    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_polls));
-    for k in 0..n_polls {
-        (h0, h1) = fold_mix_u64(h0, h1, u64::from(r.poll(k).at));
-    }
-
-    let frame_tag = r.unwind_frame().map_or(0u64, |f| {
-        1u64 | (u64::from(f.word().unwrap_or(0)) << 1)
-    });
-    (h0, h1) = fold_mix_u64(h0, h1, frame_tag);
-    let n_urows = r.unwind_rows();
-    (h0, h1) = fold_mix_u64(h0, h1, usize_to_u64(n_urows));
-    for k in 0..n_urows {
-        let row = r.unwind_row(k);
-        (h0, h1) = fold_mix_u64(h0, h1, u64::from(row.start) | (u64::from(row.len) << 32));
-        (h0, h1) = fold_mix_u64(h0, h1, u64::from(row.landing) | (u64::from(row.action.code()) << 32));
-    }
-
-    (fold_mix64(h0 ^ h1.rotate_left(17)), fold_mix64(h1 ^ h0.rotate_left(29)))
-}
-
-#[derive(Clone, Copy, Default)]
-struct FoldEntry {
-    h0: u64,
-    h1: u64,
-    pos: u32,
-    rep: u32,
-}
-
-/// Deduplicates one sorted-or-unsorted radix bucket in place, storing each entry's canonical
-/// lowest-`pos` representative into `entry.rep` (verified with [`same`]).
-fn dedup_fold_bucket(bucket: &mut [FoldEntry], members: &[Member<'_>], order: &[u32]) {
-    if bucket.is_empty() {
-        return;
-    }
-    if let [only] = bucket {
-        only.rep = only.pos;
-        return;
-    }
-    bucket.sort_unstable_by(|a, b| (a.h0, a.h1, a.pos).cmp(&(b.h0, b.h1, b.pos)));
-    let mut run_start = 0usize;
-    while let Some(&first) = bucket.get(run_start) {
-        let key0 = first.h0;
-        let key1 = first.h1;
-        let mut run_end = run_start + 1;
-        while let Some(next) = bucket.get(run_end) {
-            if next.h0 != key0 || next.h1 != key1 {
-                break;
-            }
-            run_end += 1;
-        }
-        if let Some(slot) = bucket.get_mut(run_start) {
-            slot.rep = slot.pos;
-        }
-        if run_end > run_start + 1 {
-            // Entries in `run_start..run_end` are sorted ascending by `pos`. Compare against the
-            // earliest canonical reps in this hash group so even a 128-bit collision maps every
-            // identical record to its exact lowest-`pos` representative deterministically.
-            for k in (run_start + 1)..run_end {
-                let Some(cur_pos) = bucket.get(k).map(|e| e.pos) else {
-                    break;
-                };
-                let cur_rec = order
-                    .get(to_idx(cur_pos))
-                    .and_then(|&idx| members.get(to_idx(idx)))
-                    .map(|m| &m.record);
-                let mut found = cur_pos;
-                if let (Some(cur_rec), Some(prevs)) = (cur_rec, bucket.get(run_start..k)) {
-                    for prev in prevs {
-                        if prev.rep == prev.pos
-                            && let Some(rep_rec) = order
-                                .get(to_idx(prev.rep))
-                                .and_then(|&idx| members.get(to_idx(idx)))
-                                .map(|m| &m.record)
-                            && same(rep_rec, cur_rec)
-                        {
-                            found = prev.rep;
-                            break;
-                        }
-                    }
-                }
-                if let Some(slot) = bucket.get_mut(k) {
-                    slot.rep = found;
-                }
-            }
-        }
-        run_start = run_end;
-    }
-}
-
-/// `mold`-style parallel 256-way radix ICF folding:
-/// 1. Hashes all records' `same()`-relevant contents in parallel (`fast_fold_hash`).
-/// 2. Partitions entries into 256 independent radix buckets by the low hash byte.
-/// 3. Sorts and verifies (`same`) every bucket in parallel via `runner.map_splits_mut`, always
-///    electing the canonical lowest-`pos` representative (100% bit-for-bit identical across
-///    `workers = 1` vs `workers = N`, Rule 25).
-fn fold_records_par<R: ExportRunner>(
-    members: &[Member<'_>],
-    order: &[u32],
-    runner: &R,
-) -> CapVec<u32> using alloc: Alloc<'_> {
-    let n = order.len();
-    let mut rep = CapVec::from_elem(0u32, n);
-    if n == 0 {
-        return rep;
-    }
-    let mut entries = CapVec::from_elem(FoldEntry::default(), n);
-    runner.for_each_chunk_mut(entries.as_mut_slice(), 128, |start, chunk| {
-        for (k, slot) in chunk.iter_mut().enumerate() {
-            let pos = start + k;
-            if let Some(m) = order.get(pos).and_then(|&i| members.get(to_idx(i))) {
-                let (h0, h1) = fast_fold_hash(&m.record);
-                let pos_u32 = to_u32(pos);
-                *slot = FoldEntry { h0, h1, pos: pos_u32, rep: pos_u32 };
-            }
-        }
-    });
-
-    if n < 512 {
-        dedup_fold_bucket(entries.as_mut_slice(), members, order);
-        for e in entries.iter() {
-            if let Some(dst) = rep.get_mut(to_idx(e.pos)) {
-                *dst = e.rep;
-            }
-        }
-        entries.free();
-        return rep;
-    }
-
-    // Parallel 256-way radix histogram -> prefix-sum bucket offsets -> scatter -> parallel per-bucket dedup.
-    const HIST_BLOCK: usize = 512;
-    let num_blocks = n.div_ceil(HIST_BLOCK);
-    let mut hists = CapVec::from_elem([0u32; 256], num_blocks);
-    let entries_slice = entries.as_slice();
-    runner.for_each_chunk_mut(hists.as_mut_slice(), 1, |start_b, chunk| {
-        for (k, hist) in chunk.iter_mut().enumerate() {
-            let b = start_b + k;
-            let lo = b * HIST_BLOCK;
-            let hi = (lo + HIST_BLOCK).min(n);
-            if let Some(slice) = entries_slice.get(lo..hi) {
-                for e in slice {
-                    let [low, ..] = e.h0.to_le_bytes();
-                    if let Some(slot) = hist.get_mut(usize::from(low)) {
-                        *slot = slot.saturating_add(1);
-                    }
-                }
-            }
-        }
-    });
-
-    let mut bucket_splits: [usize; 257] = [0usize; 257];
-    let mut cursor = 0usize;
-    for (b, split_slot) in bucket_splits.iter_mut().take(256).enumerate() {
-        *split_slot = cursor;
-        let mut sum = 0usize;
-        for hist in hists.iter() {
-            if let Some(&c) = hist.get(b) {
-                sum += to_idx(c);
-            }
-        }
-        cursor += sum;
-    }
-    bucket_splits[256] = cursor;
-    hists.free();
-
-    let mut write_pos: [usize; 256] = [0usize; 256];
-    write_pos.copy_from_slice(&bucket_splits[..256]);
-    let mut bucketed = CapVec::from_elem(FoldEntry::default(), n);
-    for &e in entries.iter() {
-        let [low, ..] = e.h0.to_le_bytes();
-        if let Some(wp) = write_pos.get_mut(usize::from(low)) {
-            let dst = *wp;
-            if let Some(slot) = bucketed.get_mut(dst) {
-                *slot = e;
-            }
-            *wp = dst + 1;
-        }
-    }
-    entries.free();
-
-    let mut bucket_done: [Option<()>; 256] = [None; 256];
-    runner.map_splits_mut(bucketed.as_mut_slice(), &bucket_splits, &mut bucket_done, |_b, slice| {
-        dedup_fold_bucket(slice, members, order);
-    });
-
-    for e in bucketed.iter() {
-        if let Some(dst) = rep.get_mut(to_idx(e.pos)) {
-            *dst = e.rep;
-        }
-    }
-    bucketed.free();
-    rep
 }
 
 /// Oversized capacities saturate so layout and overflow allocation can refuse them.
@@ -3778,10 +3589,17 @@ pub(crate) fn emit_function(
                             Some(at) => at,
                             None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
                         };
-                        x64_disp32(pc, stub, reloc.addend, symbol)?
+                        match x64_disp32(pc, stub, reloc.addend, symbol) {
+                            Ok(disp) => disp,
+                            Err(err) => match find_veneer_x64(sites.veneers, pc, reloc.addend, stub) {
+                                Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
+                                None => return Err(err),
+                            },
+                        }
                     }
                     _ => {
-                        if x64_is_pc32_branch(code, reloc.at)
+                        let is_branch = x64_is_pc32_branch(code, reloc.at);
+                        if is_branch
                             && (reloc.target == OWN_RELRO
                                 || named(&r, reloc.target)
                                     .is_some_and(|t| matches!(t.space, Space::Static | Space::Vtable | Space::Tls)))
@@ -3789,7 +3607,17 @@ pub(crate) fn emit_function(
                             return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
                         }
                         let to = address(reloc)?;
-                        x64_disp32(pc, to, 0, symbol)?
+                        match x64_disp32(pc, to, 0, symbol) {
+                            Ok(disp) => disp,
+                            Err(err) if is_branch => {
+                                let target_entry = to.wrapping_add_signed(reloc.addend.wrapping_neg());
+                                match find_veneer_x64(sites.veneers, pc, reloc.addend, target_entry) {
+                                    Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
+                                    None => return Err(err),
+                                }
+                            }
+                            Err(err) => return Err(err),
+                        }
                     }
                 };
                 write32(slice, x, disp);
@@ -3876,6 +3704,7 @@ pub(crate) fn emit_function(
 
 /// Function placements and relocation lookups for direct parallel text emission.
 pub(crate) struct TextEmitPlan<'id> {
+    pub(crate) icf: IcfStats,
     _brand: core::marker::PhantomData<fn(&'id ()) -> &'id ()>,
     unique_placed: CapVec<(u32, usize)>,
     home: CapVec<u64>,
@@ -4487,20 +4316,39 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     );
     times.order_ns = runner.now_ns().saturating_sub(t_order);
 
-    // Parallel 256-way radix ICF folding (canonical lowest-`pos` representative, verified by `same`).
     let t_fold = runner.now_ns();
-    let rep = LinearGuard::new(
-        if incremental.enabled {
-            let mut ids = CapVec::with_capacity(n);
-            for i in 0..n {
-                ids.push(to_u32(i));
-            }
-            ids
-        } else {
-            fold_records_par(members, order.as_slice(), runner)
-        },
-        move |v| v.drop_with(alloc),
+    let datum_sections = LinearGuard::new(
+        plan_datum_sections(data, by_target.as_slice(), init_plan)?,
+        move |v| { with alloc = alloc { v.free(); } },
     );
+    let data_dedup_plan = (!incremental.enabled).then(|| {
+        LinearGuard::new(
+            icf::dedup_readonly_data(
+                data,
+                by_target.as_slice(),
+                datum_sections.is_init.as_slice(),
+                datum_sections.is_custom.as_slice(),
+                init_plan.pinned_exports,
+            ),
+            move |v| { with alloc = alloc { v.free(); } },
+        )
+    });
+    let data_dedup = data_dedup_plan.as_deref();
+    let (rep, icf_stats) = if incremental.enabled {
+        let mut ids = CapVec::with_capacity(n);
+        for i in 0..n {
+            ids.push(to_u32(i));
+        }
+        (ids, IcfStats::default())
+    } else {
+        let icf_plan = icf::fold_records_fixed_point_par(
+            members, order.as_slice(), by_symbol.as_slice(), data, by_target.as_slice(),
+            data_dedup, init_plan.pinned_exports, is_x86_64, runner,
+        );
+        icf_plan.param_groups.free();
+        (icf_plan.rep, icf_plan.stats)
+    };
+    let rep = LinearGuard::new(rep, move |v| v.drop_with(alloc));
     times.fold_ns = runner.now_ns().saturating_sub(t_fold);
 
     // Parallel prefix-sum layout: `offsets[pos] = sum(aligned_size[0..pos])` in O(N/P + P).
@@ -4626,6 +4474,9 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         }
     }
     for &d in by_target.iter() {
+        if data_dedup.is_some_and(|dedup| dedup.rep[to_idx(d)] != d) {
+            continue;
+        }
         let Some(datum) = data.get(to_idx(d)) else {
             continue;
         };
@@ -4735,9 +4586,13 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     let fn_got_count = if incremental.enabled { n } else { 0 };
 
     let mut regions = LinearGuard::new(
-        lay_out_const_and_data(members, &order, &rep, data, &by_target, imports.len(), fn_got_count, tls_plan, init_plan, text_end, plan, tail)?,
+        lay_out_const_and_data(
+            members, &order, &rep, data, &by_target, &datum_sections, data_dedup, imports.len(),
+            fn_got_count, tls_plan, init_plan, text_end, plan, tail,
+        )?,
         move |v| { with alloc = alloc { v.free(); } },
     );
+    LinearGuard::dismiss(datum_sections).free();
     times.reloc_ns = runner.now_ns().saturating_sub(t_reloc);
 
     // Every word the loader fixes: the GOT's, `Abs64` relro relocs, `words()`, and data's.
@@ -4822,6 +4677,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         home.as_slice(),
         data,
         &by_target,
+        data_dedup,
         entry_member,
         plan,
         tail,
@@ -4838,6 +4694,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
     laid.fn_got_count = fn_got_count;
     times.fixups_ns = runner.now_ns().saturating_sub(t_fixups);
     let text_plan = TextEmitPlan {
+        icf: icf_stats,
         _brand: core::marker::PhantomData,
         unique_placed: LinearGuard::dismiss(unique_placed),
         home: LinearGuard::dismiss(home),
@@ -4901,22 +4758,60 @@ const DELTA_NON_TEXT_DOMAIN: &str = "blaze-export delta non-text 1";
 const DELTA_CODE_DOMAIN: &str = "blaze-export delta fn code 1";
 const DELTA_RAW_RECORD_DOMAIN: &str = "blaze-export delta raw record 1";
 const DELTA_UNWIND_DOMAIN: &str = "blaze-export delta fn unwind 1";
+const DELTA_ABI_DOMAIN: &str = "blaze-export fn abi hash 1";
 const SLOT_TABLE_CHECKSUM_DOMAIN: &str = "blaze-export slot table blzslt01";
 
 /// Canonical magic header for serialized [`SlotTable`] binaries (`BLZSLT01`).
 pub const SLOT_TABLE_MAGIC: &[u8; 8] = b"BLZSLT01";
-const SLOT_TABLE_VERSION: u32 = 3;
+const SLOT_TABLE_VERSION: u32 = 4;
 const SLOT_TABLE_FLAG_HAS_META: u32 = 1;
 const SLOT_TABLE_FLAG_INCREMENTAL_PADDED: u32 = 2;
 const SLOT_TABLE_HEADER_LEN: usize = 364;
 const SLOT_TABLE_CHECKSUM_LEN: usize = 32;
-const SLOT_ENTRY_WIRE_LEN: usize = 130;
+const SLOT_ENTRY_WIRE_LEN: usize = 162;
 const SLOT_META_WIRE_LEN: usize = 106;
 const GOT_SLOT_WIRE_LEN: usize = 33;
 const DATA_HOME_WIRE_LEN: usize = 41;
 const TLS_SYM_WIRE_LEN: usize = 32;
 const FREE_HOLE_WIRE_LEN: usize = 16;
 const STUB_HOME_WIRE_LEN: usize = 40;
+
+/// Computes a deterministic 32-byte ABI signature digest for one function record.
+///
+/// Covers the canonical monomorphized `symbol`, ISA (`x86_64` vs `aarch64`), code alignment,
+/// unwind ABI contract, relro alignment/presence, and any optional caller-supplied signature
+/// bytes (such as typed parameter/return ABI layout hashes from the frontend).
+pub fn compute_record_abi_hash(
+    symbol: Symbol,
+    record: RecordView<'_>,
+    extra_sig: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_ABI_DOMAIN);
+    h.update(&symbol.0);
+    h.update(&[
+        u8::from(record.is_x86_64()),
+        record.code_align(),
+        record.relro_align(),
+        u8::from(!record.relro().is_empty()),
+        u8::from(record.unwind_frame().is_some()),
+    ]);
+    h.update(&record.frame().to_le_bytes());
+    if let Some(frame) = record.unwind_frame() {
+        h.update(&[frame.x_pairs, frame.d_pairs]);
+    }
+    if let Some(sig) = extra_sig {
+        h.update(&usize_to_u64(sig.len()).to_le_bytes());
+        h.update(sig);
+    }
+    h.finish().0
+}
+
+fn default_symbol_abi_hash(symbol: Symbol, is_x86_64: bool) -> [u8; 32] {
+    let mut h = Hasher::new(DELTA_ABI_DOMAIN);
+    h.update(&symbol.0);
+    h.update(&[u8::from(is_x86_64), 0, 0, 0, 0]);
+    h.finish().0
+}
 
 /// Why encoding or decoding a canonical `BLZSLT01` [`SlotTable`] failed (Rule 3).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -5053,6 +4948,9 @@ pub struct SlotEntry {
     pub shared_slot: bool,
     /// Deterministic BLAKE3 digest of the relocated machine code in `[at .. at + code_len)`.
     pub code_digest: [u8; 32],
+    /// Deterministic 32-byte ABI signature digest verified before in-place patching or startup
+    /// `BZOV01` GOT-overlay swapping.
+    pub abi_hash: [u8; 32],
 }
 
 /// One GOT import cell in a baseline Mach-O image (sorted ascending by `symbol`; import `k` sits
@@ -5620,6 +5518,7 @@ impl<'a> SlotTable<'a> {
                     folded: p.folded,
                     shared_slot: count > 1,
                     code_digest: hash_fn_code(code_slice),
+                    abi_hash: default_symbol_abi_hash(p.symbol, laid.page == crate::elf::PAGE_X86_64),
                 });
             }
         }
@@ -5734,6 +5633,7 @@ impl<'a> SlotTable<'a> {
                 folded: p.folded,
                 shared_slot: count > 1,
                 code_digest,
+                abi_hash: compute_record_abi_hash(p.symbol, member.record, None),
             };
             let record_digest = ctx
                 .raw_record_digests
@@ -5918,6 +5818,7 @@ impl<'a> SlotTable<'a> {
             out.push(entry_flags);
             out.push(0);
             out.extend_from_slice(&entry.code_digest);
+            out.extend_from_slice(&entry.abi_hash);
         }
 
         if has_meta {
@@ -6167,6 +6068,7 @@ impl<'a> SlotTable<'a> {
                 });
             }
             let code_digest = r.bytes32()?;
+            let abi_hash = r.bytes32()?;
             with alloc = alloc {
                 rows.0.slots.push(SlotEntry {
                     symbol,
@@ -6181,6 +6083,7 @@ impl<'a> SlotTable<'a> {
                     folded: (entry_flags & 0b01) != 0,
                     shared_slot: (entry_flags & 0b10) != 0,
                     code_digest,
+                    abi_hash,
                 });
             }
         }
@@ -6383,6 +6286,52 @@ impl<'a> SlotTable<'a> {
     /// All placed slots, sorted ascending by [`Symbol`].
     pub fn slots(&self) -> &[SlotEntry] {
         self.rows.0.slots.as_slice()
+    }
+
+    /// Stamps an explicit caller-computed `abi_hash` onto one slot entry.
+    pub fn set_slot_abi_hash(&mut self, symbol: Symbol, abi_hash: [u8; 32]) -> bool {
+        let Some(idx) = self.slot_index(symbol) else {
+            return false;
+        };
+        if let Some(slot) = self.rows.0.slots.get_mut(idx) {
+            slot.abi_hash = abi_hash;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stamps explicit caller-computed `abi_hash` digests onto matching slot entries.
+    pub fn set_abi_hashes(&mut self, abi_hashes: &[(Symbol, [u8; 32])]) {
+        for &(symbol, abi_hash) in abi_hashes {
+            let _ = self.set_slot_abi_hash(symbol, abi_hash);
+        }
+    }
+
+    /// Image offset of the local function GOT table, or `0` in compact (non-incremental) builds.
+    pub fn fn_got_at(&self) -> u64 {
+        self.incremental.fn_got_at
+    }
+
+    /// Unslid virtual base address of the executable image (`0x1_0000_0000` on Mach-O ARM64,
+    /// `0` on Linux ELF PIE).
+    pub fn image_base_vaddr(&self) -> u64 {
+        match self.incremental.platform {
+            Platform::MacosArm64 => crate::macho::BASE,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => 0,
+        }
+    }
+
+    /// Image-relative GOT virtual offset of `entry` (equal to `entry.got_at` in both Mach-O and ELF).
+    pub fn got_vm_offset(&self, entry: &SlotEntry) -> u64 {
+        entry.got_at
+    }
+
+    /// Resolves an image-relative offset (such as `entry.got_at` or `entry.at`) into a runtime
+    /// virtual address given the OS ASLR slide (`_dyld_get_image_vmaddr_slide(0)` on macOS,
+    /// `dlpi_addr` from `dl_iterate_phdr` on Linux).
+    pub fn runtime_vaddr(&self, image_offset: u64, slide: u64) -> u64 {
+        self.image_base_vaddr().wrapping_add(slide).wrapping_add(image_offset)
     }
 
     pub fn platform(&self) -> Platform {

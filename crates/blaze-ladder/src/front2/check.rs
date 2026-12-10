@@ -679,6 +679,7 @@ fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     }
     .map_err(|error| CheckFail::Check { owner, error })?;
     let mut view: BodyView<'_> = body.typeck.view(tys);
+    view.blaze_edition = r.names.crate_of(scope.module).and_then(|krate| r.names.blaze_edition(krate));
     if let Some(p) = patched {
         view.type_lists = &p.type_lists;
     }
@@ -1744,6 +1745,7 @@ fn const_shown<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, tys: tc::PTys<'_>
                 tc::IntTy::I32 => 32,
                 tc::IntTy::I64 | tc::IntTy::Isize => 64,
                 tc::IntTy::I128 => 128,
+                tc::IntTy::Bits(b) => u32::from(b.get()),
             };
             let v = ((bits << (128 - width)) as i128) >> (128 - width);
             format!("{v}")
@@ -1915,6 +1917,39 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                 _ => "ambiguous `using` capability: multiple bindings in scope satisfy the required capability; disambiguate with `with (...)` or `T in r`".into(),
             }
         }
+        None if d.code == tc::DiagCode::IntrinsicTraitNotScopable => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected).or_else(|| ty(d.found));
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "intrinsic or `#[blaze::coherent]` trait capability `",
+                    n,
+                    ": ",
+                    t,
+                    "` cannot be scoped or overridden via `with`; soundness traits (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) stay globally coherent",
+                ]),
+                (Some(n), None) => concat(&[
+                    "intrinsic or `#[blaze::coherent]` trait capability `",
+                    n,
+                    "` cannot be scoped or overridden via `with`; soundness traits (`Copy`, `Drop`, `DropWith`, `Send`, `Sync`, `Sized`, `Unpin`, `Freeze`) stay globally coherent",
+                ]),
+                _ => "intrinsic or `#[blaze::coherent]` trait cannot be scoped or overridden via `with`; soundness traits stay globally coherent".into(),
+            }
+        }
+        None if d.code == tc::DiagCode::AmbiguousScopedInstance => {
+            let cap_name = spell_name(d.name);
+            let cap_ty = ty(d.expected);
+            match (cap_name, cap_ty.as_deref()) {
+                (Some(n), Some(t)) => concat(&[
+                    "ambiguous scoped trait instance for `using ",
+                    n,
+                    ": ",
+                    t,
+                    "`: multiple active `with` bindings in the same scope match",
+                ]),
+                _ => "ambiguous scoped trait instance: multiple active `with` bindings in the same scope match".into(),
+            }
+        }
         None if d.code == tc::DiagCode::RegionEscape => match ty(d.found) {
             Some(t) => concat(&[
                 "region-owned value of type `",
@@ -1951,6 +1986,37 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
         None if d.code == tc::DiagCode::ContractViolated => {
             "refinement contract (`requires`/`ensures`) or wire-offset bound violated (Octagon DBM)".into()
         }
+        None if d.code == tc::DiagCode::BlazeEditionForget => {
+            "Blaze editions require explicit consumption instead of `mem::forget`".into()
+        }
+        None if d.code == tc::DiagCode::InferredVariantNeedsType => match spell_name(d.name) {
+            Some(v) => concat(&[
+                "cannot infer enum type for `.",
+                v,
+                "`; add a type annotation or write `EnumName::",
+                v,
+                "`",
+            ]),
+            None => "cannot infer enum type for inferred variant literal; add a type annotation or write `EnumName::Variant`".into(),
+        },
+        None if d.code == tc::DiagCode::InferredVariantNotEnum => match (spell_name(d.name), ty(d.found)) {
+            (Some(v), Some(t)) => concat(&[
+                "cannot resolve inferred variant `.",
+                v,
+                "`: expected `",
+                t.as_str(),
+                "`, which is not an enum",
+            ]),
+            (Some(v), None) => concat(&["cannot resolve inferred variant `.", v, "`: expected type is not an enum"]),
+            (None, Some(t)) => concat(&["cannot resolve inferred variant: expected `", t.as_str(), "`, which is not an enum"]),
+            (None, None) => "cannot resolve inferred variant: expected type is not an enum".into(),
+        },
+        None if d.code == tc::DiagCode::InferredVariantUnknown => match (spell_name(d.name), ty(d.found)) {
+            (Some(v), Some(t)) => concat(&["no variant named `", v, "` on enum `", t.as_str(), "`"]),
+            (Some(v), None) => concat(&["no variant named `", v, "` on expected enum"]),
+            (None, Some(t)) => concat(&["unknown variant on enum `", t.as_str(), "`"]),
+            (None, None) => "unknown variant on expected enum".into(),
+        },
         None if d.code == tc::DiagCode::VerifiedByViolation => match spell_name(d.name) {
             Some(v) => concat(&[
                 "`#[blaze::verified_by]` proof struct may only be constructed inside `",
@@ -2059,6 +2125,14 @@ pub(super) fn diag_about_held<'n, S: NamesSource<'n>>(
                     format!(
                         "convergent GPU operation requires `{req_s}` control flow, but branch at {}..{} is `{actual_s}`",
                         branch_range.start, branch_range.end
+                    )
+                }
+                tc::Because::AmbiguousScoped { first_name, first_range, second_name, second_range } => {
+                    let first_s = spell_name(Some(first_name)).unwrap_or("first");
+                    let second_s = spell_name(Some(second_name)).unwrap_or("second");
+                    format!(
+                        "ambiguous scoped trait instance: both `with {first_s} = ...` (at {}..{}) and `with {second_s} = ...` (at {}..{}) satisfy this `using` requirement in the same scope",
+                        first_range.start, first_range.end, second_range.start, second_range.end
                     )
                 }
                 tc::Because::Unmet { .. }

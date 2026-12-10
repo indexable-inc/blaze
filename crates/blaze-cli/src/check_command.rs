@@ -31,6 +31,7 @@ use bstd::out::Out;
 use bstd::Cx;
 
 use crate::CliError;
+use crate::git_replay::{CommandReplay, ReplayCommandKind, ReplayVerdict};
 use crate::phases::Phases;
 
 /// The command: `check`'s arguments refused where the engine does not honour them, then the
@@ -56,8 +57,15 @@ pub(crate) fn run(
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
     }
-    let status = crate::engine_check::run(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap)?;
-    if status == Status::OK {
+    let replay = if flags.fix.is_none() && !out.is_terminal() && !err.is_terminal() {
+        CommandReplay::open(cx, args, fs, env, host, rng, &flags, ReplayCommandKind::Check)
+    } else {
+        None
+    };
+    let after_check = |status| {
+        if status != Status::OK {
+            return Ok(status);
+        }
         if !flags.no_verify || flags.verify {
             return crate::prove_command::run_verify_after_check(
                 cx,
@@ -80,8 +88,72 @@ pub(crate) fn run(
             flags.dir,
             flags.manifest_path,
         );
+        Ok(status)
+    };
+    let pending = match replay.as_ref().map(|replay| replay.probe(&[])) {
+        Some(ReplayVerdict::Hit(_, receipt)) => {
+            crate::check_cancelled()?;
+            out.write_all(cx, &receipt.check_output)?;
+            return after_check(Status(receipt.status_code));
+        }
+        Some(ReplayVerdict::Miss(key)) => Some(key),
+        Some(ReplayVerdict::Bypass(_)) | None => None,
+    };
+    let (Some(replay), Some(key)) = (replay, pending) else {
+        return after_check(crate::engine_check::run(
+            cx, args, fs, env, net, host, clock, rng, out, err, phases, heap,
+        )?);
+    };
+    let (out_tee, output) = CheckTee::capture(out, heap.shared());
+    let (err_tee, diagnostics) = CheckTee::capture(err, heap.shared());
+    let status = after_check(crate::engine_check::run(
+        cx, args, fs, env, net, host, clock, rng, &out_tee, &err_tee, phases, heap,
+    )?)?;
+    if status == Status::OK
+        && diagnostics.lock().as_ref().is_some_and(|bytes| bytes.is_empty())
+        && let Some(bytes) = output.lock().take()
+        && let Ok(mut receipt) = replay.receipt()
+    {
+        receipt.check_output = bytes;
+        replay.store(key, &receipt, &[]);
     }
     Ok(status)
+}
+
+type Capture = blaze_own::Arc<
+    blaze_core::lock::Lock<Option<std::vec::Vec<u8>>>,
+    blaze_own::SharedAlloc<'static>,
+>;
+
+struct CheckTee {
+    stream: Out,
+    received: Capture,
+}
+
+impl CheckTee {
+    fn capture(stream: &Out, alloc: blaze_own::SharedAlloc<'static>) -> (Out, Capture) {
+        let received = Capture::new_in(
+            blaze_core::lock::Lock::new("check.replay.output", Some(std::vec::Vec::new())),
+            alloc,
+        );
+        let tee = Self { stream: stream.clone(), received: received.clone() };
+        (Out::with_sink_in(stream.stream(), bstd::term::Tty::NotTerminal, tee, alloc), received)
+    }
+}
+
+impl bstd::out::OutSink for CheckTee {
+    fn write_chunk(&self, cx: &Cx, bytes: &[u8]) -> Result<(), &'static str> {
+        let mut received = self.received.lock();
+        self.stream.write_all(cx, bytes).map_err(|_| "writing check output failed")?;
+        if let Some(output) = received.as_mut() {
+            if output.len().saturating_add(bytes.len()) <= 16 << 20 {
+                output.extend_from_slice(bytes);
+            } else {
+                *received = None;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The first flag given that the engine's check does not take, refused by name (rule 3: never

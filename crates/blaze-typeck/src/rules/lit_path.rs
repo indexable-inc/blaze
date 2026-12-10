@@ -14,7 +14,7 @@ use blaze_own::{Alloc, Vec};
 use crate::body::{BodyPath, IntSuffix, Lit, Segment};
 use crate::diag::{About, At, DiagCode, PendingDiag};
 use crate::error::{CheckError, Malformed, Stop};
-use crate::ids::{ExprId, ItemKey, Mutbl, Name, PathIdx, ScopeId};
+use crate::ids::{ExprId, ItemKey, LangItem, Mutbl, Name, PathIdx, ScopeId};
 use crate::machine::{Expectation, Flow, Frame, Lower, Machine, Then};
 use crate::portable::{PNode, PTy, PTys};
 use crate::ty::{Cause, Goal, Ty, TyList, TyView, TypeCtx, VarKind};
@@ -122,18 +122,82 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     pub(crate) fn expr_path(&mut self, expect: Expectation, e: ExprId, path: PathIdx) -> Result<Flow, Stop> {
+        let bp = self.body.path(path)?;
+        if bp.inferred_enum {
+            let ty = self.inferred_variant_value(At::Expr(e), path, expect)?;
+            return Ok(Flow::Done(ty));
+        }
         let before = self.diags.len();
         let ty = self.value_path(At::Expr(e), Cause::Expr(e), path)?;
         // An E0425 at a one-segment name: a hole `rules::suggest` ranks a fix for. Only on this
         // error path: a clean body pays one length compare per path.
         if self.diags.len() > before {
-            let bp = self.body.path(path)?;
             let named = self.diags[before..].iter().any(|d| d.code == DiagCode::UnresolvedPath && d.at == At::Expr(e));
             if named && bp.anchor.is_none() && bp.lang.is_none() && bp.segments.len == 1 {
                 self.named_holes.push((e, expect));
             }
         }
         Ok(Flow::Done(ty))
+    }
+
+    /// Bidirectionally resolves a leading-dot inferred enum variant (`.Variant`) from `expect`.
+    /// Returns `(adt_key, variant_index, variant_key, ctor_kind, adt_args)` or records a typed
+    /// diagnostic (`InferredVariantNeedsType`, `InferredVariantNotEnum`, or `InferredVariantUnknown`).
+    pub(crate) fn resolve_inferred_variant_info(
+        &mut self,
+        at: At,
+        variant_name: Name,
+        expect: Expectation,
+    ) -> Result<Option<(ItemKey, u32, ItemKey, CtorKind, TyList)>, Stop> {
+        let Some(raw) = expect.to_option() else {
+            self.diag(DiagCode::InferredVariantNeedsType, at, About::name(variant_name));
+            return Ok(None);
+        };
+        let expected = self.try_structurally_resolve(raw)?;
+        if self.is_err(expected) {
+            return Ok(None);
+        }
+        if self.is_ty_var(expected) {
+            self.diag(DiagCode::InferredVariantNeedsType, at, About::name(variant_name));
+            return Ok(None);
+        }
+        let TyView::Adt(k, args) = self.view(expected) else {
+            self.diag(DiagCode::InferredVariantNotEnum, at, About::found_named(expected, variant_name));
+            return Ok(None);
+        };
+        let Some(adt) = self.reads.adt(k)? else {
+            self.diag(DiagCode::InferredVariantNotEnum, at, About::found_named(expected, variant_name));
+            return Ok(None);
+        };
+        if adt.kind != crate::world::AdtKind::Enum {
+            self.diag(DiagCode::InferredVariantNotEnum, at, About::found_named(expected, variant_name));
+            return Ok(None);
+        }
+        let Some((i, v)) = adt.variants.iter().enumerate().find(|(_, v)| v.name == variant_name) else {
+            self.diag(DiagCode::InferredVariantUnknown, at, About::found_named(expected, variant_name));
+            return Ok(None);
+        };
+        Ok(Some((k, i as u32, v.key, v.ctor, args)))
+    }
+
+    /// Resolves a value-position inferred enum variant (unit `.Variant`, tuple callee `.Variant`
+    /// in `.Variant(args...)`, or unit/tuple pattern `.Variant` / `.Variant(...)`), recording
+    /// `Def::Ctor` in `self.defs` so `blaze-build`'s `air_lower` and `match_exhaust` lower it
+    /// through the exact same path as `Enum::Variant`.
+    pub(crate) fn inferred_variant_value(&mut self, at: At, path: PathIdx, expect: Expectation) -> Result<Ty, Stop> {
+        let bp = self.body.path(path)?;
+        let segs = self.body.segment_list(bp.segments)?;
+        let Some(seg) = segs.first().copied() else {
+            return Ok(self.common.err);
+        };
+        let Some((k, variant, vkey, ctor, args)) = self.resolve_inferred_variant_info(at, seg.name, expect)? else {
+            return Ok(self.common.err);
+        };
+        let t = self.ctor_ty(at, k, Some(vkey), ctor, args, Some(seg.name))?;
+        if !self.is_err(t) {
+            self.defs.push((at, Def::Ctor { adt: k, variant, kind: ctor }));
+        }
+        Ok(t)
     }
 
     /// Explicit generic arguments of a segment (`::<..>`) for parameters `from..from + count`
@@ -754,6 +818,12 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let name = last.map(|s| s.name);
         match def {
             Def::Fn(k) => {
+                // Check the resolved item before it can be reified to a function pointer.
+                if self.body.blaze_edition.is_some()
+                    && self.reads.lang_item(LangItem::MemForget)? == Some(k)
+                {
+                    self.diag(DiagCode::BlazeEditionForget, at, About::path(name));
+                }
                 let Some(sig) = self.reads.fn_sig(k)? else {
                     self.diag(DiagCode::UnresolvedPath, at, About::path(name));
                     return Ok(self.common.err);

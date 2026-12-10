@@ -7,7 +7,7 @@ use super::{
     Alloc, Allocator, BuildError, FnSig, Instance, Lower, Operand, PlaceId, Vec, malformed,
 };
 use crate::mono_outline::{MonoRegionKind, OutlineOpts, outline_available, plan_mono_outlines};
-use crate::{MonoOutlineTarget, mono_outline_instance};
+use crate::{MonoOutlineTarget, UsingCapList, UsingCapQuery, mono_outline_instance};
 
 /// Mono-outlining only applies to concrete monomorphizations, never to symbolic
 /// AIR lowering (such as effect checking in `front2/project.rs`), where outlining
@@ -31,8 +31,14 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             .intern_list(self.subst.args)
             .map_err(|_| malformed("outline owner arguments past the type table"))?;
         let owner = Instance { item: self.body.owner, args };
-        if self.adts.track_caller(owner, self.subst.ground)? == Some(true) {
+        let UsingCapQuery::Known(caps) = self.adts.using_caps(owner, self.subst.ground)? else {
             return Ok(());
+        };
+        if !matches!(caps, UsingCapList::EMPTY | UsingCapList::CALLER_LOCATION) {
+            return Ok(());
+        }
+        if caps.tracks_caller() {
+            self.using_caps = self.using_caps.with_caller_location()?;
         }
         let count = u32::try_from(self.subst.args.len())
             .map_err(|_| malformed("outline owner generic arguments past u32"))?;
@@ -71,8 +77,12 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
             .regions
             .get(region_index as usize)
             .ok_or_else(|| malformed("an outlined call outside its plan"))?;
-        let target =
-            MonoOutlineTarget { owner: self.body.owner, region_index, region_key: region.key };
+        let target = MonoOutlineTarget {
+            owner: self.body.owner,
+            region_index,
+            region_key: region.key,
+            caps: self.using_caps,
+        };
         let mut args = Vec::with_capacity_in(region.live_ins.len(), self.backing);
         for live in &region.live_ins {
             let place = self.binding(live.pat)?;

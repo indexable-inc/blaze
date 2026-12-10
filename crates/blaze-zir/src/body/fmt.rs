@@ -87,6 +87,19 @@ fn non_trivia(lexed: &LexedStr<'_>, from: usize) -> Option<usize> {
     (from..lexed.len()).find(|&i| !lexed.kind(i).is_trivia() && lexed.kind(i) != SyntaxKind::EOF)
 }
 
+/// Whether byte `colon` inside `bytes[start..]` is immediately preceded by a loop/block label
+/// lifetime (`'a: loop { ... }`), so it must not be treated as a `:fmt` format specifier.
+fn preceded_by_label_lifetime(bytes: &[u8], start: usize, colon: usize) -> bool {
+    let mut k = colon;
+    while k > start && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+        k -= 1;
+    }
+    k < colon
+        && k > start
+        && bytes[k - 1] == b'\''
+        && (k - 1 == start || bytes[k - 2] != b'\\')
+}
+
 /// How many lexer tokens a parse's steps took.
 fn consumed(output: &parser::Output) -> usize {
     let mut n = 0usize;
@@ -228,6 +241,238 @@ impl Machine<'_, '_, '_, '_> {
             at = end_at;
         }
         self.format_args_of(template, raw, &written, newline, r)
+    }
+
+    /// Lowers an expression-interpolated string literal `f"hello {user.name} ({items.len():x})"`
+    /// directly into `Expr::FormatArgs` (zero-allocation `core::fmt::Arguments<'_>`).
+    ///
+    /// Supports `{{`/`}}` literal brace escapes, standard string escapes (`\n`, `\"`, `\\`,
+    /// `\u{...}`), arbitrary Rust expressions inside `{...}` (including nested blocks, strings,
+    /// `::` paths, `?:`, and `|>`), and optional `:fmt` format specifiers.
+    pub(crate) fn f_string_expr(&mut self, tok_range: Range, r: Range) -> ExprId {
+        with alloc = self.scratch_allocator() { self.f_string_expr_in(tok_range, r) }
+    }
+
+    fn f_string_expr_in(&mut self, tok_range: Range, r: Range) -> ExprId using alloc: Alloc<'_> {
+        let tok_text = tok_range.of(self.text());
+        let Some(inner_len) = tok_text.len().checked_sub(3) else {
+            self.diag(DiagKind::Syntax, tok_range);
+            return self.put_expr(Expr::Missing, r);
+        };
+        if !tok_text.starts_with("f\"") || !tok_text.ends_with('"') {
+            self.diag(DiagKind::Syntax, tok_range);
+            return self.put_expr(Expr::Missing, r);
+        }
+        let template = Range::new(tok_range.start + 2, tok_range.start + 2 + idx(inner_len));
+        // Copy out of `self.text()` because lowering interpolated expressions may expand macros
+        // and append to `self.text()`.
+        let mut owned = LinearGuard::new(cap::String::new(), move |s: cap::String| with alloc = alloc { s.free() });
+        owned.push_str(template.of(self.text()));
+        let pe = crate::body::parser_edition(self.edition);
+        let bytes = owned.as_bytes();
+        let base = template.start;
+
+        let mut pieces = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut args = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(Node, Range)>| with alloc = alloc { v.free() });
+        let mut captured = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<(u64, NameIdx, ExprId, Range)>| with alloc = alloc { v.free() });
+        let mut i = 0usize;
+        let mut run = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => {
+                    if bytes.get(i + 1..i + 3) == Some(b"u{") {
+                        // Keep `\u{...}` unicode escapes intact inside literal text.
+                        i += 3;
+                        while i < bytes.len() && bytes[i] != b'}' {
+                            i += 1;
+                        }
+                        if i < bytes.len() {
+                            i += 1;
+                        }
+                    } else {
+                        i += if i + 1 < bytes.len() { 2 } else { 1 };
+                    }
+                }
+                b'{' if bytes.get(i + 1) == Some(&b'{') => {
+                    i += 2;
+                }
+                b'}' if bytes.get(i + 1) == Some(&b'}') => {
+                    i += 2;
+                }
+                b'{' => {
+                    if run < i {
+                        let piece = BodyRange::building(Range::new(base + idx(run), base + idx(i)));
+                        pieces.push((FmtPiece::Text(piece).encode(), template));
+                    }
+                    // Scan matching `}` and optional top-level `:fmt` specifier.
+                    let mut j = i + 1;
+                    let mut brace_depth = 1usize;
+                    let mut paren_depth = 0usize;
+                    let mut bracket_depth = 0usize;
+                    let mut colon_pos: Option<usize> = None;
+                    let mut close: Option<usize> = None;
+                    while j < bytes.len() {
+                        match bytes[j] {
+                            b'"' => {
+                                j += 1;
+                                while j < bytes.len() {
+                                    if bytes[j] == b'\\' {
+                                        j += if j + 1 < bytes.len() { 2 } else { 1 };
+                                    } else if bytes[j] == b'"' {
+                                        j += 1;
+                                        break;
+                                    } else {
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            b'\'' => {
+                                if bytes.get(j + 1) == Some(&b'\\') {
+                                    j += 2;
+                                    while j < bytes.len() && bytes[j] != b'\'' {
+                                        j += if bytes[j] == b'\\' && j + 1 < bytes.len() { 2 } else { 1 };
+                                    }
+                                    if j < bytes.len() {
+                                        j += 1;
+                                    }
+                                } else if let Some(&ch) = bytes.get(j + 1) {
+                                    let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
+                                    if bytes.get(j + 1 + ch_len) == Some(&b'\'') {
+                                        j += 2 + ch_len;
+                                    } else {
+                                        j += 1;
+                                    }
+                                } else {
+                                    j += 1;
+                                }
+                            }
+                            b'(' => {
+                                paren_depth += 1;
+                                j += 1;
+                            }
+                            b')' => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'[' => {
+                                bracket_depth += 1;
+                                j += 1;
+                            }
+                            b']' => {
+                                bracket_depth = bracket_depth.saturating_sub(1);
+                                j += 1;
+                            }
+                            b'{' => {
+                                brace_depth += 1;
+                                j += 1;
+                            }
+                            b'}' => {
+                                brace_depth -= 1;
+                                if brace_depth == 0 {
+                                    close = Some(j);
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            b':' if brace_depth == 1
+                                && paren_depth == 0
+                                && bracket_depth == 0
+                                && colon_pos.is_none()
+                                && bytes.get(j + 1) != Some(&b':')
+                                && (j == i + 1 || !matches!(bytes[j - 1], b':' | b'?'))
+                                && !preceded_by_label_lifetime(bytes, i + 1, j) =>
+                            {
+                                colon_pos = Some(j);
+                                j += 1;
+                            }
+                            _ => {
+                                j += 1;
+                            }
+                        }
+                    }
+                    let Some(close) = close else {
+                        self.diag(DiagKind::Syntax, Range::new(base + idx(i), template.end));
+                        run = bytes.len();
+                        break;
+                    };
+                    let expr_end = colon_pos.unwrap_or(close);
+                    let raw_expr = &owned[i + 1..expr_end];
+                    let trimmed = raw_expr.trim();
+                    let lead = raw_expr.len() - raw_expr.trim_start().len();
+                    let es = i + 1 + lead;
+                    let ee = es + trimmed.len();
+                    let expr_range = Range::new(base + idx(es), base + idx(ee));
+                    let expr = if trimmed.is_empty() {
+                        self.diag(DiagKind::Syntax, Range::new(base + idx(i), base + idx(close + 1)));
+                        self.put_expr(Expr::Missing, expr_range)
+                    } else {
+                        let sub = LexedStr::new(pe, trimmed);
+                        let sub_input = sub.to_input(pe);
+                        let output = PrefixEntryPoint::Expr.parse(sub_input.tokens());
+                        let expr_base = self.open_container();
+                        crate::body::feed::feed(self, &sub, &output, base + idx(es));
+                        let parsed = self.vals.0[expr_base..]
+                            .iter()
+                            .rev()
+                            .find(|v| v.v == V::Expr)
+                            .map(|v| ExprId(v.id));
+                        self.close_container(expr_base);
+                        let taken = consumed(&output);
+                        let total_non_trivia = (0..sub.len())
+                            .filter(|&k| !sub.kind(k).is_trivia() && sub.kind(k) != SyntaxKind::EOF)
+                            .count();
+                        if taken < total_non_trivia {
+                            self.diag(DiagKind::Syntax, expr_range);
+                        }
+                        parsed.unwrap_or_else(|| {
+                            self.diag(DiagKind::Syntax, expr_range);
+                            self.put_expr(Expr::Missing, expr_range)
+                        })
+                    };
+                    let spec_range = match colon_pos {
+                        Some(c) => {
+                            let spec_text = &owned[c + 1..close];
+                            if let Some(parsed) = fmt_spec(spec_text) {
+                                for count in [parsed.width, parsed.precision].into_iter().flatten() {
+                                    if let Count::Name(word) = count {
+                                        let off = word.as_ptr().addr() - spec_text.as_ptr().addr();
+                                        let ws = c + 1 + off;
+                                        let we = ws + word.len();
+                                        self.fmt_named(&[], &mut captured, word, Range::new(base + idx(ws), base + idx(we)));
+                                    }
+                                }
+                            }
+                            Range::new(base + idx(c + 1), base + idx(close))
+                        }
+                        None => Range::new(base + idx(close), base + idx(close)),
+                    };
+                    let arg_index = idx(args.len());
+                    args.push((FmtArg { name: None, expr, captured: false }.encode(), expr_range));
+                    let piece = FmtPiece::Arg { arg: arg_index, spec: BodyRange::building(spec_range) };
+                    pieces.push((piece.encode(), Range::new(base + idx(i), base + idx(close + 1))));
+                    i = close + 1;
+                    run = i;
+                }
+                b'}' => {
+                    self.diag(DiagKind::Syntax, Range::new(base + idx(i), base + idx(i + 1)));
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        if run < bytes.len() {
+            let piece = BodyRange::building(Range::new(base + idx(run), template.end));
+            pieces.push((FmtPiece::Text(piece).encode(), template));
+        }
+        let pieces = self.put_rows_of(&pieces);
+        for &(_, name, expr, range) in captured.iter() {
+            args.push((FmtArg { name: Some(name), expr, captured: true }.encode(), range));
+        }
+        let args = self.put_rows_of(&args);
+        let row = self.put_row(FormatArgs { template: BodyRange::building(template), pieces, args, newline: false }.encode(), r);
+        self.put_expr(Expr::FormatArgs { row }, r)
     }
 
     /// The node of `format_args!` with `template` (its string's contents) and the `written`

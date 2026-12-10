@@ -184,7 +184,9 @@ fn prepare<A: Allocator + Copy>(
     };
     let body = LinearGuard::dismiss(body).finish();
     Ok((
-        LoweredAir { body, owner, entry: None, witness_params: 0, ground_types, refs, callees },
+        LoweredAir {
+            body, owner, entry: None, using_caps: crate::UsingCapList::EMPTY, ground_types, refs, callees,
+        },
         AirCoroutine { ty: pointer, plan },
     ))
 }
@@ -244,9 +246,10 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
 ) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(backing);
     let arena = erased.handle();
-    let LoweredAir { body, owner, entry, mut ground_types, refs, mut callees, .. } = air;
+    let LoweredAir { body, owner, entry, using_caps, mut ground_types, refs, mut callees } = air;
     let mut body =
         LinearGuard::new(body.into_builder(), |body: AirBodyBuilder| body.drop_with(arena));
+    let using_caps = using_caps.with_witnesses(bounds.len())?;
     if body.statements.iter().any(|statement| {
         matches!(
             statement.kind,
@@ -304,9 +307,9 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
             ));
         }
         for (index, callee) in body.callees.iter_mut().enumerate() {
-            let Some(instance) = callees[index] else {
+            let crate::CalleeTarget::Direct(instance) = callees[index] else {
                 return Err(BuildError::UnsupportedSig {
-                    what: "an indirect callee in a shared AIR witness body",
+                    what: "an indirect or witness callee in a shared AIR witness body",
                 });
             };
             if instance.args.len == 0 {
@@ -331,11 +334,11 @@ pub(crate) fn add_witness_params<A: Allocator + Copy>(
                 });
             }
             *callee = Callee::WitnessMethod { witness: Operand::Copy(roots[table]), method: slot };
-            callees[index] = None;
+            callees[index] = crate::CalleeTarget::WitnessSlot { table: table as u32, slot };
         }
         let body = LinearGuard::dismiss(body).finish();
         Ok(LoweredAir {
-            body, owner, entry, witness_params: bounds.len() as u32, ground_types, refs, callees,
+            body, owner, entry, using_caps, ground_types, refs, callees,
         })
     }
 }
@@ -484,12 +487,12 @@ mod tests {
         ground_types.push(unit);
         ground_types.push(erased);
         let mut callees = Vec::new_in(alloc);
-        callees.push(Some(Instance { item: method_key, args: instance_args }));
+        callees.push(crate::CalleeTarget::Direct(Instance { item: method_key, args: instance_args }));
         LoweredAir {
             body: body.finish(),
             owner: ItemKey(99),
             entry: None,
-            witness_params: 0,
+            using_caps: crate::UsingCapList::EMPTY,
             ground_types,
             refs: Vec::new_in(alloc),
             callees,
@@ -521,8 +524,8 @@ mod tests {
         let air = witness_air(method_key, call_args, unit, erased, alloc);
         let lowered = add_witness_params(air, &bounds, &mut subst, &adts, alloc)
             .expect("witness method lowering must not invoke trait solver on erased receiver");
-        assert_eq!(lowered.witness_params, 1);
-        assert!(lowered.callees[0].is_none());
+        assert_eq!(lowered.using_caps.witness_count(), 1);
+        assert_eq!(lowered.callees[0], crate::CalleeTarget::WitnessSlot { table: 0, slot: 0 });
         {
             let verified = lowered.body.verify().expect("valid AIR body");
             assert!(matches!(verified.view().callees[0], Callee::WitnessMethod { method: 0, .. }));

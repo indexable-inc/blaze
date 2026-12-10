@@ -25,6 +25,8 @@
 //! key: the declaration record is the same whatever bodies are asked for (the C compiler
 //! expands a `macro_fn`'s macro in the unit; the record needs only that the macro exists).
 
+use core::fmt;
+
 use blaze_format_core::{FormatError, Own, Placed, Slice, Writer, WriterOpts, open_as, schema_of, Part, Record, SchemaHash};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AString, AVec, Alloc, Vec};
@@ -44,6 +46,15 @@ pub struct Scalar {
 pub enum Endian {
     Little = 0,
     Big = 1,
+}
+
+impl Endian {
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Little => 0,
+            Self::Big => 1,
+        }
+    }
 }
 
 /// The target's C ABI facts the key holds: what changes a layout or a type the front end gives.
@@ -84,7 +95,7 @@ impl CAbi {
             s(self.float),
             s(self.double),
             s(self.long_double),
-            [self.endian as u8, u8::from(self.char_signed)],
+            [self.endian.byte(), u8::from(self.char_signed)],
             [self.max_align, u8::from(self.int128.is_some())],
         ];
         for (k, pair) in parts.iter().enumerate() {
@@ -110,6 +121,82 @@ pub enum CDialect {
     Gnu11 = 0,
     Gnu17 = 1,
     Gnu23 = 2,
+    C11 = 3,
+    C17 = 4,
+    C23 = 5,
+}
+
+impl CDialect {
+    pub const ALL: [Self; 6] = [Self::C11, Self::C17, Self::C23, Self::Gnu11, Self::Gnu17, Self::Gnu23];
+
+    const fn byte(self) -> u8 {
+        match self {
+            Self::Gnu11 => 0,
+            Self::Gnu17 => 1,
+            Self::Gnu23 => 2,
+            Self::C11 => 3,
+            Self::C17 => 4,
+            Self::C23 => 5,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::C11 => "c11",
+            Self::C17 => "c17",
+            Self::C23 => "c23",
+            Self::Gnu11 => "gnu11",
+            Self::Gnu17 => "gnu17",
+            Self::Gnu23 => "gnu23",
+        }
+    }
+
+    pub const fn is_c23(self) -> bool {
+        matches!(self, Self::C23 | Self::Gnu23)
+    }
+}
+
+/// The safety mode selected for a native C unit or function.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum CSafetyMode {
+    CheckedPointers = 0,
+    RawC = 1,
+    LeanSfi = 2,
+}
+
+impl CSafetyMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        [Self::CheckedPointers, Self::RawC, Self::LeanSfi]
+            .into_iter()
+            .find(|mode| mode.as_str() == s)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CheckedPointers => "checked",
+            Self::RawC => "raw",
+            Self::LeanSfi => "sfi",
+        }
+    }
+
+    pub const fn default_for_blaze_edition(is_blaze_edition: bool) -> Self {
+        if is_blaze_edition { Self::CheckedPointers } else { Self::RawC }
+    }
+
+    pub const fn tag_byte(self) -> u8 {
+        match self {
+            Self::CheckedPointers => 0,
+            Self::RawC => 1,
+            Self::LeanSfi => 2,
+        }
+    }
+}
+
+impl fmt::Display for CSafetyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// What a request key is computed from: all of it text or facts known before the work.
@@ -160,7 +247,7 @@ impl RequestKey {
         h.part(b"target");
         h.part(inputs.target.triple.as_bytes());
         h.part(&inputs.target.abi.bytes());
-        h.part(&[inputs.dialect as u8]);
+        h.part(&[inputs.dialect.byte()]);
         h.id(&inputs.toolchain);
         RequestKey(h.finish())
     }
@@ -183,7 +270,7 @@ impl RenderKey {
         h.id(&import.0);
         h.part(request.module.as_bytes());
         h.opt_part(request.link.map(str::as_bytes));
-        for (label, list) in [(b"allow" as &[u8], &request.allow), (b"block", &request.block)] {
+        for (label, list) in [(b"allow".as_slice(), &request.allow), (b"block".as_slice(), &request.block)] {
             h.part(label);
             h.part(&u64::try_from(list.len()).expect("a count fits u64").to_le_bytes());
             for pattern in list.iter() {

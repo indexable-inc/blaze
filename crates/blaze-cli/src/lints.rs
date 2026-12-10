@@ -85,6 +85,8 @@ pub(crate) fn is_lint(number: u16) -> bool {
 /// (blaze-lint `RootMarks::levels`).
 pub(crate) fn level_in(step: Step, marks: RootMarks, number: u16) -> Level {
     match rule_of(number) {
+        // A recorded edition finding proves that the gate was active when checked.
+        Some(rule) if rule.is_blaze_edition_gate() => Level::Error,
         Some(rule) => marks.levels(step.levels()).of(rule),
         None => Level::Off,
     }
@@ -110,6 +112,12 @@ pub(crate) fn marks_in(file_in: FileIn, text: &str) -> RootMarks {
         FileIn::CrateRoot => RootMarks::read(text),
         FileIn::Module(given) => given.under(RootMarks::read(text)),
     }
+}
+
+/// Marks available to a file task, including its package's edition.
+pub(crate) fn marks_for_file(edition: crate::work::FileEdition, text: &str) -> RootMarks {
+    let marks = marks_in(FileIn::CrateRoot, text);
+    marks.with_blaze_edition(marks.blaze_edition || edition.blaze.is_some())
 }
 
 /// The marks a file lints under: its crate root's inner attributes (`#![blaze::sans_io]`,

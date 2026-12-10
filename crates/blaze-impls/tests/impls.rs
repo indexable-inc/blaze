@@ -12,11 +12,19 @@
 //! - a lang item is found across three crates, and two definitions are the typed error;
 //! - the graph's closure, `depends_on` and `dependents` equal a naive traversal.
 
+#![no_std]
 #![feature(allocator_api)]
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
-use std::fmt;
+extern crate alloc;
+
+use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+use core::fmt;
 
 use blaze_format::Aligned;
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
@@ -46,7 +54,7 @@ fn harness(what: impl fmt::Display) -> Broke {
 /// The key of the `n`th crate: its prefix `n + 1`, never zero.
 fn crate_key(n: usize) -> CrateItemKey {
     let mut bytes = ContentId::of("blaze-impls test crate", &n.to_le_bytes()).0;
-    bytes[..8].copy_from_slice(&(n as u64 + 1).to_le_bytes());
+    bytes[..8].copy_from_slice(&(u64::try_from(n).expect("crate number fits in u64") + 1).to_le_bytes());
     CrateItemKey(ContentId(bytes))
 }
 
@@ -55,7 +63,7 @@ fn item(krate: CrateItemKey, kind: u8, n: usize) -> ItemKey {
     let mut seed = [0u8; 41];
     seed[..32].copy_from_slice(&krate.0.0);
     seed[32] = kind;
-    seed[33..].copy_from_slice(&(n as u64).to_le_bytes());
+    seed[33..].copy_from_slice(&u64::try_from(n).expect("item number fits in u64").to_le_bytes());
     let mut bytes = ContentId::of("blaze-impls test item", &seed).0;
     bytes[..8].copy_from_slice(&krate.prefix());
     bytes[8] &= !ItemKey::INNER;
@@ -132,7 +140,7 @@ impl World {
         // What the writer did not read: a blind header, a trait path not resolved (at a shape
         // the crate can name, or at none), a self type not read to a shape.
         if tape.one_in(6, "unread") {
-            let why = tape.below(10, "why") as u8;
+            let why = u8::try_from(tape.below(10, "why")).expect("reason draw is below 10");
             return match tape.below(4, "unread kind") {
                 0 => ImplRow { impl_, trait_: None, shape: SelfShape::BLANKET, flags: ImplFlags::BLIND.with_why(why), header },
                 1 => {
@@ -169,7 +177,8 @@ impl World {
                 shape(Shape::Def(self.adt_of(adt_crate, tape.index(ADTS, "adt"))))
             }
         };
-        let flags = match ImplFlags::from_bits(tape.below(64, "flags") as u32) {
+        let bits = u32::try_from(tape.below(64, "flags")).expect("flag draw is below 64");
+        let flags = match ImplFlags::from_bits(bits) {
             Ok(flags) => flags,
             Err(error) => panic!("the test drew unknown impl flags: {error:?}"),
         };
@@ -379,7 +388,7 @@ fn naive_candidates(
     let exact = |row: &ImplRow| !goal.files_no_impl() && row.shape == goal;
     for krate in world.members(from) {
         let at = index_of(graph, world.keys[krate])?.get();
-        let bit = at as usize;
+        let bit = usize::try_from(at).expect("crate index fits in usize");
         let can_name = names_trait[bit / 64] & (1 << (bit % 64)) != 0;
         for row in &world.impls[krate] {
             // The documented order within a crate: shape, blanket, unread at the shape,

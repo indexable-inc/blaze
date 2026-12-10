@@ -4,7 +4,7 @@ use core::alloc::Allocator;
 
 use blaze_air::tys::{
     AggregateKind, AirBody, AirBodyBuilder, AirTy, Block, BlockDecl, BlockKind, BorrowKind, Callee, CalleeId,
-    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalDecl, LocalKind, Operand,
+    ConstDecl, ConstId, ConstKind, DropContext, LoanDecl, Local, LocalKind, Operand,
     Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
@@ -20,25 +20,41 @@ mod closure;
 mod control;
 mod expr;
 mod outline;
+pub(crate) mod place;
 mod types;
 
 pub use crate::air_stage_b::build_air_stage_b;
+
+/// How a lowered AIR callee row resolves at Stage B.
+///
+/// Separates statically grounded Rust callees (`Direct`), runtime function pointers (`Indirect`),
+/// and synthetic erased trait-method witness slots (`WitnessSlot`) at the type level so a witness
+/// slot can never enter trait/instance resolution or ABI queries meant for normal Rust receivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalleeTarget {
+    /// A statically grounded Rust function, method, or intrinsic instance.
+    Direct(Instance),
+    /// An indirect call through a runtime function pointer (`Callee::Value`).
+    Indirect,
+    /// An erased trait-method slot dispatched through a synthetic witness parameter (`Callee::WitnessMethod`).
+    WitnessSlot { table: u32, slot: u32 },
+}
 
 /// AIR with the world-specific type and item identities the native builder uses.
 pub struct LoweredAir<A: Allocator> {
     pub body: AirBody,
     /// Source owner for item-relative positions, including bodies with synthetic ABIs.
     pub owner: ItemKey,
-    /// The source function's instance when AIR retains its written entry ABI.
+    /// The callable instance, when its entry ABI is described by an instance.
     pub entry: Option<Instance>,
-    /// Hidden witness pointers at the tail of the AIR entry parameters.
-    pub witness_params: u32,
+    /// Hidden capability operands appended to the ordinary AIR entry parameters.
+    pub using_caps: crate::UsingCapList,
     /// One ground type in `Subst::ground` per portable AIR type.
     pub ground_types: Vec<PTy, A>,
     /// One identity per AIR reference directory row.
     pub refs: Vec<ItemKey, A>,
-    /// One grounded instance per statically resolved AIR callee.
-    pub callees: Vec<Option<Instance>, A>,
+    /// One resolved target per AIR callee row (`Direct`, `Indirect`, or erased `WitnessSlot`).
+    pub callees: Vec<CalleeTarget, A>,
 }
 
 impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
@@ -52,7 +68,34 @@ impl<A: Allocator> DropWith<Alloc<'_>> for LoweredAir<A> {
     }
 }
 
+/// Controls whether `requires`/`ensures` contract clauses lower into optimizer-visible
+/// [`StmtKind::Assume`] statements (Rule 3 / Rule 74: unverified contract predicates must
+/// never silently become UB-inducing optimizer assumptions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContractAssumeMode {
+    /// Emit [`StmtKind::Assume`] ONLY when `verified_contracts` is `true` (backed by a
+    /// machine-checked proof certificate from `blaze-verify` / `blaze-cert`).
+    VerifiedOnly,
+    /// Explicitly trusted contract assumptions (e.g., an audited `#[blaze::trust]` boundary):
+    /// always emit [`StmtKind::Assume`] for `body.requires` / `body.ensures`.
+    TrustedExplicit,
+}
+
+impl ContractAssumeMode {
+    /// Returns `true` iff `requires`/`ensures` predicates may lower into [`StmtKind::Assume`].
+    #[inline]
+    pub const fn may_emit_assume(self, verified_contracts: bool) -> bool {
+        match self {
+            ContractAssumeMode::VerifiedOnly => verified_contracts,
+            ContractAssumeMode::TrustedExplicit => true,
+        }
+    }
+}
+
 /// Lower a checked function instance into Stage A AIR in `alloc`.
+///
+/// Defaults to [`ContractAssumeMode::VerifiedOnly`] with `verified_contracts = false` so
+/// unverified `requires`/`ensures` clauses never silently emit UB-inducing [`StmtKind::Assume`].
 pub fn lower_checked_to_air<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
@@ -61,7 +104,41 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
-    lower_function_to_air(body, checked, sig, subst, adts, alloc, true)
+    lower_function_to_air_with_contracts(
+        body,
+        checked,
+        sig,
+        subst,
+        adts,
+        alloc,
+        true,
+        ContractAssumeMode::VerifiedOnly,
+        false,
+    )
+}
+
+/// Lower a checked function instance into Stage A AIR with explicit contract-assumption gating.
+pub fn lower_checked_to_air_with_contracts<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
+) -> Result<LoweredAir<A>, BuildError> {
+    lower_function_to_air_with_contracts(
+        body,
+        checked,
+        sig,
+        subst,
+        adts,
+        alloc,
+        true,
+        contract_assume_mode,
+        verified_contracts,
+    )
 }
 
 pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
@@ -73,6 +150,30 @@ pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
     alloc: A,
     source_entry: bool,
 ) -> Result<LoweredAir<A>, BuildError> {
+    lower_function_to_air_with_contracts(
+        body,
+        checked,
+        sig,
+        subst,
+        adts,
+        alloc,
+        source_entry,
+        ContractAssumeMode::VerifiedOnly,
+        false,
+    )
+}
+
+fn lower_function_to_air_with_contracts<A: Allocator + Copy>(
+    body: &BodyView<'_>,
+    checked: &Checked<'_>,
+    sig: &FnSig<'_>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    alloc: A,
+    source_entry: bool,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
+) -> Result<LoweredAir<A>, BuildError> {
     if !checked.diags.is_empty() {
         return Err(BuildError::Diagnostics {
             count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
@@ -80,9 +181,11 @@ pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
     }
     let generics = sig.parent_count.checked_add(sig.own_count).ok_or(malformed("generic count"))?;
     let variadic = adts.c_variadic(body.owner);
+    let input_count = sig.call_inputs().count();
     if subst.args.len() != generics as usize
-        || sig.inputs.len() + usize::from(variadic.is_some()) != body.params.len()
-        || variadic.is_some_and(|fixed| fixed as usize != sig.inputs.len())
+        || sig.c_variadic != variadic.is_some()
+        || input_count + usize::from(variadic.is_some()) != body.params.len()
+        || variadic.is_some_and(|fixed| fixed as usize != input_count)
     {
         return Err(malformed("checked AIR function parameter count"));
     }
@@ -92,6 +195,8 @@ pub(crate) fn lower_function_to_air<A: Allocator + Copy>(
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
+        cx.contract_assume_mode = contract_assume_mode;
+        cx.verified_contracts = verified_contracts;
         cx.function(sig)?;
         cx.finish(source_entry)
     }
@@ -149,7 +254,7 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let entry = cx.block(BlockKind::Normal)?;
         cx.begin(entry)?;
         let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
-        cx.local(unit, LocalKind::Return, true)?;
+        cx.local(unit, NonParamLocalKind::Return, true)?;
         let unit_ground = cx.ground_types[unit.index()];
         let pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
         let output = cx.check_type(output)?;
@@ -162,11 +267,11 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let poll = cx.new_type(PNode::Adt(items.poll, args))?;
         let poll_ground = cx.ground_types[poll.index()];
         let result = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
-        let result = cx.local(result, LocalKind::Param(0), false)?;
-        cx.local(pointer, LocalKind::Param(1), false)?;
-        cx.local(pointer, LocalKind::Param(2), false)?;
+        let result = cx.declare_param(AbiParamTy::from_synthetic(result), 0, false)?;
+        cx.declare_param(AbiParamTy::from_synthetic(pointer), 1, false)?;
+        cx.declare_param(AbiParamTy::from_synthetic(pointer), 2, false)?;
         let dest = cx.project(result, blaze_air::tys::Proj::Deref, poll)?;
-        let ret = cx.local(output, LocalKind::Temp(root.0), true)?;
+        let ret = cx.local(output, NonParamLocalKind::Temp(root.0), true)?;
         cx.ret = Some(ret);
         cx.ready = Some((dest, poll, items.ready));
         cx.lower_into(root, ret)?;
@@ -183,6 +288,119 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             poll: poll_ground,
         })
     }
+}
+
+mod local_gate {
+    use core::alloc::Allocator;
+
+    use blaze_air::tys::{AirBodyBuilder, AirTy, Local, LocalDecl, LocalKind, Place, PlaceId};
+    use blaze_own::{Alloc, Vec};
+
+    use super::{NonParamLocalKind, ix};
+    use crate::BuildError;
+
+    /// Wire/caller ABI type of an AIR entry parameter (from `FnSig`, a closure's checked `FnPtr`
+    /// signature, a synthetic receiver/coroutine ABI, or a C-variadic `...` slot).
+    ///
+    /// Kept distinct from [`super::BindingTy`] so peeled match-ergonomics pattern types
+    /// (`checked.pat_ty` / `checked.local_ty`) cannot be passed to [`super::Lower::declare_param`]
+    /// by construction.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[repr(transparent)]
+    pub(super) struct AbiParamTy(AirTy);
+
+    impl AbiParamTy {
+        pub(super) const fn from_sig(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        pub(super) const fn from_synthetic(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        /// Trailing C-variadic `...` (`VaListImpl`) parameter slot, which has no `FnSig::inputs`
+        /// entry and never participates in reference-peeling match ergonomics.
+        pub(super) const fn from_variadic_pat(ty: AirTy) -> Self {
+            Self(ty)
+        }
+
+        pub(super) const fn air_ty(self) -> AirTy {
+            self.0
+        }
+    }
+
+    fn push<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AirTy,
+        kind: LocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        let local = Local(ix(air.locals.len())?);
+        let place = PlaceId(ix(air.places.len())?);
+        air.locals.push(LocalDecl {
+            ty,
+            kind,
+            mutable,
+            drop_context: None,
+            region_alloc: false,
+        });
+        air.places.push(Place { local, parent: None, projection: None, ty });
+        roots.push(place);
+        Ok(place)
+    }
+
+    pub(super) fn param<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AbiParamTy,
+        index: u32,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        push(air, roots, ty.air_ty(), LocalKind::Param(index), mutable)
+    }
+
+    pub(super) fn non_param<A: Allocator>(
+        air: &mut AirBodyBuilder,
+        roots: &mut Vec<PlaceId, A>,
+        ty: AirTy,
+        kind: NonParamLocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'_> {
+        let kind = match kind {
+            NonParamLocalKind::Return => LocalKind::Return,
+            NonParamLocalKind::Var(pat) => LocalKind::Var(pat),
+            NonParamLocalKind::Temp(expr) => LocalKind::Temp(expr),
+        };
+        push(air, roots, ty, kind, mutable)
+    }
+}
+
+use local_gate::AbiParamTy;
+
+/// Checked pattern or binding type from `checked.pat_ty` / `checked.local_ty` (after match
+/// ergonomics reference peeling). Refused by [`Lower::declare_param`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(transparent)]
+pub(super) struct BindingTy(AirTy);
+
+impl BindingTy {
+    pub(super) const fn from_checked(ty: AirTy) -> Self {
+        Self(ty)
+    }
+
+    pub(super) const fn air_ty(self) -> AirTy {
+        self.0
+    }
+}
+
+/// Non-parameter local kinds accepted by [`Lower::local`]; entry parameters must go through
+/// [`Lower::declare_param`] with an [`AbiParamTy`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NonParamLocalKind {
+    Return,
+    Var(u32),
+    Temp(u32),
 }
 
 #[derive(Clone, Copy)]
@@ -254,15 +472,18 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ground_types: Vec<PTy, A>,
     air_types: crate::instance::PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
-    callees: Vec<Option<Instance>, A>,
+    callees: Vec<CalleeTarget, A>,
     bindings: Vec<Option<PlaceId>, A>,
     capture_fields: Vec<blaze_typeck::EnvField, A>,
     captures: Vec<closure::CapturePlace, A>,
     is_closure: bool,
+    contract_assume_mode: ContractAssumeMode,
+    verified_contracts: bool,
     live: Vec<Live, A>,
     defers: Vec<ExprId, A>,
     in_defer: bool,
     targets: Vec<Target, A>,
+    using_caps: crate::UsingCapList,
     outline_plan: crate::MonoOutlinePlan<A>,
     resume: Option<Block>,
     ret: Option<PlaceId>,
@@ -308,10 +529,13 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             capture_fields: Vec::new_in(backing),
             captures: Vec::new_in(backing),
             is_closure: false,
+            contract_assume_mode: ContractAssumeMode::VerifiedOnly,
+            verified_contracts: false,
             live: Vec::new_in(backing),
             defers: Vec::new_in(backing),
             in_defer: false,
             targets: Vec::new_in(backing),
+            using_caps: crate::UsingCapList::EMPTY,
             outline_plan: crate::MonoOutlinePlan::empty_in(backing),
             resume: None,
             ret: None,
@@ -323,10 +547,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
 
     fn function(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
+        self.using_caps = crate::UsingCapList::from_sig(sig);
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.sig_type(sig, sig.output)?;
-        let ret = self.local(output, LocalKind::Return, true)?;
+        let ret = self.local(output, NonParamLocalKind::Return, true)?;
         self.ret = Some(ret);
         let naked = self.adts.fn_attrs(self.body.owner).0 & blaze_lir::func::FnAttrs::NAKED != 0;
         let spread = if self.adts.abi(self.body.owner) == Some(crate::Abi::RustCall) {
@@ -338,9 +563,10 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         let mut parameters = Vec::with_capacity_in(self.body.params.len(), self.backing);
         let mut tuple = None;
         let mut param = 0;
-        for (i, &ty) in sig.inputs.iter().enumerate() {
-            let ty = self.sig_type(sig, ty)?;
+        for (i, ty) in sig.call_inputs().enumerate() {
+            let param_ty = self.sig_param_type(sig, ty)?;
             if spread == Some(i) {
+                let ty = param_ty.air_ty();
                 let PNode::Tuple(fields) = self.node(ty)? else {
                     return Err(malformed("a rust-call entry with a non-tuple final argument"));
                 };
@@ -349,8 +575,8 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                     .map_err(|_| malformed("a rust-call entry tuple outside the ground table"))?);
                 let mut values = Vec::with_capacity_in(field_types.len(), self.backing);
                 for field in field_types {
-                    let ty = self.air_type(field)?;
-                    let place = self.local(ty, LocalKind::Param(param), false)?;
+                    let field_ty = AbiParamTy::from_sig(self.air_type(field)?);
+                    let place = self.declare_param(field_ty, param, false)?;
                     param += 1;
                     if !naked {
                         values.push(self.consume(place)?);
@@ -361,20 +587,20 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 }
                 parameters.push(None);
             } else {
-                parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+                parameters.push(Some(self.declare_param(param_ty, param, true)?));
                 param += 1;
             }
         }
-        if let Some(&pat) = self.body.params.get(sig.inputs.len()) {
+        if let Some(&pat) = self.body.params.get(parameters.len()) {
             let ty = *self.checked.pat_ty.get(pat.ix()).ok_or(malformed("a variadic parameter type"))?;
-            let ty = self.check_type(ty)?;
-            parameters.push(Some(self.local(ty, LocalKind::Param(param), true)?));
+            let ty = AbiParamTy::from_variadic_pat(self.check_type(ty)?);
+            parameters.push(Some(self.declare_param(ty, param, true)?));
         }
         if naked {
             return self.lower_into(self.body.root, ret);
         }
         if let Some((index, ty, operands)) = tuple {
-            let place = self.local(ty, LocalKind::Temp(self.body.root.0), true)?;
+            let place = self.local(ty, NonParamLocalKind::Temp(self.body.root.0), true)?;
             let value = Value::Aggregate { kind: AggregateKind::Tuple, ty, operands };
             self.assign(place, value, self.pat_span(self.body.params[index]))?;
             parameters[index] = Some(place);
@@ -383,16 +609,18 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             let place = parameters[i].ok_or(malformed("a source parameter without an AIR place"))?;
             self.schedule(place, false, self.pat_span(pat))?;
             if matches!(self.pat(pat)?, Pat::Bind { ann, sub: None, .. } if ann.by_ref.is_none())
-                && self.binding_type(pat)? == self.air.0.places[place.index()].ty
+                && self.binding_type(pat)?.air_ty() == self.air.0.places[place.index()].ty
             {
                 self.bind(pat, place)?;
             } else {
                 self.bind_pattern(pat, place)?;
             }
         }
-        for &require in self.body.requires {
-            let value = self.operand(require)?;
-            self.emit(StmtKind::Assume(value), self.span(require))?;
+        if self.contract_assume_mode.may_emit_assume(self.verified_contracts) {
+            for &require in self.body.requires {
+                let value = self.operand(require)?;
+                self.emit(StmtKind::Assume(value), self.span(require))?;
+            }
         }
         self.plan_outlines(sig)?;
         self.lower_into(self.body.root, ret)?;
@@ -452,7 +680,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             body,
             owner: self.body.owner,
             entry,
-            witness_params: 0,
+            using_caps: self.using_caps,
             ground_types: self.ground_types,
             refs: self.refs,
             callees: self.callees,
@@ -479,7 +707,26 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             | StmtKind::InlineAsm { next, unwind, .. } => {
                 next == Some(target) || unwinds_to_target(unwind)
             }
-            _ => false,
+            StmtKind::Nop
+            | StmtKind::Assign { .. }
+            | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_)
+            | StmtKind::LoadPlace { .. }
+            | StmtKind::StorePlace { .. }
+            | StmtKind::MovePlace { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::MakeClosure { .. }
+            | StmtKind::Return
+            | StmtKind::Resume
+            | StmtKind::Unreachable
+            | StmtKind::Assume(_)
+            | StmtKind::SetDiscriminant { .. }
+            | StmtKind::Cancelled
+            | StmtKind::Terminate
+            | StmtKind::FakeRead(_)
+            | StmtKind::Deinit(_)
+            | StmtKind::TailCall { .. } => false,
         }
     }
 
@@ -494,6 +741,16 @@ using alloc: Alloc<'a> {
             self.adts.facts(),
         )?;
         self.air_type(ground)
+    }
+
+    fn sig_param_type(&mut self, sig: &FnSig<'_>, ty: PTy) -> Result<AbiParamTy, BuildError>
+using alloc: Alloc<'a> {
+        self.sig_type(sig, ty).map(AbiParamTy::from_sig)
+    }
+
+    pub(super) fn ground_param_type(&mut self, ty: PTy) -> Result<AbiParamTy, BuildError>
+using alloc: Alloc<'a> {
+        self.air_type(ty).map(AbiParamTy::from_sig)
     }
 
     fn check_type(&mut self, ty: PTy) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
@@ -545,10 +802,10 @@ using alloc: Alloc<'a> {
         self.body.pats.get(pat.ix()).copied().ok_or(malformed("a pattern index"))
     }
 
-    fn binding_type(&mut self, pat: PatId) -> Result<AirTy, BuildError> using alloc: Alloc<'a>
+    fn binding_type(&mut self, pat: PatId) -> Result<BindingTy, BuildError> using alloc: Alloc<'a>
     {
         let ty = self.checked.local_ty.get(pat.ix()).copied().ok_or(malformed("a binding type"))?;
-        self.check_type(ty)
+        self.check_type(ty).map(BindingTy::from_checked)
     }
 
     fn span(&self, expr: ExprId) -> Span {
@@ -569,20 +826,31 @@ using alloc: Alloc<'a> {
         BuildError::Unsupported { expr, what }
     }
 
-    fn local(&mut self, ty: AirTy, kind: LocalKind, mutable: bool) -> Result<PlaceId, BuildError>
-using alloc: Alloc<'a> {
-        let local = Local(ix(self.air.0.locals.len())?);
-        let place = PlaceId(ix(self.air.0.places.len())?);
-        self.air.0.locals.push(LocalDecl {
-            ty,
-            kind,
-            mutable,
-            drop_context: None,
-            region_alloc: false,
-        });
-        self.air.0.places.push(Place { local, parent: None, projection: None, ty });
-        self.roots.push(place);
-        Ok(place)
+    pub(super) fn declare_param(
+        &mut self,
+        ty: AbiParamTy,
+        index: u32,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        local_gate::param(&mut self.air.0, &mut self.roots, ty, index, mutable)
+    }
+
+    pub(super) fn declare_var(
+        &mut self,
+        ty: BindingTy,
+        pat: PatId,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        self.local(ty.air_ty(), NonParamLocalKind::Var(pat.0), mutable)
+    }
+
+    fn local(
+        &mut self,
+        ty: AirTy,
+        kind: NonParamLocalKind,
+        mutable: bool,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        local_gate::non_param(&mut self.air.0, &mut self.roots, ty, kind, mutable)
     }
 
     fn project(
@@ -606,6 +874,7 @@ using alloc: Alloc<'a> {
             };
             let count = match self.node(base_ty)? {
                 PNode::Tuple(fields) | PNode::Record(_, fields) => fields.len,
+                PNode::Union(_) if variant.is_some() => 1,
                 PNode::Adt(item, _) => {
                     let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
                     match (adt.kind, variant) {
@@ -654,13 +923,11 @@ using alloc: Alloc<'a> {
     fn place_needs_drop(&mut self, place: PlaceId) -> Result<bool, BuildError> {
         let air_ty = self.air.0.places[place.index()].ty;
         if self.adts.symbolic_air() {
-            Ok(match self.node(air_ty)? {
-                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
-                | PNode::Never | PNode::Ref(..) | PNode::Ptr(..) | PNode::FnPtr(..)
-                | PNode::FnDef(..) => false,
-                PNode::Tuple(fields) => fields.len != 0,
-                _ => true,
-            })
+            place::symbolic_needs_drop(
+                self.subst.ground.view(),
+                self.ground_types[air_ty.index()],
+                self.backing,
+            )
         } else {
             let ty = self.ground_types[air_ty.index()];
             crate::drop_facts::needs_drop(
@@ -709,7 +976,7 @@ using alloc: Alloc<'a> {
 
     fn temp(&mut self, ty: AirTy, expr: ExprId) -> Result<PlaceId, BuildError> using alloc: Alloc<'a>
     {
-        let temp = self.local(ty, LocalKind::Temp(expr.0), true)?;
+        let temp = self.local(ty, NonParamLocalKind::Temp(expr.0), true)?;
         self.schedule(temp, true, self.span(expr))?;
         Ok(temp)
     }
@@ -785,11 +1052,11 @@ using alloc: Alloc<'a> {
         Ok(Range { start, end: ix(self.air.0.operands.len())? })
     }
 
-    fn callee(&mut self, row: Callee, instance: Option<Instance>) -> Result<CalleeId, BuildError>
+    fn callee(&mut self, row: Callee, target: CalleeTarget) -> Result<CalleeId, BuildError>
 using alloc: Alloc<'a> {
         let id = CalleeId(ix(self.air.0.callees.len())?);
         self.air.0.callees.push(row);
-        self.callees.push(instance);
+        self.callees.push(target);
         Ok(id)
     }
 
@@ -911,7 +1178,7 @@ using alloc: Alloc<'a> {
 
     fn return_now(&mut self, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        if !self.is_closure {
+        if !self.is_closure && self.contract_assume_mode.may_emit_assume(self.verified_contracts) {
             if let Some(pat) = self.body.ensures_ret {
                 self.bind(pat, self.ret.ok_or(malformed("missing AIR return place"))?)?;
             }
@@ -938,5 +1205,147 @@ using alloc: Alloc<'a> {
             Mutbl::Not => BorrowKind::Shared,
             Mutbl::Mut => BorrowKind::Mut,
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_assume_tests {
+    use super::{
+        ContractAssumeMode, lower_checked_to_air, lower_checked_to_air_with_contracts,
+    };
+    use blaze_air::tys::StmtKind;
+    use blaze_own::{DropWith, LinearGuard};
+    use blaze_typeck::{
+        Adt, BinOp, InferCtx, ItemKey, Needs, Outcome, PortableTys,
+        fixture::{Bb, Fx},
+    };
+
+    use crate::{
+        Adts, Subst,
+        layout::{LayoutFacts, Missing, ReprAttrs, ValidRange},
+    };
+
+    struct ContractFacts<'a> {
+        world: &'a Fx,
+    }
+
+    impl LayoutFacts for ContractFacts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.world.adt_of(key)
+        }
+
+        fn repr(&self, _: ItemKey) -> Result<ReprAttrs, Missing> {
+            Ok(ReprAttrs::RUST)
+        }
+
+        fn discriminant(&self, _: ItemKey, _: u32) -> Result<Option<i128>, Missing> {
+            Ok(None)
+        }
+
+        fn valid_range(&self, _: ItemKey) -> Result<ValidRange, Missing> {
+            Ok(ValidRange::default())
+        }
+    }
+
+    impl Adts for ContractFacts<'_> {
+        fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
+            self.world.adt_of(key)
+        }
+
+        fn facts(&self) -> &dyn LayoutFacts {
+            self
+        }
+    }
+
+    #[test]
+    fn verified_only_suppresses_unverified_contract_assumes_and_emits_when_verified() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut world = Fx::new();
+        let u32_ty = world.u32();
+        let owner = world.func("checked_positive", 0, &[u32_ty], u32_ty, Default::default());
+        world.finish();
+
+        let mut body = Bb::new();
+        let x = body.param("x");
+        let zero = body.int_valued(None, 0);
+        let req_expr = body.bin(BinOp::Gt, body.local(x), zero);
+        let ens_expr = body.bool();
+        let ret_expr = body.local(x);
+        let root = body.block(&[], Some(ret_expr));
+        let reqs = [req_expr];
+        let enss = [ens_expr];
+        let mut view = body.view(owner, root);
+        view.requires = &reqs;
+        view.ensures = &enss;
+
+        let mut infer = InferCtx::new_in(alloc);
+        let Outcome::Done(checked) =
+            blaze_typeck::check(&view, &world, &mut infer, &Needs::new_in(alloc), alloc)
+                .expect("type check")
+        else {
+            panic!("fixture needs additional facts");
+        };
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+
+        let facts = ContractFacts { world: &world };
+        let sig = world.sig_of(owner).expect("signature");
+
+        let count_assumes = |mode: ContractAssumeMode, verified: bool| -> usize {
+            let mut ground = PortableTys::new_in(alloc);
+            let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+            let air = lower_checked_to_air_with_contracts(
+                &view,
+                &checked,
+                &sig,
+                &mut subst,
+                &facts,
+                alloc,
+                mode,
+                verified,
+            )
+            .expect("lower AIR");
+            let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+            let verified_air = air.body.verify().expect("valid AIR");
+            verified_air
+                .view()
+                .statements
+                .iter()
+                .filter(|stmt| matches!(stmt.kind, StmtKind::Assume(_)))
+                .count()
+        };
+
+        // Default `lower_checked_to_air` and `VerifiedOnly` with `verified = false` MUST NOT emit `Assume`.
+        {
+            let mut ground = PortableTys::new_in(alloc);
+            let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+            let air = lower_checked_to_air(&view, &checked, &sig, &mut subst, &facts, alloc)
+                .expect("default lower AIR");
+            let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+            let verified_air = air.body.verify().expect("valid default AIR");
+            let default_assumes = verified_air
+                .view()
+                .statements
+                .iter()
+                .filter(|stmt| matches!(stmt.kind, StmtKind::Assume(_)))
+                .count();
+            assert_eq!(default_assumes, 0, "default lowering must not emit unverified Assume");
+        }
+        assert_eq!(
+            count_assumes(ContractAssumeMode::VerifiedOnly, false),
+            0,
+            "VerifiedOnly with verified_contracts=false must suppress StmtKind::Assume",
+        );
+
+        // Once verified (or explicitly trusted), BOTH `requires` and `ensures` emit `StmtKind::Assume`.
+        assert_eq!(
+            count_assumes(ContractAssumeMode::VerifiedOnly, true),
+            2,
+            "VerifiedOnly with verified_contracts=true must emit requires+ensures Assume",
+        );
+        assert_eq!(
+            count_assumes(ContractAssumeMode::TrustedExplicit, false),
+            2,
+            "TrustedExplicit must emit requires+ensures Assume",
+        );
     }
 }

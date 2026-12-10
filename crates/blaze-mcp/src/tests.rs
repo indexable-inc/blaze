@@ -102,6 +102,12 @@ fn tools_list_exposes_exactly_two_tools() {
         let Value::Map(t1) = &tools[1] else { panic!("tool 1 must be object") };
         assert_eq!(t0.get("name"), Some(&Value::Text(String::from_str_in("blaze_eval", &counting))));
         assert_eq!(t1.get("name"), Some(&Value::Text(String::from_str_in("blaze_rpc", &counting))));
+        let Some(Value::Text(eval_desc)) = t0.get("description") else {
+            panic!("missing blaze_eval description")
+        };
+        assert!(eval_desc.as_str().contains("blaze-tab"), "{}", eval_desc.as_str());
+        assert!(eval_desc.as_str().contains("fixpoint"), "{}", eval_desc.as_str());
+        assert!(eval_desc.as_str().contains("BuildSpec"), "{}", eval_desc.as_str());
 
         for tool in [t0, t1] {
             let Some(Value::Map(schema)) = tool.get("inputSchema") else {

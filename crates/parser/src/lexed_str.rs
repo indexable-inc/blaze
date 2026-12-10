@@ -191,12 +191,22 @@ impl<'a> LexedStr<'a> {
             return None;
         }
 
+        let mut conv = Converter::new(edition, text);
+        if conv.try_lex_regex_string() || conv.try_lex_f_string() {
+            return match conv.res.tokens.len() {
+                1 if conv.offset == text.len() => Some((
+                    conv.res.raw_kind(0),
+                    conv.res.error.pop().map(|it| it.msg.into_owned()),
+                )),
+                _ => None,
+            };
+        }
+
         let token = rustc_lexer::tokenize(text, rustc_lexer::FrontmatterAllowed::No).next()?;
         if token.len as usize != text.len() {
             return None;
         }
 
-        let mut conv = Converter::new(edition, text);
         conv.extend_token(&token.kind, text);
         match conv.res.tokens.len() {
             // An edition's split (`c"x"`, `'r#a` before 2021, `#"x"` before 2024) leaves text.
@@ -405,12 +415,191 @@ impl<'a> Converter<'a> {
                     continue;
                 }
             }
+            if self.try_lex_regex_string() || self.try_lex_f_string() {
+                continue;
+            }
             let rest = &text[self.offset..];
             let token = rustc_lexer::tokenize(rest, rustc_lexer::FrontmatterAllowed::No)
                 .next()
                 .expect("a token where text is left");
             self.extend_token(&token.kind, &rest[..token.len as usize]);
         }
+    }
+
+    /// Lexes a raw-by-default regex pattern literal (`re"..."` or `re#"..."#`) at `self.offset`
+    /// under Edition 2024+ (where `re"` is otherwise a reserved RFC 3101 prefix error).
+    ///
+    /// Plain `r"..."` raw strings, `re` identifiers, and editions before 2024 are untouched.
+    fn try_lex_regex_string(&mut self) -> bool {
+        if !self.edition.at_least_2024() {
+            return false;
+        }
+        let bytes = self.res.text.as_bytes();
+        let start = self.offset;
+        if bytes.get(start..start + 2) != Some(b"re") {
+            return false;
+        }
+        let mut p = start + 2;
+        while bytes.get(p) == Some(&b'#') {
+            p += 1;
+        }
+        if bytes.get(p) != Some(&b'"') {
+            return false;
+        }
+        let n_hashes = p - (start + 2);
+        let mut scan = p + 1;
+        while scan < bytes.len() {
+            if bytes[scan] == b'"' {
+                let close_end = scan + 1 + n_hashes;
+                if close_end <= bytes.len()
+                    && bytes[scan + 1..close_end].iter().all(|&b| b == b'#')
+                {
+                    let len = close_end - start;
+                    if n_hashes > 255 {
+                        self.error("Invalid raw string literal");
+                    } else if self.bare_cr(len) {
+                        self.error(err_to_msg(
+                            &EscapeError::BareCarriageReturnInRawString,
+                            Mode::RawStr,
+                        ));
+                    }
+                    self.push(REGEX_STRING, len);
+                    return true;
+                }
+            }
+            scan += 1;
+        }
+        let len = bytes.len() - start;
+        if n_hashes > 255 {
+            self.error("Invalid raw string literal");
+        } else {
+            self.error("Missing trailing `\"` symbol to terminate the regex string literal");
+        }
+        self.push(REGEX_STRING, len);
+        true
+    }
+
+    /// Lexes an expression-interpolated string literal (`f"..."`) at `self.offset` under Edition
+    /// 2021+ (where `f"` is otherwise an RFC 3101 reserved prefix error).
+    ///
+    /// Supports `{{`/`}}` literal brace escapes, standard string escapes (`\"`, `\\`, `\n`,
+    /// `\u{...}`), and nested `{ ... }` expressions (including nested quotes, char literals, and
+    /// `{ ... }` blocks inside interpolations). Plain `"..."` strings and `f` identifiers are
+    /// completely untouched.
+    fn try_lex_f_string(&mut self) -> bool {
+        if !self.edition.at_least_2021() {
+            return false;
+        }
+        let bytes = self.res.text.as_bytes();
+        let start = self.offset;
+        if bytes.get(start..start + 2) != Some(b"f\"") {
+            return false;
+        }
+        let mut scan = start + 2;
+        let mut brace_depth = 0usize;
+        while scan < bytes.len() {
+            let b = bytes[scan];
+            if brace_depth == 0 {
+                match b {
+                    b'\\' => {
+                        if bytes.get(scan + 1..scan + 3) == Some(b"u{") {
+                            // Keep `\u{...}` unicode escapes intact inside literal text.
+                            scan += 3;
+                            while scan < bytes.len() && bytes[scan] != b'}' && bytes[scan] != b'"' {
+                                scan += 1;
+                            }
+                            if bytes.get(scan) == Some(&b'}') {
+                                scan += 1;
+                            }
+                        } else {
+                            scan += if scan + 1 < bytes.len() { 2 } else { 1 };
+                        }
+                    }
+                    b'"' => {
+                        let len = scan + 1 - start;
+                        if self.bare_cr(len) {
+                            self.error(err_to_msg(
+                                &EscapeError::BareCarriageReturn,
+                                Mode::Str,
+                            ));
+                        }
+                        self.push(F_STRING, len);
+                        return true;
+                    }
+                    b'{' if bytes.get(scan + 1) == Some(&b'{') => {
+                        scan += 2;
+                    }
+                    b'}' if bytes.get(scan + 1) == Some(&b'}') => {
+                        scan += 2;
+                    }
+                    b'{' => {
+                        brace_depth = 1;
+                        scan += 1;
+                    }
+                    _ => {
+                        scan += 1;
+                    }
+                }
+            } else {
+                match b {
+                    b'"' => {
+                        // Nested string literal inside `{ ... }`: skip to its matching quote.
+                        scan += 1;
+                        while scan < bytes.len() {
+                            if bytes[scan] == b'\\' {
+                                scan += if scan + 1 < bytes.len() { 2 } else { 1 };
+                            } else if bytes[scan] == b'"' {
+                                scan += 1;
+                                break;
+                            } else {
+                                scan += 1;
+                            }
+                        }
+                    }
+                    b'\'' => {
+                        // Skip char literals like `'}'` or `'"'` or `'\''` without mistaking
+                        // lifetimes like `'a` for char literals.
+                        if bytes.get(scan + 1) == Some(&b'\\') {
+                            scan += 2;
+                            while scan < bytes.len() && bytes[scan] != b'\'' {
+                                if bytes[scan] == b'\\' && scan + 1 < bytes.len() {
+                                    scan += 2;
+                                } else {
+                                    scan += 1;
+                                }
+                            }
+                            if scan < bytes.len() {
+                                scan += 1;
+                            }
+                        } else if let Some(&ch) = bytes.get(scan + 1) {
+                            let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
+                            if bytes.get(scan + 1 + ch_len) == Some(&b'\'') {
+                                scan += 2 + ch_len;
+                            } else {
+                                scan += 1;
+                            }
+                        } else {
+                            scan += 1;
+                        }
+                    }
+                    b'{' => {
+                        brace_depth += 1;
+                        scan += 1;
+                    }
+                    b'}' => {
+                        brace_depth -= 1;
+                        scan += 1;
+                    }
+                    _ => {
+                        scan += 1;
+                    }
+                }
+            }
+        }
+        let len = bytes.len() - start;
+        self.error("Missing trailing `\"` symbol to terminate the interpolated string literal");
+        self.push(F_STRING, len);
+        true
     }
 
     fn finalize_with_eof(mut self) -> LexedStr<'a> {

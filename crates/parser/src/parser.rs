@@ -60,6 +60,10 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     /// right after `->`, outside any delimiter: there `! {Alloc}` / `! E` belongs to the
     /// enclosing function's effect row, not a `MACRO_TYPE` (`Parser::with_ret_type`).
     ret_type: bool,
+    /// Nesting depth inside `comptime for <ident> in <expr> { ... }` blocks in an `impl`,
+    /// enabling checked identifier interpolation (`{f.name}`, `set_{f.name}`) strictly inside
+    /// `comptime for` associated items.
+    comptime_for_depth: u32,
 }
 
 const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15_000_000 };
@@ -110,6 +114,7 @@ impl<'t, S: Sink> Parser<'t, S> {
             pattern_base: false,
             typed_pats: false,
             ret_type: false,
+            comptime_for_depth: 0,
         }
     }
 
@@ -158,6 +163,13 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.extensions_at(self.pos).records()
     }
 
+    /// Whether the current token, a leading `.`, is of a crate that enables inferred enum variant
+    /// literals and patterns (`edition = "blaze-2026.11"` or `#![blaze::enum_literals]`):
+    /// `.Variant`, `.Variant(args...)`, `.Variant { fields... }`.
+    pub(crate) fn enum_literals_gate(&self) -> bool {
+        self.inp.extensions_at(self.pos).enum_literals()
+    }
+
     /// Whether the current token is of a crate that says `#![blaze::compute]`: only then does the
     /// grammar read pure parallel comprehensions (`for [i: N] { ... }`), algebraic reductions
     /// (`sum[k: K](...)`), and multi-index tensor accesses (`a[i, k]`).
@@ -176,6 +188,49 @@ impl<'t, S: Sink> Parser<'t, S> {
     #[allow(dead_code)]
     pub(crate) fn schedule_enabled(&self) -> bool {
         self.inp.extensions_at(self.pos).schedule()
+    }
+
+    /// Whether the current token belongs to a Blaze edition / extension-enabled file (never
+    /// enabled on plain Rust `edition = "2015"`..`"2024"` with [`Extensions::NONE`]).
+    pub(crate) fn blaze_comptime_enabled(&self) -> bool {
+        !self.inp.extensions_at(self.pos).is_none()
+    }
+
+    /// Whether the current token is a raw-by-default regex literal (`re"..."` / `re#"..."#`).
+    pub(crate) fn at_regex_string(&self) -> bool {
+        self.inp.contextual_kind(self.pos) == SyntaxKind::REGEX_STRING
+    }
+
+    /// Whether the current token is an expression-interpolated string literal (`f"..."`).
+    pub(crate) fn at_f_string(&self) -> bool {
+        self.inp.contextual_kind(self.pos) == SyntaxKind::F_STRING
+    }
+
+    /// Whether `re"..."` / `re#"..."#` regex pattern literals are enabled at the current token
+    /// (Blaze editions / extension-enabled files; never enabled on plain Rust `2015`..`2024`).
+    pub(crate) fn regex_pat_gate(&self) -> bool {
+        !self.inp.extensions_at(self.pos).is_none()
+    }
+
+    /// Whether the parser is currently inside a `comptime for` block of an `impl`.
+    pub(crate) fn in_comptime_for(&self) -> bool {
+        self.comptime_for_depth > 0
+    }
+
+    /// Runs `parse` inside a `comptime for` associated-item block, enabling checked identifier
+    /// interpolation (`{f.name}`, `set_{f.name}`) for associated item names inside it.
+    pub(crate) fn with_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        self.comptime_for_depth = self.comptime_for_depth.saturating_add(1);
+        parse(self);
+        self.comptime_for_depth = self.comptime_for_depth.saturating_sub(1);
+    }
+
+    /// Temporarily leaves `comptime for` item-header context (e.g. while parsing a `fn` body) so
+    /// inner local items never parse as interpolated associated-item names.
+    pub(crate) fn without_comptime_for(&mut self, parse: impl FnOnce(&mut Parser<'t, S>)) {
+        let saved = core::mem::replace(&mut self.comptime_for_depth, 0);
+        parse(self);
+        self.comptime_for_depth = saved;
     }
 
     /// Whether a typed binding pattern (`e: FsError`, `_: Stopped`) is permitted here under
@@ -575,6 +630,12 @@ impl<'t, S: Sink> Parser<'t, S> {
             T![>>] => self.at_composite2(n, T![>], T![>]),
             T![|=] => self.at_composite2(n, T![|], T![=]),
             T![||] => self.at_composite2(n, T![|], T![|]),
+            T![|>] => self.at_composite2(n, T![|], T![>]),
+            // Elvis `?:` must never match `?::` (e.g. `T: ?::core::marker::Sized`).
+            T![?:] => {
+                self.at_composite2(n, T![?], T![:])
+                    && !self.at_composite3(n, T![?], T![:], T![:])
+            }
 
             T![...] => self.at_composite3(n, T![.], T![.], T![.]),
             T![..=] => self.at_composite3(n, T![.], T![.], T![=]),
@@ -610,7 +671,9 @@ impl<'t, S: Sink> Parser<'t, S> {
             | T![>=]
             | T![>>]
             | T![|=]
-            | T![||] => 2,
+            | T![||]
+            | T![|>]
+            | T![?:] => 2,
 
             T![...] | T![..=] | T![<<=] | T![>>=] => 3,
             _ => 1,

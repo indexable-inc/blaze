@@ -709,7 +709,8 @@ fn table_row<'n, S: NamesSource<'n>>(names: S, f: &Filing, header: ContentId, he
 }
 
 /// Why a checker shape has no row shape ([`self_shape`]).
-enum Unwritten {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Unwritten {
     /// The checker key of its definition begins no library key.
     Lib(ItemKey),
     /// No impl row is written at it.
@@ -717,66 +718,28 @@ enum Unwritten {
     Refused(surface::ShapeError),
 }
 
-/// A checker shape as an impl row's, its definition's library key from `lib`.
-fn self_shape(shape: Shape, lib: &dyn Fn(ItemKey) -> Option<LibKey>) -> Result<SelfShape, Unwritten> {
+/// A checker shape as an impl row's, its definition's library key from `lib`, using the
+/// canonical [`classify_shape_head`] classification shared with `buckets/asked.rs`.
+pub(super) fn self_shape(shape: Shape, lib: &dyn Fn(ItemKey) -> Option<LibKey>) -> Result<SelfShape, Unwritten> {
     use surface::Shape as S;
     let lib = |k: ItemKey| lib(k).ok_or(Unwritten::Lib(k));
     let mutability = |m: Mutbl| match m {
         Mutbl::Not => Mutability::Not,
         Mutbl::Mut => Mutability::Mut,
     };
-    let written = match shape {
-        Shape::Bool => S::Bool,
-        Shape::Char => S::Char,
-        Shape::Int(i) => S::Int(int_width(i)),
-        Shape::Uint(u) => S::Uint(uint_width(u)),
-        Shape::Float(x) => S::Float(float_width(x)),
-        Shape::Str => S::Str,
-        Shape::Never => S::Never,
-        Shape::Tuple(n) => S::Tuple(n),
-        Shape::Ref(m) => S::Ref(mutability(m)),
-        Shape::Ptr(m) => S::Ptr(mutability(m)),
-        Shape::Array => S::Array,
-        Shape::Slice => S::Slice,
-        Shape::Pat => S::Pat,
-        Shape::FnPtr(n) => S::FnPtr(n),
-        Shape::Closure => S::Closure,
-        Shape::Dynamic(None) => S::DynMarker,
-        Shape::Adt(k) | Shape::Foreign(k) | Shape::Dynamic(Some(k)) => S::Def(lib(k)?),
-        Shape::FnDef(_) | Shape::Param | Shape::Opaque(_) | Shape::AnyInt | Shape::AnyFloat | Shape::Record(..) | Shape::Union(_) | Shape::OutRef => return Err(Unwritten::Shape),
+    let written = match classify_shape_head(&shape) {
+        ShapeHead::Primitive(prim) => prim.surface_shape(),
+        ShapeHead::Never => S::Never,
+        ShapeHead::Tuple(n) => S::Tuple(n),
+        ShapeHead::Ref(m) => S::Ref(mutability(m)),
+        ShapeHead::Ptr(m) => S::Ptr(mutability(m)),
+        ShapeHead::Array => S::Array,
+        ShapeHead::Slice => S::Slice,
+        ShapeHead::Def(k) => S::Def(lib(k)?),
+        ShapeHead::TableOnly(t) => t.surface_shape(),
+        ShapeHead::AnyInt | ShapeHead::AnyFloat | ShapeHead::Placeholder => return Err(Unwritten::Shape),
     };
     SelfShape::new(written).map_err(Unwritten::Refused)
-}
-
-fn int_width(i: IntTy) -> IntWidth {
-    match i {
-        IntTy::Isize => IntWidth::Isize,
-        IntTy::I8 => IntWidth::I8,
-        IntTy::I16 => IntWidth::I16,
-        IntTy::I32 => IntWidth::I32,
-        IntTy::I64 => IntWidth::I64,
-        IntTy::I128 => IntWidth::I128,
-    }
-}
-
-fn uint_width(u: UintTy) -> UintWidth {
-    match u {
-        UintTy::Usize => UintWidth::Usize,
-        UintTy::U8 => UintWidth::U8,
-        UintTy::U16 => UintWidth::U16,
-        UintTy::U32 => UintWidth::U32,
-        UintTy::U64 => UintWidth::U64,
-        UintTy::U128 => UintWidth::U128,
-    }
-}
-
-fn float_width(x: FloatTy) -> FloatWidth {
-    match x {
-        FloatTy::F16 => FloatWidth::F16,
-        FloatTy::F32 => FloatWidth::F32,
-        FloatTy::F64 => FloatWidth::F64,
-        FloatTy::F128 => FloatWidth::F128,
-    }
 }
 
 const INTS: [IntTy; 6] = [IntTy::Isize, IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128];
@@ -836,11 +799,14 @@ const FLOAT_WIDTHS: [FloatWidth; 4] = [FloatWidth::F16, FloatWidth::F32, FloatWi
 /// name where the shape has no row shape: a nominal type whose library key the key map and the
 /// records do not give, or a shape blaze-surface refuses. Never an empty answer in its place:
 /// a question that reads no bucket answers "no impl", which is not what is known (D193 point 5).
-fn asked_shapes<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, alloc: Alloc<'static>) -> Result<AVec<'static, SelfShape>, ImplQuestionError> {
+pub(super) fn asked_shapes_with_lib(
+    shape: Shape,
+    lib: &dyn Fn(ItemKey) -> Option<LibKey>,
+    alloc: Alloc<'static>,
+) -> Result<AVec<'static, SelfShape>, ImplQuestionError> {
     let mut out: AVec<'static, SelfShape> = AVec::new_in(alloc);
-    let lib = |k: ItemKey| keys.library_in(names, k);
     let mut put = |s: Shape| -> Result<(), ImplQuestionError> {
-        let written = self_shape(s, &lib).map_err(|why| match why {
+        let written = self_shape(s, lib).map_err(|why| match why {
             Unwritten::Lib(key) => ImplQuestionError::NoLibraryKey { of: "the nominal type an impl question is about", key },
             Unwritten::Shape => ImplQuestionError::AskedShape { shape: s },
             Unwritten::Refused(error) => ImplQuestionError::AskedShapeRefused { shape: s, error },
@@ -848,24 +814,33 @@ fn asked_shapes<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, all
         out.push(written);
         Ok(())
     };
-    match shape {
-        Shape::AnyInt => {
-            for i in INTS {
-                put(Shape::Int(i))?;
-            }
-            for u in UINTS {
-                put(Shape::Uint(u))?;
+    match classify_shape_head(&shape) {
+        ShapeHead::AnyInt => {
+            for prim in PrimShape::ALL_INTS {
+                put(prim.checker_shape())?;
             }
         }
-        Shape::AnyFloat => {
-            for x in FLOATS {
-                put(Shape::Float(x))?;
+        ShapeHead::AnyFloat => {
+            for prim in PrimShape::ALL_FLOATS {
+                put(prim.checker_shape())?;
             }
         }
-        Shape::FnDef(_) | Shape::Param | Shape::Opaque(_) | Shape::Record(..) | Shape::Union(_) => out.push(SelfShape::PLACEHOLDER),
-        other => put(other)?,
+        ShapeHead::Placeholder => out.push(SelfShape::PLACEHOLDER),
+        ShapeHead::Primitive(_)
+        | ShapeHead::Never
+        | ShapeHead::Tuple(_)
+        | ShapeHead::Ref(_)
+        | ShapeHead::Ptr(_)
+        | ShapeHead::Array
+        | ShapeHead::Slice
+        | ShapeHead::Def(_)
+        | ShapeHead::TableOnly(_) => put(shape)?,
     }
     Ok(out)
+}
+
+fn asked_shapes<'n, S: NamesSource<'n>>(names: S, keys: &Keys, shape: Shape, alloc: Alloc<'static>) -> Result<AVec<'static, SelfShape>, ImplQuestionError> {
+    asked_shapes_with_lib(shape, &|k| keys.library_in(names, k), alloc)
 }
 
 /// What a reader could not have of a crate's impl tables.

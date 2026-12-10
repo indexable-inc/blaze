@@ -592,6 +592,136 @@ impl<T, A: Allocator> Csr<T, A> {
     }
 }
 
+/// Word-parallel 64-bit bitset index of long loans grouped by borrowed local:
+/// - `active_words` tracks loans eligible to check (incrementally activated as `stmt` advances
+///   past `row.at` on acyclic `increasing` CFGs, and cleared 64-at-a-time in Tier 2 once kept);
+/// - `mut_words` marks `Mut | Out | TwoPhase` loans so read accesses (`!a.write`) test
+///   `(active_words[w] & mut_words[w]) != 0` and skip 64 `Shared` loans per CPU instruction.
+pub(super) struct LocalLoanBitTable<A: Allocator> {
+    loan_offsets: Vec<u32, A>,
+    loans: Vec<Loan, A>,
+    word_offsets: Vec<u32, A>,
+    active_words: Vec<u64, A>,
+    mut_words: Vec<u64, A>,
+    issue_events: Vec<(u32, u32, u64), A>,
+}
+
+impl<A: Allocator + Copy> LocalLoanBitTable<A> {
+    pub(super) fn new_in<F: Allocator>(
+        flow: &Flow<F>,
+        long_loans: &[(usize, Loan)],
+        increasing: bool,
+        alloc: A,
+    ) -> Self {
+        let locals = flow.locals as usize;
+        let csr = Csr::from_iter(locals, long_loans.iter().copied(), alloc);
+        let mut word_offsets = Vec::with_capacity_in(locals + 1, alloc);
+        word_offsets.push(0u32);
+        let mut total_words = 0u32;
+        for loc in 0..locals {
+            let cnt = csr.row(loc).len();
+            total_words = total_words.saturating_add(cnt.div_ceil(64) as u32);
+            word_offsets.push(total_words);
+        }
+        let tw = total_words as usize;
+        let mut active_words = Vec::with_capacity_in(tw, alloc);
+        active_words.resize(tw, 0u64);
+        let mut mut_words = Vec::with_capacity_in(tw, alloc);
+        mut_words.resize(tw, 0u64);
+        let mut issue_events = Vec::with_capacity_in(if increasing { long_loans.len() } else { 0 }, alloc);
+        for loc in 0..locals {
+            let row = csr.row(loc);
+            if row.is_empty() {
+                continue;
+            }
+            let wbase = word_offsets[loc] as usize;
+            for (slot, &loan) in row.iter().enumerate() {
+                let w = wbase + (slot / 64);
+                let bit = 1u64 << (slot % 64);
+                let lrow = flow.loan(loan);
+                if matches!(lrow.kind, BorrowKind::Mut | BorrowKind::Out | BorrowKind::TwoPhase) {
+                    mut_words[w] |= bit;
+                }
+                if increasing {
+                    issue_events.push((lrow.at.0, w as u32, bit));
+                } else {
+                    active_words[w] |= bit;
+                }
+            }
+        }
+        if increasing {
+            issue_events.sort_unstable_by_key(|&(stmt, w, _)| (stmt, w));
+        }
+        Self {
+            loan_offsets: csr.offsets,
+            loans: csr.entries,
+            word_offsets,
+            active_words,
+            mut_words,
+            issue_events,
+        }
+    }
+
+    #[inline]
+    pub(super) fn advance_to(&mut self, stmt_idx: u32, cursor: &mut usize) {
+        while let Some(&(at, w, bit)) = self.issue_events.get(*cursor) {
+            if at >= stmt_idx {
+                break;
+            }
+            self.active_words[w as usize] |= bit;
+            *cursor += 1;
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_slot(&mut self, local: usize, slot: usize) {
+        let w = self.word_offsets[local] as usize + (slot / 64);
+        self.active_words[w] &= !(1u64 << (slot % 64));
+    }
+
+    #[inline]
+    pub(super) fn word_count(&self, local: usize) -> usize {
+        if local + 1 >= self.word_offsets.len() {
+            return 0;
+        }
+        (self.word_offsets[local + 1] - self.word_offsets[local]) as usize
+    }
+
+    /// Calls `f(slot, loan)` for every candidate loan on `local` whose bit is set in
+    /// `active_words` (and `mut_words` when `!write`). Stops early when `f` returns `false`.
+    #[inline]
+    pub(super) fn for_each_candidate(
+        &self,
+        local: usize,
+        write: bool,
+        mut f: impl FnMut(usize, Loan) -> bool,
+    ) {
+        if local + 1 >= self.word_offsets.len() {
+            return;
+        }
+        let wstart = self.word_offsets[local] as usize;
+        let wend = self.word_offsets[local + 1] as usize;
+        if wstart == wend {
+            return;
+        }
+        let lbase = self.loan_offsets[local] as usize;
+        let active = &self.active_words[wstart..wend];
+        let muts = &self.mut_words[wstart..wend];
+        for (wi, &aw) in active.iter().enumerate() {
+            let mut mask = if write { aw } else { aw & muts[wi] };
+            let slot_base = wi * 64;
+            while mask != 0 {
+                let tz = usize::try_from(mask.trailing_zeros()).unwrap_or(0);
+                mask &= mask - 1;
+                let slot = slot_base + tz;
+                if !f(slot, self.loans[lbase + slot]) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Initializes `(cur_init, init_count, mi_row)` from block `b`'s entry `init` state for the
 /// tracked drop-origin locals (`local_to_dl`, `dl_places`).
 fn init_tracked_block<A: Allocator>(
@@ -1086,9 +1216,14 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 let dlw = block_d_in.words();
                 let mut mi_row = Vec::with_capacity_in(dlw, alloc);
                 mi_row.resize(dlw, 0u64);
+                let mut cur_trans = Vec::with_capacity_in(dlw, alloc);
+                cur_trans.resize(dlw, 0u64);
+                let last_dl_mask = if dl % 64 == 0 { u64::MAX } else { (1u64 << (dl % 64)) - 1 };
 
                 // Summarize each reached block's drop-liveness transfer in one forward walk:
                 // `d_in(b) = block_drop_gen(b) | (d_out(b) & block_drop_trans(b))`.
+                // Word-parallel `cur_trans &= mi_row` runs 64 drop-locals per CPU instruction and
+                // commits once per block, avoiding sparse `BlockBits` churn inside the stmt loop.
                 for b in 0..nb {
                     if !init.reached[b] {
                         continue;
@@ -1098,6 +1233,10 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         continue;
                     }
                     let blk = Block(b as u32);
+                    cur_trans.fill(u64::MAX);
+                    if let Some(last) = cur_trans.last_mut() {
+                        *last = last_dl_mask;
+                    }
                     init_tracked_block(
                         flow,
                         &init,
@@ -1114,17 +1253,19 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         while du < drop_uses.len() && drop_uses[du].0 == stmt {
                             let dli = drop_uses[du].1 as usize;
                             du += 1;
-                            if block_drop_trans.get(blk, dli) {
+                            if bits::test(&cur_trans, dli) {
                                 block_d_in.set(blk, dli);
                             }
                         }
                         if let Some(d) = stmt_def(flow, stmt) {
                             let dli = local_to_dl[d.index()];
                             if dli != u32::MAX {
-                                block_drop_trans.clear(blk, dli as usize);
+                                bits::put(&mut cur_trans, dli as usize, false);
                             }
                         }
-                        block_drop_trans.intersect_row_from(blk, &mi_row);
+                        for (t, &m) in cur_trans.iter_mut().zip(mi_row.iter()) {
+                            *t &= m;
+                        }
                         step_tracked_init(
                             flow,
                             &init,
@@ -1136,9 +1277,12 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             |_| {},
                         );
                         if s + 1 < range.end {
-                            block_drop_trans.intersect_row_from(blk, &mi_row);
+                            for (t, &m) in cur_trans.iter_mut().zip(mi_row.iter()) {
+                                *t &= m;
+                            }
                         }
                     }
+                    block_drop_trans.write_row_from(blk, &cur_trans);
                     block_mi_out.write_row_from(blk, &mi_row);
                 }
 
@@ -1224,17 +1368,20 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                 // Record compact half-open `Point` intervals only for `(block, dl)` pairs whose
                 // drop-liveness varies within the block (either `d_out && !drop_trans`, or a
                 // reachable `Drop` in the block while not `block_d_const`).
+                //
+                // Event-driven per-`dli` emission (`O(len + |case3_dls| + events)` instead of
+                // `O(len * |case3_dls|)`): each `dli` evolves independently, so zero-event spans
+                // between its own `(mi_flip | stmt_def | drop_use)` statements collapse in `O(1)`.
+                const EV_FLIP: u8 = 1;
+                const EV_DEF: u8 = 2;
+                const EV_DROP: u8 = 4;
                 let mut raw_intervals: Vec<(u32, u32, u32), A> = Vec::new_in(alloc);
                 let mut case3_mask = Vec::with_capacity_in(dlw, alloc);
                 case3_mask.resize(dlw, 0u64);
                 let mut case3_dls: Vec<u32, A> = Vec::new_in(alloc);
-                let mut open_hi = Vec::with_capacity_in(dl, alloc);
-                open_hi.resize(dl, u32::MAX);
-                let mut mi_flips: Vec<(u32, u32), A> = Vec::new_in(alloc);
+                let mut block_events: Vec<(u32, u32, u8), A> = Vec::new_in(alloc);
                 let mut cur_out = Vec::with_capacity_in(dlw, alloc);
                 cur_out.resize(dlw, 0u64);
-                let mut cur_in = Vec::with_capacity_in(dlw, alloc);
-                cur_in.resize(dlw, 0u64);
 
                 for b in 0..nb {
                     if !init.reached[b] {
@@ -1275,8 +1422,8 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         }
                     }
 
-                    let len = (range.end - range.start) as usize;
-                    mi_flips.clear();
+                    let len = range.end - range.start;
+                    block_events.clear();
                     init_tracked_block(
                         flow,
                         &init,
@@ -1288,7 +1435,13 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                         &mut mi_row,
                     );
                     for i in 0..len {
-                        let stmt = Stmt(range.start + i as u32);
+                        let stmt = Stmt(range.start + i);
+                        if let Some(d) = stmt_def(flow, stmt) {
+                            let dli = local_to_dl[d.index()];
+                            if dli != u32::MAX && bits::test(&case3_mask, dli as usize) {
+                                block_events.push((dli, i, EV_DEF));
+                            }
+                        }
                         step_tracked_init(
                             flow,
                             &init,
@@ -1297,74 +1450,119 @@ pub(crate) fn facts_with_inits<A: Allocator + Copy>(
                             &mut cur_init,
                             &mut init_count,
                             &mut mi_row,
-                            |dli| mi_flips.push((i as u32, dli)),
+                            |dli| {
+                                if bits::test(&case3_mask, dli as usize) {
+                                    block_events.push((dli, i, EV_FLIP));
+                                }
+                            },
                         );
                     }
-
-                    block_d_out.copy_row_into(blk, &mut cur_out);
-                    let mut du_cur = du_end;
-                    for i in (0..len).rev() {
-                        // Undo statement `i`'s flips so `mi_row` holds `mi_in[i]`.
-                        while let Some(&(si, dli)) = mi_flips.last() {
-                            if si != i as u32 {
-                                break;
-                            }
-                            mi_flips.pop();
-                            let d = dli as usize;
-                            let was = bits::test(&mi_row, d);
-                            bits::put(&mut mi_row, d, !was);
-                        }
-                        let s = range.start + i as u32;
-                        let stmt = Stmt(s);
-                        cur_in.copy_from_slice(&cur_out);
-                        if let Some(d) = stmt_def(flow, stmt) {
-                            let dli = local_to_dl[d.index()];
-                            if dli != u32::MAX {
-                                bits::put(&mut cur_in, dli as usize, false);
-                            }
-                        }
-                        bits::intersect_into(&mut cur_in, &mi_row);
-                        while du_cur > du_start && drop_uses[du_cur - 1].0 == stmt {
-                            du_cur -= 1;
-                            bits::put(&mut cur_in, drop_uses[du_cur].1 as usize, true);
-                        }
-
-                        let p_start = s * 2;
-                        let p_mid = p_start + 1;
-                        for &dli in &case3_dls {
-                            let d = dli as usize;
-                            let in_bit = bits::test(&cur_in, d);
-                            let mid_bit = in_bit || bits::test(&cur_out, d);
-                            if mid_bit {
-                                if open_hi[d] == u32::MAX {
-                                    open_hi[d] = p_mid + 1;
-                                }
-                            } else if open_hi[d] != u32::MAX {
-                                raw_intervals.push((dli, p_mid + 1, open_hi[d]));
-                                open_hi[d] = u32::MAX;
-                            }
-                            if in_bit {
-                                if open_hi[d] == u32::MAX {
-                                    open_hi[d] = p_start + 1;
-                                }
-                            } else if open_hi[d] != u32::MAX {
-                                raw_intervals.push((dli, p_start + 1, open_hi[d]));
-                                open_hi[d] = u32::MAX;
-                            }
-                        }
-
-                        for ((dst, &in_w), &m) in
-                            cur_out.iter_mut().zip(cur_in.iter()).zip(mi_row.iter())
-                        {
-                            *dst = in_w & m;
+                    for &(ds, dli) in &drop_uses[du_start..du_end] {
+                        if bits::test(&case3_mask, dli as usize) {
+                            block_events.push((dli, ds.0 - range.start, EV_DROP));
                         }
                     }
+                    block_events.sort_unstable_by_key(|&(dli, idx, _)| (dli, idx));
+
+                    block_d_out.copy_row_into(blk, &mut cur_out);
+                    let mut ev_cursor = 0usize;
                     let b_start_pt = range.start * 2;
                     for &dli in &case3_dls {
+                        while ev_cursor < block_events.len() && block_events[ev_cursor].0 < dli {
+                            ev_cursor += 1;
+                        }
+                        let ev_lo = ev_cursor;
+                        while ev_cursor < block_events.len() && block_events[ev_cursor].0 == dli {
+                            ev_cursor += 1;
+                        }
+                        let ev_hi = ev_cursor;
+
                         let d = dli as usize;
-                        if open_hi[d] != u32::MAX {
-                            raw_intervals.push((dli, b_start_pt, open_hi[d]));
-                            open_hi[d] = u32::MAX;
+                        let mut out_bit = bits::test(&cur_out, d);
+                        let mut mi = bits::test(&mi_row, d);
+                        let mut open_hi = u32::MAX;
+
+                        let close_quiet_span = |lo_i: u32,
+                                                hi_excl: u32,
+                                                out_bit: &mut bool,
+                                                mi: bool,
+                                                open_hi: &mut u32,
+                                                raw: &mut Vec<(u32, u32, u32), A>| {
+                            if lo_i >= hi_excl {
+                                return;
+                            }
+                            let hi_i = hi_excl - 1;
+                            let p_start = (range.start + hi_i) * 2;
+                            let p_mid = p_start + 1;
+                            if !*out_bit {
+                                if *open_hi != u32::MAX {
+                                    raw.push((dli, p_mid + 1, *open_hi));
+                                    *open_hi = u32::MAX;
+                                }
+                            } else if mi {
+                                if *open_hi == u32::MAX {
+                                    *open_hi = p_mid + 1;
+                                }
+                            } else {
+                                if *open_hi == u32::MAX {
+                                    *open_hi = p_mid + 1;
+                                }
+                                raw.push((dli, p_start + 1, *open_hi));
+                                *open_hi = u32::MAX;
+                                *out_bit = false;
+                            }
+                        };
+
+                        let mut k = ev_hi;
+                        let mut hi_excl = len;
+                        while k > ev_lo {
+                            let ev_i = block_events[k - 1].1;
+                            let mut flip_parity = false;
+                            let mut has_def = false;
+                            let mut has_drop = false;
+                            while k > ev_lo && block_events[k - 1].1 == ev_i {
+                                k -= 1;
+                                let flags = block_events[k].2;
+                                if (flags & EV_FLIP) != 0 {
+                                    flip_parity = !flip_parity;
+                                }
+                                if (flags & EV_DEF) != 0 {
+                                    has_def = true;
+                                }
+                                if (flags & EV_DROP) != 0 {
+                                    has_drop = true;
+                                }
+                            }
+                            close_quiet_span(ev_i + 1, hi_excl, &mut out_bit, mi, &mut open_hi, &mut raw_intervals);
+                            if flip_parity {
+                                mi = !mi;
+                            }
+                            let in_bit = (out_bit && !has_def && mi) || has_drop;
+                            let mid_bit = in_bit || out_bit;
+                            let p_start = (range.start + ev_i) * 2;
+                            let p_mid = p_start + 1;
+                            if mid_bit {
+                                if open_hi == u32::MAX {
+                                    open_hi = p_mid + 1;
+                                }
+                            } else if open_hi != u32::MAX {
+                                raw_intervals.push((dli, p_mid + 1, open_hi));
+                                open_hi = u32::MAX;
+                            }
+                            if in_bit {
+                                if open_hi == u32::MAX {
+                                    open_hi = p_start + 1;
+                                }
+                            } else if open_hi != u32::MAX {
+                                raw_intervals.push((dli, p_start + 1, open_hi));
+                                open_hi = u32::MAX;
+                            }
+                            out_bit = in_bit && mi;
+                            hi_excl = ev_i;
+                        }
+                        close_quiet_span(0, hi_excl, &mut out_bit, mi, &mut open_hi, &mut raw_intervals);
+                        if open_hi != u32::MAX {
+                            raw_intervals.push((dli, b_start_pt, open_hi));
                         }
                     }
                 }
@@ -2141,8 +2339,9 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                 long_loans.push((flow.place(row.place).local.index(), loan));
             }
             if !long_loans.is_empty() {
-                let loans_by_local =
-                    Csr::from_iter(flow.locals as usize, long_loans.iter().copied(), alloc);
+                // Keep Tier 1 issuance-independent (consistent with the short-loan cutoff above);
+                // 64-bit `mut_words` still skips all `Shared` loans on every read access in O(1) word ops.
+                let loan_bits = LocalLoanBitTable::new_in(flow, &long_loans, false, alloc);
                 for s in 0..flow.stmts.len() {
                     let stmt = Stmt(s as u32);
                     let p = Point::start(stmt);
@@ -2152,14 +2351,15 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                             return;
                         }
                         let local = flow.place(a.place).local.index();
-                        for &loan in loans_by_local.row(local) {
+                        loan_bits.for_each_candidate(local, a.write, |_, loan| {
                             if conflicts(flow, loan, a, facts.is_active(flow, stmt, loan))
                                 && facts.is_live(flow, p, flow.loan(loan).origin)
                             {
                                 refused = true;
-                                return;
+                                return false;
                             }
-                        }
+                            true
+                        });
                     });
                     if refused {
                         return Ok(TierOne::Refused);
@@ -2277,8 +2477,7 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
             }
 
             if !long_loans.is_empty() {
-                let loans_by_local =
-                    Csr::from_iter(flow.locals as usize, long_loans.iter().copied(), alloc);
+                let loan_bits = LocalLoanBitTable::new_in(flow, &long_loans, false, alloc);
                 let closure_data = if plant == Plant::None && (2..=256).contains(&o)
                     && subset_is_cyclic(&out, o)
                 {
@@ -2314,9 +2513,9 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                             return;
                         }
                         let local = flow.place(a.place).local.index();
-                        for &loan in loans_by_local.row(local) {
+                        loan_bits.for_each_candidate(local, a.write, |_, loan| {
                             if !conflicts(flow, loan, a, facts.is_active(flow, stmt, loan)) {
-                                continue;
+                                return true;
                             }
                             let orig = flow.loan(loan).origin;
                             let oi = orig.index();
@@ -2324,7 +2523,7 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                                 let row = matrix.row(oi);
                                 if row.iter().zip(placeholders.iter()).any(|(&a, &b)| a & b != 0) {
                                     refused = true;
-                                    return;
+                                    return false;
                                 }
                                 let live = live_origins.get_or_insert_with(|| {
                                     let mut live = [0u64; 4];
@@ -2337,18 +2536,18 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                                 });
                                 if row.iter().zip(live.iter()).any(|(&a, &b)| a & b != 0) {
                                     refused = true;
-                                    return;
+                                    return false;
                                 }
-                                continue;
+                                return true;
                             }
                             if reaches_placeholder[oi] != 0 || facts.is_live(flow, p, orig) {
                                 refused = true;
-                                return;
+                                return false;
                             }
                             // Memoize the dead result so each origin is visited at most once
                             // per conflicting statement when using the sparse graph.
                             if out.row(oi).is_empty() || dead_at[oi] == su {
-                                continue;
+                                return true;
                             }
                             epoch += 1;
                             visited_buf.clear();
@@ -2377,12 +2576,13 @@ pub(crate) fn tier_one_with_squaring_steps<A: Allocator + Copy>(
                             }
                             if hit {
                                 refused = true;
-                                return;
+                                return false;
                             }
                             for &v in &visited_buf {
                                 dead_at[v.index()] = su;
                             }
-                        }
+                            true
+                        });
                     });
                     if refused {
                         return Ok(TierOne::Refused);

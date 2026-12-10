@@ -8,12 +8,10 @@ use std::{
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
-use rand::{
-    Rng, RngExt, SeedableRng,
-    rngs::{StdRng, SysRng},
-};
 use rustc_hash::FxHashMap;
 use slab::Slab;
+
+use crate::rng::{LocalRng, Rng};
 
 use crate::{
     Duration, INITIAL_MTU, Instant, MAX_CID_SIZE, MIN_INITIAL_SIZE, RESET_TOKEN_SIZE, ResetToken,
@@ -41,7 +39,7 @@ use crate::{
 /// This object performs no I/O whatsoever. Instead, it consumes incoming packets and
 /// connection-generated events via `handle` and `handle_event`.
 pub struct Endpoint {
-    rng: StdRng,
+    rng: LocalRng,
     index: ConnectionIndex,
     connections: Slab<ConnectionMeta>,
     local_cid_generator: Box<dyn ConnectionIdGenerator>,
@@ -75,9 +73,8 @@ impl Endpoint {
     ) -> Self {
         Self {
             rng: match rng_seed.or(config.rng_seed) {
-                Some(seed) => StdRng::from_seed(seed),
-                None => StdRng::try_from_rng(&mut SysRng)
-                    .expect("failed to seed random number generator from system"),
+                Some(seed) => LocalRng::from_seed(seed),
+                None => LocalRng::from_os(),
             },
             index: ConnectionIndex::default(),
             connections: Slab::new(),
@@ -179,7 +176,7 @@ impl Endpoint {
                 }
                 // Negotiate versions
                 Header::VersionNegotiate {
-                    random: self.rng.random::<u8>() | 0x40,
+                    random: self.rng.next_u8() | 0x40,
                     src_cid: dst_cid,
                     dst_cid: src_cid,
                 }
@@ -290,7 +287,7 @@ impl Endpoint {
             max_padding_len
         } else {
             self.rng
-                .random_range(IDEAL_MIN_PADDING_LEN..max_padding_len)
+                .gen_range_usize(IDEAL_MIN_PADDING_LEN..max_padding_len)
         };
         buf.reserve(padding_len + RESET_TOKEN_SIZE);
         buf.resize(padding_len, 0);

@@ -63,6 +63,7 @@ use crate::compile_stats::{CompileTopStats, format_top_fn_tables};
 use crate::engine_check::{Standing, StoreMapped, check_for_start};
 use crate::engine_records::EngineRecords;
 use crate::engine_start::{RunProcs, StartError, body_ids, end_procs, start_facts, write_start_profile};
+use crate::git_replay::{CommandReplay, ReplayCommandKind, ReplayVerdict};
 use crate::guarded::format_into;
 use crate::graph::TargetTriple;
 use crate::job_texts::ProcsByNeed as _;
@@ -72,7 +73,12 @@ use crate::{CliError, run_names, run_package};
 use assemble::{assemble_export_rows, emit_tls_specials_if_row_present};
 use error::{Ignore, box_err, owned_fmt};
 use jit::{build_jit_program, print_jit_summary};
-use link::{DeltaLinkReport, OutputIoWorkerError, link_export_program, write_export_outputs, write_export_outputs_slices_send};
+use link::{
+    DeltaLinkReport, EmittedOverlay, OutputIoWorkerError, emit_bzov01_overlay_for_program,
+    link_export_program, select_incremental_layout, write_export_outputs,
+    write_export_outputs_slices_send,
+};
+pub(crate) use link::SLOTS_SIDECAR_SUFFIX;
 use lto::run_export_lto_phase;
 use walk::{
     ExportWalkCounts, WalkInputs, WalkState, entry_of_roots, report_unbuilt_stubs,
@@ -226,22 +232,51 @@ pub(crate) fn command(
         return Err(CliError::Usage("--bundle requires the Unix host launcher and cannot be combined with --aot-experimental"));
     }
     let mode = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+    if mode == BuildMode::JitOnCall && flags.lto_mode.is_some() {
+        return Err(CliError::Usage(
+            "`--lto` requires standalone AOT mode (`--emit=standalone` or `--aot-experimental`)",
+        ));
+    }
     for &target in flags.targets().iter().skip(1) {
-        select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+        let m = select_build_mode(target, flags.jit, flags.aot_experimental, flags.release)?;
+        if m == BuildMode::JitOnCall && flags.lto_mode.is_some() {
+            return Err(CliError::Usage(
+                "`--lto` requires standalone AOT mode (`--emit=standalone` or `--aot-experimental`)",
+            ));
+        }
     }
     if !flags.quiet {
         crate::print_blaze_version(cx, out)?;
-        if flags.aot_experimental {
+        if flags.emit.is_none() && (flags.aot_experimental || flags.compile_all || flags.bundle) {
+            let preferred = if flags.aot_experimental {
+                "--emit=standalone"
+            } else if flags.compile_all {
+                "--emit=precompiled"
+            } else {
+                "--emit=bundle"
+            };
             err.line(
                 cx,
-                "note: `--aot-experimental` compiles an experimental standalone binary ahead-of-time; use `--jit` (primary slot-based JIT + persisted PGO) for normal builds and iteration",
+                format_args!(
+                    "note: prefer `blaze build {preferred}` (or `blaze eval 'crates...build(.{{ emit: ... }})'` for multi-crate pipelines)"
+                ),
             )?;
-            if flags.release {
-                err.line(
-                    cx,
-                    "warning: `--release` is redundant with `--aot-experimental` (`--aot-experimental` already emits PGO/opt-optimized standalone binaries)",
-                )?;
-            }
+        }
+        if flags.aot_experimental && flags.release && flags.emit.is_none() {
+            err.line(
+                cx,
+                "warning: `--release` is redundant with `--aot-experimental` (use `--emit=standalone --release` or `emit: Standalone { link: Full }`)",
+            )?;
+        }
+        if flags.aot_experimental
+            && flags.release
+            && !flags.incremental_link
+            && !matches!(flags.link_mode, Some(blaze_api::LinkMode::Incremental))
+        {
+            err.line(
+                cx,
+                "note: `--release` selects compact zero-overhead direct-call AOT layout (pass `--incremental-link` or `--emit=standalone:incremental` to retain padded-slot incremental patching)",
+            )?;
         }
     }
     let select = run_package::Select { test_packages: packages.as_slice(), ..flags.select };
@@ -313,6 +348,17 @@ fn build_target(
     let started_ns = phases.now();
     let stats = flags.stats;
     let multi = shared_store.is_some();
+    // A standalone artifact carries no live launcher/store references. Its PGO and checked
+    // inputs are included after standing has opened and validated their current snapshots.
+    let replay = if mode == BuildMode::StandaloneAot
+        && flags.emit_stream_bundle.is_none()
+        && !multi
+        && flags.output.is_some()
+    {
+        CommandReplay::open(cx, args, fs, env, host, rng, flags, ReplayCommandKind::Build)
+    } else {
+        None
+    };
     let view = flags.view.unwrap_or(blaze_report::frame::plain::View::Person);
     let status_every = flags.status_every.map(|s| core::time::Duration::from_secs(u64::from(s.get())));
     let line = crate::run_line::LineOpts::from_env(env, err, flags.color, blaze_screen::Command::Build, view, status_every.is_some())?;
@@ -375,7 +421,35 @@ fn build_target(
                     Ok(Status::OK)
                 }
                 BuildMode::StandaloneAot => {
-                    let summary = export_program(cx, standing, &picked, fs, output_flag, target, flags.opt_all, flags.pgo_profile, started_ns, phases, bg)?;
+                    let link_mode = if flags.incremental_link {
+                        blaze_api::LinkMode::Incremental
+                    } else {
+                        flags.link_mode.unwrap_or_else(|| {
+                            blaze_api::LinkMode::default_for_profile(if flags.release {
+                                blaze_api::Profile::Release
+                            } else {
+                                blaze_api::Profile::Dev
+                            })
+                        })
+                    };
+                    let incremental_layout = match link_mode {
+                        blaze_api::LinkMode::Incremental => select_incremental_layout(false, true),
+                        blaze_api::LinkMode::Full => select_incremental_layout(true, false),
+                    };
+                    let lto_mode = flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin);
+                    let replay = replay.map(|replay| replay.with_workers(standing.workers));
+                    let Some(summary) = export_program(
+                        cx, standing, &picked, fs, output_flag, target, flags.opt_all,
+                        incremental_layout, link_mode, lto_mode, flags.pgo_profile, started_ns,
+                        phases, bg, replay.as_ref(),
+                    )? else {
+                        write_start_profile(cx, root, phases, frame)?;
+                        watch.see(blaze_screen::Step::Says);
+                        if !flags.quiet && let Some(output) = output_flag {
+                            out.line(cx, format_args!("built {output} (replayed)"))?;
+                        }
+                        return Ok(Status::OK);
+                    };
                     if let Some(bundle_dir) = bundle_dir {
                         emit_built_stream_bundle(cx, fs, bundle_dir, &picked, target, summary.output, flags.quiet, out, frame, heap)?;
                     }
@@ -485,6 +559,8 @@ struct ExportSummary<'f> {
     shared_front_stats: SharedLazyFrontStats,
     completeness: completeness::Stats,
     eager_target_bodies_skipped: usize,
+    bodies_checked: usize,
+    bodies_skipped_unreachable: usize,
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
@@ -557,19 +633,25 @@ fn load_export_pgo<D: blaze_core::Driver>(
     }))
 }
 
-/// Runs Lane A (whole-program reachability walk + codegen) and Lane B (target-package
-/// completeness drain) concurrently over one shared `SharedLazyFront` singleflight cache,
-/// joining Lane B before returning so no target type/borrow error can slip past linking.
+/// Runs Lane A (whole-program reachability walk + codegen) and, under
+/// [`crate::engine_check::CheckDemand::AllWorkspaceBodies`], Lane B (target-package completeness
+/// drain) concurrently over one shared `SharedLazyFront` singleflight cache. Under
+/// [`crate::engine_check::CheckDemand::ReachableFromEntry`] (default for `blaze build`), Lane A
+/// already checks every body reachable from `run_roots` (`main`, `#[start]`, `#[no_mangle]`,
+/// `#[export_name]`, `#[used]`, `#[global_allocator]`, `#[panic_handler]`), skipping dead bodies.
 fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
     walk_inputs: &WalkInputs<'r, 'f, 'p, 'n, 's>,
     walk_state: &mut WalkState<'a, 'm, 'n, D>,
     package: &'r str,
     defer_target_bodies: bool,
+    demand: crate::engine_check::CheckDemand<'r>,
     err: &'r Out,
 ) -> Result<(completeness::Stats, u64), CliError> {
     let cx = walk_inputs.cx;
     let heap = walk_inputs.heap;
     let completeness_error = |shown| box_err(ExportCliError::Completeness { shown }, heap);
+    let drain_all_target_bodies =
+        defer_target_bodies && matches!(demand, crate::engine_check::CheckDemand::AllWorkspaceBodies);
     let drain = completeness::Drain {
         root: walk_inputs.root,
         crates: walk_inputs.crates,
@@ -579,10 +661,10 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
         err,
         heap,
     };
-    let overlap = defer_target_bodies && cx.workers() > 1;
+    let overlap = drain_all_target_bodies && cx.workers() > 1;
     // The runner is coordinator-owned. Resolve it only for a graph with proc macros,
     // then lend the same answer to the walk and the drain.
-    let runner = if defer_target_bodies {
+    let runner = if drain_all_target_bodies {
         walk_inputs.list.macros().next().map(|_| walk_inputs.maker_procs.procs())
     } else {
         None
@@ -619,7 +701,7 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
         (completeness, walk_result)
     } else {
         let walk_result = run_export_walk_phase(walk_inputs, walk_state);
-        let completeness = if defer_target_bodies {
+        let completeness = if drain_all_target_bodies {
             let drained = match runner {
                 Some(runner) => {
                     let supplied = crate::job_texts::MadeOnce::new(|| runner);
@@ -661,17 +743,165 @@ fn run_walk_and_completeness<'r, 'f, 'p, 'n, 's, 'a, 'm, D: blaze_core::Driver>(
 #[expect(clippy::too_many_arguments, reason = "build pipeline entry: each argument one handle or selected option")]
 fn export_program<'f>(
     cx: &Cx,
+    standing: Standing<'f, '_>,
+    picked: &run_package::Program<'f>,
+    fs: &Fs,
+    output_flag: Option<&str>,
+    target: TargetTriple,
+    opt_all: bool,
+    incremental_layout: blaze_export::IncrementalLayoutConfig,
+    link_mode: blaze_api::LinkMode,
+    lto_mode: blaze_api::LtoMode,
+    pgo_profile: Option<&str>,
+    started_at: bstd::clock::Instant,
+    phases: &mut Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+    replay: Option<&CommandReplay>,
+) -> Result<Option<ExportSummary<'f>>, CliError> {
+    match export_program_core(
+        cx,
+        standing,
+        picked,
+        fs,
+        output_flag,
+        target,
+        opt_all,
+        lto_mode,
+        pgo_profile,
+        started_at,
+        phases,
+        watch,
+        replay,
+        ExportOutputMode::Link { incremental_layout, link_mode },
+    )? {
+        ExportOutcome::Linked(summary) => Ok(Some(summary)),
+        ExportOutcome::Replayed => Ok(None),
+        ExportOutcome::Overlay(_) => Err(CliError::Text { what: "unexpected overlay outcome in link mode" }),
+    }
+}
+
+/// Overlay emission parameters for `blaze patch`.
+pub(crate) struct OverlayEmitRequest<'a> {
+    pub(crate) target_bin: &'a str,
+    pub(crate) slots_path: &'a str,
+    pub(crate) overlay_out: &'a str,
+    pub(crate) activate_got: bool,
+}
+
+/// Checks the workspace, compiles only dirty functions against the warm store, and emits a
+/// `BZOV01` GOT-overlay for `req.target_bin`. Returns `Ok(None)` if workspace typecheck failed
+/// with reported diagnostics.
+#[expect(clippy::too_many_arguments, reason = "top-level overlay command bridge over explicit capabilities")]
+pub(crate) fn emit_overlay_for_workspace(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    rng: &mut bstd::rng::Rng,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    flags: &crate::Flags<'_>,
+    select: run_package::Select<'_>,
+    req: OverlayEmitRequest<'_>,
+) -> Result<Result<EmittedOverlay, Status>, CliError> {
+    let target = flags.target_triple()?;
+    let started_ns = phases.now();
+    let scope = crate::engine_check::StartScope::Export(select);
+    check_for_start(
+        cx,
+        Some(args),
+        fs,
+        env,
+        net,
+        host,
+        rng,
+        err,
+        err,
+        phases,
+        heap,
+        flags,
+        true,
+        scope,
+        None,
+        None,
+        |standing, phases, _rng| {
+            let (root, frame) = (standing.checkout, standing.frame);
+            if let Some(status) = crate::engine_check::check_blocks_start(
+                standing.errors,
+                standing.failures,
+                standing.status,
+                true,
+            ) {
+                write_start_profile(cx, root, phases, frame)?;
+                return Ok(Err(status));
+            }
+            let select = run_package::Select { member: standing.member, ..select };
+            let picked = match standing.picked {
+                Some(picked) => picked,
+                None => run_package::pick(cx, root, select, frame)?,
+            };
+            crate::check_cancelled()?;
+            match export_program_core(
+                cx,
+                standing,
+                &picked,
+                fs,
+                Some(req.target_bin),
+                target,
+                flags.opt_all,
+                flags.lto_mode.unwrap_or(blaze_api::LtoMode::Thin),
+                flags.pgo_profile,
+                started_ns,
+                phases,
+                &blaze_screen::Unwatched,
+                None,
+                ExportOutputMode::Overlay {
+                    target_bin: req.target_bin,
+                    slots_path: req.slots_path,
+                    overlay_out: req.overlay_out,
+                    activate_got: req.activate_got,
+                },
+            )? {
+                ExportOutcome::Overlay(report) => Ok(Ok(report)),
+                ExportOutcome::Linked(_) | ExportOutcome::Replayed => {
+                    Err(CliError::Text { what: "unexpected link outcome in overlay mode" })
+                }
+            }
+        },
+    )
+}
+
+enum ExportOutputMode<'a> {
+    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode },
+    Overlay { target_bin: &'a str, slots_path: &'a str, overlay_out: &'a str, activate_got: bool },
+}
+
+enum ExportOutcome<'f> {
+    Linked(ExportSummary<'f>),
+    Replayed,
+    Overlay(EmittedOverlay),
+}
+
+#[expect(clippy::too_many_arguments, reason = "build pipeline core: each argument one handle or selected option")]
+fn export_program_core<'f>(
+    cx: &Cx,
     mut standing: Standing<'f, '_>,
     picked: &run_package::Program<'f>,
     fs: &Fs,
     output_flag: Option<&str>,
     target: TargetTriple,
     opt_all: bool,
+    lto_mode: blaze_api::LtoMode,
     pgo_profile: Option<&str>,
     started_at: bstd::clock::Instant,
     phases: &mut Phases,
     watch: &(dyn blaze_screen::Watch + Sync),
-) -> Result<ExportSummary<'f>, CliError> {
+    replay: Option<&CommandReplay>,
+    output_mode: ExportOutputMode<'_>,
+) -> Result<ExportOutcome<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
     let link_platform = crate::native_image::link_platform(target);
     let Some(platform) = link_platform.export_platform() else {
@@ -868,7 +1098,7 @@ fn export_program<'f>(
         None,
         heap.alloc(),
     );
-    let codes = HomeCodeStore::new(lent);
+    let codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     // Whole-program reachability closure from all roots (entry, C-called Rust exports, personality,
     // and Rust `.init_array` / `__mod_init_func` initializer statics). Seed roots in deterministic
@@ -886,6 +1116,45 @@ fn export_program<'f>(
     let persisted_pgo = load_export_pgo(lent, build_shape, prefetched_ext_pgo.as_deref(), &mut dep_typed_program, heap)?;
     drop(prefetched_ext_pgo);
     let closed_crates_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
+    let pending_replay = if let Some(replay) = replay
+        && let ExportOutputMode::Link { incremental_layout, .. } = output_mode
+        && native_export.image.is_none()
+        && native_export.exports.is_empty()
+        && native_export.items.is_empty()
+        && native_export.inits.is_empty()
+        && cfg!(unix)
+    {
+        let output = std::path::Path::new(output_path);
+        let lto_mode_byte: u8 = match lto_mode {
+            blaze_api::LtoMode::Thin => 0,
+            blaze_api::LtoMode::Full => 1,
+        };
+        let mut frozen = blaze_ids::Hasher::new("blaze-cli git replay export inputs 2");
+        frozen
+            .update(today.certificate.bytes())
+            .update(&closed_crates_digest)
+            .update(&build_shape.0)
+            .update(&[u8::from(incremental_layout.enabled), lto_mode_byte])
+            .update(&incremental_layout.min_slot_cap.to_le_bytes())
+            .update(&incremental_layout.overflow_pool_bytes.to_le_bytes())
+            .opt_part(persisted_pgo.as_deref());
+        let frozen = frozen.finish().0;
+        match replay.probe(&frozen) {
+            ReplayVerdict::Hit(key, receipt) => {
+                crate::check_cancelled()?;
+                if link::with_output_lock(cx, fs, output_path, heap, || {
+                    replay.materialize(&receipt, output)
+                }) {
+                    return Ok(ExportOutcome::Replayed);
+                }
+                Some((replay, key, output, frozen))
+            }
+            ReplayVerdict::Miss(key) => Some((replay, key, output, frozen)),
+            ReplayVerdict::Bypass(_) => None,
+        }
+    } else {
+        None
+    };
     let export_verified_id = blaze_ids::ContentId::of(EXPORT_VERIFIED_DOMAIN, &today.name.id().0);
     let mut verified = crate::test_cache::VerifiedCache::new(heap.alloc());
     verified
@@ -978,6 +1247,7 @@ fn export_program<'f>(
             &mut walk_state,
             picked.package,
             standing.defer_target_bodies,
+            standing.demand,
             standing.err,
         )?
     };
@@ -1045,6 +1315,7 @@ fn export_program<'f>(
         &builder,
         isa,
         opt_all,
+        lto_mode,
         maker_entry,
         roots.maker_start,
         roots.entry,
@@ -1178,6 +1449,25 @@ fn export_program<'f>(
         heap,
     )?;
     let edge_cache_hits = walk.edge_cache_hits();
+    let walked_target_bodies = if standing.defer_target_bodies {
+        let crate_count = blaze_world::crate_list::CrateGraph::len(list);
+        let mut walked_target_items: blaze_own::Vec<blaze_typeck::ItemKey, _> = blaze_own::Vec::new_in(alloc);
+        for row in 0..walk.len() {
+            let item = walk.tabled(row);
+            let b = item.0.to_be_bytes();
+            let prefix = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+            if (0..crate_count).any(|at| {
+                list.member(at) && list.package(at) == picked.package && list.key(at).prefix() == prefix
+            }) {
+                walked_target_items.push(item);
+            }
+        }
+        walked_target_items.sort_unstable();
+        walked_target_items.dedup();
+        walked_target_items.len()
+    } else {
+        0
+    };
     drop(walk);
     let has_late_tls = !assembled.late_tls_program_roots.is_empty() || !assembled.late_tls_toolchain_roots.is_empty();
     if has_late_tls {
@@ -1211,6 +1501,43 @@ fn export_program<'f>(
 
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
+    let (incremental_layout, link_mode) = match output_mode {
+        ExportOutputMode::Link { incremental_layout, link_mode } => (incremental_layout, link_mode),
+        ExportOutputMode::Overlay { target_bin, slots_path, overlay_out, activate_got } => {
+            let emitted = emit_bzov01_overlay_for_program(
+                cx,
+                fs,
+                standing.workers,
+                platform,
+                target_bin,
+                slots_path,
+                overlay_out,
+                activate_got,
+                &program_in,
+                link_began,
+                phases,
+                frame,
+                heap,
+            )?;
+            drop(assembled);
+            drop(outcomes);
+            if lent.needs_commit() || has_late_tls {
+                checkpoint_export_roots(
+                    lent,
+                    &today,
+                    builder.toolchain,
+                    &mut codes,
+                    &maker.typing().kept,
+                    dep_typed_program.as_slice(),
+                    dep_typed_toolchain.as_slice(),
+                    lto_phase.lto_touched_keys.as_slice(),
+                    heap,
+                )?;
+            }
+            drop(codes);
+            return Ok(ExportOutcome::Overlay(emitted));
+        }
+    };
     let linked = link_export_program(
         cx,
         fs,
@@ -1219,8 +1546,10 @@ fn export_program<'f>(
         platform,
         output_path,
         &program_in,
+        incremental_layout,
         export_workers,
         link_began,
+        link_mode,
         phases,
         watch,
         frame,
@@ -1330,7 +1659,29 @@ fn export_program<'f>(
         link_times: phase_times.link_times,
     });
     phases.top_compile = top_stats.filter(|t| !t.is_empty());
-    Ok(ExportSummary {
+    // LinkedExport retains the same output lock used by normal publishing and replay, so the
+    // bytes stored here belong to this completed export even with another writer to -o.
+    if let Some((replay, key, output, frozen)) = pending_replay {
+        replay.store_build(key, output, &frozen);
+    }
+    let shared_front_stats = shared_front.stats();
+    let (bodies_checked, bodies_skipped_unreachable) = if standing.defer_target_bodies {
+        if matches!(standing.demand, crate::engine_check::CheckDemand::AllWorkspaceBodies) {
+            let drained = completeness.claimed_and_typed.saturating_add(completeness.reused);
+            let checked = (standing.bodies_checked as usize)
+                .saturating_add((shared_front_stats.typed_misses as usize).max(drained));
+            (checked, standing.bodies_skipped_unreachable as usize)
+        } else {
+            let target_skipped =
+                (standing.eager_target_bodies_skipped as usize).saturating_sub(walked_target_bodies);
+            let checked = (standing.bodies_checked as usize)
+                .saturating_add((shared_front_stats.typed_misses as usize).max(walked_target_bodies));
+            (checked, (standing.bodies_skipped_unreachable as usize).saturating_add(target_skipped))
+        }
+    } else {
+        (standing.bodies_checked as usize, standing.bodies_skipped_unreachable as usize)
+    };
+    Ok(ExportOutcome::Linked(ExportSummary {
         output: output_path,
         exported: linked.exported,
         data_count,
@@ -1345,10 +1696,12 @@ fn export_program<'f>(
         lto_hot,
         delta_report: linked.delta_report,
         phase_times,
-        shared_front_stats: shared_front.stats(),
+        shared_front_stats,
         completeness,
         eager_target_bodies_skipped: standing.eager_target_bodies_skipped as usize,
-    })
+        bodies_checked,
+        bodies_skipped_unreachable,
+    }))
 }
 
 /// Formats the per-phase wall-clock summary line (and optional peak RSS / footprint in MiB).
@@ -1394,9 +1747,11 @@ fn format_lto_phases_line(out: &mut impl fmt::Write, t: ExportLtoTimes) {
     let direct_total = t.direct_isel_hits.saturating_add(t.direct_isel_unsupported);
     let _ = write!(
         out,
-        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
+        "lto phases: bfs={bfs_ms}ms pgo={pgo_ms}ms inline={inline_ms}ms prep={prep_ms}ms emit={emit_ms}ms (lir_hit={}/{lir_total} emit_hit={}/{emit_total} lto_thin_cache_hits={} lto_thin_recompiled={} hot_opt={} mid_opt={} cold_fast={} direct_isel={}/{direct_total} lir_dedup={})",
         t.lir_hits,
         t.emit_hits,
+        t.lto_thin_cache_hits,
+        t.lto_thin_recompiled,
         t.hot_pgo_opt_bodies,
         t.mid_opt_bodies,
         t.cold_fast_bodies,
@@ -1479,7 +1834,7 @@ fn print_summary(
         err.line(
             cx,
             format_args!(
-                "build stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} edge_hits={} unkeyed={} lto={} inlined={} hot={} bytes={} wall={}ms",
+                "build stats: functions={} folded={} stubs={} data={} tls={} compiled={} cached={} edge_hits={} unkeyed={} lto={} inlined={} hot={} bodies_checked={} bodies_skipped_unreachable={} bytes={} wall={}ms",
                 summary.exported.functions,
                 summary.exported.folded,
                 summary.stubs,
@@ -1492,6 +1847,8 @@ fn print_summary(
                 summary.lto_bodies,
                 summary.lto_inlined,
                 summary.lto_hot,
+                summary.bodies_checked,
+                summary.bodies_skipped_unreachable,
                 summary.exported.len,
                 wall_ms
             ),

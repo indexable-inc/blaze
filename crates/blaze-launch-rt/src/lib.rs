@@ -62,6 +62,8 @@
 )]
 
 pub mod arch;
+#[cfg(unix)]
+pub mod bundle_native;
 pub mod code_unwind;
 #[cfg(unix)]
 pub mod control;
@@ -77,6 +79,8 @@ pub(crate) mod libc_interpose;
 pub mod native_lib;
 #[cfg(unix)]
 pub mod observe;
+#[cfg(unix)]
+pub mod overlay;
 pub mod poll;
 #[cfg(unix)]
 pub mod records;

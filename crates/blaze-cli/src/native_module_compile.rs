@@ -2613,6 +2613,29 @@ pub(crate) enum SelfCompileError {
     Failed(std::string::String),
 }
 
+pub(crate) fn single_flight_proc_macro<T>(
+    store: &Path,
+    key: &str,
+    mut probe: impl FnMut() -> Result<Option<T>, SelfCompileError>,
+    compile: impl FnOnce() -> Result<T, SelfCompileError>,
+) -> Result<T, SelfCompileError> {
+    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight};
+
+    let flight = OsSingleFlight::new(store.to_path_buf(), Default::default());
+    let flight_key = FlightKey {
+        kind: FlightKind::ProcMacroKey,
+        digest: ContentId::of("blaze-cli proc macro flight 1", key.as_bytes()).0,
+    };
+    flight.execute_or_wait(
+        flight_key,
+        || probe().map_err(FlightRunError::Compile),
+        || compile().map_err(FlightRunError::Compile),
+    ).map_err(|error| match error {
+        FlightRunError::Compile(error) => error,
+        FlightRunError::Flight(error) => SelfCompileError::StoreError(error.to_string()),
+    })
+}
+
 impl SelfCompileError {
     pub(crate) fn is_tier2(&self) -> bool {
         matches!(self, SelfCompileError::Tier2Unsupported { .. })
@@ -2925,31 +2948,6 @@ fn ensure_build_script_unit(
         return Ok(std::string::String::from(cached.as_str()));
     }
 
-    let built = compile_unit_to_native(
-        cx,
-        clock,
-        store,
-        graph,
-        lock,
-        checkout,
-        members,
-        producers,
-        heap,
-        dep_probes.with_expected(frozen_probes),
-        slot,
-        None,
-        script_id,
-        CompileMode::BuildScript,
-        depth,
-    )?;
-
-    if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
-        revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
-    }
-    if let Some(wave) = dep_probes.wave {
-        wave.verify_linux_native_run_unchanged(host, heap.alloc())?;
-    }
-
     let mut id_text = std::string::String::new();
     let _ = writeln!(id_text, "{}", script_unit::NATIVE_BOOTSTRAP_HEADER);
     let _ = writeln!(id_text, "name {}", unit.name.as_str());
@@ -2969,10 +2967,43 @@ fn ensure_build_script_unit(
     let _ = writeln!(id_text, "{}", script_unit::NATIVE_SELF_LINE);
 
     let key = sha256_hex(id_text.as_bytes());
-    let bin_sha256 = sha256_hex(&built.bytes);
-    publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
-        .map_err(|e| std::format!("{e}"))?;
-    Ok(bin_sha256)
+    use crate::single_flight::{FlightKey, FlightKind, FlightRunError, OsSingleFlight};
+    let flight = OsSingleFlight::new(store.to_path_buf(), Default::default());
+    let flight_key = FlightKey {
+        kind: FlightKind::ScriptKey,
+        digest: ContentId::of("blaze-cli build script flight 1", key.as_bytes()).0,
+    };
+    let record = store.join("build-script/modules").join(&key);
+    flight.execute_or_wait(
+        flight_key,
+        || {
+            if std::fs::read_to_string(record.join("identity")).as_deref().ok() != Some(id_text.as_str())
+                || !record.join("script.bin").is_file()
+            {
+                return Ok(None);
+            }
+            Ok(std::fs::read_to_string(record.join("bin-sha256")).ok().map(|digest| digest.trim().to_owned()))
+        },
+        || (|| -> Result<_, SelfCompileError> {
+            let built = compile_unit_to_native(
+                cx, clock, store, graph, lock, checkout, members, producers, heap,
+                dep_probes.with_expected(frozen_probes), slot, None, script_id, CompileMode::BuildScript, depth,
+            )?;
+            if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+                revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+            }
+            if let Some(wave) = dep_probes.wave {
+                wave.verify_linux_native_run_unchanged(host, heap.alloc())?;
+            }
+            let bin_sha256 = sha256_hex(&built.bytes);
+            publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
+                .map_err(|e| std::format!("{e}"))?;
+            Ok(bin_sha256)
+        })().map_err(FlightRunError::Compile),
+    ).map_err(|error| match error {
+        FlightRunError::Compile(error) => error,
+        FlightRunError::Flight(error) => SelfCompileError::StoreError(error.to_string()),
+    })
 }
 
 #[expect(clippy::too_many_arguments, reason = "recursive native proc-macro dependency compilation")]
@@ -3079,51 +3110,60 @@ fn ensure_proc_macro_unit(
     let pm_key = blaze_proc_macro::hook::crate_key(&mod_key);
     let record = match existing {
         Ok(rec) => rec,
-        Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
-            let built = compile_unit_to_native(
-                cx,
-                clock,
-                store,
-                graph,
-                lock,
-                checkout,
-                members,
-                producers,
-                heap,
-                dep_probes.with_expected(frozen_probes),
-                slot,
-                None,
-                pm_id,
-                CompileMode::ProcMacro,
-                depth,
-            )?;
-            if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
-                revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
-            }
-            if let Some(wave) = dep_probes.wave {
-                wave.verify_linux_native_run_unchanged(crate::graph::TRIPLE, heap.alloc())?;
-            }
-            let module_sha256 = sha256_hex(&built.bytes);
-            publish_proc_macro_module(
-                store,
-                &mod_key,
-                &id_text,
-                &built.bytes,
-                &module_sha256,
-                &built.macros,
-                PROC_MACRO_DECLS_GLOBAL,
-                built.safety,
-            )
-            .map_err(|e| std::format!("{e}"))?;
-            identity
-                .with_id(|id| blaze_proc_macro::module::read_module(store, id))
-                .map_err(|e| {
-                    std::format!(
-                        "reading newly published proc-macro dep {} {}: {e}",
-                        identity.package, identity.version
-                    )
-                })?
-        }
+        Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => single_flight_proc_macro(
+            store,
+            &mod_key,
+            || match identity.with_id(|id| blaze_proc_macro::module::read_module(store, id)) {
+                Ok(record) => Ok(Some(record)),
+                Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => Ok(None),
+                Err(error) => Err(SelfCompileError::StoreError(std::format!("reading proc-macro dep {mod_key}: {error}"))),
+            },
+            || {
+                let built = compile_unit_to_native(
+                    cx,
+                    clock,
+                    store,
+                    graph,
+                    lock,
+                    checkout,
+                    members,
+                    producers,
+                    heap,
+                    dep_probes.with_expected(frozen_probes),
+                    slot,
+                    None,
+                    pm_id,
+                    CompileMode::ProcMacro,
+                    depth,
+                )?;
+                if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
+                    revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
+                }
+                if let Some(wave) = dep_probes.wave {
+                    wave.verify_linux_native_run_unchanged(crate::graph::TRIPLE, heap.alloc())?;
+                }
+                let module_sha256 = sha256_hex(&built.bytes);
+                publish_proc_macro_module(
+                    store,
+                    &mod_key,
+                    &id_text,
+                    &built.bytes,
+                    &module_sha256,
+                    &built.macros,
+                    PROC_MACRO_DECLS_GLOBAL,
+                    built.safety,
+                )
+                .map_err(|e| std::format!("{e}"))?;
+                identity
+                    .with_id(|id| blaze_proc_macro::module::read_module(store, id))
+                    .map_err(|e| {
+                        SelfCompileError::StoreError(std::format!(
+                            "reading newly published proc-macro dep {} {}: {e}",
+                            identity.package, identity.version
+                        ))
+                    })
+            },
+        )?,
         Err(e) => {
             return Err(SelfCompileError::Failed(std::format!(
                 "reading proc-macro dep {} {}: {e}",
@@ -5448,11 +5488,30 @@ const NATIVE_ASSEMBLE_CHUNK_SIZE: usize = 32;
 const NATIVE_ASSEMBLE_WORKER_FRAME: usize = 1 << 30;
 const NATIVE_ASSEMBLE_WORKER_RESET: usize = 128 << 20;
 const NATIVE_ASSEMBLE_WORKER_KEEP: usize = 8 << 20;
-/// Virtual reservation for each parallel native-assemble worker's per-row scratch frame (reset per
-/// position-bearing row, trimmed above [`NATIVE_ASSEMBLE_ROW_TRIM`]; Rule 18).
+/// Virtual reservation for each parallel native-assemble worker's per-row scratch frame (reset
+/// and trimmed to [`NATIVE_ASSEMBLE_ROW_KEEP`] on scope exit via [`with_item_frame`]; Rule 18).
 const NATIVE_ASSEMBLE_ROW_FRAME: usize = 256 << 20;
-const NATIVE_ASSEMBLE_ROW_TRIM: usize = 8 << 20;
 const NATIVE_ASSEMBLE_ROW_KEEP: usize = 2 << 20;
+
+/// Runs one per-item scratch step borrowing `frame` and deterministically resets + trims
+/// committed pages to [`NATIVE_ASSEMBLE_ROW_KEEP`] on scope exit (including early returns, `?`
+/// error paths, and unwinds) via [`Frame::with_reset`].
+fn with_item_frame<R>(frame: &mut Frame, body: impl FnOnce(&Frame) -> R) -> R {
+    frame.with_reset(NATIVE_ASSEMBLE_ROW_KEEP, body)
+}
+
+/// Runs one worker batch borrowing `worker_frame` (so worker state such as `P::Worker<'_>`
+/// cannot escape the batch), then deterministically resets and trims the frame to
+/// [`NATIVE_ASSEMBLE_WORKER_KEEP`] on drop via [`Frame::with_reset`].
+fn with_worker_frame_batch<R>(
+    frame: Option<&mut Frame>,
+    body: impl FnOnce(Option<&Frame>) -> R,
+) -> R {
+    match frame {
+        Some(frame) => frame.with_reset(NATIVE_ASSEMBLE_WORKER_KEEP, |wf| body(Some(wf))),
+        None => body(None),
+    }
+}
 /// Number of independent lock shards in [`SharedNativePosCache`] (power of two).
 const NATIVE_POS_CACHE_SHARDS: usize = 16;
 
@@ -5856,39 +5915,35 @@ fn step_native_assemble_chunk<'w, 'r, 'a, P: NativePosSource>(
             continue;
         };
         let res = if let Some(rf) = row_frame.as_deref_mut() {
-            if input.has_positions {
-                rf.reset();
-                if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
-                    rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
-                }
-            }
-            let row_erased = Erased::new(&*rf);
-            let row_alloc = row_erased.handle();
-            let mut resolve_pos =
-                |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-                    if let Some(&pos) = local_pos_cache.get(&(item, site)) {
-                        return Ok(pos);
-                    }
-                    if let Some(pos) = shared_pos.get(item, site) {
+            with_item_frame(rf, |rf| {
+                let row_erased = Erased::new(rf);
+                let row_alloc = row_erased.handle();
+                let mut resolve_pos =
+                    |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                        if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+                            return Ok(pos);
+                        }
+                        if let Some(pos) = shared_pos.get(item, site) {
+                            local_pos_cache.insert((item, site), pos);
+                            return Ok(pos);
+                        }
+                        let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                        let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+                        let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
+                        shared_pos.insert(item, site, pos);
                         local_pos_cache.insert((item, site), pos);
-                        return Ok(pos);
-                    }
-                    let wf = worker_frame.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
-                    let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
-                    let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
-                    shared_pos.insert(item, site, pos);
-                    local_pos_cache.insert((item, site), pos);
-                    Ok(pos)
-                };
-            assemble_one_native_row(
-                input,
-                module_name,
-                tls_getter_sym,
-                tls_desc_sym,
-                &mut resolve_pos,
-                row_alloc,
-                shared,
-            )
+                        Ok(pos)
+                    };
+                assemble_one_native_row(
+                    input,
+                    module_name,
+                    tls_getter_sym,
+                    tls_desc_sym,
+                    &mut resolve_pos,
+                    row_alloc,
+                    shared,
+                )
+            })
         } else {
             let mut resolve_pos =
                 |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
@@ -5995,67 +6050,57 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
             OwnVec::with_capacity_in(row_count, shared);
         let mut next_idx = 0usize;
         while next_idx < inputs.len() {
-            if let Some(wf) = worker_frame.as_mut()
-                && wf.used() > NATIVE_ASSEMBLE_WORKER_RESET
-            {
-                wf.reset();
-                wf.trim(NATIVE_ASSEMBLE_WORKER_KEEP);
-            }
-            let mut worker_state: Option<P::Worker<'_>> = None;
-            while next_idx < inputs.len() {
-                let input = &inputs[next_idx];
-                next_idx += 1;
-                let res = if let Some(rf) = row_frame.as_mut() {
-                    if input.has_positions {
-                        rf.reset();
-                        if rf.committed() > NATIVE_ASSEMBLE_ROW_TRIM {
-                            rf.trim(NATIVE_ASSEMBLE_ROW_KEEP);
-                        }
+            with_worker_frame_batch(worker_frame.as_mut(), |wf| {
+                let mut worker_state: Option<P::Worker<'_>> = None;
+                while next_idx < inputs.len() {
+                    let input = &inputs[next_idx];
+                    next_idx += 1;
+                    let res = if let Some(rf) = row_frame.as_mut() {
+                        with_item_frame(rf, |rf| {
+                            let row_erased = Erased::new(rf);
+                            let row_alloc = row_erased.handle();
+                            let mut resolve_pos =
+                                |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                                    if let Some(&pos) = local_pos_cache.get(&(item, site)) {
+                                        return Ok(pos);
+                                    }
+                                    let wf = wf.ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
+                                    let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
+                                    let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
+                                    local_pos_cache.insert((item, site), pos);
+                                    Ok(pos)
+                                };
+                            assemble_one_native_row(
+                                input,
+                                module_name,
+                                tls_getter_sym,
+                                tls_desc_sym,
+                                &mut resolve_pos,
+                                row_alloc,
+                                shared,
+                            )
+                        })
+                    } else {
+                        let mut resolve_pos =
+                            |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
+                                Err(blaze_ladder::seam::PositionGap::Unanswered)
+                            };
+                        assemble_one_native_row(
+                            input,
+                            module_name,
+                            tls_getter_sym,
+                            tls_desc_sym,
+                            &mut resolve_pos,
+                            shared.local(),
+                            shared,
+                        )
+                    };
+                    out.push(res);
+                    if wf.is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
+                        break;
                     }
-                    let row_erased = Erased::new(&*rf);
-                    let row_alloc = row_erased.handle();
-                    let mut resolve_pos =
-                        |item: ItemKey, site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-                            if let Some(&pos) = local_pos_cache.get(&(item, site)) {
-                                return Ok(pos);
-                            }
-                            let wf = worker_frame
-                                .as_ref()
-                                .ok_or(blaze_ladder::seam::PositionGap::Unanswered)?;
-                            let worker = worker_state.get_or_insert_with(|| pos_source.open_worker(wf));
-                            let pos = pos_source.resolve_position(worker, item, site, row_alloc)?;
-                            local_pos_cache.insert((item, site), pos);
-                            Ok(pos)
-                        };
-                    assemble_one_native_row(
-                        input,
-                        module_name,
-                        tls_getter_sym,
-                        tls_desc_sym,
-                        &mut resolve_pos,
-                        row_alloc,
-                        shared,
-                    )
-                } else {
-                    let mut resolve_pos =
-                        |_item: ItemKey, _site: u32| -> Result<(u32, u32), blaze_ladder::seam::PositionGap> {
-                            Err(blaze_ladder::seam::PositionGap::Unanswered)
-                        };
-                    assemble_one_native_row(
-                        input,
-                        module_name,
-                        tls_getter_sym,
-                        tls_desc_sym,
-                        &mut resolve_pos,
-                        shared.local(),
-                        shared,
-                    )
-                };
-                out.push(res);
-                if worker_frame.as_ref().is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
-                    break;
                 }
-            }
+            });
         }
         return Ok(out);
     }
@@ -6124,46 +6169,47 @@ fn assemble_native_rows<'r, 'a, P: NativePosSource>(
                     SharedAlloc<'static>,
                 > = OwnVec::with_capacity_in(est_per_worker, shared);
 
-                'chunks: loop {
-                    if let Some(wf) = worker_frame.as_mut()
-                        && wf.used() > NATIVE_ASSEMBLE_WORKER_RESET
-                    {
-                        wf.reset();
-                        wf.trim(NATIVE_ASSEMBLE_WORKER_KEEP);
+                loop {
+                    let done = with_worker_frame_batch(
+                        worker_frame.as_mut(),
+                        |wf| -> Result<bool, SelfCompileError> {
+                            let mut worker_state: Option<P::Worker<'_>> = None;
+                            while step_native_assemble_chunk(
+                                next_ref,
+                                inputs,
+                                dispatch_slice,
+                                module_name,
+                                tls_getter_sym,
+                                tls_desc_sym,
+                                pos_source,
+                                wf,
+                                &mut worker_state,
+                                row_frame.as_mut(),
+                                &mut local_pos_cache,
+                                shared_pos_ref,
+                                &mut local,
+                                shared,
+                            ) {
+                                if wcx.check().is_err() {
+                                    return Err(SelfCompileError::TimedOut(
+                                        blaze_own::String::from_str_in(
+                                            "native assemble worker cancelled or timed out",
+                                            shared,
+                                        ),
+                                    ));
+                                }
+                                if wf.is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET) {
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        },
+                    );
+                    match done {
+                        Ok(true) => break,
+                        Ok(false) => continue,
+                        Err(err) => return Ok(Err(err)),
                     }
-                    let mut worker_state: Option<P::Worker<'_>> = None;
-                    while step_native_assemble_chunk(
-                        next_ref,
-                        inputs,
-                        dispatch_slice,
-                        module_name,
-                        tls_getter_sym,
-                        tls_desc_sym,
-                        pos_source,
-                        worker_frame.as_ref(),
-                        &mut worker_state,
-                        row_frame.as_mut(),
-                        &mut local_pos_cache,
-                        shared_pos_ref,
-                        &mut local,
-                        shared,
-                    ) {
-                        if wcx.check().is_err() {
-                            return Ok(Err(SelfCompileError::TimedOut(
-                                blaze_own::String::from_str_in(
-                                    "native assemble worker cancelled or timed out",
-                                    shared,
-                                ),
-                            )));
-                        }
-                        if worker_frame
-                            .as_ref()
-                            .is_some_and(|wf| wf.used() > NATIVE_ASSEMBLE_WORKER_RESET)
-                        {
-                            continue 'chunks;
-                        }
-                    }
-                    break;
                 }
                 Ok(Ok(local))
             },
@@ -6377,6 +6423,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                 }
                 Ok(crate::code_pool::BatchWalkBegin::Dispatch(
                     crate::code_pool::CompileRequest {
+                        code_flight: None,
                         row,
                         symbol: symbol.0,
                         order,
@@ -8530,6 +8577,135 @@ mod tests {
         let first_err_4 = err_rows_4.iter().position(Result::is_err);
         bstd::test::assert_eq!(first_err_1, Some(5));
         bstd::test::assert_eq!(first_err_4, first_err_1);
+    }
+
+    #[test]
+    fn with_item_frame_and_worker_batch_keep_peak_usage_bounded_across_iterations() {
+        use super::{
+            NATIVE_ASSEMBLE_ROW_KEEP, NATIVE_ASSEMBLE_WORKER_KEEP, with_item_frame,
+            with_worker_frame_batch,
+        };
+
+        const ITEMS: usize = 32;
+        const WORDS_PER_ITEM: usize = 32 * 1024; // 256 KiB steady item
+        const BYTES_PER_ITEM: usize = WORDS_PER_ITEM * core::mem::size_of::<u64>();
+        // Spike > NATIVE_ASSEMBLE_ROW_KEEP (2 MiB) so trim() itself is exercised, not just reset().
+        const ROW_SPIKE_WORDS: usize = 384 * 1024; // 3 MiB
+        // Spike > NATIVE_ASSEMBLE_WORKER_KEEP (8 MiB) so worker trim() is exercised too.
+        const WORKER_SPIKE_WORDS: usize = 1280 * 1024; // 10 MiB
+
+        let mut row_frame = Frame::with_reserve(32 << 20, Tag::Other).expect("row frame");
+        let mut peak_steady_used = 0usize;
+        let mut saw_row_spike_ok = false;
+        let mut saw_row_spike_err = false;
+        for idx in 0..ITEMS {
+            // Exercise >KEEP trim on both Ok (idx % 8 == 0) and Err (idx % 8 == 1) exit paths.
+            let is_spike = idx % 8 <= 1;
+            let words = if is_spike { ROW_SPIKE_WORDS } else { WORDS_PER_ITEM };
+            let res: Result<(usize, usize), (usize, usize)> = with_item_frame(&mut row_frame, |rf| {
+                let buf = rf.alloc_slice_fill_with(words, |j| (idx + j) as u64);
+                let stats = (rf.used(), rf.committed());
+                if idx % 2 == 1 {
+                    // Simulate early `?` / error return — guard must still reset & trim.
+                    return Err(stats);
+                }
+                Ok((buf.len() + stats.0, stats.1))
+            });
+            let is_err = res.is_err();
+            let (observed_used, observed_committed) = match res {
+                Ok((v, committed)) => (v - words, committed),
+                Err((v, committed)) => (v, committed),
+            };
+            assert!(
+                observed_used >= words * core::mem::size_of::<u64>(),
+                "iteration {idx} must allocate in row_frame"
+            );
+            if is_spike {
+                assert!(
+                    observed_committed > NATIVE_ASSEMBLE_ROW_KEEP,
+                    "spike iteration must exceed NATIVE_ASSEMBLE_ROW_KEEP ({observed_committed})"
+                );
+                if is_err {
+                    saw_row_spike_err = true;
+                } else {
+                    saw_row_spike_ok = true;
+                }
+            } else {
+                peak_steady_used = peak_steady_used.max(observed_used);
+            }
+            bstd::test::assert_eq!(
+                row_frame.used(),
+                0,
+                "with_item_frame must reset frame to 0 after each iteration"
+            );
+            assert!(
+                row_frame.committed() <= NATIVE_ASSEMBLE_ROW_KEEP,
+                "with_item_frame must trim committed bytes <= NATIVE_ASSEMBLE_ROW_KEEP (got {})",
+                row_frame.committed()
+            );
+        }
+        assert!(
+            saw_row_spike_ok && saw_row_spike_err,
+            "test must exercise row trim() above NATIVE_ASSEMBLE_ROW_KEEP on both Ok and Err exits"
+        );
+        assert!(
+            peak_steady_used < BYTES_PER_ITEM * 2,
+            "steady peak per-item usage ({peak_steady_used}) must stay bounded by ~1 item, never O(N={ITEMS})"
+        );
+
+        // Worker batch guard must also reset + trim cleanly on both normal exit and early Err return.
+        let mut worker_frame = Some(Frame::with_reserve(32 << 20, Tag::Other).expect("worker frame"));
+        let mut saw_worker_spike_ok = false;
+        let mut saw_worker_spike_err = false;
+        let mut worker_steady_peak = 0usize;
+        for batch in 0..8usize {
+            // Exercise >KEEP trim on both Err (batch % 4 == 0) and Ok (batch % 4 == 1) exit paths.
+            let is_spike = batch % 4 <= 1;
+            let words = if is_spike { WORKER_SPIKE_WORDS } else { WORDS_PER_ITEM };
+            let res: Result<(), ()> = with_worker_frame_batch(worker_frame.as_mut(), |wf| {
+                let wf = wf.expect("worker frame present");
+                let _ = wf.alloc_slice_fill_with(words, |j| (batch + j) as u64);
+                if is_spike {
+                    assert!(
+                        wf.committed() > NATIVE_ASSEMBLE_WORKER_KEEP,
+                        "worker spike batch must exceed NATIVE_ASSEMBLE_WORKER_KEEP"
+                    );
+                } else {
+                    worker_steady_peak = worker_steady_peak.max(wf.used());
+                }
+                if batch % 2 == 0 {
+                    return Err(());
+                }
+                Ok(())
+            });
+            bstd::test::assert_eq!(res.is_err(), batch % 2 == 0);
+            if is_spike {
+                if res.is_err() {
+                    saw_worker_spike_err = true;
+                } else {
+                    saw_worker_spike_ok = true;
+                }
+            }
+            let wf = worker_frame.as_ref().expect("worker frame");
+            bstd::test::assert_eq!(
+                wf.used(),
+                0,
+                "with_worker_frame_batch must reset frame to 0 after each batch"
+            );
+            assert!(
+                wf.committed() <= NATIVE_ASSEMBLE_WORKER_KEEP,
+                "with_worker_frame_batch must trim committed bytes <= NATIVE_ASSEMBLE_WORKER_KEEP (got {})",
+                wf.committed()
+            );
+        }
+        assert!(
+            saw_worker_spike_ok && saw_worker_spike_err,
+            "test must exercise worker frame trim() above NATIVE_ASSEMBLE_WORKER_KEEP on both Ok and Err exits"
+        );
+        assert!(
+            worker_steady_peak < BYTES_PER_ITEM * 2,
+            "worker steady batch peak usage ({worker_steady_peak}) must stay bounded across batches"
+        );
     }
 
     /// Regression for the 41-crate Linux Top-1,000 proc-macro cluster (`futures-macro`,

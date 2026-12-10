@@ -9,7 +9,8 @@ use blaze_native::Platform as NativePlatform;
 use blaze_native::descriptor::{self, Descriptor, MAGIC};
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
 use blaze_native::layout::Layout;
-use blaze_own::{AVec, Alloc, Vec, cap::Vec as CapVec};
+use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap::Vec as CapVec};
+use blaze_sim::Config;
 use blaze_tier::record::{
     Declare, DeclaredKind, Declares, Emitted, LoopHeader, Poll, Reloc, RelocKind, declare, encode,
     read, seal,
@@ -17,6 +18,7 @@ use blaze_tier::record::{
 
 use crate::check::{self, CheckError};
 use crate::error::ExportError;
+use crate::icf;
 use crate::export::{
     DeltaResult, export_records, export_records_par, export_records_par_macho_delta,
     export_records_par_with_slots,
@@ -27,6 +29,7 @@ use crate::input::{
 };
 use crate::layout::{Member, lay_out};
 use crate::macho;
+use crate::par::SequentialExportRunner;
 use crate::{elf, native_so};
 use crate::plant::{self, Plant};
 use crate::tests::ThreadExportRunner;
@@ -785,4 +788,229 @@ fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     with alloc = alloc {
         rel_types.free();
     }
+}
+
+fn icf_branches(code: &[u32], sites: &[(u32, Target)]) -> AVec<'static, u8> {
+    let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
+    code_of(&mut emitted, code);
+    for &(at, target) in sites {
+        let target = emitted.target(target);
+        emitted.relocs.push(Reloc {
+            at, in_relro: false, kind: RelocKind::Branch26, target, addend: 0,
+        });
+    }
+    sealed(emitted)
+}
+
+fn icf_thunk(code: &[u32], target: Target) -> AVec<'static, u8> {
+    let mut emitted = Emitted::new_in(blaze_own::testing::heap().alloc());
+    code_of(&mut emitted, code);
+    let target = emitted.target(target);
+    emitted.relocs.push(Reloc {
+        at: 0, in_relro: false, kind: RelocKind::Page21, target, addend: 0,
+    });
+    sealed(emitted)
+}
+
+/// The invariant: folded functions agree under the final relocation map, and equivalent
+/// read-only data share an aligned address and a single loader fixup.
+#[test]
+fn dst_icf_fixed_point_param_merge_and_rodata_dedup() {
+    blaze_sim::check(Config::cases(32), |tape| {
+        let alloc = blaze_own::testing::heap().alloc();
+        let names = [
+            "main", "leaf_a", "leaf_b", "caller_a", "caller_b", "rec_a", "rec_b",
+            "load_a", "load_b", "thunk_a", "thunk_b", "thunk_c",
+        ];
+        let leaf_value = u32::from(tape.int::<u16>("leaf result"));
+        let [first_leaf, second_leaf] = if tape.coin("cross caller edges") {
+            ["leaf_b", "leaf_a"]
+        } else {
+            ["leaf_a", "leaf_b"]
+        };
+        let [first_caller, second_caller] = if tape.coin("swap entry edges") {
+            ["caller_b", "caller_a"]
+        } else {
+            ["caller_a", "caller_b"]
+        };
+        let r_a = Target { space: Space::Vtable, symbol: sym("r_a") };
+        let r_b = Target { space: Space::Vtable, symbol: sym("r_b") };
+        let distinct = Target { space: Space::Static, symbol: sym("distinct") };
+        let identical_static = Target { space: Space::Static, symbol: sym("identical_static") };
+        let mut payload = [0; 16];
+        payload[..8].copy_from_slice(&tape.int::<u64>("read-only payload").to_le_bytes());
+        let words = [DataWord { at: 8, target: Some(func("main")), addend: 0 }];
+        let data = [
+            Data { target: r_a, bytes: &payload, align: 8, words: &words, outside: &[], place: DataPlace::ReadOnly },
+            Data { target: r_b, bytes: &payload, align: 32, words: &words, outside: &[], place: DataPlace::ReadOnly },
+            Data { target: distinct, bytes: &payload[..8], align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+            Data { target: identical_static, bytes: &payload[..8], align: 8, words: &[], outside: &[], place: DataPlace::ReadOnly },
+        ];
+        let load = [ADRP_X0, LDR_X0, LDR_W0_X0, RET];
+        let mut thunk = [NOP; 12];
+        thunk[0] = ADRP_X0;
+        thunk[11] = RET;
+        let leaf = [0x5280_0000 | (leaf_value << 5), RET];
+        let caller = [B_0];
+        let recursive = [NOP, B_0];
+        let records = [
+            icf_branches(
+                &[STP, MOV_FP, BL_0, BL_0, LDP, RET],
+                &[(8, func(first_caller)), (12, func(second_caller))],
+            ),
+            rec(&leaf, &[], &[]),
+            rec(&leaf, &[], &[]),
+            icf_branches(&caller, &[(0, func(first_leaf))]),
+            icf_branches(&caller, &[(0, func(second_leaf))]),
+            icf_branches(&recursive, &[(4, func("rec_a"))]),
+            icf_branches(&recursive, &[(4, func("rec_b"))]),
+            rec(&load, &[(0, r_a)], &[]),
+            rec(&load, &[(0, r_b)], &[]),
+            icf_thunk(&thunk, r_a),
+            icf_thunk(&thunk, distinct),
+            icf_thunk(&thunk, distinct),
+        ];
+        let functions = core::array::from_fn::<_, 12, _>(|i| RecordFunction {
+            symbol: sym(names[i]), record: read(&records[i]).unwrap(), tier: Tier::Optimized,
+        });
+        let members = functions.map(|f| Member { symbol: f.symbol, record: f.record, tier: Some(f.tier) });
+        let order = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let mut by_symbol = order;
+        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        let mut by_target = [0, 1, 2, 3];
+        by_target.sort_unstable_by_key(|&i| data[i as usize].target);
+        let runner = ThreadExportRunner::new_forced(2 + tape.index(3, "export worker count"));
+        with alloc = alloc {
+            let dedup = LinearGuard::new(
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[]),
+                move |v| with alloc = alloc { v.free() },
+            );
+            let plan = LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &order, &by_symbol, &data, &by_target, Some(&dedup), &[], false, &runner,
+                ),
+                move |v| with alloc = alloc { v.free() },
+            );
+            assert_eq!(icf::verify_icf_soundness(
+                &members, &order, &by_symbol, &data, &by_target, Some(&dedup), plan.rep.as_slice(),
+            ), Ok(()));
+            for (a, b) in [(1, 2), (3, 4), (5, 6), (7, 8), (10, 11)] {
+                assert_eq!(plan.rep[a], plan.rep[b], "{} and {} must fold", names[a], names[b]);
+            }
+            assert_ne!(plan.rep[9], plan.rep[10]);
+            assert_eq!(plan.param_groups.len(), 1);
+            assert_eq!(plan.param_groups[0].diff_reloc_idx, 0);
+            assert_eq!(plan.stats.icf_param_merged_fns, 1);
+            assert_eq!(plan.stats.rodata_deduped_bytes, 16);
+
+            let pinned_dedup = LinearGuard::new(
+                icf::dedup_readonly_data(&data, &by_target, &[false; 4], &[false; 4], &[r_b.symbol]),
+                move |v| with alloc = alloc { v.free() },
+            );
+            assert_ne!(pinned_dedup.rep[0], pinned_dedup.rep[1]);
+            let pinned_plan = LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &order, &by_symbol, &data, &by_target, Some(&pinned_dedup),
+                    &[sym("leaf_b")], false, &runner,
+                ),
+                move |v| with alloc = alloc { v.free() },
+            );
+            assert_eq!(pinned_plan.rep[2], 2);
+            assert_ne!(pinned_plan.rep[1], pinned_plan.rep[2]);
+            assert_ne!(pinned_plan.rep[3], pinned_plan.rep[4]);
+
+            let recursive_only = LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &[5, 6], &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                ),
+                move |v| with alloc = alloc { v.free() },
+            );
+            assert_eq!(recursive_only.rep.as_slice(), &[0, 0]);
+            assert_eq!(recursive_only.stats.icf_rounds, 1);
+
+            let laid = LinearGuard::new(
+                lay_out(&members, &data, sym("main"), None, macho::plan(), 0, alloc).unwrap(),
+                move |v| with alloc = alloc { v.free() },
+            );
+            let data_at = |target| laid.placed_data.iter().find(|p| p.target == target).unwrap().at;
+            let folded_data = data_at(r_a);
+            assert_eq!(folded_data, data_at(r_b));
+            assert_ne!(data_at(distinct), data_at(identical_static));
+            assert_eq!(folded_data % 32, 0);
+            assert_eq!(laid.fixups.iter().filter(|fixup| fixup.at == folded_data + 8).count(), 1);
+        }
+
+        let program = records_prog(
+            "icf", &functions, &data, Entry::CMain { main: sym("main") }, Panic::Unwind, None, None,
+        );
+        let mut seq = Vec::new_in(alloc);
+        let mut par = Vec::new_in(alloc);
+        let exported = export_records(&program, Platform::MacosArm64, &mut seq, alloc).unwrap();
+        let (parallel, _) =
+            export_records_par(&program, Platform::MacosArm64, &mut par, alloc, &runner).unwrap();
+        assert!(exported.icf_merged_fns >= 3);
+        assert!(exported.rodata_deduped_bytes > 0);
+        assert!(exported.icf_param_merged_fns > 0);
+        assert_eq!(exported, parallel);
+        assert_eq!(seq.as_slice(), par.as_slice());
+
+        let mut permuted_functions = functions;
+        permuted_functions.reverse();
+        let mut permuted_data = data;
+        permuted_data.rotate_left(1);
+        let permuted_program = records_prog(
+            "icf", &permuted_functions, &permuted_data, Entry::CMain { main: sym("main") },
+            Panic::Unwind, None, None,
+        );
+        let mut permuted = Vec::new_in(alloc);
+        let (permuted_export, _) =
+            export_records_par(&permuted_program, Platform::MacosArm64, &mut permuted, alloc, &runner)
+                .unwrap();
+        assert_eq!(exported, permuted_export);
+        assert_eq!(seq.as_slice(), permuted.as_slice());
+    });
+}
+
+#[test]
+fn the_oracle_catches_merge_non_identical_icf() {
+    blaze_sim::check(Config::cases(32), |tape| {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut code = [NOP; 8];
+        let at = tape.index(code.len(), "branch position");
+        code[at] = B_0;
+        let at = u32::try_from(at * 4).unwrap();
+        let a = icf_branches(&code, &[(at, func("g1"))]);
+        let b = icf_branches(&code, &[(at, func("g2"))]);
+        let g1 = rec(&[MOV_W0_1, RET], &[], &[]);
+        let g2 = rec(&[MOV_W0_2, RET], &[], &[]);
+        let members = [
+            Member { symbol: sym("a"), record: read(&a).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("b"), record: read(&b).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g1"), record: read(&g1).unwrap(), tier: Some(Tier::Optimized) },
+            Member { symbol: sym("g2"), record: read(&g2).unwrap(), tier: Some(Tier::Optimized) },
+        ];
+        let order = [0, 1, 2, 3];
+        let mut by_symbol = order;
+        by_symbol.sort_unstable_by_key(|&i| members[i as usize].symbol);
+        with alloc = alloc {
+            let fold = || LinearGuard::new(
+                icf::fold_records_fixed_point_par(
+                    &members, &order, &by_symbol, &[], &[], None, &[], false, &SequentialExportRunner,
+                ),
+                move |v| with alloc = alloc { v.free() },
+            );
+            let verify = |plan: &icf::IcfPlan| {
+                icf::verify_icf_soundness(
+                    &members, &order, &by_symbol, &[], &[], None, plan.rep.as_slice(),
+                )
+            };
+            let clean = fold();
+            assert_eq!(clean.rep.as_slice(), &[0, 1, 2, 3]);
+            assert_eq!(verify(&clean), Ok(()));
+
+            let planted = plant::with(Plant::MergeNonIdenticalIcf, fold);
+            assert_eq!(planted.rep.as_slice(), &[0, 0, 2, 3]);
+            assert_eq!(verify(&planted), Err((0, 1)));
+        }
+    });
 }

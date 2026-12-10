@@ -618,6 +618,12 @@ impl<'s, 'a> Reader<'s, 'a> {
             Some(it) => it,
             None => self.opt_bool(table, "proc_macro")?.unwrap_or(false),
         };
+        // Cargo also recognizes a proc-macro library written with the crate type directly.
+        let proc_macro = proc_macro
+            || key == "lib"
+                && table.get("crate-type").or_else(|| table.get("crate_type")).is_some_and(|kinds| {
+                    kinds.kind() == Kind::Array && kinds.children().any(|kind| kind.as_str() == Some("proc-macro"))
+                });
         let required_features = match table.get("required-features") {
             Some(item) => self.texts(item, "required-features")?,
             None => Vec::new_in(self.alloc),

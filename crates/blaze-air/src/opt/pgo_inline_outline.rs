@@ -6,18 +6,19 @@
 //! - **Hot Inlining ([`inline_hot_calls`]):** prioritizes small/medium hot callees inside hot
 //!   loops while strictly refusing cold/panic callees (`core::panicking::*`, `#[cold]`,
 //!   `unwrap_failed`, `Flags::COLD`) to preserve compact L1i hot code.
-//! - **Cold/Panic Outlining ([`outline_cold_blocks`]):** partitions basic blocks into contiguous
-//!   hot RPO layout followed by trailing `BlockKind::Cold` blocks (`.text.unlikely`) with
-//!   `Flags::EXPECT_TRUE` / `Flags::EXPECT_FALSE` branch hints on hot-to-cold guards.
+//! - **Cold/Panic Outlining ([`outline_cold_blocks`]):** extracts disjoint slow paths or
+//!   rejoining cold regions, then packs cold blocks after the hot RPO layout with branch hints.
 #![blaze::sans_io]
 
 use blaze_lir::cfg::CfgAnalysis;
 use blaze_lir::func::{
-    BlockKind, Conv, Ext, FnAttrs, Inline, ParamKind, RefId, SigId, SigRec, SlotKind,
+    BlockKind, Conv, Ext, FnAttrs, Inline, ParamKind, ParamRec, RefId, RefKind, RefRec,
+    SigId, SigRec, SlotKind,
 };
-use blaze_lir::{Block, Flags, Func, Op, Ty, Value, View, verify_in};
+use blaze_lir::op::{Target, Word, walk};
+use blaze_lir::{Block, Flags, Func, Layout, Op, Ty, Value, View, verify_in};
 use blaze_own::cap::Vec;
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use super::{FixupSite, FuncWriter, NONE_U32, StageBOptError, guard_vec};
 
@@ -98,6 +99,16 @@ pub struct CalleeInfo<'a> {
 /// Lookup interface for direct `Op::Call` callees during Stage B hot inlining & cold outlining.
 pub trait CalleeProvider {
     fn lookup_callee(&self, ref_id: RefId) -> Option<CalleeInfo<'_>>;
+
+    /// Resolve a reference in the function that owns its reference table.
+    fn lookup_callee_from(&self, _caller: View<'_>, ref_id: RefId) -> Option<CalleeInfo<'_>> {
+        self.lookup_callee(ref_id)
+    }
+
+    /// Rust call directories can name the interpreter's allocator intrinsics.
+    fn models_rust_allocators(&self) -> bool {
+        true
+    }
 }
 
 /// Empty callee directory for single-function Stage B compilation.
@@ -138,6 +149,8 @@ pub struct PgoInlineOutlineConfig {
     pub hot_site_threshold: u64,
     /// Cold-block ratio threshold in percent (`1` => `< 1%` of `entry_count` is cold).
     pub cold_percent_threshold: u64,
+    pub enable_fastpath_split: bool,
+    pub enable_sese_outline: bool,
 }
 
 impl Default for PgoInlineOutlineConfig {
@@ -149,6 +162,8 @@ impl Default for PgoInlineOutlineConfig {
             max_inlines_per_func: 16,
             hot_site_threshold: 10,
             cold_percent_threshold: 1,
+            enable_fastpath_split: true,
+            enable_sese_outline: true,
         }
     }
 }
@@ -162,6 +177,8 @@ impl PgoInlineOutlineConfig {
             max_inlines_per_func: 24,
             hot_site_threshold: 5,
             cold_percent_threshold: 1,
+            enable_fastpath_split: true,
+            enable_sese_outline: true,
         }
     }
 }
@@ -171,6 +188,8 @@ impl PgoInlineOutlineConfig {
 pub struct PgoInlineOutlineStats {
     pub pgo_hot_inlines: u32,
     pub cold_blocks_outlined: u32,
+    pub fastpath_splits: u32,
+    pub sese_cold_outlined: u32,
 }
 
 /// Output of [`inline_hot_calls`].
@@ -180,13 +199,43 @@ pub struct InlineHotOutput<'a> {
     pub changed: bool,
 }
 
-/// Output of [`outline_cold_blocks`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutlinedKind {
+    FastPathSlow,
+    SeseCold(u32),
+}
+
+/// A helper body paired with its reference in the rewritten caller.
+pub struct OutlinedHelper<'a> {
+    pub kind: OutlinedKind,
+    pub ref_id: RefId,
+    pub func: Func<Alloc<'a>>,
+}
+
+/// Output of [`outline_cold_blocks`]. Bind all helper references before executing the caller.
 pub struct ColdOutlineOutput<'a> {
     pub func: Func<Alloc<'a>>,
     pub cold_blocks_outlined: u32,
+    pub fastpath_splits: u32,
+    pub sese_cold_outlined: u32,
+    pub outlined_helpers: Vec<OutlinedHelper<'a>>,
     /// Block index in `func` where the trailing `BlockKind::Cold` region begins, if any.
     pub cold_tail_start: Option<u32>,
     pub changed: bool,
+}
+
+impl<'a> ColdOutlineOutput<'a> {
+    /// Releases the helper bodies when they are no longer needed.
+    pub fn drop_helpers_with(self, alloc: Alloc<'a>) -> Func<Alloc<'a>> {
+        drop_outlined_helpers(self.outlined_helpers, alloc);
+        self.func
+    }
+}
+
+pub fn drop_outlined_helpers<'a>(mut helpers: Vec<OutlinedHelper<'a>>, alloc: Alloc<'a>) {
+    // The capability vector's DropWith frees its buffer. Drop the owned bodies first.
+    helpers.clear();
+    helpers.drop_with(alloc);
 }
 
 // ---------------------------------------------------------------------------
@@ -229,7 +278,7 @@ fn is_call_cold_or_panic<C: CalleeProvider>(view: View<'_>, inst: usize, callees
     }
     let mut o = view.operands(inst);
     let ref_id = o.reference();
-    if let Some(info) = callees.lookup_callee(ref_id) {
+    if let Some(info) = callees.lookup_callee_from(view, ref_id) {
         return info.is_cold
             || info.is_panic
             || (info.view.head.attrs & FnAttrs::COLD != 0)
@@ -310,7 +359,9 @@ fn classify_cold_blocks<C: CalleeProvider>(
         if let Some((taken, not_taken)) = profile.branch_counts(pred) {
             let total = u128::from(taken) + u128::from(not_taken);
             let edge_c = u128::from(if succ == then_b { taken } else { not_taken });
-            if total >= 10 && edge_c * 100 < total * u128::from(config.cold_percent_threshold) {
+            if total >= 10
+                && edge_c * 100 < total.saturating_mul(u128::from(config.cold_percent_threshold))
+            {
                 return true;
             }
         }
@@ -368,6 +419,7 @@ fn callee_is_inlineable(
         || callee.len() > max_insts as usize
         || callee.blocks() == 0
         || callee.head.ptr_bits != caller.head.ptr_bits
+        || callee.features != caller.features
         || (callee.head.attrs & (FnAttrs::COLD | FnAttrs::NAKED)) != 0
         || FnAttrs(callee.head.attrs).inline() == Inline::Never
     {
@@ -852,7 +904,7 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
                 let ref_id = o.reference();
                 let sig_id = o.sig();
                 let call_arg_count = o.values().len();
-                let Some(info) = callees.lookup_callee(ref_id) else {
+                let Some(info) = callees.lookup_callee_from(cur_view, ref_id) else {
                     continue;
                 };
                 if info.is_cold
@@ -942,10 +994,806 @@ pub fn inline_hot_calls<'a, C: CalleeProvider>(
 // Pass 4: Cold / Panic Basic-Block Outlining (Hot Contiguous + Cold Tail)
 // ---------------------------------------------------------------------------
 
-/// Reorders basic blocks so all hot blocks sit contiguously from entry block `0` in RPO order
-/// and all cold/panic/trap blocks are packed contiguously at the tail marked `BlockKind::Cold`
-/// (signaling `.text.unlikely` / end-of-function layout with zero taken branches across hot
-/// panic checks).
+const MAX_OUTLINE_INPUTS: usize = 8;
+const MAX_SESE_REGIONS: u32 = 4;
+
+struct LiveIns {
+    values: [Value; MAX_OUTLINE_INPUTS],
+    len: usize,
+}
+
+impl LiveIns {
+    fn new() -> Self {
+        Self { values: [Value(NONE_U32); MAX_OUTLINE_INPUTS], len: 0 }
+    }
+
+    fn as_slice(&self) -> &[Value] {
+        &self.values[..self.len]
+    }
+
+    fn insert(&mut self, view: View<'_>, value: Value) -> Option<()> {
+        if self.as_slice().contains(&value) {
+            return Some(());
+        }
+        if self.len == MAX_OUTLINE_INPUTS || !outline_scalar(view.ty(value)) {
+            return None;
+        }
+        self.values[self.len] = value;
+        self.len += 1;
+        Some(())
+    }
+}
+
+fn outline_scalar(ty: Ty) -> bool {
+    ty.compound_row().is_none() && ty.is_scalar() && !ty.is_handle()
+}
+
+fn try_value_operands(
+    view: View<'_>,
+    inst: usize,
+    mut visit: impl FnMut(Value) -> Option<()>,
+) -> Option<()> {
+    let data_field;
+    let (words, fields) = match view.op(inst).info().layout {
+        Layout::None => return Some(()),
+        Layout::Data(field) => {
+            data_field = [field];
+            (core::slice::from_ref(&view.data[inst]), &data_field[..])
+        }
+        Layout::Extra(fields) => (&view.extra[view.data[inst] as usize..], fields),
+    };
+    walk(words, fields, Ty(view.tys[inst]), view.tys, &mut |word| {
+        if let Word::Value(value) = word {
+            visit(Value(value)).ok_or(())?;
+        }
+        Ok::<(), ()>(())
+    })
+    .ok()
+    .map(|_| ())
+}
+
+fn outline_frame_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::SlotAddr
+            | Op::SlotLive
+            | Op::SlotDead
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::DynAlloca
+            | Op::StackSave
+            | Op::StackRestore
+            | Op::Invoke
+            | Op::InvokeIndirect
+            | Op::Resume
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::Asm
+            | Op::AsmBr
+    )
+}
+
+fn host_outline_abi(view: View<'_>) -> bool {
+    matches!(
+        Conv::from_byte(view.sig(SigId(view.head.sig)).conv),
+        Some(Conv::C | Conv::SysV64 | Conv::Win64 | Conv::Aapcs)
+    ) && view.head.attrs & FnAttrs::NAKED == 0
+}
+
+/// Mark a successor closure, optionally stopping at the proposed SESE rejoin.
+fn mark_region(
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    root: u32,
+    stop: u32,
+    members: &mut [bool],
+    work: &mut Vec<u32>,
+    alloc: Alloc<'_>,
+) {
+    members.fill(false);
+    members[root as usize] = true;
+    with alloc = alloc { work.push(root) };
+    while let Some(block) = work.pop() {
+        for &succ in cfg.succs(block) {
+            if succ != stop && !members[succ as usize] {
+                members[succ as usize] = true;
+                with alloc = alloc { work.push(succ) };
+            }
+        }
+    }
+}
+
+struct Rejoin<'v> {
+    target: Target<'v>,
+    result_arg: Option<usize>,
+}
+
+enum OutlineExit<'v> {
+    Tail(Target<'v>),
+    Rejoin(Rejoin<'v>),
+}
+
+struct OutlineRegion<'v, 'r> {
+    entry: Block,
+    members: &'r [bool],
+    inputs: LiveIns,
+    exit: OutlineExit<'v>,
+}
+
+fn shares_local_data(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    members: &[bool],
+    alloc: Alloc<'_>,
+) -> bool {
+    if view.datas.is_empty() {
+        return false;
+    }
+    let mut outlined = guard_vec(with alloc = alloc { Vec::from_elem(false, view.datas.len()) }, alloc);
+    let data_places = |block| {
+        view.block(Block(block)).filter_map(move |inst| {
+            if view.op(inst) != Op::DataAddr {
+                return None;
+            }
+            let reference = view.reference(view.operands(inst).reference());
+            (reference.kind == RefKind::Data as u32).then_some(reference.place as usize)
+        })
+    };
+    for &block in cfg.rpo.iter().filter(|&&b| members[b as usize]) {
+        for place in data_places(block) {
+            outlined[place] = true;
+        }
+    }
+    cfg.rpo.iter().copied().filter(|&b| !members[b as usize]).any(|block| {
+        data_places(block).any(|place| outlined[place])
+    })
+}
+
+fn split_frameless_fastpath<'a, C: CalleeProvider>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    is_cold: &mut Vec<bool>,
+    profile: PgoProfileView<'_>,
+    callees: &C,
+    config: PgoInlineOutlineConfig,
+    alloc: Alloc<'a>,
+) -> Result<Option<(Func<Alloc<'a>>, OutlinedHelper<'a>)>, StageBOptError> {
+    if view.blocks() < 3 || !host_outline_abi(view) || view.head.attrs & FnAttrs::COLD != 0 {
+        return Ok(None);
+    }
+    let own = view.sig(SigId(view.head.sig));
+    // Win64 has shared argument slots and requires caller-provided shadow space.
+    if own.bits & SigRec::VARIADIC != 0
+        || Conv::from_byte(own.conv) == Some(Conv::Win64)
+        || own.params.iter().any(|param| param.kind != ParamKind::Value as u8)
+    {
+        return Ok(None);
+    }
+    let entry = view.block(Block(0));
+    let terminator = entry.end - 1;
+    let prevents_leaf = |op| {
+        outline_frame_op(op)
+            || matches!(
+                op,
+                Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect
+                    | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::TlsAddr
+            )
+    };
+    if view.op(terminator) != Op::Br || entry.clone().any(|i| prevents_leaf(view.op(i))) {
+        return Ok(None);
+    }
+    let mut operands = view.operands(terminator);
+    let _ = operands.value();
+    let then_target = operands.target();
+    let else_target = operands.target();
+    if then_target.block == else_target.block {
+        return Ok(None);
+    }
+
+    let mut then_blocks = guard_vec(with alloc = alloc { Vec::from_elem(false, view.blocks()) }, alloc);
+    let mut else_blocks = guard_vec(with alloc = alloc { Vec::from_elem(false, view.blocks()) }, alloc);
+    let mut work = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    mark_region(cfg, then_target.block.0, NONE_U32, &mut then_blocks, &mut work, alloc);
+    mark_region(cfg, else_target.block.0, NONE_U32, &mut else_blocks, &mut work, alloc);
+    if then_blocks[0]
+        || else_blocks[0]
+        || then_blocks.iter().zip(else_blocks.iter()).any(|(&t, &e)| t && e)
+    {
+        return Ok(None);
+    }
+
+    for (slow, fast, slow_blocks, fast_blocks) in [
+        (then_target, else_target, then_blocks.as_slice(), else_blocks.as_slice()),
+        (else_target, then_target, else_blocks.as_slice(), then_blocks.as_slice()),
+    ] {
+        let cold_by_branch = profile.branch_counts(0).is_some_and(|(taken, not_taken)| {
+            let slow_count = if slow.block == then_target.block { taken } else { not_taken };
+            let total = u128::from(taken) + u128::from(not_taken);
+            total > 0
+                && u128::from(slow_count) * 100
+                    < total.saturating_mul(u128::from(config.cold_percent_threshold))
+        });
+        let cold_by_block = profile.block_count(slow.block.0).is_some_and(|count| {
+            profile.block_count(fast.block.0).or((profile.entry_count > 0).then_some(profile.entry_count))
+                .is_some_and(|hot| {
+                    u128::from(count) * 100
+                        < u128::from(hot) * u128::from(config.cold_percent_threshold)
+                })
+        });
+        let fast_root = view.block(fast.block);
+        let cold_by_callee = fast_root.len() <= 8
+            && view.op(fast_root.end - 1) == Op::Return
+            && view.block(slow.block).any(|i| {
+                view.op(i) == Op::Call && is_call_cold_or_panic(view, i, callees)
+            });
+        if !(is_cold[slow.block.index()] || cold_by_branch || cold_by_block || cold_by_callee) {
+            continue;
+        }
+
+        let mut has_call = false;
+        let valid_paths = cfg.rpo.iter().copied().all(|block| {
+            if fast_blocks[block as usize] {
+                return !view.block_kind(Block(block)).is_landing()
+                    && view.block(Block(block)).all(|i| !prevents_leaf(view.op(i)));
+            }
+            if slow_blocks[block as usize] {
+                return !view.block_kind(Block(block)).is_landing()
+                    && view.block(Block(block)).all(|i| {
+                        let op = view.op(i);
+                        has_call |= matches!(op, Op::Call | Op::CallIndirect);
+                        !outline_frame_op(op)
+                    });
+            }
+            true
+        });
+        if !valid_paths || !has_call {
+            continue;
+        }
+
+        let mut inputs = LiveIns::new();
+        let valid_inputs = slow.args.iter().all(|v| inputs.insert(view, v).is_some())
+            && cfg.rpo.iter().copied().filter(|&b| slow_blocks[b as usize]).all(|b| {
+                view.block(Block(b)).all(|i| {
+                    try_value_operands(view, i, |v| {
+                        if entry.contains(&v.index()) {
+                            inputs.insert(view, v)?;
+                        }
+                        Some(())
+                    }).is_some()
+                })
+            });
+        if valid_inputs && fastpath_register_inputs(view, inputs.as_slice())
+            && !shares_local_data(view, cfg, slow_blocks, alloc)
+        {
+            let region = OutlineRegion {
+                entry: slow.block,
+                members: slow_blocks,
+                inputs,
+                exit: OutlineExit::Tail(slow),
+            };
+            return rewrite_outline(view, cfg, is_cold, region, OutlinedKind::FastPathSlow, alloc)
+                .map(Some);
+        }
+    }
+    Ok(None)
+}
+
+fn fastpath_register_inputs(view: View<'_>, inputs: &[Value]) -> bool {
+    let mut gp_regs = 0;
+    let mut fp_regs = 0;
+    for &input in inputs {
+        let ty = view.ty(input);
+        if !outline_scalar(ty) {
+            return false;
+        }
+        match ty {
+            Ty::I128 => gp_regs += 2,
+            Ty::F16 | Ty::F32 | Ty::F64 => fp_regs += 1,
+            _ if ty.is_int() || ty.is_ptr() => gp_regs += 1,
+            _ => return false,
+        }
+    }
+    // Use the smaller of the SysV and AAPCS64 register banks.
+    gp_regs <= 6 && fp_regs <= 8
+}
+
+fn for_each_plain_target<'v>(view: View<'v>, inst: usize, mut visit: impl FnMut(Target<'v>)) {
+    let mut operands = view.operands(inst);
+    match view.op(inst) {
+        Op::Jump => visit(operands.target()),
+        Op::Br => {
+            let _ = operands.value();
+            visit(operands.target());
+            visit(operands.target());
+        }
+        Op::Switch => {
+            let scrutinee = operands.value();
+            visit(operands.target());
+            for (_, target) in operands.cases(scrutinee) {
+                visit(target);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn find_sese_interface<'v>(
+    view: View<'v>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    members: &[bool],
+    entry: Block,
+    rejoin: Block,
+    first_helper_ref: usize,
+) -> Option<(LiveIns, Rejoin<'v>)> {
+    let is_member = |b: u32| members[b as usize];
+    let defined_inside = |v: Value| {
+        let block = view.block_starts.partition_point(|&start| start <= v.0) - 1;
+        members[block]
+    };
+    let mut inputs = LiveIns::new();
+    let entry_params = view.params(entry);
+    let preds = cfg.preds(entry.0);
+    // A non-fused entry still needs every argument for the helper's initial jump.
+    if preds.iter().copied().any(is_member) {
+        for i in entry_params.clone() {
+            inputs.insert(view, Value(i as u32))?;
+        }
+    }
+    let mut instr_count = 0usize;
+    let mut boundary: Option<Rejoin<'v>> = None;
+    for &b in &cfg.rpo {
+        if !is_member(b) {
+            // Region definitions may leave only as operands of edges inside the region.
+            for i in view.block(Block(b)) {
+                try_value_operands(view, i, |v| (!defined_inside(v)).then_some(()))?;
+            }
+            continue;
+        }
+
+        let block = Block(b);
+        let successors = cfg.succs(b);
+        if !matches!(view.block_kind(block), BlockKind::Normal | BlockKind::Cold)
+            || !cfg.dominates(entry.0, b)
+            || (block != entry && cfg.preds(b).iter().copied().any(|p| !is_member(p)))
+            || successors.is_empty()
+            || successors.iter().copied().any(|s| s != rejoin.0 && !is_member(s))
+        {
+            return None;
+        }
+        let instructions = view.block(block);
+        let term = instructions.end - 1;
+        if !matches!(view.op(term), Op::Jump | Op::Br | Op::Switch) {
+            return None;
+        }
+        instr_count += instructions.len() - view.params(block).len();
+        for i in instructions {
+            let op = view.op(i);
+            if outline_frame_op(op)
+                || matches!(op, Op::TailCall | Op::TailCallIndirect)
+                || (op == Op::Call && view.operands(i).reference().index() >= first_helper_ref)
+            {
+                return None;
+            }
+            try_value_operands(view, i, |v| {
+                if !defined_inside(v) || entry_params.contains(&v.index()) {
+                    inputs.insert(view, v)?;
+                }
+                Some(())
+            })?;
+        }
+
+        let mut valid = true;
+        for_each_plain_target(view, term, |target| {
+            if target.block != rejoin || !valid {
+                return;
+            }
+            let mut result_arg = None;
+            for (index, v) in target.args.iter().enumerate() {
+                if defined_inside(v) {
+                    if result_arg.is_some() || !outline_scalar(view.ty(v)) {
+                        valid = false;
+                        return;
+                    }
+                    result_arg = Some(index);
+                }
+            }
+            if let Some(first) = &boundary {
+                // Every exit supplies the same caller operands in the non-result positions.
+                valid = first.result_arg == result_arg
+                    && first.target.args.iter().zip(target.args.iter()).enumerate().all(
+                        |(index, (a, b))| Some(index) == result_arg || a == b,
+                    );
+            } else {
+                boundary = Some(Rejoin { target, result_arg });
+            }
+        });
+        if !valid {
+            return None;
+        }
+    }
+    (instr_count >= 2).then_some((inputs, boundary?))
+}
+
+fn outline_sese_cold_regions<'a>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    is_cold: &mut Vec<bool>,
+    index: u32,
+    first_helper_ref: usize,
+    alloc: Alloc<'a>,
+) -> Result<Option<(Func<Alloc<'a>>, OutlinedHelper<'a>)>, StageBOptError> {
+    if view.blocks() < 3 || !host_outline_abi(view) {
+        return Ok(None);
+    }
+    let is_entry = |b: u32, cold: &[bool]| {
+        cold[b as usize]
+            && matches!(view.block_kind(Block(b)), BlockKind::Normal | BlockKind::Cold)
+            && cfg.preds(b).iter().any(|&p| !cold[p as usize])
+    };
+    if !cfg.rpo.iter().copied().any(|b| is_entry(b, is_cold)) {
+        return Ok(None);
+    }
+    let virtual_exit = view.blocks() as u32;
+    // CfgAnalysis runs bounded CHK in RPO. The reverse root reaches only blocks with
+    // a path to a normal function exit, so traps and unwind exits do not seed its tree.
+    let postdom = CfgAnalysis::build_from_edges(
+        view.blocks() + 1,
+        virtual_exit,
+        |b, visit| {
+            if b == virtual_exit {
+                for &exit in &cfg.rpo {
+                    if matches!(
+                        view.op(view.terminator(Block(exit))),
+                        Op::Return | Op::TailCall | Op::TailCallIndirect
+                    ) {
+                        visit(exit);
+                    }
+                }
+            } else {
+                for &pred in cfg.preds(b) {
+                    visit(pred);
+                }
+            }
+        },
+        alloc,
+    );
+    let mut members = guard_vec(with alloc = alloc { Vec::from_elem(false, view.blocks()) }, alloc);
+    let mut work = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    for &entry in &cfg.rpo {
+        if !is_entry(entry, is_cold) || !postdom.is_reachable(entry) {
+            continue;
+        }
+        let mut rejoin = postdom.idom(entry);
+        while rejoin < virtual_exit && is_cold[rejoin as usize] {
+            rejoin = postdom.idom(rejoin);
+        }
+        if rejoin >= virtual_exit {
+            continue;
+        }
+        mark_region(cfg, entry, rejoin, &mut members, &mut work, alloc);
+        if members.iter().zip(is_cold.iter()).any(|(&member, &cold)| member && !cold) {
+            continue;
+        }
+        let Some((inputs, boundary)) =
+            find_sese_interface(view, cfg, &members, Block(entry), Block(rejoin), first_helper_ref)
+        else {
+            continue;
+        };
+        if shares_local_data(view, cfg, &members, alloc) {
+            continue;
+        }
+        let region = OutlineRegion {
+            entry: Block(entry),
+            members: &members,
+            inputs,
+            exit: OutlineExit::Rejoin(boundary),
+        };
+        return rewrite_outline(view, cfg, is_cold, region, OutlinedKind::SeseCold(index), alloc)
+            .map(Some);
+    }
+    Ok(None)
+}
+
+struct OutlineRemap {
+    blocks: Vec<u32>,
+    values: Vec<u32>,
+    block_fixups: Vec<(FixupSite, u32)>,
+    value_fixups: Vec<(FixupSite, u32)>,
+}
+
+impl OutlineRemap {
+    fn new(view: View<'_>, alloc: Alloc<'_>) -> Self {
+        with alloc = alloc {
+            Self {
+                blocks: Vec::from_elem(NONE_U32, view.blocks()),
+                values: Vec::from_elem(NONE_U32, view.len()),
+                block_fixups: Vec::new(),
+                value_fixups: Vec::new(),
+            }
+        }
+    }
+
+    fn release(self, alloc: Alloc<'_>) {
+        self.blocks.drop_with(alloc);
+        self.values.drop_with(alloc);
+        self.block_fixups.drop_with(alloc);
+        self.value_fixups.drop_with(alloc);
+    }
+
+    fn copy(&mut self, writer: &mut FuncWriter<'_>, view: View<'_>, inst: usize, alloc: Alloc<'_>) {
+        let value = writer.copy_inst_remapped(
+            view,
+            inst,
+            None,
+            |v| self.values[v as usize],
+            |b| self.blocks[b as usize],
+            |s| s,
+            |r| r,
+            |s| s,
+            |a| a,
+            |site, v| with alloc = alloc { self.value_fixups.push((site, v)) },
+            |site, b| with alloc = alloc { self.block_fixups.push((site, b)) },
+        );
+        self.values[inst] = value.0;
+    }
+
+    fn patch(&self, writer: &mut FuncWriter<'_>) -> Result<(), StageBOptError> {
+        for &(site, v) in self.value_fixups.as_slice() {
+            let mapped = self.values[v as usize];
+            if mapped == NONE_U32 {
+                return Err(StageBOptError::Malformed {
+                    pass: "pgo_outline",
+                    detail: "unmapped outlined value",
+                });
+            }
+            writer.patch(site, mapped);
+        }
+        for &(site, b) in self.block_fixups.as_slice() {
+            let mapped = self.blocks[b as usize];
+            if mapped == NONE_U32 {
+                return Err(StageBOptError::Malformed {
+                    pass: "pgo_outline",
+                    detail: "unmapped outlined block",
+                });
+            }
+            writer.patch(site, mapped);
+        }
+        Ok(())
+    }
+
+    fn push_operand(&mut self, writer: &mut FuncWriter<'_>, value: Value, alloc: Alloc<'_>) {
+        let mapped = self.values[value.index()];
+        if mapped == NONE_U32 {
+            let site = FixupSite::Extra(writer.func.extra.len());
+            with alloc = alloc { self.value_fixups.push((site, value.0)) };
+        }
+        writer.func.extra.push(mapped);
+    }
+}
+
+fn outline_param(ty: Ty) -> ParamRec {
+    ParamRec { ty: ty.0, kind: ParamKind::Value as u8, ext: Ext::None as u8, facts: 0 }
+}
+
+fn append_outline_sig(
+    writer: &mut FuncWriter<'_>,
+    view: View<'_>,
+    inputs: &[Value],
+    returns: &[ParamRec],
+) -> SigId {
+    let sig = SigId(writer.func.sigs.len() as u32);
+    writer.func.sigs.push(SigRec {
+        first: writer.func.sig_params.len() as u32,
+        params: inputs.len() as u16,
+        rets: returns.len() as u16,
+        conv: view.sig(SigId(view.head.sig)).conv,
+        bits: 0,
+        pad: [0; 2],
+    });
+    for &v in inputs {
+        writer.func.sig_params.push(outline_param(view.ty(v)));
+    }
+    writer.func.sig_params.extend_from_slice(returns);
+    sig
+}
+
+fn write_outlined_helper<'a>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    region: &OutlineRegion<'_, '_>,
+    returns: &[ParamRec],
+    alloc: Alloc<'a>,
+) -> Result<Func<Alloc<'a>>, StageBOptError> {
+    let mut writer = FuncWriter::from_tables(view, alloc);
+    writer.func.head.sig = append_outline_sig(&mut writer, view, region.inputs.as_slice(), returns).0;
+    writer.func.head.attrs |= FnAttrs::COLD;
+    if matches!(region.exit, OutlineExit::Rejoin(_)) {
+        writer.func.head.attrs &= !FnAttrs::NORETURN;
+    }
+    let mut remap = LinearGuard::new(OutlineRemap::new(view, alloc), |maps| maps.release(alloc));
+    let helper_entry = writer.begin_block(BlockKind::Normal);
+    let entry = region.entry;
+    let loc = view.locs[view.block(entry).start];
+    for &input in region.inputs.as_slice() {
+        remap.values[input.index()] = writer.param(view.ty(input), loc).0;
+    }
+
+    let params = view.params(entry);
+    let entry_args = params.clone().enumerate().map(|(index, inst)| match &region.exit {
+        OutlineExit::Tail(target) => target.args.get(index),
+        OutlineExit::Rejoin(_) => Value(inst as u32),
+    });
+    let fuse_entry = !cfg.preds(entry.0).iter().any(|&p| region.members[p as usize]);
+    if fuse_entry {
+        // SESE inputs are already mapped above. Unused entry parameters
+        // have no corresponding helper parameter.
+        if let OutlineExit::Tail(target) = &region.exit {
+            for (i, arg) in params.clone().zip(target.args.iter()) {
+                remap.values[i] = remap.values[arg.index()];
+            }
+        }
+    } else {
+        // A fastpath edge can repeat the same input for many block parameters.
+        let start = writer.func.extra.len();
+        writer.func.extra.push(NONE_U32);
+        writer.func.extra.push(params.len() as u32);
+        for arg in entry_args {
+            writer.func.extra.push(remap.values[arg.index()]);
+        }
+        writer.push_raw(Op::Jump, Flags::NONE, Ty::NONE, start as u32, 0, loc);
+        with alloc = alloc { remap.block_fixups.push((FixupSite::Extra(start), entry.0)) };
+    }
+
+    let mut needs_return_block = false;
+    for &b in &cfg.rpo {
+        if !region.members[b as usize] {
+            continue;
+        }
+        let block = Block(b);
+        let mut range = view.block(block);
+        let new_block = if block == entry && fuse_entry {
+            range.start = params.end;
+            helper_entry
+        } else {
+            writer.begin_block(view.block_kind(block))
+        };
+        remap.blocks[b as usize] = new_block.0;
+        let terminator = range.end - 1;
+        for inst in range {
+            if inst == terminator
+                && let OutlineExit::Rejoin(rejoin) = &region.exit
+            {
+                if view.op(inst) == Op::Jump {
+                    let target = view.operands(inst).target();
+                    if target.block == rejoin.target.block {
+                        let at = writer.func.extra.len() as u32;
+                        writer.func.extra.push(u32::from(rejoin.result_arg.is_some()));
+                        if let Some(i) = rejoin.result_arg {
+                            remap.push_operand(&mut writer, target.args.get(i), alloc);
+                        }
+                        writer.push_raw(Op::Return, Flags::NONE, Ty::NONE, at, 0, view.locs[inst]);
+                        continue;
+                    }
+                } else {
+                    needs_return_block |= cfg.succs(b).contains(&rejoin.target.block.0);
+                }
+            }
+            remap.copy(&mut writer, view, inst, alloc);
+        }
+    }
+    if needs_return_block && let OutlineExit::Rejoin(rejoin) = &region.exit {
+        // Keep the original edge arities, even when a conditional or switch edge exits.
+        let ret_block = writer.begin_block(BlockKind::Normal);
+        remap.blocks[rejoin.target.block.index()] = ret_block.0;
+        let loc = view.locs[view.block(rejoin.target.block).start];
+        let mut result = None;
+        for (index, v) in rejoin.target.args.iter().enumerate() {
+            let param = writer.param(view.ty(v), loc);
+            if rejoin.result_arg == Some(index) {
+                result = Some(param);
+            }
+        }
+        writer.ret(result.as_slice(), loc);
+    }
+    remap.patch(&mut writer)?;
+    writer.finish_verified("pgo_outline_helper")
+}
+
+fn rewrite_outline<'a>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    is_cold: &mut Vec<bool>,
+    region: OutlineRegion<'_, '_>,
+    kind: OutlinedKind,
+    alloc: Alloc<'a>,
+) -> Result<(Func<Alloc<'a>>, OutlinedHelper<'a>), StageBOptError> {
+    let own = view.sig(SigId(view.head.sig));
+    let mut result = None;
+    let (op, ty, returns) = match &region.exit {
+        OutlineExit::Tail(_) => (Op::TailCall, Ty::NONE, own.rets),
+        OutlineExit::Rejoin(rejoin) => {
+            let ty = rejoin.result_arg.map_or(Ty::NONE, |i| view.ty(rejoin.target.args.get(i)));
+            if !ty.is_none() {
+                result = Some(outline_param(ty));
+            }
+            (Op::Call, ty, result.as_slice())
+        }
+    };
+    let next_place = view.refs.iter()
+        .filter(|r| r.kind == RefKind::Func as u32)
+        .map(|r| r.place)
+        .max()
+        .map_or(Some(0), |place| place.checked_add(1))
+        .ok_or(StageBOptError::Malformed {
+            pass: "pgo_outline",
+            detail: "outlined function place overflow",
+        })?;
+    let helper = write_outlined_helper(view, cfg, &region, returns, alloc)?;
+    let mut writer = FuncWriter::from_tables(view, alloc);
+    if matches!(region.exit, OutlineExit::Tail(_)) {
+        // The remaining path has no slot users. Debug variables refer to slot rows.
+        writer.func.variables.clear();
+        writer.func.slots.clear();
+    }
+    let sig = append_outline_sig(&mut writer, view, region.inputs.as_slice(), returns);
+    let reference = RefId(writer.func.refs.len() as u32);
+    writer.func.refs.push(RefRec { place: next_place, kind: RefKind::Func as u32 });
+    let mut remap = LinearGuard::new(OutlineRemap::new(view, alloc), |maps| maps.release(alloc));
+    for b in 0..view.blocks() {
+        let block = Block(b as u32);
+        if block == region.entry {
+            remap.blocks[b] = writer.begin_block(BlockKind::Cold).0;
+            for inst in view.params(block) {
+                remap.copy(&mut writer, view, inst, alloc);
+            }
+            let loc = view.locs[view.terminator(block)];
+            let start = writer.func.extra.len() as u32;
+            writer.func.extra.extend_from_slice(&[
+                reference.0, sig.0, region.inputs.as_slice().len() as u32,
+            ]);
+            for &input in region.inputs.as_slice() {
+                remap.push_operand(&mut writer, input, alloc);
+            }
+            let call = writer.push_raw(op, Flags::COLD, ty, start, 0, loc);
+            if let OutlineExit::Rejoin(rejoin) = &region.exit {
+                let at = writer.func.extra.len();
+                writer.func.extra.push(NONE_U32);
+                writer.func.extra.push(rejoin.target.args.len() as u32);
+                for (i, arg) in rejoin.target.args.iter().enumerate() {
+                    if rejoin.result_arg == Some(i) {
+                        writer.func.extra.push(call.0);
+                    } else {
+                        remap.push_operand(&mut writer, arg, alloc);
+                    }
+                }
+                writer.push_raw(Op::Jump, Flags::NONE, Ty::NONE, at as u32, 0, loc);
+                with alloc = alloc {
+                    remap.block_fixups.push((FixupSite::Extra(at), rejoin.target.block.0));
+                }
+            }
+        } else if cfg.is_reachable(b as u32) && !region.members[b] {
+            remap.blocks[b] = writer.begin_block(view.block_kind(block)).0;
+            for inst in view.block(block) {
+                remap.copy(&mut writer, view, inst, alloc);
+            }
+        }
+    }
+    remap.patch(&mut writer)?;
+    let caller = writer.finish_verified("pgo_outline_caller")?;
+    // Preserve original profile classification through caller renumbering.
+    let mut next = 0;
+    for (old, &new) in remap.blocks.iter().enumerate() {
+        if new != NONE_U32 {
+            is_cold[next] = old == region.entry.index() || is_cold[old];
+            next += 1;
+        }
+    }
+    is_cold.truncate(next);
+    Ok((caller, OutlinedHelper { kind, ref_id: reference, func: helper }))
+}
+
+/// Extracts eligible cold paths and packs the remaining cold blocks at the end of the caller.
+/// The returned helpers are in reference allocation order.
 pub fn outline_cold_blocks<'a, C: CalleeProvider>(
     view: View<'_>,
     profile: PgoProfileView<'_>,
@@ -958,22 +1806,79 @@ pub fn outline_cold_blocks<'a, C: CalleeProvider>(
         error,
     })?;
 
+    let cfg = CfgAnalysis::build(&view, alloc);
+    let mut is_cold = guard_vec(classify_cold_blocks(view, &cfg, profile, callees, config, alloc), alloc);
+    let mut helpers = LinearGuard::new(
+        with alloc = alloc { Vec::new() },
+        |helpers| drop_outlined_helpers(helpers, alloc),
+    );
+    let mut current = None;
+    let mut fastpath_splits = 0;
+    let mut sese_cold_outlined = 0;
+    if config.enable_fastpath_split
+        && let Some((caller, helper)) =
+            split_frameless_fastpath(view, &cfg, &mut is_cold, profile, callees, config, alloc)?
+    {
+        current = Some(caller);
+        with alloc = alloc { helpers.push(helper) };
+        fastpath_splits = 1;
+    }
+
+    // SESE stubs use ordinary calls. A successful fastpath split keeps its caller a leaf.
+    if config.enable_sese_outline && fastpath_splits == 0 {
+        let first_helper_ref = view.refs.len();
+        for index in 0..MAX_SESE_REGIONS {
+            let active = current.as_ref().map_or(view, |func| func.view());
+            let new_cfg = current.as_ref().map(|_| CfgAnalysis::build(&active, alloc));
+            let Some((caller, helper)) = outline_sese_cold_regions(
+                active, new_cfg.as_ref().unwrap_or(&cfg), &mut is_cold, index, first_helper_ref, alloc,
+            )? else {
+                break;
+            };
+            current = Some(caller);
+            with alloc = alloc { helpers.push(helper) };
+            sese_cold_outlined += 1;
+        }
+    }
+
+    let active = current.as_ref().map_or(view, |func| func.view());
+    let new_cfg = current.as_ref().map(|_| CfgAnalysis::build(&active, alloc));
+    let Some((packed, cold_tail_start, cold_blocks_outlined, layout_changed)) =
+        pack_cold_tail(active, new_cfg.as_ref().unwrap_or(&cfg), &is_cold, alloc)?
+    else {
+        let changed = current.is_some();
+        return Ok(ColdOutlineOutput {
+            func: current.unwrap_or_else(|| view.to_func_in(alloc)),
+            cold_blocks_outlined: 0,
+            cold_tail_start: None,
+            fastpath_splits,
+            sese_cold_outlined,
+            outlined_helpers: LinearGuard::dismiss(helpers),
+            changed,
+        });
+    };
+    Ok(ColdOutlineOutput {
+        func: packed,
+        cold_blocks_outlined,
+        cold_tail_start: Some(cold_tail_start),
+        fastpath_splits,
+        sese_cold_outlined,
+        outlined_helpers: LinearGuard::dismiss(helpers),
+        changed: layout_changed || current.is_some(),
+    })
+}
+
+fn pack_cold_tail<'a>(
+    view: View<'_>,
+    cfg: &CfgAnalysis<Alloc<'_>>,
+    is_cold: &[bool],
+    alloc: Alloc<'a>,
+) -> Result<Option<(Func<Alloc<'a>>, u32, u32, bool)>, StageBOptError> {
     let n_blocks = view.blocks();
     let n_insts = view.len();
     if n_blocks <= 1 || n_insts == 0 {
-        return Ok(ColdOutlineOutput {
-            func: view.to_func_in(alloc),
-            cold_blocks_outlined: 0,
-            cold_tail_start: None,
-            changed: false,
-        });
+        return Ok(None);
     }
-
-    let cfg = CfgAnalysis::build(&view, alloc);
-    let is_cold = guard_vec(
-        classify_cold_blocks(view, &cfg, profile, callees, config, alloc),
-        alloc,
-    );
 
     let mut hot_order = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
     let mut cold_order = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks) }, alloc);
@@ -990,12 +1895,7 @@ pub fn outline_cold_blocks<'a, C: CalleeProvider>(
     }
 
     if cold_order.is_empty() {
-        return Ok(ColdOutlineOutput {
-            func: view.to_func_in(alloc),
-            cold_blocks_outlined: 0,
-            cold_tail_start: None,
-            changed: false,
-        });
+        return Ok(None);
     }
 
     let cold_tail_start = hot_order.len() as u32;
@@ -1094,10 +1994,5 @@ pub fn outline_cold_blocks<'a, C: CalleeProvider>(
     }
 
     let func = writer.finish_verified("pgo_outline")?;
-    Ok(ColdOutlineOutput {
-        func,
-        cold_blocks_outlined: cold_count,
-        cold_tail_start: Some(cold_tail_start),
-        changed: any_change,
-    })
+    Ok(Some((func, cold_tail_start, cold_count, any_change)))
 }

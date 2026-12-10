@@ -1475,7 +1475,6 @@ fn render_header_progress(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure layout split-pane renderer")]
 fn render_wide_body(
     row_idx: &mut usize,
     total_rows: usize,
@@ -1551,7 +1550,6 @@ fn render_wide_body(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure layout stacked renderer")]
 fn render_medium_body(
     row_idx: &mut usize,
     total_rows: usize,
@@ -1776,7 +1774,6 @@ fn render_suite_row(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "pure slot renderer")]
 fn render_executing_slot(
     row: &mut RowWriter<'_>,
     item_row: usize,
@@ -2606,8 +2603,10 @@ mod tests {
                 let dt = tape.int_in(20..=2_000, "dt_ms");
                 now_ms = now_ms.saturating_add(dt);
                 let op = tape.below(4, "op");
-                let s_idx = u8::try_from(tape.below(suite_n as u64, "suite_idx")).unwrap_or(0);
-                let t_name = test_names[usize::try_from(tape.below(test_names.len() as u64, "test_idx")).unwrap_or(0)];
+                let suites = u64::try_from(suite_n).expect("suite count fits in u64");
+                let tests = u64::try_from(test_names.len()).expect("test name count fits in u64");
+                let s_idx = u8::try_from(tape.below(suites, "suite_idx")).unwrap_or(0);
+                let t_name = test_names[usize::try_from(tape.below(tests, "test_idx")).unwrap_or(0)];
                 match op {
                     0 => tui.test_started(now_ms, s_idx, t_name),
                     1 => {

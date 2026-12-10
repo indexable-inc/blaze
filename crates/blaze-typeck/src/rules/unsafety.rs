@@ -609,7 +609,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
             match body.pat(p)? {
-                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } => {}
+                Pat::Missing | Pat::Wild | Pat::Lit(_) | Pat::NegLit(_) | Pat::Path(_) | Pat::Range { .. } | Pat::Regex { .. } => {}
                 Pat::Bind { sub, .. } => stack.extend(sub),
                 Pat::Ref { inner, .. } => stack.push(inner),
                 Pat::Tuple { elems, .. } | Pat::TupleStruct { elems, .. } | Pat::Slice { elems, .. } | Pat::Or { alts: elems } => {
@@ -751,6 +751,7 @@ mod tests {
             BodyView {
                 owner: ItemKey(1),
                 edition: Edition::E2024,
+                blaze_edition: None,
                 params: &[],
                 root: ExprId(0),
                 exprs,

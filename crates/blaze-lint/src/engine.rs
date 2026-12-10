@@ -29,7 +29,8 @@ use crate::sequences::{
     WC_COLLECTION, WC_DECL_INTRO, WC_DEFINING, WC_DISPATCHED, WC_IO_MODULE, WC_IO_TYPE,
     WC_LOCK_TYPE, WC_MOD_ALLOC_LOOP, WC_MOD_ANY, WC_MOD_COLLECT, WC_MOD_COMPILE_PAT,
     WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET,
-    WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD, WC_MOD_ZIP,
+    WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD,
+    WC_MOD_SWALLOWED_ERROR, WC_MOD_WILDCARD_IR, WC_MOD_ZIP,
     WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_MASK, WORD_TRIGGERS,
     lookup_word_in,
 };
@@ -346,6 +347,12 @@ pub struct Scratch<'a> {
     buffers: LinearGuard<(ScratchBuffers, Alloc<'a>), fn((ScratchBuffers, Alloc<'a>))>,
 }
 
+#[derive(Clone, Copy)]
+struct ProofRegion {
+    span: Span,
+    is_trust: bool,
+}
+
 struct ScratchBuffers {
     toks: Vec<Tok>,
     match_pos: Vec<u32>,
@@ -357,7 +364,7 @@ struct ScratchBuffers {
     reasons: Vec<Span>,
     ct_regions: Vec<Span>,
     ct_expects: Vec<Span>,
-    proof_regions: Vec<Span>,
+    proof_regions: Vec<ProofRegion>,
     frames: Vec<Frame>,
     bodies: Vec<u32>,
     fns: Vec<FnRec>,
@@ -560,7 +567,7 @@ fn run<'a>(
         (false, true) => pass.walk::<false, true>(false, wave1),
         (true, true) => pass.walk::<true, true>(false, wave1),
     }
-    crate::rules::record_cost(rules, &mut pass.cost);
+    crate::rules::record_cost(rules, unit.scope, &mut pass.cost);
     let test_at_end = pass.test_at(unit.text.len().saturating_sub(1) as u32);
     let from = count(out.list.len())?;
     pass.emit(out)?;
@@ -676,7 +683,7 @@ pub(crate) struct Pass<'u, 's, 'a> {
     /// What each `#[expect(blaze::constant_time, reason = "..")]` covers.
     ct_expects: &'s mut Vec<Span>,
     /// What each local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]` covers.
-    proof_regions: &'s mut Vec<Span>,
+    proof_regions: &'s mut Vec<ProofRegion>,
     frames: &'s mut Vec<Frame>,
     /// The functions whose bodies are open, innermost last (indices of `fns`).
     bodies: &'s mut Vec<u32>,
@@ -1484,6 +1491,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         let run_fmt_idiom = !self.scope.in_fmt_impl && self.rules.runs(Rule::FmtIdiom);
         let run_battery = self.rules.runs(Rule::PreferBstdBattery);
         let run_module_stream = !top_level_imports && crate::rules::Stream::enabled(self.rules);
+        let run_edition = !top_level_imports && self.scope.blaze_edition
+            && self.rules.runs_any(RuleSet::BLAZE_EDITION_ONLY_MASK);
         let mut module_stream = crate::rules::Stream::new(self.saw, run_module_stream);
         let run_mut_borrows = self.saw_let_mut && (self.saw & SAW_AMP) != 0
             && self.rules.runs(Rule::MutForUniqBorrow);
@@ -1556,7 +1565,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     deferred.push(cand);
                 }
             }
-            if run_module_stream {
+            if run_module_stream || run_edition {
                 let view = crate::rules::View {
                     text: self.text,
                     toks: &self.toks[..],
@@ -1564,7 +1573,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     saw_allow_attr: self.saw_allow_attr,
                     scope: self.scope,
                 };
-                module_stream.token(self.rules, &view, self.cands, i);
+                if run_module_stream {
+                    module_stream.token(self.rules, &view, self.cands, i);
+                }
+                if run_edition {
+                    crate::rules::edition_token(self.rules, &view, self.cands, i, self.in_use);
+                }
             }
             if run_seqs && i >= seq_skip_until {
                 if seq_state == 0 {
@@ -1954,6 +1968,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             in_module: self.in_module(),
             bin_root: self.scope.bin_root,
             build_script: self.scope.build_script,
+            blaze_edition: self.scope.blaze_edition,
             sans_io: self.scope.sans_io,
             own_heads: self.scope.own_heads,
             statics: self.scope.statics,
@@ -2007,8 +2022,11 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if class & WC_DISPATCHED != 0 {
             match word_id {
                 W_USE => {
-                    self.in_use = true;
-                    if !t.in_attr() && !t.after_dot() && !t.after_colons() {
+                    // A precise capture bound (`impl Trait + use<...>`) does not start an import.
+                    if !t.in_attr() && !t.after_dot() && !t.after_colons()
+                        && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
+                    {
+                        self.in_use = true;
                         if rules.runs(Rule::PreferBstdBattery) {
                             let in_test = self.test_at(t.start) != TestBits::NONE;
                             let view = crate::rules::View {
@@ -2540,6 +2558,15 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
                     crate::rules::discarded_error::check_word(&view, i, word_id, &mut sink);
+                }
+                if (class & WC_MOD_WILDCARD_IR) != 0 && rules.runs(Rule::WildcardInIrMatch) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::WildcardInIrMatch, alloc };
+                    let saw_marker = self.saw & crate::sequences::SAW_EXHAUSTIVE_IR != 0;
+                    crate::rules::wildcard_in_ir_match::check_match(&view, i, saw_marker, &mut sink);
+                }
+                if (class & WC_MOD_SWALLOWED_ERROR) != 0 && rules.runs(Rule::SwallowedErrorCause) {
+                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SwallowedErrorCause, alloc };
+                    crate::rules::swallowed_error_cause::check_word(&view, i, word_id, &mut sink);
                 }
                 if (class & WC_MOD_HOST_TARGET) != 0
                     && rules.runs(Rule::HostTargetFact)
@@ -4571,7 +4598,12 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Byte `pos` is covered by a local `#[blaze::proof(..)]` or `#[blaze::trust(unsafe, reason = "..")]`.
     fn in_proof_region(&self, pos: u32) -> bool {
-        self.proof_regions.iter().any(|span| span.start <= pos && pos < span.end)
+        self.proof_regions.iter().any(|r| r.span.start <= pos && pos < r.span.end)
+    }
+
+    /// Byte `pos` is covered by a local `#[blaze::trust(unsafe, reason = "..")]` boundary.
+    fn in_trust_region(&self, pos: u32) -> bool {
+        self.proof_regions.iter().any(|r| r.is_trust && r.span.start <= pos && pos < r.span.end)
     }
 
     /// True iff the innermost enclosing function carries a `requires`/`ensures` or `where`
@@ -4607,14 +4639,14 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !matches!(self.tok(close_paren + 1), Some(b) if b.k == K::P(b']')) {
             return false;
         }
-        let valid = match self.str_of(name_tok) {
-            "proof" => close_paren > open + 1,
-            "trust" => self.trust_unsafe_well_formed(open, close_paren),
+        let (valid, is_trust) = match self.str_of(name_tok) {
+            "proof" => (close_paren > open + 1, false),
+            "trust" => (self.trust_unsafe_well_formed(open, close_paren), true),
             _ => return false,
         };
         if valid {
             let end = self.attr_target_end(close_paren + 2);
-            self.proof_regions.push(Span::new(t.start, end));
+            self.proof_regions.push(ProofRegion { span: Span::new(t.start, end), is_trust });
         }
         true
     }
@@ -4694,7 +4726,62 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 None => eof,
             };
         }
+        if let Some(impl_at) = self.impl_after_qualifiers(target)
+            && let Some(end_tok) = self.impl_body_or_semi(impl_at)
+        {
+            return match self.tok(end_tok) {
+                Some(tok) if tok.k == K::P(b';') => tok.end,
+                Some(_) => self.closing(end_tok).and_then(|c| self.tok(c)).map_or(eof, |c| c.end),
+                None => eof,
+            };
+        }
         self.reason_end(target)
+    }
+
+    /// If token `from` starts an `impl` item (possibly preceded by `default` / `unsafe`), returns
+    /// the token index of `impl`.
+    fn impl_after_qualifiers(&self, from: usize) -> Option<usize> {
+        let mut j = from;
+        let mut steps = 0usize;
+        // Bounded: at most 4 qualifier tokens before `impl`.
+        while steps < 4 {
+            steps += 1;
+            let tok = self.tok(j)?;
+            if tok.k != K::Ident {
+                return None;
+            }
+            match self.str_of(tok) {
+                "impl" => return Some(j),
+                "default" | "unsafe" => j += 1,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The `{` opening the body (or `;`) of the `impl` item at `impl_at`, passing over
+    /// `where const { ... }` and nested delimiters.
+    fn impl_body_or_semi(&self, impl_at: usize) -> Option<usize> {
+        let mut j = impl_at + 1;
+        let mut depth = 0usize;
+        // Bounded: each turn advances `j` by one token.
+        while let Some(tok) = self.tok(j) {
+            match tok.k {
+                K::P(b';') if depth == 0 => return Some(j),
+                K::P(b'{') if depth == 0 => {
+                    if self.is_word(self.back(j, 1), "const") {
+                        depth += 1;
+                    } else {
+                        return Some(j);
+                    }
+                }
+                K::P(b'(' | b'[' | b'{') => depth += 1,
+                K::P(b')' | b']' | b'}') => depth = depth.checked_sub(1)?,
+                _ => {}
+            }
+            j += 1;
+        }
+        None
     }
 
     /// If token `from` starts a `fn` item (possibly preceded by `pub`, `pub(...)`, `default`,
@@ -4730,8 +4817,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         None
     }
 
-    /// The token index immediately after the parameter list `(...)` of the `fn` at `fn_at`.
-    fn fn_after_params(&self, fn_at: usize) -> Option<usize> {
+    /// Returns `(open_paren, close_paren)` of the parameter list `(...)` of the `fn` at `fn_at`.
+    fn fn_param_parens(&self, fn_at: usize) -> Option<(usize, usize)> {
         let mut j = fn_at + 1;
         if matches!(self.tok(j), Some(tok) if matches!(tok.k, K::Ident | K::Raw)) {
             j += 1;
@@ -4759,7 +4846,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         if !matches!(self.tok(j), Some(tok) if tok.k == K::P(b'(')) {
             return None;
         }
-        Some(self.closing(j)? + 1)
+        Some((j, self.closing(j)?))
+    }
+
+    /// The token index immediately after the parameter list `(...)` of the `fn` at `fn_at`.
+    fn fn_after_params(&self, fn_at: usize) -> Option<usize> {
+        let (_, close) = self.fn_param_parens(fn_at)?;
+        Some(close + 1)
     }
 
     /// The `{` opening the body (or `;` ending a declaration) of the `fn` at token `fn_at`,
@@ -4787,18 +4880,59 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         None
     }
 
-    /// True iff the `fn` at token `fn_at` carries a `requires`/`ensures` clause or a `where`
-    /// refinement contract (`where const { .. }`, `where i < len`, etc.) — never plain Rust trait
-    /// or lifetime bounds (`where T: Copy`, `where 'a: 'b`).
+    /// True iff any parameter inside `(open_paren + 1)..close_paren` carries an inline
+    /// refinement (`x: T where <pred>` or `x: T is ...`), ignoring parameter names like `is`.
+    fn fn_params_have_refinement(&self, open_paren: usize, close_paren: usize) -> bool {
+        let mut j = open_paren + 1;
+        let mut depth = 0usize;
+        let mut in_type = false;
+        // Bounded: each turn advances `j` by one token up to `close_paren`.
+        while j < close_paren {
+            let Some(tok) = self.tok(j) else { break };
+            match tok.k {
+                K::P(b'(' | b'[' | b'{') => depth += 1,
+                K::P(b')' | b']' | b'}') => depth = depth.saturating_sub(1),
+                K::P(b':') if depth == 0 && !self.colons_at(j) => in_type = true,
+                K::P(b',') if depth == 0 => in_type = false,
+                K::Ident if depth == 0 && in_type && matches!(self.str_of(tok), "where" | "is") => {
+                    return true;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+        false
+    }
+
+    /// True iff the `fn` at token `fn_at` carries a `requires`/`ensures` clause, inline parameter
+    /// refinement, or a `where` refinement contract (`where const { .. }`, `where i < len`, etc.)
+    /// — never plain Rust trait or lifetime bounds (`where T: Copy`, `where 'a: 'b`).
     fn fn_has_contract(&self, fn_at: usize) -> bool {
-        let Some(mut j) = self.fn_after_params(fn_at) else { return false };
+        self.fn_has_contract_inner(fn_at, true)
+    }
+
+    /// True iff an `unsafe fn` at token `fn_at` carries a caller-facing safety precondition
+    /// (`requires(...)`, inline parameter `where`/`is` refinement, or `where` refinement contract).
+    fn fn_has_requires_contract(&self, fn_at: usize) -> bool {
+        self.fn_has_contract_inner(fn_at, false)
+    }
+
+    fn fn_has_contract_inner(&self, fn_at: usize, accept_ensures: bool) -> bool {
+        let Some((open_paren, close_paren)) = self.fn_param_parens(fn_at) else { return false };
+        if self.fn_params_have_refinement(open_paren, close_paren) {
+            return true;
+        }
+        let mut j = close_paren + 1;
         let mut depth = 0usize;
         let mut where_start = None;
         let mut body_open = None;
         // Bounded: each turn advances `j` by one token to the function body `{` or `;`.
         while let Some(tok) = self.tok(j) {
             match tok.k {
-                K::P(b';') if depth == 0 => return false,
+                K::P(b';') if depth == 0 => {
+                    body_open = Some(j);
+                    break;
+                }
                 K::P(b'{') if depth == 0 => {
                     if self.is_word(self.back(j, 1), "const") {
                         return true;
@@ -4812,7 +4946,8 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                     depth = next_depth;
                 }
                 K::Ident if depth == 0 => match self.str_of(tok) {
-                    "requires" | "ensures" => return true,
+                    "requires" => return true,
+                    "ensures" if accept_ensures => return true,
                     "where" => where_start = Some(j + 1),
                     _ => {}
                 },
@@ -4899,20 +5034,65 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         false
     }
 
-    /// An `unsafe { ... }` block with no machine-checked proof obligation (`#[blaze::proof(..)]`
-    /// on the block/statement/item, an enclosing function carrying a `requires`/`ensures` or
-    /// `where` refinement contract, or a local `#[blaze::trust(unsafe, reason = "..")]`).
+    /// An `unsafe { ... }` block, `unsafe fn` declaration, or `unsafe impl` item with no
+    /// machine-checked proof obligation:
+    /// - `unsafe { ... }`: needs `#[blaze::proof(..)]`, enclosing refinement contract, or local
+    ///   `#[blaze::trust(unsafe, reason = "..")]`.
+    /// - `unsafe fn <name>` (including `unsafe extern ["ABI"] fn <name>`, never `unsafe fn(...)`
+    ///   function pointer types): needs a `requires(..)` / parameter / `where` safety contract or
+    ///   local `#[blaze::trust(unsafe, reason = "..")]`.
+    /// - `unsafe impl`: needs `#[blaze::proof(..)]` or local `#[blaze::trust(unsafe, reason = "..")]`.
     fn unproven_unsafe_word(&mut self, i: usize, t: Tok) {
-        if !matches!(self.tok(i + 1), Some(n) if n.k == K::P(b'{')) {
+        let Some(next) = self.tok(i + 1) else { return };
+        if next.k == K::P(b'{') {
+            if self.scope.unsafe_proven
+                || self.in_proof_region(t.start)
+                || self.enclosing_fn_has_contract()
+            {
+                return;
+            }
+            self.push(Template::UnprovenUnsafe, t.start, t.end, None);
             return;
         }
-        if self.scope.unsafe_proven
-            || self.in_proof_region(t.start)
-            || self.enclosing_fn_has_contract()
-        {
+        if next.k != K::Ident {
             return;
         }
-        self.push(Template::UnprovenUnsafe, t.start, t.end, None);
+        // `unsafe fn <name>` or `unsafe extern ["ABI"] fn <name>`.
+        let fn_at = if next.word() == W_FN {
+            Some(i + 1)
+        } else if next.word() == W_EXTERN {
+            match self.tok(i + 2) {
+                Some(n2) if n2.k == K::Ident && n2.word() == W_FN => Some(i + 2),
+                Some(n2) if n2.k == K::Lit => match self.tok(i + 3) {
+                    Some(n3) if n3.k == K::Ident && n3.word() == W_FN => Some(i + 3),
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(fn_at) = fn_at {
+            // Skip `unsafe fn(...)` function pointer types (only declarations carry a name).
+            if !matches!(self.tok(fn_at + 1), Some(name) if matches!(name.k, K::Ident | K::Raw)) {
+                return;
+            }
+            if self.scope.unsafe_proven
+                || self.in_trust_region(t.start)
+                || self.fn_has_requires_contract(fn_at)
+            {
+                return;
+            }
+            self.push(Template::UnprovenUnsafe, t.start, t.end, Some(Arg::Int(1)));
+            return;
+        }
+        // `unsafe impl ...`.
+        if next.word() == W_IMPL {
+            if self.scope.unsafe_proven || self.in_proof_region(t.start) {
+                return;
+            }
+            self.push(Template::UnprovenUnsafe, t.start, t.end, Some(Arg::Int(2)));
+        }
     }
 
     /// `Ordering::SeqCst` without a `// seqcst: <why>` comment on its line or above it.

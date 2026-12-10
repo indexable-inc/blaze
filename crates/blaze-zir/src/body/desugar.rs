@@ -106,7 +106,7 @@ impl Machine<'_, '_, '_, '_> {
         List { start, len: idx(arms.len()) }
     }
 
-    fn block_of(&mut self, stmts: &[StmtId], tail: Option<ExprId>, kind: BlockKind, r: Range) -> ExprId {
+    pub(crate) fn block_of(&mut self, stmts: &[StmtId], tail: Option<ExprId>, kind: BlockKind, r: Range) -> ExprId {
         let start = idx(self.out.buffers.0.ids.len());
         with alloc = self.allocator() { self.out.buffers.0.ids.extend_from_iter(stmts.iter().map(|s| s.0)) };
         let scope = self.scope();
@@ -291,8 +291,387 @@ impl Machine<'_, '_, '_, '_> {
     }
 
     /// `defer { body }`: lexical scope-exit cleanup block (`docs/plan/design/sans-io-machines.md`).
-        pub(crate) fn defer_op(&mut self, body: ExprId, r: Range) -> ExprId {
+    pub(crate) fn defer_op(&mut self, body: ExprId, r: Range) -> ExprId {
         self.put_expr(Expr::Defer(body), r)
+    }
+
+    /// Kotlin Elvis null-coalescing `LHS ?: RHS`:
+    /// `match LHS { Option::Some(__v) => __v, Option::None => RHS }`.
+    ///
+    /// `RHS` sits inside the `None` arm so it is evaluated lazily only when `LHS` is `None`.
+    pub(crate) fn elvis_op(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Expr {
+        let val = self.hygienic_bind("val", false, r);
+        let some_pat = self.lang_variant_pat(LangItem::OptionSome, &[val], r);
+        let val_ref = self.hygienic_local(val, r);
+        let none_pat = self.lang_variant_pat(LangItem::OptionNone, &[], r);
+        let arms = self.arms(
+            &[
+                Arm { pat: some_pat, guard: None, body: val_ref },
+                Arm { pat: none_pat, guard: None, body: rhs },
+            ],
+            r,
+        );
+        Expr::Match { scrutinee: lhs, arms, source: MatchSource::Normal }
+    }
+
+    /// Function pipe operator `LHS |> RHS`:
+    /// - `x |> f(a, b)` -> `f(x, a, b)`
+    /// - `x |> obj.m(a, b)` -> `obj.m(x, a, b)`
+    /// - `x |> f` -> `f(x)`
+    ///
+    /// Pure ZIR desugaring into standard call / method-call nodes (zero new IR opcodes).
+    pub(crate) fn pipe_op(&mut self, lhs: ExprId, rhs: ExprId, r: Range) -> Expr {
+        match Expr::decode(self.out.buffers.0.exprs[rhs.ix()]) {
+            Ok(Expr::Call { callee, args }) => {
+                let start = idx(self.out.buffers.0.ids.len());
+                let orig_start = args.start as usize;
+                let orig_len = args.len as usize;
+                let alloc = self.allocator();
+                with alloc = alloc {
+                    self.out.buffers.0.ids.push(lhs.0);
+                    for i in orig_start..orig_start + orig_len {
+                        let id = self.out.buffers.0.ids[i];
+                        self.out.buffers.0.ids.push(id);
+                    }
+                }
+                // Replace the consumed inner call slot with `Missing` so no unreferenced
+                // expression remains in the column (same invariant as `builtin_format_args`).
+                self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
+                Expr::Call { callee, args: List { start, len: args.len + 1 } }
+            }
+            Ok(Expr::MethodCall { row, scope }) => {
+                if let Ok(mut mc) = MethodCall::decode(self.out.buffers.0.rows[row.0 as usize]) {
+                    let start = idx(self.out.buffers.0.ids.len());
+                    let orig_start = mc.args.start as usize;
+                    let orig_len = mc.args.len as usize;
+                    let alloc = self.allocator();
+                    with alloc = alloc {
+                        self.out.buffers.0.ids.push(lhs.0);
+                        for i in orig_start..orig_start + orig_len {
+                            let id = self.out.buffers.0.ids[i];
+                            self.out.buffers.0.ids.push(id);
+                        }
+                    }
+                    mc.args = List { start, len: mc.args.len + 1 };
+                    let new_row = self.put_row(mc.encode(), r);
+                    self.out.buffers.0.exprs[rhs.ix()] = Expr::Missing.encode();
+                    Expr::MethodCall { row: new_row, scope }
+                } else {
+                    let start = idx(self.out.buffers.0.ids.len());
+                    with alloc = self.allocator() { self.out.buffers.0.ids.push(lhs.0) };
+                    Expr::Call { callee: rhs, args: List { start, len: 1 } }
+                }
+            }
+            _ => {
+                let start = idx(self.out.buffers.0.ids.len());
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(lhs.0) };
+                Expr::Call { callee: rhs, args: List { start, len: 1 } }
+            }
+        }
+    }
+
+    /// Arms a Zig-style `errdefer <body_or_expr>`:
+    /// emits `let mut __errdefer_armed = true;` and `defer { if __errdefer_armed { <body_or_expr> } }`.
+    pub(crate) fn errdefer_arm(
+        &mut self,
+        body: ExprId,
+        is_block: bool,
+        r: Range,
+    ) -> (PatId, StmtId, StmtId) {
+        let armed_pat = self.hygienic_bind("errdefer_armed", true, r);
+        let true_lit = self.put_expr(Expr::Lit(Lit::Bool(true)), r);
+        let init_stmt = self.put_stmt(Stmt::Let {
+            pat: armed_pat,
+            ty: None,
+            init: Some(true_lit),
+            else_: None,
+        });
+        let then_block = if is_block {
+            body
+        } else {
+            let s = self.put_stmt(Stmt::Expr { expr: body, semi: true });
+            self.block_of(&[s], None, BlockKind::Plain, r)
+        };
+        let armed_ref = self.hygienic_local(armed_pat, r);
+        let guarded = self.put_expr(Expr::If { cond: armed_ref, then: then_block, else_: None }, r);
+        let defer_expr = self.defer_op(guarded, r);
+        let defer_stmt = self.put_stmt(Stmt::Expr { expr: defer_expr, semi: true });
+        (armed_pat, init_stmt, defer_stmt)
+    }
+
+    /// Appends `__errdefer_armed = false;` statements for every `flag` in `flags`.
+    pub(crate) fn errdefer_disarm_stmts(
+        &mut self,
+        flags: &[PatId],
+        r: Range,
+        out: &mut Vec<u32>,
+    ) using alloc: Alloc<'_> {
+        for &flag in flags {
+            let lhs = self.hygienic_local(flag, r);
+            let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+            let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+            let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+            out.push(stmt.0);
+        }
+    }
+
+    /// Wraps an explicit `return [val]` when one or more `errdefer` flags are active:
+    /// - `return` (unit): disarms all active flags and returns `()`.
+    /// - `return val`: inspects `Try::branch(val)` — disarms all active flags on `Continue(ok)`
+    ///   and leaves them armed on `Break(residual)` so `errdefer` runs on `Err`/`None` returns
+    ///   and is skipped on `Ok`/`Some` returns.
+    pub(crate) fn errdefer_wrap_return(
+        &mut self,
+        val: Option<ExprId>,
+        flags: &[PatId],
+        r: Range,
+    ) -> Expr {
+        let Some(val) = val else {
+            let start = idx(self.out.buffers.0.ids.len());
+            for &flag in flags {
+                let lhs = self.hygienic_local(flag, r);
+                let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+                let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+                let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+            }
+            let ret = self.put_expr(Expr::Return { value: None }, r);
+            return Expr::Block {
+                stmts: List { start, len: idx(flags.len()) },
+                tail: Some(ret),
+                scope: self.scope(),
+                kind: BlockKind::Plain,
+            };
+        };
+        // Bind `val` to a hygienic local and constrain it against the enclosing return type via
+        // a dead `if false { return __errdefer_ret; }` so bidirectional inference (`Ok(1)`,
+        // `Ok(vec![])`, `Err(e.into())`, `Box<dyn Error>`) never loses the expected return type
+        // when branching through `Try::branch`.
+        let ret_pat = self.hygienic_bind("errdefer_ret", false, r);
+        let bind_stmt = self.put_stmt(Stmt::Let {
+            pat: ret_pat,
+            ty: None,
+            init: Some(val),
+            else_: None,
+        });
+        let false_lit = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+        let ret_constrain_ref = self.hygienic_local(ret_pat, r);
+        let dead_ret = self.put_expr(Expr::Return { value: Some(ret_constrain_ref) }, r);
+        let dead_then = self.block_of(&[], Some(dead_ret), BlockKind::Plain, r);
+        let constrain_if = self.put_expr(Expr::If { cond: false_lit, then: dead_then, else_: None }, r);
+        let constrain_stmt = self.put_stmt(Stmt::Expr { expr: constrain_if, semi: true });
+
+        let ret_branch_ref = self.hygienic_local(ret_pat, r);
+        let branch = self.lang_call(LangItem::TryTraitBranch, &[ret_branch_ref], r);
+        // `ControlFlow::Continue(ok) => { flag0 = false; ...; return Try::from_output(ok) }`
+        let ok_pat = self.hygienic_bind("ok", false, r);
+        let cont_pat = self.lang_variant_pat(LangItem::ControlFlowContinue, &[ok_pat], r);
+        let disarm_start = idx(self.out.buffers.0.ids.len());
+        for &flag in flags {
+            let lhs = self.hygienic_local(flag, r);
+            let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+            let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+            let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+            with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+        }
+        let ok_ref = self.hygienic_local(ok_pat, r);
+        let from_ok = self.lang_call(LangItem::TryTraitFromOutput, &[ok_ref], r);
+        let ret_ok = self.put_expr(Expr::Return { value: Some(from_ok) }, r);
+        let cont_body = self.put_expr(
+            Expr::Block {
+                stmts: List { start: disarm_start, len: idx(flags.len()) },
+                tail: Some(ret_ok),
+                scope: self.scope(),
+                kind: BlockKind::Plain,
+            },
+            r,
+        );
+        // `ControlFlow::Break(residual) => return FromResidual::from_residual(residual)`
+        let res_pat = self.hygienic_bind("residual", false, r);
+        let break_pat = self.lang_variant_pat(LangItem::ControlFlowBreak, &[res_pat], r);
+        let res_ref = self.hygienic_local(res_pat, r);
+        let from_res = self.lang_call(LangItem::TryTraitFromResidual, &[res_ref], r);
+        let ret_err = self.put_expr(Expr::Return { value: Some(from_res) }, r);
+        let arms = self.arms(
+            &[
+                Arm { pat: cont_pat, guard: None, body: cont_body },
+                Arm { pat: break_pat, guard: None, body: ret_err },
+            ],
+            r,
+        );
+        let matched = self.put_expr(Expr::Match { scrutinee: branch, arms, source: MatchSource::Try }, r);
+        let outer_start = idx(self.out.buffers.0.ids.len());
+        with alloc = self.allocator() {
+            self.out.buffers.0.ids.push(bind_stmt.0);
+            self.out.buffers.0.ids.push(constrain_stmt.0);
+        }
+        Expr::Block {
+            stmts: List { start: outer_start, len: 2 },
+            tail: Some(matched),
+            scope: self.scope(),
+            kind: BlockKind::Plain,
+        }
+    }
+
+    /// Wraps a block's tail expression when `flags` were armed in that block:
+    /// - On the function/closure root block (`is_fn_root`): binds `tail`, constrains it against
+    ///   the return type via dead `if false { return __errdefer_ret; }`, and branches on
+    ///   `Try::branch` so `Ok`/`Some` disarms `flags` and `Err`/`None` leaves `flags` armed.
+    /// - On a non-root block (or `try { ... }` block): evaluates `tail` FIRST (while `flags` stay
+    ///   armed in case `tail` exits via `?`), then disarms `flags`, then yields the value.
+    pub(crate) fn errdefer_wrap_tail(
+        &mut self,
+        tail: ExprId,
+        flags: &[PatId],
+        is_fn_root: bool,
+        r: Range,
+    ) -> ExprId {
+        if is_fn_root {
+            let ret_pat = self.hygienic_bind("errdefer_ret", false, r);
+            let bind_stmt = self.put_stmt(Stmt::Let {
+                pat: ret_pat,
+                ty: None,
+                init: Some(tail),
+                else_: None,
+            });
+            let false_lit = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+            let ret_constrain_ref = self.hygienic_local(ret_pat, r);
+            let dead_ret = self.put_expr(Expr::Return { value: Some(ret_constrain_ref) }, r);
+            let dead_then = self.block_of(&[], Some(dead_ret), BlockKind::Plain, r);
+            let constrain_if = self.put_expr(Expr::If { cond: false_lit, then: dead_then, else_: None }, r);
+            let constrain_stmt = self.put_stmt(Stmt::Expr { expr: constrain_if, semi: true });
+
+            let ret_branch_ref = self.hygienic_local(ret_pat, r);
+            let branch = self.lang_call(LangItem::TryTraitBranch, &[ret_branch_ref], r);
+            let ok_pat = self.hygienic_bind("ok", false, r);
+            let cont_pat = self.lang_variant_pat(LangItem::ControlFlowContinue, &[ok_pat], r);
+            let disarm_start = idx(self.out.buffers.0.ids.len());
+            for &flag in flags {
+                let lhs = self.hygienic_local(flag, r);
+                let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+                let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+                let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+            }
+            let ok_ref = self.hygienic_local(ok_pat, r);
+            let from_ok = self.lang_call(LangItem::TryTraitFromOutput, &[ok_ref], r);
+            let cont_body = self.put_expr(
+                Expr::Block {
+                    stmts: List { start: disarm_start, len: idx(flags.len()) },
+                    tail: Some(from_ok),
+                    scope: self.scope(),
+                    kind: BlockKind::Plain,
+                },
+                r,
+            );
+            let res_pat = self.hygienic_bind("residual", false, r);
+            let break_pat = self.lang_variant_pat(LangItem::ControlFlowBreak, &[res_pat], r);
+            let res_ref = self.hygienic_local(res_pat, r);
+            let from_res = self.lang_call(LangItem::TryTraitFromResidual, &[res_ref], r);
+            let arms = self.arms(
+                &[
+                    Arm { pat: cont_pat, guard: None, body: cont_body },
+                    Arm { pat: break_pat, guard: None, body: from_res },
+                ],
+                r,
+            );
+            let matched = self.put_expr(Expr::Match { scrutinee: branch, arms, source: MatchSource::Try }, r);
+            self.block_of(&[bind_stmt, constrain_stmt], Some(matched), BlockKind::Plain, r)
+        } else {
+            let val_pat = self.hygienic_bind("val", false, r);
+            let bind_stmt = self.put_stmt(Stmt::Let {
+                pat: val_pat,
+                ty: None,
+                init: Some(tail),
+                else_: None,
+            });
+            let start = idx(self.out.buffers.0.ids.len());
+            with alloc = self.allocator() { self.out.buffers.0.ids.push(bind_stmt.0) };
+            for &flag in flags {
+                let lhs = self.hygienic_local(flag, r);
+                let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+                let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+                let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+            }
+            let val_ref = self.hygienic_local(val_pat, r);
+            self.put_expr(
+                Expr::Block {
+                    stmts: List { start, len: idx(flags.len()) + 1 },
+                    tail: Some(val_ref),
+                    scope: self.scope(),
+                    kind: BlockKind::Plain,
+                },
+                r,
+            )
+        }
+    }
+
+    /// Wraps a `break [val]` or `continue` that exits scopes owning `flags`:
+    /// evaluates any `val` first (while `flags` stay armed in case `val` fails via `?`),
+    /// disarms `flags`, and emits the jump expression (returning `(outer_expr, jump_expr)` so
+    /// the caller registers `jump_expr` on the target entry).
+    pub(crate) fn errdefer_wrap_jump(
+        &mut self,
+        want_loop: bool,
+        value: Option<ExprId>,
+        flags: &[PatId],
+        r: Range,
+    ) -> (ExprId, ExprId) {
+        if !want_loop && let Some(val) = value {
+            let val_pat = self.hygienic_bind("val", false, r);
+            let bind_stmt = self.put_stmt(Stmt::Let {
+                pat: val_pat,
+                ty: None,
+                init: Some(val),
+                else_: None,
+            });
+            let start = idx(self.out.buffers.0.ids.len());
+            with alloc = self.allocator() { self.out.buffers.0.ids.push(bind_stmt.0) };
+            for &flag in flags {
+                let lhs = self.hygienic_local(flag, r);
+                let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+                let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+                let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+            }
+            let val_ref = self.hygienic_local(val_pat, r);
+            let jump = self.put_expr(Expr::Break { value: Some(val_ref), target: None }, r);
+            let outer = self.put_expr(
+                Expr::Block {
+                    stmts: List { start, len: idx(flags.len()) + 1 },
+                    tail: Some(jump),
+                    scope: self.scope(),
+                    kind: BlockKind::Plain,
+                },
+                r,
+            );
+            (outer, jump)
+        } else {
+            let start = idx(self.out.buffers.0.ids.len());
+            for &flag in flags {
+                let lhs = self.hygienic_local(flag, r);
+                let rhs = self.put_expr(Expr::Lit(Lit::Bool(false)), r);
+                let assign = self.put_expr(Expr::Assign { lhs, rhs }, r);
+                let stmt = self.put_stmt(Stmt::Expr { expr: assign, semi: true });
+                with alloc = self.allocator() { self.out.buffers.0.ids.push(stmt.0) };
+            }
+            let jump = if want_loop {
+                self.put_expr(Expr::Continue { target: None }, r)
+            } else {
+                self.put_expr(Expr::Break { value: None, target: None }, r)
+            };
+            let outer = self.put_expr(
+                Expr::Block {
+                    stmts: List { start, len: idx(flags.len()) },
+                    tail: Some(jump),
+                    scope: self.scope(),
+                    kind: BlockKind::Plain,
+                },
+                r,
+            );
+            (outer, jump)
+        }
     }
 
     /// An `async fn`'s body: its parameters (`pats`, the written patterns) become the coroutine's
@@ -529,6 +908,21 @@ impl Machine<'_, '_, '_, '_> {
                                 // rustc: "functional record updates are not allowed in
                                 // destructuring assignments".
                                 let br = self.out.buffers.0.expr_ranges[b.0 as usize];
+                                self.diag(DiagKind::FruInDestructuringAssignment, br);
+                                true
+                            }
+                            StructBase::Spreads(s) => {
+                                let br = usize::try_from(s.start)
+                                    .ok()
+                                    .and_then(|i| self.out.buffers.0.ids.get(i).copied())
+                                    .and_then(|id| usize::try_from(id).ok())
+                                    .and_then(|i| self.out.buffers.0.expr_ranges.get(i).copied())
+                                    .or_else(|| {
+                                        usize::try_from(cur.0)
+                                            .ok()
+                                            .and_then(|i| self.out.buffers.0.expr_ranges.get(i).copied())
+                                    })
+                                    .unwrap_or(Range::new(0, 0));
                                 self.diag(DiagKind::FruInDestructuringAssignment, br);
                                 true
                             }

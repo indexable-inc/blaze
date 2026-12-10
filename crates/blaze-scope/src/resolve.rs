@@ -50,9 +50,10 @@ use blaze_surface::{
 };
 use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
 use blaze_unit_graph::Implicit;
-use blaze_zir::{RenderedItems, ZirSlab};
+use blaze_zir::{Extensions, RenderedItems, ZirSlab};
 use blaze_zir::file_items::{
-    Bodies, DelimToken, LitToken, Outline, TokenColumns, outline, outline_auto_extensions,
+    Bodies, DelimToken, LitToken, Outline, TokenColumns, outline, outline_with_defaults,
+    outline_with_extensions,
 };
 
 use crate::graph::{CrateGraph, CrateId, ExternGone, GraphCrate, GraphDep, GraphError, RootAttrs, Sysroot};
@@ -328,10 +329,21 @@ pub struct SharedOutline<'a>(Outline<'a>);
 // SAFETY: the only constructor copies the parser's plain columns into a SharedAlloc.
 // No input text or parser scratch is borrowed, and no method exposes the erased allocator.
 unsafe impl Send for SharedOutline<'_> {}
+// SAFETY: `SharedOutline` is immutable after construction (all `Outline` fields are plain
+// value columns / `BpTree` bytes with zero interior mutability; `copy_into` only reads them).
+unsafe impl Sync for SharedOutline<'_> {}
 
 impl<'a> SharedOutline<'a> {
     pub fn parse(text: &str, edition: Edition, heap: blaze_own::SharedAlloc<'a>) -> Self {
         Self(outline(text, edition, heap.local()))
+    }
+
+    pub fn parse_with_defaults(text: &str, edition: Edition, defaults: Extensions, heap: blaze_own::SharedAlloc<'a>) -> Self {
+        Self(outline_with_defaults(text, edition, Bodies::Skipped, defaults, heap.local()))
+    }
+
+    pub fn parse_with_extensions(text: &str, edition: Edition, extensions: Extensions, heap: blaze_own::SharedAlloc<'a>) -> Self {
+        Self(outline_with_extensions(text, edition, Bodies::Skipped, extensions, heap.local()))
     }
 
     pub fn into_frame<'b>(self, alloc: Alloc<'b>) -> Outline<'b> {
@@ -2927,7 +2939,15 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let unread = |error| NamesError::SourceUnread { krate: input.name, error };
     let root_text = sources.source(index, input.root).known().map_err(unread)?.ok_or(NamesError::RootNotRead { krate: input.name, path: input.root })?;
     let mut set = FileSet::new_in(alloc);
-    let root_outline = outline_auto_extensions(root_text, edition, Bodies::Skipped, alloc);
+    let defaults = input.implicit.std.default_extensions();
+    let mut root_outlines = AVec::with_capacity_in(1, alloc);
+    par.outline_files(input.name, &[(input.root, root_text)], edition, defaults, alloc, &mut root_outlines)?;
+    if root_outlines.len() != 1 {
+        return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: root_outlines.len() });
+    }
+    let root_outline = root_outlines
+        .pop()
+        .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
     let root_file = set.add(file_of(input.root, root_text, root_outline, input.shown_from, bump));
     let cfg_version = file_enables_feature(cfg, &set.at(usize::try_from(root_file).unwrap_or(0)).outline, root_text, "cfg_version", alloc);
     let cfg_with_version = if cfg_version {
@@ -2964,7 +2984,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
             break;
         }
         let mut outlines = AVec::with_capacity_in(read.len(), alloc);
-        par.outline_files(input.name, read, edition, alloc, &mut outlines)?;
+        par.outline_files(input.name, read, edition, defaults, alloc, &mut outlines)?;
         if outlines.len() != read.len() {
             return Err(NamesError::OutlineCount { krate: input.name, files: read.len(), outlines: outlines.len() });
         }
@@ -2991,7 +3011,7 @@ fn walked_files<'a, S: SourceTexts<'a>, P: Par>(
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints,
+        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
         recursion_limit,
     };
     let macro_exports = core::mem::replace(&mut low.macro_exports, AVec::new_in(alloc));
@@ -3020,7 +3040,7 @@ fn root_record_of<'a>(
     let root_attrs = RootAttrs {
         no_std: attrs.no_std,
         no_core: attrs.no_core,
-        arbitrary_ints: attrs.arbitrary_ints,
+        arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
         recursion_limit,
     };
     let plan = root_plan(graph, id, root_attrs, built, notes, bump)?;
@@ -3051,6 +3071,8 @@ fn root_record_of<'a>(
         extern_crates: &low.decls[0].extern_crates,
         macro_use: &low.macro_use,
         macro_exports,
+        default_arbitrary_ints: input.implicit.std.default_arbitrary_ints(),
+        default_features: input.implicit.std.default_lang_features(),
     };
     let mut root_notes = AVec::new_in(alloc);
     let cr = crate_root(&root_input, &plan, &mut root_notes, alloc);
@@ -3110,7 +3132,16 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
                 // A file gone: the file set moved under the record. One not read is no gone one.
                 let found = sources.source(index, m.file).known().map_err(|error| NamesError::SourceUnread { krate: input.name, error })?;
                 let Some(text) = found else { return Ok(None) };
-                set.add(file_of(m.file, text, outline(text, edition, alloc), input.shown_from, bump));
+                let defaults = input.implicit.std.default_extensions();
+                let mut file_outlines = AVec::with_capacity_in(1, alloc);
+                par.outline_files(input.name, &[(m.file, text)], edition, defaults, alloc, &mut file_outlines)?;
+                if file_outlines.len() != 1 {
+                    return Err(NamesError::OutlineCount { krate: input.name, files: 1, outlines: file_outlines.len() });
+                }
+                let outlined = file_outlines
+                    .pop()
+                    .ok_or(NamesError::OutlineCount { krate: input.name, files: 1, outlines: 0 })?;
+                set.add(file_of(m.file, text, outlined, input.shown_from, bump));
             }
         }
     }
@@ -3226,7 +3257,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             RootAttrs {
                 no_std: record.no_std,
                 no_core: record.no_core,
-                arbitrary_ints: record.arbitrary_ints,
+                arbitrary_ints: record.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
                 recursion_limit: record.recursion_limit,
             },
             stored,
@@ -3236,7 +3267,7 @@ fn from_tree_record<'a, S: SourceTexts<'a>, P: Par>(
             let root_attrs = RootAttrs {
                 no_std: attrs.no_std,
                 no_core: attrs.no_core,
-                arbitrary_ints: attrs.arbitrary_ints,
+                arbitrary_ints: attrs.arbitrary_ints || input.implicit.std.default_arbitrary_ints(),
                 recursion_limit,
             };
             (root_attrs, root_record_of(graph, input, id, root_file, &attrs, &tree, &mut low, &exports, built, notes, bump)?)

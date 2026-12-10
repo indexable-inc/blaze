@@ -3,10 +3,6 @@
 //! refused by its own variant, and `from_v1` placed against blaze-code's `place` and
 //! `place_resolved` as the oracle. Each test prints the line its doc comment names.
 
-extern crate std;
-
-use std::println;
-
 use blaze_code::a64::adrp_ldr_target;
 use blaze_code::image::ImageError;
 use blaze_code::place::{At, Words};
@@ -141,7 +137,7 @@ fn every(alloc: Alloc<'static>) -> Emitted<'static> {
 /// the seal does not merge the duplicate target, renumber the call, or drop the unused name.
 #[test]
 fn every_section_round_trips_to_equal_bytes() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let sealed = seal(every(alloc)).unwrap();
     let mut first: AVec<'static, u8> = Vec::new_in(alloc);
     encode(&sealed, &mut first);
@@ -149,7 +145,7 @@ fn every_section_round_trips_to_equal_bytes() {
     assert_eq!(view.targets(), 4, "the duplicate target is merged");
     assert_eq!(view.relocs(), 8);
     let call = view.reloc(0);
-    assert_eq!(view.target(call.target as usize), func("f"), "the call's index is renumbered");
+    assert_eq!(view.target(usize::try_from(call.target).unwrap()), func("f"), "the call's index is renumbered");
     assert_eq!(view.names(), 1, "the unused name is dropped");
     assert_eq!(view.name(Symbol::of_name("puts")), Some("puts"));
     assert_eq!(view.word(0), Word { at: 0, target: view.word(0).target, addend: 4 }, "words sorted by offset");
@@ -172,14 +168,13 @@ fn every_section_round_trips_to_equal_bytes() {
     let mut second: AVec<'static, u8> = Vec::new_in(alloc);
     encode(&again, &mut second);
     assert!(first[..] == second[..], "the second encoding differs");
-    println!("bzcode03: a record with every section reads back and encodes to equal bytes");
 }
 
 /// Prints `bzcode03: each unsorted list is refused by its own variant`. Fails if a list the
 /// caller sorts is sorted quietly or refused under another list's name (the control seals).
 #[test]
 fn each_unsorted_list_is_refused_by_its_own_variant() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     assert!(seal(every(alloc)).is_ok(), "the control record seals");
 
     let mut e = every(alloc);
@@ -209,7 +204,6 @@ fn each_unsorted_list_is_refused_by_its_own_variant() {
     let mut e = every(alloc);
     e.reads.push(Read { fact: [3; 32], digest: [9; 32] });
     assert_eq!(seal(e).err(), Some(FormError::ReadsUnsorted { row: 2 }), "a repeated fact is refused too");
-    println!("bzcode08: each unsorted list is refused by its own variant");
 }
 
 /// Prints `bzcode08: each broken rule of the new columns is refused by its own variant`. Fails
@@ -218,7 +212,7 @@ fn each_unsorted_list_is_refused_by_its_own_variant() {
 /// on a relocation's or a relro word's bytes seals (the control seals).
 #[test]
 fn each_broken_column_rule_is_refused_by_its_own_variant() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     assert!(seal(every(alloc)).is_ok(), "the control record seals");
     let refused = |change: &dyn Fn(&mut Emitted<'static>)| {
         let mut e = every(alloc);
@@ -242,7 +236,6 @@ fn each_broken_column_rule_is_refused_by_its_own_variant() {
     // Relro 16..24 is the `Abs64`'s, 0..8 a word's: zero bytes, so only the reference rule stops them.
     assert_eq!(refused(&|e| e.position_slots.push(slot(relro, 20))), Some(FormError::SlotOverlapsReference { part: relro, at: 20 }));
     assert_eq!(refused(&|e| e.position_slots.push(slot(relro, 4))), Some(FormError::SlotOverlapsReference { part: relro, at: 4 }));
-    println!("bzcode08: each broken rule of the new columns is refused by its own variant");
 }
 
 /// The run's reservation: the slot words at `TABLE`, the thunk words 64 KiB after them (another
@@ -308,7 +301,7 @@ fn inst(code: &[u8], at: usize) -> u32 {
 
 #[test]
 fn arm64_place_routes_calls_loads_relro_and_words() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let at = At { code: CODE + 0x40, relro: CODE + 0x8000 };
     let symbol = Symbol::of_name("h");
 
@@ -332,7 +325,7 @@ fn arm64_place_routes_calls_loads_relro_and_words() {
 
 #[test]
 fn bzcode10_carries_alignments_traps_and_places_position_slots() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let at = At { code: CODE + 0x40, relro: CODE + 0x8000 };
     let symbol = Symbol::of_name("h");
     let mut emitted = arm64_emitted(alloc);
@@ -374,7 +367,7 @@ fn bzcode10_carries_alignments_traps_and_places_position_slots() {
 /// refuses nonzero addends, and refuses `bzcode08` as `OtherForm { got: 8, want: 10 }`.
 #[test]
 fn weak_outside_round_trips_through_bzcode10() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let mut emitted = Emitted::new_in(alloc);
     for inst in [0x9000_0000u32, 0xF940_0000, 0xD65F_03C0] {
         emitted.code.extend_from_slice(&inst.to_le_bytes());
@@ -435,7 +428,7 @@ fn x86_64_pc32_and_got_pc32_require_minus_four_addend_for_imports_and_outside() 
 /// rejects traps/pads running past code or into the prologue.
 #[test]
 fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 23-byte x86-64 body (not a multiple of 4!):
     //  0..4:   55 48 89 E5           push rbp; mov rbp, rsp
     //  4..5:   90                    nop
@@ -548,7 +541,7 @@ fn x86_64_variable_length_bzcode10_seals_and_keeps_arm64_strict() {
 /// - Out-of-range displacements (> ±2 GiB) and invalid GOT opcodes are refused by name.
 #[test]
 fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     // 0..5:   E8 00 00 00 00          call g         (Pc32 at 1, addend -4 -> THUNKS + 16)
     // 5..12:  48 8D 05 00 00 00 00    lea rax, [rip] (Pc32 at 8, OWN_RELRO, addend 8 - 4 -> at.relro + 8)
     // 12..18: FF 15 00 00 00 00       call [rip + f] (GotPc32 at 14, addend -4 -> slot word TABLE)
@@ -641,7 +634,7 @@ fn x86_64_place_patches_pc32_and_got_pc32_and_refuses_out_of_range() {
 fn trap_at_names_after_call_for_arm64_and_x86_64() {
     use blaze_code::trap::{ABORT, Reason, TrapAt, UNREACHABLE};
 
-    let alloc = Alloc::global();
+    let alloc = blaze_own::testing::heap().alloc();
     let callee = Symbol([0x5a; 32]);
     let mut a64 = Emitted::new_in(alloc);
     for word in [ADRP_X16, LDR_X16, BLR_X16, 0xd420_0000 | (UNREACHABLE << 5), 0xd503_201f, 0xd420_0000 | (ABORT << 5)] {

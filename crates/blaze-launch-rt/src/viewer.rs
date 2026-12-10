@@ -366,7 +366,8 @@ fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> Option<blaze_sys::p
         0o600,
     )
     .ok()?;
-    blaze_sys::posix::io::flock(owned.fd(), blaze_sys::posix::io::FlockOp::SharedNonBlock).ok()?;
+    use blaze_sys::posix::io::{LockOp, flock};
+    flock(owned.fd(), LockOp::SHARED | LockOp::NONBLOCK).ok()?;
     Some(owned)
 }
 

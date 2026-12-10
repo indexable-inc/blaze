@@ -28,6 +28,15 @@ pub(crate) enum Side {
     Host = 1,
 }
 
+impl Side {
+    const fn discriminant(self) -> u32 {
+        match self {
+            Self::Target => 0,
+            Self::Host => 1,
+        }
+    }
+}
+
 /// A feature value, borrowed from the facts.
 #[derive(Clone, Copy)]
 enum V<'s> {
@@ -101,7 +110,7 @@ fn get(bits: &[u64], at: usize) -> bool {
 }
 
 fn node(id: LockId, side: Side) -> u32 {
-    id.0 * 2 + side as u32
+    id.0 * 2 + side.discriminant()
 }
 
 fn node_id(node: u32) -> LockId {
@@ -133,6 +142,8 @@ pub struct Resolution<'l, 'a> {
     mode: Mode<'l, 'a>,
     resolver: Resolver,
     members: AVec<'a, bool>,
+    /// Selected root packages (`Ask::roots`): ONLY roots may activate `[dev-dependencies]`.
+    roots: AVec<'a, bool>,
     answers: AVec<'a, Answer<'a>>,
     /// Per package, per dependency entry: whether its platform holds on (target, host).
     holds: AVec<'a, AVec<'a, (bool, bool)>>,
@@ -175,6 +186,15 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let n = lock.packages.len();
         let mut members = Vec::with_capacity_in(n, alloc);
         members.resize(n, false);
+        let mut roots = Vec::with_capacity_in(n, alloc);
+        roots.resize(n, false);
+        if let Mode::Workspace(ask) = &mode {
+            for &root in ask.roots.iter() {
+                if let Some(slot) = roots.get_mut(root.index()) {
+                    *slot = true;
+                }
+            }
+        }
         let mut answers = Vec::with_capacity_in(n, alloc);
         let mut holds = Vec::with_capacity_in(n, alloc);
         let mut cached_locked = Vec::with_capacity_in(n, alloc);
@@ -191,6 +211,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             mode,
             resolver,
             members,
+            roots,
             answers,
             holds,
             cached_locked,
@@ -332,6 +353,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
         }
     }
 
+    /// Whether `id` is a selected root package in `Ask::roots` (the only packages whose
+    /// `[dev-dependencies]` may ever enter feature resolution or unit graphs).
+    fn is_root(&self, id: LockId) -> bool {
+        self.roots.get(id.index()).copied().unwrap_or(false)
+    }
+
     /// Whether dependency entry `e` of `id` takes part from a node of `side`.
     fn passes(&self, id: LockId, package: &Package<'_>, side: Side, e: usize) -> bool {
         let dep = &package.deps[e];
@@ -354,10 +381,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         };
         if dep.kind == DepKind::Dev {
-            // Dev-dependencies are a workspace member's only (a published package's are not
-            // in the lock), and take part when tests are built; resolver 1 always unifies them.
+            // Dev-dependencies belong ONLY to selected root workspace members (never transitive
+            // dependencies, even when those dependencies are also workspace members: Cargo never
+            // compiles or activates `[dev-dependencies]` of a dependency crate). Under resolver 2/3
+            // they take part only when tests are built; resolver 1 always unifies roots' dev-deps.
             let wanted = (ask.tests || self.resolver == Resolver::V1 || self.plant == Plant::DevLeaks) && self.plant != Plant::DevIgnored;
-            if !self.members[id.index()] || !wanted {
+            if !self.members[id.index()] || !self.is_root(id) || !wanted {
                 return false;
             }
         }
@@ -606,26 +635,28 @@ impl<'l, 'a> Resolution<'l, 'a> {
     fn step<'s>(&'s self, st: &mut State<'s, 'a>, work: Work<'s>) -> Result<(), UnitError<'a>> {
         match work {
             Work::Visit(n) => {
-                if st.visited[n as usize] {
+                let index = usize::try_from(n).expect("node index fits in usize");
+                if st.visited[index] {
                     return Ok(());
                 }
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-                st.visited[n as usize] = true;
+                st.visited[index] = true;
                 for (e, dep) in package.deps.iter().enumerate() {
                     if !dep.optional && self.passes(id, package, node_side(n), e) {
-                        st.work.push(Work::Edge(n, e as u32));
+                        st.work.push(Work::Edge(n, crate::low_u32(e)));
                     }
                 }
             }
             Work::Edge(n, e) => {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-                let dep = &package.deps[e as usize];
+                let e = usize::try_from(e).expect("dependency index fits in usize");
+                let dep = &package.deps[e];
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
-                let child_id = self.locked(id, package, e as usize)?;
+                let child_id = self.locked(id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
                 if dep.default_features && child.feature("default").is_some() {
@@ -639,11 +670,12 @@ impl<'l, 'a> Resolution<'l, 'a> {
             Work::DepFeat(n, e, feature) => {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
-                let dep = &package.deps[e as usize];
+                let e = usize::try_from(e).expect("dependency index fits in usize");
+                let dep = &package.deps[e];
                 if dep.artifact.is_some() {
                     return Ok(());
                 }
-                let child_id = self.locked(id, package, e as usize)?;
+                let child_id = self.locked(id, package, e)?;
                 let Some(child) = self.facts(child_id, &mut st.needs) else { return Ok(()) };
                 let cn = node(child_id, self.fside(self.child_side(node_side(n), dep.kind, child)));
                 st.work.push(Work::Value(cn, V::parse(feature), &package.name));
@@ -657,6 +689,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let id = node_id(n);
         let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
         let side = node_side(n);
+        let index = usize::try_from(n).expect("node index fits in usize");
         let no_dep = |name: &str| UnitError::NoSuchDependency { package: package.name.clone(), dep: own(name, self.alloc) };
         match value {
             V::Feature(name) => {
@@ -668,7 +701,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     }
                     return Err(self.no_feature(package, name, by));
                 };
-                if set(&mut st.feats[n as usize], f) {
+                if set(&mut st.feats[index], f) {
                     for value in package.features[f].values.iter() {
                         st.work.push(Work::Value(n, V::of(value), &package.name));
                     }
@@ -683,12 +716,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         continue;
                     }
                     if dep.optional {
-                        set(&mut st.active[n as usize], e);
+                        set(&mut st.active[index], e);
                     }
-                    st.work.push(Work::Edge(n, e as u32));
+                    let e = crate::low_u32(e);
+                    st.work.push(Work::Edge(n, e));
                     for &(dn, dname, feature) in st.deferred.iter() {
                         if dn == n && dname == name {
-                            st.work.push(Work::DepFeat(n, e as u32, feature));
+                            st.work.push(Work::DepFeat(n, e, feature));
                         }
                     }
                 }
@@ -702,7 +736,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                         continue;
                     }
                     if dep.optional {
-                        let on = get(&st.active[n as usize], e);
+                        let on = get(&st.active[index], e);
                         if weak && !on && self.plant != Plant::WeakEnables {
                             st.deferred.push((n, name, feature));
                             continue;
@@ -714,7 +748,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                             st.work.push(Work::Value(n, V::Feature(name), by));
                         }
                     }
-                    st.work.push(Work::DepFeat(n, e as u32, feature));
+                    st.work.push(Work::DepFeat(n, crate::low_u32(e), feature));
                 }
             }
         }
@@ -730,7 +764,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// needed or unavailable. An integration test, example or bench builds with the
     /// dev-dependencies (rule 8), so its `dep/feature` may name one; a binary's may not.
     fn required_off<'s>(&'s self, st: &State<'s, 'a>, id: LockId, package: &Package<'a>, kind: LeftOutKind, name: &str, required: &[Text<'a>]) -> Result<AVec<'a, Text<'a>>, UnitError<'a>> {
-        let n = node(id, Side::Target) as usize;
+        let n = usize::try_from(node(id, Side::Target)).expect("node index fits in usize");
         let mut off = Vec::new_in(self.alloc);
         let asked_by = || {
             let mut by = String::new_in(self.alloc);
@@ -775,7 +809,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let Some(f) = child.feature(feature) else {
                     return Err(UnitError::NoSuchFeature { package: child.name.clone(), feature: own(feature, self.alloc), asked_by: asked_by() });
                 };
-                let cn = node(child_id, self.fside(self.child_side(Side::Target, dep.kind, child))) as usize;
+                let cn = usize::try_from(node(child_id, self.fside(self.child_side(Side::Target, dep.kind, child)))).expect("node index fits in usize");
                 on |= get(&st.feats[cn], f);
             }
             if !named {
@@ -805,7 +839,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             if let Some(&at) = index.get(&key) {
                 return at;
             }
-            let at = keys.len() as u32;
+            let at = crate::low_u32(keys.len());
             keys.push(key);
             index.insert(key, at);
             tmp.push(Tmp { target, deps: Vec::new_in(alloc), build_script: None });
@@ -877,9 +911,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let mut skipped = |kind: LeftOutKind, name: &Text<'a>, off: AVec<'a, Text<'a>>| {
                         left_out.push(LeftOut { package: root, package_name: package.name.clone(), kind, name: name.clone(), off });
                     };
-                    for i in 0..package.bins.len() as u32 {
+                    for i in 0..crate::low_u32(package.bins.len()) {
                         // Its test unit goes with it.
-                        let bin = &package.bins[i as usize];
+                        let bin = &package.bins[UnitId(i).index()];
                         let off = self.required_off(st, root, package, LeftOutKind::Bin, bin.name.as_str(), &bin.required_features)?;
                         if !off.is_empty() {
                             skipped(LeftOutKind::Bin, &bin.name, off);
@@ -906,7 +940,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                                 skipped(kind, &extra.name, off);
                                 continue;
                             }
-                            add(root, Target::Extra(i as u32, extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
+                            add(root, Target::Extra(crate::low_u32(i), extra), Side::Target, Side::Target, &mut keys, &mut index, &mut tmp);
                         }
                     }
                 }
@@ -918,16 +952,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let mut next = 0usize;
         while next < keys.len() {
             let key = keys[next];
-            let at = next as u32;
+            let at = UnitId(crate::low_u32(next)).index();
             next += 1;
             let id = LockId(key.id);
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
-            let n = node(id, key.fside);
+            let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
             let mut deps: AVec<'a, (Text<'a>, u32)> = Vec::new_in(alloc);
             for (e, dep) in package.deps.iter().enumerate() {
                 let wanted = match key.kind {
                     Kind::BuildScript => dep.kind == DepKind::Build,
-                    Kind::TestLib | Kind::TestBin | Kind::Extra => dep.kind == DepKind::Normal || (dep.kind == DepKind::Dev && self.members[id.index()]),
+                    Kind::TestLib | Kind::TestBin | Kind::Extra => {
+                        dep.kind == DepKind::Normal || (dep.kind == DepKind::Dev && self.members[id.index()] && self.is_root(id))
+                    }
                     Kind::Lib | Kind::ProcMacro | Kind::Bin => dep.kind == DepKind::Normal,
                 };
                 if !wanted {
@@ -938,7 +974,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     true => on_host,
                     false => on_target,
                 };
-                if !on || (dep.optional && !get(&st.active[n as usize], e)) {
+                if !on || (dep.optional && !get(&st.active[n], e)) {
                     continue;
                 }
                 if let Some(artifact) = &dep.artifact {
@@ -993,8 +1029,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
             };
             deps.sort_by(|a, b| (a.0.as_str(), a.1).cmp(&(b.0.as_str(), b.1)));
             deps.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-            tmp[at as usize].deps = deps;
-            tmp[at as usize].build_script = build_script;
+            tmp[at].deps = deps;
+            tmp[at].build_script = build_script;
         }
         if !needs.is_empty() {
             needs.sort_unstable();
@@ -1008,25 +1044,26 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // The order: by package (name, version, source), then kind, then configuration; ids
         // are positions in it, so the bytes do not depend on the lock's order or the walk's.
         let mut order: AVec<'a, u32> = Vec::with_capacity_in(keys.len(), alloc);
-        for i in 0..keys.len() as u32 {
+        for i in 0..crate::low_u32(keys.len()) {
             order.push(i);
         }
         let sort_key = |k: &Key| {
             let p = self.lock.package(LockId(k.id));
             (p.name.as_str(), &p.version, p.source_text.as_str(), k.kind, k.idx, k.platform, k.fside)
         };
-        order.sort_by(|a, b| sort_key(&keys[*a as usize]).cmp(&sort_key(&keys[*b as usize])));
+        order.sort_by(|a, b| sort_key(&keys[UnitId(*a).index()]).cmp(&sort_key(&keys[UnitId(*b).index()])));
         let mut new_id: AVec<'a, u32> = Vec::with_capacity_in(keys.len(), alloc);
         new_id.resize(keys.len(), 0);
         for (pos, &old) in order.iter().enumerate() {
-            new_id[old as usize] = pos as u32;
+            new_id[UnitId(old).index()] = u32::try_from(pos).expect("unit index fits in u32");
         }
         let mut units = Vec::with_capacity_in(keys.len(), alloc);
         for &old in order.iter() {
-            let key = keys[old as usize];
+            let old = UnitId(old).index();
+            let key = keys[old];
             let id = LockId(key.id);
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
-            let t = &tmp[old as usize];
+            let t = &tmp[old];
             units.push(self.unit(st, key, package, t, &new_id));
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
@@ -1046,10 +1083,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
     fn unit(&self, st: &State<'_, 'a>, key: Key, package: &Package<'a>, t: &Tmp<'_, 'a>, new_id: &[u32]) -> Unit<'a> {
         let alloc = self.alloc;
         let id = LockId(key.id);
-        let n = node(id, key.fside);
+        let n = usize::try_from(node(id, key.fside)).expect("node index fits in usize");
         let mut features = Vec::new_in(alloc);
         for (f, def) in package.features.iter().enumerate() {
-            if get(&st.feats[n as usize], f) {
+            if get(&st.feats[n], f) {
                 features.push(def.name.clone());
             }
         }
@@ -1072,7 +1109,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let cfg = unit_cfg(desc, &features, has_test_cfg(&kind), ignores_profile_panic(&kind), key.kind == Kind::ProcMacro, alloc);
         let mut deps = Vec::with_capacity_in(t.deps.len(), alloc);
         for (name, cu) in t.deps.iter() {
-            deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[*cu as usize]) });
+            deps.push(UnitDep { name: name.clone(), unit: UnitId(new_id[UnitId(*cu).index()]) });
         }
         let locked = self.lock.package(id);
         Unit {
@@ -1095,7 +1132,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             features,
             cfg,
             deps,
-            build_script: t.build_script.map(|b| UnitId(new_id[b as usize])),
+            build_script: t.build_script.map(|b| UnitId(new_id[UnitId(b).index()])),
             links: package.links.clone(),
         }
     }

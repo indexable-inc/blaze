@@ -535,6 +535,27 @@ pub(crate) struct Common {
     pub empty: TyList,
 }
 
+/// Encodes a [`crate::ty::ClosureKind`] into a compact 1-byte non-zero tag (`1..=3`),
+/// reserving `0` for absent entries in dense per-`ExprId` index arrays.
+#[inline]
+const fn encode_closure_kind(k: crate::ty::ClosureKind) -> u8 {
+    match k {
+        crate::ty::ClosureKind::Fn => 1,
+        crate::ty::ClosureKind::FnMut => 2,
+        crate::ty::ClosureKind::FnOnce => 3,
+    }
+}
+
+#[inline]
+const fn decode_closure_kind(tag: u8) -> Option<crate::ty::ClosureKind> {
+    match tag {
+        1 => Some(crate::ty::ClosureKind::Fn),
+        2 => Some(crate::ty::ClosureKind::FnMut),
+        3 => Some(crate::ty::ClosureKind::FnOnce),
+        _ => None,
+    }
+}
+
 /// The machine of one run.
 pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub body: BodyView<'b>,
@@ -576,10 +597,15 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub soa_if_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
     /// Stack of `SoaLenEnv` scope marks pushed for `for i in col.indices()` loops (`expr_loop`).
     pub soa_loop_scopes: Vec<crate::rules::soa_bounds::ScopeMark, Alloc<'a>>,
+    /// Borrowck-safe flow-sensitive smartcast narrowing environment (`rules/smartcast.rs`).
+    pub smartcast_env: crate::rules::smartcast::NarrowEnv<'a, 'static>,
     pub frames: Vec<Frame, Alloc<'a>>,
     pub max_frames: usize,
     /// Foreign records whose output, witness, or signature is being instantiated.
     lowering_records: Vec<(crate::world::Question, PTy), Alloc<'a>>,
+    /// Contiguous ECS-style archetype buckets (`Buckets<ExprId>`) built once per body for
+    /// homogeneous batch sweeps and `O(1)` empty-archetype skips.
+    pub expr_buckets: crate::expr_buckets::ExprBuckets<'a>,
     // Results, by node.
     pub expr_ty: Vec<Ty, Alloc<'a>>,
     /// Whether the walk finished each expression: one no list or parent holds stays `false`,
@@ -591,6 +617,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     /// Adjustments in the order made, indexed by expression via an intrusive LIFO list.
     pub adjust: AdjustLog<'a>,
     pub callees: Vec<(ExprId, ItemKey, TyList), Alloc<'a>>,
+    /// Per-`ExprId` rollback-safe exact count of rows in `callees`, enabling `O(1)` `has_callee(e)`
+    /// without linearly scanning `callees`.
+    callee_count: Vec<usize, Alloc<'a>>,
     /// What each value or struct path resolved to, at its expression or pattern.
     pub defs: Vec<(At, Def), Alloc<'a>>,
     /// The generic arguments of each constant a value path names whose arguments are not empty
@@ -632,6 +661,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub var_origins: Vec<(Ty, crate::diag::VarOrigin), Alloc<'a>>,
     pub diverging: Vec<Ty, Alloc<'a>>,
     pub closures: Vec<PendingClosure, Alloc<'a>>,
+    /// Per-`ExprId` rollback-safe index of the FIRST row in `closures` (`u32::MAX` = none),
+    /// matching `self.closures.iter().find(|c| c.expr == e).and_then(|c| c.expected_kind)` in `O(1)`.
+    closure_first_row: Vec<u32, Alloc<'a>>,
     /// The owner's generic parameter count (parents first), from its signature: a closure of
     /// this body is written back with the arguments `Param(0..own_params)`.
     pub own_params: u32,
@@ -642,6 +674,9 @@ pub(crate) struct Machine<'b, 'w, 'c, 'a, W: World, C: TypeCtx> {
     pub capture_uses: Vec<(ExprId, crate::ty::ClosureKind), Alloc<'a>>,
     /// Each analysed closure's settled kind, for `Checked::closures`.
     pub closure_kinds: Vec<(ExprId, crate::ty::ClosureKind, Option<Ty>), Alloc<'a>>,
+    /// Per-`ExprId` settled `ClosureKind` (`0 = None, 1 = Fn, 2 = FnMut, 3 = FnOnce`) for `O(1)`
+    /// lookup in `callee_capture_use`.
+    closure_kind_by_expr: Vec<u8, Alloc<'a>>,
     pub futures: Vec<PendingFuture, Alloc<'a>>,
     /// Each `.await` in an async context and the future it holds while suspended
     /// (`<T as IntoFuture>::IntoFuture`): part of the enclosing future's interior.
@@ -795,10 +830,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             empty,
         };
         let err = common.err;
-        let mut expr_ty = Vec::with_capacity_in(body.exprs.len(), alloc);
-        expr_ty.resize(body.exprs.len(), err);
-                let mut reached = Vec::with_capacity_in(body.exprs.len(), alloc);
-                reached.resize(body.exprs.len(), false);
+        let expr_buckets = crate::expr_buckets::ExprBuckets::build(&body, alloc);
+        let n_exprs = body.exprs.len();
+        let mut expr_ty = Vec::with_capacity_in(n_exprs, alloc);
+        expr_ty.resize(n_exprs, err);
+        let mut reached = Vec::with_capacity_in(n_exprs, alloc);
+        reached.resize(n_exprs, false);
+        let mut callee_count = Vec::with_capacity_in(n_exprs, alloc);
+        callee_count.resize(n_exprs, 0usize);
+        let mut closure_first_row = Vec::with_capacity_in(n_exprs, alloc);
+        closure_first_row.resize(n_exprs, u32::MAX);
+        let mut closure_kind_by_expr = Vec::with_capacity_in(n_exprs, alloc);
+        closure_kind_by_expr.resize(n_exprs, 0u8);
         let mut pat_ty = Vec::with_capacity_in(body.pats.len(), alloc);
         pat_ty.resize(body.pats.len(), err);
         let mut local_ty = Vec::with_capacity_in(body.pats.len(), alloc);
@@ -823,15 +866,18 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             soa_block_borrow_marks: Vec::new_in(alloc),
             soa_if_scopes: Vec::new_in(alloc),
             soa_loop_scopes: Vec::new_in(alloc),
+            smartcast_env: crate::rules::smartcast::NarrowEnv::new_in(alloc),
             frames: Vec::new_in(alloc),
             lowering_records: Vec::new_in(alloc),
             max_frames: 4 * body.nodes() + 64,
+            expr_buckets,
             expr_ty,
             reached,
             pat_ty,
             local_ty,
             adjust: AdjustLog::new_in(body.exprs.len(), alloc),
             callees: Vec::new_in(alloc),
+            callee_count,
             defs: Vec::new_in(alloc),
             const_args: Vec::new_in(alloc),
             fields: Vec::new_in(alloc),
@@ -852,10 +898,12 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             var_origins: Vec::new_in(alloc),
             diverging: Vec::new_in(alloc),
             closures: Vec::new_in(alloc),
+            closure_first_row,
             own_params: 0,
             own_consts: &[],
             capture_uses: Vec::new_in(alloc),
             closure_kinds: Vec::new_in(alloc),
+            closure_kind_by_expr,
             futures: Vec::new_in(alloc),
             awaited: Vec::new_in(alloc),
             fru_fields: Vec::new_in(alloc),
@@ -930,6 +978,60 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             deferred_dyn_unsizes: Vec::new_in(alloc),
             alloc,
         })
+    }
+
+    /// Appends a callee row and updates the `O(1)` rollback-safe `callee_count` index.
+    #[inline]
+    pub(crate) fn record_callee(&mut self, e: ExprId, item: ItemKey, args: TyList) {
+        self.callees.push((e, item, args));
+        if let Some(c) = self.callee_count.get_mut(e.ix()) {
+            *c += 1;
+        }
+    }
+
+    /// `O(1)` presence check for `self.callees` (replacing `self.callees.iter().any(...)`).
+    #[inline]
+    pub(crate) fn has_callee(&self, e: ExprId) -> bool {
+        self.callee_count.get(e.ix()).copied().unwrap_or(0) > 0
+    }
+
+    /// Appends a pending closure row and records its first-row index in `closure_first_row`.
+    #[inline]
+    pub(crate) fn record_closure(&mut self, pending: PendingClosure) {
+        let row_idx = self.closures.len() as u32;
+        if let Some(slot) = self.closure_first_row.get_mut(pending.expr.ix())
+            && *slot == u32::MAX
+        {
+            *slot = row_idx;
+        }
+        self.closures.push(pending);
+    }
+
+    /// `O(1)` lookup of the first recorded closure row's `expected_kind` for closure `e`.
+    #[inline]
+    pub(crate) fn closure_expected_kind_of(&self, e: ExprId) -> Option<crate::ty::ClosureKind> {
+        let idx = self.closure_first_row.get(e.ix()).copied().unwrap_or(u32::MAX);
+        if idx == u32::MAX {
+            return None;
+        }
+        self.closures.get(idx as usize).and_then(|c| c.expected_kind)
+    }
+
+    /// Appends a settled closure kind row and populates the `O(1)` `closure_kind_by_expr` index.
+    #[inline]
+    pub(crate) fn record_closure_kind(&mut self, owner: ExprId, kind: crate::ty::ClosureKind, upvars: Option<Ty>) {
+        if let Some(slot) = self.closure_kind_by_expr.get_mut(owner.ix())
+            && *slot == 0
+        {
+            *slot = encode_closure_kind(kind);
+        }
+        self.closure_kinds.push((owner, kind, upvars));
+    }
+
+    /// `O(1)` lookup of the settled `ClosureKind` for closure `e`.
+    #[inline]
+    pub(crate) fn closure_kind_of(&self, e: ExprId) -> Option<crate::ty::ClosureKind> {
+        decode_closure_kind(self.closure_kind_by_expr.get(e.ix()).copied().unwrap_or(0))
     }
 
     // The stack.
@@ -2481,6 +2583,11 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.errors = s.errors;
         self.adjust.truncate(s.adjust);
         self.adj_scratch.truncate(s.adj_scratch);
+        for &(e, _, _) in &self.callees[s.callees..] {
+            if let Some(c) = self.callee_count.get_mut(e.ix()) {
+                *c -= 1;
+            }
+        }
         self.callees.truncate(s.callees);
         self.defs.truncate(s.defs);
         self.const_args.truncate(s.const_args);
@@ -2493,7 +2600,17 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
         self.numeric.truncate(s.numeric);
         self.var_origins.truncate(s.var_origins);
         self.diverging.truncate(s.diverging);
-        self.closures.truncate(s.closures);
+        if s.closures < self.closures.len() {
+            let cut = s.closures as u32;
+            for c in &self.closures[s.closures..] {
+                if let Some(slot) = self.closure_first_row.get_mut(c.expr.ix())
+                    && *slot >= cut
+                {
+                    *slot = u32::MAX;
+                }
+            }
+            self.closures.truncate(s.closures);
+        }
         self.projected.truncate(s.projected);
         self.fru_fields.truncate(s.fru_fields);
         self.default_fields.truncate(s.default_fields);

@@ -368,7 +368,7 @@ impl StructBody {
         }
         let at = self.paths.len() as u32;
         let segs = crate::ids::List { start, len: segments.len() as u32 };
-        self.paths.push(crate::body::BodyPath { scope: crate::ids::ScopeId(0), segments: segs, lang: None, anchor: None });
+        self.paths.push(crate::body::BodyPath { scope: crate::ids::ScopeId(0), segments: segs, lang: None, anchor: None, inferred_enum: false });
         crate::ids::PathIdx(at)
     }
 }

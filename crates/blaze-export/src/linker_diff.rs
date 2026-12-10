@@ -1,0 +1,758 @@
+//! Structural inspection and comparison of little-endian 64-bit executable images.
+
+#![forbid(unsafe_code)]
+#![blaze::sans_io]
+
+use blaze_own::cap::{String, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard};
+use core::fmt;
+
+#[path = "linker_diff_elf.rs"]
+mod elf;
+#[path = "linker_diff_macho.rs"]
+mod macho;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BinaryFormat {
+    MachO64,
+    Elf64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiffError {
+    UnknownFormat,
+    Malformed(&'static str),
+    Unsupported(&'static str),
+}
+
+impl fmt::Display for DiffError {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownFormat => out.write_str("unknown executable format"),
+            Self::Malformed(field) => write!(out, "malformed {field}"),
+            Self::Unsupported(field) => write!(out, "unsupported {field}"),
+        }
+    }
+}
+
+pub struct SectionInfo {
+    pub name: String,
+    pub flags: u64,
+    pub align: u64,
+    pub vaddr: u64,
+    pub file_offset: u64,
+    pub size: u64,
+    pub content_blake3: [u8; 32],
+}
+
+impl DropWith<Alloc<'_>> for SectionInfo {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.name.drop_with(alloc);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum SymbolKind {
+    Exported,
+    Local,
+    Imported,
+}
+
+pub struct SymbolInfo {
+    pub name: String,
+    pub addr: u64,
+    pub size: u64,
+    pub kind: SymbolKind,
+    pub section_index: u32,
+}
+
+impl DropWith<Alloc<'_>> for SymbolInfo {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.name.drop_with(alloc);
+    }
+}
+
+pub struct RelocInfo {
+    pub offset: u64,
+    /// Mach-O binds pack the pointer format, weak-import bit, and library ordinal.
+    pub kind: u32,
+    pub symbol: String,
+    pub addend: i64,
+    pub is_bind: bool,
+}
+
+impl RelocInfo {
+    fn value(&self) -> (u32, i64, &str, bool) {
+        (self.kind, self.addend, self.symbol.as_str(), self.is_bind)
+    }
+}
+
+impl DropWith<Alloc<'_>> for RelocInfo {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.symbol.drop_with(alloc);
+    }
+}
+
+pub struct IntegrityInfo {
+    pub uuid_or_build_id: Vec<u8>,
+    pub code_signature_present: bool,
+    pub code_signature_valid: bool,
+    pub bad_signature_page: Option<u32>,
+    pub build_id_present: bool,
+}
+
+impl DropWith<Alloc<'_>> for IntegrityInfo {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.uuid_or_build_id.drop_with(alloc);
+    }
+}
+
+pub struct BinaryImage {
+    pub format: BinaryFormat,
+    pub machine: u32,
+    pub entry: u64,
+    pub dylibs: Vec<String>,
+    pub sections: Vec<SectionInfo>,
+    pub symbols: Vec<SymbolInfo>,
+    pub relocs: Vec<RelocInfo>,
+    pub integrity: IntegrityInfo,
+}
+
+impl DropWith<Alloc<'_>> for BinaryImage {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.dylibs.drop_with_alloc_elems(alloc);
+        self.sections.drop_with_alloc_elems(alloc);
+        self.symbols.drop_with_alloc_elems(alloc);
+        self.relocs.drop_with_alloc_elems(alloc);
+        self.integrity.drop_with(alloc);
+    }
+}
+
+impl BinaryImage {
+    pub fn has_section(&self, name: &str) -> bool {
+        self.sections.iter().any(|section| {
+            let full = section.name.as_str();
+            full == name || (self.format == BinaryFormat::MachO64
+                && full.rsplit_once(',').is_some_and(|(_, tail)| tail == name))
+        })
+    }
+
+    pub fn has_cold_text_section(&self) -> bool {
+        self.has_section("__text_cold") || self.has_section(".text.unlikely")
+    }
+
+    pub fn has_dylib_matching(&self, needle: &str) -> bool {
+        self.dylibs.iter().any(|name| name.as_str().contains(needle))
+    }
+
+    pub fn find_symbol_containing(&self, needle: &str) -> Option<&str> {
+        self.symbols.iter().map(|symbol| symbol.name.as_str()).find(|name| name.contains(needle))
+    }
+
+    pub fn enclosing_symbol_for_vaddr(&self, vaddr: u64) -> Option<&str> {
+        self.symbols.iter().filter(|symbol| {
+            symbol.kind != SymbolKind::Imported && !symbol.name.is_empty()
+                && vaddr.checked_sub(symbol.addr).is_some_and(|delta| delta < symbol.size.max(1))
+        }).max_by_key(|symbol| (symbol.addr, symbol.kind == SymbolKind::Exported))
+            .map(|symbol| symbol.name.as_str())
+    }
+}
+
+pub enum DiffItem {
+    FormatMismatch,
+    MachineMismatch { left: u32, right: u32 },
+    EntryMismatch { left: u64, right: u64 },
+    DylibAdded(String),
+    DylibRemoved(String),
+    SectionAdded(String),
+    SectionRemoved(String),
+    SectionMetadataMismatch { section: String },
+    SectionRangeInvalid { section: String, left_invalid: bool, right_invalid: bool },
+    SectionContentMismatch {
+        section: String,
+        /// Byte offset from the beginning of the section.
+        first_diff_offset: u64,
+        left_byte: Option<u8>,
+        right_byte: Option<u8>,
+        symbol: Option<String>,
+    },
+    SymbolAdded(String),
+    SymbolRemoved(String),
+    SymbolChanged { symbol: String },
+    RelocAdded { offset: u64 },
+    RelocRemoved { offset: u64 },
+    RelocChanged {
+        offset: u64,
+        left_kind: u32,
+        right_kind: u32,
+        left_is_bind: bool,
+        right_is_bind: bool,
+        left_addend: i64,
+        right_addend: i64,
+        left_symbol: String,
+        right_symbol: String,
+    },
+    UuidOrBuildIdMismatch,
+    CodeSignatureMismatch,
+    /// Bytes changed without changing any of the decoded structures.
+    FileContentMismatch { first_diff_offset: u64 },
+}
+
+impl DropWith<Alloc<'_>> for DiffItem {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        match self {
+            Self::DylibAdded(name) | Self::DylibRemoved(name) | Self::SectionAdded(name)
+            | Self::SectionRemoved(name) | Self::SectionMetadataMismatch { section: name }
+            | Self::SectionRangeInvalid { section: name, .. }
+            | Self::SymbolAdded(name) | Self::SymbolRemoved(name) | Self::SymbolChanged { symbol: name } => {
+                name.drop_with(alloc);
+            }
+            Self::SectionContentMismatch { section, symbol, .. } => {
+                section.drop_with(alloc);
+                if let Some(name) = symbol {
+                    name.drop_with(alloc);
+                }
+            }
+            Self::RelocChanged { left_symbol, right_symbol, .. } => {
+                left_symbol.drop_with(alloc);
+                right_symbol.drop_with(alloc);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct DiffReport {
+    pub identical: bool,
+    pub format_left: BinaryFormat,
+    pub format_right: BinaryFormat,
+    pub items: Vec<DiffItem>,
+}
+
+impl DropWith<Alloc<'_>> for DiffReport {
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.items.drop_with_alloc_elems(alloc);
+    }
+}
+
+impl DiffReport {
+    pub fn format_summary(&self, out: &mut dyn fmt::Write) -> fmt::Result {
+        if self.identical {
+            return writeln!(out, "{:?} images are identical", self.format_left);
+        }
+        writeln!(out, "{:?} vs {:?} ({} differences)", self.format_left, self.format_right, self.items.len())?;
+        for item in self.items.iter() {
+            match item {
+                DiffItem::FormatMismatch => writeln!(out, "binary format changed"),
+                DiffItem::MachineMismatch { left, right } => writeln!(out, "machine {left:#x} -> {right:#x}"),
+                DiffItem::EntryMismatch { left, right } => writeln!(out, "entry {left:#x} -> {right:#x}"),
+                DiffItem::DylibAdded(name) => writeln!(out, "library added: {}", name.as_str()),
+                DiffItem::DylibRemoved(name) => writeln!(out, "library removed: {}", name.as_str()),
+                DiffItem::SectionAdded(name) => writeln!(out, "section added: {}", name.as_str()),
+                DiffItem::SectionRemoved(name) => writeln!(out, "section removed: {}", name.as_str()),
+                DiffItem::SectionMetadataMismatch { section } => {
+                    writeln!(out, "section metadata changed: {}", section.as_str())
+                }
+                DiffItem::SectionRangeInvalid { section, left_invalid, right_invalid } => {
+                    let side = match (left_invalid, right_invalid) {
+                        (true, true) => "both files",
+                        (true, false) => "the left file",
+                        _ => "the right file",
+                    };
+                    writeln!(out, "section {} is out of bounds in {side}", section.as_str())
+                }
+                DiffItem::SectionContentMismatch { section, first_diff_offset, left_byte, right_byte, symbol } => {
+                    write!(out, "section {} at +{first_diff_offset:#x}", section.as_str())?;
+                    if let Some(name) = symbol {
+                        write!(out, " ({})", name.as_str())?;
+                    }
+                    writeln!(out, ": {left_byte:02x?} -> {right_byte:02x?}")
+                }
+                DiffItem::SymbolAdded(name) => writeln!(out, "symbol added: {}", name.as_str()),
+                DiffItem::SymbolRemoved(name) => writeln!(out, "symbol removed: {}", name.as_str()),
+                DiffItem::SymbolChanged { symbol } => writeln!(out, "symbol changed: {}", symbol.as_str()),
+                DiffItem::RelocAdded { offset } => writeln!(out, "relocation added at {offset:#x}"),
+                DiffItem::RelocRemoved { offset } => writeln!(out, "relocation removed at {offset:#x}"),
+                DiffItem::RelocChanged {
+                    offset, left_kind, right_kind, left_addend, right_addend, left_symbol, right_symbol,
+                    left_is_bind, right_is_bind,
+                } => {
+                    let left_mode = if *left_is_bind { "bind" } else { "rebase" };
+                    let right_mode = if *right_is_bind { "bind" } else { "rebase" };
+                    writeln!(
+                        out, "relocation at {offset:#x}: {left_mode} kind {left_kind:#x} addend {left_addend} symbol {:?} -> {right_mode} kind {right_kind:#x} addend {right_addend} symbol {:?}",
+                        left_symbol.as_str(), right_symbol.as_str()
+                    )
+                }
+                DiffItem::UuidOrBuildIdMismatch => writeln!(out, "UUID or build ID changed"),
+                DiffItem::CodeSignatureMismatch => writeln!(out, "code signature status changed"),
+                DiffItem::FileContentMismatch { first_diff_offset } => {
+                    writeln!(out, "file bytes changed at {first_diff_offset:#x}")
+                }
+            }?;
+        }
+        Ok(())
+    }
+}
+
+pub fn parse_binary(bytes: &[u8], alloc: Alloc<'_>) -> Result<BinaryImage, DiffError> {
+    let format = match bytes.get(..4) {
+        Some(b"\xcf\xfa\xed\xfe") => BinaryFormat::MachO64,
+        Some(b"\x7fELF") => BinaryFormat::Elf64,
+        _ => return Err(DiffError::UnknownFormat),
+    };
+    let mut image = LinearGuard::new(BinaryImage {
+        format,
+        machine: 0,
+        entry: 0,
+        dylibs: Vec::new(),
+        sections: Vec::new(),
+        symbols: Vec::new(),
+        relocs: Vec::new(),
+        integrity: IntegrityInfo {
+            uuid_or_build_id: Vec::new(),
+            code_signature_present: false,
+            code_signature_valid: false,
+            bad_signature_page: None,
+            build_id_present: false,
+        },
+    }, move |image| image.drop_with(alloc));
+    with alloc = alloc {
+        match format {
+            BinaryFormat::MachO64 => macho::parse(bytes, &mut image)?,
+            BinaryFormat::Elf64 => elf::parse(bytes, &mut image)?,
+        }
+    }
+    Ok(LinearGuard::dismiss(image))
+}
+
+pub fn diff_binaries(left: &[u8], right: &[u8], alloc: Alloc<'_>) -> Result<DiffReport, DiffError> {
+    let left_image = LinearGuard::new(parse_binary(left, alloc)?, move |image| image.drop_with(alloc));
+    if left == right {
+        return Ok(DiffReport {
+            identical: true,
+            format_left: left_image.format,
+            format_right: left_image.format,
+            items: Vec::new(),
+        });
+    }
+    let right_image = LinearGuard::new(parse_binary(right, alloc)?, move |image| image.drop_with(alloc));
+    Ok(diff_images(&left_image, left, &right_image, right, alloc))
+}
+
+pub fn diff_images(
+    left: &BinaryImage,
+    left_bytes: &[u8],
+    right: &BinaryImage,
+    right_bytes: &[u8],
+    alloc: Alloc<'_>,
+) -> DiffReport {
+    let mut items = Vec::new();
+    with alloc = alloc {
+        if left.format != right.format {
+            items.push(DiffItem::FormatMismatch);
+        }
+        if left.machine != right.machine {
+            items.push(DiffItem::MachineMismatch { left: left.machine, right: right.machine });
+        }
+        if left.entry != right.entry {
+            items.push(DiffItem::EntryMismatch { left: left.entry, right: right.entry });
+        }
+        for name in left.dylibs.iter().filter(|name| !right.dylibs.contains(name)) {
+            items.push(DiffItem::DylibRemoved(String::from_str(name.as_str())));
+        }
+        for name in right.dylibs.iter().filter(|name| !left.dylibs.contains(name)) {
+            items.push(DiffItem::DylibAdded(String::from_str(name.as_str())));
+        }
+        diff_sections(left, left_bytes, right, right_bytes, &mut items);
+        diff_symbols(&left.symbols, &right.symbols, &mut items);
+        diff_relocs(&left.relocs, &right.relocs, &mut items);
+        let a = &left.integrity;
+        let b = &right.integrity;
+        if a.uuid_or_build_id.as_slice() != b.uuid_or_build_id.as_slice() || a.build_id_present != b.build_id_present {
+            items.push(DiffItem::UuidOrBuildIdMismatch);
+        }
+        if (a.code_signature_present, a.code_signature_valid, a.bad_signature_page)
+            != (b.code_signature_present, b.code_signature_valid, b.bad_signature_page)
+        {
+            items.push(DiffItem::CodeSignatureMismatch);
+        }
+        if items.is_empty() && left_bytes != right_bytes {
+            items.push(DiffItem::FileContentMismatch {
+                first_diff_offset: first_diff(left_bytes, right_bytes) as u64,
+            });
+        }
+    }
+    DiffReport { identical: items.is_empty(), format_left: left.format, format_right: right.format, items }
+}
+
+fn first_diff(left: &[u8], right: &[u8]) -> usize {
+    left.iter().zip(right).position(|(a, b)| a != b).unwrap_or(left.len().min(right.len()))
+}
+
+fn section_bytes<'a>(section: &SectionInfo, bytes: &'a [u8]) -> Result<&'a [u8], DiffError> {
+    if section.content_blake3 == [0; 32] {
+        Ok(&[])
+    } else {
+        range(bytes, section.file_offset, section.size, "section contents")
+    }
+}
+
+enum Pair<'a, T> {
+    Left(&'a T),
+    Right(&'a T),
+    Both(&'a T, &'a T),
+}
+
+fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
+    left: &'a [T],
+    right: &'a [T],
+    key: impl Fn(&'a T) -> K,
+    value: impl Fn(&'a T) -> V,
+    mut compare: impl FnMut(Pair<'a, T>),
+) using alloc: Alloc<'_> {
+    let mut left_keys = LinearGuard::new(Vec::with_capacity(left.len()), move |v| v.drop_with(alloc));
+    let mut right_keys = LinearGuard::new(Vec::with_capacity(right.len()), move |v| v.drop_with(alloc));
+    for (index, item) in left.iter().enumerate() {
+        left_keys.push((key(item), value(item), index));
+    }
+    for (index, item) in right.iter().enumerate() {
+        right_keys.push((key(item), value(item), index));
+    }
+    left_keys.as_mut_slice().sort_unstable();
+    right_keys.as_mut_slice().sort_unstable();
+    let mut left_sorted = left_keys.as_slice();
+    let mut right_sorted = right_keys.as_slice();
+    loop {
+        let pair = match (left_sorted.split_first(), right_sorted.split_first()) {
+            (Some(((a, _, i), next_left)), Some(((b, _, j), next_right))) if a == b => {
+                left_sorted = next_left;
+                right_sorted = next_right;
+                Pair::Both(&left[*i], &right[*j])
+            }
+            (Some(((a, _, i), next_left)), Some(((b, _, _), _))) if a < b => {
+                left_sorted = next_left;
+                Pair::Left(&left[*i])
+            }
+            (Some(((_, _, i), next_left)), None) => {
+                left_sorted = next_left;
+                Pair::Left(&left[*i])
+            }
+            (_, Some(((_, _, j), next_right))) => {
+                right_sorted = next_right;
+                Pair::Right(&right[*j])
+            }
+            (None, None) => break,
+        };
+        compare(pair);
+    }
+}
+
+fn diff_sections(
+    left: &BinaryImage, left_bytes: &[u8], right: &BinaryImage, right_bytes: &[u8],
+    items: &mut Vec<DiffItem>,
+) using alloc: Alloc<'_> {
+    compare_by_key(&left.sections, &right.sections, |section| section.name.as_str(), |_| (), |pair| {
+        let (a, b) = match pair {
+            Pair::Both(a, b) => (a, b),
+            Pair::Left(a) => {
+                items.push(DiffItem::SectionRemoved(String::from_str(a.name.as_str())));
+                return;
+            }
+            Pair::Right(b) => {
+                items.push(DiffItem::SectionAdded(String::from_str(b.name.as_str())));
+                return;
+            }
+        };
+        let name = a.name.as_str();
+        if (a.flags, a.align, a.vaddr, a.file_offset, a.size) != (b.flags, b.align, b.vaddr, b.file_offset, b.size) {
+            items.push(DiffItem::SectionMetadataMismatch { section: String::from_str(name) });
+        }
+        let a_bytes = section_bytes(a, left_bytes);
+        let b_bytes = section_bytes(b, right_bytes);
+        let (Ok(a_bytes), Ok(b_bytes)) = (a_bytes, b_bytes) else {
+            items.push(DiffItem::SectionRangeInvalid {
+                section: String::from_str(name),
+                left_invalid: a_bytes.is_err(),
+                right_invalid: b_bytes.is_err(),
+            });
+            return;
+        };
+        if a.content_blake3 != b.content_blake3 && a_bytes != b_bytes {
+            let offset = first_diff(a_bytes, b_bytes);
+            let left_symbol = || a.vaddr.checked_add(offset as u64).and_then(|addr| left.enclosing_symbol_for_vaddr(addr));
+            let right_symbol = || b.vaddr.checked_add(offset as u64).and_then(|addr| right.enclosing_symbol_for_vaddr(addr));
+            let symbol = if offset >= a_bytes.len() {
+                right_symbol().or_else(left_symbol)
+            } else {
+                left_symbol().or_else(right_symbol)
+            };
+            items.push(DiffItem::SectionContentMismatch {
+                section: String::from_str(name),
+                first_diff_offset: offset as u64,
+                left_byte: a_bytes.get(offset).copied(),
+                right_byte: b_bytes.get(offset).copied(),
+                symbol: symbol.map(|name| String::from_str(name)),
+            });
+        }
+    });
+}
+
+fn diff_symbols(left: &[SymbolInfo], right: &[SymbolInfo], items: &mut Vec<DiffItem>) using alloc: Alloc<'_> {
+    fn value(symbol: &SymbolInfo) -> (u64, u64, SymbolKind, u32) {
+        (symbol.addr, symbol.size, symbol.kind, symbol.section_index)
+    }
+    compare_by_key(left, right, |symbol| symbol.name.as_str(), value, |pair| match pair {
+        Pair::Both(a, b) if value(a) != value(b) => {
+            items.push(DiffItem::SymbolChanged { symbol: String::from_str(a.name.as_str()) });
+        }
+        Pair::Left(a) => items.push(DiffItem::SymbolRemoved(String::from_str(a.name.as_str()))),
+        Pair::Right(b) => {
+            items.push(DiffItem::SymbolAdded(String::from_str(b.name.as_str())));
+        }
+        Pair::Both(_, _) => {}
+    });
+}
+
+fn diff_relocs(left: &[RelocInfo], right: &[RelocInfo], items: &mut Vec<DiffItem>) using alloc: Alloc<'_> {
+    compare_by_key(left, right, |reloc| reloc.offset, RelocInfo::value, |pair| match pair {
+        Pair::Both(a, b) if a.value() != b.value() => {
+            items.push(DiffItem::RelocChanged {
+                offset: a.offset,
+                left_kind: a.kind,
+                right_kind: b.kind,
+                left_is_bind: a.is_bind,
+                right_is_bind: b.is_bind,
+                left_addend: a.addend,
+                right_addend: b.addend,
+                left_symbol: String::from_str(a.symbol.as_str()),
+                right_symbol: String::from_str(b.symbol.as_str()),
+            });
+        }
+        Pair::Left(a) => items.push(DiffItem::RelocRemoved { offset: a.offset }),
+        Pair::Right(b) => items.push(DiffItem::RelocAdded { offset: b.offset }),
+        Pair::Both(_, _) => {}
+    });
+}
+
+fn range<'a>(bytes: &'a [u8], offset: u64, len: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
+    let start = usize::try_from(offset).map_err(|_| DiffError::Malformed(field))?;
+    let end = offset.checked_add(len).and_then(|end| usize::try_from(end).ok())
+        .ok_or(DiffError::Malformed(field))?;
+    bytes.get(start..end).ok_or(DiffError::Malformed(field))
+}
+
+fn tail<'a>(bytes: &'a [u8], offset: u64, field: &'static str) -> Result<&'a [u8], DiffError> {
+    usize::try_from(offset).ok().and_then(|start| bytes.get(start..)).ok_or(DiffError::Malformed(field))
+}
+
+fn zstr(bytes: &[u8]) -> Result<&str, DiffError> {
+    let end = bytes.iter().position(|&b| b == 0).ok_or(DiffError::Malformed("string terminator"))?;
+    core::str::from_utf8(&bytes[..end]).map_err(|_| DiffError::Malformed("string encoding"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BinaryFormat, DiffItem, diff_binaries, diff_images, parse_binary};
+    use crate::plant::{self, Plant};
+    use crate::tests::{exported, functions, program, tiny};
+    use crate::{Data, DataPlace, DataWord, Platform};
+    use blaze_code::record::{Space, Symbol, Target};
+    use blaze_own::{AVec, DropWith, LinearGuard};
+
+    const PLATFORMS: [(Platform, BinaryFormat, &str); 2] = [
+        (Platform::MacosArm64, BinaryFormat::MachO64, "__text"),
+        (Platform::LinuxArm64, BinaryFormat::Elf64, ".comment"),
+    ];
+
+    fn fixture(platform: Platform) -> AVec<'static, u8> {
+        let (main, second) = tiny();
+        let functions = functions(&main, &second);
+        let words = [DataWord {
+            at: 0,
+            target: Some(Target { space: Space::Func, symbol: Symbol::of_name("main") }),
+            addend: 0,
+        }];
+        let data = [Data {
+            target: Target { space: Space::Static, symbol: Symbol::of_name("DIFF_POINTER") },
+            bytes: &[0; 8],
+            align: 8,
+            words: &words,
+            outside: &[],
+            place: DataPlace::ReadOnly,
+        }];
+        let names = [(Symbol::of_name("main"), "main"), (Symbol::of_name("second"), "second")];
+        let mut input = program(&functions, &data, None);
+        input.symbol_names = &names;
+        exported(&input, platform)
+    }
+
+    #[test]
+    fn stripped_elf_recovers_load_segments_and_dynamic_records() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = fixture(Platform::LinuxArm64);
+        bytes[40..48].fill(0); // e_shoff
+        bytes[60..64].fill(0); // e_shnum and e_shstrndx
+        let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+        assert!(image.has_section("PT_LOAD#0"));
+        assert!(image.has_dylib_matching("libc"));
+        assert!(image.find_symbol_containing("__libc_start_main").is_some());
+        assert!(image.relocs.iter().any(|reloc| reloc.symbol.as_str() == "__libc_start_main"));
+        let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        assert!(diff.identical && diff.items.is_empty());
+    }
+
+    #[test]
+    fn exported_images_parse_and_self_diff() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (platform, format, text) in PLATFORMS {
+            let bytes = fixture(platform);
+            let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+            assert_eq!(image.format, format);
+            assert!(image.has_section(text));
+            assert_ne!(image.entry, 0);
+            assert_eq!(image.integrity.uuid_or_build_id.len(), 16);
+            assert!(image.relocs.iter().any(|reloc| !reloc.is_bind));
+            match format {
+                BinaryFormat::MachO64 => {
+                    assert!(image.integrity.code_signature_valid);
+                    assert!(image.has_dylib_matching("libSystem"));
+                }
+                BinaryFormat::Elf64 => {
+                    assert!(image.integrity.build_id_present);
+                    assert!(image.has_dylib_matching("libc"));
+                }
+            }
+            let diff = LinearGuard::new(diff_binaries(&bytes, &bytes, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+            assert!(diff.identical && diff.items.is_empty());
+            let diff = LinearGuard::new(diff_images(&image, &bytes, &image, &bytes, alloc), move |diff| diff.drop_with(alloc));
+            assert!(diff.identical && diff.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn section_content_diff_pinpoints_the_byte_and_symbol() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let clean = fixture(Platform::MacosArm64);
+        let mut changed = fixture(Platform::MacosArm64);
+        let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let section = image.sections.iter().find(|section| section.name.as_str() == "__TEXT,__text").unwrap();
+        let symbol = image.symbols.iter().find(|symbol| {
+            symbol.name.as_str().contains("main")
+                && symbol.addr >= section.vaddr
+                && symbol.addr - section.vaddr < section.size
+        }).unwrap();
+        let offset = symbol.addr - section.vaddr;
+        let at = usize::try_from(section.file_offset + offset).unwrap();
+        let before = changed[at];
+        changed[at] ^= 1;
+        let diff = LinearGuard::new(diff_binaries(&clean, &changed, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        assert!(!diff.identical);
+        assert!(diff.items.iter().any(|item| matches!(item,
+            DiffItem::SectionContentMismatch { section: name, first_diff_offset, left_byte, right_byte, symbol: Some(found) }
+            if name.as_str() == section.name.as_str()
+                && *first_diff_offset == offset
+                && *left_byte == Some(before)
+                && *right_byte == Some(before ^ 1)
+                && found.as_str() == symbol.name.as_str()
+        )));
+    }
+
+    #[test]
+    fn elf_diff_images_pinpoints_text_in_load_segment() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let clean = fixture(Platform::LinuxArm64);
+        let mut changed = clean.clone();
+        let left = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let right = LinearGuard::new(parse_binary(&changed, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let equal = LinearGuard::new(diff_images(&left, &clean, &right, &changed, alloc), move |diff| diff.drop_with(alloc));
+        assert!(equal.identical && equal.items.is_empty());
+
+        let section = left.sections.iter().find(|section| section.name.as_str() == "PT_LOAD#0").unwrap();
+        let offset = left.entry.checked_sub(section.vaddr).unwrap();
+        assert!(offset < section.size);
+        let at = usize::try_from(section.file_offset + offset).unwrap();
+        let before = changed[at];
+        changed[at] ^= 1;
+        let right = LinearGuard::new(parse_binary(&changed, alloc).unwrap(), move |image| image.drop_with(alloc));
+        let diff = LinearGuard::new(diff_images(&left, &clean, &right, &changed, alloc), move |diff| diff.drop_with(alloc));
+        assert!(!diff.identical);
+        assert!(matches!(diff.items.as_slice(),
+            [DiffItem::SectionContentMismatch { section, first_diff_offset, left_byte, right_byte, .. }]
+            if section.as_str() == "PT_LOAD#0"
+                && *first_diff_offset == offset
+                && *left_byte == Some(before)
+                && *right_byte == Some(before ^ 1)
+        ));
+    }
+
+    #[test]
+    fn macho_inline_bind_addend_is_unsigned() {
+        let word = (1u64 << 63) | (0x80 << 24);
+        assert_eq!(super::macho::bind_addend(word, 0), Ok(128));
+        assert_eq!(super::macho::bind_addend(word, -8), Ok(120));
+    }
+
+    /// The invariant: a changed loader rebase addend is attributed to its original relocation slot.
+    #[test]
+    fn the_oracle_catches_corrupt_reloc_addend() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for (platform, _, _) in PLATFORMS {
+            let clean = fixture(platform);
+            let corrupt = plant::with(Plant::CorruptRelocAddend, || fixture(platform));
+            let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
+            let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+            assert!(!diff.identical);
+            let mut changes = diff.items.iter().filter_map(|item| match item {
+                DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } => {
+                    Some((*offset, *left_kind, *right_kind, *left_addend, *right_addend))
+                }
+                _ => None,
+            });
+            let (offset, left_kind, right_kind, left_addend, right_addend) = changes.next().unwrap();
+            assert!(changes.next().is_none());
+            assert_eq!(left_kind, right_kind);
+            assert_eq!(right_addend, left_addend + 8);
+            assert!(image.relocs.iter().any(|reloc| {
+                reloc.offset == offset && reloc.addend == left_addend && !reloc.is_bind
+            }));
+            let mut summary = blaze_own::String::new_in(alloc);
+            diff.format_summary(&mut summary).unwrap();
+            assert!(summary.as_str().contains("rebase kind"));
+        }
+    }
+
+    #[test]
+    fn the_oracle_catches_signing_before_the_last_fixup() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let clean = fixture(Platform::MacosArm64);
+        let corrupt = plant::with(Plant::SignBeforeLastFixup, || fixture(Platform::MacosArm64));
+        let image = LinearGuard::new(parse_binary(&corrupt, alloc).unwrap(), move |image| image.drop_with(alloc));
+        assert!(image.integrity.code_signature_present);
+        assert!(!image.integrity.code_signature_valid);
+        assert!(image.integrity.bad_signature_page.is_some());
+        let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
+        assert!(!diff.identical);
+        assert!(diff.items.iter().any(|item| matches!(item, DiffItem::CodeSignatureMismatch)));
+    }
+
+    #[test]
+    fn malformed_signature_blob_is_reported_as_invalid() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = fixture(Platform::MacosArm64);
+        let count = crate::bytes::get32(&bytes, 16);
+        let mut command = 32;
+        for _ in 0..count {
+            if crate::bytes::get32(&bytes, command) == 0x1d {
+                let signature = crate::bytes::get32(&bytes, command + 8) as usize;
+                bytes[signature + 4..signature + 8].fill(0xff);
+                let image = LinearGuard::new(parse_binary(&bytes, alloc).unwrap(), move |image| image.drop_with(alloc));
+                assert!(image.integrity.code_signature_present);
+                assert!(!image.integrity.code_signature_valid);
+                return;
+            }
+            command += crate::bytes::get32(&bytes, command + 4) as usize;
+        }
+        panic!("export has no code signature command");
+    }
+}

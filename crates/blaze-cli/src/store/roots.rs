@@ -324,6 +324,27 @@ pub(crate) fn keep_test_suite<D: Driver>(lent: &Lent<D, StoreAlloc>, suite: &bla
     Ok(Rooted::new(at))
 }
 
+/// Resolves each code key in `placed_keys` and appends both `key` and (when `key` is a
+/// `ReservedTag::Pointer` targeting `ReservedTag::Code`) its target content key into `out`.
+/// Reach does not follow pointers (`blaze-keyed::ReservedTag::Pointer`), so both keys must be
+/// named in any root index that depends on placed code rows.
+pub(crate) fn collect_code_keys_with_targets<D: Driver, A: core::alloc::Allocator>(
+    lent: &Lent<D, StoreAlloc>,
+    placed_keys: &[CasKey],
+    out: &mut std::vec::Vec<CasKey, A>,
+) -> Result<(), LentError> {
+    for &key in placed_keys {
+        out.push(key);
+        match lent.pointed(ReservedTag::Code.tag(), &key) {
+            Ok(Some(target)) => out.push(target),
+            // Direct content key (`ReservedTag::Code`) or already-evicted entry: no target to add.
+            Err(LentError::PointerTag { .. } | LentError::TargetGone { .. }) | Ok(None) => {}
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(())
+}
+
 /// Pins a program's `BZBI01` warm-boot image CAS pointer and record keys under `boot.<id>` for
 /// [`ROOT_LIFE_NS`].
 pub(crate) fn keep_warm_boot_image<D: Driver>(
@@ -334,6 +355,28 @@ pub(crate) fn keep_warm_boot_image<D: Driver>(
     let root = RootName::warm_boot_image(image);
     let store = |why| RootError::Store { class: WarmBootImage::WHAT, root, why };
     let index = lent.index(keys).map_err(store)?;
+    let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
+    Ok(Rooted::new(at))
+}
+
+/// Pins a `BZBI01` warm-boot image's CAS keys (`image_keys`: slab pointer/record + launch meta
+/// pointer/record) TOGETHER with every placed row's verified code key and pointer target
+/// (`placed_keys`) under `boot.<id>` for [`ROOT_LIFE_NS`]. Prevents disk-cap GC from sweeping a
+/// placed row's content key out from under a still-live boot image when `code.<list>` is evicted
+/// independently.
+pub(crate) fn keep_warm_boot_image_with_placed<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    image: &blaze_ids::ContentId,
+    image_keys: &[CasKey],
+    placed_keys: &[CasKey],
+) -> Result<Rooted<WarmBootImage>, RootError> {
+    let root = RootName::warm_boot_image(image);
+    let store = |why| RootError::Store { class: WarmBootImage::WHAT, root, why };
+    let mut all: std::vec::Vec<CasKey, StoreAlloc> =
+        std::vec::Vec::with_capacity_in(image_keys.len().saturating_add(placed_keys.len().saturating_mul(2)), *lent.alloc());
+    all.extend_from_slice(image_keys);
+    collect_code_keys_with_targets(lent, placed_keys, &mut all).map_err(store)?;
+    let index = lent.index(&all).map_err(store)?;
     let at = lent.root_through(root.as_str(), &[index], ROOT_LIFE_NS).map_err(store)?;
     Ok(Rooted::new(at))
 }
@@ -726,6 +769,85 @@ mod tests {
                 }
                 other => panic!("expected RootError::NotIndexed(Tag(42)), got {other:?}"),
             }
+        }
+    }
+
+    /// Causal regression test (rule 23) for GC reachability of placed-row verified content keys:
+    ///
+    /// - A live `boot.<id>` root pinned via `keep_warm_boot_image_with_placed` preserves the
+    ///   `BZBI01` slab (`img_ptr`/`img_rec`), its `WarmLaunchMeta` (`meta_ptr`/`meta_rec`),
+    ///   AND every placed row's code pointer + target content key across `Liveness::Reached` GC
+    ///   compaction — even with no `code.<list>` root present!
+    /// - Control: an unrooted code record placed in the same segment IS swept by GC.
+    #[test]
+    fn keep_warm_boot_image_with_placed_preserves_placed_content_keys_under_gc() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(81, Faults::default())));
+        let img_id = ContentId::of("warm boot img id", b"scripts-bin");
+
+        let img_ptr = key("boot img ptr", 1);
+        let img_rec = key("boot img rec", 2);
+        let meta_ptr = key("boot meta ptr", 3);
+        let meta_rec = key("boot meta rec", 4);
+        let placed_code_ptr = key("placed code ptr", 5);
+        let placed_code_content = key("placed code content", 6);
+        let placed_direct_content = key("placed direct content", 7);
+        let unrooted_control = key("unrooted control code", 8);
+
+        {
+            let s = open_shared(&sim, 1, alloc);
+            s.put(&img_rec, Namespace::LOCAL, ReservedTag::Image.tag(), b"bzbi01-slab").expect("put img_rec");
+            s.point(ReservedTag::Image.tag(), &img_ptr, &img_rec).expect("point img_ptr");
+            s.put(&meta_rec, Namespace::LOCAL, ReservedTag::Image.tag(), b"warm-meta").expect("put meta_rec");
+            s.point(ReservedTag::Image.tag(), &meta_ptr, &meta_rec).expect("point meta_ptr");
+
+            s.put(&placed_code_content, Namespace::LOCAL, ReservedTag::Code.tag(), b"placed-fn-entry").expect("put placed content");
+            s.point(ReservedTag::Code.tag(), &placed_code_ptr, &placed_code_content).expect("point placed ptr");
+            s.put(&placed_direct_content, Namespace::LOCAL, ReservedTag::Code.tag(), b"placed-direct-entry").expect("put direct content");
+            s.put(&unrooted_control, Namespace::LOCAL, ReservedTag::Code.tag(), b"unrooted-entry").expect("put control");
+
+            super::keep_warm_boot_image_with_placed(
+                &s,
+                &img_id,
+                &[img_ptr, img_rec, meta_ptr, meta_rec],
+                &[placed_code_ptr, placed_direct_content],
+            )
+            .expect("keep_warm_boot_image_with_placed");
+            s.release_lease();
+            s.commit().expect("commit");
+        }
+
+        // Advance past lease + grace windows and run aggressive `Liveness::Reached` compaction.
+        sim.borrow_mut().advance(Duration::from_secs(7200));
+        {
+            let gc = open_shared(&sim, 2, alloc);
+            let _ = gc.compact_foreground(32).expect("gc compact pass 1");
+            gc.release_lease();
+            gc.commit().expect("gc commit 1");
+        }
+        sim.borrow_mut().advance(Duration::from_secs(7200));
+        {
+            let gc = open_shared(&sim, 3, alloc);
+            let _ = gc.compact_foreground(32).expect("gc compact pass 2");
+            assert_eq!(gc.get(&img_rec).expect("get img_rec").expect("img_rec survives GC").bytes, b"bzbi01-slab");
+            assert_eq!(gc.get(&meta_rec).expect("get meta_rec").expect("meta_rec survives GC").bytes, b"warm-meta");
+            assert_eq!(
+                gc.pointed(ReservedTag::Code.tag(), &placed_code_ptr).expect("pointed placed_code_ptr"),
+                Some(placed_code_content),
+                "placed code pointer must survive GC under boot.<id>"
+            );
+            assert_eq!(
+                gc.get(&placed_code_content).expect("get placed_code_content").expect("placed content survives GC").bytes,
+                b"placed-fn-entry"
+            );
+            assert_eq!(
+                gc.get(&placed_direct_content).expect("get placed_direct_content").expect("direct placed content survives GC").bytes,
+                b"placed-direct-entry"
+            );
+            assert!(
+                gc.get(&unrooted_control).expect("get control").is_none(),
+                "control: unrooted code record MUST be swept by Liveness::Reached GC"
+            );
         }
     }
 }

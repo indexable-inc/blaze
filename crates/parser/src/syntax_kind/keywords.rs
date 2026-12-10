@@ -134,6 +134,9 @@ const CONTEXTUAL: &[(&str, SyntaxKind, Option<Edition>)] = &[
     ("machine", MACHINE_KW, None),
     ("state", STATE_KW, None),
     ("on", ON_KW, None),
+    // Trait delegation (`impl Trait for T by self.inner`) and error-only cleanup (`errdefer`).
+    ("by", BY_KW, None),
+    ("errdefer", ERRDEFER_KW, None),
 ];
 
 const fn names<const N: usize, T: Copy, U: Copy>(
@@ -649,6 +652,8 @@ mod tests {
             "machine" => MACHINE_KW,
             "state" => STATE_KW,
             "on" => ON_KW,
+            "by" => BY_KW,
+            "errdefer" => ERRDEFER_KW,
             "yeet" => YEET_KW,
             _ => return None,
         };

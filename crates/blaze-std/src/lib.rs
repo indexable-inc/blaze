@@ -167,11 +167,14 @@
 extern crate alloc;
 
 pub mod actors;
+pub mod alloc_stacks;
 pub mod args;
 /// Zero-alloc ANSI escape sequence parsing, stripping, terminal display width, and styling.
 pub mod ansi;
 /// Sound: `AudioOut` and `AudioIn`, PCM streams pulled by the device.
 pub mod audio;
+/// Library-based symbolic autodiff (`ReverseGrad`, `ForwardJvp`) and `IntervalBounds` over `PureIrV1`.
+pub mod autodiff;
 /// Zero-alloc `const fn` multi-pattern automaton compiler (equivalence-class Glushkov `ByteDfa`
 /// and Tarjan-Yao comb-compressed Aho-Corasick `TokenDfa`, L1-resident).
 pub mod automaton;
@@ -181,6 +184,9 @@ pub mod automation;
 pub mod blobs;
 /// Block devices (D182): `Block` over a `Device` (a file, the simulated device, a raw device).
 pub mod block;
+/// Pure `#![no_std]` `#![blaze::sans_io]` Copy-on-Write 4 KiB block filesystem (`BlockFs<D>`)
+/// over any [`storage::BlockDriver`], implementing [`vfs::FileSystem`] and [`vfs::ReadOnlyFileSystem`].
+pub mod block_fs;
 /// Safe single-threaded linear startup capability (`Boot`), `POSIX_SPAWN_SETSID` daemonization
 /// planner (`DaemonOpts`, `DaemonPlan`, `DaemonSpawnAction`), and deterministic `BootMachine`.
 pub mod boot;
@@ -255,12 +261,17 @@ pub mod reflect;
     reason = "`Flat` is an `unsafe` property trait: its plain blanket impl and its derived one, each with its SAFETY"
 )]
 pub mod flat;
+/// Query-planned columnar SoA DataFrame engine with projection/predicate pushdown and filter fusion.
+pub mod frame;
 pub mod fs;
 /// Zero-cost Iris/Coq-proved branded token cells (`GhostToken`, `GhostCell`; `blaze-own`).
 pub use blaze_own::ghost;
 /// Unix shell glob matching (`Pattern`, `GlobSet`) and capability-confined directory globbing (`glob_dir`).
 pub mod glob;
 pub mod gpu;
+/// `gql.tada`-style GraphQL SDL parser, strict query validator, and comptime struct synthesizer
+/// (`Type::struct_from` -> `GqlVars` & `GqlResult`).
+pub mod graphql;
 /// Strict RFC 4648 §8 hexadecimal encoding and decoding (`blaze-hex`, the one home).
 pub use blaze_hex as hex;
 /// HTML/XML entity codec, zero-alloc streaming tokenizer, tag stripper, and allowlist XSS sanitizer.
@@ -287,6 +298,7 @@ pub mod io;
 pub mod iter;
 /// RFC 7519 JWT and RFC 7515 JWS (`HS256` & `EdDSA`) signing and verification with explicit clock.
 pub mod jwt;
+pub mod keyof;
 /// The keychain: `Keys`, by named key, and the `Secret` a fetch gives.
 pub mod keys;
 /// A key-value store beneath a directory: `Kv`, by typed `Key`.
@@ -306,12 +318,16 @@ pub mod markdown;
 pub mod mem;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub mod name;
+pub mod namespace;
 mod narrow;
 pub mod net;
 /// The whole network, a `main` grant narrowed by the program itself (`Network`, D104 B1).
 pub mod network;
 /// Handing a URL to the user's default application: `Opener`, narrowed to a scheme.
 pub mod opener;
+/// Scoped behavioral ordering & hashing strategies (`OrdStrategy`, `EqStrategy`, `HashStrategy`,
+/// `NaturalOrd`, `ReverseOrd`, `AsciiCaseInsensitiveOrd`, `WeightedOrd`, `StrategyMap`, `StrategySet`).
+pub mod order;
 /// RFC 4226 HOTP, RFC 6238 TOTP (`otpauth://`), RFC 4648 & Crockford Base32, and RFC 7468 PEM armor.
 pub mod otp;
 pub use crate::otp::{base32, pem};
@@ -361,6 +377,9 @@ pub mod view;
 pub mod record_ty;
 /// Zero-cost, `#![forbid(unsafe_code)]` finite const value-set pattern types (`ValueSet`, `FinitePat`, `InSet`, `bstd::define_value_set!`).
 pub mod pat_ty;
+/// First-class extensible `PatternDomain<T>` (`IntIntervalDomain`, `SemverDomain`, `Ipv4CidrDomain`)
+/// for domain refinement subtyping, dead-arm detection, and exhaustive `match` witnesses.
+pub mod pattern_domain;
 /// Zero-copy shared Prefabs (`LocalShare` + `TypeSet!`) and reactive Templates with retractions.
 /// Zero-unsafe, sans-IO, Flecs 4.2-equivalent archetype Entity-Component-System (`World`,
 /// generational `Entity`, `(Rel, Target)` pairs with `ChildOf` cascade & `IsA` prefab inheritance,
@@ -378,13 +397,14 @@ pub use blaze_data::pointer;
 pub mod power;
 /// Other processes: `Procs`, from `Host`, narrowed to one.
 pub mod procs;
+pub mod program;
 #[cfg(feature = "net")]
 pub mod quic;
 /// RFC 3986 percent-encoding, WHATWG `application/x-www-form-urlencoded` query strings, and sans-IO
 /// RFC 7578 `multipart/form-data` parsing and formatting.
 pub mod query;
 /// Linear-time Thompson NFA / PikeVM regular expression engine with bounded step budgets.
-pub mod regex;
+pub use blaze_regex as regex;
 /// Sans-IO explicit-clock rate limiters (`Gcra`, `TokenBucket`), `CircuitBreaker`, and jittered `Backoff`.
 pub mod rate;
 /// Making requests: `Http`, one type over a `Net`, the host or a handler. Behind `requests`.
@@ -454,6 +474,9 @@ pub mod user;
 /// RFC 9562 UUIDs (v4 random, v7 Unix-millisecond time-ordered, deterministic v8 via BLAKE3)
 /// with zero ambient RNG or clock access.
 pub mod uuid;
+/// Composable `#![no_std]` VFS capability layer (`FileSystem`, `ReadOnlyFileSystem`, `VfsPath`,
+/// `OsFs`, `ReadOnlyFs`, `SubtreeFs`, `OverlayFs`, `MemFs`).
+pub mod vfs;
 /// Typed filesystem watch request facade (`WatchDirReq`, `NextChangeReq`, `UnwatchReq`, `WatchHandle`).
 pub mod watch;
 /// The program's windows: `Window`, a surface's size and its events.
@@ -632,9 +655,6 @@ pub mod map {
     /// The hashers, here too so that a map's whole explicit form is under one path.
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_hashcons::{Consed as Content, ContentMap, Mismatch, content_of};
-    /// The arena's hash map: it holds no allocator, so each growing call takes the arena first
-    /// (`map.insert(&arena, k, v)`), and it never frees (the arena does, in bulk).
-    pub use blaze_hash::FrameMap;
     pub use blaze_hash::UnmanagedMap;
 }
 
@@ -659,29 +679,28 @@ pub mod set {
     pub use blaze_hash::{OrderSetOpts, Set, SetOpts, SharedSetOpts};
     /// The hashers, as in [`super::map`].
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
-    /// The arena's hash set, as [`super::map::FrameMap`]: `set.insert(&arena, x)`.
-    pub use blaze_hash::FrameSet;
 }
 
-/// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers
-/// (`Vec`, `CompactVec`, `SmallVec`, `String`, `CompactString`, `SmallString`, `Box`, `Map`, `Set`),
+/// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
 /// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
 /// (`docs/plan/design/using-alloc-unification.md`, Option A Waves 1–2).
-#[cfg(not(blaze_stage0_rustc))]
 pub mod cap {
+    pub use crate::mem::{Arena, Frame, FrameArena, Heap};
     pub use blaze_hash::cap::{
-        Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, Set,
+        Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, OrderMap, OrderSet, Set,
         VacantEntry as VacantMapEntry,
     };
     pub use blaze_hash::{BuildKeyHasher, FixedState, SipKey};
     pub use blaze_own::cap::{
-        Box, CompactString, CompactVec, SmallString, SmallVec, String, StringIdx, Vec, VecIdx,
+        Appender, Arc, BTreeMap, BTreeSet, BitCol, Box, BucketWriter, Buckets, ByteCursor,
+        CompactString, CompactVec, FlatMap, FlatSet, Heap4, Lists, OpenRow, Packed, Rc, SharedSegs,
+        SmallString, SmallTagCol, SmallVec, Soa, String, StringIdx, ThinArc, ThinArcSlice, ThinStr,
+        Vec, VecDeque, VecIdx,
     };
     pub use blaze_own::{
-        Alloc, AllocFailure, Bump, BumpAlloc, DropWith, Erased, PatchSlot, Provide, ScratchBuf,
-        ScratchFull, SharedAlloc, SliceWriter, with_alloc,
+        Alloc, AllocFailure, BucketCounts, BucketsIter, Bump, BumpAlloc, DropWith, Erased, PatchSlot,
+        Provide, ScratchBuf, ScratchFull, SharedAlloc, SliceWriter, with_alloc,
     };
-    pub use crate::mem::{Arena, Frame, FrameArena, Heap};
 }
 
 /// The arena collections under one path: data that lives in an arena borrow and holds no
@@ -746,6 +765,9 @@ pub mod hash {
     pub use blaze_hash::{
         Blake3Hasher, BuildKeyHasher, FixedHasher, FixedState, KeyHasher, SipHasher, SipKey,
     };
+    pub use crate::order::{
+        AsciiCaseInsensitiveHash, DefaultHash, HashStrategy, StrategyMap, StrategySet,
+    };
 }
 
 /// Identity: a [`id::ContentId`] is the BLAKE3 of what a thing is under its domain, an
@@ -798,6 +820,10 @@ pub mod sort {
         LSD_FROM, RadixKey, TINY, binary_search, cmp, contains, dedup, eq, is_sorted, kernels,
         lower_bound, lsd_from, max, min, position, sort, sort_by_key_in, sort_in,
         sort_stable_by_in, sort_stable_in, sort_unstable, sort_unstable_by,
+    };
+    pub use crate::order::{
+        AsciiCaseInsensitiveOrd, ByKeyOrd, EqStrategy, NaturalOrd, OrdStrategy, ReverseOrd,
+        WeightedOrd, binary_search_with, is_sorted_with, sort_with,
     };
 }
 

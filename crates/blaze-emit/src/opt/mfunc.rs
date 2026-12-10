@@ -1339,18 +1339,24 @@ pub struct MFunc<'a> {
 impl<'a> MFunc<'a> {
     /// Creates an empty [`MFunc`] backed by `opts.alloc`.
     pub fn new(opts: MFuncOpts<'a>) -> Self {
+        Self::with_capacity(opts, 0, 0, 0)
+    }
+
+    /// Creates an empty [`MFunc`] with pre-sized SoA instruction, block, and note columns so
+    /// lockstep `push_inst` calls on a bump `Frame` avoid interleaved geometric doubling leaks.
+    pub fn with_capacity(opts: MFuncOpts<'a>, inst_cap: usize, block_cap: usize, note_cap: usize) -> Self {
         let a = opts.alloc;
         Self {
-            ops: Vec::new_in(a),
-            flags: Vec::new_in(a),
-            vflag_def: Vec::new_in(a),
-            vflag_use: Vec::new_in(a),
-            note_idx: Vec::new_in(a),
-            notes: Vec::new_in(a),
+            ops: Vec::with_capacity_in(inst_cap, a),
+            flags: Vec::with_capacity_in(inst_cap, a),
+            vflag_def: Vec::with_capacity_in(inst_cap, a),
+            vflag_use: Vec::with_capacity_in(inst_cap, a),
+            note_idx: Vec::with_capacity_in(inst_cap, a),
+            notes: Vec::with_capacity_in(note_cap, a),
             vreg_class: Vec::new_in(a),
-            block_insts: Vec::new_in(a),
-            block_order: Vec::new_in(a),
-            block_align16: Vec::new_in(a),
+            block_insts: Vec::with_capacity_in(block_cap, a),
+            block_order: Vec::with_capacity_in(block_cap, a),
+            block_align16: Vec::with_capacity_in(block_cap, a),
             block_preds_off: Vec::new_in(a),
             block_preds_data: Vec::new_in(a),
             block_succs_off: Vec::new_in(a),

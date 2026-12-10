@@ -12,6 +12,13 @@ pub(crate) fn usize_to_u32_sat(v: usize) -> u32 {
     n
 }
 
+/// Low 32 bits of a pointer-sized integer on Blaze's 32- and 64-bit targets.
+#[inline]
+pub(crate) const fn usize_low_u32(value: usize) -> u32 {
+    let [b0, b1, b2, b3, ..] = value.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
 /// Low 16 bits of a `u32`.
 #[inline]
 pub(crate) const fn u32_low_u16(v: u32) -> u16 {
@@ -45,4 +52,105 @@ pub(crate) const fn u64_low_u8(v: u64) -> u8 {
 pub(crate) const fn u64_from_u32(v: u32) -> u64 {
     let [b0, b1, b2, b3] = v.to_le_bytes();
     u64::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+pub(crate) fn u32_to_f32(value: u32) -> f32 {
+    f64_to_f32(f64::from(value))
+}
+
+#[cfg(test)]
+pub(crate) fn i32_to_f32(value: i32) -> f32 {
+    f64_to_f32(f64::from(value))
+}
+
+/// Discard low bits with round-to-nearest, ties-to-even.
+fn round_shift(value: u64, shift: u32) -> u64 {
+    let high = value >> shift;
+    let half = 1_u64 << (shift - 1);
+    let low = value & ((half << 1) - 1);
+    high + u64::from(low > half || (low == half && high & 1 != 0))
+}
+
+/// Encode a positive integer with the given IEEE fraction width and exponent bias.
+fn unsigned_float_bits(value: u64, fraction_bits: u32, bias: u32) -> u64 {
+    if value == 0 {
+        return 0;
+    }
+    let exponent = u64::BITS - 1 - value.leading_zeros();
+    let significand = if exponent > fraction_bits {
+        round_shift(value, exponent - fraction_bits)
+    } else {
+        value << (fraction_bits - exponent)
+    };
+    // The significand includes its hidden bit. Addition also propagates a rounding carry.
+    (u64::from(exponent + bias - 1) << fraction_bits) + significand
+}
+
+pub(crate) fn u64_to_f32(value: u64) -> f32 {
+    f32::from_bits(u64_low_u32(unsigned_float_bits(value, 23, 127)))
+}
+
+pub(crate) fn u64_to_f64(value: u64) -> f64 {
+    f64::from_bits(unsigned_float_bits(value, 52, 1023))
+}
+
+pub(crate) fn f64_to_f32(value: f64) -> f32 {
+    let bits = value.to_bits();
+    let sign = u64_high_u32(bits) & 0x8000_0000;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let exponent = f64_exponent(bits);
+    let magnitude = match exponent {
+        1024 if fraction != 0 => 0x7fc0_0000 | u64_low_u32(fraction >> 29),
+        128.. => 0x7f80_0000,
+        ..=-151 => 0,
+        -150..=-127 => {
+            let shift = (-exponent - 97).cast_unsigned();
+            u64_low_u32(round_shift((1_u64 << 52) | fraction, shift))
+        }
+        -126..=127 => {
+            let biased = (exponent + 127).cast_unsigned();
+            (biased << 23) + u64_low_u32(round_shift(fraction, 29))
+        }
+    };
+    f32::from_bits(sign | magnitude)
+}
+
+fn f64_exponent(bits: u64) -> i32 {
+    (u64_high_u32(bits) >> 20 & 0x7ff).cast_signed() - 1023
+}
+
+/// Truncate toward zero, mapping NaN to zero and clamping magnitude to the u64 range.
+pub(crate) fn f32_trunc_integer(value: f32) -> i128 {
+    if value.is_nan() {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let exponent = (bits >> 23 & 0xff).cast_signed() - 127;
+    let significand = u64::from((bits & ((1_u32 << 23) - 1)) | (1_u32 << 23));
+    signed_truncated_integer(significand, exponent, 23, value.is_sign_negative())
+}
+
+/// Truncate toward zero, mapping NaN to zero and clamping magnitude to the u64 range.
+pub(crate) fn f64_trunc_integer(value: f64) -> i128 {
+    if value.is_nan() {
+        return 0;
+    }
+    let bits = value.to_bits();
+    let significand = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    signed_truncated_integer(significand, f64_exponent(bits), 52, value.is_sign_negative())
+}
+
+fn signed_truncated_integer(
+    significand: u64,
+    exponent: i32,
+    fraction_bits: i32,
+    negative: bool,
+) -> i128 {
+    let magnitude = match exponent {
+        ..=-1 => 0,
+        64.. => u64::MAX,
+        0..=63 if exponent < fraction_bits => significand >> (fraction_bits - exponent),
+        0..=63 => significand << (exponent - fraction_bits),
+    };
+    if negative { -i128::from(magnitude) } else { i128::from(magnitude) }
 }

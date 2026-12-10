@@ -174,8 +174,9 @@ impl<'a> Datum<'a> {
     /// [`Datum::outside`], which keeps its text; one added here is refused at the seal
     /// ([`DatumError::NoName`]).
     pub fn target(&mut self, target: Target) -> u32 {
+        let index = section_count(self.targets.len());
         self.targets.push(target);
-        (self.targets.len() - 1) as u32
+        index
     }
 
     /// C name `name`'s index as a target ([`Space::Outside`], [`Symbol::of_name`]), its text
@@ -220,7 +221,7 @@ impl<'a> Datum<'a> {
                 }
                 len
             }
-            Place::ReadOnly | Place::Writable => bytes.len() as u64,
+            Place::ReadOnly | Place::Writable => u64::try_from(bytes.len()).expect("datum length fits u64"),
         };
         let len = u32::try_from(len).map_err(|_| DatumError::TooLarge { what: "length" })?;
         for t in targets.iter() {
@@ -228,23 +229,24 @@ impl<'a> Datum<'a> {
         }
         let mut order: AVec<'a, u32> = Vec::with_capacity_in(targets.len(), alloc);
         for i in 0..targets.len() {
-            order.push(i as u32);
+            order.push(section_count(i));
         }
-        order.sort_unstable_by(|&a, &b| targets[a as usize].cmp(&targets[b as usize]));
+        order.sort_unstable_by(|&a, &b| targets[datum_index(a)].cmp(&targets[datum_index(b)]));
         let mut renumber: AVec<'a, u32> = Vec::from_elem_in(0, targets.len(), alloc);
         let mut sorted: AVec<'a, Target> = Vec::with_capacity_in(targets.len(), alloc);
         for &old in order.iter() {
-            let t = targets[old as usize];
+            let old = datum_index(old);
+            let t = targets[old];
             if sorted.last() != Some(&t) {
                 sorted.push(t);
             }
-            renumber[old as usize] = (sorted.len() - 1) as u32;
+            renumber[old] = section_count(sorted.len() - 1);
         }
         for word in words.iter_mut() {
             if word.target == OWN_DATUM {
                 continue;
             }
-            match renumber.get(word.target as usize) {
+            match renumber.get(datum_index(word.target)) {
                 Some(&new) => word.target = new,
                 None => return Err(DatumError::NoSuchTarget { at: word.at, target: word.target }),
             }
@@ -259,10 +261,10 @@ impl<'a> Datum<'a> {
             let Some(&(_, start, name_len)) = names.iter().find(|&&(symbol, _, _)| symbol == t.symbol) else {
                 return Err(DatumError::NoName { symbol: t.symbol });
             };
-            let (start, name_len) = (start as usize, name_len as usize);
-            let at = kept_text.len() as u32;
-            kept_text.extend_from_slice(&text[start..start + name_len]);
-            kept.push((t.symbol, at, name_len as u32));
+            let start = datum_index(start);
+            let at = section_count(kept_text.len());
+            kept_text.extend_from_slice(&text[start..start + datum_index(name_len)]);
+            kept.push((t.symbol, at, name_len));
         }
         if matches!(place, Place::Zeroed { .. }) && !kept.is_empty() {
             return Err(DatumError::ZeroedHolds);
@@ -284,6 +286,15 @@ fn names_len(rows: usize, text: usize) -> usize {
     rows * NAME_ROW + text
 }
 
+fn section_count(value: usize) -> u32 {
+    let bytes = value.to_le_bytes();
+    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+}
+
+fn datum_index(value: u32) -> usize {
+    usize::try_from(value).expect("datum index fits usize")
+}
+
 /// The words' rules over words sorted by offset: each 8-aligned in an 8-aligned datum, inside
 /// it, none overlapping, each target listed, each own address inside.
 fn check_words(words: impl Iterator<Item = Word>, align: u8, len: u32, targets: usize) -> Result<(), DatumError> {
@@ -300,11 +311,11 @@ fn check_words(words: impl Iterator<Item = Word>, align: u8, len: u32, targets: 
             return Err(DatumError::WordOutside { at: word.at, len });
         }
         match word.target {
-            OWN_DATUM if word.addend < 0 || word.addend as u64 > u64::from(len) => {
+            OWN_DATUM if word.addend < 0 || word.addend.cast_unsigned() > u64::from(len) => {
                 return Err(DatumError::OwnOutside { at: word.at, addend: word.addend, len });
             }
             OWN_DATUM => {}
-            index if index as usize >= targets => return Err(DatumError::NoSuchTarget { at: word.at, target: index }),
+            index if datum_index(index) >= targets => return Err(DatumError::NoSuchTarget { at: word.at, target: index }),
             _ => {}
         }
     }
@@ -330,19 +341,19 @@ impl<'a> SealedDatum<'a> {
         out.extend_from_slice(&[0; 6]);
         let len = match d.place {
             Place::Zeroed { len } => len,
-            Place::ReadOnly | Place::Writable => d.bytes.len() as u64,
+            Place::ReadOnly | Place::Writable => u64::try_from(d.bytes.len()).expect("datum length fits u64"),
         };
         out.extend_from_slice(&len.to_le_bytes());
-        let names = if d.names.is_empty() { 0 } else { names_len(d.names.len(), d.text.len()) };
+        let names = names_len(d.names.len(), d.text.len());
         for count in [d.bytes.len(), d.targets.len(), d.words.len(), names] {
-            out.extend_from_slice(&(count as u32).to_le_bytes());
+            out.extend_from_slice(&section_count(count).to_le_bytes());
         }
         out.extend_from_slice(&d.bytes);
         while (out.len() - start) % 8 != 0 {
             out.push(0);
         }
         for t in d.targets.iter() {
-            out.push(t.space as u8);
+            out.push(t.space.byte());
             out.extend_from_slice(&[0; 7]);
             out.extend_from_slice(&t.symbol.0);
         }
@@ -412,8 +423,10 @@ impl<'b> DatumView<'b> {
             return Err(DatumError::Align { align });
         }
         let len = get64(bytes, 16);
-        let (count_bytes, count_targets, count_words, count_names) =
-            (get32(bytes, 24) as usize, get32(bytes, 28) as usize, get32(bytes, 32) as usize, get32(bytes, 36) as usize);
+        let count_bytes = datum_index(get32(bytes, 24));
+        let count_targets = datum_index(get32(bytes, 28));
+        let count_words = datum_index(get32(bytes, 32));
+        let count_names = datum_index(get32(bytes, 36));
         let place = match bytes[8] {
             0 => Place::ReadOnly,
             1 => Place::Writable,
@@ -422,7 +435,7 @@ impl<'b> DatumView<'b> {
         };
         let consistent = match place {
             Place::Zeroed { .. } => count_bytes == 0 && count_words == 0 && count_names == 0,
-            Place::ReadOnly | Place::Writable => len == count_bytes as u64,
+            Place::ReadOnly | Place::Writable => len == u64::try_from(count_bytes).expect("datum byte count fits u64"),
         };
         if !consistent {
             return Err(DatumError::ZeroedHolds);
@@ -447,7 +460,7 @@ impl<'b> DatumView<'b> {
         for row in 0..count_targets {
             let byte = targets[row * TARGET_ROW];
             let Some(space) = Space::from_byte(byte) else {
-                return Err(DatumError::SpaceByte { row: row as u32, byte });
+                return Err(DatumError::SpaceByte { row: u32::try_from(row).expect("encoded datum target row fits u32"), byte });
             };
             let t = Target { space, symbol: symbol_at(targets, row * TARGET_ROW + 8) };
             allowed(t)?;
@@ -474,7 +487,8 @@ impl<'b> DatumView<'b> {
         let name_rows = &names[..outside * NAME_ROW];
         let mut next = 0usize;
         for k in 0..outside {
-            let (start, name_len) = (get32(name_rows, k * NAME_ROW) as usize, get32(name_rows, k * NAME_ROW + 4) as usize);
+            let start = datum_index(get32(name_rows, k * NAME_ROW));
+            let name_len = datum_index(get32(name_rows, k * NAME_ROW + 4));
             if start != next || start + name_len > name_text.len() {
                 return Err(DatumError::Names { why: "its rows are not end to end over its texts" });
             }
@@ -506,8 +520,8 @@ impl<'b> DatumView<'b> {
                     core::cmp::Ordering::Less => lo = mid + 1,
                     core::cmp::Ordering::Greater => hi = mid,
                     core::cmp::Ordering::Equal => {
-                        let start = get32(self.name_rows, mid * NAME_ROW) as usize;
-                        let len = get32(self.name_rows, mid * NAME_ROW + 4) as usize;
+                        let start = datum_index(get32(self.name_rows, mid * NAME_ROW));
+                        let len = datum_index(get32(self.name_rows, mid * NAME_ROW + 4));
                         return core::str::from_utf8(self.name_text.get(start..start + len)?).ok();
                     }
                 }
@@ -534,7 +548,7 @@ impl<'b> DatumView<'b> {
     pub fn len(&self) -> u64 {
         match self.place {
             Place::Zeroed { len } => len,
-            Place::ReadOnly | Place::Writable => self.data.len() as u64,
+            Place::ReadOnly | Place::Writable => u64::try_from(self.data.len()).expect("datum length fits u64"),
         }
     }
 
@@ -565,7 +579,7 @@ impl<'b> DatumView<'b> {
 
     pub fn word(&self, i: usize) -> Word {
         let row = i * WORD_ROW;
-        Word { at: get32(self.words, row), target: get32(self.words, row + 4), addend: get64(self.words, row + 8) as i64 }
+        Word { at: get32(self.words, row), target: get32(self.words, row + 4), addend: get64(self.words, row + 8).cast_signed() }
     }
 }
 
@@ -616,10 +630,10 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
         let word = datum.word(w);
         let base = match word.target {
             OWN_DATUM => at,
-            index => words.value(datum.target(index as usize)).map_err(|why| FillError::Word { symbol, why })?,
+            index => words.value(datum.target(datum_index(index))).map_err(|why| FillError::Word { symbol, why })?,
         };
-        let value = base.wrapping_add(word.addend as u64);
-        let off = word.at as usize;
+        let value = base.wrapping_add(word.addend.cast_unsigned());
+        let off = datum_index(word.at);
         out[off..off + 8].copy_from_slice(&value.to_le_bytes());
     }
     Ok(())

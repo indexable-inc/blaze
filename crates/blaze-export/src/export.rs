@@ -15,10 +15,11 @@ use blaze_tier::record::{
     FormError, RecordView, encode, read as read_record, seal, seal_x86_64,
 };
 
+use crate::dwarf::{DebugLineInfo, encode_debug_line_for_layout};
 use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
 use crate::error::ExportError;
 use crate::input::{
-    DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
+    CExport, DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
     RecordFunction, RecordsProgramIn, SectionStatic, Tier,
 };
 use crate::layout::{
@@ -53,6 +54,12 @@ pub struct Exported {
     pub functions: u32,
     /// Of them, those whose code an equal record placed earlier holds.
     pub folded: u32,
+    /// Functions that share a placed body after identical code folding.
+    pub icf_merged_fns: u32,
+    /// Additional functions identified as parameterized merge candidates.
+    pub icf_param_merged_fns: u32,
+    /// Duplicate read-only payload bytes omitted from the image.
+    pub rodata_deduped_bytes: u64,
     pub fast: u32,
     pub optimized: u32,
     /// Start records the export made.
@@ -285,6 +292,18 @@ pub fn export_records<'a>(program: &RecordsProgramIn<'_>, platform: Platform, ou
     export_records_par(program, platform, out, alloc, &SequentialExportRunner).map(|(exported, _)| exported)
 }
 
+/// Exports an executable with optional DWARF 4 source line information.
+pub fn export_records_with_debug_lines<'a>(
+    program: &RecordsProgramIn<'_>,
+    debug_lines: Option<&DebugLineInfo<'_>>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+) -> Result<Exported, ExportError> {
+    export_records_par_with_debug_lines(program, debug_lines, platform, out, alloc, &SequentialExportRunner)
+        .map(|(exported, _)| exported)
+}
+
 /// Exports `program` (`bzcode10`) for `platform` under Linux ELF link mode `link_mode`
 /// ([`ElfLinkMode::DynamicGlibc`] or [`ElfLinkMode::StaticPie`]).
 pub fn export_records_with_link_mode<'a>(
@@ -360,7 +379,24 @@ pub fn export_records_par<'a, R: ExportRunner>(
     alloc: Alloc<'a>,
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
-    export_records_par_with_link_mode(program, &[], platform, ElfLinkMode::DynamicGlibc, out, alloc, runner)
+    export_records_par_with_debug_lines(program, None, platform, out, alloc, runner)
+}
+
+/// Parallel [`export_records_with_debug_lines`].
+pub fn export_records_par_with_debug_lines<'a, R: ExportRunner>(
+    program: &RecordsProgramIn<'_>,
+    debug_lines: Option<&DebugLineInfo<'_>>,
+    platform: Platform,
+    out: &mut AVec<'a, u8>,
+    alloc: Alloc<'a>,
+    runner: &R,
+) -> Result<(Exported, ExportLinkTimes), ExportError> {
+    with alloc = alloc {
+        with_export_output(out, |out| {
+            export_records_par_vec(program, &[], debug_lines, platform, ElfLinkMode::DynamicGlibc, out, false, runner)
+                .map(|(exported, times, _)| (exported, times))
+        })
+    }
 }
 
 /// Parallel [`export_records_with_link_mode`] with optional custom `#[link_section]` statics.
@@ -375,7 +411,7 @@ pub fn export_records_par_with_link_mode<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes), ExportError> {
     with alloc = alloc {
         with_export_output(out, |out| {
-            export_records_par_vec(program, sections, platform, link_mode, out, false, runner)
+            export_records_par_vec(program, sections, None, platform, link_mode, out, false, runner)
                 .map(|(exported, times, _)| (exported, times))
         })
     }
@@ -405,7 +441,7 @@ pub fn export_records_par_with_slots<'a, R: ExportRunner>(
     with alloc = alloc {
         with_export_output(out, |out| {
             export_records_par_vec(
-                program, &[], platform, ElfLinkMode::DynamicGlibc, out, platform == Platform::MacosArm64, runner,
+                program, &[], None, platform, ElfLinkMode::DynamicGlibc, out, platform == Platform::MacosArm64, runner,
             )
         })
     }
@@ -441,7 +477,7 @@ pub fn export_records_par_into_sink_with_slots_and_link_mode<'a, R: ExportRunner
 where S::Error: Send {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner,
+            program, sections, None, platform, link_mode, incremental, &mut ContiguousSink(sink), true, runner,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -478,7 +514,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 ) -> Result<Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError>, S::Error> {
     with alloc = alloc {
         match export_records_par_inner(
-            program, sections, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner,
+            program, sections, None, platform, link_mode, incremental, &mut OffsetSink(sink), true, runner,
         ) {
             Ok(export) => Ok(Ok(export)),
             Err(EmitError::Export(error)) => Ok(Err(error)),
@@ -490,6 +526,7 @@ pub fn export_records_par_into_slices_with_slots_and_link_mode<'a, R: ExportRunn
 fn export_records_par_vec<'a, R: ExportRunner>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
+    debug_lines: Option<&DebugLineInfo<'_>>,
     platform: Platform,
     link_mode: ElfLinkMode,
     out: &mut Vec<u8>,
@@ -498,7 +535,7 @@ fn export_records_par_vec<'a, R: ExportRunner>(
 ) -> Result<(Exported, ExportLinkTimes, Option<SlotTable<'a>>), ExportError> using alloc: Alloc<'a> {
     let mut sink = ContiguousSink(VecImageSink::new(out, alloc));
     match export_records_par_inner(
-        program, sections, platform, link_mode, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner,
+        program, sections, debug_lines, platform, link_mode, IncrementalLayoutConfig::COMPACT, &mut sink, capture_slots, runner,
     ) {
         Ok(export) => Ok(export),
         Err(EmitError::Export(error)) => Err(error),
@@ -532,6 +569,7 @@ where F: FnMut(&OutputImage<'_, S::Error>, usize) -> Result<(), EmitError<S::Err
 fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     program: &RecordsProgramIn<'_>,
     sections: &[SectionStatic<'_>],
+    debug_lines: Option<&DebugLineInfo<'_>>,
     platform: Platform,
     link_mode: ElfLinkMode,
     incremental: IncrementalLayoutConfig,
@@ -603,17 +641,19 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             libraries.drop_with_alloc_elems(alloc);
         }
     });
+    let debug_lines = debug_lines.filter(|info| info.functions.iter().any(|f| !f.rows.is_empty()));
     let (plan, initial_root, native_tail_len, ver_tail) = match platform {
         Platform::MacosArm64 => {
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
                 .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
-            (
-                macho::plan_for_with_sections(natives.as_ref().map(|(_, libraries)| &libraries[..]), extra_const, extra_data),
-                0u64,
-                0u64,
-                ver_tail,
-            )
+            let libraries = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            let plan = if debug_lines.is_some() {
+                macho::plan_for_with_debug_lines(libraries, extra_const, extra_data)
+            } else {
+                macho::plan_for_with_sections(libraries, extra_const, extra_data)
+            };
+            (plan, 0u64, 0u64, ver_tail)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
@@ -627,6 +667,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, &[]), move |v| v.drop_with(alloc),
+    );
     let init_plan = InitPlan {
         tls_init_fn: start.tls_init,
         bootstrap_init_fn: program.bootstrap_init,
@@ -634,6 +677,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         native_tail_len,
         platform,
         sections,
+        pinned_exports: pinned_exports.as_slice(),
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
@@ -657,6 +701,11 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     )?;
     let laid = LinearGuard::new(laid, move |laid| with alloc = alloc { laid.free() });
     let text_plan = LinearGuard::new(text_plan, move |p| with alloc = alloc { p.free() });
+    let debug_bytes = debug_lines.map(|info| {
+        let image_base = if platform == Platform::MacosArm64 { macho::BASE } else { 0 };
+        encode_debug_line_for_layout(info, &laid.placed, platform, image_base, alloc)
+    }).transpose().map_err(ExportError::DebugLine)?;
+    let debug_line_bytes = debug_bytes.as_deref().unwrap_or(&[]);
     let seed = program.profile.map_or([0u8; 32], |p| p.digest);
     let inputs_digest = if capture_slots { records_delta_inputs_digest_using(program) } else { [0; 32] };
     let mut tls_symbols = LinearGuard::new(Vec::<Symbol>::new(), move |v| v.drop_with(alloc));
@@ -733,6 +782,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &members,
                 &text_plan,
                 &eh,
+                debug_line_bytes,
                 merged.as_ref(),
                 program.symbol_names,
                 program.name,
@@ -782,6 +832,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &members,
                 &text_plan,
                 &eh,
+                debug_line_bytes,
                 merged.as_ref(),
                 producer,
                 &seed,
@@ -795,7 +846,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if let Some(slots) = slots.as_mut() {
         slots.set_image_metadata(platform, incremental.enabled, usize_to_u64(image_len), identity, fn_got_rela_at)?;
     }
-    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, image_len, identity)?;
+    let exported = summarize_exported(program.panic, program.profile, platform, &laid, text_plan.icf, eh_functions, bound, image_len, identity)?;
     Ok((exported, times, slots))
     })
 }
@@ -941,6 +992,9 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         }
     };
     let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    let pinned_exports = LinearGuard::new(
+        sorted_export_symbols(program.exports, exported_symbols), move |v| v.drop_with(alloc),
+    );
     let init_plan = InitPlan {
         tls_init_fn: tls_init_sym,
         bootstrap_init_fn: program.bootstrap_init,
@@ -948,6 +1002,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         native_tail_len,
         platform,
         sections,
+        pinned_exports: pinned_exports.as_slice(),
     };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
@@ -1118,9 +1173,25 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             (eh.functions, identity, bound)
         }
     };
-    let exported = summarize_exported(program.panic, program.profile, platform, &laid, eh_functions, bound, out.len(), identity)?;
+    let exported = summarize_exported(program.panic, program.profile, platform, &laid, text_plan.icf, eh_functions, bound, out.len(), identity)?;
     Ok((exported, times))
     })
+}
+
+fn sorted_export_symbols(
+    exports: &[CExport<'_>],
+    exported_symbols: &[(&str, Symbol)],
+) -> Vec<Symbol> using alloc: Alloc<'_> {
+    let mut symbols = Vec::with_capacity(exports.len().saturating_add(exported_symbols.len()));
+    for export in exports {
+        symbols.push(export.symbol);
+    }
+    for &(_, symbol) in exported_symbols {
+        symbols.push(symbol);
+    }
+    symbols.sort_unstable();
+    dedup_by(&mut symbols, |a, b| a == b);
+    symbols
 }
 
 fn summarize_exported(
@@ -1128,13 +1199,15 @@ fn summarize_exported(
     profile: Option<Profile<'_>>,
     platform: Platform,
     laid: &crate::layout::Laid<'_, '_>,
+    icf: crate::icf::IcfStats,
     eh_functions: u32,
     bound: usize,
     out_len: usize,
     identity: [u8; 16],
 ) -> Result<Exported, ExportError> {
     let panics = panics_of(panic, eh_functions);
-    let (mut functions, mut folded, mut fast, mut optimized, mut made) = (0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut functions, mut fast, mut optimized, mut made) = (0u32, 0u32, 0u32, 0u32);
+    let mut folded = 0u32;
     for p in laid.placed.iter() {
         match p.tier {
             None => made += 1,
@@ -1154,6 +1227,9 @@ fn summarize_exported(
         platform,
         functions,
         folded,
+        icf_merged_fns: icf.icf_merged_fns,
+        icf_param_merged_fns: icf.icf_param_merged_fns,
+        rodata_deduped_bytes: icf.rodata_deduped_bytes,
         fast,
         optimized,
         made,
@@ -1670,6 +1746,8 @@ pub enum DeltaRefusal {
     /// A changed function has invalid ARM64 instruction alignment, malformed site/relocation, or
     /// duplicate symbols in the changed slice.
     RelocLayoutChanged { symbol: Symbol },
+    /// A changed function's ABI signature digest does not match the baseline slot's `abi_hash`.
+    AbiMismatch { symbol: Symbol, expected: [u8; 32], actual: [u8; 32] },
     /// The existing Mach-O binary failed header, `LC_UUID`, `__TEXT,__text`, or
     /// `LC_CODE_SIGNATURE` validation.
     MachoPatchRefused(PatchSkipReason),
@@ -1709,6 +1787,21 @@ impl fmt::Display for DeltaRefusal {
             }
             DeltaRefusal::RelocLayoutChanged { symbol } => {
                 write!(f, "changed function {symbol} has invalid instruction alignment, relocation, or duplicate entry")
+            }
+            DeltaRefusal::AbiMismatch { symbol, expected, actual } => {
+                let mut exp_hex = [0u8; 16];
+                let mut act_hex = [0u8; 16];
+                let exp_short = [
+                    expected[0], expected[1], expected[2], expected[3],
+                    expected[4], expected[5], expected[6], expected[7],
+                ];
+                let act_short = [
+                    actual[0], actual[1], actual[2], actual[3],
+                    actual[4], actual[5], actual[6], actual[7],
+                ];
+                let exp_s = blaze_hex::encode_array_str::<8, 16>(&exp_short, &mut exp_hex);
+                let act_s = blaze_hex::encode_array_str::<8, 16>(&act_short, &mut act_hex);
+                write!(f, "function {symbol} ABI hash mismatch (baseline {exp_s}.., new {act_s}..)")
             }
             DeltaRefusal::MachoPatchRefused(reason) => write!(f, "Mach-O in-place patch refused: {reason}"),
         }
@@ -1853,6 +1946,14 @@ fn export_records_par_macho_delta_inner<'a, R: ExportRunner>(
         let Some(&prev_slot) = prev_slots.slots().get(slot_idx) else {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FunctionNotInSlots { symbol }));
         };
+        let actual_abi = crate::layout::compute_record_abi_hash(symbol, record, None);
+        if actual_abi != prev_slot.abi_hash {
+            return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::AbiMismatch {
+                symbol,
+                expected: prev_slot.abi_hash,
+                actual: actual_abi,
+            }));
+        }
         if prev_slot.shared_slot {
             return Ok(DeltaResult::RequiresFullLink(DeltaRefusal::FoldedSlotShared { symbol }));
         }
@@ -2065,6 +2166,9 @@ fn summarize_incremental(
         platform: slots.platform(),
         functions,
         folded,
+        icf_merged_fns: folded,
+        icf_param_merged_fns: 0,
+        rodata_deduped_bytes: 0,
         fast,
         optimized,
         made,

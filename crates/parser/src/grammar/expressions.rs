@@ -311,37 +311,39 @@ fn current_op<S: Sink>(p: &Parser<'_, S>) -> (u8, SyntaxKind, Associativity) {
     match p.current() {
         T![|] if p.at(T![||])  => (3,  T![||],  Left),
         T![|] if p.at(T![|=])  => (1,  T![|=],  Right),
-        T![|]                  => (6,  T![|],   Left),
+        T![|] if p.at(T![|>])  => (7,  T![|>],  Left),
+        T![|]                  => (8,  T![|],   Left),
+        T![?] if p.at(T![?:])  => (6,  T![?:],  Right),
         T![>] if p.at(T![>>=]) => (1,  T![>>=], Right),
-        T![>] if p.at(T![>>])  => (9,  T![>>],  Left),
+        T![>] if p.at(T![>>])  => (11, T![>>],  Left),
         T![>] if p.at(T![>=])  => (5,  T![>=],  Left),
         T![>]                  => (5,  T![>],   Left),
         T![=] if p.at(T![==])  => (5,  T![==],  Left),
         T![=] if !p.at(T![=>]) => (1,  T![=],   Right),
         T![<] if p.at(T![<=])  => (5,  T![<=],  Left),
         T![<] if p.at(T![<<=]) => (1,  T![<<=], Right),
-        T![<] if p.at(T![<<])  => (9,  T![<<],  Left),
+        T![<] if p.at(T![<<])  => (11, T![<<],  Left),
         T![<]                  => (5,  T![<],   Left),
         T![+] if p.at(T![+=])  => (1,  T![+=],  Right),
-        T![+]                  => (10, T![+],   Left),
+        T![+]                  => (12, T![+],   Left),
         T![^] if p.at(T![^=])  => (1,  T![^=],  Right),
-        T![^]                  => (7,  T![^],   Left),
+        T![^]                  => (9,  T![^],   Left),
         T![%] if p.at(T![%=])  => (1,  T![%=],  Right),
-        T![%]                  => (11, T![%],   Left),
+        T![%]                  => (13, T![%],   Left),
         T![&] if p.at(T![&=])  => (1,  T![&=],  Right),
         // If you update this, remember to update `expr_let()` too.
         T![&] if p.at(T![&&])  => (4,  T![&&],  Left),
-        T![&]                  => (8,  T![&],   Left),
+        T![&]                  => (10, T![&],   Left),
         T![/] if p.at(T![/=])  => (1,  T![/=],  Right),
-        T![/]                  => (11, T![/],   Left),
+        T![/]                  => (13, T![/],   Left),
         T![*] if p.at(T![*=])  => (1,  T![*=],  Right),
-        T![*]                  => (11, T![*],   Left),
+        T![*]                  => (13, T![*],   Left),
         T![.] if p.at(T![..=]) => (2,  T![..=], Left),
         T![.] if p.at(T![..])  => (2,  T![..],  Left),
         T![!] if p.at(T![!=])  => (5,  T![!=],  Left),
         T![-] if p.at(T![-=])  => (1,  T![-=],  Right),
-        T![-]                  => (10, T![-],   Left),
-        T![as]                 => (12, T![as],  Left),
+        T![-]                  => (12, T![-],   Left),
+        T![as]                 => (14, T![as],  Left),
 
         _                      => NOT_AN_OP
     }
@@ -387,7 +389,10 @@ fn expr_bp_here<S: Sink>(
     let (mut lhs, mut blocklike) = match lhs(p, r) {
         Some((lhs, blocklike)) => {
             let lhs = lhs.extend_to(p, m);
-            if r.ends_stmt(lhs.kind(), blocklike) {
+            // `?:` (Elvis) and `|>` (pipe) can never start a statement, so allow block-like
+            // expressions such as `try { user?.profile?.email } ?: default` to continue cleanly
+            // into them even in statement/tail position.
+            if r.ends_stmt(lhs.kind(), blocklike) && !p.at(T![?:]) && !p.at(T![|>]) {
                 // test stmt_bin_expr_ambiguity
                 // fn f() {
                 //     let _ = {1} & 2;
@@ -517,6 +522,7 @@ fn lhs<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> Option<(CompletedMark
         _ => {
             // test full_range_expr
             // fn foo() { xs[..]; }
+            // A single dot followed by a brace reaches atom_expr as a record opener.
             for op in [T![..=], T![..]] {
                 if p.at(op) {
                     m = p.start();
@@ -591,7 +597,9 @@ fn postfix_expr<S: Sink>(
                     break;
                 }
             },
-            T![?] => try_expr(p, lhs),
+            // Keep `x?`, `x?.field`, and `x??` 100% standard Rust `TRY_EXPR`; only break out
+            // of postfix parsing when `?` starts the joint Elvis operator `?:`.
+            T![?] if !p.at(T![?:]) => try_expr(p, lhs),
             _ => break,
         };
         allow_calls = true;
@@ -870,6 +878,7 @@ fn path_expr<S: Sink>(p: &mut Parser<'_, S>, r: Restrictions) -> (CompletedMarke
 /// record literal replaces the unused `RangeFull`-in-a-block spelling under `#![blaze::records]`.
 /// Every other `{` stays the block it is today: `{ a }` (a one-field shorthand record is `{ a, }`
 /// or `{ a: a }`), `{}` (the unit block), `{ ..base }` (a `RangeTo` block), `{ a::b }` (a path).
+/// The explicit opener `.{` needs no lookahead into the fields to distinguish it from a block.
 /// A field whose value starts with `::` is written `{ a: (::b) }`, so that the rule reads kinds
 /// alone, never whether two colons touch. The bound is four tokens, the `{` included: what an
 /// incremental reparse checks is unchanged before it parses a block or a field list alone
@@ -964,9 +973,14 @@ pub(crate) fn record_expr_field_list<S: Sink>(p: &mut Parser<'_, S>) {
                 // We permit `.. }` on the left-hand side of a destructuring assignment
                 // or defaults values.
                 if !p.at(T!['}']) {
+                    // Under `#![blaze::records]`, record literals permit multiple comma-separated
+                    // `..expr` spreads and explicit fields in any order (`.{ ..a, ..b, c: 3 }`),
+                    // while plain Rust FRU (`S { ..x, }`) and bare `..` followed by `,` keep
+                    // their exact existing diagnostic.
+                    let allow_comma = p.records_gate() && !p.at(T![,]);
                     expr(p);
 
-                    if p.at(T![,]) {
+                    if p.at(T![,]) && !allow_comma {
                         // test_err comma_after_functional_update_syntax
                         // fn foo() {
                         //     S { ..x, };

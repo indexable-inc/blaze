@@ -243,7 +243,8 @@ pub fn verify_contract_planted<'id>(
     let mut hasher = blaze_blake3::Hasher::new_derive_key(DOMAIN_PROOF_DIGEST);
     hasher.update(ir.name_str(contract.name_offset, contract.name_len).as_bytes());
     let obs = vcs_guard.obligations();
-    hasher.update(&(obs.len() as u32).to_le_bytes());
+    let obligation_count = u32::try_from(obs.len()).expect("obligation count is bounded by max_vcs");
+    hasher.update(&obligation_count.to_le_bytes());
 
     // Sound Theory Isolation (Verus SOSP '24): partition obligations into isolated theory
     // slices (`LinearInt` -> `BitVector` -> `NonlinearArith`) so fast linear obligations are
@@ -290,7 +291,7 @@ pub fn verify_contract_planted<'id>(
     }
 
     let digest = ProofDigest(hasher.finalize());
-    Ok(Verdict::Proved(VerifiedProof::mint(digest, obs.len() as u32, total_steps, total_prune)))
+    Ok(Verdict::Proved(VerifiedProof::mint(digest, obligation_count, total_steps, total_prune)))
 }
 
 /// Proves a single predicate `pred` valid for ALL assignments within variable sorts.
@@ -389,7 +390,6 @@ pub fn prove_pred_with_stats_planted<'id>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_query_planted<'id>(
     ir: &VerifyIr<'id>,
     original_pred: PredId,
@@ -536,6 +536,18 @@ fn solve_query_planted<'id>(
 #[repr(transparent)]
 struct TermId(u32);
 
+impl TermId {
+    #[inline]
+    fn index(self) -> usize {
+        usize::try_from(self.0).expect("term ID fits usize")
+    }
+
+    #[inline]
+    fn from_index(index: usize) -> Self {
+        Self(u32::try_from(index).expect("term index is bounded by the u32 term cap"))
+    }
+}
+
 const ZERO_TERM: TermId = TermId(0);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -568,26 +580,26 @@ impl<'alloc> TermTable<'alloc> {
 
     #[inline]
     fn get(&self, id: TermId) -> Term {
-        self.terms[id.0 as usize]
+        self.terms[id.index()]
     }
 
     fn intern(&mut self, term: Term, limit: u32) -> Result<TermId, UnknownReason> {
         let mut i = 0;
         while i < self.terms.len() {
             if self.terms[i] == term {
-                return Ok(TermId(i as u32));
+                return Ok(TermId::from_index(i));
             }
             i += 1;
         }
         // Keep a generous term cap derived from `max_nodes`.
         let max_terms = limit.saturating_mul(2).max(64);
-        if self.terms.len() >= max_terms as usize {
+        if self.terms.len() >= usize::try_from(max_terms).expect("term cap fits usize") {
             return Err(UnknownReason::StepBudgetExhausted {
-                used: self.terms.len() as u32,
+                used: u32::try_from(self.terms.len()).expect("term count is bounded by the term cap"),
                 limit: max_terms,
             });
         }
-        let id = TermId(self.terms.len() as u32);
+        let id = TermId::from_index(self.terms.len());
         self.terms.try_push(term).map_err(|_| UnknownReason::AllocFailure)?;
         Ok(id)
     }
@@ -703,7 +715,7 @@ impl<'alloc> TermTable<'alloc> {
         let mut i = 0;
         while i < self.terms.len() {
             if self.terms[i] == term {
-                return Some(TermId(i as u32));
+                return Some(TermId::from_index(i));
             }
             i += 1;
         }
@@ -951,7 +963,7 @@ impl<'alloc> TermTable<'alloc> {
     ) -> Result<(), UnknownReason> {
         let mut i = 0;
         while i < self.terms.len() {
-            let tid = TermId(i as u32);
+            let tid = TermId::from_index(i);
             match self.terms[i] {
                 Term::Zero | Term::App { .. } | Term::App2 { .. } | Term::Opaque(_) => {}
                 Term::Var(v) => {
@@ -1681,8 +1693,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 let mut d_idx = 0;
                 while d_idx < state.diseqs.len() {
                     let dq = state.diseqs[d_idx];
-                    let u = dq.from.0 as usize;
-                    let v = dq.to.0 as usize;
+                    let u = dq.from.index();
+                    let v = dq.to.index();
                     if scc[u] == scc[v] {
                         if let Some(actual) = dist[v].checked_sub(dist[u]) {
                             if actual == dq.diff {
@@ -1727,7 +1739,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         if vals.try_reserve(n).is_err() {
             return TaskOutcome::Unknown(UnknownReason::AllocFailure);
         }
-        let zero_d = dist[ZERO_TERM.0 as usize];
+        let zero_d = dist[ZERO_TERM.index()];
         let mut vi = 0;
         while vi < n {
             let Some(v) = dist[vi].checked_sub(zero_d) else {
@@ -1744,7 +1756,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             let mut d_idx = 0;
             while d_idx < state.diseqs.len() {
                 let dq = state.diseqs[d_idx];
-                let actual = match vals[dq.to.0 as usize].checked_sub(vals[dq.from.0 as usize]) {
+                let actual = match vals[dq.to.index()].checked_sub(vals[dq.from.index()]) {
                     Some(x) => x,
                     None => return TaskOutcome::Unknown(UnknownReason::WeightOverflow),
                 };
@@ -1876,8 +1888,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             while ei < edges.len() {
                 self.charge(1)?;
                 let e = edges[ei];
-                let u = e.from.0 as usize;
-                let v = e.to.0 as usize;
+                let u = e.from.index();
+                let v = e.to.index();
                 let cand = dist[u].checked_add(e.weight).ok_or(UnknownReason::WeightOverflow)?;
                 if cand < dist[v] {
                     if round + 1 == n {
@@ -1926,8 +1938,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut ei = 0;
         while ei < edges.len() {
             let e = edges[ei];
-            let u = e.from.0 as usize;
-            let v = e.to.0 as usize;
+            let u = e.from.index();
+            let v = e.to.index();
             if dist[u].checked_add(e.weight) == Some(dist[v]) {
                 fwd_deg[u + 1] += 1;
                 rev_deg[v + 1] += 1;
@@ -1944,14 +1956,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             p += 1;
         }
 
-        let mut fwd_adj: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
-        let mut rev_adj: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut fwd_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut rev_adj: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
         fwd_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
         rev_adj.try_reserve(tight_count).map_err(|_| UnknownReason::AllocFailure)?;
         let mut fill = 0;
         while fill < tight_count {
-            fwd_adj.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
-            rev_adj.try_push(0).map_err(|_| UnknownReason::AllocFailure)?;
+            fwd_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
+            rev_adj.try_push(ZERO_TERM).map_err(|_| UnknownReason::AllocFailure)?;
             fill += 1;
         }
 
@@ -1963,14 +1975,14 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         ei = 0;
         while ei < edges.len() {
             let e = edges[ei];
-            let u = e.from.0 as usize;
-            let v = e.to.0 as usize;
+            let u = e.from.index();
+            let v = e.to.index();
             if dist[u].checked_add(e.weight) == Some(dist[v]) {
-                let fp = fwd_cur[u] as usize;
-                fwd_adj[fp] = v as u32;
+                let fp = usize::try_from(fwd_cur[u]).expect("forward adjacency offset fits usize");
+                fwd_adj[fp] = e.to;
                 fwd_cur[u] += 1;
-                let rp = rev_cur[v] as usize;
-                rev_adj[rp] = u as u32;
+                let rp = usize::try_from(rev_cur[v]).expect("reverse adjacency offset fits usize");
+                rev_adj[rp] = e.from;
                 rev_cur[v] += 1;
             }
             ei += 1;
@@ -1985,29 +1997,32 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             k += 1;
         }
 
-        let mut order: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut order: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
         order.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
-        let mut stack: OwnVec<(u32, u32), Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut stack: OwnVec<(TermId, u32), Alloc<'alloc>> = OwnVec::new_in(scratch);
 
         let mut start = 0;
         while start < n {
             if visited[start] == 0 {
                 visited[start] = 1;
                 stack
-                    .try_push((start as u32, fwd_deg[start]))
+                    .try_push((TermId::from_index(start), fwd_deg[start]))
                     .map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some((node, edge_pos)) = stack.pop() {
                     self.charge(1)?;
-                    let end = fwd_deg[node as usize + 1];
+                    let end = fwd_deg[node.index() + 1];
                     if edge_pos < end {
-                        let next = fwd_adj[edge_pos as usize];
+                        let offset = usize::try_from(edge_pos)
+                            .expect("forward adjacency offset fits usize");
+                        let next = fwd_adj[offset];
                         stack
                             .try_push((node, edge_pos + 1))
                             .map_err(|_| UnknownReason::AllocFailure)?;
-                        if visited[next as usize] == 0 {
-                            visited[next as usize] = 1;
+                        let next_index = next.index();
+                        if visited[next_index] == 0 {
+                            visited[next_index] = 1;
                             stack
-                                .try_push((next, fwd_deg[next as usize]))
+                                .try_push((next, fwd_deg[next_index]))
                                 .map_err(|_| UnknownReason::AllocFailure)?;
                         }
                     } else {
@@ -2025,23 +2040,28 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             c += 1;
         }
         let mut comp_id = 0u32;
-        let mut rev_stack: OwnVec<u32, Alloc<'alloc>> = OwnVec::new_in(scratch);
+        let mut rev_stack: OwnVec<TermId, Alloc<'alloc>> = OwnVec::new_in(scratch);
         let mut oi = order.len();
         while oi > 0 {
             oi -= 1;
-            let root = order[oi] as usize;
-            if scc_out[root] == u32::MAX {
-                scc_out[root] = comp_id;
-                rev_stack.try_push(root as u32).map_err(|_| UnknownReason::AllocFailure)?;
+            let root = order[oi];
+            let root_index = root.index();
+            if scc_out[root_index] == u32::MAX {
+                scc_out[root_index] = comp_id;
+                rev_stack.try_push(root).map_err(|_| UnknownReason::AllocFailure)?;
                 while let Some(u) = rev_stack.pop() {
                     self.charge(1)?;
-                    let mut pos = rev_deg[u as usize];
-                    let end = rev_deg[u as usize + 1];
+                    let u_index = u.index();
+                    let mut pos = rev_deg[u_index];
+                    let end = rev_deg[u_index + 1];
                     while pos < end {
-                        let nb = rev_adj[pos as usize] as usize;
-                        if scc_out[nb] == u32::MAX {
-                            scc_out[nb] = comp_id;
-                            rev_stack.try_push(nb as u32).map_err(|_| UnknownReason::AllocFailure)?;
+                        let offset =
+                            usize::try_from(pos).expect("reverse adjacency offset fits usize");
+                        let nb = rev_adj[offset];
+                        let nb_index = nb.index();
+                        if scc_out[nb_index] == u32::MAX {
+                            scc_out[nb_index] = comp_id;
+                            rev_stack.try_push(nb).map_err(|_| UnknownReason::AllocFailure)?;
                         }
                         pos += 1;
                     }
@@ -2054,8 +2074,8 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
 
     #[inline]
     fn entailed_equal(a: TermId, b: TermId, dist: &[i128], scc: &[u32]) -> bool {
-        let ua = a.0 as usize;
-        let ub = b.0 as usize;
+        let ua = a.index();
+        let ub = b.index();
         ua == ub || (scc[ua] == scc[ub] && dist[ua] == dist[ub])
     }
 
@@ -2071,10 +2091,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut changed = false;
         let mut i = 0;
         while i < n {
-            let ti = self.terms.get(TermId(i as u32));
+            let ti = self.terms.get(TermId::from_index(i));
             let mut j = i + 1;
             while j < n {
-                let tj = self.terms.get(TermId(j as u32));
+                let tj = self.terms.get(TermId::from_index(j));
                 let congruent = match (ti, tj) {
                     (Term::Len(va), Term::Len(vb)) => {
                         match (
@@ -2098,11 +2118,12 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     _ => false,
                 };
-                if congruent && !Self::entailed_equal(TermId(i as u32), TermId(j as u32), dist, scc)
+                if congruent
+                    && !Self::entailed_equal(TermId::from_index(i), TermId::from_index(j), dist, scc)
                 {
                     self.charge(1)?;
-                    let a = TermId(i as u32);
-                    let b = TermId(j as u32);
+                    let a = TermId::from_index(i);
+                    let b = TermId::from_index(j);
                     edges
                         .try_push(DiffEdge { from: a, to: b, weight: 0 })
                         .map_err(|_| UnknownReason::AllocFailure)?;
@@ -2149,7 +2170,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         while k < active.len() {
                             if k != j {
                                 let (tk, ck) = active[k];
-                                let term_iv = intervals[tk.0 as usize].scale(ck);
+                                let term_iv = intervals[tk.index()].scale(ck);
                                 rest_lo = match (rest_lo, term_iv.lo) {
                                     (Some(acc), Some(tlo)) => acc.checked_add(tlo),
                                     _ => None,
@@ -2163,7 +2184,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         if let Some(rlo) = rest_lo {
                             if let Some(rem) = rhs_bound.checked_sub(rlo) {
                                 let (tj, cj) = active[j];
-                                let cur = intervals[tj.0 as usize];
+                                let cur = intervals[tj.index()];
                                 if cj > 0 {
                                     let new_hi = rem.div_euclid(cj);
                                     if cur.hi.is_none_or(|h| new_hi < h) {
@@ -2246,10 +2267,10 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         neg_lo.try_reserve(n).map_err(|_| UnknownReason::AllocFailure)?;
         let mut i = 0;
         while i < n {
-            hi.try_push(if i == ZERO_TERM.0 as usize { Some(0) } else { None })
+            hi.try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
                 .map_err(|_| UnknownReason::AllocFailure)?;
             neg_lo
-                .try_push(if i == ZERO_TERM.0 as usize { Some(0) } else { None })
+                .try_push(if i == ZERO_TERM.index() { Some(0) } else { None })
                 .map_err(|_| UnknownReason::AllocFailure)?;
             i += 1;
         }
@@ -2262,9 +2283,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             while ei < edges.len() {
                 self.charge(1)?;
                 let e = edges[ei];
-                if let Some(du) = hi[e.from.0 as usize] {
+                if let Some(du) = hi[e.from.index()] {
                     if let Some(cand) = du.checked_add(e.weight) {
-                        let dst = &mut hi[e.to.0 as usize];
+                        let dst = &mut hi[e.to.index()];
                         if dst.is_none_or(|cur| cand < cur) {
                             *dst = Some(cand);
                             changed = true;
@@ -2287,9 +2308,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             while ei < edges.len() {
                 self.charge(1)?;
                 let e = edges[ei];
-                if let Some(dv) = neg_lo[e.to.0 as usize] {
+                if let Some(dv) = neg_lo[e.to.index()] {
                     if let Some(cand) = dv.checked_add(e.weight) {
-                        let dst = &mut neg_lo[e.from.0 as usize];
+                        let dst = &mut neg_lo[e.from.index()];
                         if dst.is_none_or(|cur| cand < cur) {
                             *dst = Some(cand);
                             changed = true;
@@ -2329,11 +2350,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
             Expr::Var(v) => Ok(self
                 .terms
                 .find_term(Term::Var(v))
-                .map_or(Interval::TOP, |t| intervals[t.0 as usize])),
+                .map_or(Interval::TOP, |t| intervals[t.index()])),
             Expr::Len(v) => Ok(self
                 .terms
                 .find_term(Term::Len(v))
-                .map_or(Interval { lo: Some(0), hi: None }, |t| intervals[t.0 as usize])),
+                .map_or(Interval { lo: Some(0), hi: None }, |t| intervals[t.index()])),
             Expr::Add(a, b) => {
                 let ia = self.eval_expr_interval(a, intervals, depth + 1)?;
                 let ib = self.eval_expr_interval(b, intervals, depth + 1)?;
@@ -2354,7 +2375,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                 let arg_t = self.terms.lookup_arg_term(self.ir, arg, depth + 1, self.budget)?;
                 Ok(arg_t
                     .and_then(|at| self.terms.find_term(Term::App { func, arg: at }))
-                    .map_or(Interval::TOP, |t| intervals[t.0 as usize]))
+                    .map_or(Interval::TOP, |t| intervals[t.index()]))
             }
             Expr::App2 { func, lhs, rhs } => {
                 let lt = self.terms.lookup_arg_term(self.ir, lhs, depth + 1, self.budget)?;
@@ -2363,7 +2384,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     (Some(l), Some(r)) => self
                         .terms
                         .find_term(Term::App2 { func, lhs: l, rhs: r })
-                        .map_or(Interval::TOP, |t| intervals[t.0 as usize]),
+                        .map_or(Interval::TOP, |t| intervals[t.index()]),
                     _ => Interval::TOP,
                 })
             }
@@ -2379,21 +2400,21 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let n = self.terms.len();
         let mut i = 0;
         while i < n {
-            let ti = self.terms.get(TermId(i as u32));
+            let ti = self.terms.get(TermId::from_index(i));
             let mut j = i + 1;
             while j < n {
                 if vals[i] != vals[j] {
-                    let tj = self.terms.get(TermId(j as u32));
+                    let tj = self.terms.get(TermId::from_index(j));
                     match (ti, tj) {
                         (Term::Len(va), Term::Len(vb)) => {
                             if let (Some(ta), Some(tb)) = (
                                 self.terms.find_term(Term::Var(va)),
                                 self.terms.find_term(Term::Var(vb)),
                             ) {
-                                if vals[ta.0 as usize] == vals[tb.0 as usize] {
+                                if vals[ta.index()] == vals[tb.index()] {
                                     // Split into: `ta < tb`, `tb < ta`, or `ta == tb && len(a) == len(b)`.
-                                    let a = TermId(i as u32);
-                                    let b = TermId(j as u32);
+                                    let a = TermId::from_index(i);
+                                    let b = TermId::from_index(j);
                                     return Some((
                                         [
                                             Some(DiffEdge { from: tb, to: ta, weight: -1 }),
@@ -2411,9 +2432,9 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                         (Term::App { func: f1, arg: a1 }, Term::App { func: f2, arg: a2 })
                             if f1 == f2 =>
                         {
-                            if vals[a1.0 as usize] == vals[a2.0 as usize] {
-                                let t1 = TermId(i as u32);
-                                let t2 = TermId(j as u32);
+                            if vals[a1.index()] == vals[a2.index()] {
+                                let t1 = TermId::from_index(i);
+                                let t2 = TermId::from_index(j);
                                 return Some((
                                     [
                                         Some(DiffEdge { from: a2, to: a1, weight: -1 }),
@@ -2431,11 +2452,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                             Term::App2 { func: f1, lhs: l1, rhs: r1 },
                             Term::App2 { func: f2, lhs: l2, rhs: r2 },
                         ) if f1 == f2 => {
-                            if vals[l1.0 as usize] == vals[l2.0 as usize]
-                                && vals[r1.0 as usize] == vals[r2.0 as usize]
+                            if vals[l1.index()] == vals[l2.index()]
+                                && vals[r1.index()] == vals[r2.index()]
                             {
-                                let t1 = TermId(i as u32);
-                                let t2 = TermId(j as u32);
+                                let t1 = TermId::from_index(i);
+                                let t2 = TermId::from_index(j);
                                 // First split on `l1 != l2` vs `l1 == l2` (if `l1 != l2`, resolved;
                                 // on the `l1 == l2` branch, next round splits `r1` or equates `t1 == t2`).
                                 if l1 != l2 {
@@ -2660,7 +2681,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut i = 0;
         while i < edges.len() {
             let e = edges[i];
-            let Some(diff) = vals[e.to.0 as usize].checked_sub(vals[e.from.0 as usize]) else {
+            let Some(diff) = vals[e.to.index()].checked_sub(vals[e.from.index()]) else {
                 return false;
             };
             if diff > e.weight {
@@ -2675,7 +2696,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut i = 0;
         while i < diseqs.len() {
             let dq = diseqs[i];
-            let Some(diff) = vals[dq.to.0 as usize].checked_sub(vals[dq.from.0 as usize]) else {
+            let Some(diff) = vals[dq.to.index()].checked_sub(vals[dq.from.index()]) else {
                 return false;
             };
             if diff == dq.diff {
@@ -2702,7 +2723,7 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
         let mut i = 0;
         while i < n {
             let v = vals[i];
-            let key = match self.terms.get(TermId(i as u32)) {
+            let key = match self.terms.get(TermId::from_index(i)) {
                 Term::Zero | Term::ConstAlias(_) | Term::ShiftAlias { .. } | Term::Opaque(_) => {
                     i += 1;
                     continue;
@@ -2720,11 +2741,11 @@ impl<'a, 'id, 'alloc> SolverCtx<'a, 'id, 'alloc> {
                     }
                     ModelKey::Len(var)
                 }
-                Term::App { func, arg } => ModelKey::App { func, arg: vals[arg.0 as usize] },
+                Term::App { func, arg } => ModelKey::App { func, arg: vals[arg.index()] },
                 Term::App2 { func, lhs, rhs } => ModelKey::App2 {
                     func,
-                    lhs: vals[lhs.0 as usize],
-                    rhs: vals[rhs.0 as usize],
+                    lhs: vals[lhs.index()],
+                    rhs: vals[rhs.index()],
                 },
             };
 
@@ -2798,7 +2819,7 @@ fn eval_affine(affine: AffineExpr, vals: &[i128]) -> Option<i128> {
     let mut i = 0;
     while i < active.len() {
         let (tid, c) = active[i];
-        let term = vals[tid.0 as usize].checked_mul(c)?;
+        let term = vals[tid.index()].checked_mul(c)?;
         acc = acc.checked_add(term)?;
         i += 1;
     }
@@ -2811,7 +2832,7 @@ fn eval_affine_interval(affine: AffineExpr, intervals: &[Interval]) -> Interval 
     let mut i = 0;
     while i < active.len() {
         let (tid, c) = active[i];
-        acc = acc.add(intervals[tid.0 as usize].scale(c));
+        acc = acc.add(intervals[tid.index()].scale(c));
         i += 1;
     }
     acc

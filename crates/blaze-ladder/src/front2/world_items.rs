@@ -690,44 +690,10 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 }
                 return self.fill(Fill::InferredOutput(item));
             }
-            return Ok(Some(FnSig {
-                parent_count: f.parent,
-                own_count: f.own,
-                declared_count: f.declared,
-                self_param: f.self_param,
-                header: f.header,
-                c_variadic: f.c_variadic,
-                legacy_const_generics: &f.legacy_const_generics,
-                param_views: &f.param_views,
-                inputs: &f.inputs,
-                output: self.store.fn_output(item).unwrap_or(f.output),
-                types: self.types(),
-                using_params: &f.using_params,
-                explicit_empty_using: f.explicit_empty_using,
-                return_region: f.return_regions.first().copied(),
-                return_regions: &f.return_regions,
-                param_regions: &f.param_regions,
-            }));
+            return Ok(Some(f.fn_sig(self.store.fn_output(item).unwrap_or(f.output), self.types())));
         }
         if let Some(c) = self.store.ctors.get(&item) {
-            return Ok(Some(FnSig {
-                parent_count: 0,
-                own_count: c.generics,
-                declared_count: c.generics,
-                self_param: false,
-                header: tc::FnPtrHeader::RUST,
-                c_variadic: false,
-                legacy_const_generics: &[],
-                param_views: &[],
-                inputs: &c.inputs,
-                output: c.output,
-                types: self.types(),
-                using_params: &[],
-                explicit_empty_using: false,
-                return_region: None,
-                return_regions: &[],
-                param_regions: &[],
-            }));
+            return Ok(Some(c.fn_sig(self.types())));
         }
         if let Some(why) = self.store.fn_gaps.get(&item) {
             return self.gap(Gap::FnHead(item, format!("{why:?}").into_boxed_str()));
@@ -1094,7 +1060,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 // resolution asks every trait in scope, and a trait that declares no such item
                 // is no candidate, so its head (refused or not) is never read for this name
                 // (member_names.rs; the made head answers from the same member list).
-                Some(ItemDetail::Trait | ItemDetail::Impl) if !super::member_names::may_declare(self.names, lib, name) => Ok(None),
+                Some(ItemDetail::Trait | ItemDetail::Impl) if !super::member_names::may_declare_assoc(self.names, lib, name) => Ok(None),
                 Some(ItemDetail::Trait | ItemDetail::Impl) => self.want(container),
                 _ => Ok(None),
             };
@@ -1330,6 +1296,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // (`ReprAttrs::packed`), answered for the capture analysis (`TypeAttrs::PACKED`)
             // and exact POD layout checking (`with_repr_packed_log2`).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
+            let wire = if a.repr.wire_version.is_some() { TypeAttrs::WIRE } else { 0 };
             let auto_copy = if a.kind == tc::AdtKind::Struct && self.store.is_auto_copy_pub(self.names, self.keys, item) {
                 TypeAttrs::AUTO_COPY_PUB
             } else {
@@ -1337,8 +1304,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             };
             let attrs = match a.kind {
                 tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
-                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | auto_copy),
-                _ => TypeAttrs(base | packed | auto_copy),
+                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | wire | auto_copy),
+                _ => TypeAttrs(base | packed | wire | auto_copy),
             };
             return Ok(attrs.with_repr_align_log2(a.repr.align).with_repr_packed_log2(a.repr.packed));
         }

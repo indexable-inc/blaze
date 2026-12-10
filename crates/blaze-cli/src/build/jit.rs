@@ -163,7 +163,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     found: &run_names::Found<'m>,
     owner: run_names::Owner,
     list: &blaze_world::crate_list::CrateList<'static>,
-    native_export_items: &[blaze_id::ItemKey],
+    native_send: Option<crate::engine_native::NativeSend<'_>>,
     ids: crate::run_ids::ReadableRunIds<'i>,
     facts: &mut crate::work::Facts<'f, crate::sweep::FromMeta>,
     read: &mut EngineRecords<'m>,
@@ -208,6 +208,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         .map_err(|why| CliError::RunNames(why.into()))?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Roots));
+    let native_export_items: &[blaze_id::ItemKey] = native_send.map_or(&[], |s| s.items);
     let roots = run_roots(
         names.records,
         names.lang_crates,
@@ -252,7 +253,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         None,
         heap.alloc(),
     );
-    let codes = HomeCodeStore::new(lent);
+    let codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     let (walk, _rust_inits) = seed_export_walk_roots(&roots, &[], frame, heap)?;
     let scratch = Scratch::new_in(heap.alloc());
@@ -379,7 +380,19 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
 
     end_procs(cx, &maker_procs, standing.err, "build")?;
     if let Some(image) = image {
-        super::bundle::boot_image(&walk_state, &roots, &builder, names, frame, heap, image)?;
+        super::bundle::boot_image(
+            cx,
+            &standing.native,
+            standing.target,
+            native_send,
+            &walk_state,
+            &roots,
+            &builder,
+            names,
+            frame,
+            heap,
+            image,
+        )?;
     }
     if let Some(top_stats) = walk_state.top_stats
         && !top_stats.is_empty()
@@ -499,7 +512,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         None,
         heap.alloc(),
     );
-    let mut codes = HomeCodeStore::new(lent);
+    let mut codes = HomeCodeStore::new(lent).with_flight_home(cx, standing.place.home_root());
 
     let (mut walk, _rust_inits) = seed_export_walk_roots(&roots, &[], frame, heap)?;
     let mut scratch = Scratch::new_in(heap.alloc());
@@ -599,18 +612,23 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                 MOST_WALKED,
                 &mut scratch,
                 &mut serial_made_buf,
+                heap.shared(),
             );
             drop(verify_maker);
             match step {
-                Ok((Stepped::Found(_), _, _, _)) => {
+                Ok((Stepped::Found(_), _, _, _, _)) => {
                     cached += 1;
                     if wanted.remove(&symbol.0) {
                         warmed += 1;
                     }
                 }
-                Ok((Stepped::Made(key), _, _, _)) => {
-                    compiled += 1;
-                    if walk.kind(cur) == RowKind::Instance {
+                Ok((Stepped::Made(key), _, _, _, adopted_handoff)) => {
+                    if adopted_handoff {
+                        cached += 1;
+                    } else {
+                        compiled += 1;
+                    }
+                    if !adopted_handoff && walk.kind(cur) == RowKind::Instance {
                         match dep_air_pool.keep(ids.lookup(), crates.snapshot(), tabled, || {
                             maker.encode_air_in(tabled, heap.shared())
                         }) {
@@ -637,7 +655,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
                         warmed += 1;
                     }
                 }
-                Ok((Stepped::Unkeyed(_), _, _, _)) => {
+                Ok((Stepped::Unkeyed(_), _, _, _, _)) => {
                     if wanted.remove(&symbol.0) {
                         warmed += 1;
                     }
@@ -848,6 +866,8 @@ pub(super) struct JitBuildSummary<'f> {
     has_pgo: bool,
     body_ids_ns: u64,
     emit_ns: u64,
+    bodies_checked: u32,
+    bodies_skipped_unreachable: u32,
     stub_walk: Option<StubCheckWalkSummary>,
     pgo_prewarm: Option<PgoPrewarmSummary>,
 }
@@ -871,6 +891,8 @@ pub(super) fn build_jit_program<'f>(
     watch: &dyn blaze_screen::Watch,
 ) -> Result<JitBuildSummary<'f>, CliError> {
     let (frame, heap) = (standing.frame, standing.heap);
+    let bodies_checked = standing.bodies_checked;
+    let bodies_skipped_unreachable = standing.bodies_skipped_unreachable;
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
@@ -947,9 +969,6 @@ pub(super) fn build_jit_program<'f>(
             (run_crates_and_native(), None)
         };
         let (owner, mut found, native, build_shape) = early_res?;
-        if bundle && native.send.is_some() {
-            return Err(CliError::Usage("--bundle cannot embed a project-built native library"));
-        }
         phases.mark_cx(cx, "build_jit_crates", frame);
 
         let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
@@ -1129,7 +1148,7 @@ pub(super) fn build_jit_program<'f>(
                 &found,
                 owner,
                 list,
-                native_export_items,
+                native.send,
                 ids,
                 &mut facts,
                 &mut read,
@@ -1431,6 +1450,8 @@ pub(super) fn build_jit_program<'f>(
         has_pgo,
         body_ids_ns: ids_ns,
         emit_ns,
+        bodies_checked,
+        bodies_skipped_unreachable,
         stub_walk,
         pgo_prewarm,
     })
@@ -1461,13 +1482,15 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     walk.compiled,
                     walk.cached,
                     walk.edge_hits,
                     walk.unkeyed,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     walk.walk_ns / 1_000_000,
@@ -1479,13 +1502,15 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     warm.warmed,
                     warm.planned,
                     warm.compiled,
                     warm.cached,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     warm.walk_ns / 1_000_000,
@@ -1497,9 +1522,11 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} bytes={} body_ids={}ms emit={}ms wall={}ms",
+                    "build stats: mode=jit-on-call unchanged={} pgo={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
+                    summary.bodies_checked,
+                    summary.bodies_skipped_unreachable,
                     summary.bytes,
                     summary.body_ids_ns / 1_000_000,
                     summary.emit_ns / 1_000_000,

@@ -109,7 +109,8 @@ pub enum Mutbl {
     Mut,
 }
 
-/// Signed integer types.
+/// Signed integer types (`i8`..`i128`, `isize`, and arbitrary bit-widths `i1`..`i127`
+/// excluding the standard widths `8, 16, 32, 64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntTy {
     Isize,
@@ -118,9 +119,130 @@ pub enum IntTy {
     I32,
     I64,
     I128,
+    /// Arbitrary bit-width signed integer `i<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
 }
 
-/// Unsigned integer types.
+impl IntTy {
+    /// Whether `bits` is a valid non-standard arbitrary integer width (`1..=127`, not `8|16|32|64`).
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        bits >= 1 && bits <= 127 && !matches!(bits, 8 | 16 | 32 | 64)
+    }
+
+    /// Constructs an arbitrary-width signed integer `i<bits>`, or `None` for invalid/standard widths.
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Constructs the canonical signed integer of exact width `bits` (`1..=128`).
+    #[inline]
+    pub const fn of_width(bits: u8) -> Option<Self> {
+        match bits {
+            8 => Some(Self::I8),
+            16 => Some(Self::I16),
+            32 => Some(Self::I32),
+            64 => Some(Self::I64),
+            128 => Some(Self::I128),
+            _ => Self::bits(bits),
+        }
+    }
+
+    /// Whether this is a non-standard arbitrary-width signed integer.
+    #[inline]
+    pub const fn is_arbitrary(self) -> bool {
+        matches!(self, Self::Bits(_))
+    }
+
+    /// Exact logical bit width (`ptr_bits` for `isize`).
+    #[inline]
+    pub const fn bit_width(self, ptr_bits: u8) -> u8 {
+        match self {
+            Self::Isize => ptr_bits,
+            Self::I8 => 8,
+            Self::I16 => 16,
+            Self::I32 => 32,
+            Self::I64 => 64,
+            Self::I128 => 128,
+            Self::Bits(w) => w.get(),
+        }
+    }
+
+    /// Smallest power-of-two machine container width in bits (`8, 16, 32, 64, 128`).
+    #[inline]
+    pub const fn storage_bits(self, ptr_bits: u8) -> u8 {
+        match self.bit_width(ptr_bits) {
+            1..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        }
+    }
+
+    /// Standalone ABI storage size in bytes (`1, 2, 4, 8, 16`).
+    #[inline]
+    pub const fn storage_bytes(self, ptr_bits: u8) -> u8 {
+        self.storage_bits(ptr_bits) / 8
+    }
+
+    /// Canonical 1-byte code: `0..=5` for standard variants (`Isize..=I128`), `128 + bits` for `Bits`.
+    #[inline]
+    pub const fn code_u8(self) -> u8 {
+        match self {
+            Self::Isize => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::I128 => 5,
+            Self::Bits(w) => 128 + w.get(),
+        }
+    }
+
+    /// Canonical `u32` code (matching [`Self::code_u8`]).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self.code_u8() as u32
+    }
+
+    /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Isize),
+            1 => Some(Self::I8),
+            2 => Some(Self::I16),
+            3 => Some(Self::I32),
+            4 => Some(Self::I64),
+            5 => Some(Self::I128),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
+
+    /// Maximum representable signed value (`2^(bits - 1) - 1`) as `u128`.
+    #[inline]
+    pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
+        let w = self.bit_width(ptr_bits);
+        if w >= 128 {
+            i128::MAX as u128
+        } else {
+            (1u128 << (w - 1)) - 1
+        }
+    }
+}
+
+/// Unsigned integer types (`u8`..`u128`, `usize`, and arbitrary bit-widths `u1`..`u127`
+/// excluding the standard widths `8, 16, 32, 64`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum UintTy {
     Usize,
@@ -129,6 +251,126 @@ pub enum UintTy {
     U32,
     U64,
     U128,
+    /// Arbitrary bit-width unsigned integer `u<N>` (`1..=127`, excluding `8, 16, 32, 64`).
+    Bits(core::num::NonZeroU8),
+}
+
+impl UintTy {
+    /// Whether `bits` is a valid non-standard arbitrary integer width (`1..=127`, not `8|16|32|64`).
+    #[inline]
+    pub const fn is_arbitrary_width(bits: u8) -> bool {
+        IntTy::is_arbitrary_width(bits)
+    }
+
+    /// Constructs an arbitrary-width unsigned integer `u<bits>`, or `None` for invalid/standard widths.
+    #[inline]
+    pub const fn bits(bits: u8) -> Option<Self> {
+        if Self::is_arbitrary_width(bits) {
+            match core::num::NonZeroU8::new(bits) {
+                Some(w) => Some(Self::Bits(w)),
+                None => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Constructs the canonical unsigned integer of exact width `bits` (`1..=128`).
+    #[inline]
+    pub const fn of_width(bits: u8) -> Option<Self> {
+        match bits {
+            8 => Some(Self::U8),
+            16 => Some(Self::U16),
+            32 => Some(Self::U32),
+            64 => Some(Self::U64),
+            128 => Some(Self::U128),
+            _ => Self::bits(bits),
+        }
+    }
+
+    /// Whether this is a non-standard arbitrary-width unsigned integer.
+    #[inline]
+    pub const fn is_arbitrary(self) -> bool {
+        matches!(self, Self::Bits(_))
+    }
+
+    /// Exact logical bit width (`ptr_bits` for `usize`).
+    #[inline]
+    pub const fn bit_width(self, ptr_bits: u8) -> u8 {
+        match self {
+            Self::Usize => ptr_bits,
+            Self::U8 => 8,
+            Self::U16 => 16,
+            Self::U32 => 32,
+            Self::U64 => 64,
+            Self::U128 => 128,
+            Self::Bits(w) => w.get(),
+        }
+    }
+
+    /// Smallest power-of-two machine container width in bits (`8, 16, 32, 64, 128`).
+    #[inline]
+    pub const fn storage_bits(self, ptr_bits: u8) -> u8 {
+        match self.bit_width(ptr_bits) {
+            1..=8 => 8,
+            9..=16 => 16,
+            17..=32 => 32,
+            33..=64 => 64,
+            _ => 128,
+        }
+    }
+
+    /// Standalone ABI storage size in bytes (`1, 2, 4, 8, 16`).
+    #[inline]
+    pub const fn storage_bytes(self, ptr_bits: u8) -> u8 {
+        self.storage_bits(ptr_bits) / 8
+    }
+
+    /// Canonical 1-byte code: `0..=5` for standard variants (`Usize..=U128`), `128 + bits` for `Bits`.
+    #[inline]
+    pub const fn code_u8(self) -> u8 {
+        match self {
+            Self::Usize => 0,
+            Self::U8 => 1,
+            Self::U16 => 2,
+            Self::U32 => 3,
+            Self::U64 => 4,
+            Self::U128 => 5,
+            Self::Bits(w) => 128 + w.get(),
+        }
+    }
+
+    /// Canonical `u32` code (matching [`Self::code_u8`]).
+    #[inline]
+    pub const fn code(self) -> u32 {
+        self.code_u8() as u32
+    }
+
+    /// Decodes a code produced by [`Self::code`] or [`Self::code_u8`].
+    #[inline]
+    pub const fn of_code(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Usize),
+            1 => Some(Self::U8),
+            2 => Some(Self::U16),
+            3 => Some(Self::U32),
+            4 => Some(Self::U64),
+            5 => Some(Self::U128),
+            129..=255 => Self::bits((code - 128) as u8),
+            _ => None,
+        }
+    }
+
+    /// Maximum representable unsigned value (`2^bits - 1`) as `u128`.
+    #[inline]
+    pub const fn max_value_u128(self, ptr_bits: u8) -> u128 {
+        let w = self.bit_width(ptr_bits);
+        if w >= 128 {
+            u128::MAX
+        } else {
+            (1u128 << w) - 1
+        }
+    }
 }
 
 /// Float types.
@@ -326,6 +568,8 @@ const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy:
 fn int_code(s: Option<IntSuffix>) -> u32 {
     match s {
         None => 0,
+        Some(IntSuffix::Int(IntTy::Bits(w))) => 128 + u32::from(w.get()),
+        Some(IntSuffix::Uint(UintTy::Bits(w))) => 256 + u32::from(w.get()),
         Some(IntSuffix::Int(t)) => 1 + INTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
         Some(IntSuffix::Uint(t)) => 7 + UINTS.iter().position(|x| *x == t).map_or(0, |i| i as u32),
     }
@@ -336,6 +580,8 @@ fn int_of(code: u32) -> Option<Option<IntSuffix>> {
         0 => Some(None),
         1..=6 => Some(Some(IntSuffix::Int(INTS[(code - 1) as usize]))),
         7..=12 => Some(Some(IntSuffix::Uint(UINTS[(code - 7) as usize]))),
+        129..=255 => IntTy::bits((code - 128) as u8).map(|t| Some(IntSuffix::Int(t))),
+        257..=383 => UintTy::bits((code - 256) as u8).map(|t| Some(IntSuffix::Uint(t))),
         _ => None,
     }
 }
@@ -1134,10 +1380,12 @@ pub enum LoopSource {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StructBase {
     None,
-    /// `..base`
+    /// `..base` (single base, stored inline with zero extra list words).
     Expr(ExprId),
     /// `..` alone: the fields' defaults.
     Defaults,
+    /// `.{ ..a, ..b, c: 3 }`: two or more spread base `ExprId`s in `ids`, in left-to-right order.
+    Spreads(List),
 }
 
 /// An expression: blaze-typeck's expression form and what it lacks (the crate's docs).
@@ -1320,6 +1568,14 @@ pub enum Expr {
         iter: ExprId,
         body: ExprId,
     },
+    /// An inferred enum variant literal (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+    /// - Unit variant or tuple-variant callee `.Variant`: `fields: None, base: StructBase::None`
+    /// - Struct variant `.Variant { fields.., ..base }`: `fields: Some(list), base`
+    InferredVariant {
+        name: NameIdx,
+        fields: Option<List>,
+        base: StructBase,
+    },
 }
 
 const BIN_OPS: [BinOp; 18] = [
@@ -1438,12 +1694,13 @@ impl Expr {
             E::Array { elems } => Node { a: elems.start, b: elems.len, ..n(26) },
             E::Repeat { elem, len } => Node { a: elem.0, b: len.0, ..n(27) },
             E::Struct { path, fields, base } => {
-                let (flags, c) = match base {
-                    StructBase::None => (0, NONE),
-                    StructBase::Expr(e) => (1, e.0),
-                    StructBase::Defaults => (2, NONE),
+                let (flags, c, e) = match base {
+                    StructBase::None => (0, NONE, 0),
+                    StructBase::Expr(ex) => (1, ex.0, 0),
+                    StructBase::Defaults => (2, NONE, 0),
+                    StructBase::Spreads(s) => (3, s.start, s.len),
                 };
-                Node { a: path.0, b: fields.start, c, d: fields.len, ..n(28).with(flags) }
+                Node { a: path.0, b: fields.start, c, d: fields.len, e, ..n(28).with(flags) }
             }
             E::Index { base, index } => Node { a: base.0, b: index.0, ..n(29) },
             E::Closure { row } => Node { a: row.0, ..n(30) },
@@ -1454,18 +1711,32 @@ impl Expr {
             E::Underscore => n(35),
             E::Await(e) => Node { a: e.0, ..n(36) },
             E::Record { fields, base } => {
-                let (k, c) = match base {
-                    StructBase::None => (0, NONE),
-                    StructBase::Expr(e) => (1, e.0),
-                    StructBase::Defaults => (2, NONE),
+                let (k, c, d) = match base {
+                    StructBase::None => (0, NONE, 0),
+                    StructBase::Expr(e) => (1, e.0, 0),
+                    StructBase::Defaults => (2, NONE, 0),
+                    StructBase::Spreads(s) => (3, s.start, s.len),
                 };
-                Node { a: fields.start, b: fields.len, c, ..n(37).with(k) }
+                Node { a: fields.start, b: fields.len, c, d, ..n(37).with(k) }
             }
             E::InlineFor { pat, iter, body } => Node { a: pat.0, b: iter.0, c: body.0, ..n(38) },
             E::Do(e) => Node { a: e.0, ..n(39) },
             E::Defer(e) => Node { a: e.0, ..n(40) },
             E::ReflectedField { base, field } => Node { a: base.0, b: field.0, ..n(41) },
             E::OutRef { operand } => Node { a: operand.0, ..n(42) },
+            E::InferredVariant { name, fields, base } => {
+                let (base_flags, c, e) = match base {
+                    StructBase::None => (0u16, NONE, 0),
+                    StructBase::Expr(ex) => (1u16, ex.0, 0),
+                    StructBase::Defaults => (2u16, NONE, 0),
+                    StructBase::Spreads(s) => (3u16, s.start, s.len),
+                };
+                let (has_fields, b, d) = match fields {
+                    Some(l) => (4u16, l.start, l.len),
+                    None => (0u16, 0, 0),
+                };
+                Node { a: name.0, b, c, d, e, ..n(43).with(base_flags | has_fields) }
+            }
         }
     }
 
@@ -1561,6 +1832,7 @@ impl Expr {
                     0 => StructBase::None,
                     1 => StructBase::Expr(ExprId(n.c)),
                     2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.e)),
                     _ => return Err(err),
                 },
             },
@@ -1578,6 +1850,7 @@ impl Expr {
                     0 => StructBase::None,
                     1 => StructBase::Expr(ExprId(n.c)),
                     2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.d)),
                     _ => return Err(err),
                 },
             },
@@ -1586,6 +1859,20 @@ impl Expr {
             40 => E::Defer(ExprId(n.a)),
             41 => E::ReflectedField { base: ExprId(n.a), field: ExprId(n.b) },
             42 => E::OutRef { operand: ExprId(n.a) },
+            43 => {
+                if n.flags & !7 != 0 {
+                    return Err(err);
+                }
+                let fields = if n.flags & 4 != 0 { Some(list(n.b, n.d)) } else { None };
+                let base = match n.flags & 3 {
+                    0 => StructBase::None,
+                    1 => StructBase::Expr(ExprId(n.c)),
+                    2 => StructBase::Defaults,
+                    3 => StructBase::Spreads(list(n.c, n.e)),
+                    _ => return Err(err),
+                };
+                E::InferredVariant { name: NameIdx(n.a), fields, base }
+            }
             _ => return Err(err),
         })
     }
@@ -1660,6 +1947,27 @@ pub enum Pat {
         fields: List,
         rest: bool,
     },
+    /// An inferred enum variant pattern (`edition = "blaze-2026.11"` / `#![blaze::enum_literals]`):
+    /// `.Variant`, `.Variant(a, b, ..)`, or `.Variant { x, .. }`.
+    InferredVariant {
+        name: NameIdx,
+        kind: InferredVariantPat,
+    },
+    /// A raw-by-default regular expression pattern (`re"..."` / `re#"..."#`, Blaze edition):
+    /// `pattern` indexes the unquoted pattern bytes in the body's name table
+    /// (`ZirBodyView::name_text(pattern)`), and `hashes` records the `#` delimiter count.
+    Regex {
+        pattern: NameIdx,
+        hashes: u8,
+    },
+}
+
+/// The payload shape of a [`Pat::InferredVariant`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InferredVariantPat {
+    Unit,
+    Tuple { elems: List, rest: Option<u32> },
+    Struct { fields: List, rest: bool },
 }
 
 fn ann_bits(ann: BindAnn) -> u16 {
@@ -1728,6 +2036,18 @@ impl Pat {
             P::Record { fields, rest } => {
                 Node { a: fields.start, b: fields.len, ..n(16).with(u16::from(rest)) }
             }
+            P::InferredVariant { name, kind } => match kind {
+                InferredVariantPat::Unit => Node { a: name.0, ..n(17).with(0) },
+                InferredVariantPat::Tuple { elems, rest } => {
+                    Node { a: name.0, b: elems.start, c: elems.len, d: opt(rest), ..n(17).with(1) }
+                }
+                InferredVariantPat::Struct { fields, rest } => {
+                    Node { a: name.0, b: fields.start, c: fields.len, ..n(17).with(if rest { 3 } else { 2 }) }
+                }
+            },
+            P::Regex { pattern, hashes } => {
+                Node { a: pattern.0, ..n(18).with(u16::from(hashes)) }
+            }
         }
     }
 
@@ -1762,6 +2082,20 @@ impl Pat {
             14 => P::Rest,
             15 => P::MacroCall { row: RowIdx(n.a) },
             16 => P::Record { fields: list(n.a, n.b), rest: n.flags & 1 != 0 },
+            17 => {
+                let kind = match n.flags {
+                    0 => InferredVariantPat::Unit,
+                    1 => InferredVariantPat::Tuple { elems: list(n.b, n.c), rest: unopt(n.d) },
+                    2 => InferredVariantPat::Struct { fields: list(n.b, n.c), rest: false },
+                    3 => InferredVariantPat::Struct { fields: list(n.b, n.c), rest: true },
+                    _ => return Err(err),
+                };
+                P::InferredVariant { name: NameIdx(n.a), kind }
+            }
+            18 => {
+                let hashes = u8::try_from(n.flags).map_err(|_| err)?;
+                P::Regex { pattern: NameIdx(n.a), hashes }
+            }
             _ => return Err(err),
         })
     }
@@ -2698,10 +3032,11 @@ impl Vis {
     }
 }
 
-/// A field of a struct, union or variant: named or positional.
+/// A field of a struct, union, variant, or structural record type: named, positional, spread,
+/// or omitted (`-field` inside `{ ..A, -b }`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field {
-    /// `None` for a tuple field.
+    /// `None` for a tuple field or record type spread (`..Base`).
     pub name: Option<NameIdx>,
     pub vis: Vis,
     pub ty: TypeId,
@@ -2709,11 +3044,14 @@ pub struct Field {
     pub attrs: List,
     /// `x: u8 = 3`'s default, an anonymous constant.
     pub default: Option<ConstIdx>,
+    /// `true` for a record-type field omission (`-b` in `{ ..A, -b }`).
+    pub omitted: bool,
 }
 
 impl Field {
     pub(crate) fn encode(self) -> Node {
         let (vis, path) = self.vis.encode();
+        let flags = vis | (u16::from(self.omitted) << 3);
         Node {
             a: opt(self.name.map(|n| n.0)),
             b: self.ty.0,
@@ -2721,7 +3059,7 @@ impl Field {
             d: self.attrs.len,
             e: path,
             f: opt(self.default.map(|c| c.0)),
-            ..Node::of(ROW_FIELD).with(vis)
+            ..Node::of(ROW_FIELD).with(flags)
         }
     }
 
@@ -2733,6 +3071,7 @@ impl Field {
             ty: TypeId(n.b),
             attrs: list(n.c, n.d),
             default: unopt(n.f).map(ConstIdx),
+            omitted: n.flags & (1 << 3) != 0,
         })
     }
 }

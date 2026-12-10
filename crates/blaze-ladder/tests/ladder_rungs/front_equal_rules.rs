@@ -354,9 +354,9 @@ impl<'a> Make<'a> for Kept<'_> {
             if want.of == blaze_drive::key::crate_scope_name(&c.key) && want.cell.0 == syms.key() {
                 let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(c.names).expect("names record"));
                 let text = c.text;
-                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(c.items, blaze_own::testing::heap().alloc(), move |index, _, _, edition| {
+                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(c.items, blaze_own::testing::heap().alloc(), move |index, _, _, edition, blaze| {
                     if index != 0 { return Ok(None); }
-                    blaze_scope::items_record::CurrentFile::from_text(index, text, edition, blaze_own::testing::bump()).map(Some)
+                    blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, edition, blaze, blaze_own::testing::bump()).map(Some)
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
@@ -368,9 +368,9 @@ impl<'a> Make<'a> for Kept<'_> {
             if want.of == blaze_drive::key::crate_scope_name(&c.key) && want.cell.0 == exports.key() {
                 let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(c.names).expect("names record"));
                 let text = c.text;
-                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(c.items, blaze_own::testing::heap().alloc(), move |index, _, _, edition| {
+                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(c.items, blaze_own::testing::heap().alloc(), move |index, _, _, edition, blaze| {
                     if index != 0 { return Ok(None); }
-                    blaze_scope::items_record::CurrentFile::from_text(index, text, edition, blaze_own::testing::bump()).map(Some)
+                    blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, edition, blaze, blaze_own::testing::bump()).map(Some)
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),
@@ -485,9 +485,9 @@ fn compare_binding(provider: &'static str, plant: bool) {
             let orig_items = blaze_scope::resolve::aligned(&items_record::encode_with(names.krate(1), &names, a).expect("original provider items"), bump);
             let digest_of = |n_bytes: &[u8], i_bytes: &[u8], text: &'static str| {
                 let record = blaze_scope::names_record::NamesRecord::open(blaze_scope::names_record::Verified::check(n_bytes).expect("names record"));
-                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(i_bytes, blaze_own::testing::heap().alloc(), move |index, _, _, edition| {
+                let items_rec = blaze_scope::items_record::ItemsRecord::open_with_files(i_bytes, blaze_own::testing::heap().alloc(), move |index, _, _, edition, blaze| {
                     if index != 0 { return Ok(None); }
-                    blaze_scope::items_record::CurrentFile::from_text(index, text, edition, blaze_own::testing::bump()).map(Some)
+                    blaze_scope::items_record::CurrentFile::from_text_with_edition(index, text, edition, blaze, blaze_own::testing::bump()).map(Some)
                 }).expect("items record");
                 let read = |of: blaze_scope::items_record::TextOf<'_>| match of {
                     blaze_scope::items_record::TextOf::File { index: 0, .. } => Some(text),

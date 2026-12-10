@@ -115,7 +115,12 @@ pub(crate) fn skip_body_in(cpu: Cpu, text: &str, plant: Plant) -> Result<usize, 
                 _ => q + 1,
             },
             b'"' => {
-                if q == pos || bytes[q - 1] != b'r' {
+                if q > pos
+                    && bytes[q - 1] == b'f'
+                    && token_start(bytes, pos, q) == Some(q - 1)
+                {
+                    f_string_end(bytes, q + 1).ok_or(SkipError::Unclosed)?
+                } else if q == pos || bytes[q - 1] != b'r' {
                     let end = quoted_end(cpu, bytes, q + 1, plant).ok_or(SkipError::Unclosed)?;
                     match bytes.get(end) {
                         Some(&b) if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
@@ -288,6 +293,88 @@ pub(crate) fn resync(bytes: &[u8], boundary: usize, q: usize) -> usize {
         at -= 1;
     }
     boundary
+}
+
+/// Byte offset right after the closing `"` of an `f"..."` interpolated string literal whose
+/// contents begin at `start`, tracking nested `{ ... }` expressions (including nested quotes,
+/// char literals, and `\u{...}` escapes) so inner `}` tokens never close an enclosing item body.
+fn f_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut scan = start;
+    let mut brace_depth = 0usize;
+    while scan < bytes.len() {
+        let b = bytes[scan];
+        if brace_depth == 0 {
+            match b {
+                b'\\' => {
+                    if bytes.get(scan + 1..scan + 3) == Some(b"u{") {
+                        scan += 3;
+                        while scan < bytes.len() && bytes[scan] != b'}' && bytes[scan] != b'"' {
+                            scan += 1;
+                        }
+                        if bytes.get(scan) == Some(&b'}') {
+                            scan += 1;
+                        }
+                    } else {
+                        scan += if scan + 1 < bytes.len() { 2 } else { 1 };
+                    }
+                }
+                b'"' => return Some(scan + 1),
+                b'{' if bytes.get(scan + 1) == Some(&b'{') => scan += 2,
+                b'}' if bytes.get(scan + 1) == Some(&b'}') => scan += 2,
+                b'{' => {
+                    brace_depth = 1;
+                    scan += 1;
+                }
+                _ => scan += 1,
+            }
+        } else {
+            match b {
+                b'"' => {
+                    scan += 1;
+                    while scan < bytes.len() {
+                        if bytes[scan] == b'\\' {
+                            scan += if scan + 1 < bytes.len() { 2 } else { 1 };
+                        } else if bytes[scan] == b'"' {
+                            scan += 1;
+                            break;
+                        } else {
+                            scan += 1;
+                        }
+                    }
+                }
+                b'\'' => {
+                    if bytes.get(scan + 1) == Some(&b'\\') {
+                        scan += 2;
+                        while scan < bytes.len() && bytes[scan] != b'\'' {
+                            scan += if bytes[scan] == b'\\' && scan + 1 < bytes.len() { 2 } else { 1 };
+                        }
+                        if scan < bytes.len() {
+                            scan += 1;
+                        }
+                    } else if let Some(&ch) = bytes.get(scan + 1) {
+                        let ch_len = if ch < 0x80 { 1 } else { ch.leading_ones() as usize };
+                        if bytes.get(scan + 1 + ch_len) == Some(&b'\'') {
+                            scan += 2 + ch_len;
+                        } else {
+                            scan += 1;
+                        }
+                    } else {
+                        scan += 1;
+                    }
+                }
+                b'{' => {
+                    brace_depth += 1;
+                    scan += 1;
+                }
+                b'}' => {
+                    brace_depth -= 1;
+                    scan += 1;
+                }
+                _ => scan += 1,
+            }
+        }
+    }
+    None
 }
 
 /// Eats an identifier suffix after a double-quoted string literal (rare in Rust).

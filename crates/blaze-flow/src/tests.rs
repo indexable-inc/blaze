@@ -3148,6 +3148,123 @@ fn tcb_verifier_catches_planted_bug_in_untrusted_analyzer() {
     assert!(real_rec.proof.is_none());
 }
 
+/// Rule 23 causal test: large synthetic body with 1,000+ sequential drop-origin locals and
+/// shared borrows stays strictly linear (no O(B^2 * |dl|) Class-1 DFS explosion, no
+/// O(len * |case3_dls|) drop-liveness sweep, and 64-bit word-parallel loan filtering skips
+/// all 1,000 `Shared` loans on read accesses in O(1) word checks).
+#[test]
+fn linear_scaling_large_drop_and_borrow_body_and_bit_parallel_loan_mask() {
+    let alloc = crate::test_alloc();
+    let sp = Span { lo: 0, hi: 0 };
+
+    // 1. 1,024 sequential `let` bindings carrying drop-live origins in one large block plus
+    //    shared borrows & reads on local 1.
+    const N: usize = 1024;
+    let locals = (2 + N) as u32;
+    let mut b = FlowBuilder::new_in(locals, 1, alloc);
+    let mut origins = Vec::with_capacity(N);
+    for i in 0..N {
+        let o = b.origin(false);
+        b.mentions((2 + i) as u32, o);
+        origins.push(o);
+    }
+    let bb0 = b.block();
+    let bb1 = b.block();
+    b.start(bb0);
+    let mut long_loans = Vec::with_capacity(N + 1);
+    for i in 0..N {
+        let p = Place((2 + i) as u32);
+        let l = b.borrow(p, BorrowKind::Shared, Place(1), origins[i], sp);
+        long_loans.push((1usize, l));
+        // Read local 1 while `i + 1` shared borrows are live.
+        b.assign(Place(0), Operand::Copy(Place(1)), sp);
+    }
+    // One mutable borrow at the end of bb0 after all shared borrows are dropped.
+    let mut_o = b.origin(false);
+    for i in (0..N).rev() {
+        b.stmt(StmtKind::Drop(Place((2 + i) as u32)), sp);
+    }
+    let mut_loan = b.borrow(Place(0), BorrowKind::Mut, Place(1), mut_o, sp);
+    long_loans.push((1usize, mut_loan));
+    b.goto(bb1, sp);
+    b.start(bb1);
+    b.ret(sp);
+
+    let flow = b.finish().expect("valid large flow");
+    let rec = crate::record::check(&flow, alloc).expect("large body borrow check converges");
+    assert!(rec.moves.is_empty(), "expected 0 move errors");
+    assert!(rec.borrows.is_empty(), "expected 0 borrow errors");
+
+    // 2. Causal proof of 64-bit word-parallel skipping in `LocalLoanBitTable`:
+    //    with 1,024 Shared loans + 1 Mut loan on local 1, a read access (`write = false`)
+    //    visits ONLY the 1 Mut loan instead of scanning all 1,025 loans!
+    let mut table = crate::loans::LocalLoanBitTable::new_in(&flow, &long_loans, false, alloc);
+    let mut read_visited = 0usize;
+    let mut saw_mut = false;
+    table.for_each_candidate(1, false, |_, loan| {
+        read_visited += 1;
+        if loan == mut_loan {
+            saw_mut = true;
+        }
+        true
+    });
+    assert_eq!(read_visited, 1, "read access must skip all 1,024 Shared loans via 64-bit mut_words mask");
+    assert!(saw_mut);
+
+    // Clearing the single Mut slot makes subsequent read accesses visit 0 loans.
+    let mut mut_slot = None;
+    table.for_each_candidate(1, false, |slot, loan| {
+        if loan == mut_loan {
+            mut_slot = Some(slot);
+        }
+        true
+    });
+    table.clear_slot(1, mut_slot.expect("mut slot"));
+    let mut after_clear = 0usize;
+    table.for_each_candidate(1, false, |_, _| {
+        after_clear += 1;
+        true
+    });
+    assert_eq!(after_clear, 0);
+
+    // 3. Multi-block CFG (256 blocks x 128 drop-origin locals) proving Class-1 exclusion keeps
+    //    `init_tracked_block` O(1) via `BlockBits` (no O(B^2 * |dl|) `single_block_entry_state` DFS).
+    const NB: usize = 256;
+    const NDL: usize = 128;
+    let mut mb = FlowBuilder::new_in((2 + NDL) as u32, 1, alloc);
+    let mut dl_origins = Vec::with_capacity(NDL);
+    for i in 0..NDL {
+        let o = mb.origin(false);
+        mb.mentions((2 + i) as u32, o);
+        dl_origins.push(o);
+    }
+    let mut bbs = Vec::with_capacity(NB);
+    for _ in 0..NB {
+        bbs.push(mb.block());
+    }
+    for bi in 0..NB {
+        mb.start(bbs[bi]);
+        if bi < NDL {
+            let p = Place((2 + bi) as u32);
+            mb.stmt(StmtKind::Drop(p), sp);
+            mb.borrow(p, BorrowKind::Shared, Place(1), dl_origins[bi], sp);
+        } else {
+            mb.assign(Place(0), Operand::Copy(Place(1)), sp);
+        }
+        if bi + 1 < NB {
+            mb.goto(bbs[bi + 1], sp);
+        } else {
+            mb.ret(sp);
+        }
+    }
+    let mflow = mb.finish().expect("valid multi-block flow");
+    let minits = crate::moves::inits(&mflow, crate::record::Plant::None, alloc).expect("multi-block inits");
+    assert!(minits.tracked_places() >= NDL, "drop-origin locals with Drop must stay in BlockBits, never Class-1");
+    let mrec = crate::record::check(&mflow, alloc).expect("multi-block borrow check converges");
+    assert!(mrec.moves.is_empty());
+    assert!(mrec.borrows.is_empty());
+}
+
 /// Match guard fake shallow borrow (`BorrowKind::Shallow`) over a scrutinee whose variant payload
 /// is already mutably borrowed by a `ref mut` pattern binding (`miniz_oxide` `CallbackOut::Buf(ref
 /// mut cb) if cb.out_buf.len() ...`):

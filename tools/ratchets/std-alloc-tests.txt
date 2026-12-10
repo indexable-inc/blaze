@@ -150,7 +150,6 @@ blaze-url	3	0	0	3	0	0	0	0	0	0
 blaze-vim	1	0	0	0	0	0	0	0	0	0
 blaze-vt	0	0	133	97	0	0	0	0	0	0
 blaze-world	58	0	0	16	8	0	0	0	0	0
-blaze-ws-query	1	0	0	0	0	0	0	0	0	0
 blaze-zir	8	0	0	1	2	0	0	1	0	0
 gpu	2	0	0	10	0	0	0	0	0	0
 intern	22	0	0	74	0	0	12	0	0	4
