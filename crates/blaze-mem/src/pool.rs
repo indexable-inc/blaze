@@ -62,17 +62,21 @@ struct Batch {
 /// pool, 4 MB of address space, committed only as descriptors are made.
 const SPARE_BATCHES: u32 = 16_384;
 
+/// 128-byte cache-line padded wrapper isolating hot `Pool` atomics from adjacent stacks (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 /// A slab of `T`s with free lists, shared by every worker; allocate through [`Pool::cache`].
 pub struct Pool<T> {
     slots: Region,
     max: u32,
-    carved: AtomicU32,
+    carved: Padded<AtomicU32>,
     slot_links: LinkTable,
     /// Slots freed one at a time, away from any cache.
     stray: Stack,
     batches: Region,
     max_batches: u32,
-    batches_carved: AtomicU32,
+    batches_carved: Padded<AtomicU32>,
     batch_links: LinkTable,
     full: Stack,
     empty: Stack,
@@ -111,15 +115,26 @@ impl<T> Pool<T> {
     pub fn new(max: u32, tag: Tag) -> Result<Pool<T>, MemError> {
         let max = max.min(crate::stack::NONE - 1);
         let max_batches = max / BATCH as u32 + SPARE_BATCHES;
+        let slot_bytes = (max as usize).checked_mul(Self::SIZE).ok_or(MemError::TooLarge {
+            tag,
+            what: "a pool's slot reservation",
+            wanted: max as usize,
+        })?;
+        let batch_bytes =
+            (max_batches as usize).checked_mul(mem::size_of::<Batch>()).ok_or(MemError::TooLarge {
+                tag,
+                what: "a pool's batch reservation",
+                wanted: max_batches as usize,
+            })?;
         Ok(Pool {
-            slots: Region::reserve(max as usize * Self::SIZE, tag)?,
+            slots: Region::reserve(slot_bytes, tag)?,
             max,
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             slot_links: LinkTable::new(max, tag)?,
             stray: Stack::new(),
-            batches: Region::reserve(max_batches as usize * mem::size_of::<Batch>(), tag)?,
+            batches: Region::reserve(batch_bytes, tag)?,
             max_batches,
-            batches_carved: AtomicU32::new(0),
+            batches_carved: Padded(AtomicU32::new(0)),
             batch_links: LinkTable::new(max_batches, tag)?,
             full: Stack::new(),
             empty: Stack::new(),
@@ -138,7 +153,7 @@ impl<T> Pool<T> {
 
     /// Slots made so far, live or free.
     pub fn carved(&self) -> u32 {
-        self.carved.load(Ordering::Relaxed).min(self.max)
+        self.carved.0.load(Ordering::Relaxed).min(self.max)
     }
 
     /// A worker's cache into this pool.
@@ -149,7 +164,7 @@ impl<T> Pool<T> {
     /// Batch descriptors made so far.
     #[cfg(test)]
     pub(crate) fn descriptors_made(&self) -> u32 {
-        self.batches_carved.load(Ordering::Relaxed).min(self.max_batches)
+        self.batches_carved.0.load(Ordering::Relaxed).min(self.max_batches)
     }
 
     fn slot(&self, index: u32) -> NonNull<T> {
@@ -162,13 +177,13 @@ impl<T> Pool<T> {
 
     /// Up to `BATCH` new slots, committed, their links made; their first index and count.
     fn carve(&self) -> Result<(u32, u32), MemError> {
-        let start = self.carved.fetch_add(Self::CARVE, Ordering::Relaxed);
+        let start = self.carved.0.fetch_add(Self::CARVE, Ordering::Relaxed);
         if start >= self.max {
-            self.carved.fetch_min(self.max, Ordering::Relaxed);
+            self.carved.0.fetch_min(self.max, Ordering::Relaxed);
             return Err(MemError::Exhausted {
                 tag: self.tag,
                 reserved: self.slots.reserved(),
-                wanted: (start as usize + 1) * Self::SIZE,
+                wanted: (start as usize).saturating_add(1).saturating_mul(Self::SIZE),
             });
         }
         let end = start.saturating_add(Self::CARVE).min(self.max);
@@ -184,13 +199,13 @@ impl<T> Pool<T> {
 
     /// A new batch descriptor of the caller's own, when the empty stack has none.
     fn new_descriptor(&self) -> Result<u32, MemError> {
-        let index = self.batches_carved.fetch_add(1, Ordering::Relaxed);
+        let index = self.batches_carved.0.fetch_add(1, Ordering::Relaxed);
         if index >= self.max_batches {
-            self.batches_carved.fetch_min(self.max_batches, Ordering::Relaxed);
+            self.batches_carved.0.fetch_min(self.max_batches, Ordering::Relaxed);
             return Err(MemError::Exhausted {
                 tag: self.tag,
                 reserved: self.batches.reserved(),
-                wanted: (index as usize + 1) * mem::size_of::<Batch>(),
+                wanted: (index as usize).saturating_add(1).saturating_mul(mem::size_of::<Batch>()),
             });
         }
         self.batches.ensure((index as usize + 1) * mem::size_of::<Batch>())?;

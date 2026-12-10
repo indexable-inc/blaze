@@ -526,6 +526,10 @@ pub(crate) unsafe fn bind(ptr: NonNull<u8>, bytes: usize, node: u32) -> OsResult
 /// Windows places a range when it is reserved, never after (`VirtualAllocExNuma`'s preferred
 /// node is read only for a new reservation): an existing one is already where it is, which is
 /// node `node` only on a machine of that one node.
+///
+/// # Safety
+///
+/// As on Linux: `_ptr.._ptr + _bytes` is inside one live reservation of [`reserve`].
 #[cfg(windows)]
 pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResult<()> {
     use blaze_sys::windows::threading::GetNumaHighestNodeNumber;
@@ -538,6 +542,9 @@ pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResu
     Err(OsError::NumaAfterReserve { node })
 }
 
+/// # Safety
+///
+/// As on Linux: `_ptr.._ptr + _bytes` is inside one live reservation of [`reserve`].
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) unsafe fn bind(_ptr: NonNull<u8>, _bytes: usize, node: u32) -> OsResult<()> {
     one_node(node)
@@ -596,6 +603,9 @@ pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
         .map_err(|code| OsError::Call { call: "mprotect", code })
 }
 
+/// # Safety
+///
+/// As on Linux: `[ptr, ptr + bytes)` is page-aligned and inside one live reservation of [`reserve`].
 #[cfg(windows)]
 pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
     use blaze_sys::windows::memory::{MEM_COMMIT, PAGE_READWRITE, VirtualAlloc};
@@ -606,6 +616,10 @@ pub(crate) unsafe fn commit(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
 }
 
 /// The whole reservation is memory already.
+///
+/// # Safety
+///
+/// As on Linux: `[_ptr, _ptr + _bytes)` is page-aligned and inside one live reservation of [`reserve`].
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn commit(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
     Ok(())
@@ -716,6 +730,9 @@ pub(crate) unsafe fn commit_reserved(
     Ok(())
 }
 
+/// # Safety
+///
+/// As on Linux: `[_ptr, _ptr + _bytes)` is 2 MiB-aligned inside one live reservation of [`reserve`].
 #[cfg(not(target_os = "linux"))]
 pub(crate) unsafe fn commit_reserved(
     _ptr: NonNull<u8>,
@@ -801,6 +818,10 @@ pub(crate) unsafe fn decommit(
     Ok(true)
 }
 
+/// # Safety
+///
+/// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
+/// and nothing reads or writes it until committed again.
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
@@ -827,6 +848,10 @@ pub(crate) unsafe fn decommit(
     Ok(true)
 }
 
+/// # Safety
+///
+/// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
+/// and nothing reads or writes it until committed again.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
@@ -851,6 +876,10 @@ pub(crate) unsafe fn decommit(
     Ok(true)
 }
 
+/// # Safety
+///
+/// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
+/// and nothing reads or writes it until committed again.
 #[cfg(windows)]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
@@ -864,6 +893,11 @@ pub(crate) unsafe fn decommit(
 }
 
 /// Keeps the memory and zeroes it, so a range committed again reads zeros as on Linux.
+///
+/// # Safety
+///
+/// As on Linux: `[ptr, ptr + bytes)` is page-aligned inside one live reservation of [`reserve`]
+/// and nothing reads or writes it until committed again.
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn decommit(
     ptr: NonNull<u8>,
@@ -916,6 +950,10 @@ pub(crate) unsafe fn discard(
     unsafe { decommit(ptr, bytes, pages) }
 }
 
+/// # Safety
+///
+/// As on macOS/Linux: `[_ptr, _ptr + _bytes)` is page-aligned inside one live reservation of
+/// [`reserve`] and nothing reads or writes it until committed again.
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn discard(
     _ptr: NonNull<u8>,
@@ -1018,6 +1056,10 @@ pub(crate) unsafe fn purge(ptr: NonNull<u8>, bytes: usize) -> bool {
 }
 
 /// Nothing here gives pages back: the memory stays the process's, so none counts as given.
+///
+/// # Safety
+///
+/// As on Unix/Windows: `[_ptr, _ptr + _bytes)` is committed and unused until [`reuse`].
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn purge(_ptr: NonNull<u8>, _bytes: usize) -> bool {
     false
@@ -1117,6 +1159,10 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 }
 
 
+/// # Safety
+///
+/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
+/// nothing reads or writes it through a plain reference meanwhile.
 #[cfg(target_os = "macos")]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     let mut given = 0;
@@ -1137,6 +1183,11 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 
 /// The other Unixes have no reusable advice and no vector call: `MADV_DONTNEED` per range,
 /// which drops a private anonymous page now there too.
+///
+/// # Safety
+///
+/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
+/// nothing reads or writes it through a plain reference meanwhile.
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     let mut given = 0;
@@ -1154,6 +1205,10 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
     given
 }
 
+/// # Safety
+///
+/// As on Linux: each range is page-aligned inside one live sparse reservation at `base` and
+/// nothing reads or writes it through a plain reference meanwhile.
 #[cfg(windows)]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
@@ -1171,6 +1226,10 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 }
 
 /// Nothing gives pages back here ([`check_evict`] says so).
+///
+/// # Safety
+///
+/// As on Linux: each range is page-aligned inside one live sparse reservation at `_base`.
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn evict(_base: NonNull<u8>, _ranges: &[core::ops::Range<usize>]) -> usize {
     0

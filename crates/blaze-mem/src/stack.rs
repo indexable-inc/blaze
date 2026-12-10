@@ -34,9 +34,14 @@ const fn tag(head: u64) -> u32 {
     (head >> 32) as u32
 }
 
+/// 128-byte cache-line padded Treiber stack head so concurrent push/pop traffic on one stack
+/// never false-shares cache lines with adjacent stacks, counters, or carved cursors (rule 86).
+#[repr(align(128))]
 pub(crate) struct Stack {
     head: AtomicU64,
 }
+
+const _: () = assert!(core::mem::align_of::<Stack>() == 128);
 
 impl Stack {
     pub(crate) const fn new() -> Stack {

@@ -177,6 +177,10 @@ struct Line {
     /// What its tasks' frames copied to grow a block ([`Copied`]).
     grow_copies: AtomicU64,
     grow_copied: AtomicU64,
+    /// What its tasks' frames abandoned in place on non-top `grow` / re-aligning `shrink`
+    /// ([`crate::frame::Abandoned`]).
+    grow_abandons: AtomicU64,
+    grow_abandoned: AtomicU64,
     budget: AtomicU64,
     /// Address space its live regions reserve, and the most they reserved.
     reserved: AtomicU64,
@@ -201,6 +205,8 @@ impl Line {
             task_peak: AtomicU64::new(0),
             grow_copies: AtomicU64::new(0),
             grow_copied: AtomicU64::new(0),
+            grow_abandons: AtomicU64::new(0),
+            grow_abandoned: AtomicU64::new(0),
             budget: AtomicU64::new(u64::MAX),
             reserved: AtomicU64::new(0),
             reserved_high_water: AtomicU64::new(0),
@@ -552,6 +558,17 @@ pub fn copied_on_thread() -> Copied {
     COPIED.try_with(Cell::get).unwrap_or_default()
 }
 
+/// Records abandoned bump-arena bytes left behind by non-top growths/shrinks on `tag` so
+/// process-wide snapshots ([`snapshot`]) expose bump fragmentation per subsystem without touching
+/// shared lines when `growths == 0`.
+pub(crate) fn frame_abandoned(tag: Tag, growths: u64, bytes: u64) {
+    if growths != 0 {
+        let line = line(tag);
+        line.grow_abandons.fetch_add(growths, Ordering::Relaxed);
+        line.grow_abandoned.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
 /// A task of `tag` took `peak` bytes of its frame at most, all given back now, and its frame
 /// copied `copied` to grow blocks. Warm, it writes no shared line: the peak is written only
 /// when it rises, the bytes gather per thread, and copies, which only a task that moved a
@@ -677,6 +694,10 @@ pub struct Counters {
     /// Blocks its tasks' frames moved to grow them, and the bytes that copied ([`Copied`]).
     pub grow_copies: u64,
     pub grow_copied: u64,
+    /// Blocks its tasks' frames left behind in bump memory on moved grows/shrinks and their bytes
+    /// ([`crate::frame::Abandoned`]).
+    pub grow_abandons: u64,
+    pub grow_abandoned: u64,
     pub budget: u64,
     /// Address space its live regions reserve now, and at most; how many regions it has.
     pub reserved: u64,
@@ -803,6 +824,8 @@ pub fn snapshot() -> Snapshot {
             task_peak: line.task_peak.load(Ordering::Relaxed),
             grow_copies: line.grow_copies.load(Ordering::Relaxed),
             grow_copied: line.grow_copied.load(Ordering::Relaxed),
+            grow_abandons: line.grow_abandons.load(Ordering::Relaxed),
+            grow_abandoned: line.grow_abandoned.load(Ordering::Relaxed),
             budget: line.budget.load(Ordering::Relaxed),
             reserved: line.reserved.load(Ordering::Relaxed),
             reserved_high_water: line.reserved_high_water.load(Ordering::Relaxed),

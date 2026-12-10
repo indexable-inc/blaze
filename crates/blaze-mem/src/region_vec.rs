@@ -113,7 +113,7 @@ impl<T> RegionVec<T> {
             return Err(MemError::Exhausted {
                 tag: self.tag(),
                 reserved: self.region.reserved(),
-                wanted: want * Self::SIZE,
+                wanted: want.saturating_mul(Self::SIZE),
             });
         }
         self.region.ensure(want * Self::SIZE)?;
@@ -245,11 +245,15 @@ impl<T> RegionVec<T> {
 
 impl<T: Copy> RegionVec<T> {
     pub fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), MemError> {
-        self.reserve(values.len())?;
-        let spare = self.spare_capacity_mut();
-        for (slot, value) in spare.iter_mut().zip(values) {
-            slot.write(*value);
+        if values.is_empty() {
+            return Ok(());
         }
+        self.reserve(values.len())?;
+        let dst = self.ptr().wrapping_add(self.len);
+        // SAFETY: `[self.len, self.len + values.len())` is committed and uninitialized (`reserve`
+        // succeeded), aligned for `T`, and disjoint from `values` because `&mut self` uniquely
+        // borrows the backing region while `values` is a live shared slice.
+        unsafe { ptr::copy_nonoverlapping(values.as_ptr(), dst, values.len()) };
         self.len += values.len();
         Ok(())
     }

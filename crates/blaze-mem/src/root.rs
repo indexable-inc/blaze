@@ -603,8 +603,9 @@ struct LargeState {
     warm_heads: [u32; LARGE_BINS],
     /// Doubly-linked list heads per cold (purged) size bin.
     cold_heads: [u32; LARGE_BINS],
-    /// Lazily reserved out-of-band metadata region holding `ExtentNode` descriptors.
-    meta: Option<Region>,
+    /// Cached base pointer of [`LargeHeap::meta`] once reserved, avoiding bounds checks on every
+    /// AVL/bin lookup while keeping `Region::reserve`/`ensure` syscalls outside `LargeHeap::held`.
+    meta_base: Option<NonNull<ExtentNode>>,
 }
 
 impl LargeState {
@@ -624,7 +625,7 @@ impl LargeState {
             next_purge_at: LARGE_WARM_BUDGET,
             warm_heads: [NONE_NODE; LARGE_BINS],
             cold_heads: [NONE_NODE; LARGE_BINS],
-            meta: None,
+            meta_base: None,
         }
     }
 
@@ -643,66 +644,21 @@ impl LargeState {
         self.next_purge_at = LARGE_WARM_BUDGET;
         self.warm_heads = [NONE_NODE; LARGE_BINS];
         self.cold_heads = [NONE_NODE; LARGE_BINS];
+        self.meta_base = None;
     }
 
-    /// Ensures `self.free_nodes >= self.live_blocks + extra` so that every subsequent `deallocate`
-    /// is mathematically infallible without needing any syscall or metadata growth.
-    fn ensure_node_capacity(&mut self, extra: u32, tag: Tag, meta_committed: &AtomicUsize) -> Result<(), Refused> {
-        let need_free = self.live_blocks.saturating_add(extra);
-        if self.free_nodes >= need_free {
-            return Ok(());
-        }
-        let add_needed = (need_free - self.free_nodes) as usize;
-        let old_cap = self.node_cap as usize;
-        let grow = add_needed.max(META_GROW_SLOTS);
-        let new_cap_usize = old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
-        let new_cap = u32::try_from(new_cap_usize)
-            .ok()
-            .filter(|&c| c < NONE_NODE)
-            .ok_or(Refused::Exhausted { wanted: new_cap_usize })?;
-        let want_bytes = new_cap_usize
-            .checked_mul(size_of::<ExtentNode>())
-            .ok_or(Refused::Exhausted { wanted: usize::MAX })?;
-        if self.meta.is_none() {
-            let meta = Region::reserve(META_RESERVE, tag).map_err(|e| Refused::of_mem(&e, META_RESERVE))?;
-            self.meta = Some(meta);
-        }
-        let Some(meta) = self.meta.as_ref() else {
-            return Err(Refused::Exhausted { wanted: want_bytes });
-        };
-        if want_bytes > meta.reserved() {
-            return Err(Refused::Exhausted { wanted: want_bytes });
-        }
-        meta.ensure(want_bytes).map_err(|e| Refused::of_mem(&e, want_bytes))?;
-        meta_committed.store(meta.committed(), Ordering::Release);
-        // Push newly committed slots `[old_cap .. new_cap)` onto `node_free_head` in reverse order
-        // so lowest indices are popped first (deterministic).
-        let mut head = self.node_free_head;
-        let mut idx = new_cap;
-        while idx > self.node_cap {
-            idx -= 1;
-            let mut slot = ExtentNode::EMPTY;
-            slot.bin_next = head;
-            let off = (idx as usize) * size_of::<ExtentNode>();
-            // SAFETY: `off + size_of::<ExtentNode>() <= want_bytes <= meta.committed()`, `meta.base()`
-            // is 64 KiB aligned and `size_of::<ExtentNode>()` is a multiple of `align_of::<ExtentNode>()`,
-            // and `self` is exclusively locked.
-            unsafe { meta.at(off).cast::<ExtentNode>().write(slot) };
-            head = idx;
-        }
-        let added = new_cap - self.node_cap;
-        self.node_cap = new_cap;
-        self.node_free_head = head;
-        self.free_nodes += added;
-        Ok(())
+    #[inline]
+    fn has_node_capacity(&self, extra: u32) -> bool {
+        self.free_nodes >= self.live_blocks.saturating_add(extra)
     }
 
     #[inline]
     fn node_ptr(&self, idx: u32) -> *mut ExtentNode {
         debug_assert!(idx < self.node_cap);
-        let meta = self.meta.as_ref().expect("meta region initialized before any extent node exists");
-        let off = (idx as usize) * size_of::<ExtentNode>();
-        meta.at(off).cast::<ExtentNode>().as_ptr()
+        let base = self.meta_base.expect("meta region initialized before any extent node exists");
+        // SAFETY: `idx < self.node_cap` was initialized in `Root::grow_large_nodes` within
+        // `LargeHeap::meta`'s committed prefix.
+        unsafe { base.as_ptr().add(idx as usize) }
     }
 
     #[inline]
@@ -1195,8 +1151,11 @@ struct LargeHeap {
     carved: AtomicUsize,
     /// Exact bytes currently marked purged in `crate::tag::purged_add`/`purged_sub`.
     purged_bytes: AtomicUsize,
-    /// Mirror of `state.meta.committed()` for lock-free [`Root::used`].
+    /// Mirror of `meta.committed()` for lock-free [`Root::used`].
     meta_committed: AtomicUsize,
+    /// Lazily reserved out-of-band metadata region holding `ExtentNode` descriptors, initialized
+    /// and committed outside `self.held` so no kernel syscall ever runs under the spinlock.
+    meta: crate::sync::Once<Region>,
     state: UnsafeCell<LargeState>,
 }
 
@@ -1212,6 +1171,7 @@ impl LargeHeap {
             carved: AtomicUsize::new(0),
             purged_bytes: AtomicUsize::new(0),
             meta_committed: AtomicUsize::new(0),
+            meta: crate::sync::once("blaze-mem root: large extent metadata"),
             state: UnsafeCell::new(LargeState::empty()),
         }
     }
@@ -1479,7 +1439,7 @@ impl Root {
         self.check_live_at_end("reset");
         let small_committed = self.region.committed();
         let large_committed = self.large_region.committed();
-        let meta_committed = self.large.0.state.get_mut().meta.as_ref().map_or(0, Region::committed);
+        let meta_committed = self.large.0.meta.get().map_or(0, Region::committed);
         let committed = small_committed + large_committed + meta_committed;
 
         let purged = *self.large.0.purged_bytes.get_mut();
@@ -1521,10 +1481,19 @@ impl Root {
         if large_committed != 0 {
             let _ = self.large_region.discard_after(0);
         }
-        if let Some(meta) = self.large.0.state.get_mut().meta.as_mut()
-            && meta.committed() != 0
+        if let Some(mut meta) = core::mem::replace(
+            &mut self.large.0.meta,
+            crate::sync::once("blaze-mem root: large extent metadata"),
+        )
+        .into_inner()
         {
-            let _ = meta.discard_after(0);
+            if meta.committed() != 0 {
+                let _ = meta.discard_after(0);
+            }
+            *self.large.0.meta_committed.get_mut() = meta.committed();
+            let _ = crate::sync::once_value(
+                self.large.0.meta.get_or_try_init(|| Ok::<Region, core::convert::Infallible>(meta)),
+            );
         }
         committed
     }
@@ -1535,10 +1504,19 @@ impl Root {
     /// Its exhaustion, with who the root is and what it held, is [`Describe::refusal`]'s
     /// [`Full`], the one way every allocator says it is full; this is the kind of any refusal.
     pub fn refused_why(&self) -> Option<MemError> {
-        let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
-        let why = match self.refusal.0.kind.load(Ordering::Acquire) {
+        // Acquire on `kind` synchronizes with `refuse`'s Release store written after `wanted` and
+        // `errno`, so reading `kind` first guarantees non-stale `wanted` and `errno` on weak
+        // memory models (ARM64).
+        let kind = self.refusal.0.kind.load(Ordering::Acquire);
+        if kind == Refused::NONE {
+            return None;
+        }
+        let wanted = self.refusal.0.wanted.load(Ordering::Relaxed);
+        let why = match kind {
             Refused::EXHAUSTED => Refused::Exhausted { wanted },
-            Refused::COMMIT => Refused::Commit { bytes: wanted, errno: self.refusal.0.errno.load(Ordering::Acquire) },
+            Refused::COMMIT => {
+                Refused::Commit { bytes: wanted, errno: self.refusal.0.errno.load(Ordering::Relaxed) }
+            }
             Refused::TOO_LARGE => Refused::TooLarge { wanted },
             Refused::ALIGN => Refused::Align { wanted },
             _ => return None,
@@ -1570,8 +1548,9 @@ impl Root {
             Refused::TooLarge { wanted } => (Refused::TOO_LARGE, wanted, 0),
             Refused::Align { wanted } => (Refused::ALIGN, wanted, 0),
         };
-        self.refusal.0.wanted.store(wanted, Ordering::Release);
-        self.refusal.0.errno.store(errno, Ordering::Release);
+        self.refusal.0.wanted.store(wanted, Ordering::Relaxed);
+        self.refusal.0.errno.store(errno, Ordering::Relaxed);
+        // Release: publishes `wanted` and `errno` written above to `refused_why`'s Acquire load.
         self.refusal.0.kind.store(kind, Ordering::Release);
         AllocError
     }
@@ -1930,6 +1909,80 @@ impl Root {
         }
     }
 
+    /// Grows [`LargeHeap`]'s out-of-band `ExtentNode` pool so `free_nodes >= live_blocks + extra`,
+    /// running `Region::reserve` and `Region::ensure` strictly **outside** `LargeHeap::held` so no
+    /// kernel syscall ever executes while holding the spinlock.
+    #[cold]
+    fn grow_large_nodes(&self, extra: u32) -> Result<(), Refused> {
+        let tag = self.region.tag();
+        let meta = crate::sync::once_value(
+            self.large.0.meta.get_or_try_init(|| Region::reserve(META_RESERVE, tag)),
+        )
+        .map_err(|e| Refused::of_mem(&e, META_RESERVE))?;
+
+        loop {
+            let (new_cap, want_bytes) = {
+                let _held = self.large.0.lock(tag);
+                // SAFETY: `self.large.0.held` is held exclusively.
+                let state = unsafe { &*self.large.0.state.get() };
+                if state.has_node_capacity(extra) {
+                    return Ok(());
+                }
+                let need_free = state.live_blocks.saturating_add(extra);
+                let add_needed = (need_free - state.free_nodes) as usize;
+                let old_cap = state.node_cap as usize;
+                let grow = add_needed.max(META_GROW_SLOTS);
+                let new_cap_usize =
+                    old_cap.checked_add(grow).ok_or(Refused::Exhausted { wanted: usize::MAX })?;
+                let new_cap = u32::try_from(new_cap_usize)
+                    .ok()
+                    .filter(|&c| c < NONE_NODE)
+                    .ok_or(Refused::Exhausted { wanted: new_cap_usize })?;
+                let want_bytes = new_cap_usize
+                    .checked_mul(size_of::<ExtentNode>())
+                    .ok_or(Refused::Exhausted { wanted: usize::MAX })?;
+                if want_bytes > meta.reserved() {
+                    return Err(Refused::Exhausted { wanted: want_bytes });
+                }
+                (new_cap, want_bytes)
+            };
+
+            meta.ensure(want_bytes).map_err(|e| Refused::of_mem(&e, want_bytes))?;
+            self.large.0.meta_committed.fetch_max(meta.committed(), Ordering::Release);
+
+            let _held = self.large.0.lock(tag);
+            // SAFETY: `self.large.0.held` is held exclusively.
+            let state = unsafe { &mut *self.large.0.state.get() };
+            if state.meta_base.is_none() {
+                state.meta_base = Some(meta.base().cast::<ExtentNode>());
+            }
+            if state.node_cap < new_cap {
+                // Push newly committed slots `[node_cap .. new_cap)` in reverse order so lowest
+                // indices are popped first (deterministic).
+                let mut head = state.node_free_head;
+                let mut idx = new_cap;
+                while idx > state.node_cap {
+                    idx -= 1;
+                    let mut slot = ExtentNode::EMPTY;
+                    slot.bin_next = head;
+                    let off = (idx as usize) * size_of::<ExtentNode>();
+                    // SAFETY: `off + size_of::<ExtentNode>() <= want_bytes <= meta.committed()`,
+                    // `meta.base()` is 64 KiB aligned and `size_of::<ExtentNode>()` is a multiple
+                    // of `align_of::<ExtentNode>()`, and `self.large.0.held` is held exclusively.
+                    unsafe { meta.at(off).cast::<ExtentNode>().write(slot) };
+                    head = idx;
+                }
+                let added = new_cap - state.node_cap;
+                state.node_cap = new_cap;
+                state.node_free_head = head;
+                state.free_nodes += added;
+            }
+            if state.has_node_capacity(extra) {
+                return Ok(());
+            }
+        }
+    }
+
     /// Allocates one page-aligned large extent of `size` bytes aligned to `align` from
     /// `self.large_region`: splits a warm free extent, else reuses/splits a purged free extent,
     /// else carves from `large.carved` (recycling any alignment gap into the warm free tree).
@@ -1937,6 +1990,7 @@ impl Root {
         let tag = self.region.tag();
         loop {
             let mut need_ensure_end = 0usize;
+            let mut need_nodes = false;
             let mut cold_take: Option<usize> = None;
 
             {
@@ -1944,10 +1998,10 @@ impl Root {
                 // SAFETY: `self.large.0.held` is held exclusively.
                 let state = unsafe { &mut *self.large.0.state.get() };
                 // Maintain `free_nodes >= live_blocks` after `live_blocks += 1` + up to 2 split fragments.
-                state.ensure_node_capacity(3, tag, &self.large.0.meta_committed)?;
-
-                // 1. Prefer warm free extents (already resident, zero OS calls).
-                if let Some((idx, aligned)) = state.find_best_fit(size, align, 0, false) {
+                if !state.has_node_capacity(3) {
+                    need_nodes = true;
+                } else if let Some((idx, aligned)) = state.find_best_fit(size, align, 0, false) {
+                    // 1. Prefer warm free extents (already resident, zero OS calls).
                     let n = state.detach_extent(idx);
                     state.free_node(idx);
                     let end = aligned + size;
@@ -1962,10 +2016,8 @@ impl Root {
                         state.next_purge_at = LARGE_WARM_BUDGET;
                     }
                     return Ok(aligned);
-                }
-
-                // 2. Else reuse a purged (cold) free extent (`Region::reuse` runs outside the lock).
-                if let Some((idx, aligned)) = state.find_best_fit(size, align, 1, false) {
+                } else if let Some((idx, aligned)) = state.find_best_fit(size, align, 1, false) {
+                    // 2. Else reuse a purged (cold) free extent (`Region::reuse` runs outside the lock).
                     let n = state.detach_extent(idx);
                     state.free_node(idx);
                     let end = aligned + size;
@@ -2029,6 +2081,11 @@ impl Root {
                         }
                     }
                 }
+            }
+
+            if need_nodes {
+                self.grow_large_nodes(3)?;
+                continue;
             }
 
             if let Some(aligned) = cold_take {
@@ -2172,19 +2229,30 @@ impl Root {
         let tag = self.region.tag();
         let excess_start = at + new_size;
         let excess_len = old_size - new_size;
-        let should_purge = {
-            let _held = self.large.0.lock(tag);
-            // SAFETY: `self.large.0.held` is held exclusively.
-            let state = unsafe { &mut *self.large.0.state.get() };
-            // `live_blocks` stays unchanged while splitting the tail needs at most 1 descriptor.
-            state.ensure_node_capacity(1, tag, &self.large.0.meta_committed)?;
-            state.insert_coalesced(excess_start, excess_len, 0, &self.large.0.carved);
-            state.warm_free_bytes >= state.next_purge_at && (state.warm_mask & PURGE_BIN_MASK) != 0
-        };
-        if should_purge {
-            self.purge_large_warm();
+        loop {
+            let mut need_nodes = false;
+            let should_purge = {
+                let _held = self.large.0.lock(tag);
+                // SAFETY: `self.large.0.held` is held exclusively.
+                let state = unsafe { &mut *self.large.0.state.get() };
+                // `live_blocks` stays unchanged while splitting the tail needs at most 1 descriptor.
+                if !state.has_node_capacity(1) {
+                    need_nodes = true;
+                    false
+                } else {
+                    state.insert_coalesced(excess_start, excess_len, 0, &self.large.0.carved);
+                    state.warm_free_bytes >= state.next_purge_at && (state.warm_mask & PURGE_BIN_MASK) != 0
+                }
+            };
+            if need_nodes {
+                self.grow_large_nodes(1)?;
+                continue;
+            }
+            if should_purge {
+                self.purge_large_warm();
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Attempts to extend a live large extent `[at, at + old_size)` in place to `new_size`
@@ -2198,6 +2266,7 @@ impl Root {
 
         loop {
             let mut need_ensure_end = 0usize;
+            let mut need_nodes = false;
             // At most one purged piece (since two adjacent same-state extents always coalesce)
             // and at most one warm piece (recorded for exact rollback if `reuse` ever fails).
             let mut purged_piece: Option<(usize, usize)> = None;
@@ -2211,9 +2280,9 @@ impl Root {
                 let state = unsafe { &mut *self.large.0.state.get() };
                 // Ensure spare descriptors up front so even a concurrent-carve rollback after a
                 // refused `reuse` preserves `free_nodes >= live_blocks`.
-                state.ensure_node_capacity(2, tag, &self.large.0.meta_committed)?;
-
-                if old_end == state.carved {
+                if !state.has_node_capacity(2) {
+                    need_nodes = true;
+                } else if old_end == state.carved {
                     // Block sits directly at the reservation tail.
                     if new_end > self.large_region.reserved() {
                         return Ok(false);
@@ -2302,6 +2371,11 @@ impl Root {
                         }
                     }
                 }
+            }
+
+            if need_nodes {
+                self.grow_large_nodes(2)?;
+                continue;
             }
 
             if need_ensure_end != 0 {
@@ -2674,9 +2748,10 @@ impl Describe for Root {
         if self.refusal.0.kind.load(Ordering::Acquire) != Refused::EXHAUSTED {
             return None;
         }
-        let wanted = self.refusal.0.wanted.load(Ordering::Acquire);
-        let used = self.carved.0.load(Ordering::Acquire);
-        Some(Full { who: self.who, bound: self.region.reserved(), used, wanted })
+        let wanted = self.refusal.0.wanted.load(Ordering::Relaxed);
+        let used =
+            self.carved.0.load(Ordering::Acquire) + self.large.0.carved.load(Ordering::Acquire);
+        Some(Full { who: self.who, bound: self.total_reserved(), used, wanted })
     }
 
     /// Its name, where it was made and its parent.

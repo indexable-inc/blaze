@@ -46,7 +46,7 @@ pub unsafe fn copy_out(from: *const u8, out: &mut [u8]) {
         out[at] = unsafe { AtomicU8::from_ptr(from.add(at).cast_mut()) }.load(Ordering::Relaxed);
         at += 1;
     }
-    while at + WORD <= len {
+    while len - at >= WORD {
         // SAFETY: as above, and `from + at` is 8-byte aligned (past `head`), so it is a valid
         // place for an `AtomicU64`.
         let word = unsafe { AtomicU64::from_ptr(from.add(at).cast_mut().cast::<u64>()) }
@@ -78,7 +78,7 @@ pub unsafe fn copy_in(to: *mut u8, bytes: &[u8]) {
         unsafe { AtomicU8::from_ptr(to.add(at)) }.store(bytes[at], Ordering::Relaxed);
         at += 1;
     }
-    while at + WORD <= len {
+    while len - at >= WORD {
         let mut word = [0; WORD];
         word.copy_from_slice(&bytes[at..at + WORD]);
         // SAFETY: as above, and `to + at` is 8-byte aligned (past `head`).
@@ -108,7 +108,7 @@ pub unsafe fn zero(to: *mut u8, len: usize) {
         unsafe { AtomicU8::from_ptr(to.add(at)) }.store(0, Ordering::Relaxed);
         at += 1;
     }
-    while at + WORD <= len {
+    while len - at >= WORD {
         // SAFETY: as above, and `to + at` is 8-byte aligned (past `head`).
         unsafe { AtomicU64::from_ptr(to.add(at).cast::<u64>()) }.store(0, Ordering::Relaxed);
         at += WORD;

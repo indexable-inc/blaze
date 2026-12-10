@@ -56,7 +56,7 @@ use blaze_own::{Arena, Headed, Header};
 
 use crate::{
     MemError, Region, Tag,
-    align::align_up,
+    align::{align_up, checked_align_up},
     chunks::{self, CHUNK, Chunk},
     error::fail,
     tag,
@@ -168,7 +168,13 @@ const EMPTY: usize = 4096;
 /// The least rest of a chunk an enclosing task's frame lends an inner task's.
 const LEND_AT: usize = 4096;
 
-static IDS: AtomicU32 = AtomicU32::new(0);
+/// 128-byte cache-line padded atomic wrapper isolating hot process-wide `frame` globals across
+/// cores so `SPARE_TRIMS`, `SPAN_POOL_WARM_LIVE`, `IDS`, and `SPAN_SHARD_NEXT` never false-share
+/// (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
+static IDS: Padded<AtomicU32> = Padded(AtomicU32::new(0));
 
 /// A block's header, at its first byte; its data follows.
 #[repr(C, align(64))]
@@ -202,7 +208,6 @@ fn header<'a>(block: *mut Block) -> &'a Block {
 }
 
 /// The header of a held block, to change.
-#[allow(clippy::mut_from_ref, reason = "a header is reached only through its one holder")]
 fn header_mut<'a>(block: *mut Block) -> &'a mut Block {
     // SAFETY: as for `header`; the holder makes no other reference to it meanwhile.
     unsafe { &mut *block }
@@ -242,6 +247,14 @@ pub struct Frame {
     abandoned: Cell<u64>,
     first: Cell<*mut Block>,
     current: Cell<*mut Block>,
+    /// Last block of the doubly-linked block chain (`first ..= tail`), so [`Frame::trim`] pops
+    /// excess blocks from the tail in O(1) without walking the entire list.
+    tail: Cell<*mut Block>,
+    /// Total spans currently linked into this frame (`first ..= tail`).
+    total_spans: Cell<usize>,
+    /// Spans strictly ahead of `current` (in `(current ..= tail]`), so [`Frame::make_room`] skips
+    /// scanning trailing chunks in O(1) whenever no spare span sits ahead.
+    spans_ahead: Cell<usize>,
     /// Bytes of the blocks it holds: whole chunks, spans' committed pages.
     held: Cell<usize>,
     /// The most bytes it hands out, its children's shares included ([`Frame::bound`]).
@@ -372,14 +385,14 @@ impl Frame {
     /// bound. The `freestanding-bound` lint reports a call elsewhere.
     #[track_caller]
     pub fn with_reserve(bytes: usize, tag: Tag) -> Result<Frame, MemError> {
-        Ok(Frame::empty(bytes, tag, IDS.fetch_add(1, Ordering::Relaxed), false))
+        Ok(Frame::empty(bytes, tag, IDS.0.fetch_add(1, Ordering::Relaxed), false))
     }
 
     /// A child of `parent` of `bytes`, which `parent` has granted it ([`Frame::grant`]):
     /// named `name`, made at the caller's place.
     #[track_caller]
     pub(crate) fn child_of(bytes: usize, tag: Tag, name: &'static str, parent: Parent) -> Frame {
-        let mut frame = Frame::empty(bytes, tag, IDS.fetch_add(1, Ordering::Relaxed), false);
+        let mut frame = Frame::empty(bytes, tag, IDS.0.fetch_add(1, Ordering::Relaxed), false);
         frame.name = name;
         frame.parent = Some(parent);
         frame
@@ -452,6 +465,9 @@ impl Frame {
             abandoned: Cell::new(0),
             first: Cell::new(ptr::null_mut()),
             current: Cell::new(ptr::null_mut()),
+            tail: Cell::new(ptr::null_mut()),
+            total_spans: Cell::new(0),
+            spans_ahead: Cell::new(0),
             held: Cell::new(0),
             limit,
             granted: Cell::new(0),
@@ -573,16 +589,16 @@ impl Frame {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         let cursor = self.cursor.get();
-        let at = align_up(cursor.addr(), layout.align());
-        match at.checked_add(layout.size()) {
-            Some(end) if end <= self.end.get() => {
-                self.cursor.set(cursor.with_addr(end));
-                // SAFETY: `at` is in `[cursor, end]`, within the current block's committed bytes,
-                // or `EMPTY` (not null) for a zero-sized value in a frame with no block.
-                Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) })
-            }
-            _ => self.alloc_cold(layout),
+        if let Some(at) = checked_align_up(cursor.addr(), layout.align())
+            && let Some(end) = at.checked_add(layout.size())
+            && end <= self.end.get()
+        {
+            self.cursor.set(cursor.with_addr(end));
+            // SAFETY: `at` is in `[cursor, end]`, within the current block's committed bytes,
+            // or `EMPTY` (not null) for a zero-sized value in a frame with no block.
+            return Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) });
         }
+        self.alloc_cold(layout)
     }
 
     #[cold]
@@ -590,10 +606,14 @@ impl Frame {
     fn alloc_cold(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         self.make_room(layout)?;
         let cursor = self.cursor.get();
-        let at = align_up(cursor.addr(), layout.align());
-        let end = at + layout.size();
+        let Some(at) = checked_align_up(cursor.addr(), layout.align()) else {
+            return Err(self.exhausted(layout.size()));
+        };
+        let Some(end) = at.checked_add(layout.size()) else {
+            return Err(self.exhausted(layout.size()));
+        };
         if end > self.end.get() {
-            return Err(self.exhausted(end - cursor.addr()));
+            return Err(self.exhausted(end.saturating_sub(cursor.addr())));
         }
         self.cursor.set(cursor.with_addr(end));
         self.peak.set(self.peak.get().max(end.wrapping_add(self.bias.get())));
@@ -635,22 +655,50 @@ impl Frame {
         if self.used().saturating_add(size) > self.bound() {
             return Err(self.exhausted(size));
         }
+        let want_span = size > SPAN_AT || !chunk_fits(layout);
         let current = self.current.get();
         if !current.is_null() {
-            let at = align_up(self.cursor.get().addr(), align);
-            if header(current).span.is_some() && at.saturating_add(size) <= header(current).end {
-                return self.commit_span(current, at + size);
+            if header(current).span.is_some()
+                && let Some(at) = checked_align_up(self.cursor.get().addr(), align)
+                && let Some(end) = at.checked_add(size)
+                && end <= header(current).end
+            {
+                return self.commit_span(current, end);
             }
-            let mut ahead = header(current).next;
-            while !ahead.is_null() {
-                if fits(ahead, layout) {
-                    self.enter(ahead);
-                    return self.reach(ahead, layout);
+            if want_span {
+                // O(1) bypass when no spare spans sit ahead of `current`, preventing quadratic
+                // O(K * C) rescans across trailing chunks on repeated large allocations.
+                let mut rem_spans = self.spans_ahead.get();
+                let mut ahead = header(current).next;
+                while rem_spans > 0 && !ahead.is_null() {
+                    let is_span = header(ahead).span.is_some();
+                    if is_span {
+                        rem_spans -= 1;
+                        if fits(ahead, layout) {
+                            self.spans_ahead.set(self.spans_ahead.get() - 1);
+                            self.move_after_current(ahead);
+                            self.enter(ahead);
+                            return self.reach(ahead, layout);
+                        }
+                    }
+                    ahead = header(ahead).next;
                 }
-                ahead = header(ahead).next;
+            } else {
+                let mut ahead = header(current).next;
+                while !ahead.is_null() {
+                    if fits(ahead, layout) {
+                        if header(ahead).span.is_some() {
+                            self.spans_ahead.set(self.spans_ahead.get() - 1);
+                        }
+                        self.move_after_current(ahead);
+                        self.enter(ahead);
+                        return self.reach(ahead, layout);
+                    }
+                    ahead = header(ahead).next;
+                }
             }
         }
-        let block = if size > SPAN_AT || !chunk_fits(layout) {
+        let block = if want_span {
             self.new_span(layout)?
         } else {
             self.new_chunk()?
@@ -663,8 +711,13 @@ impl Frame {
     /// Commits what `layout` needs at the cursor of the span `block`, just made current.
     fn reach(&self, block: *mut Block, layout: Layout) -> Result<(), MemError> {
         if header(block).span.is_some() {
-            let at = align_up(self.cursor.get().addr(), layout.align());
-            return self.commit_span(block, at + layout.size());
+            let Some(at) = checked_align_up(self.cursor.get().addr(), layout.align()) else {
+                return Err(self.exhausted(layout.size()));
+            };
+            let Some(end) = at.checked_add(layout.size()) else {
+                return Err(self.exhausted(layout.size()));
+            };
+            return self.commit_span(block, end);
         }
         Ok(())
     }
@@ -714,9 +767,12 @@ impl Frame {
         let head = header_mut(block);
         if current.is_null() {
             head.prev = ptr::null_mut();
-            head.next = self.first.get();
-            if !head.next.is_null() {
-                header_mut(head.next).prev = block;
+            let first = self.first.get();
+            head.next = first;
+            if !first.is_null() {
+                header_mut(first).prev = block;
+            } else {
+                self.tail.set(block);
             }
             self.first.set(block);
             return;
@@ -726,8 +782,32 @@ impl Frame {
         head.next = next;
         if !next.is_null() {
             header_mut(next).prev = block;
+        } else {
+            self.tail.set(block);
         }
         header_mut(current).next = block;
+    }
+
+    /// Moves a spare block `block` strictly ahead of `current` to sit immediately after `current`,
+    /// keeping `[first ..= current]` strictly partitioned to active blocks in allocation order
+    /// (preventing skipped spare blocks with stale `before` offsets from entering `roll_back`'s
+    /// active prefix).
+    fn move_after_current(&self, block: *mut Block) {
+        let current = self.current.get();
+        debug_assert!(!current.is_null() && !block.is_null());
+        if header(current).next == block {
+            return;
+        }
+        let prev = header(block).prev;
+        let next = header(block).next;
+        debug_assert!(!prev.is_null(), "a block ahead of current has a predecessor");
+        header_mut(prev).next = next;
+        if !next.is_null() {
+            header_mut(next).prev = prev;
+        } else {
+            self.tail.set(prev);
+        }
+        self.link_after_current(block);
     }
 
     fn new_chunk(&self) -> Result<*mut Block, MemError> {
@@ -776,6 +856,7 @@ impl Frame {
             head.prev = ptr::null_mut();
             head.next = ptr::null_mut();
             self.held.set(self.held.get() + committed);
+            self.total_spans.set(self.total_spans.get() + 1);
             return Ok(block);
         }
         let reserve = span_reserve(need);
@@ -801,6 +882,7 @@ impl Frame {
             })
         };
         self.held.set(self.held.get() + committed);
+        self.total_spans.set(self.total_spans.get() + 1);
         Ok(block)
     }
 
@@ -826,6 +908,7 @@ impl Frame {
         }
         let committed = head.span.as_deref().map_or(0, Region::committed);
         self.held.set(self.held.get() - committed);
+        self.total_spans.set(self.total_spans.get() - 1);
         if cold {
             pool_cold_or_drop_span(block);
             return;
@@ -849,7 +932,7 @@ impl Frame {
     /// Places `value` in the frame. Its destructor never runs: the frame forgets it at reset.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc<T>(&self, value: T) -> &mut T {
         let ptr = self.alloc_layout(Layout::new::<T>()).cast::<T>();
         // SAFETY: `ptr` is fresh memory of this frame, sized and aligned for `T`, handed out
@@ -863,11 +946,19 @@ impl Frame {
     /// Copies `values` into the frame.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &mut [T] {
         let slots = self.alloc_uninit_slice::<T>(values.len());
-        for (slot, value) in slots.iter_mut().zip(values) {
-            slot.write(*value);
+        if !values.is_empty() {
+            // SAFETY: `slots` is freshly allocated, aligned for `T`, and disjoint from `values`,
+            // with room for `values.len()` elements; copying `Copy` values initializes every slot.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    values.as_ptr(),
+                    slots.as_mut_ptr().cast::<T>(),
+                    values.len(),
+                );
+            }
         }
         // SAFETY: every element was just written.
         unsafe { slots.assume_init_mut() }
@@ -877,7 +968,7 @@ impl Frame {
     /// so far are forgotten with the frame, as every frame value is.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_slice_fill_with<T>(&self, len: usize, mut f: impl FnMut(usize) -> T) -> &mut [T] {
         let slots = self.alloc_uninit_slice::<T>(len);
         for (i, slot) in slots.iter_mut().enumerate() {
@@ -890,7 +981,7 @@ impl Frame {
     /// The items of `iter`, which says its length, in the frame.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_slice_from_iter<T, I>(&self, iter: I) -> &mut [T]
     where
         I: IntoIterator<Item = T>,
@@ -917,7 +1008,7 @@ impl Frame {
     /// Room for `len` values of `T`, uninitialized.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_uninit_slice<T>(&self, len: usize) -> &mut [MaybeUninit<T>] {
         let layout = match Layout::array::<T>(len) {
             Ok(layout) => layout,
@@ -934,7 +1025,7 @@ impl Frame {
     /// Copies `text` into the frame.
     #[inline]
     #[track_caller]
-    #[allow(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
+    #[expect(clippy::mut_from_ref, reason = "each call hands out fresh, disjoint memory")]
     pub fn alloc_str(&self, text: &str) -> &mut str {
         let bytes = self.alloc_slice_copy(text.as_bytes());
         // SAFETY: the bytes are a copy of a `str`'s, so UTF-8.
@@ -975,13 +1066,16 @@ impl Frame {
         if current.is_null() {
             return false;
         }
+        let mut rolled_spans = usize::from(header(current).span.is_some());
         let mut block = header(current).prev;
         while !block.is_null() {
             let head = header(block);
             if (data(block).addr()..=head.end).contains(&at) {
+                self.spans_ahead.set(self.spans_ahead.get() + rolled_spans);
                 self.place(block, head.before, data(block).with_addr(at));
                 return true;
             }
+            rolled_spans += usize::from(head.span.is_some());
             block = head.prev;
         }
         false
@@ -995,16 +1089,20 @@ impl Frame {
             self.end.set(EMPTY);
             self.floor.set(usize::MAX);
             self.bias.set(0usize.wrapping_sub(EMPTY));
+            self.spans_ahead.set(0);
             return;
         }
+        let first_is_span = usize::from(header(first).span.is_some());
+        self.spans_ahead.set(self.total_spans.get() - first_is_span);
         self.place(first, 0, data(first));
     }
 
     /// Frees everything, keeping its blocks for the next task. Counts the task's peak to its
     /// tag ([`tag::task_ended`]).
     pub fn reset(&mut self) {
-        tag::task_ended(self.tag.get(), self.peak(), self.copied());
-        grow::report(self.abandoned());
+        let tag = self.tag.get();
+        tag::task_ended(tag, self.peak(), self.copied());
+        grow::report(tag, self.abandoned());
         self.rewind();
         self.peak.set(0);
         self.copies.set(0);
@@ -1057,15 +1155,22 @@ impl Frame {
     /// warm high-water mark (which purges excess in coalesced batches).
     pub fn trim(&mut self, keep: usize) {
         let current = self.current.get();
-        let mut last = if current.is_null() { self.first.get() } else { header(current).next };
-        while !last.is_null() && !header(last).next.is_null() {
-            last = header(last).next;
-        }
+        let mut last = self.tail.get();
         while !last.is_null() && last != current && self.held.get() > keep {
             let prev = header(last).prev;
+            let was_span = header(last).span.is_some();
             match prev.is_null() {
-                true => self.first.set(ptr::null_mut()),
-                false => header_mut(prev).next = ptr::null_mut(),
+                true => {
+                    self.first.set(ptr::null_mut());
+                    self.tail.set(ptr::null_mut());
+                }
+                false => {
+                    header_mut(prev).next = ptr::null_mut();
+                    self.tail.set(prev);
+                }
+            }
+            if was_span {
+                self.spans_ahead.set(self.spans_ahead.get() - 1);
             }
             self.release(last, false);
             last = prev;
@@ -1084,6 +1189,8 @@ impl Frame {
         {
             self.first.set(ptr::null_mut());
             self.current.set(ptr::null_mut());
+            self.tail.set(ptr::null_mut());
+            self.spans_ahead.set(0);
             self.cursor.set(ptr::without_provenance_mut(EMPTY));
             self.end.set(EMPTY);
             self.floor.set(usize::MAX);
@@ -1129,7 +1236,8 @@ impl Frame {
     /// allocation.
     #[inline]
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
-        ptr.addr().get() + size == self.cursor.get().addr() && ptr.addr().get() >= self.floor.get()
+        let addr = ptr.addr().get();
+        self.cursor.get().addr().checked_sub(size) == Some(addr) && addr >= self.floor.get()
     }
 
     /// Grows the top allocation, ending at the cursor, to end at `end`, in place: within the
@@ -1160,13 +1268,16 @@ impl Frame {
 /// Whether a fresh chunk holds `layout` after its header.
 fn chunk_fits(layout: Layout) -> bool {
     layout.align() <= CHUNK
-        && align_up(HEADER, layout.align()).saturating_add(layout.size()) <= CHUNK
+        && checked_align_up(HEADER, layout.align())
+            .and_then(|at| at.checked_add(layout.size()))
+            .is_some_and(|end| end <= CHUNK)
 }
 
 /// Whether the block `block` holds `layout` at its start.
 fn fits(block: *mut Block, layout: Layout) -> bool {
-    let at = align_up(data(block).addr(), layout.align());
-    at.checked_add(layout.size()).is_some_and(|end| end <= header(block).end)
+    checked_align_up(data(block).addr(), layout.align())
+        .and_then(|at| at.checked_add(layout.size()))
+        .is_some_and(|end| end <= header(block).end)
 }
 
 /// The address space a span for `need` bytes reserves: room to grow in place to four times
@@ -1195,6 +1306,8 @@ impl Drop for Frame {
         let mut block = self.first.get();
         self.first.set(ptr::null_mut());
         self.current.set(ptr::null_mut());
+        self.tail.set(ptr::null_mut());
+        self.spans_ahead.set(0);
         while !block.is_null() {
             let next = header(block).next;
             self.release(block, false);
@@ -1207,12 +1320,6 @@ impl Drop for Frame {
     }
 }
 
-// SAFETY: blocks are disjoint ranges of the frame's chunks and spans, handed out once each and
-// committed before they are returned. A block stays valid until it is deallocated or the frame
-// is reset, rolled back or dropped, each of which takes `&mut Frame` (or ownership), which no
-// live `&Frame` an allocation borrows allows; growing commits a span further, never moving it.
-// `deallocate` and `shrink` only move the cursor back over the top block, never touching
-// another.
 // SAFETY: `Frame` is a bump arena whose allocations stay live until the frame resets or drops,
 // reclaiming all storage in bulk; forgetting a container handle never leaks memory past the frame.
 unsafe impl blaze_own::BumpAlloc for Frame {}
@@ -1243,6 +1350,11 @@ impl<'a> blaze_own::Provide<'a, Arena<'a>> for Frame {
     }
 }
 
+// SAFETY: blocks are disjoint ranges of the frame's chunks and spans, handed out once each and
+// committed before they are returned. A block stays valid until it is deallocated or the frame
+// is reset, rolled back or dropped, each of which takes `&mut Frame` (or ownership), which no
+// live `&Frame` an allocation borrows allows; growing commits a span further, never moving it.
+// `deallocate` and `shrink` only move the cursor back over the top block, never touching another.
 unsafe impl Allocator for Frame {
     #[inline]
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
@@ -1273,13 +1385,15 @@ unsafe impl Allocator for Frame {
             return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
         }
         let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
-        // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is a fresh
-        // block of at least as many, so the two do not overlap.
-        unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
-        self.copies.set(self.copies.get() + 1);
-        self.copied.set(self.copied.get() + old.size() as u64);
-        // The old block stays taken until a reset: counted, so a profile shows it.
-        self.left_behind(old.size());
+        if old.size() != 0 {
+            // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is a fresh
+            // block of at least as many, so the two do not overlap.
+            unsafe { ptr::copy_nonoverlapping(ptr.as_ptr(), to.as_ptr(), old.size()) };
+            self.copies.set(self.copies.get() + 1);
+            self.copied.set(self.copied.get() + old.size() as u64);
+            // The old block stays taken until a reset: counted, so a profile shows it.
+            self.left_behind(old.size());
+        }
         Ok(NonNull::slice_from_raw_parts(to, new.size()))
     }
 
@@ -1439,12 +1553,13 @@ const _: () = assert!(SPAN_POOL_SHARD_BUDGET >= SPAN_WARM);
 const _: () = assert!(SPAN_POOL_MASK_WORDS * 64 == SPAN_POOL_SHARDS);
 
 /// Global count of warm spans currently held across all shards of [`SPANS_POOLED`], bounded by
-/// [`SPAN_POOL_WARM_CAP`].
-static SPAN_POOL_WARM_LIVE: AtomicU32 = AtomicU32::new(0);
+/// [`SPAN_POOL_WARM_CAP`] (128-byte padded to prevent false sharing with `SPARE_TRIMS`/`IDS`).
+static SPAN_POOL_WARM_LIVE: Padded<AtomicU32> = Padded(AtomicU32::new(0));
 
 #[inline]
 fn try_acquire_warm_span() -> bool {
     SPAN_POOL_WARM_LIVE
+        .0
         .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
             (cur < SPAN_POOL_WARM_CAP).then_some(cur + 1)
         })
@@ -1455,7 +1570,7 @@ fn try_acquire_warm_span() -> bool {
 fn release_warm_spans(count: usize) {
     let n = u32::try_from(count).unwrap_or(u32::MAX);
     if n > 0 {
-        SPAN_POOL_WARM_LIVE.fetch_sub(n, Ordering::Release);
+        SPAN_POOL_WARM_LIVE.0.fetch_sub(n, Ordering::Release);
     }
 }
 
@@ -1500,11 +1615,12 @@ impl SpanPool {
         warm + cold
     }
 
-    /// Best-fit index in `slots` (first `len` elements) whose reservation holds `need` bytes.
+    /// Best-fit index in `slots` (first `len` elements) whose reservation holds `need` bytes
+    /// (where `need` already includes `HEADER`).
     fn best_fit(slots: &[*mut Block], len: usize, need: usize) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, &span) in slots.iter().take(len).enumerate() {
-            let cap = header(span).end - data(span).addr();
+            let cap = header(span).end - span.addr();
             if cap >= need && best.is_none_or(|(_, best_cap)| cap < best_cap) {
                 best = Some((i, cap));
             }
@@ -1595,7 +1711,7 @@ fn span_shard_has_any(idx: usize) -> bool {
 
 /// Monotonic counter assigning threads round-robin to [`SPANS_POOLED`] shards so 128 workers
 /// distribute evenly (1 worker/shard) without hash collisions.
-static SPAN_SHARD_NEXT: AtomicU32 = AtomicU32::new(0);
+static SPAN_SHARD_NEXT: Padded<AtomicU32> = Padded(AtomicU32::new(0));
 
 thread_local! {
     /// This thread's home shard in [`SPANS_POOLED`] (`usize::MAX` until first use; no destructor).
@@ -1611,7 +1727,7 @@ pub(crate) fn thread_span_shard() -> usize {
                 return cur;
             }
             let assigned =
-                usize::try_from(SPAN_SHARD_NEXT.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
+                usize::try_from(SPAN_SHARD_NEXT.0.fetch_add(1, Ordering::Relaxed)).unwrap_or(0)
                     & (SPAN_POOL_SHARDS - 1);
             cell.set(assigned);
             assigned
@@ -1899,7 +2015,7 @@ impl Shelf {
         let mut span = self.spans.get();
         while !span.is_null() {
             let head = header(span);
-            if head.end - data(span).addr() >= need {
+            if head.end - span.addr() >= need {
                 match prev.is_null() {
                     true => self.spans.set(head.next),
                     false => header_mut(prev).next = head.next,
@@ -2097,7 +2213,7 @@ fn task_id(stack: &Stack) -> u32 {
         stack.ids.set((next.wrapping_add(1), end));
         return next;
     }
-    let start = IDS.fetch_add(1024, Ordering::Relaxed);
+    let start = IDS.0.fetch_add(1024, Ordering::Relaxed);
     stack.ids.set((start.wrapping_add(1), start.wrapping_add(1024)));
     start
 }
@@ -2321,8 +2437,9 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
             let grew = outer_now.saturating_sub(self.outer_used);
             let held = self.below + self.frame.peak() + grew;
             end_task(&self.frame, self.outer, self.outer_below, held);
-            tag::task_ended(self.frame.tag(), self.frame.peak(), self.frame.copied());
-            grow::report(self.frame.abandoned());
+            let tag = self.frame.tag();
+            tag::task_ended(tag, self.frame.peak(), self.frame.copied());
+            grow::report(tag, self.frame.abandoned());
             // Dropping the frame, after this, gives its blocks to the thread's shelves.
         }
     }
@@ -2351,7 +2468,7 @@ pub fn task<R>(tag: Tag, f: impl FnOnce(&Frame) -> R) -> R {
 fn begin_task() -> (*const Frame, usize, u32) {
     STACK
         .try_with(|stack| (stack.current.get(), stack.below.get(), task_id(stack)))
-        .unwrap_or_else(|_| (ptr::null(), 0, IDS.fetch_add(1, Ordering::Relaxed)))
+        .unwrap_or_else(|_| (ptr::null(), 0, IDS.0.fetch_add(1, Ordering::Relaxed)))
 }
 
 #[inline(never)]
@@ -2583,8 +2700,9 @@ pub fn cool_before_park() {
 }
 
 /// Packed trim/cool generation counter: high 32 bits count hard trims ([`ask_spare_trim`]) and
-/// low 32 bits count non-unmapping cools ([`ask_spare_cool`]).
-static SPARE_TRIMS: AtomicU64 = AtomicU64::new(0);
+/// low 32 bits count non-unmapping cools ([`ask_spare_cool`]). Isolated on its own 128-byte cache
+/// line so worker idle polls in [`settle_spare`] never false-share with span-pool counters.
+static SPARE_TRIMS: Padded<AtomicU64> = Padded(AtomicU64::new(0));
 
 thread_local! {
     /// The last packed trim/cool generation this thread answered ([`settle_spare`]). `const`,
@@ -2597,14 +2715,14 @@ thread_local! {
 /// asks, since the shelves are charged to no task and an idle daemon's next task can wait for
 /// the page faults. It wakes nobody and waits for nobody.
 pub fn ask_spare_trim() {
-    SPARE_TRIMS.fetch_add(1u64 << 32, Ordering::Release);
+    SPARE_TRIMS.0.fetch_add(1u64 << 32, Ordering::Release);
 }
 
 /// Asks every thread to shed resident pages of its warm frame memory between phases without
 /// unmapping span reservations ([`cool_spare`] + [`cool_span_pool_shard`]).
 pub fn ask_spare_cool() {
     // Wrapping increment of the low 32-bit cool counter without carrying into the high 32 bits.
-    let _ = SPARE_TRIMS.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
+    let _ = SPARE_TRIMS.0.fetch_update(Ordering::Release, Ordering::Relaxed, |cur| {
         let hi = cur & !0xFFFF_FFFFu64;
         let lo = (cur & 0xFFFF_FFFFu64).wrapping_add(1) & 0xFFFF_FFFFu64;
         Some(hi | lo)
@@ -2616,7 +2734,7 @@ pub fn ask_spare_cool() {
 /// this worker's own span shard (`thread_span_shard()`) instead of scanning all 128 shards
 /// (`16,384` locks -> `1` uncontended lock per worker). Whether it trimmed or cooled.
 pub fn settle_spare() -> bool {
-    let asked = SPARE_TRIMS.load(Ordering::Acquire);
+    let asked = SPARE_TRIMS.0.load(Ordering::Acquire);
     let prev = match SPARE_TRIMMED.try_with(|done| done.replace(asked)) {
         Ok(prev) => prev,
         Err(_) => return false,
@@ -2911,5 +3029,71 @@ mod tests {
         let local = pool.local();
         let placed = local.as_arena().put_slice(&[1u32, 2, 3]);
         assert_eq!(&placed[..], &[1u32, 2, 3][..]);
+    }
+
+    #[test]
+    fn make_room_splices_reused_span_ahead_and_preserves_tail_and_rollback() {
+        let mut frame = Frame::with_reserve(256 << 20, Tag::Other).expect("a frame");
+        // Cycle 1: 3 chunks followed by 1 span (4 blocks total).
+        for _ in 0..3 {
+            let s = frame.alloc_slice_fill_with(1 << 20, |_| 0x11u8);
+            assert_eq!(s.len(), 1 << 20);
+        }
+        let s1 = frame.alloc_slice_fill_with(3 << 20, |_| 0x22u8);
+        assert_eq!(s1.len(), 3 << 20);
+        assert_eq!(frame.total_spans.get(), 1);
+        assert_eq!(frame.spans_ahead.get(), 0);
+
+        // Reset: cursor rewinds to chunk 0; the 1 span sits strictly ahead of current.
+        frame.reset();
+        assert_eq!(frame.spans_ahead.get(), 1);
+
+        // Cycle 2: take a small alloc in chunk 0, then request a 3 MiB span; the span must be
+        // reused and spliced right after chunk 0 (before chunks 1 and 2) so rollback never sees
+        // stale skipped chunks.
+        let marker = frame.mark();
+        let head = frame.alloc_slice_copy(&[1u64, 2, 3, 4]);
+        assert_eq!(head, &[1, 2, 3, 4]);
+        let after_head = frame.mark();
+        let big = frame.alloc_slice_fill_with(3 << 20, |i| (i & 0xff) as u8);
+        assert_eq!(big[(3 << 20) - 1], (((3usize << 20) - 1) & 0xff) as u8);
+        assert_eq!(frame.total_spans.get(), 1, "reused existing span without allocating another");
+        assert_eq!(frame.spans_ahead.get(), 0);
+
+        // Roll back past the span to `after_head`: span returns to `spans_ahead`.
+        frame.reset_to(after_head);
+        assert_eq!(frame.spans_ahead.get(), 1);
+        frame.reset_to(marker);
+        assert_eq!(frame.used(), 0);
+
+        // Trim down to 1 chunk from `tail` in O(released): releases the 2 trailing chunks and span.
+        frame.trim(CHUNK);
+        assert_eq!(frame.total_spans.get(), 0);
+        assert_eq!(frame.spans_ahead.get(), 0);
+        assert_eq!(frame.committed(), CHUNK);
+        assert_eq!(frame.first.get(), frame.tail.get());
+    }
+
+    #[test]
+    fn abandoned_telemetry_flows_to_tag_counters_and_flags_high_waste() {
+        let before = tag::snapshot().get(Tag::Fuzz);
+        let mut frame = Frame::with_reserve(64 << 20, Tag::Fuzz).expect("a frame");
+        let (mut a, mut b) = (
+            blaze_own::Vec::<u64, &Frame>::new_in(&frame),
+            blaze_own::Vec::<u64, &Frame>::new_in(&frame),
+        );
+        for i in 0..40_000u64 {
+            a.push(i);
+            b.push(!i);
+        }
+        drop((a, b));
+        let abandoned = frame.abandoned();
+        assert!(abandoned.bytes >= Abandoned::HIGH_WASTE_MIN_BYTES, "{abandoned}");
+        assert!(frame.waste_bps() >= Abandoned::HIGH_WASTE_BPS, "bps={}", frame.waste_bps());
+        assert!(frame.has_high_waste());
+        frame.reset();
+        let after = tag::snapshot().get(Tag::Fuzz);
+        assert!(after.grow_abandons - before.grow_abandons >= abandoned.growths);
+        assert!(after.grow_abandoned - before.grow_abandoned >= abandoned.bytes);
     }
 }

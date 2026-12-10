@@ -65,17 +65,21 @@ struct Large {
     region: ManuallyDrop<Region>,
 }
 
+/// 128-byte cache-line padded wrapper isolating hot shared `Arena` atomics across cores (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 /// Memory for one request, shared by its tasks. Allocate through [`Arena::local`].
 pub struct Arena {
     tag: Tag,
     /// The chunk blocks are handed out of and its next block, packed.
-    current: AtomicU64,
+    current: Padded<AtomicU64>,
     /// Every chunk the arena holds, linked through the chunks' link table.
     held: Stack,
     /// Regions of allocations bigger than a chunk.
     large: AtomicPtr<Large>,
     held_bytes: AtomicUsize,
-    allocated: AtomicUsize,
+    allocated: Padded<AtomicUsize>,
 }
 
 // SAFETY: every shared field is atomic; the chunks and regions it holds are reached only
@@ -89,11 +93,11 @@ impl Arena {
     pub const fn new(tag: Tag) -> Arena {
         Arena {
             tag,
-            current: AtomicU64::new(NO_CHUNK),
+            current: Padded(AtomicU64::new(NO_CHUNK)),
             held: Stack::new(),
             large: AtomicPtr::new(ptr::null_mut()),
             held_bytes: AtomicUsize::new(0),
-            allocated: AtomicUsize::new(0),
+            allocated: Padded(AtomicUsize::new(0)),
         }
     }
 
@@ -118,19 +122,28 @@ impl Arena {
 
     /// Bytes its locals took in blocks and large regions.
     pub fn allocated(&self) -> usize {
-        self.allocated.load(Ordering::Relaxed)
+        self.allocated.0.load(Ordering::Relaxed)
     }
 
     /// `n` contiguous blocks (`n <= BLOCKS`): from the current chunk if it has room, else
-    /// from a chunk taken for them, which becomes current.
+    /// from a chunk taken for them, which becomes current only when it leaves more free blocks
+    /// than the existing current chunk (so a large multi-block or full-chunk take never evicts a
+    /// mostly-empty current chunk and abandons up to 1.94 MiB of unused blocks).
     fn blocks(&self, n: u32) -> Result<NonNull<u8>, MemError> {
         debug_assert!((1..=BLOCKS).contains(&n));
-        let mut current = self.current.load(Ordering::Acquire);
+        if n == BLOCKS {
+            let fresh = chunks::take(self.tag)?;
+            self.held.push(fresh.index(), &ChunkLinks);
+            self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
+            self.taken(CHUNK);
+            return Ok(fresh.ptr());
+        }
+        let mut current = self.current.0.load(Ordering::Acquire);
         loop {
             let chunk = (current >> 32) as u32;
             let next = current as u32;
             if chunk != NONE && next + n <= BLOCKS {
-                match self.current.compare_exchange_weak(
+                match self.current.0.compare_exchange_weak(
                     current,
                     pack(chunk, next + n),
                     Ordering::AcqRel,
@@ -148,8 +161,26 @@ impl Arena {
                 }
             }
             let fresh = chunks::take(self.tag)?;
-            match self.current.compare_exchange(
-                current,
+            // Re-read `current` after `chunks::take` so concurrent refills are accounted for:
+            // if `current` still holds at least as many free blocks (`BLOCKS - latest_next`) as
+            // `fresh` would leave (`BLOCKS - n`), keep `current` intact for smaller refills instead
+            // of overwriting it and stranding its unused tail.
+            let latest = self.current.0.load(Ordering::Acquire);
+            let latest_chunk = (latest >> 32) as u32;
+            let latest_next = latest as u32;
+            if latest_chunk != NONE && latest_next + n <= BLOCKS {
+                chunks::give(fresh, self.tag);
+                current = latest;
+                continue;
+            }
+            if latest_chunk != NONE && n >= latest_next {
+                self.held.push(fresh.index(), &ChunkLinks);
+                self.held_bytes.fetch_add(CHUNK, Ordering::Relaxed);
+                self.taken(n as usize * BLOCK);
+                return Ok(fresh.ptr());
+            }
+            match self.current.0.compare_exchange(
+                latest,
                 pack(fresh.index(), n),
                 Ordering::AcqRel,
                 Ordering::Acquire,
@@ -170,7 +201,7 @@ impl Arena {
     }
 
     fn taken(&self, bytes: usize) {
-        self.allocated.fetch_add(bytes, Ordering::Relaxed);
+        self.allocated.0.fetch_add(bytes, Ordering::Relaxed);
         tag::allocated(self.tag, bytes);
     }
 
@@ -248,7 +279,7 @@ impl Arena {
             drop(region);
             node = next;
         }
-        *self.current.get_mut() = NO_CHUNK;
+        *self.current.0.get_mut() = NO_CHUNK;
         *self.held_bytes.get_mut() = 0;
     }
 }
@@ -315,10 +346,13 @@ impl<'a> ArenaLocal<'a> {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         if let Some(block) = NonNull::new(self.block.get()) {
-            let at = block.as_ptr() as usize + self.used.get();
-            let from = crate::align::align_up(at, layout.align()) - block.as_ptr() as usize;
-            let end = from + layout.size();
-            if end <= BLOCK {
+            let base = block.as_ptr() as usize;
+            let at = base + self.used.get();
+            if let Some(aligned) = crate::align::checked_align_up(at, layout.align())
+                && let Some(from) = aligned.checked_sub(base)
+                && let Some(end) = from.checked_add(layout.size())
+                && end <= BLOCK
+            {
                 self.used.set(end);
                 return Ok(offset(block, from));
             }
@@ -388,8 +422,16 @@ impl<'a> ArenaLocal<'a> {
     #[track_caller]
     pub fn alloc_slice_copy<T: Copy>(&self, values: &[T]) -> &'a mut [T] {
         let slots = self.alloc_uninit_slice::<T>(values.len());
-        for (slot, value) in slots.iter_mut().zip(values) {
-            slot.write(*value);
+        if !values.is_empty() {
+            // SAFETY: `slots` is freshly allocated, aligned for `T`, and disjoint from `values`,
+            // with room for `values.len()` elements; copying `Copy` values initializes every slot.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    values.as_ptr(),
+                    slots.as_mut_ptr().cast::<T>(),
+                    values.len(),
+                );
+            }
         }
         // SAFETY: every element was just written.
         unsafe { slots.assume_init_mut() }
@@ -432,10 +474,13 @@ impl<'a> ArenaLocal<'a> {
     }
 
     /// Whether `[ptr, ptr + size)` is in the local block and ends where its free part begins.
+    #[inline]
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
         let block = self.block.get() as usize;
         let at = ptr.as_ptr() as usize;
-        block != 0 && at >= block && at + size == block + self.used.get()
+        block != 0
+            && at >= block
+            && (block + self.used.get()).checked_sub(size) == Some(at)
     }
 
     /// The offset of `ptr`, the top allocation, in the local block.
@@ -536,9 +581,10 @@ unsafe impl Allocator for ArenaLocal<'_> {
     ) -> Result<NonNull<[u8]>, AllocError> {
         if self.is_top(ptr, old.size())
             && ptr.as_ptr().align_offset(new.align()) == 0
-            && self.offset_in_block(ptr) + new.size() <= BLOCK
+            && let Some(end) = self.offset_in_block(ptr).checked_add(new.size())
+            && end <= BLOCK
         {
-            self.used.set(self.offset_in_block(ptr) + new.size());
+            self.used.set(end);
             return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
         }
         let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
