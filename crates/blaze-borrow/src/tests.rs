@@ -4403,3 +4403,663 @@ fn wave19b_nested_two_level_erased_norm_matches_map_opaque_fold_clause() {
         "NEGATIVE CONTROL: mismatched output type G: FnMut<(u8,)> must still refuse Unselected: {res_bad:?}"
     );
 }
+
+/// Wave 22C (`zerovec@0.11.9` + `clap_builder@4.6.10`):
+/// 1. `assoc_clauses` with only a trait bound (`type ULE: Ule;` where `trait Ule: 'static`)
+///    must still elaborate supertrait outlives bounds (not short-circuit when no direct `: 'r`).
+/// 2. `owner.clauses()` with `where <T as Factory>::Parser: TypedParser` (`trait TypedParser: 'static`)
+///    must elaborate supertrait outlives bounds when slots match (`alias_side_eq`).
+/// 3. NEGATIVE CONTROL: `<T as Tr<'a>>::A: StaticTrait` MUST NOT prove `<T as Tr<'b>>::A: 'static`
+///    when `'a != 'b` (slot mismatch).
+#[test]
+fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
+    const T_AS_ULE: ItemKey = ItemKey(0x22C01);
+    const T_ULE: ItemKey = ItemKey(0x22C02);
+    const T_NO_STATIC: ItemKey = ItemKey(0x22C03);
+    const T_LIFED: ItemKey = ItemKey(0x22C04);
+    const F_NEED_STATIC: ItemKey = ItemKey(0x22C05);
+    let ule_nm = Name::of("ULE");
+    let a_nm = Name::of("A");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+    let p0_ule = t.alias(T_AS_ULE, ule_nm, &[p0]);
+    let ex_p0_ule_is_ule = t.extrait(T_ULE, &[p0_ule]);
+    let ex_p0_ule_no_st = t.extrait(T_NO_STATIC, &[p0_ule]);
+    let p0_lifed_a = t.alias(T_LIFED, a_nm, &[p0]);
+    let ex_lifed_a_is_ule = t.extrait(T_ULE, &[p0_lifed_a]);
+
+    let facts = Facts::default()
+        .trait_(T_AS_ULE, 0)
+        .trait_(T_ULE, 0)
+        .trait_(T_NO_STATIC, 0)
+        .trait_(T_LIFED, 1)
+        .alias(T_AS_ULE, ule_nm, 0)
+        .alias(T_LIFED, a_nm, 1);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    // `trait Ule: 'static` -> clause `[Param(0): 'static]`
+    let c_ule_static = regions::RegionCol::lay(t.t.view(), p0, &facts, NONE, alloc()).expect("lay ule_static");
+    let ule_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_ule_static),
+        outlives: Some(Region::Static),
+    }];
+    // `type ULE: Ule;` (NO direct `outlives.is_some()` clause!)
+    let c_assoc_ule = regions::RegionCol::lay(t.t.view(), ex_p0_ule_is_ule, &facts, NONE, alloc()).expect("lay assoc_ule");
+    let assoc_ule_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_assoc_ule),
+        outlives: None,
+    }];
+    // `type ULE: NoStatic;`
+    let c_assoc_nost = regions::RegionCol::lay(t.t.view(), ex_p0_ule_no_st, &facts, NONE, alloc()).expect("lay assoc_nost");
+    let assoc_nost_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_assoc_nost),
+        outlives: None,
+    }];
+
+    struct SuperSel<'a> {
+        ule_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        assoc_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+    }
+    impl<'a> Selected for SuperSel<'a> {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+        }
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_ULE, 0, self.ule_views)
+        }
+        fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
+            clauses_if(trait_ == T_AS_ULE && name == Name::of("ULE") && !self.assoc_views.is_empty(), 0, self.assoc_views)
+        }
+        absent!(opaque_clauses, rpitit_target);
+    }
+
+    // Callee: `fn need_static<X: 'static>(_x: X)`
+    let callee_params = params(0, &[]);
+    let callee_inputs = [ty(p0, NONE)];
+    let callee_clauses = [ClauseIn::TypeOutlives { subject: ty(p0, NONE), region: Region::Static }];
+    let sig = Sig {
+        item: F_NEED_STATIC,
+        params: ParamsView::of(&callee_params),
+        inputs: &callee_inputs,
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    // 1. POSITIVE (`zerovec`): `assoc_clauses` has ONLY `type ULE: Ule` (no direct `: 'static`).
+    //    `need_static::<T::ULE>` must succeed WITHOUT demanding `ρ_T: 'static` (`Own::default()` maps param 0 -> Origin(20)).
+    let sel_assoc_ok = SuperSel { ule_views: &ule_views, assoc_views: &assoc_ule_views };
+    let own_default = Own::default();
+    let (res1, rec1) = run(
+        &cols,
+        &sel_assoc_ok,
+        &own_default,
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0_ule, 0, 0)] },
+        &[arg(p0_ule, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res1, Ok(()), "POSITIVE (zerovec): assoc trait-only bound `type ULE: Ule` must prove ULE: 'static: {res1:?}");
+    assert!(rec1.statics.is_empty(), "POSITIVE (zerovec): must NOT require ρ_T: 'static: statics={:?}", rec1.statics);
+
+    // 1b. NEGATIVE CONTROL (`zerovec`): `type ULE: NoStatic` MUST still fall through and require `ρ_T(20): 'static`.
+    let sel_assoc_bad = SuperSel { ule_views: &ule_views, assoc_views: &assoc_nost_views };
+    let (res1b, rec1b) = run(
+        &cols,
+        &sel_assoc_bad,
+        &own_default,
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0_ule, 0, 0)] },
+        &[arg(p0_ule, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res1b, Ok(()));
+    assert!(
+        rec1b.statics.contains(&20),
+        "NEGATIVE CONTROL: without 'static supertrait, must require ρ_T(20): 'static, got {:?}",
+        rec1b.statics
+    );
+
+    // 2. POSITIVE (`clap_builder`): `owner.clauses()` has `where T::ULE: Ule` (with no assoc_clauses).
+    let sel_no_assoc = SuperSel { ule_views: &ule_views, assoc_views: &[] };
+    struct ClausesOwn<'a> {
+        clauses: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        univs: &'a [(Region, Origin)],
+    }
+    impl Owner for ClausesOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, r: Region) -> Option<Origin> {
+            self.univs.iter().find(|&&(k, _)| k == r).map(|&(_, o)| o)
+        }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(50)) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn clauses(&self) -> &[blaze_typeck::region_facts::ClauseView<'_>] { self.clauses }
+    }
+    let own_clap = ClausesOwn { clauses: &assoc_ule_views, univs: &[] };
+    let (res2, rec2) = run(
+        &cols,
+        &sel_no_assoc,
+        &own_clap,
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0_ule, 0, 0)] },
+        &[arg(p0_ule, 0, 0)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res2, Ok(()), "POSITIVE (clap_builder): owner clause `T::ULE: Ule` must prove T::ULE: 'static: {res2:?}");
+    assert!(rec2.statics.is_empty(), "POSITIVE (clap_builder): must NOT require ρ_T: 'static: {:?}", rec2.statics);
+
+    // 3. NEGATIVE CONTROL (slot soundness): owner clause `<T as Lifed<'a>>::A: Ule` (slot `'a` = Param(0) = Origin(0))
+    //    MUST NOT prove `<T as Lifed<'b>>::A: 'static` (slot `'b` = Origin(1)).
+    let c_lifed_a = regions::RegionCol::lay(t.t.view(), ex_lifed_a_is_ule, &facts, &[Region::Param(0)], alloc()).expect("lay lifed_a");
+    let lifed_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_lifed_a),
+        outlives: None,
+    }];
+    let own_lifed = ClausesOwn {
+        clauses: &lifed_views,
+        univs: &[(Region::Param(0), Origin(0)), (Region::Param(1), Origin(1))],
+    };
+    let (res3, rec3) = run(
+        &cols,
+        &sel_no_assoc,
+        &own_lifed,
+        2,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0_lifed_a, 1, 1)] },
+        &[arg(p0_lifed_a, 1, 1)],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res3, Ok(()));
+    assert!(
+        rec3.statics.contains(&1) && rec3.statics.contains(&50),
+        "NEGATIVE CONTROL: `<T as Lifed<'a>>::A: Ule` must NOT prove `<T as Lifed<'b>>::A: 'static`; statics={:?}",
+        rec3.statics
+    );
+}
+
+/// Wave 22C (`toml@1.2.3` `DeArray::index`): RFC 1214 implied bound `&'a <I as SliceIndex<[Val<'i>]>>::Output`
+/// in `owner.sig()` proves `<I as SliceIndex<[Val<'o2>]>>::Output: 'o1` by emitting invariant slot
+/// congruence `'o2 == 'i` and `'a: 'o1` when `I` has no `: 'static` clause.
+///
+/// Negative control: verifies BOTH directions of congruence (`'i: 'o2` AND `'o2: 'i`) and `'a: 'o1`
+/// are emitted so a mismatched lifetime `'j` cannot sneak past borrowck.
+#[test]
+fn wave22c_toml_alias_implied_bound_emits_slot_congruence() {
+    const T_SLICE_IDX: ItemKey = ItemKey(0x22C10);
+    const A_VAL: ItemKey = ItemKey(0x22C11);
+    const F_INDEX: ItemKey = ItemKey(0x22C12);
+    let out_nm = Name::of("Output");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+    let val = t.adt(A_VAL, &[]);
+    let alias_out = t.alias(T_SLICE_IDX, out_nm, &[p0, val]);
+    let ref_alias_out = t.r(alias_out);
+    let owner_fn_sig = t.fnptr(&[ref_alias_out]);
+
+    let facts = Facts::default()
+        .adt(A_VAL, 1, &[Variance::Co])
+        .trait_(T_SLICE_IDX, 0)
+        .alias(T_SLICE_IDX, out_nm, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    struct TomlOwn<'a> {
+        sig_ty: PTy,
+        sig_col: &'a [Region],
+    }
+    impl Owner for TomlOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, r: Region) -> Option<Origin> {
+            match r {
+                Region::Param(0) => Some(Origin(10)), // 'i
+                Region::Param(1) => Some(Origin(11)), // 'a
+                _ => None,
+            }
+        }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(50)) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn sig(&self) -> Option<Typed<'_>> { Some(Typed { ty: self.sig_ty, col: self.sig_col }) }
+    }
+    const SIG_COL: &[Region] = &[Region::Param(1), Region::Param(0)];
+    let own = TomlOwn { sig_ty: owner_fn_sig, sig_col: SIG_COL };
+
+    struct Unsel;
+    impl Selected for Unsel {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let callee_params = params(1, &[]);
+    let callee_clauses = [ClauseIn::TypeOutlives { subject: ty(p0, NONE), region: Region::Param(0) }];
+    let sig = Sig {
+        item: F_INDEX,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    let (res, rec) = run(
+        &cols,
+        &Unsel,
+        &own,
+        2,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: range(0, 1), types: &[arg(alias_out, 1, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res, Ok(()), "POSITIVE (toml): RFC 1214 implied bound must discharge Output: 'o1: {res:?}");
+    assert!(!reach(&rec, 50).contains(&0), "POSITIVE (toml): must NOT demand ρ_I: 'o1: subsets={:?}", rec.subsets);
+    assert!(
+        reach(&rec, 10).contains(&1) && reach(&rec, 1).contains(&10),
+        "SOUNDNESS: must emit invariant congruence 'i(10) == 'o2(1): subsets={:?}",
+        rec.subsets
+    );
+    assert!(
+        reach(&rec, 11).contains(&0),
+        "SOUNDNESS: must emit implied bound 'a(11): 'o1(0): subsets={:?}",
+        rec.subsets
+    );
+}
+
+/// Wave 22C (`winnow@1.0.5` `TokenSlice::offset_from`): pairing two unbound impl lifetime
+/// parameters across a nested impl header (`impl<'a, 'b> Offset<<Tok<'a> as Stream>::Checkpoint>
+/// for Tok<'b>`) bridges them through a fresh existential origin instead of failing `Unconstrained`,
+/// while STILL enforcing impl where-clauses (`'a: 'b`) on the bridged origin.
+#[test]
+fn wave22c_winnow_unbound_unbound_impl_header_bridges_existentially() {
+    const T_STREAM: ItemKey = ItemKey(0x22C20);
+    const T_OFFSET: ItemKey = ItemKey(0x22C21);
+    const I_STREAM: ItemKey = ItemKey(0x22C22);
+    const I_OFFSET: ItemKey = ItemKey(0x22C23);
+    const A_TOK: ItemKey = ItemKey(0x22C24);
+    const A_CP: ItemKey = ItemKey(0x22C25);
+    const F_OFFSET: ItemKey = ItemKey(0x22C26);
+    let cp_nm = Name::of("Checkpoint");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+    let p1 = t.param(1);
+    let tok = t.adt(A_TOK, &[]);
+    let cp = t.adt(A_CP, &[]);
+    let tok_cp = t.alias(T_STREAM, cp_nm, &[tok]);
+    let hdr_stream = t.extrait(T_STREAM, &[tok]);
+    let hdr_offset = t.extrait(T_OFFSET, &[tok, tok_cp]);
+    let call_clause = t.extrait(T_OFFSET, &[p0, p1]);
+
+    let facts = Facts::default()
+        .adt(A_TOK, 1, &[Variance::Co])
+        .adt(A_CP, 1, &[Variance::Co])
+        .trait_(T_STREAM, 0)
+        .trait_(T_OFFSET, 0)
+        .alias(T_STREAM, cp_nm, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    const R0: &[Region] = &[Region::Param(0)];
+    const R1_R0: &[Region] = &[Region::Param(1), Region::Param(0)];
+
+    struct WinnowSel<'a> {
+        hdr_stream: PTy,
+        hdr_offset: PTy,
+        cp: PTy,
+        offset_outlives: &'a [(Region, Region)],
+    }
+    impl Selected for WinnowSel<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            if ask.trait_ == T_STREAM {
+                Selection::Impl {
+                    head: ImplHead { imp: I_STREAM, lifetimes: 1, types: 0, trait_ref: ty(self.hdr_stream, R0) },
+                    value: Some(ImplValue { value: ty(self.cp, R0), gat_lifetimes: 0 }),
+                }
+            } else if ask.trait_ == T_OFFSET {
+                Selection::Impl {
+                    head: ImplHead { imp: I_OFFSET, lifetimes: 2, types: 0, trait_ref: ty(self.hdr_offset, R1_R0) },
+                    value: None,
+                }
+            } else {
+                Selection::Not(NotSelected::Unanswered)
+            }
+        }
+        fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            if imp == I_OFFSET {
+                Ok(ImplWhere { params: self.offset_outlives, outlives: &[], views: &[] })
+            } else {
+                Ok(ImplWhere::NONE)
+            }
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let callee_params = params(0, &[]);
+    let callee_clauses = [ClauseIn::TraitOf { trait_ref: ty(call_clause, NONE), binders: 0 }];
+    let sig = Sig {
+        item: F_OFFSET,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    let sel_ok = WinnowSel { hdr_stream, hdr_offset, cp, offset_outlives: &[] };
+    let (res_ok, _) = run(
+        &cols,
+        &sel_ok,
+        &Own::default(),
+        2,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(tok, 0, 1), arg(cp, 1, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ok, Ok(()), "POSITIVE (winnow): nested unbound impl lifetimes must bridge existentially: {res_ok:?}");
+
+    let sel_bound = WinnowSel { hdr_stream, hdr_offset, cp, offset_outlives: &[(Region::Param(0), Region::Param(1))] };
+    let (res_b, rec_b) = run(
+        &cols,
+        &sel_bound,
+        &Own::default(),
+        2,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(tok, 0, 1), arg(cp, 1, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_b, Ok(()));
+    assert!(
+        reach(&rec_b, 1).contains(&0),
+        "NEGATIVE CONTROL (winnow): bridged 'a: 'b must constrain cp origin(1) to outlive tok origin(0): subsets={:?}",
+        rec_b.subsets
+    );
+}
+
+/// Wave 22C (`group@0.14.0` `mul_by_generator`): supertrait elaboration visited set MUST include
+/// the trait arguments (`erased_side_hash(cur_trait)`) so visiting `ScalarMul<Self::Scalar>` does
+/// NOT skip `ScalarMulOwned<Self::Scalar> -> for<'r> ScalarMul<&'r Self::Scalar>`.
+#[test]
+fn wave22c_group_supertrait_elaboration_distinguishes_trait_args() {
+    const T_GROUP: ItemKey = ItemKey(0x22C30);
+    const T_SMUL: ItemKey = ItemKey(0x22C31);
+    const T_SMUL_OWNED: ItemKey = ItemKey(0x22C32);
+    const T_MUL: ItemKey = ItemKey(0x22C33);
+    const F_MUL: ItemKey = ItemKey(0x22C34);
+    let scalar_nm = Name::of("Scalar");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0);
+    let p1 = t.param(1);
+    let scalar = t.alias(T_GROUP, scalar_nm, &[p0]);
+    let ref_scalar = t.r(scalar);
+    let ref_p1 = t.r(p1);
+
+    let g_smul_val = t.extrait(T_SMUL, &[p0, scalar]);
+    let g_smul_owned = t.extrait(T_SMUL_OWNED, &[p0, scalar]);
+    let owned_to_ref = t.extrait(T_SMUL, &[p0, ref_p1]);
+    let smul_to_mul = t.extrait(T_MUL, &[p0, p1]);
+    let self_group = t.extrait(T_GROUP, &[p0]);
+    let callee_mul = t.extrait(T_MUL, &[p0, p1]);
+
+    let facts = Facts::default()
+        .trait_(T_GROUP, 0)
+        .trait_(T_SMUL, 0)
+        .trait_(T_SMUL_OWNED, 0)
+        .trait_(T_MUL, 0)
+        .alias(T_GROUP, scalar_nm, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let c_g_smul = regions::RegionCol::lay(t.t.view(), g_smul_val, &facts, NONE, alloc()).expect("lay g_smul");
+    let c_g_owned = regions::RegionCol::lay(t.t.view(), g_smul_owned, &facts, NONE, alloc()).expect("lay g_owned");
+    let group_views_both = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_smul), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_owned), outlives: None },
+    ];
+    let group_views_only_val = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_g_smul), outlives: None },
+    ];
+    let c_owned_ref = regions::RegionCol::lay(t.t.view(), owned_to_ref, &facts, &[Region::Late { binder: 0, var: 0 }], alloc()).expect("lay owned_ref");
+    let owned_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 1, col: blaze_typeck::region_facts::ColView::of(&c_owned_ref), outlives: None },
+    ];
+    let c_smul_mul = regions::RegionCol::lay(t.t.view(), smul_to_mul, &facts, NONE, alloc()).expect("lay smul_mul");
+    let smul_views = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_smul_mul), outlives: None },
+    ];
+
+    struct GroupSel<'a> {
+        group_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        owned_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        smul_views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+    }
+    impl Selected for GroupSel<'_> {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+        }
+        fn trait_clauses(&self, trait_: ItemKey) -> crate::inst::Clauses<'_> {
+            if trait_ == T_GROUP {
+                clauses_if(true, 0, self.group_views)
+            } else if trait_ == T_SMUL_OWNED {
+                clauses_if(true, 0, self.owned_views)
+            } else {
+                clauses_if(trait_ == T_SMUL, 0, self.smul_views)
+            }
+        }
+        absent!(assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let c_owner = regions::RegionCol::lay(t.t.view(), self_group, &facts, NONE, alloc()).expect("lay self_group");
+    let owner_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_owner),
+        outlives: None,
+    }];
+    struct GroupOwn<'a>(&'a [blaze_typeck::region_facts::ClauseView<'a>]);
+    impl Owner for GroupOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(50)) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn clauses(&self) -> &[blaze_typeck::region_facts::ClauseView<'_>] { self.0 }
+    }
+
+    let callee_params = params(0, &[]);
+    let callee_clauses = [ClauseIn::TraitOf { trait_ref: ty(callee_mul, NONE), binders: 0 }];
+    let sig = Sig {
+        item: F_MUL,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    let sel_ok = GroupSel { group_views: &group_views_both, owned_views: &owned_views, smul_views: &smul_views };
+    let (res_ok, _) = run(
+        &cols,
+        &sel_ok,
+        &GroupOwn(&owner_views),
+        1,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(ref_scalar, 0, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ok, Ok(()), "POSITIVE (group): must elaborate second ScalarMul<&'r Scalar> instantiation: {res_ok:?}");
+
+    let sel_bad = GroupSel { group_views: &group_views_only_val, owned_views: &owned_views, smul_views: &smul_views };
+    let (res_bad, _) = run(
+        &cols,
+        &sel_bad,
+        &GroupOwn(&owner_views),
+        1,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0), arg(ref_scalar, 0, 1)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_bad, Err(Refused::Unselected { trait_, .. }) if trait_ == T_MUL),
+        "NEGATIVE CONTROL (group): without ScalarMulOwned, Mul<&Scalar> must refuse Unselected: {res_bad:?}"
+    );
+}
+
+/// Wave 22C (`indicatif@0.18.6` `wrap_iter`): `impl<S, T: Iterator<Item = S>> ProgressIterator for T`
+/// called with rigid `It: Iterator` treats `T::Item == S` as a tautological existential witness ONLY
+/// when `S` is unbound, absent from all other impl clauses, and absent from any returned assoc value,
+/// while still proving `T: Iterator`.
+///
+/// Negative control: when `S` ALSO appears in `where S: 'static`, the impl MUST NOT skip `T::Item == S`.
+#[test]
+fn wave22c_indicatif_unused_existential_proj_witness_soundness() {
+    const T_ITER: ItemKey = ItemKey(0x22C40);
+    const T_PROG: ItemKey = ItemKey(0x22C41);
+    const I_PROG: ItemKey = ItemKey(0x22C42);
+    const F_WRAP: ItemKey = ItemKey(0x22C43);
+    let item_nm = Name::of("Item");
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p0 = t.param(0); // S in impl; It in caller
+    let p1 = t.param(1); // T in impl
+    let hdr_prog = t.extrait(T_PROG, &[p1]);
+    let w_t_iter = t.extrait(T_ITER, &[p1]);
+    let w_t_item_s = t.exproj(T_ITER, item_nm, &[p1], p0);
+    let call_prog = t.extrait(T_PROG, &[p0]);
+    let own_it_iter = t.extrait(T_ITER, &[p0]);
+
+    let facts = Facts::default()
+        .trait_(T_ITER, 0)
+        .trait_(T_PROG, 0)
+        .alias(T_ITER, item_nm, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+
+    let c_w_iter = regions::RegionCol::lay(t.t.view(), w_t_iter, &facts, NONE, alloc()).expect("lay w_iter");
+    let c_w_proj = regions::RegionCol::lay(t.t.view(), w_t_item_s, &facts, NONE, alloc()).expect("lay w_proj");
+    let c_w_s_static = regions::RegionCol::lay(t.t.view(), p0, &facts, NONE, alloc()).expect("lay w_s_static");
+    let views_unused_s = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_iter), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_proj), outlives: None },
+    ];
+    let views_used_s = [
+        blaze_typeck::region_facts::ClauseView { nth: 0, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_iter), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 1, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_proj), outlives: None },
+        blaze_typeck::region_facts::ClauseView { nth: 2, binders: 0, col: blaze_typeck::region_facts::ColView::of(&c_w_s_static), outlives: Some(Region::Static) },
+    ];
+    let outlives_used_s = [Outlives::Type { clause: 2, region: Region::Static }];
+
+    struct IndSel<'a> {
+        hdr_prog: PTy,
+        views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+        outlives: &'a [Outlives],
+    }
+    impl Selected for IndSel<'_> {
+        fn select(&self, ask: Ask) -> Selection<'_> {
+            if ask.trait_ == T_PROG {
+                Selection::Impl {
+                    head: ImplHead { imp: I_PROG, lifetimes: 0, types: 2, trait_ref: ty(self.hdr_prog, NONE) },
+                    value: None,
+                }
+            } else {
+                Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+            }
+        }
+        fn impl_where(&self, imp: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            if imp == I_PROG {
+                Ok(ImplWhere { params: &[], outlives: self.outlives, views: self.views })
+            } else {
+                Ok(ImplWhere::NONE)
+            }
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+
+    let c_own_iter = regions::RegionCol::lay(t.t.view(), own_it_iter, &facts, NONE, alloc()).expect("lay own_iter");
+    let own_views = [blaze_typeck::region_facts::ClauseView {
+        nth: 0,
+        binders: 0,
+        col: blaze_typeck::region_facts::ColView::of(&c_own_iter),
+        outlives: None,
+    }];
+    struct IndOwn<'a>(&'a [blaze_typeck::region_facts::ClauseView<'a>]);
+    impl Owner for IndOwn<'_> {
+        fn item(&self) -> ItemKey { OWNER }
+        fn universal(&self, _: Region) -> Option<Origin> { None }
+        fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(50)) }
+        fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
+        fn body_params(&self, _: PTy) -> Option<&[u32]> { None }
+        fn clauses(&self) -> &[blaze_typeck::region_facts::ClauseView<'_>] { self.0 }
+    }
+
+    let callee_params = params(0, &[]);
+    let callee_clauses = [ClauseIn::TraitOf { trait_ref: ty(call_prog, NONE), binders: 0 }];
+    let sig = Sig {
+        item: F_WRAP,
+        params: ParamsView::of(&callee_params),
+        inputs: &[],
+        output: ty(unit, NONE),
+        clauses: &callee_clauses,
+    };
+
+    let sel_ok = IndSel { hdr_prog, views: &views_unused_s, outlives: &[] };
+    let (res_ok, _) = run(
+        &cols,
+        &sel_ok,
+        &IndOwn(&own_views),
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert_eq!(res_ok, Ok(()), "POSITIVE (indicatif): unused existential S in `T: Iterator<Item = S>` must pass: {res_ok:?}");
+
+    let (res_no_iter, _) = run(
+        &cols,
+        &sel_ok,
+        &IndOwn(&[]),
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_no_iter, Err(Refused::Unselected { trait_, .. }) if trait_ == T_ITER),
+        "NEGATIVE CONTROL 1: missing `It: Iterator` must still refuse Unselected: {res_no_iter:?}"
+    );
+
+    let sel_used = IndSel { hdr_prog, views: &views_used_s, outlives: &outlives_used_s };
+    let (res_used, _) = run(
+        &cols,
+        &sel_used,
+        &IndOwn(&own_views),
+        0,
+        Callee::Fn(sig),
+        GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0, 0, 0)] },
+        &[],
+        arg(unit, 0, 0),
+    );
+    assert!(
+        matches!(res_used, Err(Refused::Unselected { trait_, .. }) if trait_ == T_ITER),
+        "NEGATIVE CONTROL 2: constrained S (`S: 'static`) must NOT skip `T: Iterator<Item = S>`: {res_used:?}"
+    );
+}

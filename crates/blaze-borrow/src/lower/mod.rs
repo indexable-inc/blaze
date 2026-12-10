@@ -4186,7 +4186,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 PNode::Param(p) => {
                     if let Some(ra) = ref_at {
                         let outer = self.origs[(start + ra) as usize];
-                        if !self.param_implied.contains(&(p, outer)) {
+                        if self.inner_bound_origs.scan_for(&outer).is_none() && !self.param_implied.contains(&(p, outer)) {
                             self.param_implied.push((p, outer));
                         }
                     }
@@ -4201,7 +4201,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                     }
                 }
                 PNode::Adt(k, l) => {
-                    let mut off = at + self.adt_facts(k, e)?.lifetimes;
+                    let adt = self.adt_facts(k, e)?;
+                    let lifetimes = adt.lifetimes;
+                    self.adt_implied_param_bounds(k, l, start + at, lifetimes, adt.is_enum, e)?;
+                    let mut off = at + lifetimes;
                     for &x in self.list(l, e)? {
                         stack.push((x, off, ref_at));
                         off += self.npos(x, e)?;
@@ -5026,9 +5029,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     }
 
     /// Whether erased argument list `want` (in `heads`) structurally matches `row_args` (in
-    /// `self.tys`). An unnormalized `Alias`, `Param`, or `Infer` on either side does not prove a
-    /// mismatch (returns `true` for that position so the caller falls back to `RowsDisagree` if
-    /// ambiguous).
+    /// `self.tys`). Both sides share the body owner's rigid type-parameter numbering (`Param(p)`
+    /// matches only `Param(p)` via `head_eq`); an unnormalized `Alias` or `Infer` on either side
+    /// does not prove a mismatch (returns `true` for that position so the caller falls back to
+    /// `RowsDisagree` if ambiguous).
     fn sig_args_match(&self, heads: &crate::Columns<'_>, want: &[PTy], row_args: List) -> bool {
         use crate::RegionTypes;
         let Ok(rargs) = self.tys.list(row_args) else { return false };
@@ -5048,7 +5052,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 return false;
             }
             let (Ok(na), Ok(nb)) = (heads.node(a), self.tys.node(b)) else { return false };
-            if matches!(na, PNode::Alias { .. } | PNode::Param(_) | PNode::Infer) || matches!(nb, PNode::Alias { .. } | PNode::Param(_) | PNode::Infer) {
+            if matches!(na, PNode::Alias { .. } | PNode::Infer) || matches!(nb, PNode::Alias { .. } | PNode::Infer) {
                 continue;
             }
             if matches!(na, PNode::ConstValue { .. } | PNode::ConstParam(_)) && matches!(nb, PNode::ConstValue { .. } | PNode::ConstParam(_)) {

@@ -266,6 +266,16 @@ pub fn ask_rustc_probe<'a>(
             let subject = facts::subject(&facts::Fact::RustcVersion { verbose }, alloc);
             Reply { code: 0, stdout: probe::version(verbose, host, alloc), stderr: String::new_in(alloc), answered: true, subject }
         }
+        Ok(Ask::Print { what: "target-features", target }) => {
+            let eff = target.unwrap_or(host);
+            match probe::target_features(eff, alloc) {
+                Some(stdout) => {
+                    let subject = facts::subject(&facts::Fact::RustcPrintTargetFeatures { target }, alloc);
+                    Reply { code: 0, stdout, stderr: String::new_in(alloc), answered: true, subject }
+                }
+                None => refuse_rustc_probe(args, &["`--print target-features` for `", eff, "` is not in the pinned feature table"], alloc),
+            }
+        }
         Ok(Ask::Print { what, .. }) => {
             refuse_rustc_probe(args, &["`--print ", what, "` is not answered by the keyed probe table"], alloc)
         }

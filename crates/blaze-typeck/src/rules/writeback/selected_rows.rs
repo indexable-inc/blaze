@@ -1092,6 +1092,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let global = own.clauses.iter().all(|c| matches!(c, PClause::Trait { trait_, .. } if Some(*trait_) == sized));
         env.global = global;
         let proj_eqs = self.owner_proj_eqs(own.types, own.clauses, inert)?;
+        let rigid_ctx = proj_eqs.as_deref().map(|eqs| RigidAliasCtx {
+            proj_eqs: eqs,
+            own_tys: own.types,
+            own_clauses: own.clauses,
+        });
         for c in own.clauses {
             let (trait_, args) = match *c {
                 PClause::Trait { trait_, args } | PClause::Projection { trait_, args, .. } => (trait_, args),
@@ -1101,8 +1106,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             if holds_alias(own.types, args, alloc)? {
-                if let Some(ref eqs) = proj_eqs
-                    && has_rigid_param_alias(own.types, args, eqs, alloc)?
+                if let Some(ctx) = rigid_ctx
+                    && has_rigid_param_alias(own.types, args, ctx, alloc)?
                 {
                     continue;
                 }
@@ -1275,6 +1280,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // supertraits so rigid parameter aliases (`<P as T1>::A1`, `<<P as T1>::A1 as T2>::A2`, ...)
         // with no equating projection clause do not shadow concrete impls.
         let proj_eqs = self.owner_proj_eqs(own.types, own.clauses, inert)?;
+        let rigid_ctx = proj_eqs.as_deref().map(|eqs| RigidAliasCtx {
+            proj_eqs: eqs,
+            own_tys: own.types,
+            own_clauses: own.clauses,
+        });
         for c in own.clauses {
             let (ct, args) = match *c {
                 PClause::Trait { trait_: ct, args } | PClause::Projection { trait_: ct, args, .. } => (ct, args),
@@ -1289,13 +1299,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             }
             let l = own.types.list(args)?;
             let Some(&a0) = l.first() else { return Ok(true) };
-            if !may_equal_in_env(own.types, a0, tys, ps0, proj_eqs.as_deref(), alloc)? {
+            if !may_equal_in_env(own.types, a0, tys, ps0, rigid_ctx, alloc)? {
                 continue;
             }
             if same && l.len() == ps.len() {
                 let mut all_ok = true;
                 for (&a, &b) in l.iter().skip(1).zip(ps.iter().skip(1)) {
-                    if !may_equal_in_env(own.types, a, tys, b, proj_eqs.as_deref(), alloc)? {
+                    if !may_equal_in_env(own.types, a, tys, b, rigid_ctx, alloc)? {
                         all_ok = false;
                         break;
                     }
@@ -1310,32 +1320,35 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         Ok(false)
     }
 
-    /// Collects every `(self_param, trait_, name)` that has a projection equality clause in
+    /// Collects every `(subject_kind, trait_, name)` that has a projection equality clause in
     /// `own_clauses` or any transitive supertrait of traits named in `own_clauses`.
-    /// `Some(p)` means `<Param(p) as trait_>::name` is equated directly in `own_clauses`;
-    /// `None` means a projection equality on a non-`Param` subject or from a supertrait bound,
-    /// conservatively applying to any subject of `(trait_, name)`. Returns `None` if a supertrait
-    /// definition is unanswered or the worklist cap is hit, so callers stay conservative.
+    /// `ProjEqSubject::Param(p)` means `<Param(p) as trait_>::name` is equated directly in
+    /// `own_clauses`; `ProjEqSubject::NonParam` means a non-`Param` subject (e.g.
+    /// `for<'a> &'a G: GraphBase<NodeId = G::NodeId>`) is equated directly in `own_clauses`
+    /// (never equating a bare `Param(p)` subject); `ProjEqSubject::Any` comes from a supertrait
+    /// bound and conservatively applies to any subject of `(trait_, name)`. Returns `None` if a
+    /// supertrait definition is unanswered or the worklist cap is hit, so callers stay
+    /// conservative.
     fn owner_proj_eqs(
         &mut self,
         own_tys: PTys<'_>,
         own_clauses: &[PClause],
         inert: Inert,
-    ) -> Result<Option<Vec<(Option<u32>, ItemKey, Name), Alloc<'a>>>, CheckError> {
+    ) -> Result<Option<Vec<(ProjEqSubject, ItemKey, Name), Alloc<'a>>>, CheckError> {
         let alloc = self.alloc;
-        let mut eqs: Vec<(Option<u32>, ItemKey, Name), Alloc<'a>> = Vec::new_in(alloc);
+        let mut eqs: Vec<(ProjEqSubject, ItemKey, Name), Alloc<'a>> = Vec::new_in(alloc);
         let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
         for c in own_clauses {
             match *c {
                 PClause::Projection { trait_, name, args, .. } => {
-                    let self_param = match own_tys.list(args)?.first() {
+                    let subj = match own_tys.list(args)?.first() {
                         Some(&s) => match own_tys.node(s)? {
-                            PNode::Param(p) => Some(p),
-                            _ => None,
+                            PNode::Param(p) => ProjEqSubject::Param(p),
+                            _ => ProjEqSubject::NonParam,
                         },
-                        None => None,
+                        None => ProjEqSubject::Any,
                     };
-                    let key = (self_param, trait_, name);
+                    let key = (subj, trait_, name);
                     if eqs.scan_for(&key).is_none() {
                         eqs.push(key);
                     }
@@ -1366,7 +1379,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             for s in def.supertraits {
                 match *s {
                     PClause::Projection { trait_: st, name, .. } => {
-                        let key = (None, st, name);
+                        let key = (ProjEqSubject::Any, st, name);
                         if eqs.scan_for(&key).is_none() {
                             eqs.push(key);
                         }
@@ -1447,6 +1460,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
         let alloc = self.alloc;
         let proj_eqs = self.owner_proj_eqs(own.types, own.clauses, inert)?;
+        let rigid_ctx = proj_eqs.as_deref().map(|eqs| RigidAliasCtx {
+            proj_eqs: eqs,
+            own_tys: own.types,
+            own_clauses: own.clauses,
+        });
         // A clause on `Param(p)` of `trait_` whose arguments can match `ps`.
         let on_p = |args: List| -> Result<bool, CheckError> {
             let l = own.types.list(args)?;
@@ -1457,7 +1475,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(false);
             }
             for (&a, &b) in l.iter().skip(1).zip(ps.iter().skip(1)) {
-                if !may_equal_in_env(own.types, a, tys, b, proj_eqs.as_deref(), alloc)? {
+                if !may_equal_in_env(own.types, a, tys, b, rigid_ctx, alloc)? {
                     return Ok(false);
                 }
             }
@@ -1554,11 +1572,104 @@ fn names_param(tys: PTys<'_>, l: List, alloc: Alloc<'_>) -> Result<bool, CheckEr
     Ok(false)
 }
 
+/// Subject shape of a projection equality clause in the caller's environment.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjEqSubject {
+    /// Direct `where <Param(p) as Trait>::Name = ...` in the caller's `where`-clauses.
+    Param(u32),
+    /// Direct `where <NonParam as Trait>::Name = ...` (e.g. `for<'a> &'a G: GraphBase<NodeId = G::NodeId>`).
+    /// Never matches a bare `PNode::Param(p)` subject.
+    NonParam,
+    /// Supertrait projection equality: conservatively applies to any subject of `(Trait, Name)`.
+    Any,
+}
+
+/// Caller environment context for identifying rigid unnormalized associated-type projections.
+#[derive(Clone, Copy)]
+struct RigidAliasCtx<'a> {
+    proj_eqs: &'a [(ProjEqSubject, ItemKey, Name)],
+    own_tys: PTys<'a>,
+    own_clauses: &'a [PClause],
+}
+
+/// Whether `t` contains any type or const parameter anywhere in its tree.
+fn type_has_param(tys: PTys<'_>, t: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
+    let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    stack.push(t);
+    let mut steps = 0u32;
+    while let Some(cur) = stack.pop() {
+        steps += 1;
+        if steps > MOST_NODES {
+            return Err(CheckError::Limit(Limit::Solver));
+        }
+        let node = tys.node(cur)?;
+        match node {
+            PNode::Param(_) | PNode::ConstParam(_) => return Ok(true),
+            _ => children(node, tys, &mut stack)?,
+        }
+    }
+    Ok(false)
+}
+
+/// Strict erased structural equality between `a` (in `at`) and `b` (in `bt`) sharing the caller's
+/// generic parameter numbering (no wildcard matching for `Alias`, `Infer`, or `Error`).
+fn erased_exact_in_env(at: PTys<'_>, a: PTy, bt: PTys<'_>, b: PTy, alloc: Alloc<'_>) -> Result<bool, CheckError> {
+    let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
+    let mut ka: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut kb: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    stack.push((a, b));
+    let mut steps = 0u32;
+    while let Some((x, y)) = stack.pop() {
+        steps += 1;
+        if steps > MOST_NODES {
+            return Err(CheckError::Limit(Limit::Solver));
+        }
+        let (nx, ny) = (at.node(x)?, bt.node(y)?);
+        match (nx, ny) {
+            (PNode::Param(p), PNode::Param(q)) | (PNode::ConstParam(p), PNode::ConstParam(q)) => {
+                if p != q {
+                    return Ok(false);
+                }
+                continue;
+            }
+            (PNode::Opaque(k1, _), PNode::Opaque(k2, _)) => {
+                if k1 != k2 {
+                    return Ok(false);
+                }
+            }
+            (PNode::Closure { owner: o1, ordinal: i1, .. }, PNode::Closure { owner: o2, ordinal: i2, .. }) => {
+                if o1 != o2 || i1 != i2 {
+                    return Ok(false);
+                }
+            }
+            (PNode::Alias { .. } | PNode::Infer | PNode::Error, _)
+            | (_, PNode::Alias { .. } | PNode::Infer | PNode::Error) => return Ok(false),
+            _ => match (head(nx), head(ny)) {
+                (Some(hx), Some(hy)) if hx == hy => {}
+                _ => return Ok(false),
+            },
+        }
+        ka.clear();
+        kb.clear();
+        at.children_of(nx, &mut ka)?;
+        bt.children_of(ny, &mut kb)?;
+        if ka.len() != kb.len() {
+            return Ok(false);
+        }
+        for (&cx, &cy) in ka.iter().zip(kb.iter()) {
+            stack.push((cx, cy));
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `t` is a rigid associated-type projection rooted at a type parameter
-/// (`<P as T1>::A1`, `<<P as T1>::A1 as T2>::A2`, ...) where no projection equality in `proj_eqs`
-/// equates any step along the chain. Such a projection cannot normalize to a concrete/ground type
-/// in the caller's param-env.
-fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, proj_eqs: &[(Option<u32>, ItemKey, Name)]) -> Result<bool, CheckError> {
+/// (`<P as T1>::A1`, `<<P as T1>::A1 as T2>::A2`, ...) or at a non-ground compound type bounded
+/// by a caller `where`-clause (`<PubKey<U> as Decode<'a>>::Error`, `<&'a T as IntoIterator>::IntoIter`)
+/// where no projection equality in `ctx.proj_eqs` equates any step along the chain. Such a
+/// projection cannot normalize to a concrete/ground type in the caller's param-env.
+fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, ctx: RigidAliasCtx<'_>, alloc: Alloc<'_>) -> Result<bool, CheckError> {
+    let mut inner_trait: Option<ItemKey> = None;
     for _ in 0..16 {
         match tys.node(t)? {
             PNode::Alias { trait_, name, args } => {
@@ -1566,24 +1677,45 @@ fn is_rigid_param_alias(tys: PTys<'_>, mut t: PTy, proj_eqs: &[(Option<u32>, Ite
                     return Ok(false);
                 };
                 let equated = match tys.node(self_ty)? {
-                    PNode::Param(p) => proj_eqs.iter().any(|&(sp, tr, nm)| tr == trait_ && nm == name && (sp.is_none() || sp == Some(p))),
-                    _ => proj_eqs.iter().any(|&(_, tr, nm)| tr == trait_ && nm == name),
+                    PNode::Param(p) => ctx.proj_eqs.iter().any(|&(subj, tr, nm)| {
+                        tr == trait_ && nm == name && (subj == ProjEqSubject::Any || subj == ProjEqSubject::Param(p))
+                    }),
+                    _ => ctx.proj_eqs.iter().any(|&(subj, tr, nm)| {
+                        tr == trait_ && nm == name && (subj == ProjEqSubject::Any || subj == ProjEqSubject::NonParam)
+                    }),
                 };
                 if equated {
                     return Ok(false);
                 }
+                inner_trait = Some(trait_);
                 t = self_ty;
             }
             PNode::Param(_) => return Ok(true),
-            _ => return Ok(false),
+            _ => {
+                let Some(tr) = inner_trait else { return Ok(false) };
+                if !type_has_param(tys, t, alloc)? {
+                    return Ok(false);
+                }
+                for c in ctx.own_clauses {
+                    let PClause::Trait { trait_: ct, args } = *c else { continue };
+                    if ct != tr {
+                        continue;
+                    }
+                    let Some(&c_self) = ctx.own_tys.list(args)?.first() else { continue };
+                    if erased_exact_in_env(ctx.own_tys, c_self, tys, t, alloc)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
         }
     }
     Ok(false)
 }
 
 /// Whether `l` contains any rigid parameter alias outside projections that have a matching
-/// projection equality in `proj_eqs` (bounded work list, no recursion).
-fn has_rigid_param_alias(tys: PTys<'_>, l: List, proj_eqs: &[(Option<u32>, ItemKey, Name)], alloc: Alloc<'_>) -> Result<bool, CheckError> {
+/// projection equality in `ctx.proj_eqs` (bounded work list, no recursion).
+fn has_rigid_param_alias(tys: PTys<'_>, l: List, ctx: RigidAliasCtx<'_>, alloc: Alloc<'_>) -> Result<bool, CheckError> {
     let mut stack: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
     stack.extend_from_slice(tys.list(l)?);
     let mut steps = 0u32;
@@ -1595,7 +1727,7 @@ fn has_rigid_param_alias(tys: PTys<'_>, l: List, proj_eqs: &[(Option<u32>, ItemK
         let node = tys.node(t)?;
         match node {
             PNode::Alias { .. } => {
-                if is_rigid_param_alias(tys, t, proj_eqs)? {
+                if is_rigid_param_alias(tys, t, ctx, alloc)? {
                     return Ok(true);
                 }
             }
@@ -1651,7 +1783,7 @@ fn may_equal_in_env(
     a: PTy,
     bt: PTys<'_>,
     b: PTy,
-    proj_eqs: Option<&[(Option<u32>, ItemKey, Name)]>,
+    rigid_ctx: Option<RigidAliasCtx<'_>>,
     alloc: Alloc<'_>,
 ) -> Result<bool, CheckError> {
     let mut stack: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
@@ -1680,8 +1812,8 @@ fn may_equal_in_env(
                 continue;
             }
             (PNode::Alias { trait_: t1, name: n1, .. }, PNode::Alias { trait_: t2, name: n2, .. }) => {
-                let Some(eqs) = proj_eqs else { continue };
-                if is_rigid_param_alias(at, x, eqs)? && is_rigid_param_alias(bt, y, eqs)? {
+                let Some(ctx) = rigid_ctx else { continue };
+                if is_rigid_param_alias(at, x, ctx, alloc)? && is_rigid_param_alias(bt, y, ctx, alloc)? {
                     if t1 != t2 || n1 != n2 {
                         return Ok(false);
                     }
@@ -1690,16 +1822,16 @@ fn may_equal_in_env(
                 }
             }
             (PNode::Alias { .. }, _) => {
-                if let Some(eqs) = proj_eqs
-                    && is_rigid_param_alias(at, x, eqs)?
+                if let Some(ctx) = rigid_ctx
+                    && is_rigid_param_alias(at, x, ctx, alloc)?
                 {
                     return Ok(false);
                 }
                 continue;
             }
             (_, PNode::Alias { .. }) => {
-                if let Some(eqs) = proj_eqs
-                    && is_rigid_param_alias(bt, y, eqs)?
+                if let Some(ctx) = rigid_ctx
+                    && is_rigid_param_alias(bt, y, ctx, alloc)?
                 {
                     return Ok(false);
                 }

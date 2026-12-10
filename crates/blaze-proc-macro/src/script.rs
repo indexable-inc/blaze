@@ -898,6 +898,18 @@ pub(crate) fn answer_rustc_print<'e>(
             }
         }
         "target-list" => Ok(pinned_target_list_text(host, eff_target)),
+        "target-features" => {
+            let feats = blaze_build_script::probe::target_features_list(eff_target)
+                .ok_or_else(|| format!("unsupported target for `--print=target-features`: `{eff_target}`"))?;
+            let mut out = String::from(blaze_build_script::probe::TARGET_FEATURES_HEADER);
+            for &feat in feats {
+                out.push_str("    ");
+                out.push_str(feat);
+                out.push('\n');
+            }
+            out.push('\n');
+            Ok(out)
+        }
         "crate-name" => {
             let cn = crate_name.filter(|s| !s.is_empty()).unwrap_or("rust_out");
             Ok(format!("{cn}\n"))

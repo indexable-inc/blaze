@@ -598,3 +598,51 @@ fn say_refused(why: &str) -> i32 {
     let _ = writeln!(std::io::stderr(), "{SHIM_NAME}: refused (D112 interim, rule 3): {why}");
     REFUSED_CODE
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fact_shim_answers_rustc_print_target_features() {
+        let alloc = Heap::process().alloc();
+        let pins = blaze_build_script::facts::Pins {
+            clang_version_text: "clang version 23.1.4\nTarget: aarch64-unknown-linux-gnu\n",
+            macos_product_version: "",
+            macos_build_version: "",
+        };
+        let reply = fact_shim::ask(
+            "rustc",
+            &["--print", "target-features", "--target", "aarch64-unknown-linux-gnu"],
+            Some(&pins),
+            alloc,
+        );
+        assert!(reply.answered);
+        assert_eq!(reply.code, 0);
+        assert!(reply.stdout.as_str().contains("Features supported by rustc for this target:"));
+        assert!(reply.stdout.as_str().contains("    aes\n"));
+        assert!(reply.stdout.as_str().contains("    sha2\n"));
+
+        let probe_reply = fact_shim::ask_rustc_probe(
+            &["--print", "target-features", "--target", "x86_64-unknown-linux-gnu"],
+            b"",
+            "aarch64-unknown-linux-gnu",
+            &Table::EMPTY,
+            alloc,
+        );
+        assert!(probe_reply.answered);
+        assert_eq!(probe_reply.code, 0);
+        assert!(probe_reply.stdout.as_str().contains("    avx2\n"));
+        assert!(probe_reply.stdout.as_str().contains("    sha\n"));
+
+        // Control: unrecognized target is still refused with exit 127 (Rule 3).
+        let refused = fact_shim::ask(
+            "rustc",
+            &["--print", "target-features", "--target", "bogusarch-unknown-none"],
+            Some(&pins),
+            alloc,
+        );
+        assert!(!refused.answered);
+        assert_eq!(refused.code, REFUSED_CODE);
+    }
+}
