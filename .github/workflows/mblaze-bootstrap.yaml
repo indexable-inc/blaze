@@ -252,9 +252,22 @@ jobs:
             find tools/mblaze/src -maxdepth 1 -type f -name '*.h'
             find tools/mblaze/runtime -maxdepth 1 -type f -name '*.h'
           } | sort -u | xargs -r sha256sum >> "$sums"
-          awk '/^  \[[^\]]+\] [0-9a-f]{64}  / { line = $0; sub(/^  \[[^\]]+\] /, "", line); split(line, a, /[[:space:]]+/); print a[1] "  ddc:" a[2] }' "$chain_log" >> "$sums"
+          # Use mawk-compatible regex (Debian bookworm ships mawk, which lacks `{64}` interval syntax).
+          awk '/^  \[/ {
+            line = $0
+            sub(/^  \[[^]]+\] /, "", line)
+            split(line, a, /[[:space:]]+/)
+            if (length(a[1]) == 64 && a[1] ~ /^[0-9a-f]+$/ && a[2] != "") {
+              print a[1] "  ddc:" a[2]
+            }
+          }' "$chain_log" >> "$sums"
           manifest_line=$(grep -E '^[[:space:]]*MANIFEST SHA-256' "$chain_log" | sed 's/^[[:space:]]*//')
-          ddc_count=$(awk '/^  \[[^\]]+\] [0-9a-f]{64}  / { c++ } END { print c + 0 }' "$chain_log")
+          ddc_count=$(awk '/^  \[/ {
+            line = $0
+            sub(/^  \[[^]]+\] /, "", line)
+            split(line, a, /[[:space:]]+/)
+            if (length(a[1]) == 64 && a[1] ~ /^[0-9a-f]+$/ && a[2] != "") c++
+          } END { print c + 0 }' "$chain_log")
           if [ "$ddc_count" -eq 0 ] || [ -z "$manifest_line" ]; then
             echo "::error::failed to extract DDC target hashes or manifest digest from verify_chain output" >&2
             exit 1
