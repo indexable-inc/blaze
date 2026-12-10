@@ -543,7 +543,7 @@ fn same_sub(def: Def, shape: CallShape) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 enum Node {
     Cell(CellId),
     Item(ItemId),
@@ -600,6 +600,9 @@ struct Module<'a, N> {
     /// A module of a dependency: each of its cells is decided when made, from the dependency's
     /// record ([`DepNames`]); it has no text, items or growth here.
     foreign: bool,
+    /// A source of names that is an enum ([`Cells::enum_at`]): a glob edge of one is written
+    /// with the enum's own definition kind (O(1) flag in place of an `ABTreeSet<ModId>`).
+    is_enum: bool,
     /// A module a `mod` line names whose text the facts do not hold (its file was not read, or
     /// an attribute macro on the `mod` item was not expanded): the name is bound in its parent
     /// (Reference `items.mod`), and every name inside it is unknown (`Value::Outside`), never
@@ -675,6 +678,8 @@ struct Cell<'a, N> {
     ns: Namespace,
     name: N,
     layer: Layer,
+    /// Whether this cell is currently queued in [`Cells::cell_queue`] (O(1) deduplication).
+    queued: bool,
     value: Option<Value>,
     waiters: AVec<'a, Node>,
     waiting_on: Option<Node>,
@@ -733,6 +738,12 @@ struct Item<'a, N> {
     /// A call written at expansion depth [`crate::RECURSION_LIMIT`] or deeper: never resolved
     /// or expanded, a `RecursionLimit` error of its scope (rustc's default `recursion_limit`).
     deep: bool,
+    /// Whether this item is a proc-macro harness call ([`CallRole::ProcMacroHarness`]): answered
+    /// [`PROC_MACRO_HARNESS`] at once, its path never read (O(1) flag on `Item`).
+    harness_call: bool,
+    /// The item this call is written on (`MacroCallDecl::item`), if any: a derive's helper scope
+    /// is its item's ([`Cells::derive_helper`]) (O(1) field on `Item`).
+    call_on: Option<u32>,
 }
 
 /// What a module's own view leaves out of its growth (calls not expanded yet).
@@ -867,7 +878,8 @@ pub(crate) struct Cells<'a, N> {
     krate: CrateItemKey,
     root: ModId,
     modules: AVec<'a, Module<'a, N>>,
-    by_key: ABTreeMap<'a, ItemKey, ModId>,
+    /// Lookup-only module index by key (O(1) hash lookup; sorted on demand only by `tables()`).
+    by_key: blaze_hash::HashMap<ItemKey, ModId, Alloc<'a>>,
     cells: AVec<'a, Cell<'a, N>>,
     /// Lookup only, never iterated: a hash map keeps the order-free outcome.
     cell_ids: blaze_hash::HashMap<(ModId, u8, N), CellId, Alloc<'a>>,
@@ -885,7 +897,9 @@ pub(crate) struct Cells<'a, N> {
     scratch: SolverScratch<'a, N>,
     /// Monotonic epoch stamped on `Guess` instances for transient `Frag::guess_prev_live` skips.
     guess_epoch: u32,
-    cell_queue: ABTreeSet<'a, CellId>,
+    /// O(1) deduplicated FIFO queue of ready cells (deduplicated via `Cell::queued`).
+    cell_queue: AVec<'a, CellId>,
+    cell_queue_head: usize,
     item_queue: ABTreeSet<'a, ItemId>,
     /// Ready macro calls (`items[i].call.is_some()`), kept separate from `item_queue` (imports)
     /// so `turn` can batch all simultaneously-ready macro calls into one parallel wave without
@@ -894,9 +908,8 @@ pub(crate) struct Cells<'a, N> {
     /// Calls resolved and not expanded yet.
     expand_queue: ABTreeSet<'a, ItemId>,
     /// Inputs a group's fixed point met outside the group (a node reads the second): edges the
-    /// quiet point adds to the wait graph, indexed by reader, so each quiet point looks up a
-    /// node's discovered edges in O(log K) instead of scanning all edges across the crate.
-    extra: ABTreeMap<'a, Node, AVec<'a, Node>>,
+    /// quiet point adds to the wait graph, indexed by reader in O(1) (never iterated).
+    extra: blaze_hash::HashMap<Node, AVec<'a, Node>, Alloc<'a>>,
     outer: Outer<'a, N>,
     /// The crate's tool namespaces (`rustfmt`, `clippy`, `blaze`, the root's `register_tool`s),
     /// from its root record: an attribute whose path starts with one is inert.
@@ -909,28 +922,23 @@ pub(crate) struct Cells<'a, N> {
         arbitrary_ints: bool,
     /// The crate's effective macro expansion recursion limit (`#![recursion_limit = "N"]`).
     recursion_limit: u32,
-    /// The item each call is written on (`MacroCallDecl::item`), by call: a derive's helper
-    /// scope is its item's ([`Cells::derive_helper`]).
-    call_on: ABTreeMap<'a, ItemId, u32>,
-    /// The proc-macro harness calls ([`CallRole::ProcMacroHarness`]): each answered
-    /// [`PROC_MACRO_HARNESS`] at once, its path never read.
-    harness_calls: ABTreeSet<'a, ItemId>,
-    /// The derive calls on each item of each fragment, in text order.
-    derives_on: ABTreeMap<'a, (FragId, u32), AVec<'a, ItemId>>,
+    /// The derive calls on each item of each fragment, in text order (lookup-only, O(1)).
+    derives_on: blaze_hash::HashMap<(FragId, u32), AVec<'a, ItemId>, Alloc<'a>>,
     /// The calls written after a derive on each item of each fragment ([`CallRole`]): what
-    /// [`Cells::item_fate`] reads.
-    after_derive_on: ABTreeMap<'a, (FragId, u32), AfterDeriveCalls<'a>>,
+    /// [`Cells::item_fate`] reads (lookup-only, O(1)).
+    after_derive_on: blaze_hash::HashMap<(FragId, u32), AfterDeriveCalls<'a>, Alloc<'a>>,
     /// The last place of a one-segment attribute call on each item of each fragment: a derive
-    /// before it has its helpers read when it expands ([`Cells::expand_call`]).
-    attr_after: ABTreeMap<'a, (FragId, u32), u32>,
+    /// before it has its helpers read when it expands ([`Cells::expand_call`]) (lookup-only, O(1)).
+    attr_after: blaze_hash::HashMap<(FragId, u32), u32, Alloc<'a>>,
     /// Each derive's helper attributes, sorted, by the derive's key.
     helpers: ABTreeMap<'a, ItemKey, AVec<'a, N>>,
     /// R6's watches: a use whose plain first segment took an outer binding while its module could
-    /// still grow, by module and name.
+    /// still grow, by module and name (lookup-only, O(1)).
     /// Each with the definition taken and the ambiguity a later write makes of it.
-    watches: ABTreeMap<'a, (ModId, Namespace, N), AVec<'a, (ItemId, Def, AmbiguityKind)>>,
-    /// Names an expansion wrote into a module as items or `mod`s: the fragment that wrote each.
-    written: ABTreeMap<'a, (ModId, Namespace, N), FragId>,
+    watches: blaze_hash::HashMap<(ModId, Namespace, N), AVec<'a, (ItemId, Def, AmbiguityKind)>, Alloc<'a>>,
+    /// Names an expansion wrote into a module as items or `mod`s: the fragment that wrote each
+    /// (lookup-only, O(1)).
+    written: blaze_hash::HashMap<(ModId, Namespace, N), FragId, Alloc<'a>>,
     /// The uses and calls an R6 error is reported for, each with its error (the least, when
     /// one item meets two: `EarlyAmbiguity`'s order), written by `scope` at the item.
     pub(crate) r6: ABTreeMap<'a, ItemId, EarlyAmbiguity<N>>,
@@ -951,9 +959,6 @@ pub(crate) struct Cells<'a, N> {
     deps: Option<&'a dyn DepNames<N>>,
     /// This crate's enums' variants; `None`: every path through one of them is unknown.
     pub(crate) enums: Option<&'a dyn EnumNames<N>>,
-    /// The sources of names that are enums ([`Cells::enum_at`]): a glob edge of one is written
-    /// with the enum's own definition kind.
-    enum_mods: ABTreeSet<'a, ModId>,
     /// The crate's edition: what `::name` starts from.
     edition: Edition,
     /// The `#[macro_use]` prelude's crates in canonical expanded source order.
@@ -981,8 +986,9 @@ pub(crate) struct Cells<'a, N> {
     /// Speculative outer-macro selections made while crate-root calls could still add a
     /// `#[macro_use] extern crate ...`: revalidated once expansion settles ([`Cells::validate_macro_use`]).
     macro_use_watches: AVec<'a, (ItemId, N, Def, Option<CallShape>)>,
-    /// Every macro call by its key: a block's body written by an expansion is found by it.
-    call_ids: ABTreeMap<'a, ItemKey, ItemId>,
+    /// Every macro call by its key: a block's body written by an expansion is found by it
+    /// (lookup-only, O(1)).
+    call_ids: blaze_hash::HashMap<ItemKey, ItemId, Alloc<'a>>,
     /// What stalled calls took while their module's globs were weakly undecided
     /// ([`Hold::NamedImport`]): the call, its module's `Globs` cell of the name, the definition
     /// taken and whether the globs brought it; validated when the run ends.
@@ -1013,8 +1019,9 @@ pub(crate) struct Cells<'a, N> {
     pub(crate) member_refusal: Option<edit::MemberRefusal>,
     /// A body solve's (body.rs) outermost block modules, each with the length of its body's
     /// module's textual sequence at the body's place: a `macro_rules!` walk out of the block
-    /// reads that module's finished sequence cut there ([`Cells::textual`]). Empty otherwise.
-    body_cuts: ABTreeMap<'a, ItemKey, u32>,
+    /// reads that module's finished sequence cut there ([`Cells::textual`]). Empty otherwise
+    /// (lookup-only, O(1)).
+    body_cuts: blaze_hash::HashMap<ItemKey, u32, Alloc<'a>>,
 }
 
 /// A read of a cell by an item: decided, or the item now waits on it.
@@ -1415,7 +1422,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             krate: info.krate,
             root: 0,
             modules: AVec::new_in(alloc),
-            by_key: ABTreeMap::new_in(alloc),
+            by_key: blaze_hash::HashMap::new_in(alloc),
             cells: AVec::new_in(alloc),
             cell_ids: blaze_hash::HashMap::new_in(alloc),
             items: AVec::new_in(alloc),
@@ -1424,11 +1431,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             textual_wait: None,
             scratch: SolverScratch::new_in(alloc),
             guess_epoch: 0,
-            cell_queue: ABTreeSet::new_in(alloc),
+            cell_queue: AVec::new_in(alloc),
+            cell_queue_head: 0,
             item_queue: ABTreeSet::new_in(alloc),
             call_queue: ABTreeSet::new_in(alloc),
             expand_queue: ABTreeSet::new_in(alloc),
-            extra: ABTreeMap::new_in(alloc),
+            extra: blaze_hash::HashMap::new_in(alloc),
             outer: Outer {
                 externs: AVec::new_in(alloc),
                 added: ABTreeMap::new_in(alloc),
@@ -1442,14 +1450,12 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             builtin_attrs: AVec::new_in(alloc),
             arbitrary_ints: false,
             recursion_limit: u32::from(crate::RECURSION_LIMIT),
-            call_on: ABTreeMap::new_in(alloc),
-            harness_calls: ABTreeSet::new_in(alloc),
-            derives_on: ABTreeMap::new_in(alloc),
-            after_derive_on: ABTreeMap::new_in(alloc),
-            attr_after: ABTreeMap::new_in(alloc),
+            derives_on: blaze_hash::HashMap::new_in(alloc),
+            after_derive_on: blaze_hash::HashMap::new_in(alloc),
+            attr_after: blaze_hash::HashMap::new_in(alloc),
             helpers: ABTreeMap::new_in(alloc),
-            watches: ABTreeMap::new_in(alloc),
-            written: ABTreeMap::new_in(alloc),
+            watches: blaze_hash::HashMap::new_in(alloc),
+            written: blaze_hash::HashMap::new_in(alloc),
             r6: ABTreeMap::new_in(alloc),
             expanded_uses: ABTreeMap::new_in(alloc),
             glob_vs_expanded: ABTreeMap::new_in(alloc),
@@ -1458,7 +1464,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             backward: false,
             deps,
             enums: None,
-            enum_mods: ABTreeSet::new_in(alloc),
             edition: Edition::E2021,
             macro_use: AVec::new_in(alloc),
             dep_roots: AVec::new_in(alloc),
@@ -1470,7 +1475,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             unread: AVec::new_in(alloc),
             extern_watches: ABTreeMap::new_in(alloc),
             macro_use_watches: AVec::new_in(alloc),
-            call_ids: ABTreeMap::new_in(alloc),
+            call_ids: blaze_hash::HashMap::new_in(alloc),
             speculated: AVec::new_in(alloc),
             taken: AVec::new_in(alloc),
             weak_error: None,
@@ -1481,7 +1486,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             recorded_textual: ABTreeMap::new_in(alloc),
             outside: None,
             member_refusal: None,
-            body_cuts: ABTreeMap::new_in(alloc),
+            body_cuts: blaze_hash::HashMap::new_in(alloc),
         };
         // The dependencies by name before any text is read: an `extern crate` of any module
         // names one.
@@ -1610,6 +1615,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 block_at: None,
                 uses: 0,
                 foreign: false,
+                is_enum: false,
                 unread: unread.contains(&k),
                 answered: Answered::Text,
             });
@@ -1670,6 +1676,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             block_at: None,
             uses: 0,
             foreign: false,
+            is_enum: false,
             unread: false,
             answered: Answered::Pending,
             lines: None,
@@ -2083,13 +2090,11 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 clamp: None,
                 seg: 0,
                 deep,
+                harness_call: c.role == CallRole::ProcMacroHarness,
+                call_on: c.item,
             });
             self.call_ids.insert(c.call, id);
-            if c.role == CallRole::ProcMacroHarness {
-                self.harness_calls.insert(id);
-            }
             if let Some(on) = c.item {
-                self.call_on.insert(id, on);
                 if c.role != CallRole::Call {
                     let calls = self
                         .after_derive_on
@@ -2190,6 +2195,8 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 clamp: None,
                 seg: 0,
                 deep: false,
+                harness_call: false,
+                call_on: None,
             });
             // `use a::b::{self};` binds `b` in the type namespace alone (Reference
             // `items.use.self`: "only the type namespace").
@@ -2372,7 +2379,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         for &(i, _, at, def) in ready.iter() {
             if at.shape == CallShape::Derive
                 && !self.helpers.contains_key(&def.key)
-                && let Some(&on) = self.call_on.get(&i)
+                && let Some(on) = self.items[i as usize].call_on
                 && self.attr_after.get(&(at.frag, on)).is_some_and(|&last| last > at.pos)
             {
                 let mut names: AVec<'a, N> = AVec::new_in(self.alloc);
@@ -2661,7 +2668,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             return None;
         }
         let id = self.decided_module(key);
-        self.enum_mods.insert(id);
+        self.modules[id as usize].is_enum = true;
         Some(id)
     }
 
@@ -2691,6 +2698,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             block_at: None,
             uses: 0,
             foreign: true,
+            is_enum: false,
             unread: false,
             answered: Answered::Text,
             lines: None,
@@ -2720,7 +2728,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         if self.modules[m as usize].unread || self.modules[m as usize].answered == Answered::NoRecord {
             // Its text was never read: unknown, decided when made.
-            self.cells.push(Cell { module: m, ns, name, layer, value: Some(Value::Outside), waiters: AVec::new_in(self.alloc), waiting_on: None });
+            self.cells.push(Cell { module: m, ns, name, layer, queued: false, value: Some(Value::Outside), waiters: AVec::new_in(self.alloc), waiting_on: None });
             self.cell_ids.insert(key, id);
             self.stats.cells += 1;
             self.stats.decisions += 1;
@@ -2737,20 +2745,67 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.deps.map(|d| d.name_in(of, ns, name))
             };
             let value = answer.map_or(Value::Outside, DepAnswer::value);
-            self.cells.push(Cell { module: m, ns, name, layer, value: Some(value), waiters: AVec::new_in(self.alloc), waiting_on: None });
+            self.cells.push(Cell { module: m, ns, name, layer, queued: false, value: Some(value), waiters: AVec::new_in(self.alloc), waiting_on: None });
             self.cell_ids.insert(key, id);
             self.stats.cells += 1;
             self.stats.decisions += 1;
             return id;
         }
-        self.cells.push(Cell { module: m, ns, name, layer, value: None, waiters: AVec::new_in(self.alloc), waiting_on: None });
+        self.cells.push(Cell { module: m, ns, name, layer, queued: false, value: None, waiters: AVec::new_in(self.alloc), waiting_on: None });
         self.cell_ids.insert(key, id);
         if layer == Layer::Globs {
             self.modules[m as usize].glob_cells.push(id);
         }
-        self.cell_queue.insert(id);
+        self.enqueue_cell(id);
         self.stats.cells += 1;
         id
+    }
+
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn enqueue_cell(&mut self, c: CellId) {
+        let cell = &mut self.cells[c as usize];
+        if !cell.queued {
+            cell.queued = true;
+            self.cell_queue.push(c);
+        }
+    }
+
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn pop_cell(&mut self) -> Option<CellId> {
+        if self.cell_queue_head >= self.cell_queue.len() {
+            return None;
+        }
+        let c = self.cell_queue[self.cell_queue_head];
+        self.cell_queue_head += 1;
+        if self.cell_queue_head == self.cell_queue.len() {
+            self.cell_queue.clear();
+            self.cell_queue_head = 0;
+        }
+        self.cells[c as usize].queued = false;
+        Some(c)
+    }
+
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn cell_queue_len(&self) -> usize {
+        self.cell_queue.len() - self.cell_queue_head
+    }
+
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn cell_queue_is_empty(&self) -> bool {
+        self.cell_queue_head == self.cell_queue.len()
+    }
+
+    #[blaze::max_complexity(O(N))]
+    pub(super) fn clear_cell_queue(&mut self) {
+        for &c in &self.cell_queue[self.cell_queue_head..] {
+            self.cells[c as usize].queued = false;
+        }
+        self.cell_queue.clear();
+        self.cell_queue_head = 0;
     }
 
     fn decide(&mut self, c: CellId, v: Value) {
@@ -2769,7 +2824,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         self.stats.wakes += 1;
         match n {
             Node::Cell(c) => {
-                self.cell_queue.insert(c);
+                self.enqueue_cell(c);
             }
             Node::Item(i) => {
                 self.enqueue_item(i);
@@ -3111,7 +3166,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// Item `i`'s answer from its reads; `hold`: what holds a plain first segment's lookup.
     fn try_item(&mut self, i: ItemId, guess: Option<&Guess<'a>>, hold: Hold) -> Step<Outcome> {
         // A proc-macro crate's harness: no path to read, its expansion its own input.
-        if self.harness_calls.contains(&i) {
+        if self.items[i as usize].harness_call {
             return Step::Done(Outcome::Called(PROC_MACRO_HARNESS));
         }
         let (m, kind, glob, binds, ivis) = {
@@ -3837,7 +3892,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// `#[derive_where(..)]` under its `derive_where_visited`, reth-codecs' `#[reth_codecs(..)]`
     /// under `add_arbitrary_tests`) stays inert in its output.
     fn derive_helper(&self, i: ItemId, at: CallAt, name: N, guess: Option<&Guess<'a>>) -> Step<bool> {
-        let Some(&on) = self.call_on.get(&i) else { return Step::Done(false) };
+        let Some(on) = self.items[i as usize].call_on else { return Step::Done(false) };
         let (mut frag, mut on, mut before) = (at.frag, on, at.pos);
         loop {
             for &d in self.derives_on.get(&(frag, on)).map_or(&[][..], |ds| &ds[..]) {
@@ -3866,7 +3921,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if self.items[call as usize].call.is_none_or(|c| c.shape != CallShape::Attr) {
                 return Step::Done(false);
             }
-            let Some(&up_on) = self.call_on.get(&call) else { return Step::Done(false) };
+            let Some(up_on) = self.items[call as usize].call_on else { return Step::Done(false) };
             (frag, on, before) = (up, up_on, pos);
         }
     }
@@ -4206,7 +4261,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// keep call, a later taker) is decided before the takers before it really are. Reads only
     /// the calls of the call's own item.
     fn item_fate(&self, i: ItemId, at: CallAt, guess: Option<&Guess<'a>>) -> Step<Fate> {
-        let Some(&on) = self.call_on.get(&i) else { return Step::Done(Fate::Open) };
+        let Some(on) = self.items[i as usize].call_on else { return Step::Done(Fate::Open) };
         let Some(calls) = self.after_derive_on.get(&(at.frag, on)) else { return Step::Done(Fate::Open) };
         for &t in calls.takers.iter() {
             if t == i {
@@ -4231,14 +4286,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// Whether call `i` (written at `at`) is a [`CallRole::AfterDerive`] call of its item.
     fn is_taker(&self, i: ItemId, at: CallAt) -> bool {
-        let Some(&on) = self.call_on.get(&i) else { return false };
+        let Some(on) = self.items[i as usize].call_on else { return false };
         self.after_derive_on.get(&(at.frag, on)).is_some_and(|calls| calls.takers.contains(&i))
     }
 
     /// Whether call `i` (written at `at`) is a [`CallRole::AfterDeriveBeforeDerive`] call: a
     /// `#[derive]` is written after it on its item.
     fn derive_follows(&self, i: ItemId, at: CallAt) -> bool {
-        let Some(&on) = self.call_on.get(&i) else { return false };
+        let Some(on) = self.items[i as usize].call_on else { return false };
         self.after_derive_on.get(&(at.frag, on)).is_some_and(|calls| calls.before_derive.contains(&i))
     }
 
@@ -4279,7 +4334,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         if at.shape != CallShape::Attr {
             return false;
         }
-        let Some(&on) = self.call_on.get(&i) else { return false };
+        let Some(on) = self.items[i as usize].call_on else { return false };
         self.derives_on.get(&(at.frag, on)).is_some_and(|derives| derives.iter().any(|&d| self.items[d as usize].pos < at.pos))
     }
 
@@ -4839,7 +4894,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     // The loop.
 
     fn drain_cells(&mut self) {
-        while let Some(c) = self.cell_queue.pop_first() {
+        while let Some(c) = self.pop_cell() {
             self.step_cell(c);
         }
     }
@@ -5184,7 +5239,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.stats.quiet_nodes += 1;
                 let mut growth = None;
                 self.inputs(n, &mut q.buf, &mut q.srcs, &mut growth);
-                if !self.cell_queue.is_empty() {
+                if !self.cell_queue_is_empty() {
                     return true;
                 }
                 for &x in q.buf.iter() {
@@ -5406,14 +5461,14 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     }
                     match self.member_step(n, &q.base_guess) {
                         Step::Done(_) => {
-                            if !self.cell_queue.is_empty() {
+                            if !self.cell_queue_is_empty() {
                                 return Ok(true);
                             }
                             q.passed_r1_gen[n_vid] = epoch;
                         }
                         Step::Wait(on) => {
                             self.record_extra(n, on);
-                            if !self.cell_queue.is_empty() {
+                            if !self.cell_queue_is_empty() {
                                 return Ok(true);
                             }
                             q.discovered.push(on);
@@ -5466,7 +5521,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                         Ok(FixpointStep::Outside(n, on)) => {
                             self.scratch.fixpoint = guess;
                             self.record_extra(n, on);
-                            if !self.cell_queue.is_empty() {
+                            if !self.cell_queue_is_empty() {
                                 return Ok(true);
                             }
                             q.discovered.clear();
@@ -5734,7 +5789,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         s.calls.epoch = self.next_guess_epoch();
         // What the picked calls took: kept with them (`taken` is one call's at a time).
         s.kept.clear();
-        let queued = self.cell_queue.len();
+        let queued = self.cell_queue_len();
         self.scratch.weak_cache.begin();
         for &n in members {
             let Node::Item(i) = n else { continue };
@@ -5777,7 +5832,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             return Ok(());
         }
-        if self.cell_queue.len() != queued {
+        if self.cell_queue_len() != queued {
             // A stalled call's lookup made a cell no evaluation had made yet: it is tried
             // first, and the group is asked again (a cell is made once, so this ends).
             return Ok(());

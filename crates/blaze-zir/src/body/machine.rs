@@ -428,9 +428,9 @@ struct MachineBuffers {
     /// of `scopes` it was written at: the Reference's textual scope ("Macros By Example",
     /// Scoping): visible after its statement, in nested blocks too, until its block ends.
     local_macros: cap::Vec<LocalMacroAt>,
-    /// Each local hygiene an expansion's words carry, with the definition its template
-    /// resolves locals and labels at (def_site.rs).
-    template_sites: cap::Vec<def_site::TemplateSite>,
+    /// Each local hygiene an expansion's words carry, keyed by hygiene id for O(1) lookup, with
+    /// the definition its template resolves locals and labels at (def_site.rs).
+    template_sites: Map<u64, def_site::TemplateSite>,
     /// Active `errdefer` armed flags `(scope_depth, pat)`, with `(depth, PatId(NONE))` as a
     /// closure/async/const barrier matching `Jk::Barrier`.
     errdefers: cap::Vec<(u32, PatId)>,
@@ -643,7 +643,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             scopes: cap::Vec::new(),
             words: cap::Vec::new(),
             local_macros: cap::Vec::new(),
-            template_sites: cap::Vec::new(),
+            template_sites: Map::new(),
             errdefers: cap::Vec::new(),
         };
         let mut m = Machine {
@@ -863,7 +863,14 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.out.buffers.0.expansion_keys.push(out.key);
         }
         with alloc = self.alloc { self.out.buffers.0.expansion_starts.push(idx(grown.len() - self.text.len())) };
-        let mut ranges = Vec::with_capacity_in(out.words.words.len(), self.scratch);
+        let word_count = out.words.words.len();
+        with alloc = alloc {
+            grown.reserve(out.words.text.len().saturating_add(word_count));
+        }
+        with alloc = self.scratch {
+            self.buffers.0.words.reserve(word_count);
+        }
+        let mut ranges = Vec::with_capacity_in(word_count, self.scratch);
         for w in out.words.words.iter() {
             // A space before each word that may take one: two words lex again as they were
             // (`a b` stays two, `::` stays one), as `format_args!` reads its input's text.

@@ -80,10 +80,14 @@ fn extensions_of(word: u32) -> Extensions {
     }
 }
 
-/// Every extension some word of `words` is marked with.
+/// Validates every word's kind fields and ORs all words in one pass so extension marks and kind
+/// validity never scan the token buffer twice.
 #[inline]
-fn marked_in(words: &[u32]) -> Extensions {
-    extensions_of(words.iter().fold(0, |all, &word| all | word))
+#[blaze::max_complexity(O(N))]
+fn validate_and_or(words: &[u32]) -> (bool, u32) {
+    words
+        .iter()
+        .fold((true, 0u32), |(valid, all), &word| (valid & has_valid_kinds(word), all | word))
 }
 
 /// The word of a token of `kind` and `contextual_kind` in `edition`, neither joint nor a
@@ -190,11 +194,9 @@ impl Input {
     /// that is no `SyntaxKind`, as [`Tokens::new`] does.
     #[inline]
     pub fn extend_from_words(&mut self, words: &[u32]) {
-        assert!(
-            words.iter().fold(true, |valid, &word| valid & has_valid_kinds(word)),
-            "a parser word holds a kind that is no SyntaxKind"
-        );
-        self.marked = self.marked.with(marked_in(words));
+        let (valid, all) = validate_and_or(words);
+        assert!(valid, "a parser word holds a kind that is no SyntaxKind");
+        self.marked = self.marked.with(extensions_of(all));
         let len = self.len();
         self.words.truncate(len);
         self.words.extend_from_slice(words);
@@ -344,11 +346,10 @@ impl<'t> Tokens<'t> {
             words[tokens..].iter().all(|&word| word == EOF_WORD),
             "the parser's words end in 4 EOF words"
         );
-        assert!(
-            words.iter().fold(true, |valid, &word| valid & has_valid_kinds(word)),
-            "a parser word holds a kind that is no SyntaxKind"
-        );
-        let (extensions, marked) = (Extensions::NONE, marked_in(words));
+        // The 4 pad words above are already verified equal to `EOF_WORD` (valid kinds, 0 extensions).
+        let (valid, all) = validate_and_or(&words[..tokens]);
+        assert!(valid, "a parser word holds a kind that is no SyntaxKind");
+        let (extensions, marked) = (Extensions::NONE, extensions_of(all));
         Tokens { words, fragments, first_fragment: true, extensions, marked }
     }
 

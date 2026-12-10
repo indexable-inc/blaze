@@ -406,6 +406,14 @@ pub(super) fn special(
 /// The refusals are `lazy_block_len`'s, in the order it meets them: an outer attribute or doc
 /// comment right before a `}`, a `#` or `<` right before a brace, and an attribute opened 64
 /// brackets deep; "right before" is of the next token that is not whitespace or a comment.
+#[inline(always)]
+const fn swar_has_byte(word: u64, byte: u8) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(LO) & !x & HI
+}
+
 pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Option<usize> {
     let bytes = text.as_bytes();
     debug_assert_eq!(bytes[at], b'{');
@@ -418,6 +426,34 @@ pub(super) fn body_len(text: &str, at: usize, classes: &mut Classes<'_>) -> Opti
         let s = classes.next_bit(SPECIAL, p);
         let mut i = p;
         while i < s {
+            // SWAR 8-byte fast-skip over plain body bytes containing none of `{`, `}`, `[`, `]`, `<`, `b`.
+            while i + 8 <= s {
+                let w = u64::from_le_bytes([
+                    bytes[i],
+                    bytes[i + 1],
+                    bytes[i + 2],
+                    bytes[i + 3],
+                    bytes[i + 4],
+                    bytes[i + 5],
+                    bytes[i + 6],
+                    bytes[i + 7],
+                ]);
+                let hit = swar_has_byte(w, b'{')
+                    | swar_has_byte(w, b'}')
+                    | swar_has_byte(w, b'[')
+                    | swar_has_byte(w, b']')
+                    | swar_has_byte(w, b'<')
+                    | swar_has_byte(w, b'b');
+                if hit == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += (hit.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            if i >= s {
+                break;
+            }
             match bytes[i] {
                 b'{' => depth += 1,
                 b'}' => {

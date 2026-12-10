@@ -9,10 +9,10 @@
 //! - UNSAFE: an `unsafe` keyword token, or `static mut`.
 //! - FOREIGN: `extern` then `{` (an extern block, `extern "abi" {` too), or `extern`, an ABI
 //!   other than `"Rust"` or none, `fn` and a name (a `fn` pointer type, `extern "C" fn(..)`,
-//!   has no name); or an attribute named in [`FOREIGN`] where an attribute's name stands.
-//! - ASM: a bang call whose last path segment is in [`ASM`]: an identifier, `!`, a delimiter.
+//!   has no name); or an attribute named in [`is_foreign`] where an attribute's name stands.
+//! - ASM: a bang call whose last path segment is in [`is_asm`]: an identifier, `!`, a delimiter.
 //! - MACRO_CALL: any other bang call, and an attribute that is no inert built-in one
-//!   ([`INERT`], `rustc_*`, a tool's `rustfmt::..`): a derive, `#[test]`,
+//!   ([`is_inert`], `rustc_*`, a tool's `rustfmt::..`): a derive, `#[test]`,
 //!   `#[global_allocator]`, a path attribute (`#[tokio::main]`).
 //!
 //! An attribute's name stands right after its `[`, inside `unsafe(..)`, and after each comma of
@@ -25,10 +25,18 @@ use blaze_surface::tool_attrs::TOOLS;
 use parser::SyntaxKind::{self, *};
 
 /// The attributes that make code foreign.
-const FOREIGN: [&str; 6] = ["link", "no_mangle", "export_name", "link_section", "linkage", "naked"];
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn is_foreign(text: &str) -> bool {
+    matches!(text, "link" | "no_mangle" | "export_name" | "link_section" | "linkage" | "naked")
+}
 
 /// The inline-assembly macros.
-const ASM: [&str; 3] = ["asm", "global_asm", "naked_asm"];
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn is_asm(text: &str) -> bool {
+    matches!(text, "asm" | "global_asm" | "naked_asm")
+}
 
 // The tools whose attributes are inert (`#[rustfmt::skip]`, `#[blaze::noalloc]`): one table,
 // blaze-surface's `tool_attrs::TOOLS`.
@@ -36,96 +44,103 @@ const ASM: [&str; 3] = ["asm", "global_asm", "naked_asm"];
 /// The built-in attributes that are no macro, so no expansion adds a flag: rustc's inert
 /// built-in attributes (`rustc_feature::BUILTIN_ATTRIBUTES` less its macros: `derive`, `test`,
 /// `bench`, `test_case`, `global_allocator`, `cfg_eval`, `cfg_accessible`), the built-in
-/// derives' helpers (`default`, `pointee`), and [`FOREIGN`]'s, which set their own flag.
+/// derives' helpers (`default`, `pointee`), and [`is_foreign`]'s, which set their own flag.
 /// `rustc_*` names are reserved to these and pass by their prefix. Any name not here is read as
 /// a macro's: a name rustc adds later is a macro call until it is listed, the safe side.
-const INERT: [&str; 85] = [
-    "cfg",
-    "ignore",
-    "should_panic",
-    "reexport_test_harness_main",
-    "automatically_derived",
-    "macro_use",
-    "macro_escape",
-    "macro_export",
-    "proc_macro",
-    "proc_macro_derive",
-    "proc_macro_attribute",
-    "path",
-    "crate_name",
-    "crate_type",
-    "no_std",
-    "no_core",
-    "no_main",
-    "no_implicit_prelude",
-    "no_builtins",
-    "no_link",
-    "recursion_limit",
-    "type_length_limit",
-    "move_size_limit",
-    "windows_subsystem",
-    "allow",
-    "warn",
-    "deny",
-    "forbid",
-    "expect",
-    "must_use",
-    "must_not_suspend",
-    "deprecated",
-    "deprecated_safe",
-    "doc",
-    "inline",
-    "cold",
-    "track_caller",
-    "target_feature",
-    "force_target_feature",
-    "repr",
-    "align",
-    "non_exhaustive",
-    "used",
-    "link_name",
-    "link_ordinal",
-    "instruction_set",
-    "optimize",
-    "coverage",
-    "debugger_visualizer",
-    "collapse_debuginfo",
-    "thread_local",
-    "panic_handler",
-    "lang",
-    "feature",
-    "stable",
-    "unstable",
-    "unstable_feature_bound",
-    "marker",
-    "fundamental",
-    "may_dangle",
-    "const_trait",
-    "ffi_pure",
-    "ffi_const",
-    "compiler_builtins",
-    "profiler_runtime",
-    "needs_allocator",
-    "panic_runtime",
-    "needs_panic_runtime",
-    "omit_gdb_pretty_printer_section",
-    "register_tool",
-    "default_lib_allocator",
-    "no_sanitize",
-    "sanitize",
-    "test_runner",
-    "start",
-    "prelude_import",
-    "patchable_function_entry",
-    "allow_internal_unstable",
-    "allow_internal_unsafe",
-    "cfi_encoding",
-    "type_const",
-    "coroutine",
-    "define_opaque",
-    "default",
-    "pointee",
-];
+///
+/// Compiled as a length-switched `match` (O(1)) instead of scanning an 85-entry slice linearly.
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn is_inert(text: &str) -> bool {
+    matches!(
+        text,
+        "cfg"
+            | "ignore"
+            | "should_panic"
+            | "reexport_test_harness_main"
+            | "automatically_derived"
+            | "macro_use"
+            | "macro_escape"
+            | "macro_export"
+            | "proc_macro"
+            | "proc_macro_derive"
+            | "proc_macro_attribute"
+            | "path"
+            | "crate_name"
+            | "crate_type"
+            | "no_std"
+            | "no_core"
+            | "no_main"
+            | "no_implicit_prelude"
+            | "no_builtins"
+            | "no_link"
+            | "recursion_limit"
+            | "type_length_limit"
+            | "move_size_limit"
+            | "windows_subsystem"
+            | "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "must_use"
+            | "must_not_suspend"
+            | "deprecated"
+            | "deprecated_safe"
+            | "doc"
+            | "inline"
+            | "cold"
+            | "track_caller"
+            | "target_feature"
+            | "force_target_feature"
+            | "repr"
+            | "align"
+            | "non_exhaustive"
+            | "used"
+            | "link_name"
+            | "link_ordinal"
+            | "instruction_set"
+            | "optimize"
+            | "coverage"
+            | "debugger_visualizer"
+            | "collapse_debuginfo"
+            | "thread_local"
+            | "panic_handler"
+            | "lang"
+            | "feature"
+            | "stable"
+            | "unstable"
+            | "unstable_feature_bound"
+            | "marker"
+            | "fundamental"
+            | "may_dangle"
+            | "const_trait"
+            | "ffi_pure"
+            | "ffi_const"
+            | "compiler_builtins"
+            | "profiler_runtime"
+            | "needs_allocator"
+            | "panic_runtime"
+            | "needs_panic_runtime"
+            | "omit_gdb_pretty_printer_section"
+            | "register_tool"
+            | "default_lib_allocator"
+            | "no_sanitize"
+            | "sanitize"
+            | "test_runner"
+            | "start"
+            | "prelude_import"
+            | "patchable_function_entry"
+            | "allow_internal_unstable"
+            | "allow_internal_unsafe"
+            | "cfi_encoding"
+            | "type_const"
+            | "coroutine"
+            | "define_opaque"
+            | "default"
+            | "pointee"
+    )
+}
 
 /// What the last tokens leave open outside an attribute's own reading.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -225,12 +240,13 @@ impl InAttr {
 }
 
 /// The reading of an attribute's name.
+#[blaze::max_complexity(O(1))]
 fn name(text: &str) -> Head {
     let text = text.strip_prefix("r#").unwrap_or(text);
     let tool = TOOLS.contains(&text);
-    let flags = if text == "cfg_attr" || INERT.contains(&text) || text.starts_with("rustc_") {
+    let flags = if text == "cfg_attr" || is_inert(text) || text.starts_with("rustc_") {
         ItemFlags::NONE
-    } else if FOREIGN.contains(&text) {
+    } else if is_foreign(text) {
         ItemFlags::FOREIGN
     } else {
         // A tool's name alone (`#[rustfmt]`) is no tool attribute: a macro's.
@@ -315,10 +331,10 @@ impl Scan {
         };
         self.after = next.unwrap_or(match kind {
             IDENT => After::Name {
-                // Each name of [`ASM`] starts with one of these bytes: most identifiers are
+                // Each name of [`is_asm`] starts with one of these bytes: most identifiers are
                 // told apart by their first.
                 asm: matches!(text.as_bytes().first(), Some(b'a' | b'g' | b'n' | b'r'))
-                    && ASM.contains(&text.strip_prefix("r#").unwrap_or(text)),
+                    && is_asm(text.strip_prefix("r#").unwrap_or(text)),
             },
             UNSAFE_KW => {
                 flags |= ItemFlags::UNSAFE;

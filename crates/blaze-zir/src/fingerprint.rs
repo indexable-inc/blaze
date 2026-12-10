@@ -145,6 +145,14 @@ fn is_inline_attr(view: ZirView<'_>, inst: usize) -> bool {
 /// Whether callers can observe the item body. This reads structural columns only,
 /// so it also works on the builder's view before either digest column is filled.
 pub fn item_exports_body(view: ZirView<'_>, item: usize) -> bool {
+    item_exports_body_with_cache(view, item, None)
+}
+
+fn item_exports_body_with_cache(
+    view: ZirView<'_>,
+    item: usize,
+    owner_generic: Option<&[u8]>,
+) -> bool {
     match kind(view, item) {
         ItemKind::Const | ItemKind::Struct | ItemKind::Enum | ItemKind::Union
         | ItemKind::Type | ItemKind::TraitAlias | ItemKind::MacroRules | ItemKind::MacroDef
@@ -174,11 +182,17 @@ pub fn item_exports_body(view: ZirView<'_>, item: usize) -> bool {
             }
             // Only methods directly owned by a generic `impl` or `trait` inherit its type/const
             // parameters; local functions inside a method body do not inherit enclosing generics.
-            matches!(owner_kind, ItemKind::Impl | ItemKind::Trait)
-                && signature_nodes(view, owner).any(|inst| {
+            if !matches!(owner_kind, ItemKind::Impl | ItemKind::Trait) {
+                return false;
+            }
+            if let Some(cached) = owner_generic {
+                cached[owner] != 0
+            } else {
+                signature_nodes(view, owner).any(|inst| {
                     [K::TYPE_PARAM as u16, K::CONST_PARAM as u16]
                         .contains(&(view.data[inst] as u16))
                 })
+            }
         }
         _ => false,
     }
@@ -188,13 +202,30 @@ fn ignored(kind: K) -> bool {
     matches!(kind, K::COMMENT | K::WHITESPACE | K::OUTER_DOC_COMMENT | K::INNER_DOC_COMMENT)
 }
 
-fn hash_token(hash: &mut Hasher, kind: K, text: &str, joint: bool) {
-    hash.update(&(kind as u16).to_le_bytes());
-    hash.update(&(text.len() as u32).to_le_bytes());
-    hash.update(text.as_bytes());
-    hash.update(&[joint as u8]);
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn hash_token_bytes(hash: &mut Hasher, kind: K, bytes: &[u8], joint: bool) {
+    let mut header = [0u8; 6];
+    header[..2].copy_from_slice(&(kind as u16).to_le_bytes());
+    header[2..6].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    if bytes.len() <= 57 {
+        let mut buf = [0u8; 64];
+        buf[..6].copy_from_slice(&header);
+        buf[6..6 + bytes.len()].copy_from_slice(bytes);
+        buf[6 + bytes.len()] = joint as u8;
+        hash.update(&buf[..7 + bytes.len()]);
+    } else {
+        hash.update(&header);
+        hash.update(bytes);
+        hash.update(&[joint as u8]);
+    }
 }
 
+fn hash_token(hash: &mut Hasher, kind: K, text: &str, joint: bool) {
+    hash_token_bytes(hash, kind, text.as_bytes(), joint);
+}
+
+#[blaze::max_complexity(O(N))]
 fn hash_normalized_tokens(
     hash: &mut Hasher, view: ZirView<'_>, range: RangeU32, preserve_adjacency: bool,
 ) {
@@ -203,18 +234,58 @@ fn hash_normalized_tokens(
         let kind = parser::word_kind(word);
         (!ignored(kind)).then_some((index, word, kind))
     }).peekable();
+    let has_ctx = !view.token_contexts.is_empty();
     while let Some((index, word, kind)) = tokens.next() {
-        let text = view.raw_token_text(index);
-        if view.token_contexts.is_empty() {
+        let bytes = &view.strings[view.token_ranges[index].as_range()];
+        if !has_ctx {
             let joint = tokens.peek().is_some_and(|&(next, _, next_kind)| {
                 view.token_ranges[index].end == view.token_ranges[next].start
                     && (preserve_adjacency || parser::token_key::joined(kind, next_kind))
             });
-            hash_token(hash, kind, text, joint);
+            hash_token_bytes(hash, kind, bytes, joint);
         } else {
-            hash.update(&word.to_le_bytes());
-            hash.update(&(text.len() as u32).to_le_bytes());
-            hash.update(text.as_bytes());
+            let mut header = [0u8; 8];
+            header[..4].copy_from_slice(&word.to_le_bytes());
+            header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            hash.update(&header);
+            hash.update(bytes);
+        }
+    }
+}
+
+/// Feeds the exact normalized token framing of `range` into two hashers in one pass (avoids
+/// double-scanning exported bodies into both `sig_hash` and `body_hash`).
+#[blaze::max_complexity(O(N))]
+fn hash_normalized_tokens_pair(
+    first: &mut Hasher,
+    second: &mut Hasher,
+    view: ZirView<'_>,
+    range: RangeU32,
+    preserve_adjacency: bool,
+) {
+    let mut tokens = range.as_range().filter_map(|index| {
+        let word = view.raw_tokens[index];
+        let kind = parser::word_kind(word);
+        (!ignored(kind)).then_some((index, word, kind))
+    }).peekable();
+    let has_ctx = !view.token_contexts.is_empty();
+    while let Some((index, word, kind)) = tokens.next() {
+        let bytes = &view.strings[view.token_ranges[index].as_range()];
+        if !has_ctx {
+            let joint = tokens.peek().is_some_and(|&(next, _, next_kind)| {
+                view.token_ranges[index].end == view.token_ranges[next].start
+                    && (preserve_adjacency || parser::token_key::joined(kind, next_kind))
+            });
+            hash_token_bytes(first, kind, bytes, joint);
+            hash_token_bytes(second, kind, bytes, joint);
+        } else {
+            let mut header = [0u8; 8];
+            header[..4].copy_from_slice(&word.to_le_bytes());
+            header[4..8].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            first.update(&header);
+            first.update(bytes);
+            second.update(&header);
+            second.update(bytes);
         }
     }
 }
@@ -283,9 +354,10 @@ fn hash_item<P: FingerprintPolicy>(
     let includes_body = exports_body && !P::OMIT_EXPORTED_BODY_FROM_SIG;
     sig_hash.update(&[includes_body as u8]);
     if includes_body {
-        hash_normalized_tokens(&mut sig_hash, view, body, preserve_adjacency);
+        hash_normalized_tokens_pair(&mut sig_hash, &mut body_hash, view, body, preserve_adjacency);
+    } else {
+        hash_normalized_tokens(&mut body_hash, view, body, preserve_adjacency);
     }
-    hash_normalized_tokens(&mut body_hash, view, body, preserve_adjacency);
     if P::LEAK_ABSOLUTE_SPAN {
         let absolute = view.item_file_starts[item].to_le_bytes();
         sig_hash.update(&absolute);
@@ -313,17 +385,36 @@ pub(crate) fn item_fingerprint(view: ZirView<'_>, item: usize) -> ItemFingerprin
 
 /// Populate digests and assign sibling disambiguators without reordering the item directory.
 pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) using alloc: Alloc<'_> {
+    let item_count = file.item_count();
     file.item_sig_hash.clear();
     file.item_body_hash.clear();
-    let keys = HashKeys::new(file.view());
-    for item in 0..file.item_count() {
+    file.item_sig_hash.reserve(item_count);
+    file.item_body_hash.reserve(item_count);
+    // Precompute once per `impl`/`trait` whether it declares type/const generics so methods inside
+    // large generic `impl` blocks check in O(1) instead of re-scanning the owner signature O(M*S).
+    let mut owner_generic = Vec::with_capacity(item_count);
+    let keys = {
         let view = file.view();
-        let (sig, body) = hash_item::<P>(view, item, item_exports_body(view, item), &keys);
+        for item in 0..item_count {
+            let has_generics = matches!(kind(view, item), ItemKind::Impl | ItemKind::Trait)
+                && signature_nodes(view, item).any(|inst| {
+                    [K::TYPE_PARAM as u16, K::CONST_PARAM as u16]
+                        .contains(&(view.data[inst] as u16))
+                });
+            owner_generic.push(has_generics as u8);
+        }
+        HashKeys::new(view)
+    };
+    for item in 0..item_count {
+        let view = file.view();
+        let exports = item_exports_body_with_cache(view, item, Some(owner_generic.as_slice()));
+        let (sig, body) = hash_item::<P>(view, item, exports, &keys);
         file.item_sig_hash.push(sig.0);
         file.item_body_hash.push(body.0);
     }
-    let mut order = Vec::with_capacity(file.item_count());
-    order.extend_from_iter(0..file.item_count());
+    owner_generic.drop_with(alloc);
+    let mut order = Vec::with_capacity(item_count);
+    order.extend_from_iter(0..item_count);
     order.sort_unstable_by(|&a, &b| sibling_key(file, a).cmp(&sibling_key(file, b)).then(a.cmp(&b)));
     let mut previous = None;
     let mut count = 0;
@@ -339,8 +430,19 @@ pub fn compute_file_fingerprints_with<P: FingerprintPolicy>(file: &mut ZirFile) 
     order.drop_with(alloc);
 }
 
-fn sibling_key(file: &ZirFile, item: usize) -> (u32, u8, &str, [u8; 32]) {
-    let name = file.item_name_text(item);
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn item_name_bytes(file: &ZirFile, item: usize) -> &[u8] {
+    let p = file.item_name[item] as usize;
+    let start = file.extra[p] as usize;
+    let len = file.extra[p + 1] as usize;
+    &file.strings[start..start + len]
+}
+
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn sibling_key(file: &ZirFile, item: usize) -> (u32, u8, &[u8], [u8; 32]) {
+    let name = item_name_bytes(file, item);
     let head = if name.is_empty() { file.item_sig_hash[item] } else { [0; 32] };
     (file.item_parent[item], file.item_kind[item], name, head)
 }

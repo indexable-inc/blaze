@@ -693,26 +693,24 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                 }
                 _ => {
-                    // `#![blaze::arbitrary_ints]` (`blaze :: arbitrary_ints` in an expansion's
-                    // text) is a tool attribute: inert here, and read as a flag.
-                    attrs.arbitrary_ints |=
-                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "arbitrary_ints");
-                    // `#[blaze::drop_with]` on `DropWith<C>`: registers the trait as the
-                    // `blaze_drop_with` lang item so every downstream crate resolves it directly.
-                    attrs.drop_with |=
-                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "drop_with");
-                    // `#[blaze::provide]` on `Provide<C>`: registers the trait as the
-                    // `blaze_provide` lang item for implicit `using` capability coercion.
-                    attrs.provide |=
-                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "provide");
-                    // `#[blaze::immovable]` on ADTs: address-stable immovable type (never `Copy`,
-                    // never moved after initialization; constructed in place via `let` or `&out T`).
-                    attrs.immovable |=
-                        name.split_once("::").is_some_and(|(tool, rest)| tool.trim() == "blaze" && rest.trim() == "immovable");
+                    // Single split of the attribute path covers `blaze::*` flags and tool-namespace
+                    // classification without scanning for `"::"` five times per attribute.
+                    let split = name.split_once("::").map(|(first, rest)| (first.trim(), rest.trim()));
+                    if let Some(("blaze", rest)) = split {
+                        // `#![blaze::arbitrary_ints]`, `#[blaze::drop_with]`, `#[blaze::provide]`,
+                        // `#[blaze::immovable]` (also handles spaced expansion text `blaze :: ...`).
+                        match rest {
+                            "arbitrary_ints" => attrs.arbitrary_ints = true,
+                            "drop_with" => attrs.drop_with = true,
+                            "provide" => attrs.provide = true,
+                            "immovable" => attrs.immovable = true,
+                            _ => {}
+                        }
+                    }
                     // An attribute macro: a path no tool owns, or a name neither built in nor
                     // written after a derive (there it is the derive's helper, inert). The
                     // first one, outermost, takes the item (the Reference's order).
-                    // The tool's segment trimmed (`tool_segment`): an expansion's text spaces
+                    // The tool's segment trimmed (`split.0`): an expansion's text spaces
                     // its tokens (`rustfmt :: skip`, alloy-sol-macro's `BYTECODE` static), and a
                     // tool's attribute is inert however its path is spaced (task/tool_attr_spaced.rs).
                     // A tool here is one of `TOOLS`; a tool the crate root registers is known to
@@ -727,11 +725,12 @@ impl<'s, 'a> Cfg<'s, 'a> {
                             | "std::contracts::requires"
                             | "std::contracts::ensures"
                     );
-                    let tool = tool_segment(name).map(|first| TOOLS.contains(&first));
+                    let tool = split.map(|(first, _)| TOOLS.contains(&first));
+                    let builtin = tool.is_none() && is_builtin_attr(name);
                     let candidate = !builtin_contract
                         && match tool {
                             Some(tool) => !tool,
-                            None => !is_builtin_attr(name) && attrs.derives.is_empty(),
+                            None => !builtin && attrs.derives.is_empty(),
                         };
                     if candidate {
                         attrs.takers.push(name);
@@ -743,7 +742,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     // derive it is one of the item's after-derive calls too (derive_where's
                     // `#[::derive_where::derive_where_visited]`); `Lower::attrs` drops the paths
                     // of the crate's registered tools.
-                    if !builtin_contract && tool.map_or(!is_builtin_attr(name), |tool| !tool) {
+                    if !builtin_contract && tool.map_or(!builtin, |tool| !tool) {
                         attrs.others.push(name);
                         attrs.derives_before.push(attrs.derives.len());
                     }
@@ -762,13 +761,15 @@ impl<'s, 'a> Cfg<'s, 'a> {
 /// attribute macros ([`PRELUDE_ATTR_MACROS`]); a `rustc_` name (no table lists them; only the
 /// toolchain's crates write them); a derive's helper (sent by `Lower::helper_checks`, after the
 /// item's derives, names-attr-4).
+#[blaze::max_complexity(O(1))]
 fn cells_answer(path: &str) -> Option<&str> {
     let path = path.trim();
     match tool_segment(path) {
         Some(first) => TOOLS.contains(&first).then_some(path),
         None => {
-            let read_here = matches!(path, "cfg" | "cfg_attr" | "unsafe") || PRELUDE_ATTR_MACROS.contains(&path);
-            (BUILTIN_ATTRS.contains(&path) && !read_here).then_some(path)
+            let read_here = matches!(path, "cfg" | "cfg_attr" | "unsafe")
+                || PRELUDE_ATTR_MACROS.binary_search(&path).is_ok();
+            (BUILTIN_ATTRS.binary_search(&path).is_ok() && !read_here).then_some(path)
         }
     }
 }

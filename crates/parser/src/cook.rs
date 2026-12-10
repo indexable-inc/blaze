@@ -9,7 +9,7 @@ use core::ops::Range;
 
 use rustc_lexer::{Base, LiteralKind, RawStrError, validate_raw_str};
 use crate::Message;
-use crate::line_break::is_bare_cr;
+use crate::line_break::{find_byte, is_bare_cr};
 #[cfg(doc)]
 use crate::line_break::line_comment_text;
 use crate::unescape::{EscapeError, Mode, check_for_errors};
@@ -209,9 +209,14 @@ pub fn doc_comment_errors(content: &str, block: bool, mut report: impl FnMut(Coo
         false => "bare CR not allowed in doc-comment",
     };
     let bytes = content.as_bytes();
-    for idx in (0..bytes.len()).filter(|&idx| is_bare_cr(&bytes[idx..])) {
-        let idx = idx as u32;
-        report(CookError::new(idx..idx + 1, message));
+    let mut at = 0usize;
+    while let Some(rel) = find_byte(&bytes[at..], b'\r') {
+        let idx = at + rel;
+        if is_bare_cr(&bytes[idx..]) {
+            let idx = idx as u32;
+            report(CookError::new(idx..idx + 1, message));
+        }
+        at = idx + 1;
     }
 }
 

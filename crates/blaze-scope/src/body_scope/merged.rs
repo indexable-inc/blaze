@@ -87,7 +87,12 @@ pub fn impl_rows_digest(body: &BodyScope<'_>, rows: &[ImplRow]) -> ContentId {
                 h.update(&[0, why as u8]);
             }
         }
-        let header = body.impls.iter().find(|i| i.key == r.key).map_or("", |i| i.header);
+        // `body.impls` is sorted by `key` (`BodyScope::impls`); binary search avoids O(I^2) scan.
+        let header = body
+            .impls
+            .binary_search_by_key(&r.key, |i| i.key)
+            .ok()
+            .map_or("", |idx| body.impls[idx].header);
         h.update(&count(header.len())).update(header.as_bytes());
         text_into(&mut h, body, r.key);
         // Its members as the solve joined them (an expansion's members included), in order.

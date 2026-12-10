@@ -50,7 +50,7 @@ const FIRST_GROUPS: usize = 2;
 /// Never fewer shards than this, so a small machine still spreads its writers.
 const LEAST_SHARD_BITS: u32 = 4;
 
-const CHUNK_ALIGN: usize = 64;
+const CHUNK_ALIGN: usize = 128;
 const FIRST_CHUNK: usize = 1024;
 /// The largest chunk, one huge page.
 const LAST_CHUNK: usize = 2 * 1024 * 1024;
@@ -127,17 +127,34 @@ impl Table {
         self.hashes.len()
     }
 
-    /// The value with `hash` that `matches`, probing groups from the hash's home until one with
-    /// an empty slot.
+    /// Lock-free lookup: the value with `hash` that `matches`, probing groups from the hash's home
+    /// until one with an empty slot.
     #[inline]
-    fn find(&self, hash: u64, mut matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
+    fn find(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
+        self.find_with(hash, Ordering::Acquire, matches)
+    }
+
+    /// Lookup while holding the shard's exclusive [`InsertLock`]: the lock acquisition already
+    /// synchronizes with every prior insert on this shard, so `Relaxed` control-word loads suffice.
+    #[inline]
+    fn find_locked(&self, hash: u64, matches: impl FnMut(NonNull<u8>) -> bool) -> Option<NonNull<u8>> {
+        self.find_with(hash, Ordering::Relaxed, matches)
+    }
+
+    #[inline]
+    fn find_with(
+        &self,
+        hash: u64,
+        order: Ordering,
+        mut matches: impl FnMut(NonNull<u8>) -> bool,
+    ) -> Option<NonNull<u8>> {
         let ctrl = |at: usize| {
             crate::table::probes::count();
-            Ctrl::<GROUP>(self.groups[at].ctrl.load(Ordering::Acquire))
+            Ctrl::<GROUP>(self.groups[at].ctrl.load(order))
         };
         swiss::find(hash, swiss::tag(hash), self.groups.len(), ctrl, |at| {
-            // Relaxed: the tag's `Acquire` above ordered the slot's writes before us; only tags
-            // published in the loaded word are matched.
+            // Relaxed: either the tag's `Acquire` above or the caller's exclusive `InsertLock`
+            // ordered the slot's writes before us; only tags published in the loaded word match.
             let value = NonNull::new(self.groups[at.group].values[at.slot].load(Ordering::Relaxed))
                 .expect("a published slot holds a value");
             matches(value).then_some(value)
@@ -211,16 +228,22 @@ impl Store {
         hash: u64,
         mut matches: impl FnMut(NonNull<u8>) -> bool,
     ) -> Entry<'_> {
-        if let Some(found) = self.find(hash, &mut matches) {
-            return Entry::Found(found);
-        }
         let shard = self.shard(hash);
-        let state = self.writers[shard].lock();
-        // Another thread may have inserted it between the look above and the lock.
-        if let Some(found) = self.find(hash, &mut matches) {
+        let slot = &self.tables[shard];
+        if let Some(table) = slot.load(Ordering::Acquire)
+            && let Some(found) = table.find(hash, &mut matches)
+        {
             return Entry::Found(found);
         }
-        Entry::Vacant(Vacant { table: &self.tables[shard], state, hash })
+        let state = self.writers[shard].lock();
+        // Another thread may have inserted it between the look above and the lock. Under the
+        // shard's exclusive lock, only prior lock holders wrote `slot` and its control words.
+        if let Some(table) = slot.load(Ordering::Relaxed)
+            && let Some(found) = table.find_locked(hash, &mut matches)
+        {
+            return Entry::Found(found);
+        }
+        Entry::Vacant(Vacant { table: slot, state, hash })
     }
 
     /// How many values the store holds.
@@ -254,7 +277,8 @@ impl Vacant<'_> {
 
     /// The table to insert one more value into, at most half full after it.
     fn table_for_one_more(&mut self) -> &'static Table {
-        let current = self.table.load(Ordering::Acquire);
+        // Relaxed: `self.state` holds the shard's exclusive lock, the only writer to `self.table`.
+        let current = self.table.load(Ordering::Relaxed);
         let capacity = current.map_or(0, Table::capacity);
         if let Some(table) = current
             && (self.state.len + 1) * 2 <= capacity

@@ -33,8 +33,8 @@ pub(crate) struct Parser<'t, S: Sink = EventSink> {
     depth: u32,
     /// Whether `fn` bodies are skipped as lazy nodes ([`crate::outline`]).
     outline: bool,
-    /// Which tokens are a `{` some `}` closes ([`Parser::curly_closes`]), made when first asked.
-    closed_curlies: Option<Vec<bool>>,
+    /// Compact bitset of `{` tokens closed by a `}` ([`Parser::curly_closes`]), made when first asked.
+    closed_curlies: Option<Vec<u64>>,
     /// Whether a path type followed by the contextual `is` is a bare pattern type `T is PAT`
     /// (`#![blaze::pattern_types]`, docs/plan/design/edition.md, section 8). True for a
         /// whole file or expansion, where `T is` was never valid; false for a macro fragment
@@ -532,18 +532,19 @@ impl<'t, S: Sink> Parser<'t, S> {
     pub(crate) fn curly_closes(&mut self, open: usize) -> bool {
         let inp = self.inp;
         let closed = self.closed_curlies.get_or_insert_with(|| {
-            let mut closed = vec![false; inp.len()]; // alloc: once a parse, an error path
-            let mut unclosed = Vec::new(); // alloc: once a parse, an error path
-            for at in 0..inp.len() {
+            let n = inp.len();
+            let mut closed = vec![0u64; n.div_ceil(64)]; // alloc: once a parse, an error path
+            let mut unclosed = Vec::with_capacity(64); // alloc: once a parse, an error path
+            for at in 0..n {
                 match inp.kind(at) {
                     // A whole body in one token ([`Parser::lazy_body`]): closed by itself.
                     T!['{'] if inp.contextual_kind(at) == SyntaxKind::LAZY_BODY => {
-                        closed[at] = true
+                        closed[at >> 6] |= 1u64 << (at & 63);
                     }
                     T!['{'] => unclosed.push(at),
                     T!['}'] => {
                         if let Some(it) = unclosed.pop() {
-                            closed[it] = true;
+                            closed[it >> 6] |= 1u64 << (it & 63);
                         }
                     }
                     _ => (),
@@ -551,7 +552,10 @@ impl<'t, S: Sink> Parser<'t, S> {
             }
             closed
         });
-        closed.get(open).copied().unwrap_or(false)
+        if open >= inp.len() {
+            return false;
+        }
+        closed.get(open >> 6).is_some_and(|&word| (word >> (open & 63)) & 1 != 0)
     }
 
     /// Counts one step that consumed no token, and panics when there have been too many: the
