@@ -2858,6 +2858,82 @@ fn run_program_with(
     if let Some(status_out) = status_out {
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
+    let fast_mode = crate::fast_run::FastRunMode::from_env_and_flag(
+        crate::fast_run::read_opt_inproc_env(launch.env)?,
+        false,
+    )
+    .map_err(|err| CliError::Usage(err.summary()))?;
+    let fast_facts = crate::fast_run::FastRunProgramFacts {
+        has_native_ffi: native.send.is_some(),
+        has_link_native_libs: native.send.is_some(),
+        has_custom_global_allocator: false,
+        stage_b_air_complete: false,
+        live_hot_reload: launch.live,
+        has_unhandled_host_io: !launch.raw_grants.is_empty(),
+        estimated_hot_loop_iters: 0,
+    };
+    let mut fast_gate = crate::fast_run::FastRunGate::new(crate::fast_run::FastRunPolicy::with_mode(fast_mode));
+    match fast_gate
+        .run_or_handoff::<blaze_air::opt::NoCallees>(&fast_facts, None, alloc)
+        .map_err(|err| CliError::Usage(err.summary()))?
+    {
+        crate::fast_run::FastRunExecution::CompletedInproc {
+            exit_code,
+            return_values,
+            return_count,
+            report,
+        } => {
+            let _ = (return_values, return_count, report.steps_executed);
+            phases.mark_cx(cx, "fast_run_inproc", frame);
+            return Ok(Status(exit_code));
+        }
+        crate::fast_run::FastRunExecution::TrappedInproc { trap_code, report } => {
+            let _ = report.steps_executed;
+            phases.mark_cx(cx, "fast_run_inproc_trap", frame);
+            return Ok(Status(u8::try_from(trap_code).unwrap_or(1).max(1)));
+        }
+        crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
+            let _ = (reason, had_side_effects);
+            let patch_status = crate::fast_run::try_patch_dirty_code_records(
+                None,
+                fast_gate.metrics_mut(),
+                alloc,
+            )
+            .map_err(|err| CliError::Usage(err.summary()))?;
+            match patch_status {
+                crate::fast_run::DirtySlotPatchStatus::NoBaselineSlots
+                | crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::AlreadyUpToDate,
+                ) => {}
+                crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::PatchedInPlace {
+                        patched_slots,
+                        bytes_written,
+                        skipped_clonefile,
+                        updated_slots,
+                    },
+                ) => {
+                    let _ = (patched_slots, bytes_written, skipped_clonefile);
+                    drop(updated_slots);
+                }
+                crate::fast_run::DirtySlotPatchStatus::Outcome(
+                    crate::fast_run::DirtySlotPatchOutcome::RequiresFullLink { reason },
+                ) => {
+                    let _ = reason;
+                }
+            }
+            let fast_metrics = fast_gate.metrics();
+            let _ = (
+                fast_metrics.inproc_hits,
+                fast_metrics.native_handoffs,
+                fast_metrics.clonefile_skipped,
+                fast_metrics.execve_skipped,
+                fast_metrics.dirty_slots_patched,
+                fast_metrics.interp_steps,
+                fast_metrics.last_handoff_reason,
+            );
+        }
+    }
     let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
     drop(names);
     drop(ids);

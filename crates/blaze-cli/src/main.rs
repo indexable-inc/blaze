@@ -38,6 +38,7 @@ mod data_include;
 mod deploy;
 mod auth_command;
 mod env_cmd;
+mod fast_run;
 mod fetch;
 mod fix;
 mod front_load;
