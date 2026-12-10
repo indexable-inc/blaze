@@ -973,7 +973,10 @@ pub struct Token { pub id: i32 }
 
 impl Token {
     #[blaze::consumes]
-    fn finish(self) -> i32 { self.id }
+    fn finish(self) -> i32 {
+        let Token { id } = self;
+        id
+    }
 }
 
 fn check_borrow_traits<T: Debug + PartialEq + Eq + Hash>(a: &T, b: &T) -> i32 {

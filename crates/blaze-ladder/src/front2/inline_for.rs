@@ -4713,6 +4713,59 @@ pub fn specialize_one_generic_inline_for<'n, S: NamesSource<'n>>(
 
 type ConcreteCall = (ItemKey, Covariant<'static, Vec<PTy>>);
 
+/// When `callee` is `PartialEq::eq`, `Hash::hash`, or `Debug::fmt` at concrete ground `args`
+/// whose `Self` is a Blaze-edition all-`pub` struct with no explicit impl (`resolve_instance_full`
+/// returned `None`), returns the `bstd`-owned `#[blaze::auto_pub_struct(..)]` `inline for` hook
+/// and its concrete type arguments so eager `Front2Program` specializes it on demand too.
+fn auto_struct_inline_hook<'n>(
+    r: &mut Records<'_, 'n>,
+    callee: ItemKey,
+    args: &[PTy],
+    generic_inline: &Set<ItemKey>,
+    alloc: Alloc<'static>,
+) -> Option<(ItemKey, Covariant<'static, Vec<PTy>>)> {
+    let &me = args.first()?;
+    let PNode::Adt(adt_k, _) = r.store.tys.view().node(me).ok()? else {
+        return None;
+    };
+    let flags = r.store.auto_pub_flags(r.names, r.keys, adt_k);
+    if !flags.has(super::heads::AutoPubFlags::STRUCTURAL) {
+        return None;
+    }
+    let paths = crate::resolve::Paths { names: r.names };
+    let trait_fn = |li: tc::LangItem, name: &str| -> Option<ItemKey> {
+        let lib = super::langs::find(r.index, paths, li).ok().flatten()?;
+        let trait_key = super::keys::checker_of(lib);
+        r.keys.filed_member(trait_key, super::keys::MemberKind::Fn, name)
+    };
+    let (hook_lang, hook_slice): (&str, &[PTy]) =
+        if trait_fn(tc::LangItem::PartialEq, "eq") == Some(callee) {
+            if args.len() != 2 || args[0] != args[1] || flags.has(super::heads::AutoPubFlags::NO_PARTIAL_EQ) {
+                return None;
+            }
+            ("blaze_auto_partial_eq", &args[..1])
+        } else if trait_fn(tc::LangItem::Hash, "hash") == Some(callee) {
+            if args.len() != 2 || flags.has(super::heads::AutoPubFlags::NO_HASH) {
+                return None;
+            }
+            ("blaze_auto_hash", args)
+        } else if trait_fn(tc::LangItem::FmtDebug, "fmt") == Some(callee) {
+            if args.len() != 1 || flags.has(super::heads::AutoPubFlags::NO_DEBUG) {
+                return None;
+            }
+            ("blaze_auto_debug_fmt", args)
+        } else {
+            return None;
+        };
+    let hook_lib = r.index.lang(hook_lang)?;
+    let hook_item = r.keys.file_asked_key(r.names, hook_lib);
+    if !generic_inline.contains(&hook_item) {
+        return None;
+    }
+    let hook_args = with alloc = alloc { Covariant::new(Vec::from_slice(hook_slice), alloc) };
+    Some((hook_item, hook_args))
+}
+
 /// Discovers every concrete call `(callee, concrete_args)` targeting any reached generic
 /// `inline for` function, specializes & unrolls each concrete instance, and reaches all newly
 /// discovered callees into `census`.
@@ -4903,6 +4956,10 @@ pub fn specialize_generic_inline_fors<'n>(
                             let imported = Covariant::new(Vec::from_slice(&impl_args), alloc);
                             add_call(&mut concrete_calls, r.store.tys.view(), impl_item, imported);
                         }
+                    } else if let Some((hook_item, hook_args)) =
+                        auto_struct_inline_hook(r, callee, &args, &generic_inline, alloc)
+                    {
+                        add_call(&mut concrete_calls, r.store.tys.view(), hook_item, hook_args);
                     }
                     // Propagate concrete args through generic wrapper functions (e.g. `wrapper<U>` -> `score_all<U>`).
                     let found_checked = census
