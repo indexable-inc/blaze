@@ -130,26 +130,83 @@ impl fmt::Display for SnapshotError {
 }
 
 /// The planted bugs of `snapshot_tests`; outside tests, none.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SnapshotPlant {
     None,
     /// Taking a snapshot commits the arena first, "so it is complete": a key put and not yet
     /// committed when the snapshot was asked is read through it.
+    #[cfg(test)]
     CommitsFirst,
     /// The lookup compares only the key's first eight bytes (the interpolation's prefix): on a
     /// collision of the prefix it returns another key's bytes.
+    #[cfg(test)]
     ShortPrefix,
     /// Taken without making the store whole: a row not mapped yet (a lazy open's) is not listed,
     /// and its committed keys read as absent.
+    #[cfg(test)]
     SkipsMapAll,
     /// `Visibility::InArena`: the view reads every run and block of the shared arena published
     /// by the time of the READ, not of the take: a record put (and sealed by a later take) after
     /// this snapshot was taken is seen through it (seq N sees N + 1).
+    #[cfg(test)]
     SeesLater,
     /// `Visibility::InArena`: the take's block watermark one block short, as a take that
     /// published a run before its last record's bytes would leave it.
+    #[cfg(test)]
     ShortWatermark,
+}
+
+impl SnapshotPlant {
+    #[inline(always)]
+    const fn is_commits_first(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::CommitsFirst)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    const fn is_short_prefix(self) -> bool {
+        matches!(self, Self::ShortPrefix)
+    }
+
+    #[inline(always)]
+    const fn is_skips_map_all(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::SkipsMapAll)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[inline(always)]
+    const fn is_sees_later(self) -> bool {
+        #[cfg(test)]
+        {
+            matches!(self, Self::SeesLater)
+        }
+        #[cfg(not(test))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
+    #[cfg(test)]
+    #[inline(always)]
+    const fn is_short_watermark(self) -> bool {
+        matches!(self, Self::ShortWatermark)
+    }
 }
 
 /// One listed segment: its manifest row (where its index lies), its mapping, shared, the
@@ -167,7 +224,8 @@ impl Listed {
     fn probe(&self, key: &Key, sidecars: Option<&SidecarMapped>, plant: SnapshotPlant) -> Option<(Tag, Proved<'_>)> {
         let file = self.map.bytes();
         let run = self.seg.run(file);
-        let row = if plant == SnapshotPlant::ShortPrefix {
+        #[cfg(test)]
+        let row = if plant.is_short_prefix() {
             if self.sidecar.as_ref().is_some_and(|sidecar| !sidecar.may_contain(sidecars, &key.0.0)) {
                 return None;
             }
@@ -177,6 +235,15 @@ impl Listed {
         } else {
             format::find(run, &key.0)
         }?;
+        #[cfg(not(test))]
+        let row = {
+            let _ = plant;
+            if let Some(sidecar) = &self.sidecar {
+                sidecar.probe_segment(sidecars, run, key).row()
+            } else {
+                format::find(run, &key.0)
+            }?
+        };
         let entry = Entry::read(&run[row * ENTRY..(row + 1) * ENTRY]);
         let bytes = &file[entry.at as usize..(entry.at + u64::from(entry.len)) as usize];
         Some((entry.tag, Proved { bytes, proof: self.proof }))
@@ -236,7 +303,7 @@ impl<A: Allocator> Snapshot<A> {
     /// must be whole ([`Plain::whole`]); the plant [`SnapshotPlant::SkipsMapAll`] takes it anyway.
     pub(crate) fn of<P: Allocator + Clone>(plain: &Plain<P>, alloc: A, plant: SnapshotPlant) -> Result<Snapshot<A>, SnapshotError> {
         let generation = plain.generation();
-        if !plain.whole() && plant != SnapshotPlant::SkipsMapAll {
+        if !plain.whole() && !plant.is_skips_map_all() {
             return Err(SnapshotError::NotWhole { generation });
         }
         let reads = plain.reads();
@@ -305,7 +372,7 @@ impl<A: Allocator> Snapshot<A> {
         if let Some(view) = &self.arena {
             // Probe the arena's runs newest first. A repointed name can be present in several
             // runs, each of which keeps the bytes visible when it was sealed.
-            let unbounded = self.plant == SnapshotPlant::SeesLater;
+            let unbounded = self.plant.is_sees_later();
             if let Some((slab, entry)) = view.find(&key.0.0, unbounded)
                 && namespace.is_none_or(|want| want == entry.namespace)
             {
@@ -383,6 +450,7 @@ fn in_space<P: Allocator + Clone>(plain: &Plain<P>, space: Namespace) -> impl It
 
 /// The planted bug [`SnapshotPlant::ShortPrefix`]: a bisection that compares the first eight
 /// bytes of each key alone and takes the first entry whose prefix equals the key's.
+#[cfg(test)]
 fn find_by_prefix(run: &[u8], key: &ContentId) -> Option<usize> {
     let want = &key.0[..8];
     let (mut low, mut high) = (0usize, run.len() / ENTRY);
@@ -407,16 +475,17 @@ impl<D: Driver, A: Allocator + Clone> Lent<D, A> {
     }
 
     pub(crate) fn snapshot_planted<B: Allocator>(&self, alloc: B, plant: SnapshotPlant) -> Result<Snapshot<B>, SnapshotError> {
-        if plant == SnapshotPlant::CommitsFirst {
+        if plant.is_commits_first() {
             self.commit().map_err(|why| SnapshotError::Lent { doing: "committing the arena before the snapshot (planted)", why })?;
         }
-        if plant != SnapshotPlant::SkipsMapAll {
+        if !plant.is_skips_map_all() {
             self.map_all().map_err(|why| SnapshotError::Lent { doing: "mapping every segment named", why })?;
         }
         // `Visibility::InArena`: the puts since the last take sealed, and what is published now
         // seen (nothing under `AfterCommit`, which has no shared arena).
         let view = self.seal_run().map_err(|why| SnapshotError::Lent { doing: "sealing the shared arena's run", why })?;
-        let view = if plant == SnapshotPlant::ShortWatermark { view.map(ArenaView::short) } else { view };
+        #[cfg(test)]
+        let view = if plant.is_short_watermark() { view.map(ArenaView::short) } else { view };
         Ok(self.store_with(|store| Snapshot::of(store.core(), alloc, plant))?.with_arena(view))
     }
 }

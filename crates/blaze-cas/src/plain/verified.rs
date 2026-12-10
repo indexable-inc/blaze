@@ -32,7 +32,7 @@ use core::alloc::Allocator;
 
 use blaze_core::{FileName, Mapping};
 use blaze_own::Share;
-use blaze_keyed::store::{ENTRY, Generation, SegmentId, SegmentProof, StoreError};
+use blaze_keyed::store::{ALIGN, ENTRY, Generation, HEADER, SegmentId, SegmentProof, StoreError};
 
 use super::format::{self, Entry, Segment, record_crc};
 use super::par::{Par, Serial};
@@ -286,11 +286,14 @@ impl Verified {
     /// (store-next.md). Findings go to `out`; returns the next entry and the bytes walked.
     pub(crate) fn scrub_from<B: Allocator>(&self, from: usize, budget: u64, out: &mut Vec<Corrupt, B>) -> (usize, u64) {
         let run = self.run();
+        let count = (run.len() / ENTRY).min(self.seg.count as usize);
         let mut walked = 0u64;
         let mut i = from;
-        while i < self.seg.count as usize && (i == from || walked < budget) {
+        while i < count && (i == from || walked < budget) {
             self.scrub_entry(run, i, out);
-            walked += u64::from(u32::from_le_bytes(run[i * ENTRY + 40..i * ENTRY + 44].try_into().expect("4 bytes"))) + ENTRY as u64;
+            walked = walked
+                .saturating_add(u64::from(u32::from_le_bytes(run[i * ENTRY + 40..i * ENTRY + 44].try_into().expect("4 bytes"))))
+                .saturating_add(ENTRY as u64);
             i += 1;
         }
         (i, walked)
@@ -306,8 +309,20 @@ impl Verified {
                 return;
             }
         };
-        let end = entry.at + u64::from(entry.len);
-        if end > self.seg.index_at || record_crc(&entry.key, entry.tag, self.payload(&entry)) != entry.crc {
+        // Reject rotted offsets that overlap the header, violate alignment, overflow, or run past
+        // the index BEFORE slicing payload bytes (prevents OOB panic or hashing header bytes).
+        let valid_span = entry.at >= HEADER as u64
+            && entry.at.is_multiple_of(ALIGN)
+            && entry.at.checked_add(u64::from(entry.len)).is_some_and(|end| end <= self.seg.index_at);
+        if !valid_span {
+            out.push(Corrupt {
+                key: Key(entry.key),
+                pack: self.file.share(),
+                what: CorruptWhy::Entry("a rotted index entry's payload span lies outside the segment's payload area"),
+            });
+            return;
+        }
+        if record_crc(&entry.key, entry.tag, self.payload(&entry)) != entry.crc {
             out.push(Corrupt {
                 key: Key(entry.key),
                 pack: self.file.share(),

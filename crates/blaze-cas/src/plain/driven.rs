@@ -89,16 +89,41 @@ impl LocalDir {
     /// Puts a segment's bytes and its statement in the directory, unchanged; the segment it is.
     pub fn put(&self, bytes: &[u8], statement: &Statement) -> Result<SegmentId, StoreError> {
         let described = format::check_segment(bytes)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| os("mkdir", "a local source's directory", &e))?;
-        std::fs::write(self.path(&described.digest, "seg"), bytes).map_err(|e| os("write", "a local source's segment", &e))?;
-        std::fs::write(self.path(&described.digest, "statement"), statement.encode()).map_err(|e| os("write", "a local source's statement", &e))?;
+        let seg_id = format::segment_id(&described.digest);
+        std::fs::create_dir_all(&self.dir).map_err(|e| StoreError::Io {
+            doing: "creating a local source's directory",
+            file: StoreFile::Directory,
+            error: format!("{}: {e}", self.dir.display()),
+        })?;
+        let seg_path = self.path(&described.digest, "seg");
+        std::fs::write(&seg_path, bytes).map_err(|e| StoreError::Io {
+            doing: "writing a local source's segment",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{} ({} bytes): {e}", seg_path.display(), bytes.len()),
+        })?;
+        let stmt_path = self.path(&described.digest, "statement");
+        std::fs::write(&stmt_path, statement.encode()).map_err(|e| StoreError::Io {
+            doing: "writing a local source's statement",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{}: {e}", stmt_path.display()),
+        })?;
         Ok(SegmentId(described.digest))
     }
 
     /// `out.len()` bytes at `at` of the segment `digest`: one `pread`.
     fn read_at(&self, digest: &ContentId, at: u64, out: &mut [u8]) -> Result<(), StoreError> {
-        let file = std::fs::File::open(self.path(digest, "seg")).map_err(|e| os("open", "a local source's segment", &e))?;
-        file_read_exact_at(&file, out, at).map_err(|e| os("pread", "a local source's segment", &e))
+        let seg_id = format::segment_id(digest);
+        let seg_path = self.path(digest, "seg");
+        let file = std::fs::File::open(&seg_path).map_err(|e| StoreError::Io {
+            doing: "opening a local source's segment",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{}: {e}", seg_path.display()),
+        })?;
+        file_read_exact_at(&file, out, at).map_err(|e| StoreError::Io {
+            doing: "reading a local source's segment",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{} at byte {at} ({} bytes): {e}", seg_path.display(), out.len()),
+        })
     }
 }
 
@@ -111,12 +136,22 @@ impl Source for LocalDir {
         found.fill(None);
         let entries = match std::fs::read_dir(&self.dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(os("readdir", "a local source's directory", &e)),
+            Err(e) => {
+                return Err(StoreError::Io {
+                    doing: "listing a local source's directory",
+                    file: StoreFile::Directory,
+                    error: format!("{}: {e}", self.dir.display()),
+                });
+            }
             Ok(entries) => entries,
         };
         let mut digests: Vec<(ContentId, u64)> = Vec::new_in(Global);
         for entry in entries {
-            let entry = entry.map_err(|e| os("readdir", "a local source's directory", &e))?;
+            let entry = entry.map_err(|e| StoreError::Io {
+                doing: "reading an entry of a local source's directory",
+                file: StoreFile::Directory,
+                error: format!("{}: {e}", self.dir.display()),
+            })?;
             let name = entry.file_name();
             if let Some(stem) = name.to_str().and_then(|it| it.strip_suffix(".seg")) {
                 let digest = match blaze_hex::decode_array::<32>(stem.as_bytes()) {
@@ -128,7 +163,15 @@ impl Source for LocalDir {
                         | blaze_hex::DecodeError::OutputTooSmall(..),
                     ) => continue,
                 };
-                digests.push((digest, entry.metadata().map_err(|e| os("stat", "a local source's segment", &e))?.len()));
+                let len = entry
+                    .metadata()
+                    .map_err(|e| StoreError::Io {
+                        doing: "stating a local source's segment",
+                        file: StoreFile::Segment { id: format::segment_id(&digest) },
+                        error: format!("{}: {e}", entry.path().display()),
+                    })?
+                    .len();
+                digests.push((digest, len));
             }
         }
         // By digest, so the answer does not depend on the directory's order.
@@ -174,7 +217,12 @@ impl Source for LocalDir {
     }
 
     fn statement(&mut self, segment: &SegmentRef) -> Result<Statement, StoreError> {
-        let bytes = std::fs::read(self.path(&segment.digest().0, "statement")).map_err(|e| os("read", "a local source's statement", &e))?;
+        let stmt_path = self.path(&segment.digest().0, "statement");
+        let bytes = std::fs::read(&stmt_path).map_err(|e| StoreError::Io {
+            doing: "reading a local source's statement",
+            file: StoreFile::Segment { id: format::segment_id(&segment.digest().0) },
+            error: format!("{}: {e}", stmt_path.display()),
+        })?;
         Statement::decode(&bytes).map_err(|why| StoreError::Wire { what: "a local source's statement", why })
     }
 }
@@ -207,6 +255,8 @@ pub struct Driven<D: Driver, A: Allocator + Clone> {
     own: Vec<Completion>,
     /// Each mapped segment opened once more for `pread` ([`Driven::get_into`]), native only.
     files: BTreeMap<FileName, std::fs::File>,
+    /// Index watermark into `Plain::maps` for `O(delta)` `open_files()` scans.
+    opened_maps: usize,
     /// Commits whose targeted commit-root mapping did not settle within its bounded rounds and so
     /// mapped every segment ([`Driven::unsettled_root_maps`]).
     unsettled_root_maps: u32,
@@ -244,7 +294,11 @@ impl<A: Allocator + Clone> Driven<Native, A> {
     pub fn open_with_par<P: Par>(root: &Path, settings: &Settings, alloc: A, par: &P) -> Result<Driven<Native, A>, StoreError> {
         let dir = FileName::new("plain").expect("a relative name");
         let at = root.join(dir.as_str());
-        std::fs::create_dir_all(&at).map_err(|e| os("mkdir", "the plain store's directory", &e))?;
+        std::fs::create_dir_all(&at).map_err(|e| StoreError::Io {
+            doing: "creating the plain store's directory",
+            file: StoreFile::Directory,
+            error: format!("{}: {e}", at.display()),
+        })?;
         exclude_from_backup(&at)?;
         let driver = blaze_core::native(root, 2).map_err(|e| os("making the native driver", "the store's root", &e))?;
         let nonce = nonce();
@@ -289,20 +343,40 @@ impl<A: Allocator + Clone> Driven<Native, A> {
         };
         // A segment mapped at this probe is opened for pread now, once.
         self.open_files()?;
-        let file = self.files.get(&placed.file).ok_or(StoreError::Other { what: "a segment mapped and not opened for pread" })?;
+        let seg_id = format::segment_id(&placed.segment);
+        if !self.files.contains_key(&placed.file) {
+            let path = self.root.join(placed.file.as_str());
+            let opened = std::fs::File::open(&path).map_err(|e| StoreError::Io {
+                doing: "opening a mapped segment for pread",
+                file: StoreFile::Segment { id: seg_id },
+                error: format!("{}: {e}", path.display()),
+            })?;
+            self.files.insert(placed.file.share(), opened);
+        }
+        let file = self.files.get(&placed.file).expect("inserted segment descriptor above");
         out.resize(placed.len as usize, 0);
-        file_read_exact_at(file, out, placed.at).map_err(|e| os("pread", "a plain store's segment", &e))?;
+        file_read_exact_at(file, out, placed.at).map_err(|e| StoreError::Io {
+            doing: "reading a proved record via pread",
+            file: StoreFile::Segment { id: seg_id },
+            error: format!("{} key {:x} at byte {} ({} bytes): {e}", placed.file.as_str(), placed.key.0, placed.at, placed.len),
+        })?;
         Ok(Some(placed.tag))
     }
 
     fn open_files(&mut self) -> Result<(), StoreError> {
-        for file in self.core.mapped_files() {
-            if self.files.contains_key(file) {
-                continue;
+        let count = self.core.mapped_count();
+        for at in self.opened_maps..count {
+            let (seg_id, file) = self.core.mapped_segment_file(at);
+            if !self.files.contains_key(file) {
+                let path = self.root.join(file.as_str());
+                let opened = std::fs::File::open(&path).map_err(|e| StoreError::Io {
+                    doing: "opening a mapped segment for pread",
+                    file: StoreFile::Segment { id: seg_id },
+                    error: format!("{}: {e}", path.display()),
+                })?;
+                self.files.insert(file.share(), opened);
             }
-            let path = self.root.join(file.as_str());
-            let opened = std::fs::File::open(&path).map_err(|e| os("open", "a mapped segment, for pread", &e))?;
-            self.files.insert(file.share(), opened);
+            self.opened_maps = at + 1;
         }
         Ok(())
     }
@@ -371,6 +445,7 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             done: Vec::new_in(Global),
             own: Vec::new_in(Global),
             files: BTreeMap::new(),
+            opened_maps: 0,
             unsettled_root_maps: 0,
             #[cfg(test)]
             cut: None,
@@ -1303,12 +1378,49 @@ impl<D: Driver, A: Allocator + Clone> Driven<D, A> {
             let mut seg = Segment::of(&described, want.size());
             seg.temperature = format::temperature(&bytes);
             let file = FileName::new(&format!("{}/seg-{:016x}", self.core.dir().as_str(), seg.id)).expect("a store's file");
-            self.effects.push(Effect::WriteUnsynced { file: file.share(), bytes, tag: EffectTag(OWN_TAGS + i as u64) });
+            let write_tag = EffectTag(OWN_TAGS + i as u64);
+            self.effects.push(Effect::WriteUnsynced { file: file.share(), bytes, tag: write_tag });
             self.run("writing a fetched segment")?;
+            #[cfg(test)]
+            let ignore_broken = self.core.plant() == super::core::Plant::PullIgnoresBroken;
+            #[cfg(not(test))]
+            let ignore_broken = false;
+            let mut wrote = false;
             for completion in self.own.drain(..) {
-                if let Done::Failed(error) = completion.done {
-                    return Err(StoreError::Io { doing: "writing a fetched segment", file: StoreFile::Segment { id: seg.id }, error: error.0 });
+                if completion.tag != write_tag {
+                    continue;
                 }
+                match completion.done {
+                    Done::Written => wrote = true,
+                    Done::Failed(error) => {
+                        return Err(StoreError::Io {
+                            doing: "writing a fetched segment",
+                            file: StoreFile::Segment { id: seg.id },
+                            error: error.0,
+                        });
+                    }
+                    Done::Broken { error, .. } => {
+                        if ignore_broken {
+                            wrote = true;
+                        } else {
+                            return Err(StoreError::Io {
+                                doing: "writing a fetched segment",
+                                file: StoreFile::Segment { id: seg.id },
+                                error: error.0,
+                            });
+                        }
+                    }
+                    other => {
+                        return Err(StoreError::Io {
+                            doing: "writing a fetched segment",
+                            file: StoreFile::Segment { id: seg.id },
+                            error: format!("unexpected completion {other:?}"),
+                        });
+                    }
+                }
+            }
+            if !wrote {
+                return Err(StoreError::Unfinished { what: "writing a fetched segment" });
             }
             ids.push(seg.id);
             adopted.push(seg);

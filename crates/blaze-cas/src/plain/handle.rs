@@ -18,7 +18,7 @@
 
 use core::{
     alloc::Allocator,
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::{alloc::Global, sync::Arc, thread::ThreadId};
 
@@ -34,6 +34,7 @@ use super::{
     driven::Driven,
     format::{self, Entry, Segment},
     settings::Settings,
+    sidecar::{SidecarMapped, SnapshotSidecar},
     verified::Proof,
 };
 use super::lent::two_values;
@@ -44,16 +45,30 @@ use crate::Key;
 pub const LANES_MOST: usize = 4096;
 
 /// One segment this process mapped: its row, its mapping (a clone, kept for the life of the
-/// handle: never unmapped while the process runs), and its proof.
+/// handle: never unmapped while the process runs), its proof, its optional Ribbon/accelerator
+/// handle, and whether the segment is still live in the current generation.
 struct Mapped {
     seg: Segment,
     map: Mapping,
     proof: Proof,
+    sidecar: Option<SnapshotSidecar>,
+    live: AtomicBool,
 }
 
 impl Mapped {
     fn run(&self) -> &[u8] {
         self.seg.run(self.map.bytes())
+    }
+
+    fn probe(&self, sidecars: Option<&SidecarMapped>, key: &Key) -> Option<usize> {
+        if self.seg.count == 0 {
+            return None;
+        }
+        let run = self.run();
+        match &self.sidecar {
+            Some(sidecar) => sidecar.probe_segment(sidecars, run, key).row(),
+            None => format::find(run, &key.0),
+        }
     }
 
     fn payload(&self, entry: &Entry) -> &[u8] {
@@ -94,8 +109,13 @@ pub struct PlainStore<D: Driver, A: Allocator + Clone> {
     writer: Lock<Driven<D, A>>,
     /// Index `i` is the `i`th segment mapped; written under the writer's lock, read without it.
     table: SharedMap<usize, Mapped, Global>,
+    /// Shared mapped `ribbon` sidecar handle (immutable after open; zero-lock reads).
+    sidecars: Option<SidecarMapped>,
     /// How many of `table`'s indexes are in: published with `Release` after their inserts.
     len: AtomicUsize,
+    /// Seqlock-style parity counter bumped around retiring compacted segments from `live` so
+    /// lock-free readers never miss a record moved into a newer merged segment.
+    table_epoch: AtomicU64,
     /// The namespaces a read asks, in order.
     reads: Vec<Namespace>,
     /// The namespaces written, in order: each lane holds one batch for each.
@@ -136,10 +156,13 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         let mut writes = Vec::with_capacity_in(driven.core().writes().len(), Global);
         writes.extend_from_slice(driven.core().writes());
         let needles = driven.core().needles().clone();
+        let sidecars = driven.core().sidecar_shared_mapped();
         let it = PlainStore {
             writer: Lock::new("store.plain.writer", driven),
             table: SharedMap::new_in("store.plain.table", Global),
+            sidecars,
             len: AtomicUsize::new(0),
+            table_epoch: AtomicU64::new(0),
             reads,
             writes,
             needles,
@@ -164,30 +187,78 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
     fn refresh(&self, writer: &Driven<D, S>) {
         let core = writer.core();
         let generation = Generation(core.generation());
+        let rows = core.named_rows();
+        let mut live_ids: Vec<u64> = Vec::with_capacity_in(rows.len(), Global);
+        live_ids.extend(rows.iter().filter(|it| it.local && !core.is_segment_dropped(it.id)).map(|it| it.id));
+        live_ids.sort_unstable();
+        let is_live = |id: u64| live_ids.binary_search(&id).is_ok();
         let from = self.len.load(Ordering::Relaxed);
         let table = self.table.pin();
         for at in from..core.mapped_count() {
             let proved = core.mapped_at(at);
-            let replaced = table.insert(at, Mapped { seg: *proved.seg(), map: proved.mapping().share(), proof: proved.proof(generation) });
+            let seg = *proved.seg();
+            let sidecar = core.sidecar_ref_for(&seg);
+            let replaced = table.insert(
+                at,
+                Mapped {
+                    seg,
+                    map: proved.mapping().share(),
+                    proof: proved.proof(generation),
+                    sidecar,
+                    live: AtomicBool::new(is_live(seg.id)),
+                },
+            );
             assert!(replaced.is_none(), "the table is insert-only: index {at} is inserted once");
         }
         self.generation.store(core.generation(), Ordering::Relaxed);
         self.len.store(core.mapped_count(), Ordering::Release);
+        let mut retiring = false;
+        for at in 0..from {
+            if let Some(mapped) = table.get(&at) {
+                let want = is_live(mapped.seg.id);
+                if mapped.live.load(Ordering::Relaxed) != want {
+                    if !retiring {
+                        self.table_epoch.fetch_add(1, Ordering::AcqRel);
+                        retiring = true;
+                    }
+                    mapped.live.store(want, Ordering::Release);
+                }
+            }
+        }
+        if retiring {
+            self.table_epoch.fetch_add(1, Ordering::Release);
+        }
     }
 
     /// The segment and entry of `key` in `spaces`, newest first within each namespace; no
-    /// lock, no check.
+    /// lock, no check, Ribbon-accelerated and skipping compacted/retired segments.
     fn find(&self, spaces: &[Namespace], key: &blaze_ids::ContentId) -> Option<(&Mapped, Entry)> {
+        let probe_key = Key(*key);
+        let epoch = self.table_epoch.load(Ordering::Acquire);
+        let skip_retired = (epoch & 1) == 0;
+        if let Some(hit) = self.find_pass(spaces, &probe_key, skip_retired) {
+            return Some(hit);
+        }
+        if skip_retired && self.table_epoch.load(Ordering::Acquire) != epoch {
+            return self.find_pass(spaces, &probe_key, false);
+        }
+        None
+    }
+
+    fn find_pass(&self, spaces: &[Namespace], key: &Key, skip_retired: bool) -> Option<(&Mapped, Entry)> {
         let len = self.len.load(Ordering::Acquire);
         let table = self.table.pin();
         for space in spaces {
             for at in (0..len).rev() {
                 let Some(mapped) = table.get(&at) else { continue };
+                if skip_retired && !mapped.live.load(Ordering::Acquire) {
+                    continue;
+                }
                 if mapped.seg.namespace != *space {
                     continue;
                 }
-                let run = mapped.run();
-                if let Some(i) = format::find(run, key) {
+                if let Some(i) = mapped.probe(self.sidecars.as_ref(), key) {
+                    let run = mapped.run();
                     // SAFETY: the table is insert-only: each index is inserted once, under the
                     // writer's lock, and never removed or replaced, so the shared table never
                     // retires the allocation of a value while the map lives; values are boxed

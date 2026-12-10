@@ -262,7 +262,7 @@ impl SidecarRef {
             || ((self.ptrhash_len != 0 || self.repgm_len != 0)
                 && (self.entry_count == 0 || self.flags & FLAG_SEALED_ACCEL == 0))
             || record_crc(record, raw_len) != self.crc
-            || record[raw_len..].iter().any(|&byte| byte != 0)
+            || record.get(raw_len..).is_none_or(|pad| pad.iter().any(|&byte| byte != 0))
         {
             return false;
         }
@@ -410,12 +410,27 @@ impl SealedAccel<'_> {
         }
         if let Some(hash) = PtrHashRef::from_verified_bytes(self.hash) {
             let slot = hash.index(&key.0.0);
-            let row = read_u32(self.rows, slot * 4).expect("verified PtrHash row") as usize;
+            let Some(row) = slot
+                .checked_mul(4)
+                .and_then(|at| read_u32(self.rows, at))
+                .map(|row| row as usize)
+                .filter(|&row| row < self.count)
+            else {
+                return IndexProbe::Sorted(format::find(run, &key.0));
+            };
             return IndexProbe::Perfect((format::key_at(run, row) == key.0).then_some(row));
         }
         if let Ok(learned) = RePgmView::from_verified_bytes(self.learned) {
             let window = learned.predict_range(digest_prefix(&key.0.0));
-            let rows = &run[window.start * ENTRY..window.end * ENTRY];
+            let Some(rows) = window
+                .start
+                .checked_mul(ENTRY)
+                .zip(window.end.checked_mul(ENTRY))
+                .filter(|&(start, end)| start <= end)
+                .and_then(|(start, end)| run.get(start..end))
+            else {
+                return IndexProbe::Sorted(format::find(run, &key.0));
+            };
             return IndexProbe::Learned(format::find(rows, &key.0).map(|row| row + window.start));
         }
         IndexProbe::Sorted(format::find(run, &key.0))
@@ -502,6 +517,12 @@ impl SidecarIndex {
 
     pub(crate) fn insert_owned(&mut self, record: Vec<u8, Kept>) {
         let Some((digest, layout)) = SidecarRef::parse(&record, 0, 0) else { return };
+        // Verify CRC and accelerator layout once before admitting into `SidecarOwned`, ensuring
+        // `PtrHashRef::from_verified_bytes` and `RePgmView::from_verified_bytes` only ever read
+        // proved sidecar bytes.
+        if !layout.valid(&record) {
+            return;
+        }
         let owned = Arc::new_in(SidecarOwned { record, layout }, SIDECAR_ALLOC);
         self.entries.insert(digest.0, SnapshotSidecar::Owned(owned));
     }

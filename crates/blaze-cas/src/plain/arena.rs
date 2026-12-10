@@ -359,6 +359,7 @@ impl ArenaView {
 
     /// The planted bug `SnapshotPlant::ShortWatermark`: the block watermark one block short, as
     /// a take that published its index before the last record's bytes would leave it.
+    #[cfg(test)]
     pub(super) fn short(mut self) -> Self {
         let slabs = match &mut self.slabs {
             ArenaViewSlabs::One(slab) => core::slice::from_mut(slab),
