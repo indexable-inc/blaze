@@ -3,9 +3,8 @@
 //! piece is written against, and nothing else (rule 79).
 //!
 //! REUSED, not copied (rule 30): blaze-code's leaf types (`record::{Symbol, Space, Target, Word,
-//! Pad, SiteKind}`) and unwind rows (`unwind::{Frame, Row}`); blaze-run's keys (`InstanceKey`,
-//! `CodeId`, `SlotId`) and read-list row (`parent::Read`); blaze-lir's `View` and `Op`. The offer
-//! set's types are blaze-run's (offer.rs, piece O), not here.
+//! Pad, SiteKind, InstanceKey, CodeId, Read}`) and unwind rows (`unwind::{Frame, Row}`);
+//! blaze-lir's `View` and `Op`. The offer set's types are blaze-run's (offer.rs, piece O), not here.
 //!
 //! MOVED here: [`Names`], [`Outside`] and [`Named`] from crates/blaze-emit/src/record.rs (every
 //! tier names outside references the same way; blaze-emit re-exports them), and

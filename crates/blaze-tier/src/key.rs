@@ -3,7 +3,7 @@
 //! A record's READ LIST is not in its key: a record is valid by its key or by its read list
 //! against today's facts.
 
-use blaze_run::CodeId;
+use blaze_code::CodeId;
 
 use crate::{Machine, TierName};
 

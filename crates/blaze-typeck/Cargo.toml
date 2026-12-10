@@ -16,7 +16,10 @@ doctest = false
 # Zero third-party crates. The traits it needs from `crates/blaze-ty` are defined in `src/ty.rs`
 # until that crate exists.
 [dependencies]
-blaze-air.workspace = true
+# Path dep with `default-features = false` (Cargo edition 2024 disallows disabling defaults on a
+# workspace-inherited dep whose root entry enables them) so `blaze-typeck` only pulls `blaze_air::borrow`
+# and sheds `blaze-emit` + `blaze-sfi-verify` + `blaze-launch-rt`.
+blaze-air = { path = "../blaze-air", default-features = false }
 # `Vec`: every column, queue and the work stack, in the allocator the caller gives; no `alloc`.
 blaze-own.workspace = true
 # `HashMap` and `ByHash`: the one hash table (rule 30). By path, not the workspace entry, which
@@ -35,7 +38,6 @@ blaze-format-core.workspace = true
 blaze-machine.workspace = true
 blaze-formal.workspace = true
 blaze-lint-defs.workspace = true
-blaze-phf.workspace = true
 blaze-regex.workspace = true
 edition.workspace = true
 

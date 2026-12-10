@@ -311,7 +311,7 @@ mod do_defer_run_tests {
         Adt, ExprId, ItemKey, Name, PTy, PortableTys, SansIoBodyFinding, TypeAttrs, TypedFinding,
         check_body_syscall_policy, check_sans_io_effects,
     };
-    use bstd::machine::{
+    use blaze_machine::{
         EdgeKind, GraphEdge, GraphError, GraphPlant, HandleOp, MachineGraph, StateId, StateNode, verify_graph,
         verify_graph_with,
     };

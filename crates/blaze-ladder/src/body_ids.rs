@@ -77,7 +77,7 @@ use blaze_ids::producer::{CodeBuilder, ProducerId};
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
-pub use blaze_run::parent::Read;
+pub use blaze_code::Read;
 use blaze_typeck::ItemKey;
 pub use blaze_build::synthetic_item::{FIXED_KEYS as SYNTHETIC_FIXED_KEYS, is_synthetic_item_key, witness_byval_foreign_key};
 

@@ -9,7 +9,7 @@
 //! ([`LoopHeader`], [`Live`]: D98, homes fixed at each header); the POLLS ([`Poll`]: D100 point 3,
 //! a Load-site pair through x16, no reserved register); the unwind rows of every tier (point
 //! 10); the POSITION MAP with its inline frames ([`Position`], [`InlineFrame`]: point 10); the
-//! READ LIST (blaze-run's [`Read`] rows: the simplifier's spliced bodies at Fast, exactly the
+//! READ LIST (blaze-code's [`Read`] rows: the simplifier's spliced bodies at Fast, exactly the
 //! inlined set and the fact records of callees still called at Optimized, point 7).
 //!
 //! New in `bzcode03` (D106): the DECLARED INSTANCES ([`DeclaredRow`], declared.rs): for each
@@ -28,11 +28,9 @@
 //! as byte ranges in the item's text, values by LIR index. Sorted at the boundary (rule 25), as
 //! each row's documentation says; the seal refuses an unsorted list by name.
 
-use blaze_code::record::{LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Space, Symbol, Target, TrapRow, Word};
+use blaze_code::record::{InstanceKey, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Read, Space, Symbol, Target, TrapRow, Word};
 use blaze_code::unwind::{Frame, Row};
 use blaze_own::{AVec, Alloc, Vec};
-use blaze_run::InstanceKey;
-use blaze_run::parent::Read;
 
 use crate::Reg;
 

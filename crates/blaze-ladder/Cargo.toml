@@ -14,9 +14,8 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# front2's names records hold their pure caches in `bstd::sync::Memo`; tests/hosted.rs also
-# takes the host table a hosted rung is started with from it.
-blaze-std.workspace = true
+# `front2/machine_verify.rs`: state-graph / Myhill-Nerode / Buchi verification types directly.
+blaze-machine.workspace = true
 # The profile's `panic` as the root manifest writes it (`layout::panic::ProfilePanic`):
 # `panic_strategy::of_profile` maps it to the builder's strategy. The bare reader only.
 blaze-manifest = { workspace = true, default-features = false }
@@ -72,11 +71,9 @@ blaze-ids.workspace = true
 blaze-native.workspace = true
 blaze-export.workspace = true
 blaze-build-script.workspace = true
-# Code records (src/code_records.rs): `Symbol`, the sealed record and its reader. By path, as
-# blaze-emit names it: it has no workspace entry.
+# Code records (src/code_records.rs): `Symbol`, `Read`, the sealed record and its reader. By path,
+# as blaze-emit names it: it has no workspace entry.
 blaze-code.workspace = true
-# `Tier`: the tier a code record's key names (src/code_records.rs).
-blaze-run.workspace = true
 # `Func`: the LIR a code record is emitted from, an instance's or the thread-local getter's
 # (src/code_records.rs `make_entry`).
 blaze-lir.workspace = true
@@ -99,6 +96,11 @@ blaze-core.workspace = true
 blaze-paths.workspace = true
 
 [dev-dependencies]
+# Integration tests (`tests/hosted.rs`, `tests/jit_run/entry_argv.rs`, `tests/toolchain_store`)
+# and unit tests use `bstd` (`hosting`, `mem::Frame`, `sync::PublishOnce`, `test::assert_eq!`).
+blaze-std.workspace = true
+# `tests/witness_generics.rs`: `blaze_run::SlotId` for thunk dispatch checks.
+blaze-run.workspace = true
 # Itself with `testing`, so integration tests in `tests/` can construct `Fixture` / `Maker::new` / `walk_records`.
 blaze-ladder = { workspace = true, features = ["testing"] }
 blaze-lir = { workspace = true, features = ["eval"] }

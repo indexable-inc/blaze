@@ -13,9 +13,16 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `property`: the parent's machine over a tape-search test's case board (`blaze-sim::board` +
+# `shrink::Shrinker`). Off by default so production builds do not pull `blaze-sim` + `blaze-own/testing`.
+property-sim = ["dep:blaze-sim"]
+
 # The crate's small types (keys, record handles, slots, threads) are its own until the crates
 # that own them are built on the new item layer; lib.rs says which each becomes.
 [dependencies]
+# Leaf code identity and read-list value types (`InstanceKey`, `CodeId`, `Read`): one canonical home.
+blaze-code.workspace = true
 # `events`: a run's event stream as records in columns, written into a `blaze_own::Vec`
 # (`Writer<Own<_>>`). By path: the workspace entry turns on its `serde`.
 blaze-format.workspace = true
@@ -31,7 +38,7 @@ blaze-hex.workspace = true
 blaze-blake3.workspace = true
 # `property`: the parent's machine over a tape-search test's case board (`board::Board`) and
 # blaze-sim's sans-IO `shrink::Shrinker`, run in the parent (test.md, A, "The case board").
-blaze-sim.workspace = true
+blaze-sim = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `check` and `control`: every machine's simulation and its planted-bug controls.

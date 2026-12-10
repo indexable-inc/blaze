@@ -15,20 +15,30 @@ body-checker = ["blaze-emit", "blaze-launch-rt", "blaze-lir", "blaze-tier"]
 [lib]
 doctest = false
 
+[features]
+default = ["c-import", "jit-runner"]
+# C-to-AIR import frontend (`c_to_air`) and SFI blob verification.
+c-import = ["dep:blaze-c", "dep:blaze-c-front", "dep:blaze-sfi-verify"]
+# Native AArch64 direct-isel lowering (`sink_bridge`, `native`) and the `blaze-two-ir` runner.
+# Disabling default features sheds `blaze-c`/`blaze-c-front`/`blaze-sfi-verify`, `blaze-emit`,
+# and `blaze-launch-rt` for front-end consumers like `blaze-typeck` that only need `blaze_air::borrow`.
+jit-runner = ["dep:blaze-emit", "dep:blaze-launch-rt"]
+
 [[bin]]
 name = "blaze-two-ir"
 path = "src/bin/blaze_two_ir.rs"
+required-features = ["jit-runner"]
 
 [dependencies]
-blaze-c.workspace = true
-blaze-c-front.workspace = true
-blaze-emit.workspace = true
+blaze-c = { workspace = true, optional = true }
+blaze-c-front = { workspace = true, optional = true }
+blaze-emit = { workspace = true, optional = true }
 blaze-format.workspace = true
 blaze-ids.workspace = true
-blaze-launch-rt.workspace = true
+blaze-launch-rt = { workspace = true, optional = true }
 blaze-lir.workspace = true
 blaze-own = { workspace = true, features = ["std"] }
-blaze-sfi-verify.workspace = true
+blaze-sfi-verify = { workspace = true, optional = true }
 blaze-tier.workspace = true
 blaze-zir.workspace = true
 

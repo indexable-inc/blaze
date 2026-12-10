@@ -22,6 +22,8 @@ pub mod tls;
 pub mod trap;
 pub mod unwind;
 
+pub use record::{CodeId, InstanceKey, Read};
+
 #[cfg(test)]
 mod datum_tests;
 #[cfg(test)]

@@ -1,4 +1,5 @@
 //! Read-only verification of the full Rung 3 production corpus.
+#![cfg(feature = "jit-runner")]
 
 #[path = "../src/bin/blaze_two_ir/corpus.rs"]
 mod corpus;

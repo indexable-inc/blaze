@@ -16,12 +16,8 @@ doctest = false
 [dependencies]
 # `View` and `Op`: what every tier compiles, and the operation a template serves.
 blaze-lir.workspace = true
-# `CodeRecord`, `Symbol`, `SiteKind`: the code record is blaze-code's; piece 0 adds only the
-# sections it lacks (the loop map, the polls, the read list).
+# `CodeRecord`, `Symbol`, `SiteKind`, `InstanceKey`, `CodeId`, `Read`: leaf code record types.
 blaze-code.workspace = true
-# `InstanceKey`, `CodeId`, `SlotId`, `tier::Callee`, `parent::Read`: the run's keys and the read
-# list's row are blaze-run's; reused, not copied.
-blaze-run.workspace = true
 # `AVec` and `Alloc`: every list in the caller's allocator.
 blaze-own.workspace = true
 # The domain-separated BLAKE3 `Hasher`: the digest that ends every `bzcode03` record. By path,

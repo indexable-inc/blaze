@@ -26,7 +26,7 @@ use blaze_lir::{
     verify,
 };
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, SharedAlloc, Vec};
+use blaze_own::{Alloc, SharedAlloc, SpinMutex, SpinMutexOpts, Vec, Yield};
 use blaze_tier::{Arch, Machine};
 use blaze_typeck::ItemKey;
 
@@ -475,14 +475,24 @@ pub fn built_lir_size_hint(built: &BuiltLir<SharedAlloc<'static>>) -> usize {
         .max(1)
 }
 
+/// Zero-sized yielder for [`InMemoryLirSlab`] slots, which only ever call non-blocking `try_lock`.
+struct SlabNoYield;
+
+impl Yield for SlabNoYield {
+    #[inline]
+    fn yield_now(&self) {
+        core::hint::spin_loop();
+    }
+}
+
 /// Uncontended per-row `Sync` slab of pre-lowered [`InMemoryBuiltLir`] bodies for direct
 /// zero-decode handoff into continuous Kahn LTO workers (Rule 16, Rule 100).
 ///
-/// Each walk row owns an independent [`bstd::sync::Lock`] slot so parallel SCC workers consume
+/// Each walk row owns an independent [`blaze_own::SpinMutex`] slot so parallel SCC workers consume
 /// their assigned rows via non-blocking `try_lock().take()` with zero contention and zero `unsafe`,
 /// while `size_hints` exposes O(1) lock-free pre-LTO body size estimates for LPT priority ordering.
 pub struct InMemoryLirSlab {
-    slots: Vec<bstd::sync::Lock<Option<InMemoryBuiltLir>>, SharedAlloc<'static>>,
+    slots: Vec<SpinMutex<Option<InMemoryBuiltLir>, SlabNoYield>, SharedAlloc<'static>>,
     size_hints: Vec<u32, SharedAlloc<'static>>,
     hits: core::sync::atomic::AtomicUsize,
 }
@@ -501,7 +511,12 @@ impl InMemoryLirSlab {
     pub fn with_rows_in(row_count: usize, shared: SharedAlloc<'static>) -> Self {
         let mut slots = Vec::with_capacity_in(row_count, shared);
         for _ in 0..row_count {
-            slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+            slots.push(SpinMutex::new(SpinMutexOpts {
+                name: "export: in-memory BuiltLir slot",
+                value: None,
+                yielder: SlabNoYield,
+                rounds: blaze_own::spin::SPIN_ROUNDS,
+            }));
         }
         let mut size_hints = Vec::with_capacity_in(row_count, shared);
         size_hints.resize(row_count, 0);
@@ -523,7 +538,12 @@ impl InMemoryLirSlab {
         if row >= self.slots.len() {
             let needed = row.saturating_add(1);
             while self.slots.len() < needed {
-                self.slots.push(bstd::sync::Lock::new("export: in-memory BuiltLir slot", None));
+                self.slots.push(SpinMutex::new(SpinMutexOpts {
+                    name: "export: in-memory BuiltLir slot",
+                    value: None,
+                    yielder: SlabNoYield,
+                    rounds: blaze_own::spin::SPIN_ROUNDS,
+                }));
                 self.size_hints.push(0);
             }
         }

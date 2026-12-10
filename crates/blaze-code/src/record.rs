@@ -33,6 +33,22 @@ const NAME_DOMAIN: &str = "blaze-code outside name 1";
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Symbol(pub [u8; 32]);
 
+/// What one instance is compiled from: its plan's key.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct InstanceKey(pub [u8; 32]);
+
+/// A function body's code identity: what running it can depend on. A change to it is an edit of
+/// that body.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct CodeId(pub [u8; 32]);
+
+/// One fact a compile read and the digest it had: the record's read list (read-addressed.md).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Read {
+    pub fact: [u8; 32],
+    pub digest: [u8; 32],
+}
+
 impl Symbol {
     /// The symbol of a C library name.
     pub fn of_name(name: &str) -> Symbol {
