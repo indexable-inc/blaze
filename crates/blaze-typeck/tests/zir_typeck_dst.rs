@@ -214,7 +214,10 @@ impl Types for WrittenTypes {
     }
 }
 
-fn guarded<T: DropWith<Alloc<'static>>>(value: T, alloc: Alloc<'static>) -> LinearGuard<T, impl FnOnce(T)> {
+fn guarded<T: DropWith<Alloc<'static>>>(
+    #[blaze::consumes] value: T,
+    alloc: Alloc<'static>,
+) -> LinearGuard<T, impl FnOnce(T)> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
