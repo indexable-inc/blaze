@@ -316,6 +316,9 @@ pub use blaze_machine as machine;
 /// Bounded, non-recursive CommonMark + GFM Markdown parser with HTML and ANSI terminal renderers.
 pub mod markdown;
 pub mod mem;
+/// Safe `'module` unload capability (`with_loaded_module`, `ModuleScope`, `ModuleRef`, `ModuleFn`),
+/// `OwnedMarker` / `StableBacking` traits, and movable `Pin`-free `SelfCell` / `RelPtr` helpers.
+pub mod module_region;
 /// Typed names: a key's, a device's, a module's, an application's.
 pub mod name;
 pub mod namespace;

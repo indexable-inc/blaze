@@ -41,6 +41,7 @@ pub mod call;
 pub mod inst;
 pub mod lower;
 pub mod relate;
+pub mod self_ref;
 pub mod types;
 
 #[cfg(test)]
@@ -53,6 +54,11 @@ pub use inst::{
     instantiate_into, split_fn_col, split_fn_col_into,
 };
 pub use relate::{ClosureSig, Constraints, Cx, Kind, Owner, clauses, head_eq, relate, relate_sides, well_formed};
+pub use self_ref::{
+    BackingKind, FieldIdx, SelfBorrowKind, SelfFieldAccess, SelfRefEdge, SelfRefError,
+    SelfRefFieldSpec, SelfRefStructSpec, VerifiedSelfRefPlan, check_self_field_access,
+    verify_self_ref_struct,
+};
 pub use types::{Columns, Kids, Pos, RegionTypes, Slot, SlotCount, SlotRange, Unknown, Variances, Why};
 
 use blaze_air::borrow::Origin;
