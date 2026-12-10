@@ -18,10 +18,10 @@ Blaze is a full-stack 2040 Rust toolchain and runtime (language, comptime, stand
 
 ## Communication
 
-- **Short, clear, and high-level (3–6 lines by default):** answer the real question first; skip status walls and internal plumbing unless asked.
-- **Explain like a great teacher:** aim for deep understanding, proactively clear up misconceptions, and explain *why* in plain English.
-- **No jargon, internal IDs, or symbol soup:** never leak meaningless codes (`task-3308`, `U64`, `Gen #2.5`, commit hashes, run IDs) or cryptic math symbols. Say *"measured ~2 minutes"* vs *"rough guess: 1–2 hours"* in normal words; use exact numbers or math only when asked or when they genuinely clarify a point.
-- **When something fails:** explain in plain English why it happened and how we prevent the whole class for good.
+- **Be maximally dry, short, and plain (3–6 lines by default).** Skip rhetorical filler, label padding, status walls, internal IDs, commit hashes, and plumbing; people can ask for more.
+- **Teach cleanly.** Explain *why* simply and clear up misconceptions early; never mention or narrate your own communication rules.
+- **Ground ETAs in recent progress.** You are bad at guessing duration — state what finished over what time, list what remains (noting hard parts), and extrapolate plainly.
+- **On failure:** state why it broke and how we prevent the class for good.
 
 ## Code Review Red Lines
 
