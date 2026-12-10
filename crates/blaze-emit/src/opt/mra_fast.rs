@@ -877,73 +877,430 @@ impl<'s> FastBlockState<'s> {
     }
 }
 
+#[inline]
+const fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn mreg_key(reg: MReg) -> u64 {
+    match reg {
+        MReg::V(v) => 1 | (u64::from(v.0) << 4),
+        MReg::P(PReg::Gpr(r)) => 2 | (u64::from(r) << 4),
+        MReg::P(PReg::V(r)) => 3 | (u64::from(r) << 4),
+        MReg::P(PReg::Sp) => 4,
+        MReg::P(PReg::Xzr) => 5,
+        MReg::P(PReg::Nzcv) => 6,
+    }
+}
+
+/// Checks whether a `ParallelCopy` pair list contains any duplicate destination in `O(P)` time
+/// (inline zero-alloc scan for `<= 16`, open-addressed hash set for larger copies).
+fn has_duplicate_parallel_copy_dst(pairs: &[(MReg, MReg)], alloc: Alloc<'_>) -> bool {
+    let n = pairs.len();
+    if n <= 16 {
+        for (i, &(d, _)) in pairs.iter().enumerate() {
+            for &(other_d, _) in subslice(pairs, 0, i) {
+                if other_d == d {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let cap = n.saturating_mul(2).saturating_add(4).next_power_of_two();
+    let mask = cap - 1;
+    let mut seen: Vec<u64, Alloc<'_>> = Vec::with_capacity_in(cap, alloc);
+    seen.resize(cap, 0);
+    for &(d, _) in pairs {
+        let key = mreg_key(d);
+        let hi = u32::try_from(mix64(key) >> 32).unwrap_or(0);
+        let mut h = to_idx(hi) & mask;
+        let mut inserted = false;
+        for _ in 0..cap {
+            let Some(slot) = seen.get_mut(h) else {
+                return true;
+            };
+            if *slot == key {
+                return true;
+            }
+            if *slot == 0 {
+                *slot = key;
+                inserted = true;
+                break;
+            }
+            h = (h + 1) & mask;
+        }
+        if !inserted {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn copy_loc_key(loc: CopyLoc) -> u64 {
+    match loc {
+        CopyLoc::Reg(PReg::Gpr(r)) => 1 | (u64::from(r) << 4),
+        CopyLoc::Reg(PReg::V(r)) => 2 | (u64::from(r) << 4),
+        CopyLoc::Reg(PReg::Sp) => 3,
+        CopyLoc::Reg(PReg::Xzr) => 4,
+        CopyLoc::Reg(PReg::Nzcv) => 5,
+        CopyLoc::Spill { off, size } => {
+            let sz: u64 = match size {
+                MemSize::B8 => 0,
+                MemSize::H16 => 1,
+                MemSize::W32 => 2,
+                MemSize::X64 => 3,
+                MemSize::S32 => 4,
+                MemSize::D64 => 5,
+                MemSize::Q128 => 6,
+            };
+            6 | (sz << 4) | (u64::from(off) << 8)
+        }
+        CopyLoc::Remat { def_inst, is_fp } => {
+            7 | ((if is_fp { 1u64 } else { 0u64 }) << 4) | (u64::from(def_inst) << 8)
+        }
+    }
+}
+
+#[inline]
+const fn scratch_bit(loc: CopyLoc) -> u64 {
+    match loc {
+        CopyLoc::Reg(PReg::Gpr(16)) => 1u64 << 16,
+        CopyLoc::Reg(PReg::Gpr(17)) => 1u64 << 17,
+        CopyLoc::Reg(PReg::V(30)) => 1u64 << 62,
+        CopyLoc::Reg(PReg::V(31)) => 1u64 << 63,
+        CopyLoc::Reg(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv)
+        | CopyLoc::Spill { .. }
+        | CopyLoc::Remat { .. } => 0,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct ScratchCounts {
+    x16: u32,
+    x17: u32,
+    v30: u32,
+    v31: u32,
+}
+
+impl ScratchCounts {
+    #[inline]
+    fn inc(&mut self, loc: CopyLoc) {
+        match loc {
+            CopyLoc::Reg(PReg::Gpr(16)) => self.x16 = self.x16.saturating_add(1),
+            CopyLoc::Reg(PReg::Gpr(17)) => self.x17 = self.x17.saturating_add(1),
+            CopyLoc::Reg(PReg::V(30)) => self.v30 = self.v30.saturating_add(1),
+            CopyLoc::Reg(PReg::V(31)) => self.v31 = self.v31.saturating_add(1),
+            CopyLoc::Reg(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv)
+            | CopyLoc::Spill { .. }
+            | CopyLoc::Remat { .. } => {}
+        }
+    }
+
+    #[inline]
+    fn dec(&mut self, loc: CopyLoc) {
+        match loc {
+            CopyLoc::Reg(PReg::Gpr(16)) => self.x16 = self.x16.saturating_sub(1),
+            CopyLoc::Reg(PReg::Gpr(17)) => self.x17 = self.x17.saturating_sub(1),
+            CopyLoc::Reg(PReg::V(30)) => self.v30 = self.v30.saturating_sub(1),
+            CopyLoc::Reg(PReg::V(31)) => self.v31 = self.v31.saturating_sub(1),
+            CopyLoc::Reg(PReg::Gpr(_) | PReg::V(_) | PReg::Sp | PReg::Xzr | PReg::Nzcv)
+            | CopyLoc::Spill { .. }
+            | CopyLoc::Remat { .. } => {}
+        }
+    }
+
+    #[inline]
+    const fn mask(&self) -> u64 {
+        let mut m = 0u64;
+        if self.x16 > 0 {
+            m |= 1u64 << 16;
+        }
+        if self.x17 > 0 {
+            m |= 1u64 << 17;
+        }
+        if self.v30 > 0 {
+            m |= 1u64 << 62;
+        }
+        if self.v31 > 0 {
+            m |= 1u64 << 63;
+        }
+        m
+    }
+}
+
+#[inline]
+fn pick_cycle_loc(d0: CopyLoc, live_sc: u64) -> Result<CopyLoc, MRaError> {
+    if d0.is_fp_bank() {
+        if (live_sc & (1u64 << 62)) == 0 && d0 != CopyLoc::Reg(PReg::V(30)) {
+            Ok(CopyLoc::Reg(PReg::V(30)))
+        } else if (live_sc & (1u64 << 63)) == 0 && d0 != CopyLoc::Reg(PReg::V(31)) {
+            Ok(CopyLoc::Reg(PReg::V(31)))
+        } else {
+            Err(MRaError::SpillScratchExhausted { inst: MInst(0) })
+        }
+    } else if (live_sc & (1u64 << 16)) == 0 && d0 != CopyLoc::Reg(PReg::X16) {
+        Ok(CopyLoc::Reg(PReg::X16))
+    } else if (live_sc & (1u64 << 17)) == 0 && d0 != CopyLoc::Reg(PReg::X17) {
+        Ok(CopyLoc::Reg(PReg::X17))
+    } else {
+        Err(MRaError::SpillScratchExhausted { inst: MInst(0) })
+    }
+}
+
 /// Lowers resolved `(CopyLoc, CopyLoc)` pairs into sequential register/spill moves with bounded
 /// iterative cycle breaking (`X16`/`X17` and `V30`/`V31`), zero recursion.
+///
+/// Uses an inline zero-alloc scan for tiny copies (`<= 16`) and an `O(P)` open-addressed
+/// in-degree table + ready worklist for larger parallel copies so mega-CFGs never hit `O(P^3)`.
 fn lower_parallel_copy_locs(
     pending: &mut Vec<(CopyLoc, CopyLoc), Alloc<'_>>,
-    mentions_x16: bool,
-    mentions_v30: bool,
     phys_live_scratch: u64,
     out: &mut Snippet<'_>,
 ) -> Result<(), MRaError> {
     if pending.is_empty() {
         return Ok(());
     }
-    let gpr_cycle_reg = if mentions_x16 || phys_live_scratch & (1u64 << 16) != 0 {
-        PReg::X17
-    } else {
-        PReg::X16
-    };
-    let fp_cycle_reg = if mentions_v30 || phys_live_scratch & (1u64 << 62) != 0 {
-        PReg::V(31)
-    } else {
-        PReg::V(30)
-    };
+    let mut written_scratch_mask = 0u64;
 
-    let max_iters = pending.len().saturating_mul(2).saturating_add(1);
-    for _ in 0..max_iters {
-        if pending.is_empty() {
-            break;
-        }
-        let mut ready_idx: Option<usize> = None;
-        for (i, &(dst, _)) in pending.iter().enumerate() {
-            let mut dst_is_read = false;
-            for &(_, src) in pending.iter() {
-                if src == dst {
-                    dst_is_read = true;
+    if pending.len() <= 16 {
+        let max_iters = pending.len().saturating_mul(2).saturating_add(1);
+        for _ in 0..max_iters {
+            if pending.is_empty() {
+                break;
+            }
+            let mut ready_idx: Option<usize> = None;
+            for (i, &(dst, _)) in pending.iter().enumerate() {
+                let mut dst_is_read = false;
+                for &(_, src) in pending.iter() {
+                    if src == dst {
+                        dst_is_read = true;
+                        break;
+                    }
+                }
+                if !dst_is_read {
+                    ready_idx = Some(i);
                     break;
                 }
             }
-            if !dst_is_read {
-                ready_idx = Some(i);
+
+            let live_sc = pending_scratch_mask(pending) | written_scratch_mask | phys_live_scratch;
+            if let Some(idx) = ready_idx {
+                let Some(&(dst, src)) = pending.get(idx) else {
+                    break;
+                };
+                swap_remove_fast(pending, idx);
+                out.emit_copy_loc(dst, src, live_sc)?;
+                written_scratch_mask |= scratch_bit(dst);
+                continue;
+            }
+
+            let Some(&(d0, _)) = pending.first() else {
                 break;
+            };
+            let cycle_loc = pick_cycle_loc(d0, live_sc)?;
+            out.emit_copy_loc(cycle_loc, d0, live_sc)?;
+            for pair in pending.iter_mut() {
+                if pair.1 == d0 {
+                    pair.1 = cycle_loc;
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return Err(MRaError::SpillScratchExhausted { inst: MInst(0) });
+        }
+        return Ok(());
+    }
+
+    // `O(P)` worklist lowering for large parallel copies (`> 16`).
+    #[derive(Clone, Copy)]
+    struct LocSlot {
+        key: u64,
+        src_reads: u32,
+        src_head: u32,
+        dst_head: u32,
+    }
+    const EMPTY_IDX: u32 = u32::MAX;
+    let n = pending.len();
+    let n_u32 = u32_of(n).ok_or(MRaError::FunctionTooLarge)?;
+    if n_u32 == EMPTY_IDX {
+        return Err(MRaError::FunctionTooLarge);
+    }
+    let alloc = *pending.allocator();
+    // Upper bound on distinct CopyLocs: 2*n + 4 (cycle regs). Keep load factor <= 0.5.
+    let cap = n.saturating_mul(4).saturating_add(16).next_power_of_two();
+    let mask = cap - 1;
+    let mut table: Vec<LocSlot, Alloc<'_>> = Vec::with_capacity_in(cap, alloc);
+    table.resize(cap, LocSlot { key: 0, src_reads: 0, src_head: EMPTY_IDX, dst_head: EMPTY_IDX });
+
+    #[inline]
+    fn slot_of(table: &mut [LocSlot], mask: usize, key: u64) -> Option<usize> {
+        let hi = u32::try_from(mix64(key) >> 32).unwrap_or(0);
+        let mut h = to_idx(hi) & mask;
+        for _ in 0..table.len() {
+            let Some(slot) = table.get_mut(h) else {
+                return None;
+            };
+            if slot.key == key || slot.key == 0 {
+                slot.key = key;
+                return Some(h);
+            }
+            h = (h + 1) & mask;
+        }
+        None
+    }
+
+    let mut next_same_src: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(n, alloc);
+    next_same_src.resize(n, EMPTY_IDX);
+    let mut next_same_dst: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(n, alloc);
+    next_same_dst.resize(n, EMPTY_IDX);
+    let mut active: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(n, alloc);
+    active.resize(n, true);
+    let mut scratch_counts = ScratchCounts::default();
+
+    for (i, &(dst, src)) in pending.iter().enumerate() {
+        let i_u32 = u32_of(i).unwrap_or(0);
+        let d_slot = slot_of(&mut table, mask, copy_loc_key(dst)).ok_or(MRaError::FunctionTooLarge)?;
+        if let Some(slot) = table.get_mut(d_slot) {
+            slice_set(&mut next_same_dst, i, slot.dst_head);
+            slot.dst_head = i_u32;
+        }
+
+        let s_slot = slot_of(&mut table, mask, copy_loc_key(src)).ok_or(MRaError::FunctionTooLarge)?;
+        if let Some(slot) = table.get_mut(s_slot) {
+            slot.src_reads = slot.src_reads.saturating_add(1);
+            slice_set(&mut next_same_src, i, slot.src_head);
+            slot.src_head = i_u32;
+        }
+
+        scratch_counts.inc(src);
+    }
+
+    let mut ready: Vec<usize, Alloc<'_>> = Vec::with_capacity_in(n, alloc);
+    for (i, &(dst, _)) in pending.iter().enumerate() {
+        let d_slot = slot_of(&mut table, mask, copy_loc_key(dst)).ok_or(MRaError::FunctionTooLarge)?;
+        if table.get(d_slot).is_some_and(|slot| slot.src_reads == 0) {
+            ready.push(i);
+        }
+    }
+
+    let mut remaining = n;
+    let mut scan = 0usize;
+    let max_iters = n.saturating_mul(2).saturating_add(1);
+    for _ in 0..max_iters {
+        if remaining == 0 {
+            break;
+        }
+        let mut ready_idx: Option<usize> = None;
+        while let Some(cand) = ready.pop() {
+            if slice_at(&active, cand, false) {
+                let Some(&(cand_dst, _)) = pending.get(cand) else {
+                    continue;
+                };
+                let d_slot =
+                    slot_of(&mut table, mask, copy_loc_key(cand_dst)).ok_or(MRaError::FunctionTooLarge)?;
+                if table.get(d_slot).is_some_and(|slot| slot.src_reads == 0) {
+                    ready_idx = Some(cand);
+                    break;
+                }
             }
         }
 
-        let live_sc = pending_scratch_mask(pending) | phys_live_scratch;
+        let live_sc = scratch_counts.mask() | written_scratch_mask | phys_live_scratch;
         if let Some(idx) = ready_idx {
             let Some(&(dst, src)) = pending.get(idx) else {
                 break;
             };
-            swap_remove_fast(pending, idx);
+            slice_set(&mut active, idx, false);
+            remaining -= 1;
+            scratch_counts.dec(src);
+            let s_slot = slot_of(&mut table, mask, copy_loc_key(src)).ok_or(MRaError::FunctionTooLarge)?;
+            let mut wake_head = EMPTY_IDX;
+            if let Some(slot) = table.get_mut(s_slot) {
+                slot.src_reads = slot.src_reads.saturating_sub(1);
+                if slot.src_reads == 0 {
+                    wake_head = slot.dst_head;
+                }
+            }
+            let mut cur = wake_head;
+            while cur != EMPTY_IDX {
+                let ci = to_idx(cur);
+                if slice_at(&active, ci, false) {
+                    ready.push(ci);
+                }
+                cur = slice_at(&next_same_dst, ci, EMPTY_IDX);
+            }
             out.emit_copy_loc(dst, src, live_sc)?;
+            written_scratch_mask |= scratch_bit(dst);
             continue;
         }
 
-        let Some(&(d0, _)) = pending.first() else {
+        while scan < n && !slice_at(&active, scan, false) {
+            scan += 1;
+        }
+        let Some(&(d0, _)) = pending.get(scan) else {
             break;
         };
-        let cycle_loc = if d0.is_fp_bank() {
-            CopyLoc::Reg(fp_cycle_reg)
-        } else {
-            CopyLoc::Reg(gpr_cycle_reg)
-        };
+        let cycle_loc = pick_cycle_loc(d0, live_sc)?;
         out.emit_copy_loc(cycle_loc, d0, live_sc)?;
-        for pair in pending.iter_mut() {
-            if pair.1 == d0 {
-                pair.1 = cycle_loc;
-            }
+
+        let d0_slot = slot_of(&mut table, mask, copy_loc_key(d0)).ok_or(MRaError::FunctionTooLarge)?;
+        let cyc_slot =
+            slot_of(&mut table, mask, copy_loc_key(cycle_loc)).ok_or(MRaError::FunctionTooLarge)?;
+        let mut cur = EMPTY_IDX;
+        if let Some(slot) = table.get_mut(d0_slot) {
+            cur = slot.src_head;
+            slot.src_head = EMPTY_IDX;
         }
+        while cur != EMPTY_IDX {
+            let ci = to_idx(cur);
+            let next = slice_at(&next_same_src, ci, EMPTY_IDX);
+            let matches_d0 =
+                slice_at(&active, ci, false) && pending.get(ci).is_some_and(|pair| pair.1 == d0);
+            if matches_d0 {
+                if let Some(pair) = pending.get_mut(ci) {
+                    pair.1 = cycle_loc;
+                }
+                if let Some(slot) = table.get_mut(d0_slot) {
+                    slot.src_reads = slot.src_reads.saturating_sub(1);
+                }
+                scratch_counts.dec(d0);
+                if let Some(slot) = table.get_mut(cyc_slot) {
+                    slot.src_reads = slot.src_reads.saturating_add(1);
+                    slice_set(&mut next_same_src, ci, slot.src_head);
+                    slot.src_head = cur;
+                }
+                scratch_counts.inc(cycle_loc);
+            } else {
+                slice_set(&mut next_same_src, ci, EMPTY_IDX);
+            }
+            cur = next;
+        }
+        let mut wake_head = EMPTY_IDX;
+        if let Some(slot) = table.get(d0_slot)
+            && slot.src_reads == 0
+        {
+            wake_head = slot.dst_head;
+        }
+        let mut dc = wake_head;
+        while dc != EMPTY_IDX {
+            let di = to_idx(dc);
+            if slice_at(&active, di, false) {
+                ready.push(di);
+            }
+            dc = slice_at(&next_same_dst, di, EMPTY_IDX);
+        }
+    }
+    pending.clear();
+    if remaining != 0 {
+        return Err(MRaError::SpillScratchExhausted { inst: MInst(0) });
     }
     Ok(())
 }
@@ -1565,8 +1922,11 @@ fn allocate_fast<'a>(
                 let pairs = subslice(&func.copy_pairs, ps, pe);
 
                 // Validate duplicate destinations, Nzcv, and bank match upfront.
+                if has_duplicate_parallel_copy_dst(pairs, alloc) {
+                    return Err(MRaError::InvalidParallelCopy { inst });
+                }
                 let mut pc_phys_dst_mask = 0u64;
-                for (idx_i, &(d, s)) in pairs.iter().enumerate() {
+                for &(d, s) in pairs {
                     if matches!(d, MReg::P(PReg::Nzcv)) || matches!(s, MReg::P(PReg::Nzcv)) {
                         return Err(MRaError::InvalidParallelCopy { inst });
                     }
@@ -1574,11 +1934,6 @@ fn allocate_fast<'a>(
                     let s_fp = mreg_is_fp(s, st.vreg_class).ok_or(MRaError::InvalidParallelCopy { inst })?;
                     if d_fp != s_fp {
                         return Err(MRaError::InvalidParallelCopy { inst });
-                    }
-                    for &(other_d, _) in subslice(pairs, 0, idx_i) {
-                        if other_d == d {
-                            return Err(MRaError::InvalidParallelCopy { inst });
-                        }
                     }
                     if let MReg::P(pd) = d {
                         pc_phys_dst_mask |= preg_mask(pd);
@@ -1676,8 +2031,6 @@ fn allocate_fast<'a>(
                 // Second source pass: bind each active source to a register (preferring its `dst`
                 // hint for zero-copy coalescing!) or spill slot (never fails even for 100+ pairs!).
                 pc_pending.clear();
-                let mut mentions_x16 = false;
-                let mut mentions_v30 = false;
                 for (&(_, src), &(dst_opt, _)) in pairs.iter().zip(pc_dst_locs.iter()) {
                     let Some(dst_loc) = dst_opt else {
                         continue;
@@ -1726,23 +2079,11 @@ fn allocate_fast<'a>(
                         stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
                         continue;
                     }
-                    if dst_loc == CopyLoc::Reg(PReg::X16) || src_loc == CopyLoc::Reg(PReg::X16) {
-                        mentions_x16 = true;
-                    }
-                    if dst_loc == CopyLoc::Reg(PReg::V(30)) || src_loc == CopyLoc::Reg(PReg::V(30)) {
-                        mentions_v30 = true;
-                    }
                     pc_pending.push((dst_loc, src_loc));
                 }
 
                 let phys_sc = st.phys_live & ((1u64 << 16) | (1u64 << 17) | (1u64 << 62) | (1u64 << 63));
-                lower_parallel_copy_locs(
-                    &mut pc_pending,
-                    mentions_x16,
-                    mentions_v30,
-                    phys_sc,
-                    &mut body_snip,
-                )?;
+                lower_parallel_copy_locs(&mut pc_pending, phys_sc, &mut body_snip)?;
                 stats.parallel_copies_lowered = stats.parallel_copies_lowered.saturating_add(1);
 
                 // Forward order: `[body_snip, post_stores, post_evict]` -> push reversed!
@@ -2368,8 +2709,9 @@ impl ForwardBlock<'_, '_, '_> {
             let start = to_idx(start);
             let pairs = subslice(copy_pairs, start, start.saturating_add(usize::from(len)));
             pending.clear();
-            let mut mentions_x16 = false;
-            let mut mentions_v30 = false;
+            if has_duplicate_parallel_copy_dst(pairs, *pending.allocator()) {
+                return Err(MRaError::InvalidParallelCopy { inst });
+            }
             // A redefined global's old value participates in the copy through
             // its canonical home. Drop its cache before choosing destinations.
             for &(dst, _) in pairs {
@@ -2380,11 +2722,9 @@ impl ForwardBlock<'_, '_, '_> {
                     }
                 }
             }
-            for (i, &(dst, src)) in pairs.iter().enumerate() {
+            for &(dst, src) in pairs {
                 let dst_fp = mreg_is_fp(dst, self.regs.vreg_class);
-                if dst_fp.is_none() || dst_fp != mreg_is_fp(src, self.regs.vreg_class)
-                    || pairs[..i].iter().any(|&(other, _)| other == dst)
-                {
+                if dst_fp.is_none() || dst_fp != mreg_is_fp(src, self.regs.vreg_class) {
                     return Err(MRaError::InvalidParallelCopy { inst });
                 }
                 let source = self.location(src)?;
@@ -2414,11 +2754,9 @@ impl ForwardBlock<'_, '_, '_> {
                     stats.vregs_coalesced = stats.vregs_coalesced.saturating_add(1);
                     continue;
                 }
-                mentions_x16 |= destination == CopyLoc::Reg(PReg::X16) || source == CopyLoc::Reg(PReg::X16);
-                mentions_v30 |= destination == CopyLoc::Reg(PReg::V(30)) || source == CopyLoc::Reg(PReg::V(30));
                 pending.push((destination, source));
             }
-            lower_parallel_copy_locs(pending, mentions_x16, mentions_v30, live_before | live_after, out)?;
+            lower_parallel_copy_locs(pending, live_before | live_after, out)?;
             for &(_, src) in pairs {
                 if let MReg::V(v) = src && self.read(v.0) {
                     self.retire(v.0, true);
