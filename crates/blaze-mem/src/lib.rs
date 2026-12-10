@@ -72,6 +72,7 @@ pub mod counted;
 mod error;
 pub mod frame;
 pub mod handle;
+pub mod hardened;
 pub mod host;
 pub mod huge;
 pub mod lexical_region;
@@ -104,6 +105,10 @@ pub use chunk_bump::ChunkBump;
 pub use column::{Block, Column};
 pub use error::{HugetlbStep, MemError, OsError, SettingText, SysCode};
 pub use frame::{Frame, Marker};
+pub use hardened::{
+    Corruption, CorruptionKind, GuardedSpan, HardenedConfig, HardenedError, QuarantineEntry,
+    QuarantineRing, QuarantineViolation, RedzoneLayout, zeroize_bytes, zeroize_slice,
+};
 pub use root::SharedBump;
 pub use host::HostMemory;
 pub use handle::{Handle, Slab};

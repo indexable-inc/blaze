@@ -34,6 +34,8 @@ pub mod record;
 pub mod x509;
 
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod tests;
 
 use core::fmt;

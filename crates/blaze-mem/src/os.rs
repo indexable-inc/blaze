@@ -54,9 +54,7 @@ fn last_error(call: &'static str) -> OsError {
 #[cfg(unix)]
 use crate::syscalls::{Kind, timed};
 #[cfg(unix)]
-use blaze_sys::posix::io::{Advice, MapFlags, Prot, madvise, mmap, munmap};
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-use blaze_sys::posix::io::mprotect;
+use blaze_sys::posix::io::{Advice, MapFlags, Prot, madvise, mmap, mprotect, munmap};
 
 /// Alignment of every reservation: a huge page on Unix (so a huge region starts on one);
 /// Windows' allocation granularity, which `VirtualAlloc` always gives.
@@ -1399,6 +1397,81 @@ pub(crate) fn system_release() -> &'static str {
 pub(crate) unsafe fn release(res: Reservation) {
     // SAFETY: the caller hands over the whole raw reservation, which nothing uses any more.
     let _ = timed(Kind::Munmap, || unsafe { munmap(res.raw_base, res.raw_len) });
+}
+
+/// Marks `[ptr, ptr + bytes)` inaccessible (`PROT_NONE` on Unix, `PAGE_NOACCESS` on Windows)
+/// so any read or write immediately faults as a hardware guard page.
+///
+/// # Safety
+///
+/// `[ptr, ptr + bytes)` must be non-empty, page-aligned at both ends, inside a live mapping
+/// (committed on Windows) owned by the caller, and no live references may access it once made
+/// inaccessible.
+#[cfg(unix)]
+pub(crate) unsafe fn protect_none(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
+    // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned subrange of a live
+    // mapping we own and no live references access it once protected `PROT_NONE`.
+    timed(Kind::Mprotect, || unsafe { mprotect(ptr, bytes, Prot::NONE) })
+        .map_err(|code| OsError::Call { call: "mprotect(PROT_NONE)", code })
+}
+
+/// # Safety
+///
+/// As on Unix: `[ptr, ptr + bytes)` must be non-empty, page-aligned, inside a live committed
+/// mapping owned by the caller, and unreferenced while `PAGE_NOACCESS`.
+#[cfg(windows)]
+pub(crate) unsafe fn protect_none(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
+    use blaze_sys::windows::memory::{PAGE_NOACCESS, PAGE_PROTECTION_FLAGS, VirtualProtect};
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned committed range we own
+    // and `old` is a valid writable `PAGE_PROTECTION_FLAGS`.
+    let ok = unsafe { VirtualProtect(ptr.as_ptr().cast(), bytes, PAGE_NOACCESS, &mut old) };
+    if ok.is_true() { Ok(()) } else { Err(last_error("VirtualProtect(PAGE_NOACCESS)")) }
+}
+
+/// # Safety
+///
+/// As on Unix/Windows.
+#[cfg(not(any(unix, windows)))]
+pub(crate) unsafe fn protect_none(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
+    Err(OsError::ProtectUnsupported)
+}
+
+/// Restores `[ptr, ptr + bytes)` to readable and writable (`PROT_READ | PROT_WRITE` on Unix,
+/// `PAGE_READWRITE` on Windows) after [`protect_none`].
+///
+/// # Safety
+///
+/// `[ptr, ptr + bytes)` must be non-empty, page-aligned at both ends, and inside a live mapping
+/// (committed on Windows) owned by the caller.
+#[cfg(unix)]
+pub(crate) unsafe fn protect_read_write(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
+    // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned subrange of a live
+    // mapping we own; restoring read/write touches no other memory.
+    timed(Kind::Mprotect, || unsafe { mprotect(ptr, bytes, Prot::READ | Prot::WRITE) })
+        .map_err(|code| OsError::Call { call: "mprotect(PROT_READ|PROT_WRITE)", code })
+}
+
+/// # Safety
+///
+/// As on Unix: `[ptr, ptr + bytes)` must be non-empty, page-aligned, and inside a live
+/// committed mapping owned by the caller.
+#[cfg(windows)]
+pub(crate) unsafe fn protect_read_write(ptr: NonNull<u8>, bytes: usize) -> OsResult<()> {
+    use blaze_sys::windows::memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
+    let mut old: PAGE_PROTECTION_FLAGS = 0;
+    // SAFETY: caller guarantees `[ptr, ptr + bytes)` is a page-aligned committed range we own
+    // and `old` is a valid writable `PAGE_PROTECTION_FLAGS`.
+    let ok = unsafe { VirtualProtect(ptr.as_ptr().cast(), bytes, PAGE_READWRITE, &mut old) };
+    if ok.is_true() { Ok(()) } else { Err(last_error("VirtualProtect(PAGE_READWRITE)")) }
+}
+
+/// # Safety
+///
+/// As on Unix/Windows.
+#[cfg(not(any(unix, windows)))]
+pub(crate) unsafe fn protect_read_write(_ptr: NonNull<u8>, _bytes: usize) -> OsResult<()> {
+    Err(OsError::ProtectUnsupported)
 }
 
 #[cfg(windows)]
