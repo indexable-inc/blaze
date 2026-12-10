@@ -887,7 +887,37 @@ fn try_match_chain(
         NodeKind::Scan { input, op, init, out_buf, inclusive } => {
             (input, FusedSink::Scan { op, init, out_buf, inclusive })
         }
-        _ => return None,
+        NodeKind::ConstI32(_)
+        | NodeKind::ConstU32(_)
+        | NodeKind::ConstI64(_)
+        | NodeKind::ConstF32(_)
+        | NodeKind::ConstBool(_)
+        | NodeKind::Unary { .. }
+        | NodeKind::Binary { .. }
+        | NodeKind::Select { .. }
+        | NodeKind::Load { .. }
+        | NodeKind::Store { .. }
+        | NodeKind::AtomicAddU32 { .. }
+        | NodeKind::AtomicMinU32 { .. }
+        | NodeKind::AtomicAddU64 { .. }
+        | NodeKind::AtomicMinU64 { .. }
+        | NodeKind::AtomicCasU32 { .. }
+        | NodeKind::SoaField { .. }
+        | NodeKind::GpuThreadId { .. }
+        | NodeKind::GpuBuiltin { .. }
+        | NodeKind::Barrier { .. }
+        | NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::MatMulTile { .. }
+        | NodeKind::AttentionTile { .. }
+        | NodeKind::FusedPipeline { .. } => return None,
     };
 
     let mut rev_stages = [FusedStage::Map { region: RegionId(0) }; MAX_FUSED_STAGES];
@@ -1090,7 +1120,35 @@ fn try_match_chain(
                     hbm_bytes_saved: 0,
                 });
             }
-            _ => return None,
+            NodeKind::ConstI32(_)
+            | NodeKind::ConstU32(_)
+            | NodeKind::ConstI64(_)
+            | NodeKind::ConstF32(_)
+            | NodeKind::ConstBool(_)
+            | NodeKind::Unary { .. }
+            | NodeKind::Binary { .. }
+            | NodeKind::Select { .. }
+            | NodeKind::Load { .. }
+            | NodeKind::Store { .. }
+            | NodeKind::AtomicAddU32 { .. }
+            | NodeKind::AtomicMinU32 { .. }
+            | NodeKind::AtomicAddU64 { .. }
+            | NodeKind::AtomicMinU64 { .. }
+            | NodeKind::AtomicCasU32 { .. }
+            | NodeKind::SoaField { .. }
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. }
+            | NodeKind::Barrier { .. }
+            | NodeKind::If { .. }
+            | NodeKind::Switch { .. }
+            | NodeKind::For { .. }
+            | NodeKind::While { .. }
+            | NodeKind::Reduce { .. }
+            | NodeKind::Scan { .. }
+            | NodeKind::Tile { .. }
+            | NodeKind::MatMulTile { .. }
+            | NodeKind::AttentionTile { .. }
+            | NodeKind::FusedPipeline { .. } => return None,
         }
     }
 }
@@ -1180,10 +1238,21 @@ fn apply_val_remaps(module: &mut AirGpuModule<'_>, remap: &[ValId]) {
                 *idx = resolve_val(remap, *idx);
                 *state = resolve_val(remap, *state);
             }
-            NodeKind::Store { buf, idx, val, state } => {
+            NodeKind::Store { buf, idx, val, state }
+            | NodeKind::AtomicAddU32 { buf, idx, val, state }
+            | NodeKind::AtomicMinU32 { buf, idx, val, state }
+            | NodeKind::AtomicAddU64 { buf, idx, val, state }
+            | NodeKind::AtomicMinU64 { buf, idx, val, state } => {
                 *buf = resolve_val(remap, *buf);
                 *idx = resolve_val(remap, *idx);
                 *val = resolve_val(remap, *val);
+                *state = resolve_val(remap, *state);
+            }
+            NodeKind::AtomicCasU32 { buf, idx, expected, desired, state } => {
+                *buf = resolve_val(remap, *buf);
+                *idx = resolve_val(remap, *idx);
+                *expected = resolve_val(remap, *expected);
+                *desired = resolve_val(remap, *desired);
                 *state = resolve_val(remap, *state);
             }
             NodeKind::Barrier { state, .. } => *state = resolve_val(remap, *state),
@@ -1259,7 +1328,38 @@ fn apply_val_remaps(module: &mut AirGpuModule<'_>, remap: &[ValId]) {
             Some(NodeKind::For { init_vals, .. } | NodeKind::While { init_vals, .. }) => {
                 Some(init_vals)
             }
-            _ => None,
+            Some(
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::Source { .. }
+                | NodeKind::Map { .. }
+                | NodeKind::Filter { .. }
+                | NodeKind::Zip { .. }
+                | NodeKind::Reduce { .. }
+                | NodeKind::Scan { .. }
+                | NodeKind::Tile { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. }
+                | NodeKind::FusedPipeline { .. },
+            )
+            | None => None,
         };
         if let Some(r) = range {
             remap_val_pool_range(&mut module.val_pool, r, remap);

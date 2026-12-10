@@ -22,13 +22,14 @@ use crate::{
     APPLE_M4_ANE, AneEmitError, ComputeGraph, ComputeOp, DeviceCostModel, EmitError,
     GpuAirVerifyError, GpuEmitOpts, GpuSafetyPolicy, MemLevel, Msl41ElemMode, MslCoopBridgeOp,
     MslCoopElemTy, MslCoopMatmulSpec, MslCoopMatmulStage, MslTarget, NpuIneligibleReason,
-    Placement, PlacementGoal, PtxEmitOpts, PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6,
-    ShaderBlobOpts, ShaderChangeKind, ShaderTarget, Shape, TargetMemHierarchy, TileEdge,
-    TileTrafficPlan, UniformSchemaHash, ane_output_abi, binary_archive_key, check_npu_eligible,
-    choose_placement, choose_placement_3way, compile_shader_blob, diff_shader_blobs, emit_ane_mil,
+    OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_I_ADD, OP_ATOMIC_U_MIN, Placement, PlacementGoal,
+    PtxEmitOpts, PtxTarget, SPIRV_MAGIC, SPIRV_VERSION_1_6, ShaderBlobOpts, ShaderChangeKind,
+    ShaderTarget, Shape, TargetMemHierarchy, TileEdge, TileTrafficPlan, UniformSchemaHash,
+    ane_output_abi, binary_archive_key, check_npu_eligible, choose_placement,
+    choose_placement_3way, compile_shader_blob, diff_shader_blobs, emit_ane_mil,
     emit_compute_msl_for_target, emit_compute_wgsl, emit_msl, emit_msl41_coop_matmul_chain,
-    emit_ptx, emit_spirv, emit_wgsl, fuse_module, msl_dispatch_grid_for_target, optimize_graph,
-    validate_spirv, verify_module, verify_safe_gpu_air,
+    emit_ptx, emit_spirv, emit_wgsl, fuse_module, lower_func_to_lir, msl_dispatch_grid_for_target,
+    optimize_graph, validate_spirv, verify_module, verify_safe_gpu_air,
 };
 
 /// Builds a verified structured GPU compute kernel with a statically bounded `For` loop (`0..8`),
@@ -885,5 +886,366 @@ fn placement_accounts_for_launch_transfer_and_npu_eligibility_zero_leaks() {
             }
         }
     }
+    counting.assert_empty();
+}
+
+#[test]
+fn device_atomics_emit_exact_msl_ptx_and_spirv_instructions_zero_leaks() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut m = AirGpuModule::new();
+        let root = m.create_region(
+            &alloc,
+            RegionKind::FuncRoot,
+            &[
+                (
+                    AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Global },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (
+                    AirGpuTy::Ptr { elem: ScalarTy::U64, space: AddrSpace::Global },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (
+                    AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Global },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (
+                    AirGpuTy::Ptr { elem: ScalarTy::U64, space: AddrSpace::Global },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE),
+                (AirGpuTy::U64, Uniformity::Uniform, EffectMask::PURE),
+                (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
+            ],
+        );
+        let params = m.region_params(root);
+        let p_u32 = params[0];
+        let p_u64 = params[1];
+        let p_out_u32 = params[2];
+        let p_out_u64 = params[3];
+        let v_u32 = params[4];
+        let v_u64 = params[5];
+        let s0 = params[6];
+
+        let rw = EffectMask::READ_MEM | EffectMask::WRITE_MEM;
+        let gid = m.push_node(
+            &alloc,
+            NodeKind::GpuThreadId { axis: 0 },
+            EffectMask::PURE,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::U32, Uniformity::Divergent, EffectMask::PURE)],
+        );
+        let idx = m.node_outputs(gid)[0];
+
+        let c_des = m.push_node(
+            &alloc,
+            NodeKind::ConstU32(42),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let desired = m.node_outputs(c_des)[0];
+
+        let a_add32 = m.push_node(
+            &alloc,
+            NodeKind::AtomicAddU32 { buf: p_u32, idx, val: v_u32, state: s0 },
+            rw,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U32, Uniformity::Divergent, rw),
+                (AirGpuTy::State, Uniformity::Divergent, rw),
+            ],
+        );
+        let old_add32 = m.node_outputs(a_add32)[0];
+        let s1 = m.node_outputs(a_add32)[1];
+
+        let a_min32 = m.push_node(
+            &alloc,
+            NodeKind::AtomicMinU32 { buf: p_u32, idx, val: old_add32, state: s1 },
+            rw,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U32, Uniformity::Divergent, rw),
+                (AirGpuTy::State, Uniformity::Divergent, rw),
+            ],
+        );
+        let old_min32 = m.node_outputs(a_min32)[0];
+        let s2 = m.node_outputs(a_min32)[1];
+
+        let a_cas32 = m.push_node(
+            &alloc,
+            NodeKind::AtomicCasU32 {
+                buf: p_u32,
+                idx,
+                expected: old_min32,
+                desired,
+                state: s2,
+            },
+            rw,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U32, Uniformity::Divergent, rw),
+                (AirGpuTy::State, Uniformity::Divergent, rw),
+            ],
+        );
+        let old_cas32 = m.node_outputs(a_cas32)[0];
+        let s3 = m.node_outputs(a_cas32)[1];
+
+        let a_add64 = m.push_node(
+            &alloc,
+            NodeKind::AtomicAddU64 { buf: p_u64, idx, val: v_u64, state: s3 },
+            rw,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U64, Uniformity::Divergent, rw),
+                (AirGpuTy::State, Uniformity::Divergent, rw),
+            ],
+        );
+        let old_add64 = m.node_outputs(a_add64)[0];
+        let s4 = m.node_outputs(a_add64)[1];
+
+        let a_min64 = m.push_node(
+            &alloc,
+            NodeKind::AtomicMinU64 { buf: p_u64, idx, val: old_add64, state: s4 },
+            rw,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U64, Uniformity::Divergent, rw),
+                (AirGpuTy::State, Uniformity::Divergent, rw),
+            ],
+        );
+        let old_min64 = m.node_outputs(a_min64)[0];
+        let s5 = m.node_outputs(a_min64)[1];
+
+        let st32 = m.push_node(
+            &alloc,
+            NodeKind::Store { buf: p_out_u32, idx, val: old_cas32, state: s5 },
+            EffectMask::WRITE_MEM,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
+        );
+        let s6 = m.node_outputs(st32)[0];
+
+        let st64 = m.push_node(
+            &alloc,
+            NodeKind::Store { buf: p_out_u64, idx, val: old_min64, state: s6 },
+            EffectMask::WRITE_MEM,
+            Uniformity::Divergent,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::State, Uniformity::Divergent, EffectMask::WRITE_MEM)],
+        );
+        let s7 = m.node_outputs(st64)[0];
+
+        m.seal_region(
+            &alloc,
+            root,
+            &[gid, c_des, a_add32, a_min32, a_cas32, a_add64, a_min64, st32, st64],
+            &[s7],
+        );
+        m.push_func(&alloc, "atomic_ops_kernel", root, true, [64, 1, 1]);
+
+        let verified = verify_module(&m, &alloc)
+            .unwrap_or_else(|e| panic!("verify atomic module: {}", e.describe()));
+        let safe = verify_safe_gpu_air(&m, &verified, 0, GpuSafetyPolicy::default(), &alloc)
+            .unwrap_or_else(|e| panic!("verify safe atomic module: {}", e.describe()));
+        assert_eq!(safe.cert().checked_memory_ops, 7);
+
+        let emit_opts = GpuEmitOpts::new()
+            .with_entry_name("atomic_ops_kernel")
+            .with_workgroup_size(64, 1, 1);
+
+        // 1. Metal 3.2 MSL: exact atomic_fetch_add_explicit / atomic_fetch_min_explicit / CAS
+        let msl = emit_msl(&m, safe.verified(), safe.func_idx(), emit_opts, &alloc)
+            .unwrap_or_else(|e| panic!("emit MSL atomics: {}", e.describe()));
+        assert!(
+            msl.as_str()
+                .contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>"),
+            "MSL missing u32 atomic_fetch_add_explicit:\n{}",
+            msl.as_str()
+        );
+        assert!(
+            msl.as_str()
+                .contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_uint*>"),
+            "MSL missing u32 atomic_fetch_min_explicit:\n{}",
+            msl.as_str()
+        );
+        assert!(
+            msl.as_str()
+                .contains("atomic_fetch_add_explicit(reinterpret_cast<device atomic_ulong*>"),
+            "MSL missing u64 atomic_fetch_add_explicit:\n{}",
+            msl.as_str()
+        );
+        assert!(
+            msl.as_str()
+                .contains("atomic_fetch_min_explicit(reinterpret_cast<device atomic_ulong*>"),
+            "MSL missing u64 atomic_fetch_min_explicit:\n{}",
+            msl.as_str()
+        );
+        assert!(
+            msl.as_str().contains(
+                "atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>"
+            ),
+            "MSL missing u32 atomic_compare_exchange_weak_explicit:\n{}",
+            msl.as_str()
+        );
+        msl.free(&alloc);
+
+        // 2. PTX 8.4: exact atom.global.{add,min,cas}.{u32,u64,b32} instructions
+        let ptx = emit_ptx(
+            &m,
+            safe.verified(),
+            safe.func_idx(),
+            PtxEmitOpts::new(PtxTarget::Sm80).with_entry_name("atomic_ops_kernel"),
+            &alloc,
+        )
+        .unwrap_or_else(|e| panic!("emit PTX atomics: {}", e.describe()));
+        assert!(
+            ptx.as_str().contains("atom.global.add.u32 "),
+            "PTX missing atom.global.add.u32:\n{}",
+            ptx.as_str()
+        );
+        assert!(
+            ptx.as_str().contains("atom.global.min.u32 "),
+            "PTX missing atom.global.min.u32:\n{}",
+            ptx.as_str()
+        );
+        assert!(
+            ptx.as_str().contains("atom.global.add.u64 "),
+            "PTX missing atom.global.add.u64:\n{}",
+            ptx.as_str()
+        );
+        assert!(
+            ptx.as_str().contains("atom.global.min.u64 "),
+            "PTX missing atom.global.min.u64:\n{}",
+            ptx.as_str()
+        );
+        assert!(
+            ptx.as_str().contains("atom.global.cas.b32 "),
+            "PTX missing atom.global.cas.b32:\n{}",
+            ptx.as_str()
+        );
+        ptx.free(&alloc);
+
+        // 3. SPIR-V 1.6: exact OpAtomicIAdd / OpAtomicUMin / OpAtomicCompareExchange + Int64Atomics
+        let spv = emit_spirv(&m, safe.verified(), safe.func_idx(), emit_opts, &alloc)
+            .unwrap_or_else(|e| panic!("emit SPIR-V atomics: {}", e.describe()));
+        let stats = validate_spirv(spv.as_words(), &alloc)
+            .unwrap_or_else(|e| panic!("validate SPIR-V atomics: {}", e.describe()));
+        assert!(stats.word_count > 5);
+
+        let words = spv.as_words();
+        let mut at = 5usize;
+        let mut atomic_add_count = 0usize;
+        let mut atomic_min_count = 0usize;
+        let mut atomic_cas_count = 0usize;
+        let mut has_int64_atomics_cap = false;
+        while at < words.len() {
+            let hdr = words[at];
+            let wc = crate::numeric::u32_to_usize(hdr >> 16);
+            let op = crate::numeric::u32_low_u16(hdr);
+            if op == 17 && wc == 2 && words[at + 1] == 12 {
+                has_int64_atomics_cap = true;
+            }
+            if op == OP_ATOMIC_I_ADD {
+                assert_eq!(wc, 7, "OpAtomicIAdd must encode 7 words");
+                atomic_add_count += 1;
+            } else if op == OP_ATOMIC_U_MIN {
+                assert_eq!(wc, 7, "OpAtomicUMin must encode 7 words");
+                atomic_min_count += 1;
+            } else if op == OP_ATOMIC_COMPARE_EXCHANGE {
+                assert_eq!(wc, 9, "OpAtomicCompareExchange must encode 9 words");
+                atomic_cas_count += 1;
+            }
+            at += wc;
+        }
+        assert!(has_int64_atomics_cap, "SPIR-V missing OpCapability Int64Atomics (12)");
+        assert_eq!(atomic_add_count, 2, "expected u32 and u64 OpAtomicIAdd");
+        assert_eq!(atomic_min_count, 2, "expected u32 and u64 OpAtomicUMin");
+        assert_eq!(atomic_cas_count, 1, "expected u32 OpAtomicCompareExchange");
+        spv.free(&alloc);
+
+        // 4. Loud refusals on unsupported targets (Rule 3: zero silent fallbacks)
+        assert!(
+            emit_wgsl(&m, safe.verified(), safe.func_idx(), emit_opts, &alloc).is_err(),
+            "WGSL must refuse u64/device atomics loudly"
+        );
+        assert!(
+            lower_func_to_lir(&m, safe.verified(), safe.func_idx(), &alloc).is_err(),
+            "CPU LIR lowering must refuse device atomics loudly"
+        );
+
+        m.free(&alloc);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn device_atomics_verifier_rejects_constant_addrspace_and_type_mismatch_zero_leaks() {
+    let counting = Counting::new(TestHeap);
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut m = AirGpuModule::new();
+        let root = m.create_region(
+            &alloc,
+            RegionKind::FuncRoot,
+            &[
+                (
+                    AirGpuTy::Ptr { elem: ScalarTy::U64, space: AddrSpace::Constant },
+                    Uniformity::Uniform,
+                    EffectMask::PURE,
+                ),
+                (AirGpuTy::U64, Uniformity::Uniform, EffectMask::PURE),
+                (AirGpuTy::State, Uniformity::Uniform, EffectMask::PURE),
+            ],
+        );
+        let params = m.region_params(root);
+        let idx0 = m.push_node(
+            &alloc,
+            NodeKind::ConstU32(0),
+            EffectMask::PURE,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[(AirGpuTy::U32, Uniformity::Uniform, EffectMask::PURE)],
+        );
+        let rw = EffectMask::READ_MEM | EffectMask::WRITE_MEM;
+        let bad = m.push_node(
+            &alloc,
+            NodeKind::AtomicMinU64 {
+                buf: params[0],
+                idx: m.node_outputs(idx0)[0],
+                val: params[1],
+                state: params[2],
+            },
+            rw,
+            Uniformity::Uniform,
+            NumericPolicy::STRICT,
+            &[
+                (AirGpuTy::U64, Uniformity::Uniform, rw),
+                (AirGpuTy::State, Uniformity::Uniform, rw),
+            ],
+        );
+        m.seal_region(&alloc, root, &[idx0, bad], &[m.node_outputs(bad)[1]]);
+        m.push_func(&alloc, "bad_const_atomic", root, true, [32, 1, 1]);
+
+        assert!(
+            matches!(verify_module(&m, &alloc), Err(GpuAirVerifyError::TypeMismatch { .. })),
+            "verifier must refuse AtomicMinU64 on AddrSpace::Constant"
+        );
+        m.free(&alloc);
+    });
     counting.assert_empty();
 }

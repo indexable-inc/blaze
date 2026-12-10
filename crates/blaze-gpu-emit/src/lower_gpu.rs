@@ -249,7 +249,38 @@ fn const_f32_bits(module: &AirGpuModule<'_>, v: ValId) -> Option<u32> {
     };
     match module.node_kind(node)? {
         NodeKind::ConstF32(bits) => Some(bits),
-        _ => None,
+        NodeKind::ConstI32(_)
+        | NodeKind::ConstU32(_)
+        | NodeKind::ConstI64(_)
+        | NodeKind::ConstBool(_)
+        | NodeKind::Unary { .. }
+        | NodeKind::Binary { .. }
+        | NodeKind::Select { .. }
+        | NodeKind::Load { .. }
+        | NodeKind::Store { .. }
+        | NodeKind::AtomicAddU32 { .. }
+        | NodeKind::AtomicMinU32 { .. }
+        | NodeKind::AtomicAddU64 { .. }
+        | NodeKind::AtomicMinU64 { .. }
+        | NodeKind::AtomicCasU32 { .. }
+        | NodeKind::SoaField { .. }
+        | NodeKind::GpuThreadId { .. }
+        | NodeKind::GpuBuiltin { .. }
+        | NodeKind::Barrier { .. }
+        | NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::MatMulTile { .. }
+        | NodeKind::AttentionTile { .. }
+        | NodeKind::FusedPipeline { .. } => None,
     }
 }
 
@@ -285,7 +316,38 @@ fn classify_map_bridge_region(module: &AirGpuModule<'_>, body_region: RegionId) 
             NodeKind::Unary { op: UnaryOp::Exp, .. } => {
                 has_exp = true;
             }
-            _ => {}
+            NodeKind::ConstI32(_)
+            | NodeKind::ConstU32(_)
+            | NodeKind::ConstI64(_)
+            | NodeKind::ConstF32(_)
+            | NodeKind::ConstBool(_)
+            | NodeKind::Unary { .. }
+            | NodeKind::Binary { .. }
+            | NodeKind::Load { .. }
+            | NodeKind::Store { .. }
+            | NodeKind::AtomicAddU32 { .. }
+            | NodeKind::AtomicMinU32 { .. }
+            | NodeKind::AtomicAddU64 { .. }
+            | NodeKind::AtomicMinU64 { .. }
+            | NodeKind::AtomicCasU32 { .. }
+            | NodeKind::SoaField { .. }
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. }
+            | NodeKind::Barrier { .. }
+            | NodeKind::If { .. }
+            | NodeKind::Switch { .. }
+            | NodeKind::For { .. }
+            | NodeKind::While { .. }
+            | NodeKind::Source { .. }
+            | NodeKind::Map { .. }
+            | NodeKind::Filter { .. }
+            | NodeKind::Zip { .. }
+            | NodeKind::Reduce { .. }
+            | NodeKind::Scan { .. }
+            | NodeKind::Tile { .. }
+            | NodeKind::MatMulTile { .. }
+            | NodeKind::AttentionTile { .. }
+            | NodeKind::FusedPipeline { .. } => {}
         }
     }
 
@@ -353,7 +415,38 @@ fn trace_chain_bridge(
                     return None;
                 }
             }
-            _ => return None,
+            NodeKind::ConstI32(_)
+            | NodeKind::ConstU32(_)
+            | NodeKind::ConstI64(_)
+            | NodeKind::ConstF32(_)
+            | NodeKind::ConstBool(_)
+            | NodeKind::Unary { .. }
+            | NodeKind::Binary { .. }
+            | NodeKind::Select { .. }
+            | NodeKind::Load { .. }
+            | NodeKind::Store { .. }
+            | NodeKind::AtomicAddU32 { .. }
+            | NodeKind::AtomicMinU32 { .. }
+            | NodeKind::AtomicAddU64 { .. }
+            | NodeKind::AtomicMinU64 { .. }
+            | NodeKind::AtomicCasU32 { .. }
+            | NodeKind::SoaField { .. }
+            | NodeKind::GpuThreadId { .. }
+            | NodeKind::GpuBuiltin { .. }
+            | NodeKind::Barrier { .. }
+            | NodeKind::If { .. }
+            | NodeKind::Switch { .. }
+            | NodeKind::For { .. }
+            | NodeKind::While { .. }
+            | NodeKind::Source { .. }
+            | NodeKind::Filter { .. }
+            | NodeKind::Zip { .. }
+            | NodeKind::Reduce { .. }
+            | NodeKind::Scan { .. }
+            | NodeKind::Tile { .. }
+            | NodeKind::MatMulTile { .. }
+            | NodeKind::AttentionTile { .. }
+            | NodeKind::FusedPipeline { .. } => return None,
         }
     }
     None
@@ -1471,7 +1564,25 @@ fn emit_gpu<'id, A: Allocator>(
                     return Err(LowerGpuError::UnfusedStreamNode { node: nid });
                 }
 
-                _ => {
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. } => {
                     emit_simple_stmt(module, &mut out, kind, outs, indent, lang, alloc)?;
                 }
             }
@@ -2884,12 +2995,219 @@ fn emit_simple_stmt<'id, A: Allocator>(
             push_val(out, alloc, val);
             out.push_str(alloc, ";\n");
         }
+        NodeKind::AtomicAddU32 { buf, idx, val, .. } => {
+            emit_atomic_rmw(
+                module,
+                out,
+                alloc,
+                indent,
+                lang,
+                AtomicRmwSpec {
+                    out_val: outs[0],
+                    buf,
+                    idx,
+                    val,
+                    msl_fn: "atomic_fetch_add_explicit",
+                    is_u64: false,
+                },
+            )?;
+        }
+        NodeKind::AtomicMinU32 { buf, idx, val, .. } => {
+            emit_atomic_rmw(
+                module,
+                out,
+                alloc,
+                indent,
+                lang,
+                AtomicRmwSpec {
+                    out_val: outs[0],
+                    buf,
+                    idx,
+                    val,
+                    msl_fn: "atomic_fetch_min_explicit",
+                    is_u64: false,
+                },
+            )?;
+        }
+        NodeKind::AtomicAddU64 { buf, idx, val, .. } => {
+            emit_atomic_rmw(
+                module,
+                out,
+                alloc,
+                indent,
+                lang,
+                AtomicRmwSpec {
+                    out_val: outs[0],
+                    buf,
+                    idx,
+                    val,
+                    msl_fn: "atomic_fetch_add_explicit",
+                    is_u64: true,
+                },
+            )?;
+        }
+        NodeKind::AtomicMinU64 { buf, idx, val, .. } => {
+            emit_atomic_rmw(
+                module,
+                out,
+                alloc,
+                indent,
+                lang,
+                AtomicRmwSpec {
+                    out_val: outs[0],
+                    buf,
+                    idx,
+                    val,
+                    msl_fn: "atomic_fetch_min_explicit",
+                    is_u64: true,
+                },
+            )?;
+        }
+        NodeKind::AtomicCasU32 { buf, idx, expected, desired, .. } => {
+            match lang {
+                GpuLang::Wgsl => {
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "AIR->WGSL: device atomic operations require MSL, PTX, or SPIR-V",
+                    });
+                }
+                GpuLang::Msl => {
+                    let sp_s = msl_atomic_addr_space(module, buf, false)?;
+                    let ov = outs[0];
+                    push_indent(out, alloc, indent);
+                    out.push_str(alloc, "uint _cas_v");
+                    push_u32(out, alloc, ov.0);
+                    out.push_str(alloc, " = ");
+                    push_val(out, alloc, expected);
+                    out.push_str(alloc, ";\n");
+                    push_indent(out, alloc, indent);
+                    out.push_str(alloc, "while (!atomic_compare_exchange_weak_explicit(reinterpret_cast<");
+                    out.push_str(alloc, sp_s);
+                    out.push_str(alloc, " atomic_uint*>(&");
+                    push_val(out, alloc, buf);
+                    out.push_str(alloc, "[");
+                    push_val(out, alloc, idx);
+                    out.push_str(alloc, "]), &_cas_v");
+                    push_u32(out, alloc, ov.0);
+                    out.push_str(alloc, ", ");
+                    push_val(out, alloc, desired);
+                    out.push_str(alloc, ", memory_order_relaxed, memory_order_relaxed) && _cas_v");
+                    push_u32(out, alloc, ov.0);
+                    out.push_str(alloc, " == ");
+                    push_val(out, alloc, expected);
+                    out.push_str(alloc, ") {}\n");
+                    push_indent(out, alloc, indent);
+                    emit_decl_prefix(out, alloc, lang, "uint", ov, true);
+                    out.push_str(alloc, "_cas_v");
+                    push_u32(out, alloc, ov.0);
+                    out.push_str(alloc, ";\n");
+                }
+            }
+        }
         NodeKind::MatMulTile { .. } | NodeKind::AttentionTile { .. } => {
             return Err(LowerGpuError::UnsupportedOperation {
                 what: "AIR->GPU: tensor arithmetic is unsupported inside a scalar combinator",
             });
         }
-        _ => {}
+        NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::FusedPipeline { .. } => {
+            return Err(LowerGpuError::UnsupportedOperation {
+                what: "AIR->GPU: structured or stream node reached scalar statement emitter",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn msl_atomic_addr_space(
+    module: &AirGpuModule<'_>,
+    buf: ValId,
+    is_u64: bool,
+) -> Result<&'static str, LowerGpuError> {
+    match module.val_ty(buf) {
+        Some(AirGpuTy::Ptr { space: AddrSpace::Global, .. }) => Ok("device"),
+        Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) => {
+            if is_u64 {
+                Err(LowerGpuError::UnsupportedOperation {
+                    what: "AIR->MSL: 64-bit atomics require device (global) address space",
+                })
+            } else {
+                Ok("threadgroup")
+            }
+        }
+        Some(
+            AirGpuTy::Ptr { space: AddrSpace::Private | AddrSpace::Constant | AddrSpace::Uniform, .. }
+            | AirGpuTy::Unit
+            | AirGpuTy::Scalar(_)
+            | AirGpuTy::VecN { .. }
+            | AirGpuTy::Tensor { .. }
+            | AirGpuTy::State
+            | AirGpuTy::Tuple { .. }
+            | AirGpuTy::Stream { .. }
+            | AirGpuTy::ZippedStream { .. }
+            | AirGpuTy::Tile { .. },
+        )
+        | None => Err(LowerGpuError::UnsupportedOperation {
+            what: "AIR->MSL: atomic operations require global or shared address space",
+        }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct AtomicRmwSpec {
+    out_val: ValId,
+    buf: ValId,
+    idx: ValId,
+    val: ValId,
+    msl_fn: &'static str,
+    is_u64: bool,
+}
+
+fn emit_atomic_rmw<'id, A: Allocator>(
+    module: &AirGpuModule<'id>,
+    out: &mut UnmanagedString<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+    indent: u32,
+    lang: GpuLang,
+    spec: AtomicRmwSpec,
+) -> Result<(), LowerGpuError> {
+    match lang {
+        GpuLang::Wgsl => {
+            if spec.is_u64 {
+                return Err(LowerGpuError::UnsupportedType { ty: ScalarTy::U64, target: "WGSL" });
+            }
+            return Err(LowerGpuError::UnsupportedOperation {
+                what: "AIR->WGSL: device atomic operations require MSL, PTX, or SPIR-V",
+            });
+        }
+        GpuLang::Msl => {
+            let sp_s = msl_atomic_addr_space(module, spec.buf, spec.is_u64)?;
+            let (ty_s, atomic_ty) =
+                if spec.is_u64 { ("ulong", "atomic_ulong") } else { ("uint", "atomic_uint") };
+            push_indent(out, alloc, indent);
+            emit_decl_prefix(out, alloc, lang, ty_s, spec.out_val, true);
+            out.push_str(alloc, spec.msl_fn);
+            out.push_str(alloc, "(reinterpret_cast<");
+            out.push_str(alloc, sp_s);
+            out.push_str(alloc, " ");
+            out.push_str(alloc, atomic_ty);
+            out.push_str(alloc, "*>(&");
+            push_val(out, alloc, spec.buf);
+            out.push_str(alloc, "[");
+            push_val(out, alloc, spec.idx);
+            out.push_str(alloc, "]), ");
+            push_val(out, alloc, spec.val);
+            out.push_str(alloc, ", memory_order_relaxed);\n");
+        }
     }
     Ok(())
 }
@@ -3113,7 +3431,14 @@ fn lang_scalar(lang: GpuLang, s: ScalarTy) -> Result<&'static str, LowerGpuError
 fn register_ty(ty: AirGpuTy) -> Option<AirGpuTy> {
     match ty {
         AirGpuTy::Scalar(_) | AirGpuTy::VecN { .. } => Some(ty),
-        _ => None,
+        AirGpuTy::Unit
+        | AirGpuTy::Tensor { .. }
+        | AirGpuTy::State
+        | AirGpuTy::Ptr { .. }
+        | AirGpuTy::Tuple { .. }
+        | AirGpuTy::Stream { .. }
+        | AirGpuTy::ZippedStream { .. }
+        | AirGpuTy::Tile { .. } => None,
     }
 }
 
@@ -3121,7 +3446,14 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
     let (elem, lanes) = match ty {
         AirGpuTy::Scalar(s) => return lang_scalar(lang, s),
         AirGpuTy::VecN { elem, lanes } => (elem, lanes),
-        _ => {
+        AirGpuTy::Unit
+        | AirGpuTy::Tensor { .. }
+        | AirGpuTy::State
+        | AirGpuTy::Ptr { .. }
+        | AirGpuTy::Tuple { .. }
+        | AirGpuTy::Stream { .. }
+        | AirGpuTy::ZippedStream { .. }
+        | AirGpuTy::Tile { .. } => {
             return Err(LowerGpuError::UnsupportedOperation {
                 what: "AIR->GPU: expected a scalar or native vector value",
             });
@@ -3152,7 +3484,15 @@ fn lang_value_ty(lang: GpuLang, ty: AirGpuTy) -> Result<&'static str, LowerGpuEr
             ScalarTy::U32 => ["vec2<u32>", "vec3<u32>", "vec4<u32>"],
             ScalarTy::F16 => ["vec2<f16>", "vec3<f16>", "vec4<f16>"],
             ScalarTy::F32 => ["vec2<f32>", "vec3<f32>", "vec4<f32>"],
-            _ => return Err(LowerGpuError::UnsupportedType { ty: elem, target: "WGSL" }),
+            ScalarTy::I8
+            | ScalarTy::I16
+            | ScalarTy::I64
+            | ScalarTy::U8
+            | ScalarTy::U16
+            | ScalarTy::U64
+            | ScalarTy::Fp8
+            | ScalarTy::Bf16
+            | ScalarTy::F64 => return Err(LowerGpuError::UnsupportedType { ty: elem, target: "WGSL" }),
         },
     };
     match lanes {
@@ -3300,7 +3640,31 @@ fn scan_used_gpu_builtins<'id, A: Allocator>(
                         stack.push(alloc, r);
                     }
                 }
-                _ => {}
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::Source { .. }
+                | NodeKind::Map { .. }
+                | NodeKind::Filter { .. }
+                | NodeKind::Zip { .. }
+                | NodeKind::Reduce { .. }
+                | NodeKind::Scan { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. } => {}
             }
         }
     }

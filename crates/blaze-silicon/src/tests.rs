@@ -1576,6 +1576,98 @@ kernel void silicon_saxpy(
         geometry.free(&gpu, &backend).expect("free geometry");
         assert_idle(&backend);
     }
+
+    #[test]
+    fn bstd_gpu_metal_unified_zero_copy_slice_borrow_live() {
+        let backend = SiliconHost::open_metal(config(3 * BUFFER_BYTES, None))
+            .expect("open Metal GPU");
+        let spec = saxpy_spec();
+        let kernel = spec.kernel_ref;
+        assert!(backend.register_msl_kernel(&spec).expect("register SAXPY").is_none());
+
+        let gpu = gpu(&backend);
+        let discrete_gpu = Gpu::grant_for_host(Backend::Metal, MemoryKind::Discrete, backend.limits())
+            .expect("grant discrete Metal capability");
+        let (x, y) = samples();
+
+        let mut x_buf: GpuBuf<f32> = gpu.alloc_buf(&backend, LEN).expect("allocate x");
+        let mut y_buf: GpuBuf<f32> = gpu.alloc_buf(&backend, LEN).expect("allocate y");
+        let mut out_buf: GpuBuf<f32> = gpu.alloc_buf(&backend, LEN).expect("allocate out");
+
+        // Discrete GPU capability must always refuse zero-copy unified slice borrows loudly.
+        assert_eq!(
+            x_buf.as_unified_slice(&discrete_gpu, &backend).err(),
+            Some(GpuError::NotUnifiedMemory)
+        );
+        assert_eq!(
+            x_buf.as_unified_slice_mut(&discrete_gpu, &backend).err(),
+            Some(GpuError::NotUnifiedMemory)
+        );
+
+        assert!(
+            backend.has_unified_memory(),
+            "Apple Silicon arm64 Metal device must expose unified memory"
+        );
+
+        // Zero-copy host writes directly into Metal StorageModeShared unified memory.
+        let x_ptr = {
+            let mut x_view = x_buf
+                .as_unified_slice_mut(&gpu, &backend)
+                .expect("zero-copy mut borrow x");
+            x_view.copy_from_slice(&x);
+            x_view.as_ptr()
+        };
+        {
+            let mut y_view = y_buf
+                .as_unified_slice_mut(&gpu, &backend)
+                .expect("zero-copy mut borrow y");
+            y_view.copy_from_slice(&y);
+        }
+
+        // Read-only unified borrow returns the exact same zero-copy virtual pointer and blocks
+        // concurrent GPU dispatches or frees until dropped.
+        let x_read = x_buf
+            .as_unified_slice(&gpu, &backend)
+            .expect("zero-copy read borrow x");
+        assert_eq!(x_read.as_ptr(), x_ptr, "unified slice must borrow backing buffer with zero copy");
+        assert_eq!(x_read.as_slice(), &x[..]);
+        assert_eq!(
+            backend.free_vram(x_buf.id(), BUFFER_BYTES),
+            Err(GpuError::BufferHostBorrowed { buf_id: x_buf.id() })
+        );
+        match encode(&kernel, &x_buf, &y_buf, &mut out_buf).submit(&gpu, &backend, GRID, FUEL) {
+            Err(err) => assert_eq!(err, GpuError::BufferHostBorrowed { buf_id: x_buf.id() }),
+            Ok(sub) => {
+                let _ = sub.wait(&gpu, &backend);
+                panic!("GPU dispatch must be refused while CPU unified slice borrow is alive");
+            }
+        }
+        drop(x_read);
+
+        // Once the CPU slice borrow guard drops, GPU dispatch executes directly over the
+        // host-written unified memory with zero upload/download staging copies.
+        let sub = encode(&kernel, &x_buf, &y_buf, &mut out_buf)
+            .submit(&gpu, &backend, GRID, FUEL)
+            .expect("submit SAXPY after unified borrow drop");
+        let outcome = sub.wait(&gpu, &backend).expect("wait for SAXPY");
+        assert_eq!(outcome.status, GpuDispatchStatus::Completed, "{:?}", backend.last_error());
+
+        {
+            let out_view = out_buf
+                .as_unified_slice(&gpu, &backend)
+                .expect("zero-copy read borrow output");
+            let actual: &[f32; LEN] = out_view
+                .as_slice()
+                .try_into()
+                .expect("exact SAXPY output length");
+            assert_saxpy(&x, &y, actual);
+        }
+
+        out_buf.free(&gpu, &backend).expect("free output");
+        y_buf.free(&gpu, &backend).expect("free y");
+        x_buf.free(&gpu, &backend).expect("free x");
+        assert_idle(&backend);
+    }
 }
 
 mod accelerator {

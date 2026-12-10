@@ -7,6 +7,8 @@
 #[cfg(target_os = "macos")]
 use core::ffi::c_void;
 
+use bstd::gpu::{GpuBufId, GpuError, UnifiedBytes, UnifiedBytesMut};
+
 use crate::abi::GpuAddr;
 use crate::error::{ErrorMsg, SiliconError};
 #[cfg(target_os = "macos")]
@@ -1623,6 +1625,119 @@ impl Drop for MetalBuffer {
     fn drop(&mut self) {
         // SAFETY: `self.raw` is owned (+1) from `-newBufferWithLength:options:` or `-newBufferWithBytes:length:options:`.
         unsafe { release(self.raw) };
+    }
+}
+
+/// Host-borrow-checked wrapper around a pinned `StorageModeShared` [`MetalBuffer`].
+///
+/// Isolates the lifetime lift for zero-copy unified-memory slices inside `metal.rs` so
+/// `gpu_backend.rs` remains `#[forbid(unsafe_code)]`. Tracks shared (`> 0`) and exclusive (`-1`)
+/// CPU borrows alongside GPU `in_flight_refs` and panics on drop if a live CPU borrow was leaked.
+pub(crate) struct SharedMetalBuf {
+    buffer: MetalBuffer,
+    // `0`: unborrowed by CPU; `> 0`: active shared read borrows; `-1`: active exclusive mut borrow.
+    host_borrows: i32,
+}
+
+impl SharedMetalBuf {
+    #[inline]
+    pub(crate) const fn new(buffer: MetalBuffer) -> Self {
+        Self { buffer, host_borrows: 0 }
+    }
+
+    #[inline]
+    pub(crate) const fn inner(&self) -> &MetalBuffer {
+        &self.buffer
+    }
+
+    #[inline]
+    pub(crate) fn inner_mut(&mut self) -> &mut MetalBuffer {
+        &mut self.buffer
+    }
+
+    #[inline]
+    pub(crate) const fn is_host_borrowed(&self) -> bool {
+        self.host_borrows != 0
+    }
+
+    #[inline]
+    pub(crate) const fn is_host_mut_borrowed(&self) -> bool {
+        self.host_borrows < 0
+    }
+
+    /// Acquires a zero-copy read-only byte slice anchored to `device` (`'b`), incrementing the
+    /// active shared host borrow count.
+    pub(crate) fn acquire_unified_slice<'b>(
+        &mut self,
+        id: GpuBufId,
+        _device: &'b MetalDevice,
+    ) -> Result<UnifiedBytes<'b>, GpuError> {
+        if self.host_borrows < 0 {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        }
+        let Some(next) = self.host_borrows.checked_add(1) else {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        };
+        let raw = self.buffer.as_slice::<u8>();
+        let ptr = raw.as_ptr();
+        let len = raw.len();
+        self.host_borrows = next;
+        // SAFETY: `self.buffer` is a `StorageModeShared` `MTLBuffer` whose CPU-mapped virtual
+        // address (`contents()`) stays pinned until `MetalBuffer` is dropped. `as_slice::<u8>()`
+        // validated a non-null pointer and exact `len` initialized bytes. Because `host_borrows > 0`,
+        // `MetalGpuBackend` refuses `free_vram`, `write_vram`, `submit_need`, `build_accel_struct`,
+        // and `unified_slice_mut` on `id` until `release_unified_slice` decrements it to zero, and
+        // lifetime `'b` is bounded by `&'b MetalDevice` inside `&'b MetalGpuBackend`.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, len) };
+        Ok(UnifiedBytes::new(bytes))
+    }
+
+    /// Acquires a zero-copy exclusive mutable byte slice anchored to `device` (`'b`), marking the
+    /// buffer exclusively host-borrowed.
+    pub(crate) fn acquire_unified_slice_mut<'b>(
+        &mut self,
+        id: GpuBufId,
+        _device: &'b MetalDevice,
+    ) -> Result<UnifiedBytesMut<'b>, GpuError> {
+        if self.host_borrows != 0 {
+            return Err(GpuError::BufferHostBorrowed { buf_id: id });
+        }
+        let raw = self.buffer.as_mut_slice::<u8>();
+        let ptr = raw.as_mut_ptr();
+        let len = raw.len();
+        self.host_borrows = -1;
+        // SAFETY: `self.buffer` is a `StorageModeShared` `MTLBuffer` whose CPU-mapped virtual
+        // address (`contents()`) stays pinned until `MetalBuffer` is dropped. `as_mut_slice::<u8>()`
+        // validated a non-null pointer and exact `len` initialized bytes. Setting `host_borrows = -1`
+        // enforces unique exclusive access by refusing `free_vram`, `read_vram`, `write_vram`,
+        // `submit_need`, `build_accel_struct`, `unified_slice`, and `unified_slice_mut` on `id`
+        // until `release_unified_slice_mut` resets it to zero. Because `MetalBuffer` stores only raw
+        // pointers, locking backend state for unrelated buffers never creates an aliasing reference.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        Ok(UnifiedBytesMut::new(bytes))
+    }
+
+    #[inline]
+    pub(crate) fn release_unified_slice(&mut self) {
+        if self.host_borrows > 0 {
+            self.host_borrows -= 1;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn release_unified_slice_mut(&mut self) {
+        if self.host_borrows < 0 {
+            self.host_borrows = 0;
+        }
+    }
+}
+
+impl Drop for SharedMetalBuf {
+    fn drop(&mut self) {
+        debug_assert_eq!(
+            self.host_borrows, 0,
+            "SharedMetalBuf dropped while unified-memory CPU slice borrows were still active"
+        );
     }
 }
 

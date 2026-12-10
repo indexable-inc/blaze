@@ -122,8 +122,8 @@ pub use lower_gpu::{
 pub use lower_lir::{LowerLirError, lower_func_to_lir};
 pub use lower_ptx::{PtxEmitOpts, PtxTarget, emit_ptx};
 pub use lower_spirv::{
-    BLAZE_GENERATOR_ID, SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvModule, SpirvStats,
-    SpirvValidationError, emit_spirv, validate_spirv,
+    BLAZE_GENERATOR_ID, OP_ATOMIC_COMPARE_EXCHANGE, OP_ATOMIC_I_ADD, OP_ATOMIC_U_MIN, SPIRV_MAGIC,
+    SPIRV_VERSION_1_6, SpirvModule, SpirvStats, SpirvValidationError, emit_spirv, validate_spirv,
 };
 pub use msl_coop::{
     MSL_STD_FLAG, MslCoopBridgeOp, MslCoopElemTy, MslCoopError, MslCoopMatmulMode,
@@ -181,7 +181,15 @@ pub fn lower_air_to_msl41_coop_chain<'id, A: core::alloc::Allocator>(
             blaze_air::gpu::ScalarTy::F32 => Ok(MslCoopElemTy::F32),
             blaze_air::gpu::ScalarTy::I8 => Ok(MslCoopElemTy::I8),
             blaze_air::gpu::ScalarTy::I32 => Ok(MslCoopElemTy::I32),
-            _ => Err(MslCoopError::InvalidSpec {
+            blaze_air::gpu::ScalarTy::Bool
+            | blaze_air::gpu::ScalarTy::I16
+            | blaze_air::gpu::ScalarTy::I64
+            | blaze_air::gpu::ScalarTy::U8
+            | blaze_air::gpu::ScalarTy::U16
+            | blaze_air::gpu::ScalarTy::U32
+            | blaze_air::gpu::ScalarTy::U64
+            | blaze_air::gpu::ScalarTy::Fp8
+            | blaze_air::gpu::ScalarTy::F64 => Err(MslCoopError::InvalidSpec {
                 what: "unsupported GPU AIR scalar type for Metal 4.1 cooperative_tensor matmul",
             }),
         }

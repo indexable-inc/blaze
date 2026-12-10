@@ -267,7 +267,18 @@ pub fn emit_ptx<'id, A: Allocator>(
                     NodeKind::FusedPipeline { elem, rhs_buf, stages, .. } => {
                         let rhs_s = rhs_buf.and_then(|rb| match module.val_ty(rb) {
                             Some(AirGpuTy::Ptr { elem: e, .. }) => Some(e),
-                            _ => None,
+                            Some(
+                                AirGpuTy::Unit
+                                | AirGpuTy::Scalar(_)
+                                | AirGpuTy::VecN { .. }
+                                | AirGpuTy::Tensor { .. }
+                                | AirGpuTy::State
+                                | AirGpuTy::Tuple { .. }
+                                | AirGpuTy::Stream { .. }
+                                | AirGpuTy::ZippedStream { .. }
+                                | AirGpuTy::Tile { .. },
+                            )
+                            | None => None,
                         });
                         fused_nodes.push(alloc, (nid, elem, rhs_s));
                         for &st in module.fused_stage_slice(stages) {
@@ -287,7 +298,25 @@ pub fn emit_ptx<'id, A: Allocator>(
                     | NodeKind::Scan { .. } => {
                         return Err(LowerGpuError::UnfusedStreamNode { node: nid });
                     }
-                    _ => {}
+                    NodeKind::ConstI32(_)
+                    | NodeKind::ConstU32(_)
+                    | NodeKind::ConstI64(_)
+                    | NodeKind::ConstF32(_)
+                    | NodeKind::ConstBool(_)
+                    | NodeKind::Unary { .. }
+                    | NodeKind::Binary { .. }
+                    | NodeKind::Select { .. }
+                    | NodeKind::Load { .. }
+                    | NodeKind::Store { .. }
+                    | NodeKind::AtomicAddU32 { .. }
+                    | NodeKind::AtomicMinU32 { .. }
+                    | NodeKind::AtomicAddU64 { .. }
+                    | NodeKind::AtomicMinU64 { .. }
+                    | NodeKind::AtomicCasU32 { .. }
+                    | NodeKind::SoaField { .. }
+                    | NodeKind::GpuThreadId { .. }
+                    | NodeKind::GpuBuiltin { .. }
+                    | NodeKind::Barrier { .. } => {}
                 }
             }
         }
@@ -315,7 +344,17 @@ pub fn emit_ptx<'id, A: Allocator>(
         let ptx_ty = match module.val_ty(p) {
             Some(AirGpuTy::Ptr { .. }) => ".u64",
             Some(AirGpuTy::Scalar(s)) => ptx_param_ty(s)?,
-            _ => continue,
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => continue,
         };
         if !first_param {
             out.push_str(alloc, ",\n");
@@ -371,7 +410,17 @@ pub fn emit_ptx<'id, A: Allocator>(
                 push_reg(&mut out, alloc, module, vid);
                 out.push_str(alloc, ";\n");
             }
-            _ => {}
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => {}
         }
     }
     // Registers for fused pipelines.
@@ -427,7 +476,17 @@ pub fn emit_ptx<'id, A: Allocator>(
                 push_u32(&mut out, alloc, p.0);
                 out.push_str(alloc, "];\n");
             }
-            _ => {}
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Stream { .. }
+                | AirGpuTy::ZippedStream { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => {}
         }
     }
 
@@ -670,7 +729,27 @@ pub fn emit_ptx<'id, A: Allocator>(
                     return Err(LowerGpuError::UnfusedStreamNode { node: nid });
                 }
 
-                _ => {
+                NodeKind::ConstI32(_)
+                | NodeKind::ConstU32(_)
+                | NodeKind::ConstI64(_)
+                | NodeKind::ConstF32(_)
+                | NodeKind::ConstBool(_)
+                | NodeKind::Unary { .. }
+                | NodeKind::Binary { .. }
+                | NodeKind::Select { .. }
+                | NodeKind::Load { .. }
+                | NodeKind::Store { .. }
+                | NodeKind::AtomicAddU32 { .. }
+                | NodeKind::AtomicMinU32 { .. }
+                | NodeKind::AtomicAddU64 { .. }
+                | NodeKind::AtomicMinU64 { .. }
+                | NodeKind::AtomicCasU32 { .. }
+                | NodeKind::SoaField { .. }
+                | NodeKind::GpuThreadId { .. }
+                | NodeKind::GpuBuiltin { .. }
+                | NodeKind::Barrier { .. }
+                | NodeKind::MatMulTile { .. }
+                | NodeKind::AttentionTile { .. } => {
                     emit_ptx_simple_node(module, &mut out, kind, policy, outs, alloc)?;
                 }
             }
@@ -1446,7 +1525,23 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
                             BinaryOp::Rem => "sub.rn.",
                             BinaryOp::Min => "min.",
                             BinaryOp::Max => "max.",
-                            _ => "add.rn.",
+                            BinaryOp::And
+                            | BinaryOp::Or
+                            | BinaryOp::Xor
+                            | BinaryOp::Shl
+                            | BinaryOp::Shr
+                            | BinaryOp::Eq
+                            | BinaryOp::Ne
+                            | BinaryOp::Lt
+                            | BinaryOp::Le
+                            | BinaryOp::Gt
+                            | BinaryOp::Ge
+                            | BinaryOp::Pow
+                            | BinaryOp::Atan2 => {
+                                return Err(LowerGpuError::UnsupportedOperation {
+                                    what: "PTX: unsupported floating-point binary operation",
+                                });
+                            }
                         };
                         out.push_str(alloc, "    ");
                         out.push_str(alloc, mn);
@@ -1465,7 +1560,7 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
                 let (mn, ty_str) = match op {
                     BinaryOp::Add => ("add.", ptx_op_ty(s)?),
                     BinaryOp::Sub => ("sub.", ptx_op_ty(s)?),
-                    BinaryOp::Mul | BinaryOp::Pow | BinaryOp::Atan2 => ("mul.lo.", ptx_op_ty(s)?),
+                    BinaryOp::Mul => ("mul.lo.", ptx_op_ty(s)?),
                     BinaryOp::Div => ("div.", ptx_op_ty(s)?),
                     BinaryOp::Rem => ("rem.", ptx_op_ty(s)?),
                     BinaryOp::Min => ("min.", ptx_op_ty(s)?),
@@ -1475,7 +1570,18 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
                     BinaryOp::Xor => ("xor.", b_ty),
                     BinaryOp::Shl => ("shl.", b_ty),
                     BinaryOp::Shr => ("shr.", if s.is_signed_int() { ptx_op_ty(s)? } else { b_ty }),
-                    _ => ("add.", ptx_op_ty(s)?),
+                    BinaryOp::Pow
+                    | BinaryOp::Atan2
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge => {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "PTX: unsupported integer binary operation",
+                        });
+                    }
                 };
                 out.push_str(alloc, "    ");
                 out.push_str(alloc, mn);
@@ -1526,7 +1632,22 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
             let dst = outs[0];
             let (elem, space) = match module.val_ty(buf) {
                 Some(AirGpuTy::Ptr { elem, space }) => (elem, space),
-                _ => (ScalarTy::F32, AddrSpace::Global),
+                Some(
+                    AirGpuTy::Unit
+                    | AirGpuTy::Scalar(_)
+                    | AirGpuTy::VecN { .. }
+                    | AirGpuTy::Tensor { .. }
+                    | AirGpuTy::State
+                    | AirGpuTy::Tuple { .. }
+                    | AirGpuTy::Stream { .. }
+                    | AirGpuTy::ZippedStream { .. }
+                    | AirGpuTy::Tile { .. },
+                )
+                | None => {
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "PTX: load base operand must be a typed pointer",
+                    });
+                }
             };
             emit_ptx_val_addr(module, out, alloc, buf, idx, elem.byte_width())?;
             out.push_str(alloc, "    ld.");
@@ -1540,7 +1661,22 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
         NodeKind::Store { buf, idx, val, .. } => {
             let (elem, space) = match module.val_ty(buf) {
                 Some(AirGpuTy::Ptr { elem, space }) => (elem, space),
-                _ => (ScalarTy::F32, AddrSpace::Global),
+                Some(
+                    AirGpuTy::Unit
+                    | AirGpuTy::Scalar(_)
+                    | AirGpuTy::VecN { .. }
+                    | AirGpuTy::Tensor { .. }
+                    | AirGpuTy::State
+                    | AirGpuTy::Tuple { .. }
+                    | AirGpuTy::Stream { .. }
+                    | AirGpuTy::ZippedStream { .. }
+                    | AirGpuTy::Tile { .. },
+                )
+                | None => {
+                    return Err(LowerGpuError::UnsupportedOperation {
+                        what: "PTX: store base operand must be a typed pointer",
+                    });
+                }
             };
             emit_ptx_val_addr(module, out, alloc, buf, idx, elem.byte_width())?;
             out.push_str(alloc, "    st.");
@@ -1551,8 +1687,123 @@ fn emit_ptx_simple_node<'id, A: Allocator>(
             push_reg(out, alloc, module, val);
             out.push_str(alloc, ";\n");
         }
-        _ => {}
+        NodeKind::AtomicAddU32 { buf, idx, val, .. } => {
+            emit_ptx_atomic_rmw(
+                module,
+                out,
+                alloc,
+                PtxAtomicRmw { dst: outs[0], buf, idx, val, op_ty: "add.u32", elem_bytes: 4 },
+            )?;
+        }
+        NodeKind::AtomicMinU32 { buf, idx, val, .. } => {
+            emit_ptx_atomic_rmw(
+                module,
+                out,
+                alloc,
+                PtxAtomicRmw { dst: outs[0], buf, idx, val, op_ty: "min.u32", elem_bytes: 4 },
+            )?;
+        }
+        NodeKind::AtomicAddU64 { buf, idx, val, .. } => {
+            emit_ptx_atomic_rmw(
+                module,
+                out,
+                alloc,
+                PtxAtomicRmw { dst: outs[0], buf, idx, val, op_ty: "add.u64", elem_bytes: 8 },
+            )?;
+        }
+        NodeKind::AtomicMinU64 { buf, idx, val, .. } => {
+            emit_ptx_atomic_rmw(
+                module,
+                out,
+                alloc,
+                PtxAtomicRmw { dst: outs[0], buf, idx, val, op_ty: "min.u64", elem_bytes: 8 },
+            )?;
+        }
+        NodeKind::AtomicCasU32 { buf, idx, expected, desired, .. } => {
+            let space = ptx_atomic_space(module, buf)?;
+            emit_ptx_val_addr(module, out, alloc, buf, idx, 4)?;
+            out.push_str(alloc, "    atom.");
+            out.push_str(alloc, space);
+            out.push_str(alloc, ".cas.b32 ");
+            push_reg(out, alloc, module, outs[0]);
+            out.push_str(alloc, ", [%rd_addr], ");
+            push_reg(out, alloc, module, expected);
+            out.push_str(alloc, ", ");
+            push_reg(out, alloc, module, desired);
+            out.push_str(alloc, ";\n");
+        }
+        NodeKind::If { .. }
+        | NodeKind::Switch { .. }
+        | NodeKind::For { .. }
+        | NodeKind::While { .. }
+        | NodeKind::Source { .. }
+        | NodeKind::Map { .. }
+        | NodeKind::Filter { .. }
+        | NodeKind::Zip { .. }
+        | NodeKind::Reduce { .. }
+        | NodeKind::Scan { .. }
+        | NodeKind::Tile { .. }
+        | NodeKind::FusedPipeline { .. } => {
+            return Err(LowerGpuError::UnsupportedOperation {
+                what: "PTX: structured or stream node reached simple node emitter",
+            });
+        }
     }
+    Ok(())
+}
+
+fn ptx_atomic_space(
+    module: &AirGpuModule<'_>,
+    buf: ValId,
+) -> Result<&'static str, LowerGpuError> {
+    match module.val_ty(buf) {
+        Some(AirGpuTy::Ptr { space: AddrSpace::Global, .. }) => Ok("global"),
+        Some(AirGpuTy::Ptr { space: AddrSpace::Shared, .. }) => Ok("shared"),
+        Some(
+            AirGpuTy::Ptr { space: AddrSpace::Private | AddrSpace::Constant | AddrSpace::Uniform, .. }
+            | AirGpuTy::Unit
+            | AirGpuTy::Scalar(_)
+            | AirGpuTy::VecN { .. }
+            | AirGpuTy::Tensor { .. }
+            | AirGpuTy::State
+            | AirGpuTy::Tuple { .. }
+            | AirGpuTy::Stream { .. }
+            | AirGpuTy::ZippedStream { .. }
+            | AirGpuTy::Tile { .. },
+        )
+        | None => Err(LowerGpuError::UnsupportedOperation {
+            what: "PTX: atomic operations require global or shared address space",
+        }),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PtxAtomicRmw {
+    dst: ValId,
+    buf: ValId,
+    idx: ValId,
+    val: ValId,
+    op_ty: &'static str,
+    elem_bytes: u32,
+}
+
+fn emit_ptx_atomic_rmw<'id, A: Allocator>(
+    module: &AirGpuModule<'id>,
+    out: &mut UnmanagedString<'id>,
+    alloc: &BrandedAlloc<'id, A>,
+    spec: PtxAtomicRmw,
+) -> Result<(), LowerGpuError> {
+    let space = ptx_atomic_space(module, spec.buf)?;
+    emit_ptx_val_addr(module, out, alloc, spec.buf, spec.idx, spec.elem_bytes)?;
+    out.push_str(alloc, "    atom.");
+    out.push_str(alloc, space);
+    out.push(alloc, '.');
+    out.push_str(alloc, spec.op_ty);
+    out.push(alloc, ' ');
+    push_reg(out, alloc, module, spec.dst);
+    out.push_str(alloc, ", [%rd_addr], ");
+    push_reg(out, alloc, module, spec.val);
+    out.push_str(alloc, ";\n");
     Ok(())
 }
 
