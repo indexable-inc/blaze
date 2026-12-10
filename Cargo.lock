@@ -1056,6 +1056,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-ifc"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-pqc",
+ "blaze-sfi-verify",
+]
+
+[[package]]
 name = "blaze-impls"
 version = "0.0.0"
 dependencies = [
