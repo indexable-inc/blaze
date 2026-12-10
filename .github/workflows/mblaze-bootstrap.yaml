@@ -17,6 +17,18 @@ on:
     paths:
       - "tools/mblaze/**"
       - ".github/workflows/mblaze-bootstrap.yaml"
+      - "crates/edition/**"
+      - "crates/blaze-fixed/**"
+      - "crates/blaze-unicode/**"
+      - "crates/blaze-phf/**"
+      - "crates/blaze-int/**"
+      - "crates/rustc_lexer/**"
+      - "crates/blaze-mem/src/align.rs"
+      - "crates/blaze-mem/src/racy.rs"
+      - "crates/blaze-own/src/**"
+      - "crates/blaze-format-core/src/placed.rs"
+      - "crates/blaze-format-core/src/planted.rs"
+      - "crates/parser/src/line_break.rs"
     tags:
       - "v[0-9]*.[0-9]*"
       - "!v0.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*"
@@ -24,6 +36,18 @@ on:
     paths:
       - "tools/mblaze/**"
       - ".github/workflows/mblaze-bootstrap.yaml"
+      - "crates/edition/**"
+      - "crates/blaze-fixed/**"
+      - "crates/blaze-unicode/**"
+      - "crates/blaze-phf/**"
+      - "crates/blaze-int/**"
+      - "crates/rustc_lexer/**"
+      - "crates/blaze-mem/src/align.rs"
+      - "crates/blaze-mem/src/racy.rs"
+      - "crates/blaze-own/src/**"
+      - "crates/blaze-format-core/src/placed.rs"
+      - "crates/blaze-format-core/src/planted.rs"
+      - "crates/parser/src/line_break.rs"
   release:
     types: [published]
   workflow_dispatch:
