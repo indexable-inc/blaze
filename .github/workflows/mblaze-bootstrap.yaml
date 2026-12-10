@@ -1,0 +1,185 @@
+# Hermetic C99 Stage-0 bootstrap & Diverse Double-Compiling (DDC) verification for `mblaze`.
+#
+# Runs inside a digest-pinned minimal Debian bookworm-slim container with zero cargo, zero rustc,
+# zero Python, minimal PATH, and SOURCE_DATE_EPOCH=0. Builds `tools/mblaze` with two independent
+# ISO C99 compilers (clang and gcc) under `-fsanitize=undefined` and proves byte-for-byte SHA-256
+# identity of emitted C99 across both compilers.
+name: mblaze-bootstrap
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "tools/mblaze/**"
+      - ".github/workflows/mblaze-bootstrap.yaml"
+    tags:
+      - "v[0-9]*.[0-9]*"
+      - "!v0.[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].*"
+  pull_request:
+    paths:
+      - "tools/mblaze/**"
+      - ".github/workflows/mblaze-bootstrap.yaml"
+  release:
+    types: [published]
+  workflow_dispatch:
+
+concurrency:
+  group: mblaze-bootstrap-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ddc-bootstrap:
+    name: mblaze C99 DDC bootstrap
+    # Exclude daily canaries (`v0.YYYYMMDD.*` / prereleases) on both tag pushes and releases.
+    if: >-
+      (github.event_name != 'release' || (!github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'v0.202') && !startsWith(github.event.release.tag_name, 'v0.203') && !startsWith(github.event.release.tag_name, 'v0.204'))) &&
+      (github.ref_type != 'tag' || (!startsWith(github.ref_name, 'v0.202') && !startsWith(github.ref_name, 'v0.203') && !startsWith(github.ref_name, 'v0.204')))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container:
+      # Official multi-arch Debian bookworm-slim OCI index (2026-11-23 debuerreotype snapshot, linux/amd64 + linux/arm64).
+      image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Install minimal independent C99 toolchains (clang + gcc)
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          timeout -k 10 180 apt-get update -qq
+          timeout -k 10 180 apt-get install -y -qq --no-install-recommends \
+            clang \
+            libclang-rt-dev \
+            gcc \
+            libc6-dev
+          rm -rf /var/lib/apt/lists/*
+          clang --version | head -n 1
+          gcc --version | head -n 1
+      - name: Build, UBSan-verify, and Diverse Double-Compile mblaze
+        id: ddc
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RELEASE_TAG_NAME: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH=0
+          export TZ=UTC
+          export LC_ALL=C
+          export PATH="/usr/bin:/bin"
+          export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"
+
+          if [ ! -d tools/mblaze/src ] || [ ! -d tools/mblaze/runtime ] || [ ! -f tools/mblaze/tests/verify_stage0.c ]; then
+            echo "::error::tools/mblaze/{src,runtime,tests/verify_stage0.c} not found" >&2
+            exit 1
+          fi
+
+          milestone_tag=""
+          if [ "$EVENT_NAME" = "release" ]; then
+            milestone_tag="$RELEASE_TAG_NAME"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            milestone_tag="$REF_NAME"
+          fi
+          is_milestone="false"
+          if [[ "$milestone_tag" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] && [[ ! "$milestone_tag" =~ ^v0\.[0-9]{8}\. ]]; then
+            is_milestone="true"
+          fi
+          printf 'is_milestone=%s\ntag=%s\n' "$is_milestone" "$milestone_tag" >> "$GITHUB_OUTPUT"
+
+          work=$(mktemp -d "${RUNNER_TEMP:-/tmp}/mblaze-ddc.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          mkdir -p "$work/ddc/clang" "$work/ddc/gcc"
+
+          # Collect sources in deterministic LC_ALL=C sorted order.
+          src_files=()
+          while IFS= read -r f; do
+            [ -n "$f" ] && src_files+=("$f")
+          done < <(find tools/mblaze/src -maxdepth 1 -type f -name '*.c' | sort)
+          if [ "${#src_files[@]}" -eq 0 ]; then
+            echo "::error::no C sources found in tools/mblaze/src" >&2
+            exit 1
+          fi
+
+          c99_flags=(-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion)
+          ubsan_flags=(-fsanitize=undefined -fno-sanitize-recover=all)
+          ubsan_str="-fsanitize=undefined -fno-sanitize-recover=all"
+
+          echo "::group::Build mblaze with clang (ISO C99 + UBSan)"
+          timeout -k 10 60 clang "${c99_flags[@]}" "${ubsan_flags[@]}" "${src_files[@]}" -o "$work/mblaze-clang"
+          timeout -k 10 60 clang "${c99_flags[@]}" tools/mblaze/tests/verify_stage0.c -o "$work/verify_stage0-clang"
+          echo "::endgroup::"
+
+          echo "::group::Build mblaze with gcc (ISO C99 + UBSan)"
+          timeout -k 10 60 gcc "${c99_flags[@]}" "${ubsan_flags[@]}" "${src_files[@]}" -o "$work/mblaze-gcc"
+          timeout -k 10 60 gcc "${c99_flags[@]}" tools/mblaze/tests/verify_stage0.c -o "$work/verify_stage0-gcc"
+          echo "::endgroup::"
+
+          echo "::group::Stage-0 verification (clang + UBSan)"
+          timeout -k 10 60 "$work/verify_stage0-clang" --ladder "$work/mblaze-clang" tools/mblaze clang "$ubsan_str"
+          echo "::endgroup::"
+
+          echo "::group::Stage-0 verification (gcc + UBSan)"
+          timeout -k 10 60 "$work/verify_stage0-gcc" --ladder "$work/mblaze-gcc" tools/mblaze gcc "$ubsan_str"
+          echo "::endgroup::"
+
+          echo "::group::Diverse Double-Compiling (clang vs gcc emitted C99 SHA-256 identity)"
+          test_cases=()
+          while IFS= read -r t; do
+            [ -n "$t" ] && test_cases+=("$t")
+          done < <(find tools/mblaze/tests -maxdepth 1 -type f -name '[0-9][0-9]_*.rs' | sort)
+          if [ "${#test_cases[@]}" -eq 0 ]; then
+            echo "::error::no Stage-0 .rs test cases found in tools/mblaze/tests" >&2
+            exit 1
+          fi
+
+          for rs in "${test_cases[@]}"; do
+            base=$(basename "$rs" .rs)
+            out_clang="$work/ddc/clang/${base}.c"
+            out_gcc="$work/ddc/gcc/${base}.c"
+            timeout -k 5 30 "$work/mblaze-clang" "$rs" -o "$out_clang"
+            timeout -k 5 30 "$work/mblaze-gcc" "$rs" -o "$out_gcc"
+            sha_clang=$(sha256sum "$out_clang" | awk '{print $1}')
+            sha_gcc=$(sha256sum "$out_gcc" | awk '{print $1}')
+            if [ "$sha_clang" != "$sha_gcc" ] || ! cmp -s "$out_clang" "$out_gcc"; then
+              echo "::error::DDC mismatch for $rs (clang=$sha_clang gcc=$sha_gcc)" >&2
+              exit 1
+            fi
+            printf 'DDC OK  %s  %s.c\n' "$sha_clang" "$base"
+          done
+          echo "::endgroup::"
+
+          sums="${RUNNER_TEMP:-/tmp}/SHA256SUMS.mblaze"
+          : > "$sums"
+          {
+            find tools/mblaze/src -maxdepth 1 -type f \( -name '*.c' -o -name '*.h' \)
+            find tools/mblaze/runtime -maxdepth 1 -type f -name '*.h'
+          } | sort | xargs -r sha256sum >> "$sums"
+          (cd "$work/ddc/clang" && find . -maxdepth 1 -type f -name '*.c' | sed 's|^\./||' | sort | xargs -r sha256sum | sed 's|  |  ddc/|') >> "$sums"
+
+          # Verify every source hash entry in the generated attestation manifest.
+          grep -E '  tools/mblaze/' "$sums" | sha256sum -c - >/dev/null
+
+          {
+            printf '### mblaze Hermetic C99 DDC Verification\n\n'
+            printf -- '- **Container:** `debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e`\n'
+            printf -- '- **Environment:** `SOURCE_DATE_EPOCH=0`, `TZ=UTC`, `LC_ALL=C`, `PATH=/usr/bin:/bin`, `-fsanitize=undefined -fno-sanitize-recover=all`\n'
+            printf -- '- **Compilers:** `%s` vs `%s`\n' "$(clang --version | head -n 1)" "$(gcc --version | head -n 1)"
+            printf -- '- **DDC-identical C99 test outputs:** `%d/%d`\n\n' "${#test_cases[@]}" "${#test_cases[@]}"
+            printf '<details><summary><code>SHA256SUMS.mblaze</code></summary>\n\n```text\n'
+            cat "$sums"
+            printf '```\n</details>\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload reproducible SHA256SUMS.mblaze attestation
+        if: steps.ddc.outputs.is_milestone == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mblaze-ddc-${{ steps.ddc.outputs.tag }}
+          path: ${{ runner.temp }}/SHA256SUMS.mblaze
+          if-no-files-found: error
+          retention-days: 90

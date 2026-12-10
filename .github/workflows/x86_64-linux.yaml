@@ -49,7 +49,7 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
       - id: blaze-setup
@@ -71,14 +71,14 @@ jobs:
           timeout -k 30 600 blaze build --aot-experimental --target x86_64-unknown-linux-gnu -p blaze-fact-shim --bin blaze-fact-shim -o "$RUNNER_TEMP/blaze-fact-shim-x64" --remote-cache https://pkg.ix.dev --stats
           header=$(LC_ALL=C readelf -h "$RUNNER_TEMP/blaze-fact-shim-x64")
           [[ "$header" == *ELF64* && "$header" == *X86-64* ]]
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: x86_64-fact-shim
           path: ${{ runner.temp }}/blaze-fact-shim-x64
           if-no-files-found: error
       - name: save incremental blaze store
         if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.blaze/store
@@ -98,10 +98,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: x86_64-fact-shim
           path: ${{ runner.temp }}
@@ -132,7 +132,7 @@ jobs:
           timeout -k 30 180 blaze test -p blaze-consteval --lib --remote-cache https://pkg.ix.dev
       - name: save incremental blaze store
         if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.blaze/store
