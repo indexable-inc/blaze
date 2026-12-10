@@ -1993,8 +1993,11 @@ pub struct Module<'t, 'a> {
 pub enum WalkNote<'t, 'a> {
     /// Both `x.rs` and `x/mod.rs` exist: `x.rs` taken.
     BothFiles { at: Loc },
-    /// Neither `x.rs` nor `x/mod.rs` exists: both places, as the walk looked for them (the
-    /// finding names them: blaze-cli names/module_missing.rs, rustc's E0583).
+    /// Multiple conflicting module files exist (e.g. both `x.bl` and `x.rs`, or `x/mod.bl` and
+    /// `x/mod.rs`): explicit error naming both files, neither silently chosen.
+    AmbiguousFiles { at: Loc, name: &'t str, first: AString<'a>, second: AString<'a> },
+    /// Neither `x.rs` nor `x/mod.rs` (nor `.bl` equivalents) exists: both places, as the walk
+    /// looked for them (the finding names them: blaze-cli names/module_missing.rs, rustc's E0583).
     NeitherFile { at: Loc, name: &'t str, rs: AString<'a>, mod_rs: AString<'a> },
     /// A `#[path]` names a file the crate does not have.
     PathFileNotFound { at: Loc, path: AString<'a> },
@@ -2011,6 +2014,7 @@ impl fmt::Display for WalkNote<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             WalkNote::BothFiles { .. } => "module: both x.rs and x/mod.rs exist (x.rs taken)",
+            WalkNote::AmbiguousFiles { .. } => "module: ambiguous module file (multiple .bl/.rs candidates exist)",
             WalkNote::NeitherFile { .. } => "module: neither x.rs nor x/mod.rs exists",
             WalkNote::PathFileNotFound { .. } => "module: #[path] file not found",
             WalkNote::TooManyModules { .. } => "module: more modules than the walk takes",
@@ -2267,29 +2271,81 @@ pub fn walk<'t, 'a: 't, F: Files<'t> + ?Sized>(
                 pop_dir(&mut parent);
                 (target, parent.clone_in(alloc), parent)
             } else {
-                let mut file_name = AString::new_in(alloc);
-                file_name.push_str(name);
-                file_name.push_str(".rs");
-                let a = joined(&dir, &[&file_name], alloc);
-                let b = joined(&dir, &[name, "mod.rs"], alloc);
+                let mut bl_name = AString::new_in(alloc);
+                bl_name.push_str(name);
+                bl_name.push_str(".bl");
+                let mut rs_name = AString::new_in(alloc);
+                rs_name.push_str(name);
+                rs_name.push_str(".rs");
+                let a_bl = joined(&dir, &[&bl_name], alloc);
+                let a_rs = joined(&dir, &[&rs_name], alloc);
+                let b_bl = joined(&dir, &[name, "mod.bl"], alloc);
+                let b_rs = joined(&dir, &[name, "mod.rs"], alloc);
                 let sub = joined(&dir, &[name], alloc);
-                match (files.find(&a).is_some(), files.find(&b).is_some()) {
-                    (true, true) => {
+                let has_a_bl = files.find(&a_bl).is_some();
+                let has_a_rs = files.find(&a_rs).is_some();
+                let has_b_bl = files.find(&b_bl).is_some();
+                let has_b_rs = files.find(&b_rs).is_some();
+                match (has_a_bl, has_a_rs, has_b_bl, has_b_rs) {
+                    // Explicit ambiguity errors when both `.bl` and `.rs` exist for the same module,
+                    // or when a `.bl` file conflicts with a directory `mod.{bl,rs}` file.
+                    (true, true, _, _) => {
+                        tree.notes.push(WalkNote::AmbiguousFiles { at: loc, name, first: a_bl, second: a_rs });
+                        continue;
+                    }
+                    (_, _, true, true) => {
+                        tree.notes.push(WalkNote::AmbiguousFiles { at: loc, name, first: b_bl, second: b_rs });
+                        continue;
+                    }
+                    (true, false, true, false) => {
+                        tree.notes.push(WalkNote::AmbiguousFiles { at: loc, name, first: a_bl, second: b_bl });
+                        continue;
+                    }
+                    (true, false, false, true) => {
+                        tree.notes.push(WalkNote::AmbiguousFiles { at: loc, name, first: a_bl, second: b_rs });
+                        continue;
+                    }
+                    (false, true, true, false) => {
+                        tree.notes.push(WalkNote::AmbiguousFiles { at: loc, name, first: a_rs, second: b_bl });
+                        continue;
+                    }
+                    // Pure Rust `x.rs` + `x/mod.rs`: preserve existing `WalkNote::BothFiles` behavior.
+                    (false, true, false, true) => {
                         tree.notes.push(WalkNote::BothFiles { at: loc });
-                        (a, sub, dir.clone_in(alloc))
+                        tree.missing.push(a_bl);
+                        tree.missing.push(b_bl);
+                        (a_rs, sub, dir.clone_in(alloc))
                     }
-                    (true, false) => {
-                        tree.missing.push(b);
-                        (a, sub, dir.clone_in(alloc))
+                    (true, false, false, false) => {
+                        tree.missing.push(a_rs);
+                        tree.missing.push(b_bl);
+                        tree.missing.push(b_rs);
+                        (a_bl, sub, dir.clone_in(alloc))
                     }
-                    (false, true) => {
-                        tree.missing.push(a);
-                        (b, sub.clone_in(alloc), sub)
+                    (false, true, false, false) => {
+                        tree.missing.push(a_bl);
+                        tree.missing.push(b_bl);
+                        tree.missing.push(b_rs);
+                        (a_rs, sub, dir.clone_in(alloc))
                     }
-                    (false, false) => {
-                        tree.notes.push(WalkNote::NeitherFile { at: loc, name, rs: a.clone_in(alloc), mod_rs: b.clone_in(alloc) });
-                        tree.missing.push(a);
-                        tree.missing.push(b);
+                    (false, false, true, false) => {
+                        tree.missing.push(a_bl);
+                        tree.missing.push(a_rs);
+                        tree.missing.push(b_rs);
+                        (b_bl, sub.clone_in(alloc), sub)
+                    }
+                    (false, false, false, true) => {
+                        tree.missing.push(a_bl);
+                        tree.missing.push(a_rs);
+                        tree.missing.push(b_bl);
+                        (b_rs, sub.clone_in(alloc), sub)
+                    }
+                    (false, false, false, false) => {
+                        tree.notes.push(WalkNote::NeitherFile { at: loc, name, rs: a_rs.clone_in(alloc), mod_rs: b_rs.clone_in(alloc) });
+                        tree.missing.push(a_bl);
+                        tree.missing.push(a_rs);
+                        tree.missing.push(b_bl);
+                        tree.missing.push(b_rs);
                         continue;
                     }
                 }

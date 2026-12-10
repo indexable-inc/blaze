@@ -1159,3 +1159,49 @@ impl<'b> PackView<'b> {
         total
     }
 }
+
+#[cfg(test)]
+mod bl_source_tests {
+    use super::{Builder, Kind, Limits, Mode, PackView};
+    use crate::Blake3;
+
+    #[test]
+    fn packs_lists_and_hashes_bl_sources_identically_to_rs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 1024 };
+        let lib_src = b"mod foo;\npub fn answer() -> u32 { foo::value() }\n";
+        let foo_src = b"pub fn value() -> u32 { 42 }\n";
+        let mod_src = b"pub const FLAG: bool = true;\n";
+        let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+
+        let mut builder = Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc).expect("builder");
+        builder.file("Cargo.toml", Mode::File, manifest).expect("manifest");
+        builder.file("src/lib.bl", Mode::File, lib_src).expect("lib.bl");
+        builder.file("src/foo.bl", Mode::File, foo_src).expect("foo.bl");
+        builder.file("src/sub/mod.bl", Mode::File, mod_src).expect("sub/mod.bl");
+        let packed = builder.finish().expect("finish");
+
+        let view = PackView::open_verified(packed.as_slice()).expect("open_verified");
+        assert_eq!(view.len(), 4);
+
+        let lib = view.read("src/lib.bl", alloc).expect("read lib.bl").expect("lib.bl present");
+        assert_eq!(lib.bytes.as_slice(), lib_src);
+        assert_eq!(lib.blake3, Blake3::of(lib_src));
+
+        let foo = view.read("src/foo.bl", alloc).expect("read foo.bl").expect("foo.bl present");
+        assert_eq!(foo.bytes.as_slice(), foo_src);
+        assert_eq!(foo.blake3, Blake3::of(foo_src));
+
+        let sub = view.read("src/sub/mod.bl", alloc).expect("read sub/mod.bl").expect("sub/mod.bl present");
+        assert_eq!(sub.bytes.as_slice(), mod_src);
+        assert_eq!(sub.blake3, Blake3::of(mod_src));
+
+        // Identical payload bytes in `.bl` and `.rs` yield identical file BLAKE3 hashes.
+        let mut rs_builder = Builder::new(Kind::Crate, [7u8; 32], limits, 4096, alloc).expect("rs builder");
+        rs_builder.file("src/lib.rs", Mode::File, lib_src).expect("lib.rs");
+        let rs_packed = rs_builder.finish().expect("rs finish");
+        let rs_view = PackView::open_verified(rs_packed.as_slice()).expect("rs open_verified");
+        let rs_lib = rs_view.read("src/lib.rs", alloc).expect("read lib.rs").expect("lib.rs present");
+        assert_eq!(lib.blake3, rs_lib.blake3);
+    }
+}

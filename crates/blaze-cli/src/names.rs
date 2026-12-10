@@ -1551,8 +1551,8 @@ pub(crate) fn placed(rule: u16) -> bool {
         UNRESOLVED_SUPER_ABOVE_ROOT | UNRESOLVED_DOLLAR_CRATE | UNRESOLVED_WRONG_MACRO_KIND |
         UNRESOLVED_DERIVE_AFTER_ATTRIBUTE | include_outside::INCLUDE_OUTSIDE_PACKAGE |
         failed_call::FAILED_CALL | test_marks::TEST_REFUSED | test_marks::TEST_DUPLICATED |
-        blaze_drive::task::MODULE_FILE_MISSING_RULE | blaze_drive::task::PATH_FILE_MISSING_RULE |
-        module_missing::CFG_VER_GATE_RULE
+        blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE | blaze_drive::task::MODULE_FILE_MISSING_RULE |
+        blaze_drive::task::PATH_FILE_MISSING_RULE | module_missing::CFG_VER_GATE_RULE
     )
 }
 
@@ -3033,7 +3033,7 @@ pub(crate) fn parts(names: &Names<'_>) -> std::vec::Vec<(Name, ContentId), Globa
 /// Owed: the texts interface saying how it reached a file, so this is told, not inferred; a
 /// resolver that looked at `x/mod.rs` first would end in `Unlisted`, by name, never quietly.
 fn slot_of(path: String, probed: impl Fn(&str) -> bool) -> String {
-    match path.strip_suffix("/mod.rs") {
+    match crate::sweep::module_slot_stem(&path) {
         Some(stem) => {
             let mut slot = String::with_capacity(stem.len() + 3);
             slot.push_str(stem);

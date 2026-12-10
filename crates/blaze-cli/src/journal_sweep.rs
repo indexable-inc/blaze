@@ -1338,9 +1338,13 @@ impl<'a> Index<'a> {
     fn reaches(&self, kind: LeafKind, flags: u8, rel: &str, plant: JournalPlant) -> bool {
         match kind {
             LeafKind::Slot if flags & MODULE != 0 => {
-                // `x.rs` and `x/mod.rs` are both probed: either named moves the slot.
-                let stem = rel.strip_suffix(".rs").unwrap_or(rel);
-                self.touched(rel, plant) || self.touched(stem, plant) || self.files.binary_search_by(|it| joined_cmp(it, stem, "/mod.rs")).is_ok()
+                // `x.rs`, `x/mod.rs`, `x.bl`, and `x/mod.bl` are all probed: any named moves the slot.
+                let stem = edition::strip_source_ext(rel).map_or(rel, |(s, _)| s);
+                self.touched(rel, plant)
+                    || self.touched(stem, plant)
+                    || self.files.binary_search_by(|it| joined_cmp(it, stem, "/mod.rs")).is_ok()
+                    || self.files.binary_search_by(|it| joined_cmp(it, stem, ".bl")).is_ok()
+                    || self.files.binary_search_by(|it| joined_cmp(it, stem, "/mod.bl")).is_ok()
             }
             LeafKind::Slot | LeafKind::Manifest | LeafKind::MacroFile => self.touched(rel, plant),
             LeafKind::Listing => {

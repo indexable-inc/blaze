@@ -1738,9 +1738,9 @@ impl<'t, 's, 'n> StretchHeads<'t, 's, 'n> {
         let why = Lack::NoTask.words();
         match path.as_deref().and_then(|path| path.strip_prefix("/0/")) {
             Some(path) => {
-                // An explicitly named mod.rs is its own slot. Only a directory module found
-                // through the other slot has a different FileItems name.
-                let (stem, ext) = match path.strip_suffix("/mod.rs") {
+                // An explicitly named mod.rs / foo.bl is its own slot. Only a module found
+                // through the canonical `.rs` slot has a different FileItems name.
+                let (stem, ext) = match crate::sweep::module_slot_stem(path) {
                     Some(stem) if Name::file(path.as_bytes()) != slot => (stem, ".rs"),
                     _ => (path, ""),
                 };

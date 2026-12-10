@@ -219,7 +219,7 @@ const OUTLINE_SOURCE_DOMAIN: &str = "blaze-cli engine outline source 3";
 pub(crate) fn outline_source(source_with_edition: ContentId, flags: u8, external: bool) -> ContentId {
     let mut h = blaze_ids::Hasher::new(OUTLINE_SOURCE_DOMAIN);
     h.update(&source_with_edition.0).update(&[
-        flags & (crate::sweep::MODULE | crate::sweep::AT_MOD_RS | crate::sweep::BOTH),
+        flags & (crate::sweep::MODULE | crate::sweep::AT_MOD_RS | crate::sweep::BOTH | crate::sweep::AT_BL),
         u8::from(external),
     ]);
     h.finish()

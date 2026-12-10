@@ -911,6 +911,14 @@ impl FileEdition {
         }
     }
 
+    pub(crate) fn for_path(self, path: &str) -> Self {
+        if self.blaze.is_none() && edition::is_bl_file(path) {
+            Self { syntax: self.syntax, blaze: Some(edition::BlazeEdition::LATEST) }
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn extensions(self, text: &str) -> blaze_zir::Extensions {
         self.blaze.map_or(blaze_zir::Extensions::NONE, |edition| {
             edition.default_extensions().with(blaze_zir::detect_blaze_extensions(text))
@@ -942,11 +950,10 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
     {
         {
             if flags & crate::sweep::BOTH != 0 {
-                // rustc's E0761: the module is at both of its places; nothing of it is read.
+                // rustc's E0761 / dual `.bl`+`.rs`: the module is at two places; nothing of it is read.
                 let mut made = Record::new_in(job.name, held);
-                let mod_rs = crate::sweep::mod_rs_of(slot, scratch);
-                let mod_rs = core::str::from_utf8(&mod_rs).map_err(|_| Unread::Text("a path is not UTF-8"))?;
-                made.find(MODULE_AT_BOTH, (0, 0), &[slot, "\x1f", mod_rs]);
+                let (first, second) = crate::sweep::both_paths(cx, root, slot, scratch)?;
+                made.find(MODULE_AT_BOTH, (0, 0), &[first, "\x1f", second]);
                 made.out = parts_out(&made.parts);
                 return Ok(Ok(made));
             }
@@ -960,7 +967,9 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
                 Err(Unread::Text(what)) => return Ok(Ok(not_text(job.name, held, what))),
                 Err(other) => return Err(other),
             };
-            let edition = FileEdition::from_byte(job.edition).ok_or(Unread::Text("a part's edition byte is no edition"))?;
+            let edition = FileEdition::from_byte(job.edition)
+                .ok_or(Unread::Text("a part's edition byte is no edition"))?
+                .for_path(path);
             // blaze-zir allocates through a one-word handle; the scratch carries no header
             // of its own, so it is erased into one here, on this stack, for this task. What the
             // record keeps is copied into `into` below.
@@ -969,9 +978,11 @@ pub(crate) fn outline_file<A: Allocator + Copy>(cx: &Cx, root: &Dir<ReadWrite>, 
             let mut parts = Vec::new_in(held);
             let mut paths = Vec::new_in(held);
             let mut path_bytes = Vec::new_in(held);
-            // rustc's directory ownership: a crate root, a `#[path]` file and a `mod.rs` hold
-            // their modules beside them; a `mod x;` found at `x.rs` holds them in `x/`.
-            let owns_dir = flags & crate::sweep::MODULE == 0 || path == "mod.rs" || path.ends_with("/mod.rs");
+            // rustc's directory ownership: a crate root, a `#[path]` file and a `mod.{rs,bl}` hold
+            // their modules beside them; a `mod x;` found at `x.{rs,bl}` holds them in `x/`.
+            let owns_dir = flags & crate::sweep::MODULE == 0
+                || edition::is_mod_file_name(path)
+                || edition::strip_mod_file_suffix(path).is_some();
             for item in outline.items() {
                 let (child, slot) = match item.detail {
                     ItemDetail::Mod { inline: false, path: attr } => {
@@ -1466,7 +1477,7 @@ fn module_file<'f, 't>(
     out.extend_from_slice(dir.as_bytes());
     let file_relative = chain.is_empty() && matches!(segment, Segment::Attr(_));
     if !owns_dir && !file_relative {
-        push_segment(&mut out, stem.strip_suffix(".rs").unwrap_or(stem));
+        push_segment(&mut out, edition::strip_source_ext(stem).map_or(stem, |(s, _)| s));
     }
     for segment in chain.iter().rev() {
         match *segment {

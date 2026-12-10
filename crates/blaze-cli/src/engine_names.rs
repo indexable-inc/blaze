@@ -3164,10 +3164,10 @@ impl Job<'_, '_> {
             };
             let (unit_root, edition) = (crate_root.name, crate_root.edition);
             for need in needed.iter() {
-                // A module's file is read at its slot `x.rs` or at `x/mod.rs`, the slot named
-                // `x.rs` either way (sweep.rs `real_path`); a data file at its own path.
+                // A module's file is read at its slot `x.rs`, `x/mod.rs`, `x.bl`, or `x/mod.bl`,
+                // the slot named `x.rs` either way (sweep.rs `real_path`); a data file at its own path.
                 let module = need.read.kind == Kind::Surface;
-                let slot = match (module, need.path.strip_suffix("/mod.rs")) {
+                let slot = match (module, crate::sweep::module_slot_stem(need.path)) {
                     (true, Some(dir)) => blaze_own::format_in!(local, "{dir}.rs"),
                     _ => blaze_own::String::from_str_in(need.path, local),
                 };

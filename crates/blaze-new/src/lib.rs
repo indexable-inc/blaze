@@ -506,11 +506,17 @@ fn detect_source_paths_and_types(
         Detect,
     }
     let tests = [
+        ("src/main.bl".to_owned(), H::Bin),
         ("src/main.rs".to_owned(), H::Bin),
+        ("main.bl".to_owned(), H::Bin),
         ("main.rs".to_owned(), H::Bin),
+        (format!("src/{name}.bl"), H::Detect),
         (format!("src/{name}.rs"), H::Detect),
+        (format!("{name}.bl"), H::Detect),
         (format!("{name}.rs"), H::Detect),
+        ("src/lib.bl".to_owned(), H::Lib),
         ("src/lib.rs".to_owned(), H::Lib),
+        ("lib.bl".to_owned(), H::Lib),
         ("lib.rs".to_owned(), H::Lib),
     ];
     for (pp, handling) in tests {
@@ -551,7 +557,7 @@ fn detect_source_paths_and_types(
 }
 
 fn plan_new_source_file(bin: bool) -> SourceFileInformation {
-    let relative_path = if bin { "src/main.rs" } else { "src/lib.rs" };
+    let relative_path = if bin { "src/main.bl" } else { "src/lib.bl" };
     SourceFileInformation { relative_path: relative_path.to_owned(), bin }
 }
 
@@ -971,10 +977,10 @@ fn mk(settings: &Settings<'_>, shell: &mut impl Shell, opts: &MkOptions<'_>) -> 
 
     for i in &opts.source_files {
         if i.bin {
-            if i.relative_path != "src/main.rs" {
+            if i.relative_path != "src/main.bl" && i.relative_path != "src/main.rs" {
                 manifest.bins.push(i.relative_path.as_str());
             }
-        } else if i.relative_path != "src/lib.rs" {
+        } else if i.relative_path != "src/lib.bl" && i.relative_path != "src/lib.rs" {
             manifest.lib = Some(i.relative_path.as_str());
         }
     }
@@ -1400,5 +1406,110 @@ mod tests {
         let sibling = get_display_path(Path::new("/ws/sub/Cargo.toml"), Path::new("/ws/other/bar"))
             .expect("sibling package path is relative to workspace root");
         assert_eq!(sibling, "../other/bar");
+    }
+
+    struct SilentShell;
+    impl super::Shell for SilentShell {
+        fn status(&mut self, _: &str, _: &str) {}
+        fn warn(&mut self, _: &str) {}
+        fn note(&mut self, _: &str) {}
+        fn line(&mut self, _: &str) {}
+    }
+
+    #[test]
+    fn new_scaffolds_bl_and_init_preserves_existing_rs_and_rejects_dual() {
+        let base = std::env::temp_dir().join(format!("blaze-new-bl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+
+        let no_check = |_: &Path| None;
+        let settings = super::Settings {
+            cwd: &base,
+            home: None,
+            vcs: Some(super::VersionControl::NoVcs),
+            check_workspace: &no_check,
+        };
+        let mut shell = SilentShell;
+
+        // 1. `blaze new` bin creates `src/main.bl` with no redundant `[[bin]]`.
+        let bin_dir = base.join("app_bl");
+        let bin_opts = super::NewOptions::new(
+            Some(super::VersionControl::NoVcs),
+            true,
+            false,
+            bin_dir.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect("bin opts");
+        super::new(&bin_opts, &settings, &mut shell).expect("new bin");
+        assert!(bin_dir.join("src/main.bl").is_file());
+        assert!(!bin_dir.join("src/main.rs").exists());
+        let bin_toml = std::fs::read_to_string(bin_dir.join("Cargo.toml")).expect("read bin Cargo.toml");
+        assert!(!bin_toml.contains("[[bin]]"), "src/main.bl is auto-discovered: {bin_toml}");
+
+        // 2. `blaze new --lib` creates `src/lib.bl` with no redundant `[lib]`.
+        let lib_dir = base.join("lib_bl");
+        let lib_opts = super::NewOptions::new(
+            Some(super::VersionControl::NoVcs),
+            false,
+            true,
+            lib_dir.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect("lib opts");
+        super::new(&lib_opts, &settings, &mut shell).expect("new lib");
+        assert!(lib_dir.join("src/lib.bl").is_file());
+        assert!(!lib_dir.join("src/lib.rs").exists());
+        let lib_toml = std::fs::read_to_string(lib_dir.join("Cargo.toml")).expect("read lib Cargo.toml");
+        assert!(!lib_toml.contains("[lib]"), "src/lib.bl is auto-discovered: {lib_toml}");
+
+        // 3. `blaze init` in a dir with existing `src/main.rs` preserves it without creating `src/main.bl`.
+        let rs_dir = base.join("existing_rs");
+        std::fs::create_dir_all(rs_dir.join("src")).expect("mkdir rs src");
+        let orig = "fn main() { /* keep */ }\n";
+        std::fs::write(rs_dir.join("src/main.rs"), orig).expect("write main.rs");
+        let init_opts = super::NewOptions::new(
+            Some(super::VersionControl::NoVcs),
+            false,
+            false,
+            rs_dir.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect("init opts");
+        let kind = super::init(&init_opts, &settings, &mut shell).expect("init existing rs");
+        assert_eq!(kind, super::NewProjectKind::Bin);
+        assert_eq!(std::fs::read_to_string(rs_dir.join("src/main.rs")).expect("read main.rs"), orig);
+        assert!(!rs_dir.join("src/main.bl").exists(), "init must not create duplicate src/main.bl");
+
+        // 4. `blaze init` with both `src/main.bl` and `src/main.rs` refuses ambiguity explicitly.
+        let dual_dir = base.join("dual_bin");
+        std::fs::create_dir_all(dual_dir.join("src")).expect("mkdir dual src");
+        std::fs::write(dual_dir.join("src/main.bl"), "fn main() {}\n").expect("write main.bl");
+        std::fs::write(dual_dir.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+        let dual_opts = super::NewOptions::new(
+            Some(super::VersionControl::NoVcs),
+            false,
+            false,
+            dual_dir.clone(),
+            None,
+            None,
+            None,
+        )
+        .expect("dual opts");
+        match super::init(&dual_opts, &settings, &mut shell) {
+            Err(super::NewError::TwoBinaries { first, second }) => {
+                assert_eq!(first, "src/main.bl");
+                assert_eq!(second, "src/main.rs");
+            }
+            other => panic!("expected TwoBinaries for dual main.bl + main.rs, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

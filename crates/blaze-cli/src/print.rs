@@ -187,7 +187,10 @@ pub(crate) fn code_of(area: Area, rule: u16) -> &'static str {
 /// The area a request's finding's rule is numbered in.
 pub fn area_of(finding: &Print<'_>) -> Area {
     match finding.rule {
-        OVER_CAP_RULE | blaze_drive::task::MODULE_FILE_MISSING_RULE | blaze_drive::task::PATH_FILE_MISSING_RULE => Area::Drive,
+        OVER_CAP_RULE
+        | blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE
+        | blaze_drive::task::MODULE_FILE_MISSING_RULE
+        | blaze_drive::task::PATH_FILE_MISSING_RULE => Area::Drive,
         _ => Area::Cli,
     }
 }
@@ -635,7 +638,7 @@ pub(crate) fn place_listed<'f>(cx: &Cx, root: &Dir<ReadWrite>, prints: &[Print<'
             let erased = blaze_own::Erased::new(file);
             // The outline every id of the file is made from: one grammar for every file
             // (fix.rs `ITEM_GRAMMAR`), so an id is a function of the text alone.
-            let grammar = path.ends_with(".rs").then(|| blaze_zir::file_items::outline(text, crate::fix::ITEM_GRAMMAR, erased.handle()));
+            let grammar = edition::is_source_path(path).then(|| blaze_zir::file_items::outline(text, crate::fix::ITEM_GRAMMAR, erased.handle()));
             // The outline a chain is looked up in is its crate's edition's, and a token place is
             // made bytes from the file's tokens in that edition: each made once for each edition
             // the file's findings name (one, but for a file two crates share), in the file's frame.
@@ -1243,6 +1246,7 @@ mod tests {
             (Area::Cli, crate::body_types::BORROWS_NOT_CHECKED),
             (Area::Cli, crate::work::NOT_RUN),
             (Area::Drive, OVER_CAP_RULE),
+            (Area::Drive, blaze_drive::task::MODULE_FILE_AMBIGUOUS_RULE),
             (Area::Drive, blaze_drive::task::MODULE_FILE_MISSING_RULE),
             (Area::Drive, blaze_drive::task::PATH_FILE_MISSING_RULE),
             (Area::Cli, crate::names::module_missing::CFG_VER_GATE_RULE),

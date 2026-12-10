@@ -1658,17 +1658,17 @@ impl<'f> Sources<'f> {
     /// A draw-only source is an ordinary exact-path file slot (MODULE clear). It does
     /// not replace a module slot or manufacture an outline task.
     fn cover(&self, rows: &mut crate::sweep::Rows<'_>) -> Result<(), CliError> {
-        use crate::sweep::{ABSENT, AT_MOD_RS, BOTH, LeafKind};
+        use crate::sweep::{ABSENT, AT_BL, AT_MOD_RS, BOTH, LeafKind};
         let files = self.files.borrow();
         if files.is_empty() {
             return Ok(());
         }
         // Same newest (kind, slot) that Leaves::bytes_in seals. Consider only slots
-        // that can name a read. A superseded x/mod.rs row must never witness that file.
+        // that can name a read. A superseded x/mod.rs or x.bl row must never witness that file.
         let mut candidates = blaze_own::BTreeSet::new_in(self.frame);
         for &path in files.keys() {
             candidates.insert(path);
-            if let Some(stem) = path.strip_suffix("/mod.rs") {
+            if let Some(stem) = crate::sweep::module_slot_stem(path) {
                 candidates.insert(stem);
                 let slot = bstd::mem::format_in!(self.frame, "{stem}.rs");
                 candidates.insert(work::held_str(slot.as_str(), self.frame));
@@ -1687,13 +1687,13 @@ impl<'f> Sources<'f> {
             if seen.len() > MOST_BLOCKS {
                 return Err(CliError::Text { what: "too many file slots in the placement witness" });
             }
-            if files.contains_key(slot) && row.flags & (ABSENT | BOTH | AT_MOD_RS) != 0 {
+            if files.contains_key(slot) && row.flags & (ABSENT | BOTH | AT_MOD_RS | AT_BL) != 0 {
                 return Err(print::placement_unobserved(slot));
             }
             if row.flags & (ABSENT | BOTH | crate::sweep::ROOT_MARKS) != 0 {
                 continue;
             }
-            let physical = (row.flags & AT_MOD_RS != 0).then(|| crate::sweep::real_path(slot, row.flags, self.frame));
+            let physical = (row.flags & (AT_MOD_RS | AT_BL) != 0).then(|| crate::sweep::real_path(slot, row.flags, self.frame));
             let path = match &physical {
                 None => slot,
                 Some(bytes) => core::str::from_utf8(bytes).map_err(|_| CliError::Text { what: "a rendered answer's module path is not UTF-8" })?,

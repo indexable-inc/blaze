@@ -77,6 +77,12 @@ pub enum Front2Refusal {
         rs: blaze_own::String<Alloc<'static>>,
         mod_rs: Option<blaze_own::String<Alloc<'static>>>,
     },
+    /// A `mod` declaration in the program's crate matches multiple conflicting `.bl`/`.rs` files.
+    AmbiguousModule {
+        name: blaze_own::String<Alloc<'static>>,
+        first: blaze_own::String<Alloc<'static>>,
+        second: blaze_own::String<Alloc<'static>>,
+    },
     /// The crate root names no `main` in the value namespace.
     NoMain,
     /// The root's `fn main` is the input of an attribute call that wrote no `main` (Class P: a
@@ -194,6 +200,15 @@ impl core::fmt::Display for Front2Refusal {
                     f.write_str("\"]` module")
                 }
             },
+            Front2Refusal::AmbiguousModule { name, first, second } => {
+                f.write_str("front2: ambiguous module `")?;
+                f.write_str(name.as_str())?;
+                f.write_str("`: both `")?;
+                f.write_str(first.as_str())?;
+                f.write_str("` and `")?;
+                f.write_str(second.as_str())?;
+                f.write_str("` exist")
+            }
             Front2Refusal::Lazy(e) => write!(f, "{e}"),
             Front2Refusal::NoRowPath(e) => write!(f, "{e}"),
             Front2Refusal::NoMain => write!(f, "front2: the crate root has no `main`"),
@@ -1542,6 +1557,13 @@ impl<'n> Front2Program<'n> {
             };
             for note in names.krate(0).tree.notes.iter() {
                 match note {
+                    blaze_scope::task::WalkNote::AmbiguousFiles { name, first, second, .. } => {
+                        return Err(Front2Refusal::AmbiguousModule {
+                            name: own_str(name),
+                            first: own_str(first.as_str()),
+                            second: own_str(second.as_str()),
+                        });
+                    }
                     blaze_scope::task::WalkNote::NeitherFile { name, rs, mod_rs, .. } => {
                         return Err(Front2Refusal::MissingModule {
                             name: own_str(name),

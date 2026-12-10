@@ -635,6 +635,15 @@ pub const WORDINGS: &[Wording] = &[
     },
     Wording {
         area: Area::Drive,
+        number: 0xC0F5,
+        name: "module-file-ambiguous",
+        headline: "ambiguous module file: both {code:0} and {code:1} exist",
+        label: "remove one of the two files, or select one with `#[path]`",
+        args: 2,
+        kind: Kind::Error,
+    },
+    Wording {
+        area: Area::Drive,
         number: 0xC0F6,
         name: "too-many-configurations",
         headline: "{0}",

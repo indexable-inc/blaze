@@ -3604,7 +3604,8 @@ pub trait LoadItems<'a>: 'a {
     /// produces the view once per file. A record-backed loader lends its already opened view.
     #[expect(clippy::too_many_arguments, reason = "a file snapshot's identity, syntax and allocator")]
     fn file_items(&self, krate: usize, index: u32, path: PackagePath<'_>, _surface: ContentId, edition: Edition, blaze: Option<edition::BlazeEdition>, alloc: Bump<'a>) -> Result<Option<CurrentFile<'a>>, ItemsRecordError> {
-        self.file(krate, path).map(|text| CurrentFile::from_text_with_edition(index, text, edition, blaze, alloc)).transpose()
+        let effective_blaze = blaze.or_else(|| edition::is_bl_file(path.as_str()).then_some(edition::BlazeEdition::LATEST));
+        self.file(krate, path).map(|text| CurrentFile::from_text_with_edition(index, text, edition, effective_blaze, alloc)).transpose()
     }
 }
 

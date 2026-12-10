@@ -1801,12 +1801,13 @@ impl Par for SysrootPar<'_> {
     ) -> Result<(), blaze_scope::resolve::NamesError<'a>> {
         let par_workers = usize::try_from(self.workers.get().min(self.cx.workers())).unwrap_or(1);
         if files.len() < 2 || par_workers <= 1 {
-            for &(_, text) in files {
+            for &(path, text) in files {
+                let file_defaults = edition::default_extensions_for_path(path, defaults);
                 out.push(blaze_zir::file_items::outline_with_defaults(
                     text,
                     edition,
                     blaze_zir::Bodies::Skipped,
-                    defaults,
+                    file_defaults,
                     alloc,
                 ));
             }
@@ -1829,10 +1830,11 @@ impl Par for SysrootPar<'_> {
                         OwnVec::new_in(heap);
                     loop {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(_, text)) = files.get(idx) else {
+                        let Some(&(path, text)) = files.get(idx) else {
                             break;
                         };
-                        local.push((idx, SharedOutline::parse_with_defaults(text, edition, defaults, heap)));
+                        let file_defaults = edition::default_extensions_for_path(path, defaults);
+                        local.push((idx, SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)));
                     }
                     Ok::<_, core::convert::Infallible>(local)
                 },
@@ -1843,11 +1845,12 @@ impl Par for SysrootPar<'_> {
         slots.resize_with(n, || None);
         loop {
             let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-            let Some(&(_, text)) = files.get(idx) else {
+            let Some(&(path, text)) = files.get(idx) else {
                 break;
             };
+            let file_defaults = edition::default_extensions_for_path(path, defaults);
             if let Some(slot) = slots.get_mut(idx) {
-                *slot = Some(SharedOutline::parse_with_defaults(text, edition, defaults, heap));
+                *slot = Some(SharedOutline::parse_with_defaults(text, edition, file_defaults, heap));
             }
         }
         let mut failed = None;
@@ -1881,10 +1884,11 @@ impl Par for SysrootPar<'_> {
             let parsed = match slot {
                 Some(file) => file,
                 None => {
-                    let Some(&(_, text)) = files.get(idx) else {
+                    let Some(&(path, text)) = files.get(idx) else {
                         continue;
                     };
-                    SharedOutline::parse_with_defaults(text, edition, defaults, heap)
+                    let file_defaults = edition::default_extensions_for_path(path, defaults);
+                    SharedOutline::parse_with_defaults(text, edition, file_defaults, heap)
                 }
             };
             out.push(parsed.into_frame(alloc));

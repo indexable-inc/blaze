@@ -775,23 +775,51 @@ impl SourceTree {
                 let Ok(mod_rs) = core::str::from_utf8(&mod_rs_bytes) else {
                     return Lookup::Miss;
                 };
-                let at_mod = self.lookup_file_digest(mod_rs);
-                match (rs, at_mod) {
-                    (Lookup::Hit(Some(_)), Lookup::Hit(Some(_))) => Lookup::Hit((
+                let bl_bytes = sweep::bl_of(path, frame);
+                let Ok(bl) = core::str::from_utf8(&bl_bytes) else {
+                    return Lookup::Miss;
+                };
+                let mod_bl_bytes = sweep::mod_bl_of(path, frame);
+                let Ok(mod_bl) = core::str::from_utf8(&mod_bl_bytes) else {
+                    return Lookup::Miss;
+                };
+                let at_mod_rs = self.lookup_file_digest(mod_rs);
+                let at_bl = self.lookup_file_digest(bl);
+                let at_mod_bl = self.lookup_file_digest(mod_bl);
+                let mut hit: Option<(Option<sweep::Stamp>, ContentId, u8)> = None;
+                let mut hits = 0u8;
+                let mut mask = 0u8;
+                for (bit, (lookup, extra)) in [
+                    (rs, 0u8),
+                    (at_mod_rs, sweep::AT_MOD_RS),
+                    (at_bl, sweep::AT_BL),
+                    (at_mod_bl, sweep::AT_MOD_RS | sweep::AT_BL),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    match lookup {
+                        Lookup::Miss => return Lookup::Miss,
+                        Lookup::Hit(Some((stamp, id))) => {
+                            mask |= 1u8 << bit;
+                            hits += 1;
+                            if hits == 1 {
+                                hit = Some((stamp, id, extra));
+                            }
+                        }
+                        Lookup::Hit(None) => {}
+                    }
+                }
+                if hits >= 2 {
+                    Lookup::Hit((
                         base_flag | sweep::BOTH,
                         None,
-                        ContentId::of(sweep::BOTH_DOMAIN, path.as_bytes()),
-                    )),
-                    (Lookup::Hit(Some((stamp, id))), Lookup::Hit(None)) => {
-                        Lookup::Hit((base_flag, stamp, id))
-                    }
-                    (Lookup::Hit(None), Lookup::Hit(Some((stamp, id)))) => {
-                        Lookup::Hit((base_flag | sweep::AT_MOD_RS, stamp, id))
-                    }
-                    (Lookup::Hit(None), Lookup::Hit(None)) => {
-                        Lookup::Hit((base_flag | sweep::ABSENT, None, ContentId([0; 32])))
-                    }
-                    _ => Lookup::Miss,
+                        sweep::both_id(path, mask),
+                    ))
+                } else if let Some((stamp, id, extra)) = hit {
+                    Lookup::Hit((base_flag | extra, stamp, id))
+                } else {
+                    Lookup::Hit((base_flag | sweep::ABSENT, None, ContentId([0; 32])))
                 }
             }
             sweep::LeafKind::Manifest | sweep::LeafKind::MacroFile => {
@@ -908,7 +936,7 @@ fn normalize_rel(path: &str) -> &str {
 }
 
 fn inferred_rust_file(path: &str) -> Option<RustFile<'_>> {
-    if !path.ends_with(".rs") {
+    if !edition::is_source_path(path) {
         return None;
     }
     let crate_name = path

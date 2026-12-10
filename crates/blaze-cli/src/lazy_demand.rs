@@ -2302,10 +2302,10 @@ fn range_in_sorted_by_u32<V>(slice: &[(u32, V)], key: u32) -> &[(u32, V)] {
 }
 
 fn module_stem_from_path(path: &str) -> Option<&str> {
-    let without_rs = path.strip_suffix(".rs")?;
-    let tail = without_rs.rsplit('/').next()?;
+    let (without_ext, _) = edition::strip_source_ext(path)?;
+    let tail = without_ext.rsplit('/').next()?;
     if tail == "mod" {
-        let dir = without_rs.strip_suffix("/mod")?;
+        let dir = without_ext.strip_suffix("/mod")?;
         dir.rsplit('/').next().filter(|s| !s.is_empty())
     } else if matches!(tail, "lib" | "main") {
         None

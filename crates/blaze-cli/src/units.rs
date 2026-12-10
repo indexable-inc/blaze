@@ -1489,6 +1489,7 @@ fn place_of(error: &LayoutError<'_>) -> (Option<u32>, Option<Span>) {
         | LayoutError::Pattern { at, .. }
         | LayoutError::RecursiveGlob { at }
         | LayoutError::NoTargetFile { at }
+        | LayoutError::AmbiguousTarget { at, .. }
         | LayoutError::GitReferences { at }
         | LayoutError::GitAndPath { at }
         | LayoutError::Underscored { at }

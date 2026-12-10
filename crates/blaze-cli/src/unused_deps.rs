@@ -1634,7 +1634,7 @@ pub(crate) fn collect<'a>(
                     let Some(rel_path) = full_path.strip_prefix("/0/") else {
                         continue;
                     };
-                    if !rel_path.ends_with(".rs") {
+                    if !edition::is_source_path(rel_path) {
                         continue;
                     }
                     let is_build_file = is_build_unit || member.build_script_path == Some(rel_path);
@@ -1648,7 +1648,7 @@ pub(crate) fn collect<'a>(
                 let Ok(path) = core::str::from_utf8(&one.path) else {
                     continue;
                 };
-                if !path.ends_with(".rs") || owner_member(path, members) != Some(member_idx) {
+                if !edition::is_source_path(path) || owner_member(path, members) != Some(member_idx) {
                     continue;
                 }
                 let is_build_file = member.build_script_path == Some(path);

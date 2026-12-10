@@ -492,12 +492,14 @@ pub const DIRECT_PATH: u8 = 16;
 /// preserves `Stood` graph read-back while still appearing in `Followed::changed` so the
 /// affected `MacroModule` task updates on the phase path.
 pub const POST_GRAPH_MACRO: u8 = 32;
-/// A library root (`src/lib.rs`) whose `LeafKind::Manifest` row hashes ONLY the std-gate inner
-/// attribute marks ([`crate::units::root_marks_gate_id`]) instead of the whole file bytes, so
-/// normal function-body edits inside `src/lib.rs` do not trip `layout_moved` while any change to
-/// `#![no_std]` / `#![deny(blaze::std_use)]` / shipped hatches still triggers a sound re-lay.
+/// A library root (`src/lib.rs` or `src/lib.bl`) whose `LeafKind::Manifest` row hashes ONLY the
+/// std-gate inner attribute marks ([`crate::units::root_marks_gate_id`]) instead of the whole file
+/// bytes, so normal function-body edits inside `src/lib.rs` do not trip `layout_moved` while any
+/// change to `#![no_std]` / `#![deny(blaze::std_use)]` / shipped hatches still triggers a sound re-lay.
 pub const ROOT_MARKS: u8 = 64;
-const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO | ROOT_MARKS;
+/// The `mod x;` slot was found at a `.bl` file (`x.bl`, or `x/mod.bl` when combined with [`AT_MOD_RS`]).
+pub const AT_BL: u8 = 128;
+const FLAGS: u8 = MODULE | AT_MOD_RS | ABSENT | BOTH | DIRECT_PATH | POST_GRAPH_MACRO | ROOT_MARKS | AT_BL;
 
 /// One row: what was read (or probed) at a path, and how it was.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -523,7 +525,7 @@ impl Leaf {
 
     /// What a reader of the row sees: the flags that say where it was found, and the id.
     pub(crate) fn state(&self) -> (u8, ContentId) {
-        (self.flags & (AT_MOD_RS | ABSENT | BOTH), self.id)
+        (self.flags & (AT_MOD_RS | ABSENT | BOTH | AT_BL), self.id)
     }
 }
 
@@ -787,7 +789,7 @@ pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, int
     }
     let Some((up, tail)) = split_above(path) else {
         let file = Path::new(path)?;
-        return if path.ends_with(".rs")
+        return if edition::is_source_path(path)
             && let Some(inputs) = crate::multi_target::active()
         {
             Ok(inputs.read_source(cx, root, &file, into)?)
@@ -846,30 +848,114 @@ fn look_at(
     }
 }
 
-/// `x/mod.rs` of the slot `x.rs`.
+/// `x/mod.rs` of the slot `x.rs` (or `x.bl`).
 pub fn mod_rs_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    let stem = slot.strip_suffix(".rs").unwrap_or(slot);
+    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
     let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
     out.extend_from_slice(stem.as_bytes());
     out.extend_from_slice(b"/mod.rs");
     out
 }
 
-/// The file a slot was found at: `x.rs`, or `x/mod.rs` ([`AT_MOD_RS`]).
+/// `x.bl` of the slot `x.rs` (or `x.bl`).
+pub fn bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
+    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
+    let mut out = Vec::with_capacity_in(stem.len() + 3, frame);
+    out.extend_from_slice(stem.as_bytes());
+    out.extend_from_slice(b".bl");
+    out
+}
+
+/// `x/mod.bl` of the slot `x.rs` (or `x.bl`).
+pub fn mod_bl_of<'f>(slot: &str, frame: &'f Frame) -> Vec<u8, &'f Frame> {
+    let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
+    let mut out = Vec::with_capacity_in(stem.len() + 7, frame);
+    out.extend_from_slice(stem.as_bytes());
+    out.extend_from_slice(b"/mod.bl");
+    out
+}
+
+/// If `real` is an alternate physical path for a canonical `x.rs` module slot
+/// (`x/mod.rs`, `x/mod.bl`, or `x.bl`), returns the stem `x` so the caller can form `x.rs`.
+pub fn module_slot_stem(real: &str) -> Option<&str> {
+    if let Some(stem) = real.strip_suffix("/mod.rs") {
+        Some(stem)
+    } else if let Some(stem) = real.strip_suffix("/mod.bl") {
+        Some(stem)
+    } else {
+        real.strip_suffix(".bl")
+    }
+}
+
+/// Content id of a [`BOTH`] module-slot conflict covering which candidate files exist
+/// (`bit 0 = x.rs`, `bit 1 = x/mod.rs`, `bit 2 = x.bl`, `bit 3 = x/mod.bl`).
+/// Keeps `ContentId::of(BOTH_DOMAIN, slot.as_bytes())` for the pure-Rust `x.rs` + `x/mod.rs`
+/// pair (`0b0011`) while giving every `.bl`-involving conflict mask its own digest so replacing
+/// one conflicting file with another invalidates cached diagnostics.
+pub(crate) fn both_id(slot: &str, presence_mask: u8) -> ContentId {
+    if presence_mask == 0b0011 {
+        ContentId::of(BOTH_DOMAIN, slot.as_bytes())
+    } else {
+        let mut h = blaze_ids::Hasher::new(BOTH_DOMAIN);
+        h.part(slot.as_bytes()).update(&[presence_mask]);
+        h.finish()
+    }
+}
+
+/// The two conflicting candidate files currently present on disk for a [`BOTH`] module slot.
+/// Falls back to `(slot, x/mod.rs)` if disk state changed between sweep and outline.
+pub fn both_paths<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    slot: &str,
+    frame: &'f Frame,
+) -> Result<(&'f str, &'f str), Unread> {
+    let slot_in = core::str::from_utf8(Vec::from_slice_in(slot.as_bytes(), frame).into_bump_slice())
+        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
+    let mod_rs = core::str::from_utf8(mod_rs_of(slot, frame).into_bump_slice())
+        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
+    let bl = core::str::from_utf8(bl_of(slot, frame).into_bump_slice())
+        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
+    let mod_bl = core::str::from_utf8(mod_bl_of(slot, frame).into_bump_slice())
+        .map_err(|_| Unread::Text("a path is not UTF-8"))?;
+    let mut found: [&'f str; 4] = [""; 4];
+    let mut count = 0usize;
+    for candidate in [bl, slot_in, mod_bl, mod_rs] {
+        if file_meta(cx, root, candidate)?.is_some() {
+            found[count] = candidate;
+            count += 1;
+            if count == 2 {
+                return Ok((found[0], found[1]));
+            }
+        }
+    }
+    Ok((slot_in, mod_rs))
+}
+
+/// The file a slot was found at: `x.rs`, `x/mod.rs` ([`AT_MOD_RS`]), `x.bl` ([`AT_BL`]),
+/// or `x/mod.bl` ([`AT_MOD_RS`] | [`AT_BL`]).
 pub fn real_path<'f>(slot: &str, flags: u8, frame: &'f Frame) -> Vec<u8, &'f Frame> {
-    match flags & AT_MOD_RS != 0 {
-        true => mod_rs_of(slot, frame),
-        false => Vec::from_slice_in(slot.as_bytes(), frame),
+    match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
+        (false, false) => Vec::from_slice_in(slot.as_bytes(), frame),
+        (true, false) => mod_rs_of(slot, frame),
+        (false, true) => bl_of(slot, frame),
+        (true, true) => mod_bl_of(slot, frame),
     }
 }
 
 /// [`real_path`] allocated directly in `alloc`, with exact capacity and no frame copy.
 pub fn real_path_in<A: core::alloc::Allocator>(slot: &str, flags: u8, alloc: A) -> Vec<u8, A> {
-    if flags & AT_MOD_RS != 0 {
-        let stem = slot.strip_suffix(".rs").unwrap_or(slot);
-        let mut out = Vec::with_capacity_in(stem.len() + 7, alloc);
+    let suffix: Option<&[u8]> = match (flags & AT_MOD_RS != 0, flags & AT_BL != 0) {
+        (false, false) => None,
+        (true, false) => Some(b"/mod.rs"),
+        (false, true) => Some(b".bl"),
+        (true, true) => Some(b"/mod.bl"),
+    };
+    if let Some(suffix) = suffix {
+        let stem = edition::strip_source_ext(slot).map_or(slot, |(s, _)| s);
+        let mut out = Vec::with_capacity_in(stem.len() + suffix.len(), alloc);
         out.extend_from_slice(stem.as_bytes());
-        out.extend_from_slice(b"/mod.rs");
+        out.extend_from_slice(suffix);
         out
     } else {
         let mut out = Vec::with_capacity_in(slot.len(), alloc);
@@ -890,16 +976,21 @@ fn slot_now(
     bytes: &mut Bytes<'_>,
     frame: &Frame,
 ) -> Result<(u8, Option<Stamp>, ContentId), Unread> {
-    let was = |at_mod_rs: bool| {
-        old.filter(|leaf| !leaf.absent() && leaf.flags & BOTH == 0 && (leaf.flags & AT_MOD_RS != 0) == at_mod_rs)
-            .and_then(|leaf| leaf.stamp.map(|stamp| (stamp, leaf.id)))
+    let was = |at_mod_rs: bool, at_bl: bool| {
+        old.filter(|leaf| {
+            !leaf.absent()
+                && leaf.flags & BOTH == 0
+                && (leaf.flags & AT_MOD_RS != 0) == at_mod_rs
+                && (leaf.flags & AT_BL != 0) == at_bl
+        })
+        .and_then(|leaf| leaf.stamp.map(|stamp| (stamp, leaf.id)))
     };
     let base = if module { MODULE } else { 0 };
     let absent = (base | ABSENT, None, ContentId([0; 32]));
     let rs = file_meta(cx, root, slot)?;
     if !module {
         return Ok(match rs {
-            Some(meta) => match look_at(cx, root, stamps, plant, slot, &meta, was(false), bytes)? {
+            Some(meta) => match look_at(cx, root, stamps, plant, slot, &meta, was(false, false), bytes)? {
                 Some((stamp, id)) => (base, stamp, id),
                 None => absent,
             },
@@ -907,20 +998,49 @@ fn slot_now(
         });
     }
     // The planted bug: a probe absent last time is not looked at again.
-    let forgotten = plant == Plant::AbsentForgotten && old.is_some_and(|leaf| leaf.flags & (AT_MOD_RS | BOTH) == 0);
+    let forgotten = plant == Plant::AbsentForgotten && old.is_some_and(|leaf| leaf.flags & (AT_MOD_RS | AT_BL | BOTH) == 0);
     let mod_rs = mod_rs_of(slot, frame);
     let mod_rs = core::str::from_utf8(&mod_rs).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
-    let at_mod = match forgotten {
-        true => None,
-        false => file_meta(cx, root, mod_rs)?,
+    let bl = bl_of(slot, frame);
+    let bl = core::str::from_utf8(&bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
+    let mod_bl = mod_bl_of(slot, frame);
+    let mod_bl = core::str::from_utf8(&mod_bl).map_err(|_| Unread::Text("a module path is not UTF-8"))?;
+    let (at_mod_rs, at_bl, at_mod_bl) = match forgotten {
+        true => (None, None, None),
+        false => (file_meta(cx, root, mod_rs)?, file_meta(cx, root, bl)?, file_meta(cx, root, mod_bl)?),
     };
     // Each probe stats; only the one file found is read (and only when its stamp does not
-    // prove it). Both found is the finding whatever they hold: neither is read.
-    let found = match (rs, at_mod) {
-        (Some(_), Some(_)) => return Ok((base | BOTH, None, ContentId::of(BOTH_DOMAIN, slot.as_bytes()))),
-        (Some(meta), None) => look_at(cx, root, stamps, plant, slot, &meta, was(false), bytes)?.map(|(stamp, id)| (base, stamp, id)),
-        (None, Some(meta)) => look_at(cx, root, stamps, plant, mod_rs, &meta, was(true), bytes)?.map(|(stamp, id)| (base | AT_MOD_RS, stamp, id)),
-        (None, None) => None,
+    // prove it). Two or more found is the finding whatever they hold: none is read.
+    let mut hit: Option<(&str, Meta, bool, bool)> = None;
+    let mut hits = 0u8;
+    let mut mask = 0u8;
+    for (bit, (path, meta, is_mod, is_bl)) in [
+        (slot, rs, false, false),
+        (mod_rs, at_mod_rs, true, false),
+        (bl, at_bl, false, true),
+        (mod_bl, at_mod_bl, true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(meta) = meta {
+            mask |= 1u8 << bit;
+            hits += 1;
+            if hits == 1 {
+                hit = Some((path, meta, is_mod, is_bl));
+            }
+        }
+    }
+    if hits >= 2 {
+        return Ok((base | BOTH, None, both_id(slot, mask)));
+    }
+    let found = match hit {
+        Some((path, meta, is_mod, is_bl)) => {
+            let extra = (if is_mod { AT_MOD_RS } else { 0 }) | (if is_bl { AT_BL } else { 0 });
+            look_at(cx, root, stamps, plant, path, &meta, was(is_mod, is_bl), bytes)?
+                .map(|(stamp, id)| (base | extra, stamp, id))
+        }
+        None => None,
     };
     Ok(found.unwrap_or(absent))
 }
@@ -1102,16 +1222,16 @@ pub(crate) fn wanted(last: &str, name: &str, is_dir: bool, target_tagged: bool) 
         // without cargo's tag is a package's folder and listed (rule 4).
         ("", _) if not_the_checkouts(name, target_tagged) => false,
         ("src", true) => name == "bin",
-        ("src", false) => name == "lib.rs" || name == "main.rs",
-        ("bin", false) => name.ends_with(".rs"),
+        ("src", false) => edition::is_root_file_name(name),
+        ("bin", false) => edition::is_source_path(name),
         // A member's test, example and bench targets are found by their files
         // (blaze-manifest layout/extra.rs `inferred`).
-        ("tests" | "examples" | "benches", false) => name.ends_with(".rs"),
+        ("tests" | "examples" | "benches", false) => edition::is_source_path(name),
         (_, true) => true,
         // A package's directory: `build.rs` is its build script when `package.build` is not
         // written (blaze-manifest layout `RawBuild::Auto`). Left out, a member's script was
         // never seen and its `rustc-cfg` never applied (tests/build_scripts.rs, 2026-11-17).
-        (_, false) => name == "lib.rs" || name == "main.rs" || name == "build.rs",
+        (_, false) => edition::is_root_file_name(name) || name == "build.rs",
     }
 }
 
@@ -1308,10 +1428,11 @@ pub struct LookCounts {
     pub proved: u32,
 }
 
-/// The looks of the rows' paths ([`Looked::of`]): per row, the index of its path's look (a
-/// module slot's second, its `x/mod.rs`), [`NO_LOOK`] where none was asked.
+/// The looks of the rows' paths ([`Looked::of`]): per row, the index of its path's look (for a
+/// module slot: 0 = `x.rs`, 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`), [`NO_LOOK`] where none
+/// was asked.
 struct Looked<'f> {
-    at: Vec<[u32; 2], &'f Frame>,
+    at: Vec<[u32; 4], &'f Frame>,
     looks: Vec<bstd::fs::Look, &'f Frame>,
     counts: LookCounts,
 }
@@ -1361,10 +1482,10 @@ impl<'f> Looked<'f> {
     ) -> Result<Looked<'f>, CliError> {
         let cx = cx.span("sweep: the rows' paths looked at in one batch a folder (bstd facts_of)");
         let mut at = Vec::with_capacity_in(last.len(), frame);
-        // (path, row, which): which 1 is a module slot's `x/mod.rs`.
+        // (path, row, which): 0 = slot (`x.rs`), 1 = `x/mod.rs`, 2 = `x.bl`, 3 = `x/mod.bl`.
         let mut wanted: Vec<(&str, u32, u8), &Frame> = Vec::new_in(frame);
         for i in 0..last.len() {
-            at.push([NO_LOOK; 2]);
+            at.push([NO_LOOK; 4]);
             if !asked(i) {
                 continue;
             }
@@ -1378,6 +1499,12 @@ impl<'f> Looked<'f> {
                         let mod_rs = mod_rs_of(path, frame).into_bump_slice();
                         let mod_rs = core::str::from_utf8(mod_rs).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
                         wanted.push((mod_rs, row, 1));
+                        let bl = bl_of(path, frame).into_bump_slice();
+                        let bl = core::str::from_utf8(bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
+                        wanted.push((bl, row, 2));
+                        let mod_bl = mod_bl_of(path, frame).into_bump_slice();
+                        let mod_bl = core::str::from_utf8(mod_bl).map_err(|_| CliError::Text { what: "a module path is not UTF-8" })?;
+                        wanted.push((mod_bl, row, 3));
                     }
                 }
                 LeafKind::Manifest | LeafKind::MacroFile => wanted.push((path, row, 0)),
@@ -1588,9 +1715,17 @@ impl<'f> Looked<'f> {
         let module = old.flags & MODULE != 0;
         let stands = match old.kind {
             LeafKind::Slot if old.flags & BOTH != 0 => false,
-            LeafKind::Slot if old.absent() => gone(0) && (!module || gone(1)),
-            LeafKind::Slot if old.flags & AT_MOD_RS != 0 => module && gone(0) && proved(1, false),
-            LeafKind::Slot => proved(0, false) && (!module || gone(1)),
+            LeafKind::Slot if old.absent() => gone(0) && (!module || (gone(1) && gone(2) && gone(3))),
+            LeafKind::Slot if old.flags & AT_MOD_RS != 0 && old.flags & AT_BL != 0 => {
+                module && gone(0) && gone(1) && gone(2) && proved(3, false)
+            }
+            LeafKind::Slot if old.flags & AT_BL != 0 => {
+                module && gone(0) && gone(1) && proved(2, false) && gone(3)
+            }
+            LeafKind::Slot if old.flags & AT_MOD_RS != 0 => {
+                module && gone(0) && proved(1, false) && gone(2) && gone(3)
+            }
+            LeafKind::Slot => proved(0, false) && (!module || (gone(1) && gone(2) && gone(3))),
             LeafKind::Manifest | LeafKind::MacroFile if old.absent() => gone(0),
             LeafKind::Manifest | LeafKind::MacroFile => proved(0, false),
             LeafKind::Listing | LeafKind::MacroFolder if old.absent() => gone(0),
@@ -2203,7 +2338,7 @@ impl<'f> Found<'f> {
     }
 
     pub fn note(&mut self, slot: &str, flags: u8) {
-        if flags & (MODULE | AT_MOD_RS | BOTH) != 0 {
+        if flags & (MODULE | AT_MOD_RS | BOTH | AT_BL) != 0 {
             self.flags.insert(blaze_drive::Name::file(slot.as_bytes()).subject, flags);
         }
     }

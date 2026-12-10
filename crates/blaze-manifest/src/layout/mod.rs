@@ -356,8 +356,11 @@ pub enum LayoutError<'a> {
     /// The start is under the root and not one of its members.
     NotAMember { start: Text<'a>, root: Text<'a> },
     /// A `[[bin]]` with no `path` whose file is in none of the places cargo looks, or a `[lib]`
-    /// with no `path` and no `src/lib.rs`, or a target with no name to take.
+    /// with no `path` and no `src/lib.rs`/`src/lib.bl`, or a target with no name to take.
     NoTargetFile { at: Span },
+    /// Both `.bl` and `.rs` files exist for the same auto-discovered target (e.g. `src/lib.bl`
+    /// and `src/lib.rs`, or `src/main.bl` and `src/main.rs`).
+    AmbiguousTarget { at: Span, first: Text<'a>, second: Text<'a> },
     /// Two members of one name.
     DuplicateName { first: Span, second: Span },
     /// More than one of `branch`, `tag`, `rev`.
@@ -431,6 +434,10 @@ impl fmt::Display for LayoutError<'_> {
             LayoutError::NoTargetFile { at: span } => {
                 at(f, span)?;
                 f.write_str("no root file for this target where cargo looks")
+            }
+            LayoutError::AmbiguousTarget { at: span, first, second } => {
+                at(f, span)?;
+                write!(f, "ambiguous target root: both `{}` and `{}` exist", first.as_str(), second.as_str())
             }
             LayoutError::DuplicateName { first, second } => {
                 at(f, second)?;
@@ -1046,7 +1053,7 @@ impl<'l, 'a> Passing<'l, 'a> {
     ) -> Result<Option<Member<'a>>, LayoutError<'a>> {
         let alloc = self.alloc();
         let package = found.package;
-        let (edition, edition_span) = match &package.edition {
+        let (mut edition, edition_span) = match &package.edition {
             RawEdition::Absent => (PackageEdition::DEFAULT, None),
             RawEdition::Written(edition, span) => (*edition, Some(*span)),
             RawEdition::Inherited(span) => match ws.and_then(|ws| ws.edition) {
@@ -1054,6 +1061,12 @@ impl<'l, 'a> Passing<'l, 'a> {
                 None => return Err(LayoutError::NotInherited { at: *span, key: "edition" }),
             },
         };
+        if matches!(&package.edition, RawEdition::Absent) {
+            let Some(has_bl) = self.has_bl_target(found, role)? else { return Ok(None) };
+            if has_bl {
+                edition = PackageEdition::BLAZE_DEFAULT;
+            }
+        }
         // Both asked before either waits, so their listings come in one pass.
         let targets = self.targets(found, edition)?;
         let extras = match role == MemberRole::Workspace && self.layout.test_targets {
@@ -1189,6 +1202,94 @@ impl<'l, 'a> Passing<'l, 'a> {
         }))
     }
 
+    /// Whether any declared or auto-discovered target of `found` uses a `.bl` source file;
+    /// `None` while any required directory listing is still pending.
+    fn has_bl_target(
+        &mut self,
+        found: &Found<'l, 'a>,
+        role: MemberRole,
+    ) -> Result<Option<bool>, LayoutError<'a>> {
+        let alloc = self.alloc();
+        let package = found.package;
+        let check_extras = role == MemberRole::Workspace && self.layout.test_targets;
+        if package.lib.as_ref().and_then(|t| t.path.as_ref()).is_some_and(|p| edition::is_bl_file(p))
+            || package.bins.iter().any(|t| t.path.as_ref().is_some_and(|p| edition::is_bl_file(p)))
+            || (check_extras
+                && package.extras.iter().any(|t| t.path.as_ref().is_some_and(|p| edition::is_bl_file(p))))
+        {
+            return Ok(Some(true));
+        }
+        let dir = &found.dir;
+        let Some(src) = join(dir, "src", alloc) else {
+            return Err(LayoutError::OutsideAnchor { at: package.span });
+        };
+        let mut pending = false;
+        match self.list(&src) {
+            None => pending = true,
+            Some(Some(entries)) => {
+                if entries
+                    .iter()
+                    .any(|(n, is_dir)| !*is_dir && (n.as_str() == "lib.bl" || n.as_str() == "main.bl"))
+                {
+                    return Ok(Some(true));
+                }
+                if entries.iter().any(|(n, is_dir)| *is_dir && n.as_str() == "bin") {
+                    let bin = file(&src, "bin", alloc);
+                    match self.dir_has_bl(&bin) {
+                        None => pending = true,
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                    }
+                }
+            }
+            Some(None) => {}
+        }
+        if check_extras {
+            for kind in ExtraKind::ALL {
+                let base = file(dir, kind.dir(), alloc);
+                match self.dir_has_bl(&base) {
+                    None => pending = true,
+                    Some(true) => return Ok(Some(true)),
+                    Some(false) => {}
+                }
+            }
+        }
+        if pending { Ok(None) } else { Ok(Some(false)) }
+    }
+
+    /// Whether a target directory (`src/bin`, `tests`, `examples`, `benches`) contains any
+    /// non-hidden `*.bl` file or `*/main.bl` entry; `None` while any listing is still pending.
+    fn dir_has_bl(&mut self, base: &str) -> Option<bool> {
+        let alloc = self.alloc();
+        let entries = match self.list(base)? {
+            None => return Some(false),
+            Some(entries) => entries,
+        };
+        let mut pending = false;
+        for (name, is_dir) in entries {
+            if name.starts_with('.') {
+                continue;
+            }
+            if !*is_dir {
+                if edition::is_bl_file(name) {
+                    return Some(true);
+                }
+                continue;
+            }
+            let sub = file(base, name, alloc);
+            match self.list(&sub) {
+                None => pending = true,
+                Some(Some(sub_entries)) => {
+                    if sub_entries.iter().any(|(n, d)| !*d && n.as_str() == "main.bl") {
+                        return Some(true);
+                    }
+                }
+                Some(None) => {}
+            }
+        }
+        if pending { None } else { Some(false) }
+    }
+
     /// The library and the binaries; `None` while a listing is still to come.
     #[allow(clippy::type_complexity)]
     fn targets(
@@ -1205,11 +1306,36 @@ impl<'l, 'a> Passing<'l, 'a> {
             entries.is_some_and(|entries| entries.iter().any(|(n, d)| n.as_str() == name && *d == want_dir))
         };
         let autobins = package.autobins.unwrap_or(!(edition.syntax == edition::Edition::Edition2015 && !package.bins.is_empty()));
-        // The binaries found by their files: `src/main.rs`, `src/bin/<name>.rs`,
-        // `src/bin/<name>/main.rs`, each (name, root).
+        // The binaries found by their files: `src/main.{bl,rs}`, `src/bin/<name>.{bl,rs}`,
+        // `src/bin/<name>/main.{bl,rs}`, each (name, root). Dual `.bl` + `.rs` candidates for
+        // the same target are recorded in `ambiguous` and reported as an explicit error.
         let mut inferred: Vec<(Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        if has(src_entries, "main.rs", false) {
-            inferred.push((package.name.clone_in(alloc), file(&src, "main.rs", alloc)));
+        let mut ambiguous: Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
+        let record_inferred = |inferred: &mut Vec<(Text<'a>, Text<'a>), Alloc<'a>>,
+                               ambiguous: &mut Vec<(Text<'a>, Text<'a>, Text<'a>), Alloc<'a>>,
+                               name: Text<'a>,
+                               root: Text<'a>| {
+            if let Some((_, existing)) = inferred.iter().find(|(n, _)| *n == name) {
+                if edition::is_bl_file(existing.as_str()) || edition::is_bl_file(root.as_str()) {
+                    if !ambiguous.iter().any(|(n, _, _)| *n == name) {
+                        ambiguous.push((name, existing.clone_in(alloc), root));
+                    }
+                    return;
+                }
+            }
+            inferred.push((name, root));
+        };
+        match (has(src_entries, "main.bl", false), has(src_entries, "main.rs", false)) {
+            (true, true) => {
+                ambiguous.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc), file(&src, "main.rs", alloc)));
+            }
+            (true, false) => {
+                inferred.push((package.name.clone_in(alloc), file(&src, "main.bl", alloc)));
+            }
+            (false, true) => {
+                inferred.push((package.name.clone_in(alloc), file(&src, "main.rs", alloc)));
+            }
+            (false, false) => {}
         }
         if has(src_entries, "bin", true) {
             let bin = file(&src, "bin", alloc);
@@ -1223,8 +1349,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                             continue;
                         }
                         if !is_dir {
-                            if let Some(stem) = name.strip_suffix(".rs") {
-                                inferred.push((String::from_str_in(stem, alloc), file(&bin, name, alloc)));
+                            if let Some((stem, _)) = edition::strip_source_ext(name) {
+                                record_inferred(&mut inferred, &mut ambiguous, String::from_str_in(stem, alloc), file(&bin, name, alloc));
                             }
                             continue;
                         }
@@ -1232,8 +1358,19 @@ impl<'l, 'a> Passing<'l, 'a> {
                         match self.list(&sub) {
                             None => return Ok(None),
                             Some(sub_entries) => {
-                                if has(sub_entries, "main.rs", false) {
-                                    inferred.push((name.clone_in(alloc), file(&sub, "main.rs", alloc)));
+                                match (has(sub_entries, "main.bl", false), has(sub_entries, "main.rs", false)) {
+                                    (true, true) => {
+                                        if !ambiguous.iter().any(|(n, _, _)| n == name) {
+                                            ambiguous.push((name.clone_in(alloc), file(&sub, "main.bl", alloc), file(&sub, "main.rs", alloc)));
+                                        }
+                                    }
+                                    (true, false) => {
+                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.bl", alloc));
+                                    }
+                                    (false, true) => {
+                                        record_inferred(&mut inferred, &mut ambiguous, name.clone_in(alloc), file(&sub, "main.rs", alloc));
+                                    }
+                                    (false, false) => {}
                                 }
                             }
                         }
@@ -1241,12 +1378,24 @@ impl<'l, 'a> Passing<'l, 'a> {
                 }
             }
         }
+        let has_lib_bl = has(src_entries, "lib.bl", false);
+        let has_lib_rs = has(src_entries, "lib.rs", false);
         let lib = match &package.lib {
             Some(lib) => {
                 let root = match &lib.path {
                     Some(path) => self.rooted(dir, path, lib.span)?,
-                    None if has(src_entries, "lib.rs", false) => file(&src, "lib.rs", alloc),
-                    None => return Err(LayoutError::NoTargetFile { at: lib.span }),
+                    None => match (has_lib_bl, has_lib_rs) {
+                        (true, true) => {
+                            return Err(LayoutError::AmbiguousTarget {
+                                at: lib.span,
+                                first: file(&src, "lib.bl", alloc),
+                                second: file(&src, "lib.rs", alloc),
+                            });
+                        }
+                        (true, false) => file(&src, "lib.bl", alloc),
+                        (false, true) => file(&src, "lib.rs", alloc),
+                        (false, false) => return Err(LayoutError::NoTargetFile { at: lib.span }),
+                    },
                 };
                 Some(Target {
                     name: lib_name(lib.name.as_ref(), &package.name, alloc),
@@ -1258,23 +1407,54 @@ impl<'l, 'a> Passing<'l, 'a> {
                     required_features: Vec::new_in(alloc),
                 })
             }
-            None if package.autolib && has(src_entries, "lib.rs", false) => Some(Target {
-                name: lib_name(None, &package.name, alloc),
-                root: file(&src, "lib.rs", alloc),
-                span: package.span,
-                found: true,
-                proc_macro: false,
-                doctest: true,
-                required_features: Vec::new_in(alloc),
-            }),
+            None if package.autolib => match (has_lib_bl, has_lib_rs) {
+                (true, true) => {
+                    return Err(LayoutError::AmbiguousTarget {
+                        at: package.span,
+                        first: file(&src, "lib.bl", alloc),
+                        second: file(&src, "lib.rs", alloc),
+                    });
+                }
+                (true, false) => Some(Target {
+                    name: lib_name(None, &package.name, alloc),
+                    root: file(&src, "lib.bl", alloc),
+                    span: package.span,
+                    found: true,
+                    proc_macro: false,
+                    doctest: true,
+                    required_features: Vec::new_in(alloc),
+                }),
+                (false, true) => Some(Target {
+                    name: lib_name(None, &package.name, alloc),
+                    root: file(&src, "lib.rs", alloc),
+                    span: package.span,
+                    found: true,
+                    proc_macro: false,
+                    doctest: true,
+                    required_features: Vec::new_in(alloc),
+                }),
+                (false, false) => None,
+            },
             None => None,
         };
         let mut bins: Vec<Target<'a>, Alloc<'a>> = Vec::new_in(alloc);
         for bin in package.bins.iter() {
-            bins.push(self.bin(bin, dir, &inferred)?);
+            bins.push(self.bin(bin, dir, &inferred, &ambiguous)?);
         }
         if autobins {
+            for (name, first, second) in ambiguous.iter() {
+                if !bins.iter().any(|bin| bin.name == *name) {
+                    return Err(LayoutError::AmbiguousTarget {
+                        at: package.span,
+                        first: first.clone_in(alloc),
+                        second: second.clone_in(alloc),
+                    });
+                }
+            }
             for (name, root) in inferred.iter() {
+                if ambiguous.iter().any(|(a, _, _)| a == name) {
+                    continue;
+                }
                 let taken = bins.iter().any(|bin| bin.name == *name || bin.root == *root);
                 if !taken {
                     // A binary found by its file has no table, so no `required-features`.
@@ -1298,15 +1478,25 @@ impl<'l, 'a> Passing<'l, 'a> {
         bin: &RawTarget<'a>,
         dir: &str,
         inferred: &[(Text<'a>, Text<'a>)],
+        ambiguous: &[(Text<'a>, Text<'a>, Text<'a>)],
     ) -> Result<Target<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         let Some(name) = &bin.name else { return Err(LayoutError::NoTargetFile { at: bin.span }) };
         let root = match &bin.path {
             Some(path) => self.rooted(dir, path, bin.span)?,
-            None => match inferred.iter().find(|(n, _)| n == name) {
-                Some((_, root)) => root.clone_in(alloc),
-                None => return Err(LayoutError::NoTargetFile { at: bin.span }),
-            },
+            None => {
+                if let Some((_, first, second)) = ambiguous.iter().find(|(n, _, _)| n == name) {
+                    return Err(LayoutError::AmbiguousTarget {
+                        at: bin.span,
+                        first: first.clone_in(alloc),
+                        second: second.clone_in(alloc),
+                    });
+                }
+                match inferred.iter().find(|(n, _)| n == name) {
+                    Some((_, root)) => root.clone_in(alloc),
+                    None => return Err(LayoutError::NoTargetFile { at: bin.span }),
+                }
+            }
         };
         Ok(Target {
             name: name.clone_in(alloc),

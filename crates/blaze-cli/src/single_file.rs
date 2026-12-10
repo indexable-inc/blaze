@@ -27,9 +27,9 @@ use crate::store::Home;
 /// Hash domain for mapping a script's path identity to its materialized workspace folder.
 const SCRIPT_PATH_DOMAIN: &str = "blaze-cli single-file script path 1";
 
-/// Returns `true` when `raw` names a single Rust source file (`*.rs`).
+/// Returns `true` when `raw` names a single Blaze or Rust source file (`*.bl` or `*.rs`).
 pub(crate) fn is_script_arg(raw: &str) -> bool {
-    raw.ends_with(".rs") && raw.len() > 3
+    edition::is_source_path(raw) && raw.len() > 3
 }
 
 /// Parsed single-file script: synthesized `Cargo.toml` text and line-preserving `src/main.rs` text.
@@ -46,7 +46,7 @@ fn file_stem(raw: &str) -> &str {
         Some((_, tail)) => tail,
         None => raw,
     };
-    base.strip_suffix(".rs").unwrap_or(base)
+    edition::strip_source_ext(base).map_or(base, |(stem, _)| stem)
 }
 
 /// Sanitize a file stem into a valid Cargo package name (`[a-z0-9_-]`, starting with ASCII letter).
@@ -75,7 +75,11 @@ fn sanitize_package_name<'f>(stem: &str, frame: &'f Frame) -> OwnString<&'f Fram
 }
 
 /// Detect whether `body` is a Blaze-edition (`bstd`) script or a standard Rust 2024 script.
-fn detect_edition(body: &str) -> &'static str {
+/// Native `.bl` scripts always default to `blaze-2026.11`.
+fn detect_edition(is_bl: bool, body: &str) -> &'static str {
+    if is_bl {
+        return edition::BlazeEdition::LATEST.manifest();
+    }
     let uses_bstd_main = body.contains("fn main(cx:")
         || body.contains("fn main(cx :")
         || body.contains("fn main(_cx:")
@@ -84,8 +88,8 @@ fn detect_edition(body: &str) -> &'static str {
     if uses_bstd_main { "blaze-2026.11" } else { "2024" }
 }
 
-/// Parse a single-file `.rs` script into its `Cargo.toml` and line-preserving `src/main.rs`.
-pub(crate) fn synthesize<'f>(stem: &str, raw_text: &str, frame: &'f Frame) -> Synthesized<'f> {
+/// Parse a single-file `.bl` or `.rs` script into its `Cargo.toml` and line-preserving source.
+pub(crate) fn synthesize<'f>(stem: &str, is_bl: bool, raw_text: &str, frame: &'f Frame) -> Synthesized<'f> {
     let package_name = sanitize_package_name(stem, frame);
 
     let mut lines: OwnVec<&str, &'f Frame> = OwnVec::new_in(frame);
@@ -156,7 +160,7 @@ pub(crate) fn synthesize<'f>(stem: &str, raw_text: &str, frame: &'f Frame) -> Sy
         manifest.push_str(fm_trim);
         manifest.push('\n');
     } else {
-        let edition = detect_edition(source.as_str());
+        let edition = detect_edition(is_bl, source.as_str());
         manifest.push_str("[package]\n");
         let _ = writeln!(manifest, "name = \"{}\"", package_name.as_str());
         manifest.push_str("version = \"0.1.0\"\n");
@@ -234,7 +238,8 @@ pub(crate) fn prepare<'f>(
     })?;
 
     let stem = file_stem(raw);
-    let synth = synthesize(stem, raw_text, frame);
+    let is_bl = edition::is_bl_file(raw);
+    let synth = synthesize(stem, is_bl, raw_text, frame);
 
     // Deterministic workspace directory under `<home>/.blaze/scripts/<pkg>-<hash16>`.
     let id = ContentId::of(SCRIPT_PATH_DOMAIN, key_str.as_bytes());
@@ -242,7 +247,8 @@ pub(crate) fn prepare<'f>(
     blaze_hex::encode_append(&id.0[..8], &mut hex);
     let rel_ws = bstd::mem::format_in!(frame, "scripts/{}-{}", synth.package_name.as_str(), hex.as_str());
     let manifest_rel = bstd::mem::format_in!(frame, "{}/Cargo.toml", rel_ws.as_str());
-    let main_rel = bstd::mem::format_in!(frame, "{}/src/main.rs", rel_ws.as_str());
+    let main_ext = if is_bl { "bl" } else { "rs" };
+    let main_rel = bstd::mem::format_in!(frame, "{}/src/main.{main_ext}", rel_ws.as_str());
 
     let home = Home::of(cx, fs, home_root)?;
     write_if_changed(cx, home.dir(), manifest_rel.as_str(), synth.manifest.as_bytes(), frame)?;
@@ -265,7 +271,7 @@ mod tests {
     fn shebang_and_frontmatter_preserve_line_numbers() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let script = "#!/usr/bin/env -S blaze run\n---\nedition = \"blaze-2026.11\"\n---\nfn main(cx: &Cx, out: Out) -> Result<(), Error> {\n    out.line(cx, \"hi\")?;\n    Ok(())\n}\n";
-        let s = synthesize("hello_script", script, &frame);
+        let s = synthesize("hello_script", false, script, &frame);
         assert_eq!(s.package_name.as_str(), "hello_script");
         assert!(s.manifest.as_str().contains("edition = \"blaze-2026.11\""));
         let orig_line = script.lines().position(|l| l.starts_with("fn main")).expect("fn main");
@@ -277,9 +283,13 @@ mod tests {
     fn auto_detects_blaze_vs_rust_edition() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("frame");
         let bstd_script = "fn main(cx: &Cx, out: Out) -> Result<(), Error> { out.line(cx, \"ok\")?; Ok(()) }\n";
-        assert!(synthesize("a", bstd_script, &frame).manifest.as_str().contains("edition = \"blaze-2026.11\""));
+        assert!(synthesize("a", false, bstd_script, &frame).manifest.as_str().contains("edition = \"blaze-2026.11\""));
 
         let rust_script = "fn main() { println!(\"ok\"); }\n";
-        assert!(synthesize("b", rust_script, &frame).manifest.as_str().contains("edition = \"2024\""));
+        assert!(synthesize("b", false, rust_script, &frame).manifest.as_str().contains("edition = \"2024\""));
+        assert!(synthesize("c", true, rust_script, &frame).manifest.as_str().contains("edition = \"blaze-2026.11\""));
+        assert!(is_script_arg("hello.bl"));
+        assert!(is_script_arg("hello.rs"));
+        assert_eq!(file_stem("dir/hello.bl"), "hello");
     }
 }

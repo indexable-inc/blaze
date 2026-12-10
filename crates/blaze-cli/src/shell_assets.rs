@@ -643,7 +643,7 @@ fn is_local_only_path_query(query: &str) -> bool {
         || query.starts_with('/')
         || query.starts_with("./")
         || query.starts_with("../")
-        || query.ends_with(".rs")
+        || edition::is_source_path(query)
 }
 
 fn resolve_local_dirs_and_rs<'a>(
@@ -720,15 +720,16 @@ fn resolve_local_dirs_and_rs<'a>(
                     emitted += 1;
                 }
             }
-            EntryKind::File if name.ends_with(".rs") => {
+            EntryKind::File if edition::is_source_path(name) => {
                 let mut val = OwnString::new_in(alloc);
                 if let Some(prefix) = dir_prefix {
                     val.push_str(prefix);
                     val.push('/');
                 }
                 val.push_str(name);
+                let desc = if edition::is_bl_file(name) { "Blaze source file" } else { "Rust source file" };
                 if let Ok(cand) =
-                    Candidate::with_group_in(val.as_str(), "Rust source file", "local", alloc)
+                    Candidate::with_group_in(val.as_str(), desc, "local", alloc)
                 {
                     push_unique_candidate(out, cand);
                     emitted += 1;
@@ -1452,7 +1453,7 @@ fn scan_bins_in_dir<'a>(
             let entry_name = entries.name(i);
             match entries.kind(i) {
                 EntryKind::File => {
-                    if let Some(stem) = entry_name.strip_suffix(".rs")
+                    if let Some((stem, _)) = edition::strip_source_ext(entry_name)
                         && stem.starts_with(query)
                         && let Ok(cand) = Candidate::with_group_in(stem, "src/bin target", "bins", alloc)
                     {
@@ -1460,12 +1461,17 @@ fn scan_bins_in_dir<'a>(
                     }
                 }
                 EntryKind::Dir => {
-                    let mut sub_main = OwnString::from_str_in(bin_dir_rel.as_str(), alloc);
-                    sub_main.push('/');
-                    sub_main.push_str(entry_name);
-                    sub_main.push_str("/main.rs");
-                    if let Ok(sub_main_path) = Path::new(sub_main.as_str())
-                        && matches!(root.stat(cx, &sub_main_path), Ok(Some(meta)) if !meta.dir)
+                    let has_main = ["main.bl", "main.rs"].into_iter().any(|main_file| {
+                        let mut sub_main = OwnString::from_str_in(bin_dir_rel.as_str(), alloc);
+                        sub_main.push('/');
+                        sub_main.push_str(entry_name);
+                        sub_main.push('/');
+                        sub_main.push_str(main_file);
+                        Path::new(sub_main.as_str())
+                            .ok()
+                            .is_some_and(|p| matches!(root.stat(cx, &p), Ok(Some(meta)) if !meta.dir))
+                    });
+                    if has_main
                         && entry_name.starts_with(query)
                         && let Ok(cand) =
                             Candidate::with_group_in(entry_name, "src/bin target", "bins", alloc)

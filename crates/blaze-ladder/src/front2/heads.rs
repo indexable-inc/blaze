@@ -3952,7 +3952,12 @@ fn lower_in_with_scratch<'a, 's, 'n, S: super::source::NamesSource<'n>>(
     let atoms = names.cfg_atoms(krate).ok_or(HeadError::NoText(key))?;
     let mut cfg = CrateCfg::of(names, krate, atoms);
     let edition = names.edition_of(krate).ok_or(HeadError::NoText(key))?;
-    let extensions = names.blaze_extensions(krate);
+    let mut extensions = names.blaze_extensions(krate);
+    if super::body_host::body_file(names, krate, key)
+        .is_some_and(|f| parser::is_bl_file(f.package.as_str()))
+    {
+        extensions = extensions.with(parser::Extensions::ALL_BLAZE);
+    }
     HeadLowerings::starting(names);
     blaze_zir::body::lower_signature_in_context_with_extensions_and_scratch(text, edition, context, extensions, &mut cfg, alloc, scratch).map_err(|_| HeadError::Cfg(key))
 }
