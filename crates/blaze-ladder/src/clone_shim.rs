@@ -160,28 +160,89 @@ fn adt_self(called: Instance, ground: &PortableTys<'_>) -> Result<Option<PTy>, R
     Ok(matches!(view.node(me).map_err(ResolveError::Check)?, PNode::Adt(..)).then_some(me))
 }
 
-/// Builtin `Clone::clone_from` fallback for a Blaze-edition `AUTO_COPY_PUB` struct after
-/// `FrontEnd::resolve` returned `ResolveError::NoImpl`: confirms `Self: Clone` holds via the
-/// solver before falling back to the trait's provided `clone_from` body.
-pub(crate) fn language_clone_from_adt<P: FrontEnd>(
+/// Redirects a Blaze-edition all-`pub` struct's automatic trait method after `FrontEnd::resolve`
+/// returned `ResolveError::NoImpl`:
+/// - Provided default trait methods (`Clone::clone_from`, `PartialEq::ne`,
+///   `Eq::assert_receiver_is_total_eq`, `Hash::hash_slice`) resolve to the trait's own default
+///   body at `called.args`.
+/// - Structural methods (`PartialEq::eq`, `Hash::hash`, `Debug::fmt`) redirect to `bstd`'s
+///   comptime `inline for` implementations (`#[blaze::auto_pub_struct(..)]`,
+///   `#[lang = "blaze_auto_partial_eq" | "blaze_auto_hash" | "blaze_auto_debug_fmt"]`) so `bstd`
+///   owns the field traversal and formatting rather than hardcoding derive generators in the
+///   compiler.
+///
+/// Confirms the solver proves the trait goal (`program.holds_args`) before redirecting.
+pub(crate) fn language_auto_struct_method_adt<P: FrontEnd>(
     program: &P,
     caller: usize,
     called: Instance,
     trait_: ItemKey,
     ground: &mut PortableTys<'_>,
-) -> Result<Option<ItemKey>, ResolveError> {
-    let Some(clone_from) = program.lang_trait_fn(LangItem::Clone, "clone_from") else {
-        return Ok(None);
-    };
-    if called.item != clone_from {
-        return Ok(None);
+) -> Result<Option<(ItemKey, List)>, ResolveError> {
+    if program.lang_trait_fn(LangItem::Clone, "clone_from") == Some(called.item) {
+        let Some(me) = adt_self(called, ground)? else { return Ok(None) };
+        return Ok(program.holds_args(caller, trait_, &[me], ground)?.then_some((called.item, called.args)));
     }
-    let Some(me) = adt_self(called, ground)? else { return Ok(None) };
-    if program.holds(caller, trait_, me, ground)? {
-        Ok(Some(clone_from))
-    } else {
-        Ok(None)
+    if program.lang_trait_fn(LangItem::Eq, "assert_receiver_is_total_eq") == Some(called.item) {
+        let Some(me) = adt_self(called, ground)? else { return Ok(None) };
+        return Ok(program.holds_args(caller, trait_, &[me], ground)?.then_some((called.item, called.args)));
     }
+    if program.lang_trait_fn(LangItem::PartialEq, "ne") == Some(called.item) {
+        let &[me, rhs] = ground.view().list(called.args).map_err(ResolveError::Check)? else {
+            return Ok(None);
+        };
+        if me != rhs || !matches!(ground.view().node(me).map_err(ResolveError::Check)?, PNode::Adt(..)) {
+            return Ok(None);
+        }
+        return Ok(program.holds_args(caller, trait_, &[me, me], ground)?.then_some((called.item, called.args)));
+    }
+    if program.lang_trait_fn(LangItem::Hash, "hash_slice") == Some(called.item) {
+        let &[me, _hasher] = ground.view().list(called.args).map_err(ResolveError::Check)? else {
+            return Ok(None);
+        };
+        if !matches!(ground.view().node(me).map_err(ResolveError::Check)?, PNode::Adt(..)) {
+            return Ok(None);
+        }
+        return Ok(program.holds_args(caller, trait_, &[me], ground)?.then_some((called.item, called.args)));
+    }
+    if program.lang_trait_fn(LangItem::PartialEq, "eq") == Some(called.item) {
+        let &[me, rhs] = ground.view().list(called.args).map_err(ResolveError::Check)? else {
+            return Ok(None);
+        };
+        if me != rhs || !matches!(ground.view().node(me).map_err(ResolveError::Check)?, PNode::Adt(..)) {
+            return Ok(None);
+        }
+        let Some(hook) = program.lang_named("blaze_auto_partial_eq") else { return Ok(None) };
+        if !program.holds_args(caller, trait_, &[me, me], ground)? {
+            return Ok(None);
+        }
+        let args = ground.intern_list(&[me]).map_err(ResolveError::Check)?;
+        return Ok(Some((hook, args)));
+    }
+    if program.lang_trait_fn(LangItem::Hash, "hash") == Some(called.item) {
+        let &[me, hasher] = ground.view().list(called.args).map_err(ResolveError::Check)? else {
+            return Ok(None);
+        };
+        if !matches!(ground.view().node(me).map_err(ResolveError::Check)?, PNode::Adt(..)) {
+            return Ok(None);
+        }
+        let Some(hook) = program.lang_named("blaze_auto_hash") else { return Ok(None) };
+        if !program.holds_args(caller, trait_, &[me], ground)? {
+            return Ok(None);
+        }
+        let args = ground.intern_list(&[me, hasher]).map_err(ResolveError::Check)?;
+        return Ok(Some((hook, args)));
+    }
+    if program.lang_trait_fn(LangItem::FmtDebug, "fmt") == Some(called.item) {
+        let Some(me) = adt_self(called, ground)? else { return Ok(None) };
+        let Some(hook) = program.lang_named("blaze_auto_debug_fmt") else { return Ok(None) };
+        if !program.holds_args(caller, trait_, &[me], ground)? {
+            return Ok(None);
+        }
+        let args = ground.intern_list(&[me]).map_err(ResolveError::Check)?;
+        return Ok(Some((hook, args)));
+    }
+    Ok(None)
 }
 
 /// Builtin `From::from` for structural error unions (`Self = A | B`, `T = A` or strict sub-union).
@@ -767,5 +828,276 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         assert_eq!(got.unwrap(), 147);
+    }
+
+    const STRUCTURAL_PRELUDE: &str = "
+#[lang = \"eq\"]
+trait PartialEq<Rhs = Self> {
+    fn eq(&self, other: &Rhs) -> bool;
+    fn ne(&self, other: &Rhs) -> bool { !self.eq(other) }
+}
+
+#[lang = \"blaze_eq\"]
+trait Eq: PartialEq {
+    fn assert_receiver_is_total_eq(&self) {}
+}
+
+trait Hasher {
+    fn write_i32(&mut self, v: i32);
+}
+
+#[lang = \"blaze_hash\"]
+trait Hash {
+    fn hash<H: Hasher>(&self, state: &mut H);
+}
+
+struct FmtBuf { acc: i32 }
+impl FmtBuf {
+    fn push(&mut self, v: i32) { self.acc = self.acc * 10 + v; }
+}
+
+#[lang = \"blaze_debug\"]
+trait Debug {
+    fn fmt(&self, f: &mut FmtBuf) -> i32;
+}
+
+impl PartialEq for i32 {
+    fn eq(&self, other: &i32) -> bool { *self == *other }
+}
+impl Eq for i32 {}
+impl Hash for i32 {
+    fn hash<H: Hasher>(&self, state: &mut H) { state.write_i32(*self); }
+}
+impl Debug for i32 {
+    fn fmt(&self, f: &mut FmtBuf) -> i32 { f.push(*self); f.acc }
+}
+
+impl Copy for f64 {}
+impl Clone for f64 { fn clone(&self) -> Self { *self } }
+impl PartialEq for f64 { fn eq(&self, other: &f64) -> bool { *self == *other } }
+impl Debug for f64 { fn fmt(&self, f: &mut FmtBuf) -> i32 { f.push(9); f.acc } }
+
+struct AccHasher { acc: i32 }
+impl Hasher for AccHasher {
+    fn write_i32(&mut self, v: i32) { self.acc = self.acc * 31 + v; }
+}
+
+#[blaze::auto_pub_struct(PartialEq)]
+#[lang = \"blaze_auto_partial_eq\"]
+fn auto_partial_eq<T>(lhs: &T, rhs: &T) -> bool {
+    inline for (a, b) in zip_fields(lhs, rhs) {
+        if !PartialEq::eq(a, b) {
+            return false;
+        }
+    }
+    true
+}
+
+#[blaze::auto_pub_struct(Hash)]
+#[lang = \"blaze_auto_hash\"]
+fn auto_hash<T, H: Hasher>(this: &T, state: &mut H) {
+    inline for (_name, val) in this {
+        Hash::hash(val, state);
+    }
+}
+
+#[blaze::auto_pub_struct(Debug)]
+#[lang = \"blaze_auto_debug_fmt\"]
+fn auto_debug_fmt<T>(this: &T, f: &mut FmtBuf) -> i32 {
+    let mut last = 0;
+    inline for (_name, val) in this {
+        last = Debug::fmt(val, f);
+    }
+    last
+}
+";
+
+    fn run_structural(front: NewFront<'static>, body: &str) -> Result<u8, crate::run::RunError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = with alloc = alloc {
+            let mut text = crate::guarded::guard(
+                blaze_own::cap::String::with_capacity(PRELUDE.len() + STRUCTURAL_PRELUDE.len() + body.len()),
+                alloc,
+            );
+            text.0.push_str(PRELUDE);
+            text.0.push_str(STRUCTURAL_PRELUDE);
+            text.0.push_str(body);
+            text
+        };
+        let files = [SourceFile { path: "src/main.rs", text: text.0.as_str() }];
+        run(&files, "src/main.rs", None, front, blaze_own::testing::heap().shared())
+    }
+
+    #[test]
+    fn blaze_all_pub_struct_gets_all_six_structural_traits_via_bstd_hooks() {
+        let got = run_structural(
+            BLAZE,
+            "
+pub struct Pos { pub x: i32, pub y: i32 }
+
+fn need_all<T: Debug + PartialEq + Eq + Hash + Clone + Copy>(v: &T) -> i32 {
+    let mut h = AccHasher { acc: 0 };
+    v.hash(&mut h);
+    let mut f = FmtBuf { acc: 0 };
+    let _ = v.fmt(&mut f);
+    let c = v.clone();
+    if *v == c && !(*v != c) {
+        h.acc + f.acc
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let a = Pos { x: 1, y: 2 };
+    let b = Pos { x: 1, y: 3 };
+    if a == b {
+        return 0;
+    }
+    // h.acc = 1 * 31 + 2 = 33; f.acc = 1 * 10 + 2 = 12; total = 45
+    need_all(&a)
+}
+",
+        );
+        assert_eq!(got.unwrap(), 45);
+    }
+
+    #[test]
+    fn blaze_linear_all_pub_struct_gets_borrow_traits_but_not_copy_or_clone() {
+        let ok = run_structural(
+            BLAZE,
+            "
+#[blaze::linear]
+pub struct Token { pub id: i32 }
+
+impl Token {
+    #[blaze::consumes]
+    fn finish(self) -> i32 { self.id }
+}
+
+fn check_borrow_traits<T: Debug + PartialEq + Eq + Hash>(a: &T, b: &T) -> i32 {
+    let mut h = AccHasher { acc: 0 };
+    a.hash(&mut h);
+    let mut f = FmtBuf { acc: 0 };
+    let _ = a.fmt(&mut f);
+    if *a == *b { h.acc + f.acc } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let t1 = Token { id: 7 };
+    let t2 = Token { id: 7 };
+    let score = check_borrow_traits(&t1, &t2);
+    score + t1.finish() + t2.finish()
+}
+",
+        );
+        // score = 7 + 7 = 14; finish = 7 + 7 = 14; total = 28
+        assert_eq!(ok.unwrap(), 28);
+
+        let no_clone = run_structural(
+            BLAZE,
+            "
+#[blaze::linear]
+pub struct Token { pub id: i32 }
+fn need_clone<T: Clone>(x: &T) -> T { x.clone() }
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let t = Token { id: 1 };
+    let _ = need_clone(&t);
+    0
+}
+",
+        );
+        assert!(no_clone.is_err(), "#[blaze::linear] struct must not get auto-Clone");
+    }
+
+    #[test]
+    fn blaze_non_copy_and_non_eq_fields_do_not_break_other_auto_traits() {
+        let ok = run_structural(
+            BLAZE,
+            "
+struct Owned { v: i32 }
+impl Clone for Owned { fn clone(&self) -> Self { Owned { v: self.v } } }
+impl PartialEq for Owned { fn eq(&self, o: &Self) -> bool { self.v == o.v } }
+impl Eq for Owned {}
+impl Hash for Owned { fn hash<H: Hasher>(&self, s: &mut H) { s.write_i32(self.v); } }
+impl Debug for Owned { fn fmt(&self, f: &mut FmtBuf) -> i32 { f.push(self.v); f.acc } }
+
+pub struct User { pub id: i32, pub name: Owned }
+pub struct Metric { pub id: i32, pub score: f64 }
+
+fn check_user<T: Debug + PartialEq + Eq + Hash + Clone>(u: &T) -> bool {
+    let c = u.clone();
+    *u == c
+}
+fn check_metric<T: Debug + PartialEq + Clone + Copy>(m: &T) -> bool {
+    let c = *m;
+    *m == c
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let u = User { id: 3, name: Owned { v: 4 } };
+    let m = Metric { id: 5, score: 1.5 };
+    if check_user(&u) && check_metric(&m) { 42 } else { 0 }
+}
+",
+        );
+        assert_eq!(ok.unwrap(), 42);
+    }
+
+    #[test]
+    fn blaze_explicit_impl_and_no_auto_override_cleanly_and_rust_edition_unaffected() {
+        let ok = run_structural(
+            BLAZE,
+            "
+#[blaze::no_auto(Copy)]
+pub struct CustomDbg { pub x: i32 }
+impl Debug for CustomDbg {
+    fn fmt(&self, f: &mut FmtBuf) -> i32 { f.push(self.x + 10); f.acc }
+}
+
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    let a = CustomDbg { x: 5 };
+    let b = a.clone();
+    let mut f = FmtBuf { acc: 0 };
+    if a == b { a.fmt(&mut f) } else { 0 }
+}
+",
+        );
+        assert_eq!(ok.unwrap(), 15);
+
+        let no_copy = run_structural(
+            BLAZE,
+            "
+#[blaze::no_auto(Copy)]
+pub struct CustomDbg { pub x: i32 }
+fn need_copy<T: Copy>(x: T) -> T { x }
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    need_copy(CustomDbg { x: 1 }).x
+}
+",
+        );
+        assert!(no_copy.is_err(), "#[blaze::no_auto(Copy)] must suppress auto Copy");
+
+        let rust_unaffected = run_structural(
+            RUST2024,
+            "
+pub struct Pos { pub x: i32, pub y: i32 }
+fn need_debug<T: Debug>(x: &T) -> i32 {
+    let mut f = FmtBuf { acc: 0 };
+    x.fmt(&mut f)
+}
+#[unsafe(no_mangle)]
+pub extern \"C\" fn main() -> i32 {
+    need_debug(&Pos { x: 1, y: 2 })
+}
+",
+        );
+        assert!(rust_unaffected.is_err(), "Rust 2024 structs must not get auto Debug");
     }
 }

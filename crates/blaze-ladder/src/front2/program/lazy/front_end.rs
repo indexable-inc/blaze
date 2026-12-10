@@ -587,8 +587,12 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
     }
 
     fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
+        self.holds_args(i, trait_, &[ty], ground)
+    }
+
+    fn holds_args(&self, i: usize, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
         let alloc = self.store.tys.alloc();
-        self.in_world(i, |w| tc::holds(w, trait_, &[ty], ground, alloc))?
+        self.in_world(i, |w| tc::holds(w, trait_, args, ground, alloc))?
     }
 
     fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError> {

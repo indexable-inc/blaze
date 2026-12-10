@@ -461,6 +461,7 @@ pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, adts: &dyn Adts, askin
     use crate::fn_item_resolve::{LanguageBody, language_body, language_body_past_no_impl};
     match language_body(program, adts, instance, ground)? {
         Some(LanguageBody::OwnKey) => return Ok(TrackedBy::Item(instance.item)),
+        Some(LanguageBody::Redirect(item, _)) => return Ok(TrackedBy::Item(item)),
         Some(LanguageBody::Built | LanguageBody::Callable) => return Ok(TrackedBy::LanguageBody),
         None => {}
     }
@@ -469,6 +470,7 @@ pub(crate) fn track_caller_item<P: FrontEnd>(program: &P, adts: &dyn Adts, askin
         Err(e @ blaze_typeck::ResolveError::NoImpl { trait_, .. }) => {
             match language_body_past_no_impl(program, asking, instance, trait_, ground).map_err(BuildError::Select)? {
                 Some(LanguageBody::OwnKey) => return Ok(TrackedBy::Item(instance.item)),
+                Some(LanguageBody::Redirect(item, _)) => return Ok(TrackedBy::Item(item)),
                 Some(LanguageBody::Built | LanguageBody::Callable) => return Ok(TrackedBy::LanguageBody),
                 None => {}
             }
@@ -3414,8 +3416,8 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                             push_unresolved_target(&mut self.survey, &mut self.reached, called, i, refusal, out, &mut broken)?;
                             continue;
                         }
-                        None => match crate::clone_shim::language_clone_from_adt(program, world_of, called, trait_, &mut self.ground) {
-                            Ok(Some(clone_from)) => (clone_from, called.args),
+                        None => match crate::clone_shim::language_auto_struct_method_adt(program, world_of, called, trait_, &mut self.ground) {
+                            Ok(Some((hook_item, hook_args))) => (hook_item, hook_args),
                             Ok(None) => {
                                 let refusal = resolve_refusal(program, &adts, &mut self.ground, name(), called, blaze_typeck::ResolveError::NoImpl { trait_, item: err_item });
                                 push_unresolved_target(&mut self.survey, &mut self.reached, called, i, refusal, out, &mut broken)?;
@@ -4175,6 +4177,9 @@ mod missing_record_retry_tests {
         }
         fn holds(&self, i: usize, trait_: ItemKey, ty: PTy, ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
             FrontEnd::holds(&self.inner, i, trait_, ty, ground)
+        }
+        fn holds_args(&self, i: usize, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>) -> Result<bool, ResolveError> {
+            FrontEnd::holds_args(&self.inner, i, trait_, args, ground)
         }
         fn adt_drop_impl(&self, i: usize, drop_trait: ItemKey, adt: ItemKey, alloc: Alloc<'_>) -> Result<Option<ItemKey>, ResolveError> {
             FrontEnd::adt_drop_impl(&self.inner, i, drop_trait, adt, alloc)

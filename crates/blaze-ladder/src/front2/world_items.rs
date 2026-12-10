@@ -1297,15 +1297,41 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             // and exact POD layout checking (`with_repr_packed_log2`).
             let packed = if a.repr.packed.is_some() { TypeAttrs::PACKED } else { 0 };
             let wire = if a.repr.wire_version.is_some() { TypeAttrs::WIRE } else { 0 };
-            let auto_copy = if a.kind == tc::AdtKind::Struct && self.store.is_auto_copy_pub(self.names, self.keys, item) {
-                TypeAttrs::AUTO_COPY_PUB
+            let auto_bits = if a.kind == tc::AdtKind::Struct {
+                let f = self.store.auto_pub_flags(self.names, self.keys, item);
+                let mut bits = 0u64;
+                if f.has(super::heads::AutoPubFlags::COPY_CLONE) {
+                    bits |= TypeAttrs::AUTO_COPY_PUB;
+                }
+                if f.has(super::heads::AutoPubFlags::STRUCTURAL) {
+                    bits |= TypeAttrs::AUTO_STRUCTURAL_PUB;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_DEBUG) {
+                    bits |= TypeAttrs::NO_AUTO_DEBUG;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_PARTIAL_EQ) {
+                    bits |= TypeAttrs::NO_AUTO_PARTIAL_EQ;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_EQ) {
+                    bits |= TypeAttrs::NO_AUTO_EQ;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_HASH) {
+                    bits |= TypeAttrs::NO_AUTO_HASH;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_CLONE) {
+                    bits |= TypeAttrs::NO_AUTO_CLONE;
+                }
+                if f.has(super::heads::AutoPubFlags::NO_COPY) {
+                    bits |= TypeAttrs::NO_AUTO_COPY;
+                }
+                bits
             } else {
                 0
             };
             let attrs = match a.kind {
                 tc::AdtKind::Enum => TypeAttrs(base).with_discr(super::heads::discr_ty(a.repr)),
-                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | wire | auto_copy),
-                _ => TypeAttrs(base | packed | wire | auto_copy),
+                tc::AdtKind::Struct if a.repr.simd => TypeAttrs(TypeAttrs::SIMD | base | packed | wire | auto_bits),
+                _ => TypeAttrs(base | packed | wire | auto_bits),
             };
             return Ok(attrs.with_repr_align_log2(a.repr.align).with_repr_packed_log2(a.repr.packed));
         }

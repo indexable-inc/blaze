@@ -189,6 +189,11 @@ pub struct Attrs {
     pub dyn_undecided: bool,
     /// `auto_copy_pub struct S`: Blaze-edition transparent all-`pub` struct (`AdtFlags::AUTO_COPY_PUB`).
     pub auto_copy_pub: bool,
+    /// `auto_structural_pub struct S`: Blaze-edition all-`pub` struct eligible for structural
+    /// `Debug`/`PartialEq`/`Eq`/`Hash` without `Copy`/`Clone` (e.g. `#[blaze::linear]`).
+    pub auto_structural_pub: bool,
+    /// `no_auto(Copy, Hash) struct S`: per-trait suppression of automatic structural impls.
+    pub no_auto: Vec<String>,
     /// `coherent trait T`: `#[blaze::coherent]` globally coherent trait (`TraitFlags::COHERENT`).
     pub coherent: bool,
     /// `scoped_impl impl Tr for Ty`: `#[blaze::scoped_impl]` scoped behavioral impl (`ImplFlags::SCOPED`).
@@ -521,6 +526,22 @@ impl P<'_> {
                     "reservation" => a.reservation = true,
                     "dyn_undecided" => a.dyn_undecided = true,
                     "auto_copy_pub" => a.auto_copy_pub = true,
+                    "auto_structural_pub" => a.auto_structural_pub = true,
+                    "no_auto" => {
+                        self.i += 1;
+                        if self.eat("(") {
+                            while !self.is(")") {
+                                a.no_auto.push(self.ident()?);
+                                if !self.eat(",") {
+                                    break;
+                                }
+                            }
+                            self.expect(")")?;
+                        } else {
+                            a.no_auto.push(String::from("all"));
+                        }
+                        continue;
+                    }
                     "coherent" => a.coherent = true,
                     "scoped_impl" => a.scoped_impl = true,
                     "lang" => {

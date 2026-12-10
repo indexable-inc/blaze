@@ -263,28 +263,43 @@ pub struct ImplSet<'w> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub struct AdtFlags(pub u16);
+pub struct AdtFlags(pub u32);
 
 impl AdtFlags {
-    pub const STRUCT: u16 = 1 << 0;
-    pub const ENUM: u16 = 1 << 1;
-    pub const UNION: u16 = 1 << 2;
-    pub const FUNDAMENTAL: u16 = 1 << 3;
+    pub const STRUCT: u32 = 1 << 0;
+    pub const ENUM: u32 = 1 << 1;
+    pub const UNION: u32 = 1 << 2;
+    pub const FUNDAMENTAL: u32 = 1 << 3;
     /// The `owned_box` lang item.
-    pub const BOX: u16 = 1 << 4;
-    pub const PHANTOM_DATA: u16 = 1 << 5;
-    pub const MANUALLY_DROP: u16 = 1 << 6;
-    pub const NON_EXHAUSTIVE: u16 = 1 << 7;
+    pub const BOX: u32 = 1 << 4;
+    pub const PHANTOM_DATA: u32 = 1 << 5;
+    pub const MANUALLY_DROP: u32 = 1 << 6;
+    pub const NON_EXHAUSTIVE: u32 = 1 << 7;
     /// The ADT has a `Drop` impl (for `Destruct` and `Copy`).
-    pub const HAS_DROP: u16 = 1 << 8;
+    pub const HAS_DROP: u32 = 1 << 8;
     /// Blaze edition: transparent all-`pub` no-`Drop` struct eligible for automatic `Copy`/`Clone`.
-    pub const AUTO_COPY_PUB: u16 = 1 << 9;
+    pub const AUTO_COPY_PUB: u32 = 1 << 9;
     /// Fieldless enum: every variant is a unit variant (`CtorKind::Unit`).
-    pub const UNIT_ENUM: u16 = 1 << 10;
+    pub const UNIT_ENUM: u32 = 1 << 10;
     /// `#[blaze::immovable]`: address-stable immovable ADT (never `Copy`, never moved after init).
-    pub const IMMOVABLE: u16 = 1 << 11;
+    pub const IMMOVABLE: u32 = 1 << 11;
+    /// Blaze edition: all-`pub` struct eligible for automatic structural `Debug`, `PartialEq`,
+    /// `Eq`, and `Hash` (including `#[blaze::linear]`, `#[blaze::immovable]`, and `Drop` structs).
+    pub const AUTO_STRUCTURAL_PUB: u32 = 1 << 12;
+    /// `#[blaze::no_auto(Debug)]` / `#[no_auto(Debug)]`.
+    pub const NO_AUTO_DEBUG: u32 = 1 << 13;
+    /// `#[blaze::no_auto(PartialEq)]` / `#[no_auto(PartialEq)]`.
+    pub const NO_AUTO_PARTIAL_EQ: u32 = 1 << 14;
+    /// `#[blaze::no_auto(Eq)]` / `#[no_auto(Eq)]`.
+    pub const NO_AUTO_EQ: u32 = 1 << 15;
+    /// `#[blaze::no_auto(Hash)]` / `#[no_auto(Hash)]`.
+    pub const NO_AUTO_HASH: u32 = 1 << 16;
+    /// `#[blaze::no_auto(Clone)]` / `#[no_auto(Clone)]` (also suppresses auto `Copy`).
+    pub const NO_AUTO_CLONE: u32 = 1 << 17;
+    /// `#[blaze::no_auto(Copy)]` / `#[no_auto(Copy)]`.
+    pub const NO_AUTO_COPY: u32 = 1 << 18;
 
-    pub const fn has(self, bits: u16) -> bool {
+    pub const fn has(self, bits: u32) -> bool {
         self.0 & bits != 0
     }
 }

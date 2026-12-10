@@ -803,12 +803,16 @@ pub fn lang_item(l: Lang) -> LangItem {
         Lang::Enum => LangItem::Enum,
         Lang::UnitEnum => LangItem::UnitEnum,
         Lang::TryAsDyn => LangItem::TryAsDyn,
+        Lang::PartialEq => LangItem::PartialEq,
+        Lang::Eq => LangItem::Eq,
+        Lang::Hash => LangItem::Hash,
+        Lang::Debug => LangItem::FmtDebug,
     }
 }
 
 /// The solver's lang item of typeck's, for the ones the solver knows.
 fn solver_lang(l: LangItem) -> Option<Lang> {
-    const ALL: [Lang; 39] = [
+    const ALL: [Lang; 43] = [
         Lang::Sized,
         Lang::MetaSized,
         Lang::PointeeSized,
@@ -848,6 +852,10 @@ fn solver_lang(l: LangItem) -> Option<Lang> {
         Lang::Enum,
         Lang::UnitEnum,
         Lang::TryAsDyn,
+        Lang::PartialEq,
+        Lang::Eq,
+        Lang::Hash,
+        Lang::Debug,
     ];
     ALL.into_iter().find(|&s| lang_item(s) == l)
 }
@@ -2199,11 +2207,28 @@ impl<'a> FactCache<'a> {
         let lang = match t.lang.and_then(solver_lang) {
             Some(l) => Some(l),
             None => {
-                let is_try_as_dyn = reads.lang_item(LangItem::TryAsDyn)? == Some(k);
-                if self.reuse_mode {
-                    self.push_read(reads, Question::Lang(LangItem::TryAsDyn), &mut reusable);
+                let mut found = None;
+                let candidates: &[(LangItem, Lang)] = match t.generics {
+                    1 => &[
+                        (LangItem::TryAsDyn, Lang::TryAsDyn),
+                        (LangItem::Eq, Lang::Eq),
+                        (LangItem::Hash, Lang::Hash),
+                        (LangItem::FmtDebug, Lang::Debug),
+                    ],
+                    2 => &[(LangItem::PartialEq, Lang::PartialEq)],
+                    _ => &[],
+                };
+                for &(li, sl) in candidates {
+                    let hit = reads.lang_item(li)? == Some(k);
+                    if self.reuse_mode {
+                        self.push_read(reads, Question::Lang(li), &mut reusable);
+                    }
+                    if hit {
+                        found = Some(sl);
+                        break;
+                    }
                 }
-                is_try_as_dyn.then_some(Lang::TryAsDyn)
+                found
             }
         };
         if reads.hole_count() > holes_before {
@@ -2410,9 +2435,9 @@ impl<'a> FactCache<'a> {
             }
             _ => None,
         };
-        // Read `attrs` for every ADT: enum discriminants, Blaze-edition `AUTO_COPY_PUB`, and
-        // `#[blaze::immovable]` (`AdtFlags::IMMOVABLE`).
-        let mut auto_copy_pub = false;
+        // Read `attrs` for every ADT: enum discriminants, Blaze-edition `AUTO_COPY_PUB` /
+        // `AUTO_STRUCTURAL_PUB` / `NO_AUTO_*`, and `#[blaze::immovable]` (`AdtFlags::IMMOVABLE`).
+        let mut auto_pub_bits = 0u32;
         let attrs = reads.attrs(k)?;
         if self.reuse_mode {
             self.push_read(reads, Question::Attrs(k), &mut reusable);
@@ -2429,7 +2454,24 @@ impl<'a> FactCache<'a> {
             AdtKind::Struct => {
                 if attrs.0 & crate::world::TypeAttrs::AUTO_COPY_PUB != 0 && !attrs.is_immovable() {
                     flags |= AdtFlags::AUTO_COPY_PUB;
-                    auto_copy_pub = true;
+                    auto_pub_bits |= AdtFlags::AUTO_COPY_PUB;
+                }
+                if attrs.0 & crate::world::TypeAttrs::AUTO_STRUCTURAL_PUB != 0 {
+                    flags |= AdtFlags::AUTO_STRUCTURAL_PUB;
+                    auto_pub_bits |= AdtFlags::AUTO_STRUCTURAL_PUB;
+                }
+                for (ta, af) in [
+                    (crate::world::TypeAttrs::NO_AUTO_DEBUG, AdtFlags::NO_AUTO_DEBUG),
+                    (crate::world::TypeAttrs::NO_AUTO_PARTIAL_EQ, AdtFlags::NO_AUTO_PARTIAL_EQ),
+                    (crate::world::TypeAttrs::NO_AUTO_EQ, AdtFlags::NO_AUTO_EQ),
+                    (crate::world::TypeAttrs::NO_AUTO_HASH, AdtFlags::NO_AUTO_HASH),
+                    (crate::world::TypeAttrs::NO_AUTO_CLONE, AdtFlags::NO_AUTO_CLONE),
+                    (crate::world::TypeAttrs::NO_AUTO_COPY, AdtFlags::NO_AUTO_COPY),
+                ] {
+                    if attrs.0 & ta != 0 {
+                        flags |= af;
+                        auto_pub_bits |= af;
+                    }
                 }
                 blaze_solve::facts::Discr::Unread
             }
@@ -2457,7 +2499,7 @@ impl<'a> FactCache<'a> {
             digest: digest("blaze-typeck adt", &reads.digest(q)?)
                 ^ digest("blaze-typeck adt where", &reads.digest(Question::Predicates(k))?)
                 ^ digest("blaze-typeck adt discr", &(discr_code(discr) as u32))
-                ^ digest("blaze-typeck adt auto_copy_pub", &u32::from(auto_copy_pub)),
+                ^ digest("blaze-typeck adt auto_copy_pub", &auto_pub_bits),
             reads: row_reads,
             touched_gen: Cell::new(self.body_gen),
         };

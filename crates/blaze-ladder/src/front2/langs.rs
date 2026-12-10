@@ -12,7 +12,7 @@ use super::index::Index;
 use crate::resolve::{Kind, Ns};
 
 /// The lang items that are traits: what `TraitDef::lang` may be.
-pub const TRAITS: [LangItem; 59] = [
+pub const TRAITS: [LangItem; 62] = [
     LangItem::Sized,
     LangItem::MetaSized,
     LangItem::PointeeSized,
@@ -72,6 +72,9 @@ pub const TRAITS: [LangItem; 59] = [
     LangItem::Request,
     LangItem::DropWith,
     LangItem::Provide,
+    LangItem::FmtDebug,
+    LangItem::Eq,
+    LangItem::Hash,
 ];
 
 /// The trait lang item `#[lang = "name"]` declares, if `name` is one.
@@ -270,7 +273,7 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::Send => return Mark::CorePath(&["marker", "Send"]),
         LangItem::IntoFuture => return Mark::CorePath(&["future", "IntoFuture"]),
         LangItem::FmtDisplay => return Mark::CorePath(&["fmt", "Display"]),
-        LangItem::FmtDebug => return Mark::CorePath(&["fmt", "Debug"]),
+        LangItem::FmtDebug => return Mark::LangOrCorePath("blaze_debug", &["fmt", "Debug"]),
         LangItem::FmtLowerHex => return Mark::CorePath(&["fmt", "LowerHex"]),
         LangItem::FmtUpperHex => return Mark::CorePath(&["fmt", "UpperHex"]),
         LangItem::FmtOctal => return Mark::CorePath(&["fmt", "Octal"]),
@@ -292,6 +295,8 @@ pub fn mark(item: LangItem) -> Mark {
         LangItem::DropWith => "blaze_drop_with",
         LangItem::Provide => "blaze_provide",
         LangItem::MemForget => return Mark::CoreFn(&["mem", "forget"]),
+        LangItem::Eq => return Mark::LangOrCorePath("blaze_eq", &["cmp", "Eq"]),
+        LangItem::Hash => return Mark::LangOrCorePath("blaze_hash", &["hash", "Hash"]),
     })
 }
 
@@ -300,4 +305,4 @@ pub fn mark(item: LangItem) -> Mark {
 /// `core::mem::variant_count::<LangItem>()` and its order, so a new variant cannot be left out).
 /// The list's one home is blaze-typeck's `LangItem::ALL` (the checked-body record decodes a
 /// lang item by it).
-pub const ALL: [LangItem; 112] = LangItem::ALL;
+pub const ALL: [LangItem; 114] = LangItem::ALL;

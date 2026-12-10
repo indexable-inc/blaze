@@ -70,6 +70,11 @@ pub(crate) enum LanguageBody {
     /// built with no hidden location (blaze-build walk/track_caller.rs: a closure's body, a
     /// shim and a coroutine's entries are `Track::No`).
     Callable,
+    /// Redirected to a `bstd`-owned `#[blaze::auto_pub_struct(..)]` comptime `inline for` hook
+    /// (`blaze_auto_partial_eq`, `blaze_auto_hash`, `blaze_auto_debug_fmt`) or a trait's own
+    /// provided default method (`Clone::clone_from`, `PartialEq::ne`,
+    /// `Eq::assert_receiver_is_total_eq`, `Hash::hash_slice`).
+    Redirect(ItemKey, blaze_typeck::List),
 }
 
 /// The body the language gives a call of `called` (its arguments in `ground`), asked BEFORE
@@ -93,9 +98,10 @@ pub(crate) fn language_body<P: FrontEnd>(program: &P, adts: &dyn Adts, called: I
 }
 
 /// The body the language gives a call of `called` that impl selection answered `NoImpl` (of
-/// `trait_`) for: a Blaze-edition `AUTO_COPY_PUB` struct's `Clone` (an explicit impl wins, so
-/// it is asked only after selection, in fn `caller`'s world: clone_shim.rs
-/// `language_clone_adt`, `language_clone_from_adt`). `Ok(None)`: the `NoImpl` stands.
+/// `trait_`) for: a Blaze-edition all-`pub` struct's automatic `Clone`/`PartialEq`/`Eq`/`Hash`/
+/// `Debug` method (an explicit impl wins, so it is asked only after selection, in fn `caller`'s
+/// world: clone_shim.rs `language_clone_adt`, `language_auto_struct_method_adt`).
+/// `Ok(None)`: the `NoImpl` stands.
 pub(crate) fn language_body_past_no_impl<P: FrontEnd>(
     program: &P,
     caller: usize,
@@ -106,8 +112,8 @@ pub(crate) fn language_body_past_no_impl<P: FrontEnd>(
     if crate::clone_shim::language_clone_adt(program, caller, called, trait_, ground)?.is_some() {
         return Ok(Some(LanguageBody::Built));
     }
-    if crate::clone_shim::language_clone_from_adt(program, caller, called, trait_, ground)?.is_some() {
-        return Ok(Some(LanguageBody::OwnKey));
+    if let Some((item, args)) = crate::clone_shim::language_auto_struct_method_adt(program, caller, called, trait_, ground)? {
+        return Ok(Some(LanguageBody::Redirect(item, args)));
     }
     Ok(None)
 }
@@ -129,11 +135,13 @@ fn resolve_fn_item<'g, P: FrontEnd>(
 ) -> Result<(ItemKey, blaze_typeck::List), NoteError> {
     match language_body(program, adts, target, ground)? {
         Some(LanguageBody::OwnKey | LanguageBody::Built) => return Ok((target.item, target.args)),
+        Some(LanguageBody::Redirect(item, args)) => return Ok((item, args)),
         Some(LanguageBody::Callable) | None => {}
     }
     match resolve(target.item, target.args, ground) {
         Ok(resolved) => Ok(resolved),
         Err(ResolveError::NoImpl { trait_, .. }) => match language_body_past_no_impl(program, caller, target, trait_, ground)? {
+            Some(LanguageBody::Redirect(item, args)) => Ok((item, args)),
             Some(_) => Ok((target.item, target.args)),
             None => Err(NoteError::Resolve(ResolveError::NoImpl { trait_, item: target.item })),
         },

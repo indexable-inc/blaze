@@ -102,6 +102,9 @@ pub enum Rule {
     /// Builtin `From<Src> for Dst` where `Dst` is a structural union and `Src` is a strict
     /// member or strict sub-union of `Dst`; `c` is `Src`.
     FromUnion,
+    /// Builtin structural `Debug`, `PartialEq`, `Eq`, or `Hash` for Blaze-edition all-`pub`
+    /// structs (`AdtFlags::AUTO_STRUCTURAL_PUB`).
+    AutoPubStructural,
 }
 
 /// A closure kind (`rustc_type_ir::ClosureKind`), in the order of `extends`.
@@ -454,6 +457,17 @@ pub fn assemble<T: Tys, F: Facts>(
             }
             Some(Lang::From) => assemble_from(cx, g, self_ty, out)?,
             Some(Lang::TryAsDyn) => assemble_try_as_dyn(cx, g, self_ty, out)?,
+            Some(Lang::PartialEq | Lang::Eq | Lang::Hash | Lang::Debug) => {
+                if positive && matches!(k, TyKind::Adt(..)) {
+                    let packed = pack_args(cx, g.args, self_ty)?;
+                    out.push(seeded(
+                        cand(BuiltinSource::Misc, CandRule::Builtin(Rule::AutoPubStructural)),
+                        self_ty,
+                        packed,
+                        g.trait_,
+                    ));
+                }
+            }
             _ => {}
         }
     }
@@ -796,6 +810,7 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
         Rule::UnsizeStruct => step_struct_unsize(cx, cand),
         Rule::AsyncFnTrait(_) => crate::async_fn::step_async_fn_trait(cx, cand),
         Rule::FromUnion => step_from_union(cx, cand),
+        Rule::AutoPubStructural => step_auto_pub_structural(cx, cand),
     }
 }
 
@@ -1008,7 +1023,7 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             // Check explicit positive/negative impls first so ADTs with explicit `Copy`/`Clone`
             // impls never incur an extra `Question::Adt` read (they already read `Impls` and
             // `ImplHeader` in `assemble_impls` / `step_impl`).
-            if has_explicit_adt_impl(cx, cand.d, def, cand.a, false)? {
+            if has_explicit_adt_impl(cx, cand.d, def, cand.a, None, false)? {
                 return Ok(Step::No);
             }
             let adt = cx.adt(def)?;
@@ -1019,10 +1034,14 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
             {
                 return Ok(Step::No);
             }
+            let is_copy = cx.lang(Lang::Copy)? == Some(cand.d);
+            if adt.flags.has(AdtFlags::NO_AUTO_CLONE) || (is_copy && adt.flags.has(AdtFlags::NO_AUTO_COPY)) {
+                return Ok(Step::No);
+            }
             // `Copy: Clone`: a negative `impl !Clone` also disqualifies automatic `Copy`.
-            if cx.lang(Lang::Copy)? == Some(cand.d)
+            if is_copy
                 && let Some(clone) = cx.lang(Lang::Clone)?
-                && has_explicit_adt_impl(cx, clone, def, cand.a, true)?
+                && has_explicit_adt_impl(cx, clone, def, cand.a, None, true)?
             {
                 return Ok(Step::No);
             }
@@ -1043,14 +1062,81 @@ fn step_copy_clone<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> 
     Ok(Step::Done(Certainty::Yes))
 }
 
+/// Automatic structural `Debug`, `PartialEq<Self>`, `Eq`, and `Hash` for Blaze-edition
+/// all-`pub` structs (`AdtFlags::AUTO_STRUCTURAL_PUB`), conditional on every field satisfying the
+/// trait and suppressed cleanly by explicit positive/negative impls or `#[blaze::no_auto(...)]`.
+fn step_auto_pub_structural<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Result<Step, Stop> {
+    let TyKind::Adt(def, args) = cx.kind(cand.a) else {
+        return Ok(Step::No);
+    };
+    let Some(lang) = cx.trait_def(cand.d)?.lang else {
+        return Ok(Step::No);
+    };
+    let rhs_self = (lang == Lang::PartialEq).then_some(cand.a);
+    // Check explicit positive/negative impls first so ADTs with explicit impls win without
+    // ambiguity and without an extra `Question::Adt` read. For `PartialEq`, only impls whose
+    // `Rhs` matches `Self` disqualify the auto `PartialEq<Self>` candidate (heterogeneous
+    // `impl PartialEq<Other> for S` leaves `S: PartialEq<S>` intact).
+    if has_explicit_adt_impl(cx, cand.d, def, cand.a, rhs_self, false)? {
+        return Ok(Step::No);
+    }
+    let adt = cx.adt(def)?;
+    if !adt.flags.has(AdtFlags::STRUCT) || !adt.flags.has(AdtFlags::AUTO_STRUCTURAL_PUB) {
+        return Ok(Step::No);
+    }
+    let suppressed = match lang {
+        Lang::Debug => adt.flags.has(AdtFlags::NO_AUTO_DEBUG),
+        Lang::PartialEq => adt.flags.has(AdtFlags::NO_AUTO_PARTIAL_EQ),
+        Lang::Eq => adt.flags.has(AdtFlags::NO_AUTO_EQ),
+        Lang::Hash => adt.flags.has(AdtFlags::NO_AUTO_HASH),
+        _ => return Ok(Step::No),
+    };
+    if suppressed {
+        return Ok(Step::No);
+    }
+    if lang == Lang::PartialEq {
+        let goal_args = tuple_list(cx, cand.b)?;
+        if goal_args.len != 2 {
+            return Err(malformed());
+        }
+        let rhs = cx.arg(goal_args, 1);
+        if !cx.eq(cand.a, rhs)? {
+            return Ok(Step::No);
+        }
+    }
+    // `Eq: PartialEq<Self>`: enforce the supertrait so `#[blaze::no_auto(PartialEq)]` or
+    // `impl !PartialEq for S` also prevents automatic `Eq`, while an explicit `impl PartialEq`
+    // still satisfies the supertrait.
+    if lang == Lang::Eq
+        && let Some(peq) = cx.lang(Lang::PartialEq)?
+    {
+        let p = trait_pred(cx, peq, &[cand.a, cand.a])?;
+        cx.add(GoalSource::ImplWhereBound, p);
+    }
+    let mut tys = Vec::new_in(cx.alloc);
+    adt_fields(cx, def, args, &mut tys)?;
+    if lang == Lang::PartialEq {
+        for &ft in tys.iter() {
+            let p = trait_pred(cx, cand.d, &[ft, ft])?;
+            cx.add(GoalSource::ImplWhereBound, p);
+        }
+    } else {
+        add_constituent_goals(cx, cand.d, &tys)?;
+    }
+    Ok(Step::Done(Certainty::Yes))
+}
+
 /// Whether `trait_` has any non-reservation explicit impl (or, when `negative_only`, any negative
-/// impl) whose self type relates with `self_ty` (an `Adt(def, _)`): disqualifies automatic
-/// `AUTO_COPY_PUB` so explicit positive impls win without ambiguity and negative impls reject.
+/// impl) whose self type relates with `self_ty` (an `Adt(def, _)`), and when `rhs_ty` is `Some`
+/// whose second trait arg (`Rhs`, for `PartialEq`) also relates with `rhs_ty`: disqualifies
+/// automatic `AUTO_COPY_PUB` / `AUTO_STRUCTURAL_PUB` so explicit positive impls win without
+/// ambiguity and negative impls reject.
 fn has_explicit_adt_impl<T: Tys, F: Facts>(
     cx: &mut Cx<'_, '_, T, F>,
     trait_: Def,
     def: Def,
     self_ty: Ty,
+    rhs_ty: Option<Ty>,
     negative_only: bool,
 ) -> Result<bool, Stop> {
     let set = cx.impls(trait_, Shape::Adt(def))?;
@@ -1064,7 +1150,8 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
         if !relevant_polarity {
             continue;
         }
-        if h.args.len == 0 {
+        let min_args = if rhs_ty.is_some() { 2 } else { 1 };
+        if h.args.len < min_args {
             return Err(malformed());
         }
         let start = usize::try_from(h.args.start).map_err(|_| malformed())?;
@@ -1076,9 +1163,13 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
             return Err(malformed());
         };
         match sk {
-            TyKind::Param(_) => return Ok(true),
+            TyKind::Param(_) => {
+                if rhs_ty.is_none() {
+                    return Ok(true);
+                }
+            }
             TyKind::Adt(hd, hl) if hd == def => {
-                if portable_adt_all_distinct_params(h.portable, hl)? {
+                if rhs_ty.is_none() && portable_adt_all_distinct_params(h.portable, hl)? {
                     return Ok(true);
                 }
             }
@@ -1089,7 +1180,17 @@ fn has_explicit_adt_impl<T: Tys, F: Facts>(
         let matched = (|| -> Result<bool, Stop> {
             let impl_args = cx.fresh_impl_args_of(imp, &h)?;
             let hdr_self = cx.import(h.portable, s, impl_args)?;
-            cx.eq(self_ty, hdr_self)
+            if !cx.eq(self_ty, hdr_self)? {
+                return Ok(false);
+            }
+            if let Some(rhs) = rhs_ty {
+                let Some(&r) = h.portable.lists.get(start + 1) else {
+                    return Err(malformed());
+                };
+                let hdr_rhs = cx.import(h.portable, r, impl_args)?;
+                return cx.eq(rhs, hdr_rhs);
+            }
+            Ok(true)
         })();
         cx.added.truncate(added);
         cx.tys.rollback_to(snap);

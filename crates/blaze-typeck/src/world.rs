@@ -824,6 +824,21 @@ impl TypeAttrs {
     /// `#[repr(wire)]` on a struct: deterministic little-endian wire layout (bit-packed when
     /// carrying arbitrary bit-width integer fields). Bit 56.
     pub const WIRE: u64 = 1 << 56;
+    /// Blaze edition: all-`pub` struct eligible for automatic structural `Debug`, `PartialEq`,
+    /// `Eq`, and `Hash` (`blaze_solve::facts::AdtFlags::AUTO_STRUCTURAL_PUB`). Bit 57.
+    pub const AUTO_STRUCTURAL_PUB: u64 = 1 << 57;
+    /// `#[blaze::no_auto(Debug)]` / `#[no_auto(Debug)]`. Bit 58.
+    pub const NO_AUTO_DEBUG: u64 = 1 << 58;
+    /// `#[blaze::no_auto(PartialEq)]` / `#[no_auto(PartialEq)]`. Bit 59.
+    pub const NO_AUTO_PARTIAL_EQ: u64 = 1 << 59;
+    /// `#[blaze::no_auto(Eq)]` / `#[no_auto(Eq)]`. Bit 60.
+    pub const NO_AUTO_EQ: u64 = 1 << 60;
+    /// `#[blaze::no_auto(Hash)]` / `#[no_auto(Hash)]`. Bit 61.
+    pub const NO_AUTO_HASH: u64 = 1 << 61;
+    /// `#[blaze::no_auto(Clone)]` / `#[no_auto(Clone)]`. Bit 62.
+    pub const NO_AUTO_CLONE: u64 = 1 << 62;
+    /// `#[blaze::no_auto(Copy)]` / `#[no_auto(Copy)]`. Bit 63.
+    pub const NO_AUTO_COPY: u64 = 1 << 63;
 
     /// Whether this item carries `#[repr(C)]`.
     pub const fn is_repr_c(self) -> bool {
