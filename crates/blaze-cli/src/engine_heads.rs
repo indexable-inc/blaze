@@ -1089,6 +1089,7 @@ impl HeadsStage {
         heads_snaps: &'l crate::front_load::HeadsSnaps,
         heads_lazy: &mut Option<crate::front_load::ScopeRecords<'l>>,
         once: &crate::engine_heads_once::HeadsOnce,
+        outline_mode: crate::engine_body_plan::OutlineReachMode,
     ) -> Result<(), CliError> {
         let cx = cx.span("engine: the heads phase");
         let snapshot_owner = store.snapshot()?.ok_or_else(|| CliError::Text { what: "the Heads stage needs a committed store snapshot for expansion text (engine_heads.rs)" })?;
@@ -1180,7 +1181,7 @@ impl HeadsStage {
         let mut phase_subjects: SVec<'p, Subject> = SVec::new_in(at_phase);
         let mut loaded_prefixes: SVec<'p, [u8; 8]> = SVec::new_in(at_phase);
         let done_before_items = buffer.done.len();
-        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, outline_paths, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes)?;
+        let closed_worked = self.run_items(&cx, store, read, handles, kept, shelf, &items, view, buffer, times, alloc, at_phase, frame, snapshot, &snapshot_owner, &mut scope_cache, &closed_jobs, at_cells, lazy_snap, heads_lazy, once, outline_paths, &mut subject_entries, &mut phase_subjects, &mut loaded_prefixes, outline_mode)?;
         let done_after_items = buffer.done.len();
         if tasks.is_empty() {
             if !prev_deltas.is_empty() {
@@ -4805,6 +4806,7 @@ impl HeadsStage {
         subject_entries: &mut SubjectEntries<'p>,
         subjects: &mut SVec<'p, Subject>,
         loaded_subjects: &mut SVec<'p, [u8; 8]>,
+        outline_mode: crate::engine_body_plan::OutlineReachMode,
     ) -> Result<SVec<'p, ClosedWorked<'p>>, CliError> {
         let heap = handles.env.heap;
         let g = heap.alloc();
@@ -4900,7 +4902,7 @@ impl HeadsStage {
         // twin) while keeping unchanged in-scope `BodyCheck` cells standing.
         let mut scoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
         let mut unscoped_members: Vec<(usize, usize), &Frame> = Vec::new_in(frame);
-        let mut unique_roots: Vec<(Name, bool), &Frame> = Vec::new_in(frame);
+        let mut unique_roots: Vec<(Name, Option<crate::engine_body_plan::OutlineReachMode>), &Frame> = Vec::new_in(frame);
         let mut reached_root_index: blaze_hash::Map<Name, usize, blaze_hash::FixedState, &Frame> =
             blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc: frame, capacity: None });
         for member in (0..CrateGraph::len(&list)).filter(|at| list.member(*at) && handles.scoped.is_none_or(|s| s.allows(*at))) {
@@ -4910,7 +4912,7 @@ impl HeadsStage {
                 Some(idx) => idx,
                 None => {
                     let idx = unique_roots.len();
-                    unique_roots.push((root_name, true));
+                    unique_roots.push((root_name, Some(outline_mode)));
                     reached_root_index.insert(root_name, idx);
                     idx
                 }
@@ -4928,7 +4930,7 @@ impl HeadsStage {
                             continue;
                         }
                         let idx = unique_roots.len();
-                        unique_roots.push((root_name, false));
+                        unique_roots.push((root_name, None));
                         reached_root_index.insert(root_name, idx);
                         idx
                     }
@@ -4951,24 +4953,32 @@ impl HeadsStage {
                 running.push(scope.may_overlap("engine heads: reached roots", bstd::mem::TASK_FRAME, move |_cx: &Cx| {
                     let local_g = heap.alloc();
                     let mut out: SVec<'p, Result<(SVec<'p, Name>, bool), crate::engine_body_plan::Unoutlined>> = SVec::with_capacity_in(chunk.len(), at_phase);
-                    for &(root_name, required) in chunk.iter() {
-                        match crate::engine_body_plan::reached(outlined_ref, root_name, local_g) {
-                            Ok(reach) => {
-                                let reaches_any = if task_files_slice.len() <= reach.len() {
-                                    task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())
-                                } else {
-                                    reach.iter().any(|file| task_files_slice.binary_search(file).is_ok())
-                                };
-                                let mut kept_reach = SVec::new_in(at_phase);
-                                if reaches_any {
-                                    kept_reach.reserve(reach.len());
-                                    kept_reach.extend_from_slice(&reach);
+                    for &(root_name, mode) in chunk.iter() {
+                        let reach_opt = match mode {
+                            Some(reach_mode) => match crate::engine_body_plan::reached_in_mode(outlined_ref, root_name, reach_mode, local_g) {
+                                Ok(reach) => reach,
+                                Err(err) => {
+                                    out.push(Err(err));
+                                    continue;
                                 }
-                                out.push(Ok((kept_reach, reaches_any)));
-                            }
-                            Err(_) if !required => out.push(Ok((SVec::new_in(at_phase), false))),
-                            Err(err) => out.push(Err(err)),
+                            },
+                            None => crate::engine_body_plan::reached(outlined_ref, root_name, local_g).ok(),
+                        };
+                        let Some(reach) = reach_opt else {
+                            out.push(Ok((SVec::new_in(at_phase), false)));
+                            continue;
+                        };
+                        let reaches_any = if task_files_slice.len() <= reach.len() {
+                            task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())
+                        } else {
+                            reach.iter().any(|file| task_files_slice.binary_search(file).is_ok())
+                        };
+                        let mut kept_reach = SVec::new_in(at_phase);
+                        if reaches_any {
+                            kept_reach.reserve(reach.len());
+                            kept_reach.extend_from_slice(&reach);
                         }
+                        out.push(Ok((kept_reach, reaches_any)));
                     }
                     Ok::<_, Infallible>(out)
                 }));
@@ -5000,14 +5010,15 @@ impl HeadsStage {
                 return Err(EngineCheckError::Unoutlined(err).into());
             }
         } else {
-            for &(root_name, required) in unique_roots.iter() {
-                let reach = match crate::engine_body_plan::reached(outlined_ref, root_name, g) {
-                    Ok(reach) => reach,
-                    Err(_) if !required => {
-                        reached_roots.push((SVec::new_in(at_phase), false));
-                        continue;
-                    }
-                    Err(err) => return Err(EngineCheckError::Unoutlined(err).into()),
+            for &(root_name, mode) in unique_roots.iter() {
+                let reach_opt = match mode {
+                    Some(reach_mode) => crate::engine_body_plan::reached_in_mode(outlined_ref, root_name, reach_mode, g)
+                        .map_err(EngineCheckError::Unoutlined)?,
+                    None => crate::engine_body_plan::reached(outlined_ref, root_name, g).ok(),
+                };
+                let Some(reach) = reach_opt else {
+                    reached_roots.push((SVec::new_in(at_phase), false));
+                    continue;
                 };
                 let reaches_any = if task_files_slice.len() <= reach.len() {
                     task_files_slice.iter().any(|file| reach.binary_search(file).is_ok())

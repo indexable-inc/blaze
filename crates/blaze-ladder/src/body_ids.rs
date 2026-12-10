@@ -1646,6 +1646,9 @@ pub struct Walk<'a> {
     /// Rows expanded in `O(deg)` directly from [`WalkEdgeCache`] via
     /// [`Walk::begin_from_cached_edges`] without decoding stored entries or verifying read lists.
     edge_cache_hits: usize,
+    /// Placed rows whose verified content key was absent from `store` during [`Walk::step_placed`]
+    /// (e.g. evicted by disk-cap GC) and returned [`PlacedStep::Evicted`] for clean recomputation.
+    placed_evictions: u64,
     /// [`Counts::first_moved`].
     first_moved: Option<(ItemKey, Verdict)>,
 }
@@ -1694,6 +1697,20 @@ impl<'a> Scratch<'a> {
     }
 }
 
+/// Outcome of [`Walk::step_placed`]: either the placed row's verified content entry was found
+/// in `store` and its declared edges were expanded into the walk, or the entry was absent
+/// (e.g. evicted under disk-cap GC) and the row remains [`How::Waiting`] so the caller can drop
+/// the stale placed entry and recompute it cleanly via [`Walk::one`] / [`Walk::begin`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlacedStep {
+    /// Entry was present in `store` (or the row was already [`How::Done`]); its declared edges
+    /// are reached in the walk.
+    Stepped(Stepped),
+    /// Entry was absent from `store` (CAS cache miss); the row stays [`How::Waiting`] so the
+    /// caller can self-heal by recomputing it cleanly instead of wedging the store.
+    Evicted { key: CodeKey },
+}
+
 /// What one step ([`Walk::one`]) holds for its row.
 #[derive(Clone, Copy, Debug)]
 pub struct One<'w> {
@@ -1719,6 +1736,7 @@ impl<'a> Walk<'a> {
             verified: 0,
             stale_reads: 0,
             edge_cache_hits: 0,
+            placed_evictions: 0,
             first_moved: None,
         }
     }
@@ -1727,6 +1745,12 @@ impl<'a> Walk<'a> {
     /// [`Walk::begin_from_cached_edges`] with zero entry decoding and zero `verify_keyed` calls.
     pub fn edge_cache_hits(&self) -> usize {
         self.edge_cache_hits
+    }
+
+    /// Number of placed rows whose verified content key was absent from `store` during
+    /// [`Walk::step_placed`] and returned [`PlacedStep::Evicted`] for clean recomputation.
+    pub fn placed_evictions(&self) -> u64 {
+        self.placed_evictions
     }
 
     /// The crate's `#![recursion_limit]` (rustc's limit on how deep one item instantiates
@@ -2111,6 +2135,12 @@ impl<'a> Walk<'a> {
     /// (e.g. a placed `TodayGroup` or boot-image overlay row, Rule 74 `verify-once`): reads ONLY
     /// the entry's declared edges from `Walk::found(store, key)` and expands them into `self` with
     /// **zero** key recomputation and **zero** `Make::verify` calls.
+    ///
+    /// If `key` is absent from `store` (a CAS cache miss, e.g. evicted under disk-cap GC), increments
+    /// [`Walk::placed_evictions`] and returns `Ok(PlacedStep::Evicted { key })` while leaving `row`
+    /// in [`How::Waiting`] so the caller can self-heal by recomputing it via [`Walk::one`] instead
+    /// of permanently wedging the store. Real store I/O or corruption errors still propagate as
+    /// `Err(WalkError::Store(_))`.
     pub fn step_placed<E>(
         &mut self,
         row: usize,
@@ -2119,9 +2149,9 @@ impl<'a> Walk<'a> {
         form: &dyn Form,
         most: usize,
         scratch: &mut Scratch<'a>,
-    ) -> Result<Stepped, WalkError<E>> {
+    ) -> Result<PlacedStep, WalkError<E>> {
         match self.rows.how().get(row).copied() {
-            Some(How::Done(stepped)) => return Ok(stepped),
+            Some(How::Done(stepped)) => return Ok(PlacedStep::Stepped(stepped)),
             Some(How::Making) => {
                 let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
                 return Err(WalkError::Making { tabled });
@@ -2129,18 +2159,16 @@ impl<'a> Walk<'a> {
             Some(How::Waiting) | None => {}
         }
         let tabled = self.rows.tabled().get(row).copied().unwrap_or(ItemKey(0));
-        let (under, bytes) = Walk::found(store, key)
-            .map_err(WalkError::Store)?
-            .ok_or(WalkError::Store(StoreError::Failed {
-                key,
-                what: "a placed row's verified content key has no entry in the store",
-            }))?;
+        let Some((under, bytes)) = Walk::found(store, key).map_err(WalkError::Store)? else {
+            self.placed_evictions = self.placed_evictions.saturating_add(1);
+            return Ok(PlacedStep::Evicted { key });
+        };
         scratch.declared.clear();
         form.declared(bytes, &mut scratch.declared)
             .map_err(|why| WalkError::Entry { tabled, found: true, why })?;
         let stepped = Stepped::Found(under);
         self.reach_declared(row, stepped, most, &scratch.declared)?;
-        Ok(stepped)
+        Ok(PlacedStep::Stepped(stepped))
     }
 
     /// Incremental [`Walk::begin`] accelerated by a [`WalkEdgeCache`]: when row `row` is keyed,
@@ -4187,6 +4215,132 @@ mod tests {
             assert_eq!(walk.edge_cache_hits(), 4, "4 unchanged rows must expand straight from WalkEdgeCache");
             assert_eq!(model.inner.calls, 1, "only edited LEAF must rebuild");
             assert_eq!(model.verify_calls, 0, "zero verify_keyed calls on unchanged rows");
+        }
+    }
+
+    /// Causal regression test (rule 23) for `Walk::step_placed` on an evicted CAS content key:
+    ///
+    /// 1. Cold run populates `store` and records `MAIN`'s verified content key.
+    /// 2. Control: with the entry present, `step_placed` returns `PlacedStep::Stepped(Found(_))`
+    ///    with `placed_evictions() == 0` and expands `MAIN`'s callees.
+    /// 3. Eviction: simulating disk-cap GC removing `MAIN`'s content key from `store`,
+    ///    `step_placed` returns `Ok(PlacedStep::Evicted { key })` (never wedging with
+    ///    `Err(StoreError::Failed)`), increments `placed_evictions() == 1`, and leaves row 0 in
+    ///    `How::Waiting`.
+    /// 4. Recovery: recomputing row 0 via `Walk::one` restores the missing entry into `store`,
+    ///    expands all callees, completes the entire 5-instance walk cleanly, and a subsequent
+    ///    `step_placed` hits the restored entry with `placed_evictions() == 0`.
+    #[test]
+    fn step_placed_recovers_from_evicted_content_key_by_recomputing() {
+        struct EvictableStore<'a> {
+            inner: MemoryStore<'a>,
+            evicted: Option<CodeKey>,
+        }
+        impl CodeStore for EvictableStore<'_> {
+            fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, StoreError> {
+                if self.evicted == Some(key) {
+                    return Ok(None);
+                }
+                self.inner.get(key)
+            }
+            fn put(&mut self, class: CodeClass, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+                if self.evicted == Some(key) {
+                    self.evicted = None;
+                }
+                self.inner.put(class, key, bytes)
+            }
+            fn pointed(&self, key: CodeKey) -> Result<Option<CodeKey>, StoreError> {
+                let target = self.inner.pointed(key)?;
+                if target.is_some() && target == self.evicted {
+                    return Ok(None);
+                }
+                Ok(target)
+            }
+            fn point(&mut self, class: CodeClass, key: CodeKey, content: CodeKey) -> Result<(), StoreError> {
+                if self.evicted == Some(content) {
+                    self.evicted = None;
+                }
+                self.inner.point(class, key, content)
+            }
+        }
+
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let producer = blaze_ids::producer::Producers::for_tests(b"step_placed eviction recovery").get::<CodeBuilder>();
+        let bld = builder();
+        let ids = Ids::new([0, 0]);
+        let entry = name_of(MAIN, None, alloc);
+
+        let mut store = EvictableStore { inner: MemoryStore::new_in(alloc), evicted: None };
+
+        // 1. Cold run populates `store` and captures `MAIN`'s verified content key.
+        let main_content_key = {
+            let mut walk = Walk::new_in(alloc);
+            let mut model = Model { alloc, calls: 0 };
+            walk.run((ItemKey(MAIN), &entry), &ids, &mut store, &bld, &producer, &mut model, &Toy, 64)
+                .expect("cold walk");
+            assert_eq!(walk.len(), 5);
+            walk.key(0).expect("MAIN has a verified content key")
+        };
+
+        // 2. Control: with `main_content_key` present, `step_placed` expands `MAIN`'s callees.
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut scratch = Scratch::new_in(alloc);
+            let root = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            let outcome = walk
+                .step_placed::<NameError>(root, main_content_key, &store, &Toy, 64, &mut scratch)
+                .expect("step_placed hit");
+            assert_eq!(outcome, PlacedStep::Stepped(Stepped::Found(main_content_key)));
+            assert_eq!(walk.placed_evictions(), 0);
+            assert!(walk.len() > 1, "step_placed expands MAIN's declared callees");
+        }
+
+        // 3. Evict `main_content_key` from `store` (simulating disk-cap GC).
+        store.evicted = Some(main_content_key);
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut model = Model { alloc, calls: 0 };
+            let mut scratch = Scratch::new_in(alloc);
+            let root = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            let outcome = walk
+                .step_placed::<NameError>(root, main_content_key, &store, &Toy, 64, &mut scratch)
+                .expect("evicted placed key must NOT abort with WalkError::Store");
+            assert_eq!(outcome, PlacedStep::Evicted { key: main_content_key });
+            assert_eq!(walk.placed_evictions(), 1, "eviction counter must be incremented");
+            assert_eq!(walk.how(root), How::Waiting, "evicted row stays Waiting for clean recomputation");
+
+            // 4. Self-heal by recomputing row 0 via `Walk::one`, then finish the walk cleanly!
+            let stepped = walk
+                .one(root, &ids, &mut store, &bld, &producer, &mut model, &GRANT, &Toy, 64, &mut scratch)
+                .expect("recompute evicted placed row")
+                .stepped;
+            assert_eq!(stepped, Stepped::Made(main_content_key));
+            assert_eq!(model.calls, 1, "only the evicted row recomputed");
+            assert!(walk.len() > 1, "recomputed row expands callees");
+            let mut at = 1usize;
+            while at < walk.len() {
+                if walk.how(at) == How::Waiting {
+                    walk.one(at, &ids, &mut store, &bld, &producer, &mut model, &GRANT, &Toy, 64, &mut scratch)
+                        .expect("finish remaining cached rows");
+                }
+                at += 1;
+            }
+            assert_eq!(walk.len(), 5, "entire walk completes cleanly after self-healing");
+            assert_eq!(model.calls, 1, "all 4 non-evicted callees remained cache hits");
+        }
+
+        // 5. Next run: `main_content_key` is restored in `store`, so `step_placed` hits again!
+        {
+            let mut walk = Walk::new_in(alloc);
+            let mut scratch = Scratch::new_in(alloc);
+            let root = walk.root::<NameError>((ItemKey(MAIN), &entry), 64).expect("root");
+            let outcome = walk
+                .step_placed::<NameError>(root, main_content_key, &store, &Toy, 64, &mut scratch)
+                .expect("step_placed hits restored key");
+            assert_eq!(outcome, PlacedStep::Stepped(Stepped::Found(main_content_key)));
+            assert_eq!(walk.placed_evictions(), 0);
         }
     }
 }

@@ -14154,7 +14154,7 @@ fn read_needed<'h>(
     outlined.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     let mut unread_files: SVec<'h, Name> = SVec::new_in(alloc);
     for ((want, _, _), was_taken) in deferred.iter().zip(taken.iter()) {
-        if !*was_taken {
+        if !*was_taken && outlined.binary_search_by(|one| one.name.cmp(&want.name)).is_err() {
             unread_files.push(want.name);
         }
     }
@@ -14162,7 +14162,7 @@ fn read_needed<'h>(
         let mut out: SVec<'h, Name> = SVec::new_in(alloc);
         if let Some(last) = last_lines {
             for ((want, _, flags), was_taken) in deferred.iter().zip(taken.iter()) {
-                if *was_taken {
+                if *was_taken || outlined.binary_search_by(|one| one.name.cmp(&want.name)).is_ok() {
                     continue;
                 }
                 let slot = slot_str(want.slot, Some(want.name), "read_needed")?;
@@ -14379,19 +14379,6 @@ fn ready_pre_heads<'f, 'r, 'm>(
         }
     }
 
-    let handles = crate::engine_bodies::Handles {
-        root,
-        env,
-        graph,
-        names: names_inputs,
-        outlined: &outlined[..],
-        workers,
-        clock: phases.clock(),
-        board,
-        tool: body_tool,
-        scoped,
-    };
-
     for _wave in 0..MAX_READY_HEAD_WAVES {
         let mut wave_tasks: SVec<'r, Task> = SVec::new_in(alloc);
         for task in entering_tasks.iter() {
@@ -14403,6 +14390,68 @@ fn ready_pre_heads<'f, 'r, 'm>(
         }
         if wave_tasks.is_empty() {
             break;
+        }
+        // Ensure every entering `Signature` task file and the complete transitive module tree of
+        // every member unit whose `BLZMEMB` reach includes that file are loaded into `outlined`
+        // before `heads.run_phase` runs (covers both `stands_below` members on wave 0 and
+        // deferred downstream crates woken on wave 1+, while keeping untouched standing siblings
+        // deferred so `OutlineReachMode::PartialReady` skips them in O(1)).
+        if slots.is_some()
+            && !deferred.is_empty()
+            && let (Some(followed_ref), Some(root_dir)) = (followed, last_root)
+        {
+            let g = heap.alloc();
+            let mut wave_sig_files: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+            for task in wave_tasks.iter() {
+                if task.planned.name.kind == Kind::Signature && task.planned.file.kind == Kind::FileItems {
+                    wave_sig_files.push(task.planned.file);
+                }
+            }
+            wave_sig_files.sort_unstable();
+            wave_sig_files.dedup();
+            if !wave_sig_files.is_empty() {
+                let mut wave_closed: Vec<Name, blaze_own::Alloc<'static>> = Vec::new_in(g);
+                if let Some(reach) = bodies.reach() {
+                    reach.roots_reaching(wave_sig_files.as_slice(), &mut wave_closed);
+                }
+                let before_len = outlined.len();
+                let start_ans = stored.answer();
+                let kept_read = Kept { slots: &[], answer: &start_ans, records, stored: Some(stored), tools, read: core::sync::atomic::AtomicU32::new(0) };
+                let unread = read_needed(
+                    cx,
+                    root,
+                    stamps,
+                    &kept_read,
+                    store,
+                    deferred,
+                    followed_ref,
+                    root_dir,
+                    last_lines,
+                    (wave_closed.as_slice(), wave_sig_files.as_slice()),
+                    true,
+                    outlined,
+                    file_counts,
+                    workers,
+                    Some(lint_rules),
+                    alloc,
+                )?;
+                if outlined.len() > before_len {
+                    let mut unread_files: Vec<Name, blaze_own::Alloc<'static>> = Vec::with_capacity_in(unread.files.len(), g);
+                    unread_files.extend_from_slice(&unread.files);
+                    let has_body_tasks = entering_tasks.iter().any(|task| task.planned.name.kind == Kind::BodyCheck);
+                    let mut unread_digests: blaze_own::Vec<(blaze_own::String<SharedAlloc<'static>>, blaze_ids::ContentId), SharedAlloc<'static>> = blaze_own::Vec::new_in(heap.shared());
+                    if !unread_files.is_empty() && has_body_tasks {
+                        for row in followed_ref.now.rows.iter() {
+                            if row.kind == crate::sweep::LeafKind::Slot && !row.absent() {
+                                unread_digests.push((blaze_own::String::from_str_in(followed_ref.now.path(row), heap.shared()), row.id));
+                            }
+                        }
+                        unread_digests.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+                    }
+                    bodies.unread_outlines(unread_files, (!unread_digests.is_empty()).then(|| blaze_own::Arc::new_in(unread_digests, heap.shared())));
+                    *unread_notes = unread.notes;
+                }
+            }
         }
         // Build a scoped pre-engine holding today's edited `FileItems` + `Given` + already-run
         // heads so `wave_engine.view()` serves exact fresh cells beside all standing rows.
@@ -14476,6 +14525,18 @@ fn ready_pre_heads<'f, 'r, 'm>(
                 _ => break,
             }
         }
+        let handles = crate::engine_bodies::Handles {
+            root,
+            env,
+            graph,
+            names: names_inputs,
+            outlined: &outlined[..],
+            workers,
+            clock: phases.clock(),
+            board,
+            tool: body_tool,
+            scoped,
+        };
         let crate::engine_bodies::BodiesStage { kept, shelf, .. } = &mut *bodies;
         let mut head_buf = Buffer::new_in(alloc);
         heads.run_phase(
@@ -14495,7 +14556,9 @@ fn ready_pre_heads<'f, 'r, 'm>(
             &heads_snaps,
             &mut heads_lazy,
             &heads_once,
+            crate::engine_body_plan::OutlineReachMode::PartialReady,
         )?;
+        drop(handles);
         if let Some(&name) = names_missing.get() {
             return Err(EngineCheckError::MissingRecord { name }.into());
         }
@@ -14580,7 +14643,6 @@ fn ready_pre_heads<'f, 'r, 'm>(
     heads.finish_once(heads_once.counts(), heads_once.put_keys(), heap.shared());
     drop(heads_once);
     heads.release_construction(store.snapshot()?, heap.alloc());
-    drop(handles);
     pre_heads.sort_unstable_by_key(|one| one.done.name);
     let row = mem.end();
     board.phase_mem(row.stage, phase_mem.add(row));
@@ -15015,7 +15077,7 @@ where
             }
         }
     }
-    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once)
+    rq.heads.run_phase(cx, &mut *store, &mut *read, &handles, kept, shelf, entered, engine.view(), &mut rq.buffers[0], &mut *rq.times, alloc, at_phase, frame, heads_snaps, heads_lazy, once, crate::engine_body_plan::OutlineReachMode::Complete)
 }
 
 /// The phase's records to the store, sorted by key, committed before the next phase reads
