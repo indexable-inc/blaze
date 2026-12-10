@@ -326,7 +326,7 @@ impl<'u, 't> View<'u, 't> {
     }
 
     /// An identifier as a path segment, including raw identifier spellings.
-    fn path_ident(&self, i: usize) -> Option<&'u str> {
+    pub(crate) fn path_ident(&self, i: usize) -> Option<&'u str> {
         match self.kind(i) {
             Some(K::Ident) => Some(self.str_at(i)),
             Some(K::Raw) => self.str_at(i).strip_prefix("r#").or_else(|| self.str_at(i).strip_prefix("k#")),
