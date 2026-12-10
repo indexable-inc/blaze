@@ -249,6 +249,8 @@ static MbPrimKind parse_prim_name(MbStr s) {
     if (mb_str_eq_cstr(s, "i64")) { return MB_PRIM_I64; }
     if (mb_str_eq_cstr(s, "i128")) { return MB_PRIM_I128; }
     if (mb_str_eq_cstr(s, "isize")) { return MB_PRIM_ISIZE; }
+    if (mb_str_eq_cstr(s, "f32")) { return MB_PRIM_F32; }
+    if (mb_str_eq_cstr(s, "f64")) { return MB_PRIM_F64; }
     if (mb_str_eq_cstr(s, "char")) { return MB_PRIM_CHAR; }
     if (mb_str_eq_cstr(s, "str")) { return MB_PRIM_STR; }
     return MB_PRIM_NONE;
@@ -349,13 +351,8 @@ static bool parse_outer_attrs(MbParser *p, bool *out_cfg_test) {
             p_peek(p, 1u)->kind == MB_TOK_IDENT &&
             mb_str_eq_cstr(p_peek(p, 1u)->text, "cfg") &&
             p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
-            const MbToken *arg = p_peek(p, 3u);
-            if (arg->kind == MB_TOK_IDENT && mb_str_eq_cstr(arg->text, "test")) {
-                *out_cfg_test = true;
-            } else if (arg->kind == MB_TOK_IDENT && mb_str_eq_cstr(arg->text, "all") &&
-                       p_peek(p, 4u)->kind == MB_TOK_LPAREN &&
-                       p_peek(p, 5u)->kind == MB_TOK_IDENT &&
-                       mb_str_eq_cstr(p_peek(p, 5u)->text, "test")) {
+            size_t cfg_pos = p->pos + 3u;
+            if (!mb_eval_cfg_tokens(p->tokens, p->token_count, &cfg_pos)) {
                 *out_cfg_test = true;
             }
         }
@@ -429,17 +426,42 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
             }
             continue;
         }
-        /* Skip const-generic literal/block args like `read_le_array::<2>` or `Foo::<{ N + 1 }>` */
+        /* Const-generic literal args like `read_le_array::<2>` or `Phf::<32, 8, true>` */
         if (p_at(p, MB_TOK_INT) || p_at(p, MB_TOK_KW_TRUE) || p_at(p, MB_TOK_KW_FALSE)) {
-            (void)p_advance(p);
+            const MbToken *ctok = p_advance(p);
+            MbType *ct = alloc_type(p, MB_TY_CONST_VAL, ctok->span);
+            if (ctok->kind == MB_TOK_INT) {
+                ct->array_len = ctok->int_val;
+                ct->const_is_bool = false;
+                ct->prim = MB_PRIM_USIZE;
+            } else {
+                ct->array_len = (ctok->kind == MB_TOK_KW_TRUE) ? 1u : 0u;
+                ct->const_is_bool = true;
+                ct->prim = MB_PRIM_BOOL;
+            }
+            if (!vec_push(&args, &ct)) {
+                vec_free(&args);
+                p_error(p, ctok->span, "out of memory");
+                return false;
+            }
             if (!p_eat(p, MB_TOK_COMMA)) {
                 break;
             }
             continue;
         }
         if (p_at(p, MB_TOK_LBRACE)) {
+            MbSpan bsp = p_cur(p)->span;
+            MbType *ct;
             if (!skip_balanced(p, MB_TOK_LBRACE, MB_TOK_RBRACE)) {
                 vec_free(&args);
+                return false;
+            }
+            ct = alloc_type(p, MB_TY_CONST_VAL, bsp);
+            ct->array_len = 0u;
+            ct->prim = MB_PRIM_USIZE;
+            if (!vec_push(&args, &ct)) {
+                vec_free(&args);
+                p_error(p, bsp, "out of memory");
                 return false;
             }
             if (!p_eat(p, MB_TOK_COMMA)) {
@@ -581,10 +603,14 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
             MbGenericParam gp;
             memset(&gp, 0, sizeof(gp));
             if (p_eat(p, MB_TOK_KW_CONST)) {
-                /* Skip const generic param `const N: usize [= default]` */
-                MbStr cname;
-                if (!p_expect_ident(p, &cname, &gp.span) || !p_expect(p, MB_TOK_COLON) ||
-                    parse_type(p) == NULL) {
+                /* Const generic param `const N: usize [= default]` */
+                gp.is_const = true;
+                if (!p_expect_ident(p, &gp.name, &gp.span) || !p_expect(p, MB_TOK_COLON)) {
+                    vec_free(&params);
+                    return false;
+                }
+                gp.const_ty = parse_type(p);
+                if (gp.const_ty == NULL) {
                     vec_free(&params);
                     return false;
                 }
@@ -594,6 +620,11 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
                         vec_free(&params);
                         return false;
                     }
+                }
+                if (!vec_push(&params, &gp)) {
+                    vec_free(&params);
+                    p_error(p, gp.span, "out of memory");
+                    return false;
                 }
                 if (!p_eat(p, MB_TOK_COMMA)) { break; }
                 continue;
@@ -1997,6 +2028,20 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         return e;
     }
 
+    if (tok->kind == MB_TOK_FLOAT) {
+        MbExpr *e = alloc_expr(p, MB_EXPR_FLOAT, tok->span);
+        e->str_val = tok->str_val;
+        if (tok->int_suffix.len > 0u) {
+            e->int_suffix = parse_prim_name(tok->int_suffix);
+            if (e->int_suffix != MB_PRIM_F32 && e->int_suffix != MB_PRIM_F64) {
+                p_error(p, tok->span, "invalid float literal suffix");
+                return NULL;
+            }
+        }
+        (void)p_advance(p);
+        return e;
+    }
+
     if (tok->kind == MB_TOK_KW_TRUE || tok->kind == MB_TOK_KW_FALSE) {
         MbExpr *e = alloc_expr(p, MB_EXPR_BOOL, tok->span);
         e->bool_val = (tok->kind == MB_TOK_KW_TRUE);
@@ -2007,6 +2052,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
     if (tok->kind == MB_TOK_CHAR) {
         MbExpr *e = alloc_expr(p, MB_EXPR_CHAR, tok->span);
         e->char_val = (uint32_t)tok->int_val;
+        e->int_suffix = mb_str_eq_cstr(tok->int_suffix, "u8") ? MB_PRIM_U8 : MB_PRIM_CHAR;
         (void)p_advance(p);
         return e;
     }

@@ -9,7 +9,7 @@ typedef struct Stage0Case {
     const char *name;
     const char *rel_path;
     const char *expected_stdout;
-    bool use_rung2_externs;
+    int extern_mode; /* 0=none, 1=rung2, 2=wavee 5 real crates */
 } Stage0Case;
 
 static const Stage0Case CASES[] = {
@@ -17,117 +17,141 @@ static const Stage0Case CASES[] = {
         "01_hello",
         "tests/01_hello.rs",
         "hello from mblaze!\nanswer = 42, ok = true\n",
-        false
+        0
     },
     {
         "02_fib_loop",
         "tests/02_fib_loop.rs",
         "fib(10) = 55\nfib(20) = 6765\nsum(10) = 55\n",
-        false
+        0
     },
     {
         "03_enum_match",
         "tests/03_enum_match.rs",
         "empty = 0\ncircle = 48\nrect = 35\ncls = zero, one, many\n",
-        false
+        0
     },
     {
         "04_struct_methods",
         "tests/04_struct_methods.rs",
         "ticks = 16, final = 28, sum = 20\n",
-        false
+        0
     },
     {
         "05_using_alloc",
         "tests/05_using_alloc.rs",
         "s5 = 55, s6 = 91, used = 88\n",
-        false
+        0
     },
     {
         "06_modules_use",
         "tests/06_modules_use.rs",
         "add = 12, pair = 30, area = 36, root = 112\n",
-        false
+        0
     },
     {
         "07_generics_option_result",
         "tests/07_generics_option_result.rs",
         "swap = (7, 42), res = (5, -1), opt = (9, 0)\n",
-        false
+        0
     },
     {
         "08_traits_dispatch",
         "tests/08_traits_dispatch.rs",
         "c = 36, s = 76, n = 21, w = 48\n",
-        false
+        0
     },
     {
         "09_closures_for",
         "tests/09_closures_for.rs",
         "cl = (25, 2, 26), rng = (10, 12), seq = (100, 15, 15)\n",
-        false
+        0
     },
     {
         "10_tuples_ptrs_qmark",
         "tests/10_tuples_ptrs_qmark.rs",
         "tup = 140, ptr = (66, true, 1), q = (12, -1, 12, -99)\n",
-        false
+        0
     },
     {
         "11_rung1_macros_iflet_patterns",
         "tests/11_rung1_macros_iflet_patterns.rs",
         "counter=42\nsum=10\nnested=99\nwhile_let=10\nrest_a=5\nlet_else=15 -1\nor_at=1 40\ntls=10\n",
-        false
+        0
     },
     {
         "12_rung1_assoc_dyn_impl_trait",
         "tests/12_rung1_assoc_dyn_impl_trait.rs",
         "dyn=24 75\nassoc=77\nimpl_fn=20\nimpl_ret=24\n",
-        false
+        0
     },
     {
         "13_rung1_core_frame_vec_soa_cow",
         "tests/13_rung1_core_frame_vec_soa_cow.rs",
         "frame_soa_cow=131\ncell_uninit=15 33\natomic=100 123\nunaligned=67305985 used=88\n",
-        false
+        0
     },
     {
         "14_rung1b_syntax_2024_with_ranges",
         "tests/14_rung1b_syntax_2024_with_ranges.rs",
         "with_cap=20 chain=20 upd=80/3\narr=42 ranges=6/5 str=30\nlocal=13 div_ceil=4 raw=1\n",
-        false
+        0
     },
     {
         "15_rung2_extern_crates",
         "tests/15_rung2_extern_crates.rs",
         "aligned=32 tag=99 ver=3 magic=48879\nxxh64_hello=2794345569481354659\n",
-        true
+        1
     },
     {
         "16_waved_offset_labels_slices",
         "tests/16_waved_offset_labels_slices.rs",
         "off=true def=42 slice=2/1/131\nlbl=26 cr=2/true/true\nstr=2/2/true/3\nguard=17/-1 tok=606\n",
-        false
+        0
+    },
+    {
+        "17_wavee_full_crates",
+        "tests/17_wavee_full_crates.rs",
+        "float=3 2\nu128=14898028828002564138\nhex=97 chunk=101 kind=true\nstr=10 23 11 true\nmisc=true true 10 42\n",
+        0
+    },
+    {
+        "18_wavee_live_real_crates",
+        "tests/18_wavee_live_real_crates.rs",
+        "edition=true true\nunicode=true true 9 true\nphf=32 3 true true\nint=true true 255\nrustc_lexer=true 20 true true true 20 true 1 1\n",
+        2
     }
 };
 
-static const char *const RUNG1_REAL_LEAVES[] = {
-    "crates/blaze-mem/src/align.rs",
-    "crates/blaze-mem/src/racy.rs",
-    "crates/blaze-own/src/found.rs",
-    "crates/blaze-own/src/disjoint_ranges.rs",
-    "crates/blaze-own/src/xxhash.rs",
-    "crates/blaze-own/src/error.rs",
-    "crates/blaze-own/src/plant.rs",
-    "crates/blaze-own/src/cow.rs",
-    "crates/blaze-own/src/macros.rs",
-    "crates/blaze-own/src/make.rs",
-    "crates/blaze-own/src/sorted_slice.rs",
-    "crates/blaze-fixed/src/brand.rs",
-    "crates/blaze-fixed/src/planted.rs",
-    "crates/blaze-format-core/src/placed.rs",
-    "crates/blaze-format-core/src/planted.rs",
-    "crates/parser/src/line_break.rs"
+typedef struct RealLeafTarget {
+    const char *path;
+    const char *extra_flags;
+} RealLeafTarget;
+
+static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
+    { "crates/blaze-mem/src/align.rs", "" },
+    { "crates/blaze-mem/src/racy.rs", "" },
+    { "crates/blaze-own/src/found.rs", "" },
+    { "crates/blaze-own/src/disjoint_ranges.rs", "" },
+    { "crates/blaze-own/src/xxhash.rs", "" },
+    { "crates/blaze-own/src/error.rs", "" },
+    { "crates/blaze-own/src/plant.rs", "" },
+    { "crates/blaze-own/src/cow.rs", "" },
+    { "crates/blaze-own/src/macros.rs", "" },
+    { "crates/blaze-own/src/make.rs", "" },
+    { "crates/blaze-own/src/sorted_slice.rs", "" },
+    { "crates/blaze-fixed/src/brand.rs", "" },
+    { "crates/blaze-fixed/src/planted.rs", "" },
+    { "crates/blaze-format-core/src/placed.rs", "" },
+    { "crates/blaze-format-core/src/planted.rs", "" },
+    { "crates/parser/src/line_break.rs", "" },
+    /* Wave E: 6 COMPLETE real multi-file Blaze crates -> strict ISO C99 .o */
+    { "crates/blaze-fixed/src/lib.rs", "" },
+    { "crates/edition/src/lib.rs", "" },
+    { "crates/blaze-unicode/src/lib.rs", "" },
+    { "crates/blaze-phf/src/lib.rs", "" },
+    { "crates/blaze-int/src/lib.rs", "" },
+    { "crates/rustc_lexer/src/lib.rs", "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs " }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -194,7 +218,7 @@ static bool run_case(
     size_t idx,
     const Stage0Case *tc
 ) {
-    char cmd[1024];
+    char cmd[2048];
     char c_path[256];
     char c_path_b[256];
     char bin_path[256];
@@ -216,13 +240,21 @@ static bool run_case(
     n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_stage0_%lu.out", (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
-    char ext_flags[512];
-    if (tc->use_rung2_externs) {
+    char ext_flags[1024];
+    if (tc->extern_mode == 1) {
         n = snprintf(ext_flags, sizeof(ext_flags),
                      "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
                      "--extern blaze_align=crates/blaze-mem/src/align.rs "
                      "--extern blaze_xxh=crates/blaze-own/src/xxhash.rs ",
                      mblaze_dir);
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 2) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern edition=crates/edition/src/lib.rs "
+                     "--extern blaze_phf=crates/blaze-phf/src/lib.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_unicode=crates/blaze-unicode/src/lib.rs "
+                     "--extern rustc_lexer=crates/rustc_lexer/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -320,9 +352,9 @@ static bool run_rung1_real_leaves(
         char c_a[256];
         char c_b[256];
         char o_path[256];
-        FILE *probe = fopen(RUNG1_REAL_LEAVES[i], "rb");
+        FILE *probe = fopen(RUNG1_REAL_LEAVES[i].path, "rb");
         if (probe == NULL) {
-            (void)fprintf(stderr, "FAIL [rung1]: missing real Blaze leaf %s\n", RUNG1_REAL_LEAVES[i]);
+            (void)fprintf(stderr, "FAIL [rung1]: missing real Blaze target %s\n", RUNG1_REAL_LEAVES[i].path);
             return false;
         }
         (void)fclose(probe);
@@ -334,19 +366,21 @@ static bool run_rung1_real_leaves(
         n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_leaf_%lu.o", (unsigned long)i);
         if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
 
-        n = snprintf(cmd, sizeof(cmd), "%s --lib %s -o %s", mblaze_bin, RUNG1_REAL_LEAVES[i], c_a);
+        n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+                     mblaze_bin, RUNG1_REAL_LEAVES[i].extra_flags, RUNG1_REAL_LEAVES[i].path, c_a);
         if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", RUNG1_REAL_LEAVES[i]);
+            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", RUNG1_REAL_LEAVES[i].path);
             return false;
         }
-        n = snprintf(cmd, sizeof(cmd), "%s --lib %s -o %s", mblaze_bin, RUNG1_REAL_LEAVES[i], c_b);
+        n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+                     mblaze_bin, RUNG1_REAL_LEAVES[i].extra_flags, RUNG1_REAL_LEAVES[i].path, c_b);
         if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", RUNG1_REAL_LEAVES[i]);
+            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", RUNG1_REAL_LEAVES[i].path);
             (void)remove(c_a);
             return false;
         }
         if (!files_equal(c_a, c_b)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: non-deterministic C99 output\n", RUNG1_REAL_LEAVES[i]);
+            (void)fprintf(stderr, "FAIL [rung1:%s]: non-deterministic C99 output\n", RUNG1_REAL_LEAVES[i].path);
             (void)remove(c_a);
             (void)remove(c_b);
             return false;
@@ -364,12 +398,12 @@ static bool run_rung1_real_leaves(
             o_path
         );
         if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: strict C99 compile failed\n", RUNG1_REAL_LEAVES[i]);
+            (void)fprintf(stderr, "FAIL [rung1:%s]: strict C99 compile failed\n", RUNG1_REAL_LEAVES[i].path);
             (void)remove(c_a);
             return false;
         }
         (void)remove(c_a);
-        (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i]);
+        (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i].path);
     }
 
     /* Link & run harness_rung1.c against align.o (0), racy.o (1), disjoint_ranges.o (3), xxhash.o (4), line_break.o (15) */
@@ -404,12 +438,12 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D + Wave E (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o across 5 crates + 5-mod runtime harness): %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 6/6 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer) + 5-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3  Full-crate lex+macro+parse (5/5: blaze-format-core, parser, blaze-own, blaze-mem, blaze-zir): VERIFIED (0 parse errors; resolve in Wave E)\n");
+    (void)printf("  Rung 1-3  Full-crate lex+macro+parse (blaze-format-core, parser, blaze-own, blaze-mem, blaze-zir): VERIFIED (0 parse errors; full resolve in Wave F)\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");

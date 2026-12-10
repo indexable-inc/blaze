@@ -24,6 +24,8 @@ typedef enum MbPrimKind {
     MB_PRIM_I64,
     MB_PRIM_I128,
     MB_PRIM_ISIZE,
+    MB_PRIM_F32,
+    MB_PRIM_F64,
     MB_PRIM_CHAR,
     MB_PRIM_STR,
     MB_PRIM_NEVER
@@ -33,6 +35,7 @@ typedef enum MbTypeKind {
     MB_TY_PRIM = 0,
     MB_TY_NAMED,
     MB_TY_TYPE_PARAM,
+    MB_TY_CONST_VAL,
     MB_TY_REF,
     MB_TY_RAW_PTR,
     MB_TY_SLICE,
@@ -57,8 +60,9 @@ struct MbType {
     size_t type_arg_count;
     bool is_mut;            /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE */
     MbType *inner;          /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE, MB_TY_ARRAY */
-    uint64_t array_len;     /* MB_TY_ARRAY */
+    uint64_t array_len;     /* MB_TY_ARRAY, or MB_TY_CONST_VAL integer/bool value */
     MbStr array_len_const;  /* MB_TY_ARRAY if length is a const ident */
+    bool const_is_bool;     /* MB_TY_CONST_VAL: true if bool literal */
     /* Populated by resolve.c */
     int32_t resolved_sym_idx;
     bool is_enum_ty;
@@ -78,6 +82,8 @@ typedef struct MbGenericParam {
     MbStr name;
     MbPathRef *bounds;
     size_t bound_count;
+    bool is_const;
+    MbType *const_ty;
     MbSpan span;
 } MbGenericParam;
 
@@ -279,13 +285,39 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_COPY_FROM_SLICE,
     MB_RT_SLICE_PARTITION_POINT,
     MB_RT_SLICE_CONTAINS,
+    MB_RT_SLICE_WINDOWS,
+    MB_RT_WIN_FILTER_COUNT,
     MB_RT_ITER_POSITION,
+    MB_RT_ITER_FIND,
+    MB_RT_ITER_EQ,
     MB_RT_ITER_FROM_FN,
     MB_RT_STR_STARTS_WITH,
     MB_RT_STR_ENDS_WITH,
     MB_RT_STR_FIND,
+    MB_RT_STR_STRIP_PREFIX,
     MB_RT_STR_STRIP_SUFFIX,
     MB_RT_STR_GET_RANGE,
+    MB_RT_STR_IS_ASCII,
+    MB_RT_STR_AS_BYTES,
+    MB_RT_STR_CHARS,
+    MB_RT_STR_CHAR_INDICES,
+    MB_RT_STR_SPLIT_AT,
+    MB_RT_CHARS_NEXT,
+    MB_RT_CHARS_AS_STR,
+    MB_RT_CHARS_CLONE,
+    MB_RT_CHARS_RFOLD,
+    MB_RT_CHAR_INDICES_NEXT,
+    MB_RT_BOOL_THEN_SOME,
+    MB_RT_RANGE_CONTAINS,
+    MB_RT_CHAR_IS_ASCII,
+    MB_RT_CHAR_IS_ASCII_ALPHA,
+    MB_RT_CHAR_IS_ASCII_ALNUM,
+    MB_RT_CHAR_IS_ASCII_DIGIT,
+    MB_RT_CHAR_IS_ASCII_HEX,
+    MB_RT_CHAR_IS_ASCII_CTRL,
+    MB_RT_CHAR_IS_ASCII_WS,
+    MB_RT_CHAR_LEN_UTF8,
+    MB_RT_CHAR_FROM_U32,
     MB_RT_ARRAY_TRY_FROM,
     MB_RT_INT_IS_POW2,
     MB_RT_INT_CHECKED_ADD,
@@ -320,11 +352,13 @@ typedef enum MbRtMethodKind {
     MB_RT_OPT_UNWRAP_OR,
     MB_RT_OPT_COPIED,
     MB_RT_OPT_IS_SOME_AND,
+    MB_RT_OPT_IS_NONE_OR,
     MB_RT_OPT_MAP,
     MB_RT_RES_IS_OK,
     MB_RT_RES_IS_ERR,
     MB_RT_RES_UNWRAP,
     MB_RT_RES_OK,
+    MB_RT_RES_MAP_ERR,
     MB_RT_PANIC,
     MB_RT_FMT_WRITE,
     MB_RT_FMT_WRITE_STR,
@@ -355,12 +389,36 @@ typedef enum MbRtMethodKind {
     MB_RT_ATOMIC_FETCH_ADD,
     MB_RT_ATOMIC_FETCH_SUB,
     MB_RT_ATOMIC_SWAP,
-    MB_RT_TL_WITH
+    MB_RT_TL_WITH,
+    MB_RT_STR_LINES,
+    MB_RT_LINES_NEXT,
+    MB_RT_FROM_FN_ITER,
+    MB_RT_ITER_MAP,
+    MB_RT_RES_MAP,
+    MB_RT_FLOAT_MIN,
+    MB_RT_FLOAT_MAX,
+    MB_RT_FLOAT_ABS,
+    MB_RT_FLOAT_FLOOR,
+    MB_RT_FLOAT_ROUND,
+    MB_RT_FLOAT_TO_BITS,
+    MB_RT_FLOAT_FROM_BITS,
+    MB_RT_OPT_UNWRAP_OR_DEFAULT,
+    MB_RT_INT_NEXT_POW2,
+    MB_RT_ITER_RPOSITION,
+    MB_RT_SLICE_SPLIT_FIRST_CHUNK,
+    MB_RT_ITER_ALL,
+    MB_RT_INT_TRY_FROM,
+    MB_RT_MEMCHR,
+    MB_RT_CHARS_ALL,
+    MB_RT_OPT_OR_ELSE,
+    MB_RT_OPT_MAP_OR,
+    MB_RT_STR_RFIND
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
     MB_EXPR_UNIT = 0,
     MB_EXPR_INT,
+    MB_EXPR_FLOAT,
     MB_EXPR_BOOL,
     MB_EXPR_CHAR,
     MB_EXPR_STR,
@@ -480,6 +538,8 @@ struct MbExpr {
     bool is_slice_range_index;
     bool for_is_range;
     bool for_is_array;
+    bool for_is_enumerate;
+    bool for_is_char_indices;
     bool for_bind_by_val;
     uint64_t resolved_array_len;
     MbType *for_elem_ty;

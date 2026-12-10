@@ -31,6 +31,8 @@ static const char *prim_mangle_name(MbPrimKind p) {
         case MB_PRIM_I64:   return "i64";
         case MB_PRIM_I128:  return "i128";
         case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_F32:   return "f32";
+        case MB_PRIM_F64:   return "f64";
         case MB_PRIM_CHAR:  return "char";
         case MB_PRIM_STR:   return "str";
         case MB_PRIM_NEVER: return "never";
@@ -58,6 +60,14 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             return;
         case MB_TY_TYPE_PARAM:
             mb_strbuf_push_str(sb, ty->name);
+            return;
+        case MB_TY_CONST_VAL:
+            if (ty->const_is_bool) {
+                mb_strbuf_push_cstr(sb, ty->array_len != 0u ? "ctrue" : "cfalse");
+            } else {
+                mb_strbuf_push_char(sb, 'c');
+                mb_strbuf_push_u64(sb, ty->array_len);
+            }
             return;
         case MB_TY_REF:
             if (ty->inner != NULL && ty->inner->kind == MB_TY_PRIM && ty->inner->prim == MB_PRIM_STR) {
@@ -163,6 +173,13 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     }
     if (ty->inner != NULL) {
         out->inner = mb_clone_type_subst(arena, ty->inner, s);
+    }
+    if (s != NULL && ty->kind == MB_TY_ARRAY && ty->array_len_const.len > 0u) {
+        const MbType *rep = subst_lookup(s, ty->array_len_const);
+        if (rep != NULL && rep->kind == MB_TY_CONST_VAL) {
+            out->array_len = rep->array_len;
+            out->array_len_const = mb_str_empty();
+        }
     }
     if (s != NULL) {
         /* Force re-resolution if any generic arg or named type changed */
@@ -292,6 +309,21 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     out->for_elem_ty = NULL;
     out->rt_method = MB_RT_NONE;
     out->rt_extra_ty = NULL;
+
+    if (s != NULL && e->kind == MB_EXPR_IDENT) {
+        const MbType *rep = subst_lookup(s, e->name);
+        if (rep != NULL && rep->kind == MB_TY_CONST_VAL) {
+            if (rep->const_is_bool) {
+                out->kind = MB_EXPR_BOOL;
+                out->bool_val = (rep->array_len != 0u);
+            } else {
+                out->kind = MB_EXPR_INT;
+                out->int_val = rep->array_len;
+                out->int_suffix = rep->prim;
+            }
+            return out;
+        }
+    }
 
     if (e->path_seg_count > 0u) {
         out->path_segs = clone_segs_subst(arena, e->path_segs, e->path_seg_count, s);

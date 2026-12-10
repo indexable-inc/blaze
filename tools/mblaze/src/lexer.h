@@ -21,6 +21,7 @@ typedef enum MbTokKind {
 
     MB_TOK_IDENT,
     MB_TOK_INT,
+    MB_TOK_FLOAT,
     MB_TOK_CHAR,
     MB_TOK_STRING,
     MB_TOK_BYTE_STRING,
