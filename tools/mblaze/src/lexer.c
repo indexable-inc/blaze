@@ -318,15 +318,15 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         digits += 1u;
         if (!overflow) {
             /* Exact 128-bit accumulate: (hi:lo) = (hi:lo) * base + d using 32-bit limbs */
-            uint64_t w0 = (lo & 0xFFFFFFFFULL) * base + (uint64_t)d;
+            uint64_t w0 = (lo & UINT64_C(0xFFFFFFFF)) * base + (uint64_t)d;
             uint64_t w1 = (lo >> 32u) * base + (w0 >> 32u);
-            uint64_t w2 = (hi & 0xFFFFFFFFULL) * base + (w1 >> 32u);
+            uint64_t w2 = (hi & UINT64_C(0xFFFFFFFF)) * base + (w1 >> 32u);
             uint64_t w3 = (hi >> 32u) * base + (w2 >> 32u);
-            if ((w3 >> 32u) != 0ULL) {
+            if ((w3 >> 32u) != UINT64_C(0)) {
                 overflow = true;
             } else {
-                lo = (w0 & 0xFFFFFFFFULL) | ((w1 & 0xFFFFFFFFULL) << 32u);
-                hi = (w2 & 0xFFFFFFFFULL) | ((w3 & 0xFFFFFFFFULL) << 32u);
+                lo = (w0 & UINT64_C(0xFFFFFFFF)) | ((w1 & UINT64_C(0xFFFFFFFF)) << 32u);
+                hi = (w2 & UINT64_C(0xFFFFFFFF)) | ((w3 & UINT64_C(0xFFFFFFFF)) << 32u);
             }
         }
     }
@@ -337,12 +337,17 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         return tok;
     }
 
-    /* Check for floating-point literal: decimal `.digit`, `[eE][+-]?digit`, or `f32`/`f64` suffix */
+    /* Check for floating-point literal: decimal `.digit` / trailing `.`, `[eE][+-]?digit`, or `f32`/`f64` suffix */
     if (base == 10u) {
         unsigned char c0 = lex_peek(lx, 0u);
         unsigned char c1 = lex_peek(lx, 1u);
-        bool has_dot = (c0 == (unsigned char)'.' && mb_is_digit(c1));
-        bool has_exp = (c0 == (unsigned char)'e' || c0 == (unsigned char)'E');
+        bool has_dot = (c0 == (unsigned char)'.' &&
+                        c1 != (unsigned char)'.' &&
+                        c1 != (unsigned char)'$' &&
+                        !mb_is_ident_start(c1));
+        bool has_exp = ((c0 == (unsigned char)'e' || c0 == (unsigned char)'E') &&
+                        (mb_is_digit(c1) || c1 == (unsigned char)'_' ||
+                         c1 == (unsigned char)'+' || c1 == (unsigned char)'-'));
         bool has_fsuf = (c0 == (unsigned char)'f' &&
                          ((c1 == (unsigned char)'3' && lex_peek(lx, 2u) == (unsigned char)'2') ||
                           (c1 == (unsigned char)'6' && lex_peek(lx, 2u) == (unsigned char)'4')));
@@ -357,6 +362,7 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
                 }
             }
             if (has_dot) {
+                size_t frac_digits = 0u;
                 (void)lex_advance(lx); /* '.' */
                 mb_strbuf_push_char(&fb, '.');
                 while (!lex_eof(lx)) {
@@ -370,6 +376,10 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
                     }
                     (void)lex_advance(lx);
                     mb_strbuf_push_char(&fb, (char)dc);
+                    frac_digits += 1u;
+                }
+                if (frac_digits == 0u) {
+                    mb_strbuf_push_char(&fb, '0');
                 }
             }
             if (!lex_eof(lx) && (lex_peek(lx, 0u) == (unsigned char)'e' ||

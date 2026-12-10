@@ -2821,8 +2821,8 @@ static MbStr emit_expr(MbEmitter *em, const MbExpr *e) {
                 MbStr out = em_fresh_tmp(em, "_mb_tfo");
                 uint64_t max_u = (dst_pk == MB_PRIM_U8) ? 255u :
                                  (dst_pk == MB_PRIM_U16) ? 65535u :
-                                 (dst_pk == MB_PRIM_U32) ? 4294967295ULL :
-                                 (dst_pk == MB_PRIM_I32) ? 2147483647ULL : UINT64_MAX;
+                                 (dst_pk == MB_PRIM_U32) ? UINT64_C(4294967295) :
+                                 (dst_pk == MB_PRIM_I32) ? UINT64_C(2147483647) : UINT64_MAX;
                 em_indent(em);
                 push_c_decl(em->out, e->args[0]->resolved_ty, sv);
                 mb_strbuf_push_cstr(em->out, " = ");
@@ -7587,18 +7587,18 @@ bool mb_emit_c99(
 
     /* 8. C entry point wrapper (or deterministic lib helper-ref anchor to silence -Wunused-function) */
     if (is_lib) {
-        uint64_t h = 14695981039346656037ULL;
+        uint64_t h = UINT64_C(14695981039346656037);
         size_t j;
         for (i = 0u; i < prog->fn_count; i += 1u) {
             for (j = 0u; j < prog->fns[i]->name.len; j += 1u) {
                 h ^= (uint64_t)(unsigned char)prog->fns[i]->name.ptr[j];
-                h *= 1099511628211ULL;
+                h *= UINT64_C(1099511628211);
             }
         }
         for (i = 0u; i < prog->enum_count; i += 1u) {
             for (j = 0u; j < prog->enums[i]->name.len; j += 1u) {
                 h ^= (uint64_t)(unsigned char)prog->enums[i]->name.ptr[j];
-                h *= 1099511628211ULL;
+                h *= UINT64_C(1099511628211);
             }
         }
         mb_strbuf_push_cstr(out_c, "void mb_lib_keep_");

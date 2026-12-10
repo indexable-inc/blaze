@@ -1870,7 +1870,7 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
             if (eval_const_u64(r, e->stmts[0]->init->lhs, mod_id, &inner_v)) {
                 if (e->tail->resolved_ty != NULL && e->tail->resolved_ty->kind == MB_TY_PRIM &&
                     e->tail->resolved_ty->prim == MB_PRIM_U32) {
-                    inner_v &= 0xFFFFFFFFULL;
+                    inner_v &= UINT64_C(0xFFFFFFFF);
                 }
                 *out = inner_v;
                 return true;

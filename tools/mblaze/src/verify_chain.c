@@ -117,13 +117,13 @@ static void sha256_init(MbSha256 *ctx) {
     ctx->state[5] = 0x9b05688cu;
     ctx->state[6] = 0x1f83d9abu;
     ctx->state[7] = 0x5be0cd19u;
-    ctx->bit_len = 0ULL;
+    ctx->bit_len = UINT64_C(0);
     ctx->buf_len = 0u;
 }
 
 static void sha256_update(MbSha256 *ctx, const uint8_t *data, size_t len) {
     size_t i = 0u;
-    ctx->bit_len += (uint64_t)len * 8ULL;
+    ctx->bit_len += (uint64_t)len * UINT64_C(8);
     if (ctx->buf_len > 0u) {
         while (i < len && ctx->buf_len < 64u) {
             ctx->buf[ctx->buf_len] = data[i];

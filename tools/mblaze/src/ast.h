@@ -190,6 +190,8 @@ struct MbPat {
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
     bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
     bool range_is_char;     /* MB_PAT_RANGE: char bounds */
+    bool range_no_start;    /* MB_PAT_RANGE: `..=hi` / `..hi` */
+    bool range_no_end;      /* MB_PAT_RANGE: `lo..` */
     bool bool_val;
     uint32_t char_val;
     MbStr name;             /* MB_PAT_IDENT, MB_PAT_BIND_AT */
@@ -633,11 +635,12 @@ struct MbItem {
     MbGenericParam *generics;
     size_t generic_count;
 
-    /* Struct */
+    /* Struct / Union */
     MbFieldDecl *fields;
     size_t field_count;
     bool is_tuple_struct;
     bool is_unit_struct;
+    bool is_union;
 
     /* Enum */
     MbVariantDecl *variants;
