@@ -30,6 +30,7 @@ Never micro-optimize a broken protocol, tarball pipeline, or phase barrier ($\su
 Surrounding scaffolding (slow runners, duplicate workflows, sidecar scripts, legacy shims, Python wrappers) is mutable product surface, not fixed scenery. Absorb what is needed into `blaze`/`bstd` and delete the legacy layer in one whole-port ($<0$ LOC). Zero backward compatibility — LLMs rewrite callers trivially.
 
 - **Four orthogonal PL unifications:** (1) one `using` capability lowering (`caller`/`alloc`/witnesses), (2) exhaustive IR subsets (zero `_ =>` classifier drift), (3) lossless union errors (`ErrA | ErrB`, zero lossy `map_err`), and (4) one `LinearObligation` + one `machine`.
+- **Primitives over compiler magic:** Prefer expressing library and ergonomic features in `bstd` via existing orthogonal primitives (`comptime`/`inline for`, `#[blaze::reflect]`, `using`, `machine`, `#[blaze::linear]`) rather than adding one-off compiler special cases. For example, auto-implementing `Debug`/`PartialEq`/`Eq`/`Hash`/`Clone`/`Copy` for all-`pub`-field structs belongs in `bstd` via comptime field reflection, not as six hardcoded derive generators in the compiler; only extend the compiler when `bstd` genuinely lacks a general primitive.
 - **Prevention ladder:** type/invariant $\to$ loud fail / deny lint / ambient ratchet $\to$ domain skill $\to$ `AGENTS.md` (last resort). Stop on the second fix in one week to the same mechanism and question whether the mechanism should exist.
 
 ### 1.4 Own & Dogfood the 2040 Stack
