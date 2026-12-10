@@ -17,7 +17,7 @@
 //! `CLICOLOR_FORCE`, lines otherwise; blaze_report::frame::detect), `--stats` (the profile's
 //! summary line on stderr), `--origin <folder> --origin-key <hex>` (the shared cache).
 
-#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool)]
+#![feature(macro_attr, allocator_api, alloc_error_hook, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 // Names owns borrowed world columns across a scoped pool join. Its lifetime
 // extensions are checked at the construction and dispatch boundaries.
@@ -49,6 +49,7 @@ mod home;
 mod jit_exec;
 mod job_texts;
 mod launcher_stub;
+mod lazy_demand;
 mod lints;
 mod live_slot;
 mod macro_files;
