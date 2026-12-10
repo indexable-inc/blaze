@@ -73,7 +73,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// [`Machine::diag`] only upgrades `DiagCode::Mismatch` with [`Machine::last_row_error`]
     /// when a record type is actually involved).
     pub(crate) fn ty_involves_record(&mut self, root: Ty) -> bool {
-        let mut stack: Vec<Ty, Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut stack: Vec<Ty, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
         stack.push(root);
         let mut steps = 0u32;
         while let Some(t) = stack.pop() {
@@ -88,13 +88,58 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 | TyView::Ptr(_, inner)
                 | TyView::OutRef(inner)
                 | TyView::Slice(inner)
-                | TyView::Array(inner, _) => stack.push(inner),
-                TyView::Tuple(l) | TyView::Adt(_, l) | TyView::FnPtr(l, _) => {
+                | TyView::Array(inner, _)
+                | TyView::Pat(inner, _)
+                | TyView::Closure(_, inner) => stack.push(inner),
+                TyView::Tuple(l)
+                | TyView::Union(l)
+                | TyView::Adt(_, l)
+                | TyView::FnDef(_, l)
+                | TyView::FnPtr(l, _)
+                | TyView::Opaque(_, l)
+                | TyView::Alias { args: l, .. }
+                | TyView::Dynamic(l)
+                | TyView::ExTrait(_, l)
+                | TyView::ExProj { args_term: l, .. } => {
                     for i in 0..self.ty.list_len(l) {
                         stack.push(self.ty.list_get(l, i));
                     }
                 }
-                _ => {}
+                TyView::ClosureOf { args, sig, upvars, .. } => {
+                    stack.push(sig);
+                    if let Some(u) = upvars {
+                        stack.push(u);
+                    }
+                    for i in 0..self.ty.list_len(args) {
+                        stack.push(self.ty.list_get(args, i));
+                    }
+                }
+                TyView::CoroutineOf { args, output, interior, .. } => {
+                    stack.push(output);
+                    stack.push(interior);
+                    for i in 0..self.ty.list_len(args) {
+                        stack.push(self.ty.list_get(args, i));
+                    }
+                }
+                TyView::Future(_, output, interior) => {
+                    stack.push(output);
+                    stack.push(interior);
+                }
+                TyView::Bool
+                | TyView::Char
+                | TyView::Int(_)
+                | TyView::Uint(_)
+                | TyView::Float(_)
+                | TyView::Str
+                | TyView::Never
+                | TyView::Param(_)
+                | TyView::Infer(_)
+                | TyView::Error
+                | TyView::ConstValue { .. }
+                | TyView::ConstParam(_)
+                | TyView::ConstInfer(_)
+                | TyView::ExAuto(_)
+                | TyView::Foreign(_) => {}
             }
         }
         false
@@ -306,7 +351,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
         let lacks_mark = self.required_row_lacks.len();
         let unified = self.commit_if(|m| -> Result<Option<()>, Stop> {
-            let mut work: Vec<(Ty, Ty, u32), Alloc<'a>> = Vec::new_in(m.alloc);
+            let mut work: Vec<(Ty, Ty, u32), Alloc<'a>> = Vec::with_capacity_in(16, m.alloc);
             work.push((a, b, depth));
             let mut steps = 0u32;
             while let Some((ta, tb, d)) = work.pop() {
@@ -322,55 +367,199 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 if m.ty.unify_at(ta, tb, cause)? {
                     continue;
                 }
-                match (m.view(ta), m.view(tb)) {
-                    (TyView::Record(..), TyView::Record(..)) => {
-                        if !m.step_unify_records_row_poly(ta, tb, cause, d + 1, &mut work)? {
-                            return Ok(None);
+                let vb = m.view(tb);
+                match m.view(ta) {
+                    TyView::Record(..) => match vb {
+                        TyView::Record(..) => {
+                            if !m.step_unify_records_row_poly(ta, tb, cause, d + 1, &mut work)? {
+                                return Ok(None);
+                            }
                         }
-                    }
-                    (TyView::Ref(ma, ia), TyView::Ref(mb, ib)) if ma == mb => {
-                        work.push((ia, ib, d + 1));
-                    }
-                    (TyView::Ptr(ma, ia), TyView::Ptr(mb, ib)) if ma == mb => {
-                        work.push((ia, ib, d + 1));
-                    }
-                    (TyView::OutRef(ia), TyView::OutRef(ib)) | (TyView::Slice(ia), TyView::Slice(ib)) => {
-                        work.push((ia, ib, d + 1));
-                    }
-                    (TyView::Array(ea, la), TyView::Array(eb, lb)) => {
-                        if !m.ty.unify_at(la, lb, cause)? {
-                            return Ok(None);
+                        _ => return Ok(None),
+                    },
+                    TyView::Ref(ma, ia) => match vb {
+                        TyView::Ref(mb, ib) if ma == mb => work.push((ia, ib, d + 1)),
+                        _ => return Ok(None),
+                    },
+                    TyView::Ptr(ma, ia) => match vb {
+                        TyView::Ptr(mb, ib) if ma == mb => work.push((ia, ib, d + 1)),
+                        _ => return Ok(None),
+                    },
+                    TyView::OutRef(ia) => match vb {
+                        TyView::OutRef(ib) => work.push((ia, ib, d + 1)),
+                        _ => return Ok(None),
+                    },
+                    TyView::Slice(ia) => match vb {
+                        TyView::Slice(ib) => work.push((ia, ib, d + 1)),
+                        _ => return Ok(None),
+                    },
+                    TyView::Array(ea, la) => match vb {
+                        TyView::Array(eb, lb) => {
+                            if !m.ty.unify_at(la, lb, cause)? {
+                                return Ok(None);
+                            }
+                            work.push((ea, eb, d + 1));
                         }
-                        work.push((ea, eb, d + 1));
-                    }
-                    (TyView::Tuple(la), TyView::Tuple(lb)) => {
-                        let na = m.ty.list_len(la);
-                        if na != m.ty.list_len(lb) {
-                            return Ok(None);
+                        _ => return Ok(None),
+                    },
+                    TyView::Pat(ba, ra) => match vb {
+                        TyView::Pat(bb, rb) => {
+                            let na = m.ty.list_len(ra);
+                            if na != m.ty.list_len(rb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                if !m.ty.unify_at(m.ty.list_get(ra, i), m.ty.list_get(rb, i), cause)? {
+                                    return Ok(None);
+                                }
+                            }
+                            work.push((ba, bb, d + 1));
                         }
-                        for i in (0..na).rev() {
-                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        _ => return Ok(None),
+                    },
+                    TyView::Tuple(la) => match vb {
+                        TyView::Tuple(lb) => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
                         }
-                    }
-                    (TyView::Adt(ka, la), TyView::Adt(kb, lb)) if ka == kb => {
-                        let na = m.ty.list_len(la);
-                        if na != m.ty.list_len(lb) {
-                            return Ok(None);
+                        _ => return Ok(None),
+                    },
+                    TyView::Union(la) => match vb {
+                        TyView::Union(lb) => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
                         }
-                        for i in (0..na).rev() {
-                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        _ => return Ok(None),
+                    },
+                    TyView::Adt(ka, la) => match vb {
+                        TyView::Adt(kb, lb) if ka == kb => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
                         }
-                    }
-                    (TyView::FnPtr(la, ha), TyView::FnPtr(lb, hb)) if ha == hb => {
-                        let na = m.ty.list_len(la);
-                        if na != m.ty.list_len(lb) {
-                            return Ok(None);
+                        _ => return Ok(None),
+                    },
+                    TyView::FnDef(ka, la) => match vb {
+                        TyView::FnDef(kb, lb) if ka == kb => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
                         }
-                        for i in (0..na).rev() {
-                            work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                        _ => return Ok(None),
+                    },
+                    TyView::Opaque(ka, la) => match vb {
+                        TyView::Opaque(kb, lb) if ka == kb => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
                         }
-                    }
-                    _ => return Ok(None),
+                        _ => return Ok(None),
+                    },
+                    TyView::FnPtr(la, ha) => match vb {
+                        TyView::FnPtr(lb, hb) if ha == hb => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    TyView::Alias { trait_: ta_tr, name: na_nm, args: la } => match vb {
+                        TyView::Alias { trait_: tb_tr, name: nb_nm, args: lb }
+                            if ta_tr == tb_tr && na_nm == nb_nm =>
+                        {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    TyView::Dynamic(la) => match vb {
+                        TyView::Dynamic(lb) => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    TyView::ExTrait(ka, la) => match vb {
+                        TyView::ExTrait(kb, lb) if ka == kb => {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    TyView::ExProj { trait_: ta_tr, name: na_nm, args_term: la } => match vb {
+                        TyView::ExProj { trait_: tb_tr, name: nb_nm, args_term: lb }
+                            if ta_tr == tb_tr && na_nm == nb_nm =>
+                        {
+                            let na = m.ty.list_len(la);
+                            if na != m.ty.list_len(lb) {
+                                return Ok(None);
+                            }
+                            for i in (0..na).rev() {
+                                work.push((m.ty.list_get(la, i), m.ty.list_get(lb, i), d + 1));
+                            }
+                        }
+                        _ => return Ok(None),
+                    },
+                    TyView::Bool
+                    | TyView::Char
+                    | TyView::Int(_)
+                    | TyView::Uint(_)
+                    | TyView::Float(_)
+                    | TyView::Str
+                    | TyView::Never
+                    | TyView::Closure(_, _)
+                    | TyView::ClosureOf { .. }
+                    | TyView::CoroutineOf { .. }
+                    | TyView::Future(_, _, _)
+                    | TyView::Param(_)
+                    | TyView::Infer(_)
+                    | TyView::Error
+                    | TyView::ConstValue { .. }
+                    | TyView::ConstParam(_)
+                    | TyView::ConstInfer(_)
+                    | TyView::ExAuto(_)
+                    | TyView::Foreign(_) => return Ok(None),
                 }
             }
             Ok(Some(()))
@@ -395,9 +584,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         depth: u32,
         work: &mut Vec<(Ty, Ty, u32), Alloc<'a>>,
     ) -> Result<bool, Stop> {
-        let mut fa_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut fa_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
         let Some(fa) = self.flatten_record(a, &mut fa_fields) else { return Ok(false) };
-        let mut fb_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::new_in(self.alloc);
+        let mut fb_fields: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(8, self.alloc);
         let Some(fb) = self.flatten_record(b, &mut fb_fields) else { return Ok(false) };
 
         if let Some(dup) = fa.duplicate.or(fb.duplicate) {
@@ -444,15 +633,17 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         };
 
         // Preserve source UTF-8 field order when constructing residual slices from `fa_fields` / `fb_fields`.
+        // `plan.lhs_only` and `plan.rhs_only` are strictly sorted ascending by `Name` (from `plan_row_unify`),
+        // so membership checks run in O(log N) instead of O(N^2).
         let mut lhs_only_ordered: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(plan.lhs_only.len(), self.alloc);
         for &(nm, fty) in fa_fields.iter() {
-            if plan.lhs_only.iter().any(|&(k, _)| k == nm) {
+            if plan.lhs_only.binary_search_by_key(&nm, |&(k, _)| k).is_ok() {
                 lhs_only_ordered.push((nm, fty));
             }
         }
         let mut rhs_only_ordered: Vec<(Name, Ty), Alloc<'a>> = Vec::with_capacity_in(plan.rhs_only.len(), self.alloc);
         for &(nm, fty) in fb_fields.iter() {
-            if plan.rhs_only.iter().any(|&(k, _)| k == nm) {
+            if plan.rhs_only.binary_search_by_key(&nm, |&(k, _)| k).is_ok() {
                 rhs_only_ordered.push((nm, fty));
             }
         }

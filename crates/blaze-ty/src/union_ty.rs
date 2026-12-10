@@ -31,6 +31,7 @@ use blaze_own::{Alloc, Vec};
 use crate::guarded::GuardedVec;
 
 use crate::cx::TyCx;
+use crate::flags::Flags;
 use crate::ids::{Mutability, Ty};
 use crate::type_set::erase_regions;
 use crate::tys::{ConstKind, TyKind, Tys};
@@ -151,7 +152,39 @@ pub fn niche_for_ty(tys: &Tys<'_>, ty: Ty) -> NicheKind {
     match tys.ty_kind(ty) {
         TyKind::Bool => NicheKind::Bool,
         TyKind::Ref(..) | TyKind::OutRef(..) | TyKind::FnPtr(..) => NicheKind::NonZero,
-        _ => NicheKind::None,
+        TyKind::Char
+        | TyKind::Int(_)
+        | TyKind::Uint(_)
+        | TyKind::Float(_)
+        | TyKind::SubByteInt(_)
+        | TyKind::SmallFloat(_)
+        | TyKind::Str
+        | TyKind::Never
+        | TyKind::Adt(..)
+        | TyKind::Foreign(_)
+        | TyKind::Array(..)
+        | TyKind::Slice(_)
+        | TyKind::Pat(..)
+        | TyKind::RawPtr(..)
+        | TyKind::FnDef(..)
+        | TyKind::Dynamic(..)
+        | TyKind::Closure(..)
+        | TyKind::CoroutineClosure(..)
+        | TyKind::Coroutine(..)
+        | TyKind::CoroutineWitness(..)
+        | TyKind::Tuple(_)
+        | TyKind::Record(..)
+        | TyKind::Union(_)
+        | TyKind::Alias { .. }
+        | TyKind::Param(_)
+        | TyKind::Bound(..)
+        | TyKind::Canonical(_)
+        | TyKind::Placeholder(..)
+        | TyKind::TyVar(_)
+        | TyKind::IntVar(_)
+        | TyKind::FloatVar(_)
+        | TyKind::Error
+        | TyKind::NotAType => NicheKind::None,
     }
 }
 
@@ -337,6 +370,18 @@ const fn align_up(value: u32, align: u32) -> u32 {
     }
 }
 
+/// Hard step budget for [`may_overlap`] so pathological or cyclic type graphs terminate (Rule 18).
+const MAX_OVERLAP_STEPS: usize = 4096;
+
+/// Returns `true` iff `ty` contains any generic parameter, inference variable, alias, placeholder,
+/// canonical/bound variable, or error that could cause two distinct erased keys to unify.
+#[inline]
+fn may_be_polymorphic(tys: &Tys<'_>, ty: Ty) -> bool {
+    let f = tys.flags(ty);
+    f.has(Flags::PARAM | Flags::INFER | Flags::ALIAS | Flags::PLACEHOLDER | Flags::CANONICAL | Flags::ERROR)
+        || f.outer_binder() > 0
+}
+
 /// Non-recursive check whether two distinct lifetime-erased types `a` and `b` might instantiate to
 /// the same concrete type given a sorted slice of `T != U` [`DisjointBound`]s.
 pub fn may_overlap(
@@ -347,9 +392,26 @@ pub fn may_overlap(
     scratch: Alloc<'_>,
 ) -> bool {
     let mut stack: GuardedVec<'_, (Ty, Ty)> = GuardedVec::with_capacity_in(8, scratch);
+    may_overlap_with_stack(tys, a, b, disjoint_bounds, &mut stack)
+}
+
+fn may_overlap_with_stack(
+    tys: &Tys<'_>,
+    a: Ty,
+    b: Ty,
+    disjoint_bounds: &[DisjointBound],
+    stack: &mut GuardedVec<'_, (Ty, Ty)>,
+) -> bool {
+    stack.clear();
     stack.push((a, b));
+    let mut steps: usize = 0;
 
     while let Some((x, y)) = stack.pop() {
+        steps += 1;
+        if steps > MAX_OVERLAP_STEPS {
+            // Fail closed: conservatively report overlap rather than looping or risking unsoundness.
+            return true;
+        }
         if x == y {
             continue;
         }
@@ -393,7 +455,12 @@ pub fn may_overlap(
             | (TyKind::Float(_) | TyKind::SmallFloat(_), TyKind::FloatVar(_)) => {}
             (TyKind::FloatVar(_), _) | (_, TyKind::FloatVar(_)) => return false,
 
-            (TyKind::Adt(d1, args1), TyKind::Adt(d2, args2)) => {
+            (TyKind::Adt(d1, args1), TyKind::Adt(d2, args2))
+            | (TyKind::FnDef(d1, args1), TyKind::FnDef(d2, args2))
+            | (TyKind::Closure(d1, args1), TyKind::Closure(d2, args2))
+            | (TyKind::CoroutineClosure(d1, args1), TyKind::CoroutineClosure(d2, args2))
+            | (TyKind::Coroutine(d1, args1), TyKind::Coroutine(d2, args2))
+            | (TyKind::CoroutineWitness(d1, args1), TyKind::CoroutineWitness(d2, args2)) => {
                 if d1 != d2 {
                     return false;
                 }
@@ -420,6 +487,9 @@ pub fn may_overlap(
                 }
                 stack.push((t1, t2));
             }
+            (TyKind::OutRef(_, t1), TyKind::OutRef(_, t2)) => {
+                stack.push((t1, t2));
+            }
             (TyKind::RawPtr(t1, m1), TyKind::RawPtr(t2, m2)) => {
                 if m1 != m2 {
                     return false;
@@ -428,6 +498,16 @@ pub fn may_overlap(
             }
             (TyKind::Slice(t1), TyKind::Slice(t2)) => {
                 stack.push((t1, t2));
+            }
+            (TyKind::Pat(b1, r1), TyKind::Pat(b2, r2)) => {
+                let const_poly = Flags::PARAM | Flags::INFER | Flags::ALIAS | Flags::PLACEHOLDER | Flags::ERROR;
+                if r1 != r2
+                    && !tys.node_flags(r1.node()).has(const_poly)
+                    && !tys.node_flags(r2.node()).has(const_poly)
+                {
+                    return false;
+                }
+                stack.push((b1, b2));
             }
             (TyKind::Array(t1, c1), TyKind::Array(t2, c2)) => {
                 if c1 != c2
@@ -477,8 +557,73 @@ pub fn may_overlap(
                     }
                 }
             }
+            (TyKind::Dynamic(p1, _), TyKind::Dynamic(p2, _)) => {
+                if p1 != p2
+                    && !may_be_polymorphic(tys, x)
+                    && !may_be_polymorphic(tys, y)
+                {
+                    return false;
+                }
+            }
             // Any other distinct rigid heads are provably disjoint.
-            _ => return false,
+            (
+                TyKind::Bool
+                | TyKind::Char
+                | TyKind::Int(_)
+                | TyKind::Uint(_)
+                | TyKind::Float(_)
+                | TyKind::SubByteInt(_)
+                | TyKind::SmallFloat(_)
+                | TyKind::Str
+                | TyKind::Never
+                | TyKind::Adt(..)
+                | TyKind::Foreign(_)
+                | TyKind::Array(..)
+                | TyKind::Slice(_)
+                | TyKind::Pat(..)
+                | TyKind::RawPtr(..)
+                | TyKind::Ref(..)
+                | TyKind::OutRef(..)
+                | TyKind::FnDef(..)
+                | TyKind::FnPtr(..)
+                | TyKind::Dynamic(..)
+                | TyKind::Closure(..)
+                | TyKind::CoroutineClosure(..)
+                | TyKind::Coroutine(..)
+                | TyKind::CoroutineWitness(..)
+                | TyKind::Tuple(_)
+                | TyKind::Record(..)
+                | TyKind::Union(_)
+                | TyKind::NotAType,
+                TyKind::Bool
+                | TyKind::Char
+                | TyKind::Int(_)
+                | TyKind::Uint(_)
+                | TyKind::Float(_)
+                | TyKind::SubByteInt(_)
+                | TyKind::SmallFloat(_)
+                | TyKind::Str
+                | TyKind::Never
+                | TyKind::Adt(..)
+                | TyKind::Foreign(_)
+                | TyKind::Array(..)
+                | TyKind::Slice(_)
+                | TyKind::Pat(..)
+                | TyKind::RawPtr(..)
+                | TyKind::Ref(..)
+                | TyKind::OutRef(..)
+                | TyKind::FnDef(..)
+                | TyKind::FnPtr(..)
+                | TyKind::Dynamic(..)
+                | TyKind::Closure(..)
+                | TyKind::CoroutineClosure(..)
+                | TyKind::Coroutine(..)
+                | TyKind::CoroutineWitness(..)
+                | TyKind::Tuple(_)
+                | TyKind::Record(..)
+                | TyKind::Union(_)
+                | TyKind::NotAType,
+            ) => return false,
         }
     }
 
@@ -560,13 +705,23 @@ impl<'a> UnionTy<'a> {
             }
         }
 
-        // Verify pairwise disjointness for any members containing type parameters / aliases / vars.
-        for (i, ma) in members.iter().enumerate() {
-            for mb in members.get(i + 1..).unwrap_or(&[]) {
+        // Verify pairwise disjointness only when at least one member is polymorphic (distinct
+        // concrete lifetime-erased keys are already provably disjoint -> O(N) for concrete unions,
+        // and reuse one scratch stack across all polymorphic pairs to avoid bump-arena churn).
+        let any_poly = members.iter().any(|m| may_be_polymorphic(&cx.tys, m.key));
+        if any_poly {
+            let mut stack: GuardedVec<'_, (Ty, Ty)> = GuardedVec::with_capacity_in(16, alloc);
+            for (i, ma) in members.iter().enumerate() {
                 let a = ma.key;
-                let b = mb.key;
-                if may_overlap(&cx.tys, a, b, &disjoint_bounds, alloc) {
-                    return Err(UnionError::ParamOverlap { lhs: a, rhs: b });
+                let a_poly = may_be_polymorphic(&cx.tys, a);
+                for mb in members.get(i + 1..).unwrap_or(&[]) {
+                    let b = mb.key;
+                    if !a_poly && !may_be_polymorphic(&cx.tys, b) {
+                        continue;
+                    }
+                    if may_overlap_with_stack(&cx.tys, a, b, &disjoint_bounds, &mut stack) {
+                        return Err(UnionError::ParamOverlap { lhs: a, rhs: b });
+                    }
                 }
             }
         }
@@ -2066,5 +2221,53 @@ mod tests {
             panic!("expected DeadArm on empty union catch-all");
         };
         assert_eq!(dead_empty.as_slice(), &[0]);
+    }
+
+    #[test]
+    fn may_overlap_covers_out_ref_pat_and_fn_def_polymorphic_pairs() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+
+        let param_t = cx.tys.param(0);
+        let u32_ty = Ty::uint(UintTy::U32);
+        let i32_ty = Ty::int(IntTy::I32);
+
+        // 1. `&out T` and `&out u32` MAY overlap without `T != u32`!
+        let out_t = cx.tys.out_ref(Region::STATIC, param_t);
+        let out_u32 = cx.tys.out_ref(Region::STATIC, u32_ty);
+        let out_i32 = cx.tys.out_ref(Region::STATIC, i32_ty);
+        assert!(may_overlap(&cx.tys, out_t, out_u32, &[], alloc));
+        assert!(!may_overlap(&cx.tys, out_u32, out_i32, &[], alloc));
+        assert!(matches!(
+            UnionTy::from_members(&mut cx, &[out_t, out_u32], alloc),
+            Err(UnionError::ParamOverlap { .. })
+        ));
+        let bound = DisjointBound::new(&mut cx, param_t, u32_ty, alloc);
+        assert!(UnionTy::from_members_with_policy(
+            &mut cx,
+            &[out_t, out_u32],
+            &[bound],
+            DuplicatePolicy::CollapseIdentical,
+            alloc,
+        )
+        .is_ok());
+
+        // 2. Pattern types `T is ..` and `u32 is ..` with the same range list MAY overlap!
+        let pat_t = cx.tys.pat(param_t, List::EMPTY);
+        let pat_u32 = cx.tys.pat(u32_ty, List::EMPTY);
+        assert!(may_overlap(&cx.tys, pat_t, pat_u32, &[], alloc));
+        assert!(matches!(
+            UnionTy::from_members(&mut cx, &[pat_t, pat_u32], alloc),
+            Err(UnionError::ParamOverlap { .. })
+        ));
+
+        // 3. `FnDef(f, [T])` and `FnDef(f, [u32])` MAY overlap; distinct defs do not.
+        let args_t = cx.tys.mk_list(&[param_t.arg()]);
+        let args_u32 = cx.tys.mk_list(&[u32_ty.arg()]);
+        let fn_t = cx.tys.fn_def(Def(700), args_t);
+        let fn_u32 = cx.tys.fn_def(Def(700), args_u32);
+        let fn_other = cx.tys.fn_def(Def(701), args_u32);
+        assert!(may_overlap(&cx.tys, fn_t, fn_u32, &[], alloc));
+        assert!(!may_overlap(&cx.tys, fn_t, fn_other, &[], alloc));
     }
 }

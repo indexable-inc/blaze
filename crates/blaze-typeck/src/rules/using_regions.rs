@@ -286,6 +286,42 @@ enum Action {
 /// bounded by `MAX_TY_DEPTH`, zero direct recursion per Rule 18).
 fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
     const WORKLIST_CAP: usize = 128;
+    fn push_pair(
+        buf: &mut [(Ty, Ty, usize); WORKLIST_CAP],
+        top: &mut usize,
+        x: Ty,
+        y: Ty,
+        d: usize,
+    ) -> bool {
+        let Some(slot) = buf.get_mut(*top) else {
+            return false;
+        };
+        *slot = (x, y, d);
+        *top += 1;
+        true
+    }
+    fn push_list<C: TypeCtx>(
+        tcx: &mut C,
+        l1: TyList,
+        l2: TyList,
+        d: usize,
+        buf: &mut [(Ty, Ty, usize); WORKLIST_CAP],
+        top: &mut usize,
+    ) -> bool {
+        let n = tcx.list_len(l1);
+        if n != tcx.list_len(l2) {
+            return false;
+        }
+        for i in 0..n {
+            let Some(slot) = buf.get_mut(*top) else {
+                return false;
+            };
+            *slot = (tcx.list_get(l1, i), tcx.list_get(l2, i), d);
+            *top += 1;
+        }
+        true
+    }
+
     let mut stack = [(a, b, start_depth); WORKLIST_CAP];
     let mut sp = 1usize;
 
@@ -302,89 +338,170 @@ fn ty_eq<C: TypeCtx>(cx: &mut C, a: Ty, b: Ty, start_depth: usize) -> bool {
         if a == b {
             continue;
         }
-        let mut push_pair = |x: Ty, y: Ty, d: usize| -> bool {
-            let Some(slot) = stack.get_mut(sp) else {
-                return false;
-            };
-            *slot = (x, y, d);
-            sp += 1;
-            true
+        let vb = cx.view(b);
+        let ok = match cx.view(a) {
+            TyView::Bool => matches!(vb, TyView::Bool),
+            TyView::Char => matches!(vb, TyView::Char),
+            TyView::Str => matches!(vb, TyView::Str),
+            TyView::Never => matches!(vb, TyView::Never),
+            TyView::Int(x) => matches!(vb, TyView::Int(y) if x == y),
+            TyView::Uint(x) => matches!(vb, TyView::Uint(y) if x == y),
+            TyView::Float(x) => matches!(vb, TyView::Float(y) if x == y),
+            TyView::Param(x) => matches!(vb, TyView::Param(y) if x == y),
+            TyView::Foreign(k1) => matches!(vb, TyView::Foreign(k2) if k1 == k2),
+            TyView::ConstParam(p1) => matches!(vb, TyView::ConstParam(p2) if p1 == p2),
+            TyView::ExAuto(k1) => matches!(vb, TyView::ExAuto(k2) if k1 == k2),
+            TyView::Ref(m1, t1) => match vb {
+                TyView::Ref(m2, t2) if m1 == m2 => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
+                _ => false,
+            },
+            TyView::Ptr(m1, t1) => match vb {
+                TyView::Ptr(m2, t2) if m1 == m2 => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
+                _ => false,
+            },
+            TyView::OutRef(t1) => match vb {
+                TyView::OutRef(t2) => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
+                _ => false,
+            },
+            TyView::Slice(t1) => match vb {
+                TyView::Slice(t2) => push_pair(&mut stack, &mut sp, t1, t2, depth + 1),
+                _ => false,
+            },
+            TyView::Array(t1, c1) => match vb {
+                TyView::Array(t2, c2) => {
+                    push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+                        && push_pair(&mut stack, &mut sp, c1, c2, depth + 1)
+                }
+                _ => false,
+            },
+            TyView::Pat(b1, l1) => match vb {
+                TyView::Pat(b2, l2) => {
+                    push_pair(&mut stack, &mut sp, b1, b2, depth + 1)
+                        && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::Adt(k1, l1) => match vb {
+                TyView::Adt(k2, l2) if k1 == k2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::Opaque(k1, l1) => match vb {
+                TyView::Opaque(k2, l2) if k1 == k2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::FnDef(k1, l1) => match vb {
+                TyView::FnDef(k2, l2) if k1 == k2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::ExTrait(k1, l1) => match vb {
+                TyView::ExTrait(k2, l2) if k1 == k2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::Tuple(l1) => match vb {
+                TyView::Tuple(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
+                _ => false,
+            },
+            TyView::Union(l1) => match vb {
+                TyView::Union(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
+                _ => false,
+            },
+            TyView::Dynamic(l1) => match vb {
+                TyView::Dynamic(l2) => push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp),
+                _ => false,
+            },
+            TyView::Record(s1, l1) => match vb {
+                TyView::Record(s2, l2) if s1 == s2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::FnPtr(l1, h1) => match vb {
+                TyView::FnPtr(l2, h2) if h1 == h2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::Alias { trait_: t1, name: n1, args: l1 } => match vb {
+                TyView::Alias { trait_: t2, name: n2, args: l2 } if t1 == t2 && n1 == n2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::ExProj { trait_: t1, name: n1, args_term: l1 } => match vb {
+                TyView::ExProj { trait_: t2, name: n2, args_term: l2 } if t1 == t2 && n1 == n2 => {
+                    push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                }
+                _ => false,
+            },
+            TyView::Closure(e1, s1) => match vb {
+                TyView::Closure(e2, s2) if e1 == e2 => push_pair(&mut stack, &mut sp, s1, s2, depth + 1),
+                _ => false,
+            },
+            TyView::ClosureOf { owner: o1, ordinal: d1, args: l1, sig: s1, kind: k1, upvars: u1 } => {
+                match vb {
+                    TyView::ClosureOf {
+                        owner: o2,
+                        ordinal: d2,
+                        args: l2,
+                        sig: s2,
+                        kind: k2,
+                        upvars: u2,
+                    } if o1 == o2 && d1 == d2 && k1 == k2 => {
+                        let upvars_ok = match (u1, u2) {
+                            (None, None) => true,
+                            (Some(a1), Some(a2)) => push_pair(&mut stack, &mut sp, a1, a2, depth + 1),
+                            _ => false,
+                        };
+                        upvars_ok
+                            && push_pair(&mut stack, &mut sp, s1, s2, depth + 1)
+                            && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                    }
+                    _ => false,
+                }
+            }
+            TyView::CoroutineOf { owner: o1, ordinal: d1, args: l1, output: out1, interior: int1 } => {
+                match vb {
+                    TyView::CoroutineOf {
+                        owner: o2,
+                        ordinal: d2,
+                        args: l2,
+                        output: out2,
+                        interior: int2,
+                    } if o1 == o2 && d1 == d2 => {
+                        push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
+                            && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
+                            && push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp)
+                    }
+                    _ => false,
+                }
+            }
+            TyView::Future(e1, out1, int1) => match vb {
+                TyView::Future(e2, out2, int2) if e1 == e2 => {
+                    push_pair(&mut stack, &mut sp, out1, out2, depth + 1)
+                        && push_pair(&mut stack, &mut sp, int1, int2, depth + 1)
+                }
+                _ => false,
+            },
+            TyView::ConstValue { ty: t1, bits: b1 } => match vb {
+                TyView::ConstValue { ty: t2, bits: b2 } if b1 == b2 => {
+                    push_pair(&mut stack, &mut sp, t1, t2, depth + 1)
+                }
+                _ => false,
+            },
+            TyView::Infer(v1) => matches!(vb, TyView::Infer(v2) if v1 == v2),
+            TyView::ConstInfer(v1) => matches!(vb, TyView::ConstInfer(v2) if v1 == v2),
+            TyView::Error => false,
         };
-        let push_list = |tcx: &mut C, l1: TyList, l2: TyList, d: usize, buf: &mut [(Ty, Ty, usize); WORKLIST_CAP], top: &mut usize| -> bool {
-            let n = tcx.list_len(l1);
-            if n != tcx.list_len(l2) {
-                return false;
-            }
-            for i in 0..n {
-                let Some(slot) = buf.get_mut(*top) else {
-                    return false;
-                };
-                *slot = (tcx.list_get(l1, i), tcx.list_get(l2, i), d);
-                *top += 1;
-            }
-            true
-        };
-        match (cx.view(a), cx.view(b)) {
-            (TyView::Bool, TyView::Bool)
-            | (TyView::Char, TyView::Char)
-            | (TyView::Str, TyView::Str)
-            | (TyView::Never, TyView::Never) => {}
-            (TyView::Int(x), TyView::Int(y)) if x == y => {}
-            (TyView::Uint(x), TyView::Uint(y)) if x == y => {}
-            (TyView::Float(x), TyView::Float(y)) if x == y => {}
-            (TyView::Param(x), TyView::Param(y)) if x == y => {}
-            (TyView::Foreign(k1), TyView::Foreign(k2)) if k1 == k2 => {}
-            (TyView::ConstParam(p1), TyView::ConstParam(p2)) if p1 == p2 => {}
-            (TyView::Ref(m1, t1), TyView::Ref(m2, t2))
-            | (TyView::Ptr(m1, t1), TyView::Ptr(m2, t2))
-                if m1 == m2 =>
-            {
-                if !push_pair(t1, t2, depth + 1) {
-                    return false;
-                }
-            }
-            (TyView::Slice(t1), TyView::Slice(t2)) => {
-                if !push_pair(t1, t2, depth + 1) {
-                    return false;
-                }
-            }
-            (TyView::Array(t1, c1), TyView::Array(t2, c2)) => {
-                if !push_pair(t1, t2, depth + 1) || !push_pair(c1, c2, depth + 1) {
-                    return false;
-                }
-            }
-            (TyView::Adt(k1, l1), TyView::Adt(k2, l2))
-            | (TyView::Opaque(k1, l1), TyView::Opaque(k2, l2))
-            | (TyView::FnDef(k1, l1), TyView::FnDef(k2, l2))
-                if k1 == k2 =>
-            {
-                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
-                    return false;
-                }
-            }
-            (TyView::Tuple(l1), TyView::Tuple(l2)) | (TyView::Union(l1), TyView::Union(l2)) => {
-                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
-                    return false;
-                }
-            }
-            (TyView::Record(s1, l1), TyView::Record(s2, l2)) if s1 == s2 => {
-                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
-                    return false;
-                }
-            }
-            (TyView::FnPtr(l1, h1), TyView::FnPtr(l2, h2)) if h1 == h2 => {
-                if !push_list(cx, l1, l2, depth + 1, &mut stack, &mut sp) {
-                    return false;
-                }
-            }
-            (TyView::ConstValue { ty: t1, bits: b1 }, TyView::ConstValue { ty: t2, bits: b2 })
-                if b1 == b2 =>
-            {
-                if !push_pair(t1, t2, depth + 1) {
-                    return false;
-                }
-            }
-            _ => return false,
+        if !ok {
+            return false;
         }
     }
     true
@@ -525,15 +642,22 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let scalar_rty = region_env.analysis.scalar(0);
         let mut next_region_id: u32 = 1;
 
-        let mut ctx_bindings: Vec<ActiveCap, Alloc<'a>> = Vec::new_in(alloc);
-        let mut ctx_frames: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+        let cap_hint = self.body.with_stmts.len()
+            + self.body.with_blocks.len()
+            + self.body.region_stmts.len()
+            + self.body.params.len()
+            + 8;
+        let mut ctx_bindings: Vec<ActiveCap, Alloc<'a>> = Vec::with_capacity_in(cap_hint, alloc);
+        let mut ctx_frames: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
         ctx_frames.push(0);
 
-        let mut active_regions: Vec<ActiveRegion, Alloc<'a>> = Vec::new_in(alloc);
-        let mut local_region_stack: Vec<LexicalRegionId, Alloc<'a>> = Vec::new_in(alloc);
+        let mut active_regions: Vec<ActiveRegion, Alloc<'a>> =
+            Vec::with_capacity_in(self.body.params.len() + self.body.region_stmts.len() + 4, alloc);
+        let mut local_region_stack: Vec<LexicalRegionId, Alloc<'a>> =
+            Vec::with_capacity_in(self.body.region_stmts.len() + 4, alloc);
         // Base index in `local_region_stack` for the innermost enclosing function/closure body
         // so `return` inside a closure checks only regions declared inside that closure.
-        let mut return_region_base: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+        let mut return_region_base: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(8, alloc);
         return_region_base.push(0);
 
         let n_pats = self.body.pats.len();
@@ -552,13 +676,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Per enclosing closure/async block frame (index `k` = closure depth `k + 1`):
         // outer-declared region types and owner pats captured by that closure/async block.
         let mut closure_captures: Vec<Vec<(RegionTyId, Option<PatId>), Alloc<'a>>, Alloc<'a>> =
-            Vec::new_in(alloc);
+            Vec::with_capacity_in(4, alloc);
         // Per enclosing closure/async block frame: Capless reach capabilities (`RcapSet`)
         // witnessing outer `using` / local-region capabilities captured by that closure.
-        let mut closure_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::new_in(alloc);
+        let mut closure_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::with_capacity_in(4, alloc);
         // Per enclosing closure/async block frame: unified `RegionLattice` provenance captured
         // from outer `'module` / `'actor` / `'region` / `'self` bindings.
-        let mut closure_tiers: Vec<TierProvenance, Alloc<'a>> = Vec::new_in(alloc);
+        let mut closure_tiers: Vec<TierProvenance, Alloc<'a>> = Vec::with_capacity_in(4, alloc);
 
         let mut pat_rcaps: Vec<RcapSet, Alloc<'a>> = Vec::with_capacity_in(n_pats, alloc);
         pat_rcaps.resize(n_pats, RcapSet::EMPTY);
@@ -3850,5 +3974,43 @@ mod tests {
                 checked.diags
             );
         }
+    }
+
+    #[test]
+    fn using_dynamic_trait_object_capability_matches_via_ty_eq() {
+        let mut fx = Fx::new();
+        let sized = fx.tr("Sized", 1, [].into(), &[]);
+        let logger = fx.tr("Logger", 1, [].into(), &[]);
+        fx.lang(LangItem::Sized, sized);
+
+        let unit = fx.unit();
+        let ex_logger = fx.ty(PNode::ExTrait(logger, crate::ids::List::EMPTY));
+        let dyn_preds = fx.list(&[ex_logger]);
+        let dyn_logger = fx.ty(PNode::Dynamic(dyn_preds));
+        let ref_dyn_logger = fx.r(Mutbl::Not, dyn_logger);
+
+        let log_msg = fx.func("log_msg", 0, &[ref_dyn_logger], unit, [].into());
+        fx.set_using_params(
+            log_msg,
+            &[UsingParam { name: Name::of("log"), param_index: 0, mutbl: Mutbl::Not }],
+        );
+
+        let caller = fx.func("caller", 0, &[ref_dyn_logger], unit, [].into());
+        fx.set_using_params(
+            caller,
+            &[UsingParam { name: Name::of("log"), param_index: 0, mutbl: Mutbl::Not }],
+        );
+        fx.finish();
+
+        let mut bb = Bb::new();
+        let _log_p = bb.param("log");
+        let f_path = bb.path(&["log_msg"]);
+        let call = bb.call(f_path, &[]);
+        let checked = run_check(&fx, &bb, caller, call);
+        assert!(
+            checked.diags.is_empty(),
+            "`using log: &dyn Logger` must match callee's `using log: &dyn Logger`: {:?}",
+            checked.diags
+        );
     }
 }

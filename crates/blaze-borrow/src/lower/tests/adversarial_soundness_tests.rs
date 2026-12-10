@@ -740,3 +740,104 @@ fn adversarial_linear_drops_overwrites_generic_sink_forget_and_fn_closure_reject
         );
     }
 }
+
+#[test]
+fn linear_union_and_linear_type_param_drops_are_caught() {
+    let mut fx = Fx::new();
+    let unit = fx.unit();
+    let u32_t = fx.u32();
+    let tok_k = fx.strukt("LinTok", 0, &[]);
+    let tok_t = fx.adt(tok_k, &[]);
+    let union_list = fx.list(&[tok_t, u32_t]);
+    let union_t = fx.ty(PNode::Union(union_list));
+    let p0 = fx.param(0);
+
+    let f_drop_param = fx.func("drop_linear_param", 1, &[p0], unit, vec::Vec::new());
+    let f_drop_union = fx.func("drop_linear_union", 0, &[union_t], unit, vec::Vec::new());
+    fx.finish();
+
+    let mut decls = Decls::new();
+    decls.adt(tok_k, 0);
+    decls.func(f_drop_param, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+    decls.func(f_drop_union, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[union_t], output: unit, slots: &[] });
+
+    let facts = AdvFacts::default();
+
+    struct ParamUnionLinF {
+        tok_k: ItemKey,
+        linear_params: u64,
+    }
+    impl LinearFacts for ParamUnionLinF {
+        fn adt(&self, adt: ItemKey) -> Option<LinearAdt> {
+            if adt == self.tok_k {
+                Some(LinearAdt {
+                    mark: Mark::Linear,
+                    holds: Holds::default(),
+                    is_enum: false,
+                    variants: 1,
+                    boxed: false,
+                    holder: false,
+                })
+            } else {
+                None
+            }
+        }
+        fn field(&self, _: ItemKey, _: u32, _: u32) -> Option<Holds> {
+            None
+        }
+        fn field_count(&self, _: ItemKey, _: u32) -> Option<u32> {
+            Some(0)
+        }
+        fn callee(&self, _: ItemKey) -> LinCallee {
+            LinCallee::Plain
+        }
+        fn owner_consumes(&self) -> bool {
+            false
+        }
+        fn owner_linear_params(&self) -> u64 {
+            self.linear_params
+        }
+    }
+
+    // 1. Dropping a `#[blaze::linear]` type parameter `T` (`owner_linear_params() == 1`) -> Dropped!
+    {
+        let lin = ParamUnionLinF { tok_k, linear_params: 1 };
+        let mut b = Bb::new();
+        let _x = b.param("x");
+        let root = b.block(&[], None);
+        let alloc = blaze_own::testing::heap().alloc();
+        let view = b.view(f_drop_param, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+            LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
+            LinearOutcome::NoLinear => panic!("expected linear check to run for linear type param"),
+        };
+        assert!(
+            ks.contains(&LinearKind::Dropped),
+            "dropping `#[blaze::linear]` type parameter T MUST report LinearKind::Dropped, got {ks:?}"
+        );
+    }
+
+    // 2. Dropping a structural union `LinTok | u32` holding a linear token -> Dropped!
+    {
+        let lin = ParamUnionLinF { tok_k, linear_params: 0 };
+        let mut b = Bb::new();
+        let _u = b.param("u");
+        let root = b.block(&[], None);
+        let alloc = blaze_own::testing::heap().alloc();
+        let view = b.view(f_drop_union, root);
+        let mut ck = checked(&fx, &view);
+        let regions = decls.lay(fx.t.view(), &mut ck.types);
+        let with = WithRegions { base: &facts, regions: &regions };
+        let ks: vec::Vec<LinearKind> = match check_linear(&view, &ck, &with, &lin, None, alloc).expect("check_linear") {
+            LinearOutcome::Checked(fs) => fs.iter().map(|f| f.kind).collect(),
+            LinearOutcome::NoLinear => panic!("expected linear check to run for union holding linear token"),
+        };
+        assert!(
+            ks.contains(&LinearKind::Dropped),
+            "dropping structural union `LinTok | u32` MUST report LinearKind::Dropped, got {ks:?}"
+        );
+    }
+}

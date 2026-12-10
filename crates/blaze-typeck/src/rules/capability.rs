@@ -240,8 +240,8 @@ fn is_capability_trait_in<'a, W: World>(
     capability_traits: &[ItemKey],
     alloc: Alloc<'a>,
 ) -> Result<bool, Stop> {
-    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-    let mut work: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut work: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     work.push(root_trait);
     let mut steps: usize = 0;
 
@@ -538,9 +538,9 @@ fn walk_adt_fields_capabilities_in<'a, W: World>(
         return Ok(out);
     };
     let is_enum = def.kind == AdtKind::Enum;
-    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
+    let mut visited: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
     visited.push(adt);
-    let mut path_buf: Vec<Name, Alloc<'a>> = Vec::new_in(alloc);
+    let mut path_buf: Vec<Name, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
 
     for variant in def.variants {
         let variant_name = is_enum.then_some(variant.name);
@@ -740,9 +740,9 @@ fn walk_pty<'a, 't, W: World>(
     hit: &mut Option<Hit>,
     alloc: Alloc<'a>,
 ) -> Result<(), Stop> {
-    let mut substs: Vec<SubstNode<'t>, Alloc<'a>> = Vec::new_in(alloc);
-    let mut clean_mono: Vec<ItemKey, Alloc<'a>> = Vec::new_in(alloc);
-    let mut work: Vec<WalkStep<'t>, Alloc<'a>> = Vec::new_in(alloc);
+    let mut substs: Vec<SubstNode<'t>, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut clean_mono: Vec<ItemKey, Alloc<'a>> = Vec::with_capacity_in(16, alloc);
+    let mut work: Vec<WalkStep<'t>, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let mut steps: usize = 0;
     work.push(WalkStep::Visit {
         types: root_types,

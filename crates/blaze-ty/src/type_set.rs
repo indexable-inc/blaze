@@ -25,7 +25,7 @@ use crate::guarded::GuardedVec;
 
 use crate::cx::TyCx;
 use crate::flags::Flags;
-use crate::fold::{AllInvariant, Engine, Hook, Step};
+use crate::fold::{AllInvariant, Hook, Step};
 use crate::ids::{Node, Region, TAG_REGION, Ty};
 use crate::infer::Vars;
 use crate::tys::Tys;
@@ -90,11 +90,20 @@ impl Hook for EraseRegions {
 }
 
 /// Returns `ty` with all lifetimes replaced by [`Region::ERASED`].
+///
+/// Reuses `cx.eng` (and short-circuits in O(1) via `Flags` when `ty` contains no regions) so
+/// callers never leak a fresh 64 KiB fold cache into `scratch` per call.
 pub fn erase_regions<'a>(cx: &mut TyCx<'_>, ty: Ty, scratch: Alloc<'a>) -> Ty {
-    let mut engine = Engine::new_in(scratch);
+    let _ = scratch;
+    let flags = cx.tys.node_flags(ty.node());
+    if !flags.has(Flags::FREE_REGIONS | Flags::RE_INFER | Flags::PARAM | Flags::PLACEHOLDER | Flags::CANONICAL)
+        && flags.outer_binder() == 0
+    {
+        return ty;
+    }
     let mut vo = AllInvariant;
     let mut hook = EraseRegions;
-    let Ok(node) = engine.run(&mut cx.tys, &mut cx.vars, &mut vo, &mut hook, ty.node(), 0);
+    let Ok(node) = cx.eng.run(&mut cx.tys, &mut cx.vars, &mut vo, &mut hook, ty.node(), 0);
     node.as_ty().unwrap_or(ty)
 }
 
@@ -329,7 +338,10 @@ impl<'a> TypeSet<'a> {
             return Err(TypeSetError::BothOpen { lhs, rhs });
         }
 
-        let mut residual = GuardedVec::new_in(alloc);
+        let mut residual = GuardedVec::with_capacity_in(
+            concrete.members.len().saturating_sub(self.members.len()),
+            alloc,
+        );
         let (mut i, mut j) = (0, 0);
         while i < self.members.len() && j < concrete.members.len() {
             let p = self.members[i];
@@ -499,5 +511,31 @@ mod tests {
         assert_eq!(lay1[0].offset, 0); // i64 at 0..8
         assert_eq!(lay1[1].offset, 8); // u32 at 8..12
         assert_eq!(lay1[2].offset, 12); // u8 at 12..13, padded to 16
+    }
+
+    #[test]
+    fn erase_regions_fast_path_and_reused_engine_consistency() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+
+        // Region-free primitives short-circuit via O(1) flags fast path.
+        let u32_ty = Ty::uint(UintTy::U32);
+        assert_eq!(erase_regions(&mut cx, u32_ty, alloc), u32_ty);
+
+        // Nested region-bearing types (`&'a T`, `&'a out T`, tuple) erase cleanly across repeated
+        // calls reusing `cx.eng` without polluting memo/stacks.
+        let r0 = cx.tys.re_early_param(0);
+        let r1 = cx.tys.re_early_param(1);
+        let out_r0 = cx.tys.out_ref(r0, u32_ty);
+        let out_r1 = cx.tys.out_ref(r1, u32_ty);
+        let ref_r0 = cx.tys.reference(r0, out_r0, Mutability::Not);
+        let ref_r1 = cx.tys.reference(r1, out_r1, Mutability::Not);
+        let tup0 = cx.tys.tuple_of(&[ref_r0, u32_ty]);
+        let tup1 = cx.tys.tuple_of(&[ref_r1, u32_ty]);
+
+        let e0 = erase_regions(&mut cx, tup0, alloc);
+        let e1 = erase_regions(&mut cx, tup1, alloc);
+        assert_eq!(e0, e1);
+        assert_eq!(erase_regions(&mut cx, e0, alloc), e0);
     }
 }
