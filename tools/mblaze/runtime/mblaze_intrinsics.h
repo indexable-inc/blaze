@@ -312,25 +312,29 @@ static inline uint64_t mb_rotr_u64(uint64_t x, uint32_t n) {
 static inline uint8_t mb_rotate_left_u8(uint8_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 7u);
     unsigned int ux = (unsigned int)x;
-    return (s == 0u) ? x : (uint8_t)((ux << s) | (ux >> (8u - s)));
+    if (s == 0u) { return x; }
+    return (uint8_t)((ux << s) | (ux >> (8u - s)));
 }
 
 static inline uint8_t mb_rotate_right_u8(uint8_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 7u);
     unsigned int ux = (unsigned int)x;
-    return (s == 0u) ? x : (uint8_t)((ux >> s) | (ux << (8u - s)));
+    if (s == 0u) { return x; }
+    return (uint8_t)((ux >> s) | (ux << (8u - s)));
 }
 
 static inline uint16_t mb_rotate_left_u16(uint16_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 15u);
     unsigned int ux = (unsigned int)x;
-    return (s == 0u) ? x : (uint16_t)((ux << s) | (ux >> (16u - s)));
+    if (s == 0u) { return x; }
+    return (uint16_t)((ux << s) | (ux >> (16u - s)));
 }
 
 static inline uint16_t mb_rotate_right_u16(uint16_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 15u);
     unsigned int ux = (unsigned int)x;
-    return (s == 0u) ? x : (uint16_t)((ux >> s) | (ux << (16u - s)));
+    if (s == 0u) { return x; }
+    return (uint16_t)((ux >> s) | (ux << (16u - s)));
 }
 
 static inline uint32_t mb_rotate_left_u32(uint32_t x, uint32_t n) { return mb_rotl_u32(x, n); }
@@ -694,7 +698,7 @@ typedef struct MbOverflowIsize { ptrdiff_t val; bool overflowed; } MbOverflowIsi
 static inline MbOverflowU8 mb_overflowing_add_u8(uint8_t a, uint8_t b) {
     MbOverflowU8 r;
     r.val = mb_wrapping_add_u8(a, b);
-    r.overflowed = (a > (uint8_t)(UINT8_MAX - b));
+    r.overflowed = ((unsigned int)a + (unsigned int)b > (unsigned int)UINT8_MAX);
     return r;
 }
 static inline MbOverflowU8 mb_overflowing_sub_u8(uint8_t a, uint8_t b) {
@@ -714,7 +718,7 @@ static inline MbOverflowU8 mb_overflowing_mul_u8(uint8_t a, uint8_t b) {
 static inline MbOverflowU16 mb_overflowing_add_u16(uint16_t a, uint16_t b) {
     MbOverflowU16 r;
     r.val = mb_wrapping_add_u16(a, b);
-    r.overflowed = (a > (uint16_t)(UINT16_MAX - b));
+    r.overflowed = ((unsigned int)a + (unsigned int)b > (unsigned int)UINT16_MAX);
     return r;
 }
 static inline MbOverflowU16 mb_overflowing_sub_u16(uint16_t a, uint16_t b) {
