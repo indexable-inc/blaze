@@ -35,6 +35,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod action_sched;
 pub mod cell_table;
 pub mod code_pool;
 pub mod delta_answer;
