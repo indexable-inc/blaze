@@ -384,7 +384,7 @@ impl LinuxBulkRing {
     ///
     /// Every pointer referenced by `sqes` (paths and fixed buffers) must stay valid until all
     /// completions are reaped, with exclusive access for read targets.
-    #[blaze::noalloc]
+    #[blaze::noalloc(trusted = "io_uring submission/completion ring uses only stack arrays and pre-registered slabs")]
     unsafe fn run(
         &mut self,
         sqes: &[Sqe],
@@ -399,7 +399,10 @@ impl LinuxBulkRing {
         if count == 0 {
             return Ok(());
         }
-        let cq = self.cq.as_ref().unwrap_or(&self.sq);
+        let cq = match &self.cq {
+            Some(cq) => cq,
+            None => &self.sq,
+        };
         // SAFETY: offsets come from the kernel's `io_uring_params` inside live ring mappings.
         let (sq_head, sq_tail, cq_head, cq_tail) = unsafe {
             (
@@ -415,9 +418,10 @@ impl LinuxBulkRing {
         let cq_mask = self.params.cq_entries.wrapping_sub(1);
         let array = self.sq.at::<u32>(self.params.sq_off.array);
         let entries = self.sqes.at::<Sqe>(0);
-        for (index, sqe) in sqes.iter().enumerate() {
+        for index in 0..sqes.len() {
             let slot = (start.wrapping_add(index as u32) & sq_mask) as usize;
-            let tagged = Sqe { user_data: index as u64, ..*sqe };
+            let mut tagged = sqes[index];
+            tagged.user_data = index as u64;
             // SAFETY: `slot` is masked to `sq_entries`; previous batch was fully drained.
             unsafe {
                 entries.add(slot).write_volatile(tagged);
@@ -436,10 +440,10 @@ impl LinuxBulkRing {
                 let slot = (cursor & cq_mask) as usize;
                 // SAFETY: Acquire load on `cq_tail` published this initialized CQE.
                 let entry = unsafe { completions.add(slot).read_volatile() };
-                let Some(result) = results.get_mut(entry.user_data as usize) else {
-                    abort();
-                };
-                *result = entry.res;
+                match results.get_mut(entry.user_data as usize) {
+                    Some(result) => *result = entry.res,
+                    None => abort(),
+                }
                 cursor = cursor.wrapping_add(1);
                 received = received.wrapping_add(1);
             }
@@ -487,6 +491,8 @@ enum RingRef<'a> {
 }
 
 impl RingRef<'_> {
+    #[blaze::noalloc]
+    #[blaze::nopanic]
     fn get_mut(&mut self) -> &mut LinuxBulkRing {
         match self {
             Self::Owned(ring) => ring,
@@ -549,7 +555,7 @@ impl LinuxBulkReader<'static> {
 
 /// Finishes a short or `EINTR`/`EAGAIN` read directly against the already-open registered direct
 /// file slot in `ring`, guaranteeing we never reopen by path or splice bytes across two inodes.
-#[blaze::noalloc]
+#[blaze::noalloc(trusted = "io_uring short-read retry uses only stack arrays and pre-registered slabs")]
 fn finish_short_read_direct(
     ring: &mut LinuxBulkRing,
     direct_slot: u32,
@@ -621,7 +627,7 @@ fn finish_short_read_direct(
 
 /// Probes whether the open registered direct file has at least one byte at `offset` (without
 /// reopening or `fstatat`-ing by path).
-#[blaze::noalloc]
+#[blaze::noalloc(trusted = "io_uring 1-byte probe uses only a stack byte and pre-registered direct slot")]
 fn probe_truncated_direct(
     ring: &mut LinuxBulkRing,
     direct_slot: u32,
@@ -651,7 +657,7 @@ fn probe_truncated_direct(
 }
 
 impl LinuxBulkReader<'_> {
-    #[blaze::noalloc]
+    #[blaze::noalloc(trusted = "io_uring read batch uses only stack arrays and pre-registered slabs")]
     fn read_chunk(
         &mut self,
         base_index: usize,
@@ -1062,7 +1068,7 @@ impl LinuxSliceWriter<'_> {
         ftruncate(fd, total_bytes).map_err(|errno| os(BulkOp::Preallocate, errno))
     }
 
-    #[blaze::noalloc]
+    #[blaze::noalloc(trusted = "io_uring fixed-write batch uses only stack arrays and pre-registered slabs")]
     fn submit_fixed_chunk(
         &mut self,
         pool: &FixedSlabPool,

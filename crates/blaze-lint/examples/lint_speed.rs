@@ -35,6 +35,10 @@ fn seconds_since(clock: &Clock, from: Instant) -> f64 {
 
 #[bstd::main(src = dir("."))]
 fn main(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnly>) -> Result<(), Error> {
+    run(cx, out, args, clock, heap, src)
+}
+
+fn run(cx: &Cx, out: Out, args: Args, clock: Clock, heap: Heap, src: Dir<ReadOnly>) -> Result<(), Error> {
     let Some(path) = args.get(1) else {
         return Err(Error::new("lint_speed: give a .rs file, and how many times to lint it (default 100)"));
     };
