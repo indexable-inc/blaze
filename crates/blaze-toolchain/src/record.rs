@@ -29,7 +29,7 @@
 //! Many crates may share one pack. Crates are in the order the tool gives them; a target's units
 //! are in blaze-unit-graph's order. Two writers of one input write equal bytes (rule 25).
 
-use blaze_fetch::Blake3;
+use blaze_pack::Blake3;
 use blaze_own::{AVec, Alloc, AllocFailure};
 
 use crate::ToolchainId;

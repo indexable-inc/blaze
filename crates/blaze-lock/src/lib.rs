@@ -1,8 +1,7 @@
 //! blaze's one lock home (rule `standard-structures`, docs/plan/design/named-locks.md): a
 //! mutex [`Lock`], a reader-writer lock [`ReadLock`] and a condition [`Signal`], each named at
 //! construction (`Lock::new("store.packs", ..)`) and built on blaze's own word locks
-//! ([`raw`]: a futex word on Linux, the wait on an address on macOS). Every other lock in the
-//! tree is banned in `.clippy.toml`.
+//! ([`raw`]: a futex word on Linux, `os_sync_wait_on_address` on macOS).
 //!
 //! The fast path is [`raw`]'s: an uncontended acquire is its one compare-and-swap, and a
 //! release adds one relaxed load of a counter on the same cache line. Nothing reads a clock,
@@ -16,51 +15,38 @@
 //!   lock next reads it;
 //! - the waiter hands one [`LockWait`] to [`Probe::record`].
 //!
-//! A holder that took the lock without waiting has no acquire time (that would put a clock read
-//! on the fast path), so its hold is counted from when the first of the current waiters began
-//! ([`Held::whole`] is false); a holder that waited knows its acquire time, and its hold is
-//! whole. Under contention that never lets the waiter count reach zero, that first waiter can
-//! be long gone, so such a hold is an upper bound. A writer waiting behind readers has no
-//! holder stamp (shared holders are not stamped), so the wait-for graph draws no edge for it.
-//!
-//! The probe is the process's ([`install`], which a recorder calls when it starts) or the
-//! lock's own ([`Lock::probed`], for a simulation). [`Lock::enqueue`] is the slow path split in
-//! two halves that never block, so a deterministic simulation drives the same recording code a
-//! real wait runs.
-//!
 //! **Every contended acquire is metered, with or without a probe** (D171, D179; docs/plan/
 //! design/lock-policy.md, "A lock earns its place"): on its way out the waiter hands its lock's
 //! name, how it waited (a reader behind a writer, a writer behind readers), its wait and the
 //! holder it waited behind (the holder's task, [`blaze_meter::doing`], and its hold) to
 //! [`blaze_meter::lock_waited`], into the thread's lock table, which a task's `Used` and the
-//! profile's `locks:` section read. Without a probe the clock is the lock's own: an [`Instant`]
-//! its contention slot took when it was made, read only on a slow path. A lock with no
-//! contention has no slot and pays nothing.
-//!
-//! THE FAST PATH, unchanged (rule 67): `lock`, `read`, `write` and their `try_` forms are the
-//! raw lock's one compare-and-swap and the owner stamp (one relaxed store); a guard's drop is
-//! one relaxed store and one relaxed load of `waiting`. Everything this file records is behind
-//! `lock_slow`, `read_slow`, `write_slow` (each `#[cold] #[inline(never)]`, entered only after
-//! the CAS failed), `try_lock_for` after its failed try, `enqueue`, and `Meta::released`
-//! (`#[cold]`, entered only when `waiting` is not zero): no added instruction on a take or a
-//! release that nobody waited behind. Acquires are not counted, so a lock never contended is not
-//! seen by the record (counting one would be an add on every take).
+//! profile's `locks:` section read. Without a probe the clock is the lock's own monotonic
+//! nanosecond counter, read only on a slow path. A lock with no contention has no slot and
+//! pays nothing.
 
-use std::{
+#![no_std]
+#![deny(unsafe_code)]
+#![deny(blaze::std_use)]
+#![feature(allocator_api, thread_local, cfg_target_thread_local, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+
+#[cfg(test)]
+extern crate std;
+
+use core::{
     any::type_name,
     fmt,
     ops::{Deref, DerefMut},
     panic::Location,
     ptr,
     sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub mod graph;
-pub(crate) mod raw;
+mod pool;
+pub mod raw;
 pub mod stall;
-#[cfg(test)]
-mod tests;
 
 pub use self::graph::{set_thread_mark, thread_mark};
 
@@ -118,7 +104,7 @@ pub struct Held {
 pub struct LockWait {
     /// The lock's name, as its construction gave it.
     pub lock: &'static str,
-    /// The type it guards (`std::any::type_name`), which `blaze debug locks` reads its
+    /// The type it guards (`core::any::type_name`), which `blaze debug locks` reads its
     /// recommendation from (a map, an integer, a queue).
     pub value_type: &'static str,
     pub mode: Mode,
@@ -134,8 +120,8 @@ pub struct LockWait {
     pub holder: Option<Held>,
 }
 
-/// Where locks record their waits: a profiler the process installs, or a simulation. Every method is called only on a slow path, never while an uncontended lock is
-/// taken or let go.
+/// Where locks record their waits: a profiler the process installs, or a simulation. Every
+/// method is called only on a slow path, never while an uncontended lock is taken or let go.
 pub trait Probe: Sync {
     /// Now, in nanoseconds on the probe's clock (the injected clock: the profiler's monotonic
     /// one, or a simulation's virtual one).
@@ -199,16 +185,16 @@ fn deref_static(probe: *mut &'static dyn Probe) -> &'static &'static dyn Probe {
 
 /// What a lock keeps of its contention: made the first time an acquire of it waits (or when
 /// it is made with its own probe), and only ever touched on a slow path.
-struct Contention {
+pub(crate) struct Contention {
     /// The lock's own probe; `None` records into the process's.
     probe: Option<&'static dyn Probe>,
     /// When the first of the current waiters began, on the probe's clock.
     since_ns: AtomicU64,
     /// The last holder that let go while someone waited, for the next waiter to take.
     held: raw::Mutex<Option<Held>>,
-    /// The lock's own clock when it has no probe: nanoseconds from this instant, taken when the
+    /// The lock's own clock origin when it has no probe: monotonic nanoseconds taken when the
     /// slot was made (its first contended acquire), read only on a slow path.
-    base: Instant,
+    base_ns: u64,
     /// The control's planted bug ([`Lock::probed_planted`]); `None` in shipped code.
     plant: LockPlant,
 }
@@ -219,7 +205,7 @@ impl Contention {
             probe,
             since_ns: AtomicU64::new(0),
             held: raw::Mutex::new(None),
-            base: Instant::now(),
+            base_ns: raw::monotonic_ns(),
             plant,
         }
     }
@@ -266,10 +252,10 @@ impl Meta {
         (!it.is_null()).then(|| self.read_slot(it))
     }
 
-    #[expect(unsafe_code, reason = "the slot is a leaked-until-drop box owned by this lock")]
+    #[expect(unsafe_code, reason = "the slot is a pool-allocated slot owned by this lock until drop")]
     fn read_slot(&self, it: *mut Contention) -> &Contention {
-        // SAFETY: a non-null `contention` came from `Box::into_raw` in `slot_or_make` (or
-        // `with_slot`) and is freed only in `Drop for Meta`, which `&self` outlives.
+        // SAFETY: a non-null `contention` came from `pool::alloc_contention` and is freed only
+        // in `Drop for Meta`, which `&self` outlives.
         unsafe { &*it }
     }
 
@@ -295,8 +281,7 @@ impl Meta {
         if let Some(it) = self.slot() {
             return it;
         }
-        // alloc: once a lock's life, on its first contended acquire; freed with the lock.
-        let made = Box::into_raw(Box::new(Contention::new(None, LockPlant::None)));
+        let made = pool::alloc_contention(Contention::new(None, LockPlant::None));
         match self.contention.compare_exchange(
             ptr::null_mut(),
             made,
@@ -305,18 +290,18 @@ impl Meta {
         ) {
             Ok(_) => self.read_slot(made),
             Err(theirs) => {
-                drop(take_box(made));
+                release_slot(made);
                 self.read_slot(theirs)
             }
         }
     }
 
-    /// Now on this lock's clock: the probe's, else the slot's own instant (at least 1, since 0
-    /// means "taken without waiting" to a guard).
+    /// Now on this lock's clock: the probe's, else the slot's own monotonic clock (at least 1,
+    /// since 0 means "taken without waiting" to a guard).
     fn now_ns(probe: Option<&'static dyn Probe>, slot: &Contention) -> u64 {
         match probe {
             Some(probe) => probe.now_ns(),
-            None => u64::try_from(slot.base.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1),
+            None => raw::monotonic_ns().saturating_sub(slot.base_ns).max(1),
         }
     }
 
@@ -348,18 +333,18 @@ impl Meta {
     }
 }
 
-#[expect(unsafe_code, reason = "frees the slot `slot_or_make` boxed")]
-fn take_box(it: *mut Contention) -> Box<Contention> {
-    // SAFETY: `it` came from `Box::into_raw` and is freed exactly once: by the loser of the
-    // race that made it, or by `Drop for Meta`.
-    unsafe { Box::from_raw(it) }
+#[expect(unsafe_code, reason = "returns the slot allocated by `pool::alloc_contention`")]
+fn release_slot(it: *mut Contention) {
+    // SAFETY: `it` came from `pool::alloc_contention` and is freed exactly once: by the loser
+    // of the race that made it, or by `Drop for Meta`.
+    unsafe { pool::free_contention(it) };
 }
 
 impl Drop for Meta {
     fn drop(&mut self) {
         let it = *self.contention.get_mut();
         if !it.is_null() {
-            drop(take_box(it));
+            release_slot(it);
         }
     }
 }
@@ -389,7 +374,7 @@ pub enum LockPlant {
     ChargesAnotherName,
 }
 
-impl crate::planted::Plants for LockPlant {}
+impl blaze_own::planted::Plants for LockPlant {}
 
 /// The name a [`LockPlant::ChargesAnotherName`] lock charges its waits under.
 pub const PLANTED_OTHER_NAME: &str = "lock.planted.another";
@@ -415,14 +400,16 @@ impl<'a> Waiting<'a> {
         };
         // With no probe there is no clock to age a wait by, so the graph does not see it: the
         // daemon, whose watchdog reads the graph, always has the profiler's probe installed.
-        let registered = probe.map(|_| graph::register(
-            graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
-            span,
-            start_ns,
-            None,
-            Some(site),
-            Some(&meta.owner),
-        ));
+        let registered = probe.map(|_| {
+            graph::register(
+                graph::lock(meta.name, mode, ptr::from_ref(meta).addr()),
+                span,
+                start_ns,
+                None,
+                Some(site),
+                Some(&meta.owner),
+            )
+        });
         Waiting {
             meta,
             probe,
@@ -444,8 +431,17 @@ impl<'a> Waiting<'a> {
             LockPlant::None => self.meta.name,
             LockPlant::ChargesAnotherName => PLANTED_OTHER_NAME,
         };
-        let metered = holder.map(|it| blaze_meter::LockHolder { doing: it.doing, hold_ns: it.hold_ns, whole: it.whole });
-        blaze_meter::lock_waited(name, behind(self.mode, holder.map(|it| it.mode)), now.saturating_sub(self.start_ns), metered);
+        let metered = holder.map(|it| blaze_meter::LockHolder {
+            doing: it.doing,
+            hold_ns: it.hold_ns,
+            whole: it.whole,
+        });
+        blaze_meter::lock_waited(
+            name,
+            behind(self.mode, holder.map(|it| it.mode)),
+            now.saturating_sub(self.start_ns),
+            metered,
+        );
     }
 
     /// The lock taken: ends the span, records the wait, and gives the guard's acquire time.
@@ -534,10 +530,14 @@ impl<T> Lock<T> {
     }
 
     /// [`Lock::probed`] with a planted bug in its record: the lock record's control.
-    pub fn probed_planted(name: &'static str, value: T, probe: &'static dyn Probe, plant: LockPlant) -> Lock<T> {
+    pub fn probed_planted(
+        name: &'static str,
+        value: T,
+        probe: &'static dyn Probe,
+        plant: LockPlant,
+    ) -> Lock<T> {
         let lock = Lock::new(name, value);
-        // alloc: a simulation's lock, made with its slot.
-        let slot = Box::into_raw(Box::new(Contention::new(Some(probe), plant)));
+        let slot = pool::alloc_contention(Contention::new(Some(probe), plant));
         lock.meta.contention.store(slot, Ordering::Release);
         lock
     }
@@ -553,8 +553,8 @@ impl<T: ?Sized> Lock<T> {
     }
 
     /// Allocate the contention slot up front so the first contended acquire on a hot path makes
-    /// no heap allocation.
-    pub(crate) fn prewarm_contention(&self) {
+    /// no pool allocation.
+    pub fn prewarm_contention(&self) {
         let _ = self.meta.slot_or_make();
     }
 
@@ -899,10 +899,10 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for ReadLock<T> {
 
 // --- Signal -----------------------------------------------------------------------------------
 
-/// Runs `wait`, a wait for a notify of the signal `name` (a [`Signal`]'s, a
-/// [`crate::chan`]'s), inside its span and wait-graph row; `left` is the time from now to its
-/// deadline (`None`: it has none), which the row says on the probe's clock.
-pub(crate) fn signal_span<R>(
+/// Runs `wait`, a wait for a notify of the signal `name` (a [`Signal`]'s or a channel's), inside
+/// its span and wait-graph row; `left` is the time from now to its deadline (`None`: it has
+/// none), which the row says on the probe's clock.
+pub fn signal_span<R>(
     name: &'static str,
     left: Option<Duration>,
     wait: impl FnOnce() -> R,
@@ -966,28 +966,9 @@ impl Signal {
         });
     }
 
-    /// Waits for a notify by `deadline`: whether the deadline passed first.
-    pub fn wait_until<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>, deadline: Instant) -> bool {
-        let left = deadline.saturating_duration_since(Instant::now());
-        self.span(Some(left), || self.raw.wait(&mut guard.inner, Some(left)))
-    }
-
     /// Waits for a notify for at most `most`: whether it passed first.
     pub fn wait_for<T: ?Sized>(&self, guard: &mut LockGuard<'_, T>, most: Duration) -> bool {
         self.span(Some(most), || self.raw.wait(&mut guard.inner, Some(most)))
-    }
-
-    /// Waits while `condition` holds, by `deadline`: whether the deadline passed first (with
-    /// `condition` still holding).
-    pub fn wait_while_until<T: ?Sized>(
-        &self,
-        guard: &mut LockGuard<'_, T>,
-        condition: impl FnMut(&mut T) -> bool,
-        deadline: Instant,
-    ) -> bool {
-        let now = Instant::now();
-        let left = deadline.saturating_duration_since(now);
-        self.span(Some(left), || Self::wait_while_within(&self.raw, guard, condition, now, left))
     }
 
     /// Waits while `condition` holds, for at most `most`: whether it passed first (with
@@ -998,21 +979,22 @@ impl Signal {
         condition: impl FnMut(&mut T) -> bool,
         most: Duration,
     ) -> bool {
-        let now = Instant::now();
-        self.span(Some(most), || Self::wait_while_within(&self.raw, guard, condition, now, most))
+        let start_ns = raw::monotonic_ns();
+        self.span(Some(most), || Self::wait_while_within(&self.raw, guard, condition, start_ns, most))
     }
 
-    /// The loop of the two waits above: each wait is given what is left now of `most` from
-    /// `start`.
+    /// The loop of [`Signal::wait_while_for`]: each wait is given what is left now of `most`
+    /// from `start_ns`.
     fn wait_while_within<T: ?Sized>(
         raw: &raw::Cond,
         guard: &mut LockGuard<'_, T>,
         mut condition: impl FnMut(&mut T) -> bool,
-        start: Instant,
+        start_ns: u64,
         most: Duration,
     ) -> bool {
         while condition(&mut *guard.inner) {
-            let left = most.saturating_sub(start.elapsed());
+            let elapsed = Duration::from_nanos(raw::monotonic_ns().saturating_sub(start_ns));
+            let left = most.saturating_sub(elapsed);
             if left.is_zero() {
                 return true;
             }
@@ -1062,8 +1044,7 @@ unsafe impl blaze_hash::shared::ShardLock for MapLock {
 
 /// A map of ordinary keys shared between threads (rule standard-structures): read with no lock,
 /// written under a shard's [`MapLock`]; made by `SharedMap::new_in(name, alloc)`, `name` saying
-/// what it holds. The `.clippy.toml` ban on `blaze_hash::SharedMap` keeps every other crate on
-/// this instantiation.
+/// what it holds.
 #[expect(clippy::disallowed_types, reason = "the one instantiation of the shared map (D64)")]
 pub type SharedMap<K, V, A> = blaze_hash::SharedMap<K, V, A, MapLock>;
 

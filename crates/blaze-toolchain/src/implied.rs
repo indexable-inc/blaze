@@ -1292,7 +1292,7 @@ mod tests {
         let mut old = bytes.clone();
         old[..8].copy_from_slice(b"BLZTCH02");
         let body = old.len() - 32;
-        let digest = blaze_fetch::Blake3::of(&old[..body]).0;
+        let digest = blaze_pack::Blake3::of(&old[..body]).0;
         old[body..].copy_from_slice(&digest);
         let refused = ToolchainView::open(&old, ToolchainView::id_of_bytes(&old)).err();
         assert_eq!(refused, Some(RecordRefused::OldForm { found: *b"BLZTCH02" }));

@@ -35,7 +35,6 @@ blaze-comptime.workspace = true
 blaze-algebra.workspace = true
 blaze-alloc-count.workspace = true
 blaze-bytes.workspace = true
-blaze-check.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
 # `map::ContentMap`: values stored once, by content.
@@ -119,6 +118,9 @@ blaze-pbr = { workspace = true, optional = true }
 
 # The runtime's own system calls and pure kernel ABI layouts (`blaze-sys`: zero deps, core-only).
 blaze-sys.workspace = true
+
+[target.'cfg(blaze_check)'.dependencies]
+blaze-check.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { workspace = true, optional = true }

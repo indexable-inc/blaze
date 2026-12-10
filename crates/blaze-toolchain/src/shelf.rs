@@ -7,7 +7,7 @@
 
 use core::fmt;
 
-use blaze_fetch::{Blake3, PackRefused, PackView};
+use blaze_pack::{Blake3, PackRefused, PackView};
 use blaze_own::TextHead;
 
 use crate::record::{CrateRow, RecordRefused, Role, ToolchainView};

@@ -24,7 +24,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_core::lock::Lock;
+use blaze_lock::Lock;
 use blaze_expand::{Call, CallKey, ExpandCx, Expansion, Held, MacroDefinition, SourceIndexes};
 use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
 use blaze_ids::producer::{Expander, ProducerId};

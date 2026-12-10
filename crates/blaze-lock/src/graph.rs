@@ -1,12 +1,12 @@
 //! The wait-for graph's registry, the driver of [`super::stall`]: every wait in progress on a
-//! named lock, a [`super::Signal`] or a kernel wait through [`crate::wait`] is a row here from
+//! named lock, a [`super::Signal`] or a kernel wait is a row here from
 //! its slow path's start to its end, and [`snapshot_into`] reads them with each lock's holder
 //! (the thread mark its acquire stamped) into the caller's memory, for
 //! [`super::stall::analyze_in`] when a wait passes its threshold.
 //!
 //! Only slow paths touch it: an uncontended lock never registers.
 //!
-//! A driver, not a core: the registry is process state (`WAITS`, a static in the global heap,
+//! A driver, not a core: the registry is process state (`WAITS`, a static page-backed vector,
 //! and the thread's mark in a thread-local), because a wait registers from inside a lock's
 //! slow path, where no caller's value can be reached.
 
@@ -22,6 +22,7 @@ use blaze_own::AllocFailure;
 
 use super::{
     Mode,
+    pool::PageVec,
     stall::{Blocked, WaitRow},
 };
 
@@ -35,7 +36,7 @@ struct Entry {
 
 /// A pointer to a lock's holder stamp. The lock outlives the entry: a waiter borrows the lock
 /// for as long as it waits, and drops its [`Registered`] (which takes the entry out under
-/// [`WAITS`]) before that borrow ends; [`snapshot`] reads the stamp only under [`WAITS`].
+/// [`WAITS`]) before that borrow ends; [`snapshot_into`] reads the stamp only under [`WAITS`].
 struct Owner(*const AtomicU64);
 
 // SAFETY: the pointee is an atomic, read only while the entry is in `WAITS` (see `Owner`).
@@ -53,57 +54,71 @@ impl Owner {
 
 /// Every wait in progress. A raw lock of the lock module's own, touched only on slow paths and
 /// by the watchdog, which records nothing of itself (it is the registry); its own wait has no
-/// row ([`crate::wait::word_wait`]), so registering never registers.
+/// row, so registering never registers.
 #[expect(
     blaze::process_static,
     reason = "the waits in progress, each removed as it ends: bounded by the threads waiting at once"
 )]
-static WAITS: super::raw::Mutex<Vec<Entry>> = super::raw::Mutex::new(Vec::new());
+static WAITS: super::raw::Mutex<PageVec<Entry>> = super::raw::Mutex::new(PageVec::new());
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    /// The thread's mark: what a lock's holder is stamped with. 0 until set or first read.
-    static MARK: Cell<u64> = const { Cell::new(0) };
-}
+#[cfg(target_thread_local)]
+#[thread_local]
+static MARK: Cell<u64> = Cell::new(0);
 
+#[cfg(target_thread_local)]
 static NEXT_MARK: AtomicU64 = AtomicU64::new(1 << 32);
 
 /// The calling thread's mark: the id the profiler gave it ([`set_thread_mark`]), else one
 /// numbered on first use. Never 0. Reads a thread-local and ends before any wait.
 #[inline]
 pub fn thread_mark() -> u64 {
-    MARK.with(|it| match it.get() {
-        0 => {
-            let made = NEXT_MARK.fetch_add(1, Ordering::Relaxed);
-            it.set(made);
-            made
+    #[cfg(target_thread_local)]
+    {
+        match MARK.get() {
+            0 => {
+                let made = NEXT_MARK.fetch_add(1, Ordering::Relaxed);
+                MARK.set(made);
+                made
+            }
+            mark => mark,
         }
-        mark => mark,
-    })
+    }
+    #[cfg(not(target_thread_local))]
+    {
+        1
+    }
 }
 
 /// Names the calling thread `mark` in the graph (the profiler's thread id, so a report's
 /// threads are the profile's); a simulation sets it per actor before each step. Not 0.
 pub fn set_thread_mark(mark: u64) {
-    MARK.with(|it| it.set(mark.max(1)));
+    #[cfg(target_thread_local)]
+    {
+        MARK.set(mark.max(1));
+    }
+    #[cfg(not(target_thread_local))]
+    {
+        _ = mark;
+    }
 }
 
 /// A registered wait, removed when it drops.
-pub(crate) struct Registered(u64);
+pub struct Registered(u64);
 
 impl Drop for Registered {
     fn drop(&mut self) {
         let mut waits = WAITS.lock();
         if let Some(i) = waits.iter().position(|it| it.token == self.0) {
-            waits.swap_remove(i);
+            let _ = waits.swap_remove(i);
         }
     }
 }
 
 /// Registers the calling thread's wait on `on` from `since_ns`, ending by itself at
 /// `deadline_ns` if it has one (both on the probe's clock).
-pub(crate) fn register(
+pub fn register(
     on: Blocked,
     span: u64,
     since_ns: u64,
@@ -114,14 +129,13 @@ pub(crate) fn register(
     let token = NEXT.fetch_add(1, Ordering::Relaxed);
     let row =
         WaitRow { thread: thread_mark(), span, since_ns, deadline_ns, on, holder: None, site };
-    // alloc: the registry grows to the most waits at once, once.
     WAITS.lock().push(Entry { token, row, owner: owner.map(|it| Owner(ptr::from_ref(it))) });
     Registered(token)
 }
 
 /// Every wait in progress now, each lock wait with its lock's holder, into `into` (cleared
 /// first), reusing its capacity: the task watchdog's look, which allocates nothing once `into`
-/// has grown to the most waits at once. [`stall::analyze_in`] takes the rows. A refusal of
+/// has grown to the most waits at once. [`super::stall::analyze_in`] takes the rows. A refusal of
 /// `into`'s allocator leaves `into` empty.
 pub fn snapshot_into<A: Allocator>(into: &mut blaze_own::Vec<WaitRow, A>) -> Result<(), AllocFailure> {
     into.clear();

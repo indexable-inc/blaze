@@ -1,6 +1,6 @@
 //! The bottom of blaze's locks: a mutex, a reader-writer lock and a condition, each on one or
-//! two 32-bit words that threads wait on in the kernel ([`crate::wait::word_wait`], a futex on
-//! Linux and the wait on an address on macOS). [`super::Lock`], [`super::ReadLock`] and
+//! two 32-bit words that threads wait on in the kernel (a futex on Linux and
+//! `os_sync_wait_on_address` on macOS). [`super::Lock`], [`super::ReadLock`] and
 //! [`super::Signal`] are these with a name and the profile's records; nothing else in the tree
 //! takes them (rule standard-structures).
 //!
@@ -26,7 +26,7 @@
 //! it), so every interleaving of these protocols is explored; `raw/tests.rs` checks each with a
 //! planted bug ([`Plant`]) the model must catch.
 
-#![allow(
+#![expect(
     unsafe_code,
     reason = "a lock's data is reached through its word: each `unsafe` says what the word orders"
 )]
@@ -41,9 +41,7 @@ use core::{
 #[cfg(not(blaze_check))]
 use blaze_spin::SpinWait;
 
-// std's atomics, never `crate::atomic`'s: in blaze-core's tests those are the scheduled ones,
-// and a lock is a real lock there (the scheduler's own baton is one: scheduling its word would
-// recurse). Under `--cfg blaze_check`, the model checker's.
+// Under `--cfg blaze_check`, the model checker's atomics; otherwise core's.
 #[cfg(not(blaze_check))]
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -59,9 +57,7 @@ mod tests;
 pub(crate) enum Plant {
     None,
     /// A [`Mutex`] release that finds the word contended (2) wakes no one: the waiter asleep
-    /// on it sleeps on. (A woken waiter taking the word as 1, Drepper's other lost wakeup, is
-    /// no model control: the next waiter's wait for a 2 then returns at once, so it spins
-    /// rather than sleeps, and the model reports the spin before any lost waiter.)
+    /// on it sleeps on.
     #[cfg(test)]
     ReleaseUnwoken,
     /// A [`RwLock`]'s write release wakes no one when only readers wait: they sleep on.
@@ -73,39 +69,81 @@ pub(crate) enum Plant {
     SequenceUnmoved,
 }
 
-// --- Word ---------------------------------------------------------------------------------------
+// --- Monotonic clock (no_std, via blaze-sys) --------------------------------------------------
 
-/// A word as the kernel's wait takes it: `crate::atomic`'s type, which is std's outside
-/// blaze-core's tests.
-#[cfg(all(not(blaze_check), not(test), any(target_os = "linux", target_os = "macos")))]
-fn kernel_word(word: &AtomicU32) -> &crate::atomic::AtomicU32 {
-    word
+#[cfg(target_os = "macos")]
+mod macos_clock {
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    /// Mach's timebase, cached once: `(numer << 32) | denom`, 0 until read.
+    static TIMEBASE: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn timebase() -> (u32, u32) {
+        let known = TIMEBASE.load(Ordering::Relaxed);
+        if known != 0 {
+            return ((known >> 32) as u32, known as u32);
+        }
+        let tb = blaze_sys::macos_proc::mach_timebase()
+            .expect("blaze-lock: mach_timebase_info failed (rule no-fallback)");
+        assert!(tb.numer != 0 && tb.denom != 0, "blaze-lock: mach_timebase_info returned zero term");
+        TIMEBASE.store((u64::from(tb.numer) << 32) | u64::from(tb.denom), Ordering::Relaxed);
+        (tb.numer, tb.denom)
+    }
+
+    pub(super) fn now_ticks() -> u64 {
+        // SAFETY: `mach_absolute_time` reads the commpage monotonic counter with no memory args.
+        unsafe { blaze_sys::macos::cold::mach_absolute_time() }
+    }
+
+    pub(super) fn now_ns() -> u64 {
+        let (numer, denom) = timebase();
+        let ticks = now_ticks();
+        let ns = u128::from(ticks) * u128::from(numer) / u128::from(denom);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
+
+    #[cfg(not(blaze_check))]
+    pub(super) fn deadline_ticks(within: core::time::Duration) -> u64 {
+        let (numer, denom) = timebase();
+        let ticks = within.as_nanos().saturating_mul(u128::from(denom)).div_ceil(u128::from(numer));
+        now_ticks().saturating_add(u64::try_from(ticks).unwrap_or(u64::MAX))
+    }
 }
 
-/// In blaze-core's tests `crate::atomic`'s type is the scheduled one, `repr(transparent)` over
-/// std's: the same word, which the kernel compares and wakes by address alone; no operation of
-/// the scheduled type is made on it.
-#[cfg(all(not(blaze_check), test, any(target_os = "linux", target_os = "macos")))]
-fn kernel_word(word: &AtomicU32) -> &crate::atomic::AtomicU32 {
-    // SAFETY: `scheduled::AtomicU32` is `#[repr(transparent)]` over `std`'s `AtomicU32`, so the
-    // reference is to the same bytes with the same layout, for the same lifetime.
-    unsafe { &*core::ptr::from_ref(word).cast::<crate::atomic::AtomicU32>() }
+/// Monotonic nanoseconds from an unspecified origin: read only on contended slow paths and
+/// timed waits, never on an uncontended lock acquire/release.
+pub(crate) fn monotonic_ns() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let ts = blaze_sys::linux::clock_gettime(blaze_sys::linux::ClockId::Monotonic)
+            .expect("blaze-lock: clock_gettime(CLOCK_MONOTONIC) failed (rule no-fallback)");
+        let secs = u64::try_from(ts.sec).unwrap_or(0);
+        let nsec = u64::try_from(ts.nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nsec)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_clock::now_ns()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        0
+    }
 }
+
+// --- Word -------------------------------------------------------------------------------------
 
 /// A word threads sleep on while it holds a value, and the wake of one of them or of all.
-pub(crate) struct Word {
-    pub(crate) value: AtomicU32,
+pub struct Word {
+    pub value: AtomicU32,
     /// The model's compare-and-block: a model lock the compare is made under and a model
     /// condition the sleep is.
     #[cfg(blaze_check)]
     model: (blaze_check::sync::Mutex<()>, blaze_check::sync::Condvar),
 }
 
-/// What a word's errors call the wait.
-const WHAT: &str = "a lock's word";
-
 impl Word {
-    pub(crate) const fn new(value: u32) -> Word {
+    pub const fn new(value: u32) -> Word {
         Word {
             value: AtomicU32::new(value),
             #[cfg(blaze_check)]
@@ -117,55 +155,137 @@ impl Word {
     /// whether `within` passed. It may return early with nothing (the caller looks again).
     /// A failure of the kernel's wait is a panic naming it: a lock has no error to return, and
     /// the only ones are a bad address or a clock that does not move (rule no-fallback).
-    #[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
-        use crate::wait::{Clock as _, Deadline, Monotonic, Waited};
-        let clock = Monotonic::new();
-        let deadline = within.map(|it| Deadline::after(clock.now(), it));
-        match crate::wait::word_wait(WHAT, kernel_word(&self.value), expected, deadline, &clock) {
-            Ok(Waited::Ready(())) => false,
-            Ok(Waited::Deadline) => true,
-            Err(error) => panic!("{error} (rule no-fallback: a lock's wait has no other way)"),
+    #[cfg(all(not(blaze_check), target_os = "linux"))]
+    pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
+        use blaze_sys::{
+            Errno, Timespec,
+            linux::{ClockId, FUTEX_ANY, clock_gettime, futex_wait_bitset},
+        };
+        let deadline = within.map(|left| {
+            let now = clock_gettime(ClockId::Monotonic)
+                .expect("a lock's word: clock_gettime(CLOCK_MONOTONIC) failed (rule no-fallback)");
+            let now_dur = Duration::new(u64::try_from(now.sec).unwrap_or(0), now.nsec as u32);
+            Timespec::from_duration(now_dur.saturating_add(left))
+        });
+        loop {
+            match futex_wait_bitset(&self.value, expected, deadline, FUTEX_ANY) {
+                Ok(()) | Err(Errno::Again) => return false,
+                Err(Errno::TimedOut) => return true,
+                Err(Errno::Intr) => continue,
+                Err(err) => panic!(
+                    "a lock's word: futex_wait_bitset failed with errno {} (rule no-fallback: a lock's wait has no other way)",
+                    err.raw()
+                ),
+            }
         }
     }
 
-    #[cfg(all(not(blaze_check), any(target_os = "linux", target_os = "macos")))]
-    pub(crate) fn wake(&self, all: bool) {
-        crate::wait::word_wake(kernel_word(&self.value), all);
+    #[cfg(all(not(blaze_check), target_os = "linux"))]
+    pub fn wake(&self, all: bool) {
+        let count = if all { i32::MAX as u32 } else { 1 };
+        // A wake of a live aligned word cannot fail; the count woken is not needed.
+        let _ = blaze_sys::linux::futex_wake(&self.value, count);
     }
 
-    /// Windows and the rest are out of scope (AGENTS.md, "Not now"): there a wait is a yield,
-    /// an early return the caller's loop allows, and a wake is nothing.
+    #[cfg(all(not(blaze_check), target_os = "macos"))]
+    pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
+        use core::ffi::c_void;
+
+        use blaze_sys::{
+            Errno,
+            macos::cold::{os_sync_wait_on_address, os_sync_wait_on_address_with_deadline},
+        };
+
+        const OS_CLOCK_MACH_ABSOLUTE_TIME: u32 = 32;
+        const PRIVATE: u32 = 0;
+        const WORD: usize = core::mem::size_of::<u32>();
+
+        let addr = self.value.as_ptr().cast::<c_void>();
+        let value = u64::from(expected);
+        let deadline = within.map(macos_clock::deadline_ticks);
+        loop {
+            let got = match deadline {
+                Some(at) => {
+                    // SAFETY: `self.value` is alive and 4-byte aligned for the call; the kernel
+                    // compares and blocks until a wake of the address, a signal or `at`.
+                    unsafe {
+                        os_sync_wait_on_address_with_deadline(
+                            addr,
+                            value,
+                            WORD,
+                            PRIVATE,
+                            OS_CLOCK_MACH_ABSOLUTE_TIME,
+                            at,
+                        )
+                    }
+                }
+                // SAFETY: as above, with no deadline.
+                None => unsafe { os_sync_wait_on_address(addr, value, WORD, PRIVATE) },
+            };
+            if got >= 0 {
+                return false;
+            }
+            let err = blaze_sys::posix::signal::errno();
+            match err {
+                Errno::TimedOut => return true,
+                Errno::Intr | Errno::NoMem | Errno::Fault => continue,
+                _ => panic!(
+                    "a lock's word: os_sync_wait_on_address failed with errno {} (rule no-fallback: a lock's wait has no other way)",
+                    err.raw()
+                ),
+            }
+        }
+    }
+
+    #[cfg(all(not(blaze_check), target_os = "macos"))]
+    pub fn wake(&self, all: bool) {
+        use core::ffi::c_void;
+
+        use blaze_sys::macos::cold::{os_sync_wake_by_address_all, os_sync_wake_by_address_any};
+
+        const PRIVATE: u32 = 0;
+        const WORD: usize = core::mem::size_of::<u32>();
+
+        let addr = self.value.as_ptr().cast::<c_void>();
+        // `ENOENT` (no sleeper) is not an error of a wake.
+        // SAFETY: wakes waiters on a live aligned word of this process; kernel reads no memory.
+        let _ = unsafe {
+            match all {
+                true => os_sync_wake_by_address_all(addr, WORD, PRIVATE),
+                false => os_sync_wake_by_address_any(addr, WORD, PRIVATE),
+            }
+        };
+    }
+
+    /// Targets without a futex/address wait: spin-pause and let the caller's loop re-check.
     #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos"))))]
-    #[expect(clippy::disallowed_methods, reason = "no kernel wait on a word is built here")]
-    pub(crate) fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
+    pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
         _ = (expected, within);
-        std::thread::yield_now();
+        core::hint::spin_loop();
         false
     }
 
     #[cfg(all(not(blaze_check), not(any(target_os = "linux", target_os = "macos"))))]
-    pub(crate) fn wake(&self, all: bool) {
+    pub fn wake(&self, all: bool) {
         _ = all;
     }
 
     #[cfg(blaze_check)]
-    pub(crate) fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
-        use std::sync::PoisonError;
+    pub fn wait(&self, expected: u32, within: Option<Duration>) -> bool {
         let (lock, cond) = &self.model;
-        let held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
         // The kernel's compare, in the step that blocks: a wake after it finds the sleeper.
         if self.value.load(Ordering::Relaxed) != expected {
             return false;
         }
         match within {
             None => {
-                drop(cond.wait(held).unwrap_or_else(PoisonError::into_inner));
+                drop(cond.wait(held).unwrap_or_else(|e| e.into_inner()));
                 false
             }
             Some(within) => {
                 let (held, timed) =
-                    cond.wait_timeout(held, within).unwrap_or_else(PoisonError::into_inner);
+                    cond.wait_timeout(held, within).unwrap_or_else(|e| e.into_inner());
                 drop(held);
                 timed.timed_out()
             }
@@ -173,10 +293,9 @@ impl Word {
     }
 
     #[cfg(blaze_check)]
-    pub(crate) fn wake(&self, all: bool) {
-        use std::sync::PoisonError;
+    pub fn wake(&self, all: bool) {
         let (lock, cond) = &self.model;
-        let _held = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
         match all {
             true => cond.notify_all(),
             false => cond.notify_one(),
@@ -211,7 +330,20 @@ fn left(within: Option<Duration>, spent: Duration) -> Option<Duration> {
     within.map(|it| it.saturating_sub(spent))
 }
 
-// --- Mutex --------------------------------------------------------------------------------------
+/// The clock of a wait with a limit, read only on a slow path that has one.
+struct Clock(u64);
+
+impl Clock {
+    fn start() -> Clock {
+        Clock(monotonic_ns())
+    }
+
+    fn spent(&self) -> Duration {
+        Duration::from_nanos(monotonic_ns().saturating_sub(self.0))
+    }
+}
+
+// --- Mutex ------------------------------------------------------------------------------------
 
 const FREE: u32 = 0;
 const HELD: u32 = 1;
@@ -316,22 +448,8 @@ impl RawMutex {
     }
 }
 
-/// The clock of a wait with a limit, read only on a slow path that has one.
-struct Clock(crate::wait::Monotonic);
-
-impl Clock {
-    fn start() -> Clock {
-        Clock(crate::wait::Monotonic::new())
-    }
-
-    fn spent(&self) -> Duration {
-        use crate::wait::Clock as _;
-        self.0.now()
-    }
-}
-
 /// A value under a [`RawMutex`].
-pub(crate) struct Mutex<T: ?Sized> {
+pub struct Mutex<T: ?Sized> {
     raw: RawMutex,
     data: UnsafeCell<T>,
 }
@@ -344,7 +462,7 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 /// The hold of a [`Mutex`], let go when it drops.
 #[must_use = "a lock is let go when its guard drops"]
-pub(crate) struct MutexGuard<'a, T: ?Sized> {
+pub struct MutexGuard<'a, T: ?Sized> {
     lock: &'a Mutex<T>,
     /// Not `Send`: the thread that took the lock lets it go.
     _thread: core::marker::PhantomData<*const ()>,
@@ -354,11 +472,11 @@ pub(crate) struct MutexGuard<'a, T: ?Sized> {
 unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<'_, T> {}
 
 impl<T> Mutex<T> {
-    pub(crate) const fn new(value: T) -> Mutex<T> {
+    pub const fn new(value: T) -> Mutex<T> {
         Mutex { raw: RawMutex::new(), data: UnsafeCell::new(value) }
     }
 
-    pub(crate) fn into_inner(self) -> T {
+    pub fn into_inner(self) -> T {
         self.data.into_inner()
     }
 }
@@ -369,29 +487,29 @@ impl<T: ?Sized> Mutex<T> {
     }
 
     #[inline]
-    pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
+    pub fn lock(&self) -> MutexGuard<'_, T> {
         self.raw.lock();
         self.guard()
     }
 
     #[inline]
-    pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
         self.raw.try_lock().then(|| self.guard())
     }
 
-    pub(crate) fn try_lock_for(&self, within: Duration) -> Option<MutexGuard<'_, T>> {
+    pub fn try_lock_for(&self, within: Duration) -> Option<MutexGuard<'_, T>> {
         self.raw.lock_within(within).then(|| self.guard())
     }
 
-    pub(crate) fn is_locked(&self) -> bool {
+    pub fn is_locked(&self) -> bool {
         self.raw.is_locked()
     }
 
-    pub(crate) fn get_mut(&mut self) -> &mut T {
+    pub fn get_mut(&mut self) -> &mut T {
         self.data.get_mut()
     }
 
-    pub(crate) fn data_ptr(&self) -> *mut T {
+    pub fn data_ptr(&self) -> *mut T {
         self.data.get()
     }
 }
@@ -427,7 +545,7 @@ impl<T: ?Sized + fmt::Debug> fmt::Debug for MutexGuard<'_, T> {
     }
 }
 
-// --- RwLock -------------------------------------------------------------------------------------
+// --- RwLock -----------------------------------------------------------------------------------
 
 /// One reader.
 const READ_LOCKED: u32 = 1;
@@ -531,7 +649,7 @@ impl RawRwLock {
     #[cold]
     #[inline(never)]
     fn read_contended(&self, within: Option<Duration>) -> bool {
-        let start = within.map(|_| std::time::Instant::now());
+        let started = within.map(|_| Clock::start());
         let mut state = self.spin_read();
         loop {
             if is_read_lockable(state) {
@@ -548,7 +666,8 @@ impl RawRwLock {
                     }
                 }
             }
-            let remaining = left(within, start.map_or(Duration::ZERO, |s| s.elapsed()));
+            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
+            let remaining = left(within, spent);
             if remaining == Some(Duration::ZERO) {
                 return false;
             }
@@ -631,7 +750,7 @@ impl RawRwLock {
     #[cold]
     #[inline(never)]
     fn write_contended(&self, within: Option<Duration>) -> bool {
-        let start = within.map(|_| std::time::Instant::now());
+        let started = within.map(|_| Clock::start());
         let mut state = self.spin_write();
         // Once this writer has waited, others may wait too: it keeps the bit when it takes it.
         let mut other_writers_waiting = 0;
@@ -650,7 +769,8 @@ impl RawRwLock {
                     }
                 }
             }
-            let remaining = left(within, start.map_or(Duration::ZERO, |s| s.elapsed()));
+            let spent = started.as_ref().map_or(Duration::ZERO, Clock::spent);
+            let remaining = left(within, spent);
             if remaining == Some(Duration::ZERO) {
                 return false;
             }
@@ -719,10 +839,7 @@ impl RawRwLock {
                 Err(now) => state = now,
             }
         }
-        // Both wait: a writer first, leaving the readers' bit for its release. The kernel does
-        // not say here whether a writer slept, so the readers are woken too: a writer only
-        // spinning sees the notify word move and does not sleep, and the readers it would have
-        // left asleep would be lost. They wake, see the writer, and wait again behind it.
+        // Both wait: a writer first, leaving the readers' bit for its release.
         if state == READERS_WAITING + WRITERS_WAITING {
             if self
                 .state
@@ -904,21 +1021,21 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
     }
 }
 
-// --- Cond ---------------------------------------------------------------------------------------
+// --- Cond -------------------------------------------------------------------------------------
 
 /// A condition on a [`Mutex`]: a sequence word that each notify moves.
-pub(crate) struct Cond {
+pub struct Cond {
     seq: Word,
 }
 
 impl Cond {
-    pub(crate) const fn new() -> Cond {
+    pub const fn new() -> Cond {
         Cond { seq: Word::new(0) }
     }
 
     /// Lets `guard`'s lock go, sleeps until a notify (or `within` passes, or for nothing), and
     /// takes the lock again: whether `within` passed.
-    pub(crate) fn wait<T: ?Sized>(
+    pub fn wait<T: ?Sized>(
         &self,
         guard: &mut MutexGuard<'_, T>,
         within: Option<Duration>,
@@ -934,7 +1051,7 @@ impl Cond {
         timed_out
     }
 
-    pub(crate) fn notify(&self, all: bool) {
+    pub fn notify(&self, all: bool) {
         self.notify_with(all, Plant::None);
     }
 

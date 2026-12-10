@@ -1030,6 +1030,7 @@ pub mod http {
 /// (docs/plan/design/sim.md), not re-exported here: it is blaze's own tests' engine.
 pub mod test {
     pub use blaze_alloc_count::{Counting, Used, assert_at_most, installed, measure};
+    #[cfg(blaze_check)]
     pub use blaze_check::{Builder, MAX_THREADS, model};
     pub use blaze_core::sim::{
         Faults, Journal, KILLED, Program, Ran, Sim, SimAbove,
@@ -1091,6 +1092,7 @@ pub mod test {
 
     /// The model checker's shims, with std's API: a crate's code switches to them under
     /// `cfg(blaze_check)`.
+    #[cfg(blaze_check)]
     pub mod checked {
         pub use blaze_check::{cell, hint, linear, sync, thread};
     }

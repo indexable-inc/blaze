@@ -42,9 +42,11 @@ use blaze_own::{Alloc, AllocFailure, Bump, Vec};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};
 use blaze_zstd::{CompressOpts, Level, ZstdDict, ZstdEncoder, ZstdLimits, decompress_in, decompress_with_dict_in};
 
-use crate::digest::Blake3;
+use crate::{
+    Blake3, Cut,
+    tree::{self, TreeProblem},
+};
 pub use crate::tree::Kind as Mode;
-use crate::tree::{self, TreeRefused};
 
 pub const MAGIC: &[u8; 8] = b"BLZFPK05";
 pub const HEADER: usize = 96;
@@ -202,9 +204,9 @@ pub enum PackRefused {
     BytesOver { most: u64 },
     PathOver { most: u16 },
     /// The listing's rules ([`crate::tree`]).
-    Tree(TreeRefused),
+    Tree(TreeProblem),
     /// A link whose target leaves the folder.
-    LinkOut { path: alloc::string::String },
+    LinkOut { path: Cut },
     Alloc(AllocFailure),
     /// Bytes that are not a record: the part that is wrong.
     Form { why: &'static str },
@@ -218,7 +220,7 @@ pub enum PackRefused {
     /// A read targeted a recorded git submodule (`0o160000` gitlink) or a path beneath it.
     /// Submodule trees are not materialized into the parent commit's pack; reads fail closed
     /// naming the submodule path and its pinned commit SHA-1.
-    Submodule { path: crate::unpack::Cut, submodule: crate::unpack::Cut, commit: [u8; 20] },
+    Submodule { path: Cut, submodule: Cut, commit: [u8; 20] },
 }
 
 impl Show for PackRefused {
@@ -227,8 +229,8 @@ impl Show for PackRefused {
             PackRefused::FilesOver { most } => out.str("more than ").int(*most).str(" files"),
             PackRefused::BytesOver { most } => out.str("more than ").byte_count(*most).str(" of files"),
             PackRefused::PathOver { most } => out.str("a path longer than ").int(*most).str(" bytes"),
-            PackRefused::Tree(why) => out.put_display(why),
-            PackRefused::LinkOut { path } => out.str("the link ").str(path).str(" points outside its folder"),
+            PackRefused::Tree(why) => out.show(why),
+            PackRefused::LinkOut { path } => out.str("the link ").show(path).str(" points outside its folder"),
             PackRefused::Alloc(failure) => out.put_display(failure),
             PackRefused::Form { why } => out.str("not a record: ").str(why),
             PackRefused::Digest => out.str("a record whose BLAKE3 is not its bytes'"),
@@ -387,6 +389,8 @@ pub struct Builder<'a, S: Sink = Vec<u8, Alloc<'a>>> {
     encoder: Option<ZstdEncoder<Alloc<'a>>>,
     dict: Option<ZstdDict<Alloc<'a>>>,
     comp_buf: Vec<u8, Alloc<'a>>,
+    /// Control plant: when `true`, trust wire-declared sizes without clamping to `limits.most_bytes`.
+    size_from_wire_plant: bool,
     /// The record: its header's room, then the stored data so far.
     out: S,
 }
@@ -404,8 +408,22 @@ impl<'a, S: Sink> Builder<'a, S> {
     /// A builder writing into `out` (empty), with room for `data` bytes of files asked at once
     /// as [`Builder::new`] does; the rows and paths are kept in `alloc` until
     /// [`Builder::finish`] writes them after the data.
-    pub fn with_sink(kind: Kind, source: [u8; 32], limits: Limits, data: u64, mut out: S, alloc: Alloc<'a>) -> Result<Builder<'a, S>, PackRefused> {
-        let room = if crate::planted(crate::Plant::SizeFromWire) { data } else { data.min(limits.most_bytes) };
+    pub fn with_sink(kind: Kind, source: [u8; 32], limits: Limits, data: u64, out: S, alloc: Alloc<'a>) -> Result<Builder<'a, S>, PackRefused> {
+        Builder::with_sink_planted(kind, source, limits, data, out, alloc, false)
+    }
+
+    /// [`Builder::with_sink`] with an explicit control switch for the `SizeFromWire` planted-bug
+    /// test (`false` in shipped code).
+    pub fn with_sink_planted(
+        kind: Kind,
+        source: [u8; 32],
+        limits: Limits,
+        data: u64,
+        mut out: S,
+        alloc: Alloc<'a>,
+        size_from_wire_plant: bool,
+    ) -> Result<Builder<'a, S>, PackRefused> {
+        let room = if size_from_wire_plant { data } else { data.min(limits.most_bytes) };
         let room = usize::try_from(room).map_err(|_| PackRefused::BytesOver { most: limits.most_bytes })?;
         out.room(HEADER + room, true)?;
         out.zeros(HEADER);
@@ -421,6 +439,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             encoder: None,
             dict: None,
             comp_buf: Vec::new_in(alloc),
+            size_from_wire_plant,
             out,
         })
     }
@@ -452,7 +471,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             if mode == Mode::Link {
                 let path = path_at_len(&self.paths, path_at, path_len);
                 if !link_inside(path, raw) {
-                    return Err(PackRefused::LinkOut { path: path.into() });
+                    return Err(PackRefused::LinkOut { path: Cut::of(path.as_bytes()) });
                 }
             }
             if mode == Mode::Submodule && raw_usize != 20 {
@@ -523,7 +542,7 @@ impl<'a, S: Sink> Builder<'a, S> {
             return Err(PackRefused::PathOver { most: self.limits.most_path });
         }
         let left = self.limits.most_bytes.saturating_sub(self.raw_total);
-        if size > left && !crate::planted(crate::Plant::SizeFromWire) {
+        if size > left && !self.size_from_wire_plant {
             return Err(PackRefused::BytesOver { most: self.limits.most_bytes });
         }
         let size = usize::try_from(size).map_err(|_| PackRefused::BytesOver { most: self.limits.most_bytes })?;
@@ -596,13 +615,14 @@ impl<'a, S: Sink> Builder<'a, S> {
     pub fn finish(mut self) -> Result<S, PackRefused> {
         self.seal_last_file()?;
         // The listing's rules and its digest, over the files as the tree module knows them.
-        let mut entries: alloc::vec::Vec<tree::Entry> = alloc::vec::Vec::with_capacity(self.rows.len()); // alloc: the listing's own form, once a record
+        let mut entries: Vec<tree::TreeEntry<'_>, Alloc<'_>> =
+            Vec::try_with_capacity_in(self.rows.len(), self.alloc).map_err(PackRefused::Alloc)?;
         for row in self.rows.iter() {
             let path = path_of(&self.paths, row);
-            entries.push(tree::Entry { path: path.into(), kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len });
+            entries.push(tree::TreeEntry { path, kind: row.mode, blake3: Blake3(row.blake3), len: row.raw_len });
         }
-        let listing = tree::listing(&mut entries).map_err(PackRefused::Tree)?;
-        let tree_digest = Blake3::of(&listing).0;
+        let listing = tree::listing_in(&mut entries, self.alloc).map_err(PackRefused::Tree)?;
+        let tree_digest = Blake3::of(listing.as_slice()).0;
         drop(entries);
         drop(listing);
         let paths = &self.paths;
@@ -794,8 +814,8 @@ impl<'b> FileEntry<'b> {
     fn submodule_err(&self, path: &str) -> PackRefused {
         let commit = self.submodule_commit().unwrap_or([0u8; 20]);
         PackRefused::Submodule {
-            path: crate::unpack::Cut::of(path.as_bytes()),
-            submodule: crate::unpack::Cut::of(self.path.as_bytes()),
+            path: Cut::of(path.as_bytes()),
+            submodule: Cut::of(self.path.as_bytes()),
             commit,
         }
     }
