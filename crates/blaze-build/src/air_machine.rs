@@ -118,14 +118,23 @@ fn prepare<A: Allocator + Copy>(
         &mut body,
         Place { local: Local(1), parent: Some(root), projection: Some(Proj::Deref), ty: tuple },
     );
-    let mut initializers = Vec::new_in(backing);
+    let mut root_places = Vec::new_in(backing);
+    root_places.resize(body.locals.len(), None);
+    for (idx, place) in body.places.iter().enumerate() {
+        if place.parent.is_none()
+            && let Some(slot) = root_places.get_mut(place.local.index())
+            && slot.is_none()
+        {
+            *slot = Some(PlaceId(idx as u32));
+        }
+    }
+    let mut initializers = Vec::with_capacity_in(args.len(), backing);
     for (index, &ty) in args.iter().enumerate() {
         let local = Local(index as u32 + 4);
-        let dest = body
-            .places
-            .iter()
-            .position(|place| place.local == local && place.parent.is_none())
-            .map(|index| PlaceId(index as u32))
+        let dest = root_places
+            .get(local.index())
+            .copied()
+            .flatten()
             .ok_or(BuildError::Malformed { what: "a .do argument without an AIR root place" })?;
         let source = push_place(
             &mut body,

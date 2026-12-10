@@ -17,7 +17,28 @@ pub(crate) fn read<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<Vec<ObjectRead, A>, BuildError> {
-    let mut reads = Reads { body, checked, subst, adts, layouts: Layouts::new_in(alloc), alloc };
+    let mut callee_by_expr = Vec::new_in(alloc);
+    if !checked.callees.is_empty() {
+        callee_by_expr.resize(body.exprs.len(), usize::MAX);
+        // Populate first-occurrence index per `ExprId` (identical to `.iter().position()`),
+        // reducing `Reads::call` callee lookup from O(E * C) to O(E + C).
+        for (at, &expr) in checked.callees.column::<0>().iter().enumerate() {
+            if let Some(slot) = callee_by_expr.get_mut(expr.ix())
+                && *slot == usize::MAX
+            {
+                *slot = at;
+            }
+        }
+    }
+    let mut reads = Reads {
+        body,
+        checked,
+        callee_by_expr,
+        subst,
+        adts,
+        layouts: Layouts::new_in(alloc),
+        alloc,
+    };
     let mut out = Vec::new_in(alloc);
     for (index, &expr) in body.exprs.iter().enumerate() {
         let expression = ExprId(index as u32);
@@ -59,6 +80,7 @@ pub(crate) fn read<A: Allocator + Copy>(
 struct Reads<'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     body: &'b BodyView<'v>,
     checked: &'b Checked<'c>,
+    callee_by_expr: Vec<usize, A>,
     subst: &'g mut Subst<'s, 't>,
     adts: &'b dyn Adts,
     layouts: Layouts<A>,
@@ -114,7 +136,11 @@ impl<A: Allocator + Copy> Reads<'_, '_, '_, '_, '_, '_, A> {
         } else if !matches!(expr, Expr::MethodCall { .. }) {
             return Ok(None);
         }
-        let Some(at) = self.checked.callees.column::<0>().iter().position(|&expr| expr == id)
+        let Some(at) = self
+            .callee_by_expr
+            .get(id.ix())
+            .copied()
+            .filter(|&row| row != usize::MAX)
         else {
             return if matches!(expr, Expr::MethodCall { .. }) {
                 Err(malformed("a method call without a checked callee"))

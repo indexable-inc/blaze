@@ -905,6 +905,131 @@ impl<V, A: Allocator> PtyMap<V, A> {
     }
 }
 
+#[inline]
+fn hash_slot(hash: u64, len: usize) -> usize {
+    let mixed = hash.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed ^ (mixed >> 31)) as usize) & (len - 1)
+}
+
+#[inline]
+#[blaze::max_complexity(O(1))]
+pub(crate) fn hash_item_key(key: ItemKey) -> u64 {
+    let lo = key.0 as u64;
+    let hi = (key.0 >> 64) as u64;
+    lo ^ hi.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+#[inline]
+#[blaze::max_complexity(O(1))]
+pub(crate) fn hash_instance(inst: Instance) -> u64 {
+    let h = hash_item_key(inst.item);
+    let args = u64::from(inst.args.start) | (u64::from(inst.args.len) << 32);
+    h ^ args.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
+#[inline]
+#[blaze::max_complexity(O(1))]
+pub(crate) fn hash_vtable_ref(table: crate::vtable::VtableRef) -> u64 {
+    let h = hash_item_key(table.principal);
+    let args = u64::from(table.args.start) | (u64::from(table.args.len) << 32);
+    let mask = table.slot_mask.map_or(0u64, |m| m ^ 0x94d0_49bb_1331_11eb);
+    h ^ u64::from(table.concrete.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ args.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        ^ mask
+}
+
+/// Adaptive open-addressing index over an external slice `&[T]` (`0` = empty, else `index + 1`).
+///
+/// Stays zero-allocation while `items.len() <= MAP_LINEAR_LIMIT` and promotes to a power-of-two
+/// hash table (`<= 50%` load) for amortized `O(1)` lookup and interning once a table grows.
+pub(crate) struct IndexSlots<A: Allocator> {
+    slots: Vec<u32, A>,
+}
+
+impl<A: Allocator> IndexSlots<A> {
+    pub(crate) fn new_in(alloc: A) -> Self {
+        Self { slots: Vec::new_in(alloc) }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.slots.clear();
+    }
+
+    #[inline]
+    pub(crate) fn find_by<T>(
+        &self,
+        items: &[T],
+        hash: u64,
+        mut matches: impl FnMut(&T) -> bool,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return items.iter().position(matches);
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = hash_slot(hash, self.slots.len());
+        loop {
+            match self.slots[at] {
+                0 => return None,
+                n => {
+                    let idx = n as usize - 1;
+                    if matches(&items[idx]) {
+                        return Some(idx);
+                    }
+                    at = (at + 1) & mask;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_push<T>(
+        &mut self,
+        items: &[T],
+        new_index: usize,
+        hash: u64,
+        hash_of: impl FnMut(&T) -> u64,
+    ) {
+        debug_assert!(new_index < items.len());
+        if items.len() >= u32::MAX as usize {
+            self.slots.clear();
+            return;
+        }
+        if self.slots.is_empty() {
+            if items.len() <= MAP_LINEAR_LIMIT {
+                return;
+            }
+            let cap = (items.len() * 2).next_power_of_two().max(32);
+            self.rehash(items, cap, hash_of);
+            return;
+        }
+        if items.len() * 2 > self.slots.len() {
+            let cap = (self.slots.len() * 2).max(32);
+            self.rehash(items, cap, hash_of);
+            return;
+        }
+        let mask = self.slots.len() - 1;
+        let mut at = hash_slot(hash, self.slots.len());
+        while self.slots[at] != 0 {
+            at = (at + 1) & mask;
+        }
+        self.slots[at] = new_index as u32 + 1;
+    }
+
+    fn rehash<T>(&mut self, items: &[T], len: usize, mut hash_of: impl FnMut(&T) -> u64) {
+        self.slots.clear();
+        self.slots.resize(len, 0);
+        let mask = len - 1;
+        for (idx, item) in items.iter().enumerate() {
+            let mut at = hash_slot(hash_of(item), len);
+            while self.slots[at] != 0 {
+                at = (at + 1) & mask;
+            }
+            self.slots[at] = idx as u32 + 1;
+        }
+    }
+}
+
 /// Reusable scratch buffers for sparse reachable-subgraph collection over a [`PTys`] table.
 ///
 /// Time and memory are `O(|reachable(root)|)` (never `O(root.0)`), and shared DAG nodes are

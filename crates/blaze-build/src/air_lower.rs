@@ -472,6 +472,10 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     ground_types: Vec<PTy, A>,
     air_types: crate::instance::PtyMap<AirTy, A>,
     refs: Vec<ItemKey, A>,
+    ref_slots: crate::instance::IndexSlots<A>,
+    proj_places: Vec<PlaceId, A>,
+    proj_slots: crate::instance::IndexSlots<A>,
+    field_expanded_words: Vec<u64, A>,
     callees: Vec<CalleeTarget, A>,
     bindings: Vec<Option<PlaceId>, A>,
     capture_fields: Vec<blaze_typeck::EnvField, A>,
@@ -500,6 +504,40 @@ fn ix(len: usize) -> Result<u32, BuildError> {
     u32::try_from(len).map_err(|_| malformed("an AIR column past u32"))
 }
 
+#[inline]
+#[blaze::max_complexity(O(1))]
+fn hash_proj_key(parent: PlaceId, projection: blaze_air::tys::Proj) -> u64 {
+    use blaze_air::tys::Proj;
+    let p_hash = match projection {
+        Proj::Field(index) => 1u64 ^ (u64::from(index) << 8),
+        Proj::Fields(mask) => {
+            2u64
+                ^ mask.0[0]
+                ^ mask.0[1].rotate_left(13)
+                ^ mask.0[2].rotate_left(29)
+                ^ mask.0[3].rotate_left(47)
+        }
+        Proj::Deref => 3u64,
+        Proj::DerefBox => 4u64,
+        Proj::Index(local) => 5u64 ^ (u64::from(local.0) << 8),
+        Proj::ConstIndex { offset, min_length, from_end } => {
+            6u64
+                ^ (u64::from(offset) << 8)
+                ^ (u64::from(min_length) << 36)
+                ^ (u64::from(from_end) << 4)
+        }
+        Proj::Subslice { from, to, from_end } => {
+            7u64
+                ^ (u64::from(from) << 8)
+                ^ (u64::from(to) << 36)
+                ^ (u64::from(from_end) << 4)
+        }
+        Proj::Downcast(variant) => 8u64 ^ (u64::from(variant) << 8),
+    };
+    u64::from(parent.0).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ p_hash.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+}
+
 impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A> {
     fn new(
         body: &'b BodyView<'v>,
@@ -524,6 +562,10 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             ground_types: Vec::new_in(backing),
             air_types: crate::instance::PtyMap::new_in(backing),
             refs: Vec::new_in(backing),
+            ref_slots: crate::instance::IndexSlots::new_in(backing),
+            proj_places: Vec::new_in(backing),
+            proj_slots: crate::instance::IndexSlots::new_in(backing),
+            field_expanded_words: Vec::new_in(backing),
             callees: Vec::new_in(backing),
             bindings,
             capture_fields: Vec::new_in(backing),
@@ -861,11 +903,7 @@ using alloc: Alloc<'a> {
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
         use blaze_air::tys::Proj;
         // Partial drops need all fields of the product or selected enum variant.
-        if matches!(projection, Proj::Field(_))
-            && !self.air.0.places.iter().any(|place| {
-                place.parent == Some(base) && matches!(place.projection, Some(Proj::Field(_)))
-            })
-        {
+        if matches!(projection, Proj::Field(_)) && !self.has_field_child(base) {
             let base_row = self.air.0.places[base.index()];
             let base_ty = base_row.ty;
             let variant = match base_row.projection {
@@ -896,20 +934,58 @@ using alloc: Alloc<'a> {
         self.intern_projection(base, projection, ty)
     }
 
+    #[inline]
+    #[blaze::max_complexity(O(1))]
+    fn has_field_child(&self, base: PlaceId) -> bool {
+        let idx = base.index();
+        let word = idx / 64;
+        let bit = idx % 64;
+        self.field_expanded_words.get(word).is_some_and(|&w| (w & (1u64 << bit)) != 0)
+    }
+
+    #[inline]
+    fn mark_field_child(&mut self, base: PlaceId) {
+        let idx = base.index();
+        let word = idx / 64;
+        let bit = idx % 64;
+        if word >= self.field_expanded_words.len() {
+            self.field_expanded_words.resize(word + 1, 0);
+        }
+        self.field_expanded_words[word] |= 1u64 << bit;
+    }
+
+    pub(super) fn find_projection_any_ty(
+        &self,
+        parent: PlaceId,
+        projection: blaze_air::tys::Proj,
+    ) -> Option<PlaceId> {
+        let hash = hash_proj_key(parent, projection);
+        let places = &self.air.0.places;
+        self.proj_slots
+            .find_by(&self.proj_places, hash, |&pid| {
+                let row = &places[pid.index()];
+                row.parent == Some(parent) && row.projection == Some(projection)
+            })
+            .map(|i| self.proj_places[i])
+    }
+
     fn intern_projection(
         &mut self,
         base: PlaceId,
         projection: blaze_air::tys::Proj,
         ty: AirTy,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        let local = self.air.0.places[base.index()].local;
-        if let Some(i) =
-            self.air.0.places.iter().position(|p| {
-                p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
-            })
+        let hash = hash_proj_key(base, projection);
         {
-            return Ok(PlaceId(ix(i)?));
+            let places = &self.air.0.places;
+            if let Some(i) = self.proj_slots.find_by(&self.proj_places, hash, |&pid| {
+                let p = &places[pid.index()];
+                p.parent == Some(base) && p.projection == Some(projection) && p.ty == ty
+            }) {
+                return Ok(self.proj_places[i]);
+            }
         }
+        let local = self.air.0.places[base.index()].local;
         let place = PlaceId(ix(self.air.0.places.len())?);
         self.air.0.places.push(Place {
             local,
@@ -917,6 +993,19 @@ using alloc: Alloc<'a> {
             projection: Some(projection),
             ty,
         });
+        let proj_idx = self.proj_places.len();
+        self.proj_places.push(place);
+        let places = &self.air.0.places;
+        self.proj_slots.record_push(&self.proj_places, proj_idx, hash, |&pid| {
+            let p = &places[pid.index()];
+            match (p.parent, p.projection) {
+                (Some(parent), Some(proj)) => hash_proj_key(parent, proj),
+                _ => 0,
+            }
+        });
+        if matches!(projection, blaze_air::tys::Proj::Field(_)) {
+            self.mark_field_child(base);
+        }
         Ok(place)
     }
 

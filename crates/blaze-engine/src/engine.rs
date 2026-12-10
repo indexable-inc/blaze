@@ -1754,18 +1754,20 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         self.tasks.clear();
         self.opened.clear();
         // The made rows to decide once this phase's other tasks are known: those pending, and
-        // those a reader was deferred for (`consider`).
+        // those a reader was deferred for (`consider`). Track membership in a `BTreeSet` so
+        // deduplication stays O(N log N) instead of O(N^2) while preserving insertion order.
         let mut made_rows: SVec<'a, Name> = Vec::new_in(self.alloc);
+        let mut made_seen: SSet<'a, Name> = BTreeSet::new_in(self.alloc);
         for name in selected.clone() {
             if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? {
                 continue;
             }
-            if let Some(stale) = self.consider(phase, name)? && !made_rows.contains(&stale) {
+            if let Some(stale) = self.consider(phase, name)? && made_seen.insert(stale) {
                 made_rows.push(stale);
             }
         }
         for name in selected {
-            if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? && !made_rows.contains(&name) {
+            if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? && made_seen.insert(name) {
                 made_rows.push(name);
             }
         }
@@ -1973,10 +1975,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
 
     /// Moves every candidate into `into`, by name: the plan's, the owed tasks', a growth's and
     /// each merge's moved readers. The phases `candidate` filed them under are dropped.
-    pub(crate) fn take_candidates(&mut self, into: &mut SSet<'a, Name>) {
+    pub(crate) fn take_candidates(&mut self, mut on_candidate: impl FnMut(Name)) {
         while let Some((_, names)) = self.pending.pop_first() {
             for name in names.into_iter() {
-                into.insert(name);
+                on_candidate(name);
             }
         }
     }

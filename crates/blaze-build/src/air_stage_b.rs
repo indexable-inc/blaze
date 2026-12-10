@@ -970,6 +970,8 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     entry_caps: UsingCapQuery,
     witness_params: u32,
     ground_types: &'b [PTy],
+    ground_to_air: crate::instance::PtyMap<AirTy, A>,
+    array_literal_tys: Vec<AirTy, A>,
     air_refs: &'b [ItemKey],
     callees: &'b [CalleeTarget],
     layout_cx: LayoutCx<'g, 't>,
@@ -978,9 +980,13 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
     refs: Vec<Instance, A>,
+    ref_slots: crate::instance::IndexSlots<A>,
     statics: Vec<ItemKey, A>,
+    static_slots: crate::instance::IndexSlots<A>,
     thread_locals: Vec<ItemKey, A>,
+    thread_local_slots: crate::instance::IndexSlots<A>,
     vtables: Vec<crate::vtable::VtableRef, A>,
+    vtable_slots: crate::instance::IndexSlots<A>,
     field_types: Vec<PTy, A>,
     fields: Vec<FieldLayout, A>,
     variants: Vec<core::ops::Range<usize>, A>,
@@ -1016,6 +1022,28 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
         let drops = air_drop::analyze(body, &air.ground_types, &mut layouts, &mut layout_cx, adts, alloc)?;
+        let mut ground_to_air = crate::instance::PtyMap::new_in(alloc);
+        // Populate in reverse so duplicate `PTy` entries preserve first-occurrence index
+        // semantics (identical to `ground_types.iter().position(...)`).
+        for (idx, &ty) in air.ground_types.iter().enumerate().rev() {
+            ground_to_air.set(ty, AirTy(idx as u32));
+        }
+        let mut array_literal_tys = Vec::new_in(alloc);
+        for stmt in body.view().statements {
+            if let StmtKind::Assign {
+                value: blaze_air::tys::Value::Aggregate {
+                    kind: blaze_air::tys::AggregateKind::Array,
+                    ty: array,
+                    ..
+                },
+                ..
+            } = stmt.kind
+            {
+                array_literal_tys.push(array);
+            }
+        }
+        array_literal_tys.sort_unstable_by_key(|ty| ty.0);
+        array_literal_tys.dedup();
         Ok(Self {
             body,
             entry: air.entry,
@@ -1024,6 +1052,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             entry_caps,
             witness_params: air.using_caps.witness_count(),
             ground_types: &air.ground_types,
+            ground_to_air,
+            array_literal_tys,
             air_refs: &air.refs,
             callees: &air.callees,
             layout_cx,
@@ -1032,9 +1062,13 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             adts,
             coroutine,
             refs: Vec::new_in(alloc),
+            ref_slots: crate::instance::IndexSlots::new_in(alloc),
             statics: Vec::new_in(alloc),
+            static_slots: crate::instance::IndexSlots::new_in(alloc),
             thread_locals: Vec::new_in(alloc),
+            thread_local_slots: crate::instance::IndexSlots::new_in(alloc),
             vtables: Vec::new_in(alloc),
+            vtable_slots: crate::instance::IndexSlots::new_in(alloc),
             field_types: Vec::new_in(alloc),
             fields: Vec::new_in(alloc),
             variants: Vec::new_in(alloc),
@@ -1225,12 +1259,16 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn reference(&mut self, instance: Instance) -> u32 {
-        if let Some(index) = self.refs.iter().position(|&row| row == instance) {
+        let hash = crate::instance::hash_instance(instance);
+        if let Some(index) = self.ref_slots.find_by(&self.refs, hash, |&row| row == instance) {
             return index as u32;
         }
-        let reference = self.refs.len() as u32;
+        let reference = self.refs.len();
         self.refs.push(instance);
-        reference
+        self.ref_slots.record_push(&self.refs, reference, hash, |&row| {
+            crate::instance::hash_instance(row)
+        });
+        reference as u32
     }
 
     fn ground_node(&self, ty: PTy) -> Result<PNode, BuildError> {
@@ -1307,12 +1345,17 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
     }
 
     fn record_vtable(&mut self, table: crate::vtable::VtableRef) -> Result<u32, BuildError> {
-        let place = self.vtables.iter().position(|row| *row == table);
+        let hash = crate::instance::hash_vtable_ref(table);
+        let place = self.vtable_slots.find_by(&self.vtables, hash, |row| *row == table);
         let index = u32::try_from(place.unwrap_or(self.vtables.len())).map_err(|_| BuildError::Malformed {
             what: "an AIR function with more than 2^32 vtable references",
         })?;
         if place.is_none() {
+            let new_idx = self.vtables.len();
             self.vtables.push(table);
+            self.vtable_slots.record_push(&self.vtables, new_idx, hash, |&row| {
+                crate::instance::hash_vtable_ref(row)
+            });
         }
         Ok(index)
     }
@@ -1493,12 +1536,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         let end = first.checked_add(count).ok_or(StageBError::Layout { ty: owner })?;
         let field_types =
             self.field_types.get(first..end).ok_or(StageBError::Layout { ty: owner })?;
+        self.fields.reserve(field_types.len());
         for (index, &ty) in field_types.iter().enumerate() {
-            let field = self
-                .ground_types
-                .iter()
-                .position(|&row| row == ty)
-                .map(|field| AirTy(field as u32));
+            let field = self.ground_to_air.get(ty);
             let offset = self
                 .layouts
                 .field_offset(id, index as u32)
@@ -1986,10 +2026,15 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                 & blaze_air::tys::ref_flags::IS_THREAD_LOCAL != 0
         {
             let item = *self.air_refs.get(id.index()).ok_or_else(missing)?;
-            let existing = self.thread_locals.iter().position(|&key| key == item);
+            let hash = crate::instance::hash_item_key(item);
+            let existing = self.thread_local_slots.find_by(&self.thread_locals, hash, |&key| key == item);
             let place = u32::try_from(existing.unwrap_or(self.thread_locals.len())).map_err(|_| missing())?;
             if existing.is_none() {
+                let new_idx = self.thread_locals.len();
                 self.thread_locals.push(item);
+                self.thread_local_slots.record_push(&self.thread_locals, new_idx, hash, |&key| {
+                    crate::instance::hash_item_key(key)
+                });
             }
             let reference = builder.reference(RefKind::Tls, place);
             return Ok(builder.tls_addr(reference));
@@ -2482,14 +2527,12 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     Fields::Primitive => {}
                     Fields::Array { elem, stride, count } => {
                         // Only array literals need one field row per element.
-                        if self.body.view().statements.iter().any(|stmt| matches!(
-                            stmt.kind,
-                            StmtKind::Assign { value: blaze_air::tys::Value::Aggregate {
-                                kind: blaze_air::tys::AggregateKind::Array, ty: array, .. }, .. } if array == ty
-                        )) {
+                        if self.array_literal_tys.binary_search_by_key(&ty.0, |t| t.0).is_ok() {
                             let elem = self.layouts.get(elem).ty;
-                            let field = self.ground_types.iter().position(|&ty| ty == elem)
-                                .map(|field| AirTy(field as u32));
+                            let field = self.ground_to_air.get(elem);
+                            if let Ok(reserve) = usize::try_from(count) {
+                                self.fields.reserve(reserve);
+                            }
                             for index in 0..count {
                                 self.fields.push(FieldLayout::byte(field, index * stride));
                             }
