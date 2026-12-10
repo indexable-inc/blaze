@@ -1008,6 +1008,8 @@ dependencies = [
  "blaze-pqc",
  "blaze-sha256",
  "blaze-sim",
+ "blaze-sys",
+ "blaze-tls",
  "blaze-url",
  "bytes",
  "quinn-proto",
@@ -1050,6 +1052,15 @@ dependencies = [
  "blaze-roots",
  "blaze-sim",
  "blaze-swiss",
+]
+
+[[package]]
+name = "blaze-ifc"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-pqc",
+ "blaze-sfi-verify",
 ]
 
 [[package]]
@@ -1698,6 +1709,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-security"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-ed25519",
+ "blaze-std",
+]
+
+[[package]]
 name = "blaze-semver"
 version = "0.0.0"
 dependencies = [
@@ -1961,6 +1981,15 @@ dependencies = [
  "blaze-lir",
  "blaze-own",
  "blaze-run",
+]
+
+[[package]]
+name = "blaze-tls"
+version = "0.0.0"
+dependencies = [
+ "blaze-ed25519",
+ "blaze-pqc",
+ "blaze-sha256",
 ]
 
 [[package]]

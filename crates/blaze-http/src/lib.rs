@@ -116,8 +116,10 @@ mod test_cert;
 mod tests;
 
 pub use blaze_h1::Range;
+pub use blaze_tls::TlsPolicy;
+#[cfg(feature = "h3")]
 pub use rustls::crypto::blaze_pqc::{
-    TlsPolicy, default_provider as tls_provider, provider_with_policy as tls_provider_with_policy,
+    default_provider as tls_provider, provider_with_policy as tls_provider_with_policy,
 };
 pub use client::{
     Client, Completion, Config, ConfigOpts, ConnId, Error, Event, HeaderRefused, IDLE_FOR,

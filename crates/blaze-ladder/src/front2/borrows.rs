@@ -2208,10 +2208,19 @@ fn gather_selected_impls_and_traits<'n, 'a, S: NamesSource<'n>>(
         let (self_shape, tc_shape) = match tys.node(ih.self_ty) {
             Ok(tc::PNode::Adt(k, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Adt(k)), Some(tc::Shape::Adt(k))),
             Ok(tc::PNode::Ref(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ref(m)), Some(tc::Shape::Ref(m))),
+            Ok(tc::PNode::Ptr(m, _)) => (Some(blaze_typeck::borrow_air::SelfShape::Ptr(m)), Some(tc::Shape::Ptr(m))),
             Ok(tc::PNode::Tuple(l)) => {
                 let n = tys.list(l).ok().and_then(|ks| u32::try_from(ks.len()).ok());
                 (n.map(blaze_typeck::borrow_air::SelfShape::Tuple), n.map(tc::Shape::Tuple))
             }
+            Ok(tc::PNode::Bool) => (Some(blaze_typeck::borrow_air::SelfShape::Bool), Some(tc::Shape::Bool)),
+            Ok(tc::PNode::Char) => (Some(blaze_typeck::borrow_air::SelfShape::Char), Some(tc::Shape::Char)),
+            Ok(tc::PNode::Int(i)) => (Some(blaze_typeck::borrow_air::SelfShape::Int(i)), Some(tc::Shape::Int(i))),
+            Ok(tc::PNode::Uint(u)) => (Some(blaze_typeck::borrow_air::SelfShape::Uint(u)), Some(tc::Shape::Uint(u))),
+            Ok(tc::PNode::Float(f)) => (Some(blaze_typeck::borrow_air::SelfShape::Float(f)), Some(tc::Shape::Float(f))),
+            Ok(tc::PNode::Str) => (Some(blaze_typeck::borrow_air::SelfShape::Str), Some(tc::Shape::Str)),
+            Ok(tc::PNode::Slice(_)) => (Some(blaze_typeck::borrow_air::SelfShape::Slice), Some(tc::Shape::Slice)),
+            Ok(tc::PNode::Array(..)) => (Some(blaze_typeck::borrow_air::SelfShape::Array), Some(tc::Shape::Array)),
             _ => (None, None),
         };
         if let (Some(self_shape), Some(tc_shape)) = (self_shape, tc_shape) {
@@ -8568,6 +8577,144 @@ fn main() {}
                     bad.findings
                 );
             }
+        });
+    }
+}
+
+#[cfg(test)]
+mod wave22d_inst_drop_tests {
+    use crate::front2::project::BodyRef;
+
+    use super::fields::NO_DEFAULT_SCANS;
+    use super::opaque_output_free_regions_tests::with_single_file_world;
+
+    const SOURCE: &str = r#"
+use core::marker::PhantomData;
+
+#[derive(Copy, Clone)]
+pub struct UTerm;
+#[derive(Copy, Clone)]
+pub struct B0;
+#[derive(Copy, Clone)]
+pub struct B1;
+#[derive(Copy, Clone)]
+pub struct UInt<U, B>(PhantomData<(U, B)>);
+
+pub trait ArraySize {
+    type ArrayType<T>;
+}
+
+pub struct Array<T, N: ArraySize>(pub N::ArrayType<T>);
+
+impl<T: Copy, N: ArraySize> Copy for Array<T, N> where N::ArrayType<T>: Copy {}
+impl<T: Clone, N: ArraySize> Clone for Array<T, N>
+where
+    N::ArrayType<T>: Clone,
+{
+    fn clone(&self) -> Self {
+        Array(self.0.clone())
+    }
+}
+
+type U0 = UTerm;
+type U1 = UInt<UTerm, B1>;
+type U2 = UInt<U1, B0>;
+type U3 = UInt<U1, B1>;
+type U4 = UInt<U2, B0>;
+type U5 = UInt<U2, B1>;
+type U6 = UInt<U3, B0>;
+type U7 = UInt<U3, B1>;
+type U8 = UInt<U4, B0>;
+type U9 = UInt<U4, B1>;
+type U10 = UInt<U5, B0>;
+type U11 = UInt<U5, B1>;
+type U12 = UInt<U6, B0>;
+type U13 = UInt<U6, B1>;
+type U14 = UInt<U7, B0>;
+type U15 = UInt<U7, B1>;
+type U16 = UInt<U8, B0>;
+type U17 = UInt<U8, B1>;
+type U18 = UInt<U9, B0>;
+type U19 = UInt<U9, B1>;
+type U20 = UInt<U10, B0>;
+type U21 = UInt<U10, B1>;
+type U22 = UInt<U11, B0>;
+type U23 = UInt<U11, B1>;
+type U24 = UInt<U12, B0>;
+type U25 = UInt<U12, B1>;
+type U26 = UInt<U13, B0>;
+type U27 = UInt<U13, B1>;
+type U28 = UInt<U14, B0>;
+type U29 = UInt<U14, B1>;
+type U30 = UInt<U15, B0>;
+type U31 = UInt<U15, B1>;
+
+macro_rules! impl_sizes {
+    ($($ty:ty => $n:expr),* $(,)?) => {
+        $(
+            impl ArraySize for $ty {
+                type ArrayType<T> = [T; $n];
+            }
+        )*
+    };
+}
+
+impl_sizes!(
+    U0 => 0, U1 => 1, U2 => 2, U3 => 3, U4 => 4, U5 => 5, U6 => 6, U7 => 7,
+    U8 => 8, U9 => 9, U10 => 10, U11 => 11, U12 => 12, U13 => 13, U14 => 14, U15 => 15,
+    U16 => 16, U17 => 17, U18 => 18, U19 => 19, U20 => 20, U21 => 21, U22 => 22, U23 => 23,
+    U24 => 24, U25 => 25, U26 => 26, U27 => 27, U28 => 28, U29 => 29, U30 => 30, U31 => 31,
+);
+
+pub struct NonCopy(u8);
+
+pub fn copy_array_u8_u24_ok(a: &Array<u8, U24>) -> Array<u8, U24> {
+    *a
+}
+
+pub fn move_non_copy_array_bad(a: &Array<NonCopy, U24>) -> Array<NonCopy, U24> {
+    *a
+}
+
+fn main() {}
+"#;
+
+    #[test]
+    fn typenum_array_size_bucket_skips_non_matching_default_scans() {
+        with_single_file_world("w22d_inst_drop", "/w22d_inst_drop/", "/w22d_inst_drop/src/main.rs", SOURCE, |names, world, alloc| {
+            let bodies = world.bodies(alloc);
+            let free = |name: &str| {
+                bodies
+                    .iter()
+                    .find_map(|&(body, _)| {
+                        let BodyRef::Free(key) = body else { return None };
+                        (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+                    })
+                    .unwrap_or_else(|| panic!("missing fixture body {name}"))
+            };
+
+            NO_DEFAULT_SCANS.set(0);
+            let (types, borrows) = world.check_borrows(free("copy_array_u8_u24_ok"), alloc);
+            let scans = NO_DEFAULT_SCANS.get();
+            assert!(types.is_clean(), "copy_array_u8_u24_ok types: {types:?}");
+            assert!(borrows.is_clean(), "copy_array_u8_u24_ok borrows: {borrows:?}");
+            // Out of 32 `impl ArraySize for U0..U31` candidates in the `Shape::Adt(UInt)` bucket,
+            // only matched impls (`Copy` for `Array` + `ArraySize` for `U24` + array `Copy`) may
+            // invoke `compute_impl_has_no_default`; before this fix all 32+ impls were re-parsed.
+            assert!(
+                scans <= 8,
+                "InstDropEval must not re-parse non-matching bucket candidates (got {scans} default scans across 32 ArraySize impls)"
+            );
+
+            // Negative soundness control: moving out of `&Array<NonCopy, U24>` MUST still report E0507.
+            let (types_bad, bad) = world.check_borrows(free("move_non_copy_array_bad"), alloc);
+            assert!(types_bad.is_clean(), "move_non_copy_array_bad types: {types_bad:?}");
+            assert!(bad.refused.is_none(), "move_non_copy_array_bad refused: {bad:?}");
+            assert!(
+                bad.findings.iter().any(|f| f.code == "E0507"),
+                "move_non_copy_array_bad must report E0507: {:?}",
+                bad.findings
+            );
         });
     }
 }

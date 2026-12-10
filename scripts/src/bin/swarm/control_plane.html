@@ -233,21 +233,61 @@ th { color: var(--muted); font-size: .72rem }
     </section>
   </div>
   <section class="panel" aria-labelledby="causal-title">
-    <div class="section-head"><h2 id="causal-title">Causal KPIs, BOCPD &amp; Decision Engine</h2><p class="muted" id="causal-summary">Loading empirical ledger</p></div>
+    <div class="section-head">
+      <h2 id="causal-title">Causal KPIs, Calibration, BOCPD &amp; Amdahl Scaling</h2>
+      <div class="form-row">
+        <label class="muted" for="kpi-metric">Metric</label>
+        <select id="kpi-metric" aria-label="KPI metric">
+          <option value="warm_ms">warm_ms</option>
+          <option value="cold_ms">cold_ms</option>
+          <option value="inc_ms">inc_ms</option>
+          <option value="rss_mb">rss_mb</option>
+          <option value="parallelism">parallelism</option>
+        </select>
+        <p class="muted" id="causal-summary">Loading empirical ledger</p>
+      </div>
+    </div>
     <div class="body">
       <div class="alerts-strip" id="speedup-alerts" hidden></div>
+      <div class="decision-grid" id="cal-cards" style="margin-bottom:.85rem"></div>
       <div class="split">
         <div>
           <h3>KPI time-series &amp; BOCPD changepoints</h3>
           <svg class="kpi-svg" id="kpi-chart" viewBox="0 0 560 176" role="img" aria-label="KPI time series and BOCPD changepoints"></svg>
           <ul class="list" id="bocpd-list"></ul>
+          <div class="board-section">
+            <h3>Empirical KPI ledger</h3>
+            <div class="table-wrap">
+              <table><thead><tr><th scope="col">Rev</th><th scope="col">Crate</th><th scope="col">Cold</th><th scope="col">Warm</th><th scope="col">Inc</th><th scope="col">RSS</th><th scope="col">Par</th><th scope="col">Brier</th></tr></thead><tbody id="kpi-table"></tbody></table>
+              <p class="muted" id="no-kpis">No KPI samples recorded.</p>
+            </div>
+          </div>
         </div>
         <div>
-          <h3>Interventional A/B Bayes Factor &amp; Causal Attribution</h3>
-          <div class="decision-grid" id="ab-summary"></div>
-          <div id="ab-attributions" style="display:grid;gap:.35rem;margin-top:.65rem"></div>
+          <h3>Amdahl scaling &amp; fleet machines</h3>
+          <div class="table-wrap" style="margin-bottom:.75rem">
+            <table><thead><tr><th scope="col">Machine</th><th scope="col">Cores</th><th scope="col">RAM</th><th scope="col">Arch</th><th scope="col">Speed</th><th scope="col">Leased</th><th scope="col">Role</th></tr></thead><tbody id="fleet-table"></tbody></table>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr><th scope="col">Job prior</th><th scope="col">p_par</th><th scope="col">T(2c)</th><th scope="col">T(local)</th><th scope="col">T(best)</th><th scope="col">Speedup</th></tr></thead><tbody id="amdahl-table"></tbody></table>
+            <p class="muted" id="no-amdahl">No Amdahl priors loaded.</p>
+          </div>
+          <div class="board-section">
+            <h3>Interventional A/B Bayes Factor &amp; Causal Attribution</h3>
+            <div class="decision-grid" id="ab-summary"></div>
+            <div id="ab-attributions" style="display:grid;gap:.35rem;margin-top:.65rem"></div>
+          </div>
           <div class="board-section"><h3>Bellman Amortized Fixes &amp; Counterfactuals</h3><ul class="list" id="fixes-list"></ul><ul class="list" id="cf-list"></ul></div>
         </div>
+      </div>
+    </div>
+  </section>
+  <section class="panel" id="runs-panel" aria-labelledby="runs-title">
+    <div class="section-head"><h2 id="runs-title">Active &amp; recent .orc runs</h2><p class="muted" id="runs-summary">0 persisted runs</p></div>
+    <div class="body">
+      <div class="table-wrap">
+        <table><thead><tr><th scope="col">Run ID</th><th scope="col">Plan</th><th scope="col">Status</th><th scope="col">PID</th><th scope="col">Nodes</th><th scope="col">Elapsed</th><th scope="col">Dashboard</th></tr></thead><tbody id="recent-runs"></tbody></table>
+        <p class="muted" id="no-runs">No persisted runs in ~/.blaze/orc yet.</p>
       </div>
     </div>
   </section>
@@ -593,6 +633,16 @@ function renderBoard(snapshot) {
     message.from + " → " + message.to + " · " + human(message.kind), when(message), message.body
   ), "No peer messages.");
 }
+function statCard(label, val, sub) {
+  const box = element("div", "stat-card");
+  box.append(element("small", "muted", label), element("strong", "", val));
+  if (sub) box.append(element("small", "muted mono", sub));
+  return box;
+}
+function fmtSeconds(s) {
+  if (!Number.isFinite(s)) return "—";
+  return s < 1 ? (s * 1000).toFixed(0) + "ms" : s < 120 ? s.toFixed(1) + "s" : elapsed(s * 1000);
+}
 function renderCausal(snapshot) {
   const alerts = snapshot.speedup_alerts || [];
   const alertBox = get("speedup-alerts");
@@ -606,8 +656,28 @@ function renderCausal(snapshot) {
   calBadge.hidden = false;
 
   const bocpd = snapshot.bocpd || {points: [], changepoints: [], metric: "warm_ms"};
-  const pts = bocpd.points || [];
-  get("causal-summary").textContent = (snapshot.kpis?.length || 0) + " KPI samples · " + (bocpd.changepoints?.length || 0) + " BOCPD alerts";
+  const kpis = snapshot.kpis || [];
+  const forbids = snapshot.board?.forbids || [];
+  const activeRuns = (snapshot.recent_runs || []).filter(r => r.active).length;
+  get("cal-cards").replaceChildren(
+    statCard("Brier Calibration", (cal.brier_score ?? 0).toFixed(4), "bias " + (cal.bias_factor ?? 1).toFixed(2) + "x · " + (cal.overconfident ? "overconfident" : "calibrated")),
+    statCard("BOCPD Changepoints", String(bocpd.changepoints?.length || 0), kpis.length + " KPI samples tracked"),
+    statCard("Forbid Traps", String(forbids.length), "E[T] = ∞ active refusals"),
+    statCard("Speedup Alerts (>50%)", alerts.length ? "🚨 " + alerts.length + " active" : "0", activeRuns + " active · " + (snapshot.recent_runs?.length || 0) + " recent runs")
+  );
+
+  const metricKey = get("kpi-metric")?.value || "warm_ms";
+  const bocpdPts = bocpd.points || [];
+  const pts = metricKey === "warm_ms" && bocpdPts.length
+    ? bocpdPts
+    : kpis.map((k, idx) => ({
+        revision_id: k.revision_id + " (" + k.crate + ")",
+        value: Number(k[metricKey] ?? 0),
+        p_changepoint: bocpdPts[idx]?.p_changepoint ?? 0,
+        map_run_length: bocpdPts[idx]?.map_run_length ?? idx,
+        alert: metricKey === "warm_ms" && Boolean(bocpdPts[idx]?.alert)
+      }));
+  get("causal-summary").textContent = kpis.length + " KPI samples · " + (bocpd.changepoints?.length || 0) + " BOCPD alerts";
 
   const svg = get("kpi-chart");
   const ns = "http://www.w3.org/2000/svg";
@@ -639,26 +709,77 @@ function renderCausal(snapshot) {
       svg.append(svgEl("circle", { cx: c.x, cy: c.y, r: c.p.alert ? 5 : 3.2, fill: c.p.alert ? "#ff98a0" : "#70dfb4" }));
     }
   }
-  get("bocpd-list").replaceChildren(...(pts.length ? pts.slice(-8).reverse().map(p => entry(
+  get("bocpd-list").replaceChildren(...(bocpdPts.length ? bocpdPts.slice(-8).reverse().map(p => entry(
     p.revision_id + " · " + bocpd.metric + "=" + p.value.toFixed(1),
     "P(cp)=" + (p.p_changepoint * 100).toFixed(0) + "%",
     (p.alert ? "CHANGEPOINT ALERT · " : "") + "MAP run-length " + p.map_run_length
   )) : [emptyList("No KPI series loaded.")]));
 
+  get("no-kpis").hidden = kpis.length > 0;
+  get("kpi-table").replaceChildren(...kpis.slice(-20).reverse().map(k => {
+    const row = element("tr");
+    row.append(
+      element("td", "mono", k.revision_id),
+      element("td", "mono", k.crate),
+      element("td", "mono", Number(k.cold_ms).toFixed(0) + "ms"),
+      element("td", "mono", Number(k.warm_ms).toFixed(1) + "ms"),
+      element("td", "mono", Number(k.inc_ms).toFixed(1) + "ms"),
+      element("td", "mono", Number(k.rss_mb).toFixed(0) + "MB"),
+      element("td", "mono", Number(k.parallelism).toFixed(1) + "x"),
+      element("td", "mono", Number(k.brier_score).toFixed(3))
+    );
+    return row;
+  }));
+
+  const leasesByMachine = new Map();
+  for (const lease of snapshot.fleet_leases || []) {
+    leasesByMachine.set(lease.machine_id, (leasesByMachine.get(lease.machine_id) || 0) + (lease.cores || 0));
+  }
+  const machines = snapshot.machines || [];
+  get("fleet-table").replaceChildren(...machines.map(m => {
+    const row = element("tr");
+    const leased = leasesByMachine.get(m.machine_id) || 0;
+    row.append(
+      element("td", "mono", m.machine_id),
+      element("td", "mono", String(m.cores)),
+      element("td", "mono", m.ram_gb + " GB"),
+      element("td", "mono", m.arch),
+      element("td", "mono", Number(m.speed_factor).toFixed(2) + "x"),
+      element("td", "mono", leased + "/" + m.cores),
+      element("td", "", m.role)
+    );
+    return row;
+  }));
+
+  const amdahl = snapshot.amdahl_scaling || [];
+  get("no-amdahl").hidden = amdahl.length > 0;
+  get("amdahl-table").replaceChildren(...amdahl.map(item => {
+    const row = element("tr");
+    const pct = Math.round((item.speedup_ratio - 1) * 100);
+    const speedCell = element("td", "mono");
+    speedCell.append(badge(
+      (item.alert ? "🚨 +" : "+") + Math.max(0, pct) + "% · " + item.best_machine,
+      item.alert ? "amber" : "green"
+    ));
+    row.append(
+      element("td", "mono", item.job_key),
+      element("td", "mono", (item.p_par * 100).toFixed(0) + "%"),
+      element("td", "mono", fmtSeconds(item.t_2c_s)),
+      element("td", "mono", fmtSeconds(item.t_local_s)),
+      element("td", "mono", fmtSeconds(item.t_best_s)),
+      speedCell
+    );
+    return row;
+  }));
+
   const ab = snapshot.latest_ab;
   const abSum = get("ab-summary");
   const abAttr = get("ab-attributions");
   if (ab) {
-    const card = (label, val, sub) => {
-      const box = element("div", "stat-card");
-      box.append(element("small", "muted", label), element("strong", "", val));
-      if (sub) box.append(element("small", "muted mono", sub));
-      return box;
-    };
     abSum.replaceChildren(
-      card("Verdict", ab.verdict, ab.rev_a + " vs " + ab.rev_b + " (" + ab.pairs + " pairs)"),
-      card("Bayes Factor BF10", ab.bayes_factor_10.toFixed(2), "HL shift " + (ab.hodges_lehmann_ms >= 0 ? "+" : "") + ab.hodges_lehmann_ms.toFixed(1) + "ms"),
-      card("95% Credible Interval", "[" + ab.ci95_low_ms.toFixed(1) + ", " + ab.ci95_high_ms.toFixed(1) + "] ms", "mean " + ab.mean_a_ms.toFixed(1) + " -> " + ab.mean_b_ms.toFixed(1) + "ms")
+      statCard("Verdict", ab.verdict, ab.rev_a + " vs " + ab.rev_b + " (" + ab.pairs + " pairs)"),
+      statCard("Bayes Factor BF10", ab.bayes_factor_10.toFixed(2), "HL shift " + (ab.hodges_lehmann_ms >= 0 ? "+" : "") + ab.hodges_lehmann_ms.toFixed(1) + "ms"),
+      statCard("95% Credible Interval", "[" + ab.ci95_low_ms.toFixed(1) + ", " + ab.ci95_high_ms.toFixed(1) + "] ms", "mean " + ab.mean_a_ms.toFixed(1) + " -> " + ab.mean_b_ms.toFixed(1) + "ms")
     );
     abAttr.replaceChildren(...(ab.attributions || []).map(a => {
       const row = element("div", "attr-row");
@@ -688,6 +809,38 @@ function renderCausal(snapshot) {
     "E[do]=" + c.e_done_do_s.toFixed(1) + "s vs E[skip]=" + c.e_done_skip_s.toFixed(1) + "s · " + c.rationale
   )) : [emptyList("No counterfactual decisions logged yet.")]));
 }
+function renderRuns(snapshot) {
+  const runs = snapshot.recent_runs || [];
+  const activeCount = runs.filter(r => r.active).length;
+  get("runs-summary").textContent = activeCount + " active · " + runs.length + " recent";
+  get("no-runs").hidden = runs.length > 0;
+  get("recent-runs").replaceChildren(...runs.map(run => {
+    const row = element("tr");
+    const statusLabel = run.aborted ? "aborted" : run.active ? "running" : run.finished ? "done" : "stale";
+    const tone = run.aborted ? "danger" : run.active ? "green" : run.finished ? undefined : "amber";
+    const statusCell = element("td");
+    statusCell.append(badge(statusLabel, tone));
+    const urlCell = element("td", "mono");
+    if (run.ui_url) {
+      const link = element("a", "", run.ui_url);
+      link.href = run.ui_url;
+      link.rel = "noopener";
+      urlCell.append(link);
+    } else {
+      urlCell.textContent = "—";
+    }
+    row.append(
+      element("td", "mono", run.run_id),
+      element("td", "mono", run.name),
+      statusCell,
+      element("td", "mono", run.pid ? String(run.pid) : "—"),
+      element("td", "mono", run.running_nodes + "/" + run.total_nodes),
+      element("td", "mono", elapsed(run.elapsed_ms)),
+      urlCell
+    );
+    return row;
+  }));
+}
 function render(snapshot) {
   state = snapshot;
   get("name").textContent = snapshot.name;
@@ -716,6 +869,7 @@ function render(snapshot) {
   renderResources(snapshot);
   renderBoard(snapshot);
   renderCausal(snapshot);
+  renderRuns(snapshot);
 }
 function markConnected(connected) {
   get("dot").dataset.connected = String(connected);
@@ -794,6 +948,7 @@ get("restart").onclick = () => {
   }
 };
 get("source").oninput = () => { editorDirty = true; };
+get("kpi-metric").onchange = () => { if (state) renderCausal(state); };
 function showDiagnostics(result) {
   const container = get("diagnostics");
   const item = (diagnostic, error) => {

@@ -264,6 +264,12 @@ impl BlazeProbeChecker {
     }
 
     fn check_print<'a>(&self, p: &PrintProbe<'_>, alloc: Alloc<'a>) -> ProbeAnswer<'a> {
+        if let PrintKind::Other("target-features") = p.what {
+            return match blaze_build_script::probe::target_features(p.target, alloc) {
+                Some(text) => ProbeAnswer::Printed(text),
+                None => ProbeAnswer::Unknown(Cause::Target),
+            };
+        }
         let shelf_path = self.store.join(blaze_toolchain::shelf::HOME_SHELF);
         let mut shelf = DirShelf::new(shelf_path.to_string_lossy().into_owned());
         let Ok(manifest_file) = blaze_toolchain::shelf::open_manifest(&mut shelf, self.tc_id) else {

@@ -303,6 +303,22 @@ pub trait Types {
         let _ = (view, t, peel, tys, closure, out);
         false
     }
+
+    /// Records the whole region signature of a written callable type `t` (peeling leading
+    /// `&`/`&mut` and zero-lifetime smart-pointer wrappers like `Box`/`Arc`/`Rc` down to `fn(..)`
+    /// or `dyn Fn*`) under `(expr, slot)`. Returns `true` when `t` peels to a callable and every
+    /// signature region was recorded; `false` otherwise.
+    fn callable_type_regions(
+        &mut self,
+        _view: &ZirBodyView<'_>,
+        _t: TypeId,
+        _tys: &mut PortableTys<'_>,
+        _expr: tc::ExprId,
+        _slot: u32,
+        _out: &mut dyn FnMut(tc::ClosureParamRegion),
+    ) -> bool {
+        false
+    }
 }
 
 /// One layer between a `let`'s written type and a closure of its initializer that the written
@@ -1651,6 +1667,23 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::MethodCall { row, scope } => {
                 let m = MethodCall::decode(self.v.row(row)?)?;
                 let generic_args = if m.has_args { self.type_args(m.generic_args, r, ArgList::Method(scope))?.0 } else { List::EMPTY };
+                if m.has_args {
+                    let rows = self.v.rows(m.generic_args)?;
+                    let mut only_ty: Option<TypeId> = None;
+                    let mut multi = false;
+                    for &n in rows {
+                        if let GenericArg::Type(t) = GenericArg::decode(n)? {
+                            if only_ty.is_some() {
+                                multi = true;
+                                break;
+                            }
+                            only_ty = Some(t);
+                        }
+                    }
+                    if !multi && let Some(tid) = only_ty {
+                        self.record_callable_type_regions(e, tid)?;
+                    }
+                }
                 // Ascending: expressions are converted in id order (`to_typeck`). An entry out of
                 // order is never misread: blaze-typeck's binary search returns only `e`'s own.
                 self.out.method_name_ranges.push((e, range(self.v.site(self.v.name_range(m.name)?)?)));
@@ -2177,12 +2210,42 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 if let (Some(tid), Some(init_e)) = (ty, init) {
                     self.record_let_fn_ptr_regions(tid, init_e)?;
+                    self.record_callable_type_regions(init_e, tid)?;
                 }
                 tc::Stmt::Let { pat, ty: lowered_ty, init, else_ }
             }
             Stmt::Expr { expr, semi } => tc::Stmt::Expr { expr, semi },
             Stmt::Item { .. } => tc::Stmt::Item,
         })
+    }
+
+    /// Records the whole region signature of a written callable type annotation (`Box<dyn Fn(..)>`,
+    /// `&mut dyn FnMut(..)`, `fn(..)`, or alias thereof) under `(expr, WRITTEN_CALLABLE)`.
+    fn record_callable_type_regions(&mut self, expr: tc::ExprId, tid: TypeId) -> Result<(), Refused> {
+        if !matches!(
+            self.v.ty(tid)?,
+            TypeRef::FnPtr { .. }
+                | TypeRef::Dyn(_)
+                | TypeRef::For { .. }
+                | TypeRef::Ref { .. }
+                | TypeRef::OutRef { .. }
+                | TypeRef::Path(_)
+        ) {
+            return Ok(());
+        }
+        let before = self.out.closure_param_regions.len();
+        let handled = self.types.callable_type_regions(
+            self.v,
+            tid,
+            self.tys,
+            expr,
+            tc::ClosureParamRegion::WRITTEN_CALLABLE,
+            &mut |r| self.out.closure_param_regions.push(r),
+        );
+        if !handled {
+            self.out.closure_param_regions.truncate(before);
+        }
+        Ok(())
     }
 
     /// Collects all `region` names from any `TypeRef::InRegion { ty, region }` inside `root`,

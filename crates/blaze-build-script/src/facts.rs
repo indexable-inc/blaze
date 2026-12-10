@@ -41,6 +41,9 @@ pub enum Fact<'s> {
     /// `rustc` version query (`-V`, `--version`, `-vV`, `--version --verbose`, ...): answered
     /// from [`crate::probe::version`], never by running host `rustc` (rule 1).
     RustcVersion { verbose: bool },
+    /// `rustc --print target-features [--target <triple>]`: answered from
+    /// [`crate::probe::target_features`], never by running host `rustc` (rule 1).
+    RustcPrintTargetFeatures { target: Option<&'s str> },
     /// `cargo` version query (`-V`, `--version`, `version`): answered from
     /// [`crate::probe::cargo_version`], never by running host `cargo`.
     CargoVersion,
@@ -84,6 +87,8 @@ pub enum FactRefused<'a> {
     TableProbe,
     /// `rustc -vV` asked with pins whose `clang_version_text` declares no `Target:` triple.
     RustcNoHost,
+    /// `rustc --print target-features` asked for an unrecognized target triple.
+    RustcTargetFeatures { target: AString<'a> },
 }
 
 impl core::fmt::Display for FactRefused<'_> {
@@ -103,6 +108,9 @@ impl core::fmt::Display for FactRefused<'_> {
             }
             FactRefused::TableProbe => f.write_str("a compiler probe is answered from pins/answers/clang.json (c_tasks_probe), not from the fact pins"),
             FactRefused::RustcNoHost => f.write_str("rustc --version --verbose: the fact pins declare no `Target:` host triple (rule 75)"),
+            FactRefused::RustcTargetFeatures { target } => {
+                write!(f, "rustc --print target-features: target `{}` is not in the pinned feature table (rule 3)", target.as_str())
+            }
         }
     }
 }
@@ -179,6 +187,46 @@ fn rustc_host_from_pins<'p>(pins: &'p Pins<'p>) -> Option<&'p str> {
     None
 }
 
+/// Recognizes `rustc --print target-features [--target <triple>]` (either flag order, joined or
+/// split value, rejecting repeated or unknown flags or embedded newlines).
+fn rustc_print_target_features_args<'s>(args: &[&'s str]) -> Option<Option<&'s str>> {
+    let mut saw_print = false;
+    let mut target: Option<&'s str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--print=target-features" {
+            if saw_print {
+                return None;
+            }
+            saw_print = true;
+            i += 1;
+        } else if arg == "--print" {
+            if saw_print || args.get(i + 1).copied() != Some("target-features") {
+                return None;
+            }
+            saw_print = true;
+            i += 2;
+        } else if let Some(val) = arg.strip_prefix("--target=") {
+            if target.is_some() || val.is_empty() || val.contains('\n') {
+                return None;
+            }
+            target = Some(val);
+            i += 1;
+        } else if arg == "--target" {
+            let val = *args.get(i + 1)?;
+            if target.is_some() || val.is_empty() || val.contains('\n') {
+                return None;
+            }
+            target = Some(val);
+            i += 2;
+        } else {
+            return None;
+        }
+    }
+    saw_print.then_some(target)
+}
+
 /// Reads a spawn as a derived fact, or `None` when it is not one.
 pub fn question<'s>(program: &'s str, args: &'s [&'s str]) -> Option<Fact<'s>> {
     let name = name_of(program);
@@ -192,7 +240,13 @@ pub fn question<'s>(program: &'s str, args: &'s [&'s str]) -> Option<Fact<'s>> {
         };
     }
     if name == "rustc" {
-        return rustc_version_args(args).map(|verbose| Fact::RustcVersion { verbose });
+        if let Some(verbose) = rustc_version_args(args) {
+            return Some(Fact::RustcVersion { verbose });
+        }
+        if let Some(target) = rustc_print_target_features_args(args) {
+            return Some(Fact::RustcPrintTargetFeatures { target });
+        }
+        return None;
     }
     if probe::is_cargo_version(name, args) {
         return Some(Fact::CargoVersion);
@@ -407,6 +461,15 @@ pub fn answer<'a>(fact: &Fact<'_>, pins: &Pins<'_>, alloc: Alloc<'a>) -> Result<
                 stderr: String::new_in(alloc),
             })
         }
+        Fact::RustcPrintTargetFeatures { target } => {
+            let eff_target = match target {
+                Some(t) => t,
+                None => rustc_host_from_pins(pins).ok_or(FactRefused::RustcNoHost)?,
+            };
+            let stdout = probe::target_features(eff_target, alloc)
+                .ok_or_else(|| FactRefused::RustcTargetFeatures { target: String::from_str_in(eff_target, alloc) })?;
+            Ok(FactAnswer { code: 0, stdout, stderr: String::new_in(alloc) })
+        }
         Fact::CargoVersion => Ok(FactAnswer {
             code: 0,
             stdout: probe::cargo_version(alloc),
@@ -510,6 +573,13 @@ pub fn subject<'a>(fact: &Fact<'_>, alloc: Alloc<'a>) -> AString<'a> {
         }
         Fact::RustcVersion { verbose } => {
             out.push_str(if verbose { "rustc\n--version\n--verbose" } else { "rustc\n--version" });
+        }
+        Fact::RustcPrintTargetFeatures { target } => {
+            out.push_str("rustc\n--print\ntarget-features");
+            if let Some(t) = target {
+                out.push_str("\n--target\n");
+                out.push_str(t);
+            }
         }
         Fact::CargoVersion => {
             out.push_str("cargo\n--version");

@@ -1,6 +1,7 @@
 use std::{
     io::{self, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
+    process::{Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -10,12 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blaze_script::json;
+use blaze_script::json::{self, Value};
 
 use super::exec::RuntimeHandle;
 
+pub(super) const DEFAULT_PORT: u16 = 8787;
 const HEADER_LIMIT: usize = 16 * 1024;
 const BODY_LIMIT: usize = 262_144;
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(500);
+const PROBE_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_BODY_LIMIT: usize = 16 * 1024;
 const CLIENT_LIMIT: usize = 64;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCEPT_INTERVAL: Duration = Duration::from_millis(25);
@@ -218,6 +223,14 @@ fn connection(
     }
     match (request.method, request.target) {
         ("GET", "/") => response(&mut socket, "200 OK", "text/html; charset=utf-8", HTML),
+        ("GET", "/api/health") => json_response(
+            &mut socket,
+            "200 OK",
+            &json::object([
+                ("orc", Value::Bool(true)),
+                ("server_pid", json::of(&std::process::id())),
+            ]),
+        ),
         ("GET", "/api/state") => json_response(&mut socket, "200 OK", &runtime.state()),
         ("GET", "/events") => stream_events(&mut socket, runtime, shutdown),
         ("POST", target) if action_path(target) => {
@@ -250,7 +263,7 @@ fn connection(
                 Err(error) => error_response(&mut socket, "400 Bad Request", &error.to_string()),
             }
         }
-        (_, "/" | "/api/state" | "/events") => {
+        (_, "/" | "/api/health" | "/api/state" | "/events") => {
             error_response(&mut socket, "405 Method Not Allowed", "Expected GET")
         }
         (_, target) if action_path(target) => {
@@ -315,3 +328,144 @@ fn error_response(socket: &mut TcpStream, status: &str, message: &str) -> io::Re
 }
 
 const HTML: &str = include_str!("control_plane.html");
+
+pub(super) fn dashboard_html() -> &'static str {
+    HTML
+}
+
+pub(super) fn dashboard_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HostOs {
+    MacOs,
+    Linux,
+    Windows,
+}
+
+impl HostOs {
+    pub(super) const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct BrowserCommand {
+    pub(super) program: &'static str,
+    pub(super) args: Vec<String>,
+}
+
+/// Pure OS-to-browser command selector (sans-IO, never spawns a process).
+pub(super) fn browser_open_command(os: HostOs, url: &str) -> BrowserCommand {
+    match os {
+        HostOs::MacOs => BrowserCommand { program: "open", args: vec![url.to_owned()] },
+        HostOs::Linux => BrowserCommand { program: "xdg-open", args: vec![url.to_owned()] },
+        HostOs::Windows => BrowserCommand {
+            program: "cmd",
+            args: vec![
+                String::from("/c"),
+                String::from("start"),
+                String::new(),
+                url.to_owned(),
+            ],
+        },
+    }
+}
+
+pub(super) fn open_in_browser(url: &str) -> Result<(), String> {
+    let spec = browser_open_command(HostOs::current(), url);
+    Command::new(spec.program)
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("launch browser ({}): {err}", spec.program))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum DashboardProbe {
+    OrcRunning { url: String, port: u16, pid: Option<u32> },
+    NotListening,
+    OccupiedByOther(String),
+}
+
+/// Probes `127.0.0.1:<port>/api/health` with bounded timeouts and read size to distinguish
+/// a live `.orc` dashboard server from a free port or an unrelated listener.
+pub(super) fn probe_dashboard(port: u16) -> DashboardProbe {
+    if port == 0 {
+        return DashboardProbe::NotListening;
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = match TcpStream::connect_timeout(&addr, PROBE_CONNECT_TIMEOUT) {
+        Ok(stream) => stream,
+        Err(_) => return DashboardProbe::NotListening,
+    };
+    if stream.set_read_timeout(Some(PROBE_IO_TIMEOUT)).is_err()
+        || stream.set_write_timeout(Some(PROBE_IO_TIMEOUT)).is_err()
+    {
+        return DashboardProbe::OccupiedByOther(format!(
+            "failed to configure probe socket for 127.0.0.1:{port}"
+        ));
+    }
+    if write!(
+        stream,
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    )
+    .is_err()
+    {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} closed before accepting HTTP probe"
+        ));
+    }
+    let mut bytes = Vec::new();
+    if stream.take(PROBE_BODY_LIMIT as u64).read_to_end(&mut bytes).is_err() {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} did not return a valid .orc dashboard response"
+        ));
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} returned non-UTF-8 data"
+        ));
+    };
+    let Some((headers, body)) = text.split_once("\r\n\r\n") else {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} did not speak HTTP/1.1"
+        ));
+    };
+    if !headers.starts_with("HTTP/1.1 200") {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} returned {}",
+            headers.lines().next().unwrap_or("non-200 status")
+        ));
+    }
+    let Ok(value) = json::parse(body) else {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} returned non-JSON on /api/health"
+        ));
+    };
+    if value.get("orc").and_then(Value::as_bool) != Some(true) {
+        return DashboardProbe::OccupiedByOther(format!(
+            "port 127.0.0.1:{port} is serving another HTTP app on /api/health"
+        ));
+    }
+    let pid = value
+        .get("server_pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    DashboardProbe::OrcRunning { url: dashboard_url(port), port, pid }
+}

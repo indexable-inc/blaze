@@ -367,7 +367,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
     /// 3. Concrete non-alias struct fields of `k` holding `&'r ...Param(p)...` (e.g.
     ///    `state: &'s QueryState<D, F>` implies `D: 's` and `F: 's`, while stopping at
     ///    `PNode::Alias`, `PNode::Opaque`, `PNode::Dynamic`, `PNode::FnPtr`, and `PNode::FnDef`).
-    fn adt_implied_param_bounds(
+    pub(crate) fn adt_implied_param_bounds(
         &mut self,
         adt: ItemKey,
         args_list: List,
@@ -390,6 +390,9 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 Region::Static => self.universal(Region::Static),
                 Region::Param(li) if li < lifetimes => {
                     let Some(&o) = usize::try_from(lt_start + li).ok().and_then(|i| self.origs.get(i)) else { continue };
+                    if self.inner_bound_origs.scan_for(&o).is_some() {
+                        continue;
+                    }
                     o
                 }
                 _ => continue,

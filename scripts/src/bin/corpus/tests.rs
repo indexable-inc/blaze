@@ -918,7 +918,7 @@ fn cli_and_json_parse_all_ledger_mirror_envelope_and_perses_options() {
     .expect("CLI flags should parse");
     assert_eq!(cli.source, Source::Top);
     assert_eq!(cli.limit, Some(5000));
-    assert!(cli.shared_store, "5k ledger mode defaults to shared ~/.blaze/store");
+    assert!(cli.shared_store, "5k ledger mode defaults to shared home store");
     assert_eq!(cli.harness.iteration, Some(IterationMode::Frontier));
     assert_eq!(cli.harness.target_layer, Some(PassLayer::L3Codegen));
     assert_eq!(cli.harness.budgets.max_ms_per_kloc, 400);

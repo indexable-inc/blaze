@@ -2011,14 +2011,32 @@ struct ProjectEffectBodies<'b, 'n, 'a> {
     store: &'b Store<'n>,
 }
 
-fn unseen_no_body_summary<'a>(alloc: Alloc<'a>) -> blaze_effects::Summary<'a, super::effects_driver::EffectInst> {
+fn declared_unseen_row(effects: blaze_effects::ItemRow) -> blaze_effects::EffectSet {
+    use blaze_effects::{Declared, EffectSet, ItemRow};
+    match effects {
+        ItemRow::Declared(Declared::Bound(bound) | Declared::Exact(bound))
+        | ItemRow::Trusted { bound, .. } => bound,
+        ItemRow::Unmarked | ItemRow::Malformed(_) => EffectSet::HOST_ALL,
+    }
+}
+
+fn unseen_no_body_summary<'a>(
+    row: blaze_effects::EffectSet,
+    alloc: Alloc<'a>,
+) -> blaze_effects::Summary<'a, super::effects_driver::EffectInst> {
     let wit = blaze_effects::Witness {
         at: blaze_air::tys::Span::default(),
         cause: blaze_effects::Cause::Unseen(blaze_effects::Unseen::NoBody),
     };
+    let mut witness = [None; blaze_effects::EFFECT_BITS];
+    for (i, (_, one)) in blaze_effects::EffectSet::WORDS.iter().enumerate() {
+        if row.contains(*one) {
+            witness[i] = Some(wit);
+        }
+    }
     blaze_effects::Summary {
-        row: blaze_effects::EffectSet::HOST_ALL,
-        witness: [Some(wit); blaze_effects::EFFECT_BITS],
+        row,
+        witness,
         via: blaze_own::Vec::new_in(alloc),
         hops: blaze_own::Vec::new_in(alloc),
     }
@@ -2043,7 +2061,15 @@ impl<'a> super::effects_driver::EffectBodies<'a> for ProjectEffectBodies<'_, '_,
         }
         let body_key = inst.unspecialized();
         if self.failed_bodies.contains_key(&body_key) {
-            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(alloc))));
+            let row = match inst {
+                EffectInst::Item { key, .. } => self
+                    .store
+                    .fns
+                    .get(&key)
+                    .map_or(blaze_effects::EffectSet::HOST_ALL, |head| declared_unseen_row(head.effects)),
+                EffectInst::Closure { .. } => blaze_effects::EffectSet::HOST_ALL,
+            };
+            return Ok(Answer::Have(BodyOrSummary::Summary(unseen_no_body_summary(row, alloc))));
         }
         let Some(entry) = self.cached.get(&body_key) else {
             return Ok(Answer::Need(EffectNeed::Body(body_key)));
@@ -3252,7 +3278,11 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 let materialized: Result<EffectAir<'a>, EffectBodyRefusal> = match target {
                     None => Err(Unavailable("no lowering target for callee owner")),
                     Some(t) => (|| {
-                        let callee_body = lower_made(r, prepared, t).map_err(|_| Unavailable("lower_made failed"))?;
+                        let mut callee_body = lower_made(r, prepared, t).map_err(|_| Unavailable("lower_made failed"))?;
+                        if !callee_body.typeck.inline_fors.is_empty() {
+                            super::inline_for::expand_concrete_body(r, prepared, &mut callee_body)
+                                .map_err(|_| Unavailable("callee inline_for expansion failed"))?;
+                        }
                         let callee_view = callee_body.lowered.view();
                         let spell = Spelling::of(&callee_view).map_err(|_| Unavailable("spelling failed"))?;
                         let scope = callee_body.scope(&spell);

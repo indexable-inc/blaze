@@ -950,15 +950,18 @@ fn borrow_kind(mutbl: Mutbl) -> BorrowKind {
 mod tests {
     use std::vec;
 
-    use blaze_air::borrow::Value;
+    use blaze_air::borrow::{BorrowKind, Local, Operand, Proj, StmtKind, Value};
+    use blaze_own::Alloc;
 
-    use super::*;
+    use super::{BorrowAirOutcome, EmittedBorrowAir, Facts, check_with_borrow_air};
     use crate::borrow_air::{
         AdtFacts, CallBounds, CalleeFacts, FieldLead, FieldRegion, NoRegions, Region, RegionFacts,
         Requirement, Shape, Ties, Variance,
     };
     use crate::fixture::{Bb, Fx};
-    use crate::{InferCtx, ItemKey, Name, PTys};
+    use crate::{
+        BodyView, ExprId, InferCtx, ItemKey, Mutbl, Name, Needs, PNode, PTy, PTys, PatId,
+    };
 
     struct StructuralFacts;
 

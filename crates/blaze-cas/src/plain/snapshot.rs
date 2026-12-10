@@ -205,7 +205,7 @@ pub struct Proved<'s> {
 /// # Guarantees
 ///
 /// - Every key visible at the take reads its exact bytes for as long as the snapshot lives.
-///   Evidence for committed entries:
+///   Evidence:
 ///   [`tests::a_snapshot_reads_what_was_committed_before_it_through_commits_compactions_and_crashes`].
 /// - Read from many threads at once, it answers as from one. Evidence:
 ///   [`tests::a_snapshot_is_read_from_eight_threads_at_once`].

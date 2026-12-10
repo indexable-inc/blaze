@@ -105,6 +105,131 @@ pub(super) fn version_text<'a>(verbose: bool, host: &str) -> Guarded<'a, CapStri
     out
 }
 
+/// First-section target feature names accepted by the pinned nightly `rustc` (`1.101.0-nightly`,
+/// `16d1ffac1`) for `--print target-features --target <triple>`, keyed by target architecture.
+/// One canonical sans-IO home shared by `blaze-fact-shim`, `facts`, `BlazeProbeChecker`, and
+/// `answer_rustc_print` (Rule 1, Rule 30).
+const TARGET_FEATURES_AARCH64: &[&str] = &[
+    "aes", "bf16", "bti", "crc", "crt-static", "cssc", "dit", "dotprod", "dpb", "dpb2", "ecv",
+    "f32mm", "f64mm", "faminmax", "fcma", "fhm", "flagm", "flagm2", "fp16", "fp8", "fp8dot2",
+    "fp8dot4", "fp8fma", "frintts", "hbc", "i8mm", "jsconv", "lor", "lse", "lse128", "lse2",
+    "lut", "mops", "mte", "neon", "outline-atomics", "paca", "pacg", "pan", "pauth-lr", "pmuv3",
+    "rand", "ras", "rcpc", "rcpc2", "rcpc3", "rdm", "sb", "sha2", "sha3", "sm4", "sme",
+    "sme-b16b16", "sme-f16f16", "sme-f64f64", "sme-f8f16", "sme-f8f32", "sme-fa64", "sme-i16i64",
+    "sme-lutv2", "sme2", "sme2p1", "spe", "ssbs", "ssve-fp8dot2", "ssve-fp8dot4", "ssve-fp8fma",
+    "sve", "sve-b16b16", "sve2", "sve2-aes", "sve2-bitperm", "sve2-sha3", "sve2-sm4", "sve2p1",
+    "v8.1a", "v8.2a", "v8.3a", "v8.4a", "v8.5a", "v8.6a", "v8.7a", "v8.8a", "v8.9a", "v9.1a",
+    "v9.2a", "v9.3a", "v9.4a", "v9.5a", "v9a", "vh", "wfxt",
+];
+
+const TARGET_FEATURES_X86: &[&str] = &[
+    "adx", "aes", "amx-avx512", "amx-bf16", "amx-complex", "amx-fp16", "amx-fp8", "amx-int8",
+    "amx-movrs", "amx-tile", "apxf", "avx", "avx10.1", "avx10.2", "avx2", "avx512bf16",
+    "avx512bitalg", "avx512bw", "avx512cd", "avx512dq", "avx512f", "avx512fp16", "avx512ifma",
+    "avx512vbmi", "avx512vbmi2", "avx512vl", "avx512vnni", "avx512vp2intersect", "avx512vpopcntdq",
+    "avxifma", "avxneconvert", "avxvnni", "avxvnniint16", "avxvnniint8", "bmi1", "bmi2",
+    "clflushopt", "cmpxchg16b", "crt-static", "ermsb", "f16c", "fma", "fma4", "fxsr", "gfni",
+    "kl", "lahfsahf", "lzcnt", "movbe", "movdir64b", "movdiri", "movrs", "pclmulqdq", "popcnt",
+    "prfchw", "rdrand", "rdseed", "rtm", "sha", "sha512", "sm3", "sm4", "sse", "sse2", "sse3",
+    "sse4.1", "sse4.2", "sse4a", "ssse3", "tbm", "vaes", "vpclmulqdq", "widekl", "x87", "xop",
+    "xsave", "xsavec", "xsaveopt", "xsaves",
+];
+
+const TARGET_FEATURES_WASM: &[&str] = &[
+    "atomics", "bulk-memory", "crt-static", "exception-handling", "extended-const", "gc",
+    "multivalue", "mutable-globals", "nontrapping-fptoint", "reference-types", "relaxed-simd",
+    "sign-ext", "simd128", "tail-call", "wide-arithmetic",
+];
+
+const TARGET_FEATURES_RISCV: &[&str] = &[
+    "a", "b", "c", "crt-static", "d", "e", "f", "m", "relax", "rva23u64", "supm",
+    "unaligned-scalar-mem", "unaligned-vector-mem", "v", "za128rs", "za64rs", "zaamo", "zabha",
+    "zacas", "zalrsc", "zama16b", "zawrs", "zba", "zbb", "zbc", "zbkb", "zbkc", "zbkx", "zbs",
+    "zca", "zcb", "zcmop", "zdinx", "zfa", "zfbfmin", "zfh", "zfhmin", "zfinx", "zhinx",
+    "zhinxmin", "zic64b", "zicbom", "zicbop", "zicboz", "ziccamoa", "ziccif", "zicclsm",
+    "ziccrse", "zicntr", "zicond", "zicsr", "zifencei", "zihintntl", "zihintpause", "zihpm",
+    "zimop", "zk", "zkn", "zknd", "zkne", "zknh", "zkr", "zks", "zksed", "zksh", "zkt", "zmmul",
+    "ztso", "zvbb", "zvbc", "zve32f", "zve32x", "zve64d", "zve64f", "zve64x", "zvfbfmin",
+    "zvfbfwma", "zvfh", "zvfhmin", "zvkb", "zvkg", "zvkn", "zvknc", "zvkned", "zvkng", "zvknha",
+    "zvknhb", "zvks", "zvksc", "zvksed", "zvksg", "zvksh", "zvkt", "zvl1024b", "zvl128b",
+    "zvl16384b", "zvl2048b", "zvl256b", "zvl32768b", "zvl32b", "zvl4096b", "zvl512b", "zvl64b",
+    "zvl65536b", "zvl8192b",
+];
+
+const TARGET_FEATURES_ARM: &[&str] = &[
+    "aclass", "acquire-release", "aes", "bf16", "crc", "crt-static", "d32", "dotprod", "dsp",
+    "fp-armv8", "fp16", "fp64", "fpregs", "i8mm", "mclass", "mve", "mve.fp", "neon", "rclass",
+    "sha2", "soft-float", "thumb-mode", "thumb2", "trustzone", "v5te", "v6", "v6k", "v6m",
+    "v6t2", "v7", "v8", "v8.1m.main", "v8m", "v8m.main", "vfp2", "vfp2sp", "vfp3", "vfp4",
+    "virtualization",
+];
+
+const TARGET_FEATURES_POWERPC: &[&str] = &[
+    "altivec", "crt-static", "msync", "partword-atomics", "power10-vector", "power8-altivec",
+    "power8-crypto", "power8-vector", "power9-altivec", "power9-vector", "quadword-atomics",
+    "vsx",
+];
+
+const TARGET_FEATURES_S390X: &[&str] = &[
+    "backchain", "concurrent-functions", "crt-static", "deflate-conversion", "enhanced-sort",
+    "guarded-storage", "high-word", "message-security-assist-extension12",
+    "message-security-assist-extension3", "message-security-assist-extension4",
+    "message-security-assist-extension5", "message-security-assist-extension8",
+    "message-security-assist-extension9", "miscellaneous-extensions-2",
+    "miscellaneous-extensions-3", "miscellaneous-extensions-4", "nnp-assist",
+    "transactional-execution", "vector", "vector-enhancements-1", "vector-enhancements-2",
+    "vector-enhancements-3", "vector-packed-decimal", "vector-packed-decimal-enhancement",
+    "vector-packed-decimal-enhancement-2", "vector-packed-decimal-enhancement-3",
+];
+
+const TARGET_FEATURES_LOONGARCH: &[&str] = &[
+    "32s", "crt-static", "d", "div32", "f", "frecipe", "lam-bh", "lamcas", "lasx", "lbt",
+    "ld-seq-sa", "lsx", "lvz", "relax", "scq", "ual",
+];
+
+/// Header printed before the first-section feature list of `rustc --print target-features`.
+pub const TARGET_FEATURES_HEADER: &str = "Features supported by rustc for this target:\n";
+
+/// Canonical sorted first-section feature list accepted by the pinned nightly `rustc` for
+/// `target` (`--print target-features`), or `None` for an unrecognized target architecture.
+pub fn target_features_list(target: &str) -> Option<&'static [&'static str]> {
+    let arch = target.split('-').next()?;
+    let features: &'static [&'static str] = if arch == "aarch64" || arch == "arm64ec" || arch.starts_with("aarch64") {
+        TARGET_FEATURES_AARCH64
+    } else if matches!(arch, "x86_64" | "x86_64h" | "i686" | "i586" | "i386" | "x86") {
+        TARGET_FEATURES_X86
+    } else if matches!(arch, "wasm32" | "wasm64") {
+        TARGET_FEATURES_WASM
+    } else if arch.starts_with("riscv32") || arch.starts_with("riscv64") {
+        TARGET_FEATURES_RISCV
+    } else if arch == "arm" || arch.starts_with("armv") || arch.starts_with("thumb") {
+        TARGET_FEATURES_ARM
+    } else if arch.starts_with("powerpc") {
+        TARGET_FEATURES_POWERPC
+    } else if arch == "s390x" {
+        TARGET_FEATURES_S390X
+    } else if arch.starts_with("loongarch") {
+        TARGET_FEATURES_LOONGARCH
+    } else {
+        return None;
+    };
+    Some(features)
+}
+
+/// Returns the deterministic `rustc --print target-features --target <target>` output for the
+/// pinned nightly compiler, or `None` for an unrecognized target architecture (Rule 3: never guess).
+pub fn target_features<'a>(target: &str, alloc: Alloc<'a>) -> Option<AString<'a>> {
+    let features = target_features_list(target)?;
+    let mut out = String::from_str_in(TARGET_FEATURES_HEADER, alloc);
+    for &feat in features {
+        out.push_str("    ");
+        out.push_str(feat);
+        out.push('\n');
+    }
+    out.push('\n');
+    Some(out)
+}
+
 /// One answer of the table: did the pinned nightly accept the snippet.
 #[derive(Clone, Copy, Debug)]
 pub struct Row {

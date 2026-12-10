@@ -33,7 +33,7 @@ jobs:
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/script
         with:
           job: lean
@@ -61,7 +61,7 @@ jobs:
       - name: restore elan and Mathlib cache
         id: lean-cache
         if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
@@ -70,7 +70,7 @@ jobs:
       - name: restore lean core .lake cache
         id: lean-core-cache
         if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
@@ -129,7 +129,7 @@ jobs:
           fi
       - name: save elan and Mathlib cache
         if: always() && runner.environment != 'self-hosted' && steps.lean-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
@@ -137,7 +137,7 @@ jobs:
           key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
       - name: save lean core .lake cache
         if: always() && runner.environment != 'self-hosted' && steps.lean-core-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}

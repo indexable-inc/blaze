@@ -155,10 +155,21 @@ fn all_fields_trivial<A: Allocator + Copy>(
 }
 
 impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
+    pub(super) fn is_extern_weak_static(&self, item: blaze_id::ItemKey) -> bool {
+        self.adts.static_item(item).is_some_and(|facts| facts.extern_weak)
+    }
+
     pub(super) fn classify_place_expr(&self, expr: ExprId) -> Result<Option<PlaceKind>, BuildError> {
         let expr = self.unadjusted_parens(expr)?;
         let form = self.expr(expr)?;
-        let def = if matches!(form, Expr::Path(_)) { self.expr_def(expr) } else { None };
+        let def = if matches!(form, Expr::Path(_)) {
+            match self.expr_def(expr) {
+                Some(Def::Static(item, _)) if self.is_extern_weak_static(item) => None,
+                other => other,
+            }
+        } else {
+            None
+        };
         Ok(classify_place(form, def))
     }
 

@@ -23,6 +23,7 @@
 //! An unknown fact is `None`, never a guess (rule 3); what each answer was read from is in the
 //! ADT's frozen head and the reads made while freezing it (rule 21).
 
+use blaze_hash::cap::Map;
 use blaze_typeck::borrow_air::FieldRegion;
 use blaze_zir::body::{ZirBodyView, form as lf, head};
 use blaze_own::{AVec, Alloc};
@@ -1618,10 +1619,15 @@ pub(super) struct InstDropEval<'a, 'f> {
     owner_traits: Covariant<'a, Vec<(tc::ItemKey, Covariant<'a, Vec<tc::PTy>>, Option<Covariant<'a, Vec<Region>>>)>>,
     owner_projs: Covariant<'a, Vec<(tc::ItemKey, tc::Name, Covariant<'a, Vec<tc::PTy>>, tc::PTy, Option<Covariant<'a, Vec<Region>>>)>>,
     read_adts: Covariant<'a, Vec<(u128, u64)>>,
-    read_impls: Covariant<'a, Vec<(u128, u64)>>,
+    /// Per-impl Rule 21 read digests: `(is_full, digest)` where `false` covers header-match
+    /// inputs (`generics`, `polarity`, `self_ty`, `trait_args`) for rejected candidates and `true`
+    /// upgrades matched candidates to cover `default`, `assoc`, regions, and `where`-clauses.
+    read_impls: Covariant<'a, Map<u128, (bool, u64)>>,
     read_queries: Covariant<'a, Vec<(u128, u64, u64)>>,
     /// Cached `(imp, has_no_default)` results from structural lowering (`blaze_zir::body::machine::sig::DEFAULT`).
-    impl_no_default: Covariant<'a, Vec<(tc::ItemKey, bool)>>,
+    impl_no_default: Covariant<'a, Map<tc::ItemKey, bool>>,
+    /// Memoized positive alias normalizations `(strict_outlives, trait_, name, norm_args) -> PTy`.
+    alias_memo: Covariant<'a, Map<(bool, tc::ItemKey, tc::Name, tc::List), tc::PTy>>,
     /// The first fact the evaluation could not read (a head not made, a `Copy`/`Drop` answer
     /// not given, a type table's node or list not read, an intern past its limit): the body's
     /// refusal ([`InstDropEval::unread`]). An `Unknown` from a stated bound, a cycle or an
@@ -1670,6 +1676,10 @@ const DROP_EVAL_ADT: &str = "an ADT the instantiated drop evaluation reaches";
 const DROP_EVAL_IMPL: &str = "a candidate impl the drop evaluator selects from";
 const LAST_FIELD_SIZED_ADT: &str = "an ADT proved `Sized` by its last field";
 
+#[cfg(test)]
+#[thread_local]
+pub(super) static NO_DEFAULT_SCANS: core::cell::Cell<usize> = core::cell::Cell::new(0);
+
 impl<'a, 'f> InstDropEval<'a, 'f> {
     pub(super) fn new_in(adt_facts: Option<&'f crate::front2::adt_facts::AdtFactsTable<'a>>, alloc: Alloc<'a>) -> InstDropEval<'a, 'f> {
         InstDropEval {
@@ -1685,9 +1695,10 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             owner_traits: Covariant::new(Vec::new(), alloc),
             owner_projs: Covariant::new(Vec::new(), alloc),
             read_adts: Covariant::new(Vec::new(), alloc),
-            read_impls: Covariant::new(Vec::new(), alloc),
+            read_impls: Covariant::new(Map::new(), alloc),
             read_queries: Covariant::new(Vec::new(), alloc),
-            impl_no_default: Covariant::new(Vec::new(), alloc),
+            impl_no_default: Covariant::new(Map::new(), alloc),
+            alias_memo: Covariant::new(Map::new(), alloc),
             unread: None,
             alloc,
         }
@@ -2209,8 +2220,17 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         for &(adt, digest) in self.read_adts.iter() {
             reads.push(inst_drop_adt_read(adt, digest));
         }
-        for &(imp, digest) in self.read_impls.iter() {
-            reads.push(inst_drop_impl_read(imp, digest));
+        if !self.read_impls.is_empty() {
+            let mut sorted = Covariant::new(with alloc = self.alloc { Vec::with_capacity(self.read_impls.len()) }, self.alloc);
+            with alloc = self.alloc {
+                for (&imp, &(_, digest)) in self.read_impls.iter() {
+                    sorted.push((imp, digest));
+                }
+            }
+            sorted.sort_unstable_by_key(|&(imp, _)| imp);
+            for &(imp, digest) in sorted.iter() {
+                reads.push(inst_drop_impl_read(imp, digest));
+            }
         }
         if !self.read_queries.is_empty() {
             let mut sorted = Covariant::new(with alloc = self.alloc { Vec::with_capacity(self.read_queries.len()) }, self.alloc);
@@ -2749,6 +2769,12 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 norm_args.push(self.normalize_deep(r, langs, a, norm_depth + 1, budget)?);
             }
         }
+        let memo_key = self.tys.intern_list(&norm_args).ok().map(|l| (self.strict_outlives, trait_, name, l));
+        if let Some(key) = memo_key
+            && let Some(&cached) = Map::get(&self.alias_memo, &key)
+        {
+            return Some(cached);
+        }
         let &self_ty = norm_args.first()?;
         if let Some(&(_, _, _, pterm, _)) = self.owner_projs.iter().find(|(pt, pn, pa, _, pr)| {
             *pt == trait_
@@ -2756,21 +2782,39 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 && pa.as_slice() == norm_args.as_slice()
                 && (!self.strict_outlives || pr.as_ref().map(|values| values.as_slice()) == Some(&[]))
         }) {
-            return self.normalize_deep(r, langs, pterm, norm_depth + 1, budget);
+            let res = self.normalize_deep(r, langs, pterm, norm_depth + 1, budget);
+            if let (Some(key), Some(val)) = (memo_key, res) {
+                with alloc = self.alloc {
+                    self.alias_memo.insert(key, val);
+                }
+            }
+            return res;
         }
         // Builtin `FnOnce::Output` on `FnPtr` or `FnDef`.
         if langs.fn_traits.contains(&Some(trait_)) && name == tc::Name::of("Output") {
             match tabled(&mut self.unread, "a fn type whose `Output` the drop evaluator reads", self.tys.view().node(self_ty))? {
                 tc::PNode::FnPtr(l, _) => {
                     let list = tabled(&mut self.unread, "a fn pointer's inputs and output", self.tys.view().list(l))?;
-                    return list.last().copied();
+                    let res = list.last().copied();
+                    if let (Some(key), Some(val)) = (memo_key, res) {
+                        with alloc = self.alloc {
+                            self.alias_memo.insert(key, val);
+                        }
+                    }
+                    return res;
                 }
                 tc::PNode::FnDef(fn_key, fn_args) => {
                     let fn_args_vec = self.copy_own_list(fn_args)?;
                     let out_ty = r.store.fn_output(fn_key).or_else(|| r.store.fns.get(&fn_key).map(|f| f.output))?;
                     let stys = r.store.tys.view();
                     let inst = self.copy_from_table(stys, out_ty, Some(&fn_args_vec), 0, budget)?;
-                    return self.normalize_deep(r, langs, inst, norm_depth + 1, budget);
+                    let res = self.normalize_deep(r, langs, inst, norm_depth + 1, budget);
+                    if let (Some(key), Some(val)) = (memo_key, res) {
+                        with alloc = self.alloc {
+                            self.alias_memo.insert(key, val);
+                        }
+                    }
+                    return res;
                 }
                 _ => {}
             }
@@ -2795,11 +2839,59 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         }
         let stys = r.store.tys.view();
         let inst = self.copy_from_table(stys, assoc_ty, Some(&full_subst), 0, budget)?;
-        self.normalize_deep(r, langs, inst, norm_depth + 1, budget)
+        let res = self.normalize_deep(r, langs, inst, norm_depth + 1, budget);
+        if let (Some(key), Some(val)) = (memo_key, res) {
+            with alloc = self.alloc {
+                self.alias_memo.insert(key, val);
+            }
+        }
+        res
+    }
+
+    /// Records the header-only Rule 21 digest (`generics`, `polarity`, `self_ty`, `trait_args`)
+    /// for a candidate impl before pattern matching. Rejected candidates never pay for source-text
+    /// `default` re-lowering (`compute_impl_has_no_default`), `assoc`, regions, or `where`-clauses,
+    /// since none of those can make a non-matching header match; matched candidates upgrade to the
+    /// full digest in [`Self::record_impl_read`].
+    fn record_impl_header_read<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) {
+        if Map::get(&self.read_impls, &imp.0).is_some() {
+            return;
+        }
+        let store = &*r.store;
+        let mut h = tc::StableHasher::new("blaze-ladder front2 inst drop impl header v1");
+        if let Some(head) = store.impls.get(&imp) {
+            h.tag(1);
+            h.u32(head.generics);
+            h.tag(match head.polarity {
+                tc::ImplPolarity::Positive => 0,
+                tc::ImplPolarity::Negative => 1,
+                tc::ImplPolarity::Reservation => 2,
+            });
+            let stys = store.tys.view();
+            let mut stack = Covariant::new(Vec::new(), self.alloc);
+            let mut hb = MOST_DROP_NODES;
+            with alloc = self.alloc {
+                hash_pty_structural(stys, head.self_ty, &mut h, &mut hb, &mut stack);
+            }
+            if let Ok(ta) = stys.list(head.trait_args.list()) {
+                h.u32(u32::try_from(ta.len()).unwrap_or(u32::MAX));
+                for &t in ta {
+                    let mut hb = MOST_DROP_NODES;
+                    with alloc = self.alloc {
+                        hash_pty_structural(stys, t, &mut h, &mut hb, &mut stack);
+                    }
+                }
+            }
+        } else {
+            h.tag(0);
+        }
+        with alloc = self.alloc {
+            self.read_impls.insert(imp.0, (false, h.finish()));
+        }
     }
 
     fn record_impl_read<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) {
-        if self.read_impls.iter().any(|&(k, _)| k == imp.0) {
+        if Map::get(&self.read_impls, &imp.0).is_some_and(|&(full, _)| full) {
             return;
         }
         let no_default = self.impl_has_no_default_cached(r, imp);
@@ -2943,7 +3035,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
             h.tag(0);
         }
         with alloc = self.alloc {
-            self.read_impls.push((imp.0, h.finish()));
+            self.read_impls.insert(imp.0, (true, h.finish()));
         }
     }
 
@@ -3036,7 +3128,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                     continue;
                 }
             }
-            self.record_impl_read(r, imp);
+            self.record_impl_header_read(r, imp);
             let (generics, polarity, header_ok, trait_arg_count, subst_opt) = {
                 let Some(head) = r.store.impls.get(&imp) else {
                     saw_unknown = true;
@@ -3092,6 +3184,7 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
                 saw_unknown = true;
                 continue;
             };
+            self.record_impl_read(r, imp);
             // When checking a trait goal under `strict_outlives`, verify the candidate impl's
             // header regions. For a top-level `Copy` impl (`norm_depth == 1`, `req_regs == Some(&[])`),
             // map every slot of `self_col` (both top-level ADT lifetimes and lifetimes nested
@@ -3720,6 +3813,8 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     /// signature flags (`blaze_zir::body::machine::sig::DEFAULT`), ignoring comments, identifiers, and
     /// expressions.
     fn compute_impl_has_no_default<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
+        #[cfg(test)]
+        NO_DEFAULT_SCANS.set(NO_DEFAULT_SCANS.get() + 1);
         let Some(lib) = r.keys.library_in(r.names, imp) else {
             return false;
         };
@@ -3758,18 +3853,18 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     }
 
     fn impl_has_no_default_cached<'n, S: NamesSource<'n>>(&mut self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
-        if let Some(&(_, cached)) = self.impl_no_default.iter().find(|&&(k, _)| k == imp) {
+        if let Some(&cached) = Map::get(&self.impl_no_default, &imp) {
             return cached;
         }
         let v = Self::compute_impl_has_no_default(r, imp);
         with alloc = self.alloc {
-            self.impl_no_default.push((imp, v));
+            self.impl_no_default.insert(imp, v);
         }
         v
     }
 
     fn impl_has_no_default<'n, S: NamesSource<'n>>(&self, r: &Records<'_, 'n, S>, imp: tc::ItemKey) -> bool {
-        if let Some(&(_, cached)) = self.impl_no_default.iter().find(|&&(k, _)| k == imp) {
+        if let Some(&cached) = Map::get(&self.impl_no_default, &imp) {
             return cached;
         }
         Self::compute_impl_has_no_default(r, imp)

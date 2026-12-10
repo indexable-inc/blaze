@@ -59,7 +59,7 @@ fn at() -> SocketAddr {
 }
 
 fn client() -> Client<'static> {
-    let tls = crate::roots::with_roots(rustls::RootCertStore::empty()).unwrap();
+    let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
     Client::new(Config::new(ConfigOpts { tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: a() }))
 }
 

@@ -2318,6 +2318,9 @@ mod tests {
         result
     }
 
+    /// The invariant: delta sync reconciles exact missing keys, rejects forged signatures, corrupt
+    /// payloads, and invalid trailers, deduplicates single-flight fetches, and recovers shared
+    /// cross-worktree hits under network faults.
     #[test]
     fn delta_sync_256_seed_fault_network_and_worktree_dst() {
         blaze_sim::check(Config::cases(256).must_reach(&[

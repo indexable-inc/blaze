@@ -8,7 +8,7 @@
 //! - Directly as `blaze-scripts <script> [args...]` or `blaze_scripts <script> [args...]`.
 //! - Batch modes (called by `tools/gate.txt`):
 //!   - `blaze_scripts selftests [--shard <i/N>]` — runs active gate script selftests (full or LPT shard).
-//!   - `blaze_scripts ledgers [--shard <i/N>]` — runs rules, reality, kb, docs, invariants, lean
+//!   - `blaze_scripts ledgers [--shard <i/N>]` — runs reality, kb, docs, invariants, lean
 //!     sources, lint table, hash domains, and shaders stale (full or weighted-LPT shard).
 //!   - `blaze_scripts structure '<json>'` — runs homes (`all`), thirdparty (`all`), and layouts
 //!     (`check`), forwarding optional `base` and `root`.
@@ -52,8 +52,6 @@ mod lint_ratchet;
 mod lint_table;
 #[path = "reality.rs"]
 mod reality;
-#[path = "rules.rs"]
-mod rules;
 #[path = "shaders.rs"]
 mod shaders;
 #[path = "thirdparty.rs"]
@@ -63,7 +61,7 @@ mod untyped;
 
 type Entry = fn(&[String]);
 
-/// All 18 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
+/// All 17 active gate scripts in sorted order (read by `.github/actions/script/bins.sh scripts`).
 const SCRIPTS: &[(&str, Entry)] = &[
     ("allocs", allocs::run_cli),
     ("ambient", ambient::run_cli),
@@ -79,7 +77,6 @@ const SCRIPTS: &[(&str, Entry)] = &[
     ("lint_ratchet", lint_ratchet::run_cli),
     ("lint_table", lint_table::run_cli),
     ("reality", reality::run_cli),
-    ("rules", rules::run_cli),
     ("shaders", shaders::run_cli),
     ("thirdparty", thirdparty::run_cli),
     ("untyped", untyped::run_cli),
@@ -100,7 +97,6 @@ const SELFTESTS: &[(&str, Entry)] = &[
     ("lint_ratchet", lint_ratchet::run_cli),
     ("lint_table", lint_table::run_cli),
     ("reality", reality::run_cli),
-    ("rules", rules::run_cli),
     ("shaders", shaders::run_cli),
     ("thirdparty", thirdparty::run_cli),
     ("untyped", untyped::run_cli),
@@ -209,7 +205,6 @@ const SELFTEST_HEAVY: &[&str] = &[
     "lean_gate",
     "lint_table",
     "docs",
-    "rules",
     "shaders",
     "layouts",
 ];
@@ -248,16 +243,15 @@ fn run_selftests(args: &[String]) {
     }
 }
 
-/// All 9 active ledger checks with relative cost weights (heaviest-first) for LPT multi-process
-/// sharding. In the 2-way gate split (`tools/gate.txt`), shard `0/2` runs `invariants` + `docs`
-/// and shard `1/2` runs the remaining 7 ledgers (`kb`, `domains`, `reality`, `rules`, `lint_table`,
-/// `lean_gate`, `shaders`) with zero intra-process JIT stub-binding contention.
+/// All 8 active ledger checks with relative cost weights (heaviest-first) for LPT multi-process
+/// sharding. In the 2-way gate split (`tools/gate.txt`), shard `0/2` runs `invariants`,
+/// `lint_table`, and `lean_gate` and shard `1/2` runs the remaining 5 ledgers (`kb`, `domains`,
+/// `reality`, `docs`, `shaders`) with zero intra-process JIT stub-binding contention.
 const LEDGERS: &[(&str, Entry, &str, u32)] = &[
     ("invariants", invariants::run_cli, r#"{"command": "check"}"#, 55),
     ("kb", kb::run_cli, r#"{"command": "check", "max_stale": 0, "max_facts_bytes": 65536, "strict_crates": true}"#, 20),
     ("domains", domains::run_cli, r#"{"root": "."}"#, 16),
     ("reality", reality::run_cli, r#"{"command": "check"}"#, 12),
-    ("rules", rules::run_cli, r#"{"command": "check"}"#, 10),
     ("docs", docs::run_cli, "check", 10),
     ("lint_table", lint_table::run_cli, r#"{"command": "check"}"#, 3),
     ("lean_gate", lean_gate::run_cli, r#"{"command": "sources"}"#, 3),
@@ -612,21 +606,21 @@ mod tests {
     fn argv0_name_strips_paths_and_exe() {
         assert_eq!(argv0_name("docs"), "docs");
         assert_eq!(argv0_name("/tmp/runner/blaze-scripts/docs"), "docs");
-        assert_eq!(argv0_name("./rules"), "rules");
+        assert_eq!(argv0_name("./reality"), "reality");
         assert_eq!(argv0_name(r"C:\runner\blaze-scripts\gate.exe"), "gate");
         assert_eq!(argv0_name("/usr/local/bin/blaze-scripts.exe"), "blaze-scripts");
     }
 
     #[test]
     fn scripts_table_is_sorted_unique_and_complete() {
-        assert_eq!(SCRIPTS.len(), 18);
+        assert_eq!(SCRIPTS.len(), 17);
         for pair in SCRIPTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SCRIPTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }
         for (name, _) in SCRIPTS {
             assert!(lookup(name).is_some(), "lookup failed for {name}");
         }
-        assert_eq!(SELFTESTS.len(), 17);
+        assert_eq!(SELFTESTS.len(), 16);
         for pair in SELFTESTS.windows(2) {
             assert!(pair[0].0 < pair[1].0, "SELFTESTS must be strictly sorted: {} >= {}", pair[0].0, pair[1].0);
         }
@@ -661,7 +655,7 @@ mod tests {
 
     #[test]
     fn ledger_shard_covers_all_entries_once_and_balances_two_way() {
-        assert_eq!(LEDGERS.len(), 9);
+        assert_eq!(LEDGERS.len(), 8);
         let mut names = BTreeSet::new();
         for &(name, _, _, weight) in LEDGERS {
             assert!(lookup(name).is_some(), "ledger entry {name} missing from SCRIPTS");
@@ -680,8 +674,8 @@ mod tests {
         }
         let s0: Vec<&str> = ledger_shard(0, 2).into_iter().map(|i| LEDGERS[i].0).collect();
         let s1: Vec<&str> = ledger_shard(1, 2).into_iter().map(|i| LEDGERS[i].0).collect();
-        assert_eq!(s0, vec!["invariants", "docs"]);
-        assert_eq!(s1, vec!["kb", "domains", "reality", "rules", "lint_table", "lean_gate", "shaders"]);
+        assert_eq!(s0, vec!["invariants", "lint_table", "lean_gate"]);
+        assert_eq!(s1, vec!["kb", "domains", "reality", "docs", "shaders"]);
         assert_eq!(parse_shard("0/2"), Some((0, 2)));
         assert_eq!(parse_shard("1/2"), Some((1, 2)));
         assert_eq!(parse_shard("2/2"), None);

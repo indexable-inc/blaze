@@ -1211,3 +1211,125 @@ fn inline_const_block_and_offset_of_promotion() {
         assert!(c.promoted.is_empty(), "`&const {{ make_param::<T>() }}` must NOT promote: {:?}", c.promoted);
     }
 }
+
+/// Mutable empty-slice indexing promotion (`regex-automata` `src/dfa/sparse.rs:1746` `(&mut [][..], state)`):
+/// - Positive: `&mut [][..]`, `&mut [0u8; 0][..]`, and `[][..].as_mut_slice()` promote the `Expr::Index`.
+/// - Negative: `&mut [1u8][..]`, `&mut [local; 0][..]`, and `&mut [side_effect(); 0][..]` MUST NOT promote.
+#[test]
+fn mut_empty_slice_index_is_promoted_and_non_empty_is_not() {
+    let mut fx = Fx::new();
+    let sized = fx.tr("Sized", 1, Default::default(), &[]);
+    fx.lang(LangItem::Sized, sized);
+    let copy = fx.tr("Copy", 1, Default::default(), &[]);
+    fx.lang(LangItem::Copy, copy);
+    let freeze = fx.tr("Freeze", 1, Default::default(), &[]);
+    fx.auto(freeze);
+    fx.lang(LangItem::Freeze, freeze);
+    let range_full_adt = fx.strukt("RangeFull", 0, &[]);
+    let range_full = fx.adt(range_full_adt, &[]);
+    fx.lang(LangItem::RangeFull, range_full_adt);
+    let index_tr = fx.tr("Index", 2, Default::default(), &["Output"]);
+    fx.lang(LangItem::Index, index_tr);
+    let p0 = fx.param(0);
+    let p1 = fx.param(1);
+    let index_sup = fx.bound(index_tr, &[p0, p1]);
+    let index_mut = fx.tr("IndexMut", 2, [index_sup].into(), &[]);
+    fx.lang(LangItem::IndexMut, index_mut);
+    let u8_ = fx.u8();
+    let slice_u8 = fx.ty(PNode::Slice(u8_));
+    let mut_slice_u8 = fx.r(Mutbl::Mut, slice_u8);
+    fx.imp("impl Index<RangeFull> for [u8]", 0, slice_u8, Some((index_tr, &[range_full])), &[("Output", slice_u8)], Default::default());
+    fx.imp("impl IndexMut<RangeFull> for [u8]", 0, slice_u8, Some((index_mut, &[range_full])), &[], Default::default());
+    let slice_imp = fx.imp("impl [u8]", 0, slice_u8, None, &[], Default::default());
+    fx.impl_fn(slice_imp, "as_mut_slice", true, &[mut_slice_u8], mut_slice_u8);
+    fx.func("side_effect", 0, &[], u8_, Default::default());
+
+    let f_ok = fx.func("f_ok", 0, &[], mut_slice_u8, Default::default());
+    let f_local = fx.func("f_local", 0, &[u8_], mut_slice_u8, Default::default());
+    fx.finish();
+
+    // Positive 1: `&mut [][..]` promotes `Expr::Index`.
+    {
+        let mut bb = Bb::new();
+        let arr = bb.array(&[]);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(arr, rf);
+        let r = bb.borrow(Mutbl::Mut, idx);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[idx][..], "`&mut [][..]` must promote `Expr::Index`: {:?}", c.promoted);
+        assert!(c.index_is_mut(idx), "`&mut [][..]` must select `IndexMut`");
+    }
+
+    // Positive 2: `&mut [0u8; 0][..]` promotes `Expr::Index`.
+    {
+        let mut bb = Bb::new();
+        let zero = bb.int(None);
+        let rep = bb.repeat(zero, 0);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(rep, rf);
+        let r = bb.borrow(Mutbl::Mut, idx);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[idx][..], "`&mut [0u8; 0][..]` must promote `Expr::Index`: {:?}", c.promoted);
+    }
+
+    // Positive 3: `[][..].as_mut_slice()` promotes `Expr::Index` via mutable autoref.
+    {
+        let mut bb = Bb::new();
+        let arr = bb.array(&[]);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(arr, rf);
+        let call = bb.method(idx, "as_mut_slice", &[]);
+        let root = bb.block(&[], Some(call));
+        let c = check_body(&fx, &bb, f_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert_eq!(&c.promoted[..], &[idx][..], "`[][..].as_mut_slice()` must promote `Expr::Index`: {:?}", c.promoted);
+    }
+
+    // Negative 1: `&mut [1u8][..]` MUST NOT promote.
+    {
+        let mut bb = Bb::new();
+        let one = bb.int(None);
+        let arr = bb.array(&[one]);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(arr, rf);
+        let r = bb.borrow(Mutbl::Mut, idx);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&mut [1u8][..]` must NOT be promoted: {:?}", c.promoted);
+    }
+
+    // Negative 2: `&mut [local; 0][..]` MUST NOT promote.
+    {
+        let mut bb = Bb::new();
+        let pl = bb.param("local");
+        let ll = bb.local(pl);
+        let rep = bb.repeat(ll, 0);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(rep, rf);
+        let r = bb.borrow(Mutbl::Mut, idx);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_local, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&mut [local; 0][..]` must NOT be promoted: {:?}", c.promoted);
+    }
+
+    // Negative 3: `&mut [side_effect(); 0][..]` MUST NOT promote.
+    {
+        let mut bb = Bb::new();
+        let callee = bb.path(&["side_effect"]);
+        let call = bb.call(callee, &[]);
+        let rep = bb.repeat(call, 0);
+        let rf = bb.struct_lit(&["RangeFull"], &[], None);
+        let idx = bb.index(rep, rf);
+        let r = bb.borrow(Mutbl::Mut, idx);
+        let root = bb.block(&[], Some(r));
+        let c = check_body(&fx, &bb, f_ok, root, Plant::None, InferPlant::None);
+        assert!(c.diags.is_empty(), "{:?}", c.diags);
+        assert!(c.promoted.is_empty(), "`&mut [side_effect(); 0][..]` must NOT be promoted: {:?}", c.promoted);
+    }
+}

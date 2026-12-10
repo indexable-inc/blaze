@@ -1681,6 +1681,7 @@ fn run_commit_keys_recheck(tape: &Tape, control: CommitKeysRecheckPlant) -> Reco
             tag: TAG,
             bytes: fresh_bytes.as_slice(),
             crc: record_crc(&fresh_leaf.0, TAG, fresh_bytes.as_slice()),
+            refresh: false,
         });
     } else {
         batch

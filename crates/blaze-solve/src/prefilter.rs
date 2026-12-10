@@ -32,8 +32,15 @@ use crate::facts::Portable;
 use crate::term::{Children, Def, List, Rigid, Ty, TyKind, VarKind, children};
 use crate::tys::Tys;
 
-/// Bytes per fingerprint: 4 arguments of 4 bytes.
-pub const WIDTH: usize = 16;
+/// Bytes per fingerprint: 4 arguments of 4 shallow bytes (`0..16`) plus 4 deep ground-type hash
+/// bytes for argument 0 (`Self`, `16..20`).
+pub const WIDTH: usize = 20;
+
+/// Maximum nodes walked when computing the deep ground-type hash of `Self`.
+pub const MAX_DEEP_NODES: u32 = 64;
+
+/// Maximum tree depth walked when computing the deep ground-type hash of `Self`.
+pub const MAX_DEEP_DEPTH: u32 = 32;
 
 /// A fingerprint.
 pub type Fingerprint = [u8; WIDTH];
@@ -129,11 +136,32 @@ fn head(k: TyKind, impl_side: bool) -> Option<u64> {
     Some(h)
 }
 
-fn byte(h: Option<u64>) -> u8 {
+/// Initial accumulator seed for deep ground-type hashing.
+pub const DEEP_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Fixed-capacity explicit stack for iterative deep ground-type hashing (zero recursion, zero heap).
+pub const DEEP_STACK_CAP: usize = 128;
+
+const DEEP_MIX_A: u64 = 0x9e37_79b9_7f4a_7c15;
+const DEEP_MIX_B: u64 = 0xc4ce_b9fe_1a85_ec53;
+const BYTE_MOD: u64 = 255;
+const LANE_MASK: u64 = 0xffff;
+
+/// Maps an optional 64-bit head hash to a fingerprint byte (`0` wildcard, else `1..=255`).
+#[inline]
+pub fn byte(h: Option<u64>) -> u8 {
     match h {
         None => 0,
-        Some(h) => 1 + (h % 255) as u8,
+        Some(h) => u8::try_from(1 + (h % BYTE_MOD)).unwrap_or(1),
     }
+}
+
+/// A single impl-side head hash (`None` for a wildcard), allowing callers over portable type
+/// tables to compute exact [`Fingerprint`]s (both shallow bytes and deep ground-type hashes)
+/// without allocating a [`Portable`] node/list table.
+#[inline]
+pub fn impl_head_hash(k: TyKind) -> Option<u64> {
+    head(k, true)
 }
 
 /// A single impl-side fingerprint byte (`0` for a wildcard, else `1 + mix(head) % 255`),
@@ -142,6 +170,196 @@ fn byte(h: Option<u64>) -> u8 {
 #[inline]
 pub fn impl_head_byte(k: TyKind) -> u8 {
     byte(head(k, true))
+}
+
+/// Mixes a child value into an accumulating deep ground-type hash.
+#[inline]
+pub fn mix_deep(acc: u64, v: u64) -> u64 {
+    let mut h = acc.wrapping_mul(DEEP_MIX_A) ^ v;
+    h = (h ^ (h >> 33)).wrapping_mul(DEEP_MIX_B);
+    h ^ (h >> 29)
+}
+
+#[inline]
+fn deep_lane(h: u64, shift: u32) -> u8 {
+    u8::try_from(1 + (((h >> shift) & LANE_MASK) % BYTE_MOD)).unwrap_or(1)
+}
+
+/// Writes the 4 deep ground-type hash bytes for argument 0 (`Self`) into `fp[16..20]`.
+/// When `deep` is `None` (the type contains any wildcard or exceeds the walk cap), the bytes
+/// stay `0` (wildcard) so the prefilter never drops a matching impl.
+#[inline]
+pub fn write_deep_bytes(fp: &mut Fingerprint, deep: Option<u64>) {
+    if let Some(h) = deep {
+        fp[16] = deep_lane(h, 0);
+        fp[17] = deep_lane(h, 16);
+        fp[18] = deep_lane(h, 32);
+        fp[19] = deep_lane(h, 48);
+    }
+}
+
+fn deep_hash_goal<T: Tys>(tys: &T, root: Ty) -> Option<u64> {
+    let mut stack = [(Ty::NONE, 0u32); DEEP_STACK_CAP];
+    let mut sp = 1usize;
+    stack[0] = (root, 0);
+    let mut acc = DEEP_SEED;
+    let mut nodes = 0u32;
+    while sp > 0 {
+        sp -= 1;
+        let (t, depth) = stack[sp];
+        if nodes >= MAX_DEEP_NODES || depth > MAX_DEEP_DEPTH {
+            return None;
+        }
+        nodes += 1;
+        let k = tys.kind(tys.shallow_resolve(t));
+        match k {
+            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Alias(..) => {
+                return None;
+            }
+            _ => {}
+        }
+        let h0 = head(k, false)?;
+        acc = mix_deep(acc, h0);
+        let next_depth = depth + 1;
+        match k {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Foreign(_)
+            | TyKind::ConstValue(..)
+            | TyKind::Param(_)
+            | TyKind::ConstParam(_)
+            | TyKind::Placeholder(..) => {}
+            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) | TyKind::RawPtr(pointee, _) | TyKind::Slice(pointee) => {
+                if sp >= DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (pointee, next_depth);
+                sp += 1;
+            }
+            TyKind::Array(elem, len) => {
+                if sp + 2 > DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (len, next_depth);
+                stack[sp + 1] = (elem, next_depth);
+                sp += 2;
+            }
+            TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) | TyKind::Adt(_, l) | TyKind::FnDef(_, l) => {
+                acc = mix_deep(acc, u64::from(l.len));
+                let len = usize::try_from(l.len).ok()?;
+                if sp + len > DEEP_STACK_CAP {
+                    return None;
+                }
+                for i in (0..l.len).rev() {
+                    stack[sp] = (tys.list_get(l, i), next_depth);
+                    sp += 1;
+                }
+            }
+            TyKind::Pat(base, ranges) => {
+                acc = mix_deep(acc, u64::from(ranges.len));
+                let len = usize::try_from(ranges.len).ok()?;
+                if sp + len + 1 > DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (base, next_depth);
+                sp += 1;
+                for i in (0..ranges.len).rev() {
+                    stack[sp] = (tys.list_get(ranges, i), next_depth);
+                    sp += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(acc)
+}
+
+fn deep_hash_impl(p: Portable<'_>, root: Ty) -> Option<u64> {
+    let get = |l: List, i: u32| -> Option<Ty> {
+        let idx = usize::try_from(l.start.checked_add(i)?).ok()?;
+        p.lists.get(idx).copied()
+    };
+    let mut stack = [(Ty::NONE, 0u32); DEEP_STACK_CAP];
+    let mut sp = 1usize;
+    stack[0] = (root, 0);
+    let mut acc = DEEP_SEED;
+    let mut nodes = 0u32;
+    while sp > 0 {
+        sp -= 1;
+        let (t, depth) = stack[sp];
+        if nodes >= MAX_DEEP_NODES || depth > MAX_DEEP_DEPTH {
+            return None;
+        }
+        nodes += 1;
+        let idx = usize::try_from(t.0).ok()?;
+        let k = *p.nodes.get(idx)?;
+        match k {
+            TyKind::FnPtr(..) | TyKind::Dynamic(..) | TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::Alias(..) => {
+                return None;
+            }
+            _ => {}
+        }
+        let h0 = head(k, true)?;
+        acc = mix_deep(acc, h0);
+        let next_depth = depth + 1;
+        match k {
+            TyKind::Bool
+            | TyKind::Char
+            | TyKind::Int(_)
+            | TyKind::Uint(_)
+            | TyKind::Float(_)
+            | TyKind::Str
+            | TyKind::Never
+            | TyKind::Foreign(_)
+            | TyKind::ConstValue(..) => {}
+            TyKind::Ref(_, pointee, _) | TyKind::OutRef(_, pointee) | TyKind::RawPtr(pointee, _) | TyKind::Slice(pointee) => {
+                if sp >= DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (pointee, next_depth);
+                sp += 1;
+            }
+            TyKind::Array(elem, len) => {
+                if sp + 2 > DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (len, next_depth);
+                stack[sp + 1] = (elem, next_depth);
+                sp += 2;
+            }
+            TyKind::Tuple(l) | TyKind::Record(_, _, l) | TyKind::Union(l) | TyKind::Adt(_, l) | TyKind::FnDef(_, l) => {
+                acc = mix_deep(acc, u64::from(l.len));
+                let len = usize::try_from(l.len).ok()?;
+                if sp + len > DEEP_STACK_CAP {
+                    return None;
+                }
+                for i in (0..l.len).rev() {
+                    stack[sp] = (get(l, i)?, next_depth);
+                    sp += 1;
+                }
+            }
+            TyKind::Pat(base, ranges) => {
+                acc = mix_deep(acc, u64::from(ranges.len));
+                let len = usize::try_from(ranges.len).ok()?;
+                if sp + len + 1 > DEEP_STACK_CAP {
+                    return None;
+                }
+                stack[sp] = (base, next_depth);
+                sp += 1;
+                for i in (0..ranges.len).rev() {
+                    stack[sp] = (get(ranges, i)?, next_depth);
+                    sp += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(acc)
 }
 
 /// The first 3 children of `k`, in `children` order, read with `get`.
@@ -191,6 +409,9 @@ pub fn fingerprint_goal<T: Tys>(tys: &T, args: List) -> Fingerprint {
             }
         }
     }
+    if args.len > 0 {
+        write_deep_bytes(&mut fp, deep_hash_goal(tys, tys.list_get(args, 0)));
+    }
     fp
 }
 
@@ -213,6 +434,9 @@ pub fn fingerprint_impl(p: Portable<'_>, args: List) -> Fingerprint {
                 fp[a as usize * 4 + 1 + j] = byte(head(ck, true));
             }
         }
+    }
+    if args.len > 0 {
+        write_deep_bytes(&mut fp, deep_hash_impl(p, get(args, 0)));
     }
     fp
 }
@@ -395,5 +619,101 @@ mod head_byte_tests {
             let fp = fingerprint_impl(Portable { nodes: &nodes, lists: &lists }, List { start: 0, len: 1 });
             assert_eq!(fp[0], impl_head_byte(k), "mismatch for node {k:?}");
         }
+    }
+
+    #[test]
+    fn deep_ground_hash_separates_typenum_uint_bucket() {
+        use super::{Columns, Fingerprint, columns_of, filter, fingerprint_goal};
+        use crate::testing::tys::TestTys;
+        use crate::tys::Tys;
+
+        // Build `UInt<..., B0/B1>` binary trees for 0..650 (matching `hybrid-array::ArraySize`'s
+        // 650+ impls on `typenum::UInt`), plus one generic `impl<U, B> Trait for UInt<U, B>`.
+        const UINT: Def = Def(100);
+        const UTERM: Def = Def(101);
+        const B0: Def = Def(102);
+        const B1: Def = Def(103);
+
+        let mut nodes = std::vec::Vec::new();
+        let mut lists = std::vec::Vec::new();
+        let uterm_idx = Ty(0);
+        nodes.push(TyKind::Adt(UTERM, List::EMPTY));
+        let b0_idx = Ty(1);
+        nodes.push(TyKind::Adt(B0, List::EMPTY));
+        let b1_idx = Ty(2);
+        nodes.push(TyKind::Adt(B1, List::EMPTY));
+
+        let build_portable_uint = |mut n: u32, nodes: &mut std::vec::Vec<TyKind>, lists: &mut std::vec::Vec<Ty>| -> Ty {
+            if n == 0 {
+                return uterm_idx;
+            }
+            let mut bits = std::vec::Vec::new();
+            while n > 0 {
+                bits.push(n & 1);
+                n >>= 1;
+            }
+            let mut cur = uterm_idx;
+            for &bit in bits.iter().rev() {
+                let start = lists.len() as u32;
+                lists.push(cur);
+                lists.push(if bit == 0 { b0_idx } else { b1_idx });
+                let ty = Ty(nodes.len() as u32);
+                nodes.push(TyKind::Adt(UINT, List { start, len: 2 }));
+                cur = ty;
+            }
+            cur
+        };
+
+        let mut impl_args = std::vec::Vec::new();
+        for n in 0..650u32 {
+            let self_ty = build_portable_uint(n, &mut nodes, &mut lists);
+            let start = lists.len() as u32;
+            lists.push(self_ty);
+            impl_args.push(List { start, len: 1 });
+        }
+        // Generic wildcard impl `impl<U, B> Trait for UInt<U, B>` at index 650.
+        let p0 = Ty(nodes.len() as u32);
+        nodes.push(TyKind::Param(0));
+        let p1 = Ty(nodes.len() as u32);
+        nodes.push(TyKind::Param(1));
+        let gstart = lists.len() as u32;
+        lists.push(p0);
+        lists.push(p1);
+        let generic_self = Ty(nodes.len() as u32);
+        nodes.push(TyKind::Adt(UINT, List { start: gstart, len: 2 }));
+        let ga_start = lists.len() as u32;
+        lists.push(generic_self);
+        impl_args.push(List { start: ga_start, len: 1 });
+
+        let portable = Portable { nodes: &nodes, lists: &lists };
+        let fps: std::vec::Vec<Fingerprint> = impl_args.iter().map(|&l| fingerprint_impl(portable, l)).collect();
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cols = blaze_own::Vec::new_in(alloc);
+        let stride = columns_of(&fps, &mut cols);
+        let columns = Columns { bytes: &cols, stride, len: fps.len() as u32 };
+
+        // Construct goal `U512` in a solver TestTys arena.
+        let mut arena = TestTys::new();
+        let uterm = arena.mk(TyKind::Adt(UTERM, List::EMPTY)).unwrap();
+        let b0 = arena.mk(TyKind::Adt(B0, List::EMPTY)).unwrap();
+        let b1 = arena.mk(TyKind::Adt(B1, List::EMPTY)).unwrap();
+        let mut cur = uterm;
+        for &bit in &[1u32, 0, 0, 0, 0, 0, 0, 0, 0, 0] {
+            let l = arena.mk_list(&[cur, if bit == 0 { b0 } else { b1 }]).unwrap();
+            cur = arena.mk(TyKind::Adt(UINT, l)).unwrap();
+        }
+        let goal_list = arena.mk_list(&[cur]).unwrap();
+        let gfp = fingerprint_goal(&arena, goal_list);
+
+        let mut keep = blaze_own::Vec::new_in(alloc);
+        filter(&gfp, columns, &mut keep);
+        assert_eq!(keep.as_slice(), &[512, 650], "deep ground hash must keep only U512 and wildcard UInt<U, B>");
+
+        // Causal control (Rule 23): without the deep ground bytes `16..20`, all 324 even UInts >= 2 collide.
+        let mut shallow_gfp = gfp;
+        shallow_gfp[16..20].fill(0);
+        let mut shallow_keep = blaze_own::Vec::new_in(alloc);
+        filter(&shallow_gfp, columns, &mut shallow_keep);
+        assert!(shallow_keep.len() > 300, "control must prove shallow bytes alone pass >300 colliding even UInts, got {}", shallow_keep.len());
     }
 }

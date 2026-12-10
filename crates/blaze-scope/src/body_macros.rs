@@ -143,6 +143,9 @@ impl<'d, 'p: 'd> MacroNames<'d> for Scoped<'d, 'p> {
             _ => (PathKind::Plain, 0),
             },
         };
+        for seg in &mut segments[rest..] {
+            *seg = crate::task::unraw(seg);
+        }
         let written = Written { kind: written_kind, segments: &segments[rest..] };
         let shape = match kind {
             ProcKind::FnLike => CallShape::FnLike,

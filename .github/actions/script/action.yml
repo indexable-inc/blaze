@@ -122,7 +122,7 @@ runs:
         find "$cache_root" -maxdepth 1 -mindepth 1 -name 'scripts-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
     - name: save incremental blaze store for scripts
       if: always() && inputs.setup-blaze == 'true' && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
-      uses: actions/cache/save@v6
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ~/.blaze/store

@@ -423,6 +423,8 @@ pub(crate) mod rt;
 pub mod roots;
 /// Fast sans-IO HTTP URL router (`Static > :param > *wildcard`, 404 vs 405 `Allow`).
 pub mod router;
+/// Compiler-enforced constant-time secrets (`Secret<T>`, `SecretBytes<N>`) and volatile zeroize-on-drop.
+pub mod secret;
 pub mod simd;
 /// `#[bstd::test]`: a test shaped like `main`, run on the simulation under many seeds with its
 /// faults on. Its items are [`test`]'s.

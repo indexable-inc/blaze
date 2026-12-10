@@ -1,6 +1,6 @@
 ---
 name: authoring-prompts
-description: "Authoring and revising agent prompts, rules, skills, and subagent briefs — and diagnosing agent mistakes without point-patching. Covers lifting incident fixes to failure classes, the two-domain transfer test, preferring structural affordances (types, schemas, tool outputs) over prose rules, pruning before adding to respect finite attention budgets, and writing interface-first subagent briefs. Load before writing or editing AGENTS.md, scripts/src/bin/rules.rs, any .agents/skills/*/SKILL.md, a subagent or swarm brief, or proposing a rule or tooling change to prevent a repeated agent mistake."
+description: "Authoring and revising agent prompts, rules, skills, and subagent briefs — and diagnosing agent mistakes without point-patching. Covers lifting incident fixes to failure classes, the two-domain transfer test, preferring structural affordances (types, schemas, tool outputs) over prose rules, pruning before adding to respect finite attention budgets, and writing interface-first subagent briefs. Load before writing or editing AGENTS.md, AGENTS.explanation.md, any .agents/skills/*/SKILL.md, a subagent or swarm brief, or proposing a rule or tooling change to prevent a repeated agent mistake."
 ---
 
 # Authoring Prompts, Rules, Skills, and Briefs

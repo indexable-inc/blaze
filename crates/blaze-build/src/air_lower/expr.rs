@@ -123,7 +123,7 @@ using alloc: Alloc<'a> {
         }
         let place_kind = self.classify_place_expr(expr)?;
         let promoted = adjusted.first().copied().filter(|(kind, _)| {
-            matches!(kind, AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+            matches!(kind, AdjustKind::Borrow { raw: false, .. })
                 && place_kind != Some(PlaceKind::Static)
                 && self.checked.promoted.binary_search(&expr).is_ok()
         });
@@ -406,7 +406,10 @@ using alloc: Alloc<'a> {
         if let Expr::Paren(inner) = form {
             return self.operand(inner);
         }
-        if matches!(self.expr_def(expr), Some(Def::Static(..))) {
+        if matches!(
+            self.expr_def(expr),
+            Some(Def::Static(item, _)) if !self.is_extern_weak_static(item)
+        ) {
             return Err(malformed(
                 "a static lowered as a temporary value instead of a place",
             ));
@@ -505,7 +508,9 @@ using alloc: Alloc<'a> {
                     // This record contains the original base. The index is evaluated at runtime.
                     let raw = self.check_type(self.raw_ty(base_expr)?)?;
                     let pointee = self.ground_types[raw.index()];
-                    let reference = self.new_type(PNode::Ref(Mutbl::Not, pointee))?;
+                    let mutbl =
+                        if self.checked.index_is_mut(expr) { Mutbl::Mut } else { Mutbl::Not };
+                    let reference = self.new_type(PNode::Ref(mutbl, pointee))?;
                     let address = self.constant(reference, ConstKind::Promoted(expr.0))?;
                     let address = self.to_place(address, base_expr)?;
                     let base = self.project(address, Proj::Deref, raw)?;
@@ -601,6 +606,9 @@ using alloc: Alloc<'a> {
                 };
                 let facts =
                     self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
+                if facts.extern_weak {
+                    return Err(malformed("an extern_weak static lowered as a memory place"));
+                }
                 let ground = self.ground_types[ty.index()];
                 let ptr = self.new_type(PNode::Ptr(mutbl, ground))?;
                 let item = self.item(item, ref_kind::STATIC)?;
@@ -2093,6 +2101,19 @@ using alloc: Alloc<'a> {
                     return self.aggregate(expr, dest, &[], AggregateKind::Adt(variant));
                 }
                 Some(Def::Const(_) | Def::TyParam(_)) => self.const_path_kind(expr)?,
+                Some(Def::Static(item, _)) => {
+                    let facts =
+                        self.adts.static_item(item).ok_or(BuildError::NoStatic { expr, item })?;
+                    if facts.extern_weak {
+                        if facts.thread_local {
+                            return Err(self.unsupported(expr, "a thread-local extern_weak static"));
+                        }
+                        ConstKind::StaticAddr(self.item(item, ref_kind::STATIC)?)
+                    } else {
+                        let place = self.place(expr)?;
+                        return self.assign(dest, Value::Use(self.consume(place)?), span);
+                    }
+                }
                 _ => return Err(self.unsupported(expr, "an unresolved AIR value path")),
             }
         };

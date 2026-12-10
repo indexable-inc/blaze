@@ -873,7 +873,7 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         param: u32,
         out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
     ) -> bool {
-        self.written_regions(view, t, tys, closure, param, None, out)
+        self.written_regions(view, t, tys, closure, param, WrittenPeel::None, out)
     }
 
     fn let_closure_regions(
@@ -885,8 +885,27 @@ impl<'n, S: NamesSource<'n>> Types for BodyTypes<'_, S> {
         closure: blaze_typeck::ExprId,
         out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
     ) -> bool {
-        self.written_regions(view, t, tys, closure, u32::MAX, Some(peel), out)
+        self.written_regions(view, t, tys, closure, u32::MAX, WrittenPeel::Explicit(peel), out)
     }
+
+    fn callable_type_regions(
+        &mut self,
+        view: &ZirBodyView<'_>,
+        t: lf::TypeId,
+        tys: &mut PortableTys<'_>,
+        expr: blaze_typeck::ExprId,
+        slot: u32,
+        out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
+    ) -> bool {
+        self.written_regions(view, t, tys, expr, slot, WrittenPeel::AutoCallable, out)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WrittenPeel {
+    None,
+    Explicit(LetPeel),
+    AutoCallable,
 }
 
 impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
@@ -924,7 +943,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         tys: &mut PortableTys<'_>,
         closure: blaze_typeck::ExprId,
         param: u32,
-        peel: Option<LetPeel>,
+        peel: WrittenPeel,
         out: &mut dyn FnMut(blaze_typeck::ClosureParamRegion),
     ) -> bool {
         let Ok(range) = view.type_range(t) else { return false };
@@ -969,35 +988,76 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
         let mut stack: [(PTy, u64, bool); 64] = [(PTy(0), 0, false); 64];
         let mut sp = 0usize;
         let end = match peel {
-            None => {
+            WrittenPeel::None => {
                 let Some(dst) = stack.get_mut(0) else { return false };
                 *dst = (made, root_path, false);
                 sp = 1;
                 slots.len()
             }
-            Some(peel) => {
+            WrittenPeel::Explicit(_) | WrittenPeel::AutoCallable => {
                 let mut root = made;
-                for i in 0..peel.len() {
-                    let Ok(node) = tys.node(root) else { return false };
-                    match (peel.layer(i), node) {
-                        // `&'r T`: its one slot, then `T`'s.
-                        (Some(LetLayer::Ref), blaze_typeck::PNode::Ref(_, inner)) => {
-                            cursor += 1;
-                            root = inner;
+                match peel {
+                    WrittenPeel::Explicit(peel) => {
+                        for i in 0..peel.len() {
+                            let Ok(node) = tys.node(root) else { return false };
+                            match (peel.layer(i), node) {
+                                // `&'r T`: its one slot, then `T`'s.
+                                (Some(LetLayer::Ref), blaze_typeck::PNode::Ref(_, inner)) => {
+                                    cursor += 1;
+                                    root = inner;
+                                }
+                                // `Box<T, A>`: its own lifetimes (none), then `T`'s slots first.
+                                (Some(LetLayer::Box), blaze_typeck::PNode::Adt(k, l)) => {
+                                    let Some(nl) = super::types::declared_lifetimes(
+                                        self.builder.heads,
+                                        self.builder.resolver.names,
+                                        k,
+                                        super::types::Declared::Adt,
+                                    ) else {
+                                        return false;
+                                    };
+                                    let Ok(args) = tys.list(l) else { return false };
+                                    let Some(&first) = args.first() else { return false };
+                                    let Ok(nl) = usize::try_from(nl) else { return false };
+                                    cursor += nl;
+                                    root = first;
+                                }
+                                _ => return false,
+                            }
                         }
-                        // `Box<T, A>`: its own lifetimes (none), then `T`'s slots first.
-                        (Some(LetLayer::Box), blaze_typeck::PNode::Adt(k, l)) => {
-                            let Some(nl) = super::types::declared_lifetimes(self.builder.heads, self.builder.resolver.names, k, super::types::Declared::Adt) else {
-                                return false;
-                            };
-                            let Ok(args) = tys.list(l) else { return false };
-                            let Some(&first) = args.first() else { return false };
-                            let Ok(nl) = usize::try_from(nl) else { return false };
-                            cursor += nl;
-                            root = first;
-                        }
-                        _ => return false,
                     }
+                    WrittenPeel::AutoCallable => {
+                        for _ in 0..16 {
+                            let Ok(node) = tys.node(root) else { return false };
+                            match node {
+                                blaze_typeck::PNode::Ref(_, inner) => {
+                                    cursor += 1;
+                                    root = inner;
+                                }
+                                blaze_typeck::PNode::Adt(k, l) => {
+                                    let Some(nl) = super::types::declared_lifetimes(
+                                        self.builder.heads,
+                                        self.builder.resolver.names,
+                                        k,
+                                        super::types::Declared::Adt,
+                                    ) else {
+                                        return false;
+                                    };
+                                    if nl != 0 {
+                                        break;
+                                    }
+                                    let Ok(args) = tys.list(l) else { return false };
+                                    if args.is_empty() || args.len() > 2 {
+                                        break;
+                                    }
+                                    let Some(&first) = args.first() else { return false };
+                                    root = first;
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
+                    WrittenPeel::None => return false,
                 }
                 let Some(root_slots) = slots_in(root) else { return false };
                 let Some(end) = cursor.checked_add(root_slots) else { return false };
@@ -1103,7 +1163,7 @@ impl<'n, S: NamesSource<'n>> BodyTypes<'_, S> {
                 end
             }
         };
-        let whole_record = peel.is_some();
+        let whole_record = !matches!(peel, WrittenPeel::None);
         let mut steps = 0u32;
         let kind_of = |slot: super::types::Slot| match slot.kind {
             super::types::SlotKind::Static | super::types::SlotKind::Given(blaze_typeck::regions::Region::Static) => {

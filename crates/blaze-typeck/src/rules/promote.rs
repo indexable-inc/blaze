@@ -200,17 +200,31 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Expr::Ref { mutbl: Mutbl::Mut, operand } => {
                         if self.promotable_mut_empty_array(operand, &mut ctx)? {
                             found.push(x);
+                        } else {
+                            let mut inner = operand;
+                            while let Expr::Paren(p) = self.body.expr(inner)? {
+                                inner = p;
+                            }
+                            if let Expr::Index { base, .. } = self.body.expr(inner)?
+                                && self.promotable_mut_empty_array(base, &mut ctx)?
+                            {
+                                found.push(inner);
+                            }
                         }
                     }
-                    Expr::Index { base, .. } => {
-                        if matches!(
-                            ctx.first_adjust.get(x.ix()).copied().flatten(),
-                            Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
-                        ) && self.promotable_index_base(x, base, &mut ctx)?
+                    Expr::Index { base, .. } => match ctx.first_adjust.get(x.ix()).copied().flatten() {
+                        Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. })
+                            if self.promotable_index_base(x, base, &mut ctx)? =>
                         {
                             found.push(x);
                         }
-                    }
+                        Some(AdjustKind::Borrow { mutbl: Mutbl::Mut, raw: false, .. })
+                            if self.promotable_mut_empty_array(base, &mut ctx)? =>
+                        {
+                            found.push(x);
+                        }
+                        _ => {}
+                    },
                     _ => match ctx.first_adjust.get(x.ix()).copied().flatten() {
                         Some(AdjustKind::Borrow { mutbl: Mutbl::Not, raw: false, .. }) => {
                             if self.expr_ty.get(x.ix()).is_some() && self.promotable_value(x, &mut ctx)? {

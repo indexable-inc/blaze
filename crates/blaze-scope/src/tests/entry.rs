@@ -402,3 +402,33 @@ fn a_dependency_not_finished_is_refused_by_name() {
         Ok(_) => panic!("resolved anyway: `dep` left out of user's root"),
     }
 }
+
+/// Regression for `sha1_smol@1.0.1` (`r#try!` in a body): `body_macros::Scoped::resolve` must
+/// strip the `r#` raw-identifier prefix on macro path segments (matching `task::lower::unraw`
+/// on definitions) while still refusing unknown raw-identifier macro names.
+#[test]
+fn raw_ident_macro_call_strips_r_hash_prefix() {
+    use blaze_expand::ProcKind;
+    use blaze_zir::body::by_name::{MacroNames, PathAt};
+
+    static RAW_TEXTS: Texts = Texts(&[&[(
+        "/k/src/lib.rs",
+        "#![no_core]\n#[macro_export]\nmacro_rules! r#try { ($e:expr) => { $e }; }\n",
+    )]]);
+    let mut k = input("k", "/k/src/lib.rs", &[]);
+    k.shown_from = "/k/";
+    let names = resolved(&[k], &RAW_TEXTS);
+    let scoped = crate::body_macros::Scoped { names: &names, module: names.root(0), prepared: None };
+    let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+    let erased = blaze_own::Erased::new(&frame);
+    let alloc = erased.bump().alloc();
+    for call_path in ["r#try", "crate::r#try", "self::r#try"] {
+        if let Err(err) = scoped.resolve(call_path, PathAt::default(), ProcKind::FnLike, alloc) {
+            panic!("expected raw-ident macro path `{call_path}` to resolve, got {err:?}");
+        }
+    }
+    assert!(
+        scoped.resolve("r#missing", PathAt::default(), ProcKind::FnLike, alloc).is_err(),
+        "unknown raw-ident macro path must still fail resolution"
+    );
+}

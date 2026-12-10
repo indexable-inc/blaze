@@ -1942,3 +1942,76 @@ pub extern \"C-unwind\" fn main() -> i32 {
     );
     assert_eq!(run_whole(text), 42);
 }
+
+/// End-to-end native execution regression for `#[linkage = "extern_weak"]` statics (P0 #2 odd-PC
+/// `SIGBUS` in Linux `std::sys::thread_local::destructors::linux_like::register` when calling
+/// `__cxa_thread_atexit_impl`):
+/// - A resolved `extern_weak` `Option<extern "C" fn(...)>` (`strlen`) must evaluate directly to
+///   the function's address and call it without dereferencing its machine-code prologue bytes.
+/// - An unresolved `extern_weak` `Option<extern "C" fn(...)>` or `*mut u8` must evaluate to
+///   `None` / null without dereferencing address `0x0` (`SIGSEGV`).
+/// - Reading a resolved `extern_weak` `*const u8` directly and through `*(&raw const ...)` must
+///   yield the exact same non-null symbol address.
+#[test]
+fn extern_weak_static_runs_resolved_and_unresolved_without_dereferencing_symbol() {
+    let text = "#![feature(no_core, lang_items, linkage)]
+#![no_core]
+#![no_main]
+
+#[lang = \"sized\"]
+trait Sized {}
+
+#[lang = \"copy\"]
+trait Copy {}
+
+impl Copy for u8 {}
+impl Copy for i32 {}
+impl Copy for usize {}
+impl<T> Copy for *const T {}
+impl<T> Copy for *mut T {}
+impl Copy for unsafe extern \"C\" fn(*const u8) -> usize {}
+impl Copy for unsafe extern \"C\" fn() -> i32 {}
+
+enum Opt<T> {
+    None,
+    Some(T),
+}
+
+impl<T: Copy> Copy for Opt<T> {}
+
+#[unsafe(no_mangle)]
+pub extern \"C-unwind\" fn main() -> i32 {
+    unsafe extern \"C\" {
+        #[linkage = \"extern_weak\"]
+        static strlen: Opt<unsafe extern \"C\" fn(*const u8) -> usize>;
+        #[linkage = \"extern_weak\"]
+        #[link_name = \"strlen\"]
+        static strlen_ptr: *const u8;
+        #[linkage = \"extern_weak\"]
+        static __blaze_nonexistent_weak_fn_22b: Opt<unsafe extern \"C\" fn() -> i32>;
+        #[linkage = \"extern_weak\"]
+        static __blaze_nonexistent_weak_ptr_22b: *mut u8;
+    }
+
+    let hello: [u8; 6] = [b'h', b'e', b'l', b'l', b'o', 0];
+    let len_part = match unsafe { strlen } {
+        Opt::Some(f) => unsafe { f(&raw const hello[0]) as i32 },
+        Opt::None => 99,
+    };
+    let missing_fn_part = match unsafe { __blaze_nonexistent_weak_fn_22b } {
+        Opt::None => 10,
+        Opt::Some(_) => 99,
+    };
+    let missing_ptr_part = if (unsafe { __blaze_nonexistent_weak_ptr_22b } as usize) == 0 {
+        20
+    } else {
+        99
+    };
+    let a = unsafe { strlen_ptr } as usize;
+    let b = unsafe { *(&raw const strlen_ptr) } as usize;
+    let addr_part = if a != 0 && a == b { 7 } else { 99 };
+    len_part + missing_fn_part + missing_ptr_part + addr_part
+}
+";
+    assert_eq!(run_whole(text), 42);
+}

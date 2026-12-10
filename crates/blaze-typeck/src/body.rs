@@ -478,6 +478,12 @@ impl ClosureParamRegion {
     /// The root structural path (depth 0).
     pub const ROOT: u64 = 0;
 
+    /// Sentinel `param` slot for whole callable written-type region records on a `let` initializer
+    /// (`let m: Box<dyn Fn(&mut Doc)> = init;`) or single-type-arg method turbofish
+    /// (`arg.cast::<&mut dyn FnMut(&Frame) -> bool>()`). Distinct from closure parameter indices
+    /// (`0..`) and `let`-expected closure records (`u32::MAX`).
+    pub const WRITTEN_CALLABLE: u32 = u32::MAX - 1;
+
     /// Appends child index `child` (0..16) to structural path `path` (depth 0..15).
     pub fn push_step(path: u64, child: u32) -> Option<u64> {
         let depth = path & 0xf;

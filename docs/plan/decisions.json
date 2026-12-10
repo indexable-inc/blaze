@@ -1,5 +1,5 @@
 {
- "about": "Decisions the main agent made on its own authority, with what it recommended and where each stands. Andrew, 2026-11-11: \"just be proactive and do what you need to do; make a decisions.json file with all your decisions and what you recommended and just do things and get blaze to work\". A decision here is reversed by Andrew saying so; one that changes a rule also changes scripts/src/bin/rules.rs.",
+ "about": "Decisions the main agent made on its own authority, with what it recommended and where each stands. Andrew, 2026-11-11: \"just be proactive and do what you need to do; make a decisions.json file with all your decisions and what you recommended and just do things and get blaze to work\". A decision here is reversed by Andrew saying so; one that changes a rule also changes AGENTS.md / AGENTS.explanation.md.",
  "decisions": [
   {
    "id": "memgive-1112-D1",

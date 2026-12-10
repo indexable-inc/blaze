@@ -941,8 +941,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // left out, and the in-scope `TursoVecInExt::try_with_capacity_in` is the pick.
         let mut left_out = false;
         let mut first_unmet: Option<ItemKey> = None;
+        let mut private_hit = false;
         if let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out, &mut first_unmet)?
+            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, true, &mut left_out, &mut first_unmet, &mut private_hit)?
         {
             return Ok(t);
         }
@@ -996,9 +997,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // items change, and only when the first left one out.
         if left_out
             && let Some(shape) = nominal
-            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out, &mut first_unmet)?
+            && let Some(t) = self.inherent_value(at, cause, self_ty, seg, shape, false, &mut left_out, &mut first_unmet, &mut private_hit)?
         {
             return Ok(t);
+        }
+        if private_hit {
+            self.diag(DiagCode::PrivateMethod, at, About::found_named(self_ty, seg.name));
+            return Ok(self.common.err);
         }
         if let Some(imp) = first_unmet
             && let Some(args) = self.impl_args(imp, self_ty, Cause::Body)?
@@ -1032,6 +1037,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         stable_only: bool,
         left_out: &mut bool,
         first_unmet: &mut Option<ItemKey>,
+        private_hit: &mut bool,
     ) -> Result<Option<Ty>, Stop> {
         let mut cands: Vec<crate::world::AssocItem, Alloc<'a>> = Vec::new_in(self.alloc);
         self.ty.inherent_into(shape, seg.name, &mut self.reads, &mut cands)?;
@@ -1042,13 +1048,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if cands.as_slice()[..i].iter().any(|c| c.item == cand.item) {
                 continue;
             }
+            let visible = self.reads.member_visible(cand.container, seg.name)?;
+            if !visible && *private_hit {
+                continue;
+            }
             match self.impl_applies_clauses(cand.container, self_ty)? {
                 InherentMatch::NoMatch => continue,
                 InherentMatch::UnmetClause => {
-                    first_unmet.get_or_insert(cand.container);
+                    if visible {
+                        first_unmet.get_or_insert(cand.container);
+                    }
                     continue;
                 }
                 InherentMatch::Match => {
+                    if !visible {
+                        *private_hit = true;
+                        continue;
+                    }
                     if stable_only && self.reads.member_unstable(cand.container, seg.name)? {
                         *left_out = true;
                         continue;

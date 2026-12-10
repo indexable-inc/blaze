@@ -418,6 +418,7 @@ blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }
 blaze-ids = { path = "crates/blaze-ids" }
+blaze-ifc = { path = "crates/blaze-ifc" }
 blaze-impls = { path = "crates/blaze-impls" }
 blaze-int = { path = "crates/blaze-int" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
@@ -467,6 +468,7 @@ blaze-scope = { path = "crates/blaze-scope" }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
 blaze-search = { path = "crates/blaze-search" }
+blaze-security = { path = "crates/blaze-security" }
 blaze-semver = { path = "crates/blaze-semver" }
 blaze-sfi-verify = { path = "crates/blaze-sfi-verify" }
 blaze-sha1 = { path = "crates/blaze-sha1" }
@@ -488,6 +490,7 @@ blaze-tar = { path = "crates/blaze-tar" }
 blaze-text = { path = "crates/blaze-text" }
 blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-tier = { path = "crates/blaze-tier" }
+blaze-tls = { path = "crates/blaze-tls" }
 blaze-tokens = { path = "crates/blaze-tokens" }
 blaze-toml = { path = "crates/blaze-toml" }
 blaze-toolchain = { path = "crates/blaze-toolchain" }

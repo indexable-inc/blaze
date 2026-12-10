@@ -186,28 +186,32 @@ pub(super) fn orc_dir() -> Result<PathBuf, String> {
     Err(String::from("cannot locate orc state directory (set HOME, BLAZE_HOME, or BLAZE_ORC_DIR)"))
 }
 
-pub(super) fn default_repo_priors_path() -> PathBuf {
-    let cwd_candidate = PathBuf::from(DEFAULT_PRIORS_REL);
+fn resolve_repo_rel_path(rel: &str) -> PathBuf {
+    if let Ok(cwd) = env::current_dir()
+        && let Some(root) = blaze_script::repo_root_from(&cwd)
+    {
+        let candidate = root.join(rel);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let cwd_candidate = PathBuf::from(rel);
     if cwd_candidate.is_file() {
         return cwd_candidate;
     }
-    blaze_script::repo_root().join(DEFAULT_PRIORS_REL)
+    blaze_script::repo_root().join(rel)
+}
+
+pub(super) fn default_repo_priors_path() -> PathBuf {
+    resolve_repo_rel_path(DEFAULT_PRIORS_REL)
 }
 
 pub(super) fn default_repo_kpis_path() -> PathBuf {
-    let cwd_candidate = PathBuf::from(DEFAULT_KPIS_REL);
-    if cwd_candidate.is_file() {
-        return cwd_candidate;
-    }
-    blaze_script::repo_root().join(DEFAULT_KPIS_REL)
+    resolve_repo_rel_path(DEFAULT_KPIS_REL)
 }
 
 pub(super) fn default_repo_machines_path() -> PathBuf {
-    let cwd_candidate = PathBuf::from(DEFAULT_MACHINES_REL);
-    if cwd_candidate.is_file() {
-        return cwd_candidate;
-    }
-    blaze_script::repo_root().join(DEFAULT_MACHINES_REL)
+    resolve_repo_rel_path(DEFAULT_MACHINES_REL)
 }
 
 pub(super) fn validate_safe_id<'a>(label: &str, id: &'a str) -> Result<&'a str, String> {
@@ -1311,4 +1315,172 @@ pub(super) fn update_fleet_lease(
     let path = base_dir.join(FLEET_STATE_FILE);
     write_private_atomic(&path, json::to_string(&payload).as_bytes())
         .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+impl FleetLease {
+    pub(super) fn snapshot(&self) -> Value {
+        json::object([
+            ("run_id", json::text(&self.run_id)),
+            ("machine_id", json::text(&self.machine_id)),
+            ("cores", json::of(&self.cores)),
+            ("updated_epoch_s", json::of(&self.updated_epoch_s)),
+        ])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct RunSummary {
+    pub(super) run_id: String,
+    pub(super) name: String,
+    pub(super) pid: Option<u32>,
+    pub(super) alive: bool,
+    pub(super) active: bool,
+    pub(super) finished: bool,
+    pub(super) aborted: bool,
+    pub(super) running_nodes: u64,
+    pub(super) total_nodes: usize,
+    pub(super) elapsed_ms: u64,
+    pub(super) ui_url: Option<String>,
+    pub(super) updated_epoch_s: u64,
+}
+
+impl RunSummary {
+    pub(super) fn snapshot(&self) -> Value {
+        json::object([
+            ("run_id", json::text(&self.run_id)),
+            ("name", json::text(&self.name)),
+            ("pid", json::of(&self.pid)),
+            ("alive", json::of(&self.alive)),
+            ("active", json::of(&self.active)),
+            ("finished", json::of(&self.finished)),
+            ("aborted", json::of(&self.aborted)),
+            ("running_nodes", json::of(&self.running_nodes)),
+            ("total_nodes", json::of(&self.total_nodes)),
+            ("elapsed_ms", json::of(&self.elapsed_ms)),
+            ("ui_url", json::of(&self.ui_url)),
+            ("updated_epoch_s", json::of(&self.updated_epoch_s)),
+        ])
+    }
+}
+
+const RECENT_RUNS_LIMIT: usize = 24;
+
+/// Lists active and recent persisted `.orc` runs stored under `base_dir` (`~/.blaze/orc`),
+/// sorted newest first and capped to `RECENT_RUNS_LIMIT`.
+pub(super) fn list_runs(base_dir: &Path) -> Vec<RunSummary> {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut runs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(run_id) = file_name.strip_suffix(".state") else {
+            continue;
+        };
+        if run_id == "fleet" || validate_safe_id("run_id", run_id).is_err() {
+            continue;
+        }
+        let Ok(Some(state)) = read_state(base_dir, run_id) else {
+            continue;
+        };
+        let pid = read_pid(base_dir, run_id).ok().flatten();
+        let alive = pid.is_some_and(pid_alive);
+        let updated_epoch_s = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        let name = state
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(run_id)
+            .to_owned();
+        let active = state.get("active").and_then(Value::as_bool).unwrap_or(false) && alive;
+        let finished = state.get("finished").and_then(Value::as_bool).unwrap_or(false);
+        let aborted = state.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+        let running_nodes = state.get("running").and_then(Value::as_u64).unwrap_or(0);
+        let total_nodes = state
+            .get("nodes")
+            .and_then(Value::as_list)
+            .map_or(0, |nodes| nodes.len());
+        let elapsed_ms = state.get("elapsed_ms").and_then(Value::as_u64).unwrap_or(0);
+        let ui_url = state
+            .get("ui_url")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        runs.push(RunSummary {
+            run_id: run_id.to_owned(),
+            name,
+            pid,
+            alive,
+            active,
+            finished,
+            aborted,
+            running_nodes,
+            total_nodes,
+            elapsed_ms,
+            ui_url,
+            updated_epoch_s,
+        });
+    }
+    runs.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.updated_epoch_s.cmp(&a.updated_epoch_s))
+            .then_with(|| a.run_id.cmp(&b.run_id))
+    });
+    runs.truncate(RECENT_RUNS_LIMIT);
+    runs
+}
+
+pub(super) fn dashboard_ready_path(base_dir: &Path) -> PathBuf {
+    let serial = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    base_dir.join(format!("dashboard-ready-{}-{serial}.json", std::process::id()))
+}
+
+pub(super) fn write_ready_file(path: &Path, payload: &Value) -> Result<(), String> {
+    write_private_atomic(path, json::to_string(payload).as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+pub(super) fn write_dashboard_pid(base_dir: &Path, port: u16, pid: u32) -> Result<(), String> {
+    let path = base_dir.join(format!("dashboard.{port}.pid"));
+    write_private_atomic(&path, format!("{pid}\n").as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))
+}
+
+pub(super) fn format_open_tab(
+    status: &str,
+    url: &str,
+    port: u16,
+    pid: Option<u32>,
+    browser: &str,
+) -> String {
+    let pid_text = pid.map_or_else(|| String::from("null"), |p| p.to_string());
+    format!(
+        "{{status: {} url: {} port: {port} pid: {pid_text} browser: {}}}",
+        tab_atom(status),
+        tab_quoted(url),
+        tab_atom(browser),
+    )
+}
+
+pub(super) fn format_open_json(
+    status: &str,
+    url: &str,
+    port: u16,
+    pid: Option<u32>,
+    browser: &str,
+) -> Value {
+    json::object([
+        ("status", json::text(status)),
+        ("url", json::text(url)),
+        ("port", json::of(&port)),
+        ("pid", json::of(&pid)),
+        ("browser", json::text(browser)),
+    ])
 }
