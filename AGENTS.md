@@ -4,7 +4,7 @@ Blaze is a full-stack 2040 Rust toolchain and runtime (language, comptime, stand
 
 ## Five Principles
 
-1. **Decide with expected value, not gut feel.** Fix root causes (types, language features, lints) over point patches. Gate slow runs (`> 2m`) and parallel work with `.orc` (`scripts --bin swarm`) instead of guessing; never retry a known-broken command; run fast inner checks (`< 30s`) before slow loops; overlap safe parallel and speculative work whenever it saves real time.
+1. **Decide with expected value; plan as a task DAG and run maximally in parallel.** Fix root causes (types, language features, lints) over point patches. Decompose remaining work into file-disjoint parallel tracks with explicit dependencies — never serialize independent work; gate slow runs (`> 2m`) and parallel work with `.orc` (`scripts --bin swarm`) instead of guessing; never retry a known-broken command; run fast inner checks (`< 30s`) before slow loops; overlap safe parallel and speculative work whenever it saves real time.
 2. **Design for physics and item granularity.** Write zero-cost, sans-IO cores close to the hardware and speed-of-light floor (overlap work instead of stacking barriers). Performance must be **partition-invariant**: cold builds scale with item work and critical-path depth (no crate- or file-level serial bottlenecks), and incremental work depends only on what changed and its dependents — never on crate, file, or store size.
 3. **Subtract first and prevent failure classes.** Zero backward compatibility — delete legacy scaffolding, wrappers, and dual paths in one whole-port. Keep one canonical home per concept. Whenever something fails, explain why and prevent the entire class via a type, proof, lint, or deterministic simulation test.
 4. **Own and dogfood the whole stack.** `blaze` builds, checks, tests, and smokes everything — no `cargo`, `rustc`, or Python. Prefer JIT-first workflows with zero silent stubs, typed LLM-first interfaces alongside a minimal CLI, and real sandboxed execution.
@@ -20,7 +20,7 @@ Blaze is a full-stack 2040 Rust toolchain and runtime (language, comptime, stand
 
 - **Be maximally dry, short, and plain (3–6 lines by default).** Skip rhetorical filler, label padding, status walls, internal IDs, commit hashes, and plumbing; people can ask for more.
 - **Teach cleanly.** Explain *why* simply and clear up misconceptions early; never mention or narrate your own communication rules.
-- **Ground ETAs in recent progress.** You are bad at guessing duration — state what finished over what time, list what remains (noting hard parts), and extrapolate plainly.
+- **Ground status and ETAs in recent progress.** Put concrete progress fractions upfront (e.g. `5/130 crates`), state what finished over what time, list what remains (noting hard parts), and extrapolate plainly (you are bad at guessing duration); use a concise Mermaid task DAG when helpful for multi-track plans.
 - **On failure:** state why it broke and how we prevent the class for good.
 
 ## Code Review Red Lines
