@@ -126,6 +126,7 @@ typedef struct MbToken {
     MbSpan span;
     MbStr text;
     uint64_t int_val;
+    uint64_t int_val_hi;
     MbStr int_suffix;
     MbStr str_val;
 } MbToken;

@@ -23,6 +23,7 @@ static void print_usage(FILE *out) {
                   "  -o <path>            Write generated C99 output to <path> (default: stdout)\n"
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
+                  "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
                   "  --rt-header <path>   Runtime header include path (default: mblaze_rt.h)\n"
                   "  -h, --help           Show this help message\n");
 }
@@ -99,12 +100,21 @@ static bool write_entire_file(const char *path, const char *data, size_t len) {
     return true;
 }
 
+typedef struct MbExternSpec {
+    const char *name;
+    size_t name_len;
+    const char *path;
+} MbExternSpec;
+
 int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *output_path = NULL;
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
     bool is_lib = false;
+    MbExternSpec externs[64];
+    size_t extern_count = 0u;
+    size_t ei;
     int i;
 
     char *src = NULL;
@@ -150,6 +160,30 @@ int main(int argc, char **argv) {
             rt_header = argv[i];
             continue;
         }
+        if (strcmp(arg, "--extern") == 0) {
+            const char *spec;
+            const char *eq;
+            if (i + 1 >= argc) {
+                (void)fprintf(stderr, "mblaze error: '--extern' requires <name>=<path>\n");
+                return 1;
+            }
+            if (extern_count >= 64u) {
+                (void)fprintf(stderr, "mblaze error: too many '--extern' crates (max 64)\n");
+                return 1;
+            }
+            i += 1;
+            spec = argv[i];
+            eq = strchr(spec, '=');
+            if (eq == NULL || eq == spec || eq[1] == '\0') {
+                (void)fprintf(stderr, "mblaze error: invalid '--extern' spec '%s' (expected <name>=<path>)\n", spec);
+                return 1;
+            }
+            externs[extern_count].name = spec;
+            externs[extern_count].name_len = (size_t)(eq - spec);
+            externs[extern_count].path = eq + 1;
+            extern_count += 1u;
+            continue;
+        }
         if (arg[0] == '-') {
             (void)fprintf(stderr, "mblaze error: unknown option '%s'\n", arg);
             print_usage(stderr);
@@ -180,14 +214,70 @@ int main(int argc, char **argv) {
     memset(&mod, 0, sizeof(mod));
     memset(&prog, 0, sizeof(prog));
 
-    if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
-        goto cleanup;
-    }
-    if (!mb_expand_macros(&arena, input_path, &raw_tokens, &tokens, &macro_env, stderr)) {
-        goto cleanup;
-    }
-    if (!mb_parse_module(&arena, input_path, &tokens, &macro_env, &mod, stderr)) {
-        goto cleanup;
+    {
+        MbItem **extern_mod_items = NULL;
+        if (extern_count > 0u) {
+            extern_mod_items = (MbItem **)mb_arena_alloc_array(&arena, extern_count, sizeof(MbItem *), 8u);
+        }
+        for (ei = 0u; ei < extern_count; ei += 1u) {
+            char *esrc = NULL;
+            size_t esrc_len = 0u;
+            char *esrc_arena;
+            MbTokenList eraw;
+            MbTokenList etoks;
+            MbModule emod;
+            MbItem *em_item;
+            memset(&eraw, 0, sizeof(eraw));
+            memset(&etoks, 0, sizeof(etoks));
+            memset(&emod, 0, sizeof(emod));
+            if (!read_entire_file(externs[ei].path, &esrc, &esrc_len)) {
+                goto cleanup;
+            }
+            esrc_arena = (char *)mb_arena_alloc(&arena, esrc_len + 1u, 1u);
+            if (esrc_len > 0u) {
+                memcpy(esrc_arena, esrc, esrc_len);
+            }
+            esrc_arena[esrc_len] = '\0';
+            free(esrc);
+            if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
+                goto cleanup;
+            }
+            if (!mb_expand_macros(&arena, externs[ei].path, &eraw, &etoks, &macro_env, stderr)) {
+                goto cleanup;
+            }
+            if (!mb_parse_module(&arena, externs[ei].path, &etoks, &macro_env, &emod, stderr)) {
+                goto cleanup;
+            }
+            em_item = (MbItem *)mb_arena_alloc(&arena, sizeof(MbItem), 8u);
+            em_item->kind = MB_ITEM_MOD;
+            em_item->is_pub = true;
+            em_item->is_extern_crate = true;
+            em_item->name.ptr = externs[ei].name;
+            em_item->name.len = externs[ei].name_len;
+            em_item->mod_items = emod.items;
+            em_item->mod_item_count = emod.item_count;
+            extern_mod_items[ei] = em_item;
+        }
+
+        if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
+            goto cleanup;
+        }
+        if (!mb_expand_macros(&arena, input_path, &raw_tokens, &tokens, &macro_env, stderr)) {
+            goto cleanup;
+        }
+        if (!mb_parse_module(&arena, input_path, &tokens, &macro_env, &mod, stderr)) {
+            goto cleanup;
+        }
+        if (extern_count > 0u) {
+            size_t total = extern_count + mod.item_count;
+            MbItem **merged = (MbItem **)mb_arena_alloc_array(&arena, total, sizeof(MbItem *), 8u);
+            memcpy(merged, extern_mod_items, extern_count * sizeof(MbItem *));
+            if (mod.item_count > 0u) {
+                memcpy(merged + extern_count, mod.items, mod.item_count * sizeof(MbItem *));
+            }
+            mod.items = merged;
+            mod.item_count = total;
+        }
     }
     if (!mb_resolve_module(&arena, &mod, &prog, stderr)) {
         goto cleanup;

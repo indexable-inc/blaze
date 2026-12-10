@@ -259,6 +259,9 @@ MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) 
     if (st->expr != NULL) {
         out->expr = mb_clone_expr_subst(arena, st->expr, s);
     }
+    if (st->item != NULL) {
+        out->item = mb_clone_item_subst(arena, st->item, s);
+    }
     return out;
 }
 
@@ -301,6 +304,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     }
     if (e->lhs != NULL) { out->lhs = mb_clone_expr_subst(arena, e->lhs, s); }
     if (e->rhs != NULL) { out->rhs = mb_clone_expr_subst(arena, e->rhs, s); }
+    if (e->repeat_count_expr != NULL) { out->repeat_count_expr = mb_clone_expr_subst(arena, e->repeat_count_expr, s); }
     if (e->cast_ty != NULL) { out->cast_ty = mb_clone_type_subst(arena, e->cast_ty, s); }
     if (e->callee != NULL) { out->callee = mb_clone_expr_subst(arena, e->callee, s); }
     if (e->arg_count > 0u) {
@@ -316,6 +320,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
             out->fields[i].value = mb_clone_expr_subst(arena, e->fields[i].value, s);
         }
     }
+    if (e->struct_base != NULL) { out->struct_base = mb_clone_expr_subst(arena, e->struct_base, s); }
     if (e->elem_count > 0u) {
         out->elems = (MbExpr **)mb_arena_alloc_array(arena, e->elem_count, sizeof(MbExpr *), 8u);
         for (i = 0u; i < e->elem_count; i += 1u) {

@@ -176,21 +176,40 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     return MB_TOK_IDENT;
 }
 
-static bool lex_escape(MbLexer *lx, uint32_t line, uint32_t col, uint8_t *out_byte) {
+static void push_utf8_cp(MbStrBuf *sb, uint32_t cp) {
+    if (cp <= 0x7Fu) {
+        mb_strbuf_push_char(sb, (char)(uint8_t)cp);
+    } else if (cp <= 0x7FFu) {
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0xC0u | (cp >> 6u)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | (cp & 0x3Fu)));
+    } else if (cp <= 0xFFFFu) {
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0xE0u | (cp >> 12u)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | ((cp >> 6u) & 0x3Fu)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | (cp & 0x3Fu)));
+    } else {
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0xF0u | (cp >> 18u)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | ((cp >> 12u) & 0x3Fu)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | ((cp >> 6u) & 0x3Fu)));
+        mb_strbuf_push_char(sb, (char)(uint8_t)(0x80u | (cp & 0x3Fu)));
+    }
+}
+
+static bool lex_escape_cp(MbLexer *lx, uint32_t line, uint32_t col, uint32_t *out_cp, bool *out_unicode) {
     unsigned char esc;
+    *out_unicode = false;
     if (lex_eof(lx)) {
         lex_error(lx, line, col, "unterminated escape sequence");
         return false;
     }
     esc = lex_advance(lx);
     switch (esc) {
-        case (unsigned char)'n': *out_byte = (uint8_t)'\n'; return true;
-        case (unsigned char)'r': *out_byte = (uint8_t)'\r'; return true;
-        case (unsigned char)'t': *out_byte = (uint8_t)'\t'; return true;
-        case (unsigned char)'\\': *out_byte = (uint8_t)'\\'; return true;
-        case (unsigned char)'\'': *out_byte = (uint8_t)'\''; return true;
-        case (unsigned char)'"': *out_byte = (uint8_t)'"'; return true;
-        case (unsigned char)'0': *out_byte = 0u; return true;
+        case (unsigned char)'n': *out_cp = (uint32_t)(uint8_t)'\n'; return true;
+        case (unsigned char)'r': *out_cp = (uint32_t)(uint8_t)'\r'; return true;
+        case (unsigned char)'t': *out_cp = (uint32_t)(uint8_t)'\t'; return true;
+        case (unsigned char)'\\': *out_cp = (uint32_t)(uint8_t)'\\'; return true;
+        case (unsigned char)'\'': *out_cp = (uint32_t)(uint8_t)'\''; return true;
+        case (unsigned char)'"': *out_cp = (uint32_t)(uint8_t)'"'; return true;
+        case (unsigned char)'0': *out_cp = 0u; return true;
         case (unsigned char)'x': {
             int hi;
             int lo;
@@ -204,7 +223,42 @@ static bool lex_escape(MbLexer *lx, uint32_t line, uint32_t col, uint8_t *out_by
                 lex_error(lx, line, col, "invalid hex digit in \\xHH escape");
                 return false;
             }
-            *out_byte = (uint8_t)((hi << 4) | lo);
+            *out_cp = (uint32_t)((hi << 4) | lo);
+            return true;
+        }
+        case (unsigned char)'u': {
+            uint32_t val = 0u;
+            size_t digits = 0u;
+            if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'{') {
+                lex_error(lx, line, col, "expected '{' in \\u{...} unicode escape");
+                return false;
+            }
+            (void)lex_advance(lx);
+            while (!lex_eof(lx) && lex_peek(lx, 0u) != (unsigned char)'}') {
+                unsigned char ch_u = lex_advance(lx);
+                int d;
+                if (ch_u == (unsigned char)'_') {
+                    continue;
+                }
+                d = mb_hex_digit(ch_u);
+                if (d < 0) {
+                    lex_error(lx, line, col, "invalid hex digit in \\u{...} unicode escape");
+                    return false;
+                }
+                if (digits >= 6u || val > 0x10FFFFu) {
+                    lex_error(lx, line, col, "unicode escape out of range");
+                    return false;
+                }
+                val = (val << 4u) | (uint32_t)d;
+                digits += 1u;
+            }
+            if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'}' || digits == 0u || val > 0x10FFFFu) {
+                lex_error(lx, line, col, "invalid or unterminated \\u{...} unicode escape");
+                return false;
+            }
+            (void)lex_advance(lx); /* '}' */
+            *out_cp = val;
+            *out_unicode = true;
             return true;
         }
         default:
@@ -216,7 +270,8 @@ static bool lex_escape(MbLexer *lx, uint32_t line, uint32_t col, uint8_t *out_by
 static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos) {
     MbToken tok;
     uint64_t base = 10u;
-    uint64_t val = 0u;
+    uint64_t lo = 0u;
+    uint64_t hi = 0u;
     size_t digits = 0u;
     bool overflow = false;
 
@@ -262,10 +317,16 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         (void)lex_advance(lx);
         digits += 1u;
         if (!overflow) {
-            if (val > (UINT64_MAX - (uint64_t)d) / base) {
+            /* Exact 128-bit accumulate: (hi:lo) = (hi:lo) * base + d using 32-bit limbs */
+            uint64_t w0 = (lo & 0xFFFFFFFFULL) * base + (uint64_t)d;
+            uint64_t w1 = (lo >> 32u) * base + (w0 >> 32u);
+            uint64_t w2 = (hi & 0xFFFFFFFFULL) * base + (w1 >> 32u);
+            uint64_t w3 = (hi >> 32u) * base + (w2 >> 32u);
+            if ((w3 >> 32u) != 0ULL) {
                 overflow = true;
             } else {
-                val = val * base + (uint64_t)d;
+                lo = (w0 & 0xFFFFFFFFULL) | ((w1 & 0xFFFFFFFFULL) << 32u);
+                hi = (w2 & 0xFFFFFFFFULL) | ((w3 & 0xFFFFFFFFULL) << 32u);
             }
         }
     }
@@ -276,12 +337,12 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
         return tok;
     }
     if (overflow) {
-        lex_error(lx, start_line, start_col, "integer literal overflows u64");
+        lex_error(lx, start_line, start_col, "integer literal overflows u128");
         tok.kind = MB_TOK_ERROR;
         return tok;
     }
 
-    /* Optional type suffix (e.g. u8, u64, usize, i64) */
+    /* Optional type suffix (e.g. u8, u64, u128, usize, i64) */
     if (!lex_eof(lx) && mb_is_ident_start(lex_peek(lx, 0u))) {
         size_t suf_start = lx->pos;
         while (!lex_eof(lx) && mb_is_ident_cont(lex_peek(lx, 0u))) {
@@ -295,7 +356,8 @@ static MbToken lex_number(MbLexer *lx, uint32_t start_line, uint32_t start_col, 
     tok.span.len = lx->pos - start_pos;
     tok.text.ptr = lx->src + start_pos;
     tok.text.len = tok.span.len;
-    tok.int_val = val;
+    tok.int_val = lo;
+    tok.int_val_hi = hi;
     return tok;
 }
 
@@ -324,7 +386,6 @@ static MbToken lex_string_kind(MbLexer *lx, uint32_t start_line, uint32_t start_
             return tok;
         }
         if (c == (unsigned char)'\\') {
-            uint8_t b = 0u;
             uint32_t eline = lx->line;
             uint32_t ecol = lx->col;
             (void)lex_advance(lx);
@@ -338,12 +399,20 @@ static MbToken lex_string_kind(MbLexer *lx, uint32_t start_line, uint32_t start_
                 }
                 continue;
             }
-            if (!lex_escape(lx, eline, ecol, &b)) {
-                mb_strbuf_free(&sb);
-                tok.kind = MB_TOK_ERROR;
-                return tok;
+            {
+                uint32_t cp = 0u;
+                bool is_uni = false;
+                if (!lex_escape_cp(lx, eline, ecol, &cp, &is_uni)) {
+                    mb_strbuf_free(&sb);
+                    tok.kind = MB_TOK_ERROR;
+                    return tok;
+                }
+                if (is_uni) {
+                    push_utf8_cp(&sb, cp);
+                } else {
+                    mb_strbuf_push_char(&sb, (char)(uint8_t)cp);
+                }
             }
-            mb_strbuf_push_char(&sb, (char)b);
         } else {
             mb_strbuf_push_char(&sb, (char)lex_advance(lx));
         }
@@ -412,7 +481,7 @@ static MbToken lex_raw_string(MbLexer *lx, uint32_t start_line, uint32_t start_c
 
 static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, size_t start_pos) {
     MbToken tok;
-    uint8_t ch = 0u;
+    uint32_t ch = 0u;
 
     memset(&tok, 0, sizeof(tok));
     tok.span.line = start_line;
@@ -443,13 +512,32 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
     if (lex_peek(lx, 0u) == (unsigned char)'\\') {
         uint32_t eline = lx->line;
         uint32_t ecol = lx->col;
+        bool is_uni = false;
         (void)lex_advance(lx);
-        if (!lex_escape(lx, eline, ecol, &ch)) {
+        if (!lex_escape_cp(lx, eline, ecol, &ch, &is_uni)) {
             tok.kind = MB_TOK_ERROR;
             return tok;
         }
     } else {
-        ch = (uint8_t)lex_advance(lx);
+        unsigned char b0 = lex_advance(lx);
+        if ((b0 & 0x80u) == 0u) {
+            ch = (uint32_t)b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && !lex_eof(lx)) {
+            unsigned char b1 = lex_advance(lx);
+            ch = ((uint32_t)(b0 & 0x1Fu) << 6u) | (uint32_t)(b1 & 0x3Fu);
+        } else if ((b0 & 0xF0u) == 0xE0u && lx->len - lx->pos >= 2u) {
+            unsigned char b1 = lex_advance(lx);
+            unsigned char b2 = lex_advance(lx);
+            ch = ((uint32_t)(b0 & 0x0Fu) << 12u) | ((uint32_t)(b1 & 0x3Fu) << 6u) | (uint32_t)(b2 & 0x3Fu);
+        } else if ((b0 & 0xF8u) == 0xF0u && lx->len - lx->pos >= 3u) {
+            unsigned char b1 = lex_advance(lx);
+            unsigned char b2 = lex_advance(lx);
+            unsigned char b3 = lex_advance(lx);
+            ch = ((uint32_t)(b0 & 0x07u) << 18u) | ((uint32_t)(b1 & 0x3Fu) << 12u) |
+                 ((uint32_t)(b2 & 0x3Fu) << 6u) | (uint32_t)(b3 & 0x3Fu);
+        } else {
+            ch = (uint32_t)b0;
+        }
     }
 
     if (lex_eof(lx) || lex_peek(lx, 0u) != (unsigned char)'\'') {

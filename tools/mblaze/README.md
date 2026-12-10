@@ -28,33 +28,35 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/clone.c tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
   tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run Rung-0 + Rung-1a verification suite (13/13 tests + 7 real Blaze leaf modules + RFC 8878 harness)
+# 2. Run Rung-0 + Rung-1 + Rung-2a suite (15/15 tests + 15 real Blaze leaf modules + 4-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 30 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + Milestone 2 + Rung 1a)
+## Implemented Subset (Stage 0 + M2 + Rung 1 + Rung 2a)
 
-- **Macros & Attributes:** Token-tree `macro_rules!` expander (`:ident`, `:ty`, `:expr`, `:pat`,
-  `:stmt`, `:block`, `:path`, `:literal`, `:tt`, `:vis`, `:meta`, `:item`, `$(...)*`/`+`/`?`),
-  built-in `matches!`, `assert!`, `debug_assert!`, `assert_eq!`, `assert_ne!`, `panic!`,
-  `unreachable!`, `todo!`, `unimplemented!`, `write!`, `writeln!`, `cfg!`, `stringify!`,
-  `thread_local!`, `cfg_if!`, `#![cfg(...)]` and `#[cfg(test)]` filtering.
-- **Modules, Generics & Traits:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod foo { ... }`,
-  `use a::b::{C, D as E};`, glob `use a::*;`, `crate::`/`super::`/`self::`, generic
-  `struct`/`enum`/`fn`/`impl<T>` + `where`, turbofish, demand-driven monomorphization, associated
-  types & consts (`Self::Assoc`, `<T as Trait>::Assoc`), `impl Trait` args/returns + `Fn`/`FnMut`/`FnOnce`,
-  and `dyn Trait` fat-pointer vtable dynamic dispatch.
-- **Patterns, Capabilities & `core` Runtime:** `if let` (with `&&` guards), `while let`,
-  `let ... else`, nested enum/tuple/struct patterns, or-patterns (`A | B`), `@` subpatterns,
-  `..` rest, `const { ... }`, `const fn`, first-class `using (cap: &mut Ty, ...)` capability
-  threading, capturing closures, `?` operator, raw pointers, slices, same-block `let` shadowing,
-  and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`: `Option`, `Result`,
-  `Range`, `Layout`, `NonNull`, `Cell`, `UnsafeCell`, `MaybeUninit`, `ManuallyDrop`, `PhantomData`,
-  `Atomic*`, `Ordering`, `ptr::read_unaligned`, `MbBumpAlloc`).
+- **Multi-Crate & Macros:** Repeatable `--extern <name>=<path>` cross-crate loader with isolated
+  `crate::` roots, `pub use` re-exports, and cross-crate `#[macro_export] macro_rules!` expansion;
+  token-tree `macro_rules!` expander (`:ident`/`:ty`/`:expr`/`:pat`/`:stmt`/`:block`/`:path`/`:literal`/`:tt`/`:vis`/`:meta`/`:item`,
+  `$(...)*`/`+`/`?`); built-in `matches!`, `assert!`, `debug_assert!`, `assert_eq!`, `assert_ne!`,
+  `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `format!`, `write!`, `writeln!`, `cfg!`,
+  `stringify!`, `thread_local!`, `cfg_if!`, `#![cfg(...)]` and `#[cfg(test)]` filtering.
+- **Modules, Generics & Traits:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod`, nested `use`
+  trees (`{self, *, a::B}`), leading `::` paths, generic `struct`/`enum`/`fn`/`impl<T>` + `where`
+  (including lifetime predicates & default/const generic params & GATs), turbofish, demand-driven
+  monomorphization, associated types/consts (`Self::Assoc`, `<T as Trait>::Assoc`), `impl Trait`
+  args/returns + `Fn`/`FnMut`/`FnOnce`, `dyn Trait` fat-pointer vtable dispatch, and named `fn(...)`
+  pointer types.
+- **Rust 2024, Blaze Capabilities & `core` Runtime:** Real Blaze `with cap = expr { ... }` +
+  `using cap: Ty` / `using (cap: Ty)` capability threading, Rust 2024 let-chains
+  (`if cond && let Pat = expr`), `&raw const`/`&raw mut`, prelude `size_of::<T>()`/`align_of::<T>()`,
+  `if let`/`while let`/`let ... else`, nested/or/`@`/`..`/range (`..=`, `..`)/string patterns,
+  unicode `\u{...}` escapes & 128-bit integer literals, struct update syntax (`..base`), block-local
+  items, path-const array repeat counts (`[v; mod::N]`), `const { ... }`, `const fn`, closures, `?`,
+  same-block `let` shadowing, and C99 `core` prelude (`runtime/mblaze_core.h` + `runtime/mblaze_rt.h`).

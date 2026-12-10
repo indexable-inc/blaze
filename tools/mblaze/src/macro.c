@@ -238,6 +238,7 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
 
 /* Skip one item starting at toks[i] (after attributes), returning next index */
 static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
+    bool ends_at_semi = false;
     while (i < len && toks[i].kind == MB_TOK_HASH) {
         size_t br = i + 1u;
         if (br < len && toks[br].kind == MB_TOK_BANG) { br += 1u; }
@@ -249,6 +250,27 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
             break;
         }
     }
+    /* Peek past optional `pub[(...)]` visibility to determine whether the item terminates at `;`
+     * (e.g. `use foo::{a, b};`, `const X: T = { ... };`, `static S: T = S { ... };`, `type A = B;`). */
+    {
+        size_t p = i;
+        if (p < len && toks[p].kind == MB_TOK_KW_PUB) {
+            p += 1u;
+            if (p < len && toks[p].kind == MB_TOK_LPAREN) {
+                size_t cl = find_matching_delim(toks, len, p);
+                p = (cl < len) ? (cl + 1u) : len;
+            }
+        }
+        if (p < len) {
+            MbTokKind fk = toks[p].kind;
+            if (fk == MB_TOK_KW_USE || fk == MB_TOK_KW_TYPE || fk == MB_TOK_KW_STATIC ||
+                fk == MB_TOK_KW_EXTERN ||
+                (fk == MB_TOK_KW_CONST && p + 1u < len &&
+                 toks[p + 1u].kind != MB_TOK_KW_FN && toks[p + 1u].kind != MB_TOK_KW_UNSAFE)) {
+                ends_at_semi = true;
+            }
+        }
+    }
     while (i < len && toks[i].kind != MB_TOK_EOF) {
         MbTokKind k = toks[i].kind;
         if (k == MB_TOK_SEMI) {
@@ -257,6 +279,13 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
         if (k == MB_TOK_LBRACE) {
             size_t cl = find_matching_delim(toks, len, i);
             if (cl >= len) { return len; }
+            if (ends_at_semi) {
+                i = cl + 1u;
+                continue;
+            }
+            if (cl + 1u < len && toks[cl + 1u].kind == MB_TOK_SEMI) {
+                return cl + 2u;
+            }
             return cl + 1u;
         }
         if (k == MB_TOK_LPAREN || k == MB_TOK_LBRACKET) {
@@ -933,6 +962,7 @@ static size_t split_top_commas(
     size_t count = 0u;
     size_t cur_start = 0u;
     size_t i = 0u;
+    size_t turbo_depth = 0u;
     if (len == 0u) {
         return 0u;
     }
@@ -942,7 +972,29 @@ static size_t split_top_commas(
             i = (cl < len) ? (cl + 1u) : len;
             continue;
         }
-        if (args[i].kind == MB_TOK_COMMA) {
+        if (args[i].kind == MB_TOK_COLONCOLON && i + 1u < len && args[i + 1u].kind == MB_TOK_LT) {
+            turbo_depth += 1u;
+            i += 2u;
+            continue;
+        }
+        if (turbo_depth > 0u) {
+            if (args[i].kind == MB_TOK_LT) {
+                turbo_depth += 1u;
+                i += 1u;
+                continue;
+            }
+            if (args[i].kind == MB_TOK_GT) {
+                turbo_depth -= 1u;
+                i += 1u;
+                continue;
+            }
+            if (args[i].kind == MB_TOK_SHR) {
+                turbo_depth = (turbo_depth >= 2u) ? (turbo_depth - 2u) : 0u;
+                i += 1u;
+                continue;
+            }
+        }
+        if (args[i].kind == MB_TOK_COMMA && turbo_depth == 0u) {
             if (count < max_parts) {
                 starts[count] = cur_start;
                 ends[count] = i;
@@ -1116,6 +1168,17 @@ static bool expand_builtin_macro(
         bool val = mb_eval_cfg_tokens(args, arg_len, &pos);
         *handled_out = true;
         tv_push(out, make_syn_tok(val ? MB_TOK_KW_TRUE : MB_TOK_KW_FALSE, val ? "true" : "false", span));
+        return true;
+    }
+
+    /* format!(fmt, ...) -> static formatted message slice */
+    if (mb_str_eq_cstr(name, "format")) {
+        *handled_out = true;
+        if (arg_len > 0u && args[0].kind == MB_TOK_STRING) {
+            tv_push(out, args[0]);
+        } else {
+            tv_push(out, make_str_tok(arena, mb_str_from_cstr("<formatted>"), span));
+        }
         return true;
     }
 
@@ -1349,10 +1412,11 @@ static bool expand_tokens_rec(
             continue;
         }
 
-        /* Macro invocation: ident! (...) or path::ident! (...) */
-        if (tok_is_ident_like(toks[i].kind)) {
-            size_t p = i;
-            size_t last_ident = i;
+        /* Macro invocation: [::]ident! (...) or [::]path::ident! (...) */
+        if (tok_is_ident_like(toks[i].kind) ||
+            (toks[i].kind == MB_TOK_COLONCOLON && i + 1u < len && tok_is_ident_like(toks[i + 1u].kind))) {
+            size_t p = (toks[i].kind == MB_TOK_COLONCOLON) ? (i + 1u) : i;
+            size_t last_ident = p;
             while (p + 2u < len && toks[p + 1u].kind == MB_TOK_COLONCOLON &&
                    tok_is_ident_like(toks[p + 2u].kind)) {
                 p += 2u;

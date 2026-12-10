@@ -95,11 +95,21 @@ static const MbToken *p_advance(MbParser *p) {
 }
 
 static bool p_at(const MbParser *p, MbTokKind kind) {
+    if (p->pending_gt > 0u) {
+        return kind == MB_TOK_GT;
+    }
     return p_cur(p)->kind == kind;
 }
 
 static bool p_eat(MbParser *p, MbTokKind kind) {
-    if (p_at(p, kind)) {
+    if (p->pending_gt > 0u) {
+        if (kind == MB_TOK_GT) {
+            p->pending_gt -= 1u;
+            return true;
+        }
+        return false;
+    }
+    if (p_cur(p)->kind == kind) {
         (void)p_advance(p);
         return true;
     }
@@ -250,9 +260,19 @@ static MbPat *alloc_pat(MbParser *p, MbPatKind kind, MbSpan span) {
 }
 
 static MbType *parse_type(MbParser *p);
+static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit);
 static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit);
 static MbExpr *parse_block(MbParser *p);
 static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items, size_t *out_count);
+static MbItem *parse_struct(MbParser *p, bool is_pub);
+static MbItem *parse_enum(MbParser *p, bool is_pub);
+static MbItem *parse_const_or_static(MbParser *p, bool is_pub, bool is_static);
+static MbItem *parse_type_alias(MbParser *p, bool is_pub);
+static MbItem *parse_fn(MbParser *p, bool is_pub, bool is_const_fn, bool is_unsafe, bool allow_self, bool allow_bodyless);
+static MbItem *parse_trait(MbParser *p, bool is_pub);
+static MbItem *parse_impl(MbParser *p, bool is_unsafe);
+static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test);
+static MbItem *parse_use(MbParser *p, bool is_pub);
 
 static bool skip_balanced(MbParser *p, MbTokKind open_k, MbTokKind close_k) {
     uint32_t depth = 1u;
@@ -334,6 +354,7 @@ static bool parse_path_ref(MbParser *p, MbPathRef *out) {
 
     memset(out, 0, sizeof(*out));
     out->span = sp;
+    (void)p_eat(p, MB_TOK_COLONCOLON); /* optional leading `::` e.g. `::core::ops::Deref` */
     if (!is_path_segment_tok(p_cur(p)->kind)) {
         p_error_expected(p, "path");
         return false;
@@ -373,8 +394,32 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
             }
             continue;
         }
+        /* Skip const-generic literal/block args like `read_le_array::<2>` or `Foo::<{ N + 1 }>` */
+        if (p_at(p, MB_TOK_INT) || p_at(p, MB_TOK_KW_TRUE) || p_at(p, MB_TOK_KW_FALSE)) {
+            (void)p_advance(p);
+            if (!p_eat(p, MB_TOK_COMMA)) {
+                break;
+            }
+            continue;
+        }
+        if (p_at(p, MB_TOK_LBRACE)) {
+            if (!skip_balanced(p, MB_TOK_LBRACE, MB_TOK_RBRACE)) {
+                vec_free(&args);
+                return false;
+            }
+            if (!p_eat(p, MB_TOK_COMMA)) {
+                break;
+            }
+            continue;
+        }
         {
-            MbType *t = parse_type(p);
+            MbType *t;
+            /* Support associated type bindings `Iterator<Item = &T>` inside type args */
+            if (p_at(p, MB_TOK_IDENT) && p_peek(p, 1u)->kind == MB_TOK_EQ) {
+                (void)p_advance(p);
+                (void)p_advance(p);
+            }
+            t = parse_type(p);
             if (t == NULL) {
                 vec_free(&args);
                 return false;
@@ -478,12 +523,18 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
             MbGenericParam gp;
             memset(&gp, 0, sizeof(gp));
             if (p_eat(p, MB_TOK_KW_CONST)) {
-                /* Skip const generic param `const N: usize` */
+                /* Skip const generic param `const N: usize [= default]` */
                 MbStr cname;
                 if (!p_expect_ident(p, &cname, &gp.span) || !p_expect(p, MB_TOK_COLON) ||
                     parse_type(p) == NULL) {
                     vec_free(&params);
                     return false;
+                }
+                if (p_eat(p, MB_TOK_EQ)) {
+                    if (parse_expr(p, 1, false) == NULL) {
+                        vec_free(&params);
+                        return false;
+                    }
                 }
                 if (!p_eat(p, MB_TOK_COMMA)) { break; }
                 continue;
@@ -527,10 +578,21 @@ static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param
         return true;
     }
     while (!p_at(p, MB_TOK_LBRACE) && !p_at(p, MB_TOK_SEMI) && !p_at(p, MB_TOK_EOF)) {
-        MbType *lhs_ty = parse_type(p);
+        MbType *lhs_ty;
         MbPathRef *extra = NULL;
         size_t extra_n = 0u;
         size_t i;
+        /* Lifetime outlives predicate: `'d: 'a + 'b` */
+        if (p_eat(p, MB_TOK_LIFETIME)) {
+            if (p_eat(p, MB_TOK_COLON)) {
+                while (p_eat(p, MB_TOK_LIFETIME)) {
+                    if (!p_eat(p, MB_TOK_PLUS)) { break; }
+                }
+            }
+            if (!p_eat(p, MB_TOK_COMMA)) { break; }
+            continue;
+        }
+        lhs_ty = parse_type(p);
         if (lhs_ty == NULL || !p_expect(p, MB_TOK_COLON)) {
             return false;
         }
@@ -721,7 +783,13 @@ static MbType *parse_type(MbParser *p) {
         if (!p_expect(p, MB_TOK_LPAREN)) { return NULL; }
         vec_init(&fparams, sizeof(MbType *));
         while (!p_at(p, MB_TOK_RPAREN) && !p_at(p, MB_TOK_EOF)) {
-            MbType *pt = parse_type(p);
+            MbType *pt;
+            /* Support optional named fn-pointer parameters `fn(header: NonNull<H>, layout: Layout)` */
+            if (p_at(p, MB_TOK_IDENT) && p_peek(p, 1u)->kind == MB_TOK_COLON) {
+                (void)p_advance(p);
+                (void)p_advance(p);
+            }
+            pt = parse_type(p);
             if (pt == NULL) {
                 vec_free(&fparams);
                 return NULL;
@@ -920,7 +988,8 @@ static MbType *parse_type(MbParser *p) {
         return ty;
     }
 
-    if (is_path_segment_tok(tok->kind)) {
+    if (is_path_segment_tok(tok->kind) ||
+        (tok->kind == MB_TOK_COLONCOLON && is_path_segment_tok(p_peek(p, 1u)->kind))) {
         MbPathRef path;
         MbType *ty;
         if (!parse_path_ref(p, &path)) {
@@ -1064,6 +1133,23 @@ static MbPat *parse_single_pattern(MbParser *p) {
         pat->is_neg = true;
         pat->int_val = p_cur(p)->int_val;
         (void)p_advance(p);
+        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
+            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
+            bool end_neg = false;
+            (void)p_advance(p);
+            if (p_eat(p, MB_TOK_MINUS)) {
+                end_neg = true;
+            }
+            if (!p_at(p, MB_TOK_INT)) {
+                p_error_expected(p, "integer upper bound in range pattern");
+                return NULL;
+            }
+            pat->kind = MB_PAT_RANGE;
+            pat->range_inclusive = incl;
+            pat->range_end_neg = end_neg;
+            pat->range_end_val = p_cur(p)->int_val;
+            (void)p_advance(p);
+        }
         return pat;
     }
 
@@ -1071,6 +1157,23 @@ static MbPat *parse_single_pattern(MbParser *p) {
         MbPat *pat = alloc_pat(p, MB_PAT_INT, tok->span);
         pat->int_val = tok->int_val;
         (void)p_advance(p);
+        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
+            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
+            bool end_neg = false;
+            (void)p_advance(p);
+            if (p_eat(p, MB_TOK_MINUS)) {
+                end_neg = true;
+            }
+            if (!p_at(p, MB_TOK_INT)) {
+                p_error_expected(p, "integer upper bound in range pattern");
+                return NULL;
+            }
+            pat->kind = MB_PAT_RANGE;
+            pat->range_inclusive = incl;
+            pat->range_end_neg = end_neg;
+            pat->range_end_val = p_cur(p)->int_val;
+            (void)p_advance(p);
+        }
         return pat;
     }
 
@@ -1083,7 +1186,28 @@ static MbPat *parse_single_pattern(MbParser *p) {
 
     if (tok->kind == MB_TOK_CHAR) {
         MbPat *pat = alloc_pat(p, MB_PAT_CHAR, tok->span);
-        pat->char_val = (uint8_t)(tok->int_val & 0xFFu);
+        pat->char_val = (uint32_t)tok->int_val;
+        (void)p_advance(p);
+        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
+            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
+            (void)p_advance(p);
+            if (!p_at(p, MB_TOK_CHAR)) {
+                p_error_expected(p, "char upper bound in range pattern");
+                return NULL;
+            }
+            pat->kind = MB_PAT_RANGE;
+            pat->range_is_char = true;
+            pat->range_inclusive = incl;
+            pat->int_val = (uint64_t)pat->char_val;
+            pat->range_end_val = p_cur(p)->int_val;
+            (void)p_advance(p);
+        }
+        return pat;
+    }
+
+    if (tok->kind == MB_TOK_STRING) {
+        MbPat *pat = alloc_pat(p, MB_PAT_STR, tok->span);
+        pat->name = tok->str_val;
         (void)p_advance(p);
         return pat;
     }
@@ -1116,7 +1240,8 @@ static MbPat *parse_single_pattern(MbParser *p) {
         return pat;
     }
 
-    if (is_path_segment_tok(tok->kind)) {
+    if (is_path_segment_tok(tok->kind) ||
+        (tok->kind == MB_TOK_COLONCOLON && is_path_segment_tok(p_peek(p, 1u)->kind))) {
         MbPathRef path;
         if (!parse_path_ref(p, &path)) {
             return NULL;
@@ -1125,8 +1250,16 @@ static MbPat *parse_single_pattern(MbParser *p) {
             return alloc_pat(p, MB_PAT_WILDCARD, path.span);
         }
         if (path.seg_count == 1u && p_eat(p, MB_TOK_AT)) {
-            MbPat *sub = parse_single_pattern(p);
+            MbPat *sub;
             MbPat *pat;
+            if (p_eat(p, MB_TOK_DOTDOT)) {
+                /* Subslice rest binding `rest @ ..` inside slice pattern */
+                pat = alloc_pat(p, MB_PAT_IDENT, path.span);
+                pat->name = path.segs[0];
+                pat->has_rest = true;
+                return pat;
+            }
+            sub = parse_single_pattern(p);
             if (sub == NULL) { return NULL; }
             pat = alloc_pat(p, MB_PAT_BIND_AT, path.span);
             pat->name = path.segs[0];
@@ -1313,6 +1446,7 @@ static MbExpr *parse_struct_lit_body(
     size_t type_arg_count
 ) {
     MbVec fields;
+    MbExpr *struct_base = NULL;
     MbExpr *e;
     if (!p_expect(p, MB_TOK_LBRACE)) {
         return NULL;
@@ -1320,6 +1454,15 @@ static MbExpr *parse_struct_lit_body(
     vec_init(&fields, sizeof(MbFieldInit));
     while (!p_at(p, MB_TOK_RBRACE) && !p_at(p, MB_TOK_EOF)) {
         MbFieldInit fi;
+        if (p_eat(p, MB_TOK_DOTDOT)) {
+            struct_base = parse_expr(p, 1, true);
+            if (struct_base == NULL) {
+                vec_free(&fields);
+                return NULL;
+            }
+            (void)p_eat(p, MB_TOK_COMMA);
+            break;
+        }
         memset(&fi, 0, sizeof(fi));
         if (!p_expect_ident(p, &fi.name, &fi.span)) {
             vec_free(&fields);
@@ -1354,6 +1497,7 @@ static MbExpr *parse_struct_lit_body(
     e->type_args = type_args;
     e->type_arg_count = type_arg_count;
     e->fields = (MbFieldInit *)vec_freeze(p->arena, &fields, 8u, &e->field_count);
+    e->struct_base = struct_base;
     return e;
 }
 
@@ -1387,9 +1531,45 @@ static MbExpr *parse_if_expr(MbParser *p) {
             }
         }
     } else {
-        cond = parse_expr(p, 1, false);
+        /* Support Rust 2024 let-chains: `if cond && let Pat = scrut { ... }` */
+        cond = parse_expr(p, 5, false);
         if (cond == NULL) {
             return NULL;
+        }
+        while (p_at(p, MB_TOK_ANDAND) || p_at(p, MB_TOK_OROR)) {
+            if (p_at(p, MB_TOK_ANDAND) && p_peek(p, 1u)->kind == MB_TOK_KW_LET) {
+                (void)p_advance(p); /* `&&` */
+                (void)p_advance(p); /* `let` */
+                let_pat = parse_pattern(p);
+                if (let_pat == NULL || !p_expect(p, MB_TOK_EQ)) {
+                    return NULL;
+                }
+                let_scrut = parse_expr(p, 5, false);
+                if (let_scrut == NULL) {
+                    return NULL;
+                }
+                if (p_eat(p, MB_TOK_ANDAND)) {
+                    let_guard = parse_expr(p, 1, false);
+                    if (let_guard == NULL) {
+                        return NULL;
+                    }
+                }
+                break;
+            }
+            {
+                MbSpan bsp = p_cur(p)->span;
+                MbBinOp bop = p_at(p, MB_TOK_ANDAND) ? MB_BIN_AND : MB_BIN_OR;
+                MbExpr *rhs;
+                MbExpr *bin;
+                (void)p_advance(p);
+                rhs = parse_expr(p, 5, false);
+                if (rhs == NULL) { return NULL; }
+                bin = alloc_expr(p, MB_EXPR_BINARY, bsp);
+                bin->bin_op = bop;
+                bin->lhs = cond;
+                bin->rhs = rhs;
+                cond = bin;
+            }
         }
     }
     then_b = parse_block(p);
@@ -1405,6 +1585,23 @@ static MbExpr *parse_if_expr(MbParser *p) {
         if (else_b == NULL) {
             return NULL;
         }
+    }
+    if (cond != NULL && let_pat != NULL) {
+        /* Desugar `if cond && let Pat = scrut [&& guard] { then } else { els }`
+         * to `if cond { if let Pat = scrut [&& guard] { then } else { els } } else { els }` */
+        MbExpr *inner = alloc_expr(p, MB_EXPR_IF, sp);
+        MbExpr *inner_blk = alloc_expr(p, MB_EXPR_BLOCK, sp);
+        inner->let_pat = let_pat;
+        inner->let_scrut = let_scrut;
+        inner->let_guard = let_guard;
+        inner->then_branch = then_b;
+        inner->else_branch = else_b;
+        inner_blk->tail = inner;
+        e = alloc_expr(p, MB_EXPR_IF, sp);
+        e->cond = cond;
+        e->then_branch = inner_blk;
+        e->else_branch = else_b;
+        return e;
     }
     e = alloc_expr(p, MB_EXPR_IF, sp);
     e->cond = cond;
@@ -1450,7 +1647,12 @@ static MbExpr *parse_match_expr(MbParser *p) {
             vec_free(&arms);
             return NULL;
         }
-        arm.body = parse_expr(p, 1, true);
+        if (p_at(p, MB_TOK_LBRACE) || p_at(p, MB_TOK_KW_IF) || p_at(p, MB_TOK_KW_MATCH) ||
+            p_at(p, MB_TOK_KW_WHILE) || p_at(p, MB_TOK_KW_FOR) || p_at(p, MB_TOK_KW_LOOP)) {
+            arm.body = parse_primary(p, true);
+        } else {
+            arm.body = parse_expr(p, 1, true);
+        }
         if (arm.body == NULL) {
             vec_free(&arms);
             return NULL;
@@ -1628,7 +1830,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
 
     if (tok->kind == MB_TOK_CHAR) {
         MbExpr *e = alloc_expr(p, MB_EXPR_CHAR, tok->span);
-        e->char_val = (uint8_t)(tok->int_val & 0xFFu);
+        e->char_val = (uint32_t)tok->int_val;
         (void)p_advance(p);
         return e;
     }
@@ -1645,6 +1847,42 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         e->str_val = tok->str_val;
         (void)p_advance(p);
         return e;
+    }
+
+    /* Blaze `with cap = expr { body }` capability-scoping expression -> `{ let mut cap = expr; body }` */
+    if (tok->kind == MB_TOK_IDENT && mb_str_eq_cstr(tok->text, "with") &&
+        p_peek(p, 1u)->kind == MB_TOK_IDENT && p_peek(p, 2u)->kind == MB_TOK_EQ) {
+        MbSpan sp = tok->span;
+        MbStr cap_name;
+        MbExpr *cap_val;
+        MbExpr *body;
+        MbStmt *let_st;
+        MbStmt **stmt_arr;
+        MbExpr *blk;
+        (void)p_advance(p); /* `with` */
+        cap_name = p_advance(p)->text;
+        (void)p_advance(p); /* `=` */
+        cap_val = parse_expr(p, 1, false);
+        if (cap_val == NULL) {
+            return NULL;
+        }
+        body = parse_block(p);
+        if (body == NULL) {
+            return NULL;
+        }
+        let_st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
+        let_st->kind = MB_STMT_LET;
+        let_st->span = sp;
+        let_st->name = cap_name;
+        let_st->is_mut = true;
+        let_st->init = cap_val;
+        stmt_arr = (MbStmt **)mb_arena_alloc_array(p->arena, 1u, sizeof(MbStmt *), 8u);
+        stmt_arr[0] = let_st;
+        blk = alloc_expr(p, MB_EXPR_BLOCK, sp);
+        blk->stmts = stmt_arr;
+        blk->stmt_count = 1u;
+        blk->tail = body;
+        return blk;
     }
 
     if (tok->kind == MB_TOK_DOTDOT || tok->kind == MB_TOK_DOTDOTEQ) {
@@ -1791,24 +2029,24 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
                 return NULL;
             }
             if (p_eat(p, MB_TOK_SEMI)) {
-                uint64_t count;
-                if (!p_at(p, MB_TOK_INT)) {
-                    p_error_expected(p, "integer repeat count in array literal");
+                MbExpr *cnt_expr = parse_expr(p, 1, true);
+                if (cnt_expr == NULL) {
                     return NULL;
                 }
-                count = p_cur(p)->int_val;
-                if (count == 0u) {
-                    p_error(p, p_cur(p)->span, "zero-length array literal is not allowed in ISO C99");
-                    return NULL;
-                }
-                (void)p_advance(p);
                 if (!p_expect(p, MB_TOK_RBRACKET)) {
                     return NULL;
                 }
                 e = alloc_expr(p, MB_EXPR_ARRAY_LIT, sp);
                 e->is_array_repeat = true;
                 e->lhs = first;
-                e->repeat_count = count;
+                e->repeat_count_expr = cnt_expr;
+                if (cnt_expr->kind == MB_EXPR_INT) {
+                    if (cnt_expr->int_val == 0u) {
+                        p_error(p, cnt_expr->span, "zero-length array literal is not allowed in ISO C99");
+                        return NULL;
+                    }
+                    e->repeat_count = cnt_expr->int_val;
+                }
                 return e;
             }
             vec_init(&elems, sizeof(MbExpr *));
@@ -1956,14 +2194,18 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         return e;
     }
 
-    /* Identifier, self, Self, crate::..., super::..., println!(...), turbofish */
-    if (is_path_segment_tok(tok->kind)) {
+    /* Identifier, self, Self, [::]crate::..., super::..., println!(...), turbofish */
+    if (is_path_segment_tok(tok->kind) ||
+        (tok->kind == MB_TOK_COLONCOLON && is_path_segment_tok(p_peek(p, 1u)->kind))) {
         MbSpan sp = tok->span;
         MbVec segs;
         MbType **targs = NULL;
         size_t targ_count = 0u;
-        MbStr first = tok->text;
-        MbTokKind first_kind = tok->kind;
+        MbStr first;
+        MbTokKind first_kind;
+        (void)p_eat(p, MB_TOK_COLONCOLON);
+        first = p_cur(p)->text;
+        first_kind = p_cur(p)->kind;
         (void)p_advance(p);
 
         /* Built-in println!(...) / print!(...) */
@@ -2222,7 +2464,15 @@ static MbExpr *parse_unary(MbParser *p, bool allow_struct_lit) {
         } else if (tok->kind == MB_TOK_STAR) {
             op = MB_UN_DEREF;
         } else {
-            op = p_eat(p, MB_TOK_KW_MUT) ? MB_UN_REF_MUT : MB_UN_REF;
+            /* Rust 2024 `&raw const expr` / `&raw mut expr` */
+            if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "raw") &&
+                (p_peek(p, 1u)->kind == MB_TOK_KW_CONST || p_peek(p, 1u)->kind == MB_TOK_KW_MUT)) {
+                (void)p_advance(p); /* `raw` */
+                op = p_eat(p, MB_TOK_KW_MUT) ? MB_UN_RAW_MUT : MB_UN_RAW_CONST;
+                (void)p_eat(p, MB_TOK_KW_CONST);
+            } else {
+                op = p_eat(p, MB_TOK_KW_MUT) ? MB_UN_REF_MUT : MB_UN_REF;
+            }
         }
         operand = parse_unary(p, allow_struct_lit);
         if (operand == NULL) {
@@ -2442,6 +2692,65 @@ static MbExpr *parse_block(MbParser *p) {
             st->span = e->span;
             st->expr = e;
             st->has_semi = false;
+            if (!vec_push(&stmts, &st)) {
+                vec_free(&stmts);
+                p_error(p, st->span, "out of memory");
+                return NULL;
+            }
+            continue;
+        }
+
+        /* Block-local item declarations (`struct`, `enum`, `const X: T = ...`, `static`,
+         * `type`, `use`, `fn`, `trait`, `impl`, `mod`, `pub ...`, `unsafe fn/impl/trait`) */
+        if (p_at(p, MB_TOK_KW_STRUCT) || p_at(p, MB_TOK_KW_ENUM) || p_at(p, MB_TOK_KW_TRAIT) ||
+            p_at(p, MB_TOK_KW_IMPL) || p_at(p, MB_TOK_KW_USE) || p_at(p, MB_TOK_KW_TYPE) ||
+            p_at(p, MB_TOK_KW_STATIC) || p_at(p, MB_TOK_KW_FN) || p_at(p, MB_TOK_KW_MOD) ||
+            p_at(p, MB_TOK_KW_PUB) ||
+            (p_at(p, MB_TOK_KW_CONST) && p_peek(p, 1u)->kind != MB_TOK_LBRACE) ||
+            (p_at(p, MB_TOK_KW_UNSAFE) &&
+             (p_peek(p, 1u)->kind == MB_TOK_KW_FN ||
+              p_peek(p, 1u)->kind == MB_TOK_KW_IMPL ||
+              p_peek(p, 1u)->kind == MB_TOK_KW_TRAIT))) {
+            bool li_pub = false;
+            bool li_const_fn = false;
+            bool li_unsafe = false;
+            MbItem *li = NULL;
+            MbStmt *st;
+            if (!parse_vis(p, &li_pub)) {
+                vec_free(&stmts);
+                return NULL;
+            }
+            if (p_at(p, MB_TOK_KW_CONST) &&
+                (p_peek(p, 1u)->kind == MB_TOK_KW_FN ||
+                 (p_peek(p, 1u)->kind == MB_TOK_KW_UNSAFE && p_peek(p, 2u)->kind == MB_TOK_KW_FN))) {
+                (void)p_advance(p);
+                li_const_fn = true;
+            }
+            if (p_at(p, MB_TOK_KW_UNSAFE) &&
+                (p_peek(p, 1u)->kind == MB_TOK_KW_FN ||
+                 p_peek(p, 1u)->kind == MB_TOK_KW_IMPL ||
+                 p_peek(p, 1u)->kind == MB_TOK_KW_TRAIT)) {
+                (void)p_advance(p);
+                li_unsafe = true;
+            }
+            if (p_at(p, MB_TOK_KW_STRUCT)) { li = parse_struct(p, li_pub); }
+            else if (p_at(p, MB_TOK_KW_ENUM)) { li = parse_enum(p, li_pub); }
+            else if (p_at(p, MB_TOK_KW_CONST)) { li = parse_const_or_static(p, li_pub, false); }
+            else if (p_at(p, MB_TOK_KW_STATIC)) { li = parse_const_or_static(p, li_pub, true); }
+            else if (p_at(p, MB_TOK_KW_TYPE)) { li = parse_type_alias(p, li_pub); }
+            else if (p_at(p, MB_TOK_KW_FN)) { li = parse_fn(p, li_pub, li_const_fn, li_unsafe, false, false); }
+            else if (p_at(p, MB_TOK_KW_TRAIT)) { li = parse_trait(p, li_pub); }
+            else if (p_at(p, MB_TOK_KW_IMPL)) { li = parse_impl(p, li_unsafe); }
+            else if (p_at(p, MB_TOK_KW_MOD)) { li = parse_mod(p, li_pub, false); }
+            else if (p_at(p, MB_TOK_KW_USE)) { li = parse_use(p, li_pub); }
+            if (li == NULL) {
+                vec_free(&stmts);
+                return NULL;
+            }
+            st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
+            st->kind = MB_STMT_ITEM;
+            st->span = li->span;
+            st->item = li;
             if (!vec_push(&stmts, &st)) {
                 vec_free(&stmts);
                 p_error(p, st->span, "out of memory");
@@ -3063,9 +3372,17 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
         }
         if (p_at(p, MB_TOK_KW_TYPE)) {
             MbAssocType at;
+            MbGenericParam *gat_params = NULL;
+            size_t gat_count = 0u;
             memset(&at, 0, sizeof(at));
             (void)p_advance(p);
             if (!p_expect_ident(p, &at.name, &at.span)) {
+                vec_free(&methods);
+                vec_free(&assoc_types);
+                vec_free(&assoc_consts);
+                return NULL;
+            }
+            if (!parse_generic_params(p, &gat_params, &gat_count)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
                 vec_free(&assoc_consts);
@@ -3087,6 +3404,12 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
                     vec_free(&assoc_consts);
                     return NULL;
                 }
+            }
+            if (!parse_where_clause(p, gat_params, gat_count)) {
+                vec_free(&methods);
+                vec_free(&assoc_types);
+                vec_free(&assoc_consts);
+                return NULL;
             }
             if (!p_expect(p, MB_TOK_SEMI)) {
                 vec_free(&methods);
@@ -3221,16 +3544,20 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
         }
         if (p_at(p, MB_TOK_KW_TYPE)) {
             MbAssocType at;
+            MbGenericParam *gat_params = NULL;
+            size_t gat_count = 0u;
             memset(&at, 0, sizeof(at));
             (void)p_advance(p);
-            if (!p_expect_ident(p, &at.name, &at.span) || !p_expect(p, MB_TOK_EQ)) {
+            if (!p_expect_ident(p, &at.name, &at.span) ||
+                !parse_generic_params(p, &gat_params, &gat_count) ||
+                !p_expect(p, MB_TOK_EQ)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
                 vec_free(&assoc_consts);
                 return NULL;
             }
             at.ty = parse_type(p);
-            if (at.ty == NULL || !p_expect(p, MB_TOK_SEMI)) {
+            if (at.ty == NULL || !parse_where_clause(p, gat_params, gat_count) || !p_expect(p, MB_TOK_SEMI)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
                 vec_free(&assoc_consts);
@@ -3263,6 +3590,9 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
                 return NULL;
             }
             continue;
+        }
+        if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "default")) {
+            (void)p_advance(p);
         }
         m_const = p_eat(p, MB_TOK_KW_CONST);
         m_unsafe = p_eat(p, MB_TOK_KW_UNSAFE);
@@ -3333,6 +3663,27 @@ static bool parse_use_tree(MbParser *p, const MbStr *prefix, size_t prefix_len, 
         }
         vec_free(&cur);
         return p_expect(p, MB_TOK_RBRACE);
+    }
+
+    if (p_eat(p, MB_TOK_STAR)) {
+        /* Glob inside brace group: `use Foo::{self, *};` */
+        MbStr star = mb_str_from_cstr("*");
+        MbUseEntry ue;
+        if (!vec_push(&cur, &star)) {
+            vec_free(&cur);
+            p_error(p, sp, "out of memory");
+            return false;
+        }
+        memset(&ue, 0, sizeof(ue));
+        ue.span = sp;
+        ue.is_glob = true;
+        ue.alias = star;
+        ue.segs = (MbStr *)vec_freeze(p->arena, &cur, 8u, &ue.seg_count);
+        if (!vec_push(entries, &ue)) {
+            p_error(p, sp, "out of memory");
+            return false;
+        }
+        return true;
     }
 
     if (!is_path_segment_tok(p_cur(p)->kind)) {
