@@ -1,0 +1,19 @@
+[package]
+name = "blaze-whole-opt"
+description = "Whole-Program Cross-Boundary Data-Layout Synthesizer (Hot/Cold Splitting, Automatic SoA Promotion, Range-Driven Bit-Packing), Custom Internal Register-ABI Synthesizer (weighted conflict/affinity coloring preserving AAPCS64/SysV64/Win64 ExternC), and Cross-Boundary Constant, Range & Capability Specializer with code-size budget and blaze-tab reporting (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party deps)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true
