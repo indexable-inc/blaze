@@ -2638,7 +2638,7 @@ fn make_world<'f>(
     let cx = &reader.cx;
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
-        crate::toolchain::HomeShelf::open(cx, &env.fs, home, frame).map_err(NamesError::Shelf)?
+        crate::toolchain::HomeShelf::open_ensured(cx, env, home, frame).map_err(NamesError::Shelf)?
     };
     let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);
     for entry in members.iter() {
