@@ -40,6 +40,9 @@ jobs:
       (github.ref_type != 'tag' || (!startsWith(github.ref_name, 'v0.202') && !startsWith(github.ref_name, 'v0.203') && !startsWith(github.ref_name, 'v0.204')))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     container:
       # Official multi-arch Debian bookworm-slim OCI index (2026-11-23 debuerreotype snapshot, linux/amd64 + linux/arm64).
       image: debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
