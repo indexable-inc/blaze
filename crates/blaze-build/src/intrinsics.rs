@@ -1124,10 +1124,6 @@ impl VaListKind {
     }
 }
 
-/// What a C-variadic definition whose `VaList` has none of [`va_list_kind`]'s layouts is refused with.
-pub const VA_LIST_LAYOUT_REFUSED: &str =
-    "a C-variadic definition whose `VaList` layout is none of a single pointer, an AAPCS64 register save area and a SysV64 `va_list`";
-
 /// Classifies a `core::ffi::VaList` ground layout into a supported ABI representation.
 #[inline]
 pub fn va_list_kind(l: crate::layout::Layout) -> Option<VaListKind> {
