@@ -636,12 +636,19 @@ pub struct DirectFastIselSink<'a> {
 impl<'a> DirectFastIselSink<'a> {
     /// Creates a new deforested AArch64 fast-isel sink backed by `alloc`.
     pub fn new(names: &'a dyn Names, opts: DirectIselOpts<'a>, alloc: Alloc<'a>) -> Self {
-        let mfunc = MFunc::new(MFuncOpts {
-            os: opts.machine.os,
-            is_ssa: true,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
-            alloc,
-        });
+        let mfunc = MFunc::with_full_capacity(
+            MFuncOpts {
+                os: opts.machine.os,
+                is_ssa: true,
+                ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+                alloc,
+            },
+            32,
+            4,
+            4,
+            32,
+            8,
+        );
         Self {
             names,
             opts,
@@ -1686,12 +1693,12 @@ impl<'a> DirectFastIselSink<'a> {
             }
             return u32_of(self.slot_mem_fixups.len()).unwrap_or(u32::MAX);
         }
-        let mut rebuilt = MFunc::new(MFuncOpts {
-            os: self.mfunc.os,
-            is_ssa: true,
-            ret_live_gprs: self.mfunc.ret_live_gprs,
-            alloc: self.alloc,
-        });
+        let extra_insts = self
+            .deferred_defs
+            .len()
+            .saturating_mul(4)
+            .saturating_add(self.slot_mem_fixups.len().saturating_mul(4));
+        let mut rebuilt = MFunc::with_rebuild_capacity(&self.mfunc, true, extra_insts, 0, self.alloc);
         rebuilt.vreg_class.extend_from_slice(&self.mfunc.vreg_class);
         rebuilt.notes.extend_from_slice(&self.mfunc.notes);
         rebuilt.copy_pairs.extend_from_slice(&self.mfunc.copy_pairs);

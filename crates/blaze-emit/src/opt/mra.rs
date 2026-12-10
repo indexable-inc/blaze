@@ -43,7 +43,7 @@ use blaze_tier::{CallClobbers, Reg, RegSet};
 
 use super::mfunc::{
     AddrMode, FpAluOp, MBlock, MFunc, MInst, MInstFlags, MNote, MOp, MReg, MShift,
-    MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp,
+    MVerifyError, MemSize, NO_NOTE, NO_VFLAG, PReg, VReg, VRegClass, VecAluOp, a64_abi,
 };
 use super::mfunc::mverify;
 
@@ -67,7 +67,7 @@ const NONE_U32: u32 = u32::MAX;
 const DEFAULT_GPR_SCRATCH: [u8; 16] = [9, 10, 11, 12, 13, 14, 15, 8, 0, 1, 2, 3, 4, 5, 6, 7];
 
 /// Callee-saved GPR pool (`X19..=X28`; `X29`/`X30` appended only when `allow_x29_leaf && !has_calls`).
-const CALLEE_SAVED_GPRS: [u8; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
+const CALLEE_SAVED_GPRS: [u8; 10] = a64_abi::CALLEE_SAVED_GPRS;
 
 /// Reserved FP/NEON spill-scratch registers (`V30`, `V31`, `V29`).
 ///
@@ -83,7 +83,7 @@ const FP_SCRATCH_POOL: [u8; 21] = [
 ];
 
 /// Callee-saved FP/NEON pool (`V8..=V15`).
-const CALLEE_SAVED_FPS: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+const CALLEE_SAVED_FPS: [u8; 8] = a64_abi::CALLEE_SAVED_FPS;
 
 // Compile-time invariants preventing `SpillScratchExhausted` drift:
 // 1. Reserved FP scratch count must cover `MOp::MAX_FP_USES` (3).
@@ -121,19 +121,19 @@ const _: () = {
 };
 
 /// Bitmask of callee-saved GPRs (`X19..=X29`: bits 19..=29).
-const CALLEE_SAVED_GPR_MASK: u32 = 0x3ff8_0000;
+const CALLEE_SAVED_GPR_MASK: u32 = a64_abi::CALLEE_SAVED_GPR_MASK;
 
 /// Bitmask of callee-saved GPRs including `LR` (`X19..=X30`: bits 19..=30) for zero-call leaves.
-const CALLEE_SAVED_GPR_LEAF_LR_MASK: u32 = 0x7ff8_0000;
+const CALLEE_SAVED_GPR_LEAF_LR_MASK: u32 = a64_abi::CALLEE_SAVED_GPR_LEAF_LR_MASK;
 
 /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`: bits 8..=15).
-const CALLEE_SAVED_FP_MASK: u32 = 0x0000_ff00;
+const CALLEE_SAVED_FP_MASK: u32 = a64_abi::CALLEE_SAVED_FP_MASK;
 
 /// Bitmask of AAPCS64 call argument / indirect-result physical regs (`X0..=X8`, `V0..=V7`).
-const CALL_ARG_PHYS_MASK: u64 = 0x0000_01ff | (0x0000_00ffu64 << 32);
+const CALL_ARG_PHYS_MASK: u64 = a64_abi::CALL_ARG_PHYS_MASK;
 
 /// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
-const RET_VAL_PHYS_MASK: u64 = 0x0000_00ff | (0x0000_00ffu64 << 32);
+const RET_VAL_PHYS_MASK: u64 = a64_abi::RET_VAL_PHYS_MASK;
 
 
 #[inline]
@@ -1507,13 +1507,15 @@ fn compute_sparse_vreg_liveness_with<'a>(
         live_in_epoch.push(0);
         live_out_epoch.push(0);
     }
-    let mut bfs_stack: Vec<MBlock, Alloc<'a>> = Vec::new_in(alloc);
-    let mut pass_through_spans: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut bfs_stack: Vec<MBlock, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut pass_through_spans: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
 
-    let mut def_and_live_out_pairs: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut def_and_live_out_pairs: Vec<(u32, u32), Alloc<'a>> =
+        Vec::with_capacity_in(n_global, alloc);
     let mut pass_through_off: Vec<u32, Alloc<'a>> =
         Vec::with_capacity_in(n_global.saturating_add(1), alloc);
-    let mut pass_through_ranges: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut pass_through_ranges: Vec<(u32, u32), Alloc<'a>> =
+        Vec::with_capacity_in(n_global, alloc);
 
     let track_hot = !block_is_hot.is_empty();
     let mut vreg_crosses_hot: Vec<bool, Alloc<'a>> = Vec::new_in(alloc);
@@ -3468,9 +3470,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
         alloc_loc,
     ) = vreg_ra.columns_mut();
 
-    let mut global_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut global_to_vreg: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_vregs / 4, alloc);
     // Deduplicated `(g, b_u32)` pairs for upward-exposed uses of global `VReg`s.
-    let mut upward_uses: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut upward_uses: Vec<(u32, u32), Alloc<'a>> = Vec::with_capacity_in(n_vregs / 2, alloc);
 
     // Reuse `block_phys` columns for backward physical-register liveness (`phys_reach_*` is dead).
     phys_reach_in.fill(0);
@@ -3536,7 +3538,8 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     }
 
     // Collect deduplicated `(g, b_u32)` pairs for every block defining a global `VReg`.
-    let mut global_defs: Vec<(u32, u32), Alloc<'a>> = Vec::new_in(alloc);
+    let mut global_defs: Vec<(u32, u32), Alloc<'a>> =
+        Vec::with_capacity_in(global_to_vreg.len(), alloc);
     if !global_to_vreg.is_empty() {
         def_stamp.fill(0);
         for (ord_idx, &blk) in func.block_order.iter().enumerate() {

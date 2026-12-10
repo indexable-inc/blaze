@@ -4,8 +4,8 @@ use blaze_own::{Alloc, Vec};
 use blaze_tier::CallClobbers;
 
 use super::mfunc::{
-    AddrMode, MBlock, MCond, MFunc, MFuncOpts, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG,
-    PReg, VecAluOp,
+    AddrMode, MBlock, MCond, MFunc, MInstFlags, MNoteKind, MOp, MReg, NO_NOTE, NO_VFLAG, PReg,
+    VecAluOp, a64_abi,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -15,8 +15,8 @@ pub struct EdgeCselStats {
     pub trampolines_eliminated: u32,
 }
 
-const CALLEE_SAVED: u64 = 0xfff8_0000 | (0xff00u64 << 32);
-const CALL_ARGS: u64 = 0x1ff | (0xffu64 << 32);
+const CALLEE_SAVED: u64 = a64_abi::CALLEE_SAVED_WITH_SP_MASK;
+const CALL_ARGS: u64 = a64_abi::CALL_ARG_PHYS_MASK;
 const CALL_CLOBBERS: u64 = CallClobbers::C_ABI_ARM64.clobbered.0;
 
 fn to_idx(id: u32) -> usize {
@@ -37,26 +37,12 @@ fn reg_mask(reg: MReg) -> u64 {
 }
 
 pub(super) fn retarget(mut op: MOp, to: MBlock) -> MOp {
-    match &mut op {
-        MOp::B { target }
-        | MOp::BCond { target, .. }
-        | MOp::Cbz { target, .. }
-        | MOp::Cbnz { target, .. }
-        | MOp::Tbz { target, .. }
-        | MOp::Tbnz { target, .. } => *target = to,
-        _ => {}
-    }
+    let _ = op.retarget_branch(to);
     op
 }
 
 pub(super) fn copy_inst(src: &MFunc<'_>, dst: &mut MFunc<'_>, i: usize) {
-    let Some(&op) = src.ops.get(i) else { return };
-    let inst = dst.push_inst(op, flags(src, i));
-    dst.set_vflag_use(inst, src.vflag_use.get(i).copied().unwrap_or(NO_VFLAG));
-    dst.set_vflag_def(inst, src.vflag_def.get(i).copied().unwrap_or(NO_VFLAG));
-    if let Some(head) = dst.note_idx.last_mut() {
-        *head = src.note_idx.get(i).copied().unwrap_or(NO_NOTE);
-    }
+    let _ = dst.copy_inst_from(src, i);
 }
 
 fn flags(func: &MFunc<'_>, i: usize) -> MInstFlags {
@@ -85,9 +71,10 @@ fn call_clobbers(func: &MFunc<'_>, i: usize) -> u64 {
 }
 
 fn live_in<'a>(func: &MFunc<'_>, alloc: Alloc<'a>) -> Vec<(u64, u64), Alloc<'a>> {
-    let mut gen_kill = Vec::new_in(alloc);
-    let mut live = Vec::new_in(alloc);
-    for _ in &func.block_insts {
+    let n_blocks = func.block_insts.len();
+    let mut gen_kill = Vec::with_capacity_in(n_blocks, alloc);
+    let mut live = Vec::with_capacity_in(n_blocks, alloc);
+    for _ in 0..n_blocks {
         gen_kill.push((0, 0));
         live.push((0, 0));
     }
@@ -362,12 +349,7 @@ fn diamond(func: &MFunc<'_>, br: &Branch) -> Option<Replacement> {
 }
 
 fn rewrite<'a>(func: &mut MFunc<'a>, br: &Branch, replacement: &Replacement, alloc: Alloc<'a>) {
-    let mut out = MFunc::new(MFuncOpts {
-        os: func.os,
-        is_ssa: false,
-        ret_live_gprs: func.ret_live_gprs,
-        alloc,
-    });
+    let mut out = MFunc::with_rebuild_capacity(func, false, 8, 0, alloc);
     for &align in &func.block_align16 {
         out.new_block(align);
     }
@@ -1094,5 +1076,50 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn edge_csel_rewrite_pre_sizes_mfunc_without_bump_doubling() {
+        use blaze_own::testing::{TestArena, TestArenaOpts};
+
+        let arena = TestArena::new(TestArenaOpts { chunk: 256 << 10 });
+        let alloc = arena.arena().alloc();
+        let mut func = MFunc::with_capacity(
+            MFuncOpts {
+                os: Os::MacOs,
+                is_ssa: false,
+                ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+                alloc,
+            },
+            16,
+            4,
+            0,
+        );
+        let entry = func.new_block(false);
+        let taken = func.new_block(false);
+        let other = func.new_block(false);
+        let join = func.new_block(false);
+        func.begin_block(entry);
+        func.push_inst(MOp::Cbz { rt: X0, target: taken, wide: true }, TERM);
+        func.push_inst(MOp::B { target: other }, TERM);
+        func.end_block(entry);
+        func.begin_block(taken);
+        func.push_inst(MOp::Mov { dst: X9, src: X1, wide: true }, MInstFlags::NONE);
+        func.push_inst(MOp::B { target: join }, TERM);
+        func.end_block(taken);
+        func.begin_block(other);
+        func.push_inst(MOp::Ret, TERM);
+        func.end_block(other);
+        func.begin_block(join);
+        func.push_inst(MOp::Mov { dst: X0, src: X9, wide: true }, MInstFlags::NONE);
+        func.push_inst(MOp::Ret, TERM);
+        func.end_block(join);
+
+        let before = arena.used();
+        let stats = optimize_edge_csel_post_ra(&mut func, alloc);
+        let delta = arena.used().saturating_sub(before);
+        assert_eq!(stats.trampolines_eliminated, 1);
+        assert_eq!(mverify(&func), Ok(()));
+        assert!(delta < 8192, "pre-sized edge_csel rewrite must stay compact on bump arena (used {delta} B)");
     }
 }

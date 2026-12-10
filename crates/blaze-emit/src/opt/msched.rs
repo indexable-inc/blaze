@@ -1254,8 +1254,8 @@ fn analyze_loop_recurrences<'a>(
     // hundreds of loop headers never accumulate bump-arena allocations or scan all function
     // vregs per loop.
     let mut block_to_slot = vec_filled(n_blocks, usize::MAX, alloc);
-    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
-    let mut worklist: Vec<usize, Alloc<'a>> = Vec::new_in(alloc);
+    let mut loop_blocks: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut worklist: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     let mut needed = HybridRegSet::new(num_vwords, alloc);
     let mut consumed_later = HybridRegSet::new(num_vwords, alloc);
     let mut copy_add_srcs: Vec<MReg, Alloc<'a>> = Vec::new_in(alloc);
@@ -1265,12 +1265,12 @@ fn analyze_loop_recurrences<'a>(
     let mut local_to_vreg: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     let mut cur_stamp = 0u32;
 
-    let mut up_gpr: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut up_fp: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut def_gpr: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut def_fp: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut live_in_gpr: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
-    let mut live_in_fp: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
+    let mut up_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut up_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut def_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut def_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut live_in_gpr: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
+    let mut live_in_fp: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(n_blocks, alloc);
     let mut up_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
     let mut def_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);
     let mut live_in_v: Vec<u64, Alloc<'a>> = Vec::new_in(alloc);

@@ -440,6 +440,22 @@ impl<'a> MFuncSink<'a> {
         Self { func: MFunc::new(opts), cur_block: None, last_inst: None }
     }
 
+    /// Creates a pre-sized [`MFuncSink`] backed by `opts.alloc` to avoid interleaved bump
+    /// doubling on `MFunc`'s 5 lockstep instruction columns.
+    #[inline]
+    pub fn with_capacity(
+        opts: MFuncOpts<'a>,
+        inst_cap: usize,
+        block_cap: usize,
+        note_cap: usize,
+    ) -> Self {
+        Self {
+            func: MFunc::with_capacity(opts, inst_cap, block_cap, note_cap),
+            cur_block: None,
+            last_inst: None,
+        }
+    }
+
     /// Borrows the underlying [`MFunc`] being materialized.
     #[inline]
     pub fn func(&self) -> &MFunc<'a> {
