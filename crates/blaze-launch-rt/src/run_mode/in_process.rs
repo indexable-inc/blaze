@@ -1,0 +1,1020 @@
+//! Zero-socket 1-process JIT execution driver (`run_in_process`) backed by an in-process
+//! [`InProcessBridge`] and lock-free [`ShmPromoteRing`].
+//!
+//! Replaces the 2-process `UnixStream` `socketpair` (`BLAZE_LAUNCH_FD=3` + `read_socket` thread +
+//! blocking `poll`/`read`/`write` syscalls) on Blaze's default JIT execution path:
+//!
+//! - **1 process, 0 sockets:** `blaze-cli`'s compiler coordinator and `blaze-launch-rt`'s
+//!   `NativeMemory` + `RunMode` control loop execute inside the same process.
+//! - **Direct `BZBI01` / `DirectMmap` boot:** warm boot images are passed directly as typed slices
+//!   (zero `setenv`/`getenv` races) and mapped into `NativeMemory` with `CodePatchBatch` (one
+//!   coalesced icache invalidation).
+//! - **Lock-free hot promotion (`ShmPromoteRing`):** hot-function counters push [`PromoteReq`]
+//!   non-blockingly into `InProcessBridge::promote_ring()` with zero socket I/O; background
+//!   compiler workers pop directly from the ring and publish promoted `CodeRecord`s back for
+//!   atomic `Release`/`Acquire` slot swap via `CodePatchBatch`.
+//! - **Zero `read_socket` thread:** the parent delivers frames directly into `Shared::send`
+//!   (waking `control_in_process` via futex/ulock in microseconds), and `control_in_process` uses
+//!   `Shared::wait_timeout(TICK_MS)` for periodic hot-counter and eager-native checks.
+
+use core::alloc::Allocator;
+use core::ffi::{c_char, c_int};
+use core::fmt::Write as _;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::time::Duration;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+use blaze_code::record::Symbol as CodeSymbol;
+use blaze_launch::wire::RecordId;
+use blaze_launch::wire::run::Symbol as WireSymbol;
+use blaze_launch::wire::tier_up::{TierUpRequest, TierUpUp};
+use blaze_launch::Slot;
+use blaze_own::{AVec, Vec as OwnVec, cap};
+use blaze_run::{SlotId, Why};
+
+use crate::guarded::guard;
+use crate::native_lib::RecordFiles;
+use crate::shm_jit_ring::{PromoteReq, ShmPromoteRing, ShmRingConfig, ShmRingError};
+use crate::stub_wait::Answer;
+use crate::table::{Event as Queued, Shared};
+
+use super::{
+    Act, Bind, EagerOpenGate, EntryExit, Event, Handed, HostTableAt, JIT_ENTRY_STACK_BYTES,
+    MOST_SLOTS, Memory as _, NATIVE_WAIT_MS, NativeError, NativeExpect, NativeMemory, NativeStart,
+    Plant, Ready, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
+    call_entry_with, current_thread_stack_bytes, ensure_jit_rlimit_stack, load_eager_native,
+    load_lazy_native, now, open_native_for_boot_image, personality, should_use_large_entry_thread,
+};
+
+/// Result of an in-process JIT execution run.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum InProcessExit {
+    /// Guest entry returned cleanly with exit code `status`.
+    Returned(i32),
+    /// Guest entry unwound via an uncaught guest panic (equivalent to `SIGABRT`).
+    Unwound,
+    /// Runtime failed to start or execute guest code.
+    Failed(String),
+}
+
+/// Safe entry-form handoff for [`run_in_process`].
+///
+/// Keeps `unsafe { HostTableAt::new(...) }` inside `blaze-launch-rt` so `#![deny(unsafe_code)]`
+/// callers (such as `blaze-cli`) can launch `Unit`, `CMain`, and `Hosted` programs safely.
+pub enum InProcessHanded<F> {
+    /// `fn main()` (unit entry, exit status 0).
+    Unit,
+    /// `extern "C-unwind" fn(argc, argv) -> i32` receiving explicit guest arguments.
+    CMain,
+    /// Hosted bstd entry: `make` runs on the guest thread right before entering the program and
+    /// returns `(owner, table)` pinned on that thread's stack until guest execution finishes.
+    Hosted(F),
+}
+
+/// Outcome of reading from [`InProcessBridge::recv_into`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InProcessRecv {
+    /// Appended `bytes` (> 0) into the caller's inbox buffer.
+    Bytes(usize),
+    /// Timeout elapsed before any new guest bytes or promotion requests arrived.
+    TimedOut,
+    /// Guest closed its side cleanly and no unread bytes remain.
+    Closed,
+}
+
+struct ParentInbox {
+    bytes: VecDeque<u8>,
+    guest_closed: bool,
+}
+
+struct GuestLink {
+    shared: Option<Arc<Shared>>,
+    pending_down: VecDeque<std::vec::Vec<u8, blaze_launch::Kept>>,
+    parent_closed: bool,
+    guest_closed: bool,
+}
+
+/// Lock-free promotion ring + zero-socket in-process frame transport connecting the compiler
+/// coordinator (`blaze-cli`) and [`run_in_process`] inside a single process.
+///
+/// Lock hierarchy invariant: `guest_link`, `slot_symbols`, and `parent_inbox` are NEVER nested.
+pub struct InProcessBridge {
+    promote_ring: ShmPromoteRing,
+    promote_msg_id: AtomicU64,
+    slot_symbols: Mutex<BTreeMap<u32, [u8; 32]>>,
+    parent_inbox: Mutex<ParentInbox>,
+    parent_wake: Condvar,
+    guest_link: Mutex<GuestLink>,
+    stop_requested: AtomicBool,
+    runtime_error: Mutex<Option<String>>,
+}
+
+impl InProcessBridge {
+    /// Creates a new zero-socket in-process bridge with an anonymous [`ShmPromoteRing`] sized to
+    /// cover the full [`MOST_SLOTS`] slot range (`128 KiB` demand-paged pending bitset).
+    pub fn new() -> Result<Arc<Self>, ShmRingError> {
+        Self::with_ring_config(ShmRingConfig {
+            req_capacity: 256,
+            done_capacity: 256,
+            slot_count: MOST_SLOTS,
+        })
+    }
+
+    /// Creates a new zero-socket in-process bridge with an explicit [`ShmRingConfig`].
+    pub fn with_ring_config(config: ShmRingConfig) -> Result<Arc<Self>, ShmRingError> {
+        let promote_ring = ShmPromoteRing::create_anonymous(config)?;
+        Ok(Arc::new(Self {
+            promote_ring,
+            promote_msg_id: AtomicU64::new(1),
+            slot_symbols: Mutex::new(BTreeMap::new()),
+            parent_inbox: Mutex::new(ParentInbox {
+                bytes: VecDeque::new(),
+                guest_closed: false,
+            }),
+            parent_wake: Condvar::new(),
+            guest_link: Mutex::new(GuestLink {
+                shared: None,
+                pending_down: VecDeque::new(),
+                parent_closed: false,
+                guest_closed: false,
+            }),
+            stop_requested: AtomicBool::new(false),
+            runtime_error: Mutex::new(None),
+        }))
+    }
+
+    /// Borrows the live lock-free [`ShmPromoteRing`] shared between guest hot counters and the
+    /// parent compiler coordinator.
+    #[inline]
+    #[must_use]
+    pub fn promote_ring(&self) -> &ShmPromoteRing {
+        &self.promote_ring
+    }
+
+    /// Records `wire_slot -> symbol` before enqueuing a [`PromoteReq`] into [`Self::promote_ring`].
+    pub(crate) fn record_slot_symbol(&self, wire_slot: u32, symbol: [u8; 32]) {
+        if let Ok(mut map) = self.slot_symbols.lock() {
+            map.insert(wire_slot, symbol);
+        }
+    }
+
+    /// Looks up the full 32-byte symbol previously recorded for `wire_slot`.
+    #[must_use]
+    pub fn slot_symbol(&self, wire_slot: u32) -> Option<[u8; 32]> {
+        self.slot_symbols.lock().ok().and_then(|map| map.get(&wire_slot).copied())
+    }
+
+    /// Sends downbound wire frames from the parent coordinator directly to the in-process guest
+    /// control thread (zero sockets, zero kernel copies). Returns `false` if the guest closed.
+    pub fn send_to_guest(&self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let mut chunk = std::vec::Vec::with_capacity_in(bytes.len(), blaze_launch::KEPT);
+        chunk.extend_from_slice(bytes);
+        let Ok(mut link) = self.guest_link.lock() else {
+            return false;
+        };
+        if link.guest_closed {
+            return false;
+        }
+        if let Some(shared) = link.shared.as_ref() {
+            shared.send(Queued::Frame(chunk));
+        } else {
+            link.pending_down.push_back(chunk);
+        }
+        true
+    }
+
+    /// Marks the parent end closed and requests the in-process guest control thread to stop.
+    pub fn request_stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        if let Ok(mut link) = self.guest_link.lock() {
+            link.parent_closed = true;
+            if let Some(shared) = link.shared.as_ref() {
+                shared.stop();
+            }
+        }
+    }
+
+    /// Returns whether the lock-free [`ShmPromoteRing`] currently has unpopped promotion requests.
+    #[inline]
+    fn has_pending_promote_reqs(&self) -> bool {
+        let stats = self.promote_ring.stats();
+        stats.req_enqueued_total > stats.req_popped_total
+    }
+
+    /// Returns whether the guest side has unread bytes, queued [`ShmPromoteRing`] requests, or has
+    /// closed (so a caller should call [`Self::recv_into`] without blocking).
+    #[must_use]
+    pub fn has_parent_readable(&self) -> bool {
+        if self.has_pending_promote_reqs() {
+            return true;
+        }
+        match self.parent_inbox.lock() {
+            Ok(inbox) => !inbox.bytes.is_empty() || inbox.guest_closed,
+            Err(_) => true,
+        }
+    }
+
+    /// Returns any fatal runtime diagnostic captured by the in-process control thread.
+    #[must_use]
+    pub fn take_runtime_error(&self) -> Option<String> {
+        self.runtime_error.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    /// Drains any pending [`PromoteReq`] entries from [`Self::promote_ring`] and appends their
+    /// in-memory `TierUpUp::Request` frames directly into `out`, returning the number of bytes
+    /// appended.
+    fn drain_promote_reqs_into<A: Allocator>(&self, out: &mut OwnVec<u8, A>) -> usize {
+        let mut popped: [Option<PromoteReq>; 32] = [None; 32];
+        let mut count = 0usize;
+        while count < popped.len() {
+            let Some(req) = self.promote_ring.try_pop_request() else {
+                break;
+            };
+            popped[count] = Some(req);
+            count += 1;
+        }
+        if count == 0 {
+            return 0;
+        }
+        // Look up full 32-byte symbols under `slot_symbols` (never nested with `parent_inbox`).
+        let mut resolved: [Option<(u32, [u8; 32])>; 32] = [None; 32];
+        if let Ok(map) = self.slot_symbols.lock() {
+            for idx in 0..count {
+                if let Some(req) = popped[idx]
+                    && let Some(&sym) = map.get(&req.slot_idx)
+                {
+                    resolved[idx] = Some((req.slot_idx, sym));
+                }
+            }
+        }
+        let before = out.len();
+        for entry in resolved.iter().take(count) {
+            let Some((slot_idx, sym)) = *entry else {
+                continue;
+            };
+            let msg_id = self.promote_msg_id.fetch_add(1, Ordering::Relaxed);
+            let req_msg = TierUpUp::Request(TierUpRequest {
+                slot: Slot(slot_idx),
+                symbol: WireSymbol(sym),
+            });
+            drop(req_msg.encode(msg_id, out));
+        }
+        out.len().saturating_sub(before)
+    }
+
+    /// Waits up to `timeout` until guest bytes, a [`ShmPromoteRing`] hot-promotion request, or
+    /// guest close is observed, then appends all available bytes into `into`.
+    pub fn recv_into<A: Allocator>(
+        &self,
+        into: &mut OwnVec<u8, A>,
+        timeout: Duration,
+    ) -> InProcessRecv {
+        let promoted_bytes = self.drain_promote_reqs_into(into);
+        if promoted_bytes > 0 {
+            // Also sweep any immediately queued inbox bytes so a single turn sees both.
+            if let Ok(mut inbox) = self.parent_inbox.lock() {
+                let extra = drain_deque_into(&mut inbox.bytes, into);
+                return InProcessRecv::Bytes(promoted_bytes + extra);
+            }
+            return InProcessRecv::Bytes(promoted_bytes);
+        }
+
+        let Ok(mut inbox) = self.parent_inbox.lock() else {
+            return InProcessRecv::Closed;
+        };
+        if !inbox.bytes.is_empty() {
+            let n = drain_deque_into(&mut inbox.bytes, into);
+            return InProcessRecv::Bytes(n);
+        }
+        // Re-check `ShmPromoteRing` under `parent_inbox` BEFORE sleeping: `notify_parent_promote`
+        // acquires and releases `parent_inbox` AFTER `try_enqueue_nonblocking`, preventing any
+        // lost wakeup between the initial drain and entering `wait_timeout`.
+        if self.has_pending_promote_reqs() {
+            drop(inbox);
+            let extra = self.drain_promote_reqs_into(into);
+            if extra > 0 {
+                return InProcessRecv::Bytes(extra);
+            }
+            return InProcessRecv::TimedOut;
+        }
+        if inbox.guest_closed {
+            return InProcessRecv::Closed;
+        }
+        if timeout.is_zero() {
+            return InProcessRecv::TimedOut;
+        }
+        let wait_res = self.parent_wake.wait_timeout(inbox, timeout);
+        let Ok((mut inbox, _)) = wait_res else {
+            return InProcessRecv::Closed;
+        };
+        let from_inbox = drain_deque_into(&mut inbox.bytes, into);
+        let closed = inbox.guest_closed;
+        drop(inbox);
+
+        // Drain any `ShmPromoteRing` requests that triggered the wakeup (strict lock hierarchy).
+        let promoted_after = self.drain_promote_reqs_into(into);
+        let total = from_inbox + promoted_after;
+        if total > 0 {
+            InProcessRecv::Bytes(total)
+        } else if closed {
+            InProcessRecv::Closed
+        } else {
+            InProcessRecv::TimedOut
+        }
+    }
+
+    /// Waits up to `timeout` for guest readability (`has_parent_readable()`), returning `true`
+    /// if guest bytes, a [`ShmPromoteRing`] request, or guest close is ready.
+    #[must_use]
+    pub fn wait_parent_readable(&self, timeout: Duration) -> bool {
+        if self.has_parent_readable() {
+            return true;
+        }
+        if timeout.is_zero() {
+            return false;
+        }
+        let Ok(inbox) = self.parent_inbox.lock() else {
+            return true;
+        };
+        // Re-check `has_pending_promote_reqs()` under `parent_inbox` so a `notify_parent_promote`
+        // racing with lock acquisition can never be missed.
+        if !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs() {
+            return true;
+        }
+        let wait_res = self.parent_wake.wait_timeout(inbox, timeout);
+        match wait_res {
+            Ok((inbox, _)) => {
+                !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs()
+            }
+            Err(_) => true,
+        }
+    }
+
+    fn send_to_parent(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Ok(mut inbox) = self.parent_inbox.lock() {
+            inbox.bytes.extend(bytes.iter().copied());
+            self.parent_wake.notify_all();
+        }
+    }
+
+    fn notify_parent_promote(&self) {
+        if let Ok(_inbox) = self.parent_inbox.lock() {
+            self.parent_wake.notify_all();
+        }
+    }
+
+    fn close_guest(&self) {
+        if let Ok(mut link) = self.guest_link.lock() {
+            link.guest_closed = true;
+            link.shared = None;
+            link.pending_down.clear();
+        }
+        if let Ok(mut inbox) = self.parent_inbox.lock() {
+            inbox.guest_closed = true;
+            self.parent_wake.notify_all();
+        }
+    }
+
+    fn attach_guest_shared(&self, shared: Arc<Shared>) {
+        if let Ok(mut link) = self.guest_link.lock() {
+            while let Some(chunk) = link.pending_down.pop_front() {
+                shared.send(Queued::Frame(chunk));
+            }
+            if link.parent_closed {
+                shared.send(Queued::Closed("in-process parent closed channel".to_owned()));
+            }
+            if self.stop_requested.load(Ordering::Acquire) {
+                shared.stop();
+            }
+            link.shared = Some(shared);
+        }
+    }
+
+    fn record_runtime_error(&self, msg: String) {
+        if let Ok(mut slot) = self.runtime_error.lock()
+            && slot.is_none()
+        {
+            *slot = Some(msg);
+        }
+    }
+}
+
+fn drain_deque_into<A: Allocator>(src: &mut VecDeque<u8>, dst: &mut OwnVec<u8, A>) -> usize {
+    let n = src.len();
+    if n == 0 {
+        return 0;
+    }
+    let (front, back) = src.as_slices();
+    dst.extend_from_slice(front);
+    dst.extend_from_slice(back);
+    src.clear();
+    n
+}
+
+struct GuestCloseGuard<'a> {
+    bridge: &'a InProcessBridge,
+}
+
+impl Drop for GuestCloseGuard<'_> {
+    fn drop(&mut self) {
+        self.bridge.close_guest();
+    }
+}
+
+/// Builds process-lifetime `(argc, argv)` from explicit guest arguments (avoiding host `blaze`
+/// CLI `argv` leakage into `Handed::CMain` guest programs).
+fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char), RunModeError> {
+    let mut args: std::vec::Vec<*const c_char, _> = std::vec::Vec::new_in(blaze_launch::KEPT);
+    for arg in guest_args {
+        let cstr = CString::new(arg.as_bytes())
+            .map_err(|_| RunModeError::BootImage { why: "guest argument contains a NUL byte" })?;
+        args.push(cstr.into_raw().cast_const());
+    }
+    args.push(core::ptr::null());
+    let argc = c_int::try_from(args.len().saturating_sub(1)).unwrap_or(c_int::MAX);
+    let argv = args.leak().as_ptr();
+    Ok((argc, argv))
+}
+
+/// Runs a JIT program directly inside the current process with **zero Unix sockets** (`0`
+/// `socketpair`, `0` `fork`, `0` `execve`, `0` `read_socket` thread).
+///
+/// - Maps `NativeMemory` and optional warm `BZBI01` boot image directly via `CodePatchBatch`.
+/// - Runs `control_in_process` over [`InProcessBridge`] + lock-free [`ShmPromoteRing`].
+/// - Executes guest `entry` on a thread with >= 32 MiB stack (`JIT_ENTRY_STACK_BYTES = 64 MiB`),
+///   flushes final call counts directly to `bridge`, stops `control_in_process`, and returns
+///   `Ok(status)` (or `Err(RunModeError::Unwound)` on uncaught guest panic).
+#[expect(clippy::too_many_arguments, reason = "in-process JIT runtime entry edge: each argument one handle or boot parameter")]
+pub fn run_in_process<S, B, F, O, T>(
+    bridge: &InProcessBridge,
+    source: &S,
+    entry: CodeSymbol,
+    native: Option<NativeStart>,
+    boot_image: Option<(&[u8], Option<&[u8]>)>,
+    guest_args: &[&str],
+    handed: InProcessHanded<F>,
+    bind: B,
+    alloc: blaze_own::SharedAlloc<'static>,
+) -> Result<i32, RunModeError>
+where
+    S: RecordSource + RecordFiles + Sync,
+    B: Bind + Send,
+    F: FnOnce() -> Result<(O, T), &'static str> + Send,
+{
+    if cfg!(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux")))) {
+        return Err(RunModeError::NotBuilt { what: "in-process run mode off arm64 and x86-64 Linux" });
+    }
+    let _close_guard = GuestCloseGuard { bridge };
+
+    let (argc, argv) = match &handed {
+        InProcessHanded::CMain => build_guest_args(guest_args)?,
+        InProcessHanded::Unit | InProcessHanded::Hosted(_) => {
+            if cfg!(target_os = "linux") {
+                build_guest_args(guest_args)?
+            } else {
+                (0, core::ptr::null())
+            }
+        }
+    };
+
+    let _raised = ensure_jit_rlimit_stack();
+    let use_large_entry_thread = should_use_large_entry_thread(
+        &Handed::Unit,
+        current_thread_stack_bytes(),
+        false,
+    );
+    crate::table::register_exit_quiesce();
+
+    let eager_native = matches!(native, Some(NativeStart::Eager(_)));
+    let open_ask: crate::sys::Handoff<Option<RecordId>> = crate::sys::Handoff::new();
+    let open_ans: crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>> =
+        crate::sys::Handoff::new();
+    let ready: crate::sys::Handoff<Ready> = crate::sys::Handoff::new();
+    let open_bridge = eager_native.then_some((&open_ask, &open_ans));
+
+    thread::scope(|scope| {
+        let control = thread::Builder::new()
+            .name("blaze-run-inproc-control".to_owned())
+            .spawn_scoped(scope, || {
+                control_in_process(
+                    bridge,
+                    source,
+                    entry,
+                    native,
+                    boot_image,
+                    bind,
+                    alloc,
+                    open_bridge,
+                    &ready,
+                );
+            });
+        let Ok(control) = control else {
+            return Err(RunModeError::Thread { what: "in-process control" });
+        };
+
+        if eager_native
+            && let Some(record) = open_ask.take()
+        {
+            open_ans.put(crate::native_lib::DlNatives::open_record(source.folder(), record));
+        }
+
+        let (thunk, shared, loaded) = ready.take()?;
+
+        struct SendEntry<F> {
+            handed: InProcessHanded<F>,
+            argv: *const *const c_char,
+        }
+        // SAFETY: `argv` points to process-lifetime `KEPT` memory and `F: Send`; the enclosing
+        // `thread::scope` joins the entry thread before returning.
+        unsafe impl<F: Send> Send for SendEntry<F> {}
+
+        let shared_ref = &shared;
+        let run_entry = move |entry_args: SendEntry<F>| -> Result<EntryExit, RunModeError> {
+            let adopted = match crate::threads::adopt_scoped(shared_ref) {
+                Ok(adopted) => adopted,
+                Err(_) => {
+                    return Err(RunModeError::Thread {
+                        what: "in-process entry (pthread_key_create failed)",
+                    });
+                }
+            };
+            let _exit_quiesce = shared_ref.arm_exit_quiesce();
+            if let Some(loaded) = loaded
+                && let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)
+            {
+                drop(adopted);
+                return Err(why);
+            }
+
+            let mut host_owner: Option<O> = None;
+            let mut host_table: Option<T> = None;
+            let resolved_handed = match entry_args.handed {
+                InProcessHanded::Unit => Handed::Unit,
+                InProcessHanded::CMain => Handed::CMain,
+                InProcessHanded::Hosted(make) => {
+                    let (owner, table) = make().map_err(|what| RunModeError::Thread { what })?;
+                    host_owner = Some(owner);
+                    let table_ref = host_table.insert(table);
+                    // SAFETY: `host_owner` and `host_table` stay pinned on this stack frame and
+                    // are never moved or dropped until `call_entry_with` returns.
+                    let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(table_ref).cast()) };
+                    Handed::Hosted(at)
+                }
+            };
+
+            let exit = call_entry_with(thunk, resolved_handed, argc, entry_args.argv);
+            drop(host_table);
+            drop(host_owner);
+
+            match exit {
+                EntryExit::Returned(status) => {
+                    shared_ref.flush_and_wait(Duration::from_millis(50));
+                    drop(adopted);
+                    Ok(EntryExit::Returned(status))
+                }
+                EntryExit::Unwound => {
+                    drop(adopted);
+                    Ok(EntryExit::Unwound)
+                }
+            }
+        };
+
+        let entry_args = SendEntry { handed, argv };
+        let outcome = if use_large_entry_thread {
+            thread::scope(|entry_scope| {
+                let entry_thread = thread::Builder::new()
+                    .name("blaze-jit-inproc-main".to_owned())
+                    .stack_size(JIT_ENTRY_STACK_BYTES)
+                    .spawn_scoped(entry_scope, move || run_entry(entry_args));
+                match entry_thread {
+                    Ok(handle) => match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (panicked)" }),
+                    },
+                    Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (64 MiB stack)" }),
+                }
+            })
+        } else {
+            run_entry(entry_args)
+        };
+
+        shared.stop();
+        if control.join().is_err() {
+            return Err(RunModeError::Thread {
+                what: "in-process control (panicked while stopping)",
+            });
+        }
+        match outcome? {
+            EntryExit::Returned(status) => Ok(status),
+            EntryExit::Unwound => Err(RunModeError::Unwound),
+        }
+    })
+}
+
+struct ReadyGuard<'a> {
+    ready: Option<&'a crate::sys::Handoff<Ready>>,
+}
+
+impl<'a> ReadyGuard<'a> {
+    fn new(ready: &'a crate::sys::Handoff<Ready>) -> Self {
+        Self { ready: Some(ready) }
+    }
+
+    fn send(&mut self, value: Ready) {
+        if let Some(slot) = self.ready.take() {
+            slot.put(value);
+        }
+    }
+}
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.ready.take() {
+            slot.put(Err(RunModeError::Thread {
+                what: "in-process control (exited before ready)",
+            }));
+        }
+    }
+}
+
+fn fail_in_process_control(
+    bridge: &InProcessBridge,
+    shared: &Shared,
+    waiting: &mut cap::Vec<(SlotId, blaze_launch::Thread, u32)>,
+    ready: &mut ReadyGuard<'_>,
+    why: String,
+) {
+    bridge.record_runtime_error(why);
+    ready.send(Err(RunModeError::Thread {
+        what: "in-process control (stopped before entry became ready)",
+    }));
+    for &(_, _, row) in waiting.iter() {
+        shared.waiters.answer(row, Answer::Lost);
+    }
+    waiting.clear();
+    shared.stop();
+}
+
+#[expect(clippy::too_many_arguments, reason = "zero-socket control loop receives handoffs, bridge, optional boot image, and eager native bridge")]
+fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
+    bridge: &InProcessBridge,
+    source: &S,
+    entry: CodeSymbol,
+    native: Option<NativeStart>,
+    boot_image: Option<(&[u8], Option<&[u8]>)>,
+    bind: B,
+    alloc: blaze_own::SharedAlloc<'static>,
+    open_bridge: Option<(
+        &crate::sys::Handoff<Option<RecordId>>,
+        &crate::sys::Handoff<Result<crate::native_lib::DlNatives, RunModeError>>,
+    )>,
+    ready: &crate::sys::Handoff<Ready>,
+) {
+    let mut _exit_guard: Option<crate::table::ControlExitGuard> = None;
+    let mut open_gate = EagerOpenGate { bridge: open_bridge };
+    let mut ready = ReadyGuard::new(ready);
+
+    let unwind = match personality::run_registry(alloc) {
+        Ok(unwind) => unwind,
+        Err(why) => return ready.send(Err(why)),
+    };
+    let queue = alloc;
+    let alloc = alloc.local();
+    let mut memory = match NativeMemory::new(bind, alloc, queue, unwind) {
+        Ok(memory) => memory,
+        Err(why) => return ready.send(Err(why)),
+    };
+    let shared = Arc::clone(&memory.shared);
+    _exit_guard = Some(shared.enter_control_thread());
+    bridge.attach_guest_shared(Arc::clone(&shared));
+
+    let mut mode = RunMode::new(alloc);
+    let mut acts: AVec<'_, Act> = OwnVec::new_in(alloc);
+    let entry_symbol = entry;
+    let entry = match mode.start(entry_symbol, &mut acts) {
+        Ok(entry) => entry,
+        Err(why) => return ready.send(Err(why)),
+    };
+    if let Some((image_path, image_digest)) = boot_image {
+        if let Some(start) = native
+            && let Err(why) = open_native_for_boot_image(start, source, &mut open_gate, &mut memory)
+        {
+            return ready.send(Err(why));
+        }
+        acts.clear();
+        if let Err(why) =
+            boot_image_rt::load_boot_image(image_path, image_digest, entry_symbol, &mut mode, &mut memory)
+        {
+            return ready.send(Err(why));
+        }
+    } else {
+        memory.begin_code_batch();
+        for index in 0..acts.len() {
+            let Act::Stub { slot } = acts[index] else { continue };
+            if let Err(why) = memory.stub(slot) {
+                drop(memory.finish_code_batch());
+                return ready.send(Err(why));
+            }
+        }
+        if let Err(why) = memory.finish_code_batch() {
+            return ready.send(Err(why));
+        }
+        acts.clear();
+    }
+
+    let mut expect = match native {
+        Some(NativeStart::Eager(_)) if cfg!(not(any(target_os = "macos", target_os = "linux"))) => {
+            return ready.send(Err(RunModeError::NotBuilt {
+                what: "a program's native library on this platform (NATIVE.md W5)",
+            }));
+        }
+        Some(NativeStart::Eager(record)) => NativeExpect::Eager { record, since: now() },
+        None => NativeExpect::None,
+        Some(NativeStart::Lazy(record)) => {
+            memory.lazy_native_pending = true;
+            NativeExpect::Lazy { record }
+        }
+    };
+    if !matches!(expect, NativeExpect::Eager { .. }) {
+        ready.send(Ok((memory.thunk(entry), Arc::clone(&shared), None)));
+    }
+
+    let tick = Duration::from_millis(u64::from(TICK_MS));
+    let mut waiting = guard(cap::Vec::new(), alloc);
+    loop {
+        if shared.is_stopping() {
+            return;
+        }
+        let event = match shared.wait_timeout(tick) {
+            Some(ev) => ev,
+            None => Queued::Frame(std::vec::Vec::new_in(blaze_launch::KEPT)),
+        };
+        if shared.is_stopping() {
+            return;
+        }
+        let now = now();
+        let told = match event {
+            Queued::Need { slot, thread, row } => {
+                with alloc = alloc { waiting.get_mut().0.push((SlotId(slot.0), thread, row)); }
+                mode.on(Event::Tick(now), &mut acts)
+                    .and_then(|()| mode.on(Event::Fired { thread, slot: SlotId(slot.0) }, &mut acts))
+            }
+            Queued::Frame(bytes) if bytes.is_empty() => mode.on(Event::Tick(now), &mut acts),
+            Queued::Frame(bytes) => mode.on(Event::Frame(&bytes), &mut acts),
+            Queued::Closed(_) => mode.on(Event::Closed, &mut acts),
+            Queued::Thread(_) => {
+                super::THREAD_EVENTS.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Queued::Flush => {
+                drop(mode.flush_exit_counters(&mut memory));
+                if !mode.outbox().is_empty() {
+                    bridge.send_to_parent(mode.outbox());
+                    mode.sent();
+                }
+                shared.mark_flushed();
+                continue;
+            }
+            Queued::Stop => return,
+        };
+        if let Err(why) = told {
+            let mut msg = String::new();
+            drop(write!(&mut msg, "in-process JIT runtime stopped: its code could not come: {why}"));
+            fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+            return;
+        }
+
+        let mut next = 0;
+        while next < acts.len() {
+            if shared.is_stopping() {
+                return;
+            }
+            let act = acts[next];
+            next += 1;
+            let carried = match act {
+                Act::Stub { slot } => memory.stub(slot),
+                Act::Place { slot, record } => {
+                    mode.place(slot, record, source, &mut memory, Plant::None, &mut acts)
+                }
+                Act::Promote { slot, record } => {
+                    let res = mode.promote(slot, record, source, &mut memory, Plant::None);
+                    if res.is_ok()
+                        && let Some(wire_slot) = mode.slots.wire(slot)
+                    {
+                        bridge.promote_ring().clear_pending(wire_slot.0);
+                    }
+                    res
+                }
+                Act::InstallOsr { slot, header, record } => {
+                    mode.install_osr(slot, header, record, source, &mut memory)
+                }
+                Act::Statics => mode.place_statics(source, &mut memory),
+                Act::ThreadLocals => mode.make_thread_locals(&mut memory),
+                Act::Hook { slot, kind } => mode.hook(slot, kind, &mut memory),
+                Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
+                Act::UpdateBlob => mode.apply_update_blob(&mut memory),
+                Act::Wake { thread, slot } => {
+                    match waiting
+                        .get()
+                        .0
+                        .iter()
+                        .position(|(at, who, _)| *at == slot && *who == thread)
+                    {
+                        Some(index) => {
+                            let (_, _, row) = waiting.get_mut().0.remove_shift(index);
+                            shared.waiters.answer(row, Answer::Bound);
+                        }
+                        None => {
+                            let mut msg = String::new();
+                            drop(write!(
+                                &mut msg,
+                                "in-process run mode woke thread {} in slot {}, which waits there no more",
+                                thread.0, slot.0
+                            ));
+                            fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                            return;
+                        }
+                    }
+                    Ok(())
+                }
+                Act::Stop(Stop::Failed { slot, symbol, why }) => {
+                    let mut msg = String::new();
+                    match why {
+                        Why::NotBuilt { .. } => {
+                            drop(write!(
+                                &mut msg,
+                                "the program called function {symbol} (slot {}), which blaze cannot build yet: {}",
+                                slot.0,
+                                mode.parent_said()
+                            ));
+                        }
+                        _ => {
+                            drop(write!(
+                                &mut msg,
+                                "the program called function {symbol} (slot {}), which has no code: {}",
+                                slot.0,
+                                WhyText(why)
+                            ));
+                        }
+                    }
+                    fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                    return;
+                }
+                Act::Stop(Stop::ParentGone { waiting: count }) => {
+                    let mut msg = String::new();
+                    drop(write!(
+                        &mut msg,
+                        "in-process JIT coordinator closed while {count} thread(s) waited for code"
+                    ));
+                    fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                    return;
+                }
+                Act::Native { record } => match core::mem::replace(&mut expect, NativeExpect::None) {
+                    NativeExpect::Eager { record: named, .. } if named == record => {
+                        match load_eager_native(record, &mut mode, &mut open_gate, &mut memory) {
+                            Ok(loaded) => {
+                                ready.send(Ok((
+                                    memory.thunk(entry),
+                                    Arc::clone(&shared),
+                                    Some(loaded),
+                                )));
+                                Ok(())
+                            }
+                            Err(why) => return ready.send(Err(why)),
+                        }
+                    }
+                    NativeExpect::Lazy { record: named } if named == record => {
+                        match load_lazy_native(&mut mode, source, &mut memory) {
+                            Ok(loaded) => {
+                                shared.publish_lazy_inits(loaded);
+                                Ok(())
+                            }
+                            Err(why) => Err(why),
+                        }
+                    }
+                    _ => {
+                        let mut msg = String::new();
+                        drop(write!(
+                            &mut msg,
+                            "in-process parent sent unexpected native library {record:?}"
+                        ));
+                        fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                        return;
+                    }
+                },
+            };
+            if let Err(why) = carried {
+                let mut msg = String::new();
+                drop(write!(
+                    &mut msg,
+                    "in-process JIT runtime stopped: its code could not come: {why}"
+                ));
+                fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                return;
+            }
+        }
+
+        if let NativeExpect::Eager { since, .. } = &expect
+            && now.0.saturating_sub(since.0) > NATIVE_WAIT_MS * 1_000_000
+        {
+            return ready.send(Err(RunModeError::Native(NativeError::NotSent {
+                bound_ms: NATIVE_WAIT_MS,
+            })));
+        }
+        acts.clear();
+        if shared.is_stopping() {
+            return;
+        }
+        // Push hot-function promotion requests lock-free into `ShmPromoteRing` (zero socket I/O).
+        match mode.poll_hot_counters_into_ring(&mut memory, bridge.promote_ring(), |wire_slot, sym| {
+            bridge.record_slot_symbol(wire_slot.0, sym.0);
+        }) {
+            Ok(queued) if queued > 0 => bridge.notify_parent_promote(),
+            Ok(_) => {}
+            Err(why) => {
+                let mut msg = String::new();
+                drop(write!(&mut msg, "in-process tier-up counter poll failed: {why}"));
+                fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
+                return;
+            }
+        }
+        if !mode.outbox().is_empty() {
+            bridge.send_to_parent(mode.outbox());
+            mode.sent();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shm_jit_ring::PromoteKind;
+
+    #[test]
+    fn in_process_bridge_delivers_promote_ring_requests_with_zero_sockets() {
+        let bridge = InProcessBridge::with_ring_config(ShmRingConfig {
+            req_capacity: 8,
+            done_capacity: 8,
+            slot_count: 64,
+        })
+        .expect("bridge");
+
+        let sym = [0xABu8; 32];
+        let mut item_key = [0u8; 16];
+        item_key.copy_from_slice(&sym[..16]);
+        bridge.record_slot_symbol(7, sym);
+        assert_eq!(
+            bridge.promote_ring().try_enqueue_nonblocking(PromoteReq {
+                slot_idx: 7,
+                item_key,
+                priority_hits: 64,
+                kind: PromoteKind::HotCall,
+            }),
+            crate::EnqueueStatus::Queued
+        );
+        bridge.notify_parent_promote();
+        assert!(bridge.has_parent_readable());
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inbox = OwnVec::new_in(alloc);
+        let recv = bridge.recv_into(&mut inbox, Duration::from_millis(50));
+        assert!(matches!(recv, InProcessRecv::Bytes(n) if n > 0));
+        let (item, consumed) = blaze_launch::wire::split(inbox.as_slice())
+            .expect("valid frame")
+            .expect("whole frame");
+        assert_eq!(consumed, inbox.len());
+        let (_, up) = TierUpUp::decode(item).expect("decode TierUpUp");
+        assert_eq!(
+            up,
+            TierUpUp::Request(TierUpRequest { slot: Slot(7), symbol: WireSymbol(sym) })
+        );
+        assert_eq!(bridge.promote_ring().stats().req_popped_total, 1);
+    }
+
+    #[test]
+    fn in_process_bridge_closes_cleanly_and_wakes_parent() {
+        let bridge = InProcessBridge::with_ring_config(ShmRingConfig {
+            req_capacity: 4,
+            done_capacity: 4,
+            slot_count: 16,
+        })
+        .expect("bridge");
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inbox = OwnVec::new_in(alloc);
+        assert_eq!(bridge.recv_into(&mut inbox, Duration::ZERO), InProcessRecv::TimedOut);
+
+        bridge.close_guest();
+        assert!(!bridge.send_to_guest(b"after-close"));
+        assert_eq!(bridge.recv_into(&mut inbox, Duration::from_millis(50)), InProcessRecv::Closed);
+    }
+}

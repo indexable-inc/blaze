@@ -281,6 +281,32 @@ impl Shared {
         }
     }
 
+    /// Waits up to `timeout` for the next event, returning `None` if `timeout` elapses with no
+    /// event queued (used by the zero-socket 1-process control loop in place of a socket reader
+    /// thread's periodic tick).
+    #[cfg(unix)]
+    pub(crate) fn wait_timeout(&self, timeout: core::time::Duration) -> Option<Event> {
+        let clock = Monotonic::new();
+        let deadline = Deadline::after(clock.now(), timeout);
+        loop {
+            let rung = self.bell.load(Ordering::Acquire);
+            if let Some(event) = self.next() {
+                return Some(event);
+            }
+            match stub_wait::wait_word(
+                "the launcher's in-process control thread: its next event (table::Shared::wait_timeout)",
+                &self.bell,
+                rung as u32,
+                deadline,
+                &clock,
+            ) {
+                Ok(Waited::Ready(())) => {}
+                Ok(Waited::Deadline) => return self.next(),
+                Err(why) => stop_control(&why),
+            }
+        }
+    }
+
     /// Tells the control thread (and socket reader) to stop and return from its loop.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);

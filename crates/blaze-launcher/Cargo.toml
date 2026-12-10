@@ -1,6 +1,6 @@
 [package]
 name = "blaze-launcher"
-description = "blaze's launcher (docs/plan/design/launcher.md): the process a program runs in under `blaze run` and `blaze test`. The file it runs from is a clone of this binary beside a sidecar naming the program and the socket that serves its code records; it asks for a function's code at its first call"
+description = "blaze's standalone bundle runner (`MmapBundleSlice` + `run_bundle`), `mode=jit-exec` stub, test/comptime launcher, and telemetry viewer"
 publish = false
 
 version.workspace = true

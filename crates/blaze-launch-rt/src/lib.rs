@@ -10,7 +10,8 @@
 //! | [`signals`] | the launcher's SIGSEGV/SIGBUS handler, installed before the program's first instruction and chained to the program's own action (the program's `sigaction` and `signal` are the launcher's, seqlocked rows); the one table of symbols the launcher defines for a placed program (`own`) |
 //! | [`table`] | what a program thread touches: the slot words, the published epoch, a stub's wait for code, a safepoint's report of the thread's own stack |
 //! | [`drive`] | [`Driver`]: the core over real memory, each `Write` carried out in order; an edit as one transaction |
-//! | [`control`] | the control thread: the patch protocol over a Unix socket, the stubs' needs, the threads' reports |
+//! | [`shm_jit_ring`] | lock-free cache-line-padded shared-memory promotion ring (`ShmPromoteRing`) for zero-socket async hot promotion |
+//! | [`tier0_dispatch`] | 1-process Tier-0 dispatch runtime and persistent `~/.blaze/store` background promotion service |
 //! | [`records`] | [`Loaded`]: the records the daemon sends, checked against their ids; the program's data and statics in a mapping of their own; outside symbols by `dlsym` |
 //! | [`tls`] | the program's thread-locals: a table a thread, a copy made on first touch, reached through a record's pool |
 //! | [`threads`] | the program's own threads told to the core: its `pthread_create` announces each birth, a key's destructor each end |
@@ -67,8 +68,6 @@ pub mod bundle_mmap;
 #[cfg(unix)]
 pub mod bundle_native;
 pub mod code_unwind;
-#[cfg(unix)]
-pub mod control;
 pub mod drive;
 pub mod exec;
 pub(crate) mod guarded;
@@ -124,8 +123,6 @@ mod poll_tests;
 #[cfg(all(test, unix))]
 mod unwind_pairs_tests;
 
-#[cfg(unix)]
-pub use control::{ControlError, Ready, Start, ready, run};
 pub use drive::{Config, Driver, EditError, Error, Place, REACH, Records};
 #[cfg(unix)]
 pub use records::Loaded;
