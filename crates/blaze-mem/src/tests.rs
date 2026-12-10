@@ -1868,7 +1868,6 @@ fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
     std::thread::spawn(move || {
         let before = tag::snapshot();
         // SAFETY: `layout` has a non-zero size; the block is freed below with the same layout.
-        #[allow(unsafe_code)]
         let block = unsafe { std::alloc::GlobalAlloc::alloc(&counted::Counted, layout) };
         assert!(!block.is_null());
         let held = tag::snapshot();
@@ -1877,7 +1876,6 @@ fn counted_heap_counts_a_block_at_its_allocation_and_its_free() {
         #[cfg(target_os = "macos")]
         assert!(held.heap_committed.is_some_and(|zones| zones >= size as u64), "on macOS the malloc zones say what they committed");
         // SAFETY: `block` came from `Counted` with `layout` just above.
-        #[allow(unsafe_code)]
         unsafe {
             std::alloc::GlobalAlloc::dealloc(&counted::Counted, block, layout)
         };
@@ -1939,6 +1937,31 @@ fn arena_allocates_nothing_from_the_global_allocator() {
     request();
     let (_, used) = measure(request);
     assert_eq!(used.allocations, 0, "a request's memory comes from chunks, not the allocator");
+}
+
+#[test]
+fn arena_full_chunk_take_preserves_current_chunk_free_blocks() {
+    let arena = Arena::new(Tag::Query);
+    let local = arena.local();
+    // 1. Install a first 2 MiB chunk with 1 block taken (31 x 64 KiB blocks still free).
+    let _ = local.alloc(42u64);
+    assert_eq!(arena.held(), chunks::CHUNK);
+    // 2. A full-chunk allocation (`CHUNK` bytes) must NOT overwrite `arena.current` and strand
+    //    the 31 remaining 64 KiB blocks of chunk 0.
+    let whole = Layout::from_size_align(chunks::CHUNK, 8).expect("layout");
+    let _ = local.alloc_layout(whole);
+    assert_eq!(arena.held(), 2 * chunks::CHUNK);
+    // 3. Allocate 31 more 64 KiB blocks via fresh locals: all 31 fit inside chunk 0's remaining
+    //    free blocks without carving a third chunk.
+    for _ in 0..((chunks::CHUNK / crate::arena::BLOCK) - 1) {
+        let fresh_local = arena.local();
+        let _ = fresh_local.alloc(7u64);
+    }
+    assert_eq!(
+        arena.held(),
+        2 * chunks::CHUNK,
+        "full-chunk allocation must not evict a mostly-empty current chunk"
+    );
 }
 
 // Revisions

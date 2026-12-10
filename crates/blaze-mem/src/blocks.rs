@@ -156,6 +156,10 @@ pub enum Fill {
     Zeroed,
 }
 
+/// 128-byte cache-line padded wrapper isolating hot `Class` atomics across cores (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 struct Class {
     size: usize,
     /// The tag its committed bytes count to while no owner holds them: its free blocks, warm
@@ -174,7 +178,7 @@ struct Class {
     gather: u32,
     /// Whether a block given gives its pages back at once ([`AT_ONCE`]).
     at_once: bool,
-    carved: AtomicU32,
+    carved: Padded<AtomicU32>,
     /// Blocks given back with their pages: committed, holding what their owners left.
     warm: Stack,
     /// Blocks given back whose whole pages went to the kernel ([`Region::purge`]), taken after
@@ -189,7 +193,8 @@ struct Class {
 
 /// A class's counts, in bytes; warm and cold are folded in from threads ([`GATHER`]), so each
 /// may lag, or read below zero while one thread's gives wait to be folded and another's takes
-/// are in.
+/// are in. Padded to 128 bytes so counter folds never false-share with `cold: Stack` or `scratch`.
+#[repr(align(128))]
 struct Counts {
     warm: AtomicI64,
     cold: AtomicI64,
@@ -202,6 +207,17 @@ struct Counts {
     trim_at: AtomicI64,
     /// Held by the one thread trimming.
     trimming: AtomicBool,
+}
+
+/// RAII guard clearing [`Counts::trimming`] on exit or unwind so a panic inside [`Class::trim_to`]
+/// can never permanently wedge trimming for a size class.
+struct TrimGuard<'a>(&'a AtomicBool);
+
+impl Drop for TrimGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Counts {
@@ -291,7 +307,7 @@ impl Class {
             slot,
             gather: (GATHER / size).max(1) as u32,
             at_once: size >= AT_ONCE,
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
             cold: Stack::new(),
             counts: Counts::new(),
@@ -351,13 +367,13 @@ impl Class {
 
     /// A block never handed out, committed, so zero.
     fn carve(&self) -> Result<NonNull<u8>, MemError> {
-        let index = self.carved.fetch_add(1, Ordering::Relaxed);
+        let index = self.carved.0.fetch_add(1, Ordering::Relaxed);
         if index >= self.max {
-            self.carved.fetch_min(self.max, Ordering::Relaxed);
+            self.carved.0.fetch_min(self.max, Ordering::Relaxed);
             return Err(MemError::Exhausted {
                 tag: Tag::Chunks,
                 reserved: self.region.reserved(),
-                wanted: (index as usize + 1) * self.size,
+                wanted: (index as usize).saturating_add(1).saturating_mul(self.size),
             });
         }
         let end = (index as usize + 1) * self.size;
@@ -494,6 +510,7 @@ impl Class {
         if self.counts.trimming.swap(true, Ordering::Acquire) {
             return Trimmed { busy: true, ..Trimmed::default() };
         }
+        let _guard = TrimGuard(&self.counts.trimming);
         let scratch = match self.scratch.get() {
             Some(scratch) => scratch,
             None => {
@@ -505,7 +522,6 @@ impl Class {
                     Err(_) => {
                         let left = self.counts.warm.load(Ordering::Relaxed);
                         self.counts.trim_at.store(trim_at(left), Ordering::Relaxed);
-                        self.counts.trimming.store(false, Ordering::Release);
                         return Trimmed { busy: true, ..Trimmed::default() };
                     }
                 };
@@ -671,7 +687,6 @@ impl Class {
         }
         let left = self.counts.warm.load(Ordering::Relaxed);
         self.counts.trim_at.store(trim_at(left), Ordering::Relaxed);
-        self.counts.trimming.store(false, Ordering::Release);
         trimmed
     }
 
@@ -680,7 +695,7 @@ impl Class {
         let bytes = |count: &AtomicI64| count.load(Ordering::Relaxed).max(0) as u64;
         ClassCounters {
             size: self.size as u64,
-            carved: u64::from(self.carved.load(Ordering::Relaxed).min(self.max)) * self.size as u64,
+            carved: u64::from(self.carved.0.load(Ordering::Relaxed).min(self.max)) * self.size as u64,
             warm: bytes(&self.counts.warm),
             cold: bytes(&self.counts.cold),
             committed: self.region.committed() as u64,
@@ -691,7 +706,7 @@ impl Class {
 
     #[cfg(test)]
     fn carved(&self) -> u32 {
-        self.carved.load(Ordering::Relaxed).min(self.max)
+        self.carved.0.load(Ordering::Relaxed).min(self.max)
     }
 }
 

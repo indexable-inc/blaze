@@ -14,7 +14,12 @@ impl LinkTable {
     const STRIDE: usize = mem::size_of::<AtomicU32>();
 
     pub(crate) fn new(count: u32, tag: Tag) -> Result<LinkTable, MemError> {
-        Ok(LinkTable { region: Region::reserve(count as usize * Self::STRIDE, tag)? })
+        let bytes = (count as usize).checked_mul(Self::STRIDE).ok_or(MemError::TooLarge {
+            tag,
+            what: "a link table's entries",
+            wanted: count as usize,
+        })?;
+        Ok(LinkTable { region: Region::reserve(bytes, tag)? })
     }
 
     /// Makes the link of `index` exist, unlinked.

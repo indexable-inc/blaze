@@ -51,10 +51,37 @@ pub struct Abandoned {
 }
 
 impl Abandoned {
+    /// Minimum abandoned bytes before [`Abandoned::is_high_waste`] flags a frame (256 KiB).
+    pub const HIGH_WASTE_MIN_BYTES: u64 = 256 << 10;
+
+    /// Minimum waste ratio in basis points (25% = 2500 bps) before [`Abandoned::is_high_waste`]
+    /// flags a frame for interleaved bump-arena reallocation churn.
+    pub const HIGH_WASTE_BPS: u32 = 2_500;
+
     /// The sum of two counts.
     #[must_use]
     pub const fn plus(self, other: Abandoned) -> Abandoned {
         Abandoned { growths: self.growths + other.growths, bytes: self.bytes + other.bytes }
+    }
+
+    /// Fraction of `peak_bytes` abandoned by non-top growths/shrinks in basis points
+    /// (`0..=10_000`), or `0` when `peak_bytes == 0`.
+    #[must_use]
+    pub const fn waste_bps(self, peak_bytes: usize) -> u32 {
+        if peak_bytes == 0 || self.bytes == 0 {
+            return 0;
+        }
+        let peak = peak_bytes as u128;
+        let bps = (self.bytes as u128).saturating_mul(10_000) / peak;
+        if bps > 10_000 { 10_000 } else { bps as u32 }
+    }
+
+    /// Whether abandoned reallocation bytes crossed the high-waste threshold (`>= 256 KiB` and
+    /// `>= 25%` of `peak_bytes`), signaling interleaved `Vec<_, &Frame>` growth that should use
+    /// `FrameTable` or pre-reserved capacity.
+    #[must_use]
+    pub const fn is_high_waste(self, peak_bytes: usize) -> bool {
+        self.bytes >= Self::HIGH_WASTE_MIN_BYTES && self.waste_bps(peak_bytes) >= Self::HIGH_WASTE_BPS
     }
 }
 
@@ -77,9 +104,11 @@ pub fn abandoned_on_thread() -> Abandoned {
     ON_THREAD.try_with(Cell::get).unwrap_or_default()
 }
 
-/// A frame was reset, or its task ended, having abandoned `abandoned`.
-pub(super) fn report(abandoned: Abandoned) {
+/// A frame of `tag` was reset, or its task ended, having abandoned `abandoned`: adds to this
+/// thread's counter and to `tag`'s process-wide telemetry counters ([`crate::tag::Counters`]).
+pub(super) fn report(tag: crate::Tag, abandoned: Abandoned) {
     if abandoned.growths != 0 {
+        crate::tag::frame_abandoned(tag, abandoned.growths, abandoned.bytes);
         // A thread being torn down has no sum left to add to.
         _ = ON_THREAD.try_with(|it| it.set(it.get().plus(abandoned)));
     }
@@ -116,6 +145,20 @@ impl Frame {
     /// What growth abandoned in this frame since its last reset ([`Abandoned`]).
     pub fn abandoned(&self) -> Abandoned {
         Abandoned { growths: self.abandons.get(), bytes: self.abandoned.get() }
+    }
+
+    /// Fraction of this frame's peak bytes abandoned by non-top growths/shrinks, in basis points
+    /// (`0..=10_000`).
+    #[inline]
+    pub fn waste_bps(&self) -> u32 {
+        self.abandoned().waste_bps(self.peak())
+    }
+
+    /// Whether this frame exhibits high bump-arena reallocation waste (`>= 256 KiB` and `>= 25%`
+    /// of peak bytes abandoned).
+    #[inline]
+    pub fn has_high_waste(&self) -> bool {
+        self.abandoned().is_high_waste(self.peak())
     }
 
     /// A block of `bytes` bytes was moved by `grow` or `shrink` and its old bytes stay taken.

@@ -27,10 +27,15 @@ use crate::{MemError, Region, Tag};
 /// Column numbers, so a [`Block`] fills only the column that claimed it; never reused.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// 128-byte cache-line padded counter so concurrent `push`/`claim` RMWs on `claimed` never
+/// false-share with lock-free reader loads of `ready.committed()` (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 pub struct Column<T> {
     values: Region,
     ready: Region,
-    claimed: AtomicUsize,
+    claimed: Padded<AtomicUsize>,
     max: usize,
     id: u64,
     _owns: PhantomData<T>,
@@ -88,7 +93,7 @@ impl<T> Column<T> {
         Ok(Column {
             values: Region::reserve_huge(bytes, tag)?,
             ready: Region::reserve(max.max(1), tag)?,
-            claimed: AtomicUsize::new(0),
+            claimed: Padded(AtomicUsize::new(0)),
             max,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             _owns: PhantomData,
@@ -102,7 +107,7 @@ impl<T> Column<T> {
     /// Indices claimed so far; a pusher between its claim and its publish has one of them, not
     /// yet readable. Indices of claimed blocks count whether filled or not.
     pub fn len(&self) -> usize {
-        self.claimed.load(Ordering::Relaxed).min(self.max)
+        self.claimed.0.load(Ordering::Relaxed).min(self.max)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -120,10 +125,10 @@ impl<T> Column<T> {
 
     /// Appends `value`; returns its index, readable by every thread from now on.
     pub fn push(&self, value: T) -> Result<u32, MemError> {
-        let index = self.claimed.fetch_add(1, Ordering::Relaxed);
+        let index = self.claimed.0.fetch_add(1, Ordering::Relaxed);
         if index >= self.max {
-            self.claimed.fetch_min(self.max, Ordering::Relaxed);
-            return Err(self.exhausted(index + 1));
+            self.claimed.0.fetch_min(self.max, Ordering::Relaxed);
+            return Err(self.exhausted(index.saturating_add(1)));
         }
         self.publish(index, value)
     }
@@ -133,9 +138,9 @@ impl<T> Column<T> {
     /// block, not once a value. An index of a block never filled stays unreadable.
     pub fn claim(&self, count: u32) -> Result<Block, MemError> {
         let count = count as usize;
-        let start = self.claimed.fetch_add(count, Ordering::Relaxed);
+        let start = self.claimed.0.fetch_add(count, Ordering::Relaxed);
         let Some(end) = start.checked_add(count).filter(|&end| end <= self.max) else {
-            self.claimed.fetch_min(self.max, Ordering::Relaxed);
+            self.claimed.0.fetch_min(self.max, Ordering::Relaxed);
             return Err(self.exhausted(start.saturating_add(count)));
         };
         Ok(Block { column: self.id, next: start as u32, end: end as u32 })

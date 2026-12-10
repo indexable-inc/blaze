@@ -96,7 +96,6 @@ fn committed_said() {
 
 /// macOS's malloc zones, asked what they hold (public API, `<malloc/malloc.h>`).
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
 mod zones {
     /// `malloc_statistics_t`.
     #[repr(C)]
@@ -108,6 +107,8 @@ mod zones {
         size_allocated: usize,
     }
 
+    // SAFETY: `malloc_zone_statistics` is a public libSystem C ABI symbol declared in
+    // `<malloc/malloc.h>` with signature `void(malloc_zone_t *, malloc_statistics_t *)`.
     unsafe extern "C" {
         /// `void malloc_zone_statistics(malloc_zone_t *zone, malloc_statistics_t *stats)`: with
         /// a null zone, every zone's summed.
@@ -131,7 +132,6 @@ mod zones {
 // relaxed atomics (`tag::heap_moved`,
 // `tag::heap_churned`, `tag::heap_committed_by`'s once-cell store of a `fn` pointer, which
 // allocates nothing). Nothing here allocates, so no call reenters the allocator.
-#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for Counted {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller upholds `alloc`'s contract for `layout`.

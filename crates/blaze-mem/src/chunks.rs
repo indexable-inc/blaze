@@ -255,28 +255,32 @@ pub(crate) fn coalesce_chunk_ranges(
     range_count + 1
 }
 
+/// 128-byte cache-line padded wrapper isolating hot shared `Space` atomics across cores (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 struct Space<const N: usize = SEGMENTS> {
     segments: Segments<N>,
     links: LinkTable,
-    carved: AtomicU32,
+    carved: Padded<AtomicU32>,
     /// Chunks given back, their pages resident: at most `most`, about.
     warm: Stack,
     /// How many chunks are on `warm`, or about to be: counted up before a push and down after a
     /// pop, so never less than what the stack holds.
-    warm_count: AtomicU32,
+    warm_count: Padded<AtomicU32>,
     /// The warm chunks kept after a trim (scaled via [`warm_bounds_for_cpus`]), and past which a
     /// give trims; a test's own space, smaller.
     keep: u32,
     most: u32,
     /// Single-trimmer gate: at most one thread purges warm chunks of this space at a time so
     /// concurrent spills never race into redundant `madvise` storms.
-    trimming: AtomicBool,
+    trimming: Padded<AtomicBool>,
     /// Chunks [`trim`] purged: committed, their pages given to the kernel. Only a chunk whose
     /// purge gave its pages back is here; one the kernel kept stays on `warm`.
     cold: Stack,
     /// How many chunks are on `cold`, or about to be: counted up before a push and down after a
     /// pop, as `warm_count` is. Their bytes are committed but not resident ([`cached`]).
-    cold_count: AtomicU32,
+    cold_count: Padded<AtomicU32>,
 }
 
 /// Each place's space once made. A refused one is not kept: that take returns the typed
@@ -423,14 +427,14 @@ fn space(place: usize) -> Result<&'static Space, MemError> {
         LinkTable::new(COUNT, Tag::Chunks).map(|links| Space {
             segments,
             links,
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep,
             most,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         })
     }))
 }
@@ -598,10 +602,10 @@ pub(crate) fn take(owner: Tag) -> Result<Chunk, MemError> {
 
 #[cold]
 fn carve<const N: usize>(space: &Space<N>) -> Result<u32, MemError> {
-    let local = space.carved.fetch_add(1, Ordering::Relaxed);
+    let local = space.carved.0.fetch_add(1, Ordering::Relaxed);
     let count = space.segments.count;
     if local >= count {
-        space.carved.store(count, Ordering::Relaxed);
+        space.carved.0.store(count, Ordering::Relaxed);
         return Err(MemError::Exhausted {
             tag: space.segments.tag,
             reserved: idx(count) * CHUNK,
@@ -678,53 +682,55 @@ pub(crate) fn give(chunk: Chunk, owner: Tag) {
 /// Chunks [`give_all`] moves to a space at once.
 pub(crate) const GIVE_RUN: usize = 64;
 
-/// As [`give`] for every chunk of `chunks` (at most [`GIVE_RUN`] of them): fills any free slots
-/// in this thread's lock-free magazine for matching places, and pushes the rest of each place's
-/// run back to its space with one compare-and-swap, its bytes counted with one transfer.
+/// As [`give`] for every chunk of `chunks`: processes in batches of at most [`GIVE_RUN`], fills
+/// any free slots in this thread's lock-free magazine for matching places, and pushes the rest of
+/// each place's run back to its space with one compare-and-swap, its bytes counted with one
+/// transfer.
 pub(crate) fn give_all(chunks: &[u32], owner: Tag) {
-    debug_assert!(chunks.len() <= GIVE_RUN);
     let mut locals = [0u32; GIVE_RUN];
-    let mut rest = chunks;
-    while let Some(&first) = rest.first() {
-        let place = place_of(first);
-        let mut run = 0;
-        while let Some((&c, tail)) = rest.split_first() {
-            if place_of(c) != place {
-                break;
-            }
-            if let Some(slot) = locals.get_mut(run) {
-                *slot = local_of(c);
-            }
-            run += 1;
-            rest = tail;
-        }
-        tag::transfer(owner, Tag::Chunks, run * CHUNK);
-        let kept_in_mag = THREAD_MAG
-            .try_with(|cell| {
-                // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
-                let mag = unsafe { &mut *cell.mag.get() };
-                let len = usize::from(mag.len);
-                if len == 0 {
-                    mag.place = place.narrow_or_stop::<u8>();
+    for batch in chunks.chunks(GIVE_RUN) {
+        let mut rest = batch;
+        while let Some(&first) = rest.first() {
+            let place = place_of(first);
+            let mut run = 0;
+            while let Some((&c, tail)) = rest.split_first() {
+                if place_of(c) != place {
+                    break;
                 }
-                if usize::from(mag.place) == place && len < MAG_CAP {
-                    let take_n = (MAG_CAP - len).min(run);
-                    if let (Some(dsts), Some(srcs)) =
-                        (mag.chunks.get_mut(len..len + take_n), locals.get(..take_n))
-                    {
-                        for (dst, &src) in dsts.iter_mut().zip(srcs.iter()) {
-                            *dst = index(place, src);
-                        }
+                if let Some(slot) = locals.get_mut(run) {
+                    *slot = local_of(c);
+                }
+                run += 1;
+                rest = tail;
+            }
+            tag::transfer(owner, Tag::Chunks, run * CHUNK);
+            let kept_in_mag = THREAD_MAG
+                .try_with(|cell| {
+                    // SAFETY: `THREAD_MAG` is thread-local and this closure performs no re-entrant calls.
+                    let mag = unsafe { &mut *cell.mag.get() };
+                    let len = usize::from(mag.len);
+                    if len == 0 {
+                        mag.place = place.narrow_or_stop::<u8>();
                     }
-                    mag.len = (len + take_n).narrow_or_stop::<u8>();
-                    return take_n;
+                    if usize::from(mag.place) == place && len < MAG_CAP {
+                        let take_n = (MAG_CAP - len).min(run);
+                        if let (Some(dsts), Some(srcs)) =
+                            (mag.chunks.get_mut(len..len + take_n), locals.get(..take_n))
+                        {
+                            for (dst, &src) in dsts.iter_mut().zip(srcs.iter()) {
+                                *dst = index(place, src);
+                            }
+                        }
+                        mag.len = (len + take_n).narrow_or_stop::<u8>();
+                        return take_n;
+                    }
+                    0
+                })
+                .unwrap_or(0);
+            if kept_in_mag < run {
+                if let Some(slice) = locals.get(kept_in_mag..run) {
+                    made(place).give(slice);
                 }
-                0
-            })
-            .unwrap_or(0);
-        if kept_in_mag < run {
-            if let Some(slice) = locals.get(kept_in_mag..run) {
-                made(place).give(slice);
             }
         }
     }
@@ -743,28 +749,30 @@ pub(crate) fn give_cold(chunk: Chunk, owner: Tag) {
     space.purge_cold(local_of(chunk));
 }
 
-/// As [`give_cold`] for every chunk of `chunks` (at most [`GIVE_RUN`] of them): sorts and
-/// coalesces contiguous chunk indices per place/segment into [`Region::purge_batch`] calls.
+/// As [`give_cold`] for every chunk of `chunks`: processes in batches of at most [`GIVE_RUN`],
+/// sorting and coalescing contiguous chunk indices per place/segment into [`Region::purge_batch`]
+/// calls.
 pub(crate) fn give_cold_all(chunks: &[u32], owner: Tag) {
-    debug_assert!(chunks.len() <= GIVE_RUN);
     let mut locals = [0u32; GIVE_RUN];
-    let mut rest = chunks;
-    while let Some(&first) = rest.first() {
-        let place = place_of(first);
-        let mut run = 0;
-        while let Some((&c, tail)) = rest.split_first() {
-            if place_of(c) != place {
-                break;
+    for batch in chunks.chunks(GIVE_RUN) {
+        let mut rest = batch;
+        while let Some(&first) = rest.first() {
+            let place = place_of(first);
+            let mut run = 0;
+            while let Some((&c, tail)) = rest.split_first() {
+                if place_of(c) != place {
+                    break;
+                }
+                if let Some(slot) = locals.get_mut(run) {
+                    *slot = local_of(c);
+                }
+                run += 1;
+                rest = tail;
             }
-            if let Some(slot) = locals.get_mut(run) {
-                *slot = local_of(c);
+            tag::transfer(owner, Tag::Chunks, run * CHUNK);
+            if let Some(slice) = locals.get_mut(..run) {
+                made(place).purge_batch_locals(slice);
             }
-            run += 1;
-            rest = tail;
-        }
-        tag::transfer(owner, Tag::Chunks, run * CHUNK);
-        if let Some(slice) = locals.get_mut(..run) {
-            made(place).purge_batch_locals(slice);
         }
     }
 }
@@ -832,14 +840,14 @@ impl Drop for TrimGuard<'_> {
 
 impl<const N: usize> Space<N> {
     fn carved_bytes(&self) -> usize {
-        idx(self.carved.load(Ordering::Relaxed).min(COUNT)) * CHUNK
+        idx(self.carved.0.load(Ordering::Relaxed).min(COUNT)) * CHUNK
     }
 
     /// This space's part of [`cached`].
     fn cached(&self) -> Cached {
         Cached {
-            warm: u64::from(self.warm_count.load(Ordering::Relaxed)) * CHUNK.widen_to::<u64>(),
-            cold: u64::from(self.cold_count.load(Ordering::Relaxed)) * CHUNK.widen_to::<u64>(),
+            warm: u64::from(self.warm_count.0.load(Ordering::Relaxed)) * CHUNK.widen_to::<u64>(),
+            cold: u64::from(self.cold_count.0.load(Ordering::Relaxed)) * CHUNK.widen_to::<u64>(),
         }
     }
 
@@ -847,7 +855,7 @@ impl<const N: usize> Space<N> {
     fn take_warm_batch(&self, out: &mut [u32]) -> usize {
         let n = self.warm.pop_some(&self.links, out);
         if n > 0 {
-            self.warm_count.fetch_sub(n.narrow_or_stop::<u32>(), Ordering::Relaxed);
+            self.warm_count.0.fetch_sub(n.narrow_or_stop::<u32>(), Ordering::Relaxed);
         }
         n
     }
@@ -860,7 +868,7 @@ impl<const N: usize> Space<N> {
                     self.cold.push(local, &self.links);
                     return Err(error);
                 }
-                self.cold_count.fetch_sub(1, Ordering::Relaxed);
+                self.cold_count.0.fetch_sub(1, Ordering::Relaxed);
                 Ok(local)
             }
             None => carve(self),
@@ -872,7 +880,7 @@ impl<const N: usize> Space<N> {
     #[cfg(all(test, not(blaze_check)))]
     fn take(&self) -> Result<u32, MemError> {
         if let Some(local) = self.warm.pop(&self.links) {
-            self.warm_count.fetch_sub(1, Ordering::Relaxed);
+            self.warm_count.0.fetch_sub(1, Ordering::Relaxed);
             return Ok(local);
         }
         self.take_cold_or_carve()
@@ -884,7 +892,7 @@ impl<const N: usize> Space<N> {
             return;
         }
         let given = locals.len().narrow_or_stop::<u32>();
-        self.warm_count.fetch_add(given, Ordering::Relaxed);
+        self.warm_count.0.fetch_add(given, Ordering::Relaxed);
         self.warm.push_all(locals, &self.links);
     }
 
@@ -895,7 +903,7 @@ impl<const N: usize> Space<N> {
             return;
         }
         let given = locals.len().narrow_or_stop::<u32>();
-        let now = self.warm_count.fetch_add(given, Ordering::Relaxed) + given;
+        let now = self.warm_count.0.fetch_add(given, Ordering::Relaxed) + given;
         self.warm.push_all(locals, &self.links);
         self.trim_past_most(now);
     }
@@ -913,27 +921,41 @@ impl<const N: usize> Space<N> {
     fn try_trim_to(&self, keep: u32) -> usize {
         if self
             .trimming
+            .0
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             return 0;
         }
-        let _guard = TrimGuard(&self.trimming);
+        let _guard = TrimGuard(&self.trimming.0);
         self.trim_locked(keep)
     }
 
     /// Purges warm chunks to the cold stack until `keep` are left (or the stack is empty, or
-    /// the kernel keeps a batch's pages), waiting for any in-flight trimmer so explicit [`trim`]
-    /// always honors `keep`. Returns how many chunks it purged.
+    /// the kernel keeps a batch's pages), waiting for any in-flight trimmer via test-and-test-and-set
+    /// spin-then-yield so explicit [`trim`] honors `keep` without cache-line RMW storms or
+    /// starving the active trimmer. Returns how many chunks it purged.
     fn trim_to(&self, keep: u32) -> usize {
-        while self
-            .trimming
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
+        loop {
+            if self
+                .trimming
+                .0
+                .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+            let mut spins = 0u32;
+            while self.trimming.0.load(Ordering::Relaxed) {
+                if spins < 64 {
+                    spins += 1;
+                    core::hint::spin_loop();
+                } else {
+                    blaze_own::spin::Yield::yield_now(&crate::sync::OsYield);
+                }
+            }
         }
-        let _guard = TrimGuard(&self.trimming);
+        let _guard = TrimGuard(&self.trimming.0);
         self.trim_locked(keep)
     }
 
@@ -941,7 +963,7 @@ impl<const N: usize> Space<N> {
         let mut batch = [0u32; PURGE_BATCH];
         let mut purged = 0usize;
         loop {
-            let warm = self.warm_count.load(Ordering::Relaxed);
+            let warm = self.warm_count.0.load(Ordering::Relaxed);
             if warm <= keep {
                 break;
             }
@@ -953,7 +975,7 @@ impl<const N: usize> Space<N> {
             if popped == 0 {
                 break;
             }
-            self.warm_count.fetch_sub(popped.narrow_or_stop::<u32>(), Ordering::Relaxed);
+            self.warm_count.0.fetch_sub(popped.narrow_or_stop::<u32>(), Ordering::Relaxed);
             let done = match batch.get_mut(..popped) {
                 Some(slice) => self.purge_batch_locals(slice),
                 None => 0,
@@ -993,16 +1015,20 @@ impl<const N: usize> Space<N> {
             // so no thread holds it or reads its contents before writing them after `reuse`.
             let range_slice = ranges.get(..range_count).unwrap_or(&[]);
             let given = unsafe { self.segments.purge_batch(segment, range_slice) };
+            // `seg_locals` is ascending, so `purge_batch` purges an exact prefix; `div_ceil`
+            // conservatively classifies any partially purged chunk as cold (ensuring `reuse`).
             let purged_chunks = given.div_ceil(CHUNK).min(seg_locals.len());
             let (purged_slice, kept_slice) = seg_locals.split_at(purged_chunks);
             if !purged_slice.is_empty() {
                 self.cold_count
+                    .0
                     .fetch_add(purged_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
                 self.cold.push_all(purged_slice, &self.links);
                 total_purged += purged_slice.len();
             }
             if !kept_slice.is_empty() {
                 self.warm_count
+                    .0
                     .fetch_add(kept_slice.len().narrow_or_stop::<u32>(), Ordering::Relaxed);
                 self.warm.push_all(kept_slice, &self.links);
             }
@@ -1035,11 +1061,11 @@ impl<const N: usize> Space<N> {
             "a purge of a {CHUNK}-byte chunk gave back {given} bytes"
         );
         if given == 0 {
-            self.warm_count.fetch_add(1, Ordering::Relaxed);
+            self.warm_count.0.fetch_add(1, Ordering::Relaxed);
             self.warm.push(local, &self.links);
             return false;
         }
-        self.cold_count.fetch_add(1, Ordering::Relaxed);
+        self.cold_count.0.fetch_add(1, Ordering::Relaxed);
         self.cold.push(local, &self.links);
         true
     }
@@ -1062,14 +1088,14 @@ pub(crate) mod test_support {
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
             links: LinkTable::new(CHUNKS, Tag::Solver).expect("sim links"),
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep: 4,
             most: 8,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         };
         let mut mags = [const { ChunkMagazine::empty() }; WORKERS];
         let mut held: [Vec<u32>; WORKERS] = core::array::from_fn(|_| Vec::new());
@@ -1078,9 +1104,9 @@ pub(crate) mod test_support {
         let check_counts = |mags: &[ChunkMagazine; WORKERS], held: &[Vec<u32>; WORKERS]| {
             let held_n: usize = held.iter().map(Vec::len).sum();
             let mag_n: usize = mags.iter().map(|m| usize::from(m.len)).sum();
-            let warm_n = space.warm_count.load(Ordering::Relaxed) as usize;
-            let cold_n = space.cold_count.load(Ordering::Relaxed) as usize;
-            let carved_n = space.carved.load(Ordering::Relaxed) as usize;
+            let warm_n = space.warm_count.0.load(Ordering::Relaxed) as usize;
+            let cold_n = space.cold_count.0.load(Ordering::Relaxed) as usize;
+            let carved_n = space.carved.0.load(Ordering::Relaxed) as usize;
             assert_eq!(
                 held_n + mag_n + warm_n + cold_n,
                 carved_n,
@@ -1169,16 +1195,16 @@ pub(crate) mod test_support {
             }
         }
         check_counts(&mags, &held);
-        let carved = space.carved.load(Ordering::Relaxed);
+        let carved = space.carved.0.load(Ordering::Relaxed);
         assert!(carved > 0, "simulation exercised chunk carving");
         let _ = space.trim_to(0);
-        assert_eq!(space.warm_count.load(Ordering::Relaxed), 0);
-        assert_eq!(space.cold_count.load(Ordering::Relaxed), carved);
+        assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
+        assert_eq!(space.cold_count.0.load(Ordering::Relaxed), carved);
         let mut recovered: Vec<u32> =
             (0..carved).map(|_| space.take().expect("every carved chunk is recoverable")).collect();
-        assert_eq!(space.carved.load(Ordering::Relaxed), carved, "no extra chunks carved");
-        assert_eq!(space.warm_count.load(Ordering::Relaxed), 0);
-        assert_eq!(space.cold_count.load(Ordering::Relaxed), 0);
+        assert_eq!(space.carved.0.load(Ordering::Relaxed), carved, "no extra chunks carved");
+        assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
+        assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
         recovered.sort_unstable();
         let expected: Vec<u32> = (0..carved).collect();
         assert_eq!(recovered, expected, "every chunk 0..{carved} accounted for exactly once");
@@ -1192,23 +1218,23 @@ pub(crate) mod test_support {
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
             links: LinkTable::new(CHUNKS, Tag::Solver).expect("links"),
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep: 4,
             most: 8,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         };
         let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("carved chunk")).collect();
-        assert_eq!(space.carved.load(Ordering::Relaxed), CHUNKS);
+        assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
 
         // Single-trimmer gate: while `trimming` is held, `try_trim_to` returns 0 immediately.
         space.give_warm_no_trim(&taken[..12]);
-        space.trimming.store(true, Ordering::Release);
+        space.trimming.0.store(true, Ordering::Release);
         assert_eq!(space.try_trim_to(space.keep), 0, "busy trimmer skips redundant trim");
-        space.trimming.store(false, Ordering::Release);
+        space.trimming.0.store(false, Ordering::Release);
 
         // Scrambled give pushes warm past `most`: `trim_past_most` sorts, coalesces, and purges
         // down to `keep = 4` in a single batch (`24 - 4 = 20` chunks purged).
@@ -1219,8 +1245,8 @@ pub(crate) mod test_support {
         space.give(&rest);
         let after_other =
             blaze_meter::Meter::now().cells.calls[blaze_meter::Call::Other as usize];
-        assert_eq!(space.warm_count.load(Ordering::Relaxed), 4);
-        assert_eq!(space.cold_count.load(Ordering::Relaxed), CHUNKS - 4);
+        assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 4);
+        assert_eq!(space.cold_count.0.load(Ordering::Relaxed), CHUNKS - 4);
         // 20 contiguous chunks sorted and coalesced into at most a couple of purge syscalls
         // (far fewer than 20 per-chunk madvise calls).
         let purge_calls = after_other - before_other;
@@ -1232,9 +1258,9 @@ pub(crate) mod test_support {
         // Every chunk is recovered intact with zero extra carving.
         let mut recovered: Vec<u32> =
             (0..CHUNKS).map(|_| space.take().expect("recovered chunk")).collect();
-        assert_eq!(space.carved.load(Ordering::Relaxed), CHUNKS);
-        assert_eq!(space.warm_count.load(Ordering::Relaxed), 0);
-        assert_eq!(space.cold_count.load(Ordering::Relaxed), 0);
+        assert_eq!(space.carved.0.load(Ordering::Relaxed), CHUNKS);
+        assert_eq!(space.warm_count.0.load(Ordering::Relaxed), 0);
+        assert_eq!(space.cold_count.0.load(Ordering::Relaxed), 0);
         recovered.sort_unstable();
         assert_eq!(recovered, taken);
     }
@@ -1255,16 +1281,16 @@ mod tests {
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
             links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep: 2,
             most: 4,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         };
-        let warm = || space.warm_count.load(Ordering::Relaxed);
+        let warm = || space.warm_count.0.load(Ordering::Relaxed);
         let taken: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
         let mut seen = Vec::new();
         for &local in &taken {
@@ -1276,7 +1302,7 @@ mod tests {
             [1, 2, 3, 4, 2, 3, 4, 2],
             "one at a time: up to most, then trimmed to keep"
         );
-        let cold = || space.cold_count.load(Ordering::Relaxed);
+        let cold = || space.cold_count.0.load(Ordering::Relaxed);
         assert_eq!(
             cold(),
             6,
@@ -1284,7 +1310,7 @@ mod tests {
         );
         let again: Vec<u32> = (0..CHUNKS).map(|_| space.take().expect("a chunk")).collect();
         assert_eq!(
-            space.carved.load(Ordering::Relaxed),
+            space.carved.0.load(Ordering::Relaxed),
             CHUNKS,
             "the purged chunks are taken again, none carved"
         );
@@ -1308,14 +1334,14 @@ mod tests {
         let space: Space<2> = Space {
             segments: Segments::<2>::new(PER, CHUNKS, None, Tag::Solver),
             links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep: 0,
             most: CHUNKS,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         };
         let reserved = || space.segments.regions.iter().filter(|slot| slot.get().is_some()).count();
         assert_eq!(reserved(), 0, "a space made reserves nothing");
@@ -1349,14 +1375,14 @@ mod tests {
         let space: Space<1> = Space {
             segments: Segments::<1>::new(CHUNKS, CHUNKS, None, Tag::Solver),
             links: LinkTable::new(CHUNKS, Tag::Solver).expect("its links"),
-            carved: AtomicU32::new(0),
+            carved: Padded(AtomicU32::new(0)),
             warm: Stack::new(),
-            warm_count: AtomicU32::new(0),
+            warm_count: Padded(AtomicU32::new(0)),
             keep: 0,
             most: CHUNKS,
-            trimming: AtomicBool::new(false),
+            trimming: Padded(AtomicBool::new(false)),
             cold: Stack::new(),
-            cold_count: AtomicU32::new(0),
+            cold_count: Padded(AtomicU32::new(0)),
         };
         let kept = space.take().expect("a chunk");
         let given = space.take().expect("a chunk");
@@ -1382,7 +1408,7 @@ mod tests {
             "then the cold one, made the process's again"
         );
         assert_eq!(space.cached(), Cached::default());
-        assert_eq!(space.carved.load(Ordering::Relaxed), 2, "both were taken again, none carved");
+        assert_eq!(space.carved.0.load(Ordering::Relaxed), 2, "both were taken again, none carved");
     }
 
     /// Chunks held in a thread's lock-free TLS magazine are automatically drained back to their

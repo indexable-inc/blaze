@@ -22,12 +22,17 @@ use core::{
 
 use crate::{MemError, Region, Tag, error::fail};
 
+/// 128-byte cache-line padded atomic wrapper preventing false sharing between lock-free reader
+/// loads of `len` and writer swaps of `writing` (rule 86).
+#[repr(align(128))]
+struct Padded<T>(T);
+
 pub struct AppendVec<T> {
     region: Region,
     /// Elements published: every one below it is written and never written again.
-    len: AtomicUsize,
+    len: Padded<AtomicUsize>,
     /// Set while an append runs, so a second writer at once stops instead of racing.
-    writing: AtomicBool,
+    writing: Padded<AtomicBool>,
     max: usize,
     _owns: PhantomData<T>,
 }
@@ -69,8 +74,8 @@ impl<T> AppendVec<T> {
     fn over(region: Region, max: usize) -> Result<AppendVec<T>, MemError> {
         Ok(AppendVec {
             region,
-            len: AtomicUsize::new(0),
-            writing: AtomicBool::new(false),
+            len: Padded(AtomicUsize::new(0)),
+            writing: Padded(AtomicBool::new(false)),
             max,
             _owns: PhantomData,
         })
@@ -87,7 +92,7 @@ impl<T> AppendVec<T> {
     /// Elements published.
     #[inline]
     pub fn len(&self) -> u32 {
-        self.len.load(Ordering::Acquire) as u32
+        self.len.0.load(Ordering::Acquire) as u32
     }
 
     pub fn is_empty(&self) -> bool {
@@ -100,7 +105,7 @@ impl<T> AppendVec<T> {
     #[track_caller]
     pub fn writer(&self) -> Writer<'_, T> {
         assert!(
-            !self.writing.swap(true, Ordering::Acquire),
+            !self.writing.0.swap(true, Ordering::Acquire),
             "two threads appended to one AppendVec at once; its appends must be serialized"
         );
         Writer { column: self }
@@ -151,7 +156,7 @@ impl<T> AppendVec<T> {
     /// The published elements.
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        let len = self.len.load(Ordering::Acquire);
+        let len = self.len.0.load(Ordering::Acquire);
         // SAFETY: the first `len` slots were written before the release store of `len` this
         // load synchronized with, are never written again through `&self`, and stay committed
         // for the column's life; the base is not null and aligned.
@@ -170,7 +175,7 @@ impl<T> AppendVec<T> {
 
     /// The elements, to change in place: `&mut self` says no reader is left.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
-        let len = *self.len.get_mut();
+        let len = *self.len.0.get_mut();
         // SAFETY: as for `as_slice`, and `&mut self` makes the borrow unique.
         unsafe { slice::from_raw_parts_mut(self.region.base().as_ptr().cast::<T>(), len) }
     }
@@ -188,7 +193,7 @@ impl<T> Writer<'_, T> {
         let column = self.column;
         // Only the writer changes `len`, and the flag's acquire ordered this after the last
         // writer's store.
-        let len = column.len.load(Ordering::Relaxed);
+        let len = column.len.0.load(Ordering::Relaxed);
         let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| {
             MemError::Exhausted {
                 tag: column.tag(),
@@ -213,7 +218,7 @@ impl<T> Writer<'_, T> {
 
     fn publish(&self, len: usize) {
         // Release: the values' bytes are seen by a reader that sees the length.
-        self.column.len.store(len, Ordering::Release);
+        self.column.len.0.store(len, Ordering::Release);
     }
 
     /// Appends `value` and returns its index, readable by every thread from now on.
@@ -296,7 +301,7 @@ impl<T> Writer<'_, T> {
 
 impl<T> Drop for Writer<'_, T> {
     fn drop(&mut self) {
-        self.column.writing.store(false, Ordering::Release);
+        self.column.writing.0.store(false, Ordering::Release);
     }
 }
 
