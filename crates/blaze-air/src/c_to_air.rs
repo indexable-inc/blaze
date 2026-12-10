@@ -197,8 +197,11 @@ fn compile_c_source_with_policy<'a, P: CSafetyPolicy>(
     with_brand(|brand| {
         let branded = BrandedAlloc::new(alloc, brand);
         let mut front = LinearGuard::new(AroFrontEnd::new(), |front: AroFrontEnd<'_>| front.free(&branded));
+        let Ok(unit_path) = RelPath::new("unit.c") else {
+            return Err(CCompileError::InvalidAst(NodeId::NONE));
+        };
         front.preprocess_and_parse(
-            &branded, LP64, options.dialect, Lang::C, RelPath::new("unit.c").expect("fixed relative path"), source,
+            &branded, LP64, options.dialect, Lang::C, unit_path, source,
         ).map_err(CCompileError::FrontEnd)?;
         compile_c_ast::<P>(front.ast(), front.preprocessor().interner(), options, alloc)
     })
@@ -256,7 +259,7 @@ fn compile_c_ast<'a, 'id, P: CSafetyPolicy>(
         return Err(unsupported(id, "inline assembly has no Stage B representation in the C AST"));
     }
 
-    let mut unit = CompiledCUnit { funcs: Vec::new_in(alloc), stats: CCompilationStats::default() };
+    let mut unit = CompiledCUnit { funcs: Vec::with_capacity_in(functions.len(), alloc), stats: CCompilationStats::default() };
     for function in &functions {
         let sfi_contract = (function.mode == CSafetyMode::LeanSfi).then_some(LeanSfiContract {
             policy: options.sfi_policy, zero_svc: true, x26_base_confined: true, feature_tag: SFI_FEATURES,
@@ -611,13 +614,14 @@ impl<'a> Function<'a> {
         let return_type = types.resolve(decl.ret_ty)?;
         let return_air = types.air(return_type)?;
         let returns_bounds = mode == CSafetyMode::CheckedPointers && return_air == Ty::PTR;
-        let mut abi = Vec::new_in(alloc);
-        let mut params = Vec::new_in(alloc);
+        let param_list = types.ast.list(decl.params);
+        let mut abi = Vec::with_capacity_in(param_list.len().saturating_mul(3).saturating_add(2), alloc);
+        let mut params = Vec::with_capacity_in(param_list.len(), alloc);
         if returns_bounds {
             // A checked pointer return writes its two bounds through caller-owned slots.
             abi.extend_from_slice(&[Param::of(Ty::PTR); 2]);
         }
-        for &node in types.ast.list(decl.params) {
+        for &node in param_list {
             let row = types.row(node)?;
             if row.flags != 0 {
                 return Err(unsupported(node, "variadic functions"));
@@ -1046,7 +1050,8 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
         self.b.begin(work);
         self.stmt(body)?;
         let body_open = self.jump_if_open(next);
-        let targets = core::mem::replace(&mut self.loop_targets, outer).expect("loop targets");
+        let targets = core::mem::replace(&mut self.loop_targets, outer)
+            .ok_or(CCompileError::InvalidAst(body))?;
         let next_reachable = body_open || targets.continued;
         if let Some(increment) = increment {
             self.b.begin(increment);
@@ -1449,9 +1454,13 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
         if args.len() != callee.params.len() {
             return Err(unsupported(row.id, "C argument count differs from the declaration"));
         }
-        let mut values = Vec::new_in(*self.callee_refs.allocator());
+        let mut values = Vec::with_capacity_in(
+            args.len().saturating_mul(3).saturating_add(2),
+            *self.callee_refs.allocator(),
+        );
         if callee.returns_bounds {
-            values.extend_from_slice(&self.call_bounds.expect("pointer-return call slots"));
+            let slots = self.call_bounds.ok_or(CCompileError::MissingProvenance)?;
+            values.extend_from_slice(&slots);
         }
         for (&arg, param) in args.iter().zip(&callee.params) {
             let value = self.expr(arg)?;
@@ -1472,7 +1481,7 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
         let sig = callee.signature(&mut self.b);
         let value = self.b.call(FLAGS, reference, sig, &values);
         let bounds = if callee.returns_bounds {
-            let [base, end] = self.call_bounds.expect("pointer-return call slots");
+            let [base, end] = self.call_bounds.ok_or(CCompileError::MissingProvenance)?;
             Some(Bounds {
                 base: self.b.load(Ty::PTR, FLAGS, base, 0, MemAttrs::aligned(3)),
                 end: self.b.load(Ty::PTR, FLAGS, end, 0, MemAttrs::aligned(3)),

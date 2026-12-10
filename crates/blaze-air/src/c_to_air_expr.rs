@@ -30,7 +30,26 @@ pub(super) fn compound_op(op: B) -> Option<B> {
         B::AndAssign => B::BitAnd,
         B::XorAssign => B::BitXor,
         B::OrAssign => B::BitOr,
-        _ => return None,
+        B::Mul
+        | B::Div
+        | B::Rem
+        | B::Add
+        | B::Sub
+        | B::Shl
+        | B::Shr
+        | B::Lt
+        | B::Le
+        | B::Gt
+        | B::Ge
+        | B::Eq
+        | B::Ne
+        | B::BitAnd
+        | B::BitXor
+        | B::BitOr
+        | B::LogAnd
+        | B::LogOr
+        | B::Assign
+        | B::Comma => return None,
     })
 }
 
@@ -42,7 +61,30 @@ fn comparison(op: B, signed: bool) -> Option<C> {
         B::Le => if signed { C::Sle } else { C::Ule },
         B::Gt => if signed { C::Sgt } else { C::Ugt },
         B::Ge => if signed { C::Sge } else { C::Uge },
-        _ => return None,
+        B::Mul
+        | B::Div
+        | B::Rem
+        | B::Add
+        | B::Sub
+        | B::Shl
+        | B::Shr
+        | B::BitAnd
+        | B::BitXor
+        | B::BitOr
+        | B::LogAnd
+        | B::LogOr
+        | B::Assign
+        | B::MulAssign
+        | B::DivAssign
+        | B::RemAssign
+        | B::AddAssign
+        | B::SubAssign
+        | B::ShlAssign
+        | B::ShrAssign
+        | B::AndAssign
+        | B::XorAssign
+        | B::OrAssign
+        | B::Comma => return None,
     })
 }
 
@@ -50,7 +92,7 @@ fn integer(ty: Type) -> Option<(u32, bool)> {
     match ty {
         Type::Bool => Some((8, false)),
         Type::Int { bits, signed } => Some((bits, signed)),
-        _ => None,
+        Type::Void | Type::Pointer(_) | Type::Array(_, _) | Type::Record(_) => None,
     }
 }
 
@@ -147,7 +189,9 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
         let zero = match self.types.get(expr.ty) {
             Type::Pointer(_) => self.b.null(),
             Type::Int { .. } | Type::Bool => self.b.iconst(self.types.air(expr.ty)?, 0),
-            _ => return Err(unsupported(id, "a C condition requires a scalar")),
+            Type::Void | Type::Array(_, _) | Type::Record(_) => {
+                return Err(unsupported(id, "a C condition requires a scalar"));
+            }
         };
         Ok(self.b.icmp(C::Ne, expr.value, zero))
     }
@@ -433,7 +477,28 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
             B::BitAnd => Op::And,
             B::BitXor => Op::Xor,
             B::BitOr => Op::Or,
-            _ => return Err(unsupported(id, "unsupported C binary operator")),
+            B::Shl
+            | B::Shr
+            | B::Lt
+            | B::Le
+            | B::Gt
+            | B::Ge
+            | B::Eq
+            | B::Ne
+            | B::LogAnd
+            | B::LogOr
+            | B::Assign
+            | B::MulAssign
+            | B::DivAssign
+            | B::RemAssign
+            | B::AddAssign
+            | B::SubAssign
+            | B::ShlAssign
+            | B::ShrAssign
+            | B::AndAssign
+            | B::XorAssign
+            | B::OrAssign
+            | B::Comma => return Err(unsupported(id, "unsupported C binary operator")),
         };
         let value = if self.checked() && signed && matches!(op, B::Add | B::Sub | B::Mul) {
             let wide = Self::double_width(bits);
@@ -503,8 +568,36 @@ impl<'l, 's, 'id, 'a, P: CSafetyPolicy> Lower<'l, 's, 'id, 'a, P> {
         let b = self.cast(b, ty, id)?.value;
         let ir = match op {
             B::Shl => Op::Shl,
-            _ if signed => Op::Ashr,
-            _ => Op::Lshr,
+            B::Shr if signed => Op::Ashr,
+            B::Shr => Op::Lshr,
+            B::Mul
+            | B::Div
+            | B::Rem
+            | B::Add
+            | B::Sub
+            | B::Lt
+            | B::Le
+            | B::Gt
+            | B::Ge
+            | B::Eq
+            | B::Ne
+            | B::BitAnd
+            | B::BitXor
+            | B::BitOr
+            | B::LogAnd
+            | B::LogOr
+            | B::Assign
+            | B::MulAssign
+            | B::DivAssign
+            | B::RemAssign
+            | B::AddAssign
+            | B::SubAssign
+            | B::ShlAssign
+            | B::ShrAssign
+            | B::AndAssign
+            | B::XorAssign
+            | B::OrAssign
+            | B::Comma => return Err(unsupported(id, "unsupported C shift operator")),
         };
         let value = if self.checked() && signed && op == B::Shl {
             let zero = self.b.iconst(air, 0);

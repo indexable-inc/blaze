@@ -539,7 +539,13 @@ impl<A: Allocator> BorrowAir<A> {
                 f(Stmt(self.blocks[cancel.index()].start));
             }
             StmtKind::Return | StmtKind::Unreachable => {}
-            _ => f(Stmt(s.0 + 1)),
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::Drop(_)
+            | StmtKind::Activate(_)
+            | StmtKind::Mention(_) => f(Stmt(s.0 + 1)),
         }
     }
 
@@ -562,7 +568,13 @@ impl<A: Allocator> BorrowAir<A> {
                 f(cancel);
             }
             StmtKind::Return | StmtKind::Unreachable => {}
-            _ => {
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::Drop(_)
+            | StmtKind::Activate(_)
+            | StmtKind::Mention(_) => {
                 if let Some(&t) = self.stmt_block.get(range.end as usize) {
                     f(t);
                 }
@@ -589,7 +601,15 @@ impl<A: Allocator> BorrowAir<A> {
                 _ => None,
             },
             StmtKind::Return | StmtKind::Unreachable => None,
-            _ => (idx == 0).then(|| self.stmt_block.get(range.end as usize).copied()).flatten(),
+            StmtKind::Assign { .. }
+            | StmtKind::Call { .. }
+            | StmtKind::StorageLive(_)
+            | StmtKind::StorageDead(_)
+            | StmtKind::Drop(_)
+            | StmtKind::Activate(_)
+            | StmtKind::Mention(_) => {
+                (idx == 0).then(|| self.stmt_block.get(range.end as usize).copied()).flatten()
+            }
         }
     }
 
@@ -742,6 +762,8 @@ pub struct BorrowAirBuilder<A: Allocator + Copy> {
     next_sibling: Vec<u32, A>,
     /// True when `flow.local_origins` has received an out-of-order entry and needs sort+dedup at `finish`.
     local_origins_dirty: bool,
+    /// True when `flow.subsets` has received an out-of-order entry and needs stable sort by `Stmt` at `finish`.
+    subsets_dirty: bool,
     open: Option<Block>,
     error: Option<FlowError>,
 }
@@ -793,6 +815,7 @@ impl<A: Allocator + Copy> BorrowAirBuilder<A> {
             first_child,
             next_sibling,
             local_origins_dirty: false,
+            subsets_dirty: false,
             open: None,
             error: None,
         }
@@ -1038,11 +1061,9 @@ impl<A: Allocator + Copy> BorrowAirBuilder<A> {
         let edge = (stmt, from, into);
         let edges = &mut self.flow.subsets;
         if edges.last().is_some_and(|&(last, _, _)| last > stmt) {
-            let index = edges.partition_point(|&(at, _, _)| at <= stmt);
-            edges.insert_shift(index, edge);
-        } else {
-            edges.push(edge);
+            self.subsets_dirty = true;
         }
+        edges.push(edge);
     }
 
     pub fn goto(&mut self, b: Block, span: Span) -> Stmt {
@@ -1078,6 +1099,17 @@ impl<A: Allocator + Copy> BorrowAirBuilder<A> {
         }
         if let Some(b) = self.filled.iter().position(|f| !f) {
             return Err(FlowError::UnfilledBlock(Block(b as u32)));
+        }
+        if self.subsets_dirty {
+            let alloc = *self.flow.subsets.allocator();
+            let mut indexed = Vec::with_capacity_in(self.flow.subsets.len(), alloc);
+            for (seq, &(stmt, from, into)) in self.flow.subsets.iter().enumerate() {
+                indexed.push((stmt, seq, from, into));
+            }
+            indexed.sort_unstable_by_key(|&(stmt, seq, _, _)| (stmt, seq));
+            for (dst, (stmt, _, from, into)) in self.flow.subsets.iter_mut().zip(indexed.iter().copied()) {
+                *dst = (stmt, from, into);
+            }
         }
         if self.local_origins_dirty {
             self.flow.local_origins.sort_unstable();
@@ -1119,7 +1151,10 @@ pub fn from_stage_a<A: Allocator + Copy>(
     }?;
 
     let mut builder = BorrowAirBuilder::new_in((results + count) as u32, args as u32, alloc);
-    let mut origins = Vec::new_in(alloc);
+    let mut origins = Vec::with_capacity_in(
+        1 + func.params.len() + func.places.len() + func.tys.len(),
+        alloc,
+    );
     origins.push(None); // Return place. Stage A currently forbids capability returns.
     for (local, ty) in func
         .params
@@ -1139,6 +1174,10 @@ pub fn from_stage_a<A: Allocator + Copy>(
         origins.push(origin);
     }
 
+    builder.flow.blocks.reserve(func.block_starts.len());
+    builder.filled.reserve(func.block_starts.len());
+    builder.flow.stmts.reserve(count);
+    builder.flow.stmt_block.reserve(count);
     for _ in 0..func.block_starts.len() {
         builder.block();
     }

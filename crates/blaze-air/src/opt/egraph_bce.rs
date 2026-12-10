@@ -1092,8 +1092,8 @@ fn promote_enum_slot_tags<'a>(
     let mut values = guard_vec(with alloc = alloc { Vec::from_elem(NONE_U32, view.len()) }, alloc);
     let mut params = [NONE_U32; MAX_TAG_PHIS];
     let phis = &phis[..phi_count];
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(view.len() / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n + 8) }, alloc);
     for &b in &cfg.rpo {
         let block = Block(b);
         blocks[b as usize] = writer.begin_block(view.block_kind(block)).0;
@@ -5254,8 +5254,8 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
         with alloc = alloc { Vec::from_elem(NONE_U32, n_insts) },
         alloc,
     );
-    let mut val_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
-    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::new() }, alloc);
+    let mut val_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_insts / 4 + 8) }, alloc);
+    let mut blk_fixups = guard_vec(with alloc = alloc { Vec::with_capacity(n_blocks + 8) }, alloc);
 
     for &b_u32 in &cfg.rpo {
         let b = b_u32 as usize;

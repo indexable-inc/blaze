@@ -43,17 +43,64 @@ pub(super) fn produces(op: Op) -> bool {
 }
 
 pub(super) fn uses(op: Op, args: &[u32]) -> &[u32] {
-    if op.binary() {
-        return args;
-    }
     match op {
-        Op::Neg | Op::Not | Op::Read | Op::RawRead | Op::RefToRaw | Op::Return | Op::Branch | Op::ArrayRepeat => &args[..1],
-        Op::Store | Op::StorePlace => &args[1..],
-        Op::Write | Op::RawWrite | Op::ArrayAppend | Op::EnumAppend => args,
-        Op::Discriminant | Op::Payload | Op::CapabilityValue | Op::NewtypePack | Op::NewtypeField => &args[..1],
+        Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Rem
+        | Op::Eq
+        | Op::Ne
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Write
+        | Op::RawWrite
+        | Op::ArrayAppend
+        | Op::EnumAppend => args,
+        Op::Neg
+        | Op::Not
+        | Op::Read
+        | Op::RawRead
+        | Op::RefToRaw
+        | Op::Return
+        | Op::Branch
+        | Op::ArrayRepeat
+        | Op::Discriminant
+        | Op::Payload
+        | Op::CapabilityValue
+        | Op::NewtypePack
+        | Op::NewtypeField => &args[..1],
+        Op::Store | Op::StorePlace | Op::Index | Op::SetIndex | Op::Slice => &args[1..],
         Op::CallArg => &args[2..],
-        Op::Index | Op::SetIndex | Op::Slice => &args[1..],
-        _ => &[],
+        Op::Nop
+        | Op::Const
+        | Op::Param
+        | Op::Load
+        | Op::Address
+        | Op::Jump
+        | Op::Drop
+        | Op::Live
+        | Op::Dead
+        | Op::Take
+        | Op::ArrayEmpty
+        | Op::Len
+        | Op::RawAddress
+        | Op::UnsafeEnter
+        | Op::UnsafeExit
+        | Op::EnumStart
+        | Op::LoadPlace
+        | Op::BorrowPlace
+        | Op::DropPlace
+        | Op::StorageLive
+        | Op::StorageDead
+        | Op::MovePlace => &[],
     }
 }
 
@@ -63,7 +110,64 @@ fn successors<S>(f: &AirFunc<S>, inst: usize) -> impl Iterator<Item = usize> {
         Op::Return => (None, None),
         Op::Jump => (Some(a[0] as usize), None),
         Op::Branch => (Some(a[1] as usize), Some(a[2] as usize)),
-        _ => (Some(inst + 1), None),
+        Op::Nop
+        | Op::Const
+        | Op::Param
+        | Op::Add
+        | Op::Sub
+        | Op::Mul
+        | Op::Div
+        | Op::Rem
+        | Op::Eq
+        | Op::Ne
+        | Op::Lt
+        | Op::Le
+        | Op::Gt
+        | Op::Ge
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::Shl
+        | Op::Shr
+        | Op::Neg
+        | Op::Not
+        | Op::Load
+        | Op::Store
+        | Op::Address
+        | Op::Read
+        | Op::Write
+        | Op::Drop
+        | Op::Live
+        | Op::Dead
+        | Op::Take
+        | Op::ArrayEmpty
+        | Op::ArrayAppend
+        | Op::ArrayRepeat
+        | Op::Index
+        | Op::SetIndex
+        | Op::Slice
+        | Op::Len
+        | Op::RawAddress
+        | Op::RefToRaw
+        | Op::RawRead
+        | Op::RawWrite
+        | Op::UnsafeEnter
+        | Op::UnsafeExit
+        | Op::EnumStart
+        | Op::EnumAppend
+        | Op::Discriminant
+        | Op::Payload
+        | Op::CallArg
+        | Op::CapabilityValue
+        | Op::NewtypePack
+        | Op::NewtypeField
+        | Op::LoadPlace
+        | Op::StorePlace
+        | Op::BorrowPlace
+        | Op::DropPlace
+        | Op::StorageLive
+        | Op::StorageDead
+        | Op::MovePlace => (Some(inst + 1), None),
     };
     first.into_iter().chain(second)
 }
@@ -205,20 +309,34 @@ using alloc: Alloc<'_> {
             }
         }
         let bad_type = || Error::Type { inst: i };
-        if op.binary() {
-            let lhs = f.tys[a[0] as usize];
-            let rhs = f.tys[a[1] as usize];
-            let comparison = matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge);
-            let boolean = matches!(op, Op::Eq | Op::Ne | Op::BitAnd | Op::BitOr | Op::BitXor);
-            if lhs != rhs
-                || (!matches!(lhs, Ty::I64 | Ty::U64) && !(boolean && lhs == Ty::Bool))
-                || f.tys[i] != if comparison { Ty::Bool } else { lhs }
-            {
-                return Err(bad_type());
-            }
-            continue;
-        }
         match op {
+            Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Rem
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr => {
+                let lhs = f.tys[a[0] as usize];
+                let rhs = f.tys[a[1] as usize];
+                let comparison = matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge);
+                let boolean = matches!(op, Op::Eq | Op::Ne | Op::BitAnd | Op::BitOr | Op::BitXor);
+                if lhs != rhs
+                    || (!matches!(lhs, Ty::I64 | Ty::U64) && !(boolean && lhs == Ty::Bool))
+                    || f.tys[i] != if comparison { Ty::Bool } else { lhs }
+                {
+                    return Err(bad_type());
+                }
+            }
             Op::Const => {
                 let bits = u64::from(a[0]) | (u64::from(a[1]) << 32);
                 if !matches!(f.tys[i], Ty::I64 | Ty::U64)
@@ -296,12 +414,12 @@ using alloc: Alloc<'_> {
                 for value in if op == Op::Len { &a[1..1] } else if op == Op::Slice { &a[1..] } else { &a[1..2] } {
                     if !matches!(f.tys[*value as usize], Ty::I64 | Ty::U64) { return Err(bad_type()); }
                 }
-                match op {
-                    Op::Index if f.tys[i] != Ty::I64 => return Err(bad_type()),
-                    Op::SetIndex if f.tys[i] != Ty::Unit || f.tys[a[2] as usize] != Ty::I64 || place.ty == Ty::Slice => return Err(bad_type()),
-                    Op::Slice if !matches!(place.ty, Ty::Array(_)) || !matches!(f.tys[i], Ty::Slice | Ty::MutSlice) => return Err(bad_type()),
-                    Op::Len if f.tys[i] != Ty::U64 => return Err(bad_type()),
-                    _ => (),
+                if (op == Op::Index && f.tys[i] != Ty::I64)
+                    || (op == Op::SetIndex && (f.tys[i] != Ty::Unit || f.tys[a[2] as usize] != Ty::I64 || place.ty == Ty::Slice))
+                    || (op == Op::Slice && (!matches!(place.ty, Ty::Array(_)) || !matches!(f.tys[i], Ty::Slice | Ty::MutSlice)))
+                    || (op == Op::Len && f.tys[i] != Ty::U64)
+                {
+                    return Err(bad_type());
                 }
             }
             Op::RefToRaw => {
@@ -320,52 +438,37 @@ using alloc: Alloc<'_> {
                     return Err(bad_type());
                 }
             }
-            Op::Load
-            | Op::LoadPlace
-            | Op::Take
-            | Op::MovePlace
-            | Op::Store
-            | Op::StorePlace
-            | Op::Address
-            | Op::BorrowPlace
-            | Op::RawAddress
-            | Op::Drop
-            | Op::DropPlace
-            | Op::Live
-            | Op::StorageLive
-            | Op::Dead
-            | Op::StorageDead => {
+            Op::Load | Op::LoadPlace | Op::Take | Op::MovePlace => {
                 let place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
-                match op {
-                    Op::Load | Op::LoadPlace | Op::Take | Op::MovePlace => {
-                        if f.tys[i] != place.ty {
-                            return Err(bad_type());
-                        }
+                if f.tys[i] != place.ty {
+                    return Err(bad_type());
+                }
+            }
+            Op::Store | Op::StorePlace => {
+                let place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
+                if f.tys[i] != Ty::Unit || f.tys[a[1] as usize] != place.ty {
+                    return Err(bad_type());
+                }
+            }
+            Op::Address | Op::BorrowPlace | Op::RawAddress => {
+                let place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
+                let correct = if op == Op::RawAddress {
+                    place.ty == Ty::I64 && matches!(f.tys[i], Ty::RawConst | Ty::RawMut)
+                } else {
+                    match (place.ty, f.tys[i]) {
+                        (Ty::I64, Ty::SharedRef | Ty::MutRef) => true,
+                        (Ty::Newtype(base), Ty::SharedNewtypeRef(id) | Ty::MutNewtypeRef(id)) => base == id,
+                        _ => false,
                     }
-                    Op::Store | Op::StorePlace => {
-                        if f.tys[i] != Ty::Unit || f.tys[a[1] as usize] != place.ty {
-                            return Err(bad_type());
-                        }
-                    }
-                    Op::Address | Op::BorrowPlace | Op::RawAddress => {
-                        let correct = if op == Op::RawAddress {
-                            place.ty == Ty::I64 && matches!(f.tys[i], Ty::RawConst | Ty::RawMut)
-                        } else {
-                            match (place.ty, f.tys[i]) {
-                                (Ty::I64, Ty::SharedRef | Ty::MutRef) => true,
-                                (Ty::Newtype(base), Ty::SharedNewtypeRef(id) | Ty::MutNewtypeRef(id)) => base == id,
-                                _ => false,
-                            }
-                        };
-                        if !correct {
-                            return Err(bad_type());
-                        }
-                    }
-                    _ => {
-                        if f.tys[i] != Ty::Unit {
-                            return Err(bad_type());
-                        }
-                    }
+                };
+                if !correct {
+                    return Err(bad_type());
+                }
+            }
+            Op::Drop | Op::DropPlace | Op::Live | Op::StorageLive | Op::Dead | Op::StorageDead => {
+                let _place = f.places.get(a[0] as usize).ok_or_else(|| Error::Operand { inst: i })?;
+                if f.tys[i] != Ty::Unit {
+                    return Err(bad_type());
                 }
             }
             Op::Read | Op::RawRead => {
@@ -400,7 +503,6 @@ using alloc: Alloc<'_> {
                     return Err(bad_type());
                 }
             }
-            _ => return Err(Error::Stage { inst: i }),
         }
     }
     Ok(())
@@ -461,7 +563,62 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
                 Op::Load | Op::LoadPlace | Op::Take | Op::MovePlace if is_ref(f.tys[i]) => {
                     slot_origins[a[0] as usize]
                 }
-                _ => None,
+                Op::Load
+                | Op::LoadPlace
+                | Op::Take
+                | Op::MovePlace
+                | Op::CallArg
+                | Op::Nop
+                | Op::Const
+                | Op::Param
+                | Op::Add
+                | Op::Sub
+                | Op::Mul
+                | Op::Div
+                | Op::Rem
+                | Op::Eq
+                | Op::Ne
+                | Op::Lt
+                | Op::Le
+                | Op::Gt
+                | Op::Ge
+                | Op::BitAnd
+                | Op::BitOr
+                | Op::BitXor
+                | Op::Shl
+                | Op::Shr
+                | Op::Neg
+                | Op::Not
+                | Op::Store
+                | Op::StorePlace
+                | Op::Read
+                | Op::Write
+                | Op::Jump
+                | Op::Branch
+                | Op::Return
+                | Op::Drop
+                | Op::DropPlace
+                | Op::Live
+                | Op::StorageLive
+                | Op::Dead
+                | Op::StorageDead
+                | Op::ArrayEmpty
+                | Op::ArrayAppend
+                | Op::ArrayRepeat
+                | Op::Index
+                | Op::SetIndex
+                | Op::Len
+                | Op::RawRead
+                | Op::RawWrite
+                | Op::UnsafeEnter
+                | Op::UnsafeExit
+                | Op::EnumStart
+                | Op::EnumAppend
+                | Op::Discriminant
+                | Op::Payload
+                | Op::CapabilityValue
+                | Op::NewtypePack
+                | Op::NewtypeField => None,
             };
             if origin.is_some() && origins[i] != origin {
                 origins[i] = origin;
@@ -557,7 +714,7 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
         states.push(None);
     }
     let mut pending = scratch(Vec::from_slice(&[0usize]), alloc);
-    let mut loans = scratch(Vec::new(), alloc);
+    let mut loans = scratch(Vec::with_capacity(n), alloc);
     while let Some(i) = pending.pop() {
         let mut state = LinearGuard::new(
             states[i].as_ref().ok_or_else(|| Error::Operand { inst: i })?.clone_in(),
@@ -574,7 +731,65 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
                 state.unsafe_depth = state.unsafe_depth.checked_sub(1).ok_or_else(|| Error::Unsafe { inst: i })?;
             }
             Op::RawRead | Op::RawWrite if state.unsafe_depth == 0 => return Err(Error::Unsafe { inst: i }),
-            _ => (),
+            Op::RawRead
+            | Op::RawWrite
+            | Op::Nop
+            | Op::Const
+            | Op::Param
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Rem
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Neg
+            | Op::Not
+            | Op::Load
+            | Op::Store
+            | Op::Address
+            | Op::Read
+            | Op::Write
+            | Op::Jump
+            | Op::Branch
+            | Op::Return
+            | Op::Drop
+            | Op::Live
+            | Op::Dead
+            | Op::Take
+            | Op::ArrayEmpty
+            | Op::ArrayAppend
+            | Op::ArrayRepeat
+            | Op::Index
+            | Op::SetIndex
+            | Op::Slice
+            | Op::Len
+            | Op::RawAddress
+            | Op::RefToRaw
+            | Op::EnumStart
+            | Op::EnumAppend
+            | Op::Discriminant
+            | Op::Payload
+            | Op::CallArg
+            | Op::CapabilityValue
+            | Op::NewtypePack
+            | Op::NewtypeField
+            | Op::LoadPlace
+            | Op::StorePlace
+            | Op::BorrowPlace
+            | Op::DropPlace
+            | Op::StorageLive
+            | Op::StorageDead
+            | Op::MovePlace => (),
         }
         loans.clear();
         for (index, active) in live[i * width..(i + 1) * width].iter().copied().enumerate() {
@@ -608,7 +823,44 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
                     Some((f.operands(origin)[0], op == Op::SetIndex, Some(origin)))
                 } else { Some((a[0], op == Op::SetIndex, None)) }
             }
-            _ => None,
+            Op::Nop
+            | Op::Const
+            | Op::Param
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Rem
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Neg
+            | Op::Not
+            | Op::Jump
+            | Op::Branch
+            | Op::Return
+            | Op::ArrayEmpty
+            | Op::ArrayAppend
+            | Op::ArrayRepeat
+            | Op::RefToRaw
+            | Op::UnsafeEnter
+            | Op::UnsafeExit
+            | Op::EnumStart
+            | Op::EnumAppend
+            | Op::Discriminant
+            | Op::Payload
+            | Op::CallArg
+            | Op::CapabilityValue
+            | Op::NewtypePack
+            | Op::NewtypeField => None,
         };
         if let Some((place, exclusive, own_loan)) = access {
             for loan in loans.iter().copied() {
@@ -661,7 +913,57 @@ pub(crate) fn ownership<S>(f: &AirFunc<S>) -> Result<(), Error> using alloc: All
             Op::Drop | Op::DropPlace | Op::Dead | Op::StorageDead | Op::Take | Op::MovePlace => {
                 state.initialized[a[0] as usize] = false
             }
-            _ => (),
+            Op::Nop
+            | Op::Const
+            | Op::Param
+            | Op::Add
+            | Op::Sub
+            | Op::Mul
+            | Op::Div
+            | Op::Rem
+            | Op::Eq
+            | Op::Ne
+            | Op::Lt
+            | Op::Le
+            | Op::Gt
+            | Op::Ge
+            | Op::BitAnd
+            | Op::BitOr
+            | Op::BitXor
+            | Op::Shl
+            | Op::Shr
+            | Op::Neg
+            | Op::Not
+            | Op::Load
+            | Op::LoadPlace
+            | Op::Address
+            | Op::BorrowPlace
+            | Op::Read
+            | Op::Write
+            | Op::Jump
+            | Op::Branch
+            | Op::Return
+            | Op::ArrayEmpty
+            | Op::ArrayAppend
+            | Op::ArrayRepeat
+            | Op::Index
+            | Op::SetIndex
+            | Op::Slice
+            | Op::Len
+            | Op::RawAddress
+            | Op::RefToRaw
+            | Op::RawRead
+            | Op::RawWrite
+            | Op::UnsafeEnter
+            | Op::UnsafeExit
+            | Op::EnumStart
+            | Op::EnumAppend
+            | Op::Discriminant
+            | Op::Payload
+            | Op::CallArg
+            | Op::CapabilityValue
+            | Op::NewtypePack
+            | Op::NewtypeField => (),
         }
         for dest in successors(f, i) {
             let slot = &mut states[dest];
