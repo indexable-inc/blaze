@@ -1073,6 +1073,7 @@ name = "blaze-run"
 version = "0.0.0"
 dependencies = [
  "blaze-blake3",
+ "blaze-code",
  "blaze-format",
  "blaze-hash",
  "blaze-hex",
@@ -1426,7 +1427,6 @@ dependencies = [
  "blaze-ids",
  "blaze-lir",
  "blaze-own",
- "blaze-run",
 ]
 
 [[package]]

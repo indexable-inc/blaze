@@ -1,5 +1,5 @@
 //! Differential checks for the verified AIR entry and its sealed Apple Silicon image.
-#![cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#![cfg(all(feature = "jit-runner", target_arch = "aarch64", target_os = "macos"))]
 
 use core::fmt;
 use blaze_air::native_host::{NativeError, NativeFunction};

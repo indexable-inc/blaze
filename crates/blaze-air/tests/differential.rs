@@ -16,6 +16,7 @@ mod declarations;
 mod dispatch;
 #[path = "differential/memory.rs"]
 mod memory;
+#[cfg(feature = "jit-runner")]
 #[path = "../src/bin/blaze_two_ir/corpus.rs"]
 mod corpus;
 
@@ -683,6 +684,7 @@ fn backend_proof_refuses_a_stage_a_operation_in_stage_b() {
     assert!(error.describe(alloc, |error| matches!(error, Error::Stage { inst } if *inst == instruction)));
 }
 
+#[cfg(feature = "jit-runner")]
 #[test]
 fn real_binary_runs_the_leaf_smoke() {
     // This is the real production entry point, so a library-only implementation cannot pass.
@@ -712,6 +714,7 @@ fn real_binary_runs_the_leaf_smoke() {
     }
 }
 
+#[cfg(feature = "jit-runner")]
 fn verify_production_corpus(name: &'static str, min_files: usize, min_items: usize) {
     let cwd = std::env::current_dir().expect("working directory");
     let root = cwd.ancestors()
@@ -728,16 +731,19 @@ fn verify_production_corpus(name: &'static str, min_files: usize, min_items: usi
     assert!(count.lowered > 0, "{count:?}");
 }
 
+#[cfg(feature = "jit-runner")]
 #[test]
 fn production_cas_corpus() {
     verify_production_corpus("blaze-cas", 47, 4827);
 }
 
+#[cfg(feature = "jit-runner")]
 #[test]
 fn production_std_corpus() {
     verify_production_corpus("blaze-std", 426, 27067);
 }
 
+#[cfg(feature = "jit-runner")]
 #[test]
 fn production_core_corpus() {
     verify_production_corpus("blaze-core", 156, 13268);

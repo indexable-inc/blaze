@@ -14,7 +14,7 @@ use blaze_typeck::machine_check::{
     MachineCheckError, MachineFairnessSpec, MachineSpec, MachineStateSpec, MachineTransitionSpec,
     TransitionTarget, VerifiedMachine, check_machine_spec,
 };
-use bstd::machine::{FixedVec, HandleOp, HandleSlot, MAX_GRAPH_STATES, MAX_MINIMIZE_EDGES};
+use blaze_machine::{FixedVec, HandleOp, HandleSlot, MAX_GRAPH_STATES, MAX_MINIMIZE_EDGES};
 
 /// Default bounded cancellation cleanup step budget for lowered `machine` items.
 pub const DEFAULT_MACHINE_GRACE_STEPS: u32 = 16;

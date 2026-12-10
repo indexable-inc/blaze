@@ -49,6 +49,7 @@ pub mod parent;
 pub mod pgo_warmup;
 pub mod plan;
 pub mod postings;
+#[cfg(any(test, feature = "property-sim"))]
 pub mod property;
 pub mod registry;
 pub mod report;
@@ -94,15 +95,7 @@ impl SlotId {
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ThreadId(pub u64);
 
-/// What one instance is compiled from: its plan's key. Becomes `blaze_keyed::kind::Key<Instance>`
-/// (blaze-codegen's `InstanceKey` today).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct InstanceKey(pub [u8; 32]);
-
-/// A function body's code identity: what running it can depend on. A change to it is an edit of
-/// that body. Becomes hir-ty-identity's `CodeId` (`blaze_launch::CodeId` names it today).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct CodeId(pub [u8; 32]);
+pub use blaze_code::{CodeId, InstanceKey};
 
 /// A code record in the store, by its key: what the control thread reads, places and publishes.
 /// Becomes `blaze_keyed::kind::Key<CodeRecord>`.

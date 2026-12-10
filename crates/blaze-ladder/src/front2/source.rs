@@ -43,7 +43,6 @@ use blaze_scope::package_path::PackagePath;
 use blaze_scope::resolve::{Names, Place};
 use blaze_scope::task::{ItemText, MacroBody, MacroSrc, Variant};
 use blaze_surface::{CrateRootView, Def, Edition, ItemDetail, ItemIndex, ItemKind, Namespace, ScopeView, ThroughScratch};
-use bstd::sync::{Agree, AssumedPure, Memo, MemoOpts, MemoTryError};
 
 mod item_grain;
 
@@ -51,6 +50,58 @@ use super::index::ImplAt;
 use super::item_site::{MarksLost, marks_of_column};
 use crate::guarded::Covariant;
 use crate::seam::PositionGap;
+
+/// Single-threaded bounded memoization map in [`Records`]'s allocator (Rule 11, Rule 18).
+///
+/// Drops its `RefCell` borrow before invoking `compute` so re-entrant lookups on `&Records` never
+/// collide, and enforces `most` and fallible insertion (`try_insert`) so growth stays bounded.
+struct BoundedMemo<'n, K: core::hash::Hash + Eq, V: Copy> {
+    map: RefCell<Covariant<'n, Map<K, V>>>,
+    most: usize,
+    alloc: Alloc<'n>,
+}
+
+enum BoundedMemoTryError<E> {
+    Failed(E),
+    Memo,
+}
+
+impl<'n, K: core::hash::Hash + Eq, V: Copy> BoundedMemo<'n, K, V> {
+    fn new(most: usize, alloc: Alloc<'n>) -> Self {
+        Self { map: RefCell::new(Covariant::new(Map::new(), alloc)), most, alloc }
+    }
+
+    fn get(&self, key: &K) -> Option<V> {
+        self.map.borrow().get().0.get(key).copied()
+    }
+
+    fn get_or_compute(&self, key: K, compute: impl FnOnce(&K) -> V) -> Result<V, ()> {
+        match self.get_or_try_compute(key, |k| Ok::<V, core::convert::Infallible>(compute(k))) {
+            Ok(value) => Ok(value),
+            Err(BoundedMemoTryError::Memo) => Err(()),
+            Err(BoundedMemoTryError::Failed(never)) => match never {},
+        }
+    }
+
+    fn get_or_try_compute<E>(&self, key: K, compute: impl FnOnce(&K) -> Result<V, E>) -> Result<V, BoundedMemoTryError<E>> {
+        if let Some(found) = self.get(&key) {
+            return Ok(found);
+        }
+        let value = compute(&key).map_err(BoundedMemoTryError::Failed)?;
+        let mut map = self.map.borrow_mut();
+        if let Some(&found) = map.get().0.get(&key) {
+            return Ok(found);
+        }
+        if map.len() >= self.most {
+            return Err(BoundedMemoTryError::Memo);
+        }
+        let inserted = with alloc = self.alloc { map.try_insert(key, value) };
+        if inserted.is_err() {
+            return Err(BoundedMemoTryError::Memo);
+        }
+        Ok(value)
+    }
+}
 
 /// The names as this command solved them: the first [`NamesSource`].
 pub type Solved<'n> = &'n Names<'n>;
@@ -1367,9 +1418,8 @@ pub struct Records<'n> {
     /// them (the guard: blaze-cli engine_bodies.rs measures it per body).
     frame: &'n blaze_mem::Frame,
     /// What [`NamesSource::key_beginning`] answered, by the 16 bytes asked: one search per key
-    /// per command (more only where askers race), a search that could not answer not kept. At
-    /// most [`MOST_BEGINNINGS`].
-    beginnings: Memo<[u8; 16], Option<ItemKey>, Alloc<'n>>,
+    /// per command, a search that could not answer not kept. At most [`MOST_BEGINNINGS`].
+    beginnings: BoundedMemo<'n, [u8; 16], Option<ItemKey>>,
     /// A test's planted bug: the crate whose impl rows are withheld ([`Records::plant_no_impls`]).
     no_impls: Cell<Option<usize>>,
     /// A test's planted bug: the impl whose bucket row is withheld
@@ -1404,7 +1454,7 @@ pub struct Records<'n> {
     /// Per-crate `#![blaze::...]` extension flags detected once from file 0 (`Records::blaze_extensions`),
     /// avoiding repeated full scans of crate root files on every lowered item head. A root that
     /// did not read is not kept.
-    extensions: Memo<usize, parser::Extensions, Alloc<'n>>,
+    extensions: BoundedMemo<'n, usize, parser::Extensions>,
     /// Per-crate written-local item start cache (`local_position::in_source`), built lazily once
     /// per crate on the first written-local source-position lookup so repeated publications do
     /// not rescan every enclosing body in the crate.
@@ -1441,7 +1491,7 @@ impl<'n> Records<'n> {
             log,
             head_lowerings: super::heads::HeadLowerings::default(),
             frame,
-            beginnings: Memo::new(MemoOpts { name: "names.beginnings", alloc, most: MOST_BEGINNINGS, agree: Agree::By(PartialEq::eq) }),
+            beginnings: BoundedMemo::new(MOST_BEGINNINGS, alloc),
             no_impls: Cell::new(None),
             no_bucket_impl: Cell::new(None),
             incoherent: Cell::new(None),
@@ -1451,7 +1501,7 @@ impl<'n> Records<'n> {
             marks: RefCell::new(Covariant::new(Map::new(), alloc)),
             origins_opened: Cell::new(0),
             scratch: RefCell::new(ThroughScratch::new_in(alloc)),
-            extensions: Memo::new(MemoOpts { name: "names.extensions", alloc, most: keys.len(), agree: Agree::By(PartialEq::eq) }),
+            extensions: BoundedMemo::new(keys.len(), alloc),
             local_starts: RefCell::new(Covariant::new(Map::new(), alloc)),
             alloc,
         }
@@ -1930,7 +1980,7 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
             return parser::Extensions::NONE;
         }
         if let Some(found) = self.extensions.get(&krate) {
-            return *found;
+            return found;
         }
         let defaults = self.std_is(krate).unwrap_or(blaze_unit_graph::StdIs::Rust).default_extensions();
         // The read is outside the memo: a root that did not read files its error here and is not
@@ -1940,8 +1990,8 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
         };
         // Pure by type: it captures only the unit's defaults and the root's text.
         match self.extensions.get_or_compute(krate, move |_: &usize| defaults.with(blaze_zir::detect_blaze_extensions(text))) {
-            Ok(found) => *found,
-            Err(_) => {
+            Ok(found) => found,
+            Err(()) => {
                 self.gap("a crate's `#![blaze::...]` extensions: the extensions memo is past its bound or its allocator refused", None);
                 parser::Extensions::NONE
             }
@@ -2621,17 +2671,11 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn key_beginning(self, first: [u8; 16]) -> Option<ItemKey> {
-        let search = AssumedPure::new(
-            "the search reads only the verified items records, which a Records never changes, through `&Records`, \
-             whose type holds `Cell`s for test plants and other caches: pure by type once the records are a \
-             shared read-only view (shared-memo.md, the per-cache table)",
-            move |first: &[u8; 16]| self.find_beginning(*first),
-        );
-        match self.beginnings.get_or_try_compute_assumed(first, search) {
-            Ok(found) => *found,
+        match self.beginnings.get_or_try_compute(first, |first| self.find_beginning(*first)) {
+            Ok(found) => found,
             // Its error was filed where it was met, by this asker.
-            Err(MemoTryError::Failed(Voided)) => None,
-            Err(MemoTryError::Memo(_)) => {
+            Err(BoundedMemoTryError::Failed(Voided)) => None,
+            Err(BoundedMemoTryError::Memo) => {
                 self.gap("which item key begins with 16 bytes: the beginnings memo is past its bound or its allocator refused", None);
                 None
             }

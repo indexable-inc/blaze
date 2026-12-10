@@ -94,12 +94,7 @@ pub struct Config {
     pub most_waiters: u32,
 }
 
-/// One fact a compile read and the digest it had: the record's read list (read-addressed.md).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub struct Read {
-    pub fact: [u8; 32],
-    pub digest: [u8; 32],
-}
+pub use blaze_code::Read;
 
 /// What the compiler made of one function: its fast-tier code record (written to the store by
 /// the compile's task before it ends), the slots its code calls through, and its read list.
