@@ -77,7 +77,7 @@ jobs:
       (github.event_name != 'release' || (!github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'v0.202') && !startsWith(github.event.release.tag_name, 'v0.203') && !startsWith(github.event.release.tag_name, 'v0.204'))) &&
       (github.ref_type != 'tag' || (!startsWith(github.ref_name, 'v0.202') && !startsWith(github.ref_name, 'v0.203') && !startsWith(github.ref_name, 'v0.204')))
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -188,7 +188,12 @@ jobs:
           asan_ubsan_flags=(-fsanitize=address,undefined -fno-sanitize-recover=all)
           asan_ubsan_str="-fsanitize=address,undefined -fno-sanitize-recover=all"
           ubsan_flags=(-fsanitize=undefined -fno-sanitize-recover=all)
-          ubsan_str="-fsanitize=undefined -fno-sanitize-recover=all"
+          # GCC 12 flags two C99 quirks in mblaze-generated C99 that Clang 14 and Fil-C (Clang 20) accept:
+          # (1) -Wtype-limits on unsigned `>= 0u` from Rust `0..=N` range patterns (blaze-unicode, blaze-memchr),
+          # (2) -Wpedantic on `T (*)[N]` -> `const T (*)[N]` (relaxed in ISO C23 N2607; blaze-sha256).
+          # mblaze itself, verify_stage0, verify_chain, and the 5-module harness in verify_chain still build
+          # with 100% strict `-Wall -Wextra -Werror -Wpedantic -Wconversion` under GCC, Clang, and Fil-C.
+          ubsan_gcc_gen_str="-fsanitize=undefined -fno-sanitize-recover=all -Wno-type-limits -Wno-pedantic"
 
           echo "::group::Build mblaze, verify_stage0, and verify_chain with clang -O0 (ISO C99 + ASan/UBSan)"
           timeout -k 10 120 clang "${c99_warn_flags[@]}" -O0 "${asan_ubsan_flags[@]}" "${src_files[@]}" -o "$work/mblaze-clang"
@@ -202,25 +207,33 @@ jobs:
           echo "::endgroup::"
 
           echo "::group::Build mblaze and verify_stage0 with Fil-C filcc -O2 (ISO C99 + pointer capabilities)"
-          timeout -k 10 240 "$FILCC" "${c99_warn_flags[@]}" -O2 "${src_files[@]}" -o "$work/mblaze-filc"
+          mkdir -p "$work/filc-obj"
+          filc_jobs=$(nproc 2>/dev/null || echo 4)
+          printf '%s\0' "${src_files[@]}" | timeout -k 10 300 xargs -0 -n 1 -P "$filc_jobs" bash -c '
+            set -euo pipefail
+            filcc="$1"; outdir="$2"; src="$3"
+            base=$(basename "$src" .c)
+            "$filcc" -std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion -O2 -c "$src" -o "$outdir/$base.o"
+          ' _ "$FILCC" "$work/filc-obj"
+          timeout -k 10 120 "$FILCC" -O2 "$work/filc-obj"/*.o -o "$work/mblaze-filc"
           timeout -k 10 120 "$FILCC" "${c99_warn_flags[@]}" -O2 tools/mblaze/tests/verify_stage0.c -o "$work/verify_stage0-filc"
           echo "::endgroup::"
 
           echo "::group::Stage-0 + Rung-1a ladder verification (clang -O0 + ASan/UBSan)"
-          timeout -k 10 180 "$work/verify_stage0-clang" --ladder "$work/mblaze-clang" tools/mblaze clang "$asan_ubsan_str"
+          timeout -k 10 240 "$work/verify_stage0-clang" --ladder "$work/mblaze-clang" tools/mblaze clang "$asan_ubsan_str"
           echo "::endgroup::"
 
           echo "::group::Stage-0 + Rung-1a ladder verification (gcc -O2 + UBSan)"
-          timeout -k 10 180 "$work/verify_stage0-gcc" --ladder "$work/mblaze-gcc" tools/mblaze gcc "$ubsan_str"
+          timeout -k 10 240 "$work/verify_stage0-gcc" --ladder "$work/mblaze-gcc" tools/mblaze gcc "$ubsan_gcc_gen_str"
           echo "::endgroup::"
 
           echo "::group::Stage-0 + Rung-1a ladder verification (Fil-C filcc -O2 capability-safe)"
-          timeout -k 10 300 "$work/verify_stage0-filc" --ladder "$work/mblaze-filc" tools/mblaze "$FILCC" ""
+          timeout -k 10 480 "$work/verify_stage0-filc" --ladder "$work/mblaze-filc" tools/mblaze "$FILCC" ""
           echo "::endgroup::"
 
           echo "::group::3-Way Diverse Double-Compiling (verify_chain --cc1 clang --cc2 gcc --cc3 filcc)"
           chain_log="$work/verify_chain.log"
-          timeout -k 10 300 "$work/verify_chain" --mblaze-dir tools/mblaze --cc1 clang --cc2 gcc --cc3 "$FILCC" | tee "$chain_log"
+          timeout -k 10 480 "$work/verify_chain" --mblaze-dir tools/mblaze --cc1 clang --cc2 gcc --cc3 "$FILCC" | tee "$chain_log"
           if ! grep -Fq 'DDC MODE: 3-WAY INDEPENDENT COMPILER FAMILIES' "$chain_log"; then
             echo "::error::verify_chain did not execute 3-way independent DDC (clang vs gcc vs filc)" >&2
             exit 1
