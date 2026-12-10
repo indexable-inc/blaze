@@ -6,8 +6,8 @@ use blaze_own::{Alloc, Vec};
 
 use super::edge_csel::{copy_inst, explicit_phys_masks, raw_cfg_or_layout_dependent, retarget};
 use super::mfunc::{
-    AddrMode, MBlock, MFunc, MFuncOpts, MInstFlags, MNoteKind, MOp, MReg, MemSize, NO_NOTE,
-    NO_VFLAG, PReg,
+    AddrMode, MBlock, MFunc, MInstFlags, MNoteKind, MOp, MReg, MemSize, NO_NOTE, NO_VFLAG, PReg,
+    a64_abi,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -86,8 +86,12 @@ fn restore_pair(dst0: MReg, dst1: MReg, off: i16, size: MemSize, post_idx: bool)
 
 fn save_bit(reg: MReg, size: MemSize) -> Option<u64> {
     match (reg, size) {
-        (MReg::P(PReg::Gpr(r @ 19..=30)), MemSize::X64) => Some(1 << r),
-        (MReg::P(PReg::V(r @ 8..=15)), MemSize::D64 | MemSize::Q128) => Some(1 << (32 + r)),
+        (MReg::P(PReg::Gpr(r)), MemSize::X64) if a64_abi::is_callee_saved_gpr(r, true) => {
+            Some(1 << r)
+        }
+        (MReg::P(PReg::V(r)), MemSize::D64 | MemSize::Q128) if a64_abi::is_callee_saved_fp(r) => {
+            Some(1 << (32 + r))
+        }
         _ => None,
     }
 }
@@ -134,13 +138,10 @@ fn prologue<'a>(
         }) = at(pos)
         {
             match (src0, src1, size) {
-                (
-                    MReg::P(PReg::Gpr(hi @ 20..=28)),
-                    MReg::P(PReg::Gpr(lo @ 19..=27)),
-                    MemSize::X64,
-                ) if lo % 2 == 1 && hi == lo + 1 => {}
-                (MReg::P(PReg::V(hi @ 9..=15)), MReg::P(PReg::V(lo @ 8..=14)), MemSize::D64)
-                    if lo % 2 == 0 && hi == lo + 1 => {}
+                (MReg::P(PReg::Gpr(hi)), MReg::P(PReg::Gpr(lo)), MemSize::X64)
+                    if a64_abi::is_canonical_unwind_x_pair(hi, lo) => {}
+                (MReg::P(PReg::V(hi)), MReg::P(PReg::V(lo)), MemSize::D64)
+                    if a64_abi::is_canonical_unwind_d_pair(hi, lo) => {}
                 _ => return None,
             }
             let bits = save_pair_mask(src0, src1, size)?;
@@ -321,9 +322,10 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         return stats;
     }
     let Some((save, restore, saved)) = prologue(func, entry, alloc) else { return stats };
-    let mut blocks = Vec::new_in(alloc);
-    blocks.resize(func.block_insts.len(), BlockState::default());
-    let mut reachable = Vec::new_in(alloc);
+    let n_blocks = func.block_insts.len();
+    let mut blocks = Vec::with_capacity_in(n_blocks, alloc);
+    blocks.resize(n_blocks, BlockState::default());
+    let mut reachable = Vec::with_capacity_in(n_blocks, alloc);
     reachable.push(entry);
     block_state_mut(&mut blocks, entry).reachable = true;
     let mut cursor = 0;
@@ -366,8 +368,8 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
     }
 
     // Kahn readiness includes every predecessor so no external edge can enter a clean block.
-    let mut clean = Vec::new_in(alloc);
-    let mut early = Vec::new_in(alloc);
+    let mut clean = Vec::with_capacity_in(reachable.len(), alloc);
+    let mut early = Vec::with_capacity_in(reachable.len(), alloc);
     clean.push(entry);
     cursor = 0;
     while let Some(&block) = clean.get(cursor) {
@@ -409,36 +411,45 @@ pub fn shrink_wrap_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> ShrinkWr
         }
     }
 
-    let mut rebuilt = MFunc::new(MFuncOpts {
-        os: func.os,
-        is_ssa: false,
-        ret_live_gprs: func.ret_live_gprs,
-        alloc,
-    });
+    let mut direct_saves = 0usize;
+    let mut preheader_count = 0usize;
+    for &block in reachable.iter() {
+        if block_state(&blocks, block).prefix {
+            continue;
+        }
+        let mut preds = func.block_preds(block).iter().map(|&p| block_state(&blocks, p).prefix);
+        if preds.clone().any(|p| p) {
+            if preds.all(|p| p) {
+                block_state_mut(&mut blocks, block).direct_save = true;
+                direct_saves = direct_saves.saturating_add(1);
+            } else {
+                preheader_count = preheader_count.saturating_add(1);
+            }
+        }
+    }
+
+    let extra_insts = direct_saves
+        .saturating_mul(save.len())
+        .saturating_add(preheader_count.saturating_mul(save.len().saturating_add(1)))
+        .saturating_add(func.block_order.len());
+    let mut rebuilt = MFunc::with_rebuild_capacity(func, false, extra_insts, preheader_count, alloc);
     rebuilt.notes.extend_from_slice(&func.notes);
     rebuilt.vreg_class.extend_from_slice(&func.vreg_class);
     rebuilt.copy_pairs.extend_from_slice(&func.copy_pairs);
     for &align in func.block_align16.iter() {
         rebuilt.new_block(align);
     }
-    let mut preheaders = Vec::new_in(alloc);
+    let mut preheaders = Vec::with_capacity_in(preheader_count, alloc);
     for &block in reachable.iter() {
-        if block_state(&blocks, block).prefix {
+        let state = *block_state(&blocks, block);
+        if state.prefix || state.direct_save {
             continue;
         }
-        let mut preds = func.block_preds(block).iter().map(|&p| block_state(&blocks, p).prefix);
-        let has_prefix_pred = preds.clone().any(|p| p);
-        if has_prefix_pred {
-            let all_prefix = preds.all(|p| p);
-            let state = block_state_mut(&mut blocks, block);
-            if all_prefix {
-                state.direct_save = true;
-            } else {
-                let preheader = rebuilt.new_block(false);
-                state.preheader = Some(preheader);
-                preheaders.push((preheader, block));
-                stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
-            }
+        if func.block_preds(block).iter().any(|&p| block_state(&blocks, p).prefix) {
+            let preheader = rebuilt.new_block(false);
+            block_state_mut(&mut blocks, block).preheader = Some(preheader);
+            preheaders.push((preheader, block));
+            stats.preheaders_inserted = stats.preheaders_inserted.saturating_add(1);
         }
     }
     for (pos, &block) in func.block_order.iter().enumerate() {
@@ -991,5 +1002,57 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn shrink_wrap_rebuild_pre_sizes_mfunc_without_bump_doubling() {
+        use blaze_own::testing::{TestArena, TestArenaOpts};
+
+        let arena = TestArena::new(TestArenaOpts { chunk: 256 << 10 });
+        let alloc = arena.arena().alloc();
+        let mut func = MFunc::with_capacity(
+            MFuncOpts {
+                os: Os::MacOs,
+                is_ssa: false,
+                ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+                alloc,
+            },
+            32,
+            4,
+            0,
+        );
+        let entry = func.new_block(false);
+        let slow = func.new_block(false);
+        let early = func.new_block(false);
+        func.begin_block(entry);
+        func.push_inst(frame_record(), frame_flags(frame_record()));
+        func.push_inst(SET_FP, frame_flags(SET_FP));
+        func.push_inst(CANONICAL_SAVE, frame_flags(CANONICAL_SAVE));
+        func.push_inst(MOp::Cbz { rt: X0, target: early, wide: true }, BRANCH);
+        func.push_inst(MOp::B { target: slow }, BRANCH);
+        func.end_block(entry);
+        func.begin_block(slow);
+        func.push_inst(MOp::Mov { dst: X19, src: X0, wide: true }, PLAIN);
+        func.push_inst(MOp::Mov { dst: X0, src: X19, wide: true }, PLAIN);
+        let r_cs = restore_pair(X20, X19, 16, MemSize::X64, true);
+        let r_fp = restore_pair(FP, LR, 16, MemSize::X64, true);
+        func.push_inst(r_cs, frame_flags(r_cs));
+        func.push_inst(r_fp, frame_flags(r_fp));
+        func.push_inst(MOp::Ret, BRANCH);
+        func.end_block(slow);
+        func.begin_block(early);
+        func.push_inst(MOp::MovImm { dst: X0, imm: 0, wide: true }, PLAIN);
+        func.push_inst(r_cs, frame_flags(r_cs));
+        func.push_inst(r_fp, frame_flags(r_fp));
+        func.push_inst(MOp::Ret, BRANCH);
+        func.end_block(early);
+
+        let before = arena.used();
+        let stats = shrink_wrap_mfunc(&mut func, alloc);
+        let delta = arena.used().saturating_sub(before);
+        assert_eq!(stats.shrink_wrapped_fns, 1);
+        assert_eq!(stats.early_returns_freed, 1);
+        assert_eq!(mverify(&func), Ok(()));
+        assert!(delta < 8192, "pre-sized shrink_wrap rebuild must stay compact on bump arena (used {delta} B)");
     }
 }
