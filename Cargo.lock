@@ -168,6 +168,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-bootstrap"
+version = "0.0.0"
+dependencies = [
+ "blaze-air",
+ "blaze-build",
+ "blaze-code",
+ "blaze-emit",
+ "blaze-export",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-id",
+ "blaze-ids",
+ "blaze-lir",
+ "blaze-lock",
+ "blaze-manifest",
+ "blaze-mem",
+ "blaze-own",
+ "blaze-pack",
+ "blaze-paths",
+ "blaze-scope",
+ "blaze-surface",
+ "blaze-tier",
+ "blaze-toolchain",
+ "blaze-typeck",
+ "blaze-unit-graph",
+ "blaze-zir",
+ "edition",
+]
+
+[[package]]
 name = "blaze-borrow"
 version = "0.0.0"
 dependencies = [

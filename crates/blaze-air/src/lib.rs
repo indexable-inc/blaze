@@ -18,8 +18,9 @@ pub mod c_to_air;
 pub mod gpu;
 pub mod interp;
 pub mod lower_stage_b;
-#[cfg(feature = "jit-runner")]
+#[cfg(feature = "emit")]
 pub mod native;
+#[cfg(feature = "jit-runner")]
 pub mod native_host;
 pub mod no_panic;
 pub mod opt;
@@ -30,7 +31,7 @@ pub mod rule_data;
 mod record;
 pub mod secret_ct;
 mod sink;
-#[cfg(feature = "jit-runner")]
+#[cfg(feature = "emit")]
 pub mod sink_bridge;
 pub mod tier_policy;
 pub mod transform;

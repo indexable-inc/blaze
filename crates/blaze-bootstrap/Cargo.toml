@@ -1,0 +1,71 @@
+[package]
+name = "blaze-bootstrap"
+description = "Minimal Stage-1 offline bootstrap compiler binary over the severed core compiler crates (zero third-party deps, zero CAS/network/JIT/daemon/bstd/blaze-core/blaze-launch-rt)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "blaze-bootstrap"
+path = "src/main.rs"
+
+[dependencies]
+# Stage-A/Stage-B AIR types and direct-isel sink bridge without `c-import` or `jit-runner`.
+blaze-air = { path = "../blaze-air", default-features = false, features = ["emit"] }
+# Checked bodies -> AIR -> verified target LIR.
+blaze-build.workspace = true
+# Code records, symbols, targets, and trap rows.
+blaze-code.workspace = true
+# Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`).
+blaze-emit.workspace = true
+# Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker.
+blaze-export.workspace = true
+# O(1) SwissTable maps in explicit caller allocators.
+blaze-hash.workspace = true
+# Content-id / record-key hex formatting.
+blaze-hex.workspace = true
+# Item-layer keys (`blaze_id::ItemKey`, `CrateItemKey`).
+blaze-id.workspace = true
+# Domain-separated BLAKE3 `Hasher` and `ContentId`.
+blaze-ids.workspace = true
+# Verified LIR function views and errors.
+blaze-lir.workspace = true
+# `#![no_std]` lock primitives shared with `blaze-scope`.
+blaze-lock.workspace = true
+# Sans-IO `Cargo.toml` workspace layout and `Cargo.lock` readers.
+blaze-manifest.workspace = true
+# Bulk-reclaimed `Frame` arena for offline `blaze-scope` resolution (`Bump`).
+blaze-mem.workspace = true
+# Explicit allocator capability (`Alloc`, `Bump`, `Heap`, `AVec`, `AString`, `Vec`, `String`).
+blaze-own = { workspace = true, features = ["std"] }
+# Zero-copy offline `BLZFPK04` source pack reader (`PackView`, `SourceId`, `FileBytes`).
+blaze-pack.workspace = true
+# Canonical `$HOME/.blaze/toolchain` relative path.
+blaze-paths.workspace = true
+# Item-layer crate name resolution and macro expansion (`unit_crates`, `resolve_crates`).
+blaze-scope.workspace = true
+# Shared item-layer definitions (`ItemDetail`, `Range`, `DefKind`, `Namespace`, `ScopeError`).
+blaze-surface.workspace = true
+# Target `Machine`/`Arch`/`Os`, `Names`, and `bzcode10` record sealing/encoding.
+blaze-tier.workspace = true
+# Pinned sysroot toolchain manifest and pack shelf reader.
+blaze-toolchain.workspace = true
+# Per-body type checker (`InferCtx`, `check`, `World`, `PortableTys`, `zir::to_typeck`).
+blaze-typeck.workspace = true
+# Sans-IO Cargo unit graph resolution (`Resolution`, `Ask`, `UnitGraph`, `StoreSources`).
+blaze-unit-graph.workspace = true
+# Untyped ZIR signature and body lowering (`lower_signature`, `lower_body`, `lit_of`).
+blaze-zir.workspace = true
+# Rust and Blaze edition definitions.
+edition.workspace = true
+
+[lints]
+workspace = true
