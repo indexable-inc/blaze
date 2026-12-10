@@ -94,6 +94,9 @@ pub const CONFINEMENT_SOURCE: &[&[u8]] = &[
     include_bytes!("windows.rs"),
     include_bytes!("windows/confine.rs"),
     include_bytes!("win_pure.rs"),
+    include_bytes!("hv_pure.rs"),
+    include_bytes!("hv_macos.rs"),
+    include_bytes!("hv_linux_kvm.rs"),
 ];
 
 mod errno;
@@ -103,6 +106,7 @@ pub mod bulk_io;
 pub mod cpu;
 pub mod effects;
 pub mod fs_watch;
+pub mod hv_pure;
 pub mod linux_net_abi;
 pub mod live_proc;
 pub mod per_core;
@@ -170,6 +174,14 @@ pub mod backtrace;
 /// The Mach thread calls of bstd's sampler (D178).
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod macos_sample;
+
+/// Thin Apple Silicon `Hypervisor.framework` driver with SPTM-safe `AnonymousPrivateGuestRam`.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub mod hv_macos;
+
+/// Thin Linux ARM64 `/dev/kvm` driver with `AnonymousPrivateGuestRam`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub mod hv_linux_kvm;
 
 #[cfg(windows)]
 pub mod windows;

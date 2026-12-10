@@ -26,10 +26,22 @@ pub mod answer;
 /// The digests a request and an answer hold: one home for the proc-macro route and the sandbox.
 pub mod digest;
 pub mod executor;
+/// Kernel-less AArch64 EL1 exception vector table and boot trampoline.
+pub mod el1_stub;
+/// Pure `#![no_std]` `#![blaze::sans_io]` AArch64 ELF64 loader and initial Linux stack builder.
+pub mod elf64;
+/// Linux AArch64 (`asm-generic/unistd.h`) ABI syscall table, errno, and struct layouts.
+pub mod linux_abi;
+/// Kernel-less EL0 Linux AArch64 syscall state machine (`LinuxSentry`), COW snapshots, and `SimGuest`.
+pub mod linux_sentry;
+/// V8-ready COW/lazy virtual memory, COW overlay VFS, descriptors, and zero-trust virtual sockets.
+pub mod linux_vm;
 pub mod request;
 /// Unified deterministic hypervisor Sentry core (`hvbox` macOS + KVM Linux) and pooled RPCs.
 pub mod sentry;
 
+#[cfg(test)]
+mod linux_sentry_tests;
 #[cfg(test)]
 mod sentry_tests;
 #[cfg(test)]
@@ -38,6 +50,11 @@ mod tests;
 pub use answer::{AnswerError, Seen, SpawnAnswer, Status, Written};
 pub use digest::{TreeError, file_digest, tree_digest};
 pub use executor::{Executor, Files, NoSandbox, Off, SpawnRefused};
+pub use linux_sentry::{
+    LinuxSentry, LinuxSentryError, LinuxSentryOpts, SentryEffect, SentrySnapshot, SimGuest,
+    TrapInput,
+};
+pub use linux_vm::{Aarch64Regs, NetOp, NetPolicy, NetReply, SocketId};
 pub use request::{
     Input, MACHINE_V1, Machine, Personality, RequestError, SpawnRequest, Tool, fixed_env,
 };
