@@ -720,4 +720,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::max_complexity_attr", Deny, "enforces `#[blaze::max_complexity(O(1) | O(N) | O(N log N))]` loop nesting depth and callee complexity contracts on annotated functions")
         .externally_loaded(),
+    l("blaze::redundant_auto_derive", Warn, "detects redundant `#[derive(Debug, PartialEq, Eq, Hash, Clone, Copy)]` entries on all-`pub`-field structs in Blaze editions where `bstd::reflect` synthesizes them automatically (machine-applicable autofix)")
+        .externally_loaded(),
 ];

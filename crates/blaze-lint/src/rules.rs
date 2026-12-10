@@ -142,6 +142,7 @@ pub(crate) const MODULES: &[&Module] = &[
     &blaze_edition_as_cast::RULE,
     &duplicate_container::RULE,
     &chained_str_match::RULE,
+    &crate::redundant_auto_derive::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -476,6 +477,7 @@ pub(crate) fn edition_token(
     rules: &RuleSet,
     view: &View<'_, '_>,
     cands: &mut Vec<Cand>,
+    fix_buf: &mut Vec<u8>,
     i: usize,
     in_use: bool,
 ) using alloc: Alloc<'_> {
@@ -518,6 +520,9 @@ pub(crate) fn edition_token(
         Some("as") if tok.k == K::Ident && rules.runs(Rule::BlazeEditionAsCast) => {
             sink.template = Template::BlazeEditionAsCast;
             blaze_edition_as_cast::check_at(view, &mut sink, i, in_use);
+        }
+        Some("struct") if tok.k == K::Ident && rules.runs(Rule::RedundantAutoDerive) => {
+            crate::redundant_auto_derive::check_at(view, cands, fix_buf, i);
         }
         _ => {}
     }

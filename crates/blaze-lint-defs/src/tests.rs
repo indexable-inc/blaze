@@ -94,8 +94,9 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
     // `blaze::manual_option_result_combinator`), plus `blaze::prefer_expect_over_allow`,
     // `blaze::wildcard_in_ir_match`, `blaze::swallowed_error_cause`, and the six Blaze
     // edition source gates, plus `blaze::duplicate_container`, `blaze::chained_str_match`,
-    // and the three deny-by-default complexity/bump-arena lints.
-    assert_eq!(blaze_lints().len(), 323);
+    // and the three deny-by-default complexity/bump-arena lints, plus `blaze::redundant_auto_derive`.
+    assert_eq!(blaze_lints().len(), 324);
+    assert_eq!(crate::lint("blaze::redundant_auto_derive").expect("blaze::redundant_auto_derive").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::duplicate_container").expect("blaze::duplicate_container").default_level, Level::Allow);
     assert_eq!(crate::lint("blaze::chained_str_match").expect("blaze::chained_str_match").default_level, Level::Warn);
     assert_eq!(crate::lint("blaze::unused_dependency").expect("blaze::unused_dependency").default_level, Level::Deny);
@@ -146,6 +147,7 @@ fn blaze_is_a_tool_with_its_lints_and_group() {
         ("blaze::blaze_edition_deref_impl", false),
         ("blaze::blaze_edition_manual_future", false),
         ("blaze::blaze_edition_as_cast", false),
+        ("blaze::redundant_auto_derive", true),
     ];
     assert_eq!(edition.lints.len(), warns.len());
     for it in edition.lints.iter() {

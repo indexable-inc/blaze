@@ -188,6 +188,7 @@ pub(super) const BLAZE_GROUPS: &[(&str, &[&str])] = &[
             "blaze::blaze_edition_deref_impl",
             "blaze::blaze_edition_manual_future",
             "blaze::blaze_edition_as_cast",
+            "blaze::redundant_auto_derive",
         ],
     ),
     (
