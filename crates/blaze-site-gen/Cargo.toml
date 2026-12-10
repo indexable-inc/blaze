@@ -1,0 +1,28 @@
+[package]
+name = "blaze-site-gen"
+description = "Pure Blaze static site generator over `blaze-ecs` (Flecs 4.2 Parent/prefab hierarchy) + typed Blaze HTML5/CSS builders (zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition = "blaze-2026.11"
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "blaze-site-gen"
+path = "src/main.rs"
+doctest = false
+
+[dependencies]
+blaze-ecs.workspace = true
+blaze-own.workspace = true
+blaze-sha256.workspace = true
+blaze-std.workspace = true
+
+[lints]
+workspace = true

@@ -1,123 +1,74 @@
 name: site
 
-# Builds `site/` and deploys it to Cloudflare Workers from `main`: the Rust renderer's two wasm modules
-# (site/renderer/build.py, uploaded as the `site-renderer` artifact that site/renderer/fetch.py downloads), then the
-# site with them (Flecs pages rendered to static HTML, served by a Worker). A pull request builds only. Needs repo secrets CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# Builds `site/` purely with Blaze (`crates/blaze-site-wasm` + `crates/blaze-site-gen` over `blaze-ecs`,
+# zero TypeScript, zero Bun/Node, zero hand-written CSS/HTML/.flecs) and deploys static assets to Cloudflare
+# Workers from `main`. A pull request builds and verifies only.
 on:
   push:
     branches: [main]
     paths:
       - "site/**"
-      # The renderer's crates are Workspace 2 (`apps/Cargo.toml`) members: its lock, profile and patches live there.
-      - "apps/Cargo.toml"
-      - "apps/Cargo.lock"
+      - "crates/blaze-site-gen/**"
+      - "crates/blaze-site-wasm/**"
+      - "crates/blaze-ecs/**"
       - "README.md"
-      - "site/install.sh"
-      - "site/install.ps1"
-      - "docs/demo*"
       - "docs/paper/blaze.pdf"
-      # The mark's files outside site/ (written by site/scripts/brand.ts, held by `bun run brand:check`).
       - "docs/brand/**"
-      - "crates/blaze-ecs/src/ui/logo.svg"
       - ".github/workflows/site.yaml"
   pull_request:
     paths:
       - "site/**"
-      # The renderer's crates are Workspace 2 (`apps/Cargo.toml`) members: its lock, profile and patches live there.
-      - "apps/Cargo.toml"
-      - "apps/Cargo.lock"
+      - "crates/blaze-site-gen/**"
+      - "crates/blaze-site-wasm/**"
+      - "crates/blaze-ecs/**"
       - "README.md"
-      - "site/install.sh"
-      - "site/install.ps1"
-      - "docs/demo*"
       - "docs/paper/blaze.pdf"
-      # The mark's files outside site/ (written by site/scripts/brand.ts, held by `bun run brand:check`).
       - "docs/brand/**"
-      - "crates/blaze-ecs/src/ui/logo.svg"
       - ".github/workflows/site.yaml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to main (a newer deploy) or to the pull request cancels the run before it; a run
-# by hand is never cancelled.
 concurrency:
   group: site-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 env:
-  # blaze's whole machine: no one sits at a CI runner.
   BLAZE_CORES: all
 
 jobs:
   site:
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: site
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Rust 1.99.0, as site/renderer/rust-toolchain.toml pins it, with its wasm32 targets (no clippy).
-      - uses: ./.github/actions/toolchain
-        with:
-          targets: wasm32-unknown-unknown wasm32-wasip2
-      # The renderer builds with cargo, and no cache, until blaze builds the renderer: what ships
-      # is its own Rust release's wasm32 with LTO at opt-level z, and blaze's wasm32 modules are
-      # still many times rustc's size.
-      # STILL CARGO, a known gap (rule no-rustc): build.py runs `cargo build --manifest-path ../../apps/Cargo.toml --locked --profile wasm -p site-wasm`
-      # (and -p site-snapshot) in site/renderer, whose crates are members of Workspace 2 (`apps/Cargo.toml`), so
-      # that cargo loads `apps/Cargo.toml` and `apps/Cargo.lock` and takes its `[profile.wasm]`. Unverified.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
-      # The release build for the runner's architecture, checked by its sha256 (the release's own
-      # .sha256 files).
-      - name: wasm-opt (binaryen version_133)
-        env:
-          BINARYEN: version_133
-        run: |
-          case "$RUNNER_ARCH" in
-            X64) arch=x86_64 sum=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489 ;;
-            ARM64) arch=aarch64 sum=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8 ;;
-            *) echo "::error::no pinned binaryen $BINARYEN for $RUNNER_ARCH"; exit 1 ;;
-          esac
-          tgz="$RUNNER_TEMP/binaryen.tar.gz"
-          curl -fsSL --retry 3 -o "$tgz" "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/binaryen-$BINARYEN-$arch-linux.tar.gz"
-          echo "$sum  $tgz" | sha256sum -c -
-          tar -xzf "$tgz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
       - name: Validate installer syntax
-        run: sh -n install.sh
-      - name: Renderer
+        run: sh -n site/install.sh
+      - name: Verify zero TS/CSS/HTML/.flecs sources in site/
         run: |
-          # The image has clang-18; llvm-ar-18 is in llvm-18 (a no-op when both are there).
-          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang-18 llvm-18
-          uv run --script renderer/build.py
-        env:
-          # Flecs's C for wasm32 (flecs-c's build.rs): the runner's clang has the wasm32 backend.
-          CC_wasm32_unknown_unknown: clang-18
-          AR_wasm32_unknown_unknown: llvm-ar-18
-          # Stock rustc compiles site-wasm/site-snapshot/blaze-explore-wasm; gate out Blaze-only syntax.
-          CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS: --cfg no_async_drops --cfg blaze_stage0_rustc
+          set -euo pipefail
+          test -z "$(find . \( -name '*.ts' -o -name '*.tsx' \) -not -path './.git/*' -not -path './node_modules/*')"
+          test -z "$(find site -name '*.css' -not -path 'site/dist/*')"
+          test -z "$(find site -name '*.html' -not -path 'site/dist/*')"
+          test -z "$(find site -name '*.flecs')"
+      - uses: ./.github/actions/blaze
+        with:
+          cache-scope: site
+          affected-packages: blaze-site-gen blaze-site-wasm
+      - name: Build Blaze client WASM (`blaze-site-wasm`)
+        run: |
+          set -euo pipefail
+          blaze build --release --target wasm32-unknown-unknown -p blaze-site-wasm
+          cp target/wasm32-unknown-unknown/release/blaze_site_wasm.wasm site/static/blaze_site.wasm
+      - name: Generate site with Blaze (`blaze-site-gen`)
+        run: |
+          set -euo pipefail
+          blaze run --release -p blaze-site-gen -- --out site/dist --gen site/.gen --wasm site/static/blaze_site.wasm
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: site-renderer
-          path: |
-            site/renderer/target/site/site.wasm
-            site/renderer/target/site/site-snapshot.wasm
-            site/renderer/target/site/explore_core.wasm
+          name: blaze-site-dist
+          path: site/dist
           if-no-files-found: error
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      # The .flecs content mapper runs under node (type stripping, node:wasi).
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-      - run: bun install --frozen-lockfile
-      # Every logo, icon and README header is what scripts/brand.ts draws (a hand edit or a stale grid fails here).
-      - run: bun run brand:check
-      - run: bun run build
-      - run: bun run check
-      # Without the token there is nothing to deploy with: the build above is still checked, and
-      # the run says what is missing instead of failing every push that touches the site.
       - name: Deploy credentials
         id: credentials
         if: github.event_name != 'pull_request'

@@ -482,6 +482,8 @@ blaze-sha1 = { path = "crates/blaze-sha1" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
 blaze-silicon = { path = "crates/blaze-silicon" }
 blaze-sim = { path = "crates/blaze-sim" }
+blaze-site-gen = { path = "crates/blaze-site-gen" }
+blaze-site-wasm = { path = "crates/blaze-site-wasm" }
 blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
 blaze-spawn = { path = "crates/blaze-spawn" }

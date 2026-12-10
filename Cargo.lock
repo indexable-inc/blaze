@@ -1794,6 +1794,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-site-gen"
+version = "0.0.0"
+dependencies = [
+ "blaze-ecs",
+ "blaze-own",
+ "blaze-sha256",
+ "blaze-std",
+]
+
+[[package]]
+name = "blaze-site-wasm"
+version = "0.0.0"
+dependencies = [
+ "blaze-ecs",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-solve"
 version = "0.0.0"
 dependencies = [
