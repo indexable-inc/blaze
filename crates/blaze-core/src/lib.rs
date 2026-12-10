@@ -2478,6 +2478,13 @@ pub trait Driver {
     fn inline_files(&self) -> Option<threads::inline::Inline> {
         None
     }
+
+    /// Host filesystem root directory (UTF-8 path) for direct read-only [`Mapping::map_file`] of
+    /// CAS segments when a lazy [`Snapshot`] maps a single segment on Ribbon sidecar hit (`None`
+    /// for virtual / simulated drivers so fault-injection tests keep routing through `Effect::Map`).
+    fn direct_mmap_root(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The system's wall clock now, in nanoseconds since the Unix epoch: what every native

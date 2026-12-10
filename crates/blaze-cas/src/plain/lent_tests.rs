@@ -654,7 +654,7 @@ mod batch_crc_and_presorted_tests {
         // Commit, map_all, then test parallel committed-segment probing (`ShuffledPar`) on a mixed
         // batch of 32 existing records + 32 new records.
         lent.commit_par(&shuffled).expect("commit 1");
-        lent.map_all().expect("map_all");
+        lent.map_all_for_maintenance().expect("map_all");
 
         let mut new_keys: OwnVec<Key, _> = OwnVec::with_capacity_in(32, &frame);
         let mut new_payloads: OwnVec<OwnVec<u8, &blaze_mem::Frame>, _> = OwnVec::with_capacity_in(32, &frame);

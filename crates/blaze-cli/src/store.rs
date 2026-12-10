@@ -108,6 +108,12 @@ pub trait Store<'m> {
         Ok(None)
     }
 
+    /// Lazy on-demand read-only snapshot for CLI/JIT boot paths (maps 0 extra segments upfront on
+    /// native OS drivers, mapping individual segments only on Ribbon sidecar hit).
+    fn lazy_snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
+        self.snapshot()
+    }
+
     /// The drive can hand a body inputs still in its put arena. Seal those inputs before
     /// lending the round's read-only view to the workers.
     fn commit_for_body_reads(&mut self) -> Result<SharedSnapshot, CliError> {
@@ -180,10 +186,9 @@ pub trait Store<'m> {
     /// beside it (blaze-cas `Plain::index_beside`), so a root naming `owner` through an index
     /// keeps them too ([`CommandStore::pin_through`]); a store with no roots keeps nothing.
     fn index_beside(&mut self, cx: &Cx, owner: Key, keys: &[Key]) -> Result<(), CliError>;
-    /// Every segment the head names mapped, and every parked one checked: asked once, when the
-    /// request's first pool task is about to start (work.rs `run_batches`); later asks do
-    /// nothing.
-    fn map_all(&mut self, cx: &Cx) -> Result<(), CliError>;
+    /// Every segment the head names mapped, and every parked one checked: restricted to explicit
+    /// maintenance, scrub, GC, and whole-store audit paths (never CLI/JIT boot; Rule 16, Rule 54).
+    fn map_all_for_maintenance(&mut self, cx: &Cx) -> Result<(), CliError>;
     /// Once the request has its answer: the store's facts into `profile` (the commit itself
     /// comes after the answer is printed, [`plain_place::after_answer`]).
     fn after_answer(&mut self, cx: &Cx, profile: &mut Profile) -> Result<(), CliError>;
@@ -219,6 +224,14 @@ impl StoreSnapshot {
     pub(crate) fn from_lent(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = lent.snapshot_in(alloc)?;
+        Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
+    }
+
+    /// Lazy on-demand snapshot from `lent`: maps 0 extra segments upfront on native OS drivers
+    /// (mapping individual segments only on Ribbon sidecar hit; Rule 16, Rule 54).
+    pub(crate) fn from_lent_lazy(lent: &CommandLent) -> Result<SharedSnapshot, blaze_cas::plain::SnapshotError> {
+        let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+        let inner = lent.open_lazy_snapshot_in(alloc)?;
         Ok(Arc::new_in(Self { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc))
     }
 
@@ -1787,6 +1800,12 @@ impl<'m, 'r, D: Driver, S: Sharing> CommandStore<'m, 'r, D, S> {
         Ok(self.place.snapshot_in(alloc)?)
     }
 
+    /// Lazy on-demand `Send + Sync` snapshot for CLI/JIT startup paths (`open_pinned_standing`,
+    /// `check_for_start`): maps 0 extra segments upfront on native OS drivers.
+    pub fn lazy_snapshot_in<B: Allocator>(&self, alloc: B) -> Result<Snapshot<B>, CliError> {
+        Ok(self.place.lazy_snapshot_in(alloc)?)
+    }
+
     /// Keeps `keys` under the root `name` from the commit after the answer on: the engine's
     /// stored answer, its sealed pointer first, then the answer's root and pages
     /// (engine_answer.rs; the order simulated in blaze-engine pages_sim.rs).
@@ -1872,6 +1891,12 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
     fn snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
         let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
         let inner = self.place.snapshot_in(alloc)?;
+        Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc)))
+    }
+
+    fn lazy_snapshot(&self) -> Result<Option<SharedSnapshot>, CliError> {
+        let alloc = blaze_mem::Kept(blaze_mem::Tag::Store);
+        let inner = self.place.lazy_snapshot_in(alloc)?;
         Ok(Some(Arc::new_in(StoreSnapshot { inner, expansion_demands: bstd::sync::CachePadded::new(AtomicU64::new(0)) }, alloc)))
     }
 
@@ -2022,10 +2047,10 @@ impl<'m, D: Driver, S: Sharing> Store<'m> for CommandStore<'m, '_, D, S> {
         Ok(())
     }
 
-    fn map_all(&mut self, cx: &Cx) -> Result<(), CliError> {
+    fn map_all_for_maintenance(&mut self, cx: &Cx) -> Result<(), CliError> {
         if !self.mapped_all {
             let par = CxPar::new(cx);
-            self.place.map_all_par(&par)?;
+            self.place.map_all_par_for_maintenance(&par)?;
             self.mapped_all = true;
         }
         Ok(())

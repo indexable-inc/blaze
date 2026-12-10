@@ -1559,7 +1559,7 @@ pub(crate) enum Found<'b> {
 }
 
 fn run_snapshot(store: &dyn Store<'_>) -> Result<SharedSnapshot, RunNamesError> {
-    store.snapshot().map_err(stored)?.ok_or_else(|| stored(CliError::Text { what: "the run names reader needs a committed store snapshot for expansion text" }))
+    store.lazy_snapshot().map_err(stored)?.ok_or_else(|| stored(CliError::Text { what: "the run names reader needs a committed store snapshot for expansion text" }))
 }
 
 impl Found<'_> {

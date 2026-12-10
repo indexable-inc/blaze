@@ -610,6 +610,19 @@ pub(crate) struct VerifyCandidate {
     pub entry_bytes: Vec<u8, SharedAlloc<'static>>,
 }
 
+/// Explicit worker-side verification directive for [`CompileRequest`].
+///
+/// Replaces `Option<VerifyCandidate>` (Rule 3, Rule 54) so no caller can silently pass `None` and
+/// force serial verification onto the single coordinator thread: callers must explicitly declare
+/// either a store [`WorkerVerify::CacheMiss`] or a [`WorkerVerify::Deferred`] candidate for the
+/// parallel worker to verify before compiling.
+pub(crate) enum WorkerVerify {
+    /// Store lookup missed: compile directly on the worker.
+    CacheMiss,
+    /// Store lookup found a cached entry whose read-list verification is offloaded to the worker.
+    Deferred(VerifyCandidate),
+}
+
 /// One unit of Tier-0 compilation or deferred verification dispatched to a `code_pool` worker.
 pub(crate) struct CompileRequest<G> {
     pub row: usize,
@@ -619,7 +632,7 @@ pub(crate) struct CompileRequest<G> {
     pub name: Vec<u8, SharedAlloc<'static>>,
     pub enclosers: LocalEnclosers,
     pub lir_key_spec: Option<LirKeySpec>,
-    pub verify_candidate: Option<VerifyCandidate>,
+    pub verify: WorkerVerify,
     pub code_flight: Option<(std::path::PathBuf, CodeKey, bool)>,
 }
 
@@ -1161,7 +1174,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
             let _span = wcx.span("blaze code_pool: worker compiles one entry");
             crate::work::unwinding(|| -> Result<ExecOk, WalkError<RunError>> {
                 let mut prepared = false;
-                if let Some(cand) = job.verify_candidate.as_ref() {
+                if let WorkerVerify::Deferred(cand) = &job.verify {
                     if let Some(prog) = maker.program() {
                         prog.attach_shared(shared_front);
                     }

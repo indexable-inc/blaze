@@ -1164,11 +1164,11 @@ impl blaze_ladder::body_ids::Make for LazyVerifyMaker<'_, '_, '_, '_, '_, '_, '_
 /// before deferring unanswered rows to the parallel worker pool via [`VerifyCandidate`].
 /// Holds no `&mut Maker`, statically preventing synchronous `Maker::verify` / `SharedTyping::check_one`
 /// stalls on the coordinator thread (Rule 16).
-pub(super) struct DeferredVerifyMaker<'v> {
-    pub(super) verified: &'v mut crate::test_cache::VerifiedCache,
-    pub(super) shared: &'v SharedLazyFront,
-    pub(super) alloc: SharedAlloc<'static>,
-    pub(super) deferred: Option<VerifyCandidate>,
+pub(crate) struct DeferredVerifyMaker<'v> {
+    pub(crate) verified: &'v mut crate::test_cache::VerifiedCache,
+    pub(crate) shared: &'v SharedLazyFront,
+    pub(crate) alloc: SharedAlloc<'static>,
+    pub(crate) deferred: Option<VerifyCandidate>,
 }
 
 impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
@@ -1238,7 +1238,7 @@ impl blaze_ladder::body_ids::Make for DeferredVerifyMaker<'_> {
 /// already persisted and rooted in `HomeCodeStore` from `begin_row`, so `Walk::finish` advances
 /// `Walk` directly from `How::Making` to `How::Done` without a second `CodeStore::get` or a
 /// redundant `Walk::abandon` + `Walk::begin` re-key/re-walk (Rule 16).
-pub(super) struct VerifiedHitNoopStore;
+pub(crate) struct VerifiedHitNoopStore;
 
 impl blaze_ladder::code_records::CodeStore for VerifiedHitNoopStore {
     fn get(&self, key: CodeKey) -> Result<Option<&[u8]>, blaze_ladder::code_records::StoreError> {

@@ -6431,7 +6431,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                         name,
                         enclosers,
                         lir_key_spec: None,
-                        verify_candidate: None,
+                        verify: crate::code_pool::WorkerVerify::CacheMiss,
                     },
                 ))
             }

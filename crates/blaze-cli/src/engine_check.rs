@@ -1783,9 +1783,10 @@ impl<'r> RunSdk<'r> {
 pub(crate) struct StoreMapped(());
 
 impl<'r, 'm> Standing<'r, 'm> {
-    /// Maps all store segments and returns the zero-cost [`StoreMapped`] proof token (Rules 73, 74).
-    pub(crate) fn map_all(&mut self, cx: &Cx) -> Result<StoreMapped, CliError> {
-        self.store.map_all(cx)?;
+    /// Maps all store segments for explicit maintenance/bulk-walk paths and returns the zero-cost
+    /// [`StoreMapped`] proof token (Rules 73, 74).
+    pub(crate) fn map_all_for_maintenance(&mut self, cx: &Cx) -> Result<StoreMapped, CliError> {
+        self.store.map_all_for_maintenance(cx)?;
         Ok(StoreMapped(()))
     }
 
@@ -1818,7 +1819,7 @@ impl<'r, 'm> Standing<'r, 'm> {
         if !crates.iter().any(|one| one.closed && one.names_at.is_some()) {
             return Ok(None);
         }
-        let Some(snapshot) = self.store.snapshot()? else {
+        let Some(snapshot) = self.store.lazy_snapshot()? else {
             return Ok(None);
         };
         let tool = crate::engine_seeds::tool_of(&blaze_engine::Tools(self.tools));
@@ -2257,7 +2258,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
         return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: root unreadable"));
     };
     let graph_key = {
-        let snapshot = store.snapshot_in(alloc)?;
+        let snapshot = store.lazy_snapshot_in(alloc)?;
         let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
         let Some(header) = stored.header(Name::unit_graph()).map_err(crate::engine_answer::page_error)? else {
             return Ok(ScopedWholeLines::Skipped("whole-lines cert skipped: no unit_graph header"));
@@ -2343,7 +2344,7 @@ fn filter_whole_lines_for_scope<'a, 'm, D: blaze_core::Driver, S: crate::store::
     let contains_bytes = |haystack: &[u8], needle: &[u8]| -> bool {
         !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
     };
-    let snapshot = store.snapshot_in(alloc)?;
+    let snapshot = store.lazy_snapshot_in(alloc)?;
     let stored = crate::engine_answer::Stored::new(&whole_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
     let mut filtered = crate::engine_lines::Lines::new_in(alloc);
     let mut scoped_bodies_whole = true;
@@ -3647,9 +3648,10 @@ pub(crate) fn open_pinned_standing<R>(
         Ok(stood_root) => stood_root,
         Err(why) => return Err(EngineCheckError::StartNoAnswer { why: Some(why) }.into()),
     };
-    crate::store::Store::map_all(&mut store, cx)?;
     phases.mark_cx(cx, "pinned_open_root", frame);
-    let snapshot = store.snapshot_in(alloc)?;
+    // Lazy on-demand snapshot: maps ZERO unrelated segments of a multi-GiB store on `jit-exec`
+    // boot, mapping individual segments only on Ribbon sidecar hit (Rule 16, Rule 54).
+    let snapshot = store.lazy_snapshot_in(alloc)?;
     let headers = blaze_engine::pages::Headers::Absent { since: blaze_engine::Gen(0) };
     let stored = crate::engine_answer::Stored::new(&stood_root, &snapshot, &headers, blaze_engine::pages::Check::Store, alloc);
     let rows = stored.answer();
@@ -3932,7 +3934,7 @@ fn try_test_selection_from_stored<'f>(
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
             continue;
         };
-        let snapshot = opened.lent.snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
+        let snapshot = opened.lent.open_lazy_snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
         let stored = crate::engine_answer::Stored::new(&root_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
         let Ok(Some(header)) = stored.header(Name::unit_graph()) else { continue };
         let Some(graph_key) = header.record else { continue };
@@ -4076,7 +4078,7 @@ fn try_test_target_selection_from_stored<'f>(
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
             continue;
         };
-        let snapshot = opened.lent.snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
+        let snapshot = opened.lent.open_lazy_snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
         let stored = crate::engine_answer::Stored::new(&root_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
         let Ok(Some(header)) = stored.header(Name::unit_graph()) else { continue };
         let Some(graph_key) = header.record else { continue };
@@ -4536,7 +4538,7 @@ fn try_bin_selection_from_stored<'f>(
         let Ok(root_dir) = crate::engine_answer::open_root_from_lent(&opened.lent, pointer.root, alloc)? else {
             continue;
         };
-        let snapshot = opened.lent.snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
+        let snapshot = opened.lent.open_lazy_snapshot_in(alloc).map_err(crate::store::PlaceError::Snapshot)?;
         let stored = crate::engine_answer::Stored::new(&root_dir, &snapshot, &pointer.headers, blaze_engine::pages::Check::Store, alloc);
         let Ok(Some(header)) = stored.header(Name::unit_graph()) else { continue };
         let Some(graph_key) = header.record else { continue };
@@ -5030,8 +5032,7 @@ fn check_and_open<R>(
                 _ => None,
             };
             let snapshot = if start_err.is_none() && stood_root.is_some() {
-                crate::store::Store::map_all(&mut store, cx)?;
-                Some(store.snapshot_in(alloc)?)
+                Some(store.lazy_snapshot_in(alloc)?)
             } else {
                 None
             };
@@ -6639,7 +6640,7 @@ fn checking<'f, 's: 'f>(
                 crate::engine_ready_edit::StoredBase::ToolsMoved | crate::engine_ready_edit::StoredBase::ScopedNarrow
             ) || sweep_may_do_io(&pointer.leaves, marked_for_io))
         {
-            crate::store::Store::map_all(&mut store, cx)?;
+            crate::store::Store::map_all_for_maintenance(&mut store, cx)?;
         }
         #[cfg(test)]
         if let Some(delay) = SWEEP_DELAY_BEFORE_FOLLOW.with(core::cell::Cell::get) {
@@ -6817,7 +6818,7 @@ fn checking<'f, 's: 'f>(
         #[cfg(not(test))]
         let skip_pre_sweep_map_all = false;
         if !skip_pre_sweep_map_all && sweep_may_do_io(&whole_ptr.leaves, whole_marked_for_io) {
-            crate::store::Store::map_all(&mut store, cx)?;
+            crate::store::Store::map_all_for_maintenance(&mut store, cx)?;
         }
         let sdk_digest_fn = || match lazy_sdk {
             Some(lazy) => lazy.sdk_digest(cx, Some(opened.home.dir()), wall_ns),
@@ -6919,7 +6920,7 @@ fn checking<'f, 's: 'f>(
     #[cfg(not(test))]
     let skip_map_all = false;
     if !skip_map_all {
-        crate::store::Store::map_all(&mut store, cx)?;
+        crate::store::Store::map_all_for_maintenance(&mut store, cx)?;
     }
     // Past both certificate fast paths: materialize the request arena, phase ledger, and status
     // board once when deferred.

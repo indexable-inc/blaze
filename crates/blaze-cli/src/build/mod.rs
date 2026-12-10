@@ -30,7 +30,7 @@ mod jit;
 mod link;
 mod lto;
 mod walk;
-mod walk_cache;
+pub(crate) mod walk_cache;
 #[cfg(test)]
 mod tests;
 
@@ -954,7 +954,7 @@ fn export_program_core<'f>(
         let front_res = (|| -> Result<_, CliError> {
             // Ensure the store is mapped before reading records: on a warm certificate hit,
             // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
-            let _store_mapped: StoreMapped = standing.map_all(cx)?;
+            let _store_mapped: StoreMapped = standing.map_all_for_maintenance(cx)?;
             let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
             let owner = run_names::Owner::At(at);
             let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;

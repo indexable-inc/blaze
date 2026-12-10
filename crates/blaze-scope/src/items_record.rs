@@ -327,6 +327,8 @@ pub enum StoreRefusal {
     PointerTag,
     /// A record whose index was published before its bytes (never, by construction).
     Unpublished,
+    /// On-demand lazy mapping or verification of a segment failed on first Ribbon hit.
+    LazyMap { segment: u64, generation: u64 },
 }
 
 /// Header field [`F_STD`]: 0 for Rust's `std`, 1 + the edition's discriminant for bstd under a

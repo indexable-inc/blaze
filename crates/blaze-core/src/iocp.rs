@@ -2487,6 +2487,10 @@ impl Driver for Iocp {
     fn boot(&self) -> Result<crate::Boot, crate::NoBoot> {
         crate::boot::system()
     }
+
+    fn direct_mmap_root(&self) -> Option<String> {
+        self.root.to_str().map(str::to_owned)
+    }
 }
 
 fn failed(tag: Tag, why: impl fmt::Display) -> Completion {

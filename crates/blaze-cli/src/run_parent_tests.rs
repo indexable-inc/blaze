@@ -2405,6 +2405,8 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
         const D2: u128 = 0x9102;
         const D3: u128 = 0x9103;
         const D2_BIG: u128 = 0x9104;
+        const D4: u128 = 0x9105;
+        const D5: u128 = 0x9106;
 
         struct ChainForm;
         impl Form for ChainForm {
@@ -2464,6 +2466,8 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
                         push_callee(D2, entry);
                     }
                     D2 => push_callee(D3, entry),
+                    D3 => push_callee(D4, entry),
+                    D4 => push_callee(D5, entry),
                     _ => {}
                 }
                 entry.extend_from_slice(&tabled.0.to_le_bytes());
@@ -2523,19 +2527,36 @@ fn speculative_completion_does_not_recursively_prefetch_unweighted_cold_callees(
             assert_eq!(d2_job.symbol, symbol_of(D2).0);
             assert!(!lazy.has_in_flight(symbol_of(D2_BIG).0), "depth-2 > 4 KiB callee must be skipped");
 
-            // Finishing depth-2 speculative D2 MUST NOT prefetch depth-3 D3 (bounded at COLD_SPEC_MAX_DEPTH = 2).
+            // Finishing depth-2 speculative D2 prefetches depth-3 D3, and depth-3 D3 prefetches
+            // depth-4 D4; depth-4 D4 MUST NOT prefetch depth-5 D5 (bounded at COLD_SPEC_MAX_DEPTH = 4).
             let mut d2_entry = Vec::new_in(alloc);
             d2_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d2_job.proof), d2_job.name.as_slice(), &mut d2_entry).expect("make D2");
             let mut d2_callees = Vec::new_in(alloc);
             assert!(must_ok(lazy.finish_pooled_symbol(d2_job.symbol, d2_entry.as_slice(), None, None, None, 136, shared, &mut d2_callees, &mut cached_ready), "finish D2"));
-            assert!(d2_callees.is_empty(), "depth-2 cold speculative completion must NOT prefetch depth-3 D3");
-            assert!(!lazy.has_in_flight(symbol_of(D3).0), "D3 must not be started speculatively");
+            assert_eq!(d2_callees.len(), 1, "depth-2 cold speculative D2 must prefetch depth-3 D3 under COLD_SPEC_MAX_DEPTH = 4");
+            let d3_job = d2_callees.remove_shift(0).0;
+            assert_eq!(d3_job.symbol, symbol_of(D3).0);
 
-            // Once D2 is confirmed executed (`prefetch_executed_symbol`), depth resets to 0 and D3 prefetches!
+            let mut d3_entry = Vec::new_in(alloc);
+            d3_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d3_job.proof), d3_job.name.as_slice(), &mut d3_entry).expect("make D3");
+            let mut d3_callees = Vec::new_in(alloc);
+            assert!(must_ok(lazy.finish_pooled_symbol(d3_job.symbol, d3_entry.as_slice(), None, None, None, 136, shared, &mut d3_callees, &mut cached_ready), "finish D3"));
+            assert_eq!(d3_callees.len(), 1, "depth-3 cold speculative D3 must prefetch depth-4 D4 under COLD_SPEC_MAX_DEPTH = 4");
+            let d4_job = d3_callees.remove_shift(0).0;
+            assert_eq!(d4_job.symbol, symbol_of(D4).0);
+
+            let mut d4_entry = Vec::new_in(alloc);
+            d4_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(d4_job.proof), d4_job.name.as_slice(), &mut d4_entry).expect("make D4");
+            let mut d4_callees = Vec::new_in(alloc);
+            assert!(must_ok(lazy.finish_pooled_symbol(d4_job.symbol, d4_entry.as_slice(), None, None, None, 136, shared, &mut d4_callees, &mut cached_ready), "finish D4"));
+            assert!(d4_callees.is_empty(), "depth-4 cold speculative completion must NOT prefetch depth-5 D5");
+            assert!(!lazy.has_in_flight(symbol_of(D5).0), "D5 must not be started speculatively");
+
+            // Once D4 is confirmed executed (`prefetch_executed_symbol`), depth resets to 0 and D5 prefetches!
             lazy.note_executed_speculative();
-            lazy.prefetch_executed_symbol(symbol_of(D2).0, None, 136, shared, &mut d2_callees, &mut cached_ready);
-            assert_eq!(d2_callees.len(), 1, "confirmed-executed D2 resets depth to 0 and prefetches D3");
-            assert_eq!(d2_callees[0].0.symbol, symbol_of(D3).0);
+            lazy.prefetch_executed_symbol(symbol_of(D4).0, None, 136, shared, &mut d4_callees, &mut cached_ready);
+            assert_eq!(d4_callees.len(), 1, "confirmed-executed D4 resets depth to 0 and prefetches D5");
+            assert_eq!(d4_callees[0].0.symbol, symbol_of(D5).0);
             must_ok(lazy.withdraw_all_in_flight(), "withdraw");
         }
 
@@ -2624,9 +2645,10 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
     const SECOND_ROOT: u128 = 0x8001;
     const SECOND_BASE: u128 = 0x8200;
 
-    assert_eq!(cold_spec_limit(136), 17, "18-core spec_limit=136 must derive 17-worker cold headroom");
-    assert_eq!(cold_spec_limit(64), 8);
+    assert_eq!(cold_spec_limit(136), 68, "18-core spec_limit=136 must derive spec_limit/2 = 68 cold headroom");
+    assert_eq!(cold_spec_limit(64), 32);
     assert_eq!(cold_spec_limit(32), COLD_PREFETCH_FANOUT);
+    assert_eq!(cold_spec_limit(4), 4);
     assert_eq!(cold_spec_limit(2), 2);
 
     struct SizedForm;
@@ -2800,10 +2822,10 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         let mut callees = Vec::new_in(alloc);
         let mut cached_ready = Vec::new_in(alloc);
         assert!(must_ok(
-            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, None, 32, shared, &mut callees, &mut cached_ready),
+            lazy.finish_pooled_symbol(root_sym.0, root_entry.as_slice(), None, None, None, 4, shared, &mut callees, &mut cached_ready),
             "finish ROOT",
         ));
-        assert_eq!(callees.len(), COLD_PREFETCH_FANOUT, "cold demand prefetch must cap fanout at cold_spec_limit(32)=4");
+        assert_eq!(callees.len(), 4, "cold demand prefetch must cap fanout at cold_spec_limit(4)=4");
         let got: std::vec::Vec<[u8; 32]> = callees.iter().map(|(j, _)| j.symbol).collect();
         let expected = [
             symbol_of(BASE + 2).0,
@@ -2815,7 +2837,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         assert!(!lazy.has_in_flight(symbol_of(BASE).0), "giant callee 0 must wait until demanded");
         assert!(!lazy.has_in_flight(symbol_of(BASE + 1).0), "giant callee 1 must wait until demanded");
 
-        // With 4 cold speculative jobs already in flight and `cold_spec_limit(32) == 4`,
+        // With 4 cold speculative jobs already in flight and `cold_spec_limit(4) == 4`,
         // finishing a second Demand must not add any further cold speculative jobs!
         let second_sym = symbol_of(SECOND_ROOT);
         let PooledLookup::Begun(second_job) = must_ok(lazy.begin_pooled_demand(&second_sym, shared), "begin SECOND_ROOT") else {
@@ -2825,7 +2847,7 @@ fn cold_prefetch_caps_fanout_and_skips_giant_items_while_pgo_bypasses_size_gate(
         second_job.order.make(&mut worker, &crate::code_pool::PoolGrant::for_tests(second_job.proof), second_job.name.as_slice(), &mut second_entry).expect("make SECOND_ROOT");
         let mut second_callees = Vec::new_in(alloc);
         assert!(must_ok(
-            lazy.finish_pooled_symbol(second_sym.0, second_entry.as_slice(), None, None, None, 32, shared, &mut second_callees, &mut cached_ready),
+            lazy.finish_pooled_symbol(second_sym.0, second_entry.as_slice(), None, None, None, 4, shared, &mut second_callees, &mut cached_ready),
             "finish SECOND_ROOT",
         ));
         assert!(second_callees.is_empty(), "total cold in-flight speculative jobs must respect cold_spec_limit");

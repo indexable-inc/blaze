@@ -63,6 +63,8 @@
 
 pub mod arch;
 #[cfg(unix)]
+pub mod bundle_mmap;
+#[cfg(unix)]
 pub mod bundle_native;
 pub mod code_unwind;
 #[cfg(unix)]

@@ -2077,7 +2077,7 @@ mod checkout_tests {
             fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> {
                 Ok(())
             }
-            fn map_all(&mut self, _: &Cx) -> Result<(), CliError> {
+            fn map_all_for_maintenance(&mut self, _: &Cx) -> Result<(), CliError> {
                 Ok(())
             }
             fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> {

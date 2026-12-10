@@ -584,7 +584,10 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                 Ok(BatchWalkBegin::Done)
             }
             Ok(Err(pend)) => {
-                let verify_candidate = verify_maker.deferred.take();
+                let verify = match verify_maker.deferred.take() {
+                    Some(cand) => crate::code_pool::WorkerVerify::Deferred(cand),
+                    None => crate::code_pool::WorkerVerify::CacheMiss,
+                };
                 let name_slice = self.walk.name(row);
                 let mut name = Vec::with_capacity_in(name_slice.len(), self.heap.shared());
                 name.extend_from_slice(name_slice);
@@ -611,7 +614,7 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                     name,
                     enclosers,
                     lir_key_spec,
-                    verify_candidate,
+                    verify,
                     code_flight: self
                         .codes
                         .flight_root()

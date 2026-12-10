@@ -579,7 +579,7 @@ fn flush_history(tape: &Tape, plant: PlacePlant, end: FlushEnd) -> Result<(), Br
     disk.borrow_mut().crash();
     let reopened = flush_process(&disk, 3, 2);
     let place = PlainPlace::new(&reopened, false);
-    place.map_all().expect("verify payload segments after reboot");
+    place.map_all_for_maintenance().expect("verify payload segments after reboot");
     require(reopened.report_with(|report| report.whole == Some(generation) && report.lost.is_empty()), FlushBroken::RecoveredManifest)?;
     require(
         if committed { fate_group_is(&place, 4, &all_reach) } else { fate_group_is(&place, 1, &[key(2)]) },
@@ -901,7 +901,7 @@ fn coalesced_history(tape: &Tape, swarm: StorageFaultSwarm, plant: PlacePlant, e
 
     let reopened = flush_process(&disk, 3, 2);
     let place = PlainPlace::new(&reopened, false);
-    match place.map_all() {
+    match place.map_all_for_maintenance() {
         Ok(()) => {}
         Err(err) => {
             bstd::error::ignored(err, TestIgnore::OracleMismatch);

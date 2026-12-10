@@ -221,6 +221,10 @@ impl Driver for LentDriver {
     fn boot(&self) -> Result<Boot, NoBoot> {
         self.io.boot()
     }
+
+    fn direct_mmap_root(&self) -> Option<alloc::string::String> {
+        self.io.direct_mmap_root()
+    }
 }
 
 #[cfg(test)]

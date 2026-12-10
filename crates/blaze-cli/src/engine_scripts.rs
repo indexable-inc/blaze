@@ -327,7 +327,7 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
     fn put_parts(&mut self, _: &Cx, _: Key, _: &[&[u8]]) -> Result<(), CliError> { Err(self.refused()) }
     fn put_record(&mut self, _: &Cx, _: Key, _: blaze_keyed::kind::Tag, _: &[&[u8]], _: &[u8]) -> Result<blaze_keyed::store::Put, CliError> { Err(self.refused()) }
     fn index_beside(&mut self, _: &Cx, _: Key, _: &[Key]) -> Result<(), CliError> { Err(self.refused()) }
-    fn map_all(&mut self, _: &Cx) -> Result<(), CliError> { Err(self.refused()) }
+    fn map_all_for_maintenance(&mut self, _: &Cx) -> Result<(), CliError> { Err(self.refused()) }
     fn after_answer(&mut self, _: &Cx, _: &mut blaze_drive::profile::Profile) -> Result<(), CliError> { Err(self.refused()) }
     fn public_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no public crate list") }
     fn toolchain_crates(&mut self, _: &[ContentId]) { unreachable!("a module lookup has no toolchain crate list") }

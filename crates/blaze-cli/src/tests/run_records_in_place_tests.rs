@@ -163,7 +163,7 @@ impl<'m> Store<'m> for Placed<'m> {
         // Every put here is local (`put` and `put_parts` above), so the owner's namespace is too.
         Ok(self.place.put_record(key, false, tag, bytes)?)
     }
-    fn map_all(&mut self, _cx: &Cx) -> Result<(), CliError> {
+    fn map_all_for_maintenance(&mut self, _cx: &Cx) -> Result<(), CliError> {
         Ok(())
     }
     fn after_answer(&mut self, _cx: &Cx, _profile: &mut blaze_drive::profile::Profile) -> Result<(), CliError> {

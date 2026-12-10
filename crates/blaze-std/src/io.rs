@@ -221,6 +221,14 @@ impl Backend {
         }
     }
 
+    fn direct_mmap_root(&self) -> Option<String> {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            Backend::Native(driver) => driver.direct_mmap_root(),
+            Backend::Sim(_) | Backend::Guest(_) => None,
+        }
+    }
+
     /// `parts`, in order, on the standard stream `stream`, as one write: the driver's one
     /// reach for output, one call per flush of an [`Out`]'s buffer. Not an [`Effect`]: the
     /// native driver performs one on a thread of its own per stream, which a `hello` cannot
@@ -1691,6 +1699,14 @@ impl Io {
         match &self.reach {
             Reach::Shared { world, .. } => world.lock().driver.boot(),
             Reach::Hosted => Err(blaze_core::NoBoot { source: "a hosted guest", why: String::from("its host table carries no boot") }),
+        }
+    }
+
+    /// Host filesystem root path when backed by a real OS driver (used by `LentDriver::direct_mmap_root`).
+    pub(crate) fn direct_mmap_root(&self) -> Option<String> {
+        match &self.reach {
+            Reach::Shared { world, .. } => world.lock().driver.direct_mmap_root(),
+            Reach::Hosted => None,
         }
     }
 

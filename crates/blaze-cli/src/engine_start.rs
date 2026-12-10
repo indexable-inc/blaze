@@ -1754,7 +1754,7 @@ fn suite_item_delta<'a, 'r: 'a, 'm: 'a>(
     let (oracle, _) = build_page_reuse_oracle(cx, &mut *standing.store, prior, standing.root, shared, alloc)?;
     let Some(oracle) = oracle else { return Ok(None) };
     let Some(prior_root) = decode_root_from_store(cx, &mut *standing.store, Key(prior), shared)? else { return Ok(None) };
-    let prior_snapshot = standing.lent.snapshot_in(shared).map_err(|why| CliError::Store(
+    let prior_snapshot = standing.lent.open_lazy_snapshot_in(shared).map_err(|why| CliError::Store(
         crate::store::StoreFailure::SnapshotRead { reading: "the prior test suite", of: "RunIds", key: scoped, why },
     ))?;
     let headers = blaze_engine::pages::Headers::Absent { since: prior_root.serial };
@@ -2576,6 +2576,7 @@ fn probe_warm_direct_mmap<'r>(
     tools: &[Tool; KINDS],
     today: &crate::start_list::Today,
     builder: &blaze_ladder::code_records::Builder,
+    pgo_keys: &crate::pgo_store::PgoKeyBundle,
     native_library: Option<[u8; 32]>,
     pgo_key: Option<&blaze_cas::Key>,
     overrides_pgo_shape: Option<ContentId>,
@@ -2587,6 +2588,7 @@ fn probe_warm_direct_mmap<'r>(
         lent,
         today,
         builder,
+        pgo_keys,
         native_library,
         pgo_key,
         overrides_pgo_shape,
@@ -2762,6 +2764,14 @@ fn run_program_with(
         overrides.external_blzpgo = Some(ext_slice);
         overrides.external_blzpgo_digest = Some(ext_digest);
     }
+    let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
+        standing.lent,
+        producer,
+        today.name,
+        overrides.pgo_key.as_ref(),
+        alloc,
+    )
+    .map_err(|why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Pgo(why), heap.alloc())))?;
     let native_library = native.send.map(|s| s.library.0);
     let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
     let direct_mmap_hit = probe_warm_direct_mmap(
@@ -2773,6 +2783,7 @@ fn run_program_with(
         &standing.tools,
         &today,
         &builder,
+        &pgo_keys,
         native_library,
         overrides.pgo_key.as_ref(),
         overrides.pgo_shape,
@@ -2784,7 +2795,7 @@ fn run_program_with(
     let ids_snap = if direct_mmap_hit.is_some() {
         None
     } else {
-        standing.store.snapshot()?
+        standing.store.lazy_snapshot()?
     };
     let (mut made, ids_line, closed_crates_digest, mut lazy_bytes_opt) =
         if let Some((cached_closed, table_bytes)) = direct_mmap_hit {
@@ -2858,7 +2869,7 @@ fn run_program_with(
     if let Some(status_out) = status_out {
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
-    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
+    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
     drop(names);
     drop(ids);
     read.add_by_need(scope_records.counts());
@@ -3294,7 +3305,7 @@ pub(crate) fn run_tests_status(
             return Err(CliError::Start(StartError::AbortTests { test: shown(test), dependency: shown(dependency) }));
         }
         phases.mark_cx(cx, "test_inventory", frame);
-        let ids_snap = standing.store.snapshot()?;
+        let ids_snap = standing.store.lazy_snapshot()?;
         let ids_erased = blaze_own::Erased::new(frame);
         let ids_bump = ids_erased.bump();
         let began = phases.now();
@@ -4592,7 +4603,7 @@ mod tests {
                         let mut facts = super::start_facts(&standing, &fs, phases, crate::lints::Lints::NONE);
                         let answered = crate::run_names::FromEngine { graph: standing.graph, names: standing.names };
                         let mut read = crate::engine_records::EngineRecords::new(heap.alloc());
-                        let _mapped = standing.map_all(&cx)?;
+                        let _mapped = standing.map_all_for_maintenance(&cx)?;
                         let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, "app/src/main.rs", heap, frame)
                             .map_err(crate::CliError::RunNames)?;
                         let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)

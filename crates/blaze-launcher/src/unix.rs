@@ -1104,6 +1104,8 @@ enum BundleReadError {
     Read(Errno),
     NotRegular,
     ReadRange,
+    Map(Errno),
+    PageSize,
     Format(blaze_export::bundle::BundleError),
     PayloadSize,
 }
@@ -1135,6 +1137,10 @@ impl Show for BundleReadError {
             Self::ReadRange => {
                 out.str("unexpected end of bundle executable");
             }
+            Self::Map(errno) => write_errno(out, "mmap bundle executable", errno),
+            Self::PageSize => {
+                out.str("cannot query host page size for bundle mapping");
+            }
             Self::Format(ref why) => {
                 why.show(out);
             }
@@ -1160,7 +1166,45 @@ fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>
     Ok(())
 }
 
-fn read_bundle<'a>(exe: &Path, alloc: blaze_own::Alloc<'a>) -> Result<Option<blaze_own::AVec<'a, u8>>, BundleReadError> {
+fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
+    let mut at = 0usize;
+    if let Some(home) = std::env::var_os("HOME") {
+        let h = home.as_os_str().as_bytes();
+        let suffix = b"/.blaze/bundle-verified";
+        if !h.is_empty() && h.len() + suffix.len() < buf.len() {
+            buf[..h.len()].copy_from_slice(h);
+            at = h.len();
+            buf[at..at + suffix.len()].copy_from_slice(suffix);
+            at += suffix.len();
+            return Some(at);
+        }
+    }
+    let tmp = b"/tmp/blaze-bundle-verified-";
+    let uid = blaze_sys::posix::thread::geteuid();
+    let uid_hex = blaze_hex::encode_array::<4, 8>(&uid.to_be_bytes());
+    if tmp.len() + uid_hex.len() < buf.len() {
+        buf[..tmp.len()].copy_from_slice(tmp);
+        at = tmp.len();
+        buf[at..at + uid_hex.len()].copy_from_slice(&uid_hex);
+        at += uid_hex.len();
+        return Some(at);
+    }
+    None
+}
+
+fn force_verify_bundle_requested() -> bool {
+    if std::env::var_os("BLAZE_VERIFY_BUNDLE")
+        .is_some_and(|v| !v.is_empty() && v.as_os_str().as_bytes() != b"0")
+    {
+        return true;
+    }
+    std::env::args_os().skip(1).any(|arg| arg.as_os_str().as_bytes() == b"--verify-bundle")
+}
+
+fn read_bundle(
+    exe: &Path,
+) -> Result<Option<(blaze_launch_rt::run_mode::MmapBundleSlice, blaze_launch_rt::run_mode::VerifiedBundleProof)>, BundleReadError> {
+    use blaze_launch_rt::run_mode::{BundleStamp, MmapBundleSlice, VerifiedBundleProof};
     use blaze_sys::posix::{io, proc};
 
     // SAFETY: this byte is inside the static. Read the value patched into the
@@ -1199,18 +1243,38 @@ fn read_bundle<'a>(exe: &Path, alloc: blaze_own::Alloc<'a>) -> Result<Option<bla
     if payload_len > blaze_launch::bundle_archive::MOST_ARCHIVE_BYTES {
         return Err(BundleReadError::PayloadSize);
     }
-    // Keep an owned snapshot so file writes and truncation cannot change the
-    // bytes between digest verification and boot image loading.
-    let mut payload = blaze_own::AVec::with_capacity_in(payload_len, alloc);
-    read_bundle_at(file.fd(), trailer.payload_offset, &mut payload.spare_capacity_mut()[..payload_len])?;
-    // SAFETY: a successful read initialized every byte in the requested range.
-    unsafe { payload.set_len(payload_len) };
-    trailer.verify(&payload).map_err(BundleReadError::Format)?;
-    Ok(Some(payload))
+    let page = blaze_launch_rt::sys::page().map_err(|_| BundleReadError::PageSize)?;
+    // Zero-copy read-only private `mmap` directly from the executable's page cache (Rule 51).
+    let slice = MmapBundleSlice::map_fd(file.fd(), trailer.payload_offset, payload_len, page)
+        .map_err(BundleReadError::Map)?;
+    let stamp = blaze_core::boot::system().ok().map(|boot| BundleStamp {
+        boot_id: boot.0,
+        dev: status.st_dev as u64,
+        ino: status.st_ino,
+        size: file_len,
+        mtime_sec: status.st_mtime,
+        mtime_nsec: status.st_mtime_nsec,
+        payload_offset: trailer.payload_offset,
+        payload_len: trailer.payload_len,
+        digest_prefix: trailer.digest_prefix,
+    });
+    let mut cache_buf = [0u8; 4096];
+    let cache_dir = bundle_marker_cache_dir(&mut cache_buf).map(|n| &cache_buf[..n]);
+    let force_verify = force_verify_bundle_requested();
+    let (proof, _outcome) = VerifiedBundleProof::verify_or_reuse_boot_marker(
+        &slice,
+        &trailer,
+        stamp,
+        cache_dir,
+        force_verify,
+    )
+    .map_err(BundleReadError::Format)?;
+    Ok(Some((slice, proof)))
 }
 
 fn start_bundle(
-    payload: blaze_own::AVec<'_, u8>,
+    bundle: blaze_launch_rt::run_mode::MmapBundleSlice,
+    proof: blaze_launch_rt::run_mode::VerifiedBundleProof,
     exe: &Path,
     os: &'static blaze_core::Os,
     shared: blaze_own::SharedAlloc<'static>,
@@ -1235,12 +1299,12 @@ fn start_bundle(
             Err(blaze_own::Overflow { .. }) => stop(CANNOT_RUN, "JIT bundle startup diagnostic exceeds the text limit"),
         }
     };
-    let start = match run_mode::bundle_start(&payload) {
+    let start = match run_mode::bundle_start(&bundle, &proof) {
         Ok(start) => start,
         Err(why) => failed(why),
     };
     let run = |handed| -> ! {
-        match run_mode::run_bundle(payload, start, handed, shared) {
+        match run_mode::run_bundle(bundle, proof, start, handed, shared) {
             Ok(never) => match never {},
             Err(why) => failed(why),
         }
@@ -1287,8 +1351,8 @@ pub(crate) fn main() {
         Ok(exe) => exe,
         Err(why) => stop(CANNOT_RUN, &format!("this process's own path does not read: {why}")),
     };
-    match read_bundle(&exe, shared.local()) {
-        Ok(Some(payload)) => start_bundle(payload, &exe, os, shared),
+    match read_bundle(&exe) {
+        Ok(Some((bundle, proof))) => start_bundle(bundle, proof, &exe, os, shared),
         Ok(None) => {}
         Err(why) => {
             let mut text = blaze_own::FixedString::<8192>::new();
