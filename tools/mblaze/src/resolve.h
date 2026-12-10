@@ -17,6 +17,8 @@ typedef struct MbResolvedProgram {
     size_t enum_count;
     MbItem **consts;
     size_t const_count;
+    MbItem **statics;
+    size_t static_count;
     MbItem **fns;
     size_t fn_count;
     int32_t main_fn_idx;

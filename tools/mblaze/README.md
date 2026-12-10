@@ -1,38 +1,46 @@
-# mblaze — Stage-0 Auditable Core-Blaze to ISO C99 Bootstrap Compiler
+# mblaze — Strict ISO C99 Stage-0 Bootstrap Compiler for Blaze
 
-`mblaze` is a tiny, zero-dependency, human-auditable ISO C99 transpiler for the Stage-0 Core-Blaze
-subset. It compiles cleanly under GCC, Clang, TinyCC, and CompCert using only the six ISO C99
-headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`, `<stdio.h>`, `<stdlib.h>`, `<string.h>`).
+`mblaze` is a zero-dependency, human-auditable ISO C99 transpiler that lowers Blaze/Rust `.rs`
+sources directly to deterministic, zero-UB ISO C99. It compiles cleanly under GCC, Clang, TinyCC,
+and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<stdbool.h>`,
+`<stdio.h>`, `<stdlib.h>`, `<string.h>`).
 
-## 3-Stage Trusting-Trust Bootstrap Plan (Guix / Mes Style)
+## Frozen-Snapshot + Auditable Portable Seed + DDC Plan
 
-1. **Stage 0 (`tools/mblaze/`):** Auditable C99 transpiler (`mblaze`) built from source by any
-   system C99 compiler; lowers Core-Blaze source to zero-UB ISO C99.
-2. **Stage 1 (`blaze-seed`):** Minimal Blaze compiler written in Core-Blaze, compiled via
-   `mblaze` + C99 into a native Stage-1 binary.
-3. **Stage 2 == Stage 3 Fixpoint:** `blaze-seed` builds full `blaze` (Stage 2), which rebuilds
-   itself (Stage 3); byte-identical Stage 2 and Stage 3 binaries prove a reproducible,
-   binary-seed-free bootstrap chain.
+1. **2-Stage `mrustc` Path:** Grow `mblaze` along the bottom-up crate ladder (see
+   [LADDER.md](LADDER.md)) until it compiles one pinned lean `blaze-min` snapshot directly to C99,
+   then **freeze `mblaze`** permanently (zero ongoing C maintenance).
+2. **Stepping-Stone Chain + Portable Seed:** Future releases advance via pure-source stepping
+   stones (`mblaze -> v0.2 -> v0.3 -> ... -> latest`) and publish a fast 1-hop portable seed
+   (WASM64/C) whose SHA-256 is provably derived from that chain.
+3. **Diverse Double-Compiling (DDC) & `verify_chain`:** `mblaze` emits 100% deterministic C99
+   (zero timestamps, zero host paths, zero pointer-order dependence). Building `mblaze` with two
+   independent C99 compilers (Clang vs GCC/TinyCC) under `SOURCE_DATE_EPOCH=0` yields byte-identical
+   C99 and Stage-2 == Stage-3 SHA-256 hashes, verifiable by anyone with `cc` + `git` via
+   `verify_chain`.
 
 ## Build & Verify
 
 ```sh
-cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
+cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
   tools/mblaze/src/*.c -o /tmp/mblaze
 
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 
-/tmp/verify_stage0 /tmp/mblaze tools/mblaze cc
+/tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 ```
 
-## Stage-0 Core-Blaze Subset
+## Implemented Subset (Stage 0 + Milestone 2)
 
-- **Items:** `struct`, tagged-union `enum` (unit, tuple, and struct variants), `const`, `fn`,
-  `impl` inherent methods (`self`, `&self`, `&mut self`, associated `Type::new`), `using (cap: &mut Ty, ...)`.
-- **Capabilities:** First-class `using` capability resolution automatically threads matching
-  in-scope `using` parameters and local capabilities into callees.
-- **Types & Safety:** Primitives (`()`, `bool`, `u8`..`u64`, `usize`, `i8`..`i64`, `isize`, `&str`),
-  `&T`, `&mut T`, bounds-checked `&[T]`/`&mut [T]` slices, `[T; N]` arrays, checked integer
-  arithmetic, exhaustive `match`, `if`/`else`, `while`, `loop`, `println!`/`print!`, and
-  `MbBumpAlloc` in `runtime/mblaze_rt.h`.
+- **Modules & Attributes:** `mod foo;` (`.rs` / `foo/mod.rs`), inline `mod foo { ... }`,
+  `use a::b::{C, D as E};`, `crate::` / `super::` / `self::`, `#[...]` / `#![...]` attributes
+  (skipping `#[cfg(test)]` / `#[cfg(all(test, ...))]`), `pub(crate)`.
+- **Generics & Traits:** Generic `struct`/`enum`/`fn`/`impl<T>` + `where`, turbofish `f::<u32>(...)`,
+  demand-driven monomorphization, prelude `Option<T>`/`Result<T, E>`, `trait` (required + default
+  methods), `impl Trait for Type`, `impl<T: Trait>`, static dispatch.
+- **Capabilities & Safety:** First-class `using (cap: &mut Ty, ...)` capability threading,
+  capturing & non-capturing closures (`|a, b| ...`), `type` aliases, tuples `(A, B)` + `.0`/`.1` +
+  `let (a, b) = ...;`, `for x in a..b` / `a..=b` / slice / array, `static` / `static mut`,
+  raw pointers `*const T` / `*mut T` + `unsafe { ... }`, `?` on `Option`/`Result`, bounds-checked
+  slices, checked integer arithmetic, exhaustive `match`, and `MbBumpAlloc` (`runtime/mblaze_rt.h`).

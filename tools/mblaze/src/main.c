@@ -16,8 +16,8 @@ static void print_usage(FILE *out) {
     (void)fprintf(out,
                   "mblaze - Stage-0 Core-Blaze to ISO C99 bootstrap compiler\n"
                   "Usage:\n"
-                  "  mblaze <input.bz> -o <output.c>\n"
-                  "  mblaze --check <input.bz>\n"
+                  "  mblaze <input.rs> -o <output.c>\n"
+                  "  mblaze --check <input.rs>\n"
                   "Options:\n"
                   "  -o <path>            Write generated C99 output to <path> (default: stdout)\n"
                   "  --check              Lex, parse, and resolve only without emitting C99\n"

@@ -140,6 +140,11 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     if (mb_str_eq_cstr(s, "struct")) { return MB_TOK_KW_STRUCT; }
     if (mb_str_eq_cstr(s, "enum")) { return MB_TOK_KW_ENUM; }
     if (mb_str_eq_cstr(s, "impl")) { return MB_TOK_KW_IMPL; }
+    if (mb_str_eq_cstr(s, "trait")) { return MB_TOK_KW_TRAIT; }
+    if (mb_str_eq_cstr(s, "mod")) { return MB_TOK_KW_MOD; }
+    if (mb_str_eq_cstr(s, "use")) { return MB_TOK_KW_USE; }
+    if (mb_str_eq_cstr(s, "type")) { return MB_TOK_KW_TYPE; }
+    if (mb_str_eq_cstr(s, "static")) { return MB_TOK_KW_STATIC; }
     if (mb_str_eq_cstr(s, "let")) { return MB_TOK_KW_LET; }
     if (mb_str_eq_cstr(s, "mut")) { return MB_TOK_KW_MUT; }
     if (mb_str_eq_cstr(s, "const")) { return MB_TOK_KW_CONST; }
@@ -147,6 +152,8 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     if (mb_str_eq_cstr(s, "if")) { return MB_TOK_KW_IF; }
     if (mb_str_eq_cstr(s, "else")) { return MB_TOK_KW_ELSE; }
     if (mb_str_eq_cstr(s, "while")) { return MB_TOK_KW_WHILE; }
+    if (mb_str_eq_cstr(s, "for")) { return MB_TOK_KW_FOR; }
+    if (mb_str_eq_cstr(s, "in")) { return MB_TOK_KW_IN; }
     if (mb_str_eq_cstr(s, "loop")) { return MB_TOK_KW_LOOP; }
     if (mb_str_eq_cstr(s, "break")) { return MB_TOK_KW_BREAK; }
     if (mb_str_eq_cstr(s, "continue")) { return MB_TOK_KW_CONTINUE; }
@@ -158,6 +165,11 @@ static MbTokKind lex_keyword_or_ident(MbStr s) {
     if (mb_str_eq_cstr(s, "false")) { return MB_TOK_KW_FALSE; }
     if (mb_str_eq_cstr(s, "self")) { return MB_TOK_KW_SELF_LOWER; }
     if (mb_str_eq_cstr(s, "Self")) { return MB_TOK_KW_SELF_UPPER; }
+    if (mb_str_eq_cstr(s, "crate")) { return MB_TOK_KW_CRATE; }
+    if (mb_str_eq_cstr(s, "super")) { return MB_TOK_KW_SUPER; }
+    if (mb_str_eq_cstr(s, "unsafe")) { return MB_TOK_KW_UNSAFE; }
+    if (mb_str_eq_cstr(s, "where")) { return MB_TOK_KW_WHERE; }
+    if (mb_str_eq_cstr(s, "move")) { return MB_TOK_KW_MOVE; }
     return MB_TOK_IDENT;
 }
 
@@ -345,6 +357,19 @@ static MbToken lex_char(MbLexer *lx, uint32_t start_line, uint32_t start_col, si
     tok.span.col = start_col;
     tok.span.offset = start_pos;
 
+    /* Distinguish lifetimes ('a, 'static, '_) from char literals ('a', '\n') */
+    if (mb_is_ident_start(lex_peek(lx, 1u)) && lex_peek(lx, 2u) != (unsigned char)'\'') {
+        (void)lex_advance(lx); /* '\'' */
+        while (!lex_eof(lx) && mb_is_ident_cont(lex_peek(lx, 0u))) {
+            (void)lex_advance(lx);
+        }
+        tok.kind = MB_TOK_LIFETIME;
+        tok.span.len = lx->pos - start_pos;
+        tok.text.ptr = lx->src + start_pos;
+        tok.text.len = tok.span.len;
+        return tok;
+    }
+
     (void)lex_advance(lx); /* opening '\'' */
     if (lex_eof(lx) || lex_peek(lx, 0u) == (unsigned char)'\'' ||
         lex_peek(lx, 0u) == (unsigned char)'\n') {
@@ -453,11 +478,18 @@ static MbToken lex_next(MbLexer *lx) {
         case (unsigned char)'.':
             if (lex_peek(lx, 0u) == (unsigned char)'.') {
                 (void)lex_advance(lx);
-                tok.kind = MB_TOK_DOTDOT;
+                if (lex_peek(lx, 0u) == (unsigned char)'=') {
+                    (void)lex_advance(lx);
+                    tok.kind = MB_TOK_DOTDOTEQ;
+                } else {
+                    tok.kind = MB_TOK_DOTDOT;
+                }
             } else {
                 tok.kind = MB_TOK_DOT;
             }
             break;
+        case (unsigned char)'?': tok.kind = MB_TOK_QUESTION; break;
+        case (unsigned char)'#': tok.kind = MB_TOK_HASH; break;
         case (unsigned char)':':
             if (lex_peek(lx, 0u) == (unsigned char)':') {
                 (void)lex_advance(lx);
@@ -610,10 +642,16 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_INT: return "integer literal";
         case MB_TOK_CHAR: return "char literal";
         case MB_TOK_STRING: return "string literal";
+        case MB_TOK_LIFETIME: return "lifetime";
         case MB_TOK_KW_FN: return "'fn'";
         case MB_TOK_KW_STRUCT: return "'struct'";
         case MB_TOK_KW_ENUM: return "'enum'";
         case MB_TOK_KW_IMPL: return "'impl'";
+        case MB_TOK_KW_TRAIT: return "'trait'";
+        case MB_TOK_KW_MOD: return "'mod'";
+        case MB_TOK_KW_USE: return "'use'";
+        case MB_TOK_KW_TYPE: return "'type'";
+        case MB_TOK_KW_STATIC: return "'static'";
         case MB_TOK_KW_LET: return "'let'";
         case MB_TOK_KW_MUT: return "'mut'";
         case MB_TOK_KW_CONST: return "'const'";
@@ -621,6 +659,8 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_KW_IF: return "'if'";
         case MB_TOK_KW_ELSE: return "'else'";
         case MB_TOK_KW_WHILE: return "'while'";
+        case MB_TOK_KW_FOR: return "'for'";
+        case MB_TOK_KW_IN: return "'in'";
         case MB_TOK_KW_LOOP: return "'loop'";
         case MB_TOK_KW_BREAK: return "'break'";
         case MB_TOK_KW_CONTINUE: return "'continue'";
@@ -632,6 +672,11 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_KW_FALSE: return "'false'";
         case MB_TOK_KW_SELF_LOWER: return "'self'";
         case MB_TOK_KW_SELF_UPPER: return "'Self'";
+        case MB_TOK_KW_CRATE: return "'crate'";
+        case MB_TOK_KW_SUPER: return "'super'";
+        case MB_TOK_KW_UNSAFE: return "'unsafe'";
+        case MB_TOK_KW_WHERE: return "'where'";
+        case MB_TOK_KW_MOVE: return "'move'";
         case MB_TOK_LPAREN: return "'('";
         case MB_TOK_RPAREN: return "')'";
         case MB_TOK_LBRACE: return "'{'";
@@ -642,11 +687,14 @@ const char *mb_tok_kind_name(MbTokKind kind) {
         case MB_TOK_SEMI: return "';'";
         case MB_TOK_DOT: return "'.'";
         case MB_TOK_DOTDOT: return "'..'";
+        case MB_TOK_DOTDOTEQ: return "'..='";
         case MB_TOK_COLON: return "':'";
         case MB_TOK_COLONCOLON: return "'::'";
         case MB_TOK_ARROW: return "'->'";
         case MB_TOK_FATARROW: return "'=>'";
         case MB_TOK_BANG: return "'!'";
+        case MB_TOK_QUESTION: return "'?'";
+        case MB_TOK_HASH: return "'#'";
         case MB_TOK_PLUS: return "'+'";
         case MB_TOK_MINUS: return "'-'";
         case MB_TOK_STAR: return "'*'";
