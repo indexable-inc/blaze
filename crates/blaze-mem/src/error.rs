@@ -178,6 +178,9 @@ pub enum OsError {
     /// A sparse region of `reserved` bytes for `tag` is never decommitted: its owner reads past
     /// what it committed ([`crate::Region::decommit_after`]).
     SparseDecommit { tag: Tag, reserved: usize },
+    /// Without virtual memory, page-level `PROT_NONE` / `PAGE_NOACCESS` guard protection is
+    /// unavailable.
+    ProtectUnsupported,
 }
 
 impl OsError {
@@ -320,6 +323,9 @@ impl fmt::Display for OsError {
             OsError::SparseDecommit { tag, reserved } => write!(
                 f,
                 "a sparse {tag:?} region of {reserved} bytes is never decommitted: its owner reads past what it committed"
+            ),
+            OsError::ProtectUnsupported => f.write_str(
+                "without virtual memory, page-level guard protection (PROT_NONE / PAGE_NOACCESS) is unavailable",
             ),
         }
     }
