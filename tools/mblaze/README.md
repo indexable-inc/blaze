@@ -29,20 +29,21 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (22/22 tests incl. 15 real crates live + 16 leaf .o + 17 full real crates .o + 5-mod harness)
+# 2. Run full suite (23/23 tests incl. 19 real crates live + 16 leaf .o + 21 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 55 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 60 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–G)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–H)
 
-- **Wired Engines & Runtime Shims (Waves F–G):**
+- **Wired Engines & Runtime Shims (Waves F–H):**
+  - **Foundation Spine (`blaze-own` 55 files / 56.6K LOC / 205 `using` clauses, `blaze-hex`, `blaze-base64`, `blaze-zstd`)** compiled unmodified to strict ISO C99 `.o` and executed live under ASan+UBSan; portable ISO C99 **`runtime/blaze_sys_c99.rs` + `runtime/mblaze_sys_pal.h`** OS PAL wired automatically for `--workspace` builds; real Cargo `active_features` wired into `#[cfg(feature = "...")]`.
   - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
     `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
     built-in traits; 393 methods).

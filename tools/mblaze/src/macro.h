@@ -29,6 +29,7 @@ typedef struct MbMacroEnv {
 
 void mb_macro_env_init(MbMacroEnv *env);
 void mb_macro_env_free(MbMacroEnv *env);
+void mb_set_active_features(const char *const *features, size_t count);
 
 bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io);
 

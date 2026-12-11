@@ -2991,6 +2991,9 @@ static bool match_pat_rec(
             return false;
         }
         case MB_PAT_TUPLE: {
+            if (pat->sub_pat_count == 0u && val->kind == MB_CVAL_UNIT) {
+                return true;
+            }
             if (val->kind != MB_CVAL_STRUCT || !val->v.st.is_tuple) {
                 return false;
             }
@@ -3222,6 +3225,33 @@ static bool eval_builtin_method(
                                                 ? mb_cval_i64(0, recv->int_prim)
                                                 : mb_cval_u64(0u, recv->int_prim)));
             return eval_int_binop(env, MB_BIN_SUB, zero, *recv, true, span, out);
+        }
+        if ((mb_str_eq_cstr(method, "saturating_add") ||
+             mb_str_eq_cstr(method, "saturating_sub") ||
+             mb_str_eq_cstr(method, "saturating_mul")) && arg_count == 1u && recv->kind == MB_CVAL_U64) {
+            MbConstVal lhs = *recv;
+            MbConstVal rhs = args[0];
+            uint64_t a;
+            uint64_t b;
+            uint64_t mask;
+            uint64_t res;
+            if (!unify_int_operands(env, &lhs, &rhs, span)) {
+                return false;
+            }
+            a = lhs.v.u64;
+            b = rhs.v.u64;
+            mask = (lhs.int_prim == MB_PRIM_U8) ? UINT8_MAX :
+                   (lhs.int_prim == MB_PRIM_U16) ? UINT16_MAX :
+                   (lhs.int_prim == MB_PRIM_U32) ? UINT32_MAX : UINT64_MAX;
+            if (mb_str_eq_cstr(method, "saturating_add")) {
+                res = (a > mask - b) ? mask : (a + b);
+            } else if (mb_str_eq_cstr(method, "saturating_sub")) {
+                res = (a < b) ? 0u : (a - b);
+            } else {
+                res = (b != 0u && a > mask / b) ? mask : (a * b);
+            }
+            *out = mb_cval_u64(res, lhs.int_prim);
+            return true;
         }
         if ((mb_str_eq_cstr(method, "checked_add") ||
              mb_str_eq_cstr(method, "checked_sub") ||
@@ -3694,9 +3724,20 @@ static bool eval_expr_flow(
             return true;
 
         case MB_EXPR_STR:
-        case MB_EXPR_BYTE_STR:
             *out = mb_cval_str(expr->str_val);
             return true;
+
+        case MB_EXPR_BYTE_STR: {
+            size_t bi;
+            MbConstVal *elems = (expr->str_val.len > 0u)
+                                    ? (MbConstVal *)mb_arena_alloc_array(env->arena, expr->str_val.len, sizeof(MbConstVal), 8u)
+                                    : NULL;
+            for (bi = 0u; bi < expr->str_val.len; bi += 1u) {
+                elems[bi] = mb_cval_u64((uint64_t)(uint8_t)expr->str_val.ptr[bi], MB_PRIM_U8);
+            }
+            *out = mb_cval_array(env->arena, elems, expr->str_val.len);
+            return true;
+        }
 
         case MB_EXPR_INT: {
             MbPrimKind pk = (expr->int_suffix != MB_PRIM_NONE) ? expr->int_suffix : expected_prim;
@@ -3720,6 +3761,10 @@ static bool eval_expr_flow(
             }
             if (lookup_const_param(env, expr->name, out)) {
                 return true;
+            }
+            if (expr->resolved_ident_c_name.len > 0u &&
+                find_const_rec(env, expr->resolved_ident_c_name) != NULL) {
+                return mb_const_eval_const(env, expr->resolved_ident_c_name, out);
             }
             if (find_const_rec(env, expr->name) != NULL) {
                 return mb_const_eval_const(env, expr->name, out);
@@ -4146,6 +4191,27 @@ static bool eval_expr_flow(
                             return true;
                         }
                     }
+                }
+                if (mb_str_eq_cstr(head, "Cast") &&
+                    (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate")) &&
+                    expr->arg_count == 1u) {
+                    MbPrimKind dst_p = MB_PRIM_USIZE;
+                    if (expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
+                        dst_p = expr->resolved_ty->prim;
+                    } else if (expr->callee->type_arg_count >= 2u && expr->callee->type_args[1] != NULL &&
+                               expr->callee->type_args[1]->kind == MB_TY_PRIM) {
+                        dst_p = expr->callee->type_args[1]->prim;
+                    } else if (expected_prim != MB_PRIM_NONE) {
+                        dst_p = expected_prim;
+                    }
+                    return eval_cast_prim(env, &eval_args[0], dst_p, expr->span, out);
+                }
+                if (mb_str_eq_cstr(head, "Simd") && mb_str_eq_cstr(tail, "from_array") && expr->arg_count == 1u) {
+                    MbConstField *fld = (MbConstField *)mb_arena_alloc(env->arena, sizeof(MbConstField), 8u);
+                    fld->name = mb_str_from_cstr("lanes");
+                    fld->val = &eval_args[0];
+                    *out = mb_cval_struct(env->arena, mb_str_from_cstr("Simd"), fld, 1u, false);
+                    return true;
                 }
                 if (mb_str_eq_cstr(head, "Option") && mb_str_eq_cstr(tail, "Some") && expr->arg_count == 1u) {
                     *out = mb_cval_enum_tuple(env->arena, head, tail, 1, eval_args, 1u);
