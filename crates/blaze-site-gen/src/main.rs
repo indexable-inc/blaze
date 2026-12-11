@@ -4,24 +4,22 @@
 //! metadata into `site/dist/` and `site/.gen/` with zero TypeScript, zero Bun/Node, and zero
 //! hand-written `.css`/`.html`/`.flecs` files.
 
-#![no_std]
 #![forbid(unsafe_code)]
 #![feature(allocator_api, macro_attr, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
-#![deny(blaze::std_use)]
 
 use core::fmt;
 use core::fmt::Write as _;
 
 use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
 use blaze_site_gen::{BuildInputs, SiteGenError, generate_site};
-use bstd::Cx;
-use bstd::args::Args;
-use bstd::entry::{Error, Status};
-use bstd::fs::{Content, Dir, EntryKind, FsError, ReadWrite, Unsynced, WalkError, WalkLimits};
-use bstd::mem::Bytes;
-use bstd::out::{Out, OutError};
-use bstd::path::{Path, PathError};
+use std::Cx;
+use std::args::Args;
+use std::entry::{Error, Status};
+use std::fs::{Content, Dir, EntryKind, FsError, ReadWrite, Unsynced, WalkError, WalkLimits};
+use std::mem::Bytes;
+use std::out::{Out, OutError};
+use std::path::{Path, PathError};
 
 const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
     folders: 4096,
@@ -33,6 +31,7 @@ const STATIC_WALK_LIMITS: WalkLimits = WalkLimits {
 enum GenCliError {
     Path(PathError),
     Fs(FsError),
+    Walk(WalkError<core::convert::Infallible>),
     Out(OutError),
     Site(SiteGenError),
     Usage(&'static str),
@@ -43,6 +42,7 @@ impl fmt::Display for GenCliError {
         match self {
             GenCliError::Path(e) => write!(f, "{e}"),
             GenCliError::Fs(e) => write!(f, "{e}"),
+            GenCliError::Walk(e) => write!(f, "{e}"),
             GenCliError::Out(e) => write!(f, "{e}"),
             GenCliError::Site(e) => write!(f, "{e}"),
             GenCliError::Usage(msg) => f.write_str(msg),
@@ -107,9 +107,7 @@ fn copy_tree<'a>(
                     enter.enter(i);
                 }
                 EntryKind::File => {
-                    if let Ok(p) = entries.path(i) {
-                        rel_files.push(p);
-                    }
+                    rel_files.push(entries.path(i)?);
                 }
                 EntryKind::Link
                 | EntryKind::Other
@@ -120,12 +118,18 @@ fn copy_tree<'a>(
         Ok::<(), GenCliError>(())
     });
     match walk_res {
-        Ok(_) | Err(WalkError::NoSuchEntry { .. }) => {}
+        Ok(_) => {}
         Err(WalkError::Fs(e)) => return Err(GenCliError::Fs(e)),
         Err(WalkError::Name(e)) => return Err(GenCliError::Path(e)),
         Err(WalkError::Visit(e)) => return Err(e),
-        Err(WalkError::Limit { .. } | WalkError::NotAFolder { .. }) => {
-            return Err(GenCliError::Usage("site/static walk limit exceeded"));
+        Err(WalkError::Limit { folder, limit }) => {
+            return Err(GenCliError::Walk(WalkError::Limit { folder, limit }));
+        }
+        Err(WalkError::NotAFolder { entry, kind }) => {
+            return Err(GenCliError::Walk(WalkError::NotAFolder { entry, kind }));
+        }
+        Err(WalkError::NoSuchEntry { folder, index }) => {
+            return Err(GenCliError::Walk(WalkError::NoSuchEntry { folder, index }));
         }
     }
 
@@ -151,12 +155,12 @@ fn copy_tree<'a>(
     Ok(copied)
 }
 
-#[bstd::main(root = dir("."))]
+#[std::main(root = dir("."))]
 fn main(
     cx: &Cx,
     out: Out,
     args: Args,
-    heap: bstd::mem::Heap,
+    heap: std::mem::Heap,
     root: Dir<ReadWrite>,
 ) -> Result<Status, Error> {
     let heap = heap.root();

@@ -8,7 +8,7 @@ mod refs_film;
 mod rfcs;
 
 use blaze_ecs::{EcsError, Entity, World};
-use blaze_own::Alloc;
+use blaze_own::{Alloc, DropWith, LinearGuard};
 
 use crate::SiteGenError;
 use crate::schema::{
@@ -110,7 +110,12 @@ using alloc: Alloc<'a> {
 /// and typed relations.
 pub fn build_site_world<'a>() -> Result<SiteWorld<'a>, SiteGenError>
 using alloc: Alloc<'a> {
-    let mut w = World::new()?;
+    fn release_world<'a>(#[blaze::consumes] (world, alloc): (World<'a>, Alloc<'a>)) {
+        world.drop_with(alloc);
+    }
+    let release_fn: fn((World<'a>, Alloc<'a>)) = release_world;
+    let mut guarded = LinearGuard::new((World::new()?, alloc), release_fn);
+    let w = &mut guarded.0;
 
     // Register copyable components so `Page` / `Rfc` prefab instantiation copies them cleanly.
     let _ = w.register_copy::<PageTag>()?;
@@ -177,8 +182,8 @@ using alloc: Alloc<'a> {
     )?;
     w.set(nav_github, Icon { name: "github" })?;
 
-    let refs_root = refs_film::populate_refs(&mut w)?;
-    let film_root = refs_film::populate_film(&mut w)?;
+    let refs_root = refs_film::populate_refs(w)?;
+    let film_root = refs_film::populate_film(w)?;
 
     // Page: `/` (`site.index`)
     let page_index = w.instantiate(page_prefab)?;
@@ -195,10 +200,10 @@ using alloc: Alloc<'a> {
     )?;
 
     // Page: `/install` (`site.install`)
-    let page_install = build_install_page(&mut w, page_prefab, site_root, nav_reference)?;
+    let page_install = build_install_page(w, page_prefab, site_root, nav_reference)?;
 
     // Page: `/charter` (`site.charter`)
-    let page_charter = build_charter_page(&mut w, page_prefab, site_root, nav_reference)?;
+    let page_charter = build_charter_page(w, page_prefab, site_root, nav_reference)?;
 
     // Page: `/rfcs` (`site.rfcs`)
     let page_rfcs = w.instantiate(page_prefab)?;
@@ -211,20 +216,20 @@ using alloc: Alloc<'a> {
     w.relate::<InGroup>(page_rfcs, nav_reference)?;
     w.set(page_rfcs, Description { text: "Designs for what blaze adds to Rust." })?;
     add_block(
-        &mut w,
+        w,
         page_rfcs,
         Block::Lede("Designs for what blaze adds to Rust. Read the [charter](/charter) first: it says what every RFC has to keep."),
     )?;
-    add_block(&mut w, page_rfcs, Block::RfcIndex)?;
+    add_block(w, page_rfcs, Block::RfcIndex)?;
     add_block(
-        &mut w,
+        w,
         page_rfcs,
         Block::Dim("Each RFC is defined declaratively in `blaze-ecs` inside [crates/blaze-site-gen](https://github.com/indexable-inc/blaze/tree/main/crates/blaze-site-gen). To propose one, open a pull request."),
     )?;
 
     // RFC pages (`site.rfcs.*`)
     let (rfc_capabilities, rfc_linear_types, rfc_lean, rfc_specs) = rfcs::populate_rfcs(
-        &mut w,
+        w,
         rfc_prefab,
         page_rfcs,
         page_charter,
@@ -240,10 +245,11 @@ using alloc: Alloc<'a> {
     w.set(page_404, PageRoute { url: "/404", file: "404.html" })?;
     w.set(page_404, Title { text: "Not found" })?;
     w.set(page_404, Description { text: "Page not found." })?;
-    add_block(&mut w, page_404, Block::Paragraph("Nothing here. [Back to blaze](/)."))?;
+    add_block(w, page_404, Block::Paragraph("Nothing here. [Back to blaze](/)."))?;
 
+    let (world, _alloc) = LinearGuard::dismiss(guarded);
     Ok(SiteWorld {
-        world: w,
+        world,
         site_root,
         nav_root,
         refs_root,
