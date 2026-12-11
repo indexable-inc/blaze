@@ -9,6 +9,12 @@ summary: "Releases: what release.yaml builds and publishes, the R2 layout, the s
 publishes it to R2 and GitHub, and moves `canary` and `stable` to it (`stable` optional by hand).
 There is no yanking and no promotion apart from a release.
 
+Before `publish` uploads anything or moves a channel, each target's packaged binary runs on a
+machine of that target: Linux ARM64 inside the build job, Linux x86-64 and macOS ARM64 in the
+`smoke` job (`.github/scripts/release-smoke-target.sh`). Each run checks that `blaze --version`
+names the release and that a std hello world prints through `blaze run`. Windows is not smoked
+yet. Issue #3536 is what happens without this: a macOS binary that could not build anything
+reached `stable`.
 ## Versioning
 
 Public `stable` drops use Minecraft-style `MAJOR.MINOR` milestones (`0.1` -> `0.2` -> `0.3`...,
