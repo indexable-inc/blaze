@@ -1,0 +1,56 @@
+// Emit with mblaze, then compile and run the resulting C99 program with Clang.
+unsafe extern "C" {
+    fn getentropy(buf: *mut u8, len: usize) -> i32;
+}
+
+enum Leaf {
+    Empty,
+    Value(u32),
+}
+
+enum Tree {
+    Leaf(Leaf),
+    Empty,
+}
+
+fn read(tree: &Tree) -> u32 {
+    match tree {
+        Tree::Leaf(Leaf::Value(n)) => *n,
+        _ => 0,
+    }
+}
+
+fn count(effects: &mut u32) -> u32 {
+    *effects += 1;
+    *effects
+}
+
+fn fail() -> ! {
+    panic!("unexpected failure");
+}
+
+fn maybe_fail(ok: bool) -> u32 {
+    if ok {
+        return 19;
+    }
+    fail()
+}
+
+fn main() {
+    let mut effects = 0u32;
+    let none = false.then_some({ effects += 1; });
+    let some = true.then_some(());
+    assert!(none.is_none());
+    assert!(some.is_some());
+    assert!(effects == 1);
+    assert!(false.then_some(count(&mut effects)).is_none());
+    assert!(effects == 2);
+    assert!(true.then(|| {}).is_some());
+    assert!(Some(4u32).map(|_: u32| {}).is_some());
+    let error: Result<u32, u32> = Err(4);
+    assert!(error.map_err(|_: u32| {}).is_err());
+    assert!(maybe_fail(true) == 19);
+    let mut byte = 0u8;
+    assert!(unsafe { getentropy(&mut byte as *mut u8, 1) } == 0);
+    assert!(read(&Tree::Leaf(Leaf::Value(11))) == 11);
+}

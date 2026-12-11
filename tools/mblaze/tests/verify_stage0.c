@@ -180,6 +180,60 @@ static const Stage0Case CASES[] = {
         "tests/28_pass2_mod_dyn_scoping.rs",
         "mod2a=40 plant=10 dyn=42/47 vec=42 cell=15/13 text=99/0 turbo=77\n",
         0
+    },
+    {
+        "29_emit_c99_ffi_unit_match",
+        "tests/29_emit_c99_ffi_unit_match.rs",
+        "",
+        0
+    },
+    {
+        "30_emit_c99_const_initializers",
+        "tests/30_emit_c99_const_initializers.rs",
+        "",
+        0
+    },
+    {
+        "31_emit_c99_slices",
+        "tests/31_emit_c99_slices.rs",
+        "",
+        0
+    },
+    {
+        "32_emit_c99_wide_comparison",
+        "tests/32_emit_c99_wide_comparison.rs",
+        "",
+        0
+    },
+    {
+        "33_emit_c99_str_pattern_split",
+        "tests/33_emit_c99_str_pattern_split.rs",
+        "",
+        0
+    },
+    {
+        "34_emit_c99_nonnull_fat_ptr",
+        "tests/34_emit_c99_nonnull_fat_ptr.rs",
+        "",
+        0
+    },
+    {
+        "35_emit_c99_shadowed_using",
+        "tests/35_emit_c99_shadowed_using.rs",
+        "",
+        0
+    },
+    {
+        "36_emit_c99_option_none",
+        "tests/36_emit_c99_option_none.rs",
+        "",
+        0
+    },
+    {
+        "37_emit_c99_const_function_aliases",
+        "tests/37_emit_c99_const_function_aliases.rs",
+        "",
+        0
     }
 };
 
