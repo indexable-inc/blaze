@@ -705,6 +705,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-declarative-synth"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+]
+
+[[package]]
 name = "blaze-deflate"
 version = "0.0.0"
 dependencies = [
