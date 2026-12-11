@@ -319,12 +319,24 @@ pub fn toolchain_line(blaze_edition: bool, name: &str, package: &str) -> bool {
     blaze_edition && (name == "bstd" || package == "blaze-std")
 }
 
-/// Whether any member or local path package names a dependency outside the checkout's local
-/// packages and the toolchain (or duplicate package names that require a lockfile to disambiguate):
-/// with none, the lock is not read and [`members_lock`] synthesizes the exact lock from the
-/// already-read manifests (units.rs `lay`).
-pub fn reaches_outside(units: &layout::Units<'_>) -> bool {
-    if !units.outside_patches.is_empty() {
+/// Selected package reachability masks for scoping lockfile and external-dependency checks
+/// when `-p` / `--package` narrows the command to a subset of workspace members.
+#[derive(Clone, Copy)]
+pub struct ScopeReach<'a> {
+    pub members: &'a [bool],
+    pub path_packages: &'a [bool],
+    pub root_members: &'a [bool],
+    pub include_root_dev: bool,
+}
+
+/// Whether any in-scope member or local path package names a dependency outside the checkout's
+/// local packages and the toolchain (or shares a duplicate package name with any workspace
+/// member/path package that requires a lockfile to disambiguate): with none, the lock is not read
+/// and [`members_lock`] synthesizes the exact lock from the already-read manifests (units.rs `lay`).
+/// When `scope` is `Some`, unrelated workspace members' registry/git deps or dev-deps never force
+/// reading `Cargo.lock` for a pure-workspace leaf crate.
+pub fn reaches_outside(units: &layout::Units<'_>, scope: Option<ScopeReach<'_>>) -> bool {
+    if scope.is_none() && !units.outside_patches.is_empty() {
         return true;
     }
     let has_path_dir = |dir: &str| {
@@ -341,13 +353,25 @@ pub fn reaches_outside(units: &layout::Units<'_>) -> bool {
             layout::Source::Registry { .. } | layout::Source::Git { .. } | layout::Source::Outside(_) => true,
         }
     };
-    for member in units.members.iter() {
+    for (idx, member) in units.members.iter().enumerate() {
+        if scope.is_some_and(|s| !s.members.get(idx).copied().unwrap_or(false)) {
+            continue;
+        }
+        let check_dev = scope.is_none_or(|s| s.include_root_dev && s.root_members.get(idx).copied().unwrap_or(false));
         let blaze = member.edition.blaze.is_some();
-        if member.dependencies.iter().any(|dep| dep_reaches_outside(blaze, dep)) {
+        if member
+            .dependencies
+            .iter()
+            .filter(|dep| check_dev || dep.kind != layout::DepKind::Dev)
+            .any(|dep| dep_reaches_outside(blaze, dep))
+        {
             return true;
         }
     }
-    for pkg in units.path_packages.iter() {
+    for (idx, pkg) in units.path_packages.iter().enumerate() {
+        if scope.is_some_and(|s| !s.path_packages.get(idx).copied().unwrap_or(false)) {
+            continue;
+        }
         let blaze = pkg.edition.blaze.is_some();
         if pkg
             .dependencies
@@ -358,10 +382,22 @@ pub fn reaches_outside(units: &layout::Units<'_>) -> bool {
             return true;
         }
     }
-    // Duplicate package names across members and path packages require Cargo.lock disambiguation.
-    for (i, a) in units.members.iter().chain(units.path_packages.iter()).enumerate() {
-        for b in units.members.iter().chain(units.path_packages.iter()).skip(i + 1) {
-            if a.name.as_str() == b.name.as_str() {
+    // Duplicate package names involving any in-scope package require Cargo.lock disambiguation
+    // (because `members_lock` serializes every local package by name). Check each in-scope
+    // package against all other local packages (`O(K * N)` instead of `O(N^2)` when scoped).
+    let all_pkgs = units.members.iter().chain(units.path_packages.iter());
+    for (i, a) in all_pkgs.clone().enumerate() {
+        let a_in_scope = match scope {
+            None => true,
+            Some(s) if i < units.members.len() => s.members.get(i).copied().unwrap_or(false),
+            Some(s) => s.path_packages.get(i - units.members.len()).copied().unwrap_or(false),
+        };
+        if !a_in_scope {
+            continue;
+        }
+        let start = if scope.is_none() { i + 1 } else { 0 };
+        for (j, b) in all_pkgs.clone().enumerate().skip(start) {
+            if i != j && a.name.as_str() == b.name.as_str() {
                 return true;
             }
         }
@@ -492,8 +528,11 @@ impl Members {
 
     /// Each member matched to its lock entry (a path entry of its name), and each non-member
     /// path package matched to its lock entry when the lock holds one (an unused `[patch]` entry
-    /// is absent from `Cargo.lock` and skipped).
-    pub fn locked(self, lock: &Lock<'_>) -> Result<Parts, Unlocked> {
+    /// is absent from `Cargo.lock` and skipped). When `reachable_members` is `Some`, an
+    /// unreachable workspace member absent from `Cargo.lock` (`(None, None)`) is skipped instead
+    /// of failing lock binding for the active `-p` / `--package` selection; every in-scope member
+    /// (and any ambiguous duplicate entry) must still match uniquely.
+    pub fn locked(self, lock: &Lock<'_>, reachable_members: Option<&[bool]>) -> Result<Parts, Unlocked> {
         let resolver = self.resolver.map_err(|NoResolver| Unlocked::Resolver { written: self.written.unwrap_or_default() })?;
         let alloc = *self.dirs.allocator();
         let mut members = std::vec::Vec::with_capacity_in(self.packages.len(), std::alloc::Global);
@@ -503,7 +542,7 @@ impl Members {
         let mut used = with alloc = alloc {
             crate::guarded::Scratch::with_capacity(self.packages.len() + self.path_packages.len())
         };
-        for (package, dir) in self.packages.into_iter().zip(self.dirs) {
+        for (idx, (package, dir)) in self.packages.into_iter().zip(self.dirs).enumerate() {
             let mut ids = lock.named(package.name.as_str()).filter(|id| matches!(lock.package(*id).source, LockSource::Path));
             let found = (ids.next(), ids.next());
             drop(ids);
@@ -513,6 +552,7 @@ impl Members {
                     members.push((id, package));
                     dirs.push(CheckoutDir { id, dir, kind: blaze_world::PathKind::Member });
                 }
+                (None, None) if reachable_members.is_some_and(|mask| !mask.get(idx).copied().unwrap_or(false)) => {}
                 _ => return Err(Unlocked::Member { name: std::string::String::from(package.name.as_str()) }),
             }
         }

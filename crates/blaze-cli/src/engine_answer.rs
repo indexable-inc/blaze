@@ -3117,13 +3117,29 @@ fn save<'m, D: Driver, S: Sharing>(
             return Err(page_error(PagesError::Base { serial: kept.answer.serial }));
         }
         (false, _, EncodeMode::Compact) => {
-            let mut tasks = blaze_engine::TaskTable::new_in(alloc);
+            let mut tasks = match last {
+                Some(stored) if pages::reuses_compact_paging(kept, Some(stored.root)) => {
+                    stored.clone_task_table(alloc).map_err(page_error)?
+                }
+                _ => blaze_engine::TaskTable::new_in(alloc),
+            };
+            let mut snap_err: Option<CliError> = None;
             let mut part_err: Option<CliError> = None;
             let mut pool_err: Option<CliError> = None;
             let out = pages::encode_compact_par(
                 kept,
                 &mut tasks,
                 last.map(|s| s.root),
+                |key| match last {
+                    Some(stored) => match stored.get_radix_record(key) {
+                        Ok(got) => got,
+                        Err(err) => {
+                            keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
+                            None
+                        }
+                    },
+                    None => None,
+                },
                 alloc,
                 |part_jobs| {
                     let part_cx = encode_cx.span("answer: encode: partition");
@@ -3149,6 +3165,9 @@ fn save<'m, D: Driver, S: Sharing>(
                 },
             )
             .map_err(page_error)?;
+            if let Some(error) = snap_err {
+                return Err(error);
+            }
             if let Some(error) = part_err {
                 return Err(error);
             }
@@ -3158,11 +3177,22 @@ fn save<'m, D: Driver, S: Sharing>(
             (out.encoded, out.page_crcs)
         }
         (false, _, EncodeMode::Standard) => {
+            let mut snap_err: Option<CliError> = None;
             let mut part_err: Option<CliError> = None;
             let mut pool_err: Option<CliError> = None;
             let out = pages::encode_par(
                 kept,
                 last.map(|s| s.root),
+                |key| match last {
+                    Some(stored) => match stored.get_radix_record(key) {
+                        Ok(got) => got,
+                        Err(err) => {
+                            keep_first(&mut snap_err, CliError::from(crate::store::PlaceError::Snapshot(err)));
+                            None
+                        }
+                    },
+                    None => None,
+                },
                 alloc,
                 |part_jobs| {
                     let part_cx = encode_cx.span("answer: encode: partition");
@@ -3187,6 +3217,9 @@ fn save<'m, D: Driver, S: Sharing>(
                     }
                 },
             );
+            if let Some(error) = snap_err {
+                return Err(error);
+            }
             if let Some(error) = part_err {
                 return Err(error);
             }
@@ -4644,6 +4677,7 @@ fn keep_toolchain_base<'m, D: Driver, S: Sharing>(
     let tc_out = pages::encode_par(
         &tc_kept,
         None,
+        |_| None,
         alloc,
         |part_jobs| match run_jobs_par(cx, workers, 2, "toolchain base partition", part_jobs, alloc, |job| job.run(alloc)) {
             Ok(built) => built,
