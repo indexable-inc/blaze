@@ -447,7 +447,7 @@ fn pipeline_promotes_only_verified_faster_winners_across_all_six_builtin_specs()
     let mut b_idx = 0usize;
     while b_idx < bundles.len() {
         let bundle = &bundles[b_idx];
-        let seed = 0xD00D_2040_0000_0001u64.wrapping_add(u64::try_from(b_idx).unwrap_or(0));
+        let seed = 0xD00D_2040_0000_0001u64.wrapping_add(u64::try_from(b_idx).unwrap_or_default());
         let mut clock = NoisyVmClock::new(NoisyVmProfile::hostile_shared_vm(seed));
 
         let run = match pipeline.synthesize(

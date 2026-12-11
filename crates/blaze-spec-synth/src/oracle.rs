@@ -156,6 +156,26 @@ pub enum OracleError {
     NoValidInputsFound,
 }
 
+/// Evaluates whether `(spec, candidate)` disagrees on `env` under Alive2 refinement + `ensures`,
+/// assuming the caller already verified `spec.requires.holds(env)`.
+#[inline]
+fn check_disagreement_verified_precond(
+    spec: &SpecDecl,
+    candidate: &SpecExpr,
+    env: &[u64],
+) -> Option<(Option<u64>, Option<u64>)> {
+    let spec_out = eval_spec(&spec.spec_body, env);
+    let cand_out = eval_spec(candidate, env);
+    match spec_out {
+        // Alive2 refinement: UB in spec may be refined to any candidate outcome.
+        None => None,
+        Some(expected) => match cand_out {
+            Some(actual) if actual == expected && spec.ensures.holds(env, actual) => None,
+            _ => Some((spec_out, cand_out)),
+        },
+    }
+}
+
 /// Evaluates whether `(spec, candidate)` disagrees on `env` under Alive2 refinement + `ensures`.
 ///
 /// Returns `Some((spec_out, cand_out))` when `env` satisfies `spec.requires` AND the candidate
@@ -169,16 +189,7 @@ fn check_disagreement(
     if !spec.requires.holds(env) {
         return None;
     }
-    let spec_out = eval_spec(&spec.spec_body, env);
-    let cand_out = eval_spec(candidate, env);
-    match spec_out {
-        // Alive2 refinement: UB in spec may be refined to any candidate outcome.
-        None => None,
-        Some(expected) => match cand_out {
-            Some(actual) if actual == expected && spec.ensures.holds(env, actual) => None,
-            _ => Some((spec_out, cand_out)),
-        },
-    }
+    check_disagreement_verified_precond(spec, candidate, env)
 }
 
 /// Deterministically shrinks a failing input tuple toward smaller, simpler values while
@@ -348,7 +359,7 @@ pub fn run_differential_oracle(
             let env_slice = &$env_arr[..arity];
             if spec.requires.holds(env_slice) {
                 $counter = $counter.saturating_add(1);
-                if check_disagreement(spec, candidate, env_slice).is_some() {
+                if check_disagreement_verified_precond(spec, candidate, env_slice).is_some() {
                     let cex = shrink_counterexample(
                         spec,
                         candidate,
@@ -482,8 +493,10 @@ pub fn run_differential_oracle(
             probe!(env, boundary_tested);
             let mut lane = 0usize;
             while lane < arity {
+                let saved = env[lane];
                 env[lane] = PAIR_BOUNDARIES[(i + lane + 1) % PAIR_BOUNDARIES.len()];
                 probe!(env, boundary_tested);
+                env[lane] = saved;
                 lane += 1;
             }
             i += 1;

@@ -354,7 +354,7 @@ impl SpecExpr {
         let mut mask = 1u64 << u32::from(self.root.0);
         let mut idx = usize::from(self.root.0);
         loop {
-            if ((mask >> u32::try_from(idx).unwrap_or(0)) & 1) == 1 {
+            if ((mask >> u32::try_from(idx).unwrap_or_default()) & 1) == 1 {
                 match self.nodes[idx] {
                     SpecNode::Var(_) | SpecNode::Const(_) => {}
                     SpecNode::UnOp { x, .. } => {
@@ -430,13 +430,13 @@ impl SpecBuilder {
         let mut i = 0usize;
         while i < count {
             if self.nodes[i] == node {
-                return ExprId(u16::try_from(i).unwrap_or(0));
+                return ExprId(u16::try_from(i).unwrap_or_default());
             }
             i += 1;
         }
         if count >= MAX_EXPR_NODES {
             self.overflow = true;
-            return ExprId(u16::try_from(MAX_EXPR_NODES - 1).unwrap_or(0));
+            return ExprId(u16::try_from(MAX_EXPR_NODES - 1).unwrap_or_default());
         }
         let id = self.len;
         self.nodes[count] = node;
@@ -983,9 +983,7 @@ pub fn eval_spec(expr: &SpecExpr, env: &[u64]) -> Option<u64> {
             SpecNode::Cmp { cond, lhs, rhs } => {
                 if usize::from(lhs.0) < idx && usize::from(rhs.0) < idx {
                     match (vals[usize::from(lhs.0)], vals[usize::from(rhs.0)]) {
-                        (Some(vl), Some(vr)) => {
-                            Some(if eval_int_cond(cond, vl, vr) { 1 } else { 0 })
-                        }
+                        (Some(vl), Some(vr)) => Some(u64::from(eval_int_cond(cond, vl, vr))),
                         _ => None,
                     }
                 } else {
@@ -1077,7 +1075,7 @@ pub fn estimate_silicon_cost(expr: &SpecExpr, arch: MicroArch) -> SiliconCost {
 
     let mut idx = 0usize;
     while idx < count {
-        let is_reach = ((reachable >> u32::try_from(idx).unwrap_or(0)) & 1) == 1;
+        let is_reach = ((reachable >> u32::try_from(idx).unwrap_or_default()) & 1) == 1;
         if is_reach {
             let node = expr.nodes[idx];
             let (ops, op_count) = node_op_kinds(node);
@@ -1105,14 +1103,14 @@ pub fn estimate_silicon_cost(expr: &SpecExpr, arch: MicroArch) -> SiliconCost {
             };
             let mut c = 0usize;
             while c < 3 {
-                if let Some(child_id) = children[c] {
+                if let Some(child_id) = children[c]
+                    && usize::from(child_id.0) < idx
+                {
                     let ci = usize::from(child_id.0);
-                    if ci < idx {
-                        let clat = depth_cycles[ci];
-                        if best_child.is_none() || clat > best_child_lat {
-                            best_child_lat = clat;
-                            best_child = Some(ci);
-                        }
+                    let clat = depth_cycles[ci];
+                    if best_child.is_none() || clat > best_child_lat {
+                        best_child_lat = clat;
+                        best_child = Some(ci);
                     }
                 }
                 c += 1;
@@ -1145,5 +1143,6 @@ pub fn estimate_silicon_cost(expr: &SpecExpr, arch: MicroArch) -> SiliconCost {
         cur = crit_parent[node_idx];
     }
 
+    crit_ops[..crit_len].reverse();
     SiliconCost::from_ops(arch, &all_ops[..all_len], &crit_ops[..crit_len])
 }

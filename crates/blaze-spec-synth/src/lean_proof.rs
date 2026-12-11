@@ -79,23 +79,17 @@ impl<const N: usize> NameBuf<N> {
     /// Valid UTF-8 view of the stored identifier.
     #[inline]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
-            Ok(s) => s,
-            Err(_) => "",
-        }
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 
     fn push_str(&mut self, s: &str) -> bool {
         let src = s.as_bytes();
-        if self.len.saturating_add(src.len()) > N {
+        let end = self.len.saturating_add(src.len());
+        if end > N {
             return false;
         }
-        let mut i = 0usize;
-        while i < src.len() {
-            self.bytes[self.len] = src[i];
-            self.len += 1;
-            i += 1;
-        }
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
         true
     }
 }
@@ -164,10 +158,7 @@ impl LeanSourceBuf {
     /// Valid UTF-8 string view of the emitted module.
     #[inline]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
-            Ok(s) => s,
-            Err(_) => "",
-        }
+        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or_default()
     }
 
     fn push_byte(&mut self, b: u8) -> Result<(), LeanEmitError> {
@@ -184,19 +175,19 @@ impl LeanSourceBuf {
 
     fn push_str(&mut self, s: &str) -> Result<(), LeanEmitError> {
         let src = s.as_bytes();
-        if self.len.saturating_add(src.len()) > MAX_LEAN_PROOF_BYTES {
+        let end = self.len.saturating_add(src.len());
+        if end > MAX_LEAN_PROOF_BYTES {
             return Err(LeanEmitError::BufferOverflow { max_bytes: MAX_LEAN_PROOF_BYTES });
         }
-        let mut i = 0usize;
-        while i < src.len() {
-            let b = src[i];
-            self.bytes[self.len] = b;
-            self.len += 1;
+        self.bytes[self.len..end].copy_from_slice(src);
+        self.len = end;
+        let mut newlines = 0u32;
+        for &b in src {
             if b == b'\n' {
-                self.line_count = self.line_count.saturating_add(1);
+                newlines = newlines.saturating_add(1);
             }
-            i += 1;
         }
+        self.line_count = self.line_count.saturating_add(newlines);
         Ok(())
     }
 
@@ -403,7 +394,7 @@ pub fn digest_spec_expr(expr: &SpecExpr) -> [u8; 32] {
     let mut h = Hasher::new();
     h.update(b"blaze-spec-expr-v1\0");
     let nodes = expr.nodes();
-    h.update(&u16::try_from(nodes.len()).unwrap_or(0).to_le_bytes());
+    h.update(&u16::try_from(nodes.len()).unwrap_or_default().to_le_bytes());
     h.update(&expr.root().0.to_le_bytes());
     let mut i = 0usize;
     while i < nodes.len() {
@@ -540,10 +531,10 @@ fn render_air_expr(buf: &mut LeanSourceBuf, expr: &SpecExpr) -> Result<(), LeanE
     let reachable = expr.reachable_mask();
     let mut i = 0usize;
     while i < nodes.len() && i < MAX_EXPR_NODES {
-        let is_reach = ((reachable >> u32::try_from(i).unwrap_or(0)) & 1) == 1;
+        let is_reach = ((reachable >> u32::try_from(i).unwrap_or_default()) & 1) == 1;
         if is_reach {
             buf.push_str("  let n")?;
-            buf.push_u64_dec(u64::try_from(i).unwrap_or(0))?;
+            buf.push_u64_dec(u64::try_from(i).unwrap_or_default())?;
             buf.push_str(" : AirExpr := ")?;
             match nodes[i] {
                 SpecNode::Var(id) => {
@@ -814,7 +805,8 @@ pub fn emit_lean_proof_into(
     buf.push_str("_precond,\n")?;
     buf.push_str("    Refines, evalExpr, Outcome.bind, evalUnOp, evalBinOp, evalIntCond, Width.mask] at hpre ⊢\n")?;
     buf.push_str("  intro hne\n")?;
-    buf.push_str("  bv_decide\n\n")?;
+    buf.push_str("  repeat (first | split at hne | split)\n")?;
+    buf.push_str("  all_goals (simp_all only [Outcome.ok.injEq, reduceCtorEq] <;> bv_decide)\n\n")?;
 
     // Unconditional `BlazeSemantics.Air.ExprRefines` form using `AirExpr.assume`.
     buf.push_str("/-- Unconditional `BlazeSemantics.Air.ExprRefines` theorem over `AirExpr.assume`. -/\n")?;
@@ -838,7 +830,8 @@ pub fn emit_lean_proof_into(
     buf.push_str(candidate_name)?;
     buf.push_str("_cand,\n")?;
     buf.push_str("    evalExpr, Outcome.bind, evalUnOp, evalBinOp, evalIntCond, Width.mask] at hne ⊢\n")?;
-    buf.push_str("  bv_decide\n\n")?;
+    buf.push_str("  repeat (first | split at hne | split)\n")?;
+    buf.push_str("  all_goals (simp_all only [Outcome.ok.injEq, reduceCtorEq] <;> bv_decide)\n\n")?;
 
     buf.push_str("end BlazeSemantics.SpecSynth\n")?;
 
