@@ -1495,13 +1495,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-v02-shaders"
-version = "0.0.0"
-dependencies = [
- "gpu",
-]
-
-[[package]]
 name = "blaze-vim"
 version = "0.0.0"
 dependencies = [
