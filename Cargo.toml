@@ -449,6 +449,7 @@ blaze-phf = { path = "crates/blaze-phf", version = "0.0.0" }
 blaze-pins = { path = "crates/blaze-pins" }
 blaze-pqc = { path = "crates/blaze-pqc" }
 blaze-proc-macro = { path = "crates/blaze-proc-macro", default-features = false }
+blaze-profile = { path = "crates/blaze-profile" }
 blaze-qtt = { path = "crates/blaze-qtt" }
 blaze-query = { path = "crates/blaze-query" }
 blaze-queue = { path = "crates/blaze-queue" }

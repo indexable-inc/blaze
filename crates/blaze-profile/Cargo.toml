@@ -1,0 +1,25 @@
+[package]
+name = "blaze-profile"
+description = "Post-Nix universal content-addressed tool profile, atomic generation manager, per-directory pinning, reachability GC, and cross-app function-level CodeRecord deduplication engine (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-hash.workspace = true
+blaze-own.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true
