@@ -505,7 +505,7 @@ Guard blaze_reclaim__mb_fn_enter(void);
 bool blaze_reclaim__mb_fn_in_task(void);
 Option__NonZeroUsize blaze_reclaim__mb_fn_park(void);
 void blaze_reclaim__mb_fn_unpark(NonZeroUsize parked);
-void blaze_reclaim__Guard__drop(Guard *self);
+void blaze_reclaim__Guard__Drop__drop(Guard *self);
 Grace blaze_reclaim__Grace__start(void);
 Horizon blaze_reclaim__Horizon__now(void);
 bool blaze_reclaim__Horizon__passed(Horizon self, Grace grace);
@@ -533,7 +533,7 @@ static void run_reclaim(void) {
         blaze_reclaim__mb_fn_unpark(parked.data.Some._0);
         CHECK(blaze_reclaim__mb_fn_in_task());
     }
-    blaze_reclaim__Guard__drop(&guard);
+    blaze_reclaim__Guard__Drop__drop(&guard);
     CHECK(!blaze_reclaim__mb_fn_in_task());
     CHECK(blaze_reclaim__Grace__passed(grace));
     CHECK(blaze_reclaim__Horizon__passed(blaze_reclaim__Horizon__now(), grace));
@@ -1333,11 +1333,11 @@ MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__allocate_zeroed(const MbO
 MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__grow(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout old, MbLayout new_l);
 MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__shrink(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout old, MbLayout new_l);
 void blaze_own__alloc_ref__Alloc__deallocate(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout layout);
-MbOwnCapBitCol blaze_own__cap__BitCol__with_capacity(size_t bits, MbOwnAlloc alloc);
+MbOwnCapBitCol blaze_own__cap__BitCol__from_elem(bool val, size_t len, MbOwnAlloc alloc);
 size_t blaze_own__cap__BitCol__len(const MbOwnCapBitCol *self);
 MbOwnOptionBool blaze_own__cap__BitCol__get(const MbOwnCapBitCol *self, size_t i);
 void blaze_own__cap__BitCol__set(MbOwnCapBitCol *self, size_t i, bool val);
-void blaze_own__cap__BitCol__push(MbOwnCapBitCol *self, bool val, MbOwnAlloc alloc);
+void blaze_own__cap__BitCol__free(MbOwnCapBitCol self, MbOwnAlloc alloc);
 MbOwnOptionBool blaze_own__cap__BitCol__pop(MbOwnCapBitCol *self);
 size_t blaze_own__cap__BitCol__count_ones(const MbOwnCapBitCol *self);
 size_t blaze_own__cap__BitCol__count_zeros(const MbOwnCapBitCol *self);
@@ -1411,13 +1411,7 @@ static void run_own(void) {
     }
     CHECK(arena.slab_count == 0u);
 
-    /* Exercise blaze_own::cap::BitCol backed by tracked LiveArena.
-     * Uses with_capacity + push (from_elem hits DropGuard scope-exit bug in
-     * RawParts::extend_elem_unchecked — see 45_repro_drop_guard_leak.rs). */
-    MbOwnCapBitCol bits = blaze_own__cap__BitCol__with_capacity(130u, alloc);
-    for (size_t i = 0u; i < 130u; ++i) {
-        blaze_own__cap__BitCol__push(&bits, false, alloc);
-    }
+    MbOwnCapBitCol bits = blaze_own__cap__BitCol__from_elem(false, 130u, alloc);
     CHECK(blaze_own__cap__BitCol__len(&bits) == 130u);
     blaze_own__cap__BitCol__set(&bits, 0u, true);
     blaze_own__cap__BitCol__set(&bits, 65u, true);
@@ -1438,6 +1432,8 @@ static void run_own(void) {
     CHECK(popped.tag == 1u && popped.data.Some._0 && blaze_own__cap__BitCol__len(&bits) == 129u);
     blaze_own__cap__BitCol__clear(&bits);
     CHECK(blaze_own__cap__BitCol__len(&bits) == 0u);
+    blaze_own__cap__BitCol__free(bits, alloc);
+    CHECK(arena.slab_count == 0u);
     live_arena_destroy(&arena);
 
     /* Exercise blaze_own::archetypal::ArchetypeHandle bit-packing round-trip. */
@@ -3105,25 +3101,36 @@ uint64_t stage1_live_mono__mb_fn_exercise_swiss_cap_map(MbOwnAlloc alloc);
 uint64_t stage1_live_mono__mb_fn_exercise_swiss_cap_set(MbOwnAlloc alloc);
 uint64_t stage1_live_mono__mb_fn_exercise_code_datum_roundtrip(MbOwnAlloc alloc);
 
+bool stage1_live_mono__mb_fn_exercise_owning_box_map(void);
+bool stage1_live_mono__mb_fn_exercise_sip_hash_one(void);
+
 static void run_live_mono(void) {
     LiveArena arena;
     MbOwnAlloc alloc = live_arena_init(&arena);
 
     /* Sum_{i=0..63} (3*i + 1) = 3 * 2016 + 64 = 6112. */
     CHECK(stage1_live_mono__mb_fn_exercise_own_cap_vec_box(alloc) == UINT64_C(6112));
+    CHECK(arena.slab_count == 0u);
     /* Sum_{k=0..19} (10*(2k+1) + 3) = 20*13 + 20*200 - 200 = 4060. */
     CHECK(stage1_live_mono__mb_fn_exercise_swiss_ctrl8_probe(UINT64_C(0x2040b1a2e)) == UINT64_C(4060));
     /* 200 inserts - 67 deletes (multiples of 3) + 100 inserts = 233 surviving entries. */
     CHECK(stage1_live_mono__mb_fn_exercise_swiss_cap_map(alloc) == UINT64_C(233));
+    CHECK(arena.slab_count == 0u);
     /* 120 inserts - 60 deletes = 60 surviving entries. */
     CHECK(stage1_live_mono__mb_fn_exercise_swiss_cap_set(alloc) == UINT64_C(60));
+    CHECK(arena.slab_count == 0u);
     /* Full Datum::new_in -> outside -> seal -> encode -> DatumView::read round-trip. */
     CHECK(stage1_live_mono__mb_fn_exercise_code_datum_roundtrip(alloc) == UINT64_C(42));
+    CHECK(arena.slab_count == 0u);
+
+    CHECK(stage1_live_mono__mb_fn_exercise_owning_box_map());
+    CHECK(arena.slab_count == 0u);
+    CHECK(stage1_live_mono__mb_fn_exercise_sip_hash_one());
 
     CHECK(arena.alloc_calls >= 5u);
     CHECK(arena.dealloc_calls > 0u); /* proves Vec/Map/Set rehash frees intermediate slabs */
-    live_arena_destroy(&arena);
     CHECK(arena.slab_count == 0u);
+    live_arena_destroy(&arena);
 }
 #endif
 

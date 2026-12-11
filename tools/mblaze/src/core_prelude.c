@@ -885,6 +885,13 @@ static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
         4u, { "finish", "write", "write_u64", "write_usize", NULL, NULL, NULL, NULL }
     },
     {
+        MB_CORE_TR_BUILD_HASHER, "BuildHasher", "core::hash::BuildHasher", "hash", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Hasher", NULL, NULL, NULL },
+        2u, { "build_hasher", "hash_one", NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
         MB_CORE_TR_FROM, "From", "core::convert::From", "convert", NULL,
         CORE_STD, true, false, false, false, 1u,
         0u, { NULL, NULL, NULL, NULL },
@@ -1236,6 +1243,86 @@ static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
     }
 };
 
+/* Parse ordinary trait bodies so dispatch and overrides share the normal resolver. */
+const char *mb_core_hash_source(void) {
+#define HASH_INT(T) \
+    "impl Hash for " #T " { fn hash<H: Hasher>(&self, state: &mut H) {" \
+    " state.write_" #T "(*self); } }\n"
+#define WRITE_INT(T) \
+    "fn write_" #T "(&mut self, value: " #T ") {" \
+    " self.write(&value.to_ne_bytes()[..]); }\n"
+    return "trait Hash { fn hash<H: Hasher>(&self, state: &mut H); }\n"
+           "trait Hasher {\n"
+           " fn finish(&self) -> u64;\n"
+           " fn write(&mut self, bytes: &[u8]);\n"
+           WRITE_INT(u8) WRITE_INT(u16) WRITE_INT(u32) WRITE_INT(u64) WRITE_INT(u128) WRITE_INT(usize)
+           WRITE_INT(i8) WRITE_INT(i16) WRITE_INT(i32) WRITE_INT(i64) WRITE_INT(i128) WRITE_INT(isize)
+           "}\n"
+           "trait BuildHasher {\n"
+           " type Hasher: Hasher;\n"
+           " fn build_hasher(&self) -> Self::Hasher;\n"
+           " fn hash_one<T: Hash>(&self, value: T) -> u64 {\n"
+           "   let mut state = self.build_hasher();\n"
+           "   value.hash(&mut state);\n"
+           "   state.finish()\n"
+           " }\n"
+           "}\n"
+           HASH_INT(u8) HASH_INT(u16) HASH_INT(u32) HASH_INT(u64) HASH_INT(u128) HASH_INT(usize)
+           HASH_INT(i8) HASH_INT(i16) HASH_INT(i32) HASH_INT(i64) HASH_INT(i128) HASH_INT(isize)
+           "impl Hash for bool { fn hash<H: Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }\n"
+           "impl Hash for char { fn hash<H: Hasher>(&self, state: &mut H) { state.write_u32(*self as u32); } }\n"
+           "impl<T: Hash + ?Sized> Hash for &T {\n"
+           " fn hash<H: Hasher>(&self, state: &mut H) { T::hash(*self, state); }\n"
+           "}\n"
+           "impl<T: Hash> Hash for [T] {\n"
+           " fn hash<H: Hasher>(&self, state: &mut H) {\n"
+           "   state.write_usize(self.len());\n"
+           "   for value in self { value.hash(state); }\n"
+           " }\n"
+           "}\n"
+           "impl Hash for str { fn hash<H: Hasher>(&self, state: &mut H) {\n"
+           " state.write(self.as_bytes()); state.write_u8(255u8); } }\n";
+#undef WRITE_INT
+#undef HASH_INT
+}
+
+const char *mb_core_allocator_source(void) {
+    return "use core::alloc::{AllocError, Layout};\n"
+           "use core::ptr::NonNull;\n"
+           "unsafe trait Allocator {\n"
+           " fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;\n"
+           " unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);\n"
+           " fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           "   let block = self.allocate(layout)?;\n"
+           "   unsafe { block.cast::<u8>().as_ptr().write_bytes(0u8, block.len()); }\n"
+           "   Ok(block)\n"
+           " }\n"
+           " unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           "   let block = self.allocate(new)?;\n"
+           "   unsafe {\n"
+           "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), old.size());\n"
+           "     self.deallocate(ptr, old);\n"
+           "   }\n"
+           "   Ok(block)\n"
+           " }\n"
+           " unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           "   let block = self.allocate_zeroed(new)?;\n"
+           "   unsafe {\n"
+           "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), old.size());\n"
+           "     self.deallocate(ptr, old);\n"
+           "   }\n"
+           "   Ok(block)\n"
+           " }\n"
+           " unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           "   let block = self.allocate(new)?;\n"
+           "   unsafe {\n"
+           "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), new.size());\n"
+           "     self.deallocate(ptr, old);\n"
+           "   }\n"
+           "   Ok(block)\n"
+           " }\n"
+           "}\n";
+}
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path) {
     MbCorePathParts parts;
     size_t i;
@@ -2287,8 +2374,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
     { MB_RECV_MAYBE_UNINIT, "assume_init_read", MB_CORE_SELF_REF, 0u, 0u, true, true, "T",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "({r})", NULL },
-    { MB_RECV_MAYBE_UNINIT, "assume_init_drop", MB_CORE_SELF_MUT_REF, 0u, 0u, true, false, "()",
-      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "((void)({r}))", NULL },
+    { MB_RECV_MAYBE_UNINIT, "assume_init_drop", MB_CORE_SELF_MUT_REF, 0u, 0u, true, true, "()",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_MAYBE_UNINIT, "assume_init_ref", MB_CORE_SELF_REF, 0u, 0u, true, true, "&T",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(&({r}))", NULL },
     { MB_RECV_MAYBE_UNINIT, "assume_init_mut", MB_CORE_SELF_MUT_REF, 0u, 0u, true, true, "&mut T",
@@ -2300,7 +2387,7 @@ static const MbCoreMethodInfo k_core_methods[] = {
 
     /* =========================== Layout =========================== */
     { MB_RECV_LAYOUT, "from_size_align", MB_CORE_SELF_ASSOC, 2u, 2u, false, true, "Result<Layout, LayoutError>",
-      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "MbLayout__from_size_align_unchecked", NULL, NULL },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "MbLayout__from_size_align", NULL, NULL },
     { MB_RECV_LAYOUT, "from_size_align_unchecked", MB_CORE_SELF_ASSOC, 2u, 2u, true, true, "Layout",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__from_size_align_unchecked",
       "MbLayout__from_size_align_unchecked(({0}), ({1}))", NULL },

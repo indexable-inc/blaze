@@ -540,6 +540,7 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
     }
     out = (MbItem *)mb_arena_alloc(arena, sizeof(MbItem), 8u);
     *out = *it;
+    out->drop_needed = false;
     if (preserve_generics && it->generic_count > 0u) {
         out->generics = (MbGenericParam *)mb_arena_alloc_array(arena, it->generic_count, sizeof(MbGenericParam), 8u);
         out->generic_count = it->generic_count;
@@ -601,6 +602,7 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
         for (i = 0u; i < it->field_count; i += 1u) {
             out->fields[i] = it->fields[i];
             out->fields[i].ty = mb_clone_type_subst(arena, it->fields[i].ty, s);
+            out->fields[i].default_expr = mb_clone_expr_subst(arena, it->fields[i].default_expr, s);
         }
     }
     if (it->variant_count > 0u) {

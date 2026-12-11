@@ -1067,6 +1067,16 @@ static inline MbLayout MbLayout__from_size_align_unchecked(size_t size, size_t a
     return l;
 }
 
+static inline bool MbLayout__from_size_align(size_t size, size_t align, MbLayout *out) {
+    if (align == 0u || (align & (align - 1u)) != 0u ||
+        align - 1u > (size_t)PTRDIFF_MAX ||
+        size > (size_t)PTRDIFF_MAX - (align - 1u)) {
+        return false;
+    }
+    *out = MbLayout__from_size_align_unchecked(size, align);
+    return true;
+}
+
 static inline size_t MbLayout__size(MbLayout self) {
     return self.size;
 }
@@ -1082,12 +1092,7 @@ static inline bool MbLayout__align_to(MbLayout self, size_t align, MbLayout *out
     if (align < self.align) {
         align = self.align;
     }
-    if (align - 1u > (size_t)PTRDIFF_MAX ||
-        self.size > (size_t)PTRDIFF_MAX - (align - 1u)) {
-        return false;
-    }
-    *out = MbLayout__from_size_align_unchecked(self.size, align);
-    return true;
+    return MbLayout__from_size_align(self.size, align, out);
 }
 
 static inline MbLayout MbLayout__pad_to_align(MbLayout self) {

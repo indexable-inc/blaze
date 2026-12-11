@@ -26,6 +26,7 @@ static void print_usage(FILE *out) {
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
+                  "  --cfg feature=<name> Enable a feature for the input and loaded crates\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
                   "  --print-graph        Print resolved --workspace topological crate order & exit\n"
                   "  --all-errors, --keep-going  Recover and collect errors across items (default)\n"
@@ -131,6 +132,19 @@ static bool parse_source(MbArena *arena, const char *path, const char *src, size
     return mb_parse_module(arena, path, &tokens, macro_env, mod, stderr);
 }
 
+static void activate_features(MbArena *arena, const char *const *features, size_t count,
+                              const char *const *cli_features, size_t cli_count) {
+    if (cli_count == 0u) {
+        mb_set_active_features(features, count);
+        return;
+    }
+    const char **combined = (const char **)mb_arena_alloc_array(
+        arena, count + cli_count, sizeof(*combined), 8u);
+    for (size_t i = 0u; i < count; i += 1u) { combined[i] = features[i]; }
+    for (size_t i = 0u; i < cli_count; i += 1u) { combined[count + i] = cli_features[i]; }
+    mb_set_active_features(combined, count + cli_count);
+}
+
 int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *root_crate_name = NULL;
@@ -154,6 +168,8 @@ int main(int argc, char **argv) {
     size_t extern_count = 0u;
     const char *const *root_features = NULL;
     size_t root_feature_count = 0u;
+    const char *cli_features[128];
+    size_t cli_feature_count = 0u;
     MbWorkspaceGraph ws_graph;
     bool has_ws_graph = false;
     size_t ei;
@@ -251,6 +267,20 @@ int main(int argc, char **argv) {
             }
             i += 1;
             ws_dir = argv[i];
+            continue;
+        }
+        if (strcmp(arg, "--cfg") == 0) {
+            const char prefix[] = "feature=";
+            if (i + 1 >= argc || strncmp(argv[i + 1], prefix, sizeof(prefix) - 1u) != 0 ||
+                argv[i + 1][sizeof(prefix) - 1u] == '\0') {
+                (void)fprintf(stderr, "mblaze error: '--cfg' requires feature=<name>\n");
+                return 1;
+            }
+            if (cli_feature_count == sizeof(cli_features) / sizeof(cli_features[0])) {
+                (void)fprintf(stderr, "mblaze error: too many '--cfg' features (max 128)\n");
+                return 1;
+            }
+            cli_features[cli_feature_count++] = argv[++i] + sizeof(prefix) - 1u;
             continue;
         }
         if (strcmp(arg, "--extern") == 0) {
@@ -440,7 +470,8 @@ int main(int argc, char **argv) {
                 ext_crate.len = externs[ei].name_len;
                 mb_macro_env_set_current_crate(&macro_env, ext_crate);
             }
-            mb_set_active_features(externs[ei].features, externs[ei].feature_count);
+            activate_features(&arena, externs[ei].features, externs[ei].feature_count,
+                              cli_features, cli_feature_count);
             if (!parse_source(&arena, externs[ei].path, esrc_arena, esrc_len, &macro_env, &emod)) {
                 if (!all_errors) {
                     goto cleanup;
@@ -460,7 +491,7 @@ int main(int argc, char **argv) {
         }
 
         mb_macro_env_set_current_crate(&macro_env, mb_str_empty());
-        mb_set_active_features(root_features, root_feature_count);
+        activate_features(&arena, root_features, root_feature_count, cli_features, cli_feature_count);
         if (!parse_source(&arena, input_path, src, src_len, &macro_env, &mod) || any_parse_err) {
             goto cleanup;
         }
