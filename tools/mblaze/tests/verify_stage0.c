@@ -132,6 +132,18 @@ static const Stage0Case CASES[] = {
         "tests/20_wavef_live_foundation_crates.rs",
         "rng=true true 21\nleb128=true true true true\nmemchr=true\nsha256=true true true\nbitflags=5 5\n",
         3
+    },
+    {
+        "21_waveg_core_prelude_and_gats",
+        "tests/21_waveg_core_prelude_and_gats.rs",
+        "waveg_prelude_ok 159\n",
+        0
+    },
+    {
+        "22_waveg_live_blake3_sha1_sfi_textsize_sniff",
+        "tests/22_waveg_live_blake3_sha1_sfi_textsize_sniff.rs",
+        "waveg_live5_ok b3=149 s1=169 sfi=1 ts=5 png=640x480\n",
+        4
     }
 };
 
@@ -169,7 +181,14 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-leb128/src/lib.rs", "" },
     { "crates/blaze-memchr/src/lib.rs", "--extern blaze_int=crates/blaze-int/src/lib.rs " },
     { "crates/blaze-bitflags/src/lib.rs", "" },
-    { "crates/blaze-sha256/src/lib.rs", "" }
+    { "crates/blaze-sha256/src/lib.rs", "" },
+    /* Wave G: +6 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (17/17 total!) */
+    { "crates/blaze-blake3/src/lib.rs", "--extern blaze_int=crates/blaze-int/src/lib.rs " },
+    { "crates/blaze-sha1/src/lib.rs", "" },
+    { "crates/blaze-sfi-verify/src/lib.rs", "" },
+    { "crates/blaze-text-size/src/lib.rs", "" },
+    { "crates/blaze-sniff/src/lib.rs", "" },
+    { "crates/blaze-query/src/lib.rs", "" }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -282,6 +301,15 @@ static bool run_case(
                      "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
                      "--extern blaze_bitflags=crates/blaze-bitflags/src/lib.rs "
                      "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 4) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                     "--extern blaze_sha1=crates/blaze-sha1/src/lib.rs "
+                     "--extern blaze_sfi_verify=crates/blaze-sfi-verify/src/lib.rs "
+                     "--extern blaze_text_size=crates/blaze-text-size/src/lib.rs "
+                     "--extern blaze_sniff=crates/blaze-sniff/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -465,12 +493,12 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D + Wave E + Wave F (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D/E/F/G (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 11/11 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256) + 10-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 17/17 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query) + 15-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + mblaze_{intrinsics,atomics}.h): VERIFIED\n");
+    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + portable core::simd): VERIFIED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");

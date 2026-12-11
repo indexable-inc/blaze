@@ -310,6 +310,46 @@ typedef struct MbFmtFormatter {
     size_t written;
 } MbFmtFormatter;
 
+typedef struct MbLocation {
+    const char *file;
+    size_t file_len;
+    uint32_t line;
+    uint32_t column;
+} MbLocation;
+
+static inline MbLocation MbLocation__new(const char *file, size_t file_len, uint32_t line, uint32_t col) {
+    MbLocation l;
+    l.file = file;
+    l.file_len = file_len;
+    l.line = line;
+    l.column = col;
+    return l;
+}
+
+static inline uint32_t MbLocation__line(const MbLocation *self) {
+    return (self != NULL) ? self->line : 0u;
+}
+
+static inline uint32_t MbLocation__column(const MbLocation *self) {
+    return (self != NULL) ? self->column : 0u;
+}
+
+typedef struct MbGlobal { uint8_t _zst; } MbGlobal;
+typedef struct MbInfallible { uint8_t _zst; } MbInfallible;
+typedef struct MbFmtError { uint8_t _zst; } MbFmtError;
+typedef struct MbFmtArguments { uint8_t _zst; } MbFmtArguments;
+typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
+typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
+typedef struct MbString {
+    char *ptr;
+    size_t len;
+    size_t cap;
+} MbString;
+typedef struct MbUtf8Chunks {
+    const uint8_t *ptr;
+    size_t len;
+} MbUtf8Chunks;
+
 static inline bool mb_fmt_write_cstr(MbFmtFormatter *f, const char *s, size_t len) {
     if (f != NULL && f->out != NULL && s != NULL && len > 0u) {
         size_t n = fwrite(s, 1u, len, f->out);
@@ -425,6 +465,14 @@ static inline void mb_write_unaligned_u8(void *p, uint8_t v) { memcpy(p, &v, siz
 static inline void mb_write_unaligned_u16(void *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u32(void *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u64(void *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+
+static inline uint16_t mb_from_le_bytes_u16(const uint8_t b[2]) {
+    return (uint16_t)(((uint16_t)b[0]) | ((uint16_t)b[1] << 8u));
+}
+
+static inline uint16_t mb_from_be_bytes_u16(const uint8_t b[2]) {
+    return (uint16_t)(((uint16_t)b[0] << 8u) | ((uint16_t)b[1]));
+}
 
 static inline uint32_t mb_from_le_bytes_u32(const uint8_t b[4]) {
     return ((uint32_t)b[0]) |
@@ -737,6 +785,75 @@ static inline bool mb_lines_next(MbLines *l, const char **out_ptr, size_t *out_l
     } else {
         l->ptr += l->len;
         l->len = 0u;
+    }
+    return true;
+}
+
+typedef struct MbStrSplitIter {
+    const char *ptr;
+    size_t len;
+    uint8_t delim;
+    bool rev;
+    bool finished;
+} MbStrSplitIter;
+
+static inline MbStrSplitIter mb_str_split_iter(const char *ptr, size_t len, uint8_t delim, bool rev) {
+    MbStrSplitIter s;
+    s.ptr = ptr;
+    s.len = len;
+    s.delim = delim;
+    s.rev = rev;
+    s.finished = false;
+    return s;
+}
+
+static inline bool mb_str_split_iter_next(MbStrSplitIter *s, const char **out_ptr, size_t *out_len) {
+    size_t i;
+    if (s->finished) {
+        return false;
+    }
+    if (!s->rev) {
+        for (i = 0u; i < s->len; i += 1u) {
+            if ((uint8_t)s->ptr[i] == s->delim) {
+                *out_ptr = s->ptr;
+                *out_len = i;
+                s->ptr += i + 1u;
+                s->len -= i + 1u;
+                return true;
+            }
+        }
+        *out_ptr = s->ptr;
+        *out_len = s->len;
+        s->finished = true;
+        return true;
+    } else {
+        i = s->len;
+        while (i > 0u) {
+            i -= 1u;
+            if ((uint8_t)s->ptr[i] == s->delim) {
+                *out_ptr = s->ptr + i + 1u;
+                *out_len = s->len - i - 1u;
+                s->len = i;
+                return true;
+            }
+        }
+        *out_ptr = s->ptr;
+        *out_len = s->len;
+        s->finished = true;
+        return true;
+    }
+}
+
+static inline bool mb_bytes_eq_ignore_ascii_case(const uint8_t *a, size_t a_len,
+                                                 const uint8_t *b, size_t b_len) {
+    size_t i;
+    if (a_len != b_len) { return false; }
+    for (i = 0u; i < a_len; i += 1u) {
+        uint8_t ca = a[i];
+        uint8_t cb = b[i];
+        if (ca >= (uint8_t)'A' && ca <= (uint8_t)'Z') { ca = (uint8_t)(ca + 32u); }
+        if (cb >= (uint8_t)'A' && cb <= (uint8_t)'Z') { cb = (uint8_t)(cb + 32u); }
+        if (ca != cb) { return false; }
     }
     return true;
 }

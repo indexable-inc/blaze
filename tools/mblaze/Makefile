@@ -10,8 +10,10 @@ SRCS := \
 	src/lexer.c \
 	src/macro.c \
 	src/clone.c \
+	src/core_prelude.c \
 	src/const_eval.c \
 	src/trait_solver.c \
+	src/workspace.c \
 	src/parser.c \
 	src/resolve.c \
 	src/emit_c99.c \

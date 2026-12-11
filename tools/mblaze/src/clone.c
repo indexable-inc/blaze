@@ -182,6 +182,9 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
             return out->inner;
         }
     }
+    if (ty->array_len_expr != NULL) {
+        out->array_len_expr = mb_clone_expr_subst(arena, ty->array_len_expr, s);
+    }
     if (s != NULL && ty->kind == MB_TY_ARRAY && ty->array_len_const.len > 0u) {
         const MbType *rep = subst_lookup(s, ty->array_len_const);
         if (rep != NULL && rep->kind == MB_TY_CONST_VAL) {
@@ -327,7 +330,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
             } else {
                 out->kind = MB_EXPR_INT;
                 out->int_val = rep->array_len;
-                out->int_suffix = rep->prim;
+                out->int_suffix = (rep->prim != MB_PRIM_NONE) ? rep->prim : MB_PRIM_USIZE;
             }
             return out;
         }

@@ -4292,11 +4292,14 @@ static bool eval_expr_flow(
                 MbConstVal elem_v;
                 uint64_t cnt = expr->repeat_count;
                 MbConstVal *arr_elems = NULL;
-                if (expr->elem_count == 0u || expr->elems == NULL) {
+                const MbExpr *val_e = (expr->lhs != NULL)
+                                          ? expr->lhs
+                                          : ((expr->elem_count > 0u && expr->elems != NULL) ? expr->elems[0] : NULL);
+                if (val_e == NULL) {
                     ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span, "empty array repeat literal");
                     return false;
                 }
-                if (!eval_expr_flow(env, expr->elems[0], MB_PRIM_NONE, &elem_v, flow)) {
+                if (!eval_expr_flow(env, val_e, MB_PRIM_NONE, &elem_v, flow)) {
                     return false;
                 }
                 if (flow->kind != MB_FLOW_NONE) {
