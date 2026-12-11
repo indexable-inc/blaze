@@ -1102,6 +1102,30 @@ MbStr mb_string_as_str(const MbString *str) {
     return s;
 }
 
+MbStrSlice mb_string_as_str_slice(const MbString *str) {
+    MbStrSlice s;
+    if (str == NULL || str->ptr == NULL) {
+        s.ptr = "";
+        s.len = 0u;
+        return s;
+    }
+    s.ptr = str->ptr;
+    s.len = str->len;
+    return s;
+}
+
+MbSliceConst_u8 mb_string_as_bytes(const MbString *str) {
+    MbSliceConst_u8 s;
+    if (str == NULL || str->ptr == NULL) {
+        s.ptr = (const uint8_t *)"";
+        s.len = 0u;
+        return s;
+    }
+    s.ptr = (const uint8_t *)str->ptr;
+    s.len = str->len;
+    return s;
+}
+
 void mb_string_free(MbString *str) {
     if (str == NULL) {
         return;

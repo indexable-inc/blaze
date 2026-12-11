@@ -149,11 +149,16 @@ void mb_vec_free_with_drop(MbVec *vec, MbDropFn drop_fn);
  * MbString: owned UTF-8 string (always NUL-terminated when allocated)
  * ------------------------------------------------------------------------- */
 
+#if !defined(MBLAZE_CORE_H) && !defined(MBLAZE_MBSTRING_DEFINED)
+#define MBLAZE_MBSTRING_DEFINED 1
 typedef struct MbString {
     char *ptr;
     size_t len;
     size_t cap;
 } MbString;
+#elif !defined(MBLAZE_MBSTRING_DEFINED)
+#define MBLAZE_MBSTRING_DEFINED 1
+#endif
 
 bool mb_utf8_is_valid(const uint8_t *bytes, size_t len);
 size_t mb_utf8_encode_char(uint32_t codepoint, uint8_t out_buf[4]);
@@ -172,6 +177,8 @@ void mb_string_clear(MbString *str);
 void mb_string_truncate(MbString *str, size_t new_len);
 const char *mb_string_as_cstr(const MbString *str);
 MbStr mb_string_as_str(const MbString *str);
+MbStrSlice mb_string_as_str_slice(const MbString *str);
+MbSliceConst_u8 mb_string_as_bytes(const MbString *str);
 void mb_string_free(MbString *str);
 
 /* -------------------------------------------------------------------------
