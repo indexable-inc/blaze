@@ -3232,7 +3232,8 @@ static bool collect_live_crates(Stage1Crate *crates, size_t *count, const char *
 static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                             const char *mblaze_bin, const uint8_t stage0_dig[32]) {
     char dir[BOOTSTRAP_PATH_CAP], obj_dir[BOOTSTRAP_PATH_CAP], rt[BOOTSTRAP_PATH_CAP];
-    char pal[BOOTSTRAP_PATH_CAP], harness[BOOTSTRAP_PATH_CAP], header[BOOTSTRAP_PATH_CAP];
+    char pal[BOOTSTRAP_PATH_CAP], harness[BOOTSTRAP_PATH_CAP], mono_rs[BOOTSTRAP_PATH_CAP];
+    char header[BOOTSTRAP_PATH_CAP];
     char binary[BOOTSTRAP_PATH_CAP], receipt[BOOTSTRAP_PATH_CAP], audit[BOOTSTRAP_PATH_CAP];
     char link_log[BOOTSTRAP_PATH_CAP], exec_log[BOOTSTRAP_PATH_CAP];
     Stage1Crate *crates = NULL;
@@ -3240,7 +3241,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     CompileResult *results = NULL;
     const char **objects = NULL, **sources = NULL;
     size_t graph_count = 0u, count = 0u, task_count = 0u, passed = 0u, collisions = 0u, linked = 0u, i;
-    size_t graph_passed = 0u, extras_total = 0u, extras_passed = 0u;
+    size_t graph_passed = 0u, extras_total = 0u, extras_passed = 0u, linkable_crates = 0u;
     uint64_t compile_ms = 0u, start, link_ms, exec_ms;
     uint8_t source_digest[32], binary_digest[32];
     char binary_hex[65], tip[65];
@@ -3255,6 +3256,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         !path_join2(rt, sizeof(rt), cfg->mblaze_dir, "runtime") ||
         !path_join2(pal, sizeof(pal), rt, "blaze_sys_c99.rs") ||
         !path_join3(harness, sizeof(harness), cfg->mblaze_dir, "tests", "stage1_live_harness.c") ||
+        !path_join3(mono_rs, sizeof(mono_rs), cfg->mblaze_dir, "tests", "stage1_live_mono.rs") ||
         !path_join2(header, sizeof(header), dir, "stage1_live_manifest.h") ||
         !path_join2_exe(binary, sizeof(binary), dir, "stage1_live") ||
         !path_join2(receipt, sizeof(receipt), dir, "bootstrap_chain.bzhc01") ||
@@ -3272,13 +3274,13 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     count = graph_count;
     if (!collect_live_crates(crates, &count, harness)) { goto cleanup; }
     extras_total = count - graph_count;
-    task_count = count + 3u;
+    task_count = count + 4u;
     tasks = (ParallelCompileTask *)calloc(task_count, sizeof(*tasks));
     results = (CompileResult *)calloc(task_count, sizeof(*results));
     objects = (const char **)calloc(task_count, sizeof(*objects));
     sources = (const char **)calloc(task_count + 1u, sizeof(*sources));
     if (tasks == NULL || results == NULL || objects == NULL || sources == NULL) { goto cleanup; }
-    for (i = 0u; i < count + 2u; i += 1u) {
+    for (i = 0u; i < count + 3u; i += 1u) {
         ParallelCompileTask *t = &tasks[i];
         int n;
         if (i < count) {
@@ -3304,7 +3306,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             t->mblaze_argv[a++] = "-o";
             t->mblaze_argv[a++] = t->c_path;
             t->mblaze_argv[a] = NULL;
-        } else {
+        } else if (i < count + 2u) {
             const char *stem = i == count ? "mblaze_std_shim" : "mblaze_sys_bridge";
             char file[64];
             (void)snprintf(t->label, sizeof(t->label), "%s", stem);
@@ -3312,14 +3314,43 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             if (!path_join2(t->c_path, sizeof(t->c_path), rt, file)) { goto cleanup; }
             t->strict_warnings = true;
             sources[i] = t->c_path;
+        } else {
+            size_t a = 0u;
+            (void)snprintf(t->label, sizeof(t->label), "stage1_live_mono");
+            t->run_mblaze = true;
+            n = snprintf(t->c_path, sizeof(t->c_path), "%s/stage1_live_mono.c", obj_dir);
+            if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
+            t->mblaze_argv[a++] = mblaze_bin;
+            t->mblaze_argv[a++] = "--lib";
+            t->mblaze_argv[a++] = "--max-errors";
+            t->mblaze_argv[a++] = "1";
+            t->mblaze_argv[a++] = "--crate-name";
+            t->mblaze_argv[a++] = "stage1_live_mono";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_fixed=crates/blaze-fixed/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_int=crates/blaze-int/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_memchr=crates/blaze-memchr/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_own=crates/blaze-own/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_blake3=crates/blaze-blake3/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_hex=crates/blaze-hex/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_leb128=crates/blaze-leb128/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_swiss=crates/blaze-swiss/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_hash=crates/blaze-hash/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_ids=crates/blaze-ids/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_id=crates/blaze-id/src/lib.rs";
+            t->mblaze_argv[a++] = "--extern"; t->mblaze_argv[a++] = "blaze_code=crates/blaze-code/src/lib.rs";
+            t->mblaze_argv[a++] = mono_rs;
+            t->mblaze_argv[a++] = "-o";
+            t->mblaze_argv[a++] = t->c_path;
+            t->mblaze_argv[a] = NULL;
+            sources[i] = mono_rs;
         }
         n = snprintf(t->o_path, sizeof(t->o_path), "%s/%s.o", obj_dir, t->label);
         if (n < 0 || (size_t)n >= sizeof(t->o_path)) { goto cleanup; }
     }
     /* A compile failure is data in live mode; a missing result is a pool error. */
     (void)run_parallel_compile_tasks(cc, "-O2", rt, cfg->sanitize, false,
-                                     tasks, count + 2u, cfg->jobs, &compile_ms);
-    if (!read_compile_results(tasks, count + 2u, results, &passed)) { goto cleanup; }
+                                     tasks, count + 3u, cfg->jobs, &compile_ms);
+    if (!read_compile_results(tasks, count + 3u, results, &passed)) { goto cleanup; }
     for (i = 0u; i < graph_count; i += 1u) {
         if (results[i].status == COMPILE_PASS_OBJ) { graph_passed += 1u; }
     }
@@ -3330,13 +3361,12 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                  (unsigned long)graph_passed, (unsigned long)graph_count);
     (void)printf("companion subsystems: %lu / %lu crates compiled to .o\n",
                  (unsigned long)extras_passed, (unsigned long)extras_total);
-    if (!audit_object_collisions(tasks, count + 2u, results, audit, true, &collisions)) { goto cleanup; }
+    if (!audit_object_collisions(tasks, count + 3u, results, audit, true, &collisions)) { goto cleanup; }
     if (!results[count].linkable || !results[count + 1u].linkable) {
         (void)fprintf(stderr, "error[stage1-live]: strict runtime shim build/audit failed\n");
         goto cleanup;
     }
     {
-        size_t linkable_crates = 0u;
         for (i = 0u; i < count; i += 1u) {
             if (results[i].linkable) { linkable_crates += 1u; }
         }
@@ -3350,10 +3380,12 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                     "#define MB_STAGE1_EXTRAS_TOTAL %luu\n"
                     "#define MB_STAGE1_EXTRAS_PASSED %luu\n"
                     "#define MB_STAGE1_LINKED_CRATES %luu\n"
-                    "#define MB_STAGE1_COLLISIONS %luu\n",
+                    "#define MB_STAGE1_COLLISIONS %luu\n"
+                    "#define MB_STAGE1_LIVE_MONO %d\n",
                     (unsigned long)graph_count, (unsigned long)graph_passed,
                     (unsigned long)extras_total, (unsigned long)extras_passed,
-                    (unsigned long)linkable_crates, (unsigned long)collisions) < 0) {
+                    (unsigned long)linkable_crates, (unsigned long)collisions,
+                    results[count + 2u].linkable ? 1 : 0) < 0) {
             goto cleanup;
         }
         for (i = 0u; i < count; i += 1u) {
@@ -3368,7 +3400,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         }
     }
     {
-        ParallelCompileTask *t = &tasks[count + 2u];
+        ParallelCompileTask *t = &tasks[count + 3u];
         size_t harness_passed = 0u;
         (void)snprintf(t->label, sizeof(t->label), "stage1_live_harness");
         (void)snprintf(t->c_path, sizeof(t->c_path), "%s", harness);
@@ -3377,7 +3409,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         t->strict_warnings = true;
         if (!run_parallel_compile_tasks(cc, "-O2", rt, cfg->sanitize, true, t, 1u,
                                          1u, NULL) ||
-            !read_compile_results(t, 1u, &results[count + 2u], &harness_passed) ||
+            !read_compile_results(t, 1u, &results[count + 3u], &harness_passed) ||
             harness_passed != 1u) {
             (void)fprintf(stderr, "error[stage1-live]: strict harness compile failed; see %s\n", t->cc_log);
             goto cleanup;
@@ -3386,7 +3418,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     for (i = 0u; i < task_count; i += 1u) {
         if (results[i].linkable) { objects[linked++] = tasks[i].o_path; }
     }
-    if (linked <= 3u) {
+    if (linkable_crates == 0u) {
         (void)fprintf(stderr, "error[stage1-live]: no collision-free crates to execute\n");
         goto cleanup;
     }
@@ -3415,8 +3447,8 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         }
     }
     exec_ms = os_mono_ms() - start;
-    sources[count + 2u] = harness;
-    sources[count + 3u] = header;
+    sources[count + 3u] = harness;
+    sources[count + 4u] = header;
     if (!hash_source_manifest(sources, task_count + 1u, source_digest) ||
         !sha256_file(binary, binary_digest, binary_hex)) { goto cleanup; }
     memset(&hop, 0, sizeof(hop));
@@ -3431,7 +3463,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                  "compile_ms=%llu link_ms=%llu exec_ms=%llu\n  sha256: %s\n",
                  (unsigned long)graph_passed, (unsigned long)graph_count,
                  (unsigned long)extras_passed, (unsigned long)extras_total,
-                 (unsigned long)(linked - 3u), (unsigned long)collisions,
+                 (unsigned long)linkable_crates, (unsigned long)collisions,
                  (unsigned long long)compile_ms, (unsigned long long)link_ms,
                  (unsigned long long)exec_ms, binary_hex);
     ok = true;
