@@ -181,6 +181,12 @@ jobs:
           sem_expected=$(grep -c '^#print axioms ' lean/BlazeSemantics/Axioms.lean)
           check_axioms_output "BlazeSemantics" "$sem_axioms_log" "$sem_expected"
 
+          echo "=== 2b. Audit BlazeCrypto kernel axioms ==="
+          crypto_axioms_log="$RUNNER_TEMP/blazecrypto-axioms.log"
+          (cd lean && "$lake" env lean BlazeCrypto/Axioms.lean) 2>&1 | tee "$crypto_axioms_log"
+          crypto_expected=$(grep -c '^#print axioms ' lean/BlazeCrypto/Axioms.lean)
+          check_axioms_output "BlazeCrypto" "$crypto_axioms_log" "$crypto_expected"
+
           echo "=== 3. Audit lean/theorems.json (core) ==="
           run_theorems_json_axioms core lean
 
