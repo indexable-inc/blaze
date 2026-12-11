@@ -40,6 +40,8 @@ typedef struct MbResolvedProgram {
     MbDynImplRec *dyn_impls;
     size_t dyn_impl_count;
     int32_t main_fn_idx;
+    MbReflectType *reflect_types;
+    size_t reflect_type_count;
 } MbResolvedProgram;
 
 bool mb_prim_is_int(MbPrimKind p);

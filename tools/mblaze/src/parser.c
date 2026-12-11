@@ -446,7 +446,7 @@ static bool parse_path_ref(MbParser *p, MbPathRef *out) {
     return true;
 }
 
-static bool parse_trait_bounds(MbParser *p, MbPathRef **out_bounds, size_t *out_count);
+static bool parse_trait_bounds(MbParser *p, MbTraitBound **out_bounds, size_t *out_count);
 
 static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) {
     MbVec args;
@@ -548,7 +548,7 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
                         return false;
                     }
                     if (p_eat(p, MB_TOK_COLON)) {
-                        MbPathRef *ab = NULL;
+                        MbTraitBound *ab = NULL;
                         size_t ab_n = 0u;
                         if (!parse_trait_bounds(p, &ab, &ab_n)) {
                             vec_free(&args);
@@ -579,7 +579,7 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
             }
             /* Support associated type bindings `Iterator<Item = &T>` and bounds `IntoIterator<IntoIter: ExactSizeIterator>` */
             if (p_at_ident_or_using(p) && p_peek(p, 1u)->kind == MB_TOK_COLON) {
-                MbPathRef *ab = NULL;
+                MbTraitBound *ab = NULL;
                 size_t ab_n = 0u;
                 (void)p_advance(p);
                 (void)p_advance(p);
@@ -619,9 +619,9 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
     return true;
 }
 
-static bool parse_trait_bounds(MbParser *p, MbPathRef **out_bounds, size_t *out_count) {
+static bool parse_trait_bounds(MbParser *p, MbTraitBound **out_bounds, size_t *out_count) {
     MbVec bounds;
-    vec_init(&bounds, sizeof(MbPathRef));
+    vec_init(&bounds, sizeof(MbTraitBound));
     for (;;) {
         /* Skip optional HRTB `for<'a, 'b>` prefix on trait bound */
         if (p_at(p, MB_TOK_KW_FOR) && p_peek(p, 1u)->kind == MB_TOK_LT) {
@@ -642,16 +642,13 @@ static bool parse_trait_bounds(MbParser *p, MbPathRef **out_bounds, size_t *out_
             }
         } else if (is_path_segment_tok(p_cur(p)->kind) ||
                    (p_at(p, MB_TOK_COLONCOLON) && is_path_segment_tok(p_peek(p, 1u)->kind))) {
-            MbPathRef b;
-            if (!parse_path_ref(p, &b)) {
+            MbTraitBound b = {0};
+            if (!parse_path_ref(p, &b.path)) {
                 vec_free(&bounds);
                 return false;
             }
-            /* Skip optional generic args on trait bound e.g. Trait<T> or FnOnce(A) -> B */
             if (p_at(p, MB_TOK_LT)) {
-                MbType **dummy_args = NULL;
-                size_t dummy_n = 0u;
-                if (!parse_type_args(p, &dummy_args, &dummy_n)) {
+                if (!parse_type_args(p, &b.type_args, &b.type_arg_count)) {
                     vec_free(&bounds);
                     return false;
                 }
@@ -669,7 +666,7 @@ static bool parse_trait_bounds(MbParser *p, MbPathRef **out_bounds, size_t *out_
             }
             if (!vec_push(&bounds, &b)) {
                 vec_free(&bounds);
-                p_error(p, b.span, "out of memory");
+                p_error(p, b.path.span, "out of memory");
                 return false;
             }
         } else {
@@ -679,7 +676,7 @@ static bool parse_trait_bounds(MbParser *p, MbPathRef **out_bounds, size_t *out_
             break;
         }
     }
-    *out_bounds = (MbPathRef *)vec_freeze(p->arena, &bounds, 8u, out_count);
+    *out_bounds = (MbTraitBound *)vec_freeze(p->arena, &bounds, 8u, out_count);
     return true;
 }
 
@@ -778,7 +775,7 @@ static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param
     while (!p_at(p, MB_TOK_LBRACE) && !p_at(p, MB_TOK_SEMI) &&
            !p_at(p, MB_TOK_KW_USING) && !p_at(p, MB_TOK_EOF)) {
         MbType *lhs_ty;
-        MbPathRef *extra = NULL;
+        MbTraitBound *extra = NULL;
         size_t extra_n = 0u;
         size_t i;
         /* Generic const expression predicate: `where const { is_flat::<T>() }` */
@@ -812,11 +809,11 @@ static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param
             for (i = 0u; i < param_count; i += 1u) {
                 if (mb_str_eq(params[i].name, lhs_ty->name) && extra_n > 0u) {
                     size_t total = params[i].bound_count + extra_n;
-                    MbPathRef *merged = (MbPathRef *)mb_arena_alloc_array(p->arena, total, sizeof(MbPathRef), 8u);
+                    MbTraitBound *merged = (MbTraitBound *)mb_arena_alloc_array(p->arena, total, sizeof(MbTraitBound), 8u);
                     if (params[i].bound_count > 0u) {
-                        memcpy(merged, params[i].bounds, params[i].bound_count * sizeof(MbPathRef));
+                        memcpy(merged, params[i].bounds, params[i].bound_count * sizeof(MbTraitBound));
                     }
-                    memcpy(merged + params[i].bound_count, extra, extra_n * sizeof(MbPathRef));
+                    memcpy(merged + params[i].bound_count, extra, extra_n * sizeof(MbTraitBound));
                     params[i].bounds = merged;
                     params[i].bound_count = total;
                     break;
@@ -1013,7 +1010,9 @@ static MbType *parse_type(MbParser *p) {
         ty->path_seg_count = path.seg_count;
         ty->name = path.segs[path.seg_count - 1u];
         if (p_at(p, MB_TOK_LPAREN)) {
-            /* Callable trait object `dyn FnMut(A, B) -> R` */
+            ty->is_fn_trait = mb_str_eq_cstr(ty->name, "Fn") ||
+                              mb_str_eq_cstr(ty->name, "FnMut") ||
+                              mb_str_eq_cstr(ty->name, "FnOnce");
             MbVec fparams;
             (void)p_advance(p);
             vec_init(&fparams, sizeof(MbType *));
@@ -1038,6 +1037,9 @@ static MbType *parse_type(MbParser *p) {
             if (p_eat(p, MB_TOK_ARROW)) {
                 ty->inner = parse_type(p);
                 if (ty->inner == NULL) { return NULL; }
+            } else if (ty->is_fn_trait) {
+                ty->inner = alloc_type(p, MB_TY_PRIM, sp);
+                ty->inner->prim = MB_PRIM_UNIT;
             }
         } else if (p_at_lt(p)) {
             if (!parse_type_args(p, &ty->type_args, &ty->type_arg_count)) {
@@ -2779,6 +2781,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
     if (p_at_lt(p)) {
         MbSpan sp = tok->span;
         MbType *qbase;
+        MbType *qtrait_ty = NULL;
         MbPathRef qtrait;
         MbStr item_name;
         MbType **item_targs = NULL;
@@ -2790,10 +2793,12 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         if (qbase == NULL) { return NULL; }
         if (p_eat(p, MB_TOK_KW_AS)) {
             if (!parse_path_ref(p, &qtrait)) { return NULL; }
+            qtrait_ty = alloc_type(p, MB_TY_NAMED, qtrait.span);
+            qtrait_ty->path_segs = qtrait.segs;
+            qtrait_ty->path_seg_count = qtrait.seg_count;
+            qtrait_ty->name = qtrait.segs[qtrait.seg_count - 1u];
             if (p_at_lt(p)) {
-                MbType **da = NULL;
-                size_t dn = 0u;
-                if (!parse_type_args(p, &da, &dn)) { return NULL; }
+                if (!parse_type_args(p, &qtrait_ty->type_args, &qtrait_ty->type_arg_count)) { return NULL; }
             }
         }
         if (!p_expect_gt(p) || !p_expect(p, MB_TOK_COLONCOLON) || !p_expect_ident(p, &item_name, NULL)) {
@@ -2814,6 +2819,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
             proj->type_arg_count = item_targ_count;
             qbase = proj;
             memset(&qtrait, 0, sizeof(qtrait));
+            qtrait_ty = NULL;
             item_targs = NULL;
             item_targ_count = 0u;
             (void)p_advance(p); /* '::' */
@@ -2826,6 +2832,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         }
         e = alloc_expr(p, MB_EXPR_PATH, sp);
         e->cast_ty = qbase;
+        e->qual_trait_ty = qtrait_ty;
         e->type_args = item_targs;
         e->type_arg_count = item_targ_count;
         if (qbase->kind == MB_TY_NAMED && qbase->path_seg_count > 0u) {
@@ -4912,7 +4919,7 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
     }
     /* Skip optional supertrait bounds `: Super1 + Super2` */
     if (p_eat(p, MB_TOK_COLON)) {
-        MbPathRef *dummy_b = NULL;
+        MbTraitBound *dummy_b = NULL;
         size_t dummy_n = 0u;
         if (!parse_trait_bounds(p, &dummy_b, &dummy_n)) {
             return NULL;
@@ -5236,6 +5243,7 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
     item->generics = generics;
     item->generic_count = generic_count;
     item->trait_path = trait_path;
+    item->trait_ty = trait_path.seg_count > 0u ? first_ty : NULL;
     item->impl_target_ty = target_ty;
     if (target_ty->kind == MB_TY_NAMED) {
         item->name = target_ty->name;

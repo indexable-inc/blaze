@@ -1,4 +1,5 @@
 #include "const_eval.h"
+#include "clone.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -4828,6 +4829,166 @@ static bool eval_from_utf8(
     return true;
 }
 
+static MbConstVal reflect_const_id(MbArena *arena, uint64_t id) {
+    MbConstVal hash = mb_cval_u64(id, MB_PRIM_U64);
+    MbConstField field = { mb_str_from_cstr("hash"), &hash };
+    return mb_cval_struct(arena, mb_str_from_cstr("MbTypeId"), &field, 1u, false);
+}
+
+static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
+                                 const MbVariantDecl *variant, size_t index, uint64_t *offset) {
+    MbTypeLayout layout;
+    size_t i;
+    if (variant == NULL) {
+        if (type->ty->kind == MB_TY_TUPLE) {
+            if (!mb_const_layout_of_type(env, type->ty, &layout)) { return false; }
+        } else if (!compute_struct_layout(env, type->definition, type->ty->name, &layout)) {
+            return false;
+        }
+        *offset = layout.fields[index].offset;
+        return true;
+    }
+    if (!compute_enum_layout(env, type->definition, type->ty->name, &layout) ||
+        !align_up_checked(4u, layout.align, offset)) {
+        return false;
+    }
+    for (i = 0u; i <= index; i += 1u) {
+        const MbType *field_ty = variant->kind == MB_VAR_TUPLE
+            ? variant->tuple_tys[i] : variant->fields[i].ty;
+        if (!mb_const_layout_of_type(env, field_ty, &layout)) { return false; }
+        if (!align_up_checked(*offset, layout.align, offset) ||
+            (i < index && *offset > UINT64_MAX - layout.size)) {
+            ce_set_err(env, MB_CERR_OVERFLOW, variant->span, "reflected field offset overflow");
+            return false;
+        }
+        if (i < index) { *offset += layout.size; }
+    }
+    return true;
+}
+
+static uint64_t reflect_hash_uint(uint64_t hash, uint64_t value) {
+    size_t i;
+    for (i = 0u; i < 8u; i += 1u) {
+        hash ^= value & UINT64_C(255);
+        hash *= UINT64_C(1099511628211);
+        value >>= 8u;
+    }
+    return hash;
+}
+
+static uint64_t reflect_hash_type(uint64_t hash, const MbType *ty) {
+    size_t i;
+    if (ty == NULL) { return reflect_hash_uint(hash, UINT64_MAX); }
+    hash = reflect_hash_uint(hash, (uint64_t)ty->kind);
+    switch (ty->kind) {
+        case MB_TY_PRIM:
+            return reflect_hash_uint(hash, (uint64_t)ty->prim);
+        case MB_TY_NAMED:
+        case MB_TY_TYPE_PARAM:
+        case MB_TY_ASSOC_PROJ:
+        case MB_TY_DYN_TRAIT:
+        case MB_TY_IMPL_TRAIT:
+            hash = reflect_hash_uint(hash, (uint64_t)ty->name.len);
+            for (i = 0u; i < ty->name.len; i += 1u) {
+                hash ^= (uint64_t)(uint8_t)ty->name.ptr[i];
+                hash *= UINT64_C(1099511628211);
+            }
+            return reflect_hash_type(hash, ty->inner);
+        case MB_TY_REF:
+        case MB_TY_RAW_PTR:
+        case MB_TY_SLICE:
+            return reflect_hash_type(reflect_hash_uint(hash, ty->is_mut ? 1u : 0u), ty->inner);
+        case MB_TY_ARRAY:
+            return reflect_hash_type(reflect_hash_uint(hash, ty->array_len), ty->inner);
+        case MB_TY_CONST_VAL:
+            return reflect_hash_uint(reflect_hash_uint(hash, ty->const_is_bool ? 1u : 0u), ty->array_len);
+        case MB_TY_TUPLE:
+        case MB_TY_FN_PTR:
+            hash = reflect_hash_uint(hash, (uint64_t)ty->type_arg_count);
+            for (i = 0u; i < ty->type_arg_count; i += 1u) {
+                hash = reflect_hash_type(hash, ty->type_args[i]);
+            }
+            return reflect_hash_type(hash, ty->inner);
+    }
+    return hash;
+}
+
+uint64_t mb_reflect_type_id(const MbType *ty) {
+    return reflect_hash_type(UINT64_C(14695981039346656037), ty);
+}
+
+static bool eval_reflect_method(
+    MbConstEnv *env, const MbExpr *expr, const MbConstVal *recv, const MbConstVal *args, MbConstVal *out
+) {
+    const MbReflectType *type = NULL;
+    const MbItem *def;
+    const MbVariantDecl *variant = NULL;
+    uint64_t hash;
+    uint64_t variant_index;
+    uint64_t field_index;
+    uint64_t offset;
+    size_t count = 0u;
+    size_t i;
+    if (expr->rt_method == MB_RT_REFLECT_OFFSET || expr->rt_method == MB_RT_REFLECT_FIELD_ID) {
+        if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 2u) {
+            size_t field = expr->rt_method == MB_RT_REFLECT_OFFSET ? 0u : 1u;
+            *out = *recv->v.st.fields[field].val;
+            return true;
+        }
+    } else if (recv->kind == MB_CVAL_STRUCT && recv->v.st.field_count == 1u &&
+               mb_cval_as_u64(recv->v.st.fields[0].val, &hash)) {
+        for (i = 0u; i < env->reflect_type_count; i += 1u) {
+            if (env->reflect_types[i].id == hash) {
+                type = &env->reflect_types[i];
+                break;
+            }
+        }
+        if (type == NULL) {
+            ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, expr->span, "unknown reflected type ID");
+            return false;
+        }
+        def = type->definition;
+        if (expr->rt_method == MB_RT_REFLECT_VARIANTS) {
+            size_t variants = def != NULL && type->ty->is_enum_ty ? def->variant_count : 0u;
+            *out = mb_cval_u64((uint64_t)variants, MB_PRIM_USIZE);
+            return true;
+        }
+        if (mb_cval_as_u64(&args[0], &variant_index)) {
+            if (def != NULL) {
+                if (type->ty->is_enum_ty && variant_index < (uint64_t)def->variant_count) {
+                    variant = &def->variants[(size_t)variant_index];
+                    count = variant->kind == MB_VAR_TUPLE ? variant->tuple_count : variant->field_count;
+                } else if (!type->ty->is_enum_ty && variant_index == 0u) {
+                    count = def->field_count;
+                }
+            }
+            if (expr->rt_method == MB_RT_REFLECT_FIELDS) {
+                *out = mb_cval_u64((uint64_t)count, MB_PRIM_USIZE);
+                return true;
+            }
+            if (mb_cval_as_u64(&args[1], &field_index) && field_index < (uint64_t)count) {
+                size_t fi = (size_t)field_index;
+                const MbType *field_ty = variant == NULL ? def->fields[fi].ty :
+                    variant->kind == MB_VAR_TUPLE ? variant->tuple_tys[fi] : variant->fields[fi].ty;
+                MbConstVal field_id = reflect_const_id(env->arena, mb_reflect_type_id(field_ty));
+                MbConstVal field_offset;
+                MbConstField fields[] = {
+                    { mb_str_from_cstr("offset"), &field_offset },
+                    { mb_str_from_cstr("type_id"), &field_id }
+                };
+                if (!reflect_field_offset(env, type, variant, fi, &offset)) { return false; }
+                field_offset = mb_cval_u64(offset, MB_PRIM_USIZE);
+                *out = mb_cval_struct(env->arena, mb_str_from_cstr("MbTypeInfoField"), fields, 2u, false);
+                return true;
+            }
+            ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, expr->span, "reflected field index out of bounds");
+            return false;
+        }
+    }
+    ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "invalid operands for reflected type query");
+    return false;
+}
+
 static bool eval_layout_intrinsic_call(
     MbConstEnv *env,
     const MbExpr *expr,
@@ -5470,6 +5631,10 @@ static bool eval_expr_flow(
         case MB_EXPR_CALL: {
             bool handled = false;
             MbConstVal *eval_args = NULL;
+            if (expr->rt_method == MB_RT_REFLECT_ID) {
+                *out = reflect_const_id(env->arena, expr->resolved_array_len);
+                return true;
+            }
             if (!eval_layout_intrinsic_call(env, expr, out, &handled)) {
                 return false;
             }
@@ -5734,6 +5899,9 @@ static bool eval_expr_flow(
                         return true;
                     }
                 }
+            }
+            if (expr->rt_method >= MB_RT_REFLECT_VARIANTS && expr->rt_method <= MB_RT_REFLECT_FIELD_ID) {
+                return eval_reflect_method(env, expr, &recv, eval_args, out);
             }
             if (eval_builtin_method(env, &recv, expr->name, eval_args, expr->arg_count, expr->span, out)) {
                 return true;

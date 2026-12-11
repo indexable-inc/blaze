@@ -236,6 +236,8 @@ typedef struct MbConstLocal {
 typedef struct MbConstEnv {
     MbArena *arena;
     FILE *err_out;
+    const MbReflectType *reflect_types;
+    size_t reflect_type_count;
 
     uint64_t fuel_limit;
     uint64_t fuel_used;
@@ -456,5 +458,6 @@ bool mb_const_instantiate_struct(
     MbTypeLayout *out_layout
 );
 const MbConstMonoEntry *mb_const_find_mono(const MbConstEnv *env, MbStr mangled_key);
+uint64_t mb_reflect_type_id(const MbType *ty);
 
 #endif /* MBLAZE_CONST_EVAL_H */

@@ -261,6 +261,12 @@ static void push_c_type(MbStrBuf *sb, const MbType *ty) {
                 mb_strbuf_push_cstr(sb, "MbStrSlice");
                 return;
             }
+            if (ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) {
+                MbType slice = *ty->inner;
+                slice.is_mut = ty->is_mut;
+                push_c_type(sb, &slice);
+                return;
+            }
             if (ty->inner != NULL && ty->inner->is_dst_struct) {
                 push_c_type(sb, ty->inner);
                 return;
@@ -378,6 +384,7 @@ static bool type_ends_with_star(const MbType *ty) {
     if (ty->kind == MB_TY_REF &&
         !is_str_pointer(ty) &&
         !(ty->inner != NULL && ty->inner->is_dst_struct) &&
+        !(ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) &&
         !(ty->inner != NULL && ty->inner->kind == MB_TY_DYN_TRAIT)) {
         return true;
     }
@@ -6029,6 +6036,70 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
 
             if (e->rt_method == MB_RT_ITER_ADAPTER) { return emit_iter_adapter(em, e); }
             if (e->rt_method == MB_RT_ITER_CONSUMER) { return emit_iter_consumer(em, e); }
+            if (e->rt_method >= MB_RT_GLOBAL_ALLOCATE && e->rt_method <= MB_RT_GLOBAL_SHRINK) {
+                MbStr args[3];
+                MbStr receiver = emit_expr(em, e->lhs);
+                em_indent(em);
+                mb_strbuf_push_cstr(em->out, "(void)(");
+                mb_strbuf_push_str(em->out, receiver);
+                mb_strbuf_push_cstr(em->out, ");\n");
+                for (i = 0u; i < e->arg_count; i += 1u) {
+                    MbStr arg = emit_expr(em, e->args[i]);
+                    args[i] = em_fresh_tmp(em, "_mb_alloc_arg");
+                    em_indent(em);
+                    push_c_decl(em->out, e->args[i]->resolved_ty, args[i]);
+                    mb_strbuf_push_cstr(em->out, " = ");
+                    mb_strbuf_push_str(em->out, arg);
+                    mb_strbuf_push_cstr(em->out, ";\n");
+                }
+                if (e->rt_method == MB_RT_GLOBAL_DEALLOCATE) {
+                    em_indent(em);
+                    mb_strbuf_push_cstr(em->out, "mb_global_deallocate(");
+                    mb_strbuf_push_str(em->out, args[0]);
+                    mb_strbuf_push_cstr(em->out, ".ptr, ");
+                    mb_strbuf_push_str(em->out, args[1]);
+                    mb_strbuf_push_cstr(em->out, ");\n");
+                    return mb_str_empty();
+                }
+                {
+                    const MbItem *en = em->prog->enums[e->resolved_ty->resolved_sym_idx];
+                    MbStr ptr = em_fresh_tmp(em, "_mb_alloc_ptr");
+                    MbStr layout = args[e->arg_count - 1u];
+                    MbStr out = em_fresh_tmp(em, "_mb_alloc_result");
+                    em_indent(em);
+                    mb_strbuf_push_cstr(em->out, "uint8_t *");
+                    mb_strbuf_push_str(em->out, ptr);
+                    if (e->arg_count == 1u) {
+                        mb_strbuf_push_cstr(em->out, " = mb_global_allocate(");
+                    } else {
+                        mb_strbuf_push_cstr(em->out, " = mb_global_resize(");
+                        mb_strbuf_push_str(em->out, args[0]);
+                        mb_strbuf_push_cstr(em->out, ".ptr, ");
+                        mb_strbuf_push_str(em->out, args[1]);
+                        mb_strbuf_push_cstr(em->out, ", ");
+                    }
+                    mb_strbuf_push_str(em->out, layout);
+                    mb_strbuf_push_cstr(em->out, e->rt_method == MB_RT_GLOBAL_ALLOCATE_ZEROED ||
+                                              e->rt_method == MB_RT_GLOBAL_GROW_ZEROED ? ", true);\n" : ", false);\n");
+                    em_indent(em);
+                    push_c_decl(em->out, e->resolved_ty, out);
+                    mb_strbuf_push_cstr(em->out, " = ");
+                    mb_strbuf_push_str(em->out, ptr);
+                    mb_strbuf_push_cstr(em->out, " != NULL ? ");
+                    mb_strbuf_push_str(em->out, en->name);
+                    mb_strbuf_push_cstr(em->out, "__make_Ok((");
+                    push_c_type(em->out, en->variants[0].tuple_tys[0]);
+                    mb_strbuf_push_cstr(em->out, "){ { ");
+                    mb_strbuf_push_str(em->out, ptr);
+                    mb_strbuf_push_cstr(em->out, ", ");
+                    mb_strbuf_push_str(em->out, layout);
+                    mb_strbuf_push_cstr(em->out, ".size } }) : ");
+                    mb_strbuf_push_str(em->out, en->name);
+                    mb_strbuf_push_cstr(em->out, "__make_Err((AllocError){0u});\n");
+                    return out;
+                }
+            }
+
             if (e->rt_method == MB_RT_RANGE_CONTAINS) {
                 const MbExpr *rng = e->lhs;
                 MbStr av = emit_expr(em, e->args[0]);
@@ -6874,7 +6945,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                     mb_strbuf_push_str(em->out, recv);
                     mb_strbuf_push_cstr(em->out, ")");
                     mb_strbuf_push_cstr(em->out, acc_op);
-                    mb_strbuf_push_cstr(em->out, "len;\n");
+                    mb_strbuf_push_cstr(em->out, mb_str_eq_cstr(e->name, "capacity") ? "cap;\n" : "len;\n");
                     return out;
                 }
                 if (e->rt_method == MB_RT_VEC_IS_EMPTY) {
@@ -6900,6 +6971,35 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 }
                 if (e->rt_method == MB_RT_VEC_RESERVE) {
                     MbStr n_v = emit_expr(em, e->args[0]);
+                    if (mb_str_eq_cstr(e->name, "truncate")) {
+                        MbStr vp = em_fresh_tmp(em, "_mb_vp");
+                        MbStr len = em_fresh_tmp(em, "_mb_vlen");
+                        const MbType *base = e->receiver_is_ptr ? e->lhs->resolved_ty->inner : e->lhs->resolved_ty;
+                        em_indent(em);
+                        push_c_type(em->out, base);
+                        mb_strbuf_push_cstr(em->out, " *");
+                        mb_strbuf_push_str(em->out, vp);
+                        mb_strbuf_push_cstr(em->out, e->receiver_is_ptr ? " = (" : " = &(");
+                        mb_strbuf_push_str(em->out, recv);
+                        mb_strbuf_push_cstr(em->out, ");\n");
+                        em_indent(em);
+                        mb_strbuf_push_cstr(em->out, "size_t ");
+                        mb_strbuf_push_str(em->out, len);
+                        mb_strbuf_push_cstr(em->out, " = ");
+                        mb_strbuf_push_str(em->out, n_v);
+                        mb_strbuf_push_cstr(em->out, ";\n");
+                        em_indent(em);
+                        mb_strbuf_push_cstr(em->out, "if (");
+                        mb_strbuf_push_str(em->out, len);
+                        mb_strbuf_push_cstr(em->out, " < ");
+                        mb_strbuf_push_str(em->out, vp);
+                        mb_strbuf_push_cstr(em->out, "->len) { ");
+                        mb_strbuf_push_str(em->out, vp);
+                        mb_strbuf_push_cstr(em->out, "->len = ");
+                        mb_strbuf_push_str(em->out, len);
+                        mb_strbuf_push_cstr(em->out, "; }\n");
+                        return mb_str_empty();
+                    }
                     em_indent(em);
                     mb_strbuf_push_cstr(em->out, "(void)(");
                     mb_strbuf_push_str(em->out, n_v);
@@ -6981,20 +7081,24 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                     return out;
                 }
                 if (e->rt_method == MB_RT_VEC_AS_SLICE || e->rt_method == MB_RT_VEC_ITER) {
+                    MbStr vec = em_fresh_tmp(em, "_mb_vec");
                     MbStr out = em_fresh_tmp(em, "_mb_vsl");
+                    em_indent(em);
+                    push_c_decl(em->out, e->lhs->resolved_ty, vec);
+                    mb_strbuf_push_cstr(em->out, " = ");
+                    mb_strbuf_push_str(em->out, recv);
+                    mb_strbuf_push_cstr(em->out, ";\n");
                     em_indent(em);
                     push_c_decl(em->out, e->resolved_ty, out);
                     mb_strbuf_push_cstr(em->out, "; ");
                     mb_strbuf_push_str(em->out, out);
-                    mb_strbuf_push_cstr(em->out, ".ptr = (");
-                    mb_strbuf_push_str(em->out, recv);
-                    mb_strbuf_push_cstr(em->out, ")");
+                    mb_strbuf_push_cstr(em->out, ".ptr = ");
+                    mb_strbuf_push_str(em->out, vec);
                     mb_strbuf_push_cstr(em->out, acc_op);
                     mb_strbuf_push_cstr(em->out, "ptr; ");
                     mb_strbuf_push_str(em->out, out);
-                    mb_strbuf_push_cstr(em->out, ".len = (");
-                    mb_strbuf_push_str(em->out, recv);
-                    mb_strbuf_push_cstr(em->out, ")");
+                    mb_strbuf_push_cstr(em->out, ".len = ");
+                    mb_strbuf_push_str(em->out, vec);
                     mb_strbuf_push_cstr(em->out, acc_op);
                     mb_strbuf_push_cstr(em->out, "len;\n");
                     return out;
@@ -17057,7 +17161,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 push_c_decl(em->out, nfn->ret_ty, nxt_var);
                 mb_strbuf_push_cstr(em->out, " = ");
                 push_fn_c_name(em->out, nfn);
-                mb_strbuf_push_cstr(em->out, "(&");
+                mb_strbuf_push_char(em->out, '(');
+                if (e->receiver_is_ptr) {
+                    if (nfn->self_kind == MB_SELF_VAL) { mb_strbuf_push_char(em->out, '*'); }
+                } else if (nfn->self_kind != MB_SELF_VAL) {
+                    mb_strbuf_push_char(em->out, '&');
+                }
                 mb_strbuf_push_str(em->out, it_var);
                 mb_strbuf_push_cstr(em->out, ");\n");
                 em_indent(em);
@@ -19086,7 +19195,7 @@ static bool is_core_rt_struct_name(MbStr name) {
            mb_str_eq_cstr(name, "MbGlobal") || mb_str_eq_cstr(name, "AllocError") || mb_str_eq_cstr(name, "MbInfallible") ||
            mb_str_eq_cstr(name, "MbFmtError") || mb_str_eq_cstr(name, "MbFmtArguments") ||
            mb_str_eq_cstr(name, "MbRangeFull") || mb_str_eq_cstr(name, "MbTryFromIntError") ||
-           mb_str_eq_cstr(name, "MbTypeId") || mb_str_eq_cstr(name, "MbCStr") ||
+           mb_str_eq_cstr(name, "MbTypeId") || mb_str_eq_cstr(name, "MbTypeInfoField") || mb_str_eq_cstr(name, "MbCStr") ||
            mb_str_eq_cstr(name, "MbSimdMask") ||
            mb_str_eq_cstr(name, "MbString") || mb_str_eq_cstr(name, "MbUtf8Chunks") ||
            mb_str_eq_cstr(name, "MbUtf8Chunk") ||
@@ -19802,7 +19911,7 @@ bool mb_emit_c99(
                 mb_strbuf_push_cstr(out_c, ")(void *data");
                 for (a = 0u; a < tm->param_count; a += 1u) {
                     mb_strbuf_push_cstr(out_c, ", ");
-                    push_c_type(out_c, tm->params[a].ty);
+                    push_c_val_type(out_c, tm->params[a].ty);
                 }
                 mb_strbuf_push_cstr(out_c, ");\n");
             }
@@ -20221,6 +20330,20 @@ bool mb_emit_c99(
                 }
                 for (a = 0u; a < tm->param_count; a += 1u) {
                     mb_strbuf_push_cstr(out_c, ", _a");
+                    mb_strbuf_push_u64(out_c, (uint64_t)a);
+                }
+                mb_strbuf_push_cstr(out_c, ");\n");
+            } else if (dt->trait_idx < 0 && di->concrete_ty->kind == MB_TY_FN_PTR) {
+                MbType pointer = {0};
+                pointer.kind = MB_TY_REF;
+                pointer.inner = di->concrete_ty;
+                push_c_decl(out_c, &pointer, mb_str_from_cstr("_fn"));
+                mb_strbuf_push_cstr(out_c, " = _data;\n    ");
+                if (!mb_type_is_unit(tm->ret_ty)) { mb_strbuf_push_cstr(out_c, "return "); }
+                mb_strbuf_push_cstr(out_c, "(*_fn)(");
+                for (a = 0u; a < tm->param_count; a += 1u) {
+                    if (a > 0u) { mb_strbuf_push_cstr(out_c, ", "); }
+                    mb_strbuf_push_cstr(out_c, "_a");
                     mb_strbuf_push_u64(out_c, (uint64_t)a);
                 }
                 mb_strbuf_push_cstr(out_c, ");\n");

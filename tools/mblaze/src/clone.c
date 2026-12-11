@@ -74,6 +74,11 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
                 mb_strbuf_push_cstr(sb, "str");
                 return;
             }
+            if (ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) {
+                mb_strbuf_push_cstr(sb, ty->is_mut ? "mutslice_" : "slice_");
+                mb_mangle_type_into(sb, ty->inner->inner);
+                return;
+            }
             mb_strbuf_push_cstr(sb, ty->is_mut ? "mutref_" : "ref_");
             mb_mangle_type_into(sb, ty->inner);
             return;
@@ -347,6 +352,13 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
 
     if (e->path_seg_count > 0u) {
         out->path_segs = clone_segs_subst(arena, e->path_segs, e->path_seg_count, s);
+        if (e->kind == MB_EXPR_PATH && e->path_seg_count == 2u && e->cast_ty == NULL) {
+            const MbType *rep = subst_lookup(s, e->path_segs[0]);
+            if (rep != NULL && (rep->kind == MB_TY_TUPLE || rep->kind == MB_TY_PRIM)) {
+                out->cast_ty = mb_clone_type_subst(arena, rep, NULL);
+                out->name = e->path_segs[0];
+            }
+        }
     }
     if (e->type_arg_count > 0u) {
         out->type_args = (MbType **)mb_arena_alloc_array(arena, e->type_arg_count, sizeof(MbType *), 8u);
@@ -358,6 +370,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     if (e->rhs != NULL) { out->rhs = mb_clone_expr_subst(arena, e->rhs, s); }
     if (e->repeat_count_expr != NULL) { out->repeat_count_expr = mb_clone_expr_subst(arena, e->repeat_count_expr, s); }
     if (e->cast_ty != NULL) { out->cast_ty = mb_clone_type_subst(arena, e->cast_ty, s); }
+    if (e->qual_trait_ty != NULL) { out->qual_trait_ty = mb_clone_type_subst(arena, e->qual_trait_ty, s); }
     if (e->callee != NULL) { out->callee = mb_clone_expr_subst(arena, e->callee, s); }
     if (e->arg_count > 0u) {
         out->args = (MbExpr **)mb_arena_alloc_array(arena, e->arg_count, sizeof(MbExpr *), 8u);
@@ -491,6 +504,7 @@ MbItem *mb_clone_item_subst(MbArena *arena, const MbItem *it, const MbSubst *s) 
     if (it->impl_target_ty != NULL) {
         out->impl_target_ty = mb_clone_type_subst(arena, it->impl_target_ty, s);
     }
+    if (it->trait_ty != NULL) { out->trait_ty = mb_clone_type_subst(arena, it->trait_ty, s); }
     if (it->assoc_type_count > 0u) {
         out->assoc_types = (MbAssocType *)mb_arena_alloc_array(arena, it->assoc_type_count, sizeof(MbAssocType), 8u);
         for (i = 0u; i < it->assoc_type_count; i += 1u) {

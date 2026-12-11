@@ -239,6 +239,31 @@ void mb_global_dealloc(MbGlobalAlloc *self, void *ptr, MbLayout layout) {
     mb_dealloc_aligned(ptr, layout.size, layout.align);
 }
 
+uint8_t *mb_global_allocate(MbLayout layout, bool zero) {
+    return zero ? mb_alloc_zeroed(layout.size, layout.align) : mb_alloc_aligned(layout.size, layout.align);
+}
+
+void mb_global_deallocate(uint8_t *ptr, MbLayout layout) {
+    mb_dealloc_aligned(ptr, layout.size, layout.align);
+}
+
+uint8_t *mb_global_resize(uint8_t *ptr, MbLayout old_layout, MbLayout new_layout, bool zero_tail) {
+    uint8_t *next = mb_global_allocate(new_layout, false);
+    size_t copy_len;
+    if (next == NULL) {
+        return NULL;
+    }
+    copy_len = old_layout.size < new_layout.size ? old_layout.size : new_layout.size;
+    if (copy_len != 0u) {
+        memcpy(next, ptr, copy_len);
+    }
+    if (zero_tail && copy_len < new_layout.size) {
+        memset(next + copy_len, 0, new_layout.size - copy_len);
+    }
+    mb_global_deallocate(ptr, old_layout);
+    return next;
+}
+
 /* -------------------------------------------------------------------------
  * MbBumpAlloc arena runtime extensions
  * ------------------------------------------------------------------------- */
