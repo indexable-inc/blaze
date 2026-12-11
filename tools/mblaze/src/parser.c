@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "diag.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -15,6 +16,8 @@ typedef struct MbParser {
     bool from_path_attr;
     MbMacroEnv *macro_env;
     FILE *err_out;
+    MbDiagSink *diag;
+    size_t err_count;
     bool had_error;
 } MbParser;
 
@@ -171,13 +174,20 @@ static bool p_eat_gt(MbParser *p) {
 }
 
 static void p_error(MbParser *p, MbSpan span, const char *msg) {
+    const char *filename = p->filename != NULL ? p->filename : "<input>";
     if (p->had_error) {
         return;
     }
     p->had_error = true;
+    p->err_count += 1u;
+    if (p->diag != NULL &&
+        (!mb_diag_record(p->diag, MB_DIAG_PARSE, filename, span.line, span.col, msg) ||
+         p->diag->suppress_stream)) {
+        return;
+    }
     if (p->err_out != NULL) {
         (void)fprintf(p->err_out, "%s:%lu:%lu: parse error: %s\n",
-                      p->filename != NULL ? p->filename : "<input>",
+                      filename,
                       (unsigned long)span.line,
                       (unsigned long)span.col,
                       msg);
@@ -186,18 +196,9 @@ static void p_error(MbParser *p, MbSpan span, const char *msg) {
 
 static void p_error_expected(MbParser *p, const char *expected) {
     const MbToken *tok = p_cur(p);
-    if (p->had_error) {
-        return;
-    }
-    p->had_error = true;
-    if (p->err_out != NULL) {
-        (void)fprintf(p->err_out, "%s:%lu:%lu: parse error: expected %s, found %s\n",
-                      p->filename != NULL ? p->filename : "<input>",
-                      (unsigned long)tok->span.line,
-                      (unsigned long)tok->span.col,
-                      expected,
-                      mb_tok_kind_name(tok->kind));
-    }
+    char msg[MB_DIAG_MSG_CAP];
+    (void)snprintf(msg, sizeof(msg), "expected %s, found %s", expected, mb_tok_kind_name(tok->kind));
+    p_error(p, tok->span, msg);
 }
 
 static bool p_expect(MbParser *p, MbTokKind kind) {
@@ -5177,7 +5178,8 @@ static bool load_external_mod(
     MbStr mod_name,
     MbStr custom_path,
     MbItem ***out_items,
-    size_t *out_count
+    size_t *out_count,
+    const char **out_path
 ) {
     const char *cur_file = (p->filename != NULL) ? p->filename : "";
     const char *slash = strrchr(cur_file, '/');
@@ -5279,6 +5281,7 @@ static bool load_external_mod(
         p_error(p, sp, "cannot locate external module file (.rs or /mod.rs)");
         return false;
     }
+    *out_path = loaded_path;
 
     {
         MbTokenList raw_toks;
@@ -5288,11 +5291,13 @@ static bool load_external_mod(
         memset(&sub_toks, 0, sizeof(sub_toks));
         if (!mb_lex_all(p->arena, loaded_path, src, src_len, &raw_toks, p->err_out)) {
             p->had_error = true;
+            p->err_count += 1u;
             return false;
         }
         if (p->macro_env != NULL) {
             if (!mb_expand_macros(p->arena, loaded_path, &raw_toks, &sub_toks, p->macro_env, p->err_out)) {
                 p->had_error = true;
+                p->err_count += 1u;
                 return false;
             }
         } else {
@@ -5307,10 +5312,15 @@ static bool load_external_mod(
         sub_p.from_path_attr = loaded_from_custom_path;
         sub_p.macro_env = p->macro_env;
         sub_p.err_out = p->err_out;
+        sub_p.diag = p->diag;
         if (!skip_inner_attrs(&sub_p) ||
             !parse_items_into(&sub_p, MB_TOK_EOF, out_items, out_count)) {
-            p->had_error = true;
-            return false;
+            p->err_count += sub_p.err_count;
+            if (p->diag == NULL || !p->diag->all_errors ||
+                (!mb_diag_keep_going(p->diag) && sub_p.err_count == 0u)) {
+                p->had_error = true;
+                return false;
+            }
         }
     }
     return true;
@@ -5318,6 +5328,7 @@ static bool load_external_mod(
 
 static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr custom_path) {
     MbSpan sp = p_cur(p)->span;
+    size_t errors_before = p->err_count;
     MbStr name;
     MbItem *item;
 
@@ -5333,7 +5344,8 @@ static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr cus
 
     if (p_eat(p, MB_TOK_SEMI)) {
         if (!skip_cfg_test) {
-            if (!load_external_mod(p, sp, name, custom_path, &item->mod_items, &item->mod_item_count)) {
+            if (!load_external_mod(p, sp, name, custom_path, &item->mod_items,
+                                   &item->mod_item_count, &item->mod_filename)) {
                 return NULL;
             }
         }
@@ -5343,7 +5355,9 @@ static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr cus
     if (!p_expect(p, MB_TOK_LBRACE) || !skip_inner_attrs(p)) {
         return NULL;
     }
-    if (!parse_items_into(p, MB_TOK_RBRACE, &item->mod_items, &item->mod_item_count)) {
+    if (!parse_items_into(p, MB_TOK_RBRACE, &item->mod_items, &item->mod_item_count) &&
+        !(!p->had_error && p_at(p, MB_TOK_RBRACE) &&
+          (p->err_count == errors_before || mb_diag_keep_going(p->diag)))) {
         return NULL;
     }
     if (!p_expect(p, MB_TOK_RBRACE)) {
@@ -5352,11 +5366,89 @@ static MbItem *parse_mod(MbParser *p, bool is_pub, bool skip_cfg_test, MbStr cus
     return item;
 }
 
+static bool p_is_item_start(const MbParser *p) {
+    switch (p_cur(p)->kind) {
+        case MB_TOK_HASH:
+        case MB_TOK_KW_PUB:
+        case MB_TOK_KW_FN:
+        case MB_TOK_KW_STRUCT:
+        case MB_TOK_KW_ENUM:
+        case MB_TOK_KW_IMPL:
+        case MB_TOK_KW_TRAIT:
+        case MB_TOK_KW_MOD:
+        case MB_TOK_KW_USE:
+        case MB_TOK_KW_CONST:
+        case MB_TOK_KW_STATIC:
+        case MB_TOK_KW_TYPE:
+        case MB_TOK_KW_UNSAFE:
+        case MB_TOK_KW_EXTERN:
+            return true;
+        case MB_TOK_IDENT: {
+            MbStr ident = p_cur(p)->text;
+            MbTokKind next = p_peek(p, 1u)->kind;
+            return (mb_str_eq_cstr(ident, "async") &&
+                    (next == MB_TOK_KW_FN || next == MB_TOK_KW_UNSAFE)) ||
+                   (mb_str_eq_cstr(ident, "auto") && next == MB_TOK_KW_TRAIT) ||
+                   (mb_str_eq_cstr(ident, "union") && next == MB_TOK_IDENT);
+        }
+        default:
+            return false;
+    }
+}
+
+static void p_sync_to_next_item(MbParser *p, MbTokKind end_tok, size_t start_pos) {
+    size_t brace_depth = 0u;
+    size_t k;
+    p->pending_gt = 0u;
+    p->pending_lt = 0u;
+    for (k = start_pos; k < p->pos; k += 1u) {
+        if (p->tokens[k].kind == MB_TOK_LBRACE) {
+            brace_depth += 1u;
+        } else if (p->tokens[k].kind == MB_TOK_RBRACE && brace_depth > 0u) {
+            brace_depth -= 1u;
+        }
+    }
+    while (!p_at(p, MB_TOK_EOF)) {
+        if (brace_depth == 0u) {
+            if (p_at(p, end_tok) || (p->pos > start_pos && p_is_item_start(p))) {
+                break;
+            }
+            if (p_eat(p, MB_TOK_SEMI)) {
+                break;
+            }
+        }
+        if (p_eat(p, MB_TOK_LBRACE)) {
+            brace_depth += 1u;
+            continue;
+        }
+        if (p_at(p, MB_TOK_RBRACE)) {
+            if (brace_depth > 0u) {
+                brace_depth -= 1u;
+                (void)p_advance(p);
+                if (brace_depth == 0u) {
+                    break;
+                }
+                continue;
+            }
+            if (end_tok != MB_TOK_RBRACE) {
+                (void)p_advance(p);
+            }
+            break;
+        }
+        (void)p_advance(p);
+    }
+    if (p->pos == start_pos && !p_at(p, end_tok) && !p_at(p, MB_TOK_EOF)) {
+        (void)p_advance(p);
+    }
+}
+
 static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items, size_t *out_count) {
     MbVec items;
     vec_init(&items, sizeof(MbItem *));
 
     while (!p_at(p, end_tok) && !p_at(p, MB_TOK_EOF)) {
+        size_t start_pos = p->pos;
+        size_t start_item_count = items.len;
         bool skip_cfg_test = false;
         bool is_pub = false;
         bool is_const_fn = false;
@@ -5366,8 +5458,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         MbItem *it = NULL;
 
         if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime)) {
-            vec_free(&items);
-            return false;
+            goto item_failed;
         }
         if (p_eat(p, MB_TOK_SEMI)) {
             continue;
@@ -5376,8 +5467,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             break;
         }
         if (!parse_vis(p, &is_pub)) {
-            vec_free(&items);
-            return false;
+            goto item_failed;
         }
 
         if (p_at(p, MB_TOK_KW_CONST) &&
@@ -5408,18 +5498,15 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             if (p_eat(p, MB_TOK_KW_CRATE)) {
                 MbStr cname;
                 if (!p_expect_ident(p, &cname, NULL)) {
-                    vec_free(&items);
-                    return false;
+                    goto item_failed;
                 }
                 if (p_eat(p, MB_TOK_KW_AS)) {
                     if (!p_expect_ident(p, &cname, NULL)) {
-                        vec_free(&items);
-                        return false;
+                        goto item_failed;
                     }
                 }
                 if (!p_expect(p, MB_TOK_SEMI)) {
-                    vec_free(&items);
-                    return false;
+                    goto item_failed;
                 }
                 continue;
             }
@@ -5431,10 +5518,11 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                     bool f_skip = false;
                     bool f_pub = false;
                     if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL)) {
-                        vec_free(&items);
-                        return false;
+                        goto item_failed;
                     }
-                    if (!parse_vis(p, &f_pub)) { vec_free(&items); return false; }
+                    if (!parse_vis(p, &f_pub)) {
+                        goto item_failed;
+                    }
                     if (p_at(p, MB_TOK_KW_UNSAFE) ||
                         (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "safe"))) {
                         (void)p_advance(p);
@@ -5442,8 +5530,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                     if (p_at(p, MB_TOK_KW_FN)) {
                         MbItem *efn = parse_fn(p, f_pub, false, true, false, true);
                         if (efn == NULL) {
-                            vec_free(&items);
-                            return false;
+                            goto item_failed;
                         }
                         efn->is_extern_c = true;
                         if (!skip_cfg_test && !f_skip && !vec_push(&items, &efn)) {
@@ -5465,8 +5552,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             if (p_at(p, MB_TOK_KW_FN)) {
                 it = parse_fn(p, is_pub, is_const_fn, is_unsafe, false, false);
                 if (it == NULL) {
-                    vec_free(&items);
-                    return false;
+                    goto item_failed;
                 }
                 if (!skip_cfg_test && !vec_push(&items, &it)) {
                     vec_free(&items);
@@ -5476,8 +5562,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 continue;
             }
             p_error_expected(p, "'crate', 'fn', or '{' after 'extern'");
-            vec_free(&items);
-            return false;
+            goto item_failed;
         }
 
         if (p_at(p, MB_TOK_KW_STRUCT) ||
@@ -5504,8 +5589,8 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         } else if (p_at(p, MB_TOK_KW_IMPL)) {
             if (is_pub) {
                 p_error(p, p_cur(p)->span, "'pub' is not allowed before 'impl'");
-                vec_free(&items);
-                return false;
+                (void)p_advance(p);
+                goto item_failed;
             }
             it = parse_impl(p, is_unsafe);
         } else if (p_at(p, MB_TOK_KW_MOD)) {
@@ -5514,13 +5599,11 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             it = parse_use(p, is_pub);
         } else {
             p_error_expected(p, "top-level item ('fn', 'struct', 'enum', 'trait', 'impl', 'mod', 'use', 'const', 'static', 'type')");
-            vec_free(&items);
-            return false;
+            goto item_failed;
         }
 
         if (it == NULL) {
-            vec_free(&items);
-            return false;
+            goto item_failed;
         }
         if (skip_cfg_test) {
             continue;
@@ -5538,10 +5621,25 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             p_error(p, it->span, "out of memory");
             return false;
         }
+        continue;
+
+item_failed:
+        items.len = start_item_count;
+        if (mb_diag_keep_going(p->diag)) {
+            p_sync_to_next_item(p, end_tok, start_pos);
+            p->had_error = false;
+            continue;
+        }
+        if (p->diag != NULL && p->diag->all_errors) {
+            *out_items = (MbItem **)vec_freeze(p->arena, &items, 8u, out_count);
+            return false;
+        }
+        vec_free(&items);
+        return false;
     }
 
     *out_items = (MbItem **)vec_freeze(p->arena, &items, 8u, out_count);
-    return !p->had_error;
+    return !p->had_error && p->err_count == 0u;
 }
 
 bool mb_parse_module(
@@ -5566,6 +5664,7 @@ bool mb_parse_module(
     p.token_count = tokens->len;
     p.macro_env = macro_env;
     p.err_out = err_out;
+    p.diag = mb_diag_active();
 
     if (!skip_inner_attrs(&p)) {
         return false;

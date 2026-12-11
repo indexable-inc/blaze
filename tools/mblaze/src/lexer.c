@@ -1,4 +1,5 @@
 #include "lexer.h"
+#include "diag.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -73,7 +74,13 @@ static unsigned char lex_advance(MbLexer *lx) {
 }
 
 static void lex_error(MbLexer *lx, uint32_t line, uint32_t col, const char *msg) {
+    MbDiagSink *sink = mb_diag_active();
     lx->had_error = true;
+    if (sink != NULL &&
+        (!mb_diag_record(sink, MB_DIAG_LEX, lx->filename, line, col, msg) ||
+         sink->suppress_stream)) {
+        return;
+    }
     if (lx->err_out != NULL) {
         (void)fprintf(lx->err_out, "%s:%lu:%lu: lex error: %s\n",
                       lx->filename != NULL ? lx->filename : "<input>",

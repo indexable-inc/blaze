@@ -913,6 +913,7 @@ typedef enum MbItemKind {
 struct MbItem {
     MbItemKind kind;
     MbSpan span;
+    bool resolve_failed;
     bool is_pub;
     bool is_mut;        /* MB_ITEM_STATIC */
     bool is_const_fn;   /* MB_ITEM_FN */
@@ -976,6 +977,7 @@ struct MbItem {
     size_t assoc_const_count;
 
     /* Mod */
+    const char *mod_filename;
     MbItem **mod_items;
     size_t mod_item_count;
     bool is_extern_crate;

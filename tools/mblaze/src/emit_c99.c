@@ -1,6 +1,7 @@
 #include "emit_c99.h"
 #include "clone.h"
 #include "const_eval.h"
+#include "diag.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -26,9 +27,40 @@ typedef struct MbEmitter {
     uint32_t next_tmp;
     MbLabelFrame label_stack[32];
     size_t label_depth;
+    MbDiagSink *diag;
+    size_t err_count;
+    uint32_t const_expr_depth;
     bool had_error;
     bool is_lib;
 } MbEmitter;
+
+static bool em_is_partial(const MbEmitter *em) {
+    return em->diag != NULL && em->diag->emit_partial;
+}
+
+static bool em_type_unresolved_at_depth(const MbType *ty, unsigned depth) {
+    size_t i;
+    if (ty == NULL || depth == 16u || ty->kind == MB_TY_TYPE_PARAM ||
+        (ty->kind == MB_TY_NAMED && ty->resolved_sym_idx < 0)) {
+        return true;
+    }
+    if (ty->inner != NULL || ty->kind == MB_TY_REF || ty->kind == MB_TY_RAW_PTR ||
+        ty->kind == MB_TY_SLICE || ty->kind == MB_TY_ARRAY || ty->kind == MB_TY_FN_PTR) {
+        if (em_type_unresolved_at_depth(ty->inner, depth + 1u)) { return true; }
+    }
+    for (i = 0u; i < ty->type_arg_count; i += 1u) {
+        if (em_type_unresolved_at_depth(ty->type_args[i], depth + 1u)) { return true; }
+    }
+    return false;
+}
+
+static bool em_type_unresolved(const MbType *ty) {
+    return em_type_unresolved_at_depth(ty, 0u);
+}
+
+static bool em_skip_const_static(const MbEmitter *em, const MbItem *item) {
+    return em_is_partial(em) && item->resolve_failed && em_type_unresolved(item->const_ty);
+}
 
 static MbLabelFrame *em_push_label(MbEmitter *em, MbStr label, bool is_loop, MbStr res_var, const MbType *res_ty) {
     MbLabelFrame *f;
@@ -64,13 +96,25 @@ static MbLabelFrame *em_find_label(MbEmitter *em, MbStr label) {
 }
 
 static void em_error(MbEmitter *em, MbSpan sp, const char *msg) {
-    if (em->had_error) {
+    const char *filename = em->filename != NULL ? em->filename : "<input>";
+    bool all_errors = em->diag != NULL && em->diag->all_errors;
+    if (em->had_error && !all_errors) {
         return;
     }
     em->had_error = true;
+    em->err_count += 1u;
+    if (em->diag != NULL) {
+        bool stored = false;
+        if (!all_errors || !mb_diag_is_full(em->diag)) {
+            stored = mb_diag_record(em->diag, MB_DIAG_EMIT, filename, sp.line, sp.col, msg);
+        }
+        if (em->diag->suppress_stream || (all_errors && !stored)) {
+            return;
+        }
+    }
     if (em->err_out != NULL) {
         (void)fprintf(em->err_out, "%s:%lu:%lu: emit error: %s\n",
-                      em->filename != NULL ? em->filename : "<input>",
+                      filename,
                       (unsigned long)sp.line,
                       (unsigned long)sp.col,
                       msg);
@@ -17320,7 +17364,24 @@ static MbStr emit_expr(MbEmitter *em, const MbExpr *e) {
 
 static void emit_cval_const_expr(MbStrBuf *out, const MbConstVal *cv, const MbType *ty);
 
+static void emit_const_expr_inner(MbEmitter *em, const MbExpr *e);
+
 static void emit_const_expr(MbEmitter *em, const MbExpr *e) {
+    if (e == NULL) {
+        mb_strbuf_push_cstr(em->out, "0");
+        return;
+    }
+    if (em->const_expr_depth >= 64u) {
+        em_error(em, e->span, "const initializer recursion depth exceeded");
+        mb_strbuf_push_cstr(em->out, "0");
+        return;
+    }
+    em->const_expr_depth += 1u;
+    emit_const_expr_inner(em, e);
+    em->const_expr_depth -= 1u;
+}
+
+static void emit_const_expr_inner(MbEmitter *em, const MbExpr *e) {
     if (e->resolved_const_cval != NULL) {
         emit_cval_const_expr(em->out, (const MbConstVal *)e->resolved_const_cval, e->resolved_ty);
         return;
@@ -17399,6 +17460,10 @@ static void emit_const_expr(MbEmitter *em, const MbExpr *e) {
         for (ci = 0u; ci < em->prog->const_count; ci += 1u) {
             const MbItem *c = em->prog->consts[ci];
             if (mb_str_eq(c->name, target)) {
+                if (em_is_partial(em) && c->resolve_failed) {
+                    mb_strbuf_push_cstr(em->out, "0");
+                    return;
+                }
                 if (c->has_resolved_const_int) {
                     MbPrimKind pk = (c->const_ty != NULL && c->const_ty->kind == MB_TY_PRIM)
                                         ? c->const_ty->prim
@@ -17541,6 +17606,10 @@ static void emit_const_expr(MbEmitter *em, const MbExpr *e) {
         size_t ci;
         for (ci = 0u; ci < em->prog->const_count; ci += 1u) {
             if (mb_str_eq(em->prog->consts[ci]->name, cname) && em->prog->consts[ci]->const_val != NULL) {
+                if (em_is_partial(em) && em->prog->consts[ci]->resolve_failed) {
+                    mb_strbuf_push_cstr(em->out, "0");
+                    return;
+                }
                 emit_const_expr(em, em->prog->consts[ci]->const_val);
                 return;
             }
@@ -18415,6 +18484,13 @@ static void collect_arr_slice_expr(MbArena *arena, MbStrBuf *out_c, MbArrSliceSe
     }
 }
 
+static void emit_partial_type_def(MbStrBuf *out, MbStr name) {
+    /* Section 1 already emitted the typedef for this tag. */
+    mb_strbuf_push_cstr(out, "struct ");
+    mb_strbuf_push_str(out, name);
+    mb_strbuf_push_cstr(out, " { uint8_t _mb_partial_pad; };\n");
+}
+
 bool mb_emit_c99(
     MbArena *arena,
     const MbResolvedProgram *prog,
@@ -18438,6 +18514,7 @@ bool mb_emit_c99(
     em.filename = (prog->mod != NULL) ? prog->mod->filename : "<input>";
     em.out = out_c;
     em.err_out = err_out;
+    em.diag = mb_diag_active();
     em.is_lib = is_lib;
 
     mb_strbuf_push_cstr(out_c, "/* Generated by mblaze (Stage-0 Core-Blaze -> ISO C99 transpiler) */\n");
@@ -18496,11 +18573,13 @@ bool mb_emit_c99(
         size_t j;
         memset(&seen, 0, sizeof(seen));
         for (i = 0u; i < prog->struct_count; i += 1u) {
+            if (em_is_partial(&em) && prog->structs[i]->resolve_failed) { continue; }
             for (j = 0u; j < prog->structs[i]->field_count; j += 1u) {
                 collect_arr_slice_ty(arena, out_c, &seen, prog->structs[i]->fields[j].ty);
             }
         }
         for (i = 0u; i < prog->enum_count; i += 1u) {
+            if (em_is_partial(&em) && prog->enums[i]->resolve_failed) { continue; }
             for (j = 0u; j < prog->enums[i]->variant_count; j += 1u) {
                 size_t k;
                 for (k = 0u; k < prog->enums[i]->variants[j].tuple_count; k += 1u) {
@@ -18516,7 +18595,22 @@ bool mb_emit_c99(
                 collect_arr_slice_ty(arena, out_c, &seen, prog->fns[i]->params[j].ty);
             }
             collect_arr_slice_ty(arena, out_c, &seen, prog->fns[i]->ret_ty);
-            collect_arr_slice_expr(arena, out_c, &seen, prog->fns[i]->body);
+            if (!em_is_partial(&em) || !prog->fns[i]->resolve_failed) {
+                collect_arr_slice_expr(arena, out_c, &seen, prog->fns[i]->body);
+            }
+        }
+        if (em_is_partial(&em)) {
+            /* Even a zero-initialized placeholder needs its declared type. */
+            for (i = 0u; i < prog->const_count; i += 1u) {
+                if (!em_skip_const_static(&em, prog->consts[i])) {
+                    collect_arr_slice_ty(arena, out_c, &seen, prog->consts[i]->const_ty);
+                }
+            }
+            for (i = 0u; i < prog->static_count; i += 1u) {
+                if (!em_skip_const_static(&em, prog->statics[i])) {
+                    collect_arr_slice_ty(arena, out_c, &seen, prog->statics[i]->const_ty);
+                }
+            }
         }
     }
     /* 1c. dyn Trait fat-pointer & vtable struct definitions (define all MbDyn_* first so
@@ -18571,6 +18665,7 @@ bool mb_emit_c99(
     for (i = 0u; i < prog->enum_count; i += 1u) {
         const MbItem *en = prog->enums[i];
         size_t j;
+        if (em_is_partial(&em) && en->resolve_failed) { continue; }
         mb_strbuf_push_cstr(out_c, "typedef enum ");
         mb_strbuf_push_str(out_c, en->name);
         mb_strbuf_push_cstr(out_c, "__Tag {\n");
@@ -18602,6 +18697,21 @@ bool mb_emit_c99(
     if (prog->enum_count > 0u) {
         enum_state = (uint8_t *)mb_arena_alloc_array(arena, prog->enum_count, sizeof(uint8_t), 1u);
     }
+    if (em_is_partial(&em)) {
+        /* Define placeholders before their by-value dependents. */
+        for (i = 0u; i < prog->struct_count; i += 1u) {
+            const MbItem *s = prog->structs[i];
+            if (!s->resolve_failed) { continue; }
+            if (!is_core_rt_struct_name(s->name)) { emit_partial_type_def(out_c, s->name); }
+            struct_state[i] = 2u;
+        }
+        for (i = 0u; i < prog->enum_count; i += 1u) {
+            const MbItem *en = prog->enums[i];
+            if (!en->resolve_failed) { continue; }
+            emit_partial_type_def(out_c, en->name);
+            enum_state[i] = 2u;
+        }
+    }
     for (i = 0u; i < prog->struct_count; i += 1u) {
         emit_struct_def_topo(prog, out_c, i, struct_state, enum_state);
     }
@@ -18616,6 +18726,7 @@ bool mb_emit_c99(
     for (i = 0u; i < prog->enum_count; i += 1u) {
         const MbItem *en = prog->enums[i];
         size_t j;
+        if (em_is_partial(&em) && en->resolve_failed) { continue; }
         for (j = 0u; j < en->variant_count; j += 1u) {
             const MbVariantDecl *vd = &en->variants[j];
             size_t k;
@@ -18744,13 +18855,15 @@ bool mb_emit_c99(
     /* 6. Constants & Statics (forward-declare statics so consts can take `&STATIC_TABLE`) */
     for (i = 0u; i < prog->static_count; i += 1u) {
         const MbItem *s = prog->statics[i];
+        if (em_skip_const_static(&em, s)) { continue; }
         mb_strbuf_push_cstr(out_c, "static ");
         push_c_decl(out_c, s->const_ty, s->name);
         mb_strbuf_push_cstr(out_c, ";\n");
     }
     for (i = 0u; i < prog->const_count; i += 1u) {
         const MbItem *c = prog->consts[i];
-        if (c->is_anon_const || c->const_val == NULL || mb_type_is_unit(c->const_ty)) {
+        if (c->is_anon_const || c->const_val == NULL || mb_type_is_unit(c->const_ty) ||
+            em_skip_const_static(&em, c)) {
             continue;
         }
         {
@@ -18764,7 +18877,9 @@ bool mb_emit_c99(
         }
         push_c_decl(out_c, c->const_ty, c->name);
         mb_strbuf_push_cstr(out_c, " = ");
-        if (c->has_resolved_const_int && c->const_ty != NULL && c->const_ty->kind == MB_TY_PRIM) {
+        if (em_is_partial(&em) && c->resolve_failed) {
+            mb_strbuf_push_cstr(out_c, "{0}");
+        } else if (c->has_resolved_const_int && c->const_ty != NULL && c->const_ty->kind == MB_TY_PRIM) {
             push_int_lit_typed(out_c, c->resolved_const_u64, c->const_ty->prim);
         } else if (c->resolved_const_cval != NULL) {
             emit_cval_const_expr(out_c, (const MbConstVal *)c->resolved_const_cval, c->const_ty);
@@ -18775,12 +18890,15 @@ bool mb_emit_c99(
     }
     for (i = 0u; i < prog->static_count; i += 1u) {
         const MbItem *s = prog->statics[i];
+        if (em_skip_const_static(&em, s)) { continue; }
         /* Rust `static` items may contain interior mutability (`Cell`/`UnsafeCell`/`Atomic*`/`thread_local!`),
          * so always emit mutable C99 `static` storage (never `static const` in .rodata). */
         mb_strbuf_push_cstr(out_c, "static ");
         push_c_decl(out_c, s->const_ty, s->name);
         mb_strbuf_push_cstr(out_c, " = ");
-        if (s->resolved_const_cval != NULL) {
+        if (em_is_partial(&em) && s->resolve_failed) {
+            mb_strbuf_push_cstr(out_c, "{0}");
+        } else if (s->resolved_const_cval != NULL) {
             emit_cval_const_expr(out_c, (const MbConstVal *)s->resolved_const_cval, s->const_ty);
         } else {
             emit_const_expr(&em, s->const_val);
@@ -18794,6 +18912,7 @@ bool mb_emit_c99(
     /* 7. Function and method definitions */
     for (i = 0u; i < prog->fn_count; i += 1u) {
         const MbItem *fn = prog->fns[i];
+        bool partial_fn = em_is_partial(&em) && fn->resolve_failed;
         size_t j;
         if (fn->is_extern_c || fn->body == NULL) { continue; }
         em.cur_fn = fn;
@@ -18806,9 +18925,13 @@ bool mb_emit_c99(
             em_indent(&em);
             mb_strbuf_push_cstr(out_c, "(void)self;\n");
         }
+        if (partial_fn && fn->ret_ty != NULL && fn->ret_ty->kind == MB_TY_ARRAY) {
+            mb_strbuf_push_cstr(out_c, "    (void)_mb_sret;\n");
+        }
         for (j = 0u; j < fn->param_count; j += 1u) {
             MbStr pname = emit_param_c_name(arena, fn->params[j].name, j);
-            if (fn->params[j].ty != NULL && fn->params[j].ty->kind == MB_TY_ARRAY) {
+            bool array_param = fn->params[j].ty != NULL && fn->params[j].ty->kind == MB_TY_ARRAY;
+            if (!partial_fn && array_param) {
                 em_indent(&em);
                 push_c_decl(out_c, fn->params[j].ty, pname);
                 mb_strbuf_push_cstr(out_c, ";\n");
@@ -18823,6 +18946,7 @@ bool mb_emit_c99(
             }
             em_indent(&em);
             mb_strbuf_push_cstr(out_c, "(void)");
+            if (partial_fn && array_param) { mb_strbuf_push_cstr(out_c, "_mb_ap_"); }
             mb_strbuf_push_str(out_c, pname);
             mb_strbuf_push_cstr(out_c, ";\n");
         }
@@ -18833,6 +18957,10 @@ bool mb_emit_c99(
             mb_strbuf_push_cstr(out_c, ";\n");
         }
 
+        if (partial_fn) {
+            mb_strbuf_push_cstr(out_c, "    abort();\n}\n\n");
+            continue;
+        }
         for (j = 0u; j < fn->body->stmt_count; j += 1u) {
             emit_stmt(&em, fn->body->stmts[j]);
         }
@@ -19025,6 +19153,7 @@ bool mb_emit_c99(
             mb_strbuf_push_cstr(out_c, "(void) {\n");
             for (i = 0u; i < prog->enum_count; i += 1u) {
                 const MbItem *en = prog->enums[i];
+                if (em_is_partial(&em) && en->resolve_failed) { continue; }
                 for (j = 0u; j < en->variant_count; j += 1u) {
                     mb_strbuf_push_cstr(out_c, "    (void)&");
                     mb_strbuf_push_str(out_c, en->name);
@@ -19035,12 +19164,14 @@ bool mb_emit_c99(
             }
             for (i = 0u; i < prog->const_count; i += 1u) {
                 if (prog->consts[i]->is_anon_const || prog->consts[i]->const_val == NULL ||
-                    mb_type_is_unit(prog->consts[i]->const_ty)) { continue; }
+                    mb_type_is_unit(prog->consts[i]->const_ty) ||
+                    em_skip_const_static(&em, prog->consts[i])) { continue; }
                 mb_strbuf_push_cstr(out_c, "    (void)");
                 mb_strbuf_push_str(out_c, prog->consts[i]->name);
                 mb_strbuf_push_cstr(out_c, ";\n");
             }
             for (i = 0u; i < prog->static_count; i += 1u) {
+                if (em_skip_const_static(&em, prog->statics[i])) { continue; }
                 mb_strbuf_push_cstr(out_c, "    (void)");
                 mb_strbuf_push_str(out_c, prog->statics[i]->name);
                 mb_strbuf_push_cstr(out_c, ";\n");
@@ -19068,6 +19199,7 @@ bool mb_emit_c99(
         mb_strbuf_push_cstr(out_c, "int main(void) {\n");
         for (i = 0u; i < prog->enum_count; i += 1u) {
             const MbItem *en = prog->enums[i];
+            if (em_is_partial(&em) && en->resolve_failed) { continue; }
             for (j = 0u; j < en->variant_count; j += 1u) {
                 mb_strbuf_push_cstr(out_c, "    (void)&");
                 mb_strbuf_push_str(out_c, en->name);
@@ -19078,7 +19210,8 @@ bool mb_emit_c99(
         }
         for (i = 0u; i < prog->const_count; i += 1u) {
             if (prog->consts[i]->is_anon_const || prog->consts[i]->const_val == NULL ||
-                mb_type_is_unit(prog->consts[i]->const_ty)) {
+                mb_type_is_unit(prog->consts[i]->const_ty) ||
+                em_skip_const_static(&em, prog->consts[i])) {
                 continue;
             }
             mb_strbuf_push_cstr(out_c, "    (void)");
@@ -19086,6 +19219,7 @@ bool mb_emit_c99(
             mb_strbuf_push_cstr(out_c, ";\n");
         }
         for (i = 0u; i < prog->static_count; i += 1u) {
+            if (em_skip_const_static(&em, prog->statics[i])) { continue; }
             mb_strbuf_push_cstr(out_c, "    (void)");
             mb_strbuf_push_str(out_c, prog->statics[i]->name);
             mb_strbuf_push_cstr(out_c, ";\n");

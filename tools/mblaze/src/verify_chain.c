@@ -331,10 +331,11 @@ static bool build_mblaze(
         cmd,
         sizeof(cmd),
         "%s -std=c99 %s -Wall -Wextra -Werror -Wpedantic -Wconversion "
-        "%s/src/arena.c %s/src/lexer.c %s/src/macro.c %s/src/clone.c "
+        "%s/src/arena.c %s/src/diag.c %s/src/lexer.c %s/src/macro.c %s/src/clone.c "
         "%s/src/core_prelude.c %s/src/const_eval.c %s/src/trait_solver.c %s/src/workspace.c "
         "%s/src/parser.c %s/src/resolve.c %s/src/emit_c99.c %s/src/main.c -o %s",
         cc_bin, opt_flag,
+        mblaze_dir,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,
         mblaze_dir, mblaze_dir, mblaze_dir, mblaze_dir,

@@ -1,0 +1,289 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "../src/diag.h"
+
+#include <assert.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static void expect_key(const char *msg, const char *expected) {
+    char key[MB_DIAG_KEY_CAP];
+    mb_diag_normalize(msg, key, sizeof(key));
+    if (strcmp(key, expected) != 0) {
+        (void)fprintf(stderr, "normalize: expected <%s>, got <%s>\n", expected, key);
+        abort();
+    }
+}
+
+static void test_normalize(void) {
+    expect_key("expected 'fn' or ';', found 'my_name'",
+               "expected 'fn' or ';', found '<ident>'");
+    expect_key("expected '}' or '=>', found '::'",
+               "expected '}' or '=>', found '::'");
+    expect_key("unknown type 'Buffer' in 'Self::Assoc' and 'Option'",
+               "unknown type '<ident>' in 'Self::Assoc' and 'Option'");
+    expect_key("can't emit variant 123 of enum 'Packet' (tag 0xA2)",
+               "can't emit variant <num> of enum '<ident>' (tag <num>)");
+    expect_key("macro 'pair' doesn't accept 8 tokens near x8 _8 8u32 0xb_z",
+               "macro '<ident>' doesn't accept <num> tokens near x8 _8 8u32 0xb_z");
+    expect_key("expected '' or '_' or '{{' or '.N'",
+               "expected '' or '_' or '{{' or '.N'");
+}
+
+static void capture(FILE *stream, char *out, size_t cap) {
+    size_t n;
+    assert(fflush(stream) == 0);
+    assert(fseek(stream, 0L, SEEK_SET) == 0);
+    n = fread(out, 1u, cap - 1u, stream);
+    assert(!ferror(stream));
+    assert(fgetc(stream) == EOF);
+    out[n] = '\0';
+}
+
+static void test_sink(void) {
+    MbDiagSink sink;
+    FILE *grouped = tmpfile();
+    FILE *jsonl = tmpfile();
+    char out[8192];
+    const char *unknown;
+    const char *bad;
+    const char *expected;
+    const char *unexpected;
+
+    assert(grouped != NULL && jsonl != NULL);
+    assert(mb_diag_init(&sink, 0u, true, true));
+    assert(sink.cap == 1u && sink.storage_cap == MB_DIAG_MAX_RECORDS);
+    mb_diag_free(&sink);
+    assert(mb_diag_init(&sink, 5u, true, true));
+    mb_diag_set_active(&sink);
+    assert(mb_diag_active() == &sink);
+    assert(mb_diag_keep_going(&sink));
+    assert(mb_diag_record(&sink, MB_DIAG_RESOLVE, "a.rs", 1u, 2u, "unknown type 'A'"));
+    assert(!mb_diag_record(&sink, MB_DIAG_RESOLVE, "a.rs", 1u, 2u, "unknown type 'A'"));
+    assert(mb_diag_record(&sink, MB_DIAG_RESOLVE, "a.rs", 3u, 2u, "unknown type 'B'"));
+    assert(mb_diag_record(&sink, MB_DIAG_PARSE, "b.rs", 1u, 1u, "unexpected 'name'"));
+    assert(mb_diag_record(&sink, MB_DIAG_PARSE, "b.rs", 2u, 1u, "expected '->'"));
+    assert(mb_diag_record(&sink, MB_DIAG_LEX, "c\"\\.rs", 2u, 4u,
+                          "bad \"\\\n\r\t\001"));
+    assert(mb_diag_is_full(&sink) && !mb_diag_keep_going(&sink));
+    assert(!mb_diag_record(&sink, MB_DIAG_EMIT, "a.rs", 5u, 1u, "overflow"));
+    assert(sink.count == 5u && sink.total_seen == 6u);
+    mb_diag_bump_budget(&sink, (size_t)-1);
+    assert(sink.cap == MB_DIAG_MAX_RECORDS && mb_diag_keep_going(&sink));
+
+    mb_diag_print_grouped(&sink, grouped);
+    capture(grouped, out, sizeof(out));
+    unknown = strstr(out, "unknown type '<ident>'");
+    bad = strstr(out, "bad ");
+    expected = strstr(out, "expected '->'");
+    unexpected = strstr(out, "unexpected '<ident>'");
+    assert(unknown != NULL && bad != NULL && expected != NULL && unexpected != NULL);
+    assert(unknown < bad && bad < expected && expected < unexpected);
+    assert(strstr(out, "a.rs:1") != NULL);
+    assert(strstr(out, "unknown type 'A'") != NULL);
+
+    mb_diag_print_jsonl(&sink, "a\tb", jsonl);
+    capture(jsonl, out, sizeof(out));
+    assert(strstr(out, "{\"crate\":\"a\\tb\",\"stage\":\"resolve\",\"file\":\"a.rs\","
+                       "\"line\":1,\"col\":2,\"msg\":\"unknown type 'A'\","
+                       "\"key\":\"unknown type '<ident>'\"}\n") != NULL);
+    assert(strstr(out, "\"file\":\"c\\\"\\\\.rs\"") != NULL);
+    assert(strstr(out, "\"msg\":\"bad \\\"\\\\\\n\\r\\t\\u0001\"") != NULL);
+    assert(fclose(grouped) == 0);
+    assert(fclose(jsonl) == 0);
+    mb_diag_set_active(NULL);
+    mb_diag_free(&sink);
+    assert(mb_diag_active() == NULL);
+}
+
+static void test_long_identity(void) {
+    MbDiagSink sink;
+    char file[MB_DIAG_FILE_CAP + 2u];
+    char msg[MB_DIAG_MSG_CAP + 2u];
+    memset(file, 'a', sizeof(file) - 1u);
+    file[sizeof(file) - 1u] = '\0';
+    memset(msg, 'b', sizeof(msg) - 1u);
+    msg[sizeof(msg) - 1u] = '\0';
+
+    assert(mb_diag_init(&sink, 3u, true, true));
+    assert(mb_diag_record(&sink, MB_DIAG_PARSE, file, 1u, 1u, msg));
+    assert(!mb_diag_record(&sink, MB_DIAG_PARSE, file, 1u, 1u, msg));
+    msg[sizeof(msg) - 2u] = 'c';
+    assert(mb_diag_record(&sink, MB_DIAG_PARSE, file, 1u, 1u, msg));
+    file[sizeof(file) - 2u] = 'd';
+    assert(mb_diag_record(&sink, MB_DIAG_PARSE, file, 1u, 1u, msg));
+    assert(sink.count == 3u && sink.total_seen == 3u);
+    mb_diag_free(&sink);
+}
+
+static size_t occurrences(const char *haystack, const char *needle) {
+    size_t count = 0u;
+    size_t len = strlen(needle);
+    while ((haystack = strstr(haystack, needle)) != NULL) {
+        ++count;
+        haystack += len;
+    }
+    return count;
+}
+
+static void expect_occurrences(const char *out, const char *needle, size_t expected) {
+    size_t count = occurrences(out, needle);
+    if (count != expected) {
+        (void)fprintf(stderr, "expected %zu occurrences of <%s>, got %zu:\n%s",
+                      expected, needle, count, out);
+        abort();
+    }
+}
+
+static void run_command(char *const args[], int expected_exit, char *out, size_t cap) {
+    FILE *stderr_log = tmpfile();
+    pid_t pid;
+    pid_t waited;
+    int status;
+
+    assert(stderr_log != NULL);
+    pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        if (dup2(fileno(stderr_log), STDERR_FILENO) < 0) _exit(126);
+        (void)execvp(args[0], args);
+        _exit(127);
+    }
+    do {
+        waited = waitpid(pid, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    capture(stderr_log, out, cap);
+    assert(fclose(stderr_log) == 0);
+    assert(waited == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected_exit) {
+        (void)fprintf(stderr, "%s: unexpected process status %d:\n%s", args[0], status, out);
+        abort();
+    }
+    assert(strstr(out, "AddressSanitizer") == NULL);
+    assert(strstr(out, "runtime error:") == NULL);
+}
+
+static void run_mblaze(char *mblaze, const char *source, char *const flags[],
+                       char *out, size_t cap) {
+    char path[] = "/tmp/mblaze_diag_XXXXXX";
+    char *args[9];
+    size_t i = 0u;
+    int src_fd = mkstemp(path);
+    FILE *src;
+
+    assert(src_fd >= 0);
+    src = fdopen(src_fd, "w");
+    assert(src != NULL);
+    assert(fputs(source, src) >= 0);
+    assert(fclose(src) == 0);
+    args[0] = mblaze;
+    for (; flags[i] != NULL; ++i) {
+        assert(i + 3u < sizeof(args) / sizeof(args[0]));
+        args[i + 1u] = flags[i];
+    }
+    args[i + 1u] = path;
+    args[i + 2u] = NULL;
+    run_command(args, 1, out, cap);
+    assert(unlink(path) == 0);
+}
+
+static void test_compiler(char *mblaze) {
+    const char *parse_bad =
+        "fn a() { let x = ; }\n"
+        "mod inner { const Y: i32 = ; }\n"
+        "const Z: i32 = ;\n";
+    const char *resolve_bad =
+        "struct S;\n"
+        "impl MissingTrait for S {}\n"
+        "const X: MissingType = unresolved_const;\n"
+        "const Y: i32 = missing_value;\n"
+        "fn a() -> i32 { missing_first }\n"
+        "fn b() -> i32 { missing_second }\n";
+    char out[16384];
+
+    run_mblaze(mblaze, parse_bad, (char *[]){NULL}, out, sizeof(out));
+    expect_occurrences(out, "parse error:", 3u);
+
+    run_mblaze(mblaze, parse_bad, (char *[]){"--max-errors", "1", NULL}, out, sizeof(out));
+    expect_occurrences(out, "parse error:", 1u);
+
+    run_mblaze(mblaze, parse_bad, (char *[]){"--group-errors", NULL}, out, sizeof(out));
+    assert(strstr(out, "NORMALIZED ERROR PATTERN") != NULL);
+    assert(strstr(out, "3 | parse |") != NULL);
+    expect_occurrences(out, "parse error:", 0u);
+
+    run_mblaze(mblaze, parse_bad, (char *[]){"--all-errors", "--keep-going",
+                                           "--error-summary", NULL}, out, sizeof(out));
+    assert(strstr(out, "NORMALIZED ERROR PATTERN") != NULL);
+    assert(strstr(out, "3 | parse |") != NULL);
+    expect_occurrences(out, "parse error:", 0u);
+
+    run_mblaze(mblaze, parse_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"parse\"", 3u);
+    assert(strstr(out, "\"line\":1,") != NULL);
+    assert(strstr(out, "\"line\":2,") != NULL);
+    assert(strstr(out, "\"line\":3,") != NULL);
+    expect_occurrences(out, "parse error:", 0u);
+
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 5u);
+    assert(strstr(out, "MissingTrait") != NULL);
+    assert(strstr(out, "MissingType") != NULL);
+    assert(strstr(out, "unresolved_const") == NULL);
+    assert(strstr(out, "missing_value") != NULL);
+    assert(strstr(out, "missing_first") != NULL);
+    assert(strstr(out, "missing_second") != NULL);
+    expect_occurrences(out, "resolve error:", 0u);
+}
+
+static void test_partial_c(char *mblaze) {
+    const char *resolve_bad =
+        "pub fn bad() -> i32 { missing_value }\n"
+        "pub fn good() -> i32 { 42 }\n";
+    char path[] = "/tmp/mblaze_diag_c_XXXXXX";
+    int fd = mkstemp(path);
+    char out[65536];
+    char *runtime_dir = access("tools/mblaze/runtime/mblaze_rt.h", R_OK) == 0
+                            ? "tools/mblaze/runtime" : "runtime";
+    char *clang_args[] = {"clang", "-std=c99", "-fsyntax-only", "-I", runtime_dir,
+                          "-x", "c", path, NULL};
+    FILE *generated;
+
+    assert(fd >= 0);
+    assert(close(fd) == 0);
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--lib", "-o", path, NULL}, out, sizeof(out));
+    generated = fopen(path, "r");
+    assert(generated != NULL);
+    capture(generated, out, sizeof(out));
+    assert(fclose(generated) == 0);
+    assert(out[0] == '\0');
+
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--lib", "--emit-partial", "--max-errors",
+                                             "1", "-o", path, NULL},
+               out, sizeof(out));
+    expect_occurrences(out, "resolve error:", 1u);
+    assert(strstr(out, "missing_value") != NULL);
+    generated = fopen(path, "r");
+    assert(generated != NULL);
+    capture(generated, out, sizeof(out));
+    assert(fclose(generated) == 0);
+    assert(strstr(out, "mb_fn_bad(void) {\n    abort();") != NULL);
+    assert(strstr(out, "mb_fn_good(void) {") != NULL);
+    run_command(clang_args, 0, out, sizeof(out));
+    assert(unlink(path) == 0);
+    assert(out[0] == '\0');
+}
+
+int main(int argc, char **argv) {
+    char *mblaze = argc > 1 ? argv[1] : "/tmp/mblaze";
+    test_normalize();
+    test_sink();
+    test_long_identity();
+    test_compiler(mblaze);
+    test_partial_c(mblaze);
+    (void)puts("mblaze diagnostic tests passed");
+    return 0;
+}
