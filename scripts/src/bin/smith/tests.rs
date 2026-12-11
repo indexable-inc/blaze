@@ -13,7 +13,7 @@ use super::{
         CanaryMeta, CanaryRung, FailureClusterer, SliceConfig, extract_slices_from_crate,
         extract_slices_from_source, format_canary_test,
     },
-    gen::{EditionMode, SmithConfig, generate, generate_from_seed, shrink_tape},
+    generator::{EditionMode, SmithConfig, generate, generate_from_seed, shrink_tape},
     oracle::{
         ModeOutcome, RunMode, RuntimeDigest, SmithFailKind, classify_outcomes,
         parse_runtime_digest,

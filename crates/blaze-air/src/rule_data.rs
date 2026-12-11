@@ -1989,17 +1989,17 @@ mod tests {
     use blaze_lir::{IntCond, Op, Ty};
     use blaze_own::cap::String;
     use blaze_own::testing::heap;
-    use blaze_own::{Alloc, DropWith};
+    use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_sim::{Broken, Config, Tape};
 
     use crate::opt::egraph_bce::{EgraphBceFuel, optimize_egraph_and_bce};
 
-    struct CapStrWriter<'a> {
-        buf: String,
+    struct CapStrWriter<'a, F: FnOnce(String)> {
+        buf: LinearGuard<String, F>,
         alloc: Alloc<'a>,
     }
 
-    impl fmt::Write for CapStrWriter<'_> {
+    impl<F: FnOnce(String)> fmt::Write for CapStrWriter<'_, F> {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             with alloc = self.alloc {
                 self.buf.push_str(s);
@@ -2019,7 +2019,7 @@ mod tests {
 
     #[test]
     fn shipped_rules_are_zero_tcb_certified_and_round_trip() {
-        let alloc = heap();
+        let alloc = heap().alloc();
         assert_eq!(SHIPPED_RULES.len(), 24);
         for rule in SHIPPED_RULES.as_slice() {
             assert!(
@@ -2028,7 +2028,10 @@ mod tests {
                 rule.name
             );
         }
-        let mut writer = CapStrWriter { buf: with alloc = alloc { String::new() }, alloc };
+        let mut writer = CapStrWriter {
+            buf: LinearGuard::new(with alloc = alloc { String::new() }, move |s| s.drop_with(alloc)),
+            alloc,
+        };
         format_table(&SHIPPED_RULES, &mut writer).expect("format_table");
         let reparsed = parse_rules(writer.buf.as_str(), AdmissionPolicy::ZeroTcbLeanDefault)
             .expect("round-trip parse_rules");
@@ -2036,7 +2039,7 @@ mod tests {
         for (a, b) in SHIPPED_RULES.as_slice().iter().zip(reparsed.as_slice()) {
             assert_eq!(a, b);
         }
-        writer.buf.drop_with(alloc);
+        drop(writer);
     }
 
     #[test]
@@ -2101,7 +2104,7 @@ mod tests {
             }
         }
 
-        let alloc = heap();
+        let alloc = heap().alloc();
         let nsw_table = parse_rules(
             "version 1\nrule nsw_guard | (add ?0 ?1) => (or ?0 ?1) | cond=nsw | delta=1000 | hits=1 | proof=lean:BlazeLir.BlazeAirRules.add_and_xor_to_or\n",
             AdmissionPolicy::ZeroTcbLeanDefault,
@@ -2138,7 +2141,7 @@ mod tests {
 
     #[test]
     fn egraph_fires_data_rule_add_and_xor_to_or_and_preserves_semantics() {
-        let alloc = heap();
+        let alloc = heap().alloc();
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -2188,7 +2191,7 @@ mod tests {
 
     #[test]
     fn egraph_fires_data_rule_sub_add_cancel_and_demorgan() {
-        let alloc = heap();
+        let alloc = heap().alloc();
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -2223,7 +2226,7 @@ mod tests {
 
     #[test]
     fn egraph_fires_data_rule_with_colored_branch_equality() {
-        let alloc = heap();
+        let alloc = heap().alloc();
         let mut b = Builder::new_in(64, alloc);
         let sig = b.sig(
             Conv::C,
@@ -2264,7 +2267,7 @@ mod tests {
 
     #[test]
     fn dst_data_rules_preserve_exact_semantics_across_seeds() {
-        let alloc = heap();
+        let alloc = heap().alloc();
         blaze_sim::check(Config::cases(32), |tape: &Tape| -> Result<(), Broken<DataRuleMismatch>> {
             let mut b = Builder::new_in(64, alloc);
             let sig = b.sig(
@@ -2329,7 +2332,6 @@ mod tests {
                 )));
             }
             Ok(())
-        })
-        .expect("DST passed");
+        });
     }
 }

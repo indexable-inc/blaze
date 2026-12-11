@@ -40,21 +40,21 @@ pub enum ViewKind {
 impl ViewKind {
     pub const fn as_str(self) -> &'static str {
         match self {
-            .Inspector => "inspector",
-            .Graph => "graph",
-            .Archetypes => "archetypes",
-            .Query => "query",
-            .Schemas => "schemas",
+            ViewKind::Inspector => "inspector",
+            ViewKind::Graph => "graph",
+            ViewKind::Archetypes => "archetypes",
+            ViewKind::Query => "query",
+            ViewKind::Schemas => "schemas",
         }
     }
 
     fn from_str(s: &str) -> Option<Self> {
         match s {
-            "inspector" => Some(.Inspector),
-            "graph" => Some(.Graph),
-            "archetypes" => Some(.Archetypes),
-            "query" => Some(.Query),
-            "schemas" => Some(.Schemas),
+            "inspector" => Some(ViewKind::Inspector),
+            "graph" => Some(ViewKind::Graph),
+            "archetypes" => Some(ViewKind::Archetypes),
+            "query" => Some(ViewKind::Query),
+            "schemas" => Some(ViewKind::Schemas),
             _ => None,
         }
     }
@@ -120,8 +120,8 @@ impl<'a> ExplorerApp<'a> {
             entry_names: CapString::new(),
             snapshot: None,
             selected_slot: None,
-            active_view: .Inspector,
-            graph_mode: .Relational,
+            active_view: ViewKind::Inspector,
+            graph_mode: GraphMode::Relational,
             hide_builtins: true,
             light_theme: false,
             collapsed_tree: CapVec::new(),
@@ -201,7 +201,7 @@ impl<'a> ExplorerApp<'a> {
                 if let Some(slot) = map_u32(map, "slot") {
                     self.selected_slot = Some(slot);
                     if map_bool(map, "openInspector").unwrap_or(false) {
-                        self.active_view = .Inspector;
+                        self.active_view = ViewKind::Inspector;
                     }
                     self.expand_ancestors(slot);
                     true
@@ -219,11 +219,11 @@ impl<'a> ExplorerApp<'a> {
             }
             "graph_mode" => match map_str(map, "mode") {
                 Some("spatial") => {
-                    self.graph_mode = .Spatial;
+                    self.graph_mode = GraphMode::Spatial;
                     true
                 }
                 Some("relational") => {
-                    self.graph_mode = .Relational;
+                    self.graph_mode = GraphMode::Relational;
                     true
                 }
                 _ => false,
@@ -246,9 +246,7 @@ impl<'a> ExplorerApp<'a> {
                     let pos = self.collapsed_comps.as_slice().iter().position(|s| s.as_str() == name);
                     match (want_open, pos) {
                         (Some(true), Some(i)) | (None, Some(i)) => {
-                            if let Some(removed) = self.collapsed_comps.remove_swap(i) {
-                                removed.free();
-                            }
+                            self.collapsed_comps.remove_swap(i).free();
                         }
                         (Some(false), None) | (None, None) => {
                             if let Ok(s) = CapString::try_from_str(name) {
@@ -587,7 +585,7 @@ impl<'a> ExplorerApp<'a> {
             ow,
             r#"{{"view":"{}","graphMode":"{}","selected":{},"entities":{},"archetypes":{},"components":{},"hasBuiltins":{},"showBuiltins":{},"findOpen":{},"findTotal":{},"findCur":{},"findNone":{}}}"#,
             self.active_view.as_str(),
-            if self.graph_mode == .Spatial { "spatial" } else { "relational" },
+            if self.graph_mode == GraphMode::Spatial { "spatial" } else { "relational" },
             self.selected_slot.map_or(-1i64, i64::from),
             ent_cnt,
             arch_cnt,
@@ -828,11 +826,11 @@ impl<'a> ExplorerApp<'a> {
         {
             let mut out = CapStringWriter::new(&mut out_buf.0, alloc);
             match self.active_view {
-                .Inspector => self.write_inspector(&mut out),
-                .Graph => self.write_graph_view(&mut out),
-                .Archetypes => self.write_archetypes(&mut out),
-                .Query => self.write_query(&mut out),
-                .Schemas => self.write_schemas(&mut out),
+                ViewKind::Inspector => self.write_inspector(&mut out),
+                ViewKind::Graph => self.write_graph_view(&mut out),
+                ViewKind::Archetypes => self.write_archetypes(&mut out),
+                ViewKind::Query => self.write_query(&mut out),
+                ViewKind::Schemas => self.write_schemas(&mut out),
             }
         }
         swap_linear(&mut self.out_buf, &mut out_buf.0);
@@ -857,7 +855,7 @@ impl<'a> ExplorerApp<'a> {
         } else {
             None
         };
-        let is_ent_cur = cur_match.is_some_and(|m| m.slot == slot && m.kind == .Entity);
+        let is_ent_cur = cur_match.is_some_and(|m| m.slot == slot && m.kind == MatchKind::Entity);
 
         let mut chain = guard(CapVec::<u32>::new(), alloc);
         let mut walk = Some(slot);
@@ -1072,7 +1070,7 @@ impl<'a> ExplorerApp<'a> {
                 self.write_highlighted(
                     out,
                     cname,
-                    is_comp_cur && cur_match.is_some_and(|m| m.kind == .Comp),
+                    is_comp_cur && cur_match.is_some_and(|m| m.kind == MatchKind::Comp),
                 );
                 let _ = out.write_str("</span>");
                 if let Some(sz) = size_bytes {
@@ -1282,7 +1280,7 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn write_graph_view(&self, out: &mut CapStringWriter<'_, '_>) {
-        let is_spatial = self.graph_mode == .Spatial;
+        let is_spatial = self.graph_mode == GraphMode::Spatial;
         let _ = out.write_str(r#"<div class="gpu-stage" id="gpuStage">"#);
         let _ = out.write_str(r#"<canvas class="gpu-canvas" id="gpuCanvas"></canvas>"#);
         let _ = out.write_str(r#"<canvas class="gpu-labels" id="gpuLabels"></canvas>"#);
@@ -1526,7 +1524,7 @@ impl<'a> ExplorerApp<'a> {
                     if contains_icase(name, q) {
                         let _ = new_matches.0.try_push(FindMatch {
                             slot,
-                            kind: .Entity,
+                            kind: MatchKind::Entity,
                             comp_start: 0,
                             comp_end: 0,
                             field_start: 0,
@@ -1539,7 +1537,7 @@ impl<'a> ExplorerApp<'a> {
                                 if contains_icase(t, q) {
                                     let _ = new_matches.0.try_push(FindMatch {
                                         slot,
-                                        kind: .Tag,
+                                        kind: MatchKind::Tag,
                                         comp_start: 0,
                                         comp_end: 0,
                                         field_start: 0,
@@ -1557,7 +1555,7 @@ impl<'a> ExplorerApp<'a> {
                                     let comp_end = new_match_text.0.len();
                                     let _ = new_matches.0.try_push(FindMatch {
                                         slot,
-                                        kind: .Comp,
+                                        kind: MatchKind::Comp,
                                         comp_start,
                                         comp_end,
                                         field_start: 0,
@@ -1583,7 +1581,7 @@ impl<'a> ExplorerApp<'a> {
                                                 let field_end = new_match_text.0.len();
                                                 let _ = new_matches.0.try_push(FindMatch {
                                                     slot,
-                                                    kind: .Field,
+                                                    kind: MatchKind::Field,
                                                     comp_start,
                                                     comp_end,
                                                     field_start,
@@ -1645,14 +1643,12 @@ impl<'a> ExplorerApp<'a> {
             self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == comp)
         };
         if let Some(p) = comp_pos {
-            if let Some(removed) = self.collapsed_comps.remove_swap(p) {
-                removed.free();
-            }
+            self.collapsed_comps.remove_swap(p).free();
         }
         self.expand_ancestors(slot);
         self.selected_slot = Some(slot);
-        if self.active_view != .Graph {
-            self.active_view = .Inspector;
+        if self.active_view != ViewKind::Graph {
+            self.active_view = ViewKind::Inspector;
         }
     }
 
@@ -1708,9 +1704,7 @@ impl<'a> ExplorerApp<'a> {
                 if let Some(p) =
                     self.collapsed_comps.as_slice().iter().position(|c| c.as_str() == n.as_str())
                 {
-                    if let Some(removed) = self.collapsed_comps.remove_swap(p) {
-                        removed.free();
-                    }
+                    self.collapsed_comps.remove_swap(p).free();
                 }
             }
         } else {

@@ -964,9 +964,6 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                             self.heap,
                         )
                     })?;
-                if self.hot_filter.is_some() {
-                    propagate_row_depths(self.row_depths, row, self.walk.len());
-                }
                 let found_key = match finished.stepped.key() {
                     Some(content) if content == under => under,
                     other => {
@@ -983,6 +980,9 @@ impl<D: blaze_core::Driver> BatchWalkHost<crate::run_ids::Runnable, crate::engin
                         ));
                     }
                 };
+                if self.hot_filter.is_some() {
+                    propagate_row_depths(self.row_depths, row, self.walk.len());
+                }
                 *self.cached += 1;
                 self.edge_recorder.record_row(
                     self.walk,

@@ -67,7 +67,7 @@ mod extract;
 #[path = "corpus/perses.rs"]
 mod perses;
 #[path = "smith/gen.rs"]
-mod gen;
+mod generator;
 #[path = "smith/oracle.rs"]
 mod oracle;
 #[path = "smith/tests.rs"]
@@ -77,7 +77,7 @@ use extract::{
     CanaryMeta, CanaryRung, ExtractedSlice, SliceConfig, extract_slices_from_crate,
     format_canary_test,
 };
-use gen::{EditionMode, SmithConfig, generate_from_seed};
+use generator::{EditionMode, SmithConfig, generate_from_seed};
 use oracle::{
     OracleConfig, RunMode, append_canary_to_file, minimize_standalone_file, run_fuzz_campaign,
     run_slice_batch,

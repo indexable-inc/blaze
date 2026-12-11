@@ -93,8 +93,9 @@ pub(crate) fn guard_flatmap_linear_key<'a, K: DropWith<Alloc<'a>>, V>(
 /// Push a `#[blaze::linear]` element onto a [`CapVec`], properly consuming the element via
 /// [`DropWith`] if allocation is refused.
 #[inline]
+#[blaze::consumes]
 pub(crate) fn push_linear<T: for<'b> DropWith<Alloc<'b>>>(
-    vec: &mut CapVec<T>,
+    #[blaze::consumes] vec: &mut CapVec<T>,
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'_> {
@@ -108,8 +109,9 @@ using alloc: Alloc<'_> {
 /// Push a `#[blaze::linear]` element onto a [`CapVec`] where `T: DropWith<Alloc<'a>>` (for `'a`-bound
 /// linear structs such as `Table<'a>` or `Observer<'a>`).
 #[inline]
+#[blaze::consumes]
 pub(crate) fn push_linear_in<'a, T: DropWith<Alloc<'a>>>(
-    vec: &mut CapVec<T>,
+    #[blaze::consumes] vec: &mut CapVec<T>,
     #[blaze::consumes] value: T,
 ) -> Result<(), EcsError>
 using alloc: Alloc<'a> {
@@ -123,8 +125,9 @@ using alloc: Alloc<'a> {
 /// Insert `(key, value)` into a [`CapFlatMap`] with a `#[blaze::linear]` key and non-linear value,
 /// guaranteeing `key` is never dropped implicitly on overwrite or refusal.
 #[inline]
+#[blaze::consumes]
 pub(crate) fn insert_linear_key<'a, K: Ord + DropWith<Alloc<'a>>, V>(
-    map: &mut CapFlatMap<K, V>,
+    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
     #[blaze::consumes] key: K,
     value: V,
 ) -> Result<Option<V>, EcsError>
@@ -146,8 +149,9 @@ using alloc: Alloc<'a> {
 /// Insert `(key, value)` into a [`CapFlatMap`] with a non-linear key and a `#[blaze::linear]`
 /// value, properly consuming any replaced previous value or refused value via [`DropWith`].
 #[inline]
+#[blaze::consumes]
 pub(crate) fn insert_linear_val<'a, K: Ord, V: DropWith<Alloc<'a>>>(
-    map: &mut CapFlatMap<K, V>,
+    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
     key: K,
     #[blaze::consumes] value: V,
 ) -> Result<(), EcsError>
@@ -163,6 +167,54 @@ using alloc: Alloc<'a> {
             Err(EcsError::Alloc(refused.why))
         }
     }
+}
+
+#[inline]
+#[blaze::consumes]
+pub(crate) fn flatmap_get_mut<'m, K: Ord, V>(
+    #[blaze::consumes] map: &'m mut CapFlatMap<K, V>,
+    key: &K,
+) -> Option<&'m mut V> {
+    map.get_mut(key)
+}
+
+#[inline]
+#[blaze::consumes]
+pub(crate) fn flatmap_remove_entry<K: Ord + core::borrow::Borrow<Q>, V, Q: Ord + ?Sized>(
+    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
+    key: &Q,
+) -> Option<(K, V)> {
+    map.remove_entry(key)
+}
+
+#[inline]
+#[blaze::consumes]
+pub(crate) fn flatmap_iter_mut<K, V>(
+    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
+) -> blaze_own::sorted::IterMut<'_, K, V> {
+    map.iter_mut()
+}
+
+#[inline]
+#[blaze::consumes]
+pub(crate) fn flatmap_pop_last<K, V>(
+    #[blaze::consumes] map: &mut CapFlatMap<K, V>,
+) -> Option<(K, V)> {
+    map.pop_last()
+}
+
+#[inline]
+#[blaze::consumes]
+pub(crate) fn get_two_mut<T>(
+    #[blaze::consumes] values: &mut CapVec<T>,
+    lower: usize,
+    upper: usize,
+) -> Option<(&mut T, &mut T)> {
+    if lower >= upper {
+        return None;
+    }
+    let (left, right) = values.as_mut_slice().split_at_mut_checked(upper)?;
+    Some((left.get_mut(lower)?, right.get_mut(0)?))
 }
 
 /// Tear down a [`CapFlatMap`] whose keys are `#[blaze::linear]` and values are non-linear.

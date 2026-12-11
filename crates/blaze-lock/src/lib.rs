@@ -558,6 +558,11 @@ impl<T: ?Sized> Lock<T> {
         let _ = self.meta.slot_or_make();
     }
 
+    /// Whether this lock has allocated a contention slot.
+    pub fn has_contention_slot(&self) -> bool {
+        !self.meta.contention.load(Ordering::Relaxed).is_null()
+    }
+
     /// The lock, waiting for it if another holds it; a wait is recorded.
     #[inline]
     #[track_caller]
@@ -745,6 +750,11 @@ impl<T> ReadLock<T> {
 impl<T: ?Sized> ReadLock<T> {
     pub fn name(&self) -> &'static str {
         self.meta.name
+    }
+
+    /// Whether this read-write lock has allocated a contention slot.
+    pub fn has_contention_slot(&self) -> bool {
+        !self.meta.contention.load(Ordering::Relaxed).is_null()
     }
 
     #[inline]

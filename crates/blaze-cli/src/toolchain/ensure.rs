@@ -1374,7 +1374,8 @@ mod tests {
         bstd::test::assert_eq!(outcome.manifest_path(), shelf.join(expected_out.id.hex().as_str()));
         assert!(outcome.manifest_path().is_file(), "manifest must exist atomically on shelf");
 
-        let hash12 = &expected_out.id.hex().as_str()[..12];
+        let hash_hex = expected_out.id.hex();
+        let hash12 = &hash_hex.as_str()[..12];
         bstd::test::assert_eq!(
             statuses,
             vec![format!(

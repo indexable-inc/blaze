@@ -828,6 +828,20 @@ impl<T, I: LenIdx> VecIdx<T, I> {
         self.raw.as_mut_slice()
     }
 
+    /// Mutably borrows the element at `index`, returning `None` if out of bounds.
+    ///
+    /// Named `get_mut_at` rather than `get_mut` so `DerefMut<[T]>::get_mut<I: SliceIndex<[T]>>`
+    /// remains unshadowed for range indexing (`v.get_mut(start..end)`).
+    #[inline(always)]
+    pub fn get_mut_at(#[blaze::consumes] &mut self, index: usize) -> Option<&mut T> {
+        if index < self.len() {
+            // SAFETY: `index < self.len()`, so the element is initialized and uniquely borrowed.
+            Some(unsafe { &mut *self.raw.as_mut_ptr().add(index) })
+        } else {
+            None
+        }
+    }
+
     /// Reserves room for at least `additional` more elements (amortized doubling).
     #[inline]
     pub fn try_reserve(#[blaze::consumes] &mut self, additional: usize) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
@@ -1528,6 +1542,12 @@ impl<T: Hash, I: LenIdx> Hash for VecIdx<T, I> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.as_slice().hash(state);
+    }
+}
+
+impl<T: core::fmt::Debug, I: LenIdx> core::fmt::Debug for VecIdx<T, I> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self.as_slice(), f)
     }
 }
 
@@ -6275,6 +6295,7 @@ impl<T> OpenRow<'_, T> {
 
     /// Commits the row and returns its index. Rolls it back if publishing the row end fails.
     #[inline]
+    #[blaze::consumes]
     pub fn try_finish(self) -> Result<usize, AllocFailure> using alloc: Alloc<'_> {
         let row = self.lists.len();
         let end = self.lists.items.len() as u32;
@@ -6284,6 +6305,7 @@ impl<T> OpenRow<'_, T> {
 
     #[inline]
     #[track_caller]
+    #[blaze::consumes]
     pub fn finish(self) -> usize using alloc: Alloc<'_> {
         match self.try_finish() {
             Ok(row) => row,

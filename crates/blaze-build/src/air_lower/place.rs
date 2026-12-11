@@ -3,7 +3,7 @@
 use core::alloc::Allocator;
 
 use blaze_own::Vec;
-use blaze_typeck::{Def, Expr, ExprId, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
+use blaze_typeck::{Def, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PTys, PortableTys, UnOp};
 
 use super::{Lower, malformed};
 use crate::{BuildError, ground};
@@ -155,7 +155,7 @@ fn all_fields_trivial<A: Allocator + Copy>(
 }
 
 impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
-    pub(super) fn is_extern_weak_static(&self, item: blaze_id::ItemKey) -> bool {
+    pub(super) fn is_extern_weak_static(&self, item: ItemKey) -> bool {
         self.adts.static_item(item).is_some_and(|facts| facts.extern_weak)
     }
 

@@ -221,14 +221,14 @@ pub const fn choose_layout_from_pgo(
         return TableLayoutChoice::AoS;
     }
 
-    let max_t = u128::from(max_traffic);
+    let max_t = max_traffic as u128;
     let mut hot_count = 0usize;
     let mut cold_count = 0usize;
     let mut hot_traffic = 0u128;
     let mut total_u128 = 0u128;
     let mut j = 0usize;
     while j < fields.len() {
-        let t = u128::from(fields[j].traffic());
+        let t = fields[j].traffic() as u128;
         total_u128 += t;
         if t > 0 && t * 5 >= max_t {
             hot_count += 1;

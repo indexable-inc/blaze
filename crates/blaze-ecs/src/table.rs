@@ -298,7 +298,7 @@ impl<'a> Table<'a> {
     /// Contiguous mutable slice for component `cid`.
     pub fn column_mut<T: 'static>(&mut self, cid: ComponentId) -> Result<&mut [T], EcsError> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
         downcast_slice_mut::<T>(entry.col.as_mut(), cid)
     }
 
@@ -546,7 +546,7 @@ impl<'a> Table<'a> {
         let tid = self.id;
         let len = self.len();
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.get_mut(row).ok_or(EcsError::RowOutOfBounds { table: tid, row, len })
     }
@@ -561,7 +561,7 @@ impl<'a> Table<'a> {
     ) -> Result<(), EcsError> {
         let tid = self.id;
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.set_tick(tid, row, value, tick)
     }
@@ -575,7 +575,7 @@ impl<'a> Table<'a> {
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         let idx = self.column_index(cid).ok_or(EcsError::MissingComponent(cid))?;
-        let entry = self.columns.as_mut_slice().get_mut(idx).ok_or(EcsError::MissingComponent(cid))?;
+        let entry = self.columns.get_mut_at(idx).ok_or(EcsError::MissingComponent(cid))?;
         let typed = downcast_typed_mut::<T>(entry.col.as_mut(), cid)?;
         typed.push_tick(value, tick)
     }
@@ -598,7 +598,7 @@ impl<'a> Table<'a> {
     #[inline]
     pub(crate) fn mark_row_changed(&mut self, cid: ComponentId, row: usize, tick: u64) {
         if let Some(idx) = self.column_index(cid) {
-            if let Some(entry) = self.columns.as_mut_slice().get_mut(idx) {
+            if let Some(entry) = self.columns.get_mut_at(idx) {
                 entry.col.set_changed_tick(row, tick);
             }
         }
@@ -638,7 +638,7 @@ impl<'a> Table<'a> {
         let tid = self.id;
         let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
         let entry =
-            self.columns.as_mut_slice().get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
+            self.columns.get_mut_at(idx).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.patch_row_from_value(tid, row, cid, patch, alloc)
     }
 
@@ -651,7 +651,7 @@ impl<'a> Table<'a> {
     ) -> Result<(), ReflectError> {
         let idx = self.column_index(cid).ok_or(ReflectError::MissingComponent(cid))?;
         let entry =
-            self.columns.as_mut_slice().get_mut(idx).ok_or(ReflectError::MissingComponent(cid))?;
+            self.columns.get_mut_at(idx).ok_or(ReflectError::MissingComponent(cid))?;
         entry.col.push_from_value(cid, val, alloc)
     }
 

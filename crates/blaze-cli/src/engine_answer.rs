@@ -1541,7 +1541,13 @@ impl<'a> Stored<'a> {
     /// all other kinds (`Signature`, `ImplBucket`, `BodyCheck`, `CrateScope`, ...) and when
     /// headers are absent — eliminating the class of silent `Ok(None)` bugs on non-planner kinds.
     pub(crate) fn row<'r>(&self, name: Name, alloc: SharedAlloc<'r>) -> Result<Option<blaze_engine::Row<'r>>, PagesError> {
-        if matches!(name.kind, Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Script)
+        if matches!(
+            name.kind,
+            blaze_drive::Kind::Units
+                | blaze_drive::Kind::UnitGraph
+                | blaze_drive::Kind::Fetch
+                | blaze_drive::Kind::Script
+        )
             && !(self.root.is_compact() && self.headers.current().is_none())
         {
             return self.headers.planner_row(name, |index| self.headers_at(index), || self.page(name), alloc);

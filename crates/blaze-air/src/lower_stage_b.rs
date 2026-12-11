@@ -1018,10 +1018,6 @@ fn for_each_air_block_succ(
         return;
     }
     let last = view.statements[(stmts.end - 1) as usize].kind;
-    let mut unwind_succ = |unwind: Unwind| match unwind {
-        Unwind::Cleanup(target) => visit(target.0 as usize, false),
-        Unwind::Continue | Unwind::Unreachable | Unwind::Terminate => {}
-    };
     match last {
         StmtKind::Goto(target) => visit(target.0 as usize, false),
         StmtKind::SwitchInt { cases, otherwise, .. } => {
@@ -1035,7 +1031,9 @@ fn for_each_air_block_succ(
         | StmtKind::Assert { next, unwind, .. }
         | StmtKind::RefineCheck { next, unwind, .. } => {
             visit(next.0 as usize, false);
-            unwind_succ(unwind);
+            if let Unwind::Cleanup(target) = unwind {
+                visit(target.0 as usize, false);
+            }
         }
         StmtKind::CallPoly { next, unwind, .. }
         | StmtKind::Intrinsic { next, unwind, .. }
@@ -1043,7 +1041,9 @@ fn for_each_air_block_succ(
             if let Some(next) = next {
                 visit(next.0 as usize, false);
             }
-            unwind_succ(unwind);
+            if let Unwind::Cleanup(target) = unwind {
+                visit(target.0 as usize, false);
+            }
         }
         StmtKind::Suspend { resume, drop, .. } => {
             visit(drop.0 as usize, false);

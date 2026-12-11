@@ -18092,14 +18092,14 @@ pub(super) fn insert_prologue_epilogue<'a>(
         for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate() {
             let bits = (1u32 << u32::from(lo)) | (1u32 << u32::from(hi));
             if (saved_gpr_mask & bits) != 0 {
-                x_pairs |= 1u8 << u8_of(k).unwrap_or(0);
+                x_pairs |= 1u8 << u8::try_from(k).unwrap_or(0);
                 canonical_saved_gpr_mask |= bits;
             }
         }
         for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate() {
             let bits = (1u32 << u32::from(lo)) | (1u32 << u32::from(hi));
             if (saved_fp_mask & bits) != 0 && !preserve_all_cold {
-                d_pairs |= 1u8 << u8_of(k).unwrap_or(0);
+                d_pairs |= 1u8 << u8::try_from(k).unwrap_or(0);
                 canonical_saved_fp_mask |= bits;
             }
         }
@@ -18231,7 +18231,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     MInstFlags::PINNED,
                 );
                 for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate() {
-                    if (x_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
+                    if (x_pairs & (1u8 << u8::try_from(k).unwrap_or(0))) != 0 {
                         framed.push_inst(
                             MOp::Stp {
                                 src0: MReg::gpr(hi),
@@ -18247,7 +18247,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                     }
                 }
                 for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate() {
-                    if (d_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
+                    if (d_pairs & (1u8 << u8::try_from(k).unwrap_or(0))) != 0 {
                         framed.push_inst(
                             MOp::Stp {
                                 src0: MReg::vec(hi),
@@ -18376,7 +18376,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                         push_sp_adjust(&mut framed, false, local_bytes);
                     }
                     for (k, &(lo, hi)) in a64_abi::UNWIND_D_PAIRS.iter().enumerate().rev() {
-                        if (d_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
+                        if (d_pairs & (1u8 << u8::try_from(k).unwrap_or(0))) != 0 {
                             framed.push_inst(
                                 MOp::Ldp {
                                     dst0: MReg::vec(hi),
@@ -18392,7 +18392,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
                         }
                     }
                     for (k, &(lo, hi)) in a64_abi::UNWIND_X_PAIRS.iter().enumerate().rev() {
-                        if (x_pairs & (1u8 << u8_of(k).unwrap_or(0))) != 0 {
+                        if (x_pairs & (1u8 << u8::try_from(k).unwrap_or(0))) != 0 {
                             framed.push_inst(
                                 MOp::Ldp {
                                     dst0: MReg::gpr(hi),

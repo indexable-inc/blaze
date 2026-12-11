@@ -4044,8 +4044,10 @@ mod tests {
             let def_b = tys.def(ItemKey(ContentId([2u8; 32])));
             let ex_a = tys.ex_trait(def_a, List::EMPTY);
             let ex_b = tys.ex_trait(def_b, List::EMPTY);
-            let dyn_a = tys.dynamic(tys.mk_ty_list(&[ex_a]), Region::STATIC);
-            let dyn_b = tys.dynamic(tys.mk_ty_list(&[ex_b]), Region::STATIC);
+            let list_a = tys.mk_ty_list(&[ex_a]);
+            let list_b = tys.mk_ty_list(&[ex_b]);
+            let dyn_a = tys.dynamic(list_a, Region::STATIC);
+            let dyn_b = tys.dynamic(list_b, Region::STATIC);
 
             // Live production bridge: Tys::snapshot_intern_pool -> encode_snapshot -> verify -> to_owned_pool.
             let pool1 = must_ok_linear(tys.snapshot_intern_pool(), "snapshot_intern_pool");

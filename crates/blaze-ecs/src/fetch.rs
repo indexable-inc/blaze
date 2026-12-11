@@ -289,7 +289,7 @@ impl<'q, T0: 'static> QueryFetch for &'q mut T0 {
     ) -> Result<(), EcsError> {
         let c0 = id_at(ids, 0)?;
         let i0 = table.column_index(c0).ok_or(EcsError::MissingComponent(c0))?;
-        let e0 = table.columns.as_mut_slice().get_mut(i0).ok_or(EcsError::MissingComponent(c0))?;
+        let e0 = table.columns.get_mut_at(i0).ok_or(EcsError::MissingComponent(c0))?;
         let (s0, b0) = downcast_slice_mut_and_enabled::<T0>(e0.col.as_mut(), c0)?;
         if b0.is_none() {
             for v0 in s0 {

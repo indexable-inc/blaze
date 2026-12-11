@@ -207,6 +207,7 @@ use core::ffi::{c_int, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicUsize, Ordering};
 
+use blaze_launch::wire::RecordId;
 use blaze_launch::wire::fault::{AROUND, Around, Callers, Fault, MOST_CALLERS, NAMED_CALLERS, Placed, Regs, Signal, Spot, WalkEnd};
 #[cfg(target_arch = "aarch64")]
 use blaze_launch::wire::fault::Arm64;

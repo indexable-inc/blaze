@@ -403,7 +403,9 @@ impl<T: 'static> TypedColumn<T> {
             return Ok(());
         }
         let bits = CapBitCol::try_from_elem(true, self.data.len())?;
-        self.enabled = Some(bits);
+        if let Some(old) = blaze_own::replace_linear(&mut self.enabled, Some(bits)) {
+            old.free();
+        }
         Ok(())
     }
 
@@ -447,7 +449,7 @@ impl<T: 'static> TypedColumn<T> {
     pub fn set(&mut self, table: TableId, row: usize, value: T) -> Result<(), EcsError> {
         let len = self.data.len();
         let slot =
-            self.data.as_mut_slice().get_mut(row).ok_or(EcsError::RowOutOfBounds {
+            self.data.get_mut(row).ok_or(EcsError::RowOutOfBounds {
                 table,
                 row,
                 len,
@@ -467,13 +469,13 @@ impl<T: 'static> TypedColumn<T> {
     ) -> Result<(), EcsError> {
         let len = self.data.len();
         let slot =
-            self.data.as_mut_slice().get_mut(row).ok_or(EcsError::RowOutOfBounds {
+            self.data.get_mut(row).ok_or(EcsError::RowOutOfBounds {
                 table,
                 row,
                 len,
             })?;
         *slot = value;
-        if let Some(t) = self.changed_ticks.as_mut_slice().get_mut(row) {
+        if let Some(t) = self.changed_ticks.get_mut(row) {
             *t = tick;
         }
         if tick > self.max_tick {
@@ -515,7 +517,7 @@ impl<T: 'static> TypedColumn<T> {
     /// Mutable reference to the value at `row`.
     #[inline]
     pub fn get_mut(&mut self, row: usize) -> Option<&mut T> {
-        self.data.as_mut_slice().get_mut(row)
+        self.data.get_mut(row)
     }
 
     /// Contiguous read-only slice over all values in this column.
@@ -655,7 +657,7 @@ impl<'a, T: 'static> AnyColumn for GuardedColumn<'a, T> {
 
     #[inline]
     fn set_changed_tick(&mut self, row: usize, tick: u64) {
-        if let Some(slot) = self.inner.0.changed_ticks.as_mut_slice().get_mut(row) {
+        if let Some(slot) = self.inner.0.changed_ticks.get_mut(row) {
             *slot = tick;
         }
         if tick > self.inner.0.max_tick {
@@ -793,7 +795,6 @@ impl<'a, T: 'static> AnyColumn for GuardedColumn<'a, T> {
             .inner
             .0
             .data
-            .as_mut_slice()
             .get_mut(row)
             .ok_or(ReflectError::Ecs(EcsError::RowOutOfBounds { table, row, len }))?;
         (vtable.patch_value)(slot, patch, alloc)
@@ -1012,7 +1013,9 @@ impl<T: 'static> SparseColumn<T> {
             return Ok(());
         }
         let bits = CapBitCol::try_from_elem(true, self.data.len())?;
-        self.enabled = Some(bits);
+        if let Some(old) = blaze_own::replace_linear(&mut self.enabled, Some(bits)) {
+            old.free();
+        }
         Ok(())
     }
 
@@ -1026,10 +1029,10 @@ impl<T: 'static> SparseColumn<T> {
     ) -> Result<bool, EcsError>
     using alloc: Alloc<'_> {
         if let Some(&idx) = self.index.get(&entity) {
-            if let Some(slot) = self.data.as_mut_slice().get_mut(idx) {
+            if let Some(slot) = self.data.get_mut(idx) {
                 *slot = value;
             }
-            if let Some(t) = self.changed_ticks.as_mut_slice().get_mut(idx) {
+            if let Some(t) = self.changed_ticks.get_mut(idx) {
                 *t = tick;
             }
             if let Some(bits) = self.enabled.as_mut() {
@@ -1087,7 +1090,7 @@ impl<T: 'static> SparseColumn<T> {
     #[inline]
     pub fn get_mut(&mut self, entity: Entity) -> Option<&mut T> {
         let &idx = self.index.get(&entity)?;
-        self.data.as_mut_slice().get_mut(idx)
+        self.data.get_mut(idx)
     }
 
     /// Remove `entity`'s value in O(log N) index update + O(1) swap-remove.

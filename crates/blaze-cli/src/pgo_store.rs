@@ -1823,7 +1823,7 @@ mod tests {
         let encoded = encode_pgo_record(b"", None, &[(ctx, PGO_OPT_PROMOTE_THRESHOLD + 50)], alloc)
             .expect("encode bpg3");
         let rec_key = CasKey(ContentId::of(PGO_REC_DOMAIN, encoded.as_slice()));
-        let rec = verify_pgo_record(rec_key, encoded.as_slice()).expect("verify bpg3");
+        let rec = PgoRecord::verify(rec_key, encoded.as_slice()).expect("verify bpg3");
         let hot_plan = WitnessSpecializationPlanner::new(
             Some(&rec),
             PGO_OPT_PROMOTE_THRESHOLD,

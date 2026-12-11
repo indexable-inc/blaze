@@ -1980,11 +1980,14 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // for comptime confinement, simulated DST runs, or targets without in-process JIT.
     let needs_external_launcher =
         line.form == EntryForm::Comptime || cx.is_simulated() || !IN_PROCESS_JIT_SUPPORTED;
-    let default_launcher = if needs_external_launcher && overrides.launcher.is_none() {
-        let exe = host.exe().map_err(OwnError::Missing)?;
-        Some(launcher_beside(&exe, frame)?)
+    let exe = if needs_external_launcher && overrides.launcher.is_none() {
+        Some(host.exe().map_err(OwnError::Missing)?)
     } else {
         None
+    };
+    let default_launcher = match exe.as_deref() {
+        Some(exe) => Some(launcher_beside(exe, frame)?),
+        None => None,
     };
     let launcher_path: &str = match (overrides.launcher, default_launcher.as_ref()) {
         (Some(path), _) => path,
@@ -2843,7 +2846,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let ran = ran.map_err(|error| match error {
         LoopError::Start(error) => OwnError::NotStarted {
             launcher: std::boxed::Box::from(launcher_path),
-            exe: std::boxed::Box::from(&*exe),
+            exe: std::boxed::Box::from(exe.as_deref().unwrap_or("")),
             there: beside(cx, &fs, launcher_path, frame),
             error,
         },

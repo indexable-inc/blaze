@@ -26,28 +26,28 @@ pub enum Phase {
 impl Phase {
     /// All eight canonical phases in exact execution order.
     pub const ALL: [Self; 8] = [
-        .OnLoad,
-        .PostLoad,
-        .PreUpdate,
-        .OnUpdate,
-        .OnValidate,
-        .PostUpdate,
-        .PreStore,
-        .OnStore,
+        Self::OnLoad,
+        Self::PostLoad,
+        Self::PreUpdate,
+        Self::OnUpdate,
+        Self::OnValidate,
+        Self::PostUpdate,
+        Self::PreStore,
+        Self::OnStore,
     ];
 
     /// Human-readable phase name.
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
-            .OnLoad => "OnLoad",
-            .PostLoad => "PostLoad",
-            .PreUpdate => "PreUpdate",
-            .OnUpdate => "OnUpdate",
-            .OnValidate => "OnValidate",
-            .PostUpdate => "PostUpdate",
-            .PreStore => "PreStore",
-            .OnStore => "OnStore",
+            Self::OnLoad => "OnLoad",
+            Self::PostLoad => "PostLoad",
+            Self::PreUpdate => "PreUpdate",
+            Self::OnUpdate => "OnUpdate",
+            Self::OnValidate => "OnValidate",
+            Self::PostUpdate => "PostUpdate",
+            Self::PreStore => "PreStore",
+            Self::OnStore => "OnStore",
         }
     }
 }
@@ -334,7 +334,10 @@ impl Pipeline {
     ) -> Result<usize, EcsError>
     using alloc: Alloc<'a> {
         let mut desc = guard(SystemDesc::new(name, phase, step), alloc);
-        Q::register_access(world, &mut desc.0.reads, &mut desc.0.writes)?;
+        {
+            let d = &mut desc.0;
+            Q::register_access(world, &mut d.reads, &mut d.writes)?;
+        }
         self.add_system(dismiss(desc))
     }
 

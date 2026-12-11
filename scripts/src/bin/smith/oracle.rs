@@ -28,7 +28,7 @@ use super::{
         CanaryMeta, CanaryRung, ExtractedSlice, FailureClusterer, failure_cluster_id,
         format_canary_test, normalize_failure_signature,
     },
-    gen::{EditionMode, SmithConfig, SmithProgram, generate_from_seed, shrink_tape},
+    generator::{EditionMode, SmithConfig, SmithProgram, generate_from_seed, shrink_tape},
     perses::{
         self, OracleVerdict, ReproHeaderMeta, ShrinkOracle, ShrinkReport, ShrinkTarget,
     },

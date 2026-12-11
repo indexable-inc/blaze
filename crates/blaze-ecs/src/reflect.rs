@@ -44,7 +44,7 @@ pub enum ReflectError {
 impl From<AllocFailure> for ReflectError {
     #[inline]
     fn from(err: AllocFailure) -> Self {
-        .Alloc(err)
+        Self::Alloc(err)
     }
 }
 
@@ -52,9 +52,9 @@ impl From<EcsError> for ReflectError {
     #[inline]
     fn from(err: EcsError) -> Self {
         match err {
-            EcsError::DeadEntity(e) => .EntityNotFound(e),
-            EcsError::MissingComponent(cid) => .MissingComponent(cid),
-            EcsError::Alloc(a) => .Alloc(a),
+            EcsError::DeadEntity(e) => Self::EntityNotFound(e),
+            EcsError::MissingComponent(cid) => Self::MissingComponent(cid),
+            EcsError::Alloc(a) => Self::Alloc(a),
             EcsError::ComponentAlreadyRegistered(_)
             | EcsError::UnknownComponent(_)
             | EcsError::ComponentTypeMismatch { .. }
@@ -74,7 +74,7 @@ impl From<EcsError> for ReflectError {
             | EcsError::SlotNotFound { .. }
             | EcsError::ComponentNotToggleable(_)
             | EcsError::DeferDepthUnderflow
-            | EcsError::InvalidSnapshot { .. } => .Ecs(err),
+            | EcsError::InvalidSnapshot { .. } => Self::Ecs(err),
         }
     }
 }
@@ -82,23 +82,23 @@ impl From<EcsError> for ReflectError {
 impl From<ShapeError<Alloc<'_>>> for ReflectError {
     #[inline]
     fn from(err: ShapeError<Alloc<'_>>) -> Self {
-        .Shape(err.shape)
+        Self::Shape(err.shape)
     }
 }
 
 impl From<blaze_json::Error> for ReflectError {
     #[inline]
     fn from(err: blaze_json::Error) -> Self {
-        .InvalidJson(err)
+        Self::InvalidJson(err)
     }
 }
 
 impl fmt::Display for ReflectError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            .Alloc(err) => write!(f, "allocation failed: {err}"),
-            .Ecs(err) => write!(f, "{err}"),
-            .Shape(shape) => match shape {
+            Self::Alloc(err) => write!(f, "allocation failed: {err}"),
+            Self::Ecs(err) => write!(f, "{err}"),
+            Self::Shape(shape) => match shape {
                 Shape::Expected { expected, found } => {
                     write!(f, "shape mismatch: expected {expected}, found {found}")
                 }
@@ -109,12 +109,12 @@ impl fmt::Display for ReflectError {
                 Shape::NoIndex { len } => write!(f, "index past end of list of length {len}"),
                 Shape::Invalid { ty } => write!(f, "invalid value for {ty}"),
             },
-            .NotReflected(cid) => write!(f, "component {cid:?} is not reflected"),
-            .EntityNotFound(e) => write!(f, "entity not found: {e}"),
-            .ComponentNotFound => f.write_str("component not found"),
-            .MissingComponent(cid) => write!(f, "entity does not have component {cid:?}"),
-            .InvalidJson(err) => write!(f, "invalid json: {err}"),
-            .NotFinite => f.write_str("non-finite floating-point value"),
+            Self::NotReflected(cid) => write!(f, "component {cid:?} is not reflected"),
+            Self::EntityNotFound(e) => write!(f, "entity not found: {e}"),
+            Self::ComponentNotFound => f.write_str("component not found"),
+            Self::MissingComponent(cid) => write!(f, "entity does not have component {cid:?}"),
+            Self::InvalidJson(err) => write!(f, "invalid json: {err}"),
+            Self::NotFinite => f.write_str("non-finite floating-point value"),
         }
     }
 }

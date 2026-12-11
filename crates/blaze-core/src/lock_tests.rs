@@ -40,7 +40,7 @@ use core::{
 use blaze_sim::{Broke, Broken, Config, Tape};
 
 use crate::lock::{
-    Awaits, Lock, LockGuard, LockPlant, LockWait, Mode, Probe, Queued, graph, set_thread_mark,
+    Awaits, Lock, LockGuard, LockPlant, LockWait, Mode, Probe, Queued, ReadLock, graph, set_thread_mark,
     stall::{self, Blocked, Stall, WaitRow},
 };
 use blaze_own::testing::TestHeap;
@@ -946,10 +946,10 @@ blaze_sim::plants! {
     }
 }
 
-fn record_names_its_holder(tape: &Tape, plant: super::LockPlant) -> Result<(), Broken<RecordBroken>> {
+fn record_names_its_holder(tape: &Tape, plant: LockPlant) -> Result<(), Broken<RecordBroken>> {
     let name = match plant {
-        super::LockPlant::None => "dst.record.state",
-        super::LockPlant::ChargesAnotherName => "dst.record.planted",
+        LockPlant::None => "dst.record.state",
+        LockPlant::ChargesAnotherName => "dst.record.planted",
     };
     let probe = Probed::leaked();
     let lock = Lock::probed_planted(name, 0u64, probe, plant);
@@ -1010,7 +1010,7 @@ fn a_contended_locks_record_names_its_holder_and_its_wait() {
 #[test]
 fn an_uncontended_acquire_records_nothing() {
     let lock = Lock::new("dst.record.uncontended", 0u64);
-    let read = super::ReadLock::new("dst.record.uncontended.rw", 0u64);
+    let read = ReadLock::new("dst.record.uncontended.rw", 0u64);
     let before = blaze_meter::Meter::now();
     for _ in 0..1_000 {
         *lock.lock() += 1;
@@ -1019,8 +1019,8 @@ fn an_uncontended_acquire_records_nothing() {
         *read.write() += 1;
     }
     let used = blaze_meter::Meter::now().since(&before).expect("one thread's pair");
-    assert!(lock.meta.contention.load(Ordering::Relaxed).is_null(), "an uncontended lock made its contention slot");
-    assert!(read.meta.contention.load(Ordering::Relaxed).is_null(), "an uncontended read lock made its contention slot");
+    assert!(!lock.has_contention_slot(), "an uncontended lock made its contention slot");
+    assert!(!read.has_contention_slot(), "an uncontended read lock made its contention slot");
     assert_eq!(used.locks.total(), (0, 0), "{:?}", used.locks);
     assert_eq!(used.count(blaze_meter::Count::LockWaits), 0);
 }

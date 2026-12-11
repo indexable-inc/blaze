@@ -3323,7 +3323,6 @@ impl<A: Allocator + Clone> Plain<A> {
     }
 
     /// The rows this generation names, in its order: what the tier oracle counts.
-    #[cfg(test)]
     pub(crate) fn named_rows(&self) -> &[Segment] {
         &self.manifest.segments
     }

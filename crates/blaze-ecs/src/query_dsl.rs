@@ -782,7 +782,7 @@ using alloc: Alloc<'_> {
 
         if cur.eat_two(b'|', b'|') {
             validate_or_branch(first_term)?;
-            if let Some(slot) = ast.terms.as_mut_slice().get_mut(u32_to_usize(first_idx)) {
+            if let Some(slot) = ast.terms.get_mut(u32_to_usize(first_idx)) {
                 slot.oper = TermOper::Or;
             }
             let mut count = 1u32;
@@ -4401,7 +4401,6 @@ impl<'a> World<'a> {
                                     .try_extend_from_slice(frame_t)
                                     .map_err(|_| EcsQueryError::AllocFailed)?;
                                 if let Some(slot) = next_trav
-                                    .as_mut_slice()
                                     .get_mut(out_t_start.saturating_add(usize::from(traversed_slot)))
                                 {
                                     *slot = found.unwrap_or(Entity::NULL);
@@ -4858,12 +4857,12 @@ using alloc: Alloc<'_> {
             next_trav.try_extend_from_slice(frame_t).map_err(|_| EcsQueryError::AllocFailed)?;
         }
         if let Some((idx, val)) = rel_bind
-            && let Some(slot) = next_vars.as_mut_slice().get_mut(out_v_start.saturating_add(idx))
+            && let Some(slot) = next_vars.get_mut(out_v_start.saturating_add(idx))
         {
             *slot = val;
         }
         if let Some((idx, val)) = tgt_bind
-            && let Some(slot) = next_vars.as_mut_slice().get_mut(out_v_start.saturating_add(idx))
+            && let Some(slot) = next_vars.get_mut(out_v_start.saturating_add(idx))
         {
             *slot = val;
         }
@@ -5275,12 +5274,12 @@ mod tests {
 
             // 7. Invalid access modifier refused at parse time.
             assert!(matches!(
-                parse_ecs_query("[bogus] Position"),
-                Err(EcsQueryError::InvalidModifier { .. })
+                parse_ecs_query("[bogus] Position").unwrap_err(),
+                EcsQueryError::InvalidModifier { .. }
             ));
             assert!(matches!(
-                parse_ecs_query("[inout] !Disabled"),
-                Err(EcsQueryError::InvalidModifier { .. })
+                parse_ecs_query("[inout] !Disabled").unwrap_err(),
+                EcsQueryError::InvalidModifier { .. }
             ));
 
             q_alias.drop_with(alloc);

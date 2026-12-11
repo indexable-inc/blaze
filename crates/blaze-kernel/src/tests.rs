@@ -1343,7 +1343,7 @@ fn cross_game_composition_and_adversarial_falsification() {
 // 7. Polymorphic `ProofProducer` Seam + Deterministic Property Fuzz
 // ---------------------------------------------------------------------------
 
-fn invoke_producer<'id, P: ProofProducer<'id>, A: Allocator>(
+fn invoke_producer<'id, #[blaze::linear] P: ProofProducer<'id>, A: Allocator>(
     producer: &mut P,
     alloc: &BrandedAlloc<'id, A>,
     query: &P::Query,

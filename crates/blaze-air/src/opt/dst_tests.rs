@@ -1935,7 +1935,7 @@ fn dst_fastpath_split_and_sese_cold_outline_equivalence() {
         is_panic: false,
         view: original_helper.view(),
     })];
-    blaze_sim::check(Config::cases(32), |tape: &Tape| {
+    blaze_sim::check(Config::cases(32), |tape: &Tape| -> Result<(), Broken<OptMismatch>> {
         let limit = tape.int_in(1u64..=64, "outline limit");
         let hot = tape.int_in(0..=limit - 1, "hot input");
         let cold = limit + tape.int_in(0u64..=64, "cold input offset");

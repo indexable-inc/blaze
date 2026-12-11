@@ -322,8 +322,8 @@ impl<'a> ReactiveGraph<'a> {
             OwnBox::try_new_in(TypedCell { val: initial }, alloc).map_err(|r| EcsError::Alloc(r.why))?;
         let cell: ABox<'a, dyn AnyValueCell + 'a> = boxed;
         let node = ReactiveNode {
-            kind: .Signal,
-            state: .Clean,
+            kind: NodeKind::Signal,
+            state: DirtyState::Clean,
             value_epoch: self.epoch,
             deps: CapVec::new(),
             subs: CapVec::new(),
@@ -337,7 +337,7 @@ impl<'a> ReactiveGraph<'a> {
 
     /// Untracked read of a [`Signal<T>`].
     pub fn get<T: 'static>(&self, sig: Signal<T>) -> Option<&T> {
-        let node = self.nodes.as_slice().get(u32_to_usize(sig.id.0))?;
+        let node = self.nodes.get(u32_to_usize(sig.id.0))?;
         if node.kind != NodeKind::Signal {
             return None;
         }
@@ -353,7 +353,7 @@ impl<'a> ReactiveGraph<'a> {
     using alloc: Alloc<'_> {
         let idx = u32_to_usize(sig.id.0);
         let changed = {
-            let Some(node) = self.nodes.as_mut_slice().get_mut(idx) else {
+            let Some(node) = self.nodes.get_mut_at(idx) else {
                 return Ok(false);
             };
             if node.kind != NodeKind::Signal {
@@ -373,7 +373,7 @@ impl<'a> ReactiveGraph<'a> {
         };
         if changed {
             self.epoch = self.epoch.saturating_add(1);
-            if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
+            if let Some(node) = self.nodes.get_mut_at(idx) {
                 node.value_epoch = self.epoch;
             }
             self.mark_subscribers(sig.id)?;
@@ -390,7 +390,7 @@ impl<'a> ReactiveGraph<'a> {
     using alloc: Alloc<'_> {
         let idx = u32_to_usize(sig.id.0);
         let changed = {
-            let Some(node) = self.nodes.as_mut_slice().get_mut(idx) else {
+            let Some(node) = self.nodes.get_mut_at(idx) else {
                 return Ok(false);
             };
             if node.kind != NodeKind::Signal {
@@ -406,7 +406,7 @@ impl<'a> ReactiveGraph<'a> {
         };
         if changed {
             self.epoch = self.epoch.saturating_add(1);
-            if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
+            if let Some(node) = self.nodes.get_mut_at(idx) {
                 node.value_epoch = self.epoch;
             }
             self.mark_subscribers(sig.id)?;
@@ -432,8 +432,8 @@ impl<'a> ReactiveGraph<'a> {
         let memo_fn: ABox<'a, dyn AnyMemoCompute<'a> + 'a> = boxed_fn;
 
         let node = ReactiveNode {
-            kind: .Memo,
-            state: .Dirty,
+            kind: NodeKind::Memo,
+            state: DirtyState::Dirty,
             value_epoch: 0,
             deps: CapVec::new(),
             subs: CapVec::new(),
@@ -450,7 +450,7 @@ impl<'a> ReactiveGraph<'a> {
     pub fn get_memo<T: 'static>(&mut self, memo: Memo<T>) -> Result<Option<&T>, EcsError>
     using alloc: Alloc<'a> {
         self.ensure_fresh(memo.id)?;
-        let Some(node) = self.nodes.as_slice().get(u32_to_usize(memo.id.0)) else {
+        let Some(node) = self.nodes.get(u32_to_usize(memo.id.0)) else {
             return Ok(None);
         };
         if node.kind != NodeKind::Memo {
@@ -473,8 +473,8 @@ impl<'a> ReactiveGraph<'a> {
         let boxed = OwnBox::try_new_in(TypedEffectFn(f), alloc).map_err(|r| EcsError::Alloc(r.why))?;
         let effect_fn: ABox<'a, dyn AnyEffectFn<'a> + 'a> = boxed;
         let node = ReactiveNode {
-            kind: .Effect,
-            state: .Dirty,
+            kind: NodeKind::Effect,
+            state: DirtyState::Dirty,
             value_epoch: 0,
             deps: CapVec::new(),
             subs: CapVec::new(),
@@ -509,17 +509,17 @@ impl<'a> ReactiveGraph<'a> {
     pub fn dispose(&mut self, id: NodeId) using alloc: Alloc<'_> {
         let idx = u32_to_usize(id.0);
         let mut old_deps = guard(CapVec::<(NodeId, u64)>::new(), alloc);
-        if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
+        if let Some(node) = self.nodes.get_mut_at(idx) {
             swap_linear(&mut old_deps.0, &mut node.deps);
             node.subs.clear();
             node.cell = None;
             node.memo_fn = None;
             node.effect_fn = None;
-            node.kind = .Disposed;
-            node.state = .Clean;
+            node.kind = NodeKind::Disposed;
+            node.state = DirtyState::Clean;
         }
         for &(dep, _) in old_deps.0.as_slice() {
-            if let Some(dn) = self.nodes.as_mut_slice().get_mut(u32_to_usize(dep.0)) {
+            if let Some(dn) = self.nodes.get_mut_at(u32_to_usize(dep.0)) {
                 if let Some(pos) = dn.subs.as_slice().iter().position(|&s| s == id) {
                     let _ = dn.subs.remove_swap(pos);
                 }
@@ -529,22 +529,22 @@ impl<'a> ReactiveGraph<'a> {
 
     fn mark_subscribers(&mut self, root: NodeId) -> Result<(), EcsError> using alloc: Alloc<'_> {
         self.push_stack.clear();
-        if let Some(node) = self.nodes.as_slice().get(u32_to_usize(root.0)) {
+        if let Some(node) = self.nodes.get(u32_to_usize(root.0)) {
             for &sub in node.subs.as_slice() {
                 self.push_stack.try_push((sub, true)).map_err(|r| EcsError::Alloc(r.why))?;
             }
         }
         while let Some((nid, is_direct)) = self.push_stack.pop() {
             let idx = u32_to_usize(nid.0);
-            let Some(node) = self.nodes.as_mut_slice().get_mut(idx) else { continue };
+            let Some(node) = self.nodes.get_mut_at(idx) else { continue };
             if node.kind == NodeKind::Disposed {
                 continue;
             }
             let target = if is_direct { DirtyState::Dirty } else { DirtyState::Check };
             let upgraded = match (node.state, target) {
-                (.Clean, _) => true,
-                (.Check, .Dirty) => true,
-                (.Check, .Clean | .Check) | (.Dirty, _) => false,
+                (DirtyState::Clean, _) => true,
+                (DirtyState::Check, DirtyState::Dirty) => true,
+                (DirtyState::Check, DirtyState::Clean | DirtyState::Check) | (DirtyState::Dirty, _) => false,
             };
             if !upgraded {
                 continue;
@@ -577,7 +577,7 @@ impl<'a> ReactiveGraph<'a> {
                 return Err(EcsError::TraversalBoundExceeded { limit: max_steps });
             }
             let idx = u32_to_usize(nid.0);
-            let (kind, state) = match self.nodes.as_slice().get(idx) {
+            let (kind, state) = match self.nodes.get(idx) {
                 Some(n) => (n.kind, n.state),
                 None => continue,
             };
@@ -587,9 +587,9 @@ impl<'a> ReactiveGraph<'a> {
 
             if !visited_deps {
                 self.eval_stack.try_push((nid, true)).map_err(|r| EcsError::Alloc(r.why))?;
-                if let Some(node) = self.nodes.as_slice().get(idx) {
+                if let Some(node) = self.nodes.get(idx) {
                     for &(dep, _) in node.deps.as_slice() {
-                        if let Some(dn) = self.nodes.as_slice().get(u32_to_usize(dep.0)) {
+                        if let Some(dn) = self.nodes.get(u32_to_usize(dep.0)) {
                             if dn.kind == NodeKind::Memo && dn.state != DirtyState::Clean {
                                 self.eval_stack
                                     .try_push((dep, false))
@@ -602,20 +602,20 @@ impl<'a> ReactiveGraph<'a> {
             }
 
             if state == DirtyState::Check && !self.any_dep_epoch_changed(nid) {
-                if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
-                    node.state = .Clean;
+                if let Some(node) = self.nodes.get_mut_at(idx) {
+                    node.state = DirtyState::Clean;
                 }
                 continue;
             }
 
-            let mut memo_fn = match self.nodes.as_mut_slice().get_mut(idx).and_then(|n| n.memo_fn.take()) {
+            let mut memo_fn = match self.nodes.get_mut_at(idx).and_then(|n| n.memo_fn.take()) {
                 Some(f) => f,
                 None => continue,
             };
-            let mut cell = match self.nodes.as_mut_slice().get_mut(idx).and_then(|n| n.cell.take()) {
+            let mut cell = match self.nodes.get_mut_at(idx).and_then(|n| n.cell.take()) {
                 Some(c) => c,
                 None => {
-                    if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
+                    if let Some(n) = self.nodes.get_mut_at(idx) {
                         n.memo_fn = Some(memo_fn);
                     }
                     continue;
@@ -634,7 +634,7 @@ impl<'a> ReactiveGraph<'a> {
                 (ch, cx.deferred_dep)
             };
 
-            if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
+            if let Some(n) = self.nodes.get_mut_at(idx) {
                 n.memo_fn = Some(memo_fn);
                 n.cell = Some(cell);
             }
@@ -652,15 +652,15 @@ impl<'a> ReactiveGraph<'a> {
 
             if value_changed {
                 self.epoch = self.epoch.saturating_add(1);
-                if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
+                if let Some(n) = self.nodes.get_mut_at(idx) {
                     n.value_epoch = self.epoch;
-                    n.state = .Clean;
+                    n.state = DirtyState::Clean;
                 }
-            } else if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
+            } else if let Some(n) = self.nodes.get_mut_at(idx) {
                 if n.value_epoch == 0 {
                     n.value_epoch = self.epoch;
                 }
-                n.state = .Clean;
+                n.state = DirtyState::Clean;
             }
         }
         Ok(())
@@ -668,7 +668,7 @@ impl<'a> ReactiveGraph<'a> {
 
     fn run_effect_node(&mut self, eid: NodeId) -> Result<bool, EcsError> using alloc: Alloc<'a> {
         let idx = u32_to_usize(eid.0);
-        let (kind, state) = match self.nodes.as_slice().get(idx) {
+        let (kind, state) = match self.nodes.get(idx) {
             Some(n) => (n.kind, n.state),
             None => return Ok(false),
         };
@@ -677,7 +677,7 @@ impl<'a> ReactiveGraph<'a> {
         }
 
         let mut upstream = guard(CapVec::<NodeId>::new(), alloc);
-        if let Some(node) = self.nodes.as_slice().get(idx) {
+        if let Some(node) = self.nodes.get(idx) {
             for &(dep, _) in node.deps.as_slice() {
                 upstream.0.try_push(dep).map_err(|r| EcsError::Alloc(r.why))?;
             }
@@ -687,8 +687,8 @@ impl<'a> ReactiveGraph<'a> {
         }
 
         if state == DirtyState::Check && !self.any_dep_epoch_changed(eid) {
-            if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
-                n.state = .Clean;
+            if let Some(n) = self.nodes.get_mut_at(idx) {
+                n.state = DirtyState::Clean;
             }
             return Ok(false);
         }
@@ -697,7 +697,7 @@ impl<'a> ReactiveGraph<'a> {
         while retries < 8 {
             retries += 1;
             let mut effect_fn =
-                match self.nodes.as_mut_slice().get_mut(idx).and_then(|n| n.effect_fn.take()) {
+                match self.nodes.get_mut_at(idx).and_then(|n| n.effect_fn.take()) {
                     Some(f) => f,
                     None => return Ok(false),
                 };
@@ -712,7 +712,7 @@ impl<'a> ReactiveGraph<'a> {
                 effect_fn.run(&mut cx);
                 cx.deferred_dep
             };
-            if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
+            if let Some(n) = self.nodes.get_mut_at(idx) {
                 n.effect_fn = Some(effect_fn);
             }
             if let Some(dep) = deferred {
@@ -721,8 +721,8 @@ impl<'a> ReactiveGraph<'a> {
             }
             self.effect_evals = self.effect_evals.saturating_add(1);
             self.relink_deps(eid)?;
-            if let Some(n) = self.nodes.as_mut_slice().get_mut(idx) {
-                n.state = .Clean;
+            if let Some(n) = self.nodes.get_mut_at(idx) {
+                n.state = DirtyState::Clean;
             }
             return Ok(true);
         }
@@ -730,11 +730,11 @@ impl<'a> ReactiveGraph<'a> {
     }
 
     fn any_dep_epoch_changed(&self, nid: NodeId) -> bool {
-        let Some(node) = self.nodes.as_slice().get(u32_to_usize(nid.0)) else {
+        let Some(node) = self.nodes.get(u32_to_usize(nid.0)) else {
             return false;
         };
         for &(dep, observed_epoch) in node.deps.as_slice() {
-            if let Some(dn) = self.nodes.as_slice().get(u32_to_usize(dep.0)) {
+            if let Some(dn) = self.nodes.get(u32_to_usize(dep.0)) {
                 if dn.value_epoch != observed_epoch {
                     return true;
                 }
@@ -746,11 +746,11 @@ impl<'a> ReactiveGraph<'a> {
     fn relink_deps(&mut self, nid: NodeId) -> Result<(), EcsError> using alloc: Alloc<'_> {
         let idx = u32_to_usize(nid.0);
         let mut old_deps = guard(CapVec::<(NodeId, u64)>::new(), alloc);
-        if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
+        if let Some(node) = self.nodes.get_mut_at(idx) {
             swap_linear(&mut old_deps.0, &mut node.deps);
         }
         for &(dep, _) in old_deps.0.as_slice() {
-            if let Some(dn) = self.nodes.as_mut_slice().get_mut(u32_to_usize(dep.0)) {
+            if let Some(dn) = self.nodes.get_mut_at(u32_to_usize(dep.0)) {
                 if let Some(pos) = dn.subs.as_slice().iter().position(|&s| s == nid) {
                     let _ = dn.subs.remove_swap(pos);
                 }
@@ -761,13 +761,13 @@ impl<'a> ReactiveGraph<'a> {
             new_deps.0.try_push(pair).map_err(|r| EcsError::Alloc(r.why))?;
         }
         for &(dep, _) in new_deps.0.as_slice() {
-            if let Some(dn) = self.nodes.as_mut_slice().get_mut(u32_to_usize(dep.0)) {
+            if let Some(dn) = self.nodes.get_mut_at(u32_to_usize(dep.0)) {
                 if !dn.subs.as_slice().iter().any(|&s| s == nid) {
                     dn.subs.try_push(nid).map_err(|r| EcsError::Alloc(r.why))?;
                 }
             }
         }
-        if let Some(node) = self.nodes.as_mut_slice().get_mut(idx) {
+        if let Some(node) = self.nodes.get_mut_at(idx) {
             let mut prev = dismiss(new_deps);
             swap_linear(&mut node.deps, &mut prev);
             prev.free();
