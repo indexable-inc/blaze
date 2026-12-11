@@ -493,6 +493,7 @@ blaze-site-wasm = { path = "crates/blaze-site-wasm" }
 blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
 blaze-spawn = { path = "crates/blaze-spawn" }
+blaze-spec-synth = { path = "crates/blaze-spec-synth" }
 blaze-spin = { path = "crates/blaze-spin" }
 blaze-sql = { path = "crates/blaze-sql" }
 blaze-state = { path = "crates/blaze-state" }

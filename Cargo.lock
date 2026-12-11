@@ -1904,6 +1904,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-spec-synth"
+version = "0.0.0"
+dependencies = [
+ "blaze-bench",
+ "blaze-blake3",
+ "blaze-rng",
+]
+
+[[package]]
 name = "blaze-spin"
 version = "0.0.0"
 dependencies = [
