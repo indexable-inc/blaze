@@ -336,6 +336,16 @@ impl<'m> crate::store::Store<'m> for LookupStore<'_> {
 }
 
 impl ModuleJob<'_> {
+    fn set_worker_budget(&mut self, budget: usize) {
+        match self {
+            Self::Build { compile: Some(inputs), .. }
+            | Self::Proc { compile: Some(inputs), .. } => {
+                inputs.worker_budget = Some(budget);
+            }
+            _ => {}
+        }
+    }
+
     fn run(
         self,
         cx: &Cx,
@@ -384,6 +394,15 @@ impl ModuleJob<'_> {
 
 enum Dispatch<'f, 'j> {
     Run(ScriptWork<'j>, blaze_drive::Task<'static>),
+    /// Cold-missing `MacroModule` needing native self-compilation: queued in
+    /// `ScriptQueue::cold_waiting` ordered by LPT heaviest-first weight (`weight`) and admitted
+    /// with explicit `PoolSlots::take_n(reserved)` reservation so `BatchWalkDriver`'s
+    /// `must_overlap` workers never starve back to single-threaded serial compilation.
+    ColdCompile {
+        job: ModuleJob<'j>,
+        drive: blaze_drive::Task<'static>,
+        weight: u32,
+    },
     Answered(Completed<'f>),
 }
 
@@ -466,6 +485,13 @@ impl<'a> ScriptReady<'a> {
     pub(crate) fn clear(&mut self) { self.generation += 1; }
 }
 
+struct ColdCompileTask<'s> {
+    task: EngineTask,
+    lane: ScriptLane,
+    job: ModuleJob<'s>,
+    drive: blaze_drive::Task<'static>,
+}
+
 struct Running<'s> {
     task: EngineTask,
     drive: blaze_drive::Task<'static>,
@@ -473,6 +499,8 @@ struct Running<'s> {
     output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>>,
     handle: bstd::task::Task<'s, ()>,
     lane: ScriptLane,
+    reserved_slots: usize,
+    is_cold_compile: bool,
 }
 
 /// Admission to the single physical pool, shared by both coordinator-side queues. The
@@ -484,11 +512,24 @@ pub(crate) struct PoolSlots {
 
 impl PoolSlots {
     pub(crate) fn free(&self) -> bool { self.used.get() < self.width }
-    pub(crate) fn take(&self) {
-        assert!(self.free(), "admitting a worker past the configured pool width");
-        self.used.set(self.used.get() + 1);
+    pub(crate) fn free_slots(&self) -> usize { self.width.saturating_sub(self.used.get()) }
+    pub(crate) fn used(&self) -> usize { self.used.get() }
+    pub(crate) fn take(&self) { self.take_n(1); }
+    pub(crate) fn take_n(&self, n: usize) {
+        let n = n.max(1);
+        assert!(
+            self.used.get().saturating_add(n) <= self.width,
+            "admitting {n} worker slot(s) past the configured pool width {} (used {})",
+            self.width,
+            self.used.get(),
+        );
+        self.used.set(self.used.get() + n);
     }
-    pub(crate) fn release(&self) { self.used.set(self.used.get() - 1); }
+    pub(crate) fn release(&self) { self.release_n(1); }
+    pub(crate) fn release_n(&self, n: usize) {
+        let n = n.max(1);
+        self.used.set(self.used.get().saturating_sub(n));
+    }
 }
 
 /// Handles live across driver iterations. Jobs borrow immutable mappings in the script
@@ -500,9 +541,19 @@ pub(crate) struct ScriptQueue<'s> {
     slots: &'s PoolSlots,
     width: usize,
     native_running: usize,
+    cold_compiles_running: usize,
+    cold_warmed: bool,
     compile_inputs: Option<crate::native_module_compile::CompileInputs<'s>>,
+    /// Strong wave lease holding `NativeWaveCache` alive across sequential and concurrent cold
+    /// native compiles in `Stage::Scripts` so the isolated warmup leader's `SharedNativeCodeCache`,
+    /// `WaveDepScopeCache`, and `SharedLazyFront` survive hand-off to all subsequent proc-macros
+    /// and build scripts, reclaiming 100% of memory when `ScriptQueue` drops (Rule 51, Rule 70).
+    wave_lease: Option<crate::native_module_compile::NativeWaveLease>,
+    unit_weights: Vec<u32, &'s Frame>,
+    macro_weights: Vec<(ContentId, u32), &'s Frame>,
     order: BTreeMap<(bool, Name), EngineTask, &'s Frame>,
     waiting: BTreeMap<(ScriptLane, bool, Name), EngineTask, &'s Frame>,
+    cold_waiting: BTreeMap<(u32, bool, Name), ColdCompileTask<'s>, &'s Frame>,
     running: BTreeMap<Name, Running<'s>, &'s Frame>,
     answered: BTreeMap<Name, (EngineTask, u64, u64), &'s Frame>,
     joined_later: Vec<bstd::task::Task<'s, ()>, &'s Frame>,
@@ -520,9 +571,14 @@ impl<'s> ScriptQueue<'s> {
         Self {
             scope, jobs, waiter: jobs.alloc(blaze_core::wait::Parker::new()),
             slots: jobs.alloc(PoolSlots { width, used: core::cell::Cell::new(0) }),
-            width, native_running: 0,
+            width, native_running: 0, cold_compiles_running: 0, cold_warmed: false,
             compile_inputs: None,
-            order: BTreeMap::new_in(jobs), waiting: BTreeMap::new_in(jobs), running: BTreeMap::new_in(jobs),
+            wave_lease: None,
+            unit_weights: Vec::new_in(jobs),
+            macro_weights: Vec::new_in(jobs),
+            order: BTreeMap::new_in(jobs), waiting: BTreeMap::new_in(jobs),
+            cold_waiting: BTreeMap::new_in(jobs),
+            running: BTreeMap::new_in(jobs),
             answered: BTreeMap::new_in(jobs),
             joined_later: Vec::new_in(jobs), clock: &handles.env.clock,
             #[cfg(test)]
@@ -531,7 +587,8 @@ impl<'s> ScriptQueue<'s> {
     }
 
     /// Lazily prepares immutable inputs for on-demand native self-compilation of missing
-    /// build-script or proc-macro modules (only when running against an on-disk checkout).
+    /// build-script or proc-macro modules (only when running against an on-disk checkout) and
+    /// computes deterministic LPT heaviest-first priority weights from the decoded `UnitGraph`.
     fn ensure_compile_inputs<'f>(
         &mut self,
         cx: &Cx,
@@ -561,6 +618,14 @@ impl<'s> ScriptQueue<'s> {
         let Ok(sections) = crate::graph_payload::sections(view.payload) else {
             return Ok(None);
         };
+        if let Ok(scratch) = Frame::with_reserve(32 << 20, bstd::mem::Tag::Other) {
+            let erased = blaze_own::Erased::new(&scratch);
+            if let Ok(decoded) = blaze_unit_graph::record::decode(sections.graph, erased.handle()) {
+                let (unit_weights, macro_weights) = compute_module_weights(&decoded.graph, self.jobs, &scratch);
+                self.unit_weights = unit_weights;
+                self.macro_weights = macro_weights;
+            }
+        }
         let mut members = Vec::new_in(self.jobs);
         if let Some(list) = handles.members {
             for entry in list {
@@ -583,7 +648,11 @@ impl<'s> ScriptQueue<'s> {
                 cert_file: handles.env.cert_file,
                 cert_dir: handles.env.cert_dir,
             },
+            worker_budget: None,
         };
+        if self.wave_lease.is_none() {
+            self.wave_lease = crate::native_module_compile::acquire_wave_lease(built);
+        }
         self.compile_inputs = Some(built);
         Ok(self.compile_inputs)
     }
@@ -593,7 +662,35 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn queued_len(&self) -> usize {
-        self.order.len().max(self.waiting.len())
+        self.order.len().max(self.waiting.len() + self.cold_waiting.len())
+    }
+
+    fn module_weight_for_unit(&self, unit: UnitId) -> u32 {
+        self.unit_weights.get(unit.index()).copied().unwrap_or(0)
+    }
+
+    fn module_weight_for_macro(&self, subject: ContentId) -> u32 {
+        self.macro_weights
+            .binary_search_by_key(&subject, |(s, _)| *s)
+            .ok()
+            .and_then(|at| self.macro_weights.get(at))
+            .map_or(0, |(_, w)| *w)
+    }
+
+    /// True when at least one cold-missing `MacroModule` is waiting for a compile slot and
+    /// `cold_compiles_running` is below the active concurrency limit (`1` during warmup,
+    /// `steady_max_compiles(width)` in steady state). Used to pause admitting competing `Names`
+    /// tasks until enough `PoolSlots` drain so `BatchWalkDriver` never starves.
+    pub(crate) fn needs_slots_for_cold_compile(&self) -> bool {
+        if self.cold_waiting.is_empty() {
+            return false;
+        }
+        let max_cold = if self.cold_warmed {
+            crate::native_module_compile::steady_max_compiles(self.width)
+        } else {
+            1
+        };
+        self.cold_compiles_running < max_cold
     }
 
     fn next_dispatchable(&self, max_native_roots: usize) -> Option<(ScriptLane, bool, Name)> {
@@ -627,7 +724,10 @@ impl<'s> ScriptQueue<'s> {
             if let Err(error) = run.handle.join(cx) { failure.get_or_insert(error); }
             // Frame cells have no destructor. Drop an unconsumed worker result on error.
             drop(run.output.lock().take());
-            self.slots.release();
+            self.slots.release_n(run.reserved_slots);
+            if run.is_cold_compile {
+                self.cold_compiles_running = self.cold_compiles_running.saturating_sub(1);
+            }
         }
         while let Some(handle) = self.joined_later.pop() {
             if let Err(error) = handle.join(cx) { failure.get_or_insert(error); }
@@ -657,7 +757,7 @@ impl<'s> ScriptQueue<'s> {
     }
 
     pub(crate) fn active_scripts(&self) -> usize {
-        self.waiting.len() + self.running.len()
+        self.waiting.len() + self.cold_waiting.len() + self.running.len()
     }
 
     pub(crate) fn urgent(&self) -> bool {
@@ -1313,6 +1413,16 @@ pub(crate) fn script_module_task_source(
     }
 }
 
+struct SpawnWorkerArgs<'s> {
+    task: EngineTask,
+    lane: ScriptLane,
+    name: Name,
+    job: ScriptWork<'s>,
+    drive: blaze_drive::Task<'static>,
+    reserved_slots: usize,
+    is_cold_compile: bool,
+}
+
 impl<'f> ScriptsStage<'f> {
     pub(crate) fn in_plan(&self) -> bool { !self.runs.is_empty() }
     pub(crate) fn has_runner(&self) -> bool {
@@ -1835,6 +1945,80 @@ impl<'f> ScriptsStage<'f> {
         }
     }
 
+    fn spawn_worker<'s>(
+        &mut self,
+        handles: &Handles<'s, 'f>,
+        queue: &mut ScriptQueue<'s>,
+        args: SpawnWorkerArgs<'s>,
+    ) where
+        'f: 's,
+    {
+        let SpawnWorkerArgs {
+            task,
+            lane,
+            name,
+            job,
+            drive,
+            reserved_slots,
+            is_cold_compile,
+        } = args;
+        let (work_kind, label) = self.status_info(name, Some(&job));
+        queue.slots.take_n(reserved_slots);
+        let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
+        let notice = Notice { finished, waiter: queue.waiter };
+        let output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>> =
+            queue.jobs.alloc(blaze_core::lock::Lock::new("scripts.completed-worker", None));
+        let clock = &handles.env.clock;
+        let board = handles.board;
+        let heap = handles.env.heap;
+        #[cfg(test)]
+        let root = handles.root;
+        #[cfg(test)]
+        if let Some(sim) = runner_clock() {
+            let now = self.tick.max(sim.now());
+            let timed = name.kind == Kind::Script
+                || (name.kind == Kind::MacroModule && sim.simulate_macro_modules());
+            let due = if timed { sim.start(name, now) } else { now };
+            queue.calendar.insert((due, name), ());
+        }
+        let scope: &'s bstd::task::Scope<'s> = queue.scope;
+        let handle = scope.may_overlap("build script", crate::scripts::SCRIPT_FRAME, move |cx| {
+            let _notice = notice;
+            let began = crate::engine_times::ns(clock.now().since_start());
+            let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
+            let slot = shown.handle();
+            let result = match job {
+                ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
+                    Ok(result) => result?,
+                    Err(work::Panicked) => {
+                        let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
+                        WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
+                    }
+                },
+                ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(cx, &job, clock)),
+                #[cfg(test)]
+                ScriptWork::Double(runner, name, plant, producers) => WorkerOutput::Run(runner.run(cx, root, name, plant, producers)),
+            };
+            let end = crate::engine_times::ns(clock.now().since_start());
+            shown.end(board.now(clock));
+            *output.lock() = Some((result, began, end));
+            Ok::<_, CliError>(())
+        });
+        queue.native_running += usize::from(lane == ScriptLane::Native);
+        if is_cold_compile {
+            queue.cold_compiles_running += 1;
+        }
+        // A script runs once: it was just taken from `waiting`/`cold_waiting`, so a running task
+        // under its name is the queue's bug, and its handle is never overwritten (an overwrite
+        // dropped the live task unjoined).
+        match queue.running.entry(name) {
+            blaze_own::btree::Entry::Vacant(slot) => {
+                slot.insert(Running { task, drive, finished, output, handle, lane, reserved_slots, is_cold_compile });
+            }
+            blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
+        }
+    }
+
     pub(crate) fn dispatch<'s>(
         &mut self, cx: &Cx, store: &mut dyn crate::store::Store<'_>, handles: &Handles<'s, 'f>,
         names: &mut NamesStage<'f>, queue: &mut ScriptQueue<'s>, frame: &'f Frame,
@@ -1846,7 +2030,122 @@ impl<'f> ScriptsStage<'f> {
         // Allow up to half the command's width (at least 4, capped by width) so independent
         // workspace build scripts run concurrently in one wave instead of serializing past 3.
         let max_native_roots = queue.width.div_ceil(2).max(4).min(queue.width);
-        while queue.slots.free() {
+
+        // 1. Classify ALL queued `Kind::Given` and `Kind::MacroModule` tasks independent of
+        //    `PoolSlots` fullness and independent of any `Kind::Script` queued ahead of them:
+        //    - Warm `MacroModule` hits answer synchronously on the coordinator (0 pool slots).
+        //    - Cold-missing `MacroModule` tasks enqueue into `queue.cold_waiting` ordered by
+        //      LPT heaviest-first weight (`u32::MAX - weight`) so ALL wave-0 lookups classify
+        //      before choosing the heaviest `syn`-bearing warmup leader at `t = 0`.
+        //    - In simulated tests (`self.runner.is_some()`), `Fixture` lookups require a slot, so
+        //      if `prepare_lookup` returns `Dispatch::Run` with no free slot, re-insert and stop.
+        #[cfg(test)]
+        let simulated_macros = self.runner.is_some();
+        #[cfg(not(test))]
+        let simulated_macros = false;
+        loop {
+            let candidate = queue
+                .waiting
+                .keys()
+                .find(|(_, _, name)| {
+                    name.kind == Kind::Given
+                        || (name.kind == Kind::MacroModule && (!simulated_macros || queue.slots.free()))
+                })
+                .copied();
+            let Some((lane, leaf, name)) = candidate else { break };
+            let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected task was waiting");
+            let began = crate::engine_times::ns(handles.env.clock.now().since_start());
+            if name.kind == Kind::Given {
+                let board = handles.board;
+                let clock = &handles.env.clock;
+                let (kind, label) = self.status_info(name, None);
+                board.show_kind(Stage::Scripts, kind, label, 0, board.now(clock)).end(board.now(clock));
+                queue.answered.insert(name, (task, began, began));
+                continue;
+            }
+            match self.prepare_lookup(cx, store, handles, names, task, queue, frame)? {
+                Dispatch::Answered(done) => {
+                    let board = handles.board;
+                    let clock = &handles.env.clock;
+                    let (kind, label) = self.status_info(name, None);
+                    board.show_kind(Stage::Scripts, kind, label, 0, board.now(clock)).end(board.now(clock));
+                    self.completed.insert(name, done);
+                    queue.answered.insert(name, (task, began, crate::engine_times::ns(handles.env.clock.now().since_start())));
+                }
+                Dispatch::ColdCompile { job, drive, weight } => {
+                    let inv_weight = u32::MAX.saturating_sub(weight);
+                    queue.cold_waiting.insert(
+                        (inv_weight, leaf, name),
+                        ColdCompileTask { task, lane, job, drive },
+                    );
+                }
+                Dispatch::Run(job, drive) => {
+                    if queue.slots.free() {
+                        self.spawn_worker(
+                            handles,
+                            queue,
+                            SpawnWorkerArgs {
+                                task,
+                                lane,
+                                name,
+                                job,
+                                drive,
+                                reserved_slots: 1,
+                                is_cold_compile: false,
+                            },
+                        );
+                    } else {
+                        queue.waiting.insert((lane, leaf, name), task);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Admit cold-missing native module compiles in LPT heaviest-first order, reserving
+        //    `reserved` slots on `PoolSlots` (`width` for the warmup leader once all slots drain;
+        //    `steady_worker_budget` per steady compile) so `reserved - 1` `bstd::task::Pool`
+        //    threads stay genuinely idle for `BatchWalkDriver`'s `scope.must_overlap`
+        //    (eliminating 1-core serialization).
+        let steady_max = crate::native_module_compile::steady_max_compiles(queue.width);
+        let steady_budget = crate::native_module_compile::steady_worker_budget(queue.width);
+        let max_cold = if queue.cold_warmed { steady_max } else { 1 };
+        while queue.cold_compiles_running < max_cold && !queue.cold_waiting.is_empty() {
+            let free = queue.slots.free_slots();
+            let reserved = if !queue.cold_warmed {
+                // Warmup leader runs at full machine width so all `width - 1` pool threads are
+                // genuinely idle when `BatchWalkDriver` calls `scope.must_overlap`.
+                if queue.slots.used() > 0 {
+                    break;
+                }
+                free.max(1)
+            } else {
+                let needed = steady_budget.min(queue.width).max(1);
+                if free < needed && queue.slots.used() > 0 {
+                    break;
+                }
+                needed.min(free).max(1)
+            };
+            let Some(((_, _, name), mut cold)) = queue.cold_waiting.pop_first() else { break };
+            cold.job.set_worker_budget(reserved);
+            self.spawn_worker(
+                handles,
+                queue,
+                SpawnWorkerArgs {
+                    task: cold.task,
+                    lane: cold.lane,
+                    name,
+                    job: ScriptWork::Module(cold.job),
+                    drive: cold.drive,
+                    reserved_slots: reserved,
+                    is_cold_compile: true,
+                },
+            );
+        }
+
+        // 3. Dispatch remaining ready `Kind::Script` tasks onto free slots unless a cold compile
+        //    is waiting for slots to drain.
+        while queue.slots.free() && !queue.needs_slots_for_cold_compile() {
             let Some((lane, leaf, name)) = queue.next_dispatchable(max_native_roots) else { break };
             let task = queue.waiting.remove(&(lane, leaf, name)).expect("the selected script was waiting");
             let began = crate::engine_times::ns(handles.env.clock.now().since_start());
@@ -1871,59 +2170,27 @@ impl<'f> ScriptsStage<'f> {
                     self.completed.insert(name, done);
                     queue.answered.insert(name, (task, began, crate::engine_times::ns(handles.env.clock.now().since_start())));
                 }
+                Dispatch::ColdCompile { job, drive, weight } => {
+                    let inv_weight = u32::MAX.saturating_sub(weight);
+                    queue.cold_waiting.insert(
+                        (inv_weight, leaf, name),
+                        ColdCompileTask { task, lane, job, drive },
+                    );
+                }
                 Dispatch::Run(job, drive) => {
-                    let (work_kind, label) = self.status_info(name, Some(&job));
-                    queue.slots.take();
-                    let finished: &'s bstd::sync::Flag = queue.jobs.alloc(bstd::sync::Flag::new());
-                    let notice = Notice { finished, waiter: queue.waiter };
-                    let output: &'s blaze_core::lock::Lock<Option<(WorkerOutput, u64, u64)>> =
-                        queue.jobs.alloc(blaze_core::lock::Lock::new("scripts.completed-worker", None));
-                    let clock = &handles.env.clock;
-                    let board = handles.board;
-                    let heap = handles.env.heap;
-                    #[cfg(test)]
-                    let root = handles.root;
-                    #[cfg(test)]
-                    if let Some(sim) = runner_clock() {
-                        let now = self.tick.max(sim.now());
-                        let timed = name.kind == Kind::Script
-                            || (name.kind == Kind::MacroModule && sim.simulate_macro_modules());
-                        let due = if timed { sim.start(name, now) } else { now };
-                        queue.calendar.insert((due, name), ());
-                    }
-                    let scope: &'s bstd::task::Scope<'s> = queue.scope;
-                    let handle = scope.may_overlap("build script", crate::scripts::SCRIPT_FRAME, move |cx| {
-                        let _notice = notice;
-                        let began = crate::engine_times::ns(clock.now().since_start());
-                        let shown = board.show_kind(Stage::Scripts, work_kind, label, 0, board.now(clock));
-                        let slot = shown.handle();
-                        let result = match job {
-                            ScriptWork::Module(job) => match work::unwinding(|| job.run(cx, task, slot, heap)) {
-                                Ok(result) => result?,
-                                Err(work::Panicked) => {
-                                    let why = Why::Panicked { used: cx.frame().committed() as u64, limit: crate::scripts::SCRIPT_FRAME as u64 };
-                                    WorkerOutput::Module(ModuleAnswer::Failed(TaskFailure { name, why }, None, false))
-                                }
-                            },
-                            ScriptWork::Script(job) => WorkerOutput::Run(crate::scripts::pooled(cx, &job, clock)),
-                            #[cfg(test)]
-                            ScriptWork::Double(runner, name, plant, producers) => WorkerOutput::Run(runner.run(cx, root, name, plant, producers)),
-                        };
-                        let end = crate::engine_times::ns(clock.now().since_start());
-                        shown.end(board.now(clock));
-                        *output.lock() = Some((result, began, end));
-                        Ok::<_, CliError>(())
-                    });
-                    queue.native_running += usize::from(lane == ScriptLane::Native);
-                    // A script runs once: it was just taken from `waiting`, so a running task under
-                    // its name is the queue's bug, and its handle is never overwritten (an
-                    // overwrite dropped the live task unjoined).
-                    match queue.running.entry(name) {
-                        blaze_own::btree::Entry::Vacant(slot) => {
-                            slot.insert(Running { task, drive, finished, output, handle, lane });
-                        }
-                        blaze_own::btree::Entry::Occupied(_) => panic!("Scripts dispatch: `{name:?}` is already running; a script leaves `waiting` once (engine_scripts.rs `dispatch`)"),
-                    }
+                    self.spawn_worker(
+                        handles,
+                        queue,
+                        SpawnWorkerArgs {
+                            task,
+                            lane,
+                            name,
+                            job,
+                            drive,
+                            reserved_slots: 1,
+                            is_cold_compile: false,
+                        },
+                    );
                 }
             }
         }
@@ -1964,11 +2231,29 @@ impl<'f> ScriptsStage<'f> {
         let finished = queue.running.get(&name).ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?.finished;
         // A simulated completion still waits for the real worker to hand over its bytes.
         wait_finished(cx, queue.clock, queue.waiter, || finished.is_set(), "the selected Scripts worker to return", 1)?;
-        let Running { task, drive, handle, output, lane, .. } = queue.running.remove(&name)
+        let Running { task, drive, handle, output, lane, reserved_slots, is_cold_compile, .. } = queue.running.remove(&name)
             .ok_or_else(|| EngineCheckError::MissingEntry { task: name, table: Table::ScriptsRunning, key: name })?;
-        queue.slots.release();
-        queue.joined_later.push(handle);
-        let (answer, start, end) = output.lock().take().ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
+        let join_err = if is_cold_compile {
+            // Join the finished cold-compile worker BEFORE releasing its reserved `PoolSlots` so
+            // its physical `bstd::task::Pool` thread is genuinely idle before the next cold
+            // compile calls `scope.must_overlap`.
+            let res = handle.join(cx);
+            queue.slots.release_n(reserved_slots);
+            queue.cold_compiles_running = queue.cold_compiles_running.saturating_sub(1);
+            res.err()
+        } else {
+            queue.slots.release_n(reserved_slots);
+            queue.joined_later.push(handle);
+            None
+        };
+        let taken = output.lock().take();
+        if let Some(err) = join_err {
+            return Err(CliError::Pool(err));
+        }
+        let (answer, start, end) = taken.ok_or(EngineCheckError::MissingEntry { task: name, table: Table::ScriptsOutput, key: name })?;
+        if is_cold_compile && matches!(answer, WorkerOutput::Module(ModuleAnswer::Found { .. })) {
+            queue.cold_warmed = true;
+        }
         let done = match answer {
             WorkerOutput::Run(pooled) => Completed::pooled(drive, pooled, frame)?,
             WorkerOutput::Module(answer) => {
@@ -2291,6 +2576,38 @@ impl<'f> ScriptsStage<'f> {
                 handles,
             )?;
             let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
+            if compile.is_some()
+                && let Some(home) = handles.env.home
+            {
+                let store_dir = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
+                match blaze_proc_macro::script_unit::module_of_native_files(
+                    &store_dir,
+                    wanted.package,
+                    wanted.version,
+                    wanted.features,
+                    crate::graph::TRIPLE,
+                    wanted.files,
+                    Some(producer_id.as_str()),
+                ) {
+                    Ok(Some(record)) if wanted.deps.is_none() && wanted.expected_probes.is_none() => {
+                        if let Ok(digest) = std::fs::read_to_string(record.join("bin-sha256")) {
+                            let mut made = work::Made::new_in(name, frame);
+                            made.out = crate::script_modules::module_out(&digest);
+                            return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(made))?));
+                        }
+                    }
+                    Ok(None) => {
+                        let weight = queue.module_weight_for_unit(wanted.script_unit);
+                        return Ok(Dispatch::ColdCompile {
+                            job: ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile },
+                            drive,
+                            weight,
+                        });
+                    }
+                    Ok(Some(_)) | Err(_) => {}
+                }
+            }
             return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile }), drive));
         }
         #[cfg(test)]
@@ -2337,6 +2654,40 @@ impl<'f> ScriptsStage<'f> {
             queue.ensure_compile_inputs(cx, store, graph_key, handles)?
         };
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
+        if !elided
+            && compile.is_some()
+            && let Some(home) = side.place.home
+            && let Some(crates) = self.macros.as_ref()
+        {
+            let at = crates.partition_point(|(subject, _)| *subject < name.subject);
+            if let Some((_, Ok(listed))) = crates.get(at).filter(|(subject, _)| *subject == name.subject) {
+                let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                match listed.identity.with_id(|id| blaze_proc_macro::module::find_module(&modules, id)) {
+                    Ok((_key, module_sha256)) => {
+                        let mut made = work::Made::new_in(name, frame);
+                        made.out = crate::macros::module_out(&module_sha256);
+                        if let Some(dep_probes) = listed.dep_probes {
+                            made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
+                        }
+                        return Ok(Dispatch::Answered(Completed::answer(drive, Did::Done(made))?));
+                    }
+                    Err(blaze_proc_macro::module::ModuleError::Missing { .. }) => {
+                        let weight = queue.module_weight_for_macro(name.subject);
+                        let lookup = ModuleJob::Proc {
+                            elided,
+                            crates: self.macros.as_ref().map(std::sync::Arc::clone),
+                            home: side.place.home,
+                            checkout: side.place.checkout,
+                            graph,
+                            scripts_producer,
+                            compile,
+                        };
+                        return Ok(Dispatch::ColdCompile { job: lookup, drive, weight });
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
         let lookup = ModuleJob::Proc {
             elided,
             crates: self.macros.as_ref().map(std::sync::Arc::clone),
@@ -2776,8 +3127,11 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             handles.board.phase_ended(mark, 0, handles.board.now(&handles.env.clock));
         }
         // Dispatch all newly enqueued `Names` tasks together in critical-path priority order so
-        // high-fanout hubs claim worker slots ahead of arbitrary hash-first leaf crates.
-        self.names.dispatch();
+        // high-fanout hubs claim worker slots ahead of arbitrary hash-first leaf crates, pausing
+        // only while a cold-missing native module compile is waiting for `PoolSlots` to drain.
+        if !self.scripts.needs_slots_for_cold_compile() {
+            self.names.dispatch();
+        }
         Ok(())
     }
 
@@ -2826,7 +3180,9 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
         let board = handles.board;
         let clock = &handles.env.clock;
         scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-        self.names.dispatch();
+        if !self.scripts.needs_slots_for_cold_compile() {
+            self.names.dispatch();
+        }
         while self.first_ready(names).is_none() {
             // Both queues have just dispatched all work that can use a free slot.
             // Only submitted workers can signal the shared completion parker.
@@ -2869,7 +3225,9 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
             }
             drop(wait);
             scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-            self.names.dispatch();
+            if !self.scripts.needs_slots_for_cold_compile() {
+                self.names.dispatch();
+            }
         }
         // Drain any other already-finished workers (real clock only; simulated tests advance
         // one virtual tick at a time via `virtual_order`) so freed pool slots dispatch immediately.
@@ -2885,7 +3243,9 @@ impl<'s, 'a: 's> Pipeline<'s, 'a> {
                 scripts.observe_next(cx, store, handles, names, &mut self.scripts, frame)?;
             }
             scripts.dispatch(cx, store, handles, names, &mut self.scripts, frame)?;
-            self.names.dispatch();
+            if !self.scripts.needs_slots_for_cold_compile() {
+                self.names.dispatch();
+            }
         }
         let chosen = self.first_ready(names).ok_or_else(|| CliError::Text {
             what: "the pipeline observed a completion yet no task is ready to file (engine_scripts.rs)",
@@ -2942,6 +3302,92 @@ fn check_pipeline_stall(
     }
     let (stage, pending, first) = pending();
     Err(EngineCheckError::Stalled { stage, pending, first })
+}
+
+/// Computes deterministic LPT heaviest-first priority weights for every `ProcMacro` and
+/// `BuildScript` unit in `graph`: prioritizes `syn`-bearing and high-closure / high-fanout
+/// proc-macros (e.g. `serde_derive`) so they lead warmup at `t = 0` on all cores and populate
+/// `SharedNativeCodeCache` + `WaveDepScopeCache` for the remaining proc-macros in the wave.
+fn compute_module_weights<'s>(
+    graph: &blaze_unit_graph::UnitGraph<'_>,
+    out_frame: &'s Frame,
+    scratch: &Frame,
+) -> (Vec<u32, &'s Frame>, Vec<(ContentId, u32), &'s Frame>) {
+    let n = graph.units.len();
+    let mut rev_degree = Vec::with_capacity_in(n, scratch);
+    rev_degree.resize(n, 0u32);
+    for u in graph.units.iter() {
+        for dep in u.deps.iter() {
+            if let Some(slot) = rev_degree.get_mut(dep.unit.index()) {
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    let mut unit_weights = Vec::with_capacity_in(n, out_frame);
+    unit_weights.resize(n, 0u32);
+    let mut macro_weights: Vec<(ContentId, u32), &'s Frame> = Vec::new_in(out_frame);
+    let mut seen_epoch = Vec::with_capacity_in(n, scratch);
+    seen_epoch.resize(n, 0u32);
+    let mut stack: Vec<usize, &Frame> = Vec::new_in(scratch);
+    let mut epoch = 0u32;
+
+    for (idx, u) in graph.units.iter().enumerate() {
+        if !matches!(
+            u.kind,
+            blaze_unit_graph::UnitKind::ProcMacro | blaze_unit_graph::UnitKind::BuildScript
+        ) {
+            continue;
+        }
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+            seen_epoch.fill(0);
+            epoch = 1;
+        }
+        stack.clear();
+        stack.push(idx);
+        if let Some(slot) = seen_epoch.get_mut(idx) {
+            *slot = epoch;
+        }
+        let mut closure_count = 0u32;
+        let mut uses_syn = false;
+        while let Some(cur) = stack.pop() {
+            closure_count = closure_count.saturating_add(1);
+            let Some(cu) = graph.units.get(cur) else { continue };
+            if cu.name.as_str() == "syn" {
+                uses_syn = true;
+            }
+            for dep in cu.deps.iter() {
+                let di = dep.unit.index();
+                let Some(du) = graph.units.get(di) else { continue };
+                if matches!(
+                    du.kind,
+                    blaze_unit_graph::UnitKind::Lib | blaze_unit_graph::UnitKind::ProcMacro
+                ) && seen_epoch.get(di).copied() != Some(epoch)
+                {
+                    if let Some(slot) = seen_epoch.get_mut(di) {
+                        *slot = epoch;
+                    }
+                    stack.push(di);
+                }
+            }
+        }
+        let rev = rev_degree.get(idx).copied().unwrap_or(0);
+        let mut weight = closure_count.saturating_mul(64).saturating_add(rev);
+        if uses_syn {
+            weight = weight.saturating_add(4096);
+        }
+        if matches!(u.kind, blaze_unit_graph::UnitKind::ProcMacro) {
+            weight = weight.saturating_add(1024);
+            macro_weights.push((crate::macros::subject(u), weight));
+        }
+        if let Some(slot) = unit_weights.get_mut(idx) {
+            *slot = weight;
+        }
+    }
+    // Keep the heaviest weight when multiple proc-macro units share one subject.
+    macro_weights.sort_unstable_by(|(sa, wa), (sb, wb)| sa.cmp(sb).then_with(|| wb.cmp(wa)));
+    macro_weights.dedup_by_key(|(s, _)| *s);
+    (unit_weights, macro_weights)
 }
 
 fn next_dispatchable_from(
@@ -3361,5 +3807,104 @@ mod readiness_tests {
         );
         bstd::test::assert_eq!(ctrl.script_modules.len(), 1);
         bstd::test::assert_eq!(ctrl.script_modules[0].0, broken_subj);
+    }
+
+    #[test]
+    fn pool_slots_multi_slot_reservation_and_release() {
+        let slots = PoolSlots { width: 14, used: core::cell::Cell::new(0) };
+        assert!(slots.free());
+        assert_eq!(slots.free_slots(), 14);
+        assert_eq!(slots.used(), 0);
+
+        // Warmup leader reserves all 14 slots so 13 bstd::task::Pool threads stay genuinely idle
+        // for `BatchWalkDriver`'s `scope.must_overlap` without Names/Scripts oversubscription.
+        slots.take_n(14);
+        assert!(!slots.free());
+        assert_eq!(slots.free_slots(), 0);
+        assert_eq!(slots.used(), 14);
+        slots.release_n(14);
+        assert_eq!(slots.free_slots(), 14);
+
+        // Steady state: two concurrent compiles reserve `steady_worker_budget(14) == 7` each.
+        let steady = crate::native_module_compile::steady_worker_budget(14);
+        assert_eq!(steady, 7);
+        slots.take_n(steady);
+        assert_eq!(slots.free_slots(), 7);
+        slots.take_n(steady);
+        assert_eq!(slots.free_slots(), 0);
+        slots.release_n(steady);
+        assert_eq!(slots.free_slots(), 7);
+        slots.release_n(steady);
+        assert_eq!(slots.free_slots(), 14);
+    }
+
+    #[test]
+    fn compute_module_weights_prioritizes_syn_proc_macros_heaviest_first() {
+        let frame = Frame::with_reserve(2 << 20, bstd::mem::Tag::Other).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let a = erased.handle();
+        let mk = |pkg: u32, name: &str, kind: blaze_unit_graph::UnitKind<'static>, deps: &[u32]| {
+            let mut dep_vec = Vec::new_in(a);
+            for &d in deps {
+                dep_vec.push(blaze_unit_graph::UnitDep {
+                    name: blaze_own::String::from_str_in("dep", a),
+                    unit: UnitId(d),
+                });
+            }
+            blaze_unit_graph::Unit {
+                package: blaze_manifest::lock::LockId(pkg),
+                name: blaze_own::String::from_str_in(name, a),
+                version: blaze_own::String::from_str_in("1.0.0", a),
+                kind,
+                for_host: true,
+                feature_side: blaze_unit_graph::HostFeatureSide::Host,
+                edition: edition::PackageEdition::of_manifest("2021").expect("2021"),
+                crate_name: blaze_own::String::from_str_in(&name.replace('-', "_"), a),
+                root: blaze_own::String::from_str_in("src/lib.rs", a),
+                features: Vec::new_in(a),
+                cfg: Vec::new_in(a),
+                deps: dep_vec,
+                build_script: None,
+                links: None,
+            }
+        };
+        // 0: paste (leaf proc-macro, no syn)
+        // 1: serde_derive (proc-macro -> syn -> quote -> proc-macro2)
+        // 2: syn (lib -> quote, proc-macro2)
+        // 3: quote (lib -> proc-macro2)
+        // 4: proc-macro2 (lib)
+        // 5: tiny_bs (build script)
+        // 6..10: downstream crates depending on serde_derive
+        let mut units = Vec::new_in(a);
+        units.push(mk(0, "paste", blaze_unit_graph::UnitKind::ProcMacro, &[]));
+        units.push(mk(1, "serde_derive", blaze_unit_graph::UnitKind::ProcMacro, &[2, 3, 4]));
+        units.push(mk(2, "syn", blaze_unit_graph::UnitKind::Lib, &[3, 4]));
+        units.push(mk(3, "quote", blaze_unit_graph::UnitKind::Lib, &[4]));
+        units.push(mk(4, "proc-macro2", blaze_unit_graph::UnitKind::Lib, &[]));
+        units.push(mk(5, "tiny_bs", blaze_unit_graph::UnitKind::BuildScript, &[]));
+        for k in 6..11u32 {
+            units.push(mk(k, "consumer", blaze_unit_graph::UnitKind::Lib, &[1]));
+        }
+        let graph = blaze_unit_graph::UnitGraph {
+            resolver: blaze_unit_graph::Resolver::V2,
+            units,
+            meta: Vec::new_in(a),
+            left_out: Vec::new_in(a),
+        };
+        let (unit_weights, macro_weights) = compute_module_weights(&graph, &frame, &frame);
+        let paste_subj = crate::macros::subject_of("paste", "1.0.0");
+        let serde_subj = crate::macros::subject_of("serde_derive", "1.0.0");
+        let weight_of = |subj: ContentId| {
+            macro_weights
+                .binary_search_by_key(&subj, |(s, _)| *s)
+                .ok()
+                .map(|at| macro_weights[at].1)
+                .expect("macro subject present")
+        };
+        let w_serde = weight_of(serde_subj);
+        let w_paste = weight_of(paste_subj);
+        let w_bs = unit_weights[5];
+        assert!(w_serde > w_paste, "syn-bearing serde_derive ({w_serde}) must outrank leaf paste ({w_paste})");
+        assert!(w_paste > w_bs, "proc-macro paste ({w_paste}) must outrank leaf build script ({w_bs})");
     }
 }

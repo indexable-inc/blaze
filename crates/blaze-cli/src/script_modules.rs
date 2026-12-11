@@ -62,6 +62,12 @@ pub(crate) fn name(subject: ContentId) -> Name {
     Name::new(Kind::MacroModule, subject)
 }
 
+/// Canonical `MacroModule` output digest for a compiled build-script binary's `bin-sha256`
+/// (shared between `script_modules::run` and `engine_scripts::prepare_lookup`, Rule 30).
+pub(crate) fn module_out(digest: &str) -> ContentId {
+    ContentId::of(OUT_DOMAIN, digest.trim().as_bytes())
+}
+
 /// Tracked read tags for build-script module source keys under [`MacroGrain`].
 const GRAPH_SOURCE_FACT_TAG: u16 = 1;
 const CLOSURE_FACT_TAG: u16 = 2;
@@ -213,7 +219,7 @@ pub(crate) fn run<'b>(
             match crate::native_module_compile::compile_build_script(cx, &store, inputs, script_unit, package, version, features, files, deps, expected_probes, slot) {
                 Ok(bin_sha256) => {
                     let mut made = Made::new_in(name, held);
-                    made.out = ContentId::of(OUT_DOMAIN, bin_sha256.trim().as_bytes());
+                    made.out = module_out(&bin_sha256);
                     return Ok(Did::Done(made));
                 }
                 Err(why) => {
@@ -280,7 +286,7 @@ pub(crate) fn run<'b>(
         }
     };
     let mut made = Made::new_in(name, held);
-    made.out = ContentId::of(OUT_DOMAIN, digest.trim().as_bytes());
+    made.out = module_out(&digest);
     Ok(Did::Done(made))
 }
 
