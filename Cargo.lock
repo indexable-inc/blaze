@@ -524,6 +524,7 @@ dependencies = [
  "blaze-own",
  "blaze-paths",
  "blaze-proc-macro",
+ "blaze-profile",
  "blaze-remote",
  "blaze-replay",
  "blaze-report",

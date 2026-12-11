@@ -12,14 +12,14 @@
 //!   - `6..8`: [`BUNDLE_VERSION`] (`u16` = 1)
 //!   - `8..16`: `namespace` (`u64`)
 //!   - `16..20`: `segment_count` (`u32`)
-//!   - `20..24`: `reserved` (`u32`, must be 0)
+//!   - `20..24`: `startup_segments` (`u32`, zero in version 1)
 //!   - `24..32`: `total_raw_bytes` (`u64`, sum of raw `BLPS` segment byte lengths)
 //!   - `32..96`: `toolchain` (UTF-8, NUL-padded to 64 bytes)
 //!   - `96..160`: `target` (UTF-8, NUL-padded to 64 bytes)
 //!   - `160..224`: `cfg` (UTF-8, NUL-padded to 64 bytes)
 //!   - `224..256`: 32-byte BLAKE3 integrity digest ([`BUNDLE_DIGEST_DOMAIN`]) over
 //!     `header[0..224] || directory || wire_segments`
-//! - Segment directory (`segment_count * 52` bytes, strictly ascending by `digest`):
+//! - Segment directory (`segment_count * 52` bytes, in wire order, strictly ascending by `digest` in version 1):
 //!   - `0..32`: `digest` (canonical `BLPS` format-4 segment BLAKE3 digest)
 //!   - `32..40`: `raw_len` (`u64`)
 //!   - `40..48`: `wire_len` (`u64`)
@@ -58,6 +58,7 @@ use crate::wire_segment::{
 pub const BUNDLE_MAGIC: [u8; 6] = *b"BZSB01";
 /// Unified store bundle format version.
 pub const BUNDLE_VERSION: u16 = 1;
+const STARTUP_ORDER_VERSION: u16 = 2;
 /// Fixed bundle header size in bytes.
 pub const BUNDLE_HEADER_LEN: usize = 256;
 /// Fixed segment directory entry size in bytes.
@@ -91,6 +92,7 @@ pub struct StoreBundleHeader {
     pub target: FixedString<PART_MOST>,
     pub cfg: FixedString<PART_MOST>,
     pub segment_count: u32,
+    pub startup_segments: u32,
     pub total_raw_bytes: u64,
     pub digest: ContentId,
 }
@@ -217,6 +219,32 @@ pub fn pack_store_bundle<A: Allocator + Copy>(
     out: &mut Vec<u8, A>,
     alloc: A,
 ) -> Result<StoreBundleSummary, StoreBundleError> {
+    pack_store_bundle_impl(meta, segments, 0, out, alloc)
+}
+
+/// Packs the given startup segments in execution order, followed by the cold segments.
+pub fn pack_startup_store_bundle<A: Allocator + Copy>(
+    meta: StoreBundleMeta<'_>,
+    segments: &[&[u8]],
+    startup_segments: u32,
+    out: &mut Vec<u8, A>,
+    alloc: A,
+) -> Result<StoreBundleSummary, StoreBundleError> {
+    if startup_segments == 0
+        || usize::try_from(startup_segments).unwrap_or(usize::MAX) > segments.len()
+    {
+        return Err(StoreBundleError::Malformed { what: "invalid startup segment count", at: 20 });
+    }
+    pack_store_bundle_impl(meta, segments, startup_segments, out, alloc)
+}
+
+fn pack_store_bundle_impl<A: Allocator + Copy>(
+    meta: StoreBundleMeta<'_>,
+    segments: &[&[u8]],
+    startup_segments: u32,
+    out: &mut Vec<u8, A>,
+    alloc: A,
+) -> Result<StoreBundleSummary, StoreBundleError> {
     let _ = Toolchain::new(meta.toolchain)?;
     name::part("target", meta.target)?;
     name::part("cfg", meta.cfg)?;
@@ -233,6 +261,9 @@ pub fn pack_store_bundle<A: Allocator + Copy>(
             });
         }
         if unique.as_slice().iter().any(|(d, _, _, _)| *d == described.digest) {
+            if startup_segments != 0 {
+                return Err(StoreBundleError::Malformed { what: "duplicate startup bundle segment", at: 20 });
+            }
             continue;
         }
         let raw_len = u64::try_from(raw_seg.len()).map_err(|_| StoreBundleError::TooLarge {
@@ -250,7 +281,12 @@ pub fn pack_store_bundle<A: Allocator + Copy>(
             most: SEGMENTS_MOST as u64,
         });
     }
-    unique.as_mut_slice().sort_unstable_by_key(|(digest, _, _, _)| *digest);
+    let version = if startup_segments == 0 {
+        unique.as_mut_slice().sort_unstable_by_key(|(digest, _, _, _)| *digest);
+        BUNDLE_VERSION
+    } else {
+        STARTUP_ORDER_VERSION
+    };
 
     let mut encoder = WireSegmentEncoder::new_in(alloc);
     let mut dir_bytes: Vec<u8, A> = Vec::try_with_capacity_in(unique.len().saturating_mul(BUNDLE_DIR_ENTRY), alloc)?;
@@ -297,10 +333,10 @@ pub fn pack_store_bundle<A: Allocator + Copy>(
     out.clear();
     out.try_reserve(total_out)?;
     out.try_extend_from_slice(&BUNDLE_MAGIC)?;
-    out.try_extend_from_slice(&BUNDLE_VERSION.to_le_bytes())?;
+    out.try_extend_from_slice(&version.to_le_bytes())?;
     out.try_extend_from_slice(&meta.namespace.0.to_le_bytes())?;
     out.try_extend_from_slice(&segment_count.to_le_bytes())?;
-    out.try_extend_from_slice(&0u32.to_le_bytes())?;
+    out.try_extend_from_slice(&startup_segments.to_le_bytes())?;
     out.try_extend_from_slice(&total_raw_bytes.to_le_bytes())?;
     push_padded_64(out, meta.toolchain)?;
     push_padded_64(out, meta.target)?;
@@ -321,6 +357,18 @@ pub fn pack_store_bundle<A: Allocator + Copy>(
     })
 }
 
+fn segment_order_invalid(
+    startup_segments: u32,
+    mut prior: impl DoubleEndedIterator<Item = ContentId>,
+    digest: ContentId,
+) -> bool {
+    if startup_segments == 0 {
+        prior.next_back().is_some_and(|last| last >= digest)
+    } else {
+        prior.any(|seen| seen == digest)
+    }
+}
+
 /// Inspect and validate the 256-byte `BZSB01` header without allocating.
 pub fn inspect_store_bundle(bundle: &[u8]) -> Result<StoreBundleHeader, StoreBundleError> {
     if bundle.len() < BUNDLE_HEADER_LEN {
@@ -334,16 +382,16 @@ pub fn inspect_store_bundle(bundle: &[u8]) -> Result<StoreBundleHeader, StoreBun
         return Err(StoreBundleError::BadMagic { found: found_magic });
     }
     let version = u16::from_le_bytes([bundle[6], bundle[7]]);
-    if version != BUNDLE_VERSION {
+    if version != BUNDLE_VERSION && version != STARTUP_ORDER_VERSION {
         return Err(StoreBundleError::UnsupportedVersion { found: version, wanted: BUNDLE_VERSION });
     }
     let namespace = Namespace(u64::from_le_bytes([
         bundle[8], bundle[9], bundle[10], bundle[11], bundle[12], bundle[13], bundle[14], bundle[15],
     ]));
     let segment_count = u32::from_le_bytes([bundle[16], bundle[17], bundle[18], bundle[19]]);
-    let reserved = u32::from_le_bytes([bundle[20], bundle[21], bundle[22], bundle[23]]);
-    if reserved != 0 {
-        return Err(StoreBundleError::Malformed { what: "non-zero reserved word in bundle header", at: 20 });
+    let startup_segments = u32::from_le_bytes([bundle[20], bundle[21], bundle[22], bundle[23]]);
+    if startup_segments > segment_count || ((version == BUNDLE_VERSION) != (startup_segments == 0)) {
+        return Err(StoreBundleError::Malformed { what: "invalid startup segment count", at: 20 });
     }
     let total_raw_bytes = u64::from_le_bytes([
         bundle[24], bundle[25], bundle[26], bundle[27], bundle[28], bundle[29], bundle[30], bundle[31],
@@ -359,6 +407,7 @@ pub fn inspect_store_bundle(bundle: &[u8]) -> Result<StoreBundleHeader, StoreBun
         target,
         cfg,
         segment_count,
+        startup_segments,
         total_raw_bytes,
         digest: ContentId(digest),
     })
@@ -424,10 +473,12 @@ pub fn validate_bundle_header(
 
 /// Exact byte length of the leading `BZSB01` header plus segment directory (`256 + count * 52`).
 pub fn bundle_prefix_len(header: &StoreBundleHeader) -> Result<u64, StoreBundleError> {
+    let entry_bytes = u64::try_from(BUNDLE_DIR_ENTRY).unwrap_or(u64::MAX);
+    let header_bytes = u64::try_from(BUNDLE_HEADER_LEN).unwrap_or(u64::MAX);
     let dir_bytes = u64::from(header.segment_count)
-        .checked_mul(BUNDLE_DIR_ENTRY as u64)
+        .checked_mul(entry_bytes)
         .ok_or(StoreBundleError::Malformed { what: "bundle directory size overflow", at: 16 })?;
-    (BUNDLE_HEADER_LEN as u64)
+    header_bytes
         .checked_add(dir_bytes)
         .ok_or(StoreBundleError::Malformed { what: "bundle directory end overflow", at: 16 })
 }
@@ -530,6 +581,9 @@ pub struct RangePullPlan<A: Allocator + Copy> {
 ///
 /// Enforces `limits` BEFORE allocating directory entries. Trailing segment payload bytes in
 /// `prefix_bytes` past `dir_end` are permitted and ignored.
+///
+/// The returned directory entries describe the supplied bytes. For authenticated range pulls,
+/// supply a separately authenticated prefix, such as the exact bytes from a signed manifest.
 pub fn parse_bundle_prefix<A: Allocator + Copy>(
     prefix_bytes: &[u8],
     limits: StoreBundleLimits,
@@ -540,6 +594,9 @@ pub fn parse_bundle_prefix<A: Allocator + Copy>(
 
 /// [`parse_bundle_prefix`] with optional authenticated [`StoreBundleExpect`] enforced at byte 256
 /// BEFORE allocating directory entries.
+///
+/// The digest expectation compares the header's claimed digest. Verifying the bundle-wide
+/// digest requires the complete bundle.
 pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
     prefix_bytes: &[u8],
     expected: Option<StoreBundleExpect<'_>>,
@@ -574,15 +631,15 @@ pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
 
     for i in 0..seg_count {
         let off = BUNDLE_HEADER_LEN + i * BUNDLE_DIR_ENTRY;
+        let at = u64::try_from(off).unwrap_or(u64::MAX);
+        let wire_len_at = at.saturating_add(40);
         let mut dig = [0u8; 32];
         dig.copy_from_slice(&prefix_bytes[off..off + 32]);
         let digest = ContentId(dig);
-        if let Some(prev) = entries.as_slice().last()
-            && prev.digest >= digest
-        {
+        if segment_order_invalid(header.startup_segments, entries.as_slice().iter().map(|entry| entry.digest), digest) {
             return Err(StoreBundleError::Malformed {
-                what: "bundle directory segment digests not strictly ascending",
-                at: off as u64,
+                what: "invalid or duplicate bundle directory segment digest",
+                at,
             });
         }
         let raw_len = u64::from_le_bytes([
@@ -617,7 +674,7 @@ pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
         if wire_len < WIRE_MIN_LEN || wire_len > max_wire_for_raw(raw_len) {
             return Err(StoreBundleError::Malformed {
                 what: "segment wire length out of bounds",
-                at: (off + 40) as u64,
+                at: wire_len_at,
             });
         }
         let _ = usize::try_from(wire_len).map_err(|_| StoreBundleError::TooLarge {
@@ -638,11 +695,11 @@ pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
         }
         let wire_end = wire_cursor.checked_add(wire_len).ok_or(StoreBundleError::Malformed {
             what: "bundle wire size overflow",
-            at: (off + 40) as u64,
+            at: wire_len_at,
         })?;
         let index_u32 = u32::try_from(i).map_err(|_| StoreBundleError::TooLarge {
             what: "bundle segment count",
-            len: i as u64,
+            len: u64::try_from(i).unwrap_or(u64::MAX),
             most: u64::from(u32::MAX),
         })?;
         entries
@@ -834,10 +891,12 @@ pub fn verify_stream_segment<'b, A: Allocator + Copy>(
             at: u64::from(meta.index),
         });
     }
+    let entry_bytes = u64::try_from(ENTRY).unwrap_or(u64::MAX);
+    let footer_bytes = u64::try_from(FOOTER).unwrap_or(u64::MAX);
     let exact_raw_len = desc
         .index_at
-        .checked_add(u64::from(desc.count).saturating_mul(ENTRY as u64))
-        .and_then(|v| v.checked_add(FOOTER as u64))
+        .checked_add(u64::from(desc.count).saturating_mul(entry_bytes))
+        .and_then(|v| v.checked_add(footer_bytes))
         .ok_or(StoreBundleError::Malformed {
             what: "verified segment length overflow",
             at: u64::from(meta.index),
@@ -1096,11 +1155,9 @@ impl<A: Allocator + Copy> StreamBundleDecoder<A> {
         let mut dig = [0u8; 32];
         dig.copy_from_slice(&self.dir_entry_buf[0..32]);
         let digest = ContentId(dig);
-        if let Some(prev) = self.entries.as_slice().last()
-            && prev.digest >= digest
-        {
+        if segment_order_invalid(header.startup_segments, self.entries.as_slice().iter().map(|entry| entry.digest), digest) {
             return Err(StoreBundleError::Malformed {
-                what: "bundle directory segment digests not strictly ascending",
+                what: "invalid or duplicate bundle directory segment digest",
                 at: entry_off,
             });
         }
@@ -1430,11 +1487,9 @@ where
         let mut dig = [0u8; 32];
         dig.copy_from_slice(&bundle[off..off + 32]);
         let digest = ContentId(dig);
-        if let Some(prev) = entries.as_slice().last()
-            && prev.digest >= digest
-        {
+        if segment_order_invalid(header.startup_segments, entries.as_slice().iter().map(|entry| entry.digest), digest) {
             return Err(StoreBundleError::Malformed {
-                what: "bundle directory segment digests not strictly ascending",
+                what: "invalid or duplicate bundle directory segment digest",
                 at: off as u64,
             });
         }
