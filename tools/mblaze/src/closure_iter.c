@@ -1194,6 +1194,7 @@ const char *mb_iter_source_kind_name(MbIterSourceKind kind) {
     case MB_ITER_SRC_STR_CHARS: return "StrChars";
     case MB_ITER_SRC_REPEAT: return "Repeat";
     case MB_ITER_SRC_ONCE: return "Once";
+    case MB_ITER_SRC_CUSTOM: return "Custom";
     }
     return "unknown";
 }
@@ -1248,6 +1249,11 @@ static void ci_free_source(MbIterSource *src) {
     free(src->size_expr);
     free(src->elem_c_type);
     free(src->yield_c_type);
+    free(src->state_c_type);
+    free(src->next_fn_name);
+    free(src->option_c_type);
+    free(src->option_tag);
+    free(src->option_payload);
     memset(src, 0, sizeof(*src));
 }
 
@@ -1612,7 +1618,39 @@ MbCiResult mb_iter_set_once(MbIterPipeline *pipe,
     return ci_ok();
 }
 
-/* -------- Adapter builders -------- */
+MbCiResult mb_iter_set_custom(MbIterPipeline *pipe,
+                              const char *state_c_type, const char *state_expr,
+                              const char *next_fn_name, const char *option_c_type,
+                              const char *option_tag, const char *option_payload,
+                              const char *yield_c_type) {
+    MbIterSource source = {0};
+    if (pipe == NULL || state_c_type == NULL || state_expr == NULL ||
+        next_fn_name == NULL || option_c_type == NULL || option_tag == NULL ||
+        option_payload == NULL || yield_c_type == NULL) {
+        return ci_err(MB_CI_ERR_INVALID_ARG, "Custom source requires state, next and option layout");
+    }
+    source.kind = MB_ITER_SRC_CUSTOM;
+    source.state_c_type = ci_strdup(state_c_type);
+    source.val_expr = ci_strdup(state_expr);
+    source.next_fn_name = ci_strdup(next_fn_name);
+    source.option_c_type = ci_strdup(option_c_type);
+    source.option_tag = ci_strdup(option_tag);
+    source.option_payload = ci_strdup(option_payload);
+    source.yield_c_type = ci_strdup(yield_c_type);
+    if (source.state_c_type == NULL || source.val_expr == NULL || source.next_fn_name == NULL ||
+        source.option_c_type == NULL || source.option_tag == NULL ||
+        source.option_payload == NULL || source.yield_c_type == NULL) {
+        ci_free_source(&source);
+        return ci_err(MB_CI_ERR_OOM, "OOM setting Custom source");
+    }
+    ci_free_source(&pipe->source);
+    pipe->source = source;
+    pipe->validated = false;
+    return ci_ok();
+}
+
+ /* -------- Adapter builders -------- */
+
 
 MbCiResult mb_iter_add_map(MbIterPipeline *pipe,
                            const char *expr_tmpl,
@@ -2334,6 +2372,10 @@ static MbCiResult ci_validate_recursive(MbIterPipeline *pipe, uint32_t depth, bo
         de = true;
         es = true;
         break;
+    case MB_ITER_SRC_CUSTOM:
+        de = false;
+        es = false;
+        break;
     case MB_ITER_SRC_STR_CHARS:
     case MB_ITER_SRC_REPEAT:
         de = true;
@@ -3034,6 +3076,16 @@ static void ci_emit_node_decls(const CiEmitNode *node, MbCiBuf *out, uint32_t in
         mb_ci_buf_puts(out, "bool ");
         ci_put_uid_prefix(out, uid);
         mb_ci_buf_puts(out, "once_done = false;\n");
+        break;
+
+    case MB_ITER_SRC_CUSTOM:
+        mb_ci_buf_put_indent(out, indent);
+        mb_ci_buf_puts(out, src->state_c_type);
+        mb_ci_buf_putc(out, ' ');
+        ci_put_uid_prefix(out, uid);
+        mb_ci_buf_puts(out, "state = ");
+        mb_ci_buf_puts(out, src->val_expr);
+        mb_ci_buf_puts(out, ";\n");
         break;
 
     case MB_ITER_SRC_NONE:
@@ -3960,6 +4012,37 @@ static void ci_emit_source_pull(const CiEmitNode *node,
         mb_ci_buf_puts(out, " = ");
         ci_put_uid_prefix(out, uid);
         mb_ci_buf_puts(out, "once_val;\n");
+        break;
+
+    case MB_ITER_SRC_CUSTOM:
+        mb_ci_buf_put_indent(out, indent);
+        mb_ci_buf_puts(out, src->option_c_type);
+        mb_ci_buf_putc(out, ' ');
+        ci_put_uid_prefix(out, uid);
+        mb_ci_buf_puts(out, "option = ");
+        mb_ci_buf_puts(out, src->next_fn_name);
+        mb_ci_buf_puts(out, "(&");
+        ci_put_uid_prefix(out, uid);
+        mb_ci_buf_puts(out, "state);\n");
+        mb_ci_buf_put_indent(out, indent);
+        mb_ci_buf_puts(out, "if (!");
+        ci_put_uid_prefix(out, uid);
+        mb_ci_buf_puts(out, "option.");
+        mb_ci_buf_puts(out, src->option_tag);
+        mb_ci_buf_puts(out, ") { ");
+        mb_ci_buf_puts(out, on_exhaust);
+        mb_ci_buf_puts(out, " }\n");
+        mb_ci_buf_put_indent(out, indent);
+        if (declare_var) {
+            mb_ci_buf_puts(out, src->yield_c_type);
+            mb_ci_buf_putc(out, ' ');
+        }
+        mb_ci_buf_puts(out, out_var);
+        mb_ci_buf_puts(out, " = ");
+        ci_put_uid_prefix(out, uid);
+        mb_ci_buf_puts(out, "option.");
+        mb_ci_buf_puts(out, src->option_payload);
+        mb_ci_buf_puts(out, ";\n");
         break;
 
     case MB_ITER_SRC_NONE:

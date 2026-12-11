@@ -2393,6 +2393,7 @@ typedef struct MbTsDerefStep {
     MbTyId ty;
     uint32_t deref_steps;
     bool unsized_array;
+    bool can_borrow_mutably;
 } MbTsDerefStep;
 
 static bool mb_ts_trait_in_scope(const MbTsMethodQuery *q, MbStr trait_name) {
@@ -2754,6 +2755,7 @@ MbMethodStatus mb_resolve_method_call(
     size_t step_count = 0u;
     bool hit_deref_cycle = false;
     bool hit_deref_overflow = false;
+    bool can_borrow_mutably = true;
     MbTyId cur;
     size_t i;
     size_t j;
@@ -2800,6 +2802,7 @@ MbMethodStatus mb_resolve_method_call(
         steps[step_count].ty = cur;
         steps[step_count].deref_steps = (uint32_t)step_count;
         steps[step_count].unsized_array = false;
+        steps[step_count].can_borrow_mutably = can_borrow_mutably;
         res.deref_chain[step_count] = cur;
         step_count += 1u;
 
@@ -2809,6 +2812,7 @@ MbMethodStatus mb_resolve_method_call(
         }
         if (ct->kind == MB_TS_TY_REF) {
             /* Built-in reference deref: &T / &mut T -> T */
+            can_borrow_mutably = can_borrow_mutably && ct->is_mut;
             next = mb_ts_deep_resolve(s, ct->inner);
         } else {
             /* Trait Deref::Target projection */
@@ -2820,6 +2824,12 @@ MbMethodStatus mb_resolve_method_call(
             if (ds == MB_SOLVE_OK && pr.resolved_ty != MB_TY_ID_NONE) {
                 mb_ts_commit(s, dsnap);
                 next = mb_ts_deep_resolve(s, pr.resolved_ty);
+                if (can_borrow_mutably) {
+                    MbTsTraitRef mut_goal = { cur, mb_str_from_cstr("DerefMut"), NULL, 0u };
+                    MbTsSnapshot mut_snap = mb_ts_snapshot(s);
+                    can_borrow_mutably = mb_solve_obligation(s, &mut_goal, NULL) == MB_SOLVE_OK;
+                    mb_ts_rollback(s, mut_snap);
+                }
             } else {
                 mb_ts_rollback(s, dsnap);
                 if (ds == MB_SOLVE_CYCLE) {
@@ -2846,6 +2856,7 @@ MbMethodStatus mb_resolve_method_call(
             steps[step_count].ty = slice_ty;
             steps[step_count].deref_steps = steps[step_count - 1u].deref_steps;
             steps[step_count].unsized_array = true;
+            steps[step_count].can_borrow_mutably = steps[step_count - 1u].can_borrow_mutably;
             res.deref_chain[step_count] = slice_ty;
             step_count += 1u;
         }
@@ -2865,7 +2876,8 @@ MbMethodStatus mb_resolve_method_call(
             MbAutoRefKind adj = adj_order[a];
 
             /* Unsized coercion ([T; N] -> [T]) only probes autoref (&[T], &mut [T]) */
-            if (steps[i].unsized_array && adj == MB_AUTOREF_NONE) {
+            if ((steps[i].unsized_array && adj == MB_AUTOREF_NONE) ||
+                (adj == MB_AUTOREF_REF_MUT && !steps[i].can_borrow_mutably)) {
                 continue;
             }
 
