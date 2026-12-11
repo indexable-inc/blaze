@@ -33,7 +33,7 @@ the standard library is part of a compiler.
   from (`pins/toolchain`, `nightly-2026-10-27`). `blaze toolchain` prints the pin
   (`Rust nightly-2026-10-27`) and takes no flags.
 - **Bytes:** the upstream nightly's archives are named with their sha256 in `pins/rust.txt`
-  (written by `harness/toolchain_pins.py`, read at compile time by `crates/blaze-pins`, the one
+  (written by `scripts/src/bin/toolchain_pins.rs`, read at compile time by `crates/blaze-pins`, the one
   Rust reader of `pins/`; [pins/README.md](../pins/README.md)), with its version line,
   `1.101.0-nightly (16d1ffac1 2026-10-26)`.
 - **Where:** v2 downloads none of these bytes. It reads the toolchain as records from the
@@ -66,7 +66,7 @@ libraries, build scripts' `CC`) and the plan to replace it with one hermetic C t
 
 The daily bump workflow was deleted on 2026-11-15 and the legacy Python bump wrappers were
 removed; the pin moves by hand. Update `pins/toolchain` and `pins/rust.txt`
-(`harness/toolchain_pins.py`), re-vendor upstream crates, update `library/` and `library/DIGEST`
+(`scripts/src/bin/toolchain_pins.rs`), re-vendor upstream crates, update `library/` and `library/DIGEST`
 (`scripts-release/src/bin/library_archive.rs`), and regenerate blaze's registry of rustc's lints
 (`crates/blaze-lint-defs/src/rustc.rs`, `scripts/src/bin/lint_table.rs`).
 The gate's `lint_table check` fails a tree whose registry was written from another commit than

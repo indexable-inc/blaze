@@ -1,0 +1,1069 @@
+//! land: lands the current branch on `main` with a verified smoke quote, and waits for it.
+//!
+//! Replaces the deleted Python `.github/scripts/land.py` under Rule 101 (`no-python-dogfood-blaze`)
+//! and Rule 42 (`scripts-take-typed-input`): one strict typed JSON object in, zero `cargo`/`rustc`
+//! (verifies the smoke quote through `blaze run -q -p scripts --bin smoke --`).
+//!
+//!     blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
+//!     blaze run -q -p scripts --bin land -- '{"follow": true}'
+//!     blaze run -q -p scripts --bin land -- '{"follow": 1234}'
+//!     blaze run -q -p scripts --bin land -- selftest
+
+#![forbid(unsafe_code)]
+
+use std::{
+    fmt::Write as _,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+use blaze_script::{
+    Value, exit, expect, fail,
+    input::{self, Fields, Input, InputError},
+    json,
+    pyjson::dumps,
+    run_within, utc_now,
+};
+
+const SCRIPT: &str = "land";
+const REPO: &str = "indexable-inc/blaze";
+const POLL: Duration = Duration::from_secs(20);
+const GIVE_UP: Duration = Duration::from_secs(3 * 3600);
+/// A `gh` call that fails this many times in a row (network, GitHub) ends the waiting.
+const TRIES: u32 = 15;
+const EXIT_PREFIX: &str = "land exit ";
+const LEGACY_EXIT_PREFIX: &str = "land.py exit ";
+/// Ceiling for one `blaze run -q -p scripts --bin smoke -- '{"verify": ...}'` check.
+const VERIFY_TIMEOUT: Duration = Duration::from_secs(900);
+/// Ceiling for one `git` or `gh` CLI call.
+const CMD_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(unix)]
+const KILL_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PR_NUMBER: u64 = 2_147_483_647;
+const SMOKE_RUN: &str =
+    r#"blaze run -q -p scripts --bin smoke -- '{"blaze": "<a release blaze built from this head>", "work": "<an empty directory>"}' > smoke.txt"#;
+const QUOTE_START: &str = "<!-- smoke quote (land writes this) -->";
+const LEGACY_QUOTE_START: &str = "<!-- smoke quote (land.py writes this) -->";
+const QUOTE_END: &str = "<!-- end of the smoke quote -->";
+
+const DOC: &str = r#"land: lands the current branch on main, and waits for it.
+
+    blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
+    blaze run -q -p scripts --bin land -- '{"follow": true}'
+    blaze run -q -p scripts --bin land -- '{"follow": 1234}'
+    blaze run -q -p scripts --bin land -- selftest
+
+The input is one JSON object (inline, the path of a .json file, or `-` for standard input),
+unknown fields refused (rule scripts-take-typed-input):
+
+    what    what the branch does; the pull request is "Merge <branch>: <what>"
+    smoke   the file holding the smoke quote (its first line `blaze-smoke 2`) that
+            scripts/src/bin/smoke.rs printed for a release blaze built from this branch's head
+    wait    follow the waiting until the merge (true); false leaves it running in the background
+    follow  instead of landing: follow the waiting of this branch's pull request (true) or of
+            pull request N (positive integer), starting it again if it is gone
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Follow {
+    No,
+    Branch,
+    Pr(u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    what: String,
+    smoke: String,
+    wait: bool,
+    follow: Follow,
+}
+
+impl Input for Asked {
+    const FIELDS: &'static [&'static str] = &["what", "smoke", "wait", "follow"];
+
+    fn parse(f: &Fields<'_>) -> Result<Self, InputError> {
+        let what = f.str("what", Some(""))?;
+        let smoke = f.str("smoke", Some(""))?;
+        let wait = f.bool("wait", Some(true))?;
+        let follow = match f.get("follow") {
+            None | Some(Value::Bool(false)) => Follow::No,
+            Some(Value::Bool(true)) => Follow::Branch,
+            Some(Value::Int(n)) => match n.as_u64() {
+                Some(num) if num > 0 && num <= MAX_PR_NUMBER => Follow::Pr(num),
+                _ => {
+                    return Err(InputError(format!(
+                        "{} is a positive 32-bit int or bool, not {}",
+                        f.at("follow"),
+                        dumps(&Value::Int(*n))
+                    )));
+                }
+            },
+            Some(other) => {
+                return Err(InputError(format!(
+                    "{} is a bool or positive int, not {}",
+                    f.at("follow"),
+                    dumps(other)
+                )));
+            }
+        };
+        let has_what = !what.is_empty();
+        let has_follow = follow != Follow::No;
+        if has_what == has_follow {
+            return Err(InputError(
+                "give `what` (to land) or `follow` (to follow a waiting), one of the two".to_owned(),
+            ));
+        }
+        Ok(Self { what, smoke, wait, follow })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrState {
+    state: String,
+    mergeable: String,
+    url: String,
+    base_ref_name: String,
+    head_ref_name: String,
+    body: String,
+    head: String,
+    head_tree: String,
+    main: String,
+    merge_commit_oid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequiredCheck {
+    name: String,
+    bucket: String,
+    link: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenPr {
+    number: u64,
+    url: String,
+    body: String,
+    has_auto_merge: bool,
+}
+
+fn write_stdout_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    if out.write_all(line.as_bytes()).is_ok() && out.write_all(b"\n").is_ok() {
+        match out.flush() {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn write_stderr_line(line: &str) {
+    let mut err = std::io::stderr().lock();
+    if err.write_all(line.as_bytes()).is_ok() && err.write_all(b"\n").is_ok() {
+        match err.flush() {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    let mut indices = text.char_indices().rev();
+    match indices.nth(max_chars.saturating_sub(1)) {
+        Some((byte_idx, _)) => &text[byte_idx..],
+        None => text,
+    }
+}
+
+fn short_oid(oid: &str) -> &str {
+    match oid.char_indices().nth(10) {
+        Some((byte_idx, _)) => &oid[..byte_idx],
+        None => oid,
+    }
+}
+
+fn run_cmd(argv: &[&str], cwd: &Path) -> Result<(i32, String, String), String> {
+    match run_within(argv, cwd, CMD_TIMEOUT)? {
+        Some(ran) => Ok((ran.status, ran.out(), ran.err())),
+        None => Err(format!("`{}` timed out after {} s", argv.join(" "), CMD_TIMEOUT.as_secs())),
+    }
+}
+
+fn run_checked(argv: &[&str], cwd: &Path) -> String {
+    match run_cmd(argv, cwd) {
+        Ok((0, out, _)) => out.trim().to_owned(),
+        Ok((_, out, err)) => {
+            let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+            fail(SCRIPT, &format!("{} failed:\n{detail}", argv.join(" ")))
+        }
+        Err(why) => fail(SCRIPT, &why),
+    }
+}
+
+fn gh(args: &[&str], cwd: &Path) -> Result<String, String> {
+    let mut argv = Vec::with_capacity(args.len() + 1);
+    argv.push("gh");
+    argv.extend_from_slice(args);
+    let (status, out, err) = run_cmd(&argv, cwd)?;
+    if status != 0 {
+        let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+        return Err(detail.to_owned());
+    }
+    Ok(out.trim().to_owned())
+}
+
+fn get_map_field<'a>(map: &'a blaze_script::Map, field: &str) -> Result<&'a blaze_script::Map, String> {
+    map.get(field)
+        .and_then(|v| match v {
+            Value::Map(inner) => Some(inner),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing JSON object field `{field}`"))
+}
+
+fn get_map<'a>(val: &'a Value, field: &str) -> Result<&'a blaze_script::Map, String> {
+    let Value::Map(map) = val else {
+        return Err(format!("expected JSON object at `{field}`"));
+    };
+    get_map_field(map, field)
+}
+
+fn get_str<'a>(map: &'a blaze_script::Map, field: &str) -> Result<&'a str, String> {
+    map.get(field)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing JSON string field `{field}`"))
+}
+
+fn get_opt_str<'a>(map: &'a blaze_script::Map, field: &str) -> &'a str {
+    map.get(field)
+        .and_then(|v| match v {
+            Value::Text(s) => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
+fn get_u64(map: &blaze_script::Map, field: &str) -> Result<u64, String> {
+    map.get(field)
+        .and_then(|v| match v {
+            Value::Int(n) => n.as_u64(),
+            _ => None,
+        })
+        .ok_or_else(|| format!("missing JSON integer field `{field}`"))
+}
+
+fn parse_pr_state(text: &str) -> Result<PrState, String> {
+    let root = json::parse(text).map_err(|e| format!("invalid GraphQL JSON: {e}"))?;
+    let data = get_map(&root, "data")?;
+    let repo = get_map_field(data, "repository")?;
+    let main_ref = get_map_field(repo, "main")?;
+    let main_target = get_map_field(main_ref, "target")?;
+    let main_oid = get_str(main_target, "oid")?.to_owned();
+
+    let pr = get_map_field(repo, "pullRequest")?;
+    let commits = get_map_field(pr, "commits")?;
+    let nodes = match commits.get("nodes") {
+        Some(Value::List(list)) if !list.is_empty() => list,
+        _ => return Err("pull request has no commits".to_owned()),
+    };
+    let head_commit = get_map(&nodes[0], "commit")?;
+    let head_oid = get_str(head_commit, "oid")?.to_owned();
+    let head_tree_map = get_map_field(head_commit, "tree")?;
+    let head_tree = get_str(head_tree_map, "oid")?.to_owned();
+
+    let merge_commit_oid = match pr.get("mergeCommit") {
+        Some(Value::Map(mc)) => mc.get("oid").and_then(|v| match v {
+            Value::Text(s) => Some(s.as_str().to_owned()),
+            _ => None,
+        }),
+        _ => None,
+    };
+
+    Ok(PrState {
+        state: get_str(pr, "state")?.to_owned(),
+        mergeable: get_opt_str(pr, "mergeable").to_owned(),
+        url: get_str(pr, "url")?.to_owned(),
+        base_ref_name: get_opt_str(pr, "baseRefName").to_owned(),
+        head_ref_name: get_str(pr, "headRefName")?.to_owned(),
+        body: get_opt_str(pr, "body").to_owned(),
+        head: head_oid,
+        head_tree,
+        main: main_oid,
+        merge_commit_oid,
+    })
+}
+
+fn pr_state(number: u64, cwd: &Path) -> Result<PrState, String> {
+    let query = concat!(
+        r#"query($number: Int!) { repository(owner: "indexable-inc", name: "blaze") {"#,
+        r#"  main: ref(qualifiedName: "refs/heads/main") { target { oid } }"#,
+        r#"  pullRequest(number: $number) { state mergeable url baseRefName headRefName body"#,
+        r#"    autoMergeRequest { enabledAt } mergeCommit { oid }"#,
+        r#"    commits(last: 1) { nodes { commit { oid tree { oid } } } } } } }"#,
+    );
+    let q_arg = format!("query={query}");
+    let n_arg = format!("number={number}");
+    let out = gh(&["api", "graphql", "-f", &q_arg, "-F", &n_arg], cwd)?;
+    parse_pr_state(&out)
+}
+
+fn parse_required_checks(text: &str) -> Result<Vec<RequiredCheck>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parsed = json::parse(trimmed).map_err(|e| format!("invalid required-checks JSON: {e}"))?;
+    let Value::List(items) = parsed else {
+        return Err("required-checks response is not a JSON array".to_owned());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        let Value::Map(map) = item else {
+            return Err("required-checks entry is not a JSON object".to_owned());
+        };
+        out.push(RequiredCheck {
+            name: get_opt_str(map, "name").to_owned(),
+            bucket: get_opt_str(map, "bucket").to_owned(),
+            link: get_opt_str(map, "link").to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+fn required_checks(number: u64, cwd: &Path) -> Result<Vec<RequiredCheck>, String> {
+    let num = number.to_string();
+    // `gh pr checks` exits non-zero while checks fail (1) or are pending (8), while still printing
+    // the JSON list to stdout; any transport/CLI error prints non-JSON or empty stdout with stderr.
+    let (status, out, err) =
+        run_cmd(&["gh", "pr", "checks", &num, "--repo", REPO, "--required", "--json", "name,bucket,link"], cwd)?;
+    if status != 0 && out.trim().is_empty() {
+        let detail = err.trim();
+        let why = if detail.is_empty() { "no output" } else { detail };
+        return Err(format!("gh pr checks exited {status}: {why}"));
+    }
+    parse_required_checks(&out)
+}
+
+fn refusal(why: &str) -> String {
+    format!(
+        "{SCRIPT}: refused: {why}\n\
+         \x20\x20A merge carries the smoke quote of a release blaze built from its exact tree (rule proof-before-merge);\n\
+         \x20\x20admin merges need the smoke quote too: rule 68. No flag skips it.\n\
+         \x20\x20Run on the Mac or build VM: {SMOKE_RUN}\n\
+         \x20\x20then: blaze run -q -p scripts --bin land -- '{{\"what\": \"...\", \"smoke\": \"smoke.txt\"}}'"
+    )
+}
+
+/// Returns `None` when `quote` holds a smoke quote of `tree` whose verdict is `ok`,
+/// else `Some(why)` as `scripts/src/bin/smoke.rs` reports it.
+fn quote_refusal(quote: &str, tree: &str, cwd: &Path) -> Option<String> {
+    let payload = json::object([(
+        "verify",
+        json::object([("quote", json::text(quote)), ("tree", json::text(tree))]),
+    )]);
+    let asked = json::to_string(&payload);
+    let argv = ["blaze", "run", "-q", "-p", "scripts", "--bin", "smoke", "--", &asked];
+    let ran = match run_within(&argv, cwd, VERIFY_TIMEOUT) {
+        Ok(Some(ran)) => ran,
+        Ok(None) => return Some(format!("`smoke` did not answer within {} s", VERIFY_TIMEOUT.as_secs())),
+        Err(why) => return Some(format!("`smoke` could not run: {why}")),
+    };
+    let out = ran.out();
+    let last_line = out.trim().lines().last();
+    if ran.status == 0 && last_line == Some("ok") {
+        return None;
+    }
+    match (ran.status, last_line) {
+        (1, Some(line)) => return Some(line.to_owned()),
+        _ => {}
+    }
+    let err = ran.err();
+    let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+    Some(format!("`smoke` exited {}: {}", ran.status, tail_chars(detail, 2000)))
+}
+
+/// Replaces the smoke section in `body` with `quote`, or appends a new section.
+fn with_quote(body: &str, quote: &str) -> String {
+    let section = format!("{QUOTE_START}\n```\n{}\n```\n{QUOTE_END}", quote.trim());
+    for marker in [QUOTE_START, LEGACY_QUOTE_START] {
+        let Some((before, rest)) = body.split_once(marker) else { continue };
+        let Some((_, after)) = rest.split_once(QUOTE_END) else { continue };
+        return format!("{before}{section}{after}");
+    }
+    format!("{}\n\n{section}\n", body.trim_end())
+}
+
+fn common_checkout_root(common_git_dir: &Path, fallback: &Path) -> PathBuf {
+    match (common_git_dir.file_name().and_then(|n| n.to_str()), common_git_dir.parent()) {
+        (Some(".git"), Some(parent)) => parent.to_path_buf(),
+        _ => fallback.to_path_buf(),
+    }
+}
+
+fn waiter_files(number: u64, cwd: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let raw_common = run_checked(&["git", "rev-parse", "--git-common-dir"], cwd);
+    let common_path = PathBuf::from(&raw_common);
+    let common_abs = if common_path.is_absolute() {
+        common_path
+    } else {
+        cwd.join(common_path)
+    };
+    let common = fs::canonicalize(&common_abs).unwrap_or(common_abs);
+    let work_root = if cwd.join("scripts/src/bin/land.rs").is_file() {
+        fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
+    } else {
+        common_checkout_root(&common, cwd)
+    };
+    let dir = common.join("land");
+    if let Err(e) = fs::create_dir_all(&dir) {
+        fail(SCRIPT, &format!("could not create {}: {e}", dir.display()));
+    }
+    (dir.join(format!("pr-{number}.log")), dir.join(format!("pr-{number}.pid")), work_root)
+}
+
+fn alive(pid_file: &Path, cwd: &Path) -> Option<u32> {
+    let text = fs::read_to_string(pid_file).ok()?;
+    let pid: u32 = text.trim().parse().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        let pid_str = pid.to_string();
+        match run_within(&["kill", "-0", &pid_str], cwd, KILL_TIMEOUT) {
+            Ok(Some(ran)) if ran.status == 0 => Some(pid),
+            _ => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = cwd;
+        None
+    }
+}
+
+fn detach(number: u64, log_path: &Path, pid_path: &Path, work_root: &Path) {
+    let num = number.to_string();
+    let log_str = log_path.to_string_lossy();
+    #[cfg(unix)]
+    {
+        // `nohup` ignores SIGHUP, `&` backgrounds the waiter, and `run_within` reaps the
+        // short-lived `sh` parent immediately so the waiter is reparented cleanly with zero
+        // zombie processes and zero `unsafe`. Invokes via `blaze run` so JIT runs work too.
+        let launcher = r#"log="$1"; shift; nohup "$@" </dev/null >>"$log" 2>&1 & printf '%s\n' "$!""#;
+        let argv = [
+            "sh",
+            "-c",
+            launcher,
+            "land-detach",
+            log_str.as_ref(),
+            "blaze",
+            "run",
+            "-q",
+            "-p",
+            "scripts",
+            "--bin",
+            "land",
+            "--",
+            "--waiter",
+            &num,
+        ];
+        let ran = match run_within(&argv, work_root, CMD_TIMEOUT) {
+            Ok(Some(ran)) if ran.status == 0 => ran,
+            Ok(Some(ran)) => {
+                let err = ran.err();
+                let out = ran.out();
+                let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                fail(SCRIPT, &format!("could not spawn waiter for PR #{number}: {detail}"));
+            }
+            Ok(None) => fail(SCRIPT, &format!("timed out spawning waiter for PR #{number}")),
+            Err(why) => fail(SCRIPT, &format!("could not spawn waiter for PR #{number}: {why}")),
+        };
+        let pid_text = ran.out();
+        let pid_trimmed = pid_text.trim();
+        if pid_trimmed.parse::<u32>().ok().filter(|&p| p > 0).is_none() {
+            fail(SCRIPT, &format!("waiter launcher returned invalid PID `{pid_trimmed}`"));
+        }
+        if let Err(e) = fs::write(pid_path, pid_trimmed) {
+            fail(SCRIPT, &format!("could not write {}: {e}", pid_path.display()));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (num, log_str, pid_path, work_root);
+        fail(SCRIPT, "background detached waiter is supported on Unix hosts only");
+    }
+}
+
+fn has_exit_marker(text: &str) -> bool {
+    text.lines().any(|line| line.starts_with(EXIT_PREFIX) || line.starts_with(LEGACY_EXIT_PREFIX))
+}
+
+fn parse_exit_marker(line: &str) -> Option<i32> {
+    let rest = line.strip_prefix(EXIT_PREFIX).or_else(|| line.strip_prefix(LEGACY_EXIT_PREFIX))?;
+    rest.trim().parse::<i32>().ok()
+}
+
+fn start_waiter(number: u64, cwd: &Path) -> (PathBuf, PathBuf) {
+    let (log_path, pid_path, work_root) = waiter_files(number, cwd);
+    if alive(&pid_path, cwd).is_none() {
+        if fs::read_to_string(&log_path).is_ok_and(|prev| has_exit_marker(&prev)) {
+            let mut old_name = log_path.as_os_str().to_os_string();
+            old_name.push(".old");
+            let old_path = PathBuf::from(old_name);
+            if let Err(e) = fs::rename(&log_path, &old_path) {
+                fail(SCRIPT, &format!("could not rotate {}: {e}", log_path.display()));
+            }
+        }
+        detach(number, &log_path, &pid_path, &work_root);
+    }
+    (log_path, pid_path)
+}
+
+fn follow_waiter(number: u64, cwd: &Path) -> ! {
+    let (log_path, pid_path) = start_waiter(number, cwd);
+    write_stdout_line(&format!(
+        "{SCRIPT}: waiting in the background; log {} (blaze run -q -p scripts --bin land -- '{{\"follow\": {number}}}' follows it again)",
+        log_path.display()
+    ));
+    let mut position = 0usize;
+    let mut idle = 0u32;
+    loop {
+        let text = fs::read_to_string(&log_path).unwrap_or_default();
+        let tail = if position <= text.len() && text.is_char_boundary(position) {
+            &text[position..]
+        } else {
+            position = 0;
+            text.as_str()
+        };
+        // Only consume complete newline-terminated lines so a partial exit marker is never split.
+        let complete_len = tail.rfind('\n').map_or(0, |idx| idx + 1);
+        let complete = &tail[..complete_len];
+        position += complete_len;
+        let had_new = !complete.is_empty();
+        for line in complete.lines() {
+            if let Some(code) = parse_exit_marker(line) {
+                exit(code);
+            }
+            write_stdout_line(line);
+        }
+        if !had_new && alive(&pid_path, cwd).is_none() {
+            idle += 1;
+            if idle >= 3 {
+                // Flush any trailing unterminated line before failing.
+                let remainder = &tail[complete_len..];
+                if let Some(code) = parse_exit_marker(remainder) {
+                    exit(code);
+                }
+                if !remainder.is_empty() {
+                    write_stdout_line(remainder);
+                }
+                fail(
+                    SCRIPT,
+                    &format!(
+                        "the waiting process ended without an outcome; see {}, then blaze run -q -p scripts --bin land -- '{{\"follow\": {number}}}'",
+                        log_path.display()
+                    ),
+                );
+            }
+        } else {
+            idle = 0;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn wait_for_merge(number: u64, cwd: &Path) -> ! {
+    let say = |line: &str| {
+        write_stdout_line(&format!("{} {line}", utc_now()));
+    };
+    let end = |code: i32, line: &str| -> ! {
+        say(line);
+        write_stdout_line(&format!("{EXIT_PREFIX}{code}"));
+        exit(code)
+    };
+
+    let mut said: Option<&str> = None;
+    let mut asked = 0u32;
+    let mut failures = 0u32;
+    let start = Instant::now();
+    let num = number.to_string();
+
+    while start.elapsed() < GIVE_UP {
+        let pr = match pr_state(number, cwd) {
+            Ok(pr) => pr,
+            Err(why) => {
+                failures += 1;
+                if failures >= TRIES {
+                    end(1, &format!("{SCRIPT}: gh failed {TRIES} times in a row, last: {why}"));
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+        };
+        if pr.state == "MERGED" {
+            let oid = pr.merge_commit_oid.as_deref().map(short_oid).unwrap_or("unknown");
+            end(0, &format!("merged: main is at {oid} or after it"));
+        }
+        if pr.state == "CLOSED" {
+            end(1, &format!("{SCRIPT}: {} was closed", pr.url));
+        }
+        if !pr.base_ref_name.is_empty() && pr.base_ref_name != "main" {
+            end(
+                1,
+                &format!(
+                    "{SCRIPT}: {} targets `{}` instead of `main`; refusing to merge",
+                    pr.url, pr.base_ref_name
+                ),
+            );
+        }
+        if asked > 0 {
+            failures = 0;
+            asked += 1;
+            if asked > 3 {
+                end(1, &format!("{SCRIPT}: {} was merged by `gh pr merge` and is still open; see it", pr.url));
+            }
+            thread::sleep(POLL);
+            continue;
+        }
+        if pr.mergeable == "CONFLICTING" {
+            end(
+                1,
+                &format!(
+                    "{SCRIPT}: {} conflicts with main: merge origin/main into it, smoke it again, then run land again",
+                    pr.head_ref_name
+                ),
+            );
+        }
+        let checks = match required_checks(number, cwd) {
+            Ok(checks) => {
+                failures = 0;
+                checks
+            }
+            Err(why) => {
+                failures += 1;
+                if failures >= TRIES {
+                    end(1, &format!("{SCRIPT}: gh pr checks failed {TRIES} times in a row, last: {why}"));
+                }
+                thread::sleep(POLL);
+                continue;
+            }
+        };
+        let failed: Vec<&RequiredCheck> = checks.iter().filter(|c| c.bucket == "fail").collect();
+        if !failed.is_empty() {
+            let mut msg = String::from("land: the pull request's checks failed, so it did not merge:");
+            for c in failed {
+                match write!(msg, "\n  {}: {}", c.name, c.link) {
+                    Ok(()) | Err(_) => {}
+                }
+            }
+            end(1, &msg);
+        }
+        if !checks.is_empty() && checks.iter().all(|c| c.bucket == "pass" || c.bucket == "skipping") {
+            let check_behind = |main_oid: &str, head_oid: &str| {
+                let compare_path = format!("repos/{REPO}/compare/{main_oid}...{head_oid}");
+                gh(&["api", &compare_path, "--jq", ".behind_by"], cwd)
+                    .and_then(|out| out.parse::<u64>().map_err(|e| format!("bad behind_by `{out}`: {e}")))
+            };
+            let behind = match check_behind(&pr.main, &pr.head) {
+                Ok(n) => n,
+                Err(why) => end(1, &format!("{SCRIPT}: could not compare {} with main: {why}", pr.head_ref_name)),
+            };
+            if behind > 0 {
+                end(
+                    1,
+                    &refusal(&format!(
+                        "main moved {behind} commit(s) past {}'s head after its smoke, so the merge's tree is not the quote's: git merge origin/main, build a release blaze of it, run the smoke on it, then land again",
+                        pr.head_ref_name
+                    )),
+                );
+            }
+            if let Some(why) = quote_refusal(&pr.body, &pr.head_tree, cwd) {
+                end(
+                    1,
+                    &refusal(&format!("the pull request's smoke quote, for head {}: {why}", short_oid(&pr.head))),
+                );
+            }
+            // Re-sample main right after quote verification (which can take minutes) to narrow the race.
+            let latest_pr = match pr_state(number, cwd) {
+                Ok(latest) => latest,
+                Err(why) => end(1, &format!("{SCRIPT}: could not re-read PR #{number} before merge: {why}")),
+            };
+            if latest_pr.state != "OPEN" {
+                end(1, &refusal(&format!("pull request #{number} is now {}; not merging", latest_pr.state)));
+            }
+            if latest_pr.base_ref_name != "main" {
+                end(
+                    1,
+                    &refusal(&format!(
+                        "pull request #{number} was retargeted to `{}` during smoke verification; refusing to merge",
+                        latest_pr.base_ref_name
+                    )),
+                );
+            }
+            if latest_pr.head != pr.head {
+                end(1, &refusal("pull request head changed during smoke verification; re-run land"));
+            }
+            let behind_after = match check_behind(&latest_pr.main, &latest_pr.head) {
+                Ok(n) => n,
+                Err(why) => end(1, &format!("{SCRIPT}: could not re-compare {} with main: {why}", pr.head_ref_name)),
+            };
+            if behind_after > 0 {
+                end(
+                    1,
+                    &refusal(&format!(
+                        "main moved {behind_after} commit(s) past {}'s head during smoke verification: git merge origin/main, build a release blaze of it, run the smoke on it, then land again",
+                        pr.head_ref_name
+                    )),
+                );
+            }
+            match run_cmd(&["gh", "pr", "merge", &num, "--repo", REPO, "--merge", "--match-head-commit", &pr.head], cwd) {
+                Ok((0, _, _)) => {}
+                Ok((_, out, err)) => {
+                    let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                    end(1, &format!("{SCRIPT}: gh pr merge failed:\n{detail}"));
+                }
+                Err(why) => end(1, &format!("{SCRIPT}: gh pr merge failed:\n{why}")),
+            }
+            say(&format!("checks passed and the smoke quote holds for {}: merged", short_oid(&pr.head)));
+            asked = 1;
+            continue;
+        }
+        let now = "waiting for the pull request's checks";
+        if said != Some(now) {
+            say(now);
+            said = Some(now);
+        }
+        thread::sleep(POLL);
+    }
+    end(
+        1,
+        &format!("{SCRIPT}: gave up waiting after {} hours; pull request #{number} did not merge", GIVE_UP.as_secs() / 3600),
+    );
+}
+
+fn parse_first_pr_number(text: &str) -> Result<Option<u64>, String> {
+    let parsed = json::parse(text).map_err(|e| format!("invalid PR list JSON: {e}"))?;
+    let Value::List(list) = parsed else {
+        return Err("PR list response is not a JSON array".to_owned());
+    };
+    let Some(first) = list.first() else {
+        return Ok(None);
+    };
+    let Value::Map(map) = first else {
+        return Err("PR list entry is not a JSON object".to_owned());
+    };
+    Ok(Some(get_u64(map, "number")?))
+}
+
+fn parse_open_pr(text: &str) -> Result<Option<OpenPr>, String> {
+    let parsed = json::parse(text).map_err(|e| format!("invalid open PR JSON: {e}"))?;
+    let Value::List(list) = parsed else {
+        return Err("open PR response is not a JSON array".to_owned());
+    };
+    let Some(first) = list.first() else {
+        return Ok(None);
+    };
+    let Value::Map(map) = first else {
+        return Err("open PR entry is not a JSON object".to_owned());
+    };
+    let has_auto_merge = matches!(map.get("autoMergeRequest"), Some(Value::Map(_)));
+    Ok(Some(OpenPr {
+        number: get_u64(map, "number")?,
+        url: get_str(map, "url")?.to_owned(),
+        body: get_opt_str(map, "body").to_owned(),
+        has_auto_merge,
+    }))
+}
+
+fn pr_number_from_url(url: &str) -> Result<u64, String> {
+    url.trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .ok_or_else(|| format!("malformed PR URL: `{url}`"))?
+        .parse::<u64>()
+        .map_err(|e| format!("could not parse PR number from `{url}`: {e}"))
+}
+
+fn land_branch(asked: &Asked, cwd: &Path) -> ! {
+    match asked.follow {
+        Follow::Pr(number) => follow_waiter(number, cwd),
+        Follow::Branch => {
+            let branch = run_checked(&["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd);
+            let out = run_checked(
+                &["gh", "pr", "list", "--repo", REPO, "--base", "main", "--head", &branch, "--state", "all", "--limit", "1", "--json", "number"],
+                cwd,
+            );
+            let number = match parse_first_pr_number(&out) {
+                Ok(Some(num)) => num,
+                Ok(None) => fail(SCRIPT, &format!("{branch} has no pull request")),
+                Err(why) => fail(SCRIPT, &why),
+            };
+            follow_waiter(number, cwd)
+        }
+        Follow::No => {}
+    }
+
+    let branch = run_checked(&["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd);
+    if branch == "HEAD" || branch == "main" {
+        fail(SCRIPT, "check out the lane's branch first; main moves only by merged pull requests");
+    }
+    if !run_checked(&["git", "status", "--porcelain", "--untracked-files=no"], cwd).is_empty() {
+        fail(SCRIPT, "commit or drop the changes in the worktree first; only what is committed lands");
+    }
+    let _ = run_checked(&["git", "fetch", "-q", "origin", "main"], cwd);
+    if run_checked(&["git", "rev-list", "origin/main..HEAD"], cwd).is_empty() {
+        fail(SCRIPT, &format!("{branch} has nothing that main does not have"));
+    }
+    match run_cmd(&["git", "merge-base", "--is-ancestor", "origin/main", "HEAD"], cwd) {
+        Ok((0, _, _)) => {}
+        Ok(_) => {
+            write_stderr_line(&refusal(&format!(
+                "{branch} does not contain origin/main, so the merge's tree would be one nothing ran on: git merge origin/main, build a release blaze of the result, run the smoke on it, then land again"
+            )));
+            exit(1);
+        }
+        Err(why) => fail(SCRIPT, &why),
+    }
+    if asked.smoke.is_empty() {
+        write_stderr_line(&refusal("no `smoke` file was given"));
+        exit(1);
+    }
+    let quote = match fs::read_to_string(&asked.smoke) {
+        Ok(text) => text,
+        Err(e) => {
+            write_stderr_line(&refusal(&format!("the smoke file: {e}")));
+            exit(1);
+        }
+    };
+    let head_tree = run_checked(&["git", "rev-parse", "HEAD^{tree}"], cwd);
+    if let Some(why) = quote_refusal(&quote, &head_tree, cwd) {
+        write_stderr_line(&refusal(&format!("{}: {why}", asked.smoke)));
+        exit(1);
+    }
+
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    match run_cmd(&["git", "push", "-q", "-u", "origin", &refspec], cwd) {
+        Ok((0, _, _)) => {}
+        Ok((_, out, err)) => {
+            let detail = if err.trim().is_empty() { out.trim() } else { err.trim() };
+            fail(
+                SCRIPT,
+                &format!("origin's {branch} has commits this one does not (git pull, or push it yourself):\n{detail}"),
+            );
+        }
+        Err(why) => fail(SCRIPT, &why),
+    }
+
+    let open_json = run_checked(
+        &[
+            "gh", "pr", "list", "--repo", REPO, "--base", "main", "--head", &branch, "--state", "open", "--json",
+            "number,url,body,autoMergeRequest",
+        ],
+        cwd,
+    );
+    let (number, url) = match parse_open_pr(&open_json) {
+        Ok(Some(existing)) => {
+            let num = existing.number.to_string();
+            let updated_body = with_quote(&existing.body, &quote);
+            let _ = run_checked(&["gh", "pr", "edit", &num, "--repo", REPO, "--body", &updated_body], cwd);
+            if existing.has_auto_merge {
+                // Disable auto-merge so GitHub cannot merge without the waiter's quote check.
+                let _ = run_checked(&["gh", "pr", "merge", &num, "--repo", REPO, "--disable-auto"], cwd);
+            }
+            (existing.number, existing.url)
+        }
+        Ok(None) => {
+            let log = run_checked(&["git", "log", "--no-merges", "--format=- %s", "origin/main..HEAD"], cwd);
+            let body = with_quote(&log, &quote);
+            let title = format!("Merge {branch}: {}", asked.what);
+            let created_url = run_checked(
+                &["gh", "pr", "create", "--repo", REPO, "--base", "main", "--head", &branch, "--title", &title, "--body", &body],
+                cwd,
+            );
+            let num = match pr_number_from_url(&created_url) {
+                Ok(num) => num,
+                Err(why) => fail(SCRIPT, &why),
+            };
+            (num, created_url)
+        }
+        Err(why) => fail(SCRIPT, &why),
+    };
+
+    write_stdout_line(&url);
+    if !asked.wait {
+        let (log_path, _) = start_waiter(number, cwd);
+        write_stdout_line(&format!(
+            "{SCRIPT}: the waiting merges it once its checks pass; log {} (blaze run -q -p scripts --bin land -- '{{\"follow\": {number}}}' follows it)",
+            log_path.display()
+        ));
+        exit(0);
+    }
+    follow_waiter(number, cwd)
+}
+
+fn selftest() {
+    let land = input::read(r#"{"what": "drop python", "smoke": "smoke.txt"}"#)
+        .and_then(|v| input::of::<Asked>(&v, ""));
+    expect(
+        SCRIPT,
+        land == Ok(Asked {
+            what: "drop python".to_owned(),
+            smoke: "smoke.txt".to_owned(),
+            wait: true,
+            follow: Follow::No,
+        }),
+        "valid land input parses with default wait=true",
+    );
+
+    let follow_branch = input::read(r#"{"follow": true}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(
+        SCRIPT,
+        follow_branch == Ok(Asked {
+            what: String::new(),
+            smoke: String::new(),
+            wait: true,
+            follow: Follow::Branch,
+        }),
+        "follow=true selects current branch",
+    );
+
+    let follow_num = input::read(r#"{"follow": 42}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(
+        SCRIPT,
+        follow_num == Ok(Asked {
+            what: String::new(),
+            smoke: String::new(),
+            wait: true,
+            follow: Follow::Pr(42),
+        }),
+        "follow=<int> selects PR number",
+    );
+
+    let both = input::read(r#"{"what": "x", "follow": true}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(SCRIPT, both.is_err(), "both what and follow refused");
+
+    let neither = input::read(r#"{}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(SCRIPT, neither.is_err(), "neither what nor follow refused");
+
+    let zero_pr = input::read(r#"{"follow": 0}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(SCRIPT, zero_pr.is_err(), "follow=0 refused");
+
+    let unknown = input::read(r#"{"follow": true, "admin": true}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(SCRIPT, unknown.is_err(), "unknown field refused");
+
+    let appended = with_quote("- one commit\n", "blaze-smoke 2\nverdict ok\n");
+    expect(
+        SCRIPT,
+        appended.contains(QUOTE_START) && appended.contains("blaze-smoke 2") && appended.ends_with(&format!("{QUOTE_END}\n")),
+        "with_quote appends smoke section",
+    );
+    let replaced = with_quote(&appended, "blaze-smoke 2\nverdict ok 2\n");
+    expect(
+        SCRIPT,
+        replaced.matches(QUOTE_START).count() == 1 && replaced.contains("verdict ok 2") && !replaced.contains("verdict ok\n"),
+        "with_quote replaces existing smoke section",
+    );
+    let legacy = format!("intro\n{LEGACY_QUOTE_START}\n```\nold\n```\n{QUOTE_END}\ntail");
+    let migrated = with_quote(&legacy, "new");
+    expect(
+        SCRIPT,
+        !migrated.contains(LEGACY_QUOTE_START) && migrated.contains(QUOTE_START) && migrated.contains("new") && migrated.ends_with("tail"),
+        "with_quote upgrades legacy land.py markers in place",
+    );
+
+    expect(SCRIPT, pr_number_from_url("https://github.com/indexable-inc/blaze/pull/3482/") == Ok(3482), "pr_number_from_url parses trailing slash");
+    expect(SCRIPT, parse_exit_marker("land exit 0") == Some(0), "parse_exit_marker parses land exit");
+    expect(SCRIPT, parse_exit_marker("land.py exit 1") == Some(1), "parse_exit_marker parses legacy exit");
+    expect(SCRIPT, short_oid("0123456789abcdef") == "0123456789", "short_oid trims to 10 chars");
+    expect(SCRIPT, tail_chars("abcéfg", 3) == "éfg", "tail_chars respects UTF-8 boundaries");
+
+    let checks = parse_required_checks(r#"[{"name":"ci","bucket":"pass","link":"https://example.com"}]"#);
+    expect(
+        SCRIPT,
+        checks.as_ref().is_ok_and(|c| c.len() == 1 && c[0].bucket == "pass"),
+        "parse_required_checks decodes checks",
+    );
+    expect(SCRIPT, parse_required_checks("not json").is_err(), "parse_required_checks refuses invalid JSON");
+    let huge_pr = input::read(r#"{"follow": 3000000000}"#).and_then(|v| input::of::<Asked>(&v, ""));
+    expect(SCRIPT, huge_pr.is_err(), "follow > i32::MAX refused");
+
+    let graphql = r#"{
+        "data": {
+            "repository": {
+                "main": { "target": { "oid": "1111111111222222222233333333334444444444" } },
+                "pullRequest": {
+                    "state": "OPEN",
+                    "mergeable": "MERGEABLE",
+                    "url": "https://github.com/indexable-inc/blaze/pull/99",
+                    "baseRefName": "main",
+                    "headRefName": "feat/test",
+                    "body": "hello",
+                    "autoMergeRequest": null,
+                    "mergeCommit": null,
+                    "commits": {
+                        "nodes": [{
+                            "commit": {
+                                "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                                "tree": { "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
+                            }
+                        }]
+                    }
+                }
+            }
+        }
+    }"#;
+    let parsed_state = parse_pr_state(graphql);
+    expect(
+        SCRIPT,
+        parsed_state.as_ref().is_ok_and(|s| s.state == "OPEN" && s.head_ref_name == "feat/test" && s.head_tree == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        "parse_pr_state decodes GraphQL response",
+    );
+
+    let open = parse_open_pr(r#"[{"number":99,"url":"https://github.com/indexable-inc/blaze/pull/99","body":"hi","autoMergeRequest":{"enabledAt":"2026-12-10"}}]"#);
+    expect(
+        SCRIPT,
+        open.as_ref().is_ok_and(|p| p.as_ref().is_some_and(|pr| pr.number == 99 && pr.has_auto_merge)),
+        "parse_open_pr decodes open PR and autoMergeRequest",
+    );
+    expect(SCRIPT, parse_first_pr_number(r#"[{"number":77}]"#) == Ok(Some(77)), "parse_first_pr_number decodes PR number");
+    expect(SCRIPT, parse_first_pr_number("[]") == Ok(None), "parse_first_pr_number handles empty array");
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cwd = Path::new(".");
+    match args.as_slice() {
+        [flag, num] if flag == "--waiter" => match num.parse::<u64>() {
+            Ok(number) if number > 0 && number <= MAX_PR_NUMBER => wait_for_merge(number, cwd),
+            _ => fail(SCRIPT, &format!("invalid PR number for --waiter: `{num}`")),
+        },
+        [one] if one == "selftest" => {
+            selftest();
+            write_stdout_line("land selftest: ok");
+        }
+        [one] => {
+            let asked: Asked = input::parse(one, SCRIPT);
+            land_branch(&asked, cwd);
+        }
+        _ => {
+            write_stderr_line(DOC);
+            exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_passes() {
+        selftest();
+    }
+}
