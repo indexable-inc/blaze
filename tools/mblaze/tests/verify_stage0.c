@@ -156,6 +156,12 @@ static const Stage0Case CASES[] = {
         "tests/24_wavei_live_deflate_glob_radix.rs",
         "adler=300286872 crc=3421780262 glob_ok=1 radix_pack=20014547621496\n",
         6
+    },
+    {
+        "25_wavej_live_paths_spin_data_semver_queue",
+        "tests/25_wavej_live_paths_spin_data_semver_queue.rs",
+        "paths=tools/mblaze/src spin_rounds=16 data_pos=1337 semver_lim=1024 qsum=60\n",
+        7
     }
 };
 
@@ -212,7 +218,17 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
      * and `blaze-radix` (`OnceLock` + `&dyn Workers` + const `&dyn Trait`). */
     { "crates/blaze-deflate/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
     { "crates/blaze-glob/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
-    { "crates/blaze-radix/src/lib.rs", "" }
+    { "crates/blaze-radix/src/lib.rs", "" },
+    /* Wave J: +5 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (29/29 total!)
+     * `blaze-paths` (comptime `ConstPath::new`/`join`/`as_str`), `blaze-spin` (POSIX `clock_gettime`/`sched_yield`),
+     * `blaze-data` (39.3K C99 lines: `Value`, JSON Pointer/Path, `using alloc`, `?` `From<AllocFailure>`, `i128` checked math),
+     * `blaze-semver` (SemVer 2.0, `<str as Ord>::cmp`, `Ordering::then_with`, `u8::is_ascii_digit`),
+     * and `blaze-queue` (lock-free `ArrayQueue` + `SegQueue`). */
+    { "crates/blaze-paths/src/lib.rs", "" },
+    { "crates/blaze-spin/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs " },
+    { "crates/blaze-data/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
+    { "crates/blaze-semver/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs --extern blaze_data=crates/blaze-data/src/lib.rs " },
+    { "crates/blaze-queue/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_spin=crates/blaze-spin/src/lib.rs " }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -356,6 +372,20 @@ static bool run_case(
                      "--extern blaze_deflate=crates/blaze-deflate/src/lib.rs "
                      "--extern blaze_glob=crates/blaze-glob/src/lib.rs "
                      "--extern blaze_radix=crates/blaze-radix/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 7) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                     "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                     "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                     "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                     "--extern blaze_paths=crates/blaze-paths/src/lib.rs "
+                     "--extern blaze_spin=crates/blaze-spin/src/lib.rs "
+                     "--extern blaze_data=crates/blaze-data/src/lib.rs "
+                     "--extern blaze_semver=crates/blaze-semver/src/lib.rs "
+                     "--extern blaze_queue=crates/blaze-queue/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -539,10 +569,10 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..I (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..J (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 24/24 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query, blaze-own, blaze-hex, blaze-base64, blaze-zstd, blaze-deflate, blaze-glob, blaze-radix) + 22-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 29/29 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query, blaze-own, blaze-hex, blaze-base64, blaze-zstd, blaze-deflate, blaze-glob, blaze-radix, blaze-paths, blaze-spin, blaze-data, blaze-semver, blaze-queue) + 27-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
     (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + Cargo features + portable core::simd + blaze_sys_c99 PAL + zero-dup extern linkage): VERIFIED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");

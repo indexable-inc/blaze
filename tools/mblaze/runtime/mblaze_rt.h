@@ -70,6 +70,51 @@ static inline MbOrdering mb_str_slice_cmp(MbStrSlice a, MbStrSlice b) {
     return MB_ORD_EQUAL;
 }
 
+static inline MbOrdering mb_bytes_cmp(const uint8_t *ap, size_t al, const uint8_t *bp, size_t bl) {
+    size_t min_len = (al < bl) ? al : bl;
+    if (min_len > 0u) {
+        int c = memcmp(ap, bp, min_len);
+        if (c < 0) { return MB_ORD_LESS; }
+        if (c > 0) { return MB_ORD_GREATER; }
+    }
+    if (al < bl) { return MB_ORD_LESS; }
+    if (al > bl) { return MB_ORD_GREATER; }
+    return MB_ORD_EQUAL;
+}
+
+static inline MbStrSlice mb_char_encode_utf8_str(uint32_t ch, uint8_t *dst, size_t cap) {
+    size_t len = 0u;
+    if (ch <= 0x7Fu) {
+        if (cap < 1u) { mb_bounds_fail(1u, cap, "char::encode_utf8", 0u); }
+        dst[0] = (uint8_t)ch;
+        len = 1u;
+    } else if (ch <= 0x7FFu) {
+        if (cap < 2u) { mb_bounds_fail(2u, cap, "char::encode_utf8", 0u); }
+        dst[0] = (uint8_t)(0xC0u | (ch >> 6u));
+        dst[1] = (uint8_t)(0x80u | (ch & 0x3Fu));
+        len = 2u;
+    } else if (ch <= 0xFFFFu) {
+        if (cap < 3u) { mb_bounds_fail(3u, cap, "char::encode_utf8", 0u); }
+        dst[0] = (uint8_t)(0xE0u | (ch >> 12u));
+        dst[1] = (uint8_t)(0x80u | ((ch >> 6u) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (ch & 0x3Fu));
+        len = 3u;
+    } else {
+        if (cap < 4u) { mb_bounds_fail(4u, cap, "char::encode_utf8", 0u); }
+        dst[0] = (uint8_t)(0xF0u | (ch >> 18u));
+        dst[1] = (uint8_t)(0x80u | ((ch >> 12u) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | ((ch >> 6u) & 0x3Fu));
+        dst[3] = (uint8_t)(0x80u | (ch & 0x3Fu));
+        len = 4u;
+    }
+    {
+        MbStrSlice s;
+        s.ptr = (const char *)dst;
+        s.len = len;
+        return s;
+    }
+}
+
 typedef struct MbSlice_bool { bool *ptr; size_t len; } MbSlice_bool;
 typedef struct MbSliceConst_bool { const bool *ptr; size_t len; } MbSliceConst_bool;
 
