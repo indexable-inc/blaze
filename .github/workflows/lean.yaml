@@ -167,7 +167,7 @@ jobs:
             fi
           }
 
-          echo "=== 1. Build lean/ (all defaultTargets including BlazeSemantics) ==="
+          echo "=== 1. Build lean/ (all defaultTargets including BlazeSemantics, BlazeCrypto & BlazeVerifiedBootstrap) ==="
           core_log="$RUNNER_TEMP/lake-core.log"
           (cd lean && "$lake" build) 2>&1 | tee "$core_log"
           if grep -Eq "declaration uses ['\`]sorry['\`]" "$core_log"; then
@@ -175,11 +175,23 @@ jobs:
             exit 1
           fi
 
-          echo "=== 2. Audit BlazeSemantics kernel axioms ==="
+          echo "=== 2a. Audit BlazeSemantics kernel axioms ==="
           sem_axioms_log="$RUNNER_TEMP/blazesemantics-axioms.log"
           (cd lean && "$lake" env lean BlazeSemantics/Axioms.lean) 2>&1 | tee "$sem_axioms_log"
           sem_expected=$(grep -c '^#print axioms ' lean/BlazeSemantics/Axioms.lean)
           check_axioms_output "BlazeSemantics" "$sem_axioms_log" "$sem_expected"
+
+          echo "=== 2b. Audit BlazeCrypto kernel axioms ==="
+          crypto_axioms_log="$RUNNER_TEMP/blazecrypto-axioms.log"
+          (cd lean && "$lake" env lean BlazeCrypto/Axioms.lean) 2>&1 | tee "$crypto_axioms_log"
+          crypto_expected=$(grep -c '^#print axioms ' lean/BlazeCrypto/Axioms.lean)
+          check_axioms_output "BlazeCrypto" "$crypto_axioms_log" "$crypto_expected"
+
+          echo "=== 2c. Audit BlazeVerifiedBootstrap kernel axioms ==="
+          boot_axioms_log="$RUNNER_TEMP/blazeverifiedbootstrap-axioms.log"
+          (cd lean && "$lake" env lean BlazeVerifiedBootstrap/Axioms.lean) 2>&1 | tee "$boot_axioms_log"
+          boot_expected=$(grep -c '^#print axioms ' lean/BlazeVerifiedBootstrap/Axioms.lean)
+          check_axioms_output "BlazeVerifiedBootstrap" "$boot_axioms_log" "$boot_expected"
 
           echo "=== 3. Audit lean/theorems.json (core) ==="
           run_theorems_json_axioms core lean

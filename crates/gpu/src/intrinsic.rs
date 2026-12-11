@@ -21,28 +21,28 @@ pub(crate) fn device_only(what: &str) -> ! {
     )
 }
 
-/// How fast `v` changes across the quad, in x: Slang's `ddx`.
+/// How fast `v` changes across the quad, in x (screen-space derivative `dfdx`).
 #[inline(never)]
 pub fn dpdx<T: Copy>(v: T) -> T {
     let _ = v;
     device_only("intrinsic::dpdx")
 }
 
-/// How fast `v` changes across the quad, in y: Slang's `ddy`.
+/// How fast `v` changes across the quad, in y (screen-space derivative `dfdy`).
 #[inline(never)]
 pub fn dpdy<T: Copy>(v: T) -> T {
     let _ = v;
     device_only("intrinsic::dpdy")
 }
 
-/// `abs(dpdx(v)) + abs(dpdy(v))`: Slang's `fwidth`.
+/// `abs(dpdx(v)) + abs(dpdy(v))` (screen-space filter width).
 #[inline(never)]
 pub fn fwidth<T: Copy>(v: T) -> T {
     let _ = v;
     device_only("intrinsic::fwidth")
 }
 
-/// Drop this fragment: Slang's `discard`.
+/// Drop this fragment (`discard_fragment()` in MSL, `discard` in WGSL).
 #[inline(never)]
 pub fn discard() -> ! {
     device_only("intrinsic::discard")
@@ -111,14 +111,14 @@ fn sample_mip(tex: &Texture2d, smp: &Sampler, uv: Vec2, level: u32) -> Vec4 {
 }
 
 impl Texture2d {
-    /// The texture filtered at `uv` (0 to 1): Slang's `Sample`. On the device the mip level is
+    /// The texture filtered at `uv` (0 to 1). On the device the mip level is
     /// chosen from the quad's derivatives; on the host it samples mip 0 with `smp`.
     #[inline(never)]
     pub fn sample(&self, smp: &Sampler, uv: Vec2) -> Vec4 {
         self.sample_level(smp, uv, 0.0)
     }
 
-    /// The texture filtered at `uv` at mip `level`: Slang's `SampleLevel`. Supports bilinear and
+    /// The texture filtered at `uv` at explicit mip `level`. Supports bilinear and
     /// trilinear filtering across mip levels on the host.
     #[inline(never)]
     pub fn sample_level(&self, smp: &Sampler, uv: Vec2, level: f32) -> Vec4 {
@@ -144,7 +144,7 @@ impl Texture2d {
         }
     }
 
-    /// The texel at `at` of mip `level`, unfiltered: Slang's `Load`. Out-of-bounds coordinates
+    /// The texel at `at` of mip `level`, unfiltered. Out-of-bounds coordinates
     /// return `Vec4::splat(0.0)`, matching Metal/WGSL/D3D12 robust texel load semantics.
     #[inline(never)]
     pub fn load(&self, at: IVec2, level: u32) -> Vec4 {

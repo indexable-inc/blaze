@@ -1128,7 +1128,17 @@ fn lower_block(
                 let mut assign_pos: Option<(usize, Option<&'static str>)> = None;
                 while cur < f.toks.len && !is_p(f.toks.get(cur), ';') {
                     if assign_pos.is_none() {
-                        if is_p(f.toks.get(cur), '=') && !is_jp(f.toks.get(cur), '=') {
+                        let prev_joint_cmp_or_op = cur > p
+                            && matches!(
+                                f.toks.get(cur - 1),
+                                Some(TokenTree::Punct(prev))
+                                    if prev.spacing() == Spacing::Joint
+                                        && matches!(
+                                            prev.as_char(),
+                                            '=' | '!' | '<' | '>' | '+' | '-' | '*' | '/' | '|' | '&' | '^'
+                                        )
+                            );
+                        if is_p(f.toks.get(cur), '=') && !is_jp(f.toks.get(cur), '=') && !prev_joint_cmp_or_op {
                             assign_pos = Some((cur, None));
                         } else if is_jp(f.toks.get(cur), '+') && is_p(f.toks.get(cur + 1), '=') {
                             assign_pos = Some((cur, Some("Add")));
@@ -1579,13 +1589,13 @@ fn emit_return_stmt<const N: usize>(
                 p_group(&mut init_c, Delimiter::Parenthesis, cargs, span);
                 emit_let_stmt(out, "_out", Some(vs_out), true, init_c, span);
 
-                let ftoks = TokBuf::<256>::from_stream(fg.stream());
+                let ftoks = TokBuf::<512>::from_stream(fg.stream());
                 let mut i = 0usize;
                 while i < ftoks.len {
                     if let Some(TokenTree::Ident(fid)) = ftoks.get(i) {
-                        if is_p(ftoks.get(i + 1), ':') {
-                            let mut fname = SmallStr::<64>::new();
-                            let _ = write!(fname, "{fid}");
+                        let mut fname = SmallStr::<64>::new();
+                        let _ = write!(fname, "{fid}");
+                        if is_p(ftoks.get(i + 1), ':') && !is_jp(ftoks.get(i + 1), ':') {
                             let mut j = i + 2;
                             while j < ftoks.len && !is_p(ftoks.get(j), ',') {
                                 j += 1;
@@ -1594,6 +1604,13 @@ fn emit_return_stmt<const N: usize>(
                             let target = mk_field(mk_var("_out", fid.span()), fname.as_str(), fid.span());
                             emit_assign_stmt(out, target, val, fid.span());
                             i = j + 1;
+                            continue;
+                        }
+                        if i + 1 >= ftoks.len || is_p(ftoks.get(i + 1), ',') {
+                            let val = mk_var(fname.as_str(), fid.span());
+                            let target = mk_field(mk_var("_out", fid.span()), fname.as_str(), fid.span());
+                            emit_assign_stmt(out, target, val, fid.span());
+                            i += 2;
                             continue;
                         }
                     }
@@ -2113,6 +2130,14 @@ fn lower_expr_range<const N: usize>(src: &TokBuf<N>, start: usize, end: usize, r
                         f.push_val(mk_lit_bool(false, sp));
                         f.expect_operand = false;
                         f.pos = cur;
+                    } else if name.as_str() == "FRAC_PI_2" || name.as_str().ends_with("::FRAC_PI_2") {
+                        f.push_val(mk_lit_f32(core::f32::consts::FRAC_PI_2, sp));
+                        f.expect_operand = false;
+                        f.pos = cur;
+                    } else if name.as_str() == "TAU" || name.as_str().ends_with("::TAU") {
+                        f.push_val(mk_lit_f32(core::f32::consts::TAU, sp));
+                        f.expect_operand = false;
+                        f.pos = cur;
                     } else if let Some(TokenTree::Group(cg)) = f.toks.get(cur) {
                         if cg.delimiter() == Delimiter::Parenthesis {
                             let buf = TokBuf::<512>::from_stream(cg.stream());
@@ -2441,7 +2466,12 @@ fn finalize_method(
             mk_buffer_len(name.as_str(), span)
         }
         "read" if argc == 1 => mk_index(obj, take(args, 0), span),
-        "xy" | "zw" | "xyz" | "xz" | "yw" | "xx" | "yy" | "zz" | "ww" => mk_field(obj, method, span),
+        "xy" | "zw" | "xyz" | "xz" | "yw" | "yx" | "xx" | "yy" | "zz" | "ww" => mk_field(obj, method, span),
+        "rgb" if argc == 0 => mk_field(obj, "xyz", span),
+        "as_ivec2" if argc == 0 => mk_cast("IVec2", obj, span),
+        "as_vec2" if argc == 0 => mk_cast("Vec2", obj, span),
+        "is_finite" if argc == 0 => mk_call("isfinite", obj, span),
+        "is_infinite" if argc == 0 => mk_call("isinf", obj, span),
         "sample" if argc == 2 => {
             // `tex.sample(smp, uv)` -> `IrExpr::Sample2d { tex, smp, uv, level: None }`
             let tex_name = extract_var_str(&obj);

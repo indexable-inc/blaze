@@ -1,7 +1,7 @@
 [package]
 name = "harness-native"
 workspace = "../../../apps"
-description = "Native macOS app for the harness: AppKit + Metal, Slang shaders, atlas text, a flecs world of devices and objects (den-native's stack, copied from github.com/andrewgazelka/den)"
+description = "Native macOS app for the harness: AppKit + Metal, Blaze GPU Rust shaders, atlas text, a native blaze-ecs world of devices and objects"
 license = "Apache-2.0"
 publish = false
 
@@ -22,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 # `std`: `ToValue`/`FromValue` for the std `String`/`Vec`/`PathBuf` the app still holds (phase 2 ports them).
 blaze-data = { workspace = true, features = ["std"] }
+blaze-ecs.workspace = true
 blaze-hash.workspace = true
 blaze-json.workspace = true
 blaze-own.workspace = true
@@ -54,8 +55,6 @@ harness-native-ui-draw.workspace = true
 harness-native-ui-prims.workspace = true
 harness-native-ui-view.workspace = true
 harness-native-render.workspace = true
-hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
-hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "pipeline", "script", "script_input", "rest"] }
 harness-vt.workspace = true
 harness-proto.workspace = true
 # Learn, the home: courses, spaced memory and the lesson walk (src/app/learn.rs).

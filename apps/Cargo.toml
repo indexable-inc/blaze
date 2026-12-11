@@ -78,7 +78,6 @@ members = [
     "../crates/intern",
     "../crates/syntax",
     "../crates/syntax-tree",
-    "../site/v0.2/shaders",
     "../tools/astlog/cli",
     "../tools/astlog/core",
     "../tools/astlog/edit-applier",
@@ -252,7 +251,6 @@ debug = false
 incremental = false
 
 [patch.'crates-io']
-rustls = { path = "../vendor/rustls" }
 cef-dll-sys = { path = "../crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
@@ -336,12 +334,12 @@ blaze-term-api = { path = "../crates/blaze-term-api" }
 blaze-text = { path = "../crates/blaze-text" }
 blaze-text-size = { path = "../crates/blaze-text-size" }
 blaze-tiling = { path = "../crates/blaze-tiling" }
+blaze-tls = { path = "../crates/blaze-tls" }
 blaze-toml = { path = "../crates/blaze-toml" }
 blaze-trace = { path = "../crates/blaze-trace" }
 blaze-ui = { path = "../crates/blaze-ui" }
 blaze-unicode = { path = "../crates/blaze-unicode" }
 blaze-units = { path = "../crates/blaze-units" }
-blaze-v02-shaders = { path = "../site/v0.2/shaders" }
 blaze-vim = { path = "../crates/blaze-vim" }
 blaze-vt = { path = "../crates/blaze-vt" }
 block2 = "0.6.2"
@@ -398,9 +396,6 @@ harness-video = { path = "../crates/harness/harness-video" }
 harness-vt = { path = "../crates/harness/harness-vt" }
 hyperion-abi = { path = "../crates/harness/vendor/hyperion-abi" }
 hyperion-api-layouts = { path = "../crates/harness/vendor/hyperion-api-layouts" }
-hyperion-ecs = { path = "../crates/harness/vendor/hyperion-ecs" }
-hyperion-ecs-core = { path = "../crates/harness/vendor/hyperion-ecs-core" }
-hyperion-flecs-c = { path = "../crates/harness/vendor/hyperion-flecs-c" }
 hyperion-layout = { path = "../crates/harness/vendor/hyperion-layout", package = "hyperion-abi-layout" }
 hyperion-manifest-types = { path = "../crates/harness/vendor/hyperion-manifest-types" }
 hyperion-panic = { path = "../crates/harness/vendor/hyperion-panic" }
@@ -442,7 +437,6 @@ read-fonts = "=0.45.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustc_apfloat = "0.2.3"
 rustc_lexer = { path = "../crates/rustc_lexer" }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "blaze-pqc"] }
 syn = "2.0.117"
 syntax = { path = "../crates/syntax", version = "0.0.0" }
 syntax-tree = { path = "../crates/syntax-tree", version = "0.0.0" }

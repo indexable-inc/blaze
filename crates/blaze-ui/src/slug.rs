@@ -767,7 +767,7 @@ fn usize_to_f32(v: usize) -> f32 {
 }
 
 // =============================================================================
-// CPU Reference Port of `den.slang`'s `slug_render` (for unit-test verification)
+// CPU Reference Port of `gpu::slug`'s `slug_render` (for unit-test verification)
 // =============================================================================
 
 #[inline]
@@ -815,7 +815,7 @@ pub fn slug_solve_vert_cpu(p12: [f32; 4], p3: [f32; 2]) -> [f32; 2] {
     [(ay * t1 - by * 2.0) * t1 + p12[1], (ay * t2 - by * 2.0) * t2 + p12[1]]
 }
 
-/// CPU reference implementation of `den.slang::slug_render` — evaluates exact coverage in `[0, 1]`.
+/// CPU reference implementation of `gpu::slug` rendering — evaluates exact coverage in `[0, 1]`.
 pub fn slug_render_cpu(
     curves: &[[f32; 4]],
     bands: &[u32],

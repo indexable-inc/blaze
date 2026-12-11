@@ -288,8 +288,8 @@ typedef struct MbDuration {
 
 static inline MbDuration MbDuration__from_nanos(uint64_t nanos) {
     MbDuration d;
-    d.secs = nanos / 1000000000ULL;
-    d.nanos = (uint32_t)(nanos % 1000000000ULL);
+    d.secs = nanos / UINT64_C(1000000000);
+    d.nanos = (uint32_t)(nanos % UINT64_C(1000000000));
     return d;
 }
 
@@ -301,7 +301,7 @@ static inline MbDuration MbDuration__from_secs(uint64_t secs) {
 }
 
 static inline MbU128 MbDuration__as_nanos(MbDuration d) {
-    MbU128 base = mb_u128_mul_u64(d.secs, 1000000000ULL);
+    MbU128 base = mb_u128_mul_u64(d.secs, UINT64_C(1000000000));
     return mb_u128_add(base, mb_u128_from_u64((uint64_t)d.nanos));
 }
 
@@ -309,6 +309,53 @@ typedef struct MbFmtFormatter {
     FILE *out;
     size_t written;
 } MbFmtFormatter;
+
+typedef struct MbLocation {
+    const char *file;
+    size_t file_len;
+    uint32_t line;
+    uint32_t column;
+} MbLocation;
+
+static inline MbLocation MbLocation__new(const char *file, size_t file_len, uint32_t line, uint32_t col) {
+    MbLocation l;
+    l.file = file;
+    l.file_len = file_len;
+    l.line = line;
+    l.column = col;
+    return l;
+}
+
+static inline uint32_t MbLocation__line(const MbLocation *self) {
+    return (self != NULL) ? self->line : 0u;
+}
+
+static inline uint32_t MbLocation__column(const MbLocation *self) {
+    return (self != NULL) ? self->column : 0u;
+}
+
+typedef struct MbGlobal { uint8_t _zst; } MbGlobal;
+typedef struct AllocError { uint8_t _zst; } AllocError;
+typedef struct MbInfallible { uint8_t _zst; } MbInfallible;
+typedef struct MbFmtError { uint8_t _zst; } MbFmtError;
+typedef struct MbFmtArguments { uint8_t _zst; } MbFmtArguments;
+typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
+typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
+typedef struct MbTypeId { uint64_t hash; } MbTypeId;
+static inline MbTypeId MbTypeId__from_hash(uint64_t h) { MbTypeId t; t.hash = h; return t; }
+typedef struct MbCStr { const char *ptr; size_t len; } MbCStr;
+static inline const char *MbCStr__as_ptr(MbCStr s) { return s.ptr; }
+typedef struct MbSimdMask { uint64_t bits; } MbSimdMask;
+static inline uint64_t MbSimdMask__to_bitmask(MbSimdMask m) { return m.bits; }
+typedef struct MbString {
+    char *ptr;
+    size_t len;
+    size_t cap;
+} MbString;
+typedef struct MbUtf8Chunks {
+    const uint8_t *ptr;
+    size_t len;
+} MbUtf8Chunks;
 
 static inline bool mb_fmt_write_cstr(MbFmtFormatter *f, const char *s, size_t len) {
     if (f != NULL && f->out != NULL && s != NULL && len > 0u) {
@@ -358,40 +405,48 @@ typedef struct MbAtomicU8 { uint8_t val; } MbAtomicU8;
 typedef struct MbAtomicU32 { uint32_t val; } MbAtomicU32;
 typedef struct MbAtomicU64 { uint64_t val; } MbAtomicU64;
 typedef struct MbAtomicUsize { size_t val; } MbAtomicUsize;
+typedef struct MbAtomicIsize { ptrdiff_t val; } MbAtomicIsize;
 typedef struct MbAtomicBool { bool val; } MbAtomicBool;
 
 static inline MbAtomicU8 MbAtomicU8__new(uint8_t v) { MbAtomicU8 a; a.val = v; return a; }
 static inline uint8_t MbAtomicU8__load(const MbAtomicU8 *a) { return a->val; }
-static inline void MbAtomicU8__store(MbAtomicU8 *a, uint8_t v) { a->val = v; }
-static inline uint8_t MbAtomicU8__fetch_add(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = (uint8_t)(o + v); return o; }
-static inline uint8_t MbAtomicU8__fetch_sub(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = (uint8_t)(o - v); return o; }
-static inline uint8_t MbAtomicU8__swap(MbAtomicU8 *a, uint8_t v) { uint8_t o = a->val; a->val = v; return o; }
+static inline void MbAtomicU8__store(const MbAtomicU8 *a, uint8_t v) { ((MbAtomicU8 *)(uintptr_t)a)->val = v; }
+static inline uint8_t MbAtomicU8__fetch_add(const MbAtomicU8 *a, uint8_t v) { MbAtomicU8 *m = (MbAtomicU8 *)(uintptr_t)a; uint8_t o = m->val; m->val = (uint8_t)(o + v); return o; }
+static inline uint8_t MbAtomicU8__fetch_sub(const MbAtomicU8 *a, uint8_t v) { MbAtomicU8 *m = (MbAtomicU8 *)(uintptr_t)a; uint8_t o = m->val; m->val = (uint8_t)(o - v); return o; }
+static inline uint8_t MbAtomicU8__swap(const MbAtomicU8 *a, uint8_t v) { MbAtomicU8 *m = (MbAtomicU8 *)(uintptr_t)a; uint8_t o = m->val; m->val = v; return o; }
 
 static inline MbAtomicU32 MbAtomicU32__new(uint32_t v) { MbAtomicU32 a; a.val = v; return a; }
 static inline uint32_t MbAtomicU32__load(const MbAtomicU32 *a) { return a->val; }
-static inline void MbAtomicU32__store(MbAtomicU32 *a, uint32_t v) { a->val = v; }
-static inline uint32_t MbAtomicU32__fetch_add(MbAtomicU32 *a, uint32_t v) { uint32_t o = a->val; a->val = o + v; return o; }
-static inline uint32_t MbAtomicU32__fetch_sub(MbAtomicU32 *a, uint32_t v) { uint32_t o = a->val; a->val = o - v; return o; }
-static inline uint32_t MbAtomicU32__swap(MbAtomicU32 *a, uint32_t v) { uint32_t o = a->val; a->val = v; return o; }
+static inline void MbAtomicU32__store(const MbAtomicU32 *a, uint32_t v) { ((MbAtomicU32 *)(uintptr_t)a)->val = v; }
+static inline uint32_t MbAtomicU32__fetch_add(const MbAtomicU32 *a, uint32_t v) { MbAtomicU32 *m = (MbAtomicU32 *)(uintptr_t)a; uint32_t o = m->val; m->val = o + v; return o; }
+static inline uint32_t MbAtomicU32__fetch_sub(const MbAtomicU32 *a, uint32_t v) { MbAtomicU32 *m = (MbAtomicU32 *)(uintptr_t)a; uint32_t o = m->val; m->val = o - v; return o; }
+static inline uint32_t MbAtomicU32__swap(const MbAtomicU32 *a, uint32_t v) { MbAtomicU32 *m = (MbAtomicU32 *)(uintptr_t)a; uint32_t o = m->val; m->val = v; return o; }
 
 static inline MbAtomicU64 MbAtomicU64__new(uint64_t v) { MbAtomicU64 a; a.val = v; return a; }
 static inline uint64_t MbAtomicU64__load(const MbAtomicU64 *a) { return a->val; }
-static inline void MbAtomicU64__store(MbAtomicU64 *a, uint64_t v) { a->val = v; }
-static inline uint64_t MbAtomicU64__fetch_add(MbAtomicU64 *a, uint64_t v) { uint64_t o = a->val; a->val = o + v; return o; }
-static inline uint64_t MbAtomicU64__fetch_sub(MbAtomicU64 *a, uint64_t v) { uint64_t o = a->val; a->val = o - v; return o; }
-static inline uint64_t MbAtomicU64__swap(MbAtomicU64 *a, uint64_t v) { uint64_t o = a->val; a->val = v; return o; }
+static inline void MbAtomicU64__store(const MbAtomicU64 *a, uint64_t v) { ((MbAtomicU64 *)(uintptr_t)a)->val = v; }
+static inline uint64_t MbAtomicU64__fetch_add(const MbAtomicU64 *a, uint64_t v) { MbAtomicU64 *m = (MbAtomicU64 *)(uintptr_t)a; uint64_t o = m->val; m->val = o + v; return o; }
+static inline uint64_t MbAtomicU64__fetch_sub(const MbAtomicU64 *a, uint64_t v) { MbAtomicU64 *m = (MbAtomicU64 *)(uintptr_t)a; uint64_t o = m->val; m->val = o - v; return o; }
+static inline uint64_t MbAtomicU64__swap(const MbAtomicU64 *a, uint64_t v) { MbAtomicU64 *m = (MbAtomicU64 *)(uintptr_t)a; uint64_t o = m->val; m->val = v; return o; }
 
 static inline MbAtomicUsize MbAtomicUsize__new(size_t v) { MbAtomicUsize a; a.val = v; return a; }
 static inline size_t MbAtomicUsize__load(const MbAtomicUsize *a) { return a->val; }
-static inline void MbAtomicUsize__store(MbAtomicUsize *a, size_t v) { a->val = v; }
-static inline size_t MbAtomicUsize__fetch_add(MbAtomicUsize *a, size_t v) { size_t o = a->val; a->val = o + v; return o; }
-static inline size_t MbAtomicUsize__fetch_sub(MbAtomicUsize *a, size_t v) { size_t o = a->val; a->val = o - v; return o; }
-static inline size_t MbAtomicUsize__swap(MbAtomicUsize *a, size_t v) { size_t o = a->val; a->val = v; return o; }
+static inline void MbAtomicUsize__store(const MbAtomicUsize *a, size_t v) { ((MbAtomicUsize *)(uintptr_t)a)->val = v; }
+static inline size_t MbAtomicUsize__fetch_add(const MbAtomicUsize *a, size_t v) { MbAtomicUsize *m = (MbAtomicUsize *)(uintptr_t)a; size_t o = m->val; m->val = o + v; return o; }
+static inline size_t MbAtomicUsize__fetch_sub(const MbAtomicUsize *a, size_t v) { MbAtomicUsize *m = (MbAtomicUsize *)(uintptr_t)a; size_t o = m->val; m->val = o - v; return o; }
+static inline size_t MbAtomicUsize__swap(const MbAtomicUsize *a, size_t v) { MbAtomicUsize *m = (MbAtomicUsize *)(uintptr_t)a; size_t o = m->val; m->val = v; return o; }
+
+static inline MbAtomicIsize MbAtomicIsize__new(ptrdiff_t v) { MbAtomicIsize a; a.val = v; return a; }
+static inline ptrdiff_t MbAtomicIsize__load(const MbAtomicIsize *a) { return a->val; }
+static inline void MbAtomicIsize__store(const MbAtomicIsize *a, ptrdiff_t v) { ((MbAtomicIsize *)(uintptr_t)a)->val = v; }
+static inline ptrdiff_t MbAtomicIsize__fetch_add(const MbAtomicIsize *a, ptrdiff_t v) { MbAtomicIsize *m = (MbAtomicIsize *)(uintptr_t)a; ptrdiff_t o = m->val; m->val = o + v; return o; }
+static inline ptrdiff_t MbAtomicIsize__fetch_sub(const MbAtomicIsize *a, ptrdiff_t v) { MbAtomicIsize *m = (MbAtomicIsize *)(uintptr_t)a; ptrdiff_t o = m->val; m->val = o - v; return o; }
+static inline ptrdiff_t MbAtomicIsize__swap(const MbAtomicIsize *a, ptrdiff_t v) { MbAtomicIsize *m = (MbAtomicIsize *)(uintptr_t)a; ptrdiff_t o = m->val; m->val = v; return o; }
 
 static inline MbAtomicBool MbAtomicBool__new(bool v) { MbAtomicBool a; a.val = v; return a; }
 static inline bool MbAtomicBool__load(const MbAtomicBool *a) { return a->val; }
-static inline void MbAtomicBool__store(MbAtomicBool *a, bool v) { a->val = v; }
-static inline bool MbAtomicBool__swap(MbAtomicBool *a, bool v) { bool o = a->val; a->val = v; return o; }
+static inline void MbAtomicBool__store(const MbAtomicBool *a, bool v) { ((MbAtomicBool *)(uintptr_t)a)->val = v; }
+static inline bool MbAtomicBool__swap(const MbAtomicBool *a, bool v) { MbAtomicBool *m = (MbAtomicBool *)(uintptr_t)a; bool o = m->val; m->val = v; return o; }
 
 /* -------------------------------------------------------------------------
  * Strict-aliasing & alignment safe unaligned loads/stores (via memcpy)
@@ -425,6 +480,14 @@ static inline void mb_write_unaligned_u8(void *p, uint8_t v) { memcpy(p, &v, siz
 static inline void mb_write_unaligned_u16(void *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u32(void *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u64(void *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
+
+static inline uint16_t mb_from_le_bytes_u16(const uint8_t b[2]) {
+    return (uint16_t)(((uint16_t)b[0]) | ((uint16_t)b[1] << 8u));
+}
+
+static inline uint16_t mb_from_be_bytes_u16(const uint8_t b[2]) {
+    return (uint16_t)(((uint16_t)b[0] << 8u) | ((uint16_t)b[1]));
+}
 
 static inline uint32_t mb_from_le_bytes_u32(const uint8_t b[4]) {
     return ((uint32_t)b[0]) |
@@ -737,6 +800,75 @@ static inline bool mb_lines_next(MbLines *l, const char **out_ptr, size_t *out_l
     } else {
         l->ptr += l->len;
         l->len = 0u;
+    }
+    return true;
+}
+
+typedef struct MbStrSplitIter {
+    const char *ptr;
+    size_t len;
+    uint8_t delim;
+    bool rev;
+    bool finished;
+} MbStrSplitIter;
+
+static inline MbStrSplitIter mb_str_split_iter(const char *ptr, size_t len, uint8_t delim, bool rev) {
+    MbStrSplitIter s;
+    s.ptr = ptr;
+    s.len = len;
+    s.delim = delim;
+    s.rev = rev;
+    s.finished = false;
+    return s;
+}
+
+static inline bool mb_str_split_iter_next(MbStrSplitIter *s, const char **out_ptr, size_t *out_len) {
+    size_t i;
+    if (s->finished) {
+        return false;
+    }
+    if (!s->rev) {
+        for (i = 0u; i < s->len; i += 1u) {
+            if ((uint8_t)s->ptr[i] == s->delim) {
+                *out_ptr = s->ptr;
+                *out_len = i;
+                s->ptr += i + 1u;
+                s->len -= i + 1u;
+                return true;
+            }
+        }
+        *out_ptr = s->ptr;
+        *out_len = s->len;
+        s->finished = true;
+        return true;
+    } else {
+        i = s->len;
+        while (i > 0u) {
+            i -= 1u;
+            if ((uint8_t)s->ptr[i] == s->delim) {
+                *out_ptr = s->ptr + i + 1u;
+                *out_len = s->len - i - 1u;
+                s->len = i;
+                return true;
+            }
+        }
+        *out_ptr = s->ptr;
+        *out_len = s->len;
+        s->finished = true;
+        return true;
+    }
+}
+
+static inline bool mb_bytes_eq_ignore_ascii_case(const uint8_t *a, size_t a_len,
+                                                 const uint8_t *b, size_t b_len) {
+    size_t i;
+    if (a_len != b_len) { return false; }
+    for (i = 0u; i < a_len; i += 1u) {
+        uint8_t ca = a[i];
+        uint8_t cb = b[i];
+        if (ca >= (uint8_t)'A' && ca <= (uint8_t)'Z') { ca = (uint8_t)(ca + 32u); }
+        if (cb >= (uint8_t)'A' && cb <= (uint8_t)'Z') { cb = (uint8_t)(cb + 32u); }
+        if (ca != cb) { return false; }
     }
     return true;
 }
@@ -1239,6 +1371,11 @@ static inline bool mb_utf8_validate_ex(const uint8_t *ptr,
     if (out_error_len != NULL) { *out_error_len = 0u; }
     return true;
 }
+
+typedef struct MbUtf8Error {
+    size_t valid_up_to;
+    size_t error_len;
+} MbUtf8Error;
 
 static inline bool mb_utf8_validate(const uint8_t *ptr, size_t len) {
     return mb_utf8_validate_ex(ptr, len, NULL, NULL);

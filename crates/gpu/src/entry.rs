@@ -18,7 +18,7 @@ use core::ops::Deref;
 pub enum Stage {
     Vertex,
     Fragment,
-    /// A compute kernel, run by workgroups of `x * y * z` threads (Slang's `numthreads`).
+    /// A compute kernel, run by workgroups of `x * y * z` threads.
     Compute { x: u32, y: u32, z: u32 },
 }
 
@@ -60,11 +60,11 @@ impl ValueTy {
 /// How a varying is carried from the vertex stage's corners to a fragment.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Interp {
-    /// Interpolated with perspective (the default, Slang's unmarked fields).
+    /// Interpolated with perspective (the default for unmarked varying fields).
     Perspective,
-    /// Interpolated in screen space (Slang's `noperspective`).
+    /// Interpolated in screen space (`center_no_perspective` in MSL, `linear` in WGSL).
     Linear,
-    /// The provoking vertex's value (Slang's `nointerpolation`).
+    /// The provoking vertex's value (`flat` in MSL and WGSL).
     Flat,
 }
 
@@ -446,7 +446,7 @@ pub const MAX_TEXTURES: u32 = 31;
 pub const MAX_SAMPLERS: u32 = 16;
 
 /// The slots of one entry point's parameters: each resource the next free index of its table,
-/// in parameter order, counted per entry point (never across a program, as Slang does). A
+/// in parameter order, counted per entry point (never across a whole program). A
 /// signature with more resources than a table holds fails to compile, naming the table.
 pub const fn layout<const N: usize>(names: [&'static str; N], kinds: [Kind; N]) -> [ParamDesc; N] {
     let none = Slot { table: Table::None, index: 0 };

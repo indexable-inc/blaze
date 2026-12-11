@@ -1,6 +1,6 @@
 //! The text caret, den's (den-native ui.rs `Glide`, ui/fields.rs `caret_inst`): one look for every field, text area and
 //! the chat's composer (`ui.caret`'s `CaretLook`, prims.flecs), drawn as a caret panel (pack.rs kind 4) whose blink and
-//! sweep the shader runs (harness.slang), so a resting caret costs no paint pass. What a node keeps between frames is
+//! sweep the shader runs (`harness-native-shaders::harness`), so a resting caret costs no paint pass. What a node keeps between frames is
 //! its [`Glide`]: where the caret was when it last jumped, and when.
 use std::collections::HashMap;
 

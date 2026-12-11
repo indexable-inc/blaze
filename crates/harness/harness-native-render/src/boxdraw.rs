@@ -1,5 +1,5 @@
 //! Block elements, box drawing, braille, sextants and powerline arrows are drawn by the GPU as procedural sprites
-//! (`sprite_fs` in shaders/harness.slang), never from the font, as Ghostty, kitty and wezterm do: a font's versions
+//! (`sprite_fs` in `harness-native-shaders::harness`), never from the font, as Ghostty, kitty and wezterm do: a font's versions
 //! overhang or fall short of the cell, so halves miss each other and rows show seams. This file is only the table from
 //! a code point to its [`Shape`]; the geometry is Ghostty's (src/font/sprite/draw: box.zig, block.zig, braille.zig,
 //! symbols_for_legacy_computing.zig, powerline.zig; github.com/ghostty-org/ghostty, MIT), ported to the shader.

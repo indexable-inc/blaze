@@ -1,7 +1,7 @@
 //! Fastest GitHub & Git wire transports for `bgit`:
 //!
 //! 1. **HTTPS / TLS 1.3 + HTTP/2 (`blaze-h2`, ALPN `h2`)** over a single persistent TCP+TLS
-//!    connection (`rustls` + native OS trust store, 16 MiB stream / 32 MiB conn flow-control
+//!    connection (`blaze-tls` + native OS trust store, 16 MiB stream / 32 MiB conn flow-control
 //!    windows, HPACK-sensitive `Authorization`, `Accept-Encoding: gzip`, redirect following).
 //!    Reuses the exact same TLS 1.3 + HTTP/2 session across `info/refs` → `ls-refs` → `fetch`
 //!    (saving 2 full TCP+TLS handshakes vs naive per-request clients!).
@@ -28,9 +28,9 @@ use blaze_h2::{
     Limits as H2Limits, RequestHead as H2RequestHead,
 };
 use blaze_own::{Alloc, Vec as OwnVec};
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    pki_types::{CertificateDer, ServerName},
+use blaze_tls::{
+    ClientEntropy, RootStore, ServerName, TlsClientConfig, TlsClientConnection, TrustAnchor,
+    X509Error, parse_trust_anchor,
 };
 
 use crate::error::{BgitError, FsOp, SocketOp, fs_err};
@@ -193,18 +193,240 @@ fn parse_http_target(rest: &str, tls: bool) -> io::Result<HttpTarget> {
 // Cached TLS 1.3 ClientConfig (ALPN h2 + http/1.1) & GitHub credential lookup
 // ---------------------------------------------------------------------------
 
-/// The process's TLS client config, built once from the OS trust store. Only a built config is
-/// kept: a failed build is returned to this caller as an error and the next connect builds again
-/// (and fails the same way, naming why); nothing is cached in a stringly error. `alloc` holds the
-/// trust store's DER bytes only while the config is built (`RootCertStore` owns its copies).
-fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<ClientConfig>> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+/// Flat-slab OS root certificate store implementing [`blaze_tls::RootStore`].
+struct OsRootStore {
+    der_bytes: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl OsRootStore {
+    fn empty() -> Self {
+        Self { der_bytes: Vec::new(), ranges: Vec::new() }
+    }
+
+    fn add_der(&mut self, der: &[u8]) -> Result<(), X509Error> {
+        let _validated = parse_trust_anchor(der)?;
+        let start = self.der_bytes.len();
+        self.der_bytes.extend_from_slice(der);
+        let end = self.der_bytes.len();
+        self.ranges.push((start, end));
+        Ok(())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+impl RootStore for OsRootStore {
+    fn anchor_count(&self) -> usize {
+        self.ranges.len()
+    }
+
+    fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
+        let &(start, end) = self.ranges.get(index)?;
+        parse_trust_anchor(&self.der_bytes[start..end]).ok()
+    }
+}
+
+struct BlazeTlsConfig {
+    client: TlsClientConfig,
+    roots: OsRootStore,
+}
+
+/// Blocking `io::Read` + `io::Write` adapter driving native sans-IO [`TlsClientConnection`] over
+/// a [`TcpStream`] with zero third-party TLS dependencies.
+struct BlazeTlsStream {
+    tls: TlsClientConnection,
+    cfg: Arc<BlazeTlsConfig>,
+    sock: TcpStream,
+    peer_close_notify: bool,
+    unread_wire: Vec<u8>,
+    unread_pos: usize,
+}
+
+impl BlazeTlsStream {
+    fn connect(cfg: Arc<BlazeTlsConfig>, host: &str, sock: TcpStream) -> io::Result<Self> {
+        let server_name = ServerName::try_from_str(host).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host `{host}`"))
+        })?;
+        let mut seed = [0u8; 64];
+        blaze_sys::fill_os_random(&mut seed)
+            .map_err(|e| io::Error::other(format!("OS random for TLS handshake: {e}")))?;
+        let now_unix_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|e| io::Error::other(format!("system clock before Unix epoch: {e}")))?
+            .as_secs();
+        let tls = TlsClientConnection::new(
+            &cfg.client,
+            server_name,
+            ClientEntropy::from_seed(seed),
+            now_unix_secs,
+        )
+        .map_err(|e| io::Error::other(format!("blaze-tls client: {e}")))?;
+        let mut stream = Self {
+            tls,
+            cfg,
+            sock,
+            peer_close_notify: false,
+            unread_wire: Vec::new(),
+            unread_pos: 0,
+        };
+        stream.complete_handshake()?;
+        Ok(stream)
+    }
+
+    fn flush_tls_out(&mut self) -> io::Result<()> {
+        while self.tls.wants_write() {
+            let pending = self.tls.pending_write_bytes();
+            let n = self.sock.write(pending)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "TCP socket closed while writing TLS bytes",
+                ));
+            }
+            self.tls.consume_write_bytes(n);
+        }
+        Ok(())
+    }
+
+    fn pump_buffered_tls(&mut self) -> io::Result<bool> {
+        let mut progressed = false;
+        while self.unread_pos < self.unread_wire.len() {
+            let taken = self
+                .tls
+                .read_tls(&self.unread_wire[self.unread_pos..])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("blaze-tls: {e}")))?;
+            if taken == 0 {
+                break;
+            }
+            self.unread_pos += taken;
+            progressed = true;
+            if self.unread_pos == self.unread_wire.len() {
+                self.unread_wire.clear();
+                self.unread_pos = 0;
+            }
+            let state = self
+                .tls
+                .process_new_packets(&self.cfg.roots)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("blaze-tls: {e}")))?;
+            self.flush_tls_out()?;
+            if state.peer_has_closed() {
+                self.peer_close_notify = true;
+                return Ok(true);
+            }
+            if state.plaintext_bytes_to_read() > 0 {
+                return Ok(true);
+            }
+        }
+        let state = self
+            .tls
+            .process_new_packets(&self.cfg.roots)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("blaze-tls: {e}")))?;
+        self.flush_tls_out()?;
+        if state.peer_has_closed() {
+            self.peer_close_notify = true;
+            return Ok(true);
+        }
+        Ok(progressed || state.plaintext_bytes_to_read() > 0)
+    }
+
+    fn read_and_process(&mut self) -> io::Result<bool> {
+        if self.pump_buffered_tls()? {
+            return Ok(true);
+        }
+        let mut wire = [0u8; 16_384];
+        let n = self.sock.read(&mut wire)?;
+        if n == 0 {
+            if self.peer_close_notify {
+                return Ok(false);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TCP EOF received before TLS close_notify",
+            ));
+        }
+        if self.unread_pos > 0 && self.unread_pos < self.unread_wire.len() {
+            self.unread_wire.drain(..self.unread_pos);
+            self.unread_pos = 0;
+        }
+        self.unread_wire.extend_from_slice(&wire[..n]);
+        let _ = self.pump_buffered_tls()?;
+        Ok(true)
+    }
+
+    fn complete_handshake(&mut self) -> io::Result<()> {
+        self.flush_tls_out()?;
+        while self.tls.is_handshaking() {
+            if !self.read_and_process()? || self.peer_close_notify {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF during TLS 1.3 handshake",
+                ));
+            }
+        }
+        self.flush_tls_out()
+    }
+
+    fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.tls.negotiated_alpn()
+    }
+}
+
+impl Read for BlazeTlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let n = self.tls.read_plaintext(buf);
+            if n > 0 {
+                return Ok(n);
+            }
+            if self.peer_close_notify {
+                return Ok(0);
+            }
+            self.flush_tls_out()?;
+            if !self.read_and_process()? {
+                let tail = self.tls.read_plaintext(buf);
+                return Ok(tail);
+            }
+        }
+    }
+}
+
+impl Write for BlazeTlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        self.flush_tls_out()?;
+        let written = self
+            .tls
+            .write_plaintext(buf)
+            .map_err(|e| io::Error::other(format!("blaze-tls write: {e}")))?;
+        // Plaintext is now encrypted into out_wire; retry EINTR or defer flush rather than
+        // returning an error that would cause `write_all` to duplicate plaintext.
+        match self.flush_tls_out() {
+            Ok(()) => Ok(written),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && written > 0 => Ok(written),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_tls_out()?;
+        self.sock.flush()
+    }
+}
+
+/// The process's native `blaze-tls` client config, built once from the OS trust store.
+fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<BlazeTlsConfig>> {
+    static CONFIG: OnceLock<Arc<BlazeTlsConfig>> = OnceLock::new();
     if let Some(cfg) = CONFIG.get() {
         return Ok(Arc::clone(cfg));
     }
-    // Dogfood `blaze_core::trust::system`: zero link-time Security.framework dependency
-    // (`dlopen` only on first HTTPS connect), honors macOS admin/user trust settings and
-    // Linux `SSL_CERT_FILE`/`SSL_CERT_DIR`, never bakes in a static CA list.
     let cert_file = std::env::var_os("SSL_CERT_FILE");
     let cert_dir = std::env::var_os("SSL_CERT_DIR");
     let places = TrustPlaces {
@@ -213,30 +435,26 @@ fn tls_client_config(alloc: Alloc<'_>) -> io::Result<Arc<ClientConfig>> {
     };
     let trust_roots = load_system_trust_roots(places, alloc)
         .map_err(|e| io::Error::other(format!("blaze_core::trust::system: {e}")))?;
-    let mut roots = RootCertStore::empty();
+    let mut roots = OsRootStore::empty();
+    let mut last_err: Option<(usize, X509Error)> = None;
     for (index, der) in trust_roots.each().enumerate() {
-        // A trust root rustls cannot parse is reported, never skipped: a trust store that is
-        // silently smaller than the OS's would turn into "unknown issuer" failures far away.
-        roots
-            .add(CertificateDer::from_slice(der).into_owned())
-            .map_err(|source| BgitError::RootCertificate { index, source })?;
+        if let Err(source) = roots.add_der(der) {
+            last_err = Some((index, source));
+        }
     }
     if roots.is_empty() {
+        if let Some((index, source)) = last_err {
+            return Err(BgitError::RootCertificate { index, source }.into());
+        }
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no OS root CA certificates found for TLS",
         ));
     }
-    // Post-quantum hybrid TLS 1.3 default (`X25519MLKEM768` + 256-bit cipher suites).
-    let provider = Arc::new(rustls::crypto::blaze_pqc::default_provider());
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::other(format!("rustls protocol versions: {e}")))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    // ALPN offers HTTP/2 first; the server picks, and `ensure_connected` records which it chose.
-    cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(cfg))))
+    let mut client = TlsClientConfig::new();
+    let _ = client.alpn.push(b"h2");
+    let _ = client.alpn.push(b"http/1.1");
+    Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(BlazeTlsConfig { client, roots }))))
 }
 
 fn encode_basic_auth(user: &str, pass: &str, alloc: Alloc<'_>) -> String {
@@ -355,11 +573,11 @@ struct HttpReply {
 
 enum LiveConn<'a> {
     H2 {
-        tls: StreamOwned<ClientConnection, TcpStream>,
+        tls: BlazeTlsStream,
         h2: H2Conn<'a>,
         epoch: StdInstant,
     },
-    H1Tls(StreamOwned<ClientConnection, TcpStream>),
+    H1Tls(BlazeTlsStream),
     H1Plain(TcpStream),
 }
 
@@ -438,16 +656,8 @@ impl<'a> SmartHttpSession<'a> {
         }
 
         let cfg = tls_client_config(self.alloc)?;
-        let server_name = ServerName::try_from(self.target.host.clone())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host `{}`", self.target.host)))?;
-        let client = ClientConnection::new(cfg, server_name)
-            .map_err(|e| io::Error::other(format!("rustls client: {e}")))?;
-        let mut tls = StreamOwned::new(client, tcp);
-        // Complete TLS 1.3 handshake upfront so ALPN protocol (`h2` vs `http/1.1`) is known immediately!
-        while tls.conn.is_handshaking() {
-            tls.conn.complete_io(&mut tls.sock)?;
-        }
-        let alpn_h2 = tls.conn.alpn_protocol() == Some(b"h2".as_slice());
+        let tls = BlazeTlsStream::connect(cfg, &self.target.host, tcp)?;
+        let alpn_h2 = tls.alpn_protocol() == Some(b"h2".as_slice());
         if alpn_h2 {
             let limits = H2Limits {
                 stream_window: 16 << 20,
@@ -666,7 +876,7 @@ fn peer_label(sock: &TcpStream) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn h2_exchange(
-    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    tls: &mut BlazeTlsStream,
     h2: &mut H2Conn<'_>,
     epoch: StdInstant,
     method: &str,

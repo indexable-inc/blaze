@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-shaders"
 workspace = "../../../apps"
-description = "The harness renderer's shaders in Rust (docs/future/gpu/shaders.md): shaders/harness.slang and what was shaders/mascot.slang ported function for function, its types shared with the host, its binding table generated from the signatures"
+description = "The harness renderer's shaders in Rust compiled natively by Blaze (`gpu::emit`): harness and mascot passes, host-shared buffer types, and compile-time binding tables"
 license = "Apache-2.0"
 publish = false
 

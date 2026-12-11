@@ -32,7 +32,8 @@ blaze-machine.workspace = true
 blaze-own.workspace = true
 blaze-sha1.workspace = true
 blaze-std.workspace = true
-rustls.workspace = true
+blaze-sys.workspace = true
+blaze-tls.workspace = true
 
 [lints]
 workspace = true

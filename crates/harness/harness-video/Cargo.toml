@@ -1,7 +1,7 @@
 [package]
 name = "harness-video"
 workspace = "../../../apps"
-description = "Renders a video from a flecs scene: the native stack's UI (prims, layout, motion, draw) on a fixed frame clock, a timeline of Cues as data, Metal offscreen, encoded by VideoToolbox (HEVC Main 10, HDR10) into an mp4 by AVAssetWriter"
+description = "Renders a video from a native blaze-ecs scene: the native stack's UI (prims, layout, motion, draw) on a fixed frame clock, a timeline of Cues as data, Metal offscreen, encoded by VideoToolbox (HEVC Main 10, HDR10) into an mp4 by AVAssetWriter"
 license = "Apache-2.0"
 publish = false
 
@@ -36,10 +36,10 @@ harness-native-ui-input.workspace = true
 harness-native-ui-motion.workspace = true
 harness-native-ui-draw-api.workspace = true
 harness-native-ui-draw.workspace = true
+harness-native-ui-look-api.workspace = true
+harness-native-ui-prims.workspace = true
 harness-native-ui-timeline-api.workspace = true
 harness-native-ui-timeline.workspace = true
-hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
-hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "pipeline", "script", "script_input"] }
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["testing"] }

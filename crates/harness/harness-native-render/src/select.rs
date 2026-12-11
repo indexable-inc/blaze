@@ -15,7 +15,7 @@ use crate::paint::{panel_from, rgba, snap_rect};
 /// The scene prefab every selection draws from.
 pub const LOOK: &str = "ui::selection";
 
-/// The panel kind (harness.slang `panel_shade`) that draws a copy's light over a selection plate.
+/// The panel kind (`harness-native-shaders::harness::panel_shade`) that draws a copy's light over a selection plate.
 const LIGHT_KIND: f32 = 5.0;
 
 /// One row of a selection: a rectangle in points (`x0..x1` across, `y0..y1` down).
@@ -265,7 +265,7 @@ pub fn emit(d: &mut Draw, plates: &[Plate], look: &Look, colour: [f32; 4], pulse
         pi.fx2[3] = f32::from(p.square);
         d.panel(pi);
         if let Some(l) = pulse.light {
-            // The light (harness.slang's kind 5): the band in view points, so every row's piece is one band.
+            // The light (`harness-native-shaders::harness` kind 5): the band in view points, so every row's piece is one band.
             let fill = [l.rgb[0], l.rgb[1], l.rgb[2], l.a];
             pi.fill_d = fill;
             pi.fill_l = fill;

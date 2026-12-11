@@ -5,7 +5,7 @@
 //!
 //! The swizzles the shaders read are methods (`.xy()`, `.zw()`, `.xyz()`); a swizzle written to
 //! is a struct literal, as in WGSL. A conversion between float and integer vectors is a method
-//! named for what it makes (`.as_ivec2()`, `.as_vec2()`), Slang's `int2(v)` and `float2(v)`.
+//! named for what it makes (`.as_ivec2()`, `.as_vec2()`), GPU `int2(v)` and `float2(v)`.
 
 use core::ops::{
     Add, AddAssign, BitAnd, BitAndAssign, BitOr, BitOrAssign, BitXor, BitXorAssign, Div, DivAssign, Mul, MulAssign,
@@ -152,7 +152,7 @@ macro_rules! vector {
             $(pub $f: $s),+
         }
 
-        /// The vector of these components (Slang's `float4(..)` and the rest).
+        /// The vector of these components (GPU `float4(..)` and the rest).
         #[inline]
         pub const fn $ctor($($f: $s),+) -> $v {
             $v { $($f),+ }
@@ -177,7 +177,7 @@ macro_rules! vector {
                 $v { $($f: if o.$f > self.$f { o.$f } else { self.$f }),+ }
             }
 
-            /// Each component clamped between `lo`'s and `hi`'s: `max(lo)` then `min(hi)`, as Slang's
+            /// Each component clamped between `lo`'s and `hi`'s: `max(lo)` then `min(hi)`, matching GPU
             /// `clamp`, so `hi` wins where `hi < lo`.
             #[inline]
             pub fn clamp(self, lo: $v, hi: $v) -> $v {
@@ -213,7 +213,7 @@ macro_rules! float_vector {
                 (self - o).length()
             }
 
-            /// It scaled to length 1 (Slang's `normalize`; NaN for the zero vector, as there).
+            /// It scaled to length 1 (GPU `normalize`; NaN for the zero vector).
             #[inline]
             pub fn normalize(self) -> $v {
                 self * (1.0 / self.length())
@@ -255,7 +255,7 @@ macro_rules! float_vector {
                 $v { $($f: crate::math::fract(self.$f)),+ }
             }
 
-            /// Component-wise sign: -1, 0 or 1 (Slang's `sign`; 0 for a zero or NaN component, unlike
+            /// Component-wise sign: -1, 0 or 1 (GPU `sign`; 0 for a zero or NaN component, unlike
             /// `f32::signum`).
             #[inline]
             pub fn sign(self) -> $v {
@@ -280,39 +280,39 @@ macro_rules! float_vector {
 }
 
 vector!(
-    /// Slang's `float2`.
+    /// Metal `float2` / WGSL `vec2<f32>`.
     Vec2, vec2, f32, x, y
 );
 vector!(
-    /// Slang's `float3`. 12 bytes, so never a field of a uniform: Metal's `float3` there is 16.
+    /// Metal `float3` / WGSL `vec3<f32>`. 12 bytes, so never a field of a uniform: Metal's `float3` there is 16.
     Vec3, vec3, f32, x, y, z
 );
 vector!(
-    /// Slang's `float4`.
+    /// Metal `float4` / WGSL `vec4<f32>`.
     Vec4, vec4, f32, x, y, z, w
 );
 vector!(
-    /// Slang's `uint2`.
+    /// Metal `uint2` / WGSL `vec2<u32>`.
     UVec2, uvec2, u32, x, y
 );
 vector!(
-    /// Slang's `uint3`. 12 bytes, so never a field of a uniform, like `Vec3`.
+    /// Metal `uint3` / WGSL `vec3<u32>`. 12 bytes, so never a field of a uniform, like `Vec3`.
     UVec3, uvec3, u32, x, y, z
 );
 vector!(
-    /// Slang's `uint4`.
+    /// Metal `uint4` / WGSL `vec4<u32>`.
     UVec4, uvec4, u32, x, y, z, w
 );
 vector!(
-    /// Slang's `int2`.
+    /// Metal `int2` / WGSL `vec2<i32>`.
     IVec2, ivec2, i32, x, y
 );
 vector!(
-    /// Slang's `int3`. 12 bytes, so never a field of a uniform, like `Vec3`.
+    /// Metal `int3` / WGSL `vec3<i32>`. 12 bytes, so never a field of a uniform, like `Vec3`.
     IVec3, ivec3, i32, x, y, z
 );
 vector!(
-    /// Slang's `int4`.
+    /// Metal `int4` / WGSL `vec4<i32>`.
     IVec4, ivec4, i32, x, y, z, w
 );
 
@@ -339,14 +339,14 @@ signed_int_vector!(IVec3, x, y, z);
 signed_int_vector!(IVec4, x, y, z, w);
 
 impl Vec2 {
-    /// It with a third component (Slang's `float3(v.xy, z)`); `.extend(z).extend(w)` is
+    /// It with a third component (`float3(v.xy, z)`); `.extend(z).extend(w)` is
     /// `float4(v.xy, z, w)`.
     #[inline]
     pub const fn extend(self, z: f32) -> Vec3 {
         vec3(self.x, self.y, z)
     }
 
-    /// Each component converted to `i32`, toward zero (Slang's `int2(v)`). Out of range, Rust's `as`
+    /// Each component converted to `i32`, toward zero (`int2(v)`). Out of range, Rust's `as`
     /// saturates and NaN is 0, where a GPU leaves it undefined.
     #[inline]
     pub fn as_ivec2(self) -> IVec2 {
@@ -361,7 +361,7 @@ impl Vec2 {
 }
 
 impl IVec2 {
-    /// Each component converted to `f32` (Slang's `float2(v)`).
+    /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
         vec2(self.x as f32, self.y as f32)
@@ -396,7 +396,7 @@ impl IVec3 {
 }
 
 impl UVec2 {
-    /// Each component converted to `f32` (Slang's `float2(v)`).
+    /// Each component converted to `f32` (`float2(v)`).
     #[inline]
     pub fn as_vec2(self) -> Vec2 {
         vec2(self.x as f32, self.y as f32)
@@ -465,7 +465,7 @@ impl Vec3 {
         )
     }
 
-    /// It with a fourth component (Slang's `float4(v.xyz, w)`).
+    /// It with a fourth component (`float4(v.xyz, w)`).
     #[inline]
     pub const fn extend(self, w: f32) -> Vec4 {
         vec4(self.x, self.y, self.z, w)

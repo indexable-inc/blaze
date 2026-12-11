@@ -38,7 +38,7 @@ use crate::record::{
     CipherSuite, ContentType, LEGACY_VERSION_TLS10, LEGACY_VERSION_TLS12, MIDDLEBOX_CCS_RECORD,
     RecordCipher, write_plaintext_record,
 };
-use crate::x509::{OwnedPublicKey, RootStore, ServerName, verify_server_chain};
+use crate::x509::{CertVerifier, OwnedPublicKey, ServerName};
 
 /// TLS 1.3 protocol version wire codepoint (`0x0304`).
 pub const TLS_VERSION_13: u16 = 0x0304;
@@ -62,24 +62,28 @@ pub const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 ];
 
 // Handshake message types (RFC 8446 §4).
-const HT_CLIENT_HELLO: u8 = 1;
-const HT_SERVER_HELLO: u8 = 2;
-const HT_NEW_SESSION_TICKET: u8 = 4;
-const HT_ENCRYPTED_EXTENSIONS: u8 = 8;
-const HT_CERTIFICATE: u8 = 11;
-const HT_CERTIFICATE_REQUEST: u8 = 13;
-const HT_CERTIFICATE_VERIFY: u8 = 15;
-const HT_FINISHED: u8 = 20;
-const HT_KEY_UPDATE: u8 = 24;
+pub(crate) const HT_CLIENT_HELLO: u8 = 1;
+pub(crate) const HT_SERVER_HELLO: u8 = 2;
+pub(crate) const HT_NEW_SESSION_TICKET: u8 = 4;
+pub(crate) const HT_ENCRYPTED_EXTENSIONS: u8 = 8;
+pub(crate) const HT_CERTIFICATE: u8 = 11;
+pub(crate) const HT_CERTIFICATE_REQUEST: u8 = 13;
+pub(crate) const HT_CERTIFICATE_VERIFY: u8 = 15;
+pub(crate) const HT_FINISHED: u8 = 20;
+pub(crate) const HT_KEY_UPDATE: u8 = 24;
 
-// TLS extension codepoints (RFC 8446 §4.2).
-const EXT_SERVER_NAME: u16 = 0x0000;
-const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
-const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
-const EXT_ALPN: u16 = 0x0010;
-const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
-const EXT_COOKIE: u16 = 0x002C;
-const EXT_KEY_SHARE: u16 = 0x0033;
+// TLS extension codepoints (RFC 8446 §4.2 + RFC 9001 §8.2).
+pub(crate) const EXT_SERVER_NAME: u16 = 0x0000;
+pub(crate) const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
+pub(crate) const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
+pub(crate) const EXT_ALPN: u16 = 0x0010;
+pub(crate) const EXT_PRE_SHARED_KEY: u16 = 0x0029;
+pub(crate) const EXT_EARLY_DATA: u16 = 0x002A;
+pub(crate) const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
+pub(crate) const EXT_COOKIE: u16 = 0x002C;
+pub(crate) const EXT_PSK_KEY_EXCHANGE_MODES: u16 = 0x002D;
+pub(crate) const EXT_KEY_SHARE: u16 = 0x0033;
+pub(crate) const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x0039;
 
 /// TLS protocol version.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -230,6 +234,10 @@ impl ClientEntropy {
             hrr_seed,
         }
     }
+
+    pub(crate) fn quic_parts(&self) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
+        (self.client_random, self.x25519_sk, self.hybrid_x25519_sk, self.mlkem_d, self.mlkem_z)
+    }
 }
 
 impl fmt::Debug for ClientEntropy {
@@ -281,6 +289,11 @@ impl AlpnList {
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
     }
 
     #[must_use]
@@ -353,17 +366,17 @@ impl Drop for EphemeralKeys {
 }
 
 /// Fixed-capacity handshake byte writer (zero heap allocation, zero panics).
-struct Writer<'a> {
-    buf: &'a mut [u8],
-    pos: usize,
+pub(crate) struct Writer<'a> {
+    pub(crate) buf: &'a mut [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Writer<'a> {
-    fn new(buf: &'a mut [u8]) -> Self {
+    pub(crate) fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn push_u8(&mut self, v: u8) -> Result<(), HandshakeError> {
+    pub(crate) fn push_u8(&mut self, v: u8) -> Result<(), HandshakeError> {
         if self.pos + 1 > self.buf.len() {
             return Err(HandshakeError::BufferTooSmall);
         }
@@ -372,11 +385,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn push_u16(&mut self, v: u16) -> Result<(), HandshakeError> {
+    pub(crate) fn push_u16(&mut self, v: u16) -> Result<(), HandshakeError> {
         self.push_slice(&v.to_be_bytes())
     }
 
-    fn push_u24(&mut self, v: usize) -> Result<(), HandshakeError> {
+    pub(crate) fn push_u24(&mut self, v: usize) -> Result<(), HandshakeError> {
         if v > 0x00ff_ffff {
             return Err(HandshakeError::BufferTooSmall);
         }
@@ -384,7 +397,11 @@ impl<'a> Writer<'a> {
         self.push_slice(&[b[1], b[2], b[3]])
     }
 
-    fn push_slice(&mut self, src: &[u8]) -> Result<(), HandshakeError> {
+    pub(crate) fn push_u32(&mut self, v: u32) -> Result<(), HandshakeError> {
+        self.push_slice(&v.to_be_bytes())
+    }
+
+    pub(crate) fn push_slice(&mut self, src: &[u8]) -> Result<(), HandshakeError> {
         let end = self.pos.checked_add(src.len()).ok_or(HandshakeError::BufferTooSmall)?;
         if end > self.buf.len() {
             return Err(HandshakeError::BufferTooSmall);
@@ -394,13 +411,19 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn reserve_u16(&mut self) -> Result<usize, HandshakeError> {
+    pub(crate) fn reserve_u16(&mut self) -> Result<usize, HandshakeError> {
         let at = self.pos;
         self.push_u16(0)?;
         Ok(at)
     }
 
-    fn patch_u16(&mut self, at: usize) -> Result<(), HandshakeError> {
+    pub(crate) fn reserve_u24(&mut self) -> Result<usize, HandshakeError> {
+        let at = self.pos;
+        self.push_u24(0)?;
+        Ok(at)
+    }
+
+    pub(crate) fn patch_u16(&mut self, at: usize) -> Result<(), HandshakeError> {
         let len = self.pos.checked_sub(at + 2).ok_or(HandshakeError::BufferTooSmall)?;
         let len_u16 = u16::try_from(len).map_err(|_| HandshakeError::BufferTooSmall)?;
         let [hi, lo] = len_u16.to_be_bytes();
@@ -409,7 +432,7 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn patch_u24(&mut self, at: usize) -> Result<(), HandshakeError> {
+    pub(crate) fn patch_u24(&mut self, at: usize) -> Result<(), HandshakeError> {
         let len = self.pos.checked_sub(at + 3).ok_or(HandshakeError::BufferTooSmall)?;
         let b = u32::try_from(len).map_err(|_| HandshakeError::BufferTooSmall)?.to_be_bytes();
         self.buf[at] = b[1];
@@ -418,64 +441,69 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn written(&self) -> &[u8] {
+    pub(crate) fn written(&self) -> &[u8] {
         &self.buf[..self.pos]
     }
 }
 
 /// Bounded zero-panic byte reader for TLS wire structures.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     bytes: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
+    pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes }
     }
 
-    const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    fn read_u8(&mut self, what: &'static str) -> Result<u8, HandshakeError> {
+    pub(crate) fn read_u8(&mut self, what: &'static str) -> Result<u8, HandshakeError> {
         let (&b, rest) = self.bytes.split_first().ok_or(HandshakeError::MalformedMessage(what))?;
         self.bytes = rest;
         Ok(b)
     }
 
-    fn read_u16(&mut self, what: &'static str) -> Result<u16, HandshakeError> {
+    pub(crate) fn read_u16(&mut self, what: &'static str) -> Result<u16, HandshakeError> {
         let s = self.read_exact(2, what)?;
         Ok(u16::from_be_bytes([s[0], s[1]]))
     }
 
-    fn read_u24(&mut self, what: &'static str) -> Result<usize, HandshakeError> {
+    pub(crate) fn read_u24(&mut self, what: &'static str) -> Result<usize, HandshakeError> {
         let s = self.read_exact(3, what)?;
         Ok((usize::from(s[0]) << 16) | (usize::from(s[1]) << 8) | usize::from(s[2]))
     }
 
-    fn read_exact(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], HandshakeError> {
+    pub(crate) fn read_u32(&mut self, what: &'static str) -> Result<u32, HandshakeError> {
+        let s = self.read_exact(4, what)?;
+        Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    pub(crate) fn read_exact(&mut self, n: usize, what: &'static str) -> Result<&'a [u8], HandshakeError> {
         let (head, tail) =
             self.bytes.split_at_checked(n).ok_or(HandshakeError::MalformedMessage(what))?;
         self.bytes = tail;
         Ok(head)
     }
 
-    fn read_vec_u8(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
+    pub(crate) fn read_vec_u8(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
         let len = usize::from(self.read_u8(what)?);
         self.read_exact(len, what)
     }
 
-    fn read_vec_u16(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
+    pub(crate) fn read_vec_u16(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
         let len = usize::from(self.read_u16(what)?);
         self.read_exact(len, what)
     }
 
-    fn read_vec_u24(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
+    pub(crate) fn read_vec_u24(&mut self, what: &'static str) -> Result<&'a [u8], HandshakeError> {
         let len = self.read_u24(what)?;
         self.read_exact(len, what)
     }
 
-    fn expect_empty(&self, what: &'static str) -> Result<(), HandshakeError> {
+    pub(crate) fn expect_empty(&self, what: &'static str) -> Result<(), HandshakeError> {
         if self.bytes.is_empty() { Ok(()) } else { Err(HandshakeError::MalformedMessage(what)) }
     }
 }
@@ -819,7 +847,7 @@ impl HandshakeMachine {
     pub(crate) fn handle_message(
         &mut self,
         raw_msg: &[u8],
-        roots: &dyn RootStore,
+        verifier: &dyn CertVerifier,
         send_cipher: &mut Option<RecordCipher>,
         recv_cipher: &mut Option<RecordCipher>,
         max_plaintext: usize,
@@ -854,7 +882,7 @@ impl HandshakeMachine {
             }
             Phase::ExpectCertificateOrRequest => match msg_type {
                 HT_CERTIFICATE_REQUEST => self.handle_certificate_request(raw_msg, body),
-                HT_CERTIFICATE => self.handle_certificate(raw_msg, body, roots),
+                HT_CERTIFICATE => self.handle_certificate(raw_msg, body, verifier),
                 other => Err(HandshakeError::UnexpectedMessage {
                     expected: "Certificate or CertificateRequest",
                     got: other,
@@ -869,7 +897,7 @@ impl HandshakeMachine {
                     }
                     .into());
                 }
-                self.handle_certificate(raw_msg, body, roots)
+                self.handle_certificate(raw_msg, body, verifier)
             }
             Phase::ExpectCertificateVerify => {
                 if msg_type != HT_CERTIFICATE_VERIFY {
@@ -1317,7 +1345,7 @@ impl HandshakeMachine {
         &mut self,
         raw_msg: &[u8],
         body: &[u8],
-        roots: &dyn RootStore,
+        verifier: &dyn CertVerifier,
     ) -> Result<HandshakeStep, TlsError> {
         let mut r = Reader::new(body);
         let ctx = r.read_vec_u8("Certificate.request_context")?;
@@ -1350,10 +1378,9 @@ impl HandshakeMachine {
         }
 
         let leaf = leaf_der.ok_or(HandshakeError::EmptyCertificateChain)?;
-        let verified_leaf_pk = verify_server_chain(
+        let verified_leaf_pk = verifier.verify_server_cert(
             leaf,
             &inter_ders[..inter_count],
-            roots,
             &self.server_name,
             self.now_unix_secs,
         )?;

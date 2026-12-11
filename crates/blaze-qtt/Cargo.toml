@@ -1,0 +1,19 @@
+[package]
+name = "blaze-qtt"
+description = "Quantitative Dependent Type System (0/1/omega multiplicities + ghost erasure), Auto-Discharged Refinement & Difference-Logic Solver with BlazeSemantics Lean 4 Obligation Export, and Opt-In Well-Founded Termination Checker (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party deps)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -5,6 +5,7 @@
 #include "macro.h"
 #include "parser.h"
 #include "resolve.h"
+#include "workspace.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -24,6 +25,8 @@ static void print_usage(FILE *out) {
                   "  --check              Lex, expand macros, parse, and resolve only\n"
                   "  --lib                Emit library C99 without requiring fn main()\n"
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
+                  "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
+                  "  --print-graph        Print resolved --workspace topological crate order & exit\n"
                   "  --rt-header <path>   Runtime header include path (default: mblaze_rt.h)\n"
                   "  -h, --help           Show this help message\n");
 }
@@ -104,16 +107,24 @@ typedef struct MbExternSpec {
     const char *name;
     size_t name_len;
     const char *path;
+    const char *const *features;
+    size_t feature_count;
 } MbExternSpec;
 
 int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *output_path = NULL;
+    const char *ws_dir = NULL;
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
     bool is_lib = false;
-    MbExternSpec externs[64];
+    bool print_graph = false;
+    MbExternSpec externs[128];
     size_t extern_count = 0u;
+    const char *const *root_features = NULL;
+    size_t root_feature_count = 0u;
+    MbWorkspaceGraph ws_graph;
+    bool has_ws_graph = false;
     size_t ei;
     int i;
 
@@ -160,6 +171,19 @@ int main(int argc, char **argv) {
             rt_header = argv[i];
             continue;
         }
+        if (strcmp(arg, "--print-graph") == 0) {
+            print_graph = true;
+            continue;
+        }
+        if (strcmp(arg, "--workspace") == 0) {
+            if (i + 1 >= argc) {
+                (void)fprintf(stderr, "mblaze error: '--workspace' requires a crate directory or Cargo.toml path\n");
+                return 1;
+            }
+            i += 1;
+            ws_dir = argv[i];
+            continue;
+        }
         if (strcmp(arg, "--extern") == 0) {
             const char *spec;
             const char *eq;
@@ -167,8 +191,8 @@ int main(int argc, char **argv) {
                 (void)fprintf(stderr, "mblaze error: '--extern' requires <name>=<path>\n");
                 return 1;
             }
-            if (extern_count >= 64u) {
-                (void)fprintf(stderr, "mblaze error: too many '--extern' crates (max 64)\n");
+            if (extern_count >= 128u) {
+                (void)fprintf(stderr, "mblaze error: too many '--extern' crates (max 128)\n");
                 return 1;
             }
             i += 1;
@@ -181,6 +205,8 @@ int main(int argc, char **argv) {
             externs[extern_count].name = spec;
             externs[extern_count].name_len = (size_t)(eq - spec);
             externs[extern_count].path = eq + 1;
+            externs[extern_count].features = NULL;
+            externs[extern_count].feature_count = 0u;
             extern_count += 1u;
             continue;
         }
@@ -197,12 +223,106 @@ int main(int argc, char **argv) {
         input_path = arg;
     }
 
+    memset(&ws_graph, 0, sizeof(ws_graph));
+    if (ws_dir != NULL) {
+        MbTargetCfg tcfg = mb_target_cfg_host();
+        MbResolveOpts ropts;
+        MbWsError werr;
+        size_t ti;
+        tcfg.target_arch = "c99";
+        tcfg.target_os = "macos";
+        tcfg.target_family = "unix";
+        tcfg.target_pointer_width = "64";
+        tcfg.target_endian = "little";
+        tcfg.debug_assertions = false;
+        tcfg.cfg_test = false;
+        memset(&ropts, 0, sizeof(ropts));
+        ropts.target_cfg = &tcfg;
+        ropts.allow_external_deps = true;
+        mb_ws_error_clear(&werr);
+        if (!mb_ws_resolve_graph(ws_dir, &ropts, &ws_graph, &werr)) {
+            (void)fprintf(stderr, "mblaze workspace error: %s (%s)\n", werr.message, werr.path);
+            return 1;
+        }
+        has_ws_graph = true;
+        if (print_graph) {
+            for (ti = 0u; ti < ws_graph.topo_count; ti += 1u) {
+                const MbGraphNode *gn = &ws_graph.nodes[ws_graph.topo_order[ti]];
+                (void)printf("%lu: %s (%s)\n", (unsigned long)ti,
+                             gn->manifest.lib_name != NULL ? gn->manifest.lib_name : gn->manifest.name,
+                             gn->manifest.lib_path != NULL ? gn->manifest.lib_path : "<bin-only>");
+            }
+            mb_ws_graph_free(&ws_graph);
+            return 0;
+        }
+        /* Node 0 is always the requested root crate; all earlier topo nodes are its local deps. */
+        for (ti = 0u; ti < ws_graph.topo_count; ti += 1u) {
+            size_t nid = ws_graph.topo_order[ti];
+            const MbGraphNode *gn = &ws_graph.nodes[nid];
+            if (nid == 0u) {
+                if (input_path == NULL && gn->manifest.lib_path != NULL) {
+                    input_path = gn->manifest.lib_path;
+                }
+                root_features = (const char *const *)gn->active_features;
+                root_feature_count = gn->active_feature_count;
+                continue;
+            }
+            if (gn->manifest.has_lib && gn->manifest.lib_path != NULL && gn->manifest.lib_name != NULL) {
+                bool dup = false;
+                size_t k;
+                for (k = 0u; k < extern_count; k += 1u) {
+                    if (strlen(gn->manifest.lib_name) == externs[k].name_len &&
+                        memcmp(gn->manifest.lib_name, externs[k].name, externs[k].name_len) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && extern_count < 128u) {
+                    const char *epath = gn->manifest.lib_path;
+                    /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
+                     * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
+                    if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0 && epath != NULL) {
+                        const char *marker = strstr(epath, "/crates/blaze-sys/");
+                        if (marker != NULL) {
+                            static char pal_path_buf[2048];
+                            size_t prefix_len = (size_t)(marker - epath);
+                            const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
+                            size_t suffix_len = strlen(suffix);
+                            if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
+                                FILE *pf;
+                                memcpy(pal_path_buf, epath, prefix_len);
+                                memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
+                                pf = fopen(pal_path_buf, "rb");
+                                if (pf != NULL) {
+                                    (void)fclose(pf);
+                                    epath = pal_path_buf;
+                                }
+                            }
+                        }
+                    }
+                    externs[extern_count].name = gn->manifest.lib_name;
+                    externs[extern_count].name_len = strlen(gn->manifest.lib_name);
+                    externs[extern_count].path = epath;
+                    externs[extern_count].features = (const char *const *)gn->active_features;
+                    externs[extern_count].feature_count = gn->active_feature_count;
+                    extern_count += 1u;
+                }
+            }
+        }
+    }
+
     if (input_path == NULL) {
+        if (has_ws_graph) {
+            mb_ws_graph_free(&ws_graph);
+        }
         print_usage(stderr);
         return 1;
     }
 
     if (!read_entire_file(input_path, &src, &src_len)) {
+        if (has_ws_graph) {
+            mb_ws_graph_free(&ws_graph);
+        }
         return 1;
     }
 
@@ -239,6 +359,7 @@ int main(int argc, char **argv) {
             }
             esrc_arena[esrc_len] = '\0';
             free(esrc);
+            mb_set_active_features(externs[ei].features, externs[ei].feature_count);
             if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
                 goto cleanup;
             }
@@ -260,6 +381,7 @@ int main(int argc, char **argv) {
             extern_mod_items[ei] = em_item;
         }
 
+        mb_set_active_features(root_features, root_feature_count);
         if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
             goto cleanup;
         }
@@ -308,6 +430,9 @@ cleanup:
     mb_macro_env_free(&macro_env);
     mb_strbuf_free(&out_c);
     mb_arena_free_all(&arena);
+    if (has_ws_graph) {
+        mb_ws_graph_free(&ws_graph);
+    }
     free(src);
     return exit_code;
 }

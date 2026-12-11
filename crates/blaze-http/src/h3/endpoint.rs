@@ -1,11 +1,8 @@
-//! Third-party boundary: the core over quinn-proto's endpoint and connections, and on each
-//! connection HTTP/3's control streams, the extended CONNECT of WebTransport sessions, their
-//! streams and their datagrams. std is named here by path where quinn-proto forces it and
-//! nowhere else: its clock (`std::time::Instant`), its `Arc`'d endpoint config, and the std
-//! vector it writes each datagram into (a [`Transmit`]'s bytes, handed on as they are, so no
-//! datagram is copied); `bytes` is quinn-proto's buffer type. Everything of the core's own (its
-//! tables and queues, stream buffers, events, errors) is in the `SharedAlloc` its maker hands
-//! [`Endpoint::new`]: events cross to the asker's thread.
+//! Native sans-IO HTTP/3 & WebTransport core over `blaze-quic`'s endpoint and connections:
+//! HTTP/3's control streams, the extended CONNECT of WebTransport sessions, their streams and
+//! their datagrams. Everything of the core's own (its tables and queues, stream buffers, events,
+//! errors) is in the `SharedAlloc` its maker hands [`Endpoint::new`]: events cross to the
+//! asker's thread.
 //!
 //! A synchronous state machine: datagrams, asks and the time go in; datagrams, events and the
 //! next deadline come out (the driver contract is in [`super`]). Plain HTTP/3 requests on the
@@ -21,12 +18,10 @@ pub(crate) use requests::Plant;
 use core::{fmt, time::Duration};
 // Spelled whole: the address type only, no IO; the `sans-io-core` lint reads a grouped `net::` as a bare (std's) head.
 use core::net::SocketAddr;
-// Third-party boundary: quinn-proto's clock.
 use std::time::Instant;
 
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, VecDeque, format_in};
-use bytes::{Bytes, BytesMut};
-use quinn_proto::{
+use blaze_quic::{
     ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, FinishError, ReadError,
     Side, StreamEvent, StreamId, VarInt, WriteError,
 };
@@ -96,8 +91,7 @@ impl Direction {
 #[derive(Debug)]
 pub struct Transmit {
     pub to: SocketAddr,
-    /// Third-party boundary: the std vector quinn-proto wrote the datagram into, handed on
-    /// as it is (one per datagram, never copied).
+    /// Driver boundary: UDP datagram bytes serialized by `blaze-quic`.
     pub bytes: std::vec::Vec<u8>,
 }
 
@@ -170,7 +164,7 @@ pub enum Event<'a> {
     StreamSent { stream: StreamRef },
     /// The peer's QUIC acknowledged every byte sent on this side of the stream and its FIN
     /// ([`Endpoint::finish`]): the peer's endpoint has the whole of it, so a close after this
-    /// cannot take any of it away (quinn-proto's `StreamEvent::Finished`). It comes once a
+    /// cannot take any of it away (`blaze-quic`'s `StreamEvent::Finished`). It comes once a
     /// finished stream, after its [`Event::StreamSent`]; never for a stream not finished, nor
     /// one reset ([`Endpoint::reset`]); and in its place [`Event::StreamStopped`] when the peer
     /// stops the stream first, or nothing when the session ends first (its
@@ -201,13 +195,13 @@ pub enum Event<'a> {
 /// The core. Its tables, queues, buffers and events are in `alloc`, the `SharedAlloc` its maker
 /// named.
 pub struct Endpoint<'a> {
-    quic: quinn_proto::Endpoint,
+    quic: blaze_quic::Endpoint<'a>,
     /// The server's transport limits, kept for a new identity.
     serving: Option<config::Transport>,
     /// Whether a server hands plain requests to its asker ([`ServerConfig::requests`]).
     serves_requests: bool,
-    client: Option<config::Client>,
-    epoch: Instant,
+    client: Option<config::Client<'a>>,
+    _epoch: Instant,
     now: Duration,
     next_conn: u64,
     conns: BTreeMap<ConnId, Conn<'a>, SharedAlloc<'a>>,
@@ -220,17 +214,18 @@ pub struct Endpoint<'a> {
 /// What a connection's handlers write to.
 struct Cx<'c, 'a> {
     events: &'c mut VecDeque<Event<'a>, SharedAlloc<'a>>,
+    tickets: Option<&'c mut config::Tickets<'a>>,
     now: Duration,
-    at: Instant,
     id: ConnId,
 }
 
 struct Conn<'a> {
     /// The endpoint's allocator: the connection's tables, buffers and errors are in it.
     alloc: SharedAlloc<'a>,
-    quic: quinn_proto::Connection,
+    quic: blaze_quic::Connection<'a>,
     handle: ConnectionHandle,
     peer: SocketAddr,
+    server_name: String<SharedAlloc<'a>>,
     side: Side,
     connected: bool,
     peer_control: Option<StreamId>,
@@ -393,19 +388,16 @@ impl<'a> Endpoint<'a> {
         let serves_requests = server.as_ref().is_some_and(|it| it.requests);
         let server = server.map(|it| config::server(&it, alloc)).transpose()?;
         let client = client.map(|it| config::client(&it, alloc)).transpose()?;
-        // Third-party boundary: quinn-proto takes its endpoint config in std's `Arc`.
-        let quic = quinn_proto::Endpoint::new(
-            std::sync::Arc::new(EndpointConfig::default()),
-            server,
-            true,
-            None,
-        );
+        let cid_seed = crate::roots::os_random_32().map_err(|()| {
+            error(alloc, None, Step::Config, format_args!("OS random for QUIC endpoint failed"))
+        })?;
+        let quic = blaze_quic::Endpoint::new(EndpointConfig::default(), server, cid_seed, alloc);
         Ok(Endpoint {
             quic,
             serving,
             serves_requests,
             client,
-            epoch,
+            _epoch: epoch,
             now: Duration::ZERO,
             next_conn: 0,
             conns: BTreeMap::new_in(alloc),
@@ -416,21 +408,21 @@ impl<'a> Endpoint<'a> {
         })
     }
 
-    fn at(&self) -> Instant {
-        self.epoch + self.now
-    }
-
     /// Moves the core's time to `since` the epoch, and does what fell due.
     pub fn advance_clock(&mut self, since: Duration) {
         self.now = self.now.max(since);
-        let at = self.at();
         let ids = Vec::from_iter_in(self.conns.keys().copied(), self.alloc);
         for id in ids {
             let Some(conn) = self.conns.get_mut(&id) else { continue };
-            if conn.quic.poll_timeout().is_some_and(|due| due <= at) {
-                conn.quic.handle_timeout(at);
+            if conn.quic.poll_timeout().is_some_and(|due| due <= self.now) {
+                conn.quic.handle_timeout(self.now);
             }
-            let mut cx = Cx { events: &mut self.events, now: self.now, at, id };
+            let mut cx = Cx {
+                events: &mut self.events,
+                tickets: self.client.as_mut().map(|c| &mut c.tickets),
+                now: self.now,
+                id,
+            };
             if conn.settings_due.is_some_and(|due| due <= self.now) {
                 conn.settings_due = None;
                 conn.fail(
@@ -442,7 +434,7 @@ impl<'a> Endpoint<'a> {
             }
             if conn.linger.is_some_and(|due| due <= self.now) {
                 conn.linger = None;
-                conn.quic.close(at, h3_code(code::H3_NO_ERROR), Bytes::new());
+                conn.quic.close(self.now, h3_code(code::H3_NO_ERROR), &[]);
             }
             conn.request_deadlines(&mut cx);
             self.drive(id);
@@ -451,10 +443,9 @@ impl<'a> Endpoint<'a> {
 
     /// When the core next needs [`Endpoint::advance_clock`], on the epoch's scale.
     pub fn next_deadline(&mut self) -> Option<Duration> {
-        let epoch = self.epoch;
         let mut next: Option<Duration> = None;
         for conn in self.conns.values_mut() {
-            let quic = conn.quic.poll_timeout().map(|it| it.saturating_duration_since(epoch));
+            let quic = conn.quic.poll_timeout();
             let request = conn.reqs.next_deadline();
             for due in [quic, conn.settings_due, conn.linger, request].into_iter().flatten() {
                 next = Some(next.map_or(due, |it| it.min(due)));
@@ -481,11 +472,8 @@ impl<'a> Endpoint<'a> {
 
     /// Takes a UDP datagram from `from`.
     pub fn received(&mut self, from: SocketAddr, bytes: &[u8]) {
-        let at = self.at();
-        // Third-party boundary: quinn-proto writes its answer to a datagram, when it has one,
-        // into a std vector, which becomes the answer's [`Transmit`].
-        let mut buf = std::vec::Vec::new();
-        match self.quic.handle(at, from, None, None, BytesMut::from(bytes), &mut buf) {
+        let mut buf = Vec::new_in(self.alloc);
+        match self.quic.handle(self.now, from, bytes) {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                 let Some(&id) = self.handles.get(&handle.0) else { return };
                 if let Some(conn) = self.conns.get_mut(&id) {
@@ -495,21 +483,50 @@ impl<'a> Endpoint<'a> {
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
                 if self.serving.is_none() {
-                    let transmit = self.quic.refuse(incoming, &mut buf);
-                    buf.truncate(transmit.size);
-                    self.transmits.push_back(Transmit { to: transmit.destination, bytes: buf });
+                    let transmit = self.quic.refuse(&incoming, &mut buf);
+                    self.transmits.push_back(Transmit {
+                        to: transmit.destination,
+                        bytes: std::vec::Vec::from(&buf[..transmit.size]),
+                    });
                     return;
                 }
-                match self.quic.accept(incoming, at, &mut buf, None) {
+                let seed = match crate::roots::os_handshake_seed() {
+                    Ok(s) => s,
+                    Err(()) => {
+                        let error = error(
+                            self.alloc,
+                            Some(from),
+                            Step::Handshake,
+                            format_args!("OS random generation failed for incoming QUIC handshake"),
+                        );
+                        self.events.push_back(Event::Refused { peer: from, error });
+                        return;
+                    }
+                };
+                let now_unix_secs = match crate::roots::wall_clock_unix_secs() {
+                    Ok(t) => t,
+                    Err(()) => {
+                        let error = error(
+                            self.alloc,
+                            Some(from),
+                            Step::Handshake,
+                            format_args!("system clock before Unix epoch for incoming QUIC handshake"),
+                        );
+                        self.events.push_back(Event::Refused { peer: from, error });
+                        return;
+                    }
+                };
+                match self.quic.accept(incoming, self.now, seed, now_unix_secs, &mut buf) {
                     Ok((handle, quic)) => {
-                        let id = self.add(handle, quic, from, Side::Server, None);
+                        let id = self.add(handle, quic, from, "", Side::Server, None);
                         self.drive(id);
                     }
                     Err(refused) => {
                         if let Some(transmit) = refused.response {
-                            buf.truncate(transmit.size);
-                            self.transmits
-                                .push_back(Transmit { to: transmit.destination, bytes: buf });
+                            self.transmits.push_back(Transmit {
+                                to: transmit.destination,
+                                bytes: std::vec::Vec::from(&buf[..transmit.size]),
+                            });
                         }
                         let error = error(
                             self.alloc,
@@ -521,10 +538,6 @@ impl<'a> Endpoint<'a> {
                     }
                 }
             }
-            Some(DatagramEvent::Response(transmit)) => {
-                buf.truncate(transmit.size);
-                self.transmits.push_back(Transmit { to: transmit.destination, bytes: buf });
-            }
             None => {}
         }
     }
@@ -532,8 +545,9 @@ impl<'a> Endpoint<'a> {
     fn add(
         &mut self,
         handle: ConnectionHandle,
-        quic: quinn_proto::Connection,
+        quic: blaze_quic::Connection<'a>,
         peer: SocketAddr,
+        server_name: &str,
         side: Side,
         connect: Option<Connect<'a>>,
     ) -> ConnId {
@@ -546,6 +560,7 @@ impl<'a> Endpoint<'a> {
             quic,
             handle,
             peer,
+            server_name: String::from_str_in(server_name, alloc),
             side,
             connected: false,
             peer_control: None,
@@ -569,9 +584,13 @@ impl<'a> Endpoint<'a> {
     /// Runs connection `id` until it has nothing more to say: its endpoint events, its
     /// events, its transmits; and forgets it once it is drained.
     fn drive(&mut self, id: ConnId) {
-        let at = self.at();
         let Some(conn) = self.conns.get_mut(&id) else { return };
-        let mut cx = Cx { events: &mut self.events, now: self.now, at, id };
+        let mut cx = Cx {
+            events: &mut self.events,
+            tickets: self.client.as_mut().map(|c| &mut c.tickets),
+            now: self.now,
+            id,
+        };
         loop {
             let mut busy = false;
             while let Some(event) = conn.quic.poll_endpoint_events() {
@@ -589,12 +608,12 @@ impl<'a> Endpoint<'a> {
             }
         }
         loop {
-            // Third-party boundary: quinn-proto writes each datagram into a std vector, handed
-            // to the driver as the [`Transmit`]'s bytes.
-            let mut buf = std::vec::Vec::new();
-            let Some(transmit) = conn.quic.poll_transmit(at, 1, &mut buf) else { break };
-            buf.truncate(transmit.size);
-            self.transmits.push_back(Transmit { to: transmit.destination, bytes: buf });
+            let mut buf = Vec::new_in(self.alloc);
+            let Some(transmit) = conn.quic.poll_transmit(self.now, 1, &mut buf) else { break };
+            self.transmits.push_back(Transmit {
+                to: transmit.destination,
+                bytes: std::vec::Vec::from(&buf[..transmit.size]),
+            });
         }
         if conn.quic.is_drained() {
             let peer = conn.peer;
@@ -610,11 +629,6 @@ impl<'a> Endpoint<'a> {
             self.handles.remove(&handle);
             self.events.push_back(Event::ConnectionClosed { conn: id, peer, error });
         }
-        if let Some(client) = &self.client {
-            while let Some(ticket) = client.tickets.take_fresh(self.alloc) {
-                self.events.push_back(Event::Ticket { ticket });
-            }
-        }
     }
 
     /// Runs `f` on connection `id` with a context, then drives it.
@@ -623,12 +637,17 @@ impl<'a> Endpoint<'a> {
         id: ConnId,
         f: impl FnOnce(&mut Conn<'a>, &mut Cx<'_, 'a>) -> Result<T, Error<'a>>,
     ) -> Result<T, Error<'a>> {
-        let (now, at, alloc) = (self.now, self.at(), self.alloc);
+        let (now, alloc) = (self.now, self.alloc);
         let conn = self.conns.get_mut(&id);
         let conn = conn.ok_or_else(|| {
             error(alloc, None, Step::Session, format_args!("connection {} is gone", id.0))
         })?;
-        let mut cx = Cx { events: &mut self.events, now, at, id };
+        let mut cx = Cx {
+            events: &mut self.events,
+            tickets: self.client.as_mut().map(|c| &mut c.tickets),
+            now,
+            id,
+        };
         let out = f(conn, &mut cx);
         self.drive(id);
         out
@@ -645,9 +664,9 @@ impl<'a> Endpoint<'a> {
     ) -> Result<SessionId, Error<'a>> {
         let alloc = self.alloc;
         let fail = |why: fmt::Arguments<'_>| error(alloc, Some(to), Step::Connect, why);
-        let Some(client) = self.client.as_ref().map(|it| it.quic.clone()) else {
+        if self.client.is_none() {
             return Err(fail(format_args!("this endpoint was made without a ClientConfig")));
-        };
+        }
         let parsed = blaze_url::Url::parse(url).map_err(|why| fail(format_args!("{why}")))?;
         if parsed.scheme().as_str() != "https" {
             return Err(fail(format_args!("`{url}` is not https, which WebTransport needs")));
@@ -684,11 +703,21 @@ impl<'a> Endpoint<'a> {
                 alloc,
             ),
         };
+        let (client_quic, ticket) = match self.client.as_mut() {
+            Some(c) => (c.quic.clone(), c.tickets.take(name)),
+            None => {
+                return Err(fail(format_args!("this endpoint was made without a ClientConfig")));
+            }
+        };
+        let seed = crate::roots::os_handshake_seed()
+            .map_err(|()| fail(format_args!("OS random generation failed")))?;
+        let now_unix_secs = crate::roots::wall_clock_unix_secs()
+            .map_err(|()| fail(format_args!("system clock before Unix epoch")))?;
         let (handle, quic) = self
             .quic
-            .connect(self.at(), client, to, name)
+            .connect(self.now, client_quic, to, name, ticket.as_deref(), seed, now_unix_secs)
             .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        let id = self.add(handle, quic, to, Side::Client, Some(connect));
+        let id = self.add(handle, quic, to, name, Side::Client, Some(connect));
         let stream = StreamId::new(Side::Client, Dir::Bi, 0);
         if let Some(conn) = self.conns.get_mut(&id) {
             conn.sessions
@@ -909,17 +938,13 @@ impl<'a> Endpoint<'a> {
                     format_args!("the peer's SETTINGS have no SETTINGS_H3_DATAGRAM = 1"),
                 ));
             }
-            let mut quarter = Vec::with_capacity_in(8, alloc);
-            varint::put(&mut quarter, session.stream / 4);
-            // Third-party boundary: quinn-proto takes a datagram as `bytes::Bytes`, so it is
-            // written once into quinn's buffer type.
-            let mut payload = BytesMut::with_capacity(quarter.len() + bytes.len());
-            payload.extend_from_slice(quarter.as_slice());
+            let mut payload = Vec::with_capacity_in(8 + bytes.len(), alloc);
+            varint::put(&mut payload, session.stream / 4);
             payload.extend_from_slice(bytes);
             let peer = conn.peer;
             conn.quic
                 .datagrams()
-                .send(payload.freeze(), true)
+                .send(&payload)
                 .map_err(|why| error(alloc, Some(peer), Step::Datagram, format_args!("{why}")))
         })
     }
@@ -948,9 +973,9 @@ impl<'a> Endpoint<'a> {
                 }
                 if conn.linger.is_none() {
                     conn.quic.close(
-                        cx.at,
+                        cx.now,
                         h3_code(code::H3_NO_ERROR),
-                        Bytes::copy_from_slice(reason.as_bytes()),
+                        reason.as_bytes(),
                     );
                 }
                 Ok(())
@@ -1079,7 +1104,7 @@ impl<'a> Conn<'a> {
         }
         let mut reason = error.why.as_bytes();
         reason = &reason[..reason.len().min(256)];
-        self.quic.close(cx.at, h3_code(h3), Bytes::copy_from_slice(reason));
+        self.quic.close(cx.now, h3_code(h3), reason);
         self.end_sessions(&Closed::Failed(error.clone()), cx);
         self.end_requests(&error, cx);
         self.failed = Some(error);
@@ -1245,11 +1270,19 @@ impl<'a> Conn<'a> {
         }
     }
 
-    fn on_quic(&mut self, event: quinn_proto::Event, cx: &mut Cx<'_, 'a>) {
+    fn on_quic(&mut self, event: blaze_quic::Event<'a>, cx: &mut Cx<'_, 'a>) {
         match event {
-            quinn_proto::Event::HandshakeDataReady | quinn_proto::Event::DatagramsUnblocked => {}
-            quinn_proto::Event::Connected => self.connected(cx),
-            quinn_proto::Event::ConnectionLost { reason } => {
+            blaze_quic::Event::HandshakeDataReady | blaze_quic::Event::DatagramsUnblocked => {}
+            blaze_quic::Event::Connected => self.connected(cx),
+            blaze_quic::Event::Ticket(ticket_data) => {
+                if let Some(tickets) = cx.tickets.as_mut()
+                    && let Some(ticket) =
+                        tickets.record_fresh(self.server_name.as_str(), ticket_data, self.alloc)
+                {
+                    cx.events.push_back(Event::Ticket { ticket });
+                }
+            }
+            blaze_quic::Event::ConnectionLost { reason } => {
                 let clean = match &reason {
                     ConnectionError::LocallyClosed => self.failed.is_none(),
                     ConnectionError::ApplicationClosed(close) => {
@@ -1281,7 +1314,7 @@ impl<'a> Conn<'a> {
                 self.end_requests(&error, cx);
                 self.lost = Some(error);
             }
-            quinn_proto::Event::Stream(StreamEvent::Opened { dir }) => loop {
+            blaze_quic::Event::Stream(StreamEvent::Opened { dir }) => loop {
                 let Some(id) = self.quic.streams().accept(dir) else { break };
                 let kind = if dir == Dir::Uni { Kind::PeerUni } else { Kind::PeerBidi };
                 if dir == Dir::Bi && self.side == Side::Server {
@@ -1290,9 +1323,9 @@ impl<'a> Conn<'a> {
                 self.streams.insert(id, Stream::new(kind, self.alloc));
                 self.read(id, cx);
             },
-            quinn_proto::Event::Stream(StreamEvent::Readable { id }) => self.read(id, cx),
-            quinn_proto::Event::Stream(StreamEvent::Writable { id }) => self.flush(id, cx),
-            quinn_proto::Event::Stream(StreamEvent::Finished { id }) => {
+            blaze_quic::Event::Stream(StreamEvent::Readable { id }) => self.read(id, cx),
+            blaze_quic::Event::Stream(StreamEvent::Writable { id }) => self.flush(id, cx),
+            blaze_quic::Event::Stream(StreamEvent::Finished { id }) => {
                 if self.closing == Some(id) {
                     self.closing = None;
                     self.linger = Some(cx.now);
@@ -1301,10 +1334,10 @@ impl<'a> Conn<'a> {
                     cx.events.push_back(Event::StreamAcked { stream: StreamRef { conn: cx.id, stream: u64::from(id) } });
                 }
             }
-            quinn_proto::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
+            blaze_quic::Event::Stream(StreamEvent::Stopped { id, error_code }) => {
                 self.stopped(id, error_code, cx)
             }
-            quinn_proto::Event::Stream(StreamEvent::Available { .. }) => {
+            blaze_quic::Event::Stream(StreamEvent::Available { .. }) => {
                 self.send_waiting(cx);
                 for (sid, session) in &self.sessions {
                     if matches!(session.state, State::Open) {
@@ -1313,9 +1346,9 @@ impl<'a> Conn<'a> {
                     }
                 }
             }
-            quinn_proto::Event::DatagramReceived => {
+            blaze_quic::Event::DatagramReceived => {
                 loop {
-                    let Some(bytes) = self.quic.datagrams().recv() else { break };
+                    let Some(bytes) = self.quic.datagrams().pop_received() else { break };
                     let Some((quarter, n)) =
                         varint::get(&bytes).filter(|(it, _)| *it <= varint::MAX / 4)
                     else {

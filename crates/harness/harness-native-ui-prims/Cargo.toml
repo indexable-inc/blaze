@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-ui-prims"
 workspace = "../../../apps"
-description = "The primitive prefabs (prims.flecs), the gallery scene, and registration of the generic UI passes (copied from den, github.com/andrewgazelka/den)"
+description = "The primitive prefabs, the gallery scene, and registration of the generic UI passes (copied from den, github.com/andrewgazelka/den)"
 license = "Apache-2.0"
 publish = false
 
@@ -12,6 +12,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+harness-native-api.workspace = true
 harness-native-flecs.workspace = true
 harness-native-ui-node-api.workspace = true
 harness-native-ui-layout-api.workspace = true

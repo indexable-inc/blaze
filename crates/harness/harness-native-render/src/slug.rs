@@ -2,7 +2,7 @@
 //! band buffers `glyph_fs` reads. Slug is Eric Lengyel's (JCGT 2017, "GPU-Centered Font Rendering Directly from Glyph
 //! Outlines"); the patent is dedicated to the public domain and the reference shaders
 //! (https://github.com/EricLengyel/Slug) are MIT or Apache-2.0, copyright 2017 Eric Lengyel, credited in
-//! shaders/harness.slang. Copied from den-native's slug.rs (github.com/andrewgazelka/den) without its CPU reference
+//! `harness-native-shaders::harness`. Copied from den-native's slug.rs (github.com/andrewgazelka/den) without its CPU reference
 //! shader. harness feeds it the brand marks' SVG paths (icons.rs walks them into a [`PathBuilder`]).
 //!
 //! A sans-IO core over the caller's allocator. The same concept, in den's same buffer layout, is blaze-ui's slug.rs;

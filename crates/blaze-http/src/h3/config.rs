@@ -1,10 +1,5 @@
-//! Third-party boundary: what an [`Endpoint`](super::Endpoint) is made with (the certificate it
-//! serves, how it trusts a server as a client, the transport's limits) and the rustls and
-//! quinn-proto configs made of them. std is named here by path where those crates force it and
-//! nowhere else: their configs are held in std's `Arc`, a certificate and key are handed to
-//! rustls as std vectors, and rustls's ticket store is a `'static` trait object (so it holds
-//! fixed-size tables, no allocator of the endpoint's). Everything this module gives back to the
-//! endpoint ([`Ticket`], [`Error`]) is in the endpoint's `SharedAlloc`.
+//! Native TLS 1.3 and QUIC configuration for [`Endpoint`](super::Endpoint), powered directly by
+//! `blaze-tls` and `blaze-quic` (zero third-party crates!).
 //!
 //! A client trusts a server one of two ways ([`Trust`]). Pinned, it checks a server's
 //! certificate as a browser's `serverCertificateHashes` does (the WebTransport API, 7.2): the
@@ -20,55 +15,33 @@
 #![blaze::sans_io]
 
 use core::{fmt, time::Duration};
-// Third-party boundary: rustls and quinn-proto take and hold their configs in std's `Arc`.
-use std::sync::Arc;
+use std::sync::Arc as StdArc;
 
-use blaze_core::lock::Lock;
-use blaze_own::{FixedVec, SharedAlloc, String, Vec, format_in};
-use quinn_proto::{
-    IdleTimeout, TransportConfig,
-    crypto::rustls::{QuicClientConfig, QuicServerConfig},
-};
-use rustls::{
-    CertificateError, DigitallySignedStruct, NamedGroup, OtherError, RootCertStore,
-    SignatureScheme,
-    client::{
-        ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
-        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    },
-    crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime},
+use blaze_own::{Arc, Box as OwnBox, FixedVec, SharedAlloc, String, Vec, format_in};
+use blaze_quic::TransportConfig;
+use blaze_tls::{
+    CertVerifier, MAX_SERIALIZED_TICKET_LEN, OwnedPublicKey, QuicTicketData, ServerName,
+    TlsClientConfig, TlsServerConfig, X509Error, parse_certificate, verify_server_chain,
 };
 
 use super::{Error, Step};
+use crate::roots::RootCertStore;
 
 /// The ALPN of HTTP/3.
 pub const ALPN: &[u8] = b"h3";
 /// The longest validity `serverCertificateHashes` takes.
 pub const MOST_VALID: Duration = Duration::from_secs(14 * 86_400);
-/// The most tickets kept for one server. rustls servers send two after each handshake, and one
-/// is spent by each connection that resumes: four covers two connections opened at once with
-/// one to spare, and the server sets how many it sends, so the store bounds it (rustls's
-/// `ClientSessionStore` asks for a bound).
+/// The most tickets kept for one server.
 pub const MOST_TICKETS_PER_SERVER: usize = 4;
-/// The most servers tickets are kept for. A process of blaze talks to one cache origin, and a
-/// test to a few; past this, the server whose tickets were kept first loses them, so the store
-/// stays bounded whatever the asker connects to.
+/// The most servers tickets are kept for.
 pub const MOST_TICKET_SERVERS: usize = 8;
-/// The most certificate hashes a pinned client takes. A server rotating its certificate is
-/// pinned by two (the current and the next); the rest is room.
+/// The most certificate hashes a pinned client takes.
 pub const MOST_PINS: usize = 16;
-/// The most tickets held between two drains by the endpoint: what the store keeps in all.
-const MOST_FRESH: usize = MOST_TICKETS_PER_SERVER * MOST_TICKET_SERVERS;
 
 /// A certificate and its PKCS #8 private key, both DER.
 #[derive(Clone)]
 pub struct Identity {
-    /// Third-party boundary: rustls takes the certificate as an owned std vector
-    /// (`CertificateDer<'static>`).
     pub cert_der: std::vec::Vec<u8>,
-    /// Third-party boundary: rustls takes the key as an owned std vector
-    /// (`PrivatePkcs8KeyDer<'static>`).
     pub key_der: std::vec::Vec<u8>,
 }
 
@@ -112,9 +85,8 @@ pub enum Trust {
     /// `serverCertificateHashes`: the SHA-256s of the server certificates it takes, at most
     /// [`MOST_PINS`].
     Pinned(FixedVec<[u8; 32], MOST_PINS>),
-    /// Web PKI: the chain and the name, checked against these roots. Third-party boundary:
-    /// rustls takes its roots in std's `Arc`.
-    Roots(Arc<RootCertStore>),
+    /// Web PKI: the chain and the name, checked against these roots.
+    Roots(StdArc<RootCertStore>),
 }
 
 /// How an endpoint connects.
@@ -127,65 +99,48 @@ pub struct ClientConfig {
 /// A TLS 1.3 session ticket, as bytes a driver keeps between processes: given out as
 /// [`super::Event::Ticket`] when a server sends one, and taken back by
 /// [`super::Endpoint::add_ticket`]. In the endpoint's allocator.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Ticket<'a> {
     /// The server name it resumes with (the name the connection was made to).
     pub server_name: String<SharedAlloc<'a>>,
-    /// When the server issued it, in Unix seconds (rustls's clock).
+    /// When the server issued it, in Unix seconds.
     pub issued_unix_s: u64,
     /// How long after `issued_unix_s` the server takes it.
     pub lifetime_s: u32,
-    /// The ticket, its secret and the server's transport parameters, in the vendored rustls's
-    /// layout (vendor/rustls/SOURCE.md). Secret: whoever has them can resume as this client.
+    /// The ticket, its secret and the server's transport parameters in `blaze-tls`'s native
+    /// `QuicTicketData` layout. Secret: whoever has them can resume as this client.
     pub bytes: Vec<u8, SharedAlloc<'a>>,
 }
 
-/// The client's TLS 1.3 tickets, by server name: rustls's resumption store, and what the
-/// endpoint drains to the driver.
-///
-/// The lock stays: rustls calls the store through `&self` from inside an
-/// `Arc<dyn ClientSessionStore>` (`Send + Sync + 'static`), on whichever thread runs the
-/// handshake, so its tables need interior mutability that is `Sync`. The same `'static` keeps
-/// the endpoint's `SharedAlloc` out: the tables are fixed-size, bounded by
-/// [`MOST_TICKET_SERVERS`] and [`MOST_TICKETS_PER_SERVER`], and allocate nothing of their own
-/// (a ticket's bytes and a server name are rustls's).
-pub(crate) struct Tickets {
-    held: Lock<Held>,
-}
-
-struct Held {
-    /// Each server's tickets, oldest first; the servers in the order they were first kept.
-    by_server: FixedVec<Kept, MOST_TICKET_SERVERS>,
-    /// Each server's key exchange group, as rustls hinted it.
-    kx: FixedVec<(ServerName<'static>, NamedGroup), MOST_TICKET_SERVERS>,
-    /// Tickets the servers sent since the endpoint last drained them, oldest first.
-    fresh: FixedVec<Fresh, MOST_FRESH>,
-}
-
-/// One server's tickets.
-struct Kept {
-    server: ServerName<'static>,
-    values: FixedVec<Tls13ClientSessionValue, MOST_TICKETS_PER_SERVER>,
-}
-
-/// A ticket a server sent, before the endpoint copies it into its allocator.
-struct Fresh {
-    server: ServerName<'static>,
-    issued_unix_s: u64,
-    lifetime_s: u32,
-    /// Third-party boundary: rustls writes a ticket's bytes into a std vector.
-    bytes: std::vec::Vec<u8>,
-}
-
-impl fmt::Debug for Tickets {
+impl fmt::Debug for Ticket<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let held = self.held.lock();
-        f.debug_struct("Tickets").field("servers", &held.by_server.len()).finish_non_exhaustive()
+        f.debug_struct("Ticket")
+            .field("server_name", &self.server_name)
+            .field("issued_unix_s", &self.issued_unix_s)
+            .field("lifetime_s", &self.lifetime_s)
+            .field("bytes_len", &self.bytes.len())
+            .finish_non_exhaustive()
     }
 }
 
-/// Pushes `value` onto `into`, the oldest (first) one dropped when it is full: each table of the
-/// store is bounded this way. Returns where `value` is.
+/// One server's kept tickets.
+struct Kept<'a> {
+    server: String<SharedAlloc<'a>>,
+    values: FixedVec<OwnBox<QuicTicketData, SharedAlloc<'a>>, MOST_TICKETS_PER_SERVER>,
+}
+
+/// The client's TLS 1.3 tickets, by server name, held directly in the endpoint's allocator.
+pub(crate) struct Tickets<'a> {
+    by_server: FixedVec<Kept<'a>, MOST_TICKET_SERVERS>,
+}
+
+impl fmt::Debug for Tickets<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tickets").field("servers", &self.by_server.len()).finish_non_exhaustive()
+    }
+}
+
+/// Pushes `value` onto `into`, dropping the oldest entry when full.
 fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> usize {
     if into.is_full() {
         into.remove_shift(0);
@@ -196,136 +151,86 @@ fn push_evicting<T, const N: usize>(into: &mut FixedVec<T, N>, value: T) -> usiz
     into.len() - 1
 }
 
-impl Tickets {
-    fn new() -> Tickets {
-        Tickets {
-            held: Lock::new(
-                "h3.tickets",
-                Held { by_server: FixedVec::new(), kx: FixedVec::new(), fresh: FixedVec::new() },
-            ),
-        }
+impl<'a> Tickets<'a> {
+    fn new() -> Self {
+        Self { by_server: FixedVec::new() }
     }
 
-    /// Keeps `value` for `server`, in the bounds.
-    fn keep(held: &mut Held, server: ServerName<'static>, value: Tls13ClientSessionValue) {
-        let at = match held.by_server.iter().position(|it| it.server == server) {
-            Some(at) => at,
-            None => push_evicting(&mut held.by_server, Kept { server, values: FixedVec::new() }),
-        };
-        push_evicting(&mut held.by_server[at].values, value);
-    }
-
-    /// A ticket a driver kept, decoded under `tls` (the config every connection of this
-    /// endpoint is made with, so rustls resumes with it); a refusal is in `alloc`.
-    pub(crate) fn add<'a>(
-        &self,
-        tls: &rustls::ClientConfig,
-        ticket: &Ticket<'_>,
+    fn keep(
+        &mut self,
+        server_name: &str,
+        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
         alloc: SharedAlloc<'a>,
-    ) -> Result<(), Error<'a>> {
-        let server = ServerName::try_from(ticket.server_name.as_str())
-            .map_err(|why| {
-                config_error(
-                    alloc,
-                    format_args!(
-                        "the ticket kept for {} is not for a server name rustls takes: {why}",
-                        ticket.server_name
-                    ),
-                )
-            })?
-            .to_owned();
-        let value = tls.tls13_ticket_from_bytes(ticket.bytes.as_slice()).map_err(|why| {
+    ) {
+        let at = match self.by_server.iter().position(|it| it.server.as_str() == server_name) {
+            Some(at) => at,
+            None => push_evicting(
+                &mut self.by_server,
+                Kept { server: String::from_str_in(server_name, alloc), values: FixedVec::new() },
+            ),
+        };
+        push_evicting(&mut self.by_server[at].values, value);
+    }
+
+    /// Keep a freshly received `QuicTicketData` from `server_name` and serialize it into a
+    /// driver-facing [`Ticket`].
+    pub(crate) fn record_fresh(
+        &mut self,
+        server_name: &str,
+        value: OwnBox<QuicTicketData, SharedAlloc<'a>>,
+        alloc: SharedAlloc<'a>,
+    ) -> Option<Ticket<'a>> {
+        let mut raw = [0u8; MAX_SERIALIZED_TICKET_LEN];
+        let n = value.encode(&mut raw)?;
+        let ticket = Ticket {
+            server_name: String::from_str_in(server_name, alloc),
+            issued_unix_s: value.issued_unix_s,
+            lifetime_s: value.lifetime_s,
+            bytes: Vec::from_slice_in(&raw[..n], alloc),
+        };
+        self.keep(server_name, value, alloc);
+        Some(ticket)
+    }
+
+    /// Decode a persisted [`Ticket`] and keep it for future connections to its server.
+    pub(crate) fn add(&mut self, ticket: &Ticket<'_>, alloc: SharedAlloc<'a>) -> Result<(), Error<'a>> {
+        if ServerName::try_from_str(ticket.server_name.as_str()).is_err() {
+            return Err(config_error(
+                alloc,
+                format_args!(
+                    "the ticket kept for {} is not a valid TLS server name",
+                    ticket.server_name
+                ),
+            ));
+        }
+        let value = QuicTicketData::decode(ticket.bytes.as_slice()).ok_or_else(|| {
             config_error(
                 alloc,
                 format_args!(
-                    "the ticket kept for {} (issued at {} s) is not one this rustls reads: {why:?}",
+                    "the ticket kept for {} (issued at {} s) is not a valid blaze-tls QUIC ticket",
                     ticket.server_name, ticket.issued_unix_s
                 ),
             )
         })?;
-        let mut held = self.held.lock();
-        Tickets::keep(&mut held, server, value);
+        self.keep(ticket.server_name.as_str(), OwnBox::new_in(value, alloc), alloc);
         Ok(())
     }
 
-    /// The oldest ticket a server sent since the last call, copied into `alloc`.
-    pub(crate) fn take_fresh<'a>(&self, alloc: SharedAlloc<'a>) -> Option<Ticket<'a>> {
-        let fresh = {
-            let mut held = self.held.lock();
-            if held.fresh.is_empty() {
-                return None;
-            }
-            held.fresh.remove_shift(0)
-        };
-        Some(Ticket {
-            server_name: String::from_str_in(&fresh.server.to_str(), alloc),
-            issued_unix_s: fresh.issued_unix_s,
-            lifetime_s: fresh.lifetime_s,
-            bytes: Vec::from_slice_in(&fresh.bytes, alloc),
-        })
-    }
-}
-
-impl ClientSessionStore for Tickets {
-    fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
-        let mut held = self.held.lock();
-        match held.kx.iter_mut().find(|(name, _)| *name == server_name) {
-            Some((_, kept)) => *kept = group,
-            None => {
-                push_evicting(&mut held.kx, (server_name, group));
-            }
-        }
-    }
-
-    fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
-        let held = self.held.lock();
-        held.kx.iter().find(|(name, _)| name == server_name).map(|&(_, group)| group)
-    }
-
-    // TLS 1.2 is never offered (every config here is TLS 1.3 only), so there is no TLS 1.2
-    // session to keep, give or forget.
-    fn set_tls12_session(&self, _: ServerName<'static>, _: Tls12ClientSessionValue) {}
-
-    fn tls12_session(&self, _: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
-        None
-    }
-
-    fn remove_tls12_session(&self, _: &ServerName<'static>) {}
-
-    fn insert_tls13_ticket(&self, server_name: ServerName<'static>, value: Tls13ClientSessionValue) {
-        let fresh = Fresh {
-            server: server_name.clone(), // clone: rustls's name, kept twice (fresh and by server)
-            issued_unix_s: value.issued().as_secs(),
-            lifetime_s: value.lifetime_secs(),
-            bytes: value.to_bytes(),
-        };
-        let mut held = self.held.lock();
-        // The driver drains these after every call; a server that sends more between two calls
-        // than the store keeps in all loses its oldest, as the store would.
-        push_evicting(&mut held.fresh, fresh);
-        Tickets::keep(&mut held, server_name, value);
-    }
-
-    fn take_tls13_ticket(&self, server_name: &ServerName<'static>) -> Option<Tls13ClientSessionValue> {
-        let mut held = self.held.lock();
-        // The newest: it has the most of its lifetime left. Each is given at most once, as
-        // rustls's contract asks (a ticket used twice is a replay the server may refuse).
-        let at = held.by_server.iter().position(|it| it.server == *server_name)?;
-        let value = held.by_server[at].values.pop();
-        if held.by_server[at].values.is_empty() {
-            held.by_server.remove_shift(at);
+    /// Take the newest ticket for `server_name` (single-use per RFC 8446).
+    pub(crate) fn take(&mut self, server_name: &str) -> Option<OwnBox<QuicTicketData, SharedAlloc<'a>>> {
+        let at = self.by_server.iter().position(|it| it.server.as_str() == server_name)?;
+        let value = self.by_server[at].values.pop();
+        if self.by_server[at].values.is_empty() {
+            self.by_server.remove_shift(at);
         }
         value
     }
 }
 
-/// A client's configs: quinn-proto's, the rustls one inside it (tickets decode under it), and
-/// its ticket store. Third-party boundary: each is held in std's `Arc`, as quinn-proto and
-/// rustls take them.
-pub(crate) struct Client {
-    pub(crate) quic: quinn_proto::ClientConfig,
-    pub(crate) tls: Arc<rustls::ClientConfig>,
-    pub(crate) tickets: Arc<Tickets>,
+/// A client's native `blaze-quic` config and its resumption ticket store.
+pub(crate) struct Client<'a> {
+    pub(crate) quic: blaze_quic::ClientConfig<'a>,
+    pub(crate) tickets: Tickets<'a>,
 }
 
 /// A config error, its words in `alloc`.
@@ -333,153 +238,105 @@ fn config_error<'a>(alloc: SharedAlloc<'a>, why: fmt::Arguments<'_>) -> Error<'a
     Error { peer: None, step: Step::Config, why: format_in!(alloc, "{why}") }
 }
 
-/// `blaze-pqc`'s post-quantum hybrid provider; one per config, made as an endpoint starts or its
-/// certificate rotates. Defaults to `X25519MLKEM768` + 256-bit TLS 1.3 cipher suites, advertising
-/// Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze servers. Third-party boundary: rustls takes
-/// it in std's `Arc`.
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::blaze_pqc::default_provider())
-}
-
-fn server_provider() -> Arc<CryptoProvider> {
-    // Prioritizes Blaze's 4-family Quad-Hybrid (`0xFE01`) for Blaze clients while serving
-    // `X25519MLKEM768` to browsers and standard clients.
-    Arc::new(rustls::crypto::blaze_pqc::default_server_provider())
-}
-
-/// quinn-proto's transport config of `limits`; one per config, in std's `Arc` as quinn-proto
-/// takes it.
-fn transport<'a>(limits: &Transport, alloc: SharedAlloc<'a>) -> Result<Arc<TransportConfig>, Error<'a>> {
+/// `blaze-quic`'s transport config of `limits`.
+fn transport<'a>(limits: &Transport, alloc: SharedAlloc<'a>) -> Result<TransportConfig, Error<'a>> {
     let mut transport = TransportConfig::default();
-    let idle = IdleTimeout::try_from(limits.idle).map_err(|_| {
+    transport.max_idle_timeout(Some(limits.idle)).map_err(|()| {
         config_error(alloc, format_args!("the idle timeout {:?} is past QUIC's", limits.idle))
     })?;
-    transport.max_idle_timeout(Some(idle));
     transport.keep_alive_interval(limits.keep_alive);
-    Ok(Arc::new(transport))
+    Ok(transport)
 }
 
-/// The rustls server config of `identity`: TLS 1.3, ALPN `h3`, no client certificates. Also
-/// the check that rustls takes the certificate and key at all; a refusal is in `alloc`.
-pub fn server_tls<'a>(identity: &Identity, alloc: SharedAlloc<'a>) -> Result<rustls::ServerConfig, Error<'a>> {
-    let refused = |why: rustls::Error| {
-        config_error(alloc, format_args!("rustls did not take the certificate and key: {why}"))
-    };
-    let mut tls = rustls::ServerConfig::builder_with_provider(server_provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(refused)?
-        .with_no_client_auth()
-        .with_single_cert(
-            // Third-party boundary: rustls owns its certificate chain and key as std vectors,
-            // copied once per config.
-            std::vec![CertificateDer::from(identity.cert_der.clone())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.key_der.clone())),
-        )
-        .map_err(refused)?;
-    // Third-party boundary: rustls's ALPN list is std vectors.
-    tls.alpn_protocols = std::vec![ALPN.to_vec()];
-    // Honor server kx_group and cipher-suite priority so Blaze clients automatically upgrade
-    // to the 4-family Quad-Hybrid (`0xFE01`) while standard browsers negotiate `X25519MLKEM768`.
-    tls.ignore_client_order = true;
+/// Native `blaze-tls` server config of `identity`: TLS 1.3, ALPN `h3`, validated cert/key pair,
+/// and ephemeral random ticket key for 0-RTT resumption.
+pub fn server_tls<'a>(
+    identity: &Identity,
+    alloc: SharedAlloc<'a>,
+) -> Result<TlsServerConfig, Error<'a>> {
+    let mut tls = TlsServerConfig::new(&identity.cert_der, &identity.key_der).map_err(|why| {
+        config_error(alloc, format_args!("blaze-tls did not take the certificate and key: {why}"))
+    })?;
+    let _ = tls.alpn.push(ALPN);
+    let ticket_key = crate::roots::os_random_32().map_err(|()| {
+        config_error(alloc, format_args!("OS random for server ticket key failed"))
+    })?;
+    tls.ticket_key = ticket_key;
+    tls.accept_early_data = true;
     Ok(tls)
 }
 
-/// quinn-proto's server config of `config`; a refusal is in `alloc`.
+/// `blaze-quic` server config of `config`; a refusal is in `alloc`.
 pub(crate) fn server<'a>(
     config: &ServerConfig,
     alloc: SharedAlloc<'a>,
-) -> Result<Arc<quinn_proto::ServerConfig>, Error<'a>> {
-    let mut tls = server_tls(&config.identity, alloc)?;
-    // Early data is taken: QUIC allows only 0 or u32::MAX here (RFC 9001, 4.6.1), and
-    // quinn-proto's conversion leaves it as given. rustls takes it only with its default,
-    // stateful resumption (a ticket is a key into this config's session cache, so each is
-    // taken once and a replayed first flight is refused by rustls).
-    tls.max_early_data_size = u32::MAX;
-    let quic = QuicServerConfig::try_from(tls).map_err(|why| {
-        config_error(alloc, format_args!("quinn-proto did not take the TLS config: {why}"))
-    })?;
-    let mut server = quinn_proto::ServerConfig::with_crypto(Arc::new(quic));
-    server.transport_config(transport(&config.transport, alloc)?);
-    Ok(Arc::new(server))
+) -> Result<blaze_quic::ServerConfig, Error<'a>> {
+    let tls = server_tls(&config.identity, alloc)?;
+    let tp = transport(&config.transport, alloc)?;
+    Ok(blaze_quic::ServerConfig::new(tls, tp))
 }
 
-/// quinn-proto's client config of `config`, with the rustls config inside it and its ticket
-/// store: every connection made with it resumes from the store and offers early data. A
-/// refusal is in `alloc`.
-pub(crate) fn client<'a>(config: &ClientConfig, alloc: SharedAlloc<'a>) -> Result<Client, Error<'a>> {
-    let provider = provider();
-    let algorithms = provider.signature_verification_algorithms;
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|why| config_error(alloc, format_args!("rustls refused TLS 1.3 with blaze-pqc: {why}")))?;
-    let mut tls = match &config.trust {
-        Trust::Pinned(pins) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Pinned { pins: pins.clone(), algorithms }))
-            .with_no_client_auth(),
-        Trust::Roots(roots) => builder.with_root_certificates(Arc::clone(roots)).with_no_client_auth(),
+/// `blaze-quic` client config of `config` with its resumption ticket store.
+pub(crate) fn client<'a>(
+    config: &ClientConfig,
+    alloc: SharedAlloc<'a>,
+) -> Result<Client<'a>, Error<'a>> {
+    let mut tls = TlsClientConfig::new();
+    let _ = tls.alpn.push(ALPN);
+    let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'a>> = match &config.trust {
+        Trust::Pinned(pins) => Arc::new_in(PinnedVerifier { pins: pins.clone() }, alloc),
+        Trust::Roots(roots) => Arc::new_in(RootsVerifier { roots: StdArc::clone(roots) }, alloc),
     };
-    // Third-party boundary: rustls's ALPN list is std vectors.
-    tls.alpn_protocols = std::vec![ALPN.to_vec()];
-    let tickets = Arc::new(Tickets::new());
-    tls.resumption = Resumption::store(Arc::clone(&tickets) as Arc<dyn ClientSessionStore>);
-    tls.enable_early_data = true;
-    let tls = Arc::new(tls);
-    // From the Arc, so the config inside quinn-proto is this very one: a ticket decoded under
-    // `tls` is `compatible_config` with the connections quinn-proto makes.
-    let quic = QuicClientConfig::try_from(Arc::clone(&tls)).map_err(|why| {
-        config_error(alloc, format_args!("quinn-proto did not take the TLS config: {why}"))
-    })?;
-    let mut client = quinn_proto::ClientConfig::new(Arc::new(quic));
-    client.transport_config(transport(&config.transport, alloc)?);
-    Ok(Client { quic: client, tls, tickets })
+    let tp = transport(&config.transport, alloc)?;
+    let quic = blaze_quic::ClientConfig::new(tls, verifier, tp);
+    Ok(Client { quic, tickets: Tickets::new() })
 }
 
-/// `serverCertificateHashes`' check, as rustls's verifier.
-#[derive(Debug)]
-struct Pinned {
+/// `serverCertificateHashes` verifier implementing [`blaze_tls::CertVerifier`].
+struct PinnedVerifier {
     pins: FixedVec<[u8; 32], MOST_PINS>,
-    algorithms: WebPkiSupportedAlgorithms,
 }
 
-impl ServerCertVerifier for Pinned {
+impl CertVerifier for PinnedVerifier {
     fn verify_server_cert(
         &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        // Third-party boundary: rustls carries a verifier's own error in std's `Arc`; it stays
-        // typed there, and rustls sends the peer `bad_certificate`.
-        check_pinned(end_entity.as_ref(), &self.pins, now.as_secs()).map_err(|why| {
-            rustls::Error::InvalidCertificate(CertificateError::Other(OtherError(Arc::new(why))))
+        leaf_der: &[u8],
+        _intermediate_ders: &[&[u8]],
+        _server_name: &ServerName,
+        now_unix_secs: u64,
+    ) -> Result<OwnedPublicKey, X509Error> {
+        check_pinned(leaf_der, &self.pins, now_unix_secs).map_err(|why| match why {
+            PinRefused::NotPinned { .. } => X509Error::UnknownIssuer,
+            PinRefused::NotDer(_) => X509Error::InvalidDerLength,
+            PinRefused::NotP256 => X509Error::UnsupportedPublicKey,
+            PinRefused::ValidTooLong { .. } => X509Error::InvalidValidityTime,
+            PinRefused::NotValidNow { not_before_s, not_after_s, now_s } => {
+                if now_s < not_before_s {
+                    X509Error::NotYetValid { now: now_s, not_before: not_before_s }
+                } else {
+                    X509Error::Expired { now: now_s, not_after: not_after_s }
+                }
+            }
         })?;
-        Ok(ServerCertVerified::assertion())
+        let parsed = parse_certificate(leaf_der)?;
+        OwnedPublicKey::from_borrowed(parsed.public_key)
     }
+}
 
-    fn verify_tls12_signature(
+/// WebPKI root-store verifier implementing [`blaze_tls::CertVerifier`].
+struct RootsVerifier {
+    roots: StdArc<RootCertStore>,
+}
+
+impl CertVerifier for RootsVerifier {
+    fn verify_server_cert(
         &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
-    }
-
-    /// Third-party boundary: rustls's trait returns a std vector.
-    fn supported_verify_schemes(&self) -> std::vec::Vec<SignatureScheme> {
-        self.algorithms.supported_schemes()
+        leaf_der: &[u8],
+        intermediate_ders: &[&[u8]],
+        server_name: &ServerName,
+        now_unix_secs: u64,
+    ) -> Result<OwnedPublicKey, X509Error> {
+        verify_server_chain(leaf_der, intermediate_ders, self.roots.as_ref(), server_name, now_unix_secs)
     }
 }
 

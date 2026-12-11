@@ -1,0 +1,353 @@
+//! Portable ISO C99 Stage-0/Stage-1 bootstrap PAL for `blaze-sys`.
+//!
+//! Backed by real POSIX/C99 OS primitives in `tools/mblaze/runtime/mblaze_sys_pal.h`
+//! (`mmap`, `munmap`, `mprotect`, `madvise`, `sysconf(_SC_PAGESIZE)`, `clock_gettime`,
+//! `sched_yield`, `uname`, `abort`) so `blaze-spin`, `blaze-mem`, `blaze-ids`,
+//! `blaze-format-core`, `parser`, and all downstream `blaze-bootstrap` crates compile
+//! cleanly to strict ISO C99 with zero inline assembly and zero `libc` crate dependency.
+
+#![no_std]
+
+use core::fmt;
+use core::ptr::NonNull;
+
+extern "C" {
+    fn mb_sys_page_size() -> usize;
+    fn mb_sys_mmap(len: usize, prot_bits: u32, flags_bits: u32, err_out: *mut i32) -> *mut u8;
+    fn mb_sys_munmap(addr: *mut u8, len: usize) -> i32;
+    fn mb_sys_mprotect(addr: *mut u8, len: usize, prot_bits: u32) -> i32;
+    fn mb_sys_madvise(addr: *mut u8, len: usize, advice_code: u32) -> i32;
+    fn mb_sys_clock_gettime(clk_id: u32, sec_out: *mut i64, nsec_out: *mut i64) -> i32;
+    fn mb_sys_sched_yield() -> i32;
+    fn mb_sys_uname_copy(sysname_out: *mut i8, sys_cap: usize, release_out: *mut i8, rel_cap: usize) -> i32;
+    fn mb_sys_abort() -> !;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Errno {
+    Perm,
+    NoEnt,
+    Srch,
+    Intr,
+    Io,
+    Badf,
+    Again,
+    NoMem,
+    Acces,
+    Fault,
+    Exist,
+    NotDir,
+    IsDir,
+    Inval,
+    Pipe,
+    NoSys,
+    Other(u16),
+}
+
+impl Errno {
+    pub const fn from_raw(raw: i32) -> Errno {
+        match raw {
+            1 => Errno::Perm,
+            2 => Errno::NoEnt,
+            3 => Errno::Srch,
+            4 => Errno::Intr,
+            5 => Errno::Io,
+            9 => Errno::Badf,
+            11 | 35 => Errno::Again,
+            12 => Errno::NoMem,
+            13 => Errno::Acces,
+            14 => Errno::Fault,
+            17 => Errno::Exist,
+            20 => Errno::NotDir,
+            21 => Errno::IsDir,
+            22 => Errno::Inval,
+            32 => Errno::Pipe,
+            38 | 78 => Errno::NoSys,
+            other => Errno::Other(other as u16),
+        }
+    }
+
+    pub const fn raw(self) -> u16 {
+        match self {
+            Errno::Perm => 1,
+            Errno::NoEnt => 2,
+            Errno::Srch => 3,
+            Errno::Intr => 4,
+            Errno::Io => 5,
+            Errno::Badf => 9,
+            Errno::Again => 11,
+            Errno::NoMem => 12,
+            Errno::Acces => 13,
+            Errno::Fault => 14,
+            Errno::Exist => 17,
+            Errno::NotDir => 20,
+            Errno::IsDir => 21,
+            Errno::Inval => 22,
+            Errno::Pipe => 32,
+            Errno::NoSys => 38,
+            Errno::Other(v) => v,
+        }
+    }
+}
+
+impl fmt::Display for Errno {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("errno")
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fd(pub i32);
+
+impl Fd {
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+    pub const fn from_raw(raw: i32) -> Fd {
+        Fd(raw)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Timespec {
+    pub sec: i64,
+    pub nsec: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct Path<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Path<'a> {
+    pub const fn new(bytes: &'a [u8]) -> Path<'a> {
+        Path { bytes }
+    }
+    pub const fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+}
+
+pub mod facts {
+    use core::fmt;
+    use super::{Errno, mb_sys_page_size};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum AuxError {
+        Prctl(Errno),
+        Proc(Errno),
+        Sysconf(Errno),
+        Invalid,
+    }
+
+    impl fmt::Display for AuxError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("aux error")
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Aux {
+        page: usize,
+    }
+
+    impl Aux {
+        pub fn from_system() -> Result<Aux, AuxError> {
+            let p = unsafe { mb_sys_page_size() };
+            if p == 0 || !p.is_power_of_two() {
+                return Err(AuxError::Invalid);
+            }
+            Ok(Aux { page: p })
+        }
+
+        pub const fn page_size(&self) -> usize {
+            self.page
+        }
+    }
+}
+
+pub mod posix {
+    pub mod io {
+        use core::ops::BitOr;
+        use core::ptr::NonNull;
+        use super::super::{
+            Errno, Fd, Path, Timespec, mb_sys_clock_gettime, mb_sys_madvise, mb_sys_mmap,
+            mb_sys_mprotect, mb_sys_munmap,
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum ClockId {
+            Monotonic,
+            Realtime,
+        }
+
+        pub fn clock_gettime(id: ClockId) -> Result<Timespec, Errno> {
+            let mut sec: i64 = 0;
+            let mut nsec: i64 = 0;
+            let cid: u32 = match id {
+                ClockId::Monotonic => 0,
+                ClockId::Realtime => 1,
+            };
+            let rc = unsafe { mb_sys_clock_gettime(cid, &mut sec, &mut nsec) };
+            if rc != 0 {
+                return Err(Errno::from_raw(rc));
+            }
+            Ok(Timespec { sec, nsec })
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct Prot(pub u32);
+
+        impl Prot {
+            pub const NONE: Prot = Prot(0);
+            pub const READ: Prot = Prot(1);
+            pub const WRITE: Prot = Prot(2);
+            pub const EXEC: Prot = Prot(4);
+        }
+
+        impl BitOr for Prot {
+            type Output = Prot;
+            fn bitor(self, rhs: Prot) -> Prot {
+                Prot(self.0 | rhs.0)
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct MapFlags(pub u32);
+
+        impl MapFlags {
+            pub const PRIVATE: MapFlags = MapFlags(1);
+            pub const ANONYMOUS: MapFlags = MapFlags(2);
+            pub const FIXED: MapFlags = MapFlags(4);
+            pub const NO_RESERVE: MapFlags = MapFlags(8);
+            pub const HUGETLB: MapFlags = MapFlags(16);
+            pub const HUGE_2MB: MapFlags = MapFlags(32);
+        }
+
+        impl BitOr for MapFlags {
+            type Output = MapFlags;
+            fn bitor(self, rhs: MapFlags) -> MapFlags {
+                MapFlags(self.0 | rhs.0)
+            }
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum Advice {
+            Normal,
+            DontNeed,
+            FreeReusable,
+            FreeReuse,
+            WillNeed,
+            HugePage,
+            NoHugePage,
+            DontFork,
+            PopulateWrite,
+            Collapse,
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct OpenFlags(pub u32);
+
+        impl OpenFlags {
+            pub const READ: OpenFlags = OpenFlags(0);
+            pub const CLOSE_ON_EXEC: OpenFlags = OpenFlags(1);
+        }
+
+        impl BitOr for OpenFlags {
+            type Output = OpenFlags;
+            fn bitor(self, rhs: OpenFlags) -> OpenFlags {
+                OpenFlags(self.0 | rhs.0)
+            }
+        }
+
+        pub struct OwnedFd(pub Fd);
+
+        pub unsafe fn mmap(
+            _addr: Option<NonNull<u8>>,
+            len: usize,
+            prot: Prot,
+            flags: MapFlags,
+            _fd: Option<Fd>,
+            _offset: i64,
+        ) -> Result<NonNull<u8>, Errno> {
+            let mut err: i32 = 0;
+            let p = mb_sys_mmap(len, prot.0, flags.0, &mut err);
+            match NonNull::new(p) {
+                Some(nn) => Ok(nn),
+                None => Err(Errno::from_raw(if err != 0 { err } else { 12 })),
+            }
+        }
+
+        pub unsafe fn munmap(addr: NonNull<u8>, len: usize) -> Result<(), Errno> {
+            let rc = mb_sys_munmap(addr.as_ptr(), len);
+            if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
+        }
+
+        pub unsafe fn mprotect(addr: NonNull<u8>, len: usize, prot: Prot) -> Result<(), Errno> {
+            let rc = mb_sys_mprotect(addr.as_ptr(), len, prot.0);
+            if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
+        }
+
+        pub unsafe fn madvise(addr: NonNull<u8>, len: usize, advice: Advice) -> Result<(), Errno> {
+            let code: u32 = match advice {
+                Advice::DontNeed => 1,
+                Advice::FreeReusable => 2,
+                Advice::FreeReuse => 3,
+                Advice::WillNeed => 4,
+                _ => 0,
+            };
+            let rc = mb_sys_madvise(addr.as_ptr(), len, code);
+            if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
+        }
+
+        pub fn open(_path: Path<'_>, _flags: OpenFlags, _mode: u32) -> Result<OwnedFd, Errno> {
+            Err(Errno::NoSys)
+        }
+
+        pub fn read(_fd: Fd, _buf: &mut [u8]) -> Result<usize, Errno> {
+            Err(Errno::NoSys)
+        }
+    }
+
+    pub mod proc {
+        use super::super::{Errno, mb_sys_sched_yield};
+
+        pub fn sched_yield() -> Result<(), Errno> {
+            let rc = unsafe { mb_sys_sched_yield() };
+            if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
+        }
+    }
+
+    pub mod signal {
+        use super::super::mb_sys_abort;
+
+        pub fn abort() -> ! {
+            unsafe { mb_sys_abort() }
+        }
+    }
+
+    pub mod thread {
+        use super::super::{Errno, mb_sys_uname_copy};
+
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy)]
+        pub struct utsname {
+            pub sysname: [i8; 256],
+            pub release: [i8; 256],
+        }
+
+        pub fn system_name() -> Result<utsname, Errno> {
+            let mut u = utsname {
+                sysname: [0; 256],
+                release: [0; 256],
+            };
+            let rc = unsafe {
+                mb_sys_uname_copy(u.sysname.as_mut_ptr(), 256, u.release.as_mut_ptr(), 256)
+            };
+            if rc != 0 {
+                return Err(Errno::from_raw(rc));
+            }
+            Ok(u)
+        }
+    }
+}

@@ -28,9 +28,8 @@ one level down:
     library/                  the standard library blaze builds, upstream's sources with blaze's changes
     vendor/                   third-party crates blaze patches or builds as dependencies
     harness/                  the test harnesses and their fixtures
-    tools/                    what builds, releases and measures blaze: nix/ (the flake's unit graphs), pgo/
-                              (the pinned PGO profiles), typed-input/ (the Python workspace's shared
-                              helper), v2/ (the lanes' scripts and queue)
+    tools/                    what builds, releases and measures blaze: ratchets/, astlog/, and pgo/
+                              (the pinned PGO profiles)
     docs/                     these documents; docs/plan.md and docs/plan/ the plan, bounds, decisions
                               and design specs; docs/future/ plans not started; fed1eb428d:docs/reports/
                               historical working reports
@@ -168,7 +167,7 @@ itself is built with that nightly by blaze, which brings it (`blaze toolchain`):
 no `cargo` or `rustc` of it is run. The pin is written in that
 one file; everything else reads it or is written from it:
 
-- `pins/rust.txt` (by `harness/toolchain_pins.py '{"write": true}'`): the
+- `pins/rust.txt` (by `blaze run -q -p scripts --bin toolchain_pins -- '{"write": true}'`): the
   sha256 and size of each file blaze downloads as its own toolchain, the nightly's `rustc -V`
   line and its rust-lang/rust commit. A rustc is taken for the pinned one by that whole line,
   since every nightly of a release has the same number.
@@ -179,8 +178,8 @@ one file; everything else reads it or is written from it:
   the Rust ABI in the code generator, `vtable.rs`, `type_id.rs`, symbol names (v0) in
   `symbols.rs`, the intrinsics and lang items, the test harness's call into libtest.
 - Rust reads every pinned fact from `crates/blaze-pins` (constants parsed at compile time from
-  `pins/`, [pins/README.md](../pins/README.md)) and Python from `harness/toolchain_pins.py`; no
-  copy of a pinned value is kept anywhere else.
+  `pins/`, [pins/README.md](../pins/README.md)) and `scripts/src/bin/toolchain_pins.rs` writes
+  `pins/rust.txt`; no copy of a pinned value is kept anywhere else.
 - `site/install.sh` (which names `pins/toolchain` and lets blaze fetch it), the flake (`rust-bin.nightly.<date>`, for the dev shells and the
   bench nightly alike) and `Cargo.toml`'s `rust-version`.
 
@@ -384,29 +383,29 @@ quote, merge origin/main into the branch, build the release `blaze-cli` and `bla
 `cargo +$(cat pins/toolchain) run --locked -q -p scripts --bin smoke -- '{"blaze": "<that blaze>", "work": "<an empty directory>"}' > smoke.txt`
 (`scripts/src/bin/smoke.rs`; it exits 0 only for `verdict ok`; the smoke and its release build
 still run through cargo, a gap). The quote, the block in smoke.txt
-whose first line is `blaze-smoke 2`, goes in the pull request's body, and `land.py` puts it there
-from the file you give it. `land.py` refuses to open, resume or merge a pull request whose quote
+whose first line is `blaze-smoke 2`, goes in the pull request's body, and `scripts/src/bin/land.rs` puts it there
+from the file you give it. `land` refuses to open, resume or merge a pull request whose quote
 does not name its head's exact tree, clean, with verdict ok, or whose head no longer contains
 main; no flag skips this, and an admin merge needs the quote too. Once the branch's work is
 committed, the local gate passed ([What a change needs](#what-a-change-needs)) and the smoke run,
 run
 
-    python3 .github/scripts/land.py '{"what": "what the branch does", "smoke": "smoke.txt"}'
+    blaze run -q -p scripts --bin land -- '{"what": "what the branch does", "smoke": "smoke.txt"}'
 
 It pushes the branch, opens its pull request ("Merge <branch>: what the branch does") with the
 quote in its body, and starts the waiting that merges it. The pull request's own run is the merge gate
-([What a change needs](#what-a-change-needs)); a failure there ends `land.py`
+([What a change needs](#what-a-change-needs)); a failure there ends `land`
 with the check's link. A red gate is fixed or its failure is listed as known with its cause, never passed by. Once it
 passes, the waiting asks `smoke` again about the body's quote and the head GitHub has, and merges
 the branch with a merge commit pinned to that head, as `git merge --no-ff` would. The branch
 must contain main, since the quote is of the tree that becomes main: when main has moved past
 the head, the waiting refuses, and the branch gets `git merge origin/main`, a new build and a new
 smoke. The workflow also runs on `merge_group`, so a merge queue would get the same gate, but
-`land.py` uses none: it merges with `gh pr merge --merge --match-head-commit <head>` itself. `land.py` waits for the merge and prints the commit, or says why
+`land` uses none: it merges with `gh pr merge --merge --match-head-commit <head>` itself. `land` waits for the merge and prints the commit, or says why
 the pull request did not merge; then fix the branch and run it again. The waiting runs in a
-process of its own that outlives `land.py`, its terminal and a tool that ends its process group,
-writing to `.git/land/pr-N.log` in the main checkout; `land.py '{"follow": true}'` (or
-`'{"follow": N}'`) follows it again, as does running `land.py` again on the branch, so nobody
+process of its own that outlives `land`, its terminal and a tool that ends its process group,
+writing to `.git/land/pr-N.log` in the main checkout; `blaze run -q -p scripts --bin land -- '{"follow": true}'` (or
+`'{"follow": N}'`) follows it again, as does running `land` again on the branch, so nobody
 polls GitHub by hand. Once it has merged, GitHub deletes the branch on origin;
 remove the local branch (`git branch -D <branch>`).
 

@@ -1298,10 +1298,11 @@ fn advance_machine_to_phase(
     if target_phase == Phase::ExpectServerHello {
         return (m, send_c, recv_c);
     }
+    let verifier = crate::RootStoreVerifier(&fx.roots);
     let _s1 = m
         .handle_message(
             fx.valid_sh.as_slice(),
-            &fx.roots,
+            &verifier,
             &mut send_c,
             &mut recv_c,
             MAX_PLAINTEXT_LEN,
@@ -1316,7 +1317,7 @@ fn advance_machine_to_phase(
     let _s2 = m
         .handle_message(
             fx.valid_ee.as_slice(),
-            &fx.roots,
+            &verifier,
             &mut send_c,
             &mut recv_c,
             MAX_PLAINTEXT_LEN,
@@ -1332,7 +1333,7 @@ fn advance_machine_to_phase(
         let _s_cr = m
             .handle_message(
                 fx.valid_cr.as_slice(),
-                &fx.roots,
+                &verifier,
                 &mut send_c,
                 &mut recv_c,
                 MAX_PLAINTEXT_LEN,
@@ -1346,7 +1347,7 @@ fn advance_machine_to_phase(
     let _s3 = m
         .handle_message(
             fx.valid_cert.as_slice(),
-            &fx.roots,
+            &verifier,
             &mut send_c,
             &mut recv_c,
             MAX_PLAINTEXT_LEN,
@@ -1361,7 +1362,7 @@ fn advance_machine_to_phase(
     let _s4 = m
         .handle_message(
             fx.valid_cv.as_slice(),
-            &fx.roots,
+            &verifier,
             &mut send_c,
             &mut recv_c,
             MAX_PLAINTEXT_LEN,
@@ -1376,7 +1377,7 @@ fn advance_machine_to_phase(
     let _s5 = m
         .handle_message(
             fx.valid_fin.as_slice(),
-            &fx.roots,
+            &verifier,
             &mut send_c,
             &mut recv_c,
             MAX_PLAINTEXT_LEN,
@@ -1468,9 +1469,10 @@ fn fuzz_tls13_all_handshake_phases_direct() {
             };
             assert!(len <= msg_buf.len());
 
+            let verifier = crate::RootStoreVerifier(&fx.roots);
             let res = m.handle_message(
                 &msg_buf[..len],
-                &fx.roots,
+                &verifier,
                 &mut send_c,
                 &mut recv_c,
                 MAX_PLAINTEXT_LEN,

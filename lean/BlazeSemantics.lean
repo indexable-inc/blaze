@@ -2,16 +2,23 @@ import BlazeSemantics.AArch64
 import BlazeSemantics.Air
 import BlazeSemantics.RewriteVerify
 import BlazeSemantics.TransVal
+import BlazeSemantics.X86_64
+import BlazeSemantics.X86TransVal
 
 /-!
 # BlazeSemantics — End-to-End Formal Semantics & Verified Optimizer Foundation
 
 Umbrella module exporting the complete zero-TCB formal verification stack for Blaze
-optimizer passes, declarative rewrite tables, and AIR → AArch64 translation validation:
+optimizer passes, declarative rewrite tables, and AIR → AArch64 / x86-64 translation validation:
 
 - `BlazeSemantics.AArch64`: Unified AArch64 ISA operational semantics extending `BlazeAarch64`
   (zero ISA duplication), determinism & raw 32-bit word equivalence, 16/32/64-bit memory
   round-trips, all 10 `IntCond ↔ AArch64.Cond` NZCV flag theorems, and `BinaryVerifier` SFI bridge.
+- `BlazeSemantics.X86_64`: Formal x86-64 ISA operational semantics (`RAX..R15`, `RIP`, `RFLAGS`,
+  little-endian byte-addressed memory unified with `BlazeAarch64.Mem`), Intel SDM variable-length
+  `REX.W` machine-byte encoder/decoder (`encodeX86`/`decodeX86`) with exact round-trip and length
+  bounds (`1..15` bytes), raw machine-byte equivalence (`stepSeq_matches_stepsArch`), and all 10
+  `IntCond ↔ X86_64.Cond` `RFLAGS` equivalence proofs (`x86_cmp_cond_matches_intCond`).
 - `BlazeSemantics.Air`: Formal Blaze AIR SSA operational semantics (values, widths, poison/UB,
   expressions, basic blocks, fuel-bounded CFG execution, and Alive2 refinement).
 - `BlazeSemantics.RewriteVerify`: Alive2-in-Lean verified peephole & strength-reduction engine
@@ -22,7 +29,12 @@ optimizer passes, declarative rewrite tables, and AIR → AArch64 translation va
   `validateAirPassChain`, `validateLowering`) with proved soundness theorems, concrete
   machine-checked end-to-end proofs down to raw 32-bit AArch64 machine words, and verified ISel
   comptime table exporter (`verifiedIselRules`, `renderBlazeIselTable`).
-- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 29 master theorems rest
+- `BlazeSemantics.X86TransVal`: Zero-TCB executable AIR → x86-64 translation validator
+  (`validateX86Lowering`) with proved soundness (`validateX86Lowering_sound`,
+  `validatePassChainAndX86Lowering_sound`, `validateX86Lowering_raw_bytes_sound`), concrete
+  `decide`-verified Linux System V & Windows x64 raw machine-byte end-to-end proofs, and 26-rule
+  declarative ISel exporter (`verifiedX86IselRules`, `renderBlazeX86IselTable`).
+- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 58 master theorems rest
   solely on standard Lean 4 kernel axioms (`propext`, `Classical.choice`, `Quot.sound`) with
   zero `sorry` and zero `Lean.ofReduceBool`.
 -/

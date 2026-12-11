@@ -182,7 +182,7 @@ fn asuint_is_the_bits() {
 /// `frac` is what `floor` leaves, 0 to 1 also for negatives; `sign` is -1, 0 or 1 and 0 at 0 and
 /// NaN (where `signum` would say 1 and NaN), per component on a vector.
 #[test]
-fn frac_and_sign_are_slangs() {
+fn frac_and_sign_match_gpu_semantics() {
     blaze_sim::check(Config::DEFAULT, |tape| {
         let x = tape.f32_in(-1e4..=1e4, "x");
         let f = frac(x);
@@ -217,8 +217,8 @@ fn lerp_by_a_vector_is_per_component() {
     });
 }
 
-/// Float to integer vectors go toward zero (Slang's `int2(v)`), back exactly; `clamp` on an integer
-/// vector is `max(lo)` then `min(hi)`, so an empty range gives `hi`, as Slang's.
+/// Float to integer vectors go toward zero (`int2(v)`), back exactly; `clamp` on an integer
+/// vector is `max(lo)` then `min(hi)`, so an empty range gives `hi`, matching GPU semantics.
 #[test]
 fn integer_vectors_convert_and_clamp() {
     assert_eq!(vec2(1.9, -1.9).as_ivec2(), ivec2(1, -1));
@@ -239,7 +239,7 @@ struct Lamp {
     light: Vec4,
 }
 
-/// A kernel in light.slang's shape: a uniform, the TLAS, read-only storage, and storage it writes.
+/// A ray-traced lighting kernel shape: a uniform, the TLAS, read-only storage, and storage it writes.
 #[crate::kernel(threads = (8, 8))]
 fn light_cs(
     t: Thread,

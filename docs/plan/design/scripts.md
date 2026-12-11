@@ -189,25 +189,23 @@ Nothing is ported one for one that can be deleted instead. Sizes are from 2026-1
 A port keeps the Python's interface exactly (the one argument, `selftest`, the text printed,
 the exit status), so a workflow or a gate row changes only its command. Ports land in
 pairs: the Rust script beside the Python, then, once both were run on the same inputs and
-agreed byte for byte, the switch that deletes the Python and its line of `tools/python-allowed.txt`.
+agreed byte for byte, the switch that deletes the Python file.
 
-**No new Python** (rule guard-the-cause): `tools/python-allowed.txt` lists every tracked `.py`
-file. The `docs` script's `check` (`blaze run -q -p scripts --bin docs -- check`, on the pinned
-release), which every gate runs, fails for a `.py` file that is not on it (write it in Rust)
-and for a line whose file is gone (its `write` takes it out, and never adds one), so the list
-only shrinks. Python is gone when `... --bin docs -- python '{"left": 0}'` passes: the
-list is empty and no `.py` file is tracked; then the check holds that there is no `.py` file at
-all.
+**No new Python** (rule guard-the-cause): zero `.py` files are allowed in the tree. The `docs`
+script's `check` (`blaze run -q -p scripts --bin docs -- check`, on the pinned release), which
+every gate runs, fails for any `.py` file anywhere in the repository and refuses re-creating the
+retired legacy allowlist. Python is gone (`... --bin docs -- python '{"left": 0}'` holds at hard
+zero).
 
 ## Ports and their parity
 
-Tier 0 is in the tree: `crates/blaze-script` (the typed input with `tools/typed-input`'s
-refusals word for word, JSON written as `json.dumps` writes it, a program run with its output
-captured) and the package `scripts/`, both checked by stage 0 (`blaze check -p blaze-script -p
-scripts`, `blaze test -p blaze-script`, on 0.20261105.4).
+Tier 0 is in the tree: `crates/blaze-script` (the typed input matching the retired Python
+`typed_input`'s refusals word for word, JSON written as `json.dumps` writes it, a program run
+with its output captured) and the package `scripts/`, both checked by stage 0 (`blaze check -p
+blaze-script -p scripts`, `blaze test -p blaze-script`, on 0.20261105.4).
 
-A ported script is switched to (its workflow step, gate row and docs changed, the Python and
-its line of `tools/python-allowed.txt` deleted) only after both were run on the same tree and
+A ported script is switched to (its workflow step, gate row and docs changed, and the Python
+deleted) only after both were run on the same tree and
 agreed. `R` is `blaze run -p scripts --bin`; every command runs at the root of one checkout with
 stage 0; "equal" is standard output, standard error and the exit status, byte for byte, unless
 the row says otherwise. `state`: `written` (the Rust is in the tree, not yet compared), `agreed`

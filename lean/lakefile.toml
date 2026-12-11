@@ -2,7 +2,7 @@
 # written against, the checked-in models the golden tests hold to the translator's output, and
 # the proofs that live beside each crate's `src/`. No dependency: core Lean only.
 name = "blaze"
-defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics"]
+defaultTargets = ["Blaze", "BlazeModel", "BlazeMir", "BlazeValidated", "BlazeGraph", "BlazeCore", "BlazeStd", "BlazeSafety", "BlazeLir", "BlazeAarch64", "BlazeSemantics", "BlazeCrypto", "BlazeVerifiedBootstrap"]
 
 # The library (`Blaze.Result`, `Blaze.Scalar`, `Blaze.Slice`, `Blaze.Std`), the semantics of MIR
 # (`Blaze.Mir.*`: syntax, values, `step`, `run`, the proved passes) and their tests.
@@ -70,6 +70,19 @@ globs = ["BlazeAarch64.*"]
 [[lean_lib]]
 name = "BlazeSemantics"
 globs = ["BlazeSemantics.*"]
+
+# Formally verified finite-field, NTT, and constant-time cryptography proofs
+# (Curve25519 GF(2^255 - 19), ML-KEM mod 3329, ML-DSA mod 8380417, constant-time masking).
+[[lean_lib]]
+name = "BlazeCrypto"
+globs = ["BlazeCrypto.*"]
+
+# Formally verified bootstrap foundation: MiniBlaze source language, proved reference compiler
+# down to raw 32-bit AArch64 machine words (extending BlazeAarch64 & BlazeSemantics), and a
+# minimal ~250-line self-contained proof-certificate kernel.
+[[lean_lib]]
+name = "BlazeVerifiedBootstrap"
+globs = ["BlazeVerifiedBootstrap.*"]
 
 # The compiled model of `blaze_graph::ledger::fnv1a_from`, for harness/lean_differential.py.
 [[lean_exe]]

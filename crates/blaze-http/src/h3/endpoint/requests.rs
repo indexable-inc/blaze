@@ -12,7 +12,7 @@ use core::{fmt, time::Duration};
 use core::net::SocketAddr;
 
 use blaze_own::{BTreeMap, SharedAlloc, String, Vec, format_in};
-use quinn_proto::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
+use blaze_quic::{ConnectionError, Dir, Side, StreamId, TransportErrorCode};
 
 use super::{
     super::{
@@ -157,20 +157,28 @@ impl<'a> Endpoint<'a> {
         server_name: &str,
     ) -> Result<super::ConnId, Error<'a>> {
         let alloc = self.alloc;
-        let Some(client) = &self.client else {
-            return Err(error(
-                alloc,
-                Some(to),
-                Step::Config,
-                format_args!("this endpoint was made without a ClientConfig"),
-            ));
+        let (quic_cfg, ticket) = match self.client.as_mut() {
+            Some(client) => (client.quic.clone(), client.tickets.take(server_name)),
+            None => {
+                return Err(error(
+                    alloc,
+                    Some(to),
+                    Step::Config,
+                    format_args!("this endpoint was made without a ClientConfig"),
+                ));
+            }
         };
-        let quic = client.quic.clone();
+        let seed = crate::roots::os_handshake_seed().map_err(|()| {
+            error(alloc, Some(to), Step::Handshake, format_args!("OS random generation failed"))
+        })?;
+        let now_unix_secs = crate::roots::wall_clock_unix_secs().map_err(|()| {
+            error(alloc, Some(to), Step::Handshake, format_args!("system clock before Unix epoch"))
+        })?;
         let (handle, conn) = self
             .quic
-            .connect(self.at(), quic, to, server_name)
+            .connect(self.now, quic_cfg, to, server_name, ticket.as_deref(), seed, now_unix_secs)
             .map_err(|why| error(alloc, Some(to), Step::Handshake, format_args!("{why}")))?;
-        let id = self.add(handle, conn, to, Side::Client, None);
+        let id = self.add(handle, conn, to, server_name, Side::Client, None);
         self.drive(id);
         Ok(id)
     }
@@ -373,7 +381,7 @@ impl<'a> Endpoint<'a> {
 
     /// A ticket a driver kept: connections to its server made from now on resume with it.
     pub fn add_ticket(&mut self, ticket: &Ticket<'_>) -> Result<(), Error<'a>> {
-        let Some(client) = &self.client else {
+        let Some(client) = self.client.as_mut() else {
             return Err(error(
                 self.alloc,
                 None,
@@ -381,7 +389,7 @@ impl<'a> Endpoint<'a> {
                 format_args!("this endpoint was made without a ClientConfig, so it keeps no ticket"),
             ));
         };
-        client.tickets.add(&client.tls, ticket, self.alloc)
+        client.tickets.add(ticket, self.alloc)
     }
 }
 

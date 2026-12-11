@@ -1,15 +1,12 @@
-//! The keyboard's dispatch: scene/20-keys.flecs and the user's `$HARNESS_HOME/keys.flecs` loaded into the world (and
-//! reloaded when the user's file changes), a key matched against their bindings in the active contexts
-//! ([`crate::keys::find`]), and the matched action run by the handler registered under its name. The menu bar and the
-//! palette's hints are read from the same keymap.
+//! The keyboard's dispatch: native `crate::scene::keys` bindings loaded into the world, a key matched
+//! against their bindings in the active contexts ([`crate::keys::find`]), and the matched action run by the
+//! handler registered under its name. The menu bar and the palette's hints are read from the same keymap.
 use super::archive::SearchEdit;
 use super::*;
 use crate::keys::{self, Chord, Keymap};
 use std::path::PathBuf;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
-
-pub(super) const KEYS: &str = include_str!("../../scene/20-keys.flecs");
 
 /// What a key or a menu item came to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +201,11 @@ impl App {
     }
 
     fn run_keys(&mut self, user: Option<&str>) -> Result<(), String> {
+        if let Some(src) = user {
+            if !src.trim().is_empty() {
+                return Err("legacy .flecs user key files are no longer supported after migration to blaze-ecs".to_owned());
+            }
+        }
         let w = self.world.world_ref();
         for root in keys::ROOTS {
             if let Some(e) = w.try_lookup(root) {
@@ -213,12 +215,7 @@ impl App {
         for root in keys::ROOTS {
             w.entity_named(root).add(flecs::OrderedChildren::ID);
         }
-        super::load(&self.world, "20-keys", KEYS)?;
-        // An empty source still clears what the user's file made last time.
-        let e = self.world.script_named("scene::user-keys").build_from_code(user.unwrap_or(""));
-        if let Some(err) = script_error(*e) {
-            return Err(err);
-        }
+        crate::scene::keys::build(w);
         Ok(())
     }
 

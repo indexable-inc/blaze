@@ -1,6 +1,6 @@
 //! Kip's Metal pass (copied from den-native's src/mascot/gpu.rs): each Kip's picture rendered off screen at its own
 //! device pixels (4x MSAA with depth, both memoryless on Apple GPUs, resolved into a half-float texture), then set into
-//! the frame by a composite quad over its contact shadow (shaders/mascot.slang). harness-native-kip says what to draw.
+//! the frame by a composite quad over its contact shadow (`harness-native-shaders::mascot`). harness-native-kip says what to draw.
 //!
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
@@ -11,19 +11,12 @@ use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
 use bytemuck::{Pod, Zeroable};
 use crate::gpu::{ShaderError, ShaderWhy, entry, library};
+use harness_native_shaders::mascot as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::collections::HashMap;
 use core::ptr::NonNull;
-
-mod bindings {
-    include!("../shaders/gen/mascot_bindings.rs");
-}
-
-/// shaders/mascot.slang as MSL, as slangc wrote it (scripts/src/bin/shaders.rs); compiled when the renderer is made
-/// ([`library`]).
-const MASCOT_MSL: &str = include_str!("../shaders/gen/mascot.metal");
 
 /// Samples a pixel of the picture takes.
 const SAMPLES: usize = 4;
@@ -35,7 +28,7 @@ type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
 type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
 type Pso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
-/// `MascotQuad` in shaders/mascot.slang.
+/// `MascotQuad` in `harness-native-shaders::mascot`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 struct QuadParams {
@@ -66,8 +59,8 @@ pub struct Mascots {
     serial: u64,
 }
 
-fn slot(entry: &str, param: &str) -> usize {
-    bindings::BINDINGS.iter().find(|b| b.0 == entry && b.1 == param).unwrap_or_else(|| panic!("no binding {entry}.{param}")).3 as usize
+const fn slot_index(index: u32) -> usize {
+    index as usize
 }
 
 fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
@@ -76,13 +69,16 @@ fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
 }
 
 impl Mascots {
-    /// Kip's pipelines on `dev`, from mascot.metal compiled.
+    /// Kip's pipelines on `dev`, emitted from `harness-native-shaders::mascot` and compiled by Metal.
     ///
     /// # Errors
-    /// mascot.metal that Metal does not compile, an entry missing from it, or a pipeline Metal does not make ([`ShaderError`]).
-    pub fn new(dev: &Dev) -> Result<Self, ShaderError> {
+    /// MSL emission failure, MSL that Metal does not compile, an entry missing from it, or a pipeline Metal does not make ([`ShaderError`]).
+    pub fn new(dev: &Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, ShaderError> {
         const SHADER: &str = "mascot";
-        let lib = library(dev, SHADER, MASCOT_MSL)?;
+        let mut msl = blaze_own::String::new_in(scratch);
+        harness_native_shaders::emit_msl(&shaders::MODULE, &mut msl)
+            .map_err(|_| ShaderError { shader: SHADER, why: ShaderWhy::Emit })?;
+        let lib = library(dev, SHADER, msl.as_str())?;
         let made = |desc: &MTLRenderPipelineDescriptor, vs: &'static str, fs: &'static str| {
             dev.newRenderPipelineStateWithDescriptor_error(desc)
                 .map_err(|error| ShaderError { shader: SHADER, why: ShaderWhy::Pipeline { vs, fs, error } })
@@ -201,9 +197,9 @@ impl Mascots {
             let (ptr, len) = bytes(&q.uniforms);
             // SAFETY: live bytes (under 4 KB), copied by setBytes; the mesh buffer is live and holds `count` vertices.
             unsafe {
-                enc.setVertexBytes_length_atIndex(ptr, len, slot("mascot_vs", "mf"));
-                enc.setFragmentBytes_length_atIndex(ptr, len, slot("mascot_fs", "mf"));
-                enc.setVertexBuffer_offset_atIndex(Some(&verts), 0, slot("mascot_vs", "verts"));
+                enc.setVertexBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_vs::mf.index));
+                enc.setFragmentBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_fs::mf.index));
+                enc.setVertexBuffer_offset_atIndex(Some(&verts), 0, slot_index(shaders::mascot_vs::verts.index));
                 enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, count);
             }
             enc.endEncoding();
@@ -225,8 +221,8 @@ impl Mascots {
                 let (ptr, len) = bytes(frame);
                 // SAFETY: live bytes, copied by setBytes; a live sampler at a slot the shader declares.
                 unsafe {
-                    enc.setVertexBytes_length_atIndex(ptr, len, slot("mascot_quad_vs", "frame"));
-                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), slot("mascot_quad_fs", "smp"));
+                    enc.setVertexBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_quad_vs::frame.index));
+                    enc.setFragmentSamplerState_atIndex(Some(&self.sampler), slot_index(shaders::mascot_quad_fs::smp.index));
                 }
                 bound = true;
             }
@@ -236,9 +232,9 @@ impl Mascots {
                 let (ptr, len) = bytes(&params);
                 // SAFETY: live bytes, copied by setBytes; a live texture at a slot the shader declares; one quad.
                 unsafe {
-                    enc.setVertexBytes_length_atIndex(ptr, len, slot("mascot_quad_vs", "quad"));
-                    enc.setFragmentBytes_length_atIndex(ptr, len, slot("mascot_quad_fs", "quad"));
-                    enc.setFragmentTexture_atIndex(Some(&p.tex), slot("mascot_quad_fs", "src"));
+                    enc.setVertexBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_quad_vs::quad.index));
+                    enc.setFragmentBytes_length_atIndex(ptr, len, slot_index(shaders::mascot_quad_fs::quad.index));
+                    enc.setFragmentTexture_atIndex(Some(&p.tex), slot_index(shaders::mascot_quad_fs::src.index));
                     enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::TriangleStrip, 0, 4);
                 }
             }

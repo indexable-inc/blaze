@@ -58,6 +58,18 @@ typedef struct MbStrSlice {
     size_t len;
 } MbStrSlice;
 
+static inline MbOrdering mb_str_slice_cmp(MbStrSlice a, MbStrSlice b) {
+    size_t min_len = (a.len < b.len) ? a.len : b.len;
+    if (min_len > 0u) {
+        int c = memcmp(a.ptr, b.ptr, min_len);
+        if (c < 0) { return MB_ORD_LESS; }
+        if (c > 0) { return MB_ORD_GREATER; }
+    }
+    if (a.len < b.len) { return MB_ORD_LESS; }
+    if (a.len > b.len) { return MB_ORD_GREATER; }
+    return MB_ORD_EQUAL;
+}
+
 typedef struct MbSlice_bool { bool *ptr; size_t len; } MbSlice_bool;
 typedef struct MbSliceConst_bool { const bool *ptr; size_t len; } MbSliceConst_bool;
 
@@ -387,6 +399,25 @@ static inline void mb_print_char(uint8_t c) {
 
 static inline void mb_print_newline(void) {
     (void)putchar('\n');
+}
+
+static inline uint32_t mb_reverse_bits_u32(uint32_t x) {
+    x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
+    x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
+    x = ((x & 0x0F0F0F0Fu) << 4u) | ((x >> 4u) & 0x0F0F0F0Fu);
+    x = ((x & 0x00FF00FFu) << 8u) | ((x >> 8u) & 0x00FF00FFu);
+    return (x << 16u) | (x >> 16u);
+}
+static inline uint16_t mb_reverse_bits_u16(uint16_t x) {
+    return (uint16_t)(mb_reverse_bits_u32((uint32_t)x) >> 16u);
+}
+static inline uint8_t mb_reverse_bits_u8(uint8_t x) {
+    return (uint8_t)(mb_reverse_bits_u32((uint32_t)x) >> 24u);
+}
+static inline uint64_t mb_reverse_bits_u64(uint64_t x) {
+    uint64_t hi = (uint64_t)mb_reverse_bits_u32((uint32_t)(x & UINT64_C(0xFFFFFFFF)));
+    uint64_t lo = (uint64_t)mb_reverse_bits_u32((uint32_t)(x >> 32u));
+    return (hi << 32u) | lo;
 }
 
 #endif /* MBLAZE_RT_H */

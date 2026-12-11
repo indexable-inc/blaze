@@ -50,7 +50,7 @@ pub struct BrowserSpec {
 pub struct ShaderSpec {
     /// The element entity.
     pub key: u64,
-    /// slangc's MSL for the wrapped source (entries [`shader::ENTRIES`]).
+    /// Emitted MSL for the wrapped source (entries [`shader::ENTRIES`]).
     pub msl: Rc<str>,
     /// Parsed from the wire's hex key: the pipeline cache key.
     pub msl_key: u64,

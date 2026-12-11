@@ -1,6 +1,7 @@
-//! The Metal renderer: pipelines from the Slang shaders' checked-in MSL (shaders/gen/, written by `scripts shaders`;
-//! Metal compiles it when the renderer is made: [`library`]), instance rings, one pass per target a frame draws (the window,
-//! and each windowed overlay's window: [`Pass`]), all in one command buffer.
+//! The Metal renderer: pipelines compiled from pure-Rust shaders in `harness-native-shaders`
+//! (`gpu::emit::emit_msl`, compiled by Metal when the renderer is made: [`library`]), instance rings,
+//! one pass per target a frame draws (the window, and each windowed overlay's window: [`Pass`]), all
+//! in one command buffer.
 //!
 //! Copied from den-native's gpu.rs (github.com/andrewgazelka/den) and stripped to what harness draws: panels, glyphs and
 //! lines in paint order over a clear colour, plus den's outline glyphs (Slug) for the brand marks (icons.rs), whose curves
@@ -13,6 +14,7 @@ use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteIns
 use block2::RcBlock;
 use bytemuck::Pod;
 use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
+use harness_native_shaders::harness as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
@@ -28,18 +30,9 @@ use std::rc::Rc;
 pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
-/// shaders/harness.slang as MSL, as slangc wrote it (scripts/src/bin/shaders.rs, `{"command": "write", ..}`); its first
-/// line names the `.slang` digest it was made from, which the gate's `shaders stale` row holds to the source.
-const HARNESS_MSL: &str = include_str!("../shaders/gen/harness.metal");
-include!("../shaders/gen/harness_bindings.rs");
-
-/// Slot of an entry point's parameter, from the table `scripts shaders` read out of the generated MSL.
-fn slot(entry: &str, param: &str) -> usize {
-    BINDINGS
-        .iter()
-        .find(|b| b.0 == entry && b.1 == param)
-        .unwrap_or_else(|| panic!("no binding {entry}.{param}"))
-        .3 as usize
+/// Convert a compile-time `gpu::Slot` index to Metal's `usize` binding index.
+const fn slot_index(index: u32) -> usize {
+    index as usize
 }
 
 pub type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
@@ -104,15 +97,17 @@ fn s(x: &str) -> Retained<NSString> {
 
 pub type Library = Retained<ProtocolObject<dyn MTLLibrary>>;
 
-/// Why one of the renderer's shaders could not be made ready, naming it (`harness` or `mascot`: shaders/<name>.slang,
-/// compiled from shaders/gen/<name>.metal).
+/// Why one of the renderer's shaders could not be made ready, naming it (`harness` or `mascot` from
+/// `harness-native-shaders`).
 pub struct ShaderError {
     pub shader: &'static str,
     pub why: ShaderWhy,
 }
 
 pub enum ShaderWhy {
-    /// Metal refused the checked-in MSL.
+    /// Emitting MSL from `harness-native-shaders` failed.
+    Emit,
+    /// Metal refused the emitted MSL.
     Compile(Retained<NSError>),
     /// An entry point the renderer binds is not in the compiled library.
     NoEntry(&'static str),
@@ -122,8 +117,9 @@ pub enum ShaderWhy {
 
 impl Show for ShaderError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
-        out.str("shaders/").str(self.shader).str(".slang (its MSL shaders/gen/").str(self.shader).str(".metal): ");
+        out.str("harness-native-shaders::").str(self.shader).str(": ");
         match &self.why {
+            ShaderWhy::Emit => out.str("could not emit MSL from Rust shader IR"),
             ShaderWhy::Compile(e) => out.str("Metal could not compile it: ").str(&e.localizedDescription().to_string()),
             ShaderWhy::NoEntry(n) => out.str("its entry point ").str(n).str(" is not in the compiled library"),
             ShaderWhy::Pipeline { vs, fs, error } => out
@@ -184,7 +180,7 @@ impl core::fmt::Display for RendererError {
     }
 }
 
-/// The options shaders/gen/'s MSL is compiled with: what the build script's `xcrun metal -std=metal3.1 -ffast-math` gave.
+/// The options the emitted MSL is compiled with: Metal 3.1 with fast math.
 /// No SDK is chosen: the device's own compiler builds for the OS it runs on, so the old per-SDK table (macosx,
 /// iphoneos, iphonesimulator with `-mios-version-min=17.0`) has no counterpart; Metal 3.1 is still iOS 17's and macOS 14's.
 #[allow(deprecated, reason = "`mathMode` is macOS 15's and iOS 18's; the harness loads on iOS 17, where only `fastMathEnabled` exists")]
@@ -195,11 +191,10 @@ fn compile_options() -> Retained<MTLCompileOptions> {
     opts
 }
 
-/// `shader`'s library, compiled from its checked-in MSL `msl` on this thread before the first frame (as media/shader.rs
-/// compiles an element's MSL, but waited for: the renderer has no frame without it). This costs start-up time that the
-/// old prebuilt `.metallib` did not: unmeasured, likely tens of milliseconds for harness.metal on a cold start; Metal
+/// `shader`'s library, compiled from its Blaze-emitted MSL `msl` on this thread before the first frame (as
+/// media/shader.rs compiles an element's MSL, but waited for: the renderer has no frame without it). Metal
 /// keeps compiled libraries in its own on-disk shader cache, keyed by the source, so later starts read them back.
-pub fn library(dev: &Dev, shader: &'static str, msl: &'static str) -> Result<Library, ShaderError> {
+pub fn library(dev: &Dev, shader: &'static str, msl: &str) -> Result<Library, ShaderError> {
     dev.newLibraryWithSource_options_error(&s(msl), Some(&compile_options()))
         .map_err(|e| ShaderError { shader, why: ShaderWhy::Compile(e) })
 }
@@ -234,8 +229,9 @@ fn pipeline(dev: &Dev, lib: &Library, vs: &'static str, fs: &'static str) -> Res
 }
 
 impl Renderer {
-    /// A renderer on `dev`, its shaders compiled from their checked-in MSL ([`library`]). The brand marks' outlines
-    /// (icons.rs) are built in `scratch` and copied into Metal buffers; nothing of `scratch` is kept.
+    /// A renderer on `dev`, its shaders emitted from `harness-native-shaders` and compiled by Metal ([`library`]).
+    /// The emitted MSL and brand marks' outlines (icons.rs) are built in `scratch` and copied into Metal buffers;
+    /// nothing of `scratch` is kept.
     ///
     /// # Errors
     /// A shader Metal does not compile, an entry point missing from it, or a pipeline Metal does not make, naming the
@@ -243,7 +239,10 @@ impl Renderer {
     /// sampler, atlas or outline buffer the device does not make.
     pub fn compiled(dev: Dev, scratch: blaze_own::Alloc<'_>) -> Result<Self, RendererError> {
         let queue = dev.newCommandQueue().ok_or(RendererError::NoQueue)?;
-        let lib = library(&dev, "harness", HARNESS_MSL)?;
+        let mut harness_msl = blaze_own::String::new_in(scratch);
+        harness_native_shaders::emit_msl(&shaders::MODULE, &mut harness_msl)
+            .map_err(|_| ShaderError { shader: "harness", why: ShaderWhy::Emit })?;
+        let lib = library(&dev, "harness", harness_msl.as_str())?;
         let sd = MTLSamplerDescriptor::new();
         sd.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sd.setMagFilter(MTLSamplerMinMagFilter::Linear);
@@ -289,7 +288,7 @@ impl Renderer {
             path: pipeline(&dev, &lib, "path_vs", "path_fs")?,
             sprite: pipeline(&dev, &lib, "sprite_vs", "sprite_fs")?,
             image: pipeline(&dev, &lib, "image_vs", "image_fs")?,
-            kips: crate::kip::Mascots::new(&dev)?,
+            kips: crate::kip::Mascots::new(&dev, scratch)?,
             surface: pipeline(&dev, &lib, "surface_vs", "surface_fs")?,
             dev,
             queue,
@@ -518,34 +517,61 @@ impl Renderer {
                         self.kips.draw(&enc, &draw.frame, &draw.kips[lo..hi]);
                         continue;
                     }
-                    let (pso, vs, fs, buf, stride) = match sg.kind {
+                    let (pso, vs_frame, vs_insts, fs_frame, buf, stride) = match sg.kind {
                         SegKind::Kip => continue,
-                        SegKind::Panel => {
-                            (&self.panel, "panel_vs", "panel_fs", &pb, core::mem::size_of::<PanelInst>())
-                        }
-                        SegKind::Glyph => {
-                            (&self.glyph, "glyph_vs", "glyph_fs", &gb, core::mem::size_of::<GlyphInst>())
-                        }
-                        SegKind::Line => {
-                            (&self.line, "line_vs", "line_fs", &lb, core::mem::size_of::<LineInst>())
-                        }
-                        SegKind::Path => {
-                            (&self.path, "path_vs", "path_fs", &ab, core::mem::size_of::<PathInst>())
-                        }
+                        SegKind::Panel => (
+                            &self.panel,
+                            shaders::panel_vs::frame.index,
+                            shaders::panel_vs::insts.index,
+                            Some(shaders::panel_fs::frame.index),
+                            &pb,
+                            core::mem::size_of::<PanelInst>(),
+                        ),
+                        SegKind::Glyph => (
+                            &self.glyph,
+                            shaders::glyph_vs::frame.index,
+                            shaders::glyph_vs::insts.index,
+                            Some(shaders::glyph_fs::frame.index),
+                            &gb,
+                            core::mem::size_of::<GlyphInst>(),
+                        ),
+                        SegKind::Line => (
+                            &self.line,
+                            shaders::line_vs::frame.index,
+                            shaders::line_vs::insts.index,
+                            Some(shaders::line_fs::frame.index),
+                            &lb,
+                            core::mem::size_of::<LineInst>(),
+                        ),
+                        SegKind::Path => (
+                            &self.path,
+                            shaders::path_vs::frame.index,
+                            shaders::path_vs::insts.index,
+                            Some(shaders::path_fs::frame.index),
+                            &ab,
+                            core::mem::size_of::<PathInst>(),
+                        ),
                         SegKind::Sprite => (
                             &self.sprite,
-                            "sprite_vs",
-                            "sprite_fs",
+                            shaders::sprite_vs::frame.index,
+                            shaders::sprite_vs::insts.index,
+                            None,
                             &sb,
                             core::mem::size_of::<SpriteInst>(),
                         ),
-                        SegKind::Image => {
-                            (&self.image, "image_vs", "image_fs", &ib, core::mem::size_of::<ImageInst>())
-                        }
+                        SegKind::Image => (
+                            &self.image,
+                            shaders::image_vs::frame.index,
+                            shaders::image_vs::insts.index,
+                            Some(shaders::image_fs::frame.index),
+                            &ib,
+                            core::mem::size_of::<ImageInst>(),
+                        ),
                         SegKind::Surface => (
                             &self.surface,
-                            "surface_vs",
-                            "surface_fs",
+                            shaders::surface_vs::frame.index,
+                            shaders::surface_vs::insts.index,
+                            Some(shaders::surface_fs::frame.index),
                             &fb_surf,
                             core::mem::size_of::<SurfaceInst>(),
                         ),
@@ -567,72 +593,95 @@ impl Renderer {
                         enc.setVertexBytes_length_atIndex(
                             NonNull::new(fb.as_ptr().cast_mut().cast()).unwrap(),
                             fb.len(),
-                            slot(vs, "frame"),
+                            slot_index(vs_frame),
                         );
-                        if sg.kind != SegKind::Sprite {
+                        if let Some(fs_frame_slot) = fs_frame {
                             enc.setFragmentBytes_length_atIndex(
                                 NonNull::new(fb.as_ptr().cast_mut().cast()).unwrap(),
                                 fb.len(),
-                                slot(fs, "frame"),
+                                slot_index(fs_frame_slot),
                             );
                         }
                         enc.setVertexBuffer_offset_atIndex(
                             Some(buf),
                             sg.first as usize * stride,
-                            slot(vs, "insts"),
+                            slot_index(vs_insts),
                         );
                         match sg.kind {
                             // Drawn by kip.rs above, never here.
                             SegKind::Kip => {}
-                            SegKind::Panel | SegKind::Line | SegKind::Sprite => enc
-                                .setFragmentBuffer_offset_atIndex(
-                                    Some(buf),
-                                    sg.first as usize * stride,
-                                    slot(fs, "insts"),
-                                ),
+                            SegKind::Panel => enc.setFragmentBuffer_offset_atIndex(
+                                Some(buf),
+                                sg.first as usize * stride,
+                                slot_index(shaders::panel_fs::insts.index),
+                            ),
+                            SegKind::Line => enc.setFragmentBuffer_offset_atIndex(
+                                Some(buf),
+                                sg.first as usize * stride,
+                                slot_index(shaders::line_fs::insts.index),
+                            ),
+                            SegKind::Sprite => enc.setFragmentBuffer_offset_atIndex(
+                                Some(buf),
+                                sg.first as usize * stride,
+                                slot_index(shaders::sprite_fs::insts.index),
+                            ),
                             SegKind::Path => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
                                     sg.first as usize * stride,
-                                    slot(fs, "insts"),
+                                    slot_index(shaders::path_fs::insts.index),
                                 );
-                                enc.setFragmentBuffer_offset_atIndex(Some(&eb), 0, slot(fs, "edges"));
+                                enc.setFragmentBuffer_offset_atIndex(
+                                    Some(&eb),
+                                    0,
+                                    slot_index(shaders::path_fs::edges.index),
+                                );
                             }
                             SegKind::Image => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
                                     sg.first as usize * stride,
-                                    slot(fs, "insts"),
+                                    slot_index(shaders::image_fs::insts.index),
                                 );
                                 enc.setFragmentTexture_atIndex(
                                     Some(&texs[sg.first as usize]),
-                                    slot(fs, "tex"),
+                                    slot_index(shaders::image_fs::tex.index),
+                                );
+                                enc.setFragmentSamplerState_atIndex(
+                                    Some(&self.sampler),
+                                    slot_index(shaders::image_fs::smp.index),
                                 );
                             }
                             SegKind::Surface => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
                                     sg.first as usize * stride,
-                                    slot(fs, "insts"),
+                                    slot_index(shaders::surface_fs::insts.index),
                                 );
-                                enc.setFragmentTexture_atIndex(live, slot(fs, "tex"));
-                                enc.setFragmentSamplerState_atIndex(Some(&self.sampler), slot(fs, "smp"));
-                            }
-                            SegKind::Glyph => {
-                                enc.setFragmentTexture_atIndex(Some(&self.atlas), slot(fs, "atlas"));
+                                enc.setFragmentTexture_atIndex(live, slot_index(shaders::surface_fs::tex.index));
                                 enc.setFragmentSamplerState_atIndex(
                                     Some(&self.sampler),
-                                    slot(fs, "smp"),
+                                    slot_index(shaders::surface_fs::smp.index),
+                                );
+                            }
+                            SegKind::Glyph => {
+                                enc.setFragmentTexture_atIndex(
+                                    Some(&self.atlas),
+                                    slot_index(shaders::glyph_fs::atlas.index),
+                                );
+                                enc.setFragmentSamplerState_atIndex(
+                                    Some(&self.sampler),
+                                    slot_index(shaders::glyph_fs::smp.index),
                                 );
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(&self.curves),
                                     0,
-                                    slot(fs, "curves"),
+                                    slot_index(shaders::glyph_fs::curves.index),
                                 );
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(&self.bands),
                                     0,
-                                    slot(fs, "bands"),
+                                    slot_index(shaders::glyph_fs::bands.index),
                                 );
                             }
                         }

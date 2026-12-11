@@ -93,8 +93,8 @@ pub(crate) enum BgitError {
     /// A blob that is checked out as a symlink but whose target bytes are not UTF-8.
     NonUtf8SymlinkTarget { path: PathBuf },
     MonitorLockPoisoned { lock: MonitorLock },
-    /// The OS trust store returned a certificate rustls refuses (`index` in the store's order).
-    RootCertificate { index: usize, source: rustls::Error },
+    /// The OS trust store returned a certificate `blaze-tls` refuses (`index` in the store's order).
+    RootCertificate { index: usize, source: blaze_tls::X509Error },
     Socket { op: SocketOp, peer: String, source: io::Error },
     /// The mounted VFS could not compute its overlay's dirty set at `generation` (publishing
     /// `overlay.bgov` for `bgit status` on the mount).
@@ -154,7 +154,7 @@ impl fmt::Display for BgitError {
                 write!(f, "bgit fsmonitor: the {lock:?} lock was poisoned by a panic")
             }
             BgitError::RootCertificate { index, source } => {
-                write!(f, "bgit: OS trust store certificate #{index} refused by rustls: {source}")
+                write!(f, "bgit: OS trust store certificate #{index} refused by blaze-tls: {source}")
             }
             BgitError::Socket { op, peer, source } => write!(f, "bgit: {op:?} to {peer}: {source}"),
             BgitError::VfsDirtyStatus { generation, source: VfsError::Io(source) } => {

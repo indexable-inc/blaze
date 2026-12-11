@@ -108,6 +108,14 @@ static void resolve_rel_path(const char *cur_file, MbStr rel, MbStrBuf *out_sb) 
     mb_strbuf_push_str(out_sb, rel);
 }
 
+static const char *const *g_active_features = NULL;
+static size_t g_active_feature_count = 0u;
+
+void mb_set_active_features(const char *const *features, size_t count) {
+    g_active_features = features;
+    g_active_feature_count = count;
+}
+
 void mb_macro_env_init(MbMacroEnv *env) {
     env->defs = NULL;
     env->count = 0u;
@@ -273,7 +281,7 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
                 return mb_str_eq_cstr(val, "little");
             }
             if (mb_str_eq_cstr(name, "target_os")) {
-                return mb_str_eq_cstr(val, "linux");
+                return mb_str_eq_cstr(val, "macos");
             }
             if (mb_str_eq_cstr(name, "target_arch")) {
                 return mb_str_eq_cstr(val, "c99");
@@ -285,6 +293,14 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
                 return mb_str_eq_cstr(val, "unix");
             }
             if (mb_str_eq_cstr(name, "feature")) {
+                if (g_active_features != NULL) {
+                    size_t fi;
+                    for (fi = 0u; fi < g_active_feature_count; fi += 1u) {
+                        if (g_active_features[fi] != NULL && mb_str_eq_cstr(val, g_active_features[fi])) {
+                            return true;
+                        }
+                    }
+                }
                 return false;
             }
             return false;
