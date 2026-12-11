@@ -512,6 +512,27 @@ else
     fi
 fi
 
+# ---------------------------------------------------------------------------------------------
+# Checking that the installed blaze can build something
+
+# The steps above only prove the files arrived. A release whose binary pins a toolchain the
+# release does not ship installs cleanly and then fails every build (#3536), so check a
+# hello-world crate the way a first `blaze run` would (without linking, so no C compiler is
+# needed). --no-toolchain asked for no downloads, and this check may download, so it is skipped.
+if [ -z "$NO_TOOLCHAIN" ]; then
+    step "checking a hello-world crate"
+    mkdir -p "$tmp/hello/src"
+    printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n' > "$tmp/hello/Cargo.toml"
+    printf 'fn main() { println!("hello"); }\n' > "$tmp/hello/src/main.rs"
+    if ! (cd "$tmp/hello" && BLAZE_HOME="$blaze_home" "$bin/blaze" check --color never) >"$tmp/check" 2>&1; then
+        fail "blaze ${tag:+${tag#v} }is installed but cannot check a hello-world crate, so every build would fail too." \
+            "$(tail -n 20 "$tmp/check")
+
+This is a bug in the release, not in your machine: https://github.com/$REPO/issues
+Another release may work: run this again with --version V or --channel canary."
+    fi
+fi
+
 if [ -z "$NO_MAN" ]; then
     if "$bin/blaze" man --install >/dev/null 2>&1; then
         step "installed man pages in ${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
