@@ -3915,15 +3915,18 @@ fn try_test_selection_from_stored<'f>(
         }
         _ => {}
     }
-    // Try scoped root first (when known), then whole-workspace root.
-    let mut candidates: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
+    // Try scoped root first (when known), then whole-workspace root. Track which candidate is the
+    // whole-workspace root so a cached scoped `CrateList`'s member count is never mistaken for the
+    // workspace total (which would silently widen `-p <pkg>` to `CheckScope::Whole`).
+    let mut candidates: Vec<(bstd::mem::String<&'f Frame>, bool), &'f Frame> = Vec::new_in(frame);
     if !asked_pkgs.is_empty() {
         let scope = CheckScope::Test { packages: asked_pkgs.as_slice(), bin: None, bin_roots: &[] };
-        candidates.push(crate::engine_answer::scoped_root_name(checkout, scope, frame));
+        candidates.push((crate::engine_answer::scoped_root_name(checkout, scope, frame), false));
     }
-    candidates.push(crate::engine_answer::root_name(checkout, frame));
+    candidates.push((crate::engine_answer::root_name(checkout, frame), true));
 
-    for root_name in candidates.iter() {
+    for (root_name, is_whole_root) in candidates.iter() {
+        let is_whole_root = *is_whole_root;
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
@@ -3981,11 +3984,11 @@ fn try_test_selection_from_stored<'f>(
                 }
             }
             if !all_found {
-                return Ok(None);
+                continue;
             }
         } else if !select.member.is_empty() {
             let Some(&(pkg, dir)) = members.iter().find(|&&(_, dir)| dir == select.member) else {
-                return Ok(None);
+                continue;
             };
             selected.push((frame.alloc_str(pkg), dir));
         } else {
@@ -4004,14 +4007,14 @@ fn try_test_selection_from_stored<'f>(
             }
         }
         if !all_selected_valid {
-            return Ok(None);
+            continue;
         }
         let mut names: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(selected.len(), frame);
         for &(pkg, _) in selected.iter() {
             names.push(pkg);
         }
         let packages: &'f [&'f str] = names.into_bump_slice();
-        if packages.len() == total_members {
+        if is_whole_root && packages.len() == total_members {
             // Selecting every member -> `CheckScope::Whole` only when all manifests match.
             if !all_manifest_stamps_match(cx, root, &stamps, &pointer.leaves)? {
                 return Ok(None);
@@ -8007,7 +8010,7 @@ fn checking<'f, 's: 'f>(
                 if row.phase.stage == Stage::Scripts {
                     if name.kind == Kind::Script {
                         let script = stored.as_ref().ok_or(EngineCheckError::MissingIndexedRow { name })?
-                            .planner_row(name, alloc).map_err(crate::engine_answer::page_error)?
+                            .row(name, alloc).map_err(crate::engine_answer::page_error)?
                             .ok_or(EngineCheckError::MissingIndexedRow { name })?;
                         scripts.restore(name, made, &script, start.owed_tasks.contains_key(&name), frame);
                     } else {
@@ -8020,33 +8023,55 @@ fn checking<'f, 's: 'f>(
             }
             Ok(())
         })?;
-        // When widening from `OwnScoped` to `Whole`, if any member unit's `CrateScope` was
-        // preserved in `OwnScoped` without its `ImplBucket` (from `preserve_standing_sibling_names`
-        // during a prior scoped run), wake any `Signature` task whose stored reads touch that
-        // preserved-only `CrateScope` so `Whole` is guaranteed to freeze that unit's heads too.
-        if own_scoped
+        // Whenever any active member unit in today's scope lacked an `ImplBucket` in the adopted
+        // stored base `last` (for example after `preserve_standing_sibling_names` kept a sibling
+        // `lib`/`test` unit's `CrateScope` alive without its `ImplBucket`, or when widening from
+        // `blaze test -p <other>` / `blaze test -p <crate> --lib` to `blaze test -p <crate>` or
+        // `Whole`), wake every standing `Signature` task reachable by that unit (via `bodies.reach`
+        // or its stored row's reads read directly from its page — NEVER `planner_row`, which only
+        // covers planner kinds and silently returned `None` for `Kind::Signature` under
+        // `Headers::Current`!). Steady-state warm checks have empty `missing_scopes` and pay O(0)
+        // page reads.
+        #[cfg(test)]
+        let skip_missing_head_units_wakeup = SKIP_MISSING_HEAD_UNITS_WAKEUP.with(core::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip_missing_head_units_wakeup = false;
+        if !skip_missing_head_units_wakeup
             && let (Some(last), Some(stage)) = (stored.as_ref(), names.as_ref())
             && let Some(world) = stage.names.as_ref()
         {
             own_frame(|| -> Result<(), CliError> {
                 let list = world.list();
-                let mut preserved_only: SVec<'_, Name> = SVec::new_in(alloc);
+                let reach = bodies.reach();
+                let mut missing_scopes: SVec<'_, Name> = SVec::new_in(alloc);
+                let mut missing_ranks: SVec<'_, u32> = SVec::new_in(alloc);
                 for at in 0..blaze_world::crate_list::CrateGraph::len(list) {
-                    if list.member(at) && blaze_world::check_scope::has_check_scope(list, at) {
+                    if list.member(at)
+                        && scoped.is_none_or(|s| s.allows(at))
+                        && blaze_world::check_scope::has_check_scope(list, at)
+                    {
                         let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
                         let tables_name = blaze_ladder::front2::buckets::impl_tables_name(list.key(at));
-                        if last.header(scope_name).map_err(crate::engine_answer::page_error)?.is_some()
-                            && last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none()
-                        {
-                            preserved_only.push(scope_name);
+                        if last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none_or(|h| h.facts.failed) {
+                            missing_scopes.push(scope_name);
+                            if let Some(rank) = reach.and_then(|r| r.rank_of(scope_name)) {
+                                missing_ranks.push(rank);
+                            }
                         }
                     }
                 }
-                if !preserved_only.is_empty() {
-                    preserved_only.sort_unstable();
+                if !missing_scopes.is_empty() {
+                    missing_scopes.sort_unstable();
+                    missing_ranks.sort_unstable();
                     for task in planned.iter().filter(|one| one.name.kind == Kind::Signature) {
-                        if let Some(row) = last.planner_row(task.name, alloc).map_err(crate::engine_answer::page_error)?
-                            && row.reads.iter().any(|(cell, _)| preserved_only.binary_search(&cell.of).is_ok())
+                        if last.header(task.name).map_err(crate::engine_answer::page_error)?.is_none() {
+                            continue;
+                        }
+                        let reached_by_missing = reach.is_some_and(|r| {
+                            r.ranks(task.file).iter().any(|&(_, rank)| missing_ranks.binary_search(&rank).is_ok())
+                        });
+                        if reached_by_missing
+                            || last.row_reads_any_of(task.name, &missing_scopes).map_err(crate::engine_answer::page_error)?
                         {
                             start.owed_tasks.insert(task.name, *task);
                         }
@@ -8266,7 +8291,15 @@ fn checking<'f, 's: 'f>(
     // 2. Drive: each phase run, merged, its records put; or, on the ready path, the start held
     // for the engine the wake scopes ([`ready_drive`]).
     let driving = match chosen {
-        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
+        crate::engine_ready_edit::Chosen::Phases(why) => {
+            let _index_span = cx.span("engine: load stored index");
+            let _index_op = board.enter_coordinator(CoordinatorOp::Planning, board.now(clock));
+            let engine = own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?;
+            drop(_index_op);
+            drop(_index_span);
+            phases.mark_cx(cx, "engine setup (index loaded)", frame);
+            Driving::Phases(engine, why)
+        }
         crate::engine_ready_edit::Chosen::Wake { .. } => Driving::Ready(start),
     };
     // Made in a call of its own and boxed ([`made_boxed`]): 6.6 KiB by value (its `used_all`
@@ -8472,9 +8505,13 @@ fn checking<'f, 's: 'f>(
         reflect_patch_stats.elided_crates = reflect_patch_stats.elided_crates.max(elided_macros.len() as u64);
         let finishing = clock.now();
         // The engine's answer: the phase path's finished now, the ready path's by its drive.
-        let (mut finished, driver_line) = match drove {
-            Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish()?, DriverLine::Phases(why)),
-            Drove::Ready(ReadyDrove { finished, facts }) => (finished, DriverLine::Ready(facts)),
+        let (mut finished, driver_line) = {
+            let _finish_span = cx.span("engine: finish");
+            let _finish_op = board.enter_coordinator(CoordinatorOp::Finish, board.now(clock));
+            match drove {
+                Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish()?, DriverLine::Phases(why)),
+                Drove::Ready(ReadyDrove { finished, facts }) => (finished, DriverLine::Ready(facts)),
+            }
         };
         finished.report.settle.finish_ns = clock.now().since(finishing).map_or(0, crate::engine_times::ns);
         // D169: the Outlines tasks' use on the pool's workers, beside the command's phases.
@@ -8499,7 +8536,10 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?;
+        let made = {
+            let _lines_op = board.enter_coordinator(CoordinatorOp::MakeLines, board.now(clock));
+            lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?
+        };
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -8530,12 +8570,16 @@ fn checking<'f, 's: 'f>(
             prev_stored.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
         *printed_out = true;
-        let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;
+        let printed = {
+            let _print_op = board.enter_coordinator(CoordinatorOp::PrintAnswer, board.now(clock));
+            print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?
+        };
         let AnswerPrinted { tally, lines_key, lines_bytes, status, oracle, bodies_whole } = printed;
         let Made { unprinted, unused_dep_keys, .. } = made;
         phases.mark_cx(cx, "answer printed", frame);
         let heap_printed = crate::engine_phase_mem::heap_now();
         // The answer stored, its pointer written last, all in the store's one commit after it.
+        let _save_op = board.enter_coordinator(CoordinatorOp::SaveAnswer, board.now(clock));
         let report = finished.report;
         let request_gen = finished.answer.serial.0;
         // The leaf rows of the checkout reads a row of the answer still reads: the scripts', and
@@ -8738,6 +8782,7 @@ fn checking<'f, 's: 'f>(
             }
         }
         phases.mark_cx(cx, "answer stored", frame);
+        drop(_save_op);
         #[cfg(test)]
         let audited = audit_answer(&kept_answer.answer, alloc, heap.alloc())?;
         #[cfg(not(test))]
@@ -8745,7 +8790,10 @@ fn checking<'f, 's: 'f>(
         drop(kept_answer);
         let heap_stored = crate::engine_phase_mem::heap_now();
         // The store's one commit, after the answer, as `check`'s (main.rs).
-        crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
+        {
+            let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
+            crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
+        }
         // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
         drop(read);
         #[cfg(test)]
@@ -8763,7 +8811,11 @@ fn checking<'f, 's: 'f>(
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
     let store_segments = opened.lent.mapped_of_named();
-    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
+    let cleanup = {
+        let _commit_span = cx.span("store: commit");
+        let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
+        finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?
+    };
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
         let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, (macro_modules, reflect_patch_stats), (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
@@ -8881,6 +8933,7 @@ fn checking<'f, 's: 'f>(
         // Emit DuckDB-queryable causal provenance (`.blaze/causal.parquet`) ONLY when tasks
         // actually ran (`report.entered > 0`): standing certificate hits pay 0 writes and 0 allocs.
         if report.entered > 0 && !causes.is_empty() {
+            let _causal_span = cx.span("profile: write causal provenance");
             write_causal_provenance(
                 cx,
                 root,
@@ -14890,7 +14943,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         let mut wave_moved: SVec<'r, crate::engine_ready_edit::Moved> = SVec::new_in(alloc);
         for done in head_buf.done.drain(..) {
             let owed = head_buf.owed.contains(&done.name);
-            let old_row = stored.planner_row(done.name, alloc).map_err(crate::engine_answer::page_error)?;
+            let old_row = stored.row(done.name, alloc).map_err(crate::engine_answer::page_error)?;
             match old_row.as_ref() {
                 Some(old) => crate::engine_ready_edit::moved_cells(done.name, old.defines.iter().copied(), &done.defines, &mut wave_moved),
                 None => crate::engine_ready_edit::moved_cells(done.name, core::iter::empty(), &done.defines, &mut wave_moved),
@@ -16275,6 +16328,19 @@ std::thread_local! {
     static PLAN_DELAY_BEFORE_LAYOUT: core::cell::Cell<Option<core::time::Duration>> = const { core::cell::Cell::new(None) };
     static SKIP_MAP_ALL_BEFORE_SWEEP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static SWEEP_DELAY_BEFORE_FOLLOW: core::cell::Cell<Option<core::time::Duration>> = const { core::cell::Cell::new(None) };
+    static SKIP_MISSING_HEAD_UNITS_WAKEUP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn with_skip_missing_head_units_wakeup<R>(run: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SKIP_MISSING_HEAD_UNITS_WAKEUP.set(self.0);
+        }
+    }
+    let _restore = Restore(SKIP_MISSING_HEAD_UNITS_WAKEUP.replace(true));
+    run()
 }
 
 /// Plant the pre-fix bug where `checking` skips `Store::map_all` past the certificate fast paths
@@ -16571,7 +16637,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
 
     for &name in stored.root.units.iter() {
         units_read = units_read.saturating_add(1);
-        let Some(row) = stored.planner_row(name, request).map_err(crate::engine_answer::page_error)? else {
+        let Some(row) = stored.row(name, request).map_err(crate::engine_answer::page_error)? else {
             return Err(EngineCheckError::MissingIndexedRow { name }.into());
         };
         if row.failed || row.phase.stage != Stage::Units {
@@ -16861,7 +16927,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
             return Ok(None);
         };
         units_read = units_read.saturating_add(1);
-        let row = stored.planner_row(*name, request).map_err(crate::engine_answer::page_error)?;
+        let row = stored.row(*name, request).map_err(crate::engine_answer::page_error)?;
         if row.is_none() && stored.root.units.contains(name) {
             return Err(EngineCheckError::MissingIndexedRow { name: *name }.into());
         }
@@ -16875,7 +16941,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
     }
     let graph_name = Name::unit_graph();
     units_read = units_read.saturating_add(1);
-    let graph_row = stored.planner_row(graph_name, request).map_err(crate::engine_answer::page_error)?;
+    let graph_row = stored.row(graph_name, request).map_err(crate::engine_answer::page_error)?;
     if graph_row.is_none() && stored.root.units.contains(&graph_name) {
         return Err(EngineCheckError::MissingIndexedRow { name: graph_name }.into());
     }
@@ -16902,7 +16968,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
     let mut fetches: Vec<(Name, blaze_ids::ContentId), &Frame> = Vec::with_capacity_in(stored_fetches.len(), frame);
     for fetch in stored_fetches.iter() {
         units_read = units_read.saturating_add(1);
-        let Some(row) = stored.planner_row(*fetch, request).map_err(crate::engine_answer::page_error)? else {
+        let Some(row) = stored.row(*fetch, request).map_err(crate::engine_answer::page_error)? else {
             return Err(EngineCheckError::MissingIndexedRow { name: *fetch }.into());
         };
         if row.failed || row.phase.stage != Stage::Units || row.key != tools.key(*fetch, &fetch.subject) {
@@ -17037,8 +17103,24 @@ fn plan<'h, 'm>(
                     }
                 }
             }
+        } else if let Some(selected_manifests) = laid.selected_members.as_deref() {
+            // Even when `UnitGraph` construction is unavailable (e.g. `LOCK_UNREAD`), keep the
+            // active `-p` / `--package` scope by walking only the manifest-reachable selected
+            // member roots instead of widening to every member in the workspace.
+            for (manifest_name, made) in laid.members.iter() {
+                if selected_manifests.binary_search(manifest_name).is_err() {
+                    continue;
+                }
+                for part in made.parts.iter() {
+                    if part.name.kind == Kind::FileItems {
+                        selected_roots.insert(part.name);
+                        allowed_found_units.insert(part.name);
+                    }
+                }
+            }
         }
-        let only_roots = scoped.is_some().then_some(&selected_roots);
+        let is_scoped = scoped.is_some() || (names.is_none() && laid.selected_members.is_some());
+        let only_roots = is_scoped.then_some(&selected_roots);
         for (_, made) in laid.members.iter() {
             wants(&made.parts, &made.paths, &made.path_bytes, None, false, only_roots, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
         }
@@ -17143,7 +17225,7 @@ fn plan<'h, 'm>(
             }
         }
     }
-    let only_found = scoped.is_some().then_some(&allowed_found_units);
+    let only_found = (scoped.is_some() || (names.is_none() && laid.is_some_and(|l| l.selected_members.is_some()))).then_some(&allowed_found_units);
     let mut outlined: SVec<'h, Outlined<'h>> = SVec::new_in(alloc);
     // The found files' wants once the roots' walk is done (above): a file it reached is not one.
     // Pure data includes (`pending_data`) flush only after all Rust files (roots + found) finish.
@@ -17578,7 +17660,7 @@ impl<'a> crate::engine_units::StoredUnits<'a> for AnswerUnits<'_, '_, 'a> {
 
     fn row(&self, name: Name) -> Result<Option<blaze_engine::Row<'a>>, CliError> {
         let Some(stored) = self.stored else { return Ok(None) };
-        let row = stored.planner_row(name, self.alloc).map_err(crate::engine_answer::page_error)?;
+        let row = stored.row(name, self.alloc).map_err(crate::engine_answer::page_error)?;
         // A row the answer's directory lists and its headers do not hold is a damaged answer
         // (rule 3), as the eager read refused it.
         if row.is_none() && stored.root.units.contains(&name) {
@@ -19911,6 +19993,124 @@ fn main() {
         assert!(
             real_unused_errs > 0,
             "CheckScope::Whole must still deny a genuinely unused dev-dependency"
+        );
+    }
+
+    /// Regression + Rule-23 planted-bug control for workspace `blaze test -p <crate>` (without
+    /// `--lib`) lib-vs-test head-freeze collision (`head was frozen by its head task under unit(s)`):
+    ///
+    /// - Workspace has `dep` (`lib` + `#[cfg(test)]` unit tests) and `app` depending on `dep`.
+    /// - Direction 1: `blaze test -p dep --lib` -> `blaze test -p app` (preserves `dep(test)`'s
+    ///   `CrateScope` without `ImplBucket`, freezes `dep/src/lib.rs` under `dep(lib)` only) ->
+    ///   `blaze test -p dep` without `--lib` (adopts `app`'s `OwnScoped` base; must wake
+    ///   `Signature(dep/src/lib.rs)` to freeze BOTH `dep(lib)` and `dep(test)`).
+    /// - Direction 2: `blaze test -p app` -> `blaze test -p dep --lib` (preserves `dep(lib)`'s
+    ///   `CrateScope` without `ImplBucket`, freezes `dep/src/lib.rs` under `dep(test)` only) ->
+    ///   `blaze test -p dep` without `--lib` (must wake `Signature(dep/src/lib.rs)` to freeze BOTH).
+    /// - Planted-bug control (`with_skip_missing_head_units_wakeup`): reproduces the pre-fix dead
+    ///   `planner_row` no-op and verifies it fails with `"was frozen by its head task under unit(s)"`.
+    #[test]
+    fn scoped_test_without_lib_wakes_signatures_for_preserved_sibling_units() {
+        let seed_two_crates = |io: &Io, dir: &str| {
+            write_file_in(io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
+            write_file_in(
+                io,
+                dir,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
+            );
+            write_file_in(io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+            write_file_in(
+                io,
+                dir,
+                "dep/src/lib.rs",
+                "pub fn helper() -> u32 {\n    7\n}\n\npub fn lib_caller() -> u32 {\n    helper() + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit_calls_helper() {\n        let _ = super::helper();\n    }\n}\n",
+            );
+            write_file_in(
+                io,
+                dir,
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            );
+            write_file_in(
+                io,
+                dir,
+                "app/src/lib.rs",
+                "pub fn use_dep() -> u32 {\n    dep::helper() + 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn app_calls_dep() {\n        let _ = dep::helper();\n    }\n}\n",
+            );
+        };
+
+        let dep_lib_only = CheckScope::Test {
+            packages: &["dep"],
+            bin: None,
+            bin_roots: &["dep/src/lib.rs"],
+        };
+        let app_scope = CheckScope::Test {
+            packages: &["app"],
+            bin: None,
+            bin_roots: &[],
+        };
+        let dep_all = CheckScope::Test {
+            packages: &["dep"],
+            bin: None,
+            bin_roots: &[],
+        };
+
+        // Direction 1: `dep --lib` -> `app` -> `dep` (without `--lib`).
+        let io1 = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let tc1 = install_test_shelf(&io1);
+        seed_two_crates(&io1, "ws");
+        let (e1, c1) = run_check_in(&io1, "ws", tc1, dep_lib_only, false, None);
+        assert_eq!((e1, c1.failures, c1.seeds.bodies.refused), (0, 0, 0), "dep --lib must pass: {:?}", c1.bodies.0);
+        let (e2, c2) = run_check_in(&io1, "ws", tc1, app_scope, false, None);
+        assert_eq!((e2, c2.failures, c2.seeds.bodies.refused), (0, 0, 0), "app test must pass: {:?}", c2.bodies.0);
+        let (e3, c3) = run_check_in(&io1, "ws", tc1, dep_all, false, None);
+        assert_eq!(
+            (e3, c3.failures, c3.seeds.bodies.refused),
+            (0, 0, 0),
+            "dep without --lib after dep --lib -> app must freeze BOTH lib & test units with zero refusals: {:?}",
+            c3.bodies.0,
+        );
+        assert!(c3.bodies.0.is_empty(), "zero head-freeze refusals expected: {:?}", c3.bodies.0);
+
+        // Direction 2: `app` -> `dep --lib` -> `dep` (without `--lib`).
+        let io2 = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let tc2 = install_test_shelf(&io2);
+        seed_two_crates(&io2, "ws");
+        let (r1, rc1) = run_check_in(&io2, "ws", tc2, app_scope, false, None);
+        assert_eq!((r1, rc1.failures, rc1.seeds.bodies.refused), (0, 0, 0), "app test must pass: {:?}", rc1.bodies.0);
+        let (r2, rc2) = run_check_in(&io2, "ws", tc2, dep_lib_only, false, None);
+        assert_eq!((r2, rc2.failures, rc2.seeds.bodies.refused), (0, 0, 0), "dep --lib must pass: {:?}", rc2.bodies.0);
+        let (r3, rc3) = run_check_in(&io2, "ws", tc2, dep_all, false, None);
+        assert_eq!(
+            (r3, rc3.failures, rc3.seeds.bodies.refused),
+            (0, 0, 0),
+            "dep without --lib after app -> dep --lib must freeze BOTH lib & test units with zero refusals: {:?}",
+            rc3.bodies.0,
+        );
+        assert!(rc3.bodies.0.is_empty(), "zero head-freeze refusals expected: {:?}", rc3.bodies.0);
+
+        // Planted-bug control (Rule 23): skipping the missing-head-units wakeup reproduces the
+        // exact pre-fix `"was frozen by its head task under unit(s)"` collision on `dep` without `--lib`.
+        let io_plant = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let tc_plant = install_test_shelf(&io_plant);
+        seed_two_crates(&io_plant, "ws");
+        let (pe1, pc1) = run_check_in(&io_plant, "ws", tc_plant, dep_lib_only, false, None);
+        assert_eq!((pe1, pc1.failures), (0, 0));
+        let (pe2, pc2) = run_check_in(&io_plant, "ws", tc_plant, app_scope, false, None);
+        assert_eq!((pe2, pc2.failures), (0, 0));
+        let (_pe3, pc3) = with_skip_missing_head_units_wakeup(|| {
+            run_check_in(&io_plant, "ws", tc_plant, dep_all, false, None)
+        });
+        assert!(
+            pc3.seeds.bodies.refused > 0
+                && pc3.bodies.0.iter().any(|note| {
+                    note.contains("was frozen by its head task under unit(s)")
+                        && note.contains("requested defining unit")
+                }),
+            "planted control must reproduce the exact head-freeze unit collision; got refused={}, notes={:?}",
+            pc3.seeds.bodies.refused,
+            pc3.bodies.0,
         );
     }
 

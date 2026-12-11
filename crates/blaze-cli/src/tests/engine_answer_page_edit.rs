@@ -226,7 +226,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let graph = Name::unit_graph();
     let header = answer.header(graph).expect("read producer header").expect("the graph stands");
     assert_eq!(header.record, Some(old_payload));
-    let row = answer.planner_row(graph, alloc).expect("read producer inputs").expect("stored graph");
+    let row = answer.row(graph, alloc).expect("read producer inputs").expect("stored graph");
     assert_eq!(row.reads.as_slice(), &[(observed, blaze_drive::key::ABSENT)]);
     assert_eq!(answer.read_counts(), (2, 1), "the graph's payload key and inputs share one header page proof");
     let line = answer.pages_read_line();

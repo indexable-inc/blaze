@@ -260,7 +260,7 @@ pub(crate) enum Claim {
     Watcher = 2,
 }
 
-/// Work on the coordinator thread, including gaps between worker phases.
+/// Work on the coordinator thread, including gaps between worker phases and post-drive commit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum CoordinatorOp {
@@ -275,10 +275,15 @@ pub(crate) enum CoordinatorOp {
     ServeFound,
     NextPhase,
     PhaseArena,
+    Finish,
+    MakeLines,
+    PrintAnswer,
+    SaveAnswer,
+    CommitStore,
 }
 
 impl CoordinatorOp {
-    /// Four low bits hold the operation; the remaining bits hold exact nanoseconds for
+    /// Four low bits hold the operation (`0..=15`); the remaining bits hold exact nanoseconds for
     /// commands lasting up to ~36 years. Saturate rather than wrap beyond that range.
     fn pack(self, now_ns: u64) -> u64 {
         (now_ns.min(u64::MAX >> 4) << 4) | u64::from(self as u8)
@@ -297,9 +302,36 @@ impl CoordinatorOp {
             8 => Self::ServeFound,
             9 => Self::NextPhase,
             10 => Self::PhaseArena,
+            11 => Self::Finish,
+            12 => Self::MakeLines,
+            13 => Self::PrintAnswer,
+            14 => Self::SaveAnswer,
+            15 => Self::CommitStore,
             _ => Self::Idle,
         };
         (op, packed >> 4)
+    }
+
+    /// Concise lowercase label for the live dashboard hint when no worker slots are active.
+    const fn hint_label(self) -> &'static str {
+        match self {
+            Self::Idle => "",
+            Self::Planning => "planning",
+            Self::AdmitPipeline => "admitting pipeline",
+            Self::Dispatch => "dispatching",
+            Self::CollectWait => "waiting on scripts",
+            Self::Merge => "merging phase",
+            Self::PutPhase => "writing phase records",
+            Self::FlushStore => "flushing store",
+            Self::ServeFound => "serving discovered files",
+            Self::NextPhase => "next phase",
+            Self::PhaseArena => "reclaiming phase arena",
+            Self::Finish => "finishing engine",
+            Self::MakeLines => "rendering diagnostics",
+            Self::PrintAnswer => "printing answer",
+            Self::SaveAnswer => "saving answer",
+            Self::CommitStore => "committing store",
+        }
     }
 }
 
@@ -1313,10 +1345,13 @@ pub(crate) fn fill_dashboard_snapshot(
             hint_parts += 1;
         }
     }
-    if hint_parts == 0
-        && let Some(stage) = board.stage()
-    {
-        _ = hint_buf.write_str(stage_hint_name(stage));
+    if hint_parts == 0 {
+        let (op, _) = board.coordinator();
+        if op != CoordinatorOp::Idle {
+            _ = hint_buf.write_str(op.hint_label());
+        } else if let Some(stage) = board.stage() {
+            _ = hint_buf.write_str(stage_hint_name(stage));
+        }
     }
     if !hint_buf.as_str().is_empty() {
         out.set_top_root_cause(hint_buf.as_str());

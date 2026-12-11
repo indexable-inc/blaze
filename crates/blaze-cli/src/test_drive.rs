@@ -4653,8 +4653,7 @@ pub(crate) fn prepare_suites_with_opts<'a, 'm: 'a, D: blaze_core::Driver>(
         suite_cone_meta_bump.push((cas_suite_id, cfg_digest));
         // Probe persisted `BZAC` reachability cone when present so incremental selection keeps the
         // reverse dependency cone live on every `blaze test` invocation.
-        let cone_probe_id = suite_cone_record_id(cas_suite_id, cfg_digest, suite_id.0, unit, true);
-        let suite_cone_plan = crate::affected_tests::load_suite_cone(lent, cone_probe_id, checkout, alloc)
+        let suite_cone_plan = crate::affected_tests::load_suite_cone(lent, cas_suite_id, checkout, alloc)
             .map_err(|why| DriveError::CacheStore {
                 what: "reading affected-test reachability cone",
                 why: crate::test_cache::CacheError::Store(why),
@@ -4933,11 +4932,10 @@ impl<'a, 'm> DirtySuites<'a, 'm, bstd::io::LentDriver> {
                 }
             }
             let cone_map = cone_builder.build(cfg_digest, self.alloc);
-            let cone_record_id = suite_cone_record_id(cas_suite_id, cfg_digest, suite_u32, suite.unit, status.passed());
-            crate::affected_tests::save_suite_cone(lent, cone_record_id, self.checkout, &cone_map, self.alloc)
+            crate::affected_tests::save_suite_cone(lent, cas_suite_id, self.checkout, &cone_map, self.alloc)
                 .map_err(|why| DriveError::CacheStore {
                     what: "writing affected-test reachability cone",
-                    why: crate::test_cache::CacheError::Store(why),
+                    why,
                 })?;
         }
         Ok(status)
@@ -5180,35 +5178,6 @@ fn lib_key_to_item_key(key: LibKey) -> ItemKey {
     let mut b = [0u8; 16];
     b.copy_from_slice(&key.0.0[..16]);
     ItemKey(u128::from_be_bytes(b))
-}
-
-/// Content-addresses a suite's `BZAC` reachability cone key over every input that determines its
-/// encoded `TestReachabilityMap` bytes (`cas_suite_id`, `cfg_digest`, `suite_idx`, `unit.key`,
-/// every test row's `(row_idx, key)`, and `passed`), preventing Rule-21 `TwoValues` CAS collisions
-/// after test edits or pass/fail transitions by construction.
-fn suite_cone_record_id(
-    cas_suite_id: ContentId,
-    cfg_digest: crate::affected_tests::ConfigDigest,
-    suite_idx: u32,
-    unit: TestUnit<'_>,
-    passed: bool,
-) -> ContentId {
-    let mut h = Hasher::new("blaze.test.suite-cone-record.v1");
-    h.id(&cas_suite_id)
-        .part(&cfg_digest.0)
-        .part(&suite_idx.to_le_bytes())
-        .id(&unit.key.0)
-        .part(&[u8::from(passed)]);
-    let mut row_count = 0u32;
-    for row_idx in 0..unit.tests.len() {
-        if let Ok(Some(row)) = unit.tests.row(row_idx) {
-            h.part(&u32::try_from(row_idx).unwrap_or(u32::MAX).to_le_bytes())
-                .id(&row.key.0);
-            row_count = row_count.saturating_add(1);
-        }
-    }
-    h.part(&row_count.to_le_bytes());
-    h.finish()
 }
 
 /// Live SFI/isolation probe wired into [`crate::jit_test_runner::HybridJitZygotes`] during

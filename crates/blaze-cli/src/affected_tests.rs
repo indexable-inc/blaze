@@ -38,8 +38,9 @@ use blaze_run::postings::{self, Ask, Postings, PostingsError};
 use blaze_typeck::ItemKey;
 
 use crate::store::plain_place::StoreAlloc;
+use crate::store::roots;
 use crate::test_args::TestSelectionMode;
-use crate::test_cache::CheckoutHash;
+use crate::test_cache::{CacheError, CheckoutHash};
 
 /// Magic header for canonical `TestReachabilityMap` CAS records (`BZAC`).
 pub(crate) const CONE_MAGIC: [u8; 4] = *b"BZAC";
@@ -50,7 +51,9 @@ const MAX_CONE_NODES: usize = 1 << 20;
 const MAX_CONE_EDGES: usize = 1 << 22;
 const MAX_CONE_TESTS: usize = 1 << 19;
 
-const CONE_CAS_KEY_DOMAIN: &str = "blaze test affected cone 1";
+const CONE_PTR_KEY_DOMAIN: &str = "blaze test affected cone ptr 1";
+const CONE_RECORD_KEY_DOMAIN: &str = "blaze test affected cone record 1";
+const CONE_ROOT_ID_DOMAIN: &str = "blaze test affected cone root 1";
 const PASS_DIGEST_DOMAIN: &str = "blaze test affected pass digest 1";
 
 /// Content digest for a single item (`ItemBodyHash` + `ItemSigHash` + `CodeRecord` identity).
@@ -445,8 +448,14 @@ impl<'a> TestConeBuilder<'a> {
         for entry in self.tests.iter() {
             all_items.push((entry.test_item, ItemDigest::default(), false));
         }
-        // Explicit digests sort before synthetic placeholders (`true > false` -> descending bool).
-        all_items.sort_unstable_by(|a, b| a.0.0.cmp(&b.0.0).then_with(|| b.2.cmp(&a.2)));
+        // Explicit digests sort before synthetic placeholders (`true > false` -> descending bool),
+        // with digest tie-breaking for total-order determinism regardless of insertion order.
+        all_items.sort_unstable_by(|a, b| {
+            a.0.0
+                .cmp(&b.0.0)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.1.0.cmp(&b.1.0))
+        });
 
         let mut node_items = Vec::new_in(alloc);
         let mut node_digests = Vec::new_in(alloc);
@@ -489,11 +498,21 @@ impl<'a> TestConeBuilder<'a> {
             offsets.push(u32::try_from(callers.len()).unwrap_or(u32::MAX));
         }
 
+        let pass_state_ord = |state: TestPassState| -> (u8, [u8; 32]) {
+            match state {
+                TestPassState::Unverified => (0, [0u8; 32]),
+                TestPassState::Passed { pass_digest } => (1, pass_digest.0),
+                TestPassState::Failed => (2, [0u8; 32]),
+                TestPassState::NotKept => (3, [0u8; 32]),
+            }
+        };
         self.tests.sort_unstable_by(|a, b| {
             a.suite_idx
                 .cmp(&b.suite_idx)
                 .then_with(|| a.row_idx.cmp(&b.row_idx))
                 .then_with(|| a.test_item.0.cmp(&b.test_item.0))
+                .then_with(|| a.test_id.0.cmp(&b.test_id.0))
+                .then_with(|| pass_state_ord(a.last_state).cmp(&pass_state_ord(b.last_state)))
         });
         self.tests.dedup_by(|a, b| a.suite_idx == b.suite_idx && a.row_idx == b.row_idx && a.test_item == b.test_item);
 
@@ -769,23 +788,45 @@ pub(crate) fn compute_affected_tests<'a>(
     }
 }
 
-/// Computes the deterministic CAS key for a suite's `BZAC` reachability cone in a checkout.
-pub(crate) fn cone_cas_key(suite_id: ContentId, checkout: CheckoutHash) -> CasKey {
-    let mut h = Hasher::new(CONE_CAS_KEY_DOMAIN);
+/// Computes the mutable pointer key naming the latest `BZAC` reachability cone for `(suite_id, checkout)`.
+pub(crate) fn cone_ptr_key(suite_id: ContentId, checkout: CheckoutHash) -> CasKey {
+    let mut h = Hasher::new(CONE_PTR_KEY_DOMAIN);
     h.id(&suite_id).id(&checkout.0);
     CasKey(h.finish())
 }
 
-/// Loads a persisted `BZAC` reachability map for `(suite_id, checkout)` from `Lent`.
-/// Returns `Ok(None)` when absent or when bytes fail schema validation (triggering a sound rebuild).
+/// Computes the immutable content-addressed record key for canonical `BZAC` bytes (Rule 21:
+/// keying the record by its exact payload bytes makes `TwoValues` conflicts under `TestIndex::TAG`
+/// impossible by construction across edits, pass/fail flips, and suite reorderings).
+pub(crate) fn cone_record_key(encoded: &[u8]) -> CasKey {
+    CasKey(ContentId::of(CONE_RECORD_KEY_DOMAIN, encoded))
+}
+
+/// Computes the GC root id pinning `[cone_ptr_key, cone_record_key]` under `TestSuite` lifetime,
+/// disjoint from `TestCache::suite_root_id`.
+fn cone_root_id(suite_id: ContentId, checkout: CheckoutHash) -> ContentId {
+    let mut h = Hasher::new(CONE_ROOT_ID_DOMAIN);
+    h.id(&suite_id).id(&checkout.0);
+    h.finish()
+}
+
+/// Loads the latest persisted `BZAC` reachability map for `(suite_id, checkout)` via its
+/// mutable `TestIndex::TAG` pointer in `Lent`.
+/// Returns `Ok(None)` when absent, evicted (`TargetGone`), or when bytes fail schema validation
+/// (triggering a sound rebuild).
 pub(crate) fn load_suite_cone<'a, D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     suite_id: ContentId,
     checkout: CheckoutHash,
     alloc: Alloc<'a>,
 ) -> Result<Option<TestReachabilityMap<'a>>, LentError> {
-    let key = cone_cas_key(suite_id, checkout);
-    let Some(record) = lent.get(&key)? else {
+    let ptr_key = cone_ptr_key(suite_id, checkout);
+    let record_key = match lent.pointed(TestIndex::TAG, &ptr_key) {
+        Ok(Some(key)) => key,
+        Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
+        Err(why) => return Err(why),
+    };
+    let Some(record) = lent.get(&record_key)? else {
         return Ok(None);
     };
     if record.tag != TestIndex::TAG {
@@ -794,18 +835,24 @@ pub(crate) fn load_suite_cone<'a, D: Driver>(
     Ok(TestReachabilityMap::decode(record.bytes, alloc).ok())
 }
 
-/// Persists a `BZAC` reachability map for `(suite_id, checkout)` into `Lent` (`Namespace::LOCAL`).
+/// Persists a `BZAC` reachability map for `(suite_id, checkout)` into `Lent` (`Namespace::LOCAL`)
+/// as a content-addressed `TestIndex::TAG` record referenced by a mutable pointer and pinned under
+/// a `TestSuite` root, preventing Rule-21 `TwoValues` conflicts and GC eviction by construction.
 pub(crate) fn save_suite_cone<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     suite_id: ContentId,
     checkout: CheckoutHash,
     map: &TestReachabilityMap<'_>,
     alloc: Alloc<'_>,
-) -> Result<CasKey, LentError> {
-    let key = cone_cas_key(suite_id, checkout);
+) -> Result<CasKey, CacheError> {
     let encoded = map.encode(alloc);
-    lent.put(&key, Namespace::LOCAL, TestIndex::TAG, encoded.as_slice())?;
-    Ok(key)
+    let record_key = cone_record_key(encoded.as_slice());
+    let ptr_key = cone_ptr_key(suite_id, checkout);
+    lent.put(&record_key, Namespace::LOCAL, TestIndex::TAG, encoded.as_slice()).map_err(CacheError::Store)?;
+    lent.point(TestIndex::TAG, &ptr_key, &record_key).map_err(CacheError::Store)?;
+    let root_id = cone_root_id(suite_id, checkout);
+    roots::keep_test_suite(lent, &root_id, &[ptr_key, record_key]).map_err(CacheError::Root)?;
+    Ok(record_key)
 }
 
 /// A suite's postings map each observed function or read to every test whose pass depended
@@ -1142,5 +1189,180 @@ mod tests {
             "affected cone decided run=false",
             run_200_test_cone_case,
         );
+    }
+
+    /// Regression + Rule-21/23 planted-bug control for post-test reachability cone writeback
+    /// (`TestIndex::TAG`, kind 20):
+    /// 1. Saving mutated cones across edits, pass/fail flips, and reversed insertion order under
+    ///    the same `(suite_id, checkout)` MUST NEVER trigger Rule-21 `StoreError::TwoValues`.
+    /// 2. `load_suite_cone` MUST hit the latest cone after edits AND survive `Liveness::Reached`
+    ///    GC compaction cycles (pinned via `roots::keep_test_suite`).
+    /// 3. Planted control (pre-fix direct `cone_ptr_key` put without content-addressed record +
+    ///    pointer): MUST fail with `StoreError::TwoValues` on `TestIndex::TAG` (kind 20).
+    #[test]
+    fn suite_cone_writeback_prevents_rule21_two_values_hits_across_edits_and_survives_gc() {
+        use core::time::Duration;
+
+        use blaze_cas::plain::{GRACE_NS, LEASE_NS, Liveness, Settings as StoreSettings};
+        use blaze_core::FileName;
+        use blaze_core::sim::{Faults, Sim};
+
+        use crate::store::plain_place::{Facts, after_answer, config, open, test_cx};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let open_proc = |sim: Sim, nonce: u64| {
+            let mut cfg = config(
+                FileName::new("store").expect("dir"),
+                &StoreSettings::default(),
+                Facts { boot: Some(1), nonce },
+                alloc,
+            );
+            cfg.liveness = Liveness::Reached;
+            open(sim, cfg, alloc).expect("open store")
+        };
+
+        let build_cone = |cfg_seed: u64, digest_seed: u64, passed: bool, reversed: bool| {
+            let cfg = make_config(cfg_seed);
+            let mut builder = TestConeBuilder::new(alloc);
+            let anchor = make_item(1);
+            let t0 = make_item(10);
+            let t1 = make_item(11);
+            let d_anchor = make_digest(digest_seed);
+            let d_anchor_alt = make_digest(digest_seed + 50);
+            let d0 = make_digest(digest_seed + 1);
+            let d1 = make_digest(digest_seed + 2);
+            // Insert duplicate `anchor` keys with distinct digests in opposite order to directly
+            // exercise `TestConeBuilder::build`'s total-order digest tie-breaker.
+            if reversed {
+                builder.add_item(anchor, d_anchor_alt);
+                builder.add_item(t1, d1);
+                builder.add_item(t0, d0);
+                builder.add_item(anchor, d_anchor);
+                builder.add_edge(t1, anchor);
+                builder.add_edge(t0, anchor);
+            } else {
+                builder.add_item(anchor, d_anchor);
+                builder.add_item(t0, d0);
+                builder.add_item(t1, d1);
+                builder.add_item(anchor, d_anchor_alt);
+                builder.add_edge(t0, anchor);
+                builder.add_edge(t1, anchor);
+            }
+            let make_entry = |item, digest, row_idx| {
+                let state = if passed {
+                    TestPassState::Passed {
+                        pass_digest: compute_test_pass_digest(item, cfg, &[(item, digest)]),
+                    }
+                } else {
+                    TestPassState::Failed
+                };
+                TestConeEntry {
+                    test_item: item,
+                    test_id: make_test_id(row_idx),
+                    suite_idx: 0,
+                    row_idx,
+                    last_state: state,
+                }
+            };
+            if reversed {
+                builder.add_test(make_entry(t1, d1, 1));
+                builder.add_test(make_entry(t0, d0, 0));
+            } else {
+                builder.add_test(make_entry(t0, d0, 0));
+                builder.add_test(make_entry(t1, d1, 1));
+            }
+            builder.build(cfg, alloc)
+        };
+
+        let suite_id = ContentId::of("test cone suite", b"ix-core/lib");
+        let unrooted_suite_id = ContentId::of("test cone suite unrooted", b"ix-core/unrooted");
+        let checkout = CheckoutHash(ContentId::of("test cone checkout", b"/ws/ix"));
+
+        // 1. Save passing cone v1, commit, and verify warm load hit.
+        let sim = Sim::new(42, Faults::default());
+        let lent1 = open_proc(sim, 1);
+        let cone_v1 = build_cone(1, 100, true, false);
+        let key_v1 = save_suite_cone(&lent1, suite_id, checkout, &cone_v1, alloc).expect("save cone v1");
+        after_answer(&test_cx(), &lent1, 0).expect("commit v1");
+        let sim = lent1.into_store().into_driver();
+
+        // 2. Reopen, verify load hits v1, then write mutated failing cone v2 under the SAME
+        //    `(suite_id, checkout)` — must NEVER hit Rule-21 `TwoValues`!
+        let lent2 = open_proc(sim, 2);
+        let loaded_v1 = load_suite_cone(&lent2, suite_id, checkout, alloc)
+            .expect("load v1")
+            .expect("v1 cone must hit after commit");
+        assert_eq!(loaded_v1.encode(alloc).as_slice(), cone_v1.encode(alloc).as_slice());
+
+        let cone_v2 = build_cone(2, 200, false, false);
+        let key_v2 = save_suite_cone(&lent2, suite_id, checkout, &cone_v2, alloc)
+            .expect("mutated cone v2 under same (suite_id, checkout) must never hit Rule-21 TwoValues");
+        assert_ne!(key_v1, key_v2, "distinct cone payloads must produce distinct content-addressed record keys");
+
+        // Re-saving logically identical v2 with reversed insertion order (including duplicate
+        // `ItemKey` with differing digests) must yield identical key & canonical bytes.
+        let cone_v2_rev = build_cone(2, 200, false, true);
+        let key_v2_rev = save_suite_cone(&lent2, suite_id, checkout, &cone_v2_rev, alloc)
+            .expect("canonical re-save must succeed as Put::Same");
+        assert_eq!(key_v2, key_v2_rev, "TestConeBuilder must produce insertion-order-independent canonical bytes");
+
+        // Unrooted control (Rule 23): write an identical-shape cone WITHOUT `roots::keep_test_suite`
+        // so we prove GC compaction actually sweeps unrooted cones while keeping the rooted one alive.
+        let unrooted_cone = build_cone(9, 900, true, false);
+        let unrooted_bytes = unrooted_cone.encode(alloc);
+        let unrooted_rec_key = cone_record_key(unrooted_bytes.as_slice());
+        let unrooted_ptr_key = cone_ptr_key(unrooted_suite_id, checkout);
+        lent2
+            .put(&unrooted_rec_key, Namespace::LOCAL, TestIndex::TAG, unrooted_bytes.as_slice())
+            .expect("put unrooted cone");
+        lent2
+            .point(TestIndex::TAG, &unrooted_ptr_key, &unrooted_rec_key)
+            .expect("point unrooted cone");
+
+        after_answer(&test_cx(), &lent2, 0).expect("commit v2");
+        let mut sim = lent2.into_store().into_driver();
+
+        // 3. Run two full `Liveness::Reached` GC compaction rounds past lease + grace and prove
+        //    the rooted cone survives while the unrooted control is swept.
+        sim.advance(Duration::from_nanos(LEASE_NS.max(GRACE_NS)) + Duration::from_secs(60));
+        let gc1 = open_proc(sim, 3);
+        let _ = gc1.compact_foreground(32).expect("gc1");
+        let mut sim = gc1.into_store().into_driver();
+        sim.advance(Duration::from_nanos(GRACE_NS) + Duration::from_secs(60));
+        let gc2 = open_proc(sim, 4);
+        let _ = gc2.compact_foreground(32).expect("gc2");
+        let sim = gc2.into_store().into_driver();
+
+        let lent3 = open_proc(sim, 5);
+        let loaded_v2 = load_suite_cone(&lent3, suite_id, checkout, alloc)
+            .expect("load v2 after GC")
+            .expect("latest rooted suite cone must survive Liveness::Reached GC compaction");
+        assert_eq!(loaded_v2.encode(alloc).as_slice(), cone_v2.encode(alloc).as_slice());
+        assert!(
+            load_suite_cone(&lent3, unrooted_suite_id, checkout, alloc)
+                .expect("load unrooted control after GC")
+                .is_none(),
+            "unrooted control cone must be swept by Liveness::Reached GC (proving roots::keep_test_suite is load-bearing)",
+        );
+
+        // 4. Planted-bug control (Rule 23): writing two different cone payloads across runs
+        //    directly under a static `(suite_id, checkout)` key (pre-fix design) MUST fail with
+        //    Rule-21 `TwoValues` on `TestIndex::TAG` (kind 20).
+        let direct_key = CasKey(Hasher::new("planted direct cone key").id(&suite_id).id(&checkout.0).finish());
+        let bytes_v1 = cone_v1.encode(alloc);
+        let bytes_v2 = cone_v2.encode(alloc);
+        lent3
+            .put(&direct_key, Namespace::LOCAL, TestIndex::TAG, bytes_v1.as_slice())
+            .expect("initial direct put");
+        after_answer(&test_cx(), &lent3, 0).expect("commit planted v1");
+        let sim = lent3.into_store().into_driver();
+        let lent4 = open_proc(sim, 6);
+        let conflict = lent4.put(&direct_key, Namespace::LOCAL, TestIndex::TAG, bytes_v2.as_slice());
+        match conflict {
+            Err(LentError::TwoValues { two, .. }) => {
+                assert_eq!(two.tag, TestIndex::TAG, "planted conflict must report TestIndex::TAG (kind 20)");
+            }
+            other => panic!("planted direct-key control must fail with Rule-21 TwoValues on kind 20, got {other:?}"),
+        }
     }
 }

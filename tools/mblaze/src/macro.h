@@ -17,6 +17,7 @@ typedef struct MbMacroArm {
 
 typedef struct MbMacroDef {
     MbStr name;
+    MbStr def_crate;
     MbMacroArm *arms;
     size_t arm_count;
 } MbMacroDef;
@@ -25,10 +26,12 @@ typedef struct MbMacroEnv {
     MbMacroDef *defs;
     size_t count;
     size_t cap;
+    MbStr current_crate;
 } MbMacroEnv;
 
 void mb_macro_env_init(MbMacroEnv *env);
 void mb_macro_env_free(MbMacroEnv *env);
+void mb_macro_env_set_current_crate(MbMacroEnv *env, MbStr crate_name);
 void mb_set_active_features(const char *const *features, size_t count);
 
 bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io);

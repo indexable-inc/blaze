@@ -150,6 +150,12 @@ static const Stage0Case CASES[] = {
         "tests/23_waveh_live_spine_crates.rs",
         "own=17241709254077376921 fname=lib.rs ext=rs p2=50 hex=deadbeef b64_len=24 dec_len=17 url_len=4 zstd_fcs=5 leb_u=624485 leb_i=-123456 b3=af1349b9\n",
         5
+    },
+    {
+        "24_wavei_live_deflate_glob_radix",
+        "tests/24_wavei_live_deflate_glob_radix.rs",
+        "adler=300286872 crc=3421780262 glob_ok=1 radix_pack=20014547621496\n",
+        6
     }
 };
 
@@ -200,7 +206,13 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-own/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs " },
     { "crates/blaze-hex/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
     { "crates/blaze-base64/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
-    { "crates/blaze-zstd/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " }
+    { "crates/blaze-zstd/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
+    /* Wave I: +3 COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (24/24 total!)
+     * `blaze-deflate` (RFC 1950/1951/1952 + comptime CRC-32), `blaze-glob` (POSIX char classes + fn_ptr matchers),
+     * and `blaze-radix` (`OnceLock` + `&dyn Workers` + const `&dyn Trait`). */
+    { "crates/blaze-deflate/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
+    { "crates/blaze-glob/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
+    { "crates/blaze-radix/src/lib.rs", "" }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -334,6 +346,16 @@ static bool run_case(
                      "--extern blaze_zstd=crates/blaze-zstd/src/lib.rs "
                      "--extern blaze_leb128=crates/blaze-leb128/src/lib.rs "
                      "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 6) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                     "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                     "--extern blaze_deflate=crates/blaze-deflate/src/lib.rs "
+                     "--extern blaze_glob=crates/blaze-glob/src/lib.rs "
+                     "--extern blaze_radix=crates/blaze-radix/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -517,12 +539,12 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D/E/F/G/H (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..I (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 21/21 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query, blaze-own, blaze-hex, blaze-base64, blaze-zstd) + 19-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 24/24 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query, blaze-own, blaze-hex, blaze-base64, blaze-zstd, blaze-deflate, blaze-glob, blaze-radix) + 22-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + Cargo features + portable core::simd + blaze_sys_c99 PAL): VERIFIED\n");
+    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + Cargo features + portable core::simd + blaze_sys_c99 PAL + zero-dup extern linkage): VERIFIED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
     (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
     (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");

@@ -152,7 +152,7 @@ void mb_const_env_init(MbConstEnv *env, MbArena *arena, FILE *err_out) {
     memset(env, 0, sizeof(*env));
     env->arena = arena;
     env->err_out = err_out;
-    env->fuel_limit = 100000u;
+    env->fuel_limit = 4000000u;
     env->fuel_used = 0u;
     env->max_call_depth = 128u;
     env->cur_call_depth = 0u;
@@ -4193,7 +4193,8 @@ static bool eval_expr_flow(
                     }
                 }
                 if (mb_str_eq_cstr(head, "Cast") &&
-                    (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate")) &&
+                    (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate") ||
+                     mb_str_eq_cstr(tail, "narrow_or_stop") || mb_str_eq_cstr(tail, "saturate")) &&
                     expr->arg_count == 1u) {
                     MbPrimKind dst_p = MB_PRIM_USIZE;
                     if (expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
