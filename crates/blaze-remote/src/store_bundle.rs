@@ -410,6 +410,28 @@ fn check_limits(header: &StoreBundleHeader, limits: StoreBundleLimits) -> Result
     Ok(())
 }
 
+/// Validate a parsed `BZSB01` header against optional authenticated [`StoreBundleExpect`] and
+/// [`StoreBundleLimits`] BEFORE allocating or downloading the segment directory tail.
+pub fn validate_bundle_header(
+    header: &StoreBundleHeader,
+    expected: Option<StoreBundleExpect<'_>>,
+    limits: StoreBundleLimits,
+) -> Result<(), StoreBundleError> {
+    check_expected(header, expected)?;
+    check_limits(header, limits)?;
+    Ok(())
+}
+
+/// Exact byte length of the leading `BZSB01` header plus segment directory (`256 + count * 52`).
+pub fn bundle_prefix_len(header: &StoreBundleHeader) -> Result<u64, StoreBundleError> {
+    let dir_bytes = u64::from(header.segment_count)
+        .checked_mul(BUNDLE_DIR_ENTRY as u64)
+        .ok_or(StoreBundleError::Malformed { what: "bundle directory size overflow", at: 16 })?;
+    (BUNDLE_HEADER_LEN as u64)
+        .checked_add(dir_bytes)
+        .ok_or(StoreBundleError::Malformed { what: "bundle directory end overflow", at: 16 })
+}
+
 /// Validated directory metadata for one `BZS1` (`BZWC01`) wire segment inside a `BZSB01` bundle.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct StreamSegmentMeta {
@@ -419,6 +441,361 @@ pub struct StreamSegmentMeta {
     pub raw_len: u64,
     pub wire_len: u64,
     pub record_count: u32,
+}
+
+/// One validated segment directory entry from a `BZSB01` prefix, including its exact byte offset
+/// inside the `BZSB01` object for selective HTTP `Range:` partial-segment pulls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BundleDirEntry {
+    pub index: u32,
+    pub namespace: Namespace,
+    pub digest: ContentId,
+    pub raw_len: u64,
+    pub wire_len: u64,
+    pub record_count: u32,
+    /// Inclusive starting byte offset of this `BZS1` (`BZWC01`) wire segment in the `BZSB01` object.
+    pub wire_offset: u64,
+}
+
+impl BundleDirEntry {
+    /// Exclusive ending byte offset of this wire segment inside the `BZSB01` object.
+    pub const fn wire_end(&self) -> u64 {
+        self.wire_offset.saturating_add(self.wire_len)
+    }
+
+    /// Converts this directory entry into [`StreamSegmentMeta`] for the shared verification seam.
+    pub const fn to_stream_meta(&self) -> StreamSegmentMeta {
+        StreamSegmentMeta {
+            index: self.index,
+            namespace: self.namespace,
+            digest: self.digest,
+            raw_len: self.raw_len,
+            wire_len: self.wire_len,
+            record_count: self.record_count,
+        }
+    }
+}
+
+/// Validated leading prefix (`256`-byte header + `segment_count * 52`-byte directory) of a
+/// `BZSB01` store bundle, parsed directly from an HTTP `Range: bytes=0-..` probe without
+/// downloading segment payloads.
+#[derive(Debug)]
+pub struct BundlePrefix<A: Allocator + Copy> {
+    pub header: StoreBundleHeader,
+    /// Byte offset immediately after the segment directory (`256 + segment_count * 52`).
+    pub dir_end: u64,
+    /// Exact total wire bytes of the full `BZSB01` bundle (`dir_end + sum(wire_len)`).
+    pub total_wire_bytes: u64,
+    pub entries: Vec<BundleDirEntry, A>,
+}
+
+/// One coalesced half-open HTTP `Range:` byte slice `[start_offset, end_offset)` covering one or
+/// more missing `BZWC01` wire segments in ascending byte-offset order.
+#[derive(Debug)]
+pub struct CoalescedSegmentRange<A: Allocator + Copy> {
+    /// Inclusive starting byte offset in the `BZSB01` object.
+    pub start_offset: u64,
+    /// Exclusive ending byte offset in the `BZSB01` object (`start_offset < end_offset`).
+    pub end_offset: u64,
+    /// Indices into the `BundleDirEntry` slice covered by this HTTP `Range:` slice.
+    pub segment_indices: Vec<usize, A>,
+}
+
+impl<A: Allocator + Copy> CoalescedSegmentRange<A> {
+    /// Exact byte length of this HTTP `Range:` slice (`end_offset - start_offset`).
+    pub const fn byte_len(&self) -> u64 {
+        self.end_offset.saturating_sub(self.start_offset)
+    }
+}
+
+/// Coalesced HTTP `Range:` pull plan for missing segments of a `BZSB01` bundle.
+#[must_use = "consume the range pull plan to fetch missing BZSB01 segments"]
+#[derive(Debug)]
+pub struct RangePullPlan<A: Allocator + Copy> {
+    pub ranges: Vec<CoalescedSegmentRange<A>, A>,
+    pub cached_segments: u32,
+    pub missing_segments: u32,
+    /// Sum of wire bytes of missing segments (excluding any coalesced bridge gaps).
+    pub missing_wire_bytes: u64,
+    /// Exact HTTP byte-range payload bytes to download (`sum(end_offset - start_offset)`).
+    pub range_fetch_bytes: u64,
+    /// Sum of wire bytes of all segments in the directory.
+    pub total_segment_wire_bytes: u64,
+    /// Wire bytes saved by skipping locally cached segments.
+    pub bytes_saved_via_range: u64,
+}
+
+/// Validate the leading `256`-byte `BZSB01` header and `segment_count * 52`-byte segment
+/// directory directly from an HTTP `Range: bytes=0-..` prefix response.
+///
+/// Enforces `limits` BEFORE allocating directory entries. Trailing segment payload bytes in
+/// `prefix_bytes` past `dir_end` are permitted and ignored.
+pub fn parse_bundle_prefix<A: Allocator + Copy>(
+    prefix_bytes: &[u8],
+    limits: StoreBundleLimits,
+    alloc: A,
+) -> Result<BundlePrefix<A>, StoreBundleError> {
+    parse_bundle_prefix_checked(prefix_bytes, None, limits, alloc)
+}
+
+/// [`parse_bundle_prefix`] with optional authenticated [`StoreBundleExpect`] enforced at byte 256
+/// BEFORE allocating directory entries.
+pub fn parse_bundle_prefix_checked<A: Allocator + Copy>(
+    prefix_bytes: &[u8],
+    expected: Option<StoreBundleExpect<'_>>,
+    limits: StoreBundleLimits,
+    alloc: A,
+) -> Result<BundlePrefix<A>, StoreBundleError> {
+    let header = inspect_store_bundle(prefix_bytes)?;
+    check_expected(&header, expected)?;
+    check_limits(&header, limits)?;
+
+    let dir_end = bundle_prefix_len(&header)?;
+    let dir_end_usize = usize::try_from(dir_end).map_err(|_| StoreBundleError::TooLarge {
+        what: "bundle directory bytes",
+        len: dir_end,
+        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+    })?;
+    if prefix_bytes.len() < dir_end_usize {
+        return Err(StoreBundleError::Malformed {
+            what: "bundle prefix truncated inside segment directory",
+            at: u64::try_from(prefix_bytes.len()).unwrap_or(u64::MAX),
+        });
+    }
+
+    let seg_count = usize::try_from(header.segment_count).map_err(|_| StoreBundleError::TooLarge {
+        what: "bundle segment count",
+        len: u64::from(header.segment_count),
+        most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+    })?;
+    let mut entries: Vec<BundleDirEntry, A> = Vec::try_with_capacity_in(seg_count, alloc)?;
+    let mut wire_cursor = dir_end;
+    let mut raw_sum: u64 = 0;
+
+    for i in 0..seg_count {
+        let off = BUNDLE_HEADER_LEN + i * BUNDLE_DIR_ENTRY;
+        let mut dig = [0u8; 32];
+        dig.copy_from_slice(&prefix_bytes[off..off + 32]);
+        let digest = ContentId(dig);
+        if let Some(prev) = entries.as_slice().last()
+            && prev.digest >= digest
+        {
+            return Err(StoreBundleError::Malformed {
+                what: "bundle directory segment digests not strictly ascending",
+                at: off as u64,
+            });
+        }
+        let raw_len = u64::from_le_bytes([
+            prefix_bytes[off + 32],
+            prefix_bytes[off + 33],
+            prefix_bytes[off + 34],
+            prefix_bytes[off + 35],
+            prefix_bytes[off + 36],
+            prefix_bytes[off + 37],
+            prefix_bytes[off + 38],
+            prefix_bytes[off + 39],
+        ]);
+        let wire_len = u64::from_le_bytes([
+            prefix_bytes[off + 40],
+            prefix_bytes[off + 41],
+            prefix_bytes[off + 42],
+            prefix_bytes[off + 43],
+            prefix_bytes[off + 44],
+            prefix_bytes[off + 45],
+            prefix_bytes[off + 46],
+            prefix_bytes[off + 47],
+        ]);
+        let record_count = u32::from_le_bytes([
+            prefix_bytes[off + 48],
+            prefix_bytes[off + 49],
+            prefix_bytes[off + 50],
+            prefix_bytes[off + 51],
+        ]);
+        if raw_len > SEGMENT_MOST {
+            return Err(StoreBundleError::TooLarge { what: "segment raw length", len: raw_len, most: SEGMENT_MOST });
+        }
+        if wire_len < WIRE_MIN_LEN || wire_len > max_wire_for_raw(raw_len) {
+            return Err(StoreBundleError::Malformed {
+                what: "segment wire length out of bounds",
+                at: (off + 40) as u64,
+            });
+        }
+        let _ = usize::try_from(wire_len).map_err(|_| StoreBundleError::TooLarge {
+            what: "segment wire length",
+            len: wire_len,
+            most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+        })?;
+        raw_sum = raw_sum.checked_add(raw_len).ok_or(StoreBundleError::TooLarge {
+            what: "bundle raw byte sum",
+            len: u64::MAX,
+            most: header.total_raw_bytes,
+        })?;
+        if raw_sum > header.total_raw_bytes {
+            return Err(StoreBundleError::Malformed {
+                what: "directory raw byte sum exceeds header total_raw_bytes",
+                at: 24,
+            });
+        }
+        let wire_end = wire_cursor.checked_add(wire_len).ok_or(StoreBundleError::Malformed {
+            what: "bundle wire size overflow",
+            at: (off + 40) as u64,
+        })?;
+        let index_u32 = u32::try_from(i).map_err(|_| StoreBundleError::TooLarge {
+            what: "bundle segment count",
+            len: i as u64,
+            most: u64::from(u32::MAX),
+        })?;
+        entries
+            .try_push(BundleDirEntry {
+                index: index_u32,
+                namespace: header.namespace,
+                digest,
+                raw_len,
+                wire_len,
+                record_count,
+                wire_offset: wire_cursor,
+            })
+            .map_err(|r| r.why)?;
+        wire_cursor = wire_end;
+    }
+
+    if raw_sum != header.total_raw_bytes {
+        return Err(StoreBundleError::Malformed {
+            what: "directory raw byte sum disagrees with header total_raw_bytes",
+            at: 24,
+        });
+    }
+
+    Ok(BundlePrefix { header, dir_end, total_wire_bytes: wire_cursor, entries })
+}
+
+/// Compute minimal coalesced HTTP `Range:` slices `(start_offset, end_offset, segment_indices)`
+/// for ONLY the `BZWC01` segments not already present in the local store.
+///
+/// Adjacent missing segments (gap == 0) always merge into one contiguous range; missing segments
+/// separated by cached segments totaling `<= coalesce_gap_bytes` also merge to eliminate an extra
+/// network RTT while `segment_indices` continues naming ONLY the missing segments.
+pub fn plan_missing_segment_ranges<A: Allocator + Copy>(
+    dir: &[BundleDirEntry],
+    mut has_local_segment: impl FnMut(&ContentId) -> bool,
+    coalesce_gap_bytes: u64,
+    alloc: A,
+) -> Result<RangePullPlan<A>, StoreBundleError> {
+    let mut ranges: Vec<CoalescedSegmentRange<A>, A> = Vec::new_in(alloc);
+    let mut cached_segments: u32 = 0;
+    let mut missing_segments: u32 = 0;
+    let mut missing_wire_bytes: u64 = 0;
+    let mut total_segment_wire_bytes: u64 = 0;
+    let mut prev_end: Option<u64> = None;
+
+    for (idx, entry) in dir.iter().enumerate() {
+        if entry.wire_len == 0 {
+            return Err(StoreBundleError::Malformed {
+                what: "zero-length wire segment in bundle directory",
+                at: entry.wire_offset,
+            });
+        }
+        let seg_start = entry.wire_offset;
+        let seg_end = seg_start.checked_add(entry.wire_len).ok_or(StoreBundleError::Malformed {
+            what: "segment wire end overflow",
+            at: seg_start,
+        })?;
+        if let Some(prev) = prev_end
+            && seg_start < prev
+        {
+            return Err(StoreBundleError::Malformed {
+                what: "bundle directory wire offsets are not monotonic",
+                at: seg_start,
+            });
+        }
+        prev_end = Some(seg_end);
+
+        total_segment_wire_bytes =
+            total_segment_wire_bytes.checked_add(entry.wire_len).ok_or(StoreBundleError::Malformed {
+                what: "bundle wire size overflow",
+                at: seg_start,
+            })?;
+
+        if has_local_segment(&entry.digest) {
+            cached_segments = cached_segments.saturating_add(1);
+            continue;
+        }
+
+        missing_segments = missing_segments.saturating_add(1);
+        missing_wire_bytes =
+            missing_wire_bytes.checked_add(entry.wire_len).ok_or(StoreBundleError::Malformed {
+                what: "missing wire bytes overflow",
+                at: seg_start,
+            })?;
+
+        let merged = if let Some(last) = ranges.as_mut_slice().last_mut()
+            && seg_start.saturating_sub(last.end_offset) <= coalesce_gap_bytes
+        {
+            last.end_offset = seg_end;
+            last.segment_indices.try_push(idx).map_err(|r| r.why)?;
+            true
+        } else {
+            false
+        };
+        if !merged {
+            let mut segment_indices = Vec::try_with_capacity_in(1, alloc)?;
+            segment_indices.try_push(idx).map_err(|r| r.why)?;
+            ranges
+                .try_push(CoalescedSegmentRange { start_offset: seg_start, end_offset: seg_end, segment_indices })
+                .map_err(|r| r.why)?;
+        }
+    }
+
+    let mut range_fetch_bytes: u64 = 0;
+    for range in ranges.as_slice() {
+        range_fetch_bytes = range_fetch_bytes.checked_add(range.byte_len()).ok_or(StoreBundleError::Malformed {
+            what: "range fetch byte sum overflow",
+            at: range.start_offset,
+        })?;
+    }
+    let bytes_saved_via_range = total_segment_wire_bytes.saturating_sub(range_fetch_bytes);
+
+    Ok(RangePullPlan {
+        ranges,
+        cached_segments,
+        missing_segments,
+        missing_wire_bytes,
+        range_fetch_bytes,
+        total_segment_wire_bytes,
+        bytes_saved_via_range,
+    })
+}
+
+/// Decode one range-fetched `BZS1` v3 (`BZWC01`) wire segment and verify its exact canonical
+/// `BLPS` BLAKE3 digest, namespace, record count, and raw length against its authenticated
+/// [`BundleDirEntry`] BEFORE writing a single byte to `~/.blaze/store` (Rule 74 verify-once).
+pub fn verify_and_decode_range_segment<'b, A: Allocator + Copy>(
+    entry: BundleDirEntry,
+    wire_bytes: &'b [u8],
+    limits: StoreBundleLimits,
+    alloc: A,
+) -> Result<VerifiedWireSegment<'b, A>, StoreBundleError> {
+    if entry.raw_len > limits.max_total_raw_bytes {
+        return Err(StoreBundleError::TooLarge {
+            what: "segment raw length",
+            len: entry.raw_len,
+            most: limits.max_total_raw_bytes,
+        });
+    }
+    if entry.raw_len > SEGMENT_MOST {
+        return Err(StoreBundleError::TooLarge {
+            what: "segment raw length",
+            len: entry.raw_len,
+            most: SEGMENT_MOST,
+        });
+    }
+    if entry.wire_len < WIRE_MIN_LEN || entry.wire_len > max_wire_for_raw(entry.raw_len) {
+        return Err(StoreBundleError::Malformed {
+            what: "segment wire length out of bounds",
+            at: entry.wire_offset,
+        });
+    }
+    verify_stream_segment(wire_bytes, entry.to_stream_meta(), alloc)
 }
 
 /// Decode and verify ONE `BZS1` (`BZWC01`) wire segment against its validated `BZSB01` directory
@@ -1554,5 +1931,242 @@ mod tests {
         let empty_hdr = dec.finish().expect("finish empty");
         assert_eq!(empty_hdr.segment_count, 0);
         assert_eq!(empty_hdr.digest, empty_sum.digest);
+    }
+
+    fn make_multi_segment_bundle<A: Allocator + Copy>(
+        count: usize,
+        alloc: A,
+    ) -> (StoreBundleMeta<'static>, StoreBundleSummary, OwnVec<u8, A>) {
+        let mut segs: std::vec::Vec<OwnVec<u8, A>> = std::vec::Vec::with_capacity(count);
+        for i in 0..count {
+            let mut spans = OwnVec::with_capacity_in(512, alloc);
+            for j in 0..128u32 {
+                spans.extend_from_slice(&((i as u32) * 10_000 + j * 8).to_le_bytes());
+            }
+            let mut body = OwnVec::with_capacity_in(512, alloc);
+            for _ in 0..16 {
+                body.extend_from_slice(b"pub mod sysroot_seg_");
+                body.extend_from_slice(&(i as u32).to_le_bytes());
+                body.extend_from_slice(b" { pub fn item() {} }\n");
+            }
+            segs.push(make_segment(&[(SpanTable::TAG, spans.as_slice()), (Tag(3), body.as_slice())], alloc));
+        }
+        let refs: std::vec::Vec<&[u8]> = segs.iter().map(|s| s.as_slice()).collect();
+        let meta = StoreBundleMeta {
+            namespace: Namespace::PUBLIC,
+            toolchain: "nightly-2026-12-11",
+            target: "aarch64-apple-darwin",
+            cfg: "release",
+        };
+        let mut bundle = OwnVec::new_in(alloc);
+        let summary = pack_store_bundle(meta, &refs, &mut bundle, alloc).expect("pack multi-segment bundle");
+        (meta, summary, bundle)
+    }
+
+    #[test]
+    fn range_prefix_parse_and_plan_skips_80_percent_cached_segments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let (meta, summary, bundle) = make_multi_segment_bundle(10, alloc);
+        assert_eq!(summary.segment_count, 10);
+
+        let exact_prefix_len = BUNDLE_HEADER_LEN + 10 * BUNDLE_DIR_ENTRY;
+        // 1) Parse strictly from the exact leading header + directory bytes (no payload downloaded).
+        let prefix = parse_bundle_prefix(
+            &bundle.as_slice()[..exact_prefix_len],
+            StoreBundleLimits::DEFAULT,
+            alloc,
+        )
+        .expect("parse_bundle_prefix exact");
+        assert_eq!(prefix.header.segment_count, 10);
+        assert_eq!(prefix.header.digest, summary.digest);
+        assert_eq!(prefix.dir_end, exact_prefix_len as u64);
+        assert_eq!(prefix.total_wire_bytes, bundle.len() as u64);
+        assert_eq!(prefix.entries.len(), 10);
+        assert_eq!(bundle_prefix_len(&prefix.header).expect("prefix len"), exact_prefix_len as u64);
+
+        // 2) Prefix buffer larger than `dir_end` (e.g. initial 64 KiB HTTP Range probe) also parses cleanly.
+        let oversized_prefix_len = (exact_prefix_len + 128).min(bundle.len());
+        let prefix_with_tail = parse_bundle_prefix_checked(
+            &bundle.as_slice()[..oversized_prefix_len],
+            Some(StoreBundleExpect { digest: Some(summary.digest), meta: Some(meta) }),
+            StoreBundleLimits::DEFAULT,
+            alloc,
+        )
+        .expect("parse_bundle_prefix_checked with trailing bytes");
+        assert_eq!(prefix_with_tail.entries.as_slice(), prefix.entries.as_slice());
+
+        // 3) Truncated prefix (< dir_end) is refused before allocating.
+        assert!(matches!(
+            parse_bundle_prefix(
+                &bundle.as_slice()[..exact_prefix_len - 1],
+                StoreBundleLimits::DEFAULT,
+                alloc
+            ),
+            Err(StoreBundleError::Malformed { what: "bundle prefix truncated inside segment directory", .. })
+        ));
+
+        // 4) 80% of segments already cached locally (only indices 2 and 7 missing):
+        //    proves missing_bytes << total_bytes and range decode matches one-shot unpack!
+        let missing_a = prefix.entries.as_slice()[2].digest;
+        let missing_b = prefix.entries.as_slice()[7].digest;
+        let plan = plan_missing_segment_ranges(
+            prefix.entries.as_slice(),
+            |digest| *digest != missing_a && *digest != missing_b,
+            0,
+            alloc,
+        )
+        .expect("plan_missing_segment_ranges 80% cached");
+        assert_eq!(plan.cached_segments, 8);
+        assert_eq!(plan.missing_segments, 2);
+        assert_eq!(plan.ranges.len(), 2);
+        assert!(
+            plan.range_fetch_bytes * 3 < plan.total_segment_wire_bytes,
+            "80% cached must fetch << total wire bytes: fetch={} total={}",
+            plan.range_fetch_bytes,
+            plan.total_segment_wire_bytes
+        );
+        assert_eq!(
+            plan.bytes_saved_via_range,
+            plan.total_segment_wire_bytes - plan.range_fetch_bytes
+        );
+
+        // Decode the two range-fetched slices and verify exact match with full unpack.
+        let mut range_records: std::vec::Vec<(ContentId, Tag, std::vec::Vec<u8>)> = std::vec::Vec::new();
+        for range in plan.ranges.as_slice() {
+            let fetched = &bundle.as_slice()[range.start_offset as usize..range.end_offset as usize];
+            for &seg_idx in range.segment_indices.as_slice() {
+                let entry = prefix.entries.as_slice()[seg_idx];
+                let rel_start = (entry.wire_offset - range.start_offset) as usize;
+                let rel_end = rel_start + entry.wire_len as usize;
+                let verified = verify_and_decode_range_segment(
+                    entry,
+                    &fetched[rel_start..rel_end],
+                    StoreBundleLimits::DEFAULT,
+                    alloc,
+                )
+                .expect("verify_and_decode_range_segment");
+                for (k, t, p) in verified.iter() {
+                    range_records.push((k, t, p.to_vec()));
+                }
+            }
+        }
+        let mut expected_records: std::vec::Vec<(ContentId, Tag, std::vec::Vec<u8>)> = std::vec::Vec::new();
+        unpack_store_bundle(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc, |verified| {
+            if verified.described().digest == missing_a || verified.described().digest == missing_b {
+                for (k, t, p) in verified.iter() {
+                    expected_records.push((k, t, p.to_vec()));
+                }
+            }
+            Ok(())
+        })
+        .expect("oneshot unpack");
+        assert_eq!(range_records, expected_records);
+
+        // 5) 100% cached locally -> 0 ranges, 0 bytes downloaded!
+        let up_to_date = plan_missing_segment_ranges(prefix.entries.as_slice(), |_| true, 65_536, alloc)
+            .expect("100% cached plan");
+        assert!(up_to_date.ranges.is_empty());
+        assert_eq!(up_to_date.cached_segments, 10);
+        assert_eq!(up_to_date.missing_segments, 0);
+        assert_eq!(up_to_date.range_fetch_bytes, 0);
+        assert_eq!(up_to_date.bytes_saved_via_range, up_to_date.total_segment_wire_bytes);
+    }
+
+    #[test]
+    fn range_plan_coalesces_adjacent_and_small_gap_segments() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let (_meta, _summary, bundle) = make_multi_segment_bundle(8, alloc);
+        let prefix = parse_bundle_prefix(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc)
+            .expect("parse_bundle_prefix");
+        let entries = prefix.entries.as_slice();
+
+        // Adjacent missing segments [1, 2, 3] merge into ONE contiguous range even with gap = 0.
+        let m1 = entries[1].digest;
+        let m2 = entries[2].digest;
+        let m3 = entries[3].digest;
+        let contiguous = plan_missing_segment_ranges(
+            entries,
+            |d| *d != m1 && *d != m2 && *d != m3,
+            0,
+            alloc,
+        )
+        .expect("contiguous coalesce");
+        assert_eq!(contiguous.ranges.len(), 1);
+        let r0 = &contiguous.ranges.as_slice()[0];
+        assert_eq!(r0.start_offset, entries[1].wire_offset);
+        assert_eq!(r0.end_offset, entries[3].wire_end());
+        assert_eq!(r0.segment_indices.as_slice(), &[1, 2, 3]);
+        assert_eq!(contiguous.range_fetch_bytes, entries[1].wire_len + entries[2].wire_len + entries[3].wire_len);
+
+        // Non-adjacent missing segments [2] and [4] separated by cached segment [3]:
+        // - gap threshold below entries[3].wire_len keeps them as 2 ranges;
+        // - gap threshold >= entries[3].wire_len coalesces into 1 range listing ONLY [2, 4].
+        let gap_len = entries[3].wire_len;
+        let m4 = entries[4].digest;
+        let split = plan_missing_segment_ranges(entries, |d| *d != m2 && *d != m4, gap_len - 1, alloc)
+            .expect("split ranges");
+        assert_eq!(split.ranges.len(), 2);
+        assert_eq!(split.ranges.as_slice()[0].segment_indices.as_slice(), &[2]);
+        assert_eq!(split.ranges.as_slice()[1].segment_indices.as_slice(), &[4]);
+
+        let bridged = plan_missing_segment_ranges(entries, |d| *d != m2 && *d != m4, gap_len, alloc)
+            .expect("bridged range");
+        assert_eq!(bridged.ranges.len(), 1);
+        let rb = &bridged.ranges.as_slice()[0];
+        assert_eq!(rb.start_offset, entries[2].wire_offset);
+        assert_eq!(rb.end_offset, entries[4].wire_end());
+        assert_eq!(rb.segment_indices.as_slice(), &[2, 4]);
+        assert_eq!(bridged.range_fetch_bytes, entries[2].wire_len + gap_len + entries[4].wire_len);
+    }
+
+    #[test]
+    fn verify_and_decode_range_segment_rejects_one_bit_tamper_and_forged_digest() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let (_meta, _summary, bundle) = make_multi_segment_bundle(3, alloc);
+        let prefix = parse_bundle_prefix(bundle.as_slice(), StoreBundleLimits::DEFAULT, alloc)
+            .expect("parse_bundle_prefix");
+        let entry = prefix.entries.as_slice()[1];
+        let seg_slice = &bundle.as_slice()[entry.wire_offset as usize..entry.wire_end() as usize];
+
+        // Control: unmodified wire slice verifies cleanly.
+        let ok = verify_and_decode_range_segment(entry, seg_slice, StoreBundleLimits::DEFAULT, alloc)
+            .expect("valid range segment");
+        assert_eq!(ok.described().digest, entry.digest);
+
+        // 1) Limit enforced BEFORE decoding.
+        let tight = StoreBundleLimits { max_segments: 1, max_total_raw_bytes: entry.raw_len - 1 };
+        assert!(matches!(
+            verify_and_decode_range_segment(entry, seg_slice, tight, alloc),
+            Err(StoreBundleError::TooLarge { what: "segment raw length", .. })
+        ));
+
+        // 2) Flip 1 bit across header, digest, keys, and payload tail: EVERY tamper is rejected!
+        let mut tampered = OwnVec::with_capacity_in(seg_slice.len(), alloc);
+        for pos in [0usize, 8, 32, 64, seg_slice.len() / 2, seg_slice.len() - 1] {
+            tampered.clear();
+            tampered.extend_from_slice(seg_slice);
+            tampered.as_mut_slice()[pos] ^= 0x01;
+            assert!(
+                verify_and_decode_range_segment(entry, tampered.as_slice(), StoreBundleLimits::DEFAULT, alloc)
+                    .is_err(),
+                "1-bit tampered BZWC01 range response at byte {pos} must be rejected"
+            );
+        }
+
+        // 3) Valid `BZS1` wire segment for a DIFFERENT segment substituted into entry[1]'s range:
+        //    must be rejected by directory digest mismatch!
+        let other_entry = prefix.entries.as_slice()[2];
+        let other_wire = &bundle.as_slice()[other_entry.wire_offset as usize..other_entry.wire_end() as usize];
+        let forged_entry = BundleDirEntry {
+            wire_len: other_entry.wire_len,
+            raw_len: other_entry.raw_len,
+            record_count: other_entry.record_count,
+            ..entry
+        };
+        assert!(matches!(
+            verify_and_decode_range_segment(forged_entry, other_wire, StoreBundleLimits::DEFAULT, alloc),
+            Err(StoreBundleError::DigestMismatch { claimed, computed })
+                if claimed == entry.digest && computed == other_entry.digest
+        ));
     }
 }

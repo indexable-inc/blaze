@@ -9,9 +9,10 @@
 # It streams the single-file gzipped release binary built for this machine (macOS on Apple silicon,
 # Linux on x86-64 or ARM64) from https://blaze-releases.ix.dev directly through `gzip -dc`, checks
 # SHA-256 against the release's SHA256SUMS, installs `blaze` atomically into ${BLAZE_HOME:-~/.blaze}/bin,
-# and invokes `blaze sysroot fetch` to stream the pre-indexed BZSB01 std/bstd sysroot bundle straight
-# into ${BLAZE_HOME:-~/.blaze}/store (zero tar, zero xz, zero loose .rs untar storms). It never asks
-# anything. Running it again installs the newest release of the channel over the one there.
+# and invokes `blaze sysroot fetch` to stream the pre-indexed BZSB01/BZWC01 std/bstd sysroot bundle
+# straight into ${BLAZE_HOME:-~/.blaze}/store (using HTTP Range partial-segment pulls when a store
+# already exists, zero Zstd/tar/xz, zero loose .rs untar storms). It never asks anything. Running it
+# again installs the newest release of the channel over the one there.
 #
 #   --channel C        stable (the default: releases that passed the heavy tests) or canary (the
 #                      newest release, a prerelease until it is promoted); or BLAZE_CHANNEL=C.
@@ -489,7 +490,16 @@ else
     if [ -n "${tag:-}" ] && [ -n "${want_sysroot_sha:-}" ]; then
         is_sha256_hex "$want_sysroot_sha" ||
             fail "invalid SHA-256 entry in SHA256SUMS for $sysroot_asset." "$want_sysroot_sha"
-        if BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch \
+        if [ -d "$blaze_home/store" ] && [ -n "$(ls -A "$blaze_home/store" 2>/dev/null)" ]; then
+            # Warm non-empty store: probe BZSB01 prefix via HTTP Range and pull ONLY missing BZWC01
+            # segments (each verified against its canonical BLPS BLAKE3 digest; falls back to full GET on 200 OK).
+            if BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch \
+                --url "$releases/$tag/$sysroot_asset" >"$tmp/sysroot"; then
+                step "$(cat "$tmp/sysroot")"
+            else
+                fail "blaze is installed, but streaming the verified BZSB01 sysroot bundle failed; run \`blaze sysroot fetch\` to retry."
+            fi
+        elif BLAZE_HOME="$blaze_home" BLAZE_RELEASES="$RELEASES" "$bin/blaze" sysroot fetch \
             --url "$releases/$tag/$sysroot_asset" --sha256 "$want_sysroot_sha" >"$tmp/sysroot"; then
             step "$(cat "$tmp/sysroot")"
         else

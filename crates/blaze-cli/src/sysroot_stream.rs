@@ -35,6 +35,12 @@ use blaze_remote::store_bundle::{
     StoreBundleSummary, StreamBundleDecoder, StreamSegmentMeta, pack_store_bundle,
     verify_stream_segment,
 };
+#[cfg(any(feature = "fetch", test))]
+use blaze_remote::store_bundle::{
+    BundleDirEntry, BundlePrefix, RangePullPlan, bundle_prefix_len, inspect_store_bundle,
+    parse_bundle_prefix_checked, plan_missing_segment_ranges, validate_bundle_header,
+    verify_and_decode_range_segment,
+};
 use blaze_sha256::Sha256;
 use blaze_toolchain::{ToolchainId, ToolchainView};
 use bstd::args::Args;
@@ -71,6 +77,26 @@ const FILE_STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Maximum parallel segment decode/verify workers.
 const MAX_DECODE_WORKERS: usize = 8;
+
+/// Initial HTTP `Range: bytes=0-..` probe size for `BZSB01` prefix discovery (covers the 256-byte
+/// header + up to 1,255 directory entries in one round trip).
+#[cfg(any(feature = "fetch", test))]
+const RANGE_PROBE_BYTES: u64 = 64 * 1024;
+
+/// Maximum cached gap bridged when coalescing adjacent missing `BZWC01` segments into one HTTP
+/// `Range:` slice (trades up to 64 KiB of cached gap to eliminate an extra WAN round trip).
+#[cfg(any(feature = "fetch", test))]
+const RANGE_COALESCE_GAP_BYTES: u64 = 64 * 1024;
+
+/// Local CAS membership record domain tying a `BZSB01` segment's canonical `BLPS` digest to the
+/// local keys & shelf files installed from it (enables HTTP `Range:` partial-segment diffing).
+const SEGMENT_MEMBERSHIP_DOMAIN: &str = "blaze sysroot segment membership v1";
+
+/// Local CAS record domain pairing a verified `BZSB01` bundle BLAKE3 digest with its full-stream
+/// SHA-256 and authenticated prefix digest so repeated `--sha256`/`--digest` runs on an already-
+/// installed bundle skip redundant downloads without weakening verification.
+const BUNDLE_SHA256_DOMAIN: &str = "blaze sysroot bundle sha256 v1";
+const BUNDLE_PREFIX_DIGEST_DOMAIN: &str = "blaze sysroot bundle prefix v1";
 
 /// Per-chunk network read timeout for streaming HTTPS sysroot fetch.
 #[cfg(feature = "fetch")]
@@ -253,6 +279,191 @@ fn pointer_record_key(ptr_key: &[u8; 32]) -> ContentId {
     ContentId::of(PTR_KEY_DOMAIN, ptr_key)
 }
 
+fn segment_membership_key(seg_digest: &ContentId) -> CasKey {
+    CasKey(ContentId::of(SEGMENT_MEMBERSHIP_DOMAIN, &seg_digest.0))
+}
+
+fn bundle_sha256_key(bundle_digest: &ContentId) -> CasKey {
+    CasKey(ContentId::of(BUNDLE_SHA256_DOMAIN, &bundle_digest.0))
+}
+
+fn is_segment_membership_record(key: CasKey, tag: Tag, bytes: &[u8]) -> bool {
+    if tag != ReservedTag::Drive.tag() || bytes.len() < 44 {
+        return false;
+    }
+    let mut dig = [0u8; 32];
+    dig.copy_from_slice(&bytes[0..32]);
+    key == segment_membership_key(&ContentId(dig))
+}
+
+fn is_bundle_sha256_record(key: CasKey, tag: Tag, bytes: &[u8]) -> bool {
+    if tag != ReservedTag::Drive.tag() || bytes.len() != 96 {
+        return false;
+    }
+    let mut dig = [0u8; 32];
+    dig.copy_from_slice(&bytes[0..32]);
+    key == bundle_sha256_key(&ContentId(dig))
+}
+
+fn encode_segment_membership(
+    seg_digest: ContentId,
+    cas_keys: &[CasKey],
+    pointers: &[(CasKey, CasKey)],
+    shelf_ids: &[[u8; 32]],
+) -> std::vec::Vec<u8> {
+    let total_bytes = 44 + cas_keys.len() * 32 + pointers.len() * 64 + shelf_ids.len() * 32;
+    let mut buf = std::vec::Vec::with_capacity(total_bytes);
+    buf.extend_from_slice(&seg_digest.0);
+    buf.extend_from_slice(&(cas_keys.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(pointers.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&(shelf_ids.len() as u32).to_le_bytes());
+    for k in cas_keys {
+        buf.extend_from_slice(&k.0.0);
+    }
+    for (ptr_key, tgt_key) in pointers {
+        buf.extend_from_slice(&ptr_key.0.0);
+        buf.extend_from_slice(&tgt_key.0.0);
+    }
+    for id in shelf_ids {
+        buf.extend_from_slice(id);
+    }
+    buf
+}
+
+#[cfg(any(feature = "fetch", test))]
+fn decode_segment_membership(
+    seg_digest: &ContentId,
+    bytes: &[u8],
+) -> Option<(std::vec::Vec<CasKey>, std::vec::Vec<(CasKey, CasKey)>, std::vec::Vec<[u8; 32]>)> {
+    if bytes.len() < 44 || bytes[0..32] != seg_digest.0 {
+        return None;
+    }
+    let cas_count = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]) as usize;
+    let ptr_count = u32::from_le_bytes([bytes[36], bytes[37], bytes[38], bytes[39]]) as usize;
+    let shelf_count = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+    if cas_count == 0 && ptr_count == 0 && shelf_count == 0 {
+        return None;
+    }
+    let expected_len = cas_count
+        .checked_mul(32)?
+        .checked_add(ptr_count.checked_mul(64)?)?
+        .checked_add(shelf_count.checked_mul(32)?)?
+        .checked_add(44)?;
+    if bytes.len() != expected_len {
+        return None;
+    }
+    let mut cas_keys = std::vec::Vec::with_capacity(cas_count);
+    let mut cursor = 44usize;
+    for _ in 0..cas_count {
+        cas_keys.push(key_of(&bytes[cursor..cursor + 32]));
+        cursor += 32;
+    }
+    let mut pointers = std::vec::Vec::with_capacity(ptr_count);
+    for _ in 0..ptr_count {
+        let ptr_key = key_of(&bytes[cursor..cursor + 32]);
+        let tgt_key = key_of(&bytes[cursor + 32..cursor + 64]);
+        pointers.push((ptr_key, tgt_key));
+        cursor += 64;
+    }
+    let mut shelf_ids = std::vec::Vec::with_capacity(shelf_count);
+    for _ in 0..shelf_count {
+        let mut id = [0u8; 32];
+        id.copy_from_slice(&bytes[cursor..cursor + 32]);
+        shelf_ids.push(id);
+        cursor += 32;
+    }
+    Some((cas_keys, pointers, shelf_ids))
+}
+
+fn shelf_file_verified_on_disk(dir: &Path, toolchain: ToolchainId, file_id: &[u8; 32]) -> bool {
+    let name = format!("{}", blaze_hex::Hex(file_id));
+    let path = dir.join(name);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    if *file_id == toolchain.0 {
+        ToolchainView::open(&bytes, toolchain).is_ok()
+    } else {
+        blaze_toolchain::shelf::pack_digest(&bytes) == Some(*file_id)
+    }
+}
+
+/// Checks whether a `BZSB01` segment (identified by its canonical `BLPS` BLAKE3 digest) is
+/// completely live in `lent` (and `shelf_dir` for any embedded shelf files), returning the keys
+/// that must be pinned under `tool.<toolchain>` when skipping its download via HTTP `Range:`.
+#[cfg(any(feature = "fetch", test))]
+fn local_segment_cached_keys<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    seg_digest: &ContentId,
+    shelf_dir: Option<&Path>,
+) -> Option<std::vec::Vec<CasKey>> {
+    let receipt_key = segment_membership_key(seg_digest);
+    let rec = match lent.get(&receipt_key) {
+        Ok(Some(rec)) => rec,
+        Ok(None) | Err(_) => return None,
+    };
+    if rec.tag != ReservedTag::Drive.tag() {
+        return None;
+    }
+    let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)?;
+    for key in &cas_keys {
+        if !matches!(lent.tag_of(key), Ok(Some(_))) {
+            return None;
+        }
+    }
+    for (ptr_key, tgt_key) in &pointers {
+        if lent.pointed(ReservedTag::Code.tag(), ptr_key).ok().flatten() != Some(*tgt_key) {
+            return None;
+        }
+        if !matches!(lent.tag_of(tgt_key), Ok(Some(_))) {
+            return None;
+        }
+        cas_keys.push(*ptr_key);
+        cas_keys.push(*tgt_key);
+    }
+    if let Some(dir) = shelf_dir {
+        for file_id in &shelf_ids {
+            if !shelf_file_verified_on_disk(dir, toolchain, file_id) {
+                return None;
+            }
+        }
+    }
+    cas_keys.push(receipt_key);
+    Some(cas_keys)
+}
+
+#[cfg(any(feature = "fetch", test))]
+fn bundle_verified_receipt_matches<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    bundle_digest: &ContentId,
+    prefix_digest: ContentId,
+    want_sha256: Option<[u8; 32]>,
+) -> bool {
+    let key = bundle_sha256_key(bundle_digest);
+    match lent.get(&key) {
+        Ok(Some(rec)) => {
+            if rec.tag != ReservedTag::Drive.tag()
+                || rec.bytes.len() != 96
+                || rec.bytes[0..32] != bundle_digest.0
+                || rec.bytes[32..64] != prefix_digest.0
+            {
+                return false;
+            }
+            match want_sha256 {
+                Some(sha) => rec.bytes[64..96] == sha,
+                None => true,
+            }
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
+#[cfg(any(feature = "fetch", test))]
+fn store_has_existing_segments<D: Driver>(lent: &Lent<D, StoreAlloc>) -> bool {
+    lent.total_bytes() > 0 || lent.generation() > 0 || !lent.roots().is_empty()
+}
+
 fn key_of(slice: &[u8]) -> CasKey {
     let mut arr = [0u8; 32];
     arr.copy_from_slice(slice);
@@ -336,6 +547,7 @@ struct VerifiedRecord {
 
 struct VerifiedSegmentBatch {
     index: u32,
+    digest: ContentId,
     records: std::vec::Vec<VerifiedRecord>,
 }
 
@@ -354,6 +566,9 @@ pub(crate) struct FetchReport {
     pub records_installed: usize,
     pub shelf_files_installed: usize,
     pub wire_bytes: u64,
+    pub bytes_saved_via_range: u64,
+    pub segments_fetched: u32,
+    pub segments_cached: u32,
 }
 
 /// Walks every record reachable from `tool.<toolchain>` in `lent` (deduplicated, preserving code
@@ -393,7 +608,10 @@ pub(crate) fn pack_sysroot_from_lent<D: Driver>(
         for key in keys.bytes.chunks_exact(32).map(key_of) {
             match lent.get(&key) {
                 Ok(Some(record)) => {
-                    if record.tag == ReservedTag::Pointer.tag() {
+                    if record.tag == ReservedTag::Pointer.tag()
+                        || is_segment_membership_record(key, record.tag, record.bytes)
+                        || is_bundle_sha256_record(key, record.tag, record.bytes)
+                    {
                         continue;
                     }
                     borrowed_records.push((RecordRef { key: key.0, tag: record.tag }, record.bytes));
@@ -562,7 +780,7 @@ fn stream_decode_parallel<F>(
     workers: usize,
     shared: SharedAlloc<'static>,
     mut pump_source: F,
-) -> Result<(StoreBundleHeader, u64, std::vec::Vec<VerifiedSegmentBatch>), SysrootError>
+) -> Result<(StoreBundleHeader, u64, [u8; 32], ContentId, std::vec::Vec<VerifiedSegmentBatch>), SysrootError>
 where
     F: FnMut(
         &mut StreamBundleDecoder<SharedAlloc<'static>>,
@@ -594,7 +812,7 @@ where
                         for (key, tag, payload) in verified.iter() {
                             records.push(VerifiedRecord { key, tag, payload: payload.to_vec() });
                         }
-                        VerifiedSegmentBatch { index: meta.index, records }
+                        VerifiedSegmentBatch { index: meta.index, digest: meta.digest, records }
                     });
                     if result.is_err() {
                         abort_ref.store(true, Ordering::Release);
@@ -702,12 +920,24 @@ where
         pump_res?;
 
         let wire_bytes = decoder.bytes_fed();
-        let header = decoder.finish().map_err(SysrootError::Bundle)?;
-        if let Some(want_sha) = expected_sha256 {
-            let actual_sha = sha256.finish();
-            if actual_sha != want_sha {
-                return Err(SysrootError::Sha256Mismatch { expected: want_sha, actual: actual_sha });
+        // Capture authenticated prefix digest from the validated header + directory before finish().
+        let mut prefix_hasher = blaze_ids::Hasher::new(BUNDLE_PREFIX_DIGEST_DOMAIN);
+        if let Some(dir) = decoder.directory() {
+            for entry in dir {
+                prefix_hasher.update(&entry.digest.0);
+                prefix_hasher.update(&entry.raw_len.to_le_bytes());
+                prefix_hasher.update(&entry.wire_len.to_le_bytes());
+                prefix_hasher.update(&entry.record_count.to_le_bytes());
             }
+        }
+        let header = decoder.finish().map_err(SysrootError::Bundle)?;
+        prefix_hasher.update(&header.digest.0);
+        let prefix_digest = prefix_hasher.finish();
+        let actual_sha = sha256.finish();
+        if let Some(want_sha) = expected_sha256
+            && actual_sha != want_sha
+        {
+            return Err(SysrootError::Sha256Mismatch { expected: want_sha, actual: actual_sha });
         }
         if header.segment_count == 0 {
             return Err(SysrootError::EmptyBundle);
@@ -719,28 +949,178 @@ where
             }));
         }
         batches.sort_unstable_by_key(|b| b.index);
-        Ok((header, wire_bytes, batches))
+        Ok((header, wire_bytes, actual_sha, prefix_digest, batches))
     })
 }
 
-/// Atomically installs verified shelf blobs (`BZSH01`), code pointers (`BZPT01`), and CAS records
-/// into `Namespace::LOCAL` of `lent`, pins under `tool.<toolchain>`, and commits in ONE flip.
+/// Decodes and verifies a list of range-fetched `(BundleDirEntry, wire_bytes)` segments in
+/// parallel across worker threads using [`verify_and_decode_range_segment`].
+///
+/// Rejects the entire pull if ANY segment fails BLAKE3 digest or structural verification before
+/// returning any records to the store commit step (Rule 74).
+#[cfg(any(feature = "fetch", test))]
+fn verify_range_segments_parallel(
+    items: std::vec::Vec<(BundleDirEntry, std::vec::Vec<u8>)>,
+    workers: usize,
+    shared: SharedAlloc<'static>,
+) -> Result<std::vec::Vec<VerifiedSegmentBatch>, SysrootError> {
+    if items.is_empty() {
+        return Ok(std::vec::Vec::new());
+    }
+    let worker_count = workers.clamp(1, MAX_DECODE_WORKERS).min(items.len());
+    let total = items.len();
+    let (work_tx, work_rx) = chan::bounded::<(BundleDirEntry, std::vec::Vec<u8>)>(worker_count * 2);
+    let (done_tx, done_rx) = chan::unbounded::<Result<VerifiedSegmentBatch, StoreBundleError>>();
+    let abort = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let rx = work_rx.clone();
+            let tx = done_tx.clone();
+            let abort_ref = &abort;
+            scope.spawn(move || {
+                while let Ok((entry, wire)) = rx.recv() {
+                    if abort_ref.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let result =
+                        verify_and_decode_range_segment(entry, &wire, StoreBundleLimits::DEFAULT, shared).map(
+                            |verified| {
+                                let mut records = std::vec::Vec::with_capacity(verified.len());
+                                for (key, tag, payload) in verified.iter() {
+                                    records.push(VerifiedRecord { key, tag, payload: payload.to_vec() });
+                                }
+                                VerifiedSegmentBatch { index: entry.index, digest: entry.digest, records }
+                            },
+                        );
+                    if result.is_err() {
+                        abort_ref.store(true, Ordering::Release);
+                    }
+                    if let Err(send_err) = tx.send(result) {
+                        bstd::error::ignored(send_err, SysrootIgnore::CancelWakeup);
+                        break;
+                    }
+                }
+            });
+        }
+        drop(work_rx);
+        drop(done_tx);
+
+        let mut dispatched = 0usize;
+        let mut received = 0usize;
+        let mut batches = std::vec::Vec::with_capacity(total);
+        let mut first_err: Option<StoreBundleError> = None;
+
+        for item in items {
+            while let Ok(done) = done_rx.try_recv() {
+                received = received.saturating_add(1);
+                match done {
+                    Ok(batch) => batches.push(batch),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if abort.load(Ordering::Acquire) || first_err.is_some() {
+                break;
+            }
+            match work_tx.send_timeout(item, WORKER_RESULT_TIMEOUT) {
+                Ok(()) => dispatched = dispatched.saturating_add(1),
+                Err(chan::SendTimeoutError::Timeout(_)) => {
+                    abort.store(true, Ordering::Release);
+                    return Err(SysrootError::WorkerWait {
+                        what: "sysroot range segment verification worker queue",
+                        within: WORKER_RESULT_TIMEOUT,
+                    });
+                }
+                Err(chan::SendTimeoutError::Disconnected(_)) => break,
+            }
+        }
+        drop(work_tx);
+
+        while received < dispatched {
+            match done_rx.recv_timeout_named("sysroot range segment verification worker", WORKER_RESULT_TIMEOUT) {
+                Ok(Ok(batch)) => {
+                    received = received.saturating_add(1);
+                    batches.push(batch);
+                }
+                Ok(Err(err)) => {
+                    received = received.saturating_add(1);
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(chan::RecvTimeoutError::Timeout) => {
+                    abort.store(true, Ordering::Release);
+                    return Err(SysrootError::WorkerWait {
+                        what: "sysroot range segment verification worker",
+                        within: WORKER_RESULT_TIMEOUT,
+                    });
+                }
+                Err(chan::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(SysrootError::Bundle(err));
+        }
+        if batches.len() != total {
+            return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                what: "verified range segment count disagrees with missing plan",
+                at: total as u64,
+            }));
+        }
+        batches.sort_unstable_by_key(|b| b.index);
+        Ok(batches)
+    })
+}
+
+/// Metadata passed to [`commit_verified_sysroot`] summarizing transfer accounting and cached keys.
+struct CommitSummary<'a> {
+    header: StoreBundleHeader,
+    wire_bytes: u64,
+    bytes_saved_via_range: u64,
+    segments_fetched: u32,
+    segments_cached: u32,
+    verified_bundle_receipt: Option<(ContentId, [u8; 32])>,
+    cached_pin_keys: &'a [CasKey],
+}
+
+/// Atomically installs verified shelf blobs (`BZSH01`), code pointers (`BZPT01`), CAS records,
+/// and per-segment membership receipts into `Namespace::LOCAL` of `lent`, pins under
+/// `tool.<toolchain>`, and commits in ONE flip.
 fn commit_verified_sysroot<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     toolchain: ToolchainId,
     shelf_dir: Option<&Path>,
     v2_toolchain_link: Option<&Path>,
-    header: StoreBundleHeader,
-    wire_bytes: u64,
+    summary: CommitSummary<'_>,
     batches: &[VerifiedSegmentBatch],
 ) -> Result<FetchReport, SysrootError> {
     let mut installed_keys = std::vec::Vec::new();
     let mut pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
     let mut shelf_blobs: std::vec::Vec<([u8; 32], &[u8])> = std::vec::Vec::new();
+    let mut segment_receipts: std::vec::Vec<(CasKey, std::vec::Vec<u8>)> =
+        std::vec::Vec::with_capacity(batches.len());
 
     // First validate every embedded shelf/pointer envelope BEFORE mutating disk or store.
     for batch in batches {
+        let mut seg_cas_keys = std::vec::Vec::with_capacity(batch.records.len());
+        let mut seg_pointers: std::vec::Vec<(CasKey, CasKey)> = std::vec::Vec::new();
+        let mut seg_shelf_ids = std::vec::Vec::new();
         for rec in &batch.records {
+            let cas_key = CasKey(rec.key);
+            // Never allow untrusted bundle payloads to spoof local segment or bundle receipts.
+            if is_segment_membership_record(cas_key, rec.tag, &rec.payload)
+                || is_bundle_sha256_record(cas_key, rec.tag, &rec.payload)
+            {
+                return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                    what: "bundle contains reserved local sysroot receipt record",
+                    at: u64::from(batch.index),
+                }));
+            }
             if rec.tag == ReservedTag::Drive.tag()
                 && rec.payload.len() >= 38
                 && rec.payload[0..6] == SHELF_RECORD_MAGIC
@@ -763,6 +1143,7 @@ fn commit_verified_sysroot<D: Driver>(
                         });
                     }
                     shelf_blobs.push((file_id, body));
+                    seg_shelf_ids.push(file_id);
                     continue;
                 }
             }
@@ -775,16 +1156,30 @@ fn commit_verified_sysroot<D: Driver>(
                 ptr_raw.copy_from_slice(&rec.payload[6..38]);
                 tgt_raw.copy_from_slice(&rec.payload[38..70]);
                 if rec.key == pointer_record_key(&ptr_raw) {
-                    pointers.push((CasKey(ContentId(ptr_raw)), CasKey(ContentId(tgt_raw))));
+                    let ptr_key = CasKey(ContentId(ptr_raw));
+                    let tgt_key = CasKey(ContentId(tgt_raw));
+                    pointers.push((ptr_key, tgt_key));
+                    seg_pointers.push((ptr_key, tgt_key));
                     continue;
                 }
             }
             // Always file fetched sysroot records under `Namespace::LOCAL`: never admit fetched
             // network bytes into `Namespace::PUBLIC` even on a `publish`-featured binary.
-            let cas_key = CasKey(rec.key);
             lent.put(&cas_key, Namespace::LOCAL, rec.tag, &rec.payload)
                 .map_err(SysrootError::StorePut)?;
             installed_keys.push(cas_key);
+            seg_cas_keys.push(cas_key);
+        }
+        seg_cas_keys.sort_unstable();
+        seg_cas_keys.dedup();
+        seg_pointers.sort_unstable();
+        seg_pointers.dedup();
+        seg_shelf_ids.sort_unstable();
+        seg_shelf_ids.dedup();
+        if !seg_cas_keys.is_empty() || !seg_pointers.is_empty() || !seg_shelf_ids.is_empty() {
+            let receipt_key = segment_membership_key(&batch.digest);
+            let receipt_bytes = encode_segment_membership(batch.digest, &seg_cas_keys, &seg_pointers, &seg_shelf_ids);
+            segment_receipts.push((receipt_key, receipt_bytes));
         }
     }
 
@@ -795,6 +1190,24 @@ fn commit_verified_sysroot<D: Driver>(
         installed_keys.push(tgt_key);
     }
 
+    for (receipt_key, receipt_bytes) in &segment_receipts {
+        lent.put(receipt_key, Namespace::LOCAL, ReservedTag::Drive.tag(), receipt_bytes)
+            .map_err(SysrootError::StorePut)?;
+        installed_keys.push(*receipt_key);
+    }
+
+    if let Some((prefix_digest, sha)) = summary.verified_bundle_receipt {
+        let sha_key = bundle_sha256_key(&summary.header.digest);
+        let mut sha_payload = [0u8; 96];
+        sha_payload[0..32].copy_from_slice(&summary.header.digest.0);
+        sha_payload[32..64].copy_from_slice(&prefix_digest.0);
+        sha_payload[64..96].copy_from_slice(&sha);
+        lent.put(&sha_key, Namespace::LOCAL, ReservedTag::Drive.tag(), &sha_payload)
+            .map_err(SysrootError::StorePut)?;
+        installed_keys.push(sha_key);
+    }
+
+    installed_keys.extend_from_slice(summary.cached_pin_keys);
     installed_keys.sort_unstable();
     installed_keys.dedup();
     if installed_keys.is_empty() && shelf_blobs.is_empty() {
@@ -808,11 +1221,13 @@ fn commit_verified_sysroot<D: Driver>(
         for (file_id, body) in shelf_blobs {
             let name = format!("{}", blaze_hex::Hex(&file_id));
             let dst = dir.join(name);
-            if !dst.is_file() {
+            if !shelf_file_verified_on_disk(dir, toolchain, &file_id) {
                 write_atomic_exclusive(&dst, body)?;
             }
             shelf_files_installed += 1;
         }
+        #[cfg(not(unix))]
+        let _ = v2_toolchain_link;
         #[cfg(unix)]
         if let Some(link_path) = v2_toolchain_link
             && !link_path.exists()
@@ -833,10 +1248,13 @@ fn commit_verified_sysroot<D: Driver>(
     }
 
     Ok(FetchReport {
-        header,
+        header: summary.header,
         records_installed: installed_keys.len(),
         shelf_files_installed,
-        wire_bytes,
+        wire_bytes: summary.wire_bytes,
+        bytes_saved_via_range: summary.bytes_saved_via_range,
+        segments_fetched: summary.segments_fetched,
+        segments_cached: summary.segments_cached,
     })
 }
 
@@ -872,7 +1290,7 @@ pub(crate) fn fetch_sysroot_file_into_lent<D: Driver>(
         why,
     })?;
     let path_str = path.display().to_string();
-    let (header, wire_bytes, batches) = stream_decode_parallel(
+    let (header, wire_bytes, actual_sha, prefix_digest, batches) = stream_decode_parallel(
         expect,
         expected_sha256,
         workers,
@@ -896,11 +1314,406 @@ pub(crate) fn fetch_sysroot_file_into_lent<D: Driver>(
             Ok(())
         },
     )?;
-    commit_verified_sysroot(lent, toolchain, shelf_dir, v2_toolchain_link, header, wire_bytes, &batches)
+    let segments_fetched = header.segment_count;
+    commit_verified_sysroot(
+        lent,
+        toolchain,
+        shelf_dir,
+        v2_toolchain_link,
+        CommitSummary {
+            header,
+            wire_bytes,
+            bytes_saved_via_range: 0,
+            segments_fetched,
+            segments_cached: 0,
+            verified_bundle_receipt: Some((prefix_digest, actual_sha)),
+            cached_pin_keys: &[],
+        },
+        &batches,
+    )
 }
 
-/// Streams a `BZSB01` sysroot bundle over HTTPS from `url` through [`StreamBundleDecoder`] +
-/// parallel `BZWC01` workers and commits atomically into `lent` + optional `shelf_dir`.
+/// Response from a byte-range fetch operation: either `206 Partial Content` with exact slice bytes
+/// or `200 OK` when the origin does not honor HTTP `Range:` requests.
+#[cfg(any(feature = "fetch", test))]
+enum RangeResponse<S> {
+    Partial {
+        bytes: std::vec::Vec<u8>,
+        etag: Option<std::string::String>,
+        total_len: Option<u64>,
+    },
+    FullStream(S),
+}
+
+/// Parsed HTTP `Content-Range: bytes <first>-<last>/<total|*>` header.
+#[cfg(any(feature = "fetch", test))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct ParsedContentRange {
+    first: u64,
+    last: u64,
+    total: Option<u64>,
+}
+
+/// Parses and validates an HTTP `Content-Range: bytes <first>-<last>/<total|*>` header.
+#[cfg(any(feature = "fetch", test))]
+fn parse_content_range(value: &str) -> Option<ParsedContentRange> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (first_str, last_str) = span.split_once('-')?;
+    let first = first_str.trim().parse::<u64>().ok()?;
+    let last = last_str.trim().parse::<u64>().ok()?;
+    if last < first {
+        return None;
+    }
+    let total = if total_str.trim() == "*" {
+        None
+    } else {
+        let t = total_str.trim().parse::<u64>().ok()?;
+        if last >= t {
+            return None;
+        }
+        Some(t)
+    };
+    Some(ParsedContentRange { first, last, total })
+}
+
+#[cfg(any(feature = "fetch", test))]
+fn prefix_receipt_digest(prefix: &BundlePrefix<SharedAlloc<'static>>) -> ContentId {
+    let mut hasher = blaze_ids::Hasher::new(BUNDLE_PREFIX_DIGEST_DOMAIN);
+    for entry in prefix.entries.as_slice() {
+        hasher.update(&entry.digest.0);
+        hasher.update(&entry.raw_len.to_le_bytes());
+        hasher.update(&entry.wire_len.to_le_bytes());
+        hasher.update(&entry.record_count.to_le_bytes());
+    }
+    hasher.update(&prefix.header.digest.0);
+    hasher.finish()
+}
+
+/// Plans missing segments against `lent` + `shelf_dir` using [`plan_missing_segment_ranges`],
+/// also collecting local `CasKey`s of every cached segment so they are pinned under
+/// `tool.<toolchain>` in the final atomic commit.
+#[cfg(any(feature = "fetch", test))]
+fn plan_missing_against_store<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    shelf_dir: Option<&Path>,
+    prefix: &BundlePrefix<SharedAlloc<'static>>,
+    shared: SharedAlloc<'static>,
+) -> Result<(RangePullPlan<SharedAlloc<'static>>, std::vec::Vec<CasKey>), SysrootError> {
+    let mut cached_pin_keys = std::vec::Vec::new();
+    let plan = plan_missing_segment_ranges(
+        prefix.entries.as_slice(),
+        |digest| match local_segment_cached_keys(lent, toolchain, digest, shelf_dir) {
+            Some(keys) => {
+                cached_pin_keys.extend_from_slice(&keys);
+                true
+            }
+            None => false,
+        },
+        RANGE_COALESCE_GAP_BYTES,
+        shared,
+    )
+    .map_err(SysrootError::Bundle)?;
+    Ok((plan, cached_pin_keys))
+}
+
+#[cfg(any(feature = "fetch", test))]
+fn etag_consistent(probe_etag: &Option<std::string::String>, follow_etag: &Option<std::string::String>) -> bool {
+    match (probe_etag, follow_etag) {
+        (Some(a), Some(b)) => a == b,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+/// Shared range-pull orchestrator wired to both live HTTPS (`blaze_http::driver::Handle`) and
+/// deterministic range-transport tests:
+/// 1. On an empty store, skips the probe RTT and runs a single-GET stream directly.
+/// 2. On a warm store, probes the `BZSB01` prefix (`0..RANGE_PROBE_BYTES`) via HTTP `Range:`:
+///    - If the server returns `200 OK`, streams that exact response directly (zero wasted bytes).
+///    - If `206 Partial Content`, validates the header + limits BEFORE any follow-up directory
+///      fetch, diffs against local store segments via [`plan_missing_segment_ranges`], fetches
+///      ONLY missing coalesced `Range:` slices, verifies each `BZWC01` segment via
+///      [`verify_and_decode_range_segment`], and commits atomically while reporting exact
+///      `bytes_saved_via_range`.
+#[cfg(any(feature = "fetch", test))]
+#[expect(clippy::too_many_arguments, reason = "explicit range/stream callbacks and verified bundle expectations")]
+fn fetch_sysroot_with_range_probe<D, S, FRange, FFull, FStream>(
+    lent: &Lent<D, StoreAlloc>,
+    toolchain: ToolchainId,
+    target: TargetTriple,
+    cfg: &str,
+    expected_digest: Option<ContentId>,
+    expected_sha256: Option<[u8; 32]>,
+    shelf_dir: Option<&Path>,
+    v2_toolchain_link: Option<&Path>,
+    workers: usize,
+    shared: SharedAlloc<'static>,
+    url_label: &str,
+    mut on_range_plan: impl FnMut(&StoreBundleHeader, &RangePullPlan<SharedAlloc<'static>>),
+    mut fetch_range: FRange,
+    mut open_full: FFull,
+    mut stream_full: FStream,
+) -> Result<FetchReport, SysrootError>
+where
+    D: Driver,
+    FRange: FnMut(u64, u64) -> Result<RangeResponse<S>, SysrootError>,
+    FFull: FnMut() -> Result<S, SysrootError>,
+    FStream: FnMut(
+        S,
+        &mut StreamBundleDecoder<SharedAlloc<'static>>,
+        &mut Sha256,
+        &mut dyn FnMut(StreamSegmentMeta, OwnVec<u8, SharedAlloc<'static>>) -> Result<(), &'static str>,
+    ) -> Result<(), SysrootError>,
+{
+    let pin_hex = toolchain.hex();
+    let expect = StoreBundleExpect {
+        digest: expected_digest,
+        meta: Some(StoreBundleMeta {
+            namespace: Namespace::PUBLIC,
+            toolchain: pin_hex.as_str(),
+            target: target.as_str(),
+            cfg,
+        }),
+    };
+
+    let mut run_full_stream = |stream: S| -> Result<FetchReport, SysrootError> {
+        let mut stream_opt = Some(stream);
+        let (header, wire_bytes, actual_sha, prefix_digest, batches) = stream_decode_parallel(
+            expect,
+            expected_sha256,
+            workers,
+            shared,
+            |decoder, sha256, on_raw| {
+                let s = stream_opt.take().ok_or_else(|| SysrootError::Http {
+                    url: url_label.to_owned(),
+                    detail: "full stream already consumed".to_owned(),
+                })?;
+                stream_full(s, decoder, sha256, on_raw)
+            },
+        )?;
+        let segments_fetched = header.segment_count;
+        commit_verified_sysroot(
+            lent,
+            toolchain,
+            shelf_dir,
+            v2_toolchain_link,
+            CommitSummary {
+                header,
+                wire_bytes,
+                bytes_saved_via_range: 0,
+                segments_fetched,
+                segments_cached: 0,
+                verified_bundle_receipt: Some((prefix_digest, actual_sha)),
+                cached_pin_keys: &[],
+            },
+            &batches,
+        )
+    };
+
+    // Cold / empty store: skip Range probe RTT and stream in one GET.
+    if !store_has_existing_segments(lent) {
+        let stream = open_full()?;
+        return run_full_stream(stream);
+    }
+
+    // Warm store: probe the BZSB01 leading header + segment directory via HTTP Range.
+    let (mut probe_buf, probe_etag, mut probe_total_len) = match fetch_range(0, RANGE_PROBE_BYTES)? {
+        RangeResponse::FullStream(stream) => return run_full_stream(stream),
+        RangeResponse::Partial { bytes, etag, total_len } => (bytes, etag, total_len),
+    };
+    let mut wire_bytes_fetched = probe_buf.len() as u64;
+
+    // Validate the 256-byte header, coordinates, digest pin, and limits BEFORE any follow-up fetch!
+    let probe_hdr = inspect_store_bundle(&probe_buf).map_err(SysrootError::Bundle)?;
+    validate_bundle_header(&probe_hdr, Some(expect), StoreBundleLimits::DEFAULT).map_err(SysrootError::Bundle)?;
+    let dir_end = bundle_prefix_len(&probe_hdr).map_err(SysrootError::Bundle)?;
+    if (probe_buf.len() as u64) < dir_end {
+        let tail_start = probe_buf.len() as u64;
+        match fetch_range(tail_start, dir_end)? {
+            RangeResponse::FullStream(stream) => return run_full_stream(stream),
+            RangeResponse::Partial { bytes, etag, total_len } => {
+                if !etag_consistent(&probe_etag, &etag) {
+                    return Err(SysrootError::Http {
+                        url: url_label.to_owned(),
+                        detail: "BZSB01 bundle ETag changed or disappeared while fetching segment directory".to_owned(),
+                    });
+                }
+                if let (Some(a), Some(b)) = (probe_total_len, total_len)
+                    && a != b
+                {
+                    return Err(SysrootError::Http {
+                        url: url_label.to_owned(),
+                        detail: "BZSB01 bundle total length changed while fetching segment directory".to_owned(),
+                    });
+                }
+                if probe_total_len.is_none() {
+                    probe_total_len = total_len;
+                }
+                let need = dir_end.saturating_sub(tail_start);
+                if (bytes.len() as u64) != need {
+                    return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                        what: "bundle directory range response length mismatch",
+                        at: (probe_buf.len() + bytes.len()) as u64,
+                    }));
+                }
+                wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
+                probe_buf.extend_from_slice(&bytes);
+            }
+        }
+    }
+
+    let prefix = parse_bundle_prefix_checked(&probe_buf, Some(expect), StoreBundleLimits::DEFAULT, shared)
+        .map_err(SysrootError::Bundle)?;
+    if prefix.header.segment_count == 0 {
+        return Err(SysrootError::EmptyBundle);
+    }
+    if let Some(reported_total) = probe_total_len
+        && reported_total != prefix.total_wire_bytes
+    {
+        return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+            what: "HTTP Content-Range total length disagrees with BZSB01 directory total_wire_bytes",
+            at: reported_total,
+        }));
+    }
+
+    let (plan, cached_pin_keys) = plan_missing_against_store(lent, toolchain, shelf_dir, &prefix, shared)?;
+
+    // Never bypass explicit `--digest` or `--sha256` pins: only short-circuit when this exact
+    // `(bundle_digest, prefix_digest, optional_sha256)` was already verified whole locally AND
+    // 100% of its segments are still live; otherwise stream full bundle to verify every byte.
+    if expected_digest.is_some() || expected_sha256.is_some() {
+        let p_dig = prefix_receipt_digest(&prefix);
+        let already_verified = plan.missing_segments == 0
+            && bundle_verified_receipt_matches(lent, &prefix.header.digest, p_dig, expected_sha256);
+        if !already_verified {
+            let stream = open_full()?;
+            return run_full_stream(stream);
+        }
+    }
+
+    on_range_plan(&prefix.header, &plan);
+
+    if plan.missing_segments == 0 {
+        return commit_verified_sysroot(
+            lent,
+            toolchain,
+            shelf_dir,
+            v2_toolchain_link,
+            CommitSummary {
+                header: prefix.header,
+                wire_bytes: wire_bytes_fetched,
+                bytes_saved_via_range: plan.bytes_saved_via_range,
+                segments_fetched: 0,
+                segments_cached: plan.cached_segments,
+                verified_bundle_receipt: None,
+                cached_pin_keys: &cached_pin_keys,
+            },
+            &[],
+        );
+    }
+
+    let mut to_verify: std::vec::Vec<(BundleDirEntry, std::vec::Vec<u8>)> =
+        std::vec::Vec::with_capacity(plan.missing_segments as usize);
+    for range in plan.ranges.as_slice() {
+        let expected_len = range.byte_len();
+        let fetched_slice: std::vec::Vec<u8> = if range.end_offset <= probe_buf.len() as u64 {
+            probe_buf[range.start_offset as usize..range.end_offset as usize].to_vec()
+        } else {
+            match fetch_range(range.start_offset, range.end_offset)? {
+                RangeResponse::FullStream(stream) => return run_full_stream(stream),
+                RangeResponse::Partial { bytes, etag, total_len } => {
+                    if !etag_consistent(&probe_etag, &etag) {
+                        return Err(SysrootError::Http {
+                            url: url_label.to_owned(),
+                            detail: "BZSB01 bundle ETag changed or disappeared during partial segment range pull"
+                                .to_owned(),
+                        });
+                    }
+                    if let Some(t) = total_len
+                        && t != prefix.total_wire_bytes
+                    {
+                        return Err(SysrootError::Http {
+                            url: url_label.to_owned(),
+                            detail: format!(
+                                "BZSB01 bundle total length changed during range pull ({t} != {})",
+                                prefix.total_wire_bytes
+                            ),
+                        });
+                    }
+                    if bytes.len() as u64 != expected_len {
+                        return Err(SysrootError::Http {
+                            url: url_label.to_owned(),
+                            detail: format!(
+                                "HTTP 206 range {}..{} returned {} bytes, expected {}",
+                                range.start_offset,
+                                range.end_offset,
+                                bytes.len(),
+                                expected_len
+                            ),
+                        });
+                    }
+                    wire_bytes_fetched = wire_bytes_fetched.saturating_add(bytes.len() as u64);
+                    bytes
+                }
+            }
+        };
+
+        for &seg_idx in range.segment_indices.as_slice() {
+            let entry = prefix.entries.as_slice()[seg_idx];
+            let rel_start = usize::try_from(entry.wire_offset.saturating_sub(range.start_offset)).map_err(|_| {
+                SysrootError::Bundle(StoreBundleError::Malformed {
+                    what: "range segment relative offset overflow",
+                    at: entry.wire_offset,
+                })
+            })?;
+            let seg_len = usize::try_from(entry.wire_len).map_err(|_| {
+                SysrootError::Bundle(StoreBundleError::TooLarge {
+                    what: "segment wire length",
+                    len: entry.wire_len,
+                    most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
+                })
+            })?;
+            let rel_end = rel_start.checked_add(seg_len).ok_or(SysrootError::Bundle(StoreBundleError::Malformed {
+                what: "range segment relative end overflow",
+                at: entry.wire_offset,
+            }))?;
+            let Some(seg_bytes) = fetched_slice.get(rel_start..rel_end) else {
+                return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                    what: "range response shorter than directory segment slice",
+                    at: entry.wire_offset,
+                }));
+            };
+            to_verify.push((entry, seg_bytes.to_vec()));
+        }
+    }
+
+    let batches = verify_range_segments_parallel(to_verify, workers, shared)?;
+    commit_verified_sysroot(
+        lent,
+        toolchain,
+        shelf_dir,
+        v2_toolchain_link,
+        CommitSummary {
+            header: prefix.header,
+            wire_bytes: wire_bytes_fetched,
+            bytes_saved_via_range: plan.bytes_saved_via_range,
+            segments_fetched: plan.missing_segments,
+            segments_cached: plan.cached_segments,
+            verified_bundle_receipt: None,
+            cached_pin_keys: &cached_pin_keys,
+        },
+        &batches,
+    )
+}
+
+/// Streams a `BZSB01` sysroot bundle over HTTPS from `url`:
+/// - On a warm `~/.blaze/store`, probes the `BZSB01` prefix via HTTP `Range:`, diffs against local
+///   segments, pulls ONLY missing coalesced `Range:` slices, and verifies each `BZWC01` segment's
+///   canonical `BLPS` BLAKE3 digest via [`verify_and_decode_range_segment`].
+/// - On an empty store or if the server answers `200 OK` instead of `206 Partial Content`, falls
+///   back cleanly to a single-GET streaming decode through [`StreamBundleDecoder`].
 #[cfg(feature = "fetch")]
 #[expect(clippy::too_many_arguments, reason = "explicit streaming capabilities and verified metadata expectations")]
 fn fetch_sysroot_https_into_lent<D: Driver>(
@@ -934,102 +1747,253 @@ fn fetch_sysroot_https_into_lent<D: Driver>(
         timeout: HTTP_CLIENT_TIMEOUT,
         alloc: shared,
     });
-    let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 2).map_err(|e| {
+    let handle = blaze_http::driver::Handle::spawn(blaze_http::Client::new(config), 4).map_err(|e| {
         SysrootError::Http { url: url.to_owned(), detail: format!("HTTP driver spawn: {e}") }
     })?;
-    let request = blaze_http::Request {
+
+    let build_request = |range: Option<blaze_http::Range>, most: u64| blaze_http::Request {
         method: blaze_http::Method::Get,
         url: blaze_own::String::from_str_in(url, shared),
-        range: None,
+        range,
         headers: OwnVec::new_in(shared),
         body: OwnVec::new_in(shared),
         gzip: false,
-        most: MAX_BUNDLE_WIRE_BYTES,
+        most,
         https_only: true,
     };
 
-    let pin_hex = toolchain.hex();
-    let expect = StoreBundleExpect {
-        digest: expected_digest,
-        meta: Some(StoreBundleMeta {
-            namespace: Namespace::PUBLIC,
-            toolchain: pin_hex.as_str(),
-            target: target.as_str(),
-            cfg,
-        }),
+    let pump_http_answer = |mut answer: blaze_http::driver::Answer,
+                            already_head_200: bool,
+                            decoder: &mut StreamBundleDecoder<SharedAlloc<'static>>,
+                            sha256: &mut Sha256,
+                            on_raw: &mut dyn FnMut(
+                                StreamSegmentMeta,
+                                OwnVec<u8, SharedAlloc<'static>>,
+                            ) -> Result<(), &'static str>|
+     -> Result<(), SysrootError> {
+        let mut saw_head = already_head_200;
+        let mut announced_dir = false;
+        loop {
+            let next = answer.next(HTTP_CHUNK_TIMEOUT).map_err(|e| SysrootError::Http {
+                url: url.to_owned(),
+                detail: format!("{e}"),
+            })?;
+            let Some(event) = next else {
+                return Err(SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: "HTTP driver stopped before stream completed".to_owned(),
+                });
+            };
+            match event {
+                blaze_http::Event::Head { status, .. } => {
+                    saw_head = true;
+                    if status != 200 {
+                        return Err(SysrootError::HttpStatus { url: url.to_owned(), status });
+                    }
+                }
+                blaze_http::Event::Body { bytes, .. } => {
+                    if !saw_head {
+                        return Err(SysrootError::Http {
+                            url: url.to_owned(),
+                            detail: "received body chunk before HTTP response head".to_owned(),
+                        });
+                    }
+                    sha256.update(bytes.as_slice());
+                    let progress = decoder
+                        .feed_raw_segments(bytes.as_slice(), &mut *on_raw)
+                        .map_err(SysrootError::Bundle)?;
+                    if !quiet && !announced_dir && progress.directory_ready {
+                        announced_dir = true;
+                        if let (Some(hdr), Some(total_wire)) = (decoder.header(), progress.total_wire_bytes) {
+                            let wire_mib = total_wire as f64 / (1024.0 * 1024.0);
+                            let raw_mib = hdr.total_raw_bytes as f64 / (1024.0 * 1024.0);
+                            if let Err(out_err) = err_out.line(
+                                cx,
+                                format_args!(
+                                    "sysroot: streaming {} ({} segments, {:.1} MiB wire -> {:.1} MiB store)...",
+                                    hdr.target.as_str(),
+                                    hdr.segment_count,
+                                    wire_mib,
+                                    raw_mib,
+                                ),
+                            ) {
+                                bstd::error::ignored(out_err, SysrootIgnore::ProgressLine);
+                            }
+                        }
+                    }
+                }
+                blaze_http::Event::Done { .. } => break,
+                blaze_http::Event::Failed { error, .. } => {
+                    return Err(SysrootError::Http {
+                        url: url.to_owned(),
+                        detail: format!("{error}"),
+                    });
+                }
+            }
+        }
+        Ok(())
     };
 
-    let mut answer = handle.ask(request);
-    let mut announced_dir = false;
-    let (header, wire_bytes, batches) = stream_decode_parallel(
-        expect,
+    fetch_sysroot_with_range_probe(
+        lent,
+        toolchain,
+        target,
+        cfg,
+        expected_digest,
         expected_sha256,
+        shelf_dir,
+        v2_toolchain_link,
         workers,
         shared,
-        |decoder, sha256, on_raw| {
-            let mut saw_head = false;
+        url,
+        |hdr, plan| {
+            if !quiet {
+                let fetch_mib = plan.range_fetch_bytes as f64 / (1024.0 * 1024.0);
+                let saved_mib = plan.bytes_saved_via_range as f64 / (1024.0 * 1024.0);
+                if let Err(out_err) = err_out.line(
+                    cx,
+                    format_args!(
+                        "sysroot: range pull {} ({}/{} segments missing, {:.1} MiB fetch, {:.1} MiB saved via range)...",
+                        hdr.target.as_str(),
+                        plan.missing_segments,
+                        hdr.segment_count,
+                        fetch_mib,
+                        saved_mib,
+                    ),
+                ) {
+                    bstd::error::ignored(out_err, SysrootIgnore::ProgressLine);
+                }
+            }
+        },
+        |start, end| {
+            if end <= start {
+                return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                    what: "empty HTTP range requested",
+                    at: start,
+                }));
+            }
+            let len = end.saturating_sub(start);
+            let range = blaze_http::Range { first: start, last: Some(end.saturating_sub(1)) };
+            // Allow up to MAX_BUNDLE_WIRE_BYTES so a server replying `200 OK` instead of `206`
+            // streams cleanly without hitting `TooBig`!
+            let mut answer = handle.ask(build_request(Some(range), MAX_BUNDLE_WIRE_BYTES));
+            let first = answer.next(HTTP_CHUNK_TIMEOUT).map_err(|e| SysrootError::Http {
+                url: url.to_owned(),
+                detail: format!("{e}"),
+            })?;
+            let Some(event) = first else {
+                return Err(SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: "HTTP driver stopped before range response head".to_owned(),
+                });
+            };
+            let (status, headers) = match event {
+                blaze_http::Event::Head { status, headers, .. } => (status, headers),
+                blaze_http::Event::Failed { error, .. } => {
+                    return Err(SysrootError::Http { url: url.to_owned(), detail: format!("{error}") });
+                }
+                _ => {
+                    return Err(SysrootError::Http {
+                        url: url.to_owned(),
+                        detail: "unexpected HTTP event before response head".to_owned(),
+                    });
+                }
+            };
+            if status == 200 {
+                return Ok(RangeResponse::FullStream((answer, true)));
+            }
+            if status != 206 {
+                return Err(SysrootError::HttpStatus { url: url.to_owned(), status });
+            }
+            let mut etag: Option<std::string::String> = None;
+            let mut content_range: Option<ParsedContentRange> = None;
+            for (k, v) in headers.as_slice() {
+                if k.as_str() == "etag" && !v.as_str().is_empty() {
+                    etag = Some(v.as_str().to_owned());
+                } else if k.as_str() == "content-range" {
+                    let parsed = parse_content_range(v.as_str()).ok_or_else(|| SysrootError::Http {
+                        url: url.to_owned(),
+                        detail: format!("invalid HTTP 206 Content-Range header {:?}", v.as_str()),
+                    })?;
+                    if parsed.first != start {
+                        return Err(SysrootError::Http {
+                            url: url.to_owned(),
+                            detail: format!(
+                                "HTTP 206 Content-Range {:?} disagrees with requested offset {start}",
+                                v.as_str()
+                            ),
+                        });
+                    }
+                    content_range = Some(parsed);
+                }
+            }
+            let Some(cr) = content_range else {
+                return Err(SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: "HTTP 206 Partial Content response missing required Content-Range header".to_owned(),
+                });
+            };
+            let declared_span = cr
+                .last
+                .checked_sub(cr.first)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: "HTTP 206 Content-Range span overflow".to_owned(),
+                })?;
+            if declared_span > len {
+                return Err(SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: format!("HTTP 206 Content-Range span {declared_span} exceeded requested {len} bytes"),
+                });
+            }
+            let cap = usize::try_from(declared_span.min(4 * 1024 * 1024)).unwrap_or(64 * 1024);
+            let mut body = std::vec::Vec::with_capacity(cap);
             loop {
                 let next = answer.next(HTTP_CHUNK_TIMEOUT).map_err(|e| SysrootError::Http {
                     url: url.to_owned(),
                     detail: format!("{e}"),
                 })?;
-                let Some(event) = next else {
+                let Some(ev) = next else {
                     return Err(SysrootError::Http {
                         url: url.to_owned(),
-                        detail: "HTTP driver stopped before stream completed".to_owned(),
+                        detail: "HTTP driver stopped before range body completed".to_owned(),
                     });
                 };
-                match event {
-                    blaze_http::Event::Head { status, .. } => {
-                        saw_head = true;
-                        if status != 200 {
-                            return Err(SysrootError::HttpStatus { url: url.to_owned(), status });
-                        }
-                    }
+                match ev {
                     blaze_http::Event::Body { bytes, .. } => {
-                        if !saw_head {
+                        let next_len = (body.len() as u64).saturating_add(bytes.len() as u64);
+                        if next_len > declared_span {
                             return Err(SysrootError::Http {
                                 url: url.to_owned(),
-                                detail: "received body chunk before HTTP response head".to_owned(),
+                                detail: format!("HTTP 206 range body exceeded Content-Range span {declared_span} bytes"),
                             });
                         }
-                        sha256.update(bytes.as_slice());
-                        let progress = decoder
-                            .feed_raw_segments(bytes.as_slice(), &mut *on_raw)
-                            .map_err(SysrootError::Bundle)?;
-                        if !quiet && !announced_dir && progress.directory_ready {
-                            announced_dir = true;
-                            if let (Some(hdr), Some(total_wire)) = (decoder.header(), progress.total_wire_bytes) {
-                                let wire_mib = total_wire as f64 / (1024.0 * 1024.0);
-                                let raw_mib = hdr.total_raw_bytes as f64 / (1024.0 * 1024.0);
-                                if let Err(out_err) = err_out.line(
-                                    cx,
-                                    format_args!(
-                                        "sysroot: streaming {} ({} segments, {:.1} MiB wire -> {:.1} MiB store)...",
-                                        hdr.target.as_str(),
-                                        hdr.segment_count,
-                                        wire_mib,
-                                        raw_mib,
-                                    ),
-                                ) {
-                                    bstd::error::ignored(out_err, SysrootIgnore::ProgressLine);
-                                }
-                            }
-                        }
+                        body.extend_from_slice(bytes.as_slice());
                     }
                     blaze_http::Event::Done { .. } => break,
                     blaze_http::Event::Failed { error, .. } => {
-                        return Err(SysrootError::Http {
-                            url: url.to_owned(),
-                            detail: format!("{error}"),
-                        });
+                        return Err(SysrootError::Http { url: url.to_owned(), detail: format!("{error}") });
                     }
+                    blaze_http::Event::Head { .. } => {}
                 }
             }
-            Ok(())
+            if body.len() as u64 != declared_span {
+                return Err(SysrootError::Http {
+                    url: url.to_owned(),
+                    detail: format!(
+                        "HTTP 206 range body truncated: received {} bytes, Content-Range declared {declared_span}",
+                        body.len()
+                    ),
+                });
+            }
+            Ok(RangeResponse::Partial { bytes: body, etag, total_len: cr.total })
         },
-    )?;
-    commit_verified_sysroot(lent, toolchain, shelf_dir, v2_toolchain_link, header, wire_bytes, &batches)
+        || Ok((handle.ask(build_request(None, MAX_BUNDLE_WIRE_BYTES)), false)),
+        |(answer, already_head_200), decoder, sha256, on_raw| {
+            pump_http_answer(answer, already_head_200, decoder, sha256, on_raw)
+        },
+    )
 }
 
 #[cfg(not(feature = "fetch"))]
@@ -1236,19 +2200,38 @@ pub(crate) fn run(
                 .map_err(sysroot_err)?
             };
 
-            out.line(
-                cx,
-                format_args!(
-                    "sysroot installed: {} ({} segments, {} records, {} shelf blobs, {} wire bytes -> {} raw bytes, digest {})",
-                    report.header.target.as_str(),
-                    report.header.segment_count,
-                    report.records_installed,
-                    report.shelf_files_installed,
-                    report.wire_bytes,
-                    report.header.total_raw_bytes,
-                    blaze_hex::Hex(&report.header.digest.0),
-                ),
-            )?;
+            if report.bytes_saved_via_range > 0 || report.segments_cached > 0 {
+                out.line(
+                    cx,
+                    format_args!(
+                        "sysroot installed: {} ({}/{} segments fetched, {} cached, {} records, {} shelf blobs, {} wire bytes, {} bytes saved via range -> {} raw bytes, digest {})",
+                        report.header.target.as_str(),
+                        report.segments_fetched,
+                        report.header.segment_count,
+                        report.segments_cached,
+                        report.records_installed,
+                        report.shelf_files_installed,
+                        report.wire_bytes,
+                        report.bytes_saved_via_range,
+                        report.header.total_raw_bytes,
+                        blaze_hex::Hex(&report.header.digest.0),
+                    ),
+                )?;
+            } else {
+                out.line(
+                    cx,
+                    format_args!(
+                        "sysroot installed: {} ({} segments, {} records, {} shelf blobs, {} wire bytes -> {} raw bytes, digest {})",
+                        report.header.target.as_str(),
+                        report.header.segment_count,
+                        report.records_installed,
+                        report.shelf_files_installed,
+                        report.wire_bytes,
+                        report.header.total_raw_bytes,
+                        blaze_hex::Hex(&report.header.digest.0),
+                    ),
+                )?;
+            }
             out.flush(cx)?;
             Ok(Status::OK)
         }
@@ -1284,6 +2267,11 @@ mod tests {
 
     #[test]
     fn default_sysroot_url_and_hex_digest_parser() {
+        assert_eq!(parse_content_range("bytes 0-65535/100000"), Some(ParsedContentRange { first: 0, last: 65535, total: Some(100000) }));
+        assert_eq!(parse_content_range("bytes 10-20/*"), Some(ParsedContentRange { first: 10, last: 20, total: None }));
+        assert_eq!(parse_content_range("bytes 20-10/100"), None);
+        assert_eq!(parse_content_range("bytes 0-100/100"), None);
+
         let tc = ToolchainId([0xAB; 32]);
         let url = default_sysroot_url("https://blaze-releases.ix.dev/", tc, TargetTriple::Aarch64AppleDarwin);
         assert_eq!(
@@ -1473,5 +2461,331 @@ mod tests {
         assert!(!bad_shelf.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn sysroot_range_pull_skips_cached_segments_falls_back_on_200_and_rejects_tamper() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let shared = heap.shared();
+        let io = Io::simulated(SimWorld::new(2041, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let target = TargetTriple::Aarch64AppleDarwin;
+        let tc = ToolchainId([0x42; 32]);
+        let pin_hex = tc.hex();
+
+        // Build a 5-segment BZSB01 bundle where each segment has distinct, large-enough payloads
+        // so that skipping 4 of 5 segments saves >> 50% of wire bytes.
+        let mut raw_segments: std::vec::Vec<std::vec::Vec<u8, Alloc<'static>>> = std::vec::Vec::new();
+        let mut seg_keys: std::vec::Vec<CasKey> = std::vec::Vec::new();
+        for seg_idx in 0..5usize {
+            let mut recs: std::vec::Vec<(RecordRef, std::vec::Vec<u8>)> = std::vec::Vec::new();
+            for rec_i in 0..4usize {
+                let mut payload = std::vec::Vec::with_capacity(4096);
+                for b in 0..1024u32 {
+                    payload.extend_from_slice(&((seg_idx as u32) * 100_000 + (rec_i as u32) * 2_000 + b).to_le_bytes());
+                }
+                let key = ContentId::of("range sysroot test rec", &payload[..32]);
+                if rec_i == 0 {
+                    seg_keys.push(CasKey(key));
+                }
+                recs.push((RecordRef { key, tag: SpanTable::TAG }, payload));
+            }
+            let refs: std::vec::Vec<(RecordRef, &[u8])> = recs.iter().map(|(r, p)| (*r, p.as_slice())).collect();
+            let mut sealed = std::vec::Vec::new_in(alloc);
+            seal_segment(Namespace::PUBLIC, &refs, &mut sealed).expect("seal segment");
+            raw_segments.push(sealed);
+        }
+
+        // First bundle: 4 of the 5 segments (simulating a previously installed sysroot).
+        let meta = StoreBundleMeta {
+            namespace: Namespace::PUBLIC,
+            toolchain: pin_hex.as_str(),
+            target: target.as_str(),
+            cfg: "release",
+        };
+        let mut bundle_v1 = OwnVec::new_in(alloc);
+        let seg_refs_v1: std::vec::Vec<&[u8]> = raw_segments[..4].iter().map(|s| s.as_slice()).collect();
+        pack_store_bundle(meta, &seg_refs_v1, &mut bundle_v1, alloc).expect("pack v1");
+
+        // Second bundle: all 5 segments (incremental upgrade: 80% already cached in store!).
+        let mut bundle_v2 = OwnVec::new_in(alloc);
+        let seg_refs_v2: std::vec::Vec<&[u8]> = raw_segments.iter().map(|s| s.as_slice()).collect();
+        let sum_v2 = pack_store_bundle(meta, &seg_refs_v2, &mut bundle_v2, alloc).expect("pack v2");
+
+        let home = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-range"))).expect("home");
+        let lent = home
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 404 }, alloc)
+            .expect("store");
+
+        // 1. Cold empty store: skips Range probe and runs single-GET stream (`range_calls == 0`).
+        let mut range_calls = 0usize;
+        let mut full_calls = 0usize;
+        let cold = fetch_sysroot_with_range_probe(
+            &lent,
+            tc,
+            target,
+            "release",
+            None,
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v1.bzsb01",
+            |_, _| {},
+            |_, _| {
+                range_calls += 1;
+                unreachable!("empty store must skip range probe")
+            },
+            || {
+                full_calls += 1;
+                Ok(bundle_v1.as_slice().to_vec())
+            },
+            |bytes, decoder, sha256, on_raw| {
+                sha256.update(&bytes);
+                decoder.feed_raw_segments(&bytes, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                Ok(())
+            },
+        )
+        .expect("cold fetch v1");
+        assert_eq!(range_calls, 0);
+        assert_eq!(full_calls, 1);
+        assert_eq!(cold.segments_fetched, 4);
+        assert_eq!(cold.segments_cached, 0);
+        assert_eq!(cold.bytes_saved_via_range, 0);
+
+        // 2. Warm store upgrading v1 -> v2 (4 of 5 segments cached): fetches ONLY the 1 missing segment!
+        let mut v2_range_calls = 0usize;
+        let mut v2_full_calls = 0usize;
+        let inc = fetch_sysroot_with_range_probe(
+            &lent,
+            tc,
+            target,
+            "release",
+            None,
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v2.bzsb01",
+            |_, _| {},
+            |start, end| {
+                v2_range_calls += 1;
+                // Cap initial probe to exact header + directory so the missing segment is fetched
+                // by a dedicated Range slice (proving partial-segment range transfer end-to-end).
+                let cap = if start == 0 {
+                    (blaze_remote::store_bundle::BUNDLE_HEADER_LEN
+                        + 5 * blaze_remote::store_bundle::BUNDLE_DIR_ENTRY) as u64
+                } else {
+                    end
+                };
+                let slice_end = (cap.min(end) as usize).min(bundle_v2.len());
+                Ok(RangeResponse::Partial {
+                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    etag: Some("\"etag-v2\"".to_owned()),
+                    total_len: Some(bundle_v2.len() as u64),
+                })
+            },
+            || {
+                v2_full_calls += 1;
+                Ok(bundle_v2.as_slice().to_vec())
+            },
+            |bytes, decoder, sha256, on_raw| {
+                sha256.update(&bytes);
+                decoder.feed_raw_segments(&bytes, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                Ok(())
+            },
+        )
+        .expect("incremental range fetch v2");
+        assert_eq!(v2_full_calls, 0, "warm store must not fall back to full GET when server supports 206");
+        assert_eq!(v2_range_calls, 2, "1 prefix probe + 1 coalesced missing segment range");
+        assert_eq!(inc.segments_cached, 4);
+        assert_eq!(inc.segments_fetched, 1);
+        assert!(inc.bytes_saved_via_range > 0, "must report exact bytes saved via HTTP Range");
+        assert!(
+            inc.wire_bytes < bundle_v2.len() as u64 / 2,
+            "incremental pull must transfer << full bundle: wire={} full={}",
+            inc.wire_bytes,
+            bundle_v2.len()
+        );
+        assert!(lent.get(&seg_keys[4]).expect("get new segment key").is_some());
+
+        // 3. Re-running on an up-to-date store downloads ZERO segment ranges (100% cached).
+        let mut noop_ranges = 0usize;
+        let noop = fetch_sysroot_with_range_probe(
+            &lent,
+            tc,
+            target,
+            "release",
+            None,
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v2.bzsb01",
+            |_, _| {},
+            |start, end| {
+                noop_ranges += 1;
+                let dir_len = (blaze_remote::store_bundle::BUNDLE_HEADER_LEN
+                    + 5 * blaze_remote::store_bundle::BUNDLE_DIR_ENTRY) as u64;
+                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                Ok(RangeResponse::Partial {
+                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    etag: Some("\"etag-v2\"".to_owned()),
+                    total_len: Some(bundle_v2.len() as u64),
+                })
+            },
+            || unreachable!("up-to-date store must not open full GET"),
+            |_, _, _, _| unreachable!("up-to-date store must not stream full GET"),
+        )
+        .expect("up-to-date range fetch");
+        assert_eq!(noop_ranges, 1, "only prefix probe should run when 100% cached");
+        assert_eq!(noop.segments_fetched, 0);
+        assert_eq!(noop.segments_cached, 5);
+        assert!(noop.bytes_saved_via_range > 0);
+
+        // 4. Server returning 200 OK on Range probe falls back cleanly to single-GET stream.
+        let fallback_200 = fetch_sysroot_with_range_probe(
+            &lent,
+            tc,
+            target,
+            "release",
+            Some(sum_v2.digest),
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v2-no-range.bzsb01",
+            |_, _| {},
+            |_, _| Ok(RangeResponse::FullStream(bundle_v2.as_slice().to_vec())),
+            || unreachable!("200 OK response stream should be reused directly"),
+            |bytes, decoder, sha256, on_raw| {
+                sha256.update(&bytes);
+                decoder.feed_raw_segments(&bytes, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                Ok(())
+            },
+        )
+        .expect("200 OK fallback");
+        assert_eq!(fallback_200.segments_fetched, 5);
+        assert_eq!(fallback_200.bytes_saved_via_range, 0);
+
+        // 4b. After step 4 verified v2 whole (storing authenticated prefix+SHA256 receipt), an
+        //     explicit `--digest` + `--sha256` re-run proves both pins and downloads ZERO segment ranges!
+        let v2_sha = blaze_sha256::digest(bundle_v2.as_slice());
+        let mut pinned_ranges = 0usize;
+        let pinned_noop = fetch_sysroot_with_range_probe(
+            &lent,
+            tc,
+            target,
+            "release",
+            Some(sum_v2.digest),
+            Some(v2_sha),
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v2-pinned.bzsb01",
+            |_, _| {},
+            |start, end| {
+                pinned_ranges += 1;
+                let dir_len = (blaze_remote::store_bundle::BUNDLE_HEADER_LEN
+                    + 5 * blaze_remote::store_bundle::BUNDLE_DIR_ENTRY) as u64;
+                let slice_end = (end.min(dir_len) as usize).min(bundle_v2.len());
+                Ok(RangeResponse::Partial {
+                    bytes: bundle_v2.as_slice()[start as usize..slice_end].to_vec(),
+                    etag: Some("\"etag-v2\"".to_owned()),
+                    total_len: Some(bundle_v2.len() as u64),
+                })
+            },
+            || unreachable!("already-verified pinned bundle must not re-download"),
+            |_, _, _, _| unreachable!("already-verified pinned bundle must not re-stream"),
+        )
+        .expect("pinned noop");
+        assert_eq!(pinned_ranges, 1);
+        assert_eq!(pinned_noop.segments_fetched, 0);
+        assert_eq!(pinned_noop.segments_cached, 5);
+
+        // 5. Tampered 1-bit range response is rejected BEFORE touching ~/.blaze/store!
+        let home_tamper = Home::of(&cx, &fs, Some(HomeRoot::UserHome("/sysroot-range-tamper"))).expect("tamper home");
+        let lent_tamper = home_tamper
+            .open_store(&Settings::default(), Facts { boot: Some(1), nonce: 505 }, alloc)
+            .expect("tamper store");
+        // Seed store with v1 so it is warm and requests v2's 5th segment via Range.
+        let _ = fetch_sysroot_with_range_probe(
+            &lent_tamper,
+            tc,
+            target,
+            "release",
+            None,
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v1.bzsb01",
+            |_, _| {},
+            |_, _| unreachable!("cold seed"),
+            || Ok(bundle_v1.as_slice().to_vec()),
+            |bytes, decoder, sha256, on_raw| {
+                sha256.update(&bytes);
+                decoder.feed_raw_segments(&bytes, &mut *on_raw).map_err(SysrootError::Bundle)?;
+                Ok(())
+            },
+        )
+        .expect("seed tamper store");
+        let err = fetch_sysroot_with_range_probe(
+            &lent_tamper,
+            tc,
+            target,
+            "release",
+            None,
+            None,
+            None,
+            None,
+            2,
+            shared,
+            "https://example.test/v2-tampered.bzsb01",
+            |_, _| {},
+            |start, end| {
+                if start == 0 {
+                    let dir_len = blaze_remote::store_bundle::BUNDLE_HEADER_LEN
+                        + 5 * blaze_remote::store_bundle::BUNDLE_DIR_ENTRY;
+                    Ok(RangeResponse::Partial {
+                        bytes: bundle_v2.as_slice()[..dir_len].to_vec(),
+                        etag: Some("\"etag-v2\"".to_owned()),
+                        total_len: Some(bundle_v2.len() as u64),
+                    })
+                } else {
+                    let mut slice = bundle_v2.as_slice()[start as usize..end as usize].to_vec();
+                    let last = slice.len() - 1;
+                    slice[last] ^= 0x01;
+                    Ok(RangeResponse::Partial {
+                        bytes: slice,
+                        etag: Some("\"etag-v2\"".to_owned()),
+                        total_len: Some(bundle_v2.len() as u64),
+                    })
+                }
+            },
+            || unreachable!("tampered 206 must fail loudly, never fall back"),
+            |_, _, _, _| unreachable!("tampered 206 must fail loudly"),
+        )
+        .expect_err("1-bit tampered range segment must be rejected");
+        match err {
+            SysrootError::Bundle(_) => {}
+            other => {
+                let shown = format!("{other}");
+                bstd::error::ignored(other, TestIgnore::UnexpectedInAssert);
+                panic!("expected Bundle error on tampered range, got: {shown}");
+            }
+        }
+        assert!(
+            lent_tamper.get(&seg_keys[4]).expect("probe rejected seg").is_none(),
+            "rejected range segment must write zero bytes to store"
+        );
     }
 }
