@@ -24,7 +24,7 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
 ```sh
 # 1. Build mblaze (strict ISO C99 + ASan/UBSan)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
-  tools/mblaze/src/arena.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
+  tools/mblaze/src/arena.c tools/mblaze/src/diag.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
   tools/mblaze/src/clone.c tools/mblaze/src/core_prelude.c tools/mblaze/src/const_eval.c \
   tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
@@ -39,6 +39,27 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
+
+## Diagnostics
+
+```sh
+/tmp/mblaze --group-errors --max-errors 16 --check path/to/lib.rs
+make -C tools/mblaze error-census
+/tmp/mblaze_error_census --workspace path/to/crate --jobs 8 --check-only
+```
+
+Multi-error recovery across items is enabled by default. `--all-errors` and
+`--keep-going` explicitly request the default behavior. `--group-errors` and
+`--error-summary` group diagnostics on stderr. `--jsonl-errors` writes JSONL to
+stderr. `--max-errors` caps diagnostics for the invocation, including errors in
+external crates (default 64, range 1..1024).
+
+`--emit-partial` emits partial C after recoverable resolution errors and returns
+exit status 1. `--check` stops after resolution.
+
+The census groups diagnostics and deduplicates repeated reports at exact source locations.
+Its `--emit-partial` mode uses Clang to check the partial C output.
+Run `make -C tools/mblaze test-diag` to test diagnostics.
 
 ## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–K)
 

@@ -1,5 +1,6 @@
 #include "arena.h"
 #include "ast.h"
+#include "diag.h"
 #include "emit_c99.h"
 #include "lexer.h"
 #include "macro.h"
@@ -27,6 +28,11 @@ static void print_usage(FILE *out) {
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
                   "  --print-graph        Print resolved --workspace topological crate order & exit\n"
+                  "  --all-errors, --keep-going  Recover and collect errors across items (default)\n"
+                  "  --group-errors, --error-summary  Print grouped diagnostics to stderr\n"
+                  "  --jsonl-errors       Print diagnostics as JSONL to stderr\n"
+                  "  --max-errors <N>     Cap diagnostics at N (1..1024, default 64)\n"
+                  "  --emit-partial       Emit partial C after recoverable resolve errors and exit 1\n"
                   "  --rt-header <path>   Runtime header include path (default: mblaze_rt.h)\n"
                   "  -h, --help           Show this help message\n");
 }
@@ -111,14 +117,38 @@ typedef struct MbExternSpec {
     size_t feature_count;
 } MbExternSpec;
 
+static bool parse_source(MbArena *arena, const char *path, const char *src, size_t src_len,
+                         MbMacroEnv *macro_env, MbModule *mod) {
+    MbTokenList raw_tokens = {0};
+    MbTokenList tokens = {0};
+    if (!mb_lex_all(arena, path, src, src_len, &raw_tokens, stderr)) {
+        return false;
+    }
+    mb_prescan_mod_tree(arena, path, &raw_tokens, macro_env, 0u);
+    if (!mb_expand_macros(arena, path, &raw_tokens, &tokens, macro_env, stderr)) {
+        return false;
+    }
+    return mb_parse_module(arena, path, &tokens, macro_env, mod, stderr);
+}
+
 int main(int argc, char **argv) {
     const char *input_path = NULL;
+    const char *root_crate_name = NULL;
     const char *output_path = NULL;
     const char *ws_dir = NULL;
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
     bool is_lib = false;
     bool print_graph = false;
+    bool all_errors = true;
+    bool group_errors = false;
+    bool jsonl_errors = false;
+    const bool use_diag = true;
+    bool emit_partial = false;
+    bool resolve_ok;
+    bool any_parse_err = false;
+    size_t max_errors = MB_DIAG_DEFAULT_CAP;
+    MbDiagSink diag = {0};
     MbExternSpec externs[128];
     size_t extern_count = 0u;
     const char *const *root_features = NULL;
@@ -131,8 +161,6 @@ int main(int argc, char **argv) {
     char *src = NULL;
     size_t src_len = 0u;
     MbArena arena;
-    MbTokenList raw_tokens;
-    MbTokenList tokens;
     MbMacroEnv macro_env;
     MbModule mod;
     MbResolvedProgram prog;
@@ -151,6 +179,37 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--lib") == 0) {
             is_lib = true;
+            continue;
+        }
+        if (strcmp(arg, "--all-errors") == 0 || strcmp(arg, "--keep-going") == 0) {
+            all_errors = true;
+            continue;
+        }
+        if (strcmp(arg, "--group-errors") == 0 || strcmp(arg, "--error-summary") == 0) {
+            group_errors = true;
+            continue;
+        }
+        if (strcmp(arg, "--jsonl-errors") == 0) {
+            jsonl_errors = true;
+            continue;
+        }
+        if (strcmp(arg, "--emit-partial") == 0) {
+            emit_partial = true;
+            continue;
+        }
+        if (strcmp(arg, "--max-errors") == 0) {
+            unsigned long budget = 0u;
+            if (i + 1 < argc) {
+                const char *value = argv[++i];
+                if (strspn(value, "0123456789") == strlen(value)) {
+                    budget = strtoul(value, NULL, 10);
+                }
+            }
+            if (budget < 1u || budget > MB_DIAG_MAX_RECORDS) {
+                (void)fprintf(stderr, "mblaze error: '--max-errors' requires an integer from 1 to 1024\n");
+                return 1;
+            }
+            max_errors = (size_t)budget;
             continue;
         }
         if (strcmp(arg, "-o") == 0) {
@@ -260,6 +319,7 @@ int main(int argc, char **argv) {
             size_t nid = ws_graph.topo_order[ti];
             const MbGraphNode *gn = &ws_graph.nodes[nid];
             if (nid == 0u) {
+                root_crate_name = gn->manifest.lib_name != NULL ? gn->manifest.lib_name : gn->manifest.name;
                 if (input_path == NULL && gn->manifest.lib_path != NULL) {
                     input_path = gn->manifest.lib_path;
                 }
@@ -329,10 +389,20 @@ int main(int argc, char **argv) {
     mb_arena_init(&arena, 65536u);
     mb_strbuf_init(&out_c);
     mb_macro_env_init(&macro_env);
-    memset(&raw_tokens, 0, sizeof(raw_tokens));
-    memset(&tokens, 0, sizeof(tokens));
     memset(&mod, 0, sizeof(mod));
     memset(&prog, 0, sizeof(prog));
+    if (root_crate_name == NULL) {
+        const char *slash = strrchr(input_path, '/');
+        root_crate_name = slash != NULL ? slash + 1 : input_path;
+    }
+    if (use_diag) {
+        if (!mb_diag_init(&diag, max_errors, all_errors, group_errors || jsonl_errors)) {
+            (void)fprintf(stderr, "mblaze error: cannot allocate diagnostic sink\n");
+            goto cleanup;
+        }
+        diag.emit_partial = emit_partial;
+        mb_diag_set_active(&diag);
+    }
 
     {
         MbItem **extern_mod_items = NULL;
@@ -343,13 +413,8 @@ int main(int argc, char **argv) {
             char *esrc = NULL;
             size_t esrc_len = 0u;
             char *esrc_arena;
-            MbTokenList eraw;
-            MbTokenList etoks;
-            MbModule emod;
+            MbModule emod = {0};
             MbItem *em_item;
-            memset(&eraw, 0, sizeof(eraw));
-            memset(&etoks, 0, sizeof(etoks));
-            memset(&emod, 0, sizeof(emod));
             if (!read_entire_file(externs[ei].path, &esrc, &esrc_len)) {
                 goto cleanup;
             }
@@ -366,15 +431,11 @@ int main(int argc, char **argv) {
                 mb_macro_env_set_current_crate(&macro_env, ext_crate);
             }
             mb_set_active_features(externs[ei].features, externs[ei].feature_count);
-            if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
-                goto cleanup;
-            }
-            mb_prescan_mod_tree(&arena, externs[ei].path, &eraw, &macro_env, 0u);
-            if (!mb_expand_macros(&arena, externs[ei].path, &eraw, &etoks, &macro_env, stderr)) {
-                goto cleanup;
-            }
-            if (!mb_parse_module(&arena, externs[ei].path, &etoks, &macro_env, &emod, stderr)) {
-                goto cleanup;
+            if (!parse_source(&arena, externs[ei].path, esrc_arena, esrc_len, &macro_env, &emod)) {
+                if (!all_errors) {
+                    goto cleanup;
+                }
+                any_parse_err = true;
             }
             em_item = (MbItem *)mb_arena_alloc(&arena, sizeof(MbItem), 8u);
             em_item->kind = MB_ITEM_MOD;
@@ -382,6 +443,7 @@ int main(int argc, char **argv) {
             em_item->is_extern_crate = true;
             em_item->name.ptr = externs[ei].name;
             em_item->name.len = externs[ei].name_len;
+            em_item->mod_filename = externs[ei].path;
             em_item->mod_items = emod.items;
             em_item->mod_item_count = emod.item_count;
             extern_mod_items[ei] = em_item;
@@ -389,14 +451,7 @@ int main(int argc, char **argv) {
 
         mb_macro_env_set_current_crate(&macro_env, mb_str_empty());
         mb_set_active_features(root_features, root_feature_count);
-        if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
-            goto cleanup;
-        }
-        mb_prescan_mod_tree(&arena, input_path, &raw_tokens, &macro_env, 0u);
-        if (!mb_expand_macros(&arena, input_path, &raw_tokens, &tokens, &macro_env, stderr)) {
-            goto cleanup;
-        }
-        if (!mb_parse_module(&arena, input_path, &tokens, &macro_env, &mod, stderr)) {
+        if (!parse_source(&arena, input_path, src, src_len, &macro_env, &mod) || any_parse_err) {
             goto cleanup;
         }
         if (extern_count > 0u) {
@@ -410,7 +465,8 @@ int main(int argc, char **argv) {
             mod.item_count = total;
         }
     }
-    if (!mb_resolve_module(&arena, &mod, &prog, stderr)) {
+    resolve_ok = mb_resolve_module(&arena, &mod, &prog, stderr);
+    if (!resolve_ok && (!emit_partial || check_only || prog.mod == NULL)) {
         goto cleanup;
     }
     if (check_only) {
@@ -431,9 +487,20 @@ int main(int argc, char **argv) {
         }
     }
 
-    exit_code = 0;
+    exit_code = resolve_ok ? 0 : 1;
 
 cleanup:
+    if (use_diag) {
+        if (diag.count > 0u) {
+            if (jsonl_errors) {
+                mb_diag_print_jsonl(&diag, root_crate_name, stderr);
+            } else if (group_errors) {
+                mb_diag_print_grouped(&diag, stderr);
+            }
+        }
+        mb_diag_set_active(NULL);
+        mb_diag_free(&diag);
+    }
     mb_macro_env_free(&macro_env);
     mb_strbuf_free(&out_c);
     mb_arena_free_all(&arena);

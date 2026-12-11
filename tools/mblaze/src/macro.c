@@ -1,9 +1,45 @@
 #include "macro.h"
+#include "diag.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define MB_MACRO_MAX_DEPTH 256u
+
+static void m_diag_report(FILE *err_out, const char *filename,
+                          const MbSpan *span, const char *fmt, ...) {
+    MbDiagSink *sink = mb_diag_active();
+    va_list args;
+    va_start(args, fmt);
+    if (sink != NULL) {
+        char msg[MB_DIAG_MSG_CAP];
+        va_list record_args;
+        va_copy(record_args, args);
+        (void)vsnprintf(msg, sizeof(msg), fmt, record_args);
+        va_end(record_args);
+        if (!mb_diag_record(sink, MB_DIAG_MACRO, filename,
+                            span != NULL ? span->line : 0u,
+                            span != NULL ? span->col : 0u, msg) ||
+            sink->suppress_stream) {
+            va_end(args);
+            return;
+        }
+    }
+    if (err_out != NULL) {
+        if (span != NULL) {
+            (void)fprintf(err_out, "%s:%lu:%lu: macro error: ",
+                          filename != NULL ? filename : "<input>",
+                          (unsigned long)span->line, (unsigned long)span->col);
+        } else {
+            (void)fprintf(err_out, "%s: macro error: ",
+                          filename != NULL ? filename : "<input>");
+        }
+        (void)vfprintf(err_out, fmt, args);
+        (void)fputc('\n', err_out);
+    }
+    va_end(args);
+}
 
 typedef struct MbTokVec {
     MbToken *items;
@@ -1064,24 +1100,16 @@ static size_t parse_macro_rules_def(
     *ok_out = false;
     if (idx + 3u >= len || toks[idx + 1u].kind != MB_TOK_BANG ||
         !tok_is_ident_like(toks[idx + 2u].kind) || !is_open_delim(toks[idx + 3u].kind)) {
-        if (err_out != NULL) {
-            (void)fprintf(err_out, "%s:%lu:%lu: macro error: malformed macro_rules! definition\n",
-                          filename != NULL ? filename : "<input>",
-                          (unsigned long)toks[idx].span.line,
-                          (unsigned long)toks[idx].span.col);
-        }
+        m_diag_report(err_out, filename, &toks[idx].span,
+                      "malformed macro_rules! definition");
         return len;
     }
     mname = toks[idx + 2u].text;
     body_open = idx + 3u;
     body_close = find_matching_delim(toks, len, body_open);
     if (body_close >= len) {
-        if (err_out != NULL) {
-            (void)fprintf(err_out, "%s:%lu:%lu: macro error: unterminated macro_rules! body\n",
-                          filename != NULL ? filename : "<input>",
-                          (unsigned long)toks[idx].span.line,
-                          (unsigned long)toks[idx].span.col);
-        }
+        m_diag_report(err_out, filename, &toks[idx].span,
+                      "unterminated macro_rules! body");
         return len;
     }
 
@@ -1103,12 +1131,8 @@ static size_t parse_macro_rules_def(
             break;
         }
         if (!is_open_delim(toks[p].kind)) {
-            if (err_out != NULL) {
-                (void)fprintf(err_out, "%s:%lu:%lu: macro error: expected rule pattern delimiter\n",
-                              filename != NULL ? filename : "<input>",
-                              (unsigned long)toks[p].span.line,
-                              (unsigned long)toks[p].span.col);
-            }
+            m_diag_report(err_out, filename, &toks[p].span,
+                          "expected rule pattern delimiter");
             free(arms);
             return len;
         }
@@ -1116,12 +1140,8 @@ static size_t parse_macro_rules_def(
         if (pat_close >= body_close || pat_close + 2u >= body_close ||
             toks[pat_close + 1u].kind != MB_TOK_FATARROW ||
             !is_open_delim(toks[pat_close + 2u].kind)) {
-            if (err_out != NULL) {
-                (void)fprintf(err_out, "%s:%lu:%lu: macro error: expected '=>' and template delimiter in macro_rules!\n",
-                              filename != NULL ? filename : "<input>",
-                              (unsigned long)toks[p].span.line,
-                              (unsigned long)toks[p].span.col);
-            }
+            m_diag_report(err_out, filename, &toks[p].span,
+                          "expected '=>' and template delimiter in macro_rules!");
             free(arms);
             return len;
         }
@@ -1269,11 +1289,8 @@ static bool expand_builtin_macro(
         bool ok;
         *handled_out = true;
         if (n < 2u) {
-            if (err_out != NULL) {
-                (void)fprintf(err_out, "%s:%lu:%lu: macro error: matches! requires 2 arguments\n",
-                              filename != NULL ? filename : "<input>",
-                              (unsigned long)span.line, (unsigned long)span.col);
-            }
+            m_diag_report(err_out, filename, &span,
+                          "matches! requires 2 arguments");
             return false;
         }
         tv_init(&tmp);
@@ -1789,10 +1806,7 @@ static bool expand_tokens_rec(
 ) {
     size_t i = 0u;
     if (depth > MB_MACRO_MAX_DEPTH) {
-        if (err_out != NULL) {
-            (void)fprintf(err_out, "%s: macro error: recursion limit exceeded\n",
-                          filename != NULL ? filename : "<input>");
-        }
+        m_diag_report(err_out, filename, NULL, "recursion limit exceeded");
         return false;
     }
 
@@ -1968,13 +1982,9 @@ static bool expand_tokens_rec(
                                 bind_free(&binds);
                             }
                             if (!matched) {
-                                if (err_out != NULL) {
-                                    (void)fprintf(err_out, "%s:%lu:%lu: macro error: no rule matched invocation of '%.*s!'\n",
-                                                  filename != NULL ? filename : "<input>",
-                                                  (unsigned long)toks[i].span.line,
-                                                  (unsigned long)toks[i].span.col,
-                                                  (int)mname.len, mname.ptr);
-                                }
+                                m_diag_report(err_out, filename, &toks[i].span,
+                                              "no rule matched invocation of '%.*s!'",
+                                              (int)mname.len, mname.ptr);
                                 return false;
                             }
                             i = close_idx + 1u;
@@ -2082,9 +2092,13 @@ void mb_prescan_macros(
     MbMacroEnv *env
 ) {
     size_t i = 0u;
+    MbDiagSink *diag;
     if (arena == NULL || in == NULL || env == NULL) {
         return;
     }
+    /* A prescan may see syntax in a cfg-disabled item. Expansion reports real errors. */
+    diag = mb_diag_active();
+    mb_diag_set_active(NULL);
     while (i < in->len) {
         if (in->items[i].kind == MB_TOK_IDENT && mb_str_eq_cstr(in->items[i].text, "macro_rules") &&
             i + 1u < in->len && in->items[i + 1u].kind == MB_TOK_BANG) {
@@ -2097,7 +2111,18 @@ void mb_prescan_macros(
         }
         i += 1u;
     }
+    mb_diag_set_active(diag);
     prescan_macro_aliases(in, env);
+}
+
+static bool prescan_lex(MbArena *arena, const char *path, const char *src,
+                        size_t src_len, MbTokenList *out) {
+    MbDiagSink *diag = mb_diag_active();
+    bool ok;
+    mb_diag_set_active(NULL);
+    ok = mb_lex_all(arena, path, src, src_len, out, NULL);
+    mb_diag_set_active(diag);
+    return ok;
 }
 
 static void prescan_mod_child(
@@ -2133,7 +2158,7 @@ static void prescan_mod_child(
             return;
         }
         memset(&raw_toks, 0, sizeof(raw_toks));
-        if (!mb_lex_all(arena, loaded_path, src, src_len, &raw_toks, NULL)) {
+        if (!prescan_lex(arena, loaded_path, src, src_len, &raw_toks)) {
             return;
         }
         mb_prescan_mod_tree(arena, loaded_path, &raw_toks, env, depth + 1u);
@@ -2187,7 +2212,7 @@ static void prescan_mod_child(
         return;
     }
     memset(&raw_toks, 0, sizeof(raw_toks));
-    if (!mb_lex_all(arena, loaded_path, src, src_len, &raw_toks, NULL)) {
+    if (!prescan_lex(arena, loaded_path, src, src_len, &raw_toks)) {
         return;
     }
     mb_prescan_mod_tree(arena, loaded_path, &raw_toks, env, depth + 1u);

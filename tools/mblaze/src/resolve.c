@@ -2,8 +2,10 @@
 #include "clone.h"
 #include "const_eval.h"
 #include "core_prelude.h"
+#include "diag.h"
 #include "trait_solver.h"
 
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,6 +25,7 @@ typedef struct MbLocal {
 } MbLocal;
 
 typedef struct MbModScope {
+    const char *filename;
     int32_t id;
     int32_t parent_id;
     int32_t crate_root_id; /* root mod_id for `crate::` resolution (0 for main crate, self id for --extern crate) */
@@ -118,7 +121,9 @@ typedef struct MbResolver {
     MbArena *arena;
     const char *filename;
     FILE *err_out;
+    MbDiagSink *diag;
     bool had_error;
+    size_t err_count;
 
     MbRVec mods;          /* MbModScope */
     MbRVec struct_tmpls;  /* MbSymItem */
@@ -231,51 +236,76 @@ static int mb_str_print_len(MbStr s) {
     return (int)s.len;
 }
 
-static void r_error(MbResolver *r, MbSpan sp, const char *msg) {
+static const char *r_cur_filename(MbResolver *r) {
+    const char *filename = r->filename;
+    if (r->cur_mod_id >= 0 && (size_t)r->cur_mod_id < r->mods.len) {
+        filename = get_mod(r, r->cur_mod_id)->filename;
+    }
+    return filename != NULL ? filename : "<input>";
+}
+
+static bool r_keep_going(const MbResolver *r) {
+    return mb_diag_keep_going(r->diag) ||
+           (r->diag != NULL && r->diag->emit_partial && r->err_count < MB_DIAG_MAX_RECORDS);
+}
+
+static void r_reset_item_state(MbResolver *r) {
+    r->had_error = false;
+    r->locals.len = 0u;
+    r->scope_depth = 0u;
+    r->loop_depth = 0u;
+    r->loop_break_ty = NULL;
+    r->deferred_ret_none_count = 0u;
+    r->cur_call_arg_tys = NULL;
+    r->cur_call_arg_count = 0u;
+    r->cur_fn = NULL;
+    r->cur_self_ty = NULL;
+    r->cur_trait_hint = mb_str_empty();
+    r->unify_depth = 0u;
+    r->trait_check_depth = 0u;
+}
+
+static void r_report(MbResolver *r, MbSpan sp, const char *fmt, ...) {
+    const char *filename;
+    va_list args;
     if (r->had_error) {
         return;
     }
     r->had_error = true;
-    if (r->err_out != NULL) {
-        (void)fprintf(r->err_out, "%s:%lu:%lu: resolve error: %s\n",
-                      r->filename != NULL ? r->filename : "<input>",
-                      (unsigned long)sp.line,
-                      (unsigned long)sp.col,
-                      msg);
+    r->err_count += 1u;
+    filename = r_cur_filename(r);
+    if (r->diag != NULL) {
+        char msg[MB_DIAG_MSG_CAP];
+        va_start(args, fmt);
+        (void)vsnprintf(msg, sizeof(msg), fmt, args);
+        va_end(args);
+        if (!mb_diag_record(r->diag, MB_DIAG_RESOLVE, filename, sp.line, sp.col, msg) ||
+            r->diag->suppress_stream) {
+            return;
+        }
     }
+    if (r->err_out != NULL) {
+        (void)fprintf(r->err_out, "%s:%lu:%lu: resolve error: ", filename,
+                      (unsigned long)sp.line, (unsigned long)sp.col);
+        va_start(args, fmt);
+        (void)vfprintf(r->err_out, fmt, args);
+        va_end(args);
+        (void)fputc('\n', r->err_out);
+    }
+}
+
+static void r_error(MbResolver *r, MbSpan sp, const char *msg) {
+    r_report(r, sp, "%s", msg);
 }
 
 static void r_error_sym(MbResolver *r, MbSpan sp, const char *prefix, MbStr sym) {
-    if (r->had_error) {
-        return;
-    }
-    r->had_error = true;
-    if (r->err_out != NULL) {
-        (void)fprintf(r->err_out, "%s:%lu:%lu: resolve error: %s '%.*s'\n",
-                      r->filename != NULL ? r->filename : "<input>",
-                      (unsigned long)sp.line,
-                      (unsigned long)sp.col,
-                      prefix,
-                      mb_str_print_len(sym),
-                      sym.ptr != NULL ? sym.ptr : "");
-    }
+    r_report(r, sp, "%s '%.*s'", prefix, mb_str_print_len(sym),
+             sym.ptr != NULL ? sym.ptr : "");
 }
 
 static void r_error_sym2(MbResolver *r, MbSpan sp, const char *p1, MbStr s1, const char *p2, MbStr s2) {
-    if (r->had_error) {
-        return;
-    }
-    r->had_error = true;
-    if (r->err_out != NULL) {
-        (void)fprintf(r->err_out, "%s:%lu:%lu: resolve error: %s '%.*s' %s '%.*s'\n",
-                      r->filename != NULL ? r->filename : "<input>",
-                      (unsigned long)sp.line,
-                      (unsigned long)sp.col,
-                      p1,
-                      mb_str_print_len(s1), s1.ptr != NULL ? s1.ptr : "",
-                      p2,
-                      mb_str_print_len(s2), s2.ptr != NULL ? s2.ptr : "");
-    }
+    r_report(r, sp, "%s '%.*s' %s '%.*s'", p1, mb_str_print_len(s1), s1.ptr != NULL ? s1.ptr : "",
+             p2, mb_str_print_len(s2), s2.ptr != NULL ? s2.ptr : "");
 }
 
 bool mb_prim_is_signed(MbPrimKind p) {
@@ -1425,10 +1455,12 @@ static int32_t instantiate_struct(
             if (mb_str_eq(cloned->fields[k].name, cloned->fields[i].name)) {
                 r_error_sym2(r, cloned->fields[i].span, "duplicate field", cloned->fields[i].name,
                              "in struct", cloned->name);
+                cloned->resolve_failed = true;
                 return -1;
             }
         }
         if (!resolve_type(r, cloned->fields[i].ty, si->mod_id, NULL)) {
+            cloned->resolve_failed = true;
             return -1;
         }
     }
@@ -1541,18 +1573,21 @@ static int32_t instantiate_enum(
         for (k = 0u; k < i; k += 1u) {
             if (mb_str_eq(cloned->variants[k].name, vd->name)) {
                 r_error_sym2(r, vd->span, "duplicate variant", vd->name, "in enum", cloned->name);
+                cloned->resolve_failed = true;
                 return -1;
             }
         }
         if (vd->kind == MB_VAR_TUPLE) {
             for (k = 0u; k < vd->tuple_count; k += 1u) {
                 if (!resolve_type(r, vd->tuple_tys[k], si->mod_id, NULL)) {
+                    cloned->resolve_failed = true;
                     return -1;
                 }
             }
         } else if (vd->kind == MB_VAR_STRUCT) {
             for (k = 0u; k < vd->field_count; k += 1u) {
                 if (!resolve_type(r, vd->fields[k].ty, si->mod_id, NULL)) {
+                    cloned->resolve_failed = true;
                     return -1;
                 }
             }
@@ -2396,7 +2431,8 @@ static int32_t find_or_instantiate_method(
             bool has_extra_impl_targs = false;
             size_t j;
 
-            if ((pass == 0 && ir->trait_idx >= 0) || (pass == 1 && ir->trait_idx < 0)) {
+            if ((pass == 0 && (ir->trait_idx >= 0 || imp->trait_path.seg_count > 0u)) ||
+                (pass == 1 && ir->trait_idx < 0)) {
                 continue;
             }
             if (pass == 1 && r->cur_trait_hint.len > 0u &&
@@ -17824,6 +17860,7 @@ static bool resolve_fn_body(MbResolver *r, size_t fn_idx) {
     return true;
 
 restore_fail:
+    fn->resolve_failed = true;
     r->deferred_ret_none_count = saved_deferred_count;
     for (i = 0u; i < saved_deferred_count && i < 16u; i += 1u) {
         r->deferred_ret_nones[i] = saved_deferred[i];
@@ -18924,6 +18961,7 @@ static bool collect_mod_items(MbResolver *r, int32_t mod_id, MbItem *const *item
     MbRVec mod_uses;
     MbStr prefix = get_mod(r, mod_id)->prefix;
 
+    r->cur_mod_id = mod_id;
     rvec_init(&mod_uses, sizeof(MbUseEntry));
 
     for (i = 0u; i < item_count; i += 1u) {
@@ -18950,6 +18988,7 @@ static bool collect_mod_items(MbResolver *r, int32_t mod_id, MbItem *const *item
             child_id = (int32_t)r->mods.len;
             child.id = child_id;
             child.parent_id = mod_id;
+            child.filename = it->mod_filename != NULL ? it->mod_filename : get_mod(r, mod_id)->filename;
             child.crate_root_id = it->is_extern_crate ? child_id : get_mod(r, mod_id)->crate_root_id;
             child.is_extern_crate = it->is_extern_crate;
             child.name = it->name;
@@ -18969,6 +19008,7 @@ static bool collect_mod_items(MbResolver *r, int32_t mod_id, MbItem *const *item
                 rvec_free(&mod_uses);
                 return false;
             }
+            r->cur_mod_id = mod_id;
             /* Re-fetch prefix in case r->mods grew */
             prefix = get_mod(r, mod_id)->prefix;
             continue;
@@ -19308,6 +19348,7 @@ static void populate_trait_solver(MbResolver *r) {
                 gps[j].name = imp->generics[j].name;
             }
         }
+        if (ir->trait_idx < 0 && imp->trait_path.seg_count > 0u) { continue; }
         target_id = mb_ts_from_ast_type(&r->ts, imp->impl_target_ty, gps, gp_n);
         if (target_id == MB_TY_ID_NONE) { continue; }
         if (ir->trait_idx < 0) {
@@ -19377,6 +19418,9 @@ bool mb_resolve_module(
     MbModScope root_mod;
     size_t i;
     bool ok = false;
+    bool *static_types_ok = NULL;
+    bool *const_types_ok = NULL;
+    size_t const_count;
     const char *fail_phase = "init";
 
     if (arena == NULL || mod == NULL || out_prog == NULL) {
@@ -19384,12 +19428,12 @@ bool mb_resolve_module(
     }
 
     memset(out_prog, 0, sizeof(*out_prog));
-    out_prog->mod = mod;
     out_prog->main_fn_idx = -1;
 
     memset(&r, 0, sizeof(r));
     r.arena = arena;
     r.filename = mod->filename;
+    r.diag = mb_diag_active();
     r.err_out = err_out;
     r.main_fn_idx = -1;
 
@@ -19415,6 +19459,7 @@ bool mb_resolve_module(
     memset(&root_mod, 0, sizeof(root_mod));
     root_mod.id = 0;
     root_mod.parent_id = -1;
+    root_mod.filename = mod->filename;
     root_mod.name = mb_str_from_cstr("crate");
     root_mod.prefix = mb_str_empty();
     if (!rvec_push(&r.mods, &root_mod)) {
@@ -19434,6 +19479,7 @@ bool mb_resolve_module(
     for (i = 0u; i < r.impls.len; i += 1u) {
         MbImplRec *ir = get_impl(&r, i);
         MbItem *imp = ir->item;
+        r.cur_mod_id = ir->mod_id;
         if (imp->trait_path.seg_count > 0u) {
             MbResolvedPath rp;
             int32_t ti = -1;
@@ -19480,7 +19526,9 @@ bool mb_resolve_module(
             if (ti < 0) {
                 r_error_sym(&r, imp->trait_path.span, "unknown trait in impl",
                             imp->trait_path.segs[imp->trait_path.seg_count - 1u]);
-                goto done;
+                if (!r_keep_going(&r)) { goto done; }
+                r_reset_item_state(&r);
+                continue;
             }
             ir->trait_idx = ti;
             {
@@ -19499,7 +19547,10 @@ bool mb_resolve_module(
                         if (!implemented) {
                             r_error_sym2(&r, imp->span, "missing required trait method",
                                          tr->methods[m]->name, "for trait", tr->name);
-                            goto done;
+                            if (!r_keep_going(&r)) { goto done; }
+                            ir->trait_idx = -1;
+                            r_reset_item_state(&r);
+                            break;
                         }
                     }
                 }
@@ -19510,74 +19561,123 @@ bool mb_resolve_module(
 
     /* Pass 2b: Instantiate non-generic structs/enums first so associated consts can reference them! */
     for (i = 0u; i < r.struct_tmpls.len; i += 1u) {
-        if (get_struct_tmpl(&r, i)->item->generic_count == 0u) {
-            if (instantiate_struct(&r, (int32_t)i, NULL, 0u, get_struct_tmpl(&r, i)->item->span, NULL) < 0) {
-                goto done;
-            }
+        MbSymItem *tmpl = get_struct_tmpl(&r, i);
+        r.cur_mod_id = tmpl->mod_id;
+        if (tmpl->item->generic_count == 0u &&
+            (instantiate_struct(&r, (int32_t)i, NULL, 0u, tmpl->item->span, NULL) < 0 || r.had_error)) {
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
         }
     }
     for (i = 0u; i < r.enum_tmpls.len; i += 1u) {
-        if (get_enum_tmpl(&r, i)->item->generic_count == 0u) {
-            if (instantiate_enum(&r, (int32_t)i, NULL, 0u, get_enum_tmpl(&r, i)->item->span, NULL) < 0) {
-                goto done;
-            }
+        MbSymItem *tmpl = get_enum_tmpl(&r, i);
+        r.cur_mod_id = tmpl->mod_id;
+        if (tmpl->item->generic_count == 0u &&
+            (instantiate_enum(&r, (int32_t)i, NULL, 0u, tmpl->item->span, NULL) < 0 || r.had_error)) {
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
         }
     }
 
     /* Pass 2c: Resolve static types first so consts referencing `&STATIC`
      * (e.g. `blaze_base64::STANDARD = Engine::new(&STANDARD_TABLE, ...)`)
      * see the fully qualified static type even across `--extern` crates. */
+    fail_phase = "pass2c_const_static_types";
+    const_count = r.consts.len;
+    if (r_keep_going(&r)) {
+        if (r.statics.len > 0u) {
+            static_types_ok = calloc(r.statics.len, sizeof(*static_types_ok));
+            if (static_types_ok == NULL) { goto done; }
+        }
+        if (const_count > 0u) {
+            const_types_ok = calloc(const_count, sizeof(*const_types_ok));
+            if (const_types_ok == NULL) { goto done; }
+        }
+    }
     for (i = 0u; i < r.statics.len; i += 1u) {
         MbSymItem *ssi = get_static(&r, i);
         MbItem *st = ssi->item;
         r.cur_mod_id = ssi->mod_id;
         r.cur_self_ty = NULL;
-        if (!resolve_type(&r, st->const_ty, ssi->mod_id, NULL)) { goto done; }
+        if (!resolve_type(&r, st->const_ty, ssi->mod_id, NULL) || r.had_error) {
+            st->resolve_failed = true;
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
+            continue;
+        }
+        if (static_types_ok != NULL) { static_types_ok[i] = true; }
     }
     /* Resolve all const types first so forward-referenced consts across submodules have resolved types */
     for (i = 0u; i < r.consts.len; i += 1u) {
-        MbSymItem *csi = get_const(&r, i);
-        MbItem *c = csi->item;
+        MbSymItem csi = *get_const(&r, i);
+        MbItem *c = csi.item;
         MbType *self_t = NULL;
-        r.cur_mod_id = csi->mod_id;
+        r.cur_mod_id = csi.mod_id;
+        r.cur_self_ty = NULL;
         if (c->impl_target_ty != NULL) {
             self_t = mb_clone_type_subst(arena, c->impl_target_ty, NULL);
-            if (!resolve_type(&r, self_t, csi->mod_id, NULL)) { goto done; }
+            if (!resolve_type(&r, self_t, csi.mod_id, NULL) || r.had_error) {
+                c->resolve_failed = true;
+                if (!r_keep_going(&r) || !r.had_error) { goto done; }
+                r_reset_item_state(&r);
+                continue;
+            }
         }
         r.cur_self_ty = self_t;
-        if (!resolve_type(&r, c->const_ty, csi->mod_id, self_t)) { goto done; }
+        if (!resolve_type(&r, c->const_ty, csi.mod_id, self_t) || r.had_error) {
+            c->resolve_failed = true;
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
+            continue;
+        }
+        if (const_types_ok != NULL && i < const_count) { const_types_ok[i] = true; }
     }
     /* Resolve const values (with `Self` context for associated consts!) */
     for (i = 0u; i < r.consts.len; i += 1u) {
-        MbSymItem *csi = get_const(&r, i);
-        MbItem *c = csi->item;
+        MbSymItem csi = *get_const(&r, i);
+        MbItem *c = csi.item;
         MbType *vt;
         MbType *self_t = NULL;
-        r.cur_mod_id = csi->mod_id;
+        /* Demand-instantiated consts resolve their types during registration. */
+        if (const_types_ok != NULL &&
+            (i < const_count ? !const_types_ok[i] : r.err_count > 0u)) {
+            c->resolve_failed = true;
+            continue;
+        }
+        r.cur_mod_id = csi.mod_id;
+        r.cur_self_ty = NULL;
         if (c->impl_target_ty != NULL) {
             self_t = mb_clone_type_subst(arena, c->impl_target_ty, NULL);
-            if (!resolve_type(&r, self_t, csi->mod_id, NULL)) { goto done; }
+            if (!resolve_type(&r, self_t, csi.mod_id, NULL) || r.had_error) {
+                c->resolve_failed = true;
+                if (!r_keep_going(&r) || !r.had_error) { goto done; }
+                r_reset_item_state(&r);
+                continue;
+            }
         }
         r.cur_self_ty = self_t;
         if (c->const_val == NULL) { continue; }
         vt = resolve_expr(&r, c->const_val, c->const_ty);
-        if (vt == NULL || !mb_type_compat(c->const_ty, vt)) {
-            r_error_sym(&r, c->span, "const initializer type mismatch for", csi->local_name);
-            goto done;
+        if (vt == NULL || !mb_type_compat(c->const_ty, vt) || r.had_error) {
+            c->resolve_failed = true;
+            r_error_sym(&r, c->span, "const initializer type mismatch for", csi.local_name);
+            if (!r_keep_going(&r)) { goto done; }
+            r_reset_item_state(&r);
+            continue;
         }
         if (c->const_ty->kind == MB_TY_PRIM &&
             (mb_prim_is_int(c->const_ty->prim) || c->const_ty->prim == MB_PRIM_CHAR)) {
             uint64_t uval = 0u;
-            if (eval_const_u64(&r, c->const_val, csi->mod_id, &uval)) {
+            if (eval_const_u64(&r, c->const_val, csi.mod_id, &uval)) {
                 MbConstVal cv_int = (c->const_ty->prim == MB_PRIM_CHAR) ? mb_cval_char((uint32_t)uval)
                                     : mb_prim_is_signed(c->const_ty->prim) ? mb_cval_i64((int64_t)uval, c->const_ty->prim)
                                     : mb_cval_u64(uval, c->const_ty->prim);
                 c->resolved_const_u64 = uval;
                 c->resolved_const_i64 = (int64_t)uval;
                 c->has_resolved_const_int = true;
-                (void)mb_const_env_register_const_val(&r.const_env, csi->local_name, cv_int);
-                if (!mb_str_eq(csi->c_name, csi->local_name)) {
-                    (void)mb_const_env_register_const_val(&r.const_env, csi->c_name, cv_int);
+                (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv_int);
+                if (!mb_str_eq(csi.c_name, csi.local_name)) {
+                    (void)mb_const_env_register_const_val(&r.const_env, csi.c_name, cv_int);
                 }
             }
         }
@@ -19600,9 +19700,9 @@ bool mb_resolve_module(
                     c->resolved_const_i64 = (cv.kind == MB_CVAL_I64) ? cv.v.i64 : (int64_t)cv.v.u64;
                     c->has_resolved_const_int = true;
                 }
-                (void)mb_const_env_register_const_val(&r.const_env, csi->local_name, cv);
-                if (!mb_str_eq(csi->c_name, csi->local_name)) {
-                    (void)mb_const_env_register_const_val(&r.const_env, csi->c_name, cv);
+                (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv);
+                if (!mb_str_eq(csi.c_name, csi.local_name)) {
+                    (void)mb_const_env_register_const_val(&r.const_env, csi.c_name, cv);
                 }
             } else {
                 eval_const_subexprs(&r, c->const_val);
@@ -19615,9 +19715,9 @@ bool mb_resolve_module(
                 if (mb_const_eval_expr(&r.const_env, c->const_val, &cv) &&
                     (cv.kind == MB_CVAL_ENUM || cv.kind == MB_CVAL_STRUCT || cv.kind == MB_CVAL_ARRAY ||
                      cv.kind == MB_CVAL_STR || cv.kind == MB_CVAL_BOOL)) {
-                    (void)mb_const_env_register_const_val(&r.const_env, csi->local_name, cv);
-                    if (!mb_str_eq(csi->c_name, csi->local_name)) {
-                        (void)mb_const_env_register_const_val(&r.const_env, csi->c_name, cv);
+                    (void)mb_const_env_register_const_val(&r.const_env, csi.local_name, cv);
+                    if (!mb_str_eq(csi.c_name, csi.local_name)) {
+                        (void)mb_const_env_register_const_val(&r.const_env, csi.c_name, cv);
                     }
                 }
             }
@@ -19627,13 +19727,22 @@ bool mb_resolve_module(
         MbSymItem *ssi = get_static(&r, i);
         MbItem *st = ssi->item;
         MbType *vt;
+        if (static_types_ok != NULL && !static_types_ok[i]) { continue; }
         r.cur_mod_id = ssi->mod_id;
         r.cur_self_ty = NULL;
-        if (!resolve_type(&r, st->const_ty, ssi->mod_id, NULL)) { goto done; }
+        if (!resolve_type(&r, st->const_ty, ssi->mod_id, NULL) || r.had_error) {
+            st->resolve_failed = true;
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
+            continue;
+        }
         vt = resolve_expr(&r, st->const_val, st->const_ty);
-        if (vt == NULL || !mb_type_compat(st->const_ty, vt)) {
+        if (vt == NULL || !mb_type_compat(st->const_ty, vt) || r.had_error) {
+            st->resolve_failed = true;
             r_error_sym(&r, st->span, "static initializer type mismatch for", ssi->local_name);
-            goto done;
+            if (!r_keep_going(&r)) { goto done; }
+            r_reset_item_state(&r);
+            continue;
         }
         if (st->const_val->kind == MB_EXPR_BLOCK || st->const_val->kind == MB_EXPR_CALL ||
             st->const_val->kind == MB_EXPR_METHOD_CALL || st->const_val->kind == MB_EXPR_IF ||
@@ -19654,9 +19763,11 @@ bool mb_resolve_module(
     }
 
     /* Pass 2d: Instantiate all non-generic free functions and concrete impl methods */
+    r.cur_self_ty = NULL;
     fail_phase = "pass2d_free_fns";
     for (i = 0u; i < r.fn_tmpls.len; i += 1u) {
         MbSymItem *fsi = get_fn_tmpl(&r, i);
+        r.cur_mod_id = fsi->mod_id;
         if (fsi->item->generic_count == 0u) {
             bool has_apit = false;
             size_t pi;
@@ -19668,7 +19779,11 @@ bool mb_resolve_module(
             }
             if (has_apit) { continue; }
             int32_t fi = instantiate_free_fn(&r, (int32_t)i, NULL, 0u, fsi->item->span);
-            if (fi < 0) { goto done; }
+            if (fi < 0 || r.had_error) {
+                if (!r_keep_going(&r) || !r.had_error) { goto done; }
+                r_reset_item_state(&r);
+                continue;
+            }
             if (fsi->mod_id == 0 && mb_str_eq_cstr(fsi->local_name, "main")) {
                 r.main_fn_idx = fi;
             }
@@ -19678,10 +19793,16 @@ bool mb_resolve_module(
     for (i = 0u; i < r.impls.len; i += 1u) {
         MbImplRec *ir = get_impl(&r, i);
         MbItem *imp = ir->item;
+        r.cur_mod_id = ir->mod_id;
+        if (ir->trait_idx < 0 && imp->trait_path.seg_count > 0u) { continue; }
         if (imp->generic_count == 0u) {
             MbType *tty = mb_clone_type_subst(arena, imp->impl_target_ty, NULL);
             size_t j;
-            if (!resolve_type(&r, tty, ir->mod_id, NULL)) { goto done; }
+            if (!resolve_type(&r, tty, ir->mod_id, NULL) || r.had_error) {
+                if (!r_keep_going(&r) || !r.had_error) { goto done; }
+                r_reset_item_state(&r);
+                continue;
+            }
             for (j = 0u; j < imp->method_count; j += 1u) {
                 if (imp->methods[j]->generic_count == 0u) {
                     bool has_apit = false;
@@ -19695,9 +19816,11 @@ bool mb_resolve_module(
                     }
                     if (has_apit) { continue; }
                     r.cur_trait_hint = (ir->trait_idx >= 0) ? get_trait(&r, (size_t)ir->trait_idx)->local_name : mb_str_empty();
-                    if (find_or_instantiate_method(&r, tty, imp->methods[j]->name, NULL, 0u, imp->methods[j]->span) < 0) {
-                        r.cur_trait_hint = mb_str_empty();
-                        goto done;
+                    if (find_or_instantiate_method(&r, tty, imp->methods[j]->name, NULL, 0u, imp->methods[j]->span) < 0 ||
+                        r.had_error) {
+                        if (!r_keep_going(&r) || !r.had_error) { goto done; }
+                        r_reset_item_state(&r);
+                        break;
                     }
                     r.cur_trait_hint = mb_str_empty();
                 }
@@ -19708,12 +19831,18 @@ bool mb_resolve_module(
     /* Pass 3: Demand-driven fixed-point resolution of all concrete + monomorphized function bodies */
     fail_phase = "pass3_fn_bodies";
     for (i = 0u; i < r.fns.len; i += 1u) {
-        if (!resolve_fn_body(&r, i)) {
-            goto done;
+        if (!resolve_fn_body(&r, i) || r.had_error) {
+            get_fn(&r, i)->item->resolve_failed = true;
+            if (!r_keep_going(&r) || !r.had_error) { goto done; }
+            r_reset_item_state(&r);
         }
     }
 
+    ok = (!r.had_error && r.err_count == 0u);
+    if (!ok && (r.diag == NULL || !r.diag->emit_partial)) { goto done; }
+
     /* Freeze concrete tables into MbResolvedProgram */
+    out_prog->mod = mod;
     out_prog->struct_count = r.structs.len;
     if (r.structs.len > 0u) {
         out_prog->structs = (MbItem **)mb_arena_alloc_array(arena, r.structs.len, sizeof(MbItem *), 8u);
@@ -19756,13 +19885,21 @@ bool mb_resolve_module(
         memcpy(out_prog->dyn_impls, r.dyn_impls.data, r.dyn_impls.len * sizeof(MbDynImplRec));
     }
     out_prog->main_fn_idx = r.main_fn_idx;
-    ok = !r.had_error;
 
 done:
-    if (!ok && !r.had_error && r.err_out != NULL) {
-        (void)fprintf(r.err_out, "%s: resolve error: aborted in phase '%s' without diagnostic\n",
-                      mod->filename != NULL ? mod->filename : "<input>", fail_phase);
+    if (!ok && !r.had_error && r.err_count == 0u) {
+        const char *filename = r_cur_filename(&r);
+        char msg[MB_DIAG_MSG_CAP];
+        (void)snprintf(msg, sizeof(msg), "aborted in phase '%s' without diagnostic", fail_phase);
+        bool stream = r.diag == NULL ||
+                      (mb_diag_record(r.diag, MB_DIAG_RESOLVE, filename, 0u, 0u, msg) &&
+                       !r.diag->suppress_stream);
+        if (r.err_out != NULL && stream) {
+            (void)fprintf(r.err_out, "%s: resolve error: %s\n", filename, msg);
+        }
     }
+    free(const_types_ok);
+    free(static_types_ok);
     mb_const_env_free(&r.const_env);
     mb_ts_free(&r.ts);
     rvec_free(&r.mods);

@@ -1216,6 +1216,7 @@ static bool collect_mblaze_sources(
 ) {
     static const char *const CORE_SRCS[] = {
         "arena.c",
+        "diag.c",
         "lexer.c",
         "macro.c",
         "clone.c",
