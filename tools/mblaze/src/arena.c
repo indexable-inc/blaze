@@ -43,6 +43,9 @@ bool mb_str_eq(MbStr a, MbStr b) {
     if (a.ptr == NULL || b.ptr == NULL) {
         return false;
     }
+    if (a.ptr == b.ptr) {
+        return true;
+    }
     return memcmp(a.ptr, b.ptr, a.len) == 0;
 }
 
@@ -80,7 +83,7 @@ static MbArenaChunk *mb_arena_new_chunk(size_t cap) {
     return chunk;
 }
 
-void *mb_arena_alloc(MbArena *arena, size_t size, size_t align) {
+static void *mb_arena_alloc_raw(MbArena *arena, size_t size, size_t align) {
     size_t eff_align;
     size_t mask;
     size_t aligned_used;
@@ -104,7 +107,6 @@ void *mb_arena_alloc(MbArena *arena, size_t size, size_t align) {
             aligned_used = (cur->used + mask) & ~mask;
             if (size <= cur->cap && aligned_used <= cur->cap - size) {
                 result = (void *)(cur->data + aligned_used);
-                memset(result, 0, size);
                 cur->used = aligned_used + size;
                 return result;
             }
@@ -127,11 +129,16 @@ void *mb_arena_alloc(MbArena *arena, size_t size, size_t align) {
             chunk->next = arena->head;
             arena->head = chunk;
             result = (void *)chunk->data;
-            memset(result, 0, size);
             chunk->used = size;
             return result;
         }
     }
+}
+
+void *mb_arena_alloc(MbArena *arena, size_t size, size_t align) {
+    void *result = mb_arena_alloc_raw(arena, size, align);
+    memset(result, 0, size == 0u ? 1u : size);
+    return result;
 }
 
 void *mb_arena_alloc_array(MbArena *arena, size_t count, size_t elem_size, size_t align) {
@@ -149,9 +156,13 @@ char *mb_arena_strdup(MbArena *arena, MbStr s) {
     if (s.len == SIZE_MAX) {
         mb_arena_fatal("string length overflow");
     }
-    dst = (char *)mb_arena_alloc(arena, s.len + 1u, 1u);
-    if (s.len > 0u && s.ptr != NULL) {
-        memcpy(dst, s.ptr, s.len);
+    dst = (char *)mb_arena_alloc_raw(arena, s.len + 1u, 1u);
+    if (s.len > 0u) {
+        if (s.ptr != NULL) {
+            memcpy(dst, s.ptr, s.len);
+        } else {
+            memset(dst, 0, s.len);
+        }
     }
     dst[s.len] = '\0';
     return dst;

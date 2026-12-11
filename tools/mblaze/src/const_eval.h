@@ -233,6 +233,14 @@ typedef struct MbConstLocal {
     size_t scope_depth;
 } MbConstLocal;
 
+typedef struct MbConstIndexSlot MbConstIndexSlot;
+
+typedef struct {
+    MbConstIndexSlot *slots;
+    size_t count;
+    size_t cap;
+} MbConstIndex;
+
 typedef struct MbConstEnv {
     MbArena *arena;
     FILE *err_out;
@@ -257,21 +265,26 @@ typedef struct MbConstEnv {
     MbConstItemRec *consts;
     size_t const_count;
     size_t const_cap;
+    MbConstIndex const_idx;
 
     /* Registered const fns & inherent const methods */
     MbConstFnRec *fns;
     size_t fn_count;
     size_t fn_cap;
+    MbConstIndex fn_idx;
+    uint32_t *fn_next;
 
     /* Registered struct / enum definitions */
     MbConstTypeDefRec *type_defs;
     size_t type_def_count;
     size_t type_def_cap;
+    MbConstIndex type_def_idx;
 
     /* Registered / computed concrete layouts */
     MbTypeLayout *layouts;
     size_t layout_count;
     size_t layout_cap;
+    MbConstIndex layout_idx;
 
     /* Active generic substitution frames (type + const generic parameters) */
     MbConstGenericFrame *generic_frames;
