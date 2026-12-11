@@ -5,12 +5,13 @@ import BlazeSemantics.TransVal
 import BlazeSemantics.X86_64
 import BlazeSemantics.X86TransVal
 import BlazeSemantics.WasmGpu
+import BlazeSemantics.NllSoundness
 
 /-!
 # BlazeSemantics.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal, X86_64, X86TransVal, WasmGpu}`.
+`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal, X86_64, X86TransVal, WasmGpu, NllSoundness}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -138,3 +139,32 @@ cd lean && lake env lean BlazeSemantics/Axioms.lean
 #print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_disjoint_writes
 #print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_race_free
 #print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_concrete_output
+
+-- Rust NLL / Polonius CFG borrow checking soundness & hierarchical place-path disjointness
+#print axioms BlazeSemantics.NllSoundness.placesDisjoint_sound
+#print axioms BlazeSemantics.NllSoundness.struct_fields_disjoint
+#print axioms BlazeSemantics.NllSoundness.struct_fields_0_1_disjoint
+#print axioms BlazeSemantics.NllSoundness.canonicalLayout_exists
+#print axioms BlazeSemantics.NllSoundness.isAncestorBool_sound
+#print axioms BlazeSemantics.NllSoundness.IsAncestor.filter_preserved
+#print axioms BlazeSemantics.NllSoundness.stmtSafe_preserves_consistent
+#print axioms BlazeSemantics.NllSoundness.checkStmtAbs_sound
+#print axioms BlazeSemantics.NllSoundness.checkAndStepBlock_sound
+#print axioms BlazeSemantics.NllSoundness.checkTerminator_sound
+#print axioms BlazeSemantics.NllSoundness.checkNll_sound
+#print axioms BlazeSemantics.NllSoundness.checkNll_no_mut_aliasing
+#print axioms BlazeSemantics.NllSoundness.checkNll_no_dangling_return
+#print axioms BlazeSemantics.NllSoundness.checkNll_no_drop_while_borrowed
+#print axioms BlazeSemantics.NllSoundness.disjoint_field_borrows_safe
+#print axioms BlazeSemantics.NllSoundness.two_phase_borrow_sound
+#print axioms BlazeSemantics.NllSoundness.polonius_conditional_return_safe
+#print axioms BlazeSemantics.NllSoundness.valid_loop_safe
+#print axioms BlazeSemantics.NllSoundness.disjoint_reborrow_stack_safe
+#print axioms BlazeSemantics.NllSoundness.use_after_move_rejected
+#print axioms BlazeSemantics.NllSoundness.write_while_shared_borrowed_rejected
+#print axioms BlazeSemantics.NllSoundness.dangling_return_rejected
+#print axioms BlazeSemantics.NllSoundness.drop_while_borrowed_rejected
+#print axioms BlazeSemantics.NllSoundness.reborrow_parent_ended_early_rejected
+#print axioms BlazeSemantics.NllSoundness.two_phase_write_while_reserved_rejected
+#print axioms BlazeSemantics.NllSoundness.overlapping_sibling_reborrow_rejected
+#print axioms BlazeSemantics.NllSoundness.use_after_drop_rejected

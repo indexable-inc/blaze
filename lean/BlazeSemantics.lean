@@ -5,6 +5,7 @@ import BlazeSemantics.TransVal
 import BlazeSemantics.X86_64
 import BlazeSemantics.X86TransVal
 import BlazeSemantics.WasmGpu
+import BlazeSemantics.NllSoundness
 
 /-!
 # BlazeSemantics — End-to-End Formal Semantics & Verified Optimizer Foundation
@@ -43,7 +44,15 @@ translation validation:
   ownership (`GpuDisjointWrites`), and certified race-free `AIR → GPU` validator
   (`validateGpuLowering_sound`, `validateGpuLowering_race_free`, `execGpuMultiPhase_race_free`)
   with concrete `decide`-verified raw WASM bytecode and 4-lane GPU kernel proofs.
-- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 99 master theorems rest
+- `BlazeSemantics.NllSoundness`: Formal Lean 4 DTT soundness of full Rust NLL / Polonius CFG
+  borrow checking: hierarchical `Place` paths and raw-address disjointness (`placesDisjoint_sound`,
+  `struct_fields_0_1_disjoint`, constructive `canonicalLayout`), arbitrary CFGs with loop
+  back-edges, two-phase borrows, and reborrow stacks, executable bounded RPO dataflow fixpoint
+  checker (`checkNll`), master soundness theorem (`checkNll_sound : ∀ cfg, checkNll cfg = true →
+  CfgMemSafe cfg`), `disjoint_field_borrows_safe`, `two_phase_borrow_sound`, and `decide`-verified
+  Polonius Problem Case #3 (`polonius_conditional_return_safe`) plus loop/overlap/move/drop/dangling
+  conflict rejections.
+- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 126 master theorems rest
   solely on standard Lean 4 kernel axioms (`propext`, `Classical.choice`, `Quot.sound`) with
   zero `sorry` and zero `Lean.ofReduceBool`.
 -/
