@@ -193,7 +193,7 @@ case "$1" in
     else
       export BLAZE_CORES=all
     fi
-    for target in "${cli_targets[@]}"; do
+    for target in "${targets_arr[@]}"; do
       bounded 600 "$compiler" warm-toolchain --target "$target" --stats
     done
     # Give each target the same time budget it had in a dedicated invocation.
