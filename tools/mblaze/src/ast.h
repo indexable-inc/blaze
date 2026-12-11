@@ -81,9 +81,15 @@ typedef struct MbPathRef {
     MbSpan span;
 } MbPathRef;
 
+typedef struct MbTraitBound {
+    MbPathRef path;
+    MbType **type_args;
+    size_t type_arg_count;
+} MbTraitBound;
+
 typedef struct MbGenericParam {
     MbStr name;
-    MbPathRef *bounds;
+    MbTraitBound *bounds;
     size_t bound_count;
     bool is_const;
     MbType *const_ty;
@@ -257,6 +263,12 @@ typedef enum MbRtMethodKind {
     MB_RT_BUMP_ALLOC_U32,
     MB_RT_BUMP_ALLOC_U64,
     MB_RT_BUMP_ALLOC_I64,
+    MB_RT_GLOBAL_ALLOCATE,
+    MB_RT_GLOBAL_ALLOCATE_ZEROED,
+    MB_RT_GLOBAL_DEALLOCATE,
+    MB_RT_GLOBAL_GROW,
+    MB_RT_GLOBAL_GROW_ZEROED,
+    MB_RT_GLOBAL_SHRINK,
     MB_RT_BUMP_USED,
     MB_RT_BUMP_FREE,
     MB_RT_PTR_IS_NULL,
@@ -283,6 +295,12 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_SORT_BY_KEY,
     MB_RT_FLATTEN_MAX_BY_KEY,
     MB_RT_MEM_OFFSET_OF,
+    MB_RT_REFLECT_ID,
+    MB_RT_REFLECT_VARIANTS,
+    MB_RT_REFLECT_FIELDS,
+    MB_RT_REFLECT_FIELD,
+    MB_RT_REFLECT_OFFSET,
+    MB_RT_REFLECT_FIELD_ID,
     MB_RT_MEM_SWAP,
     MB_RT_MEM_REPLACE,
     MB_RT_MEM_FORGET,
@@ -749,6 +767,7 @@ struct MbExpr {
     MbExpr *lhs;
     MbExpr *rhs;
     MbType *cast_ty;
+    MbType *qual_trait_ty; /* explicit trait in `<Type as Trait>::item` */
     uint32_t tuple_idx;
     bool range_inclusive;
 
@@ -896,7 +915,7 @@ typedef struct MbAssocType {
     MbGenericParam *generics;
     size_t generic_count;
     MbType *ty; /* NULL in trait declaration unless defaulted */
-    MbPathRef *bounds;
+    MbTraitBound *bounds;
     size_t bound_count;
     MbSpan span;
 } MbAssocType;
@@ -972,6 +991,7 @@ struct MbItem {
 
     /* Impl / Trait */
     MbPathRef trait_path; /* empty seg_count for inherent impl */
+    MbType *trait_ty;
     MbType *impl_target_ty;
     MbItem **methods;
     size_t method_count;
@@ -991,6 +1011,12 @@ struct MbItem {
     MbUseEntry *use_entries;
     size_t use_entry_count;
 };
+
+typedef struct MbReflectType {
+    uint64_t id;
+    const MbType *ty;
+    const MbItem *definition;
+} MbReflectType;
 
 typedef struct MbModule {
     const char *filename;

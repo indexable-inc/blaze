@@ -821,6 +821,47 @@ typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
 typedef struct MbTypeId { uint64_t hash; } MbTypeId;
 static inline MbTypeId MbTypeId__from_hash(uint64_t h) { MbTypeId t; t.hash = h; return t; }
+typedef struct MbTypeInfoField {
+    size_t offset;
+    MbTypeId type_id;
+} MbTypeInfoField;
+
+typedef struct MbReflectVariant {
+    size_t field_count;
+    const MbTypeInfoField *fields;
+} MbReflectVariant;
+
+typedef struct MbReflectDesc {
+    MbTypeId id;
+    size_t variant_count;
+    size_t field_list_count;
+    const MbReflectVariant *field_lists;
+} MbReflectDesc;
+
+static inline const MbReflectDesc *mb_reflect_lookup(const MbReflectDesc *types, size_t count, MbTypeId id) {
+    size_t i;
+    for (i = 0u; i < count; i += 1u) {
+        if (types[i].id.hash == id.hash) { return &types[i]; }
+    }
+    mblaze_panic("unknown reflected type ID");
+    return NULL;
+}
+
+static inline size_t mb_reflect_variants(const MbReflectDesc *type) {
+    return type->variant_count;
+}
+
+static inline size_t mb_reflect_fields(const MbReflectDesc *type, size_t v) {
+    return v < type->field_list_count ? type->field_lists[v].field_count : 0u;
+}
+
+static inline MbTypeInfoField mb_reflect_field(const MbReflectDesc *type, size_t v, size_t f) {
+    if (f >= mb_reflect_fields(type, v)) {
+        mblaze_panic("reflected field index out of bounds");
+    }
+    return type->field_lists[v].fields[f];
+}
+
 typedef struct MbCStr { const char *ptr; size_t len; } MbCStr;
 static inline const char *MbCStr__as_ptr(MbCStr s) { return s.ptr; }
 typedef struct MbSimdMask { uint64_t bits; } MbSimdMask;
@@ -933,6 +974,16 @@ static inline MbLayout MbLayout__pad_to_align(MbLayout self) {
     out.align = self.align;
     return out;
 }
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+uint8_t *mb_global_allocate(MbLayout layout, bool zero);
+void mb_global_deallocate(uint8_t *ptr, MbLayout layout);
+uint8_t *mb_global_resize(uint8_t *ptr, MbLayout old_layout, MbLayout new_layout, bool zero_tail);
+#ifdef __cplusplus
+}
+#endif
 
 /* -------------------------------------------------------------------------
  * Sequential ISO C99 atomic wrappers (zero C11 <stdatomic.h> dependency)
