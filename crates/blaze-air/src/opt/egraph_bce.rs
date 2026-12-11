@@ -61,6 +61,8 @@ pub const MAX_EXTRACTION_TREEWIDTH: usize = 6;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EgraphBceStats {
     pub egraph_rewrites_applied: u32,
+    /// Number of rewrites applied directly by the Lean-4-verified rule table (`verified_rules.rs`).
+    pub verified_rules_applied: u32,
     pub bce_checks_eliminated: u32,
     /// Number of folds, rewrites, or bounds-check eliminations enabled by dominator-scoped
     /// colored branch/switch facts (`x == c`, `x == y`, bitmasks, `i < len`).
@@ -2208,6 +2210,8 @@ enum RewritePlan {
     /// Replace with `op(old_lhs, const_rhs)` (e.g., `x * 2^k -> x << k`, `x % 2^k -> x & (2^k-1)`,
     /// `(x + c1) + c2 -> x + (c1 + c2)`, `(x << k1) << k2 -> x << (k1 + k2)`).
     BinaryWithConst { op: Op, lhs: u32, rhs_const: u128 },
+    /// Replace with `op(old_lhs, old_rhs)` (e.g., De Morgan `~(~x & ~y) -> x | y`).
+    Binary { op: Op, lhs: u32, rhs: u32 },
     RebasedMem { base: Value, offset: i32 },
     SliceCmp { nonzero: bool, constant_len: Option<u128> },
     SwitchLut(u8),
@@ -2631,6 +2635,73 @@ impl<P: EgraphBcePlantPolicy> crate::rule_data::RuleMatchEnv for EgraphRuleEnv<'
             RewritePlan::BinaryWithConst { op, lhs, rhs_const } => Some((op, lhs, rhs_const)),
             _ => None,
         }
+    }
+}
+
+struct EgraphVerifiedEnv<'v, 'a, P: EgraphBcePlantPolicy> {
+    view: View<'v>,
+    cfg: &'v CfgAnalysis<Alloc<'a>>,
+    colored: &'v ColoredBranchLayer,
+    rel_facts: &'v [RelFact],
+    plans: &'v [RewritePlan],
+    block: u32,
+    inst: usize,
+    _plant: core::marker::PhantomData<P>,
+}
+
+impl<P: EgraphBcePlantPolicy> crate::verified_rules::VerifiedRuleEnv
+    for EgraphVerifiedEnv<'_, '_, P>
+{
+    fn resolve_alias(&self, v: u32) -> u32 {
+        resolve_alias(v, self.plans)
+    }
+
+    fn resolve_const(&self, v: u32) -> (Option<(u128, u32)>, bool) {
+        if let Some(base) = resolve_const(self.view, v, self.plans) {
+            (Some(base), false)
+        } else if let Some(col_c) = self.colored.const_in_color::<P>(self.cfg, self.block, v) {
+            (Some(col_c), true)
+        } else {
+            (None, false)
+        }
+    }
+
+    fn vars_equal(&self, a: u32, b: u32) -> (bool, bool) {
+        if a == b {
+            (true, false)
+        } else if self.colored.vars_equal_in_color::<P>(self.cfg, self.block, a, b) {
+            (true, true)
+        } else {
+            (false, false)
+        }
+    }
+
+    fn match_binary_const(&self, v: u32, expected_op: Op) -> Option<(u32, u128)> {
+        match_binary_const(self.view, v, expected_op, self.plans)
+    }
+
+    fn is_assumed_ult(&self, lhs: u32, rhs: u32) -> (bool, bool) {
+        // `Op::Assume` facts are pushed first in `collect_relational_facts`; cap scan to O(1)
+        // per comparison so unmatched `Ult` ops never incur quadratic work.
+        for f in self.rel_facts.iter().take(64) {
+            if f.cond != IntCond::Ult {
+                continue;
+            }
+            let dom_ok = if f.dom_block == self.block {
+                f.after_inst.is_none_or(|ai| self.inst > ai)
+            } else {
+                self.cfg.dominates(f.dom_block, self.block)
+            };
+            if !dom_ok {
+                continue;
+            }
+            let fl = resolve_alias(f.lhs, self.plans);
+            let fr = resolve_alias(f.rhs, self.plans);
+            if fl == lhs && fr == rhs {
+                return (true, f.from_colored_branch);
+            }
+        }
+        (false, false)
     }
 }
 
@@ -4629,6 +4700,7 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                     }
                 };
 
+                // Constant folding & tag-phi load promotion run before pattern rewrites.
                 match op {
                     Op::Load if slot_fuel != 0 => {
                         if let Some(tag) = slot_tag_load(view, inst, slots.as_slice())
@@ -4662,250 +4734,10 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                         let b = resolve_alias(o.value().0, &plans);
                         let (ca_opt, ca_col) = resolve_c(a, &plans);
                         let (cb_opt, cb_col) = resolve_c(b, &plans);
-                        let ca = ca_opt.map(|(c, _)| c);
-                        let cb = cb_opt.map(|(c, _)| c);
-
-                        if let (Some(va), Some(vb)) = (ca, cb) {
+                        if let (Some((va, _)), Some((vb, _))) = (ca_opt, cb_opt) {
                             if let Some(folded) = fold_binary_int(op, va, vb, width) {
                                 chosen = RewritePlan::ConstInt(folded);
                                 used_color = ca_col || cb_col;
-                            }
-                        } else {
-                            // Canonicalize commutative constant to RHS for clean pattern rules.
-                            let (lhs, rhs, rconst, rconst_col) =
-                                if is_commutative(op) && ca.is_some() && cb.is_none() {
-                                    (b, a, ca, ca_col)
-                                } else {
-                                    (a, b, cb, cb_col)
-                                };
-
-                            // Identities & strength reductions.
-                            match (op, rconst) {
-                                (Op::Add | Op::Sub | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr, Some(0)) => {
-                                    chosen = RewritePlan::Alias(lhs);
-                                    used_color = rconst_col;
-                                }
-                                (Op::Mul | Op::Udiv, Some(1)) => {
-                                    chosen = RewritePlan::Alias(lhs);
-                                    used_color = rconst_col;
-                                }
-                                (Op::Mul | Op::And, Some(0)) => {
-                                    chosen = RewritePlan::ConstInt(0);
-                                    used_color = rconst_col;
-                                }
-                                (Op::Urem, Some(1)) => {
-                                    chosen = RewritePlan::ConstInt(0);
-                                    used_color = rconst_col;
-                                }
-                                (Op::And, Some(c)) if c == wmask => {
-                                    chosen = RewritePlan::Alias(lhs);
-                                    used_color = rconst_col;
-                                }
-                                (Op::Or, Some(c)) if c == wmask => {
-                                    chosen = RewritePlan::ConstInt(wmask);
-                                    used_color = rconst_col;
-                                }
-                                // Strength reduction: `x * 2^k -> x << k`.
-                                (Op::Mul, Some(c)) if c > 1 && c.is_power_of_two() => {
-                                    let k = c.trailing_zeros();
-                                    if k < width {
-                                        chosen = RewritePlan::BinaryWithConst {
-                                            op: Op::Shl,
-                                            lhs,
-                                            rhs_const: u128::from(k),
-                                        };
-                                        used_color = rconst_col;
-                                    }
-                                }
-                                // Strength reduction: `udiv(x, 2^k) -> lshr(x, k)`.
-                                (Op::Udiv, Some(c)) if c > 1 && c.is_power_of_two() => {
-                                    let k = c.trailing_zeros();
-                                    if k < width {
-                                        chosen = RewritePlan::BinaryWithConst {
-                                            op: Op::Lshr,
-                                            lhs,
-                                            rhs_const: u128::from(k),
-                                        };
-                                        used_color = rconst_col;
-                                    }
-                                }
-                                // Strength reduction: `urem(x, 2^k) -> and(x, 2^k - 1)`.
-                                (Op::Urem, Some(c)) if c > 1 && c.is_power_of_two() => {
-                                    chosen = RewritePlan::BinaryWithConst {
-                                        op: Op::And,
-                                        lhs,
-                                        rhs_const: c - 1,
-                                    };
-                                    used_color = rconst_col;
-                                }
-                                // Known-bits redundant mask elimination (base + branch-colored bits).
-                                (Op::And, Some(m)) => {
-                                    let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
-                                    if ((zs[lhs as usize] | m) & wmask) == wmask {
-                                        chosen = RewritePlan::Alias(lhs);
-                                        used_color = rconst_col;
-                                    } else {
-                                        let base_f = ValueFacts {
-                                            zeros: zs[lhs as usize],
-                                            ones: os[lhs as usize],
-                                            umin: umins[lhs as usize],
-                                            umax: umaxs[lhs as usize],
-                                            smin: smins[lhs as usize],
-                                            smax: smaxs[lhs as usize],
-                                        };
-                                        let (cf, c_used) = colored.facts_in_color::<P>(
-                                            cfg, b_u32, lhs, base_f, width,
-                                        );
-                                        if c_used && ((cf.zeros | m) & wmask) == wmask {
-                                            chosen = RewritePlan::Alias(lhs);
-                                            used_color = true;
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-
-                            // Self-operand & color-equivalent variable identities.
-                            if chosen == RewritePlan::Keep {
-                                let same_in_color = lhs != rhs
-                                    && colored.vars_equal_in_color::<P>(cfg, b_u32, lhs, rhs);
-                                if lhs == rhs || same_in_color {
-                                    chosen = match op {
-                                        Op::Sub | Op::Xor => RewritePlan::ConstInt(0),
-                                        Op::And | Op::Or | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
-                                            RewritePlan::Alias(lhs)
-                                        }
-                                        _ => RewritePlan::Keep,
-                                    };
-                                    if chosen != RewritePlan::Keep && same_in_color {
-                                        used_color = true;
-                                    }
-                                }
-                            }
-
-                            // Associative constant reassociation & shift merging.
-                            if chosen == RewritePlan::Keep {
-                                if let Some(c2) = rconst {
-                                    match op {
-                                        Op::Add => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::Add, &plans) {
-                                                let sum = c1.wrapping_add(c2) & wmask;
-                                                chosen = if sum == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Add, lhs: x, rhs_const: sum }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Sub => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::Sub, &plans) {
-                                                let sum = c1.wrapping_add(c2) & wmask;
-                                                chosen = if sum == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Sub, lhs: x, rhs_const: sum }
-                                                };
-                                                used_color = rconst_col;
-                                            } else if let Some((x, c1)) = match_binary_const(view, lhs, Op::Add, &plans) {
-                                                let diff = c1.wrapping_sub(c2) & wmask;
-                                                chosen = if diff == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Add, lhs: x, rhs_const: diff }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Mul => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::Mul, &plans) {
-                                                let prod = c1.wrapping_mul(c2) & wmask;
-                                                chosen = if prod == 0 {
-                                                    RewritePlan::ConstInt(0)
-                                                } else if prod == 1 {
-                                                    RewritePlan::Alias(x)
-                                                } else if prod.is_power_of_two() && prod.trailing_zeros() < width {
-                                                    RewritePlan::BinaryWithConst {
-                                                        op: Op::Shl,
-                                                        lhs: x,
-                                                        rhs_const: u128::from(prod.trailing_zeros()),
-                                                    }
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Mul, lhs: x, rhs_const: prod }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::And => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::And, &plans) {
-                                                let m = (c1 & c2) & wmask;
-                                                chosen = if m == 0 {
-                                                    RewritePlan::ConstInt(0)
-                                                } else if m == wmask {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::And, lhs: x, rhs_const: m }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Or => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::Or, &plans) {
-                                                let m = (c1 | c2) & wmask;
-                                                chosen = if m == wmask {
-                                                    RewritePlan::ConstInt(wmask)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Or, lhs: x, rhs_const: m }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Xor => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, Op::Xor, &plans) {
-                                                let m = (c1 ^ c2) & wmask;
-                                                chosen = if m == 0 {
-                                                    RewritePlan::Alias(x)
-                                                } else {
-                                                    RewritePlan::BinaryWithConst { op: Op::Xor, lhs: x, rhs_const: m }
-                                                };
-                                                used_color = rconst_col;
-                                            }
-                                        }
-                                        Op::Shl | Op::Lshr => {
-                                            if let Some((x, c1)) = match_binary_const(view, lhs, op, &plans) {
-                                                if c1 < u128::from(width)
-                                                    && c2 < u128::from(width)
-                                                    && c1 + c2 < u128::from(width)
-                                                {
-                                                    chosen = RewritePlan::BinaryWithConst {
-                                                        op,
-                                                        lhs: x,
-                                                        rhs_const: c1 + c2,
-                                                    };
-                                                    used_color = rconst_col;
-                                                }
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-
-                        // Hashcons / GVN lookup in bounded AEGraph.
-                        if chosen == RewritePlan::Keep && is_pure_egraph_op(op) {
-                            if let Some(rep) = egraph.intern(
-                                op,
-                                ty,
-                                a,
-                                b,
-                                NONE_U32,
-                                inst as u32,
-                                cfg,
-                                &block_of,
-                                alloc,
-                            ) {
-                                chosen = RewritePlan::Alias(rep);
                             }
                         }
                     }
@@ -4945,23 +4777,6 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                             }
                         }
                     }
-                    Op::Select => {
-                        let c = resolve_alias(o.value().0, &plans);
-                        let a = resolve_alias(o.value().0, &plans);
-                        let b = resolve_alias(o.value().0, &plans);
-                        if a == b {
-                            chosen = RewritePlan::Alias(a);
-                        } else if colored.vars_equal_in_color::<P>(cfg, b_u32, a, b) {
-                            chosen = RewritePlan::Alias(a);
-                            used_color = true;
-                        } else {
-                            let (cc_opt, cc_col) = resolve_c(c, &plans);
-                            if let Some((cv, _)) = cc_opt {
-                                chosen = RewritePlan::Alias(if cv != 0 { a } else { b });
-                                used_color = cc_col;
-                            }
-                        }
-                    }
                     Op::Icmp => {
                         let cond = o.int_cond();
                         let a = resolve_alias(o.value().0, &plans);
@@ -4976,25 +4791,296 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                                     cond, va, vb, cmp_w,
                                 )));
                                 used_color = ca_col || cb_col;
-                            } else if let Some((res, col_hit)) = prove_icmp_at::<P>(
-                                cfg,
-                                &facts_soa,
-                                &rel_facts,
-                                &colored,
-                                &mut rel_fuel,
-                                b_u32,
-                                inst,
-                                cond,
-                                a,
-                                b,
-                                cmp_w,
-                            ) {
-                                chosen = RewritePlan::ConstInt(u128::from(res));
-                                used_color = col_hit;
                             }
                         }
                     }
                     _ => {}
+                }
+
+                // Unified Lean-4-verified rewrite table (30 rules from `BlazeSemantics.RewriteVerify.verifiedRules`).
+                if chosen == RewritePlan::Keep {
+                    let verified_env = EgraphVerifiedEnv::<P> {
+                        view,
+                        cfg,
+                        colored: &colored,
+                        rel_facts: rel_facts.as_slice(),
+                        plans: &plans,
+                        block: b_u32,
+                        inst,
+                        _plant: core::marker::PhantomData,
+                    };
+                    if let Some(hit) =
+                        crate::verified_rules::apply_verified_rules(view, inst, &verified_env)
+                    {
+                        chosen = match hit.action {
+                            crate::verified_rules::VerifiedRewriteAction::Alias(v) => {
+                                RewritePlan::Alias(v)
+                            }
+                            crate::verified_rules::VerifiedRewriteAction::ConstInt(c) => {
+                                RewritePlan::ConstInt(c)
+                            }
+                            crate::verified_rules::VerifiedRewriteAction::BinaryWithConst {
+                                op,
+                                lhs,
+                                rhs_const,
+                            } => RewritePlan::BinaryWithConst { op, lhs, rhs_const },
+                            crate::verified_rules::VerifiedRewriteAction::Binary {
+                                op,
+                                lhs,
+                                rhs,
+                            } => RewritePlan::Binary { op, lhs, rhs },
+                        };
+                        used_color |= hit.used_color;
+                        stats.verified_rules_applied =
+                            stats.verified_rules_applied.saturating_add(1);
+                    }
+                }
+
+                // Remaining non-duplicate identities, known-bits masks, Icmp prover, and GVN.
+                if chosen == RewritePlan::Keep {
+                    let mut o = view.operands(inst);
+                    match op {
+                        Op::Add
+                        | Op::Sub
+                        | Op::Mul
+                        | Op::Udiv
+                        | Op::Sdiv
+                        | Op::Urem
+                        | Op::Srem
+                        | Op::And
+                        | Op::Or
+                        | Op::Xor
+                        | Op::Shl
+                        | Op::Lshr
+                        | Op::Ashr
+                        | Op::Umin
+                        | Op::Umax
+                        | Op::Smin
+                        | Op::Smax => {
+                            let a = resolve_alias(o.value().0, &plans);
+                            let b = resolve_alias(o.value().0, &plans);
+                            let (ca_opt, ca_col) = resolve_c(a, &plans);
+                            let (cb_opt, cb_col) = resolve_c(b, &plans);
+                            let ca = ca_opt.map(|(c, _)| c);
+                            let cb = cb_opt.map(|(c, _)| c);
+
+                            let (lhs, rhs, rconst, rconst_col) =
+                                if is_commutative(op) && ca.is_some() && cb.is_none() {
+                                    (b, a, ca, ca_col)
+                                } else {
+                                    (a, b, cb, cb_col)
+                                };
+
+                            // Identities outside the 30-rule Lean table + known-bits mask elim.
+                            match (op, rconst) {
+                                (Op::Or | Op::Shl | Op::Lshr | Op::Ashr, Some(0)) => {
+                                    chosen = RewritePlan::Alias(lhs);
+                                    used_color = rconst_col;
+                                }
+                                (Op::Udiv, Some(1)) => {
+                                    chosen = RewritePlan::Alias(lhs);
+                                    used_color = rconst_col;
+                                }
+                                (Op::Urem, Some(1)) => {
+                                    chosen = RewritePlan::ConstInt(0);
+                                    used_color = rconst_col;
+                                }
+                                (Op::And, Some(c)) if c == wmask => {
+                                    chosen = RewritePlan::Alias(lhs);
+                                    used_color = rconst_col;
+                                }
+                                (Op::And, Some(m)) => {
+                                    let (zs, os, umins, umaxs, smins, smaxs) = facts_soa.columns();
+                                    if ((zs[lhs as usize] | m) & wmask) == wmask {
+                                        chosen = RewritePlan::Alias(lhs);
+                                        used_color = rconst_col;
+                                    } else {
+                                        let base_f = ValueFacts {
+                                            zeros: zs[lhs as usize],
+                                            ones: os[lhs as usize],
+                                            umin: umins[lhs as usize],
+                                            umax: umaxs[lhs as usize],
+                                            smin: smins[lhs as usize],
+                                            smax: smaxs[lhs as usize],
+                                        };
+                                        let (cf, c_used) = colored.facts_in_color::<P>(
+                                            cfg, b_u32, lhs, base_f, width,
+                                        );
+                                        if c_used && ((cf.zeros | m) & wmask) == wmask {
+                                            chosen = RewritePlan::Alias(lhs);
+                                            used_color = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+
+                            // Min/max self-operand identities (not in the 30-rule Lean table).
+                            if chosen == RewritePlan::Keep
+                                && matches!(op, Op::Umin | Op::Umax | Op::Smin | Op::Smax)
+                            {
+                                let same_in_color = lhs != rhs
+                                    && colored.vars_equal_in_color::<P>(cfg, b_u32, lhs, rhs);
+                                if lhs == rhs || same_in_color {
+                                    chosen = RewritePlan::Alias(lhs);
+                                    if same_in_color {
+                                        used_color = true;
+                                    }
+                                }
+                            }
+
+                            // Constant reassociations outside the 30-rule Lean table.
+                            if chosen == RewritePlan::Keep {
+                                if let Some(c2) = rconst {
+                                    match op {
+                                        Op::Sub => {
+                                            if let Some((x, c1)) =
+                                                match_binary_const(view, lhs, Op::Add, &plans)
+                                            {
+                                                let diff = c1.wrapping_sub(c2) & wmask;
+                                                chosen = if diff == 0 {
+                                                    RewritePlan::Alias(x)
+                                                } else {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::Add,
+                                                        lhs: x,
+                                                        rhs_const: diff,
+                                                    }
+                                                };
+                                                used_color = rconst_col;
+                                            }
+                                        }
+                                        Op::Mul => {
+                                            if let Some((x, c1)) =
+                                                match_binary_const(view, lhs, Op::Mul, &plans)
+                                            {
+                                                let prod = c1.wrapping_mul(c2) & wmask;
+                                                chosen = if prod == 0 {
+                                                    RewritePlan::ConstInt(0)
+                                                } else if prod == 1 {
+                                                    RewritePlan::Alias(x)
+                                                } else if prod.is_power_of_two()
+                                                    && prod.trailing_zeros() < width
+                                                {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::Shl,
+                                                        lhs: x,
+                                                        rhs_const: u128::from(
+                                                            prod.trailing_zeros(),
+                                                        ),
+                                                    }
+                                                } else {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::Mul,
+                                                        lhs: x,
+                                                        rhs_const: prod,
+                                                    }
+                                                };
+                                                used_color = rconst_col;
+                                            }
+                                        }
+                                        Op::And => {
+                                            if let Some((x, c1)) =
+                                                match_binary_const(view, lhs, Op::And, &plans)
+                                            {
+                                                let m = (c1 & c2) & wmask;
+                                                chosen = if m == 0 {
+                                                    RewritePlan::ConstInt(0)
+                                                } else if m == wmask {
+                                                    RewritePlan::Alias(x)
+                                                } else {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::And,
+                                                        lhs: x,
+                                                        rhs_const: m,
+                                                    }
+                                                };
+                                                used_color = rconst_col;
+                                            }
+                                        }
+                                        Op::Or => {
+                                            if let Some((x, c1)) =
+                                                match_binary_const(view, lhs, Op::Or, &plans)
+                                            {
+                                                let m = (c1 | c2) & wmask;
+                                                chosen = if m == wmask {
+                                                    RewritePlan::ConstInt(wmask)
+                                                } else {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::Or,
+                                                        lhs: x,
+                                                        rhs_const: m,
+                                                    }
+                                                };
+                                                used_color = rconst_col;
+                                            }
+                                        }
+                                        Op::Xor => {
+                                            if let Some((x, c1)) =
+                                                match_binary_const(view, lhs, Op::Xor, &plans)
+                                            {
+                                                let m = (c1 ^ c2) & wmask;
+                                                chosen = if m == 0 {
+                                                    RewritePlan::Alias(x)
+                                                } else {
+                                                    RewritePlan::BinaryWithConst {
+                                                        op: Op::Xor,
+                                                        lhs: x,
+                                                        rhs_const: m,
+                                                    }
+                                                };
+                                                used_color = rconst_col;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+
+                            // Hashcons / GVN lookup in bounded AEGraph.
+                            if chosen == RewritePlan::Keep && is_pure_egraph_op(op) {
+                                if let Some(rep) = egraph.intern(
+                                    op,
+                                    ty,
+                                    a,
+                                    b,
+                                    NONE_U32,
+                                    inst as u32,
+                                    cfg,
+                                    &block_of,
+                                    alloc,
+                                ) {
+                                    chosen = RewritePlan::Alias(rep);
+                                }
+                            }
+                        }
+                        Op::Icmp => {
+                            let cond = o.int_cond();
+                            let a = resolve_alias(o.value().0, &plans);
+                            let b = resolve_alias(o.value().0, &plans);
+                            let a_ty = view.ty(Value(a));
+                            if a_ty.is_scalar() && a_ty.is_int() {
+                                let cmp_w = a_ty.bits(view.head.ptr_bits);
+                                if let Some((res, col_hit)) = prove_icmp_at::<P>(
+                                    cfg,
+                                    &facts_soa,
+                                    &rel_facts,
+                                    &colored,
+                                    &mut rel_fuel,
+                                    b_u32,
+                                    inst,
+                                    cond,
+                                    a,
+                                    b,
+                                    cmp_w,
+                                ) {
+                                    chosen = RewritePlan::ConstInt(u128::from(res));
+                                    used_color = col_hit;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
 
                 // Declarative zero-TCB verified DataRules (`crates/blaze-air/src/rules.blzrules`).
@@ -5361,6 +5447,32 @@ pub(crate) fn optimize_egraph_and_bce_with_policy<'a, P: EgraphBcePlantPolicy>(
                     if lhs_mapped == NONE_U32 {
                         with alloc = alloc {
                             val_fixups.push((FixupSite::Extra(extra_pos), rl));
+                        }
+                    }
+                    val_map[inst] = v.0;
+                }
+                RewritePlan::Binary { op, lhs, rhs } => {
+                    let rl = resolve_alias(lhs, &plans);
+                    let rr = resolve_alias(rhs, &plans);
+                    let lhs_mapped = val_map[rl as usize];
+                    let rhs_mapped = val_map[rr as usize];
+                    let extra_pos = writer.func.extra.len();
+                    let v = writer.binary(
+                        op,
+                        Flags::NONE,
+                        ty,
+                        Value(lhs_mapped),
+                        Value(rhs_mapped),
+                        loc,
+                    );
+                    if lhs_mapped == NONE_U32 {
+                        with alloc = alloc {
+                            val_fixups.push((FixupSite::Extra(extra_pos), rl));
+                        }
+                    }
+                    if rhs_mapped == NONE_U32 {
+                        with alloc = alloc {
+                            val_fixups.push((FixupSite::Extra(extra_pos + 1), rr));
                         }
                     }
                     val_map[inst] = v.0;

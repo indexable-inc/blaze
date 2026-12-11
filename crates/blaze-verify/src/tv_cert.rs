@@ -1,0 +1,1455 @@
+//! Zero-TCB Lean 4 Translation-Validation certificate emitter (`BlazeSemantics.TransVal`)
+//! and verified contract-to-`Op::Assume` proof-hint lowering for `blaze-air`'s BCE/DCE passes.
+//!
+//! - `#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]` — zero heap allocations,
+//!   zero recursion, deterministic BLAKE3 certificate digests, and loud typed errors (Rule 3).
+//! - [`emit_transval_cert`]: emits deterministic Lean 4 `BlazeSemantics.TransVal` certificates
+//!   capturing `(before_air, after_air, aarch64_words, reg_map)` and referencing
+//!   `BlazeSemantics.TransVal.validateAirPass_sound` &
+//!   `BlazeSemantics.TransVal.validateLowering_raw_words_sound`.
+//! - [`lower_contract_to_assume_hints`] / [`verify_contract_and_lower_assumes`]: lowers
+//!   verified `requires`/`ensures` contracts gated by unforgeable [`AssumeWitness`] tokens
+//!   (Rule 74 `verify-once`) into canonical `Op::Assume` proof hints for `blaze-air`'s
+//!   `egraph_bce` bounds-check and dead-branch elimination passes.
+
+#![blaze::sans_io]
+
+use core::fmt::{self, Write};
+
+use blaze_own::{Alloc, BrandedAlloc};
+
+use crate::ir::{
+    CmpOp, Expr, ExprId, FnContract, IntSort, Pred, PredId, VarId, VerifyError, VerifyIr,
+};
+use crate::solver::{AssumeWitness, ProofDigest, Verdict, verify_contract};
+
+const DOMAIN_TV_CERT_DIGEST: &str = "blaze-verify v1 transval-cert";
+const MAX_EMIT_STACK: usize = 128;
+const MAX_PRED_STACK: usize = 128;
+const MAX_AARCH64_GPR: u8 = 30;
+const DEFAULT_FALLBACK_REG: u8 = 10;
+
+/// Content-addressed BLAKE3 digest uniquely identifying one emitted translation-validation
+/// certificate `(fn_name, before_air, after_air, aarch64_words, reg_map, live_in, ret_reg)`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct TvCertDigest(pub [u8; 32]);
+
+impl TvCertDigest {
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+/// Integer width matching `BlazeSemantics.Air.Width`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum TvWidth {
+    W8 = 0,
+    W16 = 1,
+    W32 = 2,
+    W64 = 3,
+}
+
+impl TvWidth {
+    #[inline]
+    pub const fn lean_ctor(self) -> &'static str {
+        match self {
+            Self::W8 => ".w8",
+            Self::W16 => ".w16",
+            Self::W32 => ".w32",
+            Self::W64 => ".w64",
+        }
+    }
+}
+
+/// Integer comparison predicate matching `BlazeLir.IntCond` and `BlazeSemantics.Air`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum TvIntCond {
+    Eq = 0,
+    Ne = 1,
+    Ult = 2,
+    Ule = 3,
+    Ugt = 4,
+    Uge = 5,
+    Slt = 6,
+    Sle = 7,
+    Sgt = 8,
+    Sge = 9,
+}
+
+impl TvIntCond {
+    #[inline]
+    pub const fn lean_ctor(self) -> &'static str {
+        match self {
+            Self::Eq => ".eq",
+            Self::Ne => ".ne",
+            Self::Ult => ".ult",
+            Self::Ule => ".ule",
+            Self::Ugt => ".ugt",
+            Self::Uge => ".uge",
+            Self::Slt => ".slt",
+            Self::Sle => ".sle",
+            Self::Sgt => ".sgt",
+            Self::Sge => ".sge",
+        }
+    }
+
+    #[inline]
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Ult => Self::Ugt,
+            Self::Ule => Self::Uge,
+            Self::Ugt => Self::Ult,
+            Self::Uge => Self::Ule,
+            Self::Slt => Self::Sgt,
+            Self::Sle => Self::Sge,
+            Self::Sgt => Self::Slt,
+            Self::Sge => Self::Sle,
+        }
+    }
+}
+
+/// Unary AIR operator matching `BlazeSemantics.Air.UnOp`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TvUnOp {
+    Not,
+    Neg,
+    Zext(TvWidth),
+    Trunc(TvWidth),
+}
+
+/// Binary AIR operator matching `BlazeSemantics.Air.BinOp`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum TvBinOp {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Udiv = 3,
+    Urem = 4,
+    And = 5,
+    Or = 6,
+    Xor = 7,
+    Shl = 8,
+    Lshr = 9,
+    Ashr = 10,
+    AddNuw = 11,
+    SubNuw = 12,
+}
+
+impl TvBinOp {
+    #[inline]
+    pub const fn lean_ctor(self) -> &'static str {
+        match self {
+            Self::Add => ".add",
+            Self::Sub => ".sub",
+            Self::Mul => ".mul",
+            Self::Udiv => ".udiv",
+            Self::Urem => ".urem",
+            Self::And => ".and",
+            Self::Or => ".or",
+            Self::Xor => ".xor",
+            Self::Shl => ".shl",
+            Self::Lshr => ".lshr",
+            Self::Ashr => ".ashr",
+            Self::AddNuw => ".addNuw",
+            Self::SubNuw => ".subNuw",
+        }
+    }
+}
+
+/// Dense typed handle into a [`TvAirBlock::exprs`] arena slice.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(transparent)]
+pub struct TvExprId(pub u32);
+
+/// Flat-arena expression node matching `BlazeSemantics.Air.AirExpr`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TvExprNode {
+    Var(u32),
+    Const(u64),
+    UnOp { op: TvUnOp, arg: TvExprId },
+    BinOp { op: TvBinOp, lhs: TvExprId, rhs: TvExprId },
+    Cmp { cond: TvIntCond, lhs: TvExprId, rhs: TvExprId },
+    Select { cond: TvExprId, true_val: TvExprId, false_val: TvExprId },
+    Assume { cond: TvExprId, body: TvExprId },
+}
+
+/// Straight-line AIR instruction matching `BlazeSemantics.Air.AirInst`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TvAirInst {
+    Assign { dst: u32, rhs: TvExprId },
+    Load64 { dst: u32, addr: TvExprId },
+    Store64 { addr: TvExprId, val: TvExprId },
+    Assume { cond: TvExprId },
+    CheckedBounds { idx: TvExprId, len: TvExprId },
+}
+
+/// Basic-block terminator matching `BlazeSemantics.Air.AirTerm`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum TvAirTerm {
+    Ret(TvExprId),
+    Jmp(u32),
+    Br { cond: TvExprId, then_blk: u32, else_blk: u32 },
+}
+
+/// Flat-arena AIR basic block matching `BlazeSemantics.Air.AirBlock`.
+#[derive(Clone, Copy, Debug)]
+pub struct TvAirBlock<'a> {
+    pub exprs: &'a [TvExprNode],
+    pub insts: &'a [TvAirInst],
+    pub term: TvAirTerm,
+}
+
+/// Single SSA-value-to-AArch64-GPR binding (`ValId -> Reg`, `reg <= 30`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct RegMapEntry {
+    pub val_id: u32,
+    pub reg: u8,
+}
+
+/// Complete translation-validation certificate payload exported to `BlazeSemantics.TransVal`.
+#[derive(Clone, Copy, Debug)]
+pub struct TvCertificate<'a> {
+    pub fn_name: &'a str,
+    pub before_air: TvAirBlock<'a>,
+    pub after_air: TvAirBlock<'a>,
+    pub aarch64_words: &'a [u32],
+    pub reg_map: &'a [RegMapEntry],
+    pub live_in: &'a [u32],
+    pub ret_reg: u8,
+    pub proof_digest: Option<ProofDigest>,
+}
+
+/// Deterministic emission summary returned by [`emit_transval_cert`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct TvCertReport {
+    pub digest: TvCertDigest,
+    pub bytes_written: usize,
+    pub before_inst_count: usize,
+    pub after_inst_count: usize,
+    pub aarch64_word_count: usize,
+}
+
+/// Typed error returned by translation-validation certificate emission or contract lowering.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TvCertError {
+    InvalidFnName,
+    InvalidExprId { id: TvExprId, count: usize },
+    CyclicExprDag { id: TvExprId },
+    InvalidRegister { reg: u8 },
+    DuplicateRegMapVal { val_id: u32 },
+    ExprDepthExceeded { limit: usize },
+    BufferLimitExceeded { limit: usize },
+    HintBufferTooSmall { limit: usize },
+    ExprBufferTooSmall { limit: usize },
+    WriteFailed,
+    StepBudgetExhausted { used: u32, limit: u32 },
+    IrError(VerifyError),
+}
+
+impl fmt::Display for TvCertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl From<VerifyError> for TvCertError {
+    fn from(err: VerifyError) -> Self {
+        Self::IrError(err)
+    }
+}
+
+struct BoundedWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: usize,
+    max_bytes: usize,
+    overflowed: bool,
+}
+
+impl<'a, W: Write> BoundedWriter<'a, W> {
+    #[inline]
+    fn new(inner: &'a mut W, max_bytes: usize) -> Self {
+        Self { inner, written: 0, max_bytes, overflowed: false }
+    }
+
+    #[inline]
+    fn finish(self) -> Result<usize, TvCertError> {
+        if self.overflowed {
+            Err(TvCertError::BufferLimitExceeded { limit: self.max_bytes })
+        } else {
+            Ok(self.written)
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedWriter<'_, W> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let next = self.written.saturating_add(s.len());
+        if next > self.max_bytes {
+            self.overflowed = true;
+            return Err(fmt::Error);
+        }
+        self.inner.write_str(s)?;
+        self.written = next;
+        Ok(())
+    }
+}
+
+fn validate_fn_name(name: &str) -> Result<(), TvCertError> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return Err(TvCertError::InvalidFnName);
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(TvCertError::InvalidFnName);
+    }
+    for &b in &bytes[1..] {
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(TvCertError::InvalidFnName);
+        }
+    }
+    Ok(())
+}
+
+fn validate_block(block: &TvAirBlock<'_>) -> Result<(), TvCertError> {
+    let count = block.exprs.len();
+    // Enforce strict topological ordering (child index < parent index) to guarantee acyclicity
+    // with zero recursion and O(N) single-pass validation.
+    for (idx, node) in block.exprs.iter().enumerate() {
+        let check_child = |child: TvExprId| -> Result<(), TvCertError> {
+            let ci = child.0 as usize;
+            if ci >= count {
+                return Err(TvCertError::InvalidExprId { id: child, count });
+            }
+            if ci >= idx {
+                return Err(TvCertError::CyclicExprDag { id: child });
+            }
+            Ok(())
+        };
+        match *node {
+            TvExprNode::Var(_) | TvExprNode::Const(_) => {}
+            TvExprNode::UnOp { arg, .. } => check_child(arg)?,
+            TvExprNode::BinOp { lhs, rhs, .. } | TvExprNode::Cmp { lhs, rhs, .. } => {
+                check_child(lhs)?;
+                check_child(rhs)?;
+            }
+            TvExprNode::Select { cond, true_val, false_val } => {
+                check_child(cond)?;
+                check_child(true_val)?;
+                check_child(false_val)?;
+            }
+            TvExprNode::Assume { cond, body } => {
+                check_child(cond)?;
+                check_child(body)?;
+            }
+        }
+    }
+    let check_ref = |id: TvExprId| -> Result<(), TvCertError> {
+        if (id.0 as usize) >= count {
+            Err(TvCertError::InvalidExprId { id, count })
+        } else {
+            Ok(())
+        }
+    };
+    for inst in block.insts {
+        match *inst {
+            TvAirInst::Assign { rhs, .. } => check_ref(rhs)?,
+            TvAirInst::Load64 { addr, .. } => check_ref(addr)?,
+            TvAirInst::Store64 { addr, val } => {
+                check_ref(addr)?;
+                check_ref(val)?;
+            }
+            TvAirInst::Assume { cond } => check_ref(cond)?,
+            TvAirInst::CheckedBounds { idx, len } => {
+                check_ref(idx)?;
+                check_ref(len)?;
+            }
+        }
+    }
+    match block.term {
+        TvAirTerm::Ret(v) => check_ref(v)?,
+        TvAirTerm::Jmp(_) => {}
+        TvAirTerm::Br { cond, .. } => check_ref(cond)?,
+    }
+    Ok(())
+}
+
+fn validate_certificate(cert: &TvCertificate<'_>) -> Result<(), TvCertError> {
+    validate_fn_name(cert.fn_name)?;
+    if cert.ret_reg > MAX_AARCH64_GPR {
+        return Err(TvCertError::InvalidRegister { reg: cert.ret_reg });
+    }
+    for (i, entry) in cert.reg_map.iter().enumerate() {
+        if entry.reg > MAX_AARCH64_GPR {
+            return Err(TvCertError::InvalidRegister { reg: entry.reg });
+        }
+        for other in &cert.reg_map[i + 1..] {
+            if other.val_id == entry.val_id {
+                return Err(TvCertError::DuplicateRegMapVal { val_id: entry.val_id });
+            }
+        }
+    }
+    validate_block(&cert.before_air)?;
+    validate_block(&cert.after_air)?;
+    Ok(())
+}
+
+/// Computes the deterministic domain-separated BLAKE3 digest of a validated [`TvCertificate`].
+pub fn compute_tv_cert_digest(cert: &TvCertificate<'_>) -> Result<TvCertDigest, TvCertError> {
+    validate_certificate(cert)?;
+    let mut h = blaze_blake3::Hasher::new_derive_key(DOMAIN_TV_CERT_DIGEST);
+    let name_bytes = cert.fn_name.as_bytes();
+    h.update(&(name_bytes.len() as u32).to_le_bytes());
+    h.update(name_bytes);
+    hash_block(&mut h, &cert.before_air);
+    hash_block(&mut h, &cert.after_air);
+    h.update(&(cert.aarch64_words.len() as u32).to_le_bytes());
+    for &w in cert.aarch64_words {
+        h.update(&w.to_le_bytes());
+    }
+    h.update(&(cert.reg_map.len() as u32).to_le_bytes());
+    for entry in cert.reg_map {
+        h.update(&entry.val_id.to_le_bytes());
+        h.update(&[entry.reg]);
+    }
+    h.update(&(cert.live_in.len() as u32).to_le_bytes());
+    for &v in cert.live_in {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&[cert.ret_reg]);
+    match cert.proof_digest {
+        Some(pd) => {
+            h.update(&[1u8]);
+            h.update(pd.as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    Ok(TvCertDigest(h.finalize()))
+}
+
+fn hash_block(h: &mut blaze_blake3::Hasher, block: &TvAirBlock<'_>) {
+    h.update(&(block.exprs.len() as u32).to_le_bytes());
+    for node in block.exprs {
+        match *node {
+            TvExprNode::Var(v) => {
+                h.update(&[1u8]);
+                h.update(&v.to_le_bytes());
+            }
+            TvExprNode::Const(c) => {
+                h.update(&[2u8]);
+                h.update(&c.to_le_bytes());
+            }
+            TvExprNode::UnOp { op, arg } => {
+                h.update(&[3u8]);
+                match op {
+                    TvUnOp::Not => {
+                        h.update(&[0u8, 0u8]);
+                    }
+                    TvUnOp::Neg => {
+                        h.update(&[1u8, 0u8]);
+                    }
+                    TvUnOp::Zext(w) => {
+                        h.update(&[2u8, w as u8]);
+                    }
+                    TvUnOp::Trunc(w) => {
+                        h.update(&[3u8, w as u8]);
+                    }
+                }
+                h.update(&arg.0.to_le_bytes());
+            }
+            TvExprNode::BinOp { op, lhs, rhs } => {
+                h.update(&[4u8, op as u8]);
+                h.update(&lhs.0.to_le_bytes());
+                h.update(&rhs.0.to_le_bytes());
+            }
+            TvExprNode::Cmp { cond, lhs, rhs } => {
+                h.update(&[5u8, cond as u8]);
+                h.update(&lhs.0.to_le_bytes());
+                h.update(&rhs.0.to_le_bytes());
+            }
+            TvExprNode::Select { cond, true_val, false_val } => {
+                h.update(&[6u8]);
+                h.update(&cond.0.to_le_bytes());
+                h.update(&true_val.0.to_le_bytes());
+                h.update(&false_val.0.to_le_bytes());
+            }
+            TvExprNode::Assume { cond, body } => {
+                h.update(&[7u8]);
+                h.update(&cond.0.to_le_bytes());
+                h.update(&body.0.to_le_bytes());
+            }
+        }
+    }
+    h.update(&(block.insts.len() as u32).to_le_bytes());
+    for inst in block.insts {
+        match *inst {
+            TvAirInst::Assign { dst, rhs } => {
+                h.update(&[10u8]);
+                h.update(&dst.to_le_bytes());
+                h.update(&rhs.0.to_le_bytes());
+            }
+            TvAirInst::Load64 { dst, addr } => {
+                h.update(&[11u8]);
+                h.update(&dst.to_le_bytes());
+                h.update(&addr.0.to_le_bytes());
+            }
+            TvAirInst::Store64 { addr, val } => {
+                h.update(&[12u8]);
+                h.update(&addr.0.to_le_bytes());
+                h.update(&val.0.to_le_bytes());
+            }
+            TvAirInst::Assume { cond } => {
+                h.update(&[13u8]);
+                h.update(&cond.0.to_le_bytes());
+            }
+            TvAirInst::CheckedBounds { idx, len } => {
+                h.update(&[14u8]);
+                h.update(&idx.0.to_le_bytes());
+                h.update(&len.0.to_le_bytes());
+            }
+        }
+    }
+    match block.term {
+        TvAirTerm::Ret(v) => {
+            h.update(&[20u8]);
+            h.update(&v.0.to_le_bytes());
+        }
+        TvAirTerm::Jmp(b) => {
+            h.update(&[21u8]);
+            h.update(&b.to_le_bytes());
+        }
+        TvAirTerm::Br { cond, then_blk, else_blk } => {
+            h.update(&[22u8]);
+            h.update(&cond.0.to_le_bytes());
+            h.update(&then_blk.to_le_bytes());
+            h.update(&else_blk.to_le_bytes());
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExprEmitFrame {
+    Eval(TvExprId),
+    Literal(&'static str),
+}
+
+fn emit_expr_iterative<W: Write>(
+    exprs: &[TvExprNode],
+    root: TvExprId,
+    w: &mut BoundedWriter<'_, W>,
+) -> Result<(), TvCertError> {
+    let mut stack = [ExprEmitFrame::Literal(""); MAX_EMIT_STACK];
+    let mut sp: usize = 0;
+
+    let push = |stack: &mut [ExprEmitFrame; MAX_EMIT_STACK],
+                sp: &mut usize,
+                frame: ExprEmitFrame|
+     -> Result<(), TvCertError> {
+        if *sp >= MAX_EMIT_STACK {
+            return Err(TvCertError::ExprDepthExceeded { limit: MAX_EMIT_STACK });
+        }
+        stack[*sp] = frame;
+        *sp += 1;
+        Ok(())
+    };
+
+    push(&mut stack, &mut sp, ExprEmitFrame::Eval(root))?;
+
+    while sp > 0 {
+        sp -= 1;
+        match stack[sp] {
+            ExprEmitFrame::Literal(lit) => {
+                w.write_str(lit).map_err(|_| map_write_err(w))?;
+            }
+            ExprEmitFrame::Eval(id) => {
+                let node = *exprs
+                    .get(id.0 as usize)
+                    .ok_or(TvCertError::InvalidExprId { id, count: exprs.len() })?;
+                match node {
+                    TvExprNode::Var(v) => {
+                        write!(w, "(.var {v})").map_err(|_| map_write_err(w))?;
+                    }
+                    TvExprNode::Const(c) => {
+                        write!(w, "(.const {c}#64)").map_err(|_| map_write_err(w))?;
+                    }
+                    TvExprNode::UnOp { op, arg } => {
+                        match op {
+                            TvUnOp::Not => {
+                                w.write_str("(.unop .not ").map_err(|_| map_write_err(w))?;
+                            }
+                            TvUnOp::Neg => {
+                                w.write_str("(.unop .neg ").map_err(|_| map_write_err(w))?;
+                            }
+                            TvUnOp::Zext(width) => {
+                                write!(w, "(.unop (.zext {}) ", width.lean_ctor())
+                                    .map_err(|_| map_write_err(w))?;
+                            }
+                            TvUnOp::Trunc(width) => {
+                                write!(w, "(.unop (.trunc {}) ", width.lean_ctor())
+                                    .map_err(|_| map_write_err(w))?;
+                            }
+                        }
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(")"))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(arg))?;
+                    }
+                    TvExprNode::BinOp { op, lhs, rhs } => {
+                        write!(w, "(.binop {} ", op.lean_ctor()).map_err(|_| map_write_err(w))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(")"))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(rhs))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(" "))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(lhs))?;
+                    }
+                    TvExprNode::Cmp { cond, lhs, rhs } => {
+                        write!(w, "(.cmp {} ", cond.lean_ctor()).map_err(|_| map_write_err(w))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(")"))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(rhs))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(" "))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(lhs))?;
+                    }
+                    TvExprNode::Select { cond, true_val, false_val } => {
+                        w.write_str("(.select ").map_err(|_| map_write_err(w))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(")"))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(false_val))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(" "))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(true_val))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(" "))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(cond))?;
+                    }
+                    TvExprNode::Assume { cond, body } => {
+                        w.write_str("(.assume ").map_err(|_| map_write_err(w))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(")"))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(body))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Literal(" "))?;
+                        push(&mut stack, &mut sp, ExprEmitFrame::Eval(cond))?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn map_write_err<W: Write>(w: &BoundedWriter<'_, W>) -> TvCertError {
+    if w.overflowed {
+        TvCertError::BufferLimitExceeded { limit: w.max_bytes }
+    } else {
+        TvCertError::WriteFailed
+    }
+}
+
+fn emit_block_def<W: Write>(
+    def_name: &str,
+    block: &TvAirBlock<'_>,
+    w: &mut BoundedWriter<'_, W>,
+) -> Result<(), TvCertError> {
+    writeln!(w, "def {def_name} : AirBlock :=").map_err(|_| map_write_err(w))?;
+    if block.insts.is_empty() {
+        writeln!(w, "  {{ insts := []").map_err(|_| map_write_err(w))?;
+    } else {
+        writeln!(w, "  {{ insts :=").map_err(|_| map_write_err(w))?;
+        for (idx, inst) in block.insts.iter().enumerate() {
+            let prefix = if idx == 0 { "      [ " } else { "      , " };
+            w.write_str(prefix).map_err(|_| map_write_err(w))?;
+            match *inst {
+                TvAirInst::Assign { dst, rhs } => {
+                    write!(w, ".assign {dst} ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, rhs, w)?;
+                }
+                TvAirInst::Load64 { dst, addr } => {
+                    write!(w, ".load64 {dst} ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, addr, w)?;
+                }
+                TvAirInst::Store64 { addr, val } => {
+                    w.write_str(".store64 ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, addr, w)?;
+                    w.write_str(" ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, val, w)?;
+                }
+                TvAirInst::Assume { cond } => {
+                    w.write_str(".assume ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, cond, w)?;
+                }
+                TvAirInst::CheckedBounds { idx, len } => {
+                    w.write_str(".checkedBounds ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, idx, w)?;
+                    w.write_str(" ").map_err(|_| map_write_err(w))?;
+                    emit_expr_iterative(block.exprs, len, w)?;
+                }
+            }
+            if idx + 1 == block.insts.len() {
+                writeln!(w, " ]").map_err(|_| map_write_err(w))?;
+            } else {
+                writeln!(w).map_err(|_| map_write_err(w))?;
+            }
+        }
+    }
+    w.write_str("  , term := ").map_err(|_| map_write_err(w))?;
+    match block.term {
+        TvAirTerm::Ret(v) => {
+            w.write_str(".ret ").map_err(|_| map_write_err(w))?;
+            emit_expr_iterative(block.exprs, v, w)?;
+        }
+        TvAirTerm::Jmp(b) => {
+            write!(w, ".jmp {b}").map_err(|_| map_write_err(w))?;
+        }
+        TvAirTerm::Br { cond, then_blk, else_blk } => {
+            w.write_str(".br ").map_err(|_| map_write_err(w))?;
+            emit_expr_iterative(block.exprs, cond, w)?;
+            write!(w, " {then_blk} {else_blk}").map_err(|_| map_write_err(w))?;
+        }
+    }
+    writeln!(w, " }}").map_err(|_| map_write_err(w))?;
+    Ok(())
+}
+
+fn write_hex_digest<W: Write>(bytes: &[u8; 32], w: &mut BoundedWriter<'_, W>) -> Result<(), TvCertError> {
+    for &b in bytes {
+        write!(w, "{b:02x}").map_err(|_| map_write_err(w))?;
+    }
+    Ok(())
+}
+
+/// Emits a deterministic, self-contained Lean 4 `BlazeSemantics.TransVal` translation-validation
+/// certificate for `(before_air, after_air, aarch64_words, reg_map)` into `out`.
+///
+/// Enforces `max_bytes`, validates DAG acyclicity and AArch64 GPR bounds (`<= 30`), and performs
+/// zero heap allocations and zero recursion.
+pub fn emit_transval_cert<W: Write>(
+    cert: &TvCertificate<'_>,
+    max_bytes: usize,
+    out: &mut W,
+) -> Result<TvCertReport, TvCertError> {
+    let digest = compute_tv_cert_digest(cert)?;
+    let mut w = BoundedWriter::new(out, max_bytes);
+
+    writeln!(w, "import BlazeSemantics.TransVal").map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+    w.write_str("-- @generated Blaze Translation-Validation Certificate (digest: ")
+        .map_err(|_| map_write_err(&w))?;
+    write_hex_digest(digest.as_bytes(), &mut w)?;
+    writeln!(w, ")").map_err(|_| map_write_err(&w))?;
+    if let Some(pd) = cert.proof_digest {
+        w.write_str("-- contract proof digest: ").map_err(|_| map_write_err(&w))?;
+        write_hex_digest(pd.as_bytes(), &mut w)?;
+        writeln!(w).map_err(|_| map_write_err(&w))?;
+    }
+    writeln!(w, "namespace BlazeSemantics.TransVal.Cert_{}", cert.fn_name)
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w, "open BlazeSemantics.Air").map_err(|_| map_write_err(&w))?;
+    writeln!(w, "open BlazeSemantics.AArch64").map_err(|_| map_write_err(&w))?;
+    writeln!(w, "open BlazeSemantics.TransVal").map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+
+    emit_block_def("beforeAir", &cert.before_air, &mut w)?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+    emit_block_def("afterAir", &cert.after_air, &mut w)?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+
+    // Emit deterministic `RegMap` function.
+    writeln!(w, "def regMap : RegMap").map_err(|_| map_write_err(&w))?;
+    for entry in cert.reg_map {
+        writeln!(w, "  | {} => {}#5", entry.val_id, entry.reg).map_err(|_| map_write_err(&w))?;
+    }
+    writeln!(w, "  | _ => {}#5", DEFAULT_FALLBACK_REG).map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+
+    // Emit live-in list.
+    w.write_str("def liveIn : List ValId := [").map_err(|_| map_write_err(&w))?;
+    for (idx, &v) in cert.live_in.iter().enumerate() {
+        if idx > 0 {
+            w.write_str(", ").map_err(|_| map_write_err(&w))?;
+        }
+        write!(w, "{v}").map_err(|_| map_write_err(&w))?;
+    }
+    writeln!(w, "]").map_err(|_| map_write_err(&w))?;
+    writeln!(w, "def retReg : BlazeSemantics.AArch64.Reg := {}#5", cert.ret_reg)
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+
+    // Emit raw 32-bit AArch64 machine words.
+    w.write_str("def aarch64Words : List (BitVec 32) := [").map_err(|_| map_write_err(&w))?;
+    for (idx, &word) in cert.aarch64_words.iter().enumerate() {
+        if idx > 0 {
+            w.write_str(", ").map_err(|_| map_write_err(&w))?;
+        }
+        write!(w, "0x{word:08x}#32").map_err(|_| map_write_err(&w))?;
+    }
+    writeln!(w, "]").map_err(|_| map_write_err(&w))?;
+    writeln!(
+        w,
+        "def decodedAsm : Option (List BlazeSemantics.AArch64.Inst) := aarch64Words.mapM BlazeSemantics.AArch64.decode"
+    )
+    .map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+
+    // Emit zero-TCB Lean 4 validation obligations referencing `TransVal.lean` master theorems.
+    writeln!(w, "theorem air_pass_verified : BlockRefines beforeAir afterAir :=")
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w, "  validateAirPass_sound beforeAir afterAir (by decide)")
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+    writeln!(w, "def loweringCheck : Bool :=").map_err(|_| map_write_err(&w))?;
+    writeln!(w, "  match decodedAsm with").map_err(|_| map_write_err(&w))?;
+    writeln!(w, "  | some asm => asm.all BlazeSemantics.AArch64.isStraightLine && validateLowering afterAir asm regMap retReg liveIn")
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w, "  | none => false").map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+    writeln!(w, "theorem lowering_verified : loweringCheck = true := by decide")
+        .map_err(|_| map_write_err(&w))?;
+    writeln!(w).map_err(|_| map_write_err(&w))?;
+    writeln!(w, "end BlazeSemantics.TransVal.Cert_{}", cert.fn_name)
+        .map_err(|_| map_write_err(&w))?;
+
+    let bytes_written = w.finish()?;
+    Ok(TvCertReport {
+        digest,
+        bytes_written,
+        before_inst_count: cert.before_air.insts.len(),
+        after_inst_count: cert.after_air.insts.len(),
+        aarch64_word_count: cert.aarch64_words.len(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Verified Contract (`requires` / `ensures`) -> `Op::Assume` Proof Hints
+// ---------------------------------------------------------------------------
+
+/// Program scope where a lowered `Op::Assume` proof hint is sound to emit.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum AssumeScope {
+    /// Holds on function entry from a verified `requires` precondition.
+    EntryRequires = 0,
+    /// Holds immediately after a call from a verified callee's `ensures` postcondition.
+    PostCallEnsures = 1,
+}
+
+/// Canonical atomic predicate ready to lower directly into `Op::Assume(Op::Icmp(..))`
+/// for `blaze-air`'s `egraph_bce` BCE/DCE passes.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AssumeAtom {
+    /// `Var(lhs) <cond> Var(rhs)` -> `Op::Assume(Op::Icmp(cond, lhs, rhs))`.
+    VarCmpVar { cond: TvIntCond, lhs: VarId, rhs: VarId },
+    /// `Var(lhs) <cond> Const(rhs)` -> `Op::Assume(Op::Icmp(cond, lhs, iconst(rhs)))`.
+    VarCmpConst { cond: TvIntCond, lhs: VarId, rhs: i128 },
+    /// `Var(idx) <u Len(arr)` -> directly unlocks `assume_bce_elim` (Rule 28) & loop BCE!
+    IdxBelowLen { idx: VarId, arr: VarId },
+    /// `Var(idx) <=u Len(arr)` -> slice/loop trip-count bound hint.
+    IdxLeLen { idx: VarId, arr: VarId },
+    /// `Var(lhs) <cond> Var(rhs) + offset` -> affine difference-logic hint for SCEV/BCE.
+    VarCmpVarOffset { cond: TvIntCond, lhs: VarId, rhs: VarId, offset: i128 },
+}
+
+/// Proof-carrying `Op::Assume` lowering hint bound to an unforgeable [`AssumeWitness`].
+///
+/// Fields are private so callers cannot forge or mutate a witness-bound assumption after creation
+/// (Rule 74 `verify-once`).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct AssumeHint {
+    scope: AssumeScope,
+    atom: AssumeAtom,
+    witness: AssumeWitness,
+}
+
+impl AssumeHint {
+    #[inline]
+    pub const fn scope(&self) -> AssumeScope {
+        self.scope
+    }
+
+    #[inline]
+    pub const fn atom(&self) -> AssumeAtom {
+        self.atom
+    }
+
+    #[inline]
+    pub const fn witness(&self) -> AssumeWitness {
+        self.witness
+    }
+}
+
+/// Summary returned by [`lower_pred_to_assume_hints`] and [`lower_contract_to_assume_hints`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AssumeLowerReport {
+    pub emitted: usize,
+    pub skipped_non_atomic: usize,
+    pub steps_used: u32,
+}
+
+#[inline]
+const fn sort_fits_u64(sort: IntSort) -> bool {
+    match sort {
+        IntSort::U64 => true,
+        IntSort::Range { min, max } => min >= 0 && max <= u64::MAX as i128,
+        IntSort::Nat | IntSort::Int | IntSort::I64 => false,
+    }
+}
+
+#[inline]
+const fn sort_fits_i64(sort: IntSort) -> bool {
+    match sort {
+        IntSort::I64 => true,
+        IntSort::Range { min, max } => min >= i64::MIN as i128 && max <= i64::MAX as i128,
+        IntSort::U64 | IntSort::Nat | IntSort::Int => false,
+    }
+}
+
+#[inline]
+const fn sort_is_non_negative(sort: IntSort) -> bool {
+    match sort {
+        IntSort::Nat | IntSort::U64 => true,
+        IntSort::Range { min, .. } => min >= 0,
+        IntSort::Int | IntSort::I64 => false,
+    }
+}
+
+/// Picks a sound 64-bit comparison polarity (`Some(true)` = unsigned, `Some(false)` = signed)
+/// only when BOTH sorts fit in the same 64-bit domain (`u64` or `i64`); rejects mixed `U64`/`I64`
+/// or unbounded sorts (`Int`/`Nat`) to prevent silent wrap/sign unsoundness.
+#[inline]
+const fn common_cmp_unsigned(a: IntSort, b: IntSort) -> Option<bool> {
+    if sort_fits_u64(a) && sort_fits_u64(b) {
+        Some(true)
+    } else if sort_fits_i64(a) && sort_fits_i64(b) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn var_const_cmp_unsigned(sort: IntSort, c: i128) -> Option<bool> {
+    if sort_fits_u64(sort) && c >= 0 && c <= u64::MAX as i128 {
+        Some(true)
+    } else if sort_fits_i64(sort) && c >= i64::MIN as i128 && c <= i64::MAX as i128 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[inline]
+const fn cmp_to_tv_cond(op: CmpOp, unsigned: bool) -> TvIntCond {
+    match (op, unsigned) {
+        (CmpOp::Eq, _) => TvIntCond::Eq,
+        (CmpOp::Ne, _) => TvIntCond::Ne,
+        (CmpOp::Lt, true) => TvIntCond::Ult,
+        (CmpOp::Le, true) => TvIntCond::Ule,
+        (CmpOp::Gt, true) => TvIntCond::Ugt,
+        (CmpOp::Ge, true) => TvIntCond::Uge,
+        (CmpOp::Lt, false) => TvIntCond::Slt,
+        (CmpOp::Le, false) => TvIntCond::Sle,
+        (CmpOp::Gt, false) => TvIntCond::Sgt,
+        (CmpOp::Ge, false) => TvIntCond::Sge,
+    }
+}
+
+#[inline]
+const fn swap_cmp(op: CmpOp) -> CmpOp {
+    match op {
+        CmpOp::Eq => CmpOp::Eq,
+        CmpOp::Ne => CmpOp::Ne,
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Ge => CmpOp::Le,
+    }
+}
+
+fn lower_atomic_cmp(
+    ir: &VerifyIr<'_>,
+    op: CmpOp,
+    lhs: ExprId,
+    rhs: ExprId,
+) -> Result<Option<AssumeAtom>, TvCertError> {
+    let le = ir.expr(lhs)?;
+    let re = ir.expr(rhs)?;
+    match (le, re) {
+        (Expr::Var(a), Expr::Var(b)) => {
+            let Some(unsigned) = common_cmp_unsigned(ir.var_info(a)?.sort, ir.var_info(b)?.sort)
+            else {
+                return Ok(None);
+            };
+            Ok(Some(AssumeAtom::VarCmpVar { cond: cmp_to_tv_cond(op, unsigned), lhs: a, rhs: b }))
+        }
+        (Expr::Var(a), Expr::Const(c)) => {
+            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(a)?.sort, c) else {
+                return Ok(None);
+            };
+            Ok(Some(AssumeAtom::VarCmpConst {
+                cond: cmp_to_tv_cond(op, unsigned),
+                lhs: a,
+                rhs: c,
+            }))
+        }
+        (Expr::Const(c), Expr::Var(b)) => {
+            let swapped = swap_cmp(op);
+            let Some(unsigned) = var_const_cmp_unsigned(ir.var_info(b)?.sort, c) else {
+                return Ok(None);
+            };
+            Ok(Some(AssumeAtom::VarCmpConst {
+                cond: cmp_to_tv_cond(swapped, unsigned),
+                lhs: b,
+                rhs: c,
+            }))
+        }
+        (Expr::Var(idx), Expr::Len(arr)) => {
+            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
+            match op {
+                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
+                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
+                _ => Ok(None),
+            }
+        }
+        (Expr::Len(arr), Expr::Var(idx)) => {
+            let non_neg = sort_is_non_negative(ir.var_info(idx)?.sort);
+            match swap_cmp(op) {
+                CmpOp::Lt if non_neg => Ok(Some(AssumeAtom::IdxBelowLen { idx, arr })),
+                CmpOp::Le if non_neg => Ok(Some(AssumeAtom::IdxLeLen { idx, arr })),
+                _ => Ok(None),
+            }
+        }
+        (Expr::Var(a), Expr::Add(x, y)) => {
+            lower_var_cmp_affine(ir, op, a, x, y, false)
+        }
+        (Expr::Var(a), Expr::Sub(x, y)) => {
+            lower_var_cmp_affine(ir, op, a, x, y, true)
+        }
+        (Expr::Add(x, y), Expr::Var(b)) => {
+            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, false)
+        }
+        (Expr::Sub(x, y), Expr::Var(b)) => {
+            lower_var_cmp_affine(ir, swap_cmp(op), b, x, y, true)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn lower_var_cmp_affine(
+    ir: &VerifyIr<'_>,
+    op: CmpOp,
+    lhs: VarId,
+    x: ExprId,
+    y: ExprId,
+    is_sub: bool,
+) -> Result<Option<AssumeAtom>, TvCertError> {
+    let xe = ir.expr(x)?;
+    let ye = ir.expr(y)?;
+    let (rhs, offset) = match (xe, ye) {
+        (Expr::Var(b), Expr::Const(k)) => {
+            let off = if is_sub {
+                match k.checked_neg() {
+                    Some(v) => v,
+                    None => return Ok(None),
+                }
+            } else {
+                k
+            };
+            (b, off)
+        }
+        (Expr::Const(k), Expr::Var(b)) if !is_sub => (b, k),
+        _ => return Ok(None),
+    };
+    let Some(unsigned) = common_cmp_unsigned(ir.var_info(lhs)?.sort, ir.var_info(rhs)?.sort)
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AssumeAtom::VarCmpVarOffset {
+        cond: cmp_to_tv_cond(op, unsigned),
+        lhs,
+        rhs,
+        offset,
+    }))
+}
+
+/// Lowers a verified predicate `pred` into zero-allocation `Op::Assume` hints inside `out`.
+///
+/// Flattens conjunctions (`And`, De Morgan `Not(Or)`, `Not(Implies)`) iteratively with zero
+/// recursion and zero heap allocations. Requires an unforgeable [`AssumeWitness`].
+pub fn lower_pred_to_assume_hints(
+    ir: &VerifyIr<'_>,
+    pred: PredId,
+    scope: AssumeScope,
+    witness: AssumeWitness,
+    out: &mut [Option<AssumeHint>],
+) -> Result<AssumeLowerReport, TvCertError> {
+    let max_steps = ir.limits().max_steps;
+    let mut stack = [(PredId(0), false); MAX_PRED_STACK];
+    let mut sp: usize = 0;
+    stack[0] = (pred, false);
+    sp += 1;
+
+    let mut emitted = 0usize;
+    let mut skipped_non_atomic = 0usize;
+    let mut steps_used = 0u32;
+
+    while sp > 0 {
+        sp -= 1;
+        let (pid, negated) = stack[sp];
+        steps_used = steps_used.saturating_add(1);
+        if steps_used > max_steps {
+            return Err(TvCertError::StepBudgetExhausted { used: steps_used, limit: max_steps });
+        }
+        match (ir.pred(pid)?, negated) {
+            (Pred::True, false) | (Pred::False, true) => {}
+            (Pred::False, false) | (Pred::True, true) => {
+                skipped_non_atomic += 1;
+            }
+            (Pred::Not(inner), neg) => {
+                if sp >= MAX_PRED_STACK {
+                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
+                }
+                stack[sp] = (inner, !neg);
+                sp += 1;
+            }
+            (Pred::And(a, b), false) => {
+                if sp + 2 > MAX_PRED_STACK {
+                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
+                }
+                stack[sp] = (b, false);
+                stack[sp + 1] = (a, false);
+                sp += 2;
+            }
+            (Pred::Or(a, b), true) => {
+                if sp + 2 > MAX_PRED_STACK {
+                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
+                }
+                stack[sp] = (b, true);
+                stack[sp + 1] = (a, true);
+                sp += 2;
+            }
+            (Pred::Implies(a, b), true) => {
+                if sp + 2 > MAX_PRED_STACK {
+                    return Err(TvCertError::ExprDepthExceeded { limit: MAX_PRED_STACK });
+                }
+                stack[sp] = (b, true);
+                stack[sp + 1] = (a, false);
+                sp += 2;
+            }
+            (Pred::Cmp { op, lhs, rhs }, neg) => {
+                let eff_op = if neg { op.negate() } else { op };
+                match lower_atomic_cmp(ir, eff_op, lhs, rhs)? {
+                    Some(atom) => {
+                        if emitted >= out.len() {
+                            return Err(TvCertError::HintBufferTooSmall { limit: out.len() });
+                        }
+                        out[emitted] = Some(AssumeHint { scope, atom, witness });
+                        emitted += 1;
+                    }
+                    None => {
+                        skipped_non_atomic += 1;
+                    }
+                }
+            }
+            (Pred::Or(_, _), false)
+            | (Pred::And(_, _), true)
+            | (Pred::Implies(_, _), false) => {
+                skipped_non_atomic += 1;
+            }
+        }
+    }
+
+    Ok(AssumeLowerReport { emitted, skipped_non_atomic, steps_used })
+}
+
+/// Lowers both `contract.requires` ([`AssumeScope::EntryRequires`]) and `contract.ensures`
+/// ([`AssumeScope::PostCallEnsures`]) into `Op::Assume` proof hints for `blaze-air`.
+pub fn lower_contract_to_assume_hints(
+    ir: &VerifyIr<'_>,
+    contract: &FnContract,
+    witness: AssumeWitness,
+    out: &mut [Option<AssumeHint>],
+) -> Result<AssumeLowerReport, TvCertError> {
+    let req = lower_pred_to_assume_hints(
+        ir,
+        contract.requires,
+        AssumeScope::EntryRequires,
+        witness,
+        out,
+    )?;
+    let ens = lower_pred_to_assume_hints(
+        ir,
+        contract.ensures,
+        AssumeScope::PostCallEnsures,
+        witness,
+        &mut out[req.emitted..],
+    )?;
+    Ok(AssumeLowerReport {
+        emitted: req.emitted + ens.emitted,
+        skipped_non_atomic: req.skipped_non_atomic + ens.skipped_non_atomic,
+        steps_used: req.steps_used.saturating_add(ens.steps_used),
+    })
+}
+
+/// End-to-end live verifier + `Op::Assume` lowering pipeline: verifies `contract` with
+/// `blaze-verify`'s deductive solver and, if [`Verdict::Proved`], immediately lowers its
+/// `requires`/`ensures` clauses into proof-carrying [`AssumeHint`]s for `blaze-air` BCE/DCE.
+pub fn verify_contract_and_lower_assumes<'id>(
+    ir: &mut VerifyIr<'id>,
+    contract: &FnContract,
+    alloc: &BrandedAlloc<'id, Alloc<'_>>,
+    out: &mut [Option<AssumeHint>],
+) -> Result<(Verdict<'id>, Option<AssumeLowerReport>), TvCertError> {
+    let verdict = verify_contract(ir, contract, alloc)?;
+    let report = match &verdict {
+        Verdict::Proved(proof) => {
+            let witness = proof.assume_witness();
+            Some(lower_contract_to_assume_hints(ir, contract, witness, out)?)
+        }
+        Verdict::Counterexample { .. } | Verdict::Unknown { .. } => None,
+    };
+    Ok((verdict, report))
+}
+
+/// Lowers one [`AssumeHint`] directly into `TvExprNode`s + `TvAirInst::Assume` for inclusion
+/// inside a `BlazeSemantics.TransVal` certificate block.
+pub fn assume_hint_to_tv_inst(
+    hint: &AssumeHint,
+    var_to_val: impl Fn(VarId) -> u32,
+    len_to_val: impl Fn(VarId) -> u32,
+    exprs_out: &mut [TvExprNode],
+    expr_len: &mut usize,
+) -> Result<Option<TvAirInst>, TvCertError> {
+    let mut push_expr = |node: TvExprNode| -> Result<TvExprId, TvCertError> {
+        if *expr_len >= exprs_out.len() {
+            return Err(TvCertError::ExprBufferTooSmall { limit: exprs_out.len() });
+        }
+        let id = TvExprId(*expr_len as u32);
+        exprs_out[*expr_len] = node;
+        *expr_len += 1;
+        Ok(id)
+    };
+
+    let cond = match hint.atom {
+        AssumeAtom::VarCmpVar { cond, lhs, rhs } => {
+            let l = push_expr(TvExprNode::Var(var_to_val(lhs)))?;
+            let r = push_expr(TvExprNode::Var(var_to_val(rhs)))?;
+            push_expr(TvExprNode::Cmp { cond, lhs: l, rhs: r })?
+        }
+        AssumeAtom::VarCmpConst { cond, lhs, rhs } => {
+            let Ok(c_u64) = u64::try_from(rhs) else {
+                return Ok(None);
+            };
+            let l = push_expr(TvExprNode::Var(var_to_val(lhs)))?;
+            let r = push_expr(TvExprNode::Const(c_u64))?;
+            push_expr(TvExprNode::Cmp { cond, lhs: l, rhs: r })?
+        }
+        AssumeAtom::IdxBelowLen { idx, arr } => {
+            let l = push_expr(TvExprNode::Var(var_to_val(idx)))?;
+            let r = push_expr(TvExprNode::Var(len_to_val(arr)))?;
+            push_expr(TvExprNode::Cmp { cond: TvIntCond::Ult, lhs: l, rhs: r })?
+        }
+        AssumeAtom::IdxLeLen { idx, arr } => {
+            let l = push_expr(TvExprNode::Var(var_to_val(idx)))?;
+            let r = push_expr(TvExprNode::Var(len_to_val(arr)))?;
+            push_expr(TvExprNode::Cmp { cond: TvIntCond::Ule, lhs: l, rhs: r })?
+        }
+        AssumeAtom::VarCmpVarOffset { cond, lhs, rhs, offset } => {
+            // Mathematical `rhs + offset` cannot be lowered to wrapping 64-bit AIR arithmetic
+            // when `offset != 0` without a separate non-overflow proof; refuse non-zero offsets.
+            if offset != 0 {
+                return Ok(None);
+            }
+            let l = push_expr(TvExprNode::Var(var_to_val(lhs)))?;
+            let r = push_expr(TvExprNode::Var(var_to_val(rhs)))?;
+            push_expr(TvExprNode::Cmp { cond, lhs: l, rhs: r })?
+        }
+    };
+
+    Ok(Some(TvAirInst::Assume { cond }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::{Counting, TestHeap};
+    use blaze_own::{Erased, with_brand};
+
+    use crate::ir::VerifyLimits;
+
+    struct FixedStrBuf<const N: usize> {
+        buf: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> FixedStrBuf<N> {
+        const fn new() -> Self {
+            Self { buf: [0u8; N], len: 0 }
+        }
+
+        fn as_str(&self) -> &str {
+            core::str::from_utf8(&self.buf[..self.len]).expect("valid utf8")
+        }
+    }
+
+    impl<const N: usize> Write for FixedStrBuf<N> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            let bytes = s.as_bytes();
+            if self.len + bytes.len() > N {
+                return Err(fmt::Error);
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn emit_transval_cert_is_deterministic_and_matches_lean_schema() {
+        // Single-step `mul_pow2_to_shl`: Before: v2 := v0 * 8; ret v2 -> After: v2 := v0 << 3; ret v2
+        let before_exprs = [
+            TvExprNode::Var(0),
+            TvExprNode::Const(8),
+            TvExprNode::BinOp { op: TvBinOp::Mul, lhs: TvExprId(0), rhs: TvExprId(1) },
+            TvExprNode::Var(2),
+        ];
+        let before_insts = [TvAirInst::Assign { dst: 2, rhs: TvExprId(2) }];
+        let after_exprs = [
+            TvExprNode::Var(0),
+            TvExprNode::Const(3),
+            TvExprNode::BinOp { op: TvBinOp::Shl, lhs: TvExprId(0), rhs: TvExprId(1) },
+            TvExprNode::Var(2),
+        ];
+        let after_insts = [TvAirInst::Assign { dst: 2, rhs: TvExprId(2) }];
+        let words = [0xd280_0069u32, 0x9ac9_2002u32];
+        let reg_map = [RegMapEntry { val_id: 0, reg: 0 }, RegMapEntry { val_id: 2, reg: 2 }];
+        let live_in = [0u32];
+
+        let cert = TvCertificate {
+            fn_name: "scale8",
+            before_air: TvAirBlock {
+                exprs: &before_exprs,
+                insts: &before_insts,
+                term: TvAirTerm::Ret(TvExprId(3)),
+            },
+            after_air: TvAirBlock {
+                exprs: &after_exprs,
+                insts: &after_insts,
+                term: TvAirTerm::Ret(TvExprId(3)),
+            },
+            aarch64_words: &words,
+            reg_map: &reg_map,
+            live_in: &live_in,
+            ret_reg: 2,
+            proof_digest: None,
+        };
+
+        let mut buf1 = FixedStrBuf::<4096>::new();
+        let mut buf2 = FixedStrBuf::<4096>::new();
+        let r1 = emit_transval_cert(&cert, 4096, &mut buf1).expect("emit cert 1");
+        let r2 = emit_transval_cert(&cert, 4096, &mut buf2).expect("emit cert 2");
+
+        assert_eq!(r1, r2);
+        assert_eq!(buf1.as_str(), buf2.as_str());
+        assert!(buf1.as_str().contains("import BlazeSemantics.TransVal"));
+        assert!(buf1.as_str().contains("validateAirPass_sound beforeAir afterAir (by decide)"));
+        assert!(buf1.as_str().contains("theorem lowering_verified : loweringCheck = true := by decide"));
+        assert!(buf1.as_str().contains("0xd2800069#32, 0x9ac92002#32"));
+        assert!(buf1.as_str().contains("(.binop .shl (.var 0) (.const 3#64))"));
+    }
+
+    #[test]
+    fn emit_transval_cert_rejects_xzr_and_cyclic_exprs() {
+        let bad_exprs = [TvExprNode::UnOp { op: TvUnOp::Not, arg: TvExprId(0) }];
+        let bad_block = TvAirBlock {
+            exprs: &bad_exprs,
+            insts: &[],
+            term: TvAirTerm::Ret(TvExprId(0)),
+        };
+        let cert = TvCertificate {
+            fn_name: "bad_cycle",
+            before_air: bad_block,
+            after_air: bad_block,
+            aarch64_words: &[],
+            reg_map: &[],
+            live_in: &[],
+            ret_reg: 0,
+            proof_digest: None,
+        };
+        let mut buf = FixedStrBuf::<1024>::new();
+        assert_eq!(
+            emit_transval_cert(&cert, 1024, &mut buf),
+            Err(TvCertError::CyclicExprDag { id: TvExprId(0) })
+        );
+
+        let ok_exprs = [TvExprNode::Var(0)];
+        let ok_block =
+            TvAirBlock { exprs: &ok_exprs, insts: &[], term: TvAirTerm::Ret(TvExprId(0)) };
+        let bad_reg_cert = TvCertificate {
+            fn_name: "bad_reg",
+            before_air: ok_block,
+            after_air: ok_block,
+            aarch64_words: &[],
+            reg_map: &[RegMapEntry { val_id: 0, reg: 31 }],
+            live_in: &[0],
+            ret_reg: 0,
+            proof_digest: None,
+        };
+        assert_eq!(
+            emit_transval_cert(&bad_reg_cert, 1024, &mut buf),
+            Err(TvCertError::InvalidRegister { reg: 31 })
+        );
+    }
+
+    #[test]
+    fn verify_contract_and_lower_assumes_produces_bce_hints_and_tv_assume_inst() {
+        let erased = Erased::new(Counting::new(TestHeap));
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(Alloc::of(&erased), brand);
+            let mut ir = VerifyIr::new(VerifyLimits::SHIPPED);
+            let i = ir.add_var("i", IntSort::Nat, &alloc).expect("var i");
+            let arr = ir.add_var("arr", IntSort::Nat, &alloc).expect("var arr");
+            let e_i = ir.var(i, &alloc).expect("e_i");
+            let e_len = ir.len(arr, &alloc).expect("e_len");
+            let req = ir.cmp(CmpOp::Lt, e_i, e_len, &alloc).expect("i < len(arr)");
+            let ens = ir.pred_true(&alloc).expect("true");
+            let check = ir.index_check(e_i, e_len, 1, &alloc).expect("index_check");
+            let contract =
+                ir.make_contract("safe_get", req, ens, check, &alloc).expect("contract");
+
+            let mut hints: [Option<AssumeHint>; 8] = [None; 8];
+
+            let (verdict, report_opt) =
+                verify_contract_and_lower_assumes(&mut ir, &contract, &alloc, &mut hints)
+                    .expect("verify_contract_and_lower_assumes");
+            assert!(verdict.is_proved());
+            let report = report_opt.expect("proved contract emits assume hints");
+            assert_eq!(report.emitted, 1);
+            let h0 = hints[0].expect("first assume hint populated");
+            assert_eq!(h0.scope(), AssumeScope::EntryRequires);
+            assert_eq!(h0.atom(), AssumeAtom::IdxBelowLen { idx: i, arr });
+
+            // Bridge lowered AssumeHint directly into a `BlazeSemantics.TransVal` AirInst::Assume.
+            let mut tv_exprs = [TvExprNode::Const(0); 8];
+            let mut tv_len = 0usize;
+            let inst = assume_hint_to_tv_inst(
+                &h0,
+                |v| v.0,
+                |a| a.0 + 10,
+                &mut tv_exprs,
+                &mut tv_len,
+            )
+            .expect("lower to TvAirInst")
+            .expect("atomic hint lowers");
+            assert_eq!(inst, TvAirInst::Assume { cond: TvExprId(2) });
+            assert_eq!(tv_exprs[2], TvExprNode::Cmp {
+                cond: TvIntCond::Ult,
+                lhs: TvExprId(0),
+                rhs: TvExprId(1),
+            });
+
+            verdict.free(&alloc);
+            ir.free(&alloc);
+        });
+        erased.inner().assert_empty();
+    }
+}

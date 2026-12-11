@@ -36,6 +36,7 @@ pub mod sink_bridge;
 pub mod tier_policy;
 pub mod transform;
 pub mod tys;
+pub mod verified_rules;
 mod verifier;
 
 pub use compiler::compile;

@@ -222,6 +222,8 @@ mod routines;
 /// regalloc + ISLE-style fused AArch64 emitter; default optimizing tier on AArch64).
 pub mod opt;
 pub mod tpde_a64;
+/// Declarative Lean-4-verified AArch64 ISel rule table (`BlazeSemantics.TransVal.verifiedIselRules`).
+pub mod verified_isel;
 #[cfg(test)]
 pub(crate) const POLL_PAGE: &str = "blaze_poll_page";
 pub use blaze_tier::{Arch, Machine};
@@ -242,6 +244,11 @@ pub use asm::AsmToken;
 pub use record::{Named, Names, Outside, RecordEmitError, emit_record};
 pub use routines::{Called, RoutinePlaces};
 pub use record_check::{AddressWord, no_address_word};
+pub use verified_isel::{
+    VERIFIED_AARCH64_ISEL_RULES, VerifiedIselError, VerifiedIselRuleId, VerifiedIselShape,
+    VerifiedIselSpec, VerifiedIselWords, count_verified_isel_ops, emit_verified_a64_words,
+    emit_verified_a64_words_checked, emit_verified_sequence, select_verified_rule_for_lir_op,
+};
 
 #[cfg(test)]
 mod tests;

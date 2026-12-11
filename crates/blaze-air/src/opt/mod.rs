@@ -109,6 +109,7 @@ impl StageBOptConfig<'static, PresburgerDependenceOracle, NoCallees> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageBOptStats {
     pub egraph_rewrites_applied: u32,
+    pub verified_rules_applied: u32,
     pub bce_checks_eliminated: u32,
     pub colored_branch_facts_used: u32,
     pub treewidth_dp_extractions: u32,
@@ -321,6 +322,7 @@ where
     if !toggles.disable_egraph_bce {
         let eg = egraph_bce::optimize_egraph_and_bce(current.view(), config.egraph_fuel, alloc)?;
         stats.egraph_rewrites_applied = eg.stats.egraph_rewrites_applied;
+        stats.verified_rules_applied = eg.stats.verified_rules_applied;
         stats.bce_checks_eliminated = eg.stats.bce_checks_eliminated;
         stats.colored_branch_facts_used = eg.stats.colored_branch_facts_used;
         stats.treewidth_dp_extractions = eg.stats.treewidth_dp_extractions;
