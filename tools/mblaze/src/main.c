@@ -107,6 +107,8 @@ typedef struct MbExternSpec {
     const char *name;
     size_t name_len;
     const char *path;
+    const char *const *features;
+    size_t feature_count;
 } MbExternSpec;
 
 int main(int argc, char **argv) {
@@ -119,6 +121,8 @@ int main(int argc, char **argv) {
     bool print_graph = false;
     MbExternSpec externs[128];
     size_t extern_count = 0u;
+    const char *const *root_features = NULL;
+    size_t root_feature_count = 0u;
     MbWorkspaceGraph ws_graph;
     bool has_ws_graph = false;
     size_t ei;
@@ -201,6 +205,8 @@ int main(int argc, char **argv) {
             externs[extern_count].name = spec;
             externs[extern_count].name_len = (size_t)(eq - spec);
             externs[extern_count].path = eq + 1;
+            externs[extern_count].features = NULL;
+            externs[extern_count].feature_count = 0u;
             extern_count += 1u;
             continue;
         }
@@ -224,7 +230,7 @@ int main(int argc, char **argv) {
         MbWsError werr;
         size_t ti;
         tcfg.target_arch = "c99";
-        tcfg.target_os = "linux";
+        tcfg.target_os = "macos";
         tcfg.target_family = "unix";
         tcfg.target_pointer_width = "64";
         tcfg.target_endian = "little";
@@ -257,6 +263,8 @@ int main(int argc, char **argv) {
                 if (input_path == NULL && gn->manifest.lib_path != NULL) {
                     input_path = gn->manifest.lib_path;
                 }
+                root_features = (const char *const *)gn->active_features;
+                root_feature_count = gn->active_feature_count;
                 continue;
             }
             if (gn->manifest.has_lib && gn->manifest.lib_path != NULL && gn->manifest.lib_name != NULL) {
@@ -270,9 +278,33 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (!dup && extern_count < 128u) {
+                    const char *epath = gn->manifest.lib_path;
+                    /* For C99 Stage-0/Stage-1 bootstrap, back `blaze_sys` with the portable
+                     * `mblaze_sys_pal.h` C99 PAL (`tools/mblaze/runtime/blaze_sys_c99.rs`) when present. */
+                    if (strcmp(gn->manifest.lib_name, "blaze_sys") == 0 && epath != NULL) {
+                        const char *marker = strstr(epath, "/crates/blaze-sys/");
+                        if (marker != NULL) {
+                            static char pal_path_buf[2048];
+                            size_t prefix_len = (size_t)(marker - epath);
+                            const char *suffix = "/tools/mblaze/runtime/blaze_sys_c99.rs";
+                            size_t suffix_len = strlen(suffix);
+                            if (prefix_len + suffix_len + 1u < sizeof(pal_path_buf)) {
+                                FILE *pf;
+                                memcpy(pal_path_buf, epath, prefix_len);
+                                memcpy(pal_path_buf + prefix_len, suffix, suffix_len + 1u);
+                                pf = fopen(pal_path_buf, "rb");
+                                if (pf != NULL) {
+                                    (void)fclose(pf);
+                                    epath = pal_path_buf;
+                                }
+                            }
+                        }
+                    }
                     externs[extern_count].name = gn->manifest.lib_name;
                     externs[extern_count].name_len = strlen(gn->manifest.lib_name);
-                    externs[extern_count].path = gn->manifest.lib_path;
+                    externs[extern_count].path = epath;
+                    externs[extern_count].features = (const char *const *)gn->active_features;
+                    externs[extern_count].feature_count = gn->active_feature_count;
                     extern_count += 1u;
                 }
             }
@@ -327,6 +359,7 @@ int main(int argc, char **argv) {
             }
             esrc_arena[esrc_len] = '\0';
             free(esrc);
+            mb_set_active_features(externs[ei].features, externs[ei].feature_count);
             if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
                 goto cleanup;
             }
@@ -348,6 +381,7 @@ int main(int argc, char **argv) {
             extern_mod_items[ei] = em_item;
         }
 
+        mb_set_active_features(root_features, root_feature_count);
         if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
             goto cleanup;
         }

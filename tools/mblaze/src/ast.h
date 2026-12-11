@@ -67,6 +67,8 @@ struct MbType {
     /* Populated by resolve.c */
     int32_t resolved_sym_idx;
     bool is_enum_ty;
+    bool is_dst_struct;
+    bool is_unsized_slice;
     bool is_builtin_bump;
     bool is_fn_trait;       /* MB_TY_IMPL_TRAIT / MB_TY_DYN_TRAIT for Fn/FnMut/FnOnce */
     int32_t closure_id;     /* >= 0 if this named struct is a synthesized closure */
@@ -457,6 +459,8 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_SPLIT_FIRST,
     MB_RT_SLICE_SPLIT_LAST,
     MB_RT_SLICE_SWAP,
+    MB_RT_SLICE_COPY_WITHIN,
+    MB_RT_SLICE_SORT_UNSTABLE,
     MB_RT_SLICE_CHUNKS_EXACT,
     MB_RT_SLICE_CHUNKS_EXACT_MUT,
     MB_RT_CHUNKS_REMAINDER,
@@ -465,6 +469,7 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_REV,
     MB_RT_RANGE_FIND,
     MB_RT_ITER_TAKE,
+    MB_RT_ITER_SKIP,
     MB_RT_ITER_TAKE_WHILE,
     MB_RT_ITER_FILTER,
     MB_RT_ITER_COUNT,
@@ -495,6 +500,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_TRIM_START,
     MB_RT_STR_TRIM_END,
     MB_RT_STR_SPLIT_ONCE,
+    MB_RT_STR_RSPLIT_ONCE,
     MB_RT_CHAR_TO_ASCII_LOWER,
     MB_RT_CHAR_TO_ASCII_UPPER,
     MB_RT_STR_TRIM_START_MATCHES,
@@ -504,7 +510,62 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_SPLIT_NEXT,
     MB_RT_EQ_IGNORE_ASCII_CASE,
     MB_RT_NONZERO_NEW,
-    MB_RT_NONZERO_NEW_UNCHECKED
+    MB_RT_NONZERO_NEW_UNCHECKED,
+    MB_RT_INT_TO_LE_METH,
+    MB_RT_INT_SWAP_BYTES_METH,
+    MB_RT_INT_REVERSE_BITS,
+    MB_RT_PTR_CAST_CONST,
+    MB_RT_PTR_OFFSET_FROM,
+    MB_RT_PTR_OFFSET_FROM_UNSIGNED,
+    MB_RT_PTR_BYTE_ADD,
+    MB_RT_PTR_BYTE_SUB,
+    MB_RT_PTR_BYTE_OFFSET_FROM,
+    MB_RT_PTR_BYTE_OFFSET_FROM_UNSIGNED,
+    MB_RT_SLICE_FILL,
+    MB_RT_PTR_COPY,
+    MB_RT_PTR_WRITE_BYTES,
+    MB_RT_PTR_EQ,
+    MB_RT_SLICE_FROM_RAW_PARTS,
+    MB_RT_INT_WRAPPING_SHL,
+    MB_RT_INT_WRAPPING_SHR,
+    MB_RT_INT_UNSIGNED_ABS,
+    MB_RT_SIMD_SWIZZLE_DYN,
+    MB_RT_SIMD_EQ,
+    MB_RT_SIMD_NE,
+    MB_RT_SIMD_TO_BITMASK,
+    MB_RT_SIMD_CAST,
+    MB_RT_SIMD_REDUCE_SUM,
+    MB_RT_HINT_SPIN_LOOP,
+    MB_RT_NONNULL_AS_REF,
+    MB_RT_NONNULL_CAST,
+    MB_RT_INT_OVERFLOWING_ADD,
+    MB_RT_INT_OVERFLOWING_SUB,
+    MB_RT_INT_OVERFLOWING_MUL,
+    MB_RT_FMT_DEBUG_BUILDER,
+    MB_RT_FMT_DEBUG_FINISH,
+    MB_RT_PRIM_CMP,
+    MB_RT_PRIM_PARTIAL_CMP,
+    MB_RT_STR_CMP,
+    MB_RT_STR_PARTIAL_CMP,
+    MB_RT_INT_IS_MULTIPLE_OF,
+    MB_RT_UTF8_ERR_VALID_UP_TO,
+    MB_RT_UTF8_ERR_ERROR_LEN,
+    MB_RT_SLICE_UTF8_CHUNKS,
+    MB_RT_SLICE_SPLIT,
+    MB_RT_RES_MAP_SOME,
+    MB_RT_ITER_NEXT,
+    MB_RT_ITER_SIZE_HINT,
+    MB_RT_ITER_LEN,
+    MB_RT_PTR_FROM_REF,
+    MB_RT_DROPGUARD_NEW,
+    MB_RT_DROPGUARD_DISMISS,
+    MB_RT_LAYOUT_ARRAY,
+    MB_RT_LAYOUT_EXTEND,
+    MB_RT_SLICE_GET_UNCHECKED,
+    MB_RT_SLICE_GET_UNCHECKED_RANGE,
+    MB_RT_SLICE_SPLIT_LAST_CHUNK,
+    MB_RT_ITER_SUM,
+    MB_RT_ITER_COPIED
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -621,6 +682,7 @@ struct MbExpr {
     int32_t resolved_const_item_idx;
     void *resolved_const_cval; /* MbConstVal* evaluated via const_eval.c for const init subexprs */
     uint32_t auto_deref_fn_idx_plus1; /* 0=none; fi+1 when trait_solver resolved via Deref::deref */
+    bool pre_resolved;
     bool is_prim_const;
     uint64_t prim_const_u64;
     int64_t prim_const_i64;
@@ -643,6 +705,7 @@ struct MbExpr {
     bool for_is_array;
     bool for_is_enumerate;
     bool for_is_char_indices;
+    bool for_is_str_split;
     bool for_bind_by_val;
     uint64_t resolved_array_len;
     MbType *for_elem_ty;
@@ -746,6 +809,7 @@ struct MbItem {
     size_t field_count;
     bool is_tuple_struct;
     bool is_unit_struct;
+    bool is_dst_struct;
     bool is_union;
 
     /* Enum */
@@ -793,6 +857,7 @@ struct MbItem {
     MbItem **mod_items;
     size_t mod_item_count;
     bool is_extern_crate;
+    bool is_extern_c;
 
     /* Use */
     MbUseEntry *use_entries;
