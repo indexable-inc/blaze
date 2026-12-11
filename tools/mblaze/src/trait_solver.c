@@ -3250,6 +3250,9 @@ MbTyId mb_ts_from_ast_type(
     }
 
     switch (ast_ty->kind) {
+        case MB_TY_INFER:
+            return mb_ts_ty_var(s, MB_TVK_GENERAL, NULL);
+
         case MB_TY_PRIM:
             return mb_ts_ty_prim(s, ast_ty->prim);
 

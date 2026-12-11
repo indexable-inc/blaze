@@ -51,7 +51,7 @@ static bool em_is_partial(const MbEmitter *em) {
 
 static bool em_type_unresolved_at_depth(const MbType *ty, unsigned depth) {
     size_t i;
-    if (ty == NULL || depth == 16u || ty->kind == MB_TY_TYPE_PARAM ||
+    if (ty == NULL || depth == 16u || ty->kind == MB_TY_TYPE_PARAM || ty->kind == MB_TY_INFER ||
         (ty->kind == MB_TY_NAMED && ty->resolved_sym_idx < 0)) {
         return true;
     }
@@ -243,6 +243,9 @@ static void push_c_type(MbStrBuf *sb, const MbType *ty) {
         return;
     }
     switch (ty->kind) {
+        case MB_TY_INFER:
+            mb_strbuf_push_cstr(sb, "mblaze_unresolved_inferred_type");
+            return;
         case MB_TY_PRIM:
             mb_strbuf_push_cstr(sb, prim_c_name(ty->prim));
             return;
@@ -4090,7 +4093,11 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 return emit_wide_cast(em, v, src, dst);
             } else {
                 mb_strbuf_push_cstr(&sb, "((");
-                push_c_type(&sb, dst);
+                if (dst != NULL && dst->kind == MB_TY_FN_PTR) {
+                    push_c_decl(&sb, dst, mb_str_empty());
+                } else {
+                    push_c_type(&sb, dst);
+                }
                 mb_strbuf_push_cstr(&sb, ")");
                 if (src_ptr != dst_ptr) {
                     mb_strbuf_push_cstr(&sb, "(uintptr_t)");

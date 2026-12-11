@@ -240,6 +240,12 @@ static const Stage0Case CASES[] = {
         "tests/38_index_trait_and_slice_eq.rs",
         "",
         0
+    },
+    {
+        "39_generic_inference",
+        "tests/39_generic_inference.rs",
+        "",
+        0
     }
 };
 

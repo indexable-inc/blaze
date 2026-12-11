@@ -48,6 +48,9 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
         return;
     }
     switch (ty->kind) {
+        case MB_TY_INFER:
+            mb_strbuf_push_char(sb, '_');
+            return;
         case MB_TY_PRIM:
             mb_strbuf_push_cstr(sb, prim_mangle_name(ty->prim));
             return;
@@ -160,7 +163,35 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         mb_str_eq_cstr(ty->path_segs[1], "Output")) {
         const MbType *rep = subst_lookup(s, mb_str_from_cstr("Self::Output"));
         if (rep != NULL) {
-            return mb_clone_type_subst(arena, rep, NULL);
+            out = mb_clone_type_subst(arena, rep, NULL);
+            out->assoc_binding_name = ty->assoc_binding_name;
+            return out;
+        }
+    }
+    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count > 1u) {
+        const MbType *rep = subst_lookup(s, ty->path_segs[0]);
+        if (rep != NULL) {
+            MbType *base = mb_clone_type_subst(arena, rep, NULL);
+            for (i = 1u; i < ty->path_seg_count; i += 1u) {
+                MbType *proj = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
+                proj->kind = MB_TY_ASSOC_PROJ;
+                proj->span = ty->span;
+                proj->name = ty->path_segs[i];
+                proj->inner = base;
+                proj->resolved_sym_idx = -1;
+                proj->closure_id = -1;
+                proj->dyn_trait_idx = -1;
+                base = proj;
+            }
+            if (ty->type_arg_count > 0u) {
+                base->type_arg_count = ty->type_arg_count;
+                base->type_args = (MbType **)mb_arena_alloc_array(arena, ty->type_arg_count, sizeof(MbType *), 8u);
+                for (i = 0u; i < ty->type_arg_count; i += 1u) {
+                    base->type_args[i] = mb_clone_type_subst(arena, ty->type_args[i], s);
+                }
+            }
+            base->assoc_binding_name = ty->assoc_binding_name;
+            return base;
         }
     }
 
@@ -169,7 +200,9 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         (ty->kind == MB_TY_NAMED && ty->path_seg_count <= 1u && ty->type_arg_count == 0u)) {
         const MbType *rep = subst_lookup(s, ty->name);
         if (rep != NULL) {
-            return mb_clone_type_subst(arena, rep, NULL);
+            out = mb_clone_type_subst(arena, rep, NULL);
+            out->assoc_binding_name = ty->assoc_binding_name;
+            return out;
         }
     }
 
@@ -193,6 +226,7 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
             (ty->inner->kind == MB_TY_TYPE_PARAM || ty->inner->kind == MB_TY_NAMED) &&
             out->inner != NULL && out->inner->kind == MB_TY_SLICE) {
             out->inner->is_mut = ty->is_mut;
+            out->inner->assoc_binding_name = ty->assoc_binding_name;
             return out->inner;
         }
     }
@@ -364,6 +398,13 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         out->type_args = (MbType **)mb_arena_alloc_array(arena, e->type_arg_count, sizeof(MbType *), 8u);
         for (i = 0u; i < e->type_arg_count; i += 1u) {
             out->type_args[i] = mb_clone_type_subst(arena, e->type_args[i], s);
+        }
+    }
+    if (e->path_qualifier_type_arg_count > 0u) {
+        out->path_qualifier_type_args = (MbType **)mb_arena_alloc_array(
+            arena, e->path_qualifier_type_arg_count, sizeof(MbType *), 8u);
+        for (i = 0u; i < e->path_qualifier_type_arg_count; i += 1u) {
+            out->path_qualifier_type_args[i] = mb_clone_type_subst(arena, e->path_qualifier_type_args[i], s);
         }
     }
     if (e->lhs != NULL) { out->lhs = mb_clone_expr_subst(arena, e->lhs, s); }

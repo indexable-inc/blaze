@@ -21,6 +21,17 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
 
 ## Build & Verify
 
+Use Make's job slots to compile the C sources in parallel. Give concurrent builds
+different `OUT` paths so each uses its own object directory.
+
+```sh
+make -C tools/mblaze -j8 mblaze-parallel CC=clang SANFLAGS= OUT=/tmp/mblaze-fast
+make -C tools/mblaze -j8 mblaze-parallel CC=clang OUT=/tmp/mblaze
+```
+
+Both use strict C99 with conversion and sign-conversion warnings. The second build
+also enables ASan and UBSan.
+
 ```sh
 # 1. Build mblaze (strict ISO C99 + ASan/UBSan)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \

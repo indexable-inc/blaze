@@ -2414,6 +2414,9 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return false;
             }
             return false;
+        case MB_TY_INFER:
+            ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "cannot compute the layout of an uninferred type");
+            return false;
         case MB_TY_TYPE_PARAM: {
             const MbType *bound = lookup_type_param(env, ty->name);
             if (bound == NULL) {
@@ -5031,6 +5034,8 @@ static uint64_t reflect_hash_type(uint64_t hash, const MbType *ty) {
     if (ty == NULL) { return reflect_hash_uint(hash, UINT64_MAX); }
     hash = reflect_hash_uint(hash, (uint64_t)ty->kind);
     switch (ty->kind) {
+        case MB_TY_INFER:
+            return hash;
         case MB_TY_PRIM:
             return reflect_hash_uint(hash, (uint64_t)ty->prim);
         case MB_TY_NAMED:
@@ -7319,6 +7324,9 @@ void mb_const_mangle_type_into(MbConstEnv *env, MbStrBuf *sb, const MbType *ty) 
         return;
     }
     switch (ty->kind) {
+        case MB_TY_INFER:
+            mb_strbuf_push_char(sb, '_');
+            return;
         case MB_TY_PRIM:
             mb_strbuf_push_cstr(sb, ce_prim_mangle_name(ty->prim));
             return;
