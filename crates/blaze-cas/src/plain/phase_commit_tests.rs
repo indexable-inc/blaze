@@ -2118,3 +2118,594 @@ fn stream_hasher_and_parallel_compact_match_serial_bit_for_bit() {
     let par_seg = run_compact(true);
     assert_eq!(serial_seg, par_seg, "parallel streamed compaction must produce the exact same segment (id, count, digest) as serial");
 }
+
+/// Regression + causal Rule-23 test for the live `~/.blaze/store/f7s4` P0 compaction bug:
+/// 1. On the exact observed tier distribution (`32` T0, `35` T1, `221` T2 @ `33 MiB`, `3` T3,
+///    `2` T4 = `293` open segments > `SEGMENTS_MOST` = `276`), bounded `Tiers::STORE` drains
+///    every tier cleanly with EVERY slice strictly bounded by `tiers.slice_cap(hi)` (`<= 128 MiB`
+///    for Tier 2, `<= 512 MiB` for Tier 3, `<= 2 GiB` for Tier 4) and total merged bytes within
+///    `tiers.merged_most`, while the planted control `TierPlant::UnboundedSlice` plans a single
+///    giant `> 3 GiB` merge slice (matching the observed 3.64 GiB / 89.58s stall).
+/// 2. On a real `Driven` store past `SEGMENTS_MOST` (`284` segments > `276`), a foreground commit
+///    NEVER synchronously merges (`merged_bytes == 0`) and flags `needs_bg_gc`, whereas the
+///    planted control `Plant::ForegroundFoldsAtBgThreshold` triggers synchronous foreground
+///    merging (`merged_bytes > 0`).
+#[test]
+fn bounded_tier_slices_drain_284_segment_backlog_without_multi_gb_amplification() {
+    use blaze_keyed::store::SEGMENT_MOST;
+    use super::core::{ROOT_LIFE_NS, SEGMENTS_MOST, TIER_FLOOR_BYTES, TierPlant, TierRow, Tiers};
+
+    let root = test_root();
+
+    // Part 1: Exact `f7s4` tier distribution (293 open segments > SEGMENTS_MOST = 276).
+    let make_f7s4_rows = || -> blaze_own::Vec<TierRow, &Frame> {
+        let mut rows = blaze_own::Vec::with_capacity_in(293, &root);
+        for _ in 0..32u32 {
+            rows.push(TierRow { len: 512 << 10, mergeable: true });
+        }
+        for _ in 0..35u32 {
+            rows.push(TierRow { len: 10 << 20, mergeable: true });
+        }
+        for _ in 0..221u32 {
+            rows.push(TierRow { len: 33 << 20, mergeable: true });
+        }
+        for _ in 0..3u32 {
+            rows.push(TierRow { len: 80 << 20, mergeable: true });
+        }
+        for _ in 0..2u32 {
+            rows.push(TierRow { len: 350 << 20, mergeable: true });
+        }
+        rows
+    };
+
+    // Planted control: pre-fix `TierPlant::UnboundedSlice` merges >3 GiB in ONE slice!
+    let planted_tiers = Tiers::capped(TIER_FLOOR_BYTES, SEGMENT_MOST, TierPlant::UnboundedSlice);
+    let planted_rows = make_f7s4_rows();
+    let planted_first = planted_tiers.merge(planted_rows.as_slice(), &root);
+    assert!(
+        planted_first.out_len > 3 << 30,
+        "planted TierPlant::UnboundedSlice control must plan a >3 GiB single merge slice (got {})",
+        planted_first.out_len
+    );
+
+    // Honest `Tiers::STORE`: drains all 293 open segments in bounded incremental slices!
+    let tiers = Tiers::STORE;
+    let mut rows = make_f7s4_rows();
+    let total_written: u64 = rows.iter().map(|r| r.len).sum();
+    let total_commits: u64 = rows.len() as u64;
+    let mut total_merged = 0u64;
+    let mut max_tier2_slice = 0u64;
+    let mut slices = 0u32;
+    loop {
+        let m = tiers.merge(rows.as_slice(), &root);
+        if m.rows.is_empty() {
+            break;
+        }
+        let max_in_tier = m.rows.iter().map(|&idx| tiers.tier(rows[idx].len)).max().unwrap_or(0);
+        let bound = tiers.slice_cap(max_in_tier);
+        assert!(
+            m.out_len <= bound,
+            "slice {slices} (max_in_tier={max_in_tier}) exceeded slice_cap {bound}: out_len={}",
+            m.out_len
+        );
+        if max_in_tier == 2 {
+            max_tier2_slice = max_tier2_slice.max(m.out_len);
+        }
+        total_merged = total_merged.saturating_add(m.out_len);
+        // Apply merge to model rows at the newest picked position.
+        let newest = *m.rows.last().expect("non-empty merge");
+        let place = (0..newest).filter(|i| !m.rows.contains(i)).count();
+        let mut kept = blaze_own::Vec::with_capacity_in(rows.len(), &root);
+        for (idx, row) in rows.iter().enumerate() {
+            if !m.rows.contains(&idx) {
+                kept.push(*row);
+            }
+        }
+        kept.insert(place.min(kept.len()), TierRow { len: m.out_len, mergeable: true });
+        rows = kept;
+        slices += 1;
+        assert!(slices < 256, "bounded tier merges must converge well within 256 slices");
+    }
+    assert!(slices > 10, "expected multi-slice incremental drain, got {slices} slices");
+    assert!(
+        max_tier2_slice > 0 && max_tier2_slice <= 128 << 20,
+        "Tier-2 slices must stay <= 128 MiB (got {max_tier2_slice})"
+    );
+    assert!(
+        rows.len() <= tiers.segments_most(total_written),
+        "drained rows {} exceeded segments_most {}",
+        rows.len(),
+        tiers.segments_most(total_written)
+    );
+    assert!(
+        total_merged <= tiers.merged_most(total_written, total_commits),
+        "total_merged {total_merged} exceeded amortization bound {}",
+        tiers.merged_most(total_written, total_commits)
+    );
+
+    // Part 2: Foreground commits past `SEGMENTS_MOST` (284 > 276) NEVER synchronously merge.
+    const PAST_BOUND: u32 = (SEGMENTS_MOST as u32) + 8;
+    let sim = {
+        let mut w = Driven::with(Sim::new(701, Faults::default()), Path::new("/sim"), reached_cfg(1, &root), &root).expect("seed 284 open");
+        for i in 0..PAST_BOUND {
+            let n = 700_000 + i;
+            let k = record(n);
+            w.put(k, Namespace::LOCAL, TAG, &value(n)).expect("put");
+            w.commit_with(&[]).expect("commit");
+        }
+        assert_eq!(w.core().segments().len(), PAST_BOUND as usize);
+        assert_eq!(
+            w.core().put_path().merged_bytes,
+            0,
+            "284 foreground commits past SEGMENTS_MOST (276) must have merged_bytes == 0"
+        );
+        w.into_driver()
+    };
+    let fg_key = record(799_999);
+    let sim = {
+        let mut w2 = Driven::with(sim, Path::new("/sim"), reached_cfg(2, &root), &root).expect("fg reopen");
+        w2.put(fg_key, Namespace::LOCAL, TAG, &value(799_999)).expect("fg put");
+        w2.root_for("fg.check", &[fg_key], ROOT_LIFE_NS).expect("fg root");
+        w2.release_lease();
+        w2.commit_with(&[]).expect("fg commit over 284 segments");
+        assert_eq!(
+            w2.core().put_path().merged_bytes,
+            0,
+            "foreground commit over 284 segments must never synchronously merge (merged_bytes == 0)"
+        );
+        let now = w2.driver().wall_ns();
+        assert!(w2.needs_bg_gc(now), "285 segments must wake detached background GC");
+        w2.into_driver()
+    };
+
+    // Planted foreground control: `Plant::ForegroundFoldsAtBgThreshold` triggers synchronous merge!
+    let mut planted_fg = Driven::planted(sim, Path::new("/sim"), reached_cfg(3, &root), Plant::ForegroundFoldsAtBgThreshold, &root)
+        .expect("planted fg reopen");
+    planted_fg.put(record(799_998), Namespace::LOCAL, TAG, &value(799_998)).expect("planted put");
+    planted_fg.release_lease();
+    planted_fg.commit_with(&[]).expect("planted commit");
+    assert!(
+        planted_fg.core().put_path().merged_bytes > 0,
+        "oracle control: Plant::ForegroundFoldsAtBgThreshold must trigger merged_bytes > 0 in foreground"
+    );
+}
+
+/// Rule-43 DST with hostile tiny caps (`Tiers::capped`), concurrent foreground commits updating
+/// roots & bumping candidate `.touched` while background `Liveness::Reached` compaction streams,
+/// power cuts (`sim.crash()`), and planted-bug controls:
+///
+/// Proves:
+/// 1. Foreground commits NEVER synchronously tier-merge (`merged_bytes == 0`).
+/// 2. Every background tiered merge slice stays within `tiers.slice_cap(max_in_tier)` (hostile
+///    tiny cap: `floor = 512 B`, `cap = 32 KiB`, `slice_cap(0) = 4 KiB`, `slice_cap(1) = 16 KiB`).
+/// 3. Lossless tiered merges (`SliceMode::Lossless`) do NOT abort when concurrent foreground
+///    commits update roots or reuse (`.touched`-bump) records inside candidate segments — draining
+///    the segment backlog cleanly without livelock!
+/// 4. 100% of durably committed & rooted records survive byte-for-byte across concurrent merges
+///    and simulated power cuts (`sim.crash()` + boot-2 reopen).
+/// 5. Planted-bug control (`Plant::TieredMergePrunesAndAbortsOnTouch`): reproduces the exact
+///    pre-fix concurrent livelock where `Liveness::Reached` tiered merges abort on concurrent
+///    root updates and `.touched` bumps (`tier_aborts > 0`).
+#[test]
+fn concurrent_lossless_tier_compaction_drains_without_livelock_under_tiny_caps_and_faults() {
+    use core::time::Duration;
+    use blaze_core::{Driver, Effect, wait::Deadline};
+    use blaze_sim::Config as SimConfig;
+    use super::core::{EffectList, INDEX_CHUNK, MERGE_BUFFER, Plain, ROOT_LIFE_NS, TIER_SEGMENTS_MOST, TierPlant, Tiers, WINDOW};
+
+    const TINY_FLOOR: u64 = 512;
+    const TINY_CAP: u64 = 32 << 10;
+    const TINY_TIERS: Tiers = Tiers::capped(TINY_FLOOR, TINY_CAP, TierPlant::None);
+
+    fn settle(sim: &mut Sim, store: &mut Plain<&Frame>, effects: &mut EffectList) -> Result<(), String> {
+        let mut done = core::iter::empty().collect();
+        for _ in 0..200_000u32 {
+            if !effects.is_empty() {
+                sim.submit(effects);
+            }
+            if let Some(why) = store.broken() {
+                return Err(format!("store broke: {why}"));
+            }
+            if store.ready() && effects.is_empty() && sim.in_flight() == 0 {
+                return Ok(());
+            }
+            let now = sim.now();
+            sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+            let wall = sim.wall_ns();
+            for c in done.drain(..) {
+                if store.owns(c.tag) {
+                    store.complete(c, wall, effects);
+                }
+            }
+        }
+        Err(format!("store did not settle (phase={})", store.what()))
+    }
+
+    fn open_tiny<'f>(sim: &mut Sim, n: u64, boot: u64, plant: Plant, root: &'f Frame) -> Result<Plain<&'f Frame>, String> {
+        let mut c = reached_cfg(n, root);
+        c.boot = boot;
+        let mut p = Plain::tiered(c, root, plant, TINY_TIERS, MERGE_BUFFER, INDEX_CHUNK);
+        let mut fx = EffectList::new();
+        p.open_whole(&mut fx);
+        settle(sim, &mut p, &mut fx)?;
+        p.handed();
+        Ok(p)
+    }
+
+    struct ScenarioOutcome {
+        tier_slices: u32,
+        tier_aborts: u32,
+        fg_merged_bytes: u64,
+        touched_candidate: bool,
+        crashed_mid_compact: bool,
+        sync_fault_recovered: bool,
+    }
+
+    let run_scenario = |seed: u64, payload_len: usize, extra_segs: u32, do_crash: bool, do_sync_fault: bool, touch_only_no_new_root: bool, plant: Plant| -> Result<ScenarioOutcome, String> {
+        let root = test_root();
+        let mut sim = Sim::new(seed, Faults::default());
+        let mut boot = 1u64;
+        let mut next_nonce = 1u64;
+        let mut durable_keys: blaze_own::Vec<(u32, Key, blaze_own::Vec<u8, &Frame>), &Frame> = blaze_own::Vec::new_in(&root);
+        let mut committed_roots: blaze_own::Vec<String, &Frame> = blaze_own::Vec::new_in(&root);
+
+        // Seed `WINDOW + extra_segs` aged segments (~payload_len each) so they cross tier
+        // boundaries under `TINY_TIERS` AND exceed `WINDOW` (the exact condition where pre-fix
+        // `Liveness::Reached` switched tiered merges to `SliceMode::Pruned`!).
+        let total_seed = u32::try_from(WINDOW).unwrap_or(16) + extra_segs;
+        for i in 0..total_seed {
+            next_nonce += 1;
+            let mut w = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
+            let id = 810_000 + i;
+            let k = record(id);
+            let mut bytes = blaze_own::Vec::with_capacity_in(payload_len, &root);
+            for b in 0..payload_len {
+                bytes.push(u8::try_from((id as usize).wrapping_mul(31).wrapping_add(b) & 0xff).unwrap_or(0));
+            }
+            w.put(k, Namespace::LOCAL, TAG, bytes.as_slice()).map_err(|e| format!("seed put: {e}"))?;
+            if i == 0 {
+                w.root_for("keep.0", &[k], ROOT_LIFE_NS).map_err(|e| format!("root keep.0: {e}"))?;
+                committed_roots.push("keep.0".to_owned());
+            }
+            w.release_lease();
+            let mut fx = EffectList::new();
+            w.commit(&[], sim.wall_ns(), &mut fx).map_err(|e| format!("seed commit: {e}"))?;
+            settle(&mut sim, &mut w, &mut fx)?;
+            w.take_committed().ok_or("missing committed")?.map_err(|e| format!("commit err: {e}"))?;
+            assert_eq!(w.put_path().merged_bytes, 0, "foreground seed commit must have merged_bytes == 0");
+            durable_keys.push((id, k, bytes));
+        }
+
+        let mut tier_slices = 0u32;
+        let mut tier_aborts = 0u32;
+        let mut fg_merged_bytes = 0u64;
+        let mut touched_candidate = false;
+        let mut crashed_mid_compact = false;
+        let mut sync_fault_recovered = false;
+
+        // Phase A: Interleave concurrent foreground commits (updating roots + bumping candidate
+        // `.touched`) while background compaction is paused mid-stream right before `Effect::Lock`.
+        // Also inject a mid-compaction power cut (dropping in-flight GC right before `Lock`) and
+        // a sync fault on a compaction slice, proving crash & fault recovery leave zero corruption.
+        let mut round = 0u32;
+        while round < 6 {
+            round += 1;
+            next_nonce += 1;
+            let mut gc = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
+            let mut before_segs: blaze_own::Vec<(u64, u64, bool), &Frame> = blaze_own::Vec::with_capacity_in(gc.named_rows().len(), &root);
+            for s in gc.named_rows() {
+                before_segs.push((s.id, s.file_len(), s.local));
+            }
+            let mut fx = EffectList::new();
+            if !gc.compact(&mut fx) {
+                break;
+            }
+            // Drive GC until right before `Effect::Lock` (streaming copy already written!).
+            let mut held_lock: Option<Effect> = None;
+            let mut done = core::iter::empty().collect();
+            for _ in 0..200_000u32 {
+                if let Some(pos) = fx.iter().position(|e| matches!(e, Effect::Lock { .. })) {
+                    held_lock = Some(fx.remove(pos));
+                    if !fx.is_empty() {
+                        sim.submit(&mut fx);
+                    }
+                    while sim.in_flight() > 0 {
+                        let now = sim.now();
+                        sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+                        let wall = sim.wall_ns();
+                        for c in done.drain(..) {
+                            if gc.owns(c.tag) {
+                                gc.complete(c, wall, &mut fx);
+                            }
+                        }
+                    }
+                    break;
+                }
+                if !fx.is_empty() {
+                    sim.submit(&mut fx);
+                }
+                if gc.ready() || gc.broken().is_some() || sim.in_flight() == 0 {
+                    break;
+                }
+                let now = sim.now();
+                sim.poll(&mut done, Deadline::after(now, Duration::from_secs(1)));
+                let wall = sim.wall_ns();
+                for c in done.drain(..) {
+                    if gc.owns(c.tag) {
+                        gc.complete(c, wall, &mut fx);
+                    }
+                }
+            }
+
+            if held_lock.is_some() && do_crash && !crashed_mid_compact && round == 2 {
+                // Power cut MID-COMPACTION (after streamed copy wrote, before GC flips)!
+                sim.crash();
+                boot += 1;
+                sim.advance(Duration::from_secs(1));
+                crashed_mid_compact = true;
+                continue;
+            }
+
+            if held_lock.is_some() && do_sync_fault && !sync_fault_recovered && round == 3 {
+                // Inject a sync failure on GC's flip; store must fail cleanly without corrupting disk!
+                sim.fail_syncs(true);
+                fx.push(held_lock.take().expect("held lock"));
+                let fault_res = settle(&mut sim, &mut gc, &mut fx);
+                sim.fail_syncs(false);
+                if fault_res.is_err() || gc.broken().is_some() {
+                    sync_fault_recovered = true;
+                }
+                continue;
+            }
+
+            // While GC holds its streamed copy before `Effect::Lock`, a concurrent foreground
+            // writer commits and touches `keep.0`'s segment (seg 0, oldest candidate in tier 0/1!).
+            let mut touched_seg_after: Option<(u64, u64)> = None;
+            if held_lock.is_some() {
+                next_nonce += 1;
+                let mut fg = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
+                let seg0_id = before_segs[0].0;
+                let seg0_touched_before = fg.segment_touched(seg0_id).unwrap_or(0);
+                let reused_k = durable_keys[0].1;
+                if touch_only_no_new_root {
+                    // Re-publish `keep.0` with its SAME key + one new key (bumping `seg0.touched`
+                    // while touching candidate segment 0).
+                    let fg_id = 850_000 + round;
+                    let fg_k = record(fg_id);
+                    let mut fg_bytes = blaze_own::Vec::with_capacity_in(128, &root);
+                    for b in 0..128usize {
+                        fg_bytes.push(u8::try_from((fg_id as usize).wrapping_mul(17).wrapping_add(b) & 0xff).unwrap_or(0));
+                    }
+                    fg.put(fg_k, Namespace::LOCAL, TAG, fg_bytes.as_slice()).map_err(|e| format!("fg put: {e}"))?;
+                    fg.root_for("keep.0", &[reused_k, fg_k], ROOT_LIFE_NS).map_err(|e| format!("fg root keep.0: {e}"))?;
+                    fg.release_lease();
+                    let mut fg_fx = EffectList::new();
+                    fg.commit(&[], sim.wall_ns(), &mut fg_fx).map_err(|e| format!("fg commit: {e}"))?;
+                    settle(&mut sim, &mut fg, &mut fg_fx)?;
+                    fg.take_committed().ok_or("fg missing")?.map_err(|e| format!("fg err: {e}"))?;
+                    fg_merged_bytes = fg_merged_bytes.saturating_add(fg.put_path().merged_bytes);
+                    durable_keys.push((fg_id, fg_k, fg_bytes));
+                } else {
+                    let fg_id = 850_000 + round;
+                    let fg_k = record(fg_id);
+                    let mut fg_bytes = blaze_own::Vec::with_capacity_in(128, &root);
+                    for b in 0..128usize {
+                        fg_bytes.push(u8::try_from((fg_id as usize).wrapping_mul(17).wrapping_add(b) & 0xff).unwrap_or(0));
+                    }
+                    fg.put(fg_k, Namespace::LOCAL, TAG, fg_bytes.as_slice()).map_err(|e| format!("fg put: {e}"))?;
+                    let root_name = format!("fg.live.{round}");
+                    fg.root_for(&root_name, &[fg_k, reused_k], ROOT_LIFE_NS).map_err(|e| format!("fg root: {e}"))?;
+                    fg.release_lease();
+                    let mut fg_fx = EffectList::new();
+                    fg.commit(&[], sim.wall_ns(), &mut fg_fx).map_err(|e| format!("fg commit: {e}"))?;
+                    settle(&mut sim, &mut fg, &mut fg_fx)?;
+                    fg.take_committed().ok_or("fg missing")?.map_err(|e| format!("fg err: {e}"))?;
+                    fg_merged_bytes = fg_merged_bytes.saturating_add(fg.put_path().merged_bytes);
+                    committed_roots.push(root_name);
+                    durable_keys.push((fg_id, fg_k, fg_bytes));
+                }
+                let seg0_touched_after = fg.segment_touched(seg0_id).unwrap_or(0);
+                if seg0_touched_after > seg0_touched_before {
+                    touched_seg_after = Some((seg0_id, seg0_touched_after));
+                }
+            }
+            if let Some(lock) = held_lock {
+                fx.push(lock);
+            }
+            settle(&mut sim, &mut gc, &mut fx)?;
+            let Some(sliced) = gc.take_sliced() else {
+                break;
+            };
+            if sliced.merged {
+                if sliced.aborted {
+                    tier_aborts += 1;
+                    if touched_seg_after.is_some() {
+                        touched_candidate = true;
+                    }
+                } else if sliced.segments > 0 {
+                    tier_slices += 1;
+                    let after_rows = gc.named_rows();
+                    // If `seg0` was replaced by this lossless merge after being touched concurrently,
+                    // verify the replacement segment inherited `touched >= seg0_touched_after`!
+                    if let Some((seg0_id, bumped_touched)) = touched_seg_after
+                        && !after_rows.iter().any(|r| r.id == seg0_id && r.local)
+                    {
+                        touched_candidate = true;
+                        let max_new_touched = after_rows
+                            .iter()
+                            .filter(|r| r.local && !before_segs.iter().any(|&(id, _, was_local)| was_local && id == r.id))
+                            .map(|r| r.touched)
+                            .max()
+                            .unwrap_or(0);
+                        if max_new_touched < bumped_touched {
+                            return Err(format!(
+                                "lossless merge replacement dropped concurrent touch: got {max_new_touched}, want >= {bumped_touched}"
+                            ));
+                        }
+                    }
+                    // Exact per-slice bound: find the max tier among local segments actually
+                    // replaced by this slice (falling back to the lowest overfull open tier if the
+                    // merged output reused a candidate's exact ID).
+                    let max_in_tier = before_segs
+                        .iter()
+                        .filter(|&&(id, _, was_local)| was_local && !after_rows.iter().any(|r| r.id == id && r.local))
+                        .map(|&(_, len, _)| TINY_TIERS.tier(len))
+                        .max()
+                        .unwrap_or_else(|| {
+                            before_segs
+                                .iter()
+                                .filter(|&&(_, len, was_local)| was_local && !TINY_TIERS.closed(len))
+                                .map(|&(_, len, _)| TINY_TIERS.tier(len))
+                                .max()
+                                .unwrap_or(0)
+                        });
+                    let bound = TINY_TIERS.slice_cap(max_in_tier);
+                    if sliced.bytes_out > bound {
+                        return Err(format!(
+                            "tiered slice bytes_out={} exceeded exact slice_cap({max_in_tier})={bound}",
+                            sliced.bytes_out,
+                        ));
+                    }
+                }
+            }
+            if tier_aborts >= 4 {
+                break;
+            }
+        }
+
+        // Phase B: Finish draining remaining open tiers (for honest runs) so we can assert the
+        // exact per-tier invariant `count[t] <= TIER_SEGMENTS_MOST` on every open tier!
+        if plant == Plant::None {
+            for _ in 0..32u32 {
+                next_nonce += 1;
+                let mut gc = open_tiny(&mut sim, next_nonce, boot, plant, &root)?;
+                let mut open_counts = [0usize; 16];
+                for seg in gc.named_rows() {
+                    if seg.local && !seg.published && !TINY_TIERS.closed(seg.file_len()) {
+                        open_counts[TINY_TIERS.tier(seg.file_len())] += 1;
+                    }
+                }
+                if open_counts.iter().all(|&c| c <= TIER_SEGMENTS_MOST) {
+                    break;
+                }
+                let mut before_segs: blaze_own::Vec<(u64, u64, bool), &Frame> = blaze_own::Vec::with_capacity_in(gc.named_rows().len(), &root);
+                for s in gc.named_rows() {
+                    before_segs.push((s.id, s.file_len(), s.local));
+                }
+                let mut fx = EffectList::new();
+                if !gc.compact(&mut fx) {
+                    break;
+                }
+                settle(&mut sim, &mut gc, &mut fx)?;
+                let Some(sliced) = gc.take_sliced() else { break };
+                if sliced.merged && !sliced.aborted && sliced.segments > 0 {
+                    tier_slices += 1;
+                    let after_rows = gc.named_rows();
+                    let max_in_tier = before_segs
+                        .iter()
+                        .filter(|&&(id, _, was_local)| was_local && !after_rows.iter().any(|r| r.id == id && r.local))
+                        .map(|&(_, len, _)| TINY_TIERS.tier(len))
+                        .max()
+                        .unwrap_or_else(|| {
+                            before_segs
+                                .iter()
+                                .filter(|&&(_, len, was_local)| was_local && !TINY_TIERS.closed(len))
+                                .map(|&(_, len, _)| TINY_TIERS.tier(len))
+                                .max()
+                                .unwrap_or(0)
+                        });
+                    let bound = TINY_TIERS.slice_cap(max_in_tier);
+                    if sliced.bytes_out > bound {
+                        return Err(format!(
+                            "drain slice bytes_out={} exceeded exact slice_cap({max_in_tier})={bound}",
+                            sliced.bytes_out,
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Reopen on a fresh boot (forces full verification of any unsealed segments) and verify
+        // EVERY committed root name, EVERY rooted record's exact bytes, AND exact per-tier bounds!
+        boot += 1;
+        next_nonce += 1;
+        let reader = open_tiny(&mut sim, next_nonce, boot, Plant::None, &root)?;
+        if !reader.report().lost.is_empty() {
+            return Err(format!("reader lost segments after recovery: {:?}", reader.report().lost));
+        }
+        for name in &committed_roots {
+            if reader.root_named(name.as_str()).is_none() {
+                return Err(format!("committed root {name} missing after concurrent compaction/crash"));
+            }
+        }
+        for &(id, k, ref expected) in &durable_keys {
+            if id == 810_000 || id >= 850_000 {
+                let got = reader.get(&k).ok_or_else(|| format!("rooted record {id} missing after concurrent compaction/crash"))?;
+                if got.bytes != expected.as_slice() {
+                    return Err(format!("rooted record {id} corrupted after concurrent compaction/crash"));
+                }
+            }
+        }
+        if plant == Plant::None {
+            let mut open_counts = [0usize; 16];
+            for seg in reader.named_rows() {
+                if seg.local && !seg.published && !TINY_TIERS.closed(seg.file_len()) {
+                    open_counts[TINY_TIERS.tier(seg.file_len())] += 1;
+                }
+            }
+            if let Some((t, c)) = open_counts.iter().copied().enumerate().find(|&(_, c)| c > TIER_SEGMENTS_MOST) {
+                return Err(format!("tier {t} still holds {c} open segments > K={TIER_SEGMENTS_MOST} after drain: {open_counts:?}"));
+            }
+        }
+        Ok(ScenarioOutcome {
+            tier_slices,
+            tier_aborts,
+            fg_merged_bytes,
+            touched_candidate,
+            crashed_mid_compact,
+            sync_fault_recovered,
+        })
+    };
+
+    // 1. Randomized DST across hostile tiny-cap payloads, backlogs, mid-compaction crashes, and sync faults.
+    let cfg_sim = SimConfig::cases(12).must_reach(&["lossless_tier_merged", "candidate_touched", "crash_recovered", "sync_fault_recovered"]);
+    blaze_sim::check(cfg_sim, |tape| {
+        let seed = tape.next_u64("sim seed");
+        let payload_len = tape.int_in(400..=1800usize, "payload len");
+        let extra_segs = tape.int_in(4..=10u32, "extra aged segs");
+        let do_crash = tape.coin("crash mid compaction");
+        let do_sync_fault = tape.coin("sync fault mid compaction");
+        let touch_only = tape.coin("touch existing root only");
+        let out = run_scenario(seed, payload_len, extra_segs, do_crash, do_sync_fault, touch_only, Plant::None)
+            .unwrap_or_else(|why| panic!("seed {seed}: {why}"));
+        assert_eq!(out.fg_merged_bytes, 0, "seed {seed}: foreground commits must never merge bytes");
+        assert!(out.tier_slices > 0, "seed {seed}: expected at least one lossless tiered merge slice to land");
+        assert_eq!(
+            out.tier_aborts, 0,
+            "seed {seed}: lossless tiered merge must never livelock/abort on concurrent root commits or .touched bumps"
+        );
+        tape.reached("lossless_tier_merged");
+        if out.touched_candidate {
+            tape.reached("candidate_touched");
+        }
+        if out.crashed_mid_compact {
+            tape.reached("crash_recovered");
+        }
+        if out.sync_fault_recovered {
+            tape.reached("sync_fault_recovered");
+        }
+    });
+
+    // 2. Planted-bug control: `Plant::TieredMergePrunesAndAbortsOnTouch` reproduces the exact
+    //    pre-fix livelock where concurrent foreground commits bumping `.touched` + roots abort
+    //    EVERY `Liveness::Reached` tiered merge slice!
+    let planted = run_scenario(42, 1200, 8, false, false, false, Plant::TieredMergePrunesAndAbortsOnTouch)
+        .expect("planted scenario");
+    assert!(planted.touched_candidate, "planted scenario must actually bump a candidate segment's .touched");
+    assert!(
+        planted.tier_aborts > 0 && planted.tier_slices == 0,
+        "oracle control: Plant::TieredMergePrunesAndAbortsOnTouch must livelock/abort on concurrent commits (slices={}, aborts={})",
+        planted.tier_slices,
+        planted.tier_aborts,
+    );
+}
