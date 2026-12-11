@@ -12,6 +12,7 @@
 typedef struct MbDynTraitRec {
     MbStr name;
     MbItem *trait_item;
+    int32_t trait_idx;
 } MbDynTraitRec;
 
 typedef struct MbDynImplRec {

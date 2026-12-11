@@ -174,6 +174,12 @@ static const Stage0Case CASES[] = {
         "tests/27_wavek_live_regex_roots_meter_reclaim_trace_machine.rs",
         "re_ok=1 roots_ok=1 meter=3/1500/13 reclaim=42/0 trace_ok=1 mach=2/99\n",
         9
+    },
+    {
+        "28_pass2_mod_dyn_scoping",
+        "tests/28_pass2_mod_dyn_scoping.rs",
+        "mod2a=40 plant=10 dyn=42/47 vec=42 cell=15/13 text=99/0 turbo=77\n",
+        0
     }
 };
 

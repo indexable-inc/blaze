@@ -362,6 +362,8 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
 }
 
 /* Skip one item starting at toks[i] (after attributes), returning next index */
+static bool tok_is_ident_like(MbTokKind k);
+
 static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
     bool ends_at_semi = false;
     bool is_comma_elem = false;
@@ -409,8 +411,26 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
             } else if (fk == MB_TOK_IDENT && p + 1u < len && toks[p + 1u].kind == MB_TOK_BANG) {
                 /* Macro invocation item/stmt */
             } else {
-                /* Struct field, struct literal field, match arm, enum variant, etc. */
-                is_comma_elem = true;
+                /* Check for path-qualified macro invocation, e.g. `std::thread_local! { ... }` */
+                size_t mp = p;
+                bool is_path_macro = false;
+                if (mp < len && toks[mp].kind == MB_TOK_COLONCOLON) {
+                    mp += 1u;
+                }
+                if (mp < len && tok_is_ident_like(toks[mp].kind)) {
+                    mp += 1u;
+                    while (mp + 1u < len && toks[mp].kind == MB_TOK_COLONCOLON &&
+                           tok_is_ident_like(toks[mp + 1u].kind)) {
+                        mp += 2u;
+                    }
+                    if (mp < len && toks[mp].kind == MB_TOK_BANG) {
+                        is_path_macro = true;
+                    }
+                }
+                if (!is_path_macro) {
+                    /* Struct field, struct literal field, match arm, enum variant, etc. */
+                    is_comma_elem = true;
+                }
             }
         }
     }
