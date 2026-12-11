@@ -4,6 +4,8 @@ import BlazeVerifiedBootstrap.ProofKernel
 import BlazeVerifiedBootstrap.QttErasure
 import BlazeVerifiedBootstrap.MultiFunc
 import BlazeVerifiedBootstrap.BinFormat
+import BlazeVerifiedBootstrap.ArenaSlices
+import BlazeVerifiedBootstrap.SelfHostCore
 
 /-!
 # BlazeVerifiedBootstrap — Pure-Math Verified Bootstrap Endgame Foundation
@@ -33,6 +35,16 @@ on top of `BlazeAarch64` and `BlazeSemantics` (zero duplicate ISA or memory mode
   (`emitMacho64Aarch64`) executable emitters with `emitElf64_header_valid`,
   `emitElf64_decodes_exact_code`, and full-chain `qtt_to_elf64_end_to_end` &
   `multiFunc_to_elf64_end_to_end` theorems.
+- `BlazeVerifiedBootstrap.ArenaSlices`: Formally verified deterministic bump-arena allocator
+  (`using alloc`: `BumpArena`, `alloc_bump`, `bump_alloc_disjoint`, `bump_alloc_within_bounds`,
+  `bump_alloc_in_sfi_slice`), `Qty.zero`-erased bounds-check elimination (`Slice`,
+  `slice_bounds_safe`, `qtt_bce_preserves_semantics`), and executable `MultiFunc` `fnBumpAlloc`
+  with universal refinement (`fnBumpAlloc_refines_alloc_bump`).
+- `BlazeVerifiedBootstrap.SelfHostCore`: First verified self-hosting ASCII byte-tokenizer,
+  Armv8-A/stack-VM bytecode compiler, and stack-VM evaluator written directly IN `MultiFunc`
+  MiniBlaze (`selfHostCoreProg`), compiled via `MultiFunc.compileMultiFunc` → AArch64 words →
+  ELF64 & Mach-O executables with `selfHostCore_end_to_end_verified` and strict zero-TCB SFI
+  counterpart `selfHostStrict_end_to_end_verified` (`verifyAarch64Blob .strict = true`).
 - `BlazeVerifiedBootstrap.Axioms`: Kernel `#print axioms` audit over all master theorems
   verifying zero `sorry`, zero custom axioms, and zero `Lean.ofReduceBool`.
 -/

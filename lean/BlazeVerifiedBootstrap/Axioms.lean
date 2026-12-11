@@ -4,12 +4,14 @@ import BlazeVerifiedBootstrap.ProofKernel
 import BlazeVerifiedBootstrap.QttErasure
 import BlazeVerifiedBootstrap.MultiFunc
 import BlazeVerifiedBootstrap.BinFormat
+import BlazeVerifiedBootstrap.ArenaSlices
+import BlazeVerifiedBootstrap.SelfHostCore
 
 /-!
 # BlazeVerifiedBootstrap.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat}`.
+`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat, ArenaSlices, SelfHostCore}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -103,3 +105,38 @@ cd lean && lake env lean BlazeVerifiedBootstrap/Axioms.lean
 #print axioms BlazeVerifiedBootstrap.BinFormat.recFibElf64_decodes
 #print axioms BlazeVerifiedBootstrap.BinFormat.qttLinearElf64_decodes
 #print axioms BlazeVerifiedBootstrap.BinFormat.recFactMacho64_decodes
+
+-- Verified Bump-Arena (`using alloc`), Bounds-Checked Slices & `Qty.zero`-erased BCE
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_preserves_wf
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_within_bounds
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_disjoint
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_chain_disjoint
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_aligned_within_bounds
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_aligned_disjoint
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.bump_alloc_in_sfi_slice
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.slice_bounds_safe
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.slice_word64_bounds_safe
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.qtt_bce_preserves_semantics
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.qtt_bce_proof_zero_instructions
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.qttBceSliceProg_sfi_verified
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.progBumpAlloc_compiles
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.fnBumpAlloc_witness_ok
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.fnBumpAlloc_refines_alloc_bump
+#print axioms BlazeVerifiedBootstrap.ArenaSlices.fnBumpAlloc_oom_preserves_mem
+
+-- Verified Self-Hosting Byte-Tokenizer / Expression-Compiler Core (MiniBlaze → AArch64 + ELF64/Mach-O)
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.verifyMultiFuncSfiBlob_sound
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.arm_opwords_match_encoder
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_compiles
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_sfi_verified
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_elf64_valid
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_elf64_decodes
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_macho64_decodes
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_emitted_aarch64_decodes
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.sampleInitMem_valid
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_source_witness
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostCore_end_to_end_verified
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_compiles
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_sfi_verified
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_source_witness
+#print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_end_to_end_verified
