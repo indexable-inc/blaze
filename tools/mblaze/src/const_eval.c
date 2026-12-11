@@ -210,6 +210,7 @@ void mb_const_env_set_target_ptr(MbConstEnv *env, uint64_t ptr_size, uint64_t pt
 void mb_const_env_clear_err(MbConstEnv *env) {
     if (env != NULL) {
         memset(&env->last_err, 0, sizeof(env->last_err));
+        env->fuel_used = 0u;
     }
 }
 
@@ -3235,6 +3236,19 @@ static bool eval_builtin_method(
         }
     }
     if (cval_is_int(recv)) {
+        if (mb_str_eq_cstr(method, "div_ceil") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
+            MbConstVal lhs = *recv;
+            MbConstVal rhs = args[0];
+            if (!unify_int_operands(env, &lhs, &rhs, span)) {
+                return false;
+            }
+            if (rhs.v.u64 == 0u) {
+                ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "div_ceil by zero");
+                return false;
+            }
+            *out = mb_cval_u64((lhs.v.u64 / rhs.v.u64) + ((lhs.v.u64 % rhs.v.u64 != 0u) ? 1u : 0u), lhs.int_prim);
+            return true;
+        }
         if (mb_str_eq_cstr(method, "wrapping_add") && arg_count == 1u) {
             return eval_int_binop(env, MB_BIN_ADD, *recv, args[0], true, span, out);
         }
@@ -3382,13 +3396,14 @@ static bool eval_builtin_method(
  * Call execution for registered const fn
  * ========================================================================= */
 
-static bool eval_const_fn_item(
+static bool eval_const_fn_item_ex(
     MbConstEnv *env,
     const MbItem *fn_item,
     const MbConstVal *args,
     size_t arg_count,
     MbSpan call_span,
-    MbConstVal *out
+    MbConstVal *out,
+    MbConstVal *out_self
 ) {
     size_t saved_local_base;
     size_t saved_local_count;
@@ -3455,6 +3470,10 @@ static bool eval_const_fn_item(
         return false;
     }
 
+    if (out_self != NULL && has_self != 0u && saved_local_count < env->local_count) {
+        *out_self = env->locals[saved_local_count].val;
+    }
+
     env->cur_call_depth -= 1u;
     env->local_count = saved_local_count;
     env->local_base = saved_local_base;
@@ -3474,6 +3493,17 @@ static bool eval_const_fn_item(
     }
     *out = ret_val;
     return true;
+}
+
+static bool eval_const_fn_item(
+    MbConstEnv *env,
+    const MbItem *fn_item,
+    const MbConstVal *args,
+    size_t arg_count,
+    MbSpan call_span,
+    MbConstVal *out
+) {
+    return eval_const_fn_item_ex(env, fn_item, args, arg_count, call_span, out, NULL);
 }
 
 /* =========================================================================
@@ -3829,11 +3859,24 @@ static bool eval_expr_flow(
                 MbStr head = expr->path_segs[expr->path_seg_count - 2u];
                 MbStr tail = expr->path_segs[expr->path_seg_count - 1u];
                 MbStr joined = join_scoped_name(env->arena, head, tail);
+                MbStr dunder;
+                {
+                    MbStrBuf dsb;
+                    mb_strbuf_init(&dsb);
+                    mb_strbuf_push_str(&dsb, head);
+                    mb_strbuf_push_cstr(&dsb, "__");
+                    mb_strbuf_push_str(&dsb, tail);
+                    dunder = mb_arena_copy_str(env->arena, mb_strbuf_as_str(&dsb));
+                    mb_strbuf_free(&dsb);
+                }
                 if (eval_prim_assoc_const(env, head, tail, out)) {
                     return true;
                 }
                 if (find_const_rec(env, joined) != NULL) {
                     return mb_const_eval_const(env, joined, out);
+                }
+                if (find_const_rec(env, dunder) != NULL) {
+                    return mb_const_eval_const(env, dunder, out);
                 }
                 if (find_const_rec(env, tail) != NULL) {
                     return mb_const_eval_const(env, tail, out);
@@ -4187,6 +4230,9 @@ static bool eval_expr_flow(
                     *out = mb_cval_struct(env->arena, expr->callee->name, fields, expr->arg_count, true);
                     return true;
                 }
+                if (mb_str_eq_cstr(expr->callee->name, "idx") && expr->arg_count == 1u) {
+                    return eval_cast_prim(env, &eval_args[0], MB_PRIM_USIZE, expr->span, out);
+                }
                 /* Builtin Option::Some / Result::Ok / Result::Err */
                 if (mb_str_eq_cstr(expr->callee->name, "Some") && expr->arg_count == 1u) {
                     *out = mb_cval_enum_tuple(
@@ -4213,8 +4259,24 @@ static bool eval_expr_flow(
             if (expr->callee->kind == MB_EXPR_PATH && expr->callee->path_seg_count >= 2u) {
                 MbStr head = expr->callee->path_segs[expr->callee->path_seg_count - 2u];
                 MbStr tail = expr->callee->path_segs[expr->callee->path_seg_count - 1u];
-                const MbConstFnRec *frec = find_fn_rec(env, head, tail);
+                const MbConstFnRec *frec;
                 const MbItem *td;
+                if (mb_str_eq_cstr(head, "Cast") &&
+                    (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate") ||
+                     mb_str_eq_cstr(tail, "narrow_or_stop") || mb_str_eq_cstr(tail, "saturate")) &&
+                    expr->arg_count == 1u) {
+                    MbPrimKind dst_p = MB_PRIM_USIZE;
+                    if (expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
+                        dst_p = expr->resolved_ty->prim;
+                    } else if (expr->callee->type_arg_count >= 2u && expr->callee->type_args[1] != NULL &&
+                               expr->callee->type_args[1]->kind == MB_TY_PRIM) {
+                        dst_p = expr->callee->type_args[1]->prim;
+                    } else if (expected_prim != MB_PRIM_NONE) {
+                        dst_p = expected_prim;
+                    }
+                    return eval_cast_prim(env, &eval_args[0], dst_p, expr->span, out);
+                }
+                frec = find_fn_rec(env, head, tail);
                 if (frec != NULL) {
                     MbStr saved_impl = env->cur_impl_type;
                     bool ok;
@@ -4349,15 +4411,24 @@ static bool eval_expr_flow(
                         );
                         MbStr saved_impl = env->cur_impl_type;
                         bool ok;
+                        MbConstVal updated_self;
+                        bool want_wb = (mrec->fn_item->self_kind == MB_SELF_REF_MUT);
                         full_args[0] = recv;
                         for (i = 0u; i < expr->arg_count; i += 1u) {
                             full_args[i + 1u] = eval_args[i];
                         }
                         env->cur_impl_type = owner;
-                        ok = eval_const_fn_item(
-                            env, mrec->fn_item, full_args, expr->arg_count + 1u, expr->span, out
+                        ok = eval_const_fn_item_ex(
+                            env, mrec->fn_item, full_args, expr->arg_count + 1u, expr->span, out,
+                            want_wb ? &updated_self : NULL
                         );
                         env->cur_impl_type = saved_impl;
+                        if (ok && want_wb) {
+                            MbConstVal *slot = resolve_mut_place(env, expr->lhs, expr->span);
+                            if (slot != NULL) {
+                                *slot = updated_self;
+                            }
+                        }
                         return ok;
                     }
                 }

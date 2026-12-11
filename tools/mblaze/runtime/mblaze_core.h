@@ -199,6 +199,42 @@ static inline MbU128 mb_u128_sub(MbU128 a, MbU128 b) {
     return r;
 }
 
+static inline MbU128 mb_i128_unsigned_abs(MbI128 v) {
+    MbU128 u;
+    u.lo = v.lo;
+    u.hi = (uint64_t)v.hi;
+    if (v.hi < 0) {
+        MbU128 z = { UINT64_C(0), UINT64_C(0) };
+        return mb_u128_sub(z, u);
+    }
+    return u;
+}
+
+static inline bool mb_i128_checked_add_u128(MbI128 a, MbU128 b, MbI128 *out) {
+    MbU128 smax = { UINT64_C(0xffffffffffffffff), UINT64_C(0x7fffffffffffffff) };
+    MbU128 au;
+    MbU128 room;
+    au.lo = a.lo;
+    au.hi = (uint64_t)a.hi;
+    room = mb_u128_sub(smax, au);
+    if (b.hi > room.hi || (b.hi == room.hi && b.lo > room.lo)) { return false; }
+    out->lo = au.lo + b.lo;
+    out->hi = (int64_t)(au.hi + b.hi + (out->lo < au.lo ? UINT64_C(1) : UINT64_C(0)));
+    return true;
+}
+
+static inline bool mb_i128_checked_sub_u128(MbI128 a, MbU128 b, MbI128 *out) {
+    MbU128 smin = { UINT64_C(0), UINT64_C(0x8000000000000000) };
+    MbU128 au;
+    MbU128 room;
+    au.lo = a.lo;
+    au.hi = (uint64_t)a.hi;
+    room = mb_u128_sub(au, smin);
+    if (b.hi > room.hi || (b.hi == room.hi && b.lo > room.lo)) { return false; }
+    *out = mb_i128_from_u128(mb_u128_sub(au, b));
+    return true;
+}
+
 static inline MbU128 mb_u128_mul(MbU128 a, MbU128 b) {
     MbU128 r = mb_u128_mul_u64(a.lo, b.lo);
     r.hi += a.lo * b.hi + a.hi * b.lo;
@@ -790,6 +826,44 @@ typedef struct MbChars {
     size_t len;
 } MbChars;
 
+typedef struct MbRevChars {
+    const char *ptr;
+    size_t len;
+} MbRevChars;
+
+static inline bool mb_rev_chars_next(MbRevChars *c, uint32_t *out_cp) {
+    size_t end;
+    size_t start;
+    unsigned char b0;
+    if (c->len == 0u) {
+        return false;
+    }
+    end = c->len;
+    start = end - 1u;
+    while (start > 0u && (((unsigned char)c->ptr[start] & 0xC0u) == 0x80u)) {
+        start -= 1u;
+    }
+    b0 = (unsigned char)c->ptr[start];
+    if ((b0 & 0x80u) == 0u) {
+        *out_cp = (uint32_t)b0;
+    } else if ((b0 & 0xE0u) == 0xC0u && (end - start) >= 2u) {
+        *out_cp = (((uint32_t)(b0 & 0x1Fu)) << 6u) | ((uint32_t)((unsigned char)c->ptr[start + 1u] & 0x3Fu));
+    } else if ((b0 & 0xF0u) == 0xE0u && (end - start) >= 3u) {
+        *out_cp = (((uint32_t)(b0 & 0x0Fu)) << 12u) |
+                  (((uint32_t)((unsigned char)c->ptr[start + 1u] & 0x3Fu)) << 6u) |
+                  ((uint32_t)((unsigned char)c->ptr[start + 2u] & 0x3Fu));
+    } else if ((b0 & 0xF8u) == 0xF0u && (end - start) >= 4u) {
+        *out_cp = (((uint32_t)(b0 & 0x07u)) << 18u) |
+                  (((uint32_t)((unsigned char)c->ptr[start + 1u] & 0x3Fu)) << 12u) |
+                  (((uint32_t)((unsigned char)c->ptr[start + 2u] & 0x3Fu)) << 6u) |
+                  ((uint32_t)((unsigned char)c->ptr[start + 3u] & 0x3Fu));
+    } else {
+        *out_cp = 0xFFFDu;
+    }
+    c->len = start;
+    return true;
+}
+
 typedef struct MbCharIndices {
     const char *ptr;
     size_t len;
@@ -958,6 +1032,7 @@ typedef struct MbStrSplitIter {
     size_t len;
     uint8_t delim;
     bool rev;
+    bool inclusive;
     bool finished;
 } MbStrSplitIter;
 
@@ -967,7 +1042,19 @@ static inline MbStrSplitIter mb_str_split_iter(const char *ptr, size_t len, uint
     s.len = len;
     s.delim = delim;
     s.rev = rev;
+    s.inclusive = false;
     s.finished = false;
+    return s;
+}
+
+static inline MbStrSplitIter mb_str_split_inclusive_iter(const char *ptr, size_t len, uint8_t delim) {
+    MbStrSplitIter s;
+    s.ptr = ptr;
+    s.len = len;
+    s.delim = delim;
+    s.rev = false;
+    s.inclusive = true;
+    s.finished = (len == 0u);
     return s;
 }
 
@@ -980,9 +1067,12 @@ static inline bool mb_str_split_iter_next(MbStrSplitIter *s, const char **out_pt
         for (i = 0u; i < s->len; i += 1u) {
             if ((uint8_t)s->ptr[i] == s->delim) {
                 *out_ptr = s->ptr;
-                *out_len = i;
+                *out_len = s->inclusive ? (i + 1u) : i;
                 s->ptr += i + 1u;
                 s->len -= i + 1u;
+                if (s->inclusive && s->len == 0u) {
+                    s->finished = true;
+                }
                 return true;
             }
         }
@@ -1025,6 +1115,61 @@ static inline bool mb_bytes_eq_ignore_ascii_case(const uint8_t *a, size_t a_len,
 static inline double mb_f64_min(double a, double b) { return a < b ? a : b; }
 static inline double mb_f64_max(double a, double b) { return a > b ? a : b; }
 static inline double mb_f64_abs(double a) { return a < 0.0 ? -a : a; }
+
+static inline bool mb_str_parse_f64(const char *ptr, size_t len, double *out) {
+    char buf[128];
+    char *end = NULL;
+    double v;
+    if (len == 0u || len >= sizeof(buf)) { return false; }
+    memcpy(buf, ptr, len);
+    buf[len] = '\0';
+    v = strtod(buf, &end);
+    if (end != buf + len) { return false; }
+    *out = v;
+    return true;
+}
+
+static inline bool mb_str_parse_f32(const char *ptr, size_t len, float *out) {
+    double v = 0.0;
+    if (!mb_str_parse_f64(ptr, len, &v)) { return false; }
+    *out = (float)v;
+    return true;
+}
+
+static inline bool mb_str_parse_u64(const char *ptr, size_t len, uint64_t *out) {
+    uint64_t acc = 0u;
+    size_t i;
+    if (len == 0u) { return false; }
+    for (i = 0u; i < len; i += 1u) {
+        uint8_t c = (uint8_t)ptr[i];
+        uint64_t d;
+        if (c < (uint8_t)'0' || c > (uint8_t)'9') { return false; }
+        d = (uint64_t)(c - (uint8_t)'0');
+        if (acc > (UINT64_MAX - d) / UINT64_C(10)) { return false; }
+        acc = acc * UINT64_C(10) + d;
+    }
+    *out = acc;
+    return true;
+}
+
+static inline bool mb_str_parse_i64(const char *ptr, size_t len, int64_t *out) {
+    bool neg = false;
+    size_t i = 0u;
+    uint64_t acc = 0u;
+    if (len == 0u) { return false; }
+    if (ptr[0] == '-') { neg = true; i = 1u; }
+    else if (ptr[0] == '+') { i = 1u; }
+    if (i >= len) { return false; }
+    if (!mb_str_parse_u64(ptr + i, len - i, &acc)) { return false; }
+    if (neg) {
+        if (acc > (UINT64_C(1) << 63)) { return false; }
+        *out = (acc == (UINT64_C(1) << 63)) ? INT64_MIN : -(int64_t)acc;
+    } else {
+        if (acc > (uint64_t)INT64_MAX) { return false; }
+        *out = (int64_t)acc;
+    }
+    return true;
+}
 static inline double mb_f64_floor(double a) {
     int64_t i = (int64_t)a;
     double d = (double)i;
@@ -2491,7 +2636,7 @@ static inline bool mb_parse_i64_radix(MbStr s, uint32_t radix, int64_t *out) {
     if (i == s.len) {
         return false;
     }
-    limit = neg ? ((uint64_t)INT64_MAX + 1ULL) : (uint64_t)INT64_MAX;
+    limit = neg ? ((uint64_t)INT64_MAX + UINT64_C(1)) : (uint64_t)INT64_MAX;
     for (; i < s.len; i += 1u) {
         uint32_t d = 0u;
         if (!mb_parse_digit_radix(s.ptr[i], radix, &d)) {
@@ -2557,6 +2702,62 @@ static inline bool mb_parse_u128_radix(MbStr s, uint32_t radix, MbU128 *out) {
         *out = acc;
     }
     return true;
+}
+
+static inline double mb_f64_ceil(double x) {
+    if (x != x || x >= 4503599627370496.0 || x <= -4503599627370496.0) { return x; }
+    {
+        int64_t i = (int64_t)x;
+        double d = (double)i;
+        return (x > d) ? (d + 1.0) : d;
+    }
+}
+
+static inline double mb_f64_sqrt(double x) {
+    if (x <= 0.0 || x != x) { return (x == 0.0) ? 0.0 : (0.0 / 0.0); }
+    {
+        uint64_t u = 0u;
+        double g;
+        int k;
+        memcpy(&u, &x, sizeof(u));
+        u = (u >> 1) + UINT64_C(0x1FF8000000000000);
+        memcpy(&g, &u, sizeof(g));
+        for (k = 0; k < 6; k += 1) {
+            g = 0.5 * (g + x / g);
+        }
+        return g;
+    }
+}
+
+static inline double mb_f64_ln(double x) {
+    if (x <= 0.0 || x != x) { return (x == 0.0) ? (-1.0 / 0.0) : (0.0 / 0.0); }
+    {
+        uint64_t u = 0u;
+        int exp_i;
+        double m;
+        double y;
+        double y2;
+        double term;
+        double sum;
+        int k;
+        memcpy(&u, &x, sizeof(u));
+        exp_i = (int)((u >> 52) & UINT64_C(0x7FF)) - 1023;
+        u = (u & UINT64_C(0x000FFFFFFFFFFFFF)) | UINT64_C(0x3FF0000000000000);
+        memcpy(&m, &u, sizeof(m));
+        if (m > 1.4142135623730951) {
+            m *= 0.5;
+            exp_i += 1;
+        }
+        y = (m - 1.0) / (m + 1.0);
+        y2 = y * y;
+        term = y;
+        sum = y;
+        for (k = 3; k <= 19; k += 2) {
+            term *= y2;
+            sum += term / (double)k;
+        }
+        return 2.0 * sum + (double)exp_i * 0.69314718055994530942;
+    }
 }
 
 #endif /* MBLAZE_CORE_H */

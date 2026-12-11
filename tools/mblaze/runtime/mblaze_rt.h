@@ -151,6 +151,75 @@ typedef struct MbSliceConst_isize { const ptrdiff_t *ptr; size_t len; } MbSliceC
 typedef struct MbSlice_str { MbStrSlice *ptr; size_t len; } MbSlice_str;
 typedef struct MbSliceConst_str { const MbStrSlice *ptr; size_t len; } MbSliceConst_str;
 
+typedef struct MbUtf8Chunk {
+    MbStrSlice valid;
+    MbSliceConst_u8 invalid;
+} MbUtf8Chunk;
+
+static inline bool mb_utf8_chunks_next(MbUtf8Chunks *it, MbUtf8Chunk *out) {
+    size_t i = 0u;
+    if (it == NULL || out == NULL || it->len == 0u) {
+        return false;
+    }
+    while (i < it->len) {
+        uint8_t b0 = it->ptr[i];
+        if (b0 < 0x80u) {
+            i += 1u;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u < it->len && (it->ptr[i + 1u] & 0xC0u) == 0x80u) { i += 2u; }
+            else { break; }
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u < it->len &&
+                (it->ptr[i + 1u] & 0xC0u) == 0x80u && (it->ptr[i + 2u] & 0xC0u) == 0x80u &&
+                !(b0 == 0xE0u && it->ptr[i + 1u] < 0xA0u) &&
+                !(b0 == 0xEDu && it->ptr[i + 1u] >= 0xA0u)) {
+                i += 3u;
+            } else { break; }
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u < it->len &&
+                (it->ptr[i + 1u] & 0xC0u) == 0x80u && (it->ptr[i + 2u] & 0xC0u) == 0x80u &&
+                (it->ptr[i + 3u] & 0xC0u) == 0x80u &&
+                !(b0 == 0xF0u && it->ptr[i + 1u] < 0x90u) &&
+                !(b0 == 0xF4u && it->ptr[i + 1u] >= 0x90u)) {
+                i += 4u;
+            } else { break; }
+        } else {
+            break;
+        }
+    }
+    out->valid.ptr = (const char *)it->ptr;
+    out->valid.len = i;
+    if (i < it->len) {
+        size_t inv = 1u;
+        uint8_t b0 = it->ptr[i];
+        if (b0 >= 0xE0u && b0 <= 0xEFu && i + 1u < it->len &&
+            (it->ptr[i + 1u] & 0xC0u) == 0x80u &&
+            !(b0 == 0xE0u && it->ptr[i + 1u] < 0xA0u) &&
+            !(b0 == 0xEDu && it->ptr[i + 1u] >= 0xA0u)) {
+            inv = 2u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 1u < it->len && (it->ptr[i + 1u] & 0xC0u) == 0x80u &&
+                !(b0 == 0xF0u && it->ptr[i + 1u] < 0x90u) &&
+                !(b0 == 0xF4u && it->ptr[i + 1u] >= 0x90u)) {
+                inv = 2u;
+                if (i + 2u < it->len && (it->ptr[i + 2u] & 0xC0u) == 0x80u) {
+                    inv = 3u;
+                }
+            }
+        }
+        out->invalid.ptr = it->ptr + i;
+        out->invalid.len = inv;
+        it->ptr += i + inv;
+        it->len -= i + inv;
+    } else {
+        out->invalid.ptr = it->ptr + i;
+        out->invalid.len = 0u;
+        it->ptr += i;
+        it->len = 0u;
+    }
+    return true;
+}
+
 /* -------------------------------------------------------------------------
  * Checked signed and unsigned arithmetic (zero UB in ISO C99)
  * ------------------------------------------------------------------------- */

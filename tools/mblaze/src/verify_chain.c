@@ -381,6 +381,8 @@ static const ChainTarget TARGETS[] = {
     { "Wave H",  "tests/23_waveh_live_spine_crates.rs",        false, true,  7, false },
     { "Wave I",  "tests/24_wavei_live_deflate_glob_radix.rs",  false, true, 10, false },
     { "Wave J",  "tests/25_wavej_live_paths_spin_data_semver_queue.rs", false, true, 15, false },
+    { "Wave K",  "tests/26_wavek_live_text_units_tar_cond.rs", false, true, 21, false },
+    { "Wave K",  "tests/27_wavek_live_regex_roots_meter_reclaim_trace_machine.rs", false, true, 22, false },
     { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, 0, true  },
     { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, 0, true  },
     { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, 0, false },
@@ -425,7 +427,17 @@ static const ChainTarget TARGETS[] = {
     { "Wave J",  "crates/blaze-spin/src/lib.rs",               true,  false, 11, false },
     { "Wave J",  "crates/blaze-data/src/lib.rs",               true,  false, 12, false },
     { "Wave J",  "crates/blaze-semver/src/lib.rs",             true,  false, 13, false },
-    { "Wave J",  "crates/blaze-queue/src/lib.rs",              true,  false, 14, false }
+    { "Wave J",  "crates/blaze-queue/src/lib.rs",              true,  false, 14, false },
+    { "Wave K",  "crates/blaze-machine/src/lib.rs",            true,  false, 16, false },
+    { "Wave K",  "crates/blaze-regex/src/lib.rs",              true,  false, 12, false },
+    { "Wave K",  "crates/blaze-reclaim/src/lib.rs",            true,  false, 0,  false },
+    { "Wave K",  "crates/blaze-trace/src/lib.rs",              true,  false, 9,  false },
+    { "Wave K",  "crates/blaze-roots/src/lib.rs",              true,  false, 17, false },
+    { "Wave K",  "crates/blaze-meter/src/lib.rs",              true,  false, 11, false },
+    { "Wave K",  "crates/blaze-text/src/lib.rs",               true,  false, 18, false },
+    { "Wave K",  "crates/blaze-units/src/lib.rs",              true,  false, 19, false },
+    { "Wave K",  "crates/blaze-tar/src/lib.rs",                true,  false, 9,  false },
+    { "Wave K",  "crates/blaze-cond/src/lib.rs",               true,  false, 20, false }
 };
 
 int main(int argc, char **argv) {
@@ -582,11 +594,11 @@ int main(int argc, char **argv) {
 
     for (i = 0u; i < target_count; i += 1u) {
         char in_path[512];
-        char ext_flags[1024];
+        char ext_flags[2048];
         char out_a[256];
         char out_b[256];
         char out_c[256];
-        char cmd[2048];
+        char cmd[4096];
         uint8_t dig_a[32];
         uint8_t dig_b[32];
         uint8_t dig_c[32];
@@ -725,6 +737,77 @@ int main(int argc, char **argv) {
                          "--extern blaze_data=crates/blaze-data/src/lib.rs "
                          "--extern blaze_semver=crates/blaze-semver/src/lib.rs "
                          "--extern blaze_queue=crates/blaze-queue/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 16) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 17) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                         "--extern blaze_glob=crates/blaze-glob/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 18) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 19) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                         "--extern blaze_text=crates/blaze-text/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 20) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 21) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                         "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                         "--extern blaze_text=crates/blaze-text/src/lib.rs "
+                         "--extern blaze_units=crates/blaze-units/src/lib.rs "
+                         "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs "
+                         "--extern blaze_tar=crates/blaze-tar/src/lib.rs "
+                         "--extern blaze_cond=crates/blaze-cond/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 22) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                         "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                         "--extern blaze_spin=crates/blaze-spin/src/lib.rs "
+                         "--extern blaze_glob=crates/blaze-glob/src/lib.rs "
+                         "--extern blaze_regex=crates/blaze-regex/src/lib.rs "
+                         "--extern blaze_roots=crates/blaze-roots/src/lib.rs "
+                         "--extern blaze_meter=crates/blaze-meter/src/lib.rs "
+                         "--extern blaze_reclaim=crates/blaze-reclaim/src/lib.rs "
+                         "--extern blaze_trace=crates/blaze-trace/src/lib.rs "
+                         "--extern blaze_machine=crates/blaze-machine/src/lib.rs ");
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else {
             ext_flags[0] = '\0';
