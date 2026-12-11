@@ -55,3 +55,24 @@ verify-chain:
 
 clean:
 	rm -f $(OUT) /tmp/mblaze_verify_stage0 /tmp/mblaze_verify_chain /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+
+BOOTSTRAP_OUT ?= $(OUT)-bootstrap
+STAGE0_OUT ?= $(OUT)-stage0
+STAGE1_OUT ?= $(OUT)-stage1
+STAGE1_TEST_OUT ?= $(OUT)-test-stage1-driver
+STAGE1_CFLAGS := $(CFLAGS) -Wsign-conversion $(SANFLAGS)
+
+.PHONY: mblaze-stage0 bootstrap stage1-live test-stage1-driver
+
+mblaze-stage0: $(SRCS)
+	$(CC) $(CFLAGS) $(SRCS) -o "$(STAGE0_OUT)"
+
+bootstrap:
+	$(CC) $(STAGE1_CFLAGS) bootstrap.c -o "$(BOOTSTRAP_OUT)"
+
+stage1-live: mblaze-stage0 bootstrap
+	cd ../.. && "$(abspath $(BOOTSTRAP_OUT))" --stage1-live --sanitize --cc "$(CC)" --mblaze-bin "$(abspath $(STAGE0_OUT))" --out-dir "$(abspath $(STAGE1_OUT))"
+
+test-stage1-driver: mblaze-stage0
+	$(CC) $(STAGE1_CFLAGS) tests/test_stage1_driver.c -o "$(STAGE1_TEST_OUT)"
+	cd ../.. && "$(abspath $(STAGE1_TEST_OUT))" "$(abspath $(STAGE0_OUT))" "$(CC)"
