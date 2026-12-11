@@ -188,7 +188,7 @@ pub mod posix {
                 ClockId::Monotonic => 0,
                 ClockId::Realtime => 1,
             };
-            let rc = unsafe { mb_sys_clock_gettime(cid, &mut sec, &mut nsec) };
+            let rc = unsafe { mb_sys_clock_gettime(cid, &mut sec as *mut i64, &mut nsec as *mut i64) };
             if rc != 0 {
                 return Err(Errno::from_raw(rc));
             }
@@ -271,7 +271,7 @@ pub mod posix {
             _offset: i64,
         ) -> Result<NonNull<u8>, Errno> {
             let mut err: i32 = 0;
-            let p = mb_sys_mmap(len, prot.0, flags.0, &mut err);
+            let p = mb_sys_mmap(len, prot.0, flags.0, &mut err as *mut i32);
             match NonNull::new(p) {
                 Some(nn) => Ok(nn),
                 None => Err(Errno::from_raw(if err != 0 { err } else { 12 })),
