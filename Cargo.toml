@@ -51,14 +51,12 @@ exclude = [
     "harness",
     # The standard library's own workspace (docs/toolchain.md).
     "library",
-    # Patched below, without `tracing` (0001-no-tracing); each is its own workspace for its
-    # tests, whose dev-dependencies stay out of blaze's lock (vendor/*/PATCHES.md).
+    # Patched below, without `tracing` (0001-no-tracing); its own workspace for its
+    # tests, whose dev-dependencies stay out of blaze's lock (vendor/quinn-proto/PATCHES.md).
     "vendor/quinn-proto",
-    "vendor/ra-ap-rustc_pattern_analysis",
     # Patched below with a ticket's bytes; its tests and benches need dev-dependencies blaze has
     # no use for (vendor/rustls/SOURCE.md).
     "vendor/rustls",
-    "vendor/zstd-sys",
 ]
 resolver = "2"
 
