@@ -219,14 +219,23 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
             out->type_args[i] = mb_clone_type_subst(arena, ty->type_args[i], s);
         }
     }
+    if (ty->projection_trait_arg_count > 0u) {
+        size_t count = ty->projection_trait_arg_count;
+        out->projection_trait_args = (MbType **)mb_arena_alloc_array(arena, count, sizeof(MbType *), 8u);
+        for (i = 0u; i < count; i += 1u) {
+            out->projection_trait_args[i] = mb_clone_type_subst(arena, ty->projection_trait_args[i], s);
+        }
+    }
     if (ty->inner != NULL) {
         out->inner = mb_clone_type_subst(arena, ty->inner, s);
         /* Collapse `&N` where `N: ?Sized` substituted to `[T]` (represented as MB_TY_SLICE) */
         if (s != NULL && ty->kind == MB_TY_REF &&
             (ty->inner->kind == MB_TY_TYPE_PARAM || ty->inner->kind == MB_TY_NAMED) &&
-            out->inner != NULL && out->inner->kind == MB_TY_SLICE) {
+            out->inner != NULL && out->inner->kind == MB_TY_SLICE &&
+            out->inner->is_unsized_slice) {
             out->inner->is_mut = ty->is_mut;
             out->inner->assoc_binding_name = ty->assoc_binding_name;
+            out->inner->is_unsized_slice = false;
             return out->inner;
         }
     }
@@ -358,8 +367,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     out->resolved_closure_id = -1;
     out->resolved_closure_call_id = -1;
     out->resolved_try_ret_enum_idx = -1;
-    out->resolved_dyn_trait_idx = -1;
-    out->resolved_dyn_method_idx = -1;
+    out->resolved_dyn_method = NULL;
     out->resolved_const_item_idx = -1;
     out->resolved_using_args = NULL;
     out->resolved_using_arg_count = 0u;

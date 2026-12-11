@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "mblaze_unicode_char.h"
 #ifdef MBLAZE_TEST_CATCH_PANIC
 #include <setjmp.h>
 #endif
@@ -335,6 +336,29 @@ static inline int mb_i128_cmp(MbI128 a, MbI128 b) {
     return 0;
 }
 
+static inline MbU128 mb_wrapping_add_signed_u128(MbU128 a, MbI128 b) {
+    return mb_u128_add(a, mb_u128_from_i128(b));
+}
+
+static inline MbU128 mb_abs_diff_u128(MbU128 a, MbU128 b) {
+    return mb_u128_cmp(a, b) >= 0 ? mb_u128_sub(a, b) : mb_u128_sub(b, a);
+}
+
+static inline MbU128 mb_abs_diff_i128(MbI128 a, MbI128 b) {
+    MbU128 ua = mb_u128_from_i128(a), ub = mb_u128_from_i128(b);
+    return mb_i128_cmp(a, b) >= 0 ? mb_u128_sub(ua, ub) : mb_u128_sub(ub, ua);
+}
+
+static inline MbU128 mb_clamp_u128(MbU128 x, MbU128 min, MbU128 max) {
+    mblaze_assert(mb_u128_cmp(min, max) <= 0, "clamp_u128 reversed bounds");
+    return mb_u128_cmp(x, min) < 0 ? min : (mb_u128_cmp(x, max) > 0 ? max : x);
+}
+
+static inline MbI128 mb_clamp_i128(MbI128 x, MbI128 min, MbI128 max) {
+    mblaze_assert(mb_i128_cmp(min, max) <= 0, "clamp_i128 reversed bounds");
+    return mb_i128_cmp(x, min) < 0 ? min : (mb_i128_cmp(x, max) > 0 ? max : x);
+}
+
 static inline MbI128 mb_i128_add(MbI128 a, MbI128 b) {
     return mb_i128_from_u128(mb_u128_add(mb_u128_from_i128(a), mb_u128_from_i128(b)));
 }
@@ -482,10 +506,30 @@ static inline MbU128 mb_u128_div(MbU128 a, MbU128 b) {
     return q;
 }
 
+static inline MbU128 mb_wrapping_div_u128(MbU128 a, MbU128 b) {
+    return mb_u128_div(a, b);
+}
+
+static inline MbI128 mb_wrapping_div_i128(MbI128 a, MbI128 b) {
+    MbU128 q = mb_u128_div(mb_i128_unsigned_abs(a), mb_i128_unsigned_abs(b));
+    if ((a.hi < 0) != (b.hi < 0)) { q = mb_u128_sub(mb_u128_from_u64(0u), q); }
+    return mb_i128_from_u128(q);
+}
+
 static inline MbU128 mb_u128_rem(MbU128 a, MbU128 b) {
     MbU128 r = { 0u, 0u };
     mblaze_assert(mb_u128_checked_rem(a, b, &r), "u128 remainder by zero");
     return r;
+}
+
+static inline bool mb_next_multiple_checked_u128(MbU128 a, MbU128 b, MbU128 *out) {
+    MbU128 rem;
+    if (!mb_u128_checked_rem(a, b, &rem)) { return false; }
+    if ((rem.lo | rem.hi) == 0u) {
+        *out = a;
+        return true;
+    }
+    return mb_u128_checked_add(a, mb_u128_sub(b, rem), out);
 }
 
 static inline MbU128 mb_u128_div_ceil(MbU128 a, MbU128 b) {
@@ -610,6 +654,16 @@ static inline MbI128 mb_i128_rem(MbI128 a, MbI128 b) {
     MbI128 r = { 0u, 0 };
     mblaze_assert(mb_i128_checked_rem(a, b, &r), "i128 remainder by zero or overflow");
     return r;
+}
+
+static inline MbU128 mb_wrapping_rem_u128(MbU128 a, MbU128 b) {
+    return mb_u128_rem(a, b);
+}
+
+static inline MbI128 mb_wrapping_rem_i128(MbI128 a, MbI128 b) {
+    MbU128 r = mb_u128_rem(mb_i128_unsigned_abs(a), mb_i128_unsigned_abs(b));
+    if (a.hi < 0) { r = mb_u128_sub(mb_u128_from_u64(0u), r); }
+    return mb_i128_from_u128(r);
 }
 
 static inline MbI128 mb_i128_saturating_add(MbI128 a, MbI128 b) {
@@ -819,6 +873,9 @@ typedef struct MbFmtError { uint8_t _zst; } MbFmtError;
 typedef struct MbFmtArguments { uint8_t _zst; } MbFmtArguments;
 typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
+typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;
+typedef struct MbParseBoolError { uint8_t _zst; } MbParseBoolError;
+typedef struct MbTryFromSliceError { uint8_t _zst; } MbTryFromSliceError;
 typedef struct MbTypeId { uint64_t hash; } MbTypeId;
 static inline MbTypeId MbTypeId__from_hash(uint64_t h) { MbTypeId t; t.hash = h; return t; }
 typedef struct MbTypeInfoField {
@@ -864,11 +921,16 @@ static inline MbTypeInfoField mb_reflect_field(const MbReflectDesc *type, size_t
 
 typedef struct MbCStr { const char *ptr; size_t len; } MbCStr;
 static inline const char *MbCStr__as_ptr(MbCStr s) { return s.ptr; }
-typedef struct MbSimdMask { uint64_t bits; } MbSimdMask;
+typedef struct MbSimdMask { uint64_t bits; uint64_t active; } MbSimdMask;
 static inline uint64_t MbSimdMask__to_bitmask(MbSimdMask m) { return m.bits; }
 
+static inline MbSimdMask MbSimdMask__empty(size_t lanes) {
+    MbSimdMask mask = { UINT64_C(0), lanes == 0u ? UINT64_C(0) : UINT64_MAX >> (64u - lanes) };
+    return mask;
+}
+
 static inline MbSimdMask MbSimdMask__from_bitmask(uint64_t bits) {
-    MbSimdMask mask = { bits };
+    MbSimdMask mask = { bits, UINT64_MAX };
     return mask;
 }
 
@@ -877,7 +939,7 @@ static inline MbSimdMask MbSimdMask__splat(bool value) {
 }
 
 static inline bool MbSimdMask__any(MbSimdMask mask) { return mask.bits != 0u; }
-static inline bool MbSimdMask__all(MbSimdMask mask) { return mask.bits == UINT64_MAX; }
+static inline bool MbSimdMask__all(MbSimdMask mask) { return mask.bits == mask.active; }
 
 static inline size_t MbSimdMask__first_set_or_max(MbSimdMask mask) {
     return MbSimdMask__any(mask) ? (size_t)mb_ctz_u64(mask.bits) : SIZE_MAX;
@@ -893,8 +955,8 @@ static inline bool MbSimdMask__first_set(MbSimdMask mask, size_t *out) {
 }
 
 static inline bool MbSimdMask__test(MbSimdMask mask, size_t lane) {
-    if (lane >= 64u) {
-        mblaze_panic_bounds(lane, 64u);
+    if (lane >= 64u || ((mask.active >> lane) & UINT64_C(1)) == 0u) {
+        mblaze_panic_bounds(lane, (size_t)mb_popcnt_u64(mask.active));
         return false;
     }
     return ((mask.bits >> lane) & UINT64_C(1)) != 0u;
@@ -902,8 +964,8 @@ static inline bool MbSimdMask__test(MbSimdMask mask, size_t lane) {
 
 static inline void MbSimdMask__set(MbSimdMask *mask, size_t lane, bool value) {
     uint64_t bit;
-    if (lane >= 64u) {
-        mblaze_panic_bounds(lane, 64u);
+    if (lane >= 64u || ((mask->active >> lane) & UINT64_C(1)) == 0u) {
+        mblaze_panic_bounds(lane, (size_t)mb_popcnt_u64(mask->active));
         return;
     }
     bit = UINT64_C(1) << lane;
@@ -911,19 +973,39 @@ static inline void MbSimdMask__set(MbSimdMask *mask, size_t lane, bool value) {
 }
 
 static inline MbSimdMask MbSimdMask__and(MbSimdMask a, MbSimdMask b) {
-    return MbSimdMask__from_bitmask(a.bits & b.bits);
+    a.bits &= b.bits;
+    return a;
 }
 static inline MbSimdMask MbSimdMask__or(MbSimdMask a, MbSimdMask b) {
-    return MbSimdMask__from_bitmask(a.bits | b.bits);
+    a.bits |= b.bits;
+    return a;
 }
 static inline MbSimdMask MbSimdMask__xor(MbSimdMask a, MbSimdMask b) {
-    return MbSimdMask__from_bitmask(a.bits ^ b.bits);
+    a.bits ^= b.bits;
+    return a;
 }
 static inline MbSimdMask MbSimdMask__not(MbSimdMask mask) {
-    return MbSimdMask__from_bitmask(~mask.bits);
+    mask.bits ^= mask.active;
+    return mask;
 }
 static inline bool MbSimdMask__eq(MbSimdMask a, MbSimdMask b) { return a.bits == b.bits; }
 static inline bool MbSimdMask__ne(MbSimdMask a, MbSimdMask b) { return a.bits != b.bits; }
+
+static inline void MbSimdMask__select(
+    MbSimdMask mask, void *out, const void *yes, const void *no, size_t width, size_t lanes
+) {
+    size_t i;
+    for (i = 0u; i < lanes; ++i) {
+        const unsigned char *src = MbSimdMask__test(mask, i) ? yes : no;
+        memcpy((unsigned char *)out + i * width, src + i * width, width);
+    }
+}
+
+static inline void mb_ptr_write_bytes(void *ptr, uint8_t value, size_t count, size_t width) {
+    if (count != 0u && width != 0u) {
+        memset(ptr, (int)value, count * width);
+    }
+}
 
 typedef struct MbString {
     char *ptr;
@@ -952,6 +1034,8 @@ typedef struct MbLayout {
     size_t align;
 } MbLayout;
 
+typedef uint8_t MbLayoutError;
+
 static inline MbLayout MbLayout__from_size_align_unchecked(size_t size, size_t align) {
     MbLayout l;
     l.size = size;
@@ -965,6 +1049,21 @@ static inline size_t MbLayout__size(MbLayout self) {
 
 static inline size_t MbLayout__align(MbLayout self) {
     return self.align;
+}
+
+static inline bool MbLayout__align_to(MbLayout self, size_t align, MbLayout *out) {
+    if (align == 0u || (align & (align - 1u)) != 0u) {
+        return false;
+    }
+    if (align < self.align) {
+        align = self.align;
+    }
+    if (align - 1u > (size_t)PTRDIFF_MAX ||
+        self.size > (size_t)PTRDIFF_MAX - (align - 1u)) {
+        return false;
+    }
+    *out = MbLayout__from_size_align_unchecked(self.size, align);
+    return true;
 }
 
 static inline MbLayout MbLayout__pad_to_align(MbLayout self) {
@@ -1399,6 +1498,56 @@ static inline bool mb_chars_next_back(MbChars *c, uint32_t *out_cp) {
     return mb_chars_next(&sub, out_cp);
 }
 
+static inline bool mb_char_matches(uint32_t ch, bool (*predicate)(uint32_t),
+                                   const uint32_t *chars, size_t count) {
+    if (predicate != NULL) { return predicate(ch); }
+    for (size_t i = 0u; i < count; i += 1u) {
+        if (chars[i] == ch) { return true; }
+    }
+    return false;
+}
+
+static inline MbChars mb_chars_trim_matches(MbChars text, bool (*predicate)(uint32_t),
+                                            const uint32_t *chars, size_t count,
+                                            bool front, bool back) {
+    uint32_t ch;
+    if (front) {
+        MbChars next = text;
+        while (mb_chars_next(&next, &ch) && mb_char_matches(ch, predicate, chars, count)) {
+            text = next;
+        }
+    }
+    if (back) {
+        MbChars next = text;
+        while (mb_chars_next_back(&next, &ch) && mb_char_matches(ch, predicate, chars, count)) {
+            text = next;
+        }
+    }
+    return text;
+}
+
+static inline bool mb_rev_chars_next_back(MbRevChars *c, uint32_t *out_cp) {
+    MbChars front = { c->ptr, c->len };
+    bool found = mb_chars_next(&front, out_cp);
+    c->ptr = front.ptr;
+    c->len = front.len;
+    return found;
+}
+
+static inline size_t mb_range_width(uintmax_t start, uintmax_t end, bool inclusive) {
+    uintmax_t width = end - start;
+    if (width >= SIZE_MAX) { return SIZE_MAX; }
+    return (size_t)width + (size_t)inclusive;
+}
+
+static inline size_t mb_iter_min(size_t a, size_t b) {
+    return a < b ? a : b;
+}
+
+static inline size_t mb_iter_sub(size_t a, size_t b) {
+    return a > b ? a - b : 0u;
+}
+
 static inline bool mb_char_indices_next(MbCharIndices *ci, size_t *out_idx, uint32_t *out_cp) {
     MbChars tmp;
     size_t before;
@@ -1436,6 +1585,12 @@ static inline bool mb_char_is_ascii_digit(uint32_t c) {
 static inline bool mb_char_is_ascii_alphanumeric(uint32_t c) {
     return mb_char_is_ascii_alphabetic(c) || mb_char_is_ascii_digit(c);
 }
+static inline bool mb_char_is_alphabetic(uint32_t c) {
+    return c < 0x80u ? mb_char_is_ascii_alphabetic(c) : (mb_char_unicode_properties(c) & 1u) != 0u;
+}
+static inline bool mb_char_is_alphanumeric(uint32_t c) {
+    return c < 0x80u ? mb_char_is_ascii_alphanumeric(c) : mb_char_unicode_properties(c) != 0u;
+}
 static inline bool mb_char_is_ascii_hexdigit(uint32_t c) {
     return mb_char_is_ascii_digit(c) ||
            (c >= (uint32_t)'a' && c <= (uint32_t)'f') ||
@@ -1447,6 +1602,17 @@ static inline bool mb_char_is_ascii_control(uint32_t c) {
 static inline bool mb_char_is_ascii_whitespace(uint32_t c) {
     return c == (uint32_t)' ' || c == (uint32_t)'\t' || c == (uint32_t)'\n' ||
            c == (uint32_t)'\r' || c == (uint32_t)'\f';
+}
+static inline bool mb_char_is_whitespace(uint32_t c) {
+    /* Unicode White_Space, matching Rust char::is_whitespace. */
+    return (c >= 0x09u && c <= 0x0Du) || c == 0x20u || c == 0x85u ||
+           c == 0xA0u || c == 0x1680u || (c >= 0x2000u && c <= 0x200Au) ||
+           (c >= 0x2028u && c <= 0x2029u) || c == 0x202Fu ||
+           c == 0x205Fu || c == 0x3000u;
+}
+static inline bool mb_char_is_control(uint32_t c) {
+    /* Unicode Cc, matching Rust char::is_control. */
+    return c <= 0x1Fu || (c >= 0x7Fu && c <= 0x9Fu);
 }
 static inline size_t mb_char_len_utf8(uint32_t c) {
     if (c < 0x80u) { return 1u; }
@@ -1637,40 +1803,6 @@ static inline bool mb_str_parse_f32(const char *ptr, size_t len, float *out) {
     return true;
 }
 
-static inline bool mb_str_parse_u64(const char *ptr, size_t len, uint64_t *out) {
-    uint64_t acc = 0u;
-    size_t i;
-    if (len == 0u) { return false; }
-    for (i = 0u; i < len; i += 1u) {
-        uint8_t c = (uint8_t)ptr[i];
-        uint64_t d;
-        if (c < (uint8_t)'0' || c > (uint8_t)'9') { return false; }
-        d = (uint64_t)(c - (uint8_t)'0');
-        if (acc > (UINT64_MAX - d) / UINT64_C(10)) { return false; }
-        acc = acc * UINT64_C(10) + d;
-    }
-    *out = acc;
-    return true;
-}
-
-static inline bool mb_str_parse_i64(const char *ptr, size_t len, int64_t *out) {
-    bool neg = false;
-    size_t i = 0u;
-    uint64_t acc = 0u;
-    if (len == 0u) { return false; }
-    if (ptr[0] == '-') { neg = true; i = 1u; }
-    else if (ptr[0] == '+') { i = 1u; }
-    if (i >= len) { return false; }
-    if (!mb_str_parse_u64(ptr + i, len - i, &acc)) { return false; }
-    if (neg) {
-        if (acc > (UINT64_C(1) << 63)) { return false; }
-        *out = (acc == (UINT64_C(1) << 63)) ? INT64_MIN : -(int64_t)acc;
-    } else {
-        if (acc > (uint64_t)INT64_MAX) { return false; }
-        *out = (int64_t)acc;
-    }
-    return true;
-}
 static inline double mb_f64_floor(double a) {
     int64_t i = (int64_t)a;
     double d = (double)i;
@@ -3601,6 +3733,59 @@ static inline bool mb_parse_u128_radix(MbStr s, uint32_t radix, MbU128 *out) {
     if (out != NULL) {
         *out = acc;
     }
+    return true;
+}
+
+static inline bool mb_str_parse_bool(const char *ptr, size_t len, bool *out) {
+    if (len == 4u && memcmp(ptr, "true", 4u) == 0) {
+        *out = true;
+        return true;
+    }
+    if (len == 5u && memcmp(ptr, "false", 5u) == 0) {
+        *out = false;
+        return true;
+    }
+    return false;
+}
+
+#define MB_DEF_PARSE_INT(T, N, WIDE, PARSE, MIN, MAX)                         \
+    static inline bool mb_str_parse_##N(const char *ptr, size_t len, T *out) { \
+        MbStr s = { (const uint8_t *)ptr, len };                             \
+        WIDE v;                                                             \
+        if (!PARSE(s, 10u, &v) || v < (MIN) || v > (MAX)) { return false; }  \
+        *out = (T)v;                                                        \
+        return true;                                                       \
+    }
+MB_DEF_PARSE_INT(uint8_t, u8, uint64_t, mb_parse_u64_radix, 0u, UINT8_MAX)
+MB_DEF_PARSE_INT(uint16_t, u16, uint64_t, mb_parse_u64_radix, 0u, UINT16_MAX)
+MB_DEF_PARSE_INT(uint32_t, u32, uint64_t, mb_parse_u64_radix, 0u, UINT32_MAX)
+MB_DEF_PARSE_INT(uint64_t, u64, uint64_t, mb_parse_u64_radix, 0u, UINT64_MAX)
+MB_DEF_PARSE_INT(size_t, usize, uint64_t, mb_parse_u64_radix, 0u, SIZE_MAX)
+MB_DEF_PARSE_INT(int8_t, i8, int64_t, mb_parse_i64_radix, INT8_MIN, INT8_MAX)
+MB_DEF_PARSE_INT(int16_t, i16, int64_t, mb_parse_i64_radix, INT16_MIN, INT16_MAX)
+MB_DEF_PARSE_INT(int32_t, i32, int64_t, mb_parse_i64_radix, INT32_MIN, INT32_MAX)
+MB_DEF_PARSE_INT(int64_t, i64, int64_t, mb_parse_i64_radix, INT64_MIN, INT64_MAX)
+MB_DEF_PARSE_INT(ptrdiff_t, isize, int64_t, mb_parse_i64_radix, PTRDIFF_MIN, PTRDIFF_MAX)
+#undef MB_DEF_PARSE_INT
+
+static inline bool mb_str_parse_u128(const char *ptr, size_t len, MbU128 *out) {
+    MbStr s = { (const uint8_t *)ptr, len };
+    return mb_parse_u128_radix(s, 10u, out);
+}
+
+static inline bool mb_str_parse_i128(const char *ptr, size_t len, MbI128 *out) {
+    bool negative = len != 0u && ptr[0] == '-';
+    const MbU128 limit = negative ? mb_u128_from_i128(mb_i128_min())
+                                 : mb_u128_from_i128(mb_i128_max());
+    MbU128 mag;
+    if (negative) {
+        ptr += 1;
+        len -= 1u;
+        if (len != 0u && ptr[0] == '+') { return false; }
+    }
+    if (!mb_str_parse_u128(ptr, len, &mag) || mb_u128_cmp(mag, limit) > 0) { return false; }
+    if (negative) { mag = mb_u128_sub(mb_u128_from_u64(0u), mag); }
+    *out = mb_i128_from_u128(mag);
     return true;
 }
 

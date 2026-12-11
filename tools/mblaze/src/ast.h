@@ -60,6 +60,8 @@ struct MbType {
     size_t path_seg_count;
     MbType **type_args;     /* MB_TY_NAMED generic args, MB_TY_TUPLE elements */
     size_t type_arg_count;
+    MbType **projection_trait_args; /* MB_TY_ASSOC_PROJ qualifier args */
+    size_t projection_trait_arg_count;
     bool is_mut;            /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE */
     MbType *inner;          /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE, MB_TY_ARRAY */
     uint64_t array_len;     /* MB_TY_ARRAY, or MB_TY_CONST_VAL integer/bool value */
@@ -284,6 +286,7 @@ typedef enum MbRtMethodKind {
     MB_RT_PTR_CAST,
     MB_RT_PTR_CAST_MUT,
     MB_RT_PTR_ADDR,
+    MB_RT_PTR_WITH_ADDR,
     MB_RT_PTR_READ_UNALIGNED,
     MB_RT_PTR_WRITE_UNALIGNED,
     MB_RT_PTR_NULL,
@@ -356,6 +359,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_STRIP_PREFIX,
     MB_RT_STR_STRIP_SUFFIX,
     MB_RT_STR_GET_RANGE,
+    MB_RT_STR_PATTERN_ITER,
     MB_RT_STR_IS_ASCII,
     MB_RT_STR_AS_BYTES,
     MB_RT_STR_CHARS,
@@ -372,6 +376,8 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_CONTAINS,
     MB_RT_CHAR_IS_ASCII,
     MB_RT_CHAR_IS_ASCII_ALPHA,
+    MB_RT_CHAR_IS_ALPHA,
+    MB_RT_CHAR_IS_ALNUM,
     MB_RT_CHAR_IS_ASCII_ALNUM,
     MB_RT_CHAR_IS_ASCII_DIGIT,
     MB_RT_CHAR_IS_ASCII_HEX,
@@ -389,6 +395,12 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_ADD,
     MB_RT_INT_WRAPPING_SUB,
     MB_RT_INT_WRAPPING_MUL,
+    MB_RT_NUM_CLAMP,
+    MB_RT_INT_ABS_DIFF,
+    MB_RT_INT_WRAPPING_DIV,
+    MB_RT_INT_WRAPPING_REM,
+    MB_RT_INT_WRAPPING_ADD_SIGNED,
+    MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF,
     MB_RT_INT_WRAPPING_NEG,
     MB_RT_INT_SATURATING_ADD,
     MB_RT_INT_SATURATING_SUB,
@@ -416,7 +428,9 @@ typedef enum MbRtMethodKind {
     MB_RT_OPT_IS_NONE,
     MB_RT_OPT_UNWRAP,
     MB_RT_OPT_UNWRAP_OR,
+    MB_RT_OPT_UNWRAP_OR_ELSE,
     MB_RT_OPT_COPIED,
+    MB_RT_OPT_CLONED,
     MB_RT_OPT_IS_SOME_AND,
     MB_RT_OPT_IS_NONE_OR,
     MB_RT_OPT_MAP,
@@ -425,6 +439,7 @@ typedef enum MbRtMethodKind {
     MB_RT_RES_UNWRAP,
     MB_RT_RES_UNWRAP_OR,
     MB_RT_RES_OK,
+    MB_RT_RES_ERR,
     MB_RT_RES_MAP_ERR,
     MB_RT_PANIC,
     MB_RT_FMT_WRITE,
@@ -437,7 +452,15 @@ typedef enum MbRtMethodKind {
     MB_RT_LAYOUT_NEW,
     MB_RT_LAYOUT_SIZE,
     MB_RT_LAYOUT_ALIGN,
+    MB_RT_LAYOUT_ALIGN_TO,
     MB_RT_LAYOUT_PAD,
+    MB_RT_LOCATION_CALLER,
+    MB_RT_LOCATION_FILE,
+    MB_RT_LOCATION_LINE,
+    MB_RT_LOCATION_COLUMN,
+    MB_RT_MANUALLY_DROP_TAKE,
+    MB_RT_MANUALLY_DROP_DROP,
+    MB_RT_THREAD_PANICKING,
     MB_RT_CELL_NEW,
     MB_RT_CELL_GET,
     MB_RT_UNSAFE_CELL_GET,
@@ -468,7 +491,20 @@ typedef enum MbRtMethodKind {
     MB_RT_ATOMIC_GET_MUT,
     MB_RT_ATOMIC_INTO_INNER,
     MB_RT_STRING_AS_STR,
+    MB_RT_STRING_NEW,
+    MB_RT_STRING_FROM_STR,
+    MB_RT_STRING_EXTEND_ESCAPE,
+    MB_RT_STRING_PUSH_CHAR,
+    MB_RT_STRING_FMT,
+    MB_RT_TO_STRING,
+    MB_RT_COW_STR_INTO_OWNED,
+    MB_RT_COW_STR_FROM,
+    MB_RT_CHAR_IS_WHITESPACE,
+    MB_RT_CHAR_IS_CONTROL,
+    MB_RT_CHAR_TO_DIGIT,
     MB_RT_TL_WITH,
+    MB_RT_TL_TRY_WITH,
+    MB_RT_BORROW_REF,
     MB_RT_STR_LINES,
     MB_RT_LINES_NEXT,
     MB_RT_FROM_FN_ITER,
@@ -550,6 +586,7 @@ typedef enum MbRtMethodKind {
     MB_RT_CHAR_TO_ASCII_LOWER,
     MB_RT_CHAR_TO_ASCII_UPPER,
     MB_RT_STR_TRIM_START_MATCHES,
+    MB_RT_STR_TRIM_MATCHES,
     MB_RT_STR_TRIM_END_MATCHES,
     MB_RT_STR_SPLIT,
     MB_RT_STR_RSPLIT,
@@ -571,6 +608,7 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_FILL,
     MB_RT_PTR_COPY,
     MB_RT_PTR_WRITE_BYTES,
+    MB_RT_PTR_DROP_IN_PLACE,
     MB_RT_PTR_EQ,
     MB_RT_SLICE_FROM_RAW_PARTS,
     MB_RT_INT_WRAPPING_SHL,
@@ -584,6 +622,9 @@ typedef enum MbRtMethodKind {
     MB_RT_SIMD_GT,
     MB_RT_SIMD_GE,
     MB_RT_SIMD_TO_BITMASK,
+    MB_RT_SIMD_MASK_ANY,
+    MB_RT_SIMD_MASK_ALL,
+    MB_RT_SIMD_MASK_SELECT,
     MB_RT_SIMD_CAST,
     MB_RT_SIMD_REDUCE_SUM,
     MB_RT_HINT_SPIN_LOOP,
@@ -633,6 +674,7 @@ typedef enum MbRtMethodKind {
     MB_RT_DUR_SAT_SUB,
     MB_RT_ORD_THEN_WITH,
     MB_RT_SLICE_CMP,
+    MB_RT_SLICE_REVERSE,
     MB_RT_FLOAT_IS_NAN,
     MB_RT_VEC_NEW,
     MB_RT_DERIVE_CMP,
@@ -670,6 +712,9 @@ typedef enum MbRtMethodKind {
     MB_RT_VEC_CLEAR,
     MB_RT_VEC_RESERVE,
     MB_RT_VEC_AS_SLICE,
+    MB_RT_VEC_EXTEND,
+    MB_RT_VEC_EXTEND_FROM_SLICE,
+    MB_RT_SLICE_TO_VEC,
     MB_RT_VEC_ITER,
     MB_RT_ORD_THEN,
     MB_RT_VEC_RETAIN,
@@ -690,6 +735,7 @@ typedef enum MbRtMethodKind {
     MB_RT_FMT_FLAG_FALSE,
     MB_RT_FMT_FILL,
     MB_RT_OPT_AS_REF,
+    MB_RT_OPT_AS_DEREF,
     MB_RT_ITER_FIND_MAP,
     MB_RT_FLOAT_IS_FINITE,
     MB_RT_FLOAT_IS_SIGN_NEG,
@@ -709,6 +755,11 @@ typedef enum MbRtMethodKind {
     MB_RT_ITER_SKIP_WHILE,
     MB_RT_ITER_ADAPTER,
     MB_RT_ITER_CONSUMER,
+    MB_RT_ITER_ONCE,
+    MB_RT_ITER_EMPTY,
+    MB_RT_ARRAY_INTO_ITER,
+    MB_RT_OPTION_ITER,
+    MB_RT_RANGE_QUERY,
     MB_RT_ITER_LOOP
 } MbRtMethodKind;
 
@@ -825,12 +876,12 @@ struct MbExpr {
     int32_t resolved_closure_id;
     int32_t resolved_closure_call_id;
     int32_t resolved_try_ret_enum_idx;
-    int32_t resolved_dyn_trait_idx;
-    int32_t resolved_dyn_method_idx;
+    const struct MbItem *resolved_dyn_method;
     int32_t resolved_const_item_idx;
     void *resolved_const_cval; /* MbConstVal* evaluated via const_eval.c for const init subexprs */
     uint32_t auto_deref_fn_idx_plus1; /* 0=none; fi+1 when trait_solver resolved via Deref::deref */
     bool pre_resolved;
+    bool is_auto_deref;
     bool is_prim_const;
     uint64_t prim_const_u64;
     int64_t prim_const_i64;
@@ -861,7 +912,7 @@ struct MbExpr {
     MbType *for_elem_ty;
     MbRtMethodKind rt_method;
     MbType *rt_extra_ty; /* auxiliary resolved type e.g. Option<T> or cast target */
-    MbStr rt_field_name; /* field name for `offset_of!(Type, field)` */
+    MbStr rt_name; /* field for offset_of, source file for Location::caller */
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;

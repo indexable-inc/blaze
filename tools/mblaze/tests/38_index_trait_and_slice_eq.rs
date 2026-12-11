@@ -97,20 +97,20 @@ impl DerefMut for InnerBuf {
     }
 }
 
-struct OuterBuf {
-    inner: InnerBuf,
+struct OuterBuf<T> {
+    inner: T,
 }
 
-impl Deref for OuterBuf {
-    type Target = InnerBuf;
+impl<T> Deref for OuterBuf<T> {
+    type Target = T;
 
-    fn deref(&self) -> &InnerBuf {
+    fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
 
-impl DerefMut for OuterBuf {
-    fn deref_mut(&mut self) -> &mut InnerBuf {
+impl<T> DerefMut for OuterBuf<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
     }
 }
@@ -191,6 +191,15 @@ fn main() {
     assert!(&outer[r_to] == [10u32, 25u32]);
     assert!(&outer[r_to_inc] == [10u32, 25u32]);
     assert!(&outer[r_full] == [10u32, 25u32, 35u32, 40u32]);
+
+    let words: Vec<u32> = Vec::new();
+    let mut wrapped = OuterBuf { inner: OuterBuf { inner: words } };
+    wrapped.extend([10u32, 20u32]);
+    wrapped.extend_from_slice(&[30u32, 40u32]);
+    wrapped.as_mut_slice()[0] = 5u32;
+    assert!(wrapped.as_slice() == [5u32, 20u32, 30u32, 40u32]);
+    let copied = wrapped.to_vec();
+    assert!(copied.as_slice() == wrapped.as_slice());
 
     // Deref<Target = str> and String range slicing
     let sw = StrWrap { raw: "abcdef" };
