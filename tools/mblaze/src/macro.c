@@ -120,6 +120,7 @@ void mb_macro_env_init(MbMacroEnv *env) {
     env->defs = NULL;
     env->count = 0u;
     env->cap = 0u;
+    env->current_crate = mb_str_empty();
 }
 
 void mb_macro_env_free(MbMacroEnv *env) {
@@ -127,6 +128,14 @@ void mb_macro_env_free(MbMacroEnv *env) {
     env->defs = NULL;
     env->count = 0u;
     env->cap = 0u;
+    env->current_crate = mb_str_empty();
+}
+
+void mb_macro_env_set_current_crate(MbMacroEnv *env, MbStr crate_name) {
+    if (env == NULL) {
+        return;
+    }
+    env->current_crate = crate_name;
 }
 
 static bool is_self_forwarding_macro(const MbMacroDef *def) {
@@ -145,14 +154,21 @@ static bool is_self_forwarding_macro(const MbMacroDef *def) {
 
 static void macro_env_add(MbMacroEnv *env, MbMacroDef def) {
     size_t i;
+    bool has_existing_name = false;
     for (i = 0u; i < env->count; i += 1u) {
         if (mb_str_eq(env->defs[i].name, def.name)) {
-            if (is_self_forwarding_macro(&def)) {
+            has_existing_name = true;
+            if (mb_str_eq(env->defs[i].def_crate, def.def_crate)) {
+                if (is_self_forwarding_macro(&def)) {
+                    return;
+                }
+                env->defs[i] = def;
                 return;
             }
-            env->defs[i] = def;
-            return;
         }
+    }
+    if (has_existing_name && is_self_forwarding_macro(&def)) {
+        return;
     }
     if (env->count == env->cap) {
         size_t ncap = (env->cap == 0u) ? 16u : env->cap * 2u;
@@ -168,14 +184,38 @@ static void macro_env_add(MbMacroEnv *env, MbMacroDef def) {
     env->count += 1u;
 }
 
+static const MbMacroDef *macro_env_find_in_crate(
+    const MbMacroEnv *env,
+    MbStr def_crate,
+    MbStr name
+) {
+    size_t i;
+    if (env == NULL) {
+        return NULL;
+    }
+    for (i = env->count; i > 0u; i -= 1u) {
+        const MbMacroDef *d = &env->defs[i - 1u];
+        if (mb_str_eq(d->name, name) && mb_str_eq(d->def_crate, def_crate)) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
 static const MbMacroDef *macro_env_find(const MbMacroEnv *env, MbStr name) {
     size_t i;
     if (env == NULL) {
         return NULL;
     }
-    for (i = 0u; i < env->count; i += 1u) {
-        if (mb_str_eq(env->defs[i].name, name)) {
-            return &env->defs[i];
+    {
+        const MbMacroDef *local = macro_env_find_in_crate(env, env->current_crate, name);
+        if (local != NULL) {
+            return local;
+        }
+    }
+    for (i = env->count; i > 0u; i -= 1u) {
+        if (mb_str_eq(env->defs[i - 1u].name, name)) {
+            return &env->defs[i - 1u];
         }
     }
     return NULL;
@@ -922,6 +962,8 @@ static void substitute_tmpl(
     MbMacroBindings *binds,
     size_t *rep_stack,
     size_t rep_depth,
+    MbStr def_crate,
+    MbStr current_crate,
     MbTokVec *out
 ) {
     size_t i = 0u;
@@ -960,15 +1002,26 @@ static void substitute_tmpl(
                         }
                         if (rep_depth < 16u) {
                             rep_stack[rep_depth] = k;
-                            substitute_tmpl(tmpl + sub_start, sub_len, binds, rep_stack, rep_depth + 1u, out);
+                            substitute_tmpl(tmpl + sub_start, sub_len, binds, rep_stack, rep_depth + 1u,
+                                            def_crate, current_crate, out);
                         }
                     }
                 }
                 continue;
             }
             if (tmpl[i + 1u].kind == MB_TOK_KW_CRATE) {
-                /* `$crate` (or `$ crate`) -> `crate` */
-                tv_push(out, tmpl[i + 1u]);
+                /* `$crate` (or `$ crate`) -> defining extern crate when expanded across crates,
+                 * or `crate` when expanded within the same/root crate. */
+                if (def_crate.len > 0u && !mb_str_eq(def_crate, current_crate)) {
+                    MbToken ct;
+                    memset(&ct, 0, sizeof(ct));
+                    ct.kind = MB_TOK_IDENT;
+                    ct.span = tmpl[i + 1u].span;
+                    ct.text = def_crate;
+                    tv_push(out, ct);
+                } else {
+                    tv_push(out, tmpl[i + 1u]);
+                }
                 i += 2u;
                 continue;
             }
@@ -1101,6 +1154,9 @@ static size_t parse_macro_rules_def(
     }
 
     def.name = mname;
+    def.def_crate = (env->current_crate.len > 0u)
+        ? mb_arena_copy_str(arena, env->current_crate)
+        : mb_str_empty();
     def.arm_count = arm_count;
     def.arms = NULL;
     if (arm_count > 0u) {
@@ -1798,7 +1854,8 @@ static bool expand_tokens_rec(
         /* Macro invocation: [::]ident! (...) or [::]path::ident! (...) */
         if (tok_is_ident_like(toks[i].kind) ||
             (toks[i].kind == MB_TOK_COLONCOLON && i + 1u < len && tok_is_ident_like(toks[i + 1u].kind))) {
-            size_t p = (toks[i].kind == MB_TOK_COLONCOLON) ? (i + 1u) : i;
+            size_t first_seg = (toks[i].kind == MB_TOK_COLONCOLON) ? (i + 1u) : i;
+            size_t p = first_seg;
             size_t last_ident = p;
             while (p + 2u < len && toks[p + 1u].kind == MB_TOK_COLONCOLON &&
                    tok_is_ident_like(toks[p + 2u].kind)) {
@@ -1848,14 +1905,25 @@ static bool expand_tokens_rec(
                             continue;
                         }
                     }
-                    /* Try user-defined macro_rules! */
+                    /* Try user-defined macro_rules! (preferring crate-qualified match when path-prefixed) */
                     {
-                        const MbMacroDef *def = macro_env_find(env, mname);
+                        const MbMacroDef *def = NULL;
+                        if (first_seg < last_ident) {
+                            if (toks[first_seg].kind == MB_TOK_KW_CRATE) {
+                                def = macro_env_find_in_crate(env, env->current_crate, mname);
+                            } else if (toks[first_seg].kind == MB_TOK_IDENT) {
+                                def = macro_env_find_in_crate(env, toks[first_seg].text, mname);
+                            }
+                        }
+                        if (def == NULL) {
+                            def = macro_env_find(env, mname);
+                        }
                         if (def != NULL) {
                             size_t a;
                             bool matched = false;
                             const MbToken *arg_toks = toks + open_idx + 1u;
                             size_t arg_n = close_idx - (open_idx + 1u);
+                            MbStr def_crate = def->def_crate;
                             for (a = 0u; a < def->arm_count; a += 1u) {
                                 MbMacroBindings binds;
                                 size_t arg_pos = 0u;
@@ -1870,7 +1938,8 @@ static bool expand_tokens_rec(
                                     memset(rep_stack, 0, sizeof(rep_stack));
                                     tv_init(&exp);
                                     substitute_tmpl(def->arms[a].tmpl, def->arms[a].tmpl_len,
-                                                    &binds, rep_stack, 0u, &exp);
+                                                    &binds, rep_stack, 0u,
+                                                    def_crate, env->current_crate, &exp);
                                     bind_free(&binds);
                                     ok = expand_tokens_rec(arena, filename, exp.items, exp.len,
                                                            env, out, depth + 1u, err_out);
@@ -1971,7 +2040,24 @@ static void prescan_macro_aliases(const MbTokenList *in, MbMacroEnv *env) {
                     tok_is_ident_like(in->items[j].kind) &&
                     in->items[j + 1u].kind == MB_TOK_KW_AS &&
                     tok_is_ident_like(in->items[j + 2u].kind)) {
-                    const MbMacroDef *orig = macro_env_find(env, in->items[j].text);
+                    const MbMacroDef *orig = NULL;
+                    if (j >= 2u && in->items[j - 1u].kind == MB_TOK_COLONCOLON) {
+                        size_t head = j;
+                        while (head >= 2u && in->items[head - 1u].kind == MB_TOK_COLONCOLON &&
+                               tok_is_ident_like(in->items[head - 2u].kind)) {
+                            head -= 2u;
+                        }
+                        if (head < j) {
+                            if (in->items[head].kind == MB_TOK_KW_CRATE) {
+                                orig = macro_env_find_in_crate(env, env->current_crate, in->items[j].text);
+                            } else if (in->items[head].kind == MB_TOK_IDENT) {
+                                orig = macro_env_find_in_crate(env, in->items[head].text, in->items[j].text);
+                            }
+                        }
+                    }
+                    if (orig == NULL) {
+                        orig = macro_env_find(env, in->items[j].text);
+                    }
                     if (orig != NULL) {
                         MbMacroDef alias_def = *orig;
                         alias_def.name = in->items[j + 2u].text;
