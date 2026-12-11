@@ -6,6 +6,11 @@
 //! - [`x25519`]: RFC 7748 X25519 Diffie-Hellman key agreement over `GF(2^255 - 19)`.
 //! - [`ml_kem`]: Complete FIPS 203 ML-KEM-768 and ML-KEM-1024 key encapsulation mechanisms with
 //!   strict encapsulation/decapsulation key validation and constant-time implicit rejection.
+//! - [`mldsa65`]: Complete FIPS 204 `ML-DSA-65` post-quantum digital signatures (constant-time
+//!   Montgomery NTT/INTT, `Decompose`/`MakeHint`/`UseHint`, deterministic & hedged signing, strict
+//!   canonical verification).
+//! - [`hybrid_sig`]: Hybrid `Ed25519 + ML-DSA-65` composite signatures over the domain-separated
+//!   `"blaze-hybrid-sig-v1"` transcript requiring both classical and lattice components to pass.
 //! - [`slh_dsa`]: Complete FIPS 205 SLH-DSA-SHAKE-128s stateless hash-based digital signatures
 //!   (relying solely on SHAKE256 — zero lattice, ECC, or factoring assumptions).
 //! - [`hybrid`]: X-Wing (`draft-connolly-cfrg-xwing-kem`: ML-KEM-768 + X25519), pre-shared key
@@ -23,7 +28,8 @@
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
-#![feature(const_convert, const_trait_impl)]
+#![feature(const_convert, const_trait_impl, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 
 pub mod aes_gcm;
 pub mod channel;
@@ -33,8 +39,10 @@ pub mod frodokem;
 pub mod hmac;
 pub mod hqc;
 pub mod hybrid;
+pub mod hybrid_sig;
 pub mod mceliece;
 pub mod ml_kem;
+pub mod mldsa65;
 pub mod nist_ecc;
 pub mod recommended;
 pub mod rsa;
