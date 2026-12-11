@@ -611,13 +611,15 @@ static bool win32_append_quoted(char *dst, size_t cap, size_t *pos, const char *
     return true;
 }
 
-static bool os_spawn(
+static bool os_spawn_capture(
     const char *const *argv,
     bool quiet,
     char *capture_buf,
     size_t capture_cap,
     size_t *capture_len,
-    int *out_exit_code
+    int *out_exit_code,
+    bool capture_stderr,
+    const char *stderr_path
 ) {
     char *cmdline = (char *)malloc(BOOTSTRAP_WIN32_CMDLINE_CAP);
     size_t pos = 0u;
@@ -665,8 +667,8 @@ static bool os_spawn(
         si.dwFlags |= STARTF_USESTDHANDLES;
         si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
         si.hStdOutput = pipe_w;
-        si.hStdError = pipe_w;
-    } else if (quiet) {
+        si.hStdError = capture_stderr ? pipe_w : GetStdHandle(STD_ERROR_HANDLE);
+    } else if (quiet && stderr_path == NULL) {
         SECURITY_ATTRIBUTES sa;
         sa.nLength = (DWORD)sizeof(sa);
         sa.lpSecurityDescriptor = NULL;
@@ -679,6 +681,28 @@ static bool os_spawn(
             si.hStdOutput = nul_h;
             si.hStdError = nul_h;
         }
+    }
+
+    if (stderr_path != NULL) {
+        SECURITY_ATTRIBUTES sa;
+        sa.nLength = (DWORD)sizeof(sa);
+        sa.lpSecurityDescriptor = NULL;
+        sa.bInheritHandle = TRUE;
+        nul_h = CreateFileA(stderr_path, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+        if (nul_h == INVALID_HANDLE_VALUE) {
+            DWORD error_code = GetLastError();
+            if (pipe_r != NULL) { (void)CloseHandle(pipe_r); }
+            if (pipe_w != NULL) { (void)CloseHandle(pipe_w); }
+            (void)fprintf(stderr, "error[spawn]: cannot create log '%s' (error %lu)\n",
+                          stderr_path, (unsigned long)error_code);
+            free(cmdline);
+            return false;
+        }
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = pipe_w != NULL ? pipe_w : nul_h;
+        si.hStdError = nul_h;
     }
 
     if (!CreateProcessA(NULL, cmdline, NULL, NULL,
@@ -734,13 +758,15 @@ static bool os_spawn(
 
 #else
 
-static bool os_spawn(
+static bool os_spawn_capture(
     const char *const *argv,
     bool quiet,
     char *capture_buf,
     size_t capture_cap,
     size_t *capture_len,
-    int *out_exit_code
+    int *out_exit_code,
+    bool capture_stderr,
+    const char *stderr_path
 ) {
     int pipefd[2];
     bool use_pipe = (capture_buf != NULL && capture_cap > 0u);
@@ -790,9 +816,24 @@ static bool os_spawn(
         if (use_pipe) {
             (void)close(pipefd[0]);
             (void)dup2(pipefd[1], STDOUT_FILENO);
-            (void)dup2(pipefd[1], STDERR_FILENO);
+            if (capture_stderr) {
+                (void)dup2(pipefd[1], STDERR_FILENO);
+            }
             (void)close(pipefd[1]);
-        } else if (quiet) {
+        }
+        if (stderr_path != NULL) {
+            int log_fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (log_fd < 0 ||
+                (!use_pipe && dup2(log_fd, STDOUT_FILENO) < 0) ||
+                dup2(log_fd, STDERR_FILENO) < 0) {
+                (void)fprintf(stderr, "error[spawn]: cannot redirect log '%s': %s\n",
+                              stderr_path, strerror(errno));
+                _exit(126);
+            }
+            if (log_fd != STDOUT_FILENO && log_fd != STDERR_FILENO) {
+                (void)close(log_fd);
+            }
+        } else if (!use_pipe && quiet) {
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull >= 0) {
                 (void)dup2(devnull, STDOUT_FILENO);
@@ -871,6 +912,18 @@ static bool os_spawn(
 }
 
 #endif
+
+static bool os_spawn(
+    const char *const *argv,
+    bool quiet,
+    char *capture_buf,
+    size_t capture_cap,
+    size_t *capture_len,
+    int *out_exit_code
+) {
+    return os_spawn_capture(argv, quiet, capture_buf, capture_cap, capture_len, out_exit_code,
+                            true, NULL);
+}
 
 /* =========================================================================
  * C99 Compiler Detection & Invocation
@@ -1093,7 +1146,7 @@ static bool detect_ddc_compilers(
     }
 }
 
-static bool cc_compile_ext(
+static bool cc_compile_logged(
     const CompilerInfo *cc,
     const char *opt_flag,
     bool compile_only,
@@ -1102,7 +1155,8 @@ static bool cc_compile_ext(
     size_t extra_flag_count,
     const char *const *sources,
     size_t source_count,
-    const char *out_path
+    const char *out_path,
+    const char *log_path
 ) {
     const char *argv[BOOTSTRAP_MAX_ARGV];
     char inc_arg[BOOTSTRAP_PATH_CAP + 4u];
@@ -1166,12 +1220,29 @@ static bool cc_compile_ext(
         argv[argc] = NULL;
     }
 
-    if (!os_spawn(argv, false, NULL, 0u, NULL, &rc)) {
-        (void)fprintf(stderr, "error[cc]: compiler '%s' failed (exit %d) building '%s'\n",
-                      cc->bin, rc, out_path);
+    if (!os_spawn_capture(argv, false, NULL, 0u, NULL, &rc, false, log_path)) {
+        if (log_path == NULL) {
+            (void)fprintf(stderr, "error[cc]: compiler '%s' failed (exit %d) building '%s'\n",
+                          cc->bin, rc, out_path);
+        }
         return false;
     }
     return true;
+}
+
+static bool cc_compile_ext(
+    const CompilerInfo *cc,
+    const char *opt_flag,
+    bool compile_only,
+    const char *include_dir,
+    const char *const *extra_flags,
+    size_t extra_flag_count,
+    const char *const *sources,
+    size_t source_count,
+    const char *out_path
+) {
+    return cc_compile_logged(cc, opt_flag, compile_only, include_dir, extra_flags,
+                             extra_flag_count, sources, source_count, out_path, NULL);
 }
 
 static bool cc_compile(
@@ -1194,6 +1265,7 @@ static bool cc_compile(
 typedef struct BootstrapCfg {
     const char *mblaze_dir;
     const char *mblaze_bin_override;
+    const char *stage1_bin_override;
     const char *out_dir;
     const char *cc_override;
     const char *cc1_override;
@@ -1204,6 +1276,9 @@ typedef struct BootstrapCfg {
     bool verify_stage0;
     bool verify_ddc;
     bool subset_29;
+    bool stage1_live;
+    bool stage1_link;
+    bool stage2_smoke;
     bool sanitize;
     bool keep_temp;
 } BootstrapCfg;
@@ -1313,12 +1388,13 @@ static bool build_stage0_mblaze(
  * Stage-0 Smoke & Full verify_stage0 Suite
  * ========================================================================= */
 
+static const char EXPECTED_HELLO[] = "hello from mblaze!\nanswer = 42, ok = true\n";
+
 static bool run_stage0_smoke(
     const BootstrapCfg *cfg,
     const CompilerInfo *cc,
     const char *mblaze_bin
 ) {
-    static const char EXPECTED_HELLO[] = "hello from mblaze!\nanswer = 42, ok = true\n";
     char tmp_dir[BOOTSTRAP_PATH_CAP];
     char rt_dir[BOOTSTRAP_PATH_CAP];
     char hello_rs[BOOTSTRAP_PATH_CAP];
@@ -1720,12 +1796,67 @@ static bool run_ddc_verification(
 typedef struct ParallelCompileTask {
     char label[128];
     bool run_mblaze;
+    bool strict_warnings;
     const char *mblaze_argv[BOOTSTRAP_MAX_ARGV];
     char c_path[BOOTSTRAP_PATH_CAP];
     char o_path[BOOTSTRAP_PATH_CAP];
+    char mb_log[BOOTSTRAP_PATH_CAP];
+    char cc_log[BOOTSTRAP_PATH_CAP];
+    char status_path[BOOTSTRAP_PATH_CAP];
+    const char *extra_include;
     const char *extra_cflags[BOOTSTRAP_MAX_EXTRA_FLAGS];
     size_t extra_cflag_count;
 } ParallelCompileTask;
+
+typedef enum CompileStatus {
+    COMPILE_PASS_OBJ,
+    COMPILE_FAIL_CC,
+    COMPILE_FAIL_MB
+} CompileStatus;
+
+static const char *const COMPILE_STATUS_NAMES[] = {"PASS_OBJ", "FAIL_CC", "FAIL_MB"};
+
+static bool write_compile_status(
+    const ParallelCompileTask *task,
+    CompileStatus status,
+    uint64_t mblaze_ms,
+    uint64_t cc_ms
+) {
+    char error[512] = "";
+    FILE *f;
+    int written;
+    if (task->status_path[0] == '\0') {
+        return status == COMPILE_PASS_OBJ;
+    }
+    if (status != COMPILE_PASS_OBJ) {
+        const char *log = (status == COMPILE_FAIL_MB) ? task->mb_log : task->cc_log;
+        f = fopen(log, "r");
+        if (f != NULL) {
+            if (fgets(error, (int)sizeof(error), f) != NULL) {
+                error[strcspn(error, "\r\n")] = '\0';
+            }
+            (void)fclose(f);
+        }
+        if (error[0] == '\0') {
+            (void)snprintf(error, sizeof(error), "command failed (see %s)",
+                           status == COMPILE_FAIL_MB ? ".mb.err" : ".cc.err");
+        }
+    }
+    f = fopen(task->status_path, "w");
+    if (f == NULL) {
+        (void)fprintf(stderr, "error[parallel]: cannot open '%s': %s\n",
+                      task->status_path, strerror(errno));
+        return false;
+    }
+    written = fprintf(f, "%s mblaze_ms=%llu cc_ms=%llu\n%s\n",
+                      COMPILE_STATUS_NAMES[status], (unsigned long long)mblaze_ms,
+                      (unsigned long long)cc_ms, error);
+    if (fclose(f) != 0 || written < 0) {
+        (void)fprintf(stderr, "error[parallel]: cannot write status '%s'\n", task->status_path);
+        return false;
+    }
+    return status == COMPILE_PASS_OBJ;
+}
 
 static bool run_single_compile_task(
     const CompilerInfo *cc,
@@ -1740,34 +1871,71 @@ static bool run_single_compile_task(
     size_t fc = 0u;
     size_t i;
     int rc = -1;
+    const bool record = task->status_path[0] != '\0';
+    uint64_t mblaze_ms = UINT64_C(0);
+    uint64_t start_ms;
+    bool cc_ok;
+
+    if (record) {
+        os_remove_if_exists(task->status_path);
+        os_remove_if_exists(task->mb_log);
+        os_remove_if_exists(task->cc_log);
+        os_remove_if_exists(task->o_path);
+    }
 
     if (task->run_mblaze) {
-        if (!os_spawn(task->mblaze_argv, false, NULL, 0u, NULL, &rc)) {
-            (void)fprintf(stderr, "error[parallel]: mblaze failed on '%s' (exit %d)\n",
-                          task->label, rc);
-            return false;
+        bool mb_ok;
+        if (record) {
+            os_remove_if_exists(task->c_path);
+        }
+        start_ms = os_mono_ms();
+        mb_ok = os_spawn_capture(task->mblaze_argv, false, NULL, 0u, NULL, &rc,
+                                 false, record ? task->mb_log : NULL);
+        mblaze_ms = os_mono_ms() - start_ms;
+        if (!mb_ok || (record && !os_is_file(task->c_path))) {
+            if (!record) {
+                (void)fprintf(stderr, "error[parallel]: mblaze failed on '%s' (exit %d)\n",
+                              task->label, rc);
+            }
+            return write_compile_status(task, COMPILE_FAIL_MB, mblaze_ms, UINT64_C(0));
         }
     }
 
     if (cc->family != CC_FAMILY_MSVC && cc->family != CC_FAMILY_TCC) {
-        if (strict_warnings) {
+        if (strict_warnings || task->strict_warnings) {
             flags[fc++] = "-Wall";
             flags[fc++] = "-Wextra";
             flags[fc++] = "-Werror";
             flags[fc++] = "-Wpedantic";
             flags[fc++] = "-Wconversion";
+            flags[fc++] = "-Wsign-conversion";
         }
         if (sanitize) {
             flags[fc++] = "-fsanitize=address,undefined";
             flags[fc++] = "-fno-sanitize-recover=all";
         }
     }
-    for (i = 0u; i < task->extra_cflag_count && fc < sizeof(flags) / sizeof(flags[0]); i += 1u) {
+    if (task->extra_include != NULL) {
+        flags[fc++] = (cc->family == CC_FAMILY_MSVC) ? "/I" : "-I";
+        flags[fc++] = task->extra_include;
+    }
+    if (task->extra_cflag_count > BOOTSTRAP_MAX_EXTRA_FLAGS) {
+        (void)fprintf(stderr, "error[parallel]: too many flags for '%s'\n", task->label);
+        return false;
+    }
+    for (i = 0u; i < task->extra_cflag_count; i += 1u) {
         flags[fc++] = task->extra_cflags[i];
     }
 
     srcs[0] = task->c_path;
-    return cc_compile_ext(cc, opt_flag, true, rt_dir, flags, fc, srcs, 1u, task->o_path);
+    start_ms = os_mono_ms();
+    cc_ok = cc_compile_logged(cc, opt_flag, true, rt_dir, flags, fc, srcs, 1u,
+                              task->o_path, record ? task->cc_log : NULL);
+    if (!cc_ok) { os_remove_if_exists(task->o_path); }
+    return write_compile_status(task,
+                                cc_ok && (!record || os_is_file(task->o_path))
+                                    ? COMPILE_PASS_OBJ : COMPILE_FAIL_CC,
+                                mblaze_ms, os_mono_ms() - start_ms);
 }
 
 static bool run_parallel_compile_tasks(
@@ -1776,19 +1944,41 @@ static bool run_parallel_compile_tasks(
     const char *rt_dir,
     bool sanitize,
     bool strict_warnings,
-    const ParallelCompileTask *tasks,
+    ParallelCompileTask *tasks,
     size_t task_count,
     unsigned int max_jobs,
     uint64_t *out_elapsed_ms
 ) {
     uint64_t t0 = os_mono_ms();
     bool ok = true;
+    size_t ti;
 
     if (out_elapsed_ms != NULL) {
         *out_elapsed_ms = UINT64_C(0);
     }
     if (task_count == 0u) {
         return true;
+    }
+    if (sanitize && (cc->family == CC_FAMILY_MSVC || cc->family == CC_FAMILY_TCC)) {
+        (void)fprintf(stderr, "error[parallel]: ASan/UBSan unsupported by '%s'\n", cc->bin);
+        return false;
+    }
+    /* Record paths are derived from unique object paths for every caller. Clear
+     * the entire plan before dispatch so a dead worker cannot inherit a PASS. */
+    for (ti = 0u; ti < task_count; ti += 1u) {
+        ParallelCompileTask *t = &tasks[ti];
+        int a = snprintf(t->mb_log, sizeof(t->mb_log), "%s.mb.err", t->o_path);
+        int b = snprintf(t->cc_log, sizeof(t->cc_log), "%s.cc.err", t->o_path);
+        int c = snprintf(t->status_path, sizeof(t->status_path), "%s.status", t->o_path);
+        if (a < 0 || (size_t)a >= sizeof(t->mb_log) ||
+            b < 0 || (size_t)b >= sizeof(t->cc_log) ||
+            c < 0 || (size_t)c >= sizeof(t->status_path)) { return false; }
+        if ((remove(t->status_path) != 0 && errno != ENOENT) ||
+            (remove(t->o_path) != 0 && errno != ENOENT)) {
+            (void)fprintf(stderr, "error[parallel]: cannot clear outputs for '%s': %s\n",
+                          t->label, strerror(errno));
+            return false;
+        }
     }
 
 #ifdef _WIN32
@@ -1799,7 +1989,6 @@ static bool run_parallel_compile_tasks(
         for (i = 0u; i < task_count; i += 1u) {
             if (!run_single_compile_task(cc, opt_flag, rt_dir, sanitize, strict_warnings, &tasks[i])) {
                 ok = false;
-                break;
             }
         }
     }
@@ -1809,7 +1998,7 @@ static bool run_parallel_compile_tasks(
         pid_t *active_pids;
         size_t *active_idx;
         size_t active_count = 0u;
-        size_t next_idx = 0u;
+        size_t remaining = task_count;
         bool any_failed = false;
 
         if (limit > task_count) {
@@ -1824,28 +2013,36 @@ static bool run_parallel_compile_tasks(
             return false;
         }
 
-        while ((!any_failed && next_idx < task_count) || active_count > 0u) {
-            while (!any_failed && active_count < limit && next_idx < task_count) {
+        /* LPT heaviest-first dispatch: topological graph places deepest transitive
+         * closures at highest indices, so dispatching from task_count-1 down to 0
+         * eliminates tail stragglers across multi-core workers. */
+        while (remaining > 0u || active_count > 0u) {
+            while (active_count < limit && remaining > 0u) {
+                size_t cur_idx = remaining - 1u;
                 pid_t pid;
                 (void)fflush(stdout);
                 (void)fflush(stderr);
                 pid = fork();
                 if (pid < 0) {
                     (void)fprintf(stderr, "error[parallel]: fork() failed for '%s': %s\n",
-                                  tasks[next_idx].label, strerror(errno));
+                                  tasks[cur_idx].label, strerror(errno));
                     any_failed = true;
-                    break;
+                    /* Resource pressure must not strand the rest of the plan. */
+                    (void)run_single_compile_task(cc, opt_flag, rt_dir, sanitize,
+                                                   strict_warnings, &tasks[cur_idx]);
+                    remaining -= 1u;
+                    continue;
                 }
                 if (pid == 0) {
                     bool child_ok = run_single_compile_task(
-                        cc, opt_flag, rt_dir, sanitize, strict_warnings, &tasks[next_idx]
+                        cc, opt_flag, rt_dir, sanitize, strict_warnings, &tasks[cur_idx]
                     );
                     _exit(child_ok ? 0 : 1);
                 }
                 active_pids[active_count] = pid;
-                active_idx[active_count] = next_idx;
+                active_idx[active_count] = cur_idx;
                 active_count += 1u;
-                next_idx += 1u;
+                remaining -= 1u;
             }
 
             if (active_count > 0u) {
@@ -1896,6 +2093,203 @@ typedef struct Stage1Crate {
     char lib_path[BOOTSTRAP_PATH_CAP];
     bool is_blaze_sys;
 } Stage1Crate;
+
+typedef struct CompileResult {
+    CompileStatus status;
+    bool linkable;
+    uint64_t mblaze_ms;
+    uint64_t cc_ms;
+} CompileResult;
+
+static bool read_compile_results(const ParallelCompileTask *tasks, size_t count,
+                                 CompileResult *results, size_t *passed) {
+    size_t i;
+    bool ok = true;
+    *passed = 0u;
+    for (i = 0u; i < count; i += 1u) {
+        FILE *f = fopen(tasks[i].status_path, "r");
+        char status[32], error[512] = "";
+        unsigned long long mb_ms = 0u, cc_ms = 0u;
+        int fields = f != NULL ? fscanf(f, "%31s mblaze_ms=%llu cc_ms=%llu\n",
+                                        status, &mb_ms, &cc_ms) : 0;
+        size_t s;
+        if (f != NULL) {
+            if (fgets(error, (int)sizeof(error), f) != NULL) {
+                error[strcspn(error, "\r\n")] = '\0';
+            }
+            if (fclose(f) != 0) { fields = 0; }
+        }
+        for (s = 0u; s < 3u && fields == 3; s += 1u) {
+            if (strcmp(status, COMPILE_STATUS_NAMES[s]) == 0) { break; }
+        }
+        if (fields != 3 || s >= 3u ||
+            (s == (size_t)COMPILE_PASS_OBJ && !os_is_file(tasks[i].o_path))) {
+            (void)fprintf(stderr, "error[parallel]: missing/invalid result for '%s': %s\n",
+                          tasks[i].label, tasks[i].status_path);
+            ok = false;
+            continue;
+        }
+        results[i].status = (CompileStatus)s;
+        results[i].linkable = s == (size_t)COMPILE_PASS_OBJ;
+        results[i].mblaze_ms = (uint64_t)mb_ms;
+        results[i].cc_ms = (uint64_t)cc_ms;
+        if (results[i].linkable) { *passed += 1u; }
+        (void)printf("  %s %s mblaze_ms=%llu cc_ms=%llu%s%s\n", status, tasks[i].label,
+                     mb_ms, cc_ms, error[0] != '\0' ? " : " : "", error);
+    }
+    return ok;
+}
+
+typedef struct ObjectSymbol {
+    char *name;
+    size_t owner;
+} ObjectSymbol;
+
+static int compare_object_symbols(const void *a, const void *b) {
+    const ObjectSymbol *sa = (const ObjectSymbol *)a;
+    const ObjectSymbol *sb = (const ObjectSymbol *)b;
+    int order = strcmp(sa->name, sb->name);
+    if (order != 0) { return order; }
+    return sa->owner < sb->owner ? -1 : (sa->owner != sb->owner ? 1 : 0);
+}
+
+static int live_crate_priority(const char *label) {
+    static const char *const PRIMARY[] = {
+        "blaze_blake3", "blaze_own", "blaze_deflate", "blaze_zstd", "blaze_tar",
+        "blaze_text", "blaze_paths", "blaze_semver", "blaze_data", "blaze_regex",
+        "blaze_queue", "blaze_machine", "blaze_lex", "parser", "rustc_lexer",
+        "blaze_sha256", "blaze_sfi_verify", "blaze_reclaim", "blaze_rng",
+        "blaze_int", "blaze_fixed", "blaze_spin", "blaze_sys", "edition"
+    };
+    size_t i;
+    for (i = 0u; i < sizeof(PRIMARY) / sizeof(PRIMARY[0]); i += 1u) {
+        if (strcmp(label, PRIMARY[i]) == 0) {
+            return (int)i;
+        }
+    }
+    return 1000;
+}
+
+/* Audit the actual object ABI, not a guessed list of C declarations. Undefined
+ * and weak symbols are not duplicate definitions. Common definitions are real
+ * collisions too, except ASan's deliberately coalesced registration sentinel. */
+static bool audit_object_collisions(const ParallelCompileTask *tasks, size_t count,
+                                    CompileResult *results, const char *report_path,
+                                    bool keep_priority_owner,
+                                    size_t *collisions) {
+    ObjectSymbol *symbols = NULL;
+    size_t used = 0u, cap = 0u, i;
+    const size_t capture_cap = 4u * 1024u * 1024u;
+    char *capture = (char *)malloc(capture_cap);
+    FILE *report = fopen(report_path, "w");
+    bool ok = false;
+    *collisions = 0u;
+    if (report == NULL || capture == NULL) { goto cleanup; }
+#ifdef _WIN32
+    /* Native MSVC toolchains do not ship POSIX nm; linker enforces uniqueness. */
+    (void)tasks;
+    (void)count;
+    (void)results;
+    (void)keep_priority_owner;
+    if (fprintf(report, "collisions=0 symbols=0 (win32-linker-checked)\n") < 0) { goto cleanup; }
+    ok = true;
+    goto cleanup;
+#else
+    for (i = 0u; i < count; i += 1u) {
+        const char *args[] = {"nm", "-g", "-P", tasks[i].o_path, NULL};
+        size_t len = 0u, pos = 0u;
+        int rc = -1;
+        if (!results[i].linkable) { continue; }
+        if (!os_spawn(args, false, capture, capture_cap, &len, &rc) ||
+            len == capture_cap - 1u) {
+            (void)fprintf(stderr, "error[collision-audit]: nm failed/truncated for '%s' (exit %d)\n",
+                          tasks[i].o_path, rc);
+            goto cleanup;
+        }
+        while (pos < len) {
+            size_t end = pos, name_end, type_pos;
+            while (end < len && capture[end] != '\n') { end += 1u; }
+            name_end = pos;
+            while (name_end < end && capture[name_end] != ' ' && capture[name_end] != '\t') {
+                name_end += 1u;
+            }
+            type_pos = name_end;
+            while (type_pos < end && (capture[type_pos] == ' ' || capture[type_pos] == '\t')) {
+                type_pos += 1u;
+            }
+            if (name_end > pos && type_pos < end &&
+                strchr("TDBRSGCA", capture[type_pos]) != NULL) {
+                size_t n = name_end - pos;
+                char *name = (char *)malloc(n + 1u);
+                if (name == NULL) { goto cleanup; }
+                memcpy(name, capture + pos, n);
+                name[n] = '\0';
+                if (strcmp(name, "____asan_globals_registered") == 0 ||
+                    strcmp(name, "___asan_globals_registered") == 0) {
+                    free(name);
+                } else {
+                    if (used == cap) {
+                        size_t next = cap == 0u ? 1024u : cap * 2u;
+                        ObjectSymbol *grown = (ObjectSymbol *)realloc(symbols, next * sizeof(*symbols));
+                        if (grown == NULL) { free(name); goto cleanup; }
+                        symbols = grown;
+                        cap = next;
+                    }
+                    symbols[used].name = name;
+                    symbols[used].owner = i;
+                    used += 1u;
+                }
+            }
+            pos = end + 1u;
+        }
+    }
+    if (used > 1u) { qsort(symbols, used, sizeof(*symbols), compare_object_symbols); }
+    for (i = 0u; i < used;) {
+        size_t end = i + 1u, k;
+        while (end < used && strcmp(symbols[i].name, symbols[end].name) == 0) { end += 1u; }
+        if (symbols[i].owner != symbols[end - 1u].owner) {
+            size_t winner = symbols[i].owner;
+            int winner_prio = live_crate_priority(tasks[winner].label);
+            *collisions += 1u;
+            if (keep_priority_owner) {
+                for (k = i + 1u; k < end; k += 1u) {
+                    size_t cand = symbols[k].owner;
+                    int cand_prio = live_crate_priority(tasks[cand].label);
+                    if (cand_prio < winner_prio) {
+                        winner = cand;
+                        winner_prio = cand_prio;
+                    }
+                }
+            }
+            if (fprintf(report, "%s", symbols[i].name) < 0) { goto cleanup; }
+            for (k = i; k < end; k += 1u) {
+                size_t owner = symbols[k].owner;
+                if (!keep_priority_owner || owner != winner) {
+                    results[owner].linkable = false;
+                }
+                if (fprintf(report, " %s%s", tasks[owner].label,
+                            (keep_priority_owner && owner == winner) ? "(kept)" : "") < 0) {
+                    goto cleanup;
+                }
+            }
+            if (fputc('\n', report) == EOF) { goto cleanup; }
+        }
+        i = end;
+    }
+    if (fprintf(report, "collisions=%lu symbols=%lu\n", (unsigned long)*collisions,
+                (unsigned long)used) < 0) { goto cleanup; }
+    (void)printf("  collision-audit: %lu duplicate symbols (%s)\n",
+                 (unsigned long)*collisions, report_path);
+    ok = true;
+#endif
+cleanup:
+    if (report != NULL && fclose(report) != 0) { ok = false; }
+    for (i = 0u; i < used; i += 1u) { free(symbols[i].name); }
+    free(symbols);
+    free(capture);
+    if (!ok) { (void)fprintf(stderr, "error[collision-audit]: incomplete audit '%s'\n", report_path); }
+    return ok;
+}
 
 static bool strip_lib_suffix(const char *lib_path, char *out_dir, size_t out_cap) {
     static const char *const SUFFIXES[2] = { "/src/lib.rs", "/src/lib.bl" };
@@ -1950,6 +2344,11 @@ static bool discover_stage1_crates(
         free(buf);
         return false;
     }
+    if (len == cap - 1u) {
+        (void)fprintf(stderr, "error[stage1]: workspace graph exceeds capture limit\n");
+        free(buf);
+        return false;
+    }
 
     while (pos < len) {
         size_t line_end = pos;
@@ -2000,6 +2399,13 @@ static bool discover_stage1_crates(
         }
         if (path_len == 10u && memcmp(lparen + 1, "<bin-only>", 10u) == 0) {
             continue;
+        }
+        if (strspn(name_start, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+                != name_len ||
+            strspn(name_start, "0123456789") != 0u) {
+            (void)fprintf(stderr, "error[stage1]: invalid crate name on graph row '%s'\n", line);
+            free(buf);
+            return false;
         }
         if (count >= max_crates) {
             (void)fprintf(stderr, "error[stage1]: workspace crate count exceeds %lu\n",
@@ -2129,6 +2535,8 @@ static bool emit_and_verify_hop_chain(
  * Stage 1 -> Stage 2 -> Stage 3 (Real Parallel Multi-Crate Pipeline)
  * ========================================================================= */
 
+static bool clear_stage_output(const char *path);
+
 static bool run_stage1(
     const BootstrapCfg *cfg,
     const CompilerInfo *cc,
@@ -2148,6 +2556,7 @@ static bool run_stage1(
     char sys_bridge_c[BOOTSTRAP_PATH_CAP];
     Stage1Crate *crates = NULL;
     ParallelCompileTask *tasks = NULL;
+    CompileResult *results = NULL;
     const char **link_objs = NULL;
     const char **manifest_paths = NULL;
     size_t crate_count = 0u;
@@ -2156,6 +2565,9 @@ static bool run_stage1(
     uint64_t elapsed_ms = UINT64_C(0);
     char bin_hex[65];
     bool ok = false;
+    size_t passed = 0u, collisions = 0u, compiled_crates = 0u;
+    char audit_path[BOOTSTRAP_PATH_CAP];
+    uint64_t link_start;
 
     (void)printf("\n=== Stage 1: Parallel Multi-Crate mblaze -> crates/blaze-bootstrap ===\n");
 
@@ -2179,6 +2591,10 @@ static bool run_stage1(
     if (!os_mkdir_p(obj_dir)) {
         return false;
     }
+    if (!clear_stage_output(out_stage1_bin) ||
+        !path_join2(audit_path, sizeof(audit_path), stage1_dir, "collisions.log")) {
+        return false;
+    }
 
     crates = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(Stage1Crate));
     if (crates == NULL) {
@@ -2195,9 +2611,10 @@ static bool run_stage1(
     /* Tasks: crate_count libs + 1 main.rs bin + mblaze_std_shim.c + mblaze_sys_bridge.c */
     task_count = crate_count + 3u;
     tasks = (ParallelCompileTask *)calloc(task_count, sizeof(ParallelCompileTask));
+    results = (CompileResult *)calloc(task_count, sizeof(*results));
     link_objs = (const char **)calloc(task_count, sizeof(const char *));
     manifest_paths = (const char **)calloc(crate_count + 3u, sizeof(const char *));
-    if (tasks == NULL || link_objs == NULL || manifest_paths == NULL) {
+    if (tasks == NULL || results == NULL || link_objs == NULL || manifest_paths == NULL) {
         (void)fprintf(stderr, "error[stage1]: out of memory for parallel compile plan\n");
         goto cleanup;
     }
@@ -2217,7 +2634,9 @@ static bool run_stage1(
 
         t->mblaze_argv[a++] = mblaze_bin;
         t->mblaze_argv[a++] = "--lib";
-        if (crates[i].is_blaze_sys && os_is_file(pal_rs)) {
+        t->mblaze_argv[a++] = "--max-errors";
+        t->mblaze_argv[a++] = "1";
+        if (crates[i].is_blaze_sys) {
             t->mblaze_argv[a++] = pal_rs;
             manifest_paths[i] = pal_rs;
         } else {
@@ -2242,6 +2661,8 @@ static bool run_stage1(
             goto cleanup;
         }
         t->mblaze_argv[a++] = mblaze_bin;
+        t->mblaze_argv[a++] = "--max-errors";
+        t->mblaze_argv[a++] = "1";
         t->mblaze_argv[a++] = "--workspace";
         t->mblaze_argv[a++] = STAGE1_WS;
         t->mblaze_argv[a++] = STAGE1_ENTRY;
@@ -2257,6 +2678,7 @@ static bool run_stage1(
         ParallelCompileTask *t = &tasks[crate_count + 1u];
         (void)snprintf(t->label, sizeof(t->label), "mblaze_std_shim");
         t->run_mblaze = false;
+        t->strict_warnings = true;
         (void)snprintf(t->c_path, sizeof(t->c_path), "%s", std_shim_c);
         if (!path_join2(t->o_path, sizeof(t->o_path), obj_dir, "mblaze_std_shim.o")) {
             goto cleanup;
@@ -2270,6 +2692,7 @@ static bool run_stage1(
         ParallelCompileTask *t = &tasks[crate_count + 2u];
         (void)snprintf(t->label, sizeof(t->label), "mblaze_sys_bridge");
         t->run_mblaze = false;
+        t->strict_warnings = true;
         (void)snprintf(t->c_path, sizeof(t->c_path), "%s", sys_bridge_c);
         if (!path_join2(t->o_path, sizeof(t->o_path), obj_dir, "mblaze_sys_bridge.o")) {
             goto cleanup;
@@ -2282,8 +2705,27 @@ static bool run_stage1(
         goto cleanup;
     }
 
-    if (!run_parallel_compile_tasks(cc, "-O2", rt_dir, cfg->sanitize, false,
-                                    tasks, task_count, cfg->jobs, &elapsed_ms)) {
+    {
+        bool pool_ok = run_parallel_compile_tasks(cc, "-O2", rt_dir, cfg->sanitize, false,
+                                                 tasks, task_count, cfg->jobs, &elapsed_ms);
+        bool records_ok = read_compile_results(tasks, task_count, results, &passed);
+        for (i = 0u; i < crate_count; i += 1u) {
+            if (results[i].linkable) { compiled_crates += 1u; }
+        }
+        (void)printf("blaze-bootstrap: %lu / %lu crates compiled to .o\n",
+                     (unsigned long)compiled_crates, (unsigned long)crate_count);
+        (void)fflush(stdout);
+        if (!records_ok || !audit_object_collisions(tasks, task_count, results, audit_path,
+                                                    false, &collisions)) { goto cleanup; }
+        if (!pool_ok || passed != task_count || collisions != 0u) {
+            (void)fprintf(stderr, "error[stage1-link]: refusing incomplete Stage-1 link "
+                          "(%lu / %lu units, %lu duplicate symbols); see %s\n",
+                          (unsigned long)passed, (unsigned long)task_count,
+                          (unsigned long)collisions, obj_dir);
+            goto cleanup;
+        }
+    }
+    if (compiled_crates != crate_count) {
         goto cleanup;
     }
     (void)printf("  compiled %lu crates + bin + 2 runtime shims in parallel (%lu ms, jobs=%u)\n",
@@ -2329,6 +2771,7 @@ static bool run_stage1(
         }
     }
 
+    link_start = os_mono_ms();
     {
         const char *link_flags[4];
         size_t lfc = 0u;
@@ -2345,12 +2788,14 @@ static bool run_stage1(
     if (!sha256_file(out_stage1_bin, out_stage1_dig, bin_hex)) {
         goto cleanup;
     }
-    (void)printf("  linked %s (%lu object files, sha256: %s)\n",
-                 out_stage1_bin, (unsigned long)task_count, bin_hex);
+    (void)printf("  linked %s (%lu object files, link_ms=%llu, sha256: %s)\n",
+                 out_stage1_bin, (unsigned long)task_count,
+                 (unsigned long long)(os_mono_ms() - link_start), bin_hex);
     ok = true;
 
 cleanup:
-    if (!cfg->keep_temp && tasks != NULL) {
+    if (!ok) { (void)clear_stage_output(out_stage1_bin); }
+    if (ok && !cfg->keep_temp && tasks != NULL) {
         for (i = 0u; i < task_count; i += 1u) {
             if (tasks[i].run_mblaze) {
                 os_remove_if_exists(tasks[i].c_path);
@@ -2359,6 +2804,7 @@ cleanup:
         }
     }
     free(manifest_paths);
+    free(results);
     free(link_objs);
     free(tasks);
     free(crates);
@@ -2536,7 +2982,7 @@ static bool run_subset29_smoke(
         return false;
     }
 
-    /* Prove full 86-crate Stage-1 blaze-bootstrap graph discovery live! */
+    /* Verify live Stage-1 blaze-bootstrap workspace graph discovery. */
     discovered = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(Stage1Crate));
     if (discovered == NULL) {
         return false;
@@ -2719,18 +3165,411 @@ cleanup:
     return ok;
 }
 
+/* Harness capabilities are compiled objects, never optimistic source probes.
+ * Keep the required vocabulary here, and discover any new MB_HAVE_* guards in
+ * the harness too so an added guard can never silently default to zero. */
+static bool append_live_crate(Stage1Crate *crates, size_t *count, const char *name) {
+    size_t i;
+    char directory[128];
+    Stage1Crate *crate;
+    int n;
+    for (i = 0u; i < *count; i += 1u) {
+        if (strcmp(crates[i].name, name) == 0) { return true; }
+    }
+    if (*count >= BOOTSTRAP_MAX_CRATES || strlen(name) >= sizeof(directory) ||
+        name[0] == '\0' ||
+        strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != strlen(name) ||
+        strspn(name, "0123456789") != 0u) { return false; }
+    (void)snprintf(directory, sizeof(directory), "%s", name);
+    if (strncmp(name, "blaze_", 6u) == 0) {
+        for (i = 0u; directory[i] != '\0'; i += 1u) {
+            if (directory[i] == '_') { directory[i] = '-'; }
+        }
+    }
+    crate = &crates[*count];
+    (void)snprintf(crate->name, sizeof(crate->name), "%s", name);
+    n = snprintf(crate->crate_dir, sizeof(crate->crate_dir), "crates/%s", directory);
+    if (n < 0 || (size_t)n >= sizeof(crate->crate_dir) ||
+        !path_join3(crate->lib_path, sizeof(crate->lib_path), crate->crate_dir, "src", "lib.rs") ||
+        !os_is_file(crate->lib_path)) {
+        (void)fprintf(stderr, "error[stage1-live]: no crate source for MB_HAVE_%s\n", name);
+        return false;
+    }
+    crate->is_blaze_sys = strcmp(name, "blaze_sys") == 0;
+    *count += 1u;
+    return true;
+}
+
+static bool collect_live_crates(Stage1Crate *crates, size_t *count, const char *harness) {
+    static const char *const required[] = {
+        "blaze_tar", "blaze_text", "blaze_semver", "blaze_data", "blaze_regex",
+        "blaze_queue", "blaze_machine", "blaze_lex", "parser", "rustc_lexer"
+    };
+    FILE *f;
+    char line[4096];
+    size_t i;
+    bool ok = true;
+    for (i = 0u; i < sizeof(required) / sizeof(required[0]); i += 1u) {
+        if (!append_live_crate(crates, count, required[i])) { return false; }
+    }
+    f = fopen(harness, "r");
+    if (f == NULL) { return false; }
+    while (fgets(line, (int)sizeof(line), f) != NULL) {
+        const char *p = line;
+        while ((p = strstr(p, "MB_HAVE_")) != NULL) {
+            char name[128];
+            size_t len;
+            p += 8;
+            len = strspn(p, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+            if (len == 0u || len >= sizeof(name)) { ok = false; break; }
+            memcpy(name, p, len);
+            name[len] = '\0';
+            if (!append_live_crate(crates, count, name)) { ok = false; break; }
+            p += len;
+        }
+        if (!ok) { break; }
+    }
+    if (ferror(f)) { ok = false; }
+    if (fclose(f) != 0) { ok = false; }
+    return ok;
+}
+
+static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
+                            const char *mblaze_bin, const uint8_t stage0_dig[32]) {
+    char dir[BOOTSTRAP_PATH_CAP], obj_dir[BOOTSTRAP_PATH_CAP], rt[BOOTSTRAP_PATH_CAP];
+    char pal[BOOTSTRAP_PATH_CAP], harness[BOOTSTRAP_PATH_CAP], header[BOOTSTRAP_PATH_CAP];
+    char binary[BOOTSTRAP_PATH_CAP], receipt[BOOTSTRAP_PATH_CAP], audit[BOOTSTRAP_PATH_CAP];
+    char link_log[BOOTSTRAP_PATH_CAP], exec_log[BOOTSTRAP_PATH_CAP];
+    Stage1Crate *crates = NULL;
+    ParallelCompileTask *tasks = NULL;
+    CompileResult *results = NULL;
+    const char **objects = NULL, **sources = NULL;
+    size_t graph_count = 0u, count = 0u, task_count = 0u, passed = 0u, collisions = 0u, linked = 0u, i;
+    size_t graph_passed = 0u, extras_total = 0u, extras_passed = 0u;
+    uint64_t compile_ms = 0u, start, link_ms, exec_ms;
+    uint8_t source_digest[32], binary_digest[32];
+    char binary_hex[65], tip[65];
+    MbBootstrapHop hop;
+    FILE *manifest = NULL;
+    bool ok = false;
+    int rc = -1;
+
+    (void)printf("\n=== Stage-1 live workspace compile and subsystem checks (zero -D hacks) ===\n");
+    if (!path_join2(dir, sizeof(dir), cfg->out_dir, "stage1_live") ||
+        !path_join2(obj_dir, sizeof(obj_dir), dir, "obj") ||
+        !path_join2(rt, sizeof(rt), cfg->mblaze_dir, "runtime") ||
+        !path_join2(pal, sizeof(pal), rt, "blaze_sys_c99.rs") ||
+        !path_join3(harness, sizeof(harness), cfg->mblaze_dir, "tests", "stage1_live_harness.c") ||
+        !path_join2(header, sizeof(header), dir, "stage1_live_manifest.h") ||
+        !path_join2_exe(binary, sizeof(binary), dir, "stage1_live") ||
+        !path_join2(receipt, sizeof(receipt), dir, "bootstrap_chain.bzhc01") ||
+        !path_join2(audit, sizeof(audit), dir, "collisions.log") ||
+        !path_join2(link_log, sizeof(link_log), dir, "link.err") ||
+        !path_join2(exec_log, sizeof(exec_log), dir, "exec.log") ||
+        !os_mkdir_p(obj_dir)) { return false; }
+    if (!clear_stage_output(binary) || !clear_stage_output(receipt) ||
+        !clear_stage_output(header) || !clear_stage_output(link_log) ||
+        !clear_stage_output(exec_log)) { return false; }
+    crates = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*crates));
+    if (crates == NULL ||
+        !discover_stage1_crates(mblaze_bin, "crates/blaze-bootstrap", crates,
+                                 BOOTSTRAP_MAX_CRATES, &graph_count)) { goto cleanup; }
+    count = graph_count;
+    if (!collect_live_crates(crates, &count, harness)) { goto cleanup; }
+    extras_total = count - graph_count;
+    task_count = count + 3u;
+    tasks = (ParallelCompileTask *)calloc(task_count, sizeof(*tasks));
+    results = (CompileResult *)calloc(task_count, sizeof(*results));
+    objects = (const char **)calloc(task_count, sizeof(*objects));
+    sources = (const char **)calloc(task_count + 1u, sizeof(*sources));
+    if (tasks == NULL || results == NULL || objects == NULL || sources == NULL) { goto cleanup; }
+    for (i = 0u; i < count + 2u; i += 1u) {
+        ParallelCompileTask *t = &tasks[i];
+        int n;
+        if (i < count) {
+            size_t a = 0u;
+            (void)snprintf(t->label, sizeof(t->label), "%s", crates[i].name);
+            t->run_mblaze = true;
+            n = snprintf(t->c_path, sizeof(t->c_path), "%s/%s.c", obj_dir, t->label);
+            if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
+            t->mblaze_argv[a++] = mblaze_bin;
+            t->mblaze_argv[a++] = "--lib";
+            t->mblaze_argv[a++] = "--max-errors";
+            t->mblaze_argv[a++] = "1";
+            if (crates[i].is_blaze_sys) {
+                t->mblaze_argv[a++] = pal;
+                sources[i] = pal;
+            } else {
+                t->mblaze_argv[a++] = "--workspace";
+                t->mblaze_argv[a++] = crates[i].crate_dir;
+                sources[i] = crates[i].lib_path;
+            }
+            t->mblaze_argv[a++] = "-o";
+            t->mblaze_argv[a++] = t->c_path;
+            t->mblaze_argv[a] = NULL;
+        } else {
+            const char *stem = i == count ? "mblaze_std_shim" : "mblaze_sys_bridge";
+            char file[64];
+            (void)snprintf(t->label, sizeof(t->label), "%s", stem);
+            (void)snprintf(file, sizeof(file), "%s.c", stem);
+            if (!path_join2(t->c_path, sizeof(t->c_path), rt, file)) { goto cleanup; }
+            t->strict_warnings = true;
+            sources[i] = t->c_path;
+        }
+        n = snprintf(t->o_path, sizeof(t->o_path), "%s/%s.o", obj_dir, t->label);
+        if (n < 0 || (size_t)n >= sizeof(t->o_path)) { goto cleanup; }
+    }
+    /* A compile failure is data in live mode; a missing result is a pool error. */
+    (void)run_parallel_compile_tasks(cc, "-O2", rt, cfg->sanitize, false,
+                                     tasks, count + 2u, cfg->jobs, &compile_ms);
+    if (!read_compile_results(tasks, count + 2u, results, &passed)) { goto cleanup; }
+    for (i = 0u; i < graph_count; i += 1u) {
+        if (results[i].status == COMPILE_PASS_OBJ) { graph_passed += 1u; }
+    }
+    for (i = graph_count; i < count; i += 1u) {
+        if (results[i].status == COMPILE_PASS_OBJ) { extras_passed += 1u; }
+    }
+    (void)printf("blaze-bootstrap: %lu / %lu crates compiled to .o\n",
+                 (unsigned long)graph_passed, (unsigned long)graph_count);
+    (void)printf("companion subsystems: %lu / %lu crates compiled to .o\n",
+                 (unsigned long)extras_passed, (unsigned long)extras_total);
+    if (!audit_object_collisions(tasks, count + 2u, results, audit, true, &collisions)) { goto cleanup; }
+    if (!results[count].linkable || !results[count + 1u].linkable) {
+        (void)fprintf(stderr, "error[stage1-live]: strict runtime shim build/audit failed\n");
+        goto cleanup;
+    }
+    {
+        size_t linkable_crates = 0u;
+        for (i = 0u; i < count; i += 1u) {
+            if (results[i].linkable) { linkable_crates += 1u; }
+        }
+        manifest = fopen(header, "w");
+        if (manifest == NULL) { goto cleanup; }
+        if (fprintf(manifest,
+                    "/* Generated from audited object results by bootstrap.c (zero -D hacks). */\n"
+                    "#ifndef MB_STAGE1_LIVE_MANIFEST_H\n#define MB_STAGE1_LIVE_MANIFEST_H\n"
+                    "#define MB_STAGE1_GRAPH_TOTAL %luu\n"
+                    "#define MB_STAGE1_GRAPH_PASSED %luu\n"
+                    "#define MB_STAGE1_EXTRAS_TOTAL %luu\n"
+                    "#define MB_STAGE1_EXTRAS_PASSED %luu\n"
+                    "#define MB_STAGE1_LINKED_CRATES %luu\n"
+                    "#define MB_STAGE1_COLLISIONS %luu\n",
+                    (unsigned long)graph_count, (unsigned long)graph_passed,
+                    (unsigned long)extras_total, (unsigned long)extras_passed,
+                    (unsigned long)linkable_crates, (unsigned long)collisions) < 0) {
+            goto cleanup;
+        }
+        for (i = 0u; i < count; i += 1u) {
+            if (fprintf(manifest, "#define MB_HAVE_%s %d\n", crates[i].name,
+                        results[i].linkable ? 1 : 0) < 0) { goto cleanup; }
+        }
+        if (fputs("#endif\n", manifest) < 0) { goto cleanup; }
+        {
+            int close_rc = fclose(manifest);
+            manifest = NULL;
+            if (close_rc != 0) { goto cleanup; }
+        }
+    }
+    {
+        ParallelCompileTask *t = &tasks[count + 2u];
+        size_t harness_passed = 0u;
+        (void)snprintf(t->label, sizeof(t->label), "stage1_live_harness");
+        (void)snprintf(t->c_path, sizeof(t->c_path), "%s", harness);
+        if (!path_join2(t->o_path, sizeof(t->o_path), obj_dir, "harness.o")) { goto cleanup; }
+        t->extra_include = dir;
+        t->strict_warnings = true;
+        if (!run_parallel_compile_tasks(cc, "-O2", rt, cfg->sanitize, true, t, 1u,
+                                         1u, NULL) ||
+            !read_compile_results(t, 1u, &results[count + 2u], &harness_passed) ||
+            harness_passed != 1u) {
+            (void)fprintf(stderr, "error[stage1-live]: strict harness compile failed; see %s\n", t->cc_log);
+            goto cleanup;
+        }
+    }
+    for (i = 0u; i < task_count; i += 1u) {
+        if (results[i].linkable) { objects[linked++] = tasks[i].o_path; }
+    }
+    if (linked <= 3u) {
+        (void)fprintf(stderr, "error[stage1-live]: no collision-free crates to execute\n");
+        goto cleanup;
+    }
+    start = os_mono_ms();
+    {
+        const char *flags[] = {"-fsanitize=address,undefined", "-fno-sanitize-recover=all"};
+        if (!cc_compile_logged(cc, "-O2", false, NULL, flags, cfg->sanitize ? 2u : 0u,
+                                objects, linked, binary, link_log)) {
+            (void)fprintf(stderr, "error[stage1-live]: link failed; see %s\n", link_log);
+            goto cleanup;
+        }
+    }
+    link_ms = os_mono_ms() - start;
+    start = os_mono_ms();
+    {
+        const char *args[] = {binary, NULL};
+        char output[65536];
+        size_t len = 0u;
+        bool ran = os_spawn_capture(args, false, output, sizeof(output), &len, &rc, true, NULL);
+        if (!write_binary_file(exec_log, (const uint8_t *)output, len)) { goto cleanup; }
+        (void)fputs(output, stdout);
+        if (!ran || len == sizeof(output) - 1u) {
+            (void)fprintf(stderr, "error[stage1-live]: execution failed/truncated (exit %d); see %s\n",
+                          rc, exec_log);
+            goto cleanup;
+        }
+    }
+    exec_ms = os_mono_ms() - start;
+    sources[count + 2u] = harness;
+    sources[count + 3u] = header;
+    if (!hash_source_manifest(sources, task_count + 1u, source_digest) ||
+        !sha256_file(binary, binary_digest, binary_hex)) { goto cleanup; }
+    memset(&hop, 0, sizeof(hop));
+    memcpy(hop.compiler_hash, stage0_dig, 32u);
+    memcpy(hop.source_tree_hash, source_digest, 32u);
+    memcpy(hop.output_seed_hash, binary_digest, 32u);
+    memcpy(hop.stage2_eq_3_hash, binary_digest, 32u);
+    if (!mb_hop_version_tag_from_cstr("mblaze-stage1-live", hop.version_tag) ||
+        !emit_and_verify_hop_chain(receipt, &hop, 1u, stage0_dig, tip)) { goto cleanup; }
+    (void)printf("  stage1-live: %lu / %lu bootstrap + %lu / %lu companion compiled to .o; "
+                 "%lu linked (0 -D hacks, %lu collisions), "
+                 "compile_ms=%llu link_ms=%llu exec_ms=%llu\n  sha256: %s\n",
+                 (unsigned long)graph_passed, (unsigned long)graph_count,
+                 (unsigned long)extras_passed, (unsigned long)extras_total,
+                 (unsigned long)(linked - 3u), (unsigned long)collisions,
+                 (unsigned long long)compile_ms, (unsigned long long)link_ms,
+                 (unsigned long long)exec_ms, binary_hex);
+    ok = true;
+cleanup:
+    if (manifest != NULL) { (void)fclose(manifest); }
+    if (!ok) { (void)clear_stage_output(binary); (void)clear_stage_output(receipt); }
+    free(sources);
+    free(objects);
+    free(results);
+    free(tasks);
+    free(crates);
+    return ok;
+}
+
+static bool clear_stage_output(const char *path) {
+    if (os_is_dir(path)) {
+        (void)fprintf(stderr, "error[fs]: expected output file, found directory '%s'\n", path);
+        return false;
+    }
+    if (remove(path) != 0 && errno != ENOENT) {
+        (void)fprintf(stderr, "error[fs]: failed removing stale output '%s': %s\n",
+                      path, strerror(errno));
+        return false;
+    }
+    return true;
+}
+
+static bool run_stage1_hello(const BootstrapCfg *cfg, const char *stage1_bin) {
+    static const char manifest[] =
+        "[package]\nname = \"stage1-hello\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n"
+        "[[bin]]\nname = \"stage1-hello\"\npath = \"src/main.rs\"\n";
+    /* The offline Stage-1 CLI always reads a lockfile next to the manifest. */
+    static const char lockfile[] =
+        "version = 4\n\n[[package]]\nname = \"stage1-hello\"\nversion = \"0.1.0\"\n";
+    char smoke_dir[BOOTSTRAP_PATH_CAP];
+    char pkg_dir[BOOTSTRAP_PATH_CAP];
+    char src_dir[BOOTSTRAP_PATH_CAP];
+    char manifest_path[BOOTSTRAP_PATH_CAP];
+    char lock_path[BOOTSTRAP_PATH_CAP];
+    char source_path[BOOTSTRAP_PATH_CAP];
+    char main_path[BOOTSTRAP_PATH_CAP];
+    char hello_bin[BOOTSTRAP_PATH_CAP];
+    uint8_t source[4096];
+    char output[512];
+    FILE *f;
+    size_t len, output_len;
+    bool read_ok;
+    uint64_t start_ms;
+    int rc;
+    const char *const argv_help[] = { stage1_bin, "--help", NULL };
+    const char *const argv_build[] = {
+        stage1_bin, "build", "--manifest-path", manifest_path,
+        "-p", "stage1-hello", "--bin", "stage1-hello", "-o", hello_bin, NULL
+    };
+    const char *const argv_run[] = { hello_bin, NULL };
+
+    if (!os_spawn(argv_help, true, NULL, 0u, NULL, &rc)) {
+        (void)fprintf(stderr, "error[stage2-smoke]: '%s --help' failed (exit %d)\n",
+                      stage1_bin, rc);
+        return false;
+    }
+    if (!path_join2(smoke_dir, sizeof(smoke_dir), cfg->out_dir, "stage2_smoke") ||
+        !path_join2(pkg_dir, sizeof(pkg_dir), smoke_dir, "hello_pkg") ||
+        !path_join2(src_dir, sizeof(src_dir), pkg_dir, "src") ||
+        !path_join2(manifest_path, sizeof(manifest_path), pkg_dir, "Cargo.toml") ||
+        !path_join2(lock_path, sizeof(lock_path), pkg_dir, "Cargo.lock") ||
+        !path_join2(main_path, sizeof(main_path), src_dir, "main.rs") ||
+        !path_join3(source_path, sizeof(source_path), cfg->mblaze_dir, "tests", "01_hello.rs") ||
+        !path_join2_exe(hello_bin, sizeof(hello_bin), smoke_dir, "hello") ||
+        !os_mkdir_p(src_dir)) {
+        (void)fprintf(stderr, "error[stage2-smoke]: cannot prepare hello package\n");
+        return false;
+    }
+
+    f = fopen(source_path, "rb");
+    if (f == NULL) {
+        (void)fprintf(stderr, "error[stage2-smoke]: cannot open '%s': %s\n",
+                      source_path, strerror(errno));
+        return false;
+    }
+    len = fread(source, 1u, sizeof(source), f);
+    read_ok = feof(f) && !ferror(f);
+    if (fclose(f) != 0 || !read_ok) {
+        (void)fprintf(stderr, "error[stage2-smoke]: cannot read complete '%s'\n", source_path);
+        return false;
+    }
+    if (!write_binary_file(manifest_path, (const uint8_t *)manifest, sizeof(manifest) - 1u) ||
+        !write_binary_file(lock_path, (const uint8_t *)lockfile, sizeof(lockfile) - 1u) ||
+        !write_binary_file(main_path, source, len) || !clear_stage_output(hello_bin)) {
+        return false;
+    }
+
+    start_ms = os_mono_ms();
+    if (!os_spawn(argv_build, false, NULL, 0u, NULL, &rc) || !os_is_file(hello_bin)) {
+        (void)fprintf(stderr, "error[stage2-smoke]: failed to build '%s' (exit %d)\n",
+                      hello_bin, rc);
+        return false;
+    }
+    if (!os_spawn_capture(argv_run, false, output, sizeof(output), &output_len, &rc,
+                          false, NULL)) {
+        (void)fprintf(stderr, "error[stage2-smoke]: '%s' failed (exit %d)\n", hello_bin, rc);
+        return false;
+    }
+    if (output_len != sizeof(EXPECTED_HELLO) - 1u ||
+        memcmp(output, EXPECTED_HELLO, sizeof(EXPECTED_HELLO) - 1u) != 0) {
+        (void)fprintf(stderr, "error[stage2-smoke]: unexpected stdout from '%s'\n"
+                      "  expected: %s  actual: %s\n", hello_bin, EXPECTED_HELLO, output);
+        return false;
+    }
+    (void)printf("  PASS [stage2-smoke] 01_hello.rs (hello_ms=%llu)\n",
+                 (unsigned long long)(os_mono_ms() - start_ms));
+    return true;
+}
+
 static bool run_stage_blaze_build(
     const BootstrapCfg *cfg,
-    const char *stage_label,
+    bool from_stage1,
     const char *driver_bin,
-    const char *stage_subdir,
     char out_blaze_bin[BOOTSTRAP_PATH_CAP],
     uint8_t out_digest[32],
     char out_hex[65]
 ) {
     char dir[BOOTSTRAP_PATH_CAP];
     char jobs_str[32];
-    const char *argv_build[10];
+    const char *stage_label = from_stage1 ? "Stage 2" : "Stage 3";
+    const char *stage_subdir = from_stage1 ? "stage2" : "stage3";
+    const char *const argv_stage2[] = {
+        driver_bin, "build", "--manifest-path", "Cargo.toml",
+        "-p", "blaze-cli", "--bin", "blaze", "-o", out_blaze_bin, NULL
+    };
+    const char *const argv_stage3[] = {
+        driver_bin, "build", "-p", "blaze-cli", "--bin", "blaze",
+        "--aot-experimental", "--workers", jobs_str, "-o", out_blaze_bin, NULL
+    };
+    uint64_t start_ms, build_ms;
     int n;
     int rc = -1;
 
@@ -2749,22 +3588,16 @@ static bool run_stage_blaze_build(
         return false;
     }
 
-    argv_build[0] = driver_bin;
-    argv_build[1] = "build";
-    argv_build[2] = "--release";
-    argv_build[3] = "-p";
-    argv_build[4] = "blaze-cli";
-    argv_build[5] = "--jobs";
-    argv_build[6] = jobs_str;
-    argv_build[7] = "-o";
-    argv_build[8] = out_blaze_bin;
-    argv_build[9] = NULL;
-
-    if (!os_spawn(argv_build, false, NULL, 0u, NULL, &rc)) {
+    if (!clear_stage_output(out_blaze_bin)) {
+        return false;
+    }
+    start_ms = os_mono_ms();
+    if (!os_spawn(from_stage1 ? argv_stage2 : argv_stage3, false, NULL, 0u, NULL, &rc)) {
         (void)fprintf(stderr, "error[%s]: '%s' failed building blaze-cli (exit %d)\n",
                       stage_label, driver_bin, rc);
         return false;
     }
+    build_ms = os_mono_ms() - start_ms;
     if (!os_is_file(out_blaze_bin)) {
         (void)fprintf(stderr, "error[%s]: expected output binary '%s' was not produced\n",
                       stage_label, out_blaze_bin);
@@ -2773,7 +3606,8 @@ static bool run_stage_blaze_build(
     if (!sha256_file(out_blaze_bin, out_digest, out_hex)) {
         return false;
     }
-    (void)printf("  built %s (sha256: %s)\n", out_blaze_bin, out_hex);
+    (void)printf("  built %s (%s_ms=%llu, sha256: %s)\n", out_blaze_bin, stage_subdir,
+                 (unsigned long long)build_ms, out_hex);
     return true;
 }
 
@@ -2793,9 +3627,15 @@ static void print_usage(FILE *out) {
                   "  --self-test        Verify built-in FIPS 180-4 SHA-256 + BLAKE3 vectors, build\n"
                   "                     Stage-0 mblaze, and run the full verify_stage0 smoke suite\n"
                   "  --smoke            Alias for --subset-29 (parallel 29-crate build + BZHC01)\n"
-                  "  --subset-29        Discover 86-crate Stage-1 graph, compile & link all 29 ready\n"
+                  "  --subset-29        Discover Stage-1 workspace graph, compile & link all 29 ready\n"
                   "                     real Blaze crates in parallel, run live, and emit a verified\n"
                   "                     BZHC01 BootstrapHop Merkle attestation receipt\n"
+                  "  --stage1-live, --live-harness\n"
+                  "                     Compile the workspace graph and run linked subsystems live\n"
+                  "  --stage1, --stage1-link\n"
+                  "                     Build and link the full Stage-1 bootstrap compiler\n"
+                  "  --stage2-smoke     Run Stage-1 hello, build Stage 2/3 and verify the fixpoint\n"
+                  "  --stage1-bin <p>   Use an existing Stage-1 compiler for --stage2-smoke\n"
                   "  --sanitize         Compile & link Stage-1 / --subset-29 with ASan + UBSan\n"
                   "  --stage0-only      Build and verify Stage-0 mblaze cleanly and stop\n"
                   "  --verify-stage0    Run the full tools/mblaze/tests/verify_stage0.c suite\n"
@@ -2844,6 +3684,7 @@ int main(int argc, char **argv) {
     char ddc_bin1[BOOTSTRAP_PATH_CAP];
     char ddc_bin2[BOOTSTRAP_PATH_CAP];
     char stage1_bin[BOOTSTRAP_PATH_CAP];
+    const char *stage1_driver;
     uint8_t stage1_dig[32];
     uint8_t stage1_src_dig[32];
     char stage2_bin[BOOTSTRAP_PATH_CAP];
@@ -2875,6 +3716,27 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--smoke") == 0 || strcmp(arg, "--subset-29") == 0) {
             cfg.subset_29 = true;
+            continue;
+        }
+        if (strcmp(arg, "--stage1-live") == 0 || strcmp(arg, "--live-harness") == 0) {
+            cfg.stage1_live = true;
+            continue;
+        }
+        if (strcmp(arg, "--stage1") == 0 || strcmp(arg, "--stage1-link") == 0) {
+            cfg.stage1_link = true;
+            continue;
+        }
+        if (strcmp(arg, "--stage2-smoke") == 0) {
+            cfg.stage2_smoke = true;
+            continue;
+        }
+        if (strcmp(arg, "--stage1-bin") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                (void)fprintf(stderr, "error[cli]: '--stage1-bin' requires a binary path\n");
+                return 2;
+            }
+            i += 1;
+            cfg.stage1_bin_override = argv[i];
             continue;
         }
         if (strcmp(arg, "--sanitize") == 0) {
@@ -2952,6 +3814,18 @@ int main(int argc, char **argv) {
         }
         (void)fprintf(stderr, "error[cli]: unknown option '%s'\n", arg);
         print_usage(stderr);
+        return 2;
+    }
+
+    if (cfg.stage1_bin_override != NULL && (!cfg.stage2_smoke || cfg.stage1_link)) {
+        (void)fprintf(stderr, "error[cli]: '--stage1-bin' requires '--stage2-smoke' "
+                      "without '--stage1' or '--stage1-link'\n");
+        return 2;
+    }
+    if ((cfg.stage1_live || cfg.stage1_link || cfg.stage2_smoke) &&
+        (cfg.subset_29 || cfg.self_test || cfg.stage0_only)) {
+        (void)fprintf(stderr, "error[cli]: Stage-1 and Stage-2 modes are incompatible with "
+                      "'--smoke', '--subset-29', '--self-test', and '--stage0-only'\n");
         return 2;
     }
 
@@ -3043,16 +3917,40 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    if (!run_stage1(&cfg, &cc, stage0_bin, cfg.verify_ddc ? ddc_bin2 : NULL,
-                    stage1_bin, stage1_dig, stage1_src_dig)) {
+    if (cfg.stage1_live) {
+        if (!run_stage1_live(&cfg, &cc, stage0_bin, stage0_dig)) {
+            return 1;
+        }
+        if (!cfg.stage1_link && !cfg.stage2_smoke) {
+            return 0;
+        }
+    }
+
+    if ((!cfg.stage1_link || cfg.stage2_smoke) &&
+        (!path_join2(hop_chain_path, sizeof(hop_chain_path), cfg.out_dir, "bootstrap_chain.bzhc01") ||
+         !clear_stage_output(hop_chain_path))) {
         return 1;
     }
-    if (!run_stage_blaze_build(&cfg, "Stage 2", stage1_bin, "stage2",
-                               stage2_bin, stage2_dig, stage2_hex)) {
-        return 1;
+    if (cfg.stage1_bin_override != NULL) {
+        stage1_driver = cfg.stage1_bin_override;
+        if (!sha256_file(stage1_driver, stage1_dig, NULL)) {
+            return 1;
+        }
+        /* An externally supplied compiler is itself the available input artifact. */
+        memcpy(stage1_src_dig, stage1_dig, sizeof(stage1_src_dig));
+    } else {
+        stage1_driver = stage1_bin;
+        if (!run_stage1(&cfg, &cc, stage0_bin, cfg.verify_ddc ? ddc_bin2 : NULL,
+                        stage1_bin, stage1_dig, stage1_src_dig)) {
+            return 1;
+        }
+        if (cfg.stage1_link && !cfg.stage2_smoke) {
+            return 0;
+        }
     }
-    if (!run_stage_blaze_build(&cfg, "Stage 3", stage2_bin, "stage3",
-                               stage3_bin, stage3_dig, stage3_hex)) {
+    if ((cfg.stage2_smoke && !run_stage1_hello(&cfg, stage1_driver)) ||
+        !run_stage_blaze_build(&cfg, true, stage1_driver, stage2_bin, stage2_dig, stage2_hex) ||
+        !run_stage_blaze_build(&cfg, false, stage2_bin, stage3_bin, stage3_dig, stage3_hex)) {
         return 1;
     }
 
@@ -3072,13 +3970,13 @@ int main(int argc, char **argv) {
     /* Emit & cryptographically verify full 2-hop BZHC01 BootstrapHop Merkle attestation:
      *   Hop 0: Stage 0 (mblaze) -> Stage 1 (blaze-bootstrap)
      *   Hop 1: Stage 1 (blaze-bootstrap) -> Stage 2 == Stage 3 (blaze-cli fixpoint) */
-    if (!path_join2(hop_chain_path, sizeof(hop_chain_path), cfg.out_dir, "bootstrap_chain.bzhc01")) {
-        return 1;
-    }
     {
         MbBootstrapHop hops[2];
         uint8_t hop0_dig[MB_HOP_HASH_LEN];
 
+        const char *hop0_tag = (cfg.stage1_bin_override != NULL)
+            ? "stage1-override-smoke"
+            : "stage0-to-stage1-mblaze";
         memset(hops, 0, sizeof(hops));
         hops[0].hop_index = 0u;
         memset(hops[0].prev_hop_hash, 0, MB_HOP_HASH_LEN);
@@ -3086,7 +3984,7 @@ int main(int argc, char **argv) {
         memcpy(hops[0].source_tree_hash, stage1_src_dig, MB_HOP_HASH_LEN);
         memcpy(hops[0].output_seed_hash, stage1_dig, MB_HOP_HASH_LEN);
         memcpy(hops[0].stage2_eq_3_hash, stage2_dig, MB_HOP_HASH_LEN);
-        if (!mb_hop_version_tag_from_cstr("stage0-to-stage1-mblaze", hops[0].version_tag) ||
+        if (!mb_hop_version_tag_from_cstr(hop0_tag, hops[0].version_tag) ||
             !mb_hop_digest(&hops[0], hop0_dig)) {
             return 1;
         }
