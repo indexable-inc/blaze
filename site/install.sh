@@ -557,9 +557,18 @@ $check_tail"; fi
 
 Run \`blaze check\` in any Rust project to finish setting it up."
     elif [ "$check_status" -ne 0 ]; then
-        # A download that never got an HTTP answer, or got a 5xx, is the network or the server; a
-        # 4xx means the release names files it does not publish, and any other failure is blaze.
-        if grep -q 'streaming sysroot from' "$tmp/check" && ! grep -q 'HTTP 4[0-9][0-9]' "$tmp/check"; then
+        # A 404 or 410 means the release names files it does not publish. Any other trouble
+        # fetching the pinned toolchain (no answer, a proxy's 403 or 407, a 429 or 5xx, the fetch's
+        # own time limit, another process holding the shelf lock) is the network or the server, and
+        # the first build retries it. Every other failure is blaze itself.
+        if grep -Eq 'HTTP (404|410)' "$tmp/check"; then
+            check_download_failed=""
+        elif grep -Eq 'streaming sysroot from|failed fetching pinned toolchain|waiting for toolchain shelf lock' "$tmp/check"; then
+            check_download_failed=1
+        else
+            check_download_failed=""
+        fi
+        if [ -n "$check_download_failed" ]; then
             check_warn="blaze ${tag:+${tag#v} }is installed, but Rust could not be downloaded to check a hello-world crate.$check_tail
 
 Run \`blaze check\` in any Rust project once you are online; it retries."
