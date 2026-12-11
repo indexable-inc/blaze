@@ -870,7 +870,31 @@ typedef struct MbGlobal { uint8_t _zst; } MbGlobal;
 typedef struct AllocError { uint8_t _zst; } AllocError;
 typedef struct MbInfallible { uint8_t _zst; } MbInfallible;
 typedef struct MbFmtError { uint8_t _zst; } MbFmtError;
-typedef struct MbFmtArguments { uint8_t _zst; } MbFmtArguments;
+typedef enum MbFmtArgKind {
+    MB_FMT_ARG_STR,
+    MB_FMT_ARG_I128,
+    MB_FMT_ARG_U128,
+    MB_FMT_ARG_CHAR
+} MbFmtArgKind;
+
+typedef struct MbFmtArg {
+    const char *name;
+    size_t name_len;
+    MbFmtArgKind kind;
+    union {
+        struct { const char *ptr; size_t len; } str;
+        MbI128 signed_value;
+        MbU128 unsigned_value;
+        uint32_t character;
+    } value;
+} MbFmtArg;
+
+typedef struct MbFmtArguments {
+    const char *template_ptr;
+    size_t template_len;
+    const MbFmtArg *args;
+    size_t arg_count;
+} MbFmtArguments;
 typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
 typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;

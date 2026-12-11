@@ -3451,14 +3451,12 @@ static bool parse_arg_list(MbParser *p, MbExpr ***out_args, size_t *out_count) {
     return true;
 }
 
-static MbExpr *parse_postfix(MbParser *p, bool allow_struct_lit) {
-    MbExpr *expr = parse_primary(p, allow_struct_lit);
-    if (expr == NULL) {
-        return NULL;
-    }
-
+static MbExpr *parse_postfix_rest(MbParser *p, MbExpr *expr, bool statement) {
     for (;;) {
-        if (p_at(p, MB_TOK_LPAREN)) {
+        /* A bare block in statement position may take field/method and try suffixes.
+         * A following '(' or '[' instead begins another expression. */
+        bool block_complete = statement && expr_ends_with_block(expr);
+        if (!block_complete && p_at(p, MB_TOK_LPAREN)) {
             MbSpan sp = p_cur(p)->span;
             MbExpr **cargs = NULL;
             size_t carg_count = 0u;
@@ -3567,7 +3565,7 @@ static MbExpr *parse_postfix(MbParser *p, bool allow_struct_lit) {
             }
             continue;
         }
-        if (p_at(p, MB_TOK_LBRACKET)) {
+        if (!block_complete && p_at(p, MB_TOK_LBRACKET)) {
             MbSpan sp = p_cur(p)->span;
             MbExpr *idx;
             MbExpr *ix;
@@ -3593,6 +3591,11 @@ static MbExpr *parse_postfix(MbParser *p, bool allow_struct_lit) {
         break;
     }
     return expr;
+}
+
+static MbExpr *parse_postfix(MbParser *p, bool allow_struct_lit) {
+    MbExpr *expr = parse_primary(p, allow_struct_lit);
+    return expr != NULL ? parse_postfix_rest(p, expr, false) : NULL;
 }
 
 static MbExpr *parse_unary(MbParser *p, bool allow_struct_lit) {
@@ -3847,207 +3850,6 @@ static MbExpr *parse_block(MbParser *p) {
             continue;
         }
 
-        if (p_at(p, MB_TOK_KW_IF) || p_at(p, MB_TOK_KW_MATCH) ||
-            p_at(p, MB_TOK_KW_WHILE) || p_at(p, MB_TOK_KW_FOR) ||
-            p_at(p, MB_TOK_KW_LOOP) || p_at(p, MB_TOK_LBRACE) ||
-            (p_at(p, MB_TOK_LIFETIME) && p_peek(p, 1u)->kind == MB_TOK_COLON) ||
-            (p_at(p, MB_TOK_KW_UNSAFE) && p_peek(p, 1u)->kind == MB_TOK_LBRACE)) {
-            /* Block-like statement: in Rust grammar `ExpressionWithBlock` terminates a statement
-             * immediately for `while`/`for`/`if` without `else`, or whenever not followed by
-             * postfix `.`/`?`/`as` or a real non-statement binary continuation. */
-            MbExpr *e = parse_primary(p, true);
-            if (e == NULL) {
-                vec_free(&stmts);
-                return NULL;
-            }
-            if (p_at(p, MB_TOK_RBRACE)) {
-                tail = e;
-                break;
-            }
-            if (p_eat(p, MB_TOK_SEMI) ||
-                e->kind == MB_EXPR_WHILE || e->kind == MB_EXPR_FOR ||
-                (e->kind == MB_EXPR_IF && e->else_branch == NULL) ||
-                ((e->kind == MB_EXPR_BLOCK || e->kind == MB_EXPR_LOOP) &&
-                 (p_at(p, MB_TOK_STAR) || p_at(p, MB_TOK_AMP))) ||
-                (p_at(p, MB_TOK_AMP) && p_peek(p, 1u)->kind == MB_TOK_KW_MUT) ||
-                (!p_at(p, MB_TOK_DOT) && !p_at(p, MB_TOK_QUESTION) && !p_at(p, MB_TOK_KW_AS) &&
-                 binop_info(p_cur(p)->kind, &(MbBinOp){MB_BIN_ADD}, &(bool){false}) == 0)) {
-                MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
-                st->kind = MB_STMT_EXPR;
-                st->span = e->span;
-                st->expr = e;
-                st->has_semi = false;
-                if (!vec_push(&stmts, &st)) {
-                    vec_free(&stmts);
-                    p_error(p, st->span, "out of memory");
-                    return NULL;
-                }
-                continue;
-            }
-            /* Otherwise continue parsing postfix/binary tail starting from `e` via a tiny helper?
-             * Rare case (`if c { 1 } else { 2 } + 3` or `match x { ... }.foo()`):
-             * fall through only for `if` with `else` followed by `.`/`?`/binop. */
-            {
-                /* Re-attach postfix/binary ops when `if`/`match` is used as LHS of an expression */
-                MbExpr *cur = e;
-                while (p_at(p, MB_TOK_DOT) || p_at(p, MB_TOK_QUESTION)) {
-                    if (p_eat(p, MB_TOK_QUESTION)) {
-                        MbExpr *te = alloc_expr(p, MB_EXPR_TRY, p_cur(p)->span);
-                        te->lhs = cur;
-                        cur = te;
-                    } else if (p_eat(p, MB_TOK_DOT)) {
-                        if (p_at(p, MB_TOK_INT)) {
-                            MbExpr *ti = alloc_expr(p, MB_EXPR_TUPLE_INDEX, p_cur(p)->span);
-                            ti->lhs = cur;
-                            ti->tuple_idx = (uint32_t)p_cur(p)->int_val;
-                            (void)p_advance(p);
-                            cur = ti;
-                            continue;
-                        }
-                        {
-                            MbStr member;
-                            MbSpan mspan;
-                            MbType **mtargs = NULL;
-                            size_t mtarg_count = 0u;
-                            if (!p_expect_ident(p, &member, &mspan)) {
-                                vec_free(&stmts);
-                                return NULL;
-                            }
-                            if (p_at(p, MB_TOK_COLONCOLON) &&
-                                (p_peek(p, 1u)->kind == MB_TOK_LT || p_peek(p, 1u)->kind == MB_TOK_SHL)) {
-                                (void)p_advance(p);
-                                if (!parse_type_args(p, &mtargs, &mtarg_count)) {
-                                    vec_free(&stmts);
-                                    return NULL;
-                                }
-                            }
-                            if (p_at(p, MB_TOK_LPAREN)) {
-                                MbExpr *mc = alloc_expr(p, MB_EXPR_METHOD_CALL, mspan);
-                                mc->lhs = cur;
-                                mc->name = member;
-                                mc->type_args = mtargs;
-                                mc->type_arg_count = mtarg_count;
-                                if (!parse_arg_list(p, &mc->args, &mc->arg_count)) {
-                                    vec_free(&stmts);
-                                    return NULL;
-                                }
-                                cur = mc;
-                            } else {
-                                MbExpr *fld = alloc_expr(p, MB_EXPR_FIELD, mspan);
-                                fld->lhs = cur;
-                                fld->name = member;
-                                cur = fld;
-                            }
-                        }
-                    }
-                }
-                if (p_eat(p, MB_TOK_KW_AS)) {
-                    MbType *ct = parse_type(p);
-                    MbExpr *ce;
-                    if (ct == NULL) {
-                        vec_free(&stmts);
-                        return NULL;
-                    }
-                    ce = alloc_expr(p, MB_EXPR_CAST, cur->span);
-                    ce->lhs = cur;
-                    ce->cast_ty = ct;
-                    cur = ce;
-                }
-                if (p_eat(p, MB_TOK_SEMI)) {
-                    MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
-                    st->kind = MB_STMT_EXPR;
-                    st->span = cur->span;
-                    st->expr = cur;
-                    st->has_semi = true;
-                    if (!vec_push(&stmts, &st)) {
-                        vec_free(&stmts);
-                        p_error(p, st->span, "out of memory");
-                        return NULL;
-                    }
-                    continue;
-                }
-                if (p_at(p, MB_TOK_RBRACE)) {
-                    tail = cur;
-                    break;
-                }
-                {
-                    /* Continue remaining binary ops on `cur` if any */
-                    MbBinOp bop;
-                    bool ra = false;
-                    int prec;
-                    while ((prec = binop_info(p_cur(p)->kind, &bop, &ra)) > 0) {
-                        MbSpan bsp = p_cur(p)->span;
-                        MbExpr *rhs;
-                        MbExpr *bin;
-                        (void)p_advance(p);
-                        rhs = parse_expr(p, ra ? prec : (prec + 1), true);
-                        if (rhs == NULL) {
-                            vec_free(&stmts);
-                            return NULL;
-                        }
-                        bin = alloc_expr(p, MB_EXPR_BINARY, bsp);
-                        bin->bin_op = bop;
-                        bin->lhs = cur;
-                        bin->rhs = rhs;
-                        cur = bin;
-                    }
-                    if (p_eat(p, MB_TOK_SEMI)) {
-                        MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
-                        st->kind = MB_STMT_EXPR;
-                        st->span = cur->span;
-                        st->expr = cur;
-                        st->has_semi = true;
-                        if (!vec_push(&stmts, &st)) {
-                            vec_free(&stmts);
-                            p_error(p, st->span, "out of memory");
-                            return NULL;
-                        }
-                        continue;
-                    }
-                    if (p_at(p, MB_TOK_RBRACE)) {
-                        tail = cur;
-                        break;
-                    }
-                    {
-                        MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
-                        st->kind = MB_STMT_EXPR;
-                        st->span = cur->span;
-                        st->expr = cur;
-                        st->has_semi = false;
-                        if (!vec_push(&stmts, &st)) {
-                            vec_free(&stmts);
-                            p_error(p, st->span, "out of memory");
-                            return NULL;
-                        }
-                        continue;
-                    }
-                }
-            }
-        }
-
-        if (p_at(p, MB_TOK_KW_WHILE) || p_at(p, MB_TOK_KW_FOR) || p_at(p, MB_TOK_KW_LOOP) ||
-            (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "inline") &&
-             p_peek(p, 1u)->kind == MB_TOK_KW_FOR)) {
-            MbExpr *e = parse_primary(p, true);
-            MbStmt *st;
-            if (e == NULL) {
-                vec_free(&stmts);
-                return NULL;
-            }
-            (void)p_eat(p, MB_TOK_SEMI);
-            st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
-            st->kind = MB_STMT_EXPR;
-            st->span = e->span;
-            st->expr = e;
-            st->has_semi = false;
-            if (!vec_push(&stmts, &st)) {
-                vec_free(&stmts);
-                p_error(p, st->span, "out of memory");
-                return NULL;
-            }
-            continue;
-        }
-
         /* Block-local item declarations (`struct`, `union`, `enum`, `const X: T = ...`, `static`,
          * `type`, `use`, `fn`, `trait`, `impl`, `mod`, `extern`, `pub ...`, `unsafe fn/impl/trait/extern`) */
         if (p_at(p, MB_TOK_KW_STRUCT) || p_at(p, MB_TOK_KW_ENUM) || p_at(p, MB_TOK_KW_TRAIT) ||
@@ -4146,7 +3948,24 @@ static MbExpr *parse_block(MbParser *p) {
         }
 
         {
-            MbExpr *e = parse_expr(p, 1, true);
+            bool block_start = p_at(p, MB_TOK_KW_IF) || p_at(p, MB_TOK_KW_MATCH) ||
+                               p_at(p, MB_TOK_KW_WHILE) || p_at(p, MB_TOK_KW_FOR) ||
+                               p_at(p, MB_TOK_KW_LOOP) || p_at(p, MB_TOK_LBRACE) ||
+                               (p_at(p, MB_TOK_LIFETIME) && p_peek(p, 1u)->kind == MB_TOK_COLON) ||
+                               ((p_at(p, MB_TOK_KW_UNSAFE) || p_at(p, MB_TOK_KW_CONST)) &&
+                                p_peek(p, 1u)->kind == MB_TOK_LBRACE) ||
+                               (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "inline") &&
+                                p_peek(p, 1u)->kind == MB_TOK_KW_FOR);
+            MbExpr *e;
+            if (block_start) {
+                e = parse_primary(p, true);
+                if (e != NULL) { e = parse_postfix_rest(p, e, true); }
+                if (e != NULL && !expr_ends_with_block(e)) {
+                    e = parse_expr_rhs(p, e, 1, true);
+                }
+            } else {
+                e = parse_expr(p, 1, true);
+            }
             if (e == NULL) {
                 vec_free(&stmts);
                 return NULL;

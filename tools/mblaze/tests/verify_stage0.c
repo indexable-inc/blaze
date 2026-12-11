@@ -276,6 +276,12 @@ static const Stage0Case CASES[] = {
         "tests/44_wave_m3_gat_result_method_mut.rs",
         "",
         0
+    },
+    {
+        "48_wave_n4_args_infer",
+        "tests/48_wave_n4_args_infer.rs",
+        "",
+        0
     }
 };
 

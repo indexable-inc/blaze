@@ -25,6 +25,7 @@ typedef struct CensusOptions {
     bool check_only;
     bool emit_partial;
     bool dedup;
+    bool locations;
 } CensusOptions;
 
 typedef struct Crate {
@@ -86,6 +87,7 @@ static void usage(FILE *out)
                 "  --max-errors <N>    Per-crate budget, 1..1024 (default 64)\n"
                 "  --timeout <S>       Per-worker phase timeout in seconds (default 30, 0=none)\n"
                 "  --top <N>           Limit displayed patterns\n"
+                "  --locations        List individual diagnostic locations after the summary\n"
                 "  --check-only       Skip C emission\n"
                 "  --emit-partial     Check emitted C with clang, including after resolve errors\n"
                 "  --runtime-dir <dir>  Runtime headers for clang (default detected from repo)\n"
@@ -122,6 +124,8 @@ static int options(int argc, char **argv, CensusOptions *opts)
             opts->emit_partial = true;
         } else if (strcmp(arg, "--no-dedup-loc") == 0) {
             opts->dedup = false;
+        } else if (strcmp(arg, "--locations") == 0) {
+            opts->locations = true;
         } else if (i + 1 < argc) {
             const char *value = argv[++i];
             size_t n;
@@ -1061,6 +1065,16 @@ static bool summarize(Census *census, const CensusOptions *opts)
         (void)putchar('\n');
     }
     free(buckets);
+    if (opts->locations) {
+        for (i = 0u; i < census->error_count; ++i) {
+            const MbDiagRecord *diag = &census->errors[i].diag;
+            print_cell(diag->file);
+            (void)printf(":%" PRIu32 ":%" PRIu32 ": %s error: ",
+                         diag->line, diag->col, stage_name(diag->stage));
+            print_cell(diag->raw_msg);
+            (void)putchar('\n');
+        }
+    }
     return true;
 }
 

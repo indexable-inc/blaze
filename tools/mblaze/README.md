@@ -69,6 +69,7 @@ external crates (default 64, range 1..1024).
 exit status 1. `--check` stops after resolution.
 
 The census groups diagnostics and deduplicates repeated reports at exact source locations.
+Add `--locations` to print each diagnostic after the summary for site-by-site comparison between runs.
 Its `--emit-partial` mode uses Clang to check the partial C output.
 Run `make -C tools/mblaze test-diag` to test diagnostics. Set `OUT` to a unique
 absolute path such as `/tmp/mblaze_w1_san` to isolate the compiler, test runner,

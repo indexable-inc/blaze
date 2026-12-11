@@ -1301,7 +1301,7 @@ static bool expand_builtin_macro(
 ) {
     *handled_out = false;
 
-    /* matches!(expr, pat [if guard]) -> match (expr) { pat [if guard] => true, _ => false } */
+    /* Keep the expansion grouped so it remains an operand in statement position. */
     if (mb_str_eq_cstr(name, "matches")) {
         size_t s[4], e[4];
         size_t n = split_top_commas(args, arg_len, s, e, 4u);
@@ -1314,6 +1314,7 @@ static bool expand_builtin_macro(
             return false;
         }
         tv_init(&tmp);
+        tv_push(&tmp, make_syn_tok(MB_TOK_LPAREN, "(", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_KW_MATCH, "match", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_LPAREN, "(", span));
         tv_push_slice(&tmp, args + s[0], e[0] - s[0]);
@@ -1327,6 +1328,7 @@ static bool expand_builtin_macro(
         tv_push(&tmp, make_syn_tok(MB_TOK_FATARROW, "=>", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_KW_FALSE, "false", span));
         tv_push(&tmp, make_syn_tok(MB_TOK_RBRACE, "}", span));
+        tv_push(&tmp, make_syn_tok(MB_TOK_RPAREN, ")", span));
         ok = expand_tokens_rec(arena, filename, tmp.items, tmp.len, env, out, depth + 1u, err_out);
         tv_free(&tmp);
         return ok;
@@ -1487,14 +1489,179 @@ static bool expand_builtin_macro(
         return true;
     }
 
-    /* format!(fmt, ...) / format_args!(fmt, ...) -> static formatted message slice */
-    if (mb_str_eq_cstr(name, "format") || mb_str_eq_cstr(name, "format_args")) {
+    /* format!(fmt, ...) -> static formatted message slice */
+    if (mb_str_eq_cstr(name, "format")) {
         *handled_out = true;
         if (arg_len > 0u && args[0].kind == MB_TOK_STRING) {
             tv_push(out, args[0]);
         } else {
             tv_push(out, make_str_tok(arena, mb_str_from_cstr("<formatted>"), span));
         }
+        return true;
+    }
+
+    /* format_args!(fmt, ...) -> __mb_format_args(fmt, name, expr, ...) */
+    if (mb_str_eq_cstr(name, "format_args")) {
+        size_t *s, *e;
+        MbTokKind *delims;
+        size_t delim_len = 0u;
+        size_t n, k, p;
+        MbTokVec expanded;
+        MbToken tmpl;
+        MbStr text;
+        MbStr *names;
+        size_t name_len = 0u;
+        size_t name_cap;
+        *handled_out = true;
+        if (arg_len == 0u) {
+            m_diag_report(err_out, filename, &span, "format_args! requires a string template");
+            return false;
+        }
+        delims = (MbTokKind *)mb_arena_alloc_array(arena, arg_len, sizeof(MbTokKind), 8u);
+        for (k = 0u; k < arg_len; k += 1u) {
+            MbTokKind kind = args[k].kind;
+            if (is_open_delim(kind)) {
+                delims[delim_len++] = matching_close(kind);
+            } else if (kind == MB_TOK_RPAREN || kind == MB_TOK_RBRACKET || kind == MB_TOK_RBRACE) {
+                if (delim_len == 0u || delims[delim_len - 1u] != kind) {
+                    m_diag_report(err_out, filename, &args[k].span, "malformed delimiters in format_args!");
+                    return false;
+                }
+                delim_len -= 1u;
+            }
+        }
+        if (delim_len != 0u) {
+            m_diag_report(err_out, filename, &span, "unclosed delimiter in format_args!");
+            return false;
+        }
+        s = (size_t *)mb_arena_alloc_array(arena, arg_len + 1u, sizeof(size_t), 8u);
+        e = (size_t *)mb_arena_alloc_array(arena, arg_len + 1u, sizeof(size_t), 8u);
+        n = split_top_commas(args, arg_len, s, e, arg_len + 1u);
+        if (n > 1u && s[n - 1u] == e[n - 1u]) {
+            n -= 1u; /* A single trailing comma is allowed. */
+        }
+        for (k = 0u; k < n; k += 1u) {
+            if (s[k] == e[k]) {
+                m_diag_report(err_out, filename, &span, "empty argument in format_args!");
+                return false;
+            }
+        }
+        tv_init(&expanded);
+        if (!expand_tokens_rec(arena, filename, args + s[0], e[0] - s[0],
+                               env, &expanded, depth + 1u, err_out)) {
+            tv_free(&expanded);
+            return false;
+        }
+        if (expanded.len != 1u || expanded.items[0].kind != MB_TOK_STRING) {
+            m_diag_report(err_out, filename, &span, "format_args! template must expand to one string literal");
+            tv_free(&expanded);
+            return false;
+        }
+        tmpl = expanded.items[0];
+        text = tmpl.str_val;
+        name_cap = n;
+        names = (MbStr *)mb_arena_alloc_array(arena, name_cap, sizeof(MbStr), 8u);
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format_args", span));
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+        tv_push(out, tmpl);
+        for (k = 1u; k < n; k += 1u) {
+            size_t start = s[k];
+            MbStr arg_name = mb_str_empty();
+            if (e[k] - start >= 2u && args[start].kind == MB_TOK_IDENT &&
+                args[start + 1u].kind == MB_TOK_EQ) {
+                arg_name = args[start].text;
+                names[name_len++] = arg_name;
+                start += 2u;
+            }
+            if (start == e[k]) {
+                m_diag_report(err_out, filename, &args[s[k]].span, "empty named argument in format_args!");
+                tv_free(&expanded);
+                return false;
+            }
+            expanded.len = 0u;
+            if (!expand_tokens_rec(arena, filename, args + start, e[k] - start,
+                                   env, &expanded, depth + 1u, err_out)) {
+                tv_free(&expanded);
+                return false;
+            }
+            if (expanded.len == 0u) {
+                m_diag_report(err_out, filename, &args[start].span, "empty expanded argument in format_args!");
+                tv_free(&expanded);
+                return false;
+            }
+            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+            tv_push(out, make_str_tok(arena, arg_name, args[s[k]].span));
+            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+            tv_push_slice(out, expanded.items, expanded.len);
+        }
+        tv_free(&expanded);
+        p = 0u;
+        while (p < text.len) {
+            size_t start, end, field_depth;
+            MbStr capture_name;
+            MbToken capture;
+            bool seen = false;
+            if (p + 1u < text.len &&
+                ((text.ptr[p] == '{' && text.ptr[p + 1u] == '{') ||
+                 (text.ptr[p] == '}' && text.ptr[p + 1u] == '}'))) {
+                p += 2u;
+                continue;
+            }
+            if (text.ptr[p] != '{') {
+                p += 1u;
+                continue;
+            }
+            start = p + 1u;
+            end = start;
+            if (end < text.len &&
+                ((text.ptr[end] >= 'a' && text.ptr[end] <= 'z') ||
+                 (text.ptr[end] >= 'A' && text.ptr[end] <= 'Z') || text.ptr[end] == '_')) {
+                end += 1u;
+                while (end < text.len &&
+                       ((text.ptr[end] >= 'a' && text.ptr[end] <= 'z') ||
+                        (text.ptr[end] >= 'A' && text.ptr[end] <= 'Z') ||
+                        (text.ptr[end] >= '0' && text.ptr[end] <= '9') || text.ptr[end] == '_')) {
+                    end += 1u;
+                }
+            }
+            /* Consume the whole field, including malformed specs and nested braces.
+             * Only its leading name can be a capture; specs are validated downstream. */
+            field_depth = 1u;
+            p = start;
+            while (p < text.len && field_depth > 0u) {
+                if (text.ptr[p] == '{') { field_depth += 1u; }
+                if (text.ptr[p] == '}') { field_depth -= 1u; }
+                p += 1u;
+            }
+            if (field_depth != 0u || end == start || end >= text.len ||
+                (text.ptr[end] != ':' && text.ptr[end] != '}')) {
+                continue;
+            }
+            capture_name.ptr = text.ptr + start;
+            capture_name.len = end - start;
+            for (k = 0u; k < name_len; k += 1u) {
+                if (mb_str_eq(names[k], capture_name)) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) { continue; }
+            if (name_len == name_cap) {
+                size_t new_cap = name_cap * 2u;
+                MbStr *new_names = (MbStr *)mb_arena_alloc_array(arena, new_cap, sizeof(MbStr), 8u);
+                memcpy(new_names, names, name_len * sizeof(MbStr));
+                names = new_names;
+                name_cap = new_cap;
+            }
+            names[name_len++] = capture_name;
+            capture = make_syn_tok(MB_TOK_IDENT, "", span);
+            capture.text = capture_name;
+            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+            tv_push(out, make_str_tok(arena, capture_name, span));
+            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+            tv_push(out, capture);
+        }
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
 
@@ -1896,12 +2063,24 @@ static bool expand_tokens_rec(
                 p += 2u;
                 last_ident = p;
             }
+            if (mb_str_eq_cstr(toks[last_ident].text, "format_args") &&
+                last_ident + 1u < len && toks[last_ident + 1u].kind == MB_TOK_BANG &&
+                (last_ident + 2u >= len || !is_open_delim(toks[last_ident + 2u].kind))) {
+                m_diag_report(err_out, filename, &toks[last_ident].span,
+                              "format_args! requires delimited arguments");
+                return false;
+            }
             if (last_ident + 2u < len &&
                 toks[last_ident + 1u].kind == MB_TOK_BANG &&
                 is_open_delim(toks[last_ident + 2u].kind)) {
                 MbStr mname = toks[last_ident].text;
                 size_t open_idx = last_ident + 2u;
                 size_t close_idx = find_matching_delim(toks, len, open_idx);
+                if (close_idx == len && mb_str_eq_cstr(mname, "format_args")) {
+                    m_diag_report(err_out, filename, &toks[open_idx].span,
+                                  "unclosed delimiter in format_args!");
+                    return false;
+                }
                 if (close_idx < len) {
                     /* Leave [std::|core::]println! / print! intact (stripping path prefix) for the parser */
                     if (mb_str_eq_cstr(mname, "println") || mb_str_eq_cstr(mname, "print")) {

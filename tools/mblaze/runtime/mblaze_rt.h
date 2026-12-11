@@ -88,6 +88,102 @@ static inline MbString MbString__from_str(MbStrSlice src) {
     return result;
 }
 
+static inline bool mb_fmt_args_is_literal(MbFmtArguments args) {
+    return args.arg_count == 0u &&
+           memchr(args.template_ptr, '{', args.template_len) == NULL &&
+           memchr(args.template_ptr, '}', args.template_len) == NULL;
+}
+
+static inline size_t mb_fmt_args_estimated_capacity(MbFmtArguments args) {
+    if (args.arg_count == 0u) { return args.template_len; }
+    return args.template_len <= SIZE_MAX / 2u ? args.template_len * 2u : 0u;
+}
+
+typedef bool (*MbFmtSink)(void *ctx, const char *ptr, size_t len);
+
+static inline bool mb_fmt_write_arg(MbFmtSink write, void *ctx, const MbFmtArg *arg) {
+    uint8_t bytes[40];
+    MbFmtBuf buf = mb_fmt_buf_init(bytes, sizeof(bytes));
+    switch (arg->kind) {
+        case MB_FMT_ARG_STR: return write(ctx, arg->value.str.ptr, arg->value.str.len);
+        case MB_FMT_ARG_I128:
+            if (!mb_fmt_i128(&buf, arg->value.signed_value)) { return false; }
+            break;
+        case MB_FMT_ARG_U128:
+            if (!mb_fmt_u128(&buf, arg->value.unsigned_value)) { return false; }
+            break;
+        case MB_FMT_ARG_CHAR:
+            if (!mb_fmt_char(&buf, arg->value.character)) { return false; }
+            break;
+    }
+    return write(ctx, (const char *)bytes, mb_fmt_buf_as_str(&buf).len);
+}
+
+static inline const MbFmtArg *mb_fmt_select_arg(
+    MbFmtArguments args, const char *name, size_t len, size_t *next_positional
+) {
+    size_t i;
+    size_t ordinal = 0u;
+    bool numeric = len == 0u || (name[0] >= '0' && name[0] <= '9');
+    if (len == 0u) {
+        ordinal = (*next_positional)++;
+    } else if (numeric) {
+        for (i = 0u; i < len; ++i) {
+            size_t digit;
+            if (name[i] < '0' || name[i] > '9') { return NULL; }
+            digit = (size_t)(name[i] - '0');
+            if (ordinal > (SIZE_MAX - digit) / 10u) { return NULL; }
+            ordinal = ordinal * 10u + digit;
+        }
+    }
+    for (i = 0u; i < args.arg_count; ++i) {
+        const MbFmtArg *arg = &args.args[i];
+        if (numeric) {
+            if (arg->name_len != 0u) { continue; }
+            if (ordinal == 0u) { return arg; }
+            --ordinal;
+        } else if (arg->name_len == len && memcmp(arg->name, name, len) == 0) {
+            return arg;
+        }
+    }
+    return NULL;
+}
+
+static inline bool mb_fmt_write_args(MbFmtSink write, void *ctx, MbFmtArguments args) {
+    const char *text = args.template_ptr;
+    size_t start = 0u;
+    size_t at = 0u;
+    size_t next_positional = 0u;
+    while (at < args.template_len) {
+        char ch = text[at];
+        if (ch != '{' && ch != '}') { ++at; continue; }
+        if (at != start && !write(ctx, text + start, at - start)) { return false; }
+        if (at + 1u < args.template_len && text[at + 1u] == ch) {
+            if (!write(ctx, text + at, 1u)) { return false; }
+            at += 2u;
+        } else {
+            const MbFmtArg *arg;
+            size_t end = at + 1u;
+            if (ch != '{') { return false; }
+            while (end < args.template_len && text[end] != '}') {
+                if (text[end] == ':' || text[end] == '{') { return false; }
+                ++end;
+            }
+            if (end == args.template_len) { return false; }
+            arg = mb_fmt_select_arg(args, text + at + 1u, end - at - 1u, &next_positional);
+            if (arg == NULL || !mb_fmt_write_arg(write, ctx, arg)) { return false; }
+            at = end + 1u;
+        }
+        start = at;
+    }
+    return start == at || write(ctx, text + start, at - start);
+}
+
+static inline bool mb_fmt_string_sink(void *ctx, const char *ptr, size_t len) {
+    MbString__append((MbString *)ctx, ptr, len);
+    return true;
+}
+
 static inline void MbString__push_char(MbString *self, uint32_t ch) {
     uint8_t bytes[4];
     size_t len = mb_char_encode_utf8(ch, bytes);
