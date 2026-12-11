@@ -13,8 +13,19 @@ repository.workspace = true
 [[bin]]
 name = "blaze-launcher"
 path = "src/main.rs"
-test = false
+test = true
 doctest = false
+
+# Cross-platform dependencies for native `BZSB01`/`BZWC01` bootstrap unpacking (Linux, macOS, and
+# Windows: Rule 30 single canonical codec, zero external tar/gzip/xz/zstd/shasum).
+[dependencies]
+blaze-cas.workspace = true
+blaze-hex.workspace = true
+blaze-ids.workspace = true
+blaze-keyed.workspace = true
+blaze-own = { workspace = true, features = ["std"] }
+blaze-remote = { workspace = true, default-features = false }
+blaze-sha256.workspace = true
 
 # The launcher's own start is on `std`; a hosted program's host is bstd's (`Hosting` over the
 # process's world, run.md "Every program runs in the child"). The old reason for keeping bstd
@@ -28,15 +39,10 @@ blaze-launch-rt.workspace = true
 blaze-export.workspace = true
 # A hosted entry's host table: `bstd::hosting::Hosting` over a native `Io`, made only for one.
 blaze-std.workspace = true
-# The sidecar's hex fields (`store_hex`, `program`) and the JIT manifest passed as hex. Already
-# below blaze-std.
-blaze-hex.workspace = true
 # Fixed-stack bundle diagnostics.
 blaze-text.workspace = true
 # The process's wait driver, chosen first in `main` (direct system calls: THREADS.md D6).
 blaze-core.workspace = true
-# The run mode's allocator, named once in `main` and handed down.
-blaze-own = { workspace = true, features = ["std"] }
 
 # A `comptime:` entry (D175, comptime.rs): the layer's C functions, installed over the
 # compile-time host's descriptor; the protocol's frame form.

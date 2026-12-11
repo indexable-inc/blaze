@@ -1,8 +1,14 @@
 //! blaze's launcher: the process a program runs in under `blaze run` and `blaze test`
-//! (docs/plan/design/launcher.md, section 2).
+//! (docs/plan/design/launcher.md, section 2), plus native `BZSB01`/`BZWC01` bootstrap mode.
 
-// comptime.rs: blaze-comptime-sys's `Limits { page, .. }` (its tunables defaulted, rule 83).
-#![feature(default_field_values)]
+// allocator_api: sans-IO `BootstrapUnpacker<A: Allocator>`;
+// default_field_values: comptime.rs `Limits { page, .. }` (rule 83);
+// register_tool/custom_inner_attributes: `#![blaze::sans_io]` on `bootstrap_stream`.
+#![feature(allocator_api, default_field_values, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+
+mod bootstrap;
+pub(crate) mod bootstrap_stream;
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
@@ -29,6 +35,9 @@ fn main() {
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
 )))]
 fn main() {
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "bootstrap") {
+        bootstrap::run_from_cli(blaze_own::SharedAlloc::global());
+    }
     use std::io::Write as _;
     let _ = std::io::stderr().write_all(
         b"error: blaze-launcher slot-based JIT execution is not yet supported on this target \
