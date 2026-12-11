@@ -653,7 +653,8 @@ pub(crate) struct Flags<'a> {
     pub(crate) subcommand: &'a str,
     /// All `-p <pkg>` values in CLI order (for reconstructing invoked commands in fix hints).
     pub(crate) packages: std::vec::Vec<&'a str>,
-    /// `-p <package>` and `--bin <name>`: which program `blaze run` or `blaze build` picks (run_package.rs).
+    /// `-p <package>`, `--bin <name>` and `--example <name>`: which program `blaze run` or
+    /// `blaze build` picks (run_package.rs).
     select: run_package::Select<'a>,
     /// `--lib`: check and run only library unit tests (`blaze test`).
     pub(crate) test_lib: bool,
@@ -862,6 +863,7 @@ impl<'a> Flags<'a> {
             || !self.test_targets.is_empty()
             || !self.test_bins.is_empty()
             || self.select.bin.is_some()
+            || self.select.example.is_some()
             || self.output.is_some()
             || self.out_dir.is_some()
             || self.target.is_some()
@@ -918,6 +920,10 @@ impl<'a> Flags<'a> {
         } else if let Some(bin) = self.select.bin {
             out.push_str(" --bin");
             push_shell_arg(&mut out, bin);
+        }
+        if let Some(example) = self.select.example {
+            out.push_str(" --example");
+            push_shell_arg(&mut out, example);
         }
         if let Some(output) = self.output {
             out.push_str(" -o");
@@ -1125,6 +1131,9 @@ pub(crate) fn parse_flags_in<'a>(
         flags.test_bins.push(name);
         flags.select.bin = Some(name);
     }
+    if let Some(name) = parsed.opt("example") {
+        flags.select.example = Some(name);
+    }
     flags.output = parsed.opt("output").or_else(|| parsed.opt("out"));
     flags.out_dir = parsed.opt("out-dir");
     if flags.out_dir == Some("") {
@@ -1144,6 +1153,7 @@ pub(crate) fn parse_flags_in<'a>(
         return Err(CliError::Usage(
             "-o / --out / --output requires a single target; use --out-dir <dir> for multiple targets",
         ));
+
     }
     if flags.output.is_some() && (flags.out_dir.is_some() || (parsed.opt_present("output") && parsed.opt_present("out"))) {
         return Err(CliError::Usage("choose one of -o / --out / --output or --out-dir <dir>"));
@@ -1288,6 +1298,13 @@ pub(crate) fn parse_flags_in<'a>(
         (true, false) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::FromSource,
         (false, true) => flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt,
         (false, false) => {}
+    }
+    // A release ships binaries, never examples: `--example` always builds from source.
+    if flags.select.example.is_some() {
+        if flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt {
+            return Err(CliError::Usage("`blaze run --example` builds the example from source; `--require-attested` runs only a released binary"));
+        }
+        flags.prebuilt_policy = blaze_fetch::attested::PrebuiltPolicy::FromSource;
     }
     if let Some(path) = parsed.opt("pgo-profile") {
         flags.pgo_profile = Some(path);

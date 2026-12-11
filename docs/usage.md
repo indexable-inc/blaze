@@ -16,8 +16,9 @@ blaze check
 There is no daemon: each command is a process that answers and exits, from records kept under
 blaze's home (docs/plan/design/bottom.md, "The commands"). No `cargo build` and no rustc run.
 
-- `blaze run` and `blaze test` take `-p` and `--bin` as cargo does: `run` passes what follows
-  `--` to your program, and `test` runs and reports the tests. Neither writes an executable.
+- `blaze run` and `blaze test` take `-p` and `--bin` as cargo does, and `run` takes
+  `--example <name>` for an example target: `run` passes what follows `--` to your program,
+  and `test` runs and reports the tests. Neither writes an executable.
 - `blaze check` reports the errors and makes no code.
 - `blaze build` writes a JIT-on-call executable; `--release` a standalone PGO-optimized one.
 

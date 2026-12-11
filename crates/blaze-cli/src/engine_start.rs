@@ -74,6 +74,9 @@ impl bstd::error::Why for Ignore {
 /// (start_list.rs `ListName::of`): the command and the program's crate root, never the checkout,
 /// so two worktrees of one program share one list.
 pub(crate) const RUN_SHAPE: &str = "blaze run: the start list of a program 1";
+/// The start list's shape of an example program: a `[[bin]]` under `examples/` and the example
+/// found there share a crate root, so the kind is in the shape (run_package.rs `Program::run_shape`).
+pub(crate) const RUN_EXAMPLE_SHAPE: &str = "blaze run: the start list of an example 1";
 
 /// The start's profile beside the check's (print.rs `PROFILE`, which the check wrote): the
 /// command's phases with the run's lines (`run  start list: placed ..`, phases.rs), written after
@@ -762,10 +765,10 @@ fn checking_target<'f>(
     env: Option<&bstd::env::Env>,
     frame: &'f bstd::mem::Frame,
 ) -> bstd::mem::String<&'f bstd::mem::Frame> {
-    match (flags.select.package, flags.select.bin) {
-        (Some(pkg), Some(bin)) if bin != pkg => return bstd::mem::format_in!(frame, "{pkg} ({bin})"),
+    match (flags.select.package, flags.select.bin.or(flags.select.example)) {
+        (Some(pkg), Some(target)) if target != pkg => return bstd::mem::format_in!(frame, "{pkg} ({target})"),
         (Some(pkg), _) => return bstd::mem::format_in!(frame, "{pkg}"),
-        (None, Some(bin)) => return bstd::mem::format_in!(frame, "{bin}"),
+        (None, Some(target)) => return bstd::mem::format_in!(frame, "{target}"),
         (None, None) => {}
     }
     if let Some(dir) = flags.dir {
@@ -2706,7 +2709,7 @@ fn run_program_with(
     // skip reading and parsing the root `Cargo.toml` just to build unused lint rules.
     let mut facts = start_facts(&standing, launch.fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
-    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
+    let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked, heap, frame).map_err(CliError::RunNames)?;
     let owner = run_names::Owner::At(at);
     let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
     let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
@@ -2765,7 +2768,7 @@ fn run_program_with(
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
     let cert = body_ids_cert(standing.root, standing.scope);
-    let shape = ContentId::of(RUN_SHAPE, picked.root.as_bytes());
+    let shape = picked.run_shape();
     let today = crate::start_list::Today {
         certificate: crate::start_list::Certificate::of_answer(&standing),
         name: crate::start_list::ListName::of(&shape),
@@ -2901,7 +2904,7 @@ fn run_program_with(
         Err(crate::run_parent::ParentError::BodyIds { shown: std::boxed::Box::from("the body ids were asked a second time (run_parent.rs `CommandFront` asks once)") })
     };
     if let Some(status_out) = status_out {
-        status_out.set_launch(picked.package, picked.bin, launch.args);
+        status_out.set_launch(picked.package, picked.target, launch.args);
     }
     let fast_mode = crate::fast_run::FastRunMode::from_env_and_flag(
         crate::fast_run::read_opt_inproc_env(launch.env)?,
@@ -4165,6 +4168,11 @@ mod tests {
         let a_long = args_of(&["blaze", "run", "--quiet", "-p", "hello"]);
         let quiet_long = crate::flags_in(&a_long, &frame).expect("long --quiet");
         assert!(quiet_long.quiet);
+
+        let a_example = args_of(&["blaze", "run", "--example", "basic"]);
+        let example = crate::flags_in(&a_example, &frame).expect("--example");
+        assert_eq!(example.select.example, Some("basic"));
+        assert_eq!(super::checking_target(&example, None, &frame).as_str(), "basic");
         assert_eq!(super::checking_target(&quiet_long, None, &frame).as_str(), "hello");
 
         let a_dir = args_of(&["blaze", "run", "crates/demo/"]);
@@ -4714,7 +4722,15 @@ mod tests {
                         let answered = crate::run_names::FromEngine { graph: standing.graph, names: standing.names };
                         let mut read = crate::engine_records::EngineRecords::new(heap.alloc());
                         let _mapped = standing.map_all_for_maintenance(&cx)?;
-                        let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, "app/src/main.rs", heap, frame)
+                        let picked = crate::run_package::Program {
+                            package: "app",
+                            kind: crate::run_package::ProgramKind::Bin,
+                            target: "app",
+                            manifest: "app/Cargo.toml",
+                            root: "app/src/main.rs",
+                            edition: "2024",
+                        };
+                        let at = crate::run_names::program_row(&cx, standing.checkout, &answered, &mut *standing.store, &mut facts, &picked, heap, frame)
                             .map_err(crate::CliError::RunNames)?;
                         let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
                             .map_err(crate::CliError::RunNames)?;

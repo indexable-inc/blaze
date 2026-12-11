@@ -206,6 +206,10 @@ const WORKSPACE_BIN_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Dynamic { kind: "workspace-bin" },
 ];
 
+const WORKSPACE_EXAMPLE_COMPLETERS: &[ValueCompleter<'static>] = &[
+    ValueCompleter::Dynamic { kind: "workspace-example" },
+];
+
 const GRANT_SHORTHAND_COMPLETERS: &[ValueCompleter<'static>] = &[
     ValueCompleter::Dynamic { kind: "grant-shorthand" },
 ];
@@ -814,6 +818,13 @@ const RUN_OPTS: &[OptSpec<'static>] = &[
         value_name: "NAME",
         help: "Binary target to run",
         completers: WORKSPACE_BIN_COMPLETERS,
+        ..
+    },
+    OptSpec {
+        long: "example",
+        value_name: "NAME",
+        help: "Example target to run",
+        completers: WORKSPACE_EXAMPLE_COMPLETERS,
         ..
     },
     OptSpec {

@@ -31,6 +31,11 @@
 //!   refusal that lists them: "say which: `--bin <name>`". For `test`, `--bin <name>` keeps
 //!   the selected packages that have that binary (its tests alone run: run_names.rs filters the
 //!   units by it), a refusal listing the binaries there are when none has it.
+//! - The example: `--example <name>` names one of the package's examples (`examples/<name>.rs`,
+//!   `examples/<name>/main.rs`, or an `[[example]]` table), run as the program with the
+//!   package's dev-dependencies, as cargo runs one. With no `-p`, the one member that has an
+//!   example of that name. `--bin` and `--example` may not be given together: they name
+//!   different programs.
 //!
 //! Nothing is guessed past that: a name that matches nothing, or matches twice, is a refusal
 //! naming what was asked and what there is (rule 3), never another package run instead.
@@ -43,7 +48,7 @@
 //! share one (rule 21).
 
 use blaze_drive::Name;
-use blaze_manifest::layout::{Entry, Layout, Member, Need, Pass, Units};
+use blaze_manifest::layout::{Entry, ExtraKind, Layout, Member, Need, Pass, Units};
 use blaze_own::Vec;
 use bstd::Cx;
 use bstd::fs::{AncestorError, AncestorKind, Content, Dir, Durable, EntryKind, Fs, ReadWrite};
@@ -76,13 +81,16 @@ const MOST_PASSES: usize = 64;
 /// The manifest's file name in a package's folder.
 const MANIFEST: &str = "Cargo.toml";
 
-/// What the command line asks of the choice: `-p <name>` and `--bin <name>`, each optional,
-/// and the member's folder the command was given.
+/// What the command line asks of the choice: `-p <name>`, `--bin <name>` and
+/// `--example <name>`, each optional, and the member's folder the command was given.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Select<'a> {
     /// The last `-p`: the package `run` runs.
     pub package: Option<&'a str>,
+    /// `--bin <name>`: the package's binary to run.
     pub bin: Option<&'a str>,
+    /// `--example <name>`: the package's example to run, instead of a binary.
+    pub example: Option<&'a str>,
     /// Every `-p`, in the order given: `test` selects them all; `run` refuses more than one
     /// ([`PickError::SeveralPackages`]).
     pub test_packages: &'a [&'a str],
@@ -93,7 +101,7 @@ pub struct Select<'a> {
 
 impl Select<'_> {
     /// Neither flag, at the root: the rule's defaults.
-    pub const NONE: Select<'static> = Select { package: None, bin: None, test_packages: &[], member: "" };
+    pub const NONE: Select<'static> = Select { package: None, bin: None, example: None, test_packages: &[], member: "" };
 }
 
 /// Where the command's workspace is ([`locate`]).
@@ -116,26 +124,41 @@ pub(crate) struct Located<'f> {
     pub(crate) source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>>,
 }
 
-/// The program chosen: its package, binary target name, the package's manifest, the binary's crate
-/// root (each checkout-relative) and the package's edition as a manifest writes it (`2024`,
+/// The program chosen: its package, target name (the `--bin` or `--example` chosen), the
+/// package's manifest, the target's crate root (each checkout-relative) and the package's edition
+/// as a manifest writes it (`2024`,
 /// `blaze-2026.11`), what the runner's front end is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Program<'f> {
     pub package: &'f str,
-    pub bin: &'f str,
+    /// What `target` names: a binary (`--bin`) or an example (`--example`).
+    pub kind: ProgramKind,
+    /// The target's name: the binary's (`--bin`) or the example's (`--example`).
+    pub target: &'f str,
     pub manifest: &'f str,
     pub root: &'f str,
     pub edition: &'f str,
 }
 
 impl<'f> Program<'f> {
+    /// The start list's shape (engine_start.rs `RUN_SHAPE`): a binary and an example that share
+    /// one crate root (a `[[bin]]` whose path is under `examples/`) are two programs, so the
+    /// kind is in the shape beside the root.
+    pub(crate) fn run_shape(&self) -> blaze_ids::ContentId {
+        let domain = match self.kind {
+            ProgramKind::Bin => crate::engine_start::RUN_SHAPE,
+            ProgramKind::Example => crate::engine_start::RUN_EXAMPLE_SHAPE,
+        };
+        blaze_ids::ContentId::of(domain, self.root.as_bytes())
+    }
+
     /// The units of the program's package: where `run`'s closure starts (units.rs names each
     /// member's units by its manifest's path).
     pub fn units(&self) -> Name {
         Name::manifest(self.manifest.as_bytes())
     }
 
-    /// The folder of the binary's crate root, with its slash (`src/`, `bin/tempo/src/`): where
+    /// The folder of the target's crate root, with its slash (`src/`, `bin/tempo/src/`): where
     /// the program's own files are (program.rs `sources`).
     pub fn sources(&self) -> &'f str {
         match self.root.rfind('/') {
@@ -160,6 +183,13 @@ pub enum PickError {
     NoSuchBin { asked: Owned, package: Option<Owned>, bins: Owneds },
     /// `--bin <asked>` with no `-p` names a binary of more than one member.
     BinInSeveral { asked: Owned, packages: Owneds },
+    /// `--example <asked>` names no example of `package` (or of any member, `package`
+    /// `None`): the examples there are, each `package/name`.
+    NoSuchExample { asked: Owned, package: Option<Owned>, examples: Owneds },
+    /// `--example <asked>` with no `-p` names an example of more than one member.
+    ExampleInSeveral { asked: Owned, packages: Owneds },
+    /// `--bin` and `--example` together: they name different programs.
+    BinAndExample,
     /// The package has several binaries and no `--bin`: each `name (root)`.
     WhichBin { package: Owned, bins: Owneds },
     /// A virtual root, no flag and no one package to run: the packages that have a binary.
@@ -260,6 +290,24 @@ impl core::fmt::Display for PickError {
                 listed(f, packages)?;
                 write!(f, " ({rule})")
             }
+            PickError::NoSuchExample { asked, package, examples } if examples.is_empty() => match package {
+                Some(package) => write!(f, "`blaze run --example {asked}`: the package `{package}` has no example targets ({rule})"),
+                None => write!(f, "`blaze run --example {asked}`: no package of the workspace has example targets ({rule})"),
+            },
+            PickError::NoSuchExample { asked, package, examples } => {
+                match package {
+                    Some(package) => write!(f, "`blaze run --example {asked}`: the package `{package}` has no example `{asked}`; its examples: ")?,
+                    None => write!(f, "`blaze run --example {asked}`: no package of the workspace has an example `{asked}`; the examples: ")?,
+                }
+                listed(f, examples)?;
+                write!(f, " ({rule})")
+            }
+            PickError::ExampleInSeveral { asked, packages } => {
+                write!(f, "`blaze run --example {asked}`: more than one package has an example `{asked}`, say which: `blaze run -p <name> --example {asked}`; the packages: ")?;
+                listed(f, packages)?;
+                write!(f, " ({rule})")
+            }
+            PickError::BinAndExample => write!(f, "`blaze run`: `--bin` and `--example` name different programs; give one ({rule})"),
             PickError::WhichBin { package, bins } => {
                 write!(f, "`blaze run`: the package `{package}` has more than one binary, say which: `blaze run --bin <name>`; its binaries: ")?;
                 listed(f, bins)?;
@@ -343,12 +391,48 @@ fn owned(text: &str) -> Owned {
     Owned::from(text)
 }
 
-/// A binary target of a workspace member, kept in the request frame or decoded from the
-/// stat-validated workspace package index record (`BPI1`).
+/// One of a workspace member's targets (`--bin` or `--example`), kept in the request frame or
+/// decoded from the stat-validated workspace package index record (`BPI1`).
 #[derive(Clone, Copy)]
-struct IndexedBin<'f> {
+struct IndexedTarget<'f> {
+    kind: ProgramKind,
     name: &'f str,
     root: &'f str,
+}
+
+/// Which kind of program a selection names: a binary (`--bin` or the package's one) or an
+/// example (`--example`). The crate root alone does not name a program: a `[[bin]]` whose
+/// `path` is under `examples/` shares its root with the example found there (crates/gpu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgramKind {
+    Bin,
+    Example,
+}
+
+impl ProgramKind {
+    /// Its tag in a `BPI2` target row.
+    fn word(self) -> u32 {
+        match self {
+            ProgramKind::Bin => 0,
+            ProgramKind::Example => 1,
+        }
+    }
+
+    fn of_word(word: u32) -> Option<ProgramKind> {
+        match word {
+            0 => Some(ProgramKind::Bin),
+            1 => Some(ProgramKind::Example),
+            _ => None,
+        }
+    }
+
+    /// The unit graph's kind for this target when its `required-features` leave it out.
+    pub(crate) fn left_out_kind(self) -> blaze_unit_graph::LeftOutKind {
+        match self {
+            ProgramKind::Bin => blaze_unit_graph::LeftOutKind::Bin,
+            ProgramKind::Example => blaze_unit_graph::LeftOutKind::Example,
+        }
+    }
 }
 
 /// One workspace member's selection metadata, unified across fresh `Layout` runs and `BPI1`
@@ -360,7 +444,19 @@ struct IndexedMember<'f> {
     manifest: &'f str,
     edition: &'f str,
     is_root: bool,
-    bins: &'f [IndexedBin<'f>],
+    bins: &'f [IndexedTarget<'f>],
+    /// The member's examples: a view of the same `BPI2` target table as `bins`.
+    examples: &'f [IndexedTarget<'f>],
+}
+
+impl<'f> IndexedMember<'f> {
+    /// The member's targets of `kind`: its binaries or its examples.
+    fn targets(&self, kind: ProgramKind) -> &'f [IndexedTarget<'f>] {
+        match kind {
+            ProgramKind::Bin => self.bins,
+            ProgramKind::Example => self.examples,
+        }
+    }
 }
 
 /// Resolved `workspace.default-members` state in a [`WorkspaceSnapshot`].
@@ -397,11 +493,30 @@ fn at_dir<'u, 'f>(members: &'u [IndexedMember<'f>], dir: &str) -> Result<Option<
     }
 }
 
-/// The package and binary `select` chooses from the workspace snapshot.
-fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, frame: &Frame) -> Result<(&'u IndexedMember<'f>, &'u IndexedBin<'f>), PickError> {
+/// Whether `member` has the target `asked` names in `kind`.
+fn has_target(member: &IndexedMember<'_>, kind: ProgramKind, asked: &str) -> bool {
+    member.targets(kind).iter().any(|target| target.name == asked)
+}
+
+/// The targets of `members` of `kind`, each `package/name`, for a refusal that says what there is.
+fn listed_targets<'m, 'f: 'm>(members: impl Iterator<Item = &'m IndexedMember<'f>>, kind: ProgramKind, frame: &Frame) -> Owneds {
+    members
+        .flat_map(|member| member.targets(kind).iter().map(move |target| (member, target)))
+        .map(|(member, target)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, target.name).as_str()))
+        .collect()
+}
+
+/// The package and the target `select` chooses from the workspace snapshot.
+fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, frame: &Frame) -> Result<(&'u IndexedMember<'f>, &'u IndexedTarget<'f>), PickError> {
     let members = snapshot.members;
+    // `--bin` and `--example` name different programs: refused before anything reads either.
+    let (kind, asked) = match (select.bin, select.example) {
+        (Some(_), Some(_)) => return Err(PickError::BinAndExample),
+        (None, Some(example)) => (ProgramKind::Example, Some(example)),
+        (bin, None) => (ProgramKind::Bin, bin),
+    };
     if select.test_packages.len() > 1 {
-        let Some(asked) = select.bin else {
+        let Some(asked) = asked else {
             return Err(PickError::SeveralPackages { asked: select.test_packages.iter().map(|asked| owned(asked)).collect() });
         };
         let mut selected: Vec<&IndexedMember<'f>, &Frame> = Vec::with_capacity_in(select.test_packages.len(), frame);
@@ -412,47 +527,55 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
             }
         }
         let mut matches = selected.iter().copied().filter_map(|member| {
-            member.bins.iter().find(|bin| bin.name == asked).map(|bin| (member, bin))
+            member.targets(kind).iter().find(|target| target.name == asked).map(|target| (member, target))
         });
         return match (matches.next(), matches.next()) {
             (Some(found), None) => Ok(found),
             (Some(_), Some(_)) => {
-                let packages = selected
-                    .iter()
-                    .filter(|member| member.bins.iter().any(|bin| bin.name == asked))
-                    .map(|member| owned(member.name))
-                    .collect();
-                Err(PickError::BinInSeveral { asked: owned(asked), packages })
+                let packages = selected.iter().filter(|member| has_target(member, kind, asked)).map(|member| owned(member.name)).collect();
+                Err(if kind == ProgramKind::Bin {
+                    PickError::BinInSeveral { asked: owned(asked), packages }
+                } else {
+                    PickError::ExampleInSeveral { asked: owned(asked), packages }
+                })
             }
             (None, _) => {
-                let bins = selected
-                    .iter()
-                    .flat_map(|member| member.bins.iter().map(move |bin| (member, bin)))
-                    .map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str()))
-                    .collect();
-                Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins })
+                let there = listed_targets(selected.iter().copied(), kind, frame);
+                Err(if kind == ProgramKind::Bin {
+                    PickError::NoSuchBin { asked: owned(asked), package: None, bins: there }
+                } else {
+                    PickError::NoSuchExample { asked: owned(asked), package: None, examples: there }
+                })
             }
         };
     }
     let with_bins = || -> Owneds { members.iter().filter(|member| !member.bins.is_empty()).map(|member| owned(member.name)).collect() };
     let here = at_dir(members, select.member)?;
     let asked_package = select.package.or_else(|| (select.test_packages.len() == 1).then(|| select.test_packages[0]));
-    let member = match (asked_package, select.bin, here) {
+    let member = match (asked_package, asked, here) {
         (Some(asked), _, _) => named(members, asked)?,
-        // In a member's folder that member is the package, its binaries the ones `--bin` names.
+        // In a member's folder that member is the package, its targets the ones `--bin` or
+        // `--example` names.
         (None, _, Some(member)) => member,
         (None, Some(asked), None) => {
-            let mut having = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name == asked));
+            let mut having = members.iter().filter(|member| has_target(member, kind, asked));
             match (having.next(), having.next()) {
                 (Some(member), None) => member,
                 (Some(_), Some(_)) => {
-                    let packages = members.iter().filter(|member| member.bins.iter().any(|bin| bin.name == asked)).map(|member| owned(member.name)).collect();
-                    return Err(PickError::BinInSeveral { asked: owned(asked), packages });
+                    let packages = members.iter().filter(|member| has_target(member, kind, asked)).map(|member| owned(member.name)).collect();
+                    return Err(if kind == ProgramKind::Bin {
+                        PickError::BinInSeveral { asked: owned(asked), packages }
+                    } else {
+                        PickError::ExampleInSeveral { asked: owned(asked), packages }
+                    });
                 }
                 (None, _) => {
-                    let bins = members.iter().flat_map(|member| member.bins.iter().map(move |bin| (member, bin)));
-                    let bins = bins.map(|(member, bin)| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
-                    return Err(PickError::NoSuchBin { asked: owned(asked), package: None, bins });
+                    let there = listed_targets(members.iter(), kind, frame);
+                    return Err(if kind == ProgramKind::Bin {
+                        PickError::NoSuchBin { asked: owned(asked), package: None, bins: there }
+                    } else {
+                        PickError::NoSuchExample { asked: owned(asked), package: None, examples: there }
+                    });
                 }
             }
         }
@@ -491,12 +614,16 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
             }
         },
     };
-    let bin = match select.bin {
-        Some(asked) => match member.bins.iter().find(|bin| bin.name == asked) {
-            Some(bin) => bin,
+    let target = match asked {
+        Some(asked) => match member.targets(kind).iter().find(|target| target.name == asked) {
+            Some(target) => target,
             None => {
-                let bins = member.bins.iter().map(|bin| owned(bstd::mem::format_in!(frame, "{}/{}", member.name, bin.name).as_str())).collect();
-                return Err(PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name)), bins });
+                let there = listed_targets(core::iter::once(member), kind, frame);
+                return Err(if kind == ProgramKind::Bin {
+                    PickError::NoSuchBin { asked: owned(asked), package: Some(owned(member.name)), bins: there }
+                } else {
+                    PickError::NoSuchExample { asked: owned(asked), package: Some(owned(member.name)), examples: there }
+                });
             }
         },
         None => match member.bins {
@@ -508,7 +635,7 @@ fn choose<'u, 'f>(snapshot: &'u mut WorkspaceSnapshot<'f>, select: Select<'_>, f
             }
         },
     };
-    Ok((member, bin))
+    Ok((member, target))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1839,14 +1966,16 @@ pub(crate) fn pick_with_manifest<'f>(
     let needs_defaults = select.test_packages.is_empty()
         && select.package.is_none()
         && select.bin.is_none()
+        && select.example.is_none()
         && select.member.is_empty();
     let mut snapshot = load_or_build_workspace(&cx, root, start, needs_defaults, frame)?;
-    let (member, bin) = choose(&mut snapshot, select, frame).map_err(CliError::RunPackage)?;
+    let (member, chosen) = choose(&mut snapshot, select, frame).map_err(CliError::RunPackage)?;
     Ok(Program {
         package: member.name,
-        bin: bin.name,
+        kind: chosen.kind,
+        target: chosen.name,
         manifest: member.manifest,
-        root: bin.root,
+        root: chosen.root,
         edition: member.edition,
     })
 }
@@ -2046,10 +2175,11 @@ fn kept<'f>(text: &str, frame: &'f Frame) -> Result<&'f str, CliError> {
 // warm selection to one lock-free batched `Dir::facts_of` stat pass (< 1 ms) while invalidating
 // immediately when any manifest, directory listing, or `default-members` changes.
 
-const PKG_INDEX_MAGIC: &[u8; 4] = b"BPI1";
+const PKG_INDEX_MAGIC: &[u8; 4] = b"BPI2";
 const PKG_INDEX_HEADER: usize = 64;
 const PKG_INDEX_MEMBER_ROW: usize = 40;
-const PKG_INDEX_BIN_ROW: usize = 16;
+/// One target row: its kind, its name (offset, length) and its root (offset, length).
+const PKG_INDEX_TARGET_ROW: usize = 20;
 const PKG_INDEX_GUARD_ROW: usize = 52;
 const PKG_INDEX_DEFAULT: &blaze_paths::ConstPath = &blaze_paths::checkout::paths::RECORDS.join("pkg-index");
 
@@ -2163,7 +2293,7 @@ fn try_load_workspace_index<'f>(
     }
     let Some(start_len) = read_u32_le(bytes, 4).and_then(u32_to_usize) else { return Ok(None) };
     let Some(members_count) = read_u32_le(bytes, 8).and_then(u32_to_usize) else { return Ok(None) };
-    let Some(bins_count) = read_u32_le(bytes, 12).and_then(u32_to_usize) else { return Ok(None) };
+    let Some(targets_count) = read_u32_le(bytes, 12).and_then(u32_to_usize) else { return Ok(None) };
     let Some(&defaults_state) = bytes.get(16) else { return Ok(None) };
     let Some(&root_listed) = bytes.get(17) else { return Ok(None) };
     let Some(defaults_count) = read_u32_le(bytes, 20).and_then(u32_to_usize) else { return Ok(None) };
@@ -2180,8 +2310,8 @@ fn try_load_workspace_index<'f>(
     let start_off = PKG_INDEX_HEADER;
     let Some(strings_off) = start_off.checked_add(start_len) else { return Ok(None) };
     let Some(members_off) = strings_off.checked_add(strings_bytes) else { return Ok(None) };
-    let Some(bins_off) = members_count.checked_mul(PKG_INDEX_MEMBER_ROW).and_then(|n| members_off.checked_add(n)) else { return Ok(None) };
-    let Some(defaults_off) = bins_count.checked_mul(PKG_INDEX_BIN_ROW).and_then(|n| bins_off.checked_add(n)) else { return Ok(None) };
+    let Some(targets_off) = members_count.checked_mul(PKG_INDEX_MEMBER_ROW).and_then(|n| members_off.checked_add(n)) else { return Ok(None) };
+    let Some(defaults_off) = targets_count.checked_mul(PKG_INDEX_TARGET_ROW).and_then(|n| targets_off.checked_add(n)) else { return Ok(None) };
     let Some(guards_off) = defaults_count.checked_mul(4).and_then(|n| defaults_off.checked_add(n)) else { return Ok(None) };
     let Some(total_end) = guards_count.checked_mul(PKG_INDEX_GUARD_ROW).and_then(|n| guards_off.checked_add(n)) else { return Ok(None) };
     if bytes.len() != total_end {
@@ -2255,19 +2385,20 @@ fn try_load_workspace_index<'f>(
         }
     }
 
-    // All guards proved unchanged: decode bins, members, and defaults in-place into `frame`.
-    let mut all_bins: Vec<IndexedBin<'f>, &'f Frame> = Vec::with_capacity_in(bins_count, frame);
-    for i in 0..bins_count {
-        let at = bins_off + i * PKG_INDEX_BIN_ROW;
-        let Some(name_off) = read_u32_le(bytes, at) else { return Ok(None) };
-        let Some(name_len) = read_u32_le(bytes, at + 4) else { return Ok(None) };
-        let Some(root_off) = read_u32_le(bytes, at + 8) else { return Ok(None) };
-        let Some(root_len) = read_u32_le(bytes, at + 12) else { return Ok(None) };
+    // All guards proved unchanged: decode targets, members, and defaults in-place into `frame`.
+    let mut all_targets: Vec<IndexedTarget<'f>, &'f Frame> = Vec::with_capacity_in(targets_count, frame);
+    for i in 0..targets_count {
+        let at = targets_off + i * PKG_INDEX_TARGET_ROW;
+        let Some(kind) = read_u32_le(bytes, at).and_then(ProgramKind::of_word) else { return Ok(None) };
+        let Some(name_off) = read_u32_le(bytes, at + 4) else { return Ok(None) };
+        let Some(name_len) = read_u32_le(bytes, at + 8) else { return Ok(None) };
+        let Some(root_off) = read_u32_le(bytes, at + 12) else { return Ok(None) };
+        let Some(root_len) = read_u32_le(bytes, at + 16) else { return Ok(None) };
         let Some(name) = slice_str(strings, name_off, name_len) else { return Ok(None) };
         let Some(root_str) = slice_str(strings, root_off, root_len) else { return Ok(None) };
-        all_bins.push(IndexedBin { name, root: root_str });
+        all_targets.push(IndexedTarget { kind, name, root: root_str });
     }
-    let bins_slice: &'f [IndexedBin<'f>] = all_bins.into_bump_slice();
+    let targets_slice: &'f [IndexedTarget<'f>] = all_targets.into_bump_slice();
 
     let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(members_count, frame);
     for i in 0..members_count {
@@ -2280,17 +2411,23 @@ fn try_load_workspace_index<'f>(
         let Some(manifest_len) = read_u32_le(bytes, at + 20) else { return Ok(None) };
         let Some(edition_off) = read_u32_le(bytes, at + 24) else { return Ok(None) };
         let Some(edition_len) = read_u32_le(bytes, at + 28) else { return Ok(None) };
-        let Some(bins_start) = read_u32_le(bytes, at + 32).and_then(u32_to_usize) else { return Ok(None) };
-        let Some(bins_word) = read_u32_le(bytes, at + 36) else { return Ok(None) };
-        let is_root = (bins_word & MEMBER_IS_ROOT_BIT) != 0;
-        let Some(bcount) = u32_to_usize(bins_word & !MEMBER_IS_ROOT_BIT) else { return Ok(None) };
-        let Some(bins_end) = bins_start.checked_add(bcount) else { return Ok(None) };
-        let Some(member_bins) = bins_slice.get(bins_start..bins_end) else { return Ok(None) };
+        let Some(targets_start) = read_u32_le(bytes, at + 32).and_then(u32_to_usize) else { return Ok(None) };
+        let Some(targets_word) = read_u32_le(bytes, at + 36) else { return Ok(None) };
+        let is_root = (targets_word & MEMBER_IS_ROOT_BIT) != 0;
+        let Some(target_count) = u32_to_usize(targets_word & !MEMBER_IS_ROOT_BIT) else { return Ok(None) };
+        let Some(targets_end) = targets_start.checked_add(target_count) else { return Ok(None) };
+        let Some(member_targets) = targets_slice.get(targets_start..targets_end) else { return Ok(None) };
+        // The writer places a member's binaries first, then its examples.
+        let split = member_targets.partition_point(|target| target.kind == ProgramKind::Bin);
+        let (member_bins, member_examples) = member_targets.split_at(split);
+        if !member_examples.iter().all(|target| target.kind == ProgramKind::Example) {
+            return Ok(None);
+        }
         let Some(name) = slice_str(strings, name_off, name_len) else { return Ok(None) };
         let Some(dir) = slice_str(strings, dir_off, dir_len) else { return Ok(None) };
         let Some(manifest) = slice_str(strings, manifest_off, manifest_len) else { return Ok(None) };
         let Some(edition) = slice_str(strings, edition_off, edition_len) else { return Ok(None) };
-        members.push(IndexedMember { name, dir, manifest, edition, is_root, bins: member_bins });
+        members.push(IndexedMember { name, dir, manifest, edition, is_root, bins: member_bins, examples: member_examples });
     }
 
     let defaults = match defaults_state {
@@ -2392,31 +2529,32 @@ fn write_workspace_index(
 
     let mut strings: Vec<u8, &Frame> = Vec::new_in(frame);
     let mut member_rows: Vec<u8, &Frame> = Vec::with_capacity_in(snapshot.members.len() * PKG_INDEX_MEMBER_ROW, frame);
-    let total_bins: usize = snapshot.members.iter().map(|m| m.bins.len()).sum();
-    let mut bin_rows: Vec<u8, &Frame> = Vec::with_capacity_in(total_bins * PKG_INDEX_BIN_ROW, frame);
-    let mut bin_cursor: u32 = 0;
+    let total_targets: usize = snapshot.members.iter().map(|m| m.bins.len() + m.examples.len()).sum();
+    let mut target_rows: Vec<u8, &Frame> = Vec::with_capacity_in(total_targets * PKG_INDEX_TARGET_ROW, frame);
+    let mut target_cursor: u32 = 0;
 
     for member in snapshot.members.iter() {
         let Some((name_off, name_len)) = push_interned(&mut strings, member.name) else { return Ok(()) };
         let Some((dir_off, dir_len)) = push_interned(&mut strings, member.dir) else { return Ok(()) };
         let Some((manifest_off, manifest_len)) = push_interned(&mut strings, member.manifest) else { return Ok(()) };
         let Some((edition_off, edition_len)) = push_interned(&mut strings, member.edition) else { return Ok(()) };
-        let bins_start = bin_cursor;
-        let Ok(bcount) = u32::try_from(member.bins.len()) else { return Ok(()) };
-        if bcount >= MEMBER_IS_ROOT_BIT {
+        let targets_start = target_cursor;
+        let Ok(count) = u32::try_from(member.bins.len() + member.examples.len()) else { return Ok(()) };
+        if count >= MEMBER_IS_ROOT_BIT {
             return Ok(());
         }
-        let Some(next_cursor) = bin_cursor.checked_add(bcount) else { return Ok(()) };
-        bin_cursor = next_cursor;
-        let bins_word = bcount | if member.is_root { MEMBER_IS_ROOT_BIT } else { 0 };
-        for word in [name_off, name_len, dir_off, dir_len, manifest_off, manifest_len, edition_off, edition_len, bins_start, bins_word] {
+        let Some(next_cursor) = target_cursor.checked_add(count) else { return Ok(()) };
+        target_cursor = next_cursor;
+        let targets_word = count | if member.is_root { MEMBER_IS_ROOT_BIT } else { 0 };
+        for word in [name_off, name_len, dir_off, dir_len, manifest_off, manifest_len, edition_off, edition_len, targets_start, targets_word] {
             member_rows.extend_from_slice(&word.to_le_bytes());
         }
-        for bin in member.bins.iter() {
-            let Some((bname_off, bname_len)) = push_interned(&mut strings, bin.name) else { return Ok(()) };
-            let Some((broot_off, broot_len)) = push_interned(&mut strings, bin.root) else { return Ok(()) };
-            for word in [bname_off, bname_len, broot_off, broot_len] {
-                bin_rows.extend_from_slice(&word.to_le_bytes());
+        // A member's binaries first, then its examples (the reader splits on the kind).
+        for target in member.bins.iter().chain(member.examples.iter()) {
+            let Some((tname_off, tname_len)) = push_interned(&mut strings, target.name) else { return Ok(()) };
+            let Some((troot_off, troot_len)) = push_interned(&mut strings, target.root) else { return Ok(()) };
+            for word in [target.kind.word(), tname_off, tname_len, troot_off, troot_len] {
+                target_rows.extend_from_slice(&word.to_le_bytes());
             }
         }
     }
@@ -2439,7 +2577,7 @@ fn write_workspace_index(
 
     let Ok(start_len) = u32::try_from(start.len()) else { return Ok(()) };
     let Ok(members_count) = u32::try_from(snapshot.members.len()) else { return Ok(()) };
-    let Ok(bins_count) = u32::try_from(total_bins) else { return Ok(()) };
+    let Ok(targets_count) = u32::try_from(total_targets) else { return Ok(()) };
     let Ok(defaults_count) = u32::try_from(defaults_slice.len()) else { return Ok(()) };
     let Ok(guards_count) = u32::try_from(recorded.guards.len()) else { return Ok(()) };
     let Ok(strings_bytes) = u32::try_from(strings.len()) else { return Ok(()) };
@@ -2448,14 +2586,14 @@ fn write_workspace_index(
         + start.len()
         + strings.len()
         + member_rows.len()
-        + bin_rows.len()
+        + target_rows.len()
         + defaults_slice.len() * 4
         + guard_rows.len();
     let mut out: Vec<u8, &Frame> = Vec::with_capacity_in(total_bytes, frame);
     out.extend_from_slice(PKG_INDEX_MAGIC);
     out.extend_from_slice(&start_len.to_le_bytes());
     out.extend_from_slice(&members_count.to_le_bytes());
-    out.extend_from_slice(&bins_count.to_le_bytes());
+    out.extend_from_slice(&targets_count.to_le_bytes());
     out.extend_from_slice(&[defaults_state, u8::from(recorded.root_listed), 0, 0]);
     out.extend_from_slice(&defaults_count.to_le_bytes());
     out.extend_from_slice(&guards_count.to_le_bytes());
@@ -2464,7 +2602,7 @@ fn write_workspace_index(
     out.extend_from_slice(start.as_bytes());
     out.extend_from_slice(strings.as_slice());
     out.extend_from_slice(member_rows.as_slice());
-    out.extend_from_slice(bin_rows.as_slice());
+    out.extend_from_slice(target_rows.as_slice());
     for &m_idx in defaults_slice.iter() {
         out.extend_from_slice(&m_idx.to_le_bytes());
     }
@@ -2477,7 +2615,7 @@ fn write_workspace_index(
 }
 
 /// Loads the stat-validated workspace package index record when warm, or runs `Layout` once,
-/// captures all manifest/directory guards, and publishes the updated `BPI1` record.
+/// captures all manifest/directory guards, and publishes the updated `BPI2` record.
 fn load_or_build_workspace<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -2501,7 +2639,9 @@ fn load_or_build_workspace<'f>(
         root_listed: false,
         root_listing_id: [0u8; 32],
     };
-    let snapshot = with_layout_inner(cx, root, start, Some(&mut recorded), frame, |units, root_text| {
+    // The record carries binaries and examples, so every layout reads the extras (tests, examples,
+    // benches) and a warm `--example` hits the index like `--bin`.
+    let snapshot = with_layout_inner(cx, root, start, Some(&mut recorded), true, frame, |units, root_text| {
         let raw_members = units.members.as_slice();
         let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(raw_members.len(), frame);
         for member in raw_members.iter() {
@@ -2512,11 +2652,20 @@ fn load_or_build_workspace<'f>(
                 Some(blaze) => blaze.manifest(),
                 None => &*bstd::mem::format_in!(frame, "{}", member.edition.syntax).into_bump_str(),
             };
-            let mut bins: Vec<IndexedBin<'f>, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
+            let mut bins: Vec<IndexedTarget<'f>, &'f Frame> = Vec::with_capacity_in(member.bins.len(), frame);
             for bin in member.bins.iter() {
-                bins.push(IndexedBin {
+                bins.push(IndexedTarget {
+                    kind: ProgramKind::Bin,
                     name: kept(bin.name.as_str(), frame)?,
                     root: kept(bin.root.as_str(), frame)?,
+                });
+            }
+            let mut examples: Vec<IndexedTarget<'f>, &'f Frame> = Vec::with_capacity_in(member.extras.len(), frame);
+            for target in member.extras.iter().filter(|target| target.kind == ExtraKind::Example) {
+                examples.push(IndexedTarget {
+                    kind: ProgramKind::Example,
+                    name: kept(target.name.as_str(), frame)?,
+                    root: kept(target.root.as_str(), frame)?,
                 });
             }
             members.push(IndexedMember {
@@ -2526,6 +2675,7 @@ fn load_or_build_workspace<'f>(
                 edition,
                 is_root: member.manifest == units.root,
                 bins: bins.into_bump_slice(),
+                examples: examples.into_bump_slice(),
             });
         }
         let mut default_indices: Vec<u32, &'f Frame> = Vec::new_in(frame);
@@ -2555,7 +2705,7 @@ fn load_or_build_workspace<'f>(
 fn with_layout<'f, T>(
     cx: &Cx, root: &Dir<ReadWrite>, start: &str, frame: &'f Frame, select: impl FnOnce(&Units<'_>, &str) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
-    with_layout_inner(cx, root, start, None, frame, select)
+    with_layout_inner(cx, root, start, None, false, frame, select)
 }
 
 fn with_layout_inner<'f, T>(
@@ -2563,6 +2713,7 @@ fn with_layout_inner<'f, T>(
     root: &Dir<ReadWrite>,
     start: &str,
     mut recorded: Option<&mut RecordedLayout<'f>>,
+    extras: bool,
     frame: &'f Frame,
     select: impl FnOnce(&Units<'_>, &str) -> Result<T, CliError>,
 ) -> Result<T, CliError> {
@@ -2570,7 +2721,8 @@ fn with_layout_inner<'f, T>(
     // Each manifest read (path, text), for the root's `default-members`.
     let mut read: Vec<(&'f str, &'f str), &'f Frame> = Vec::new_in(frame);
     let erased = blaze_own::Erased::new(frame);
-    let mut layout = Layout::new(start, erased.handle()).map_err(|e| refused(&e))?;
+    let laid = Layout::new(start, erased.handle()).map_err(|e| refused(&e))?;
+    let mut layout = if extras { laid.with_test_targets() } else { laid };
     for _ in 0..MOST_PASSES {
         let needs = match layout.pass().map_err(|e| refused(&e))? {
             Pass::Need(needs) => needs,
@@ -2827,10 +2979,71 @@ mod tests {
         });
     }
 
+    /// `--example` picks one of the package's examples, found by file (`examples/<name>.rs`) or
+    /// by an `[[example]]` table; with no `-p` it finds the one member holding it; both flags
+    /// together are refused, and a name no example has lists the examples there are.
+    #[test]
+    fn example_picks_among_a_packages_examples() {
+        let demo = package("demo");
+        let files = [("Cargo.toml", demo.as_str()), ("src/main.rs", "fn main() {}"), ("examples/basic.rs", "fn main() {}")];
+        assert_eq!(picked(&files, Select { example: Some("basic"), ..Select::NONE }), Ok(triple("demo", "Cargo.toml", "examples/basic.rs")));
+        assert_eq!(picked(&files, Select { package: Some("demo"), example: Some("basic"), ..Select::NONE }), Ok(triple("demo", "Cargo.toml", "examples/basic.rs")));
+        // An example is opt-in: with no flag the package's binary is still the program.
+        assert_eq!(picked(&files, Select::NONE), Ok(triple("demo", "Cargo.toml", "src/main.rs")));
+        // A name no example has: with no `-p`, no package's; with `-p`, that package's.
+        assert_eq!(
+            picked(&files, Select { example: Some("nope"), ..Select::NONE }),
+            Err(PickError::NoSuchExample { asked: owned("nope"), package: None, examples: strings(&["demo/basic"]) })
+        );
+        assert_eq!(
+            picked(&files, Select { package: Some("demo"), example: Some("nope"), ..Select::NONE }),
+            Err(PickError::NoSuchExample { asked: owned("nope"), package: Some(owned("demo")), examples: strings(&["demo/basic"]) })
+        );
+        assert_eq!(picked(&files, Select { bin: Some("demo"), example: Some("basic"), ..Select::NONE }), Err(PickError::BinAndExample));
+        // With no `-p`, the one member that has the example is the one.
+        let (app, tool) = (package("app"), package("tool"));
+        let members = "[workspace]\nmembers = [\"app\", \"tool\"]\n";
+        let one = [
+            ("Cargo.toml", members),
+            ("app/Cargo.toml", app.as_str()),
+            ("app/src/main.rs", "fn main() {}"),
+            ("app/examples/basic.rs", "fn main() {}"),
+            ("tool/Cargo.toml", tool.as_str()),
+            ("tool/src/main.rs", "fn main() {}"),
+        ];
+        assert_eq!(picked(&one, Select { example: Some("basic"), ..Select::NONE }), Ok(triple("app", "app/Cargo.toml", "app/examples/basic.rs")));
+        // Two members' examples of that name are refused by name.
+        let both = [
+            ("Cargo.toml", members),
+            ("app/Cargo.toml", app.as_str()),
+            ("app/examples/basic.rs", "fn main() {}"),
+            ("tool/Cargo.toml", tool.as_str()),
+            ("tool/examples/basic.rs", "fn main() {}"),
+        ];
+        assert_eq!(
+            picked(&both, Select { example: Some("basic"), ..Select::NONE }),
+            Err(PickError::ExampleInSeveral { asked: owned("basic"), packages: strings(&["app", "tool"]) })
+        );
+        // A written `[[example]]` table and a nested `examples/<name>/main.rs` are examples too.
+        let manifest = std::format!("{}\n[[example]]\nname = \"renamed\"\npath = \"examples/basic.rs\"\n", package("named"));
+        let listed = [
+            ("Cargo.toml", manifest.as_str()),
+            ("src/main.rs", "fn main() {}"),
+            ("examples/basic.rs", "fn main() {}"),
+            ("examples/nested/main.rs", "fn main() {}"),
+        ];
+        assert_eq!(picked(&listed, Select { example: Some("renamed"), ..Select::NONE }), Ok(triple("named", "Cargo.toml", "examples/basic.rs")));
+        assert_eq!(picked(&listed, Select { example: Some("nested"), ..Select::NONE }), Ok(triple("named", "Cargo.toml", "examples/nested/main.rs")));
+        // An example-only package (no binary) is still a program under `--example`.
+        let only = package("only");
+        let no_bin = [("Cargo.toml", only.as_str()), ("examples/basic.rs", "fn main() {}")];
+        assert_eq!(picked(&no_bin, Select { example: Some("basic"), ..Select::NONE }), Ok(triple("only", "Cargo.toml", "examples/basic.rs")));
+    }
+
     /// The program's own files are under its crate root's folder.
     #[test]
     fn the_programs_sources_are_its_roots_folder() {
-        let program = Program { package: "tempo", bin: "tempo", manifest: "bin/tempo/Cargo.toml", root: "bin/tempo/src/main.rs", edition: "2024" };
+        let program = Program { package: "tempo", kind: ProgramKind::Bin, target: "tempo", manifest: "bin/tempo/Cargo.toml", root: "bin/tempo/src/main.rs", edition: "2024" };
         assert_eq!((program.sources(), program.units()), ("bin/tempo/src/", Name::manifest(b"bin/tempo/Cargo.toml")));
     }
 
@@ -2989,7 +3202,7 @@ mod tests {
             // Multi-package `-p` with `--bin` resolves the unique matching binary across the selected set.
             let multi_bin = Select { bin: Some("a"), ..asked(&["a", "b"]) };
             let picked_bin = pick(cx, &root, multi_bin, cx.frame()).unwrap_or_else(|error| panic!("{error}"));
-            assert_eq!((picked_bin.package, picked_bin.bin), ("a", "a"));
+            assert_eq!((picked_bin.package, picked_bin.target), ("a", "a"));
             let missing_bin = Select { bin: Some("nope"), ..asked(&["a", "b"]) };
             refused_as(
                 pick(cx, &root, missing_bin, cx.frame()),
@@ -3209,7 +3422,7 @@ shared.workspace = true
             let picked = pick_with_manifest(cx, &located.root, Select::NONE, Some("apps/Cargo.toml"), cx.frame())
                 .unwrap_or_else(|e| panic!("{e}"));
             assert_eq!(
-                (picked.package, picked.bin, picked.manifest, picked.root),
+                (picked.package, picked.target, picked.manifest, picked.root),
                 ("demo", "demo", "apps/demo/Cargo.toml", "apps/demo/src/main.rs")
             );
 
@@ -3380,7 +3593,7 @@ inner = { path = \"../../../libs/inner\" }
         // `pick` also shares the exact same validated BPI1 index and hits!
         let picked_hit = pick(&cx, &root, Select { package: Some("alpha"), ..Select::NONE }, cx.frame()).expect("warm hit pick");
         let (h5, m5) = pkg_index_counts();
-        bstd::test::assert_eq!((picked_hit.package, picked_hit.bin, picked_hit.root), ("alpha", "alpha", "crates/a/src/main.rs"));
+        bstd::test::assert_eq!((picked_hit.package, picked_hit.target, picked_hit.root), ("alpha", "alpha", "crates/a/src/main.rs"));
         bstd::test::assert_eq!(h5 - h4, 1, "warm pick MUST hit BPI1 index");
         bstd::test::assert_eq!(m5 - m4, 0);
 

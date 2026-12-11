@@ -269,7 +269,7 @@ fn by_need_scope_defers_dependency_opens_and_matches_opened_answers() {
 }
 
 /// `MemberUnitIndex` uniquely maps target-side workspace-member units (`Lib`, `Test { bin: None }`,
-/// `Bin`, `Test { bin: Some }`, `IntegrationTest`) to their `CrateList` rows without touching
+/// `Bin`, `Test { bin: Some }`, `IntegrationTest`, `Example`) to their `CrateList` rows without touching
 /// `unit_map` or the filesystem, while refusing host units, build scripts, and any duplicated
 /// signature (triggering the `unit_map` fallback).
 #[test]
@@ -324,14 +324,23 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
         mk_unit(UnitKind::Lib, true, "pkg", "src/lib.rs", false),
         // 6: BuildScript (must never resolve as target-side)
         mk_unit(UnitKind::BuildScript, false, "build_script_build", "build.rs", false),
+        // 7: Example("basic") (examples/basic.rs, compiled as a program, not a test harness)
+        mk_unit(
+            UnitKind::Example(ExtraUnit { name: txt("basic"), harness: true, test: false, required_features: AVec::new_in(alloc) }),
+            false,
+            "basic",
+            "examples/basic.rs",
+            false,
+        ),
     ];
 
-    let rows: [(usize, super::MemberUnitSig<'_>); 5] = [
+    let rows: [(usize, super::MemberUnitSig<'_>); 6] = [
         (10, super::unit_member_sig(&units[0]).expect("lib sig")),
         (11, super::unit_member_sig(&units[1]).expect("lib test sig")),
         (12, super::unit_member_sig(&units[2]).expect("bin sig")),
         (13, super::unit_member_sig(&units[3]).expect("bin test sig")),
         (14, super::unit_member_sig(&units[4]).expect("it sig")),
+        (15, super::unit_member_sig(&units[7]).expect("example sig")),
     ];
     let index = super::MemberUnitIndex::build_from_rows(&units, rows, rows.len(), alloc);
     assert_eq!(index.resolve(&units[0]), Some(10), "Lib resolves cleanly");
@@ -341,6 +350,7 @@ fn member_unit_index_resolves_unique_targets_and_refuses_ambiguous_or_host() {
     assert_eq!(index.resolve(&units[4]), Some(14), "IntegrationTest resolves cleanly");
     assert_eq!(index.resolve(&units[5]), None, "for_host unit must not match target row");
     assert_eq!(index.resolve(&units[6]), None, "BuildScript must not match target row");
+    assert_eq!(index.resolve(&units[7]), Some(15), "Example resolves to its own row (run --example)");
 
     // Ambiguous crate-list rows (two rows sharing the same signature) must return None.
     let dup_rows = [

@@ -619,6 +619,9 @@ fn resolve_dynamic_need<'a>(
         "workspace-bin" => {
             resolve_workspace_bins(cx, fs, words, need.query, out, frame, alloc);
         }
+        "workspace-example" => {
+            resolve_workspace_examples(cx, fs, words, need.query, out, frame, alloc);
+        }
         "grant-shorthand" => {
             resolve_grant_shorthands(need.query, out, alloc);
         }
@@ -2067,5 +2070,127 @@ mod tests {
             "overlay entry missing:\n{}",
             stdout_of(&io_ov)
         );
+    }
+}
+
+
+/// The `[[example]]` names a manifest writes.
+fn extract_example_names<'t, 'a>(toml: &'t str, alloc: Alloc<'a>) -> OwnVec<&'t str, Alloc<'a>> {
+    let mut names = OwnVec::new_in(alloc);
+    let mut in_example = false;
+    for raw_line in toml.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') {
+            in_example = line.starts_with("[[example]]");
+            continue;
+        }
+        if !in_example {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=')
+            && key.trim() == "name"
+            && let Some(name) = parse_toml_quoted_value(val)
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// A package's example targets: the `[[example]]` names, `examples/<name>.rs` and
+/// `examples/<name>/main.rs`.
+fn scan_examples_in_dir<'a>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    prefix_dir: Option<&str>,
+    toml: &str,
+    query: &str,
+    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    alloc: Alloc<'a>,
+) {
+    for name in extract_example_names(toml, alloc) {
+        if name.starts_with(query)
+            && let Ok(cand) = Candidate::with_group_in(name, "example target", "examples", alloc)
+        {
+            push_unique_candidate(out, cand);
+        }
+    }
+
+    let examples_rel = match prefix_dir {
+        Some(dir) => {
+            let mut s = OwnString::from_str_in(dir, alloc);
+            s.push_str("/examples");
+            s
+        }
+        None => OwnString::from_str_in("examples", alloc),
+    };
+    if let Ok(examples_path) = Path::new(examples_rel.as_str())
+        && let Ok(Some(entries)) = root.entries(cx, &examples_path)
+    {
+        for i in 0..entries.len() {
+            let entry_name = entries.name(i);
+            match entries.kind(i) {
+                EntryKind::File => {
+                    if let Some(stem) = entry_name.strip_suffix(".rs")
+                        && stem.starts_with(query)
+                        && let Ok(cand) = Candidate::with_group_in(stem, "examples/ target", "examples", alloc)
+                    {
+                        push_unique_candidate(out, cand);
+                    }
+                }
+                EntryKind::Dir => {
+                    let mut sub_main = OwnString::from_str_in(examples_rel.as_str(), alloc);
+                    sub_main.push('/');
+                    sub_main.push_str(entry_name);
+                    sub_main.push_str("/main.rs");
+                    if let Ok(sub_main_path) = Path::new(sub_main.as_str())
+                        && matches!(root.stat(cx, &sub_main_path), Ok(Some(meta)) if !meta.dir)
+                        && entry_name.starts_with(query)
+                        && let Ok(cand) = Candidate::with_group_in(entry_name, "examples/ target", "examples", alloc)
+                    {
+                        push_unique_candidate(out, cand);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn resolve_workspace_examples<'a>(
+    cx: &Cx,
+    fs: &Fs,
+    words: &[&str],
+    query: &str,
+    out: &mut OwnVec<Candidate<Alloc<'a>>, Alloc<'a>>,
+    frame: &Frame,
+    alloc: Alloc<'a>,
+) {
+    let root = fs.root();
+    let Some(root_toml) = read_manifest_text(cx, &root, "Cargo.toml", frame, alloc) else {
+        return;
+    };
+    let selected_pkg = find_selected_package(words);
+    let (root_pkg, _) = extract_package_meta(root_toml.as_str());
+    if selected_pkg.is_none() || selected_pkg == root_pkg {
+        scan_examples_in_dir(cx, &root, None, root_toml.as_str(), query, out, alloc);
+    }
+    let member_dirs = collect_member_dirs(cx, &root, root_toml.as_str(), alloc);
+    for dir_name in member_dirs.as_slice() {
+        let mut manifest_path = OwnString::from_str_in(dir_name.as_str(), alloc);
+        manifest_path.push_str("/Cargo.toml");
+        let Some(toml) = read_manifest_text(cx, &root, manifest_path.as_str(), frame, alloc) else {
+            continue;
+        };
+        if let Some(wanted) = selected_pkg {
+            let (pkg_name, _) = extract_package_meta(toml.as_str());
+            if pkg_name != Some(wanted) {
+                continue;
+            }
+        }
+        scan_examples_in_dir(cx, &root, Some(dir_name.as_str()), toml.as_str(), query, out, alloc);
     }
 }
