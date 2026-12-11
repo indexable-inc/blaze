@@ -1030,6 +1030,31 @@ impl Code {
         macos::cover("mach_vm_map(over the run view)", exec_addr, at, len)?;
         macos::cover("mach_vm_map(over the write view)", write_addr, at, len)
     }
+
+    /// Unmaps both the run view (+ trailing data suffix) and the write view, returning all
+    /// virtual address space and physical pages to the OS.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
+    /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    pub(crate) unsafe fn release(self) {
+        let task = macos::task();
+        // SAFETY: `self.exec..self.exec + self.len + self.data` and `self.write..self.write + self.len`
+        // were allocated in `Code::map_with_data` and are exclusively owned by `self`; caller
+        // guarantees no thread can reference either view after this point.
+        unsafe {
+            let _ = macos::mach_vm_deallocate(
+                task,
+                self.exec.addr().get() as u64,
+                (self.len + self.data) as u64,
+            );
+            let _ = macos::mach_vm_deallocate(
+                task,
+                self.write.addr().get() as u64,
+                self.len as u64,
+            );
+        }
+    }
 }
 
 /// What AArch64 needs after a write and x86-64 does not (there, code that was never run is
@@ -1227,6 +1252,24 @@ impl Code {
         let mode = FallocateFlags::PUNCH_HOLE | FallocateFlags::KEEP_SIZE;
         fallocate(self.fd.fd(), mode, at_u64, len_u64)
             .map_err(|err| SysError { call: "fallocate(PUNCH_HOLE)", errno: err.raw().into(), at, len })
+    }
+
+    /// Unmaps both the run view (+ trailing data suffix) and the write view, and closes the
+    /// backing `memfd` descriptor.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
+    /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    pub(crate) unsafe fn release(self) {
+        use blaze_sys::linux::munmap;
+
+        // SAFETY: `self.exec` (`len + data`) and `self.write` (`len`) came from `mmap` in
+        // `Code::map_with_data`, owned exclusively by `self`; `self.fd` (`OwnedFd`) closes on drop.
+        unsafe {
+            let _ = munmap(self.exec, self.len + self.data);
+            let _ = munmap(self.write, self.len);
+        }
+        drop(self.fd);
     }
 }
 
@@ -1498,6 +1541,28 @@ impl Code {
         })?;
         Ok(())
     }
+
+    /// Unmaps both code views and closes the backing anonymous section handle.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
+    /// live pointers into this mapping (`EmbeddedRuntime::drop` after settling all epochs).
+    pub(crate) unsafe fn release(self) {
+        use blaze_sys::windows::foundation::close_handle;
+        use blaze_sys::windows::memory::{MemFree, unmap_view, virtual_free};
+
+        // SAFETY: `self.write`, `self.exec`, and `self.section` were created in `map_with_data`
+        // and belong exclusively to `self`; caller guarantees no thread references them.
+        unsafe {
+            let _ = unmap_view(self.write.cast());
+            let _ = unmap_view(self.exec.cast());
+            if self.data > 0 {
+                let data_ptr = self.exec.add(self.len).cast();
+                let _ = virtual_free(data_ptr, MemFree::Release);
+            }
+            let _ = close_handle(self.section);
+        }
+    }
 }
 
 /// The calling thread's stack: its low and its high end.
@@ -1676,6 +1741,50 @@ impl Data {
         let dst = unsafe { core::slice::from_raw_parts_mut(dst_ptr.as_ptr(), bytes.len()) };
         dst.copy_from_slice(bytes);
         Ok(())
+    }
+
+    /// Adds `delta` (wrapping) to the little-endian 64-bit word at byte offset `offset` within
+    /// the reserved prefix of this data mapping (used during `BZBI01` load-time rebasing before
+    /// any guest thread executes).
+    pub(crate) fn add_u64_le(&mut self, offset: usize, delta: u64) -> Result<(), SysError> {
+        if offset.checked_add(8).is_none_or(|end| end > self.end) {
+            return Err(SysError {
+                call: "rebasing the program's data",
+                errno: Errno::Fault.raw().into(),
+                at: offset,
+                len: 8,
+            });
+        }
+        // SAFETY: `offset + 8 <= self.end <= self.len` (checked above), exclusively owned by
+        // `&mut self` before any guest code reads it.
+        unsafe {
+            let ptr = self.base.add(offset).as_ptr();
+            let mut raw = [0u8; 8];
+            core::ptr::copy_nonoverlapping(ptr, raw.as_mut_ptr(), 8);
+            let updated = u64::from_le_bytes(raw).wrapping_add(delta).to_le_bytes();
+            core::ptr::copy_nonoverlapping(updated.as_ptr(), ptr, 8);
+        }
+        Ok(())
+    }
+
+    /// Unmaps the entire data reservation back to the OS.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread holds live pointers into this data mapping.
+    pub(crate) unsafe fn release(self) {
+        #[cfg(unix)]
+        // SAFETY: `self.base..self.base + self.len` came from `mmap` in `Data::map` and belongs
+        // exclusively to `self`.
+        let _ = unsafe { blaze_sys::posix::io::munmap(self.base, self.len) };
+        #[cfg(windows)]
+        // SAFETY: `self.base` came from `VirtualAlloc(MEM_RESERVE)` in `Data::map` and belongs
+        // exclusively to `self`.
+        let _ = unsafe {
+            blaze_sys::windows::memory::virtual_free(
+                self.base.cast(),
+                blaze_sys::windows::memory::MemFree::Release,
+            )
+        };
     }
 }
 

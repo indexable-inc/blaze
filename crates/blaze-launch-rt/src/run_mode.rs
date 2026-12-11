@@ -6135,29 +6135,26 @@ fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'
 /// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
 mod boot_image_rt {
     use super::*;
+    use crate::bzbi::{
+        self, BzbiError, BzbiView, FIX_ROW_LEN, FLAG_HAS_TLS, HEADER_LEN, NONE_U32,
+        OBSERVE_VENEERS_BYTES, OUTSIDE_ROW_LEN, SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT,
+        SLOT_FLAGS_KNOWN, SLOT_ROW_LEN, STATIC_ROW_LEN, TLS_VAR_ROW_LEN, UNWIND_ROW_LEN,
+    };
 
-    const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
-    const VERSION: u32 = 2;
-    const HEADER_LEN: usize = 224;
-    const NONE_U32: u32 = u32::MAX;
-    const FLAG_HAS_TLS: u32 = 1 << 0;
-    const FLAG_CLOSED_PREFIX: u32 = 1 << 1;
-    const FLAG_OPT_PROMOTED: u32 = 1 << 2;
-    const SLOT_FLAG_OPT: u32 = 1 << 0;
-    const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
-    const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
-
-    const MOST_OUTSIDE_TEXT: usize = 4 << 20;
-    const MOST_FIXES: usize = 1 << 22;
-    const MOST_UNWIND_SPANS: usize = 1 << 20;
-
-    const SLOT_ROW_LEN: usize = 88;
-    const STATIC_ROW_LEN: usize = 48;
-    const OUTSIDE_ROW_LEN: usize = 44;
-    const TLS_VAR_ROW_LEN: usize = 48;
-    const FIX_ROW_LEN: usize = 12;
-    const UNWIND_ROW_LEN: usize = 24;
-    const OBSERVE_VENEERS_BYTES: usize = 3 * 16;
+    fn map_bzbi_err(why: BzbiError) -> RunModeError {
+        let msg = match why {
+            BzbiError::Oversized { .. } | BzbiError::Short { .. } => "BZBI01 image length out of bounds",
+            BzbiError::BadMagic { .. } => "bad BZBI01 magic",
+            BzbiError::BadVersion { .. } => "unsupported BZBI01 version",
+            BzbiError::BadFlags { .. } => "unknown BZBI01 header flags",
+            BzbiError::DigestMismatch => "BZBI01 content digest mismatch",
+            BzbiError::InvalidGeometry { what }
+            | BzbiError::Overflow { what }
+            | BzbiError::LimitExceeded { what, .. }
+            | BzbiError::BadSection { what } => what,
+        };
+        RunModeError::BootImage { why: msg }
+    }
 
     /// RAII guard for the read-only `mmap` (Unix) or buffered read (Windows) of a `.bzbi` file.
     #[cfg(unix)]
@@ -6287,24 +6284,7 @@ mod boot_image_rt {
     }
 
     pub(super) fn image_header(bytes: &[u8]) -> Result<(u32, CodeSymbol), RunModeError> {
-        if bytes.len() < HEADER_LEN || bytes.len() > MOST_BOOT_IMAGE_BYTES {
-            return Err(err("image length out of bounds"));
-        }
-        if bytes[..8] != MAGIC {
-            return Err(err("bad BZBI01 magic"));
-        }
-        if read_u32(bytes, 8)? != VERSION {
-            return Err(err("unsupported BZBI01 version"));
-        }
-        let flags = read_u32(bytes, 12)?;
-        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG
-            | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG
-            | blaze_launch::BUNDLE_HOT_IMAGE_FLAG;
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0 {
-            return Err(err("unknown BZBI01 header flags"));
-        }
-        let mut entry = [0; 32];
-        entry.copy_from_slice(&bytes[48..80]);
+        let (flags, entry) = bzbi::image_header(bytes).map_err(map_bzbi_err)?;
         Ok((flags, CodeSymbol(entry)))
     }
 
@@ -6314,45 +6294,19 @@ mod boot_image_rt {
         page_size: usize,
         layout: &Layout,
     ) -> Result<ParsedImage<'b>, RunModeError> {
-        let (flags, entry) = image_header(bytes)?;
-        if entry != expected_entry {
+        let view = BzbiView::read(bytes).map_err(map_bzbi_err)?;
+        let h = view.header;
+        if h.entry_symbol != expected_entry.0 {
             return Err(err("entry symbol does not match BLAZE_LAUNCH_ENTRY"));
         }
-        let img_page = usize::try_from(read_u32(bytes, 80)?).map_err(|_| err("page_size overflow"))?;
-        let area_start = usize::try_from(read_u32(bytes, 84)?).map_err(|_| err("area_start overflow"))?;
-        let personality_slot = read_u32(bytes, 88)?;
-        let tls_ender_slot = read_u32(bytes, 92)?;
-        let tls_desc_static_index = read_u32(bytes, 96)?;
-        let tls_desc_area_off = usize::try_from(read_u32(bytes, 100)?).map_err(|_| err("tls_desc_area_off overflow"))?;
-        let code_exec_len = usize::try_from(read_u32(bytes, 104)?).map_err(|_| err("code_exec_len overflow"))?;
-        let area_bytes_len = usize::try_from(read_u32(bytes, 108)?).map_err(|_| err("area_bytes_len overflow"))?;
-        let area_reserved_len = usize::try_from(read_u32(bytes, 112)?).map_err(|_| err("area_reserved_len overflow"))?;
-        let data_bytes_len = usize::try_from(read_u32(bytes, 116)?).map_err(|_| err("data_bytes_len overflow"))?;
-        let data_reserved_len = usize::try_from(read_u32(bytes, 120)?).map_err(|_| err("data_reserved_len overflow"))?;
-        let slot_count = usize::try_from(read_u32(bytes, 124)?).map_err(|_| err("slot_count overflow"))?;
-        let static_count = usize::try_from(read_u32(bytes, 128)?).map_err(|_| err("static_count overflow"))?;
-        let outside_count = usize::try_from(read_u32(bytes, 132)?).map_err(|_| err("outside_count overflow"))?;
-        let outside_text_len = usize::try_from(read_u32(bytes, 136)?).map_err(|_| err("outside_text_len overflow"))?;
-        let tls_var_count = usize::try_from(read_u32(bytes, 140)?).map_err(|_| err("tls_var_count overflow"))?;
-        let fix_count = usize::try_from(read_u32(bytes, 144)?).map_err(|_| err("fix_count overflow"))?;
-        let unwind_count = usize::try_from(read_u32(bytes, 148)?).map_err(|_| err("unwind_count overflow"))?;
-
-        let words = usize::try_from(read_u32(bytes, 152)?).map_err(|_| err("words overflow"))?;
-        let address_words = usize::try_from(read_u32(bytes, 156)?).map_err(|_| err("address_words overflow"))?;
-        let outside = usize::try_from(read_u32(bytes, 160)?).map_err(|_| err("outside overflow"))?;
-        let statics = usize::try_from(read_u32(bytes, 164)?).map_err(|_| err("statics overflow"))?;
-        let stubs = usize::try_from(read_u32(bytes, 168)?).map_err(|_| err("stubs overflow"))?;
-        let thunks = usize::try_from(read_u32(bytes, 172)?).map_err(|_| err("thunks overflow"))?;
-        let opt_slot_count = read_u32(bytes, 176)?;
-        if read_u32(bytes, 180)? != 0 || bytes[216..224] != [0u8; 8] {
-            return Err(err("non-zero reserved BZBI01 header bytes"));
-        }
-        if usize::try_from(opt_slot_count).unwrap_or(usize::MAX) > slot_count {
-            return Err(err("opt_slot_count exceeds slot_count"));
-        }
-        if ((flags & FLAG_OPT_PROMOTED) != 0) != (opt_slot_count > 0) {
-            return Err(err("FLAG_OPT_PROMOTED disagrees with opt_slot_count"));
-        }
+        let img_page = usize::try_from(h.geometry.page_size).map_err(|_| err("page_size overflow"))?;
+        let area_start = usize::try_from(h.geometry.area_start).map_err(|_| err("area_start overflow"))?;
+        let words = usize::try_from(h.geometry.words).map_err(|_| err("words overflow"))?;
+        let address_words = usize::try_from(h.geometry.address_words).map_err(|_| err("address_words overflow"))?;
+        let outside = usize::try_from(h.geometry.outside).map_err(|_| err("outside overflow"))?;
+        let statics = usize::try_from(h.geometry.statics).map_err(|_| err("statics overflow"))?;
+        let stubs = usize::try_from(h.geometry.stubs).map_err(|_| err("stubs overflow"))?;
+        let thunks = usize::try_from(h.geometry.thunks).map_err(|_| err("thunks overflow"))?;
 
         let expected_area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
         if img_page != page_size
@@ -6367,93 +6321,35 @@ mod boot_image_rt {
             return Err(err("image geometry does not match launcher reservation layout"));
         }
 
-        let max_slots = usize::try_from(MOST_SLOTS).unwrap_or(0);
-        let max_statics = usize::try_from(MOST_STATICS).unwrap_or(0);
-        let max_outside = usize::try_from(MOST_OUTSIDE).unwrap_or(0);
-        let max_tls = usize::try_from(blaze_code::tls::CAP).unwrap_or(0);
-        if slot_count == 0
-            || slot_count > max_slots
-            || static_count > max_statics
-            || outside_count > max_outside
-            || outside_text_len > MOST_OUTSIDE_TEXT
-            || tls_var_count > max_tls
-            || fix_count > MOST_FIXES
-            || unwind_count > MOST_UNWIND_SPANS
-        {
-            return Err(err("section count exceeds launcher bounds"));
-        }
-        if code_exec_len > area_bytes_len || area_bytes_len > area_reserved_len {
-            return Err(err("invalid area length ordering"));
-        }
+        let area_reserved_len = usize::try_from(h.area_reserved_len).map_err(|_| err("area_reserved_len overflow"))?;
+        let data_reserved_len = usize::try_from(h.data_reserved_len).map_err(|_| err("data_reserved_len overflow"))?;
         if area_start.checked_add(area_reserved_len).is_none_or(|end| end > layout.hot) {
             return Err(err("image area exceeds code reservation"));
         }
-        if data_bytes_len > data_reserved_len || data_reserved_len > DATA_BYTES {
+        if data_reserved_len > DATA_BYTES {
             return Err(err("image data exceeds data reservation"));
-        }
-        if personality_slot != NONE_U32 && usize::try_from(personality_slot).unwrap_or(usize::MAX) >= slot_count {
-            return Err(err("personality_slot out of range"));
-        }
-        let has_tls = (flags & FLAG_HAS_TLS) != 0;
-        if has_tls {
-            if usize::try_from(tls_ender_slot).unwrap_or(usize::MAX) >= slot_count
-                || static_count == 0
-                || usize::try_from(tls_desc_static_index).unwrap_or(usize::MAX) != static_count - 1
-                || tls_desc_area_off < area_bytes_len
-                || !tls_desc_area_off.is_multiple_of(16)
-            {
-                return Err(err("invalid TLS metadata in BZBI01 header"));
-            }
-        } else if tls_ender_slot != NONE_U32 || tls_desc_static_index != NONE_U32 || tls_var_count != 0 {
-            return Err(err("TLS fields set without FLAG_HAS_TLS"));
-        }
-
-        let mut cursor = HEADER_LEN;
-        let take_padded = |cur: &mut usize, raw_len: usize| -> Result<&'b [u8], RunModeError> {
-            let end = cur.checked_add(raw_len).ok_or_else(|| err("section offset overflow"))?;
-            let padded = end.checked_next_multiple_of(8).ok_or_else(|| err("section padding overflow"))?;
-            let pad = bytes.get(end..padded).ok_or_else(|| err("truncated BZBI01 section"))?;
-            if pad.iter().any(|&b| b != 0) {
-                return Err(err("non-zero BZBI01 alignment padding"));
-            }
-            let slice = bytes.get(*cur..end).ok_or_else(|| err("truncated BZBI01 section"))?;
-            *cur = padded;
-            Ok(slice)
-        };
-
-        let area_bytes = take_padded(&mut cursor, area_bytes_len)?;
-        let data_bytes = take_padded(&mut cursor, data_bytes_len)?;
-        let slots = take_padded(&mut cursor, slot_count.checked_mul(SLOT_ROW_LEN).ok_or_else(|| err("slots size overflow"))?)?;
-        let statics_sec = take_padded(&mut cursor, static_count.checked_mul(STATIC_ROW_LEN).ok_or_else(|| err("statics size overflow"))?)?;
-        let outside_sec = take_padded(&mut cursor, outside_count.checked_mul(OUTSIDE_ROW_LEN).ok_or_else(|| err("outside size overflow"))?)?;
-        let outside_text = take_padded(&mut cursor, outside_text_len)?;
-        let tls_vars = take_padded(&mut cursor, tls_var_count.checked_mul(TLS_VAR_ROW_LEN).ok_or_else(|| err("tls_vars size overflow"))?)?;
-        let fixes = take_padded(&mut cursor, fix_count.checked_mul(FIX_ROW_LEN).ok_or_else(|| err("fixes size overflow"))?)?;
-        let unwind_spans = take_padded(&mut cursor, unwind_count.checked_mul(UNWIND_ROW_LEN).ok_or_else(|| err("unwind size overflow"))?)?;
-        if cursor != bytes.len() {
-            return Err(err("trailing bytes after final BZBI01 section"));
         }
 
         Ok(ParsedImage {
-            flags,
-            opt_slot_count,
+            flags: h.flags,
+            opt_slot_count: h.opt_slot_count,
             area_start,
-            personality_slot,
-            tls_ender_slot,
-            tls_desc_static_index,
-            tls_desc_area_off,
-            code_exec_len,
+            personality_slot: h.personality_slot,
+            tls_ender_slot: h.tls_ender_slot,
+            tls_desc_static_index: h.tls_desc_static_index,
+            tls_desc_area_off: usize::try_from(h.tls_desc_area_off).map_err(|_| err("tls_desc_area_off overflow"))?,
+            code_exec_len: usize::try_from(h.code_exec_len).map_err(|_| err("code_exec_len overflow"))?,
             area_reserved_len,
             data_reserved_len,
-            area_bytes,
-            data_bytes,
-            slots,
-            statics: statics_sec,
-            outside: outside_sec,
-            outside_text,
-            tls_vars,
-            fixes,
-            unwind_spans,
+            area_bytes: view.area_bytes(),
+            data_bytes: view.data_bytes(),
+            slots: view.slots_bytes(),
+            statics: view.statics_bytes(),
+            outside: view.outside_bytes(),
+            outside_text: view.outside_text_bytes(),
+            tls_vars: view.tls_vars_bytes(),
+            fixes: view.fixes_bytes(),
+            unwind_spans: view.unwind_spans_bytes(),
         })
     }
 
