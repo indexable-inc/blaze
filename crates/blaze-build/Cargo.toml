@@ -25,9 +25,9 @@ blaze-lir.workspace = true
 # `Alloc`: the allocator `Checked` is in.
 blaze-own.workspace = true
 # `Refusal`: a borrow AIR lowering error when building a coroutine's state recipe.
-blaze-borrow.workspace = true
+blaze-borrow = { workspace = true, optional = true }
 # `ContentId` and `Hasher`: an instance's key.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # Shared `SCHEMA_DOMAIN`, `FIELD_ID_DOMAIN`, and `FN_SIG_DOMAIN` for hot-reload state & signature hashes.
 blaze-format-core.workspace = true
 # `tls`: the thread-local descriptor, row and table forms (one home with the emitter and the
@@ -39,6 +39,9 @@ blaze-emit = { workspace = true, optional = true }
 blaze-launch-rt = { workspace = true, optional = true }
 
 [features]
+default = []
+borrow = ["dep:blaze-borrow"]
+regex = ["blaze-typeck/regex"]
 testing = ["dep:blaze-emit", "dep:blaze-launch-rt"]
 
 [dev-dependencies]

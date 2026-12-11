@@ -27,6 +27,7 @@ pub mod blocks;
 pub mod call_refusal;
 pub mod expanded_blocks;
 pub mod expansion_origins;
+#[cfg(feature = "records")]
 pub mod expansion_records;
 pub mod nested_input;
 pub mod crate_roots;
@@ -45,6 +46,7 @@ pub mod main_call;
 pub mod macro_effect;
 pub mod surface;
 // D189 step 4: a body's block scopes solved as the body's own.
+#[cfg(feature = "records")]
 pub mod body_scope;
 /// Macro names and prepared definitions for expanding ZIR bodies.
 pub mod body_macros;
@@ -55,10 +57,12 @@ pub mod left_reads;
 // The library features a toolchain crate declares for one cfg (the build-script probe's E0635).
 pub mod lib_features;
 pub mod included;
+#[cfg(feature = "records")]
 pub mod items_record;
 // D116: names at module grain (tables of links, `Imports`, their part reads and the hop walk).
 pub mod links;
 pub mod names;
+#[cfg(feature = "records")]
 pub mod names_cells;
 pub mod names_record;
 pub mod package_path;
@@ -68,6 +72,7 @@ pub mod refused;
 pub mod resolve;
 mod scope;
 pub mod scope_record;
+pub(crate) mod sync_shim;
 pub mod task;
 pub mod tests_record;
 pub mod tree_record;

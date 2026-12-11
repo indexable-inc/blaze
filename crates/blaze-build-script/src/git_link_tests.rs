@@ -8,7 +8,7 @@
 //! Each test passes as `test git_link_tests::<name> ... ok`. Without the link comparison (the
 //! old `SymlinkNotBuilt` refusal) the first fails with that refusal at its `unwrap`.
 
-use blaze_git_fetch::{Kind, Oid};
+use blaze_git_fetch::{Kind, Oid, oid_of};
 use blaze_own::{AString, AVec, Alloc};
 use crate::git::{FileKind, FileStat, GitFiles, LinkUnread, Refused};
 use crate::git_objects::status;
@@ -73,7 +73,7 @@ impl<'a> Served<'a> {
             for field in [NODE_TIME as u32, 0, NODE_TIME as u32, 0, 0, at as u32 + 1, mode, 0, 0, size] {
                 index.extend_from_slice(&field.to_be_bytes());
             }
-            index.extend_from_slice(&Oid::of(Kind::Blob, node.blob()).0);
+            index.extend_from_slice(&oid_of(Kind::Blob, node.blob()).0);
             index.extend_from_slice(&(path.len() as u16).to_be_bytes());
             index.extend_from_slice(path.as_bytes());
             let length = index.len() - start;

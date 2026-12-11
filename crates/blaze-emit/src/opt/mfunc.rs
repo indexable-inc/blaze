@@ -3257,12 +3257,17 @@ pub(crate) fn mencode_preverified<'a>(
     func: &MFunc<'a>,
     alloc: Alloc<'a>,
 ) -> Result<EncodedMFunc<'a>, MEncodeError> {
-    mencode_preverified_with_metering(func, None, alloc)
+    mencode_preverified_with_metering(
+        func,
+        #[cfg(feature = "sfi")]
+        None,
+        alloc,
+    )
 }
 
 pub(super) fn mencode_preverified_with_metering<'a>(
     func: &MFunc<'a>,
-    metering: Option<super::sfi_meter::Metering>,
+    #[cfg(feature = "sfi")] metering: Option<super::sfi_meter::Metering>,
     alloc: Alloc<'a>,
 ) -> Result<EncodedMFunc<'a>, MEncodeError> {
     if func.is_ssa {
@@ -3619,7 +3624,7 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         }
     }
 
-    let mut encoded = EncodedMFunc {
+    let encoded = EncodedMFunc {
         words,
         block_word_off,
         reloc_byte_offs,
@@ -3628,8 +3633,11 @@ pub(super) fn mencode_preverified_with_metering<'a>(
         table_adr_word_idxs,
         relaxed_branches,
     };
+    #[cfg(feature = "sfi")]
     if let Some(metering) = metering {
+        let mut encoded = encoded;
         super::sfi_meter::insert(&mut encoded, &func.ops, inst_word_off, metering, alloc)?;
+        return Ok(encoded);
     }
     Ok(encoded)
 }

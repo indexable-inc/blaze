@@ -35,9 +35,9 @@ required-features = ["jit-runner"]
 [dependencies]
 blaze-c = { workspace = true, optional = true }
 blaze-c-front = { workspace = true, optional = true }
-blaze-emit = { workspace = true, optional = true }
+blaze-emit = { path = "../blaze-emit", default-features = false, optional = true }
 blaze-format.workspace = true
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 blaze-launch-rt = { workspace = true, optional = true }
 blaze-lir.workspace = true
 blaze-own = { workspace = true, features = ["std"] }

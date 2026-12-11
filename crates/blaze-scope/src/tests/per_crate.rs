@@ -473,6 +473,7 @@ fn a_mod_in_an_included_file_is_found_from_the_included_file_s_folder() {
 /// "Concatenates literals into a static string slice"; `env!` "Inspects an environment
 /// variable at compile time". The file comes from the build script's output record.
 #[test]
+#[cfg(feature = "build-script")]
 fn an_include_of_a_concat_of_env_out_dir_reads_the_build_script_s_file() {
     static SERDE: Texts = Texts(&[
         &[(

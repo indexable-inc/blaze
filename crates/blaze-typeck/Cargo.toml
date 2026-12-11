@@ -24,13 +24,13 @@ blaze-air = { path = "../blaze-air", default-features = false }
 blaze-own.workspace = true
 # `HashMap` and `ByHash`: the one hash table (rule 30). By path, not the workspace entry, which
 # turns on the `serde` and `shared` adapters and with them crates from outside the workspace.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # The real type context (`infer`): blaze-ty's arena and inference tables, blaze-solve's solver
 # over them, and `ItemKey`, the arena's item column.
 blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 blaze-comptime = { path = "../blaze-comptime", default-features = false }
 blaze-zir.workspace = true
 blaze-surface.workspace = true
@@ -38,7 +38,7 @@ blaze-format-core.workspace = true
 blaze-machine = { workspace = true, optional = true }
 blaze-formal = { workspace = true, optional = true }
 blaze-lint-defs = { workspace = true, optional = true }
-blaze-regex.workspace = true
+blaze-regex = { workspace = true, optional = true }
 edition.workspace = true
 
 [features]
@@ -52,14 +52,15 @@ contracts = ["dep:blaze-formal"]
 machine-check = ["dep:blaze-machine"]
 # Late typed lint dispatch (`check_with_typed_lints`, `ActiveLintMask`, `blaze-lint-defs`).
 typed-lints = ["dep:blaze-lint-defs"]
+regex = ["dep:blaze-regex"]
 # `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap
 # `blaze_own::testing::heap()`) for `examples/cost.rs`; always on under `cfg(test)`.
 testing = ["blaze-own/testing"]
 
 [dev-dependencies]
 blaze-expand.workspace = true
-# Itself with `testing`, so `examples/cost.rs` builds under a plain `--example cost`.
-blaze-typeck = { workspace = true, features = ["testing"] }
+# Itself with fixtures for `examples/cost.rs` and DFA analysis for the regex tests.
+blaze-typeck = { workspace = true, features = ["testing", "regex"] }
 # `check`, `control`: the properties of typeck.md, "Proof".
 blaze-sim.workspace = true
 # `testing::heap()`/`TestHeap`: the tests' allocator; `testing::Counting`: the overlay's cost test.

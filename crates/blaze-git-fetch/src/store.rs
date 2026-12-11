@@ -25,7 +25,7 @@ use blaze_deflate::ZlibDecoder;
 use blaze_own::{BTreeSet, Vec};
 
 use crate::{
-    oid::{Kind, Oid},
+    oid::{Kind, Oid, oid_of},
     pack::{self, PackWhy},
 };
 
@@ -596,7 +596,7 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
                 Base::Whole(kind) => {
                     inflate_entry(&window, &head, self.limits.most_object, out).map_err(|why| (cur_at, why))?;
                     if !top_charged {
-                        let base_oid = if chain.is_empty() { *oid } else { Oid::of(kind, out) };
+                        let base_oid = if chain.is_empty() { *oid } else { oid_of(kind, out) };
                         self.charge_once(base_oid, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
                     }
                     break kind;
@@ -654,11 +654,11 @@ impl<'i, A: Allocator + Copy> ObjectDb<'i, A> {
             apply_delta(out, &delta, self.limits.most_object, &mut next).map_err(|why| (delta_at, why))?;
             core::mem::swap(out, &mut next);
             if !top_charged {
-                let step_oid = if chain.is_empty() { *oid } else { Oid::of(kind, out) };
+                let step_oid = if chain.is_empty() { *oid } else { oid_of(kind, out) };
                 self.charge_once(step_oid, u64::try_from(out.len()).unwrap_or(u64::MAX))?;
             }
         }
-        if Oid::of(kind, out) != *oid {
+        if oid_of(kind, out) != *oid {
             return Err((0, StoreWhy::Id { want: *oid }));
         }
         Ok(kind)

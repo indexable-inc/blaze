@@ -2,7 +2,7 @@
 //! group's close found once, and the parser's words of every token made once a call, so a
 //! fragment's parse reads a slice of them.
 
-use blaze_mem::frame::Frame;
+use crate::frame::Frame;
 use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
@@ -698,7 +698,7 @@ mod tests {
         let program = super::super::compile(&def).expect("the rules compile");
         let site = CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) };
         let call = Call::fn_like(&input, site);
-        blaze_mem::frame::task(blaze_mem::Tag::Expand, |frame| {
+        crate::frame::task(crate::frame::Tag::Expand, |frame| {
             let mut engine = Engine::new_in(&program, Def::of(&def), frame);
             let mut view = View::new_in(&call, Style::FnLike, frame);
             let top = view.top();

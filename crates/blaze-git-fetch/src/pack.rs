@@ -37,7 +37,7 @@ use blaze_own::{
 };
 
 use crate::{
-    oid::{Kind, Oid},
+    oid::{Kind, Oid, oid_of},
     plant::GitFetchPlant,
 };
 
@@ -341,7 +341,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
                     if total > limits.most_total {
                         return Err(refuse(PackWhy::TotalOver { most: limits.most_total }));
                     }
-                    (Some(kind), raw, Oid::of(kind, &self.now))
+                    (Some(kind), raw, oid_of(kind, &self.now))
                 }
                 Base::Ofs | Base::Ref(_) => {
                     let mut p = 0;
@@ -399,7 +399,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
                 let kind = base_entry.kind.expect("a resolved base");
                 let entry = &mut self.entries[index];
                 entry.kind = Some(kind);
-                entry.oid = Oid::of(kind, &self.now);
+                entry.oid = oid_of(kind, &self.now);
                 entry.depth = depth;
                 left -= 1;
             }
@@ -576,7 +576,7 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
             }
         }
         let kind = entry.kind.expect("only resolved entries are found");
-        if Oid::of(kind, out) != entry.oid {
+        if oid_of(kind, out) != entry.oid {
             return Err(refuse(PackWhy::Id { want: entry.oid }));
         }
         Ok(())

@@ -28,7 +28,7 @@ use core::convert::Infallible;
 use core::fmt::{self, Write as _};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use blaze_lock::{Lock, ReadLock};
+use crate::sync_shim::{Lock, ReadLock};
 
 use blaze_expand::{
     BuiltinAttr, BuiltinDerive, Call, CallSite, Ctx, DefAt, ItemAttrs, ItemAttrsError, NextAttr, DefSite, Delim, Diagnostic, ExpandCx, ExpandError, Expanded,
@@ -48,6 +48,7 @@ use blaze_surface::{
     DeclsBuilder, Def, DefKind, Edition, ExternCrateDecl, ExternTarget, ItemIndex, MacroShapes, ModuleDeclsView,
     ModuleInfo, Namespace, Origin, Rename, ScopeBuilder, SurfaceError, Visibility, WrittenVis,
 };
+#[cfg(feature = "build-script")]
 use blaze_build_script::{cx::ScriptCx, outputs::OutputsRef};
 use blaze_unit_graph::Implicit;
 use blaze_zir::{Extensions, RenderedItems, ZirSlab};
@@ -297,6 +298,7 @@ pub struct CrateInput<'a> {
     pub cfg: &'a [(&'a str, Option<&'a str>)],
     /// Its build script's outputs, read in place from the script's record, when it has a
     /// script: `env!`/`include!` of `OUT_DIR` read them (their cfgs are already in `cfg`).
+    #[cfg(feature = "build-script")]
     pub script: Option<OutputsRef<'a>>,
 }
 
@@ -590,7 +592,7 @@ impl<'a> ExpansionText<'a> {
     /// The text with its column opened once (the field's docs).
     pub fn new(text: &'a str, outline: Outline<'a>, origins: Result<&'a [u8], crate::expansion_origins::OriginsError>) -> ExpansionText<'a> {
         let column = crate::crate_roots::column_in(&origins);
-        let contents = DigestedText { text, id: crate::items_record::expansion_id(text) };
+        let contents = DigestedText { text, id: crate::expansions::expansion_id(text) };
         ExpansionText { contents, outline, origins, column }
     }
 }
@@ -1698,6 +1700,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     opts: ResolveOpts<'a>,
     bump: Bump<'a>,
 ) -> Result<CrateNames<'a>, NamesError<'a>> {
+    #[cfg(not(feature = "parallel"))]
+    let opts = ResolveOpts { parallel_bump: None, par_workers: 1, ..opts };
     let alloc = bump.alloc();
     // The crate's index for `sources`: its graph id in a whole-set call, the caller's index
     // in a per-crate one ([`crate::crate_scope::resolve_crate`]).
@@ -1800,10 +1804,12 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             edition,
             defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
             shown_from: input.shown_from,
+            #[cfg(feature = "build-script")]
             script: input.script,
             cfg: &cfg,
             tree: &tree,
             tables: &base_tables,
+            #[cfg(feature = "records")]
             record_macros: None,
             decls: &decls,
             root: &crate_root_record,
@@ -2076,10 +2082,13 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             alloc,
         }
     };
+    #[cfg(feature = "build-script")]
     let values = match input.script {
         Some(out) => crate::attr_values::value_rows(&names, built, &cuts, &|site: &crate::attr_values::ValueSite<'a>| ScriptCx { inner: host_of(site), out }, bump),
         None => crate::attr_values::value_rows(&names, built, &cuts, &host_of, bump),
     };
+    #[cfg(not(feature = "build-script"))]
+    let values = crate::attr_values::value_rows(&names, built, &cuts, &host_of, bump);
     names.values = values;
     Ok(names)
 }
@@ -2137,8 +2146,10 @@ pub enum BodySolveError<'a> {
     /// The cell core wrote no scopes for the body's blocks.
     Cells { body: ItemKey, error: crate::cells::Unwritten },
     /// Reading the crate's `ItemsRecord` failed while solving from persisted records (D189).
+    #[cfg(feature = "records")]
     Items { body: ItemKey, error: crate::items_record::ItemsRecordError },
     /// The held body's owning file or expansion text was absent or out of bounds (D189).
+    #[cfg(feature = "records")]
     HeldBodySource { body: ItemKey, why: &'static str },
 }
 
@@ -2148,7 +2159,9 @@ impl fmt::Display for BodySolveError<'_> {
             BodySolveError::TreeRecord { body, error } => write!(f, "body {body:?}: the crate's module tree record: {error:?}"),
             BodySolveError::ProcExports { body, krate, why } => write!(f, "body {body:?}: crate `{krate}`: its proc-macro module exports could not be read: {why}"),
             BodySolveError::Cells { body, error } => write!(f, "body {body:?}: its blocks: {error}"),
+            #[cfg(feature = "records")]
             BodySolveError::Items { body, error } => write!(f, "body {body:?}: the crate's items record: {error:?}"),
+            #[cfg(feature = "records")]
             BodySolveError::HeldBodySource { body, why } => write!(f, "body {body:?}: held body source unavailable: {why}"),
         }
     }
@@ -2321,10 +2334,12 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         edition: c.edition,
         defaults: edition::default_extensions_for_path(input.root, input.implicit.std.default_extensions()),
         shown_from: input.shown_from,
+        #[cfg(feature = "build-script")]
         script: input.script,
         cfg: &c.cfg,
         tree: &c.tree,
         tables: &c.tables,
+        #[cfg(feature = "records")]
         record_macros: None,
         decls: &no_decls,
         root: &c.crate_root,
@@ -2481,16 +2496,19 @@ impl<'a> BodySolveHost<'a> for CrateNamesHost<'a> {
 
 /// A kept expansion's text and the two independently stored origin parts.
 #[derive(Clone, Copy)]
+#[cfg(feature = "records")]
 pub struct ExpansionSlice<'a> {
     pub text: &'a str,
     pub origins: Option<(&'a [u8], &'a [u8])>,
 }
 
 /// Reads the expansions of the crate whose records are passed to [`RecordHost::new`].
+#[cfg(feature = "records")]
 pub trait ExpansionSlices<'a> {
     fn expansion(&self, call: ItemKey) -> Option<ExpansionSlice<'a>>;
 }
 
+#[cfg(feature = "records")]
 impl<'a> ExpansionSlices<'a> for CrateNames<'a> {
     fn expansion(&self, call: ItemKey) -> Option<ExpansionSlice<'a>> {
         let made = self.expansions.get(&call)?.made?;
@@ -2501,6 +2519,7 @@ impl<'a> ExpansionSlices<'a> for CrateNames<'a> {
 /// Persisted-record [`BodySolveHost`] backed by `NamesRecord`, `ItemsRecord`, `TreeRecord`
 /// (`BZMT` v5), file texts, and expansion texts — enabling [`solve_held_body_from_records`]
 /// without retaining [`CrateNames`] in memory (D189 Step 2).
+#[cfg(feature = "records")]
 pub struct RecordHost<'a> {
     pub names: crate::names_record::NamesRecord<'a>,
     pub items: crate::items_record::ItemsRecord<'a>,
@@ -2511,6 +2530,7 @@ pub struct RecordHost<'a> {
     file_index: &'a FileIndex<'a>,
 }
 
+#[cfg(feature = "records")]
 impl<'a> RecordHost<'a> {
     /// Opens a [`RecordHost`] by decoding `tree_bytes` (`BZMT` v5) once and indexing `files` by
     /// path once per crate. The owned items view gives macro reads a private expansion memo.
@@ -2572,6 +2592,7 @@ impl<'a> RecordHost<'a> {
     }
 }
 
+#[cfg(feature = "records")]
 impl<'a> BodySolveHost<'a> for RecordHost<'a> {
     fn crate_key(&self) -> CrateItemKey {
         self.names.key()
@@ -2600,11 +2621,13 @@ impl<'a> BodySolveHost<'a> for RecordHost<'a> {
 
 /// Enum lookup backed by `run.tables.enums` (newly expanded in this body) + `NamesRecord::variants`
 /// (persisted crate enums, zero decode).
+#[cfg(feature = "records")]
 struct RecordEnumNames<'r, 'a, 'rp, 'p> {
     names: crate::names_record::NamesRecord<'a>,
     run: &'r Run<'a, 'rp, 'p>,
 }
 
+#[cfg(feature = "records")]
 impl<'a> crate::cells::EnumNames<&'a str> for RecordEnumNames<'_, 'a, '_, '_> {
     fn holds(&self, of: ItemKey) -> bool {
         self.run.tables.contains_enum(of) || self.names.variants(of).is_some()
@@ -2630,16 +2653,25 @@ impl<'a> crate::cells::EnumNames<&'a str> for RecordEnumNames<'_, 'a, '_, '_> {
 /// The source environment for a record-backed solve. Its cfg, prelude, and edition come from
 /// the records, and its dependencies are supplied separately as [`BodyDeps`].
 #[derive(Clone, Copy)]
+#[cfg(feature = "records")]
 pub struct RecordBodyInput<'a> {
     pub name: &'a str,
     pub shown_from: &'a str,
     pub proc_macro: bool,
+    #[cfg(feature = "build-script")]
     pub script: Option<OutputsRef<'a>>,
 }
 
+#[cfg(feature = "records")]
 impl<'a> From<CrateInput<'a>> for RecordBodyInput<'a> {
     fn from(input: CrateInput<'a>) -> Self {
-        Self { name: input.name, shown_from: input.shown_from, proc_macro: input.implicit.proc_macro, script: input.script }
+        Self {
+            name: input.name,
+            shown_from: input.shown_from,
+            proc_macro: input.implicit.proc_macro,
+            #[cfg(feature = "build-script")]
+            script: input.script,
+        }
     }
 }
 
@@ -2648,6 +2680,7 @@ impl<'a> From<CrateInput<'a>> for RecordBodyInput<'a> {
 /// (D189 Step 2). Produces scopes, impls, locals, and read lists identical to
 /// [`solve_held_body_scratch`].
 #[expect(clippy::too_many_arguments, reason = "record-backed held body solve inputs, each named")]
+#[cfg(feature = "records")]
 pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     host: &RecordHost<'a>,
     row: crate::held_bodies_record::HeldBodyRow<'a>,
@@ -2805,6 +2838,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         edition,
         defaults,
         shown_from: input.shown_from,
+        #[cfg(feature = "build-script")]
         script: input.script,
         cfg: &cfg,
         tree: &tree,
@@ -3676,12 +3710,14 @@ struct Base<'r, 'a, S> {
     defaults: blaze_zir::Extensions,
     shown_from: &'a str,
     /// The crate's build-script outputs, laid over the expansion host.
+    #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     cfg: &'r Cfg<'a, 'a>,
     tree: &'r Tree<'a, 'a>,
     /// The tables of the walked modules' own texts.
     tables: &'r Tables<'a>,
     /// Crate-level definitions read on demand by the serial record-backed body solve.
+    #[cfg(feature = "records")]
     record_macros: Option<&'r RecordMacros<'r, 'a>>,
     decls: &'r HashMap<ItemKey, (ModuleInfo<&'a str>, DeclsBuilder<'a, &'a str>), Alloc<'a>>,
     root: &'r CrateRootBuilder<'a, &'a str>,
@@ -3756,11 +3792,13 @@ fn blocks_of<'a, S: SourceTexts<'a>>(
     }
 }
 
+#[cfg(feature = "records")]
 struct RecordMacros<'r, 'a> {
     host: &'r RecordHost<'a>,
     error: core::cell::RefCell<Option<crate::items_record::ItemsRecordError>>,
 }
 
+#[cfg(feature = "records")]
 impl RecordMacros<'_, '_> {
     fn read<T>(&self, result: Result<T, crate::items_record::ItemsRecordError>) -> Option<T> {
         match result {
@@ -3775,6 +3813,7 @@ impl RecordMacros<'_, '_> {
 
 impl<'a, S> Base<'_, 'a, S> {
     fn own_macro(&self, def: ItemKey) -> Option<MacroSrc<'a>> {
+        #[cfg(feature = "records")]
         if let Some(records) = self.record_macros {
             return records.read(records.host.items.macro_src(def, &|of| records.host.read_text(of))).flatten();
         }
@@ -4609,7 +4648,11 @@ impl<'a, 'p: 'a, S: SourceTexts<'a>> FillCx<'_, 'a, '_, 'p, S> {
                 let src = self.base.tables.calls.get(&call).copied().or_else(|| self.run.tables.get_call(call));
                 // `OUT_DIR` is set for the package (it has a build script) but not known: no
                 // outputs record is joined (crate_env.rs `CrateEnv::of`).
-                let out_dir_unknown = self.base.script.is_none()
+                #[cfg(feature = "build-script")]
+                let script_missing = self.base.script.is_none();
+                #[cfg(not(feature = "build-script"))]
+                let script_missing = true;
+                let out_dir_unknown = script_missing
                     && self.base.sources.crate_env(self.base.index).is_some_and(|e| e.get("OUT_DIR") == Err(crate::crate_env::EnvUnknown));
                 let refused = crate::refused::Refused::of(src.map(|s| (s.module, s.name)), env.first(), out_dir_unknown);
                 Expansion::from_refusal(refused, last.get().map(|note| (note, env.first())), self.base.bump)
@@ -4939,7 +4982,11 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         // Phase 3: commit sequentially in exact deterministic `requests` order, re-running any
         // call that hit `Serial` or whose eager-builtin lookup was shadowed by an earlier call in
         // the same wave (rule 25).
-        let out_dir_unknown = self.base.script.is_none()
+        #[cfg(feature = "build-script")]
+        let script_missing = self.base.script.is_none();
+        #[cfg(not(feature = "build-script"))]
+        let script_missing = true;
+        let out_dir_unknown = script_missing
             && crate_env.is_some_and(|e| e.get("OUT_DIR") == Err(crate::crate_env::EnvUnknown));
         let mut new_macros: AVec<'a, &'a str> = AVec::new_in(home);
         let mut any_extra_macro = false;
@@ -5304,10 +5351,13 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
     if let Some(key) = call_key {
         match base.kept.lookup(key, mac.name, cfg_atom, |expansion| {
             expansion.reads.askable().ok()?;
+            #[cfg(feature = "build-script")]
             let held = match base.script {
                 Some(out) => expansion.reads.hold(&ScriptCx { inner: par_host(), out }, edition, alloc),
                 None => expansion.reads.hold(&par_host(), edition, alloc),
             };
+            #[cfg(not(feature = "build-script"))]
+            let held = expansion.reads.hold(&par_host(), edition, alloc);
             held.ok().map(|held| held == blaze_expand::Held::Holds)
         }, par_alloc) {
             Lookup::Missing => {}
@@ -5341,6 +5391,7 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         keep: par_bump,
         alloc,
     };
+    #[cfg(feature = "build-script")]
     let expanded = match base.script {
         Some(out) => {
             let script_host = ScriptCx { inner: par_host(), out };
@@ -5348,6 +5399,8 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         }
         None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host(), env: &refused_env }),
     };
+    #[cfg(not(feature = "build-script"))]
+    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &par_host(), env: &refused_env });
     if needs_serial.get() {
         return ParCallResult::Serial;
     }
@@ -7215,10 +7268,13 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     if let Some(key) = call_key {
         use crate::expansions::Lookup;
         match kept.lookup(key, mac.name, cfg_atom, |expansion| {
+            #[cfg(feature = "build-script")]
             let held = match base.script {
                 Some(out) => expansion.reads.hold(&ScriptCx { inner: host(), out }, edition, alloc),
                 None => expansion.reads.hold(&host(), edition, alloc),
             };
+            #[cfg(not(feature = "build-script"))]
+            let held = expansion.reads.hold(&host(), edition, alloc);
             Some(held == Ok(blaze_expand::Held::Holds))
         }, alloc) {
             Lookup::Missing => {}
@@ -7242,9 +7298,14 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 return guard.names.binary_search(&name).is_ok();
             }
         }
-        base.tables.macros.values().any(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
-            || base.record_macros.is_some_and(|records| records.read(records.host.items.has_shadowing_macro(name)).unwrap_or(false))
-            || run.tables.any_macro(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
+        if base.tables.macros.values().any(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name)) {
+            return true;
+        }
+        #[cfg(feature = "records")]
+        if base.record_macros.is_some_and(|records| records.read(records.host.items.has_shadowing_macro(name)).unwrap_or(false)) {
+            return true;
+        }
+        run.tables.any_macro(|m| m.name == name && !matches!(m.body, MacroBody::BuiltinFn(b) if b == name))
     };
     let nested_at = DefAt { site: DefSite { krate: def_krate, module: None }, edition: def_edition, export: Export::Exported, local_inner: LocalInner::No, transparency: None };
     let eager = EagerDriver {
@@ -7262,11 +7323,14 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         MacroBody::Proc { .. } => ExpandPart::RunProc,
     };
     part(run_part, mac.name, input_tokens);
+    #[cfg(feature = "build-script")]
     let expanded = match base.script {
         // Each refused `env!` read is noted: the cause a refusal names (`crate::refused`).
         Some(out) => eager.expand(def, &call_of, &crate::refused::Watched { inner: &ScriptCx { inner: host(), out }, env: refused_env }),
         None => eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env }),
     };
+    #[cfg(not(feature = "build-script"))]
+    let expanded = eager.expand(def, &call_of, &crate::refused::Watched { inner: &host(), env: refused_env });
     let expansion = match expanded {
         Ok(expansion) => expansion,
         // A proc macro's run the host refused: the runner says why its module cannot run it
@@ -8399,6 +8463,7 @@ impl<'a> CrateNames<'a> {
     }
 }
 
+#[cfg(feature = "parallel")]
 struct SharedPreparesInner<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> {
     /// Lives inside `bump` (created by `Prepares::new_in`); dropped first in `Drop::drop`
     /// before `bump` unmaps its backing region.
@@ -8407,9 +8472,12 @@ struct SharedPreparesInner<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + 
 }
 
 // SAFETY: `Prepares<'static>` is `Sync` (internal mutexes) and `B: Send + Sync`.
+#[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Send for SharedPreparesInner<B> {}
+#[cfg(feature = "parallel")]
 unsafe impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Sync for SharedPreparesInner<B> {}
 
+#[cfg(feature = "parallel")]
 impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Drop for SharedPreparesInner<B> {
     fn drop(&mut self) {
         // SAFETY: `self.prepares` was allocated inside `self.bump`, which stays alive until
@@ -8423,10 +8491,12 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Drop f
 /// Stage-scoped compiled declarative macro cache (`Prepares`), shared across all crates in one
 /// `Names` stage so `core`/`std`/`serde`/`cfg_if!` macros are lexed and compiled once per build
 /// and freed cleanly when the stage finishes (rule 70).
+#[cfg(feature = "parallel")]
 pub struct SharedPrepares<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static>(
     blaze_own::Arc<SharedPreparesInner<B>, blaze_own::SharedAlloc<'static>>,
 );
 
+#[cfg(feature = "parallel")]
 impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> SharedPrepares<B> {
     pub fn new(bump: B, kept: blaze_own::SharedAlloc<'static>) -> Self {
         let bump = blaze_own::Box::new_in(bump, kept);
@@ -8450,6 +8520,7 @@ impl<B: blaze_own::Headed + blaze_own::BumpAlloc + Send + Sync + 'static> Shared
 
 /// Work-stealing cursor for parallel `Par::map` implementations over `blaze-scope`'s three
 /// audited thread-safe parallel sites (`lower_modules`, `expand_batch`, `NamesPart::Scopes`).
+#[cfg(feature = "parallel")]
 pub struct ParMapWork<'a, F, T> {
     f: *const F,
     slots: *const core::cell::UnsafeCell<Option<T>>,
@@ -8459,8 +8530,10 @@ pub struct ParMapWork<'a, F, T> {
     _borrow: core::marker::PhantomData<&'a ()>,
 }
 
+#[cfg(feature = "parallel")]
 impl<F, T> Copy for ParMapWork<'_, F, T> {}
 
+#[cfg(feature = "parallel")]
 impl<F, T> Clone for ParMapWork<'_, F, T> {
     fn clone(&self) -> Self {
         *self
@@ -8470,9 +8543,12 @@ impl<F, T> Clone for ParMapWork<'_, F, T> {
 // SAFETY: `ParMapWork` is created only for a scoped join barrier (`'a`) inside `Par::map` on
 // `blaze-scope`'s audited parallel sites whose closures read immutable/`Sync` data and allocate
 // outputs into `parallel_bump`. Each index `0..len` is claimed atomically by at most one worker.
+#[cfg(feature = "parallel")]
 unsafe impl<F, T> Send for ParMapWork<'_, F, T> {}
+#[cfg(feature = "parallel")]
 unsafe impl<F, T> Sync for ParMapWork<'_, F, T> {}
 
+#[cfg(feature = "parallel")]
 impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
     pub fn new(
         f: &'a F,
@@ -8512,7 +8588,7 @@ impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "parallel", feature = "records", feature = "build-script"))]
 pub(crate) mod parallel_determinism_tests {
     use super::*;
     use crate::crate_scope::resolve_crate_verified_with;
@@ -8733,6 +8809,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
                 features: &[],
                 deps: &[],
                 cfg: &[("on", None)],
+                #[cfg(feature = "build-script")]
                 script: None,
             };
             let solve = |workers, earlier: Option<&[u8]>| {
@@ -8859,6 +8936,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
 
@@ -8955,6 +9033,7 @@ static ALLOC: Triple = Triple { a: 1, b: 2 };
             features: &[],
             deps: &[],
             cfg: &[],
+            #[cfg(feature = "build-script")]
             script: None,
         };
 

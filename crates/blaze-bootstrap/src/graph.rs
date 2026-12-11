@@ -299,7 +299,7 @@ pub fn format_missing_packages<'a>(
             out.push_str(", ");
         }
         let pkg = lock.package(id);
-        write!(out, "{} {}", pkg.name.as_str(), pkg.version.as_str())
+        write!(out, "{} {}", pkg.name.as_str(), pkg.version)
             .expect("formatting into AString cannot fail");
     }
     out

@@ -220,13 +220,7 @@ const BODY_BUILTIN_OTHER: u8 = 3;
 const BODY_PROC: u8 = 4;
 const BODY_BUILTIN_DERIVE: u8 = 5;
 
-/// The digest domain of an expansion's text (a file's is its `SourceFile::id`).
-const EXPANSION_DOMAIN: &str = "blaze-scope expansion text 1";
-
-/// The content id of an expansion's text, as an expansion row holds it.
-pub fn expansion_id(text: &str) -> ContentId {
-    ContentId::of(EXPANSION_DOMAIN, text.as_bytes())
-}
+pub use crate::expansions::expansion_id;
 
 /// Which text of a crate: what a reader's loader is asked for, and what an error names.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

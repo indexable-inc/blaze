@@ -905,7 +905,7 @@ pub(crate) fn token_tree<S: Sink>(p: &mut Parser<'_, S>) {
     }
 
     let mut current_marker = m.into_raw();
-    blaze_mem::scratch::with_u32s(|stack| {
+    crate::scratch::with_u32s(|stack| {
         loop {
             while !p.at(EOF) && !p.at(closing_paren_kind) {
                 match p.current() {

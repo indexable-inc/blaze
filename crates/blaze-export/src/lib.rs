@@ -9,14 +9,14 @@
 //! | [`layout`] | the whole program laid out: equal records folded, ordered by profile then call graph, every call in reach a direct `bl`, C names through one GOT, relro parts and data in their regions, every word the loader fixes |
 //! | [`start`] | the start records the loader enters (dyld's `LC_MAIN` wrapper; Linux's `_start` into glibc's `__libc_start_main`) |
 //! | [`macho`] | the Mach-O writer: `__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`, `__LINKEDIT`, chained fixups, `LC_MAIN`, libSystem, `LC_UUID` of the content |
-//! | [`native_dylib`] | the program's native library record as a Mach-O `MH_DYLIB` around a `blaze_native` image: chained fixups by flat lookup, export trie, one `LC_LOAD_DYLIB` per install name, signed (NATIVE.md W4) |
-//! | [`native_so`] | the same record as an ELF shared object for arm64 Linux: RELA (RELATIVE, GLOB_DAT/ABS64, TLSDESC, TLS_TPREL64), `.gnu.hash`, one `DT_NEEDED` per soname, `PT_TLS`, `PT_GNU_RELRO` over the Got (NATIVE.md W5) |
+//! | `native_dylib` (feature `native`) | the program's native library record as a Mach-O `MH_DYLIB` around a `blaze_native` image: chained fixups by flat lookup, export trie, one `LC_LOAD_DYLIB` per install name, signed (NATIVE.md W4) |
+//! | `native_so` (feature `native`) | the same record as an ELF shared object for arm64 Linux: RELA (RELATIVE, GLOB_DAT/ABS64, TLSDESC, TLS_TPREL64), `.gnu.hash`, one `DT_NEEDED` per soname, `PT_TLS`, `PT_GNU_RELRO` over the Got (NATIVE.md W5) |
 //! | [`sign`] | the ad-hoc code signature (one code directory of SHA-256 page hashes) |
 //! | [`elf`] | the ELF writer: PIE, `PT_INTERP`, the dynamic section, RELA, `PT_GNU_RELRO`, `PT_GNU_STACK`, a build id of the content |
 //! | [`dwarf`] | DWARF 4 source line tables resolved against final function placement |
 //! | [`check`] | readers that check a written file against the formats' structures (bounds, alignment, fixups, page hashes) |
 //! | [`linker_diff`] | structural inspection and comparison of Mach-O and ELF binaries |
-//! | [`export`] | the one entry ([`export::export`]) and the command's report ([`export::Exported::report`]) |
+//! | [`export`] | the one entry ([`export::export_records`]) and the command's report ([`export::Exported::report`]) |
 //!
 //! Sans-IO: records in, bytes out into a vector the caller passes; the command writes the file
 //! and marks it executable.
@@ -42,8 +42,15 @@ pub mod input;
 pub mod layout;
 pub mod linker_diff;
 pub mod macho;
+mod macho_format;
+#[cfg(not(feature = "native"))]
+mod unwind_info;
+mod synthetic;
+#[cfg(feature = "native")]
 pub mod native_dylib;
+#[cfg(feature = "native")]
 pub mod native_so;
+#[cfg(feature = "native")]
 pub mod native_merge;
 pub mod overlay;
 pub mod par;

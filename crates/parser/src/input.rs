@@ -29,7 +29,7 @@ use crate::SyntaxKind;
 /// The words are the thread's [`InputWords`], back on its shelf when the input is dropped, so a
 /// warm input allocates nothing.
 pub struct Input {
-    words: blaze_mem::scratch::Lent<InputWords>,
+    words: crate::scratch::Lent<InputWords>,
     /// Every extension some word is marked with ([`Tokens::marked`]).
     marked: Extensions,
 }
@@ -161,7 +161,7 @@ fn kind_of(bits: u32) -> SyntaxKind {
 impl Input {
     #[inline]
     pub fn with_capacity(capacity: usize) -> Self {
-        let mut words = blaze_mem::scratch::lend::<InputWords>();
+        let mut words = crate::scratch::lend::<InputWords>();
         words.reserve(capacity + PAD);
         words.extend([EOF_WORD; PAD]);
         Self { words, marked: Extensions::NONE }

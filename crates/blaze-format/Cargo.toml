@@ -24,7 +24,7 @@ std = ["blaze-format-core/alloc"]
 # The records, views and writer; this crate re-exports them at their old paths. Nothing here may
 # bring a third-party package.
 blaze-format-core.workspace = true
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # LEB128 for the cursor's `uleb`/`sleb` reads and `Put` writes: the one home.
 blaze-leb128.workspace = true
 # The own collections the `_in` forms write into (`blaze_own::Vec<u8, A>`, `String<A>`), in the

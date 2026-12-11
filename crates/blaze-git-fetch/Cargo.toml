@@ -16,12 +16,12 @@ doctest = false
 [features]
 # `fetch`: smart-HTTP protocol v2, packfile indexing/delta decoding, SHA-1 hashing, and tree
 # walking (`blaze-deflate`, `blaze-sha1`, `blaze-leb128`, `blaze-own`). Opt-in (enabled via root
-# `[workspace.dependencies]`) so `blaze-pack`, `blaze-unit-graph`, and Stage-1 `mblaze` compile
-# only `Oid` / `Kind` over `blaze-hex`.
+# `[workspace.dependencies]`) so callers needing only `Oid` / `Kind` shed the fetch machinery.
 default = []
 fetch = ["dep:blaze-own", "dep:blaze-deflate", "dep:blaze-sha1", "dep:blaze-leb128"]
 
 [dependencies]
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # The index's rows and buffers, the request bodies and the walk's stack, in the caller's
 # allocator.
 blaze-own = { workspace = true, optional = true }

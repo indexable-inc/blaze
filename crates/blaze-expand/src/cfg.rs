@@ -41,7 +41,8 @@ impl<E: fmt::Debug> fmt::Display for CfgPredicateError<E> {
 }
 
 /// Decodes one unsuffixed Rust string literal token (`"..."` or `r#"..."#`, including escapes and
-/// line continuations) and evaluates [`blaze_pins::cfg_version_holds`] on the decoded value.
+/// line continuations) and tests the decoded version against the pinned compiler version.
+/// Valid literals evaluate to false when the `pins` feature is disabled.
 /// Returns `None` if `token_text` is not a valid unsuffixed string literal or has a fatal escape.
 /// One home for every cfg evaluator (`blaze-expand`, `blaze-zir`, `blaze-scope`).
 pub fn eval_cfg_version_literal(token_text: &str) -> Option<bool> {
@@ -65,7 +66,15 @@ pub fn eval_cfg_version_literal(token_text: &str) -> Option<bool> {
         return Some(false);
     }
     let spec = core::str::from_utf8(buf.get(..len)?).ok()?;
-    Some(blaze_pins::cfg_version_holds(spec))
+    Some(cfg_version_holds(spec))
+}
+
+#[cfg(feature = "pins")]
+use blaze_pins::cfg_version_holds;
+
+#[cfg(not(feature = "pins"))]
+fn cfg_version_holds(_spec: &str) -> bool {
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,7 +316,7 @@ fn predicate_in<V: Truth, E>(
                 if !cfg_version {
                     return Err(CfgPredicateError::UnstableCfgVersion { token: start_token });
                 }
-                Some(V::of(blaze_pins::cfg_version_holds(value_buf.as_str())))
+                Some(V::of(cfg_version_holds(value_buf.as_str())))
             }
             (None, Some(TokenKind::Open(Delim::Paren))) => return Err(malformed(pos)),
             (_, Some(TokenKind::Punct { char: '=', .. })) => {

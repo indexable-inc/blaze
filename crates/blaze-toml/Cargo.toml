@@ -13,9 +13,13 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+data = ["dep:blaze-data"]
+
 [dependencies]
 # The format-neutral value a document lowers to and the writer writes.
-blaze-data.workspace = true
+blaze-data = { workspace = true, optional = true }
 # `Soa` columns for the document's nodes; `String` and `Vec` in the caller's allocator.
 blaze-own.workspace = true
 # The errors' and datetimes' text: `Show`, with `Shown` for `Display` where `core::error::Error`
@@ -23,6 +27,7 @@ blaze-own.workspace = true
 blaze-text.workspace = true
 
 [dev-dependencies]
+blaze-toml = { workspace = true, features = ["data"] }
 # Properties: write then read gives a value back, and an edit changes only what it names;
 # with a planted-bug control.
 blaze-sim.workspace = true

@@ -9,7 +9,7 @@
 //! or the record is new.
 
 use blaze_git_fetch::{
-    Kind, Oid,
+    Kind, Oid, oid_of,
     store::{self, Base, Commit, Idx},
 };
 use blaze_own::{AString, AVec, Alloc, String, Vec};
@@ -249,7 +249,7 @@ fn read_packed<'a>(idx: &Idx<'_>, found: u32, pack: Oid, path: &str, oid: &Oid, 
         store::apply_delta(out, &delta, MOST_OBJECT, &mut next).map_err(|why| refuse(delta_at, why))?;
         core::mem::swap(out, &mut next);
     }
-    if Oid::of(kind, out) != *oid && !planted(Plant::NoObjectHashCheck) {
+    if oid_of(kind, out) != *oid && !planted(Plant::NoObjectHashCheck) {
         return Err(refuse(0, store::StoreWhy::Id { want: *oid }));
     }
     Ok(kind)
@@ -870,7 +870,7 @@ fn tracked_line<'a>(entry: &Entry<'_>, work: &str, common: &str, prepared: &Prep
                 return Err(Refused::AttributesNotApplied);
             }
         }
-        Oid::of(Kind::Blob, &content) != entry.id
+        oid_of(Kind::Blob, &content) != entry.id
     };
     if changed {
         push_line(out, " M ", &entry.path.0)?;

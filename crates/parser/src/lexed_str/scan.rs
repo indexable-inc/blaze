@@ -116,7 +116,7 @@ const STOPS: [u8; 256] = {
 };
 
 /// [`LexedStr`]'s hash column, there only for [`LexedStr::new_hashed`].
-type Names = Option<blaze_mem::scratch::Lent<Vec<u64>>>;
+type Names = Option<crate::scratch::Lent<Vec<u64>>>;
 
 /// The kind of the simple token from `p` of `len` bytes. An identifier run is `_`, a keyword of
 /// `edition` or `IDENT`, from one read of its bytes: an 8-byte window when it is 8 bytes or

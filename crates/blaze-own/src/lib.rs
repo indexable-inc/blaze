@@ -48,7 +48,7 @@
 //!
 //! The cargo feature `std` (off by default; blaze-mem turns it on) adds what only this crate
 //! may write by the orphan rule and only std has: `AsRef<OsStr>` and `AsRef<Path>` for
-//! [`String`]. Nothing else of std is used. The feature `testing` adds the module `testing`: a leak-
+//! [`String`], the process heap bridge, and `HeapArena`. The feature `testing` adds the module `testing`: a leak-
 //! and misuse-counting allocator, one that refuses the n-th allocation, and `every_failure`,
 //! which runs a closure once per allocation with that one refused (after Zig's
 //! `std.testing.allocator` and `checkAllAllocationFailures`).
@@ -112,8 +112,7 @@
 // Rule 83's defaulted tunables in an options struct.
 #![feature(default_field_values)]
 #![register_tool(blaze)]
-// Below bstd: core and this crate only. The one shipped exception is the `std` feature's bridge
-// (below, `alloc_ref::global` and two impls in `text`), each under its own named allow.
+// Below bstd: core and this crate only. The `std` bridges below each have a named allow.
 #![deny(blaze::std_use)]
 #![blaze::trust(
     unsafe,
@@ -124,11 +123,11 @@
 #[cfg(test)]
 extern crate std;
 
-// Shipped code sees `std` only in the bridge of the `std` feature, and only inside the two
+// Shipped code sees `std` only in the bridge of the `std` feature, and only inside the
 // modules that are it, each with its own `extern crate std` under its named allow (as
 // blaze-data's `std_types`): `alloc_ref::global` (`Heap`, `Alloc::global()`) and
-// `text::std_paths` (`AsRef<OsStr>`/`AsRef<Path>` for `String`). They go when their callers
-// take a named allocator and blaze-mem's path views. The root names `std` for tests alone.
+// `text::std_paths` (`AsRef<OsStr>`/`AsRef<Path>` for `String`), and the heap-backed
+// bump arena. The root names `std` for tests alone.
 
 // `macro_use`: the crate's own code names `vec_in!` and `soa!` by textual scope; a path
 // (`crate::vec_in!`) to an exported macro is refused in a crate whose root carries a tool
@@ -193,6 +192,12 @@ pub mod sorted;
 pub mod spin;
 pub mod sorted_slice;
 pub mod spec;
+#[cfg(any(test, feature = "std"))]
+#[allow(blaze::std_use, reason = "the std feature's heap-backed bump arena")]
+mod heap_arena;
+#[cfg(feature = "std")]
+pub use heap_arena::{HeapArena, HeapArenaOpts};
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod text;

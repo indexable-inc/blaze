@@ -1042,8 +1042,13 @@ using alloc: Alloc<'a> {
             Pat::Lit(lit @ (Lit::Str | Lit::ByteStr(_))) => {
                 self.test_bytes(pat, source, lit, fail, expr)?;
             }
+            #[cfg(feature = "regex")]
             Pat::Regex { first, len } => {
                 self.test_regex_pat(pat, first, len, source, fail, expr)?;
+            }
+            #[cfg(not(feature = "regex"))]
+            Pat::Regex { .. } => {
+                return Err(BuildError::UnsupportedPat { pat, what: "a regex pattern without the `regex` feature" });
             }
             Pat::Lit(Lit::CStr) | Pat::NegLit(Lit::CStr) => {
                 return Err(BuildError::UnsupportedPat { pat, what: "a C string literal pattern" });

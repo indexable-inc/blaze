@@ -2,12 +2,12 @@
 //!
 //! - [`Document::parse_in`]: text to a [`Document`] whose nodes keep every key's and value's
 //!   byte range (manifests need them: errors on the right line, and edits that keep the rest);
-//!   [`Item`] reads it, and [`Document::to_value_in`] lowers it to a
-//!   [`blaze_data::Value`] (a datetime as its RFC 3339 text).
-//! - [`write_document`] / [`write_inline`]: a `Value` to TOML text, keys in insertion order;
-//!   [`write_string`], [`write_key`] and [`write_dotted_key`] spell strings and keys as cargo
-//!   does (basic, literal or multi-line by what the text holds, [`StringForm`]).
-//! - [`Edit`]: set a key, put a value into an array, or remove a key or a table, keeping every
+//!   [`Item`] reads it, and with feature `data`, `Document::to_value_in` lowers it to a
+//!   `blaze_data::Value` (a datetime as its RFC 3339 text).
+//! - With feature `data`, `write_document` / `write_inline`: a `Value` to TOML text, keys in insertion order;
+//!   `write_string`, `write_key` and `write_dotted_key` spell strings and keys as cargo
+//!   does (basic, literal or multi-line by what the text holds, `StringForm`).
+//! - With feature `data`, `Edit`: set a key, put a value into an array, or remove a key or a table, keeping every
 //!   other byte of the text.
 //!
 //! The reader is the whole of TOML 1.1, which Cargo reads (over 1.0: an inline table on several
@@ -41,10 +41,13 @@ use core::fmt;
 use blaze_text::{Put, Show, Shown, Writes as _};
 
 mod doc;
+#[cfg(feature = "data")]
 mod edit;
+#[cfg(feature = "data")]
 mod lower;
 mod parse;
 mod plant;
+#[cfg(feature = "data")]
 mod write;
 
 #[cfg(test)]
@@ -52,7 +55,9 @@ mod tests;
 
 pub use doc::{Children, Date, Datetime, Document, Item, Kind, Offset, Origin, Time};
 pub use plant::TomlPlant;
+#[cfg(feature = "data")]
 pub use edit::{Edit, EditError, EditWhat};
+#[cfg(feature = "data")]
 pub use write::{
     DocumentOptions, StringForm, Unwritable, WriteError, write_document, write_dotted_key, write_inline, write_key,
     write_string, write_string_in_form,

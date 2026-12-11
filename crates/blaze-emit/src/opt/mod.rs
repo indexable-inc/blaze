@@ -48,6 +48,7 @@ pub mod mra;
 mod mra_chordal;
 pub mod msched;
 mod release_opts;
+#[cfg(feature = "sfi")]
 mod sfi_meter;
 pub mod shrink_wrap;
 pub mod sme2;
@@ -428,6 +429,7 @@ impl SfiEmitConfig {
 
     /// Precharge each hardened machine-code basic block using the shared unsigned `x27` budget.
     /// The caller sets `x27` before entering tenant code. Trusted AAPCS64 hostcalls preserve it.
+    /// Emission with this configuration requires the `sfi` feature.
     pub const fn with_instruction_metering(mut self) -> Self {
         self.instruction_metering = true;
         self

@@ -57,7 +57,15 @@
 
 use core::fmt;
 
+#[cfg(feature = "build-script")]
 use blaze_build_script::OutputsRef;
+
+/// Why an environment copy could not reopen its build-script outputs.
+#[cfg(feature = "build-script")]
+pub type EnvCopyError = blaze_build_script::outputs::RecordError;
+/// Environment copies without build-script outputs are infallible.
+#[cfg(not(feature = "build-script"))]
+pub type EnvCopyError = core::convert::Infallible;
 /// The root a crate sees (D96): its home is blaze-expand's `seen`, re-exported for the crates
 /// that make environments.
 pub use blaze_expand::seen::{MemberDirError, RepoDirError, SeenRoot};
@@ -190,6 +198,7 @@ pub struct EnvFacts<'p> {
     /// The package has a build script.
     pub build_script: bool,
     /// Its outputs record, once joined (`UnitCrates::join_scripts`).
+    #[cfg(feature = "build-script")]
     pub script: Option<OutputsRef<'p>>,
     /// An integration test or a bench: `CARGO_TARGET_TMPDIR` is set for it, to a value this
     /// build does not know yet, and `CARGO_BIN_EXE_<name>` for each of `bin_exes`.
@@ -219,6 +228,7 @@ pub struct CrateEnv<'a> {
     package: Option<(AString<'a>, AString<'a>)>,
     /// The folder its files are read under, with its trailing `/` (the caller's path space).
     read_folder: AString<'a>,
+    #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     /// The facts it was made from that its variables do not give back on their own
     /// ([`CrateEnv::facts`]): the crate's name, a binary's name, whether it has a build script.
@@ -330,6 +340,7 @@ impl<'a> CrateEnv<'a> {
                 put(&mut given, var.as_str(), bin_exe(package, name, alloc).as_str());
             }
         }
+        #[cfg(feature = "build-script")]
         if let Some(script) = facts.script {
             put(&mut given, "OUT_DIR", script.out_dir());
             for (name, value) in script.env() {
@@ -351,7 +362,11 @@ impl<'a> CrateEnv<'a> {
                 unknown.push(name);
             }
         }
-        if facts.build_script && facts.script.is_none() {
+        #[cfg(feature = "build-script")]
+        let has_script = facts.script.is_some();
+        #[cfg(not(feature = "build-script"))]
+        let has_script = false;
+        if facts.build_script && !has_script {
             unknown.push("OUT_DIR");
         }
         if facts.test_or_bench && !has(&vars, "CARGO_TARGET_TMPDIR") {
@@ -369,6 +384,7 @@ impl<'a> CrateEnv<'a> {
             seen: facts.seen,
             package,
             read_folder,
+            #[cfg(feature = "build-script")]
             script: facts.script,
             crate_name: AString::from_str_in(facts.crate_name, alloc),
             bin: facts.bin.map(|bin| AString::from_str_in(bin, alloc)),
@@ -399,6 +415,7 @@ impl<'a> CrateEnv<'a> {
             seen: self.seen,
             read_folder: self.read_folder.as_str(),
             build_script: self.build_script,
+            #[cfg(feature = "build-script")]
             script: self.script,
             test_or_bench: self.test_or_bench,
             // Made from a `BinNames` in `of`, copied byte for byte since.
@@ -413,7 +430,7 @@ impl<'a> CrateEnv<'a> {
     /// from that second open says the record's bytes are not what opened before. The copy
     /// borrows nothing, so it has no file area (`OutputsRef::area`): [`EnvLent::copy_in`],
     /// whose copy lives inside the lender's borrow, attaches it again.
-    pub fn clone_in<'b>(&self, alloc: Bump<'b>) -> Result<CrateEnv<'b>, blaze_build_script::outputs::RecordError> {
+    pub fn clone_in<'b>(&self, alloc: Bump<'b>) -> Result<CrateEnv<'b>, EnvCopyError> {
         let a = alloc.alloc();
         let text = |s: &str| AString::from_str_in(s, a);
         let mut vars: AVec<'b, (AString<'b>, AString<'b>)> = AVec::with_capacity_in(self.vars.len(), a);
@@ -426,6 +443,7 @@ impl<'a> CrateEnv<'a> {
             SeenRoot::Member { dir } => SeenRoot::Member { dir: alloc.alloc_str(dir) },
         };
         let package = self.package.as_ref().map(|(name, version)| (text(name.as_str()), text(version.as_str())));
+        #[cfg(feature = "build-script")]
         let script = match self.script {
             None => None,
             Some(record) => Some(OutputsRef::open(alloc.alloc_slice_copy(record.bytes()))?),
@@ -438,6 +456,7 @@ impl<'a> CrateEnv<'a> {
             seen,
             package,
             read_folder: text(self.read_folder.as_str()),
+            #[cfg(feature = "build-script")]
             script,
             crate_name: text(self.crate_name.as_str()),
             bin: self.bin.as_ref().map(|bin| text(bin.as_str())),
@@ -452,6 +471,7 @@ impl<'a> CrateEnv<'a> {
     /// winning as in [`CrateEnv::of`] (so the result equals `of` with `script` in its facts);
     /// `OUT_DIR` no longer unknown; `script` the record its `OUT_DIR` files are read from.
     /// Copied whole into `alloc`, borrowing nothing of `self`.
+    #[cfg(feature = "build-script")]
     pub fn joined<'b>(&self, script: OutputsRef<'b>, alloc: Bump<'b>) -> CrateEnv<'b> {
         let a = alloc.alloc();
         let text = |s: &str| AString::from_str_in(s, a);
@@ -539,6 +559,7 @@ impl<'a> CrateEnv<'a> {
     }
 
     /// The build script's joined outputs record: its `OUT_DIR` files are read from it.
+    #[cfg(feature = "build-script")]
     pub fn script(&self) -> Option<OutputsRef<'a>> {
         self.script
     }
@@ -582,14 +603,19 @@ impl<'e, 'a> EnvLent<'e, 'a> {
     /// The lent environment copied whole into `alloc` ([`CrateEnv::clone_in`]), its script
     /// record's file area (where an `include!` of a stored file reads it) attached again: the
     /// copy lives inside the lend (`'a: 'b`).
-    pub fn copy_in<'b>(self, alloc: Bump<'b>) -> Result<CrateEnv<'b>, blaze_build_script::outputs::RecordError>
+    pub fn copy_in<'b>(self, alloc: Bump<'b>) -> Result<CrateEnv<'b>, EnvCopyError>
     where
         'a: 'b,
     {
-        let mut copy = self.0.clone_in(alloc)?;
-        if let (Some(record), Some(area)) = (copy.script, self.0.script.and_then(|lent| lent.area())) {
-            copy.script = Some(record.with_area(area));
-        }
+        let copy = self.0.clone_in(alloc)?;
+        #[cfg(feature = "build-script")]
+        let copy = {
+            let mut copy = copy;
+            if let (Some(record), Some(area)) = (copy.script, self.0.script.and_then(|lent| lent.area())) {
+                copy.script = Some(record.with_area(area));
+            }
+            copy
+        };
         Ok(copy)
     }
 }
@@ -624,6 +650,7 @@ impl<'a> UnitCrates<'a> {
                     seen: c.seen,
                     read_folder: c.shown_from.as_str(),
                     build_script: c.build_script,
+                    #[cfg(feature = "build-script")]
                     script: c.script,
                     test_or_bench,
                     bin_exes,
@@ -637,6 +664,7 @@ impl<'a> UnitCrates<'a> {
                 seen: c.seen,
                 read_folder: c.shown_from.as_str(),
                 build_script: false,
+                #[cfg(feature = "build-script")]
                 script: None,
                 test_or_bench: false,
                 bin_exes: BinNames::NONE,
@@ -717,6 +745,7 @@ mod tests {
             seen: SeenRoot::Package,
             read_folder: "/7/",
             build_script: false,
+            #[cfg(feature = "build-script")]
             script: None,
             test_or_bench: false,
             bin_exes: BinNames::NONE,
@@ -840,6 +869,7 @@ mod tests {
     /// Expected line: `test crate_env::tests::a_joined_env_gives_the_scripts_pairs_after_cargos ... ok`.
     /// Control: keep "OUT_DIR" in `unknown` in `joined`: "OUT_DIR is still unknown after the join".
     #[test]
+    #[cfg(feature = "build-script")]
     fn a_joined_env_gives_the_scripts_pairs_after_cargos() {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
         let erased = blaze_own::Erased::new(&frame);

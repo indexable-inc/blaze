@@ -584,7 +584,7 @@ pub(crate) fn summarize_dep_reads<'b>(questions: &[Question<'_>], alloc: Alloc<'
                     crate_prefix,
                     module: Some(q.module),
                     structural: false,
-                    bloom: crate::names_cells::name_bloom_bits(ns, q.name),
+                    bloom: crate::scope_record::name_bloom_bits(ns, q.name),
                 },
                 None => DepModuleRead {
                     crate_prefix,
@@ -730,8 +730,8 @@ mod dep_read_tests {
         assert!(!summary[0].structural);
         assert_eq!(
             summary[0].bloom,
-            crate::names_cells::name_bloom_bits(Namespace::Types, "Foo")
-                | crate::names_cells::name_bloom_bits(Namespace::Values, "bar")
+            crate::scope_record::name_bloom_bits(Namespace::Types, "Foo")
+                | crate::scope_record::name_bloom_bits(Namespace::Values, "bar")
         );
         assert_eq!(summary[1].module, Some(m2));
         assert!(summary[1].structural);
@@ -786,7 +786,7 @@ mod dep_read_tests {
         assert_eq!(mod_reads.len(), 1);
         assert_eq!(mod_reads[0].module, Some(m1));
         assert!(!mod_reads[0].structural, "direct binding hit must not be marked structural");
-        assert_eq!(mod_reads[0].bloom, crate::names_cells::name_bloom_bits(Namespace::Types, "mem"));
+        assert_eq!(mod_reads[0].bloom, crate::scope_record::name_bloom_bits(Namespace::Types, "mem"));
 
         let exp_reads = summarize_export_reads(&[q], alloc);
         assert_eq!(

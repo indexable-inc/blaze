@@ -12,12 +12,15 @@
 
 use blaze_own::{Alloc, Vec};
 
-use crate::body::{Arm, Expr, Lit, Pat};
+#[cfg(feature = "regex")]
+use crate::body::Arm;
+use crate::body::{Expr, Lit, Pat};
 use crate::columns::UnionPat;
 use crate::diag::{About, At, DiagCode};
 use crate::error::Stop;
 use crate::ids::{ExprId, IntTy, ItemKey, Name, PatId, UintTy};
 use crate::machine::{Lower, Machine};
+#[cfg(feature = "regex")]
 use crate::regex_dfa::{RegexArm, RegexDfaErrorKind, RegexDfaLimits, check_regex_match};
 use crate::ty::{Cause, Ty, TyList, TyView, TypeCtx};
 use crate::world::{AdtKind, Def, World};
@@ -98,6 +101,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             // String matches containing `re"..."` (`Pat::Regex`) delegate to the exact
             // Boolean-algebra DFA engine (`crate::regex_dfa::check_regex_match`) for shadowed-arm
             // detection and exact exhaustiveness + shortest missing witness generation.
+            #[cfg(feature = "regex")]
             if matches!(self.view(peeled), TyView::Str) && self.arms_contain_regex(arms)? {
                 self.check_regex_match_exhaustiveness(match_expr, scr_ty, arms)?;
                 continue;
@@ -112,6 +116,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     }
 
     /// Returns `true` iff any arm pattern in `arms` contains a `Pat::Regex` leaf.
+    #[cfg(feature = "regex")]
     fn arms_contain_regex(&self, arms: &[Arm]) -> Result<bool, Stop> {
         let limit = self.body.pats.len().saturating_add(1);
         let mut stack: Vec<PatId, Alloc<'a>> = Vec::with_capacity_in(16, self.alloc);
@@ -150,6 +155,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// exact shadowed-arm (`DiagCode::RedundantPattern` with shortest witness), missing-witness
     /// (`DiagCode::NonExhaustiveMatch` with shortest counterexample), and invalid-regex
     /// (`DiagCode::InvalidRegexPattern`) diagnostics.
+    #[cfg(feature = "regex")]
     fn check_regex_match_exhaustiveness(
         &mut self,
         match_expr: ExprId,
@@ -1014,6 +1020,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 TyView::Char | TyView::Float(_) => {
                     self.push_open_domain_col0(&norm, false, rest_tys, depth, witness, &mut work)?;
                 }
+                #[cfg(not(feature = "regex"))]
+                TyView::Str => {
+                    self.push_open_domain_col0(&norm, false, rest_tys, depth, witness, &mut work)?;
+                }
+                #[cfg(feature = "regex")]
                 TyView::Str => {
                     // Nested regex patterns (e.g. `(re".*",)` or `Some(re"" | re".+")`): if this
                     // is the final column and the column-0 regex union proves Σ* coverage, the

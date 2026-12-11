@@ -28,7 +28,7 @@
 //! refuses the definition: "duplicate matcher binding"), and a step where a fixed token and a
 //! separator of another length take the same token ([`Outcome::Exact`]).
 
-use blaze_mem::frame::Frame;
+use crate::frame::Frame;
 use blaze_own::{Alloc, DropWith, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};

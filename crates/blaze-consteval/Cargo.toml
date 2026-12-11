@@ -21,14 +21,14 @@ blaze-typeck = { path = "../blaze-typeck", default-features = false }
 blaze-comptime = { path = "../blaze-comptime", default-features = false }
 # `ground` (a type of another table at an instance's arguments) and `InstanceKey` (a fn
 # pointer's target in a record): the one home of both.
-blaze-build.workspace = true
+blaze-build = { path = "../blaze-build", default-features = false }
 # `Vec` in the allocator the caller passes; `Alloc`.
 blaze-own.workspace = true
 # `Hasher`, `ContentId`: a value's record key. By path: the workspace entry turns on serde adapters.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # The unit's code by item and arguments (`Codes`). By path: the workspace entry turns on serde
 # and the shared tables.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # The fixture only (`testing`): bodies written as Rust text, lowered as the driver lowers them.
 blaze-zir = { workspace = true, optional = true }
 

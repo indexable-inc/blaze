@@ -179,7 +179,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         })?;
         let prefix_align = env_layout.align;
 
-        let air_view = air.body.view();
+        let air_view = air.body.verify().map_err(BuildError::AirBody)?.view();
         let mut local_offsets: Vec<Option<u32>, A> =
             Vec::with_capacity_in(air_view.locals.len(), alloc);
         local_offsets.resize(air_view.locals.len(), None);

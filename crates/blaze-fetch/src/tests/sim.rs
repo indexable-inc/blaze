@@ -28,7 +28,7 @@ use blaze_ids::ContentId;
 use blaze_manifest::lock::LockId;
 use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
 use blaze_sim::{Broke, Config, Tape};
-use blaze_git_fetch::{Kind as GitKind, Oid, PackLimits, TreeLimits};
+use blaze_git_fetch::{Kind as GitKind, Oid, PackLimits, TreeLimits, oid_of};
 use blaze_tar::{Make, Writer};
 use blaze_text::Writes as _;
 
@@ -248,10 +248,10 @@ fn build_commit(
     let manifest = format!("[package]\nname = \"{tag}\"\n").into_bytes();
     let objects_with = |blobs: &[(std::string::String, std::vec::Vec<u8>, u32)], changed: bool| {
         let mut src: std::vec::Vec<_> =
-            blobs.iter().map(|(name, bytes, mode)| (name.clone(), *mode, Oid::of(GitKind::Blob, bytes))).collect();
+            blobs.iter().map(|(name, bytes, mode)| (name.clone(), *mode, oid_of(GitKind::Blob, bytes))).collect();
         let src = tree_of(&mut src);
-        let src_id = Oid::of(GitKind::Tree, &src);
-        let mut root = vec![("Cargo.toml".to_string(), 0o100644, Oid::of(GitKind::Blob, &manifest)), ("src".to_string(), 0o40000, src_id)];
+        let src_id = oid_of(GitKind::Tree, &src);
+        let mut root = vec![("Cargo.toml".to_string(), 0o100644, oid_of(GitKind::Blob, &manifest)), ("src".to_string(), 0o40000, src_id)];
         for (name, oid) in submodules.iter() {
             root.push((name.clone(), 0o160000, *oid));
         }
@@ -260,8 +260,8 @@ fn build_commit(
         }
         let root = tree_of(&mut root);
         let commit =
-            format!("tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\n{tag}\n", Oid::of(GitKind::Tree, &root)).into_bytes();
-        let id = Oid::of(GitKind::Commit, &commit);
+            format!("tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\n{tag}\n", oid_of(GitKind::Tree, &root)).into_bytes();
+        let id = oid_of(GitKind::Commit, &commit);
         // The tampered pack: one blob's bytes changed after its tree named it.
         let mut stored: std::vec::Vec<std::vec::Vec<u8>> = blobs.iter().map(|(_, bytes, _)| bytes.clone()).collect();
         if changed {

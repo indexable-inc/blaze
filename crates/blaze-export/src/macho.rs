@@ -38,12 +38,15 @@ use crate::error::ExportError;
 use crate::input::DEFAULT_PRODUCER;
 pub use crate::layout::{DeltaPlan, PatchOutcome, PatchSkipReason, PatchedSlot, SlotEntry, SlotTable};
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan, dedup_by};
-use crate::native_dylib::{
+use crate::macho_format::{
     DYLIB_VERSION, EXPORT_KIND_REGULAR, FLAT_LOOKUP, LC_DYLD_EXPORTS_TRIE, LC_ID_DYLIB,
     MH_DYLDLINK, MH_DYLIB, MH_NO_REEXPORTED_DYLIBS, MH_TWOLEVEL, N_SECT_EXT, TrieError,
     encode_export_trie,
 };
+#[cfg(feature = "native")]
 use crate::native_merge::{self, Merged, NATIVE_DATA, NATIVE_TEXT, Sect};
+#[cfg(not(feature = "native"))]
+use crate::input::NoNative as Merged;
 use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
@@ -203,6 +206,7 @@ pub fn command_room_with_sections(native_libraries: Option<&[String]>, extra_con
         + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
         + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
         + segment_size(0);
+    #[cfg(feature = "native")]
     if native_libraries.is_some() {
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
@@ -228,6 +232,7 @@ pub fn command_room_dylib_with_sections(
         + segment_size(u64::try_from(DATA_CONST_SECTIONS.saturating_add(extra_const_sections)).unwrap_or(u64::MAX))
         + segment_size(u64::try_from(DATA_SECTIONS.saturating_add(extra_data_sections)).unwrap_or(u64::MAX))
         + segment_size(0);
+    #[cfg(feature = "native")]
     if native_libraries.is_some() {
         room += segment_size(u64::try_from(native_merge::CODE_SECTIONS).unwrap_or(u64::MAX))
             + segment_size(u64::try_from(native_merge::DATA_SECTIONS).unwrap_or(u64::MAX));
@@ -405,10 +410,12 @@ pub(crate) enum ImportRows {
     Plain,
     /// `DYLD_CHAINED_IMPORT_ADDEND64`: 16-byte rows, a 16-bit ordinal, a weak bit, a 32-bit name
     /// offset, a 64-bit addend.
+    #[cfg(feature = "native")]
     Addend64,
 }
 
 /// `DYLD_CHAINED_IMPORT_ADDEND64`.
+#[cfg(feature = "native")]
 const DYLD_CHAINED_IMPORT_ADDEND64: u32 = 3;
 
 /// One import row; its symbol name in the pool is `lead` then `name`.
@@ -435,6 +442,7 @@ pub(crate) struct ChainTooLarge {
 /// `fixups` are sorted by address, `slot` reads one as (image offset, what it becomes); `imports`
 /// holds each import row in order. Shared by the executable ([`write`]) and the native dylib
 /// (`native_dylib.rs`): one encoder of the format.
+#[cfg(any(feature = "native", test))]
 pub(crate) fn chained_fixups<'n, F: Sync>(
     fixups: &[F],
     slot: impl Fn(&F) -> (u64, Chain) + Sync,
@@ -445,9 +453,9 @@ pub(crate) fn chained_fixups<'n, F: Sync>(
     chained_fixups_par(fixups, slot, segs, rows, imports, &SequentialExportRunner)
 }
 
-/// Parallel [`chained_fixups`]: encodes chained pointer values in parallel across `fixups` and
+/// Parallel `chained_fixups`: encodes chained pointer values in parallel across `fixups` and
 /// fills each fixup segment's `dyld_chained_starts_in_segment` page-start table in parallel via
-/// `runner`. Output bytes are bit-for-bit identical to [`chained_fixups`] (Rule 25).
+/// `runner`. Output bytes are bit-for-bit identical to `chained_fixups` (Rule 25).
 pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     fixups: &[F],
     slot: impl Fn(&F) -> (u64, Chain) + Sync,
@@ -600,6 +608,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
 
     match rows {
         ImportRows::Plain => bytes::pad(&mut blob, 4),
+        #[cfg(feature = "native")]
         ImportRows::Addend64 => bytes::pad(&mut blob, 8),
     }
     let imports_at = blob.len();
@@ -620,6 +629,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
                 // `dyld_chained_import`: lib_ordinal, weak_import, name_offset.
                 bytes::u32(&mut blob, u32::from(row.ordinal) | (u32::from(row.weak) << 8) | (name_u32 << 9));
             }
+            #[cfg(feature = "native")]
             ImportRows::Addend64 => {
                 if name_at > u64::from(u32::MAX) {
                     return Err(ChainTooLarge { what: "a chained import's 32-bit name offset", len: name_at, at: None });
@@ -650,6 +660,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
     bytes::set32(&mut blob, 16, imports_count);
     let format = match rows {
         ImportRows::Plain => DYLD_CHAINED_IMPORT,
+        #[cfg(feature = "native")]
         ImportRows::Addend64 => DYLD_CHAINED_IMPORT_ADDEND64,
     };
     bytes::set32(&mut blob, 20, format);
@@ -661,7 +672,7 @@ pub(crate) fn chained_fixups_par<'n, F: Sync, R: ExportRunner>(
 /// `VERBATIM` (`\x01`) with no leading `_`, otherwise prepends `_`.
 fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
     match name.as_bytes().split_first() {
-        Some((&blaze_native::resolve::VERBATIM, rest)) => (b"", rest),
+        Some((&crate::synthetic::VERBATIM, rest)) => (b"", rest),
         _ => (b"_", name.as_bytes()),
     }
 }
@@ -670,6 +681,9 @@ fn macho_sym_parts(name: &str) -> (&'static [u8], &[u8]) {
 /// or when it names a Mach-O linker-synthesized symbol (`section$start$...`, `section$end$...`,
 /// `segment$...`, `___dso_handle`, `__mh_*_header`).
 fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_>>, is_dylib: bool, import: u32) -> Option<u64> {
+    #[cfg(not(feature = "native"))]
+    let _ = native;
+    #[cfg(feature = "native")]
     if let Some(target) = native.and_then(|m| {
         m.direct
             .binary_search_by_key(&import, |&(row, _)| row)
@@ -687,13 +701,15 @@ fn resolve_direct_macho(laid: &Laid<'_, '_>, native: Option<&Merged<'_>>, is_dyl
 
 /// Strips a single leading `_` (or `VERBATIM` `\x01` + `_`) from a Mach-O symbol name so C and
 /// Rust import names can be matched uniformly against known pure-C dylib symbol namespaces.
+#[cfg(feature = "native")]
 fn strip_macho_sym_prefix(name: &[u8]) -> &[u8] {
-    let name = name.strip_prefix(&[blaze_native::resolve::VERBATIM]).unwrap_or(name);
+    let name = name.strip_prefix(&[crate::synthetic::VERBATIM]).unwrap_or(name);
     name.strip_prefix(b"_").unwrap_or(name)
 }
 
 /// Returns true if any undefined symbol in `kept` (program imports) or `native` (C object imports)
 /// satisfies `pred` on its unprefixed C symbol name.
+#[cfg(feature = "native")]
 fn any_undef_symbol(
     laid: &Laid<'_, '_>,
     kept: &[u32],
@@ -708,6 +724,7 @@ fn any_undef_symbol(
             return true;
         }
     }
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         for imp in m.imports.iter() {
             if pred(strip_macho_sym_prefix(imp.name)) {
@@ -730,6 +747,7 @@ fn any_undef_symbol(
 ///   `#[link(name = "iconv")]`).
 /// - Objective-C dylibs, frameworks, and unknown third-party dylibs are preserved whenever the
 ///   image has undefined imports, since ObjC classes may be looked up dynamically at runtime.
+#[cfg(feature = "native")]
 fn dead_strip_libraries<'n>(
     laid: &Laid<'_, '_>,
     kept: &[u32],
@@ -779,6 +797,11 @@ fn dead_strip_libraries<'n>(
     }
     out
 }
+
+#[cfg(not(feature = "native"))]
+fn dead_strip_libraries<'n>(
+    _laid: &Laid<'_, '_>, _kept: &[u32], _native: Option<&'n Merged<'_>>,
+) -> CapVec<&'n str> using alloc: Alloc<'_> { CapVec::new() }
 
 /// The chained fixups blob, and each fixup slot's encoded value by image offset: the
 /// program's imports are named with the platform's `_` and bind to libSystem (ordinal 1) when
@@ -844,14 +867,19 @@ fn chained_par<'n, R: ExportRunner>(
     });
     LinearGuard::dismiss(direct_of).free();
     let prog_chains = LinearGuard::new(prog_chains, move |v| v.drop_with(alloc));
+    #[cfg(feature = "native")]
+    let native_fixups = native.map_or(0, |m| m.fixups.len());
+    #[cfg(not(feature = "native"))]
+    let native_fixups = 0;
     let mut all = LinearGuard::new(
-        CapVec::with_capacity(laid.fixups.len() + native.map_or(0, |m| m.fixups.len())),
+        CapVec::with_capacity(laid.fixups.len() + native_fixups),
         move |v| v.drop_with(alloc),
     );
     for &entry in prog_chains.iter() {
         all.push(entry?);
     }
     LinearGuard::dismiss(prog_chains).free();
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         // Rebase native import ordinals when synthetic program imports left `kept` (so `m.fixups`'s
         // `first_row` counted `laid.imports.len() - m.direct.len()`, whereas `kept.len()` may be
@@ -873,6 +901,9 @@ fn chained_par<'n, R: ExportRunner>(
         }
     }
     let active_libraries = LinearGuard::new(dead_strip_libraries(laid, &kept, native), move |v| v.drop_with(alloc));
+    #[cfg(not(feature = "native"))]
+    let (rows, count) = (ImportRows::Plain, kept.len());
+    #[cfg(feature = "native")]
     let (rows, count) = match native {
         None => (ImportRows::Plain, kept.len()),
         Some(m) => (ImportRows::Addend64, kept.len() + m.imports.len()),
@@ -890,6 +921,7 @@ fn chained_par<'n, R: ExportRunner>(
         let (lead, name) = macho_sym_parts(imp.name);
         all_imports.push(ChainImport { lead, name, ordinal: program_ordinal, weak: imp.weak, addend: 0 });
     }
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         if active_libraries.is_empty() {
             for &imp in m.imports.iter() {
@@ -1220,7 +1252,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // The native image: its code segment, then its data segment, after every region of the
     // program; in the file, on the page after the program's file bytes.
     let mut vm_end = laid.end;
+    #[cfg(feature = "native")]
     let mut native_file = 0u64;
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         native_file = up(file_end, PAGE);
         let code = m.data_at - m.text_at;
@@ -1353,6 +1387,8 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                         sect_ranges.push((s.addr - base, s.size));
                     }
                 }
+
+                #[cfg(feature = "native")]
                 NATIVE_TEXT | NATIVE_DATA => {
                     let sects: &[Sect] = match native {
                         Some(m) if seg.name == NATIVE_TEXT => &m.code,
@@ -1731,6 +1767,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             "__DWARF" => cmds.segment(segment(seg, base), [
                 section("__debug_line", seg.name, base, seg.vm, debug_len, seg.file, 0, S_ATTR_DEBUG),
             ]),
+            #[cfg(feature = "native")]
             NATIVE_TEXT | NATIVE_DATA => {
                 let sects: &[Sect] = match native {
                     Some(m) if seg.name == NATIVE_TEXT => &m.code,
@@ -1765,14 +1802,18 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         signature: (code_limit, sig_len),
     };
     let libraries = active_libraries.iter().copied();
+    #[cfg(feature = "native")]
+    let native_flags = native.map_or(0, |m| m.header_flags());
+    #[cfg(not(feature = "native"))]
+    let native_flags = 0;
     let (header, what_header) = match kind {
         OutputKind::Executable => {
             tail(&t, libraries, |command| cmds.push(command));
-            (Header { filetype: MH_EXECUTE, flags: MH_FLAGS | native.map_or(0, |m| m.header_flags()) }, "the executable")
+            (Header { filetype: MH_EXECUTE, flags: MH_FLAGS | native_flags }, "the executable")
         }
         OutputKind::Dylib { install_name, .. } => {
             tail_dylib(&t, install_name, libraries, |command| cmds.push(command));
-            (Header { filetype: MH_DYLIB, flags: MH_DYLIB_FLAGS | native.map_or(0, |m| m.header_flags()) }, "the dylib")
+            (Header { filetype: MH_DYLIB, flags: MH_DYLIB_FLAGS | native_flags }, "the dylib")
         }
     };
     let final_file_len = usize_of(code_limit.checked_add(sig_len).ok_or(ExportError::TooLarge {
@@ -1809,6 +1850,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         out.copy(laid.data_at, &laid.data, runner)?;
         out.copy(eh.unwind_info_at, &eh.unwind_info, runner)?;
         out.copy(ver_at, producer.as_bytes(), runner)?;
+        #[cfg(feature = "native")]
         if let Some(m) = native {
             out.copy(native_file, m.bytes, runner)?;
         }
@@ -1817,7 +1859,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         out.copy(link_off, &link, runner)?;
 
+        #[cfg(feature = "native")]
         let file_of = |at: u64| native.map_or(at, |m| m.file_of(at, native_file));
+        #[cfg(not(feature = "native"))]
+        let file_of = |at: u64| at;
         let late = plant::on(Plant::SignBeforeLastFixup) && !slots.is_empty();
         let written = if late { slots.len() - 1 } else { slots.len() };
         for &(at, value) in &slots[..written] {

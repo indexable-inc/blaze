@@ -252,7 +252,7 @@ pub use verified_isel::{
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "sfi"))]
 mod instruction_meter_tests;
 
 #[cfg(all(test, target_arch = "aarch64"))]

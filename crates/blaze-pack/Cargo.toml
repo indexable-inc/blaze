@@ -14,13 +14,10 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-# Git commit object id (`Oid`) for `SourceId::Git` and `plan::Unit::Git` (without `fetch` ->
-# sheds `blaze-deflate` and `blaze-sha1`).
-blaze-git-fetch = { path = "../blaze-git-fetch", default-features = false }
 # Hex encoding/decoding for BLAKE3 digests and tree listings.
 blaze-hex.workspace = true
-# Record keys (`Hasher`, `ContentId`) and BLAKE3 hashing.
-blaze-ids.workspace = true
+# Record keys (`Hasher`, `ContentId`), BLAKE3 hashing, and git commit object ids (`git_oid::Oid`).
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # Lock file reader (`Lock`, `LockId`, `LockSource`, `Checksum`) for `plan`.
 blaze-manifest = { workspace = true, default-features = false }
 # Explicit allocator handles and owning containers (`Alloc`, `Bump`, `Vec`, `String`, `FixedString`).

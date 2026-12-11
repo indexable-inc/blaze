@@ -92,6 +92,7 @@ mod extent;
 #[cfg(test)]
 mod extent_tests;
 mod failed;
+mod frame;
 mod guarded;
 mod global_allocator;
 mod item;

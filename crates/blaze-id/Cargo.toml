@@ -17,9 +17,9 @@ repository.workspace = true
 # By path, not `.workspace`: the workspace entries turn on the adapter features the crates above
 # need, which a member's entry cannot turn off, so this crate's own graph would hold them.
 # `ContentId` and `Fingerprint`: the hashes a key is made of.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # `HashMap`: what a carried table is.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 
 [dev-dependencies]
 blaze-sim.workspace = true

@@ -26,17 +26,25 @@ use crate::plant::{self, Plant};
 use crate::{elf, macho};
 use blaze_code::a64::{BR_X16, branch_target};
 use blaze_code::unwind::Frame;
+#[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
+#[cfg(feature = "native")]
 use blaze_native::image::{FixTo as NativeFixTo, Image, Placed, Region};
+#[cfg(feature = "native")]
 use blaze_native::layout::{Layout as NativeLayout, lay};
+#[cfg(feature = "native")]
 use blaze_native::libraries::{Library, LibraryKind, Linked, Source, source};
+#[cfg(feature = "native")]
 use blaze_native::object::{Bind, Def, Object, Reloc as ObjectReloc, RelocKind as ObjectRelocKind, RelocTo, Section, SectionKind, Symbol as ObjSym};
+#[cfg(feature = "native")]
 use blaze_native::resolve::{Input, InputKind, Origin, Plan, Pulled, Resolution};
+#[cfg(feature = "native")]
 use blaze_native::synthetic::NonsharedStub;
 use crate::export::export_records_with_sections;
 use crate::input::{CExport, SectionStatic};
 use crate::layout::MAX_CDSORT_CHAIN_LEN;
-use crate::native_dylib::FLAT_LOOKUP;
+#[cfg(feature = "native")]
+use crate::macho_format::FLAT_LOOKUP;
 use crate::{
     DEFAULT_PRODUCER, DeltaRefusal, DeltaResult, SlotTable, bytes, export_records_dylib,
     export_records_macho_delta, export_records_par_macho_delta, export_records_with_slots,
@@ -127,6 +135,7 @@ fn make_delta_fn(
     CapVec::from_slice(&out)
 }
 
+#[cfg(feature = "native")]
 const RET_BYTES: [u8; 4] = 0xd65f_03c0u32.to_le_bytes();
 
 const ZERO_BYTES: [u8; 8] = [0u8; 8];
@@ -137,16 +146,21 @@ const MOV_W0_32: u32 = 0x5280_0400; // mov w0, #32
 
 const MOV_W0_5: u32 = 0x5280_00A0;  // mov w0, #5
 
+#[cfg(feature = "native")]
 const LIB_SYSTEM_TBD: &[u8] =
     b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n...\n";
 
+#[cfg(feature = "native")]
 const LIB_OBJC_TBD: &[u8] =
     b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libobjc.A.dylib'\n...\n";
 
+#[cfg(feature = "native")]
 const METAL_TBD: &[u8] = b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/System/Library/Frameworks/Metal.framework/Versions/A/Metal'\n...\n";
 
+#[cfg(feature = "native")]
 const START: u64 = 0x4000;
 
+#[cfg(feature = "native")]
 const DESC_LEN: u64 = 48;
 
 fn r16(buf: &[u8], at: usize) -> u16 {
@@ -166,6 +180,7 @@ fn rcstr(buf: &[u8], at: usize) -> &str {
     core::str::from_utf8(&buf[at..at + len]).expect("UTF-8 Mach-O string")
 }
 
+#[cfg(feature = "native")]
 const LIB_ICONV_TBD: &[u8] =
     b"--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64e-macos ]\ninstall-name: '/usr/lib/libiconv.2.dylib'\n...\n";
 
@@ -810,6 +825,7 @@ fn macho_const_segment_lands_at_const_at_when_eh_leaves_page_gap() {
 /// - Optional `ThreadData` (`0x3_0080` or `0x3_0088`, 8 bytes, value `0x1122_3344_5566_7788`) + `ThreadZero` (8 bytes).
 /// - `Zero` (16 bytes).
 /// - Libraries: `c`, `pthread` (both `libc.so.6`, deduplicated), `m` (`libm.so.6`), `gcc_s` (`libgcc_s.so.1`).
+#[cfg(feature = "native")]
 fn linux_native_image(
     alloc: Alloc<'static>,
     with_tls: bool,
@@ -952,6 +968,7 @@ fn linux_native_image(
 /// `ABS64` (including `STB_WEAK` + addend), `R_AARCH64_TLS_TPREL64` + `R_AARCH64_TLSDESC` +
 /// `PT_TLS`, `.eh_frame_hdr` native FDE integration, RELA cell zeroing, and determinism.
 #[test]
+#[cfg(feature = "native")]
 fn elf_native_merge_full_end_to_end() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -1163,6 +1180,7 @@ fn elf_native_merge_full_end_to_end() {
 /// executable's single `PT_TLS`, including when `.tdata` is 8-aligned (upgraded to 16-byte align
 /// via read-only `meta` copy) and when C TLS requires 32-byte alignment (shifting `DESC.root`).
 #[test]
+#[cfg(feature = "native")]
 fn elf_native_merge_coexists_with_rust_tls() {
     use crate::input::CExport;
 
@@ -1273,6 +1291,7 @@ fn elf_native_merge_coexists_with_rust_tls() {
 /// ELF native merge refusals name the exact cause: platform mismatch, missing Rust word, and
 /// Mach-O `__thread_vars` in a Linux image.
 #[test]
+#[cfg(feature = "native")]
 fn elf_native_merge_refusals_are_named() {
     use crate::native_merge::MergeError;
 
@@ -2655,21 +2674,25 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
         assert_eq!(inst_at(&pure_a, pure_slots[2].1 + 12), RET, "slot 2 must be init_plain (unsuffixed)");
 
         // 2. ELF with BOTH Rust .init_array statics AND native C Region::Inits -> ONE contiguous DT_INIT_ARRAY!
-        let img = linux_native_image(alloc, true, 0x3_0080, 3);
-        let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
-        let prog_both = RecordsProgramIn { natives: Some(&img), exports: &c_exports, ..prog_pure_a };
-        let mut both = Vec::new_in(alloc);
-        export_records(&prog_both, Platform::LinuxArm64, &mut both, alloc).expect("ELF Rust + native C inits export");
-        let both_facts = check::elf(&both).expect("check::elf Rust + native C inits");
-        let (both_va, both_sz, both_slots) = read_elf_init_targets(&both);
-        assert_eq!(both_facts.init_array, Some((both_va, 32)), "DT_INIT_ARRAYSZ must merge 24B Rust + 8B C = 32B");
-        assert_eq!(both_sz, 32);
-        assert_eq!(both_slots.len(), 4, "all 4 init_array slots must have R_AARCH64_RELATIVE relocations");
-        assert_eq!([both_slots[0].0, both_slots[1].0, both_slots[2].0, both_slots[3].0], [0, 8, 16, 24]);
-        assert_eq!(inst_at(&both, both_slots[0].1 + 4), RET, "slot 0 is Rust init_98");
-        assert_eq!(inst_at(&both, both_slots[1].1 + 8), RET, "slot 1 is Rust init_99");
-        assert_eq!(inst_at(&both, both_slots[2].1 + 12), RET, "slot 2 is Rust init_plain");
-        assert!(both_slots[3].1 > both_va, "slot 3 points to shifted native C c_init");
+        #[cfg(feature = "native")]
+        {
+            let img = linux_native_image(alloc, true, 0x3_0080, 3);
+            let c_exports = [crate::input::CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
+            let prog_both = RecordsProgramIn { natives: Some(&img), exports: &c_exports, ..prog_pure_a };
+            let mut both = Vec::new_in(alloc);
+            export_records(&prog_both, Platform::LinuxArm64, &mut both, alloc).expect("ELF Rust + native C inits export");
+            let both_facts = check::elf(&both).expect("check::elf Rust + native C inits");
+            let (both_va, both_sz, both_slots) = read_elf_init_targets(&both);
+            assert_eq!(both_facts.init_array, Some((both_va, 32)), "DT_INIT_ARRAYSZ must merge 24B Rust + 8B C = 32B");
+            assert_eq!(both_sz, 32);
+            assert_eq!(both_slots.len(), 4, "all 4 init_array slots must have R_AARCH64_RELATIVE relocations");
+            assert_eq!([both_slots[0].0, both_slots[1].0, both_slots[2].0, both_slots[3].0], [0, 8, 16, 24]);
+            assert_eq!(inst_at(&both, both_slots[0].1 + 4), RET, "slot 0 is Rust init_98");
+            assert_eq!(inst_at(&both, both_slots[1].1 + 8), RET, "slot 1 is Rust init_99");
+            assert_eq!(inst_at(&both, both_slots[2].1 + 12), RET, "slot 2 is Rust init_plain");
+            assert!(both_slots[3].1 > both_va, "slot 3 points to shifted native C c_init");
+            both_slots.free();
+        }
 
         // 3. Mach-O with Rust __mod_init_func statics emits 24-byte __DATA_CONST,__mod_init_func.
         let mut mac_out = Vec::new_in(alloc);
@@ -2695,7 +2718,6 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
             Err(ExportError::BootstrapInitNotPlaced { symbol: sym("NO_SUCH_BOOTSTRAP") })
         );
         pure_slots.free();
-        both_slots.free();
     }
 }
 
@@ -3696,6 +3718,7 @@ fn export_par_macho_delta_patches_in_place_resigns_touched_pages_and_refuses_ove
 }
 
 #[test]
+#[cfg(feature = "native")]
 fn merge_elf_preserves_dso_handle_at_vaddr_zero_for_shifted_nonshared_stubs() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -4196,6 +4219,7 @@ fn linkme_distributed_slice_elf_and_macho_end_to_end() {
 /// NOT ordinal `1` (`/usr/lib/libSystem.B.dylib`). Control: with `natives: None`, `_exit` keeps
 /// `DYLD_CHAINED_IMPORT` with ordinal `1` (`libSystem.B.dylib`).
 #[test]
+#[cfg(feature = "native")]
 fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
@@ -4380,6 +4404,7 @@ fn macho_native_objc_dylib_binds_program_imports_via_flat_lookup() {
 /// 2. Control: when the binary actually imports `iconv_open`, `/usr/lib/libiconv.2.dylib` IS kept
 ///    alongside `/usr/lib/libSystem.B.dylib` with `FLAT_LOOKUP` binding.
 #[test]
+#[cfg(feature = "native")]
 fn macho_dead_strips_unused_libiconv_dylib_and_keeps_when_referenced() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {

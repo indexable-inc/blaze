@@ -30,7 +30,7 @@ use blaze_sim::{Broken, Config, NoPlant, Planted, Point, Tape, check, controls};
 
 use crate::{
     CacheStats, GitFetchPlant, Index, Kind, Mode, Oid, PackError, PackLimits, PackWhy, Pkt, PlantedIndex, TreeError,
-    TreeLimits, TreeWhy, check_advertisement, fetch_request, fetched_pack, files, find_ref, ls_refs,
+    TreeLimits, TreeWhy, check_advertisement, fetch_request, fetched_pack, files, find_ref, ls_refs, oid_of,
 };
 
 /// The test's allocator (D102): the process heap's handle, never `Global`.
@@ -45,8 +45,8 @@ const TREE: TreeLimits = TreeLimits { most_files: 10_000, most_path: 4096, most_
 #[test]
 fn object_ids_are_gits() {
     // `git hash-object` of a file holding "hello world\n".
-    assert_eq!(Oid::of(Kind::Blob, b"hello world\n").to_string(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
-    assert_eq!(Oid::of(Kind::Tree, b"").to_string(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
+    assert_eq!(oid_of(Kind::Blob, b"hello world\n").to_string(), "3b18e512dba79e4c8300dd08aeb37f8e728b8dad");
+    assert_eq!(oid_of(Kind::Tree, b"").to_string(), "4b825dc642cb6eb9a060e54bf8d69288fbee4904");
 }
 
 // ---- a pack writer, for the tests only ----
@@ -168,7 +168,7 @@ fn write_pack(objects: &[(Kind, StdVec<u8>, How)], deltas: &[StdVec<u8>], early:
             }
             How::Ref(base) => {
                 entry_header(7, deltas[i].len(), &mut out);
-                out.extend_from_slice(&Oid::of(objects[*base].0, &objects[*base].1).0);
+                out.extend_from_slice(&oid_of(objects[*base].0, &objects[*base].1).0);
                 out.extend_from_slice(&zlib(&deltas[i]));
             }
         }
@@ -254,7 +254,7 @@ fn build(tape: &Tape) -> Built {
             1 => (Mode::Exec, 0o100755),
             _ => (Mode::Symlink, 0o120000),
         };
-        let oid = Oid::of(Kind::Blob, &content);
+        let oid = oid_of(Kind::Blob, &content);
         dirs.entry(dir).or_default().push((name, mode.1, oid));
         files.insert(path, (mode.0, content.clone()));
         objects.push((Kind::Blob, content, how));
@@ -276,13 +276,13 @@ fn build(tape: &Tape) -> Built {
             continue;
         }
         let bytes = tree_bytes(&mut entries);
-        tree_of.insert(dir, Oid::of(Kind::Tree, &bytes));
+        tree_of.insert(dir, oid_of(Kind::Tree, &bytes));
         objects.push((Kind::Tree, bytes, How::Whole));
         deltas.push(StdVec::new());
         early.push(false);
     }
     let commit = format!("tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\nm\n", tree_of[""]).into_bytes();
-    let commit_oid = Oid::of(Kind::Commit, &commit);
+    let commit_oid = oid_of(Kind::Commit, &commit);
     objects.push((Kind::Commit, commit, How::Whole));
     deltas.push(StdVec::new());
     early.push(false);
@@ -500,11 +500,11 @@ fn deep_chain(tape: &Tape) -> (Built, usize) {
     let deepest = objects.len() - 1;
     let mut entries = StdVec::new();
     for (at, (_, bytes, _)) in objects.iter().enumerate() {
-        entries.push((format!("f{at}"), 0o100644, Oid::of(Kind::Blob, bytes)));
+        entries.push((format!("f{at}"), 0o100644, oid_of(Kind::Blob, bytes)));
     }
     let tree = tree_bytes(&mut entries);
-    let commit = format!("tree {}\n\nm\n", Oid::of(Kind::Tree, &tree)).into_bytes();
-    let commit_oid = Oid::of(Kind::Commit, &commit);
+    let commit = format!("tree {}\n\nm\n", oid_of(Kind::Tree, &tree)).into_bytes();
+    let commit_oid = oid_of(Kind::Commit, &commit);
     objects.push((Kind::Tree, tree, How::Whole));
     objects.push((Kind::Commit, commit, How::Whole));
     deltas.push(StdVec::new());
@@ -612,12 +612,12 @@ fn a_missing_base_and_an_oversized_object_are_refused() {
         out
     };
     let refused = Index::new_in(&alone, PACK, heap()).map(|_| ()).map_err(|e| e.why);
-    assert_eq!(refused, Err(PackWhy::MissingBase { base: Oid::of(Kind::Blob, b"the base") }));
+    assert_eq!(refused, Err(PackWhy::MissingBase { base: oid_of(Kind::Blob, b"the base") }));
     let small = PackLimits { most_object: 4, ..PACK };
     let refused = Index::new_in(&full, small, heap()).map(|_| ()).map_err(|e| e.why);
     assert_eq!(refused, Err(PackWhy::ObjectOver { size: 8, most: 4 }));
     let mut ok = Index::new_in(&full, PACK, heap()).expect("read");
-    let found = ok.find(&Oid::of(Kind::Blob, b"the!")).expect("found by its id");
+    let found = ok.find(&oid_of(Kind::Blob, b"the!")).expect("found by its id");
     let mut bytes = [0u8; 4];
     ok.read(found, &mut bytes).expect("read back");
     assert_eq!(&bytes, b"the!");
@@ -798,9 +798,9 @@ fn one_entry_tree(name: &[u8], mode: u32) -> (StdVec<u8>, Oid) {
     let mut tree = format!("{mode:o} ").into_bytes();
     tree.extend_from_slice(name);
     tree.push(0);
-    tree.extend_from_slice(&Oid::of(Kind::Blob, &blob).0);
-    let commit = format!("tree {}\n\nm\n", Oid::of(Kind::Tree, &tree)).into_bytes();
-    let oid = Oid::of(Kind::Commit, &commit);
+    tree.extend_from_slice(&oid_of(Kind::Blob, &blob).0);
+    let commit = format!("tree {}\n\nm\n", oid_of(Kind::Tree, &tree)).into_bytes();
+    let oid = oid_of(Kind::Commit, &commit);
     let objects =
         vec![(Kind::Blob, blob, How::Whole), (Kind::Tree, tree, How::Whole), (Kind::Commit, commit, How::Whole)];
     (write_pack(&objects, &[StdVec::new(), StdVec::new(), StdVec::new()], &[false; 3]), oid)
@@ -835,9 +835,9 @@ fn gitlink_submodule_is_reported_with_pinned_oid_and_no_blob() {
     tree.extend_from_slice(b"160000 v8\0");
     tree.extend_from_slice(&sub_commit.0);
     let mut root = b"40000 third_party\0".to_vec();
-    root.extend_from_slice(&Oid::of(Kind::Tree, &tree).0);
-    let commit = format!("tree {}\n\nm\n", Oid::of(Kind::Tree, &root)).into_bytes();
-    let commit_oid = Oid::of(Kind::Commit, &commit);
+    root.extend_from_slice(&oid_of(Kind::Tree, &tree).0);
+    let commit = format!("tree {}\n\nm\n", oid_of(Kind::Tree, &root)).into_bytes();
+    let commit_oid = oid_of(Kind::Commit, &commit);
     let objects = vec![
         (Kind::Tree, tree, How::Whole),
         (Kind::Tree, root, How::Whole),
@@ -925,7 +925,7 @@ fn pkt_lines(bytes: &[u8]) -> StdVec<String> {
 #[test]
 fn requests_are_v2s_bytes() {
     let mut out = Vec::new_in(heap());
-    let want = Oid::of(Kind::Blob, b"");
+    let want = oid_of(Kind::Blob, b"");
     fetch_request(want, 1, &mut out).expect("written");
     assert_eq!(
         pkt_lines(&out),
@@ -974,8 +974,8 @@ fn answers_are_read_as_v2_says() {
     };
     assert!(check_advertisement(&no_shallow).is_err());
 
-    let tag = Oid::of(Kind::Tag, b"t");
-    let commit = Oid::of(Kind::Commit, b"c");
+    let tag = oid_of(Kind::Tag, b"t");
+    let commit = oid_of(Kind::Commit, b"c");
     let mut refs = StdVec::new();
     pkt(format!("{commit} refs/heads/main\n").as_bytes(), &mut refs);
     pkt(format!("{tag} refs/tags/v1 peeled:{commit}\n").as_bytes(), &mut refs);
@@ -1008,8 +1008,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
 
     let blob_a = b"alpha v1\n";
     let blob_b = b"beta v1\n";
-    let oid_a = Oid::of(Kind::Blob, blob_a);
-    let oid_b = Oid::of(Kind::Blob, blob_b);
+    let oid_a = oid_of(Kind::Blob, blob_a);
+    let oid_b = oid_of(Kind::Blob, blob_b);
 
     // Build a minimal packfile containing both blobs and record their offsets.
     let mut pack = b"PACK".to_vec();
@@ -1113,8 +1113,8 @@ fn v1_pack_index_parses_searches_and_reads_objects() {
     {
         let base_bytes = b"0123456789abcdef0123456789abcdef";
         let derived_bytes = b"0123456789abcdef0123456789abcdef_ext";
-        let base_oid = Oid::of(Kind::Blob, base_bytes);
-        let derived_oid = Oid::of(Kind::Blob, derived_bytes);
+        let base_oid = oid_of(Kind::Blob, base_bytes);
+        let derived_oid = oid_of(Kind::Blob, derived_bytes);
         // Delta stream: base len (32), result len (36), copy 32 bytes from offset 0, insert "_ext".
         let delta_stream = [32u8, 36u8, 0x80 | 0x10, 32u8, 4u8, b'_', b'e', b'x', b't'];
         let mut dpack = StdVec::new();

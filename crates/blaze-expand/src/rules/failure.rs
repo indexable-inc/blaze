@@ -2,7 +2,7 @@
 //! the furthest any got, the token there and what the arm expected (rustc's
 //! `failed_to_match_macro`). Run only for a call that fails, so a call that expands pays nothing.
 
-use blaze_mem::frame::Frame;
+use crate::frame::Frame;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use core::fmt::{self, Write as _};

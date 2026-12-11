@@ -1,0 +1,247 @@
+//! Chunked bump allocation over the process heap.
+
+extern crate std;
+
+use self::std::alloc::Global;
+use core::{
+    alloc::{AllocError, Allocator, Layout},
+    fmt,
+    ptr::NonNull,
+};
+
+/// How a [`HeapArena`] takes its memory.
+#[derive(Clone, Copy, Debug)]
+pub struct HeapArenaOpts {
+    /// Bytes of its first chunk; each later chunk is twice the last, or what one request
+    /// needs.
+    pub chunk: usize = 16 << 10,
+}
+
+/// The maximum number of chunks a [`HeapArena`] holds.
+pub const HEAP_ARENA_CHUNKS: usize = 40;
+
+/// The alignment of every chunk, so a request aligned up to it costs no more than its padding.
+const CHUNK_ALIGN: usize = 16;
+
+/// A bump arena backed by the process heap: chunks handed out by a cursor, never freed
+/// one block at a time; [`HeapArena::reset`] (through `&mut`) frees all but the first, and
+/// dropping it frees all. Its arena (`arena.arena()`) grows its newest block in place
+/// ([`ExtendTop`](crate::ExtendTop)), as blaze-mem's `Frame` does, and tracks bytes handed out
+/// ([`HeapArena::used`]) and reserved ([`HeapArena::held`]).
+///
+/// Invariants: `chunks[..count]` are the live chunks, each a block of the process heap made with
+/// the layout recorded beside it; `floor..end` is the current chunk's (the last one's) bytes,
+/// `cursor` in it with that chunk's provenance; bytes `floor..cursor` are handed out, the rest
+/// free. With no chunk, `cursor` is null and `floor == end == 0`.
+#[repr(C)]
+pub struct HeapArena {
+    /// First: the handles' table, made by `Header::of::<HeapArena>()` in `with_opts`, never written
+    /// after.
+    header: crate::Header,
+    chunks: [core::cell::Cell<(*mut u8, usize)>; HEAP_ARENA_CHUNKS],
+    count: core::cell::Cell<usize>,
+    cursor: core::cell::Cell<*mut u8>,
+    floor: core::cell::Cell<usize>,
+    end: core::cell::Cell<usize>,
+    /// Bytes handed out in chunks before the current one (each up to where it stopped).
+    before: core::cell::Cell<usize>,
+    held: core::cell::Cell<usize>,
+    first: usize,
+}
+
+impl HeapArena {
+    /// An empty arena with the default initial chunk size.
+    pub fn new() -> Self {
+        Self::with_opts(HeapArenaOpts { .. })
+    }
+
+    /// An empty arena with a custom initial chunk size.
+    pub fn with_chunk(chunk: usize) -> Self {
+        Self::with_opts(HeapArenaOpts { chunk })
+    }
+
+    /// An empty arena with the given options.
+    pub fn with_opts(opts: HeapArenaOpts) -> Self {
+        HeapArena {
+            header: crate::Header::of::<HeapArena>(),
+            chunks: [const { core::cell::Cell::new((core::ptr::null_mut(), 0)) }; HEAP_ARENA_CHUNKS],
+            count: core::cell::Cell::new(0),
+            cursor: core::cell::Cell::new(core::ptr::null_mut()),
+            floor: core::cell::Cell::new(0),
+            end: core::cell::Cell::new(0),
+            before: core::cell::Cell::new(0),
+            held: core::cell::Cell::new(0),
+            first: opts.chunk.max(CHUNK_ALIGN),
+        }
+    }
+
+    /// The allocator handle for this arena.
+    #[inline]
+    pub fn alloc(&self) -> crate::Alloc<'_> {
+        crate::Alloc::of(self)
+    }
+
+    /// The bump handle for this arena.
+    #[inline]
+    pub fn bump(&self) -> crate::Bump<'_> {
+        crate::Bump::of(self)
+    }
+
+    /// The arena handle, with in-place growth for the newest block.
+    #[inline]
+    pub fn arena(&self) -> crate::Arena<'_> {
+        crate::Arena::of_frame(self)
+    }
+
+    /// Bytes handed out since it was made or last reset, alignment padding included: what the
+    /// containers over it took.
+    pub fn used(&self) -> usize {
+        self.before.get() + (self.cursor.get().addr() - self.floor.get())
+    }
+
+    /// Bytes of the chunks it holds.
+    pub fn held(&self) -> usize {
+        self.held.get()
+    }
+
+    /// Takes everything back: every chunk but the first freed, the first's bytes free again.
+    /// `&mut self` shows no block is live.
+    pub fn reset(&mut self) {
+        let count = self.count.get();
+        for at in (1..count).rev() {
+            self.free_chunk(at);
+        }
+        self.count.set(count.min(1));
+        self.before.set(0);
+        if count == 0 {
+            return;
+        }
+        let (base, size) = self.chunks[0].get();
+        self.held.set(size);
+        self.cursor.set(base);
+        self.floor.set(base.addr());
+        self.end.set(base.addr() + size);
+    }
+
+    /// Gives chunk `at` back to the process heap and forgets it.
+    fn free_chunk(&self, at: usize) {
+        let (base, size) = self.chunks[at].replace((core::ptr::null_mut(), 0));
+        // SAFETY: chunk `at` was allocated from the process heap with this layout (`chunk_for`),
+        // and no block of it is live: the caller holds `&mut self` (or is the drop).
+        unsafe {
+            let layout = Layout::from_size_align_unchecked(size, CHUNK_ALIGN);
+            Global.deallocate(NonNull::new_unchecked(base), layout);
+        }
+        self.held.set(self.held.get() - size);
+    }
+
+    /// A fresh chunk with room for `layout`, made current; `AllocError` when the table is
+    /// full or the heap refuses.
+    #[cold]
+    fn chunk_for(&self, layout: Layout) -> Result<(), AllocError> {
+        let count = self.count.get();
+        if count == HEAP_ARENA_CHUNKS {
+            return Err(AllocError);
+        }
+        let last = if count == 0 { self.first / 2 } else { self.chunks[count - 1].get().1 };
+        let need = layout.size().checked_add(layout.align()).ok_or(AllocError)?;
+        let size = last.saturating_mul(2).max(self.first).max(need);
+        let size = size.checked_next_multiple_of(CHUNK_ALIGN).ok_or(AllocError)?;
+        let chunk_layout = Layout::from_size_align(size, CHUNK_ALIGN).map_err(|_| AllocError)?;
+        let base = Global.allocate(chunk_layout)?.cast::<u8>().as_ptr();
+        self.chunks[count].set((base, size));
+        self.count.set(count + 1);
+        self.held.set(self.held.get() + size);
+        self.before.set(self.used());
+        self.cursor.set(base);
+        self.floor.set(base.addr());
+        self.end.set(base.addr() + size);
+        Ok(())
+    }
+}
+
+impl Default for HeapArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HeapArena {
+    fn drop(&mut self) {
+        for at in 0..self.count.get() {
+            self.free_chunk(at);
+        }
+    }
+}
+
+impl fmt::Debug for HeapArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeapArena").field("used", &self.used()).field("held", &self.held()).finish()
+    }
+}
+
+// SAFETY: a block is a range of the current chunk at or past the cursor, handed out once, the
+// cursor moved past it; chunks are disjoint heap blocks, freed only through `&mut self`
+// (`reset`) or by the drop. `deallocate` gives nothing back; the default `grow` and `shrink`
+// take a fresh block and copy.
+unsafe impl Allocator for HeapArena {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        if layout.size() == 0 {
+            // A zero-sized block is any aligned non-null address.
+            let ptr = core::ptr::without_provenance_mut::<u8>(layout.align());
+            // SAFETY: an alignment is never zero.
+            return Ok(NonNull::slice_from_raw_parts(unsafe { NonNull::new_unchecked(ptr) }, 0));
+        }
+        let fits = |cursor: *mut u8| {
+            let at = cursor.addr().checked_next_multiple_of(layout.align())?;
+            let end = at.checked_add(layout.size())?;
+            (end <= self.end.get() && !cursor.is_null()).then_some((at, end))
+        };
+        let (at, end) = match fits(self.cursor.get()) {
+            Some(span) => span,
+            None => {
+                self.chunk_for(layout)?;
+                fits(self.cursor.get()).ok_or(AllocError)?
+            }
+        };
+        let cursor = self.cursor.get();
+        self.cursor.set(cursor.with_addr(end));
+        // SAFETY: `at` is in the current chunk (`floor <= cursor <= at < end <= chunk end`), so
+        // not null.
+        let ptr = unsafe { NonNull::new_unchecked(cursor.with_addr(at)) };
+        Ok(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, _ptr: NonNull<u8>, _layout: Layout) {}
+}
+
+// SAFETY: this repr(C) type starts with its own header, initialized in with_opts
+// and left unchanged for the life of the arena.
+unsafe impl crate::Headed for HeapArena {}
+
+// SAFETY: what `&HeapArena` hands out stays live and in place for the borrow: nothing through a
+// shared borrow frees, rewinds or reuses a block (`deallocate` does nothing; the in-place
+// growth below takes only free bytes past the cursor); `reset` takes `&mut self`, and the drop
+// ownership. No lifetime in the type.
+unsafe impl crate::BumpAlloc for HeapArena {}
+
+// Sound under `min_specialization`: a concrete type with no lifetime.
+impl crate::ExtendTop for HeapArena {
+    unsafe fn extend_top(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> crate::Extension {
+        let (addr, cursor) = (ptr.addr().get(), self.cursor.get());
+        // The newest block ends at the cursor, inside the current chunk; any other block,
+        // this arena's or another's, does not (blocks never overlap).
+        let newest = old.size() > 0
+            && addr >= self.floor.get()
+            && addr.checked_add(old.size()) == Some(cursor.addr())
+            && addr.is_multiple_of(new.align());
+        let Some(end) = addr.checked_add(new.size()).filter(|&end| newest && end <= self.end.get()) else {
+            return Ok(None);
+        };
+        self.cursor.set(cursor.with_addr(end));
+        // The chunk's pointer, so the block's provenance covers its new bytes.
+        // SAFETY: `addr >= floor`, inside the current chunk, so not null.
+        let block = unsafe { NonNull::new_unchecked(cursor.with_addr(addr)) };
+        Ok(Some(NonNull::slice_from_raw_parts(block, new.size())))
+    }
+}

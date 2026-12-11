@@ -21,7 +21,7 @@ blaze-hex.workspace = true
 # The packages' facts (`layout::Member`) and the lock (`lock::Lock`), on blaze's own crates only.
 blaze-manifest = { workspace = true, default-features = false }
 # A registry dependency's requirement, matched against the lock's versions when two of one name are locked.
-blaze-semver.workspace = true
+blaze-semver = { path = "../blaze-semver", default-features = false }
 # `[target.'cfg(..)'.dependencies]`: the predicate parsed by the one cfg parser.
 blaze-cond.workspace = true
 # `PackageEdition`: a unit's edition as its manifest wrote it.
@@ -30,14 +30,13 @@ edition.workspace = true
 # by the fetch plan's `SourceId`; a git commit's id. Directly on `blaze-pack`, severing the 36K LOC
 # `blaze-fetch` + HTTP/tar/bzip2 choke edge.
 blaze-pack.workspace = true
-blaze-git-fetch = { path = "../blaze-git-fetch", default-features = false }
 # `sources`: the fetch crate's refusals shown in our errors (`Shown`).
 blaze-text.workspace = true
-# `record`: the source digest a graph's record is keyed by (`Hasher`, `ContentId`); by path, as
-# blaze-fetch takes it, without the workspace line's serde feature.
-blaze-ids.workspace = true
+# `record`: the source digest a graph's record is keyed by (`Hasher`, `ContentId`); `sources`:
+# a git commit's object id (`git_oid::Oid`).
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # `sources`: a git commit's manifests scanned for `package.name`, as cargo finds a git package.
-blaze-toml.workspace = true
+blaze-toml = { path = "../blaze-toml", default-features = false }
 
 [dev-dependencies]
 # `blaze_own::testing`: the tests' heap and bump (no `Alloc::global()`); `testing` turns on

@@ -13,18 +13,22 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+native = ["dep:blaze-native"]
+
 [dependencies]
 # The code record (`CodeView`, `Symbol`, `Target`) and the AArch64 site encoders (`a64`).
 blaze-code.workspace = true
 # `Vec` and `Alloc`: every table in the allocator the caller names.
 blaze-own.workspace = true
 # O(1) symbol, data, and import index tables (`FixedState` SwissTable, `#![no_std]`).
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # The report's profile and identity digits; a pinned dylib's digest checked as lowercase hex.
 blaze-hex.workspace = true
 # The domain-separated BLAKE3 `Hasher`: fold digests, the file's identity (`LC_UUID`, build id).
 # By path, as blaze-code takes it: the workspace entry turns on its `serde` adapter.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # The code directory's page hashes (Mach-O's ad-hoc signature is SHA-256 by its format).
 blaze-sha256.workspace = true
 # Bundle diagnostics use the native Show interface.
@@ -36,9 +40,10 @@ blaze-leb128.workspace = true
 blaze-tier.workspace = true
 # The native image (`Image`, its regions and fixups) and the library table: the native library
 # record's dylib (native_dylib.rs, NATIVE.md W4).
-blaze-native.workspace = true
+blaze-native = { workspace = true, optional = true }
 
 [dev-dependencies]
+blaze-export.workspace = true
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()` and `TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }

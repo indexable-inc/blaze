@@ -13,27 +13,36 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+data = ["dep:blaze-data"]
+roots = ["dep:blaze-roots"]
+radix = ["dep:blaze-radix"]
+rng = ["dep:blaze-rng"]
+meter = ["dep:blaze-meter"]
+
 [dependencies]
 # By path, not `.workspace`: the workspace entries turn on the adapter features the crates above
 # need, which a member's entry cannot turn off, so this crate's own graph would hold them.
 blaze-blake3.workspace = true
 # The IDs' `ToValue`/`FromValue` (src/data.rs); on blaze-own alone.
-blaze-data.workspace = true
+blaze-data = { workspace = true, optional = true }
 blaze-own.workspace = true
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # A `ContentId`'s digits through `{}` and `{:x}` (on blaze-own alone).
 blaze-hex.workspace = true
 # `Int::widen_to`: a length as the u64 a key part holds, with no `as` (src/key.rs).
 blaze-int.workspace = true
 # `RelPath`: the one path form a key part takes, root-relative (src/key.rs).
-blaze-roots.workspace = true
+blaze-roots = { workspace = true, optional = true }
 # D169's meter: bytes hashed and digests made, on the thread that hashed them.
-blaze-meter.workspace = true
-blaze-radix.workspace = true
-blaze-rng.workspace = true
+blaze-meter = { workspace = true, optional = true }
+blaze-radix = { workspace = true, optional = true }
+blaze-rng = { workspace = true, optional = true }
 blaze-swiss.workspace = true
 
 [dev-dependencies]
+blaze-ids = { workspace = true, features = ["data", "roots", "radix", "rng", "meter"] }
 blaze-alloc-count.workspace = true
 # `testing::TestHeap`: the tests' root allocator (D102).
 blaze-own = { workspace = true, features = ["testing"] }
