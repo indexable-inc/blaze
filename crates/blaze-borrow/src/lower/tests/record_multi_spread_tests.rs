@@ -87,7 +87,7 @@ fn run_multi_spread_case(use_field_after: &str, override_x: bool) -> Result<Vec<
     let s_let = b.let_(pr, None, rec);
 
     let la2 = b.local(pa);
-    let field_use = b.e(Expr::Field { base: la2, name: Name::of(use_field_after) });
+    let field_use = b.field_expr(la2, use_field_after);
     let p_take = b.path(&["take_nc"]);
     let call_take = b.call(p_take, &[field_use]);
     let s_take = b.semi(call_take);

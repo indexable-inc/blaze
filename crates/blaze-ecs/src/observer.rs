@@ -185,10 +185,10 @@ impl<'a> Monitor<'a> {
         let was_matching = self.matched.contains(&entity);
         if !was_matching && now_matches {
             let _ = self.matched.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
-            self.emit(Event { kind: .OnEnter, entity, id: Id::Tag(entity) })?;
+            self.emit(Event { kind: EventKind::OnEnter, entity, id: Id::Tag(entity) })?;
         } else if was_matching && !now_matches {
             let _ = self.matched.remove(&entity);
-            self.emit(Event { kind: .OnLeave, entity, id: Id::Tag(entity) })?;
+            self.emit(Event { kind: EventKind::OnLeave, entity, id: Id::Tag(entity) })?;
         }
         Ok(())
     }

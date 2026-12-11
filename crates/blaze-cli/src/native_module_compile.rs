@@ -2559,6 +2559,9 @@ fn host_isa() -> Result<Isa, SelfCompileError> {
         Platform::MacosArm64 => Ok(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs }),
         Platform::LinuxArm64 => Ok(Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::Linux }),
         Platform::LinuxX86_64 => Ok(Isa { arch: blaze_emit::Arch::X86_64, lse: false, os: Os::Linux }),
+        Platform::WindowsX86_64 | Platform::WindowsArm64 => Err(SelfCompileError::Failed(
+            std::string::String::from("Windows native proc-macro/build-script compilation is not supported by host_isa yet"),
+        )),
     }
 }
 

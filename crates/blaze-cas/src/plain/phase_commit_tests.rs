@@ -509,7 +509,8 @@ fn auto_tier_merge_during_commit_is_lossless_for_unleased_records() {
         "foreground commits must never synchronously tier-merge even past AUTO_TIER_MERGE_FG"
     );
     assert_eq!(p2.core().segments().len(), 136, "all 136 segments stay unmerged until explicit/bg GC");
-    assert!(p2.needs_bg_gc(p2.driver().wall_ns()), "open segments past threshold must wake bg GC");
+    let now = p2.driver().wall_ns();
+    assert!(p2.needs_bg_gc(now), "open segments past threshold must wake bg GC");
 
     // Explicit lossless tiered merge (`fold_tiered_slice` + flip) folds tiers off the foreground
     // commit path without dropping Process 1's unleased, unrooted records.
@@ -1974,7 +1975,8 @@ fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_c
 
         assert_eq!(w.core().segments().len(), 150, "expected 150 unmerged segments (> AUTO_TIER_MERGE_FG)");
         assert_eq!(w.core().put_path().merged_bytes, 0, "150 foreground commits must never synchronously tier-merge");
-        assert!(w.needs_bg_gc(w.driver().wall_ns()), "150 open segments must wake detached background GC");
+        let now = w.driver().wall_ns();
+        assert!(w.needs_bg_gc(now), "150 open segments must wake detached background GC");
         w.into_driver()
     };
 
@@ -2009,7 +2011,8 @@ fn foreground_commit_is_constant_work_over_150_segment_indexed_store_and_bg_gc_c
             mapped_after <= 20,
             "1-key incremental commit over 150-segment indexed store must map O(1) segments (got {mapped_after} of {named_after})"
         );
-        assert!(w2.needs_bg_gc(w2.driver().wall_ns()), "151 open segments must flag detached bg GC");
+        let now = w2.driver().wall_ns();
+        assert!(w2.needs_bg_gc(now), "151 open segments must flag detached bg GC");
         w2.into_driver()
     };
 

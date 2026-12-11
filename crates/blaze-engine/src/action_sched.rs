@@ -55,7 +55,7 @@ pub const DEFAULT_MIN_DEQUE_CAPACITY: usize = 64;
 pub const DEFAULT_MAX_IDLE_ROUNDS: u64 = 4096;
 
 /// Dense action identifier within one [`ActionGraph`] (`0..graph.len()`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionId(pub u32);
 
 /// Uniform compiler action kind scheduled by [`ActionScheduler`] with zero phase barriers.
@@ -127,11 +127,11 @@ pub struct DeltaRef {
 }
 
 /// Typed non-zero failure code returned by [`ActionExecutor::execute`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ActionFailCode(pub u32);
 
 /// Typed refusal returned by graph construction or scheduler execution (no panics in core).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedError {
     /// Worker count must be at least 1.
     ZeroWorkers,
@@ -1156,7 +1156,7 @@ pub trait ActionExecutor: Sync {
 pub trait ParallelScope {
     /// Executes `worker_fn(worker_id, slot)` once per element of `slots` (potentially concurrently
     /// on OS threads) and returns only after every worker completes.
-    fn run_workers<S, F>(&self, slots: &mut [S], worker_fn: F)
+    fn run_workers<#[blaze::linear] S, F>(&self, slots: &mut [S], worker_fn: F)
     where
         S: Send,
         F: Fn(usize, &mut S) + Sync;
@@ -1628,7 +1628,8 @@ impl ActionScheduler {
 
         let p = cfg.workers;
         let nodes = graph.nodes();
-        let mut rngs = match with alloc = alloc { init_rngs(p, cfg.seed) } {
+        let rngs_res = with alloc = alloc { init_rngs(p, cfg.seed) };
+        let mut rngs = match rngs_res {
             Ok(v) => v,
             Err(err) => {
                 state.drop_with(alloc);
@@ -1671,7 +1672,7 @@ impl ActionScheduler {
                         for s in slots.as_slice() {
                             total_exec = total_exec.saturating_add(s.actions_executed);
                         }
-                        slot.error = Some(SchedError::Stalled {
+                        slots.as_mut_slice()[worker_id].error = Some(SchedError::Stalled {
                             remaining: rem,
                             executed: total_exec,
                         });
@@ -2091,7 +2092,8 @@ where
         payload: PayloadSlice { offset: payload_offset, len: payload_len },
         duration_ns,
     };
-    if with alloc = alloc { slot.slab.entries.try_push(entry) }.is_err() {
+    let push_res = with alloc = alloc { slot.slab.entries.try_push(entry) };
+    if push_res.is_err() {
         return Err(SchedError::AllocFailed);
     }
 
@@ -2291,7 +2293,7 @@ mod tests {
     struct StdThreadScope;
 
     impl ParallelScope for StdThreadScope {
-        fn run_workers<S, F>(&self, slots: &mut [S], worker_fn: F)
+        fn run_workers<#[blaze::linear] S, F>(&self, slots: &mut [S], worker_fn: F)
         where
             S: Send,
             F: Fn(usize, &mut S) + Sync,

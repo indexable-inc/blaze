@@ -160,27 +160,27 @@ impl Id {
     /// Wrap a [`ComponentId`] as an [`Id`].
     #[inline]
     pub const fn component(cid: ComponentId) -> Self {
-        .Component(cid)
+        Self::Component(cid)
     }
 
     /// Wrap a tag [`Entity`] as an [`Id`].
     #[inline]
     pub const fn tag(entity: Entity) -> Self {
-        .Tag(entity)
+        Self::Tag(entity)
     }
 
     /// Construct a `(relation, target)` pair [`Id`].
     #[inline]
     pub const fn pair(relation: Entity, target: Entity) -> Self {
-        .Pair(relation, target)
+        Self::Pair(relation, target)
     }
 
     /// Extract the inner [`ComponentId`] if this is a component ID.
     #[inline]
     pub const fn as_component(self) -> Option<ComponentId> {
         match self {
-            .Component(cid) => Some(cid),
-            .Tag(_) | .Pair(_, _) => None,
+            Self::Component(cid) => Some(cid),
+            Self::Tag(_) | Self::Pair(_, _) => None,
         }
     }
 
@@ -188,8 +188,8 @@ impl Id {
     #[inline]
     pub const fn as_pair(self) -> Option<(Entity, Entity)> {
         match self {
-            .Pair(r, t) => Some((r, t)),
-            .Component(_) | .Tag(_) => None,
+            Self::Pair(r, t) => Some((r, t)),
+            Self::Component(_) | Self::Tag(_) => None,
         }
     }
 
@@ -201,12 +201,12 @@ impl Id {
             return true;
         }
         match (self, pattern) {
-            (.Pair(r, t), .Pair(pr, pt)) => {
+            (Self::Pair(r, t), Self::Pair(pr, pt)) => {
                 let rel_ok = pr == wildcard || pr == any || pr == r;
                 let tgt_ok = pt == wildcard || pt == any || pt == t;
                 rel_ok && tgt_ok
             }
-            (.Component(_), _) | (.Tag(_), _) | (.Pair(_, _), .Component(_) | .Tag(_)) => false,
+            (Self::Component(_), _) | (Self::Tag(_), _) | (Self::Pair(_, _), Self::Component(_) | Self::Tag(_)) => false,
         }
     }
 

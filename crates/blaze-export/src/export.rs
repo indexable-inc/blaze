@@ -855,7 +855,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             (eh.functions, identity, bound, fn_got_rela_at)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {
-            let _ = LinearGuard::dismiss(natives);
+            drop(natives);
             let arch = match pe::PeArch::of_platform(platform) {
                 Some(arch) => arch,
                 None => return Err(ExportError::Native(MergeError::Platform).into()),
@@ -1213,7 +1213,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             (eh.functions, identity, bound)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {
-            let _ = LinearGuard::dismiss(natives);
+            drop(natives);
             let arch = pe::PeArch::of_platform(platform)
                 .ok_or(ExportError::Native(MergeError::Platform))?;
             let mut pe_exports = LinearGuard::new(

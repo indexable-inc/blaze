@@ -1921,15 +1921,17 @@ mod tests {
             assert_eq!(resolver.arena.cache_hits(), 1);
 
             // Non-Reflect target refused cleanly.
-            let non_reflect = resolver.resolve_blanket_assoc_type(
-                has_partial,
-                patch_name,
-                "OpaquePatch",
-                "Opaque",
-                Edition::Edition2024,
-                ext,
-            );
-            assert!(matches!(non_reflect, Err(ComptimeTypeError::TargetNotReflectable { .. })));
+            let non_reflect = resolver
+                .resolve_blanket_assoc_type(
+                    has_partial,
+                    patch_name,
+                    "OpaquePatch",
+                    "Opaque",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .unwrap_err();
+            assert!(matches!(non_reflect, ComptimeTypeError::TargetNotReflectable { .. }));
 
             // 3. `type ParticleCols = SoaColumns(Particle);`
             let cols = resolver.resolve_type_alias(view, ItemIdx(1)).expect("ParticleCols");
@@ -1956,21 +1958,23 @@ mod tests {
             assert_eq!(expanded.slab.file.item_name_text(4), "set_active");
 
             // 5. Unrelated qualified path `bogus::Partial(User)` is refused (never hijacks built-in).
-            let bogus_err = resolver.eval_struct_call(
-                "Bogus",
-                "bogus::Partial",
-                "User",
-                Edition::Edition2024,
-                ext,
-            );
-            assert!(matches!(bogus_err, Err(ComptimeTypeError::UnknownComptimeFn { .. })));
+            let bogus_err = resolver
+                .eval_struct_call(
+                    "Bogus",
+                    "bogus::Partial",
+                    "User",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .unwrap_err();
+            assert!(matches!(bogus_err, ComptimeTypeError::UnknownComptimeFn { .. }));
 
             // 6. Plain Rust `edition = "2024"` (`Extensions::NONE`) is strictly rejected/unaffected.
             let plain_file =
                 lower_file(b"type Plain = Fn(u32);", Edition::Edition2024, Extensions::NONE)
                     .expect("plain Rust");
-            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0));
-            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+            let plain_err = resolver.resolve_type_alias(plain_file.view(), ItemIdx(0)).unwrap_err();
+            assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
 
             plain_file.drop_with(alloc);
             expanded.drop_with(alloc);
@@ -2090,23 +2094,23 @@ mod tests {
                 .unwrap();
 
             let file_col = lower_file(src_collision, Edition::Edition2024, ext).expect("lower col");
-            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0));
+            let err_col = resolver.resolve_impl_for_block(file_col.view(), ItemIdx(0)).unwrap_err();
             assert!(matches!(
                 err_col,
-                Err(ComptimeTypeError::ImplFor(ImplForError::CollidingExistingMethod {
+                ComptimeTypeError::ImplFor(ImplForError::CollidingExistingMethod {
                     method_name,
                     field_name,
-                })) if method_name.kept() == "id" && field_name.kept() == "id"
+                }) if method_name.kept() == "id" && field_name.kept() == "id"
             ));
 
             let file_bad = lower_file(src_invalid, Edition::Edition2024, ext).expect("lower bad");
-            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0));
+            let err_bad = resolver.resolve_impl_for_block(file_bad.view(), ItemIdx(0)).unwrap_err();
             assert!(matches!(
                 err_bad,
-                Err(ComptimeTypeError::ImplFor(ImplForError::InvalidGeneratedIdent {
+                ComptimeTypeError::ImplFor(ImplForError::InvalidGeneratedIdent {
                     reason: IdentError::InvalidStart { ch: '0' },
                     ..
-                }))
+                })
             ));
 
             file_col.drop_with(alloc);
@@ -2271,27 +2275,32 @@ mod tests {
             // and must NOT register `"UserKeys"` as an alias on error.
             let fresh_src = b"type LeakedCheckKeys = KeyOf<User>;";
             let fresh_file = lower_file(fresh_src, Edition::Edition2024, ext).expect("lower keys");
-            let non_struct_err = resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0));
-            assert!(matches!(non_struct_err, Err(ComptimeTypeError::ExpectedStructResult { .. })));
+            let non_struct_err =
+                resolver.resolve_type_alias(fresh_file.view(), ItemIdx(0)).unwrap_err();
+            assert!(matches!(non_struct_err, ComptimeTypeError::ExpectedStructResult { .. }));
             assert!(resolver.lookup_target_ty("LeakedCheckKeys").is_none());
 
             // Malformed unbalanced delimiters return InvalidTypeExpr, not TargetNotReflectable.
-            let bad_delim = resolver.eval_type_expr(
-                "BadDelim",
-                "User)>[\"id\"]",
-                Edition::Edition2024,
-                ext,
-            );
-            assert!(matches!(bad_delim, Err(ComptimeTypeError::InvalidTypeExpr { .. })));
+            let bad_delim = resolver
+                .eval_type_expr(
+                    "BadDelim",
+                    "User)>[\"id\"]",
+                    Edition::Edition2024,
+                    ext,
+                )
+                .unwrap_err();
+            assert!(matches!(bad_delim, ComptimeTypeError::InvalidTypeExpr { .. }));
 
             // 10. Plain Rust (`Extensions::NONE`) strictly rejected.
-            let plain_err = resolver.eval_type_expr(
-                "PlainOmit",
-                "Omit<User, \"password\">",
-                Edition::Edition2024,
-                Extensions::NONE,
-            );
-            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+            let plain_err = resolver
+                .eval_type_expr(
+                    "PlainOmit",
+                    "Omit<User, \"password\">",
+                    Edition::Edition2024,
+                    Extensions::NONE,
+                )
+                .unwrap_err();
+            assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
 
             fresh_file.drop_with(alloc);
             long_res.drop_with(alloc);
@@ -2481,13 +2490,15 @@ mod tests {
             ));
 
             // 7. Plain Rust (`Extensions::NONE`) strictly rejected.
-            let plain_err = resolver.eval_type_expr(
-                "PlainArchived",
-                "Archived<Packet>",
-                Edition::Edition2024,
-                Extensions::NONE,
-            );
-            assert!(matches!(plain_err, Err(ComptimeTypeError::RequiresBlazeEdition)));
+            let plain_err = resolver
+                .eval_type_expr(
+                    "PlainArchived",
+                    "Archived<Packet>",
+                    Edition::Edition2024,
+                    Extensions::NONE,
+                )
+                .unwrap_err();
+            assert!(matches!(plain_err, ComptimeTypeError::RequiresBlazeEdition));
 
             archived_port.drop_with(alloc);
             hybrid_bracket.drop_with(alloc);

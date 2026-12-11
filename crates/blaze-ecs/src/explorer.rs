@@ -557,18 +557,18 @@ using alloc: Alloc<'a> {
             if name == "Prefab" {
                 include_prefabs = true;
             }
-            if let Some(cid) = world.component_id_by_name(name) {
-                if let Err(err) = spec.0.push_with(Id::Component(cid)) {
-                    return ecs_error_response(err);
-                }
+            let id = if let Some(cid) = world.component_id_by_name(name) {
+                Id::Component(cid)
             } else if let Some(tag_ent) = world.entity_by_name(name) {
-                if let Err(err) = spec.0.push_with(Id::Tag(tag_ent)) {
-                    return ecs_error_response(err);
-                }
+                Id::Tag(tag_ent)
             } else {
                 impossible = true;
                 break;
-            }
+            };
+            spec = match dismiss(spec).with(id) {
+                Ok(updated) => guard(updated, alloc),
+                Err(err) => return ecs_error_response(err),
+            };
         }
     }
 
@@ -580,20 +580,22 @@ using alloc: Alloc<'a> {
                 if name.is_empty() {
                     continue;
                 }
-                if let Some(cid) = world.component_id_by_name(name) {
-                    if let Err(err) = spec.0.push_without(Id::Component(cid)) {
-                        return ecs_error_response(err);
-                    }
+                let id = if let Some(cid) = world.component_id_by_name(name) {
+                    Id::Component(cid)
                 } else if let Some(tag_ent) = world.entity_by_name(name) {
-                    if let Err(err) = spec.0.push_without(Id::Tag(tag_ent)) {
-                        return ecs_error_response(err);
-                    }
-                }
+                    Id::Tag(tag_ent)
+                } else {
+                    continue;
+                };
+                spec = match dismiss(spec).without(id) {
+                    Ok(updated) => guard(updated, alloc),
+                    Err(err) => return ecs_error_response(err),
+                };
             }
         }
     }
 
-    spec.0.set_include_prefabs(include_prefabs);
+    let spec = guard(dismiss(spec).include_prefabs(include_prefabs), alloc);
 
     let mut matched_vals = blaze_own::Vec::new_in(alloc);
     if !impossible {
@@ -816,29 +818,29 @@ using alloc: Alloc<'_> {
 fn ecs_error_response(err: EcsError) -> Result<ExplorerResponse, AllocFailure>
 using alloc: Alloc<'_> {
     let status = match err {
-        .Alloc(a) => return Err(a),
-        .DeadEntity(_)
-        | .UnknownComponent(_)
-        | .MissingComponent(_)
-        | .SlotNotFound { .. } => 404,
-        .ComponentAlreadyRegistered(_)
-        | .ComponentTypeMismatch { .. }
-        | .AliasedComponentAccess(_)
-        | .ConflictingAccess { .. }
-        | .HierarchyCycle { .. }
-        | .InvalidWildcardUse
-        | .DuplicateEntityName
-        | .InvalidTable(_)
-        | .RowOutOfBounds { .. }
-        | .EntityCapacityExceeded
-        | .ComponentCapacityExceeded
-        | .SystemAccessConflict { .. }
-        | .TraversalBoundExceeded { .. }
-        | .OneOfViolation { .. }
-        | .OnDeleteTargetPanic { .. }
-        | .ComponentNotToggleable(_)
-        | .DeferDepthUnderflow
-        | .InvalidSnapshot { .. } => 400,
+        EcsError::Alloc(a) => return Err(a),
+        EcsError::DeadEntity(_)
+        | EcsError::UnknownComponent(_)
+        | EcsError::MissingComponent(_)
+        | EcsError::SlotNotFound { .. } => 404,
+        EcsError::ComponentAlreadyRegistered(_)
+        | EcsError::ComponentTypeMismatch { .. }
+        | EcsError::AliasedComponentAccess(_)
+        | EcsError::ConflictingAccess { .. }
+        | EcsError::HierarchyCycle { .. }
+        | EcsError::InvalidWildcardUse
+        | EcsError::DuplicateEntityName
+        | EcsError::InvalidTable(_)
+        | EcsError::RowOutOfBounds { .. }
+        | EcsError::EntityCapacityExceeded
+        | EcsError::ComponentCapacityExceeded
+        | EcsError::SystemAccessConflict { .. }
+        | EcsError::TraversalBoundExceeded { .. }
+        | EcsError::OneOfViolation { .. }
+        | EcsError::OnDeleteTargetPanic { .. }
+        | EcsError::ComponentNotToggleable(_)
+        | EcsError::DeferDepthUnderflow
+        | EcsError::InvalidSnapshot { .. } => 400,
     };
     let mut msg = guard(CapString::new(), alloc);
     {

@@ -271,11 +271,11 @@ pub fn step_and_pack(
             let force = (dist - rest) * k;
             let ux = dx / dist;
             let uy = dy / dist;
-            if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
+            if let Some(sa) = sim.0.get_mut(a) {
                 sa.fx += ux * force;
                 sa.fy += uy * force;
             }
-            if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
+            if let Some(sb) = sim.0.get_mut(b) {
                 sb.fx -= ux * force;
                 sb.fy -= uy * force;
             }
@@ -330,16 +330,16 @@ pub fn step_and_pack(
     // Highlight hovered node & relational neighbors
     let hover_idx = hovered_slot.and_then(|hs| sim.0.as_slice().iter().position(|s| s.slot == hs));
     if let Some(hi) = hover_idx {
-        if let Some(sh) = sim.0.as_mut_slice().get_mut(hi) {
+        if let Some(sh) = sim.0.get_mut(hi) {
             sh.neighbor = true;
         }
         for &(a, b, _) in rel_edges.0.as_slice() {
             if a == hi {
-                if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
+                if let Some(sb) = sim.0.get_mut(b) {
                     sb.neighbor = true;
                 }
             } else if b == hi {
-                if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
+                if let Some(sa) = sim.0.get_mut(a) {
                     sa.neighbor = true;
                 }
             }

@@ -4632,7 +4632,10 @@ mod tests {
         assert!(hot_rerun.contains("--on-failure=keep-going"), "{hot_rerun}");
 
         let conflict_args = make_args(&["blaze", "test", "--on-failure=keep-going", "--fail-fast"]);
-        assert!(flags(&conflict_args).is_err(), "conflicting --on-failure and --fail-fast must fail loudly");
+        match bstd::test::expect_err(flags(&conflict_args)) {
+            CliError::UsageText(_) => {}
+            other => panic!("conflicting --on-failure and --fail-fast must fail loudly with UsageText, got {other:?}"),
+        }
 
         let sa_dev_args = make_args(&["blaze", "build", "--emit=standalone"]);
         let sa_dev = flags(&sa_dev_args).expect("--emit=standalone dev");

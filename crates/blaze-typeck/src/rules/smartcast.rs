@@ -468,7 +468,7 @@ impl<'a, 's> NarrowMap<'a, 's> {
         Self { entries: Vec::new_in(alloc), alloc }
     }
 
-    fn clone_in(&self, alloc: Alloc<'a>) -> Self {
+    fn clone_in<'b>(&self, alloc: Alloc<'b>) -> NarrowMap<'b, 's> {
         let mut entries = Vec::with_capacity_in(self.entries.len(), alloc);
         for entry in self.entries.iter() {
             entries.push(NarrowEntry {
@@ -476,7 +476,7 @@ impl<'a, 's> NarrowMap<'a, 's> {
                 fact: entry.fact.clone_in(alloc),
             });
         }
-        Self { entries, alloc }
+        NarrowMap { entries, alloc }
     }
 
     #[inline]
@@ -503,7 +503,7 @@ impl<'a, 's> NarrowMap<'a, 's> {
     }
 
     #[blaze::max_complexity(O(N))]
-    fn refine_with(&mut self, delta: &NarrowMap<'_, 's>) {
+    fn refine_with(&mut self, delta: &NarrowMap<'a, 's>) {
         if delta.entries.is_empty() {
             return;
         }
@@ -1244,9 +1244,9 @@ impl<'a, 's> NarrowEnv<'a, 's> {
 }
 
 /// Lattice meet (`a ∧ b`, conjunction) of two [`NarrowFact`]s for the same place.
-fn meet_facts<'a, 'b, 's>(
-    a: &NarrowFact<'b, 's>,
-    b: &NarrowFact<'b, 's>,
+fn meet_facts<'a, 's>(
+    a: &NarrowFact<'_, 's>,
+    b: &NarrowFact<'_, 's>,
     alloc: Alloc<'a>,
 ) -> NarrowFact<'a, 's> {
     match (a, b) {

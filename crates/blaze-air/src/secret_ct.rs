@@ -448,6 +448,7 @@ fn ty_directly_secret(tys: PortableTysView<'_>, ty: AirTy) -> bool {
         | PortableTy::U64
         | PortableTy::U128
         | PortableTy::Usize
+        | PortableTy::BitInt { .. }
         | PortableTy::F16
         | PortableTy::F32
         | PortableTy::F64

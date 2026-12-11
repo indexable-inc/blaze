@@ -945,7 +945,7 @@ pub(crate) fn run_self_command(
                 return Ok(status);
             }
             let launcher = host.exe().ok().and_then(|exe| {
-                let sibling = Path::new(&exe).with_file_name(LAUNCHER_BIN);
+                let sibling = Path::new(&*exe).with_file_name(LAUNCHER_BIN);
                 sibling.is_file().then_some(sibling)
             });
             let [b0, b1, b2, b3] = crate::producers::compiler_source_tag();

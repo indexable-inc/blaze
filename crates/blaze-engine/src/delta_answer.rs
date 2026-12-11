@@ -1769,7 +1769,7 @@ fn fold_chain_with_edit(
 
     let DeltaEdit {
         retired_row_ids: inc_retired,
-        mut updated_rows: inc_updated,
+        updated_rows: mut inc_updated,
         cell_updates: inc_cells,
         reader_edits: inc_readers,
         owed_cell_edits: inc_owed_cells,

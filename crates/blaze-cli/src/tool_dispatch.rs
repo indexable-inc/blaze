@@ -31,6 +31,20 @@ const EXE_SUFFIX: &str = ".exe";
 #[cfg(not(windows))]
 const EXE_SUFFIX: &str = "";
 
+enum ToolEnvIgnore {
+    InvalidHomeVar,
+}
+
+impl bstd::error::Why for ToolEnvIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            ToolEnvIgnore::InvalidHomeVar => {
+                "invalid-home-var: malformed BLAZE_HOME/HOME env var is skipped while probing sibling tool paths"
+            }
+        }
+    }
+}
+
 /// Resolves the installed filesystem path of `tool` across `[current_exe_dir, $BLAZE_HOME/bin]`,
 /// returning a typed [`MissingTool`] carrying the exact build command and searched paths when absent.
 pub(crate) fn resolve_sibling_tool<'a>(
@@ -40,8 +54,20 @@ pub(crate) fn resolve_sibling_tool<'a>(
 ) -> Result<AString<'a>, MissingTool<'a>> {
     let exe_owned = std::env::current_exe().ok();
     let exe_str = exe_owned.as_ref().and_then(|p| p.to_str());
-    let bh = crate::blaze_home(env).ok().flatten();
-    let uh = crate::user_home(env).ok().flatten();
+    let bh = match crate::blaze_home(env) {
+        Ok(v) => v,
+        Err(err) => {
+            bstd::error::ignored(err, ToolEnvIgnore::InvalidHomeVar);
+            None
+        }
+    };
+    let uh = match crate::user_home(env) {
+        Ok(v) => v,
+        Err(err) => {
+            bstd::error::ignored(err, ToolEnvIgnore::InvalidHomeVar);
+            None
+        }
+    };
 
     resolve_tool_with(
         tool,

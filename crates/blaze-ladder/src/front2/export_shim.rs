@@ -372,6 +372,37 @@ pub fn linked_crates<'n, 'a, S: NamesSource<'n>>(
     Ok(out)
 }
 
+/// Returns the crate root's name (e.g. `"blaze_sys"`, `"bstd"`) for `krate`, if available.
+fn crate_root_name<'n, S: NamesSource<'n>>(names: S, krate: usize) -> Option<&'n str> {
+    names.root_module(krate).and_then(|m| names.module_path(m))
+}
+
+/// Finds the toolchain `bstd` crate index in `crates`, if any crate in `crates` is a Blaze-edition
+/// crate (`StdIs::Bstd(_)`) whose extern prelude resolves `::std` or `::bstd` to a crate named
+/// `"bstd"`. Used solely to disambiguate self-hosting builds where a workspace crate (e.g.
+/// workspace `blaze_sys`) coexists with a pinned toolchain `bstd` copy of the same crate name.
+fn toolchain_bstd_crate<'n, S: NamesSource<'n>>(names: S, crates: &[usize]) -> Option<usize> {
+    use blaze_scope::names::Written;
+    use blaze_surface::{Namespace, PathKind};
+    for &c in crates {
+        if !matches!(names.std_is(c), Some(blaze_unit_graph::StdIs::Bstd(_))) {
+            continue;
+        }
+        let Some(root) = names.root_module(c) else { continue };
+        for seg in ["std", "bstd"] {
+            let segments = [seg];
+            let written = Written { kind: PathKind::Abs, segments: &segments[..] };
+            let Ok(res) = names.walk(root, Namespace::Types, written) else { continue };
+            let Some(def) = res.whole(1) else { continue };
+            let Some(target) = names.crate_of(def.key) else { continue };
+            if crate_root_name(names, target) == Some("bstd") {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
 /// Searches `crates` (skipping any crate in `skip`) for a Rust `#[no_mangle]` / `#[export_name]`
 /// function exporting `symbol`.
 ///
@@ -387,8 +418,8 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
     compiler_builtins_weak: bool,
     alloc: Alloc<'a>,
 ) -> Result<Option<LibKey>, ExportRefused<'a>> {
-    let mut found: Option<LibKey> = None;
-    let mut second: Option<LibKey> = None;
+    let mut found: Option<(usize, LibKey)> = None;
+    let mut extras: Option<AVec<'a, (usize, LibKey)>> = None;
     for &krate in crates {
         if skip.contains(&krate) {
             continue;
@@ -422,30 +453,58 @@ fn definition_in_tier<'n, 'a, S: NamesSource<'n>>(
             if !exports_symbol(names, krate, key, symbol, sig_shape, compiler_builtins_weak, alloc)? {
                 continue;
             }
-            // Keep the two smallest keys: the refusal names the same pair in any walk order.
             match found {
-                None => found = Some(key),
-                Some(f) if key == f => {}
-                Some(f) if key < f => {
-                    second = Some(f);
-                    found = Some(key);
-                }
-                Some(_) => {
-                    if second.is_none_or(|s| key < s) {
-                        second = Some(key);
+                None => found = Some((krate, key)),
+                Some((_, f)) if key == f => {}
+                Some(first) => {
+                    let list = extras.get_or_insert_with(|| {
+                        let mut v = AVec::new_in(alloc);
+                        v.push(first);
+                        v
+                    });
+                    if !list.iter().any(|&(_, existing)| existing == key) {
+                        list.push((krate, key));
                     }
                 }
             }
         }
     }
-    if let (Some(first), Some(second)) = (found, second) {
-        return Err(ExportRefused::DefinedTwice {
-            symbol: own_str(symbol, alloc),
-            first: shown_lib(names, first, alloc),
-            second: shown_lib(names, second, alloc),
-        });
+    let Some(mut matches) = extras else {
+        return Ok(found.map(|(_, key)| key));
+    };
+    // Self-hosting disambiguation: when a workspace builds a crate (e.g. workspace `blaze_sys`)
+    // alongside Blaze-edition members that implicitly pull in pinned toolchain `bstd` and its
+    // bundled copy of that same crate name, let the non-`bstd`-closure (workspace) crate shadow
+    // the toolchain `bstd`-closure duplicate while preserving `DefinedTwice` for all other cases.
+    if !compiler_builtins_weak
+        && let Some(tc_bstd) = toolchain_bstd_crate(names, crates)
+        && let Some(Ok(tc_closure)) = names.linked(&[tc_bstd], alloc)
+    {
+        let mut filtered: AVec<'a, (usize, LibKey)> = AVec::with_capacity_in(matches.len(), alloc);
+        for &(krate, key) in matches.iter() {
+            let shadowed_toolchain_dup = tc_closure.links(krate)
+                && crate_root_name(names, krate).is_some_and(|my_name| {
+                    matches.iter().any(|&(other, _)| {
+                        !tc_closure.links(other) && crate_root_name(names, other) == Some(my_name)
+                    })
+                });
+            if !shadowed_toolchain_dup {
+                filtered.push((krate, key));
+            }
+        }
+        matches = filtered;
     }
-    Ok(found)
+    // Keep the two smallest keys: the refusal names the same pair in any walk order.
+    matches.sort_unstable_by_key(|&(_, key)| key);
+    match matches.as_slice() {
+        [] => Ok(None),
+        [(_, only)] => Ok(Some(*only)),
+        [(_, first), (_, second), ..] => Err(ExportRefused::DefinedTwice {
+            symbol: own_str(symbol, alloc),
+            first: shown_lib(names, *first, alloc),
+            second: shown_lib(names, *second, alloc),
+        }),
+    }
 }
 
 /// Searches `crates` (already filtered to non-proc-macro crates in the program's link closure)

@@ -1191,43 +1191,45 @@ mod tests {
 
         with alloc = alloc {
             let file = lower_file(src, Edition::Edition2024, ext).expect("lower ZIR");
-            let view = file.view();
+            {
+                let view = file.view();
 
-            let trait_idx = (0..view.item_kind.len())
-                .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
-                .unwrap();
-            let mut impls = [0usize; 2];
-            let mut impl_n = 0usize;
-            for i in 0..view.item_kind.len() {
-                if view.item_kind[i] == ItemKind::Impl as u8 {
-                    impls[impl_n] = i;
-                    impl_n += 1;
+                let trait_idx = (0..view.item_kind.len())
+                    .find(|&i| view.item_kind[i] == ItemKind::Trait as u8)
+                    .unwrap();
+                let mut impls = [0usize; 2];
+                let mut impl_n = 0usize;
+                for i in 0..view.item_kind.len() {
+                    if view.item_kind[i] == ItemKind::Impl as u8 {
+                        impls[impl_n] = i;
+                        impl_n += 1;
+                    }
                 }
+                assert_eq!(impl_n, 2);
+
+                let ok = PatternDomainCheck::check_trait_impl_laws(
+                    view,
+                    ItemIdx(trait_idx as u32),
+                    ItemIdx(impls[0] as u32),
+                    alloc,
+                )
+                .expect("check SemverDomain laws");
+                assert!(ok.all_discharged);
+                assert_eq!(ok.discharged.len(), 2);
+                assert!(ok.missing_laws.is_empty());
+
+                let incomplete = PatternDomainCheck::check_trait_impl_laws(
+                    view,
+                    ItemIdx(trait_idx as u32),
+                    ItemIdx(impls[1] as u32),
+                    alloc,
+                )
+                .expect("check UnprovenDomain laws");
+                assert!(!incomplete.all_discharged);
+                assert_eq!(incomplete.discharged.len(), 1);
+                assert_eq!(incomplete.missing_laws.len(), 1);
+                assert_eq!(incomplete.missing_laws[0].kept(), "exhaustive_sound");
             }
-            assert_eq!(impl_n, 2);
-
-            let ok = PatternDomainCheck::check_trait_impl_laws(
-                view,
-                ItemIdx(trait_idx as u32),
-                ItemIdx(impls[0] as u32),
-                alloc,
-            )
-            .expect("check SemverDomain laws");
-            assert!(ok.all_discharged);
-            assert_eq!(ok.discharged.len(), 2);
-            assert!(ok.missing_laws.is_empty());
-
-            let incomplete = PatternDomainCheck::check_trait_impl_laws(
-                view,
-                ItemIdx(trait_idx as u32),
-                ItemIdx(impls[1] as u32),
-                alloc,
-            )
-            .expect("check UnprovenDomain laws");
-            assert!(!incomplete.all_discharged);
-            assert_eq!(incomplete.discharged.len(), 1);
-            assert_eq!(incomplete.missing_laws.len(), 1);
-            assert_eq!(incomplete.missing_laws[0].kept(), "exhaustive_sound");
 
             file.drop_with(alloc);
         }

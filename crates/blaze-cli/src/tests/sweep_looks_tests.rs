@@ -214,7 +214,7 @@ fn one_part(tape: &Tape, plant: ProofPlant) -> Result<(), Broken<LooksBroken>> {
         _ => {}
     }
     let mut looked = Looked::none(frame);
-    looked.at.push([0, NO_LOOK]);
+    looked.at.push([0, NO_LOOK, NO_LOOK, NO_LOOK]);
     looked.looks.push(look);
     let proved = match plant {
         ProofPlant::None => looked.proves::<Batched>(&stamps, 0, &old),

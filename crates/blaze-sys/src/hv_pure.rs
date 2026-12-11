@@ -36,7 +36,7 @@ pub const fn hv_validate_gpa_mapping(
     if size_in_bytes == 0 {
         return Err(HvMapRangeError::EmptyRange);
     }
-    let mask = page_size - 1;
+    let mask = page_size.wrapping_sub(1);
     let host_off_u64 = host_offset as u64;
     let ram_len_u64 = ram_len as u64;
     if (host_off_u64 & mask) != 0 || (guest_phys_addr & mask) != 0 || (size_in_bytes & mask) != 0 {

@@ -49,7 +49,7 @@ impl QuerySpec {
     /// Require entities matching `id` (component, tag, exact pair, wildcard pair, or `Any` pair).
     pub fn with(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
     using alloc: Alloc<'_> {
-        if let Err(r) = self.terms.try_push(.With(id)) {
+        if let Err(r) = self.terms.try_push(QueryTerm::With(id)) {
             self.free();
             return Err(EcsError::Alloc(r.why));
         }
@@ -59,7 +59,7 @@ impl QuerySpec {
     /// Exclude entities matching `id`.
     pub fn without(#[blaze::consumes] mut self, id: Id) -> Result<Self, EcsError>
     using alloc: Alloc<'_> {
-        if let Err(r) = self.terms.try_push(.Without(id)) {
+        if let Err(r) = self.terms.try_push(QueryTerm::Without(id)) {
             self.free();
             return Err(EcsError::Alloc(r.why));
         }
@@ -215,12 +215,12 @@ impl QuerySpec {
         }
         for &term in self.terms.as_slice() {
             match term {
-                .With(pattern) => {
+                QueryTerm::With(pattern) => {
                     if !table.matches_id_pattern_with_any(pattern, wildcard, any) {
                         return false;
                     }
                 }
-                .Without(pattern) => {
+                QueryTerm::Without(pattern) => {
                     if table.matches_id_pattern_with_any(pattern, wildcard, any) {
                         return false;
                     }

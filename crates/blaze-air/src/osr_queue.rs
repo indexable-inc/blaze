@@ -95,12 +95,12 @@ const fn low_u16(masked: u64) -> u16 {
 
 #[inline]
 const fn pack_slot(snap: SlotSnapshot) -> u64 {
-    let tier = u64::from(snap.tier.to_u8()) & TIER_MASK;
+    let tier = (snap.tier.to_u8() as u64) & TIER_MASK;
     let persist = if snap.persist_pending { PERSIST_PENDING_BIT } else { 0 };
     let ready = if snap.osr_ready { OSR_READY_BIT } else { 0 };
-    let entry = (u64::from(snap.osr_entry.0) & OSR_ENTRY_MASK) << OSR_ENTRY_SHIFT;
-    let code = (u64::from(snap.code_id.0) & CODE_ID_MASK) << CODE_ID_SHIFT;
-    let ver = (u64::from(snap.version) & VERSION_MASK) << VERSION_SHIFT;
+    let entry = ((snap.osr_entry.0 as u64) & OSR_ENTRY_MASK) << OSR_ENTRY_SHIFT;
+    let code = ((snap.code_id.0 as u64) & CODE_ID_MASK) << CODE_ID_SHIFT;
+    let ver = ((snap.version as u64) & VERSION_MASK) << VERSION_SHIFT;
     tier | persist | ready | entry | code | ver
 }
 
@@ -262,7 +262,7 @@ impl CompiledSlot {
 #[inline]
 #[must_use]
 pub const fn heat_score(backedges: u32, calls: u32) -> u64 {
-    u64::from(backedges).saturating_mul(16).saturating_add(u64::from(calls))
+    (backedges as u64).saturating_mul(16).saturating_add(calls as u64)
 }
 
 #[inline]

@@ -1783,10 +1783,11 @@ fn inferred_return_type_holes_and_result_error_union() {
 #[test]
 fn inferred_enum_variants_resolve_bidirectionally_and_diagnose_errors() {
     use crate::body::{BinOp, IntSuffix};
+    use crate::diag::DiagCode;
     use crate::fixture::{Bb, Fx};
-    use crate::ids::{CtorKind, LangItem, List, Mutbl, UintTy};
+    use crate::ids::{LangItem, List, Mutbl, UintTy};
     use crate::portable::PNode;
-    use crate::world::Def;
+    use crate::world::{CtorKind, Def};
 
         let alloc = blaze_own::testing::heap().alloc();
         let mut fx = Fx::new();
@@ -2060,6 +2061,12 @@ fn bitfield_value_access_allowed_and_unaligned_ref_refused() {
 /// regex cover without `_`, non-regular regex refusal, and non-string scrutinee mismatch.
 #[test]
 fn regex_match_exhaustiveness_shadowing_and_witnesses() {
+    use crate::body::Arm;
+    use crate::diag::DiagCode;
+    use crate::fixture::Fx;
+    use crate::ids::{Mutbl, UintTy};
+    use crate::portable::PNode;
+
     let heap = blaze_own::testing::heap();
     let alloc = heap.alloc();
 

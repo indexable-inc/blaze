@@ -67,57 +67,57 @@ impl From<AllocFailure> for EcsError {
 impl fmt::Display for EcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            .DeadEntity(e) => write!(f, "dead or stale entity {e}"),
-            .ComponentAlreadyRegistered(cid) => {
+            Self::DeadEntity(e) => write!(f, "dead or stale entity {e}"),
+            Self::ComponentAlreadyRegistered(cid) => {
                 write!(f, "component type already registered as {cid:?}")
             }
-            .UnknownComponent(cid) => write!(f, "unknown component {cid:?}"),
-            .ComponentTypeMismatch { component } => {
+            Self::UnknownComponent(cid) => write!(f, "unknown component {cid:?}"),
+            Self::ComponentTypeMismatch { component } => {
                 write!(f, "component type mismatch for {component:?}")
             }
-            .MissingComponent(cid) => write!(f, "missing component {cid:?}"),
-            .AliasedComponentAccess(cid) => {
+            Self::MissingComponent(cid) => write!(f, "missing component {cid:?}"),
+            Self::AliasedComponentAccess(cid) => {
                 write!(f, "aliased mutable access requested for component {cid:?}")
             }
-            .ConflictingAccess { id } => {
+            Self::ConflictingAccess { id } => {
                 write!(f, "conflicting query access requested for {id:?}")
             }
-            .HierarchyCycle { entity, relation, target } => {
+            Self::HierarchyCycle { entity, relation, target } => {
                 write!(f, "hierarchy cycle adding ({relation}, {target}) to {entity}")
             }
-            .InvalidWildcardUse => {
+            Self::InvalidWildcardUse => {
                 write!(f, "wildcard or any entity may only appear in query or observer patterns")
             }
-            .DuplicateEntityName => write!(f, "entity name is already in use"),
-            .InvalidTable(tid) => write!(f, "invalid table {tid:?}"),
-            .RowOutOfBounds { table, row, len } => {
+            Self::DuplicateEntityName => write!(f, "entity name is already in use"),
+            Self::InvalidTable(tid) => write!(f, "invalid table {tid:?}"),
+            Self::RowOutOfBounds { table, row, len } => {
                 write!(f, "row {row} out of bounds for {table:?} of length {len}")
             }
-            .EntityCapacityExceeded => write!(f, "entity slot capacity exceeded"),
-            .ComponentCapacityExceeded => write!(f, "component registry capacity exceeded"),
-            .SystemAccessConflict { system, id } => {
+            Self::EntityCapacityExceeded => write!(f, "entity slot capacity exceeded"),
+            Self::ComponentCapacityExceeded => write!(f, "component registry capacity exceeded"),
+            Self::SystemAccessConflict { system, id } => {
                 write!(f, "system '{system}' declared conflicting access to {id:?}")
             }
-            .TraversalBoundExceeded { limit } => {
+            Self::TraversalBoundExceeded { limit } => {
                 write!(f, "graph traversal exceeded bound {limit}")
             }
-            .OneOfViolation { entity, relation, target, expected_parent } => write!(
+            Self::OneOfViolation { entity, relation, target, expected_parent } => write!(
                 f,
                 "OneOf violation adding ({relation}, {target}) to {entity}: target must be child of {expected_parent}"
             ),
-            .OnDeleteTargetPanic { target, relation, holder } => write!(
+            Self::OnDeleteTargetPanic { target, relation, holder } => write!(
                 f,
                 "OnDeleteTarget(Panic) refused despawn of {target}: {holder} still holds ({relation}, {target})"
             ),
-            .SlotNotFound { prefab } => {
+            Self::SlotNotFound { prefab } => {
                 write!(f, "requested prefab slot was not found for {prefab}")
             }
-            .ComponentNotToggleable(cid) => {
+            Self::ComponentNotToggleable(cid) => {
                 write!(f, "component {cid:?} is not marked CanToggle")
             }
-            .DeferDepthUnderflow => write!(f, "defer_end called with defer depth 0"),
-            .InvalidSnapshot { reason } => write!(f, "invalid world snapshot: {reason}"),
-            .Alloc(err) => write!(f, "allocation failed: {err}"),
+            Self::DeferDepthUnderflow => write!(f, "defer_end called with defer depth 0"),
+            Self::InvalidSnapshot { reason } => write!(f, "invalid world snapshot: {reason}"),
+            Self::Alloc(err) => write!(f, "allocation failed: {err}"),
         }
     }
 }

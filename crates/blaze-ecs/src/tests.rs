@@ -522,16 +522,20 @@ fn sys_integrate_pos<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), 
             world.component_id::<Vel>().ok_or(EcsError::UnknownComponent(super::ComponentId(1)))?;
         let spec = QuerySpec::new().with_component(pos_id)?.with_component(vel_id)?;
         let mut cached = CachedQuery::new(spec);
-        let tids = world.query_tables(&mut cached)?;
-        for &tid in tids {
-            let tbl = world.table_mut(tid)?;
-            let (positions, velocities) = tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
-            for (p, v) in positions.iter_mut().zip(velocities.iter()) {
-                p.x += v.dx;
-                p.y += v.dy;
+        let result = (|| -> Result<(), EcsError> {
+            let tids = world.query_tables(&mut cached)?;
+            for &tid in tids {
+                let tbl = world.table_mut(tid)?;
+                let (positions, velocities) = tbl.columns_1_mut_1_ref::<Pos, Vel>(pos_id, vel_id)?;
+                for (p, v) in positions.iter_mut().zip(velocities.iter()) {
+                    p.x += v.dx;
+                    p.y += v.dy;
+                }
             }
-        }
+            Ok(())
+        })();
         cached.free();
+        result?;
         if let Some(log_ent) = world.entity_by_name("Log") {
             if let Some(log) = world.get_mut::<StepLog>(log_ent)? {
                 log.push(2);
@@ -548,15 +552,19 @@ fn sys_regen_health<'w>(world: &mut World<'w>, alloc: Alloc<'w>) -> Result<(), E
             .ok_or(EcsError::UnknownComponent(super::ComponentId(2)))?;
         let spec = QuerySpec::new().with_component(hp_id)?;
         let mut cached = CachedQuery::new(spec);
-        let tids = world.query_tables(&mut cached)?;
-        for &tid in tids {
-            let tbl = world.table_mut(tid)?;
-            let hps = tbl.column_mut::<Health>(hp_id)?;
-            for h in hps.iter_mut() {
-                h.0 += 1;
+        let result = (|| -> Result<(), EcsError> {
+            let tids = world.query_tables(&mut cached)?;
+            for &tid in tids {
+                let tbl = world.table_mut(tid)?;
+                let hps = tbl.column_mut::<Health>(hp_id)?;
+                for h in hps.iter_mut() {
+                    h.0 += 1;
+                }
             }
-        }
+            Ok(())
+        })();
         cached.free();
+        result?;
         if let Some(log_ent) = world.entity_by_name("Log") {
             if let Some(log) = world.get_mut::<StepLog>(log_ent)? {
                 log.push(3);
@@ -792,7 +800,7 @@ impl RefWorld {
                 rec.isa = None;
             }
             let mut kids = CapVec::<Entity>::new();
-            for &(e, rec) in self.entities.iter() {
+            for (&e, rec) in self.entities.iter() {
                 if rec.alive && rec.parent == Some(cur) {
                     let _ = kids.try_push(e);
                 }
@@ -805,7 +813,7 @@ impl RefWorld {
         queue.free();
 
         let mut dead_isa_holders = CapVec::<Entity>::new();
-        for &(e, rec) in self.entities.iter() {
+        for (&e, rec) in self.entities.iter() {
             if rec.alive {
                 if let Some(target) = rec.isa {
                     if !self.entities.get(&target).is_some_and(|t| t.alive) {
@@ -2930,7 +2938,7 @@ fn flecs_4_2_monitor_data_bearing_pairs_and_relationship_traits() {
 
         // 4. `Union`: exclusive + non-fragmenting (0 archetype moves)!
         let state_rel = w.spawn_named("MoveState").expect("MoveState");
-        w.add_tag(state_rel, w.union_trait()).expect("Union");
+        w.mark_union(state_rel).expect("Union");
         let idle = w.spawn_named("Idle").expect("Idle");
         let running = w.spawn_named("Running").expect("Running");
         let moves_before = w.archetype_moves();
@@ -3048,13 +3056,28 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
             let mut sb = SceneBuilder::with_parent_storage(&mut w);
             let _ = sb.singleton(GameConfig { gravity: -981 }).expect("singleton");
             let root = sb
-                .entity("Hero", |e| e.with_copy(Pos { x: 30, y: 1 })?.with_copy(Vel { dx: 1, dy: 0 })?.with_copy(Health(100)))
+                .entity("Hero", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                    let world = scene.world_mut();
+                    world.set_copy(e, Pos { x: 30, y: 1 })?;
+                    world.set_copy(e, Vel { dx: 1, dy: 0 })?;
+                    world.set_copy(e, Health(100))
+                })
                 .expect("hero");
             let c1 = sb
-                .entity("Wingman1", |e| e.parent(root)?.with_copy(Pos { x: 10, y: 2 })?.with_copy(Vel { dx: 2, dy: 0 }))
+                .entity("Wingman1", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                    let world = scene.world_mut();
+                    world.set_parent(e, root)?;
+                    world.set_copy(e, Pos { x: 10, y: 2 })?;
+                    world.set_copy(e, Vel { dx: 2, dy: 0 })
+                })
                 .expect("w1");
             let c2 = sb
-                .entity("Wingman2", |e| e.parent(root)?.with_copy(Pos { x: 20, y: 3 })?.with_copy(Vel { dx: 3, dy: 0 }))
+                .entity("Wingman2", |scene: &mut SceneBuilder<'_, '_>, e: Entity| {
+                    let world = scene.world_mut();
+                    world.set_parent(e, root)?;
+                    world.set_copy(e, Pos { x: 20, y: 3 })?;
+                    world.set_copy(e, Vel { dx: 3, dy: 0 })
+                })
                 .expect("w2");
             (root, c1, c2)
         };
@@ -3070,7 +3093,8 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         let g_spec = QuerySpec::new().with_component(pos_cid).expect("spec").group_by(faction);
         let grouped = w.query_grouped(&g_spec).expect("query_grouped");
         assert_eq!(grouped.groups.len(), 2);
-        let total_grouped: usize = grouped.groups.as_slice().iter().map(|g| g.len).sum();
+        let total_grouped: usize =
+            grouped.groups.as_slice().iter().map(|g| grouped.group_entities(g).len()).sum();
         assert_eq!(total_grouped, 3);
         grouped.free();
         g_spec.free();
@@ -3139,10 +3163,21 @@ fn blaze_sim_flecs_4_2_sparse_toggle_parent_defer_dst() {
     blaze_sim::check(config, |tape| {
         let a = alloc();
         with alloc = a {
-            let mut w = World::new().map_err(|e| Broke::Oracle(format_in!(a, "init: {e}").as_str().into()))?;
-            let _ = w.register_copy::<Pos>().map_err(|e| Broke::Oracle(format_in!(a, "Pos: {e}").as_str().into()))?;
-            let _ = w.register_toggleable::<Vel>().map_err(|e| Broke::Oracle(format_in!(a, "Vel: {e}").as_str().into()))?;
-            let _ = w.register_sparse::<SimSparse>().map_err(|e| Broke::Oracle(format_in!(a, "Sparse: {e}").as_str().into()))?;
+            let mut w = World::new()
+                .map_err(|e| Broke::Oracle(format_in!(a, "init: {e}").as_str().into()))?;
+            let setup = (|| -> Result<(), Broke> {
+                w.register_copy::<Pos>()
+                    .map_err(|e| Broke::Oracle(format_in!(a, "Pos: {e}").as_str().into()))?;
+                w.register_toggleable::<Vel>()
+                    .map_err(|e| Broke::Oracle(format_in!(a, "Vel: {e}").as_str().into()))?;
+                w.register_sparse::<SimSparse>()
+                    .map_err(|e| Broke::Oracle(format_in!(a, "Sparse: {e}").as_str().into()))?;
+                Ok(())
+            })();
+            if let Err(e) = setup {
+                w.free();
+                return Err(e);
+            }
 
             let mut ents = CapVec::<Entity>::new();
             let steps = usize::try_from(tape.int_in(8..=40, "steps")).unwrap_or(16);

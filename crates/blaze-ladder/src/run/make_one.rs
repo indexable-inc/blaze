@@ -5564,12 +5564,16 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
             for &root_k in adt_deps.iter() {
                 if let Some((_, _, _, deps)) = adt_entries.iter().find(|(k, _, _, _)| *k == root_k) {
                     for &d in deps.iter() {
-                        if with alloc = alloc { seen_expanded.0.insert(d) } {
+                        let inserted = with alloc = alloc { seen_expanded.0.insert(d) };
+                        if inserted {
                             expanded.push(d);
                         }
                     }
-                } else if with alloc = alloc { seen_expanded.0.insert(root_k) } {
-                    expanded.push(root_k);
+                } else {
+                    let inserted = with alloc = alloc { seen_expanded.0.insert(root_k) };
+                    if inserted {
+                        expanded.push(root_k);
+                    }
                 }
             }
             *adt_deps = expanded;

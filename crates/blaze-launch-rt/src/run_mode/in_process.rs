@@ -756,7 +756,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         ready.send(Ok((memory.thunk(entry), Arc::clone(&shared), None)));
     }
 
-    let tick = Duration::from_millis(u64::from(TICK_MS));
+    let tick = Duration::from_millis(u64::try_from(TICK_MS).unwrap_or(5));
     let mut waiting = guard(cap::Vec::new(), alloc);
     loop {
         if shared.is_stopping() {

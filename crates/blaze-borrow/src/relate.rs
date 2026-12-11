@@ -33,7 +33,7 @@ use blaze_air::borrow::Origin;
 use blaze_own::Vec;
 use blaze_typeck::region_facts::Outlives;
 use blaze_typeck::regions::Region;
-use blaze_typeck::{ItemKey, PNode, PTy};
+use blaze_typeck::{IntTy, ItemKey, PNode, PTy, UintTy};
 
 use crate::inst::{Arg, Ask, AskArgs, Clause, EnvId, Envs, ImplValue, Inst, Keyed, RegAt, RpititTarget, Selected, Selection, Side, Slots, TypeAt, Typed};
 use crate::types::{Kids, Pos, RegionTypes, SlotCount, Unknown};
@@ -4546,11 +4546,29 @@ impl<'w, 'c, A: Allocator + Copy> Walk<'w, 'c, A> {
                 PNode::Infer => mix(&mut h, 6),
                 PNode::Int(i) => {
                     mix(&mut h, 7);
-                    mix(&mut h, i as u64);
+                    let tag = match i {
+                        IntTy::Isize => 0u64,
+                        IntTy::I8 => 1,
+                        IntTy::I16 => 2,
+                        IntTy::I32 => 3,
+                        IntTy::I64 => 4,
+                        IntTy::I128 => 5,
+                        IntTy::Bits(b) => 0x100 | u64::from(b.get()),
+                    };
+                    mix(&mut h, tag);
                 }
                 PNode::Uint(u) => {
                     mix(&mut h, 8);
-                    mix(&mut h, u as u64);
+                    let tag = match u {
+                        UintTy::Usize => 0u64,
+                        UintTy::U8 => 1,
+                        UintTy::U16 => 2,
+                        UintTy::U32 => 3,
+                        UintTy::U64 => 4,
+                        UintTy::U128 => 5,
+                        UintTy::Bits(b) => 0x100 | u64::from(b.get()),
+                    };
+                    mix(&mut h, tag);
                 }
                 PNode::Float(f) => {
                     mix(&mut h, 9);
