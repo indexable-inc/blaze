@@ -92,7 +92,7 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
         blaze_json::to_string_in(v, blaze_json::WriteOptions::COMPACT, alloc).map_err(|e| format!("a value flecs cannot take: {e}"))
     };
     let w = world.world_ref();
-    let no_var = |name: &str| format!("the scene has no variable `{name}` (scene/00-tokens.flecs)");
+    let no_var = |name: &str| format!("the scene has no variable `{name}` (src/scene/tokens.rs)");
     match call {
         Call::Emotion { device, session, emotion, reason } => Ok(super::emotion::apply(w, &device, session, emotion, &reason)?.value(a)),
         Call::Query { expr } => parse(&expr, w.query_json_in(&expr, alloc).map_err(|e| format!("{}", blaze_text::Shown(&e)))?),
@@ -127,16 +127,9 @@ pub(super) fn call(world: &World, scripts: &mut u32, call: Call, alloc: blaze_ow
             }
             Ok(now)
         }
-        Call::Script { code, save } => {
-            *scripts += 1;
-            let e = world.script_named(&format!("world::edit{scripts}")).build_from_code(&code);
-            if let Some(err) = script_error(*e) {
-                return Err(format!("the script did not run: {err}"));
-            }
-            if save {
-                world_api::keep(Call::Script { code, save: true }, a)?;
-            }
-            Ok(Value::Null)
+        Call::Script { .. } => {
+            let _ = scripts;
+            Err("legacy .flecs script execution was removed; use typed Set, Token, Get, Query, or Schema world calls over blaze-ecs".to_owned())
         }
         Call::Schema { component: None } => parse("the schema", w.schema_json_in(alloc)),
         Call::Schema { component: Some(c) } => parse(&c, w.type_info_json_in(&c, alloc).ok_or_else(|| format!("the world has no component `{c}` with a type"))?),
@@ -190,10 +183,8 @@ mod tests {
                 .is_some_and(|r| r.iter().any(|e| at(e, &["name"]).is_some_and(|n| *n == "card"))),
             "{rows:?}"
         );
-        // Script makes entities; a bad one says why.
-        ask(Call::Script { code: "world_test_made { }".into(), save: false }).unwrap();
-        assert!(ask(Call::Get { path: "world_test_made".into() }).is_ok());
-        assert!(ask(Call::Script { code: "a { NoSuchComponent: {x: 1} }".into(), save: false }).is_err());
+        // Legacy .flecs script calls are explicitly refused (zero .flecs script parser).
+        assert!(ask(Call::Script { code: "world_test_made { }".into(), save: false }).is_err());
         for bad in [
             Call::Get { path: "no.such.entity".into() },
             Call::Set { path: "hn.Theme.card".into(), component: "NoSuch".into(), value: json("{}"), save: false },

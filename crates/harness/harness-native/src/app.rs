@@ -26,9 +26,9 @@ use harness_vt::MouseTracking;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-mod archive;
-mod browser;
-mod chat;
+pub(crate) mod archive;
+pub(crate) mod browser;
+pub(crate) mod chat;
 mod external;
 pub(crate) mod emotion;
 mod library;
@@ -36,7 +36,7 @@ mod floats;
 mod fold;
 mod keys;
 mod learn;
-mod maps;
+pub(crate) mod maps;
 pub use floats::Float;
 #[cfg(target_os = "macos")]
 pub use maps::{MapCard, Places};
@@ -45,45 +45,16 @@ mod pointer;
 mod row_menu;
 mod side_drag;
 mod sidebar;
-mod stats;
+pub(crate) mod stats;
 mod tooltip;
 pub use stats::TICK as STATS_TICK;
 mod ghostty;
 mod world;
-mod script;
+pub(crate) mod script;
 pub use keys::{MenuLine, Outcome};
 pub use sidebar::Wheel;
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
-
-const TOKENS: &str = include_str!("../scene/00-tokens.flecs");
-/// The harness scene: 10-harness.flecs includes the widget files (scene/widgets/), each a managed script of its own. They
-/// are compiled in and served to flecs as files (harness_native_ecs::embed_files) under these names.
-const SCENE: &[(&str, &str)] = &[
-    ("scene/10-harness.flecs", include_str!("../scene/10-harness.flecs")),
-    ("scene/widgets/frame.flecs", include_str!("../scene/widgets/frame.flecs")),
-    ("scene/widgets/parts.flecs", include_str!("../scene/widgets/parts.flecs")),
-    ("scene/widgets/row.flecs", include_str!("../scene/widgets/row.flecs")),
-    ("scene/widgets/tree.flecs", include_str!("../scene/widgets/tree.flecs")),
-    ("scene/widgets/model_icons.flecs", include_str!("../scene/widgets/model_icons.flecs")),
-    ("scene/widgets/rows.flecs", include_str!("../scene/widgets/rows.flecs")),
-    ("scene/widgets/panes.flecs", include_str!("../scene/widgets/panes.flecs")),
-    ("scene/widgets/archive.flecs", include_str!("../scene/widgets/archive.flecs")),
-    ("scene/widgets/chat_status.flecs", include_str!("../scene/widgets/chat_status.flecs")),
-    ("scene/widgets/chat.flecs", include_str!("../scene/widgets/chat.flecs")),
-    ("scene/widgets/context_plate.flecs", include_str!("../scene/widgets/context_plate.flecs")),
-    ("scene/widgets/context.flecs", include_str!("../scene/widgets/context.flecs")),
-    ("scene/widgets/peek.flecs", include_str!("../scene/widgets/peek.flecs")),
-    ("scene/widgets/genui.flecs", include_str!("../scene/widgets/genui.flecs")),
-    ("scene/widgets/steps.flecs", include_str!("../scene/widgets/steps.flecs")),
-    ("scene/widgets/web.flecs", include_str!("../scene/widgets/web.flecs")),
-    ("scene/widgets/learn.flecs", include_str!("../scene/widgets/learn.flecs")),
-    ("scene/widgets/palette.flecs", include_str!("../scene/widgets/palette.flecs")),
-    ("scene/widgets/picker.flecs", include_str!("../scene/widgets/picker.flecs")),
-    ("scene/widgets/theme.flecs", include_str!("../scene/widgets/theme.flecs")),
-    ("scene/widgets/stats.flecs", include_str!("../scene/widgets/stats.flecs")),
-    ("scene/widgets/sound.flecs", include_str!("../scene/widgets/sound.flecs")),
-];
 
 /// The terminal's font size at zoom 1 (points) when the Ghostty config sets none (src/app/ghostty.rs).
 const TERM_SIZE: f32 = 13.0;
@@ -397,37 +368,6 @@ fn rgba(c: Rgba) -> [f32; 4] {
     [c.r, c.g, c.b, c.a]
 }
 
-/// Run `code` as the managed script `scene::<name>` in a [`scene_world`]. Err is flecs's error and line, under that name.
-pub fn load(world: &World, name: &str, code: &str) -> Result<(), String> {
-    let e = world.script_named(&format!("scene::{name}")).build_from_code(code);
-    script_error(*e).map_or(Ok(()), |err| Err(format!("scene script {name}: {err}")))
-}
-
-/// [`load`] from a file flecs reads (compiled in through `harness_native_ecs::embed_files`, or on disk), with what it
-/// `include`s: each include is a managed script of its own, so its error is on its own entity, not the includer's.
-pub fn load_file(world: &World, name: &str, path: &str) -> Result<(), String> {
-    let e = world.script_named(&format!("scene::{name}")).build_from_file(path);
-    if let Some(err) = script_error(*e) {
-        return Err(format!("scene script {path}: {err}"));
-    }
-    let mut bad = None;
-    world.new_query::<&flecs::Script>().each_entity(|e, _| {
-        if bad.is_none() {
-            bad = script_error(e).map(|err| format!("scene script {}: {err}", e.name()));
-        }
-    });
-    bad.map_or(Ok(()), Err)
-}
-
-fn script_error(e: EntityView<'_>) -> Option<String> {
-    e.try_get::<&flecs::Script>(|s| {
-        // SAFETY: `error` is null or a NUL-terminated string owned by the EcsScript component, alive for this call.
-        (!s.error.is_null())
-            .then(|| unsafe { core::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned())
-    })
-    .flatten()
-}
-
 /// A palette entry's glyph: a kind's mark (`look::kind_mark`), or a codicon (`look::*_ICON`) in the muted ink.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PalGlyph {
@@ -463,8 +403,7 @@ pub fn scene_world() -> Result<World, String> {
 pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, String> {
     harness_native_ecs::init_os_api();
     harness_native_flecs::set_message_source(harness_native_ecs::last_error);
-    // SAFETY: the OS API is set, and this binary links flecs (harness-native-ecs).
-    let world = unsafe { World::init_host() };
+    let world = World::init_host();
     harness_native_ui_prims::register(&world);
     harness_native_api::register(&world);
     model::register(&world);
@@ -489,12 +428,9 @@ pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, Stri
     world.set(Clock::default());
     world.set(PointerState::default());
     world.set(Paint::default());
-    load(&world, "00-tokens", TOKENS)?;
-    for (name, src) in harness_native_ui_prims::SCENES {
-        load(&world, name, src)?;
-    }
-    harness_native_ecs::embed_files(SCENE);
-    load_file(&world, "10-harness", SCENE[0].0)?;
+    crate::scene::build_tokens(world.world_ref());
+    harness_native_ui_prims::scene::build_scenes(&world);
+    crate::scene::build_harness(world.world_ref());
     // The inline components' labels and marks (`<PR repo=.. n={..}/>` shows `#n`), for the typesetter, which reads no
     // world.
     harness_native_render::inline::install(world.world_ref());
@@ -3511,18 +3447,9 @@ mod tests {
         for root in crate::keys::ROOTS {
             world.entity_named(root).add(flecs::OrderedChildren::ID);
         }
-        let mut extra = vec![("20-keys", keys::KEYS), harness_native_ui_prims::GALLERY];
-        extra.extend(harness_native_ui_prims::EXAMPLES.iter().copied());
-        for (name, src) in extra {
-            load(&world, name, src).unwrap_or_else(|e| panic!("{e}"));
-        }
-        let mut bad = Vec::new();
-        world.new_query::<&flecs::Script>().each_entity(|e, _| {
-            if let Some(err) = script_error(e) {
-                bad.push(format!("scene script {}: {err}", e.name()));
-            }
-        });
-        assert!(bad.is_empty(), "{}", bad.join("\n"));
+        crate::scene::build_keys(world.world_ref());
+        harness_native_ui_prims::scene::build_gallery(&world);
+        harness_native_ui_prims::scene::build_examples(&world);
         // A scroll carries ui.Scroller's parts (from its second base) and its settings; the terminal's too.
         for prefab in ["hn.Tree", "hn.Terminal", "ui.TextArea", "ui.field.GrowingTextArea"] {
             let v = View::root(world.world_ref(), prefab);
@@ -3620,15 +3547,14 @@ mod tests {
     fn no_raw_colours() {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let roots = [
-            here.join("scene"),
             here.join("src"),
-            here.join("../harness-native-ui-prims/scene"),
-            here.join("../harness-video/scene"),
+            here.join("../harness-native-ui-prims/src"),
+            here.join("../harness-video/src"),
         ];
         let allowed = [
-            "harness-native/scene/00-tokens.flecs",
-            "harness-video/scene/tokens.flecs",
-            "harness-native-ui-prims/scene/kip.flecs",
+            "harness-native/src/scene/tokens.rs",
+            "harness-video/src/scene.rs",
+            "harness-native-ui-prims/src/scene/kip.rs",
         ];
         let mut files = Vec::new();
         let mut dirs: Vec<std::path::PathBuf> = roots.to_vec();
@@ -3638,28 +3564,23 @@ mod tests {
                 let p = entry.unwrap_or_else(|e| panic!("{}: {e}", d.display())).path();
                 if p.is_dir() {
                     dirs.push(p);
-                } else if p.extension().is_some_and(|x| x == "flecs" || x == "rs") {
+                } else if p.extension().is_some_and(|x| x == "rs") {
                     files.push(p);
                 }
             }
         }
         files.sort();
-        assert!(files.iter().any(|f| f.ends_with("scene/widgets/frame.flecs")), "found no scene scripts under {roots:?}");
+        assert!(files.iter().any(|f| f.ends_with("src/scene/widgets/frame.rs")), "found no scene modules under {roots:?}");
         let mut bad = Vec::new();
         for f in files.iter().filter(|f| !allowed.iter().any(|a| f.ends_with(a))) {
             let src = std::fs::read_to_string(f).unwrap_or_else(|e| panic!("{}: {e}", f.display()));
-            let rust = f.extension().is_some_and(|x| x == "rs");
             for (i, line) in src.lines().enumerate() {
                 // A Rust file's tests (at its end) may build what they check.
-                if rust && line.trim_start().starts_with("#[cfg(test)]") {
+                if line.trim_start().starts_with("#[cfg(test)]") {
                     break;
                 }
                 let code = line.split("//").next().unwrap_or("");
-                let hit = if rust {
-                    code.match_indices("Rgba {").any(|(at, _)| colour_literal(&code[at + "Rgba ".len()..]))
-                } else {
-                    code.match_indices('{').any(|(at, _)| colour_literal(&code[at..]))
-                };
+                let hit = code.match_indices("Rgba {").any(|(at, _)| colour_literal(&code[at + "Rgba ".len()..]));
                 if hit {
                     bad.push(format!("{}:{}: {}", f.display(), i + 1, line.trim()));
                 }
@@ -3667,8 +3588,8 @@ mod tests {
         }
         assert!(
             bad.is_empty(),
-            "a colour outside the theme (name a role: a scene's `$tone_<role>`, Rust's `look::tone(w, \"<role>\")`; add a \
-             role to scene/00-tokens.flecs and hn.Theme if none fits):\n{}",
+            "a colour outside the theme (name a role: `w.var::<Fill>(\"tone_<role>\")`, `look::tone(w, \"<role>\")`; add a \
+             role to src/scene/tokens.rs and hn.Theme if none fits):\n{}",
             bad.join("\n")
         );
     }

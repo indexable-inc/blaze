@@ -92,23 +92,13 @@ pub fn genui_cells(config: &crate::config::Config, a: crate::proto::H) -> Result
 pub fn load(app: &App, strip: f32, prims: bool) -> Result<(), String> {
     let world = &app.world;
     world.component::<GalleryStep>();
-    let (scenes, root): (&[(&str, &str)], &str) = if prims {
-        (core::slice::from_ref(&harness_native_ui_prims::GALLERY), "gallery")
+    let root: &str = if prims {
+        harness_native_ui_prims::scene::build_gallery(world);
+        "gallery"
     } else {
-        (harness_native_ui_prims::EXAMPLES, ROOT)
+        harness_native_ui_prims::scene::build_examples(world);
+        ROOT
     };
-    for (name, src) in scenes {
-        let e = world.script_named(&format!("scene::{name}")).build_from_code(src);
-        let err = e.try_get::<&flecs::Script>(|s| {
-            // SAFETY: `error` is null or a NUL-terminated string owned by the EcsScript component, alive for this call.
-            (!s.error.is_null()).then(|| {
-                unsafe { core::ffi::CStr::from_ptr(s.error) }.to_string_lossy().into_owned()
-            })
-        });
-        if let Some(Some(err)) = err {
-            return Err(format!("gallery scene {name}: {err}"));
-        }
-    }
     let w = world.world_ref();
     let root = w.try_lookup(root).ok_or_else(|| format!("the gallery scene has no {root}"))?;
     root.set(SafeAreaInset { l: 0.0, r: 0.0, t: strip, b: 0.0 });

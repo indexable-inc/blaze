@@ -1,12 +1,12 @@
-//! Entities: [`Entity`] (an id) and [`EntityView`] (an id in a world, with the operations on it).
-//!
-//! Every operation checks what flecs would abort on first: reads of a dead entity answer nothing, a component the world does not
-//! have (id 0) is absent, and a write to a dead entity panics in Rust with the entity named rather than aborting inside flecs.
-use crate::{Access, ComponentId, Get, IntoId, WorldRef, host};
+//! Entities: [`Entity`] (generational `u64` id) and [`EntityView`] (a lightweight borrowed view in a world).
+use crate::engine::{ResolvedId, WorldCore};
+use crate::script::{Prop, SetPropsError};
+use crate::{Access, ComponentId, Get, IntoId, WorldRef};
+use blaze_ecs::Entity as EcsEntity;
 use core::marker::PhantomData;
-use hyperion_ecs::{Id, pair, sys};
+use core::ptr::NonNull;
 
-/// An entity id.
+/// A generational entity id (bit-identical to `blaze_ecs::Entity::raw()`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Entity(pub u64);
 
@@ -29,6 +29,18 @@ impl From<Entity> for u64 {
     }
 }
 
+impl From<EcsEntity> for Entity {
+    fn from(e: EcsEntity) -> Self {
+        Self(e.raw())
+    }
+}
+
+impl From<Entity> for EcsEntity {
+    fn from(e: Entity) -> Self {
+        EcsEntity::from_raw(e.0)
+    }
+}
+
 impl PartialEq<u64> for Entity {
     fn eq(&self, other: &u64) -> bool {
         self.0 == *other
@@ -36,26 +48,26 @@ impl PartialEq<u64> for Entity {
 }
 
 impl IntoId for Entity {
-    fn into_id(self, _: hyperion_ecs::World) -> Id {
-        self.0
+    fn into_id(self, core: &mut WorldCore) -> ResolvedId {
+        core.resolve_entity_id(EcsEntity::from_raw(self.0))
     }
 }
 
-/// An entity of a world. `Copy`; valid while the world it came from is.
+/// A borrowed entity handle in a world (`Copy`; valid for `'a`).
 #[derive(Clone, Copy)]
 pub struct EntityView<'a> {
-    pub(crate) w: hyperion_ecs::World,
-    pub(crate) id: Id,
-    pub(crate) _world: PhantomData<&'a ()>,
+    pub(crate) core: NonNull<WorldCore>,
+    pub(crate) id: EcsEntity,
+    pub(crate) _world: PhantomData<&'a WorldCore>,
 }
 
 impl core::fmt::Debug for EntityView<'_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "EntityView({})", self.id)
+        write!(f, "EntityView({})", self.id.raw())
     }
 }
 
-/// An entity's path ([`EntityView::path`]), written when shown.
+/// An entity's full dotted path ([`EntityView::path`]), formatted lazily via [`blaze_text::Show`].
 #[derive(Clone, Copy)]
 pub struct EntityPath<'a>(pub EntityView<'a>);
 
@@ -72,287 +84,339 @@ impl core::fmt::Display for EntityPath<'_> {
 }
 
 impl IntoId for EntityView<'_> {
-    fn into_id(self, _: hyperion_ecs::World) -> Id {
-        self.id
+    fn into_id(self, core: &mut WorldCore) -> ResolvedId {
+        core.resolve_entity_id(self.id)
     }
 }
 
 impl<'a> EntityView<'a> {
-    pub(crate) fn new(w: hyperion_ecs::World, id: Id) -> Self {
-        Self { w, id, _world: PhantomData }
+    pub(crate) fn new(core: NonNull<WorldCore>, id: EcsEntity) -> Self {
+        Self { core, id, _world: PhantomData }
     }
 
     #[must_use]
     pub fn id(self) -> Entity {
-        Entity(self.id)
+        Entity(self.id.raw())
     }
 
     #[must_use]
     pub fn world(self) -> WorldRef<'a> {
-        WorldRef::new(self.w)
+        WorldRef::from_non_null(self.core)
     }
 
-    /// Alive in its world (0 never is).
+    /// Alive in its world (`0` never is).
     #[must_use]
     pub fn is_alive(self) -> bool {
-        self.id != 0 && self.w.is_alive(self.id)
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.is_alive(self.id)
     }
 
     fn writable(self, what: &str) {
-        assert!(self.is_alive(), "{what} on entity {} that is not alive", self.id);
+        assert!(self.is_alive(), "{what} on entity {} that is not alive", self.id.raw());
     }
 
-    /// Set component `v` (added if missing), moved into the world.
+    /// Set component `v` (added if missing) on this entity.
     pub fn set<T: ComponentId>(self, v: T) -> Self {
         self.writable("set");
-        let c = host::resolve::<T>(self.w);
-        if c == 0 {
-            return self;
-        }
-        // SAFETY: live world and entity; `c` is `T`'s id there (name and layout hash checked), so the storage holds a `T`: an
-        // existing value is assigned, a new slot (`is_new`) is uninitialised and written; flecs then runs OnSet.
-        unsafe {
-            let mut is_new = false;
-            let p = sys::ecs_emplace_id(self.w.as_ptr(), self.id, c, size_of::<T>(), &raw mut is_new).cast::<T>();
-            if !p.is_null() {
-                if is_new { p.write(v) } else { *p = v }
-                sys::ecs_modified_id(self.w.as_ptr(), self.id, c);
-            }
+        WorldCore::set_component(self.core, self.id, v);
+        self
+    }
+
+    /// Set a data-bearing pair `(T, target)` with value `v` on this entity.
+    pub fn set_pair<T: ComponentId>(self, target: impl IntoId, v: T) -> Self {
+        self.writable("set_pair");
+        let target_ent = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            target.into_id(core_mut).as_entity()
+        };
+        if let Some(t) = target_ent {
+            WorldCore::set_component_pair(self.core, self.id, t, v);
         }
         self
     }
 
-    /// Add an id: a tag, a component (default value), or a pair.
-    #[allow(clippy::should_implement_trait, reason = "flecs-rust's name")]
+    /// Add a tag, component (default value), or pair.
     pub fn add(self, id: impl IntoId) -> Self {
         self.writable("add");
-        let id = id.into_id(self.w);
-        if id != 0 {
-            self.w.add_id(self.id, id);
-        }
+        let resolved = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            id.into_id(core_mut)
+        };
+        WorldCore::add_id(self.core, self.id, resolved);
         self
     }
 
-    /// [`add`](Self::add) that says when flecs refused it (a pair that breaks a `OneOf`, `Final` or `Target` constraint, an id
-    /// that is not valid): nothing is added then.
+    /// [`add`](Self::add) returning any ECS constraint error recorded while running.
     pub fn try_add(self, id: impl IntoId) -> Result<Self, crate::FlecsError> {
         crate::checked(|| self.add(id))
     }
 
+    /// Remove a tag, component, or pair.
     pub fn remove(self, id: impl IntoId) -> Self {
         self.writable("remove");
-        let id = id.into_id(self.w);
-        if id != 0 {
-            self.w.remove_id(self.id, id);
-        }
+        let resolved = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            id.into_id(core_mut)
+        };
+        WorldCore::remove_id(self.core, self.id, resolved);
         self
     }
 
+    /// Whether this entity has `id` (directly or inherited via `IsA`).
     #[must_use]
     pub fn has(self, id: impl IntoId) -> bool {
-        let id = id.into_id(self.w);
-        id != 0 && self.is_alive() && self.w.has_id(self.id, id)
+        if !self.is_alive() {
+            return false;
+        }
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let resolved = id.into_id(core_mut);
+        core_mut.has_id(self.id, resolved)
     }
 
-    /// Whether the entity has `id` itself, not through a prefab it is an instance of: `(IsA, base)` holds only for the
-    /// prefab it was made from, where [`has`](Self::has) also holds for that prefab's own bases.
+    /// Whether this entity directly owns `id` (not inherited from a prefab).
     #[must_use]
     pub fn owns(self, id: impl IntoId) -> bool {
-        let id = id.into_id(self.w);
-        // SAFETY: live world and entity; `id` is a live id.
-        id != 0 && self.is_alive() && unsafe { sys::ecs_owns_id(self.w.as_ptr(), self.id, id) }
+        if !self.is_alive() {
+            return false;
+        }
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let resolved = id.into_id(core_mut);
+        core_mut.owns_id(self.id, resolved)
     }
 
-    fn ptr<Q: Access>(self) -> Option<*mut Q::C> {
-        let c = Q::id(self.w);
-        if c == 0 || !self.is_alive() {
+    /// Whether this entity is a registered native reactive template.
+    #[must_use]
+    pub fn is_template(self) -> bool {
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.is_template(self.id)
+    }
+
+    /// Apply props of native `template` on this entity (instantiating on first call, updating on later calls).
+    pub fn set_props<'p>(self, template: Entity, props: &'p [(&'p str, Prop<'p>)]) -> Result<(), SetPropsError<'p>> {
+        self.writable("set_props");
+        WorldCore::set_props(self.core, self.id, EcsEntity::from_raw(template.0), props)
+    }
+
+    /// Create or fetch a named child under this entity. If `self` is a `Prefab`, the child inherits `Prefab`;
+    /// always adds `OrderedChildren`.
+    #[must_use]
+    pub fn child(self, name: &str) -> EntityView<'a> {
+        self.writable("child");
+        let is_prefab = self.has(crate::flecs::Prefab::ID);
+        if let Some(existing) = self.lookup_child(name) {
+            return existing;
+        }
+        let e = self.world().entity();
+        e.child_of(self);
+        e.set_name(name);
+        e.add(crate::flecs::OrderedChildren::ID);
+        if is_prefab {
+            e.add(crate::flecs::Prefab::ID);
+        }
+        e
+    }
+
+    /// Create an unnamed child under this entity. If `self` is a `Prefab`, the child inherits `Prefab`;
+    /// always adds `OrderedChildren`.
+    #[must_use]
+    pub fn anon_child(self) -> EntityView<'a> {
+        self.writable("anon_child");
+        let is_prefab = self.has(crate::flecs::Prefab::ID);
+        let e = self.world().entity();
+        e.child_of(self);
+        e.add(crate::flecs::OrderedChildren::ID);
+        if is_prefab {
+            e.add(crate::flecs::Prefab::ID);
+        }
+        e
+    }
+
+    pub(crate) fn ptr<Q: Access>(self) -> Option<*mut Q::C> {
+        if !self.is_alive() {
             return None;
         }
-        // SAFETY: live world and entity; `c` is the component's id there; null when the entity does not have it.
-        let p = unsafe {
-            if Q::MUT { sys::ecs_get_mut_id(self.w.as_ptr(), self.id, c) } else { sys::ecs_get_id(self.w.as_ptr(), self.id, c).cast_mut() }
-        };
-        (!p.is_null()).then_some(p.cast())
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        Q::ptr(core_mut, self.id)
     }
 
-    /// A copy of component `Q` (`&T`), if the entity has it.
+    /// A clone of component `Q` (`&T`), if the entity has it.
     #[must_use]
     pub fn try_cloned<Q: Access>(self) -> Option<Q::C>
     where
         Q::C: Clone,
     {
-        // SAFETY: `ptr` returns a live value of the component, read before any world change.
+        // SAFETY: `ptr` returns a live value of the component, read before any structural world change.
         self.ptr::<Q>().map(|p| unsafe { (*p).clone() })
     }
 
-    /// A copy of the value of pair `(T, target)` (a relationship that is a component, set in a script as
-    /// `(T, target): {..}`), if the entity has it.
+    /// A clone of data-bearing pair `(T, target)`, if the entity has it (owned or inherited).
     #[must_use]
     pub fn try_cloned_pair<T: ComponentId>(self, target: impl IntoId) -> Option<T> {
-        let (r, t) = (host::resolve::<T>(self.w), target.into_id(self.w));
-        if r == 0 || t == 0 || !self.is_alive() || size_of::<T>() == 0 {
+        if !self.is_alive() || size_of::<T>() == 0 {
             return None;
         }
-        // SAFETY: live world and entity; the pair's data is `T` (flecs types a pair by its relationship when that is a
-        // component), null when the entity does not have it; read before any world change.
-        let p = unsafe { sys::ecs_get_id(self.w.as_ptr(), self.id, pair(r, t)) }.cast::<T>();
-        (!p.is_null()).then(|| unsafe { (*p).clone() })
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let target_ent = target.into_id(core_mut).as_entity()?;
+        core_mut.get_component_pair::<T>(self.id, target_ent)
     }
 
-    /// The direct children, in flecs's order. Collected first, so `f` may change the world.
+    /// Iterate direct children in deterministic order (snapshotted so `f` may mutate the world).
     pub fn each_child(self, mut f: impl FnMut(EntityView<'a>)) {
         if !self.is_alive() {
             return;
         }
-        for c in self.w.children(self.id) {
-            f(EntityView::new(self.w, c));
+        // SAFETY: `self.core` is live for `'a`.
+        let children = unsafe { self.core.as_ref() }.children_of(self.id);
+        for c in children {
+            f(EntityView::new(self.core, c));
         }
     }
 
+    /// Attach `(ChildOf, parent)`.
     pub fn child_of(self, parent: impl IntoId) -> Self {
-        // SAFETY: an immutable flecs global.
-        let child_of = unsafe { sys::EcsChildOf };
-        let p = parent.into_id(self.w);
-        assert!(p != 0 && self.w.is_alive(p), "child_of a parent that is not alive");
-        self.add(pair(child_of, p))
+        self.writable("child_of");
+        let p = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            parent.into_id(core_mut).as_entity()
+        };
+        let p = p.expect("child_of a parent that is not alive");
+        assert!(
+            unsafe { self.core.as_ref() }.is_alive(p),
+            "child_of a parent that is not alive"
+        );
+        let child_of = unsafe { self.core.as_ref() }.ecs().child_of();
+        WorldCore::add_id(self.core, self.id, ResolvedId::Pair(child_of, p));
+        self
     }
 
-    /// Inherit from `prefab` (`(IsA, prefab)`): its components show through on this entity until it sets its own. An entity
-    /// may inherit from several prefabs; where two give the same component, which one shows is flecs's order, not the call's.
+    /// Inherit from `prefab` (`(IsA, prefab)`), instantiating its `Copy` components, pairs, and named parts.
     pub fn is_a(self, prefab: impl IntoId) -> Self {
-        // SAFETY: an immutable flecs global.
-        let is_a = unsafe { sys::EcsIsA };
-        let p = prefab.into_id(self.w);
-        assert!(p != 0 && self.w.is_alive(p), "is_a a prefab that is not alive");
-        self.add(pair(is_a, p))
+        self.writable("is_a");
+        let p = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            prefab.into_id(core_mut).as_entity()
+        };
+        let p = p.expect("is_a a prefab that is not alive");
+        assert!(
+            unsafe { self.core.as_ref() }.is_alive(p),
+            "is_a a prefab that is not alive"
+        );
+        let is_a = unsafe { self.core.as_ref() }.ecs().is_a();
+        WorldCore::add_id(self.core, self.id, ResolvedId::Pair(is_a, p));
+        self
     }
 
     #[must_use]
     pub fn parent(self) -> Option<EntityView<'a>> {
-        if !self.is_alive() {
-            return None;
-        }
-        // SAFETY: live world and entity.
-        let p = unsafe { sys::ecs_get_parent(self.w.as_ptr(), self.id) };
-        (p != 0).then(|| EntityView::new(self.w, p))
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }
+            .parent_of(self.id)
+            .map(|p| EntityView::new(self.core, p))
     }
 
-    /// The `index`th target of relationship `rel` on the entity.
+    /// The `index`th target of relationship `rel` on this entity.
     #[must_use]
     pub fn target(self, rel: impl IntoId, index: i32) -> Option<EntityView<'a>> {
-        let r = rel.into_id(self.w);
-        if r == 0 || !self.is_alive() {
+        if !self.is_alive() || index < 0 {
             return None;
         }
-        // SAFETY: live world and entity; `r` is a live id.
-        let t = unsafe { sys::ecs_get_target(self.w.as_ptr(), self.id, r, index) };
-        (t != 0).then(|| EntityView::new(self.w, t))
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let rel_ent = rel.into_id(core_mut).as_entity()?;
+        let targets = core_mut.targets_of(self.id, rel_ent);
+        targets
+            .get(index as usize)
+            .copied()
+            .map(|t| EntityView::new(self.core, t))
     }
 
-    /// Every target of relationship `rel` on the entity.
+    /// Visit every target of relationship `rel` on this entity.
     pub fn each_target(self, rel: impl IntoId, mut f: impl FnMut(EntityView<'a>)) {
-        let mut i = 0;
-        while let Some(t) = self.target(rel, i) {
-            f(t);
-            i += 1;
+        if !self.is_alive() {
+            return;
+        }
+        let targets = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            match rel.into_id(core_mut).as_entity() {
+                Some(r) => core_mut.targets_of(self.id, r),
+                None => return,
+            }
+        };
+        for t in targets {
+            f(EntityView::new(self.core, t));
         }
     }
 
-    /// The entity's name, empty when it has none.
+    /// Local entity name, empty when unnamed.
     #[must_use]
     pub fn name(self) -> String {
-        if self.is_alive() { self.w.name(self.id).unwrap_or_default() } else { String::new() }
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.entity_name(self.id)
     }
 
-    /// The entity's full path from the root, its ancestors' names joined by `.` as a script names it (`launch.intro.logo`;
-    /// `#123` for an unnamed one), for errors that name the thing.
-    ///
-    /// A value that writes the path when shown ([`Show`](blaze_text::Show), or `Display` for `{}`): no allocation. A
-    /// caller that wants the text in a buffer writes it with [`path_into`](Self::path_into).
+    /// Full dotted entity path from root (`a.b.c` or `#id`).
     #[must_use]
     pub fn path(self) -> EntityPath<'a> {
         EntityPath(self)
     }
 
-    /// [`path`](Self::path), written into `out` (no allocation of its own but flecs's, freed before it returns).
+    /// Write full dotted path into `out`.
     pub fn path_into<P: blaze_text::Put + ?Sized>(self, out: &mut P) {
-        use blaze_text::Writes;
-        if !self.is_alive() {
-            out.str("#").int(self.id).str(" (not alive)");
-            return;
-        }
-        // SAFETY: live world and entity; flecs returns a string it allocated with its OS API, freed here with the same.
-        unsafe {
-            let p = sys::ecs_get_path_w_sep(self.w.as_ptr(), 0, self.id, c".".as_ptr(), core::ptr::null());
-            if p.is_null() {
-                out.str("#").int(self.id);
-                return;
-            }
-            out.show(blaze_own::OsStr::from_bytes(core::ffi::CStr::from_ptr(p).to_bytes()));
-            if let Some(free) = sys::ecs_os_api.free_ {
-                free(p.cast());
-            }
-        }
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.entity_path_into(self.id, out);
     }
 
-    /// Name the entity (unique among its parent's children; a prefab's named children are named on every instance too).
-    /// Inside a system the name lands at the end of the system, as other writes do.
+    /// Set the local name of this entity (scoped to its parent).
     pub fn set_name(self, name: &str) -> Self {
-        assert!(self.is_alive(), "set_name on entity {} that is not alive", self.id);
-        let n = crate::string::CText::new(name, crate::world::NAME).expect("an entity name without NUL");
-        // SAFETY: live world and entity; flecs copies the name.
-        unsafe { sys::ecs_set_name(self.w.as_ptr(), self.id, n.as_ptr()) };
+        self.writable("set_name");
+        assert!(!name.as_bytes().contains(&0), "an entity name without NUL");
+        // SAFETY: single-threaded world access.
+        unsafe { &mut *self.core.as_ptr() }.set_entity_name(self.id, name);
         self
     }
 
-    /// The direct child named `name` (an instantiated prefab part, a keyed row), if there is one.
+    /// Direct child named `name`, if present and alive.
     #[must_use]
     pub fn lookup_child(self, name: &str) -> Option<EntityView<'a>> {
-        if !self.is_alive() {
-            return None;
-        }
-        let n = crate::string::CText::new(name, crate::world::NAME).ok()?;
-        // SAFETY: live world and entity; the name outlives the call.
-        let c = unsafe { sys::ecs_lookup_child(self.w.as_ptr(), self.id, n.as_ptr()) };
-        (c != 0).then(|| EntityView::new(self.w, c))
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }
+            .lookup_child(self.id, name)
+            .map(|c| EntityView::new(self.core, c))
     }
 
-    /// Put the children of this `OrderedChildren` parent in `order`, which must hold exactly its current children (live ones,
-    /// not those created in the running system). False, and nothing changes, when the parent is not ordered or the set
-    /// differs: flecs would refuse it.
+    /// Reorder children of an `OrderedChildren` parent.
     pub fn set_child_order(self, order: &[u64]) -> bool {
-        if !self.is_alive() || !self.has(crate::flecs::OrderedChildren::ID) {
-            return false;
-        }
-        let mut now = self.w.children(self.id);
-        let mut want = order.to_vec();
-        now.sort_unstable();
-        want.sort_unstable();
-        if now != want {
-            return false;
-        }
-        // SAFETY: live world and parent; `order` is exactly its children, checked above.
-        unsafe { sys::ecs_set_child_order(self.w.as_ptr(), self.id, order.as_ptr(), order.len() as i32) };
-        true
+        // SAFETY: single-threaded world access.
+        unsafe { &mut *self.core.as_ptr() }.set_child_order(self.id, order)
     }
 
-    /// Delete the entity (and its children).
+    /// Delete this entity and its descendants.
     pub fn destruct(self) {
-        if self.is_alive() {
-            self.w.delete(self.id);
-        }
+        WorldCore::despawn(self.core, self.id);
     }
 }
 
 impl<R> Get<R> for EntityView<'_> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R> {
-        // SAFETY: the value lives in the world's storage for the call; `f` cannot change the world's structure through this view
-        // without a world handle, and flecs keeps a component's storage in place until the entity's table changes.
-        self.ptr::<Q>().map(|p| f(unsafe { Q::out(p) }))
+        let p = self.ptr::<Q>()?;
+        let _defer = (size_of::<Q::C>() > 0).then(|| crate::query::DeferScope::enter(self.core));
+        // SAFETY: deferral prevents structural table moves while component borrow lives.
+        Some(f(unsafe { Q::out(p) }))
     }
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
-        let id = self.id;
-        self.try_get::<Q>(f).unwrap_or_else(|| panic!("entity {id} does not have {}", core::any::type_name::<Q::C>()))
+        let id = self.id.raw();
+        self.try_get::<Q>(f)
+            .unwrap_or_else(|| panic!("entity {id} does not have {}", core::any::type_name::<Q::C>()))
     }
 }

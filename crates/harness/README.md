@@ -34,13 +34,13 @@ an existing harness installation. Agent CLIs use the tool PATH captured at insta
 | `harness-proto/` | the one schema the daemon, every client and the chat logs speak: deterministic CBOR, frames, messages, chat events, the log format and its migration |
 | `harness-vt/` | terminal state through libghostty-vt (built by zig) |
 | `harness-ghostty-config/` | reads the user's Ghostty config |
-| `harness-native/` | the macOS app, a library with a thin binary: `scene/*.flecs` (tokens, views, keys), fonts, icons, Metal shaders; `harness_native::scene::world()` is the scene every host loads (the app, its tests, harness-video) |
+| `harness-native/` | the macOS app, a library with a thin binary: `src/scene/` (native `blaze-ecs` tokens, views, keys), fonts, icons, Metal shaders; `harness_native::scene::world()` is the scene every host loads (the app, its tests, harness-video) |
 | `harness-native-render/` | the renderer the app and harness-video share: Metal (pure-Rust shaders compiled by Blaze via `harness-native-shaders`), text, vector marks, the paint pass |
 | `harness-native-blaze/` | blaze's fire wordmark, live (drop in, catch, burn to embers), and its synthesised soundtrack (from indexable-inc/anim) |
-| `harness-learn/` | Learn, the app's home, as sans-IO state machines: a course of short lessons (told one idea, asked it back), each question's spaced memory, the walk through a lesson or a review, and what the tutor agent is asked; the app's side is `harness-native/src/app/learn.rs` and `scene/widgets/learn.flecs` |
-| `harness-video/` | videos from flecs scenes loaded into the app's own scene (its tokens, prims and `hn.*` widgets), a timeline of `Cue`s as data (blaze's launch video: `scene/launch.flecs`) |
-| `harness-native-*` | the app's layers: model, flecs glue, ECS, UI layout/motion/draw/input/text and their `-api` crates, prims (`harness-native-ui-prims/scene/`), scroll physics |
-| `vendor/` | the hyperion-* crates over flecs (flecs itself is the indexable-inc/flecs fork, pinned by rev in `vendor/hyperion-flecs-c/Cargo.toml`; `vendor/SOURCE.md`) |
+| `harness-learn/` | Learn, the app's home, as sans-IO state machines: a course of short lessons (told one idea, asked it back), each question's spaced memory, the walk through a lesson or a review, and what the tutor agent is asked; the app's side is `harness-native/src/app/learn.rs` and `src/scene/widgets/learn.rs` |
+| `harness-video/` | videos from native `blaze-ecs` scenes loaded into the app's own scene (its tokens, prims and `hn.*` widgets), a timeline of `Cue`s as data (blaze's launch video: `src/scene.rs`) |
+| `harness-native-*` | the app's layers: model, `blaze-ecs` facade, ECS hooks, UI layout/motion/draw/input/text and their `-api` crates, prims (`harness-native-ui-prims/src/scene/`), scroll physics |
+| `vendor/` | pure-Rust layout/ABI helper crates (`hyperion-layout`, `hyperion-abi`, `hyperion-api-layouts`, `hyperion-panic`, `hyperion-manifest-types`, `hyperion-wyhash`) and `cef-dll-sys` (`vendor/SOURCE.md`) |
 | `scripts/zig` | fetches the pinned zig through Nix |
 | `scripts/harness` | builds (with blaze) and runs the `harness` binary from this checkout |
 | `mcp/` | the Bun/TypeScript kernel the daemon runs: one API (`mcp/src/kernel.ts`) behind an MCP adapter (`mcp/src/mcp.ts`) and its own socket (`mcp/src/serve.ts`); `bun install` and `bun test` in `mcp/`; `mcp/scripts/cell.ts` runs cells from a shell |

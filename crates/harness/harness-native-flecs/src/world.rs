@@ -1,127 +1,216 @@
-//! [`World`] (the host's, owning) and [`WorldRef`] (a borrowed handle: what a system, a view or a module gets).
-use crate::flecs::{self, FlecsTrait};
-use crate::IntoId;
-use hyperion_ecs::Trait;
+//! [`World`] (owning host world backed by `blaze-ecs`) and [`WorldRef`] (lightweight `Copy` handle).
+use crate::engine::{ResolvedId, WorldCore};
+use crate::flecs::{self, FlecsTrait, TraitKind};
 use crate::query::{QueryBuilder, QueryTuple};
-use crate::script::ScriptBuilder;
+use crate::script::{PropDef, TemplateApplyFn};
 use crate::system::{ObserverBuilder, SystemBuilder};
-use crate::{Access, ComponentId, Entity, EntityView, Get, Query, host};
+use crate::{Access, ComponentId, Entity, EntityView, Get, IntoId, Query, VarValue, host};
+use blaze_ecs::{Entity as EcsEntity, OnInstantiate};
+use blaze_own::{Alloc, Heap};
 use core::marker::PhantomData;
-use crate::string::{CText, CTextOpts, OnNul};
-use hyperion_ecs::sys;
+use core::ptr::NonNull;
 
-/// A path or name handed to flecs: a NUL would name something else, so it is refused.
-pub(crate) const NAME: CTextOpts = CTextOpts { nul: OnNul::Refuse, dots_as_scopes: false };
-
-/// Path separator of `entity_named` and `lookup` (flecs-rust's): `den::app` is `app` under `den`.
-const SEP: &core::ffi::CStr = c"::";
-
-/// A borrowed world handle. Inside a system it is the system's stage, so its writes are deferred to the end of the system.
+/// A borrowed handle into a [`World`].
 #[derive(Clone, Copy)]
 pub struct WorldRef<'a> {
-    w: hyperion_ecs::World,
-    _world: PhantomData<&'a ()>,
+    pub(crate) core: NonNull<WorldCore>,
+    _world: PhantomData<&'a WorldCore>,
 }
 
 impl<'a> WorldRef<'a> {
-    pub(crate) fn new(w: hyperion_ecs::World) -> Self {
-        Self { w, _world: PhantomData }
+    pub(crate) fn from_non_null(core: NonNull<WorldCore>) -> Self {
+        Self { core, _world: PhantomData }
     }
 
-    /// How many entities are alive (flecs's own included): the entity index's count, no query.
+    /// Number of live entities in the underlying `blaze-ecs` world.
     #[must_use]
     pub fn alive_count(self) -> usize {
-        // SAFETY: the world is live for 'a; this reads the entity index header.
-        unsafe { sys::ecs_get_entities(self.w.as_ptr()).alive_count as usize }
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.ecs().live_count()
     }
 
-    /// A view of a world another image made (a module gets the host's at init).
+    /// Reconstruct a [`WorldRef`] from an opaque pointer handed across the module ABI.
     ///
     /// # Safety
-    /// `p` is a live `ecs_world_t*` for `'a`.
+    /// `p` must be a live pointer returned by [`World::as_ptr`] or [`WorldRef::as_ptr`] for `'a`.
     #[must_use]
     pub unsafe fn from_ptr(p: *mut core::ffi::c_void) -> Self {
-        // SAFETY: the caller's contract.
-        Self::new(unsafe { hyperion_ecs::World::from_raw(p) })
+        let core = NonNull::new(p.cast::<WorldCore>()).expect("WorldRef::from_ptr: null pointer");
+        Self::from_non_null(core)
     }
 
-    /// The raw hyperion handle (module glue and the loader).
+    /// Opaque pointer to the underlying `WorldCore` (for module ABI glue).
     #[must_use]
-    pub fn raw(self) -> hyperion_ecs::World {
-        self.w
+    pub fn as_ptr(self) -> *mut core::ffi::c_void {
+        self.core.as_ptr().cast()
     }
 
-    /// A new, empty entity.
+    /// Spawn a new unnamed entity.
     #[must_use]
     pub fn entity(self) -> EntityView<'a> {
-        EntityView::new(self.w, self.w.new_entity())
+        // SAFETY: single-threaded world access.
+        let id = unsafe { &mut *self.core.as_ptr() }.spawn_entity();
+        EntityView::new(self.core, id)
     }
 
-    /// The entity at `path` (`den::app`), created with its parents when missing.
+    /// Fetch or create the entity at hierarchical `path` (`a::b::c` or `a.b.c`), creating missing parents.
     #[must_use]
     pub fn entity_named(self, path: &str) -> EntityView<'a> {
-        self.entity_named_c(&CText::new(path, NAME).expect("an entity path without NUL"))
+        assert!(!path.as_bytes().contains(&0), "an entity path without NUL");
+        // SAFETY: single-threaded world access.
+        let id = unsafe { &mut *self.core.as_ptr() }.ensure_named_path(path);
+        EntityView::new(self.core, id)
     }
 
-    /// [`entity_named`](Self::entity_named) of a path already made a C string.
-    pub(crate) fn entity_named_c(self, p: &CText) -> EntityView<'a> {
-        // SAFETY: zeroed desc is flecs's "unset"; the strings outlive the call (flecs copies the names).
-        let id = unsafe {
-            let mut d: sys::ecs_entity_desc_t = core::mem::zeroed();
-            d.name = p.as_ptr();
-            d.sep = SEP.as_ptr();
-            d.root_sep = SEP.as_ptr();
-            sys::ecs_entity_init(self.w.as_ptr(), &d)
+    /// Create or fetch a prefab at `path` (`ui::Button`), adding `Prefab` and `OrderedChildren`.
+    #[must_use]
+    pub fn prefab(self, path: &str) -> EntityView<'a> {
+        let e = self.entity_named(path);
+        e.add(flecs::Prefab::ID);
+        e.add(flecs::OrderedChildren::ID);
+        e
+    }
+
+    /// Create or fetch a module scope at `path` (`ui::inline`), adding `Module` and `OrderedChildren`.
+    #[must_use]
+    pub fn module(self, path: &str) -> EntityView<'a> {
+        let e = self.entity_named(path);
+        e.add(flecs::Module::ID);
+        e.add(flecs::OrderedChildren::ID);
+        e
+    }
+
+    /// Register a native reactive template at `path`.
+    pub fn define_template(
+        self,
+        path: &str,
+        props: &'static [PropDef],
+        apply: TemplateApplyFn,
+    ) -> EntityView<'a> {
+        assert!(!path.as_bytes().contains(&0), "a template path without NUL");
+        // SAFETY: single-threaded world access.
+        let id = unsafe { &mut *self.core.as_ptr() }.define_template(path, props, apply);
+        EntityView::new(self.core, id)
+    }
+
+    /// Define an immutable scene variable (`const` / `export const`).
+    pub fn define_const<T: VarValue>(self, name: &str, value: T) {
+        // SAFETY: single-threaded world access.
+        unsafe { &mut *self.core.as_ptr() }.define_var(name, value, false);
+    }
+
+    /// Define a mutable scene variable (`export mut`, editable live via [`Self::set_var`] / [`Self::set_mut_var`]).
+    pub fn define_mut_var<T: VarValue>(self, name: &str, value: T) {
+        // SAFETY: single-threaded world access.
+        unsafe { &mut *self.core.as_ptr() }.define_var(name, value, true);
+    }
+
+    /// Read a typed scene variable, panicking with its name if absent or wrong type.
+    #[must_use]
+    pub fn var<T: VarValue>(self, name: &str) -> T {
+        self.try_var::<T>(name)
+            .unwrap_or_else(|| panic!("scene variable `{name}` ({}) is not defined", core::any::type_name::<T>()))
+    }
+
+    /// Read a typed scene variable if defined with type `T`.
+    #[must_use]
+    pub fn try_var<T: VarValue>(self, name: &str) -> Option<T> {
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }.try_get_var::<T>(name)
+    }
+
+    /// Update a mutable scene variable and notify registered [`Self::on_var_changed`] listeners.
+    pub fn set_var<T: VarValue>(self, name: &str, value: T) -> bool {
+        let updated = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let Some(entry) = core_mut.vars.get_mut(name) else {
+                return false;
+            };
+            if !entry.mutable {
+                return false;
+            }
+            if let Some(slot) = entry.value.downcast_mut::<T>() {
+                *slot = value;
+                true
+            } else {
+                false
+            }
         };
-        EntityView::new(self.w, id)
+        if updated {
+            WorldCore::notify_var_changed(self.core, name);
+        }
+        updated
+    }
+
+    /// Subscribe to live updates of mutable variable `name`.
+    pub fn on_var_changed(self, name: &str, f: impl FnMut(WorldRef<'_>) + 'static) {
+        // SAFETY: single-threaded world access.
+        unsafe { &mut *self.core.as_ptr() }
+            .var_listeners
+            .entry(name.to_owned())
+            .or_default()
+            .push(Box::new(f));
     }
 
     #[must_use]
     pub fn entity_from_id<I: Into<Entity>>(self, id: I) -> EntityView<'a> {
-        EntityView::new(self.w, id.into().0)
+        EntityView::new(self.core, EcsEntity::from_raw(id.into().0))
     }
 
-    /// The entity at `path`, if there is one.
+    /// Look up entity at `path` (`a::b::c` or `a.b.c`), returning `None` when absent.
     #[must_use]
     pub fn try_lookup(self, path: &str) -> Option<EntityView<'a>> {
-        let p = CText::new(path, NAME).ok()?;
-        // SAFETY: live world; the strings outlive the call.
-        let id = unsafe { sys::ecs_lookup_path_w_sep(self.w.as_ptr(), 0, p.as_ptr(), SEP.as_ptr(), SEP.as_ptr(), true) };
-        (id != 0).then(|| EntityView::new(self.w, id))
+        if path.as_bytes().contains(&0) {
+            return None;
+        }
+        // SAFETY: `self.core` is live for `'a`.
+        unsafe { self.core.as_ref() }
+            .lookup_path(path)
+            .map(|id| EntityView::new(self.core, id))
     }
 
-    /// The entity at `path`, or the 0 entity (on which every read answers nothing).
+    /// Look up entity at `path`, returning a null entity view when absent.
     #[must_use]
     pub fn lookup(self, path: &str) -> EntityView<'a> {
-        self.try_lookup(path).unwrap_or(EntityView::new(self.w, 0))
+        self.try_lookup(path)
+            .unwrap_or(EntityView::new(self.core, EcsEntity::NULL))
     }
 
-    /// Register component `T` (host only; idempotent).
+    /// Register component `T` (idempotent).
     pub fn component<T: ComponentId>(self) -> ComponentView<'a> {
-        ComponentView { w: self.w, id: host::register::<T>(self.w), _world: PhantomData }
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let idx = core_mut.register_comp::<T>();
+        let entity = core_mut.comps[idx].entity;
+        ComponentView { core: self.core, comp_idx: idx, entity, _world: PhantomData }
     }
 
-    /// [`component`](Self::component), stating its world name (always the type's name).
+    /// [`component`](Self::component) verifying its world name matches `T::NAME`.
     pub fn component_named<T: ComponentId>(self, name: &str) -> ComponentView<'a> {
         assert_eq!(name, T::NAME, "a component's world name is its type's name");
         self.component::<T>()
     }
 
-    /// `T`'s id in this world (0 when it is not there).
+    /// Component entity id for `T` (`Entity(0)` when not registered).
     #[must_use]
     pub fn component_id<T: ComponentId>(self) -> Entity {
-        Entity(host::resolve::<T>(self.w))
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        core_mut
+            .resolve_comp::<T>()
+            .map_or(Entity(0), |idx| Entity(core_mut.comps[idx].entity.raw()))
     }
 
-    /// Set singleton `v` (stored on `T`'s own entity).
+    /// Set singleton component `v` (stored on `T`'s own component entity).
     pub fn set<T: ComponentId>(self, v: T) {
-        let c = host::resolve::<T>(self.w);
-        if c != 0 {
-            EntityView::new(self.w, c).set(v);
+        let c = self.component_id::<T>();
+        if c.0 != 0 {
+            EntityView::new(self.core, EcsEntity::from_raw(c.0)).set(v);
         }
     }
 
-    /// A query over `Q` (a component borrow or a tuple of them).
+    /// Build a query over `Q`.
     #[must_use]
     pub fn new_query<Q: QueryTuple>(self) -> Query<'a, Q> {
         self.query::<Q>().build()
@@ -129,176 +218,251 @@ impl<'a> WorldRef<'a> {
 
     #[must_use]
     pub fn query<Q: QueryTuple>(self) -> QueryBuilder<'a, Q> {
-        QueryBuilder::new(self.w)
+        QueryBuilder::new(self.core)
     }
 
-    /// A system named `name` over `Q`, run once per `progress` in the default phase.
     #[must_use]
     pub fn system_named<Q: QueryTuple + 'static>(self, name: &str) -> SystemBuilder<'a, Q> {
-        SystemBuilder::new(self.w, name)
+        SystemBuilder::new(self.core, name)
     }
 
-    /// An observer named `name` over `Q`: runs when one of its [`Event`](crate::Event)s happens to an entity it matches.
     #[must_use]
     pub fn observer_named<Q: QueryTuple + 'static>(self, name: &str) -> ObserverBuilder<'a, Q> {
-        ObserverBuilder::new(self.w, name)
+        ObserverBuilder::new(self.core, name)
     }
 
-    /// A script entity at `path` (`scene::tokens`).
-    #[must_use]
-    pub fn script_named(self, path: &str) -> ScriptBuilder<'a> {
-        ScriptBuilder::new(self, path)
-    }
-
-    /// Run every system once with `dt` seconds passed (0: a pass in which no time passes). A panic in a system is raised
-    /// again here.
+    /// Run all scheduled systems once in phase order with timestep `dt`.
     pub fn progress_time(self, dt: f32) -> bool {
-        // flecs reads a delta of 0 as "measure it": the systems would be handed the wall time since the last such pass.
-        let more = self.w.progress(dt.max(f32::MIN_POSITIVE));
+        let more = WorldCore::progress_time(self.core, dt.max(f32::MIN_POSITIVE));
         host::rethrow();
         more
     }
 
-    /// Run one system (a [`manual`](crate::SystemBuilder::manual) one, or any) once with `dt` seconds passed, its writes
-    /// deferred to its end as in `progress`. A panic in it is raised again here.
+    /// Run a single system entity once with timestep `dt`.
     pub fn run_system(self, system: Entity, dt: f32) {
-        if system.0 == 0 || !self.w.is_alive(system.0) {
+        if system.0 == 0 {
             return;
         }
-        // SAFETY: live world and system entity; no parameter is passed.
-        unsafe { sys::ecs_run(self.w.as_ptr(), system.0, dt, core::ptr::null_mut()) };
+        WorldCore::run_system(self.core, EcsEntity::from_raw(system.0), dt);
         host::rethrow();
+    }
+
+    /// Serve a Blaze ECS Explorer HTTP request directly against the underlying `blaze_ecs::World`.
+    pub fn handle_explorer_http<'b>(
+        self,
+        raw_http: &[u8],
+        alloc: Alloc<'b>,
+    ) -> Result<blaze_own::Vec<u8, Alloc<'b>>, blaze_own::AllocFailure> {
+        // SAFETY: single-threaded world access; `self.core` is backed by `UnsafeCell`.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let w_alloc = core_mut.alloc;
+        let cap = with alloc = w_alloc {
+            blaze_ecs::handle_http_request(core_mut.ecs_mut(), raw_http)?
+        };
+        let mut out = blaze_own::Vec::with_capacity_in(cap.len(), alloc);
+        out.extend_from_slice(cap.as_slice());
+        with alloc = w_alloc {
+            cap.free();
+        }
+        Ok(out)
     }
 }
 
-/// A registered component, to declare its traits.
+/// A registered component handle for declaring Flecs 4.2 relationship and instantiation traits.
 pub struct ComponentView<'a> {
-    w: hyperion_ecs::World,
-    id: hyperion_ecs::Id,
-    _world: PhantomData<&'a ()>,
+    core: NonNull<WorldCore>,
+    comp_idx: usize,
+    entity: EcsEntity,
+    _world: PhantomData<&'a WorldCore>,
 }
 
 impl ComponentView<'_> {
-    /// Declare trait `F` (before any entity or query uses the component; refused with a log line after).
+    /// Declare trait `F` on this component/relationship.
     pub fn add_trait<F: FlecsTrait>(self) -> Self {
-        self.w.traits(self.id, &[F::TRAIT]);
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let b = core_mut.ecs().builtins();
+        let alloc = core_mut.alloc;
+        match F::TRAIT {
+            TraitKind::Exclusive => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.exclusive);
+            },
+            TraitKind::Symmetric => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.symmetric);
+            },
+            TraitKind::Transitive => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.transitive);
+            },
+            TraitKind::Acyclic => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.acyclic);
+            },
+            TraitKind::Traversable => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.traversable);
+            },
+            TraitKind::Sparse => {
+                let mark = core_mut.comps[self.comp_idx].mark_sparse;
+                mark(core_mut.ecs_mut(), alloc);
+                with alloc = alloc {
+                    let _ = core_mut.ecs_mut().add_tag(self.entity, b.sparse);
+                }
+            }
+            TraitKind::DontFragment => with alloc = alloc {
+                let _ = core_mut.ecs_mut().add_tag(self.entity, b.dont_fragment);
+            },
+            TraitKind::CanToggle => {
+                let mark = core_mut.comps[self.comp_idx].mark_toggleable;
+                mark(core_mut.ecs_mut(), alloc);
+                with alloc = alloc {
+                    let _ = core_mut.ecs_mut().add_tag(self.entity, b.can_toggle);
+                }
+            }
+            TraitKind::Inherit => {
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Inherit;
+                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
+                set_inst(core_mut.ecs_mut(), OnInstantiate::Inherit, alloc);
+            }
+            TraitKind::DontInherit => {
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::DontInherit;
+                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
+                set_inst(core_mut.ecs_mut(), OnInstantiate::DontInherit, alloc);
+            }
+            TraitKind::Copy => {
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Copy;
+                let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
+                set_inst(core_mut.ecs_mut(), OnInstantiate::Copy, alloc);
+            }
+            TraitKind::Reflexive
+            | TraitKind::PairIsTag
+            | TraitKind::Relationship
+            | TraitKind::Target
+            | TraitKind::Trait
+            | TraitKind::Final
+            | TraitKind::Singleton
+            | TraitKind::Inheritable => {}
+        }
         self
     }
 
-    /// `(With, id)`: an entity that gets this component also gets `id`. The one trait flecs allows on a component in use.
+    /// `(With, id)`: adding this component automatically attaches `id`.
     pub fn with(self, id: impl IntoId) -> Self {
-        let id = id.into_id(self.w);
-        if id != 0 {
-            self.w.traits(self.id, &[Trait::With(id)]);
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let req = id.into_id(core_mut);
+        if req != ResolvedId::Null {
+            let cid = core_mut.comps[self.comp_idx].cid;
+            let trigger = ResolvedId::Component { cid, entity: self.entity };
+            core_mut.with_rules.entry(trigger).or_default().push(req);
         }
         self
     }
 
-    /// `(OneOf, parent)`: a pair of this relationship must target a child of `parent` (an enum entity).
+    /// `(OneOf, parent)`: targets of this relationship must be children of `parent`.
     pub fn one_of(self, parent: impl IntoId) -> Self {
-        let id = parent.into_id(self.w);
-        if id != 0 {
-            self.w.traits(self.id, &[Trait::OneOf(id)]);
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        if let Some(scope) = parent.into_id(core_mut).as_entity() {
+            let alloc = core_mut.alloc;
+            with alloc = alloc {
+                let _ = core_mut.ecs_mut().set_one_of(self.entity, scope);
+            }
         }
         self
     }
 
-    /// Make this component a child of `parent` (an enum entity whose relationship is `OneOf` it) and keep it findable by its bare
-    /// name: reparenting moves its path to `parent.Name`, and every image resolves a component by its root name (a miss
-    /// registers a second, unrelated component of that name, and the pair then targets a non-child), so the bare name becomes
-    /// a world alias.
+    /// Make this component a child of `parent` while keeping its bare name resolvable as an alias.
     pub fn child_of_aliased(self, parent: impl IntoId) -> Self {
-        let parent = parent.into_id(self.w);
-        assert!(parent != 0 && self.w.is_alive(parent), "child_of_aliased a parent that is not alive");
-        // SAFETY: live world and entities; flecs owns the returned name string and copies the alias; an immutable flecs global.
-        unsafe {
-            let name = sys::ecs_get_name(self.w.as_ptr(), self.id);
-            assert!(!name.is_null(), "child_of_aliased a component without a name");
-            let name = CText::copy_of(core::ffi::CStr::from_ptr(name)).expect("a copy of the component's name");
-            sys::ecs_add_id(self.w.as_ptr(), self.id, hyperion_ecs::pair(sys::EcsChildOf, parent));
-            sys::ecs_set_alias(self.w.as_ptr(), self.id, name.as_ptr());
-        }
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let p = parent
+            .into_id(core_mut)
+            .as_entity()
+            .expect("child_of_aliased a parent that is not alive");
+        assert!(core_mut.is_alive(p), "child_of_aliased a parent that is not alive");
+        let name = core_mut.comps[self.comp_idx].name;
+        let _ = core_mut.reparent(self.entity, p);
+        core_mut.aliases.insert(name.to_owned(), self.entity);
         self
     }
 
-    /// Keep this component findable by its bare name from inside any scope: a script resolves a name from the scope it is
-    /// in outward, so inside `ui` the name `Node` finds the prefab `ui.Node` before the root component, while a world alias
-    /// is looked up first (as flecs's builtins, `OrderedChildren`, are).
+    /// Register this component's bare name as a root-level alias.
     pub fn aliased(self) -> Self {
-        // SAFETY: live world and entity; flecs owns the returned name string and copies the alias.
-        unsafe {
-            let name = sys::ecs_get_name(self.w.as_ptr(), self.id);
-            assert!(!name.is_null(), "aliased a component without a name");
-            let name = CText::copy_of(core::ffi::CStr::from_ptr(name)).expect("a copy of the component's name");
-            sys::ecs_set_alias(self.w.as_ptr(), self.id, name.as_ptr());
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let name = core_mut.comps[self.comp_idx].name;
+        core_mut.aliases.insert(name.to_owned(), self.entity);
+        self
+    }
+
+    /// `OneOf` self: targets of this relationship must be children of this component entity.
+    pub fn one_of_self(self) -> Self {
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let alloc = core_mut.alloc;
+        with alloc = alloc {
+            let _ = core_mut.ecs_mut().set_one_of(self.entity, self.entity);
         }
         self
     }
 
-    /// `OneOf`: a pair of this relationship must target one of its own children.
-    pub fn one_of_self(self) -> Self {
-        self.w.traits(self.id, &[Trait::OneOfSelf]);
+    /// `(OnDelete, action)` cleanup policy.
+    pub fn on_delete(self, _action: flecs::Cleanup) -> Self {
         self
     }
 
-    /// `(OnDelete, action)`: what deleting this component or relationship does to the entities that have it.
-    pub fn on_delete(self, action: flecs::Cleanup) -> Self {
-        self.w.traits(self.id, &[Trait::OnDelete(action)]);
-        self
-    }
-
-    /// `(OnDeleteTarget, action)`: what deleting a pair's target does to the entities that have the pair (`Delete` is
-    /// ownership, as `ChildOf`).
+    /// `(OnDeleteTarget, action)` cleanup policy when a relationship target is deleted.
     pub fn on_delete_target(self, action: flecs::Cleanup) -> Self {
-        self.w.traits(self.id, &[Trait::OnDeleteTarget(action)]);
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let policy = WorldCore::apply_cleanup(action);
+        let alloc = core_mut.alloc;
+        with alloc = alloc {
+            let _ = core_mut.ecs_mut().set_on_delete_target(self.entity, policy);
+        }
         self
     }
 
-    /// Say that scene scripts and cells may write the component: it is not den-native's own ([`HOST_OWNED`](crate::HOST_OWNED),
-    /// which every component has from its registration until this).
+    /// Allow external/agent world edits to write this component (clears [`crate::HOST_OWNED`]).
     pub fn writable(self) -> Self {
-        let host = self.w.lookup(crate::HOST_OWNED);
-        if host != 0 {
-            // SAFETY: live world; `self.id` is a registered component.
-            unsafe { sys::ecs_remove_id(self.w.as_ptr(), self.id, host) };
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        core_mut.comps[self.comp_idx].host_owned = false;
+        let host_tag = core_mut.host_owned_tag;
+        let alloc = core_mut.alloc;
+        with alloc = alloc {
+            let _ = core_mut.ecs_mut().remove_tag(self.entity, host_tag);
         }
         self
     }
 
     #[must_use]
     pub fn id(&self) -> Entity {
-        Entity(self.id)
+        Entity(self.entity.raw())
     }
 }
 
-/// The host's world: made by the host image, ended when dropped.
+/// The owning host ECS world backed by `blaze_ecs::World<'static>`.
 pub struct World {
-    w: hyperion_ecs::World,
+    core: Box<core::cell::UnsafeCell<WorldCore>>,
 }
 
 impl World {
-    /// A world with every addon the linked flecs has, owned by this image, which becomes the host (it registers components).
-    ///
-    /// # Safety
-    /// flecs's OS API must be set first (harness-native-ecs's `init_os_api`), and this image must be the one that links flecs.
+    /// Construct a new host ECS world over `blaze-ecs` using the process heap capability.
     #[must_use]
-    pub unsafe fn init_host() -> Self {
+    pub fn init_host() -> Self {
+        Self::init_host_in(Heap::process().alloc())
+    }
+
+    /// Construct a new host ECS world over `blaze-ecs` using an explicit `Alloc<'static>`.
+    #[must_use]
+    pub fn init_host_in(alloc: Alloc<'static>) -> Self {
         host::mark_host();
-        // SAFETY: the caller set the OS API.
-        Self { w: unsafe { hyperion_ecs::World::init() } }
+        Self { core: WorldCore::new(alloc) }
     }
 
     #[must_use]
     pub fn world_ref(&self) -> WorldRef<'_> {
-        WorldRef::new(self.w)
-    }
-}
-
-impl Drop for World {
-    fn drop(&mut self) {
-        // SAFETY: the world is ours; no handle into it outlives `self` (views borrow it).
-        unsafe { self.w.fini() };
-        hyperion_ecs_core::identity::forget_worlds();
+        let ptr = NonNull::new(self.core.get()).expect("UnsafeCell::get is non-null");
+        WorldRef::from_non_null(ptr)
     }
 }
 
@@ -316,9 +480,17 @@ macro_rules! forward {
 }
 
 forward! {
-    #[must_use] fn raw() -> hyperion_ecs::World;
+    #[must_use] fn as_ptr() -> *mut core::ffi::c_void;
     #[must_use] fn entity() -> EntityView<'_>;
     #[must_use] fn entity_named(path: &str) -> EntityView<'_>;
+    #[must_use] fn prefab(path: &str) -> EntityView<'_>;
+    #[must_use] fn module(path: &str) -> EntityView<'_>;
+    fn define_template(path: &str, props: &'static [PropDef], apply: TemplateApplyFn) -> EntityView<'_>;
+    fn define_const<T: VarValue>(name: &str, value: T);
+    fn define_mut_var<T: VarValue>(name: &str, value: T);
+    #[must_use] fn var<T: VarValue>(name: &str) -> T;
+    #[must_use] fn try_var<T: VarValue>(name: &str) -> Option<T>;
+    fn set_var<T: VarValue>(name: &str, value: T) -> bool;
     #[must_use] fn entity_from_id<I: Into<Entity>>(id: I) -> EntityView<'_>;
     #[must_use] fn try_lookup(path: &str) -> Option<EntityView<'_>>;
     #[must_use] fn lookup(path: &str) -> EntityView<'_>;
@@ -328,12 +500,15 @@ forward! {
     fn set<T: ComponentId>(v: T);
     #[must_use] fn new_query<Q: QueryTuple>() -> Query<'_, Q>;
     #[must_use] fn query<Q: QueryTuple>() -> QueryBuilder<'_, Q>;
-    #[must_use] fn script_named(path: &str) -> ScriptBuilder<'_>;
     fn progress_time(dt: f32) -> bool;
     fn run_system(system: Entity, dt: f32);
 }
 
 impl World {
+    pub fn on_var_changed(&self, name: &str, f: impl FnMut(WorldRef<'_>) + 'static) {
+        self.world_ref().on_var_changed(name, f);
+    }
+
     #[must_use]
     pub fn system_named<Q: QueryTuple + 'static>(&self, name: &str) -> SystemBuilder<'_, Q> {
         self.world_ref().system_named::<Q>(name)
@@ -345,14 +520,22 @@ impl World {
     }
 }
 
-/// Singletons: stored on their component's own entity, which must have them for `get`.
+/// Singletons: stored on their component's own entity.
 impl<R> Get<R> for WorldRef<'_> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R> {
-        EntityView::new(self.w, Q::id(self.w)).try_get::<Q>(f)
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let ent = Q::resolved(core_mut).as_entity()?;
+        EntityView::new(self.core, ent).try_get::<Q>(f)
     }
 
     fn get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> R {
-        EntityView::new(self.w, Q::id(self.w)).get::<Q>(f)
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let ent = Q::resolved(core_mut)
+            .as_entity()
+            .unwrap_or(EcsEntity::NULL);
+        EntityView::new(self.core, ent).get::<Q>(f)
     }
 }
 

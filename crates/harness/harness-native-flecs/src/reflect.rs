@@ -1,559 +1,881 @@
-//! The world described from flecs's own reflection: what each component holds, which the host keeps, what reflection still
-//! leaves out, and (with the json addon) the rows a query string matches.
+//! Pure-Rust component & variable reflection over `hyperion_layout::Recipe` and `blaze-ecs`.
 //!
-//! This is the schema the repl turns into types for a cell's check (den:docs/repl-live-types.md): it is read from the world as it
-//! is now, so a component a plugin or a script registered later is in it, and nothing is written by hand on either side.
-//!
-//! Driver over flecs's reflection and json addon. Each reader has an `_in` form that writes its text in the allocator it is
-//! handed and refuses with a typed [`ReflectError`] (its words by `Show`); there is no form that picks a heap itself.
-use crate::WorldRef;
-use blaze_own::{Alloc, OsStr, String, Vec};
-use blaze_text::{Put, Show, Writes, text_in};
-use core::ffi::{CStr, c_char};
-use hyperion_ecs::component::{UNREFLECTED_NAME, mark};
-use hyperion_ecs::sys;
+//! Replaces C Flecs `ecs_meta_*` / `ecs_ptr_to_json` / `ecs_entity_to_json` / `ecs_iter_to_json`
+//! with deterministic recipe-driven JSON serialization, partial JSON patching, numeric timeline
+//! member writes, and lightweight query-expression evaluation.
+use crate::engine::{FilterTerm, ResolvedId, WorldCore};
+use crate::system::Event;
+use crate::{ScriptString, WorldRef};
+use blaze_data::Value;
+use blaze_ecs::Entity as EcsEntity;
+use blaze_own::{Alloc, String as OwnString, Vec as OwnVec};
+use blaze_text::{Put, Show, Shown, Writes};
+use core::fmt;
+use hyperion_layout::layout::{EnumKind, Form, Prim, Recipe};
 
-/// The tag on a component's entity that says den-native keeps it: it writes the component itself (every frame, or from the
-/// daemon's state), so the schema gives cells a read-only type for it and a cell's write to it is refused. A component is the
-/// host's from its registration until [`ComponentView::writable`](crate::ComponentView::writable) says scene scripts and cells
-/// may write it.
+/// Tag name marking components owned by the host (refused for external JSON writes until `.writable()`).
 pub const HOST_OWNED: &str = "den.HostOwned";
 
-/// Takes a string flecs allocated: a copy in `alloc` (lossy where it is not UTF-8), and the original freed on flecs's allocator.
-///
-/// # Safety
-/// `p` is null or a NUL-terminated string from flecs's allocator that nothing else frees.
-unsafe fn take<'a>(p: *mut c_char, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: the caller's contract.
-    let out = text_in(alloc, |o| o.show(OsStr::from_bytes(unsafe { CStr::from_ptr(p) }.to_bytes())));
-    // SAFETY: `free_` is flecs's allocator, read by value; `p` came from it and is freed once, here.
-    if let Some(free) = unsafe { sys::ecs_os_api.free_ } {
-        unsafe { free(p.cast()) };
-    }
-    Some(out)
+/// Why [`WorldRef::set_numeric_member`] refused a timeline cue write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberError {
+    NulInName,
+    NulInPath,
+    NoComponent,
+    NoData,
+    NoMember,
+    NotANumber,
 }
 
-/// `s` with a NUL after it, in `alloc`, for flecs; `None` when `s` holds a NUL (no C string can name it).
-fn c_in<'a>(s: &str, alloc: Alloc<'a>) -> Option<Vec<u8, Alloc<'a>>> {
-    if s.as_bytes().contains(&0) {
-        return None;
-    }
-    let mut v = Vec::with_capacity_in(s.len() + 1, alloc);
-    v.extend_from_slice(s.as_bytes());
-    v.push(0);
-    Some(v)
-}
-
-/// Root scopes whose components are not the world's own: flecs's (its builtins print without the `flecs.core.` prefix, so a
-/// path cannot tell), hyperion's shared types (`types.r<key>`) and its layout hash (`mc.LayoutHash`).
-const HIDDEN_SCOPES: [&str; 3] = ["flecs", "types", "mc"];
-
-/// Whether `e` lives under one of [`HIDDEN_SCOPES`].
-///
-/// # Safety
-/// `w` is a live world and `e` an entity alive in it.
-unsafe fn hidden(w: *mut sys::ecs_world_t, e: sys::ecs_entity_t) -> bool {
-    let mut root = e;
-    // SAFETY: the caller's contract; parents of a live entity are alive.
-    unsafe {
-        loop {
-            let parent = sys::ecs_get_parent(w, root);
-            if parent == 0 {
-                break;
-            }
-            root = parent;
-        }
-        if root == e {
-            return false;
-        }
-        let name = sys::ecs_get_name(w, root);
-        !name.is_null() && CStr::from_ptr(name).to_str().is_ok_and(|n| HIDDEN_SCOPES.contains(&n))
-    }
-}
-
-/// Component `C` of entity `e`, if it has one.
-///
-/// # Safety
-/// `w` is live, and `C` is the type of component `id`.
-unsafe fn get<'w, C>(w: *mut sys::ecs_world_t, e: sys::ecs_entity_t, id: sys::ecs_id_t) -> Option<&'w C> {
-    // SAFETY: the caller's contract; flecs returns null or a pointer to a live `C` of `e`.
-    unsafe { sys::ecs_get_id(w, e, id).cast::<C>().as_ref() }
-}
-
-/// The entity at `path`, 0 when there is none (a path holding a NUL names none).
-///
-/// # Safety
-/// `w` is live.
-unsafe fn lookup(w: *mut sys::ecs_world_t, path: &str, alloc: Alloc<'_>) -> sys::ecs_entity_t {
-    let Some(c) = c_in(path, alloc) else { return 0 };
-    // SAFETY: the caller's contract; `c` is NUL-terminated.
-    unsafe { sys::ecs_lookup(w, c.as_ptr().cast()) }
-}
-
-/// Reads type entities as den's schema: flecs's type info JSON (`["float"]`, `{"x": ...}`, `["enum", ...]`, `["array", T, n]`,
-/// `["vector", T]`), the same text `ecs_type_info_to_json` writes but compact, plus what den's marks on an opaque type say and
-/// flecs's type info cannot: `["option", T]`, `["oneof", {"Variant": T}]` and `["json"]`. A value inside a component whose
-/// type is another component's (every colour member is `Rgba`: hyperion-ecs shares one type per shape) is `["ref", "Rgba"]`,
-/// where flecs's own type info would repeat the struct, so the repl gives every colour one type.
-///
-/// Strings are written with blaze-text's JSON escaper (`\n \r \t \b \f` by name, other controls `\u00XX`); the walk's own
-/// quoting it replaced wrote every control as `\u00XX`. Both are the same JSON to flecs's reader and the repl's.
-struct Walk<'a> {
-    w: *mut sys::ecs_world_t,
-    optional: sys::ecs_entity_t,
-    choice: sys::ecs_entity_t,
-    json: sys::ecs_entity_t,
-    /// Where reflection could not say what a type holds, as paths from the component.
-    gaps: Vec<String<Alloc<'a>>, Alloc<'a>>,
-    alloc: Alloc<'a>,
-}
-
-impl<'a> Walk<'a> {
-    /// # Safety
-    /// `w` is a live world.
-    unsafe fn new(w: *mut sys::ecs_world_t, alloc: Alloc<'a>) -> Self {
-        // SAFETY: the caller's contract.
-        unsafe {
-            Self {
-                w,
-                optional: lookup(w, mark::OPTIONAL, alloc),
-                choice: lookup(w, mark::CHOICE, alloc),
-                json: lookup(w, mark::JSON, alloc),
-                gaps: Vec::new_in(alloc),
-                alloc,
-            }
-        }
-    }
-
-    fn has(&self, e: sys::ecs_entity_t, id: sys::ecs_id_t) -> bool {
-        // SAFETY: `self.w` is live; `e` is a type entity of it.
-        id != 0 && unsafe { sys::ecs_has_id(self.w, e, id) }
-    }
-
-    fn gap(&mut self, at: &str, why: &str) {
-        let alloc = self.alloc;
-        self.gaps.push(text_in(alloc, |o| o.str(at).str(why)));
-    }
-
-    /// `at` with `suffix` after it (`a?`, `a[]`), or `.name` (`a.b`; `b` at the component itself).
-    fn path(&self, at: &str, sep: &str, name: &str) -> String<Alloc<'a>> {
-        text_in(self.alloc, |o| if at.is_empty() && sep == "." { o.str(name) } else { o.str(at).str(sep).str(name) })
-    }
-
-    /// The type `t`, read at `at` (for a gap's path; empty for the component itself), written into `out`.
-    fn ty<P: Put + ?Sized>(&mut self, t: sys::ecs_entity_t, at: &str, out: &mut P) {
-        let w = self.w;
-        // SAFETY: `w` is live and `t` one of its entities; each component is read as its own type.
-        unsafe {
-            if !at.is_empty() && self.has(t, sys::FLECS_IDEcsStructID_) && !hidden(w, t) {
-                if let Some(path) = take(sys::ecs_get_path_w_sep(w, 0, t, c".".as_ptr(), core::ptr::null()), self.alloc) {
-                    out.str("[\"ref\",").json_str(path.as_str()).str("]");
-                    return;
-                }
-            }
-            if let Some(p) = get::<sys::EcsPrimitive>(w, t, sys::FLECS_IDEcsPrimitiveID_) {
-                out.str("[").json_str(primitive(p.kind)).str("]");
-                return;
-            }
-            if self.has(t, sys::FLECS_IDEcsEnumID_) {
-                out.str("[\"enum\"");
-                self.constants(t, out);
-                out.str("]");
-                return;
-            }
-            if self.has(t, sys::FLECS_IDEcsBitmaskID_) {
-                out.str("[\"bitmask\"");
-                self.constants(t, out);
-                out.str("]");
-                return;
-            }
-            if let Some(o) = get::<sys::EcsOpaque>(w, t, sys::FLECS_IDEcsOpaqueID_) {
-                let o = *o;
-                if o.serialize.is_none() {
-                    self.gap(at, " (an opaque type with no serializer)");
-                    out.str("\"opaque\"");
-                    return;
-                }
-                if self.has(t, self.json) {
-                    out.str("[\"json\"]");
-                    return;
-                }
-                if self.has(t, self.optional) {
-                    let Some(v) = get::<sys::EcsVector>(w, o.as_type, sys::FLECS_IDEcsVectorID_) else {
-                        self.gap(at, " (an optional value that is not a vector)");
-                        out.str("\"opaque\"");
-                        return;
-                    };
-                    let inner = self.path(at, "?", "");
-                    out.str("[\"option\",");
-                    self.ty(v.type_, inner.as_str(), out);
-                    out.str("]");
-                    return;
-                }
-                if self.has(t, self.choice) {
-                    out.str("[\"oneof\",");
-                    self.ty(o.as_type, at, out);
-                    out.str("]");
-                    return;
-                }
-                self.ty(o.as_type, at, out);
-                return;
-            }
-            if let Some(s) = get::<sys::EcsStruct>(w, t, sys::FLECS_IDEcsStructID_) {
-                let members = core::slice::from_raw_parts(s.members.array.cast::<sys::ecs_member_t>(), usize::try_from(s.members.count).unwrap_or(0));
-                out.str("{");
-                for (i, m) in members.iter().enumerate() {
-                    let name = if m.name.is_null() { OsStr::from_text("") } else { OsStr::from_bytes(CStr::from_ptr(m.name).to_bytes()) };
-                    let name = text_in(self.alloc, |o| o.show(name));
-                    let here = self.path(at, ".", name.as_str());
-                    if i > 0 {
-                        out.str(",");
-                    }
-                    out.json_str(name.as_str()).str(":");
-                    if m.count > 0 {
-                        out.str("[\"array\",");
-                        self.ty(m.type_, here.as_str(), out);
-                        out.str(",").int(m.count).str("]");
-                    } else {
-                        self.ty(m.type_, here.as_str(), out);
-                    }
-                }
-                out.str("}");
-                return;
-            }
-            if let Some(a) = get::<sys::EcsArray>(w, t, sys::FLECS_IDEcsArrayID_) {
-                let (elem, count) = (a.type_, a.count);
-                let inner = self.path(at, "[]", "");
-                out.str("[\"array\",");
-                self.ty(elem, inner.as_str(), out);
-                out.str(",").int(count).str("]");
-                return;
-            }
-            if let Some(v) = get::<sys::EcsVector>(w, t, sys::FLECS_IDEcsVectorID_) {
-                let elem = v.type_;
-                let inner = self.path(at, "[]", "");
-                out.str("[\"vector\",");
-                self.ty(elem, inner.as_str(), out);
-                out.str("]");
-                return;
-            }
-        }
-        if at.is_empty() {
-            self.gap("(the component itself)", "");
-        } else {
-            self.gap(at, "");
-        }
-        out.str("\"opaque\"");
-    }
-
-    /// An enum's or bitmask's constants as `,"A","B"`, in the order flecs keeps them (its children).
-    fn constants<P: Put + ?Sized>(&self, t: sys::ecs_entity_t, out: &mut P) {
-        // SAFETY: `self.w` is live; the iterator runs to its end, which finishes it.
-        unsafe {
-            let mut it = sys::ecs_each_id(self.w, hyperion_ecs::pair(sys::EcsChildOf, t));
-            while sys::ecs_each_next(&mut it) {
-                for i in 0..usize::try_from(it.count).unwrap_or(0) {
-                    let name = sys::ecs_get_name(self.w, *it.entities.add(i));
-                    if !name.is_null() {
-                        let name = text_in(self.alloc, |o| o.show(OsStr::from_bytes(CStr::from_ptr(name).to_bytes())));
-                        out.str(",").json_str(name.as_str());
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// flecs's type info name of a primitive kind (as `flecs_json_typeinfo_ser_primitive` writes it).
-fn primitive(kind: sys::ecs_primitive_kind_t) -> &'static str {
-    match kind {
-        sys::EcsBool => "bool",
-        sys::EcsChar | sys::EcsString => "text",
-        sys::EcsByte => "byte",
-        sys::EcsF32 | sys::EcsF64 => "float",
-        sys::EcsEntity => "entity",
-        sys::EcsId => "id",
-        _ => "int",
-    }
-}
-
-/// One component of the world: its path, its id and its size.
-struct Found<'a> {
-    path: String<Alloc<'a>>,
-    id: sys::ecs_entity_t,
-    size: i32,
-}
-
-/// Why a reader or [`WorldRef::set_json_in`] refused, naming what it was given.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Errors returned by reflection & JSON query/edit helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReflectError<'s> {
-    /// A query string with a NUL in it.
     NulInQuery { expr: &'s str },
-    /// flecs could not read the query (it logs why).
     Query { expr: &'s str },
-    /// flecs could not serialize the rows of the query.
     QueryRows { expr: &'s str },
-    /// No entity has that path.
     NoEntity { path: &'s str },
-    /// flecs could not serialize the entity.
     Entity { path: &'s str },
-    /// A value with a NUL in it.
     NulInValue { json: &'s str },
-    /// The component is the host's ([`HOST_OWNED`]): it writes it itself, so a write would be lost.
     HostOwned { path: &'s str, component: &'s str },
-    /// No component has that name.
     NoComponent { component: &'s str },
-    /// The component is a tag: nothing to set.
     Tag { path: &'s str, component: &'s str },
-    /// The value does not fit the component's type.
     DoesNotFit { component: &'s str, json: &'s str },
-    /// flecs could not serialize the component's value after the write.
     Value { path: &'s str, component: &'s str },
 }
 
 impl Show for ReflectError<'_> {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
-            ReflectError::NulInQuery { expr } => out.str("a query cannot hold a NUL: ").escaped(expr),
-            ReflectError::Query { expr } => out.str("flecs could not read the query `").str(expr).str("`"),
-            ReflectError::QueryRows { expr } => out.str("flecs could not serialize the rows of `").str(expr).str("`"),
-            ReflectError::NoEntity { path } => out.str("the world has no entity `").str(path).str("`"),
-            ReflectError::Entity { path } => out.str("flecs could not serialize `").str(path).str("`"),
-            ReflectError::NulInValue { json } => out.str("a value cannot hold a NUL: ").escaped(json),
-            ReflectError::HostOwned { path, component } => out
-                .str("`")
-                .str(component)
-                .str("` is the app's own (")
-                .str(HOST_OWNED)
-                .str("): it writes it itself, so a write to `")
-                .str(path)
-                .str("` would be lost"),
-            ReflectError::NoComponent { component } => out.str("the world has no component `").str(component).str("`"),
+            ReflectError::NulInQuery { expr } => _ = out.str("query ").debug(expr).str(" holds a NUL byte"),
+            ReflectError::Query { expr } => _ = out.str("invalid query expression ").debug(expr),
+            ReflectError::QueryRows { expr } => _ = out.str("failed to serialize rows for query ").debug(expr),
+            ReflectError::NoEntity { path } => _ = out.str("no entity at ").debug(path),
+            ReflectError::Entity { path } => _ = out.str("failed to serialize entity ").debug(path),
+            ReflectError::NulInValue { json } => _ = out.str("JSON value ").debug(json).str(" holds a NUL byte"),
+            ReflectError::HostOwned { path, component } => {
+                out.str(path).str(": component ").str(component).str(" is host-owned");
+            }
+            ReflectError::NoComponent { component } => _ = out.str("no component named ").debug(component),
             ReflectError::Tag { path, component } => {
-                out.str("`").str(component).str("` holds no data (a tag): there is nothing to set on `").str(path).str("`")
+                out.str(path).str(": ").str(component).str(" is a tag with no data");
             }
             ReflectError::DoesNotFit { component, json } => {
-                out.str(json).str(" does not fit `").str(component).str("` (its type: world.schema(\"").str(component).str("\"))")
+                out.str(component).str(" refused JSON value ").debug(json);
             }
             ReflectError::Value { path, component } => {
-                out.str("flecs could not serialize `").str(component).str("` of `").str(path).str("`")
+                out.str(path).str(": failed to serialize component ").str(component);
             }
-        };
+        }
     }
 }
 
+impl fmt::Display for ReflectError<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&Shown(self), f)
+    }
+}
+
+impl core::error::Error for ReflectError<'_> {}
+
+fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
+    match recipe {
+        Recipe::Prim { kind, .. } => match kind {
+            Prim::Bool => _ = out.str("[\"bool\"]"),
+            Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::Ptr => _ = out.str("[\"uint\"]"),
+            Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => _ = out.str("[\"int\"]"),
+            Prim::F32 | Prim::F64 => _ = out.str("[\"float\"]"),
+            Prim::Str => _ = out.str("[\"string\"]"),
+        },
+        Recipe::Array { len, elem, .. } => {
+            out.str("[\"array\",");
+            write_recipe_schema(elem, out);
+            out.str(",").int(*len).str("]");
+        }
+        Recipe::Struct { fields, .. } => {
+            out.str("{");
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.str(",");
+                }
+                out.json_str(f.name).str(":");
+                write_recipe_schema(f.ty, out);
+            }
+            out.str("}");
+        }
+        Recipe::Enum { kind, consts, .. } => match kind {
+            EnumKind::Entity => _ = out.str("[\"entity\"]"),
+            EnumKind::Enum => {
+                out.str("[\"enum\"");
+                for &(name, _) in *consts {
+                    out.str(",").json_str(name);
+                }
+                out.str("]");
+            }
+        },
+        Recipe::Opaque { form, .. } => match form {
+            Form::Text { .. } => _ = out.str("[\"string\"]"),
+            Form::Json { .. } => _ = out.str("[\"json\"]"),
+            Form::List { elem, .. } => {
+                out.str("[\"vector\",");
+                write_recipe_schema(elem, out);
+                out.str("]");
+            }
+            Form::Maybe { elem, .. } => {
+                out.str("[\"option\",");
+                write_recipe_schema(elem, out);
+                out.str("]");
+            }
+            Form::Ref { elem, .. } => write_recipe_schema(elem, out),
+            Form::OneOf { variants, .. } => {
+                out.str("[\"oneof\",{");
+                for (i, v) in variants.iter().enumerate() {
+                    if i > 0 {
+                        out.str(",");
+                    }
+                    out.json_str(v.name).str(":");
+                    match v.data {
+                        Some(d) => write_recipe_schema(d, out),
+                        None => _ = out.str("null"),
+                    }
+                }
+                out.str("}]");
+            }
+        },
+    }
+}
+
+/// # Safety
+/// `ptr` must point to a valid, properly aligned value matching `recipe`.
+unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *const u8, out: &mut P) {
+    // SAFETY: caller guarantees `ptr` points to a live value described by `recipe`.
+    unsafe {
+        match recipe {
+            Recipe::Prim { kind, .. } => match kind {
+                Prim::Bool => _ = out.str(if *ptr.cast::<bool>() { "true" } else { "false" }),
+                Prim::U8 => _ = out.int(*ptr),
+                Prim::U16 => _ = out.int(ptr.cast::<u16>().read_unaligned()),
+                Prim::U32 => _ = out.int(ptr.cast::<u32>().read_unaligned()),
+                Prim::U64 | Prim::Ptr => _ = out.int(ptr.cast::<u64>().read_unaligned()),
+                Prim::I8 => _ = out.int(*ptr.cast::<i8>()),
+                Prim::I16 => _ = out.int(ptr.cast::<i16>().read_unaligned()),
+                Prim::I32 => _ = out.int(ptr.cast::<i32>().read_unaligned()),
+                Prim::I64 => _ = out.int(ptr.cast::<i64>().read_unaligned()),
+                Prim::F32 => {
+                    let v = ptr.cast::<f32>().read_unaligned();
+                    if v.is_finite() {
+                        let _ = core::fmt::write(&mut FmtPut(out), format_args!("{v}"));
+                    } else {
+                        out.str("0");
+                    }
+                }
+                Prim::F64 => {
+                    let v = ptr.cast::<f64>().read_unaligned();
+                    if v.is_finite() {
+                        let _ = core::fmt::write(&mut FmtPut(out), format_args!("{v}"));
+                    } else {
+                        out.str("0");
+                    }
+                }
+                Prim::Str => {
+                    let s = &*ptr.cast::<ScriptString>();
+                    out.json_str(s.as_str());
+                }
+            },
+            Recipe::Array { len, elem, .. } => {
+                let stride = elem.size();
+                out.str("[");
+                for i in 0..*len {
+                    if i > 0 {
+                        out.str(",");
+                    }
+                    write_recipe_value(elem, ptr.add(i * stride), out);
+                }
+                out.str("]");
+            }
+            Recipe::Struct { fields, .. } => {
+                out.str("{");
+                for (i, f) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.str(",");
+                    }
+                    out.json_str(f.name).str(":");
+                    write_recipe_value(f.ty, ptr.add(f.offset), out);
+                }
+                out.str("}");
+            }
+            Recipe::Enum { kind, consts, tag, .. } => {
+                let raw: i64 = match tag {
+                    Recipe::Prim { kind: Prim::I8, .. } => i64::from(*ptr.cast::<i8>()),
+                    Recipe::Prim { kind: Prim::I16, .. } => i64::from(ptr.cast::<i16>().read_unaligned()),
+                    Recipe::Prim { kind: Prim::I32, .. } => i64::from(ptr.cast::<i32>().read_unaligned()),
+                    Recipe::Prim { kind: Prim::I64, .. } => ptr.cast::<i64>().read_unaligned(),
+                    _ => match tag.size() {
+                        1 => i64::from(*ptr),
+                        2 => i64::from(ptr.cast::<u16>().read_unaligned()),
+                        4 => i64::from(ptr.cast::<u32>().read_unaligned()),
+                        _ => ptr.cast::<i64>().read_unaligned(),
+                    },
+                };
+                if *kind == EnumKind::Enum {
+                    if let Some(&(name, _)) = consts.iter().find(|&&(_, v)| v == raw) {
+                        out.json_str(name);
+                        return;
+                    }
+                }
+                out.int(raw);
+            }
+            Recipe::Opaque { form, .. } => match form {
+                Form::Text { get } => {
+                    let mut wrote = false;
+                    let _ = get(ptr, &mut |s| {
+                        out.json_str(s);
+                        wrote = true;
+                        0
+                    });
+                    if !wrote {
+                        out.str("\"\"");
+                    }
+                }
+                Form::Json { get } => {
+                    let mut wrote = false;
+                    let _ = get(ptr, &mut |s| {
+                        out.str(s);
+                        wrote = true;
+                        0
+                    });
+                    if !wrote {
+                        out.str("null");
+                    }
+                }
+                Form::List { elem, get } => {
+                    let (base, len) = get(ptr);
+                    let stride = elem.size();
+                    out.str("[");
+                    for i in 0..len {
+                        if i > 0 {
+                            out.str(",");
+                        }
+                        if !base.is_null() {
+                            write_recipe_value(elem, base.add(i * stride), out);
+                        } else {
+                            out.str("null");
+                        }
+                    }
+                    out.str("]");
+                }
+                Form::Maybe { elem, get } => {
+                    let p = get(ptr);
+                    if p.is_null() {
+                        out.str("null");
+                    } else {
+                        write_recipe_value(elem, p, out);
+                    }
+                }
+                Form::Ref { elem, get } => {
+                    let p = get(ptr);
+                    if p.is_null() {
+                        out.str("null");
+                    } else {
+                        write_recipe_value(elem, p, out);
+                    }
+                }
+                Form::OneOf { variants, get } => {
+                    let (idx, data_ptr) = get(ptr);
+                    if let Some(v) = variants.get(idx) {
+                        match (v.data, data_ptr.is_null()) {
+                            (Some(d), false) => {
+                                out.str("{").json_str(v.name).str(":");
+                                write_recipe_value(d, data_ptr, out);
+                                out.str("}");
+                            }
+                            _ => _ = out.json_str(v.name),
+                        }
+                    } else {
+                        out.str("null");
+                    }
+                }
+            },
+        }
+    }
+}
+
+struct FmtPut<'a, P: Put + ?Sized>(&'a mut P);
+
+impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.put_str(s);
+        Ok(())
+    }
+}
+
+/// Patch a live value described by `recipe` from a parsed `blaze_data::Value`.
+///
+/// # Safety
+/// `ptr` must point to a live, mutable, properly aligned value matching `recipe`.
+unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
+    recipe: &'static Recipe,
+    ptr: *mut u8,
+    val: &Value<A>,
+) -> bool {
+    // SAFETY: caller guarantees `ptr` points to a live mutable value described by `recipe`.
+    unsafe {
+        match recipe {
+            Recipe::Prim { kind, .. } => match kind {
+                Prim::Bool => match val.as_bool() {
+                    Some(b) => {
+                        *ptr.cast::<bool>() = b;
+                        true
+                    }
+                    None => false,
+                },
+                Prim::U8 => val
+                    .as_f64()
+                    .and_then(|n| if n >= 0.0 && n <= f64::from(u8::MAX) { Some(n as u8) } else { None })
+                    .is_some_and(|v| {
+                        *ptr = v;
+                        true
+                    }),
+                Prim::U16 => val
+                    .as_f64()
+                    .and_then(|n| if n >= 0.0 && n <= f64::from(u16::MAX) { Some(n as u16) } else { None })
+                    .is_some_and(|v| {
+                        ptr.cast::<u16>().write_unaligned(v);
+                        true
+                    }),
+                Prim::U32 => val
+                    .as_f64()
+                    .and_then(|n| if n >= 0.0 && n <= f64::from(u32::MAX) { Some(n as u32) } else { None })
+                    .is_some_and(|v| {
+                        ptr.cast::<u32>().write_unaligned(v);
+                        true
+                    }),
+                Prim::U64 | Prim::Ptr => val
+                    .as_u64()
+                    .or_else(|| val.as_f64().and_then(|n| if n >= 0.0 { Some(n as u64) } else { None }))
+                    .is_some_and(|v| {
+                        ptr.cast::<u64>().write_unaligned(v);
+                        true
+                    }),
+                Prim::I8 => val
+                    .as_f64()
+                    .and_then(|n| if n >= f64::from(i8::MIN) && n <= f64::from(i8::MAX) { Some(n as i8) } else { None })
+                    .is_some_and(|v| {
+                        *ptr.cast::<i8>() = v;
+                        true
+                    }),
+                Prim::I16 => val
+                    .as_f64()
+                    .and_then(|n| if n >= f64::from(i16::MIN) && n <= f64::from(i16::MAX) { Some(n as i16) } else { None })
+                    .is_some_and(|v| {
+                        ptr.cast::<i16>().write_unaligned(v);
+                        true
+                    }),
+                Prim::I32 => val
+                    .as_f64()
+                    .and_then(|n| if n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) { Some(n as i32) } else { None })
+                    .is_some_and(|v| {
+                        ptr.cast::<i32>().write_unaligned(v);
+                        true
+                    }),
+                Prim::I64 => val
+                    .as_i64()
+                    .or_else(|| val.as_f64().map(|n| n as i64))
+                    .is_some_and(|v| {
+                        ptr.cast::<i64>().write_unaligned(v);
+                        true
+                    }),
+                Prim::F32 => val.as_f64().is_some_and(|n| {
+                    ptr.cast::<f32>().write_unaligned(n as f32);
+                    true
+                }),
+                Prim::F64 => val.as_f64().is_some_and(|n| {
+                    ptr.cast::<f64>().write_unaligned(n);
+                    true
+                }),
+                Prim::Str => val.as_str().is_some_and(|s| {
+                    *ptr.cast::<ScriptString>() = ScriptString::from(s);
+                    true
+                }),
+            },
+            Recipe::Array { len, elem, .. } => {
+                let Some(items) = val.as_list() else { return false };
+                if items.len() > *len {
+                    return false;
+                }
+                let stride = elem.size();
+                for (i, item) in items.iter().enumerate() {
+                    if !patch_recipe_value(elem, ptr.add(i * stride), item) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Recipe::Struct { fields, .. } => {
+                let Some(map) = val.as_map() else { return false };
+                for (k, v) in map.iter() {
+                    let Some(f) = fields.iter().find(|f| f.name == k.as_str()) else {
+                        return false;
+                    };
+                    if !patch_recipe_value(f.ty, ptr.add(f.offset), v) {
+                        return false;
+                    }
+                }
+                true
+            }
+            Recipe::Enum { kind, consts, tag, .. } => {
+                let raw = if let Some(name) = val.as_str() {
+                    let Some(&(_, v)) = consts.iter().find(|&&(n, _)| n == name) else {
+                        return false;
+                    };
+                    v
+                } else if let Some(n) = val.as_i64() {
+                    if *kind == EnumKind::Enum && !consts.iter().any(|&(_, v)| v == n) {
+                        return false;
+                    }
+                    n
+                } else {
+                    return false;
+                };
+                match tag.size() {
+                    1 => *ptr = raw as u8,
+                    2 => ptr.cast::<u16>().write_unaligned(raw as u16),
+                    4 => ptr.cast::<u32>().write_unaligned(raw as u32),
+                    _ => ptr.cast::<i64>().write_unaligned(raw),
+                }
+                true
+            }
+            Recipe::Opaque { .. } => false,
+        }
+    }
+}
+
+/// Walk dotted `member_path` through `Recipe::Struct` and write numeric `value`.
+///
+/// # Safety
+/// `ptr` must point to a live, mutable, properly aligned value matching `recipe`.
+unsafe fn write_numeric_member(
+    mut recipe: &'static Recipe,
+    mut ptr: *mut u8,
+    member_path: &str,
+    value: f32,
+) -> Result<(), MemberError> {
+    // SAFETY: offsets come from `offset_of!` inside `Recipe::Struct`.
+    unsafe {
+        for seg in member_path.split('.') {
+            if seg.is_empty() {
+                return Err(MemberError::NoMember);
+            }
+            let Recipe::Struct { fields, .. } = recipe else {
+                return Err(MemberError::NoMember);
+            };
+            let Some(f) = fields.iter().find(|f| f.name == seg) else {
+                return Err(MemberError::NoMember);
+            };
+            ptr = ptr.add(f.offset);
+            recipe = f.ty;
+        }
+        let Recipe::Prim { kind, .. } = recipe else {
+            return Err(MemberError::NotANumber);
+        };
+        match kind {
+            Prim::F32 => ptr.cast::<f32>().write_unaligned(value),
+            Prim::F64 => ptr.cast::<f64>().write_unaligned(f64::from(value)),
+            Prim::U8 => *ptr = value as u8,
+            Prim::U16 => ptr.cast::<u16>().write_unaligned(value as u16),
+            Prim::U32 => ptr.cast::<u32>().write_unaligned(value as u32),
+            Prim::U64 => ptr.cast::<u64>().write_unaligned(value as u64),
+            Prim::I8 => *ptr.cast::<i8>() = value as i8,
+            Prim::I16 => ptr.cast::<i16>().write_unaligned(value as i16),
+            Prim::I32 => ptr.cast::<i32>().write_unaligned(value as i32),
+            Prim::I64 => ptr.cast::<i64>().write_unaligned(value as i64),
+            Prim::Bool | Prim::Ptr | Prim::Str => return Err(MemberError::NotANumber),
+        }
+        Ok(())
+    }
+}
+
+fn split_query_terms(expr: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, b) in expr.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                let s = expr[start..i].trim();
+                if !s.is_empty() {
+                    terms.push(s);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = expr[start..].trim();
+    if !tail.is_empty() {
+        terms.push(tail);
+    }
+    terms
+}
+
+fn resolve_query_token(core: &WorldCore, token: &str) -> Option<ResolvedId> {
+    let t = token.trim();
+    if t == "*" {
+        return Some(ResolvedId::Entity(core.ecs().wildcard()));
+    }
+    if t.starts_with('(') && t.ends_with(')') {
+        let inner = &t[1..t.len() - 1];
+        let (rel_s, tgt_s) = inner.split_once(',')?;
+        let rel = resolve_query_token(core, rel_s)?.as_entity()?;
+        let tgt = resolve_query_token(core, tgt_s)?.as_entity()?;
+        return Some(ResolvedId::Pair(rel, tgt));
+    }
+    if let Some(&idx) = core.comps_by_name.get(t) {
+        let c = &core.comps[idx];
+        return Some(ResolvedId::Component { cid: c.cid, entity: c.entity });
+    }
+    let ent = core.lookup_path(t)?;
+    Some(core.resolve_entity_id(ent))
+}
 
 impl WorldRef<'_> {
-    /// Every component of the world but flecs's and hyperion's own, by path (`.` between parents), sorted, in `alloc`.
-    fn components<'a>(self, alloc: Alloc<'a>) -> Vec<Found<'a>, Alloc<'a>> {
-        let w = self.raw().as_ptr();
-        let mut found = Vec::new_in(alloc);
-        // SAFETY: `w` is a live world; the iterator is run to its end, which finishes it; each path is taken (freed) once.
-        unsafe {
-            let mut it = sys::ecs_each_id(w, sys::FLECS_IDEcsComponentID_);
-            while sys::ecs_each_next(&mut it) {
-                for i in 0..usize::try_from(it.count).unwrap_or(0) {
-                    let e = *it.entities.add(i);
-                    if hidden(w, e) {
-                        continue;
-                    }
-                    let Some(path) = take(sys::ecs_get_path_w_sep(w, 0, e, c".".as_ptr(), core::ptr::null()), alloc) else { continue };
-                    let size = get::<sys::EcsComponent>(w, e, sys::FLECS_IDEcsComponentID_).map_or(0, |c| c.size);
-                    found.push(Found { path, id: e, size });
-                }
-            }
+    /// Set numeric member `member_path` (`"fade"`, `"w.value"`) of `component` on `entity` via recipe reflection.
+    pub fn set_numeric_member(
+        self,
+        entity: u64,
+        component: &str,
+        member_path: &str,
+        value: f32,
+    ) -> Result<(), MemberError> {
+        if component.as_bytes().contains(&0) {
+            return Err(MemberError::NulInName);
         }
-        found.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-        found
+        if member_path.as_bytes().contains(&0) {
+            return Err(MemberError::NulInPath);
+        }
+        let ent = EcsEntity::from_raw(entity);
+        let (cid, comp_entity) = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let Some(&idx) = core_mut.comps_by_name.get(component) else {
+                return Err(MemberError::NoComponent);
+            };
+            let size = core_mut.comps[idx].size;
+            if size == 0 {
+                return Err(MemberError::NoData);
+            }
+            let recipe = core_mut.comps[idx].recipe;
+            let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
+            let cid = core_mut.comps[idx].cid;
+            let comp_entity = core_mut.comps[idx].entity;
+            let alloc = core_mut.alloc;
+            let ptr = ensure_fn(core_mut.ecs_mut(), ent, alloc);
+            if ptr.is_null() {
+                return Err(MemberError::NoData);
+            }
+            // SAFETY: `ptr` points to `component` storage on `ent` matching `recipe`.
+            unsafe { write_numeric_member(recipe, ptr, member_path, value)? };
+            (cid, comp_entity)
+        };
+        WorldCore::fire_observers(
+            self.core,
+            ent,
+            Event::OnSet,
+            ResolvedId::Component { cid, entity: comp_entity },
+            None,
+        );
+        Ok(())
     }
 
-    /// The world's components as den's schema: `{"components":{"Pos":{"x":["float"],"y":["float"]},"Mode":null},"host":["Rect"]}`,
-    /// written into `out`, with `alloc` for the walk's scratch. A component's value is its type as [`Walk`] reads it (`null` for a
-    /// tag, `"opaque"` for data reflection cannot describe); `host` names the components den-native keeps ([`HOST_OWNED`] on their
-    /// entity).
-    pub fn schema_json_into<P: Put + ?Sized>(self, out: &mut P, alloc: Alloc<'_>) {
-        let w = self.raw().as_ptr();
-        // SAFETY: `w` is a live world.
-        let (mut walk, host) = unsafe { (Walk::new(w, alloc), lookup(w, HOST_OWNED, alloc)) };
-        let components = self.components(alloc);
+    /// Write the world's component schema JSON (`{"components":{...},"host":[...]}`) into `out`.
+    pub fn schema_json_into<P: Put + ?Sized>(self, out: &mut P, _alloc: Alloc<'_>) {
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        let mut indices: Vec<usize> = (0..core.comps.len()).collect();
+        indices.sort_unstable_by(|&a, &b| core.comps[a].name.cmp(core.comps[b].name));
         out.str("{\"components\":{");
-        for (i, c) in components.iter().enumerate() {
+        for (i, &idx) in indices.iter().enumerate() {
+            let c = &core.comps[idx];
             if i > 0 {
                 out.str(",");
             }
-            out.json_str(c.path.as_str()).str(":");
+            out.json_str(c.name).str(":");
             if c.size == 0 {
                 out.str("null");
             } else {
-                walk.ty(c.id, "", out);
+                write_recipe_schema(c.recipe, out);
             }
         }
         out.str("},\"host\":[");
         let mut first = true;
-        for c in components.iter().filter(|c| walk.has(c.id, host)) {
-            if !first {
-                out.str(",");
+        for &idx in &indices {
+            let c = &core.comps[idx];
+            if c.host_owned {
+                if !first {
+                    out.str(",");
+                }
+                first = false;
+                out.json_str(c.name);
             }
-            first = false;
-            out.json_str(c.path.as_str());
         }
         out.str("]}");
     }
 
-    /// [`schema_json_into`](Self::schema_json_into) as a string in `alloc`.
+    /// [`schema_json_into`](Self::schema_json_into) returned as a string in `alloc`.
     #[must_use]
-    pub fn schema_json_in<'a>(self, alloc: Alloc<'a>) -> String<Alloc<'a>> {
-        let mut out = String::new_in(alloc);
+    pub fn schema_json_in<'a>(self, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
+        let mut out = OwnString::new_in(alloc);
         self.schema_json_into(&mut out, alloc);
         out
     }
 
-
-    /// Whether component `name` is den-native's own ([`HOST_OWNED`]): what a cell's write to it is refused by.
+    /// Whether component `name` is marked host-owned ([`HOST_OWNED`]).
     #[must_use]
-    pub fn host_owned_in(self, name: &str, alloc: Alloc<'_>) -> bool {
-        let w = self.raw().as_ptr();
-        // SAFETY: `w` is a live world.
-        unsafe {
-            let (c, host) = (lookup(w, name, alloc), lookup(w, HOST_OWNED, alloc));
-            c != 0 && host != 0 && sys::ecs_has_id(w, c, host)
-        }
+    pub fn host_owned_in(self, name: &str, _alloc: Alloc<'_>) -> bool {
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        core.comps_by_name
+            .get(name)
+            .is_some_and(|&idx| core.comps[idx].host_owned)
     }
 
-
-    /// Every component whose type the schema cannot give in full, with what is missing, in `alloc`: data reflection cannot
-    /// describe, an opaque type without a serializer, or members registration left out (`mc.Unreflected`). Empty when every
-    /// generated type is complete.
+    /// Reflection gaps for registered components (empty when every component has a recipe).
     #[must_use]
-    pub fn reflection_gaps_in<'a>(self, alloc: Alloc<'a>) -> Vec<String<Alloc<'a>>, Alloc<'a>> {
-        let w = self.raw().as_ptr();
-        // SAFETY: `w` is a live world.
-        let (mut walk, unreflected) = unsafe { (Walk::new(w, alloc), lookup(w, UNREFLECTED_NAME, alloc)) };
-        let mut gaps = Vec::new_in(alloc);
-        let mut sink = blaze_text::Count::new();
-        for c in self.components(alloc).iter() {
-            if c.size == 0 {
+    pub fn reflection_gaps_in<'a>(self, alloc: Alloc<'a>) -> OwnVec<OwnString<Alloc<'a>>, Alloc<'a>> {
+        OwnVec::new_in(alloc)
+    }
+
+    /// Evaluate a comma-separated ECS query expression and serialize matching rows as JSON.
+    #[cfg(feature = "json")]
+    pub fn query_json_in<'s, 'a>(
+        self,
+        expr: &'s str,
+        alloc: Alloc<'a>,
+    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+        if expr.as_bytes().contains(&0) {
+            return Err(ReflectError::NulInQuery { expr });
+        }
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        let raw_terms = split_query_terms(expr);
+        if raw_terms.is_empty() {
+            return Err(ReflectError::Query { expr });
+        }
+        let mut fetched = Vec::new();
+        let mut filters = Vec::new();
+        for term in raw_terms {
+            if let Some(neg) = term.strip_prefix('!') {
+                let id = resolve_query_token(core, neg).ok_or(ReflectError::Query { expr })?;
+                filters.push(FilterTerm::Without(id));
+            } else if term.starts_with('?') {
+                // Optional term: never filters out rows.
+            } else {
+                let id = resolve_query_token(core, term).ok_or(ReflectError::Query { expr })?;
+                if matches!(id, ResolvedId::Entity(t) if t == core.ecs().prefab()) {
+                    filters.push(FilterTerm::With(id));
+                } else {
+                    fetched.push(id);
+                }
+            }
+        }
+        let entities = core.query_entities(&fetched, &filters);
+        let mut out = OwnString::new_in(alloc);
+        out.str("{\"results\":[");
+        for (i, &e) in entities.iter().enumerate() {
+            if i > 0 {
+                out.str(",");
+            }
+            out.str("{\"name\":");
+            let name = core.entity_name(e);
+            out.json_str(&name);
+            if let Some(parent) = core.parent_of(e) {
+                out.str(",\"parent\":");
+                let mut pbuf = OwnString::new_in(alloc);
+                core.entity_path_into(parent, &mut pbuf);
+                out.json_str(pbuf.as_str());
+            }
+            out.str(",\"id\":").int(e.raw());
+            out.str("}");
+        }
+        out.str("]}");
+        Ok(out)
+    }
+
+    /// Serialize entity `path` (`hn.Theme.card`) and its owned + inherited components as JSON.
+    #[cfg(feature = "json")]
+    pub fn entity_json_in<'s, 'a>(
+        self,
+        path: &'s str,
+        alloc: Alloc<'a>,
+    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        let Some(e) = core.lookup_path(path) else {
+            return Err(ReflectError::NoEntity { path });
+        };
+        let mut out = OwnString::new_in(alloc);
+        out.str("{\"name\":");
+        let name = core.entity_name(e);
+        out.json_str(&name);
+        if let Some(parent) = core.parent_of(e) {
+            out.str(",\"parent\":");
+            let mut pbuf = OwnString::new_in(alloc);
+            core.entity_path_into(parent, &mut pbuf);
+            out.json_str(pbuf.as_str());
+        }
+        out.str(",\"components\":{");
+        let mut first = true;
+        for c in &core.comps {
+            let ptr = (c.get_inherited_ptr)(core.ecs(), e, core.alloc);
+            if ptr.is_null() {
                 continue;
             }
-            walk.gaps.clear();
-            walk.ty(c.id, "", &mut sink);
-            for g in walk.gaps.iter() {
-                gaps.push(text_in(alloc, |o| o.str(c.path.as_str()).str(": ").str(g.as_str())));
+            if !first {
+                out.str(",");
             }
-            // SAFETY: `mc.Unreflected` is `{ members: string }`, a `char*` on flecs's allocator.
-            if let Some(m) = (unreflected != 0).then(|| unsafe { get::<*const c_char>(w, c.id, unreflected) }).flatten() {
-                // SAFETY: a non-null string flecs keeps for the component.
-                let text = if m.is_null() { OsStr::from_text("") } else { OsStr::from_bytes(unsafe { CStr::from_ptr(*m) }.to_bytes()) };
-                gaps.push(text_in(alloc, |o| o.str(c.path.as_str()).str(": hidden members ").show(text)));
+            first = false;
+            out.json_str(c.name).str(":");
+            if c.size == 0 {
+                out.str("{}");
+            } else {
+                // SAFETY: `ptr` points to live component storage matching `c.recipe`.
+                unsafe { write_recipe_value(c.recipe, ptr, &mut out) };
             }
         }
-        gaps
+        out.str("}}");
+        Ok(out)
     }
 
-
-    /// The entities `expr` (flecs's query language: `Pos, ?Vel, !Frozen`) matches, as flecs's `ecs_iter_to_json` writes them
-    /// with values: `{"results":[{"name":"ship","fields":{"values":[{"x":1,"y":2},0]}}]}`, in `alloc`. A query flecs cannot read
-    /// is an error naming it; flecs logs the reason.
+    /// Patch `component` on entity `path` from JSON and return its updated JSON representation.
     #[cfg(feature = "json")]
-    pub fn query_json_in<'s, 'a>(self, expr: &'s str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, ReflectError<'s>> {
-        let text = c_in(expr, alloc).ok_or(ReflectError::NulInQuery { expr })?;
-        let w = self.raw().as_ptr();
-        // SAFETY: zeroed descs are flecs's "unset"; `text` outlives the init (flecs parses it there); the iterator is run to
-        // its end by the serializer, the query is finished after, and the string is taken once.
-        unsafe {
-            let mut d: sys::ecs_query_desc_t = core::mem::zeroed();
-            d.expr = text.as_ptr().cast();
-            let q = sys::ecs_query_init(w, &d);
-            if q.is_null() {
-                return Err(ReflectError::Query { expr });
-            }
-            let mut it = sys::ecs_query_iter(w, q);
-            let mut desc: sys::ecs_iter_to_json_desc_t = core::mem::zeroed();
-            desc.serialize_values = true;
-            desc.serialize_fields = true;
-            let out = take(sys::ecs_iter_to_json(&mut it, &desc), alloc);
-            sys::ecs_query_fini(q);
-            out.ok_or(ReflectError::QueryRows { expr })
+    pub fn set_json_in<'s, 'a>(
+        self,
+        path: &'s str,
+        component: &'s str,
+        json: &'s str,
+        alloc: Alloc<'a>,
+    ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
+        if json.as_bytes().contains(&0) {
+            return Err(ReflectError::NulInValue { json });
         }
-    }
-
-
-    /// Entity `path` (`hn.Theme.card`) as flecs's `ecs_entity_to_json` writes it, in `alloc`: its parent and name, its tags and
-    /// pairs, and every component with its value, those it inherits from a prefab too. An error names a path nothing has.
-    #[cfg(feature = "json")]
-    pub fn entity_json_in<'s, 'a>(self, path: &'s str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, ReflectError<'s>> {
-        let w = self.raw().as_ptr();
-        // SAFETY: a live world; a zeroed desc is flecs's "unset"; the string is taken once.
-        unsafe {
-            let e = lookup(w, path, alloc);
-            if e == 0 {
-                return Err(ReflectError::NoEntity { path });
-            }
-            let mut d: sys::ecs_entity_to_json_desc_t = core::mem::zeroed();
-            d.serialize_values = true;
-            d.serialize_full_paths = true;
-            d.serialize_inherited = true;
-            take(sys::ecs_entity_to_json(w, e, &d), alloc).ok_or(ReflectError::Entity { path })
-        }
-    }
-
-
-    /// Write `json` into component `component` of entity `path` and tell what observes it: the members `json` names
-    /// change, the rest stay (a component the entity only inherited becomes its own first, with the inherited value). The
-    /// component's value after, as JSON in `alloc`.
-    ///
-    /// # Errors
-    /// Naming what refused: no such entity or component, a component with no data, one the host keeps
-    /// ([`HOST_OWNED`]: it writes it itself, so a write would be lost), or a value that does not fit its type.
-    #[cfg(feature = "json")]
-    pub fn set_json_in<'s, 'a>(self, path: &'s str, component: &'s str, json: &'s str, alloc: Alloc<'a>) -> Result<String<Alloc<'a>>, ReflectError<'s>> {
-        let w = self.raw().as_ptr();
-        let text = c_in(json, alloc).ok_or(ReflectError::NulInValue { json })?;
         if self.host_owned_in(component, alloc) {
             return Err(ReflectError::HostOwned { path, component });
         }
-        // SAFETY: a live world, outside a frame (not deferred); `ensure` gives the entity's own value of the component's
-        // size, live until the next structural change, which nothing here makes before it is read back.
-        unsafe {
-            let e = lookup(w, path, alloc);
-            if e == 0 {
+        let limits = blaze_json::Limits {
+            duplicates: blaze_json::Duplicates::LastWins,
+            ..blaze_json::Limits::SHIPPED
+        };
+        let parsed = blaze_json::read_in(json.as_bytes(), limits, alloc)
+            .map_err(|_| ReflectError::DoesNotFit { component, json })?;
+        let (ent, cid, comp_entity, out) = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let Some(ent) = core_mut.lookup_path(path) else {
                 return Err(ReflectError::NoEntity { path });
-            }
-            let c = lookup(w, component, alloc);
-            if c == 0 {
+            };
+            let Some(&idx) = core_mut.comps_by_name.get(component) else {
                 return Err(ReflectError::NoComponent { component });
-            }
-            let info = sys::ecs_get_type_info(w, c);
-            if info.is_null() || (*info).size <= 0 {
+            };
+            if core_mut.comps[idx].size == 0 {
                 return Err(ReflectError::Tag { path, component });
             }
-            let p = sys::ecs_ensure_id(w, e, c, (*info).size as usize);
-            if p.is_null() || sys::ecs_ptr_from_json(w, c, p, text.as_ptr().cast(), core::ptr::null()).is_null() {
+            let recipe = core_mut.comps[idx].recipe;
+            let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
+            let cid = core_mut.comps[idx].cid;
+            let comp_entity = core_mut.comps[idx].entity;
+            let w_alloc = core_mut.alloc;
+            let ptr = ensure_fn(core_mut.ecs_mut(), ent, w_alloc);
+            if ptr.is_null() {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
-            sys::ecs_modified_id(w, e, c);
-            take(sys::ecs_ptr_to_json(w, c, p), alloc).ok_or(ReflectError::Value { path, component })
-        }
+            // SAFETY: `ptr` points to live mutable component storage matching `recipe`.
+            let ok = unsafe { patch_recipe_value(recipe, ptr, &parsed) };
+            if !ok {
+                return Err(ReflectError::DoesNotFit { component, json });
+            }
+            let mut out = OwnString::new_in(alloc);
+            // SAFETY: `ptr` still points to the patched value.
+            unsafe { write_recipe_value(recipe, ptr, &mut out) };
+            (ent, cid, comp_entity, out)
+        };
+        WorldCore::fire_observers(
+            self.core,
+            ent,
+            Event::OnSet,
+            ResolvedId::Component { cid, entity: comp_entity },
+            None,
+        );
+        Ok(out)
     }
 
-
-    /// flecs's own `ecs_type_info_to_json` of component `name` (the json addon), in `alloc`, which
-    /// [`schema_json_in`](Self::schema_json_in)'s text for a type without den's marks equals but for spacing.
+    /// Type schema JSON of component `name`, if registered.
     #[cfg(feature = "json")]
     #[must_use]
-    pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<String<Alloc<'a>>> {
-        let w = self.raw().as_ptr();
-        // SAFETY: `w` is live; the string is taken once.
-        unsafe {
-            let c = lookup(w, name, alloc);
-            if c == 0 || !sys::ecs_has_id(w, c, sys::FLECS_IDEcsTypeSerializerID_) {
-                return None;
-            }
-            take(sys::ecs_type_info_to_json(w, c), alloc)
+    pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<OwnString<Alloc<'a>>> {
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        let &idx = core.comps_by_name.get(name)?;
+        let c = &core.comps[idx];
+        let mut out = OwnString::new_in(alloc);
+        if c.size == 0 {
+            out.str("null");
+        } else {
+            write_recipe_schema(c.recipe, &mut out);
         }
+        Some(out)
     }
 
+    /// Read scene variable `path` (`tone_term_ground`, `tone_accent`, etc.) as JSON in `alloc`.
+    #[cfg(feature = "json")]
+    #[must_use]
+    pub fn var_json_in<'s>(self, path: &str, alloc: Alloc<'s>) -> Option<OwnString<Alloc<'s>>> {
+        // SAFETY: `self.core` is live for `'a`.
+        let core = unsafe { self.core.as_ref() };
+        let entry = core.vars.get(path)?;
+        let ptr = (entry.ptr_fn)(entry.value.as_ref());
+        if ptr.is_null() {
+            return None;
+        }
+        let mut out = OwnString::new_in(alloc);
+        // SAFETY: `ptr` points to live variable storage matching `entry.recipe`.
+        unsafe { write_recipe_value(entry.recipe, ptr, &mut out) };
+        Some(out)
+    }
+
+    /// Patch/set mutable scene variable `path` from JSON and notify all `on_var_changed` listeners.
+    #[cfg(feature = "json")]
+    pub fn set_mut_var(self, path: &str, json: &str) -> bool {
+        if json.as_bytes().contains(&0) {
+            return false;
+        }
+        let limits = blaze_json::Limits {
+            duplicates: blaze_json::Duplicates::LastWins,
+            ..blaze_json::Limits::SHIPPED
+        };
+        let alloc = unsafe { self.core.as_ref() }.alloc;
+        let Ok(parsed) = blaze_json::read_in(json.as_bytes(), limits, alloc) else {
+            return false;
+        };
+        let updated = {
+            // SAFETY: single-threaded world access.
+            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let Some(entry) = core_mut.vars.get_mut(path) else {
+                return false;
+            };
+            if !entry.mutable {
+                return false;
+            }
+            let ptr = (entry.ptr_mut_fn)(entry.value.as_mut());
+            if ptr.is_null() {
+                return false;
+            }
+            // SAFETY: `ptr` points to live mutable variable storage matching `entry.recipe`.
+            unsafe { patch_recipe_value(entry.recipe, ptr, &parsed) }
+        };
+        if updated {
+            WorldCore::notify_var_changed(self.core, path);
+        }
+        updated
+    }
 }

@@ -186,10 +186,10 @@ fn make<'a>(world: WorldRef<'a>, parent: Option<EntityView<'a>>, prefab: &str) -
     e.add(Node::id())
 }
 
-/// Whether `e` is a script template (a component whose body a script runs for each instance), not a prefab.
+/// Whether `e` is a native reactive template (not a prefab).
 #[must_use]
 pub fn is_template(e: EntityView<'_>) -> bool {
-    !e.has(flecs::Prefab::ID) && e.try_get::<&flecs::Script>(|_| ()).is_some()
+    !e.has(flecs::Prefab::ID) && e.is_template()
 }
 
 /// Whether `row` was made from `base` (a prefab it inherits from directly, or a template it is an instance of).

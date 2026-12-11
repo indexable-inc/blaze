@@ -396,9 +396,6 @@ harness-video = { path = "../crates/harness/harness-video" }
 harness-vt = { path = "../crates/harness/harness-vt" }
 hyperion-abi = { path = "../crates/harness/vendor/hyperion-abi" }
 hyperion-api-layouts = { path = "../crates/harness/vendor/hyperion-api-layouts" }
-hyperion-ecs = { path = "../crates/harness/vendor/hyperion-ecs" }
-hyperion-ecs-core = { path = "../crates/harness/vendor/hyperion-ecs-core" }
-hyperion-flecs-c = { path = "../crates/harness/vendor/hyperion-flecs-c" }
 hyperion-layout = { path = "../crates/harness/vendor/hyperion-layout", package = "hyperion-abi-layout" }
 hyperion-manifest-types = { path = "../crates/harness/vendor/hyperion-manifest-types" }
 hyperion-panic = { path = "../crates/harness/vendor/hyperion-panic" }
