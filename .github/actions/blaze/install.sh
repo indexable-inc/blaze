@@ -47,7 +47,9 @@ if [ "$install_pinned" = "true" ]; then
     need_install=true
   elif [ "$require_launcher" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
     need_install=true
-  elif [ -n "$pinned_toolchain" ] && [ ! -f "$blaze_home/toolchain/$pinned_toolchain" ]; then
+  elif [ -n "$pinned_toolchain" ] && ! compgen -G "$blaze_home/toolchain/[0-9a-f]*" >/dev/null; then
+    # Check that the installed release's toolchain shelf is populated without matching against the
+    # checkout's crates/blaze-toolchain/PINNED (which legitimately advances ahead of the pinned CLI).
     need_install=true
   fi
 
