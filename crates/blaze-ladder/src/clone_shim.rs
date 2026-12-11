@@ -428,7 +428,6 @@ impl Clones {
     /// Fallback after `FrontEnd::resolve` returned `ResolveError::NoImpl`: if `called` is
     /// `Clone::clone` for an `AUTO_COPY_PUB` `PNode::Adt` where `Self: Clone` holds, notes
     /// `Self: Copy` and returns the trait's `clone` row.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn owner_adt<P: FrontEnd>(
         &self,
         program: &P,

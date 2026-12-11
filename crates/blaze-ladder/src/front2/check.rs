@@ -653,7 +653,6 @@ enum RoundStep {
     CheckErr(tc::CheckError),
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_one_round<'r, 'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,

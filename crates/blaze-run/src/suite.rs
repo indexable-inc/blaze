@@ -21,7 +21,9 @@ use blaze_own::{
     replace_linear,
 };
 
-use crate::{CodeId, Plant, SlotId, TestId};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeId, SlotId, TestId};
 
 /// The code identities a test entered: `marked` is each slot whose byte is set in a bitmap of
 /// the test's threads (in any order, a slot as often as threads marked it), `ids[slot]` is the
@@ -79,6 +81,7 @@ pub struct Tests<'id, 'a> {
     /// From each identity to the sorted unique tests that entered it. Hashed: every record adds a
     /// posting for each body it entered, thousands in no order, which a sorted vector would shift for.
     postings: Map<CodeId, AVec<'a, TestId>, FixedState, Alloc<'a>>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -89,6 +92,7 @@ impl<'id, 'a> Tests<'id, 'a> {
             tests: UnmanagedSoa::new(),
             postings: Map::new(MapOpts { hasher: FixedState, alloc: raw, capacity: None }),
             alloc: raw,
+            #[cfg(test)]
             plant: Plant::None,
         }
     }
@@ -124,7 +128,11 @@ impl<'id, 'a> Tests<'id, 'a> {
         let old = replace_linear(&mut self.tests.column_mut::<ENTERED>()[row], kept);
         let was_recorded = self.tests.column::<VERDICT>()[row].is_some();
         self.tests.column_mut::<VERDICT>()[row] = Some(verdict);
-        if was_recorded && self.plant != Plant::StalePostings {
+        #[cfg(test)]
+        let stale_postings = self.plant == Plant::StalePostings;
+        #[cfg(not(test))]
+        let stale_postings = false;
+        if was_recorded && !stale_postings {
             for id in old.as_slice() {
                 if let Some(tests) = self.postings.get_mut(id) {
                     if let Ok(pos) = tests.as_slice().binary_search(&test) {

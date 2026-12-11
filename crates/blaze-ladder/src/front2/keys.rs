@@ -84,7 +84,7 @@ impl Keys {
     /// crate's lane (blaze-cli engine_bodies.rs, run/special.rs, run/special/test_roots.rs);
     /// they move to [`Keys::new_in`], then this goes. No `Default`: nothing defaults an
     /// allocator (D170 C1).
-    #[allow(clippy::new_without_default, reason = "the old form over the process heap, going once its outside callers move")]
+    #[expect(clippy::new_without_default, reason = "the old form over the process heap, going once its outside callers move")]
     pub fn new() -> Keys {
         Keys::new_in(Alloc::global())
     }

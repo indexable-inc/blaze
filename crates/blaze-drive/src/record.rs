@@ -152,7 +152,7 @@ pub fn write_listed<'a>(
 pub fn write_listed_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], listed: &Listed<'_>, payload_len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let Listed { parts, paths, findings } = *listed;
     let whole = Whole { name, source, out, reads, cells: &[], parts, paths, findings, payload: &[], split: None };
-    write_head(&whole, payload_len, alloc).finish()
+    write_head(&whole, payload_len, 0, alloc).finish()
 }
 
 /// The head of [`write_plain`]'s record for a payload of `payload_len` bytes: every byte before
@@ -162,19 +162,31 @@ pub fn write_listed_head<'a>(name: Name, source: ContentId, out: ContentId, read
 /// engine_store.rs); read back by [`open`], or by [`open_parts`] over the two.
 pub fn write_plain_head<'a>(name: Name, source: ContentId, out: ContentId, reads: &[(Name, ContentId)], payload_len: usize, alloc: Alloc<'a>) -> AVec<'a, u8> {
     let whole = Whole { name, source, out, reads, cells: &[], parts: &[], paths: &[], findings: &[], payload: &[], split: None };
-    write_head(&whole, payload_len, alloc).finish()
+    write_head(&whole, payload_len, 0, alloc).finish()
 }
 
 pub(crate) fn write_whole<'a>(whole: &Whole<'_>, alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut w = write_head(whole, whole.payload.len(), alloc);
+    let mut w = write_head(whole, whole.payload.len(), whole.payload.len(), alloc);
     w.raw(whole.payload);
     w.finish()
 }
 
 /// Every byte of `whole`'s record before its payload (of `payload_len` bytes; `whole.payload`
-/// is not read).
-fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, alloc: Alloc<'a>) -> Writer<'a> {
-    let mut w = Writer::new_in(MAGIC, alloc);
+/// is not read), reserving `trailing_payload` extra bytes when the caller will append the payload.
+fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, trailing_payload: usize, alloc: Alloc<'a>) -> Writer<'a> {
+    let mut head_len = 130usize
+        .saturating_add(whole.reads.len().saturating_mul(65))
+        .saturating_add(whole.cells.len().saturating_mul(84))
+        .saturating_add(whole.parts.len().saturating_mul(70));
+    for path in whole.paths {
+        head_len = head_len.saturating_add(38usize.saturating_add(path.path.len()));
+    }
+    for finding in whole.findings {
+        head_len = head_len.saturating_add(14usize.saturating_add(finding.message.len()));
+    }
+    let aligned_head = head_len.saturating_add(PAYLOAD_ALIGN - 1) & !(PAYLOAD_ALIGN - 1);
+    let cap = aligned_head.saturating_add(trailing_payload);
+    let mut w = Writer::with_capacity_in(MAGIC, cap, alloc);
     w.u8(WHOLE);
     w.name(whole.name);
     w.id(&whole.source);
@@ -236,7 +248,10 @@ fn write_head<'a>(whole: &Whole<'_>, payload_len: usize, alloc: Alloc<'a>) -> Wr
 pub const PAYLOAD_ALIGN: usize = 16;
 
 pub(crate) fn write_shape<'a>(name: Name, reads: &[(Name, ContentId)], cells: &[CellRead], alloc: Alloc<'a>) -> AVec<'a, u8> {
-    let mut w = Writer::new_in(MAGIC, alloc);
+    let cap = 46usize
+        .saturating_add(reads.len().saturating_mul(33))
+        .saturating_add(cells.len().saturating_mul(52));
+    let mut w = Writer::with_capacity_in(MAGIC, cap, alloc);
     w.u8(SHAPE);
     w.name(name);
     w.count(reads.len());

@@ -10,8 +10,6 @@
 //! viewer that wants only failures reads `kinds` and the `keys` it picks. Keys and numbers only:
 //! nothing of the machine but what the entry names.
 
-#![allow(unsafe_code, reason = "blaze-format's `record!` writes `unsafe impl Record`, its layout asserted")]
-
 use core::fmt;
 use core::mem::offset_of;
 

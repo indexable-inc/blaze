@@ -2432,7 +2432,6 @@ impl<'a> Walk<'a> {
 
     /// Completes [`Walk::start`] or [`Walk::begin_from_cached_edges`] after `keyed` has been
     /// computed by [`Walk::key_row`].
-    #[allow(clippy::too_many_arguments)]
     fn start_after_keyed<M: Make>(
         &mut self,
         row: usize,
@@ -2508,7 +2507,6 @@ impl<'a> Walk<'a> {
 
     /// [`Walk::begin`]'s work, its answer holding no borrow of the walk (so `one` may go on
     /// to the make after it).
-    #[allow(clippy::too_many_arguments)]
     fn start<M: Make>(
         &mut self,
         row: usize,

@@ -50,12 +50,12 @@
 #![allow(dead_code, reason = "a shared test module: each test binary that includes it uses a part")]
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use blaze_cas::Key;
 use blaze_cas::plain::{Driven, Lent, LentError, Namespace, Settings, Tag};
+use blaze_core::lock::Lock;
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_ids::{ContentId, Hasher};
 use blaze_ladder::crates::{CratesError, DirShelf, Inputs, Texts, Toolchain, UserCrate};
@@ -91,7 +91,7 @@ const SOLVE_WAIT: Duration = Duration::from_secs(600);
 
 /// The world key this process has seen made (written by it or found with its `done`): the
 /// threads of one test binary make a world once, and a later construction skips the check.
-static MADE: Mutex<Option<ContentId>> = Mutex::new(None);
+static MADE: Lock<Option<ContentId>> = Lock::new("blaze-ladder::toolchain_store::MADE", None);
 
 /// The toolchain shelf this harness reads: `$HOME/.blaze/toolchain`, the installed one,
 /// read-only. The one place a test's shelf is named.
@@ -439,7 +439,7 @@ fn ensure_made(
     sysroot: Sysroot,
     alloc: Alloc<'static>,
 ) -> Result<(Made, Option<TestStore>), TestStoreError> {
-    let mut made = MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut made = MADE.lock();
     if *made == Some(world) {
         return Ok((Made::Read, None));
     }

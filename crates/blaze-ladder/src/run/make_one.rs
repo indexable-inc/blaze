@@ -1165,7 +1165,6 @@ impl MakerCore {
     /// [`MakerState::static_entry`] carrying the resolved vtable symbols, declared instances and
     /// datums built for any `DataTarget::Vtable` words in `value`, allocating output and scratch
     /// in `out_alloc`.
-    #[allow(clippy::too_many_arguments)]
     fn static_entry_with_vtables<'a, P: FrontEnd>(
         &mut self,
         program: &P,
@@ -1998,7 +1997,6 @@ fn is_erased_witness_type(key: ItemKey) -> bool {
 /// opaque owners and lazy front-end `make_asked` fills (bounded by `MOST_HELD_COROUTINES` and
 /// [`AskProgress`], rule 18).
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn pull_constants_until_done<P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -2051,7 +2049,6 @@ fn pull_constants_until_done<P: FrontEnd, T: Typing<P>>(
 /// Ensures held owners, object tables, site heads, fn item heads, optional generic `inline for`
 /// specialization, and constant needs for `instance` before Phase 1 LIR construction.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn ensure_instance_held_args<P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -2112,7 +2109,6 @@ fn ensure_instance_held_args<P: FrontEnd, T: Typing<P>>(
 
 /// Ensures every front-end fact, generic `inline for` specialization, and ground constant needed
 /// by `instance` is materialized before the build loop runs.
-#[allow(clippy::too_many_arguments)]
 fn prepare_instance_build<P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -2261,7 +2257,6 @@ fn run_build_phase1<'f, P: FrontEnd, T: Typing<P>>(
 /// all missing impls/ADTs/object tables/head rows in one sweep per round without ever re-running
 /// `blaze_build::build`, and using `program.head_row` (not `core.ensure`) for untabled callees.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc::Allocator + Copy>(
     program: &mut P,
     typing: &mut T,
@@ -2615,7 +2610,6 @@ fn owner_needs_check<P: FrontEnd>(program: &P, core: &MakerCore, opaque: Option<
 /// `opaque == Some(owner)` and `program.opaque_of(owner)` is still `None`, loads the opaque's
 /// defining head (and RPITIT default twin row if applicable) via `FrontEnd::opaque_head`;
 /// otherwise ensures `owner`'s checked body (or head-only row for trait methods without a body).
-#[allow(clippy::too_many_arguments)]
 fn ensure_unchecked_owner<P: FrontEnd, T: Typing<P>>(
     program: &mut P,
     typing: &mut T,
@@ -4802,7 +4796,6 @@ enum Named1<'p> {
 /// build_from's reference loop for one reference, by name: a closure's, a coroutine's or a
 /// shim's instance tabled as its owner; a trait's fn as the selected impl's; an outside fn by
 /// its C name. A reference with no instance is this instance's refusal (no stub on this path).
-#[allow(clippy::too_many_arguments)]
 fn name_ref<'p, 'f, P: FrontEnd>(
     program: &'p P,
     asking: &Asking<'_, P>,
@@ -5567,14 +5560,15 @@ fn cached_witness_free_poly_plan<'f, P: FrontEnd>(
             && !adt_deps.is_empty()
         {
             let mut expanded: AVec<'f, ItemKey> = AVec::with_capacity_in(adt_deps.len(), alloc);
+            let mut seen_expanded = with alloc = alloc { guard(CapSet::with_capacity(adt_deps.len()), alloc) };
             for &root_k in adt_deps.iter() {
                 if let Some((_, _, _, deps)) = adt_entries.iter().find(|(k, _, _, _)| *k == root_k) {
                     for &d in deps.iter() {
-                        if !expanded.contains(&d) {
+                        if with alloc = alloc { seen_expanded.0.insert(d) } {
                             expanded.push(d);
                         }
                     }
-                } else if !expanded.contains(&root_k) {
+                } else if with alloc = alloc { seen_expanded.0.insert(root_k) } {
                     expanded.push(root_k);
                 }
             }
@@ -7172,7 +7166,6 @@ fn write_merged_read_trailer<'a>(
 /// Computes concrete [`ArgInfo`] for one ground generic argument `ty` through `world` (`Recorded`),
 /// propagating lazy-load gaps (`NoAdt`, `Missing`, `ResolveError::Missing`) as `asks_again`
 /// `RunError`s so Phase 2 loads missing facts deterministically before retrying.
-#[allow(clippy::too_many_arguments)]
 fn poly_arg_info<'f, P: FrontEnd>(
     ty: PTy,
     (need_level, observes_drop): (CanonLevel, bool),
@@ -7376,7 +7369,6 @@ fn is_noop_drop_ty<'f, P: FrontEnd>(
 /// - thin pointee (`Tail::Sized` or `PNode::Foreign`) -> `()` (`(ptr) -> ()`)
 /// - slice `[U]` or `str` -> `[u8]` (`(ptr, usize) -> ()`)
 /// - `dyn Trait` / DST struct / `needs_drop` -> `None` (stay concrete).
-#[allow(clippy::too_many_arguments)]
 fn canonical_noop_drop_ty<'f, P: FrontEnd>(
     ty: PTy,
     program: &P,
@@ -7434,7 +7426,6 @@ fn canonical_noop_drop_ty<'f, P: FrontEnd>(
 /// - thin pointee (`Tail::Sized` or `PNode::Foreign`) -> `()` (metadata `()`)
 /// - slice `[U]` or `str` -> `[u8]` (metadata `usize`)
 /// - `dyn Trait` / DST struct -> `None` (stay concrete).
-#[allow(clippy::too_many_arguments)]
 fn canonical_ptr_meta_ty<'f, P: FrontEnd>(
     ty: PTy,
     program: &P,
@@ -7872,7 +7863,6 @@ fn bodied<P: FrontEnd>(program: &P, checked: &[Option<Checked<'static>>], c: usi
 /// to `untabled`, as an untabled callee of a call does ([`Named1::Untabled`]): checked, then
 /// the instance made again. Each table's DATUM goes onto `data` by its symbol, each once (the
 /// entry carries it: code_records.rs `VtableDatum`), when every word of it is named.
-#[allow(clippy::too_many_arguments)]
 fn vtable_rows<'f, P: FrontEnd>(
     program: &P,
     asking: &Asking<'_, P>,
@@ -8259,7 +8249,6 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn starting(
         names: NamesRecords<'n>,
         entry: Option<ItemKey>,

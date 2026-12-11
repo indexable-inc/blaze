@@ -326,7 +326,6 @@ fn body_checked<'n, S: NamesSource<'n>>(
 }
 
 /// [`body_checked`] with its phases' wall times: lowering, spelling and scope, the check.
-#[allow(clippy::too_many_arguments)]
 fn body_checked_timed<'n, S: NamesSource<'n>>(
     names: S,
     prepared: &'n Prepares<'n>,

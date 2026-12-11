@@ -1,6 +1,5 @@
 //! Shared lifetime-covariant RAII guards and formatting helpers for `blaze_own::cap::*`
 //! and `blaze_hash::cap::*` linear containers inside `blaze-ladder`.
-#![allow(dead_code)]
 
 use core::fmt;
 use core::mem::ManuallyDrop;
@@ -36,10 +35,6 @@ impl<'a, T: for<'b> DropWith<Alloc<'b>>> Covariant<'a, T> {
 
     pub(crate) fn get(&self) -> &(T, Alloc<'a>) {
         &self.0
-    }
-
-    pub(crate) fn get_mut(&mut self) -> &mut (T, Alloc<'a>) {
-        &mut self.0
     }
 }
 

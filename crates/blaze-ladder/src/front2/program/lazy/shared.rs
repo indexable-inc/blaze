@@ -1034,7 +1034,7 @@ impl Drop for HeadClaimGuard<'_> {
     }
 }
 
-/// Outcome of [`SharedLazyFront::claim_head_guard`].
+/// Outcome of [`SharedLazyFront::claim_head_guard_for`].
 pub(super) enum HeadGuardOutcome<'a> {
     Hit(SharedBytes),
     Claimed(HeadClaimGuard<'a>),
@@ -1460,17 +1460,6 @@ impl SharedLazyFront {
                 row.head_misses.fetch_add(1, Ordering::Relaxed);
                 HeadGuardOutcome::TimedOut
             }
-        }
-    }
-
-    /// Acquires a RAII singleflight guard for frozen head `key`, guaranteeing
-    /// [`Self::abandon_head_claim`] runs on any error/miss/unwind path.
-    #[allow(dead_code, reason = "raw-key singleflight helper retained for unit tests")]
-    pub(super) fn claim_head_guard(&self, key: &[u8; WANT_BYTES]) -> HeadGuardOutcome<'_> {
-        match self.claim_or_wait_head(key, HEAD_SINGLEFLIGHT_WAIT) {
-            SingleflightClaim::Hit(bytes) | SingleflightClaim::WaitedHit(bytes) => HeadGuardOutcome::Hit(bytes),
-            SingleflightClaim::Claimed => HeadGuardOutcome::Claimed(HeadClaimGuard { shared: self, key: *key }),
-            SingleflightClaim::TimedOut => HeadGuardOutcome::TimedOut,
         }
     }
 
@@ -2021,7 +2010,6 @@ impl SharedLazyFront {
 
     /// Publishes immutable head facts for non-local `(key, of_trait)`. Returns `true` iff newly
     /// inserted.
-    #[allow(clippy::too_many_arguments)]
     pub fn put_fn_row_facts(
         &self,
         key: ItemKey,

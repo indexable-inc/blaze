@@ -91,7 +91,6 @@ impl Initializers {
     /// drains its list again before it asks the instances' round. Each initializer that
     /// writes a closure is added to `bodies` (the census's) with its checked body: its
     /// closures' owner row (the module's body-owner rule).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn round<'n, B>(
         &mut self,
         r: &mut Records<'_, 'n>,

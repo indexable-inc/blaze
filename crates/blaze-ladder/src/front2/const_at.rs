@@ -215,7 +215,6 @@ impl<A: Allocator + Copy> Needs<A> {
 /// at `args`, and every promoted borrow (`Checked::promoted`), at `args`. A constant with no
 /// generics has no row: its one value is the program's own (`FrontEnd::const_record`), made
 /// when the program was.
-#[allow(clippy::too_many_arguments)]
 pub fn needs_of<A: Allocator + Copy>(
     view: &BodyView<'_>,
     done: &Checked<'_>,

@@ -17,7 +17,6 @@
 //!   edition left out)`
 
 
-#[allow(dead_code)]
 use super::rungs;
 
 use std::collections::BTreeMap;

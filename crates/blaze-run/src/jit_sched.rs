@@ -25,7 +25,6 @@
 //!   so the child frees its `MAX_INFLIGHT_TIERUP` slot without leaking.
 
 #![blaze::sans_io]
-#![deny(unsafe_code)]
 
 use core::fmt;
 

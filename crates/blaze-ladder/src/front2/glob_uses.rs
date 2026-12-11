@@ -463,7 +463,6 @@ impl<'a> PatternBlocks<'a> {
 /// [`blaze_zir::body::ValueNames::value_name_by_uses`]'s answer before its shape. `None`: no `use`
 /// binds it as a value. `planted`: the scope table's planted bug (`Planted::None` but in its
 /// test).
-#[allow(clippy::too_many_arguments, reason = "the world's one question: the body, its lowering and the uses")]
 pub fn by_uses<'n, 'a, S: NamesSource<'n>>(
     paths: &Paths<S>,
     module: LibKey,

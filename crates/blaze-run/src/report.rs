@@ -545,25 +545,32 @@ pub fn summary_with(
             }
         }
     }
+    let rows = SummaryRows { entries, by_path: &by_path, flaky, findings: &findings, paths: &paths };
     match style.format {
-        Format::Text => summary_text(out, style, entries, &by_path, flaky, &findings, &paths, &counts, filtered_out)?,
-        Format::Json => summary_json(out, entries, &by_path, flaky, &findings, &paths, &counts, filtered_out)?,
+        Format::Text => summary_text(out, style, &rows, &counts, filtered_out)?,
+        Format::Json => summary_json(out, &rows, &counts, filtered_out)?,
     }
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments, reason = "the summary's parts, each sorted once by `summary`")]
+/// The pre-sorted views of one run's summary shared by [`summary_text`] and [`summary_json`].
+#[derive(Clone, Copy)]
+struct SummaryRows<'a, 'e> {
+    entries: &'a [Entry<'e>],
+    by_path: &'a [u32],
+    flaky: &'a [Finding],
+    findings: &'a [u32],
+    paths: &'a [&'e str],
+}
+
 fn summary_text(
     out: &mut dyn Write,
     style: Style,
-    entries: &[Entry<'_>],
-    by_path: &[u32],
-    flaky: &[Finding],
-    findings: &[u32],
-    paths: &[&str],
+    rows: &SummaryRows<'_, '_>,
     counts: &Counts,
     filtered_out: u32,
 ) -> fmt::Result {
+    let SummaryRows { entries, by_path, flaky, findings, paths } = *rows;
     for at in by_path {
         let entry = &entries[*at as usize];
         match entry.outcome {
@@ -701,17 +708,13 @@ fn write_not_kept_note(
     out.write_str(") · pass --verbose to list\n")
 }
 
-#[allow(clippy::too_many_arguments, reason = "the summary's parts, each sorted once by `summary`")]
 fn summary_json(
     out: &mut dyn Write,
-    entries: &[Entry<'_>],
-    by_path: &[u32],
-    flaky: &[Finding],
-    findings: &[u32],
-    paths: &[&str],
+    rows: &SummaryRows<'_, '_>,
     counts: &Counts,
     filtered_out: u32,
 ) -> fmt::Result {
+    let SummaryRows { entries, by_path, flaky, findings, paths } = *rows;
     for at in by_path {
         let entry = &entries[*at as usize];
         let (outcome, ran, basis, not_kept, failure) = match entry.outcome {

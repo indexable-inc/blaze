@@ -140,7 +140,6 @@ pub fn make_static_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<'a
 /// A static entry with the function-instance, vtable, and foreign-static metadata needed by
 /// `DataTarget::Fn`, `DataTarget::Vtable`, and `DataTarget::Static` words, plus any extra declared
 /// instances and vtable datums those vtables carry.
-#[allow(clippy::too_many_arguments)]
 pub fn make_static_entry_with_targets<'a, 's, F, V, S>(
     value: &SeamData,
     kind: StaticItem,
@@ -180,7 +179,6 @@ pub fn make_template_entry<'a>(value: &SeamData, kind: StaticItem, alloc: Alloc<
 
 /// A thread-local template with the function-instance, vtable, and foreign-static metadata needed
 /// by `DataTarget::Fn`, `DataTarget::Vtable`, and `DataTarget::Static` words.
-#[allow(clippy::too_many_arguments)]
 pub fn make_template_entry_with_targets<'a, 's, F, V, S>(
     value: &SeamData,
     kind: StaticItem,
@@ -207,7 +205,6 @@ where
 
 /// The entry of `value` as a datum at `place`; `template`: a word naming allocation 0 is refused
 /// ([`StaticRecordError::SelfPointer`]).
-#[allow(clippy::too_many_arguments)]
 fn datum_entry<'a, 's, F, V, S>(
     value: &SeamData,
     place: Place,

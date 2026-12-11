@@ -36,8 +36,7 @@
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
-// Denied, not forbidden: `events` takes blaze-format's `record!`, whose impl is unsafe.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod events;
 pub mod first_call;
@@ -273,9 +272,9 @@ impl fmt::Display for CompileError {
 impl core::error::Error for CompileError {}
 
 /// A safeguard taken out, for a simulation's planted-bug control (rule 43): each must make its
-/// oracle fail. Always `None` outside tests.
+/// oracle fail. Compiled only under `#[cfg(test)]`.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code, reason = "only the tests plant a bug"))]
 pub(crate) enum Plant {
     None,
     /// [`offer::offer`] takes a body whatever the running total, past `OfferBound::total`.

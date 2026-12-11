@@ -366,8 +366,8 @@ pub fn open(bytes: &[u8]) -> Result<Message<'_>, WireError> {
     open_with(bytes, true)
 }
 
-/// [`open`], and with `check_digest` false the digest is not checked: only the planted bug
-/// [`crate::Plant::TrustTornReport`] passes false.
+/// [`open`], and with `check_digest` false the digest is not checked: only the test planted bug
+/// `Plant::TrustTornReport` passes false.
 pub(crate) fn open_with(bytes: &[u8], check_digest: bool) -> Result<Message<'_>, WireError> {
     let len = bytes.len();
     if len < HEADER {

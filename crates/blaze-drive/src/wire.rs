@@ -56,8 +56,8 @@ pub(crate) struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    pub(crate) fn new_in(magic: &[u8; 4], alloc: Alloc<'a>) -> Writer<'a> {
-        let mut bytes = Vec::new_in(alloc);
+    pub(crate) fn with_capacity_in(magic: &[u8; 4], capacity: usize, alloc: Alloc<'a>) -> Writer<'a> {
+        let mut bytes = Vec::with_capacity_in(capacity.max(magic.len()), alloc);
         bytes.extend_from_slice(magic);
         Writer { bytes }
     }

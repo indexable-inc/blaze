@@ -18,7 +18,9 @@ use core::fmt;
 
 use blaze_own::{AVec, BrandedAlloc, soa};
 
-use crate::{CheckoutKey, InstanceKey, Nanos, Plant, TestId};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CheckoutKey, InstanceKey, Nanos, TestId};
 
 /// A process id.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -177,6 +179,7 @@ pub trait Processes {
 /// One run's side of the directory. See the module's documentation.
 pub struct Registry {
     me: Option<Name>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -188,7 +191,11 @@ impl Default for Registry {
 
 impl Registry {
     pub const fn new() -> Registry {
-        Registry { me: None, plant: Plant::None }
+        Registry {
+            me: None,
+            #[cfg(test)]
+            plant: Plant::None,
+        }
     }
 
     pub fn register(
@@ -233,10 +240,13 @@ impl Registry {
                 return Err(Error::Misnamed { file: *file, holds: entry.name });
             }
             let now = processes.start_of(entry.name.pid);
+            #[cfg(test)]
             let alive = match self.plant {
                 Plant::PidOnly => now.is_some(),
                 _ => now == Some(entry.name.start),
             };
+            #[cfg(not(test))]
+            let alive = now == Some(entry.name.start);
             if alive {
                 live.push(alloc, entry);
             } else {

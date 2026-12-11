@@ -31,8 +31,6 @@
 //! `RUNGS: <n> rungs, <m> bodies, every verdict equal over both sources`.
 
 
-// The rungs' helper also holds what only the execution tests use.
-#[allow(dead_code)]
 use super::rungs;
 
 use std::collections::HashMap;

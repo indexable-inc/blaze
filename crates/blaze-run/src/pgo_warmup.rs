@@ -6,7 +6,6 @@
 //! promotion. Zero ambient state, zero `unsafe`, explicit allocation (`Alloc<'a>`).
 
 #![blaze::sans_io]
-#![deny(unsafe_code)]
 
 use blaze_own::{AVec, Alloc, Vec};
 

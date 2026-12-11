@@ -1792,7 +1792,6 @@ fn copy_scratch<'a, T: Copy>(src: &[T]) -> Covariant<'a, CapVec<T>> using alloc:
 
 /// Lowers `owner`'s body from rewritten item text `text` (produced by `inline for` unrolling),
 /// optionally substituting generic parameter indices with concrete `subst` arguments from `orig`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn lower_body_with_text<'n, S: NamesSource<'n>>(
     names: S,
     prepared: &Prepares<'n>,

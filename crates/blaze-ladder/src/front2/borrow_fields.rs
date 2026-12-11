@@ -3440,7 +3440,6 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     /// flattened concrete origin offset in `concrete_ty` (in `self.tys`), optionally recording
     /// every matched `Param(p)`'s concrete `(base_slot, slot_count)` and equating repeated
     /// occurrences of the same `Param(p)`.
-    #[allow(clippy::too_many_arguments)]
     fn map_self_col_slots<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
@@ -3604,7 +3603,6 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     /// Expands a projection clause's pattern term `pat_term` (in `r.store.tys`) and its written
     /// region slots `pat_term_mapped` against its concrete substitution `inst_term` (in
     /// `self.tys`), filling any `Param(p)`'s concrete slots from `param_slot_base[p]`.
-    #[allow(clippy::too_many_arguments)]
     fn build_inst_term_mapped<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
@@ -3870,7 +3868,6 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
         Self::compute_impl_has_no_default(r, imp)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_impl_clauses<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
@@ -5063,7 +5060,6 @@ impl<'a, 'f> InstDropEval<'a, 'f> {
     /// visited nodes `<= MOST_DROP_NODES` (so wide shallow tuples succeed cleanly). Returns
     /// `false` on unsupported nodes (`Alias`, `Opaque`, `Dynamic`, etc.) or slot-count mismatch
     /// so callers stay conservatively `OutlivesUnproven`.
-    #[allow(clippy::too_many_arguments)]
     fn collect_nested_outlives<'n, S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,

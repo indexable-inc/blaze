@@ -117,7 +117,6 @@ pub(super) enum Selection {
 /// path is resolved. An answer is taken only when the world noted nothing: while a question
 /// is unanswered the solver's selection is over the impls made so far and may differ from
 /// the one the whole set gives.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_once<'n, S: NamesSource<'n>>(
     names: S,
     keys: &Keys,

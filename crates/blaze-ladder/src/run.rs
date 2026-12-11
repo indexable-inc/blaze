@@ -2030,7 +2030,6 @@ struct Tables {
 
 /// Builds `want` (and any supertrait tables off its first chain) into `tables`, reaching each
 /// method and drop glue into `reached`; returns `want`'s table index.
-#[allow(clippy::too_many_arguments)]
 fn build_vtable_in_tables<P: FrontEnd>(
     program: &P,
     adts: &FrontAdts<'_, P>,
@@ -2351,7 +2350,6 @@ fn resolve_build_entry<P: FrontEnd>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn instance_key_with<P: FrontEnd>(
     program: &P,
     checked: &[Option<Checked<'static>>],
@@ -2543,7 +2541,6 @@ fn push_unresolved_target(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn finish_code_record<'d>(
     run: &mut crate::code_records::RecordRun<'_>,
     parts: crate::code_records::KeyParts,
@@ -3228,7 +3225,6 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn build_step_body(
         &mut self,
         i: usize,

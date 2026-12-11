@@ -56,9 +56,14 @@ use blaze_own::{
 pub use self::declare::{CompiledNamed, Named, NamedOptimized, Resolve};
 pub use crate::first_call::Symbol;
 use crate::registry::RunEvent;
+#[cfg(not(test))]
+use crate::tier::{Identities, Inlined, usable};
+#[cfg(test)]
 use crate::tier::{Identities, Inlined, usable_planted};
+#[cfg(test)]
+use crate::Plant;
 use crate::{
-    CodeId, CodeKey, CodeRef, CompileError, Hooks, InstanceKey, Made, Nanos, Plant, RecordKey,
+    CodeId, CodeKey, CodeRef, CompileError, Hooks, InstanceKey, Made, Nanos, RecordKey,
     SlotId, ThreadId, Tier, Why,
 };
 
@@ -322,6 +327,7 @@ pub struct Parent<'id, 'a> {
     compiles: u64,
     /// Each instance's slot, the pairs told to the program, and the most slots ([`declare`]).
     names: declare::Names<'a>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -384,6 +390,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             start: Start::NotYet,
             now: Nanos(0),
             compiles: 0,
+            #[cfg(test)]
             plant: Plant::None,
         })
     }
@@ -531,6 +538,7 @@ impl<'id, 'a> Parent<'id, 'a> {
             State::Failed { error, .. } => {
                 out.push(Effect::Answer { thread, slot, answer: Answer::Failed(error) });
             }
+            #[cfg(test)]
             State::Compiling { priority, deadline } if self.plant == Plant::CompileTwice => {
                 self.record_wait(slot, Asker::Thread(thread))?;
                 let key = self.key(slot);
@@ -564,7 +572,11 @@ impl<'id, 'a> Parent<'id, 'a> {
         for slot in slots {
             let was = self.table.hooks()[slot.index()];
             let now = was.with(hooks, on);
-            if now == was || (now.is_none() && self.plant == Plant::OffKeepsHooks) {
+            #[cfg(test)]
+            let off_keeps_hooks = self.plant == Plant::OffKeepsHooks;
+            #[cfg(not(test))]
+            let off_keeps_hooks = false;
+            if now == was || (now.is_none() && off_keeps_hooks) {
                 continue;
             }
             self.table.hooks_mut()[slot.index()] = now;
@@ -633,8 +645,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         };
         match found {
             Some(found) => {
-                let optimized =
-                    found.optimized.filter(|it| usable_planted(it.inlined, &*self, self.plant).is_ok());
+                let optimized = found.optimized.filter(|it| self.is_usable(it.inlined));
                 let (tier, code) = match optimized {
                     Some(optimized) => (Tier::Optimized, optimized.code),
                     None => (Tier::Fast, found.fast),
@@ -720,7 +731,7 @@ impl<'id, 'a> Parent<'id, 'a> {
                     let function = self.instance(slot);
                     self.fail(slot, CompileError { function, slot, why }, out);
                 }
-                Ok(()) if left > 1 && self.plant != Plant::ReenterEarly => {
+                Ok(()) if left > 1 && !self.reenter_early() => {
                     self.set(slot, State::Blocked { priority, deadline, left: left - 1 });
                 }
                 Ok(()) => {
@@ -777,10 +788,31 @@ impl<'id, 'a> Parent<'id, 'a> {
         }
     }
 
+    #[cfg(test)]
+    fn is_usable(&self, inlined: &[Inlined]) -> bool {
+        usable_planted(inlined, self, self.plant).is_ok()
+    }
+
+    #[cfg(not(test))]
+    fn is_usable(&self, inlined: &[Inlined]) -> bool {
+        usable(inlined, self).is_ok()
+    }
+
+    #[cfg(test)]
+    fn reenter_early(&self) -> bool {
+        self.plant == Plant::ReenterEarly
+    }
+
+    #[cfg(not(test))]
+    fn reenter_early(&self) -> bool {
+        false
+    }
+
     fn fail(&mut self, slot: SlotId, error: CompileError, out: &mut AVec<'_, Effect>) {
         self.set(slot, State::Failed { error, compiling: None });
         out.push(Effect::Say(RunEvent::Failed { function: error.function }));
         self.answer(slot, Answer::Failed(error), out);
+        #[cfg(test)]
         if self.plant == Plant::StopOnFailure {
             out.push(Effect::Stop(error));
         }

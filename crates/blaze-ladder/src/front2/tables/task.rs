@@ -2001,7 +2001,6 @@ impl Drop for BodyWorldGuard<'_, '_, '_, '_> {
 /// scratch tables to `world_alloc` (`BODY_SCRATCH`); otherwise allocates everything in
 /// `world_alloc`.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn body_world<'v, 'n, 'w, 's>(
     view: Tables<'v, 'n>,
     sink: &dyn ReadSink,
@@ -2108,7 +2107,6 @@ fn body_world<'v, 'n, 'w, 's>(
 const _: () = assert!(core::mem::size_of::<blaze_own::Box<ProjectWorld<'static, Tables<'static, 'static>>, Alloc<'static>>>() == 2 * core::mem::size_of::<usize>());
 
 /// [`record_body_observed`] on one side of D161 step 3's seam (`asks`).
-#[allow(clippy::too_many_arguments)]
 fn record_body_as<'n, 'w>(
     tables: Tables<'_, 'n>,
     task: &Task,
@@ -3244,7 +3242,15 @@ pub fn body_diag() -> u16 {
             ));
         }
 
-        #[allow(clippy::type_complexity)]
+        type RunOneOut = (
+            ContentId,
+            bool,
+            u32,
+            blaze_own::Vec<TableRead, Alloc<'static>>,
+            blaze_own::Vec<ItemKey, Alloc<'static>>,
+            Option<blaze_own::Vec<u8, Alloc<'static>>>,
+        );
+
         fn run_one<'n>(
             records: &'n super::super::super::source::Records<'n>,
             impls: Option<&'n crate::front2::buckets::TableSet<'n>>,
@@ -3254,7 +3260,7 @@ pub fn body_diag() -> u16 {
             scratch: &mut blaze_mem::Frame,
             reuse: Option<&mut StretchStore<'n>>,
             shared_bindings: Option<&SharedBindingKeys>,
-        ) -> (ContentId, bool, u32, blaze_own::Vec<TableRead, Alloc<'static>>, blaze_own::Vec<ItemKey, Alloc<'static>>, Option<blaze_own::Vec<u8, Alloc<'static>>>) {
+        ) -> RunOneOut {
             let tables = Tables::new(TablesOpts { records, impls, lang_crates: &[CORE_AT], reads: unused });
             scratch.reset();
             let erased = blaze_own::Erased::new(&*scratch);
@@ -3502,7 +3508,8 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
             (impls, roots, incoherent)
         }
 
-        #[allow(clippy::type_complexity)]
+        type RunItemOut = (ContentId, bool, u32, blaze_own::Vec<TableRead, Alloc<'static>>);
+
         fn run_item<'n>(
             records: &'n super::super::super::source::Records<'n>,
             table_set: &'n crate::front2::buckets::TableSet<'n>,
@@ -3511,7 +3518,7 @@ pub fn body_inherent_and_all(b: Boxed) -> u8 {
             task: &Task,
             scratch: &mut blaze_mem::Frame,
             reuse: Option<&mut StretchStore<'n>>,
-        ) -> (ContentId, bool, u32, blaze_own::Vec<TableRead, Alloc<'static>>) {
+        ) -> RunItemOut {
             let tables = Tables::new(TablesOpts { records, impls: Some(table_set), lang_crates: &[CORE_AT], reads: unused });
             scratch.reset();
             let erased = blaze_own::Erased::new(&*scratch);

@@ -29,11 +29,11 @@ pub type RecipeRow = (tc::ItemKey, u32, Result<StateRecipe<Global>, Refusal>);
 /// the body's types as its check read them (`body.tys` with the store's table: exact_interior.rs
 /// does the same). A body with no async block asks nothing (no facts gathered: rule 77). Refused
 /// only when the body's type table does not read, as the check would have refused it.
-pub fn recipes_of<'n, S: NamesSource<'n>>(
+pub fn recipes_of<'n, S: NamesSource<'n>, A: core::alloc::Allocator>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
     done: &tc::Checked<'_>,
-    rows: &mut Vec<RecipeRow, Global>,
+    rows: &mut Vec<RecipeRow, A>,
     alloc: Alloc<'_>,
 ) -> Result<(), tc::CheckError> {
     if !body.typeck.exprs.iter().any(|e| matches!(e, tc::Expr::AsyncBlock { .. } | tc::Expr::Closure { is_async: true, .. })) {

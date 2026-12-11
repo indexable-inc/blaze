@@ -14,10 +14,11 @@
 //! A constant path end (`HALF_USIZE`, `u32::MAX`) is [`Why::ConstPath`] naming it until the
 //! constant evaluator has a world over front2's records.
 
-use std::alloc::Global;
 use std::format;
 use std::string::String;
 use std::vec::Vec;
+
+use blaze_own::Alloc;
 
 use blaze_zir::body::form as lf;
 use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
@@ -54,7 +55,7 @@ impl<'n, H: Heads, S: NamesSource<'n>> Builder<'_, H, S> {
         // a type macro writes anywhere else (a parameter's type, a field, an alias) is refused
         // by name; it is never looked up in `env.anon`, whose ids are the item view's, not
         // this expansion's (a type id carries no view: a lookup could match another type).
-        let mut impls: Vec<lf::TypeId, Global> = Vec::new_in(Global);
+        let mut impls: Vec<lf::TypeId, Alloc<'_>> = Vec::new_in(tys.alloc());
         x.impls(text, r, &mut impls)?;
         if !impls.is_empty() {
             return Err(Why::Unsupported("an `impl Trait` a type macro writes outside a fn's return type", r));

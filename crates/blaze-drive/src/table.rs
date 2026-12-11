@@ -174,6 +174,10 @@ impl<K: Hashed, V, A: Allocator + Clone> Table<K, V, A> {
 
     fn grow(&mut self) {
         let size = (self.ctrl.len() * 2).max(16);
+        let target_entries = (size * 3) / 4;
+        if self.entries.capacity() < target_entries {
+            self.entries.reserve(target_entries - self.entries.len());
+        }
         let mut ctrl = Vec::with_capacity_in(size, self.alloc.clone());
         ctrl.resize(size, EMPTY);
         let mut indices = Vec::with_capacity_in(size, self.alloc.clone());

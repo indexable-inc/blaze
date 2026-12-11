@@ -134,7 +134,6 @@ pub fn x_rungs(front2: &Path) -> Vec<String> {
 /// Every WHOLE std rung's directory name (`s<digit>-*`: std programs, run by the example
 /// runner's census when its prefix starts with `s`), sorted; a folder not whole yet is named on
 /// standard error and left out, as in [`x_rungs`].
-#[allow(dead_code)]
 pub fn std_rungs(front2: &Path) -> Vec<String> {
     let mut names = Vec::new();
     for entry in std::fs::read_dir(front2).expect("the ladder's front2 directory") {
