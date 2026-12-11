@@ -67,7 +67,8 @@ typedef enum MbMeErrorKind {
     MB_ME_ERR_ENV_MISSING,
     MB_ME_ERR_INCLUDE_MISSING,
     MB_ME_ERR_UNKNOWN_MACRO,
-    MB_ME_ERR_OOM
+    MB_ME_ERR_OOM,
+    MB_ME_ERR_COMPILE_ERROR
 } MbMeErrorKind;
 
 typedef struct MbMeError {
@@ -122,7 +123,7 @@ struct MbTokenTree {
 };
 
 /*
- * Pluggable callbacks for cfg!, env!/option_env!, include_str!/include_bytes!.
+ * Pluggable callbacks for cfg!, env!/option_env!, and include macros.
  */
 typedef bool (*MbCfgPredicateFn)(
     void *user_data,

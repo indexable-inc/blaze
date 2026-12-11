@@ -4388,25 +4388,110 @@ static bool lookup_env_val(
     return false;
 }
 
+static const char *resolve_include_path(MbMacroExpander *me, const char *path, size_t path_len) {
+    const char *slash = NULL;
+    size_t dir_len = 0u;
+    char *resolved;
+
+    if (path_len == 0u || memchr(path, '\0', path_len) != NULL) {
+        return NULL;
+    }
+    if (path[0] != '/' && me->file_name != NULL && me->file_name[0] != '<') {
+        slash = strrchr(me->file_name, '/');
+        if (slash != NULL) {
+            dir_len = (size_t)(slash - me->file_name) + 1u;
+        }
+    }
+    if (path_len >= SIZE_MAX - dir_len) {
+        return NULL;
+    }
+    resolved = (char *)pool_alloc(&me->pool, dir_len + path_len + 1u);
+    if (resolved != NULL) {
+        if (dir_len > 0u) {
+            memcpy(resolved, me->file_name, dir_len);
+        }
+        memcpy(resolved + dir_len, path, path_len);
+        resolved[dir_len + path_len] = '\0';
+    }
+    return resolved;
+}
+
+static bool read_include_file(MbMacroExpander *me, const char *path,
+                              const char **out_data, size_t *out_len) {
+    const size_t limit = 16u * 1024u * 1024u;
+    char block[4096];
+    MbBuf buf;
+    size_t n;
+    bool ok;
+    FILE *file = fopen(path, "rb");
+
+    if (file == NULL) {
+        return false;
+    }
+    buf_init(&buf);
+    while ((n = fread(block, 1u, sizeof(block), file)) != 0u) {
+        if (n > limit - buf.len) {
+            break;
+        }
+        buf_push_mem(&buf, block, n);
+        if (buf.oom) {
+            break;
+        }
+    }
+    ok = n == 0u && feof(file) && !ferror(file);
+    if (fclose(file) != 0) {
+        ok = false;
+    }
+    if (ok) {
+        *out_data = pool_dup_n(&me->pool, buf.data, buf.len);
+        *out_len = buf.len;
+        ok = *out_data != NULL;
+    }
+    buf_free(&buf);
+    return ok;
+}
+
 static bool lookup_include_data(
     MbMacroExpander *me,
     const char *path,
     size_t path_len,
     const char **out_data,
-    size_t *out_len
+    size_t *out_len,
+    const char **out_path
 ) {
     size_t i;
     for (i = 0u; i < me->vfile_count; i += 1u) {
         if (str_eq_n(me->vfiles[i].key, me->vfiles[i].key_len, path, path_len)) {
             *out_data = me->vfiles[i].val;
             *out_len = me->vfiles[i].val_len;
-            return true;
+            goto provided;
         }
     }
     if (me->include_fn != NULL) {
-        return me->include_fn(me->include_ud, me->file_name, path, path_len, out_data, out_len);
+        if (me->include_fn(me->include_ud, me->file_name, path, path_len, out_data, out_len)) {
+            goto provided;
+        }
+        return false;
     }
-    return false;
+    if (me->file_name == NULL || me->file_name[0] == '\0' || me->file_name[0] == '<') {
+        return false;
+    }
+    {
+        const char *resolved = resolve_include_path(me, path, path_len);
+        if (resolved == NULL || !read_include_file(me, resolved, out_data, out_len)) {
+            return false;
+        }
+        if (out_path != NULL) {
+            *out_path = resolved;
+        }
+    }
+    return true;
+
+provided:
+    if (out_path != NULL) {
+        *out_path = resolve_include_path(me, path, path_len);
+    }
+    return true;
 }
 
 /* Format numeric literal for concat!(...) (strips type suffix & underscores; converts radix). */
@@ -4476,6 +4561,103 @@ static void concat_push_number(MbBuf *b, const MbTok *tok) {
         }
         buf_push_u64(b, val);
     }
+}
+
+static bool concat_push_byte(MbBuf *buf, const MbTok *tok) {
+    size_t i = 0u;
+    unsigned int base = 10u;
+    unsigned int value = 0u;
+    bool has_digit = false;
+
+    if (tok->kind == MB_TOK_CHAR && (tok->flags & MB_TOK_FLAG_BYTE) != 0u &&
+        tok->str_val_len == 1u) {
+        buf_push_char(buf, tok->str_val[0]);
+        return true;
+    }
+    if (tok->kind != MB_TOK_INT || (tok->flags & MB_TOK_FLAG_FLOAT) != 0u) {
+        return false;
+    }
+    if (tok->text_len >= 2u && tok->text[0] == '0') {
+        switch (tok->text[1]) {
+            case 'x': case 'X': base = 16u; i = 2u; break;
+            case 'o': case 'O': base = 8u; i = 2u; break;
+            case 'b': case 'B': base = 2u; i = 2u; break;
+            default: break;
+        }
+    }
+    for (; i < tok->text_len; i += 1u) {
+        int digit = ch_hex_val((unsigned char)tok->text[i]);
+        if (tok->text[i] == '_') {
+            continue;
+        }
+        if (digit < 0 || (unsigned int)digit >= base) {
+            break;
+        }
+        has_digit = true;
+        value = value * base + (unsigned int)digit;
+        if (value > 255u) {
+            return false;
+        }
+    }
+    if (!has_digit || (i != tok->text_len &&
+                       !str_eq_cstr(tok->text + i, tok->text_len - i, "u8"))) {
+        return false;
+    }
+    buf_push_char(buf, (char)(unsigned char)value);
+    return true;
+}
+
+static bool concat_push_byte_arg(MbBuf *buf, const MbTok *toks, size_t start, size_t end) {
+    size_t i;
+    if (start == end) {
+        return false;
+    }
+    if (end - start == 1u) {
+        if (toks[start].kind == MB_TOK_BYTE_STRING) {
+            buf_push_mem(buf, toks[start].str_val, toks[start].str_val_len);
+            return true;
+        }
+        return concat_push_byte(buf, &toks[start]);
+    }
+    if (toks[start].kind != MB_TOK_LBRACKET || toks[start].match_idx != end - 1u) {
+        return false;
+    }
+    for (i = start + 1u; i < end - 1u; i += 1u) {
+        if (!concat_push_byte(buf, &toks[i])) {
+            return false;
+        }
+        i += 1u;
+        if (i < end - 1u && toks[i].kind != MB_TOK_COMMA) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool format_offset_field(MbBuf *buf, const MbTok *toks, size_t start, size_t end) {
+    size_t i;
+    bool want_field = true;
+    for (i = start; i < end; i += 1u) {
+        const MbTok *tok = &toks[i];
+        size_t skip = 0u;
+        if (want_field && tok->kind == MB_TOK_IDENT) {
+            skip = (tok->flags & MB_TOK_FLAG_RAW) != 0u ? 2u : 0u;
+        } else if (want_field && tok->kind == MB_TOK_INT) {
+            size_t j;
+            /* The lexer can combine two adjacent tuple indices as a float token. */
+            for (j = 0u; j < tok->text_len; j += 1u) {
+                if (!ch_is_digit((unsigned char)tok->text[j]) &&
+                    !(tok->text[j] == '.' && j + 1u < tok->text_len)) {
+                    return false;
+                }
+            }
+        } else if (want_field || tok->kind != MB_TOK_DOT) {
+            return false;
+        }
+        buf_push_mem(buf, tok->text + skip, tok->text_len - skip);
+        want_field = !want_field;
+    }
+    return !want_field;
 }
 
 static int clamp_fmt_len(size_t n) {
@@ -4918,6 +5100,10 @@ typedef enum MbBuiltinKind {
     MB_BI_OPTION_ENV,
     MB_BI_INCLUDE_STR,
     MB_BI_INCLUDE_BYTES,
+    MB_BI_INCLUDE,
+    MB_BI_OFFSET_OF,
+    MB_BI_COMPILE_ERROR,
+    MB_BI_CONCAT_BYTES,
     MB_BI_LINE,
     MB_BI_COLUMN,
     MB_BI_FILE,
@@ -4947,6 +5133,10 @@ static MbBuiltinKind classify_builtin(const char *name, size_t len) {
     if (str_eq_cstr(name, len, "option_env"))      { return MB_BI_OPTION_ENV; }
     if (str_eq_cstr(name, len, "include_str"))     { return MB_BI_INCLUDE_STR; }
     if (str_eq_cstr(name, len, "include_bytes"))   { return MB_BI_INCLUDE_BYTES; }
+    if (str_eq_cstr(name, len, "include"))         { return MB_BI_INCLUDE; }
+    if (str_eq_cstr(name, len, "offset_of"))       { return MB_BI_OFFSET_OF; }
+    if (str_eq_cstr(name, len, "compile_error"))   { return MB_BI_COMPILE_ERROR; }
+    if (str_eq_cstr(name, len, "concat_bytes"))    { return MB_BI_CONCAT_BYTES; }
     if (str_eq_cstr(name, len, "line"))            { return MB_BI_LINE; }
     if (str_eq_cstr(name, len, "column"))          { return MB_BI_COLUMN; }
     if (str_eq_cstr(name, len, "file"))            { return MB_BI_FILE; }
@@ -5257,7 +5447,8 @@ static bool expand_builtin(
             return true;
         }
 
-        case MB_BI_CONCAT: {
+        case MB_BI_CONCAT:
+        case MB_BI_CONCAT_BYTES: {
             MbTokStream exp_args;
             MbArgSlice *slices = NULL;
             size_t sc = 0u;
@@ -5280,11 +5471,16 @@ static bool expand_builtin(
             for (i = 0u; i < sc; i += 1u) {
                 size_t ss = slices[i].start;
                 size_t se = slices[i].end;
-                if (se == ss) {
+                if (bi == MB_BI_CONCAT_BYTES) {
+                    if (!concat_push_byte_arg(&acc, exp_args.items, ss, se)) {
+                        err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
+                                "concat_bytes! expects byte literals, byte strings, or byte arrays");
+                        goto concat_done;
+                    }
+                } else if (se == ss) {
                     continue;
-                }
-                if (se - ss == 2u && exp_args.items[ss].kind == MB_TOK_MINUS &&
-                    exp_args.items[ss + 1u].kind == MB_TOK_INT) {
+                } else if (se - ss == 2u && exp_args.items[ss].kind == MB_TOK_MINUS &&
+                           exp_args.items[ss + 1u].kind == MB_TOK_INT) {
                     buf_push_char(&acc, '-');
                     concat_push_number(&acc, &exp_args.items[ss + 1u]);
                 } else if (se - ss == 1u) {
@@ -5313,7 +5509,8 @@ static bool expand_builtin(
                     goto concat_done;
                 }
             }
-            ok = stream_push_str_lit(out, acc.data != NULL ? acc.data : "", acc.len, false, call_span, call_scope);
+            ok = stream_push_str_lit(out, acc.data != NULL ? acc.data : "", acc.len,
+                                     bi == MB_BI_CONCAT_BYTES, call_span, call_scope);
             if (!ok) {
                 err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
             }
@@ -5402,15 +5599,21 @@ static bool expand_builtin(
         }
 
         case MB_BI_INCLUDE_STR:
-        case MB_BI_INCLUDE_BYTES: {
+        case MB_BI_INCLUDE_BYTES:
+        case MB_BI_INCLUDE:
+        case MB_BI_COMPILE_ERROR: {
             MbTokStream exp_args;
             MbArgSlice *slices = NULL;
             size_t sc = 0u;
             const char *path;
             size_t path_len;
             const char *data = NULL;
+            const char *included_path = NULL;
             size_t data_len = 0u;
             bool ok = false;
+            const char *name = bi == MB_BI_INCLUDE_STR ? "include_str" :
+                               bi == MB_BI_INCLUDE_BYTES ? "include_bytes" :
+                               bi == MB_BI_INCLUDE ? "include" : "compile_error";
 
             mb_tok_stream_init(&exp_args);
             if (!expand_slice(me, args, arg_len, &exp_args, depth + 1u)) {
@@ -5426,16 +5629,35 @@ static bool expand_builtin(
             if (sc != 1u || slices[0].end - slices[0].start != 1u ||
                 exp_args.items[slices[0].start].kind != MB_TOK_STRING) {
                 err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
-                        "%s! expects a single string literal path",
-                        bi == MB_BI_INCLUDE_STR ? "include_str" : "include_bytes");
+                        "%s! expects a single string literal%s", name,
+                        bi == MB_BI_COMPILE_ERROR ? "" : " path");
                 goto inc_done;
             }
             path = exp_args.items[slices[0].start].str_val;
             path_len = exp_args.items[slices[0].start].str_val_len;
-            if (!lookup_include_data(me, path, path_len, &data, &data_len)) {
+            if (bi == MB_BI_COMPILE_ERROR) {
+                err_set(&me->last_error, MB_ME_ERR_COMPILE_ERROR, call_span, "%s", path);
+                goto inc_done;
+            }
+            if (!lookup_include_data(me, path, path_len, &data, &data_len,
+                                     bi == MB_BI_INCLUDE ? &included_path : NULL)) {
                 err_set(&me->last_error, MB_ME_ERR_INCLUDE_MISSING, call_span,
                         "couldn't read `%.*s`: file not registered or found",
-                        (int)path_len, path != NULL ? path : "");
+                        clamp_fmt_len(path_len), path);
+                goto inc_done;
+            }
+            if (bi == MB_BI_INCLUDE) {
+                MbTokStream included;
+                const char *saved_file_name = me->file_name;
+                if (!mb_tok_stream_lex(data, data_len, &included, &me->last_error)) {
+                    goto inc_done;
+                }
+                if (included_path != NULL) {
+                    me->file_name = included_path;
+                }
+                ok = expand_slice(me, included.items, included.len, out, depth + 1u);
+                me->file_name = saved_file_name;
+                mb_tok_stream_free(&included);
                 goto inc_done;
             }
             ok = stream_push_str_lit(out, data != NULL ? data : "", data_len,
@@ -5445,6 +5667,48 @@ static bool expand_builtin(
             }
         inc_done:
             free(slices);
+            mb_tok_stream_free(&exp_args);
+            return ok;
+        }
+
+        case MB_BI_OFFSET_OF: {
+            MbTokStream exp_args;
+            MbBuf field;
+            size_t comma;
+            size_t end;
+            bool ok = false;
+
+            mb_tok_stream_init(&exp_args);
+            buf_init(&field);
+            if (!expand_slice(me, args, arg_len, &exp_args, depth + 1u) ||
+                !mb_tok_stream_link_delims(&exp_args, &me->last_error)) {
+                goto offset_done;
+            }
+            end = exp_args.len;
+            if (end > 0u && exp_args.items[end - 1u].kind == MB_TOK_COMMA) {
+                end -= 1u;
+            }
+            if (!match_frag_ty_rec(exp_args.items, 0u, end, &comma, 0u) ||
+                comma >= end || exp_args.items[comma].kind != MB_TOK_COMMA ||
+                !format_offset_field(&field, exp_args.items, comma + 1u, end)) {
+                err_set(&me->last_error, MB_ME_ERR_BUILTIN_ARGS, call_span,
+                        "offset_of! expects a type and a field path");
+                goto offset_done;
+            }
+            ok = !field.oom &&
+                 stream_push_syn_cstr(out, MB_TOK_IDENT, "__mb_offset_of", call_span, call_scope) &&
+                 stream_push_syn_cstr(out, MB_TOK_COLONCOLON, "::", call_span, call_scope) &&
+                 stream_push_syn_cstr(out, MB_TOK_LT, "<", call_span, call_scope) &&
+                 push_tokens_slice(out, exp_args.items, 0u, comma) &&
+                 stream_push_syn_cstr(out, MB_TOK_GT, ">", call_span, call_scope) &&
+                 stream_push_syn_cstr(out, MB_TOK_LPAREN, "(", call_span, call_scope) &&
+                 stream_push_str_lit(out, field.data, field.len, false, call_span, call_scope) &&
+                 stream_push_syn_cstr(out, MB_TOK_RPAREN, ")", call_span, call_scope);
+            if (!ok) {
+                err_set(&me->last_error, MB_ME_ERR_OOM, call_span, "out of memory");
+            }
+        offset_done:
+            buf_free(&field);
             mb_tok_stream_free(&exp_args);
             return ok;
         }
