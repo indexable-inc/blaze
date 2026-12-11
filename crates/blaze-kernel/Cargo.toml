@@ -1,0 +1,26 @@
+[package]
+name = "blaze-kernel"
+description = "Public narrow-waist universal proof kernel for Blaze: 5-kind content-addressed SoA graph, linear-time QTT + congruence + arithmetic + MemSafetyProof kernel, open ProofProducer seam, egglog e-graph/Horn-clause engine, non-monotonic linear resource/frame solver, interval arithmetic oracle, and 4 pluggable library games (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`)"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-blake3.workspace = true
+blaze-hash.workspace = true
+blaze-own.workspace = true
+blaze-qtt.workspace = true
+
+[dev-dependencies]
+blaze-own = { workspace = true, features = ["testing"] }
+
+[lints]
+workspace = true

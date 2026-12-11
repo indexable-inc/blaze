@@ -433,6 +433,7 @@ blaze-int = { path = "crates/blaze-int" }
 blaze-item-merkle = { path = "crates/blaze-item-merkle" }
 blaze-js = { path = "crates/blaze-js" }
 blaze-json = { path = "crates/blaze-json" }
+blaze-kernel = { path = "crates/blaze-kernel" }
 blaze-keyed = { path = "crates/blaze-keyed" }
 blaze-kit = { path = "crates/blaze-kit" }
 blaze-ladder = { path = "crates/blaze-ladder" }
