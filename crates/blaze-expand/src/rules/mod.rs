@@ -30,7 +30,7 @@ mod matcher;
 pub(crate) use input::{consumed, words_of};
 mod transcribe;
 
-use blaze_mem::frame::Frame;
+use crate::frame::{Frame, Tag, task};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::{Guarded, guard};
@@ -425,7 +425,7 @@ pub(crate) fn compile<'d>(def: &'d MacroDefinition<'d>) -> Result<Program<'d>, E
         def: def.content(),
         call: None,
     };
-    blaze_mem::frame::task(blaze_mem::Tag::Expand, |frame| {
+    task(Tag::Expand, |frame| {
         let defs = Def::of(def);
         let body_close = closes(body, frame);
         let params_close = def.params().map(|params| closes(params, frame));
@@ -1449,7 +1449,7 @@ pub(crate) fn expand(
         def: content,
         call: Some(call_key(out.def, out.call)),
     };
-    let result = blaze_mem::frame::task(blaze_mem::Tag::Expand, |frame| {
+    let result = task(Tag::Expand, |frame| {
         let mut engine = Engine::new_in(program, def, frame);
         engine.run(style, out)
     });

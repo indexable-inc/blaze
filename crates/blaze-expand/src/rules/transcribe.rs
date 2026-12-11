@@ -1,7 +1,7 @@
 //! The transcriber: an arm's template operations run on an explicit stack, each token written
 //! straight into the expansion with its origin, its context made once per source context.
 
-use blaze_mem::frame::Frame;
+use crate::frame::Frame;
 use blaze_own::{Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use parser::SyntaxKind;

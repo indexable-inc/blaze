@@ -14,7 +14,7 @@
 //! blob fails `a_text_file_whose_blob_has_crlf_is_compared_raw`; never converting fails
 //! `a_crlf_text_file_whose_blob_is_lf_is_clean`.
 
-use blaze_git_fetch::{Kind, Oid};
+use blaze_git_fetch::{Kind, Oid, oid_of};
 use blaze_own::{AString, AVec, Alloc};
 use crate::git::{FileKind, FileStat, GitFiles, Refused};
 use crate::git_attributes::{Attribute, AttributesFile, TextStats, sets_text_auto, text_stats};
@@ -72,7 +72,7 @@ impl<'a> Served<'a> {
             for field in [NODE_TIME as u32, 0, NODE_TIME as u32, 0, 0, at as u32 + 1, 0o100644, 0, 0, node.work.len() as u32] {
                 index.extend_from_slice(&field.to_be_bytes());
             }
-            index.extend_from_slice(&Oid::of(Kind::Blob, node.blob).0);
+            index.extend_from_slice(&oid_of(Kind::Blob, node.blob).0);
             index.extend_from_slice(&(node.path.len() as u16).to_be_bytes());
             index.extend_from_slice(node.path.as_bytes());
             let length = index.len() - start;
@@ -93,7 +93,7 @@ impl<'a> Served<'a> {
 
 /// Whether `rel` is the loose object file of `blob` (`.git/objects/<2 hex>/<38 hex>`).
 fn is_loose_of(rel: &str, blob: &[u8]) -> bool {
-    let hex = Oid::of(Kind::Blob, blob).hex();
+    let hex = oid_of(Kind::Blob, blob).hex();
     let Some(rest) = rel.strip_prefix(".git/objects/") else { return false };
     let rest = rest.as_bytes();
     rest.len() == 41 && rest[..2] == hex[..2] && rest[2] == b'/' && rest[3..] == hex[2..]

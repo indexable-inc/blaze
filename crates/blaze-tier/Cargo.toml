@@ -22,7 +22,7 @@ blaze-code.workspace = true
 blaze-own.workspace = true
 # The domain-separated BLAKE3 `Hasher`: the digest that ends every `bzcode03` record. By path,
 # as blaze-code takes it: the workspace entry turns on its `serde` adapter.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 
 [dev-dependencies]
 blaze-own = { workspace = true, features = ["std", "testing"] }

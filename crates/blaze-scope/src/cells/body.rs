@@ -99,11 +99,13 @@ impl<'a> Outside<&'a str> for FinishedScopes<'_, 'a> {
 /// The crate's finished scopes as a body solve's tree source ([`Outside`]): every module of the
 /// crate answered from its persisted [`crate::names_record::NamesRecord`] in place (D189 Step 2),
 /// each module the solve read noted.
+#[cfg(feature = "records")]
 pub(crate) struct RecordFinishedScopes<'a> {
     record: crate::names_record::NamesRecord<'a>,
     read: RefCell<AVec<'a, ItemKey>>,
 }
 
+#[cfg(feature = "records")]
 impl<'a> RecordFinishedScopes<'a> {
     pub(crate) fn new(record: crate::names_record::NamesRecord<'a>, alloc: Alloc<'a>) -> RecordFinishedScopes<'a> {
         RecordFinishedScopes { record, read: RefCell::new(AVec::new_in(alloc)) }
@@ -118,6 +120,7 @@ impl<'a> RecordFinishedScopes<'a> {
     }
 }
 
+#[cfg(feature = "records")]
 impl<'a> Outside<&'a str> for RecordFinishedScopes<'a> {
     fn fill(&self, key: ItemKey, into: &mut Filled<'_, &'a str>) -> Result<Option<ContentId>, MemberRefusal> {
         let Some(view) = self.record.scope(key) else { return Ok(None) };

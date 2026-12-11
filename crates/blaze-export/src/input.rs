@@ -4,7 +4,21 @@
 //! store) and the export keeps nothing.
 
 use blaze_code::record::{Symbol, Target};
-use blaze_native::image::Image;
+#[cfg(feature = "native")]
+pub use blaze_native::image::Image;
+
+/// Uninhabited, zero-size native input when native image support is disabled.
+/// Retains `RecordsProgramIn { natives: None, .. }` for bootstrap callers.
+#[cfg(not(feature = "native"))]
+#[derive(Clone, Copy)]
+pub struct Image<'r> {
+    never: core::convert::Infallible,
+    marker: core::marker::PhantomData<&'r ()>,
+}
+
+/// Native writer input is uninhabited without the `native` feature.
+#[cfg(not(feature = "native"))]
+pub type NoNative<'r> = Image<'r>;
 use blaze_tier::record::RecordView;
 
 /// The tier a function's record was made at. The frame (bottom.md, section 11) says an export is

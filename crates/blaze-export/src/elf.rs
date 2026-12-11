@@ -19,8 +19,11 @@
 //! unversioned reference binds to glibc's default version of the name; a one-bucket SysV hash
 //! with every chain empty is a valid table for an executable that exports nothing.
 
+#[cfg(feature = "native")]
 use blaze_code::record::Symbol;
+#[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
+#[cfg(feature = "native")]
 use blaze_native::image::{Image, Region};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::{String, Vec};
@@ -30,7 +33,10 @@ use crate::eh_out::EhSections;
 use crate::error::ExportError;
 use crate::input::{DEFAULT_PRODUCER, ElfLinkMode, Platform};
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+#[cfg(feature = "native")]
 use crate::native_merge::{ElfRelaKind, MergeError, MergedElf};
+#[cfg(not(feature = "native"))]
+use crate::input::NoNative as MergedElf;
 use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, SequentialExportRunner, VecImageSink,
     resize_zero, usize_to_u64,
@@ -74,6 +80,7 @@ impl ElfArch {
         }
     }
 
+    #[cfg(feature = "native")]
     pub const fn of_native(platform: NativePlatform) -> Self {
         match platform {
             NativePlatform::LinuxX86_64 => Self::X86_64,
@@ -330,12 +337,6 @@ pub fn plan_for_arch_with_mode(
     Plan { page: arch.page(), text_at: TEXT_AT, const_head: dyn_count * 16 }
 }
 
-/// Computes the thread-pointer-relative byte offset of Rust's 8-byte `ROOT` pointer in the
-/// executable's single `PT_TLS` segment (AArch64 Variant I).
-pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeError> {
-    tls_root_offset_for(ElfArch::Aarch64, natives)
-}
-
 /// Computes the thread-pointer-relative byte offset of Rust's 8-byte `ROOT` pointer for `arch`:
 ///
 /// - AArch64 (ELF TLS Variant I): positive offset `align + up(c_memsz, 8)` from `tpidr_el0`
@@ -343,6 +344,7 @@ pub(crate) fn tls_root_offset(natives: Option<&Image<'_>>) -> Result<u64, MergeE
 /// - x86-64 (ELF TLS Variant II): negative offset from `%fs:0`: the static TLS block occupies
 ///   `[tp - align_up(total_memsz, align), tp)` where `ROOT` sits at `up(c_memsz, 8)` within it
 ///   (`-16` without native C TLS).
+#[cfg(feature = "native")]
 pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) -> Result<u64, MergeError> {
     let (c_memsz, align) = match natives {
         None => (0u64, TLS_ROOT_ALIGN),
@@ -367,12 +369,21 @@ pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) ->
             }
         }
     };
+    Ok(tls_root_offset_for_template(arch, c_memsz, align))
+}
+
+#[cfg(not(feature = "native"))]
+pub(crate) fn tls_root_offset_without_native(arch: ElfArch) -> u64 {
+    tls_root_offset_for_template(arch, 0, TLS_ROOT_ALIGN)
+}
+
+fn tls_root_offset_for_template(arch: ElfArch, c_memsz: u64, align: u64) -> u64 {
     let root_in_block = up(c_memsz, 8);
     match arch {
-        ElfArch::Aarch64 => Ok(align + root_in_block),
+        ElfArch::Aarch64 => align + root_in_block,
         ElfArch::X86_64 => {
             let total = up(root_in_block + TLS_ROOT_MEMSZ, align);
-            Ok(0u64.wrapping_sub(total).wrapping_add(root_in_block))
+            0u64.wrapping_sub(total).wrapping_add(root_in_block)
         }
     }
 }
@@ -428,13 +439,14 @@ pub fn write_for(
     out: &mut Vec<u8>,
 ) -> Result<[u8; 16], ExportError> using alloc: Alloc<'_> {
     let mut times = ExportLinkTimes::default();
-    write_native_with_producer_for_par(arch, laid, eh, None, DEFAULT_PRODUCER, seed, out, &SequentialExportRunner, &mut times)
+    write_image_par(arch, laid, None, eh, None, DEFAULT_PRODUCER, ElfKind::Executable(ElfLinkMode::DynamicGlibc), seed, out, &SequentialExportRunner, &mut times)
 }
 
 /// [`write`] with an optional merged native C image ([`MergedElf`]): its `r-x` and `rw-` loads
 /// follow the program's loads, its `DT_NEEDED` sonames follow `libc.so.6`, its `Inits` become
 /// `DT_INIT_ARRAY`/`DT_INIT_ARRAYSZ`, its relocations join `.rela.dyn`, and its C TLS template
 /// coexists with Rust `Space::Tls` in the executable's single `PT_TLS`.
+#[cfg(feature = "native")]
 pub fn write_native(
     laid: &Laid<'_, '_>,
     eh: &EhSections,
@@ -449,6 +461,7 @@ pub fn write_native(
 /// Parallel [`write_native`]: pre-allocates `out` to exact final length, copies `__text` in
 /// parallel via `runner`, and records sub-phase durations into `times` (bit-for-bit identical to
 /// [`write_native`], Rule 25).
+#[cfg(feature = "native")]
 pub fn write_native_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
     eh: &EhSections,
@@ -462,6 +475,7 @@ pub fn write_native_par<R: ExportRunner>(
 }
 
 /// Parallel [`write_native_par`] with an explicit compiler provenance string (`.comment`) for AArch64.
+#[cfg(feature = "native")]
 pub fn write_native_with_producer_par<R: ExportRunner>(
     laid: &Laid<'_, '_>,
     eh: &EhSections,
@@ -501,6 +515,7 @@ pub fn write_for_with_mode(
 }
 
 /// Parallel [`write_native_par`] for architecture `arch` with an explicit compiler provenance string.
+#[cfg(feature = "native")]
 pub fn write_native_with_producer_for_par<R: ExportRunner>(
     arch: ElfArch,
     laid: &Laid<'_, '_>,
@@ -690,13 +705,17 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let rel_relative = reloc_arch.rel_relative();
     let rel_glob_dat = reloc_arch.rel_glob_dat();
     let rel_abs64 = reloc_arch.rel_abs64();
+    #[cfg(feature = "native")]
     let rel_tls_tprel = reloc_arch.rel_tls_tprel();
+    #[cfg(feature = "native")]
     let rel_tlsdesc = reloc_arch.rel_tlsdesc();
     let t_write = runner.now_ns();
     if producer.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "producer string" });
     }
     let is_dylib = matches!(kind, ElfKind::Dylib { .. });
+    #[cfg(not(feature = "native"))]
+    let _ = native;
     let is_static_pie = matches!(kind, ElfKind::Executable(ElfLinkMode::StaticPie));
     let has_interp = matches!(kind, ElfKind::Executable(ElfLinkMode::DynamicGlibc));
     let exports: &[ElfExport<'_>] = match kind {
@@ -707,6 +726,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // `__dso_handle` (vaddr 0) and `__start_<sec>`/`__stop_<sec>` (`linkme` distributed slices) —
     // become `R_AARCH64_RELATIVE` / `R_X86_64_RELATIVE` and leave `.dynsym`.
     let direct = |import: u32| -> Option<u64> {
+        #[cfg(feature = "native")]
         if let Some(at) = native.and_then(|m| {
             m.direct
                 .binary_search_by_key(&import, |&(row, _)| row)
@@ -741,6 +761,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             };
             return Err(ExportError::static_pie_unresolved(import.symbol, import.name.as_bytes()));
         }
+        #[cfg(feature = "native")]
         if let Some(m) = native {
             if let Some(lib) = m.libraries.first() {
                 return Err(ExportError::static_pie_dynamic_library(lib.as_str().as_bytes()));
@@ -769,10 +790,17 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if !laid.data.is_empty() {
         file_end = laid.data_at + up(data_len, page);
     }
+    #[cfg(feature = "native")]
     let mut vm_end = laid.end;
+    #[cfg(not(feature = "native"))]
+    let vm_end = laid.end;
+    #[cfg(feature = "native")]
     let mut native_file = 0u64;
+    #[cfg(feature = "native")]
     let mut native_code_len = 0u64;
+    #[cfg(feature = "native")]
     let mut native_data_filesz = 0u64;
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         native_file = up(file_end, page);
         native_code_len = m.data_at - m.text_at;
@@ -787,7 +815,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     // and optional aligned `.tdata`; in `StaticPie`, ONLY `.rela.dyn` (`R_*_RELATIVE` entries) and
     // optional aligned `.tdata` (zero dynamic symbol/string/hash tables).
     let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
+    #[cfg(feature = "native")]
     let mut extra_needed = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
+    #[cfg(not(feature = "native"))]
+    let extra_needed: &[u32] = &[];
     let mut dynsym_at = 0u64;
     let mut dynstr_at = 0u64;
     let mut dynstr_len = 0u64;
@@ -796,6 +827,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut needed_libm = 0u32;
     let mut needed_libgcc_s = 0u32;
     let mut soname_at = None;
+    #[cfg(feature = "native")]
     let native_sym_base = 1u64 + u64_of(kept.len(), "ELF symbol count")?;
     if !is_static_pie {
         dynsym_at = 0;
@@ -820,6 +852,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 Some(off)
             }
         };
+        #[cfg(feature = "native")]
         if let Some(m) = native {
             for lib in m.libraries.iter() {
                 extra_needed.push(u32_of(dynstr.len(), "DT_STRTAB offset")?);
@@ -843,6 +876,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             dynstr.extend_from_slice(import.name.as_bytes());
             dynstr.push(0);
         }
+        #[cfg(feature = "native")]
         if let Some(m) = native {
             for imp in m.imports.iter() {
                 let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
@@ -856,7 +890,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 dynstr.push(0);
             }
         }
+        #[cfg(feature = "native")]
         let export_sym_base = 1usize + kept.len() + native.map_or(0, |m| m.imports.len());
+        #[cfg(not(feature = "native"))]
+        let export_sym_base = 1usize + kept.len();
         for exp in exports {
             let sym_kind = if exp.is_func { STT_FUNC } else { STT_OBJECT };
             bytes::u32(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?);
@@ -909,8 +946,14 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let prog_fixups = laid.fixups.as_slice();
     let direct_of_slice = direct_of.as_slice();
     let row_of_slice = row_of.as_slice();
+    #[cfg(feature = "native")]
     let native_rel_len = native.map_or(0, |m| m.relative.len());
+    #[cfg(not(feature = "native"))]
+    let native_rel_len = 0;
+    #[cfg(feature = "native")]
     let native_other_len = native.map_or(0, |m| m.other.len());
+    #[cfg(not(feature = "native"))]
+    let native_other_len = 0;
     // Parallel 2-pass `.rela.dyn` emission: count relative & bind fixups per block, pre-size `meta`
     // once, then write 24-byte `Elf64_Rela` entries into disjoint slices in parallel via `runner`.
     const RELA_BLOCK: usize = 512;
@@ -1031,7 +1074,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         }
         meta_off + rela_at + usize_to_u64(first_rela)
     };
-    let mut cur_rela = rela_start_usize + prog_rel_total * 24;
+    let cur_rela = rela_start_usize + prog_rel_total * 24;
+    #[cfg(feature = "native")]
+    let mut cur_rela = cur_rela;
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         for &(at, target) in m.relative.iter() {
             if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
@@ -1083,8 +1129,10 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         for res in done.iter().copied().flatten() {
             res?;
         }
-        cur_rela += bind_bytes;
+        #[cfg(feature = "native")]
+        { cur_rela += bind_bytes; }
     }
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         for r in m.other.iter() {
             if let Some(cell) = meta.get_mut(cur_rela..cur_rela + 24) {
@@ -1113,7 +1161,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
 
     // Single `PT_TLS` combining optional native C TLS (`[0, c_memsz)`) and optional Rust
     // `Space::Tls` 8-byte zero-initialized `ROOT` at `up(c_memsz, 8)`.
-    let tls_phdr = match (laid.has_tls, native.and_then(|m| m.tls.map(|t| (m, t)))) {
+    #[cfg(feature = "native")]
+    let native_tls = native.and_then(|m| m.tls.map(|t| (m, t)));
+    #[cfg(not(feature = "native"))]
+    let native_tls: Option<core::convert::Infallible> = None;
+    let tls_phdr = match (laid.has_tls, native_tls) {
         (false, None) => None,
         (true, None) => Some(TlsPhdr {
             offset: laid.data_at,
@@ -1122,6 +1174,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             memsz: TLS_ROOT_MEMSZ,
             align: TLS_ROOT_ALIGN,
         }),
+        #[cfg(not(feature = "native"))]
+        (_, Some(never)) => match never {},
+        #[cfg(feature = "native")]
         (has_rust_tls, Some((m, c_tls))) => {
             let align = if has_rust_tls { c_tls.align.max(TLS_ROOT_ALIGN) } else { c_tls.align };
             let memsz = if has_rust_tls { up(c_tls.memsz, 8) + TLS_ROOT_MEMSZ } else { c_tls.memsz };
@@ -1189,9 +1244,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::with_capacity(18 + extra_needed.len()), move |v| v.drop_with(alloc));
     let elf_inits = match laid.inits {
         Some((vaddr, len)) => Some((vaddr, len)),
+        #[cfg(feature = "native")]
         None => native.and_then(|m| m.inits).map(|i| (i.vaddr, i.len)),
+        #[cfg(not(feature = "native"))]
+        None => None,
     };
-    let dt_flags = if native.is_some_and(|m| m.static_tls) || (is_dylib && laid.has_tls) {
+    #[cfg(feature = "native")]
+    let has_native_static_tls = native.is_some_and(|m| m.static_tls);
+    #[cfg(not(feature = "native"))]
+    let has_native_static_tls = false;
+    let dt_flags = if has_native_static_tls || (is_dylib && laid.has_tls) {
         DF_BIND_NOW | DF_STATIC_TLS
     } else {
         DF_BIND_NOW
@@ -1257,12 +1319,16 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut header = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
     let out = &mut *header;
     out.extend_from_slice(&ELF_IDENT);
+    #[cfg(feature = "native")]
     let has_native_text = native.is_some() && native_code_len > 0;
+    #[cfg(feature = "native")]
     let native_missing = match (native.is_some(), has_native_text) {
         (true, true) => 0u64,
         (true, false) => 1u64,
         (false, _) => 2u64,
     };
+    #[cfg(not(feature = "native"))]
+    let native_missing = 2;
     let phnum = MAX_PHDRS
         - u64::from(!has_interp)
         - u64::from(!has_data)
@@ -1300,6 +1366,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     if has_data {
         phdr(out, PT_LOAD, PF_R | PF_W, laid.data_at, laid.data_at, data_len, laid.end - laid.data_at, page);
     }
+    #[cfg(feature = "native")]
     if let Some(m) = native {
         if has_native_text {
             phdr(out, PT_LOAD, PF_R | PF_X, native_file, m.text_at, native_code_len, native_code_len, page);
@@ -1420,6 +1487,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
             entry[8..].copy_from_slice(&value.to_le_bytes());
             out.copy(at, &entry, runner)?;
         }
+        #[cfg(feature = "native")]
         if let Some(m) = native {
             out.copy(native_file, m.bytes, runner)?;
             // RELA addends are in Elf64_Rela, so the file cells start at zero.

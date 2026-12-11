@@ -36,6 +36,7 @@ pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
 pub mod fuse;
+pub mod git_oid;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
 /// (docs/plan/design/key-parts.md).
 pub mod key;
@@ -44,11 +45,14 @@ mod many;
 pub use many::ManyScratch;
 pub mod names;
 pub mod producer;
+#[cfg(feature = "radix")]
 pub use blaze_radix as radix;
+#[cfg(feature = "rng")]
 pub use blaze_rng as rng;
 mod std_hash;
 // blaze-data's forms of the IDs (`ToValue`, `FromValue`): one byte string each, the IDs' only
 // persisted form.
+#[cfg(feature = "data")]
 mod data;
 
 pub use blaze_hash::fixed_width_writes;
@@ -310,8 +314,13 @@ impl Hasher {
 /// The thread's meter (D169): `bytes` fed to BLAKE3 and `digests` made. Two thread-local adds.
 #[inline(always)]
 fn hashed(bytes: usize, digests: usize) {
-    blaze_meter::add(blaze_meter::Count::Hashed, bytes as u64);
-    blaze_meter::add(blaze_meter::Count::Digests, digests as u64);
+    #[cfg(feature = "meter")]
+    {
+        blaze_meter::add(blaze_meter::Count::Hashed, bytes as u64);
+        blaze_meter::add(blaze_meter::Count::Digests, digests as u64);
+    }
+    #[cfg(not(feature = "meter"))]
+    let _ = (bytes, digests);
 }
 
 /// 128 bits that stand for a result's value: a rerun that produces the same fingerprint stops

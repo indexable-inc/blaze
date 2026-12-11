@@ -9,10 +9,10 @@
 //! - [`KeyPart`]: a value with one self-delimiting encoding: a tag byte that names its form, then
 //!   a fixed-width body, or a length and the bytes. Implemented for the fixed-width integers,
 //!   `bool`, `char`, `str` and `[u8]`, the ids of this crate, tuples, [`Seq`], `Option`,
-//!   [`Read`], [`Ordinal`] and [`blaze_roots::RelPath`]. Deliberately NOT for `Result` (an error
+//!   [`Read`], [`Ordinal`] and `blaze_roots::RelPath` (with feature `roots`). Deliberately NOT for `Result` (an error
 //!   is a [`Read::Refused`] with its own tag, never "no answer"), `f32`/`f64` (only
 //!   [`F32Bits`]/[`F64Bits`], which say they are the bits), `usize`/`isize` (their width is the
-//!   machine's: widen to `u64`), paths and `OsStr` (a machine's spelling: a [`RelPath`] is
+//!   machine's: widen to `u64`), paths and `OsStr` (a machine's spelling: a `RelPath` is
 //!   workspace-relative), pointers and references to them, `Instant` and `SystemTime`, and
 //!   [`crate::Idx`] (a run's arrival order).
 //! - [`Read`]: an answer as a key holds it: [`Read::Have`] a value, [`Read::Absent`] (the world
@@ -29,6 +29,7 @@ use core::marker::PhantomData;
 use core::num::NonZeroU32;
 
 use blaze_int::Int;
+#[cfg(feature = "roots")]
 use blaze_roots::RelPath;
 
 use crate::producer::{Producer, ProducerId, Row};
@@ -593,6 +594,7 @@ impl KeyPart for str {
     }
 }
 
+#[cfg(feature = "roots")]
 impl KeyPart for RelPath<'_> {
     fn put(&self, w: &mut PartWriter<'_>) {
         w.framed(tag::REL_PATH, self.as_str().as_bytes());

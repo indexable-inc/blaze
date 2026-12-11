@@ -7,7 +7,9 @@ use core::fmt;
 use blaze_code::record::{PositionPart, PositionRow, Space, Symbol, Target};
 use blaze_hash::cap::Map;
 use blaze_ids::Hasher;
+#[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
+#[cfg(feature = "native")]
 use blaze_native::image::{FixTo as NativeFixTo, Region as NativeRegion, TlsReloc as NativeTlsReloc};
 use blaze_own::{AVec, Alloc, BrandedAlloc, DropWith, LinearGuard, with_brand};
 use blaze_own::cap::{String, Vec};
@@ -16,7 +18,9 @@ use blaze_tier::record::{
 };
 
 use crate::dwarf::{DebugLineInfo, encode_debug_line_for_layout};
-use crate::eh_out::{Outside, eh_room_with_par, eh_sections_with_par};
+use crate::eh_out::{eh_room_with_par, eh_sections_with_par};
+#[cfg(feature = "native")]
+use crate::eh_out::Outside;
 use crate::error::ExportError;
 use crate::input::{
     CExport, DEFAULT_PRODUCER, Data, DataPlace, ElfLinkMode, Entry, InitStatic, Panic, Platform, Profile,
@@ -28,6 +32,7 @@ use crate::layout::{
     hash_raw_record, hash_record_unwind, lay_out_plan_par, parse_link_section, record_has_lsda,
     relocate_delta_slot_bytes,
 };
+#[cfg(feature = "native")]
 use crate::native_merge::{self, MergeError};
 use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
@@ -620,6 +625,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         members.push(Member { symbol, record, tier: None });
     }
     // The native image (native_merge.rs): its libraries first, as header / `.dynamic` room depends on them.
+    #[cfg(feature = "native")]
     let natives = LinearGuard::new(match (program.natives, platform) {
         (None, _) => None,
         (Some(image), Platform::MacosArm64) => {
@@ -654,7 +660,10 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
                 .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
+            #[cfg(feature = "native")]
             let libraries = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            #[cfg(not(feature = "native"))]
+            let libraries = None;
             let plan = if debug_lines.is_some() {
                 macho::plan_for_with_debug_lines(libraries, extra_const, extra_data)
             } else {
@@ -664,12 +673,21 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
+            #[cfg(feature = "native")]
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            #[cfg(not(feature = "native"))]
+            let libs = None;
+            #[cfg(feature = "native")]
             let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
+            #[cfg(not(feature = "native"))]
+            let native_inits_len = 0;
             let has_rust_inits = program.bootstrap_init.is_some() || !program.inits.is_empty();
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
+            #[cfg(feature = "native")]
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
+            #[cfg(not(feature = "native"))]
+            let root_off = elf::tls_root_offset_without_native(arch);
             (elf::plan_for_arch_with_mode(arch, link_mode, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
@@ -755,6 +773,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     };
     let (eh_functions, identity, bound, fn_got_rela_at) = match platform {
         Platform::MacosArm64 => {
+            #[cfg(feature = "native")]
             let merged = LinearGuard::new(match LinearGuard::dismiss(natives) {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge(&laid, image, program.exports, libraries).map_err(ExportError::Native)?),
@@ -763,10 +782,15 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                     with alloc = alloc { merged.free() }
                 }
             });
+            #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            #[cfg(not(feature = "native"))]
+            let outside = None;
+            #[cfg(not(feature = "native"))]
+            let merged = None;
             let t_eh = runner.now_ns();
             let eh = LinearGuard::new(
                 eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), runner)?,
@@ -777,8 +801,14 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &laid,
                 platform,
                 false,
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(0, |m| m.imports()),
+                #[cfg(not(feature = "native"))]
+                &[],
+                #[cfg(not(feature = "native"))]
+                0,
             );
             let aux_digest = if capture_slots {
                 macho::macho_aux_digest(&eh, program.symbol_names, program.name, alloc)
@@ -795,7 +825,10 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &text_plan,
                 &eh,
                 debug_line_bytes,
+                #[cfg(feature = "native")]
                 merged.as_ref(),
+                #[cfg(not(feature = "native"))]
+                merged,
                 program.symbol_names,
                 program.name,
                 producer,
@@ -808,6 +841,7 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
+            #[cfg(feature = "native")]
             let merged = LinearGuard::new(match LinearGuard::dismiss(natives) {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge_elf(&laid, image, program.exports, libraries).map_err(ExportError::Native)?),
@@ -816,10 +850,15 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                     with alloc = alloc { merged.free() }
                 }
             });
+            #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            #[cfg(not(feature = "native"))]
+            let outside = None;
+            #[cfg(not(feature = "native"))]
+            let merged = None;
             let t_eh = runner.now_ns();
             let eh = LinearGuard::new(
                 eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), runner)?,
@@ -830,8 +869,14 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &laid,
                 platform,
                 false,
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(0, |m| m.imports()),
+                #[cfg(not(feature = "native"))]
+                &[],
+                #[cfg(not(feature = "native"))]
+                0,
             );
             let mut observed = ObservedImageSink {
                 sink,
@@ -845,7 +890,10 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
                 &text_plan,
                 &eh,
                 debug_line_bytes,
+                #[cfg(feature = "native")]
                 merged.as_ref(),
+                #[cfg(not(feature = "native"))]
+                merged,
                 producer,
                 &seed,
                 &mut observed,
@@ -855,11 +903,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
             (eh.functions, identity, bound, fn_got_rela_at)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            #[cfg(feature = "native")]
             drop(natives);
-            let arch = match pe::PeArch::of_platform(platform) {
-                Some(arch) => arch,
-                None => return Err(ExportError::Native(MergeError::Platform).into()),
-            };
+            let arch = pe::PeArch::of_platform(platform).ok_or(ExportError::UnsupportedPlatform)?;
             let bound = count_bound_imports(&laid, platform, false, &[], 0);
             let mut observed = ObservedImageSink {
                 sink,
@@ -979,6 +1025,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         members.push(Member { symbol: *sym, record: view, tier: None });
     }
 
+    #[cfg(feature = "native")]
     let natives = LinearGuard::new(match (program.natives, platform) {
         (None, _) => None,
         (Some(image), Platform::MacosArm64) => {
@@ -1012,8 +1059,12 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
             let (extra_const, extra_data) = count_macho_custom_sections(program.data, sections)?;
             let ver_tail = u64::try_from(producer.len().saturating_add(1))
                 .map_err(|_| ExportError::TooLarge { what: "__TEXT,__blaze_ver", len: u64::MAX })?;
+            #[cfg(feature = "native")]
+            let libraries = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            #[cfg(not(feature = "native"))]
+            let libraries = None;
             (
-                macho::plan_for_dylib_with_sections(install_name, natives.as_ref().map(|(_, libraries)| &libraries[..]), extra_const, extra_data),
+                macho::plan_for_dylib_with_sections(install_name, libraries, extra_const, extra_data),
                 0u64,
                 0u64,
                 ver_tail,
@@ -1021,12 +1072,21 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
+            #[cfg(feature = "native")]
             let libs = natives.as_ref().map(|(_, libraries)| &libraries[..]);
+            #[cfg(not(feature = "native"))]
+            let libs = None;
+            #[cfg(feature = "native")]
             let native_inits_len = natives.as_ref().and_then(|(image, _)| image.region(NativeRegion::Inits)).map_or(0, |r| r.len);
+            #[cfg(not(feature = "native"))]
+            let native_inits_len = 0;
             let has_rust_inits = !program.inits.is_empty() || tls_init_sym.is_some();
             let has_inits = has_rust_inits || native_inits_len > 0;
             let native_tail_len = if has_rust_inits { native_inits_len } else { 0 };
+            #[cfg(feature = "native")]
             let root_off = elf::tls_root_offset_for(arch, natives.as_ref().map(|(image, _)| *image)).map_err(ExportError::Native)?;
+            #[cfg(not(feature = "native"))]
+            let root_off = elf::tls_root_offset_without_native(arch);
             (elf::plan_for_arch(arch, libs, has_inits), root_off | blaze_code::tls::ROOT_OWN, native_tail_len, 0u64)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64, 0u64),
@@ -1108,6 +1168,7 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
     let identifier = if program.name.is_empty() { install_name } else { program.name };
     let (eh_functions, identity, bound) = match platform {
         Platform::MacosArm64 => {
+            #[cfg(feature = "native")]
             let merged = LinearGuard::new(match LinearGuard::dismiss(natives) {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge(&laid, image, program.exports, libraries).map_err(ExportError::Native)?),
@@ -1116,10 +1177,15 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                     with alloc = alloc { merged.free() }
                 }
             });
+            #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            #[cfg(not(feature = "native"))]
+            let outside = None;
+            #[cfg(not(feature = "native"))]
+            let merged = None;
             let t_eh = runner.now_ns();
             let eh = LinearGuard::new(
                 eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), runner)?,
@@ -1144,7 +1210,10 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &members,
                 &text_plan,
                 &eh,
+                #[cfg(feature = "native")]
                 merged.as_ref(),
+                #[cfg(not(feature = "native"))]
+                merged,
                 program.symbol_names,
                 identifier,
                 install_name,
@@ -1159,13 +1228,20 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &laid,
                 Platform::MacosArm64,
                 true,
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(0, |m| m.imports()),
+                #[cfg(not(feature = "native"))]
+                &[],
+                #[cfg(not(feature = "native"))]
+                0,
             );
             (eh.functions, identity, bound)
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => {
             let arch = elf::ElfArch::of_platform(platform);
+            #[cfg(feature = "native")]
             let merged = LinearGuard::new(match LinearGuard::dismiss(natives) {
                 None => None,
                 Some((image, libraries)) => Some(native_merge::merge_elf(&laid, image, program.exports, libraries).map_err(ExportError::Native)?),
@@ -1174,10 +1250,15 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                     with alloc = alloc { merged.free() }
                 }
             });
+            #[cfg(feature = "native")]
             let outside = match (program.natives, merged.as_ref()) {
                 (Some(image), Some(m)) => Some(Outside { image, shift: m.shift }),
                 _ => None,
             };
+            #[cfg(not(feature = "native"))]
+            let outside = None;
+            #[cfg(not(feature = "native"))]
+            let merged = None;
             let t_eh = runner.now_ns();
             let eh = LinearGuard::new(
                 eh_sections_with_par(&laid, &members, program.personality, platform, outside.as_ref(), runner)?,
@@ -1194,7 +1275,10 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &members,
                 &text_plan,
                 &eh,
+                #[cfg(feature = "native")]
                 merged.as_ref(),
+                #[cfg(not(feature = "native"))]
+                merged,
                 install_name,
                 &elf_exports,
                 producer,
@@ -1207,15 +1291,21 @@ fn export_records_dylib_inner<'a, R: ExportRunner>(
                 &laid,
                 platform,
                 true,
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(&[], |m| m.direct.as_slice()),
+                #[cfg(feature = "native")]
                 merged.as_ref().map_or(0, |m| m.imports()),
+                #[cfg(not(feature = "native"))]
+                &[],
+                #[cfg(not(feature = "native"))]
+                0,
             );
             (eh.functions, identity, bound)
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => {
+            #[cfg(feature = "native")]
             drop(natives);
-            let arch = pe::PeArch::of_platform(platform)
-                .ok_or(ExportError::Native(MergeError::Platform))?;
+            let arch = pe::PeArch::of_platform(platform).ok_or(ExportError::UnsupportedPlatform)?;
             let mut pe_exports = LinearGuard::new(
                 Vec::<(&str, u64)>::with_capacity(resolved.len()),
                 move |v| v.drop_with(alloc),
@@ -1457,6 +1547,7 @@ pub(crate) fn space_tag(space: Space) -> u8 {
     }
 }
 
+#[cfg(feature = "native")]
 fn native_region_tag(region: NativeRegion) -> u8 {
     match region {
         NativeRegion::Text => 0,
@@ -1565,6 +1656,9 @@ fn records_delta_inputs_digest_using(program: &RecordsProgramIn<'_>) -> [u8; 32]
         }
     }
 
+    #[cfg(not(feature = "native"))]
+    h.update(&[0]);
+    #[cfg(feature = "native")]
     match program.natives {
         None => { h.update(&[0]); }
         Some(img) => {

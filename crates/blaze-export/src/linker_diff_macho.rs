@@ -3,7 +3,7 @@
 use super::{BinaryImage, DiffError, RelocInfo, SectionInfo, SymbolInfo, SymbolKind, range, tail, zstr};
 use crate::bytes::{get_be32, get_be64, get16, get32, get64};
 use crate::macho::{LC_CODE_SIGNATURE, LC_DYLD_CHAINED_FIXUPS, LC_LOAD_DYLIB, LC_MAIN, LC_SEGMENT_64, LC_SYMTAB, LC_UUID};
-use crate::native_dylib::LC_DYLD_EXPORTS_TRIE;
+use crate::macho_format::LC_DYLD_EXPORTS_TRIE;
 use crate::sign;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard};

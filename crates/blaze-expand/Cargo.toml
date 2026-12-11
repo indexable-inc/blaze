@@ -13,6 +13,11 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+mem = ["dep:blaze-mem"]
+pins = ["dep:blaze-pins"]
+
 [dependencies]
 # `ContentId`, `CrateItemKey`, `ItemKey`, `Portable`: what a record names a crate, a module
 # and a definition's content by.
@@ -28,11 +33,11 @@ blaze-surface.workspace = true
 # beside its columns and opened where it is.
 blaze-tokens.workspace = true
 # `Vec`: every owning collection, in the allocator the caller names.
-blaze-own.workspace = true
+blaze-own = { workspace = true, features = ["std"] }
 # `Hasher`: the keys and a definition's content hash.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # `frame::task`: the task frame a `macro_rules!` call's matcher lists live in.
-blaze-mem.workspace = true
+blaze-mem = { workspace = true, optional = true }
 # `LexedStr`: the lexer's kinds and lengths, which `lex` reads straight into a stream; the
 # fragment entry points the matcher parses `expr`, `ty`, `pat` and the rest with.
 parser = { path = "../parser", default-features = false }
@@ -40,9 +45,10 @@ parser = { path = "../parser", default-features = false }
 # `${concat(..)}` makes is an identifier.
 rustc_lexer.workspace = true
 # `cfg_version_holds`: RFC 2523 `#[cfg(version("..."))]` against the pinned rustc release.
-blaze-pins.workspace = true
+blaze-pins = { workspace = true, optional = true }
 
 [dev-dependencies]
+blaze-mem.workspace = true
 blaze-sim.workspace = true
 # The rules examples' baseline digests: 64-bit FNV-1a of each expansion's rendering.
 blaze-hash.workspace = true

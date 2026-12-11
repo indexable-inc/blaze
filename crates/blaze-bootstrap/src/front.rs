@@ -397,9 +397,9 @@ impl<'n> BootstrapWorld<'n> {
                     continue;
                 };
                 let Some(detail) = outline
-                    .file_items()
-                    .and_then(|fi| fi.item(place.item))
-                    .map(|entry| entry.item.detail)
+                    .items()
+                    .get(place.item.at())
+                    .map(|item| item.detail)
                 else {
                     continue;
                 };

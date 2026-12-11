@@ -749,7 +749,7 @@ fn if_expr<S: Sink>(p: &mut Parser<'_, S>) -> CompletedMarker {
         block_expr(p);
         return outer.complete(p, IF_EXPR);
     }
-    blaze_mem::scratch::with_u32s(|markers| {
+    crate::scratch::with_u32s(|markers| {
         loop {
             let m = p.start();
             p.bump(T![if]);

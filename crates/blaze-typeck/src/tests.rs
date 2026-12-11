@@ -2060,6 +2060,7 @@ fn bitfield_value_access_allowed_and_unaligned_ref_refused() {
 /// `crate::regex_dfa::check_regex_match`: shadowed arm witness, missing witness, exhaustive
 /// regex cover without `_`, non-regular regex refusal, and non-string scrutinee mismatch.
 #[test]
+#[cfg(feature = "regex")]
 fn regex_match_exhaustiveness_shadowing_and_witnesses() {
     use crate::body::Arm;
     use crate::diag::DiagCode;

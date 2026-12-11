@@ -1,20 +1,25 @@
 use core::alloc::Allocator;
 
 use blaze_air::tys::{
-    AggregateKind, AirTy, AssertKind, BinOp, Block, BlockKind, BorrowKind, Callee, CalleeId,
+    AggregateKind, AirTy, AssertKind, BinOp, BlockKind, BorrowKind, Callee, CalleeId,
     CastKind, ConstKind, Operand, PlaceId, Proj, Range, Span, StmtKind, SuspendKind, SwitchCase,
     UnOp, Unwind, Value, ref_kind,
 };
+#[cfg(feature = "regex")]
+use blaze_air::tys::Block;
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::borrow_air::identity::{Identity, Role};
+#[cfg(feature = "regex")]
 use blaze_typeck::regex_dfa::{
     CompiledMultiDfa, CompleteDfa, MintermTable, NO_ARM, RegexArm, RegexDfaLimits,
     ReverseSuffixTrie, check_regex_match,
 };
 use blaze_typeck::{
     AdjustKind, AdtKind, BinOp as RustBin, CaptureKind, CtorKind, Def, Expr, ExprId, ItemKey, List,
-    Lit, Mutbl, PNode, PTy, Pat, PatId, StructBase, UintTy, UnOp as RustUn, UsingPassMode,
+    Lit, Mutbl, PNode, PTy, StructBase, UintTy, UnOp as RustUn, UsingPassMode,
 };
+#[cfg(feature = "regex")]
+use blaze_typeck::{Pat, PatId};
 
 use super::place::{PlaceKind, is_copy_pty};
 use super::{Lower, NonParamLocalKind, ix, malformed};
@@ -1666,6 +1671,7 @@ using alloc: Alloc<'a> {
             Expr::Block { stmts, tail, .. } => self.lower_block(expr, stmts, tail, dest),
             Expr::If { cond, then, else_ } => self.lower_if(expr, cond, then, else_, dest),
             Expr::Match { scrutinee, arms } => {
+                #[cfg(feature = "regex")]
                 if self.try_lower_regex_match(expr, scrutinee, arms, dest)? {
                     return Ok(());
                 }
@@ -2868,7 +2874,10 @@ using alloc: Alloc<'a> {
         };
         Ok(kind)
     }
+}
 
+#[cfg(feature = "regex")]
+impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
     // =========================================================================
     // Single-Pass Regex Match Lowering (`CompleteDfa` + `ReverseSuffixTrie`)
     // =========================================================================

@@ -203,7 +203,7 @@ fn scope_export_bloom(module: ItemKey, scope: &[u8], scratch: &mut AVec<'_, u128
         ScopeView::read(&buf[..scope.len()])
     };
     match view {
-        Ok(v) => crate::names_cells::mod_export_bloom(&v, module),
+        Ok(v) => mod_export_bloom(&v, module),
         Err(_) => u128::MAX,
     }
 }
@@ -561,7 +561,7 @@ fn check(bytes: &[u8], holds: Holds) -> Result<Head, RecordRead> {
         let mut bloom_bytes = [0u8; 16];
         bloom_bytes.copy_from_slice(&bytes[row + 48..row + 64]);
         let stored_bloom = u128::from_le_bytes(bloom_bytes);
-        let want_bloom = crate::names_cells::mod_export_bloom(&view, module);
+        let want_bloom = mod_export_bloom(&view, module);
         if stored_bloom != want_bloom {
             return Err(RecordRead::BadByte { at: row + 48, what: "module export bloom" });
         }
@@ -963,7 +963,7 @@ impl<'a> DepRecord<'a> {
         let Some(bloom) = self.module_export_bloom(module) else {
             return false;
         };
-        crate::names_cells::bloom_may_contain(bloom, ns, name)
+        bloom_may_contain(bloom, ns, name)
     }
 
     /// The module's chain up to the crate's root, itself first: a slice of the bytes.
@@ -1358,4 +1358,62 @@ mod bzcs_v12_export_bloom_tests {
         let aligned_corrupt = crate::resolve::aligned(&raw, bump);
         assert!(matches!(Verified::check(aligned_corrupt), Err(RecordRead::BadByte { what: "module export bloom", .. })));
     }
+}
+
+/// Domain for the 128-bit `(ns, ident)` Bloom mask used for module exports.
+pub const BLOOM_DOMAIN: &str = "blaze v2 interface bloom 1";
+
+pub(crate) fn ns_bloom_tag(ns: Namespace) -> u8 {
+    match ns {
+        Namespace::Types => 0,
+        Namespace::Values => 1,
+        Namespace::Macros => 2,
+    }
+}
+
+/// Maps `(ns, name)` to a deterministic 2-bit mask inside a 128-bit Bloom filter (`u128`).
+#[inline]
+pub fn name_bloom_bits(ns: Namespace, name: &str) -> u128 {
+    let digest = blaze_ids::Hasher::new(BLOOM_DOMAIN).update(&[ns_bloom_tag(ns)]).update(name.as_bytes()).finish();
+    let b0 = u32::from(digest.0[0] & 127);
+    let b1 = u32::from(digest.0[1] & 127);
+    (1u128 << b0) | (1u128 << b1)
+}
+
+/// Returns `true` if `mask` may contain `(ns, name)` (zero false negatives).
+#[inline]
+pub fn bloom_may_contain(mask: u128, ns: Namespace, name: &str) -> bool {
+    let bits = name_bloom_bits(ns, name);
+    (mask & bits) == bits
+}
+
+#[inline]
+pub(crate) fn is_exported_vis(module: ItemKey, vis: blaze_surface::Visibility) -> bool {
+    vis != blaze_surface::Visibility::Restricted(module)
+}
+
+/// Computes the canonical 128-bit export Bloom mask for `module`'s [`ScopeView`].
+///
+/// Returns `u128::MAX` if `view` carries any exported glob edge or a refused macro call (so
+/// `may_export` has zero false negatives); otherwise the bitwise OR of [`name_bloom_bits`] over
+/// every exported binding and every `#[macro_export]` definition in `view`.
+pub fn mod_export_bloom(view: &ScopeView<'_>, module: ItemKey) -> u128 {
+    if ScopeView::refused(view).is_some() {
+        return u128::MAX;
+    }
+    for edge in ScopeView::globs(view) {
+        if is_exported_vis(module, edge.vis) {
+            return u128::MAX;
+        }
+    }
+    let mut bits = 0u128;
+    for entry in view.bindings() {
+        if is_exported_vis(module, entry.binding.vis) {
+            bits |= name_bloom_bits(entry.ns, entry.name);
+        }
+    }
+    for def in view.macro_exports() {
+        bits |= name_bloom_bits(Namespace::Macros, def.name);
+    }
+    bits
 }

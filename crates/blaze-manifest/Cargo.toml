@@ -18,12 +18,12 @@ doctest = false
 # pin JSON decoder (`blaze-c`, `blaze-data`, `blaze-json`). Opt-in so minimal/bootstrap graphs
 # (including per-crate Stage-1 `mblaze --lib --workspace` compilation) shed `blaze-c` + JSON.
 default = []
-native = ["dep:blaze-c", "dep:blaze-data", "dep:blaze-json"]
+native = ["dep:blaze-c", "dep:blaze-data", "dep:blaze-json", "blaze-toml/data"]
 
 [dependencies]
 blaze-own.workspace = true
 # Cargo.toml and Cargo.lock, read with every key's byte range (`layout`, `lock`, `rustflags`).
-blaze-toml.workspace = true
+blaze-toml = { path = "../blaze-toml", default-features = false }
 # `rustflags`: a `--cfg` spec read as one cfg atom, and a `target.'cfg(..)'` table matched, by
 # the one cfg grammar and evaluator (rustflags.rs).
 blaze-cond.workspace = true
@@ -32,7 +32,7 @@ edition.workspace = true
 # `workspace.members` globs, matched as cargo's glob crate matches them.
 blaze-glob.workspace = true
 # Package versions, with cargo's matching (`lock` reads every version with it).
-blaze-semver.workspace = true
+blaze-semver = { path = "../blaze-semver", default-features = false }
 # `names`: `XID_Start` and `XID_Continue`, the identifier rule of a package name.
 blaze-unicode.workspace = true
 # `native`: the native table and its pin files read strictly (an unknown key named), the pin as

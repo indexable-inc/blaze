@@ -5,9 +5,13 @@
 
 use blaze_code::a64::{adrp_ldr_target, bl_target, read32};
 use blaze_code::record::{Space, Symbol, Target};
+#[cfg(feature = "native")]
 use blaze_native::Platform as NativePlatform;
+#[cfg(feature = "native")]
 use blaze_native::descriptor::{self, Descriptor, MAGIC};
+#[cfg(feature = "native")]
 use blaze_native::image::{Addr56, FixTo as NativeFixTo, Fixup as NativeFixup, Image, Import as NativeImport, Placed, Region, TlsReloc};
+#[cfg(feature = "native")]
 use blaze_native::layout::Layout;
 use blaze_own::{AVec, Alloc, LinearGuard, Vec, cap::Vec as CapVec};
 use blaze_sim::Config;
@@ -30,7 +34,9 @@ use crate::input::{
 use crate::layout::{Member, lay_out};
 use crate::macho;
 use crate::par::SequentialExportRunner;
-use crate::{elf, native_so};
+use crate::elf;
+#[cfg(feature = "native")]
+use crate::native_so;
 use crate::plant::{self, Plant};
 use crate::tests::ThreadExportRunner;
 
@@ -682,6 +688,7 @@ fn x86_64_planted_bugs_are_caught_by_elf_checker() {
 /// (62), `R_X86_64_RELATIVE` (8), `R_X86_64_GLOB_DAT` (6), `R_X86_64_64` (1), `R_X86_64_TPOFF64` (18),
 /// and round-trips its BNL2 descriptor via `blaze_native::descriptor::read(..., Platform::LinuxX86_64)`.
 #[test]
+#[cfg(feature = "native")]
 fn x86_64_native_so_writes_em_x86_64_and_roundtrips_descriptor() {
     let alloc = blaze_own::testing::heap().alloc();
     let page = Layout::LINUX_X86_64.page; // 0x1000

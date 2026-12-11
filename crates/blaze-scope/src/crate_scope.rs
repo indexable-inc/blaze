@@ -17,7 +17,7 @@
 
 use core::time::Duration;
 
-use blaze_lock::{Lock, LockGuard, Signal};
+use crate::sync_shim::{Lock, LockGuard, Signal};
 use blaze_format::FormatError;
 use blaze_hash::HashMap;
 use blaze_hash::cap::{Map, Set};
@@ -857,12 +857,14 @@ pub trait Kept: Sync {
     /// second half of a crate's full names, what the type-checking front end reads in place of
     /// the crate's tables. Encoding one costs a pass over the crate's items, so nothing is
     /// written unasked.
+    #[cfg(feature = "records")]
     fn keeps_items(&self) -> bool {
         false
     }
 
     /// `krate` was solved: its items record ([`crate::items_record::encode`]), kept with the
     /// bytes `made` was given and found with them.
+    #[cfg(feature = "records")]
     fn items(&self, _krate: usize, _items: &[u8]) {}
 
     /// Whether each solved crate's expansions are kept ([`crate::expansions`]), and by which
@@ -1241,6 +1243,7 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
                         let names = crate::names_record::encode(blaze_own::Arena::of(bump), done.names).unwrap_or_else(|e| panic!("the names record of `{}` did not write: {e:?}", input.name));
                         k.names(at, &names);
                     }
+                    #[cfg(feature = "records")]
                     if k.keeps_items() {
                         par.stage(crate::task::Stage::ItemsRecord);
                         let items = crate::items_record::encode(done.names, alloc).unwrap_or_else(|e| panic!("the items record of `{}` did not write: {e:?}", input.name));
@@ -1288,8 +1291,13 @@ fn resolve_queue<'a, S: SourceTexts<'a>, P: Par>(
             ready.hooks.ended(at, w);
         }
     };
-    let mut ran = AVec::new_in(alloc);
-    par.map(ready.workers.max(1), worker, &mut ran);
+    #[cfg(feature = "parallel")]
+    {
+        let mut ran = AVec::new_in(alloc);
+        par.map(ready.workers.max(1), worker, &mut ran);
+    }
+    #[cfg(not(feature = "parallel"))]
+    worker(0);
     let q = queue.into_inner();
     if let Some((_, at, e)) = q.failed {
         return Err((at, e));
@@ -1504,11 +1512,13 @@ impl<P: Par> Par for OfMembers<'_, P> {
 
 /// `par` with D189's seam set to `scopes` ([`Par::block_scopes`]), for a whole-crate solve:
 /// no groups, no D116 check (the differential's two solves are the crate's own, once each).
+#[cfg(feature = "records")]
 struct Strategy<'p, P> {
     par: &'p P,
     scopes: crate::surface::BlockScopes,
 }
 
+#[cfg(feature = "records")]
 impl<P: Par> Par for Strategy<'_, P> {
     fn map<T, F: Fn(usize) -> T>(&self, n: usize, f: F, out: &mut AVec<'_, T>) {
         self.par.map(n, f, out);
@@ -1566,6 +1576,7 @@ impl<P: Par> Par for Strategy<'_, P> {
 /// [`block_scopes_bodies_side`]. The command runs the halves each in a frame of its own, in
 /// sequence (blaze-cli names/scope.rs), so its peak is one solve, never two.
 #[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
+#[cfg(feature = "records")]
 pub fn block_scopes_differential<'a, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[&'a [u8]],
@@ -1585,6 +1596,7 @@ pub fn block_scopes_differential<'a, S: SourceTexts<'a>, P: Par>(
 /// modules' chains, its headers) copied into `out` ([`crate::body_scope::ModulesSide`]). The
 /// caller may then drop `alloc`'s frame: nothing of the result is in it. An error is in `alloc`.
 #[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
+#[cfg(feature = "records")]
 pub fn block_scopes_modules_side<'a, 'o, S: SourceTexts<'a>, P: Par>(
     input: &CrateInput<'a>,
     deps: &[&'a [u8]],
@@ -1612,6 +1624,7 @@ pub fn block_scopes_modules_side<'a, 'o, S: SourceTexts<'a>, P: Par>(
 /// compared with the `Modules` side `modules` ([`block_scopes_modules_side`], in a frame that
 /// outlives this one).
 #[allow(clippy::too_many_arguments, reason = "resolve_crate's arguments, each named")]
+#[cfg(feature = "records")]
 pub fn block_scopes_bodies_side<'a, 'o: 'a, S: SourceTexts<'a>, P: Par>(
     modules: &crate::body_scope::ModulesSide<'o>,
     input: &CrateInput<'a>,

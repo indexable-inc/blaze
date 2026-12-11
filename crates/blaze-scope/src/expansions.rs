@@ -24,9 +24,10 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use blaze_lock::Lock;
+use crate::sync_shim::Lock;
 use blaze_expand::{Call, CallKey, ExpandCx, Expansion, Held, MacroDefinition, SourceIndexes};
 use blaze_expand::kept::{KeptError, KeptSet, SetEntry, SetSource, write_set};
+use blaze_id::ContentId;
 use blaze_ids::producer::{Expander, ProducerId};
 use blaze_own::{AVec, Alloc, Arena, Bump};
 
@@ -287,4 +288,12 @@ impl<'k, 'a> KeptExpansions<'k, 'a> {
         }
         write_set(&mut entries, alloc)
     }
+}
+
+/// The digest domain of an expansion's text (a file's is its `SourceFile::id`).
+const EXPANSION_DOMAIN: &str = "blaze-scope expansion text 1";
+
+/// The content id of an expansion's text, as an expansion row holds it.
+pub fn expansion_id(text: &str) -> ContentId {
+    ContentId::of(EXPANSION_DOMAIN, text.as_bytes())
 }

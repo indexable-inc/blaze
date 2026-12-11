@@ -107,7 +107,7 @@ fn fwd_parent(offset: u32) -> NonZeroU32 {
 /// [`event::process`] turns into an [`crate::Output`]. A handle is an event's index.
 pub struct EventSink {
     /// The thread's event list, lent until [`event::process`] is done with it.
-    pub(crate) events: blaze_mem::scratch::Lent<Events>,
+    pub(crate) events: crate::scratch::Lent<Events>,
     /// Side table of error messages. `Event::Error { err }` carries an index
     /// into this vec, keeping `Event` itself a flat 8-byte enum.
     pub(crate) errors: Vec<Message>,
@@ -219,13 +219,13 @@ event::per_thread_buffer! {
 /// Keep one event stream while a second projection receives the grammar's node callbacks.
 pub(crate) struct EventMirror<S> {
     events: EventSink,
-    starts: blaze_mem::scratch::Lent<MirroredStarts>,
+    starts: crate::scratch::Lent<MirroredStarts>,
     sink: S,
 }
 
 impl<S> EventMirror<S> {
     pub(crate) fn new(tokens: usize, sink: S) -> Self {
-        let mut starts: blaze_mem::scratch::Lent<MirroredStarts> = blaze_mem::scratch::lend();
+        let mut starts: crate::scratch::Lent<MirroredStarts> = crate::scratch::lend();
         starts.reserve((tokens * 13).div_ceil(4));
         Self { events: EventSink::for_tokens(tokens), starts, sink }
     }

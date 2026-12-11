@@ -20,7 +20,7 @@ pub struct Output {
     /// ```
     ///
     /// A lazy node's word is followed by one more, its number of input tokens.
-    event: blaze_mem::scratch::Lent<Words>,
+    event: crate::scratch::Lent<Words>,
     /// The syntax errors: most are fixed text, borrowed, and only a formatted one is owned.
     error: Vec<Message>,
 }
@@ -64,7 +64,7 @@ impl Output {
     /// initial capacity avoids most of the amortized `Vec::grow` allocations
     /// during `event::process`.
     pub(crate) fn with_event_capacity(cap: usize) -> Self {
-        let mut event = blaze_mem::scratch::lend::<Words>();
+        let mut event = crate::scratch::lend::<Words>();
         event.reserve(cap);
         Output { event, error: Vec::new() } // alloc: empty until the first syntax error
     }

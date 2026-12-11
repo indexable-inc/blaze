@@ -528,6 +528,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 Ok(expected)
             }
+            #[cfg(not(feature = "regex"))]
+            Pat::Regex { .. } => {
+                self.diag(
+                    DiagCode::InvalidRegexPattern,
+                    at,
+                    About::Rule { rule: "pat.regex", says: "regex patterns require the `regex` feature" },
+                );
+                Ok(expected)
+            }
+            #[cfg(feature = "regex")]
             Pat::Regex { first, len } => {
                 // `re"..."` matches `&str` (including nested refs `&mut str`/`&&str`) or bare `str`.
                 let mut cur = self.try_structurally_resolve(expected)?;

@@ -33,7 +33,7 @@
 use core::fmt;
 
 use blaze_pack::{Cut, Mode, PackRefused, PackView, Skip, SourceId, plan};
-use blaze_git_fetch::Oid;
+use blaze_ids::git_oid::Oid;
 use blaze_manifest::layout::{Entry, Layout, LayoutError, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AVec, Alloc, String, Vec};

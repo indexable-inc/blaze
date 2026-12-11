@@ -9,8 +9,7 @@
 
 #![blaze::sans_io]
 
-use blaze_git_fetch::Oid;
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::{ContentId, Hasher, git_oid::Oid};
 use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Int as _, LinearGuard, String, UnmanagedVec, Vec, with_brand};
 use blaze_text::{Put, PutDisplay as _, Show, Writes as _};

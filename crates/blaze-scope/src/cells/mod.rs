@@ -55,7 +55,9 @@ use early::EarlyAmbiguity;
 pub(crate) use world::{links_agree_world, solve_world};
 
 pub use agree::{Agreed, Answer, AnswersDiffer, Asked, Disagreement};
-pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, RecordFinishedScopes, solve_body_in};
+pub(crate) use body::{BodyTree, FinishedScopes, LoggedEnums, solve_body_in};
+#[cfg(feature = "records")]
+pub(crate) use body::RecordFinishedScopes;
 pub(crate) use made::Tables;
 pub use made::TablesError;
 pub(crate) use switch::solve_and_write;

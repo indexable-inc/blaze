@@ -52,7 +52,7 @@ use blaze_own::{AVec, Alloc};
 use super::decide::{Seen, digest};
 use super::{Cell, CellId, Cells, FragId, Hold, ItemId, Layer, ModId, NAMESPACES, Node, Skip, Slot, Step, Value};
 use crate::cell_key::{CellKey, cell_key};
-use crate::names_cells::NameCell;
+use crate::cell_key::NameCell;
 use crate::scope::Resolved;
 use crate::Namespace;
 

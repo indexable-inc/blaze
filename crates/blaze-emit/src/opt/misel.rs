@@ -1567,17 +1567,31 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         (mopt_post, edge_csel, shrink_wrap, msched_post)
     };
 
-    let metering = match opts.sfi {
-        Some(sfi) => lower_sfi_mfunc(&mut sel.mfunc, sfi, alloc)?,
-        None => None,
-    };
+    #[cfg(feature = "sfi")]
+    let mut metering = None;
+    if let Some(sfi) = opts.sfi {
+        lower_sfi_mfunc(
+            &mut sel.mfunc,
+            sfi,
+            #[cfg(feature = "sfi")]
+            &mut metering,
+            alloc,
+        )?;
+    }
 
     // 10. Mandatory final post-RA structural verification & 1-pass binary encoding with >32KB
     // branch relaxation (`mencode_preverified` avoids running a duplicate `mverify` right after).
     mverify_runs += 1;
     mverify(&sel.mfunc).map_err(|e| mverify_refusal(VerifyStage::PostRa, e, None))?;
+    #[cfg(feature = "sfi")]
     let instruction_metered = metering.is_some();
-    let encoded = mencode_preverified_with_metering(&sel.mfunc, metering, alloc).map_err(map_encode_err)?;
+    let encoded = mencode_preverified_with_metering(
+        &sel.mfunc,
+        #[cfg(feature = "sfi")]
+        metering,
+        alloc,
+    )
+    .map_err(map_encode_err)?;
 
     // 11. Assemble final `Emitted<'a>` code record directly from `EncodedMFunc` + side tables.
     let (unwind_frame, frame_bytes) = if shrink_wrap.frameless_leaf_fns > 0 {
@@ -1615,10 +1629,15 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         fast_path_hit: fast_or_sfi,
     };
 
-    let mut clobbers = frame_info.final_clobbers;
-    if instruction_metered {
+    let clobbers = frame_info.final_clobbers;
+    #[cfg(feature = "sfi")]
+    let clobbers = if instruction_metered {
+        let mut clobbers = clobbers;
         clobbers.clobbered = clobbers.clobbered.with(blaze_tier::Reg(blaze_sfi_verify::constants_gen::FUEL_REG));
-    }
+        clobbers
+    } else {
+        clobbers
+    };
     Ok((emitted, clobbers, stats))
 }
 
@@ -19367,8 +19386,18 @@ fn emit_sfi_tenant_addr(
 fn lower_sfi_mfunc<'a>(
     func: &mut MFunc<'a>,
     sfi: super::SfiEmitConfig,
+    #[cfg(feature = "sfi")] metering: &mut Option<super::sfi_meter::Metering>,
     alloc: Alloc<'a>,
-) -> Result<Option<super::sfi_meter::Metering>, TierError> {
+) -> Result<(), TierError> {
+    #[cfg(not(feature = "sfi"))]
+    if sfi.instruction_metering {
+        return Err(TierError::Refused {
+            tier: TIER,
+            inst: None,
+            what: "SFI instruction metering requires the `sfi` feature",
+        });
+    }
+    #[cfg(feature = "sfi")]
     let metered_policy = if sfi.instruction_metering {
         Some(super::sfi_meter::verify_policy(sfi)?)
     } else {
@@ -19432,7 +19461,7 @@ fn lower_sfi_mfunc<'a>(
                 | MOp::Tbz { target, .. }
                 | MOp::Tbnz { target, .. } => {
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    if metered_policy.is_none() && tgt_p <= cur_p {
+                    if !sfi.instruction_metering && tgt_p <= cur_p {
                         need_trap_blk = true;
                         extra_sfi_insts = extra_sfi_insts.saturating_add(8);
                         if !matches!(op, MOp::B { .. }) {
@@ -19969,7 +19998,7 @@ fn lower_sfi_mfunc<'a>(
 
                 MOp::B { target } => {
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    if metered_policy.is_none() && tgt_p <= cur_p
+                    if !sfi.instruction_metering && tgt_p <= cur_p
                         && let Some(tblk) = trap_blk
                     {
                         // Inline fuel-decrement + trap before unconditional backward branch.
@@ -19995,7 +20024,7 @@ fn lower_sfi_mfunc<'a>(
 
                 MOp::BCond { cond, target } => {
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    let eff_target = if metered_policy.is_none() && tgt_p <= cur_p {
+                    let eff_target = if !sfi.instruction_metering && tgt_p <= cur_p {
                         let be = framed.new_block(false);
                         pending_backedges.push((be, target, blk_weight));
                         be
@@ -20008,7 +20037,7 @@ fn lower_sfi_mfunc<'a>(
 
                 MOp::Cbz { rt, target, .. } => {
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    let eff_target = if metered_policy.is_none() && tgt_p <= cur_p {
+                    let eff_target = if !sfi.instruction_metering && tgt_p <= cur_p {
                         let be = framed.new_block(false);
                         pending_backedges.push((be, target, blk_weight));
                         be
@@ -20021,7 +20050,7 @@ fn lower_sfi_mfunc<'a>(
 
                 MOp::Cbnz { rt, target, .. } => {
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    let eff_target = if metered_policy.is_none() && tgt_p <= cur_p {
+                    let eff_target = if !sfi.instruction_metering && tgt_p <= cur_p {
                         let be = framed.new_block(false);
                         pending_backedges.push((be, target, blk_weight));
                         be
@@ -20049,7 +20078,7 @@ fn lower_sfi_mfunc<'a>(
                         MInstFlags::PINNED,
                     );
                     let tgt_p = ord_pos.get(to_idx(target.0)).copied().unwrap_or(u32::MAX);
-                    let eff_target = if metered_policy.is_none() && tgt_p <= cur_p {
+                    let eff_target = if !sfi.instruction_metering && tgt_p <= cur_p {
                         let be = framed.new_block(false);
                         pending_backedges.push((be, target, blk_weight));
                         be
@@ -20102,7 +20131,7 @@ fn lower_sfi_mfunc<'a>(
         }
 
         framed.begin_block(tblk);
-        let trap = if metered_policy.is_some() {
+        let trap = if sfi.instruction_metering {
             blaze_code::trap::UNREACHABLE
         } else {
             blaze_code::trap::OUT_OF_FUEL
@@ -20116,11 +20145,15 @@ fn lower_sfi_mfunc<'a>(
 
     framed.rebuild_cfg(alloc);
     *func = framed;
-    Ok(metered_policy.map(|policy| super::sfi_meter::Metering {
-        policy,
-        entry_words: entry_bytes.len() / 4,
-        bounds_trap: trap_blk,
-    }))
+    #[cfg(feature = "sfi")]
+    if let Some(policy) = metered_policy {
+        *metering = Some(super::sfi_meter::Metering {
+            policy,
+            entry_words: entry_bytes.len() / 4,
+            bounds_trap: trap_blk,
+        });
+    }
+    Ok(())
 }
 
 // -----------------------------------------------------------------------------
@@ -25623,6 +25656,7 @@ mod tests {
     /// 4. Passes the emitted raw AArch64 32-bit machine words DIRECTLY into the Lean-4-verified
     ///    `blaze_sfi_verify::verify_aarch64_blob` binary checker and proves `Ok(VerifiedAarch64Blob)`.
     #[test]
+    #[cfg(feature = "sfi")]
     fn sfi_end_to_end_fuel_and_spectre_passes_lean_binary_verifier() {
         use blaze_lir::{
             fuel::{FuelConfig, FuelPolicy, instrument_fuel},
@@ -25752,6 +25786,7 @@ mod tests {
     /// 3. Compiles the exact same LIR with `sfi: None` -> confirms zero `BTI c` / zero
     ///    `MSR SSBS #0` (existing non-SFI emission is 100% unchanged).
     #[test]
+    #[cfg(feature = "sfi")]
     fn sfi_end_to_end_hostcall_trampoline_passes_lean_binary_verifier() {
         use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
 
@@ -26316,6 +26351,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sfi")]
     fn sfi_uxtw_4gib_and_and_mask_pht_pass_verifier_and_shrink_code_size() {
         use blaze_sfi_verify::{SfiVerifyPolicy, verify_aarch64_blob};
 

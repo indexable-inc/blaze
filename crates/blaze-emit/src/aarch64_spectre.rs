@@ -548,6 +548,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "sfi")]
     fn uxtw_4gib_and_monocle_and_mask_pht_cross_check_against_sfi_verifier() {
         use blaze_sfi_verify::{
             SfiVerifyError, SfiVerifyPolicy,

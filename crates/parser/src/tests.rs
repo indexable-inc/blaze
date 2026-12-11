@@ -137,8 +137,8 @@ fn a_lex_dropped_on_another_thread_gives_it_the_columns() {
     std::thread::scope(|scope| {
         scope.spawn(move || {
             drop(lexed);
-            let first = blaze_mem::scratch::lend_u32s();
-            let second = blaze_mem::scratch::lend_u32s();
+            let first = crate::scratch::lend_u32s();
+            let second = crate::scratch::lend_u32s();
             assert!(first.capacity() >= tokens, "the token column, on top");
             assert!(second.capacity() >= tokens.div_ceil(16), "the checkpoint column under it");
         });

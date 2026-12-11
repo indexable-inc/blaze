@@ -34,6 +34,7 @@ extern crate std;
 
 use core::fmt;
 
+#[cfg(feature = "data")]
 mod data;
 mod ident;
 mod plant;

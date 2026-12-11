@@ -24,7 +24,7 @@ doctest = false
 alloc = []
 
 [dependencies]
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 blaze-own.workspace = true
 
 [dev-dependencies]

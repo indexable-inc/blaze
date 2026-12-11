@@ -36,6 +36,7 @@
 use core::fmt;
 use core::fmt::Write as _;
 
+#[cfg(feature = "build-script")]
 use blaze_build_script::OutputsRef;
 use blaze_expand::seen::{MemberDirError, SeenRoot};
 use blaze_id::{ContentId, CrateItemKey};
@@ -59,7 +60,7 @@ pub use macro_side::{MACRO_TARGET, RefusedCrate};
 #[path = "tests/units.rs"]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "build-script"))]
 #[path = "tests/units_script.rs"]
 mod script_tests;
 
@@ -142,6 +143,7 @@ pub struct UnitCrate<'a> {
     pub build_script: bool,
     /// Its build script's outputs record, once joined: its cfg atoms are in [`Self::cfg`] and
     /// its crate digest in [`Self::key`].
+    #[cfg(feature = "build-script")]
     pub script: Option<OutputsRef<'a>>,
 }
 
@@ -196,6 +198,7 @@ impl<'a> UnitCrates<'a> {
                 features: &c.features,
                 deps: &c.deps,
                 cfg: &c.cfg,
+                #[cfg(feature = "build-script")]
                 script: c.script,
             });
         }
@@ -212,6 +215,7 @@ impl<'a> UnitCrates<'a> {
     ///
     /// Refused: a list of another length, a record for a crate with no build script, and a
     /// crate joined twice.
+    #[cfg(feature = "build-script")]
     pub fn join_scripts(&mut self, scripts: &[Option<OutputsRef<'a>>]) -> Result<(), UnitsError<'a>> {
         if scripts.len() != self.crates.len() {
             return Err(UnitsError::ScriptsCount { crates: self.crates.len(), given: scripts.len() });
@@ -242,6 +246,7 @@ impl<'a> UnitCrates<'a> {
 /// value: `curve25519_dalek_bits="64"`), sorted and each once; the key is the unit's key and
 /// the record's crate digest ([`OutputsRef::crate_digest`]: what of the record the crate's
 /// text can read, its cfgs among it).
+#[cfg(feature = "build-script")]
 pub fn script_joined<'a>(
     cfg: &[(&'a str, Option<&'a str>)],
     key: CrateItemKey,
@@ -271,10 +276,13 @@ pub enum UnitsError<'a> {
     /// A unit's root file leaves its package's folder (`..` past it).
     RootLeavesPackage { krate: &'a str, root: &'a str },
     /// [`UnitCrates::join_scripts`] was given a list not as long as the crate list.
+    #[cfg(feature = "build-script")]
     ScriptsCount { crates: usize, given: usize },
     /// A build-script outputs record was given for a crate with no build script.
+    #[cfg(feature = "build-script")]
     RecordWithoutScript { krate: &'a str },
     /// A crate was given a build-script outputs record after one was joined.
+    #[cfg(feature = "build-script")]
     ScriptJoinedTwice { krate: &'a str },
     /// A member's proc macro `krate` needs the macro side's toolchain crates (`core`, `alloc`,
     /// `std`, `proc_macro` for `target`, rule 10) and the toolchain was not cut with them.
@@ -294,12 +302,15 @@ impl fmt::Display for UnitsError<'_> {
                 write!(f, "the toolchain crate `{krate}` has the edition `{written}`, no Rust edition")
             }
             UnitsError::RootLeavesPackage { krate, root } => write!(f, "crate `{krate}`: its root `{root}` leaves its package's folder"),
+            #[cfg(feature = "build-script")]
             UnitsError::ScriptsCount { crates, given } => {
                 write!(f, "build-script records were given for {given} crates; the crate list holds {crates} (one entry per crate, by index)")
             }
+            #[cfg(feature = "build-script")]
             UnitsError::RecordWithoutScript { krate } => {
                 write!(f, "crate `{krate}` was given a build-script outputs record and has no build script")
             }
+            #[cfg(feature = "build-script")]
             UnitsError::ScriptJoinedTwice { krate } => {
                 write!(f, "crate `{krate}` was given a build-script outputs record twice (rule 21: one record per crate)")
             }
@@ -436,6 +447,7 @@ pub fn unit_crates<'a>(
             deps,
             cfg,
             build_script: u.build_script.is_some(),
+            #[cfg(feature = "build-script")]
             script: None,
         });
     }
@@ -582,6 +594,7 @@ fn toolchain_crates<'a>(
             deps,
             cfg,
             build_script: false,
+            #[cfg(feature = "build-script")]
             script: None,
         });
     }

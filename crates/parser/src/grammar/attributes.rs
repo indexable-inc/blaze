@@ -64,7 +64,7 @@ fn next_cfg_predicate_arg<S: Sink>(p: &mut Parser<'_, S>) -> bool {
 }
 
 pub(super) fn cfg_predicate<S: Sink>(p: &mut Parser<'_, S>) {
-    blaze_mem::scratch::with_u32s(|stack| {
+    crate::scratch::with_u32s(|stack| {
         let mut close_first = false;
         'parse: loop {
             let m = p.start();
@@ -207,7 +207,7 @@ pub(super) fn meta<S: Sink>(p: &mut Parser<'_, S>) {
         return;
     }
 
-    blaze_mem::scratch::with_u32s(|stack| {
+    crate::scratch::with_u32s(|stack| {
         let mut close_first = false;
         'parse: loop {
             let m = p.start();

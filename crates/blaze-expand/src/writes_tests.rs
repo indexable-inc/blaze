@@ -13,8 +13,7 @@
 
 extern crate std;
 
-use blaze_mem::Frame;
-use blaze_mem::tag::Tag;
+use crate::frame::{Tag, task};
 use blaze_own::{AVec, Alloc, Vec};
 use blaze_own::cap::Vec as CapVec;
 use crate::guarded::guard;
@@ -188,10 +187,11 @@ fn check(what: &str, got: CallWrites, names: &[&str], want: Want) {
 
 #[test]
 fn every_summary_is_as_derived_by_hand() {
-    let frame = Frame::new(Tag::Expand).expect("the test's frame");
-    with alloc = Alloc::of(&frame) {
-        check_summaries();
-    }
+    task(Tag::Expand, |frame| {
+        with alloc = Alloc::of(frame) {
+            check_summaries();
+        }
+    });
 }
 
 fn check_summaries() using alloc: Alloc<'_> {

@@ -18,7 +18,7 @@ doctest = false
 blaze-own.workspace = true
 # The domain-separated BLAKE3 `Hasher`: an outside name's symbol, a record's fold digest. By
 # path: the workspace entry turns on its `serde` adapter.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # LEB128 of the unwind entry's CIE, FDE and LSDA (eh.rs): the one home.
 blaze-leb128.workspace = true
 # A symbol's 12 digits through `{}`.

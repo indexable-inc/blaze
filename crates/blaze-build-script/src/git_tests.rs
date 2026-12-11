@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, store::StoreWhy};
+use blaze_git_fetch::{DeltaWhy, Kind, Oid, PackWhy, oid_of, store::StoreWhy};
 use blaze_own::{AString, AVec, Alloc, String as OString, Vec as OVec};
 use blaze_sim::{Broke, Config, Tape};
 
@@ -270,7 +270,7 @@ fn ask(mem: &mut Mem, folder: &str, args: &[&str]) -> Result<std::string::String
 /// A pack holding a whole commit, an `OFS_DELTA` and a `REF_DELTA` on it; the three ids.
 fn three() -> (std::vec::Vec<u8>, [u8; 20], [(Oid, u64); 3]) {
     let base = commit("1700000000", "+0530", "base");
-    let base_id = Oid::of(Kind::Commit, &base);
+    let base_id = oid_of(Kind::Commit, &base);
     let keep = base.len() as u32 - 5;
     let mut ofs_body = base[..keep as usize].to_vec();
     ofs_body.extend_from_slice(b"ofs!\n");
@@ -281,7 +281,7 @@ fn three() -> (std::vec::Vec<u8>, [u8; 20], [(Oid, u64); 3]) {
     let ofs_at = pack.ofs_delta(at, &delta(base.len() as u64, ofs_body.len() as u64, 0, keep, b"ofs!\n"));
     let ref_at = pack.ref_delta(&base_id, &delta(base.len() as u64, ref_body.len() as u64, 0, keep, b"ref!\n"));
     let (bytes, sum) = pack.finish();
-    (bytes, sum, [(base_id, at), (Oid::of(Kind::Commit, &ofs_body), ofs_at), (Oid::of(Kind::Commit, &ref_body), ref_at)])
+    (bytes, sum, [(base_id, at), (oid_of(Kind::Commit, &ofs_body), ofs_at), (oid_of(Kind::Commit, &ref_body), ref_at)])
 }
 
 fn three_installed(large: bool) -> (Mem, [(Oid, u64); 3]) {
@@ -298,7 +298,7 @@ fn three_installed(large: bool) -> (Mem, [(Oid, u64); 3]) {
 #[test]
 fn a_loose_commit_answers_log() {
     let body = commit("1700000000", "+0000", "one");
-    let id = Oid::of(Kind::Commit, &body);
+    let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
@@ -314,7 +314,7 @@ fn packed_objects_and_both_delta_kinds_read_back() {
         let (mut mem, ids) = three_installed(large);
         for (id, _) in ids {
             let (kind, body) = read(&mut mem, &id).unwrap();
-            assert_eq!((kind, Oid::of(kind, &body)), (Kind::Commit, id));
+            assert_eq!((kind, oid_of(kind, &body)), (Kind::Commit, id));
         }
     }
 }
@@ -330,7 +330,7 @@ fn describe_always_without_tags_prints_seven_digits() {
 
 fn chain(depth: usize) -> (Mem, Oid) {
     let base = commit("1700000000", "+0000", "chain");
-    let id = Oid::of(Kind::Commit, &base);
+    let id = oid_of(Kind::Commit, &base);
     let mut pack = Pack::new();
     let mut at = pack.whole(1, &base);
     let copy = delta(base.len() as u64, base.len() as u64, 0, base.len() as u32, b"");
@@ -356,12 +356,12 @@ fn a_delta_chain_at_the_cap_reads_and_one_past_is_refused() {
 #[test]
 fn an_alternate_object_folder_is_read() {
     let body = commit("1700000000", "+0000", "alt");
-    let id = Oid::of(Kind::Commit, &body);
+    let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
     mem.put(".git/objects/info/alternates", b"../../shared/objects\n");
     let hex = hex(&id);
     mem.put(&format!("shared/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
-    assert_eq!(Oid::of(Kind::Commit, &read(&mut mem, &id).unwrap().1), id);
+    assert_eq!(oid_of(Kind::Commit, &read(&mut mem, &id).unwrap().1), id);
 }
 
 /// A linked worktree's `.git` file says `gitdir: <main>/.git/worktrees/<name>`, whose
@@ -370,7 +370,7 @@ fn an_alternate_object_folder_is_read() {
 #[test]
 fn a_linked_worktree_reads_its_main_repository_and_not_outside() {
     let body = commit("1700000000", "-0330", "wt");
-    let id = Oid::of(Kind::Commit, &body);
+    let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
     let hex = hex(&id);
     mem.put(&format!("main/.git/objects/{}/{}", &hex[..2], &hex[2..]), &loose("commit", &body));
@@ -392,14 +392,14 @@ fn a_linked_worktree_reads_its_main_repository_and_not_outside() {
 fn committer_dates_in_every_zone() {
     for (seconds, zone, want) in [("0", "+0000", "1970-01-01T00:00:00Z"), ("1700000000", "+0530", "2023-11-15T03:43:20+05:30"), ("1700000000", "-0330", "2023-11-14T18:43:20-03:30")] {
         let body = commit(seconds, zone, "d");
-        let id = Oid::of(Kind::Commit, &body);
+        let id = oid_of(Kind::Commit, &body);
         let mut mem = Mem::default();
         mem.put(&loose_path(&id), &loose("commit", &body));
         mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
         assert_eq!(ask(&mut mem, "", &["log", "-1", "--pretty=format:%cI"]).unwrap(), want);
     }
     let body = commit("-5", "+0000", "d");
-    let id = Oid::of(Kind::Commit, &body);
+    let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
@@ -418,7 +418,7 @@ fn author_and_committer_dates_and_date_flag_formats() {
         "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
     )
     .into_bytes();
-    let id = Oid::of(Kind::Commit, &body);
+    let id = oid_of(Kind::Commit, &body);
     let mut mem = Mem::default();
     mem.put(&loose_path(&id), &loose("commit", &body));
     mem.put(".git/HEAD", format!("{}\n", hex(&id)).as_bytes());
@@ -624,7 +624,7 @@ fn index(version: u32, entries: &[(&str, &[u8], i64)]) -> std::vec::Vec<u8> {
         for field in [1000, 0, *mtime as u32, 0, 0, at as u32 + 1, 0o100644, 0, 0, content.len() as u32] {
             out.extend_from_slice(&u32::to_be_bytes(field));
         }
-        out.extend_from_slice(&Oid::of(Kind::Blob, content).0);
+        out.extend_from_slice(&oid_of(Kind::Blob, content).0);
         out.extend_from_slice(&(path.len().min(0xfff) as u16).to_be_bytes());
         if version == 4 {
             let shared = previous.bytes().zip(path.bytes()).take_while(|(a, b)| a == b).count();
@@ -817,7 +817,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
             // names: only the hash check of the object read back can refuse it.
             // The same three entries at the same offsets, so the index's bounds still fit.
             let mut base = commit("1700000000", "+0530", "base");
-            let base_id = Oid::of(Kind::Commit, &base);
+            let base_id = oid_of(Kind::Commit, &base);
             let len = base.len() as u64;
             let keep = base.len() as u32 - 5;
             let at = tape.below(len, "lie at") as usize;
@@ -848,7 +848,7 @@ fn mutated_reads(tape: &Tape) -> Result<(), Oid> {
         install(&mut mem, &files[0], &files[1], sum);
         for (id, _) in ids {
             if let Ok((kind, body)) = read(&mut mem, &id)
-                && Oid::of(kind, &body) != id
+                && oid_of(kind, &body) != id
             {
                 return Err(id);
             }

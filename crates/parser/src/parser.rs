@@ -92,7 +92,7 @@ impl<'t> Parser<'t> {
         Parser { outline: true, ..Parser::new(inp) }
     }
 
-    pub(crate) fn finish(self) -> (blaze_mem::scratch::Lent<Events>, Vec<Message>) {
+    pub(crate) fn finish(self) -> (crate::scratch::Lent<Events>, Vec<Message>) {
         (self.sink.events, self.sink.errors)
     }
 }

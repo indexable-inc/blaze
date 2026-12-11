@@ -19,10 +19,10 @@ doctest = false
 parser = { path = "../parser", default-features = false }
 blaze-blake3.workspace = true
 blaze-comptime = { path = "../blaze-comptime", default-features = false }
-blaze-expand.workspace = true
+blaze-expand = { path = "../blaze-expand", default-features = false }
 blaze-format.workspace = true
-blaze-hash.workspace = true
-blaze-ids.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
+blaze-ids = { path = "../blaze-ids", default-features = false }
 blaze-leb128.workspace = true
 blaze-lex.workspace = true
 blaze-memchr.workspace = true

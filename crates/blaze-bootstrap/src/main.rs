@@ -25,12 +25,11 @@ use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_work
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockSource};
-use blaze_mem::{Frame, Tag};
-use blaze_own::{AString, Alloc, Bump, Erased, Heap};
+use blaze_own::{AString, Alloc, Bump, Heap, HeapArena};
 use blaze_pack::{FileBytes, PackView, SourceId};
 use blaze_scope::resolve::SourceTexts;
 use blaze_scope::units::{Member, Origin, unit_crates};
-use blaze_toolchain::shelf::{ShelfAt, open_manifest, open_pack};
+use blaze_toolchain::shelf::{HOME_SHELF, ShelfAt, open_manifest, open_pack};
 use blaze_toolchain::{PINNED, Shelf, ToolchainView};
 use blaze_unit_graph::{Package, Pass, Records, Resolution, Resolver, StoreSources};
 
@@ -57,12 +56,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         CliAction::Build(args) => {
-            let Ok(frame) = Frame::new(Tag::Nameres) else {
-                drop(write_err("blaze-bootstrap: failed to allocate arena frame\n"));
-                return ExitCode::from(1);
-            };
-            let erased = Erased::new(&frame);
-            let bump = erased.bump();
+            let arena = HeapArena::new();
+            let bump = arena.bump();
             match run_build(&args, bump) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
@@ -435,7 +430,7 @@ fn resolve_sysroot_dir<'a>(
             alloc,
         ))
     })?;
-    Ok(PathBuf::from(home).join(blaze_paths::home::TOOLCHAIN))
+    Ok(PathBuf::from(home).join(HOME_SHELF))
 }
 
 struct OfflineRecords<'a> {

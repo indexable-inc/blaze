@@ -1222,6 +1222,7 @@ pub enum BuildError {
     /// The flow lowering refused an `async` block's body when building its state recipe
     /// (`blaze_borrow::lower::lower_async_witness` / `state_recipe`), naming the exact `Refusal`
     /// form and item-relative byte range (rule 19).
+    #[cfg(feature = "borrow")]
     CoroutineRecipe { owner: ItemKey, ordinal: u32, refusal: blaze_borrow::lower::Refusal },
     /// An unsizing coercion at `expr` the build refuses by the rule `rule` (walk/unsize_nested.rs):
     /// through ADT `adt` (none: at the pointer itself), `why`: a struct where no field or more
@@ -1555,6 +1556,7 @@ impl fmt::Display for BuildError {
             BuildError::Coroutine(error) => {
                 write!(f, "an async block's body was not split: {error}")
             }
+            #[cfg(feature = "borrow")]
             BuildError::CoroutineRecipe { owner, ordinal, refusal } => write!(
                 f,
                 "async block {ordinal} of {:#x}: its state recipe was refused by flow lowering ({:?} at {}..{})",

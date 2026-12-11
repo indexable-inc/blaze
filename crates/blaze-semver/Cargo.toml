@@ -13,13 +13,18 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+data = ["dep:blaze-data"]
+
 [dependencies]
 # `String<A>` for an identifier past the inline size, and `Vec` for a requirement's comparators.
 blaze-own.workspace = true
 # Versions and requirements as values (their text), read strictly (`data`).
-blaze-data.workspace = true
+blaze-data = { workspace = true, optional = true }
 
 [dev-dependencies]
+blaze-semver = { workspace = true, features = ["data"] }
 # Properties: precedence is a total order consistent with equality, display parses back, and
 # a requirement agrees with its own interval; with a planted-bug control.
 blaze-sim.workspace = true

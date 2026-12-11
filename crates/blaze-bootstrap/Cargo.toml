@@ -18,42 +18,37 @@ name = "blaze-bootstrap"
 path = "src/main.rs"
 
 [dependencies]
-# Checked bodies -> AIR -> verified target LIR.
-blaze-build.workspace = true
+# Checked bodies -> AIR -> verified target LIR (without `blaze-borrow`).
+blaze-build = { path = "../blaze-build", default-features = false }
 # Code records, symbols, targets, and trap rows.
 blaze-code.workspace = true
 # Compile-time constant evaluator (`value_of`, `eval_len`, `eval_discriminant`, `Settle`).
 blaze-consteval.workspace = true
-# Effect-row and purity attribute reader (`MarksReader`, `ItemRow`, `EffectSet`), without `blaze-cap`.
-blaze-effects = { path = "../blaze-effects", default-features = false }
-# Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`).
-blaze-emit.workspace = true
-# Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker.
-blaze-export.workspace = true
-# O(1) SwissTable maps in explicit caller allocators.
-blaze-hash.workspace = true
+# Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`), without `blaze-sfi-verify`.
+blaze-emit = { path = "../blaze-emit", default-features = false }
+# Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker, without `blaze-native`.
+blaze-export = { path = "../blaze-export", default-features = false }
+# O(1) SwissTable maps in explicit caller allocators (without `shared` / `blaze-reclaim`).
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # Content-id / record-key hex formatting.
 blaze-hex.workspace = true
 # Item-layer keys (`blaze_id::ItemKey`, `CrateItemKey`).
 blaze-id.workspace = true
-# Domain-separated BLAKE3 `Hasher` and `ContentId`.
-blaze-ids.workspace = true
+# Domain-separated BLAKE3 `Hasher` and `ContentId` (without `data`/`roots`/`radix`/`rng`/`meter`).
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # Impl bucket shapes and trait marks (`SelfShape`, `trait_mark`).
 blaze-impls.workspace = true
 # Verified LIR function views and errors.
 blaze-lir.workspace = true
-# Sans-IO `Cargo.toml` workspace layout and `Cargo.lock` readers.
-blaze-manifest.workspace = true
-# Bulk-reclaimed `Frame` arena for offline `blaze-scope` resolution (`Bump`).
-blaze-mem.workspace = true
-# Explicit allocator capability (`Alloc`, `Bump`, `Heap`, `AVec`, `AString`, `Vec`, `String`).
+# Sans-IO `Cargo.toml` workspace layout and `Cargo.lock` readers (without `native`).
+blaze-manifest = { path = "../blaze-manifest", default-features = false }
+# Explicit allocator capability (`Alloc`, `Bump`, `Heap`, `HeapArena`, `AVec`, `AString`, `Vec`, `String`).
 blaze-own = { workspace = true, features = ["std"] }
 # Zero-copy offline `BLZFPK04` source pack reader (`PackView`, `SourceId`, `FileBytes`).
 blaze-pack.workspace = true
-# Canonical `$HOME/.blaze/toolchain` relative path.
-blaze-paths.workspace = true
-# Item-layer crate name resolution and macro expansion (`unit_crates`, `resolve_crates`).
-blaze-scope.workspace = true
+# Item-layer crate name resolution and macro expansion (`unit_crates`, `resolve_crates`)
+# without `records` (`blaze-columns`/`blaze-zstd`), `build-script`, or `parallel` (`blaze-lock`).
+blaze-scope = { path = "../blaze-scope", default-features = false }
 # Shared item-layer definitions (`ItemDetail`, `Range`, `DefKind`, `Namespace`, `ScopeError`).
 blaze-surface.workspace = true
 # Target `Machine`/`Arch`/`Os`, `Names`, and `bzcode10` record sealing/encoding.
@@ -61,7 +56,7 @@ blaze-tier.workspace = true
 # Pinned sysroot toolchain manifest and pack shelf reader.
 blaze-toolchain.workspace = true
 # Per-body type checker (`InferCtx`, `check`, `World`, `PortableTys`, `zir::to_typeck`)
-# without `blaze-formal`, `blaze-machine`, or `blaze-lint-defs`.
+# without `blaze-formal`, `blaze-machine`, `blaze-lint-defs`, or `blaze-regex`.
 blaze-typeck = { path = "../blaze-typeck", default-features = false }
 # Sans-IO Cargo unit graph resolution (`Resolution`, `Ask`, `UnitGraph`, `StoreSources`).
 blaze-unit-graph.workspace = true

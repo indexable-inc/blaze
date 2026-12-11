@@ -196,6 +196,7 @@ pub(super) fn add_macro_side<'a>(
             deps,
             cfg,
             build_script: u.build_script.is_some(),
+            #[cfg(feature = "build-script")]
             script: None,
         });
     }
@@ -382,6 +383,7 @@ fn side_toolchain<'a>(
             deps,
             cfg,
             build_script: false,
+            #[cfg(feature = "build-script")]
             script: None,
         });
     }

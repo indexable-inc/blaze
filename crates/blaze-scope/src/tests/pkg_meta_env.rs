@@ -76,6 +76,7 @@ fn a_crate_s_env_holds_its_manifest_s_metadata_and_version_parts() {
 /// `of(facts())` answers as the original, the metadata kept apart from a script pair that
 /// shadows one of its names; `clone_in` keeps it too.
 #[test]
+#[cfg(feature = "build-script")]
 fn the_metadata_round_trips_through_facts_and_a_script_pair_shadows_it() {
     let root = root();
     let alloc = root.alloc();

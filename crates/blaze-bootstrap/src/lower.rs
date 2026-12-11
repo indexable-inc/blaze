@@ -5,12 +5,9 @@
 //! qualified paths (`<T as Trait<A>>::Assoc` -> `PNode::Alias`), trait object `dyn Trait` lowering
 //! (`PortableTys::dynamic`), argument-position `impl Trait`, generic bounds & `where` clauses
 //! (`PClause::Trait`, `PClause::Projection`, `PClause::Const`, `PClause::ForFields`, plus implicit
-//! `Sized` unless `?Sized`), effect/purity marks (`blaze-effects::MarksReader`), repr/valid-range
-//! attributes, and full `LangItem` attribute mapping.
+//! `Sized` unless `?Sized`), purity/repr/valid-range attributes, and full `LangItem` mapping.
 
 use blaze_build::layout::{IntRepr, ReprAttrs, ValidRange};
-use blaze_effects::check::Declared;
-use blaze_effects::{Args as EffectArgs, EffectSet, ItemRow, MarksReader};
 use blaze_hash::{FixedState, Map};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
@@ -26,7 +23,7 @@ use blaze_typeck::{
     PNode, PTy, PTys, PortableTys, Prim, Safety, TraitFlags, TypeAttrs, UintTy, UsingParam,
 };
 use blaze_zir::body::form::{
-    self, AttrMeta, Bound, ConstIdx, GenericArg, GenericParam, Param, PathIdx, SegKind, Segment,
+    self, Bound, ConstIdx, GenericArg, GenericParam, Param, PathIdx, SegKind, Segment,
     SelfKind, TypeId, TypeRef, WherePred,
 };
 use blaze_zir::body::machine::sig;
@@ -1469,10 +1466,9 @@ pub struct ParsedFnMeta<'a> {
     pub is_const: bool,
     pub fn_attrs: FnAttrs,
     pub type_attrs: TypeAttrs,
-    pub effect_row: ItemRow,
 }
 
-/// Parses function attributes including `blaze-effects::MarksReader` effect/purity marks.
+/// Parses function attributes including purity, ABI, intrinsic, and inline hints.
 pub fn parse_fn_meta<'a>(
     view: &ZirBodyView<'_>,
     flags: u32,
@@ -1489,10 +1485,8 @@ pub fn parse_fn_meta<'a>(
     if is_const {
         type_attrs.0 |= TypeAttrs::CONST_BODY;
     }
-
-    let mut marks = MarksReader::new();
     if (flags & sig::PURE) != 0 {
-        marks.read_sig_pure();
+        type_attrs.0 |= TypeAttrs::PURE;
     }
 
     if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
@@ -1504,15 +1498,8 @@ pub fn parse_fn_meta<'a>(
                 continue;
             };
             let args_text = view.text_at(attr.args).ok().unwrap_or("");
-            let effect_args = match attr.meta {
-                AttrMeta::Path => EffectArgs::None,
-                AttrMeta::Tokens => EffectArgs::Tokens(args_text),
-                AttrMeta::KeyValue | AttrMeta::Unsafe => EffectArgs::Other,
-            };
-            if marks.read(path, effect_args) {
-                continue;
-            }
             match path {
+                "blaze::pure" => type_attrs.0 |= TypeAttrs::PURE,
                 "no_mangle" => no_mangle = true,
                 "export_name" | "link_name" => {
                     let rhs = args_text.trim().trim_start_matches('=').trim();
@@ -1547,30 +1534,6 @@ pub fn parse_fn_meta<'a>(
         }
     }
 
-    let effect_row = marks.finish();
-    // Stamp typeck-visible effect attributes (`TypeAttrs::PURE`, `DEVICE`, `CONVERGENT`);
-    // never stamp LIR `FnAttrs::PURE` without a verified body purity proof.
-    match effect_row {
-        ItemRow::Declared(Declared::Exact(set)) | ItemRow::Declared(Declared::Bound(set)) => {
-            if set.is_pure() {
-                type_attrs.0 |= TypeAttrs::PURE;
-            }
-            if set.contains(EffectSet::DEVICE) {
-                type_attrs.0 |= TypeAttrs::DEVICE;
-            }
-            if set.contains(EffectSet::CONVERGENT) {
-                type_attrs.0 |= TypeAttrs::CONVERGENT;
-                fn_attrs.0 |= FnAttrs::GPU_CONVERGENT;
-            }
-        }
-        ItemRow::Trusted { bound, .. } => {
-            if bound.is_pure() {
-                type_attrs.0 |= TypeAttrs::PURE;
-            }
-        }
-        ItemRow::Unmarked | ItemRow::Malformed(_) => {}
-    }
-
     ParsedFnMeta {
         no_mangle,
         export_name,
@@ -1580,7 +1543,6 @@ pub fn parse_fn_meta<'a>(
         is_const,
         fn_attrs,
         type_attrs,
-        effect_row,
     }
 }
 

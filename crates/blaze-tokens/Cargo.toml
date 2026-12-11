@@ -23,7 +23,7 @@ parser = { path = "../parser", default-features = false }
 blaze-format-core.workspace = true
 # `ContentId`, `Hasher`: the token digest, in its own domain. By path: the workspace entry turns
 # on its serde adapter.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # `CrateItemKey`, `ItemKey`: a mark's definition site.
 blaze-id.workspace = true
 # `DefSite`, `Transparency`, `Edition`: a mark's words, defined once there.
@@ -33,7 +33,7 @@ blaze-surface.workspace = true
 blaze-own.workspace = true
 # `FrameMap`, `FixedState`: the builder's table from a lexeme's hash to its number. By path: the
 # workspace entry turns on serde and the shared tables.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 
 [dev-dependencies]
 # `testing::arena()` and `testing::CountingBump`: the tests' arena, and one that counts frees.

@@ -60,14 +60,27 @@ use blaze_code::record::Symbol;
 use blaze_code::unwind::{self, Action, Frame, Row as UnwindRow, UnwindError, reg};
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
 
-use blaze_native::image::{Image, Region as NativeRegion};
+#[cfg(feature = "native")]
+use blaze_native::image::Region as NativeRegion;
+use crate::input::Image;
+#[cfg(feature = "native")]
 use blaze_native::unwind::{self as native_unwind, Row};
+#[cfg(not(feature = "native"))]
+use crate::unwind_info::{self as native_unwind, Row};
 
 use crate::bytes::{sleb, uleb};
 use crate::error::ExportError;
 use crate::input::Platform;
 use crate::layout::{Laid, Member};
+#[cfg(feature = "native")]
 use crate::native_merge::MergeError;
+
+#[cfg(feature = "native")]
+fn unwind_index_error(error: blaze_native::unwind::UnwindInfoError) -> ExportError {
+    ExportError::NativeUnwind { error }
+}
+#[cfg(not(feature = "native"))]
+fn unwind_index_error(error: ExportError) -> ExportError { error }
 use crate::par::{ExportRunner, SequentialExportRunner, resize_zero};
 
 /// `DW_EH_PE_pcrel | DW_EH_PE_sdata4`.
@@ -85,6 +98,7 @@ const DWARF_OFFSET: u32 = 0x00ff_ffff;
 /// `UNWIND_ARM64_MODE_MASK`.
 const MODE_MASK: u32 = 0x0f00_0000;
 /// The page a native image's stand-in place is rounded to while the room is measured.
+#[cfg(feature = "native")]
 const NATIVE_PAGE: u64 = 0x4000;
 /// The alignment of the first table (`eh_frame`'s entries are 8-byte multiples) after the code.
 const TABLES_ALIGN: u64 = 8;
@@ -161,6 +175,7 @@ pub struct Outside<'o, 'n> {
     pub shift: u64,
 }
 
+#[cfg(feature = "native")]
 impl Outside<'_, '_> {
     /// The image's merged eh_frame: its image address and bytes.
     fn eh_frame(&self) -> Result<(u64, &[u8]), ExportError> {
@@ -345,6 +360,8 @@ fn measure_tables(
     platform: Platform,
     outside: Option<&Outside<'_, '_>>,
 ) -> Result<u64, ExportError> using alloc: Alloc<'_> {
+    #[cfg(not(feature = "native"))]
+    let _ = outside;
     let mut scratch_lsda = LinearGuard::new(Vec::new(), |v: Vec<u8>| v.free());
     let mut given = LinearGuard::new(Vec::with_capacity(covered.len()), |v: Vec<Given>| v.free());
     let mut except_len = 0u64;
@@ -426,7 +443,9 @@ fn measure_tables(
         given[k].fde = Some(u32_of(start, "an FDE's offset in eh_frame")?);
         eh_frame_len += fde_len;
     }
+    #[cfg(feature = "native")]
     let native_at = usize::try_from(eh_frame_len).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: eh_frame_len })?;
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
         eh_frame_len += bytes.len() as u64;
@@ -440,7 +459,10 @@ fn measure_tables(
 
     let index_len: u64 = match platform {
         Platform::MacosArm64 => {
+            #[cfg(feature = "native")]
             let native_rows = outside.map_or(0, |o| o.image.unwind.len());
+            #[cfg(not(feature = "native"))]
+            let native_rows = 0;
             let mut rows = LinearGuard::new(Vec::with_capacity(covered.len() + native_rows), |v: Vec<Row>| v.free());
             for (k, c) in covered.iter().enumerate() {
                 let end = match covered.get(k + 1) {
@@ -450,6 +472,7 @@ fn measure_tables(
                 let length = u32_of(end - c.at, "a function's length in __unwind_info")?;
                 rows.push(Row { start: c.at, length, encoding: encoding(c, given[k])?, personality: None, lsda: None });
             }
+            #[cfg(feature = "native")]
             if let Some(o) = outside {
                 let moved = u32_of(native_at as u64, "the native FDEs' offset in eh_frame")?;
                 for r in o.image.unwind.iter() {
@@ -470,7 +493,7 @@ fn measure_tables(
                     });
                 }
             }
-            native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
+            native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(functions),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,
@@ -867,6 +890,9 @@ fn tables_par<R: ExportRunner>(
     }
     let fdes_total = fde_cursor - cie_len;
     let native_at = fde_cursor;
+    #[cfg(not(feature = "native"))]
+    let native_bytes: &[u8] = &[];
+    #[cfg(feature = "native")]
     let native_bytes = match outside {
         Some(o) => {
             let (_, bytes) = o.eh_frame()?;
@@ -962,6 +988,7 @@ fn tables_par<R: ExportRunner>(
     }
 
     // Native `eh_frame` tail + pc-relative relocations (followed by the 4 zero terminator bytes already in `f`).
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, bytes) = o.eh_frame()?;
         if let Some(dst) = f.get_mut(native_at..native_at + bytes.len()) {
@@ -1014,12 +1041,12 @@ fn tables_par<R: ExportRunner>(
 }
 
 /// Adapts the native image writer's stored-allocator output at its API boundary.
-fn append_native_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
-    let len = native_unwind::unwind_info_len(rows).map_err(|error| ExportError::NativeUnwind { error })?;
+fn append_unwind_info(rows: &[Row], out: &mut Vec<u8>) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    let len = native_unwind::unwind_info_len(rows).map_err(unwind_index_error)?;
     out.try_reserve_exact(len).map_err(|_| ExportError::TooLarge { what: "__unwind_info's bytes (allocation)", len: u64::try_from(len).unwrap_or(u64::MAX) })?;
     let mut bytes = blaze_own::Vec::new_in(alloc);
     bytes.try_reserve_exact(len).map_err(|_| ExportError::TooLarge { what: "__unwind_info's bytes (allocation)", len: u64::try_from(len).unwrap_or(u64::MAX) })?;
-    native_unwind::unwind_info(rows, &mut bytes).map_err(|error| ExportError::NativeUnwind { error })?;
+    native_unwind::unwind_info(rows, &mut bytes).map_err(unwind_index_error)?;
     out.extend_from_slice(&bytes);
     Ok(())
 }
@@ -1033,7 +1060,12 @@ fn write_unwind_info_par<R: ExportRunner>(
     out: &mut Vec<u8>,
     runner: &R,
 ) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    #[cfg(not(feature = "native"))]
+    let _ = (outside, native_at);
+    #[cfg(feature = "native")]
     let native_rows = outside.map_or(0, |o| o.image.unwind.len());
+    #[cfg(not(feature = "native"))]
+    let native_rows = 0;
     let mut rust_rows = LinearGuard::new(Vec::with_capacity(covered.len()), |v: Vec<Result<Row, ExportError>>| v.free());
     rust_rows.resize(
         covered.len(),
@@ -1063,6 +1095,7 @@ fn write_unwind_info_par<R: ExportRunner>(
     for r in rust_rows.iter().copied() {
         rows.push(r?);
     }
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let moved = u32_of(u64::try_from(native_at).unwrap_or(u64::MAX), "the native FDEs' offset in eh_frame")?;
         for r in o.image.unwind.iter() {
@@ -1083,7 +1116,7 @@ fn write_unwind_info_par<R: ExportRunner>(
             });
         }
     }
-    append_native_unwind_info(&rows, out)
+    append_unwind_info(&rows, out)
 }
 
 /// The tables for `covered` (sorted by address), the personality routine at `personality_at`,
@@ -1183,6 +1216,7 @@ fn tables(
     }
     // The native image's CIEs and FDEs, after Rust's, before the one terminator.
     let native_at = f.len();
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
         f.extend_from_slice(bytes);
@@ -1203,6 +1237,7 @@ fn tables(
     }
     // The image's pc-relative fields: an address inside its eh_frame moved with the copy, any
     // other with the image (`shift`); each field is the difference of the two, re-encoded.
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, bytes) = o.eh_frame()?;
         let len = bytes.len() as u64;
@@ -1272,7 +1307,12 @@ fn write_unwind_info(
     native_at: usize,
     out: &mut Vec<u8>,
 ) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    #[cfg(not(feature = "native"))]
+    let _ = (outside, native_at);
+    #[cfg(feature = "native")]
     let native_rows = outside.map_or(0, |o| o.image.unwind.len());
+    #[cfg(not(feature = "native"))]
+    let native_rows = 0;
     let mut rows = LinearGuard::new(Vec::with_capacity(covered.len() + native_rows), |v: Vec<Row>| v.free());
     for (k, c) in covered.iter().enumerate() {
         let end = match covered.get(k + 1) {
@@ -1282,6 +1322,7 @@ fn write_unwind_info(
         let length = u32_of(end - c.at, "a function's length in __unwind_info")?;
         rows.push(Row { start: c.at, length, encoding: encoding(c, given[k])?, personality: None, lsda: None });
     }
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let moved = u32_of(native_at as u64, "the native FDEs' offset in eh_frame")?;
         for r in o.image.unwind.iter() {
@@ -1302,7 +1343,7 @@ fn write_unwind_info(
             });
         }
     }
-    append_native_unwind_info(&rows, out)
+    append_unwind_info(&rows, out)
 }
 
 /// ELF's `.eh_frame_hdr` at image offset `hdr_at`, for the `functions` FDEs of `eh_frame` at
@@ -1318,12 +1359,15 @@ fn write_eh_frame_hdr(
     functions: u32,
     out: &mut Vec<u8>,
 ) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    #[cfg(not(feature = "native"))]
+    let _ = (outside, native_at);
     out.push(1);
     out.push(PCREL_SDATA4);
     out.push(UDATA4);
     out.push(DATAREL_SDATA4);
     out.extend_from_slice(&rel32(eh_frame_at, hdr_at + 4, "eh_frame_hdr's eh_frame_ptr")?);
     out.extend_from_slice(&functions.to_le_bytes());
+    #[cfg(feature = "native")]
     let table_start = out.len();
     for (k, c) in covered.iter().enumerate() {
         let Some(fde) = given[k].fde else {
@@ -1332,6 +1376,7 @@ fn write_eh_frame_hdr(
         out.extend_from_slice(&rel32(c.at, hdr_at, "an initial location in eh_frame_hdr")?);
         out.extend_from_slice(&rel32(eh_frame_at + u64::from(fde), hdr_at, "an FDE address in eh_frame_hdr")?);
     }
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (was, _) = o.eh_frame()?;
         let native_off = u64::try_from(native_at).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: u64::MAX })?;
@@ -1534,13 +1579,18 @@ pub fn eh_room_with_par<R: ExportRunner>(
 
     let base = up(at, TABLES_ALIGN);
     let personality_at = personality.map(|_| 0u64);
+    #[cfg(feature = "native")]
     let page = match platform {
         Platform::MacosArm64 => NATIVE_PAGE,
         Platform::LinuxArm64 => crate::elf::PAGE,
         Platform::LinuxX86_64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => crate::elf::PAGE_X86_64,
     };
+    #[cfg(feature = "native")]
     let standin = natives.map(|image| Outside { image, shift: up(base, page) + page });
+    #[cfg(feature = "native")]
     let outside = standin.as_ref();
+    #[cfg(not(feature = "native"))]
+    let _ = natives;
 
     // Deterministic fold pass 2: compute `except_tab` length and landing count.
     let mut except_len = 0u64;
@@ -1605,7 +1655,9 @@ pub fn eh_room_with_par<R: ExportRunner>(
         fde_offs.push(fde);
     }
 
+    #[cfg(feature = "native")]
     let native_at = usize::try_from(eh_frame_len).map_err(|_| ExportError::TooLarge { what: "native eh_frame offset", len: eh_frame_len })?;
+    #[cfg(feature = "native")]
     if let Some(o) = outside {
         let (_, bytes) = o.eh_frame()?;
         eh_frame_len += bytes.len() as u64;
@@ -1619,7 +1671,10 @@ pub fn eh_room_with_par<R: ExportRunner>(
 
     let index_len: u64 = match platform {
         Platform::MacosArm64 => {
+            #[cfg(feature = "native")]
             let native_rows = outside.map_or(0, |o| o.image.unwind.len());
+            #[cfg(not(feature = "native"))]
+            let native_rows = 0;
             let mut rust_rows = LinearGuard::new(Vec::with_capacity(n), |v: Vec<Result<Row, ExportError>>| v.free());
             rust_rows.resize(
                 n,
@@ -1664,6 +1719,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
             for r in rust_rows.iter().copied() {
                 rows.push(r?);
             }
+            #[cfg(feature = "native")]
             if let Some(o) = outside {
                 let moved = u32_of(u64::try_from(native_at).unwrap_or(u64::MAX), "the native FDEs' offset in eh_frame")?;
                 for r in o.image.unwind.iter() {
@@ -1684,7 +1740,7 @@ pub fn eh_room_with_par<R: ExportRunner>(
                     });
                 }
             }
-            native_unwind::unwind_info_len(&rows).map_err(|error| ExportError::NativeUnwind { error })? as u64
+            native_unwind::unwind_info_len(&rows).map_err(unwind_index_error)? as u64
         }
         Platform::LinuxArm64 | Platform::LinuxX86_64 => 12 + 8 * u64::from(fn_count),
         Platform::WindowsX86_64 | Platform::WindowsArm64 => 0,

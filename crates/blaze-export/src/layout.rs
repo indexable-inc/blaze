@@ -332,15 +332,8 @@ impl Laid<'_, '_> {
     /// Mach-O `section$start$<SEG>$<SEC>` / `section$end$<SEG>$<SEC>` / `segment$...` /
     /// `__mh_*_header`) to its image offset in `self`, or `None` for an ordinary external symbol.
     pub fn resolve_synthetic(&self, platform: Platform, is_dylib: bool, name: &str) -> Option<u64> {
-        use blaze_native::Platform as NativePlatform;
-        use blaze_native::synthetic::{self, Synthetic};
-        let native_platform = match platform {
-            Platform::MacosArm64 => NativePlatform::MacosArm64,
-            Platform::LinuxArm64 => NativePlatform::LinuxArm64,
-            Platform::LinuxX86_64 => NativePlatform::LinuxX86_64,
-            Platform::WindowsX86_64 | Platform::WindowsArm64 => return None,
-        };
-        let syn = synthetic::of_unmangled(native_platform, name.as_bytes())?;
+        use crate::synthetic::{self, Synthetic};
+        let syn = synthetic::of_unmangled(platform, name.as_bytes())?;
         match syn {
             Synthetic::DsoHandle => Some(0),
             Synthetic::DylibHeader => is_dylib.then_some(0),

@@ -1,14 +1,16 @@
-//! Sorting by name for determinism (docs/plan.md, "Sorting and ordering"):
+//! Name ordering for determinism (docs/plan.md, "Sorting and ordering"). With the `radix` feature:
 //! a radix sort of each name's [`order_key`], then the bytes only within a run of one key.
 //!
 //! Names that are interned symbols carry their order key already (`intern::Symbol::cmp_order`);
 //! this is for byte strings that aren't: linker symbol names, paths, test names.
 //!
-//! Cost: one 8-byte load per name per pass of [`radix::sort_by_key`], then a comparison sort of
+//! Cost: one 8-byte load per name per pass of `radix::sort_by_key`, then a comparison sort of
 //! each run of names sharing their first 8 bytes.
 
+#[cfg(feature = "radix")]
 use core::cmp::Ordering;
 
+#[cfg(feature = "radix")]
 use crate::radix;
 
 /// The order key of a name: its first 8 bytes big-endian, zero-padded. Two keys compare as the
@@ -27,17 +29,20 @@ pub const fn order_key(bytes: &[u8]) -> u64 {
 
 /// Sorts `items` by the bytes of `name`, stably: the order of
 /// `items.sort_by(|a, b| name(a).cmp(name(b)))`. At most 2^32 items.
+#[cfg(feature = "radix")]
 pub fn sort_by_name<T>(items: &mut [T], name: impl Fn(&T) -> &[u8]) {
     sort_by_key_then(items, |it| order_key(name(it)), |a, b| name(a).cmp(name(b)));
 }
 
 /// [`sort_by_name`] for names kept outside the items, such as indices into a table of names.
+#[cfg(feature = "radix")]
 pub fn sort_by_name_in<'n, T>(items: &mut [T], name: impl Fn(&T) -> &'n [u8]) {
     sort_by_key_then(items, |it| order_key(name(it)), |a, b| name(a).cmp(name(b)));
 }
 
 /// Sorts `items` stably by `cmp`, of which `key` is a coarser order: `key(a) < key(b)` implies
 /// `cmp(a, b)` is `Less`.
+#[cfg(feature = "radix")]
 fn sort_by_key_then<T>(items: &mut [T], key: impl Fn(&T) -> u64, cmp: impl Fn(&T, &T) -> Ordering) {
     if items.len() <= radix::SMALL {
         items.sort_by(&cmp);

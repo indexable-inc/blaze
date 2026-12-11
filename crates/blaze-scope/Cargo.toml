@@ -13,15 +13,21 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+records = ["dep:blaze-columns", "dep:blaze-zstd"]
+build-script = ["dep:blaze-build-script"]
+parallel = ["dep:blaze-lock"]
+
 [dependencies]
 # `ItemKey`, `CrateItemKey`, `ContentId`: every module, item and crate is named by its key.
 blaze-id.workspace = true
 # `enc::{IntView, IdView}`: columnar encoding for `ItemsRecord` tables (rule 30, rule 51).
-blaze-columns.workspace = true
+blaze-columns = { workspace = true, optional = true }
 # `ZstdEncoder` / `decompress_in`: pure no_std zstd compression for cold `ExpansionRecord` payloads.
-blaze-zstd.workspace = true
+blaze-zstd = { workspace = true, optional = true }
 # `HashMap`: the machine's single-owner indexes, in the allocator it is made in.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # The words of the item layer (`Namespace`, `Def`, `Binding`, `Visibility`, ...), the working
 # forms of the records the machine reads and writes (`DeclsBuilder`, `CrateRootBuilder`,
 # `ScopeBuilder`) and `Items`, which `RecordFacts` reads them through: one home for each.
@@ -36,16 +42,16 @@ blaze-memchr.workspace = true
 # task/lower.rs: `Outline`, a file's items, which the source lowering reads.
 blaze-zir.workspace = true
 # task/lower.rs: `Hasher`, the keys of the lowered items and the cfg's digest.
-blaze-ids.workspace = true
+blaze-ids = { path = "../blaze-ids", default-features = false }
 # resolve.rs: the item macros a crate's names need, expanded as the solver names them.
-blaze-expand.workspace = true
+blaze-expand = { path = "../blaze-expand", default-features = false }
 # expansion_records.rs: the origin column's deltas, LEB128 by its one home.
 blaze-leb128.workspace = true
 # resolve.rs: `OutputsRef`, a crate's build-script outputs read in place from their record, and
 # `cx::ScriptCx`, which lays them over the expansion host (`env!("OUT_DIR")`, `include!` of a
 # generated file). Path dep with `default-features = false` sheds the `runner` feature
 # (`blaze-spawn`, `blaze-git-fetch`, `blaze-json`, `blaze-pins`).
-blaze-build-script = { path = "../blaze-build-script", default-features = false }
+blaze-build-script = { path = "../blaze-build-script", default-features = false, optional = true }
 # resolve.rs: `FormatError`, why a record written does not read back.
 blaze-format.workspace = true
 # graph.rs: `Implicit`, what a unit is given without naming it (its `std`, its prelude), from
@@ -60,9 +66,10 @@ edition.workspace = true
 # resolve.rs, crate_scope.rs, prepares.rs, expansions.rs: `blaze_lock::{Lock, ReadLock, Signal}`,
 # the tree's one `#![no_std]` lock home, between the solver's threads and the ready queue's
 # workers. Severs the 108K LOC choke edge to `blaze-core`.
-blaze-lock.workspace = true
+blaze-lock = { workspace = true, optional = true }
 
 [dev-dependencies]
+blaze-scope.workspace = true
 blaze-sim.workspace = true
 # tests/target_facts.rs: `cpus::features`, the pinned rustc's features of each CPU, which the
 # target's feature list must equal.

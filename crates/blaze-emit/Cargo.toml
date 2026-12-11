@@ -26,9 +26,14 @@ blaze-tier.workspace = true
 # `opt/bolt.rs`: BOLT basic-block hashers.
 blaze-blake3.workspace = true
 # Validates the final bytes of deterministic Tier-1 SFI emission.
-blaze-sfi-verify.workspace = true
+blaze-sfi-verify = { workspace = true, optional = true }
+
+[features]
+default = []
+sfi = ["dep:blaze-sfi-verify"]
 
 [dev-dependencies]
+blaze-emit = { workspace = true, features = ["sfi"] }
 # `Alloc::global()`, the handle the record tests hand `emit_record`.
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # The reference evaluator every emitted function is compared with, and the one generator of

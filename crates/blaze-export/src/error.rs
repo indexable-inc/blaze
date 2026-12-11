@@ -9,13 +9,20 @@ use blaze_code::place::PlaceError;
 use blaze_code::record::{Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
+#[cfg(feature = "native")]
 use blaze_native::unwind::UnwindInfoError;
 
 use crate::input::Platform;
+#[cfg(feature = "native")]
 use crate::native_merge::MergeError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExportError {
+    /// A Rust Mach-O unwind index exceeds the format or has overlapping rows.
+    #[cfg(not(feature = "native"))]
+    UnwindIndex { what: &'static str, at: u64 },
+    /// The chosen output platform cannot represent this input.
+    UnsupportedPlatform,
     /// The source line table could not describe the placed code.
     DebugLine(crate::dwarf::DwarfError),
     /// A site of a placed function could not be completed (its instruction is not the one its
@@ -105,9 +112,11 @@ pub enum ExportError {
     /// loader knows its address, through its GOT word.
     AddressOfOutside { from: Symbol, target: Target, at: u32 },
     /// The program's native image could not be merged (native_merge.rs, NATIVE.md W9).
+#[cfg(feature = "native")]
     Native(MergeError),
     /// The file's one `__unwind_info` (Rust rows and the native image's) was refused by its
     /// writer (blaze-native unwind.rs).
+#[cfg(feature = "native")]
     NativeUnwind { error: UnwindInfoError },
     /// An exported symbol requested for a dylib (`export_dylib`) is neither a placed function nor
     /// a placed static/vtable.
@@ -375,7 +384,12 @@ impl fmt::Display for ExportError {
                 "export: function {from}: the address relocation at byte {at} names the C name {}, whose address only the loader knows; a C name is reached through its GOT word (rule: export never leaves a hole (run.md, \"Export\"))",
                 target.symbol
             ),
+            ExportError::UnsupportedPlatform => write!(f, "export: input is unsupported on the output platform"),
+            #[cfg(not(feature = "native"))]
+            ExportError::UnwindIndex { what, at } => write!(f, "export: {what} in the Mach-O unwind index at {at:#x}"),
+            #[cfg(feature = "native")]
             ExportError::Native(error) => write!(f, "export: {error} (NATIVE.md 3.9)"),
+#[cfg(feature = "native")]
             ExportError::NativeUnwind { error } => {
                 write!(f, "export: the unwind index over the program's and the native image's rows is refused: {error:?} (NATIVE.md 3.9)")
             }

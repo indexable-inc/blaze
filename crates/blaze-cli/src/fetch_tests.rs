@@ -295,7 +295,7 @@ fn git_pack_and_idx_of(objects: &[(blaze_git_fetch::Kind, &[u8])]) -> (OwnVec<u8
     let mut entries: std::vec::Vec<(blaze_git_fetch::Oid, u32)> = std::vec::Vec::new();
     for (kind, bytes) in objects {
         let offset = u32::try_from(pack.len()).unwrap_or(0);
-        entries.push((blaze_git_fetch::Oid::of(*kind, bytes), offset));
+        entries.push((blaze_git_fetch::oid_of(*kind, bytes), offset));
         let number: u8 = match kind {
             blaze_git_fetch::Kind::Commit => 1,
             blaze_git_fetch::Kind::Tree => 2,
@@ -383,20 +383,20 @@ fn unit_g<'f>(units: &'f [Unit<'f, 'static>]) -> Option<&'f Unit<'f, 'static>> {
 /// Expected: `test fetch::tests::a_git_commit_in_cargos_git_db_is_adopted_by_the_locks_commit_and_held ... ok`
 #[test]
 fn a_git_commit_in_cargos_git_db_is_adopted_by_the_locks_commit_and_held() {
-    use blaze_git_fetch::{Kind as GitKind, Oid};
+    use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
 
     let io = Io::simulated(SimWorld::new(29, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
     let lib = b"pub fn g() -> u32 { 42 }\n";
     let manifest = b"[package]\nname = \"g\"\nversion = \"0.1.0\"\n";
-    let lib_oid = Oid::of(GitKind::Blob, lib);
-    let manifest_oid = Oid::of(GitKind::Blob, manifest);
+    let lib_oid = oid_of(GitKind::Blob, lib);
+    let manifest_oid = oid_of(GitKind::Blob, manifest);
     let src_tree = git_tree_of(&mut [("lib.rs", 0o100644, lib_oid)]);
-    let src_oid = Oid::of(GitKind::Tree, src_tree.as_slice());
+    let src_oid = oid_of(GitKind::Tree, src_tree.as_slice());
     let root_tree = git_tree_of(&mut [("Cargo.toml", 0o100644, manifest_oid), ("src", 0o40000, src_oid)]);
-    let root_oid = Oid::of(GitKind::Tree, root_tree.as_slice());
+    let root_oid = oid_of(GitKind::Tree, root_tree.as_slice());
     let commit_bytes = std::format!("tree {root_oid}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\ninit\n");
-    let commit = Oid::of(GitKind::Commit, commit_bytes.as_bytes());
+    let commit = oid_of(GitKind::Commit, commit_bytes.as_bytes());
     let lock = git_lock_text(commit);
 
     // Split across loose commit + 2 separate packfiles to verify whole-ODB adoption.
@@ -466,7 +466,7 @@ fn a_git_commit_in_cargos_git_db_is_adopted_by_the_locks_commit_and_held() {
 /// Expected: `test fetch::tests::a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named ... ok`
 #[test]
 fn a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named() {
-    use blaze_git_fetch::{Kind as GitKind, Oid};
+    use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
 
     let io = Io::simulated(SimWorld::new(31, Limits::USUAL));
     let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
@@ -520,7 +520,7 @@ fn a_git_db_without_the_pinned_commit_or_tampered_is_refused_and_named() {
 #[cfg(unix)]
 #[test]
 fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
-    use blaze_git_fetch::{Kind as GitKind, Oid};
+    use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
 
     let base = std::env::temp_dir().join(std::format!("blaze-git-db-confined-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -535,16 +535,16 @@ fn a_symlink_inside_cargos_git_db_is_refused_by_confined_reads() {
 
     let lib = b"pub fn leaked() {}\n";
     let manifest = b"[package]\nname = \"g\"\nversion = \"0.1.0\"\n";
-    let src_tree = git_tree_of(&mut [("lib.rs", 0o100644, Oid::of(GitKind::Blob, lib))]);
+    let src_tree = git_tree_of(&mut [("lib.rs", 0o100644, oid_of(GitKind::Blob, lib))]);
     let root_tree = git_tree_of(&mut [
-        ("Cargo.toml", 0o100644, Oid::of(GitKind::Blob, manifest)),
-        ("src", 0o40000, Oid::of(GitKind::Tree, src_tree.as_slice())),
+        ("Cargo.toml", 0o100644, oid_of(GitKind::Blob, manifest)),
+        ("src", 0o40000, oid_of(GitKind::Tree, src_tree.as_slice())),
     ]);
     let commit_bytes = std::format!(
         "tree {}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\ninit\n",
-        Oid::of(GitKind::Tree, root_tree.as_slice())
+        oid_of(GitKind::Tree, root_tree.as_slice())
     );
-    let commit = Oid::of(GitKind::Commit, commit_bytes.as_bytes());
+    let commit = oid_of(GitKind::Commit, commit_bytes.as_bytes());
     let (pack, idx) = git_pack_and_idx_of(&[
         (GitKind::Blob, lib),
         (GitKind::Blob, manifest),

@@ -26,7 +26,7 @@ blaze-id.workspace = true
 # By path: the workspace entry turns on its `serde`, which would bring serde.
 blaze-format.workspace = true
 # `HashMap`: a task's table from item keys to its local numbers.
-blaze-hash.workspace = true
+blaze-hash = { path = "../blaze-hash", default-features = false }
 # A bucket hash's digits through `{}`.
 blaze-hex.workspace = true
 # `Vec`: every builder's rows, in the allocator its caller names.

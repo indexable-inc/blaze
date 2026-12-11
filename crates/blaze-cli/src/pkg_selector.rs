@@ -1048,7 +1048,7 @@ pub(crate) fn expand_package_specs<'f>(
 
 #[cfg(test)]
 mod tests {
-    use blaze_git_fetch::{Kind as GitKind, Oid};
+    use blaze_git_fetch::{Kind as GitKind, Oid, oid_of};
     use blaze_own::{String as OwnString, Vec as OwnVec};
     use bstd::fs::{Content, Dir, FsKind, ReadWrite};
     use bstd::io::{Io, Limits, SimWorld};
@@ -1137,13 +1137,13 @@ blaze-core-pkg = { path = "../core" }
     /// extension) inside `SimWorld` so subsequent untracked/modified files under a single crate
     /// resolve exclusively to that package.
     fn init_minimal_git_repo(cx: &bstd::Cx, root: &Dir<ReadWrite>) {
-        let empty_tree = Oid::of(GitKind::Tree, b"");
+        let empty_tree = oid_of(GitKind::Tree, b"");
         let tree_hex = empty_tree.hex();
         let tree_hex_str = core::str::from_utf8(&tree_hex).expect("hex");
         let commit_body = std::format!(
             "tree {tree_hex_str}\nauthor Test <t@example.com> 1700000000 +0000\ncommitter Test <t@example.com> 1700000000 +0000\n\ninit\n"
         );
-        let commit_oid = Oid::of(GitKind::Commit, commit_body.as_bytes());
+        let commit_oid = oid_of(GitKind::Commit, commit_body.as_bytes());
         let commit_hex = commit_oid.hex();
         let commit_hex_str = core::str::from_utf8(&commit_hex).expect("commit hex");
 
@@ -1177,7 +1177,7 @@ blaze-core-pkg = { path = "../core" }
             for field in [0u32, 0, 0, 0, 0, (i as u32) + 1, 0o100644, 0, 0, tracked_bytes.len() as u32] {
                 idx.extend_from_slice(&field.to_be_bytes());
             }
-            idx.extend_from_slice(&Oid::of(GitKind::Blob, tracked_bytes).0);
+            idx.extend_from_slice(&oid_of(GitKind::Blob, tracked_bytes).0);
             idx.extend_from_slice(&(tracked_path.len() as u16).to_be_bytes());
             idx.extend_from_slice(tracked_path.as_bytes());
             let entry_len = idx.len() - entry_start;

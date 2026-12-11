@@ -3,7 +3,7 @@
 //! `macro_parser.rs`), on explicit lists in the call's frame. A position's bindings are cons
 //! cells shared with the positions it forked from, built into a tree only for the match kept.
 
-use blaze_mem::frame::Frame;
+use crate::frame::Frame;
 use blaze_own::Vec;
 use parser::PrefixEntryPoint;
 

@@ -45,6 +45,8 @@ mod tests;
 
 pub use oid::{Kind, Oid};
 #[cfg(feature = "fetch")]
+pub use oid::oid_of;
+#[cfg(feature = "fetch")]
 pub use pack::{CacheStats, DeltaWhy, Found, Index, Limits as PackLimits, PackError, PackWhy, PlantedIndex};
 #[cfg(feature = "fetch")]
 pub use plant::GitFetchPlant;

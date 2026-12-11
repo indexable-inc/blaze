@@ -302,7 +302,7 @@ impl Show for Tried<'_, '_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use blaze_git_fetch::{
-        Kind as GitKind, Oid,
+        Kind as GitKind, Oid, oid_of,
         store::{ObjectSource, StoreWhy},
     };
     use blaze_manifest::lock::LockId;
@@ -341,7 +341,7 @@ mod tests {
         let mut entries: std::vec::Vec<(Oid, u32)> = std::vec::Vec::new();
         for (kind, bytes) in objects {
             let offset = u32::try_from(pack.len()).expect("offset");
-            let oid = Oid::of(*kind, bytes);
+            let oid = oid_of(*kind, bytes);
             entries.push((oid, offset));
             let number: u8 = match kind {
                 GitKind::Commit => 1,
@@ -565,19 +565,19 @@ mod tests {
         let lib = b"pub fn g() -> u32 { 7 }\n";
         let manifest = b"[package]\nname = \"g\"\nversion = \"0.1.0\"\n";
         let big_unreachable = vec![b'x'; 256 * 1024];
-        let lib_oid = Oid::of(GitKind::Blob, lib);
-        let manifest_oid = Oid::of(GitKind::Blob, manifest);
+        let lib_oid = oid_of(GitKind::Blob, lib);
+        let manifest_oid = oid_of(GitKind::Blob, manifest);
         let src_tree = git_tree_of(&mut [("lib.rs", 0o100644, lib_oid)]);
-        let src_oid = Oid::of(GitKind::Tree, src_tree.as_slice());
+        let src_oid = oid_of(GitKind::Tree, src_tree.as_slice());
         let sub_oid = Oid([0x42; 20]);
         let root_tree = git_tree_of(&mut [
             ("Cargo.toml", 0o100644, manifest_oid),
             ("src", 0o40000, src_oid),
             ("sub", 0o160000, sub_oid),
         ]);
-        let root_oid = Oid::of(GitKind::Tree, root_tree.as_slice());
+        let root_oid = oid_of(GitKind::Tree, root_tree.as_slice());
         let commit_bytes = alloc::format!("tree {root_oid}\nauthor a <a> 0 +0000\ncommitter a <a> 0 +0000\n\ninit\n");
-        let commit = Oid::of(GitKind::Commit, commit_bytes.as_bytes());
+        let commit = oid_of(GitKind::Commit, commit_bytes.as_bytes());
         let unit = Unit::Git { repo: "https://github.com/example/g.git", commit, packages: 1 };
         let limits = Limits::REAL;
 

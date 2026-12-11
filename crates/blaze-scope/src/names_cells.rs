@@ -51,7 +51,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{Binding, CrateRootHead, CrateRootView, DefKind, Globs, ItemKind, MacroShapes, Namespace, RefusedWhy, ScopeView};
 
-use crate::cell_key::{BindingKey, BindingKeys, CellKey, cell_key};
+use crate::cell_key::{BindingKey, BindingKeys, cell_key};
 use crate::expansion_records::{Directory, ExpansionRecordsError};
 use crate::facts::Name;
 use crate::guarded::guard;
@@ -60,15 +60,13 @@ use crate::names::{RootRead, ScopeRead, VariantHit, World};
 use crate::names_record::{NamesRecord, NamesRecordError, Verified};
 use crate::resolve::{CrateNames, aligned};
 
-/// The domain of a cell's key: the schema's name, so a change of the recipe is a new domain
-/// and old reads miss.
-pub const KEY_DOMAIN: &str = "blaze v2 crate names cell key 1";
+pub use crate::cell_key::{KEY_DOMAIN, NameCell, Section};
+use crate::cell_key::KEYS;
 /// The domain of a cell's digest. "1": a `Module` cell that held the module's textual macros
 /// and marks, now the `Textual` cell's. "4": 128-bit cell digests in `TABLE_ROW` (32 B rows).
 /// "5": `ModExports` covers `chain`, `refused`, and `macro_exports`; adds `ModImplRows` (tag 25).
 pub const DIGEST_DOMAIN: &str = "blaze v2 crate names cell digest 5";
 
-static KEYS: Domain = Domain::new(KEY_DOMAIN);
 static DIGESTS: Domain = Domain::new(DIGEST_DOMAIN);
 
 /// One row of a cell table: the cell's 16-byte key, then its 16-byte BLAKE3 digest prefix.
@@ -94,160 +92,6 @@ pub fn expand_digest(digest: [u8; 16]) -> ContentId {
 #[inline]
 fn norm_digest(id: ContentId) -> ContentId {
     expand_digest(cell_digest(id))
-}
-
-/// One cell of a crate's names: see the module doc.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub enum NameCell {
-    Binding { module: ItemKey, name: CellKey },
-    Module { module: ItemKey },
-    /// The crate root of the crate whose keys begin with these 8 bytes.
-    Root { krate: [u8; 8] },
-    Variants { owner: ItemKey },
-    /// THE ITEMS RECORD's rows of one key: its item row and its module row, each or both
-    /// absent ([`ItemsRecord::item`], [`ItemsRecord::module`]).
-    Item { key: ItemKey },
-    /// An owner's member rows, in order (`RecordItems::members`); absent for no owner.
-    Members { owner: ItemKey },
-    /// A macro call's expansion row (its text's content id and length) and, when the crate's
-    /// expansions directory is given (`Whole { section: Expansions }`'s bytes), the key of the
-    /// expansion record its directory row names (expansion_records.rs: the text AND its origin
-    /// column), so a reader of the text or its origins moves when either does; absent for none.
-    Expansion { call: ItemKey },
-    /// Which trait or impl owns the named member `member`, and its name
-    /// ([`ItemsRecord::member_owner`]); absent for no named member of that key: the "not
-    /// found" a reader asking of a free item reads.
-    MemberOf { member: ItemKey },
-    /// Which enum `variant` is of, and its index ([`ItemsRecord::variant_home`]); absent for
-    /// no variant of that key.
-    VariantOf { variant: ItemKey },
-    /// Every key of the crate's item, module and variant rows whose first 16 bytes are
-    /// `first`, each list's in full: what `key_beginning(first)` answers (one key, none, or two
-    /// refused), so the cell moves when a second key with the prefix is added. Absent: no key
-    /// begins so.
-    Beginning { first: [u8; 16] },
-    /// The crate's lang rows, in (name, key) order ([`ItemsRecord::lang_at`]): what a reader
-    /// walking every crate's `#[lang]` items reads of this one. Absent: the crate declares
-    /// none (most crates), so a reader of a workspace crate moves only when one is added there.
-    Lang { krate: [u8; 8] },
-    /// Whether the crate may write an inherent impl of a type it does not define
-    /// ([`ItemsRecord::may_write_incoherent`], question 16): what a probe of a primitive's or
-    /// a foreign type's inherent methods reads of each lang crate (blaze-ladder
-    /// `incoherent_crates`). Absent: it may not (every crate but `core`, `alloc` and `std`), so
-    /// an item added to a workspace crate never moves it.
-    Incoherent { krate: [u8; 8] },
-    /// The crate's `#![panic_runtime]` flag and any `#[rustc_std_internal_symbol]` function items
-    /// (by key, name, and text): what `internal_symbol::record_search` reads of every crate in
-    /// the scope. Absent when the crate has neither (every normal workspace and registry crate),
-    /// so adding an ordinary private item to a dependency never wakes callers of internal symbols.
-    InternalSymbols { krate: [u8; 8] },
-    /// The crate's link facts: its `proc_macro` flag, its extern prelude crate roots, and every
-    /// `Origin::ExternCrate` binding target across its modules. What `front2::linked` reads of
-    /// each crate reached by the link closure, instead of recording both `Names` and `Items`
-    /// whole for every crate in the scope.
-    Links { krate: [u8; 8] },
-    /// The crate's impl rows, in record order ([`ItemsRecord::impl_at`]): what an `ImplBucket`
-    /// task and `NamesSource::each_impl_row` read of a crate's own items record. Absent when the
-    /// crate declares no impls, so adding a private `fn` or other non-impl item never wakes the
-    /// crate's `ImplBucket` task.
-    ImplRows { krate: [u8; 8] },
-    /// The crate's held file paths, in file-index order ([`ItemsRecord::file_surface`]'s `path`
-    /// and `shown`, without each file's `surface` digest): what `NamesSource::file_paths`,
-    /// `FileIs::NotHeld`, and `Heads` no-member / not-held checks read. Absent when the crate
-    /// holds no files, so adding an item to an existing file never wakes readers of file paths.
-    Files { krate: [u8; 8] },
-    /// The crate's leading `#![blaze::...]` syntax extension flags
-    /// (`blaze_zir::detect_blaze_extensions` over the crate root file): what
-    /// `NamesSource::blaze_extensions` reads in body/head/symbol lowering. Absent when no
-    /// extension is enabled (normal Rust crates), so adding or editing items in any file never
-    /// wakes unrelated bodies or heads.
-    Extensions { krate: [u8; 8] },
-    /// The crate's cfg atoms, in record order ([`ItemsRecord::cfg_atoms`]): what `Decision::Absent`
-    /// and `NamesSource::cfg_atoms` depend on besides the item's own cfg predicates. Absent when
-    /// the crate has no cfg atoms, so adding or editing items in any file never moves it.
-    CfgAtoms { krate: [u8; 8] },
-    /// The crate's non-extern function items whose signature head mentions `no_mangle` or
-    /// `export_name` (by key, name, text, `export_name` macro value, and crate cfg atoms): what
-    /// `export_shim::record_search` reads of every crate in scope. Absent for proc-macro crates
-    /// and every crate with no exported functions, so edits in unrelated crates wake no callers.
-    Exports { krate: [u8; 8] },
-    /// A module's `macro_rules!` sequence and its `mod` lines' marks in it: what a textual
-    /// macro lookup reads of the module, and no other walk; absent for a module the record does
-    /// not hold a scope of.
-    Textual { module: ItemKey },
-    /// A section of the crate's record read WHOLE, by a question no cell answers (every impl,
-    /// every item, the lang rows, the files): its digest is the section's bytes'.
-    Whole { krate: [u8; 8], section: Section },
-}
-
-/// A section of a crate's `CrateScope` record a [`NameCell::Whole`] stands for.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
-pub enum Section {
-    Names = 1,
-    Items = 2,
-    Expansions = 3,
-}
-
-impl NameCell {
-    /// The cell's key: the first 16 bytes of BLAKE3 in [`KEY_DOMAIN`] over a tag, the key it is
-    /// about, and for a binding its name's [`cell_key`].
-    pub fn key(self) -> [u8; 16] {
-        let mut h = Hasher::of(&KEYS);
-        match self {
-            NameCell::Binding { module, name } => h.update(&[1]).id(&module.0).update(&name.0),
-            NameCell::Module { module } => h.update(&[2]).id(&module.0),
-            NameCell::Root { krate } => h.update(&[3]).update(&krate),
-            NameCell::Variants { owner } => h.update(&[4]).id(&owner.0),
-            NameCell::Item { key } => h.update(&[5]).id(&key.0),
-            NameCell::Members { owner } => h.update(&[6]).id(&owner.0),
-            NameCell::Expansion { call } => h.update(&[7]).id(&call.0),
-            NameCell::Whole { krate, section } => h.update(&[8, section as u8]).update(&krate),
-            NameCell::MemberOf { member } => h.update(&[9]).id(&member.0),
-            NameCell::VariantOf { variant } => h.update(&[10]).id(&variant.0),
-            NameCell::Beginning { first } => h.update(&[11]).update(&first),
-            NameCell::Lang { krate } => h.update(&[12]).update(&krate),
-            NameCell::Incoherent { krate } => h.update(&[13]).update(&krate),
-            NameCell::Textual { module } => h.update(&[14]).id(&module.0),
-            NameCell::InternalSymbols { krate } => h.update(&[15]).update(&krate),
-            NameCell::Links { krate } => h.update(&[16]).update(&krate),
-            NameCell::ImplRows { krate } => h.update(&[17]).update(&krate),
-            NameCell::Files { krate } => h.update(&[18]).update(&krate),
-            NameCell::Extensions { krate } => h.update(&[19]).update(&krate),
-            NameCell::CfgAtoms { krate } => h.update(&[20]).update(&krate),
-            NameCell::Exports { krate } => h.update(&[21]).update(&krate),
-        };
-        let mut key = [0; 16];
-        key.copy_from_slice(&h.finish().0[..16]);
-        key
-    }
-
-    /// The first 8 bytes of every key of the crate the cell is of: whose `CrateScope` holds it.
-    pub fn crate_prefix(self) -> [u8; 8] {
-        match self {
-            NameCell::Binding { module, .. } | NameCell::Module { module } | NameCell::Textual { module } => module.crate_prefix(),
-            NameCell::Root { krate }
-            | NameCell::Whole { krate, .. }
-            | NameCell::Lang { krate }
-            | NameCell::Incoherent { krate }
-            | NameCell::InternalSymbols { krate }
-            | NameCell::Links { krate }
-            | NameCell::ImplRows { krate }
-            | NameCell::Files { krate }
-            | NameCell::Extensions { krate }
-            | NameCell::CfgAtoms { krate }
-            | NameCell::Exports { krate } => krate,
-            NameCell::Variants { owner } | NameCell::Members { owner } => owner.crate_prefix(),
-            NameCell::Item { key } => key.crate_prefix(),
-            NameCell::Expansion { call } => call.crate_prefix(),
-            NameCell::MemberOf { member } => member.crate_prefix(),
-            NameCell::VariantOf { variant } => variant.crate_prefix(),
-            NameCell::Beginning { first } => {
-                let mut krate = [0u8; 8];
-                krate.copy_from_slice(&first[..8]);
-                krate
-            }
-        }
-    }
 }
 
 /// How an items cell's digest reads a row's text: the crate's file or expansion, as the record
@@ -1456,9 +1300,8 @@ fn beginning_by_record(items: &ItemsRecord<'_>, first: [u8; 16]) -> Result<Optio
 // Pillar #4: interface-grain cell primitives (`ModNames`, `ModExports`, `CrateMeta`) and
 // 128-bit Bloom-mask module binding diffing.
 
-/// Domain for the 128-bit `(ns, ident)` Bloom mask used by [`diff_module_bindings`].
-pub const BLOOM_DOMAIN: &str = "blaze v2 interface bloom 1";
-
+pub use crate::scope_record::{BLOOM_DOMAIN, bloom_may_contain, mod_export_bloom, name_bloom_bits};
+use crate::scope_record::{is_exported_vis, ns_bloom_tag};
 /// Interface-grain cell kinds (Pillar #4): module-level name/export/impl-row digests and
 /// crate-level metadata digest. Kept alongside [`NameCell`] with disjoint key tags (`22..=25`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
@@ -1502,61 +1345,6 @@ impl InterfaceCell {
             InterfaceCell::CrateMeta { krate } => krate,
         }
     }
-}
-
-fn ns_bloom_tag(ns: Namespace) -> u8 {
-    match ns {
-        Namespace::Types => 0,
-        Namespace::Values => 1,
-        Namespace::Macros => 2,
-    }
-}
-
-/// Maps `(ns, name)` to a deterministic 2-bit mask inside a 128-bit Bloom filter (`u128`).
-#[inline]
-pub fn name_bloom_bits(ns: Namespace, name: &str) -> u128 {
-    let digest = Hasher::new(BLOOM_DOMAIN).update(&[ns_bloom_tag(ns)]).update(name.as_bytes()).finish();
-    let b0 = u32::from(digest.0[0] & 127);
-    let b1 = u32::from(digest.0[1] & 127);
-    (1u128 << b0) | (1u128 << b1)
-}
-
-/// Returns `true` if `mask` may contain `(ns, name)` (zero false negatives).
-#[inline]
-pub fn bloom_may_contain(mask: u128, ns: Namespace, name: &str) -> bool {
-    let bits = name_bloom_bits(ns, name);
-    (mask & bits) == bits
-}
-
-#[inline]
-fn is_exported_vis(module: ItemKey, vis: blaze_surface::Visibility) -> bool {
-    vis != blaze_surface::Visibility::Restricted(module)
-}
-
-/// Computes the canonical 128-bit export Bloom mask for `module`'s [`ScopeView`].
-///
-/// Returns `u128::MAX` if `view` carries any exported glob edge or a refused macro call (so
-/// `may_export` has zero false negatives); otherwise the bitwise OR of [`name_bloom_bits`] over
-/// every exported binding and every `#[macro_export]` definition in `view`.
-pub fn mod_export_bloom(view: &ScopeView<'_>, module: ItemKey) -> u128 {
-    if ScopeView::refused(view).is_some() {
-        return u128::MAX;
-    }
-    for edge in ScopeView::globs(view) {
-        if is_exported_vis(module, edge.vis) {
-            return u128::MAX;
-        }
-    }
-    let mut bits = 0u128;
-    for entry in view.bindings() {
-        if is_exported_vis(module, entry.binding.vis) {
-            bits |= name_bloom_bits(entry.ns, entry.name);
-        }
-    }
-    for def in view.macro_exports() {
-        bits |= name_bloom_bits(Namespace::Macros, def.name);
-    }
-    bits
 }
 
 /// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a

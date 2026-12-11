@@ -346,7 +346,7 @@ blaze-bitflags = { path = "crates/blaze-bitflags" }
 blaze-blake3 = { path = "crates/blaze-blake3" }
 blaze-bootstrap = { path = "crates/blaze-bootstrap" }
 blaze-borrow = { path = "crates/blaze-borrow" }
-blaze-build = { path = "crates/blaze-build" }
+blaze-build = { path = "crates/blaze-build", features = ["borrow"] }
 blaze-build-script = { path = "crates/blaze-build-script", features = ["runner"] }
 blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
@@ -385,11 +385,11 @@ blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
 blaze-ed25519 = { path = "crates/blaze-ed25519" }
 blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
-blaze-emit = { path = "crates/blaze-emit" }
+blaze-emit = { path = "crates/blaze-emit", features = ["sfi"] }
 blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env" }
-blaze-expand = { path = "crates/blaze-expand" }
-blaze-export = { path = "crates/blaze-export" }
+blaze-expand = { path = "crates/blaze-expand", features = ["mem", "pins"] }
+blaze-export = { path = "crates/blaze-export", features = ["native"] }
 blaze-fact-shim = { path = "crates/blaze-fact-shim" }
 blaze-fetch = { path = "crates/blaze-fetch" }
 blaze-fixed = { path = "crates/blaze-fixed" }
@@ -410,7 +410,7 @@ blaze-hex = { path = "crates/blaze-hex" }
 blaze-http = { path = "crates/blaze-http", default-features = false }
 blaze-hw-probe = { path = "crates/blaze-hw-probe" }
 blaze-id = { path = "crates/blaze-id" }
-blaze-ids = { path = "crates/blaze-ids" }
+blaze-ids = { path = "crates/blaze-ids", features = ["data", "roots", "radix", "rng", "meter"] }
 blaze-ifc = { path = "crates/blaze-ifc" }
 blaze-impls = { path = "crates/blaze-impls" }
 blaze-int = { path = "crates/blaze-int" }
@@ -465,12 +465,12 @@ blaze-report = { path = "crates/blaze-report" }
 blaze-rng = { path = "crates/blaze-rng" }
 blaze-roots = { path = "crates/blaze-roots" }
 blaze-run = { path = "crates/blaze-run" }
-blaze-scope = { path = "crates/blaze-scope" }
+blaze-scope = { path = "crates/blaze-scope", features = ["records", "build-script", "parallel"] }
 blaze-screen = { path = "crates/blaze-screen" }
 blaze-script = { path = "crates/blaze-script" }
 blaze-search = { path = "crates/blaze-search" }
 blaze-security = { path = "crates/blaze-security" }
-blaze-semver = { path = "crates/blaze-semver" }
+blaze-semver = { path = "crates/blaze-semver", features = ["data"] }
 blaze-sfi-verify = { path = "crates/blaze-sfi-verify" }
 blaze-sha1 = { path = "crates/blaze-sha1" }
 blaze-sha256 = { path = "crates/blaze-sha256" }
@@ -496,14 +496,14 @@ blaze-text-size = { path = "crates/blaze-text-size" }
 blaze-tier = { path = "crates/blaze-tier" }
 blaze-tls = { path = "crates/blaze-tls" }
 blaze-tokens = { path = "crates/blaze-tokens" }
-blaze-toml = { path = "crates/blaze-toml" }
+blaze-toml = { path = "crates/blaze-toml", features = ["data"] }
 blaze-tool-repl = { path = "crates/blaze-tool-repl" }
 blaze-tool-rt = { path = "crates/blaze-tool-rt" }
 blaze-toolchain = { path = "crates/blaze-toolchain" }
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-tts = { path = "crates/blaze-tts" }
 blaze-ty = { path = "crates/blaze-ty" }
-blaze-typeck = { path = "crates/blaze-typeck", features = ["contracts", "machine-check", "typed-lints"] }
+blaze-typeck = { path = "crates/blaze-typeck", features = ["contracts", "machine-check", "typed-lints", "regex"] }
 blaze-unicode = { path = "crates/blaze-unicode" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
@@ -521,7 +521,7 @@ objc2-core-foundation = "0.3.2"
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
-parser = { path = "crates/parser", version = "0.0.0", features = ["trace"] }
+parser = { path = "crates/parser", version = "0.0.0", features = ["trace", "mem"] }
 paths = { path = "crates/paths", version = "0.0.0" }
 rustc_lexer = { path = "crates/rustc_lexer" }
 scripts = { path = "scripts" }

@@ -21,7 +21,7 @@ pub(crate) use scan::plant;
 
 use core::ops;
 
-use blaze_mem::scratch::{self, Lent};
+use crate::scratch::{self, Lent};
 
 use crate::line_break::has_bare_cr;
 use crate::unescape::{

@@ -182,7 +182,6 @@ dependencies = [
  "blaze-build",
  "blaze-code",
  "blaze-consteval",
- "blaze-effects",
  "blaze-emit",
  "blaze-export",
  "blaze-hash",
@@ -192,10 +191,8 @@ dependencies = [
  "blaze-impls",
  "blaze-lir",
  "blaze-manifest",
- "blaze-mem",
  "blaze-own",
  "blaze-pack",
- "blaze-paths",
  "blaze-scope",
  "blaze-surface",
  "blaze-tier",
@@ -779,6 +776,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-code",
+ "blaze-emit",
  "blaze-launch-rt",
  "blaze-lir",
  "blaze-own",
@@ -841,6 +839,7 @@ dependencies = [
  "blaze-build-script",
  "blaze-code",
  "blaze-emit",
+ "blaze-export",
  "blaze-hash",
  "blaze-hex",
  "blaze-ids",
@@ -977,6 +976,7 @@ dependencies = [
  "blaze-deflate",
  "blaze-git-fetch",
  "blaze-hex",
+ "blaze-ids",
  "blaze-leb128",
  "blaze-own",
  "blaze-sha1",
@@ -1097,6 +1097,7 @@ dependencies = [
  "blaze-data",
  "blaze-hash",
  "blaze-hex",
+ "blaze-ids",
  "blaze-int",
  "blaze-mem",
  "blaze-meter",
@@ -1516,7 +1517,6 @@ dependencies = [
 name = "blaze-pack"
 version = "0.0.0"
 dependencies = [
- "blaze-git-fetch",
  "blaze-hex",
  "blaze-ids",
  "blaze-manifest",
@@ -1799,6 +1799,7 @@ dependencies = [
  "blaze-own",
  "blaze-pack",
  "blaze-paths",
+ "blaze-scope",
  "blaze-sim",
  "blaze-surface",
  "blaze-toolchain",
@@ -1864,6 +1865,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-data",
  "blaze-own",
+ "blaze-semver",
  "blaze-sim",
 ]
 
@@ -2181,6 +2183,7 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-text",
+ "blaze-toml",
 ]
 
 [[package]]
@@ -2349,7 +2352,6 @@ name = "blaze-unit-graph"
 version = "0.0.0"
 dependencies = [
  "blaze-cond",
- "blaze-git-fetch",
  "blaze-hex",
  "blaze-ids",
  "blaze-manifest",
