@@ -30,7 +30,7 @@ pub fn fragment(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// A compute kernel: `#[gpu::kernel(threads = 64)]`, `(64,)`, `(8, 8)` or `(4, 4, 4)`, the
-/// workgroup's size on each axis (Slang's `numthreads`); an axis left out is 1. Pass optional
+/// workgroup's size on each axis (threadgroup/workgroup dimensions); an axis left out is 1. Pass optional
 /// `ir` (e.g. `#[gpu::kernel(threads = 64, ir)]`) to also emit `pub const IR_BODY`.
 #[proc_macro_attribute]
 pub fn kernel(attr: TokenStream, item: TokenStream) -> TokenStream {

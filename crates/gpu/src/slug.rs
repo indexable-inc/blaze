@@ -1,4 +1,4 @@
-//! Pure Rust GPU port of `den.slang`'s Slug vector font rendering shader + unified
+//! Pure Rust GPU port of `den`'s Slug vector font rendering shader + unified
 //! WebGPU & Metal 2.4 SDF / Fillet / Ring / Soft-Shadow / Image-Atlas pipeline.
 //!
 //! Dogfoods `crates/gpu` + `crates/gpu-macros` end-to-end:
@@ -9,7 +9,7 @@
 //! - The exact same Rust functions run directly on CPU (including inside
 //!   [`crate::cpu::rasterize_triangles`]) AND emit linked **WebGPU WGSL**
 //!   ([`emit_slug_site_wgsl`]) and **Metal Shading Language 2.4** ([`emit_slug_site_msl`])
-//!   with ZERO handwritten WGSL and ZERO Slang.
+//!   with ZERO handwritten WGSL and ZERO external shader compilers.
 //!
 //! Algorithm: Eric Lengyel, "GPU-Centered Font Rendering Directly from Glyph Outlines",
 //! JCGT 6(2), 2017 (patent dedicated to the public domain; reference shaders MIT/Apache-2.0).
@@ -93,7 +93,7 @@ pub struct SlugSiteVaryings {
     pub ppem: Flat<f32>,
 }
 
-/// Port of `den.slang::slug_root_code` (Eric Lengyel `CalcRootCode`) in plain Rust.
+/// Eric Lengyel `CalcRootCode` in plain Rust.
 #[gpu::helper]
 pub fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
     let mut s: u32 = 0u32;
@@ -109,7 +109,7 @@ pub fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
     (0x2E74u32 >> s) & 0x0101u32
 }
 
-/// Port of `den.slang::slug_solve_horiz` (guarded quadratic root solver along `y = 0`) in plain Rust.
+/// Guarded quadratic root solver along `y = 0` (`SolveHorizPoly`) in plain Rust.
 #[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
@@ -136,7 +136,7 @@ pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
     )
 }
 
-/// Port of `den.slang::slug_solve_vert` (guarded quadratic root solver along `x = 0`) in plain Rust.
+/// Guarded quadratic root solver along `x = 0` (`SolveVertPoly`) in plain Rust.
 #[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {

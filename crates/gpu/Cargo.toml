@@ -1,7 +1,7 @@
 [package]
 name = "gpu"
 workspace = "../../apps"
-description = "Rust on the GPU, the shader side: vectors and Slang's math, built-ins, interpolation and resources as types, and the binding table every entry point's signature generates (docs/future/gpu/shaders.md)"
+description = "Rust on the GPU, the shader side: vectors and GPU math, built-ins, interpolation and resources as types, and the binding table every entry point's signature generates (docs/future/gpu/shaders.md)"
 version = "0.0.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"

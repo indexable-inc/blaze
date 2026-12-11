@@ -1,5 +1,5 @@
 Brand marks harness-native draws as vector outlines (src/icons.rs parses the path data at load, src/slug.rs packs it
-for the Slug outline draw in shaders/harness.slang).
+for the Slug outline draw in `harness-native-shaders::harness`).
 
 Source: Simple Icons (https://simpleicons.org, https://github.com/simple-icons/simple-icons), the simple-icons npm package.
 Licence: CC0 1.0 Universal for the Simple Icons collection (the SVG files as published). The marks themselves are

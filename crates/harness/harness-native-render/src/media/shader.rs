@@ -1,4 +1,4 @@
-//! Shaders: each one's pipeline, built from the MSL the kernel's slangc made (Metal compiles it on its own threads), and each
+//! Shaders: each one's pipeline, built from the Blaze-emitted MSL (Metal compiles it on its own threads), and each
 //! element's pictures, rendered off screen on Media's own command queue into RGBA16Float textures (the window's format, so
 //! values past 1 stay past SDR white), as premultiplied colour the prelude made (no blending: every texel is written).
 //!

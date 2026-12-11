@@ -11,7 +11,7 @@
 //! (harness-native's window.rs) and carried into every frame as `Frame::textfx[0]` (pack.rs; [`Frame::headroom`]): the most
 //! linear light the display can show over reference white this instant (1 on an SDR display, more on an XDR as brightness
 //! allows; it moves with the brightness slider and ambient light). Everything that draws past white reads it from the frame,
-//! the one home: HDR stills and videos tone-map to it ([`tone_map`], ported in harness.slang), the blaze mark's fire lifts
+//! the one home: HDR stills and videos tone-map to it ([`tone_map`], ported in `harness-native-shaders::harness`), the blaze mark's fire lifts
 //! up to it, a Shader's prelude may read it.
 //!
 //! The curve. [`tone_map`] leaves light up to a knee untouched (all of SDR once the display has a third of a stop to spare)
@@ -57,7 +57,7 @@ impl Default for Headroom {
 }
 
 impl Frame {
-    /// The display's headroom this frame (linear, 1 for SDR): `textfx[0]`, where every pass reads it (harness.slang
+    /// The display's headroom this frame (linear, 1 for SDR): `textfx[0]`, where every pass reads it (`harness-native-shaders::harness`
     /// `frame_headroom`).
     #[must_use]
     pub fn headroom(&self) -> f32 {
@@ -75,7 +75,7 @@ pub fn knee(headroom: f32) -> f32 {
 /// `headroom`: unchanged up to [`knee`], then rolled off so `peak` lands on `headroom` (with a `peak` of 0 or not finite,
 /// unknown, the roll-off only approaches it). Continuous with slope 1 at the knee, never decreasing, never past the
 /// headroom. A picture no brighter than the display is only clipped at its headroom. Negative and NaN light is 0.
-/// Ported as-is in harness.slang (`tone_map`).
+/// Ported as-is in `harness-native-shaders::harness` (`tone_map`).
 #[must_use]
 pub fn tone_map(x: f32, peak: f32, headroom: f32) -> f32 {
     let h = headroom.max(1.0);
@@ -112,7 +112,7 @@ pub fn tone_map_rgb(rgb: [f32; 3], peak: f32, headroom: f32) -> [f32; 3] {
     rgb.map(|c| c * k)
 }
 
-/// How a picture's texels encode light (`SurfaceInst::hdr[0]`, read by harness.slang's `surface_fs`).
+/// How a picture's texels encode light (`SurfaceInst::hdr[0]`, read by `harness-native-shaders::harness::surface_fs`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Transfer {
     /// sRGB-encoded, as the UI's colours: a shader's picture, an SDR video (Rec. 709 is close enough to sRGB to show as

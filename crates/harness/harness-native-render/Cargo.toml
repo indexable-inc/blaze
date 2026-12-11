@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-render"
 workspace = "../../../apps"
-description = "The native stack's renderer, shared by the harness app and harness-video: Metal (shaders in Slang and in Rust, harness-native-shaders), den's text shaper and glyph atlas, Slug vector marks, and the paint pass that turns a flecs UI world's painted nodes into one frame's Draw"
+description = "The native stack's renderer, shared by the harness app and harness-video: Metal (pure-Rust shaders compiled natively by Blaze via harness-native-shaders), den's text shaper and glyph atlas, Slug vector marks, and the paint pass that turns a flecs UI world's painted nodes into one frame's Draw"
 license = "Apache-2.0"
 publish = false
 
@@ -19,6 +19,7 @@ harness-native-flecs.workspace = true
 harness-native-api.workspace = true
 harness-native-blaze.workspace = true
 harness-native-kip.workspace = true
+harness-native-shaders.workspace = true
 harness-native-ui-timeline-api.workspace = true
 # 0.26, the tree-sitter of the root's row (astlog's): tree-sitter `links = "tree-sitter"`, so one version is in the lock.
 tree-sitter-highlight.workspace = true
@@ -78,10 +79,8 @@ objc2-core-video = { workspace = true, features = ["CVMetalTexture", "CVMetalTex
 blaze-own = { workspace = true, features = ["testing"] }
 # Property tests: blaze's own test engine (crates/blaze-sim).
 blaze-sim.workspace = true
-# shader_port.rs checks harness-native-shaders' port of shaders/harness.slang against this crate's structs, binding table
-# and HDR curves until it replaces the Slang.
+# shader_port.rs checks harness-native-shaders' structs, binding table and HDR curves against this crate.
 gpu.workspace = true
-harness-native-shaders.workspace = true
 
 [lints.rust]
 unsafe_code = "allow"

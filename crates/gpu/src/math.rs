@@ -1,4 +1,4 @@
-//! Slang's free functions, under Slang's names, plus deterministic `#![no_std]` IEEE-754 math.
+//! GPU shader free math functions plus deterministic `#![no_std]` IEEE-754 math.
 //!
 //! On the host every function runs deterministically with `core::f32::math` and `f64`-precision
 //! range-reduced polynomials (accurate to `< 1 ULP` in `f32`, with zero `std` or `libm`
@@ -90,14 +90,14 @@ pub fn refract<V: FloatVec>(i: V, n: V, eta: f32) -> V {
 }
 
 /// Orients normal `n` to face against incident vector `i` using reference normal `nref`
-/// (returns `n` if `dot(nref, i) < 0`, else `-n`, matching Slang/GLSL/WGSL).
+/// (returns `n` if `dot(nref, i) < 0`, else `-n`, matching MSL/GLSL/WGSL).
 #[inline]
 pub fn faceforward<V: FloatVec>(n: V, i: V, nref: V) -> V {
     if dot(nref, i) < 0.0 { n } else { -n }
 }
 
-/// `a` to `b` by `t` (Slang's `lerp`, Metal's `mix`): `a + (b - a) * t`. `t` is a scalar, or a
-/// vector like `a` for a component-wise blend (Slang's `lerp(float2, float2, float2)`).
+/// `a` to `b` by `t` (`lerp`, Metal/WGSL `mix`): `a + (b - a) * t`. `t` is a scalar, or a
+/// vector like `a` for a component-wise blend (`lerp(vec2, vec2, vec2)`).
 #[inline]
 pub fn lerp<T, S>(a: T, b: T, t: S) -> T
 where
@@ -230,7 +230,7 @@ pub fn step(edge: f32, x: f32) -> f32 {
     if x < edge { 0.0 } else { 1.0 }
 }
 
-/// The fractional part, `x - floor(x)` (Slang's `frac`, Metal's `fract`): 0 to 1, also for a
+/// The fractional part, `x - floor(x)` (`frac`, Metal/WGSL `fract`): 0 to 1, also for a
 /// negative `x` (`frac(-0.25)` is 0.75).
 #[inline]
 pub fn frac(x: f32) -> f32 {
@@ -243,7 +243,7 @@ pub fn fract(x: f32) -> f32 {
     frac(x)
 }
 
-/// -1, 0 or 1 by the sign of `x` (Slang's `sign`): 0 for 0, -0 and NaN, where `f32::signum` gives
+/// -1, 0 or 1 by the sign of `x` (GPU `sign`): 0 for 0, -0 and NaN, where `f32::signum` gives
 /// 1, -1 and NaN.
 #[inline]
 pub fn sign(x: f32) -> f32 {
@@ -384,26 +384,26 @@ pub fn atan2(y: f32, x: f32) -> f32 {
     angle as f32
 }
 
-/// The bits of `x`, as a `u32` (Slang's `asuint`): a reinterpretation, not a conversion, so bit 31
+/// The bits of `x`, as a `u32` (bitcast to `u32`): a reinterpretation, not a conversion, so bit 31
 /// is the sign, set for -0 too. The device lowers it to a bitcast.
 #[inline]
 pub const fn asuint(x: f32) -> u32 {
     x.to_bits()
 }
 
-/// The bits of `x`, as an `i32` (Slang's `asint`).
+/// The bits of `x`, as an `i32` (bitcast to `i32`).
 #[inline]
 pub const fn asint(x: f32) -> i32 {
     x.to_bits() as i32
 }
 
-/// Reinterprets the bits of `x` as an `f32` (Slang's `asfloat`).
+/// Reinterprets the bits of `x` as an `f32` (bitcast to `f32`).
 #[inline]
 pub const fn asfloat(x: u32) -> f32 {
     f32::from_bits(x)
 }
 
-/// `x` as an IEEE half, in the low 16 bits (Slang's `f32tof16`): rounded to the nearest half, ties
+/// `x` as an IEEE half, in the low 16 bits (`f32tof16`): rounded to the nearest half, ties
 /// to even, as Metal converts; past the largest half it is infinity, and a NaN stays a NaN. The
 /// device lowers it to `as_type<uint>(half2(x, 0))`.
 #[inline(never)]
@@ -441,7 +441,7 @@ pub fn f32tof16(x: f32) -> u32 {
     sign | (half + up as u32)
 }
 
-/// The IEEE half in the low 16 bits of `x`, as an `f32` (Slang's `f16tof32`); exact, since every
+/// The IEEE half in the low 16 bits of `x`, as an `f32` (`f16tof32`); exact, since every
 /// half is an `f32`. The bits above 16 are ignored. The device lowers it to
 /// `float2(as_type<half2>(x)).x`.
 #[inline(never)]

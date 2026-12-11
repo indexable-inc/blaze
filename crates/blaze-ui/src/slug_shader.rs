@@ -1,5 +1,5 @@
 //! Re-export of `gpu::slug`: pure Rust-authored `#[gpu::helper]` / `#[gpu::vertex(ir)]` /
-//! `#[gpu::fragment(ir)]` port of `den.slang`'s Slug vector font rendering shader + unified
+//! `#[gpu::fragment(ir)]` port of `den`'s Slug vector font rendering shader + unified
 //! WebGPU WGSL & Metal MSL 2.4 SDF/Fillet/Ring/Shadow/Image pipeline.
 
 pub use gpu::slug::{

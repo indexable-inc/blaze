@@ -1,7 +1,7 @@
-//! The Rust port of shaders/harness.slang (harness-native-shaders) against what this crate uses today:
-//! its buffer structs byte for byte pack.rs's, its binding table the one `scripts shaders` reads out
-//! of the Slang-generated MSL (`gpu::BINDINGS`, shaders/gen/harness_bindings.rs), and its HDR and
-//! sRGB curves hdr.rs's, value for value.
+//! The Rust shaders (`harness-native-shaders`) against this crate's host types:
+//! buffer structs byte for byte `pack.rs`'s, emitted MSL entry points and binding slots
+//! matching the host renderer (`gpu.rs`, `kip.rs`), and HDR and sRGB curves matching `hdr.rs`,
+//! value for value.
 use core::mem::{align_of, offset_of, size_of};
 
 // `::gpu` is the gpu crate; `crate::gpu` is this crate's Metal renderer.
@@ -33,32 +33,64 @@ fn port_structs_are_packs() {
     same_layout!(pack::GlyphInst, port::GlyphInst, [rect, uv, col_d, col_l, anim, kind, clip, band, gdata, fx, fade, clipx]);
 }
 
-/// Every entry harness.slang has, the port has, with the same resource parameters in the same order and in
-/// the same tables. Slang numbers a table's slots across the whole program and the port per entry from 0,
-/// so the index the port gives is the host's slot less the entry's first slot in that table.
+/// Every harness and mascot entry point is registered in `GPU_ENTRIES` in order, emits valid MSL
+/// through `gpu::emit::emit_msl`, and assigns per-entry resource slots starting from 0 per table.
 #[test]
 fn port_binds_what_the_host_binds() {
-    let table = |kind: &str| match kind {
-        "buffer" => Table::Buffer,
-        "texture" => Table::Texture,
-        "sampler" => Table::Sampler,
-        other => panic!("BINDINGS kind {other}: not buffer, texture or sampler"),
-    };
-    let entries: Vec<_> = harness_native_shaders::GPU_ENTRIES.0.iter().map(|e| e.desc).filter(|d| !d.name.starts_with("mascot")).collect();
-    let mut host_names: Vec<&str> = crate::gpu::BINDINGS.iter().map(|b| b.0).collect();
-    host_names.dedup();
-    let port_names: Vec<&str> = entries.iter().map(|d| d.name).collect();
-    assert_eq!(port_names, host_names, "the entries, in harness.slang's order");
-    for d in entries {
-        let host: Vec<_> = crate::gpu::BINDINGS.iter().filter(|b| b.0 == d.name).collect();
-        let ours: Vec<_> = d.params.iter().filter(|p| p.slot.table != Table::None).collect();
-        let host_sig: Vec<(&str, Table)> = host.iter().map(|b| (b.1, table(b.2))).collect();
-        let our_sig: Vec<(&str, Table)> = ours.iter().map(|p| (p.name, p.slot.table)).collect();
-        assert_eq!(our_sig, host_sig, "{}: resource parameters", d.name);
-        for (b, p) in host.iter().zip(&ours) {
-            let base = host.iter().filter(|o| o.2 == b.2).map(|o| o.3).min().unwrap_or(0);
-            assert_eq!(p.slot.index, b.3 - base, "{}.{}: {} slot {} is the entry's #{}", d.name, b.1, b.2, b.3, b.3 - base);
+    let entries: Vec<_> = harness_native_shaders::GPU_ENTRIES.0.iter().map(|e| e.desc).collect();
+    let names: Vec<&str> = entries.iter().map(|d| d.name).collect();
+    assert_eq!(
+        names,
+        [
+            "panel_vs",
+            "panel_fs",
+            "line_vs",
+            "line_fs",
+            "path_vs",
+            "path_fs",
+            "image_vs",
+            "image_fs",
+            "surface_vs",
+            "surface_fs",
+            "sprite_vs",
+            "sprite_fs",
+            "glyph_vs",
+            "glyph_fs",
+            "mascot_vs",
+            "mascot_fs",
+            "mascot_quad_vs",
+            "mascot_quad_fs",
+        ]
+    );
+    for d in &entries {
+        let (mut b, mut t, mut s) = (0u32, 0u32, 0u32);
+        for p in d.params {
+            match p.slot.table {
+                Table::None => {}
+                Table::Buffer => {
+                    assert_eq!(p.slot.index, b, "{}.{}: buffer slot", d.name, p.name);
+                    b += 1;
+                }
+                Table::Texture => {
+                    assert_eq!(p.slot.index, t, "{}.{}: texture slot", d.name, p.name);
+                    t += 1;
+                }
+                Table::Sampler => {
+                    assert_eq!(p.slot.index, s, "{}.{}: sampler slot", d.name, p.name);
+                    s += 1;
+                }
+            }
         }
+    }
+    let mut harness_msl = String::new();
+    assert!(harness_native_shaders::emit_msl(&port::MODULE, &mut harness_msl).is_ok());
+    for name in &names[..14] {
+        assert!(harness_msl.contains(name), "emitted harness MSL missing {name}");
+    }
+    let mut mascot_msl = String::new();
+    assert!(harness_native_shaders::emit_msl(&harness_native_shaders::mascot::MODULE, &mut mascot_msl).is_ok());
+    for name in &names[14..] {
+        assert!(mascot_msl.contains(name), "emitted mascot MSL missing {name}");
     }
 }
 

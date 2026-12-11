@@ -67,7 +67,7 @@ pub struct PanelMeta {
 /// material roles, grain-aligned physical rest coordinates (`rest_pos_m`), named panel metadata,
 /// and optional rigid skinning anchor points (for metal hardware / buckles).
 ///
-/// `colors` RGBA8 semantics (consumed directly by ASTRA's `human.slang` and `skin.slang`):
+/// `colors` RGBA8 semantics (consumed directly by ASTRA's Blaze GPU human and skin shaders):
 /// - `R`: fold-ridge & seam wear / edge desaturation (`0..255`)
 /// - `G`: baked cloth micro-AO (`255` = open, lower inside deep fold troughs, seams & flap undercuts)
 /// - `B`: contrast topstitch thread & bar-tack mask (`0..255`)

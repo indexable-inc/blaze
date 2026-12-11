@@ -4,7 +4,7 @@
 //! - [`vec`]: `Vec2`, `Vec3`, `Vec4`, `UVec2`, `UVec3`, `UVec4`, `IVec2`, `IVec3`, `IVec4`, laid
 //!   out as Metal's `float4` and the rest, with full integer bitwise ops.
 //! - [`mat`]: column-major `#[repr(C)]` `Mat2`, `Mat3`, `Mat4` (`Pod`).
-//! - [`math`]: Slang's free functions and deterministic IEEE-754 `#![no_std]` math (`lerp`,
+//! - [`math`]: GPU free math functions and deterministic IEEE-754 `#![no_std]` math (`lerp`,
 //!   `smoothstep`, `saturate`, `frac`, `fract`, `sign`, `pow`, `exp`, `exp2`, `ln`, `log2`, `sin`,
 //!   `cos`, `tan`, `atan2`, `sqrt`, `rsqrt`, `fma`, `cross`, `distance`, `reflect`, `refract`,
 //!   `faceforward`, `asuint`, `asint`, `asfloat`, `f32tof16`, `f16tof32`).
