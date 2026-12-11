@@ -4,12 +4,13 @@ import BlazeSemantics.RewriteVerify
 import BlazeSemantics.TransVal
 import BlazeSemantics.X86_64
 import BlazeSemantics.X86TransVal
+import BlazeSemantics.WasmGpu
 
 /-!
 # BlazeSemantics.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal, X86_64, X86TransVal}`.
+`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal, X86_64, X86TransVal, WasmGpu}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -90,3 +91,50 @@ cd lean && lake env lean BlazeSemantics/Axioms.lean
 #print axioms BlazeSemantics.X86TransVal.example_x86_win64_raw_bytes_verified
 #print axioms BlazeSemantics.X86TransVal.verifiedX86IselRules_count
 #print axioms BlazeSemantics.X86TransVal.verifiedX86IselRules_names_unique
+
+-- WebAssembly (Wasm32/Wasm64) operational semantics, LEB128 codec & AIR → WASM validator
+#print axioms BlazeSemantics.WasmGpu.store64_byte_outside
+#print axioms BlazeSemantics.WasmGpu.store64_load64_disjoint
+#print axioms BlazeSemantics.WasmGpu.store64_comm_disjoint
+#print axioms BlazeSemantics.WasmGpu.applyWrites_load64_disjoint
+#print axioms BlazeSemantics.WasmGpu.applyWrites_comm_disjoint
+#print axioms BlazeSemantics.WasmGpu.wasmLoad64_wasmStore64_same
+#print axioms BlazeSemantics.WasmGpu.wasmLoad64_oob_none
+#print axioms BlazeSemantics.WasmGpu.wasmStore64_oob_none
+#print axioms BlazeSemantics.WasmGpu.decodeUleb128_encodeUleb128
+#print axioms BlazeSemantics.WasmGpu.decodeSleb64_encodeSleb64
+#print axioms BlazeSemantics.WasmGpu.decodeWasm_encodeWasm
+#print axioms BlazeSemantics.WasmGpu.decodeWasmSeq_encodeWasmSeq
+#print axioms BlazeSemantics.WasmGpu.stepWasm_deterministic
+#print axioms BlazeSemantics.WasmGpu.stepWasmSeq_deterministic
+#print axioms BlazeSemantics.WasmGpu.stepWasmSeq_append
+#print axioms BlazeSemantics.WasmGpu.wasm_block_br_zero
+#print axioms BlazeSemantics.WasmGpu.wasm_block_brIf_sound
+#print axioms BlazeSemantics.WasmGpu.wasm_cmp_matches_intCond
+#print axioms BlazeSemantics.WasmGpu.validateWasmLowering_sound
+#print axioms BlazeSemantics.WasmGpu.validatePassChainAndWasmLowering_sound
+#print axioms BlazeSemantics.WasmGpu.validateWasmLowering_raw_bytes_sound
+
+-- GPU data-parallel thread-group semantics, Separation-Logic ownership & race-free AIR → GPU validator
+#print axioms BlazeSemantics.WasmGpu.laneWriteRange_disjoint
+#print axioms BlazeSemantics.WasmGpu.execGpuInsts_log_faithful
+#print axioms BlazeSemantics.WasmGpu.execGpuInsts_globalMem_eq_applyWrites
+#print axioms BlazeSemantics.WasmGpu.execGpuGridSchedule_perm
+#print axioms BlazeSemantics.WasmGpu.validateGpuLowering_sound
+#print axioms BlazeSemantics.WasmGpu.validateGpuLowering_disjoint_writes
+#print axioms BlazeSemantics.WasmGpu.validateGpuLowering_race_free
+#print axioms BlazeSemantics.WasmGpu.execGpuMultiPhase_race_free
+
+-- Concrete decide-verified end-to-end AIR → WASM bytecode & 4-lane AIR → GPU kernel proofs
+#print axioms BlazeSemantics.WasmGpu.exampleWasmOptCode_byte_len
+#print axioms BlazeSemantics.WasmGpu.exampleWasmOptCode_roundtrip
+#print axioms BlazeSemantics.WasmGpu.example_wasm_e2e_opt_raw_bytes_verified
+#print axioms BlazeSemantics.WasmGpu.exampleWasmMemCode_byte_len
+#print axioms BlazeSemantics.WasmGpu.example_wasm_mem_raw_bytes_verified
+#print axioms BlazeSemantics.WasmGpu.example_wasm_block_raw_bytes_roundtrip
+#print axioms BlazeSemantics.WasmGpu.example_wasm_block_concrete_exec
+#print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_validated
+#print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_e2e_verified
+#print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_disjoint_writes
+#print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_race_free
+#print axioms BlazeSemantics.WasmGpu.example_gpu_4lane_concrete_output

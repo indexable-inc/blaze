@@ -4,12 +4,14 @@ import BlazeSemantics.RewriteVerify
 import BlazeSemantics.TransVal
 import BlazeSemantics.X86_64
 import BlazeSemantics.X86TransVal
+import BlazeSemantics.WasmGpu
 
 /-!
 # BlazeSemantics — End-to-End Formal Semantics & Verified Optimizer Foundation
 
-Umbrella module exporting the complete zero-TCB formal verification stack for Blaze
-optimizer passes, declarative rewrite tables, and AIR → AArch64 / x86-64 translation validation:
+Umbrella module exporting the complete zero-TCB 4-target formal verification stack for Blaze
+optimizer passes, declarative rewrite tables, and AIR → AArch64 / x86-64 / Wasm32-Wasm64 / GPU
+translation validation:
 
 - `BlazeSemantics.AArch64`: Unified AArch64 ISA operational semantics extending `BlazeAarch64`
   (zero ISA duplication), determinism & raw 32-bit word equivalence, 16/32/64-bit memory
@@ -34,7 +36,14 @@ optimizer passes, declarative rewrite tables, and AIR → AArch64 / x86-64 trans
   `validatePassChainAndX86Lowering_sound`, `validateX86Lowering_raw_bytes_sound`), concrete
   `decide`-verified Linux System V & Windows x64 raw machine-byte end-to-end proofs, and 26-rule
   declarative ISel exporter (`verifiedX86IselRules`, `renderBlazeX86IselTable`).
-- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 58 master theorems rest
+- `BlazeSemantics.WasmGpu`: Formal WebAssembly (`Wasm32`/`Wasm64`) stack-machine semantics,
+  bounds-checked linear memory, exact W3C LEB128/opcode binary codec, and certified `AIR → WASM`
+  translation validator (`validateWasmLowering_sound`, `validateWasmLowering_raw_bytes_sound`),
+  plus formal GPU data-parallel thread-group semantics, Separation-Logic disjoint workgroup
+  ownership (`GpuDisjointWrites`), and certified race-free `AIR → GPU` validator
+  (`validateGpuLowering_sound`, `validateGpuLowering_race_free`, `execGpuMultiPhase_race_free`)
+  with concrete `decide`-verified raw WASM bytecode and 4-lane GPU kernel proofs.
+- `BlazeSemantics.Axioms`: Kernel `#print axioms` audit verifying all 99 master theorems rest
   solely on standard Lean 4 kernel axioms (`propext`, `Classical.choice`, `Quot.sound`) with
   zero `sorry` and zero `Lean.ofReduceBool`.
 -/
