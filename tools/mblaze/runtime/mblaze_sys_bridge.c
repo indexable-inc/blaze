@@ -78,9 +78,9 @@
 #include <sys/syscall.h>
 #if !defined(MBLAZE_SINGLE_THREAD_ATOMICS)
 #include <linux/futex.h>
+#if defined(SYS_futex) && defined(FUTEX_WAIT_PRIVATE) && defined(FUTEX_WAKE_PRIVATE)
 #define MB_SYS_HAVE_LINUX_FUTEX 1
-#else
-#define MB_SYS_HAVE_LINUX_FUTEX 0
+#endif
 #endif
 #endif
 #else
@@ -337,7 +337,7 @@ bool mb_sys_vm_decommit(void *ptr, size_t bytes, MbSysErr *err_out) {
         return false;
     }
 #if MB_SYS_OS_POSIX
-#if defined(__linux__)
+#if defined(__linux__) && defined(MADV_DONTNEED)
     /* Drop backing physical pages (reads zeros on next commit) and unprotect. */
     errno = 0;
     if (madvise(ptr, bytes, MADV_DONTNEED) != 0) {

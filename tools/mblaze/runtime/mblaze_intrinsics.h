@@ -7,12 +7,14 @@
  *
  * Design guarantees:
  *   - Compiles cleanly under -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion
+ *     -Wsign-conversion -Wshadow -Wstrict-prototypes
  *     with AddressSanitizer and UndefinedBehaviorSanitizer enabled.
  *   - Zero signed integer overflow UB, zero shift-width UB, zero strict-aliasing UB,
  *     zero NULL-with-zero-len libc memcpy/memmove/memset/memcmp UB.
  *   - Co-includable standalone OR after mblaze_rt.h / mblaze_core.h with zero duplicate symbols.
  */
 
+#include <float.h>
 #include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -20,6 +22,21 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Rust's scalar layouts: reject incompatible C targets before any bit copy. */
+#if CHAR_BIT != 8 || (SIZE_MAX != UINT32_MAX && SIZE_MAX != UINT64_MAX)
+#error "mblaze intrinsics require 8-bit bytes and 32-bit or 64-bit size_t"
+#endif
+#if PTRDIFF_MIN != (-PTRDIFF_MAX - 1) || PTRDIFF_MAX != (SIZE_MAX >> 1)
+#error "mblaze intrinsics require ptrdiff_t to be the signed size_t counterpart"
+#endif
+#if FLT_RADIX != 2 || FLT_MANT_DIG != 24 || FLT_MIN_EXP != -125 || FLT_MAX_EXP != 128 || \
+    DBL_MANT_DIG != 53 || DBL_MIN_EXP != -1021 || DBL_MAX_EXP != 1024
+#error "mblaze intrinsics require IEEE-754 binary32 float and binary64 double"
+#endif
+typedef char MbIntrFloatSizeCheck[sizeof(float) == sizeof(uint32_t) ? 1 : -1];
+typedef char MbIntrDoubleSizeCheck[sizeof(double) == sizeof(uint64_t) ? 1 : -1];
+typedef char MbIntrIsizeSizeCheck[sizeof(ptrdiff_t) == sizeof(size_t) ? 1 : -1];
 
 /* -------------------------------------------------------------------------
  * Internal trap & safe bit-reinterpretation helpers (zero signed UB)
@@ -95,23 +112,53 @@ static inline size_t mb_bits_isize_to_usize(ptrdiff_t s) {
  * ------------------------------------------------------------------------- */
 
 static inline bool mb_likely(bool cond) {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_expect(cond ? 1 : 0, 1) != 0;
-#else
     return cond;
-#endif
 }
 
 static inline bool mb_unlikely(bool cond) {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_expect(cond ? 1 : 0, 0) != 0;
-#else
     return cond;
-#endif
 }
 
 #define MB_LIKELY(x) mb_likely((x) != 0)
 #define MB_UNLIKELY(x) mb_unlikely((x) != 0)
+
+/* ISO C99 has no processor pause or cold-code annotation. */
+static inline void mb_spin_loop(void) {
+    volatile unsigned int hint = 0u;
+    (void)hint;
+}
+
+static inline void mb_cold_path(void) { }
+
+static inline void mb_prefetch_read(const void *ptr, uint32_t locality) {
+    if (locality > 3u) { mb_intr_trap("prefetch_read locality outside 0..3"); }
+#if defined(__GNUC__) || defined(__clang__)
+    switch (locality) {
+        case 0u: __builtin_prefetch(ptr, 0, 0); break;
+        case 1u: __builtin_prefetch(ptr, 0, 1); break;
+        case 2u: __builtin_prefetch(ptr, 0, 2); break;
+        case 3u: __builtin_prefetch(ptr, 0, 3); break;
+        default: break;
+    }
+#else
+    (void)ptr;
+#endif
+}
+
+static inline void mb_prefetch_write(const void *ptr, uint32_t locality) {
+    if (locality > 3u) { mb_intr_trap("prefetch_write locality outside 0..3"); }
+#if defined(__GNUC__) || defined(__clang__)
+    switch (locality) {
+        case 0u: __builtin_prefetch(ptr, 1, 0); break;
+        case 1u: __builtin_prefetch(ptr, 1, 1); break;
+        case 2u: __builtin_prefetch(ptr, 1, 2); break;
+        case 3u: __builtin_prefetch(ptr, 1, 3); break;
+        default: break;
+    }
+#else
+    (void)ptr;
+#endif
+}
 
 /*
  * Safe ISO C99 assume: never invokes UB when violated. Define MBLAZE_CHECK_ASSUME
@@ -163,7 +210,8 @@ static inline void mb_black_box_bytes(void *ptr, size_t len) {
  * Bit counting: leading_zeros, trailing_zeros, count_ones
  * ------------------------------------------------------------------------- */
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_BIT_COUNT
+#define MB_DEF_BIT_COUNT
 static inline uint32_t mb_clz_u32(uint32_t x) {
     uint32_t n = 32u;
     if (x == 0u) { return 32u; }
@@ -210,7 +258,7 @@ static inline uint32_t mb_popcnt_u64(uint64_t x) {
     }
     return c;
 }
-#endif /* MBLAZE_CORE_H */
+#endif /* MB_DEF_BIT_COUNT */
 
 static inline uint32_t mb_leading_zeros_u8(uint8_t x) {
     return (x == 0u) ? 8u : (mb_clz_u32((uint32_t)x) - 24u);
@@ -287,7 +335,8 @@ static inline uint32_t mb_count_ones_isize(ptrdiff_t x) { return mb_popcnt_u64((
  * Rotates & byte swaps (zero shift-width UB)
  * ------------------------------------------------------------------------- */
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_ROTATE
+#define MB_DEF_ROTATE
 static inline uint32_t mb_rotl_u32(uint32_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 31u);
     return (s == 0u) ? x : ((x << s) | (x >> (32u - s)));
@@ -307,7 +356,7 @@ static inline uint64_t mb_rotr_u64(uint64_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 63u);
     return (s == 0u) ? x : ((x >> s) | (x << (64u - s)));
 }
-#endif /* MBLAZE_CORE_H */
+#endif /* MB_DEF_ROTATE */
 
 static inline uint8_t mb_rotate_left_u8(uint8_t x, uint32_t n) {
     unsigned int s = (unsigned int)(n & 7u);
@@ -384,14 +433,14 @@ static inline uint32_t mb_swap_bytes_u32(uint32_t x) {
 }
 
 static inline uint64_t mb_swap_bytes_u64(uint64_t x) {
-    return ((x & 0x00000000000000FFULL) << 56u) |
-           ((x & 0x000000000000FF00ULL) << 40u) |
-           ((x & 0x0000000000FF0000ULL) << 24u) |
-           ((x & 0x00000000FF000000ULL) << 8u) |
-           ((x & 0x000000FF00000000ULL) >> 8u) |
-           ((x & 0x0000FF0000000000ULL) >> 24u) |
-           ((x & 0x00FF000000000000ULL) >> 40u) |
-           ((x & 0xFF00000000000000ULL) >> 56u);
+    return ((x & UINT64_C(0x00000000000000FF)) << 56u) |
+           ((x & UINT64_C(0x000000000000FF00)) << 40u) |
+           ((x & UINT64_C(0x0000000000FF0000)) << 24u) |
+           ((x & UINT64_C(0x00000000FF000000)) << 8u) |
+           ((x & UINT64_C(0x000000FF00000000)) >> 8u) |
+           ((x & UINT64_C(0x0000FF0000000000)) >> 24u) |
+           ((x & UINT64_C(0x00FF000000000000)) >> 40u) |
+           ((x & UINT64_C(0xFF00000000000000)) >> 56u);
 }
 
 static inline size_t mb_swap_bytes_usize(size_t x) {
@@ -412,13 +461,14 @@ static inline ptrdiff_t mb_swap_bytes_isize(ptrdiff_t x) { return mb_bits_usize_
  * Wrapping arithmetic (all 10 integer widths, zero signed overflow UB)
  * ------------------------------------------------------------------------- */
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_WRAP_NEG_U64
+#define MB_DEF_WRAP_NEG_U64
 static inline uint8_t mb_wrap_neg_u8(uint8_t x) { return (uint8_t)(0u - (unsigned int)x); }
 static inline uint16_t mb_wrap_neg_u16(uint16_t x) { return (uint16_t)(0u - (unsigned int)x); }
 static inline uint32_t mb_wrap_neg_u32(uint32_t x) { return (uint32_t)(0u - x); }
-static inline uint64_t mb_wrap_neg_u64(uint64_t x) { return (uint64_t)(0ULL - x); }
+static inline uint64_t mb_wrap_neg_u64(uint64_t x) { return (uint64_t)(UINT64_C(0) - x); }
 static inline size_t mb_wrap_neg_usize(size_t x) { return (size_t)((size_t)0u - x); }
-#endif /* MBLAZE_CORE_H */
+#endif /* MB_DEF_WRAP_NEG_U64 */
 
 static inline uint8_t mb_wrapping_add_u8(uint8_t a, uint8_t b) { return (uint8_t)((unsigned int)a + (unsigned int)b); }
 static inline uint8_t mb_wrapping_sub_u8(uint8_t a, uint8_t b) { return (uint8_t)((unsigned int)a - (unsigned int)b); }
@@ -494,7 +544,7 @@ static inline int64_t mb_wrapping_mul_i64(int64_t a, int64_t b) {
     return mb_bits_u64_to_i64(mb_bits_i64_to_u64(a) * mb_bits_i64_to_u64(b));
 }
 static inline int64_t mb_wrapping_neg_i64(int64_t a) {
-    return mb_bits_u64_to_i64(0ULL - mb_bits_i64_to_u64(a));
+    return mb_bits_u64_to_i64(UINT64_C(0) - mb_bits_i64_to_u64(a));
 }
 
 static inline ptrdiff_t mb_wrapping_add_isize(ptrdiff_t a, ptrdiff_t b) {
@@ -514,7 +564,8 @@ static inline ptrdiff_t mb_wrapping_neg_isize(ptrdiff_t a) {
  * Saturating arithmetic (all 10 integer widths, zero UB)
  * ------------------------------------------------------------------------- */
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_SAT_INT
+#define MB_DEF_SAT_INT
 static inline uint32_t mb_sat_add_u32(uint32_t a, uint32_t b) { return (a > UINT32_MAX - b) ? UINT32_MAX : (a + b); }
 static inline uint32_t mb_sat_sub_u32(uint32_t a, uint32_t b) { return (a < b) ? 0u : (a - b); }
 static inline uint32_t mb_sat_mul_u32(uint32_t a, uint32_t b) { return (b != 0u && a > UINT32_MAX / b) ? UINT32_MAX : (a * b); }
@@ -538,7 +589,7 @@ static inline int64_t mb_sat_sub_i64(int64_t a, int64_t b) {
     if (b > 0 && a < INT64_MIN + b) { return INT64_MIN; }
     return a - b;
 }
-#endif /* MBLAZE_CORE_H */
+#endif /* MB_DEF_SAT_INT */
 
 static inline uint8_t mb_saturating_add_u8(uint8_t a, uint8_t b) {
     unsigned int sum = (unsigned int)a + (unsigned int)b;
@@ -1121,16 +1172,346 @@ static inline MbCheckedIsize mb_checked_div_isize(ptrdiff_t a, ptrdiff_t b) {
 }
 
 /* -------------------------------------------------------------------------
+ * Integer ordering, bit operations, shifts, and Euclidean arithmetic
+ * ------------------------------------------------------------------------- */
+
+#define MB_DEF_INT_ORDER(N, T)                                                \
+    static inline int mb_ord_cmp_##N(T a, T b) {                             \
+        return (a > b) - (a < b);                                            \
+    }                                                                        \
+    static inline T mb_clamp_##N(T x, T min, T max) {                         \
+        if (min > max) { mb_intr_trap("clamp_" #N " reversed bounds"); }       \
+        return (T)(x < min ? min : (x > max ? max : x));                      \
+    }
+
+/* Rust checks only the shift count, even when significant bits are lost. */
+#define MB_DEF_INT_SHIFT_RESULTS(N, T, C, W)                                 \
+    static inline MbChecked##C mb_checked_shl_##N(T x, uint32_t shift) {       \
+        MbChecked##C r = { 0, false };                                       \
+        if (shift < (W)) {                                                   \
+            r.val = mb_wrapping_shl_##N(x, shift); r.is_some = true;          \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_shr_##N(T x, uint32_t shift) {       \
+        MbChecked##C r = { 0, false };                                       \
+        if (shift < (W)) {                                                   \
+            r.val = mb_wrapping_shr_##N(x, shift); r.is_some = true;          \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbOverflow##C mb_overflowing_shl_##N(T x, uint32_t shift) { \
+        MbOverflow##C r;                                                     \
+        r.val = mb_wrapping_shl_##N(x, shift); r.overflowed = shift >= (W);   \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbOverflow##C mb_overflowing_shr_##N(T x, uint32_t shift) { \
+        MbOverflow##C r;                                                     \
+        r.val = mb_wrapping_shr_##N(x, shift); r.overflowed = shift >= (W);   \
+        return r;                                                           \
+    }
+
+/* uintmax_t keeps narrow unsigned shifts out of signed integer promotions. */
+#define MB_DEF_UNSIGNED_EXTRA(N, T, C, W)                                    \
+    MB_DEF_INT_ORDER(N, T)                                                   \
+    static inline T mb_abs_diff_##N(T a, T b) {                              \
+        return a >= b ? mb_wrapping_sub_##N(a, b)                            \
+                      : mb_wrapping_sub_##N(b, a);                           \
+    }                                                                        \
+    static inline uint32_t mb_leading_ones_##N(T x) {                        \
+        return mb_leading_zeros_##N((T)~(uintmax_t)x);                        \
+    }                                                                        \
+    static inline uint32_t mb_trailing_ones_##N(T x) {                       \
+        return mb_trailing_zeros_##N((T)~(uintmax_t)x);                       \
+    }                                                                        \
+    static inline uint32_t mb_count_zeros_##N(T x) {                         \
+        return (W) - mb_count_ones_##N(x);                                   \
+    }                                                                        \
+    static inline MbCheckedU32 mb_checked_ilog2_##N(T x) {                   \
+        MbCheckedU32 r = { 0u, false };                                      \
+        if (x != 0u) {                                                      \
+            r.val = (W) - 1u - mb_leading_zeros_##N(x); r.is_some = true;    \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline uint32_t mb_ilog2_##N(T x) {                               \
+        MbCheckedU32 r = mb_checked_ilog2_##N(x);                             \
+        if (!r.is_some) { mb_intr_trap("ilog2_" #N " nonpositive input"); }   \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline T mb_midpoint_##N(T a, T b) {                              \
+        return (T)(((uintmax_t)a & (uintmax_t)b) +                           \
+                   (((uintmax_t)a ^ (uintmax_t)b) >> 1u));                   \
+    }                                                                        \
+    static inline T mb_wrapping_shl_##N(T x, uint32_t shift) {               \
+        return (T)((uintmax_t)x << (shift % (W)));                           \
+    }                                                                        \
+    static inline T mb_wrapping_shr_##N(T x, uint32_t shift) {               \
+        return (T)((uintmax_t)x >> (shift % (W)));                           \
+    }                                                                        \
+    MB_DEF_INT_SHIFT_RESULTS(N, T, C, W)                                     \
+    static inline MbOverflow##C mb_overflowing_neg_##N(T x) {                \
+        MbOverflow##C r;                                                     \
+        r.val = mb_wrapping_neg_##N(x); r.overflowed = x != 0u;              \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_neg_##N(T x) {                     \
+        MbChecked##C r = { 0, false };                                       \
+        r.is_some = x == 0u;                                                \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_rem_##N(T a, T b) {                \
+        MbChecked##C r = { 0, false };                                       \
+        if (b != 0u) { r.val = (T)(a % b); r.is_some = true; }                \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_div_euclid_##N(T a, T b) {         \
+        return mb_checked_div_##N(a, b);                                    \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_rem_euclid_##N(T a, T b) {         \
+        return mb_checked_rem_##N(a, b);                                    \
+    }                                                                        \
+    static inline T mb_div_euclid_##N(T a, T b) {                            \
+        MbChecked##C r = mb_checked_div_euclid_##N(a, b);                     \
+        if (!r.is_some) { mb_intr_trap("div_euclid_" #N " division by zero"); } \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline T mb_rem_euclid_##N(T a, T b) {                            \
+        MbChecked##C r = mb_checked_rem_euclid_##N(a, b);                     \
+        if (!r.is_some) { mb_intr_trap("rem_euclid_" #N " division by zero"); } \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_next_multiple_of_##N(T a, T b) {  \
+        MbChecked##C r = { 0, false };                                       \
+        T rem;                                                              \
+        if (b == 0u) { return r; }                                          \
+        rem = (T)(a % b);                                                   \
+        return mb_checked_add_##N(a, (T)(rem == 0u ? 0u :                   \
+                                         (uintmax_t)b - (uintmax_t)rem));    \
+    }                                                                        \
+    static inline T mb_next_multiple_of_##N(T a, T b) {                     \
+        MbChecked##C r = mb_checked_next_multiple_of_##N(a, b);              \
+        if (!r.is_some) {                                                    \
+            mb_intr_trap("next_multiple_of_" #N " zero divisor or overflow"); \
+        }                                                                    \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline bool mb_is_multiple_of_##N(T a, T b) {                     \
+        return b == 0u ? a == 0u : (a % b) == 0u;                            \
+    }
+
+MB_DEF_UNSIGNED_EXTRA(u8, uint8_t, U8, 8u)
+MB_DEF_UNSIGNED_EXTRA(u16, uint16_t, U16, 16u)
+MB_DEF_UNSIGNED_EXTRA(u32, uint32_t, U32, 32u)
+MB_DEF_UNSIGNED_EXTRA(u64, uint64_t, U64, 64u)
+MB_DEF_UNSIGNED_EXTRA(usize, size_t, Usize, (uint32_t)(sizeof(size_t) * CHAR_BIT))
+#undef MB_DEF_UNSIGNED_EXTRA
+
+#ifndef MB_DEF_REVERSE_BITS_UINT
+#define MB_DEF_REVERSE_BITS_UINT
+static inline uint32_t mb_reverse_bits_u32(uint32_t x) {
+    x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
+    x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
+    x = ((x & 0x0F0F0F0Fu) << 4u) | ((x >> 4u) & 0x0F0F0F0Fu);
+    x = ((x & 0x00FF00FFu) << 8u) | ((x >> 8u) & 0x00FF00FFu);
+    return (x << 16u) | (x >> 16u);
+}
+static inline uint16_t mb_reverse_bits_u16(uint16_t x) {
+    return (uint16_t)(mb_reverse_bits_u32((uint32_t)x) >> 16u);
+}
+static inline uint8_t mb_reverse_bits_u8(uint8_t x) {
+    return (uint8_t)(mb_reverse_bits_u32((uint32_t)x) >> 24u);
+}
+static inline uint64_t mb_reverse_bits_u64(uint64_t x) {
+    uint64_t hi = (uint64_t)mb_reverse_bits_u32((uint32_t)(x & UINT64_C(0xFFFFFFFF)));
+    uint64_t lo = (uint64_t)mb_reverse_bits_u32((uint32_t)(x >> 32u));
+    return (hi << 32u) | lo;
+}
+#endif /* MB_DEF_REVERSE_BITS_UINT */
+
+static inline size_t mb_reverse_bits_usize(size_t x) {
+    if (sizeof(size_t) == 8u) {
+        return (size_t)mb_reverse_bits_u64((uint64_t)x);
+    }
+    return (size_t)mb_reverse_bits_u32((uint32_t)x);
+}
+
+/* Arithmetic right shift is expressed entirely in unsigned bits. */
+#define MB_DEF_SIGNED_EXTRA(N, T, U, UN, C, W, MIN, MAX)                      \
+    MB_DEF_INT_ORDER(N, T)                                                   \
+    static inline U mb_abs_diff_##N(T a, T b) {                              \
+        U ua = mb_bits_##N##_to_##UN(a), ub = mb_bits_##N##_to_##UN(b);       \
+        return a >= b ? mb_wrapping_sub_##UN(ua, ub)                         \
+                      : mb_wrapping_sub_##UN(ub, ua);                        \
+    }                                                                        \
+    static inline uint32_t mb_leading_ones_##N(T x) {                        \
+        return mb_leading_ones_##UN(mb_bits_##N##_to_##UN(x));                \
+    }                                                                        \
+    static inline uint32_t mb_trailing_ones_##N(T x) {                       \
+        return mb_trailing_ones_##UN(mb_bits_##N##_to_##UN(x));               \
+    }                                                                        \
+    static inline uint32_t mb_count_zeros_##N(T x) {                         \
+        return mb_count_zeros_##UN(mb_bits_##N##_to_##UN(x));                 \
+    }                                                                        \
+    static inline T mb_reverse_bits_##N(T x) {                              \
+        return mb_bits_##UN##_to_##N(                                       \
+            mb_reverse_bits_##UN(mb_bits_##N##_to_##UN(x)));                 \
+    }                                                                        \
+    static inline MbCheckedU32 mb_checked_ilog2_##N(T x) {                   \
+        MbCheckedU32 r = { 0u, false };                                      \
+        return x > 0 ? mb_checked_ilog2_##UN((U)x) : r;                      \
+    }                                                                        \
+    static inline uint32_t mb_ilog2_##N(T x) {                               \
+        MbCheckedU32 r = mb_checked_ilog2_##N(x);                             \
+        if (!r.is_some) { mb_intr_trap("ilog2_" #N " nonpositive input"); }   \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline T mb_midpoint_##N(T a, T b) {                              \
+        if ((a < 0) != (b < 0)) { return (T)((a + b) / 2); }                 \
+        return (T)(a / 2 + b / 2 + (a % 2 + b % 2) / 2);                    \
+    }                                                                        \
+    static inline T mb_wrapping_shl_##N(T x, uint32_t shift) {               \
+        return mb_bits_##UN##_to_##N(                                       \
+            mb_wrapping_shl_##UN(mb_bits_##N##_to_##UN(x), shift));           \
+    }                                                                        \
+    static inline T mb_wrapping_shr_##N(T x, uint32_t shift) {               \
+        uint32_t s = shift % (W);                                           \
+        U bits = mb_wrapping_shr_##UN(mb_bits_##N##_to_##UN(x), s);           \
+        if (x < 0) {                                                        \
+            uintmax_t mask = (uintmax_t)(U)~(uintmax_t)0;                    \
+            bits = (U)((uintmax_t)bits | (mask ^ (mask >> s)));              \
+        }                                                                    \
+        return mb_bits_##UN##_to_##N(bits);                                 \
+    }                                                                        \
+    MB_DEF_INT_SHIFT_RESULTS(N, T, C, W)                                     \
+    static inline T mb_saturating_neg_##N(T x) {                            \
+        return (T)(x == (MIN) ? (MAX) : mb_wrapping_neg_##N(x));             \
+    }                                                                        \
+    static inline T mb_saturating_abs_##N(T x) {                            \
+        return (T)(x < 0 ? mb_saturating_neg_##N(x) : x);                     \
+    }                                                                        \
+    static inline MbOverflow##C mb_overflowing_neg_##N(T x) {                \
+        MbOverflow##C r;                                                     \
+        r.val = mb_wrapping_neg_##N(x); r.overflowed = x == (MIN);            \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_neg_##N(T x) {                     \
+        MbChecked##C r = { 0, false };                                       \
+        if (x != (MIN)) { r.val = mb_wrapping_neg_##N(x); r.is_some = true; } \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_rem_##N(T a, T b) {                \
+        MbChecked##C r = { 0, false };                                       \
+        if (b != 0 && !(a == (MIN) && b == -1)) {                            \
+            r.val = (T)(a % b); r.is_some = true;                            \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_div_euclid_##N(T a, T b) {         \
+        MbChecked##C r = mb_checked_div_##N(a, b);                           \
+        if (r.is_some && a % b < 0) {                                       \
+            r.val = (T)(b > 0 ? r.val - 1 : r.val + 1);                     \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbChecked##C mb_checked_rem_euclid_##N(T a, T b) {         \
+        MbChecked##C r = mb_checked_rem_##N(a, b);                           \
+        if (r.is_some && r.val < 0) {                                       \
+            r.val = (T)(b > 0 ? r.val + b : r.val - b);                      \
+        }                                                                    \
+        return r;                                                           \
+    }                                                                        \
+    static inline T mb_div_euclid_##N(T a, T b) {                            \
+        MbChecked##C r = mb_checked_div_euclid_##N(a, b);                     \
+        if (!r.is_some) {                                                    \
+            mb_intr_trap("div_euclid_" #N " zero divisor or overflow");      \
+        }                                                                    \
+        return r.val;                                                       \
+    }                                                                        \
+    static inline T mb_rem_euclid_##N(T a, T b) {                            \
+        MbChecked##C r = mb_checked_rem_euclid_##N(a, b);                     \
+        if (!r.is_some) {                                                    \
+            mb_intr_trap("rem_euclid_" #N " zero divisor or overflow");      \
+        }                                                                    \
+        return r.val;                                                       \
+    }
+
+MB_DEF_SIGNED_EXTRA(i8, int8_t, uint8_t, u8, I8, 8u, INT8_MIN, INT8_MAX)
+MB_DEF_SIGNED_EXTRA(i16, int16_t, uint16_t, u16, I16, 16u, INT16_MIN, INT16_MAX)
+MB_DEF_SIGNED_EXTRA(i32, int32_t, uint32_t, u32, I32, 32u, INT32_MIN, INT32_MAX)
+MB_DEF_SIGNED_EXTRA(i64, int64_t, uint64_t, u64, I64, 64u, INT64_MIN, INT64_MAX)
+MB_DEF_SIGNED_EXTRA(isize, ptrdiff_t, size_t, usize, Isize,
+                    (uint32_t)(sizeof(size_t) * CHAR_BIT), PTRDIFF_MIN, PTRDIFF_MAX)
+#undef MB_DEF_SIGNED_EXTRA
+#undef MB_DEF_INT_SHIFT_RESULTS
+#undef MB_DEF_INT_ORDER
+
+/* -------------------------------------------------------------------------
+ * Widening multiplication and carry/borrow propagation
+ * ------------------------------------------------------------------------- */
+
+typedef struct MbWideU64 { uint64_t lo, hi; } MbWideU64;
+typedef struct MbCarryU32 { uint32_t val; bool carry; } MbCarryU32;
+typedef struct MbCarryU64 { uint64_t val; bool carry; } MbCarryU64;
+
+static inline uint16_t mb_widening_mul_u8(uint8_t a, uint8_t b) {
+    return (uint16_t)((uint32_t)a * (uint32_t)b);
+}
+
+static inline uint32_t mb_widening_mul_u16(uint16_t a, uint16_t b) {
+    return (uint32_t)a * (uint32_t)b;
+}
+
+static inline uint64_t mb_widening_mul_u32(uint32_t a, uint32_t b) {
+    return (uint64_t)a * (uint64_t)b;
+}
+
+static inline MbWideU64 mb_widening_mul_u64(uint64_t a, uint64_t b) {
+    const uint64_t mask = UINT64_C(0xffffffff);
+    uint64_t a_lo = a & mask, a_hi = a >> 32u;
+    uint64_t b_lo = b & mask, b_hi = b >> 32u;
+    uint64_t low = a_lo * b_lo;
+    uint64_t cross = a_hi * b_lo + (low >> 32u);
+    uint64_t cross_hi = cross >> 32u;
+    MbWideU64 r;
+    cross = (cross & mask) + a_lo * b_hi;
+    r.lo = (cross << 32u) | (low & mask);
+    r.hi = a_hi * b_hi + cross_hi + (cross >> 32u);
+    return r;
+}
+
+#define MB_DEF_CARRY(N, T, C)                                                \
+    static inline MbCarry##C mb_carrying_add_##N(T a, T b, bool carry) {      \
+        MbOverflow##C first = mb_overflowing_add_##N(a, b);                  \
+        MbOverflow##C second = mb_overflowing_add_##N(first.val, (T)carry);  \
+        MbCarry##C r;                                                        \
+        r.val = second.val; r.carry = first.overflowed || second.overflowed; \
+        return r;                                                           \
+    }                                                                        \
+    static inline MbCarry##C mb_borrowing_sub_##N(T a, T b, bool borrow) {    \
+        MbOverflow##C first = mb_overflowing_sub_##N(a, b);                  \
+        MbOverflow##C second = mb_overflowing_sub_##N(first.val, (T)borrow); \
+        MbCarry##C r;                                                        \
+        r.val = second.val; r.carry = first.overflowed || second.overflowed; \
+        return r;                                                           \
+    }
+
+MB_DEF_CARRY(u32, uint32_t, U32)
+MB_DEF_CARRY(u64, uint64_t, U64)
+#undef MB_DEF_CARRY
+
+/* -------------------------------------------------------------------------
  * Power-of-two & ceiling division intrinsics
  * ------------------------------------------------------------------------- */
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_IS_POW2
+#define MB_DEF_IS_POW2
 static inline bool mb_is_pow2_u8(uint8_t x) { return x != 0u && ((uint8_t)(x & (uint8_t)(x - 1u))) == 0u; }
 static inline bool mb_is_pow2_u16(uint16_t x) { return x != 0u && ((uint16_t)(x & (uint16_t)(x - 1u))) == 0u; }
 static inline bool mb_is_pow2_u32(uint32_t x) { return x != 0u && (x & (x - 1u)) == 0u; }
 static inline bool mb_is_pow2_u64(uint64_t x) { return x != 0u && (x & (x - 1u)) == 0u; }
 static inline bool mb_is_pow2_usize(size_t x) { return x != 0u && (x & (x - 1u)) == 0u; }
-#endif /* MBLAZE_CORE_H */
+#endif /* MB_DEF_IS_POW2 */
 
 static inline bool mb_is_power_of_two_u8(uint8_t x) { return mb_is_pow2_u8(x); }
 static inline bool mb_is_power_of_two_u16(uint16_t x) { return mb_is_pow2_u16(x); }
@@ -1177,7 +1558,7 @@ static inline MbCheckedU32 mb_checked_next_power_of_two_u32(uint32_t x) {
 static inline MbCheckedU64 mb_checked_next_power_of_two_u64(uint64_t x) {
     MbCheckedU64 r;
     if (x <= 1u) { r.val = 1u; r.is_some = true; return r; }
-    if (x > 0x8000000000000000ULL) { r.val = 0u; r.is_some = false; return r; }
+    if (x > UINT64_C(0x8000000000000000)) { r.val = 0u; r.is_some = false; return r; }
     {
         uint32_t shift = 64u - mb_leading_zeros_u64(x - 1u);
         r.val = ((uint64_t)1u) << shift;
@@ -1258,7 +1639,7 @@ static inline MbCheckedU32 mb_checked_div_ceil_u32(uint32_t a, uint32_t b) {
 static inline MbCheckedU64 mb_checked_div_ceil_u64(uint64_t a, uint64_t b) {
     MbCheckedU64 r;
     if (b == 0u) { r.val = 0u; r.is_some = false; return r; }
-    r.val = (a / b) + ((a % b) != 0u ? 1ULL : 0ULL);
+    r.val = (a / b) + ((a % b) != 0u ? UINT64_C(1) : UINT64_C(0));
     r.is_some = true;
     return r;
 }
@@ -1345,7 +1726,8 @@ static inline int mb_memcmp(const void *a, const void *b, size_t len) {
     return memcmp(a, b, len);
 }
 
-#ifndef MBLAZE_CORE_H
+#ifndef MB_DEF_UNALIGNED_MEM
+#define MB_DEF_UNALIGNED_MEM
 static inline uint8_t mb_read_unaligned_u8(const void *p) {
     uint8_t v = 0u;
     memcpy(&v, p, sizeof(v));
@@ -1374,7 +1756,22 @@ static inline void mb_write_unaligned_u8(void *p, uint8_t v) { memcpy(p, &v, siz
 static inline void mb_write_unaligned_u16(void *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u32(void *p, uint32_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_u64(void *p, uint64_t v) { memcpy(p, &v, sizeof(v)); }
-#endif /* MBLAZE_CORE_H */
+
+static inline int32_t mb_read_unaligned_i32(const void *p) {
+    int32_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline int64_t mb_read_unaligned_i64(const void *p) {
+    int64_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void mb_write_unaligned_i32(void *p, int32_t v) { memcpy(p, &v, sizeof(v)); }
+static inline void mb_write_unaligned_i64(void *p, int64_t v) { memcpy(p, &v, sizeof(v)); }
+#endif /* MB_DEF_UNALIGNED_MEM */
 
 static inline size_t mb_read_unaligned_usize(const void *p) {
     size_t v = 0u;
@@ -1394,20 +1791,6 @@ static inline int16_t mb_read_unaligned_i16(const void *p) {
     return v;
 }
 
-#ifndef MBLAZE_CORE_H
-static inline int32_t mb_read_unaligned_i32(const void *p) {
-    int32_t v = 0;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-static inline int64_t mb_read_unaligned_i64(const void *p) {
-    int64_t v = 0;
-    memcpy(&v, p, sizeof(v));
-    return v;
-}
-#endif
-
 static inline ptrdiff_t mb_read_unaligned_isize(const void *p) {
     ptrdiff_t v = 0;
     memcpy(&v, p, sizeof(v));
@@ -1417,10 +1800,6 @@ static inline ptrdiff_t mb_read_unaligned_isize(const void *p) {
 static inline void mb_write_unaligned_usize(void *p, size_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_i8(void *p, int8_t v) { memcpy(p, &v, sizeof(v)); }
 static inline void mb_write_unaligned_i16(void *p, int16_t v) { memcpy(p, &v, sizeof(v)); }
-#ifndef MBLAZE_CORE_H
-static inline void mb_write_unaligned_i32(void *p, int32_t v) { memcpy(p, &v, sizeof(v)); }
-static inline void mb_write_unaligned_i64(void *p, int64_t v) { memcpy(p, &v, sizeof(v)); }
-#endif
 static inline void mb_write_unaligned_isize(void *p, ptrdiff_t v) { memcpy(p, &v, sizeof(v)); }
 
 /* Volatile scalar & byte-wise reads/writes + non-elidable volatile zeroize */
@@ -1491,5 +1870,128 @@ static inline void mb_zeroize_volatile(void *ptr, size_t len) {
         p[i] = 0u;
     }
 }
+
+/*
+ * IEEE-754 binary32 and binary64 share the same sign/magnitude encoding.
+ * These definitions also occur in mblaze_core.h for standalone use.
+ */
+#ifndef MB_DEF_FLOAT_CORE
+#define MB_DEF_FLOAT_CORE
+#define MB_DEF_FLOAT_VALUE(F, T, U, SIGN, INF)                                \
+    static inline U mb_##F##_to_bits(T x) {                                    \
+        U bits;                                                              \
+        memcpy(&bits, &x, sizeof(bits));                                       \
+        return bits;                                                         \
+    }                                                                         \
+    static inline T mb_##F##_from_bits(U bits) {                               \
+        T x;                                                                  \
+        memcpy(&x, &bits, sizeof(x));                                          \
+        return x;                                                            \
+    }                                                                         \
+    static inline T mb_##F##_abs(T x) {                                       \
+        return mb_##F##_from_bits(mb_##F##_to_bits(x) & ~(SIGN));               \
+    }                                                                         \
+    static inline T mb_##F##_min(T a, T b) {                                   \
+        U a_bits = mb_##F##_to_bits(a), b_bits = mb_##F##_to_bits(b);            \
+        U a_mag = a_bits & ~(SIGN), b_mag = b_bits & ~(SIGN);                  \
+        if (a_mag > (INF)) { return b; }                                      \
+        if (b_mag > (INF)) { return a; }                                      \
+        if ((a_mag | b_mag) == 0u) { return mb_##F##_from_bits(a_bits | b_bits); } \
+        return a < b ? a : b;                                                 \
+    }                                                                         \
+    static inline T mb_##F##_max(T a, T b) {                                   \
+        U a_bits = mb_##F##_to_bits(a), b_bits = mb_##F##_to_bits(b);            \
+        U a_mag = a_bits & ~(SIGN), b_mag = b_bits & ~(SIGN);                  \
+        if (a_mag > (INF)) { return b; }                                      \
+        if (b_mag > (INF)) { return a; }                                      \
+        if ((a_mag | b_mag) == 0u) { return mb_##F##_from_bits(a_bits & b_bits); } \
+        return a > b ? a : b;                                                 \
+    }
+
+MB_DEF_FLOAT_VALUE(f32, float, uint32_t, UINT32_C(0x80000000), UINT32_C(0x7f800000))
+MB_DEF_FLOAT_VALUE(f64, double, uint64_t, UINT64_C(0x8000000000000000), UINT64_C(0x7ff0000000000000))
+#undef MB_DEF_FLOAT_VALUE
+#endif /* MB_DEF_FLOAT_CORE */
+
+#define MB_DEF_FLOAT_IEEE(F, T, U, SIGN, INF, N)                               \
+    static inline bool mb_##F##_is_nan(T x) {                                 \
+        return (mb_##F##_to_bits(x) & ~(SIGN)) > (INF);                        \
+    }                                                                         \
+    static inline bool mb_##F##_is_infinite(T x) {                            \
+        return (mb_##F##_to_bits(x) & ~(SIGN)) == (INF);                       \
+    }                                                                         \
+    static inline bool mb_##F##_is_finite(T x) {                              \
+        return (mb_##F##_to_bits(x) & ~(SIGN)) < (INF);                        \
+    }                                                                         \
+    static inline bool mb_##F##_is_normal(T x) {                              \
+        U exp = mb_##F##_to_bits(x) & (INF);                                  \
+        return exp != 0u && exp != (INF);                                     \
+    }                                                                         \
+    static inline bool mb_##F##_is_subnormal(T x) {                           \
+        U bits = mb_##F##_to_bits(x) & ~(SIGN);                                \
+        return bits != 0u && (bits & (INF)) == 0u;                             \
+    }                                                                         \
+    static inline bool mb_##F##_is_sign_negative(T x) {                       \
+        return (mb_##F##_to_bits(x) & (SIGN)) != 0u;                            \
+    }                                                                         \
+    static inline bool mb_##F##_is_sign_positive(T x) {                       \
+        return !mb_##F##_is_sign_negative(x);                                 \
+    }                                                                         \
+    static inline T mb_##F##_copysign(T x, T sign) {                           \
+        U magnitude = mb_##F##_to_bits(x) & ~(SIGN);                           \
+        return mb_##F##_from_bits(magnitude | (mb_##F##_to_bits(sign) & (SIGN))); \
+    }                                                                         \
+    static inline T mb_##F##_clamp(T x, T min, T max) {                        \
+        if (mb_##F##_is_nan(min) || mb_##F##_is_nan(max) || min > max) {         \
+            mb_intr_trap(#F " clamp bounds");                                 \
+        }                                                                     \
+        if (mb_##F##_is_nan(x)) { return x; }                                  \
+        return x < min ? min : (x > max ? max : x);                            \
+    }                                                                         \
+    static inline int mb_##F##_total_cmp(T a, T b) {                          \
+        U ka = mb_##F##_to_bits(a), kb = mb_##F##_to_bits(b);                  \
+        ka = (ka & (SIGN)) != 0u ? ~ka : ka ^ (SIGN);                         \
+        kb = (kb & (SIGN)) != 0u ? ~kb : kb ^ (SIGN);                         \
+        return (ka > kb) - (ka < kb);                                         \
+    }                                                                         \
+    static inline void mb_##F##_to_le_bytes(T x, uint8_t out[N]) {             \
+        U bits = mb_##F##_to_bits(x);                                         \
+        for (size_t i = 0u; i < (N); ++i) {                                   \
+            out[i] = (uint8_t)(bits >> (i * 8u));                               \
+        }                                                                     \
+    }                                                                         \
+    static inline T mb_##F##_from_le_bytes(const uint8_t bytes[N]) {            \
+        U bits = 0u;                                                          \
+        for (size_t i = 0u; i < (N); ++i) {                                   \
+            bits |= (U)bytes[i] << (i * 8u);                                   \
+        }                                                                     \
+        return mb_##F##_from_bits(bits);                                      \
+    }                                                                         \
+    static inline void mb_##F##_to_be_bytes(T x, uint8_t out[N]) {             \
+        U bits = mb_##F##_to_bits(x);                                         \
+        for (size_t i = 0u; i < (N); ++i) {                                   \
+            out[(N) - 1u - i] = (uint8_t)(bits >> (i * 8u));                     \
+        }                                                                     \
+    }                                                                         \
+    static inline T mb_##F##_from_be_bytes(const uint8_t bytes[N]) {            \
+        U bits = 0u;                                                          \
+        for (size_t i = 0u; i < (N); ++i) {                                   \
+            bits = (bits << 8u) | (U)bytes[i];                                \
+        }                                                                     \
+        return mb_##F##_from_bits(bits);                                      \
+    }                                                                         \
+    static inline T mb_black_box_##F(T x) { volatile T copy = x; return copy; } \
+    static inline T mb_read_unaligned_##F(const void *p) {                     \
+        T x;                                                                  \
+        memcpy(&x, p, sizeof(x));                                             \
+        return x;                                                            \
+    }                                                                         \
+    static inline void mb_write_unaligned_##F(void *p, T x) {                  \
+        memcpy(p, &x, sizeof(x));                                             \
+    }
+
+MB_DEF_FLOAT_IEEE(f32, float, uint32_t, UINT32_C(0x80000000), UINT32_C(0x7f800000), 4u)
+MB_DEF_FLOAT_IEEE(f64, double, uint64_t, UINT64_C(0x8000000000000000), UINT64_C(0x7ff0000000000000), 8u)
+#undef MB_DEF_FLOAT_IEEE
 
 #endif /* MBLAZE_INTRINSICS_H */

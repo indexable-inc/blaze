@@ -9,6 +9,7 @@
 #include <string.h>
 
 #include "mblaze_core.h"
+#include "mblaze_simd.h"
 
 /* -------------------------------------------------------------------------
  * Runtime trap helpers (bounds, overflow, division by zero, unreachable)
@@ -57,6 +58,12 @@ typedef struct MbStrSlice {
     const char *ptr;
     size_t len;
 } MbStrSlice;
+
+static inline MbStrSlice MbLocation__file_slice(const MbLocation *self) {
+    MbStr str = MbLocation__file(self);
+    MbStrSlice file = {(const char *)str.ptr, str.len};
+    return file;
+}
 
 static inline MbOrdering mb_str_slice_cmp(MbStrSlice a, MbStrSlice b) {
     size_t min_len = (a.len < b.len) ? a.len : b.len;
@@ -515,6 +522,8 @@ static inline void mb_print_newline(void) {
     (void)putchar('\n');
 }
 
+#ifndef MB_DEF_REVERSE_BITS_UINT
+#define MB_DEF_REVERSE_BITS_UINT
 static inline uint32_t mb_reverse_bits_u32(uint32_t x) {
     x = ((x & 0x55555555u) << 1u) | ((x >> 1u) & 0x55555555u);
     x = ((x & 0x33333333u) << 2u) | ((x >> 2u) & 0x33333333u);
@@ -533,5 +542,6 @@ static inline uint64_t mb_reverse_bits_u64(uint64_t x) {
     uint64_t lo = (uint64_t)mb_reverse_bits_u32((uint32_t)(x >> 32u));
     return (hi << 32u) | lo;
 }
+#endif /* MB_DEF_REVERSE_BITS_UINT */
 
 #endif /* MBLAZE_RT_H */
