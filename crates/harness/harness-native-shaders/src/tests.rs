@@ -128,3 +128,41 @@ fn mascot_transfer_functions_invert_each_other() {
         assert!((m_srgb_to_linear(0.5) - 0.214_041).abs() < 1e-5);
     });
 }
+
+/// Both native Blaze GPU shader modules emit complete Metal Shading Language libraries containing
+/// every expected entry point and struct.
+#[test]
+fn emit_msl_covers_harness_and_mascot_entries() {
+    let mut mascot_msl = String::new();
+    assert!(crate::emit_msl(&mascot::MODULE, &mut mascot_msl).is_ok(), "mascot::MODULE emit_msl");
+    for entry in ["mascot_vs", "mascot_fs", "mascot_quad_vs", "mascot_quad_fs"] {
+        assert!(mascot_msl.contains(entry), "mascot MSL missing entry {entry}");
+    }
+    assert!(mascot_msl.contains("struct MascotFrame"));
+    assert!(mascot_msl.contains("struct MascotVertex"));
+    assert!(mascot_msl.contains("struct MascotQuad"));
+
+    let mut harness_msl = String::new();
+    assert!(crate::emit_msl(&crate::harness::MODULE, &mut harness_msl).is_ok(), "harness::MODULE emit_msl");
+    for entry in [
+        "panel_vs",
+        "panel_fs",
+        "line_vs",
+        "line_fs",
+        "path_vs",
+        "path_fs",
+        "image_vs",
+        "image_fs",
+        "surface_vs",
+        "surface_fs",
+        "sprite_vs",
+        "sprite_fs",
+        "glyph_vs",
+        "glyph_fs",
+    ] {
+        assert!(harness_msl.contains(entry), "harness MSL missing entry {entry}");
+    }
+    assert!(harness_msl.contains("struct Frame"));
+    assert!(harness_msl.contains("struct PanelInst"));
+    assert!(harness_msl.contains("struct GlyphInst"));
+}

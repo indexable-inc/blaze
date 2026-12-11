@@ -1,4 +1,4 @@
-//! Packed instance records, byte for byte the structs in shaders/harness.slang (copied from den-native's pack.rs, github.com/andrewgazelka/den). The scene is flattened into these once;
+//! Packed instance records, byte for byte the structs in `harness-native-shaders::harness` (copied from den-native's pack.rs, github.com/andrewgazelka/den). The scene is flattened into these once;
 //! per-frame CPU-written buffers are rings (see gpu.rs).
 use bytemuck::{Pod, Zeroable};
 

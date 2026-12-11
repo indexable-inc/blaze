@@ -314,12 +314,12 @@ impl Sheen {
     }
 }
 
-/// The text caret's one look (`ui.caret` in prims.flecs; den's CaretLook, shaders/den.slang's caret): a bar `w` points
+/// The text caret's one look (`ui.caret` in prims.flecs; den's CaretLook, `harness-native-shaders`' caret): a bar `w` points
 /// wide (whole device pixels), `h` of the font's size tall about its line's middle, corners `radius` round. A jump farther
 /// than its own height sweeps from where it was into where it is over `glide` seconds on an ease-out cubic (Ghostty's
 /// cursor_sweep), the sweep's tail at half the bar's ink. It stays solid `hold` seconds after it last moved, then blinks
 /// once every `blink` seconds, on for the first half, each turn eased over `fade` of the cycle. Drawn in the field's own
-/// caret ink (`TextEdit`), by the shader (harness.slang, panel kind 4), so the blink costs no paint pass.
+/// caret ink (`TextEdit`), by the shader (`harness-native-shaders`, panel kind 4), so the blink costs no paint pass.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct CaretLook {
     pub w: f32,

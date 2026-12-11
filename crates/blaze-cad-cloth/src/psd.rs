@@ -8,7 +8,7 @@
 //!   gameplay poses (`RifleAim`, `Crouch`), runs fast physical cloth relaxation + body collision
 //!   in the posed frame, and exact-inverse-skins the relaxed positions back to bind pose to produce
 //!   standard glTF 2.0 morph target deltas (`targets: [{"POSITION": ...}]`) blended live in ASTRA's
-//!   `skin.slang`!
+//!   Blaze GPU skinning shader!
 
 #![blaze::sans_io]
 

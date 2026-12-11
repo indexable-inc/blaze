@@ -1,6 +1,6 @@
 //! harness.rs on the CPU: the pure helpers (the SDFs, the HDR curves, Slug's root code, solver and
 //! coverage, Ghostty's whole-pixel sprites) and the entry points that use no intrinsic. Every expected
-//! value is a property or a constant worked out from the Slang source, never a printed run.
+//! value is a property or a constant derived directly from the geometric specification, never a printed run.
 use crate::harness::*;
 use blaze_sim::{Config, Tape};
 use gpu::prelude::*;
@@ -320,8 +320,8 @@ fn square() -> ([Vec4; 8], [u32; 12]) {
 }
 
 /// Inside the square by more than a pixel the coverage is 1; outside by more than one, 0; on its right
-/// edge half (the horizontal ray's root at 0 gives saturate(0.5), weighted fully; worked through in the
-/// Slang by hand), whatever the sample.
+/// edge half (the horizontal ray's root at 0 gives saturate(0.5), weighted fully; verified analytically
+/// by hand), whatever the sample.
 #[test]
 fn slug_render_covers_the_square() {
     blaze_sim::check(Config::DEFAULT, |tape| {

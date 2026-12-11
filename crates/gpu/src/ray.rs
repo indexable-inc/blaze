@@ -163,7 +163,7 @@ impl ProceduralAabb {
     }
 }
 
-/// A top-level acceleration structure (Slang's `RaytracingAccelerationStructure`), bound in the
+/// A top-level acceleration structure (`instance_acceleration_structure` in MSL), bound in the
 /// buffer table. On the host, construct one with [`Tlas::from_triangles`] or
 /// [`Tlas::from_geometry`].
 pub struct Tlas {
@@ -204,7 +204,7 @@ pub struct Ray {
 /// A triangle (or committed procedural) intersection hit.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Hit {
-    /// How far along the ray, in units of its `dir` (Slang's `CommittedRayT`).
+    /// How far along the ray, in units of its `dir` (committed hit distance).
     pub t: f32,
     /// The instance's index in the TLAS (`CommittedInstanceIndex`).
     pub instance_index: u32,
@@ -307,7 +307,7 @@ impl Tlas {
     }
 
     /// The closest triangle `ray` meets among the instances whose mask shares a bit with `mask`
-    /// (the low 8 bits count), or `None`: Slang's `RayQuery<RAY_FLAG_FORCE_OPAQUE>` traced and
+    /// (the low 8 bits count), or `None`: an opaque inline ray query traced and
     /// proceeded to its end.
     #[inline]
     pub fn trace(&self, ray: Ray, mask: u32) -> Option<Hit> {

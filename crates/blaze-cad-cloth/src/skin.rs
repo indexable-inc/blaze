@@ -13,7 +13,7 @@
 //!    a safe visibility margin, making inner-layer poke-through mathematically impossible!
 //! 4. **Automated clearance & multi-pose verification**: proves body clearance in T-pose AND
 //!    articulated test poses (e.g. arms lowered / rifle hold) using the exact same LBS skinning
-//!    equation as ASTRA's GPU `skin.slang`!
+//!    equation as ASTRA's Blaze GPU skinning shader!
 
 #![blaze::sans_io]
 

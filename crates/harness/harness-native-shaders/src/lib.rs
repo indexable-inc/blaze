@@ -1,13 +1,16 @@
-//! The harness renderer's shaders in Rust, compiled by blaze (docs/future/gpu/shaders.md). Each
-//! module is one Slang file of harness-native-render's shaders/, ported function for function under
-//! the same names and in the same order, so the two read side by side until the Slang one goes.
+//! The harness renderer's shaders in Rust, compiled natively by Blaze (`gpu::emit`). Each
+//! module defines one shader library (`harness` or `mascot`) in pure, CPU-testable Rust with
+//! `#[derive(gpu::Pod, gpu::ShaderStruct)]`, `#[gpu::helper]`, `#[gpu::vertex(ir)]`, and
+//! `#[gpu::fragment(ir)]`.
 //!
-//! The host depends on this crate for the types its buffers hold and for each entry point's
-//! binding table (`harness::panel_fs::insts` is where `panel_fs` binds `insts`); a device build of it
-//! (`artifact = "gpu"`) is the shaders themselves. Which shaders the host takes from here rather
-//! than from Slang is the `SLANG` list of `scripts/src/bin/shaders.rs`.
+//! The host (`harness-native-render`) depends directly on this crate for the emitted Metal Shading
+//! Language (`emit_msl(&harness::MODULE, ..)`, `emit_msl(&mascot::MODULE, ..)`), shared buffer
+//! layouts, and each entry point's compile-time binding table (`harness::panel_fs::insts` is where
+//! `panel_fs` binds `insts`).
 pub mod harness;
 pub mod mascot;
+
+pub use gpu::emit::emit_msl;
 
 gpu::entries![
     harness::panel_vs,
