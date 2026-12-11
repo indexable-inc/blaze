@@ -1,5 +1,6 @@
 #include "const_eval.h"
 #include "clone.h"
+#include "resolve.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -3359,6 +3360,10 @@ static bool pat_bound_to_i64(uint64_t mag, bool is_neg, int64_t *out) {
     return false;
 }
 
+static MbConstVal cval_subseq(
+    MbArena *arena, const MbConstVal *val, size_t start, size_t end, bool live
+);
+
 static bool match_pat_rec(
     MbConstEnv *env,
     const MbPat *pat,
@@ -3504,15 +3509,28 @@ static bool match_pat_rec(
         }
         case MB_PAT_ARRAY: {
             size_t len;
+            size_t rest = pat->sub_pat_count;
+            size_t fixed;
             if (!cval_is_slice(val)) {
                 return false;
             }
+            for (i = 0u; i < pat->sub_pat_count; i += 1u) {
+                if (pat->sub_pats[i]->has_rest) {
+                    rest = i;
+                    break;
+                }
+            }
+            fixed = pat->sub_pat_count - (rest < pat->sub_pat_count ? 1u : 0u);
             len = cval_seq_len(val);
-            if ((!pat->has_rest && len != pat->sub_pat_count) || len < pat->sub_pat_count) {
+            if ((!pat->has_rest && rest == pat->sub_pat_count && len != fixed) || len < fixed) {
                 return false;
             }
             for (i = 0u; i < pat->sub_pat_count; i += 1u) {
-                MbConstVal elem = cval_slice_elem(val, i);
+                size_t index = i > rest ? len - (pat->sub_pat_count - i) : i;
+                MbConstVal elem = i == rest ?
+                    cval_subseq(env->arena, val, i, len - (pat->sub_pat_count - i - 1u),
+                                val->kind == MB_CVAL_MUT_SLICE) :
+                    cval_slice_elem(val, index);
                 if (!match_pat_rec(env, pat->sub_pats[i], &elem, bind_locals)) {
                     return false;
                 }
@@ -3563,7 +3581,11 @@ static bool match_pat_rec(
             }
             if (pat->path_seg_count >= 2u && val->v.en.enum_name.len > 0u) {
                 MbStr ename = pat->path_segs[pat->path_seg_count - 2u];
-                if (!mb_str_eq(val->v.en.enum_name, ename)) {
+                const MbResolvedProgram *prog = env->resolved_program;
+                bool resolved_match = prog != NULL && pat->resolved_enum_idx >= 0 &&
+                    (size_t)pat->resolved_enum_idx < prog->enum_count &&
+                    mb_str_eq(val->v.en.enum_name, prog->enums[pat->resolved_enum_idx]->name);
+                if (!resolved_match && !mb_str_eq(val->v.en.enum_name, ename)) {
                     return false;
                 }
             }
@@ -4243,9 +4265,12 @@ static bool eval_option_result_method(
     MbConstEnv *env, const MbConstVal *recv, MbStr method, const MbConstVal *args,
     size_t arg_count, MbSpan span, MbConstVal *out
 ) {
-    bool option = mb_str_eq_cstr(recv->v.en.enum_name, "Option");
+    MbStr name = recv->v.en.enum_name;
+    bool option = mb_str_eq_cstr(name, "Option") ||
+                  (name.len > 8u && memcmp(name.ptr, "Option__", 8u) == 0);
     bool present;
-    if (!option && !mb_str_eq_cstr(recv->v.en.enum_name, "Result")) {
+    if (!option && !mb_str_eq_cstr(name, "Result") &&
+        !(name.len > 8u && memcmp(name.ptr, "Result__", 8u) == 0)) {
         return false;
     }
     present = mb_str_eq_cstr(recv->v.en.variant_name, option ? "Some" : "Ok");
@@ -4664,6 +4689,32 @@ static bool eval_registered_const_call(
         mb_const_env_pop_generic_scope(env);
     }
     return ok;
+}
+
+static bool resolved_const_fn(const MbConstEnv *env, const MbExpr *site, MbConstFnRec *rec) {
+    const MbResolvedProgram *prog = env->resolved_program;
+    const MbItem *fn;
+    if (prog == NULL || site->resolved_fn_idx < 0 ||
+        (size_t)site->resolved_fn_idx >= prog->fn_count) {
+        return false;
+    }
+    fn = prog->fns[site->resolved_fn_idx];
+    if (!fn->is_const_fn) {
+        return false;
+    }
+    *rec = (MbConstFnRec){ fn->name, fn->impl_type, fn };
+    return true;
+}
+
+static const MbItem *resolved_const_enum(const MbConstEnv *env, const MbExpr *expr) {
+    const MbResolvedProgram *prog = env->resolved_program;
+    const MbItem *en;
+    if (prog == NULL || expr->resolved_enum_idx < 0 || expr->resolved_variant_idx < 0 ||
+        (size_t)expr->resolved_enum_idx >= prog->enum_count) {
+        return NULL;
+    }
+    en = prog->enums[expr->resolved_enum_idx];
+    return (size_t)expr->resolved_variant_idx < en->variant_count ? en : NULL;
 }
 
 /* =========================================================================
@@ -5436,6 +5487,10 @@ static bool eval_expr_flow(
     if (!ce_tick(env, expr->span)) {
         return false;
     }
+    if (env->resolved_program != NULL && expr->resolved_const_cval != NULL) {
+        *out = cval_deep_clone(env->arena, (const MbConstVal *)expr->resolved_const_cval);
+        return true;
+    }
 
     switch (expr->kind) {
         case MB_EXPR_UNIT:
@@ -5459,8 +5514,14 @@ static bool eval_expr_flow(
             return true;
 
         case MB_EXPR_INT: {
-            MbPrimKind pk = (expr->int_suffix != MB_PRIM_NONE) ? expr->int_suffix : expected_prim;
+            MbPrimKind pk = expr->int_suffix;
             MbConstVal raw = mb_cval_u64(expr->int_val, MB_PRIM_NONE);
+            if (pk == MB_PRIM_NONE && expr->resolved_ty != NULL && expr->resolved_ty->kind == MB_TY_PRIM) {
+                pk = expr->resolved_ty->prim;
+            }
+            if (pk == MB_PRIM_NONE) {
+                pk = expected_prim;
+            }
             if (pk != MB_PRIM_NONE && (prim_is_signed_int(pk) || prim_is_unsigned_int(pk))) {
                 return coerce_val_to_prim(env, &raw, pk, expr->span, out);
             }
@@ -5496,7 +5557,17 @@ static bool eval_expr_flow(
         }
 
         case MB_EXPR_PATH: {
+            const MbItem *en = resolved_const_enum(env, expr);
+            if (en != NULL) {
+                const MbVariantDecl *vd = &en->variants[expr->resolved_variant_idx];
+                *out = mb_cval_enum_unit(en->name, vd->name, expr->resolved_variant_idx);
+                return true;
+            }
             if (expr->path_seg_count == 0u) {
+                MbConstItemRec *rec = find_expr_const_rec(env, expr);
+                if (rec != NULL) {
+                    return eval_const_item_internal(env, rec->name, out);
+                }
                 ce_set_err(env, MB_CERR_UNKNOWN_IDENT, expr->span, "empty path in const expression");
                 return false;
             }
@@ -5870,6 +5941,8 @@ static bool eval_expr_flow(
         case MB_EXPR_CALL: {
             bool handled = false;
             MbConstVal *eval_args = NULL;
+            MbConstFnRec resolved_fn;
+            const MbItem *en;
             if (expr->rt_method == MB_RT_REFLECT_ID) {
                 *out = reflect_const_id(env->arena, expr->resolved_array_len);
                 return true;
@@ -5895,6 +5968,30 @@ static bool eval_expr_flow(
                     if (flow->kind != MB_FLOW_NONE) {
                         return true;
                     }
+                }
+            }
+            if (resolved_const_fn(env, expr, &resolved_fn)) {
+                return eval_registered_const_call(env, &resolved_fn, expr, expr->callee,
+                                                  eval_args, expr->arg_count, out);
+            }
+            en = resolved_const_enum(env, expr);
+            if (en != NULL) {
+                const MbVariantDecl *vd = &en->variants[expr->resolved_variant_idx];
+                *out = mb_cval_enum_tuple(env->arena, en->name, vd->name,
+                                         expr->resolved_variant_idx, eval_args, expr->arg_count);
+                return true;
+            }
+            if (env->resolved_program != NULL && expr->rt_method == MB_RT_NONE && expr->resolved_struct_idx >= 0 &&
+                (size_t)expr->resolved_struct_idx < env->resolved_program->struct_count) {
+                const MbItem *st = env->resolved_program->structs[expr->resolved_struct_idx];
+                if (st->is_tuple_struct && st->field_count == expr->arg_count) {
+                    MbConstField *fields = mb_arena_alloc_array(env->arena, expr->arg_count,
+                                                               sizeof(*fields), 8u);
+                    for (i = 0u; i < expr->arg_count; i += 1u) {
+                        fields[i] = (MbConstField){ st->fields[i].name, &eval_args[i] };
+                    }
+                    *out = mb_cval_struct(env->arena, st->name, fields, expr->arg_count, true);
+                    return true;
                 }
             }
             /* Check free const fn by ident */
@@ -6168,8 +6265,9 @@ static bool eval_expr_flow(
                 } else if (recv.kind == MB_CVAL_ENUM) {
                     owner = recv.v.en.enum_name;
                 }
-                if (owner.len > 0u) {
-                    const MbConstFnRec *mrec = find_fn_rec_scoped(env, owner, expr->name, expr->arg_count + 1u);
+                MbConstFnRec resolved_fn;
+                const MbConstFnRec *mrec = resolved_const_fn(env, expr, &resolved_fn) ? &resolved_fn :
+                    owner.len > 0u ? find_fn_rec_scoped(env, owner, expr->name, expr->arg_count + 1u) : NULL;
                     if (mrec != NULL) {
                         MbConstVal *full_args = (MbConstVal *)mb_arena_alloc_array(
                             env->arena, expr->arg_count + 1u, sizeof(MbConstVal), 8u
@@ -6189,7 +6287,6 @@ static bool eval_expr_flow(
                             full_args[i + 1u] = eval_args[i];
                         }
                         return eval_registered_const_call(env, mrec, expr, expr, full_args, expr->arg_count + 1u, out);
-                    }
                 }
             }
             ce_set_err_named(env, MB_CERR_UNKNOWN_FN, expr->span, "unknown const method: ", expr->name);

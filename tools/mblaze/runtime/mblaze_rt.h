@@ -64,24 +64,6 @@ static inline MbString MbString__new(void) {
     return result;
 }
 
-static inline void MbString__append(MbString *self, const char *ptr, size_t len) {
-    size_t needed;
-    if (len == 0u) { return; }
-    if (len > SIZE_MAX - self->len) { mblaze_panic("String capacity overflow"); }
-    needed = self->len + len;
-    if (needed > self->cap) {
-        size_t cap = self->cap <= SIZE_MAX / 2u ? self->cap * 2u : SIZE_MAX;
-        char *data;
-        if (cap < needed) { cap = needed; }
-        data = (char *)realloc(self->ptr, cap);
-        if (data == NULL) { mblaze_panic("String allocation failed"); }
-        self->ptr = data;
-        self->cap = cap;
-    }
-    memcpy(self->ptr + self->len, ptr, len);
-    self->len = needed;
-}
-
 static inline MbString MbString__from_str(MbStrSlice src) {
     MbString result = MbString__new();
     MbString__append(&result, src.ptr, src.len);
@@ -89,94 +71,26 @@ static inline MbString MbString__from_str(MbStrSlice src) {
 }
 
 static inline bool mb_fmt_args_is_literal(MbFmtArguments args) {
-    return args.arg_count == 0u &&
-           memchr(args.template_ptr, '{', args.template_len) == NULL &&
-           memchr(args.template_ptr, '}', args.template_len) == NULL;
+    return args.piece_count == 0u;
 }
 
 static inline size_t mb_fmt_args_estimated_capacity(MbFmtArguments args) {
-    if (args.arg_count == 0u) { return args.template_len; }
-    return args.template_len <= SIZE_MAX / 2u ? args.template_len * 2u : 0u;
+    return args.estimated_capacity;
 }
 
 typedef bool (*MbFmtSink)(void *ctx, const char *ptr, size_t len);
 
-static inline bool mb_fmt_write_arg(MbFmtSink write, void *ctx, const MbFmtArg *arg) {
-    uint8_t bytes[40];
-    MbFmtBuf buf = mb_fmt_buf_init(bytes, sizeof(bytes));
-    switch (arg->kind) {
-        case MB_FMT_ARG_STR: return write(ctx, arg->value.str.ptr, arg->value.str.len);
-        case MB_FMT_ARG_I128:
-            if (!mb_fmt_i128(&buf, arg->value.signed_value)) { return false; }
-            break;
-        case MB_FMT_ARG_U128:
-            if (!mb_fmt_u128(&buf, arg->value.unsigned_value)) { return false; }
-            break;
-        case MB_FMT_ARG_CHAR:
-            if (!mb_fmt_char(&buf, arg->value.character)) { return false; }
-            break;
-    }
-    return write(ctx, (const char *)bytes, mb_fmt_buf_as_str(&buf).len);
-}
-
-static inline const MbFmtArg *mb_fmt_select_arg(
-    MbFmtArguments args, const char *name, size_t len, size_t *next_positional
-) {
-    size_t i;
-    size_t ordinal = 0u;
-    bool numeric = len == 0u || (name[0] >= '0' && name[0] <= '9');
-    if (len == 0u) {
-        ordinal = (*next_positional)++;
-    } else if (numeric) {
-        for (i = 0u; i < len; ++i) {
-            size_t digit;
-            if (name[i] < '0' || name[i] > '9') { return NULL; }
-            digit = (size_t)(name[i] - '0');
-            if (ordinal > (SIZE_MAX - digit) / 10u) { return NULL; }
-            ordinal = ordinal * 10u + digit;
-        }
-    }
-    for (i = 0u; i < args.arg_count; ++i) {
-        const MbFmtArg *arg = &args.args[i];
-        if (numeric) {
-            if (arg->name_len != 0u) { continue; }
-            if (ordinal == 0u) { return arg; }
-            --ordinal;
-        } else if (arg->name_len == len && memcmp(arg->name, name, len) == 0) {
-            return arg;
-        }
-    }
-    return NULL;
-}
-
 static inline bool mb_fmt_write_args(MbFmtSink write, void *ctx, MbFmtArguments args) {
-    const char *text = args.template_ptr;
-    size_t start = 0u;
-    size_t at = 0u;
-    size_t next_positional = 0u;
-    while (at < args.template_len) {
-        char ch = text[at];
-        if (ch != '{' && ch != '}') { ++at; continue; }
-        if (at != start && !write(ctx, text + start, at - start)) { return false; }
-        if (at + 1u < args.template_len && text[at + 1u] == ch) {
-            if (!write(ctx, text + at, 1u)) { return false; }
-            at += 2u;
-        } else {
-            const MbFmtArg *arg;
-            size_t end = at + 1u;
-            if (ch != '{') { return false; }
-            while (end < args.template_len && text[end] != '}') {
-                if (text[end] == ':' || text[end] == '{') { return false; }
-                ++end;
-            }
-            if (end == args.template_len) { return false; }
-            arg = mb_fmt_select_arg(args, text + at + 1u, end - at - 1u, &next_positional);
-            if (arg == NULL || !mb_fmt_write_arg(write, ctx, arg)) { return false; }
-            at = end + 1u;
-        }
-        start = at;
+    size_t i;
+    if (args.piece_count == 0u) {
+        return args.literal.len == 0u || write(ctx, args.literal.ptr, args.literal.len);
     }
-    return start == at || write(ctx, text + start, at - start);
+    for (i = 0u; i < args.piece_count; ++i) {
+        if (args.pieces[i].len != 0u && !write(ctx, args.pieces[i].ptr, args.pieces[i].len)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static inline bool mb_fmt_string_sink(void *ctx, const char *ptr, size_t len) {
@@ -199,6 +113,42 @@ static inline void MbString__push_char(MbString *self, uint32_t ch) {
 static inline void MbString__extend_escape(MbString *self, MbEscapeDebug escape) {
     uint32_t ch;
     while (mb_escape_debug_next(&escape, &ch)) { MbString__push_char(self, ch); }
+}
+
+static inline MbString mb_fmt_debug_quoted(MbStrSlice src, uint32_t quote) {
+    MbString out = MbString__new();
+    char delimiter = (char)quote;
+    size_t i = 0u;
+    MbString__append(&out, &delimiter, 1u);
+    while (i < src.len) {
+        uint32_t cp;
+        size_t n;
+        size_t k;
+        MbEscapeDebug escaped;
+        if (!mb_utf8_decode_next((const uint8_t *)src.ptr + i, src.len - i, &cp, &n)) {
+            mblaze_panic("invalid UTF-8 in Debug");
+        }
+        i += n;
+        if ((cp == (uint32_t)'"' || cp == (uint32_t)'\'') && cp != quote) {
+            char byte = (char)cp;
+            MbString__append(&out, &byte, 1u);
+            continue;
+        }
+        escaped = mb_char_escape_debug(cp);
+        for (k = 0u; k < escaped.len; k += 1u) {
+            uint8_t bytes[4];
+            size_t len = mb_char_encode_utf8(escaped.buf[k], bytes);
+            MbString__append(&out, (const char *)bytes, len);
+        }
+    }
+    MbString__append(&out, &delimiter, 1u);
+    return out;
+}
+
+static inline MbString mb_fmt_debug_char(uint32_t cp) {
+    uint8_t bytes[4];
+    size_t len = mb_char_encode_utf8(cp, bytes);
+    return mb_fmt_debug_quoted((MbStrSlice){ (const char *)bytes, len }, (uint32_t)'\'');
 }
 
 typedef struct MbStrPatternIter {
@@ -396,6 +346,39 @@ typedef struct MbSliceConst_u16 { const uint16_t *ptr; size_t len; } MbSliceCons
 
 typedef struct MbSlice_u32 { uint32_t *ptr; size_t len; } MbSlice_u32;
 typedef struct MbSliceConst_u32 { const uint32_t *ptr; size_t len; } MbSliceConst_u32;
+
+typedef struct MbStrSplitChars {
+    MbChars text;
+    const uint32_t *set;
+    size_t count;
+    bool reverse;
+    bool inclusive;
+    bool finished;
+} MbStrSplitChars;
+
+static inline bool mb_str_split_chars_next(MbStrSplitChars *iter, MbStrSlice *out) {
+    MbChars remaining = iter->text;
+    uint32_t ch;
+    if (iter->finished || (iter->inclusive && remaining.len == 0u)) { return false; }
+    for (;;) {
+        MbChars before = remaining;
+        bool more = iter->reverse ? mb_chars_next_back(&remaining, &ch) : mb_chars_next(&remaining, &ch);
+        if (!more) {
+            *out = (MbStrSlice){ iter->text.ptr, iter->text.len };
+            iter->finished = true;
+            return true;
+        }
+        if (!mb_char_matches(ch, NULL, iter->set, iter->count)) { continue; }
+        if (iter->reverse) {
+            *out = (MbStrSlice){ iter->text.ptr + before.len, iter->text.len - before.len };
+        } else {
+            size_t rest = iter->inclusive ? remaining.len : before.len;
+            *out = (MbStrSlice){ iter->text.ptr, iter->text.len - rest };
+        }
+        iter->text = remaining;
+        return true;
+    }
+}
 
 typedef struct MbSlice_u64 { uint64_t *ptr; size_t len; } MbSlice_u64;
 typedef struct MbSliceConst_u64 { const uint64_t *ptr; size_t len; } MbSliceConst_u64;

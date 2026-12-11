@@ -509,6 +509,11 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
         0u, 0u, false, false, false, true, MB_RECV_NONE
     },
     {
+        MB_CORE_TY_SIMD_MASK, "Mask", "core::simd::Mask", "simd", NULL,
+        CORE_STD, false, 1u, 1u, 0u, MB_ABI_STRUCT, "MbSimdMask",
+        16u, 8u, false, false, false, true, MB_RECV_NONE
+    },
+    {
         MB_CORE_TY_CONTROL_FLOW, "ControlFlow", "core::ops::ControlFlow", "ops", NULL,
         CORE_STD, false, 2u, 0u, 0u, MB_ABI_TAGGED_UNION, "ControlFlow",
         0u, 0u, false, false, false, false, MB_RECV_NONE
@@ -1926,6 +1931,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
 
     /* Multi-precision, bit-ops, endianness, math, parsing */
+    { MB_RECV_INT, "pow", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, NULL },
     { MB_RECV_INT, "carrying_add", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "(Self, bool)",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
     { MB_RECV_INT, "borrowing_sub", MB_CORE_SELF_VALUE, 2u, 2u, false, true, "(Self, bool)",
@@ -2162,6 +2169,9 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CAST, MB_HDR_NONE, NULL, "((uint32_t)({0}))", NULL },
     { MB_RECV_CHAR, "to_digit", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<u32>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_CHAR, "is_digit", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_to_digit",
+      "mb_char_to_digit(({r}), ({0}), NULL)", NULL },
     { MB_RECV_CHAR, "cmp", MB_CORE_SELF_REF, 1u, 1u, false, false, "Ordering",
       MB_LOWER_BINARY_EXPR, MB_HDR_NONE, NULL,
       "(({r}) < ({0}) ? MB_ORD_LESS : (({r}) > ({0}) ? MB_ORD_GREATER : MB_ORD_EQUAL))", NULL },

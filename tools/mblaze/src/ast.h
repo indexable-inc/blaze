@@ -64,8 +64,8 @@ struct MbType {
     size_t projection_trait_arg_count;
     struct MbProjectionContext *projection_context;
     bool is_mut;            /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE */
-    MbType *inner;          /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE, MB_TY_ARRAY */
-    uint64_t array_len;     /* MB_TY_ARRAY, or MB_TY_CONST_VAL integer/bool value */
+    MbType *inner;          /* Pointee, element, return type, or SIMD mask lane type. */
+    uint64_t array_len;     /* Array or SIMD mask length, or MB_TY_CONST_VAL value. */
     MbStr array_len_const;  /* MB_TY_ARRAY if length is a const ident */
     struct MbExpr *array_len_expr; /* MB_TY_ARRAY if length is a const expr */
     bool const_is_bool;     /* MB_TY_CONST_VAL: true if bool literal */
@@ -451,7 +451,10 @@ typedef enum MbRtMethodKind {
     MB_RT_RES_OK,
     MB_RT_RES_ERR,
     MB_RT_RES_MAP_ERR,
+    MB_RT_RES_IS_AND,
     MB_RT_PANIC,
+    MB_RT_FORMAT_ARGS,
+    MB_RT_FMT_WRITE_ARGS,
     MB_RT_FMT_WRITE,
     MB_RT_FMT_WRITE_STR,
     MB_RT_DUR_FROM_NANOS,
@@ -518,6 +521,7 @@ typedef enum MbRtMethodKind {
     MB_RT_TO_STRING,
     MB_RT_COW_STR_INTO_OWNED,
     MB_RT_COW_STR_FROM,
+    MB_RT_COW_STR_IS_EMPTY,
     MB_RT_CHAR_IS_WHITESPACE,
     MB_RT_CHAR_IS_CONTROL,
     MB_RT_CHAR_TO_DIGIT,
@@ -635,6 +639,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_SHR,
     MB_RT_INT_UNSIGNED_ABS,
     MB_RT_SIMD_SWIZZLE_DYN,
+    MB_RT_SIMD_SATURATING_SUB,
     MB_RT_SIMD_EQ,
     MB_RT_SIMD_NE,
     MB_RT_SIMD_LT,
@@ -647,7 +652,11 @@ typedef enum MbRtMethodKind {
     MB_RT_SIMD_MASK_SELECT,
     MB_RT_SIMD_CAST,
     MB_RT_SIMD_REDUCE_SUM,
+    MB_RT_SIMD_REDUCE_OR,
+    MB_RT_SIMD_MASK_TO_SIMD,
+    MB_RT_SIMD_DEINTERLEAVE,
     MB_RT_HINT_SPIN_LOOP,
+    MB_RT_HINT_PREFETCH_READ,
     MB_RT_NONNULL_AS_REF,
     MB_RT_NONNULL_CAST,
     MB_RT_INT_OVERFLOWING_ADD,
@@ -731,6 +740,7 @@ typedef enum MbRtMethodKind {
     MB_RT_VEC_POP,
     MB_RT_VEC_CLEAR,
     MB_RT_VEC_RESERVE,
+    MB_RT_VEC_RESIZE,
     MB_RT_VEC_AS_SLICE,
     MB_RT_VEC_EXTEND,
     MB_RT_VEC_EXTEND_FROM_SLICE,
@@ -764,6 +774,10 @@ typedef enum MbRtMethodKind {
     MB_RT_CHAR_ENCODE_UTF8,
     MB_RT_CHAR_ESCAPE_DEBUG,
     MB_RT_NONNULL_SLICE_FROM_RAW_PARTS,
+    MB_RT_NONNULL_WITHOUT_PROVENANCE,
+    MB_RT_LAYOUT_FROM_SIZE_ALIGN_CHECKED,
+    MB_RT_CHAR_IS_DIGIT,
+    MB_RT_INT_POW,
     MB_RT_ITER_SUCCESSORS,
     MB_RT_SUCCESSORS_NEXT,
     MB_RT_CHARS_REV,
@@ -780,7 +794,17 @@ typedef enum MbRtMethodKind {
     MB_RT_ARRAY_INTO_ITER,
     MB_RT_OPTION_ITER,
     MB_RT_RANGE_QUERY,
-    MB_RT_ITER_LOOP
+    MB_RT_ITER_LOOP,
+    MB_RT_SIMD_CONCAT_SWIZZLE,
+    MB_RT_HASH,
+    MB_RT_SLICE_ROTATE,
+    MB_RT_SLICE_SWAP_WITH_SLICE,
+    MB_RT_ORD_IS_EQ,
+    MB_RT_ORD_IS_NE,
+    MB_RT_ORD_IS_LT,
+    MB_RT_ORD_IS_LE,
+    MB_RT_ORD_IS_GT,
+    MB_RT_ORD_IS_GE,
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -818,6 +842,15 @@ typedef enum MbExprKind {
     MB_EXPR_CLOSURE,
     MB_EXPR_PRINT
 } MbExprKind;
+
+typedef enum MbFormatKind {
+    MB_FMT_DISPLAY,
+    MB_FMT_DEBUG,
+    MB_FMT_DEBUG_ALTERNATE,
+    MB_FMT_LOWER_HEX,
+    MB_FMT_UPPER_HEX,
+    MB_FMT_KIND_COUNT
+} MbFormatKind;
 
 struct MbExpr {
     MbExprKind kind;
@@ -934,6 +967,10 @@ struct MbExpr {
     MbRtMethodKind rt_method;
     MbType *rt_extra_ty; /* auxiliary resolved type e.g. Option<T> or cast target */
     MbStr rt_name; /* field for offset_of, source file for Location::caller */
+    union {
+        uint64_t *simd_swizzle; /* validated Self::INDEX for concat_swizzle */
+        int32_t *hash_prim_write_fns; /* Hasher methods indexed by MbPrimKind, -1 if absent */
+    } rt_indices;
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;

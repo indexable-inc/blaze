@@ -168,6 +168,44 @@ static MbType **clone_type_args(MbArena *arena, MbType *const *args, size_t coun
     return out;
 }
 
+static MbTraitBound *clone_bounds_subst(MbArena *arena, const MbTraitBound *bounds,
+                                       size_t count, const MbSubst *s) {
+    MbTraitBound *out;
+    size_t i;
+    if (count == 0u) { return NULL; }
+    out = (MbTraitBound *)mb_arena_alloc_array(arena, count, sizeof(*out), 8u);
+    for (i = 0u; i < count; i += 1u) {
+        out[i] = bounds[i];
+        if (bounds[i].type_arg_count > 0u) {
+            out[i].type_args = clone_type_args(arena, bounds[i].type_args,
+                                               bounds[i].type_arg_count, s);
+        }
+        out[i].fn_ty = mb_clone_type_subst(arena, bounds[i].fn_ty, s);
+    }
+    return out;
+}
+
+static void clone_generic_subst(MbArena *arena, MbGenericParam *out,
+                                const MbGenericParam *param, const MbSubst *s) {
+    *out = *param;
+    out->bounds = clone_bounds_subst(arena, param->bounds, param->bound_count, s);
+    out->const_ty = mb_clone_type_subst(arena, param->const_ty, s);
+    out->default_ty = mb_clone_type_subst(arena, param->default_ty, s);
+    out->default_const_expr = mb_clone_expr_subst(arena, param->default_const_expr, s);
+}
+
+MbGenericParam *mb_clone_generics_subst(MbArena *arena, const MbGenericParam *params,
+                                       size_t count, const MbSubst *s) {
+    MbGenericParam *out;
+    size_t i;
+    if (count == 0u) { return NULL; }
+    out = (MbGenericParam *)mb_arena_alloc_array(arena, count, sizeof(*out), 8u);
+    for (i = 0u; i < count; i += 1u) {
+        clone_generic_subst(arena, &out[i], &params[i], s);
+    }
+    return out;
+}
+
 MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) {
     MbType *out;
     size_t i;
@@ -212,7 +250,6 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
             return out;
         }
     }
-
     if ((ty->kind == MB_TY_TYPE_PARAM) ||
         (ty->kind == MB_TY_IMPL_TRAIT) ||
         (ty->kind == MB_TY_NAMED && ty->path_seg_count <= 1u && ty->type_arg_count == 0u)) {
@@ -409,7 +446,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         out->path_segs = clone_segs_subst(arena, e->path_segs, e->path_seg_count, s);
         if (e->kind == MB_EXPR_PATH && e->path_seg_count == 2u && e->cast_ty == NULL) {
             const MbType *rep = subst_lookup(s, e->path_segs[0]);
-            if (rep != NULL && rep->kind != MB_TY_NAMED && rep->kind != MB_TY_TYPE_PARAM &&
+            if (rep != NULL && rep->kind != MB_TY_TYPE_PARAM &&
                 rep->kind != MB_TY_INFER && rep->kind != MB_TY_CONST_VAL) {
                 out->cast_ty = mb_clone_type_subst(arena, rep, NULL);
                 out->name = e->path_segs[0];
@@ -544,32 +581,24 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
             use_s = (fc > 0u) ? &filtered : NULL;
         }
         for (i = 0u; i < it->generic_count; i += 1u) {
-            out->generics[i] = it->generics[i];
-            if (it->generics[i].default_ty != NULL) {
-                out->generics[i].default_ty = mb_clone_type_subst(arena, it->generics[i].default_ty, use_s);
-            }
-            if (it->generics[i].default_const_expr != NULL) {
-                out->generics[i].default_const_expr = mb_clone_expr_subst(arena, it->generics[i].default_const_expr, use_s);
-            }
-            if (it->generics[i].const_ty != NULL) {
-                out->generics[i].const_ty = mb_clone_type_subst(arena, it->generics[i].const_ty, use_s);
-            }
-            if (it->generics[i].bound_count > 0u) {
-                size_t b;
-                out->generics[i].bounds = (MbTraitBound *)mb_arena_alloc_array(arena, it->generics[i].bound_count, sizeof(MbTraitBound), 8u);
-                for (b = 0u; b < it->generics[i].bound_count; b += 1u) {
-                    out->generics[i].bounds[b] = it->generics[i].bounds[b];
-                    if (it->generics[i].bounds[b].type_arg_count > 0u) {
-                        out->generics[i].bounds[b].type_args = clone_type_args(
-                            arena, it->generics[i].bounds[b].type_args, it->generics[i].bounds[b].type_arg_count, use_s);
-                    }
-                }
-            }
+            clone_generic_subst(arena, &out->generics[i], &it->generics[i], use_s);
         }
     } else {
         out->generics = NULL;
         out->generic_count = 0u;
+        for (i = 0u; i < it->generic_count; i += 1u) {
+            const MbGenericParam *param = &it->generics[i];
+            if (subst_lookup(use_s, param->name) != NULL) { continue; }
+            if (out->generics == NULL) {
+                out->generics = (MbGenericParam *)mb_arena_alloc_array(
+                    arena, it->generic_count - i, sizeof(*out->generics), 8u);
+            }
+            clone_generic_subst(arena, &out->generics[out->generic_count], param, use_s);
+            out->generic_count += 1u;
+        }
     }
+    out->outer_where_params = mb_clone_generics_subst(arena, it->outer_where_params,
+                                                      it->outer_where_param_count, use_s);
     s = use_s;
 
     if (it->field_count > 0u) {
@@ -633,6 +662,10 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
         out->assoc_types = (MbAssocType *)mb_arena_alloc_array(arena, it->assoc_type_count, sizeof(MbAssocType), 8u);
         for (i = 0u; i < it->assoc_type_count; i += 1u) {
             out->assoc_types[i] = it->assoc_types[i];
+            out->assoc_types[i].generics = mb_clone_generics_subst(arena, it->assoc_types[i].generics,
+                                                                  it->assoc_types[i].generic_count, s);
+            out->assoc_types[i].bounds = clone_bounds_subst(arena, it->assoc_types[i].bounds,
+                                                            it->assoc_types[i].bound_count, s);
             if (it->assoc_types[i].ty != NULL) {
                 out->assoc_types[i].ty = mb_clone_type_subst(arena, it->assoc_types[i].ty, s);
             }

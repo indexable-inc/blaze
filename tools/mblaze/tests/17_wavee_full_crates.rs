@@ -48,7 +48,10 @@ fn main() {
     // 4. Function pointer from non-capturing closure + glob use Enum::* (including Eq!)
     let k1 = apply_kind(|t| Lit(t), true);
     let k2 = Eq;
-    let kind_ok = (k1 == Lit(true)) && (k2 == Kind::Eq);
+    let make_kind = |t: bool| Lit(t);
+    let k3 = apply_kind(make_kind, false);
+    let k4 = make_kind(true);
+    let kind_ok = (k1 == Lit(true)) && (k2 == Kind::Eq) && (k3 == Lit(false)) && (k4 == Lit(true));
 
     // 5. str::lines + Option::unwrap_or_default + rfind + map_or + or_else + chars().all(fn)
     let text = "first line\nsecond line\nthird";

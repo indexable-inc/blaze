@@ -1,6 +1,7 @@
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Bytes([u8; 3]);
 
 fn increment(n: &u8) -> u8 {
@@ -46,6 +47,18 @@ fn iterators() {
     let mut constructors = arrays.iter().copied().map(Bytes);
     assert!(constructors.next().unwrap().0[2] == 4);
 
+    let chunks = data.chunks_exact(1);
+    let sum = chunks.map(|chunk| chunk[0]).fold(0u8, |acc, byte| acc + byte);
+    assert!(sum == 6);
+
+    let lhs = [Bytes([1; 3]), Bytes([2; 3])];
+    let equal = [Bytes([1; 3]), Bytes([2; 3])];
+    let different = [Bytes([1; 3]), Bytes([3; 3])];
+    let shorter = [Bytes([1; 3])];
+    assert!(lhs.iter().copied().eq(equal.iter().copied()));
+    assert!(!lhs.iter().copied().eq(different.iter().copied()));
+    assert!(!lhs.iter().copied().eq(shorter.iter().copied()));
+
     let range = 1usize..4;
     assert!(range.len() == 3 && !range.is_empty());
     assert!(range.contains(&1) && !range.contains(&4));
@@ -68,6 +81,9 @@ fn strings() {
     assert!(from.as_str() == "blaze");
     let converted: String = "rust".into();
     assert!(converted.as_str() == "rust");
+    let mut formatted = String::new();
+    assert!(core::fmt::write(&mut formatted, format_args!("{}", 4u8)).is_ok());
+    assert!(formatted.as_str() == "4");
     assert!('F'.to_digit(16).unwrap() == 15);
     assert!('F'.to_digit(10).is_none());
 }

@@ -312,6 +312,18 @@ static const Stage0Case CASES[] = {
         "tests/52_wave_o1_types_assoc_variants.rs",
         "",
         0
+    },
+    {
+        "54_wave_n2_midtier",
+        "tests/54_wave_n2_midtier.rs",
+        "",
+        0
+    },
+    {
+        "55_wave_n2_batch_j",
+        "tests/55_wave_n2_batch_j.rs",
+        "",
+        0
     }
 };
 

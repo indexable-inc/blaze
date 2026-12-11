@@ -13,6 +13,8 @@ typedef struct MbSubst {
 } MbSubst;
 
 MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s);
+MbGenericParam *mb_clone_generics_subst(MbArena *arena, const MbGenericParam *params,
+                                       size_t count, const MbSubst *s);
 MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s);
 MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s);
 MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s);

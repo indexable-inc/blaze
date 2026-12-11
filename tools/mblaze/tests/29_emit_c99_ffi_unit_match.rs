@@ -36,6 +36,10 @@ fn maybe_fail(ok: bool) -> u32 {
     fail()
 }
 
+fn row(ok: bool, key: &str) -> Option<(&str, Option<&str>)> {
+    return ok.then_some((key, None));
+}
+
 fn main() {
     let mut effects = 0u32;
     let none = false.then_some({ effects += 1; });
@@ -53,4 +57,17 @@ fn main() {
     let mut byte = 0u8;
     assert!(unsafe { getentropy(&mut byte as *mut u8, 1) } == 0);
     assert!(read(&Tree::Leaf(Leaf::Value(11))) == 11);
+
+    let entry = row(true, "key").unwrap();
+    assert!(entry.0 == "key");
+    assert!(entry.1.is_none());
+
+    let mut found = [None; 5];
+    let mut inserts = 0u32;
+    for slot in 0usize..5usize {
+        found[slot].get_or_insert(count(&mut inserts));
+    }
+    found[3].get_or_insert(count(&mut inserts));
+    assert!(inserts == 6u32);
+    assert!(found[3].unwrap() == 4u32);
 }
