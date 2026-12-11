@@ -67,8 +67,10 @@ pub mod arch;
 pub mod bundle_mmap;
 #[cfg(unix)]
 pub mod bundle_native;
+pub mod bzbi;
 pub mod code_unwind;
 pub mod drive;
+pub mod embed;
 pub mod exec;
 pub(crate) mod guarded;
 #[cfg(unix)]
@@ -120,6 +122,14 @@ mod poll_tests;
 mod unwind_pairs_tests;
 
 pub use drive::{Config, Driver, EditError, Error, Place, REACH, Records};
+pub use embed::{
+    DEFAULT_EMBED_AREA_BYTES, DEFAULT_EMBED_DATA_BYTES, DEFAULT_EMBED_SLOTS, EmbedError, EmbedOpts,
+    EmbeddedRuntime, LoadedBundle, MAX_CALL_I64_ARGS, NoExternalResolver, OutsideResolver,
+    RecordStore, ReloadItem, ReloadMode, ReloadPayload, ReloadReport, RootDigestMode,
+    SliceResolver, StoreReadError, SymbolHandle,
+};
+#[cfg(unix)]
+pub use embed::HostResolver;
 #[cfg(unix)]
 pub use records::Loaded;
 pub use shm_jit_ring::{

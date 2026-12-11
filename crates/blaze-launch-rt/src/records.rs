@@ -100,9 +100,14 @@ fn short(id: &[u8; 32]) -> String {
 }
 
 impl Loaded {
-    /// Reserves the program's data mapping. No record is held and no static defined.
+    /// Reserves the program's data mapping ([`DATA`] bytes). No record is held and no static defined.
     pub fn new() -> Result<Loaded, String> {
-        let data = Data::map(DATA).map_err(|why| why.to_string())?;
+        Loaded::new_with_data_bytes(DATA)
+    }
+
+    /// Reserves a data mapping of `data_bytes` bytes (rounded up by the caller to page granularity).
+    pub(crate) fn new_with_data_bytes(data_bytes: usize) -> Result<Loaded, String> {
+        let data = Data::map(data_bytes).map_err(|why| why.to_string())?;
         Ok(Loaded {
             held: BTreeMap::new(),
             data,
@@ -113,6 +118,31 @@ impl Loaded {
             bodies: BTreeMap::new(),
             scratch: Vec::new(), // alloc: as above
         })
+    }
+
+    /// Pre-binds an external symbol address so subsequent `CodeRecord` relocations resolve `name`
+    /// to `address` without falling back to `dlsym`.
+    pub(crate) fn insert_extern(&mut self, name: &str, address: Option<u64>) {
+        self.externs.insert(name.into(), address);
+    }
+
+    /// Deregisters all remaining unwind frames and unmaps the underlying `sys::Data` reservation.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
+    /// live pointers into any code or data managed by this `Loaded` instance.
+    pub(crate) unsafe fn release(mut self) {
+        for (_, body) in core::mem::take(&mut self.bodies) {
+            if let Some((entry, fde)) = body.frame
+                && body.registered
+            {
+                // SAFETY: each registered entry was registered once in `placed` and is
+                // deregistered once here while zero threads can unwind through it.
+                unsafe { unwind::deregister(entry, fde) };
+            }
+        }
+        // SAFETY: caller guarantees zero live references into `self.data`.
+        unsafe { self.data.release() };
     }
 
     /// The body a program counter or return address `at` is in, when one a thread can be in

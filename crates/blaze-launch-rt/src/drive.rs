@@ -226,10 +226,30 @@ impl core::fmt::Display for EditError {
 
 impl core::error::Error for EditError {}
 
+/// Owns the one leaked `Arc<Shared>` reference handed to `arch::stub_head` until
+/// [`Driver::release`] unmaps the code view and reclaims it cleanly.
+struct StubContext(*const Shared);
+
+// SAFETY: `Shared` is `Send + Sync`, and `StubContext` owns a live `Arc<Shared>` refcount.
+unsafe impl Send for StubContext {}
+
+/// Explicit reservation offsets for [`Driver::new_with_layout`] (e.g., matching a `BZBI01`
+/// image's [`crate::bzbi::Geometry`] while keeping `Driver`'s slot words, thunks, gates, and
+/// epoch-retired area).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct DriverLayout {
+    pub(crate) slots: u32,
+    pub(crate) stubs: usize,
+    pub(crate) thunks: usize,
+    pub(crate) area: usize,
+    pub(crate) area_len: u64,
+}
+
 /// The launcher's core and its memory. See the module's documentation.
 ///
 /// Dropping a `Driver` frees its tables and unmaps nothing (`sys::Code` is never unmapped):
-/// code a thread is in, and the words it loads, outlive it.
+/// code a thread is in, and the words it loads, outlive it. Embedders that own the full
+/// lifecycle call [`Driver::release`] after settling all epochs.
 pub struct Driver {
     core: Launch<Kept>,
     /// The one mapping: words, stubs, area.
@@ -241,6 +261,11 @@ pub struct Driver {
     /// The offset in the mapping of the code area's offset 0.
     area: usize,
     shared: Arc<Shared>,
+    /// Raw `Arc<Shared>` pointer stored in `stub_head`, reclaimed on [`Driver::release`].
+    stub_context: StubContext,
+    /// Optional pre-placed initial body addresses (e.g. from `BZBI01`) for slots not yet bound
+    /// through `Launch::commit`, so a first atomic gate edit uses the initial body as `old`.
+    initial_targets: Vec<Option<usize>>,
     /// The writes of the core's last call.
     out: Vec<Write, Kept>,
     /// The staged edit's binds, as the core takes them.
@@ -265,10 +290,34 @@ impl Driver {
     /// threads and lives for the process, as the queue does (the stubs keep a count of it).
     pub fn new_in(config: Config, alloc: blaze_own::SharedAlloc<'static>) -> Result<Driver, Error> {
         let page = sys::page()?;
+        let slots = config.slots as usize;
+        let stubs = (slots * 8).next_multiple_of(16);
+        let thunks = stubs + STUB_HEAD + slots * STUB;
+        let area = (thunks + slots * THUNK).next_multiple_of(page);
+        Driver::new_with_layout(
+            DriverLayout {
+                slots: config.slots,
+                stubs,
+                thunks,
+                area,
+                area_len: config.area,
+            },
+            alloc,
+        )
+    }
+
+    /// Creates a `Driver` with explicit reservation offsets (`stubs`, `thunks`, `area`,
+    /// `area_len`) — used by [`crate::embed::EmbeddedRuntime`] when hosting a `BZBI01` slab
+    /// directly inside `Code` before `Launch`'s bump-allocated hot-swap area.
+    pub(crate) fn new_with_layout(
+        layout: DriverLayout,
+        alloc: blaze_own::SharedAlloc<'static>,
+    ) -> Result<Driver, Error> {
+        let page = sys::page()?;
         let core = Launch::new(
             blaze_launch::Config {
-                slots: config.slots,
-                area: config.area,
+                slots: layout.slots,
+                area: layout.area_len,
                 page: page as u64,
                 gate_head: GATE_HEAD,
                 gate_entry: GATE_ENTRY,
@@ -276,11 +325,7 @@ impl Driver {
             },
             KEPT,
         )?;
-        let slots = config.slots as usize;
-        let stubs = (slots * 8).next_multiple_of(16);
-        let thunks = stubs + STUB_HEAD + slots * STUB;
-        let area = (thunks + slots * THUNK).next_multiple_of(page);
-        let whole = area as u64 + config.area;
+        let whole = layout.area as u64 + layout.area_len;
         if whole > REACH {
             return Err(Error::Reach(OutOfReach {
                 what: "the launcher's mapping is longer than a call reaches its slot's word",
@@ -291,32 +336,77 @@ impl Driver {
         let mut code = Code::map(whole as usize)?;
         let base = code.base();
         let shared = Arc::new(Shared::new(
-            config.slots,
+            layout.slots,
             base,
-            base + stubs,
-            base + thunks,
-            base + area..base + whole as usize,
+            base + layout.stubs,
+            base + layout.thunks,
+            base + layout.area..base + whole as usize,
             Waiters::reserve(stub_wait::MOST_WAITERS)?,
             alloc,
         ));
-        // The stubs hand this pointer to `table::resolve` for as long as the process runs
-        // code: one count of the `Arc` is leaked for it, so it never dangles, whatever
-        // happens to this `Driver`.
-        let context = Arc::into_raw(Arc::clone(&shared)) as u64;
+        // The stubs hand this pointer to `table::resolve` for as long as the mapping is live:
+        // one count of the `Arc` is held in `stub_context` and reclaimed only in `Driver::release`
+        // after unmapping `code`.
+        let context_ptr = Arc::into_raw(Arc::clone(&shared));
+        let context = context_ptr as u64;
         let entry = arch::resolver as usize as u64;
-        code.write(stubs, &arch::stub_head(context, entry))?;
+        code.write(layout.stubs, &arch::stub_head(context, entry))?;
         Ok(Driver {
             core,
             code,
-            stubs,
-            thunks,
-            area,
+            stubs: layout.stubs,
+            thunks: layout.thunks,
+            area: layout.area,
             shared,
+            stub_context: StubContext(context_ptr),
+            initial_targets: Vec::new(),
             out: Vec::new_in(KEPT),
             binds: Vec::new(),
             scratch: Vec::new(),
             decommitted: 0,
         })
+    }
+
+    /// Mutable access to the underlying dual-mapped `Code` region (used by `EmbeddedRuntime`
+    /// during initial `BZBI01` slab placement before guest execution starts).
+    pub(crate) fn code_mut(&mut self) -> &mut Code {
+        &mut self.code
+    }
+
+    /// Base virtual address of the code mapping (`offset 0`, where slot 0's word lives).
+    pub(crate) fn code_base(&self) -> usize {
+        self.code.base()
+    }
+
+    /// Number of declared slots in the core table.
+    pub(crate) fn declared_slots(&self) -> u32 {
+        self.core.declared()
+    }
+
+    /// Records an initial pre-placed body address (e.g. from `BZBI01`) for `slot` so a first
+    /// atomic gate edit transitions cleanly from `body_addr` to the newly compiled body.
+    pub(crate) fn set_initial_target(&mut self, slot: Slot, body_addr: usize) {
+        let idx = slot.0 as usize;
+        if self.initial_targets.len() <= idx {
+            self.initial_targets.resize(idx + 1, None);
+        }
+        self.initial_targets[idx] = Some(body_addr);
+    }
+
+    /// Unmaps the dual-view code mapping and reclaims the stub `Arc<Shared>` reference cleanly.
+    ///
+    /// # Safety
+    /// Caller guarantees no thread is currently executing inside, unwinding through, or holding
+    /// live pointers into this driver's code mapping or slot table.
+    pub(crate) unsafe fn release(self) {
+        let Driver { code, stub_context, shared, .. } = self;
+        // Unmap the executable code & stub views FIRST so no stub can ever read `stub_context`.
+        // SAFETY: caller guarantees zero threads can enter or reference `code`.
+        unsafe { code.release() };
+        // SAFETY: `stub_context.0` came from `Arc::into_raw` in `Driver::new_with_layout` and is
+        // reclaimed exactly once here after `code` is unmapped.
+        unsafe { drop(Arc::from_raw(stub_context.0)) };
+        drop(shared);
     }
 
     /// What program threads hold.
@@ -354,10 +444,16 @@ impl Driver {
         self.core.placed(frame)
     }
 
-    /// The address a word holds for `to`. `slot` is the word's slot: a stub is its slot's.
+    /// The address a word holds for `to`. `slot` is the word's slot: a stub is its slot's
+    /// (or its initial pre-placed `BZBI01` body if one was registered before the first edit).
     fn address(&self, slot: Slot, to: Target) -> usize {
         match to {
-            Target::Stub => self.shared.stub(slot),
+            Target::Stub => self
+                .initial_targets
+                .get(slot.0 as usize)
+                .copied()
+                .flatten()
+                .unwrap_or_else(|| self.shared.stub(slot)),
             Target::Body(body) => self.base() + body.at as usize,
             Target::Gate { gate, entry } => {
                 self.base() + (gate.at + GATE_HEAD + u64::from(entry) * GATE_ENTRY) as usize
@@ -611,6 +707,11 @@ impl Driver {
                     }
                     let address = self.address(slot, to) as u64;
                     self.code.store(slot.0 as usize * 8, address)?;
+                    if matches!(to, Target::Body(_))
+                        && let Some(entry) = self.initial_targets.get_mut(slot.0 as usize)
+                    {
+                        *entry = None;
+                    }
                 }
                 Write::Commit { gate } => self.code.store(self.area + gate.at as usize, 1)?,
                 Write::Epoch { epoch } => self.shared.epoch.store(epoch, Ordering::SeqCst),
