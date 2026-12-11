@@ -3189,6 +3189,28 @@ static bool eval_builtin_method(
             *out = mb_cval_bool(recv->v.arr.len == 0u);
             return true;
         }
+        if (mb_str_eq_cstr(method, "split_at") && arg_count == 1u) {
+            uint64_t mid = 0u;
+            size_t m;
+            MbConstVal pair[2];
+            MbConstField *fields;
+            if (!mb_cval_as_u64(&args[0], &mid) || mid > (uint64_t)recv->v.arr.len) {
+                ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, span, "split_at index out of bounds");
+                return false;
+            }
+            m = (size_t)mid;
+            pair[0] = mb_cval_array(env->arena, recv->v.arr.elems, m);
+            pair[1] = mb_cval_array(env->arena, (m < recv->v.arr.len) ? &recv->v.arr.elems[m] : NULL, recv->v.arr.len - m);
+            fields = (MbConstField *)mb_arena_alloc_array(env->arena, 2u, sizeof(MbConstField), 8u);
+            fields[0].name = mb_str_from_cstr("0");
+            fields[0].val = (MbConstVal *)mb_arena_alloc(env->arena, sizeof(MbConstVal), 8u);
+            *fields[0].val = pair[0];
+            fields[1].name = mb_str_from_cstr("1");
+            fields[1].val = (MbConstVal *)mb_arena_alloc(env->arena, sizeof(MbConstVal), 8u);
+            *fields[1].val = pair[1];
+            *out = mb_cval_struct(env->arena, mb_str_empty(), fields, 2u, true);
+            return true;
+        }
     }
     if (recv->kind == MB_CVAL_STR) {
         if (mb_str_eq_cstr(method, "len") && arg_count == 0u) {
@@ -3197,6 +3219,18 @@ static bool eval_builtin_method(
         }
         if (mb_str_eq_cstr(method, "is_empty") && arg_count == 0u) {
             *out = mb_cval_bool(recv->v.str.len == 0u);
+            return true;
+        }
+        if (mb_str_eq_cstr(method, "as_bytes") && arg_count == 0u) {
+            MbConstVal *elems = NULL;
+            size_t bi;
+            if (recv->v.str.len > 0u) {
+                elems = (MbConstVal *)mb_arena_alloc_array(env->arena, recv->v.str.len, sizeof(MbConstVal), 8u);
+                for (bi = 0u; bi < recv->v.str.len; bi += 1u) {
+                    elems[bi] = mb_cval_u64((uint64_t)(uint8_t)recv->v.str.ptr[bi], MB_PRIM_U8);
+                }
+            }
+            *out = mb_cval_array(env->arena, elems, recv->v.str.len);
             return true;
         }
     }
@@ -4126,7 +4160,12 @@ static bool eval_expr_flow(
                 const MbConstFnRec *frec = find_fn_rec(env, mb_str_empty(), expr->callee->name);
                 const MbItem *td;
                 if (frec != NULL) {
-                    return eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    MbStr saved_impl = env->cur_impl_type;
+                    bool ok;
+                    env->cur_impl_type = frec->owner_type;
+                    ok = eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    env->cur_impl_type = saved_impl;
+                    return ok;
                 }
                 /* Tuple struct constructor */
                 td = find_type_def(env, expr->callee->name);
@@ -4177,11 +4216,21 @@ static bool eval_expr_flow(
                 const MbConstFnRec *frec = find_fn_rec(env, head, tail);
                 const MbItem *td;
                 if (frec != NULL) {
-                    return eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    MbStr saved_impl = env->cur_impl_type;
+                    bool ok;
+                    env->cur_impl_type = frec->owner_type;
+                    ok = eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    env->cur_impl_type = saved_impl;
+                    return ok;
                 }
                 frec = find_fn_rec(env, mb_str_empty(), tail);
                 if (frec != NULL) {
-                    return eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    MbStr saved_impl = env->cur_impl_type;
+                    bool ok;
+                    env->cur_impl_type = frec->owner_type;
+                    ok = eval_const_fn_item(env, frec->fn_item, eval_args, expr->arg_count, expr->span, out);
+                    env->cur_impl_type = saved_impl;
+                    return ok;
                 }
                 td = find_type_def(env, head);
                 if (td != NULL && td->kind == MB_ITEM_ENUM) {
@@ -4212,6 +4261,30 @@ static bool eval_expr_flow(
                     fld->name = mb_str_from_cstr("lanes");
                     fld->val = &eval_args[0];
                     *out = mb_cval_struct(env->arena, mb_str_from_cstr("Simd"), fld, 1u, false);
+                    return true;
+                }
+                if (mb_str_eq_cstr(head, "str") &&
+                    (mb_str_eq_cstr(tail, "from_utf8") || mb_str_eq_cstr(tail, "from_utf8_unchecked")) &&
+                    expr->arg_count == 1u && eval_args[0].kind == MB_CVAL_ARRAY) {
+                    size_t n = eval_args[0].v.arr.len;
+                    char *buf = (char *)mb_arena_alloc(env->arena, n + 1u, 1u);
+                    size_t bi;
+                    MbConstVal sv;
+                    for (bi = 0u; bi < n; bi += 1u) {
+                        uint64_t bv = 0u;
+                        if (!mb_cval_as_u64(&eval_args[0].v.arr.elems[bi], &bv)) {
+                            ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "from_utf8 expects byte array");
+                            return false;
+                        }
+                        buf[bi] = (char)(uint8_t)bv;
+                    }
+                    buf[n] = '\0';
+                    sv = mb_cval_str((MbStr){ buf, n });
+                    if (mb_str_eq_cstr(tail, "from_utf8_unchecked")) {
+                        *out = sv;
+                    } else {
+                        *out = mb_cval_enum_tuple(env->arena, mb_str_from_cstr("Result"), mb_str_from_cstr("Ok"), 0, &sv, 1u);
+                    }
                     return true;
                 }
                 if (mb_str_eq_cstr(head, "Option") && mb_str_eq_cstr(tail, "Some") && expr->arg_count == 1u) {
@@ -4274,13 +4347,18 @@ static bool eval_expr_flow(
                         MbConstVal *full_args = (MbConstVal *)mb_arena_alloc_array(
                             env->arena, expr->arg_count + 1u, sizeof(MbConstVal), 8u
                         );
+                        MbStr saved_impl = env->cur_impl_type;
+                        bool ok;
                         full_args[0] = recv;
                         for (i = 0u; i < expr->arg_count; i += 1u) {
                             full_args[i + 1u] = eval_args[i];
                         }
-                        return eval_const_fn_item(
+                        env->cur_impl_type = owner;
+                        ok = eval_const_fn_item(
                             env, mrec->fn_item, full_args, expr->arg_count + 1u, expr->span, out
                         );
+                        env->cur_impl_type = saved_impl;
+                        return ok;
                     }
                 }
             }
@@ -4446,6 +4524,13 @@ static bool eval_expr_flow(
             MbStr sname = (expr->path_seg_count > 0u)
                               ? expr->path_segs[expr->path_seg_count - 1u]
                               : expr->name;
+            if (mb_str_eq_cstr(sname, "Self")) {
+                if (expr->resolved_ty != NULL && expr->resolved_ty->name.len > 0u) {
+                    sname = expr->resolved_ty->name;
+                } else if (env->cur_impl_type.len > 0u) {
+                    sname = env->cur_impl_type;
+                }
+            }
             bool is_enum_variant = false;
             MbStr ename = mb_str_empty();
             int32_t vidx = 0;

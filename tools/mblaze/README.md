@@ -29,21 +29,21 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (24/24 tests incl. 22 real crates live + 16 leaf .o + 24 full real crates .o + 5-mod harness)
+# 2. Run full suite (25/25 tests incl. 27 real crates live + 16 leaf .o + 29 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 64 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 70 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–I)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–J)
 
-- **Wired Engines & Runtime Shims (Waves F–I):**
-  - **Foundation Spine & Zero-Dup Multi-Crate Linkage (Waves H–I):** `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-deflate`, `blaze-glob`, and `blaze-radix` all compile unmodified to strict ISO C99 `.o` (24/24 total, 22 executing live under ASan+UBSan) with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols; includes `OnceLock<T>`, `Cow<B>`, `NonNull` pointer arithmetic, `UnsafeCell::new`, `for x in custom_iter`, `for ch in s.chars()`, Cartesian 2-tuple exhaustiveness, `runtime/blaze_sys_c99.rs` + `runtime/mblaze_sys_pal.h` OS PAL, and Cargo `active_features` gating.
+- **Wired Engines & Runtime Shims (Waves F–J):**
+  - **Foundation Spine & Core Data/Concurrency/SemVer/Paths (Waves H–J):** **29/29** complete unmodified real Blaze crates compile to strict ISO C99 `.o` (27 executing live under ASan+UBSan, 70/70 DDC SHA-256 verified), including `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-deflate`, `blaze-glob`, `blaze-radix`, `blaze-paths`, `blaze-spin`, `blaze-data` (39.3K C99 lines), `blaze-semver`, and `blaze-queue` — with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols! Wave J added `?` `From<E1>` error conversion, comptime `str::as_bytes`/`slice::split_at`/`str::from_utf8`/`Self`, `eval_const_u64` const-struct field access & `div_ceil`, blanket trait default methods on `&dyn Trait`, `NonZero*::MIN/MAX`, `f32`/`f64` IEEE-754 consts & methods, `char::encode_utf8`/`escape_debug`, `Ordering::then_with`, `<str as Ord>::cmp`, `i128` checked math, `UnsafeCell::get`, `NonNull::slice_from_raw_parts`, and recursive enum unification.
   - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
     `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
     built-in traits; 393 methods).

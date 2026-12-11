@@ -264,6 +264,79 @@ static inline MbI128 mb_i128_neg(MbI128 a) {
 }
 static inline MbU128 mb_u128_max(void) { MbU128 r = { UINT64_MAX, UINT64_MAX }; return r; }
 static inline MbI128 mb_i128_max(void) { MbI128 r = { UINT64_MAX, INT64_MAX }; return r; }
+
+static inline bool mb_u128_checked_add(MbU128 a, MbU128 b, MbU128 *out) {
+    uint64_t lo = a.lo + b.lo;
+    uint64_t carry = (lo < a.lo) ? UINT64_C(1) : UINT64_C(0);
+    if (a.hi > UINT64_MAX - b.hi || (a.hi + b.hi) > UINT64_MAX - carry) { return false; }
+    out->lo = lo;
+    out->hi = a.hi + b.hi + carry;
+    return true;
+}
+
+static inline bool mb_u128_checked_sub(MbU128 a, MbU128 b, MbU128 *out) {
+    if (mb_u128_cmp(a, b) < 0) { return false; }
+    *out = mb_u128_sub(a, b);
+    return true;
+}
+
+static inline bool mb_u128_checked_mul(MbU128 a, MbU128 b, MbU128 *out) {
+    if (a.hi != 0u && b.hi != 0u) { return false; }
+    {
+        MbU128 p = mb_u128_mul_u64(a.lo, b.lo);
+        uint64_t cross = 0u;
+        if (a.hi != 0u) {
+            if (b.lo != 0u && a.hi > UINT64_MAX / b.lo) { return false; }
+            cross = a.hi * b.lo;
+        } else if (b.hi != 0u) {
+            if (a.lo != 0u && b.hi > UINT64_MAX / a.lo) { return false; }
+            cross = b.hi * a.lo;
+        }
+        if (p.hi > UINT64_MAX - cross) { return false; }
+        out->lo = p.lo;
+        out->hi = p.hi + cross;
+        return true;
+    }
+}
+
+static inline bool mb_i128_checked_add(MbI128 a, MbI128 b, MbI128 *out) {
+    MbI128 r = mb_i128_add(a, b);
+    bool sa = (a.hi < 0);
+    bool sb = (b.hi < 0);
+    bool sr = (r.hi < 0);
+    if (sa == sb && sr != sa) { return false; }
+    *out = r;
+    return true;
+}
+
+static inline bool mb_i128_checked_sub(MbI128 a, MbI128 b, MbI128 *out) {
+    MbI128 r = mb_i128_sub(a, b);
+    bool sa = (a.hi < 0);
+    bool sb = (b.hi < 0);
+    bool sr = (r.hi < 0);
+    if (sa != sb && sr != sa) { return false; }
+    *out = r;
+    return true;
+}
+
+static inline bool mb_i128_checked_mul(MbI128 a, MbI128 b, MbI128 *out) {
+    bool neg = (a.hi < 0) != (b.hi < 0);
+    MbU128 ua = mb_u128_from_i128(a);
+    MbU128 ub = mb_u128_from_i128(b);
+    MbU128 prod;
+    if (a.hi < 0) { ua = mb_u128_sub(mb_u128_from_u64(0u), ua); }
+    if (b.hi < 0) { ub = mb_u128_sub(mb_u128_from_u64(0u), ub); }
+    if (!mb_u128_checked_mul(ua, ub, &prod)) { return false; }
+    if (neg) {
+        if (prod.hi > UINT64_C(0x8000000000000000) ||
+            (prod.hi == UINT64_C(0x8000000000000000) && prod.lo != 0u)) { return false; }
+        *out = mb_i128_from_u128(mb_u128_sub(mb_u128_from_u64(0u), prod));
+    } else {
+        if (prod.hi >= UINT64_C(0x8000000000000000)) { return false; }
+        *out = mb_i128_from_u128(prod);
+    }
+    return true;
+}
 static inline MbI128 mb_i128_min(void) { MbI128 r = { 0u, INT64_MIN }; return r; }
 
 /* -------------------------------------------------------------------------
@@ -300,9 +373,85 @@ static inline MbDuration MbDuration__from_secs(uint64_t secs) {
     return d;
 }
 
+static inline MbDuration MbDuration__new(uint64_t secs, uint32_t nanos) {
+    MbDuration d;
+    d.secs = secs + (uint64_t)(nanos / UINT32_C(1000000000));
+    d.nanos = nanos % UINT32_C(1000000000);
+    return d;
+}
+
 static inline MbU128 MbDuration__as_nanos(MbDuration d) {
     MbU128 base = mb_u128_mul_u64(d.secs, UINT64_C(1000000000));
     return mb_u128_add(base, mb_u128_from_u64((uint64_t)d.nanos));
+}
+
+static inline MbDuration MbDuration__saturating_sub(MbDuration a, MbDuration b) {
+    MbDuration d;
+    if (a.secs < b.secs || (a.secs == b.secs && a.nanos <= b.nanos)) {
+        d.secs = 0u;
+        d.nanos = 0u;
+        return d;
+    }
+    if (a.nanos >= b.nanos) {
+        d.secs = a.secs - b.secs;
+        d.nanos = a.nanos - b.nanos;
+    } else {
+        d.secs = (a.secs - b.secs) - 1u;
+        d.nanos = (a.nanos + UINT32_C(1000000000)) - b.nanos;
+    }
+    return d;
+}
+
+static inline int MbDuration__cmp(MbDuration a, MbDuration b) {
+    if (a.secs < b.secs) { return -1; }
+    if (a.secs > b.secs) { return 1; }
+    if (a.nanos < b.nanos) { return -1; }
+    if (a.nanos > b.nanos) { return 1; }
+    return 0;
+}
+
+typedef struct MbEscapeDebug {
+    uint32_t buf[12];
+    size_t pos;
+    size_t len;
+} MbEscapeDebug;
+
+static inline MbEscapeDebug mb_char_escape_debug(uint32_t c) {
+    MbEscapeDebug e;
+    e.pos = 0u;
+    e.len = 0u;
+    if (c == (uint32_t)'\t') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'t'; e.len = 2u; }
+    else if (c == (uint32_t)'\r') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'r'; e.len = 2u; }
+    else if (c == (uint32_t)'\n') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'n'; e.len = 2u; }
+    else if (c == (uint32_t)'\\') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'\\'; e.len = 2u; }
+    else if (c == (uint32_t)'\'') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'\''; e.len = 2u; }
+    else if (c == (uint32_t)'"') { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'"'; e.len = 2u; }
+    else if (c == 0u) { e.buf[0] = (uint32_t)'\\'; e.buf[1] = (uint32_t)'0'; e.len = 2u; }
+    else if (c >= 0x20u && c <= 0x7Eu) { e.buf[0] = c; e.len = 1u; }
+    else if (c > 0x7Fu && (c < 0x80u || c > 0x9Fu)) { e.buf[0] = c; e.len = 1u; }
+    else {
+        static const char HEX[17] = "0123456789abcdef";
+        uint32_t digits[8];
+        size_t nd = 0u;
+        uint32_t v = c;
+        size_t di;
+        e.buf[e.len++] = (uint32_t)'\\';
+        e.buf[e.len++] = (uint32_t)'u';
+        e.buf[e.len++] = (uint32_t)'{';
+        do { digits[nd++] = v & 0xFu; v >>= 4u; } while (v != 0u);
+        for (di = nd; di > 0u; di -= 1u) {
+            e.buf[e.len++] = (uint32_t)(unsigned char)HEX[digits[di - 1u]];
+        }
+        e.buf[e.len++] = (uint32_t)'}';
+    }
+    return e;
+}
+
+static inline bool mb_escape_debug_next(MbEscapeDebug *e, uint32_t *out) {
+    if (e->pos >= e->len) { return false; }
+    *out = e->buf[e->pos];
+    e->pos += 1u;
+    return true;
 }
 
 typedef struct MbFmtFormatter {

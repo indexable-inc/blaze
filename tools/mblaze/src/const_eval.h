@@ -232,6 +232,7 @@ typedef struct MbConstEnv {
     uint32_t max_call_depth;
     uint32_t cur_call_depth;
     uint32_t layout_depth;
+    MbStr cur_impl_type;
     size_t max_array_elems;
     uint64_t ptr_size;
     uint64_t ptr_align;
