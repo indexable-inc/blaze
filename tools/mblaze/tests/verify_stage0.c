@@ -300,6 +300,12 @@ static const Stage0Case CASES[] = {
         "tests/49_wave_n3_compiler_walls.rs",
         "",
         0
+    },
+    {
+        "50_vec_alias_arity_permanent",
+        "tests/50_vec_alias_arity_permanent.rs",
+        "",
+        0
     }
 };
 
