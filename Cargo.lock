@@ -1168,6 +1168,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-kernel"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hash",
+ "blaze-own",
+ "blaze-qtt",
+]
+
+[[package]]
 name = "blaze-keyed"
 version = "0.0.0"
 dependencies = [

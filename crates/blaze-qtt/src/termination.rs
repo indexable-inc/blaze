@@ -548,7 +548,7 @@ pub fn check_termination(graph: &TermGraph) -> Result<TerminationReport, Termina
     }
 
     // 5. Populate intra-SCC lexicographic relation matrix.
-    let mut mat = [[None; MAX_TERM_FUNCS]; MAX_TERM_FUNCS];
+    let mut mat: [[Option<LexEdge>; MAX_TERM_FUNCS]; MAX_TERM_FUNCS] = [[None; MAX_TERM_FUNCS]; MAX_TERM_FUNCS];
     let mut recursive_edges_verified = 0usize;
     let mut c_idx = 0usize;
     while c_idx < graph.call_count {
