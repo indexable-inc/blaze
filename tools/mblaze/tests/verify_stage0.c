@@ -234,6 +234,12 @@ static const Stage0Case CASES[] = {
         "tests/37_emit_c99_const_function_aliases.rs",
         "",
         0
+    },
+    {
+        "38_index_trait_and_slice_eq",
+        "tests/38_index_trait_and_slice_eq.rs",
+        "",
+        0
     }
 };
 

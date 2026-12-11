@@ -150,6 +150,15 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         return NULL;
     }
 
+    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count == 2u &&
+        ty->type_arg_count == 0u && mb_str_eq_cstr(ty->path_segs[0], "Self") &&
+        mb_str_eq_cstr(ty->path_segs[1], "Output")) {
+        const MbType *rep = subst_lookup(s, mb_str_from_cstr("Self::Output"));
+        if (rep != NULL) {
+            return mb_clone_type_subst(arena, rep, NULL);
+        }
+    }
+
     if ((ty->kind == MB_TY_TYPE_PARAM) ||
         (ty->kind == MB_TY_IMPL_TRAIT) ||
         (ty->kind == MB_TY_NAMED && ty->path_seg_count <= 1u && ty->type_arg_count == 0u)) {
