@@ -397,6 +397,7 @@ blaze-consteval = { path = "crates/blaze-consteval" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-data = { path = "crates/blaze-data" }
 blaze-db = { path = "crates/blaze-db" }
+blaze-declarative-synth = { path = "crates/blaze-declarative-synth" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
