@@ -62,6 +62,12 @@ pub(crate) fn expand(
             "`Copy` cannot be derived for an `#[blaze::immovable]` type; copying duplicates bits to a new address",
         );
     }
+    if which == BuiltinDerive::Copy && adt.linear_or_must_handle {
+        return refuse(
+            out,
+            "`Copy` on a `#[blaze::linear]` or `#[blaze::must_handle]` type: each read of it makes a second value, so no check can hold it to being ended once; remove `Copy` (and a derived `Clone`, if nothing needs it) from the type",
+        );
+    }
     let mut w = W { out, input, adt: &adt, facts };
     match which {
         BuiltinDerive::Copy => w.marker("$crate::marker::Copy", false),
@@ -838,11 +844,11 @@ mod tests {
         tokens::lex,
     };
 
-    fn expand_copy(src: &str) -> Expansion<'static> {
+    fn expand_derive(which: BuiltinDerive, src: &str) -> Expansion<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         let input = lex(src, Edition::E2021, alloc).expect("lex");
         let def = MacroDefinition::builtin_derive(
-            BuiltinDerive::Copy,
+            which,
             DefAt {
                 site: DefSite {
                     krate: CrateItemKey(ContentId([1; 32])),
@@ -861,8 +867,12 @@ mod tests {
             CallSite { edition: Edition::E2021, panic_edition: Edition::E2021, ctx: Ctx::root(Edition::E2021) },
         );
         let mut out = Out { exp: Expansion::new_in(alloc), def: &def, call: &call, alloc };
-        super::expand(BuiltinDerive::Copy, &mut out).expect("expand");
+        super::expand(which, &mut out).expect("expand");
         out.exp
+    }
+
+    fn expand_copy(src: &str) -> Expansion<'static> {
+        expand_derive(BuiltinDerive::Copy, src)
     }
 
     #[test]
@@ -882,5 +892,55 @@ mod tests {
             ok.diagnostics
         );
         assert!(!ok.tokens.tokens().is_empty(), "plain struct `#[derive(Copy)]` must emit impl");
+    }
+
+    #[test]
+    fn derive_copy_rejects_linear_and_must_handle_structs() {
+        for src in [
+            "#[blaze::linear] struct Ticket { id: u64 }",
+            "#[::blaze::linear] struct Ticket { id: u64 }",
+            "#[blaze::must_handle] enum Err { Boom }",
+        ] {
+            let bad = expand_copy(src);
+            assert!(
+                bad.diagnostics.iter().any(|d| matches!(d, Diagnostic::Derive { .. })),
+                "expected derive diagnostic rejecting `#[derive(Copy)]` on `{src}`, got {:?}",
+                bad.diagnostics
+            );
+            assert!(bad.tokens.tokens().is_empty(), "rejected linear derive must emit no impl tokens");
+        }
+    }
+
+    #[test]
+    fn derive_on_repr_wire_treats_fields_as_packed() {
+        let packed = expand_derive(BuiltinDerive::PartialEq, "#[repr(packed)] struct Frame { a: u8, b: u32 }");
+        let plain = expand_derive(BuiltinDerive::PartialEq, "struct Frame { a: u8, b: u32 }");
+        assert!(packed.diagnostics.is_empty() && plain.diagnostics.is_empty());
+        assert_ne!(
+            packed.tokens.len(),
+            plain.tokens.len(),
+            "control: packed derive must differ from plain struct derive"
+        );
+
+        for src in [
+            "#[repr(wire)] struct Frame { a: u8, b: u32 }",
+            "#[repr(wire(v1))] struct Frame { a: u8, b: u32 }",
+        ] {
+            let exp = expand_derive(BuiltinDerive::PartialEq, src);
+            assert!(
+                exp.diagnostics.is_empty(),
+                "`#[repr(wire)]` PartialEq derive failed for `{src}`: {:?}",
+                exp.diagnostics
+            );
+            assert_eq!(
+                exp.tokens.len(),
+                packed.tokens.len(),
+                "`#[repr(wire)]` derive must match `#[repr(packed)]` token count for `{src}`"
+            );
+            for i in 0..packed.tokens.len() {
+                assert_eq!(exp.tokens.tokens()[i].kind, packed.tokens.tokens()[i].kind);
+                assert_eq!(exp.tokens.text_at(i), packed.tokens.text_at(i));
+            }
+        }
     }
 }

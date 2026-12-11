@@ -246,8 +246,9 @@ mod tests {
         into_std_vec, scratch_frame,
     };
     use crate::{
-        arena::{FrameString, FrameVec},
-        base64, compress,
+        base64,
+        cap::{Provide as _, String as CapString, Vec as CapVec},
+        compress,
         data::{Int, Map, Value},
         digest, glob, iter, json, mem, tab, toml,
         vec::Vec as OwnVec,
@@ -442,16 +443,19 @@ mod tests {
         assert_eq!(sums, std::vec![11, 22, 33]);
         assert!(iter::try_zip_exact(&left, &right[..2]).is_err());
 
-        // 9. `scratch_frame`: bounded bump `Frame` + `FrameVec` / `FrameString` / `mem::Bytes`
+        // 9. `scratch_frame`: bounded bump `Frame` + unified `using alloc` `cap::Vec` / `cap::String` / `mem::Bytes`
         let frame = scratch_frame(64 * 1024).expect("scratch_frame");
-        let arena = frame.arena();
-        let mut fv: FrameVec<'_, u32> = FrameVec::new();
-        fv.push(&arena, 1);
-        fv.push(&arena, 2);
-        assert_eq!(fv.as_slice(), &[1, 2]);
-        let mut fs = FrameString::new();
-        fs.push_str(&arena, "bump-hello");
-        assert_eq!(fs.as_str(), "bump-hello");
+        with alloc = frame.provide() {
+            let mut fv: CapVec<u32> = CapVec::new();
+            fv.push(1);
+            fv.push(2);
+            assert_eq!(fv.as_slice(), &[1, 2]);
+            fv.drop_in_bump();
+            let mut fs = CapString::new();
+            fs.push_str("bump-hello");
+            assert_eq!(fs.as_str(), "bump-hello");
+            fs.drop_in_bump();
+        }
         let mut bytes = mem::Bytes::new_in(&frame, "std-bridge-scratch");
         bytes.try_extend(b"ok").expect("bytes extend");
         assert_eq!(bytes.as_slice(), b"ok");

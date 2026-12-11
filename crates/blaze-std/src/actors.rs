@@ -659,6 +659,7 @@ impl<M> Inbox<M> {
 
     /// Builds a [`RecvNeed<M>`] suspending on the actor's mailbox and yielding `M` directly
     /// (`match inbox.recv().do { ... }`).
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub const fn recv(&self) -> RecvNeed<M> {
         RecvNeed { _msg: PhantomData }
@@ -670,6 +671,7 @@ impl<M> Inbox<M> {
     /// Lowered by Blaze's actor runtime to a non-suspending mailbox pop; in pure standalone
     /// sans-IO code (with no ambient host runtime), prefer [`Inbox::try_recv_req`] driven through
     /// [`SimActorRuntime`] or [`blaze_machine::Handler`].
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn try_recv(&self) -> Option<M> {
         None
@@ -677,6 +679,7 @@ impl<M> Inbox<M> {
 
     /// Builds a non-blocking [`TryRecvReq<M>`] (`Request<Answer = Option<M>>`) for explicit
     /// sans-IO driving over [`SimActorRuntime`] and [`blaze_machine::Handler`].
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub const fn try_recv_req(&self) -> TryRecvReq<M> {
         TryRecvReq { _msg: PhantomData }
@@ -684,6 +687,7 @@ impl<M> Inbox<M> {
 
     /// Builds a [`DrainBatchReq`] draining all currently queued mailbox messages into the
     /// contiguous [`EventBatch`] `out` in one bulk step (`inbox.drain_into(&mut batch).do`).
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn drain_into<'a, const CAP: usize>(
         &self,
@@ -772,6 +776,7 @@ impl Timer {
 
     /// Builds a [`TimerTickReq`] suspending until this timer fires (`timer.tick_wait().do`),
     /// returning the monotonic timestamp in milliseconds at which the tick fired.
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub const fn tick_wait(self) -> TimerTickReq {
         TimerTickReq {
@@ -783,6 +788,7 @@ impl Timer {
 
     /// Builds a [`DrainTimersReq`] draining all currently due timers into the contiguous
     /// [`DueBatch`] `out` in one bulk step (`timer.drain_due(&mut tm_buf).do`).
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn drain_due<'a, const CAP: usize>(
         &self,
@@ -937,6 +943,7 @@ impl Request for WaitAny3Req {
 /// Explicitly **not** future-cancelling `select!`: only passive [`Waitable`] sources are accepted,
 /// preserving cancellation safety, linear `io_uring` buffer soundness, `blaze-sim` determinism,
 /// and clean loop-top hot-reload.
+#[blaze::max_complexity(O(1))]
 #[inline]
 pub fn wait_any2<A: Waitable, B: Waitable>(first: &A, second: &B) -> WaitAny2Req {
     WaitAny2Req { first: first.wait_source(), second: second.wait_source() }
@@ -948,6 +955,7 @@ pub fn wait_any2<A: Waitable, B: Waitable>(first: &A, second: &B) -> WaitAny2Req
 /// Explicitly **not** future-cancelling `select!`: only passive [`Waitable`] sources are accepted,
 /// preserving cancellation safety, linear `io_uring` buffer soundness, `blaze-sim` determinism,
 /// and clean loop-top hot-reload.
+#[blaze::max_complexity(O(1))]
 #[inline]
 pub fn wait_any3<A: Waitable, B: Waitable, C: Waitable>(
     first: &A,
@@ -1082,6 +1090,7 @@ impl Request for HotSafepoint {
 /// - When a new generation is staged, the runtime swaps the actor's code pointer while preserving
 ///   its contiguous relocatable `TenantMemorySlice` state (`_state`) and all active
 ///   [`ConnHandle`]s, returning `Some(HotSwapInfo)`.
+#[blaze::max_complexity(O(1))]
 #[inline]
 pub fn hot_safepoint<S: ?Sized>(_state: &mut S) -> Option<HotSwapInfo> {
     None
@@ -1177,27 +1186,33 @@ impl<M, const CAP: usize> EventBatch<M, CAP> {
 
     /// Appends one event; returns `Err(QueueFull { value: msg, capacity: CAP })` if full without
     /// dropping `msg`.
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn push(&mut self, msg: M) -> Result<(), QueueFull<M>> {
         self.items.try_push(msg).map_err(|value| QueueFull { value, capacity: CAP })
     }
 
     /// Clears all buffered events without freeing inline capacity.
+    #[blaze::max_complexity(O(N))]
     #[inline]
     pub fn clear(&mut self) {
         self.items.clear();
     }
 
     /// Returns a narrow push-only [`BatchSink`] view (Rule 91 `narrow-collection-views`).
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn sink(&mut self) -> BatchSink<'_, M, CAP> {
         BatchSink { items: &mut self.items, pushed: 0 }
     }
 
-    /// Returns a narrow drain-only [`BatchDrain`] view yielding owned events in FIFO order and
-    /// clearing any unconsumed tail on drop (Rule 91 `narrow-collection-views`).
+    /// Returns a narrow drain-only [`BatchDrain`] view yielding owned events in FIFO order in O(1)
+    /// per element (O(N) total, zero quadratic shift) and clearing any unconsumed tail on drop
+    /// (Rule 91 `narrow-collection-views`).
+    #[blaze::max_complexity(O(N))]
     #[inline]
     pub fn drain(&mut self) -> BatchDrain<'_, M, CAP> {
+        self.items.as_mut_slice().reverse();
         BatchDrain { items: &mut self.items }
     }
 }
@@ -1263,13 +1278,10 @@ impl<M, const CAP: usize> BatchDrain<'_, M, CAP> {
 impl<M, const CAP: usize> Iterator for BatchDrain<'_, M, CAP> {
     type Item = M;
 
+    #[blaze::max_complexity(O(1))]
     #[inline]
     fn next(&mut self) -> Option<M> {
-        if self.items.is_empty() {
-            None
-        } else {
-            Some(self.items.remove_shift(0))
-        }
+        self.items.pop()
     }
 
     #[inline]
@@ -1284,6 +1296,8 @@ impl<M, const CAP: usize> ExactSizeIterator for BatchDrain<'_, M, CAP> {}
 impl<M, const CAP: usize> Drop for BatchDrain<'_, M, CAP> {
     #[inline]
     fn drop(&mut self) {
+        // Restore original FIFO drop order for any unconsumed tail before clearing.
+        self.items.as_mut_slice().reverse();
         self.items.clear();
     }
 }
@@ -1467,6 +1481,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
     }
 
     /// Arms a one-shot timer firing at absolute monotonic timestamp `deadline_ms`.
+    #[blaze::max_complexity(O(N))]
     #[inline]
     pub fn arm_once(&mut self, deadline_ms: u64) -> Result<TimerId, TimerError> {
         self.arm(TimerSchedule::Once { deadline_ms })
@@ -1474,6 +1489,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
 
     /// Arms a drift-free fixed-timestep repeating timer firing every `period_ms` starting at
     /// `now_ms + period_ms`. Refuses `period_ms == 0` loudly (`TimerError::ZeroPeriod`).
+    #[blaze::max_complexity(O(N))]
     #[inline]
     pub fn arm_repeating(&mut self, now_ms: u64, period_ms: u64) -> Result<TimerId, TimerError> {
         if period_ms == 0 {
@@ -1486,6 +1502,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
     }
 
     /// Arms a timer with an explicit [`TimerSchedule`].
+    #[blaze::max_complexity(O(N))]
     pub fn arm(&mut self, schedule: TimerSchedule) -> Result<TimerId, TimerError> {
         if let TimerSchedule::Repeating { period_ms: 0, .. } = schedule {
             return Err(TimerError::ZeroPeriod);
@@ -1504,6 +1521,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
 
     /// Cancels an armed timer by [`TimerId`], returning `Err(TimerError::UnknownTimer(id))` if it
     /// is not currently armed (Rule 3 `no-fallback`).
+    #[blaze::max_complexity(O(N))]
     pub fn cancel(&mut self, id: TimerId) -> Result<(), TimerError> {
         for slot in &mut self.entries {
             if slot.is_some_and(|e| e.id == id) {
@@ -1516,6 +1534,7 @@ impl<const CAP: usize> TimerQueue<CAP> {
     }
 
     /// Returns the earliest deadline in milliseconds across all armed timers, or `None` if empty.
+    #[blaze::max_complexity(O(N))]
     pub fn next_deadline_ms(&self) -> Option<u64> {
         let mut earliest: Option<u64> = None;
         for entry in self.entries.iter().flatten() {
@@ -1530,42 +1549,51 @@ impl<const CAP: usize> TimerQueue<CAP> {
 
     /// Passively checks whether at least one armed timer is due at `now_ms` without mutating any
     /// timer state.
+    #[blaze::max_complexity(O(N))]
     pub fn has_due(&self, now_ms: u64) -> bool {
         self.entries.iter().flatten().any(|e| now_ms >= e.due_ms())
     }
 
     /// Counts how many armed timers are currently due at `now_ms` without mutating any timer
     /// state.
+    #[blaze::max_complexity(O(N))]
     pub fn count_due(&self, now_ms: u64) -> usize {
         self.entries.iter().flatten().filter(|e| now_ms >= e.due_ms()).count()
     }
 
     /// Drains all timers due at or before `now_ms` into `out` in deterministic `(due_ms, id)`
-    /// order, coalescing overdue repeating ticks without phase drift.
+    /// order, coalescing overdue repeating ticks without phase drift in O(N log N) time.
+    #[blaze::max_complexity(O(N log N))]
     pub fn drain_due<const OUT_CAP: usize>(
         &mut self,
         now_ms: u64,
         out: &mut DueBatch<OUT_CAP>,
     ) -> usize {
         out.clear();
-        let mut drained = 0usize;
-        while out.remaining() > 0 {
-            let mut best_idx: Option<usize> = None;
-            let mut best_key: (u64, TimerId) = (u64::MAX, TimerId(u32::MAX));
-            for (idx, slot) in self.entries.iter().enumerate() {
-                let Some(entry) = slot else { continue };
-                let due = entry.due_ms();
-                if now_ms < due {
-                    continue;
-                }
-                let key = (due, entry.id);
-                if best_idx.is_none() || key < best_key {
-                    best_idx = Some(idx);
-                    best_key = key;
-                }
+        if out.remaining() == 0 {
+            return 0;
+        }
+        let mut due_list: [(u64, TimerId, usize); CAP] = [(0, TimerId(0), 0); CAP];
+        let mut due_count = 0usize;
+        for (idx, slot) in self.entries.iter().enumerate() {
+            let Some(entry) = slot else { continue };
+            let due = entry.due_ms();
+            if now_ms >= due
+                && let Some(dst) = due_list.get_mut(due_count)
+            {
+                *dst = (due, entry.id, idx);
+                due_count += 1;
             }
-            let Some(idx) = best_idx else { break };
-            let Some(entry) = self.entries.get(idx).copied().flatten() else { break };
+        }
+        let due_slice = &mut due_list[..due_count];
+        due_slice.sort_unstable_by_key(|&(due, id, _)| (due, id));
+
+        let mut drained = 0usize;
+        for &(_, _, idx) in due_slice.iter() {
+            if out.remaining() == 0 {
+                break;
+            }
+            let Some(entry) = self.entries.get(idx).copied().flatten() else { continue };
             let due_event = match entry.schedule {
                 TimerSchedule::Once { deadline_ms } => {
                     if let Some(slot) = self.entries.get_mut(idx) {
@@ -1725,6 +1753,7 @@ impl<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize> Request
 ///     outbox.flush_batch().do?;
 /// }
 /// ```
+#[blaze::max_complexity(O(1))]
 #[inline]
 pub fn wait_batch<'ev, 'tm, M, const EV_CAP: usize, const TM_CAP: usize>(
     _inbox: &Inbox<M>,
@@ -1783,6 +1812,7 @@ impl<M, const CAP: usize> Outbox<M, CAP> {
 
     /// Appends `(target, msg)` to this outbound batch; returns `Err(QueueFull { value: msg, capacity: CAP })`
     /// if full so linear messages are never dropped.
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn try_send(&mut self, target: ActorRef<M>, msg: M) -> Result<(), QueueFull<M>> {
         self.entries
@@ -1792,19 +1822,24 @@ impl<M, const CAP: usize> Outbox<M, CAP> {
 
     /// Returns a narrow push-only [`OutboxWriter`] view for ECS systems (Rule 91): systems can
     /// only append outbound messages, never inspect, mutate, or flush raw backing storage.
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn writer(&mut self) -> OutboxWriter<'_, M, CAP> {
         OutboxWriter { entries: &mut self.entries, pushed: 0 }
     }
 
-    /// Returns a narrow drain-only [`OutboxDrain`] iterator for drivers/handlers (Rule 91).
+    /// Returns a narrow drain-only [`OutboxDrain`] iterator for drivers/handlers (Rule 91) in O(1)
+    /// per element (O(N) total, zero quadratic shift).
+    #[blaze::max_complexity(O(N))]
     #[inline]
     pub fn drain(&mut self) -> OutboxDrain<'_, M, CAP> {
+        self.entries.as_mut_slice().reverse();
         OutboxDrain { entries: &mut self.entries }
     }
 
     /// Builds an [`OutboxBatchReq`] flushing all buffered replies/broadcasts in ONE sans-IO batch
     /// (`outbox.flush_batch().do`).
+    #[blaze::max_complexity(O(1))]
     #[inline]
     pub fn flush_batch(&mut self) -> OutboxBatchReq<'_, M, CAP> {
         OutboxBatchReq { outbox: self }
@@ -1872,13 +1907,10 @@ impl<M, const CAP: usize> OutboxDrain<'_, M, CAP> {
 impl<M, const CAP: usize> Iterator for OutboxDrain<'_, M, CAP> {
     type Item = OutboxEntry<M>;
 
+    #[blaze::max_complexity(O(1))]
     #[inline]
     fn next(&mut self) -> Option<OutboxEntry<M>> {
-        if self.entries.is_empty() {
-            None
-        } else {
-            Some(self.entries.remove_shift(0))
-        }
+        self.entries.pop()
     }
 
     #[inline]
@@ -1893,6 +1925,8 @@ impl<M, const CAP: usize> ExactSizeIterator for OutboxDrain<'_, M, CAP> {}
 impl<M, const CAP: usize> Drop for OutboxDrain<'_, M, CAP> {
     #[inline]
     fn drop(&mut self) {
+        // Restore original FIFO drop order for any unconsumed tail before clearing.
+        self.entries.as_mut_slice().reverse();
         self.entries.clear();
     }
 }

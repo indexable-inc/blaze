@@ -48,7 +48,7 @@ static OPENED: AtomicU32 = AtomicU32::new(0);
 
 /// A read-only folder that counts its openings and, once opened, puts a FILE where its folder
 /// was: any later open of it fails (`open_dir` refuses a file).
-struct Watched(#[allow(dead_code)] Dir<ReadOnly>);
+struct Watched(Dir<ReadOnly>);
 
 impl Grant for Watched {
     const KIND: Kind = Kind::Dir { write: false };
@@ -72,7 +72,7 @@ impl Grant for Watched {
 static WATCHED: Manifest = Manifest::new(&[Param::new("data", Kind::Dir { write: false })]);
 
 fn reach(_cx: &Cx, data: Watched) -> Status {
-    drop(data);
+    drop(data.0);
     Status::OK
 }
 

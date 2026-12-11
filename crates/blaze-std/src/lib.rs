@@ -73,7 +73,8 @@
 //! | module | what | from |
 //! |---|---|---|
 //! | [`mem`] | allocators by lifetime, and the handle a function takes ([`mem::Alloc`]) | blaze-mem, blaze-own |
-//! | [`arena`], [`brand`] | zero-stored-allocator branded collections: `Frame*` + `&Arena<'a>` (bump) and `Unmanaged*` + `&BrandedAlloc<'id, A>` + `DropWith` (heap) | blaze-own, blaze-hash, blaze-text |
+//! | [`cap`] | canonical zero-stored-allocator `using alloc: Alloc<'_>` collections (`Vec`, `String`, `Map`, `Set`, `Table`, `Soa`, `Lists`, `Buckets`, `BitCol`, `SmallTagCol`, `Box`, `DropWith`) | blaze-own, blaze-hash, new |
+//! | [`arena`], [`brand`] | bump-arena handle (`Arena`), branded allocator handles, `DropWith`, and `LinearGuard` | blaze-own, blaze-text |
 //! | [`vec`], [`boxed`], [`rows`], [`soa`] | the vectors (growable, inline, segmented, packed), one value in a block, rows in two arrays, a struct of arrays | blaze-own, blaze-kit |
 //! | [`bytes`], [`text`] | held bytes and UTF-8 text, lent and never copied; many strings in one buffer | blaze-bytes, blaze-own |
 //! | [`map`], [`set`], [`hash`] | one map and set per need (hashed, by hash, by content, insertion-ordered, flat sorted, B-tree, keyed, shared), and their hashers | blaze-hash, blaze-hashcons, blaze-own |
@@ -449,7 +450,10 @@ pub mod strx;
 /// Sans-IO W3C Server-Sent Events (SSE) streaming parser and event formatter.
 pub mod sse;
 pub mod sync;
-/// ANSI-aware word wrapping (`wrap_ansi_in`) and box-drawn Unicode/ASCII/Markdown tables.
+mod logical_table;
+mod soa_reflect;
+/// ANSI-aware word wrapping (`wrap_ansi_in`), box-drawn Unicode/ASCII/Markdown tables, and the
+/// layout-free logical [`table::Table<T>`] + branded [`table::RowId<T>`] container.
 pub mod table;
 pub mod task;
 // What a run used and where its time went, kept per worker and merged into one `Report` at
@@ -524,8 +528,8 @@ pub mod bytes {
 }
 
 /// Text. Held without a copy: [`text::Text`], [`bytes::Bytes`] checked once (blaze-bytes). One
-/// owned string in an allocator is [`mem::String`]. Many strings in an arena are
-/// [`arena::FrameTexts`]; short inline text is [`text::FixedString`].
+/// owned string in an allocator is [`cap::String`] (or [`mem::String`]); short inline text is
+/// [`text::FixedString`].
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
@@ -564,32 +568,37 @@ pub mod boxed {
     pub use blaze_own::{Arc, Box, CallOnce, Rc};
 }
 
-/// Rows of items in two arrays ([`rows::FrameLists`], [`rows::UnmanagedLists`]) and bucketed
-/// partition buffers ([`rows::FrameBuckets`], [`rows::UnmanagedBuckets`]).
+/// Ragged rows in two arrays ([`rows::Lists`]) and bucketed partition buffers ([`rows::Buckets`]),
+/// unified on zero-stored-allocator `using alloc: Alloc<'_>` + [`crate::cap::DropWith`].
 pub mod rows {
-    pub use blaze_own::{
-        BucketBuilder, BucketCounts, BucketsIter, FrameBucketWriter, FrameBuckets, FrameLists,
-        UnmanagedBucketWriter, UnmanagedBuckets, UnmanagedLists, UnmanagedOpenRow,
-    };
+    pub use blaze_own::cap::{BucketWriter, Buckets, Lists, OpenRow};
+    pub use blaze_own::{BucketBuilder, BucketCounts, BucketsIter};
 }
 
-/// Struct-of-arrays and length-branded zero-bounds-check indexing (blaze-own's
-/// [`soa::UnmanagedSoa`], [`soa::FrameSoa`], [`soa!`](soa::soa!), and
-/// [`soa::BrandedIdx`] / [`soa::with_soa_branded`] / [`soa::with_soa_cols!`]).
+/// Comptime-reflected Structure-of-Arrays ([`soa::Soa<T>`] for **any plain `struct T`** without
+/// `#[repr(soa)]`), alignment-sorted tuple columns ([`soa::TupleSoa`]), bit-packed columns
+/// ([`soa::BitCol`], [`soa::SmallTagCol`]), and length-branded zero-bounds-check indexing
+/// ([`soa::BrandedIdx`] / [`soa::with_soa_branded`] / [`soa::with_soa_cols!`]).
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`soa::UnmanagedSoa`] / [`soa::FrameSoa`] | parallel `UnmanagedVec`/`FrameVec` columns | 16 B header, 0 stored allocator, 1 alignment-sorted slab |
+/// | [`soa::Soa<T>`] | `#[repr(soa)]` or parallel `Vec` columns | 24 B header, 0 stored allocator, comptime-reflected columns (`bool` bit-packed) |
+/// | [`soa::TupleSoa<C>`] | explicit alignment-sorted single-slab tuple columns | 16 B header, 0 stored allocator, 1 slab |
 /// | [`soa::BrandedIdx`] / [`soa::with_soa_branded`] | repeated bounds checks across parallel columns | 4 B index, length verified once at scope entry |
 pub mod soa {
+    pub use blaze_own::cap::{BitCol, SmallTagCol, Soa as TupleSoa};
     pub use blaze_own::soa::{CloneColumns, ColumnAt, Columns, DebugColumns};
     pub use blaze_own::{
         BindCol, BitColView, BitColViewMut, BrandedBitCol, BrandedBitColMut, BrandedCol,
         BrandedColMut, BrandedColumns, BrandedIdx, BrandedLen, BrandedOnesIter, BrandedRange,
-        BrandedSoa, BrandedSoaMut, FrameBitCol, FrameSmallTagCol, FrameSoa, LenMismatch,
-        LenOverflow, SoaView, SoaViewMut, UnmanagedBitCol, UnmanagedSmallTagCol, UnmanagedSoa, soa,
+        BrandedSoa, BrandedSoaMut, LenMismatch, LenOverflow, SoaView, SoaViewMut, soa,
         try_with_shared_len, with_shared_len, with_soa_branded, with_soa_branded_mut,
         with_soa_cols,
+    };
+    #[cfg(blaze)]
+    pub use crate::soa_reflect::{for_each_reflected_field, reflect_fields, soa_column_plan};
+    pub use crate::soa_reflect::{
+        Soa, SoaColumnDesc, SoaColumnPlan, SoaColumnStorage, SoaPushError, plan_soa_columns,
     };
 }
 
@@ -635,7 +644,7 @@ pub mod paths {
 /// | keys that are hashes already | [`map::Map`] on [`hash::BuildKeyHasher`] (was [`map::ByHash`]) |
 /// | values stored once, found by their content | [`map::ContentMap`] (one owner), [`id::Sharded`] (shared, dense indices) |
 /// | iteration in insertion order, lookup by position | [`map::OrderMap`] on [`hash::FixedState`] (was [`map::IndexMap`]) |
-/// | sorted keys, built once in an arena, then read | [`arena::FrameSortedMap`] |
+/// | sorted keys, compact flat sorted map | [`cap::FlatMap`] |
 /// | sorted keys, changed after the build, ranges | [`map::BTreeMap`] |
 /// | dense ids as keys | [`id::TableMap`] |
 /// | dense ids with a generation | [`mem::Slab`] and [`mem::Handle`] |
@@ -675,7 +684,7 @@ pub mod map {
 ///
 /// | form | reach for it instead of | cost |
 /// |---|---|---|
-/// | [`arena::FrameSortedSet`] | a sorted, deduplicated `Vec<T>` in an arena | one sorted array: `contains` O(log n) compares, 16 B, zero stored allocator |
+/// | [`cap::FlatSet`] | a sorted, deduplicated `Vec<T>` | one sorted array: `contains` O(log n) compares, 0 stored allocator |
 /// | [`set::BTreeSet`] | `alloc`'s `BTreeSet` | a [`map::BTreeMap`] of the values to `()`: insert, remove and `contains` O(log n), ranges |
 pub mod set {
     /// Sorted, changed after it is built, with ranges: blaze-own's B-tree set.
@@ -690,10 +699,17 @@ pub mod set {
 }
 
 /// Capability-threaded (`using alloc: Alloc<'_>`) zero-stored-allocator canonical containers,
-/// `Provide` / `with_alloc`, and zero-alloc `ScratchBuf` / `SliceWriter`
-/// (`docs/plan/design/using-alloc-unification.md`, Option A Waves 1–2).
+/// layout-free logical [`cap::Table<T>`], reflection-driven [`cap::StructSoa<T>`],
+/// `Provide` / `with_alloc` / `LinearGuard`, and zero-alloc `ScratchBuf` / `SliceWriter`
+/// (`docs/plan/design/using-alloc-unification.md`).
 pub mod cap {
+    pub use crate::logical_table::{
+        FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, Table, TableEntries,
+        TableEntriesMut, TableFieldProfile, TableLayoutChoice, TablePushError, TableRows,
+        TableRowsMut, choose_layout_from_pgo,
+    };
     pub use crate::mem::{Arena, Frame, FrameArena, Heap};
+    pub use crate::soa_reflect::Soa as StructSoa;
     pub use blaze_hash::cap::{
         Entry as MapEntry, Map, OccupiedEntry as OccupiedMapEntry, OrderMap, OrderSet, Set,
         VacantEntry as VacantMapEntry,
@@ -706,61 +722,29 @@ pub mod cap {
         Vec, VecDeque, VecIdx,
     };
     pub use blaze_own::{
-        Alloc, AllocFailure, BucketCounts, BucketsIter, Bump, BumpAlloc, DropWith, Erased, PatchSlot,
-        Provide, ScratchBuf, ScratchFull, SharedAlloc, SliceWriter, with_alloc,
+        Alloc, AllocFailure, BucketBuilder, BucketCounts, BucketsIter, Bump, BumpAlloc, DropWith,
+        Erased, LenIdx, LinearGuard, PatchSlot, Provide, ScratchBuf, ScratchFull, SharedAlloc,
+        SliceWriter, replace_linear, swap_linear, take_option, with_alloc,
     };
 }
 
-/// The arena collections under one path: data that lives in an arena borrow and holds no
-/// allocator (blaze-own's `UNMANAGED-RULES`). A method that may grow takes the arena first
-/// (`v.push(&arena, x)`, `m.insert(&arena, k, v)`); nothing frees, grows or shrinks a block
-/// through the arena, and a container grown alone at the arena's newest block grows in place.
-/// `Arena` here is blaze-own's one-word handle; [`crate::mem::Arena`] is a named arena with a
-/// limit whose handle it is (`as_arena`), re-exported there as `FrameArena`.
-///
-/// | form | in place of | size |
-/// |---|---|---|
-/// | [`arena::FrameVec`] | `Vec<T>` being built | 16 B |
-/// | [`arena::FrameBytes`] (`bytes.sink(&arena)`) | a `&mut Vec<u8>` handed to a blaze-format `Put` writer | 16 B, for one call |
-/// | [`arena::FrameString`], [`arena::frame_format!`](arena::frame_format), [`arena::text_in_arena`] | `String` being built, `format_in!`, `format!` | 16 B, a `&'a str` |
-/// | [`arena::FrameDeque`] | `VecDeque<T>` | 24 B |
-/// | [`arena::FrameBox`] | `Box<T>`, `Box<[T]>`, `Box<dyn Trait>` of a `T` that needs drop (`Arena::put` for one that does not) | 8 B, 16 B |
-/// | [`arena::FrameMap`], [`arena::FrameSet`] | `HashMap`, `HashSet` | 24 B |
-/// | [`arena::FrameSortedMap`], [`arena::FrameSortedSet`] | a small or read-mostly `BTreeMap`, `BTreeSet` | 16 B |
-/// | [`arena::FrameTexts`], [`arena::FrameLists`] | `Vec<String>`, `Vec<Vec<T>>`, `Texts`, `Lists` | 32 B |
+/// Bump-arena handles and arena text writers. For zero-stored-allocator containers over a bump
+/// arena, bind `with alloc = frame.provide()` and use the unified [`cap`] containers (which elide
+/// `deallocate` automatically via `DropWith<Bump>` / `drop_in_bump`).
 pub mod arena {
-    pub use blaze_hash::{FrameEntry, FrameMap, FrameSet, OccupiedFrameEntry, VacantFrameEntry};
-    pub use blaze_own::{
-        Arena, BucketBuilder, BucketCounts, BucketsIter, FrameBitCol, FrameBox, FrameBucketWriter,
-        FrameBuckets, FrameBytes, FrameDeque, FrameDrain, FrameIntoIter, FrameLists, FrameSink,
-        FrameSmallTagCol, FrameSoa, FrameSortedEntry, FrameSortedMap, FrameSortedSet, FrameString,
-        FrameStringIdx, FrameTexts, FrameVec, FrameVecIdx, LargeFrameString, LargeFrameVec,
-        OccupiedFrameSortedEntry, SmallFrameString, SmallFrameVec, VacantFrameSortedEntry,
-        frame_format,
-    };
+    pub use blaze_own::{Arena, BucketBuilder, BucketCounts, BucketsIter, frame_format};
     /// One chain of writers to arena text (blaze-text put.rs).
     pub use blaze_text::{frame_text_in, text_exact_in_arena, text_in_arena};
 }
 
-/// Branded zero-stored-allocator heap collections and contextual teardown (`blaze-own`,
-/// `docs/plan/design/drop-with.md`, rule 11 / rule 95).
+/// Branded allocator handles, contextual [`brand::DropWith`] teardown, and [`brand::LinearGuard`].
 ///
-/// Pair an allocator with a unique invariant [`brand::Brand<'id>`] via [`brand::with_brand`] and
-/// [`brand::BrandedAlloc<'id, A>`], store [`brand::UnmanagedVec<'id, T>`],
-/// [`brand::UnmanagedString<'id>`], [`brand::UnmanagedSoa<'id, C>`], [`brand::UnmanagedLists<'id, T>`],
-/// [`brand::UnmanagedBuckets<'id, T, K>`], [`brand::UnmanagedBitCol<'id>`], or
-/// [`brand::UnmanagedSmallTagCol<'id, BITS>`] in `#![blaze::sans_io]` ADTs with zero stored
-/// allocator, and pass `&BrandedAlloc<'id, A>` to mutating methods and
-/// [`brand::DropWith::drop_with`] on teardown. For bump/frame lifetimes with O(1) bulk reclaim, use
-/// [`arena`].
+/// Legacy `Unmanaged*` container duplicates have been retired in favor of the unified zero-stored-allocator
+/// `using alloc: Alloc<'_>` containers in [`cap`], [`rows`], and [`soa`].
 pub mod brand {
     pub use blaze_own::{
         Brand, BrandedAlloc, BrandedBump, BucketBuilder, BucketCounts, BucketsIter, DropWith,
-        LargeUnmanagedString, LargeUnmanagedVec, LenIdx, LinearGuard, SmallUnmanagedString,
-        SmallUnmanagedVec, UnmanagedBitCol, UnmanagedBucketWriter, UnmanagedBuckets,
-        UnmanagedLists, UnmanagedOpenRow, UnmanagedSink, UnmanagedSmallTagCol, UnmanagedSoa,
-        UnmanagedString, UnmanagedStringIdx, UnmanagedVec, UnmanagedVecIdx, replace_linear,
-        swap_linear, take_option, with_brand,
+        LenIdx, LinearGuard, replace_linear, swap_linear, take_option, with_brand,
     };
 }
 

@@ -127,6 +127,7 @@ fn proc_macro(
     for origin in produced.origins.iter() {
         proc_origin(out.call, *origin)?;
     }
+    out.exp.origins.reserve(tokens);
     for (token, origin) in produced.tokens.tokens().iter().zip(produced.origins.iter()) {
         out.push(token.kind, produced.tokens.text_of(token), *origin)?;
     }

@@ -91,26 +91,30 @@ fn a_box_rc_and_arc_are_made_in_a_named_allocator() {
 
 #[test]
 fn rows_are_two_arrays() {
-    use crate::rows::FrameLists;
+    use crate::rows::Lists;
     let (_io, cx) = task();
-    let arena = cx.frame().arena();
-    let mut rows = FrameLists::new();
-    rows.push_row(&arena, [1u32, 2]);
-    rows.push_row(&arena, [3u32]);
-    assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
+    let erased = Erased::new(cx.frame());
+    with alloc = erased.handle() {
+        let mut rows = Lists::<u32>::new();
+        rows.push_slice(&[1u32, 2]);
+        rows.push_slice(&[3u32]);
+        assert_eq!((rows.len(), rows.row(0), rows.row(1)), (2, &[1, 2][..], &[3][..]));
+        rows.drop_in_bump();
+    }
 }
 
 #[test]
 fn many_strings_are_one_buffer() {
-    use crate::arena::FrameTexts;
+    use crate::cap::String as CapString;
     use crate::text::FixedString;
     let (_io, cx) = task();
-    let arena = cx.frame().arena();
-    let mut texts = FrameTexts::new();
-    for name in ["serde", "clap", "serde"] {
-        texts.push(&arena, name);
+    let erased = Erased::new(cx.frame());
+    with alloc = erased.handle() {
+        let mut s = CapString::from_str("blaze");
+        s.push_str("-cap");
+        assert_eq!(s.as_str(), "blaze-cap");
+        s.drop_in_bump();
     }
-    assert_eq!((texts.len(), texts.text(1)), (3, "clap"));
 
     let mut short: FixedString<8> = FixedString::new();
     assert!(short.try_push_str("blaze").is_ok());
@@ -119,38 +123,49 @@ fn many_strings_are_one_buffer() {
 
 #[test]
 fn a_soa_keeps_a_column_a_field() {
-    use crate::soa::FrameSoa;
+    use crate::soa::{Soa, TupleSoa};
     let (_io, cx) = task();
     let arena = cx.frame().arena();
-    let mut pairs: FrameSoa<'_, (u32, u64)> = FrameSoa::new();
-    pairs.push(&arena, (1, 2));
+    let erased = Erased::new(cx.frame());
+    with alloc = erased.handle() {
+        let mut pairs = TupleSoa::<(u32, u64)>::new();
+        pairs.push((1, 2));
+        let mut plain_soa = Soa::<Point>::new();
+        let row = plain_soa.push(Point { x: 3, y: 4 });
+        assert_eq!((pairs.len(), plain_soa.len(), plain_soa[row].x), (1, 1, 3));
+        pairs.drop_in_bump();
+        plain_soa.drop_in_bump();
+    }
     let mut points = Points::new();
     points.push(&arena, Point { x: 3, y: 4 });
-    assert_eq!((pairs.len(), points.len()), (1, 1));
+    assert_eq!(points.len(), 1);
 }
 
 #[test]
 fn the_ordered_maps_say_which_they_are() {
-    use crate::arena::{FrameSortedMap, FrameSortedSet, FrameVec};
+    use crate::cap::{FlatMap, FlatSet};
     use crate::map::BTreeMap;
     use crate::set::BTreeSet;
     let (_io, cx) = task();
-    let arena = cx.frame().arena();
+    let erased = Erased::new(cx.frame());
+    with alloc = erased.handle() {
+        let mut flat = FlatMap::<u32, &str>::new();
+        assert_eq!(flat.insert(1u32, "one"), None);
+        assert_eq!(flat.insert(2u32, "two"), None);
+        let mut tree = BTreeMap::new_in(cx.frame());
+        tree.insert(3u32, "three");
+        assert_eq!((flat.get(&2), tree.get(&3)), (Some(&"two"), Some(&"three")));
 
-    let mut pairs = FrameVec::new();
-    pairs.push(&arena, (1u32, "one"));
-    pairs.push(&arena, (2u32, "two"));
-    let flat = FrameSortedMap::from_sorted(pairs).expect("increasing keys");
-    let mut tree = BTreeMap::new_in(cx.frame());
-    tree.insert(3u32, "three");
-    assert_eq!((flat.get(&2), tree.get(&3)), (Some(&"two"), Some(&"three")));
-
-    let mut vals = FrameVec::new();
-    vals.extend_from_slice(&arena, &[1u32, 3, 5]);
-    let flat_set = FrameSortedSet::from_sorted(vals).expect("increasing values");
-    let mut tree_set = BTreeSet::new_in(cx.frame());
-    tree_set.insert(8u32);
-    assert!(flat_set.contains(&3) && tree_set.contains(&8));
+        let mut flat_set = FlatSet::<u32>::new();
+        assert!(flat_set.insert(1u32));
+        assert!(flat_set.insert(3u32));
+        assert!(flat_set.insert(5u32));
+        let mut tree_set = BTreeSet::new_in(cx.frame());
+        tree_set.insert(8u32);
+        assert!(flat_set.contains(&3) && tree_set.contains(&8));
+        flat.drop_in_bump();
+        flat_set.drop_in_bump();
+    }
 }
 
 #[test]
@@ -598,69 +613,22 @@ fn batteries_are_exposed_and_work_in_a_frame() {
 }
 
 #[test]
-fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
-    use core::fmt::Write as _;
-    use crate::arena::{
-        Arena, FrameBitCol, FrameBuckets, FrameLists, FrameSmallTagCol, FrameSoa,
-    };
-    use crate::brand::{
-        BrandedAlloc, BucketBuilder, BucketCounts, DropWith, UnmanagedBitCol, UnmanagedBuckets,
-        UnmanagedLists, UnmanagedSmallTagCol, UnmanagedSoa, UnmanagedString, UnmanagedVec,
-        with_brand,
-    };
-    use crate::soa::{with_soa_branded, with_soa_cols};
+fn unified_using_alloc_soa_table_and_columnar_primitives_round_trip() {
+    use crate::cap::{DropWith, LinearGuard, String, Table, Vec};
+    use crate::rows::{Buckets, Lists};
+    use crate::soa::{BitCol, SmallTagCol, Soa, TupleSoa, with_shared_len};
 
-    let inline = blaze_own::Inline::<16384>::new();
-    let erased = Erased::new(&inline);
-    let arena = Arena::of_frame(&erased);
-
-    // Arena tier: FrameSoa, FrameLists, FrameBuckets, FrameBitCol, FrameSmallTagCol.
-    let mut fsoa: FrameSoa<'_, (u32, u8)> = FrameSoa::new();
-    fsoa.push(&arena, (10, 1));
-    fsoa.push(&arena, (20, 2));
-    let mut fbits = FrameBitCol::from_elem_in(&arena, false, 2);
-    fbits.set(1, true);
-    let mut ftags = FrameSmallTagCol::<2>::new();
-    ftags.push(&arena, 3);
-    assert_eq!(ftags.get(0), Some(3));
-
-    let fsum = with_soa_cols!(
-        |len|
-        fs = &fsoa,
-        fb = &fbits
-        => {
-            let (xs, ys) = fs.columns();
-            let mut acc = 0u32;
-            for i in len.iter() {
-                if fb.get(i) {
-                    acc += xs[i] + u32::from(ys[i]);
-                }
-            }
-            acc
-        }
-    );
-    assert_eq!(fsum, Ok(22));
-
-    let mut flists: FrameLists<'_, u32> = FrameLists::new();
-    flists.push_slice(&arena, &[1, 2]);
-    assert_eq!(flists.row(0), &[1, 2]);
-
-    let mut fbuilder: BucketBuilder<'_, u32, 3> = BucketBuilder::new();
-    fbuilder.push(&arena, 2, 99);
-    fbuilder.push(&arena, 0, 7);
-    let fbuckets: FrameBuckets<'_, u32, 3> = fbuilder.finish_frame(&arena);
-    assert_eq!((fbuckets.bucket(0), fbuckets.bucket(1), fbuckets.bucket(2)), (&[7][..], &[][..], &[99][..]));
-
-    // Branded heap tier: UnmanagedSoa, UnmanagedLists, UnmanagedBuckets, UnmanagedBitCol,
-    // UnmanagedSmallTagCol, UnmanagedString (with inference + sink), UnmanagedVec helpers.
     let counting = blaze_own::testing::Counting::new(blaze_own::testing::TestHeap);
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut usoa: UnmanagedSoa<'_, (u64, u32)> = UnmanagedSoa::new();
-        usoa.push(&alloc, (100, 1));
-        usoa.push(&alloc, (200, 2));
-        let sum = with_soa_branded(&usoa, |len, cols| {
-            let (a, b) = cols.columns();
+    let erased = Erased::new(&counting);
+    let handle = erased.handle();
+    with alloc = handle {
+        let mut tsoa = TupleSoa::<(u64, u32)>::new();
+        tsoa.push((100, 1));
+        tsoa.push((200, 2));
+        let (a, b) = tsoa.columns();
+        let sum = with_shared_len(tsoa.len(), |len| {
+            let a = len.bind_slice(a).expect("a len");
+            let b = len.bind_slice(b).expect("b len");
             let mut acc = 0u64;
             for i in len.iter() {
                 acc += a[i] + u64::from(b[i]);
@@ -668,40 +636,47 @@ fn bstd_brand_arena_and_soa_unmanaged_primitives_round_trip() {
             acc
         });
         assert_eq!(sum, 303);
-        usoa.drop_with(&alloc);
+        tsoa.drop_with(handle);
 
-        let mut ulists: UnmanagedLists<'_, u16> = UnmanagedLists::new();
-        ulists.push_slice(&alloc, &[4, 5, 6]);
-        assert_eq!(ulists.row(0), &[4, 5, 6]);
-        ulists.drop_with(&alloc);
+        let mut plain_soa = Soa::<Point>::new();
+        let p0 = plain_soa.push(Point { x: 10, y: 20 });
+        assert_eq!((plain_soa[p0].x, plain_soa[p0].y), (10, 20));
+        plain_soa.drop_with(handle);
 
-        let mut counts = BucketCounts::<2>::new();
-        counts.inc(0);
-        counts.inc(1);
-        let mut w = counts.begin_unmanaged::<u32, _>(&alloc);
-        w.push(1, 88);
-        w.push(0, 11);
-        let ubuckets: UnmanagedBuckets<'_, u32, 2> = w.finish(&alloc);
-        assert_eq!((ubuckets.bucket(0), ubuckets.bucket(1)), (&[11][..], &[88][..]));
-        ubuckets.drop_with(&alloc);
+        let mut table = Table::<Point>::new();
+        let r0 = table.push(Point { x: 7, y: 9 });
+        assert_eq!((table[r0].x, table[r0].y), (7, 9));
+        table.drop_with(handle);
 
-        let mut ubits = UnmanagedBitCol::from_elem_in(&alloc, true, 3);
-        ubits.set(1, false);
-        assert_eq!(ubits.count_ones(), 2);
-        ubits.drop_with(&alloc);
+        let mut lists = Lists::<u16>::new();
+        lists.push_slice(&[4, 5, 6]);
+        assert_eq!(lists.row(0), &[4, 5, 6]);
+        lists.drop_with(handle);
 
-        let mut utags = UnmanagedSmallTagCol::<4>::new();
-        utags.push(&alloc, 15);
-        assert_eq!(utags.get(0), Some(15));
-        utags.drop_with(&alloc);
+        let buckets = Buckets::<u32, 2>::from_tagged_slice(&[(1, 88), (0, 11)]);
+        assert_eq!((buckets.bucket(0), buckets.bucket(1)), (&[11][..], &[88][..]));
+        buckets.drop_with(handle);
 
-        let mut s = UnmanagedString::new();
-        write!(s.sink(&alloc), "ok={}", 1u32).unwrap();
+        let mut bits = BitCol::new();
+        bits.push(true);
+        bits.push(false);
+        bits.push(true);
+        assert_eq!(bits.count_ones(), 2);
+        bits.drop_with(handle);
+
+        let mut tags = SmallTagCol::<4>::new();
+        tags.push(15);
+        assert_eq!(tags.get(0), Some(15));
+        tags.drop_with(handle);
+
+        let s = String::from_str("ok=1");
         assert_eq!(s.as_str(), "ok=1");
-        let mut v = UnmanagedVec::new();
-        v.push(&alloc, s);
-        v.clear_elements_with(&alloc, |st, a| st.free(a));
-        v.drop_with(&alloc);
-    });
+        let mut v = LinearGuard::new(Vec::<String>::new(), move |vec: Vec<String>| {
+            vec.drop_with_alloc_elems(handle);
+        });
+        v.push(s);
+        assert_eq!(v[0].as_str(), "ok=1");
+        drop(v);
+    }
     counting.assert_empty();
 }

@@ -115,6 +115,8 @@ const ROWS: &[Row] = &[
     Row { name: "item", body: "($t:item) => { $t };", def: Want::Any(AnyWhy::ItemFromInput), call: None },
     // Builtin derives write impls only: `S`.
     Row { name: "derived", body: "() => { #[derive(Debug, Clone)] #[repr(C)] struct S; };", def: Want::Only(&["S"], false), call: None },
+    // Inert `#[blaze::*]` tool attributes (`reflect`, `linear`, `pure`, `layout_free`) write no names.
+    Row { name: "blaze_tool", body: "() => { #[blaze::reflect] #[blaze::linear] struct Token; };", def: Want::Only(&["Token"], false), call: None },
     // A proc macro's derive may write anything.
     Row { name: "serde", body: "() => { #[derive(Serialize)] struct S; };", def: Want::Any(AnyWhy::Derive), call: None },
     // An attribute that is no inert builtin may be an attribute macro.

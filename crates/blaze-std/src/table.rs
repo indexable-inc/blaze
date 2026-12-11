@@ -16,6 +16,12 @@ use core::fmt;
 
 use blaze_own::{AllocFailure, String};
 
+pub use crate::logical_table::{
+    FieldProj, FieldProjMut, LensProj, LensProjMut, RowId, RowIdIter, Table, TableEntries,
+    TableEntriesMut, TableFieldProfile, TableLayoutChoice, TablePushError, TableRows, TableRowsMut,
+    choose_layout_from_pgo,
+};
+
 use crate::ansi::{Color, Segment, Style, char_width, segments, visible_width};
 
 /// Bridge writing `fmt::Write` output into a [`blaze_own::String`] with fallible allocation.
