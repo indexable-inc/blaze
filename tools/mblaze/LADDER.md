@@ -20,25 +20,25 @@ and is then **frozen permanently** once that snapshot compiles cleanly.
      release SHA-256 hashes.
 4. **Zero-dep `verify_chain` (`tools/mblaze/src/verify_chain.c`):** Pure ISO C99 standalone verifier
    with built-in FIPS 180-4 SHA-256 (NIST self-tested on startup, zero external libraries). Builds
-   `mblaze` with 2 C99 compilers, transpiles all verified ladder rungs (**47 targets**), verifies
+   `mblaze` with 2 or 3 C99 compilers, transpiles all verified ladder rungs (**55 targets**), verifies
    100% SHA-256 match and real-crate runtime harness execution, and prints `VERIFIED (SHA-256 match)`.
 
 ## Bottom-Up Crate Ladder
 
 | Rung | Target | Status | Notes |
 | --- | --- | --- | --- |
-| **0** | `tools/mblaze/` Stage-0 + M2 + M3 + Wave D + Wave E + Wave F tests (**20 `.rs` tests**) | **VERIFIED** | 20/20 pass under `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined` + DDC SHA-256 match; Tests 18–20 exercise all 3 wired C99 engines (`const_eval`, `trait_solver`, `mblaze_{intrinsics,atomics}.h`) and run **10 complete unmodified real Blaze crates live**! |
+| **0** | `tools/mblaze/` Stage-0 + M2 + M3 + Wave D/E/F/G tests (**22 `.rs` tests**) | **VERIFIED** | 22/22 pass under `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined` + DDC SHA-256 match; Tests 18–22 exercise all wired C99 engines (`const_eval`, `trait_solver`, `core_prelude`, `workspace`, portable `core::simd`) and run **15 complete unmodified real Blaze crates live**! |
 | **1–3a leaves** | Real unmodified leaf modules across `blaze-mem`, `blaze-own`, `blaze-fixed`, `blaze-format-core`, `parser` (16 `.rs` files) | **VERIFIED** | 16/16 transpile via `--lib` to strict C99 `.o`; `harness_rung1.c` links & passes real `align.rs`, `racy.rs`, `disjoint_ranges.rs`, `xxhash.rs`, `parser/line_break.rs` |
-| **1–3 full crates (Wave E + Wave F!)** | **11 COMPLETE unmodified real Blaze crates**: `crates/blaze-fixed`, `crates/edition`, `crates/blaze-unicode`, `crates/blaze-phf`, `crates/blaze-int`, `crates/rustc_lexer`, `crates/blaze-rng`, `crates/blaze-leb128`, `crates/blaze-memchr`, `crates/blaze-bitflags`, `crates/blaze-sha256` | **11/11 FULL `.o` + 10/10 LIVE RUN** | All 11 compile unmodified via `mblaze --lib` to strict ISO C99 `.o` with 0 warnings; Tests 18 & 20 link & execute **10 complete real crates live under ASan+UBSan** (real Rust lexing, Unicode NFD/width, 128-bit PHF, edition parsing, checked narrowing, SplitMix64, unrolled SWAR LEB128, SWAR `memchr`/`memmem::Finder`, FIPS 180-4 SHA-256 streaming vectors, and `bitflags::iter::IterNames`)! |
-| **1b–3 remaining crates** | Full `blaze-format-core`, `parser`, `blaze-own`, `blaze-mem`, `blaze-zir` | **136/136 LEAN CRATES PARSED** | Next wave wires `workspace.c` + `mono.c` + `drop_match.c` + `core_prelude` across the 59-crate cross-crate graph |
+| **1–3 full crates (Waves E–G!)** | **17 COMPLETE unmodified real Blaze crates**: `blaze-fixed`, `edition`, `blaze-unicode`, `blaze-phf`, `blaze-int`, `rustc_lexer`, `blaze-rng`, `blaze-leb128`, `blaze-memchr`, `blaze-bitflags`, `blaze-sha256`, **`blaze-blake3`**, **`blaze-sha1`**, **`blaze-sfi-verify`**, **`blaze-text-size`**, **`blaze-sniff`**, **`blaze-query`** | **17/17 FULL `.o` + 15/15 LIVE RUN** | All 17 compile unmodified via `mblaze --workspace` / `--lib` to strict ISO C99 `.o` with 0 warnings; Tests 18, 20 & 22 execute **15 complete real crates live under ASan+UBSan** (including full `blaze-blake3` with `core::simd::Simd<u32, 2/4/8/16>`, `blaze-sha1` + HMAC-SHA-1, Lean-4-verified `blaze-sfi-verify`, `blaze-text-size`, and `blaze-sniff`)! |
+| **1b–3 remaining crates** | Spine (`blaze-own`, `blaze-sys`, `blaze-machine`), then `blaze-mem`, `blaze-hash`, `blaze-ids`, `blaze-format-core`, `parser` | **136/136 LEAN CRATES PARSED** | Wave H wires `mono.c` (`MbCapScopeStack` for 205 `using` clauses in `blaze-own`), `extern "rust-call"`, `#[repr(C, packed(4))]`, and `blaze-sys` libc shim bypass |
 | **4** | `crates/blaze-ty` | PLANNED | Type checking & trait solver |
 | **5** | `crates/blaze-air` + `crates/blaze-emit` | PLANNED | AIR lowering & codegen |
 | **6** | `crates/blaze-cas` + lean `blaze-cli` (`blaze-min`) | PLANNED | Exclude `prove`/`repl`/`mcp`/`codemod`/`deploy`; **freeze `mblaze` here** |
-| **7** | Stage-2 == Stage-3 fixpoint + 2/3-family DDC + `verify_chain` | **LIVE (47 TARGETS)** | `tools/mblaze/src/verify_chain.c` verified across 20 tests + 16 leaf `.o` + 11 full real crates |
+| **7** | Stage-2 == Stage-3 fixpoint + 3-family DDC + `verify_chain` | **LIVE (55 TARGETS)** | `tools/mblaze/src/verify_chain.c` verified across 22 tests + 16 leaf `.o` + 17 full real crates |
 
-## Verified Full Unmodified Real Blaze Crates (11/11 `.o`, 10/10 Live ASan+UBSan Execution)
+## Verified Full Unmodified Real Blaze Crates (17/17 `.o`, 15/15 Live ASan+UBSan Execution)
 
-All 11 complete crates below compile directly from unmodified `crates/*/src/lib.rs` with zero edits
+All 17 complete crates below compile directly from unmodified `crates/*/src/lib.rs` with zero edits
 to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion`-clean C99
 `.o` files, and match byte-for-byte SHA-256 in `verify_chain`:
 
@@ -53,6 +53,12 @@ to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconve
 9. **`crates/blaze-memchr/src/lib.rs`** (`--extern blaze_int`, Wave F) — live-tested portable SWAR `ByteChunk`/`ByteMask`, `memchr`, `memchr2`, `memrchr`, `memmem::find`, and `memmem::Finder::new(b"world").find(...)` (with `FnMut` mutable-pointer closure capture)!
 10. **`crates/blaze-sha256/src/lib.rs`** (Wave F) — live-tested FIPS 180-4 SHA-256 portable compression against all 3 NIST vectors (empty, `"abc"`, and multi-chunk 56-byte two-block streaming `Sha256::new().update().update().finish()`)!
 11. **`crates/blaze-bitflags/src/lib.rs`** (Wave F) — live-tested `Flags` trait + generic `blaze_bitflags::iter::IterNames::<Perm>::new(&rw).remaining()` with associated type projection `F::Bits`!
+12. **`crates/blaze-blake3/src/lib.rs`** (`--extern blaze_int`, Wave G) — full 8-file crate including portable ISO C99 `core::simd::Simd<u32, 2/4/8/16>`, `const_eval` `MESSAGE` table, `Rows`/`Lanes`/`Tree`/`Hasher`/`OutputReader`; live-tested official BLAKE3 vectors (`""`, `"abc"`) + 2,500-byte multi-chunk streaming `Hasher`!
+13. **`crates/blaze-sha1/src/lib.rs`** (Wave G) — live-tested FIPS 180-4 SHA-1 (`""`, `"abc"`) + RFC 2202 HMAC-SHA-1!
+14. **`crates/blaze-sfi-verify/src/lib.rs`** (Wave G) — full 2,183-LOC Lean-4-verified AArch64 SFI Binary Verifier; live-tested accepting safe `ADD+RET` and rejecting `SVC #0`!
+15. **`crates/blaze-text-size/src/lib.rs`** (Wave G) — live-tested `TextSize`/`TextRange` arithmetic and `&str[TextRange]` indexing!
+16. **`crates/blaze-sniff/src/lib.rs`** (Wave G) — live-tested PNG magic header dimension extraction (`640x480`) and Rust source sniffing!
+17. **`crates/blaze-query/src/lib.rs`** (Wave G) — full crate strict ISO C99 `.o`!
 
 ## Verified Real Unmodified Blaze Leaf Modules (16/16 `.o`, 5-Module Runtime Harness)
 
@@ -65,14 +71,14 @@ to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconve
   `crates/blaze-fixed/src/{brand,planted}.rs`,
   `crates/blaze-format-core/src/{placed,planted}.rs`.
 
-## Next-Wave Empirical Gap Checklist (Wave G: Workspace Wiring + `blaze-own` / `blaze-mem` / `blaze-format-core` / `parser`)
+## Next-Wave Empirical Gap Checklist (Wave H: Foundation Spine — `blaze-own` / `blaze-sys` / `blaze-mem` / `parser`)
 
-All 3 Wave-F C99 engines (`const_eval.c`, `trait_solver.c`, `mblaze_{intrinsics,atomics}.h`) are wired and proven live. Remaining blockers on the next tier of crates:
+`core_prelude.c`, `workspace.c` (`--workspace` + `--print-graph`), defaulted generics, GATs, transitive/glob `pub use`, and portable `core::simd::Simd<T, N>` are now wired and proven live. Remaining blockers on the foundation spine:
 
 | Crate | Next Concrete Gap | Unlocks |
 | --- | --- | --- |
-| `crates/blaze-own` | `core::panic::Location` prelude type + allocator trait internals + `core::alloc::Allocator` | Full `blaze-own` `.o` (unblocks `blaze-mem`, `parser`, `blaze-hash`) |
-| `crates/blaze-mem` | Depends on full `blaze-own` (`AllocatorClone`, `BumpAlloc`) + `DropWith` | Full `blaze-mem` `.o` |
-| `crates/blaze-format-core` | Transitive `pub use` / glob `pub use foo::*` across `--extern` crates (`ContentId` via `blaze-ids`) | Full `blaze-format-core` `.o` |
-| `crates/parser` | Depends on `blaze-own` (`Shelved`) + wiring `--extern edition, blaze_phf, rustc_lexer, blaze_ids, blaze_mem` (4 of 6 deps already full `.o`!) | Full `crates/parser` `.o` + live `parser::parse(...)`! |
-| Workspace driver | Wire merged `workspace.c`, `mono.c`, `drop_match.c`, `macro_expand.c` for automatic multi-crate Cargo graph builds | Multi-crate `blaze-bootstrap` 59-crate jump |
+| `crates/blaze-own` | Cross-extern `Cast::<u32, usize>::widen` in `indexed_soa.rs`, `extern "rust-call"` fn-trait impls in `boxed.rs`, `#[repr(C, packed(4))]` in `frame_vec.rs`, `cap.rs` 205 `using` clauses (`MbCapScopeStack` / `mono.c`), `Vec`/`ShardLock`/`DynMetadata` | Full `blaze-own` `.o` (unblocks 30+ downstream crates!) |
+| `crates/blaze-sys` | Bypass `macos.rs::mod cold` (93 `#[no_mangle]` libc shims) + map POSIX/macOS syscalls to `mblaze_os_shim.h` + `target_os` cfg gating in `fs_watch.rs` | Full `blaze-sys` `.o` |
+| `crates/blaze-machine` | `NoPlant` cross-module export / const-generic state-table sizing | Full `blaze-machine` `.o` |
+| `crates/blaze-deflate` | Unblocked directly once `blaze-own`'s `Cast` cross-extern path resolves! | Full `blaze-deflate` + `blaze-zstd` `.o` |
+| `crates/blaze-mem`, `blaze-hash`, `blaze-ids`, `blaze-format-core`, `parser` | Unblocked immediately after `blaze-own` + `blaze-sys` | 35+/86 full unmodified real crates! |

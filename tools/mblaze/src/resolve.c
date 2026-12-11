@@ -1,6 +1,7 @@
 #include "resolve.h"
 #include "clone.h"
 #include "const_eval.h"
+#include "core_prelude.h"
 #include "trait_solver.h"
 
 #include <stdlib.h>
@@ -146,6 +147,7 @@ typedef struct MbResolver {
     MbItem *cur_fn;
     MbType *cur_self_ty;
     uint32_t mono_count;
+    uint32_t trait_check_depth;
 
     /* Integrated ISO C99 compile-time const evaluator & trait/auto-deref solver */
     MbConstEnv const_env;
@@ -374,6 +376,11 @@ static bool mb_type_compat(const MbType *expected, const MbType *actual) {
     if (expected->kind == MB_TY_SLICE && actual->kind == MB_TY_SLICE &&
         !expected->is_mut && actual->is_mut) {
         return mb_type_eq(expected->inner, actual->inner);
+    }
+    if (expected->kind == MB_TY_SLICE && actual->kind == MB_TY_REF &&
+        actual->inner != NULL && actual->inner->kind == MB_TY_SLICE &&
+        (!expected->is_mut || actual->inner->is_mut)) {
+        return mb_type_eq(expected->inner, actual->inner->inner);
     }
     if (expected->kind == MB_TY_SLICE && actual->kind == MB_TY_REF &&
         actual->inner != NULL && actual->inner->kind == MB_TY_ARRAY &&
@@ -718,6 +725,8 @@ static bool resolve_mod_path_depth(
             find_enum_tmpl_in(r, from_mod, segs[0]) < 0 &&
             find_fn_tmpl_in(r, from_mod, segs[0]) < 0 &&
             find_const_in(r, from_mod, segs[0]) < 0 &&
+            find_static_in(r, from_mod, segs[0]) < 0 &&
+            find_alias_in(r, from_mod, segs[0]) < 0 &&
             find_child_mod(r, from_mod, segs[0]) < 0) {
             for (u = 0u; u < ms->use_count; u += 1u) {
                 if (ms->uses[u].is_glob && ms->uses[u].seg_count >= 2u) {
@@ -734,10 +743,18 @@ static bool resolve_mod_path_depth(
                                 *out = try_rp;
                                 return true;
                             }
+                            if (find_struct_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                                find_trait_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                                find_alias_in(r, try_rp.mod_id, try_rp.item_name) >= 0) {
+                                *out = try_rp;
+                                return true;
+                            }
                         } else if (find_struct_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
                                    find_enum_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
                                    find_fn_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
                                    find_const_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                                   find_static_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                                   find_alias_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
                                    find_trait_in(r, try_rp.mod_id, try_rp.item_name) >= 0) {
                             *out = try_rp;
                             return true;
@@ -767,8 +784,8 @@ static bool resolve_mod_path_depth(
         idx += 1u;
     }
 
-    /* Follow `pub use` re-exports inside the target module `cur_mod` (when `cur_mod != from_mod`) */
-    if (idx < seg_count && cur_mod != from_mod) {
+    /* Follow `pub use` and `pub use ...::*` re-exports inside target module `cur_mod` */
+    if (idx < seg_count && (cur_mod != from_mod || idx > 0u)) {
         MbModScope *target_ms = get_mod(r, cur_mod);
         size_t u;
         for (u = 0u; u < target_ms->use_count; u += 1u) {
@@ -781,6 +798,39 @@ static bool resolve_mod_path_depth(
                     memcpy(merged + target_ms->uses[u].seg_count, segs + idx + 1u, rem * sizeof(MbStr));
                 }
                 return resolve_mod_path_depth(r, cur_mod, merged, merged_n, depth + 1u, out);
+            }
+        }
+        /* Glob `pub use submod::*;` re-exports inside target module `cur_mod` */
+        if (find_struct_tmpl_in(r, cur_mod, segs[idx]) < 0 &&
+            find_enum_tmpl_in(r, cur_mod, segs[idx]) < 0 &&
+            find_fn_tmpl_in(r, cur_mod, segs[idx]) < 0 &&
+            find_const_in(r, cur_mod, segs[idx]) < 0 &&
+            find_static_in(r, cur_mod, segs[idx]) < 0 &&
+            find_alias_in(r, cur_mod, segs[idx]) < 0 &&
+            find_trait_in(r, cur_mod, segs[idx]) < 0 &&
+            find_child_mod(r, cur_mod, segs[idx]) < 0) {
+            for (u = 0u; u < target_ms->use_count; u += 1u) {
+                if (target_ms->uses[u].is_glob && target_ms->uses[u].seg_count >= 2u) {
+                    size_t prefix_n = target_ms->uses[u].seg_count - 1u;
+                    size_t rem_n = seg_count - idx;
+                    size_t merged_n = prefix_n + rem_n;
+                    MbStr *merged = (MbStr *)mb_arena_alloc_array(r->arena, merged_n, sizeof(MbStr), 8u);
+                    MbResolvedPath try_rp;
+                    memcpy(merged, target_ms->uses[u].segs, prefix_n * sizeof(MbStr));
+                    memcpy(merged + prefix_n, segs + idx, rem_n * sizeof(MbStr));
+                    if (resolve_mod_path_depth(r, cur_mod, merged, merged_n, depth + 1u, &try_rp)) {
+                        if (find_struct_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_enum_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_fn_tmpl_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_const_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_static_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_alias_in(r, try_rp.mod_id, try_rp.item_name) >= 0 ||
+                            find_trait_in(r, try_rp.mod_id, try_rp.item_name) >= 0) {
+                            *out = try_rp;
+                            return true;
+                        }
+                    }
+                }
             }
         }
     }
@@ -912,16 +962,59 @@ static void pop_scope(MbResolver *r) {
 
 /* Forward declarations */
 static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self_ty);
+static MbType *find_copy_from_slice_dst_el(MbResolver *r, const MbExpr *e, MbStr src_name) {
+    size_t i;
+    if (e == NULL) { return NULL; }
+    if (e->kind == MB_EXPR_METHOD_CALL && mb_str_eq_cstr(e->name, "copy_from_slice") && e->arg_count == 1u) {
+        const MbExpr *arg = e->args[0];
+        if (arg->kind == MB_EXPR_UNARY && arg->lhs != NULL) { arg = arg->lhs; }
+        if (arg->kind == MB_EXPR_INDEX && arg->lhs != NULL) { arg = arg->lhs; }
+        if (arg->kind == MB_EXPR_IDENT && mb_str_eq(arg->name, src_name)) {
+            const MbExpr *dst = e->lhs;
+            if (dst->kind == MB_EXPR_INDEX && dst->lhs != NULL) { dst = dst->lhs; }
+            if (dst->kind == MB_EXPR_IDENT) {
+                const MbLocal *dl = find_local(r, dst->name);
+                if (dl != NULL && dl->ty != NULL) {
+                    if (dl->ty->kind == MB_TY_SLICE || dl->ty->kind == MB_TY_ARRAY) {
+                        return dl->ty->inner;
+                    }
+                }
+            }
+        }
+    }
+    if (e->kind == MB_EXPR_BLOCK) {
+        for (i = 0u; i < e->stmt_count; i += 1u) {
+            MbType *t = NULL;
+            if (e->stmts[i]->kind == MB_STMT_EXPR) {
+                t = find_copy_from_slice_dst_el(r, e->stmts[i]->expr, src_name);
+            } else if (e->stmts[i]->kind == MB_STMT_LET) {
+                t = find_copy_from_slice_dst_el(r, e->stmts[i]->init, src_name);
+            }
+            if (t != NULL) { return t; }
+        }
+        return find_copy_from_slice_dst_el(r, e->tail, src_name);
+    }
+    if (e->kind == MB_EXPR_IF || e->kind == MB_EXPR_WHILE || e->kind == MB_EXPR_LOOP || e->kind == MB_EXPR_FOR) {
+        MbType *t = find_copy_from_slice_dst_el(r, e->then_branch, src_name);
+        if (t != NULL) { return t; }
+        return find_copy_from_slice_dst_el(r, e->else_branch, src_name);
+    }
+    return NULL;
+}
+
 static bool expr_uses_ident_in_index(const MbExpr *e, MbStr name) {
     size_t i;
     if (e == NULL) { return false; }
-    if (e->kind == MB_EXPR_INDEX && e->rhs != NULL) {
-        if (e->rhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->name, name)) { return true; }
-        if (e->rhs->kind == MB_EXPR_BINARY &&
-            ((e->rhs->lhs != NULL && e->rhs->lhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->lhs->name, name)) ||
-             (e->rhs->rhs != NULL && e->rhs->rhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->rhs->name, name)))) {
-            return true;
+    if (e->kind == MB_EXPR_INDEX) {
+        if (e->rhs != NULL) {
+            if (e->rhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->name, name)) { return true; }
+            if (e->rhs->kind == MB_EXPR_BINARY &&
+                ((e->rhs->lhs != NULL && e->rhs->lhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->lhs->name, name)) ||
+                 (e->rhs->rhs != NULL && e->rhs->rhs->kind == MB_EXPR_IDENT && mb_str_eq(e->rhs->rhs->name, name)))) {
+                return true;
+            }
         }
+        return expr_uses_ident_in_index(e->lhs, name) || expr_uses_ident_in_index(e->rhs, name);
     }
     if (e->kind == MB_EXPR_BLOCK) {
         for (i = 0u; i < e->stmt_count; i += 1u) {
@@ -949,6 +1042,9 @@ static bool expr_uses_ident_in_index(const MbExpr *e, MbStr name) {
         return expr_uses_ident_in_index(e->cond, name) ||
                expr_uses_ident_in_index(e->then_branch, name) ||
                expr_uses_ident_in_index(e->else_branch, name);
+    }
+    if (e->kind == MB_EXPR_CLOSURE) {
+        return expr_uses_ident_in_index(e->lhs, name);
     }
     if (e->kind == MB_EXPR_MATCH) {
         if (expr_uses_ident_in_index(e->cond, name)) { return true; }
@@ -994,6 +1090,58 @@ static bool collect_mod_items(MbResolver *r, int32_t mod_id, MbItem *const *item
 /* -------------------------------------------------------------------------
  * Demand-driven instantiation of Tuples, Structs, Enums, Functions, Traits
  * ------------------------------------------------------------------------- */
+
+static int32_t ensure_simd_struct(MbResolver *r, MbType *el_ty, size_t lanes, MbSpan sp, MbStr *out_name) {
+    MbStrBuf sb;
+    MbStr name;
+    int32_t existing;
+    MbItem *st;
+    MbFieldDecl *fld;
+
+    if (lanes == 0u) { lanes = 1u; }
+    mb_strbuf_init(&sb);
+    mb_strbuf_push_cstr(&sb, "Simd__");
+    mb_mangle_type_into(&sb, el_ty);
+    mb_strbuf_push_cstr(&sb, "__");
+    mb_strbuf_push_u64(&sb, (uint64_t)lanes);
+    name = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&sb));
+    mb_strbuf_free(&sb);
+    if (out_name != NULL) { *out_name = name; }
+
+    existing = find_concrete_struct(r, name);
+    if (existing >= 0) { return existing; }
+
+    st = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
+    fld = (MbFieldDecl *)mb_arena_alloc(r->arena, sizeof(MbFieldDecl), 8u);
+    fld->name = mb_str_from_cstr("lanes");
+    fld->ty = make_array_ty(r, el_ty, lanes, sp);
+    fld->span = sp;
+    st->kind = MB_ITEM_STRUCT;
+    st->span = sp;
+    st->name = name;
+    st->field_count = 1u;
+    st->fields = fld;
+    if (!rvec_push(&r->structs, &st)) {
+        r_error(r, sp, "out of memory");
+        return -1;
+    }
+    return (int32_t)(r->structs.len - 1u);
+}
+
+static bool is_simd_struct_ty(MbResolver *r, const MbType *ty, MbType **el_out, size_t *lanes_out) {
+    const MbItem *st;
+    if (ty == NULL || ty->kind != MB_TY_NAMED || ty->is_enum_ty || ty->resolved_sym_idx < 0) {
+        return false;
+    }
+    st = get_struct(r, (size_t)ty->resolved_sym_idx);
+    if (st->name.len > 6u && memcmp(st->name.ptr, "Simd__", 6u) == 0 &&
+        st->field_count == 1u && st->fields[0].ty != NULL && st->fields[0].ty->kind == MB_TY_ARRAY) {
+        if (el_out != NULL) { *el_out = st->fields[0].ty->inner; }
+        if (lanes_out != NULL) { *lanes_out = st->fields[0].ty->array_len; }
+        return true;
+    }
+    return false;
+}
 
 static int32_t ensure_tuple_struct(MbResolver *r, MbType *const *elems, size_t count, MbSpan sp, MbStr *out_name) {
     MbStrBuf sb;
@@ -1053,6 +1201,8 @@ static bool check_generic_bounds(
     MbSpan use_span
 );
 
+static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint64_t *out);
+
 static int32_t instantiate_struct(
     MbResolver *r,
     int32_t tmpl_idx,
@@ -1068,6 +1218,50 @@ static int32_t instantiate_struct(
     MbItem *cloned;
     size_t i;
 
+    if (targ_count < tmpl->generic_count) {
+        /* Fill omitted trailing defaulted generic params (e.g. `struct Map<K, V, A = Global>`) */
+        bool all_defaulted = true;
+        MbType **filled = (MbType **)mb_arena_alloc_array(r->arena, tmpl->generic_count, sizeof(MbType *), 8u);
+        for (i = 0u; i < targ_count; i += 1u) {
+            filled[i] = targs[i];
+        }
+        for (i = targ_count; i < tmpl->generic_count; i += 1u) {
+            if (!tmpl->generics[i].is_const && tmpl->generics[i].default_ty != NULL) {
+                MbStr *pnames = (MbStr *)mb_arena_alloc_array(r->arena, i > 0u ? i : 1u, sizeof(MbStr), 8u);
+                MbSubst sub;
+                size_t k;
+                MbType *dt;
+                for (k = 0u; k < i; k += 1u) { pnames[k] = tmpl->generics[k].name; }
+                sub.names = pnames;
+                sub.tys = filled;
+                sub.count = i;
+                dt = mb_clone_type_subst(r->arena, tmpl->generics[i].default_ty, (i > 0u) ? &sub : NULL);
+                if (!resolve_type(r, dt, si->mod_id, NULL)) { return -1; }
+                filled[i] = dt;
+            } else if (tmpl->generics[i].is_const && tmpl->generics[i].default_const_expr != NULL) {
+                uint64_t cv = 0u;
+                MbType *ct = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                if (!eval_const_u64(r, tmpl->generics[i].default_const_expr, si->mod_id, &cv)) {
+                    all_defaulted = false;
+                    break;
+                }
+                ct->kind = MB_TY_CONST_VAL;
+                ct->array_len = cv;
+                ct->span = use_span;
+                ct->resolved_sym_idx = -1;
+                ct->closure_id = -1;
+                ct->dyn_trait_idx = -1;
+                filled[i] = ct;
+            } else {
+                all_defaulted = false;
+                break;
+            }
+        }
+        if (all_defaulted) {
+            targs = filled;
+            targ_count = tmpl->generic_count;
+        }
+    }
     if (targ_count != tmpl->generic_count) {
         r_error_sym(r, use_span, "wrong number of type arguments for struct", si->local_name);
         return -1;
@@ -1266,6 +1460,23 @@ static bool unify_type_pattern(
         return pat->prim == concrete->prim;
     }
 
+    if (pat->kind == MB_TY_NAMED && mb_str_eq_cstr(pat->name, "Simd") && pat->type_arg_count == 2u) {
+        MbType *cel = NULL;
+        size_t cn = 0u;
+        if (is_simd_struct_ty(r, concrete, &cel, &cn)) {
+            MbType *cv = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+            memset(cv, 0, sizeof(*cv));
+            cv->kind = MB_TY_CONST_VAL;
+            cv->prim = MB_PRIM_USIZE;
+            cv->array_len = cn;
+            cv->resolved_sym_idx = -1;
+            cv->closure_id = -1;
+            cv->dyn_trait_idx = -1;
+            return unify_type_pattern(r, pat->type_args[0], cel, gparams, gcount, bindings, pat_mod_id) &&
+                   unify_type_pattern(r, pat->type_args[1], cv, gparams, gcount, bindings, pat_mod_id);
+        }
+    }
+
     if (pat->kind == MB_TY_REF && concrete->kind == MB_TY_REF) {
         if (pat->is_mut && !concrete->is_mut) {
             return false;
@@ -1454,12 +1665,27 @@ static bool is_builtin_marker_trait(MbStr name) {
            mb_str_eq_cstr(name, "AllocatorClone") || mb_str_eq_cstr(name, "StaticAllocator");
 }
 
+static bool check_generic_bounds_opt(
+    MbResolver *r,
+    const MbGenericParam *gparams,
+    size_t gcount,
+    MbType *const *targs,
+    int32_t def_mod_id,
+    MbSpan use_span,
+    bool silent
+);
+
 static bool type_implements_trait(MbResolver *r, MbType *concrete_ty, int32_t trait_idx) {
     size_t i;
+    bool res = false;
     if (trait_idx >= 0 && (size_t)trait_idx < r->traits.len &&
         is_builtin_marker_trait(get_trait(r, (size_t)trait_idx)->local_name)) {
         return true;
     }
+    if (r->trait_check_depth >= 12u) {
+        return false;
+    }
+    r->trait_check_depth += 1u;
     for (i = 0u; i < r->impls.len; i += 1u) {
         MbImplRec *ir = get_impl(r, i);
         MbItem *imp = ir->item;
@@ -1470,7 +1696,8 @@ static bool type_implements_trait(MbResolver *r, MbType *concrete_ty, int32_t tr
             MbType *resolved_target = mb_clone_type_subst(r->arena, imp->impl_target_ty, NULL);
             if (resolve_type(r, resolved_target, ir->mod_id, NULL) &&
                 mb_type_eq(resolved_target, concrete_ty)) {
-                return true;
+                res = true;
+                break;
             }
         } else {
             MbType **bindings = (MbType **)mb_arena_alloc_array(r->arena, imp->generic_count, sizeof(MbType *), 8u);
@@ -1482,13 +1709,15 @@ static bool type_implements_trait(MbResolver *r, MbType *concrete_ty, int32_t tr
                     if (bindings[k] == NULL) { all_bound = false; break; }
                 }
                 if (all_bound &&
-                    check_generic_bounds(r, imp->generics, imp->generic_count, bindings, ir->mod_id, imp->span)) {
-                    return true;
+                    check_generic_bounds_opt(r, imp->generics, imp->generic_count, bindings, ir->mod_id, imp->span, true)) {
+                    res = true;
+                    break;
                 }
             }
         }
     }
-    return false;
+    r->trait_check_depth -= 1u;
+    return res;
 }
 
 static int32_t ensure_dyn_trait(MbResolver *r, int32_t trait_idx) {
@@ -1547,12 +1776,14 @@ static int32_t ensure_dyn_impl(MbResolver *r, int32_t dyn_trait_idx, MbType *con
     return (int32_t)(r->dyn_impls.len - 1u);
 }
 
-/* Resolve associated type `BaseTy::AssocName` or `<BaseTy as Trait>::AssocName` */
-static MbType *resolve_assoc_type(
+/* Resolve associated type `BaseTy::AssocName[<gat_args>]` or `<BaseTy as Trait>::AssocName` */
+static MbType *resolve_assoc_type_gat(
     MbResolver *r,
     MbType *base_ty,
     MbStr opt_trait_name,
     MbStr assoc_name,
+    MbType *const *gat_args,
+    size_t gat_arg_count,
     int32_t mod_id,
     MbSpan sp
 ) {
@@ -1593,7 +1824,8 @@ static MbType *resolve_assoc_type(
         }
         for (j = 0u; j < imp->assoc_type_count; j += 1u) {
             if (mb_str_eq(imp->assoc_types[j].name, assoc_name) && imp->assoc_types[j].ty != NULL) {
-                size_t total_s = imp->generic_count + 1u;
+                size_t gc = (gat_arg_count == imp->assoc_types[j].generic_count) ? gat_arg_count : 0u;
+                size_t total_s = imp->generic_count + gc + 1u;
                 MbStr *snames = (MbStr *)mb_arena_alloc_array(r->arena, total_s, sizeof(MbStr), 8u);
                 MbType **stys = (MbType **)mb_arena_alloc_array(r->arena, total_s, sizeof(MbType *), 8u);
                 MbSubst subst;
@@ -1603,8 +1835,12 @@ static MbType *resolve_assoc_type(
                     snames[k] = imp->generics[k].name;
                     stys[k] = bindings[k];
                 }
-                snames[imp->generic_count] = mb_str_from_cstr("Self");
-                stys[imp->generic_count] = base_ty;
+                for (k = 0u; k < gc; k += 1u) {
+                    snames[imp->generic_count + k] = imp->assoc_types[j].generics[k].name;
+                    stys[imp->generic_count + k] = gat_args[k];
+                }
+                snames[imp->generic_count + gc] = mb_str_from_cstr("Self");
+                stys[imp->generic_count + gc] = base_ty;
                 subst.names = snames;
                 subst.tys = stys;
                 subst.count = total_s;
@@ -1633,13 +1869,25 @@ static MbType *resolve_assoc_type(
     return NULL;
 }
 
-static bool check_generic_bounds(
+static MbType *resolve_assoc_type(
+    MbResolver *r,
+    MbType *base_ty,
+    MbStr opt_trait_name,
+    MbStr assoc_name,
+    int32_t mod_id,
+    MbSpan sp
+) {
+    return resolve_assoc_type_gat(r, base_ty, opt_trait_name, assoc_name, NULL, 0u, mod_id, sp);
+}
+
+static bool check_generic_bounds_opt(
     MbResolver *r,
     const MbGenericParam *gparams,
     size_t gcount,
     MbType *const *targs,
     int32_t def_mod_id,
-    MbSpan use_span
+    MbSpan use_span,
+    bool silent
 ) {
     size_t i;
     for (i = 0u; i < gcount; i += 1u) {
@@ -1661,17 +1909,32 @@ static bool check_generic_bounds(
                     mb_str_eq_cstr(bname, "Eq") || mb_str_eq_cstr(bname, "Debug")) {
                     continue;
                 }
-                r_error_sym(r, gparams[i].bounds[b].span, "unknown trait bound", bname);
+                if (!silent) {
+                    r_error_sym(r, gparams[i].bounds[b].span, "unknown trait bound", bname);
+                }
                 return false;
             }
             if (!type_implements_trait(r, targs[i], ti)) {
-                r_error_sym2(r, use_span, "type", type_canonical_name(r, targs[i]),
-                             "does not implement trait", get_trait(r, (size_t)ti)->local_name);
+                if (!silent) {
+                    r_error_sym2(r, use_span, "type", type_canonical_name(r, targs[i]),
+                                 "does not implement trait", get_trait(r, (size_t)ti)->local_name);
+                }
                 return false;
             }
         }
     }
     return true;
+}
+
+static bool check_generic_bounds(
+    MbResolver *r,
+    const MbGenericParam *gparams,
+    size_t gcount,
+    MbType *const *targs,
+    int32_t def_mod_id,
+    MbSpan use_span
+) {
+    return check_generic_bounds_opt(r, gparams, gcount, targs, def_mod_id, use_span, false);
 }
 
 static int32_t instantiate_free_fn(
@@ -1762,6 +2025,27 @@ static int32_t instantiate_free_fn(
 }
 
 /* Look up or demand-instantiate a method (inherent or trait, including trait default methods) */
+static bool ret_ty_matches_hint(MbResolver *r, const MbType *cand_ret, const MbType *want_ret) {
+    if (cand_ret == NULL || want_ret == NULL) {
+        return true;
+    }
+    if (mb_type_eq(cand_ret, want_ret)) {
+        return true;
+    }
+    if (cand_ret->kind == MB_TY_NAMED && cand_ret->is_enum_ty && cand_ret->resolved_sym_idx >= 0) {
+        const MbItem *en = get_enum(r, (size_t)cand_ret->resolved_sym_idx);
+        if (en->is_result_enum && en->variants[0].tuple_count == 1u &&
+            mb_type_eq(en->variants[0].tuple_tys[0], want_ret)) {
+            return true;
+        }
+        if (en->is_option_enum && en->variants[1].tuple_count == 1u &&
+            mb_type_eq(en->variants[1].tuple_tys[0], want_ret)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static int32_t find_or_instantiate_method(
     MbResolver *r,
     MbType *target_ty,
@@ -1773,9 +2057,38 @@ static int32_t find_or_instantiate_method(
     MbStr c_target = type_canonical_name(r, target_ty);
     MbStr c_mname = mb_mangle_inst_name(r->arena, method_name, method_targs, method_targ_count);
     int32_t existing = find_concrete_method(r, c_target, c_mname);
+    size_t trait_match_count = 0u;
     int pass;
 
-    if (existing >= 0) {
+    /* Count how many trait impls on `target_ty` define `method_name` (e.g. `impl Narrow<u8/u32> for usize`) */
+    {
+        size_t ti;
+        for (ti = 0u; ti < r->impls.len; ti += 1u) {
+            MbImplRec *ir = get_impl(r, ti);
+            MbItem *imp = ir->item;
+            size_t mj;
+            bool has_m = false;
+            if (ir->trait_idx < 0 || imp->generic_count != 0u) {
+                continue;
+            }
+            for (mj = 0u; mj < imp->method_count; mj += 1u) {
+                if (mb_str_eq(imp->methods[mj]->name, method_name)) {
+                    has_m = true;
+                    break;
+                }
+            }
+            if (!has_m) { continue; }
+            {
+                MbType *rt = mb_clone_type_subst(r->arena, imp->impl_target_ty, NULL);
+                if (resolve_type(r, rt, ir->mod_id, NULL) && mb_type_eq(rt, target_ty)) {
+                    trait_match_count += 1u;
+                    if (trait_match_count >= 2u) { break; }
+                }
+            }
+        }
+    }
+
+    if (existing >= 0 && trait_match_count < 2u) {
         return existing;
     }
 
@@ -1814,8 +2127,8 @@ static int32_t find_or_instantiate_method(
                         continue;
                     }
                 }
-                if (!check_generic_bounds(r, imp->generics, imp->generic_count, bindings, ir->mod_id, use_span)) {
-                    return -1;
+                if (!check_generic_bounds_opt(r, imp->generics, imp->generic_count, bindings, ir->mod_id, use_span, true)) {
+                    continue;
                 }
             }
 
@@ -1854,12 +2167,6 @@ static int32_t find_or_instantiate_method(
                 return -1;
             }
 
-            if (r->mono_count >= 4096u) {
-                r_error(r, use_span, "monomorphization limit exceeded");
-                return -1;
-            }
-            r->mono_count += 1u;
-
             /* Build combined substitution: impl generics + method generics + Self -> target_ty */
             {
                 size_t total_s = imp->generic_count + method_targ_count + 1u;
@@ -1869,6 +2176,7 @@ static int32_t find_or_instantiate_method(
                 MbSubst subst;
                 MbItem *cloned;
                 MbFnRec rec;
+                MbStr inst_mname = c_mname;
 
                 for (j = 0u; j < imp->generic_count; j += 1u) {
                     snames[k] = imp->generics[j].name;
@@ -1888,9 +2196,41 @@ static int32_t find_or_instantiate_method(
                 subst.tys = stys;
                 subst.count = k;
 
+                /* Disambiguate overloaded trait methods (e.g. `impl Narrow<u8/u32> for usize`) by return type */
+                if (pass == 1 && trait_match_count >= 2u && found_m->ret_ty != NULL) {
+                    MbType *cand_ret = mb_clone_type_subst(r->arena, found_m->ret_ty, &subst);
+                    MbType *want_ret = (r->cur_fn != NULL) ? r->cur_fn->ret_ty : NULL;
+                    if (!resolve_type(r, cand_ret, method_mod_id, target_ty)) {
+                        continue;
+                    }
+                    if (want_ret != NULL && !ret_ty_matches_hint(r, cand_ret, want_ret)) {
+                        continue;
+                    }
+                    {
+                        MbStrBuf msb;
+                        int32_t ex2;
+                        mb_strbuf_init(&msb);
+                        mb_strbuf_push_str(&msb, c_mname);
+                        mb_strbuf_push_cstr(&msb, "__r__");
+                        mb_mangle_type_into(&msb, cand_ret);
+                        inst_mname = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&msb));
+                        mb_strbuf_free(&msb);
+                        ex2 = find_concrete_method(r, c_target, inst_mname);
+                        if (ex2 >= 0) {
+                            return ex2;
+                        }
+                    }
+                }
+
+                if (r->mono_count >= 4096u) {
+                    r_error(r, use_span, "monomorphization limit exceeded");
+                    return -1;
+                }
+                r->mono_count += 1u;
+
                 cloned = mb_clone_item_subst(r->arena, found_m, &subst);
                 cloned->impl_type = c_target;
-                cloned->name = c_mname;
+                cloned->name = inst_mname;
                 cloned->impl_target_ty = target_ty;
 
                 for (j = 0u; j < cloned->param_count; j += 1u) {
@@ -1944,26 +2284,40 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
     }
     if (e->kind == MB_EXPR_IDENT) {
         int32_t ci = find_const_in(r, mod_id, e->name);
+        if (ci < 0) {
+            MbResolvedPath rp;
+            if (resolve_mod_path(r, mod_id, &e->name, 1u, &rp) && !rp.has_tail) {
+                ci = find_const_in(r, rp.mod_id, rp.item_name);
+            }
+        }
         if (ci < 0) { ci = find_const_in(r, 0, e->name); }
-        if (ci >= 0 && get_const(r, (size_t)ci)->item->has_resolved_const_int) {
-            *out = get_const(r, (size_t)ci)->item->resolved_const_u64;
-            return true;
+        if (ci >= 0) {
+            MbSymItem *cs = get_const(r, (size_t)ci);
+            if (cs->item->has_resolved_const_int) {
+                *out = cs->item->resolved_const_u64;
+                return true;
+            }
+            if (cs->item->const_val != NULL && cs->item->const_val != e) {
+                uint64_t cv = 0u;
+                if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
+                    cs->item->has_resolved_const_int = true;
+                    cs->item->resolved_const_u64 = cv;
+                    *out = cv;
+                    return true;
+                }
+            }
         }
         return false;
     }
     if (e->kind == MB_EXPR_PATH && e->path_seg_count > 0u) {
         MbResolvedPath rp;
         if (resolve_mod_path(r, mod_id, e->path_segs, e->path_seg_count, &rp)) {
+            int32_t ci = -1;
             if (!rp.has_tail) {
-                int32_t ci = find_const_in(r, rp.mod_id, rp.item_name);
-                if (ci >= 0 && get_const(r, (size_t)ci)->item->has_resolved_const_int) {
-                    *out = get_const(r, (size_t)ci)->item->resolved_const_u64;
-                    return true;
-                }
+                ci = find_const_in(r, rp.mod_id, rp.item_name);
             } else {
                 MbStrBuf csb;
                 MbStr comb;
-                int32_t ci;
                 mb_strbuf_init(&csb);
                 mb_strbuf_push_str(&csb, rp.item_name);
                 mb_strbuf_push_cstr(&csb, "__");
@@ -1971,9 +2325,24 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
                 comb = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&csb));
                 mb_strbuf_free(&csb);
                 ci = find_const_in(r, rp.mod_id, comb);
-                if (ci >= 0 && get_const(r, (size_t)ci)->item->has_resolved_const_int) {
-                    *out = get_const(r, (size_t)ci)->item->resolved_const_u64;
+                if (ci < 0) {
+                    ci = find_const_in(r, 0, comb);
+                }
+            }
+            if (ci >= 0) {
+                MbSymItem *cs = get_const(r, (size_t)ci);
+                if (cs->item->has_resolved_const_int) {
+                    *out = cs->item->resolved_const_u64;
                     return true;
+                }
+                if (cs->item->const_val != NULL && cs->item->const_val != e) {
+                    uint64_t cv = 0u;
+                    if (eval_const_u64(r, cs->item->const_val, cs->mod_id, &cv)) {
+                        cs->item->has_resolved_const_int = true;
+                        cs->item->resolved_const_u64 = cv;
+                        *out = cv;
+                        return true;
+                    }
                 }
             }
         }
@@ -2170,6 +2539,15 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
             }
             if (ty->array_len_const.len > 0u) {
                 int32_t ci = find_const_in(r, mod_id, ty->array_len_const);
+                if (ci < 0) {
+                    MbResolvedPath rp;
+                    if (resolve_mod_path(r, mod_id, &ty->array_len_const, 1u, &rp) && !rp.has_tail) {
+                        ci = find_const_in(r, rp.mod_id, rp.item_name);
+                    }
+                }
+                if (ci < 0) { ci = find_const_in(r, r->cur_mod_id, ty->array_len_const); }
+                if (ci < 0) { ci = find_const_in(r, get_mod(r, mod_id)->crate_root_id, ty->array_len_const); }
+                if (ci < 0) { ci = find_const_in(r, get_mod(r, r->cur_mod_id)->crate_root_id, ty->array_len_const); }
                 if (ci < 0) { ci = find_const_in(r, 0, ty->array_len_const); }
                 if (ci >= 0 && !get_const(r, (size_t)ci)->item->has_resolved_const_int) {
                     MbSymItem *cs = get_const(r, (size_t)ci);
@@ -2184,10 +2562,15 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                     return false;
                 }
                 ty->array_len = get_const(r, (size_t)ci)->item->resolved_const_u64;
-            }
-            if (ty->array_len == 0u) {
-                r_error(r, ty->span, "zero-length arrays are not permitted in ISO C99 Stage-0");
-                return false;
+                ty->array_len_const = mb_str_empty();
+            } else if (ty->array_len_expr != NULL) {
+                uint64_t cv = 0u;
+                if (!eval_const_u64(r, ty->array_len_expr, mod_id, &cv)) {
+                    r_error(r, ty->span, "cannot evaluate constant array length expression");
+                    return false;
+                }
+                ty->array_len = cv;
+                ty->array_len_expr = NULL;
             }
             return true;
         case MB_TY_TUPLE: {
@@ -2242,7 +2625,7 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                     *ty = *res;
                     return true;
                 }
-                /* If first segment is a known concrete type (e.g. from monomorphizing `T::Owned`) */
+                /* If first segment is a known concrete type or primitive (e.g. `T::Owned` or GAT `u32::Ptr<T>`) */
                 if (!mb_str_eq_cstr(ty->path_segs[0], "core") &&
                     !mb_str_eq_cstr(ty->path_segs[0], "std") &&
                     !mb_str_eq_cstr(ty->path_segs[0], "crate") &&
@@ -2251,18 +2634,43 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                     !mb_str_eq_cstr(ty->path_segs[0], "fmt") &&
                     find_child_mod(r, mod_id, ty->path_segs[0]) < 0) {
                     MbType *probe = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
-                    probe->kind = MB_TY_NAMED;
-                    probe->name = ty->path_segs[0];
+                    MbPrimKind ppk = MB_PRIM_NONE;
                     probe->span = ty->span;
                     probe->resolved_sym_idx = -1;
                     probe->closure_id = -1;
                     probe->dyn_trait_idx = -1;
-                    if (find_concrete_struct(r, ty->path_segs[0]) >= 0 ||
+                    if (mb_str_eq_cstr(ty->path_segs[0], "u8")) { ppk = MB_PRIM_U8; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "u16")) { ppk = MB_PRIM_U16; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "u32")) { ppk = MB_PRIM_U32; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "u64")) { ppk = MB_PRIM_U64; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "u128")) { ppk = MB_PRIM_U128; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "usize")) { ppk = MB_PRIM_USIZE; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "i8")) { ppk = MB_PRIM_I8; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "i16")) { ppk = MB_PRIM_I16; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "i32")) { ppk = MB_PRIM_I32; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "i64")) { ppk = MB_PRIM_I64; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "i128")) { ppk = MB_PRIM_I128; }
+                    else if (mb_str_eq_cstr(ty->path_segs[0], "isize")) { ppk = MB_PRIM_ISIZE; }
+                    if (ppk != MB_PRIM_NONE) {
+                        probe->kind = MB_TY_PRIM;
+                        probe->prim = ppk;
+                    } else {
+                        probe->kind = MB_TY_NAMED;
+                        probe->name = ty->path_segs[0];
+                    }
+                    if (ppk != MB_PRIM_NONE ||
+                        find_concrete_struct(r, ty->path_segs[0]) >= 0 ||
                         find_concrete_enum(r, ty->path_segs[0]) >= 0 ||
                         find_struct_tmpl_in(r, mod_id, ty->path_segs[0]) >= 0 ||
                         find_struct_tmpl_in(r, 0, ty->path_segs[0]) >= 0) {
-                        if (resolve_type(r, probe, mod_id, self_ty)) {
-                            MbType *res = resolve_assoc_type(r, probe, mb_str_empty(), ty->path_segs[1], mod_id, ty->span);
+                        for (i = 0u; i < ty->type_arg_count; i += 1u) {
+                            if (!resolve_type(r, ty->type_args[i], mod_id, self_ty)) {
+                                return false;
+                            }
+                        }
+                        if (ppk != MB_PRIM_NONE || resolve_type(r, probe, mod_id, self_ty)) {
+                            MbType *res = resolve_assoc_type_gat(r, probe, mb_str_empty(), ty->path_segs[1],
+                                                                 ty->type_args, ty->type_arg_count, mod_id, ty->span);
                             if (res != NULL) {
                                 *ty = *res;
                                 return true;
@@ -2334,12 +2742,30 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                 }
             }
 
-            /* Built-in `core` C99 runtime struct names */
+            /* Built-in `core` C99 runtime struct names (backed by core_prelude.h + mblaze_core.h) */
+            if (mb_str_eq_cstr(item_name, "Simd") && ty->type_arg_count == 2u &&
+                ty->type_args[1]->kind == MB_TY_CONST_VAL) {
+                MbStr sname;
+                int32_t ssi = ensure_simd_struct(r, ty->type_args[0], ty->type_args[1]->array_len, ty->span, &sname);
+                if (ssi < 0) { return false; }
+                ty->kind = MB_TY_NAMED;
+                ty->name = sname;
+                ty->is_enum_ty = false;
+                ty->resolved_sym_idx = ssi;
+                ty->type_args = NULL;
+                ty->type_arg_count = 0u;
+                return true;
+            }
             if (mb_str_eq_cstr(item_name, "Layout") || mb_str_eq_cstr(item_name, "Duration") ||
-                mb_str_eq_cstr(item_name, "Ordering") || mb_str_eq_cstr(item_name, "AtomicU8") ||
-                mb_str_eq_cstr(item_name, "AtomicU32") ||
-                mb_str_eq_cstr(item_name, "AtomicU64") || mb_str_eq_cstr(item_name, "AtomicUsize") ||
-                mb_str_eq_cstr(item_name, "AtomicBool") || mb_str_eq_cstr(item_name, "Chars")) {
+                mb_str_eq_cstr(item_name, "Ordering") || mb_str_eq_cstr(item_name, "Location") ||
+                mb_str_eq_cstr(item_name, "Global") || mb_str_eq_cstr(item_name, "Infallible") ||
+                mb_str_eq_cstr(item_name, "RangeFull") || mb_str_eq_cstr(item_name, "TryFromIntError") ||
+                mb_str_eq_cstr(item_name, "String") || mb_str_eq_cstr(item_name, "Utf8Chunks") ||
+                mb_str_eq_cstr(item_name, "AtomicU8") || mb_str_eq_cstr(item_name, "AtomicU16") ||
+                mb_str_eq_cstr(item_name, "AtomicU32") || mb_str_eq_cstr(item_name, "AtomicU64") ||
+                mb_str_eq_cstr(item_name, "AtomicI32") || mb_str_eq_cstr(item_name, "AtomicI64") ||
+                mb_str_eq_cstr(item_name, "AtomicUsize") || mb_str_eq_cstr(item_name, "AtomicBool") ||
+                mb_str_eq_cstr(item_name, "AtomicPtr") || mb_str_eq_cstr(item_name, "Chars")) {
                 MbStrBuf sb;
                 MbStr mbname;
                 int32_t cs;
@@ -2349,6 +2775,22 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                 mbname = mb_arena_copy_str(r->arena, mb_strbuf_as_str(&sb));
                 mb_strbuf_free(&sb);
                 cs = find_concrete_struct(r, mbname);
+                if (cs >= 0) {
+                    ty->name = mbname;
+                    ty->type_args = NULL;
+                    ty->type_arg_count = 0u;
+                    ty->resolved_sym_idx = cs;
+                    ty->is_enum_ty = false;
+                    return true;
+                }
+            }
+            if (mb_str_eq_cstr(item_name, "Arguments") ||
+                (mb_str_eq_cstr(item_name, "Error") && ty->path_seg_count >= 2u &&
+                 mb_str_eq_cstr(ty->path_segs[ty->path_seg_count - 2u], "fmt"))) {
+                MbStr mbname = mb_str_eq_cstr(item_name, "Arguments")
+                                   ? mb_str_from_cstr("MbFmtArguments")
+                                   : mb_str_from_cstr("MbFmtError");
+                int32_t cs = find_concrete_struct(r, mbname);
                 if (cs >= 0) {
                     ty->name = mbname;
                     ty->type_args = NULL;
@@ -2454,6 +2896,26 @@ static bool resolve_type(MbResolver *r, MbType *ty, int32_t mod_id, MbType *self
                     ty->resolved_sym_idx = idx;
                     ty->is_enum_ty = true;
                     return true;
+                }
+            }
+
+            /* 5. Named const used as a const generic argument (e.g. `Table<MAX_HUFF_TABLE_SIZE>`) */
+            if (ty->type_arg_count == 0u) {
+                int32_t ci = find_const_in(r, target_mod, item_name);
+                if (ci < 0) { ci = find_const_in(r, mod_id, item_name); }
+                if (ci < 0) { ci = find_const_in(r, 0, item_name); }
+                if (ci >= 0) {
+                    MbSymItem *csi = get_const(r, (size_t)ci);
+                    uint64_t cv = 0u;
+                    if (eval_const_u64(r, csi->item->const_val, csi->mod_id, &cv)) {
+                        ty->kind = MB_TY_CONST_VAL;
+                        ty->array_len = cv;
+                        ty->const_is_bool = (csi->item->const_ty != NULL &&
+                                             csi->item->const_ty->kind == MB_TY_PRIM &&
+                                             csi->item->const_ty->prim == MB_PRIM_BOOL);
+                        ty->resolved_sym_idx = -1;
+                        return true;
+                    }
                 }
             }
 
@@ -2783,7 +3245,8 @@ static bool expr_mutates_ident(const MbExpr *e, MbStr name) {
     return false;
 }
 
-static bool synthesize_closure_fn(MbResolver *r, int32_t closure_id, MbType *const *arg_tys, size_t arg_count) {
+static bool synthesize_closure_fn_ret(MbResolver *r, int32_t closure_id, MbType *const *arg_tys,
+                                      size_t arg_count, MbType *ret_hint) {
     MbClosureRec *cl = get_closure(r, (size_t)closure_id);
     MbExpr *ce = cl->expr;
     MbItem *st = get_struct(r, (size_t)cl->struct_idx);
@@ -2823,6 +3286,8 @@ static bool synthesize_closure_fn(MbResolver *r, int32_t closure_id, MbType *con
         if (!resolve_type(r, fn->ret_ty, cl->mod_id, NULL)) {
             return false;
         }
+    } else if (ret_hint != NULL) {
+        fn->ret_ty = ret_hint;
     }
 
     /* Wrapper block holds cloned closure body; captures bind directly to `self->cap` in resolve_fn_body */
@@ -2880,6 +3345,10 @@ static bool synthesize_closure_fn(MbResolver *r, int32_t closure_id, MbType *con
     }
 }
 
+static bool synthesize_closure_fn(MbResolver *r, int32_t closure_id, MbType *const *arg_tys, size_t arg_count) {
+    return synthesize_closure_fn_ret(r, closure_id, arg_tys, arg_count, NULL);
+}
+
 /* -------------------------------------------------------------------------
  * Lvalue mutability, print!, match, patterns, expressions
  * ------------------------------------------------------------------------- */
@@ -2910,7 +3379,8 @@ static bool is_lvalue_mutable(MbResolver *r, const MbExpr *e) {
             }
             return is_lvalue_mutable(r, e->lhs);
         case MB_EXPR_INDEX:
-            if (e->lhs->resolved_ty != NULL && e->lhs->resolved_ty->kind == MB_TY_SLICE) {
+            if (e->lhs->resolved_ty != NULL &&
+                (e->lhs->resolved_ty->kind == MB_TY_SLICE || e->lhs->resolved_ty->kind == MB_TY_REF)) {
                 return e->lhs->resolved_ty->is_mut;
             }
             return is_lvalue_mutable(r, e->lhs);
@@ -2920,6 +3390,21 @@ static bool is_lvalue_mutable(MbResolver *r, const MbExpr *e) {
                 return e->lhs->resolved_ty->is_mut;
             }
             return false;
+        case MB_EXPR_CALL:
+        case MB_EXPR_METHOD_CALL:
+        case MB_EXPR_STRUCT_LIT:
+        case MB_EXPR_ARRAY_LIT:
+        case MB_EXPR_TUPLE:
+        case MB_EXPR_BLOCK:
+        case MB_EXPR_IF:
+        case MB_EXPR_MATCH:
+        case MB_EXPR_CAST:
+        case MB_EXPR_BINARY:
+        case MB_EXPR_INT:
+        case MB_EXPR_BOOL:
+        case MB_EXPR_CHAR:
+        case MB_EXPR_STR:
+            return true;
         default:
             return false;
     }
@@ -3241,8 +3726,12 @@ static bool resolve_pat_rec(
                     }
                     pat->resolved_bind_tys = (MbType **)mb_arena_alloc_array(r->arena, vd->tuple_count, sizeof(MbType *), 8u);
                     for (i = 0u; i < pat->sub_pat_count; i += 1u) {
-                        pat->resolved_bind_tys[i] = vd->tuple_tys[i];
-                        if (!resolve_pat_rec(r, pat->sub_pats[i], vd->tuple_tys[i], do_push, NULL)) {
+                        MbType *sub_ty = (ty->kind == MB_TY_REF && ty->is_mut &&
+                                          vd->tuple_tys[i]->kind != MB_TY_REF)
+                                             ? make_ref_ty(r, vd->tuple_tys[i], true, pat->span)
+                                             : vd->tuple_tys[i];
+                        pat->resolved_bind_tys[i] = sub_ty;
+                        if (!resolve_pat_rec(r, pat->sub_pats[i], sub_ty, do_push, NULL)) {
                             return false;
                         }
                     }
@@ -3318,6 +3807,44 @@ static bool is_untyped_int_expr(const MbExpr *e) {
         return is_untyped_int_expr(e->tail);
     }
     return false;
+}
+
+static bool is_untyped_int_array_expr(const MbExpr *e) {
+    size_t i;
+    if (e == NULL || e->kind != MB_EXPR_ARRAY_LIT) { return false; }
+    if (e->is_array_repeat) {
+        return is_untyped_int_expr(e->lhs) || is_untyped_int_array_expr(e->lhs);
+    }
+    if (e->elem_count == 0u) { return false; }
+    for (i = 0u; i < e->elem_count; i += 1u) {
+        if (!is_untyped_int_expr(e->elems[i]) && !is_untyped_int_array_expr(e->elems[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void retype_untyped_int_expr(MbExpr *e, MbType *ty);
+
+static void retype_untyped_int_array_expr(MbExpr *e, MbType *arr_ty) {
+    size_t i;
+    if (e == NULL || arr_ty == NULL || e->kind != MB_EXPR_ARRAY_LIT || arr_ty->kind != MB_TY_ARRAY) { return; }
+    e->resolved_ty = arr_ty;
+    if (e->is_array_repeat) {
+        if (arr_ty->inner->kind == MB_TY_ARRAY) {
+            retype_untyped_int_array_expr(e->lhs, arr_ty->inner);
+        } else {
+            retype_untyped_int_expr(e->lhs, arr_ty->inner);
+        }
+    } else {
+        for (i = 0u; i < e->elem_count; i += 1u) {
+            if (arr_ty->inner->kind == MB_TY_ARRAY) {
+                retype_untyped_int_array_expr(e->elems[i], arr_ty->inner);
+            } else {
+                retype_untyped_int_expr(e->elems[i], arr_ty->inner);
+            }
+        }
+    }
 }
 
 static void retype_untyped_int_expr(MbExpr *e, MbType *ty) {
@@ -3616,6 +4143,29 @@ static MbType *resolve_enum_ctor_call(
     return e->resolved_ty;
 }
 
+static bool expr_needs_simd_hint(MbResolver *r, const MbExpr *e) {
+    if (e == NULL) { return false; }
+    if (e->kind == MB_EXPR_CALL && e->callee != NULL && e->callee->kind == MB_EXPR_PATH &&
+        e->callee->path_seg_count >= 2u &&
+        mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 2u], "Simd") &&
+        mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 1u], "splat")) {
+        return true;
+    }
+    if (e->kind == MB_EXPR_METHOD_CALL && mb_str_eq_cstr(e->name, "map") && e->arg_count == 1u &&
+        e->args[0] != NULL && e->args[0]->kind == MB_EXPR_PATH && e->args[0]->path_seg_count >= 2u &&
+        mb_str_eq_cstr(e->args[0]->path_segs[e->args[0]->path_seg_count - 2u], "Simd") &&
+        mb_str_eq_cstr(e->args[0]->path_segs[e->args[0]->path_seg_count - 1u], "splat")) {
+        return true;
+    }
+    if (e->kind == MB_EXPR_IDENT) {
+        const MbLocal *loc = find_local(r, e->name);
+        if (loc != NULL && loc->untyped_int_let != NULL && is_simd_struct_ty(r, loc->ty, NULL, NULL)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static MbType *resolve_fn_tmpl_call(
     MbResolver *r,
     MbExpr *e,
@@ -3655,59 +4205,90 @@ static MbType *resolve_fn_tmpl_call(
                 (void)unify_type_pattern(r, tmpl->ret_ty, expected,
                                          tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
             }
-            for (i = 0u; i < e->arg_count; i += 1u) {
-                MbType *at = resolve_expr(r, e->args[i], NULL);
-                if (at == NULL) {
-                    return NULL;
-                }
-                if (at->closure_id >= 0 && tmpl->params[i].ty != NULL &&
-                    tmpl->params[i].ty->kind == MB_TY_IMPL_TRAIT && tmpl->params[i].ty->is_fn_trait) {
-                    MbType **c_args = NULL;
-                    size_t k;
-                    if (tmpl->params[i].ty->type_arg_count > 0u) {
-                        c_args = (MbType **)mb_arena_alloc_array(r->arena, tmpl->params[i].ty->type_arg_count, sizeof(MbType *), 8u);
-                        for (k = 0u; k < tmpl->params[i].ty->type_arg_count; k += 1u) {
-                            MbSubst cur_sub;
+            {
+                int ap;
+                bool *resolved_arg = (bool *)mb_arena_alloc_array(r->arena, e->arg_count > 0u ? e->arg_count : 1u, sizeof(bool), 1u);
+                for (ap = 0; ap < 2; ap += 1) {
+                    for (i = 0u; i < e->arg_count; i += 1u) {
+                        MbType *arg_hint = NULL;
+                        MbType *at;
+                        if (resolved_arg[i]) { continue; }
+                        if (ap == 0 && expr_needs_simd_hint(r, e->args[i])) { continue; }
+                        if (ap == 1 && tmpl->params[i].ty != NULL) {
                             MbStr *gnames = (MbStr *)mb_arena_alloc_array(r->arena, tmpl->generic_count, sizeof(MbStr), 8u);
-                            size_t g;
-                            for (g = 0u; g < tmpl->generic_count; g += 1u) { gnames[g] = tmpl->generics[g].name; }
-                            cur_sub.names = gnames;
-                            cur_sub.tys = targs;
-                            cur_sub.count = tmpl->generic_count;
-                            c_args[k] = mb_clone_type_subst(r->arena, tmpl->params[i].ty->type_args[k], &cur_sub);
-                            if (!resolve_type(r, c_args[k], fsi->mod_id, NULL)) { return NULL; }
-                        }
-                    }
-                    if (!synthesize_closure_fn(r, at->closure_id, c_args, tmpl->params[i].ty->type_arg_count)) {
-                        return NULL;
-                    }
-                    {
-                        MbType *cret = get_fn(r, (size_t)get_closure(r, (size_t)at->closure_id)->fn_idx)->item->ret_ty;
-                        if (tmpl->params[i].ty->inner != NULL) {
-                            (void)unify_type_pattern(r, tmpl->params[i].ty->inner, cret,
-                                                     tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
-                        }
-                        for (k = 0u; k < tmpl->generic_count; k += 1u) {
-                            if (mb_str_eq(tmpl->generics[k].name, tmpl->params[i].ty->name)) {
-                                targs[k] = at;
+                            MbType **gtys = (MbType **)mb_arena_alloc_array(r->arena, tmpl->generic_count, sizeof(MbType *), 8u);
+                            size_t gc = 0u, g;
+                            for (g = 0u; g < tmpl->generic_count; g += 1u) {
+                                if (targs[g] != NULL) {
+                                    gnames[gc] = tmpl->generics[g].name;
+                                    gtys[gc] = targs[g];
+                                    gc += 1u;
+                                }
+                            }
+                            if (gc == tmpl->generic_count) {
+                                MbSubst cur_sub;
+                                cur_sub.names = gnames;
+                                cur_sub.tys = gtys;
+                                cur_sub.count = gc;
+                                arg_hint = mb_clone_type_subst(r->arena, tmpl->params[i].ty, &cur_sub);
+                                if (!resolve_type(r, arg_hint, fsi->mod_id, NULL)) { arg_hint = NULL; }
                             }
                         }
-                    }
-                } else if (at->kind == MB_TY_FN_PTR && tmpl->params[i].ty != NULL &&
-                           tmpl->params[i].ty->kind == MB_TY_IMPL_TRAIT && tmpl->params[i].ty->is_fn_trait) {
-                    size_t k;
-                    if (tmpl->params[i].ty->inner != NULL && at->inner != NULL) {
-                        (void)unify_type_pattern(r, tmpl->params[i].ty->inner, at->inner,
-                                                 tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
-                    }
-                    for (k = 0u; k < tmpl->generic_count; k += 1u) {
-                        if (mb_str_eq(tmpl->generics[k].name, tmpl->params[i].ty->name)) {
-                            targs[k] = at;
+                        at = resolve_expr(r, e->args[i], arg_hint);
+                        if (at == NULL) {
+                            return NULL;
+                        }
+                        resolved_arg[i] = true;
+                        if (at->closure_id >= 0 && tmpl->params[i].ty != NULL &&
+                            tmpl->params[i].ty->kind == MB_TY_IMPL_TRAIT && tmpl->params[i].ty->is_fn_trait) {
+                            MbType **c_args = NULL;
+                            size_t k;
+                            if (tmpl->params[i].ty->type_arg_count > 0u) {
+                                c_args = (MbType **)mb_arena_alloc_array(r->arena, tmpl->params[i].ty->type_arg_count, sizeof(MbType *), 8u);
+                                for (k = 0u; k < tmpl->params[i].ty->type_arg_count; k += 1u) {
+                                    MbSubst cur_sub;
+                                    MbStr *gnames = (MbStr *)mb_arena_alloc_array(r->arena, tmpl->generic_count, sizeof(MbStr), 8u);
+                                    size_t g;
+                                    for (g = 0u; g < tmpl->generic_count; g += 1u) { gnames[g] = tmpl->generics[g].name; }
+                                    cur_sub.names = gnames;
+                                    cur_sub.tys = targs;
+                                    cur_sub.count = tmpl->generic_count;
+                                    c_args[k] = mb_clone_type_subst(r->arena, tmpl->params[i].ty->type_args[k], &cur_sub);
+                                    if (!resolve_type(r, c_args[k], fsi->mod_id, NULL)) { return NULL; }
+                                }
+                            }
+                            if (!synthesize_closure_fn(r, at->closure_id, c_args, tmpl->params[i].ty->type_arg_count)) {
+                                return NULL;
+                            }
+                            {
+                                MbType *cret = get_fn(r, (size_t)get_closure(r, (size_t)at->closure_id)->fn_idx)->item->ret_ty;
+                                if (tmpl->params[i].ty->inner != NULL) {
+                                    (void)unify_type_pattern(r, tmpl->params[i].ty->inner, cret,
+                                                             tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
+                                }
+                                for (k = 0u; k < tmpl->generic_count; k += 1u) {
+                                    if (mb_str_eq(tmpl->generics[k].name, tmpl->params[i].ty->name)) {
+                                        targs[k] = at;
+                                    }
+                                }
+                            }
+                        } else if (at->kind == MB_TY_FN_PTR && tmpl->params[i].ty != NULL &&
+                                   tmpl->params[i].ty->kind == MB_TY_IMPL_TRAIT && tmpl->params[i].ty->is_fn_trait) {
+                            size_t k;
+                            if (tmpl->params[i].ty->inner != NULL && at->inner != NULL) {
+                                (void)unify_type_pattern(r, tmpl->params[i].ty->inner, at->inner,
+                                                         tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
+                            }
+                            for (k = 0u; k < tmpl->generic_count; k += 1u) {
+                                if (mb_str_eq(tmpl->generics[k].name, tmpl->params[i].ty->name)) {
+                                    targs[k] = at;
+                                }
+                            }
+                        } else {
+                            (void)unify_type_pattern(r, tmpl->params[i].ty, at,
+                                                     tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
                         }
                     }
-                } else {
-                    (void)unify_type_pattern(r, tmpl->params[i].ty, at,
-                                             tmpl->generics, tmpl->generic_count, targs, fsi->mod_id);
                 }
             }
             for (i = 0u; i < tmpl->generic_count; i += 1u) {
@@ -3909,6 +4490,43 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         loc->uninit_let->init->resolved_variant_idx = vi;
                         loc->uninit_let->init->resolved_ty = expected;
                         loc->uninit_let = NULL;
+                    }
+                }
+                if (loc->untyped_int_let != NULL && loc->ty != NULL && is_simd_struct_ty(r, loc->ty, NULL, NULL) &&
+                    expected != NULL && is_simd_struct_ty(r, expected, NULL, NULL)) {
+                    MbType *sel = NULL;
+                    size_t sn = 0u;
+                    if (is_simd_struct_ty(r, expected, &sel, &sn)) {
+                        MbExpr *ini = loc->untyped_int_let->init;
+                        loc->ty = expected;
+                        loc->untyped_int_let->resolved_ty = expected;
+                        ini->resolved_ty = expected;
+                        ini->resolved_struct_idx = expected->resolved_sym_idx;
+                        ini->resolved_array_len = sn;
+                        if (ini->rt_method == MB_RT_SIMD_SPLAT && ini->arg_count == 1u) {
+                            retype_untyped_int_expr(ini->args[0], sel);
+                        } else if (ini->rt_method == MB_RT_SIMD_FROM_ARRAY && ini->arg_count == 1u &&
+                                   ini->args[0]->rt_method == MB_RT_ARRAY_FROM_FN) {
+                            ini->args[0]->resolved_array_len = sn;
+                            ini->args[0]->resolved_ty = make_array_ty(r, sel, sn, ini->args[0]->span);
+                        }
+                        loc->untyped_int_let = NULL;
+                    }
+                }
+                if (loc->untyped_int_let != NULL && loc->ty != NULL && loc->ty->kind == MB_TY_ARRAY &&
+                    expected != NULL) {
+                    MbType *want_el = NULL;
+                    if (expected->kind == MB_TY_ARRAY && expected->array_len == loc->ty->array_len) {
+                        want_el = expected->inner;
+                    } else if (expected->kind == MB_TY_SLICE) {
+                        want_el = expected->inner;
+                    }
+                    if (want_el != NULL) {
+                        MbType *new_arr = make_array_ty(r, want_el, loc->ty->array_len, loc->ty->span);
+                        loc->ty = new_arr;
+                        loc->untyped_int_let->resolved_ty = new_arr;
+                        retype_untyped_int_array_expr(loc->untyped_int_let->init, new_arr);
+                        loc->untyped_int_let = NULL;
                     }
                 }
                 if (loc->untyped_int_let != NULL && expected != NULL &&
@@ -4113,6 +4731,100 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                 }
+                if (e->path_seg_count >= 2u &&
+                    mb_str_eq_cstr(e->path_segs[e->path_seg_count - 2u], "Simd") &&
+                    (mb_str_eq_cstr(e->path_segs[e->path_seg_count - 1u], "from_array") ||
+                     mb_str_eq_cstr(e->path_segs[e->path_seg_count - 1u], "to_array") ||
+                     mb_str_eq_cstr(e->path_segs[e->path_seg_count - 1u], "splat"))) {
+                    MbStr mname = e->path_segs[e->path_seg_count - 1u];
+                    MbExpr *ident = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbExpr *body = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbParam *cp = (MbParam *)mb_arena_alloc(r->arena, sizeof(MbParam), 8u);
+                    memset(ident, 0, sizeof(*ident));
+                    ident->kind = MB_EXPR_IDENT;
+                    ident->span = e->span;
+                    ident->name = mb_str_from_cstr("__mb_x");
+                    ident->resolved_fn_idx = -1;
+                    ident->resolved_alt_fn_idx = -1;
+                    ident->resolved_struct_idx = -1;
+                    ident->resolved_enum_idx = -1;
+                    ident->resolved_closure_call_id = -1;
+                    memset(body, 0, sizeof(*body));
+                    body->span = e->span;
+                    body->resolved_fn_idx = -1;
+                    body->resolved_alt_fn_idx = -1;
+                    body->resolved_struct_idx = -1;
+                    body->resolved_enum_idx = -1;
+                    body->resolved_closure_call_id = -1;
+                    if (mb_str_eq_cstr(mname, "to_array")) {
+                        body->kind = MB_EXPR_METHOD_CALL;
+                        body->lhs = ident;
+                        body->name = mname;
+                    } else {
+                        MbExpr *cal = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                        MbStr *segs = (MbStr *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbStr), 8u);
+                        MbExpr **args1 = (MbExpr **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbExpr *), 8u);
+                        memset(cal, 0, sizeof(*cal));
+                        cal->kind = MB_EXPR_PATH;
+                        cal->span = e->span;
+                        segs[0] = mb_str_from_cstr("Simd");
+                        segs[1] = mname;
+                        cal->path_segs = segs;
+                        cal->path_seg_count = 2u;
+                        cal->resolved_fn_idx = -1;
+                        cal->resolved_alt_fn_idx = -1;
+                        cal->resolved_struct_idx = -1;
+                        cal->resolved_enum_idx = -1;
+                        cal->resolved_closure_call_id = -1;
+                        args1[0] = ident;
+                        body->kind = MB_EXPR_CALL;
+                        body->callee = cal;
+                        body->args = args1;
+                        body->arg_count = 1u;
+                    }
+                    memset(cp, 0, sizeof(*cp));
+                    cp->name = mb_str_from_cstr("__mb_x");
+                    cp->span = e->span;
+                    e->kind = MB_EXPR_CLOSURE;
+                    e->closure_params = cp;
+                    e->closure_param_count = 1u;
+                    e->lhs = body;
+                    return resolve_expr(r, e, expected);
+                }
+                if (e->path_seg_count >= 2u &&
+                    mb_str_eq_cstr(e->path_segs[e->path_seg_count - 2u], "str") &&
+                    mb_str_eq_cstr(e->path_segs[e->path_seg_count - 1u], "len")) {
+                    MbExpr *ident = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbExpr *mcall = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbParam *cp = (MbParam *)mb_arena_alloc(r->arena, sizeof(MbParam), 8u);
+                    memset(ident, 0, sizeof(*ident));
+                    ident->kind = MB_EXPR_IDENT;
+                    ident->span = e->span;
+                    ident->name = mb_str_from_cstr("__mb_s");
+                    ident->resolved_fn_idx = -1;
+                    ident->resolved_alt_fn_idx = -1;
+                    ident->resolved_struct_idx = -1;
+                    ident->resolved_enum_idx = -1;
+                    ident->resolved_closure_call_id = -1;
+                    memset(mcall, 0, sizeof(*mcall));
+                    mcall->kind = MB_EXPR_METHOD_CALL;
+                    mcall->span = e->span;
+                    mcall->lhs = ident;
+                    mcall->name = mb_str_from_cstr("len");
+                    mcall->resolved_fn_idx = -1;
+                    mcall->resolved_alt_fn_idx = -1;
+                    mcall->resolved_struct_idx = -1;
+                    mcall->resolved_enum_idx = -1;
+                    mcall->resolved_closure_call_id = -1;
+                    memset(cp, 0, sizeof(*cp));
+                    cp->name = mb_str_from_cstr("__mb_s");
+                    cp->span = e->span;
+                    e->kind = MB_EXPR_CLOSURE;
+                    e->closure_params = cp;
+                    e->closure_param_count = 1u;
+                    e->lhs = mcall;
+                    return resolve_expr(r, e, expected);
+                }
                 r_error_sym(r, e->span, "unresolved value path", rp.item_name);
                 return NULL;
             }
@@ -4314,6 +5026,66 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                 }
 
+                if (mb_str_eq_cstr(rp.item_name, "Simd") &&
+                    (mb_str_eq_cstr(rp.tail_name, "from_array") ||
+                     mb_str_eq_cstr(rp.tail_name, "to_array") ||
+                     mb_str_eq_cstr(rp.tail_name, "splat"))) {
+                    MbStr mname = rp.tail_name;
+                    MbExpr *ident = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbExpr *body = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                    MbParam *cp = (MbParam *)mb_arena_alloc(r->arena, sizeof(MbParam), 8u);
+                    memset(ident, 0, sizeof(*ident));
+                    ident->kind = MB_EXPR_IDENT;
+                    ident->span = e->span;
+                    ident->name = mb_str_from_cstr("__mb_x");
+                    ident->resolved_fn_idx = -1;
+                    ident->resolved_alt_fn_idx = -1;
+                    ident->resolved_struct_idx = -1;
+                    ident->resolved_enum_idx = -1;
+                    ident->resolved_closure_call_id = -1;
+                    memset(body, 0, sizeof(*body));
+                    body->span = e->span;
+                    body->resolved_fn_idx = -1;
+                    body->resolved_alt_fn_idx = -1;
+                    body->resolved_struct_idx = -1;
+                    body->resolved_enum_idx = -1;
+                    body->resolved_closure_call_id = -1;
+                    if (mb_str_eq_cstr(mname, "to_array")) {
+                        body->kind = MB_EXPR_METHOD_CALL;
+                        body->lhs = ident;
+                        body->name = mname;
+                    } else {
+                        MbExpr *cal = (MbExpr *)mb_arena_alloc(r->arena, sizeof(MbExpr), 8u);
+                        MbStr *segs = (MbStr *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbStr), 8u);
+                        MbExpr **args1 = (MbExpr **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbExpr *), 8u);
+                        memset(cal, 0, sizeof(*cal));
+                        cal->kind = MB_EXPR_PATH;
+                        cal->span = e->span;
+                        segs[0] = mb_str_from_cstr("Simd");
+                        segs[1] = mname;
+                        cal->path_segs = segs;
+                        cal->path_seg_count = 2u;
+                        cal->resolved_fn_idx = -1;
+                        cal->resolved_alt_fn_idx = -1;
+                        cal->resolved_struct_idx = -1;
+                        cal->resolved_enum_idx = -1;
+                        cal->resolved_closure_call_id = -1;
+                        args1[0] = ident;
+                        body->kind = MB_EXPR_CALL;
+                        body->callee = cal;
+                        body->args = args1;
+                        body->arg_count = 1u;
+                    }
+                    memset(cp, 0, sizeof(*cp));
+                    cp->name = mb_str_from_cstr("__mb_x");
+                    cp->span = e->span;
+                    e->kind = MB_EXPR_CLOSURE;
+                    e->closure_params = cp;
+                    e->closure_param_count = 1u;
+                    e->lhs = body;
+                    return resolve_expr(r, e, expected);
+                }
+
                 r_error_sym2(r, e->span, "unresolved path", rp.item_name, "::", rp.tail_name);
             return NULL;
         }
@@ -4413,7 +5185,7 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                 return lt;
             }
             if (e->lhs->kind == MB_EXPR_INT && e->lhs->int_suffix == MB_PRIM_NONE &&
-                e->rhs->kind != MB_EXPR_INT) {
+                !(e->rhs->kind == MB_EXPR_INT && e->rhs->int_suffix == MB_PRIM_NONE)) {
                 rt = resolve_expr(r, e->rhs, ep_hint);
                 lt = resolve_expr(r, e->lhs, rt);
             } else {
@@ -4492,8 +5264,13 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     return NULL;
                 }
                 if (!mb_type_eq(en->variants[err_vi].tuple_tys[0], ret_en->variants[ret_err_vi].tuple_tys[0])) {
-                    r_error(r, e->span, "'?' error type does not match enclosing function Result error type");
-                    return NULL;
+                    const MbType *src_e = en->variants[err_vi].tuple_tys[0];
+                    const MbType *dst_e = ret_en->variants[ret_err_vi].tuple_tys[0];
+                    if (!(src_e->kind == MB_TY_PRIM && src_e->prim == MB_PRIM_UNIT &&
+                          dst_e->kind == MB_TY_NAMED && mb_str_eq_cstr(dst_e->name, "MbTryFromIntError"))) {
+                        r_error(r, e->span, "'?' error type does not match enclosing function Result error type");
+                        return NULL;
+                    }
                 }
                 e->is_try_option = false;
                 e->resolved_enum_idx = lt->resolved_sym_idx;
@@ -4632,7 +5409,13 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                 return ot;
             }
             if (e->un_op == MB_UN_DEREF) {
-                MbType *ot = resolve_expr(r, e->lhs, NULL);
+                MbType *inner_exp = NULL;
+                MbType *ot;
+                if (expected != NULL && expected->kind == MB_TY_ARRAY &&
+                    e->lhs != NULL && e->lhs->kind == MB_EXPR_BYTE_STR) {
+                    inner_exp = make_ref_ty(r, expected, false, e->span);
+                }
+                ot = resolve_expr(r, e->lhs, inner_exp);
                 if (ot == NULL) { return NULL; }
                 if (ot->kind == MB_TY_SLICE) {
                     /* Unsized slice deref (`*slice` / `*b"..."`) keeps slice representation for `==` */
@@ -4748,6 +5531,34 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
                     return e->resolved_ty;
                 }
+                if (e->bin_op == MB_BIN_ASSIGN && e->lhs->kind == MB_EXPR_INDEX &&
+                    e->lhs->lhs != NULL && e->lhs->lhs->kind == MB_EXPR_IDENT &&
+                    e->lhs->rhs != NULL && e->lhs->rhs->kind != MB_EXPR_RANGE) {
+                    MbLocal *ml = find_local_mut(r, e->lhs->lhs->name);
+                    if (ml != NULL && ml->untyped_int_let != NULL && ml->ty != NULL && ml->ty->kind == MB_TY_ARRAY) {
+                        rt = resolve_expr(r, e->rhs, NULL);
+                        if (rt == NULL) { return NULL; }
+                        if (!is_untyped_int_expr(e->rhs)) {
+                            MbType *new_arr = make_array_ty(r, rt, ml->ty->array_len, ml->ty->span);
+                            ml->ty = new_arr;
+                            ml->untyped_int_let->resolved_ty = new_arr;
+                            retype_untyped_int_array_expr(ml->untyped_int_let->init, new_arr);
+                            ml->untyped_int_let = NULL;
+                        }
+                        lt = resolve_expr(r, e->lhs, NULL);
+                        if (lt == NULL) { return NULL; }
+                        if (!is_lvalue_mutable(r, e->lhs)) {
+                            r_error(r, e->span, "cannot assign to immutable variable or place");
+                            return NULL;
+                        }
+                        if (!mb_type_compat(lt, rt)) {
+                            r_error(r, e->span, "assignment type mismatch");
+                            return NULL;
+                        }
+                        e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                        return e->resolved_ty;
+                    }
+                }
                 if (e->bin_op == MB_BIN_ASSIGN && e->lhs->kind == MB_EXPR_IDENT) {
                     MbLocal *ml = find_local_mut(r, e->lhs->name);
                     if (ml != NULL && ml->uninit_let != NULL) {
@@ -4809,7 +5620,11 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                 } else {
                     if (e->bin_op > MB_BIN_ASSIGN &&
-                        (lt->kind != MB_TY_PRIM || (!mb_prim_is_int(lt->prim) && !mb_prim_is_float(lt->prim)))) {
+                        (lt->kind != MB_TY_PRIM ||
+                         (!mb_prim_is_int(lt->prim) && !mb_prim_is_float(lt->prim) &&
+                          !(lt->prim == MB_PRIM_BOOL &&
+                            (e->bin_op == MB_BIN_BIT_AND_ASSIGN || e->bin_op == MB_BIN_BIT_OR_ASSIGN ||
+                             e->bin_op == MB_BIN_BIT_XOR_ASSIGN))))) {
                         r_error(r, e->span, "compound assignment requires numeric operand");
                         return NULL;
                     }
@@ -4873,9 +5688,18 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     lt = resolve_expr(r, e->lhs, rt);
                 } else {
                     lt = resolve_expr(r, e->lhs, expected);
-                    rt = resolve_expr(r, e->rhs, (e->bin_op == MB_BIN_SHL || e->bin_op == MB_BIN_SHR) ? NULL : lt);
+                    if (lt == NULL) { return NULL; }
+                    rt = resolve_expr(r, e->rhs,
+                                      ((e->bin_op == MB_BIN_SHL || e->bin_op == MB_BIN_SHR) &&
+                                       !is_simd_struct_ty(r, lt, NULL, NULL))
+                                          ? NULL
+                                          : lt);
                 }
                 if (lt == NULL || rt == NULL) { return NULL; }
+                if (is_simd_struct_ty(r, lt, NULL, NULL) && mb_type_eq(lt, rt)) {
+                    e->resolved_ty = lt;
+                    return lt;
+                }
                 if (e->bin_op == MB_BIN_SHL || e->bin_op == MB_BIN_SHR) {
                     if (lt->kind != MB_TY_PRIM || !mb_prim_is_int(lt->prim) ||
                         rt->kind != MB_TY_PRIM || !mb_prim_is_int(rt->prim)) {
@@ -4886,7 +5710,10 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     return lt;
                 }
                 if (!mb_type_eq(lt, rt) || lt->kind != MB_TY_PRIM ||
-                    (!mb_prim_is_int(lt->prim) && !mb_prim_is_float(lt->prim))) {
+                    (!mb_prim_is_int(lt->prim) && !mb_prim_is_float(lt->prim) &&
+                     !(lt->prim == MB_PRIM_BOOL &&
+                       (e->bin_op == MB_BIN_BIT_AND || e->bin_op == MB_BIN_BIT_OR ||
+                        e->bin_op == MB_BIN_BIT_XOR)))) {
                     r_error(r, e->span, "arithmetic/bitwise operator requires matching numeric operands");
                     return NULL;
                 }
@@ -5129,19 +5956,60 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                     if (mb_str_eq_cstr(rp.item_name, "from_fn") && e->arg_count == 1u) {
-                        MbType *ft = resolve_expr(r, e->args[0], NULL);
-                        if (ft == NULL || ft->closure_id < 0) {
-                            r_error(r, e->args[0]->span, "iter::from_fn requires a closure argument");
-                            return NULL;
+                        bool is_array_from_fn = false;
+                        if (e->args[0]->kind == MB_EXPR_CLOSURE && e->args[0]->closure_param_count == 1u) {
+                            is_array_from_fn = true;
+                        } else if (e->callee->path_seg_count >= 2u &&
+                                   mb_str_eq_cstr(e->callee->path_segs[e->callee->path_seg_count - 2u], "array")) {
+                            is_array_from_fn = true;
                         }
-                        if (!synthesize_closure_fn(r, ft->closure_id, NULL, 0u)) {
-                            return NULL;
+                        if (is_array_from_fn) {
+                            MbType *ft = resolve_expr(r, e->args[0], NULL);
+                            MbType *us_t = make_prim_ty(r, MB_PRIM_USIZE, e->span);
+                            MbType *el_t;
+                            uint64_t arr_n = 0u;
+                            if (ft == NULL || ft->closure_id < 0) {
+                                r_error(r, e->args[0]->span, "array::from_fn requires a 1-arg closure");
+                                return NULL;
+                            }
+                            if (!synthesize_closure_fn(r, ft->closure_id, &us_t, 1u)) {
+                                return NULL;
+                            }
+                            el_t = get_fn(r, (size_t)get_closure(r, (size_t)ft->closure_id)->fn_idx)->item->ret_ty;
+                            if (expected != NULL && expected->kind == MB_TY_ARRAY) {
+                                arr_n = expected->array_len;
+                            } else {
+                                size_t sn = 0u;
+                                if (is_simd_struct_ty(r, el_t, NULL, &sn)) {
+                                    arr_n = (uint64_t)sn;
+                                } else if (r->cur_fn != NULL && r->cur_fn->ret_ty != NULL &&
+                                           r->cur_fn->ret_ty->kind == MB_TY_ARRAY) {
+                                    arr_n = r->cur_fn->ret_ty->array_len;
+                                }
+                            }
+                            if (arr_n == 0u) { arr_n = 1u; }
+                            e->rt_method = MB_RT_ARRAY_FROM_FN;
+                            e->resolved_closure_call_id = ft->closure_id;
+                            e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
+                            e->resolved_array_len = arr_n;
+                            e->resolved_ty = make_array_ty(r, el_t, arr_n, e->span);
+                            return e->resolved_ty;
                         }
-                        e->rt_method = MB_RT_ITER_FROM_FN;
-                        e->resolved_closure_call_id = ft->closure_id;
-                        e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
-                        e->resolved_ty = ft;
-                        return ft;
+                        {
+                            MbType *ft = resolve_expr(r, e->args[0], NULL);
+                            if (ft == NULL || ft->closure_id < 0) {
+                                r_error(r, e->args[0]->span, "iter::from_fn requires a closure argument");
+                                return NULL;
+                            }
+                            if (!synthesize_closure_fn(r, ft->closure_id, NULL, 0u)) {
+                                return NULL;
+                            }
+                            e->rt_method = MB_RT_ITER_FROM_FN;
+                            e->resolved_closure_call_id = ft->closure_id;
+                            e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
+                            e->resolved_ty = ft;
+                            return ft;
+                        }
                     }
                     if ((mb_str_eq_cstr(rp.item_name, "size_of") || mb_str_eq_cstr(rp.item_name, "align_of")) &&
                         e->arg_count == 0u && e->callee->type_arg_count == 1u) {
@@ -5156,6 +6024,31 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     if (fti < 0) { fti = find_fn_tmpl_in(r, 0, rp.item_name); }
                     if (fti >= 0) {
                         return resolve_fn_tmpl_call(r, e, fti, e->callee->type_args, e->callee->type_arg_count, expected);
+                    }
+                    if ((mb_str_eq_cstr(rp.item_name, "from_utf8") ||
+                         mb_str_eq_cstr(rp.item_name, "from_utf8_unchecked")) &&
+                        e->arg_count == 1u) {
+                        MbType *u8_sl = make_slice_ty(r, make_prim_ty(r, MB_PRIM_U8, e->span), false, e->span);
+                        MbType *str_t = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
+                        if (resolve_expr(r, e->args[0], u8_sl) == NULL) { return NULL; }
+                        if (mb_str_eq_cstr(rp.item_name, "from_utf8_unchecked")) {
+                            e->rt_method = MB_RT_STR_FROM_UTF8_UNCHECKED;
+                            e->resolved_ty = str_t;
+                            return e->resolved_ty;
+                        } else {
+                            MbType *args2[2];
+                            MbStr cname;
+                            int32_t res_ei;
+                            args2[0] = str_t;
+                            args2[1] = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                            res_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result")),
+                                                      args2, 2u, e->span, &cname);
+                            if (res_ei < 0) { return NULL; }
+                            e->rt_method = MB_RT_STR_FROM_UTF8;
+                            e->resolved_enum_idx = res_ei;
+                            e->resolved_ty = make_named_ty(r, cname, res_ei, true, false, e->span);
+                            return e->resolved_ty;
+                        }
                     }
                     r_error_sym(r, e->span, "undefined function", rp.item_name);
                     return NULL;
@@ -5269,11 +6162,70 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_ty = dt->inner;
                         return e->resolved_ty;
                     }
+                    if (mb_str_eq_cstr(rp.tail_name, "take") && e->arg_count == 1u) {
+                        MbType *dt = resolve_expr(r, e->args[0], NULL);
+                        if (dt == NULL || dt->kind != MB_TY_REF) { return NULL; }
+                        e->rt_method = MB_RT_MEM_TAKE;
+                        e->resolved_ty = dt->inner;
+                        return e->resolved_ty;
+                    }
                     if ((mb_str_eq_cstr(rp.tail_name, "forget") || mb_str_eq_cstr(rp.tail_name, "drop")) && e->arg_count == 1u) {
                         if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
                         e->rt_method = mb_str_eq_cstr(rp.tail_name, "forget") ? MB_RT_MEM_FORGET : MB_RT_MEM_DROP;
                         e->resolved_ty = make_prim_ty(r, MB_PRIM_UNIT, e->span);
                         return e->resolved_ty;
+                    }
+                }
+                if (mb_str_eq_cstr(rp.item_name, "str") && e->arg_count == 1u &&
+                    (mb_str_eq_cstr(rp.tail_name, "from_utf8") ||
+                     mb_str_eq_cstr(rp.tail_name, "from_utf8_unchecked"))) {
+                    MbType *u8_sl = make_slice_ty(r, make_prim_ty(r, MB_PRIM_U8, e->span), false, e->span);
+                    MbType *str_t = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
+                    if (resolve_expr(r, e->args[0], u8_sl) == NULL) { return NULL; }
+                    if (mb_str_eq_cstr(rp.tail_name, "from_utf8_unchecked")) {
+                        e->rt_method = MB_RT_STR_FROM_UTF8_UNCHECKED;
+                        e->resolved_ty = str_t;
+                        return e->resolved_ty;
+                    } else {
+                        MbType *args2[2];
+                        MbStr cname;
+                        int32_t res_ei;
+                        args2[0] = str_t;
+                        args2[1] = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                        res_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result")),
+                                                  args2, 2u, e->span, &cname);
+                        if (res_ei < 0) { return NULL; }
+                        e->rt_method = MB_RT_STR_FROM_UTF8;
+                        e->resolved_enum_idx = res_ei;
+                        e->resolved_ty = make_named_ty(r, cname, res_ei, true, false, e->span);
+                        return e->resolved_ty;
+                    }
+                }
+                if (rp.item_name.len >= 7u && memcmp(rp.item_name.ptr, "NonZero", 7u) == 0 &&
+                    (mb_str_eq_cstr(rp.tail_name, "new") || mb_str_eq_cstr(rp.tail_name, "new_unchecked")) &&
+                    e->arg_count == 1u) {
+                    int32_t cs = find_concrete_struct(r, rp.item_name);
+                    if (cs >= 0) {
+                        const MbItem *nst = get_struct(r, (size_t)cs);
+                        MbType *nz_ty = make_named_ty(r, nst->name, cs, false, false, e->span);
+                        if (nst->field_count == 1u && resolve_expr(r, e->args[0], nst->fields[0].ty) != NULL) {
+                            if (mb_str_eq_cstr(rp.tail_name, "new_unchecked")) {
+                                e->rt_method = MB_RT_NONZERO_NEW_UNCHECKED;
+                                e->resolved_struct_idx = cs;
+                                e->resolved_ty = nz_ty;
+                                return nz_ty;
+                            } else {
+                                MbStr opt_name;
+                                int32_t opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                                                  &nz_ty, 1u, e->span, &opt_name);
+                                if (opt_ei < 0) { return NULL; }
+                                e->rt_method = MB_RT_NONZERO_NEW;
+                                e->resolved_struct_idx = cs;
+                                e->resolved_enum_idx = opt_ei;
+                                e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                                return e->resolved_ty;
+                            }
+                        }
                     }
                 }
                 if (mb_str_eq_cstr(rp.item_name, "Duration") && e->arg_count == 1u &&
@@ -5283,6 +6235,27 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     if (resolve_expr(r, e->args[0], u64_t) == NULL || cs < 0) { return NULL; }
                     e->rt_method = mb_str_eq_cstr(rp.tail_name, "from_nanos") ? MB_RT_DUR_FROM_NANOS : MB_RT_DUR_FROM_SECS;
                     e->resolved_ty = make_named_ty(r, mb_str_from_cstr("MbDuration"), cs, false, false, e->span);
+                    return e->resolved_ty;
+                }
+                if (mb_str_eq_cstr(rp.item_name, "Ord") && e->arg_count == 2u &&
+                    (mb_str_eq_cstr(rp.tail_name, "min") || mb_str_eq_cstr(rp.tail_name, "max"))) {
+                    MbType *t0 = resolve_expr(r, e->args[0], expected);
+                    MbType *t1;
+                    if (t0 == NULL) { return NULL; }
+                    t1 = resolve_expr(r, e->args[1], t0);
+                    if (t1 == NULL) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(rp.tail_name, "min") ? MB_RT_ORD_MIN : MB_RT_ORD_MAX;
+                    e->resolved_ty = t0;
+                    return t0;
+                }
+                if (mb_str_eq_cstr(rp.item_name, "Layout") && e->arg_count == 0u &&
+                    mb_str_eq_cstr(rp.tail_name, "new") && e->callee->type_arg_count == 1u) {
+                    int32_t cs = find_concrete_struct(r, mb_str_from_cstr("MbLayout"));
+                    MbType *t0 = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
+                    if (cs < 0 || !resolve_type(r, t0, r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+                    e->rt_method = MB_RT_LAYOUT_NEW;
+                    e->rt_extra_ty = t0;
+                    e->resolved_ty = make_named_ty(r, mb_str_from_cstr("MbLayout"), cs, false, false, e->span);
                     return e->resolved_ty;
                 }
                 if (mb_str_eq_cstr(rp.item_name, "Layout") && e->arg_count == 2u &&
@@ -5452,6 +6425,189 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->rt_method = MB_RT_MEMCHR;
                     e->resolved_enum_idx = opt_ei;
                     e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                    return e->resolved_ty;
+                }
+                /* core::simd::Simd::<T, N>::from_array / splat / from_slice / from_ne_bytes / from_le_bytes */
+                {
+                    bool is_simd_call = mb_str_eq_cstr(rp.item_name, "Simd");
+                    MbType *simd_el = NULL;
+                    size_t simd_n = 0u;
+                    if (!is_simd_call) {
+                        int32_t tai = find_alias_in(r, rp.mod_id, rp.item_name);
+                        if (tai < 0) { tai = find_alias_in(r, 0, rp.item_name); }
+                        if (tai >= 0) {
+                            MbType *at = mb_clone_type_subst(r->arena, get_alias(r, (size_t)tai)->item->alias_ty, NULL);
+                            if (resolve_type(r, at, get_alias(r, (size_t)tai)->mod_id, r->cur_self_ty) &&
+                                is_simd_struct_ty(r, at, &simd_el, &simd_n)) {
+                                is_simd_call = true;
+                            }
+                        }
+                    }
+                    if (is_simd_call && e->arg_count == 1u) {
+                        if (e->callee->type_arg_count == 2u) {
+                            MbType *t0 = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
+                            MbType *t1 = mb_clone_type_subst(r->arena, e->callee->type_args[1], NULL);
+                            if (resolve_type(r, t0, r->cur_mod_id, r->cur_self_ty) &&
+                                resolve_type(r, t1, r->cur_mod_id, r->cur_self_ty) &&
+                                t1->kind == MB_TY_CONST_VAL) {
+                                simd_el = t0;
+                                simd_n = t1->array_len;
+                            }
+                        }
+                        if (simd_el == NULL && is_simd_struct_ty(r, expected, &simd_el, &simd_n)) {
+                            /* inferred from expected type */
+                        }
+                        if (simd_el == NULL && r->cur_fn != NULL &&
+                            is_simd_struct_ty(r, r->cur_fn->ret_ty, &simd_el, &simd_n)) {
+                            /* inferred from enclosing fn return type */
+                        }
+                        if (mb_str_eq_cstr(rp.tail_name, "from_array")) {
+                            MbType *arr_hint = (simd_el != NULL) ? make_array_ty(r, simd_el, simd_n, e->span) : NULL;
+                            MbType *at = resolve_expr(r, e->args[0], arr_hint);
+                            MbStr sname;
+                            int32_t ssi;
+                            if (at == NULL || at->kind != MB_TY_ARRAY) {
+                                r_error(r, e->args[0]->span, "Simd::from_array requires an array argument");
+                                return NULL;
+                            }
+                            ssi = ensure_simd_struct(r, at->inner, at->array_len, e->span, &sname);
+                            if (ssi < 0) { return NULL; }
+                            e->rt_method = MB_RT_SIMD_FROM_ARRAY;
+                            e->resolved_struct_idx = ssi;
+                            e->resolved_array_len = at->array_len;
+                            e->resolved_ty = make_named_ty(r, sname, ssi, false, false, e->span);
+                            return e->resolved_ty;
+                        }
+                        if (mb_str_eq_cstr(rp.tail_name, "splat")) {
+                            MbType *vt = resolve_expr(r, e->args[0], simd_el);
+                            MbStr sname;
+                            int32_t ssi;
+                            if (vt == NULL) { return NULL; }
+                            if (simd_el == NULL) { simd_el = vt; }
+                            if (simd_n == 0u) {
+                                /* Infer lane count from `&rows[lane][from..]` outer array length when inside `columns<S>` */
+                                const MbExpr *a0 = e->args[0];
+                                if (a0->kind == MB_EXPR_UNARY && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL && a0->lhs->resolved_ty != NULL) {
+                                    const MbType *rt = a0->lhs->resolved_ty;
+                                    if (rt->kind == MB_TY_REF && rt->inner != NULL) { rt = rt->inner; }
+                                    if (rt->kind == MB_TY_ARRAY && rt->array_len > 0u) {
+                                        simd_n = rt->array_len;
+                                    }
+                                }
+                            }
+                            if (simd_n == 0u) { simd_n = 4u; }
+                            ssi = ensure_simd_struct(r, simd_el, simd_n, e->span, &sname);
+                            if (ssi < 0) { return NULL; }
+                            e->rt_method = MB_RT_SIMD_SPLAT;
+                            e->resolved_struct_idx = ssi;
+                            e->resolved_array_len = simd_n;
+                            e->resolved_ty = make_named_ty(r, sname, ssi, false, false, e->span);
+                            return e->resolved_ty;
+                        }
+                        if (mb_str_eq_cstr(rp.tail_name, "from_slice")) {
+                            MbType *sl_hint = (simd_el != NULL) ? make_slice_ty(r, simd_el, false, e->span) : NULL;
+                            MbType *st = resolve_expr(r, e->args[0], sl_hint);
+                            MbStr sname;
+                            int32_t ssi;
+                            if (st == NULL) { return NULL; }
+                            if (simd_el == NULL) {
+                                if (st->kind == MB_TY_SLICE) { simd_el = st->inner; }
+                                else if (st->kind == MB_TY_REF && st->inner != NULL && st->inner->kind == MB_TY_ARRAY) {
+                                    simd_el = st->inner->inner;
+                                    if (simd_n == 0u) { simd_n = st->inner->array_len; }
+                                } else {
+                                    simd_el = make_prim_ty(r, MB_PRIM_U32, e->span);
+                                }
+                            }
+                            if (simd_n == 0u) {
+                                /* Infer lane count from `&rows[lane][from..]` outer array length when inside `columns<S>` */
+                                const MbExpr *a0 = e->args[0];
+                                if (a0->kind == MB_EXPR_UNARY && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL && a0->lhs->resolved_ty != NULL) {
+                                    const MbType *rt = a0->lhs->resolved_ty;
+                                    if (rt->kind == MB_TY_REF && rt->inner != NULL) { rt = rt->inner; }
+                                    if (rt->kind == MB_TY_ARRAY && rt->array_len > 0u) {
+                                        simd_n = rt->array_len;
+                                    }
+                                }
+                            }
+                            if (simd_n == 0u) { simd_n = 4u; }
+                            ssi = ensure_simd_struct(r, simd_el, simd_n, e->span, &sname);
+                            if (ssi < 0) { return NULL; }
+                            e->rt_method = MB_RT_SIMD_FROM_SLICE;
+                            e->resolved_struct_idx = ssi;
+                            e->resolved_array_len = simd_n;
+                            e->resolved_ty = make_named_ty(r, sname, ssi, false, false, e->span);
+                            return e->resolved_ty;
+                        }
+                        if (mb_str_eq_cstr(rp.tail_name, "from_ne_bytes") ||
+                            mb_str_eq_cstr(rp.tail_name, "from_le_bytes")) {
+                            MbType *bt = resolve_expr(r, e->args[0], NULL);
+                            MbStr sname;
+                            int32_t ssi;
+                            if (bt == NULL) { return NULL; }
+                            if (simd_el == NULL) { simd_el = make_prim_ty(r, MB_PRIM_U32, e->span); }
+                            if (simd_n == 0u) {
+                                /* Infer lane count from `&rows[lane][from..]` outer array length when inside `columns<S>` */
+                                const MbExpr *a0 = e->args[0];
+                                if (a0->kind == MB_EXPR_UNARY && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL) { a0 = a0->lhs; }
+                                if (a0->kind == MB_EXPR_INDEX && a0->lhs != NULL && a0->lhs->resolved_ty != NULL) {
+                                    const MbType *rt = a0->lhs->resolved_ty;
+                                    if (rt->kind == MB_TY_REF && rt->inner != NULL) { rt = rt->inner; }
+                                    if (rt->kind == MB_TY_ARRAY && rt->array_len > 0u) {
+                                        simd_n = rt->array_len;
+                                    }
+                                }
+                            }
+                            if (simd_n == 0u) { simd_n = 4u; }
+                            ssi = ensure_simd_struct(r, simd_el, simd_n, e->span, &sname);
+                            if (ssi < 0) { return NULL; }
+                            e->rt_method = mb_str_eq_cstr(rp.tail_name, "from_ne_bytes")
+                                               ? MB_RT_SIMD_FROM_NE_BYTES : MB_RT_SIMD_FROM_LE_BYTES;
+                            e->resolved_struct_idx = ssi;
+                            e->resolved_array_len = simd_n;
+                            e->resolved_ty = make_named_ty(r, sname, ssi, false, false, e->span);
+                            return e->resolved_ty;
+                        }
+                    }
+                }
+                if (mb_str_eq_cstr(rp.tail_name, "swizzle") && e->arg_count == 1u) {
+                    MbType *bt = resolve_expr(r, e->args[0], NULL);
+                    size_t by = 0u;
+                    if (bt == NULL || !is_simd_struct_ty(r, bt, NULL, NULL)) { return NULL; }
+                    if (e->callee->type_arg_count >= 1u) {
+                        MbType *t0 = mb_clone_type_subst(r->arena, e->callee->type_args[0], NULL);
+                        if (resolve_type(r, t0, r->cur_mod_id, r->cur_self_ty) && t0->kind == MB_TY_CONST_VAL) {
+                            by = t0->array_len;
+                        }
+                    }
+                    e->rt_method = MB_RT_SIMD_SWIZZLE_BYTES;
+                    e->resolved_array_len = by;
+                    e->resolved_ty = bt;
+                    return bt;
+                }
+                if (mb_str_eq_cstr(rp.item_name, "Write") &&
+                    (mb_str_eq_cstr(rp.tail_name, "write_fmt") || mb_str_eq_cstr(rp.tail_name, "write_str"))) {
+                    int32_t eti = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
+                    MbType *unit_t = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                    MbType *args2[2];
+                    MbStr cname;
+                    int32_t idx;
+                    size_t i;
+                    for (i = 0u; i < e->arg_count; i += 1u) {
+                        if (resolve_expr(r, e->args[i], NULL) == NULL) { return NULL; }
+                    }
+                    args2[0] = unit_t;
+                    args2[1] = unit_t;
+                    idx = instantiate_enum(r, eti, args2, 2u, e->span, &cname);
+                    if (idx < 0) { return NULL; }
+                    e->rt_method = MB_RT_FMT_WRITE;
+                    e->resolved_enum_idx = idx;
+                    e->resolved_ty = make_named_ty(r, cname, idx, true, false, e->span);
                     return e->resolved_ty;
                 }
                 if (mb_str_eq_cstr(rp.item_name, "char") && mb_str_eq_cstr(rp.tail_name, "from_u32") &&
@@ -5676,10 +6832,30 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
         }
 
         case MB_EXPR_METHOD_CALL: {
-            MbType *recv_ty = resolve_expr(r, e->lhs, NULL);
+            MbType *lhs_expected = NULL;
+            MbType *recv_ty;
             MbType *base_ty;
             bool recv_is_ptr = false;
             bool recv_is_mut = false;
+
+            if (expected != NULL && e->lhs != NULL && e->lhs->kind == MB_EXPR_METHOD_CALL &&
+                mb_str_eq_cstr(e->lhs->name, "try_into") &&
+                (mb_str_eq_cstr(e->name, "unwrap") || mb_str_eq_cstr(e->name, "expect"))) {
+                lhs_expected = expected;
+            }
+            if (lhs_expected == NULL && e->lhs != NULL && e->lhs->kind == MB_EXPR_RANGE &&
+                mb_str_eq_cstr(e->name, "step_by") && e->arg_count == 1u) {
+                lhs_expected = make_prim_ty(r, MB_PRIM_USIZE, e->lhs->span);
+            }
+            if (lhs_expected == NULL && e->lhs != NULL && e->lhs->kind == MB_EXPR_ARRAY_LIT &&
+                mb_str_eq_cstr(e->name, "map") && e->arg_count == 1u &&
+                e->args[0] != NULL && e->args[0]->kind == MB_EXPR_CLOSURE &&
+                e->args[0]->closure_param_count == 1u &&
+                expr_uses_ident_in_index(e->args[0]->lhs, e->args[0]->closure_params[0].name)) {
+                lhs_expected = make_array_ty(r, make_prim_ty(r, MB_PRIM_USIZE, e->lhs->span),
+                                             e->lhs->elem_count, e->lhs->span);
+            }
+            recv_ty = resolve_expr(r, e->lhs, lhs_expected);
 
             if (recv_ty == NULL) {
                 return NULL;
@@ -5695,6 +6871,12 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
             }
             if (e->lhs->kind == MB_EXPR_RANGE && mb_str_eq_cstr(e->name, "rev") && e->arg_count == 0u) {
                 e->rt_method = MB_RT_RANGE_REV;
+                e->resolved_ty = recv_ty;
+                return recv_ty;
+            }
+            if (e->lhs->kind == MB_EXPR_RANGE && mb_str_eq_cstr(e->name, "step_by") && e->arg_count == 1u) {
+                if (resolve_expr(r, e->args[0], make_prim_ty(r, MB_PRIM_USIZE, e->span)) == NULL) { return NULL; }
+                e->rt_method = MB_RT_RANGE_STEP_BY;
                 e->resolved_ty = recv_ty;
                 return recv_ty;
             }
@@ -5725,6 +6907,13 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     (recv_ty->kind == MB_TY_REF && recv_ty->inner != NULL &&
                      recv_ty->inner->kind == MB_TY_PRIM && recv_ty->inner->prim == MB_PRIM_STR)) {
                     e->is_slice_len = true;
+                    e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
+                    return e->resolved_ty;
+                }
+                if (recv_ty->kind == MB_TY_REF && recv_ty->inner != NULL &&
+                    recv_ty->inner->kind == MB_TY_SLICE) {
+                    e->is_slice_len = true;
+                    e->receiver_is_ptr = true;
                     e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
                     return e->resolved_ty;
                 }
@@ -5777,11 +6966,12 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     MbType *el_t = arr_ty->inner;
                     MbType *ft = resolve_expr(r, e->args[0], NULL);
                     MbType *ret_el;
+                    MbType *ret_hint = (expected != NULL && expected->kind == MB_TY_ARRAY) ? expected->inner : NULL;
                     if (ft == NULL || ft->closure_id < 0) {
                         r_error(r, e->args[0]->span, "array::map requires a closure argument");
                         return NULL;
                     }
-                    if (!synthesize_closure_fn(r, ft->closure_id, &el_t, 1u)) { return NULL; }
+                    if (!synthesize_closure_fn_ret(r, ft->closure_id, &el_t, 1u, ret_hint)) { return NULL; }
                     ret_el = get_fn(r, (size_t)get_closure(r, (size_t)ft->closure_id)->fn_idx)->item->ret_ty;
                     e->rt_method = MB_RT_ARRAY_MAP;
                     e->is_array_index = true;
@@ -5789,6 +6979,75 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_closure_call_id = ft->closure_id;
                     e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
                     e->resolved_ty = make_array_ty(r, ret_el, arr_ty->array_len, e->span);
+                    return e->resolved_ty;
+                }
+                if (arr_ty != NULL &&
+                    (mb_str_eq_cstr(e->name, "split_at") || mb_str_eq_cstr(e->name, "split_at_mut")) &&
+                    e->arg_count == 1u) {
+                    bool is_m = mb_str_eq_cstr(e->name, "split_at_mut");
+                    MbType *sub_sl = make_slice_ty(r, arr_ty->inner, is_m, e->span);
+                    MbType *pair_els[2];
+                    MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    MbStr tname;
+                    int32_t tsi;
+                    if (resolve_expr(r, e->args[0], make_prim_ty(r, MB_PRIM_USIZE, e->span)) == NULL) { return NULL; }
+                    pair_els[0] = sub_sl;
+                    pair_els[1] = sub_sl;
+                    tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                    if (tsi < 0) { return NULL; }
+                    tup->kind = MB_TY_TUPLE;
+                    tup->span = e->span;
+                    tup->name = tname;
+                    tup->resolved_sym_idx = tsi;
+                    tup->closure_id = -1;
+                    tup->dyn_trait_idx = -1;
+                    tup->type_arg_count = 2u;
+                    tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    tup->type_args[0] = pair_els[0];
+                    tup->type_args[1] = pair_els[1];
+                    e->rt_method = MB_RT_SLICE_SPLIT_AT;
+                    e->is_array_index = true;
+                    e->resolved_array_len = arr_ty->array_len;
+                    e->resolved_struct_idx = tsi;
+                    e->resolved_ty = tup;
+                    return tup;
+                }
+                if (arr_ty != NULL &&
+                    (mb_str_eq_cstr(e->name, "get") || mb_str_eq_cstr(e->name, "get_mut")) &&
+                    e->arg_count == 1u) {
+                    bool is_gm = mb_str_eq_cstr(e->name, "get_mut");
+                    MbType *us = make_prim_ty(r, MB_PRIM_USIZE, e->span);
+                    MbType *res_inner = (e->args[0]->kind == MB_EXPR_RANGE)
+                                            ? make_slice_ty(r, arr_ty->inner, is_gm, e->span)
+                                            : make_ref_ty(r, arr_ty->inner, is_gm, e->span);
+                    MbStr opt_name;
+                    int32_t opt_ei;
+                    if (resolve_expr(r, e->args[0], us) == NULL) { return NULL; }
+                    opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                              &res_inner, 1u, e->span, &opt_name);
+                    if (opt_ei < 0) { return NULL; }
+                    e->rt_method = (e->args[0]->kind == MB_EXPR_RANGE)
+                                       ? (is_gm ? MB_RT_SLICE_GET_MUT_RANGE : MB_RT_SLICE_GET_RANGE)
+                                       : (is_gm ? MB_RT_SLICE_GET_MUT : MB_RT_SLICE_GET);
+                    e->is_array_index = true;
+                    e->resolved_array_len = arr_ty->array_len;
+                    e->resolved_enum_idx = opt_ei;
+                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                    return e->resolved_ty;
+                }
+                if (arr_ty != NULL &&
+                    (mb_str_eq_cstr(e->name, "first") || mb_str_eq_cstr(e->name, "last")) &&
+                    e->arg_count == 0u) {
+                    MbType *ref_el = make_ref_ty(r, arr_ty->inner, false, e->span);
+                    MbStr opt_name;
+                    int32_t opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                                      &ref_el, 1u, e->span, &opt_name);
+                    if (opt_ei < 0) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(e->name, "first") ? MB_RT_SLICE_FIRST : MB_RT_SLICE_LAST;
+                    e->is_array_index = true;
+                    e->resolved_array_len = arr_ty->array_len;
+                    e->resolved_enum_idx = opt_ei;
+                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
                     return e->resolved_ty;
                 }
                 if (arr_ty != NULL &&
@@ -5848,8 +7107,110 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = make_named_ty(r, cname, csi, false, false, e->span);
                     return e->resolved_ty;
                 }
+                if (arr_t != NULL && mb_str_eq_cstr(e->name, "as_chunks") && e->arg_count == 0u &&
+                    e->type_arg_count == 1u) {
+                    if (e->type_args[0]->kind != MB_TY_CONST_VAL) {
+                        if (!resolve_type(r, e->type_args[0], r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+                    }
+                    if (e->type_args[0]->kind == MB_TY_CONST_VAL && e->type_args[0]->array_len > 0u) {
+                        uint64_t n = e->type_args[0]->array_len;
+                        MbType *chunk_arr = make_array_ty(r, arr_t->inner, n, e->span);
+                        MbType *pair_els[2];
+                        MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                        MbStr tname;
+                        int32_t tsi;
+                        pair_els[0] = make_slice_ty(r, chunk_arr, false, e->span);
+                        pair_els[1] = make_slice_ty(r, arr_t->inner, false, e->span);
+                        tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                        if (tsi < 0) { return NULL; }
+                        tup->kind = MB_TY_TUPLE;
+                        tup->span = e->span;
+                        tup->name = tname;
+                        tup->resolved_sym_idx = tsi;
+                        tup->closure_id = -1;
+                        tup->dyn_trait_idx = -1;
+                        tup->type_arg_count = 2u;
+                        tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                        tup->type_args[0] = pair_els[0];
+                        tup->type_args[1] = pair_els[1];
+                        e->rt_method = MB_RT_SLICE_AS_CHUNKS;
+                        e->is_array_index = true;
+                        e->resolved_array_len = arr_t->array_len;
+                        e->rt_extra_ty = chunk_arr;
+                        e->resolved_struct_idx = tsi;
+                        e->resolved_ty = tup;
+                        return e->resolved_ty;
+                    }
+                }
             }
             if (recv_ty->kind == MB_TY_SLICE) {
+                if (mb_str_eq_cstr(e->name, "as_chunks") && e->arg_count == 0u &&
+                    e->type_arg_count == 1u) {
+                    if (e->type_args[0]->kind != MB_TY_CONST_VAL) {
+                        if (!resolve_type(r, e->type_args[0], r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+                    }
+                    if (e->type_args[0]->kind == MB_TY_CONST_VAL && e->type_args[0]->array_len > 0u) {
+                        uint64_t n = e->type_args[0]->array_len;
+                        MbType *chunk_arr = make_array_ty(r, recv_ty->inner, n, e->span);
+                        MbType *pair_els[2];
+                        MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                        MbStr tname;
+                        int32_t tsi;
+                        pair_els[0] = make_slice_ty(r, chunk_arr, false, e->span);
+                        pair_els[1] = make_slice_ty(r, recv_ty->inner, false, e->span);
+                        tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                        if (tsi < 0) { return NULL; }
+                        tup->kind = MB_TY_TUPLE;
+                        tup->span = e->span;
+                        tup->name = tname;
+                        tup->resolved_sym_idx = tsi;
+                        tup->closure_id = -1;
+                        tup->dyn_trait_idx = -1;
+                        tup->type_arg_count = 2u;
+                        tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                        tup->type_args[0] = pair_els[0];
+                        tup->type_args[1] = pair_els[1];
+                        e->rt_method = MB_RT_SLICE_AS_CHUNKS;
+                        e->is_array_index = false;
+                        e->resolved_array_len = n;
+                        e->rt_extra_ty = chunk_arr;
+                        e->resolved_struct_idx = tsi;
+                        e->resolved_ty = tup;
+                        return e->resolved_ty;
+                    }
+                }
+                if ((mb_str_eq_cstr(e->name, "split_first") || mb_str_eq_cstr(e->name, "split_last")) &&
+                    e->arg_count == 0u) {
+                    MbType *pair_els[2];
+                    MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    MbStr tname;
+                    MbStr opt_name;
+                    int32_t tsi;
+                    int32_t opt_ei;
+                    pair_els[0] = make_ref_ty(r, recv_ty->inner, false, e->span);
+                    pair_els[1] = make_slice_ty(r, recv_ty->inner, false, e->span);
+                    tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                    if (tsi < 0) { return NULL; }
+                    tup->kind = MB_TY_TUPLE;
+                    tup->span = e->span;
+                    tup->name = tname;
+                    tup->resolved_sym_idx = tsi;
+                    tup->closure_id = -1;
+                    tup->dyn_trait_idx = -1;
+                    tup->type_arg_count = 2u;
+                    tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    tup->type_args[0] = pair_els[0];
+                    tup->type_args[1] = pair_els[1];
+                    opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                              &tup, 1u, e->span, &opt_name);
+                    if (opt_ei < 0) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(e->name, "split_first")
+                                       ? MB_RT_SLICE_SPLIT_FIRST : MB_RT_SLICE_SPLIT_LAST;
+                    e->resolved_struct_idx = tsi;
+                    e->resolved_enum_idx = opt_ei;
+                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                    return e->resolved_ty;
+                }
                 if (mb_str_eq_cstr(e->name, "as_ref") && e->arg_count == 0u) {
                     e->rt_method = MB_RT_ITER_FROM_FN;
                     e->resolved_ty = recv_ty;
@@ -5869,6 +7230,25 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->rt_method = mb_str_eq_cstr(e->name, "first") ? MB_RT_SLICE_FIRST : MB_RT_SLICE_LAST;
                     e->resolved_enum_idx = opt_ei;
                     e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                    return e->resolved_ty;
+                }
+                if (mb_str_eq_cstr(e->name, "eq_ignore_ascii_case") && e->arg_count == 1u &&
+                    recv_ty->inner != NULL && recv_ty->inner->kind == MB_TY_PRIM &&
+                    recv_ty->inner->prim == MB_PRIM_U8) {
+                    MbType *want = make_slice_ty(r, recv_ty->inner, false, e->span);
+                    if (resolve_expr(r, e->args[0], want) == NULL) { return NULL; }
+                    e->rt_method = MB_RT_EQ_IGNORE_ASCII_CASE;
+                    e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
+                    return e->resolved_ty;
+                }
+                if ((mb_str_eq_cstr(e->name, "starts_with") || mb_str_eq_cstr(e->name, "ends_with")) &&
+                    e->arg_count == 1u) {
+                    MbType *want = make_slice_ty(r, recv_ty->inner, false, e->span);
+                    if (resolve_expr(r, e->args[0], want) == NULL) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(e->name, "starts_with")
+                                       ? MB_RT_SLICE_STARTS_WITH
+                                       : MB_RT_SLICE_ENDS_WITH;
+                    e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
                     return e->resolved_ty;
                 }
                 if ((mb_str_eq_cstr(e->name, "iter") || mb_str_eq_cstr(e->name, "iter_mut")) && e->arg_count == 0u) {
@@ -5914,29 +7294,70 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                 }
-                if (mb_str_eq_cstr(e->name, "first_chunk") && e->arg_count == 0u &&
-                    e->type_arg_count == 1u && e->type_args[0]->kind == MB_TY_CONST_VAL) {
-                    uint64_t n = e->type_args[0]->array_len;
-                    MbType *arr = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
-                    MbType *ref_arr;
-                    MbStr opt_name;
-                    int32_t opt_ei;
-                    arr->kind = MB_TY_ARRAY;
-                    arr->span = e->span;
-                    arr->inner = recv_ty->inner;
-                    arr->array_len = n;
-                    arr->resolved_sym_idx = -1;
-                    arr->closure_id = -1;
-                    arr->dyn_trait_idx = -1;
-                    ref_arr = make_ref_ty(r, arr, recv_ty->is_mut, e->span);
-                    opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
-                                              &ref_arr, 1u, e->span, &opt_name);
-                    if (opt_ei < 0) { return NULL; }
-                    e->rt_method = MB_RT_SLICE_FIRST_CHUNK;
-                    e->resolved_array_len = n;
-                    e->resolved_enum_idx = opt_ei;
-                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
-                    return e->resolved_ty;
+                if ((mb_str_eq_cstr(e->name, "first_chunk") || mb_str_eq_cstr(e->name, "last_chunk")) &&
+                    e->arg_count == 0u && e->type_arg_count == 1u) {
+                    if (e->type_args[0]->kind != MB_TY_CONST_VAL) {
+                        if (!resolve_type(r, e->type_args[0], r->cur_mod_id, r->cur_self_ty)) { return NULL; }
+                    }
+                    if (e->type_args[0]->kind == MB_TY_CONST_VAL) {
+                        uint64_t n = e->type_args[0]->array_len;
+                        MbType *arr = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                        MbType *ref_arr;
+                        MbStr opt_name;
+                        int32_t opt_ei;
+                        arr->kind = MB_TY_ARRAY;
+                        arr->span = e->span;
+                        arr->inner = recv_ty->inner;
+                        arr->array_len = n;
+                        arr->resolved_sym_idx = -1;
+                        arr->closure_id = -1;
+                        arr->dyn_trait_idx = -1;
+                        ref_arr = make_ref_ty(r, arr, recv_ty->is_mut, e->span);
+                        opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                                  &ref_arr, 1u, e->span, &opt_name);
+                        if (opt_ei < 0) { return NULL; }
+                        e->rt_method = mb_str_eq_cstr(e->name, "first_chunk")
+                                           ? MB_RT_SLICE_FIRST_CHUNK : MB_RT_SLICE_LAST_CHUNK;
+                        e->resolved_array_len = n;
+                        e->resolved_enum_idx = opt_ei;
+                        e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                        return e->resolved_ty;
+                    }
+                }
+                if (mb_str_eq_cstr(e->name, "try_into") && e->arg_count == 0u) {
+                    MbType *arr_t = NULL;
+                    MbType *err_t = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                    if (e->type_arg_count == 1u && e->type_args[0] != NULL &&
+                        e->type_args[0]->kind == MB_TY_ARRAY) {
+                        arr_t = e->type_args[0];
+                    } else if (expected != NULL && expected->kind == MB_TY_ARRAY) {
+                        arr_t = expected;
+                    } else if (expected != NULL && expected->kind == MB_TY_NAMED && expected->is_enum_ty &&
+                               expected->resolved_sym_idx >= 0) {
+                        const MbItem *en_e = get_enum(r, (size_t)expected->resolved_sym_idx);
+                        if (en_e->is_result_enum && en_e->variants[0].tuple_count == 1u &&
+                            en_e->variants[0].tuple_tys[0]->kind == MB_TY_ARRAY) {
+                            arr_t = en_e->variants[0].tuple_tys[0];
+                            if (en_e->variants[1].tuple_count == 1u) {
+                                err_t = en_e->variants[1].tuple_tys[0];
+                            }
+                        }
+                    }
+                    if (arr_t != NULL) {
+                        MbType *res_args[2];
+                        MbStr res_name;
+                        int32_t res_ei;
+                        res_args[0] = arr_t;
+                        res_args[1] = err_t;
+                        res_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result")),
+                                                  res_args, 2u, e->span, &res_name);
+                        if (res_ei < 0) { return NULL; }
+                        e->rt_method = MB_RT_SLICE_TRY_INTO_ARR;
+                        e->resolved_array_len = arr_t->array_len;
+                        e->resolved_enum_idx = res_ei;
+                        e->resolved_ty = make_named_ty(r, res_name, res_ei, true, false, e->span);
+                        return e->resolved_ty;
+                    }
                 }
                 if (mb_str_eq_cstr(e->name, "swap") && e->arg_count == 2u) {
                     MbType *us = make_prim_ty(r, MB_PRIM_USIZE, e->span);
@@ -5965,8 +7386,10 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     return e->resolved_ty;
                 }
                 if (mb_str_eq_cstr(e->name, "split_first_chunk") && e->arg_count == 0u &&
-                    e->type_arg_count == 1u && e->type_args[0]->kind == MB_TY_CONST_VAL) {
-                    uint64_t n = e->type_args[0]->array_len;
+                    e->type_arg_count == 1u) {
+                    MbType *ca = mb_clone_type_subst(r->arena, e->type_args[0], NULL);
+                    if (resolve_type(r, ca, r->cur_mod_id, r->cur_self_ty) && ca->kind == MB_TY_CONST_VAL) {
+                    uint64_t n = ca->array_len;
                     MbType *arr = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
                     MbType *ref_arr;
                     MbType *pair_els[2];
@@ -6006,6 +7429,35 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_enum_idx = opt_ei;
                     e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
                     return e->resolved_ty;
+                    }
+                }
+                if ((mb_str_eq_cstr(e->name, "split_at") || mb_str_eq_cstr(e->name, "split_at_mut")) &&
+                    e->arg_count == 1u) {
+                    bool is_m = mb_str_eq_cstr(e->name, "split_at_mut") || recv_ty->is_mut;
+                    MbType *sub_sl = make_slice_ty(r, recv_ty->inner, is_m, e->span);
+                    MbType *pair_els[2];
+                    MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    MbStr tname;
+                    int32_t tsi;
+                    if (resolve_expr(r, e->args[0], make_prim_ty(r, MB_PRIM_USIZE, e->span)) == NULL) { return NULL; }
+                    pair_els[0] = sub_sl;
+                    pair_els[1] = sub_sl;
+                    tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                    if (tsi < 0) { return NULL; }
+                    tup->kind = MB_TY_TUPLE;
+                    tup->span = e->span;
+                    tup->name = tname;
+                    tup->resolved_sym_idx = tsi;
+                    tup->closure_id = -1;
+                    tup->dyn_trait_idx = -1;
+                    tup->type_arg_count = 2u;
+                    tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    tup->type_args[0] = pair_els[0];
+                    tup->type_args[1] = pair_els[1];
+                    e->rt_method = MB_RT_SLICE_SPLIT_AT;
+                    e->resolved_struct_idx = tsi;
+                    e->resolved_ty = tup;
+                    return tup;
                 }
                 if (mb_str_eq_cstr(e->name, "split_at_checked") && e->arg_count == 1u) {
                     MbType *us = make_prim_ty(r, MB_PRIM_USIZE, e->span);
@@ -6140,6 +7592,29 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = make_named_ty(r, mb_str_from_cstr("MbLines"), cs, false, false, e->span);
                     return e->resolved_ty;
                 }
+                if ((mb_str_eq_cstr(e->name, "split") || mb_str_eq_cstr(e->name, "rsplit")) && e->arg_count == 1u) {
+                    int32_t cs = find_concrete_struct(r, mb_str_from_cstr("MbStrSplitIter"));
+                    if (cs < 0 || resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(e->name, "rsplit") ? MB_RT_STR_RSPLIT : MB_RT_STR_SPLIT;
+                    e->resolved_struct_idx = cs;
+                    e->resolved_ty = make_named_ty(r, mb_str_from_cstr("MbStrSplitIter"), cs, false, false, e->span);
+                    return e->resolved_ty;
+                }
+                if ((mb_str_eq_cstr(e->name, "trim_start_matches") || mb_str_eq_cstr(e->name, "trim_end_matches")) &&
+                    e->arg_count == 1u) {
+                    if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
+                    e->rt_method = mb_str_eq_cstr(e->name, "trim_start_matches")
+                                       ? MB_RT_STR_TRIM_START_MATCHES
+                                       : MB_RT_STR_TRIM_END_MATCHES;
+                    e->resolved_ty = str_ref;
+                    return str_ref;
+                }
+                if (mb_str_eq_cstr(e->name, "eq_ignore_ascii_case") && e->arg_count == 1u) {
+                    if (resolve_expr(r, e->args[0], str_ref) == NULL) { return NULL; }
+                    e->rt_method = MB_RT_EQ_IGNORE_ASCII_CASE;
+                    e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
+                    return e->resolved_ty;
+                }
                 if (mb_str_eq_cstr(e->name, "split_at") && e->arg_count == 1u) {
                     MbType *us = make_prim_ty(r, MB_PRIM_USIZE, e->span);
                     MbType *pair_els[2];
@@ -6167,13 +7642,61 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = tup;
                     return tup;
                 }
-                if ((mb_str_eq_cstr(e->name, "starts_with") || mb_str_eq_cstr(e->name, "ends_with")) &&
+                if ((mb_str_eq_cstr(e->name, "starts_with") || mb_str_eq_cstr(e->name, "ends_with") ||
+                     mb_str_eq_cstr(e->name, "contains")) &&
                     e->arg_count == 1u) {
                     if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
                     e->rt_method = mb_str_eq_cstr(e->name, "starts_with")
                                        ? MB_RT_STR_STARTS_WITH
-                                       : MB_RT_STR_ENDS_WITH;
+                                       : (mb_str_eq_cstr(e->name, "ends_with")
+                                              ? MB_RT_STR_ENDS_WITH
+                                              : MB_RT_STR_CONTAINS);
                     e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
+                    return e->resolved_ty;
+                }
+                if ((mb_str_eq_cstr(e->name, "trim") || mb_str_eq_cstr(e->name, "trim_ascii") ||
+                     mb_str_eq_cstr(e->name, "trim_start") || mb_str_eq_cstr(e->name, "trim_ascii_start") ||
+                     mb_str_eq_cstr(e->name, "trim_end") || mb_str_eq_cstr(e->name, "trim_ascii_end")) &&
+                    e->arg_count == 0u) {
+                    if (mb_str_eq_cstr(e->name, "trim_start") || mb_str_eq_cstr(e->name, "trim_ascii_start")) {
+                        e->rt_method = MB_RT_STR_TRIM_START;
+                    } else if (mb_str_eq_cstr(e->name, "trim_end") || mb_str_eq_cstr(e->name, "trim_ascii_end")) {
+                        e->rt_method = MB_RT_STR_TRIM_END;
+                    } else {
+                        e->rt_method = MB_RT_STR_TRIM;
+                    }
+                    e->resolved_ty = str_ref;
+                    return str_ref;
+                }
+                if (mb_str_eq_cstr(e->name, "split_once") && e->arg_count == 1u) {
+                    MbType *pair[2];
+                    MbStr tname;
+                    int32_t tsi;
+                    MbType *tup;
+                    MbStr opt_name;
+                    int32_t opt_ei;
+                    if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
+                    pair[0] = str_ref;
+                    pair[1] = str_ref;
+                    tsi = ensure_tuple_struct(r, pair, 2u, e->span, &tname);
+                    if (tsi < 0) { return NULL; }
+                    tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    tup->kind = MB_TY_TUPLE;
+                    tup->span = e->span;
+                    tup->name = tname;
+                    tup->resolved_sym_idx = tsi;
+                    tup->closure_id = -1;
+                    tup->dyn_trait_idx = -1;
+                    tup->type_arg_count = 2u;
+                    tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    tup->type_args[0] = str_ref;
+                    tup->type_args[1] = str_ref;
+                    opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                              &tup, 1u, e->span, &opt_name);
+                    if (opt_ei < 0) { return NULL; }
+                    e->rt_method = MB_RT_STR_SPLIT_ONCE;
+                    e->resolved_enum_idx = opt_ei;
+                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
                     return e->resolved_ty;
                 }
                 if ((mb_str_eq_cstr(e->name, "find") || mb_str_eq_cstr(e->name, "rfind")) && e->arg_count == 1u) {
@@ -6350,6 +7873,25 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                 }
+                if (mb_str_eq_cstr(dt->name, "Write") &&
+                    (mb_str_eq_cstr(e->name, "write_str") || mb_str_eq_cstr(e->name, "write_char") ||
+                     mb_str_eq_cstr(e->name, "write_fmt")) &&
+                    e->arg_count == 1u) {
+                    int32_t eti = find_enum_tmpl_in(r, 0, mb_str_from_cstr("Result"));
+                    MbType *unit_t = make_prim_ty(r, MB_PRIM_UNIT, e->span);
+                    MbType *args2[2];
+                    MbStr cname;
+                    int32_t idx;
+                    if (resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
+                    args2[0] = unit_t;
+                    args2[1] = unit_t;
+                    idx = instantiate_enum(r, eti, args2, 2u, e->span, &cname);
+                    if (idx < 0) { return NULL; }
+                    e->rt_method = MB_RT_FMT_WRITE_STR;
+                    e->resolved_enum_idx = idx;
+                    e->resolved_ty = make_named_ty(r, cname, idx, true, false, e->span);
+                    return e->resolved_ty;
+                }
                 r_error_sym2(r, e->span, "unknown method", e->name, "on dyn trait", dt->name);
                 return NULL;
             }
@@ -6397,9 +7939,11 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = base_ty;
                     return e->resolved_ty;
                 }
-                if (mb_str_eq_cstr(e->name, "div_ceil") && e->arg_count == 1u) {
+                if ((mb_str_eq_cstr(e->name, "div_ceil") || mb_str_eq_cstr(e->name, "next_multiple_of")) &&
+                    e->arg_count == 1u) {
                     if (resolve_expr(r, e->args[0], base_ty) == NULL) { return NULL; }
-                    e->rt_method = MB_RT_INT_DIV_CEIL;
+                    e->rt_method = mb_str_eq_cstr(e->name, "div_ceil")
+                                       ? MB_RT_INT_DIV_CEIL : MB_RT_INT_NEXT_MULTIPLE_OF;
                     e->resolved_ty = base_ty;
                     return e->resolved_ty;
                 }
@@ -6602,6 +8146,14 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
                     return e->resolved_ty;
                 }
+                if (mb_str_eq_cstr(e->name, "to_ascii_lowercase") ||
+                    mb_str_eq_cstr(e->name, "to_ascii_uppercase")) {
+                    e->rt_method = mb_str_eq_cstr(e->name, "to_ascii_lowercase")
+                                       ? MB_RT_CHAR_TO_ASCII_LOWER
+                                       : MB_RT_CHAR_TO_ASCII_UPPER;
+                    e->resolved_ty = make_prim_ty(r, base_ty->prim, e->span);
+                    return e->resolved_ty;
+                }
                 if (mb_str_eq_cstr(e->name, "len_utf8")) {
                     e->rt_method = MB_RT_CHAR_LEN_UTF8;
                     e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
@@ -6685,6 +8237,22 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_enum_idx = base_ty->resolved_sym_idx;
                         e->resolved_closure_call_id = ft->closure_id;
                         e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
+                        e->resolved_ty = ret_t;
+                        return ret_t;
+                    }
+                    if (mb_str_eq_cstr(e->name, "map_or_else") && e->arg_count == 2u) {
+                        MbType *dt = resolve_expr(r, e->args[0], NULL);
+                        MbType *ft = resolve_expr(r, e->args[1], NULL);
+                        MbType *ret_t;
+                        if (dt == NULL || dt->closure_id < 0 || ft == NULL || ft->closure_id < 0) { return NULL; }
+                        if (!synthesize_closure_fn(r, dt->closure_id, NULL, 0u)) { return NULL; }
+                        if (!synthesize_closure_fn(r, ft->closure_id, &inner_t, 1u)) { return NULL; }
+                        ret_t = get_fn(r, (size_t)get_closure(r, (size_t)ft->closure_id)->fn_idx)->item->ret_ty;
+                        e->rt_method = MB_RT_OPT_MAP_OR_ELSE;
+                        e->resolved_enum_idx = base_ty->resolved_sym_idx;
+                        e->resolved_closure_call_id = ft->closure_id;
+                        e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
+                        e->resolved_alt_fn_idx = get_closure(r, (size_t)dt->closure_id)->fn_idx;
                         e->resolved_ty = ret_t;
                         return ret_t;
                     }
@@ -6792,8 +8360,17 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
                         return e->resolved_ty;
                     }
-                    if (mb_str_eq_cstr(e->name, "unwrap") && e->arg_count == 0u) {
+                    if ((mb_str_eq_cstr(e->name, "unwrap") && e->arg_count == 0u) ||
+                        (mb_str_eq_cstr(e->name, "expect") && e->arg_count == 1u)) {
+                        if (e->arg_count == 1u && resolve_expr(r, e->args[0], NULL) == NULL) { return NULL; }
                         e->rt_method = MB_RT_RES_UNWRAP;
+                        e->resolved_enum_idx = base_ty->resolved_sym_idx;
+                        e->resolved_ty = ok_t;
+                        return e->resolved_ty;
+                    }
+                    if (mb_str_eq_cstr(e->name, "unwrap_or") && e->arg_count == 1u) {
+                        if (resolve_expr(r, e->args[0], ok_t) == NULL) { return NULL; }
+                        e->rt_method = MB_RT_RES_UNWRAP_OR;
                         e->resolved_enum_idx = base_ty->resolved_sym_idx;
                         e->resolved_ty = ok_t;
                         return e->resolved_ty;
@@ -6943,6 +8520,19 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return ret_t;
                     }
                 }
+                if (mb_str_eq_cstr(st->name, "MbStrSplitIter")) {
+                    if (mb_str_eq_cstr(e->name, "next") && e->arg_count == 0u) {
+                        MbType *str_r = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
+                        MbStr opt_name;
+                        int32_t opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                                          &str_r, 1u, e->span, &opt_name);
+                        if (opt_ei < 0) { return NULL; }
+                        e->rt_method = MB_RT_STR_SPLIT_NEXT;
+                        e->resolved_enum_idx = opt_ei;
+                        e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                        return e->resolved_ty;
+                    }
+                }
                 if (mb_str_eq_cstr(st->name, "MbLines")) {
                     if (mb_str_eq_cstr(e->name, "next") && e->arg_count == 0u) {
                         MbType *str_r = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
@@ -7013,6 +8603,12 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         return e->resolved_ty;
                     }
                 }
+                if (st->name.len >= 7u && memcmp(st->name.ptr, "NonZero", 7u) == 0 &&
+                    st->field_count == 1u && mb_str_eq_cstr(e->name, "get") && e->arg_count == 0u) {
+                    e->rt_method = MB_RT_CELL_GET;
+                    e->resolved_ty = st->fields[0].ty;
+                    return e->resolved_ty;
+                }
                 if (mb_str_eq_cstr(st->name, "MbLayout")) {
                     if (mb_str_eq_cstr(e->name, "size") && e->arg_count == 0u) {
                         e->rt_method = MB_RT_LAYOUT_SIZE;
@@ -7050,6 +8646,100 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_enum_idx = idx;
                     e->resolved_ty = make_named_ty(r, cname, idx, true, false, e->span);
                     return e->resolved_ty;
+                }
+                if (mb_str_eq_cstr(st->name, "MbString") &&
+                    mb_str_eq_cstr(e->name, "as_str") && e->arg_count == 0u) {
+                    e->rt_method = MB_RT_STRING_AS_STR;
+                    e->resolved_ty = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
+                    return e->resolved_ty;
+                }
+                if (mb_str_eq_cstr(st->name, "MbFmtArguments") &&
+                    mb_str_eq_cstr(e->name, "as_str") && e->arg_count == 0u) {
+                    MbType *str_t = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), false, e->span);
+                    MbStr opt_name;
+                    int32_t opt_ei = instantiate_enum(r, find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")),
+                                                      &str_t, 1u, e->span, &opt_name);
+                    if (opt_ei < 0) { return NULL; }
+                    e->rt_method = MB_RT_FMT_ARGS_AS_STR;
+                    e->resolved_enum_idx = opt_ei;
+                    e->resolved_ty = make_named_ty(r, opt_name, opt_ei, true, false, e->span);
+                    return e->resolved_ty;
+                }
+                if (mb_str_eq_cstr(st->name, "MbFmtArguments") &&
+                    mb_str_eq_cstr(e->name, "estimated_capacity") && e->arg_count == 0u) {
+                    e->rt_method = MB_RT_FMT_ARGS_ESTIMATED_CAPACITY;
+                    e->resolved_ty = make_prim_ty(r, MB_PRIM_USIZE, e->span);
+                    return e->resolved_ty;
+                }
+                if (is_simd_struct_ty(r, base_ty, NULL, NULL)) {
+                    MbType *el_t = st->fields[0].ty->inner;
+                    size_t lanes = st->fields[0].ty->array_len;
+                    if (mb_str_eq_cstr(e->name, "to_array") && e->arg_count == 0u) {
+                        e->rt_method = MB_RT_SIMD_TO_ARRAY;
+                        e->resolved_array_len = lanes;
+                        e->resolved_ty = make_array_ty(r, el_t, lanes, e->span);
+                        return e->resolved_ty;
+                    }
+                    if (mb_str_eq_cstr(e->name, "as_array") && e->arg_count == 0u) {
+                        e->rt_method = MB_RT_SIMD_AS_ARRAY;
+                        e->resolved_array_len = lanes;
+                        e->resolved_ty = make_ref_ty(r, make_array_ty(r, el_t, lanes, e->span), false, e->span);
+                        return e->resolved_ty;
+                    }
+                    if (mb_str_eq_cstr(e->name, "to_ne_bytes") && e->arg_count == 0u) {
+                        size_t esz = (el_t->kind == MB_TY_PRIM && (el_t->prim == MB_PRIM_U8 || el_t->prim == MB_PRIM_I8)) ? 1u :
+                                     (el_t->kind == MB_TY_PRIM && (el_t->prim == MB_PRIM_U16 || el_t->prim == MB_PRIM_I16)) ? 2u :
+                                     (el_t->kind == MB_TY_PRIM && (el_t->prim == MB_PRIM_U64 || el_t->prim == MB_PRIM_I64)) ? 8u : 4u;
+                        MbStr bname;
+                        int32_t bsi = ensure_simd_struct(r, make_prim_ty(r, MB_PRIM_U8, e->span), lanes * esz, e->span, &bname);
+                        if (bsi < 0) { return NULL; }
+                        e->rt_method = MB_RT_SIMD_TO_NE_BYTES;
+                        e->resolved_struct_idx = bsi;
+                        e->resolved_array_len = lanes * esz;
+                        e->resolved_ty = make_named_ty(r, bname, bsi, false, false, e->span);
+                        return e->resolved_ty;
+                    }
+                    if (mb_str_eq_cstr(e->name, "interleave") && e->arg_count == 1u) {
+                        MbType *pair_els[2];
+                        MbType *tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                        MbStr tname;
+                        int32_t tsi;
+                        if (resolve_expr(r, e->args[0], base_ty) == NULL) { return NULL; }
+                        pair_els[0] = base_ty;
+                        pair_els[1] = base_ty;
+                        tsi = ensure_tuple_struct(r, pair_els, 2u, e->span, &tname);
+                        if (tsi < 0) { return NULL; }
+                        tup->kind = MB_TY_TUPLE;
+                        tup->span = e->span;
+                        tup->name = tname;
+                        tup->resolved_sym_idx = tsi;
+                        tup->closure_id = -1;
+                        tup->dyn_trait_idx = -1;
+                        tup->type_arg_count = 2u;
+                        tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                        tup->type_args[0] = pair_els[0];
+                        tup->type_args[1] = pair_els[1];
+                        e->rt_method = MB_RT_SIMD_INTERLEAVE;
+                        e->resolved_struct_idx = tsi;
+                        e->resolved_array_len = lanes;
+                        e->resolved_ty = tup;
+                        return tup;
+                    }
+                    if ((mb_str_eq_cstr(e->name, "rotate_elements_left") ||
+                         mb_str_eq_cstr(e->name, "rotate_elements_right")) && e->arg_count == 0u) {
+                        size_t shift = 1u;
+                        if (e->type_arg_count >= 1u) {
+                            MbType *t0 = mb_clone_type_subst(r->arena, e->type_args[0], NULL);
+                            if (resolve_type(r, t0, r->cur_mod_id, r->cur_self_ty) && t0->kind == MB_TY_CONST_VAL) {
+                                shift = t0->array_len;
+                            }
+                        }
+                        e->rt_method = mb_str_eq_cstr(e->name, "rotate_elements_left")
+                                           ? MB_RT_SIMD_ROTATE_LEFT : MB_RT_SIMD_ROTATE_RIGHT;
+                        e->resolved_array_len = shift;
+                        e->resolved_ty = base_ty;
+                        return base_ty;
+                    }
                 }
                 if (mb_str_eq_cstr(st->name, "MbAtomicU8") || mb_str_eq_cstr(st->name, "MbAtomicU32") ||
                     mb_str_eq_cstr(st->name, "MbAtomicU64") ||
@@ -7178,6 +8868,41 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         e->rt_method = MB_RT_CHUNKS_REMAINDER;
                         e->resolved_ty = make_slice_ty(r, st->fields[0].ty->inner, is_m, e->span);
                         return e->resolved_ty;
+                    }
+                    if (is_m && mb_str_eq_cstr(e->name, "zip") && e->arg_count == 1u) {
+                        MbType *bt_arg = resolve_expr(r, e->args[0], NULL);
+                        MbType *b_el = NULL;
+                        bool b_is_arr = false;
+                        size_t b_arr_len = 0u;
+                        if (bt_arg == NULL) { return NULL; }
+                        if (bt_arg->kind == MB_TY_SLICE) {
+                            b_el = bt_arg->inner;
+                        } else if (bt_arg->kind == MB_TY_REF && bt_arg->inner != NULL &&
+                                   bt_arg->inner->kind == MB_TY_ARRAY) {
+                            b_el = bt_arg->inner->inner;
+                            b_is_arr = true;
+                            b_arr_len = bt_arg->inner->array_len;
+                        } else if (bt_arg->kind == MB_TY_ARRAY) {
+                            b_el = bt_arg->inner;
+                            b_is_arr = true;
+                            b_arr_len = bt_arg->array_len;
+                        }
+                        if (b_el != NULL) {
+                            MbType *zargs[2];
+                            MbStr zname;
+                            int32_t zsi;
+                            zargs[0] = b_el;
+                            zargs[1] = st->fields[0].ty->inner;
+                            zsi = instantiate_struct(r, find_struct_tmpl_in(r, 0, mb_str_from_cstr("ZipChunksMutImm")),
+                                                     zargs, 2u, e->span, &zname);
+                            if (zsi < 0) { return NULL; }
+                            e->rt_method = MB_RT_ITER_ZIP;
+                            e->is_array_index = b_is_arr;
+                            e->resolved_array_len = b_arr_len;
+                            e->resolved_struct_idx = zsi;
+                            e->resolved_ty = make_named_ty(r, zname, zsi, false, false, e->span);
+                            return e->resolved_ty;
+                        }
                     }
                     if (!is_m && mb_str_eq_cstr(e->name, "zip") && e->arg_count == 1u) {
                         MbType *bt_arg = resolve_expr(r, e->args[0], NULL);
@@ -7313,9 +9038,25 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     }
                 }
                 if (((st->name.len > 9u && memcmp(st->name.ptr, "ZipIter__", 9u) == 0) ||
+                     (st->name.len > 12u && memcmp(st->name.ptr, "ZipIterMut__", 12u) == 0) ||
                      (st->name.len > 12u && memcmp(st->name.ptr, "RevZipIter__", 12u) == 0)) &&
                     st->field_count == 4u) {
                     bool is_rev = (st->name.len > 12u && memcmp(st->name.ptr, "RevZipIter__", 12u) == 0);
+                    bool is_zm = (st->name.len > 12u && memcmp(st->name.ptr, "ZipIterMut__", 12u) == 0);
+                    if (mb_str_eq_cstr(e->name, "enumerate") && e->arg_count == 0u) {
+                        MbType *zargs[2];
+                        MbStr zname;
+                        int32_t zsi;
+                        zargs[0] = st->fields[0].ty->inner;
+                        zargs[1] = st->fields[2].ty->inner;
+                        zsi = instantiate_struct(r, find_struct_tmpl_in(r, 0, mb_str_from_cstr(is_zm ? "EnumZipIterMut" : "EnumZipIter")),
+                                                 zargs, 2u, e->span, &zname);
+                        if (zsi < 0) { return NULL; }
+                        e->rt_method = MB_RT_ITER_ZIP;
+                        e->resolved_struct_idx = zsi;
+                        e->resolved_ty = make_named_ty(r, zname, zsi, false, false, e->span);
+                        return e->resolved_ty;
+                    }
                     if (mb_str_eq_cstr(e->name, "take_while") && e->arg_count == 1u) {
                         MbType *a_el = st->fields[0].ty->inner;
                         MbType *b_el = st->fields[2].ty->inner;
@@ -7420,18 +9161,19 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     if (mb_str_eq_cstr(e->name, "zip") && e->arg_count == 1u) {
                         MbType *bt_arg = resolve_expr(r, e->args[0], NULL);
                         if (bt_arg == NULL) { return NULL; }
-                        if (bt_arg->kind == MB_TY_ARRAY) {
+                        if (bt_arg->kind == MB_TY_ARRAY || bt_arg->kind == MB_TY_SLICE) {
                             MbType *zargs[2];
                             MbStr zname;
                             int32_t zsi;
                             zargs[0] = st->fields[0].ty->inner;
                             zargs[1] = bt_arg->inner;
-                            zsi = instantiate_struct(r, find_struct_tmpl_in(r, 0, mb_str_from_cstr("ZipMutArr")),
+                            zsi = instantiate_struct(r, find_struct_tmpl_in(r, 0, mb_str_from_cstr(
+                                                         bt_arg->kind == MB_TY_ARRAY ? "ZipMutArr" : "ZipMutSlice")),
                                                      zargs, 2u, e->span, &zname);
                             if (zsi < 0) { return NULL; }
                             e->rt_method = MB_RT_ITER_ZIP;
-                            e->is_array_index = true;
-                            e->resolved_array_len = bt_arg->array_len;
+                            e->is_array_index = (bt_arg->kind == MB_TY_ARRAY);
+                            e->resolved_array_len = (bt_arg->kind == MB_TY_ARRAY) ? bt_arg->array_len : 0u;
                             e->resolved_struct_idx = zsi;
                             e->resolved_ty = make_named_ty(r, zname, zsi, false, false, e->span);
                             return e->resolved_ty;
@@ -7580,6 +9322,19 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             const MbItem *bst = get_struct(r, (size_t)bt_arg->resolved_sym_idx);
                             if (bst->name.len > 6u && memcmp(bst->name.ptr, "Iter__", 6u) == 0 && bst->field_count == 2u) {
                                 b_el = bst->fields[0].ty->inner;
+                            } else if (bst->name.len > 9u && memcmp(bst->name.ptr, "IterMut__", 9u) == 0 && bst->field_count == 2u) {
+                                MbType *zargs[2];
+                                MbStr zname;
+                                int32_t zsi;
+                                zargs[0] = st->fields[0].ty->inner;
+                                zargs[1] = bst->fields[0].ty->inner;
+                                zsi = instantiate_struct(r, find_struct_tmpl_in(r, 0, mb_str_from_cstr("ZipIterMut")),
+                                                         zargs, 2u, e->span, &zname);
+                                if (zsi < 0) { return NULL; }
+                                e->rt_method = MB_RT_ITER_ZIP;
+                                e->resolved_struct_idx = zsi;
+                                e->resolved_ty = make_named_ty(r, zname, zsi, false, false, e->span);
+                                return e->resolved_ty;
                             } else if (bst->name.len > 16u && memcmp(bst->name.ptr, "ChunksExactMut__", 16u) == 0 &&
                                        bst->field_count >= 3u && bst->fields[0].ty->kind == MB_TY_RAW_PTR) {
                                 MbType *zargs[2];
@@ -7611,8 +9366,9 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             return e->resolved_ty;
                         }
                     }
-                    if (mb_str_eq_cstr(e->name, "all") && e->arg_count == 1u) {
-                        if (e->args[0]->kind == MB_EXPR_PATH && e->args[0]->path_seg_count == 2u &&
+                    if ((mb_str_eq_cstr(e->name, "all") || mb_str_eq_cstr(e->name, "any")) && e->arg_count == 1u) {
+                        bool is_any = mb_str_eq_cstr(e->name, "any");
+                        if (!is_any && e->args[0]->kind == MB_EXPR_PATH && e->args[0]->path_seg_count == 2u &&
                             mb_str_eq_cstr(e->args[0]->path_segs[0], "u8") &&
                             mb_str_eq_cstr(e->args[0]->path_segs[1], "is_ascii")) {
                             e->rt_method = MB_RT_ITER_ALL_ASCII;
@@ -7623,11 +9379,11 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             MbType *ref_el = make_ref_ty(r, st->fields[0].ty->inner, false, e->span);
                             MbType *ft = resolve_expr(r, e->args[0], NULL);
                             if (ft == NULL || ft->closure_id < 0) {
-                                r_error(r, e->args[0]->span, "Iter::all requires a closure predicate");
+                                r_error(r, e->args[0]->span, "Iter::all/any requires a closure predicate");
                                 return NULL;
                             }
                             if (!synthesize_closure_fn(r, ft->closure_id, &ref_el, 1u)) { return NULL; }
-                            e->rt_method = MB_RT_ITER_ALL;
+                            e->rt_method = is_any ? MB_RT_ITER_ANY : MB_RT_ITER_ALL;
                             e->resolved_closure_call_id = ft->closure_id;
                             e->resolved_fn_idx = get_closure(r, (size_t)ft->closure_id)->fn_idx;
                             e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
@@ -7954,6 +9710,33 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = base_ty;
                     return base_ty;
                 }
+                if (fi < 0 && mb_str_eq_cstr(e->name, "into") && e->arg_count == 0u && expected != NULL) {
+                    /* Blanket `impl<T, U: From<T>> Into<U> for T` */
+                    if (mb_type_eq(expected, recv_ty)) {
+                        e->rt_method = MB_RT_ITER_FROM_FN;
+                        e->resolved_ty = expected;
+                        return expected;
+                    }
+                    {
+                        int32_t from_fi = find_or_instantiate_method(r, expected, mb_str_from_cstr("from"), NULL, 0u, e->span);
+                        if (from_fi >= 0) {
+                            const MbItem *ffn = get_fn(r, (size_t)from_fi)->item;
+                            if (ffn->self_kind == MB_SELF_NONE && ffn->param_count == 1u &&
+                                mb_type_compat(ffn->params[0].ty, recv_ty)) {
+                                e->rt_method = MB_RT_INTO_FROM;
+                                e->resolved_fn_idx = from_fi;
+                                e->resolved_ty = ffn->ret_ty;
+                                return e->resolved_ty;
+                            }
+                        }
+                    }
+                    if (expected->kind == MB_TY_PRIM && recv_ty->kind == MB_TY_PRIM &&
+                        mb_prim_is_int(expected->prim) && mb_prim_is_int(recv_ty->prim)) {
+                        e->rt_method = MB_RT_INT_FROM;
+                        e->resolved_ty = expected;
+                        return expected;
+                    }
+                }
                 if (fi < 0) {
                     r_error_sym2(r, e->span, "unknown method", e->name, "on type", type_canonical_name(r, base_ty));
                     return NULL;
@@ -7963,7 +9746,8 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     r_error_sym(r, e->span, "associated function called as method without self", e->name);
                     return NULL;
                 }
-                if (fn->self_kind == MB_SELF_REF_MUT && !recv_is_mut) {
+                if (fn->self_kind == MB_SELF_REF_MUT && !recv_is_mut &&
+                    !(recv_ty->kind == MB_TY_REF && recv_ty->is_mut)) {
                     r_error_sym(r, e->span, "cannot call '&mut self' method on immutable receiver", e->name);
                     return NULL;
                 }
@@ -8017,8 +9801,16 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
         }
 
         case MB_EXPR_INDEX: {
-            MbType *bt = resolve_expr(r, e->lhs, NULL);
+            MbType *lhs_exp = NULL;
+            MbType *bt;
             MbType *usize_ty = make_prim_ty(r, MB_PRIM_USIZE, e->rhs->span);
+            if (e->rhs->kind != MB_EXPR_RANGE && expected != NULL && e->lhs->kind == MB_EXPR_IDENT) {
+                MbLocal *ml = find_local_mut(r, e->lhs->name);
+                if (ml != NULL && ml->untyped_int_let != NULL && ml->ty != NULL && ml->ty->kind == MB_TY_ARRAY) {
+                    lhs_exp = make_array_ty(r, expected, ml->ty->array_len, ml->ty->span);
+                }
+            }
+            bt = resolve_expr(r, e->lhs, lhs_exp);
             if (bt == NULL) { return NULL; }
             if (e->rhs->kind == MB_EXPR_RANGE) {
                 if (resolve_expr(r, e->rhs, usize_ty) == NULL) { return NULL; }
@@ -8050,6 +9842,45 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
             {
                 MbType *it = resolve_expr(r, e->rhs, usize_ty);
                 if (it == NULL) { return NULL; }
+                /* Support indexing slices / arrays / &str / MbString with a `Range<usize>` struct value */
+                if (it->kind == MB_TY_NAMED && !it->is_enum_ty && it->resolved_sym_idx >= 0) {
+                    const MbItem *rst = get_struct(r, (size_t)it->resolved_sym_idx);
+                    if (rst->field_count == 2u &&
+                        mb_str_eq_cstr(rst->fields[0].name, "start") &&
+                        mb_str_eq_cstr(rst->fields[1].name, "end")) {
+                        if (bt->kind == MB_TY_SLICE || bt->kind == MB_TY_ARRAY) {
+                            bool is_m = (bt->kind == MB_TY_SLICE) ? bt->is_mut : is_lvalue_mutable(r, e->lhs);
+                            e->is_slice_range_index = true;
+                            e->is_array_index = (bt->kind == MB_TY_ARRAY);
+                            e->resolved_array_len = (bt->kind == MB_TY_ARRAY) ? bt->array_len : 0u;
+                            e->resolved_ty = make_slice_ty(r, bt->inner, is_m, e->span);
+                            return e->resolved_ty;
+                        }
+                        if (bt->kind == MB_TY_REF && bt->inner != NULL && bt->inner->kind == MB_TY_ARRAY) {
+                            e->is_slice_range_index = true;
+                            e->is_array_index = true;
+                            e->resolved_array_len = bt->inner->array_len;
+                            e->resolved_ty = make_slice_ty(r, bt->inner->inner, bt->is_mut, e->span);
+                            return e->resolved_ty;
+                        }
+                        if (bt->kind == MB_TY_REF && bt->inner != NULL &&
+                            bt->inner->kind == MB_TY_PRIM && bt->inner->prim == MB_PRIM_STR) {
+                            e->is_slice_range_index = true;
+                            e->is_array_index = false;
+                            e->resolved_ty = bt;
+                            return bt;
+                        }
+                        if ((bt->kind == MB_TY_NAMED && !bt->is_enum_ty && mb_str_eq_cstr(bt->name, "MbString")) ||
+                            (bt->kind == MB_TY_REF && bt->inner != NULL && bt->inner->kind == MB_TY_NAMED &&
+                             !bt->inner->is_enum_ty && mb_str_eq_cstr(bt->inner->name, "MbString"))) {
+                            bool is_m = (bt->kind == MB_TY_REF) ? bt->is_mut : is_lvalue_mutable(r, e->lhs);
+                            e->is_slice_range_index = true;
+                            e->is_array_index = false;
+                            e->resolved_ty = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), is_m, e->span);
+                            return e->resolved_ty;
+                        }
+                    }
+                }
                 if (it->kind != MB_TY_PRIM || !mb_prim_is_unsigned(it->prim)) {
                     r_error(r, e->rhs->span, "index expression must have an unsigned integer type (e.g. usize)");
                     return NULL;
@@ -8078,8 +9909,12 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
 
         case MB_EXPR_STRUCT_LIT: {
             MbResolvedPath rp;
+            if (e->resolved_struct_idx >= 0 && e->resolved_ty != NULL) {
+                return e->resolved_ty;
+            }
             if (!resolve_mod_path(r, r->cur_mod_id, e->path_segs, e->path_seg_count, &rp)) {
-                r_error_sym(r, e->span, "unresolved struct literal path", e->path_segs[0]);
+                r_error_sym(r, e->span, "unresolved struct literal path",
+                            e->path_seg_count > 0u ? e->path_segs[0] : e->name);
                 return NULL;
             }
 
@@ -8353,6 +10188,22 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         }
                     }
                     if (hint_ty == NULL && st->pat == NULL && st->init != NULL &&
+                        is_untyped_int_array_expr(st->init)) {
+                        size_t j;
+                        MbType *el_hint = find_copy_from_slice_dst_el(r, e->tail, st->name);
+                        for (j = i + 1u; el_hint == NULL && j < e->stmt_count; j += 1u) {
+                            const MbStmt *ns = e->stmts[j];
+                            if (ns->kind == MB_STMT_EXPR) {
+                                el_hint = find_copy_from_slice_dst_el(r, ns->expr, st->name);
+                            } else if (ns->kind == MB_STMT_LET) {
+                                el_hint = find_copy_from_slice_dst_el(r, ns->init, st->name);
+                            }
+                        }
+                        if (el_hint != NULL) {
+                            hint_ty = make_array_ty(r, el_hint, 1u, st->span);
+                        }
+                    }
+                    if (hint_ty == NULL && st->pat == NULL && st->init != NULL &&
                         st->init->kind == MB_EXPR_ARRAY_LIT && st->init->is_array_repeat &&
                         st->init->lhs != NULL && st->init->lhs->kind == MB_EXPR_INT &&
                         st->init->lhs->int_suffix == MB_PRIM_NONE) {
@@ -8428,6 +10279,11 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                             continue;
                         }
                     }
+                    if (hint_ty == NULL && st->pat == NULL && expected != NULL &&
+                        e->tail != NULL && e->tail->kind == MB_EXPR_IDENT &&
+                        mb_str_eq(e->tail->name, st->name)) {
+                        hint_ty = expected;
+                    }
                     init_ty = resolve_expr(r, st->init, hint_ty);
                     if (init_ty == NULL) {
                         pop_scope(r);
@@ -8458,6 +10314,13 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                         }
                         if (st->ty == NULL && st->init != NULL && r->locals.len > 0u) {
                             if (st->init->kind == MB_EXPR_INT && st->init->int_suffix == MB_PRIM_NONE) {
+                                ((MbLocal *)r->locals.data)[r->locals.len - 1u].untyped_int_let = st;
+                            } else if (is_untyped_int_array_expr(st->init)) {
+                                ((MbLocal *)r->locals.data)[r->locals.len - 1u].untyped_int_let = st;
+                            } else if ((st->init->rt_method == MB_RT_SIMD_SPLAT &&
+                                        st->init->callee != NULL && st->init->callee->type_arg_count == 0u) ||
+                                       (st->init->rt_method == MB_RT_SIMD_FROM_ARRAY && st->init->arg_count == 1u &&
+                                        st->init->args[0]->rt_method == MB_RT_ARRAY_FROM_FN)) {
                                 ((MbLocal *)r->locals.data)[r->locals.len - 1u].untyped_int_let = st;
                             } else if (st->init->kind == MB_EXPR_IDENT) {
                                 size_t li;
@@ -8660,7 +10523,6 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
             MbPat *pat = e->for_pat;
             if (e->cond->kind == MB_EXPR_RANGE && pat != NULL && pat->kind == MB_PAT_IDENT &&
                 e->cond->lhs != NULL && e->cond->lhs->kind == MB_EXPR_INT && e->cond->lhs->int_suffix == MB_PRIM_NONE &&
-                e->cond->rhs != NULL && e->cond->rhs->kind == MB_EXPR_INT && e->cond->rhs->int_suffix == MB_PRIM_NONE &&
                 expr_uses_ident_in_index(e->then_branch, pat->name)) {
                 range_hint = make_prim_ty(r, MB_PRIM_USIZE, e->cond->span);
             }
@@ -8669,6 +10531,11 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
 
             r->scope_depth += 1u;
             if (e->cond->kind == MB_EXPR_RANGE) {
+                e->for_is_range = true;
+                e->for_bind_by_val = true;
+                e->for_elem_ty = iter_ty;
+                bind_ty = iter_ty;
+            } else if (e->cond->kind == MB_EXPR_METHOD_CALL && e->cond->rt_method == MB_RT_RANGE_STEP_BY) {
                 e->for_is_range = true;
                 e->for_bind_by_val = true;
                 e->for_elem_ty = iter_ty;
@@ -8704,6 +10571,7 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                 const MbType *it_base = (iter_ty->kind == MB_TY_REF) ? iter_ty->inner : iter_ty;
                 const MbItem *st = get_struct(r, (size_t)it_base->resolved_sym_idx);
                 if (((st->name.len > 6u && memcmp(st->name.ptr, "Iter__", 6u) == 0) ||
+                     (st->name.len > 9u && memcmp(st->name.ptr, "RevIter__", 9u) == 0) ||
                      (st->name.len > 9u && memcmp(st->name.ptr, "IterMut__", 9u) == 0)) && st->field_count >= 1u &&
                     st->fields[0].ty != NULL && st->fields[0].ty->kind == MB_TY_RAW_PTR) {
                     bool is_m = (st->name.len > 9u && memcmp(st->name.ptr, "IterMut__", 9u) == 0);
@@ -8805,6 +10673,29 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->for_elem_ty->type_args[0] = pair_els[0];
                     e->for_elem_ty->type_args[1] = pair_els[1];
                     bind_ty = e->for_elem_ty;
+                } else if (st->name.len > 17u && memcmp(st->name.ptr, "ZipChunksMutImm__", 17u) == 0 &&
+                           st->field_count == 5u) {
+                    MbType *pair_els[2];
+                    MbStr tname;
+                    int32_t tsi;
+                    pair_els[0] = make_slice_ty(r, st->fields[2].ty->inner, true, pat->span);
+                    pair_els[1] = make_ref_ty(r, st->fields[0].ty->inner, false, pat->span);
+                    tsi = ensure_tuple_struct(r, pair_els, 2u, pat->span, &tname);
+                    if (tsi < 0) { pop_scope(r); return NULL; }
+                    e->for_is_zip_imm_chunks_mut = true;
+                    e->for_bind_by_val = true;
+                    e->for_elem_ty = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    e->for_elem_ty->kind = MB_TY_TUPLE;
+                    e->for_elem_ty->span = pat->span;
+                    e->for_elem_ty->name = tname;
+                    e->for_elem_ty->resolved_sym_idx = tsi;
+                    e->for_elem_ty->closure_id = -1;
+                    e->for_elem_ty->dyn_trait_idx = -1;
+                    e->for_elem_ty->type_arg_count = 2u;
+                    e->for_elem_ty->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    e->for_elem_ty->type_args[0] = pair_els[0];
+                    e->for_elem_ty->type_args[1] = pair_els[1];
+                    bind_ty = e->for_elem_ty;
                 } else if (st->name.len > 17u && memcmp(st->name.ptr, "ZipImmChunksMut__", 17u) == 0 &&
                            st->field_count == 5u) {
                     MbType *pair_els[2];
@@ -8892,13 +10783,64 @@ static MbType *resolve_expr(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->for_elem_ty->type_args[0] = outer_els[0];
                     e->for_elem_ty->type_args[1] = outer_els[1];
                     bind_ty = e->for_elem_ty;
-                } else if (st->name.len > 11u && memcmp(st->name.ptr, "ZipMutArr__", 11u) == 0 &&
+                } else if (((st->name.len > 13u && memcmp(st->name.ptr, "EnumZipIter__", 13u) == 0) ||
+                            (st->name.len > 16u && memcmp(st->name.ptr, "EnumZipIterMut__", 16u) == 0)) &&
                            st->field_count == 4u) {
+                    bool is_ezm = (st->name.len > 16u && memcmp(st->name.ptr, "EnumZipIterMut__", 16u) == 0);
+                    MbType *inner_els[2];
+                    MbType *inner_tup = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    MbType *outer_els[2];
+                    MbStr itname;
+                    MbStr otname;
+                    int32_t itsi;
+                    int32_t otsi;
+                    inner_els[0] = make_ref_ty(r, st->fields[0].ty->inner, false, pat->span);
+                    inner_els[1] = make_ref_ty(r, st->fields[2].ty->inner, is_ezm, pat->span);
+                    itsi = ensure_tuple_struct(r, inner_els, 2u, pat->span, &itname);
+                    if (itsi < 0) { pop_scope(r); return NULL; }
+                    inner_tup->kind = MB_TY_TUPLE;
+                    inner_tup->span = pat->span;
+                    inner_tup->name = itname;
+                    inner_tup->resolved_sym_idx = itsi;
+                    inner_tup->closure_id = -1;
+                    inner_tup->dyn_trait_idx = -1;
+                    inner_tup->type_arg_count = 2u;
+                    inner_tup->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    inner_tup->type_args[0] = inner_els[0];
+                    inner_tup->type_args[1] = inner_els[1];
+                    outer_els[0] = make_prim_ty(r, MB_PRIM_USIZE, pat->span);
+                    outer_els[1] = inner_tup;
+                    otsi = ensure_tuple_struct(r, outer_els, 2u, pat->span, &otname);
+                    if (otsi < 0) { pop_scope(r); return NULL; }
+                    e->for_is_zip_mut_arr = true;
+                    e->for_bind_by_val = true;
+                    e->for_elem_ty = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+                    e->for_elem_ty->kind = MB_TY_TUPLE;
+                    e->for_elem_ty->span = pat->span;
+                    e->for_elem_ty->name = otname;
+                    e->for_elem_ty->resolved_sym_idx = otsi;
+                    e->for_elem_ty->closure_id = -1;
+                    e->for_elem_ty->dyn_trait_idx = -1;
+                    e->for_elem_ty->type_arg_count = 2u;
+                    e->for_elem_ty->type_args = (MbType **)mb_arena_alloc_array(r->arena, 2u, sizeof(MbType *), 8u);
+                    e->for_elem_ty->type_args[0] = outer_els[0];
+                    e->for_elem_ty->type_args[1] = outer_els[1];
+                    bind_ty = e->for_elem_ty;
+                } else if (((st->name.len > 11u && memcmp(st->name.ptr, "ZipMutArr__", 11u) == 0) ||
+                            (st->name.len > 13u && memcmp(st->name.ptr, "ZipMutSlice__", 13u) == 0) ||
+                            (st->name.len > 12u && memcmp(st->name.ptr, "ZipIterMut__", 12u) == 0) ||
+                            (st->name.len > 9u && memcmp(st->name.ptr, "ZipIter__", 9u) == 0)) &&
+                           st->field_count == 4u) {
+                    bool is_sl = (st->name.len > 13u && memcmp(st->name.ptr, "ZipMutSlice__", 13u) == 0);
+                    bool is_imm = (st->name.len > 9u && memcmp(st->name.ptr, "ZipIter__", 9u) == 0);
+                    bool is_im_mut = (st->name.len > 12u && memcmp(st->name.ptr, "ZipIterMut__", 12u) == 0);
                     MbType *pair_els[2];
                     MbStr tname;
                     int32_t tsi;
-                    pair_els[0] = make_ref_ty(r, st->fields[0].ty->inner, true, pat->span);
-                    pair_els[1] = st->fields[2].ty->inner;
+                    pair_els[0] = make_ref_ty(r, st->fields[0].ty->inner, !(is_imm || is_im_mut), pat->span);
+                    pair_els[1] = (is_sl || is_imm || is_im_mut)
+                                      ? make_ref_ty(r, st->fields[2].ty->inner, is_im_mut, pat->span)
+                                      : st->fields[2].ty->inner;
                     tsi = ensure_tuple_struct(r, pair_els, 2u, pat->span, &tname);
                     if (tsi < 0) { pop_scope(r); return NULL; }
                     e->for_is_zip_mut_arr = true;
@@ -9238,16 +11180,27 @@ static bool register_prelude_enums(MbResolver *r) {
         "Binary", "LowerHex", "UpperHex", "Octal", "Pointer", "LowerExp", "UpperExp",
         "AllocatorClone", "StaticAllocator", "Unpin", "ToString",
         "CoerceUnsized", "DispatchFromDyn", "Unsize", "Try", "FromResidual",
-        "TrustedLen", "Step", "Termination", "RangeBounds", "SliceIndex", "Pattern", "PinSafePointer", "GlobalAlloc"
+        "TrustedLen", "Step", "Termination", "RangeBounds", "SliceIndex", "Pattern", "PinSafePointer", "GlobalAlloc",
+        "Swizzle", "Sum", "Product", "UnwindSafe", "RefUnwindSafe"
     };
     static const char *const k_rt_structs[] = {
-        "MbLayout", "MbDuration", "MbOrdering", "MbFmtFormatter", "MbChars", "MbCharIndices", "MbLines",
-        "MbAtomicU8", "MbAtomicU32", "MbAtomicU64", "MbAtomicUsize", "MbAtomicBool", "AllocError"
+        "MbLayout", "MbDuration", "MbOrdering", "MbFmtFormatter", "MbChars", "MbCharIndices", "MbLines", "MbStrSplitIter",
+        "MbLocation", "MbGlobal", "MbInfallible", "MbFmtError", "MbFmtArguments", "MbRangeFull", "MbTryFromIntError",
+        "MbString", "MbUtf8Chunks",
+        "MbAtomicU8", "MbAtomicU16", "MbAtomicU32", "MbAtomicU64", "MbAtomicI32", "MbAtomicI64",
+        "MbAtomicUsize", "MbAtomicBool", "MbAtomicPtr", "AllocError"
     };
     size_t i;
     MbSpan sp;
     memset(&sp, 0, sizeof(sp));
 
+    /* Register all 69 canonical core::/alloc:: traits from wired core_prelude.c */
+    for (i = 0u; i < mb_core_trait_count(); i += 1u) {
+        const MbCoreTraitInfo *cti = mb_core_trait_at(i);
+        if (cti != NULL && cti->name != NULL) {
+            if (!add_prelude_trait(r, cti->name)) { return false; }
+        }
+    }
     for (i = 0u; i < sizeof(k_builtin_traits) / sizeof(k_builtin_traits[0]); i += 1u) {
         if (!add_prelude_trait(r, k_builtin_traits[i])) { return false; }
     }
@@ -9256,11 +11209,50 @@ static bool register_prelude_enums(MbResolver *r) {
     }
     /* Generic core structs */
     if (!add_prelude_generic_struct1(r, "Range", "start", false, "end")) { return false; }
+    if (!add_prelude_generic_struct1(r, "RangeInclusive", "start", false, "end")) { return false; }
+    if (!add_prelude_generic_struct1(r, "RangeFrom", "start", false, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "RangeTo", "end", false, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "RangeToInclusive", "end", false, NULL)) { return false; }
     if (!add_prelude_generic_struct1(r, "Cell", "value", false, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "RefCell", "value", false, NULL)) { return false; }
     if (!add_prelude_generic_struct1(r, "UnsafeCell", "value", false, NULL)) { return false; }
     if (!add_prelude_generic_struct1(r, "MaybeUninit", "value", false, NULL)) { return false; }
     if (!add_prelude_generic_struct1(r, "ManuallyDrop", "value", false, NULL)) { return false; }
     if (!add_prelude_generic_struct1(r, "NonNull", "ptr", true, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "Pin", "pointer", false, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "Box", "ptr", true, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "Arc", "ptr", true, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "Rc", "ptr", true, NULL)) { return false; }
+    if (!add_prelude_generic_struct1(r, "NonZero", "value", false, NULL)) { return false; }
+    /* Concrete NonZero* transparent 1-field structs */
+    {
+        static const struct { const char *name; MbPrimKind pk; } k_nz[] = {
+            { "NonZeroU8", MB_PRIM_U8 }, { "NonZeroU16", MB_PRIM_U16 },
+            { "NonZeroU32", MB_PRIM_U32 }, { "NonZeroU64", MB_PRIM_U64 },
+            { "NonZeroU128", MB_PRIM_U128 }, { "NonZeroUsize", MB_PRIM_USIZE },
+            { "NonZeroI8", MB_PRIM_I8 }, { "NonZeroI16", MB_PRIM_I16 },
+            { "NonZeroI32", MB_PRIM_I32 }, { "NonZeroI64", MB_PRIM_I64 },
+            { "NonZeroI128", MB_PRIM_I128 }, { "NonZeroIsize", MB_PRIM_ISIZE }
+        };
+        for (i = 0u; i < sizeof(k_nz) / sizeof(k_nz[0]); i += 1u) {
+            if (find_struct_tmpl_in(r, 0, mb_str_from_cstr(k_nz[i].name)) < 0) {
+                MbItem *st = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
+                MbFieldDecl *fld = (MbFieldDecl *)mb_arena_alloc(r->arena, sizeof(MbFieldDecl), 8u);
+                MbSymItem si;
+                fld->name = mb_str_from_cstr("value");
+                fld->ty = make_prim_ty(r, k_nz[i].pk, sp);
+                st->kind = MB_ITEM_STRUCT;
+                st->name = mb_str_from_cstr(k_nz[i].name);
+                st->fields = fld;
+                st->field_count = 1u;
+                si.item = st;
+                si.mod_id = 0;
+                si.local_name = st->name;
+                si.c_name = st->name;
+                if (!rvec_push(&r->struct_tmpls, &si)) { return false; }
+            }
+        }
+    }
     if (find_struct_tmpl_in(r, 0, mb_str_from_cstr("MapIter")) < 0) {
         MbItem *it = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
         MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbGenericParam), 8u);
@@ -9509,9 +11501,9 @@ static bool register_prelude_enums(MbResolver *r) {
         }
     }
     {
-        static const char *const k_zip_iters[] = { "ZipIter", "RevZipIter", "ZipMutArr", "ZipMutMut" };
+        static const char *const k_zip_iters[] = { "ZipIter", "RevZipIter", "ZipMutArr", "ZipMutSlice", "ZipMutMut", "EnumZipIter", "ZipIterMut", "EnumZipIterMut" };
         size_t zi;
-        for (zi = 0u; zi < 4u; zi += 1u) {
+        for (zi = 0u; zi < 8u; zi += 1u) {
             if (find_struct_tmpl_in(r, 0, mb_str_from_cstr(k_zip_iters[zi])) < 0) {
                 MbItem *it = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
                 MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbGenericParam), 8u);
@@ -9608,9 +11600,9 @@ static bool register_prelude_enums(MbResolver *r) {
         if (!rvec_push(&r->struct_tmpls, &si)) { return false; }
     }
     {
-        static const char *const k_zmc_names[] = { "ZipMutChunks", "ZipImmChunksMut" };
+        static const char *const k_zmc_names[] = { "ZipMutChunks", "ZipImmChunksMut", "ZipChunksMutImm" };
         size_t zmi;
-        for (zmi = 0u; zmi < 2u; zmi += 1u) {
+        for (zmi = 0u; zmi < 3u; zmi += 1u) {
             if (find_struct_tmpl_in(r, 0, mb_str_from_cstr(k_zmc_names[zmi])) < 0) {
                 MbItem *it = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
                 MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbGenericParam), 8u);
@@ -9685,6 +11677,56 @@ static bool register_prelude_enums(MbResolver *r) {
         si.local_name = pd->name;
         si.c_name = pd->name;
         if (!rvec_push(&r->struct_tmpls, &si)) { return false; }
+    }
+
+    if (find_enum_tmpl_in(r, 0, mb_str_from_cstr("Bound")) < 0) {
+        MbItem *bd = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
+        MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 1u, sizeof(MbGenericParam), 8u);
+        MbVariantDecl *vars = (MbVariantDecl *)mb_arena_alloc_array(r->arena, 3u, sizeof(MbVariantDecl), 8u);
+        MbType *tp = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+        MbType **inc_tys = (MbType **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbType *), 8u);
+        MbType **exc_tys = (MbType **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbType *), 8u);
+        MbSymItem si;
+        gp[0].name = mb_str_from_cstr("T");
+        tp->kind = MB_TY_TYPE_PARAM; tp->name = mb_str_from_cstr("T");
+        tp->resolved_sym_idx = -1; tp->closure_id = -1; tp->dyn_trait_idx = -1;
+        inc_tys[0] = tp; exc_tys[0] = tp;
+        vars[0].name = mb_str_from_cstr("Included"); vars[0].kind = MB_VAR_TUPLE;
+        vars[0].tuple_tys = inc_tys; vars[0].tuple_count = 1u;
+        vars[1].name = mb_str_from_cstr("Excluded"); vars[1].kind = MB_VAR_TUPLE;
+        vars[1].tuple_tys = exc_tys; vars[1].tuple_count = 1u;
+        vars[2].name = mb_str_from_cstr("Unbounded"); vars[2].kind = MB_VAR_UNIT;
+        bd->kind = MB_ITEM_ENUM; bd->name = mb_str_from_cstr("Bound");
+        bd->generics = gp; bd->generic_count = 1u;
+        bd->variants = vars; bd->variant_count = 3u;
+        si.item = bd; si.mod_id = 0; si.local_name = bd->name; si.c_name = bd->name;
+        if (!rvec_push(&r->enum_tmpls, &si)) { return false; }
+    }
+
+    if (find_enum_tmpl_in(r, 0, mb_str_from_cstr("ControlFlow")) < 0) {
+        MbItem *cf = (MbItem *)mb_arena_alloc(r->arena, sizeof(MbItem), 8u);
+        MbGenericParam *gp = (MbGenericParam *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbGenericParam), 8u);
+        MbVariantDecl *vars = (MbVariantDecl *)mb_arena_alloc_array(r->arena, 2u, sizeof(MbVariantDecl), 8u);
+        MbType *tp_b = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+        MbType *tp_c = (MbType *)mb_arena_alloc(r->arena, sizeof(MbType), 8u);
+        MbType **c_tys = (MbType **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbType *), 8u);
+        MbType **b_tys = (MbType **)mb_arena_alloc_array(r->arena, 1u, sizeof(MbType *), 8u);
+        MbSymItem si;
+        gp[0].name = mb_str_from_cstr("B"); gp[1].name = mb_str_from_cstr("C");
+        tp_b->kind = MB_TY_TYPE_PARAM; tp_b->name = mb_str_from_cstr("B");
+        tp_b->resolved_sym_idx = -1; tp_b->closure_id = -1; tp_b->dyn_trait_idx = -1;
+        tp_c->kind = MB_TY_TYPE_PARAM; tp_c->name = mb_str_from_cstr("C");
+        tp_c->resolved_sym_idx = -1; tp_c->closure_id = -1; tp_c->dyn_trait_idx = -1;
+        c_tys[0] = tp_c; b_tys[0] = tp_b;
+        vars[0].name = mb_str_from_cstr("Continue"); vars[0].kind = MB_VAR_TUPLE;
+        vars[0].tuple_tys = c_tys; vars[0].tuple_count = 1u;
+        vars[1].name = mb_str_from_cstr("Break"); vars[1].kind = MB_VAR_TUPLE;
+        vars[1].tuple_tys = b_tys; vars[1].tuple_count = 1u;
+        cf->kind = MB_ITEM_ENUM; cf->name = mb_str_from_cstr("ControlFlow");
+        cf->generics = gp; cf->generic_count = 2u;
+        cf->variants = vars; cf->variant_count = 2u;
+        si.item = cf; si.mod_id = 0; si.local_name = cf->name; si.c_name = cf->name;
+        if (!rvec_push(&r->enum_tmpls, &si)) { return false; }
     }
 
     if (find_enum_tmpl_in(r, 0, mb_str_from_cstr("Option")) < 0) {
@@ -10328,7 +12370,7 @@ bool mb_resolve_module(
                 ti = find_trait_in(&r, rp.mod_id, tname);
                 if (ti < 0) { ti = find_trait_in(&r, 0, tname); }
                 if (ti < 0) {
-                    /* Cross-submodule trait lookup within the same crate (handles pub use re-exports) */
+                    /* Cross-submodule & cross-extern-crate trait lookup (handles pub use re-exports) */
                     size_t tk;
                     int32_t my_root = get_mod(&r, ir->mod_id)->crate_root_id;
                     for (tk = 0u; tk < r.traits.len; tk += 1u) {
@@ -10338,6 +12380,28 @@ bool mb_resolve_module(
                             ti = (int32_t)tk;
                             break;
                         }
+                    }
+                    if (ti < 0) {
+                        for (tk = 0u; tk < r.traits.len; tk += 1u) {
+                            MbSymItem *cand = get_trait(&r, tk);
+                            if (mb_str_eq(cand->local_name, tname)) {
+                                ti = (int32_t)tk;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (ti < 0) {
+                /* Fallback to wired core_prelude.c canonical core::/alloc:: trait registry */
+                char tbuf[128];
+                MbStr tail = imp->trait_path.segs[imp->trait_path.seg_count - 1u];
+                if (tail.len > 0u && tail.len < sizeof(tbuf)) {
+                    memcpy(tbuf, tail.ptr, tail.len);
+                    tbuf[tail.len] = '\0';
+                    if (mb_core_lookup_trait(tbuf) != NULL &&
+                        add_prelude_trait(&r, mb_core_lookup_trait(tbuf)->name)) {
+                        ti = find_trait_in(&r, 0, mb_str_from_cstr(mb_core_lookup_trait(tbuf)->name));
                     }
                 }
             }

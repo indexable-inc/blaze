@@ -1170,6 +1170,7 @@ static bool collect_mblaze_sources(
         const char *header_inc;
         const char *src_file;
     } OPTIONAL_MODS[] = {
+        { "\"core_prelude.h\"", "core_prelude.c" },
         { "\"const_eval.h\"",   "const_eval.c"   },
         { "\"trait_solver.h\"", "trait_solver.c" },
         { "\"workspace.h\"",    "workspace.c"    }

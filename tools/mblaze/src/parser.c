@@ -711,7 +711,8 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
                 }
                 if (p_eat(p, MB_TOK_EQ)) {
                     /* Stop before `>` closing generic param list (precedence 7 > comparison `>`). */
-                    if (parse_expr(p, 7, false) == NULL) {
+                    gp.default_const_expr = parse_expr(p, 7, false);
+                    if (gp.default_const_expr == NULL) {
                         vec_free(&params);
                         return false;
                     }
@@ -735,7 +736,8 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
                 }
             }
             if (p_eat(p, MB_TOK_EQ)) {
-                if (parse_type(p) == NULL) {
+                gp.default_ty = parse_type(p);
+                if (gp.default_ty == NULL) {
                     vec_free(&params);
                     return false;
                 }
@@ -1230,8 +1232,10 @@ static MbType *parse_type(MbParser *p) {
                         arr->array_len = len_e->int_val;
                     } else if (len_e->kind == MB_EXPR_IDENT) {
                         arr->array_len_const = len_e->name;
-                    } else if (len_e->kind == MB_EXPR_PATH && len_e->path_seg_count > 0u) {
-                        arr->array_len_const = len_e->path_segs[len_e->path_seg_count - 1u];
+                    } else if (len_e->kind == MB_EXPR_PATH && len_e->path_seg_count == 1u) {
+                        arr->array_len_const = len_e->path_segs[0];
+                    } else {
+                        arr->array_len_expr = len_e;
                     }
                 }
                 if (!p_expect(p, MB_TOK_RBRACKET)) {
@@ -1301,8 +1305,10 @@ static MbType *parse_type(MbParser *p) {
                 ty->array_len = len_e->int_val;
             } else if (len_e->kind == MB_EXPR_IDENT) {
                 ty->array_len_const = len_e->name;
-            } else if (len_e->kind == MB_EXPR_PATH && len_e->path_seg_count > 0u) {
-                ty->array_len_const = len_e->path_segs[len_e->path_seg_count - 1u];
+            } else if (len_e->kind == MB_EXPR_PATH && len_e->path_seg_count == 1u) {
+                ty->array_len_const = len_e->path_segs[0];
+            } else {
+                ty->array_len_expr = len_e;
             }
         }
         if (!p_expect(p, MB_TOK_RBRACKET)) {
@@ -4670,6 +4676,8 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
                 vec_free(&assoc_consts);
                 return NULL;
             }
+            at.generics = gat_params;
+            at.generic_count = gat_count;
             if (p_eat(p, MB_TOK_COLON)) {
                 if (!parse_trait_bounds(p, &at.bounds, &at.bound_count)) {
                     vec_free(&methods);
@@ -4858,6 +4866,8 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
                 vec_free(&assoc_consts);
                 return NULL;
             }
+            at.generics = gat_params;
+            at.generic_count = gat_count;
             at.ty = parse_type(p);
             if (at.ty == NULL || !parse_where_clause(p, gat_params, gat_count) || !p_expect(p, MB_TOK_SEMI)) {
                 vec_free(&methods);

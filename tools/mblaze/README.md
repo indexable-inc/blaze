@@ -25,24 +25,36 @@ and CompCert using only the six ISO C99 headers (`<stdint.h>`, `<stddef.h>`, `<s
 # 1. Build mblaze (strict ISO C99 + ASan/UBSan)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined \
   tools/mblaze/src/arena.c tools/mblaze/src/lexer.c tools/mblaze/src/macro.c \
-  tools/mblaze/src/clone.c tools/mblaze/src/const_eval.c tools/mblaze/src/trait_solver.c \
-  tools/mblaze/src/parser.c tools/mblaze/src/resolve.c \
-  tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
+  tools/mblaze/src/clone.c tools/mblaze/src/core_prelude.c tools/mblaze/src/const_eval.c \
+  tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
+  tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (20/20 tests incl. 10 real crates live + 16 leaf .o + 11 full real crates .o + 5-mod harness)
+# 2. Run full suite (22/22 tests incl. 15 real crates live + 16 leaf .o + 17 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 47 targets (pass --cc1 clang --cc2 gcc-14 for 2-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 55 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Wave D + Wave E + Wave F)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–G)
 
-- **Wired Engines & Runtime Shims (Wave F):**
+- **Wired Engines & Runtime Shims (Waves F–G):**
+  - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
+    `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
+    built-in traits; 393 methods).
+  - `src/workspace.{h,c}` wired into `main.c` (`mblaze --workspace <crate-dir>` automatic
+    Cargo.toml topological dependency resolution + `--print-graph`).
+  - Portable ISO C99 **`core::simd::Simd<T, N>`** lowered to nominal structs (`Simd__<T>__<N>`)
+    with element-wise ops, `from_array`/`splat`/`from_slice`/`from_le_bytes`/`to_array`/`as_array`/
+    `rotate_elements_{left,right}`/`interleave`/`swizzle` — proven live on full unmodified
+    `crates/blaze-blake3`!
+  - Defaulted generic type/const params, GATs (`type Item<T>`), transitive & glob `pub use`,
+    overloaded generic trait-method return-type disambiguation (`Narrow<T>`/`Widen<T>`), computed
+    array length expressions (`[T; MAX_DEPTH + 1]`), and full `str`/`slice`/`Range` helpers.
   - `src/const_eval.{h,c}` wired into `resolve.c` / `emit_c99.c` for compile-time `const fn` &
     inherent enum `const fn` methods, const struct/enum/array initializers, and `const` array
     lengths (`PackageEdition::BLAZE_DEFAULT`, `const N: usize = ...`).

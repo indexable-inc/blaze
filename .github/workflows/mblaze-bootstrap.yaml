@@ -28,6 +28,12 @@ on:
       - "crates/blaze-memchr/**"
       - "crates/blaze-bitflags/**"
       - "crates/blaze-sha256/**"
+      - "crates/blaze-blake3/**"
+      - "crates/blaze-sha1/**"
+      - "crates/blaze-sfi-verify/**"
+      - "crates/blaze-text-size/**"
+      - "crates/blaze-sniff/**"
+      - "crates/blaze-query/**"
       - "crates/blaze-mem/src/align.rs"
       - "crates/blaze-mem/src/racy.rs"
       - "crates/blaze-own/src/**"
@@ -52,6 +58,12 @@ on:
       - "crates/blaze-memchr/**"
       - "crates/blaze-bitflags/**"
       - "crates/blaze-sha256/**"
+      - "crates/blaze-blake3/**"
+      - "crates/blaze-sha1/**"
+      - "crates/blaze-sfi-verify/**"
+      - "crates/blaze-text-size/**"
+      - "crates/blaze-sniff/**"
+      - "crates/blaze-query/**"
       - "crates/blaze-mem/src/align.rs"
       - "crates/blaze-mem/src/racy.rs"
       - "crates/blaze-own/src/**"
@@ -170,8 +182,10 @@ jobs:
             tools/mblaze/src/lexer.c
             tools/mblaze/src/macro.c
             tools/mblaze/src/clone.c
+            tools/mblaze/src/core_prelude.c
             tools/mblaze/src/const_eval.c
             tools/mblaze/src/trait_solver.c
+            tools/mblaze/src/workspace.c
             tools/mblaze/src/parser.c
             tools/mblaze/src/resolve.c
             tools/mblaze/src/emit_c99.c
