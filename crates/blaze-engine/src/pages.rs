@@ -1984,22 +1984,39 @@ pub fn encode_compact<'a>(
     encode_compact_inner(kept, tasks, last, None, PagesPlant::None, alloc)
 }
 
+/// Whether a whole-answer compact encode of `kept` over `last` keeps `last`'s exact compact
+/// paging geometry (`bits` and `compact == true`), so cloning `last`'s [`TaskTable`] preserves
+/// existing `TaskId`s and avoids rewriting unchanged pages on `Phases` saves.
+pub fn reuses_compact_paging(kept: &Kept<'_>, last: Option<&Root<'_>>) -> bool {
+    let Some(root) = last else { return false };
+    if !root.compact {
+        return false;
+    }
+    let (bits, _) = estimate_whole_bits(kept, Some(root), None, true, true);
+    bits == root.bits
+}
+
 /// [`encode_compact`] with caller-supplied parallel executors for pre-page partitioning +
 /// sharded name/cell collection (`run_parts`) and `BEP8` page + `BEX2` task-chunk encoding
 /// (`run_pages`), keeping output byte-for-byte identical to serial [`encode_compact`] (Rule 25).
-pub fn encode_compact_par<'k, 'm, 't, 'a, FP, F>(
+/// When `last` uses 2-level radix paging (`bits > RADIX_FLAT_MAX_BITS`), `get_radix` reads dirty
+/// old radix leaf shards so unchanged pages inside dirty shards are never rewritten.
+#[expect(clippy::too_many_arguments, reason = "parallel compact whole-answer encoder with radix shard lookup")]
+pub fn encode_compact_par<'k, 'm, 't, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     tasks: &'k mut TaskTable<'t>,
     last: Option<&Root<'_>>,
+    get_radix: G,
     alloc: SharedAlloc<'a>,
     run_parts: FP,
     run_pages: F,
 ) -> Result<EncodedPar<'a>, PagesError>
 where
+    G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
-    encode_compact_with(kept, tasks, last, None, PagesPlant::None, true, alloc, run_parts, run_pages)
+    encode_compact_with(kept, tasks, last, None, PagesPlant::None, true, get_radix, alloc, run_parts, run_pages)
 }
 
 /// [`encode_compact`] at an explicit `bits` count (clamped to `1..=MOST_BITS`), for testing
@@ -2035,6 +2052,7 @@ fn encode_compact_inner<'a>(
         forced_bits,
         plant,
         false,
+        |_| None,
         alloc,
         |jobs| run_parts_serial(jobs, alloc),
         |jobs| run_whole_serial(jobs, alloc),
@@ -2043,18 +2061,20 @@ fn encode_compact_inner<'a>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "unified compact whole-answer encoder shared by serial and parallel paths")]
-fn encode_compact_with<'k, 'm, 't, 'a, FP, F>(
+fn encode_compact_with<'k, 'm, 't, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     tasks: &'k mut TaskTable<'t>,
     last: Option<&Root<'_>>,
     forced_bits: Option<u8>,
     plant: PagesPlant,
     par_task_chunks: bool,
+    get_radix: G,
     alloc: SharedAlloc<'a>,
     run_parts: FP,
     run_pages: F,
 ) -> Result<EncodedPar<'a>, PagesError>
 where
+    G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
@@ -2211,6 +2231,7 @@ where
         pre_chunk_puts,
         sections,
         plant,
+        get_radix,
         alloc,
         run_pages,
     ))
@@ -2254,14 +2275,16 @@ pub fn encode<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, alloc: SharedAlloc<'
 /// serialize pages, compute per-file plan digests, BLAKE3-hash, and CRC-32C-checksum every
 /// non-empty page in parallel while producing output byte-for-byte identical to serial [`encode`]
 /// (Rule 25).
-pub fn encode_par<'k, 'm, 'a, FP, F>(
+pub fn encode_par<'k, 'm, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
+    get_radix: G,
     alloc: SharedAlloc<'a>,
     run_parts: FP,
     run_pages: F,
 ) -> EncodedPar<'a>
 where
+    G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
@@ -2271,6 +2294,7 @@ where
         None,
         0,
         PagesPlant::None,
+        get_radix,
         alloc,
         run_parts,
         run_pages,
@@ -2286,6 +2310,7 @@ pub fn encode_at_bits<'a>(kept: &Kept<'_>, bits: u8, alloc: SharedAlloc<'a>) -> 
         Some(bits.clamp(1, MOST_BITS)),
         0,
         PagesPlant::None,
+        |_| None,
         alloc,
         |jobs| run_parts_serial(jobs, alloc),
         |jobs| run_whole_serial(jobs, alloc),
@@ -2301,6 +2326,7 @@ pub fn encode_planted<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, plant: Pages
         None,
         0,
         plant,
+        |_| None,
         alloc,
         |jobs| run_parts_serial(jobs, alloc),
         |jobs| run_whole_serial(jobs, alloc),
@@ -2309,17 +2335,19 @@ pub fn encode_planted<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, plant: Pages
 }
 
 #[expect(clippy::too_many_arguments, reason = "self-contained whole-answer BEP8 encoder")]
-fn encode_inner<'k, 'm, 'a, FP, F>(
+fn encode_inner<'k, 'm, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
     forced_bits: Option<u8>,
     page_flags: u8,
     plant: PagesPlant,
+    get_radix: G,
     alloc: SharedAlloc<'a>,
     run_parts: FP,
     run_pages: F,
 ) -> EncodedPar<'a>
 where
+    G: FnMut(Key) -> Got<'g>,
     FP: FnOnce(&[PartitionJob<'k, 'm>]) -> SVec<'a, PartitionBuilt<'k, 'm, 'a>>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
@@ -2379,13 +2407,14 @@ where
         SVec::new_in(alloc),
         sections,
         plant,
+        get_radix,
         alloc,
         run_pages,
     )
 }
 
 #[expect(clippy::too_many_arguments, reason = "whole-answer BEP8 page & BEX2 chunk encoder")]
-fn encode_after_parts<'k, 'm, 't, 'a, F>(
+fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
     bits: u8,
@@ -2397,10 +2426,12 @@ fn encode_after_parts<'k, 'm, 't, 'a, F>(
     mut chunk_puts: SVec<'a, (Key, SVec<'a, u8>)>,
     sections: SectionParts<'k, 'm, 'a>,
     plant: PagesPlant,
+    mut get_radix: G,
     alloc: SharedAlloc<'a>,
     run_pages: F,
 ) -> EncodedPar<'a>
 where
+    G: FnMut(Key) -> Got<'g>,
     F: FnOnce(&[WholePageJob<'_, '_, '_>]) -> SVec<'a, WholePageBuilt<'a>>,
 {
     let answer = &kept.answer;
@@ -2559,6 +2590,8 @@ where
     let mut bytes = 0u64;
     let mut live_pages = 0u32;
 
+    let mut page_deltas: Option<SVec<'a, PageDelta>> = None;
+
     if radix_same_paging {
         for one in built.iter_mut() {
             let idx = usize::try_from(one.index).unwrap_or(0);
@@ -2573,22 +2606,67 @@ where
         }
         let shard_count = 1usize << (bits - RADIX_LEAF_BITS);
         let mut shard_unchanged: SVec<'a, bool> = Vec::with_capacity_in(shard_count, alloc);
+        let mut old_shards: SVec<'a, Option<RadixShard<'a>>> = Vec::with_capacity_in(shard_count, alloc);
+        let mut all_old_shards_known = true;
         for shard_idx in 0..shard_count {
             let from = shard_idx * RADIX_LEAF_PAGES;
             let to = from + RADIX_LEAF_PAGES;
             let shard_u32 = u32::try_from(shard_idx).unwrap_or(u32::MAX);
             let slice = pages.get(from..to).unwrap_or(&[]);
-            let unchanged = changes::encode_radix_shard(bits, shard_u32, slice, alloc)
-                .is_some_and(|(shard_key, _)| same_paging.is_some_and(|r| r.page_shards.get(shard_idx) == Some(&shard_key)));
+            let old_shard_key = same_paging
+                .and_then(|r| r.page_shards.get(shard_idx).copied())
+                .unwrap_or_default();
+            let unchanged = match changes::encode_radix_shard(bits, shard_u32, slice, alloc) {
+                Some((shard_key, _)) => old_shard_key == shard_key,
+                None => old_shard_key == Key::default(),
+            };
             shard_unchanged.push(unchanged);
+            if unchanged || old_shard_key == Key::default() {
+                old_shards.push(None);
+            } else {
+                let decoded = get_radix(old_shard_key)
+                    .and_then(Result::ok)
+                    .and_then(|sealed| decode_radix_shard(sealed, shard_u32, bits, alloc).ok());
+                if decoded.is_none() {
+                    all_old_shards_known = false;
+                }
+                old_shards.push(decoded);
+            }
         }
         for one in built {
-            let (shard_idx, _) = Root::shard_of(usize::try_from(one.index).unwrap_or(0));
-            if !shard_unchanged.get(shard_idx).copied().unwrap_or(false) {
+            let (shard_idx, slot) = Root::shard_of(usize::try_from(one.index).unwrap_or(0));
+            let unchanged = shard_unchanged.get(shard_idx).copied().unwrap_or(false)
+                || old_shards
+                    .get(shard_idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|shard| shard.keys[slot] == one.key);
+            if !unchanged {
                 records.push((one.key, one.records));
                 puts.push((one.key, one.bytes));
                 page_crcs.push(one.crc);
             }
+        }
+        if all_old_shards_known {
+            let mut deltas = Vec::new_in(alloc);
+            for shard_idx in 0..shard_count {
+                if shard_unchanged.get(shard_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                let from = shard_idx * RADIX_LEAF_PAGES;
+                let old_keys = old_shards.get(shard_idx).and_then(Option::as_ref);
+                for slot in 0..RADIX_LEAF_PAGES {
+                    let old = old_keys.map_or(Key::default(), |shard| shard.keys[slot]);
+                    let new = pages.get(from + slot).copied().unwrap_or_default();
+                    if old != new {
+                        deltas.push(PageDelta {
+                            index: u32::try_from(from + slot).unwrap_or(u32::MAX),
+                            old,
+                            new,
+                        });
+                    }
+                }
+            }
+            page_deltas = Some(deltas);
         }
     } else {
         for one in built {
@@ -2621,7 +2699,7 @@ where
     directory.live_pages = live_pages;
     directory.compact = compact;
     directory.task_chunks = task_chunks;
-    let encoded = directory.finish_whole(pages, same_paging, puts, task_puts, records, plant, alloc);
+    let encoded = directory.finish_whole(pages, same_paging, puts, task_puts, records, page_deltas, plant, alloc);
     EncodedPar { encoded, page_crcs }
 }
 
@@ -3108,6 +3186,7 @@ mod codex_regression_tests {
         let par_rev_out = encode_par(
             &kept,
             None,
+            |_| None,
             alloc,
             |part_jobs| {
                 let mut out = Vec::with_capacity_in(part_jobs.len(), alloc);
@@ -3822,6 +3901,7 @@ mod codex_regression_tests {
             &kept,
             &mut rev_tasks,
             None,
+            |_| None,
             alloc,
             |part_jobs| {
                 part_jobs_seen = part_jobs.len();
@@ -3860,6 +3940,7 @@ mod codex_regression_tests {
             &kept,
             &mut mt_tasks,
             None,
+            |_| None,
             alloc,
             |part_jobs| {
                 let mut out = Vec::with_capacity_in(part_jobs.len(), alloc);
@@ -4005,6 +4086,7 @@ mod codex_regression_tests {
             &kept,
             &mut t_par,
             None,
+            |_| None,
             alloc,
             |jobs| {
                 let mut out = Vec::with_capacity_in(jobs.len(), alloc);
@@ -4375,5 +4457,132 @@ mod codex_regression_tests {
             1,
             "causal: wake_with_mask_from_readers must scan the READERS page once, not once per reader"
         );
+    }
+
+    #[test]
+    fn encode_compact_radix_reuses_unchanged_pages_inside_dirty_shards() {
+        let alloc = blaze_own::testing::heap().shared();
+        let make_kept = |mutated_idx: Option<u32>, serial: Gen| {
+            let mut kept = Kept::new_in(alloc);
+            kept.answer.serial = serial;
+            let phase = Phase::new(Stage::Bodies, 0);
+            let file = Name::new(Kind::FileItems, ContentId::of("radix dedup file", b"f"));
+            kept.places.insert(file, FilePlace { unit: file, edition: 3, flags: 0 });
+            let mut file_members = Vec::new_in(alloc);
+            for i in 0..600u32 {
+                let name = Name::new(Kind::BodyCheck, ContentId::of("radix dedup task", &i.to_le_bytes()));
+                file_members.push(name);
+                let src = ContentId::of("radix dedup src", &i.to_le_bytes());
+                let out_tag = if mutated_idx == Some(i) { b"mutated".as_slice() } else { b"base".as_slice() };
+                let out = ContentId::of("radix dedup out", &[&i.to_le_bytes()[..], out_tag].concat());
+                let row_gen = if mutated_idx == Some(i) { serial } else { Gen(1) };
+                kept.answer.rows.insert(
+                    name,
+                    Row {
+                        key: Key(src),
+                        phase,
+                        file,
+                        source: src,
+                        out,
+                        serial: row_gen,
+                        defines: Vec::new_in(alloc),
+                        reads: Vec::new_in(alloc),
+                        by_cell: Vec::new_in(alloc),
+                        findings: 0,
+                        inline: false,
+                        failed: false,
+                    },
+                );
+                kept.causes.insert(name, (row_gen, Cause::New));
+                kept.records.insert(name, Key(out));
+            }
+            file_members.sort_unstable();
+            kept.answer.by_file.insert(file, file_members);
+            kept
+        };
+
+        let bits = RADIX_FLAT_MAX_BITS + 1; // 10 bits => 4 radix leaf shards of 256 pages each
+        let kept_v1 = make_kept(None, Gen(1));
+        let mut tasks_v1 = TaskTable::new_in(alloc);
+        let enc_v1 = encode_compact_with(
+            &kept_v1,
+            &mut tasks_v1,
+            None,
+            Some(bits),
+            PagesPlant::None,
+            true,
+            |_| None,
+            alloc,
+            |jobs| run_parts_serial(jobs, alloc),
+            |jobs| run_whole_serial(jobs, alloc),
+        )
+        .expect("v1 radix compact")
+        .encoded;
+        assert!(enc_v1.is_radix());
+        assert!(enc_v1.task_puts > 300, "v1 must span >300 live pages across radix shards, got {}", enc_v1.task_puts);
+
+        let mut store_v1: blaze_own::BTreeMap<Key, SVec<'_, u8>, _> = blaze_own::BTreeMap::new_in(alloc);
+        for (k, b) in enc_v1.puts.iter() {
+            store_v1.insert(*k, Vec::from_slice_in(b.as_slice(), alloc));
+        }
+        let get_v1 = |k: Key| store_v1.get(&k).map(|b| Sealed::hashed(k, b.as_slice()));
+        let root_v1 = decode_root_with(
+            get_v1(enc_v1.root).expect("v1 root").expect("valid v1 root"),
+            get_v1,
+            alloc,
+        )
+        .expect("decode v1 root");
+
+        // Edit a single row out of 600 and re-encode via whole-answer compact path reusing `tasks_v1`
+        // + `get_v1` radix lookup.
+        let kept_v2 = make_kept(Some(42), Gen(2));
+        let mut tasks_v2 = tasks_v1.clone_in(alloc);
+        let enc_v2 = encode_compact_with(
+            &kept_v2,
+            &mut tasks_v2,
+            Some(&root_v1),
+            Some(bits),
+            PagesPlant::None,
+            true,
+            get_v1,
+            alloc,
+            |jobs| run_parts_serial(jobs, alloc),
+            |jobs| run_whole_serial(jobs, alloc),
+        )
+        .expect("v2 radix compact")
+        .encoded;
+
+        // Without per-page radix dedup, the dirty 256-page shard would rewrite ~100+ unchanged
+        // pages. With per-page dedup + reused TaskTable, only the 1 edited row's page is put.
+        assert!(
+            enc_v2.task_puts <= 2,
+            "editing 1 row in a 256-page radix shard must put <= 2 pages, got {}",
+            enc_v2.task_puts
+        );
+        let deltas = enc_v2.page_deltas.as_ref().expect("radix whole encode must report exact page_deltas");
+        assert_eq!(
+            deltas.len(),
+            usize::try_from(enc_v2.task_puts).unwrap_or(0),
+            "page_deltas must match the exact changed page count"
+        );
+
+        // Byte-for-byte root identity against a no-dedup encode using the same TaskTable.
+        let mut tasks_ref = tasks_v1;
+        let enc_ref = encode_compact_with(
+            &kept_v2,
+            &mut tasks_ref,
+            None,
+            Some(bits),
+            PagesPlant::None,
+            true,
+            |_| None,
+            alloc,
+            |jobs| run_parts_serial(jobs, alloc),
+            |jobs| run_whole_serial(jobs, alloc),
+        )
+        .expect("v2 ref radix compact")
+        .encoded;
+        assert_eq!(enc_v2.root, enc_ref.root, "per-page radix dedup must preserve exact root key");
+        assert_eq!(enc_v2.page_shards, enc_ref.page_shards, "per-page radix dedup must preserve exact page_shards");
     }
 }

@@ -975,6 +975,7 @@ impl<'a> Root<'a> {
         mut puts: SVec<'a, (Key, SVec<'a, u8>)>,
         task_puts: u32,
         records: SVec<'a, (Key, SVec<'a, (Name, Key)>)>,
+        page_deltas: Option<SVec<'a, PageDelta>>,
         plant: PagesPlant,
         alloc: SharedAlloc<'a>,
     ) -> Encoded<'a> {
@@ -1026,7 +1027,7 @@ impl<'a> Root<'a> {
             }
             None => self.summary_key = Key::default(),
         }
-        self.finish_radix_top(puts, task_puts, records, None, plant, alloc)
+        self.finish_radix_top(puts, task_puts, records, page_deltas, plant, alloc)
     }
 }
 
@@ -2263,7 +2264,7 @@ where
     }
     root.live_pages = live_pages;
     let task_puts = u32::try_from(puts.len()).unwrap_or(u32::MAX);
-    Ok(Some(root.finish_whole(flat_pages, None, puts, task_puts, records, PagesPlant::None, alloc)))
+    Ok(Some(root.finish_whole(flat_pages, None, puts, task_puts, records, None, PagesPlant::None, alloc)))
 }
 
 /// Permutes `items` in place according to `order`, where `order[dst].1` is the source index

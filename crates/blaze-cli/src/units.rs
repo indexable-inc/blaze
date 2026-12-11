@@ -462,6 +462,10 @@ pub struct Laid<'f> {
     /// Candidate declared dependencies of each workspace member, for unused-dependency detection
     /// (unused_deps.rs).
     pub(crate) member_deps: Vec<crate::unused_deps::MemberDeps<'f>, &'f Frame>,
+    /// Sorted manifest [`Name`]s of workspace members reachable from the active `-p` / `--package`
+    /// selection (`None` when the whole workspace is in scope): guarantees scoped file-walk
+    /// pruning even when `UnitGraph` construction is unavailable (e.g. `LOCK_UNREAD`).
+    pub(crate) selected_members: Option<Vec<Name, &'f Frame>>,
 }
 
 impl Laid<'_> {
@@ -588,17 +592,31 @@ pub fn lay_with_manifest<'f, 'l>(
     let mut root_made = Made::new_in(Name::units(), frame);
     let mut facts = None;
     let mut laid_units: Option<layout::Units<'l>> = None;
+    let mut manifest_reach: Option<SelectedReach<'f>> = None;
+    let mut selected_members: Option<Vec<Name, &'f Frame>> = None;
     match laid {
         Ok(units) => {
             let root_text = usize::try_from(units.root.0).ok().filter(|&id| id < texts.len()).map_or("", |id| texts.text(id));
             member_deps = crate::unused_deps::extract_from_layout(&units, &paths, &texts, root_text, frame);
             let workspace_policy = parse_root_workspace_policy(root_text, &mut root_made, frame);
-            // With no dependency outside the workspace and the toolchain there is no graph:
-            // the lock is not read (nothing in it can change the answer), so a stale one costs
-            // nothing and a lock edit moves no key.
-            // Then the members' own lock stands in (graph.rs `members_lock`): the graph and the
-            // names world are the toolchain's crates and the members alone.
-            let own = match crate::graph::reaches_outside(&units) {
+            manifest_reach = reachable_for_selected_packages(&units, None, None, frame);
+            if let Some(reach) = manifest_reach.as_ref() {
+                let mut picked = Vec::new_in(frame);
+                for (idx, member) in units.members.iter().enumerate() {
+                    if reach.members.get(idx).copied().unwrap_or(false) {
+                        picked.push(Name::manifest(paths.text(member.manifest.0 as usize).as_bytes()));
+                    }
+                }
+                picked.sort_unstable();
+                picked.dedup();
+                selected_members = Some(picked);
+            }
+            // With no dependency outside the workspace and the toolchain (within the active `-p`
+            // cone when scoped) there is no external lock dependency: the lock is not read
+            // (nothing in it can change the answer), so a stale one costs nothing and a lock edit
+            // moves no key. Then the members' own lock stands in (graph.rs `members_lock`): the
+            // graph and the names world are the toolchain's crates and the local packages alone.
+            let own = match crate::graph::reaches_outside(&units, manifest_reach.as_ref().map(SelectedReach::as_graph_scope)) {
                 true => None,
                 false => Some(crate::graph::members_lock(&units, frame)),
             };
@@ -688,7 +706,10 @@ pub fn lay_with_manifest<'f, 'l>(
         .map(|manifest| manifest_parent(manifest.as_str()))
         .unwrap_or(start);
     let lock_path = lock_path_for(lock_dir, frame);
-    let has_external_path_pkgs = laid_units.as_ref().is_some_and(|u| !u.path_packages.is_empty());
+    let has_external_path_pkgs = match manifest_reach.as_ref() {
+        Some(reach) => reach.paths.iter().any(|&reached| reached),
+        None => laid_units.as_ref().is_some_and(|u| !u.path_packages.is_empty()),
+    };
     let mut text = Bytes::new_in(frame, "Cargo.lock");
     let lock_text: Option<&[u8]> = match &facts {
         None => None,
@@ -721,7 +742,7 @@ pub fn lay_with_manifest<'f, 'l>(
         },
     };
     let parts = match (facts, &lock) {
-        (Some((facts, _)), Some(lockfile)) => match facts.locked(lockfile.lock) {
+        (Some((facts, _)), Some(lockfile)) => match facts.locked(lockfile.lock, manifest_reach.as_ref().map(|r| r.members.as_slice())) {
             Ok(parts) => Some(parts),
             Err(unlocked) => {
                 let words = bstd::mem::format_in!(frame, "{unlocked}");
@@ -740,7 +761,25 @@ pub fn lay_with_manifest<'f, 'l>(
     root_made.parts.sort_unstable_by_key(|part| part.name);
     root_made.parts.dedup_by_key(|part| part.name);
     root_made.out = parts_out(&root_made.parts);
-    Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps })
+    Ok(Laid { root: root_made, members, path_roots, lock, parts, graph: None, rustflags, member_deps, selected_members })
+}
+
+struct SelectedReach<'f> {
+    members: Vec<bool, &'f Frame>,
+    paths: Vec<bool, &'f Frame>,
+    roots: Vec<bool, &'f Frame>,
+    include_root_dev: bool,
+}
+
+impl SelectedReach<'_> {
+    fn as_graph_scope(&self) -> crate::graph::ScopeReach<'_> {
+        crate::graph::ScopeReach {
+            members: self.members.as_slice(),
+            path_packages: self.paths.as_slice(),
+            root_members: self.roots.as_slice(),
+            include_root_dev: self.include_root_dev,
+        }
+    }
 }
 
 /// Computes the set of workspace members and checkout path packages reachable from the active
@@ -755,7 +794,7 @@ fn reachable_for_selected_packages<'a, 'f>(
     lock: Option<&'a crate::fetch::Lockfile<'_>>,
     parts: Option<&'a crate::graph::Parts>,
     frame: &'f Frame,
-) -> Option<(Vec<bool, &'f Frame>, Vec<bool, &'f Frame>)> {
+) -> Option<SelectedReach<'f>> {
     let selected = active_packages(frame);
     let include_root_dev = active_include_tests()
         || matches!(
@@ -775,6 +814,8 @@ fn reachable_for_selected_packages<'a, 'f>(
     reach_members.resize(units.members.len(), false);
     let mut reach_paths = Vec::with_capacity_in(units.path_packages.len(), frame);
     reach_paths.resize(units.path_packages.len(), false);
+    let mut root_members = Vec::with_capacity_in(units.members.len(), frame);
+    root_members.resize(units.members.len(), false);
 
     // `(is_path, idx, is_root)`
     let mut stack: Vec<(bool, usize, bool), &Frame> = Vec::new_in(frame);
@@ -784,6 +825,9 @@ fn reachable_for_selected_packages<'a, 'f>(
             && let Some(slot) = reach_members.get_mut(idx)
         {
             *slot = true;
+            if let Some(rslot) = root_members.get_mut(idx) {
+                *rslot = true;
+            }
             stack.push((false, idx, true));
             root_count += 1;
         }
@@ -882,7 +926,7 @@ fn reachable_for_selected_packages<'a, 'f>(
             }
         }
     }
-    Some((reach_members, reach_paths))
+    Some(SelectedReach { members: reach_members, paths: reach_paths, roots: root_members, include_root_dev })
 }
 
 /// Emit `LeafKind::MacroFiles` (whole-package files digest) and `LeafKind::MacroFile`
@@ -902,8 +946,8 @@ fn emit_macro_files<'a>(
     frame: &Frame,
 ) -> Result<(), CliError> {
     let scoped_reach = reachable_for_selected_packages(units, lock, parts, frame);
-    let member_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|(m, _)| m.get(idx).copied().unwrap_or(false));
-    let path_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|(_, p)| p.get(idx).copied().unwrap_or(false));
+    let member_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.members.get(idx).copied().unwrap_or(false));
+    let path_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.paths.get(idx).copied().unwrap_or(false));
 
     let mut whole_dirs: blaze_own::BTreeSet<&'a str, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut dep_stack: Vec<(bool, usize), &Frame> = Vec::new_in(frame);
@@ -4750,5 +4794,113 @@ dep_a = { path = \"../dep_a\", features = [\"opt_dep\"] }
         bstd::test::assert_ne!(build_key, test_key, "build -p app and test -p app must have distinct UnitGraph keys");
         bstd::test::assert_ne!(test_key, whole_key, "test -p app and whole workspace must have distinct UnitGraph keys");
         bstd::test::assert_ne!(build_key, whole_key, "build -p app and whole workspace must have distinct UnitGraph keys");
+    }
+
+    #[test]
+    fn selected_package_bypasses_unrelated_registry_deps_and_unlocked_siblings() {
+        const ROOT_TOML: &str = "\
+[workspace]
+resolver = \"2\"
+members = [\"crates/leaf\", \"crates/core_lib\", \"crates/other\"]
+";
+        const LEAF_TOML: &str = "\
+[package]
+name = \"leaf\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+core_lib = { path = \"../core_lib\" }
+";
+        const CORE_TOML: &str = "\
+[package]
+name = \"core_lib\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dev-dependencies]
+ext = \"1.0.0\"
+";
+        const OTHER_TOML: &str = "\
+[package]
+name = \"other\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[dependencies]
+ext = \"1.0.0\"
+";
+        // Cargo.lock intentionally omits newly added `leaf`, while locking `core_lib`, `other`, and `ext`.
+        const LOCK_TOML: &str = "\
+version = 4
+
+[[package]]
+name = \"core_lib\"
+version = \"0.1.0\"
+
+[[package]]
+name = \"ext\"
+version = \"1.0.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"0000000000000000000000000000000000000000000000000000000000000000\"
+
+[[package]]
+name = \"other\"
+version = \"0.1.0\"
+dependencies = [
+ \"ext\",
+]
+";
+        let run_lay = |selected: &[&str]| {
+            let io = Io::simulated(SimWorld::new(1504, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let frame = cx.frame();
+            let root = io.need_fs().expect("files").open_dir(&cx, &Path::new("ws").expect("ws")).expect("open");
+            let put = |path: &str, text: &str| {
+                root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+            };
+            put("Cargo.toml", ROOT_TOML);
+            put("Cargo.lock", LOCK_TOML);
+            put("crates/leaf/Cargo.toml", LEAF_TOML);
+            put("crates/leaf/src/lib.rs", "pub fn f() -> u32 { core_lib::v() }\n");
+            put("crates/core_lib/Cargo.toml", CORE_TOML);
+            put("crates/core_lib/src/lib.rs", "pub fn v() -> u32 { 1 }\n");
+            put("crates/other/Cargo.toml", OTHER_TOML);
+            put("crates/other/src/lib.rs", "pub fn o() {}\n");
+
+            let heap = blaze_own::testing::heap();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            let _guard = ActivePackagesGuard::enter_with_tests(selected, true, heap.shared());
+            let laid = lay(&cx, &root, &FromMeta { swept_at_ns: 0 }, &mut rows, blaze_toolchain::ToolchainId([0; 32]), heap, frame, erased.handle()).expect("lay");
+            let has_lock_unread = laid.root.findings.iter().any(|f| f.0 == crate::fetch::LOCK_UNREAD);
+            let has_parts = laid.parts.is_some();
+            let selected_count = laid.selected_members.as_ref().map(|v| v.len());
+            let read_disk_lock = rows.rows.iter().any(|leaf| rows.path(leaf) == "Cargo.lock");
+            (has_parts, has_lock_unread, selected_count, read_disk_lock)
+        };
+
+        // 1. `-p leaf`: pure workspace cone (core_lib's `ext` is dev-only and unreachable from leaf)
+        // synthesizes members_lock without reading disk Cargo.lock, succeeds with 0 LOCK_UNREAD,
+        // and records exactly the 2 selected manifests (`leaf` + `core_lib`).
+        let (leaf_parts, leaf_unread, leaf_selected, leaf_read_lock) = run_lay(&["leaf"]);
+        assert!(leaf_parts, "-p leaf must bind UnitGraph parts without needing disk Cargo.lock");
+        assert!(!leaf_unread, "-p leaf must emit 0 LOCK_UNREAD findings");
+        assert_eq!(leaf_selected, Some(2), "-p leaf selected_members must contain only leaf + core_lib");
+        assert!(!leaf_read_lock, "-p leaf must not read disk Cargo.lock when its cone has no external deps");
+
+        // 2. `-p other`: reaches external `ext`, reads Cargo.lock, and skips unlocked unreachable `leaf`.
+        let (other_parts, other_unread, other_selected, other_read_lock) = run_lay(&["other"]);
+        assert!(other_parts, "-p other must bind UnitGraph parts despite unlocked unreachable sibling `leaf`");
+        assert!(!other_unread, "-p other must emit 0 LOCK_UNREAD findings");
+        assert_eq!(other_selected, Some(1), "-p other selected_members must contain only `other`");
+        assert!(other_read_lock, "-p other must read disk Cargo.lock for its external dep `ext`");
+
+        // 3. Whole workspace (`selected = &[]`): still reports LOCK_UNREAD truthfully because `leaf` is unlocked.
+        let (whole_parts, whole_unread, whole_selected, whole_read_lock) = run_lay(&[]);
+        assert!(!whole_parts, "whole workspace must still refuse unlocked member `leaf`");
+        assert!(whole_unread, "whole workspace must emit LOCK_UNREAD when a workspace member is absent from Cargo.lock");
+        assert_eq!(whole_selected, None);
+        assert!(whole_read_lock);
     }
 }

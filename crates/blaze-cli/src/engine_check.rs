@@ -3915,15 +3915,18 @@ fn try_test_selection_from_stored<'f>(
         }
         _ => {}
     }
-    // Try scoped root first (when known), then whole-workspace root.
-    let mut candidates: Vec<bstd::mem::String<&'f Frame>, &'f Frame> = Vec::new_in(frame);
+    // Try scoped root first (when known), then whole-workspace root. Track which candidate is the
+    // whole-workspace root so a cached scoped `CrateList`'s member count is never mistaken for the
+    // workspace total (which would silently widen `-p <pkg>` to `CheckScope::Whole`).
+    let mut candidates: Vec<(bstd::mem::String<&'f Frame>, bool), &'f Frame> = Vec::new_in(frame);
     if !asked_pkgs.is_empty() {
         let scope = CheckScope::Test { packages: asked_pkgs.as_slice(), bin: None, bin_roots: &[] };
-        candidates.push(crate::engine_answer::scoped_root_name(checkout, scope, frame));
+        candidates.push((crate::engine_answer::scoped_root_name(checkout, scope, frame), false));
     }
-    candidates.push(crate::engine_answer::root_name(checkout, frame));
+    candidates.push((crate::engine_answer::root_name(checkout, frame), true));
 
-    for root_name in candidates.iter() {
+    for (root_name, is_whole_root) in candidates.iter() {
+        let is_whole_root = *is_whole_root;
         let Some(Ok(pointer)) = crate::engine_answer::load_pointer_from_lent(&opened.lent, root_name.as_str())? else {
             continue;
         };
@@ -3981,11 +3984,11 @@ fn try_test_selection_from_stored<'f>(
                 }
             }
             if !all_found {
-                return Ok(None);
+                continue;
             }
         } else if !select.member.is_empty() {
             let Some(&(pkg, dir)) = members.iter().find(|&&(_, dir)| dir == select.member) else {
-                return Ok(None);
+                continue;
             };
             selected.push((frame.alloc_str(pkg), dir));
         } else {
@@ -4004,14 +4007,14 @@ fn try_test_selection_from_stored<'f>(
             }
         }
         if !all_selected_valid {
-            return Ok(None);
+            continue;
         }
         let mut names: Vec<&'f str, &'f Frame> = Vec::with_capacity_in(selected.len(), frame);
         for &(pkg, _) in selected.iter() {
             names.push(pkg);
         }
         let packages: &'f [&'f str] = names.into_bump_slice();
-        if packages.len() == total_members {
+        if is_whole_root && packages.len() == total_members {
             // Selecting every member -> `CheckScope::Whole` only when all manifests match.
             if !all_manifest_stamps_match(cx, root, &stamps, &pointer.leaves)? {
                 return Ok(None);
@@ -8266,7 +8269,15 @@ fn checking<'f, 's: 'f>(
     // 2. Drive: each phase run, merged, its records put; or, on the ready path, the start held
     // for the engine the wake scopes ([`ready_drive`]).
     let driving = match chosen {
-        crate::engine_ready_edit::Chosen::Phases(why) => Driving::Phases(own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?, why),
+        crate::engine_ready_edit::Chosen::Phases(why) => {
+            let _index_span = cx.span("engine: load stored index");
+            let _index_op = board.enter_coordinator(CoordinatorOp::Planning, board.now(clock));
+            let engine = own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?;
+            drop(_index_op);
+            drop(_index_span);
+            phases.mark_cx(cx, "engine setup (index loaded)", frame);
+            Driving::Phases(engine, why)
+        }
         crate::engine_ready_edit::Chosen::Wake { .. } => Driving::Ready(start),
     };
     // Made in a call of its own and boxed ([`made_boxed`]): 6.6 KiB by value (its `used_all`
@@ -8472,9 +8483,13 @@ fn checking<'f, 's: 'f>(
         reflect_patch_stats.elided_crates = reflect_patch_stats.elided_crates.max(elided_macros.len() as u64);
         let finishing = clock.now();
         // The engine's answer: the phase path's finished now, the ready path's by its drive.
-        let (mut finished, driver_line) = match drove {
-            Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish()?, DriverLine::Phases(why)),
-            Drove::Ready(ReadyDrove { finished, facts }) => (finished, DriverLine::Ready(facts)),
+        let (mut finished, driver_line) = {
+            let _finish_span = cx.span("engine: finish");
+            let _finish_op = board.enter_coordinator(CoordinatorOp::Finish, board.now(clock));
+            match drove {
+                Drove::Phases(engine, why) => (blaze_own::Box::into_inner(engine).finish()?, DriverLine::Phases(why)),
+                Drove::Ready(ReadyDrove { finished, facts }) => (finished, DriverLine::Ready(facts)),
+            }
         };
         finished.report.settle.finish_ns = clock.now().since(finishing).map_or(0, crate::engine_times::ns);
         // D169: the Outlines tasks' use on the pool's workers, beside the command's phases.
@@ -8499,7 +8514,10 @@ fn checking<'f, 's: 'f>(
             || base != crate::engine_ready_edit::StoredBase::Own
             || followed_kept.as_ref().is_none_or(|f| f.layout_moved)
             || serving.served.get().is_some();
-        let made = lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?;
+        let made = {
+            let _lines_op = board.enter_coordinator(CoordinatorOp::MakeLines, board.now(clock));
+            lines_of(cx, root, &mut store, laid_now, topology_changed, &finished, &records, last_lines.as_ref(), (names.as_ref(), &*scripts, &mut *bodies, &*heads, &*lints), (outlined, unread_notes.as_slice()), discovered, rows, skipped, scoped, eager_bodies, heap, alloc, frame)?
+        };
         phases.mark_cx(cx, "lines made", frame);
         let heap_lines_made = crate::engine_phase_mem::heap_now();
         // The closing line's count: every file the request has an outline of (on the ready setup,
@@ -8530,12 +8548,16 @@ fn checking<'f, 's: 'f>(
             prev_stored.verify_dirty_scope_records(&opened.lent, work.rows.keys().copied(), |name| records.changes.contains_key(&name), alloc)?;
         }
         *printed_out = true;
-        let printed = print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?;
+        let printed = {
+            let _print_op = board.enter_coordinator(CoordinatorOp::PrintAnswer, board.now(clock));
+            print_answer(cx, root, &view_slot, &mut store, &made, rows, (names.as_ref(), &*bodies), &finished, (outlined, files_checked), unreadable.as_ref(), names_oracle, &*phases, shown, frame, out)?
+        };
         let AnswerPrinted { tally, lines_key, lines_bytes, status, oracle, bodies_whole } = printed;
         let Made { unprinted, unused_dep_keys, .. } = made;
         phases.mark_cx(cx, "answer printed", frame);
         let heap_printed = crate::engine_phase_mem::heap_now();
         // The answer stored, its pointer written last, all in the store's one commit after it.
+        let _save_op = board.enter_coordinator(CoordinatorOp::SaveAnswer, board.now(clock));
         let report = finished.report;
         let request_gen = finished.answer.serial.0;
         // The leaf rows of the checkout reads a row of the answer still reads: the scripts', and
@@ -8738,6 +8760,7 @@ fn checking<'f, 's: 'f>(
             }
         }
         phases.mark_cx(cx, "answer stored", frame);
+        drop(_save_op);
         #[cfg(test)]
         let audited = audit_answer(&kept_answer.answer, alloc, heap.alloc())?;
         #[cfg(not(test))]
@@ -8745,7 +8768,10 @@ fn checking<'f, 's: 'f>(
         drop(kept_answer);
         let heap_stored = crate::engine_phase_mem::heap_now();
         // The store's one commit, after the answer, as `check`'s (main.rs).
-        crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
+        {
+            let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
+            crate::store::Store::after_answer(&mut store, cx, &mut blaze_drive::profile::Profile::default())?;
+        }
         // Nothing read in place outlives the store's borrow of its `Lent` (engine_records.rs).
         drop(read);
         #[cfg(test)]
@@ -8763,7 +8789,11 @@ fn checking<'f, 's: 'f>(
     // The whole cleanup line: this profile is written after the commit (store.rs).
     #[cfg(test)]
     let store_segments = opened.lent.mapped_of_named();
-    let cleanup = finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?;
+    let cleanup = {
+        let _commit_span = cx.span("store: commit");
+        let _commit_op = board.enter_coordinator(CoordinatorOp::CommitStore, board.now(clock));
+        finish_store_for_check(cx, opened, reuse_store, teardown, phases.clock(), err)?
+    };
     phases.mark_cx(cx, "store committed", frame);
     own_frame(|| -> Result<BoxedChecked, CliError> {
         let (causes, report, request_gen, saved, stored_keys, (task_pages_read, header_pages_read, pages_read), (tally, status, oracle), accounts, (macro_modules, reflect_patch_stats), (heap_engine, heap_lines_made, heap_printed, heap_stored), driver_line, signatures_entered, audited, _leaf_set_changed, _store_mapped_all) = blaze_own::Box::into_inner(answered);
@@ -8881,6 +8911,7 @@ fn checking<'f, 's: 'f>(
         // Emit DuckDB-queryable causal provenance (`.blaze/causal.parquet`) ONLY when tasks
         // actually ran (`report.entered > 0`): standing certificate hits pay 0 writes and 0 allocs.
         if report.entered > 0 && !causes.is_empty() {
+            let _causal_span = cx.span("profile: write causal provenance");
             write_causal_provenance(
                 cx,
                 root,
@@ -17037,8 +17068,24 @@ fn plan<'h, 'm>(
                     }
                 }
             }
+        } else if let Some(selected_manifests) = laid.selected_members.as_deref() {
+            // Even when `UnitGraph` construction is unavailable (e.g. `LOCK_UNREAD`), keep the
+            // active `-p` / `--package` scope by walking only the manifest-reachable selected
+            // member roots instead of widening to every member in the workspace.
+            for (manifest_name, made) in laid.members.iter() {
+                if selected_manifests.binary_search(manifest_name).is_err() {
+                    continue;
+                }
+                for part in made.parts.iter() {
+                    if part.name.kind == Kind::FileItems {
+                        selected_roots.insert(part.name);
+                        allowed_found_units.insert(part.name);
+                    }
+                }
+            }
         }
-        let only_roots = scoped.is_some().then_some(&selected_roots);
+        let is_scoped = scoped.is_some() || (names.is_none() && laid.selected_members.is_some());
+        let only_roots = is_scoped.then_some(&selected_roots);
         for (_, made) in laid.members.iter() {
             wants(&made.parts, &made.paths, &made.path_bytes, None, false, only_roots, &mut seen_rust, &mut seen_data, &mut wave, &mut pending_data, &scratch)?;
         }
@@ -17143,7 +17190,7 @@ fn plan<'h, 'm>(
             }
         }
     }
-    let only_found = scoped.is_some().then_some(&allowed_found_units);
+    let only_found = (scoped.is_some() || (names.is_none() && laid.is_some_and(|l| l.selected_members.is_some()))).then_some(&allowed_found_units);
     let mut outlined: SVec<'h, Outlined<'h>> = SVec::new_in(alloc);
     // The found files' wants once the roots' walk is done (above): a file it reached is not one.
     // Pure data includes (`pending_data`) flush only after all Rust files (roots + found) finish.
