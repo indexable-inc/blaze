@@ -38,10 +38,18 @@ typedef enum MbConstValKind {
     MB_CVAL_STR,
     MB_CVAL_ARRAY,
     MB_CVAL_STRUCT,
-    MB_CVAL_ENUM
+    MB_CVAL_ENUM,
+    MB_CVAL_BYTES,
+    MB_CVAL_MUT_SLICE,
+    MB_CVAL_MUT_REF
 } MbConstValKind;
 
 typedef struct MbConstVal MbConstVal;
+
+typedef struct MbConstMutRef {
+    MbConstVal *ptr;
+    size_t local_idx;
+} MbConstMutRef;
 
 typedef struct MbConstField {
     MbStr name;
@@ -82,6 +90,7 @@ struct MbConstVal {
         uint32_t ch;
         MbStr str;
         MbConstArrayVal arr;
+        MbConstMutRef mut_ref;
         MbConstStructVal st;
         MbConstEnumVal en;
     } v;
@@ -191,6 +200,7 @@ typedef enum MbConstEvalState {
 
 typedef struct MbConstItemRec {
     MbStr name;
+    MbStr owner_type;
     const MbType *ty;
     const MbExpr *expr;
     MbConstVal val;
@@ -233,6 +243,7 @@ typedef struct MbConstEnv {
     uint32_t cur_call_depth;
     uint32_t layout_depth;
     MbStr cur_impl_type;
+    MbStr cur_scope_prefix;
     size_t max_array_elems;
     uint64_t ptr_size;
     uint64_t ptr_align;
