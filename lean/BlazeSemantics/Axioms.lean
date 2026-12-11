@@ -2,12 +2,14 @@ import BlazeSemantics.AArch64
 import BlazeSemantics.Air
 import BlazeSemantics.RewriteVerify
 import BlazeSemantics.TransVal
+import BlazeSemantics.X86_64
+import BlazeSemantics.X86TransVal
 
 /-!
 # BlazeSemantics.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal}`.
+`BlazeSemantics.{AArch64, Air, RewriteVerify, TransVal, X86_64, X86TransVal}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -55,3 +57,36 @@ cd lean && lake env lean BlazeSemantics/Axioms.lean
 #print axioms BlazeSemantics.TransVal.validateLowering_raw_words_sound
 #print axioms BlazeSemantics.TransVal.example_e2e_opt_and_lowering_verified
 #print axioms BlazeSemantics.TransVal.example_e2e_raw_aarch64_words_verified
+
+-- x86-64 operational semantics, machine-byte encoder/decoder & RFLAGS bridge
+#print axioms BlazeSemantics.X86_64.Reg.ofParts_hi_lo
+#print axioms BlazeSemantics.X86_64.Cond.ofBits_toBits
+#print axioms BlazeSemantics.X86_64.x86_cmp_cond_matches_intCond
+#print axioms BlazeSemantics.X86_64.ofLe32_le32
+#print axioms BlazeSemantics.X86_64.ofLe64_le64
+#print axioms BlazeSemantics.X86_64.encodeX86_length
+#print axioms BlazeSemantics.X86_64.instByteLen_pos
+#print axioms BlazeSemantics.X86_64.instByteLen_le_15
+#print axioms BlazeSemantics.X86_64.decodeX86_encodeX86
+#print axioms BlazeSemantics.X86_64.decodeX86_encodeX86_exact
+#print axioms BlazeSemantics.X86_64.decodeX86Seq_encodeX86Seq
+#print axioms BlazeSemantics.X86_64.step_deterministic
+#print axioms BlazeSemantics.X86_64.stepArch_deterministic
+#print axioms BlazeSemantics.X86_64.stepsArch_deterministic
+#print axioms BlazeSemantics.X86_64.stepSeq_append
+#print axioms BlazeSemantics.X86_64.step_call_ret_roundtrip
+#print axioms BlazeSemantics.X86_64.stepSeq_matches_stepsArch
+#print axioms BlazeSemantics.X86_64.stepSeq_mov_cmp_cmov
+
+-- Certified AIR → x86-64 translation validator & Linux SysV / Windows x64 end-to-end proofs
+#print axioms BlazeSemantics.X86TransVal.validateX86Lowering_sound
+#print axioms BlazeSemantics.X86TransVal.validatePassAndX86Lowering_sound
+#print axioms BlazeSemantics.X86TransVal.validatePassChainAndX86Lowering_sound
+#print axioms BlazeSemantics.X86TransVal.validateX86Lowering_raw_bytes_sound
+#print axioms BlazeSemantics.X86TransVal.exampleSysVAsm_byte_len
+#print axioms BlazeSemantics.X86TransVal.example_x86_sysv_e2e_verified
+#print axioms BlazeSemantics.X86TransVal.example_x86_sysv_raw_bytes_verified
+#print axioms BlazeSemantics.X86TransVal.exampleWin64Asm_byte_len
+#print axioms BlazeSemantics.X86TransVal.example_x86_win64_raw_bytes_verified
+#print axioms BlazeSemantics.X86TransVal.verifiedX86IselRules_count
+#print axioms BlazeSemantics.X86TransVal.verifiedX86IselRules_names_unique
