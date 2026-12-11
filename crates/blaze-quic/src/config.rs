@@ -58,7 +58,7 @@ impl TransportConfig {
             return Err(());
         }
         self.max_idle_timeout = timeout;
-        Ok(())
+        Ok(self)
     }
 
     /// Set periodic keep-alive `PING` interval.
