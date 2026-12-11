@@ -134,6 +134,7 @@ static bool parse_source(MbArena *arena, const char *path, const char *src, size
 int main(int argc, char **argv) {
     const char *input_path = NULL;
     const char *root_crate_name = NULL;
+    const char *explicit_crate_name = NULL;
     const char *output_path = NULL;
     const char *ws_dir = NULL;
     const char *rt_header = "mblaze_rt.h";
@@ -179,6 +180,15 @@ int main(int argc, char **argv) {
         }
         if (strcmp(arg, "--lib") == 0) {
             is_lib = true;
+            continue;
+        }
+        if (strcmp(arg, "--crate-name") == 0) {
+            if (i + 1 >= argc) {
+                (void)fprintf(stderr, "mblaze error: '--crate-name' requires a crate name\n");
+                return 1;
+            }
+            i += 1;
+            explicit_crate_name = argv[i];
             continue;
         }
         if (strcmp(arg, "--all-errors") == 0 || strcmp(arg, "--keep-going") == 0) {
@@ -473,7 +483,12 @@ int main(int argc, char **argv) {
         exit_code = 0;
         goto cleanup;
     }
-    if (!mb_emit_c99(&arena, &prog, rt_header, is_lib, &out_c, stderr)) {
+    if (explicit_crate_name != NULL) {
+        root_crate_name = explicit_crate_name;
+    }
+    if (!mb_emit_c99(&arena, &prog, rt_header, is_lib,
+                     (is_lib && (explicit_crate_name != NULL || has_ws_graph)) ? root_crate_name : NULL,
+                     &out_c, stderr)) {
         goto cleanup;
     }
 

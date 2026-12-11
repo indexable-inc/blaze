@@ -2637,6 +2637,8 @@ static bool run_stage1(
         t->mblaze_argv[a++] = "--max-errors";
         t->mblaze_argv[a++] = "1";
         if (crates[i].is_blaze_sys) {
+            t->mblaze_argv[a++] = "--crate-name";
+            t->mblaze_argv[a++] = "blaze_sys";
             t->mblaze_argv[a++] = pal_rs;
             manifest_paths[i] = pal_rs;
         } else {
@@ -2892,8 +2894,7 @@ typedef struct Subset29CrateSpec {
 static const Subset29CrateSpec SUBSET29_CRATES[29] = {
     { "blaze_blake3",     "crates/blaze-blake3/src/lib.rs",     "crates/blaze-blake3",     { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_sha256",     "crates/blaze-sha256/src/lib.rs",     "crates/blaze-sha256",     { NULL, NULL, NULL, NULL }, 0u },
-    { "blaze_sha1",       "crates/blaze-sha1/src/lib.rs",       "crates/blaze-sha1",
-      { "-Dmb_fn_digest=blaze_sha1__mb_fn_digest", "-Dmb_fn_hmac=blaze_sha1__mb_fn_hmac", NULL, NULL }, 2u },
+    { "blaze_sha1",       "crates/blaze-sha1/src/lib.rs",       "crates/blaze-sha1",       { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_sfi_verify", "crates/blaze-sfi-verify/src/lib.rs", "crates/blaze-sfi-verify", { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_unicode",    "crates/blaze-unicode/src/lib.rs",    "crates/blaze-unicode",    { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_memchr",     "crates/blaze-memchr/src/lib.rs",     "crates/blaze-memchr",     { NULL, NULL, NULL, NULL }, 0u },
@@ -2903,18 +2904,13 @@ static const Subset29CrateSpec SUBSET29_CRATES[29] = {
     { "blaze_fixed",      "crates/blaze-fixed/src/lib.rs",      "crates/blaze-fixed",      { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_text_size",  "crates/blaze-text-size/src/lib.rs",  "crates/blaze-text-size",  { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_rng",        "crates/blaze-rng/src/lib.rs",        "crates/blaze-rng",        { NULL, NULL, NULL, NULL }, 0u },
-    { "blaze_phf",        "crates/blaze-phf/src/lib.rs",        "crates/blaze-phf",
-      { "-Dmb_fn_hash=blaze_phf__mb_fn_hash", NULL, NULL, NULL }, 1u },
+    { "blaze_phf",        "crates/blaze-phf/src/lib.rs",        "crates/blaze-phf",        { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_sniff",      "crates/blaze-sniff/src/lib.rs",      "crates/blaze-sniff",      { NULL, NULL, NULL, NULL }, 0u },
     { "edition",          "crates/edition/src/lib.rs",          "crates/edition",          { NULL, NULL, NULL, NULL }, 0u },
     { "rustc_lexer",      "crates/rustc_lexer/src/lib.rs",      "crates/rustc_lexer",      { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_query",      "crates/blaze-query/src/lib.rs",      "crates/blaze-query",      { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_own",        "crates/blaze-own/src/lib.rs",        "crates/blaze-own",        { NULL, NULL, NULL, NULL }, 0u },
-    { "blaze_hex",        "crates/blaze-hex/src/lib.rs",        "crates/blaze-hex",
-      { "-Dmb_fn_encode_u64=blaze_hex__mb_fn_encode_u64",
-        "-Dmb_fn_decode_u64=blaze_hex__mb_fn_decode_u64",
-        "-DDecodeError__fmt=blaze_hex__DecodeError__fmt",
-        "-DOutputTooSmall__fmt=blaze_hex__OutputTooSmall__fmt" }, 4u },
+    { "blaze_hex",        "crates/blaze-hex/src/lib.rs",        "crates/blaze-hex",        { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_base64",     "crates/blaze-base64/src/lib.rs",     "crates/blaze-base64",     { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_zstd",       "crates/blaze-zstd/src/lib.rs",       "crates/blaze-zstd",       { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_deflate",    "crates/blaze-deflate/src/lib.rs",    "crates/blaze-deflate",    { NULL, NULL, NULL, NULL }, 0u },
@@ -2923,8 +2919,7 @@ static const Subset29CrateSpec SUBSET29_CRATES[29] = {
     { "blaze_paths",      "crates/blaze-paths/src/lib.rs",      "crates/blaze-paths",      { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_spin",       "crates/blaze-spin/src/lib.rs",       "crates/blaze-spin",       { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_data",       "crates/blaze-data/src/lib.rs",       "crates/blaze-data",       { NULL, NULL, NULL, NULL }, 0u },
-    { "blaze_semver",     "crates/blaze-semver/src/lib.rs",     "crates/blaze-semver",
-      { "-DCursor__new=blaze_semver__Cursor__new", "-DCursor__number=blaze_semver__Cursor__number", NULL, NULL }, 2u },
+    { "blaze_semver",     "crates/blaze-semver/src/lib.rs",     "crates/blaze-semver",     { NULL, NULL, NULL, NULL }, 0u },
     { "blaze_queue",      "crates/blaze-queue/src/lib.rs",      "crates/blaze-queue",      { NULL, NULL, NULL, NULL }, 0u }
 };
 
@@ -3297,6 +3292,8 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             t->mblaze_argv[a++] = "--max-errors";
             t->mblaze_argv[a++] = "1";
             if (crates[i].is_blaze_sys) {
+                t->mblaze_argv[a++] = "--crate-name";
+                t->mblaze_argv[a++] = "blaze_sys";
                 t->mblaze_argv[a++] = pal;
                 sources[i] = pal;
             } else {
