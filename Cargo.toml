@@ -414,6 +414,7 @@ blaze-flow = { path = "crates/blaze-flow" }
 blaze-formal = { path = "crates/blaze-formal" }
 blaze-format = { path = "crates/blaze-format" }
 blaze-format-core = { path = "crates/blaze-format-core" }
+blaze-frost = { path = "crates/blaze-frost" }
 blaze-git = { path = "crates/blaze-git" }
 blaze-git-fetch = { path = "crates/blaze-git-fetch" }
 blaze-glob = { path = "crates/blaze-glob" }

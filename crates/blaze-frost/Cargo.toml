@@ -1,0 +1,21 @@
+[package]
+name = "blaze-frost"
+description = "Pure no_std, forbid(unsafe_code), sans-IO RFC 9591 FROST(Ed25519, SHA-512) threshold signing and Pedersen distributed key generation producing standard 64-byte RFC 8032 Ed25519 signatures"
+publish = false
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+blaze-ed25519.workspace = true
+blaze-int.workspace = true
+
+[lints]
+workspace = true
