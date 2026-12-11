@@ -190,6 +190,9 @@ fn prepare<A: Allocator + Copy>(
         }),
         pending_bits: 0,
         expected_tag: None,
+        region: None,
+        panic_returned: None,
+        panic_panicked: None,
     };
     let body = LinearGuard::dismiss(body).finish();
     Ok((

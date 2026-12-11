@@ -10,7 +10,7 @@ use crate::tys::{
 };
 use blaze_format::SpanRef;
 use blaze_lir::builder::{FuncSink, LirSink, MemAttrs, Param, Sink, To, Variadic};
-use blaze_lir::coroutine::{self, Shape, StateLayout};
+use blaze_lir::coroutine::{self, Panics, Region, Shape, SlotName, StateLayout};
 use blaze_lir::coroutine_machine::{self, MachineShape};
 use blaze_lir::func::{Conv, Ext, FnAttrs, LirTablesView, ParamKind, RefId, RefKind, SigId, SlotId, SlotKind};
 use blaze_lir::{
@@ -456,6 +456,16 @@ pub enum WitnessPlan {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CoroutineRegionPlan {
+    pub start: u32,
+    pub end: u32,
+    pub tag_offset: u32,
+    pub tag_ty: Ty,
+    pub size: u32,
+    pub align: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CoroutinePlan {
     pub state_param: u32,
     pub prefix_size: u32,
@@ -467,6 +477,12 @@ pub struct CoroutinePlan {
     pub pending_bits: u128,
     /// Layout expected by the consumer that allocates the coroutine state.
     pub expected_tag: Option<(u32, Ty)>,
+    /// Pre-laid state region from `blaze-build::coroutine_state::lay_state` (`split_in`).
+    pub region: Option<CoroutineRegionPlan>,
+    /// Optional block jumped to when polling an already-completed coroutine (`Returned`).
+    pub panic_returned: Option<AirBlock>,
+    /// Optional block jumped to when polling a poisoned coroutine (`Panicked`).
+    pub panic_panicked: Option<AirBlock>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,6 +792,31 @@ pub trait StageBLowerCx {
         coro_ty: AirTy,
         tys: &PortableTys,
     ) -> Result<CoroutinePlan, StageBError>;
+
+    /// `(tag_offset, tag_ty)` of a coroutine state type when initializing an
+    /// `AggregateKind::Coroutine` value (`UNRESUMED = 0`).
+    fn coroutine_tag(
+        &mut self,
+        _ty: AirTy,
+        _tys: &PortableTys,
+    ) -> Result<Option<(u32, Ty)>, StageBError> {
+        Ok(None)
+    }
+
+    /// Pre-laid state offset for AIR `local` when lowering into a `CoroutineRegionPlan`.
+    fn coroutine_slot_offset(&mut self, _local: Local) -> Option<u32> {
+        None
+    }
+
+    /// Pre-laid state offset for a dynamic drop flag on `place` when lowering into a
+    /// `CoroutineRegionPlan`.
+    fn coroutine_drop_flag_offset(&mut self, _place: PlaceId) -> Option<u32> {
+        None
+    }
+
+    /// Records the LIR `SlotId` allocated for AIR `local` (used for diagnostics such as
+    /// mapping `CoroutineError::UnnamedAcrossSuspend` back to a source expression).
+    fn note_local_slot(&mut self, _local: Local, _slot: SlotId) {}
 
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
         Err(StageBError::MissingDropState { statement })
@@ -1407,14 +1448,21 @@ pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     output: A,
-    scratch: Alloc<'_>,
+    scratch_alloc: Alloc<'_>,
 ) -> Result<VerifiedStageB<A>, StageBError> {
-    let PreparedStageB { builder, coroutine, mut stats } = with alloc = scratch {
-        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)))
+    let mut slot_names = scratch(Vec::new(), scratch_alloc);
+    let PreparedStageB { builder, coroutine, mut stats } = with alloc = scratch_alloc {
+        emit_stage_a(
+            body,
+            cx,
+            opts,
+            Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)),
+            Some(&mut *slot_names),
+        )
     }?;
     let func = finish_verified(builder)?;
     stats.verified_func_materializations += 1;
-    if let Some((shape, plan)) = coroutine {
+    if let Some((shape, plan, panics)) = coroutine {
         let (poll, drop, layout) = if let Some(machine) = plan.do_machine {
             let machine = coroutine_machine::split_machine(func.view(), MachineShape {
                 state_param: shape.state_param,
@@ -1424,8 +1472,27 @@ pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
                 grace_max_steps: machine.grace_max_steps,
             }, output).map_err(StageBError::Machine)?;
             (machine.step, machine.on_cancel, machine.layout)
+        } else if let Some(region) = plan.region {
+            let region = Region {
+                start: region.start,
+                end: region.end,
+                tag_offset: region.tag_offset,
+                tag_ty: region.tag_ty,
+                size: region.size,
+                align: region.align,
+            };
+            let split = coroutine::split_in(
+                func.view(),
+                shape,
+                panics,
+                region,
+                slot_names.as_slice(),
+                output,
+            ).map_err(StageBError::Coroutine)?;
+            (split.poll, split.drop, split.layout)
         } else {
-            let split = coroutine::split(func.view(), shape, output).map_err(StageBError::Coroutine)?;
+            let split = coroutine::split_with(func.view(), shape, panics, output)
+                .map_err(StageBError::Coroutine)?;
             (split.poll, split.drop, split.layout)
         };
         if let Some((offset, ty)) = plan.expected_tag {
@@ -1447,7 +1514,7 @@ pub fn lower_stage_a_to_b_with_allocator<A: Allocator + Copy>(
 
 struct PreparedStageB<A: Allocator + Clone, S: Sink<A>> {
     builder: Builder<A, S>,
-    coroutine: Option<(Shape, CoroutinePlan)>,
+    coroutine: Option<(Shape, CoroutinePlan, Panics)>,
     stats: StageBStats,
 }
 
@@ -1456,6 +1523,7 @@ fn emit_stage_a<A: Allocator + Clone, S: Sink<A>>(
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
     mut builder: Builder<A, S>,
+    mut slot_names: Option<&mut Vec<SlotName>>,
 ) -> Result<PreparedStageB<A, S>, StageBError>
 using alloc: Alloc<'_> {
     if !matches!(opts.ptr_bits, 32 | 64) {
@@ -1543,13 +1611,23 @@ using alloc: Alloc<'_> {
         }
     }
     let plan = opts.coroutine_ty.map(|ty| cx.coroutine_layout(ty, tys)).transpose()?;
-    let flags = cx.drop_flags();
-    let affected = scratch(Vec::from_slice(flags.affected), alloc);
-    let mut drop_slots = scratch(Vec::with_capacity(flags.places.len()), alloc);
-    for &place in flags.places {
+    let (affected, flag_places) = {
+        let flags = cx.drop_flags();
+        (scratch(Vec::from_slice(flags.affected), alloc), scratch(Vec::from_slice(flags.places), alloc))
+    };
+    let mut drop_slots = scratch(Vec::with_capacity(flag_places.len()), alloc);
+    let has_region = plan.is_some_and(|plan| plan.region.is_some());
+    for &place in flag_places.iter() {
         let row = view.places.get(place.index()).ok_or(StageBError::Place { place })?;
         let initialized = matches!(view.locals[row.local.index()].kind, LocalKind::Param(_));
-        drop_slots.push((builder.slot(1, 0, SlotKind::Temp), initialized));
+        let slot = builder.slot(1, 0, SlotKind::Temp);
+        if has_region
+            && let Some(names) = slot_names.as_deref_mut()
+            && let Some(offset) = cx.coroutine_drop_flag_offset(place)
+        {
+            names.push(SlotName { slot, offset });
+        }
+        drop_slots.push((slot, initialized));
     }
     let has_landing = view.blocks.iter().any(|block| block.kind != AirBlockKind::Normal);
     let mut blocks = scratch(Vec::with_capacity(view.blocks.len()), alloc);
@@ -1582,18 +1660,29 @@ using alloc: Alloc<'_> {
         caller_location: None,
         terminate: None,
         unresumed_lir: None,
+        panic_returned_lir: None,
+        panic_panicked_lir: None,
+        slot_names,
+        stmt_temps: blaze_own::Vec::new_in(alloc),
         statement: 0,
     };
     lower.emit(has_landing)?;
     let mut stats = lower.stats;
     stats.func_sink_op_block_allocs = lower.builder.sink().allocated_op_block_columns();
     let coroutine_shape = match plan {
-        Some(plan) => Some((Shape {
-            state_param: plan.state_param,
-            prefix_size: plan.prefix_size,
-            prefix_align: plan.prefix_align,
-            unresumed: lower.unresumed_lir.ok_or(StageBError::CoroutineLayout)?,
-        }, plan)),
+        Some(plan) => Some((
+            Shape {
+                state_param: plan.state_param,
+                prefix_size: plan.prefix_size,
+                prefix_align: plan.prefix_align,
+                unresumed: lower.unresumed_lir.ok_or(StageBError::CoroutineLayout)?,
+            },
+            plan,
+            Panics {
+                returned: lower.panic_returned_lir,
+                panicked: lower.panic_panicked_lir,
+            },
+        )),
         None => None,
     };
     Ok(PreparedStageB { builder: lower.builder, coroutine: coroutine_shape, stats })
@@ -1621,7 +1710,7 @@ pub fn lower_stage_a_to_sink_in<'a, O, S: LirSink<Alloc<'a>, Out = O> + Sink<All
         return Err(StageBError::CoroutineLayout);
     }
     let PreparedStageB { builder, stats, .. } = with alloc = alloc {
-        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, alloc, sink))
+        emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, alloc, sink), None)
     }?;
     Ok((builder.finish_sink().map_err(StageBError::Build)?, stats))
 }
@@ -1645,10 +1734,15 @@ pub fn lower_do_machine_to_lir_with_allocator<A: Allocator + Copy>(
     scratch: Alloc<'_>,
 ) -> Result<(VerifiedFunc<A>, MachineShape), StageBError> {
     with alloc = scratch {
-        let PreparedStageB { builder, coroutine, .. } =
-            emit_stage_a(body, cx, opts, Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)))?;
+        let PreparedStageB { builder, coroutine, .. } = emit_stage_a(
+            body,
+            cx,
+            opts,
+            Builder::with_sink(opts.ptr_bits, output, FuncSink::new_in(output)),
+            None,
+        )?;
         let func = finish_verified(builder)?;
-        let (shape, plan) = coroutine.ok_or(StageBError::CoroutineLayout)?;
+        let (shape, plan, _) = coroutine.ok_or(StageBError::CoroutineLayout)?;
         let machine = plan.do_machine.ok_or(StageBError::CoroutineLayout)?;
         Ok((func, MachineShape {
             state_param: shape.state_param,
@@ -1692,7 +1786,7 @@ fn normalize_const_bits(bits: u128, storage_bits: u32, signed: bool, width: u8) 
     }
 }
 
-struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
+struct Lower<'a, 'b, 's, A: Allocator + Clone, C, S: Sink<A>> {
     view: AirBodyView<'b>,
     tys: &'b PortableTys,
     cx: &'a mut C,
@@ -1710,6 +1804,10 @@ struct Lower<'a, 'b, A: Allocator + Clone, C, S: Sink<A>> {
     caller_location: Option<Ssa>,
     terminate: Option<Block>,
     unresumed_lir: Option<Block>,
+    panic_returned_lir: Option<Block>,
+    panic_panicked_lir: Option<Block>,
+    slot_names: Option<&'a mut Vec<SlotName>>,
+    stmt_temps: blaze_own::Vec<SlotId, Alloc<'s>>,
     statement: u32,
 }
 
@@ -1725,9 +1823,28 @@ const ZST: Ssa = Ssa(u32::MAX);
 const DO_STATUS_ASK: u128 = 0;
 const DO_STATUS_DONE: u128 = 1;
 
-impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> {
+impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, '_, A, C, S> {
     fn unsupported(&self, operation: &'static str) -> StageBError {
         StageBError::Unsupported { statement: self.statement, operation }
+    }
+
+    fn temp_slot(&mut self, size: u32, align: u8) -> SlotId {
+        let slot = self.builder.slot(size, align, SlotKind::Temp);
+        if self.plan.is_some() {
+            self.builder.slot_live(slot);
+            self.stmt_temps.push(slot);
+        }
+        slot
+    }
+
+    fn end_stmt_temps(&mut self) {
+        if self.stmt_temps.is_empty() {
+            return;
+        }
+        for &slot in self.stmt_temps.iter() {
+            self.builder.slot_dead(slot);
+        }
+        self.stmt_temps.clear();
     }
 
     fn block(&self, block: AirBlock) -> Result<Blocks, StageBError> {
@@ -1825,26 +1942,36 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             state.ty = layout.ty;
             // Landing blocks accept only the exception pointer. Future poll
             // boundaries leave live locals to the coroutine slot splitter.
-            // One-shot .do machines pass scalar locals through SSA instead.
-            let machine_pointer = do_machine && matches!(local.kind, LocalKind::Param(0..=2));
-            if machine_pointer && state.address_taken {
+            // Entry pointer parameters of a coroutine (`result`, `state`, `cx`)
+            // are supplied fresh on every poll and must never be spilled to stack slots.
+            let coro_param = self.plan.is_some() && matches!(local.kind, LocalKind::Param(0..=2));
+            if coro_param && state.address_taken {
                 return Err(StageBError::CoroutineLayout);
             }
             // The caller already owns and passes a private by-value copy under the Rust ABI.
             let incoming_copy = !abi.c_abi && pass == Some(CallPass::Indirect)
                 && layout.ty.is_none() && self.plan.is_none() && !throw_storage;
-            if !naked && !incoming_copy && (state.address_taken || layout.ty.is_none()
-                || ((throw_storage || (self.plan.is_some() && !do_machine)) && layout.size != 0 && !machine_pointer)
+            if !naked && !incoming_copy && !(self.plan.is_some() && layout.size == 0) && (state.address_taken || layout.ty.is_none()
+                || ((throw_storage || (self.plan.is_some() && !do_machine)) && layout.size != 0 && !coro_param)
             ) {
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
                 let kind = if matches!(local.kind, LocalKind::Var(_)) { SlotKind::Named } else { SlotKind::Temp };
-                state.slot = Some(self.builder.slot(size.max(1), layout.align.trailing_zeros() as u8, kind));
+                let slot = self.builder.slot(size.max(1), layout.align.trailing_zeros() as u8, kind);
+                state.slot = Some(slot);
+                let local_id = Local(index as u32);
+                self.cx.note_local_slot(local_id, slot);
+                if self.plan.is_some_and(|plan| plan.region.is_some())
+                    && let Some(names) = self.slot_names.as_deref_mut()
+                    && let Some(offset) = self.cx.coroutine_slot_offset(local_id)
+                {
+                    names.push(SlotName { slot, offset });
+                }
                 self.stats.address_taken_locals += u32::from(state.address_taken);
             } else if !naked && layout.ty.is_some_and(|ty| !ty.is_none()) {
-                let is_machine_param = do_machine
+                let is_coro_param = self.plan.is_some()
                     && matches!(local.kind, LocalKind::Param(_))
                     && pass.is_some_and(|p| p != CallPass::Ignore);
-                if is_machine_param {
+                if is_coro_param {
                     self.stats.ssa_promoted_locals += 1;
                 } else {
                     let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty: local.ty })?;
@@ -1953,11 +2080,22 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         self.builder.set_attrs(attrs);
         for (i, row) in self.view.blocks.iter().copied().enumerate() {
             let block = self.blocks[i];
-            if self.plan.is_some_and(|plan| plan.unresumed.0 as usize == i) {
-                if block.entry != block.body {
+            if let Some(plan) = self.plan {
+                let is_unresumed = plan.unresumed.0 as usize == i;
+                let is_returned = plan.panic_returned.is_some_and(|b| b.0 as usize == i);
+                let is_panicked = plan.panic_panicked.is_some_and(|b| b.0 as usize == i);
+                if (is_unresumed || is_returned || is_panicked) && block.entry != block.body {
                     return Err(StageBError::CoroutineLayout);
                 }
-                self.unresumed_lir = Some(self.builder.next_block_ordinal());
+                if is_unresumed {
+                    self.unresumed_lir = Some(self.builder.next_block_ordinal());
+                }
+                if is_returned {
+                    self.panic_returned_lir = Some(self.builder.next_block_ordinal());
+                }
+                if is_panicked {
+                    self.panic_panicked_lir = Some(self.builder.next_block_ordinal());
+                }
             }
             self.builder.begin(block.entry);
             if block.entry != block.body {
@@ -2021,7 +2159,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 }
             } else {
                 for state in self.locals.iter_mut() {
-                    state.value = if do_machine && state.param.is_some() {
+                    state.value = if self.plan.is_some() && state.param.is_some() {
                         state.param
                     } else {
                         None
@@ -2182,6 +2320,12 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         match state.slot {
             Some(slot) => Some(self.builder.slot_addr(slot)),
             None if state.ty.is_none() => state.param,
+            None if state.ty == Some(Ty::NONE) && self.plan.is_some() => {
+                let ty = self.view.locals[local.index()].ty;
+                let align = self.local_layout(ty).ok().map_or(1, |layout| layout.align.max(1));
+                let addr = self.builder.iconst(self.builder.usize_ty(), u128::from(align));
+                Some(self.builder.convert(Op::FromExposed, Flags::NONE, Ty::PTR, addr))
+            }
             None => None,
         }
     }
@@ -2337,7 +2481,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
 
     fn wide_address(&mut self, words: [Ssa; 2]) -> Ssa {
         let word_bytes = self.opts.ptr_bits / 8;
-        let slot = self.builder.slot(2 * word_bytes, word_bytes.trailing_zeros() as u8, SlotKind::Temp);
+        let slot = self.temp_slot(2 * word_bytes, word_bytes.trailing_zeros() as u8);
         let address = self.builder.slot_addr(slot);
         self.write_wide(address, words);
         address
@@ -2846,7 +2990,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                                     .map_err(|_| StageBError::Layout { ty: row.ty })?;
                                 let align = align_log(layout.align)
                                     .ok_or(StageBError::Layout { ty: row.ty })?;
-                                let slot = self.builder.slot(size, align, SlotKind::Temp);
+                                let slot = self.temp_slot(size, align);
                                 let temp = self.builder.slot_addr(slot);
                                 self.store_mem(addr, temp, 0);
                                 Ok(temp)
@@ -2907,7 +3051,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 // An indirect by-value call may mutate or drop its argument in place.
                 let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
                 let source = self.cx.constant_address(&mut self.builder, id)?;
-                let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+                let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
                 let dest = self.builder.slot_addr(slot);
                 self.copy_aggregate(dest, source, layout.size);
                 Ok(dest)
@@ -2977,6 +3121,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let body = self.block(target)?.body;
         let mut args = scratch(Vec::with_capacity(liveness.live_in_count(target.0 as usize)), alloc);
         self.append_edge_args(target, liveness, &mut args)?;
+        self.end_stmt_temps();
         self.builder.jump((body, &args));
         Ok(())
     }
@@ -3367,6 +3512,14 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         }
         if let Some(variant) = variant_index {
             self.set_tag(dest, variant)?;
+        } else if kind == AggregateKind::Coroutine {
+            let (tag_offset, tag_ty) = self
+                .cx
+                .coroutine_tag(ty, self.tys)?
+                .ok_or(StageBError::CoroutineLayout)?;
+            let unresumed = self.builder.iconst(tag_ty, u128::from(coroutine::UNRESUMED));
+            let offset = i32::try_from(tag_offset).map_err(|_| StageBError::Layout { ty })?;
+            self.builder.store(Flags::NONE, unresumed, addr, offset, MemAttrs::aligned(0));
         }
         Ok(())
     }
@@ -3382,7 +3535,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         // before any destination field is written so overlapping operands
         // (for example swapping tuple fields) retain assignment semantics.
         let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-        let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+        let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
         let address = self.builder.slot_addr(slot);
         let len = self.builder.iconst(self.builder.usize_ty(), u128::from(size));
         self.builder.bulk(Op::Memcpy, Flags::NONE, address, value, len, MemAttrs::default());
@@ -3848,6 +4001,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         if let Some(next) = next {
             self.jump(next, liveness)?;
         } else {
+            self.end_stmt_temps();
             self.builder.unreachable();
         }
         Ok(())
@@ -3879,7 +4033,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             let meta_offset = offset.checked_add(word as i32).ok_or(StageBError::Layout { ty })?;
             let indirect = match plan.indirect {
                 Some(layout) => {
-                    let slot = self.builder.slot(layout.size, layout.align, SlotKind::Temp);
+                    let slot = self.temp_slot(layout.size, layout.align);
                     let address = self.builder.slot_addr(slot);
                     let offset = i32::try_from(layout.pointer_offset).map_err(|_| StageBError::Layout { ty })?;
                     for copy in plan.copies {
@@ -4017,7 +4171,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     let ty = ty.ok_or_else(|| self.unsupported("missing indirect result type"))?;
                     let layout = self.local_layout(ty)?;
                     let size = u32::try_from(layout.size).map_err(|_| StageBError::Layout { ty })?;
-                    let slot = self.builder.slot(size, layout.align.trailing_zeros() as u8, SlotKind::Temp);
+                    let slot = self.temp_slot(size, layout.align.trailing_zeros() as u8);
                     let address = self.builder.slot_addr(slot);
                     indirect = Some(address);
                     address
@@ -4088,6 +4242,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let unwind = if tail.is_some() || abi.nounwind { None } else { self.unwind_block(unwind)? };
         let sig = self.builder.sig(abi.conv, abi.variadic(), &params, &returns);
         if tail.is_some() {
+            self.stmt_temps.clear();
             match target {
                 Target::Direct(callee) => self.builder.tail_call(Flags::NONE, callee, sig, &arguments),
                 Target::Indirect(callee) => self.builder.tail_call_indirect(Flags::NONE, callee, sig, &arguments),
@@ -4110,6 +4265,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         if let Some(next) = next {
             self.jump(next, liveness)?;
         } else {
+            self.end_stmt_temps();
             self.builder.unreachable();
         }
         Ok(())
@@ -4381,6 +4537,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let passed = (next_body, values.as_slice());
         let failed = (fail, &[][..]);
         let (yes, no) = if expected { (passed, failed) } else { (failed, passed) };
+        self.end_stmt_temps();
         self.builder.br(Flags::NONE, condition, yes, no);
         self.builder.begin(fail);
         let msg_operands = &self.view.operands[index_range(args)];
@@ -4396,6 +4553,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
         let reference = self.builder.reference(RefKind::Func, target.reference);
         let unwind = self.unwind_block(unwind)?;
         self.call_target(Target::Direct(reference), target.conv, &inputs, &[], unwind);
+        self.end_stmt_temps();
         self.builder.unreachable();
         Ok(())
     }
@@ -4455,6 +4613,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             }
             self.jump(next, liveness)?;
         } else {
+            self.end_stmt_temps();
             self.builder.unreachable();
         }
         Ok(())
@@ -4467,11 +4626,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::Assign { dest, value } => {
                 self.assign(dest, value)?;
                 self.set_drop_flags(dest, true);
+                self.end_stmt_temps();
             }
             StmtKind::BorrowPlace { dest, place, .. } => {
                 let addr = self.reference_value(place)?;
                 self.write(dest, addr)?;
                 self.set_drop_flags(dest, true);
+                self.end_stmt_temps();
             }
             StmtKind::LoadPlace { dest, place } | StmtKind::MovePlace { dest, place } => {
                 let value = self.read(place)?;
@@ -4480,11 +4641,13 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 }
                 self.write(dest, value)?;
                 self.set_drop_flags(dest, true);
+                self.end_stmt_temps();
             }
             StmtKind::StorePlace { place, value } => {
                 let value = self.operand(value)?;
                 self.write(place, value)?;
                 self.set_drop_flags(place, true);
+                self.end_stmt_temps();
             }
             StmtKind::StorageLive(local) => {
                 if !self.drop_slots.is_empty() {
@@ -4525,6 +4688,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::MakeClosure { dest, callee, captures, .. } => {
                 self.make_closure(dest, callee, captures)?;
                 self.set_drop_flags(dest, true);
+                self.end_stmt_temps();
             }
             StmtKind::InlineAsm { asm, arch, operands, outputs, next, unwind } => {
                 self.inline_asm(asm, arch, operands, outputs, next, unwind, liveness)?;
@@ -4556,6 +4720,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                 for (value, body, range) in case_ranges.iter() {
                     choices.push((*value, (*body, &arg_slice[range.clone()])));
                 }
+                self.end_stmt_temps();
                 self.builder.switch(on, (otherwise_body, &arg_slice[..default_end]), &choices);
             }
             StmtKind::Return => {
@@ -4565,8 +4730,10 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     self.write_machine_out(value, self.view.places[ret.0 as usize].ty)?;
                     let status = self.builder.iconst(Ty::I64, DO_STATUS_DONE);
                     let point = self.builder.iconst(Ty::I64, 0);
+                    self.end_stmt_temps();
                     self.builder.ret(&[status, point]);
                 } else if return_pass == CallPass::Ignore {
+                    self.end_stmt_temps();
                     self.builder.ret(&[]);
                 } else {
                     let ret_local = self.return_local
@@ -4577,9 +4744,11 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                         let address = self.return_address.ok_or_else(|| self.unsupported("missing result pointer"))?;
                         let size = self.local_layout(self.view.places[place.index()].ty)?.size;
                         self.copy_aggregate(address, result, size);
+                        self.end_stmt_temps();
                         self.builder.ret(&[]);
                     } else {
                         let values = self.read_passed(result, return_pass)?;
+                        self.end_stmt_temps();
                         self.builder.ret(&values[..returns.len()]);
                     }
                 }
@@ -4593,6 +4762,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
             StmtKind::Assume(operand) => {
                 let value = self.operand(operand)?;
                 self.builder.assume(value);
+                self.end_stmt_temps();
             }
             StmtKind::Suspend { kind, resume, drop, .. } => {
                 let plan = self.plan.ok_or(StageBError::CoroutineLayout)?;
@@ -4623,6 +4793,7 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                             saved_flags.push((slot, self.load_drop_flag(slot)));
                             self.builder.slot_dead(slot);
                         }
+                        self.end_stmt_temps();
                         self.builder.suspend(point, resume_bridge, drop_bridge, &pending);
                         self.builder.begin(drop_bridge);
                         for &(slot, value) in saved_flags.iter() {
@@ -4646,15 +4817,26 @@ impl<A: Allocator + Clone, C: StageBLowerCx, S: Sink<A>> Lower<'_, '_, A, C, S> 
                     }
                     SuspendKind::Await | SuspendKind::Do { .. } => return Err(StageBError::CoroutineLayout),
                 }
+                self.end_stmt_temps();
                 self.builder.suspend(point, self.block(resume)?.body, self.block(drop)?.body, &pending[..returns.len()]);
             }
             StmtKind::Cancelled => {
                 if self.plan.is_none() { return Err(StageBError::CoroutineLayout); }
+                self.end_stmt_temps();
                 self.builder.cancelled();
             }
-            StmtKind::Resume => self.resume_exception()?,
-            StmtKind::Unreachable => self.builder.unreachable(),
-            StmtKind::Terminate => self.builder.trap(0xfe12),
+            StmtKind::Resume => {
+                self.end_stmt_temps();
+                self.resume_exception()?;
+            }
+            StmtKind::Unreachable => {
+                self.end_stmt_temps();
+                self.builder.unreachable();
+            }
+            StmtKind::Terminate => {
+                self.end_stmt_temps();
+                self.builder.trap(0xfe12);
+            }
             StmtKind::Deinit(place) => self.set_drop_flags(place, false),
             StmtKind::TwoPhaseActivate(_) | StmtKind::FakeRead(_) | StmtKind::Nop => {}
             StmtKind::Defer(_) => return Err(self.unsupported("defer must be expanded before stage B")),
@@ -5498,6 +5680,7 @@ mod tests {
                 coroutine: Some(CoroutinePlan {
                     state_param: 0, prefix_size: 0, prefix_align: 0, unresumed: AirBlock(4),
                     do_machine: None, pending_bits: 0, expected_tag: None,
+                    region: None, panic_returned: None, panic_panicked: None,
                 }),
             };
             let lowered = lower_stage_a_to_b(&body, &mut facts, StageBOpts { coroutine_ty: Some(ptr), ..OPTS }).unwrap();

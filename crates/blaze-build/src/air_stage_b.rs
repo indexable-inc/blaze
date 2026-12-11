@@ -15,11 +15,11 @@ use blaze_air::sink_bridge::{
     plan_stage_a_cold_direct_isel, select_stage_a_cold_direct_isel,
 };
 use blaze_air::tys::{
-    ASM_CONST_PIECE, AirBodyView, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Operand, PortableTy,
+    ASM_CONST_PIECE, AirBodyView, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId, ConstKind, Local, Operand, PlaceId, PortableTy,
     PortableTys, StmtKind, Unwind, VerifiedAirBody,
 };
 use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, Variadic};
-use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind};
+use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith};
@@ -40,6 +40,14 @@ mod const_data;
 pub struct AirCoroutine {
     pub ty: AirTy,
     pub plan: CoroutinePlan,
+}
+
+/// Pre-laid state offsets for an async coroutine's AIR locals and dynamic drop flags.
+#[derive(Clone, Copy)]
+pub(crate) struct CoroutineSlotMap<'s> {
+    pub local_offsets: &'s [Option<u32>],
+    pub flag_offsets: &'s [Option<u32>],
+    pub rest_bases: &'s [Option<u32>],
 }
 
 /// A verified target function and its function reference directory.
@@ -82,8 +90,32 @@ pub fn build_air_stage_b<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<AirStageB<A>, BuildError> {
     let _ = core::any::type_name::<A>();
-    let cx = LowerCx::new(air, subst, adts, coroutine, alloc)?;
+    let cx = LowerCx::new(air, subst, adts, coroutine, None, alloc)?;
     materialize_air_stage_b(cx, alloc, scratch)
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit coroutine slot map and allocator avoid ambient state")]
+pub(crate) fn build_air_stage_b_coroutine<A: Allocator + Copy>(
+    air: &LoweredAir<A>,
+    subst: &mut Subst<'_, '_>,
+    adts: &dyn Adts,
+    coroutine: AirCoroutine,
+    slots: Option<CoroutineSlotMap<'_>>,
+    slot_locals_out: &mut Vec<(u32, Local), A>,
+    scratch: Alloc<'_>,
+    alloc: A,
+) -> Result<AirStageB<A>, BuildError> {
+    let _ = core::any::type_name::<A>();
+    let mut cx = LowerCx::new(air, subst, adts, Some(coroutine), slots, alloc)?;
+    let body = cx.body;
+    let opts = cx.stage_opts();
+    let result = lower_stage_a_to_b_with_allocator(&body, &mut cx, opts, alloc, scratch);
+    slot_locals_out.extend_from_slice(&cx.local_slots);
+    if let Some(error) = cx.failure {
+        return Err(error);
+    }
+    let lir = result.map_err(BuildError::AirStageB)?;
+    finish_stage_b(cx, lir)
 }
 
 fn materialize_air_stage_b<A: Allocator + Copy>(
@@ -98,6 +130,13 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
         return Err(error);
     }
     let lir = result.map_err(BuildError::AirStageB)?;
+    finish_stage_b(cx, lir)
+}
+
+fn finish_stage_b<A: Allocator + Copy>(
+    cx: LowerCx<'_, '_, '_, A>,
+    lir: VerifiedStageB<A>,
+) -> Result<AirStageB<A>, BuildError> {
     let view = lir.view();
     for reference in view.refs {
         let limit = match RefKind::from_word(reference.kind) {
@@ -190,7 +229,7 @@ pub fn prepare_air_stage_b_cold<'a>(
     alloc: Alloc<'a>,
 ) -> Result<ColdAirStageB<'a>, BuildError> {
     let air = guard(air, alloc);
-    let mut cx = LowerCx::new(&air.0, subst, adts, None, alloc)?;
+    let mut cx = LowerCx::new(&air.0, subst, adts, None, None, alloc)?;
     if cx.needs_const_data()? {
         return materialize_air_stage_b(cx, alloc, alloc).map(ColdAirStageB::Materialized);
     }
@@ -233,7 +272,7 @@ pub(crate) fn build_pre_split_machine<A: Allocator + Copy>(
 ) -> Result<(blaze_lir::Func<A>, blaze_lir::coroutine_machine::MachineShape), BuildError> {
     let erased = blaze_own::Erased::new(alloc);
     let scratch = erased.handle();
-    let mut cx = LowerCx::new(air, subst, adts, Some(coroutine), alloc)?;
+    let mut cx = LowerCx::new(air, subst, adts, Some(coroutine), None, alloc)?;
     let body = cx.body;
     let opts = cx.stage_opts();
     let result = lower_do_machine_to_lir_with_allocator(&body, &mut cx, opts, alloc, scratch);
@@ -354,6 +393,7 @@ struct ColdFactTables {
     assertion_targets: CapVec<(u32, DropTarget)>,
     unsizings: CapVec<CachedUnsize>,
     unsize_copies: CapVec<UnsizeCopy>,
+    coroutine_tags: CapVec<(AirTy, Option<(u32, Ty)>)>,
 }
 
 impl ColdFactTables {
@@ -386,6 +426,7 @@ impl ColdFactTables {
             assertion_targets: CapVec::new(),
             unsizings: CapVec::new(),
             unsize_copies: CapVec::new(),
+            coroutine_tags: CapVec::new(),
         }
     }
 
@@ -565,6 +606,7 @@ impl DropWith<Alloc<'_>> for ColdFactTables {
         self.assertion_targets.drop_with(alloc);
         self.unsizings.drop_with(alloc);
         self.unsize_copies.drop_with(alloc);
+        self.coroutine_tags.drop_with(alloc);
     }
 }
 
@@ -767,6 +809,17 @@ impl StageBLowerCx for PlanningCx<'_, '_, '_, '_, '_> {
         self.live.coroutine_layout(ty, tys)
     }
 
+    fn coroutine_tag(&mut self, ty: AirTy, tys: &PortableTys) -> Result<Option<(u32, Ty)>, StageBError> {
+        if let Some(&(_, tag)) = self.tables.coroutine_tags.iter().find(|row| row.0 == ty) {
+            return Ok(tag);
+        }
+        let tag = self.live.coroutine_tag(ty, tys)?;
+        with alloc = self.alloc {
+            self.tables.coroutine_tags.push((ty, tag));
+        }
+        Ok(tag)
+    }
+
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
         self.live.drop_state(statement)
     }
@@ -933,6 +986,16 @@ impl StageBLowerCx for FrozenCx<'_, '_> {
         Err(StageBError::CoroutineLayout)
     }
 
+    fn coroutine_tag(&mut self, ty: AirTy, _: &PortableTys) -> Result<Option<(u32, Ty)>, StageBError> {
+        match self.tables.coroutine_tags.iter().find(|row| row.0 == ty) {
+            Some(&(_, tag)) => Ok(tag),
+            None => {
+                self.missing_fact = true;
+                Err(StageBError::CoroutineLayout)
+            }
+        }
+    }
+
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
         self.drops.state(statement)
     }
@@ -979,6 +1042,9 @@ struct LowerCx<'b, 'g, 't, A: Allocator + Copy> {
     drops: DropAnalysis<A>,
     adts: &'g dyn Adts,
     coroutine: Option<AirCoroutine>,
+    coroutine_slots: Option<CoroutineSlotMap<'b>>,
+    rest_cursors: Vec<(u32, u32), A>,
+    local_slots: Vec<(u32, Local), A>,
     refs: Vec<Instance, A>,
     ref_slots: crate::instance::IndexSlots<A>,
     statics: Vec<ItemKey, A>,
@@ -1003,6 +1069,7 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         subst: &'g mut Subst<'_, 't>,
         adts: &'g dyn Adts,
         coroutine: Option<AirCoroutine>,
+        coroutine_slots: Option<CoroutineSlotMap<'b>>,
         alloc: A,
     ) -> Result<Self, BuildError> {
         let body = air.body.verify().map_err(BuildError::AirBody)?;
@@ -1021,7 +1088,19 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         };
         let mut layout_cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch };
         let mut layouts = Layouts::new_in(alloc);
-        let drops = air_drop::analyze(body, &air.ground_types, &mut layouts, &mut layout_cx, adts, alloc)?;
+        let coroutine_state = coroutine
+            .filter(|c| c.plan.do_machine.is_none())
+            .map(|c| Local(c.plan.state_param + 1));
+        let drops = air_drop::analyze_with_coroutine(
+            body,
+            &air.ground_types,
+            &mut layouts,
+            &mut layout_cx,
+            adts,
+            &[],
+            coroutine_state,
+            alloc,
+        )?;
         let mut ground_to_air = crate::instance::PtyMap::new_in(alloc);
         // Populate in reverse so duplicate `PTy` entries preserve first-occurrence index
         // semantics (identical to `ground_types.iter().position(...)`).
@@ -1061,6 +1140,9 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             drops,
             adts,
             coroutine,
+            coroutine_slots,
+            rest_cursors: Vec::new_in(alloc),
+            local_slots: Vec::new_in(alloc),
             refs: Vec::new_in(alloc),
             ref_slots: crate::instance::IndexSlots::new_in(alloc),
             statics: Vec::new_in(alloc),
@@ -2635,18 +2717,72 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
             .ok_or(StageBError::CoroutineLayout)
     }
 
+    fn coroutine_tag(
+        &mut self,
+        ty: AirTy,
+        _: &PortableTys,
+    ) -> Result<Option<(u32, Ty)>, StageBError> {
+        let ground = self.ground_ty(ty).ok_or(StageBError::Layout { ty })?;
+        let view = self.layout_cx.ground.view();
+        let Some(of) = crate::coroutine_of(view, ground) else {
+            return Ok(None);
+        };
+        let args = view.list(of.owner_args).map_err(|_| StageBError::Layout { ty })?;
+        match self.adts.facts().coroutine_state(of.owner, of.ordinal, args, view) {
+            Ok(Some(state)) => Ok(Some((state.tag_offset, state.tag_ty))),
+            Ok(None) => {
+                self.failure = Some(BuildError::UnsupportedSig {
+                    what: "a coroutine whose state the world did not answer",
+                });
+                Err(StageBError::CoroutineLayout)
+            }
+            Err(missing) => {
+                self.failure = Some(crate::shims::layout_error(crate::layout::LayoutError {
+                    ty: ground,
+                    why: crate::layout::Refusal::Missing(missing),
+                }));
+                Err(StageBError::CoroutineLayout)
+            }
+        }
+    }
+
+    fn coroutine_slot_offset(&mut self, local: Local) -> Option<u32> {
+        self.coroutine_slots?.local_offsets.get(local.index()).copied().flatten()
+    }
+
+    fn coroutine_drop_flag_offset(&mut self, place: PlaceId) -> Option<u32> {
+        let slots = self.coroutine_slots?;
+        if let Some(offset) = slots.flag_offsets.get(place.index()).copied().flatten() {
+            return Some(offset);
+        }
+        let base = slots.rest_bases.get(place.index()).copied().flatten()?;
+        if let Some((_, next)) = self.rest_cursors.iter_mut().find(|row| row.0 == base) {
+            if *next >= crate::coroutine_state::REST_BYTES {
+                return None;
+            }
+            let offset = base + *next;
+            *next += 1;
+            Some(offset)
+        } else {
+            self.rest_cursors.push((base, 1));
+            Some(base)
+        }
+    }
+
+    fn note_local_slot(&mut self, local: Local, slot: SlotId) {
+        self.local_slots.push((slot.0, local));
+    }
+
     fn drop_state(&mut self, statement: u32) -> Result<DropState<'_>, StageBError> {
         if self.coroutine.is_some_and(|coroutine| {
-            coroutine.plan.do_machine.is_some()
-                && self
-                    .body
-                    .view()
-                    .blocks
-                    .get(coroutine.plan.unresumed.index())
-                    .is_some_and(|block| block.stmts.range().contains(&(statement as usize)))
+            self.body
+                .view()
+                .blocks
+                .get(coroutine.plan.unresumed.index())
+                .is_some_and(|block| block.stmts.range().contains(&(statement as usize)))
         }) {
             // This entry is reached by the external cancellation dispatcher before body entry.
-            // Its state pointer refers to the initialized argument prefix.
+            // Its state pointer refers to the initialized argument/upvar prefix.
             return Ok(DropState::Init);
         }
         self.drops.state(statement)

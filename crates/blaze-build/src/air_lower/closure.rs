@@ -10,8 +10,8 @@ use crate::{BuildError, FnTrait, instance::closure_method_instance};
 
 #[derive(Clone, Copy)]
 pub(super) struct CapturePlace {
-    field: PlaceId,
-    referent: PlaceId,
+    pub(super) field: PlaceId,
+    pub(super) referent: PlaceId,
 }
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {

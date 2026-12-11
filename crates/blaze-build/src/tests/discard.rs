@@ -111,3 +111,34 @@ fn underscore_assign_is_let_underscore() {
     assert_eq!(seen.as_slice(), &[2, 9, 3, 4, 1]);
     let _ = seen;
 }
+
+/// Regression test for `syn`'s `bracketed!`/`parenthesized!`/`braced!` expansion:
+/// `$content = guard; _ = $content; ...` followed by a subsequent local, plus `_ = (a);`.
+/// `_ = a` and `_ = (a)` must neither move nor prematurely run `Drop` on `a`.
+#[test]
+fn underscore_assign_after_late_init_and_parens_does_not_drop_early() {
+    let mut w = TestWorld::new();
+    w.func(1, "main", &[], UNIT);
+    let g = g_world(&mut w);
+    let mut b = BodyBuf::new();
+    let mut stmts: Vec<Stmt, Global> = Vec::new_in(Global);
+    let a = b.bind("a");
+    stmts.push(Stmt::Let { pat: a, ty: None, init: None, else_: None });
+    let lhs_a = b.local(a);
+    let g1 = g_lit(&mut b, 1);
+    let assign_a = b.e(Expr::Assign { lhs: lhs_a, rhs: g1 });
+    stmts.push(Stmt::Expr { expr: assign_a, semi: true });
+    let a_place = b.local(a);
+    stmts.push(underscore_assign(&mut b, a_place));
+    let a_place2 = b.local(a);
+    let a_paren = b.e(Expr::Paren(a_place2));
+    stmts.push(underscore_assign(&mut b, a_paren));
+    let k = b.bind("k");
+    let g2 = g_lit(&mut b, 2);
+    stmts.push(Stmt::Let { pat: k, ty: None, init: Some(g2), else_: None });
+    let root = b.block(&stmts, None);
+    let seen = drops_of(&w, &b, root, g).unwrap_or_else(|e| panic!("{e}"));
+    #[cfg(target_arch = "aarch64")]
+    assert_eq!(seen.as_slice(), &[2, 1]);
+    let _ = seen;
+}

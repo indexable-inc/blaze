@@ -205,15 +205,12 @@ using alloc: Alloc<'a> {
         let Some(init) = init else {
             return self.declare_pattern(pat);
         };
-        if else_.is_none() && matches!(self.pat(pat)?, Pat::Wild) {
-            let mut place = init;
-            while let Expr::Paren(inner) = self.expr(place)? {
-                place = inner;
-            }
-            // A bare local is neither read nor captured by a wildcard let.
-            if matches!(self.expr(place)?, Expr::Local(_)) {
-                return Ok(());
-            }
+        if else_.is_none()
+            && matches!(self.pat(pat)?, Pat::Wild)
+            && self.is_pure_local_place(init)?
+        {
+            // A pure local place is neither read nor captured by a wildcard let.
+            return Ok(());
         }
         let mark = self.live.len();
         let defers = self.defers.len();
