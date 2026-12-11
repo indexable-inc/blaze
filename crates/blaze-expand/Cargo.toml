@@ -35,7 +35,7 @@ blaze-ids.workspace = true
 blaze-mem.workspace = true
 # `LexedStr`: the lexer's kinds and lengths, which `lex` reads straight into a stream; the
 # fragment entry points the matcher parses `expr`, `ty`, `pat` and the rest with.
-parser.workspace = true
+parser = { path = "../parser", default-features = false }
 # `tokenize`: a literal token's kind, quotes and suffix; `is_ident`: whether the text
 # `${concat(..)}` makes is an identifier.
 rustc_lexer.workspace = true

@@ -13,21 +13,31 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `fetch`: smart-HTTP protocol v2, packfile indexing/delta decoding, SHA-1 hashing, and tree
+# walking (`blaze-deflate`, `blaze-sha1`, `blaze-leb128`, `blaze-own`). Opt-in (enabled via root
+# `[workspace.dependencies]`) so `blaze-pack`, `blaze-unit-graph`, and Stage-1 `mblaze` compile
+# only `Oid` / `Kind` over `blaze-hex`.
+default = []
+fetch = ["dep:blaze-own", "dep:blaze-deflate", "dep:blaze-sha1", "dep:blaze-leb128"]
+
 [dependencies]
 # The index's rows and buffers, the request bodies and the walk's stack, in the caller's
 # allocator.
-blaze-own.workspace = true
+blaze-own = { workspace = true, optional = true }
 # Each pack entry is a zlib stream.
-blaze-deflate.workspace = true
+blaze-deflate = { workspace = true, optional = true }
 # Object ids and a pack's trailer: git's SHA-1, its one home.
-blaze-sha1.workspace = true
+blaze-sha1 = { workspace = true, optional = true }
 # Object ids' forty digits and pkt-lines' four-digit lengths: hex, its one home.
 blaze-hex.workspace = true
 # A delta's two size varints (pack.rs): LEB128's one home. The entry header's size and the
 # offset delta's distance are git's own forms and stay in pack.rs.
-blaze-leb128.workspace = true
+blaze-leb128 = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Self dev-dep enables `fetch` so `blaze test -p blaze-git-fetch` runs the full fetch/pack suite.
+blaze-git-fetch.workspace = true
 # Property tests and planted-bug controls.
 blaze-sim.workspace = true
 # The test heap (`blaze_own::testing::heap`), never `Global` (D102).

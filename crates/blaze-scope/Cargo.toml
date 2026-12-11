@@ -43,9 +43,9 @@ blaze-expand.workspace = true
 blaze-leb128.workspace = true
 # resolve.rs: `OutputsRef`, a crate's build-script outputs read in place from their record, and
 # `cx::ScriptCx`, which lays them over the expansion host (`env!("OUT_DIR")`, `include!` of a
-# generated file). No cycle: blaze-build-script depends on blaze-own, blaze-ids,
-# blaze-unit-graph and blaze-expand only.
-blaze-build-script.workspace = true
+# generated file). Path dep with `default-features = false` sheds the `runner` feature
+# (`blaze-spawn`, `blaze-git-fetch`, `blaze-json`, `blaze-pins`).
+blaze-build-script = { path = "../blaze-build-script", default-features = false }
 # resolve.rs: `FormatError`, why a record written does not read back.
 blaze-format.workspace = true
 # graph.rs: `Implicit`, what a unit is given without naming it (its `std`, its prelude), from

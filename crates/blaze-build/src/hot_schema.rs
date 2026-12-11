@@ -35,8 +35,9 @@ pub const HOT_TYPE_PATH_DOMAIN: &str = "blaze hot type path 1";
 /// `blaze_format_core::SCHEMA_DOMAIN` for bit-identical `FieldId` and state struct hashing).
 pub use blaze_format_core::SCHEMA_DOMAIN as STATE_SCHEMA_DOMAIN;
 
-/// Exact `blaze-state` field-id domain (single source of truth from `blaze_state::schema::FIELD_ID_DOMAIN`).
-pub use blaze_state::schema::FIELD_ID_DOMAIN as STATE_FIELD_ID_DOMAIN;
+/// Exact `blaze-format-core` / `blaze-state` field-id domain (single source of truth from
+/// `blaze_format_core::FIELD_ID_DOMAIN`).
+pub use blaze_format_core::FIELD_ID_DOMAIN as STATE_FIELD_ID_DOMAIN;
 
 /// Maximum number of fields allowed on a single `#[blaze::hot_state]` struct (Rule 18).
 pub const MAX_HOT_FIELDS: usize = 1024;

@@ -19,14 +19,14 @@ doctest = false
 # and sheds `blaze-c`, `blaze-emit`, and `blaze-launch-rt`.
 blaze-air = { path = "../blaze-air", default-features = false }
 blaze-flow.workspace = true
-blaze-typeck.workspace = true
+blaze-typeck = { path = "../blaze-typeck", default-features = false }
 blaze-own.workspace = true
 blaze-query.workspace = true
 
 [dev-dependencies]
 # `testing::heap()`: the tests' root allocator (D102); the tables' lists and sets are blaze-own's
 # in it.
-blaze-typeck = { workspace = true, features = ["testing"] }
+blaze-typeck = { path = "../blaze-typeck", default-features = false, features = ["testing"] }
 blaze-own = { workspace = true, features = ["testing"] }
 
 [lints]

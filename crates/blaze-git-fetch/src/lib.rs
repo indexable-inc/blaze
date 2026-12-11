@@ -1,8 +1,8 @@
 //! A commit of a git repository, as Cargo's git dependencies need it, with no `git2`, `gix` or
-//! `git` binary: smart HTTP protocol v2's requests and answers ([`fetch_request`],
-//! [`fetched_pack`]; blaze-fetch carries them over HTTPS), the pack indexed in place and read
-//! one object at a time ([`Index`]: offset and reference deltas, every size and the base cache
-//! bounded), and the commit's files handed out ([`files`]), each name checked so none leaves
+//! `git` binary: smart HTTP protocol v2's requests and answers (`fetch_request`,
+//! `fetched_pack` under feature `fetch`; blaze-fetch carries them over HTTPS), the pack indexed in place and read
+//! one object at a time (`Index`: offset and reference deltas, every size and the base cache
+//! bounded), and the commit's files handed out (`files`), each name checked so none leaves
 //! the checkout.
 //!
 //! **SHA-1 is git's object id here, never trust** (blaze-sha1, its one home). A git dependency is trusted by
@@ -27,19 +27,30 @@
 extern crate std;
 
 mod oid;
+#[cfg(feature = "fetch")]
 mod pack;
+#[cfg(feature = "fetch")]
 pub mod pkt;
+#[cfg(feature = "fetch")]
 mod plant;
+#[cfg(feature = "fetch")]
 pub mod protocol;
+#[cfg(feature = "fetch")]
 pub mod store;
+#[cfg(feature = "fetch")]
 mod tree;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "fetch"))]
 mod tests;
 
 pub use oid::{Kind, Oid};
+#[cfg(feature = "fetch")]
 pub use pack::{CacheStats, DeltaWhy, Found, Index, Limits as PackLimits, PackError, PackWhy, PlantedIndex};
+#[cfg(feature = "fetch")]
 pub use plant::GitFetchPlant;
+#[cfg(feature = "fetch")]
 pub use pkt::{Lines, Pkt, PktWhy};
+#[cfg(feature = "fetch")]
 pub use protocol::{check_advertisement, fetch as fetch_request, fetched_pack, find_ref, ls_refs};
+#[cfg(feature = "fetch")]
 pub use tree::{File, Limits as TreeLimits, Mode, TreeError, TreeWhy, files, walk_with};

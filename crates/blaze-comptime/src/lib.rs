@@ -3,14 +3,14 @@
 //! reaches the world only through this protocol, answered from its grants alone
 //! (docs/plan/design/comptime-native.md).
 //!
-//! - [`Grants`] (grant.rs): everything one run may reach, with the two constructors
-//!   [`Grants::proc_macro`] and [`Grants::build_script`]; roots and the read list are
+//! - `Grants` (`grant.rs`, feature `protocol`): everything one run may reach, with the two constructors
+//!   `Grants::proc_macro` and `Grants::build_script`; roots and the read list are
 //!   blaze-roots'.
-//! - [`Call`] and [`Answer`] (call.rs): every reach of the system the wasm path serves today,
-//!   typed both ways; [`SysError`] the real system's errors a refusal is answered with.
-//! - The wire (wire.rs): a length-prefixed frame of deterministic CBOR, every length capped.
-//! - [`Host`] (host.rs) and [`Guest`] (guest.rs): the two sans-IO machines (C5).
-//! - [`first_difference`] (equal.rs): the equality harness's core, wasm against native.
+//! - `Call` and `Answer` (`call.rs`, feature `protocol`): every reach of the system the wasm path serves today,
+//!   typed both ways; `SysError` the real system's errors a refusal is answered with.
+//! - The wire (`wire.rs`, feature `protocol`): a length-prefixed frame of deterministic CBOR, every length capped.
+//! - `Host` (`host.rs`) and `Guest` (`guest.rs`, feature `protocol`): the two sans-IO machines (C5).
+//! - `first_difference` (`equal.rs`, feature `protocol`): the equality harness's core, wasm against native.
 //!
 //! Nothing here runs a process, reads a file or reads a clock: the drivers do, and step the
 //! machines with what they saw.
@@ -28,27 +28,39 @@
 #[cfg(test)]
 extern crate std;
 
+#[cfg(feature = "protocol")]
 mod call;
+#[cfg(feature = "protocol")]
 mod equal;
+#[cfg(feature = "protocol")]
 mod grant;
+#[cfg(feature = "protocol")]
 mod guest;
+#[cfg(feature = "protocol")]
 mod host;
 pub mod impl_for;
+#[cfg(feature = "protocol")]
 mod plant;
 pub mod prim_lists;
 pub mod types;
+#[cfg(feature = "protocol")]
 pub mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "protocol"))]
 mod tests;
 
+#[cfg(feature = "protocol")]
 pub use call::{Answer, Call, CallKind, ClockKind, FileKind, Stream, SysError, Want, Words};
+#[cfg(feature = "protocol")]
 pub use equal::{Difference, Outcome, first_difference};
+#[cfg(feature = "protocol")]
 pub use grant::{
     BuildScriptOpts, CallKey, Clock, Deadline, EnvGrant, EnvValue, Fuel, Grants, GrantsError, OutputCaps, ProcMacroOpts, RunKind,
     Seed, Spawns,
 };
+#[cfg(feature = "protocol")]
 pub use guest::{Guest, GuestEffect, GuestError, GuestEvent, GuestOpts, GuestState, fits};
+#[cfg(feature = "protocol")]
 pub use host::{
     Crash, Done, Effect, Ended, Event, EventKind, Fact, FactKind, Facts, Finding, Findings, Found, Grant, Host, HostError, HostOpts,
     HostState, Nanos, OutFile,
@@ -59,6 +71,7 @@ pub use impl_for::{
     MAX_TEMPLATE_SEGMENTS, expand_impl_for, expand_impl_for_into, interpolate_and_validate_ident,
     parse_ident_template, recompute_expansion_digest,
 };
+#[cfg(feature = "protocol")]
 pub use plant::HostPlant;
 pub use types::{
     ComptimeType, ComptimeTypeArena, DocumentedFieldDesc, EnumDesc, EnumRepr, EnumVariantDesc,
@@ -74,8 +87,10 @@ pub use types::{
     synthesize_omit, synthesize_partial, synthesize_pick, synthesize_required,
     synthesize_soa_columns, validate_ident, validate_lifetime,
 };
+#[cfg(feature = "protocol")]
 pub use wire::{WireError, WireLimits};
 
 /// The protocol's version: the guest's `Hello` names it, and the host refuses another. Every
 /// change to call.rs or wire.rs is a new version.
+#[cfg(feature = "protocol")]
 pub const PROTOCOL: u32 = 2;

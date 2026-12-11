@@ -51,6 +51,8 @@ pub use facts::{
     Answer, DropStyle, EffectFacts, Mode, RowFrom, Shape, StaticKind, Target, Unseen,
     core_arch_intrinsic_effect_row, foreign_effect_row, intrinsic_effect_row,
 };
-pub use marks::{Args, EffectCapBridge, EffectCapSummary, ItemRow, MarkError, MarksReader};
+pub use marks::{Args, ItemRow, MarkError, MarksReader};
+#[cfg(feature = "cap")]
+pub use marks::{EffectCapBridge, EffectCapSummary};
 pub use scan::{BoundArg, Call, Cause, Op, Region, Root, Scan, ScanError, Sub, Via, Witness, scan};
 pub use solve::{Known, SolveError, Solver, Source, Summary};

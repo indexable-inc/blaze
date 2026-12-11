@@ -139,6 +139,7 @@ impl TopEntryPoint {
         outline: bool,
         sink: &mut S,
     ) -> bool {
+        #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse_into_tree", ?self, outline).entered();
         let entry_point = self.entry_fn();
         let input = input.into();
@@ -166,6 +167,7 @@ impl TopEntryPoint {
     }
 
     fn parse_with(&self, input: Tokens<'_>, outline: bool) -> Output {
+        #[cfg(feature = "trace")]
         let _p =
             blaze_trace::info_span!(target: "blaze", "TopEntryPoint::parse", ?self, outline).entered();
         let entry_point = self.entry_fn();

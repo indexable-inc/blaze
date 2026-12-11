@@ -18,16 +18,14 @@ name = "blaze-bootstrap"
 path = "src/main.rs"
 
 [dependencies]
-# Stage-A/Stage-B AIR types and direct-isel sink bridge without `c-import` or `jit-runner`.
-blaze-air = { path = "../blaze-air", default-features = false, features = ["emit"] }
 # Checked bodies -> AIR -> verified target LIR.
 blaze-build.workspace = true
 # Code records, symbols, targets, and trap rows.
 blaze-code.workspace = true
 # Compile-time constant evaluator (`value_of`, `eval_len`, `eval_discriminant`, `Settle`).
 blaze-consteval.workspace = true
-# Effect-row and purity attribute reader (`MarksReader`, `ItemRow`, `EffectSet`).
-blaze-effects.workspace = true
+# Effect-row and purity attribute reader (`MarksReader`, `ItemRow`, `EffectSet`), without `blaze-cap`.
+blaze-effects = { path = "../blaze-effects", default-features = false }
 # Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`).
 blaze-emit.workspace = true
 # Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker.
@@ -44,8 +42,6 @@ blaze-ids.workspace = true
 blaze-impls.workspace = true
 # Verified LIR function views and errors.
 blaze-lir.workspace = true
-# `#![no_std]` lock primitives shared with `blaze-scope`.
-blaze-lock.workspace = true
 # Sans-IO `Cargo.toml` workspace layout and `Cargo.lock` readers.
 blaze-manifest.workspace = true
 # Bulk-reclaimed `Frame` arena for offline `blaze-scope` resolution (`Bump`).
@@ -58,16 +54,15 @@ blaze-pack.workspace = true
 blaze-paths.workspace = true
 # Item-layer crate name resolution and macro expansion (`unit_crates`, `resolve_crates`).
 blaze-scope.workspace = true
-# Next-gen trait solver types (`ImplPolarity`, `ConstHolds`, solver facts).
-blaze-solve.workspace = true
 # Shared item-layer definitions (`ItemDetail`, `Range`, `DefKind`, `Namespace`, `ScopeError`).
 blaze-surface.workspace = true
 # Target `Machine`/`Arch`/`Os`, `Names`, and `bzcode10` record sealing/encoding.
 blaze-tier.workspace = true
 # Pinned sysroot toolchain manifest and pack shelf reader.
 blaze-toolchain.workspace = true
-# Per-body type checker (`InferCtx`, `check`, `World`, `PortableTys`, `zir::to_typeck`).
-blaze-typeck.workspace = true
+# Per-body type checker (`InferCtx`, `check`, `World`, `PortableTys`, `zir::to_typeck`)
+# without `blaze-formal`, `blaze-machine`, or `blaze-lint-defs`.
+blaze-typeck = { path = "../blaze-typeck", default-features = false }
 # Sans-IO Cargo unit graph resolution (`Resolution`, `Ask`, `UnitGraph`, `StoreSources`).
 blaze-unit-graph.workspace = true
 # Untyped ZIR signature and body lowering (`lower_signature`, `lower_body`, `lit_of`).

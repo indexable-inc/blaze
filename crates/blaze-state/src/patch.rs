@@ -22,8 +22,9 @@ use crate::layout::{
 };
 use crate::plant::HotPatchPlant;
 
-/// BLAKE3 domain for content-addressing [`FnSigHash`] ABI signatures.
-pub const FN_SIG_DOMAIN: &str = "blaze hot fn sig 1";
+/// BLAKE3 domain for content-addressing [`FnSigHash`] ABI signatures
+/// (single source of truth in `blaze_format_core::FN_SIG_DOMAIN`).
+pub use blaze_format_core::FN_SIG_DOMAIN;
 
 /// Deterministic, content-addressed 128-bit ABI function signature hash (item-relative, zero host
 /// paths or addresses — rule 21 `keys-cover-every-input`).

@@ -154,6 +154,7 @@ impl<'a> LexedStr<'a> {
         text: &'a str,
     ) -> LexedStr<'a> {
         const { assert!(FAST || !OUTLINE, "an outline lex reads the byte classes") };
+        #[cfg(feature = "trace")]
         let _p = blaze_trace::info_span!(target: "blaze", "LexedStr::new").entered();
         assert!(text.len() <= u32::MAX as usize, "a text of 4 GiB or more");
         let mut conv = Converter::new(edition, text);

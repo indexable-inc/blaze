@@ -74,7 +74,7 @@
 //! path), and is in the run's key through the environment.
 //!
 //! A C request is a spawn of a C toolchain program (`cc`, `ar`, `xcrun`, ...) that a `check`
-//! run deferred ([`crate::key::CMode::Deferred`]): the script was told it succeeded with no
+//! run deferred (`key::CMode::Deferred` under feature `runner`): the script was told it succeeded with no
 //! output, and the file it would have made was not made. The C mode is in the key, so a
 //! `build` never takes a record that holds one.
 //!

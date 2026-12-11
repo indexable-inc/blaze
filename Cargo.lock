@@ -179,7 +179,6 @@ dependencies = [
 name = "blaze-bootstrap"
 version = "0.0.0"
 dependencies = [
- "blaze-air",
  "blaze-build",
  "blaze-code",
  "blaze-consteval",
@@ -192,14 +191,12 @@ dependencies = [
  "blaze-ids",
  "blaze-impls",
  "blaze-lir",
- "blaze-lock",
  "blaze-manifest",
  "blaze-mem",
  "blaze-own",
  "blaze-pack",
  "blaze-paths",
  "blaze-scope",
- "blaze-solve",
  "blaze-surface",
  "blaze-tier",
  "blaze-toolchain",
@@ -235,7 +232,6 @@ dependencies = [
  "blaze-lir",
  "blaze-own",
  "blaze-sim",
- "blaze-state",
  "blaze-tier",
  "blaze-typeck",
 ]
@@ -244,6 +240,7 @@ dependencies = [
 name = "blaze-build-script"
 version = "0.0.0"
 dependencies = [
+ "blaze-build-script",
  "blaze-expand",
  "blaze-fetch",
  "blaze-git-fetch",
@@ -602,6 +599,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-blake3",
  "blaze-cbor",
+ "blaze-comptime",
  "blaze-own",
  "blaze-roots",
  "blaze-sim",
@@ -768,6 +766,7 @@ version = "0.0.0"
 dependencies = [
  "blaze-air",
  "blaze-cap",
+ "blaze-effects",
  "blaze-ids",
  "blaze-int",
  "blaze-own",
@@ -976,6 +975,7 @@ name = "blaze-git-fetch"
 version = "0.0.0"
 dependencies = [
  "blaze-deflate",
+ "blaze-git-fetch",
  "blaze-hex",
  "blaze-leb128",
  "blaze-own",
@@ -1413,6 +1413,7 @@ dependencies = [
  "blaze-data",
  "blaze-glob",
  "blaze-json",
+ "blaze-manifest",
  "blaze-mem",
  "blaze-own",
  "blaze-semver",
@@ -2672,6 +2673,7 @@ dependencies = [
  "blaze-sim",
  "blaze-trace",
  "edition",
+ "parser",
  "rustc_lexer",
  "test-utils",
 ]

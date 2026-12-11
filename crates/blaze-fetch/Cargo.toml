@@ -22,8 +22,8 @@ blaze-own.workspace = true
 blaze-machine.workspace = true
 # Text without `core::fmt`: URLs and every error's words.
 blaze-text.workspace = true
-# The lock file's one reader (`lock`), without the cargo-compatible reader.
-blaze-manifest = { workspace = true, default-features = false }
+# The lock file's one reader (`lock`) and pinned native-input archive tables (`native`).
+blaze-manifest = { workspace = true, features = ["native"] }
 # A `.crate`'s check (SHA-256) and HMAC-free digests; SHA-512 for pins (`digest`).
 blaze-sha256.workspace = true
 blaze-ed25519.workspace = true

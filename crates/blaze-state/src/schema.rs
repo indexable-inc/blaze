@@ -19,8 +19,9 @@ use blaze_own::{Box as OwnBox, FixedString, FixedVec, String as OwnString, Vec a
 use crate::StateError;
 use crate::diff::MAX_SCHEMA_WALK;
 
-/// Domain used to derive stable [`FieldId`]s from field names when no explicit `@id(N)` is given.
-pub const FIELD_ID_DOMAIN: &str = "blaze state field 1";
+/// Domain used to derive stable [`FieldId`]s from field names when no explicit `@id(N)` is given
+/// (single source of truth in `blaze_format_core::FIELD_ID_DOMAIN`).
+pub use blaze_format_core::FIELD_ID_DOMAIN;
 
 /// Stable per-field identity: derived deterministically from explicit `@id(N)` or
 /// `BLAKE3(FIELD_ID_DOMAIN, field_name)[..4]`, never from struct memory layout offset.

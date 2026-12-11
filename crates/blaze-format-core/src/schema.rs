@@ -10,6 +10,12 @@ use crate::SchemaHash;
 /// The domain every schema hash is derived under.
 pub const SCHEMA_DOMAIN: &str = "blaze v2 schema 1";
 
+/// Domain used to derive stable `FieldId`s from field names when no explicit `@id(N)` is given.
+pub const FIELD_ID_DOMAIN: &str = "blaze state field 1";
+
+/// BLAKE3 domain for content-addressing `FnSigHash` ABI signatures.
+pub const FN_SIG_DOMAIN: &str = "blaze hot fn sig 1";
+
 /// The schema hash of a record described by `description`: its name, version and fields, as
 /// the writer of the record spells them. Any change to the layout must change the text.
 pub const fn schema(description: &str) -> SchemaHash {

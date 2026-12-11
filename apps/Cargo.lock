@@ -894,11 +894,8 @@ dependencies = [
 name = "blaze-manifest"
 version = "0.0.0"
 dependencies = [
- "blaze-c",
  "blaze-cond",
- "blaze-data",
  "blaze-glob",
- "blaze-json",
  "blaze-own",
  "blaze-semver",
  "blaze-toml",

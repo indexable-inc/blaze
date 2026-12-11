@@ -5,6 +5,7 @@
 
 use core::fmt;
 
+#[cfg(feature = "fetch")]
 use blaze_sha1::Sha1;
 
 /// An object id.
@@ -31,6 +32,7 @@ impl Kind {
     }
 
     /// The kind of a pack entry's type number, if it is one of the four.
+    #[cfg(feature = "fetch")]
     pub(crate) const fn of_pack(number: u8) -> Option<Kind> {
         match number {
             1 => Some(Kind::Commit),
@@ -44,6 +46,7 @@ impl Kind {
 
 impl Oid {
     /// The id of an object of `kind` holding `bytes`.
+    #[cfg(feature = "fetch")]
     pub fn of(kind: Kind, bytes: &[u8]) -> Oid {
         let mut h = Sha1::new();
         h.update(kind.name().as_bytes());

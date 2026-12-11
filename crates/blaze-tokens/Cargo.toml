@@ -18,7 +18,7 @@ doctest = false
 [dependencies]
 # `word`, `word_kind`, `token_word`, `JOINT`, `FRAGMENT`, `SyntaxKind`, `Tokens`, `Input`: a token's
 # kind is the parser's word, handed to it as it is.
-parser.workspace = true
+parser = { path = "../parser", default-features = false }
 # `record!`, `Writer`, `Own`, `Placed`, `Slice`, `open_as`: the record, on `core` alone.
 blaze-format-core.workspace = true
 # `ContentId`, `Hasher`: the token digest, in its own domain. By path: the workspace entry turns

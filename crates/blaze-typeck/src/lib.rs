@@ -92,10 +92,12 @@ pub use replay::{Replay, replay};
 pub use instance::{ResolveError, Resolved, holds, normalize_projection, resolve_instance, select_impl};
 pub use drop_impl::{adt_drop_impl, drop_with_impls};
 pub use rules::comptime_types;
+#[cfg(feature = "contracts")]
 pub use rules::contracts;
 pub use rules::drop_with;
 pub use rules::pure_inline;
 pub use rules::smartcast;
+#[cfg(feature = "machine-check")]
 pub use rules::machine_check;
 pub use rules::pattern_domain;
 pub use rules::verified_by;
@@ -152,8 +154,15 @@ pub use world::{
 
 use machine::{Machine, Plant};
 
+#[cfg(feature = "typed-lints")]
 pub use rules::dispatch::{ActiveLintMask, TypedLintFinding};
+#[cfg(feature = "typed-lints")]
 pub use blaze_lint_defs::{Level as TypedLintLevel, LintId as TypedLintId};
+
+#[cfg(feature = "typed-lints")]
+type LintRunOpt<'s, 'a> = Option<rules::dispatch::LintRun<'s, 'a>>;
+#[cfg(not(feature = "typed-lints"))]
+type LintRunOpt<'s, 'a> = Option<core::marker::PhantomData<(&'s (), &'a ())>>;
 
 /// What a check gives: the record, or the questions it needed and the world could not answer.
 pub enum Outcome<'a> {
@@ -277,6 +286,7 @@ fn run<'a, 'w, W: World, C: TypeCtx>(
 /// Checks one body and returns the late lint findings separately from the checked record.
 /// `source`, when available, starts at the same item origin as the body's ranges.
 /// A check that needs outside facts returns no findings until it finishes.
+#[cfg(feature = "typed-lints")]
 pub fn check_with_typed_lints<'a, W: World, C: TypeCtx>(
     body: &BodyView<'_>,
     world: &W,
@@ -305,7 +315,7 @@ fn run_with_lints<'a, 'w, W: World, C: TypeCtx>(
     hints: &Needs<'_>,
     plant: Plant,
     interior: stalled::Interior,
-    lints: Option<rules::dispatch::LintRun<'_, 'a>>,
+    lints: LintRunOpt<'_, 'a>,
     alloc: Alloc<'a>,
 ) -> Result<(Outcome<'a>, Option<AskLog<'a>>), CheckError> {
     if hints.questions.is_empty() {
@@ -393,15 +403,18 @@ pub(crate) fn check_hole_plant<'a, W: World, C: TypeCtx>(
 /// The walk and the end sequence (typeck.md, "The walk: a work stack in rustc's order").
 fn walk<'a, W: World, C: TypeCtx>(
     m: &mut Machine<'_, '_, '_, 'a, W, C>,
-    lints: Option<rules::dispatch::LintRun<'_, 'a>>,
+    lints: LintRunOpt<'_, 'a>,
 ) -> Result<(), Stop> {
     let output = m.start_body()?;
     m.run()?;
     m.finish_body(output)?;
     m.end_sequence()?;
+    #[cfg(feature = "typed-lints")]
     if let Some(lints) = lints {
         rules::dispatch::run(m, lints)?;
     }
+    #[cfg(not(feature = "typed-lints"))]
+    let _ = lints;
     // The typed lints, over the settled types (rules/args_inline.rs).
     m.args_inline(output)?;
     // What only `unsafe` code may do, over the settled types and callees (rules/unsafety.rs).

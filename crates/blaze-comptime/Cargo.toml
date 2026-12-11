@@ -13,19 +13,29 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `protocol`: host/guest CBOR wire protocol, grants, read-list checks, and equality harness
+# (`blaze-cbor`, `blaze-roots`). Opt-in (enabled via root `[workspace.dependencies]`) so front-end
+# crates (`blaze-typeck`, `blaze-consteval`, `blaze-zir`) and Stage-1 `mblaze` compile only
+# `types`, `impl_for`, and `prim_lists`.
+default = []
+protocol = ["dep:blaze-cbor", "dep:blaze-roots"]
+
 [dependencies]
 # `Vec` in the caller's allocator; the plant seam.
 blaze-own.workspace = true
 # The wire: deterministic CBOR, every length capped.
-blaze-cbor.workspace = true
+blaze-cbor = { workspace = true, optional = true }
 # Content digests, the seed's derivation and the random stream.
 blaze-blake3.workspace = true
 # Roots, mounts, RelPath and the read list with its one check.
-blaze-roots.workspace = true
+blaze-roots = { workspace = true, optional = true }
 # UAX #31 XID_Start / XID_Continue identifier validation (Rule 30: zero duplicate tables).
 blaze-unicode.workspace = true
 
 [dev-dependencies]
+# Self dev-dep enables `protocol` so `blaze test -p blaze-comptime` runs the full protocol suite.
+blaze-comptime.workspace = true
 # The simulation: a drawn model guest, the oracle, planted-bug controls.
 blaze-sim.workspace = true
 # `blaze_own::testing::heap()`: a test's root allocator (D102), never `Global`.

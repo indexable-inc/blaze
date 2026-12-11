@@ -347,7 +347,7 @@ blaze-blake3 = { path = "crates/blaze-blake3" }
 blaze-bootstrap = { path = "crates/blaze-bootstrap" }
 blaze-borrow = { path = "crates/blaze-borrow" }
 blaze-build = { path = "crates/blaze-build" }
-blaze-build-script = { path = "crates/blaze-build-script" }
+blaze-build-script = { path = "crates/blaze-build-script", features = ["runner"] }
 blaze-bytes = { path = "crates/blaze-bytes" }
 blaze-bzip2 = { path = "crates/blaze-bzip2" }
 blaze-c = { path = "crates/blaze-c" }
@@ -371,7 +371,7 @@ blaze-cli-spec = { path = "crates/blaze-cli-spec" }
 blaze-code = { path = "crates/blaze-code" }
 blaze-codemod = { path = "crates/blaze-codemod" }
 blaze-columns = { path = "crates/blaze-columns" }
-blaze-comptime = { path = "crates/blaze-comptime" }
+blaze-comptime = { path = "crates/blaze-comptime", features = ["protocol"] }
 blaze-comptime-sys = { path = "crates/blaze-comptime-sys" }
 blaze-compute-quic = { path = "crates/blaze-compute-quic" }
 blaze-cond = { path = "crates/blaze-cond" }
@@ -384,7 +384,7 @@ blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
 blaze-ed25519 = { path = "crates/blaze-ed25519" }
-blaze-effects = { path = "crates/blaze-effects" }
+blaze-effects = { path = "crates/blaze-effects", features = ["cap"] }
 blaze-emit = { path = "crates/blaze-emit" }
 blaze-engine = { path = "crates/blaze-engine" }
 blaze-env = { path = "crates/blaze-env" }
@@ -399,7 +399,7 @@ blaze-format = { path = "crates/blaze-format" }
 blaze-format-core = { path = "crates/blaze-format-core" }
 blaze-frost = { path = "crates/blaze-frost" }
 blaze-git = { path = "crates/blaze-git" }
-blaze-git-fetch = { path = "crates/blaze-git-fetch" }
+blaze-git-fetch = { path = "crates/blaze-git-fetch", features = ["fetch"] }
 blaze-glob = { path = "crates/blaze-glob" }
 blaze-gpu-emit = { path = "crates/blaze-gpu-emit" }
 blaze-h1 = { path = "crates/blaze-h1" }
@@ -503,7 +503,7 @@ blaze-toolchain = { path = "crates/blaze-toolchain" }
 blaze-trace = { path = "crates/blaze-trace" }
 blaze-tts = { path = "crates/blaze-tts" }
 blaze-ty = { path = "crates/blaze-ty" }
-blaze-typeck = { path = "crates/blaze-typeck" }
+blaze-typeck = { path = "crates/blaze-typeck", features = ["contracts", "machine-check", "typed-lints"] }
 blaze-unicode = { path = "crates/blaze-unicode" }
 blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
@@ -521,7 +521,7 @@ objc2-core-foundation = "0.3.2"
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CMBase", "CMTime", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "objc2", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferPool", "CVReturn"] }
 objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["std", "objc2", "VTBase", "VTErrors", "VTSession", "VTCompressionSession", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
-parser = { path = "crates/parser", version = "0.0.0" }
+parser = { path = "crates/parser", version = "0.0.0", features = ["trace"] }
 paths = { path = "crates/paths", version = "0.0.0" }
 rustc_lexer = { path = "crates/rustc_lexer" }
 scripts = { path = "scripts" }

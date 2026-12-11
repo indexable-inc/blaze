@@ -12,10 +12,13 @@
 //! once the lowered form keeps a parameter's attributes (effect-check.md, "Not built").
 #![blaze::sans_io]
 
+#[cfg(feature = "cap")]
 use core::alloc::Allocator;
 use core::fmt;
 
+#[cfg(feature = "cap")]
 use blaze_cap::{CapError, CapabilityPolicy, ResourceLimits};
+#[cfg(feature = "cap")]
 use blaze_own::BrandedAlloc;
 use blaze_ty::effect_ty::EffectSet;
 
@@ -321,6 +324,7 @@ impl MarksReader {
 
 /// Zero-allocation summary of how an [`EffectSet`] maps onto computational and capability domains
 /// (`{Alloc, Fs, Net, Panic, Block, Diverge, State, Suspend}`).
+#[cfg(feature = "cap")]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct EffectCapSummary {
     /// True iff the effect row is empty (`∅` / `pure fn`).
@@ -335,6 +339,7 @@ pub struct EffectCapSummary {
     pub may_suspend: bool,
 }
 
+#[cfg(feature = "cap")]
 impl EffectCapSummary {
     /// Classifies an [`EffectSet`] into its exact computational and capability flags.
     #[inline]
@@ -360,8 +365,10 @@ impl EffectCapSummary {
 /// [`CapabilityPolicy::pure_dependency()`] (zero filesystem, zero network, zero stdio/clock/RNG,
 /// `max_open_fds = 0`), while non-empty rows monotonically attenuate a parent policy to only the
 /// capability domains declared in the effect row.
+#[cfg(feature = "cap")]
 pub struct EffectCapBridge;
 
+#[cfg(feature = "cap")]
 impl EffectCapBridge {
     /// Classifies `effects` into an [`EffectCapSummary`].
     #[inline]
@@ -766,6 +773,7 @@ mod tests {
 
     /// `EffectCapBridge` maps `∅` / `pure fn` directly to `CapabilityPolicy::pure_dependency()`
     /// and attenuates parent FS/Net/Alloc/Diverge/Block/Suspend policies monotonically.
+    #[cfg(feature = "cap")]
     #[test]
     fn effect_cap_bridge_maps_pure_and_attenuates_fs_net_policies() {
         use blaze_cap::{FixedHost, FsAccess, FsRule, HostPattern, NetKind, NetRule, PortRange};
