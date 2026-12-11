@@ -1,0 +1,55 @@
+//! `blaze-whole-opt`: Whole-Program Cross-Boundary Data-Layout, Register-ABI, and Specialization
+//! Synthesizer (`#![no_std]`, `#![forbid(unsafe_code)]`, `#![blaze::sans_io]`, zero third-party
+//! dependencies).
+//!
+//! 1. **[`layout_synth`] (`synthesize_layout`)**: Whole-program telemetry-guided data-layout
+//!    synthesizer computing field co-access affinity graphs across module/crate boundaries to emit
+//!    Hot/Cold struct splits ([`HotColdPlan`]), automatic SoA column promotion ([`SoaPlan`]),
+//!    range-driven bit-packing ([`BitPackPlan`]), and exact analytical cache-line traffic
+//!    reduction ([`CacheTrafficReport`]).
+//! 2. **[`abi_synth`] (`synthesize_custom_abis`)**: Weighted conflict/affinity graph-coloring
+//!    custom internal register-ABI synthesizer for closed [`AbiBoundary::Internal`] call clusters,
+//!    strictly preserving AAPCS64 / System V AMD64 / Windows x64 at every [`AbiBoundary::ExternC`]
+//!    edge.
+//! 3. **[`specialize`] (`specialize_whole_program` / `format_whole_opt_blaze_tab`)**: Whole-program
+//!    priority worklist propagating constant arguments, [`ValidRange`] bounds, and static `using`
+//!    capability witnesses across module and RPC boundaries under a strict `max_code_growth_bps`
+//!    budget, plus a zero-allocation `blaze-tab` optimization report emitter.
+
+#![no_std]
+#![forbid(unsafe_code)]
+#![feature(register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
+#![blaze::sans_io]
+#![deny(
+    blaze::sans_io_core,
+    blaze::std_use,
+    blaze::implicit_allocator,
+    blaze::process_static,
+    blaze::as_cast
+)]
+
+pub mod abi_synth;
+pub mod layout_synth;
+pub mod specialize;
+
+#[cfg(test)]
+mod tests;
+
+pub use abi_synth::{
+    AbiBoundary, AbiError, AbiSynthesisResult, CallEdge, CustomAbiPlan, FuncAbiSpec, MAX_ABI_REGS,
+    MAX_FUNCS, MAX_REG_COUNT, RegMask, TargetAbi, synthesize_custom_abis,
+};
+pub use layout_synth::{
+    AffinityPair, BitPackPlan, BitPackedField, CACHE_LINE_64, CACHE_LINE_128, CacheTrafficReport,
+    FieldAccessProfile, FieldDecl, HotColdPlan, LayoutConfig, LayoutError, LayoutPlan, MAX_FIELDS,
+    MAX_LOOPS, PackedField, PackedWord, SoaColumn, SoaPlan, TypeDecl, ValidRange,
+    synthesize_layout,
+};
+pub use specialize::{
+    ArgFact, CallArgExpr, CallBoundary, CallSite, CapabilityWitness, ENTRY_CALLER_ID,
+    FuncSpecDecl, GuardKind, GuardSpec, LayoutReportEntry, MAX_CALL_SITES, MAX_CLONES,
+    MAX_PROPAGATION_HOPS, MAX_SPEC_FUNCS, MAX_SPEC_PARAMS, ReportBuf, SiteBinding,
+    SpecializeConfig, SpecializeError, SpecializeResult, SpecializedClone, WholeOptReport,
+    format_whole_opt_blaze_tab, specialize_whole_program,
+};

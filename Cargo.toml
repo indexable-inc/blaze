@@ -520,6 +520,7 @@ blaze-unit-graph = { path = "crates/blaze-unit-graph" }
 blaze-units = { path = "crates/blaze-units" }
 blaze-url = { path = "crates/blaze-url" }
 blaze-verify = { path = "crates/blaze-verify" }
+blaze-whole-opt = { path = "crates/blaze-whole-opt" }
 blaze-world = { path = "crates/blaze-world" }
 blaze-zir = { path = "crates/blaze-zir" }
 blaze-zstd = { path = "crates/blaze-zstd" }
