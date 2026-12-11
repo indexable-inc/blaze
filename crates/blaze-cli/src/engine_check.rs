@@ -975,6 +975,7 @@ fn serve_target(
                 let raw_select = crate::run_package::Select {
                     package: check_packages.last().copied(),
                     bin: None,
+                    example: None,
                     test_packages: check_packages,
                     member,
                 };
@@ -1898,7 +1899,8 @@ pub(crate) enum CheckScope<'f> {
     /// Only the selected packages' test targets (with optional `--bin` roots) and their transitive
     /// dependency closure.
     Test { packages: &'f [&'f str], bin: Option<&'f str>, bin_roots: &'f [&'f str] },
-    /// Only the selected binary target and its transitive dependency closure (`blaze run` / `blaze export`).
+    /// Only the selected program target (a binary, or an example with `blaze run --example`)
+    /// and its transitive dependency closure (`blaze run` / `blaze export`).
     Bin { package: &'f str, root: &'f str },
     /// Standalone export checks heads and checks bodies in the export command.
     Export { package: &'f str, root: &'f str },
@@ -4491,8 +4493,9 @@ fn listing_stamp_matches_if_tracked(
 /// `CrateList` after checking `Cargo.toml` (and `src`/`src/bin` listing) stamps, skipping
 /// `run_package::pick()` (`with_layout()` / `getattrlistbulk` / member manifest reads:
 /// `73 ms / 1,021 stats -> < 0.5 ms`). Returns `Ok(None)` when cold, when manifests moved, when
-/// `default-members` or `required-features` bin filtering applies, or when selection fails
-/// (falling back to full `run_package::pick` for exact diagnostics).
+/// `default-members` or `required-features` bin filtering applies, when `--example` is selected
+/// (the stored rows name bins), or when selection fails (falling back to full
+/// `run_package::pick` for exact diagnostics).
 #[expect(clippy::too_many_arguments, reason = "warm bin selection takes checkout handles and store")]
 fn try_bin_selection_from_stored<'f>(
     cx: &Cx,
@@ -4505,6 +4508,10 @@ fn try_bin_selection_from_stored<'f>(
     frame: &'f Frame,
 ) -> Result<Option<crate::run_package::Program<'f>>, CliError> {
     if select.test_packages.len() > 1 {
+        return Ok(None);
+    }
+    if select.example.is_some() {
+        // The stored graph's rows name bins only: `--example` is chosen by `run_package::pick`.
         return Ok(None);
     }
     let alloc = heap.shared();
@@ -4732,7 +4739,8 @@ fn try_bin_selection_from_stored<'f>(
         };
         return Ok(Some(crate::run_package::Program {
             package: frame.alloc_str(chosen_bin.package),
-            bin: frame.alloc_str(chosen_bin.bin),
+            kind: crate::run_package::ProgramKind::Bin,
+            target: frame.alloc_str(chosen_bin.bin),
             manifest: manifest_str,
             root: frame.alloc_str(chosen_bin.root),
             edition: edition_str,

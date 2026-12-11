@@ -72,7 +72,9 @@ pub(crate) fn command(
 
     let picked = run_package::Program {
         package: manifest.package.as_str(),
-        bin: manifest.bin.as_str(),
+        // `blaze build` takes no `--example`: a JIT manifest always names a binary.
+        kind: run_package::ProgramKind::Bin,
+        target: manifest.bin.as_str(),
         manifest: manifest.manifest.as_str(),
         root: manifest.root.as_str(),
         edition: manifest.edition.as_str(),

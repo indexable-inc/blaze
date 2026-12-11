@@ -121,7 +121,8 @@ fn parse_build_target_and_shape_separate_all_five_targets() {
 
     let picked = run_package::Program {
         package: "demo",
-        bin: "app",
+        kind: run_package::ProgramKind::Bin,
+        target: "app",
         manifest: "Cargo.toml",
         root: "src/main.rs",
         edition: "2024",
@@ -442,14 +443,16 @@ fn code_touches_tls_detects_space_tls_and_getter() {
 fn build_program_shape_is_disjoint_from_run_and_across_workspaces() {
     let app_a = run_package::Program {
         package: "app",
-        bin: "app",
+        kind: run_package::ProgramKind::Bin,
+        target: "app",
         manifest: "Cargo.toml",
         root: "src/main.rs",
         edition: "2024",
     };
     let app_b = run_package::Program {
         package: "app-b",
-        bin: "app-b",
+        kind: run_package::ProgramKind::Bin,
+        target: "app-b",
         manifest: "Cargo.toml",
         root: "src/main.rs",
         edition: "2024",
@@ -510,7 +513,8 @@ fn export_keep_program_roots_non_toolchain_code_across_gc_and_control_sweeps_it(
 
         let picked = run_package::Program {
             package: "tieline-registryd",
-            bin: "tieline-registryd",
+            kind: run_package::ProgramKind::Bin,
+            target: "tieline-registryd",
             manifest: "crates/tieline-registryd/Cargo.toml",
             root: "crates/tieline-registryd/src/main.rs",
             edition: "2024",
@@ -1783,7 +1787,8 @@ fn pre_export_checkpoint_survives_linker_failure_and_gc_and_control_loses_it() {
 
         let picked = run_package::Program {
             package: "blaze-cli",
-            bin: "blaze",
+            kind: run_package::ProgramKind::Bin,
+            target: "blaze",
             manifest: "crates/blaze-cli/Cargo.toml",
             root: "crates/blaze-cli/src/main.rs",
             edition: "2024",
@@ -2807,7 +2812,8 @@ fn jit_root_budget_commits_boot_tables_once() {
 
         let picked = run_package::Program {
             package: "jit-demo",
-            bin: "jit-demo",
+            kind: run_package::ProgramKind::Bin,
+            target: "jit-demo",
             manifest: "Cargo.toml",
             root: "src/main.rs",
             edition: "2024",

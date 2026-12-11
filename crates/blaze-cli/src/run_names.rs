@@ -710,11 +710,14 @@ pub(crate) enum RunNamesError {
     Store(blaze_own::Box<CliError, Global>),
     /// The `UnitGraph` record holds no crate list: its world could not be made (its finding says why).
     WorldNotMade,
-    /// No member crate of a `Bin` unit has its root at `root`, the picked program's crate root
-    /// (run_package.rs `Program::root`; [`program_row`]).
+    /// No member crate of a `Bin` or `Example` unit has its root at `root`, the picked program's
+    /// crate root (run_package.rs `Program::root`; [`program_row`]).
     NoProgramCrate { root: std::boxed::Box<str> },
-    /// Two `Bin` units' member crates have their root at `root` ([`program_row`]).
+    /// Two program units' member crates have their root at `root` ([`program_row`]).
     TwoProgramCrates { root: std::boxed::Box<str>, first: &'static str, second: &'static str },
+    /// The picked program is skipped: the unit graph left it out by its `required-features`,
+    /// and this is the `LeftOut` sentence naming the feature(s) that are off.
+    ProgramSkipped { shown: std::boxed::Box<str> },
     /// No member crate is at place `at` of the list ([`Owner::At`]).
     NoMemberAt { at: usize },
     TestGraph(blaze_unit_graph::record::RecordRefused),
@@ -745,8 +748,9 @@ impl fmt::Display for RunNamesError {
             RunNamesError::NoGraph => write!(f, "the answer holds no `UnitGraph` row (no lock file matched), so the program's crates are not known ({at})"),
             RunNamesError::Store(error) => write!(f, "the program's names records: {error}"),
             RunNamesError::WorldNotMade => write!(f, "the `UnitGraph` record holds no crate list: the crates' world could not be made (its finding says why; {at})"),
-            RunNamesError::NoProgramCrate { root } => write!(f, "no binary unit's member crate has its root at `{root}`, the program `blaze run` starts ({at})"),
-            RunNamesError::TwoProgramCrates { root, first, second } => write!(f, "two binary units' crates, `{first}` and `{second}`, have their root at `{root}` ({at})"),
+            RunNamesError::NoProgramCrate { root } => write!(f, "no program unit's member crate has its root at `{root}`, the program `blaze run` starts ({at})"),
+            RunNamesError::TwoProgramCrates { root, first, second } => write!(f, "two program units' crates, `{first}` and `{second}`, have their root at `{root}` ({at})"),
+            RunNamesError::ProgramSkipped { shown } => write!(f, "`blaze run`: {shown} ({at})"),
             RunNamesError::NoMemberAt { at: place } => write!(f, "the crate list has no member crate at place {place} ({at})"),
             RunNamesError::TestGraph(why) => write!(f, "the start's unit graph: {why}"),
             RunNamesError::TestMap { unit, why } => write!(f, "the start's map of units to crates, at graph unit {unit}: {why} ({at})"),
@@ -800,7 +804,8 @@ fn unread(crate_name: &'static str, error: ReadError) -> RunNamesError {
 /// Which member crate of the list is the program's.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Owner {
-    /// The one at this place in the list: `run`'s binary ([`program_row`], by its unit's kind)
+    /// The one at this place in the list: `run`'s program, a binary or an example
+    /// ([`program_row`], by its unit's kind)
     /// or `test`'s unit ([`TestUnit`]), each of which shares its root with another crate (the
     /// binary's test unit; the library a test unit is compiled from), so never found by root.
     At(usize),
@@ -1095,8 +1100,9 @@ impl<'k, 'a> MemberUnitIndex<'k, 'a> {
     }
 }
 
-/// `run`'s program crate: the crate list's row of the unit of kind `Bin` (never `for_host`)
-/// whose crate root is `program_root` (checkout-relative: run_package.rs `Program::root`).
+/// `run`'s program crate: the crate list's row of the unit of kind `Bin` or `Example` (never
+/// `for_host`) whose crate root is `program_root` (checkout-relative: run_package.rs
+/// `Program::root`).
 ///
 /// Resolved directly via [`MemberUnitIndex`] (matching `list.test(r)`, `env_facts(r).bin`,
 /// package, version, crate name, and relative root) with zero `unit_map` reads or `units::lay`
@@ -1109,7 +1115,7 @@ pub(crate) fn program_row<'f, 'm>(
     answered: &dyn Answered,
     store: &mut dyn Store<'m>,
     facts: &mut crate::work::Facts<'f, impl crate::sweep::Stamps>,
-    program_root: &str,
+    program: &crate::run_package::Program<'_>,
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<usize, RunNamesError> {
@@ -1118,13 +1124,33 @@ pub(crate) fn program_row<'f, 'm>(
     let list = facts.bodies.list(cx, store, &graph, frame).map_err(stored)?.ok_or_else(|| RunNamesError::WorldNotMade)?;
     let bytes = crate::work::payload(cx, store, &graph, frame).map_err(stored)?;
     let erased = blaze_own::Erased::new(frame);
-    let units = blaze_unit_graph::record::scan_units(bytes.unit_graph(graph.name).map_err(stored)?.graph, erased.handle()).map_err(RunNamesError::TestGraph)?;
+    let record = bytes.unit_graph(graph.name).map_err(stored)?.graph;
+    // Decode the graph's `left_out`: a target skipped by its `required-features` has no unit,
+    // and this is what says why it is not there.
+    let decoded = blaze_unit_graph::record::decode(record, erased.handle()).map_err(RunNamesError::TestGraph)?;
+    let skipped: Option<std::boxed::Box<str>> = decoded
+        .graph
+        .left_out
+        .iter()
+        .find(|left| {
+            left.kind == program.kind.left_out_kind()
+                && left.package_name.as_str() == program.package
+                && left.name.as_str() == program.target
+        })
+        .map(|left| std::boxed::Box::from(bstd::mem::format_in!(frame, "{left}").as_str()));
+    let units = blaze_unit_graph::record::scan_units(record, erased.handle()).map_err(RunNamesError::TestGraph)?;
     let direct = MemberUnitIndex::build_scanned(&units, &list, erased.handle());
     let mut mapping: Option<&'f [u8]> = None;
     let mut owner: Option<usize> = None;
     for unit in units.iter() {
         let index = unit.index;
-        if unit.for_host || !matches!(unit.kind, blaze_unit_graph::record::ScannedKind::Bin(_)) {
+        // The picked kind only: a `[[bin]]` under `examples/` shares its root with that example.
+        let of_kind = match unit.kind {
+            blaze_unit_graph::record::ScannedKind::Bin(_) => program.kind == crate::run_package::ProgramKind::Bin,
+            blaze_unit_graph::record::ScannedKind::Example { .. } => program.kind == crate::run_package::ProgramKind::Example,
+            _ => false,
+        };
+        if unit.for_host || !of_kind {
             continue;
         }
         let at = match direct.resolve_scanned(unit) {
@@ -1145,17 +1171,23 @@ pub(crate) fn program_row<'f, 'm>(
             }
         };
         // `u32::MAX`: a unit that is no crate of the list.
-        if at >= CrateGraph::len(&list) || !list.member(at) || list.root(at).strip_prefix("/0/") != Some(program_root) {
+        if at >= CrateGraph::len(&list) || !list.member(at) || list.root(at).strip_prefix("/0/") != Some(program.root) {
             continue;
         }
         match owner {
             Some(first) if first != at => {
-                return Err(RunNamesError::TwoProgramCrates { root: std::boxed::Box::from(program_root), first: CrateGraph::name(&list, first), second: CrateGraph::name(&list, at) });
+                return Err(RunNamesError::TwoProgramCrates { root: std::boxed::Box::from(program.root), first: CrateGraph::name(&list, first), second: CrateGraph::name(&list, at) });
             }
             _ => owner = Some(at),
         }
     }
-    owner.ok_or_else(|| RunNamesError::NoProgramCrate { root: std::boxed::Box::from(program_root) })
+    match owner {
+        Some(at) => Ok(at),
+        None => match skipped {
+            Some(shown) => Err(RunNamesError::ProgramSkipped { shown }),
+            None => Err(RunNamesError::NoProgramCrate { root: std::boxed::Box::from(program.root) }),
+        },
+    }
 }
 
 fn test_map(

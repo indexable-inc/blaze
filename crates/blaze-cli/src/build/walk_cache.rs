@@ -76,7 +76,7 @@ pub(crate) fn build_program_shape(
     }
     h.id(&program_crate.0);
     h.part(picked.package.as_bytes());
-    h.part(picked.bin.as_bytes());
+    h.part(picked.target.as_bytes());
     h.part(picked.root.as_bytes());
     h.finish()
 }
@@ -106,7 +106,7 @@ pub(super) fn build_program_shape_for_target(
     }
     h.id(&program_crate.0);
     h.part(picked.package.as_bytes());
-    h.part(picked.bin.as_bytes());
+    h.part(picked.target.as_bytes());
     h.part(picked.root.as_bytes());
     h.finish()
 }

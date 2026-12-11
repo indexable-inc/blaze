@@ -22,9 +22,9 @@ use bstd::path::Path;
 use crate::CliError;
 
 /// What `blaze run` hands the program: the specific capabilities the launcher uses (`fs`, `env`,
-/// `host`, `clock`, `out`, `err`), which program (`-p`, `--bin`: run_package.rs), whether `--open`
-/// asked to open the Explore web page, the grants named on its command line (`--grant name=value`,
-/// run.md), and the words after `--`.
+/// `host`, `clock`, `out`, `err`), which program (`-p`, `--bin`, `--example`: run_package.rs),
+/// whether `--open` asked to open the Explore web page, the grants named on its command line
+/// (`--grant name=value`, run.md), and the words after `--`.
 pub struct Launch<'a> {
     pub fs: &'a Fs,
     pub env: Option<&'a Env>,

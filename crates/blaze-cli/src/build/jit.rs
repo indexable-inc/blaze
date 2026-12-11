@@ -347,7 +347,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             phases,
             err: standing.err,
             watch,
-            bin_label: picked.bin,
+            bin_label: picked.target,
             frame,
             heap,
         };
@@ -573,7 +573,7 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
     let mut cached = 0usize;
     let mut warmed = 0usize;
     let max_steps = JIT_BUILD_PGO_WARMUP_BUDGET.max_frontier_steps;
-    report_build_activity(watch, "warming", picked.bin, Some((0, candidates.len())), 1, "pgo", 0);
+    report_build_activity(watch, "warming", picked.target, Some((0, candidates.len())), 1, "pgo", 0);
 
     let loop_res: Result<(), CliError> = (|| {
         let _span = cx.span("build: pgo pre-warm");
@@ -924,7 +924,7 @@ pub(super) fn build_jit_program<'f>(
     let mut image = bundle_all.then(|| Vec::new_in(heap.alloc()));
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
-        None => picked.bin,
+        None => picked.target,
     };
 
     let front_began = phases.now();
@@ -940,7 +940,7 @@ pub(super) fn build_jit_program<'f>(
 
     let mut run_front_and_roots = || -> Result<_, CliError> {
         let mut run_crates_and_native = || -> Result<_, CliError> {
-            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame)
+            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, &picked, heap, frame)
                 .map_err(CliError::RunNames)?;
             let owner = run_names::Owner::At(at);
             let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
@@ -990,7 +990,7 @@ pub(super) fn build_jit_program<'f>(
         let (owner, found, native, build_shape) = early_res?;
         phases.mark_cx(cx, "build_jit_crates", frame);
 
-        let run_shape = blaze_ids::ContentId::of(crate::engine_start::RUN_SHAPE, picked.root.as_bytes());
+        let run_shape = picked.run_shape();
         let base_run_list_name = crate::start_list::ListName::of(&run_shape);
         let base_producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
         let native_cas = blaze_cas::Key(native.key.0);
@@ -1299,7 +1299,7 @@ pub(super) fn build_jit_program<'f>(
     if let Some(why) = seen.refused() {
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
     }
-    report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
+    report_build_activity(watch, "building", picked.target, None, 1, "jit launcher", 0);
     let scope_kind = match standing.scope {
         crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
         crate::engine_check::CheckScope::Bin { .. } => crate::launcher_stub::JitScopeKind::Bin,
@@ -1347,7 +1347,7 @@ pub(super) fn build_jit_program<'f>(
             sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
             cert: standing.root.0,
             package: String::from_str_in(picked.package, alloc),
-            bin: String::from_str_in(picked.bin, alloc),
+            bin: String::from_str_in(picked.target, alloc),
             manifest: String::from_str_in(picked.manifest, alloc),
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),
@@ -1452,7 +1452,7 @@ pub(super) fn build_jit_program<'f>(
             sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
             cert: standing.root.0,
             package: String::from_str_in(picked.package, alloc),
-            bin: String::from_str_in(picked.bin, alloc),
+            bin: String::from_str_in(picked.target, alloc),
             manifest: String::from_str_in(picked.manifest, alloc),
             root: String::from_str_in(picked.root, alloc),
             edition: String::from_str_in(picked.edition, alloc),

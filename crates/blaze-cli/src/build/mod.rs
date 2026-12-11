@@ -422,12 +422,12 @@ fn build_target(
             };
             crate::check_cancelled()?;
             let picked_target = if multi {
-                bstd::mem::format_in!(frame, "{} ({profile_tag}, {})", picked.bin, target.as_str())
+                bstd::mem::format_in!(frame, "{} ({profile_tag}, {})", picked.target, target.as_str())
             } else {
-                bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.bin)
+                bstd::mem::format_in!(frame, "{} ({profile_tag})", picked.target)
             };
             watch.see(blaze_screen::Step::Target(picked_target.as_str()));
-            let output_flag = output_path_in(flags, target, picked.bin, frame);
+            let output_flag = output_path_in(flags, target, picked.target, frame);
             let bundle_dir = flags.emit_stream_bundle.map(|dir| {
                 if multi {
                     bstd::mem::format_in!(frame, "{}/{}", dir.trim_end_matches('/'), target.as_str()).into_bump_str()
@@ -540,7 +540,7 @@ fn emit_built_stream_bundle(
         fs,
         bundle_dir,
         picked.package,
-        picked.bin,
+        picked.target,
         target_triple,
         artifact_bytes.as_slice(),
         &[],
@@ -551,7 +551,7 @@ fn emit_built_stream_bundle(
         use blaze_text::Writes as _;
         let _ = msg
             .str("emitted BZST01 stream bundle ")
-            .str(picked.bin)
+            .str(picked.target)
             .str("-")
             .str(target_triple)
             .str(" (")
@@ -966,7 +966,7 @@ fn export_program_core<'f>(
     };
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
-        None => picked.bin,
+        None => picked.target,
     };
     let export_frame = Frame::with_reserve(EXPORT_FRAME_RESERVE, bstd::mem::Tag::Other).map_err(|_| box_err(ExportCliError::Frame, heap))?;
     let export_erased = Erased::new(&export_frame);
@@ -1006,7 +1006,7 @@ fn export_program_core<'f>(
             // Ensure the store is mapped before reading records: on a warm certificate hit,
             // `engine_check` skipped pool tasks and never triggered `Store::map_all`.
             let _store_mapped: StoreMapped = standing.map_all_for_maintenance(cx)?;
-            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, picked.root, heap, frame).map_err(CliError::RunNames)?;
+            let at = run_names::program_row(cx, root, &answered, &mut *standing.store, &mut facts, &picked, heap, frame).map_err(CliError::RunNames)?;
             let owner = run_names::Owner::At(at);
             let found = run_names::found_answered(cx, &answered, owner, &mut *standing.store, &mut facts.bodies, &mut read, heap, frame).map_err(CliError::RunNames)?;
             let program_found = found.program().ok_or_else(|| CliError::Start(StartError::NoProgram))?;
@@ -1292,7 +1292,7 @@ fn export_program_core<'f>(
             phases,
             err: standing.err,
             watch,
-            bin_label: picked.bin,
+            bin_label: picked.target,
             frame,
             heap,
         };
@@ -1403,7 +1403,7 @@ fn export_program_core<'f>(
         phases,
         standing.err,
         watch,
-        picked.bin,
+        picked.target,
         frame,
         heap,
     )?;
@@ -1431,7 +1431,7 @@ fn export_program_core<'f>(
     report_build_activity(
         watch,
         "assembling",
-        picked.bin,
+        picked.target,
         Some((0, outcomes.len())),
         export_workers.max(1),
         "records",
@@ -1500,7 +1500,7 @@ fn export_program_core<'f>(
         assemble_began,
         phases,
         watch,
-        picked.bin,
+        picked.target,
         export_bump,
         frame,
         heap,
@@ -1540,7 +1540,7 @@ fn export_program_core<'f>(
     let data_count = assembled.data.len();
     let tls_count = assembled.tls_count;
     let program_in = RecordsProgramIn {
-        name: picked.bin,
+        name: picked.target,
         functions: assembled.functions.as_slice(),
         data: assembled.data.as_slice(),
         entry,
