@@ -1,10 +1,8 @@
 //! The core driven by hand: scripted bytes in, a clock the test sets, and what it asks and
 //! tells checked. No socket, runtime or real clock. Everything is in the tests' heap
-//! (`blaze_own::testing::heap()`); std is named only for the in-memory rustls server and its
-//! certificate (`crate::test_cert` and rustls's own types).
+//! (`blaze_own::testing::heap()`); TLS tests drive an in-memory `blaze-tls` server.
 
 use core::{fmt, time::Duration};
-use std::io::{Read as _, Write as _};
 
 use blaze_own::{SharedAlloc, String, Vec, format_in, testing::heap};
 
@@ -485,9 +483,9 @@ fn tls_exchange(url: &str) -> (Vec<Event<'static>, A>, Vec<u8, A>) {
 }
 
 /// A self-signed P-256 certificate for `localhost` and its PKCS#8 private key DER.
-fn throwaway_root() -> (std::vec::Vec<u8>, rustls::pki_types::CertificateDer<'static>) {
+fn throwaway_root() -> (std::vec::Vec<u8>, std::vec::Vec<u8>) {
     let cert = crate::test_cert::self_signed_localhost_now();
-    (cert.key_der, rustls::pki_types::CertificateDer::from(cert.cert_der))
+    (cert.key_der, cert.cert_der)
 }
 
 /// [`tls_exchange`], the client's one root given as DER ([`crate::roots::with_der`]): the
@@ -497,14 +495,9 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
     let other = throwaway_root().1;
     let root: &[u8] = if trusted { &der } else { &other };
     let mut client = Client::new(config(crate::roots::with_der([root].into_iter()).unwrap()));
-    let provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(std::vec![der], rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()))
-        .unwrap();
-    let mut server = rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap();
+    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    let mut server =
+        blaze_tls::TlsServerConnection::new(&server_cfg, blaze_tls::ServerEntropy::from_seed([0x6b; 64]));
 
     client.request(RequestId(1), get(url)).unwrap();
     let Some(Io::Connect { conn, port: 443, .. }) = client.next_io() else { panic!("no connect to port 443") };
@@ -518,7 +511,8 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
                 Io::Send { bytes, .. } => {
                     let mut rest = &bytes[..];
                     while !rest.is_empty() {
-                        server.read_tls(&mut rest).unwrap();
+                        let taken = server.read_tls(rest).unwrap();
+                        rest = &rest[taken..];
                         server.process_new_packets().unwrap();
                     }
                     client.complete(Completion::Sent { conn });
@@ -528,19 +522,22 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
             }
         }
         let mut plain = [0u8; 4096];
-        match server.reader().read(&mut plain) {
-            Ok(n) => asked.extend_from_slice(&plain[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => panic!("{e}"),
+        let n = server.read_plaintext(&mut plain);
+        if n > 0 {
+            asked.extend_from_slice(&plain[..n]);
         }
         if !answered && asked.windows(4).any(|it| it == b"\r\n\r\n") {
-            server.writer().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret").unwrap();
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret";
+            let w = server.write_plaintext(resp).unwrap();
+            assert_eq!(w, resp.len());
             answered = true;
         }
-        // rustls's server writes through `std::io::Write`: std's vector, the test's one.
         let mut out = std::vec::Vec::new();
         while server.wants_write() {
-            server.write_tls(&mut out).unwrap();
+            let pending = server.pending_write_bytes();
+            out.extend_from_slice(pending);
+            let n = pending.len();
+            server.consume_write_bytes(n);
         }
         if !out.is_empty() {
             client.received(conn, &out);
@@ -553,11 +550,11 @@ fn tls_exchange_trusting(url: &str, trusted: bool) -> (Vec<Event<'static>, A>, V
     panic!("no end after 64 rounds: {got:?}");
 }
 
-/// TLS through rustls's sans-IO connection: the handshake against an in-memory rustls server,
-/// the request sealed and the answer opened; a certificate for another name fails in the TLS
-/// step, naming the host.
+/// TLS through `blaze-tls`'s sans-IO connection: the handshake against an in-memory `blaze-tls`
+/// server, the request sealed and the answer opened; a certificate for another name fails in the
+/// TLS step, naming the host.
 #[test]
-fn tls_is_spoken_through_rustls_sans_io() {
+fn tls_is_spoken_through_blaze_tls_sans_io() {
     let (got, asked) = tls_exchange("https://localhost/secret");
     assert!(asked.starts_with(b"GET /secret HTTP/1.1\r\nHost: localhost\r\n"), "{}", text(&asked));
     assert_answer(&got, 200, b"secret");
@@ -832,12 +829,12 @@ fn a_proxy_that_cannot_be_used_is_refused_naming_its_variable() {
     assert_eq!(error.var, "no_proxy");
 }
 
-/// Drives an in-memory TLS 1.3 handshake between our native `blaze-tls` client and a `rustls`
-/// server to completion, returning any error raised by either side.
+/// Drives an in-memory TLS 1.3 handshake between our native `blaze-tls` client and server to
+/// completion, returning any error raised by either side.
 fn drive_tls_handshake(
     client: &mut blaze_tls::TlsClientConnection,
     roots: &crate::roots::RootCertStore,
-    server: &mut rustls::ServerConnection,
+    server: &mut blaze_tls::TlsServerConnection,
 ) -> Result<(), std::string::String> {
     let mut c2s = std::vec::Vec::new();
     let mut s2c = std::vec::Vec::new();
@@ -852,13 +849,17 @@ fn drive_tls_handshake(
         if !c2s.is_empty() {
             let mut slice = &c2s[..];
             while !slice.is_empty() {
-                server.read_tls(&mut slice).unwrap();
+                let taken = server.read_tls(slice).map_err(|e| std::format!("server read: {e}"))?;
+                slice = &slice[taken..];
                 server.process_new_packets().map_err(|e| std::format!("server: {e}"))?;
             }
         }
         s2c.clear();
         while server.wants_write() {
-            server.write_tls(&mut s2c).unwrap();
+            let pending = server.pending_write_bytes();
+            s2c.extend_from_slice(pending);
+            let n = pending.len();
+            server.consume_write_bytes(n);
         }
         if !s2c.is_empty() {
             let mut slice = &s2c[..];
@@ -892,39 +893,28 @@ fn new_test_tls_client(
     .unwrap()
 }
 
-/// The default native `blaze-tls` client and `rustls` server negotiate TLS 1.3 with post-quantum
-/// hybrid `X25519MLKEM768` key exchange and a 256-bit cipher suite (`TLS_AES_256_GCM_SHA384` or
+/// The default native `blaze-tls` client and server negotiate TLS 1.3 with post-quantum hybrid
+/// `X25519MLKEM768` key exchange and a 256-bit cipher suite (`TLS_AES_256_GCM_SHA384` or
 /// `TLS_CHACHA20_POLY1305_SHA256`).
 #[test]
 fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(der.as_ref()).unwrap();
+    roots.add_der(&der).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_provider());
-    let server_cfg = std::sync::Arc::new(
-        rustls::ServerConfig::builder_with_provider(server_provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                std::vec![der],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-            )
-            .unwrap(),
-    );
+    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
-    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    let mut server = blaze_tls::TlsServerConnection::new(
+        &server_cfg,
+        blaze_tls::ServerEntropy::from_seed([0x7c; 64]),
+    );
     drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server).unwrap();
 
     assert_eq!(client.protocol_version(), Some(blaze_tls::ProtocolVersion::Tls13));
     assert_eq!(client.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
-    assert_eq!(
-        server.negotiated_key_exchange_group().map(|g| g.name()),
-        Some(rustls::NamedGroup::X25519MLKEM768)
-    );
+    assert_eq!(server.negotiated_group(), Some(blaze_tls::NamedGroup::X25519MlKem768));
     let suite = client.negotiated_cipher_suite().expect("cipher suite");
     assert!(
         matches!(
@@ -941,25 +931,18 @@ fn tls_defaults_negotiate_x25519_mlkem768_and_256bit_cipher_suite() {
 fn post_quantum_required_refuses_classical_only_server() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(der.as_ref()).unwrap();
+    roots.add_der(&der).unwrap();
 
     let client_cfg =
         crate::roots::with_roots_policy(roots, crate::TlsPolicy::PostQuantumRequired).unwrap();
-    let classical_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::classical_provider());
-    let server_cfg = std::sync::Arc::new(
-        rustls::ServerConfig::builder_with_provider(classical_provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                std::vec![der],
-                rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-            )
-            .unwrap(),
-    );
+    let mut server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
+    server_cfg.policy = crate::TlsPolicy::ClassicalOnly;
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
-    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    let mut server = blaze_tls::TlsServerConnection::new(
+        &server_cfg,
+        blaze_tls::ServerEntropy::from_seed([0x8d; 64]),
+    );
     let err = drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server)
         .expect_err("PostQuantumRequired client must refuse a classical-only server");
     assert!(
@@ -968,30 +951,22 @@ fn post_quantum_required_refuses_classical_only_server() {
     );
 }
 
-/// A default native `blaze-tls` client talking to a default Blaze `rustls` server negotiates
+/// A default native `blaze-tls` client talking to a default `blaze-tls` server negotiates
 /// post-quantum `X25519MLKEM768` and a 256-bit TLS 1.3 cipher suite in 1-RTT.
 #[test]
 fn blaze_client_and_blaze_server_negotiate_pq_256bit_tls13() {
     let (key, der) = throwaway_root();
     let mut roots = crate::roots::empty_roots();
-    roots.add_der(der.as_ref()).unwrap();
+    roots.add_der(&der).unwrap();
 
     let client_cfg = crate::roots::with_roots(roots).unwrap();
-    let server_provider = std::sync::Arc::new(rustls::crypto::blaze_pqc::default_server_provider());
-    let mut server_cfg_raw = rustls::ServerConfig::builder_with_provider(server_provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            std::vec![der],
-            rustls::pki_types::PrivateKeyDer::Pkcs8(key.into()),
-        )
-        .unwrap();
-    server_cfg_raw.ignore_client_order = true;
-    let server_cfg = std::sync::Arc::new(server_cfg_raw);
+    let server_cfg = blaze_tls::TlsServerConfig::new(&der, &key).unwrap();
 
     let mut client = new_test_tls_client(&client_cfg, "localhost");
-    let mut server = rustls::ServerConnection::new(server_cfg).unwrap();
+    let mut server = blaze_tls::TlsServerConnection::new(
+        &server_cfg,
+        blaze_tls::ServerEntropy::from_seed([0x9e; 64]),
+    );
     drive_tls_handshake(&mut client, &client_cfg.0.roots, &mut server).unwrap();
 
     assert_eq!(client.protocol_version(), Some(blaze_tls::ProtocolVersion::Tls13));

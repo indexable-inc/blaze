@@ -481,6 +481,34 @@ pub trait RootStore {
     }
 }
 
+/// Custom server certificate verification hook (e.g. WebPKI root store OR WebTransport
+/// `serverCertificateHashes` SHA-256 pinning).
+pub trait CertVerifier {
+    /// Verify the server's certificate chain and return the verified leaf public key.
+    fn verify_server_cert(
+        &self,
+        leaf_der: &[u8],
+        intermediate_ders: &[&[u8]],
+        server_name: &ServerName,
+        now_unix_secs: u64,
+    ) -> Result<OwnedPublicKey, X509Error>;
+}
+
+/// Standard RFC 5280 + RFC 6125 WebPKI certificate verifier backed by any [`RootStore`].
+pub struct RootStoreVerifier<'a>(pub &'a dyn RootStore);
+
+impl CertVerifier for RootStoreVerifier<'_> {
+    fn verify_server_cert(
+        &self,
+        leaf_der: &[u8],
+        intermediate_ders: &[&[u8]],
+        server_name: &ServerName,
+        now_unix_secs: u64,
+    ) -> Result<OwnedPublicKey, X509Error> {
+        verify_server_chain(leaf_der, intermediate_ders, self.0, server_name, now_unix_secs)
+    }
+}
+
 /// Parse and validate a single DER-encoded root certificate as a [`TrustAnchor`].
 pub fn parse_trust_anchor(der: &[u8]) -> Result<TrustAnchor<'_>, X509Error> {
     let cert = parse_certificate(der)?;

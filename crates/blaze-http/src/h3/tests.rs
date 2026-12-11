@@ -17,8 +17,7 @@ use core::{
 use std::time::Instant;
 
 use blaze_own::{FixedVec, SharedAlloc, String, Vec, format_in, testing::heap};
-use bytes::BytesMut;
-use quinn_proto::{DatagramEvent, EndpointConfig};
+use blaze_quic::{DatagramEvent, EndpointConfig};
 
 use super::{
     ClientConfig, Closed, Direction, Endpoint, Event, Identity, SETTINGS_WAIT, ServerConfig,
@@ -108,35 +107,36 @@ impl Peer for Endpoint<'_> {
     }
 }
 
-/// A quinn-proto client with ALPN `h3` and the pin, which finishes the handshake and then says
+/// A `blaze-quic` client with ALPN `h3` and the pin, which finishes the handshake and then says
 /// nothing: no control stream, no SETTINGS.
 struct Mute {
-    epoch: Instant,
     now: Duration,
-    endpoint: quinn_proto::Endpoint,
-    conn: quinn_proto::Connection,
-    handle: quinn_proto::ConnectionHandle,
-    lost: Option<quinn_proto::ConnectionError>,
+    endpoint: blaze_quic::Endpoint<'static>,
+    conn: blaze_quic::Connection<'static>,
+    handle: blaze_quic::ConnectionHandle,
+    lost: Option<blaze_quic::ConnectionError>,
 }
 
 impl Mute {
-    fn new(epoch: Instant, pin: [u8; 32]) -> Mute {
+    fn new(_epoch: Instant, pin: [u8; 32]) -> Mute {
         let client = config::client(
             &ClientConfig { trust: pinned(pin), transport: Transport::default() },
             alloc(),
         )
         .unwrap()
         .quic;
-        // Third-party boundary: quinn-proto takes its config in a std `Arc`.
-        let config = std::sync::Arc::new(EndpointConfig::default());
-        let mut endpoint = quinn_proto::Endpoint::new(config, None, true, None);
-        let (handle, conn) = endpoint.connect(epoch, client, SERVER, "localhost").unwrap();
-        Mute { epoch, now: Duration::ZERO, endpoint, conn, handle, lost: None }
+        let mut endpoint =
+            blaze_quic::Endpoint::new(EndpointConfig::default(), None, [0x42; 32], alloc());
+        let now_unix_s = crate::roots::wall_clock_unix_secs().unwrap();
+        let (handle, conn) = endpoint
+            .connect(Duration::ZERO, client, SERVER, "localhost", None, [0x43; 64], now_unix_s)
+            .unwrap();
+        Mute { now: Duration::ZERO, endpoint, conn, handle, lost: None }
     }
 
     fn poll(&mut self) {
         while let Some(event) = self.conn.poll() {
-            if let quinn_proto::Event::ConnectionLost { reason } = event {
+            if let blaze_quic::Event::ConnectionLost { reason } = event {
                 self.lost = Some(reason);
             }
         }
@@ -146,31 +146,25 @@ impl Mute {
 impl Peer for Mute {
     fn advance(&mut self, now: Duration) {
         self.now = now;
-        let at = self.epoch + now;
-        if self.conn.poll_timeout().is_some_and(|due| due <= at) {
-            self.conn.handle_timeout(at);
+        if self.conn.poll_timeout().is_some_and(|due| due <= now) {
+            self.conn.handle_timeout(now);
         }
         self.poll();
     }
 
     fn deadline(&mut self) -> Option<Duration> {
-        self.conn.poll_timeout().map(|it| it.saturating_duration_since(self.epoch))
+        self.conn.poll_timeout()
     }
 
     fn transmit(&mut self) -> Option<std::vec::Vec<u8>> {
-        // Third-party boundary: quinn-proto writes a transmit into a std vector.
-        let mut buf = std::vec::Vec::new();
-        let transmit = self.conn.poll_transmit(self.epoch + self.now, 1, &mut buf)?;
-        buf.truncate(transmit.size);
-        Some(buf)
+        let mut buf = Vec::new_in(alloc());
+        let transmit = self.conn.poll_transmit(self.now, 1, &mut buf)?;
+        Some(std::vec::Vec::from(&buf[..transmit.size]))
     }
 
     fn take(&mut self, from: SocketAddr, bytes: &[u8]) {
-        // Third-party boundary: quinn-proto writes a response into a std vector.
-        let mut buf = std::vec::Vec::new();
-        let at = self.epoch + self.now;
         if let Some(DatagramEvent::ConnectionEvent(_, event)) =
-            self.endpoint.handle(at, from, None, None, BytesMut::from(bytes), &mut buf)
+            self.endpoint.handle(self.now, from, bytes)
         {
             self.conn.handle_event(event);
         }
@@ -537,7 +531,7 @@ fn a_peer_with_no_settings_fails_at_exactly_the_settings_wait() {
 
     pair.run_until(connected + SETTINGS_WAIT);
     match &pair.client.lost {
-        Some(quinn_proto::ConnectionError::ApplicationClosed(close)) => {
+        Some(blaze_quic::ConnectionError::ApplicationClosed(close)) => {
             assert_eq!(close.error_code.into_inner(), frame::code::H3_MISSING_SETTINGS);
             let reason = core::str::from_utf8(&close.reason);
             assert!(
