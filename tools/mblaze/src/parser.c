@@ -356,7 +356,8 @@ static bool skip_inner_attrs(MbParser *p) {
 
 /* Parse outer attributes `#[...]`, flagging `#[cfg(test)]` and extracting `#[path = "..."]` */
 static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_path_attr,
-                                bool *out_comptime, bool *out_derive_default) {
+                                bool *out_comptime, bool *out_derive_default,
+                                bool *out_copy, bool *out_clone) {
     if (out_cfg_test != NULL) {
         *out_cfg_test = false;
     }
@@ -368,14 +369,18 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
     }
     while (p_at(p, MB_TOK_HASH) && p_peek(p, 1u)->kind == MB_TOK_LBRACKET) {
         (void)p_advance(p); /* '#' */
-        if (out_derive_default != NULL && mb_str_eq_cstr(p_peek(p, 1u)->text, "derive") &&
+        if ((out_derive_default != NULL || out_copy != NULL || out_clone != NULL) &&
+            p_peek(p, 1u)->kind == MB_TOK_IDENT &&
+            mb_str_eq_cstr(p_peek(p, 1u)->text, "derive") &&
             p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
-            size_t pos = p->pos + 3u;
-            while (pos < p->token_count && p->tokens[pos].kind == MB_TOK_IDENT) {
-                if (mb_str_eq_cstr(p->tokens[pos++].text, "Default")) {
-                    *out_derive_default = true;
-                }
-                if (pos == p->token_count || p->tokens[pos++].kind != MB_TOK_COMMA) { break; }
+            size_t i;
+            for (i = 3u; p_peek(p, i)->kind == MB_TOK_IDENT; i += 2u) {
+                while (p_peek(p, i + 1u)->kind == MB_TOK_COLONCOLON &&
+                       p_peek(p, i + 2u)->kind == MB_TOK_IDENT) { i += 2u; }
+                if (out_derive_default != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Default")) { *out_derive_default = true; }
+                if (out_copy != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Copy")) { *out_copy = true; }
+                if (out_clone != NULL && mb_str_eq_cstr(p_peek(p, i)->text, "Clone")) { *out_clone = true; }
+                if (p_peek(p, i + 1u)->kind != MB_TOK_COMMA) { break; }
             }
         }
         if (out_comptime != NULL &&
@@ -407,7 +412,7 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
 }
 
 static bool parse_outer_attrs(MbParser *p, bool *out_cfg_test) {
-    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL, NULL);
+    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL, NULL, NULL, NULL);
 }
 
 static bool parse_vis(MbParser *p, bool *out_is_pub) {
@@ -5622,10 +5627,13 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         bool is_unsafe = false;
         bool is_comptime = false;
         bool derives_default = false;
+        bool derives_copy = false;
+        bool derives_clone = false;
         MbStr path_attr = mb_str_empty();
         MbItem *it = NULL;
 
-        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime, &derives_default)) {
+        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime, &derives_default,
+                                  &derives_copy, &derives_clone)) {
             goto item_failed;
         }
         if (p_eat(p, MB_TOK_SEMI)) {
@@ -5691,7 +5699,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 while (!p_at(p, MB_TOK_RBRACE) && !p_at(p, MB_TOK_EOF)) {
                     bool f_skip = false;
                     bool f_pub = false;
-                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL, NULL)) {
+                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL, NULL, NULL, NULL)) {
                         goto item_failed;
                     }
                     if (!parse_vis(p, &f_pub)) {
@@ -5784,6 +5792,10 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             continue;
         }
         it->derives_default = derives_default && it->kind == MB_ITEM_STRUCT;
+        if (it->kind == MB_ITEM_STRUCT || it->kind == MB_ITEM_ENUM) {
+            it->derives_copy = derives_copy;
+            it->derives_clone = derives_clone;
+        }
         if (is_comptime && it->kind == MB_ITEM_FN && it->body != NULL) {
             MbExpr *loop_blk = alloc_expr(p, MB_EXPR_BLOCK, it->span);
             MbExpr *loop_e = alloc_expr(p, MB_EXPR_LOOP, it->span);

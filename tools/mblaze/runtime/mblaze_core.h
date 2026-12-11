@@ -886,6 +886,8 @@ typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
 typedef struct MbParseIntError { uint8_t _invalid_integer; } MbParseIntError;
 typedef struct MbParseBoolError { uint8_t _zst; } MbParseBoolError;
+typedef struct MbParseFloatError { uint8_t _zst; } MbParseFloatError;
+typedef struct MbAddrParseError { uint8_t _zst; } MbAddrParseError;
 typedef struct MbTryFromSliceError { uint8_t _zst; } MbTryFromSliceError;
 typedef struct MbTypeId { uint64_t hash; } MbTypeId;
 static inline MbTypeId MbTypeId__from_hash(uint64_t h) { MbTypeId t; t.hash = h; return t; }
@@ -1520,6 +1522,24 @@ static inline bool mb_chars_next(MbChars *c, uint32_t *out_cp) {
     c->ptr += 1u;
     c->len -= 1u;
     return true;
+}
+
+typedef struct MbStrEscapeDebug {
+    MbChars chars;
+    MbEscapeDebug escape;
+} MbStrEscapeDebug;
+
+static inline MbStrEscapeDebug mb_str_escape_debug(const char *ptr, size_t len) {
+    MbStrEscapeDebug iter = { { ptr, len }, { { 0u }, 0u, 0u } };
+    return iter;
+}
+
+static inline bool mb_str_escape_debug_next(MbStrEscapeDebug *iter, uint32_t *out) {
+    uint32_t scalar;
+    if (mb_escape_debug_next(&iter->escape, out)) { return true; }
+    if (!mb_chars_next(&iter->chars, &scalar)) { return false; }
+    iter->escape = mb_char_escape_debug(scalar);
+    return mb_escape_debug_next(&iter->escape, out);
 }
 
 static inline bool mb_chars_next_back(MbChars *c, uint32_t *out_cp) {
@@ -2825,6 +2845,9 @@ static inline bool mb_ipv4_addr_parse(MbStr str, MbIpv4Addr *out) {
 }
 
 static inline MbIpv4Addr MbIpv4Addr__new(uint8_t a, uint8_t b, uint8_t c, uint8_t d) { return mb_ipv4_addr_new(a, b, c, d); }
+static inline bool mb_str_parse_ipv4(const char *ptr, size_t len, MbIpv4Addr *out) {
+    return mb_ipv4_addr_parse(mb_str_from_raw((const uint8_t *)ptr, len), out);
+}
 static inline MbIpv4Addr MbIpv4Addr__from_bits(uint32_t bits) { return mb_ipv4_addr_from_bits(bits); }
 static inline uint32_t MbIpv4Addr__to_bits(MbIpv4Addr addr) { return mb_ipv4_addr_to_bits(addr); }
 static inline void MbIpv4Addr__octets(MbIpv4Addr addr, uint8_t out[4]) {

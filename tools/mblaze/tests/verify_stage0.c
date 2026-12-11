@@ -314,6 +314,12 @@ static const Stage0Case CASES[] = {
         0
     },
     {
+        "53_wave_o2_small_buckets",
+        "tests/53_wave_o2_small_buckets.rs",
+        "",
+        0
+    },
+    {
         "54_wave_n2_midtier",
         "tests/54_wave_n2_midtier.rs",
         "",
@@ -634,7 +640,7 @@ static bool run_case(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime %s -o %s",
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime %s -o %s",
         cc_bin,
         extra_cflags,
         mblaze_dir,
@@ -736,7 +742,7 @@ static bool run_rung1_leaf(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime -c %s -o %s",
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime -c %s -o %s",
         cc_bin,
         extra_cflags,
         mblaze_dir,
@@ -773,7 +779,7 @@ static bool run_rung1_harness(
     n = snprintf(
         cmd,
         sizeof(cmd),
-        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime "
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime "
         "%s/tests/harness_rung1.c /tmp/mblaze_r1_%lu_leaf_0.o /tmp/mblaze_r1_%lu_leaf_1.o "
         "/tmp/mblaze_r1_%lu_leaf_3.o /tmp/mblaze_r1_%lu_leaf_4.o /tmp/mblaze_r1_%lu_leaf_15.o "
         "-o %s && %s",
