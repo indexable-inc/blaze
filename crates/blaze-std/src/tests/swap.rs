@@ -7,10 +7,8 @@
 //!
 //! Plant: [`Plant::SwapFreesAtOnce`], a publish that drops the value it replaced at once.
 
-use std::{
-    alloc::Global,
-    sync::{Arc, Mutex},
-};
+use core::sync::atomic::{AtomicU32, Ordering};
+use std::{alloc::Global, sync::Arc};
 
 use blaze_sim::{Config, Tape};
 
@@ -47,22 +45,26 @@ fn plan(tape: &Tape) -> Plan {
     Plan { seed, ops }
 }
 
-/// A published value, which says when it is dropped.
+/// Upper bound on published values in one case (`1` initial + up to `40` `Op::Publish`).
+const MAX_IDS: usize = 64;
+
+/// A published value, which records its drop count atomically (zero `Mutex`).
 struct Value {
     id: u32,
-    dropped: Arc<Mutex<Vec<u32>>>,
+    dropped: Arc<[AtomicU32; MAX_IDS]>,
 }
 
 impl Drop for Value {
     fn drop(&mut self) {
-        self.dropped.lock().expect("the test's drop log").push(self.id);
+        self.dropped[self.id as usize].fetch_add(1, Ordering::SeqCst);
     }
 }
 
 fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     let io = world(plan.seed, plant);
     let cx = root(&io);
-    let dropped = Arc::new(Mutex::new(Vec::new()));
+    let dropped: Arc<[AtomicU32; MAX_IDS]> =
+        Arc::new(core::array::from_fn(|_| AtomicU32::new(0)));
     let made = |id| Value { id, dropped: Arc::clone(&dropped) };
     let swap = Swap::planted("test.swap", made(0), Global, plant);
     let mut tasks: Vec<reclaim::Guard> = Vec::new();
@@ -100,12 +102,11 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
                 }
             }
         }
-        let gone = dropped.lock().expect("the test's drop log");
-        if let Some(id) = guarded.iter().find(|id| gone.contains(id)) {
+        if let Some(&id) = guarded.iter().find(|&&id| dropped[id as usize].load(Ordering::SeqCst) > 0) {
             wrong = Some(format!("step {step}: value {id} was dropped while a task in when it was replaced is still in"));
             break;
         }
-        if gone.contains(&current) {
+        if dropped[current as usize].load(Ordering::SeqCst) > 0 {
             wrong = Some(format!("step {step}: the published value {current} was dropped"));
             break;
         }
@@ -115,11 +116,10 @@ fn run(plan: &Plan, plant: Plant) -> Result<(), String> {
     if let Some(why) = wrong {
         return Err(why);
     }
-    let mut gone = dropped.lock().expect("the test's drop log").clone();
-    gone.sort_unstable();
-    match gone == (0..next).collect::<Vec<_>>() {
+    let counts: Vec<u32> = (0..next).map(|id| dropped[id as usize].load(Ordering::SeqCst)).collect();
+    match counts.iter().all(|&c| c == 1) {
         true => Ok(()),
-        false => Err(format!("{next} values were published and the drops were {gone:?}, not each once")),
+        false => Err(format!("{next} values were published and drop counts were {counts:?}, not each once")),
     }
 }
 

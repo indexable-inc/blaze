@@ -635,9 +635,9 @@ fn write_set_in<'b>(
     plant: SetPlant,
 ) -> Result<AVec<'b, u8>, KeptError> using alloc: Alloc<'b> {
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let mut key_storage = guard(CapVec::new(), alloc);
+    let mut key_storage = guard(CapVec::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let keys = &mut key_storage.0;
-    let mut shape_storage = guard(CapVec::new(), alloc);
+    let mut shape_storage = guard(CapVec::try_with_capacity(entries.len()).map_err(oom)?, alloc);
     let shapes = &mut shape_storage.0;
     let mut uses = Uses {
         atoms: AtomsBuilder::new_in(alloc, ATOM_SEED),
@@ -665,7 +665,30 @@ fn write_set_in<'b>(
     let built = atoms.finish_first_use();
     let (key_ids, key_first) = intern(&id_uses.0)?;
     let (key_ids, key_first) = (&key_ids.0, &key_first.0);
+    // Pre-size every output column in one exact pass to prevent 12-way interleaved bump-arena doubling.
+    let mut col_caps = [0usize; COLS];
+    for shape in shapes.iter() {
+        col_caps[SetColumn::Asked as usize] += 4 + shape.asked.len();
+        col_caps[SetColumn::Tokens as usize] += shape.tokens * 4;
+        for (bytes, (set_column, _)) in shape.verbatim.iter().zip(VERBATIM) {
+            col_caps[set_column as usize] += bytes.len();
+        }
+    }
+    let mut key_use_scan = 0usize;
+    for &(parent, flags) in node_uses.0.iter() {
+        col_caps[SetColumn::Contexts as usize] += blaze_leb128::encode_u64(parent).1 + 1;
+        for _ in 0..keys_of(flags) {
+            col_caps[SetColumn::Contexts as usize] +=
+                blaze_leb128::encode_u64(u64::from(key_ids[key_use_scan])).1;
+            key_use_scan += 1;
+        }
+    }
     let mut columns: [Guarded<'b, CapVec<u8>>; COLS] = core::array::from_fn(|_| guard(CapVec::new(), alloc));
+    for (col, cap) in columns.iter_mut().zip(col_caps) {
+        if cap > 0 {
+            col.0.try_reserve_exact(cap).map_err(oom)?;
+        }
+    }
     let mut rows = guard(CapVec::try_with_capacity(shapes.len() * COLS * 4).map_err(oom)?, alloc);
     let (mut token, mut node, mut key_use) = (0usize, 0usize, 0usize);
     for (index, shape) in shapes.iter().enumerate() {

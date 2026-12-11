@@ -104,11 +104,14 @@ pub(crate) struct Adt<'a> {
     /// parameter (`T::Assoc`, `T::A::B`): what rustc's derives bound by the trait too
     /// (rustc_builtin_macros `find_type_parameters`), in preorder.
     assoc: Guarded<'a, Vec<Range<usize>>>,
-    /// `#[repr(packed)]` (`packed(N)` too) or `#[blaze::bits]`: the fields may have no
-    /// address of their own, so they are copied out to be used.
+    /// `#[repr(packed)]` (`packed(N)` too), `#[repr(wire)]` (`wire(vN)` too), or `#[blaze::bits]`:
+    /// the fields may have no natural alignment of their own, so derives copy them out instead of
+    /// taking references.
     pub(crate) packed: bool,
     /// `#[blaze::immovable]`: address-stable immovable ADT (never `Copy`).
     pub(crate) immovable: bool,
+    /// `#[blaze::linear]` or `#[blaze::must_handle]`: linear/must-handle obligation (never `Copy`).
+    pub(crate) linear_or_must_handle: bool,
 }
 
 impl Adt<'_> {
@@ -187,16 +190,61 @@ fn read_in<'a>(stream: &TokenStream<'_>) -> Result<Adt<'a>, NotAnAdt> using allo
         _ => return Err(NotAnAdt::WrongKind),
     };
     let name = tree.token(tree.child(root, SyntaxKind::NAME).ok_or(NotAnAdt::NoName)?);
+    let mut packed = false;
+    let mut immovable = false;
+    let mut linear_or_must_handle = false;
+    let mut predicate_cap = 0usize;
+    for child in tree.children(root) {
+        match tree.kind(child) {
+            SyntaxKind::ATTR => {
+                if r.is_packed(child) {
+                    packed = true;
+                }
+                if r.is_blaze_attr(child, "immovable") {
+                    immovable = true;
+                }
+                if r.is_blaze_attr(child, "linear") || r.is_blaze_attr(child, "must_handle") {
+                    linear_or_must_handle = true;
+                }
+            }
+            SyntaxKind::WHERE_CLAUSE => {
+                predicate_cap += tree.children(child).filter(|&c| tree.kind(c) == SyntaxKind::WHERE_PRED).count();
+            }
+            _ => {}
+        }
+    }
+    let param_cap = tree
+        .child(root, SyntaxKind::GENERIC_PARAM_LIST)
+        .map_or(0, |list| {
+            tree.children(list)
+                .filter(|&c| matches!(tree.kind(c), SyntaxKind::LIFETIME_PARAM | SyntaxKind::TYPE_PARAM | SyntaxKind::CONST_PARAM))
+                .count()
+        });
+    let (variant_cap, field_cap) = match kind {
+        AdtKind::Struct => (1, r.count_fields(root)),
+        AdtKind::Union => (0, r.count_fields(root)),
+        AdtKind::Enum { .. } => {
+            let list = tree.child(root, SyntaxKind::VARIANT_LIST).ok_or(NotAnAdt::Malformed)?;
+            let mut vcap = 0usize;
+            let mut fcap = 0usize;
+            for variant in tree.children(list).filter(|&c| tree.kind(c) == SyntaxKind::VARIANT) {
+                vcap += 1;
+                fcap += r.count_fields(variant);
+            }
+            (vcap, fcap)
+        }
+    };
     let mut adt = Adt {
         name,
         kind,
-        variants: guard(Vec::new(), alloc),
-        fields: guard(Vec::new(), alloc),
-        params: guard(Vec::new(), alloc),
-        predicates: guard(Vec::new(), alloc),
+        variants: guard(Vec::with_capacity(variant_cap), alloc),
+        fields: guard(Vec::with_capacity(field_cap), alloc),
+        params: guard(Vec::with_capacity(param_cap), alloc),
+        predicates: guard(Vec::with_capacity(predicate_cap), alloc),
         assoc: guard(Vec::new(), alloc),
-        packed: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_packed(attr)),
-        immovable: tree.children(root).filter(|&c| tree.kind(c) == SyntaxKind::ATTR).any(|attr| r.is_blaze_attr(attr, "immovable")),
+        packed,
+        immovable,
+        linear_or_must_handle,
     };
     if let Some(list) = tree.child(root, SyntaxKind::GENERIC_PARAM_LIST) {
         for param in tree.children(list) {
@@ -329,24 +377,44 @@ impl Reader<'_, '_> {
         })
     }
 
-    /// `repr(.. packed ..)` or `blaze::bits`, the attribute node `attr`.
+    /// Counts the fields of `owner` without allocating, so `fields` is pre-sized once on the bump
+    /// arena instead of doubling interleaved with `variants` and `assoc`.
+    fn count_fields(&self, owner: usize) -> usize {
+        let t = self.tree;
+        let list = t.child(owner, SyntaxKind::RECORD_FIELD_LIST).or_else(|| t.child(owner, SyntaxKind::TUPLE_FIELD_LIST));
+        match list {
+            Some(list) => t.children(list).filter(|&c| matches!(t.kind(c), SyntaxKind::RECORD_FIELD | SyntaxKind::TUPLE_FIELD)).count(),
+            None => 0,
+        }
+    }
+
+    /// `repr(.. packed ..)`, `repr(.. wire ..)`, or `blaze::bits`, the attribute node `attr`.
     fn is_packed(&self, attr: usize) -> bool {
         let inside = self.attr_inside(attr);
         let at = inside.start;
-        let open = matches!(self.stream.tokens().get(at + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)));
-        if self.word(at, "repr") && open {
-            return (at + 2..inside.end).any(|it| self.word(it, "packed"));
+        if inside.len() >= 3
+            && self.word(at, "repr")
+            && matches!(self.stream.tokens().get(at + 1).map(|t| t.kind), Some(TokenKind::Open(Delim::Paren)))
+        {
+            return (at + 2..inside.end).any(|it| self.word(it, "packed") || self.word(it, "wire"));
         }
         self.is_blaze_attr(attr, "bits")
     }
 
-    /// `blaze::<name>`, the attribute node `attr`.
+    /// `blaze::<name>` or `::blaze::<name>`, strictly bounded within the attribute node `attr`.
     fn is_blaze_attr(&self, attr: usize, name: &str) -> bool {
         let inside = self.attr_inside(attr);
-        let at = inside.start;
-        let path_sep = matches!(self.stream.tokens().get(at + 1).map(|t| t.kind), Some(TokenKind::Punct { char: ':', spacing: Spacing::Joint }))
-            && matches!(self.stream.tokens().get(at + 2).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }));
-        self.word(at, "blaze") && path_sep && self.word(at + 3, name)
+        let mut at = inside.start;
+        let tokens = self.stream.tokens();
+        let is_sep = |pos: usize| {
+            pos + 1 < inside.end
+                && matches!(tokens.get(pos).map(|t| t.kind), Some(TokenKind::Punct { char: ':', spacing: Spacing::Joint }))
+                && matches!(tokens.get(pos + 1).map(|t| t.kind), Some(TokenKind::Punct { char: ':', .. }))
+        };
+        if is_sep(at) {
+            at += 2;
+        }
+        at + 3 < inside.end && self.word(at, "blaze") && is_sep(at + 1) && self.word(at + 3, name)
     }
 
     /// Each path type of the fields' types that rustc's `find_type_parameters` bounds (its

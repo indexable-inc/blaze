@@ -399,6 +399,10 @@ impl<'d, 'a> MacroWrites<'d, 'a> {
             return CallWrites::Any(AnyWhy::NestedCall);
         }
         let mut exports = false;
+        let kept = self.names.0.iter().filter(|w| keep(w)).count();
+        if kept > 0 {
+            out.reserve(kept);
+        }
         for written in self.names.0.iter().filter(|w| keep(w)) {
             out.push(written.name);
             exports |= written.exported;
@@ -437,8 +441,18 @@ const INERT: &[&str] = &[
     "test_runner", "reexport_test_harness_main", "deny_until",
 ];
 
-/// Tool namespaces whose attributes are inert (`#[rustfmt::skip]`, `#[diagnostic::..]`).
-const TOOLS: &[&str] = &["rustfmt", "clippy", "diagnostic", "rustc", "rustdoc", "miri", "rust_analyzer"];
+/// Tool namespaces whose attributes are inert (`#[rustfmt::skip]`, `#[diagnostic::..]`,
+/// `#[blaze::linear]`, `#[blaze::reflect]`, `#[blaze::pure]`, ...).
+const TOOLS: &[&str] = &[
+    "rustfmt",
+    "clippy",
+    "diagnostic",
+    "rustc",
+    "rustdoc",
+    "miri",
+    "rust_analyzer",
+    "blaze",
+];
 
 /// One token or token tree of a transcriber, a repetition's body read once in place.
 #[derive(Clone, Copy, Debug)]

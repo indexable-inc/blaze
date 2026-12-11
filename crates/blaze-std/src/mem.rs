@@ -46,12 +46,10 @@ use core::alloc::{AllocError, Allocator, AllocatorClone, Layout, StaticAllocator
 use core::ptr::NonNull;
 
 pub use blaze_own::{
-    Alloc, BBox, BString, BVec, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn,
-    DefaultIn, DropWith, Erased, FrameDeque, FrameDrain, FrameIntoIter, FrameSink, FrameString,
-    FrameVec, FromIn, FromStrIn, IntoIn, LargeUnmanagedString, LargeUnmanagedVec, LinearGuard,
-    LocalShare, ParseIn, PatchSlot, Provide, ScratchBuf, ScratchFull, Share, SharedAlloc,
-    SliceWriter, SmallUnmanagedString, SmallUnmanagedVec, ToOwnedIn, UnmanagedString, UnmanagedVec,
-    replace_linear, swap_linear, take_option, with_alloc, with_brand,
+    Alloc, Brand, BrandedAlloc, BrandedBump, Bump, BumpAlloc, CloneIn, DefaultIn, DropWith,
+    Erased, FromIn, FromStrIn, IntoIn, LinearGuard, LocalShare, ParseIn, PatchSlot, Provide,
+    ScratchBuf, ScratchFull, Share, SharedAlloc, SliceWriter, ToOwnedIn, replace_linear,
+    swap_linear, take_option, with_alloc, with_brand,
 };
 /// blaze-own's arena handle, the one the `Frame*` containers take first (`v.push(&arena, x)`),
 /// named so beside bstd's own [`Arena`] (a named arena with a limit, whose handle it is:
@@ -422,8 +420,8 @@ impl Arena {
         &self.frame
     }
 
-    /// The arena handle for the `Frame*` containers (`FrameVec`, `FrameString`, `FrameMap`):
-    /// what they hold lives while the arena is borrowed, within its limit.
+    /// The arena handle for bump-allocated scratch data (`bstd::arena::Arena`):
+    /// what it allocates lives while the arena is borrowed, within its limit.
     #[blaze::nonblocking]
     pub fn as_arena(&self) -> FrameArena<'_> {
         self.frame.arena()
