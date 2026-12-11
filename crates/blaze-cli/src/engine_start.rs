@@ -456,14 +456,45 @@ pub(crate) fn command(
         pgo_profile: flags.pgo_profile,
         args: &flags.program,
     };
-    // Fail fast on nonexistent local positional directories (e.g. `blaze run github` inside a
-    // workspace root) BEFORE printing `Checking <dir>` or walking up to `.` (Rule 3).
+    let from_source = flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
+    let store_bundle = flags.dir.filter(|raw| command == Command::Run && is_store_bundle_target(raw));
+    // Existing paths retain precedence. A missing bare name can resolve through the profile
+    // before checkout validation, which prevents walking up into an unrelated workspace.
     if let Some(raw) = flags.dir
+        && store_bundle.is_none()
         && !blaze_fetch::remote_spec::is_any_remote_spec(raw)
         && !crate::single_file::is_script_arg(raw)
     {
         let checkout = crate::checkout::checkout(Some(raw), cx.frame())?;
-        crate::run_package::validate_checkout_dir(cx, fs, &checkout)?;
+        let already_validated = if command == Command::Run
+            && !raw.contains(['/', '\\'])
+            && let crate::checkout::Checkout::Under(ref path) = checkout
+        {
+            match fs.root().stat(cx, path)? {
+                Some(meta) => meta.dir,
+                None if !from_source => {
+                    let cwd = crate::profile_cmd::profile_cwd(cx, env)?;
+                    if let Some(executable) = crate::profile_cmd::try_resolve_installed_command(
+                        cx, fs, env, cwd.as_str(), raw, heap,
+                    )? {
+                        if flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt {
+                            return Err(CliError::Usage("--require-attested needs an attested prebuilt reference"));
+                        }
+                        let home = crate::user_home(env)?.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+                        return crate::prebuilt_run::launch_verified_executable(
+                            cx, fs, env, host, home, &flags, executable.as_str(), raw, cx.frame(),
+                        );
+                    }
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+        if !already_validated {
+            crate::run_package::validate_checkout_dir(cx, fs, &checkout)?;
+        }
     }
     // Attested minimal-prebuilt resolution for pinned remote `blaze run` targets before checking
     // or compiling: local workspace runs return `LocalWorkspace` with zero warning; `--from-source`
@@ -477,7 +508,6 @@ pub(crate) fn command(
     let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
     let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
         blaze_own::Vec::new_in(cx.frame());
-    let from_source = flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::FromSource;
     let mut prebuilt_resolved_early = false;
     // How `blaze run` draws a refused or missing prebuilt on stderr (prebuilt_run.rs `render_unattested`).
     let prebuilt_caps = crate::print::report_caps(env, err, flags.color)?;
@@ -502,6 +532,40 @@ pub(crate) fn command(
                 parsed.free(&ba);
                 Ok(())
             })?;
+        }
+        if let Some(source) = store_bundle {
+            use blaze_fetch::attested::PrebuiltPolicy;
+
+            match flags.prebuilt_policy {
+                PrebuiltPolicy::RequireAttestedPrebuilt => {
+                    return Err(CliError::Usage("--require-attested needs an attested prebuilt reference"));
+                }
+                PrebuiltPolicy::FromSource => {
+                    return Err(CliError::Usage("--from-source needs a source checkout"));
+                }
+                PrebuiltPolicy::PreferPrebuilt => {}
+            }
+            if flags.offline && is_http_target(source) {
+                return Err(CliError::Usage("--offline needs a local .bzsb01 file"));
+            }
+            let env = env.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let user_home = prebuilt_home.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let home = crate::store::Home::of(cx, fs, prebuilt_home_root)?;
+            let boot = crate::store::boot_or_said(cx, host, err)?;
+            let nonce = crate::store::nonce(rng);
+            let settings = blaze_cas::plain::Settings::default();
+            let lent = home.open_store(&settings, crate::store::Facts { boot, nonce }, heap.alloc())?;
+            let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
+            let peers = if flags.offline { &[] } else { configured_peers.as_slice() };
+            let ran = crate::prebuilt_run::execute_bzsb01(
+                cx, fs, env, host, user_home, &flags, source, peers, &mut transport, &lent,
+                cx.frame(),
+            );
+            let cleanup = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err);
+            return match ran {
+                Ok(status) => cleanup.map(|_| status),
+                Err(why) => Err(first_of(cx, err, "run", why, cleanup)),
+            };
         }
         if !from_source && flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
@@ -757,6 +821,25 @@ pub(crate) fn command(
 
 /// Concise label shown on `blaze run`'s initial `    Checking <label>` status line using only
 /// parsed CLI flags and `PWD` (zero filesystem syscalls).
+fn is_http_target(raw: &str) -> bool {
+    raw.starts_with("https://") || raw.starts_with("http://")
+}
+
+fn is_store_bundle_target(raw: &str) -> bool {
+    let path = if is_http_target(raw) {
+        let (_, authority_and_path) = raw.split_once("://").unwrap_or(("", raw));
+        let before_query = authority_and_path.split(['?', '#']).next().unwrap_or("");
+        let Some((_, path)) = before_query.split_once('/') else { return false };
+        path
+    } else {
+        if blaze_fetch::remote_spec::is_any_remote_spec(raw) {
+            return false;
+        }
+        raw
+    };
+    path.ends_with(".bzsb01")
+}
+
 fn checking_target<'f>(
     flags: &crate::Flags<'_>,
     env: Option<&bstd::env::Env>,

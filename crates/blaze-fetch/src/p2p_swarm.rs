@@ -1957,6 +1957,8 @@ pub enum RaceTargetKind {
     StartupSpine { chunk_id: u32 },
     /// Function-granular `BZWC01` `CodeRecord` in a strictly isolated CAS namespace.
     CodeRecord { namespace: RecordNamespace },
+    /// BZSB01 segment whose digest names decoded canonical BLPS bytes.
+    StoreBundleSegment,
 }
 
 /// Named inputs for [`SpeculativeRaceCoordinator::race_fetch`].
@@ -2030,6 +2032,12 @@ pub enum RaceError {
     UntrustedPayload,
     SourceBanned { source_id: SourceId },
     TamperedOriginPayload { source_id: SourceId, reason: BanReason },
+}
+
+/// Result of rejecting a candidate while decoding a store-bundle segment.
+pub enum StoreBundleVerificationError {
+    Tampered(BanReason),
+    AllocFailure,
 }
 
 impl Show for RaceError {
@@ -2139,8 +2147,8 @@ struct RaceInFlightLeg {
     dispatched_us: u64,
 }
 
-/// Sans-IO 0-RTT speculative multi-source racing coordinator for `StartupSpine` chunks and
-/// function-granular `CodeRecord`s across LAN `IXTP01` peers and Cloudflare R2 (`BZWC01`/HTTP/3).
+/// Sans-IO 0-RTT speculative multi-source racing coordinator for startup chunks, store-bundle
+/// segments, and function-granular code records across LAN peers and Cloudflare R2.
 #[blaze::linear]
 pub struct SpeculativeRaceCoordinator {
     sources: CapVec<RaceSourceEntry>,
@@ -2276,21 +2284,13 @@ impl SpeculativeRaceCoordinator {
     /// every slower losing leg.
     pub fn on_payload_received(&mut self, delivery: RaceDelivery<'_>) -> Result<bool, RaceError>
     using alloc: Alloc<'_> {
-        let Some(leg_idx) = self
-            .in_flight
-            .as_slice()
-            .iter()
-            .position(|leg| leg.source_id == delivery.source_id && leg.req_id == delivery.req_id)
-        else {
-            return Err(RaceError::UnknownRequest { req_id: delivery.req_id });
-        };
-        let leg = self.in_flight.as_slice()[leg_idx];
-        let target = self.targets.as_slice()[leg.target_idx];
-        let expected_bytes = u64::from(target.byte_len);
-
-        // Remove this leg and release its source slot.
-        let _ = self.in_flight.remove_swap(leg_idx);
-        self.decrement_source_in_flight(leg.source_id, expected_bytes);
+        let idx = self.delivery_leg_index(delivery.source_id, delivery.req_id)?;
+        if self.targets.as_slice()[self.in_flight.as_slice()[idx].target_idx].kind
+            == RaceTargetKind::StoreBundleSegment
+        {
+            return Err(RaceError::UntrustedPayload);
+        }
+        let (leg, target) = self.take_leg(idx);
 
         // Refuse payloads from sources already banned for tampering.
         if self.is_source_banned(leg.source_id) {
@@ -2371,6 +2371,83 @@ impl SpeculativeRaceCoordinator {
             }
         }
 
+        self.commit_winner(leg, target, delivery.now_us)
+    }
+
+    /// Verifies a BZSB01 wire delivery with the canonical segment decoder. The decoder compares
+    /// the authenticated directory digest with the decoded BLPS digest and returns its verified
+    /// records. The same records can be persisted by the caller after processing cancellation.
+    pub fn on_store_bundle_segment_received<T>(
+        &mut self,
+        source_id: SourceId,
+        req_id: ReqId,
+        payload: &[u8],
+        now_us: u64,
+        verify: impl FnOnce([u8; 32]) -> Result<T, StoreBundleVerificationError>,
+    ) -> Result<Option<T>, RaceError> using alloc: Alloc<'_> {
+        let idx = self.delivery_leg_index(source_id, req_id)?;
+        let target = self.targets.as_slice()[self.in_flight.as_slice()[idx].target_idx];
+        if target.kind != RaceTargetKind::StoreBundleSegment {
+            return Err(RaceError::UntrustedPayload);
+        }
+        let (leg, target) = self.take_leg(idx);
+        let byte_count = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        if self.is_source_banned(source_id) {
+            self.stats.unverified_bytes_rejected =
+                self.stats.unverified_bytes_rejected.saturating_add(byte_count);
+            return Ok(None);
+        }
+        let verified = if byte_count == u64::from(target.byte_len) {
+            verify(target.digest)
+        } else {
+            Err(StoreBundleVerificationError::Tampered(BanReason::ChunkLengthMismatch))
+        };
+        match verified {
+            Ok(segment) => {
+                if target.verified {
+                    self.stats.verified_bytes_wasted_after_win =
+                        self.stats.verified_bytes_wasted_after_win.saturating_add(byte_count);
+                    return Ok(None);
+                }
+                self.commit_winner(leg, target, now_us)?;
+                Ok(Some(segment))
+            }
+            Err(StoreBundleVerificationError::AllocFailure) => Err(RaceError::AllocFailure),
+            Err(StoreBundleVerificationError::Tampered(reason)) => {
+                self.stats.unverified_bytes_rejected =
+                    self.stats.unverified_bytes_rejected.saturating_add(byte_count);
+                if !target.verified
+                    && (leg.transport != RaceTransport::CloudflareR2Http3
+                        || !self.has_active_leg(leg.target_idx))
+                {
+                    self.handle_tampered_leg(leg, reason, now_us)?;
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn delivery_leg_index(&self, source_id: SourceId, req_id: ReqId) -> Result<usize, RaceError> {
+        self.in_flight.as_slice().iter()
+            .position(|leg| leg.source_id == source_id && leg.req_id == req_id)
+            .ok_or(RaceError::UnknownRequest { req_id })
+    }
+
+    fn take_leg(&mut self, idx: usize) -> (RaceInFlightLeg, RaceTargetState) {
+        let leg = self.in_flight.as_slice()[idx];
+        let target = self.targets.as_slice()[leg.target_idx];
+        let _ = self.in_flight.remove_swap(idx);
+        self.decrement_source_in_flight(leg.source_id, u64::from(target.byte_len));
+        (leg, target)
+    }
+
+    fn commit_winner(
+        &mut self,
+        leg: RaceInFlightLeg,
+        target: RaceTargetState,
+        now_us: u64,
+    ) -> Result<bool, RaceError> using alloc: Alloc<'_> {
+        let expected_bytes = u64::from(target.byte_len);
         // Reserve space for ALL CancelInFlight + CommitVerifiedPayload actions BEFORE mutating
         // target.verified so allocation failure never strands a target without a commit!
         let mut losers_count = 0usize;
@@ -2386,9 +2463,9 @@ impl SpeculativeRaceCoordinator {
             .map_err(|_| RaceError::AllocFailure)?;
 
         // First verified winner! Update stats, immediately cancel & prune ALL losers, and commit!
-        let elapsed_us = delivery.now_us.saturating_sub(leg.dispatched_us).max(1);
+        let elapsed_us = now_us.saturating_sub(leg.dispatched_us).max(1);
         self.record_source_verified(leg.source_id, expected_bytes, elapsed_us);
-        let winner_latency = delivery.now_us.saturating_sub(target.started_us);
+        let winner_latency = now_us.saturating_sub(target.started_us);
         self.targets.as_mut_slice()[leg.target_idx].verified = true;
         self.targets.as_mut_slice()[leg.target_idx].winner_latency_us = Some(winner_latency);
         match leg.transport {
@@ -2445,18 +2522,8 @@ impl SpeculativeRaceCoordinator {
         now_us: u64,
         is_connection_reset: bool,
     ) -> Result<(), RaceError> using alloc: Alloc<'_> {
-        let Some(leg_idx) = self
-            .in_flight
-            .as_slice()
-            .iter()
-            .position(|leg| leg.source_id == source_id && leg.req_id == req_id)
-        else {
-            return Err(RaceError::UnknownRequest { req_id });
-        };
-        let leg = self.in_flight.as_slice()[leg_idx];
-        let _ = self.in_flight.remove_swap(leg_idx);
-        let target = self.targets.as_slice()[leg.target_idx];
-        self.decrement_source_in_flight(source_id, u64::from(target.byte_len));
+        let leg_idx = self.delivery_leg_index(source_id, req_id)?;
+        let (leg, target) = self.take_leg(leg_idx);
         for src in self.sources.as_mut_slice() {
             if src.source_id == source_id {
                 if is_connection_reset {
@@ -2548,29 +2615,25 @@ impl SpeculativeRaceCoordinator {
         let best_lan = self.pick_best_by_transport(RaceTransport::LanIxtp01UdpFec, now_us, byte_len);
         let best_r2 = self.pick_best_by_transport(RaceTransport::CloudflareR2Http3, now_us, byte_len);
 
-        let mut legs = 0u8;
-        if self.plant == RacePlant::DisableSpeculativeRace {
-            // Planted control: pick only R2 (or LAN if R2 absent) — never race both!
-            if let Some(r2_id) = best_r2 {
-                self.emit_leg(target_idx, r2_id, RaceTransport::CloudflareR2Http3, now_us)?;
-                legs = 1;
-            } else if let Some(lan_id) = best_lan {
-                self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
-                legs = 1;
-            }
+        // The planted control suppresses LAN when R2 is available.
+        let best_lan = if self.plant == RacePlant::DisableSpeculativeRace && best_r2.is_some() {
+            None
         } else {
-            if let Some(lan_id) = best_lan {
-                self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
-                legs += 1;
-            }
-            if let Some(r2_id) = best_r2 {
-                self.emit_leg(target_idx, r2_id, RaceTransport::CloudflareR2Http3, now_us)?;
-                legs += 1;
-            }
-        }
-
+            best_lan
+        };
+        let legs = u8::from(best_lan.is_some()) + u8::from(best_r2.is_some());
         if legs == 0 {
             return Err(RaceError::NoHealthySource);
+        }
+        // Reserve both legs before publishing either. A failed start can then remove its target
+        // without leaving a dispatched leg pointing into the removed slot.
+        self.in_flight.try_reserve(usize::from(legs)).map_err(|_| RaceError::AllocFailure)?;
+        self.actions.try_reserve(usize::from(legs)).map_err(|_| RaceError::AllocFailure)?;
+        if let Some(lan_id) = best_lan {
+            self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
+        }
+        if let Some(r2_id) = best_r2 {
+            self.emit_leg(target_idx, r2_id, RaceTransport::CloudflareR2Http3, now_us)?;
         }
         Ok(legs)
     }
@@ -2585,12 +2648,6 @@ impl SpeculativeRaceCoordinator {
         let target = self.targets.as_slice()[target_idx];
         let req_id = ReqId(self.next_req_id);
         self.next_req_id = self.next_req_id.saturating_add(1);
-        self.in_flight
-            .try_reserve(1)
-            .map_err(|_| RaceError::AllocFailure)?;
-        self.actions
-            .try_reserve(1)
-            .map_err(|_| RaceError::AllocFailure)?;
         self.increment_source_in_flight(source_id, u64::from(target.byte_len));
         self.in_flight
             .try_push(RaceInFlightLeg {

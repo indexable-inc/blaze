@@ -143,6 +143,7 @@ blaze-expand.workspace = true
 # without `fetch` too: a unit the store lacks is then a finding naming it. blaze-drive's
 # `fetch_task` already brings this crate into the graph either way.
 blaze-fetch.workspace = true
+blaze-profile.workspace = true
 # HTTPS for the fetch machine (`fetch`): HTTP/1.1 over rustls on ring; no h3, and no
 # `native-roots` (the trust anchors come from the effect the fetch lane is adding).
 blaze-http = { workspace = true, optional = true }

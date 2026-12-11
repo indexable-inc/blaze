@@ -2416,9 +2416,139 @@ const OS_CMD: CommandSpec<'static> = CommandSpec {
     ..
 };
 
-const SELF_JSON_FLAGS: &[FlagSpec<'static>] = &[
-    FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. },
-];
+const JSON_FLAG: FlagSpec<'static> =
+    FlagSpec { long: "json", help: "Emit machine-readable JSON output", .. };
+
+const PROFILE_DIR_OPT: OptSpec<'static> = OptSpec {
+    long: "dir",
+    value_name: "DIR",
+    value_hint: ValueHint::DirPath,
+    help: "Directory for a command override",
+    ..
+};
+
+const INSTALL_CMD: CommandSpec<'static> = CommandSpec {
+    name: "install",
+    about: "Install an application and activate a profile generation",
+    usage_args: "<TARGET> [--name <CMD>] [--bin <BIN>] [--package <PKG>] [--url <URL>] [--file <PATH>] [--pin] [--dir <DIR>] [--target <TRIPLE>] [--quiet] [--offline] [--json]",
+    flags: &[
+        FlagSpec { long: "pin", help: "Protect the new generation from garbage collection", .. },
+        FlagSpec { long: "quiet", help: "Suppress progress output", .. },
+        FlagSpec { long: "offline", help: "Disable network access", .. },
+        JSON_FLAG,
+    ],
+    opts: &[
+        OptSpec { long: "name", value_name: "CMD", help: "Command name to install", .. },
+        OptSpec { long: "bin", value_name: "BIN", completers: WORKSPACE_BIN_COMPLETERS, help: "Binary to install", .. },
+        OptSpec { long: "package", value_name: "PKG", completers: WORKSPACE_PACKAGE_COMPLETERS, help: "Package to install", .. },
+        OptSpec { long: "url", value_name: "URL", value_hint: ValueHint::Url, help: "Bundle download URL", .. },
+        OptSpec { long: "file", value_name: "PATH", value_hint: ValueHint::FilePath, help: "Local binary or bundle path", .. },
+        PROFILE_DIR_OPT,
+        OptSpec { long: "target", value_name: "TRIPLE", possible_values: TARGET_TRIPLE_VALUES, help: "Application target triple", .. },
+    ],
+    positionals: &[PositionalSpec {
+        name: "TARGET",
+        required: true,
+        value_hint: ValueHint::FilePath,
+        completers: TARGET_COMPLETERS,
+        help: "Application, bundle URL, or local binary or bundle path",
+        ..
+    }],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_LIST_CMD: CommandSpec<'static> = CommandSpec {
+    name: "list",
+    about: "List installed profile generations",
+    usage_args: "[--json]",
+    flags: &[JSON_FLAG],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_SWITCH_CMD: CommandSpec<'static> = CommandSpec {
+    name: "switch",
+    about: "Activate an installed generation",
+    usage_args: "<GEN_ID> [--json]",
+    flags: &[JSON_FLAG],
+    positionals: &[PositionalSpec { name: "GEN_ID", required: true, help: "Generation ID to activate", .. }],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_ROLLBACK_CMD: CommandSpec<'static> = CommandSpec {
+    name: "rollback",
+    about: "Activate the parent of the current generation",
+    usage_args: "[--json]",
+    flags: &[JSON_FLAG],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_PIN_CMD: CommandSpec<'static> = CommandSpec {
+    name: "pin",
+    about: "Pin a generation or a command in a directory",
+    usage_args: "<TARGET> [--dir <DIR>] [--command <CMD>] [--unpin] [--json]",
+    flags: &[
+        FlagSpec { long: "unpin", help: "Remove the selected pin", .. },
+        JSON_FLAG,
+    ],
+    opts: &[
+        PROFILE_DIR_OPT,
+        OptSpec { long: "command", value_name: "CMD", help: "Command overridden in the directory", .. },
+    ],
+    positionals: &[PositionalSpec {
+        name: "TARGET",
+        required: true,
+        help: "Generation ID or app hash for the directory override",
+        ..
+    }],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_GC_CMD: CommandSpec<'static> = CommandSpec {
+    name: "gc",
+    about: "Collect unreachable generations, applications, and code records",
+    usage_args: "[--keep-ancestors <N>] [--dry-run] [--json]",
+    flags: &[
+        FlagSpec { long: "dry-run", help: "Report what would be reclaimed", .. },
+        JSON_FLAG,
+    ],
+    opts: &[
+        OptSpec { long: "keep-ancestors", value_name: "N", help: "Number of active generation ancestors to retain", .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_RESOLVE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "resolve",
+    about: "Resolve an installed command using directory pins and the active generation",
+    usage_args: "<COMMAND> [--dir <DIR>] [--json]",
+    flags: &[JSON_FLAG],
+    opts: &[PROFILE_DIR_OPT],
+    positionals: &[PositionalSpec { name: "COMMAND", required: true, help: "Installed command name", .. }],
+    accepts_passthrough: false,
+    ..
+};
+
+const PROFILE_CMD: CommandSpec<'static> = CommandSpec {
+    name: "profile",
+    about: "Manage application profile generations and directory pins",
+    usage_args: "<list|switch|rollback|pin|gc|resolve>",
+    subcommands: &[
+        SubcommandSpec { name: "list", about: PROFILE_LIST_CMD.about, spec: &PROFILE_LIST_CMD, .. },
+        SubcommandSpec { name: "switch", about: PROFILE_SWITCH_CMD.about, spec: &PROFILE_SWITCH_CMD, .. },
+        SubcommandSpec { name: "rollback", about: PROFILE_ROLLBACK_CMD.about, spec: &PROFILE_ROLLBACK_CMD, .. },
+        SubcommandSpec { name: "pin", about: PROFILE_PIN_CMD.about, spec: &PROFILE_PIN_CMD, .. },
+        SubcommandSpec { name: "gc", about: PROFILE_GC_CMD.about, spec: &PROFILE_GC_CMD, .. },
+        SubcommandSpec { name: "resolve", about: PROFILE_RESOLVE_CMD.about, spec: &PROFILE_RESOLVE_CMD, .. },
+    ],
+    accepts_passthrough: false,
+    ..
+};
 
 const SELF_PROMOTE_CMD: CommandSpec<'static> = CommandSpec {
     name: "promote",
@@ -2447,7 +2577,7 @@ const SELF_LIST_CMD: CommandSpec<'static> = CommandSpec {
     name: "list",
     about: "List installed Blaze binary generations",
     usage_args: "[--json]",
-    flags: SELF_JSON_FLAGS,
+    flags: &[JSON_FLAG],
     accepts_passthrough: false,
     ..
 };
@@ -2456,7 +2586,7 @@ const SELF_USE_CMD: CommandSpec<'static> = CommandSpec {
     name: "use",
     about: "Activate an installed Blaze binary generation",
     usage_args: "<TARGET> [--json]",
-    flags: SELF_JSON_FLAGS,
+    flags: &[JSON_FLAG],
     positionals: &[
         PositionalSpec {
             name: "TARGET",
@@ -2473,7 +2603,7 @@ const SELF_ROLLBACK_CMD: CommandSpec<'static> = CommandSpec {
     name: "rollback",
     about: "Activate the previous Blaze binary generation",
     usage_args: "[--json]",
-    flags: SELF_JSON_FLAGS,
+    flags: &[JSON_FLAG],
     accepts_passthrough: false,
     ..
 };
@@ -2756,6 +2886,8 @@ const SUBCOMMANDS: &[SubcommandSpec<'static>] = &[
     SubcommandSpec { name: "build", about: BUILD_CMD.about, spec: &BUILD_CMD, .. },
     SubcommandSpec { name: "patch", about: PATCH_CMD.about, spec: &PATCH_CMD, .. },
     SubcommandSpec { name: "run", about: RUN_CMD.about, spec: &RUN_CMD, .. },
+    SubcommandSpec { name: "install", about: INSTALL_CMD.about, spec: &INSTALL_CMD, .. },
+    SubcommandSpec { name: "profile", about: PROFILE_CMD.about, spec: &PROFILE_CMD, .. },
     SubcommandSpec { name: "test", about: TEST_CMD.about, spec: &TEST_CMD, .. },
     SubcommandSpec { name: "repl", about: REPL_CMD.about, spec: &REPL_CMD, .. },
     SubcommandSpec { name: "eval", about: EVAL_CMD.about, spec: &EVAL_CMD, .. },
@@ -3003,6 +3135,93 @@ mod tests {
     };
 
     use super::{BLAZE_APP, find_subcommand, render_usage, to_cli_spec_in};
+
+    #[test]
+    fn install_parses_source_selection_and_profile_options() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let Ok(ParseOutcome::Matched(install)) = parse_in(
+            &BLAZE_APP,
+            &[
+                "install", "tools", "--name", "tool", "--bin", "helper", "--package", "tools",
+                "--url", "https://example.com/tool.bzsb01", "--pin", "--dir", "./workspace",
+                "--target", "aarch64-apple-darwin", "--quiet", "--json",
+            ],
+            alloc,
+        ) else {
+            panic!("expected install matches");
+        };
+        assert!(install.command_path() == ["blaze", "install"]);
+        assert_eq!(install.positional(0), Some("tools"));
+        for (name, value) in [
+            ("name", "tool"),
+            ("bin", "helper"),
+            ("package", "tools"),
+            ("url", "https://example.com/tool.bzsb01"),
+            ("dir", "./workspace"),
+            ("target", "aarch64-apple-darwin"),
+        ] {
+            assert_eq!(install.opt(name), Some(value));
+        }
+        for flag in ["pin", "quiet", "json"] {
+            assert!(install.flag(flag));
+        }
+        let Ok(ParseOutcome::Matched(local)) =
+            parse_in(&BLAZE_APP, &["install", "tool", "--file", "./tool", "--offline"], alloc)
+        else {
+            panic!("expected local install matches");
+        };
+        assert_eq!(local.opt("file"), Some("./tool"));
+        assert!(local.flag("offline"));
+        assert!(matches!(
+            parse_in(&BLAZE_APP, &["install", "--json"], alloc),
+            Err(CliError::MissingRequiredPositional { name: "TARGET" })
+        ));
+    }
+
+    #[test]
+    fn profile_subcommands_parse_operands_flags_and_help() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let cases: &[(&[&str], Option<&str>, &[(&str, &str)], &[&str])] = &[
+            (&["profile", "list", "--json"], None, &[], &["json"]),
+            (&["profile", "switch", "3", "--json"], Some("3"), &[], &["json"]),
+            (&["profile", "rollback", "--json"], None, &[], &["json"]),
+            (
+                &["profile", "pin", "1", "--dir", "./workspace", "--command", "tool", "--unpin", "--json"],
+                Some("1"), &[("dir", "./workspace"), ("command", "tool")], &["unpin", "json"],
+            ),
+            (
+                &["profile", "gc", "--keep-ancestors", "0", "--dry-run", "--json"],
+                None, &[("keep-ancestors", "0")], &["dry-run", "json"],
+            ),
+            (
+                &["profile", "resolve", "tool", "--dir", "./workspace", "--json"],
+                Some("tool"), &[("dir", "./workspace")], &["json"],
+            ),
+        ];
+        for &(args, positional, options, flags) in cases {
+            let Ok(ParseOutcome::Matched(parsed)) = parse_in(&BLAZE_APP, args, alloc) else {
+                panic!("expected profile subcommand matches");
+            };
+            assert!(parsed.command_path() == ["blaze", "profile", args[1]]);
+            assert_eq!(parsed.positional(0), positional);
+            for &(name, value) in options {
+                assert_eq!(parsed.opt(name), Some(value));
+            }
+            for &flag in flags {
+                assert!(parsed.flag(flag));
+            }
+            assert!(matches!(
+                parse_in(&BLAZE_APP, &["profile", args[1], "--help"], alloc),
+                Ok(ParseOutcome::Help { .. })
+            ));
+        }
+        for (command, required) in [("switch", "GEN_ID"), ("pin", "TARGET"), ("resolve", "COMMAND")] {
+            assert!(matches!(
+                parse_in(&BLAZE_APP, &["profile", command], alloc),
+                Err(CliError::MissingRequiredPositional { name }) if name == required
+            ));
+        }
+    }
 
     #[test]
     fn size_and_doctor_accept_their_documented_options() {

@@ -85,6 +85,7 @@ mod cap_sandbox;
 mod print;
 mod producers;
 mod prof;
+mod profile_cmd;
 mod program;
 mod pkg_picker;
 mod pkg_selector;
@@ -346,6 +347,7 @@ pub enum CliError {
     CapSandbox(blaze_own::fixed::FixedString<256>),
     /// Portable `.blzpgo` profile (`--pgo-profile`) failed to load, verify, or merge (`pgo_store.rs`).
     PgoProfile(blaze_own::fixed::FixedString<256>),
+    Profile(blaze_own::Box<profile_cmd::ProfileCliError, blaze_own::Alloc<'static>>),
     /// Zero-tarball streaming Remote CAS (`--remote-cache` / `BLAZE_REMOTE_CACHE`) refused configuration or transport (`store/remote_cas_client.rs`).
     RemoteCas(blaze_own::fixed::FixedString<256>),
     /// Remote GitHub repository checkout preparation failed (remote_checkout.rs). Boxed in the
@@ -504,6 +506,7 @@ impl fmt::Display for CliError {
             CliError::GrantSpec(error) => write!(f, "{error}"),
             CliError::Prebuilt(msg) => f.write_str(msg.as_str()),
             CliError::CapSandbox(msg) => f.write_str(msg.as_str()),
+            CliError::Profile(error) => fmt::Display::fmt(&**error, f),
             CliError::PgoProfile(msg) => f.write_str(msg.as_str()),
             CliError::RemoteCas(msg) => f.write_str(msg.as_str()),
             CliError::RemoteCheckout(error) => write!(f, "{error}"),
@@ -1882,7 +1885,7 @@ fn command(
     if show_windows_banner(spec.name) {
         let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
     }
-    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot")
+    if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot" | "profile")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
@@ -1973,6 +1976,8 @@ fn command(
             Ok(Status::OK)
         }
         "warm-toolchain" => engine_check::warm_toolchain(cx, args, fs, env, net, host, &clock, rng, out, err, phases, heap),
+        "install" => profile_cmd::run_install(cx, args, fs, env, host, &clock, rng, out, err, heap),
+        "profile" => profile_cmd::run_profile(cx, args, fs, env, out, heap),
         "sysroot" => sysroot_stream::run(cx, args, fs, env, host, &clock, rng, out, err, heap),
         "store" => {
             if args.get(2) == Some("publish") {
@@ -2676,6 +2681,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::Prebuilt(_)
         | CliError::CapSandbox(_)
         | CliError::PgoProfile(_)
+        | CliError::Profile(_)
         | CliError::RemoteCas(_)
         | CliError::ClangShelf(_)
         | CliError::Signals(_) => "command_error",
