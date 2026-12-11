@@ -1612,6 +1612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-profile"
+version = "0.0.0"
+dependencies = [
+ "blaze-blake3",
+ "blaze-hash",
+ "blaze-own",
+]
+
+[[package]]
 name = "blaze-qtt"
 version = "0.0.0"
 

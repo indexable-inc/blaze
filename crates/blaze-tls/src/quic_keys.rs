@@ -107,9 +107,11 @@ pub struct QuicPacketKeys {
 }
 
 impl QuicPacketKeys {
-    /// Derive `quic key`, `quic iv`, and `quic hp` from a TLS 1.3 traffic secret (RFC 9001 §5.1).
-    #[must_use]
-    pub fn from_secret(suite: CipherSuite, secret: &SecretBytes) -> Self {
+    /// Derive `quic key` and `quic iv` from a TLS 1.3 traffic secret (RFC 9001 §5.1).
+    fn derive_packet_key_and_iv(
+        suite: CipherSuite,
+        secret: &SecretBytes,
+    ) -> (SecretBytes, [u8; 12]) {
         let alg = suite.hash_algorithm();
         let key_len = suite.key_len();
 
@@ -121,6 +123,16 @@ impl QuicPacketKeys {
 
         let mut iv = [0u8; 12];
         let _iv_ok = hkdf_expand_label(alg, secret.as_bytes(), b"quic iv", &[], &mut iv);
+
+        (key, iv)
+    }
+
+    /// Derive `quic key`, `quic iv`, and `quic hp` from a TLS 1.3 traffic secret (RFC 9001 §5.1).
+    #[must_use]
+    pub fn from_secret(suite: CipherSuite, secret: &SecretBytes) -> Self {
+        let (key, iv) = Self::derive_packet_key_and_iv(suite, secret);
+        let alg = suite.hash_algorithm();
+        let key_len = suite.key_len();
 
         let mut hp_buf = [0u8; 32];
         let _hp_ok =
@@ -225,13 +237,8 @@ impl QuicPacketKeys {
     /// original header-protection key per RFC 9001 §6.1.
     #[must_use]
     pub fn with_updated_packet_secret(&self, next_secret: &SecretBytes) -> Self {
-        let updated = Self::from_secret(self.suite, next_secret);
-        Self {
-            suite: self.suite,
-            key: updated.key,
-            iv: updated.iv,
-            hp_key: self.hp_key.clone_secret(),
-        }
+        let (key, iv) = Self::derive_packet_key_and_iv(self.suite, next_secret);
+        Self { suite: self.suite, key, iv, hp_key: self.hp_key.clone_secret() }
     }
 
     /// Compute the 5-byte QUIC header protection mask from a 16-byte ciphertext sample
