@@ -1584,6 +1584,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-qtt"
+version = "0.0.0"
+
+[[package]]
 name = "blaze-query"
 version = "0.0.0"
 
