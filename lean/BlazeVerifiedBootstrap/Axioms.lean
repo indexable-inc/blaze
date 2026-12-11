@@ -1,12 +1,15 @@
 import BlazeVerifiedBootstrap.MiniBlaze
 import BlazeVerifiedBootstrap.RefCompiler
 import BlazeVerifiedBootstrap.ProofKernel
+import BlazeVerifiedBootstrap.QttErasure
+import BlazeVerifiedBootstrap.MultiFunc
+import BlazeVerifiedBootstrap.BinFormat
 
 /-!
 # BlazeVerifiedBootstrap.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel}`.
+`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -58,3 +61,45 @@ cd lean && lake env lean BlazeVerifiedBootstrap/Axioms.lean
 #print axioms BlazeVerifiedBootstrap.ProofKernel.checkCert_sound
 #print axioms BlazeVerifiedBootstrap.ProofKernel.blaze_opt_rewrite_cert_valid
 #print axioms BlazeVerifiedBootstrap.ProofKernel.blaze_opt_rewrite_bv64_sound
+
+-- Quantitative Type Theory (`{0, 1, ω}`) ghost erasure & exact-once linear safety
+#print axioms BlazeVerifiedBootstrap.QttErasure.Qty.left_distrib
+#print axioms BlazeVerifiedBootstrap.QttErasure.Qty.fromNat_add
+#print axioms BlazeVerifiedBootstrap.QttErasure.Qty.fromNat_mul
+#print axioms BlazeVerifiedBootstrap.QttErasure.eraseGhost_stmt_preserves_semantics
+#print axioms BlazeVerifiedBootstrap.QttErasure.eraseGhost_preserves_semantics
+#print axioms BlazeVerifiedBootstrap.QttErasure.eraseGhost_zero_instructions
+#print axioms BlazeVerifiedBootstrap.QttErasure.eraseGhost_compileToWords_preserves_semantics
+#print axioms BlazeVerifiedBootstrap.QttErasure.qtt_linear_exact_once
+#print axioms BlazeVerifiedBootstrap.QttErasure.qtt_linear_func_exact_once
+#print axioms BlazeVerifiedBootstrap.QttErasure.qtt_ghost_zero_runtime_uses
+#print axioms BlazeVerifiedBootstrap.QttErasure.qttLinearWithProofProg_wellTyped
+#print axioms BlazeVerifiedBootstrap.QttErasure.qttLinearWithProofProg_sfi_verified
+#print axioms BlazeVerifiedBootstrap.QttErasure.qttLinearWithProofProg_aarch64_e2e_then
+
+-- Multi-function AAPCS64 calls, recursion & tagged algebraic structs/enums
+#print axioms BlazeVerifiedBootstrap.MultiFunc.evalMStmt_deterministic
+#print axioms BlazeVerifiedBootstrap.MultiFunc.evalMProg_deterministic
+#print axioms BlazeVerifiedBootstrap.MultiFunc.compileMExpr_straightLine
+#print axioms BlazeVerifiedBootstrap.MultiFunc.compileMExpr_correct
+#print axioms BlazeVerifiedBootstrap.MultiFunc.compileMultiFunc_preserves_semantics
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progRecFact_compiles
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progRecFib_compiles
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progTaggedEnum_compiles
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progRecFact_aarch64_e2e_5
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progRecFib_aarch64_e2e_7
+#print axioms BlazeVerifiedBootstrap.MultiFunc.progTaggedEnum_aarch64_e2e_6_7
+
+-- Verified ELF64 / Mach-O AArch64 executable binary framing & full-chain composition
+#print axioms BlazeVerifiedBootstrap.BinFormat.decodeWord32LE_encodeWord32LE
+#print axioms BlazeVerifiedBootstrap.BinFormat.decodeWordsLE_encodeWordsLE
+#print axioms BlazeVerifiedBootstrap.BinFormat.emitElf64_header_valid
+#print axioms BlazeVerifiedBootstrap.BinFormat.emitElf64_decodes_exact_code
+#print axioms BlazeVerifiedBootstrap.BinFormat.emitMacho64_header_valid
+#print axioms BlazeVerifiedBootstrap.BinFormat.emitMacho64_decodes_exact_code
+#print axioms BlazeVerifiedBootstrap.BinFormat.qtt_to_elf64_end_to_end
+#print axioms BlazeVerifiedBootstrap.BinFormat.multiFunc_to_elf64_end_to_end
+#print axioms BlazeVerifiedBootstrap.BinFormat.recFactElf64_decodes
+#print axioms BlazeVerifiedBootstrap.BinFormat.recFibElf64_decodes
+#print axioms BlazeVerifiedBootstrap.BinFormat.qttLinearElf64_decodes
+#print axioms BlazeVerifiedBootstrap.BinFormat.recFactMacho64_decodes
