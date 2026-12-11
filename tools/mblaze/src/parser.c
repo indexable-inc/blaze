@@ -12,6 +12,7 @@ typedef struct MbParser {
     uint32_t pending_gt;
     uint32_t pending_lt;
     uint32_t mod_depth;
+    bool from_path_attr;
     MbMacroEnv *macro_env;
     FILE *err_out;
     bool had_error;
@@ -306,6 +307,7 @@ static MbPat *alloc_pat(MbParser *p, MbPatKind kind, MbSpan span) {
 
 static MbType *parse_type(MbParser *p);
 static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit);
+static MbExpr *parse_expr_rhs(MbParser *p, MbExpr *lhs, int min_prec, bool allow_struct_lit);
 static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit);
 static bool parse_arg_list(MbParser *p, MbExpr ***out_args, size_t *out_count);
 static MbExpr *parse_block(MbParser *p);
@@ -2287,6 +2289,9 @@ static MbExpr *parse_match_expr(MbParser *p) {
                     }
                 }
             }
+            if (arm.body != NULL && (!expr_ends_with_block(arm.body) || p_at(p, MB_TOK_KW_AS))) {
+                arm.body = parse_expr_rhs(p, arm.body, 1, true);
+            }
         } else {
             arm.body = parse_expr(p, 1, true);
         }
@@ -3380,12 +3385,7 @@ static int binop_info(MbTokKind kind, MbBinOp *out_op, bool *out_right_assoc) {
     }
 }
 
-static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit) {
-    MbExpr *lhs = parse_unary(p, allow_struct_lit);
-    if (lhs == NULL) {
-        return NULL;
-    }
-
+static MbExpr *parse_expr_rhs(MbParser *p, MbExpr *lhs, int min_prec, bool allow_struct_lit) {
     for (;;) {
         if ((p_at(p, MB_TOK_DOTDOT) || p_at(p, MB_TOK_DOTDOTEQ)) && 2 >= min_prec) {
             MbSpan sp = p_cur(p)->span;
@@ -3451,6 +3451,14 @@ static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit) {
         }
     }
     return lhs;
+}
+
+static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit) {
+    MbExpr *lhs = parse_unary(p, allow_struct_lit);
+    if (lhs == NULL) {
+        return NULL;
+    }
+    return parse_expr_rhs(p, lhs, min_prec, allow_struct_lit);
 }
 
 static MbExpr *parse_block(MbParser *p) {
@@ -5172,6 +5180,8 @@ static bool load_external_mod(
     bool is_root_stem = (stem_len == 4u && memcmp(base_name, "main", 4u) == 0) ||
                         (stem_len == 3u && memcmp(base_name, "lib", 3u) == 0) ||
                         (stem_len == 3u && memcmp(base_name, "mod", 3u) == 0);
+    bool is_dir_mod = (p->mod_depth == 0u) || p->from_path_attr || is_root_stem || (stem_len == 0u);
+    bool loaded_from_custom_path = false;
     const char *exts[2];
     size_t attempt;
     char *loaded_path = NULL;
@@ -5184,32 +5194,53 @@ static bool load_external_mod(
     }
 
     if (custom_path.len > 0u) {
-        MbStrBuf path_sb;
-        mb_strbuf_init(&path_sb);
-        if (custom_path.ptr[0] != '/' && dir_len > 0u) {
-            MbStr dir_s;
-            dir_s.ptr = cur_file;
-            dir_s.len = dir_len;
-            mb_strbuf_push_str(&path_sb, dir_s);
-            mb_strbuf_push_char(&path_sb, '/');
+        size_t cp_attempt;
+        for (cp_attempt = 0u; loaded_path == NULL && cp_attempt < 2u; cp_attempt += 1u) {
+            bool use_stem_dir = (cp_attempt == 1u);
+            MbStrBuf path_sb;
+            if (use_stem_dir && (custom_path.ptr[0] == '/' || is_dir_mod)) {
+                continue;
+            }
+            mb_strbuf_init(&path_sb);
+            if (custom_path.ptr[0] != '/' && dir_len > 0u) {
+                MbStr dir_s;
+                dir_s.ptr = cur_file;
+                dir_s.len = dir_len;
+                mb_strbuf_push_str(&path_sb, dir_s);
+                mb_strbuf_push_char(&path_sb, '/');
+            }
+            if (use_stem_dir) {
+                MbStr stem_s;
+                stem_s.ptr = base_name;
+                stem_s.len = stem_len;
+                mb_strbuf_push_str(&path_sb, stem_s);
+                mb_strbuf_push_char(&path_sb, '/');
+            }
+            mb_strbuf_push_str(&path_sb, custom_path);
+            if (load_file_to_arena(p->arena, path_sb.data, &src, &src_len)) {
+                loaded_path = mb_arena_strdup(p->arena, mb_strbuf_as_str(&path_sb));
+                loaded_from_custom_path = true;
+            }
+            mb_strbuf_free(&path_sb);
         }
-        mb_strbuf_push_str(&path_sb, custom_path);
-        if (load_file_to_arena(p->arena, path_sb.data, &src, &src_len)) {
-            loaded_path = mb_arena_strdup(p->arena, mb_strbuf_as_str(&path_sb));
+        if (loaded_path == NULL) {
+            p_error(p, sp, "cannot locate external module file specified by #[path]");
+            return false;
         }
-        mb_strbuf_free(&path_sb);
     }
 
     exts[0] = ".rs";
     exts[1] = "/mod.rs";
 
-    for (attempt = 0u; loaded_path == NULL && attempt < 4u; attempt += 1u) {
-        bool use_stem_dir = (attempt >= 2u);
-        const char *suffix = exts[attempt % 2u];
+    /* Rust 2018+ module file resolution:
+     * - Crate roots (`mod_depth == 0`), `lib.rs`, `main.rs`, `mod.rs`, and `#[path]` files
+     *   resolve `mod m;` strictly in `<dir>/<m>.rs` and `<dir>/<m>/mod.rs`.
+     * - Non-root, non-`mod.rs` files `<dir>/<stem>.rs` resolve `mod m;` strictly in
+     *   `<dir>/<stem>/<m>.rs` and `<dir>/<stem>/<m>/mod.rs` (never sibling `<dir>/<m>.rs`). */
+    for (attempt = 0u; loaded_path == NULL && attempt < 2u; attempt += 1u) {
+        bool use_stem_dir = !is_dir_mod;
+        const char *suffix = exts[attempt];
         MbStrBuf path_sb;
-        if (use_stem_dir && (is_root_stem || stem_len == 0u)) {
-            continue;
-        }
         mb_strbuf_init(&path_sb);
         if (dir_len > 0u) {
             MbStr dir_s;
@@ -5265,6 +5296,7 @@ static bool load_external_mod(
         sub_p.tokens = sub_toks.items;
         sub_p.token_count = sub_toks.len;
         sub_p.mod_depth = p->mod_depth + 1u;
+        sub_p.from_path_attr = loaded_from_custom_path;
         sub_p.macro_env = p->macro_env;
         sub_p.err_out = p->err_out;
         if (!skip_inner_attrs(&sub_p) ||
