@@ -4588,8 +4588,19 @@ static bool push_call_generic_scope(
         if (param->is_const) {
             MbConstVal val;
             if (arg->kind == MB_TY_CONST_VAL) {
-                val = arg->const_is_bool ? mb_cval_bool(arg->array_len != 0u) :
-                      mb_cval_u64(arg->array_len, MB_PRIM_NONE);
+                if (arg->array_len_expr != NULL) {
+                    MbFlow flow = {0};
+                    if (!eval_expr_flow(env, arg->array_len_expr, MB_PRIM_NONE, &val, &flow)) {
+                        return false;
+                    }
+                    if (flow.kind != MB_FLOW_NONE) {
+                        ce_set_err(env, MB_CERR_INVALID_FLOW, span, "control flow in const generic argument");
+                        return false;
+                    }
+                } else {
+                    val = arg->const_is_bool ? mb_cval_bool(arg->array_len != 0u) :
+                          mb_cval_u64(arg->array_len, MB_PRIM_NONE);
+                }
             } else if (arg->kind == MB_TY_NAMED || arg->kind == MB_TY_TYPE_PARAM) {
                 MbExpr ident = {0};
                 MbFlow flow = {0};

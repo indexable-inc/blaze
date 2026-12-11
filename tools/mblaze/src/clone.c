@@ -112,6 +112,14 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             mb_mangle_type_into(sb, ty->inner);
             mb_strbuf_push_cstr(sb, "__");
             mb_strbuf_push_str(sb, ty->name);
+            if (ty->projection_trait_arg_count > 0u) {
+                mb_strbuf_push_cstr(sb, "__trait_args");
+                mb_strbuf_push_u64(sb, (uint64_t)ty->projection_trait_arg_count);
+                for (i = 0u; i < ty->projection_trait_arg_count; i += 1u) {
+                    mb_strbuf_push_cstr(sb, "__");
+                    mb_mangle_type_into(sb, ty->projection_trait_args[i]);
+                }
+            }
             return;
         case MB_TY_IMPL_TRAIT:
             mb_strbuf_push_cstr(sb, "impl_");
@@ -150,6 +158,15 @@ MbStr mb_mangle_inst_name(MbArena *arena, MbStr base, MbType *const *args, size_
 }
 
 static MbStr *clone_segs_subst(MbArena *arena, const MbStr *segs, size_t count, const MbSubst *s);
+
+static MbType **clone_type_args(MbArena *arena, MbType *const *args, size_t count, const MbSubst *s) {
+    MbType **out = (MbType **)mb_arena_alloc_array(arena, count, sizeof(MbType *), 8u);
+    size_t i;
+    for (i = 0u; i < count; i += 1u) {
+        out[i] = mb_clone_type_subst(arena, args[i], s);
+    }
+    return out;
+}
 
 MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) {
     MbType *out;
@@ -195,6 +212,31 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         }
     }
 
+    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count >= 2u) {
+        const MbType *rep = subst_lookup(s, ty->path_segs[0]);
+        if (rep != NULL) {
+            out = mb_clone_type_subst(arena, rep, NULL);
+            for (i = 1u; i < ty->path_seg_count; i += 1u) {
+                MbType *proj = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
+                *proj = (MbType){
+                    .kind = MB_TY_ASSOC_PROJ,
+                    .span = ty->span,
+                    .name = ty->path_segs[i],
+                    .inner = out,
+                    .resolved_sym_idx = -1,
+                    .closure_id = -1,
+                    .dyn_trait_idx = -1
+                };
+                out = proj;
+            }
+            if (ty->type_arg_count > 0u) {
+                out->type_args = clone_type_args(arena, ty->type_args, ty->type_arg_count, s);
+                out->type_arg_count = ty->type_arg_count;
+            }
+            return out;
+        }
+    }
+
     if ((ty->kind == MB_TY_TYPE_PARAM) ||
         (ty->kind == MB_TY_IMPL_TRAIT) ||
         (ty->kind == MB_TY_NAMED && ty->path_seg_count <= 1u && ty->type_arg_count == 0u)) {
@@ -214,17 +256,10 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         out->path_segs = clone_segs_subst(arena, ty->path_segs, ty->path_seg_count, s);
     }
     if (ty->type_arg_count > 0u) {
-        out->type_args = (MbType **)mb_arena_alloc_array(arena, ty->type_arg_count, sizeof(MbType *), 8u);
-        for (i = 0u; i < ty->type_arg_count; i += 1u) {
-            out->type_args[i] = mb_clone_type_subst(arena, ty->type_args[i], s);
-        }
+        out->type_args = clone_type_args(arena, ty->type_args, ty->type_arg_count, s);
     }
     if (ty->projection_trait_arg_count > 0u) {
-        size_t count = ty->projection_trait_arg_count;
-        out->projection_trait_args = (MbType **)mb_arena_alloc_array(arena, count, sizeof(MbType *), 8u);
-        for (i = 0u; i < count; i += 1u) {
-            out->projection_trait_args[i] = mb_clone_type_subst(arena, ty->projection_trait_args[i], s);
-        }
+        out->projection_trait_args = clone_type_args(arena, ty->projection_trait_args, ty->projection_trait_arg_count, s);
     }
     if (ty->inner != NULL) {
         out->inner = mb_clone_type_subst(arena, ty->inner, s);
