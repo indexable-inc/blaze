@@ -689,7 +689,7 @@ impl<'b> ImageView<'b> {
         }
         let flags = read_u32(bytes, 12);
         let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
-        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0
+        if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags | blaze_launch::BUNDLE_HOT_IMAGE_FLAG) != 0
             || flags & bundle_flags == bundle_flags
         {
             return Err(BootImageError::BadFlags { found: flags });
@@ -2514,9 +2514,18 @@ pub(crate) fn set_bundle_entry_form(bytes: &mut [u8], form: EntryForm) {
         EntryForm::Hosted => blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG,
         EntryForm::Unit | EntryForm::Comptime => 0,
     };
+    set_bundle_image_flag(bytes, entry_flag);
+}
+
+/// Mark a newly built image as a hot bundle before hashing the outer archive.
+pub(crate) fn set_bundle_hot_flag(bytes: &mut [u8]) {
+    set_bundle_image_flag(bytes, blaze_launch::BUNDLE_HOT_IMAGE_FLAG);
+}
+
+fn set_bundle_image_flag(bytes: &mut [u8], flag: u32) {
     // The flags precede the image's content digest range and are covered by
     // the outer bundle digest.
-    let flags = read_u32(bytes, 12) | entry_flag;
+    let flags = read_u32(bytes, 12) | flag;
     bytes[12..16].copy_from_slice(&flags.to_le_bytes());
 }
 

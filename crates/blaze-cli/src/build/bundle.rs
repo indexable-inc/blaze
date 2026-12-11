@@ -1,4 +1,4 @@
-//! Assemble a closed JIT boot image from the same records as `--compile-all`.
+//! Assemble a standalone boot image from all or hot-only JIT records.
 
 use blaze_code::record::{Space, Symbol};
 use blaze_ladder::body_ids::RowKind;
@@ -23,6 +23,8 @@ use crate::CliError;
 use super::error::{ExportCliError, box_err};
 use super::walk::WalkState;
 use super::walk_cache::RowOutcome;
+
+pub(super) const TLS_SPECIALS: [Special<'static>; 2] = [Special::Getter, Special::Ender];
 
 fn refused(why: impl blaze_text::Show, frame: &Frame, heap: &'static Heap) -> CliError {
     let text = blaze_text::text_in(frame, |out| out.str("JIT bundle: ").show(&why));
@@ -50,7 +52,7 @@ fn native_archive_name<'f>(hex: &str, platform: Platform, frame: &'f Frame) -> b
     blaze_text::text_in(frame, |out| out.str("lib").str(hex).str(ext))
 }
 
-#[expect(clippy::too_many_arguments, reason = "assembles closed BZBI01 boot image plus optional embedded BNL2 native library into BZBA01")]
+#[expect(clippy::too_many_arguments, reason = "assembles a BZBI01 boot image plus optional embedded BNL2 native library into BZBA01")]
 pub(super) fn boot_image<D: blaze_core::Driver>(
     cx: &Cx,
     native_ask: &NativeAsk<'_>,
@@ -58,6 +60,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     native_send: Option<NativeSend<'_>>,
     state: &WalkState<'_, '_, '_, D>,
     roots: &Roots<'_>,
+    bundle_scope: super::BundleScope,
     builder: &Builder,
     names: NamesRecords<'_>,
     frame: &Frame,
@@ -74,6 +77,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     );
     let alloc = heap.alloc();
     let mut records = Vec::new_in(alloc);
+    let mut skipped = Vec::new_in(alloc);
     let mut datums = Vec::new_in(alloc);
     let mut special_store = HomeCodeStore::new(state.lent);
     let mut specials = Vec::new_in(alloc);
@@ -82,14 +86,33 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut has_tls = false;
     for (row, outcome) in state.outcomes.iter().enumerate() {
         let symbol = state.walk.symbol(row);
+        let kind = state.walk.kind(row);
         let entry = match outcome {
             RowOutcome::Keyed(key) => read_entry(&state.codes, *key, symbol, frame, heap)?,
             RowOutcome::Unkeyed(bytes) => bytes.as_slice(),
-            _ => return Err(refused(blaze_text::show_with(|out| _ = out.str("no executable record for ").hex_bytes(&symbol.0)), frame, heap)),
+            RowOutcome::SkippedColdLazy => match (bundle_scope, kind) {
+                (super::BundleScope::Hot, RowKind::Instance) => {
+                    skipped.push(symbol.0);
+                    continue;
+                }
+                (super::BundleScope::All, RowKind::Instance | RowKind::Static | RowKind::ThreadLocal)
+                | (super::BundleScope::Hot, RowKind::Static | RowKind::ThreadLocal) => {
+                    return Err(refused(blaze_text::show_with(|out| _ = out.str("unexpected cold skip for ").hex_bytes(&symbol.0)), frame, heap));
+                }
+            },
+            RowOutcome::LirStub { .. }
+            | RowOutcome::LirStubKeyed(_)
+            | RowOutcome::Lto { .. }
+            | RowOutcome::LtoCached(_)
+            | RowOutcome::UnbuiltStub(_)
+            | RowOutcome::DeadStripped
+            | RowOutcome::Failed => {
+                return Err(refused(blaze_text::show_with(|out| _ = out.str("no executable record for ").hex_bytes(&symbol.0)), frame, heap));
+            }
         };
         let malformed = |why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap);
         let record = statics::entry_record(entry).map_err(malformed)?;
-        match state.walk.kind(row) {
+        match kind {
             RowKind::Instance => {
                 let view = blaze_tier::record::read(record)
                     .map_err(|why| refused(blaze_text::show_with(|out| _ = out.str("decoding ").hex_bytes(&symbol.0).str(": ").put_display(&why)), frame, heap))?;
@@ -100,7 +123,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                 records.push((symbol, record));
             }
             RowKind::Static | RowKind::ThreadLocal => {
-                has_tls |= state.walk.kind(row) == RowKind::ThreadLocal;
+                has_tls |= kind == RowKind::ThreadLocal;
                 datums.push(DatumInput { symbol: symbol.0, bytes: record });
             }
         }
@@ -113,7 +136,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
         specials.push(Special::Shim(shim));
     }
     if has_tls {
-        specials.extend_from_slice(&[Special::Getter, Special::Ender]);
+        specials.extend_from_slice(&TLS_SPECIALS);
     }
     let mut made = Vec::new_in(alloc);
     for special in specials.iter().copied() {
@@ -157,9 +180,28 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let mut boot_bytes = Vec::new_in(alloc);
     build_image(head, groups.as_slice(), geometry, false, alloc, &mut boot_bytes).map_err(image_error)?;
     crate::boot_image::set_bundle_entry_form(&mut boot_bytes, roots.form);
+    match bundle_scope {
+        super::BundleScope::All => {}
+        super::BundleScope::Hot => crate::boot_image::set_bundle_hot_flag(&mut boot_bytes),
+    }
     let image = ImageView::read(boot_bytes.as_slice()).map_err(image_error)?;
-    for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
-        if slot.code_off == NONE_U32 {
+    skipped.as_mut_slice().sort_unstable();
+    for i in 0..image.slot_count() {
+        let slot = image.slot(i);
+        if slot.code_off != NONE_U32 {
+            continue;
+        }
+        let permitted = match bundle_scope {
+            super::BundleScope::All => false,
+            super::BundleScope::Hot => {
+                i != 0
+                    && i != image.header.personality_slot as usize
+                    && i != image.header.tls_ender_slot as usize
+                    && slot.symbol != getter.0
+                    && skipped.as_slice().binary_search(&slot.symbol).is_ok()
+            }
+        };
+        if !permitted {
             return Err(refused(blaze_text::show_with(|out| _ = out.str("unplaced BZBI01 slot ").hex_bytes(&slot.symbol)), frame, heap));
         }
     }
@@ -170,7 +212,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
             found.resize(send.words.len(), false);
             for slot in (0..image.slot_count()).map(|i| image.slot(i)) {
                 for (wi, word) in send.words.iter().enumerate() {
-                    if slot.symbol == word.0 {
+                    if slot.code_off != NONE_U32 && slot.symbol == word.0 {
                         found[wi] = true;
                     }
                 }
@@ -182,7 +224,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                             _ = out
                                 .str("native library export word ")
                                 .hex_bytes(&send.words[wi].0)
-                                .str(" missing from BZBI01");
+                                .str(" has no placed body in BZBI01");
                         }),
                         frame,
                         heap,

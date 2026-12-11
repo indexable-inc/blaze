@@ -609,6 +609,131 @@ pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
 }
 
 #[test]
+fn build_and_run_hot_bundle() {
+    use blaze_launch::{BUNDLE_HOT_IMAGE_FLAG, STUB_SLOT_MAGIC, STUB_SLOT_PATCHED, STUB_SLOT_SIZE, STUB_SLOT_UNPATCHED_HEADER};
+
+    let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
+    let base = fresh_home("build_jit_bundle_hot", true);
+    let dir = base.join("checkout");
+    let home = base.join("home");
+    copy_file(&ladder.join("Cargo.toml"), &dir.join("Cargo.toml"));
+    write_file(
+        &dir.join("src/main.rs"),
+        r#"#![feature(no_core, lang_items)]
+#![no_core]
+#![no_main]
+
+#[lang = "sized"]
+trait Sized {}
+
+#[lang = "copy"]
+trait Copy {}
+
+unsafe extern "C" {
+    fn write(fd: i32, buf: *const u8, len: usize) -> isize;
+}
+
+#[inline(never)]
+fn cold() -> i32 {
+    unsafe { write(1, b"cold\n" as *const u8, 5); }
+    42
+}
+
+#[inline(never)]
+fn second() -> i32 { cold() }
+
+#[inline(never)]
+fn first() -> i32 { second() }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
+    match argc {
+        1 => {
+            unsafe { write(1, b"hot\n" as *const u8, 4); }
+            0
+        }
+        _ => first(),
+    }
+}
+"#,
+    );
+
+    let isolated = base.join("isolated");
+    let executable = isolated.join("hello");
+    ensure_parent(&executable);
+    let mut build = blaze_cmd(&dir, &home);
+    build.args(["build", "--bundle=hot", "--stats", "-o"]).arg(&executable);
+    let built = run_with_deadline(build, "blaze build --bundle=hot", secs(120));
+    assert_eq!(built.status.code(), Some(0), "stderr: {}", utf8(&built.stderr));
+    assert!(!utf8(&built.stderr).contains("mode=jit-exec"));
+
+    let file = std::fs::read(&executable).expect("read bundled executable");
+    let trailer = blaze_export::bundle::locate(file.len() as u64, true, |offset, out| {
+        let at = offset as usize;
+        let src = file.get(at..at + out.len()).ok_or("read past executable")?;
+        out.copy_from_slice(src);
+        Ok::<(), &str>(())
+    })
+    .ok()
+    .flatten()
+    .expect("locate BZBUNDL1 trailer");
+    let payload_start = trailer.payload_offset as usize;
+    let payload = &file[payload_start..payload_start + trailer.payload_len as usize];
+    assert!(trailer.verify(payload).is_ok(), "verify BZBUNDL1 payload");
+    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(payload).expect("decode BZBA01");
+    let image = archive.boot_image();
+    assert_eq!(image[..8], blaze_launch::WARM_BOOT_IMAGE_MAGIC);
+    assert_eq!(image[16..48], blaze_blake3::hash(&image[48..]));
+    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("BZBI01 word"));
+    assert_ne!(word(image, 12) & BUNDLE_HOT_IMAGE_FLAG, 0);
+
+    // BZBI01 places slot rows after the 16-byte-padded area and data slabs.
+    let slot_start = 224 + (word(image, 108) as usize).next_multiple_of(16) + (word(image, 116) as usize).next_multiple_of(16);
+    let slot_count = word(image, 124) as usize;
+    let slots = &image[slot_start..slot_start + slot_count * 88];
+    assert_eq!(slots[..32], image[48..80], "entry symbol must occupy slot 0");
+    assert_ne!(word(slots, 64), u32::MAX, "entry slot must be placed");
+    let mut cold_slots = slots.chunks_exact(88).filter(|row| word(row, 64) == u32::MAX);
+    let cold_symbol: &[u8; 32] = cold_slots.next().expect("cold slot")[..32].try_into().expect("cold symbol");
+    assert!(cold_slots.next().is_none(), "fixture has exactly one function beyond the fallback entry spine");
+
+    let launcher = &file[..payload_start];
+    assert!(launcher.windows(32).enumerate().any(|(at, header)| {
+        header == STUB_SLOT_UNPATCHED_HEADER
+            && launcher.get(at + 32..at + STUB_SLOT_SIZE).is_some_and(|rest| rest.iter().all(|&b| b == 0))
+    }), "launcher must retain its unpatched stub slot");
+    assert!(!launcher.windows(32).any(|header| {
+        &header[..16] == STUB_SLOT_MAGIC && &header[16..] == STUB_SLOT_PATCHED
+    }), "launcher must carry no patched stub slot");
+
+    cleanup(&dir);
+    cleanup(&home);
+    let command = || {
+        let mut run = standalone_cmd(&executable, "standalone hot bundle");
+        run.current_dir(&isolated)
+            .env("HOME", &isolated)
+            .env("PATH", "")
+            .env(blaze_paths::env_vars::BLAZE_HOME, &isolated)
+            .env("BLAZE_VERIFY_BUNDLE", "1");
+        run
+    };
+    let hot = run_with_deadline(command(), "standalone hot bundle / hot path", secs(15));
+    assert_eq!(hot.status.code(), Some(0), "stderr: {}", utf8(&hot.stderr));
+    assert_eq!(hot.stdout, b"hot\n");
+
+    let mut call_cold = command();
+    call_cold.arg("cold");
+    let cold = run_with_deadline(call_cold, "standalone hot bundle / cold path", secs(15));
+    assert_eq!(cold.status.code(), Some(127), "stderr: {}", utf8(&cold.stderr));
+    assert!(cold.stdout.is_empty());
+    let symbol_hex = blaze_hex::encode_array::<32, 64>(cold_symbol);
+    let diagnostic = format!("blaze: hot bundle called unbundled function {}; rebuild with --bundle=all", utf8(&symbol_hex));
+    assert!(utf8(&cold.stderr).lines().any(|line| line == diagnostic), "stderr: {}", utf8(&cold.stderr));
+    assert!(!isolated.join(blaze_paths::home::names::STORE).exists());
+    cleanup(&base);
+}
+
+#[test]
 fn build_default_jit_compile_all_walks_without_aot_link_and_runs_launcher() {
     let ladder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/ladder/3-hello");
     let base = fresh_home("build_jit_compile_all", true);

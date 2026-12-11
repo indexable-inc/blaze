@@ -188,7 +188,7 @@ struct ExportWalkHost<'h, 'a, 'f, 'n, 'c, 'i, 'l, D: blaze_core::Driver> {
     pgo_hot_hits: &'h mut usize,
     fast_dev_bodies: &'h mut usize,
     balanced_bodies: &'h mut usize,
-    hot_filter: Option<&'h super::bundle_hot::HotBundlePolicy>,
+    hot_filter: Option<&'h super::bundle_hot::HotBundleWalkPolicy<'h>>,
     hot_crate_names: Option<Map<[u8; 8], &'h str, FixedState, Alloc<'static>>>,
     row_depths: &'h mut Vec<u32, SharedAlloc<'static>>,
     failure_policy: FailurePolicy,
@@ -217,7 +217,7 @@ fn propagate_row_depths(
 
 #[expect(clippy::too_many_arguments, reason = "hot-bundle classifier takes policy, crate map, depth table, row metadata, and counters")]
 fn admit_hot_row(
-    policy: &super::bundle_hot::HotBundlePolicy,
+    policy: &super::bundle_hot::HotBundleWalkPolicy<'_>,
     crate_names: Option<&Map<[u8; 8], &str, FixedState, Alloc<'static>>>,
     row_depths: &[u32],
     row: usize,
@@ -238,6 +238,7 @@ fn admit_hot_row(
         map.get(&prefix).copied()
     });
     match policy.classify_row(symbol.0, krate, depth, row < root_count, kind, *hot_selected) {
+        super::bundle_hot::HotRowDecision::AdmitData => true,
         super::bundle_hot::HotRowDecision::CompileHot { reason, opt_tier } => {
             *hot_selected = hot_selected.saturating_add(1);
             if reason == super::bundle_hot::HotReason::PgoHot {
@@ -1322,7 +1323,7 @@ pub(super) fn walk_remaining_parallel<'a, 'f, 'p, 'n, D: blaze_core::Driver>(
     pgo_hot_hits: &mut usize,
     fast_dev_bodies: &mut usize,
     balanced_bodies: &mut usize,
-    hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
+    hot_filter: Option<&super::bundle_hot::HotBundleWalkPolicy<'_>>,
     row_depths: &mut Vec<u32, SharedAlloc<'static>>,
     failure_policy: FailurePolicy,
     failures: &WalkFailureCollector,
@@ -1526,7 +1527,7 @@ pub(super) struct WalkInputs<'r, 'f, 'p, 'n, 's> {
     pub(super) export_verified_id: blaze_ids::ContentId,
     pub(super) lto_producer_digest: [u8; 32],
     pub(super) walk_lto_capture: Option<(ExportLtoMachine, LtoProducerId, EmitMode)>,
-    pub(super) hot_filter: Option<&'r super::bundle_hot::HotBundlePolicy>,
+    pub(super) hot_filter: Option<super::bundle_hot::HotBundleWalkPolicy<'r>>,
     pub(super) failure_policy: FailurePolicy,
     pub(super) phases: &'r Phases,
     pub(super) err: &'r Out,
@@ -1571,7 +1572,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
     if inputs.hot_filter.is_some() {
         row_depths.resize(state.walk.len(), 0);
     }
-    let hot_crate_names = inputs.hot_filter.map(|_| build_crate_name_map(inputs.list, inputs.heap.alloc()));
+    let hot_crate_names = inputs.hot_filter.as_ref().map(|_| build_crate_name_map(inputs.list, inputs.heap.alloc()));
     let failures = WalkFailureCollector::new_in(inputs.heap.shared());
     let walk_began = inputs.phases.now();
     let mut uncached_verifies = 0usize;
@@ -1628,7 +1629,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
                     &mut state.counts.pgo_hot_hits,
                     &mut state.counts.fast_dev_bodies,
                     &mut state.counts.balanced_bodies,
-                    inputs.hot_filter,
+                    inputs.hot_filter.as_ref(),
                     &mut row_depths,
                     inputs.failure_policy,
                     &failures,
@@ -1659,7 +1660,7 @@ pub(super) fn run_export_walk_phase<D: blaze_core::Driver>(
             let tabled = state.walk.tabled(row);
             let symbol = state.walk.symbol(row);
             let kind = state.walk.kind(row);
-            if let Some(policy) = inputs.hot_filter
+            if let Some(policy) = inputs.hot_filter.as_ref()
                 && !admit_hot_row(
                     policy,
                     hot_crate_names.as_ref(),

@@ -177,7 +177,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     jit_boot_shape: blaze_ids::ContentId,
     pgo_keys: &crate::pgo_store::PgoKeyBundle,
     budget: JitRootBudget<'_>,
-    image: Option<&mut AVec<'_, u8>>,
+    bundle: Option<(super::BundleScope, &mut AVec<'_, u8>)>,
     hot_filter: Option<&super::bundle_hot::HotBundlePolicy>,
     failure_policy: crate::code_pool::FailurePolicy,
     phases: &mut Phases,
@@ -342,7 +342,9 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             export_verified_id,
             lto_producer_digest: dev_producer_digest,
             walk_lto_capture: None,
-            hot_filter,
+            hot_filter: hot_filter.map(|policy| {
+                policy.for_walk(usize::from(roots.shim().is_some()) + super::bundle::TLS_SPECIALS.len())
+            }),
             failure_policy,
             phases,
             err: standing.err,
@@ -390,7 +392,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
     }
 
     end_procs(cx, &maker_procs, standing.err, "build")?;
-    if let Some(image) = image {
+    if let Some((scope, image)) = bundle {
         super::bundle::boot_image(
             cx,
             &standing.native,
@@ -398,6 +400,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
             native_send,
             &walk_state,
             &roots,
+            scope,
             &builder,
             names,
             frame,
@@ -880,7 +883,7 @@ pub(super) struct JitBuildSummary<'f> {
     pub(super) output: &'f str,
     bytes: u64,
     unchanged: bool,
-    bundled: bool,
+    bundle_scope: Option<super::BundleScope>,
     hot_bundle: Option<super::bundle_hot::HotBundleSummary>,
     has_pgo: bool,
     body_ids_ns: u64,
@@ -918,10 +921,8 @@ pub(super) fn build_jit_program<'f>(
     let erased = Erased::new(frame);
     let bump = erased.bump();
     let alloc = bump.alloc();
-    let bundle_all = bundle_scope == Some(super::BundleScope::All);
-    let bundle_hot = bundle_scope == Some(super::BundleScope::Hot);
     let parallel_walk = compile_all || bundle_scope.is_some();
-    let mut image = bundle_all.then(|| Vec::new_in(heap.alloc()));
+    let mut image = Vec::new_in(heap.alloc());
     let output_path: &'f str = match output_flag {
         Some(path) => frame.alloc_str(path),
         None => picked.bin,
@@ -1048,19 +1049,20 @@ pub(super) fn build_jit_program<'f>(
         };
         let pgo_bytes = merged_ext_pgo.as_deref().or(pgo_bytes_cas);
         let has_pgo = pgo_bytes.is_some();
-        let hot_policy = if bundle_hot {
-            let policy = super::bundle_hot::HotBundlePolicy::from_pgo_bytes(
-                pgo_bytes,
-                super::bundle_hot::HotBundleConfig::DEFAULT.with_fast_dev(fast_dev),
-                heap.alloc(),
-            )
-            .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?;
-            if let Some(notice) = policy.fallback_notice() {
-                standing.err.line(cx, notice)?;
+        let hot_policy = match bundle_scope {
+            Some(super::BundleScope::Hot) => {
+                let policy = super::bundle_hot::HotBundlePolicy::from_pgo_bytes(
+                    pgo_bytes,
+                    super::bundle_hot::HotBundleConfig::DEFAULT.with_fast_dev(fast_dev),
+                    heap.alloc(),
+                )
+                .map_err(|why| box_err(ExportCliError::Pgo(why), heap))?;
+                if let Some(notice) = policy.fallback_notice() {
+                    standing.err.line(cx, notice)?;
+                }
+                Some(policy)
             }
-            Some(policy)
-        } else {
-            None
+            Some(super::BundleScope::All) | None => None,
         };
         let pgo_candidates: AVec<'_, blaze_run::pgo_warmup::WarmupCandidate> = if !parallel_walk
             && let Some(bytes) = pgo_bytes
@@ -1176,9 +1178,10 @@ pub(super) fn build_jit_program<'f>(
         let mut stub_walk: Option<StubCheckWalkSummary> = None;
         let mut hot_bundle: Option<super::bundle_hot::HotBundleSummary> = None;
         let mut pgo_prewarm: Option<PgoPrewarmSummary> = None;
-        let _roots_committed: JitRootsCommitted = if parallel_walk
-            && let Some(ids) = walk_ids
-        {
+        let _roots_committed: JitRootsCommitted = if parallel_walk {
+            let Some(ids) = walk_ids else {
+                return Err(CliError::Usage("parallel build walk requires body IDs"));
+            };
             let (summary, committed) = run_parallel_stub_check_walk(
                 cx,
                 &mut standing,
@@ -1194,7 +1197,7 @@ pub(super) fn build_jit_program<'f>(
                 jit_boot_shape,
                 &pgo_keys,
                 root_budget,
-                image.as_mut(),
+                bundle_scope.map(|scope| (scope, &mut image)),
                 hot_policy.as_ref(),
                 failure_policy,
                 phases,
@@ -1218,8 +1221,8 @@ pub(super) fn build_jit_program<'f>(
                 standing.err.line(
                     cx,
                     format_args!(
-                        "bundle: scope=hot (compiling {} hot symbols [{} compiled, {} cached], skipping {} cold symbols -> lazy/tier0; pass --bundle=all for full standalone release)",
-                        hb.hot_selected, hb.hot_compiled, hb.hot_cached, hb.cold_skipped
+                        "bundle: scope=hot ({} hot functions, {} cold functions omitted, {} rows compiled, {} rows cached)",
+                        hb.hot_selected, hb.cold_skipped, hb.hot_compiled, hb.hot_cached
                     ),
                 )?;
                 hot_bundle = Some(hb);
@@ -1271,7 +1274,7 @@ pub(super) fn build_jit_program<'f>(
     // Overlap `blaze-launcher` binary discovery + geometry sidecar (or cold ~25 MB read + BLAKE3
     // hash + Mach-O code-signature inspect) concurrently across the entire front + native +
     // body_ids + walk/roots pipeline (`Max`, never `Sum`, Rule 100).
-    let (front_res, prefetched_launcher) = if !bundle_all && !cx.is_simulated()
+    let (front_res, prefetched_launcher) = if bundle_scope.is_none() && !cx.is_simulated()
         && cx.workers() > 1
         && let Some(home_for_launcher) = prefetch_store_home
     {
@@ -1300,193 +1303,198 @@ pub(super) fn build_jit_program<'f>(
         return Err(CliError::RunNames(run_names::RunNamesError::Trees { why }));
     }
     report_build_activity(watch, "building", picked.bin, None, 1, "jit launcher", 0);
-    let scope_kind = match standing.scope {
-        crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
-        crate::engine_check::CheckScope::Bin { .. } => crate::launcher_stub::JitScopeKind::Bin,
-        crate::engine_check::CheckScope::Test { .. } | crate::engine_check::CheckScope::Export { .. } => {
-            return Err(box_err(
-                ExportCliError::JitLauncher { shown: owned_str("unexpected check scope for a JIT executable", heap.alloc()) },
-                heap,
-            ));
+    let (bytes_written, unchanged) = match bundle_scope {
+        Some(super::BundleScope::All | super::BundleScope::Hot) => {
+            (super::bundle::publish(cx, fs, host, output_path, image.as_slice(), frame, heap)?, false)
         }
-    };
-    let checkout_abs = standing.place.served.root_text().ok_or_else(|| {
-        box_err(
-            ExportCliError::JitLauncher { shown: owned_str("checkout absolute path is unavailable for JIT executable", heap.alloc()) },
-            heap,
-        )
-    })?;
-    let store_home = standing.place.home.ok_or_else(|| {
-        box_err(
-            ExportCliError::JitLauncher { shown: owned_str("HOME is unset; JIT executable requires a store home path", heap.alloc()) },
-            heap,
-        )
-    })?;
-
-    let (bytes_written, unchanged) = if let Some(image) = image {
-        (super::bundle::publish(cx, fs, host, output_path, image.as_slice(), frame, heap)?, false)
-    } else if !cx.is_simulated() {
-        let prepared = match prefetched_launcher {
-            Some(res) => res.map_err(|err| err.into_cli_error(frame, heap))?,
-            None => prepare_jit_launcher_geometry(cx, fs, host, store_home, heap, frame)
-                .map_err(|err| err.into_cli_error(frame, heap))?,
-        };
-        let PrefetchedJitLauncher {
-            blaze_exe,
-            launcher_path,
-            geom,
-            cached_launcher_bytes,
-            pid,
-        } = prepared;
-
-        let manifest = crate::launcher_stub::JitBuildManifest {
-            blaze: String::from_str_in(blaze_exe.as_str(), alloc),
-            checkout: String::from_str_in(checkout_abs, alloc),
-            store_home: String::from_str_in(store_home, alloc),
-            cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
-            sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
-            cert: standing.root.0,
-            package: String::from_str_in(picked.package, alloc),
-            bin: String::from_str_in(picked.bin, alloc),
-            manifest: String::from_str_in(picked.manifest, alloc),
-            root: String::from_str_in(picked.root, alloc),
-            edition: String::from_str_in(picked.edition, alloc),
-            scope_kind,
-            reflect_patches: standing.reflect_patches,
-            toolchain: standing.toolchain.0,
-            pgo_key: pgo_key.0.0,
-            launcher_digest: geom.launcher_digest,
-        };
-        let mut manifest_text = String::new_in(alloc);
-        manifest.encode(&mut manifest_text);
-
-        // Fast unchanged check: stat + single 16 KiB `pread` at `geom.slot_off` (zero 25 MB read).
-        let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
-        let is_unchanged = crate::launcher_stub::read_slot_at(output_path, geom.slot_off, geom.size, &mut existing_slot)
-            .ok()
-            .is_some_and(|present| {
-                present && crate::launcher_stub::decode_patched_slot(&existing_slot) == Some(manifest_text.as_bytes())
-            });
-        if is_unchanged {
-            (geom.size, true)
-        } else {
-            ensure_output_parent_dir(cx, fs, output_path, heap)?;
-            match crate::launcher_stub::clone_and_patch_launcher(
-                launcher_path.as_str(),
-                output_path,
-                &geom,
-                manifest_text.as_bytes(),
-                pid,
-                alloc,
-            ) {
-                Ok(crate::launcher_stub::ClonePatchOutcome::ClonedFast | crate::launcher_stub::ClonePatchOutcome::CopiedFast) => {
-                    (geom.size, false)
-                }
-                Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
-                    // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
-                    let mut launcher_bytes: AVec<'_, u8> = match cached_launcher_bytes {
-                        Some(bytes) => {
-                            let mut copied = Vec::with_capacity_in(bytes.len(), alloc);
-                            copied.extend_from_slice(bytes.as_slice());
-                            copied
-                        }
-                        None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
-                            box_err(
-                                ExportCliError::JitLauncher {
-                                    shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                                },
-                                heap,
-                            )
-                        })?,
-                    };
-                    let slot_offset = geom.slot_off as usize;
-                    crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
-                        box_err(
-                            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
-                            heap,
-                        )
-                    })?;
-                    #[cfg(target_os = "macos")]
-                    crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
-                        box_err(
-                            ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
-                            heap,
-                        )
-                    })?;
-                    write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
-                    (launcher_bytes.len() as u64, false)
-                }
-                Err(why) => {
+        None => {
+            let scope_kind = match standing.scope {
+                crate::engine_check::CheckScope::Whole => crate::launcher_stub::JitScopeKind::Whole,
+                crate::engine_check::CheckScope::Bin { .. } => crate::launcher_stub::JitScopeKind::Bin,
+                crate::engine_check::CheckScope::Test { .. } | crate::engine_check::CheckScope::Export { .. } => {
                     return Err(box_err(
-                        ExportCliError::JitLauncher {
-                            shown: owned_fmt(format_args!("cloning/patching `{}` -> `{output_path}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                        },
+                        ExportCliError::JitLauncher { shown: owned_str("unexpected check scope for a JIT executable", heap.alloc()) },
                         heap,
                     ));
                 }
+            };
+            let checkout_abs = standing.place.served.root_text().ok_or_else(|| {
+                box_err(
+                    ExportCliError::JitLauncher { shown: owned_str("checkout absolute path is unavailable for JIT executable", heap.alloc()) },
+                    heap,
+                )
+            })?;
+            let store_home = standing.place.home.ok_or_else(|| {
+                box_err(
+                    ExportCliError::JitLauncher { shown: owned_str("HOME is unset; JIT executable requires a store home path", heap.alloc()) },
+                    heap,
+                )
+            })?;
+
+            if !cx.is_simulated() {
+                let prepared = match prefetched_launcher {
+                    Some(res) => res.map_err(|err| err.into_cli_error(frame, heap))?,
+                    None => prepare_jit_launcher_geometry(cx, fs, host, store_home, heap, frame)
+                        .map_err(|err| err.into_cli_error(frame, heap))?,
+                };
+                let PrefetchedJitLauncher {
+                    blaze_exe,
+                    launcher_path,
+                    geom,
+                    cached_launcher_bytes,
+                    pid,
+                } = prepared;
+
+                let manifest = crate::launcher_stub::JitBuildManifest {
+                    blaze: String::from_str_in(blaze_exe.as_str(), alloc),
+                    checkout: String::from_str_in(checkout_abs, alloc),
+                    store_home: String::from_str_in(store_home, alloc),
+                    cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+                    sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
+                    cert: standing.root.0,
+                    package: String::from_str_in(picked.package, alloc),
+                    bin: String::from_str_in(picked.bin, alloc),
+                    manifest: String::from_str_in(picked.manifest, alloc),
+                    root: String::from_str_in(picked.root, alloc),
+                    edition: String::from_str_in(picked.edition, alloc),
+                    scope_kind,
+                    reflect_patches: standing.reflect_patches,
+                    toolchain: standing.toolchain.0,
+                    pgo_key: pgo_key.0.0,
+                    launcher_digest: geom.launcher_digest,
+                };
+                let mut manifest_text = String::new_in(alloc);
+                manifest.encode(&mut manifest_text);
+
+                // Fast unchanged check: stat + single 16 KiB `pread` at `geom.slot_off` (zero 25 MB read).
+                let mut existing_slot = [0u8; crate::launcher_stub::STUB_SLOT_SIZE];
+                let is_unchanged = crate::launcher_stub::read_slot_at(output_path, geom.slot_off, geom.size, &mut existing_slot)
+                    .ok()
+                    .is_some_and(|present| {
+                        present && crate::launcher_stub::decode_patched_slot(&existing_slot) == Some(manifest_text.as_bytes())
+                    });
+                if is_unchanged {
+                    (geom.size, true)
+                } else {
+                    ensure_output_parent_dir(cx, fs, output_path, heap)?;
+                    match crate::launcher_stub::clone_and_patch_launcher(
+                        launcher_path.as_str(),
+                        output_path,
+                        &geom,
+                        manifest_text.as_bytes(),
+                        pid,
+                        alloc,
+                    ) {
+                        Ok(crate::launcher_stub::ClonePatchOutcome::ClonedFast | crate::launcher_stub::ClonePatchOutcome::CopiedFast) => {
+                            (geom.size, false)
+                        }
+                        Ok(crate::launcher_stub::ClonePatchOutcome::NeedsFullResign) => {
+                            // Non-1-blob Mach-O signature: full read + patch + full ad-hoc resign.
+                            let mut launcher_bytes: AVec<'_, u8> = match cached_launcher_bytes {
+                                Some(bytes) => {
+                                    let mut copied = Vec::with_capacity_in(bytes.len(), alloc);
+                                    copied.extend_from_slice(bytes.as_slice());
+                                    copied
+                                }
+                                None => crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
+                                    box_err(
+                                        ExportCliError::JitLauncher {
+                                            shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                                        },
+                                        heap,
+                                    )
+                                })?,
+                            };
+                            let slot_offset = geom.slot_off as usize;
+                            crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
+                                box_err(
+                                    ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
+                                    heap,
+                                )
+                            })?;
+                            #[cfg(target_os = "macos")]
+                            crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
+                                box_err(
+                                    ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
+                                    heap,
+                                )
+                            })?;
+                            write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
+                            (launcher_bytes.len() as u64, false)
+                        }
+                        Err(why) => {
+                            return Err(box_err(
+                                ExportCliError::JitLauncher {
+                                    shown: owned_fmt(format_args!("cloning/patching `{}` -> `{output_path}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                                },
+                                heap,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let blaze_exe = host.exe().map_err(|why| {
+                    box_err(
+                        ExportCliError::JitLauncher { shown: owned_fmt(format_args!("current blaze executable path unavailable: {why}"), frame, heap.alloc()) },
+                        heap,
+                    )
+                })?;
+                let launcher_path =
+                    crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
+                let mut launcher_bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
+                    box_err(
+                        ExportCliError::JitLauncher {
+                            shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                        },
+                        heap,
+                    )
+                })?;
+                let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, launcher_bytes.as_slice()).0;
+                let manifest = crate::launcher_stub::JitBuildManifest {
+                    blaze: String::from_str_in(&blaze_exe, alloc),
+                    checkout: String::from_str_in(checkout_abs, alloc),
+                    store_home: String::from_str_in(store_home, alloc),
+                    cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
+                    sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
+                    cert: standing.root.0,
+                    package: String::from_str_in(picked.package, alloc),
+                    bin: String::from_str_in(picked.bin, alloc),
+                    manifest: String::from_str_in(picked.manifest, alloc),
+                    root: String::from_str_in(picked.root, alloc),
+                    edition: String::from_str_in(picked.edition, alloc),
+                    scope_kind,
+                    reflect_patches: standing.reflect_patches,
+                    toolchain: standing.toolchain.0,
+                    pgo_key: pgo_key.0.0,
+                    launcher_digest,
+                };
+                let mut manifest_text = String::new_in(alloc);
+                manifest.encode(&mut manifest_text);
+                let slot_offset = crate::launcher_stub::find_stub_slot(launcher_bytes.as_slice()).map_err(|why| {
+                    box_err(
+                        ExportCliError::JitLauncher {
+                            shown: owned_fmt(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
+                        },
+                        heap,
+                    )
+                })?;
+                crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
+                    box_err(
+                        ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
+                        heap,
+                    )
+                })?;
+                #[cfg(target_os = "macos")]
+                crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
+                    box_err(
+                        ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
+                        heap,
+                    )
+                })?;
+                write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
+                (launcher_bytes.len() as u64, false)
             }
         }
-    } else {
-        let blaze_exe = host.exe().map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher { shown: owned_fmt(format_args!("current blaze executable path unavailable: {why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        let launcher_path =
-            crate::own_process::launcher_beside(&blaze_exe, frame).map_err(|why| box_err(ExportCliError::LauncherBeside(why), heap))?;
-        let mut launcher_bytes = crate::launcher_stub::read_file_bytes(launcher_path.as_str(), alloc).map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher {
-                    shown: owned_fmt(format_args!("reading `{}` failed: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
-        let launcher_digest = blaze_ids::ContentId::of(JIT_LAUNCHER_BINARY_DOMAIN, launcher_bytes.as_slice()).0;
-        let manifest = crate::launcher_stub::JitBuildManifest {
-            blaze: String::from_str_in(&blaze_exe, alloc),
-            checkout: String::from_str_in(checkout_abs, alloc),
-            store_home: String::from_str_in(store_home, alloc),
-            cargo_home: standing.place.cargo_home.map(|c| String::from_str_in(c, alloc)),
-            sdk_root: standing.place.sdk.ok().map(|sdk| String::from_str_in(sdk.folder(), alloc)),
-            cert: standing.root.0,
-            package: String::from_str_in(picked.package, alloc),
-            bin: String::from_str_in(picked.bin, alloc),
-            manifest: String::from_str_in(picked.manifest, alloc),
-            root: String::from_str_in(picked.root, alloc),
-            edition: String::from_str_in(picked.edition, alloc),
-            scope_kind,
-            reflect_patches: standing.reflect_patches,
-            toolchain: standing.toolchain.0,
-            pgo_key: pgo_key.0.0,
-            launcher_digest,
-        };
-        let mut manifest_text = String::new_in(alloc);
-        manifest.encode(&mut manifest_text);
-        let slot_offset = crate::launcher_stub::find_stub_slot(launcher_bytes.as_slice()).map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher {
-                    shown: owned_fmt(format_args!("locating EMBEDDED_STUB_SLOT in `{}`: {why}", launcher_path.as_str()), frame, heap.alloc()),
-                },
-                heap,
-            )
-        })?;
-        crate::launcher_stub::patch_stub_slot(launcher_bytes.as_mut_slice(), slot_offset, manifest_text.as_bytes()).map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher { shown: owned_fmt(format_args!("patching EMBEDDED_STUB_SLOT: {why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        #[cfg(target_os = "macos")]
-        crate::launcher_stub::resign_macho_after_patch(&mut launcher_bytes, slot_offset, crate::launcher_stub::STUB_SLOT_SIZE).map_err(|why| {
-            box_err(
-                ExportCliError::JitLauncher { shown: owned_fmt(format_args!("Mach-O ad-hoc re-sign failed: {why}"), frame, heap.alloc()) },
-                heap,
-            )
-        })?;
-        write_executable(cx, fs, output_path, launcher_bytes.as_slice(), heap)?;
-        (launcher_bytes.len() as u64, false)
     };
     let emit_ns = phases.since(emit_began);
     phases.mark_cx(cx, "build_jit_launcher", frame);
@@ -1514,7 +1522,7 @@ pub(super) fn build_jit_program<'f>(
         output: output_path,
         bytes: bytes_written,
         unchanged,
-        bundled: bundle_all,
+        bundle_scope,
         hot_bundle,
         has_pgo,
         body_ids_ns: ids_ns,
@@ -1537,30 +1545,19 @@ pub(super) fn print_jit_summary(
     err: &Out,
 ) -> Result<(), CliError> {
     let wall_ms = wall_ns / 1_000_000;
-    if let Some(hb) = summary.hot_bundle {
-        out.line(
-            cx,
-            format_args!(
-                "built {} (hot-tiered JIT bundle, {} hot / {} cold lazy, {} bytes, {} ms)",
-                summary.output, hb.hot_selected, hb.cold_skipped, summary.bytes, wall_ms
-            ),
-        )?;
-    } else if summary.bundled {
-        out.line_with(cx, |line| {
-            use blaze_text::Writes as _;
-            line.str("built ").str(summary.output).str(" (JIT bundle, ").int(summary.bytes).str(" bytes, ").int(wall_ms).str(" ms)")
-        })?;
-    } else if summary.unchanged {
-        out.line(cx, format_args!("built {} (jit-on-call, unchanged, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
-    } else {
-        out.line(cx, format_args!("built {} (jit-on-call, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
-    }
+    let (label, mode) = match summary.bundle_scope {
+        Some(super::BundleScope::All) => ("JIT bundle", "bundle-all"),
+        Some(super::BundleScope::Hot) => ("hot JIT bundle", "bundle-hot"),
+        None => ("jit-on-call", "jit-on-call"),
+    };
+    let unchanged = if summary.unchanged { ", unchanged" } else { "" };
+    out.line(cx, format_args!("built {} ({label}{unchanged}, {} bytes, {} ms)", summary.output, summary.bytes, wall_ms))?;
     if stats {
         if let Some(hb) = summary.hot_bundle {
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=bundle-hot pgo={} fast_dev={} total_reachable={} hot_selected={} compiled={} cached={} cold_skipped={} pgo_hot_hits={} fast_dev_bodies={} balanced_bodies={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms verify={}ms walk={}ms emit={}ms wall={}ms",
+                    "build stats: mode={mode} pgo={} fast_dev={} total_reachable={} hot_selected={} compiled={} cached={} cold_skipped={} pgo_hot_hits={} fast_dev_bodies={} balanced_bodies={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms verify={}ms walk={}ms emit={}ms wall={}ms",
                     hb.used_pgo,
                     hb.fast_dev,
                     hb.total_reachable,
@@ -1585,7 +1582,7 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
+                    "build stats: mode={mode} unchanged={} pgo={} compiled={} cached={} edge_hits={} unkeyed={} stubs=0 bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms walk={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     walk.compiled,
@@ -1605,7 +1602,7 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
+                    "build stats: mode={mode} unchanged={} pgo={} pgo_warmed={}/{} compiled={} cached={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms warm={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     warm.warmed,
@@ -1625,7 +1622,7 @@ pub(super) fn print_jit_summary(
             err.line(
                 cx,
                 format_args!(
-                    "build stats: mode=jit-on-call unchanged={} pgo={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms emit={}ms wall={}ms",
+                    "build stats: mode={mode} unchanged={} pgo={} bodies_checked={} bodies_skipped_unreachable={} bytes={} body_ids={}ms emit={}ms wall={}ms",
                     summary.unchanged,
                     summary.has_pgo,
                     summary.bodies_checked,

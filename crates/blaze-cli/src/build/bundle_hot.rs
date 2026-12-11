@@ -1,7 +1,7 @@
 //! Sans-IO PGO `--bundle=hot` symbol filter and call-graph hot-set planner (Rules 3, 14, 18, 23).
 //!
-//! Compiles ONLY the ~3k–5k hot/entry symbols in parallel across all workers and leaves cold
-//! symbols to lazy on-demand `CodePool` / Tier-0 dispatch when invoked at runtime:
+//! Compiles hot functions and mandatory roots in parallel. Calls to omitted functions
+//! terminate with a diagnostic in the bundled executable.
 //!
 //! - When a workspace `BPG1` PGO profile (or merged `--pgo-profile`) is present: selects entry
 //!   roots, statics/TLS, and every positive-weight PGO-hot symbol (ranked descending by weight up
@@ -14,7 +14,9 @@
 use blaze_emit::OptTier;
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_ladder::body_ids::RowKind;
-use blaze_own::{AVec, Alloc, Vec};
+#[cfg(test)]
+use blaze_own::AVec;
+use blaze_own::{Alloc, Vec};
 
 /// Explicit bundle closure scope for `blaze build --bundle=<hot|all>` (Rule 3, Rule 30).
 ///
@@ -23,7 +25,7 @@ use blaze_own::{AVec, Alloc, Vec};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub(crate) enum BundleScope {
-    /// Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (`CodePool`/Tier-0).
+    /// Embed the hot function set and mandatory roots in a self-contained executable.
     Hot = 0,
     /// Embed all reachable JIT code in a self-contained portable executable.
     All = 1,
@@ -48,7 +50,7 @@ impl BundleScope {
     }
 }
 
-/// Default cap on pre-compiled hot symbols in `--bundle=hot` mode (~3k–5k hot/entry symbols).
+/// Default function budget for `--bundle=hot`. Mandatory roots are always admitted.
 pub(crate) const DEFAULT_HOT_MAX_SYMBOLS: usize = 5_000;
 
 /// Default call-graph depth bound when no `BPG1` PGO profile exists yet.
@@ -93,19 +95,19 @@ impl HotBundleConfig {
     }
 }
 
-/// Why [`HotBundlePolicy::classify_row`] admitted a symbol into the hot compiled set.
+/// Why a function was admitted into the hot compiled set.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HotReason {
     EntryRoot,
-    StaticOrTls,
     PgoHot,
     FallbackEntrySpine,
     FallbackHotCrateDepth,
 }
 
-/// Per-row classification returned by [`HotBundlePolicy::classify_row`].
+/// Per-row classification for a hot bundle walk.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum HotRowDecision {
+    AdmitData,
     CompileHot {
         reason: HotReason,
         opt_tier: OptTier,
@@ -134,7 +136,6 @@ pub(crate) struct HotBundleSummary {
 pub(crate) struct HotBundlePolicy {
     config: HotBundleConfig,
     pgo_hot_symbols: Option<Set<[u8; 32], FixedState, Alloc<'static>>>,
-    pgo_entry_count: usize,
 }
 
 impl HotBundlePolicy {
@@ -149,12 +150,12 @@ impl HotBundlePolicy {
         alloc: Alloc<'static>,
     ) -> Result<Self, crate::pgo_store::PgoStoreError> {
         let Some(bytes) = pgo_bytes else {
-            return Ok(Self { config, pgo_hot_symbols: None, pgo_entry_count: 0 });
+            return Ok(Self { config, pgo_hot_symbols: None });
         };
         let hot_map = crate::pgo_store::hot_symbols_in(bytes, alloc)
             .map_err(crate::pgo_store::PgoStoreError::Decode)?;
         if hot_map.is_empty() {
-            return Ok(Self { config, pgo_hot_symbols: None, pgo_entry_count: 0 });
+            return Ok(Self { config, pgo_hot_symbols: None });
         }
         let mut ranked: Vec<([u8; 32], u64), Alloc<'static>> =
             Vec::with_capacity_in(hot_map.len(), alloc);
@@ -164,20 +165,19 @@ impl HotBundlePolicy {
             }
         }
         if ranked.is_empty() {
-            return Ok(Self { config, pgo_hot_symbols: None, pgo_entry_count: 0 });
+            return Ok(Self { config, pgo_hot_symbols: None });
         }
         // Deterministic descending weight order (tie-broken lexicographically by symbol bytes, Rule 25).
         ranked.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let keep = ranked.len().min(config.max_hot_symbols);
         let mut set: Set<[u8; 32], FixedState, Alloc<'static>> =
             Set::new(SetOpts { hasher: FixedState, alloc, capacity: Some(keep) });
-        for &(sym, _) in ranked.as_slice().get(..keep).unwrap_or(&[]) {
+        for &(sym, _) in ranked.iter().take(keep) {
             set.insert(sym);
         }
         Ok(Self {
             config,
             pgo_hot_symbols: Some(set),
-            pgo_entry_count: keep,
         })
     }
 
@@ -189,7 +189,7 @@ impl HotBundlePolicy {
     #[cfg(test)]
     #[inline]
     pub(crate) fn pgo_entry_count(&self) -> usize {
-        self.pgo_entry_count
+        self.pgo_hot_symbols.as_ref().map_or(0, |symbols| symbols.len())
     }
 
     #[cfg(test)]
@@ -204,9 +204,24 @@ impl HotBundlePolicy {
         (!self.uses_pgo()).then_some(FALLBACK_NO_BPG1_NOTICE)
     }
 
+    pub(super) fn for_walk(&self, reserved_functions: usize) -> HotBundleWalkPolicy<'_> {
+        HotBundleWalkPolicy {
+            policy: self,
+            row_function_budget: self.config.max_hot_symbols.saturating_sub(reserved_functions),
+        }
+    }
+}
+
+/// Function budget remaining for walk rows after reserving generated specials.
+pub(super) struct HotBundleWalkPolicy<'p> {
+    policy: &'p HotBundlePolicy,
+    row_function_budget: usize,
+}
+
+impl HotBundleWalkPolicy<'_> {
     /// Normalizes crate identifiers (`blaze_cli` / `blaze-cli`) before checking the hot crate set.
     fn is_fallback_hot_crate(&self, crate_name: &str) -> bool {
-        self.config.fallback_hot_crates.iter().any(|&hot| {
+        self.policy.config.fallback_hot_crates.iter().any(|&hot| {
             hot.len() == crate_name.len()
                 && hot
                     .bytes()
@@ -215,9 +230,9 @@ impl HotBundlePolicy {
         })
     }
 
-    /// Classifies one reachable walk row as either `CompileHot` (with its target [`OptTier`]) or
-    /// `SkipColdLazy` (left to on-demand `CodePool` / Tier-0 dispatch).
-    pub(crate) fn classify_row(
+    /// Data dependencies do not spend the function budget. Mandatory function roots spend
+    /// that budget first and remain admissible even when they exhaust it.
+    pub(super) fn classify_row(
         &self,
         symbol: [u8; 32],
         crate_name: Option<&str>,
@@ -226,41 +241,40 @@ impl HotBundlePolicy {
         kind: RowKind,
         hot_selected_so_far: usize,
     ) -> HotRowDecision {
+        let config = self.policy.config;
+        match kind {
+            RowKind::Static | RowKind::ThreadLocal => return HotRowDecision::AdmitData,
+            RowKind::Instance => {}
+        }
         if is_root {
             return HotRowDecision::CompileHot {
                 reason: HotReason::EntryRoot,
-                opt_tier: OptTier::for_function(self.config.fast_dev, false, self.uses_pgo()),
+                opt_tier: OptTier::for_function(config.fast_dev, false, self.policy.uses_pgo()),
             };
         }
-        if matches!(kind, RowKind::Static | RowKind::ThreadLocal) {
-            return HotRowDecision::CompileHot {
-                reason: HotReason::StaticOrTls,
-                opt_tier: OptTier::FastDev,
-            };
-        }
-        if hot_selected_so_far >= self.config.max_hot_symbols {
+        if hot_selected_so_far >= self.row_function_budget {
             return HotRowDecision::SkipColdLazy;
         }
-        if let Some(pgo_set) = &self.pgo_hot_symbols {
+        if let Some(pgo_set) = &self.policy.pgo_hot_symbols {
             if pgo_set.contains(&symbol) {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::PgoHot,
-                    opt_tier: OptTier::for_function(self.config.fast_dev, false, true),
+                    opt_tier: OptTier::for_function(config.fast_dev, false, true),
                 };
             }
             return HotRowDecision::SkipColdLazy;
         }
-        if depth <= self.config.fallback_max_depth {
+        if depth <= config.fallback_max_depth {
             if depth <= FALLBACK_ENTRY_SPINE_DEPTH {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::FallbackEntrySpine,
-                    opt_tier: OptTier::for_function(self.config.fast_dev, false, false),
+                    opt_tier: OptTier::for_function(config.fast_dev, false, false),
                 };
             }
             if crate_name.is_some_and(|c| self.is_fallback_hot_crate(c)) {
                 return HotRowDecision::CompileHot {
                     reason: HotReason::FallbackHotCrateDepth,
-                    opt_tier: OptTier::for_function(self.config.fast_dev, false, false),
+                    opt_tier: OptTier::for_function(config.fast_dev, false, false),
                 };
             }
         }
@@ -305,26 +319,30 @@ pub(crate) fn plan_hot_closure<'a>(
 
     let mut head = 0usize;
     let mut compiled = Vec::new_in(alloc);
+    let mut hot_selected = 0usize;
     let mut cold_skipped = 0usize;
     let mut pgo_hot_hits = 0usize;
     let mut fast_dev_bodies = 0usize;
     let mut balanced_bodies = 0usize;
 
+    let walk_policy = policy.for_walk(0);
     while head < queue.len() {
         let idx = queue[head];
         head += 1;
         let node = &nodes[idx];
         let depth = depth_of[idx];
-        let decision = policy.classify_row(
+        let decision = walk_policy.classify_row(
             node.symbol,
             Some(node.crate_name),
             depth,
             is_root[idx],
             node.kind,
-            compiled.len(),
+            hot_selected,
         );
         match decision {
+            HotRowDecision::AdmitData => compiled.push(idx),
             HotRowDecision::CompileHot { reason, opt_tier } => {
+                hot_selected += 1;
                 if reason == HotReason::PgoHot {
                     pgo_hot_hits += 1;
                 }
@@ -350,8 +368,8 @@ pub(crate) fn plan_hot_closure<'a>(
 
     let summary = HotBundleSummary {
         total_reachable: queue.len(),
-        hot_selected: compiled.len(),
-        hot_compiled: compiled.len(),
+        hot_selected,
+        hot_compiled: hot_selected,
         hot_cached: 0,
         cold_skipped,
         pgo_hot_hits,
@@ -386,10 +404,10 @@ mod tests {
         // Build a 100-node reachable call graph:
         // - nodes 0..2: entry roots
         // - nodes 2..14 (12 nodes): PGO-hot symbols recorded in BPG1
-        // - nodes 14..100 (86 nodes): cold symbols (should be skipped -> lazy/tier0)
-        let mut callee_lists: std::vec::Vec<std::vec::Vec<usize>> = std::vec::Vec::with_capacity(100);
+        // - nodes 14..100 (86 nodes): cold symbols to omit
+        let mut callee_lists = Vec::with_capacity_in(100, alloc);
         for i in 0..100usize {
-            let mut edges = std::vec::Vec::new();
+            let mut edges = Vec::new_in(alloc);
             if i == 0 {
                 edges.push(1);
                 for h in 2..14 {
@@ -403,17 +421,18 @@ mod tests {
             }
             callee_lists.push(edges);
         }
-        let nodes: std::vec::Vec<ReachNode<'_>> = (0..100usize)
-            .map(|i| ReachNode {
+        let mut nodes = Vec::with_capacity_in(100, alloc);
+        for i in 0..100usize {
+            nodes.push(ReachNode {
                 symbol: sym(i as u32 + 1),
                 crate_name: if i % 2 == 0 { "blaze-cli" } else { "regex_automata" },
                 kind: RowKind::Instance,
                 callees: callee_lists[i].as_slice(),
-            })
-            .collect();
+            });
+        }
 
         // Encode genuine BPG1 PGO bytes for nodes 2..14.
-        let mut counts: std::vec::Vec<([u8; 32], u32)> = std::vec::Vec::new();
+        let mut counts = Vec::new_in(alloc);
         for h in 2..14usize {
             counts.push((nodes[h].symbol, 500 + h as u32));
         }
@@ -459,11 +478,11 @@ mod tests {
 
         // Verify OptTier assignment: PGO-hot gets Balanced, cold is SkipColdLazy.
         assert_eq!(
-            policy.classify_row(nodes[2].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
+            policy.for_walk(0).classify_row(nodes[2].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
             HotRowDecision::CompileHot { reason: HotReason::PgoHot, opt_tier: OptTier::Balanced }
         );
         assert_eq!(
-            policy.classify_row(nodes[50].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
+            policy.for_walk(0).classify_row(nodes[50].symbol, Some("blaze-cli"), 1, false, RowKind::Instance, 0),
             HotRowDecision::SkipColdLazy
         );
     }
@@ -503,9 +522,26 @@ mod tests {
         assert!(!compiled.as_slice().contains(&8), "depth 7 (> max_depth=6) must be skipped");
         assert!(compiled.as_slice().contains(&7), "depth 6 in blaze-cas must be kept");
         assert_eq!(
-            policy.classify_row(sym(5), Some("blaze_ladder"), 3, false, RowKind::Instance, 0),
+            policy.for_walk(0).classify_row(sym(5), Some("blaze_ladder"), 3, false, RowKind::Instance, 0),
             HotRowDecision::CompileHot { reason: HotReason::FallbackHotCrateDepth, opt_tier: OptTier::FastDev }
         );
+    }
+
+    #[test]
+    fn function_budget_reserves_specials_and_keeps_mandatory_rows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let config = HotBundleConfig { max_hot_symbols: 4, ..HotBundleConfig::DEFAULT };
+        let policy = HotBundlePolicy::from_pgo_bytes(None, config, alloc).expect("fallback policy");
+        let walk = policy.for_walk(2);
+        let classify = |kind, root, functions| walk.classify_row(sym(1), None, 1, root, kind, functions);
+        assert!(matches!(classify(RowKind::Instance, false, 1), HotRowDecision::CompileHot { .. }));
+        assert_eq!(classify(RowKind::Instance, false, 2), HotRowDecision::SkipColdLazy);
+        assert!(matches!(
+            classify(RowKind::Instance, true, 2),
+            HotRowDecision::CompileHot { reason: HotReason::EntryRoot, .. }
+        ));
+        assert_eq!(classify(RowKind::Static, false, 2), HotRowDecision::AdmitData);
+        assert_eq!(classify(RowKind::ThreadLocal, false, 2), HotRowDecision::AdmitData);
     }
 
     #[test]
