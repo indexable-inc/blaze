@@ -1,37 +1,33 @@
 [package]
 name = "harness-native-flecs"
 workspace = "../../../apps"
-description = "den-native's world API over hyperion-ecs: components found by world name and layout hash, entity views, queries, systems, scripts; no flecs C linked here, so host and module images share the host's one flecs (copied from den, github.com/andrewgazelka/den)"
+description = "harness-native's relational ECS API backed natively by Blaze's blaze-ecs (World, generational Entity, ChildOf/IsA prefabs, typed queries, phased systems, observers, recipe reflection, and native reactive templates; zero C Flecs)"
 license = "Apache-2.0"
 publish = false
 
 version.workspace = true
 authors.workspace = true
-edition.workspace = true
+edition = "blaze-2026.11"
 rust-version.workspace = true
 repository.workspace = true
 
 [features]
-# `WorldRef::schema_json` and `query_json` (src/reflect.rs): needs the flecs a binary links to have its json addon
-# (hyperion-flecs-c's `json`), so it is off until that binary turns both on.
 json = []
 
 [dependencies]
 blaze-data.workspace = true
+blaze-ecs.workspace = true
 blaze-json.workspace = true
-blaze-own.workspace = true
+blaze-own = { workspace = true, features = ["std"] }
 blaze-std.workspace = true
 blaze-text.workspace = true
 harness-native-flecs-derive.workspace = true
 hyperion-api-layouts.workspace = true
-hyperion-ecs = { workspace = true, features = ["pipeline", "meta"] }
-hyperion-ecs-core.workspace = true
 hyperion-layout.workspace = true
 hyperion-panic.workspace = true
 inventory.workspace = true
 
 [lints.rust]
-# Talks to flecs: every unsafe block carries a SAFETY note.
 unsafe_code = "allow"
 
 [lints.clippy]

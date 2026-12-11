@@ -1,24 +1,18 @@
-//! Failures flecs reports instead of aborting. The vendored flecs is built with `FLECS_SOFT_ASSERT`: a refused call (a bad
-//! argument, a pair that breaks `OneOf`, a trait added after a query) logs the error and does nothing, and
-//! `ecs_log_last_error()` returns its code once. [`checked`] runs a step and returns that error as a value, so a feature
-//! whose registration fails is marked degraded and skipped rather than taking the process down. The internal sanity checks
-//! (`ecs_assert`) still abort: those are bugs in flecs or in the bindings, not in a feature.
+//! Refused ECS operations captured as typed [`FlecsError`] values instead of aborting.
 //!
-//! Driver over flecs's log: the message source is a process-wide fn pointer because flecs's error state is process-wide C
-//! state with no context pointer to carry one (the one `static` here, beside flecs's own).
+//! Backed purely by thread-local state over `blaze-ecs` (zero external C Flecs error hooks).
 use blaze_own::FixedString;
 use blaze_text::{Put, Show, Shown, Writes};
+use core::cell::Cell;
 use core::sync::atomic::{AtomicUsize, Ordering};
-use hyperion_ecs::sys;
 
-/// The longest log line a [`FlecsError`] keeps; a longer one is reported by its length (see [`FlecsError::message`]).
+/// Maximum message length stored inline in [`FlecsError`].
 pub const MESSAGE_BYTES: usize = 1024;
 
-/// A flecs call that was refused: flecs's error code and the log line that says why.
+/// An ECS call that was refused: error code and diagnostic message.
 #[derive(Clone, Copy)]
 pub struct FlecsError {
     pub code: i32,
-    /// The host's last flecs log line, inline (no allocator: flecs reports from any image and any call).
     pub message: FixedString<MESSAGE_BYTES>,
 }
 
@@ -26,20 +20,23 @@ impl Show for FlecsError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self.message.text() {
             Ok(text) => out.str(text),
-            Err(over) => out.str("a flecs log line of ").int(over.needed).str(" bytes (more than ").int(over.capacity).str(" kept)"),
+            Err(over) => out
+                .str("an ecs log line of ")
+                .int(over.needed)
+                .str(" bytes (more than ")
+                .int(over.capacity)
+                .str(" kept)"),
         };
-        out.str(" (flecs error ").int(self.code).str(")");
+        out.str(" (ecs error ").int(self.code).str(")");
     }
 }
 
-/// Kept for `{:?}`, `unwrap` and `expect` on a `Result<_, FlecsError>`: the text is `Show`'s.
 impl core::fmt::Debug for FlecsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&Shown(self), f)
     }
 }
 
-/// The bridge `core::error::Error` needs: the text is `Show`'s.
 impl core::fmt::Display for FlecsError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&Shown(self), f)
@@ -50,18 +47,33 @@ impl core::error::Error for FlecsError {}
 
 static MESSAGE: AtomicUsize = AtomicUsize::new(0);
 
-/// Where [`FlecsError::message`] comes from: the host's last flecs log line (harness-native-ecs's `last_error`), written into
-/// the sink it is handed. Without it the message only names the code, which is all an image without the host's log hook can
-/// know.
+#[thread_local]
+static LAST_CODE: Cell<i32> = Cell::new(0);
+
+#[thread_local]
+static LAST_MSG: Cell<FixedString<MESSAGE_BYTES>> = Cell::new(FixedString::new());
+
+/// Install a process-wide fallback diagnostic source for [`FlecsError::message`].
 pub fn set_message_source(source: fn(&mut dyn Put)) {
     MESSAGE.store(source as usize, Ordering::Relaxed);
 }
 
+pub(crate) fn record_error(code: i32, msg: &str) {
+    LAST_CODE.set(code);
+    let mut text = FixedString::<MESSAGE_BYTES>::new();
+    text.put_str(msg);
+    LAST_MSG.set(text);
+}
+
 fn message() -> FixedString<MESSAGE_BYTES> {
+    let local = LAST_MSG.get();
+    if local.text() != Ok("") {
+        return local;
+    }
     let mut out = FixedString::new();
     let f = MESSAGE.load(Ordering::Relaxed);
     if f == 0 {
-        out.put_str("flecs refused the call (see the log)");
+        out.put_str("blaze-ecs refused the call");
         return out;
     }
     // SAFETY: only `set_message_source` stores here, always a `fn(&mut dyn Put)`.
@@ -70,21 +82,25 @@ fn message() -> FixedString<MESSAGE_BYTES> {
     out
 }
 
-/// Forget any error flecs reported before this point.
+/// Clear any previously recorded ECS error on this thread.
 pub fn clear_error() {
-    // SAFETY: reads and resets flecs's last-error code.
-    unsafe { sys::ecs_log_last_error() };
+    LAST_CODE.set(0);
+    LAST_MSG.set(FixedString::new());
 }
 
-/// The error flecs reported since the last [`clear_error`] or `take_error`, once.
+/// Take and clear the most recently recorded ECS error on this thread.
 pub fn take_error() -> Option<FlecsError> {
-    // SAFETY: reads and resets flecs's last-error code.
-    let code = unsafe { sys::ecs_log_last_error() };
-    (code != 0).then(|| FlecsError { code, message: message() })
+    let code = LAST_CODE.replace(0);
+    if code == 0 {
+        LAST_MSG.set(FixedString::new());
+        return None;
+    }
+    let msg = message();
+    LAST_MSG.set(FixedString::new());
+    Some(FlecsError { code, message: msg })
 }
 
-/// Run `f` and return the first error flecs reported while it ran. What `f` did before the error stays done: a refused call
-/// changes nothing, but the calls around it ran.
+/// Run `f` and return any ECS error recorded while it ran.
 pub fn checked<T>(f: impl FnOnce() -> T) -> Result<T, FlecsError> {
     clear_error();
     let v = f();

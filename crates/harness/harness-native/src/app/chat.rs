@@ -159,7 +159,8 @@ pub(super) use pick::{effort_meter, model_icon};
 
 pub(super) use genui::Live as GenLive;
 pub(super) use peek::Live as PeekLive;
-pub(super) use genui::{GenFeel, GenOn, Prims as GenPrims};
+pub(crate) use genui::{GenFeel, GenOn};
+pub(super) use genui::Prims as GenPrims;
 
 /// A completed `@` mention in a [`Draft`]: one thing, not words. In the draft's text it is the chip as drawn (a
 /// [`HOLE`] its icon stands in, then its label, the path's last part) from byte `at` for `len`; the caret is never

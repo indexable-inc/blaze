@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-ecs"
 workspace = "../../../apps"
-description = "Typed, owning entity-component store over the vendored flecs (hyperion world layer); builds for wasm32 (copied from den, github.com/andrewgazelka/den)"
+description = "Pure-Blaze ECS host log/clock hooks for harness-native over blaze-ecs (replaces legacy C flecs OS API driver)"
 license = "Apache-2.0"
 publish = false
 
@@ -12,15 +12,12 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+blaze-ecs.workspace = true
 blaze-own.workspace = true
-blaze-std.workspace = true
 blaze-text.workspace = true
-hyperion-ecs.workspace = true
-hyperion-flecs-c = { workspace = true, features = ["prefab", "constraint_traits", "cached_queries", "query_plans"] }
 
 [lints.rust]
-# The one crate that talks to flecs: every unsafe block carries a SAFETY note.
-unsafe_code = "allow"
+unsafe_code = "forbid"
 
 [lints.clippy]
 dbg_macro = "warn"

@@ -30,6 +30,8 @@
 mod encode;
 #[cfg(target_os = "macos")]
 mod hdr;
+#[cfg(target_os = "macos")]
+mod scene;
 
 #[cfg(target_os = "macos")]
 use std::path::Path;
@@ -108,9 +110,7 @@ enum VideoError<'a> {
     Usage,
     /// AT or EVERY is not a number.
     NotANumber { arg: &'a str },
-    /// The scene's path has no directory to find its media in.
-    NoDirectory { scene: &'a str },
-    /// The app's scene world, a scene file or the painter refused; harness-native and harness-native-render say why in
+    /// The app's scene world, a scene or the painter refused; harness-native and harness-native-render say why in
     /// text today (their errors become this variant's type when those crates type them).
     App { why: std::string::String },
     NoVideo { scene: &'a str },
@@ -144,7 +144,7 @@ enum VideoError<'a> {
 }
 
 #[cfg(target_os = "macos")]
-const USAGE: &str = "usage: harness-video SCENE.flecs OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
+const USAGE: &str = "usage: harness-video SCENE OUT.mp4 | OUT.png AT | DIR/ EVERY | OUT.wav";
 
 #[cfg(target_os = "macos")]
 impl Show for VideoError<'_> {
@@ -152,7 +152,6 @@ impl Show for VideoError<'_> {
         match self {
             VideoError::Usage => _ = out.str(USAGE),
             VideoError::NotANumber { arg } => _ = out.debug(*arg).str(": not a number; ").str(USAGE),
-            VideoError::NoDirectory { scene } => _ = out.str(scene).str(": no directory"),
             VideoError::App { why } => _ = out.str(why),
             VideoError::NoVideo { scene } => {
                 out.str(scene).str(": no entity has a Video (the root node of the frame carries one)");
@@ -213,12 +212,20 @@ struct Stage {
 #[cfg(target_os = "macos")]
 impl Stage {
     fn load(scene: &str, alloc: Alloc<'static>) -> Result<Self, VideoError<'_>> {
+        Self::load_with(scene, alloc, |world| scene::build(world, scene))
+    }
+
+    fn load_with<'a>(
+        scene: &'a str,
+        alloc: Alloc<'static>,
+        build_scene: impl FnOnce(&World) -> Result<(), std::string::String>,
+    ) -> Result<Self, VideoError<'a>> {
         let app = |why| VideoError::App { why };
         // The app's own world (its tokens, the prims and the `hn.*` widgets), so a video is made of what the app is.
         let world = harness_native::scene::world().map_err(app)?;
         world.component::<Video>().writable();
-        let dir = Path::new(scene).parent().ok_or(VideoError::NoDirectory { scene })?;
-        harness_native::scene::load_file(&world, "video", scene).map_err(app)?;
+        let dir = Path::new(scene).parent().unwrap_or_else(|| Path::new("."));
+        build_scene(&world).map_err(app)?;
         let w = world.world_ref();
         harness_native_ui_layout::install(w);
         harness_native_ui_input::install(w);
@@ -392,6 +399,7 @@ impl Stage {
 
 /// What the command line asked for.
 #[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
 enum Want<'a> {
     Video(&'a str),
     Still(&'a str, f32),
@@ -680,7 +688,7 @@ fn video<'a>(cx: &Cx, args: &[&'a str], grants: Grants<'_>, alloc: Alloc<'static
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 
@@ -698,9 +706,7 @@ mod tests {
     /// render. `blaze test crates/harness/harness-video`.
     #[test]
     fn launch_loads() {
-        let scene = Path::new(env!("CARGO_MANIFEST_DIR")).join("scene/launch.flecs");
-        let scene = scene.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", scene.display()));
-        let stage = Stage::load(scene, heap()).unwrap_or_else(|e| panic!("{}", said(&e)));
+        let stage = Stage::load("launch", heap()).unwrap_or_else(|e| panic!("{}", said(&e)));
         assert!(stage.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_some(), "the mark has a soundtrack");
     }
 
@@ -708,23 +714,31 @@ mod tests {
     /// shared `voice.*` sounding. The soundtrack is the video's own sound alone, none of the app's (`hn.sound`'s cues).
     #[test]
     fn app_parts_in_a_video() {
-        let dir = std::env::temp_dir().join(format!("harness-video-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-        let scene = dir.join("parts.flecs");
-        let video = |inside: &str| {
-            format!(
-                "@tree ChildOf\nclip : ui.ZStack {{\n  Video: {{width: 64, height: 36, fps: 10, seconds: 1, scale: 2}}\n  \
-                 Fill: $tone_ground\n  badge : hn.Badge {{\n    cue.FadeIn show(at: 0.2, dur: 0.5)\n  }}\n{inside}}}\n"
-            )
+        use harness_native_ui_look_api::Fill;
+        use harness_native_ui_timeline_api::Onset;
+        let load = |with_bell: bool| {
+            Stage::load_with("parts", heap(), |world| {
+                let w = world.world_ref();
+                let clip = w
+                    .entity_named("clip")
+                    .add(flecs::OrderedChildren::ID)
+                    .is_a(w.lookup("ui::ZStack"))
+                    .set(Video { width: 64.0, height: 36.0, fps: 10.0, seconds: 1.0, scale: 2.0 })
+                    .set(w.var::<Fill>("tone_ground"));
+                let badge = clip.child("badge").is_a(w.lookup("hn::Badge"));
+                harness_native_ui_prims::scene::cue::fade_in(badge, "show", 0.2, 0.5);
+                if with_bell {
+                    clip.child("ding")
+                        .is_a(w.lookup("voice::Bell"))
+                        .set(Onset { at: 0.1 });
+                }
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{}", said(&e)))
         };
-        let path = scene.to_str().unwrap_or_else(|| panic!("{}: not UTF-8", scene.display()));
-        let load = |src: String| {
-            std::fs::write(&scene, src).unwrap_or_else(|e| panic!("{}: {e}", scene.display()));
-            Stage::load(path, heap()).unwrap_or_else(|e| panic!("{}", said(&e)))
-        };
-        let silent = load(video(""));
+        let silent = load(false);
         assert!(silent.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).is_none(), "the app's own sounds are not the video's");
-        let mut rings = load(video("  ding : voice.Bell {\n    Onset: {at: 0.1}\n  }\n"));
+        let mut rings = load(true);
         let sound = rings.sound(8_000).unwrap_or_else(|e| panic!("{}", said(&e))).unwrap_or_else(|| panic!("the bell is silent"));
         assert!(sound.iter().any(|s| s[0] != 0.0 || s[1] != 0.0), "the bell is silent");
         // The cue moves the app's widget: faded out before it starts, there after it ends.
@@ -735,6 +749,5 @@ mod tests {
         };
         assert_eq!(fade(&mut rings, 0), 1.0);
         assert_eq!(fade(&mut rings, 9), 0.0);
-        std::fs::remove_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     }
 }

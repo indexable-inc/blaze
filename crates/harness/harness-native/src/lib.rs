@@ -21,6 +21,7 @@ mod pane;
 mod prefs;
 mod proto;
 mod resize;
+pub mod scene;
 mod shot;
 mod single;
 mod term;
@@ -75,9 +76,4 @@ pub fn main(grants: Grants) {
         eprintln!("harness-native: {e}");
     }
     window::run(listener, select, grants);
-}
-
-/// The scene every host of this UI builds on (the app's window, its shots and tests, harness-video's frames).
-pub mod scene {
-    pub use crate::app::{load, load_file, scene_world as world};
 }

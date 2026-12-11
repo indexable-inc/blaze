@@ -1,109 +1,94 @@
-//! Systems and observers: a typed query run once per `progress` (a system) or on a change to what it matches (an observer),
-//! its closure boxed into the flecs entity and freed by flecs when that entity goes. The closure runs inside hyperion-ecs's
-//! trampoline, which catches a panic at the FFI edge (the host raises it again after `progress`; a module image is
-//! quarantined). Everything a system touches through its views goes through the stage, so its writes land at the end of the
-//! system, as in flecs-rust.
-//!
-//! Both builders take filter terms (`with`, `without`, `with_up`, `without_up`; see [`crate::query`]) after the fetched ones.
-use crate::query::{Filters, QueryTuple, filter_methods};
+//! Phased systems and synchronous observers over `blaze-ecs`.
+use crate::engine::{FilterTerm, ObserverEntry, ResolvedId, SystemEntry, WorldCore};
+use crate::query::{DeferScope, Filters, QueryTuple, filter_methods};
 use crate::{EntityView, IntoId, WorldRef};
-use core::ffi::c_void;
+use blaze_ecs::Entity as EcsEntity;
 use core::marker::PhantomData;
-use hyperion_ecs::untyped::UntypedWorld as _;
-use hyperion_ecs::{Id, Iter, sys};
+use core::ptr::NonNull;
 
-/// The iterator a system's `each_iter` closure gets: the matched table's entities, the world and the frame's time step.
+/// Row iterator passed to a system or observer `each_iter` closure.
 pub struct TableIter<'a, 'i> {
-    it: &'a Iter<'i>,
+    core: NonNull<WorldCore>,
+    entities: &'i [EcsEntity],
+    dt: f32,
+    event: u64,
+    pair_target: Option<EcsEntity>,
+    _world: PhantomData<&'a WorldCore>,
 }
 
 impl<'a> TableIter<'a, '_> {
     #[must_use]
     pub fn entity(&self, row: usize) -> EntityView<'a> {
-        EntityView::new(self.it.stage(), self.it.entities()[row])
+        EntityView::new(self.core, self.entities[row])
     }
 
     #[must_use]
     pub fn world(&self) -> WorldRef<'a> {
-        WorldRef::new(self.it.stage())
+        WorldRef::from_non_null(self.core)
     }
 
     #[must_use]
     pub fn delta_time(&self) -> f32 {
-        self.it.delta_time()
+        self.dt
     }
 
     #[must_use]
     pub fn count(&self) -> usize {
-        self.it.count()
+        self.entities.len()
     }
 
-    /// In an observer, the event that fired it (compare with [`Event::id`]).
+    /// In an observer, the event id that fired it (compare with [`Event::id`]).
     #[must_use]
-    pub fn event(&self) -> Id {
-        self.it.raw.event
+    pub fn event(&self) -> u64 {
+        self.event
     }
 
-    /// The target of the pair term `index` matched (fetched terms first, in `Q`'s order, then filters in the order they were
-    /// added): which `(Rel, *)` an observer on a wildcard pair fired for. `None` when that term is not a pair.
+    /// In an observer matching a pair term, the target entity of the firing pair.
     #[must_use]
-    pub fn pair_target(&self, index: i8) -> Option<EntityView<'a>> {
-        let id = self.it.field_id(index);
-        // SAFETY: `ecs_id_is_pair` reads only the id; `ecs_get_alive` the world's entity index (flecs's `ecs_pair_second`).
-        unsafe {
-            if !sys::ecs_id_is_pair(id) {
-                return None;
-            }
-            let t = sys::ecs_get_alive(self.it.raw.world, id & 0xFFFF_FFFF);
-            (t != 0).then(|| EntityView::new(self.it.stage(), t))
-        }
+    pub fn pair_target(&self, _index: i8) -> Option<EntityView<'a>> {
+        self.pair_target.map(|t| EntityView::new(self.core, t))
     }
 }
 
 /// What fires an observer.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
-    /// A term starts to match: a component, tag or pair was added.
+    /// A component, tag, or pair was added.
     OnAdd,
-    /// A component's value was set (after `OnAdd` for a new one).
+    /// A component's value was set.
     OnSet,
-    /// A term stops matching: removed, or the entity deleted (also a pair removed by an `OnDeleteTarget Remove` cleanup).
+    /// A component, tag, or pair was removed.
     OnRemove,
 }
 
 impl Event {
     #[must_use]
-    pub fn id(self) -> Id {
-        // SAFETY: immutable flecs globals.
-        unsafe {
-            match self {
-                Event::OnAdd => sys::EcsOnAdd,
-                Event::OnSet => sys::EcsOnSet,
-                Event::OnRemove => sys::EcsOnRemove,
-            }
+    pub fn id(self) -> u64 {
+        match self {
+            Event::OnAdd => 1,
+            Event::OnSet => 2,
+            Event::OnRemove => 3,
         }
     }
 }
 
-/// The pipeline phase a system runs in. flecs orders the systems of one phase by entity id, which is not the order they
-/// were made in once ids are recycled (a scene load deletes entities), so a system that must see another's results in the
-/// same `progress` goes in a later phase, and declares what it [`reads`](SystemBuilder::reads) so flecs merges first.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Pipeline execution phase inside [`WorldRef::progress_time`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
-    /// flecs's OnUpdate, the default: the model, scripts and views writing what layout reads.
+    /// Default phase: model, input handlers, and view updates.
     Update,
-    /// OnValidate: the layout pass, after everything that sizes nodes.
+    /// Layout pass.
     Layout,
-    /// PostUpdate: what reads this pass's places (hit testing, matched geometry).
+    /// Post-layout hit testing and matched geometry.
     AfterLayout,
-    /// PreStore: what reads those (the pointer's topmost hit, from this pass's hits).
+    /// Pointer resolution.
     Resolve,
-    /// OnStore: the draw pass, last.
+    /// Draw pass, last.
     Draw,
 }
 
 pub struct SystemBuilder<'a, Q> {
-    w: hyperion_ecs::World,
+    core: NonNull<WorldCore>,
     name: String,
     manual: bool,
     phase: Phase,
@@ -111,84 +96,102 @@ pub struct SystemBuilder<'a, Q> {
     _q: crate::Marker<'a, Q>,
 }
 
-type EachIter<Q> = dyn FnMut(&TableIter<'_, '_>, usize, <Q as QueryTuple>::Out<'_>);
-
 impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
-    pub(crate) fn new(w: hyperion_ecs::World, name: &str) -> Self {
-        Self { w, name: name.to_owned(), manual: false, phase: Phase::Update, filters: Filters::default(), _q: PhantomData }
+    pub(crate) fn new(core: NonNull<WorldCore>, name: &str) -> Self {
+        Self {
+            core,
+            name: name.to_owned(),
+            manual: false,
+            phase: Phase::Update,
+            filters: Filters::default(),
+            _q: PhantomData,
+        }
     }
 
     filter_methods!();
 
-    /// Run in `phase` instead of the default ([`Phase::Update`]).
+    /// Run in `phase` instead of [`Phase::Update`].
     #[must_use]
     pub fn phase(mut self, phase: Phase) -> Self {
         self.phase = phase;
         self
     }
 
-    /// In no phase: `progress` never runs it, its owner does with [`WorldRef::run_system`](crate::WorldRef::run_system),
-    /// at a rate of its own (den-sound's control rate, which goes on while the window draws nothing).
+    /// Exclude from `progress_time`; run explicitly via [`WorldRef::run_system`].
     #[must_use]
     pub fn manual(mut self) -> Self {
         self.manual = true;
         self
     }
 
-    /// Tell flecs's scheduler this system writes `id` on entities it does not match (through the stage, landing at its
-    /// end): a later system in the same `progress` that [`reads`](Self::reads) it, or matches it on its own entities, runs
-    /// after a merge and sees this pass's values, not the last pass's. A no-source `[out] T()` term: it matches nothing.
+    /// Declare that this system writes `id` on entities outside its query (scheduler hint).
     #[must_use]
-    pub fn writes(mut self, id: impl IntoId) -> Self {
-        let id = id.into_id(self.w);
-        self.filters.must(crate::query::Term::from(id, sys::EcsIsEntity).write());
+    pub fn writes(self, _id: impl IntoId) -> Self {
         self
     }
 
-    /// Tell flecs's scheduler this system reads `id` from entities it does not match (`try_cloned` on a parent, an owner,
-    /// a node found by id): it runs after a merge of any earlier system's [`writes`](Self::writes) of it in the same
-    /// `progress`. A no-source `[in] T()` term: it matches nothing.
+    /// Declare that this system reads `id` from entities outside its query (scheduler hint).
     #[must_use]
-    pub fn reads(mut self, id: impl IntoId) -> Self {
-        let id = id.into_id(self.w);
-        self.filters.must(crate::query::Term::from(id, sys::EcsIsEntity).read());
+    pub fn reads(self, _id: impl IntoId) -> Self {
         self
     }
 
     /// Run `f` for every matched entity.
-    pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> Id {
+    pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> u64 {
         self.each_iter(move |it, row, v| f(it.entity(row), v))
     }
 
-    /// Run `f` for every matched row, with the iterator (its world, time step and entities).
-    pub fn each_iter(self, f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> Id {
-        let terms = match Q::terms(self.w) {
+    /// Run `f` for every matched row, with its [`TableIter`].
+    pub fn each_iter(self, mut f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let fetched = match Q::terms(core_mut) {
             Some(t) if !self.filters.missing => t,
             _ => panic!("system {}: a component of its query is not registered", self.name),
         };
-        let boxed: Box<Box<EachIter<Q>>> = Box::new(Box::new(f));
-        let b = self.w.system(&self.name);
-        // SAFETY: immutable flecs globals.
-        let phase = unsafe {
-            match self.phase {
-                Phase::Update => sys::EcsOnUpdate,
-                Phase::Layout => sys::EcsOnValidate,
-                Phase::AfterLayout => sys::EcsPostUpdate,
-                Phase::Resolve => sys::EcsPreStore,
-                Phase::Draw => sys::EcsOnStore,
+        let filters = self.filters.terms;
+        let sys_ent = core_mut.ensure_named_path(&self.name);
+        let runner = Box::new(move |ptr: NonNull<WorldCore>, dt: f32| {
+            // SAFETY: single-threaded world access.
+            let entities = unsafe { ptr.as_ref() }.query_entities(&fetched, &filters);
+            if entities.is_empty() {
+                return;
             }
-        };
-        let b = b.phase(if self.manual { 0 } else { phase });
-        let b = terms.into_iter().chain(self.filters.terms).fold(b, |b, t| b.term(t));
-        b.user_owned(Box::into_raw(boxed).cast(), free::<Q>).build(run::<Q>).unwrap_or_else(|e| panic!("{e}"))
+            let view = TableIter {
+                core: ptr,
+                entities: &entities,
+                dt,
+                event: 0,
+                pair_target: None,
+                _world: PhantomData,
+            };
+            for (row, &e) in entities.iter().enumerate() {
+                // SAFETY: single-threaded world access.
+                let core_row = unsafe { &mut *ptr.as_ptr() };
+                if !core_row.is_alive(e) {
+                    continue;
+                }
+                let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(ptr));
+                // SAFETY: when `Q::BORROWS_STORAGE`, deferral prevents any table move while borrows live.
+                let val = unsafe { Q::fetch(core_row, e) };
+                if let Some(val) = val {
+                    f(&view, row, val);
+                }
+            }
+        });
+        core_mut.systems.retain(|s| s.entity != sys_ent);
+        core_mut.systems.push(SystemEntry {
+            entity: sys_ent,
+            phase: self.phase,
+            manual: self.manual,
+            runner,
+        });
+        sys_ent.raw()
     }
 }
 
-/// An observer: `f` runs when an [`Event`] happens to an entity its terms match, inside the change (not once per frame).
-/// Made in a module's install, it lives in the module's scope and goes with it; [`yield_existing`](Self::yield_existing)
-/// makes a swapped-in observer catch up with what already matches.
 pub struct ObserverBuilder<'a, Q> {
-    w: hyperion_ecs::World,
+    core: NonNull<WorldCore>,
     name: String,
     events: Vec<Event>,
     yield_existing: bool,
@@ -197,21 +200,32 @@ pub struct ObserverBuilder<'a, Q> {
 }
 
 impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
-    pub(crate) fn new(w: hyperion_ecs::World, name: &str) -> Self {
-        Self { w, name: name.to_owned(), events: Vec::new(), yield_existing: false, filters: Filters::default(), _q: PhantomData }
+    pub(crate) fn new(core: NonNull<WorldCore>, name: &str) -> Self {
+        Self {
+            core,
+            name: name.to_owned(),
+            events: Vec::new(),
+            yield_existing: false,
+            filters: Filters::default(),
+            _q: PhantomData,
+        }
     }
 
     filter_methods!();
 
-    /// Match `id` without being fired by it: only the other terms' events fire the observer.
+    /// Match `id` without firing when `id` changes.
     #[must_use]
     pub fn filter(mut self, id: impl IntoId) -> Self {
-        let id = id.into_id(self.w);
-        self.filters.must(crate::query::Term::new(id).filter());
+        // SAFETY: single-threaded world access.
+        let resolved = id.into_id(unsafe { &mut *self.core.as_ptr() });
+        if resolved == ResolvedId::Null {
+            self.filters.missing = true;
+        } else {
+            self.filters.terms.push(FilterTerm::Filter(resolved));
+        }
         self
     }
 
-    /// Fire on `event` (several calls, several events).
     #[must_use]
     pub fn on(mut self, event: Event) -> Self {
         self.events.push(event);
@@ -233,48 +247,104 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
         self.on(Event::OnRemove)
     }
 
-    /// Run once at creation for every entity that already matches, as if the event had just happened to it.
     #[must_use]
     pub fn yield_existing(mut self) -> Self {
         self.yield_existing = true;
         self
     }
 
-    /// Run `f` for every entity the event happened to.
-    pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> Id {
+    pub fn each_entity(self, mut f: impl FnMut(EntityView<'_>, Q::Out<'_>) + 'static) -> u64 {
         self.each_iter(move |it, row, v| f(it.entity(row), v))
     }
 
-    /// Run `f` for every row the event happened to, with the iterator (its world, [`TableIter::event`] and
-    /// [`TableIter::pair_target`]).
-    pub fn each_iter(self, f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> Id {
-        let terms = match Q::terms(self.w) {
+    pub fn each_iter(self, mut f: impl FnMut(&TableIter<'_, '_>, usize, Q::Out<'_>) + 'static) -> u64 {
+        // SAFETY: single-threaded world access.
+        let core_mut = unsafe { &mut *self.core.as_ptr() };
+        let fetched = match Q::terms(core_mut) {
             Some(t) if !self.filters.missing => t,
             _ => panic!("observer {}: a component of its query is not registered", self.name),
         };
-        assert!(!terms.is_empty() || !self.filters.terms.is_empty(), "observer {}: no terms", self.name);
-        let boxed: Box<Box<EachIter<Q>>> = Box::new(Box::new(f));
-        let b = self.events.iter().fold(self.w.observer(&self.name), |b, e| b.event(e.id()));
-        let b = if self.yield_existing { b.yield_existing() } else { b };
-        let b = terms.into_iter().chain(self.filters.terms).fold(b, |b, t| b.term(t));
-        b.user_owned(Box::into_raw(boxed).cast(), free::<Q>).build(run::<Q>).unwrap_or_else(|e| panic!("{e}"))
-    }
-}
+        let filters = self.filters.terms;
+        assert!(
+            !fetched.is_empty() || !filters.is_empty(),
+            "observer {}: no terms",
+            self.name
+        );
+        let mut trigger_ids: Vec<ResolvedId> = fetched.clone();
+        for &ft in &filters {
+            if let FilterTerm::With(id) = ft {
+                trigger_ids.push(id);
+            }
+        }
+        let obs_ent = core_mut.ensure_named_path(&self.name);
+        let events = if self.events.is_empty() {
+            vec![Event::OnSet]
+        } else {
+            self.events
+        };
+        let yield_existing = self.yield_existing;
+        let fetched_yield = fetched.clone();
+        let filters_yield = filters.clone();
+        let first_event = events[0];
 
-fn run<Q: QueryTuple + 'static>(it: &mut Iter) {
-    let raw: *const sys::ecs_iter_t = &raw const *it.raw;
-    // SAFETY: `user` is the `Box<Box<EachIter<Q>>>` this system owns (set in `each_iter`, freed by `free`), used on one thread.
-    let f = unsafe { &mut *it.user().cast::<Box<EachIter<Q>>>() };
-    let view = TableIter { it };
-    for row in 0..view.count() {
-        // SAFETY: `row` is in the table; the borrows end with this call.
-        f(&view, row, unsafe { Q::fetch(raw, row) });
-    }
-}
+        let runner = Box::new(move |ptr: NonNull<WorldCore>, entity: EcsEntity, ev: Event, pair_target: Option<EcsEntity>| {
+            // SAFETY: single-threaded world access.
+            let core_check = unsafe { ptr.as_ref() };
+            if !core_check.is_alive(entity) {
+                return;
+            }
+            if !fetched.iter().all(|&id| core_check.has_id(entity, id))
+                || !filters.iter().all(|&ft| core_check.matches_filter(entity, ft))
+            {
+                return;
+            }
+            let entities = [entity];
+            let view = TableIter {
+                core: ptr,
+                entities: &entities,
+                dt: 0.0,
+                event: ev.id(),
+                pair_target,
+                _world: PhantomData,
+            };
+            // SAFETY: single-threaded world access.
+            let core_row = unsafe { &mut *ptr.as_ptr() };
+            let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(ptr));
+            // SAFETY: deferral prevents structural table moves while borrows live.
+            let val = unsafe { Q::fetch(core_row, entity) };
+            if let Some(val) = val {
+                f(&view, 0, val);
+            }
+        });
 
-/// # Safety
-/// `p` is the system's boxed closure, freed once.
-unsafe fn free<Q: QueryTuple + 'static>(p: *mut c_void) {
-    // SAFETY: the caller's contract.
-    drop(unsafe { Box::from_raw(p.cast::<Box<EachIter<Q>>>()) });
+        core_mut.observers.retain(|o| o.entity != obs_ent);
+        core_mut.observers.push(ObserverEntry {
+            entity: obs_ent,
+            events,
+            trigger_ids,
+            runner,
+        });
+
+        if yield_existing {
+            let existing = unsafe { self.core.as_ref() }.query_entities(&fetched_yield, &filters_yield);
+            for e in existing {
+                let mut r = {
+                    let cm = unsafe { &mut *self.core.as_ptr() };
+                    let Some(pos) = cm.observers.iter().position(|o| o.entity == obs_ent) else {
+                        break;
+                    };
+                    let ph: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)> =
+                        Box::new(|_, _, _, _| {});
+                    core::mem::replace(&mut cm.observers[pos].runner, ph)
+                };
+                r(self.core, e, first_event, None);
+                let cm = unsafe { &mut *self.core.as_ptr() };
+                if let Some(pos) = cm.observers.iter().position(|o| o.entity == obs_ent) {
+                    cm.observers[pos].runner = r;
+                }
+            }
+        }
+
+        obs_ent.raw()
+    }
 }

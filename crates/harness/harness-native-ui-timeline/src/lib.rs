@@ -2,21 +2,20 @@
 //! time before each `progress`, so layout and draw see the cued values in the same frame. It keeps no state: the values
 //! at a time depend on that time and the cues alone, so any frame can be drawn first (a still at 4.2 s, a video from 0).
 //!
-//! A driver over the flecs C API (reflection's meta cursor writes the members). What it gathers and the errors it gives are
-//! made in the allocator the caller hands [`apply`] (a frame's scratch).
+//! A pure-Blaze driver over `harness-native-flecs`'s recipe reflection (zero C FFI, zero unsafe code). What it gathers
+//! and the errors it gives are made in the allocator the caller hands [`apply`] (a frame's scratch).
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
 
-use core::ffi::CStr;
-
 use blaze_own::{Alloc, String, Vec};
 use blaze_text::{Put, Show, Shown, Writes};
+use harness_native_flecs::MemberError;
 use harness_native_flecs::prelude::*;
 use harness_native_ui_node_api::Node;
 use harness_native_ui_timeline_api::Cue;
-use hyperion_ecs::sys;
 
 /// One cue as found: the node it moves and its member, split at `dot` into the component and the path inside it.
 struct Found {
@@ -125,7 +124,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             errors.push(refused(Refused::NotDotted));
             return;
         };
-        if c.dur < 0.0 {
+        if !(c.dur >= 0.0 && c.dur.is_finite()) {
             errors.push(refused(Refused::NegativeDur { dur: c.dur }));
             return;
         }
@@ -150,7 +149,7 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
             None => first.c.from,
         };
         let (component, path) = first.parts();
-        if let Err(refused) = set(world, first.node, component, path, value, alloc) {
+        if let Err(refused) = set(world, first.node, component, path, value) {
             errors.push(CueError {
                 cue: blaze_text::text_in(alloc, |o| o.show(&world.entity_from_id(first.cue).path())),
                 member: String::from_str_in(first.c.member.as_str(), alloc),
@@ -162,40 +161,14 @@ pub fn apply<'a>(world: WorldRef<'_>, time: f32, alloc: Alloc<'a>) -> Result<(),
     if errors.is_empty() { Ok(()) } else { Err(CueErrors(errors)) }
 }
 
-/// `text` and a NUL after it, for flecs' C API, in `alloc`; None when `text` holds a NUL of its own.
-fn c_text<'a>(text: &str, alloc: Alloc<'a>) -> Option<Vec<u8, Alloc<'a>>> {
-    let mut bytes = Vec::with_capacity_in(text.len() + 1, alloc);
-    bytes.extend_from_slice(text.as_bytes());
-    bytes.push(0);
-    CStr::from_bytes_with_nul(&bytes).is_ok().then_some(bytes)
-}
-
-/// Write `value` into member `path` of `component` on `node`, through flecs reflection, and tell flecs it changed.
-fn set(world: WorldRef<'_>, node: u64, component: &str, path: &str, value: f32, alloc: Alloc<'_>) -> Result<(), Refused> {
-    let w = world.raw().as_ptr();
-    let name = c_text(component, alloc).ok_or(Refused::NulInName)?;
-    let dotted = c_text(path, alloc).ok_or(Refused::NulInPath)?;
-    // SAFETY: a live world outside progress; both byte strings end in their one NUL (checked by `c_text`) and outlive the
-    // calls; the cursor points into the component's storage on `node`, which nothing else touches until ecs_modified_id
-    // below.
-    unsafe {
-        let comp = sys::ecs_lookup(w, name.as_ptr().cast());
-        if comp == 0 {
-            return Err(Refused::NoComponent);
-        }
-        let size = sys::ecs_get_type_info(w, comp).as_ref().map_or(0, |ti| ti.size);
-        if size <= 0 {
-            return Err(Refused::NoData);
-        }
-        let ptr = sys::ecs_ensure_id(w, node, comp, size as usize);
-        let mut cur = sys::ecs_meta_cursor(w, comp, ptr);
-        if sys::ecs_meta_push(&mut cur) != 0 || sys::ecs_meta_dotmember(&mut cur, dotted.as_ptr().cast()) != 0 {
-            return Err(Refused::NoMember);
-        }
-        if sys::ecs_meta_set_float(&mut cur, f64::from(value)) != 0 {
-            return Err(Refused::NotANumber);
-        }
-        sys::ecs_modified_id(w, node, comp);
-    }
-    Ok(())
+/// Write `value` into member `path` of `component` on `node` via pure-Blaze recipe reflection.
+fn set(world: WorldRef<'_>, node: u64, component: &str, path: &str, value: f32) -> Result<(), Refused> {
+    world.set_numeric_member(node, component, path, value).map_err(|e| match e {
+        MemberError::NulInName => Refused::NulInName,
+        MemberError::NulInPath => Refused::NulInPath,
+        MemberError::NoComponent => Refused::NoComponent,
+        MemberError::NoData => Refused::NoData,
+        MemberError::NoMember => Refused::NoMember,
+        MemberError::NotANumber => Refused::NotANumber,
+    })
 }

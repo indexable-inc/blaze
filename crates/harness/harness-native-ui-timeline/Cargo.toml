@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-ui-timeline"
 workspace = "../../../apps"
-description = "Applies a timeline's Cues at a time: each cued member of each node set through flecs reflection"
+description = "Applies a timeline's Cues at a time: each cued member of each node set through pure-Blaze recipe reflection"
 license = "Apache-2.0"
 publish = false
 
@@ -17,7 +17,6 @@ blaze-text.workspace = true
 harness-native-flecs.workspace = true
 harness-native-ui-node-api.workspace = true
 harness-native-ui-timeline-api.workspace = true
-hyperion-ecs = { workspace = true, features = ["meta"] }
 
 [lints.rust]
-unsafe_code = "allow"
+unsafe_code = "forbid"
