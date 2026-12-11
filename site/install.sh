@@ -519,17 +519,22 @@ fi
 # release does not ship installs cleanly and then fails every build (#3536), so check a
 # hello-world crate the way a first `blaze run` would (without linking, so no C compiler is
 # needed). --no-toolchain asked for no downloads, and this check may download, so it is skipped.
+# A failure is reported after the rest of the install (man pages, completions, PATH) is done,
+# and the script then exits non-zero: blaze is on disk either way.
+check_note=""
 if [ -z "$NO_TOOLCHAIN" ]; then
-    step "checking a hello-world crate"
+    say "Checking that blaze can build a hello-world crate (the first run may download Rust)..."
     mkdir -p "$tmp/hello/src"
     printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n' > "$tmp/hello/Cargo.toml"
     printf 'fn main() { println!("hello"); }\n' > "$tmp/hello/src/main.rs"
     if ! (cd "$tmp/hello" && BLAZE_HOME="$blaze_home" "$bin/blaze" check --color never) >"$tmp/check" 2>&1; then
-        fail "blaze ${tag:+${tag#v} }is installed but cannot check a hello-world crate, so every build would fail too." \
-            "$(tail -n 20 "$tmp/check")
+        check_note="blaze ${tag:+${tag#v} }is installed but could not check a hello-world crate:
 
-This is a bug in the release, not in your machine: https://github.com/$REPO/issues
-Another release may work: run this again with --version V or --channel canary."
+$(tail -n 20 "$tmp/check" | sed 's/^/    /')
+
+If the output above names a download or network error, run \`blaze check\` in any Rust project
+once you are online; it retries. Otherwise this release may be broken: please report it at
+https://github.com/$REPO/issues, and try another with --version V or --channel canary."
     fi
 fi
 
@@ -605,3 +610,7 @@ say ""
 say "    $run"
 say ""
 say "Tip: enable smart <Tab> completions: blaze completions --install  (zsh, bash, fish, nushell)"
+if [ -n "$check_note" ]; then
+    printf '\nerror: %s\n' "$check_note" >&2
+    exit 1
+fi
