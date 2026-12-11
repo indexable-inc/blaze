@@ -1,6 +1,6 @@
 ---
 name: debugging
-description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`, plus **`.orc` causal telemetry & inner oracles**: `blaze run -q -p scripts --bin swarm -- kpi report` (BOCPD changepoint detection & Pearl back-door stratification over `tools/orc/kpis.tab`), `scripts --bin swarm -- calibrate` (Brier score & bias factor over `tools/orc/priors.tab` + `forbid(bin, mode)`), `scripts --bin swarm -- ab` (interleaved `AB`/`BA` + `BF10`), and `<30s` inner falsifiers (`canary_ladder`, `smith`, `perfladder`) assuming `E[bugs_left] >= 2` before re-entering slow outer loops. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
+description: "How to find out why a blaze run did what it did from what it records: `.blaze/profile.txt` (each phase's tasks planned and entered, wasted entries, why tasks were entered), `.blaze/start.txt`, `--stats`, `--status-every` and the signal status, `blaze why <file[::item]>` and `blaze explain <status>`, plus **`.orc` causal telemetry & inner oracles**: `blaze run -q -p scripts --bin swarm -- kpi report` (BOCPD changepoint detection & Pearl back-door stratification over `tools/orc/kpis.tab`), `scripts --bin swarm -- calibrate` (Brier score & bias factor over `tools/orc/priors.tab` + `forbid(bin, mode)`), `scripts --bin swarm -- ab` (interleaved `AB`/`BA` + `BF10`), and `<30s` inner falsifiers (`canary_ladder`, `smith`, `perfladder`) assuming `E[bugs_left] >= 2` before re-entering slow outer loops. Also the method: reproduce, capture, claim a cause, remove it and watch the effect go, never silently bypassing a broken shared `~/.blaze/store` with a scratch `/tmp` `BLAZE_HOME` (stop/escalate and fix store bugs immediately as P0), defaulting to code-only `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c model_reasoning_effort=low` for heavy codebase exploration and bug diagnosis (escalating to `medium`/`high` only when stuck on a hard bug; zero git/PR/CI/deploy ops; our `inherit`-model workers orchestrate, verify, and land), **Prevent-by-Construction on Failure** (on any build, test, CI, or runtime failure, explain in plain prose why it failed and what cleaner code, type/invariant, PL/`bstd` feature, or lint prevents the entire failure class by construction, and implement it — never point-patch), and separating verified facts from guesses in plain English. Adding spans and making a speed claim are `perf-and-tracing`; how memory is meant to be held is `memory-and-data`. Load before debugging a slow, rerunning, memory-hungry or non-converging build, before reading the profile, and before making a claim about why a build did something."
 ---
 
 # Debugging blaze from its profile
@@ -145,7 +145,7 @@ valid work, wiping warm caches/worktrees, or waiting hours on slow remote CI. **
 Order (Cheapest Falsifier First) & Tightest Loop (`µs/ms -> ms -> s -> min`):** In every pipeline —
 compiler phases, CI/release workflows, network/storage protocols, test suites, and agent edit-verify
 loops — order checks strictly by ascending cost (**µs/ms graph/hash/schema/version/pin/flag
-invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.2-sol -c model_reasoning_effort=low`
+invariants -> ms syntax/signatures/wire framing -> fast `gpt-6.3-astra -c model_reasoning_effort=low`
 pre-test diff review -> s targeted unit/DST/check -> min full build/release/real-project run**) so
 cheap invariants fail at millisecond 0. **Never hide a cheap check behind an expensive stage** and
 never pay for a huge loop (`std` compile, full workspace check, standalone AOT/release binary) when
@@ -171,17 +171,16 @@ repo, exit status, unchecked item count, and root cause upfront.
 
 ## codex-for-big-refactors (rule 104)
 
-**Default `codex` `gpt-6.2-sol` worker for exploration, diagnosis, big edits & pre-test diff review
-(`blaze codemod` -> code-only `codex` `gpt-6.2-sol` -> fast pre-test diff review -> our `inherit`
-workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
-model_reasoning_effort=low` (code-only, fast mode; `low` is the lowest valid reasoning level for
-`gpt-6.2-sol` — escalate to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
+**Default `codex` `gpt-6.3-astra` worker for exploration, diagnosis, big edits & pre-test diff review
+(`blaze codemod` -> code-only `codex` `gpt-6.3-astra` -> fast pre-test diff review -> our `inherit`
+workers):** Default to `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
+model_reasoning_effort=low` (code-only; `low` by default, escalating to `medium`/`high` only when stuck on a hard bug) for **heavy codebase
 exploration, bug diagnosis, big/mechanical code edits** (paired with `blaze codemod` where
 syntax-driven), and **fast pre-test/pre-build diff review**, while our own workers (using the
 default `inherit` model) **orchestrate, verify, and land**: (1) **Deterministic sweep first (where
 syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern,
-path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.2-sol` worker
-for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.2-sol -c
+path-rename, and AST rewrites (`edit-rust-by-syntax`). (2) **Code-only `codex` `gpt-6.3-astra` worker
+for exploration, diagnosis & edits:** invoke `bunx @openai/codex@latest --yolo -m gpt-6.3-astra -c
 model_reasoning_effort=low` by default for heavy codebase exploration, root-cause bug diagnosis,
 simple well-scoped tasks, and big/mechanical multi-file edits (running edits inside a dedicated
 isolated git worktree; bump to `-c model_reasoning_effort=medium` or `high` only if stuck on a hard
@@ -190,7 +189,7 @@ any git remote, release, or ops actions — zero `git push`, zero `git merge`, z
 creation/merging (`gh pr`), zero CI triggers, zero Cloudflare commands, and zero deploy/publish
 actions. (3) **Fast pre-test / pre-build diff review before burning build/test time:** before
 running builds or tests on a change, run a fast read-only `bunx @openai/codex@latest --yolo -m
-gpt-6.2-sol -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
+gpt-6.3-astra -c model_reasoning_effort=low` review of the diff (`git diff`) to catch obvious bugs,
 missing edge cases, unwired seams, or compile errors up front (`sharpen-your-tools`), and fix any
 findings before spending build/test time. (4) **Our `inherit`-model workers own orchestration,
 verification & landing:** our own subagents/workers (using the default `inherit` model) scope briefs
