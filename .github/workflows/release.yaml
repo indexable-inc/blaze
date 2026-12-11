@@ -207,11 +207,13 @@ jobs:
             echo present=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PUBLISH_FROM_RUN/artifacts?name=$NAME" --jq .total_count)
+          # Expired artifacts are still listed (expired: true) but can no longer be downloaded.
+          count=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PUBLISH_FROM_RUN/artifacts?name=$NAME" \
+            --jq '[.artifacts[] | select(.expired | not)] | length')
           if (( count > 0 )); then
             echo present=true >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::run $PUBLISH_FROM_RUN has no $NAME, so publish treats $TARGET as missing"
+            echo "::notice::run $PUBLISH_FROM_RUN has no unexpired $NAME, so publish treats $TARGET as missing"
             echo present=false >> "$GITHUB_OUTPUT"
           fi
       - if: steps.artifact.outputs.present == 'true'
