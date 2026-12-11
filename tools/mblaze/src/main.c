@@ -28,6 +28,7 @@ static void print_usage(FILE *out) {
                   "  --extern <n>=<path>  Load external crate <n> from <path> (repeatable)\n"
                   "  --cfg feature=<name> Enable a feature for the input and loaded crates\n"
                   "  --workspace <dir>    Resolve Cargo.toml workspace deps in topological order\n"
+                  "  --workspace-pkg <name>  Select a crate from the resolved workspace graph\n"
                   "  --print-graph        Print resolved --workspace topological crate order & exit\n"
                   "  --all-errors, --keep-going  Recover and collect errors across items (default)\n"
                   "  --group-errors, --error-summary  Print grouped diagnostics to stderr\n"
@@ -151,6 +152,7 @@ int main(int argc, char **argv) {
     const char *explicit_crate_name = NULL;
     const char *output_path = NULL;
     const char *ws_dir = NULL;
+    const char *ws_pkg = NULL;
     const char *rt_header = "mblaze_rt.h";
     bool check_only = false;
     bool is_lib = false;
@@ -269,6 +271,14 @@ int main(int argc, char **argv) {
             ws_dir = argv[i];
             continue;
         }
+        if (strcmp(arg, "--workspace-pkg") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                (void)fprintf(stderr, "mblaze error: '--workspace-pkg' requires a package or library name\n");
+                return 1;
+            }
+            ws_pkg = argv[++i];
+            continue;
+        }
         if (strcmp(arg, "--cfg") == 0) {
             const char prefix[] = "feature=";
             if (i + 1 >= argc || strncmp(argv[i + 1], prefix, sizeof(prefix) - 1u) != 0 ||
@@ -322,11 +332,20 @@ int main(int argc, char **argv) {
         input_path = arg;
     }
 
+    if (ws_pkg != NULL && ws_dir == NULL) {
+        (void)fprintf(stderr, "mblaze error: '--workspace-pkg' requires '--workspace'\n");
+        return 1;
+    }
+
     memset(&ws_graph, 0, sizeof(ws_graph));
     if (ws_dir != NULL) {
         MbTargetCfg tcfg = mb_target_cfg_host();
         MbResolveOpts ropts;
         MbWsError werr;
+        size_t selected_root_idx = 0u;
+        size_t *sub_order = NULL;
+        const size_t *order_ptr;
+        size_t order_count;
         size_t ti;
         tcfg.target_arch = "c99";
         tcfg.target_os = "macos";
@@ -344,21 +363,39 @@ int main(int argc, char **argv) {
             return 1;
         }
         has_ws_graph = true;
+        order_ptr = ws_graph.topo_order;
+        order_count = ws_graph.topo_count;
+        if (ws_pkg != NULL) {
+            sub_order = calloc(order_count > 0u ? order_count : 1u, sizeof(*sub_order));
+            if (sub_order == NULL) {
+                (void)fprintf(stderr, "mblaze workspace error: out of memory selecting '%s' (%s)\n", ws_pkg, ws_dir);
+                mb_ws_graph_free(&ws_graph);
+                return 1;
+            }
+            if (!mb_ws_select_subgraph(&ws_graph, ws_pkg, &selected_root_idx, sub_order,
+                                       ws_graph.topo_count, &order_count, &werr)) {
+                (void)fprintf(stderr, "mblaze workspace error: %s (%s)\n", werr.message, werr.path);
+                free(sub_order);
+                mb_ws_graph_free(&ws_graph);
+                return 1;
+            }
+            order_ptr = sub_order;
+        }
         if (print_graph) {
-            for (ti = 0u; ti < ws_graph.topo_count; ti += 1u) {
-                const MbGraphNode *gn = &ws_graph.nodes[ws_graph.topo_order[ti]];
+            for (ti = 0u; ti < order_count; ti += 1u) {
+                const MbGraphNode *gn = &ws_graph.nodes[order_ptr[ti]];
                 (void)printf("%lu: %s (%s)\n", (unsigned long)ti,
                              gn->manifest.lib_name != NULL ? gn->manifest.lib_name : gn->manifest.name,
                              gn->manifest.lib_path != NULL ? gn->manifest.lib_path : "<bin-only>");
             }
+            free(sub_order);
             mb_ws_graph_free(&ws_graph);
             return 0;
         }
-        /* Node 0 is always the requested root crate; all earlier topo nodes are its local deps. */
-        for (ti = 0u; ti < ws_graph.topo_count; ti += 1u) {
-            size_t nid = ws_graph.topo_order[ti];
+        for (ti = 0u; ti < order_count; ti += 1u) {
+            size_t nid = order_ptr[ti];
             const MbGraphNode *gn = &ws_graph.nodes[nid];
-            if (nid == 0u) {
+            if (nid == selected_root_idx) {
                 root_crate_name = gn->manifest.lib_name != NULL ? gn->manifest.lib_name : gn->manifest.name;
                 if (input_path == NULL && gn->manifest.lib_path != NULL) {
                     input_path = gn->manifest.lib_path;
@@ -409,6 +446,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        free(sub_order);
     }
 
     if (input_path == NULL) {

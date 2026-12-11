@@ -261,6 +261,21 @@ bool mb_ws_resolve_graph(
 );
 void mb_ws_graph_free(MbWorkspaceGraph *graph);
 
+/*
+ * Select a resolved package or library and its transitive dependencies.
+ * The output retains the original node indices, order, and active features.
+ * out_order must have room for at least graph->topo_count indices.
+ */
+bool mb_ws_select_subgraph(
+    const MbWorkspaceGraph *graph,
+    const char *pkg_or_lib_name,
+    size_t *out_root_idx,
+    size_t *out_order,
+    size_t out_cap,
+    size_t *out_count,
+    MbWsError *err
+);
+
 /* =========================================================================
  * Cross-Crate Public Interface Table (.mbi format, O(1) lookup)
  * ========================================================================= */

@@ -2643,7 +2643,9 @@ static bool run_stage1(
             manifest_paths[i] = pal_rs;
         } else {
             t->mblaze_argv[a++] = "--workspace";
-            t->mblaze_argv[a++] = crates[i].crate_dir;
+            t->mblaze_argv[a++] = STAGE1_WS;
+            t->mblaze_argv[a++] = "--workspace-pkg";
+            t->mblaze_argv[a++] = crates[i].name;
             manifest_paths[i] = crates[i].lib_path;
         }
         t->mblaze_argv[a++] = "-o";
@@ -3231,6 +3233,7 @@ static bool collect_live_crates(Stage1Crate *crates, size_t *count, const char *
 
 static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                             const char *mblaze_bin, const uint8_t stage0_dig[32]) {
+    static const char STAGE1_WS[] = "crates/blaze-bootstrap";
     char dir[BOOTSTRAP_PATH_CAP], obj_dir[BOOTSTRAP_PATH_CAP], rt[BOOTSTRAP_PATH_CAP];
     char pal[BOOTSTRAP_PATH_CAP], harness[BOOTSTRAP_PATH_CAP], mono_rs[BOOTSTRAP_PATH_CAP];
     char header[BOOTSTRAP_PATH_CAP];
@@ -3269,7 +3272,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         !clear_stage_output(exec_log)) { return false; }
     crates = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*crates));
     if (crates == NULL ||
-        !discover_stage1_crates(mblaze_bin, "crates/blaze-bootstrap", crates,
+        !discover_stage1_crates(mblaze_bin, STAGE1_WS, crates,
                                  BOOTSTRAP_MAX_CRATES, &graph_count)) { goto cleanup; }
     count = graph_count;
     if (!collect_live_crates(crates, &count, harness)) { goto cleanup; }
@@ -3300,7 +3303,13 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
                 sources[i] = pal;
             } else {
                 t->mblaze_argv[a++] = "--workspace";
-                t->mblaze_argv[a++] = crates[i].crate_dir;
+                if (i < graph_count) {
+                    t->mblaze_argv[a++] = STAGE1_WS;
+                    t->mblaze_argv[a++] = "--workspace-pkg";
+                    t->mblaze_argv[a++] = crates[i].name;
+                } else {
+                    t->mblaze_argv[a++] = crates[i].crate_dir;
+                }
                 sources[i] = crates[i].lib_path;
             }
             t->mblaze_argv[a++] = "-o";
