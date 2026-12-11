@@ -865,7 +865,7 @@ static MbType *parse_type(MbParser *p) {
             if (!parse_path_ref(p, &tr)) {
                 return NULL;
             }
-            if (p_at(p, MB_TOK_LT)) {
+            if (p_at_lt(p)) {
                 MbType **dummy_a = NULL;
                 size_t dummy_n = 0u;
                 if (!parse_type_args(p, &dummy_a, &dummy_n)) {
@@ -2458,6 +2458,198 @@ static MbExpr *parse_closure_expr(MbParser *p, MbSpan sp, bool is_move) {
     return e;
 }
 
+static const char *qtype_prim_name(MbPrimKind pk) {
+    switch (pk) {
+        case MB_PRIM_BOOL:  return "bool";
+        case MB_PRIM_U8:    return "u8";
+        case MB_PRIM_U16:   return "u16";
+        case MB_PRIM_U32:   return "u32";
+        case MB_PRIM_U64:   return "u64";
+        case MB_PRIM_U128:  return "u128";
+        case MB_PRIM_USIZE: return "usize";
+        case MB_PRIM_I8:    return "i8";
+        case MB_PRIM_I16:   return "i16";
+        case MB_PRIM_I32:   return "i32";
+        case MB_PRIM_I64:   return "i64";
+        case MB_PRIM_I128:  return "i128";
+        case MB_PRIM_ISIZE: return "isize";
+        case MB_PRIM_F32:   return "f32";
+        case MB_PRIM_F64:   return "f64";
+        case MB_PRIM_CHAR:  return "char";
+        case MB_PRIM_NONE:
+        case MB_PRIM_UNIT:
+        case MB_PRIM_STR:
+        case MB_PRIM_NEVER:
+            return NULL;
+    }
+    return NULL;
+}
+
+static bool is_qtype_path_expr(const MbExpr *e) {
+    return e != NULL &&
+           e->kind == MB_EXPR_PATH &&
+           e->cast_ty != NULL &&
+           e->path_seg_count == 2u &&
+           mb_str_eq_cstr(e->path_segs[0], "__qtype");
+}
+
+static bool is_str_non_method_assoc(MbStr item) {
+    return mb_str_eq_cstr(item, "cmp") ||
+           mb_str_eq_cstr(item, "partial_cmp") ||
+           mb_str_eq_cstr(item, "default") ||
+           mb_str_eq_cstr(item, "from_utf8") ||
+           mb_str_eq_cstr(item, "from_utf8_unchecked") ||
+           mb_str_eq_cstr(item, "from_utf8_mut") ||
+           mb_str_eq_cstr(item, "from_utf8_unchecked_mut");
+}
+
+static MbExpr *lower_qtype_call_expr(MbParser *p, MbExpr *callee, MbSpan call_span,
+                                     MbExpr **args, size_t arg_count) {
+    const MbType *qt;
+    MbStr item;
+    if (!is_qtype_path_expr(callee)) {
+        return NULL;
+    }
+    qt = callee->cast_ty;
+    item = callee->path_segs[1];
+
+    /* `<&[T; N]>::try_from(slice)` / `<&mut [T; N]>::try_from(slice)` -> `(slice).try_into::<&[mut] [T; N]>()` */
+    if (qt->kind == MB_TY_REF && qt->inner != NULL && qt->inner->kind == MB_TY_ARRAY &&
+        mb_str_eq_cstr(item, "try_from") && arg_count == 1u) {
+        MbExpr *mc = alloc_expr(p, MB_EXPR_METHOD_CALL, call_span);
+        MbType **targs = (MbType **)mb_arena_alloc_array(p->arena, 1u, sizeof(MbType *), 8u);
+        targs[0] = callee->cast_ty;
+        mc->lhs = args[0];
+        mc->name = mb_str_from_cstr("try_into");
+        mc->type_args = targs;
+        mc->type_arg_count = 1u;
+        return mc;
+    }
+
+    /* `<[T]>::method::<TArgs>(recv, rest...)`, `<*const T>::method(recv, rest...)`, `<str>::method(recv, rest...)` */
+    if (arg_count >= 1u &&
+        (qt->kind == MB_TY_SLICE || qt->kind == MB_TY_RAW_PTR ||
+         (qt->kind == MB_TY_PRIM && qt->prim == MB_PRIM_STR && !is_str_non_method_assoc(item)))) {
+        MbExpr *mc = alloc_expr(p, MB_EXPR_METHOD_CALL, call_span);
+        mc->lhs = args[0];
+        mc->name = item;
+        mc->type_args = callee->type_args;
+        mc->type_arg_count = callee->type_arg_count;
+        if (arg_count > 1u) {
+            mc->args = args + 1u;
+            mc->arg_count = arg_count - 1u;
+        }
+        return mc;
+    }
+
+    return NULL;
+}
+
+static bool is_unary_slice_qmethod(MbStr item) {
+    return mb_str_eq_cstr(item, "len") ||
+           mb_str_eq_cstr(item, "is_empty") ||
+           mb_str_eq_cstr(item, "first") ||
+           mb_str_eq_cstr(item, "last") ||
+           mb_str_eq_cstr(item, "first_mut") ||
+           mb_str_eq_cstr(item, "last_mut") ||
+           mb_str_eq_cstr(item, "split_first") ||
+           mb_str_eq_cstr(item, "split_last") ||
+           mb_str_eq_cstr(item, "split_first_mut") ||
+           mb_str_eq_cstr(item, "split_last_mut") ||
+           mb_str_eq_cstr(item, "first_chunk") ||
+           mb_str_eq_cstr(item, "last_chunk") ||
+           mb_str_eq_cstr(item, "split_first_chunk") ||
+           mb_str_eq_cstr(item, "split_last_chunk") ||
+           mb_str_eq_cstr(item, "as_chunks") ||
+           mb_str_eq_cstr(item, "as_chunks_mut") ||
+           mb_str_eq_cstr(item, "as_ptr") ||
+           mb_str_eq_cstr(item, "as_mut_ptr") ||
+           mb_str_eq_cstr(item, "iter") ||
+           mb_str_eq_cstr(item, "iter_mut") ||
+           mb_str_eq_cstr(item, "to_vec") ||
+           mb_str_eq_cstr(item, "reverse") ||
+           mb_str_eq_cstr(item, "is_ascii") ||
+           mb_str_eq_cstr(item, "to_ascii_lowercase") ||
+           mb_str_eq_cstr(item, "to_ascii_uppercase");
+}
+
+static bool is_unary_str_qmethod(MbStr item) {
+    return mb_str_eq_cstr(item, "len") ||
+           mb_str_eq_cstr(item, "is_empty") ||
+           mb_str_eq_cstr(item, "as_bytes") ||
+           mb_str_eq_cstr(item, "as_ptr") ||
+           mb_str_eq_cstr(item, "trim") ||
+           mb_str_eq_cstr(item, "trim_start") ||
+           mb_str_eq_cstr(item, "trim_end") ||
+           mb_str_eq_cstr(item, "chars") ||
+           mb_str_eq_cstr(item, "char_indices") ||
+           mb_str_eq_cstr(item, "bytes") ||
+           mb_str_eq_cstr(item, "lines") ||
+           mb_str_eq_cstr(item, "split_ascii_whitespace") ||
+           mb_str_eq_cstr(item, "is_ascii") ||
+           mb_str_eq_cstr(item, "parse") ||
+           mb_str_eq_cstr(item, "to_ascii_lowercase") ||
+           mb_str_eq_cstr(item, "to_ascii_uppercase");
+}
+
+static MbExpr *lower_qtype_value_expr(MbParser *p, MbExpr *expr) {
+    const MbType *qt;
+    MbStr item;
+    if (!is_qtype_path_expr(expr)) {
+        return expr;
+    }
+    qt = expr->cast_ty;
+    item = expr->path_segs[1];
+
+    /* `<&[T; N]>::try_from` as fn value -> `|__mb_q0| __mb_q0.try_into::<&[mut] [T; N]>()` */
+    if (qt->kind == MB_TY_REF && qt->inner != NULL && qt->inner->kind == MB_TY_ARRAY &&
+        mb_str_eq_cstr(item, "try_from")) {
+        MbParam *cp = (MbParam *)mb_arena_alloc_array(p->arena, 1u, sizeof(MbParam), 8u);
+        MbExpr *arg0 = alloc_expr(p, MB_EXPR_IDENT, expr->span);
+        MbExpr *mc = alloc_expr(p, MB_EXPR_METHOD_CALL, expr->span);
+        MbType **targs = (MbType **)mb_arena_alloc_array(p->arena, 1u, sizeof(MbType *), 8u);
+        MbExpr *cl = alloc_expr(p, MB_EXPR_CLOSURE, expr->span);
+        cp[0].name = mb_str_from_cstr("__mb_q0");
+        cp[0].is_mut = false;
+        cp[0].ty = NULL;
+        cp[0].span = expr->span;
+        arg0->name = cp[0].name;
+        targs[0] = expr->cast_ty;
+        mc->lhs = arg0;
+        mc->name = mb_str_from_cstr("try_into");
+        mc->type_args = targs;
+        mc->type_arg_count = 1u;
+        cl->closure_params = cp;
+        cl->closure_param_count = 1u;
+        cl->lhs = mc;
+        return cl;
+    }
+
+    /* Unary `<[T]>::first_chunk::<N>`, `<[u32]>::len`, `<str>::len` as fn value -> `|__mb_q0| __mb_q0.method::<TArgs>()` */
+    if ((qt->kind == MB_TY_SLICE && is_unary_slice_qmethod(item)) ||
+        (qt->kind == MB_TY_PRIM && qt->prim == MB_PRIM_STR && is_unary_str_qmethod(item))) {
+        MbParam *cp = (MbParam *)mb_arena_alloc_array(p->arena, 1u, sizeof(MbParam), 8u);
+        MbExpr *arg0 = alloc_expr(p, MB_EXPR_IDENT, expr->span);
+        MbExpr *mc = alloc_expr(p, MB_EXPR_METHOD_CALL, expr->span);
+        MbExpr *cl = alloc_expr(p, MB_EXPR_CLOSURE, expr->span);
+        cp[0].name = mb_str_from_cstr("__mb_q0");
+        cp[0].is_mut = false;
+        cp[0].ty = NULL;
+        cp[0].span = expr->span;
+        arg0->name = cp[0].name;
+        mc->lhs = arg0;
+        mc->name = item;
+        mc->type_args = expr->type_args;
+        mc->type_arg_count = expr->type_arg_count;
+        cl->closure_params = cp;
+        cl->closure_param_count = 1u;
+        cl->lhs = mc;
+        return cl;
+    }
+
+    return expr;
+}
+
 static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
     const MbToken *tok = p_cur(p);
 
@@ -2582,19 +2774,22 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         return blk;
     }
 
-    /* Qualified path expression `<Type [as Trait]>::item` */
-    if (tok->kind == MB_TOK_LT) {
+    /* Qualified path expression `<Type [as Trait]>::item[::sub...][::<TArgs>]` */
+    if (p_at_lt(p)) {
         MbSpan sp = tok->span;
         MbType *qbase;
+        MbPathRef qtrait;
         MbStr item_name;
+        MbType **item_targs = NULL;
+        size_t item_targ_count = 0u;
         MbExpr *e;
-        (void)p_advance(p);
+        memset(&qtrait, 0, sizeof(qtrait));
+        (void)p_eat_lt(p);
         qbase = parse_type(p);
         if (qbase == NULL) { return NULL; }
         if (p_eat(p, MB_TOK_KW_AS)) {
-            MbPathRef tr;
-            if (!parse_path_ref(p, &tr)) { return NULL; }
-            if (p_at(p, MB_TOK_LT)) {
+            if (!parse_path_ref(p, &qtrait)) { return NULL; }
+            if (p_at_lt(p)) {
                 MbType **da = NULL;
                 size_t dn = 0u;
                 if (!parse_type_args(p, &da, &dn)) { return NULL; }
@@ -2603,15 +2798,58 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         if (!p_expect_gt(p) || !p_expect(p, MB_TOK_COLONCOLON) || !p_expect_ident(p, &item_name, NULL)) {
             return NULL;
         }
+        if (p_at(p, MB_TOK_COLONCOLON) &&
+            (p_peek(p, 1u)->kind == MB_TOK_LT || p_peek(p, 1u)->kind == MB_TOK_SHL)) {
+            (void)p_advance(p);
+            if (!parse_type_args(p, &item_targs, &item_targ_count)) { return NULL; }
+        }
+        while (p_at(p, MB_TOK_COLONCOLON) && is_ident_or_using(p_peek(p, 1u)->kind)) {
+            MbType *proj = alloc_type(p, MB_TY_ASSOC_PROJ, sp);
+            proj->inner = qbase;
+            proj->path_segs = qtrait.segs;
+            proj->path_seg_count = qtrait.seg_count;
+            proj->name = item_name;
+            proj->type_args = item_targs;
+            proj->type_arg_count = item_targ_count;
+            qbase = proj;
+            memset(&qtrait, 0, sizeof(qtrait));
+            item_targs = NULL;
+            item_targ_count = 0u;
+            (void)p_advance(p); /* '::' */
+            if (!p_expect_ident(p, &item_name, NULL)) { return NULL; }
+            if (p_at(p, MB_TOK_COLONCOLON) &&
+                (p_peek(p, 1u)->kind == MB_TOK_LT || p_peek(p, 1u)->kind == MB_TOK_SHL)) {
+                (void)p_advance(p);
+                if (!parse_type_args(p, &item_targs, &item_targ_count)) { return NULL; }
+            }
+        }
         e = alloc_expr(p, MB_EXPR_PATH, sp);
         e->cast_ty = qbase;
-        e->path_segs = (MbStr *)mb_arena_alloc_array(p->arena, 2u, sizeof(MbStr), 8u);
-        e->path_segs[0] = (qbase->kind == MB_TY_NAMED) ? qbase->name : mb_str_from_cstr("__qtype");
-        e->path_segs[1] = item_name;
-        e->path_seg_count = 2u;
-        if (p_at(p, MB_TOK_COLONCOLON) && p_peek(p, 1u)->kind == MB_TOK_LT) {
-            (void)p_advance(p);
-            if (!parse_type_args(p, &e->type_args, &e->type_arg_count)) { return NULL; }
+        e->type_args = item_targs;
+        e->type_arg_count = item_targ_count;
+        if (qbase->kind == MB_TY_NAMED && qbase->path_seg_count > 0u) {
+            size_t si;
+            e->path_seg_count = qbase->path_seg_count + 1u;
+            e->path_segs = (MbStr *)mb_arena_alloc_array(p->arena, e->path_seg_count, sizeof(MbStr), 8u);
+            for (si = 0u; si < qbase->path_seg_count; si += 1u) {
+                e->path_segs[si] = qbase->path_segs[si];
+            }
+            e->path_segs[qbase->path_seg_count] = item_name;
+        } else if (qbase->kind == MB_TY_NAMED) {
+            e->path_segs = (MbStr *)mb_arena_alloc_array(p->arena, 2u, sizeof(MbStr), 8u);
+            e->path_segs[0] = qbase->name;
+            e->path_segs[1] = item_name;
+            e->path_seg_count = 2u;
+        } else if (qbase->kind == MB_TY_PRIM && qtype_prim_name(qbase->prim) != NULL) {
+            e->path_segs = (MbStr *)mb_arena_alloc_array(p->arena, 2u, sizeof(MbStr), 8u);
+            e->path_segs[0] = mb_str_from_cstr(qtype_prim_name(qbase->prim));
+            e->path_segs[1] = item_name;
+            e->path_seg_count = 2u;
+        } else {
+            e->path_segs = (MbStr *)mb_arena_alloc_array(p->arena, 2u, sizeof(MbStr), 8u);
+            e->path_segs[0] = mb_str_from_cstr("__qtype");
+            e->path_segs[1] = item_name;
+            e->path_seg_count = 2u;
         }
         return e;
     }
@@ -3174,14 +3412,27 @@ static MbExpr *parse_postfix(MbParser *p, bool allow_struct_lit) {
     for (;;) {
         if (p_at(p, MB_TOK_LPAREN)) {
             MbSpan sp = p_cur(p)->span;
-            MbExpr *call = alloc_expr(p, MB_EXPR_CALL, sp);
-            call->callee = expr;
-            if (!parse_arg_list(p, &call->args, &call->arg_count)) {
+            MbExpr **cargs = NULL;
+            size_t carg_count = 0u;
+            MbExpr *lowered;
+            if (!parse_arg_list(p, &cargs, &carg_count)) {
                 return NULL;
             }
-            expr = call;
+            lowered = lower_qtype_call_expr(p, expr, sp, cargs, carg_count);
+            if (lowered != NULL) {
+                expr = lowered;
+                continue;
+            }
+            {
+                MbExpr *call = alloc_expr(p, MB_EXPR_CALL, sp);
+                call->callee = expr;
+                call->args = cargs;
+                call->arg_count = carg_count;
+                expr = call;
+            }
             continue;
         }
+        expr = lower_qtype_value_expr(p, expr);
         if (p_eat(p, MB_TOK_DOT)) {
             if (p_at(p, MB_TOK_INT)) {
                 MbSpan isp = p_cur(p)->span;

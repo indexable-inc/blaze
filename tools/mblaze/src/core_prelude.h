@@ -91,6 +91,11 @@ typedef enum MbCoreRecvKind {
     MB_RECV_MANUALLY_DROP,
     MB_RECV_MAYBE_UNINIT,
     MB_RECV_LAYOUT,
+    MB_RECV_STRING,
+    MB_RECV_ONCE_CELL,
+    MB_RECV_LOCAL_KEY,
+    MB_RECV_LOCATION,
+    MB_RECV_IPV4_ADDR,
     MB_RECV_COUNT
 } MbCoreRecvKind;
 
@@ -175,6 +180,12 @@ typedef enum MbCoreTypeId {
     MB_CORE_TY_ATOMIC_I64,
     MB_CORE_TY_ATOMIC_ISIZE,
     MB_CORE_TY_ATOMIC_PTR,
+    MB_CORE_TY_SPLIT_ASCII_WHITESPACE,
+    MB_CORE_TY_SPLIT,
+    MB_CORE_TY_ONCE_CELL,
+    MB_CORE_TY_IPV4_ADDR,
+    MB_CORE_TY_LOCAL_KEY,
+    MB_CORE_TY_LOCATION,
     MB_CORE_TY_COUNT
 } MbCoreTypeId;
 
@@ -367,8 +378,10 @@ typedef struct MbCoreMethodInfo {
 /*
  * Look up a built-in method on `recv`. For `MB_RECV_MUT_SLICE`, immutable
  * `MB_RECV_SLICE` methods are matched as a fallback (matching Rust `&mut [T]`
- * deref/coercion to `&[T]`). Use `mb_core_lookup_method_exact` to query a
- * single receiver table without fallback.
+ * deref/coercion to `&[T]`). Likewise, `MB_RECV_STRING` falls back to
+ * `MB_RECV_STR` (matching `String: Deref<Target = str>`). Use
+ * `mb_core_lookup_method_exact` to query a single receiver table without
+ * fallback.
  */
 const MbCoreMethodInfo *mb_core_lookup_method(MbCoreRecvKind recv,
                                               const char *method_name);
