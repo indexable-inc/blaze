@@ -512,6 +512,80 @@ else
     fi
 fi
 
+# ---------------------------------------------------------------------------------------------
+# Checking that the installed blaze can build something
+
+# The steps above only prove the files arrived. A release whose binary pins a toolchain the
+# release does not ship installs cleanly and then fails every build (#3536), so check a
+# hello-world crate the way a first `blaze run` would (without linking, so no C compiler is
+# needed). --no-toolchain asked for no downloads, and this check may download, so it is skipped.
+# Findings are reported after the rest of the install (man pages, completions, PATH) is done:
+# blaze is on disk either way. Only a failure that points at the release exits non-zero; a
+# network failure or a check that runs past its limit is a warning, since the first build retries.
+check_note=""
+check_warn=""
+check_limit=600
+if [ -z "$NO_TOOLCHAIN" ]; then
+    say "Checking that blaze can build a hello-world crate (the first run may download Rust)..."
+    mkdir -p "$tmp/hello/src"
+    printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n' > "$tmp/hello/Cargo.toml"
+    printf 'fn main() { println!("hello"); }\n' > "$tmp/hello/src/main.rs"
+    # In the background with a watchdog, since macOS has no timeout(1). A non-interactive shell
+    # starts background jobs ignoring SIGINT, so an interrupt has to stop the check itself, along
+    # with the `blaze sysroot fetch` it may have started (pkill is missing from slim containers).
+    # stdin is /dev/null so nothing can read the rest of a script piped in from curl.
+    (cd "$tmp/hello" && exec env BLAZE_HOME="$blaze_home" "$bin/blaze" check --color never) </dev/null >"$tmp/check" 2>&1 &
+    check_pid=$!
+    stop_check() {
+        if command -v pkill >/dev/null 2>&1; then pkill -TERM -P "$check_pid" 2>/dev/null || true; fi
+        kill "$check_pid" 2>/dev/null || true
+    }
+    trap 'stop_check; exit 130' INT TERM
+    waited=0
+    while kill -0 "$check_pid" 2>/dev/null && [ "$waited" -lt "$check_limit" ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    check_timed_out=""
+    if kill -0 "$check_pid" 2>/dev/null; then
+        stop_check
+        check_timed_out=1
+    fi
+    if wait "$check_pid"; then check_status=0; else check_status=$?; fi
+    trap 'exit 130' INT TERM
+    # The last lines of the check's output, as an indented block after a blank line, if any.
+    check_tail=$(tail -n 20 "$tmp/check" | sed 's/^/    /')
+    if [ -n "$check_tail" ]; then check_tail="
+
+$check_tail"; fi
+    if [ -n "$check_timed_out" ]; then
+        check_warn="blaze ${tag:+${tag#v} }is installed, but checking a hello-world crate took over ${check_limit}s and was stopped.$check_tail
+
+Run \`blaze check\` in any Rust project to finish setting it up."
+    elif [ "$check_status" -ne 0 ]; then
+        # blaze reports any trouble fetching the pinned toolchain the same way, so look at what the
+        # fetch said. A 404 or 410, a checksum or bundle it refused, or a fetch that ran but left no
+        # toolchain mean the release itself is wrong. No answer, a proxy's 403 or 407, a 408, 429 or
+        # 5xx, a time limit, or another process holding the shelf lock are the network or the
+        # server, and the first build retries them. Anything else is blaze itself.
+        check_download_failed=""
+        if grep -Eq 'HTTP (404|410)|SHA-256 mismatch|BZSB01 bundle:|shelf blob [0-9a-f]* invalid|the .fetch. feature|succeeded without installing' "$tmp/check"; then
+            :
+        elif grep -Eq 'streaming sysroot from [^ ]*: (HTTP (403|407|408|429|5[0-9][0-9])|[^H])|sysroot fetch --target [^ ]*. timed out after|timed out waiting for|waiting for toolchain shelf lock' "$tmp/check"; then
+            check_download_failed=1
+        fi
+        if [ -n "$check_download_failed" ]; then
+            check_warn="blaze ${tag:+${tag#v} }is installed, but Rust could not be downloaded to check a hello-world crate.$check_tail
+
+Run \`blaze check\` in any Rust project once you are online; it retries."
+        else
+            check_note="blaze ${tag:+${tag#v} }is installed but could not check a hello-world crate.$check_tail
+
+This release may be broken: please report it at https://github.com/$REPO/issues, and try
+another with --version V or --channel canary."
+        fi
+    fi
+fi
 if [ -z "$NO_MAN" ]; then
     if "$bin/blaze" man --install >/dev/null 2>&1; then
         step "installed man pages in ${XDG_DATA_HOME:-$HOME/.local/share}/man/man1"
@@ -584,3 +658,10 @@ say ""
 say "    $run"
 say ""
 say "Tip: enable smart <Tab> completions: blaze completions --install  (zsh, bash, fish, nushell)"
+if [ -n "$check_warn" ]; then
+    printf '\nwarning: %s\n' "$check_warn" >&2
+fi
+if [ -n "$check_note" ]; then
+    printf '\nerror: %s\n' "$check_note" >&2
+    exit 1
+fi
