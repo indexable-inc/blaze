@@ -24,6 +24,7 @@ Blaze is a full-stack Rust toolchain and runtime (language, comptime, standard l
 - **Be maximally dry, short, and plain (3–6 lines by default).** Skip rhetorical filler, label padding, status walls, internal IDs, commit hashes, and plumbing; people can ask for more.
 - **Teach cleanly.** Explain *why* simply and clear up misconceptions early; never mention or narrate your own communication rules.
 - **Ground status and ETAs in recent progress.** Put concrete progress fractions upfront (e.g. `5/130 crates`), state what finished over what time, list what remains (noting hard parts), and extrapolate plainly (you are bad at guessing duration); use a concise Mermaid task DAG when helpful for multi-track plans.
+- **Warm/cold timing markers:** use `🔅` for warm timings/runs and `🧊` for cold timings/runs (e.g. `🧊 4m 10s / 🔅 0.58 s`) — the sole emoji exception in otherwise emoji-free prose.
 - **On failure:** state why it broke and how we prevent the class for good.
 
 ## Code Review Red Lines
