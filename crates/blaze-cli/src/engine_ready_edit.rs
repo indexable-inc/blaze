@@ -32,6 +32,7 @@ use blaze_ids::ContentId;
 
 use crate::CliError;
 use crate::engine_answer::Stored;
+use crate::engine_check::EngineCheckError;
 
 /// Every task the outlined files plan, onto `into`: each file's outline, its bodies (none for a
 /// file of a skipped target only, `skipped` sorted), its heads (when the crates' names are
@@ -821,6 +822,11 @@ impl core::fmt::Display for Woke {
     }
 }
 
+/// The files an outline's `parts` name, in order: the module tree the phase path's walk follows.
+fn files_of(parts: &[Part]) -> impl Iterator<Item = (Name, Locate)> + '_ {
+    parts.iter().filter(|part| matches!(part.locate, Locate::File { .. })).map(|part| (part.name, part.locate))
+}
+
 /// THE FORWARD WAKE of `check --driver=ready` (steps 1 to 4 above, the dry run's, rule 30) over
 /// the edit's files (`files`: each edited file with today's plan of it, engine_check.rs
 /// `checking`'s edit list) and today's outlines (`outlined`, sorted by name): each file's
@@ -840,7 +846,6 @@ pub(crate) fn wake<'a>(
     files: &[(Name, &[blaze_engine::Planned])],
     alloc: blaze_own::SharedAlloc<'a>,
 ) -> Result<(SVec<'a, Name>, Woke), CliError> {
-    use crate::engine_check::EngineCheckError;
     let mut woke = Woke::default();
     let mut moved: SVec<'a, Moved> = SVec::new_in(alloc);
     let mut woken: SVec<'a, (Name, Woken)> = SVec::new_in(alloc);
@@ -912,9 +917,6 @@ pub(crate) fn wake<'a>(
         // The files this outline names, as the stored one named them: the module tree the
         // phase path's walk follows. Moved, the ready path cannot serve the edit (it walks no
         // tree: a file reached now or no longer would have no plan, or keep its rows).
-        fn files_of(parts: &[Part]) -> impl Iterator<Item = (Name, Locate)> + '_ {
-            parts.iter().filter(|part| matches!(part.locate, Locate::File { .. })).map(|part| (part.name, part.locate))
-        }
         if !files_of(&old.parts).eq(files_of(new_parts)) {
             return Err(EngineCheckError::ReadyRefused(ReadyRefused::ModuleTree { file }).into());
         }
