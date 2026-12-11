@@ -355,7 +355,8 @@ static bool skip_inner_attrs(MbParser *p) {
 }
 
 /* Parse outer attributes `#[...]`, flagging `#[cfg(test)]` and extracting `#[path = "..."]` */
-static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_path_attr, bool *out_comptime) {
+static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_path_attr,
+                                bool *out_comptime, bool *out_derive_default) {
     if (out_cfg_test != NULL) {
         *out_cfg_test = false;
     }
@@ -367,6 +368,16 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
     }
     while (p_at(p, MB_TOK_HASH) && p_peek(p, 1u)->kind == MB_TOK_LBRACKET) {
         (void)p_advance(p); /* '#' */
+        if (out_derive_default != NULL && mb_str_eq_cstr(p_peek(p, 1u)->text, "derive") &&
+            p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
+            size_t pos = p->pos + 3u;
+            while (pos < p->token_count && p->tokens[pos].kind == MB_TOK_IDENT) {
+                if (mb_str_eq_cstr(p->tokens[pos++].text, "Default")) {
+                    *out_derive_default = true;
+                }
+                if (pos == p->token_count || p->tokens[pos++].kind != MB_TOK_COMMA) { break; }
+            }
+        }
         if (out_comptime != NULL &&
             p_peek(p, 1u)->kind == MB_TOK_IDENT &&
             mb_str_eq_cstr(p_peek(p, 1u)->text, "rustc_comptime")) {
@@ -396,7 +407,7 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
 }
 
 static bool parse_outer_attrs(MbParser *p, bool *out_cfg_test) {
-    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL);
+    return parse_outer_attrs_ex(p, out_cfg_test, NULL, NULL, NULL);
 }
 
 static bool parse_vis(MbParser *p, bool *out_is_pub) {
@@ -817,7 +828,8 @@ static bool parse_generic_params(MbParser *p, MbGenericParam **out_params, size_
     return true;
 }
 
-static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param_count) {
+static bool parse_where_bounds(MbParser *p, MbGenericParam *params, size_t param_count,
+                               MbVec *outer_params) {
     if (!p_eat(p, MB_TOK_KW_WHERE)) {
         return true;
     }
@@ -868,12 +880,24 @@ static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param
                     break;
                 }
             }
+            if (i == param_count && extra_n > 0u && outer_params != NULL) {
+                MbGenericParam param = { .name = lhs_ty->name, .bounds = extra,
+                                         .bound_count = extra_n, .span = lhs_ty->span };
+                if (!vec_push(outer_params, &param)) {
+                    p_error(p, lhs_ty->span, "out of memory");
+                    return false;
+                }
+            }
         }
         if (!p_eat(p, MB_TOK_COMMA)) {
             break;
         }
     }
     return true;
+}
+
+static bool parse_where_clause(MbParser *p, MbGenericParam *params, size_t param_count) {
+    return parse_where_bounds(p, params, param_count, NULL);
 }
 
 static MbType *parse_type(MbParser *p) {
@@ -4406,6 +4430,8 @@ static MbItem *parse_fn(
     MbStr name;
     MbGenericParam *generics = NULL;
     size_t generic_count = 0u;
+    MbGenericParam *outer_where_params = NULL;
+    size_t outer_where_param_count = 0u;
     MbSelfKind self_kind = MB_SELF_NONE;
     MbVec params;
     MbVec param_pats;
@@ -4655,12 +4681,16 @@ static MbItem *parse_fn(
         }
     }
 
-    if (!parse_where_clause(p, generics, generic_count)) {
+    MbVec outer;
+    vec_init(&outer, sizeof(MbGenericParam));
+    if (!parse_where_bounds(p, generics, generic_count, allow_self ? &outer : NULL)) {
         vec_free(&params);
         vec_free(&param_pats);
         vec_free(&usings);
+        vec_free(&outer);
         return NULL;
     }
+    outer_where_params = (MbGenericParam *)vec_freeze(p->arena, &outer, 8u, &outer_where_param_count);
 
     /* Also support `where ... using cap: Ty` after a `where` clause */
     if (p_eat(p, MB_TOK_KW_USING)) {
@@ -4756,6 +4786,8 @@ static MbItem *parse_fn(
     item->name = name;
     item->generics = generics;
     item->generic_count = generic_count;
+    item->outer_where_params = outer_where_params;
+    item->outer_where_param_count = outer_where_param_count;
     item->self_kind = self_kind;
     item->params = (MbParam *)vec_freeze(p->arena, &params, 8u, &item->param_count);
     item->usings = (MbUsingParam *)vec_freeze(p->arena, &usings, 8u, &item->using_count);
@@ -5580,10 +5612,11 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         bool is_default = false;
         bool is_unsafe = false;
         bool is_comptime = false;
+        bool derives_default = false;
         MbStr path_attr = mb_str_empty();
         MbItem *it = NULL;
 
-        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime)) {
+        if (!parse_outer_attrs_ex(p, &skip_cfg_test, &path_attr, &is_comptime, &derives_default)) {
             goto item_failed;
         }
         if (p_eat(p, MB_TOK_SEMI)) {
@@ -5649,7 +5682,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 while (!p_at(p, MB_TOK_RBRACE) && !p_at(p, MB_TOK_EOF)) {
                     bool f_skip = false;
                     bool f_pub = false;
-                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL)) {
+                    if (!parse_outer_attrs_ex(p, &f_skip, NULL, NULL, NULL)) {
                         goto item_failed;
                     }
                     if (!parse_vis(p, &f_pub)) {
@@ -5741,6 +5774,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         if (skip_cfg_test) {
             continue;
         }
+        it->derives_default = derives_default && it->kind == MB_ITEM_STRUCT;
         if (is_comptime && it->kind == MB_ITEM_FN && it->body != NULL) {
             MbExpr *loop_blk = alloc_expr(p, MB_EXPR_BLOCK, it->span);
             MbExpr *loop_e = alloc_expr(p, MB_EXPR_LOOP, it->span);

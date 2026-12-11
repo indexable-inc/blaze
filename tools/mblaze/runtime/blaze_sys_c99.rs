@@ -223,7 +223,32 @@ pub mod facts {
     }
 }
 
+pub mod power {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum PowerSource {
+        Ac,
+        Battery,
+        Unknown,
+    }
+}
+
+pub use power::PowerSource;
+
 pub mod posix {
+    #[allow(non_camel_case_types)]
+    pub mod types {
+        pub type pid_t = i32;
+        pub type uid_t = u32;
+        pub type socklen_t = u32;
+        pub type sighandler_t = usize;
+
+        #[cfg(target_os = "macos")]
+        pub type dev_t = i32;
+
+        #[cfg(target_os = "macos")]
+        pub type sa_family_t = u8;
+    }
+
     pub mod io {
         use core::ops::BitOr;
         use core::ptr::NonNull;
@@ -232,6 +257,29 @@ pub mod posix {
             mb_sys_madvise, mb_sys_mmap_at, mb_sys_mprotect, mb_sys_munmap,
             mb_sys_open_ro, mb_sys_read_fd,
         };
+
+        /// Darwin `struct iovec` (sys/_types/_iovec_t.h): exactly two words.
+        /// Unlike `Path`, this raw descriptor stores no reference. mblaze emits
+        /// PhantomData as a C field, so it cannot carry the borrow here.
+        #[cfg(target_os = "macos")]
+        #[repr(C)]
+        pub struct IoSliceMutRepr {
+            base: *mut u8,
+            len: usize,
+        }
+
+        /// The PAL lifetime spelling is erased; callers must keep the buffer
+        /// live and exclusively borrowed while an OS call uses the descriptor.
+        /// A lifetime alias avoids an invalid unused lifetime on the struct.
+        #[cfg(target_os = "macos")]
+        pub type IoSliceMut<'a> = IoSliceMutRepr;
+
+        #[cfg(target_os = "macos")]
+        impl IoSliceMutRepr {
+            pub const fn new<'a>(into: &'a mut [u8]) -> IoSliceMut<'a> {
+                IoSliceMutRepr { base: into.as_mut_ptr(), len: into.len() }
+            }
+        }
 
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum ClockId {
@@ -404,8 +452,103 @@ pub mod posix {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[allow(non_camel_case_types)]
+    pub mod net {
+        use super::types::{sa_family_t, socklen_t};
+
+        /// Darwin `struct sockaddr_storage` (sys/socket.h).
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        pub struct sockaddr_storage {
+            pub ss_len: u8,
+            pub ss_family: sa_family_t,
+            pad1: [u8; 6],
+            align: i64,
+            pad2: [u8; 112],
+        }
+
+        impl sockaddr_storage {
+            pub const ZERO: sockaddr_storage = sockaddr_storage {
+                ss_len: 0,
+                ss_family: 0,
+                pad1: [0; 6],
+                align: 0,
+                pad2: [0; 112],
+            };
+        }
+
+        /// Address bytes embedded only in `in6_pktinfo`; this is not a
+        /// stand-alone `in6_addr` ABI type (which requires alignment 4).
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(C)]
+        pub struct In6PktinfoAddr {
+            pub s6_addr: [u8; 16],
+        }
+
+        /// Darwin `struct in6_pktinfo` (netinet6/in6.h). The whole packet info's
+        /// alignment comes from the u32 index: size 20, alignment 4, index at 16.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[repr(C)]
+        pub struct in6_pktinfo {
+            pub ipi6_addr: In6PktinfoAddr,
+            pub ipi6_ifindex: u32,
+        }
+
+        impl in6_pktinfo {
+            pub const ZERO: in6_pktinfo = in6_pktinfo {
+                ipi6_addr: In6PktinfoAddr { s6_addr: [0; 16] },
+                ipi6_ifindex: 0,
+            };
+        }
+
+        /// Darwin `struct msghdr` (sys/socket.h), with int/socklen_t lengths.
+        /// The caller keeps all pointed-to buffers and descriptors live.
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        pub struct msghdr {
+            pub msg_name: *mut core::ffi::c_void,
+            pub msg_namelen: socklen_t,
+            pub msg_iov: *mut super::io::IoSliceMut<'static>,
+            pub msg_iovlen: i32,
+            pub msg_control: *mut core::ffi::c_void,
+            pub msg_controllen: socklen_t,
+            pub msg_flags: i32,
+        }
+
+        impl msghdr {
+            pub const ZERO: msghdr = msghdr {
+                msg_name: core::ptr::null_mut(),
+                msg_namelen: 0,
+                msg_iov: core::ptr::null_mut(),
+                msg_iovlen: 0,
+                msg_control: core::ptr::null_mut(),
+                msg_controllen: 0,
+                msg_flags: 0,
+            };
+        }
+    }
+
     pub mod proc {
         use super::super::{Errno, mb_sys_sched_yield};
+
+        // Darwin directory-entry attribute masks from sys/attr.h.
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_NAME: u32 = 0x0000_0001;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_DEVID: u32 = 0x0000_0002;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_CHGTIME: u32 = 0x0000_0800;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_ACCESSMASK: u32 = 0x0002_0000;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_FILEID: u32 = 0x0200_0000;
+        #[cfg(target_os = "macos")]
+        pub const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
 
         pub fn sched_yield() -> Result<(), Errno> {
             let rc = unsafe { mb_sys_sched_yield() };
@@ -415,6 +558,28 @@ pub mod posix {
 
     pub mod signal {
         use super::super::{Errno, mb_sys_abort, mb_sys_errno};
+
+        pub const SIGILL: i32 = 4;
+        pub const SIGTRAP: i32 = 5;
+        #[cfg(target_os = "macos")]
+        pub const SIGBUS: i32 = 10;
+        pub const SIGSEGV: i32 = 11;
+
+        /// Darwin libSystem `struct sigaction` (sys/signal.h).
+        #[cfg(target_os = "macos")]
+        #[allow(non_camel_case_types)]
+        #[derive(Clone, Copy, Debug)]
+        #[repr(C)]
+        pub struct sigaction {
+            pub sa_sigaction: super::types::sighandler_t,
+            pub sa_mask: u32,
+            pub sa_flags: i32,
+        }
+
+        #[cfg(target_os = "macos")]
+        impl sigaction {
+            pub const DEFAULT: sigaction = sigaction { sa_sigaction: 0, sa_mask: 0, sa_flags: 0 };
+        }
 
         pub fn errno() -> Errno {
             // SAFETY: the PAL reads errno for the calling thread.

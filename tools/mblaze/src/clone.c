@@ -175,54 +175,23 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
         return NULL;
     }
 
-    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count == 2u &&
-        ty->type_arg_count == 0u) {
+    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count > 1u) {
         MbStrBuf qsb;
-        const MbType *rep;
         mb_strbuf_init(&qsb);
         mb_strbuf_push_str(&qsb, ty->path_segs[0]);
         mb_strbuf_push_cstr(&qsb, "::");
         mb_strbuf_push_str(&qsb, ty->path_segs[1]);
-        rep = subst_lookup(s, mb_strbuf_as_str(&qsb));
+        const MbType *projection = subst_lookup(s, mb_strbuf_as_str(&qsb));
         mb_strbuf_free(&qsb);
-        if (rep != NULL) {
-            out = mb_clone_type_subst(arena, rep, NULL);
-            out->assoc_binding_name = ty->assoc_binding_name;
-            return out;
-        }
-    }
-    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count > 1u) {
-        const MbType *rep = subst_lookup(s, ty->path_segs[0]);
-        if (rep != NULL) {
-            MbType *base = mb_clone_type_subst(arena, rep, NULL);
-            for (i = 1u; i < ty->path_seg_count; i += 1u) {
-                MbType *proj = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
-                proj->kind = MB_TY_ASSOC_PROJ;
-                proj->span = ty->span;
-                proj->name = ty->path_segs[i];
-                proj->inner = base;
-                proj->resolved_sym_idx = -1;
-                proj->closure_id = -1;
-                proj->dyn_trait_idx = -1;
-                base = proj;
-            }
-            if (ty->type_arg_count > 0u) {
-                base->type_arg_count = ty->type_arg_count;
-                base->type_args = (MbType **)mb_arena_alloc_array(arena, ty->type_arg_count, sizeof(MbType *), 8u);
-                for (i = 0u; i < ty->type_arg_count; i += 1u) {
-                    base->type_args[i] = mb_clone_type_subst(arena, ty->type_args[i], s);
-                }
-            }
-            base->assoc_binding_name = ty->assoc_binding_name;
-            return base;
-        }
-    }
 
-    if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count >= 2u) {
         const MbType *rep = subst_lookup(s, ty->path_segs[0]);
-        if (rep != NULL) {
-            out = mb_clone_type_subst(arena, rep, NULL);
-            for (i = 1u; i < ty->path_seg_count; i += 1u) {
+        bool use_projection = projection != NULL &&
+            (ty->path_seg_count > 2u || ty->type_arg_count == 0u || projection->kind == MB_TY_ASSOC_PROJ);
+        if (use_projection || rep != NULL) {
+            size_t first_segment = use_projection ? 2u : 1u;
+            out = mb_clone_type_subst(arena, use_projection ? projection : rep, NULL);
+            if (use_projection) { out->span = ty->span; }
+            for (i = first_segment; i < ty->path_seg_count; i += 1u) {
                 MbType *proj = (MbType *)mb_arena_alloc(arena, sizeof(MbType), 8u);
                 *proj = (MbType){
                     .kind = MB_TY_ASSOC_PROJ,
@@ -239,6 +208,7 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
                 out->type_args = clone_type_args(arena, ty->type_args, ty->type_arg_count, s);
                 out->type_arg_count = ty->type_arg_count;
             }
+            out->assoc_binding_name = ty->assoc_binding_name;
             return out;
         }
     }
@@ -264,7 +234,7 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     if (ty->type_arg_count > 0u) {
         out->type_args = clone_type_args(arena, ty->type_args, ty->type_arg_count, s);
     }
-    if (ty->projection_trait_arg_count > 0u) {
+    if (ty->projection_context == NULL && ty->projection_trait_arg_count > 0u) {
         out->projection_trait_args = clone_type_args(arena, ty->projection_trait_args, ty->projection_trait_arg_count, s);
     }
     if (ty->inner != NULL) {
@@ -439,7 +409,8 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
         out->path_segs = clone_segs_subst(arena, e->path_segs, e->path_seg_count, s);
         if (e->kind == MB_EXPR_PATH && e->path_seg_count == 2u && e->cast_ty == NULL) {
             const MbType *rep = subst_lookup(s, e->path_segs[0]);
-            if (rep != NULL && (rep->kind == MB_TY_TUPLE || rep->kind == MB_TY_PRIM)) {
+            if (rep != NULL && rep->kind != MB_TY_NAMED && rep->kind != MB_TY_TYPE_PARAM &&
+                rep->kind != MB_TY_INFER && rep->kind != MB_TY_CONST_VAL) {
                 out->cast_ty = mb_clone_type_subst(arena, rep, NULL);
                 out->name = e->path_segs[0];
             }
@@ -552,7 +523,11 @@ static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const 
                 size_t g;
                 bool shadowed = false;
                 for (g = 0u; g < it->generic_count; g += 1u) {
-                    if (mb_str_eq(s->names[i], it->generics[g].name)) {
+                    MbStr generic = it->generics[g].name;
+                    MbStr name = s->names[i];
+                    if (mb_str_eq(name, generic) ||
+                        (name.len >= generic.len + 2u && memcmp(name.ptr, generic.ptr, generic.len) == 0 &&
+                         name.ptr[generic.len] == ':' && name.ptr[generic.len + 1u] == ':')) {
                         shadowed = true;
                         break;
                     }

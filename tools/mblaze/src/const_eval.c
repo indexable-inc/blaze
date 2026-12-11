@@ -5544,6 +5544,11 @@ static bool eval_expr_flow(
                         return true;
                     }
                 }
+                if (expr->resolved_ty != NULL && expr->resolved_ty->is_enum_ty &&
+                    expr->resolved_enum_idx >= 0 && expr->resolved_variant_idx >= 0) {
+                    *out = mb_cval_enum_unit(expr->resolved_ty->name, tail, expr->resolved_variant_idx);
+                    return true;
+                }
                 ce_set_err_named(env, MB_CERR_UNKNOWN_IDENT, expr->span, "unknown const path: ", joined);
                 return false;
             }
@@ -6007,6 +6012,12 @@ static bool eval_expr_flow(
                         }
                     }
                 }
+                if (expr->resolved_ty != NULL && expr->resolved_ty->is_enum_ty &&
+                    expr->resolved_enum_idx >= 0 && expr->resolved_variant_idx >= 0) {
+                    *out = mb_cval_enum_tuple(env->arena, expr->resolved_ty->name, tail,
+                                              expr->resolved_variant_idx, eval_args, expr->arg_count);
+                    return true;
+                }
                 if (mb_str_eq_cstr(head, "Cast") &&
                     (mb_str_eq_cstr(tail, "widen") || mb_str_eq_cstr(tail, "truncate") ||
                      mb_str_eq_cstr(tail, "narrow_or_stop") || mb_str_eq_cstr(tail, "saturate")) &&
@@ -6406,6 +6417,12 @@ static bool eval_expr_flow(
                         }
                     }
                 }
+            }
+            if (!is_enum_variant && expr->resolved_ty != NULL && expr->resolved_ty->is_enum_ty &&
+                expr->resolved_enum_idx >= 0 && expr->resolved_variant_idx >= 0) {
+                is_enum_variant = true;
+                ename = expr->resolved_ty->name;
+                vidx = expr->resolved_variant_idx;
             }
 
             {

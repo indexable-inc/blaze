@@ -68,6 +68,9 @@ typedef struct MbCorePathParts {
  */
 bool mb_core_parse_path(const char *path, MbCorePathParts *out);
 
+/* Decimal digits of a core::f32::consts or core::f64::consts value. */
+const char *mb_core_float_const_literal(const char *name, size_t len);
+
 /* -------------------------------------------------------------------------
  * Receiver families (Rank #5)
  * ------------------------------------------------------------------------- */

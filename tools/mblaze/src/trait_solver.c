@@ -196,6 +196,7 @@ void mb_ts_free(MbTraitSolver *s) {
     free(s->vars);
     free(s->undo);
     free(s->traits);
+    free(s->trait_index);
     free(s->inherent_impls);
     free(s->trait_impls);
     free(s->assumptions);
@@ -1226,14 +1227,64 @@ static MbTsSubstEntry *mb_ts_fresh_subst(
  * Registry Builders
  * ========================================================================= */
 
-static const MbTsTraitDef *mb_ts_find_trait(const MbTraitSolver *s, MbStr name) {
-    size_t i;
-    for (i = 0u; i < s->trait_count; i += 1u) {
-        if (mb_str_eq(s->traits[i].name, name)) {
-            return &s->traits[i];
-        }
+typedef struct MbTsTraitSlot {
+    uint64_t hash;
+    size_t trait_idx_plus_one;
+} MbTsTraitSlot;
+
+static uint64_t mb_ts_trait_hash(MbStr name) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0u; i < name.len; i += 1u) {
+        hash ^= (unsigned char)name.ptr[i];
+        hash *= UINT64_C(1099511628211);
     }
-    return NULL;
+    return hash;
+}
+
+static MbTsTraitSlot *mb_ts_probe_trait(const MbTraitSolver *s, MbStr name, uint64_t hash) {
+    size_t mask = s->trait_index_cap - 1u;
+    size_t pos = (size_t)hash & mask;
+    for (;;) {
+        MbTsTraitSlot *slot = &s->trait_index[pos];
+        if (slot->trait_idx_plus_one == 0u ||
+            (slot->hash == hash &&
+             mb_str_eq(s->traits[slot->trait_idx_plus_one - 1u].name, name))) {
+            return slot;
+        }
+        pos = (pos + 1u) & mask;
+    }
+}
+
+static void mb_ts_index_trait(MbTraitSolver *s, size_t idx) {
+    if (s->trait_count > s->trait_index_cap / 2u) {
+        size_t old_cap = s->trait_index_cap;
+        MbTsTraitSlot *old_index = s->trait_index;
+        if (old_cap > SIZE_MAX / 2u / sizeof(*old_index)) { mb_ts_oom("trait index"); }
+        s->trait_index_cap = old_cap == 0u ? 16u : old_cap * 2u;
+        s->trait_index = (MbTsTraitSlot *)calloc(s->trait_index_cap, sizeof(*old_index));
+        if (s->trait_index == NULL) { mb_ts_oom("trait index"); }
+        for (size_t i = 0u; i < old_cap; i += 1u) {
+            MbTsTraitSlot old = old_index[i];
+            if (old.trait_idx_plus_one != 0u) {
+                MbStr name = s->traits[old.trait_idx_plus_one - 1u].name;
+                *mb_ts_probe_trait(s, name, old.hash) = old;
+            }
+        }
+        free(old_index);
+    }
+    MbStr name = s->traits[idx].name;
+    uint64_t hash = mb_ts_trait_hash(name);
+    MbTsTraitSlot *slot = mb_ts_probe_trait(s, name, hash);
+    /* Preserve the first declaration for duplicate names. */
+    if (slot->trait_idx_plus_one == 0u) {
+        *slot = (MbTsTraitSlot){ hash, idx + 1u };
+    }
+}
+
+static const MbTsTraitDef *mb_ts_find_trait(const MbTraitSolver *s, MbStr name) {
+    if (s->trait_index_cap == 0u) { return NULL; }
+    const MbTsTraitSlot *slot = mb_ts_probe_trait(s, name, mb_ts_trait_hash(name));
+    return slot->trait_idx_plus_one == 0u ? NULL : &s->traits[slot->trait_idx_plus_one - 1u];
 }
 
 size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def) {
@@ -1271,6 +1322,7 @@ size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def) {
     idx = s->trait_count;
     s->traits[idx] = copy;
     s->trait_count += 1u;
+    mb_ts_index_trait(s, idx);
     return idx;
 }
 

@@ -26,6 +26,7 @@ typedef struct CensusOptions {
     bool emit_partial;
     bool dedup;
     bool locations;
+    bool crate_status;
 } CensusOptions;
 
 typedef struct Crate {
@@ -33,6 +34,7 @@ typedef struct Crate {
     char *dir;
     char *lib_path;
     char *pal_path;
+    bool compiler_passed;
 } Crate;
 
 typedef struct Error {
@@ -88,6 +90,7 @@ static void usage(FILE *out)
                 "  --timeout <S>       Per-worker phase timeout in seconds (default 30, 0=none)\n"
                 "  --top <N>           Limit displayed patterns\n"
                 "  --locations        List individual diagnostic locations after the summary\n"
+                "  --crate-status     Append compiler pass/fail status for every crate\n"
                 "  --check-only       Skip C emission\n"
                 "  --emit-partial     Check emitted C with clang, including after resolve errors\n"
                 "  --runtime-dir <dir>  Runtime headers for clang (default detected from repo)\n"
@@ -126,6 +129,8 @@ static int options(int argc, char **argv, CensusOptions *opts)
             opts->dedup = false;
         } else if (strcmp(arg, "--locations") == 0) {
             opts->locations = true;
+        } else if (strcmp(arg, "--crate-status") == 0) {
+            opts->crate_status = true;
         } else if (i + 1 < argc) {
             const char *value = argv[++i];
             size_t n;
@@ -282,7 +287,7 @@ static void free_crate(Crate *crate)
 
 static bool add_crate(Census *census, const CensusOptions *opts, char *line)
 {
-    Crate crate = {NULL, NULL, NULL, NULL};
+    Crate crate = {0};
     const char *cursor = line;
     size_t ignored;
     char *path;
@@ -760,12 +765,16 @@ static bool start_clang(Worker *worker, struct pollfd *poll_fd, const CensusOpti
 
 static bool finish_worker(Census *census, Worker *worker, int status)
 {
-    const Crate *crate = &census->crates[worker->crate_index];
+    Crate *crate = &census->crates[worker->crate_index];
     const char *program = worker->clang ? "clang" : "compiler";
+    const bool passed = !worker->timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
     Error error = {0};
     worker->pid = 0;
+    if (!worker->clang) {
+        crate->compiler_passed = passed;
+    }
     if (!process_line(census, worker)) return false;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    if (passed) {
         if (worker->clang) {
             ++census->clang_passing;
         } else {
@@ -868,7 +877,8 @@ static bool run_workers(Census *census, const CensusOptions *opts)
         for (i = 0u; i < jobs; ++i) {
             char buf[8192];
             ssize_t n;
-            if (poll_fds[i].revents == 0) continue;
+            /* The timeout pass can close a pipe reported ready by poll. */
+            if (poll_fds[i].fd < 0 || poll_fds[i].revents == 0) continue;
             do {
                 n = read(poll_fds[i].fd, buf, sizeof(buf));
             } while (n < 0 && errno == EINTR);
@@ -1072,6 +1082,14 @@ static bool summarize(Census *census, const CensusOptions *opts)
             (void)printf(":%" PRIu32 ":%" PRIu32 ": %s error: ",
                          diag->line, diag->col, stage_name(diag->stage));
             print_cell(diag->raw_msg);
+            (void)putchar('\n');
+        }
+    }
+    if (opts->crate_status) {
+        for (i = 0u; i < census->crate_count; ++i) {
+            const Crate *crate = &census->crates[i];
+            (void)fputs(crate->compiler_passed ? "CRATE PASS " : "CRATE FAIL ", stdout);
+            print_cell(crate->name);
             (void)putchar('\n');
         }
     }

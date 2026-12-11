@@ -296,6 +296,8 @@ typedef struct MbTraitSolver {
     MbTsTraitDef *traits;
     size_t trait_count;
     size_t trait_cap;
+    struct MbTsTraitSlot *trait_index;
+    size_t trait_index_cap;
 
     MbTsInherentImpl *inherent_impls;
     size_t inherent_impl_count;

@@ -459,7 +459,8 @@ static bool is_c99_reserved_ident(MbStr s) {
         "float", "for", "goto", "if", "inline", "int", "long", "register",
         "restrict", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "typedef", "union", "unsigned", "void", "volatile", "while",
-        "errno"
+        /* SDK headers also define these identifiers as macros. */
+        "errno", "sa_sigaction", "s6_addr"
     };
     size_t i;
     for (i = 0u; i < sizeof(KWS) / sizeof(KWS[0]); i += 1u) {
@@ -6274,20 +6275,25 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 MbStr av = emit_expr(em, e->args[0]);
                 const MbType *inner = e->rt_extra_ty;
                 MbStr out = em_fresh_tmp(em, "_mb_disc");
+                bool wrapped = e->resolved_ty->kind == MB_TY_NAMED;
+                bool is_enum = inner != NULL && inner->kind == MB_TY_NAMED && inner->is_enum_ty;
                 em_indent(em);
-                if (inner != NULL && inner->kind == MB_TY_NAMED && inner->is_enum_ty) {
-                    mb_strbuf_push_cstr(em->out, "uint32_t ");
-                    mb_strbuf_push_str(em->out, out);
-                    mb_strbuf_push_cstr(em->out, " = (");
-                    mb_strbuf_push_str(em->out, av);
-                    mb_strbuf_push_cstr(em->out, ")->tag;\n");
-                } else {
+                if (!is_enum) {
                     mb_strbuf_push_cstr(em->out, "(void)(");
                     mb_strbuf_push_str(em->out, av);
-                    mb_strbuf_push_cstr(em->out, "); uint32_t ");
-                    mb_strbuf_push_str(em->out, out);
-                    mb_strbuf_push_cstr(em->out, " = 0u;\n");
+                    mb_strbuf_push_cstr(em->out, ");\n");
+                    em_indent(em);
                 }
+                push_c_decl(em->out, e->resolved_ty, out);
+                mb_strbuf_push_cstr(em->out, wrapped ? " = { ._mb_variant = " : " = ");
+                if (is_enum) {
+                    mb_strbuf_push_char(em->out, '(');
+                    mb_strbuf_push_str(em->out, av);
+                    mb_strbuf_push_cstr(em->out, ")->tag");
+                } else {
+                    mb_strbuf_push_cstr(em->out, "0u");
+                }
+                mb_strbuf_push_cstr(em->out, wrapped ? " };\n" : ";\n");
                 return out;
             }
             if (e->rt_method == MB_RT_MEM_SIZE_OF || e->rt_method == MB_RT_MEM_ALIGN_OF) {

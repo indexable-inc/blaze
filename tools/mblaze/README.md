@@ -71,6 +71,25 @@ exit status 1. `--check` stops after resolution.
 The census groups diagnostics and deduplicates repeated reports at exact source locations.
 Add `--locations` to print each diagnostic after the summary for site-by-site comparison between runs.
 Its `--emit-partial` mode uses Clang to check the partial C output.
+
+Use `--crate-status` to append `CRATE PASS <crate-name>` or
+`CRATE FAIL <crate-name>` for each crate in discovery order. PASS means the
+mblaze process exited with status zero. Nonzero exits, signals, and timeouts
+produce FAIL. Diagnostic counts and the Clang phase are independent of this
+status.
+
+From the repository root, compare two compiler builds with bash or zsh.
+Substitute your compiler paths as needed. The first column lists crates that
+passed only before, and the second lists crates that passed only after.
+
+```bash
+/tmp/mblaze_error_census --mblaze /tmp/mblaze-before --workspace crates/blaze-bootstrap --check-only --crate-status > before.log
+/tmp/mblaze_error_census --mblaze /tmp/mblaze-after --workspace crates/blaze-bootstrap --check-only --crate-status > after.log
+LC_ALL=C comm -3 \
+  <(awk '$1 == "CRATE" && $2 == "PASS" {print $3}' before.log | LC_ALL=C sort -u) \
+  <(awk '$1 == "CRATE" && $2 == "PASS" {print $3}' after.log | LC_ALL=C sort -u)
+```
+
 Run `make -C tools/mblaze test-diag` to test diagnostics. Set `OUT` to a unique
 absolute path such as `/tmp/mblaze_w1_san` to isolate the compiler, test runner,
 and diagnostic fixtures in concurrent runs.
