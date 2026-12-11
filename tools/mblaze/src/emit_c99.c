@@ -2868,6 +2868,17 @@ static void emit_register_match_bindings(MbEmitter *em, const MbPat *pat) {
 }
 
 static MbStr emit_match_expr(MbEmitter *em, const MbExpr *e) {
+    if (e->arm_count == 0u) {
+        MbStr value = emit_expr(em, e->cond);
+        if (value.len != 0u) {
+            em_indent(em);
+            mb_strbuf_push_cstr(em->out, "(void)(");
+            mb_strbuf_push_str(em->out, value);
+            mb_strbuf_push_cstr(em->out, ");\n");
+        }
+        iter_line(em, mb_str_from_cstr("abort();"));
+        return mb_str_empty();
+    }
     MbStr scrut_val = e->cond->kind == MB_EXPR_IDENT
         ? emit_place(em, e->cond) : emit_expr(em, e->cond);
     const MbDropLocal *scrut_local = e->cond->kind == MB_EXPR_IDENT
@@ -3280,6 +3291,7 @@ static bool emit_iter_leaf(MbEmitter *em, const MbExpr *plan, const char *it,
 
     bool lines = mb_str_eq_cstr(name, "MbLines");
     bool chars = mb_str_eq_cstr(name, "MbChars");
+    bool str_escape = mb_str_eq_cstr(name, "MbStrEscapeDebug");
     bool rev_chars = mb_str_eq_cstr(name, "MbRevChars");
     bool indices = mb_str_eq_cstr(name, "MbCharIndices");
     bool utf8 = mb_str_eq_cstr(name, "MbUtf8Chunks");
@@ -3312,11 +3324,12 @@ static bool emit_iter_leaf(MbEmitter *em, const MbExpr *plan, const char *it,
         }
         return true;
     }
-    if (chars || rev_chars || indices || utf8) {
+    if (chars || str_escape || rev_chars || indices || utf8) {
         if (back && !chars && !rev_chars) { goto unsupported; }
         MbStr val = em_fresh_tmp(em, "_mb_item");
         iter_decl(em, item, val, "{0}");
         const char *fn = indices ? "mb_char_indices_next" : utf8 ? "mb_utf8_chunks_next" :
+            str_escape ? "mb_str_escape_debug_next" :
             rev_chars ? (back ? "mb_rev_chars_next_back" : "mb_rev_chars_next") :
             back ? "mb_chars_next_back" : "mb_chars_next";
         const char *args = indices ? iter_format(em, "&%s._0, &%s._1", val.ptr, val.ptr).ptr
@@ -3819,8 +3832,76 @@ static void emit_vec_resize(MbEmitter *em, const MbExpr *e, MbStr recv) {
     iter_line(em, mb_str_from_cstr("}"));
 }
 
+static void emit_clone_into(MbEmitter *em, const MbType *ty, const MbExpr *plan,
+                            int32_t fn, MbStr dst, MbStr src) {
+    if (fn >= 0) {
+        MbStr name = iter_fn(em, fn);
+        if (ty->kind == MB_TY_ARRAY) {
+            iter_line(em, iter_format(em, "%s(&(%s), &(%s));", name.ptr, src.ptr, dst.ptr));
+        } else {
+            iter_line(em, iter_format(em, "%s = %s(&(%s));", dst.ptr, name.ptr, src.ptr));
+        }
+    } else if (plan == NULL) {
+        if (ty->kind == MB_TY_ARRAY) {
+            iter_line(em, iter_format(em, "memcpy(&(%s), &(%s), sizeof(%s));",
+                                      dst.ptr, src.ptr, dst.ptr));
+        } else {
+            iter_line(em, iter_format(em, "%s = %s;", dst.ptr, src.ptr));
+        }
+    } else if (plan->rt_method == MB_RT_STRING_FROM_STR) {
+        iter_line(em, iter_format(em, "%s = MbString__from_str(%s);", dst.ptr,
+                                  emit_mb_string_slice(em, src, false).ptr));
+    } else if (ty->kind == MB_TY_ARRAY) {
+        const MbExpr *child = plan->args[0];
+        MbStr i = em_fresh_tmp(em, "_mb_clone_index");
+        iter_line(em, iter_format(em, "for (size_t %s = 0u; %s < UINT64_C(%llu); ++%s) {",
+                                  i.ptr, i.ptr, (unsigned long long)ty->array_len, i.ptr));
+        em->indent += 1u;
+        emit_clone_into(em, ty->inner, child, child != NULL ? child->resolved_fn_idx : -1,
+                        iter_format(em, "(%s)[%s]", dst.ptr, i.ptr),
+                        iter_format(em, "(%s)[%s]", src.ptr, i.ptr));
+        em->indent -= 1u;
+        iter_line(em, mb_str_from_cstr("}"));
+    } else if (ty->is_enum_ty) {
+        const MbItem *en = em->prog->enums[ty->resolved_sym_idx];
+        size_t k = 0u;
+        iter_line(em, iter_format(em, "(%s).tag = (%s).tag;", dst.ptr, src.ptr));
+        iter_line(em, iter_format(em, "switch ((%s).tag) {", src.ptr));
+        for (size_t i = 0u; i < en->variant_count; i += 1u) {
+            const MbVariantDecl *v = &en->variants[i];
+            MbStr variant = escape_c99_ident(em->arena, v->name);
+            iter_line(em, iter_format(em, "case %.*s__TAG_%.*s:",
+                                      (int)en->name.len, en->name.ptr, (int)v->name.len, v->name.ptr));
+            em->indent += 1u;
+            for (size_t j = 0u; j < drop_variant_count(v); j += 1u, k += 1u) {
+                const MbExpr *child = plan->args[k];
+                MbStr field = v->kind == MB_VAR_STRUCT ? escape_c99_ident(em->arena, v->fields[j].name)
+                                                       : iter_format(em, "_%zu", j);
+                emit_clone_into(em, drop_variant_type(v, j), child, child != NULL ? child->resolved_fn_idx : -1,
+                                iter_format(em, "(%s).data.%.*s.%.*s", dst.ptr,
+                                            (int)variant.len, variant.ptr, (int)field.len, field.ptr),
+                                iter_format(em, "(%s).data.%.*s.%.*s", src.ptr,
+                                            (int)variant.len, variant.ptr, (int)field.len, field.ptr));
+            }
+            iter_line(em, mb_str_from_cstr("break;"));
+            em->indent -= 1u;
+        }
+        iter_line(em, mb_str_from_cstr("}"));
+    } else {
+        const MbItem *st = em->prog->structs[ty->resolved_sym_idx];
+        for (size_t i = 0u; i < st->field_count; i += 1u) {
+            const MbExpr *child = plan->args[i];
+            MbStr field = escape_c99_ident(em->arena, st->fields[i].name);
+            emit_clone_into(em, st->fields[i].ty, child, child != NULL ? child->resolved_fn_idx : -1,
+                            iter_format(em, "(%s).%.*s", dst.ptr, (int)field.len, field.ptr),
+                            iter_format(em, "(%s).%.*s", src.ptr, (int)field.len, field.ptr));
+        }
+    }
+}
+
 static MbStr emit_vec_extend(MbEmitter *em, const MbExpr *e, MbStr recv) {
-    bool new_vec = e->rt_method == MB_RT_SLICE_TO_VEC;
+    bool clone_vec = e->rt_method == MB_RT_VEC_CLONE;
+    bool new_vec = e->rt_method == MB_RT_SLICE_TO_VEC || clone_vec;
     const MbExpr *source = new_vec ? e->lhs : e->args[0];
     MbStr vec;
     if (new_vec) {
@@ -3846,24 +3927,28 @@ static MbStr emit_vec_extend(MbEmitter *em, const MbExpr *e, MbStr recv) {
         MbStr slice = em_fresh_tmp(em, "_mb_slice");
         MbStr index = em_fresh_tmp(em, "_mb_index");
         MbStr value = new_vec ? recv : emit_expr(em, source);
-        MbStr entry;
-        value = emit_coerce(em, value, source->resolved_ty, e->rt_extra_ty);
-        iter_decl(em, e->rt_extra_ty, slice, mb_arena_strdup(em->arena, value));
+        const MbType *element;
+        if (clone_vec) {
+            const MbType *source_ty = mut_receiver_value_type(source->resolved_ty);
+            const MbItem *st = em->prog->structs[source_ty->resolved_sym_idx];
+            element = st->fields[0].ty->inner;
+            for (const MbType *t = source->resolved_ty; t != source_ty; t = t->inner) {
+                value = iter_format(em, "(*(%s))", value.ptr);
+            }
+            iter_decl(em, source_ty, slice, mb_arena_strdup(em->arena, value));
+        } else {
+            element = e->rt_extra_ty->inner;
+            value = emit_coerce(em, value, source->resolved_ty, e->rt_extra_ty);
+            iter_decl(em, e->rt_extra_ty, slice, mb_arena_strdup(em->arena, value));
+        }
         iter_line(em, iter_format(em, "for (size_t %s = 0u; %s < %s.len; ++%s) {",
                                   index.ptr, index.ptr, slice.ptr, index.ptr));
         em->indent += 1u;
-        if (e->resolved_fn_idx >= 0) {
-            MbStrBuf sb;
-            mb_strbuf_init(&sb);
-            push_fn_c_name(em, &sb, em->prog->fns[e->resolved_fn_idx]);
-            entry = iter_format(em, "%s(&%s.ptr[%s])", mb_strbuf_as_str(&sb).ptr,
-                                slice.ptr, index.ptr);
-            mb_strbuf_free(&sb);
-        } else {
-            entry = iter_format(em, "%s.ptr[%s]", slice.ptr, index.ptr);
-        }
         iter_grow_vec(em, vec, e->span);
-        iter_line(em, iter_format(em, "%s.ptr[%s.len++] = %s;", vec.ptr, vec.ptr, entry.ptr));
+        emit_clone_into(em, element, e->element_clone_plan, e->resolved_fn_idx,
+                        iter_format(em, "%s.ptr[%s.len]", vec.ptr, vec.ptr),
+                        iter_format(em, "%s.ptr[%s]", slice.ptr, index.ptr));
+        iter_line(em, iter_format(em, "++%s.len;", vec.ptr));
     }
     em->indent -= 1u;
     iter_line(em, mb_str_from_cstr("}"));
@@ -7912,6 +7997,12 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 bool is_sret = (fn->ret_ty != NULL && fn->ret_ty->kind == MB_TY_ARRAY);
                 MbStr sret_tmp = mb_str_empty();
                 MbStr cval = emit_expr(em, e->callee);
+                if (e->callee->resolved_ty->kind != MB_TY_REF &&
+                    e->callee->kind != MB_EXPR_IDENT && e->callee->kind != MB_EXPR_FIELD &&
+                    e->callee->kind != MB_EXPR_TUPLE_INDEX && e->callee->kind != MB_EXPR_INDEX &&
+                    !(e->callee->kind == MB_EXPR_UNARY && e->callee->un_op == MB_UN_DEREF)) {
+                    cval = emit_value_temp(em, e->callee->resolved_ty, cval);
+                }
                 if (e->arg_count > 0u) {
                     arg_strs = (MbStr *)mb_arena_alloc_array(em->arena, e->arg_count, sizeof(MbStr), 8u);
                     for (i = 0u; i < e->arg_count; i += 1u) {
@@ -8381,6 +8472,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 e->rt_method == MB_RT_VEC_EXTEND || e->rt_method == MB_RT_VEC_EXTEND_FROM_SLICE ||
                 e->rt_method == MB_RT_VEC_RESIZE ||
                 e->rt_method == MB_RT_VEC_RETAIN || e->rt_method == MB_RT_VEC_EXTRACT_IF ||
+                e->rt_method == MB_RT_VEC_CLONE || e->rt_method == MB_RT_VALUE_CLONE ||
                 e->rt_method == MB_RT_OPT_INSERT || e->rt_method == MB_RT_OPT_TAKE ||
                 e->rt_method == MB_RT_OPT_GET_OR_INSERT || e->rt_method == MB_RT_OPT_GET_OR_INSERT_WITH;
             if (borrow_receiver || (e->resolved_fn_idx >= 0 &&
@@ -8416,8 +8508,34 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 return iter_format(em, "%s(%s, %.*s, %.*s)", constructor, str.ptr,
                     (int)limit.len, limit.ptr, (int)arg.len, arg.ptr);
             }
+            if (e->rt_method == MB_RT_VALUE_CLONE) {
+                const MbType *ty = e->lhs->resolved_ty;
+                MbStr src = e->receiver_is_ptr ? pat_deref_if_ref(em, recv, ty) : recv;
+                MbStr out = em_fresh_tmp(em, "_mb_clone");
+                src = mb_str_from_cstr(mb_arena_strdup(em->arena, src));
+                iter_decl(em, e->resolved_ty, out, "{0}");
+                emit_clone_into(em, e->resolved_ty, e->element_clone_plan, e->resolved_fn_idx, out, src);
+                return out;
+            }
             if (e->rt_method == MB_RT_STRING_FROM_STR) {
                 return iter_format(em, "MbString__from_str(%.*s)", (int)recv.len, recv.ptr);
+            }
+            if (e->rt_method == MB_RT_STR_ESCAPE_DEBUG) {
+                MbStr str = em_fresh_tmp(em, "_mb_text");
+                iter_decl(em, e->lhs->resolved_ty, str, mb_arena_strdup(em->arena, recv));
+                return iter_format(em, "mb_str_escape_debug(%s.ptr, %s.len)", str.ptr, str.ptr);
+            }
+            if (e->rt_method == MB_RT_IPV4_TO_BITS || e->rt_method == MB_RT_IPV4_OCTETS) {
+                const MbType *ty = e->lhs->resolved_ty;
+                MbStr value = e->receiver_is_ptr ? pat_deref_if_ref(em, recv, ty) : recv;
+                if (e->rt_method == MB_RT_IPV4_TO_BITS) {
+                    return iter_format(em, "MbIpv4Addr__to_bits(%.*s)", (int)value.len, value.ptr);
+                }
+                MbStr octets = em_fresh_tmp(em, "_mb_octets");
+                iter_decl(em, e->resolved_ty, octets, "{0}");
+                iter_line(em, iter_format(em, "MbIpv4Addr__octets(%.*s, %s);",
+                    (int)value.len, value.ptr, octets.ptr));
+                return octets;
             }
             if (e->rt_method == MB_RT_FMT_ARGS_WRITE_STRING) {
                 const MbItem *en = em->prog->enums[e->resolved_enum_idx];
@@ -9039,6 +9157,16 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 iter_line(em, iter_format(em, "if (%s->tag == (uint32_t)%.*s__TAG_Some) {",
                                           storage.ptr, (int)src->name.len, src->name.ptr));
                 em->indent += 1;
+                if (cloned) {
+                    iter_line(em, iter_format(em, "%s.tag = (uint32_t)%.*s__TAG_Some;", out.ptr,
+                                              (int)dst->name.len, dst->name.ptr));
+                    emit_clone_into(em, target, e->element_clone_plan, e->resolved_fn_idx,
+                                    iter_format(em, "%s.data.Some._0", out.ptr),
+                                    iter_format(em, "*(%s)", payload.ptr));
+                    em->indent -= 1;
+                    iter_line(em, mb_str_from_cstr("}"));
+                    return out;
+                }
                 em_indent(em);
                 mb_strbuf_push_str(em->out, out);
                 mb_strbuf_push_cstr(em->out, " = ");
@@ -9046,12 +9174,9 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 mb_strbuf_push_cstr(em->out, "__make_Some(");
                 if (e->resolved_fn_idx >= 0) {
                     push_fn_c_name(em, em->out, em->prog->fns[e->resolved_fn_idx]);
-                    mb_strbuf_push_cstr(em->out, cloned ? "(" : "(&");
+                    mb_strbuf_push_cstr(em->out, "(&");
                     mb_strbuf_push_str(em->out, payload);
                     mb_strbuf_push_char(em->out, ')');
-                } else if (cloned) {
-                    mb_strbuf_push_char(em->out, '*');
-                    mb_strbuf_push_str(em->out, payload);
                 } else if (target->kind == MB_TY_SLICE || mb_str_eq_cstr(inner->name, "MbString")) {
                     MbStr view = is_box ? iter_format(em, "%s.ptr", payload.ptr) : payload;
                     mb_strbuf_push_char(em->out, '(');
@@ -9256,7 +9381,7 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 return mb_str_empty();
             }
             if (e->rt_method == MB_RT_VEC_EXTEND || e->rt_method == MB_RT_VEC_EXTEND_FROM_SLICE ||
-                e->rt_method == MB_RT_SLICE_TO_VEC) {
+                e->rt_method == MB_RT_SLICE_TO_VEC || e->rt_method == MB_RT_VEC_CLONE) {
                 return emit_vec_extend(em, e, recv);
             }
             if (e->rt_method == MB_RT_VEC_LEN || e->rt_method == MB_RT_VEC_IS_EMPTY ||
@@ -12949,7 +13074,8 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
             if (e->rt_method == MB_RT_STR_PARSE) {
                 const MbItem *ren = em->prog->enums[e->resolved_enum_idx];
                 const MbType *dst = e->rt_extra_ty;
-                const char *suffix = dst->prim == MB_PRIM_U128 ? "u128" : dst->prim == MB_PRIM_I128 ? "i128" :
+                const char *suffix = dst->kind == MB_TY_NAMED && mb_str_eq_cstr(dst->name, "MbIpv4Addr") ? "ipv4" :
+                                     dst->prim == MB_PRIM_U128 ? "u128" : dst->prim == MB_PRIM_I128 ? "i128" :
                                      dst->prim == MB_PRIM_F32 ? "f32" : dst->prim == MB_PRIM_F64 ? "f64" :
                                      prim_slice_suffix(dst->prim);
                 MbStr sv = em_fresh_tmp(em, "_mb_ps");
@@ -22225,9 +22351,11 @@ static bool is_core_rt_struct_name(MbStr name) {
            mb_str_eq_cstr(name, "MbTypeId") || mb_str_eq_cstr(name, "MbTypeInfoField") || mb_str_eq_cstr(name, "MbCStr") ||
            mb_str_eq_cstr(name, "MbSimdMask") ||
            mb_str_eq_cstr(name, "MbString") || mb_str_eq_cstr(name, "MbUtf8Chunks") ||
+           mb_str_eq_cstr(name, "MbStrEscapeDebug") ||
            mb_str_eq_cstr(name, "MbSplitN") || mb_str_eq_cstr(name, "MbSplitWhitespace") ||
            mb_str_eq_cstr(name, "MbMatches") || mb_str_eq_cstr(name, "MbMatchIndices") ||
            mb_str_eq_cstr(name, "MbUtf8Chunk") ||
+           mb_str_eq_cstr(name, "MbParseFloatError") || mb_str_eq_cstr(name, "MbAddrParseError") ||
            mb_str_eq_cstr(name, "MbUtf8Error") ||
            mb_str_eq_cstr(name, "MbIpv4Addr") ||
            mb_str_eq_cstr(name, "MbAtomicU8") || mb_str_eq_cstr(name, "MbAtomicU16") ||

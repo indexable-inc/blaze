@@ -373,6 +373,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_IS_ASCII,
     MB_RT_STR_AS_BYTES,
     MB_RT_STR_CHARS,
+    MB_RT_STR_ESCAPE_DEBUG,
     MB_RT_STR_CHAR_INDICES,
     MB_RT_STR_SPLIT_AT,
     MB_RT_CHARS_NEXT,
@@ -464,6 +465,7 @@ typedef enum MbRtMethodKind {
     MB_RT_IPV4_NEW,
     MB_RT_IPV4_FROM_BITS,
     MB_RT_IPV4_TO_BITS,
+    MB_RT_IPV4_OCTETS,
     MB_RT_LAYOUT_FROM_SIZE_ALIGN,
     MB_RT_LAYOUT_FROM_SIZE_ALIGN_UNCHECKED,
     MB_RT_LAYOUT_NEW,
@@ -744,6 +746,8 @@ typedef enum MbRtMethodKind {
     MB_RT_VEC_AS_SLICE,
     MB_RT_VEC_EXTEND,
     MB_RT_VEC_EXTEND_FROM_SLICE,
+    MB_RT_VEC_CLONE,
+    MB_RT_VALUE_CLONE,
     MB_RT_SLICE_TO_VEC,
     MB_RT_VEC_ITER,
     MB_RT_ORD_THEN,
@@ -924,6 +928,7 @@ struct MbExpr {
     MbStr resolved_ident_c_name; /* non-empty if ident resolves to module-prefixed const/static */
     int32_t resolved_fn_idx;
     int32_t resolved_alt_fn_idx;
+    struct MbExpr *element_clone_plan;
     int32_t resolved_struct_idx;
     int32_t resolved_enum_idx;
     int32_t resolved_variant_idx;
@@ -1059,6 +1064,8 @@ struct MbItem {
     bool is_unsafe;     /* MB_ITEM_FN */
     bool is_default;    /* MB_ITEM_FN or MB_ITEM_IMPL */
     bool derives_default; /* MB_ITEM_STRUCT */
+    bool derives_copy;  /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
+    bool derives_clone; /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
     MbStr name;         /* local name (or mangled name once concrete) */
     MbStr mod_prefix;   /* module C prefix e.g. "" or "math__" */
 
