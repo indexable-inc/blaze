@@ -7,12 +7,13 @@ import BlazeVerifiedBootstrap.BinFormat
 import BlazeVerifiedBootstrap.ArenaSlices
 import BlazeVerifiedBootstrap.SelfHostCore
 import BlazeVerifiedBootstrap.QttReflection
+import BlazeVerifiedBootstrap.SelfHostFixpoint
 
 /-!
 # BlazeVerifiedBootstrap.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat, ArenaSlices, SelfHostCore, QttReflection}`.
+`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat, ArenaSlices, SelfHostCore, QttReflection, SelfHostFixpoint}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -185,3 +186,44 @@ cd lean && lake env lean BlazeVerifiedBootstrap/Axioms.lean
 #print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_overlapping_frame_qtt
 #print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_write_shared_rust
 #print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_write_shared_qtt
+
+-- Canonical `BZPK01` ProofKernel Certificate Wire Encoding (matching `tools/mblaze/src/proof_kernel.{h,c}`)
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.certBundleEq_sound
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.optionCertBundleEq_sound
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.readU16LE_u16LE
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.decodeTermAux_encodeTerm
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.decodeStep_encodeStep
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.decodeCert_encodeCert
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.verifyCertBytes_sound
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.blazeOptBundle_wire_roundtrip
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.blazeOptBundle_wire_verified
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.blazeOptBundle_wire_valid_proof
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.bzpk01_rejects_bad_magic_and_trailing
+
+-- Dual-Arch Verified Bootstrap Binary Emitter (ARM64 + x86-64, ELF64 e_machine=62 & PE32+)
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.compileExprX86_straightLine
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.compileExprX86_correct
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.compileStmtX86_correct
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.miniBlaze_x86_64_sound
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.u8ToBv8_bv8ToU8
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.emitElf64X86_64_header_valid
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.emitElf64X86_64_decodes_exact_code
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.emitPe32Plus_header_valid
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.emitPe32Plus_decodes_exact_code
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.dualArch_miniBlaze_end_to_end
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.progSumToN_x86_64_compiles
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.progGcd_x86_64_compiles
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.progSumToN_x86_64_elf64_and_pe32plus_decode
+
+-- Verified Self-Hosting Bootstrap Fixpoint (`Stage 1 == Stage 2`) & Ken Thompson Elimination
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.compileProg_all_refCompilerInst
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.selfHostCompiler_compileProg
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.selfHostCompiler_compiles
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.selfHostCompiler_sfi_safe
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.stage0Elf64_eq_refCompile
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.bootstrapSlice_valid
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.stage0Insts_fits_bootstrapSlice
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.selfHostCompiler_source_equiv_refCompile
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.stage1_equiv_refCompile
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.stage1_eq_stage2_fixpoint
+#print axioms BlazeVerifiedBootstrap.SelfHostFixpoint.trusting_trust_eliminated

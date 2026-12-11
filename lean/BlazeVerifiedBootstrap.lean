@@ -7,6 +7,7 @@ import BlazeVerifiedBootstrap.BinFormat
 import BlazeVerifiedBootstrap.ArenaSlices
 import BlazeVerifiedBootstrap.SelfHostCore
 import BlazeVerifiedBootstrap.QttReflection
+import BlazeVerifiedBootstrap.SelfHostFixpoint
 
 /-!
 # BlazeVerifiedBootstrap — Pure-Math Verified Bootstrap Endgame Foundation
@@ -52,6 +53,12 @@ on top of `BlazeAarch64` and `BlazeSemantics` (zero duplicate ISA or memory mode
   `checkRegionGame_sound`, `checkSepLogicGame_sound`, polymorphic `cross_game_composition_sound`,
   direct raw-asm escape hatch `raw_asm_refines_spec_composes`, and `decide`-verified positive &
   negative end-to-end witnesses.
+- `BlazeVerifiedBootstrap.SelfHostFixpoint`: Phase 4 verified self-hosting bootstrap fixpoint
+  (`Stage 1 == Stage 2`, `stage1_equiv_refCompile`, `stage1_eq_stage2_fixpoint`,
+  `trusting_trust_eliminated`), dual-arch ARM64 + x86-64 verified emitter (`miniBlaze_x86_64_sound`,
+  `emitElf64X86_64_header_valid`, `emitPe32Plus_header_valid`, `dualArch_miniBlaze_end_to_end`),
+  and canonical `BZPK01` `ProofKernel` certificate wire encoding matching `tools/mblaze/src/proof_kernel.{h,c}`
+  (`decodeCert_encodeCert`, `verifyCertBytes_sound`, `blazeOptBundle_wire_roundtrip`).
 - `BlazeVerifiedBootstrap.Axioms`: Kernel `#print axioms` audit over all master theorems
   verifying zero `sorry`, zero custom axioms, and zero `Lean.ofReduceBool`.
 -/
