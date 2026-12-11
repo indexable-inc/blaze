@@ -281,6 +281,22 @@ static void test_partial_c(char *mblaze) {
     assert(out[0] == '\0');
 }
 
+static void test_argument_types(char *mblaze) {
+    const char *resolve_bad =
+        "fn immutable() { let option = None; option.get_or_insert(42u32); }\n"
+        "fn immutable_index() { let options = [None; 2]; options[0].get_or_insert(42u32); }\n"
+        "fn wrong_payload() { let mut option = Some(42u32); option.get_or_insert(true); }\n"
+        "fn expecting_u32(_: u32) {}\n"
+        "fn wrong_width() { expecting_u32(42u64); }\n";
+    char out[16384];
+
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 4u);
+    expect_occurrences(out, "\"msg\":\"Option insertion requires a mutable receiver\"", 2u);
+    expect_occurrences(out, "\"msg\":\"Option insertion requires a matching payload\"", 1u);
+    expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
+}
+
 int main(int argc, char **argv) {
     char *mblaze = argc > 1 ? argv[1] : "/tmp/mblaze";
     test_normalize();
@@ -288,6 +304,7 @@ int main(int argc, char **argv) {
     test_long_identity();
     test_compiler(mblaze);
     test_partial_c(mblaze);
+    test_argument_types(mblaze);
     (void)puts("mblaze diagnostic tests passed");
     return 0;
 }

@@ -441,7 +441,7 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
     {
         MB_CORE_TY_ARGUMENTS, "Arguments", "core::fmt::Arguments", "fmt", NULL,
         CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbFmtArguments",
-        48u, 8u, false, false, false, true, MB_RECV_NONE
+        32u, 8u, false, false, false, true, MB_RECV_NONE
     },
     {
         MB_CORE_TY_FMT_ERROR, "Error", "core::fmt::Error", "fmt", NULL,
