@@ -565,7 +565,19 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_GET_UNCHECKED_RANGE,
     MB_RT_SLICE_SPLIT_LAST_CHUNK,
     MB_RT_ITER_SUM,
-    MB_RT_ITER_COPIED
+    MB_RT_ITER_COPIED,
+    MB_RT_NONNULL_ADD,
+    MB_RT_NONNULL_SUB,
+    MB_RT_NONNULL_OFFSET,
+    MB_RT_NONNULL_BYTE_ADD,
+    MB_RT_NONNULL_BYTE_SUB,
+    MB_RT_ONCELOCK_NEW,
+    MB_RT_ONCELOCK_GET,
+    MB_RT_ONCELOCK_SET,
+    MB_RT_ONCELOCK_GET_OR_INIT,
+    MB_RT_COW_AS_REF,
+    MB_RT_INT_CHECKED_NEXT_POW2,
+    MB_RT_RANGE_FOR_EACH
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -705,6 +717,7 @@ struct MbExpr {
     bool for_is_array;
     bool for_is_enumerate;
     bool for_is_char_indices;
+    bool for_is_chars;
     bool for_is_str_split;
     bool for_bind_by_val;
     uint64_t resolved_array_len;

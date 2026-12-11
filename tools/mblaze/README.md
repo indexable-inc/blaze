@@ -29,21 +29,21 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (23/23 tests incl. 19 real crates live + 16 leaf .o + 21 full real crates .o + 5-mod harness)
+# 2. Run full suite (24/24 tests incl. 22 real crates live + 16 leaf .o + 24 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 60 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 64 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–H)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–I)
 
-- **Wired Engines & Runtime Shims (Waves F–H):**
-  - **Foundation Spine (`blaze-own` 55 files / 56.6K LOC / 205 `using` clauses, `blaze-hex`, `blaze-base64`, `blaze-zstd`)** compiled unmodified to strict ISO C99 `.o` and executed live under ASan+UBSan; portable ISO C99 **`runtime/blaze_sys_c99.rs` + `runtime/mblaze_sys_pal.h`** OS PAL wired automatically for `--workspace` builds; real Cargo `active_features` wired into `#[cfg(feature = "...")]`.
+- **Wired Engines & Runtime Shims (Waves F–I):**
+  - **Foundation Spine & Zero-Dup Multi-Crate Linkage (Waves H–I):** `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-deflate`, `blaze-glob`, and `blaze-radix` all compile unmodified to strict ISO C99 `.o` (24/24 total, 22 executing live under ASan+UBSan) with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols; includes `OnceLock<T>`, `Cow<B>`, `NonNull` pointer arithmetic, `UnsafeCell::new`, `for x in custom_iter`, `for ch in s.chars()`, Cartesian 2-tuple exhaustiveness, `runtime/blaze_sys_c99.rs` + `runtime/mblaze_sys_pal.h` OS PAL, and Cargo `active_features` gating.
   - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
     `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
     built-in traits; 393 methods).

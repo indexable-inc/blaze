@@ -20,27 +20,28 @@ and is then **frozen permanently** once that snapshot compiles cleanly.
      release SHA-256 hashes.
 4. **Zero-dep `verify_chain` (`tools/mblaze/src/verify_chain.c`):** Pure ISO C99 standalone verifier
    with built-in FIPS 180-4 SHA-256 (NIST self-tested on startup, zero external libraries). Builds
-   `mblaze` with 2 or 3 C99 compilers, transpiles all verified ladder rungs (**60 targets**), verifies
+   `mblaze` with 2 or 3 C99 compilers, transpiles all verified ladder rungs (**64 targets**), verifies
    100% SHA-256 match and real-crate runtime harness execution, and prints `VERIFIED (SHA-256 match)`.
 
 ## Bottom-Up Crate Ladder
 
 | Rung | Target | Status | Notes |
 | --- | --- | --- | --- |
-| **0** | `tools/mblaze/` Stage-0 + M2 + M3 + Wave D/E/F/G/H tests (**23 `.rs` tests**) | **VERIFIED** | 23/23 pass under `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address,undefined` + DDC SHA-256 match; Tests 18, 20, 22, 23 execute **19 complete unmodified real Blaze crates live**! |
+| **0** | `tools/mblaze/` Stage-0 + M2 + M3 + Wave D..I tests (**24 `.rs` tests**) | **VERIFIED** | 24/24 pass under `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion -fsanitize=address,undefined` + DDC SHA-256 match; Tests 18, 20, 22, 23 & 24 execute **22 complete unmodified real Blaze crates live**! |
 | **1–3a leaves** | Real unmodified leaf modules across `blaze-mem`, `blaze-own`, `blaze-fixed`, `blaze-format-core`, `parser` (16 `.rs` files) | **VERIFIED** | 16/16 transpile via `--lib` to strict C99 `.o`; `harness_rung1.c` links & passes real `align.rs`, `racy.rs`, `disjoint_ranges.rs`, `xxhash.rs`, `parser/line_break.rs` |
-| **1–3 full crates (Waves E–H!)** | **21 COMPLETE unmodified real Blaze crates**: `blaze-fixed`, `edition`, `blaze-unicode`, `blaze-phf`, `blaze-int`, `rustc_lexer`, `blaze-rng`, `blaze-leb128`, `blaze-memchr`, `blaze-bitflags`, `blaze-sha256`, `blaze-blake3`, `blaze-sha1`, `blaze-sfi-verify`, `blaze-text-size`, `blaze-sniff`, `blaze-query`, **`blaze-own` (55 files, 56.6K LOC, 205 `using` clauses!)**, **`blaze-hex`**, **`blaze-base64`**, **`blaze-zstd` (full RFC 8878 Zstandard!)** | **21/21 FULL `.o` + 19 LIVE RUN** | All 21 compile unmodified via `mblaze --workspace` / `--lib` to strict ISO C99 `.o` with 0 warnings; Tests 18, 20, 22 & 23 execute **19 complete real crates live under ASan+UBSan** (verifying `XXH64`, `HostPath`, `Pow2Array`, `hex`, RFC 4648 `base64`, RFC 8878 `zstd`, `LEB128`, `BLAKE3`, `SHA-256`, `SHA-1`, `blaze-sfi-verify`, `rustc_lexer`, etc.)! |
-| **1b–3 next crates (Wave I)** | `blaze-deflate`, `blaze-glob`, `blaze-mem`, `blaze-hash`, `blaze-ids`, `blaze-format-core`, `parser` | **SPINE CRACKED (`blaze-own` + `blaze_sys_c99` PAL)** | `blaze-own` (unblocks 30+ crates) + portable `blaze_sys_c99.rs`/`mblaze_sys_pal.h` PAL + Cargo `active_features` are wired; see crisp 5-item Wave I gap list below |
+| **1–3 full crates (Waves E–I!)** | **24 COMPLETE unmodified real Blaze crates**: `blaze-fixed`, `edition`, `blaze-unicode`, `blaze-phf`, `blaze-int`, `rustc_lexer`, `blaze-rng`, `blaze-leb128`, `blaze-memchr`, `blaze-bitflags`, `blaze-sha256`, `blaze-blake3`, `blaze-sha1`, `blaze-sfi-verify`, `blaze-text-size`, `blaze-sniff`, `blaze-query`, `blaze-own` (55 files, 56.6K LOC, 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, **`blaze-deflate` (RFC 1950/1951/1952 + comptime CRC-32!)**, **`blaze-glob` (POSIX char classes + fn_ptr matchers!)**, **`blaze-radix` (`OnceLock` + `&dyn Workers` + const `&dyn Trait`!)** | **24/24 FULL `.o` + 22 LIVE RUN** | All 24 compile unmodified via `mblaze --workspace` / `--lib` to strict ISO C99 `.o` with 0 warnings and **0 duplicate `--extern` / `mb_lib_keep_*` linker symbols**; Tests 18, 20, 22, 23 & 24 execute **22 complete real crates live under ASan+UBSan** (verifying RFC 1950 Adler-32, RFC 1952 slicing-by-8 CRC-32, POSIX glob, radix key encoding, XXH64, HostPath, RFC 4648 base64, RFC 8878 zstd, LEB128, BLAKE3, SHA-256, SHA-1, Lean-4 SFI verifier, `rustc_lexer`)! |
+| **1b–3 next crates (Wave J)** | `blaze-data`, `blaze-ids`, `blaze-json`, `blaze-swiss`, `blaze-hash`, `blaze-mem`, `blaze-format-core`, `parser` | **SPINE CRACKED (`blaze-own` + `blaze-deflate` + `blaze-glob` + `blaze-radix`)** | See crisp 5-item Wave J blocker list below (layers directly onto parallel Lane C-1 `$crate` + Lane C-2 Rust-2018 mod loader) |
 | **4** | `crates/blaze-ty` | PLANNED | Type checking & trait solver |
 | **5** | `crates/blaze-air` + `crates/blaze-emit` | PLANNED | AIR lowering & codegen |
 | **6** | `crates/blaze-cas` + lean `blaze-cli` (`blaze-min`) | PLANNED | Exclude `prove`/`repl`/`mcp`/`codemod`/`deploy`; **freeze `mblaze` here** |
-| **7** | Stage-2 == Stage-3 fixpoint + 3-family DDC + `verify_chain` | **LIVE (60 TARGETS)** | `tools/mblaze/src/verify_chain.c` verified across 23 tests + 16 leaf `.o` + 21 full real crates |
+| **7** | Stage-2 == Stage-3 fixpoint + 3-family DDC + `verify_chain` | **LIVE (64 TARGETS)** | `tools/mblaze/src/verify_chain.c` verified across 24 tests + 16 leaf `.o` + 24 full real crates |
 
-## Verified Full Unmodified Real Blaze Crates (21/21 `.o`, 19 Live ASan+UBSan Execution)
+## Verified Full Unmodified Real Blaze Crates (24/24 `.o`, 22 Live ASan+UBSan Execution)
 
-All 21 complete crates below compile directly from unmodified `crates/*/src/lib.rs` with zero edits
+All 24 complete crates below compile directly from unmodified `crates/*/src/lib.rs` with zero edits
 to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion`-clean C99
-`.o` files, and match byte-for-byte SHA-256 in `verify_chain`:
+`.o` files (with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols), and match
+byte-for-byte SHA-256 in `verify_chain`:
 
 1. **`crates/blaze-fixed/src/lib.rs`** — all 4 modules (`lib.rs`, `brand.rs`, `fixed_vec.rs`, `planted.rs`)
 2. **`crates/edition/src/lib.rs`** — live-tested `Edition::from_str("2024")`, `BlazeEdition::of_manifest("blaze-2027")`, `PackageEdition::BLAZE_DEFAULT` (`const fn` method evaluated via wired `const_eval.c`!), `Extensions`
@@ -63,6 +64,9 @@ to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconve
 19. **`crates/blaze-hex/src/lib.rs`** (Wave H) — full crate strict ISO C99 `.o` (46,952 C99 lines); live-tested `encode_into`, `encode_u32`, `nibble` under ASan+UBSan!
 20. **`crates/blaze-base64/src/lib.rs`** (Wave H) — full crate strict ISO C99 `.o` (46,907 C99 lines) with `const_eval` `Alphabet::new(b"...")` & `Engine::new(&STANDARD_TABLE, ...)`; live-tested RFC 4648 `STANDARD` encode/decode round-trip + `URL_SAFE_NO_PAD` under ASan+UBSan!
 21. **`crates/blaze-zstd/src/lib.rs`** (Wave H) — full RFC 8878 Zstandard encoder/decoder/FSE/Huffman/LZ77 strict ISO C99 `.o` (53,275 C99 lines); live-tested `frame_content_size` on a real RFC 8878 frame under ASan+UBSan!
+22. **`crates/blaze-deflate/src/lib.rs`** (Wave I) — full RFC 1950 zlib + RFC 1951 DEFLATE + RFC 1952 gzip strict ISO C99 `.o` (50,939 C99 lines) with comptime slicing-by-8 `crc_tables()`; live-tested official RFC 1950 Adler-32 (`0x11e60398`) & RFC 1952 ISO-HDLC CRC-32 (`0xcbf43926`) both one-shot and streaming under ASan+UBSan!
+23. **`crates/blaze-glob/src/lib.rs`** (Wave I) — full crate strict ISO C99 `.o` (47,760 C99 lines) with POSIX character classes (`[[:alpha:]]`), `char` ranges, `Iter::find -> Option<&T>`, and `str::rfind`/`trim_end_matches` fn-pointer matchers; live-tested `PathPattern::new(...).matches(...)` under ASan+UBSan!
+24. **`crates/blaze-radix/src/lib.rs`** (Wave I) — full crate strict ISO C99 `.o` (618 C99 lines) with `OnceLock`, `&dyn Workers`, `(0..jobs).for_each`, and const `&dyn Trait` (`Radix::SERIAL`); live-tested order-preserving `signed_32`/`signed_64`/`pack_32` and `Radix::SERIAL` under ASan+UBSan!
 
 ## Verified Real Unmodified Blaze Leaf Modules (16/16 `.o`, 5-Module Runtime Harness)
 
@@ -75,15 +79,14 @@ to `crates/`, emit strict `-std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconve
   `crates/blaze-fixed/src/{brand,planted}.rs`,
   `crates/blaze-format-core/src/{placed,planted}.rs`.
 
-## Next-Wave Empirical Gap Checklist (Wave I: Remaining Foundation Crates & Parser)
+## Next-Wave Empirical Gap Checklist (Wave J: Multi-Crate Jump on Top of Lanes C-1 & C-2)
 
-**Foundation Spine cracked!** `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, Cargo `active_features` (`#[cfg(feature = "...")]`), and the portable ISO C99 `blaze_sys_c99.rs` + `runtime/mblaze_sys_pal.h` OS PAL are all wired and verified. Top concrete blockers remaining for Wave I:
+Wave I unlocked `blaze-deflate`, `blaze-glob`, `blaze-radix`, `OnceLock<T>`, `Cow<B>`, `NonNull` pointer arithmetic, `UnsafeCell::new`, `for x in custom_iter`, `for ch in s.chars()`, Cartesian 2-tuple enum/bool exhaustiveness, `Chunks` trailing-remainder fix, and zero-duplicate `--extern` / `mb_lib_keep_*` linkage. Top 5 blockers for Wave J:
 
 | Crate(s) | Next Concrete Gap | Unlocks |
 | --- | --- | --- |
-| `crates/blaze-deflate` | Tuple-match untyped-int inference (`let (extra, base) = match ... { 16 => (2, 3), ... }`) | Full `blaze-deflate` `.o` |
-| `crates/blaze-glob` | `Iter::find` returning `Option<&T>` (match ergonomics on `Some((_, holds))`) | Full `blaze-glob` `.o` |
-| `crates/blaze-mem` | Expected-type propagation into inline `const { once(...) }` array repeat `[const { once(...) }; CLASSES]` | Full `blaze-mem` `.o` |
-| `crates/blaze-ids`, `blaze-format-core`, `blaze-radix` | `core::sync::OnceLock` / `OnceLock::new()` runtime shim | Full `blaze-ids` + `blaze-format-core` + `blaze-radix` `.o` |
-| `crates/parser`, `crates/blaze-tokens` | `alloc::borrow::Cow<'a, T>` prelude type + `Borrow`/`ToOwned` | Full `parser` + `blaze-tokens` `.o` |
-| `crates/blaze-ed25519` | `const_eval` const-generic inherent method (`BASEPOINT.odd_multiples::<64>()`) | Full `blaze-ed25519` `.o` |
+| `blaze-data`, `blaze-ids`, `blaze-json`, `blaze-api`, `blaze-term-api` | `?` `From<E1>` error conversion (`pointer.rs:1189`) | 5+ crates at once! |
+| `blaze-swiss`, `blaze-hash` | Const generic param `SLOTS` in `At<const SLOTS: usize>` field type (`Ctrl<SLOTS>`) | `blaze-swiss` + `blaze-hash` |
+| `blaze-mem`, `parser`, `blaze-tokens` | `const SEGMENTS = idx(COUNT.div_ceil(SEGMENT_CHUNKS))` inside `Space<const N = SEGMENTS>` default eval | `blaze-mem` + `parser` + `blaze-tokens` |
+| `blaze-format-core`, `blaze-c`, `blaze-format`, `blaze-surface` | Extern `<T as Trait>::ASSOC_CONST` (`Layout::VERDICT`, `SCHEMA`) lookup by `(rp.mod_id, rp.item_name)` | 4+ crates at once! |
+| `blaze-text`, `blaze-cap`, `blaze-formal` | `MB_TY_DYN` in extern submodule + `core::ptr::from_raw_parts` | 3+ crates at once! |

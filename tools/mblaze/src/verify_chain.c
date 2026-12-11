@@ -379,6 +379,7 @@ static const ChainTarget TARGETS[] = {
     { "Wave G",  "tests/21_waveg_core_prelude_and_gats.rs",    false, true,  0, false },
     { "Wave G",  "tests/22_waveg_live_blake3_sha1_sfi_textsize_sniff.rs", false, true, 6, false },
     { "Wave H",  "tests/23_waveh_live_spine_crates.rs",        false, true,  7, false },
+    { "Wave I",  "tests/24_wavei_live_deflate_glob_radix.rs",  false, true, 10, false },
     { "Rung 1a", "crates/blaze-mem/src/align.rs",              true,  false, 0, true  },
     { "Rung 1b", "crates/blaze-mem/src/racy.rs",               true,  false, 0, true  },
     { "Rung 1a", "crates/blaze-own/src/found.rs",              true,  false, 0, false },
@@ -415,7 +416,10 @@ static const ChainTarget TARGETS[] = {
     { "Wave H",  "crates/blaze-own/src/lib.rs",                true,  false, 8, false },
     { "Wave H",  "crates/blaze-hex/src/lib.rs",                true,  false, 9, false },
     { "Wave H",  "crates/blaze-base64/src/lib.rs",             true,  false, 9, false },
-    { "Wave H",  "crates/blaze-zstd/src/lib.rs",               true,  false, 9, false }
+    { "Wave H",  "crates/blaze-zstd/src/lib.rs",               true,  false, 9, false },
+    { "Wave I",  "crates/blaze-deflate/src/lib.rs",            true,  false, 9, false },
+    { "Wave I",  "crates/blaze-glob/src/lib.rs",               true,  false, 9, false },
+    { "Wave I",  "crates/blaze-radix/src/lib.rs",              true,  false, 0, false }
 };
 
 int main(int argc, char **argv) {
@@ -661,6 +665,16 @@ int main(int argc, char **argv) {
                          "--extern blaze_int=crates/blaze-int/src/lib.rs "
                          "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
                          "--extern blaze_own=crates/blaze-own/src/lib.rs ");
+            if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
+        } else if (TARGETS[i].extern_mode == 10) {
+            n = snprintf(ext_flags, sizeof(ext_flags),
+                         "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                         "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                         "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                         "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                         "--extern blaze_deflate=crates/blaze-deflate/src/lib.rs "
+                         "--extern blaze_glob=crates/blaze-glob/src/lib.rs "
+                         "--extern blaze_radix=crates/blaze-radix/src/lib.rs ");
             if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return 1; }
         } else {
             ext_flags[0] = '\0';
