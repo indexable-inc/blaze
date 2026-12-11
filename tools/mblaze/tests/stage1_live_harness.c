@@ -962,6 +962,294 @@ static void run_machine(void) {
 }
 #endif
 
+#if MB_HAVE_blaze_own || MB_STAGE1_LIVE_MONO
+typedef struct MbOwnNonNullSliceU8 {
+    MbSlice_u8 ptr;
+} MbOwnNonNullSliceU8;
+typedef struct MbOwnNonNullU8 {
+    uint8_t *ptr;
+} MbOwnNonNullU8;
+typedef struct MbOwnResultNonNullSliceU8 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnNonNullSliceU8 _0;
+        } Ok;
+        struct {
+            AllocError _0;
+        } Err;
+    } data;
+} MbOwnResultNonNullSliceU8;
+typedef struct MbOwnOptionNonNullSliceU8 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnNonNullSliceU8 _0;
+        } Some;
+    } data;
+} MbOwnOptionNonNullSliceU8;
+typedef struct MbOwnResultOptionNonNullSliceU8 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnOptionNonNullSliceU8 _0;
+        } Ok;
+        struct {
+            AllocError _0;
+        } Err;
+    } data;
+} MbOwnResultOptionNonNullSliceU8;
+typedef struct MbOwnAllocParent {
+    MbStrSlice name;
+    size_t bound;
+} MbOwnAllocParent;
+typedef struct MbOwnOptionAllocParent {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnAllocParent _0;
+        } Some;
+    } data;
+} MbOwnOptionAllocParent;
+typedef struct MbOwnAllocWho {
+    MbStrSlice name;
+    const MbLocation *at;
+    MbOwnOptionAllocParent parent;
+} MbOwnAllocWho;
+typedef struct MbOwnAllocFull {
+    MbOwnAllocWho who;
+    size_t bound;
+    size_t used;
+    size_t wanted;
+} MbOwnAllocFull;
+typedef struct MbOwnOptionAllocFull {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnAllocFull _0;
+        } Some;
+    } data;
+} MbOwnOptionAllocFull;
+typedef struct MbOwnOptionAllocWho {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnAllocWho _0;
+        } Some;
+    } data;
+} MbOwnOptionAllocWho;
+typedef struct MbOwnAllocHeader MbOwnAllocHeader;
+typedef struct MbOwnNonNullAllocHeader {
+    MbOwnAllocHeader *ptr;
+} MbOwnNonNullAllocHeader;
+typedef struct MbOwnAllocTable {
+    MbOwnResultNonNullSliceU8 (*allocate)(MbOwnNonNullAllocHeader, MbLayout);
+    MbOwnResultNonNullSliceU8 (*allocate_zeroed)(MbOwnNonNullAllocHeader, MbLayout);
+    void (*deallocate)(MbOwnNonNullAllocHeader, MbOwnNonNullU8, MbLayout);
+    MbOwnResultNonNullSliceU8 (*grow)(MbOwnNonNullAllocHeader, MbOwnNonNullU8, MbLayout, MbLayout);
+    MbOwnResultNonNullSliceU8 (*grow_zeroed)(MbOwnNonNullAllocHeader, MbOwnNonNullU8, MbLayout, MbLayout);
+    MbOwnResultNonNullSliceU8 (*shrink)(MbOwnNonNullAllocHeader, MbOwnNonNullU8, MbLayout, MbLayout);
+    MbOwnOptionAllocFull (*refusal)(MbOwnNonNullAllocHeader);
+    MbOwnOptionAllocWho (*who)(MbOwnNonNullAllocHeader);
+    MbOwnResultOptionNonNullSliceU8 (*extend_top)(MbOwnNonNullAllocHeader, MbOwnNonNullU8, MbLayout, MbLayout);
+} MbOwnAllocTable;
+struct MbOwnAllocHeader {
+    const MbOwnAllocTable *table;
+};
+typedef struct MbOwnPhantomHeader {
+    uint8_t _empty;
+} MbOwnPhantomHeader;
+typedef struct MbOwnAlloc {
+    MbOwnNonNullAllocHeader header;
+    MbOwnPhantomHeader borrow;
+} MbOwnAlloc;
+
+typedef struct LiveArenaSlab {
+    uint8_t *ptr;
+    MbLayout layout;
+} LiveArenaSlab;
+
+/* Tracked global-backed arena implementing blaze_own::Alloc's exact vtable ABI:
+ * every individual deallocate frees immediately via mb_global_dealloc, and any
+ * bump-mode blocks are cleanly reclaimed on live_arena_destroy (0 LSan/global leaks).
+ */
+typedef struct LiveArena {
+    MbOwnAllocHeader header;
+    LiveArenaSlab slabs[128];
+    size_t slab_count;
+    size_t alloc_calls;
+    size_t dealloc_calls;
+} LiveArena;
+
+static bool live_arena_track(LiveArena *arena, uint8_t *ptr, MbLayout layout) {
+    if (arena->slab_count >= sizeof(arena->slabs) / sizeof(arena->slabs[0])) {
+        return false;
+    }
+    arena->slabs[arena->slab_count].ptr = ptr;
+    arena->slabs[arena->slab_count].layout = layout;
+    arena->slab_count += 1u;
+    return true;
+}
+
+static bool live_arena_untrack(LiveArena *arena, uint8_t *ptr) {
+    for (size_t i = 0u; i < arena->slab_count; ++i) {
+        if (arena->slabs[i].ptr == ptr) {
+            arena->slabs[i] = arena->slabs[arena->slab_count - 1u];
+            arena->slab_count -= 1u;
+            return true;
+        }
+    }
+    return false;
+}
+
+static MbOwnResultNonNullSliceU8 live_vt_alloc(MbOwnNonNullAllocHeader h, MbLayout l) {
+    LiveArena *arena = (LiveArena *)h.ptr;
+    MbOwnResultNonNullSliceU8 r;
+    memset(&r, 0, sizeof(r));
+    arena->alloc_calls += 1u;
+    if (l.size == 0u) {
+        r.tag = 0u;
+        r.data.Ok._0.ptr = (MbSlice_u8){(uint8_t *)(uintptr_t)l.align, 0u};
+        return r;
+    }
+    uint8_t *p = (uint8_t *)mb_global_alloc(NULL, l);
+    if (p == NULL) {
+        r.tag = 1u;
+        return r;
+    }
+    if (!live_arena_track(arena, p, l)) {
+        mb_global_dealloc(NULL, p, l);
+        r.tag = 1u;
+        return r;
+    }
+    r.tag = 0u;
+    r.data.Ok._0.ptr = (MbSlice_u8){p, l.size};
+    return r;
+}
+
+static MbOwnResultNonNullSliceU8 live_vt_alloc_zeroed(MbOwnNonNullAllocHeader h, MbLayout l) {
+    LiveArena *arena = (LiveArena *)h.ptr;
+    MbOwnResultNonNullSliceU8 r;
+    memset(&r, 0, sizeof(r));
+    arena->alloc_calls += 1u;
+    if (l.size == 0u) {
+        r.tag = 0u;
+        r.data.Ok._0.ptr = (MbSlice_u8){(uint8_t *)(uintptr_t)l.align, 0u};
+        return r;
+    }
+    uint8_t *p = (uint8_t *)mb_global_alloc_zeroed(NULL, l);
+    if (p == NULL) {
+        r.tag = 1u;
+        return r;
+    }
+    if (!live_arena_track(arena, p, l)) {
+        mb_global_dealloc(NULL, p, l);
+        r.tag = 1u;
+        return r;
+    }
+    r.tag = 0u;
+    r.data.Ok._0.ptr = (MbSlice_u8){p, l.size};
+    return r;
+}
+
+static void live_vt_dealloc(MbOwnNonNullAllocHeader h, MbOwnNonNullU8 p, MbLayout l) {
+    LiveArena *arena = (LiveArena *)h.ptr;
+    arena->dealloc_calls += 1u;
+    if (l.size != 0u && live_arena_untrack(arena, p.ptr)) {
+        mb_global_dealloc(NULL, p.ptr, l);
+    }
+}
+
+static MbOwnResultNonNullSliceU8 live_vt_grow(MbOwnNonNullAllocHeader h, MbOwnNonNullU8 p, MbLayout o, MbLayout n) {
+    LiveArena *arena = (LiveArena *)h.ptr;
+    MbOwnResultNonNullSliceU8 r = live_vt_alloc(h, n);
+    if (r.tag == 0u && o.size > 0u) {
+        memcpy(r.data.Ok._0.ptr.ptr, p.ptr, o.size);
+        if (live_arena_untrack(arena, p.ptr)) {
+            mb_global_dealloc(NULL, p.ptr, o);
+        }
+    }
+    return r;
+}
+
+static MbOwnResultNonNullSliceU8 live_vt_grow_zeroed(MbOwnNonNullAllocHeader h, MbOwnNonNullU8 p, MbLayout o, MbLayout n) {
+    MbOwnResultNonNullSliceU8 r = live_vt_grow(h, p, o, n);
+    if (r.tag == 0u && n.size > o.size) {
+        memset(r.data.Ok._0.ptr.ptr + o.size, 0, n.size - o.size);
+    }
+    return r;
+}
+
+static MbOwnResultNonNullSliceU8 live_vt_shrink(MbOwnNonNullAllocHeader h, MbOwnNonNullU8 p, MbLayout o, MbLayout n) {
+    LiveArena *arena = (LiveArena *)h.ptr;
+    MbOwnResultNonNullSliceU8 r = live_vt_alloc(h, n);
+    if (r.tag == 0u) {
+        if (n.size > 0u) {
+            memcpy(r.data.Ok._0.ptr.ptr, p.ptr, n.size);
+        }
+        if (o.size > 0u && live_arena_untrack(arena, p.ptr)) {
+            mb_global_dealloc(NULL, p.ptr, o);
+        }
+    }
+    return r;
+}
+
+static MbOwnOptionAllocFull live_vt_refusal(MbOwnNonNullAllocHeader h) {
+    (void)h;
+    MbOwnOptionAllocFull r;
+    memset(&r, 0, sizeof(r));
+    return r;
+}
+
+static MbOwnOptionAllocWho live_vt_who(MbOwnNonNullAllocHeader h) {
+    (void)h;
+    MbOwnOptionAllocWho r;
+    memset(&r, 0, sizeof(r));
+    return r;
+}
+
+static MbOwnResultOptionNonNullSliceU8 live_vt_extend_top(MbOwnNonNullAllocHeader h, MbOwnNonNullU8 p, MbLayout o, MbLayout n) {
+    (void)h;
+    (void)p;
+    (void)o;
+    (void)n;
+    MbOwnResultOptionNonNullSliceU8 r;
+    memset(&r, 0, sizeof(r));
+    return r;
+}
+
+static const MbOwnAllocTable g_live_arena_vtable = {
+    live_vt_alloc,
+    live_vt_alloc_zeroed,
+    live_vt_dealloc,
+    live_vt_grow,
+    live_vt_grow_zeroed,
+    live_vt_shrink,
+    live_vt_refusal,
+    live_vt_who,
+    live_vt_extend_top
+};
+
+static MbOwnAlloc live_arena_init(LiveArena *arena) {
+    memset(arena, 0, sizeof(*arena));
+    arena->header.table = &g_live_arena_vtable;
+    return (MbOwnAlloc){{&arena->header}, {0u}};
+}
+
+static void live_arena_destroy(LiveArena *arena) {
+    for (size_t i = 0u; i < arena->slab_count; ++i) {
+        mb_global_dealloc(NULL, arena->slabs[i].ptr, arena->slabs[i].layout);
+    }
+    arena->slab_count = 0u;
+}
+#endif
+
 #if MB_HAVE_blaze_own
 typedef struct MbTuple2__u32__u32 {
     uint32_t _0;
@@ -986,6 +1274,49 @@ typedef struct os_str__OsStr {
 typedef struct os_str__HostPath {
     os_str__OsStr text;
 } os_str__HostPath;
+typedef struct MbOwnArchetypeHandle {
+    uint32_t _0;
+} MbOwnArchetypeHandle;
+typedef struct MbOwnOptionArchetypeHandle {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbOwnArchetypeHandle _0;
+        } Some;
+    } data;
+} MbOwnOptionArchetypeHandle;
+typedef struct MbOwnNonNullU64 {
+    uint64_t *ptr;
+} MbOwnNonNullU64;
+typedef struct MbOwnPhantomU64 {
+    uint8_t _empty;
+} MbOwnPhantomU64;
+typedef struct MbOwnRawPartsU64U32 {
+    MbOwnNonNullU64 ptr;
+    uint32_t len;
+    uint32_t cap;
+    MbOwnPhantomU64 _owns;
+} MbOwnRawPartsU64U32;
+typedef struct MbOwnCapVecU64U32 {
+    MbOwnRawPartsU64U32 raw;
+} MbOwnCapVecU64U32;
+typedef struct MbOwnSmallTagCol1 {
+    MbOwnCapVecU64U32 words;
+    uint32_t len;
+} MbOwnSmallTagCol1;
+typedef struct MbOwnCapBitCol {
+    MbOwnSmallTagCol1 tags;
+} MbOwnCapBitCol;
+typedef struct MbOwnOptionBool {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            bool _0;
+        } Some;
+    } data;
+} MbOwnOptionBool;
 disjoint_ranges__DisjointRanges blaze_own__disjoint_ranges__DisjointRanges__empty(void);
 Option__disjoint_ranges__DisjointRanges blaze_own__disjoint_ranges__DisjointRanges__try_from_sorted_disjoint(MbSliceConst_MbTuple2__u32__u32 slice);
 size_t blaze_own__disjoint_ranges__DisjointRanges__len(disjoint_ranges__DisjointRanges self);
@@ -995,6 +1326,27 @@ uint64_t blaze_own__mb_fn_xxhash__xxh64(MbSliceConst_u8 bytes, uint64_t seed);
 os_str__HostPath blaze_own__os_str__HostPath__from_text(MbStrSlice text);
 MbSliceConst_u8 blaze_own__os_str__HostPath__as_bytes(os_str__HostPath self);
 bool blaze_own__os_str__HostPath__is_rooted(os_str__HostPath self);
+MbOwnAlloc blaze_own__alloc_ref__Alloc__from_header(MbOwnNonNullAllocHeader header);
+bool blaze_own__alloc_ref__Alloc__same(MbOwnAlloc self, MbOwnAlloc other);
+MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__allocate(const MbOwnAlloc *self, MbLayout layout);
+MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__allocate_zeroed(const MbOwnAlloc *self, MbLayout layout);
+MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__grow(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout old, MbLayout new_l);
+MbOwnResultNonNullSliceU8 blaze_own__alloc_ref__Alloc__shrink(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout old, MbLayout new_l);
+void blaze_own__alloc_ref__Alloc__deallocate(const MbOwnAlloc *self, MbOwnNonNullU8 ptr, MbLayout layout);
+MbOwnCapBitCol blaze_own__cap__BitCol__with_capacity(size_t bits, MbOwnAlloc alloc);
+size_t blaze_own__cap__BitCol__len(const MbOwnCapBitCol *self);
+MbOwnOptionBool blaze_own__cap__BitCol__get(const MbOwnCapBitCol *self, size_t i);
+void blaze_own__cap__BitCol__set(MbOwnCapBitCol *self, size_t i, bool val);
+void blaze_own__cap__BitCol__push(MbOwnCapBitCol *self, bool val, MbOwnAlloc alloc);
+MbOwnOptionBool blaze_own__cap__BitCol__pop(MbOwnCapBitCol *self);
+size_t blaze_own__cap__BitCol__count_ones(const MbOwnCapBitCol *self);
+size_t blaze_own__cap__BitCol__count_zeros(const MbOwnCapBitCol *self);
+void blaze_own__cap__BitCol__clear(MbOwnCapBitCol *self);
+MbOwnOptionArchetypeHandle blaze_own__archetypal__ArchetypeHandle__new(uint8_t tag, uint32_t row);
+uint8_t blaze_own__archetypal__ArchetypeHandle__tag(MbOwnArchetypeHandle self);
+uint32_t blaze_own__archetypal__ArchetypeHandle__row(MbOwnArchetypeHandle self);
+uint32_t blaze_own__archetypal__ArchetypeHandle__raw(MbOwnArchetypeHandle self);
+MbOwnArchetypeHandle blaze_own__archetypal__ArchetypeHandle__from_raw(uint32_t raw);
 
 static void run_own(void) {
     const MbTuple2__u32__u32 ranges[] = {{2u, 5u}, {7u, 11u}};
@@ -1028,6 +1380,77 @@ static void run_own(void) {
     MbSliceConst_u8 path_bytes = blaze_own__os_str__HostPath__as_bytes(path);
     CHECK(!blaze_own__os_str__HostPath__is_rooted(path) && path_bytes.len == 12u &&
           memcmp(path_bytes.ptr, "tools/mblaze", 12u) == 0);
+
+    /* Exercise blaze_own::alloc_ref::Alloc vtable + allocate/grow/shrink/deallocate (0 leaks). */
+    LiveArena arena;
+    MbOwnAlloc alloc_raw = live_arena_init(&arena);
+    MbOwnAlloc alloc = blaze_own__alloc_ref__Alloc__from_header(alloc_raw.header);
+    CHECK(blaze_own__alloc_ref__Alloc__same(alloc, alloc_raw));
+    MbLayout l32 = {32u, 8u};
+    MbLayout l128 = {128u, 8u};
+    MbLayout l16 = {16u, 8u};
+    MbOwnResultNonNullSliceU8 blk = blaze_own__alloc_ref__Alloc__allocate_zeroed(&alloc, l32);
+    CHECK(blk.tag == 0u && blk.data.Ok._0.ptr.len == 32u);
+    if (blk.tag == 0u) {
+        CHECK(blk.data.Ok._0.ptr.ptr[0] == 0u && blk.data.Ok._0.ptr.ptr[31] == 0u);
+        blk.data.Ok._0.ptr.ptr[0] = 0x5au;
+        blk.data.Ok._0.ptr.ptr[15] = 0xa5u;
+        MbOwnResultNonNullSliceU8 grown = blaze_own__alloc_ref__Alloc__grow(
+            &alloc, (MbOwnNonNullU8){blk.data.Ok._0.ptr.ptr}, l32, l128);
+        CHECK(grown.tag == 0u && grown.data.Ok._0.ptr.len == 128u);
+        if (grown.tag == 0u) {
+            CHECK(grown.data.Ok._0.ptr.ptr[0] == 0x5au && grown.data.Ok._0.ptr.ptr[15] == 0xa5u);
+            MbOwnResultNonNullSliceU8 shrunk = blaze_own__alloc_ref__Alloc__shrink(
+                &alloc, (MbOwnNonNullU8){grown.data.Ok._0.ptr.ptr}, l128, l16);
+            CHECK(shrunk.tag == 0u && shrunk.data.Ok._0.ptr.len == 16u);
+            if (shrunk.tag == 0u) {
+                CHECK(shrunk.data.Ok._0.ptr.ptr[0] == 0x5au && shrunk.data.Ok._0.ptr.ptr[15] == 0xa5u);
+                blaze_own__alloc_ref__Alloc__deallocate(&alloc, (MbOwnNonNullU8){shrunk.data.Ok._0.ptr.ptr}, l16);
+            }
+        }
+    }
+    CHECK(arena.slab_count == 0u);
+
+    /* Exercise blaze_own::cap::BitCol backed by tracked LiveArena.
+     * Uses with_capacity + push (from_elem hits DropGuard scope-exit bug in
+     * RawParts::extend_elem_unchecked — see 45_repro_drop_guard_leak.rs). */
+    MbOwnCapBitCol bits = blaze_own__cap__BitCol__with_capacity(130u, alloc);
+    for (size_t i = 0u; i < 130u; ++i) {
+        blaze_own__cap__BitCol__push(&bits, false, alloc);
+    }
+    CHECK(blaze_own__cap__BitCol__len(&bits) == 130u);
+    blaze_own__cap__BitCol__set(&bits, 0u, true);
+    blaze_own__cap__BitCol__set(&bits, 65u, true);
+    blaze_own__cap__BitCol__set(&bits, 129u, true);
+    MbOwnOptionBool b0 = blaze_own__cap__BitCol__get(&bits, 0u);
+    MbOwnOptionBool b1 = blaze_own__cap__BitCol__get(&bits, 1u);
+    MbOwnOptionBool b65 = blaze_own__cap__BitCol__get(&bits, 65u);
+    MbOwnOptionBool b129 = blaze_own__cap__BitCol__get(&bits, 129u);
+    MbOwnOptionBool b130 = blaze_own__cap__BitCol__get(&bits, 130u);
+    CHECK(b0.tag == 1u && b0.data.Some._0);
+    CHECK(b1.tag == 1u && !b1.data.Some._0);
+    CHECK(b65.tag == 1u && b65.data.Some._0);
+    CHECK(b129.tag == 1u && b129.data.Some._0);
+    CHECK(b130.tag == 0u);
+    CHECK(blaze_own__cap__BitCol__count_ones(&bits) == 3u);
+    CHECK(blaze_own__cap__BitCol__count_zeros(&bits) == 127u);
+    MbOwnOptionBool popped = blaze_own__cap__BitCol__pop(&bits);
+    CHECK(popped.tag == 1u && popped.data.Some._0 && blaze_own__cap__BitCol__len(&bits) == 129u);
+    blaze_own__cap__BitCol__clear(&bits);
+    CHECK(blaze_own__cap__BitCol__len(&bits) == 0u);
+    live_arena_destroy(&arena);
+
+    /* Exercise blaze_own::archetypal::ArchetypeHandle bit-packing round-trip. */
+    MbOwnOptionArchetypeHandle ah = blaze_own__archetypal__ArchetypeHandle__new(7u, 12345u);
+    CHECK(ah.tag == 1u);
+    if (ah.tag == 1u) {
+        CHECK(blaze_own__archetypal__ArchetypeHandle__tag(ah.data.Some._0) == 7u);
+        CHECK(blaze_own__archetypal__ArchetypeHandle__row(ah.data.Some._0) == 12345u);
+        uint32_t raw_h = blaze_own__archetypal__ArchetypeHandle__raw(ah.data.Some._0);
+        MbOwnArchetypeHandle rt = blaze_own__archetypal__ArchetypeHandle__from_raw(raw_h);
+        CHECK(blaze_own__archetypal__ArchetypeHandle__tag(rt) == 7u &&
+              blaze_own__archetypal__ArchetypeHandle__row(rt) == 12345u);
+    }
 }
 #endif
 
@@ -1426,6 +1849,13 @@ static void run_semver(void) {
     CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha"), text("beta")) == MB_ORD_LESS);
     CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("beta"), text("alpha")) == MB_ORD_GREATER);
     CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("2"), text("10")) == MB_ORD_LESS);
+    /* Equal-string and multi-segment regression checks (PR #3550 str-split copy bug, fixed in #3553). */
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha"), text("alpha")) == MB_ORD_EQUAL);
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha.1"), text("alpha.1")) == MB_ORD_EQUAL);
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("10"), text("10")) == MB_ORD_EQUAL);
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha"), text("alpha.1")) == MB_ORD_LESS);
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha.1"), text("alpha")) == MB_ORD_GREATER);
+    CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("01"), text("1")) == MB_ORD_GREATER);
     SemverLimits lim = {1024u, 32u};
     SemverPart p_maj = {0u, {0u}};
     SemverPart p_min = {1u, {0u}};
@@ -1695,6 +2125,1008 @@ static void run_rustc_lexer(void) {
 }
 #endif
 
+#if MB_HAVE_blaze_swiss
+typedef struct MbSwissSlots {
+    uint64_t _0;
+} MbSwissSlots;
+typedef struct MbSwissCtrl6 {
+    uint64_t _0;
+} MbSwissCtrl6;
+typedef struct MbSwissAt6 {
+    size_t group;
+    size_t slot;
+    MbSwissCtrl6 ctrl;
+} MbSwissAt6;
+typedef struct MbSwissOptionUsize {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            size_t _0;
+        } Some;
+    } data;
+} MbSwissOptionUsize;
+typedef struct MbSwissBackoffLimits {
+    uint32_t spin_steps;
+    uint64_t most_rounds;
+} MbSwissBackoffLimits;
+typedef struct MbSwissBackoff {
+    MbStrSlice cell;
+    uint64_t rounds;
+    MbSwissBackoffLimits limits;
+} MbSwissBackoff;
+uint8_t blaze_swiss__mb_fn_tag(uint64_t hash);
+uint8_t blaze_swiss__mb_fn_live_tag(uint64_t hash);
+size_t blaze_swiss__mb_fn_home(uint64_t hash, size_t groups);
+bool blaze_swiss__Slots__any(MbSwissSlots self);
+MbSwissOptionUsize blaze_swiss__Slots__first(MbSwissSlots self);
+MbSwissOptionUsize blaze_swiss__Slots__next(MbSwissSlots *self);
+MbSwissSlots blaze_swiss__Ctrl__c6__empty(MbSwissCtrl6 self);
+MbSwissCtrl6 blaze_swiss__Ctrl__c6__with(MbSwissCtrl6 self, size_t slot, uint8_t tag);
+MbSwissSlots blaze_swiss__Ctrl__c6__matching(MbSwissCtrl6 self, uint8_t tag);
+MbSwissCtrl6 blaze_swiss__At__c6__tagged(MbSwissAt6 self, uint8_t tag);
+MbSwissBackoff blaze_swiss__sync__Backoff__limited(MbStrSlice cell, MbSwissBackoffLimits limits);
+void blaze_swiss__sync__Backoff__snooze(MbSwissBackoff *self);
+
+static void run_swiss(void) {
+    CHECK(blaze_swiss__mb_fn_tag(0u) == 0x80u);
+    CHECK(blaze_swiss__mb_fn_live_tag(0u) == 0x81u); /* live_tag never collides with DEAD (0x80) */
+    CHECK(blaze_swiss__mb_fn_live_tag(UINT64_C(0xfe00000000000000)) == 0xffu);
+    CHECK(blaze_swiss__mb_fn_home(UINT64_C(0x12345678), 16u) == 8u);
+
+    MbSwissCtrl6 ctrl = {0u};
+    MbSwissSlots all_empty = blaze_swiss__Ctrl__c6__empty(ctrl);
+    CHECK(blaze_swiss__Slots__any(all_empty));
+    size_t empty_count = 0u;
+    for (;;) {
+        MbSwissOptionUsize next = blaze_swiss__Slots__next(&all_empty);
+        if (next.tag == 0u) {
+            break;
+        }
+        CHECK(next.data.Some._0 == empty_count);
+        empty_count += 1u;
+    }
+    CHECK(empty_count == 6u);
+
+    uint8_t t_a = blaze_swiss__mb_fn_live_tag(UINT64_C(0x2a00000000000000));
+    uint8_t t_b = blaze_swiss__mb_fn_live_tag(UINT64_C(0x5400000000000000));
+    ctrl = blaze_swiss__Ctrl__c6__with(ctrl, 1u, t_a);
+    ctrl = blaze_swiss__Ctrl__c6__with(ctrl, 3u, t_b);
+    ctrl = blaze_swiss__Ctrl__c6__with(ctrl, 5u, t_a);
+    MbSwissSlots matches = blaze_swiss__Ctrl__c6__matching(ctrl, t_a);
+    MbSwissOptionUsize m0 = blaze_swiss__Slots__next(&matches);
+    MbSwissOptionUsize m1 = blaze_swiss__Slots__next(&matches);
+    MbSwissOptionUsize m2 = blaze_swiss__Slots__next(&matches);
+    CHECK(m0.tag == 1u && m0.data.Some._0 == 1u);
+    CHECK(m1.tag == 1u && m1.data.Some._0 == 5u);
+    CHECK(m2.tag == 0u);
+
+    MbSwissAt6 at = {2u, 4u, ctrl};
+    MbSwissCtrl6 tagged = blaze_swiss__At__c6__tagged(at, t_b);
+    MbSwissOptionUsize first_empty = blaze_swiss__Slots__first(blaze_swiss__Ctrl__c6__empty(tagged));
+    CHECK(first_empty.tag == 1u && first_empty.data.Some._0 == 0u);
+
+    MbSwissBackoff backoff = blaze_swiss__sync__Backoff__limited(
+        text("stage1.swiss"), (MbSwissBackoffLimits){1u, 16u});
+    blaze_swiss__sync__Backoff__snooze(&backoff);
+    CHECK(backoff.rounds == 1u);
+}
+#endif
+
+#if MB_HAVE_blaze_hash
+typedef struct MbHashSipKey {
+    uint64_t k0;
+    uint64_t k1;
+} MbHashSipKey;
+typedef struct MbHashSipHasher {
+    uint64_t v[4];
+    uint64_t tail;
+    size_t ntail;
+    size_t length;
+} MbHashSipHasher;
+typedef struct MbHashFnv32 {
+    uint32_t state;
+} MbHashFnv32;
+typedef struct MbHashFnv64 {
+    uint64_t state;
+} MbHashFnv64;
+typedef struct MbHashFold {
+    uint64_t accumulator;
+    MbU128 sponge;
+    uint8_t sponge_len;
+} MbHashFold;
+typedef struct MbHashFixedHasher {
+    MbHashFold _0;
+} MbHashFixedHasher;
+typedef struct MbHashCtrl8 {
+    uint64_t _0;
+} MbHashCtrl8;
+typedef struct MbHashRemovalPair {
+    uint8_t _0;
+    bool _1;
+} MbHashRemovalPair;
+typedef struct MbHashAllocFailure {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbStrSlice what;
+            size_t len;
+            size_t additional;
+        } CapacityOverflow;
+        struct {
+            MbStrSlice what;
+            MbLayout layout;
+        } Refused;
+    } data;
+} MbHashAllocFailure;
+typedef struct MbHashResultUsize {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            size_t _0;
+        } Ok;
+        struct {
+            MbHashAllocFailure _0;
+        } Err;
+    } data;
+} MbHashResultUsize;
+typedef struct MbHashOptionUsize {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            size_t _0;
+        } Some;
+    } data;
+} MbHashOptionUsize;
+typedef struct MbHashResultOptionUsize {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbHashOptionUsize _0;
+        } Ok;
+        struct {
+            MbHashAllocFailure _0;
+        } Err;
+    } data;
+} MbHashResultOptionUsize;
+MbHashSipKey blaze_hash__sip__SipKey__new(uint64_t k0, uint64_t k1);
+void blaze_hash__sip__SipKey__words(uint64_t (*_mb_sret)[2], MbHashSipKey self);
+uint64_t blaze_hash__sip__SipKey__hash(MbHashSipKey self, MbSliceConst_u8 bytes);
+MbHashSipHasher blaze_hash__sip__SipKey__hasher(MbHashSipKey self);
+void blaze_hash__sip__SipHasher__write(MbHashSipHasher *self, MbSliceConst_u8 bytes);
+void blaze_hash__sip__SipHasher__write_u64(MbHashSipHasher *self, uint64_t it);
+uint64_t blaze_hash__sip__SipHasher__finish(const MbHashSipHasher *self);
+uint64_t blaze_hash__mb_fn_fnv__fnv1a_64(MbSliceConst_u8 bytes);
+uint32_t blaze_hash__mb_fn_fnv__fnv1a_32(MbSliceConst_u8 bytes);
+MbHashFnv64 blaze_hash__fnv__Fnv1a64__new(void);
+MbHashFnv64 blaze_hash__fnv__Fnv1a64__bytes(MbHashFnv64 self, MbSliceConst_u8 bytes);
+uint64_t blaze_hash__fnv__Fnv1a64__get(MbHashFnv64 self);
+MbHashFixedHasher blaze_hash__FixedHasher__default(void);
+void blaze_hash__FixedHasher__write(MbHashFixedHasher *self, MbSliceConst_u8 bytes);
+void blaze_hash__FixedHasher__write_u64(MbHashFixedHasher *self, uint64_t it);
+uint64_t blaze_hash__FixedHasher__finish(const MbHashFixedHasher *self);
+uint64_t blaze_hash__mb_fn_plain__mix(uint64_t word);
+size_t blaze_hash__mb_fn_raw__limit(size_t groups);
+MbHashResultUsize blaze_hash__mb_fn_raw__groups_for(size_t capacity);
+MbHashRemovalPair blaze_hash__mb_fn_raw__removal(MbHashCtrl8 word);
+MbHashResultOptionUsize blaze_hash__mb_fn_raw__growth_plan(size_t items, size_t growth_left, size_t groups, size_t additional);
+size_t blaze_hash__mb_fn_adaptive__refused_run(uint32_t log_slots);
+
+static void run_hash(void) {
+    /* SipHash-1-3 keyed PRF + streaming SipHasher parity. */
+    MbHashSipKey k1 = blaze_hash__sip__SipKey__new(UINT64_C(0x0706050403020100), UINT64_C(0x0f0e0d0c0b0a0908));
+    MbHashSipKey k2 = blaze_hash__sip__SipKey__new(UINT64_C(0x0706050403020101), UINT64_C(0x0f0e0d0c0b0a0908));
+    uint64_t words[2];
+    blaze_hash__sip__SipKey__words(&words, k1);
+    CHECK(words[0] == UINT64_C(0x0706050403020100) && words[1] == UINT64_C(0x0f0e0d0c0b0a0908));
+
+    const char *msg = "blaze-stage1-swisstable-siphash-1-3";
+    uint64_t oneshot = blaze_hash__sip__SipKey__hash(k1, bytes(msg));
+    MbHashSipHasher sh = blaze_hash__sip__SipKey__hasher(k1);
+    blaze_hash__sip__SipHasher__write(&sh, bytes("blaze-stage1-"));
+    blaze_hash__sip__SipHasher__write(&sh, bytes("swisstable-siphash-1-3"));
+    CHECK(blaze_hash__sip__SipHasher__finish(&sh) == oneshot);
+    CHECK(blaze_hash__sip__SipKey__hash(k2, bytes(msg)) != oneshot);
+
+    /* Official FNV-1a 64-bit & 32-bit test vectors. */
+    CHECK(blaze_hash__mb_fn_fnv__fnv1a_64(bytes("")) == UINT64_C(0xcbf29ce484222325));
+    CHECK(blaze_hash__mb_fn_fnv__fnv1a_64(bytes("foobar")) == UINT64_C(0x85944171f73967e8));
+    CHECK(blaze_hash__mb_fn_fnv__fnv1a_32(bytes("")) == UINT32_C(0x811c9dc5));
+    CHECK(blaze_hash__mb_fn_fnv__fnv1a_32(bytes("foobar")) == UINT32_C(0xbf9cf968));
+    MbHashFnv64 fnv = blaze_hash__fnv__Fnv1a64__bytes(
+        blaze_hash__fnv__Fnv1a64__bytes(blaze_hash__fnv__Fnv1a64__new(), bytes("foo")),
+        bytes("bar"));
+    CHECK(blaze_hash__fnv__Fnv1a64__get(fnv) == UINT64_C(0x85944171f73967e8));
+
+    /* FixedHasher determinism + plain::mix avalanche. */
+    MbHashFixedHasher fa = blaze_hash__FixedHasher__default();
+    MbHashFixedHasher fb = blaze_hash__FixedHasher__default();
+    blaze_hash__FixedHasher__write(&fa, bytes("key-a"));
+    blaze_hash__FixedHasher__write_u64(&fa, UINT64_C(42));
+    blaze_hash__FixedHasher__write(&fb, bytes("key-a"));
+    blaze_hash__FixedHasher__write_u64(&fb, UINT64_C(42));
+    CHECK(blaze_hash__FixedHasher__finish(&fa) == blaze_hash__FixedHasher__finish(&fb));
+    CHECK(blaze_hash__mb_fn_plain__mix(1u) != blaze_hash__mb_fn_plain__mix(2u));
+
+    /* SwissTable sizing & removal invariants in blaze_hash::raw. */
+    CHECK(blaze_hash__mb_fn_raw__limit(1u) == 7u);
+    CHECK(blaze_hash__mb_fn_raw__limit(2u) == 14u);
+    MbHashResultUsize g100 = blaze_hash__mb_fn_raw__groups_for(100u);
+    CHECK(g100.tag == 0u && g100.data.Ok._0 == 16u);
+    MbHashResultOptionUsize plan = blaze_hash__mb_fn_raw__growth_plan(0u, 0u, 0u, 10u);
+    CHECK(plan.tag == 0u && plan.data.Ok._0.tag == 1u && plan.data.Ok._0.data.Some._0 == 10u);
+    /* Removal in a full group leaves DEAD (0x80), removal in a group with EMPTY leaves EMPTY (0). */
+    MbHashRemovalPair rem_empty = blaze_hash__mb_fn_raw__removal((MbHashCtrl8){UINT64_C(0x0081818181818181)});
+    MbHashRemovalPair rem_full = blaze_hash__mb_fn_raw__removal((MbHashCtrl8){UINT64_C(0x8181818181818181)});
+    CHECK(rem_empty._0 == 0x00u && rem_empty._1);
+    CHECK(rem_full._0 == 0x80u && !rem_full._1);
+    CHECK(blaze_hash__mb_fn_adaptive__refused_run(8u) > 0u);
+}
+#endif
+
+#if MB_HAVE_blaze_ids
+typedef struct MbIdsContentId {
+    uint8_t _0[32];
+} MbIdsContentId;
+typedef struct MbIdsFingerprint {
+    MbU128 _0;
+} MbIdsFingerprint;
+typedef struct MbIdsB3Tag {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+    } data;
+} MbIdsB3Tag;
+typedef struct MbIdsB3Isa {
+    MbIdsB3Tag kind;
+} MbIdsB3Isa;
+typedef struct MbIdsB3Engine {
+    MbIdsB3Tag single;
+    MbIdsB3Tag degree;
+    MbIdsB3Tag pair;
+    MbIdsB3Isa isa;
+} MbIdsB3Engine;
+typedef struct MbIdsB3Chunk {
+    uint32_t cv[8];
+    uint64_t counter;
+    uint8_t block[64];
+    uint8_t block_len;
+    uint8_t blocks_compressed;
+    uint32_t flags;
+} MbIdsB3Chunk;
+typedef struct MbIdsB3Hasher {
+    MbIdsB3Engine engine;
+    uint32_t key[8];
+    uint32_t flags;
+    MbIdsB3Chunk chunk;
+    uint32_t stack[55][8];
+    uint8_t stack_len;
+} MbIdsB3Hasher;
+typedef struct MbIdsHasher {
+    MbIdsB3Hasher _0;
+} MbIdsHasher;
+typedef struct MbIdsOnce32 {
+    MbAtomicU8 state;
+    uint8_t value[32];
+} MbIdsOnce32;
+typedef struct MbIdsDomain {
+    MbStrSlice name;
+    MbIdsOnce32 key;
+} MbIdsDomain;
+typedef struct MbIdsGitOid {
+    uint8_t _0[20];
+} MbIdsGitOid;
+typedef struct MbIdsOptionGitOid {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbIdsGitOid _0;
+        } Some;
+    } data;
+} MbIdsOptionGitOid;
+typedef struct MbIdsIterU64 {
+    uint64_t *ptr;
+    size_t len;
+} MbIdsIterU64;
+typedef struct MbIdsPhantom {
+    uint8_t _empty;
+} MbIdsPhantom;
+typedef struct MbIdsOnesUsize {
+    uint64_t front;
+    size_t front_at;
+    uint64_t back;
+    size_t back_at;
+    MbIdsIterU64 middle;
+    MbIdsPhantom index;
+} MbIdsOnesUsize;
+typedef struct MbIdsBitsSliceUsize {
+    MbSliceConst_u64 words;
+    MbIdsPhantom index;
+} MbIdsBitsSliceUsize;
+typedef struct MbIdsOptionUsize {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            size_t _0;
+        } Some;
+    } data;
+} MbIdsOptionUsize;
+typedef struct MbIdsTupleUsizeU64 {
+    size_t _0;
+    uint64_t _1;
+} MbIdsTupleUsizeU64;
+typedef struct MbIdsBoxSliceU32 {
+    MbSlice_u32 ptr;
+} MbIdsBoxSliceU32;
+typedef struct MbIdsOptionBoxSliceU32 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbIdsBoxSliceU32 _0;
+        } Some;
+    } data;
+} MbIdsOptionBoxSliceU32;
+typedef struct MbIdsSliceAtomicU64 {
+    MbAtomicU64 *ptr;
+    size_t len;
+} MbIdsSliceAtomicU64;
+typedef struct MbIdsBoxSliceAtomicU64 {
+    MbIdsSliceAtomicU64 ptr;
+} MbIdsBoxSliceAtomicU64;
+typedef struct MbIdsAtomicBits {
+    MbIdsBoxSliceAtomicU64 words;
+} MbIdsAtomicBits;
+typedef struct MbIdsKeyField {
+    uint16_t _0;
+} MbIdsKeyField;
+typedef struct MbIdsKeyWriter {
+    MbIdsB3Hasher hasher;
+} MbIdsKeyWriter;
+typedef struct MbIdsKeyFeed {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbIdsB3Hasher *_0;
+        } Hash;
+        struct {
+            MbSlice_u8 buf;
+            void *at;
+        } Tape;
+    } data;
+} MbIdsKeyFeed;
+typedef struct MbIdsPartWriter {
+    MbIdsKeyFeed feed;
+} MbIdsPartWriter;
+typedef struct MbIdsNonZeroUsize {
+    size_t value;
+} MbIdsNonZeroUsize;
+typedef struct MbIdsShards {
+    uint32_t _0;
+} MbIdsShards;
+size_t blaze_ids__mb_fn_bits__words_for(size_t bits);
+MbIdsTupleUsizeU64 blaze_ids__mb_fn_bits__locate(size_t bit);
+uint64_t blaze_ids__mb_fn_bits__below(size_t bit);
+MbIdsOptionBoxSliceU32 blaze_ids__mb_fn_bits__ranks_of(MbSliceConst_u64 words);
+size_t blaze_ids__mb_fn_bits__rank_in(MbSliceConst_u64 words, MbSliceConst_u32 ranks, size_t at);
+MbIdsBitsSliceUsize blaze_ids__bits__Bits__slice_u64__usize__from_words(MbSliceConst_u64 words);
+MbIdsOnesUsize blaze_ids__bits__Ones__usize__new(MbSliceConst_u64 words);
+MbIdsOptionUsize blaze_ids__bits__Ones__usize__next(MbIdsOnesUsize *self);
+MbIdsOptionUsize blaze_ids__bits__Ones__usize__next_back(MbIdsOnesUsize *self);
+MbIdsAtomicBits blaze_ids__bits__AtomicBits__new(size_t len);
+size_t blaze_ids__bits__AtomicBits__capacity(const MbIdsAtomicBits *self);
+bool blaze_ids__bits__AtomicBits__contains(const MbIdsAtomicBits *self, size_t at, MbOrdering order);
+bool blaze_ids__bits__AtomicBits__insert(const MbIdsAtomicBits *self, size_t at, MbOrdering order);
+bool blaze_ids__bits__AtomicBits__insert_if_clear(const MbIdsAtomicBits *self, size_t at, MbOrdering order);
+bool blaze_ids__bits__AtomicBits__remove(const MbIdsAtomicBits *self, size_t at, MbOrdering order);
+void blaze_ids__bits__AtomicBits__clear(MbIdsAtomicBits *self);
+MbIdsOptionGitOid blaze_ids__git_oid__Oid__parse_hex(MbSliceConst_u8 hex);
+void blaze_ids__git_oid__Oid__hex(uint8_t (*_mb_sret)[40], const MbIdsGitOid *self);
+MbIdsContentId blaze_ids__ContentId__of(MbStrSlice domain, MbSliceConst_u8 bytes);
+MbIdsContentId blaze_ids__ContentId__keyed_of(const uint8_t (*secret)[32], MbStrSlice domain, MbSliceConst_u8 bytes);
+MbIdsFingerprint blaze_ids__ContentId__fingerprint(const MbIdsContentId *self);
+MbIdsDomain blaze_ids__Domain__new(MbStrSlice name);
+MbIdsHasher blaze_ids__Hasher__new(MbStrSlice domain);
+MbIdsHasher *blaze_ids__Hasher__update(MbIdsHasher *self, MbSliceConst_u8 bytes);
+MbIdsHasher *blaze_ids__Hasher__part(MbIdsHasher *self, MbSliceConst_u8 bytes);
+MbIdsHasher *blaze_ids__Hasher__id(MbIdsHasher *self, const MbIdsContentId *id);
+MbIdsContentId blaze_ids__Hasher__finish(const MbIdsHasher *self);
+MbIdsKeyField blaze_ids__key__Field__new(uint16_t id);
+MbIdsKeyWriter blaze_ids__key__KeyWriter__new(const MbIdsDomain *domain);
+MbIdsPartWriter blaze_ids__key__KeyWriter__start(MbIdsKeyWriter *self, MbIdsKeyField field);
+void blaze_ids__key__PartWriter__framed(MbIdsPartWriter *self, uint8_t tag, MbSliceConst_u8 bytes);
+MbIdsContentId blaze_ids__key__KeyWriter__finish(const MbIdsKeyWriter *self);
+uint32_t blaze_ids__mb_fn_crc32c__crc32c(MbSliceConst_u8 bytes);
+uint32_t blaze_ids__mb_fn_crc32c__extend(uint32_t crc, MbSliceConst_u8 bytes);
+uint64_t blaze_ids__mb_fn_names__order_key(MbSliceConst_u8 bytes);
+MbIdsShards blaze_ids__Shards__for_workers(MbIdsNonZeroUsize workers);
+size_t blaze_ids__Shards__count(MbIdsShards self);
+
+static void run_ids(void) {
+    /* Bitset Bits / Ones forward & reverse iteration + rank index. */
+    CHECK(blaze_ids__mb_fn_bits__words_for(0u) == 0u);
+    CHECK(blaze_ids__mb_fn_bits__words_for(130u) == 3u);
+    MbIdsTupleUsizeU64 loc = blaze_ids__mb_fn_bits__locate(67u);
+    CHECK(loc._0 == 1u && loc._1 == (UINT64_C(1) << 3u));
+    CHECK(blaze_ids__mb_fn_bits__below(4u) == UINT64_C(0x0f));
+
+    const uint64_t bit_words[3] = {
+        (UINT64_C(1) << 0u) | (UINT64_C(1) << 63u),
+        (UINT64_C(1) << 5u),
+        (UINT64_C(1) << 10u)
+    };
+    MbSliceConst_u64 ws = {bit_words, 3u};
+    MbIdsBitsSliceUsize bits_view = blaze_ids__bits__Bits__slice_u64__usize__from_words(ws);
+    CHECK(bits_view.words.len == 3u);
+
+    const size_t expected_bits[4] = {0u, 63u, 69u, 138u};
+    MbIdsOnesUsize fwd = blaze_ids__bits__Ones__usize__new(ws);
+    for (size_t i = 0u; i < 4u; ++i) {
+        MbIdsOptionUsize b = blaze_ids__bits__Ones__usize__next(&fwd);
+        CHECK(b.tag == 1u && b.data.Some._0 == expected_bits[i]);
+    }
+    CHECK(blaze_ids__bits__Ones__usize__next(&fwd).tag == 0u);
+
+    MbIdsOnesUsize rev = blaze_ids__bits__Ones__usize__new(ws);
+    for (size_t i = 4u; i > 0u; --i) {
+        MbIdsOptionUsize b = blaze_ids__bits__Ones__usize__next_back(&rev);
+        CHECK(b.tag == 1u && b.data.Some._0 == expected_bits[i - 1u]);
+    }
+    CHECK(blaze_ids__bits__Ones__usize__next_back(&rev).tag == 0u);
+
+    MbIdsOptionBoxSliceU32 ranks_opt = blaze_ids__mb_fn_bits__ranks_of(ws);
+    CHECK(ranks_opt.tag == 1u && ranks_opt.data.Some._0.ptr.len == 3u);
+    if (ranks_opt.tag == 1u) {
+        MbSliceConst_u32 rslice = {ranks_opt.data.Some._0.ptr.ptr, ranks_opt.data.Some._0.ptr.len};
+        CHECK(blaze_ids__mb_fn_bits__rank_in(ws, rslice, 0u) == 0u);
+        CHECK(blaze_ids__mb_fn_bits__rank_in(ws, rslice, 63u) == 1u);
+        CHECK(blaze_ids__mb_fn_bits__rank_in(ws, rslice, 69u) == 2u);
+        CHECK(blaze_ids__mb_fn_bits__rank_in(ws, rslice, 138u) == 3u);
+        free(ranks_opt.data.Some._0.ptr.ptr);
+    }
+
+    /* AtomicBits live mutations + clean free. */
+    MbIdsAtomicBits ab = blaze_ids__bits__AtomicBits__new(130u);
+    CHECK(blaze_ids__bits__AtomicBits__capacity(&ab) >= 130u);
+    CHECK(!blaze_ids__bits__AtomicBits__contains(&ab, 77u, MB_ORD_SEQCST));
+    CHECK(blaze_ids__bits__AtomicBits__insert_if_clear(&ab, 77u, MB_ORD_SEQCST));
+    CHECK(!blaze_ids__bits__AtomicBits__insert_if_clear(&ab, 77u, MB_ORD_SEQCST));
+    CHECK(blaze_ids__bits__AtomicBits__contains(&ab, 77u, MB_ORD_SEQCST));
+    CHECK(blaze_ids__bits__AtomicBits__remove(&ab, 77u, MB_ORD_SEQCST));
+    CHECK(!blaze_ids__bits__AtomicBits__contains(&ab, 77u, MB_ORD_SEQCST));
+    (void)blaze_ids__bits__AtomicBits__insert(&ab, 129u, MB_ORD_SEQCST);
+    blaze_ids__bits__AtomicBits__clear(&ab);
+    CHECK(!blaze_ids__bits__AtomicBits__contains(&ab, 129u, MB_ORD_SEQCST));
+    free(ab.words.ptr.ptr);
+
+    /* GitOid 40-hex parse + round-trip formatting + rejection of invalid hex. */
+    const char *oid_hex = "93170541753aacee046081f7aa3aa63a51201135";
+    MbIdsOptionGitOid oid = blaze_ids__git_oid__Oid__parse_hex(bytes(oid_hex));
+    CHECK(oid.tag == 1u);
+    if (oid.tag == 1u) {
+        uint8_t out_hex[40];
+        blaze_ids__git_oid__Oid__hex(&out_hex, &oid.data.Some._0);
+        CHECK(memcmp(out_hex, oid_hex, 40u) == 0);
+    }
+    CHECK(blaze_ids__git_oid__Oid__parse_hex(bytes("zzzz")).tag == 0u);
+
+    /* ContentId domain separation, streaming Hasher, KeyWriter, CRC32C, names::order_key. */
+    MbIdsContentId id_a = blaze_ids__ContentId__of(text("blaze v2 stage1 a"), bytes("payload"));
+    MbIdsContentId id_b = blaze_ids__ContentId__of(text("blaze v2 stage1 b"), bytes("payload"));
+    CHECK(memcmp(id_a._0, id_b._0, 32u) != 0);
+    MbIdsHasher h = blaze_ids__Hasher__new(text("blaze v2 stage1 a"));
+    (void)blaze_ids__Hasher__update(&h, bytes("pay"));
+    (void)blaze_ids__Hasher__update(&h, bytes("load"));
+    MbIdsContentId id_a_stream = blaze_ids__Hasher__finish(&h);
+    CHECK(memcmp(id_a._0, id_a_stream._0, 32u) == 0);
+
+    MbIdsFingerprint fp = blaze_ids__ContentId__fingerprint(&id_a);
+    uint64_t low_word = 0u;
+    for (size_t i = 0u; i < 8u; ++i) {
+        low_word |= ((uint64_t)id_a._0[i]) << (8u * i);
+    }
+    CHECK(fp._0.lo == low_word);
+
+    uint8_t secret[32];
+    memset(secret, 0x3cu, sizeof(secret));
+    MbIdsContentId keyed = blaze_ids__ContentId__keyed_of(&secret, text("blaze v2 secret"), bytes("payload"));
+    CHECK(memcmp(keyed._0, id_a._0, 32u) != 0);
+
+    MbIdsDomain dom = blaze_ids__Domain__new(text("blaze v2 key-writer 1"));
+    MbIdsKeyWriter kw1 = blaze_ids__key__KeyWriter__new(&dom);
+    MbIdsPartWriter pw1 = blaze_ids__key__KeyWriter__start(&kw1, blaze_ids__key__Field__new(1u));
+    blaze_ids__key__PartWriter__framed(&pw1, 1u, bytes("item-a"));
+    MbIdsContentId kid1 = blaze_ids__key__KeyWriter__finish(&kw1);
+    MbIdsKeyWriter kw2 = blaze_ids__key__KeyWriter__new(&dom);
+    MbIdsPartWriter pw2 = blaze_ids__key__KeyWriter__start(&kw2, blaze_ids__key__Field__new(1u));
+    blaze_ids__key__PartWriter__framed(&pw2, 1u, bytes("item-b"));
+    MbIdsContentId kid2 = blaze_ids__key__KeyWriter__finish(&kw2);
+    CHECK(memcmp(kid1._0, kid2._0, 32u) != 0);
+
+    /* Official Castagnoli CRC32C check value for "123456789" is 0xe3069283. */
+    CHECK(blaze_ids__mb_fn_crc32c__crc32c(bytes("123456789")) == UINT32_C(0xe3069283));
+    uint32_t crc_part = blaze_ids__mb_fn_crc32c__crc32c(bytes("1234"));
+    CHECK(blaze_ids__mb_fn_crc32c__extend(crc_part, bytes("56789")) == UINT32_C(0xe3069283));
+
+    CHECK(blaze_ids__mb_fn_names__order_key(bytes("alpha")) <
+          blaze_ids__mb_fn_names__order_key(bytes("beta")));
+    MbIdsShards shards = blaze_ids__Shards__for_workers((MbIdsNonZeroUsize){8u});
+    CHECK(blaze_ids__Shards__count(shards) >= 8u);
+}
+#endif
+
+#if MB_HAVE_blaze_id
+typedef struct MbIdContentId {
+    uint8_t _0[32];
+} MbIdContentId;
+typedef struct MbIdItemKey {
+    MbIdContentId _0;
+} MbIdItemKey;
+typedef struct MbIdCrateItemKey {
+    MbIdContentId _0;
+} MbIdCrateItemKey;
+typedef struct MbIdSliceConstArr32 {
+    const uint8_t (*ptr)[32];
+    size_t len;
+} MbIdSliceConstArr32;
+typedef struct MbIdSliceConstItemKey {
+    const MbIdItemKey *ptr;
+    size_t len;
+} MbIdSliceConstItemKey;
+MbIdSliceConstItemKey blaze_id__ItemKey__slice_of(MbIdSliceConstArr32 words);
+void blaze_id__ItemKey__crate_prefix(uint8_t (*_mb_sret)[8], const MbIdItemKey *self);
+bool blaze_id__ItemKey__is_inner(const MbIdItemKey *self);
+bool blaze_id__ItemKey__is_of(const MbIdItemKey *self, MbIdCrateItemKey krate);
+void blaze_id__CrateItemKey__prefix(uint8_t (*_mb_sret)[8], const MbIdCrateItemKey *self);
+
+static void run_id(void) {
+    uint8_t raw_words[2][32];
+    memset(raw_words, 0, sizeof(raw_words));
+    for (size_t i = 0u; i < 8u; ++i) {
+        raw_words[0][i] = (uint8_t)(0x10u + i);
+        raw_words[1][i] = (uint8_t)(0x10u + i);
+    }
+    raw_words[0][8] = 0x01u; /* top-level item */
+    raw_words[1][8] = 0x81u; /* INNER bit (0x80) set */
+
+    MbIdSliceConstItemKey keys = blaze_id__ItemKey__slice_of((MbIdSliceConstArr32){raw_words, 2u});
+    CHECK(keys.len == 2u);
+    CHECK(!blaze_id__ItemKey__is_inner(&keys.ptr[0]));
+    CHECK(blaze_id__ItemKey__is_inner(&keys.ptr[1]));
+
+    MbIdCrateItemKey same_crate;
+    MbIdCrateItemKey other_crate;
+    memset(&same_crate, 0, sizeof(same_crate));
+    memset(&other_crate, 0, sizeof(other_crate));
+    memcpy(same_crate._0._0, raw_words[0], 8u);
+    memcpy(other_crate._0._0, raw_words[0], 8u);
+    other_crate._0._0[7] ^= 0xffu;
+
+    uint8_t item_pref[8];
+    uint8_t crate_pref[8];
+    blaze_id__ItemKey__crate_prefix(&item_pref, &keys.ptr[0]);
+    blaze_id__CrateItemKey__prefix(&crate_pref, &same_crate);
+    CHECK(memcmp(item_pref, crate_pref, 8u) == 0);
+    CHECK(blaze_id__ItemKey__is_of(&keys.ptr[0], same_crate));
+    CHECK(!blaze_id__ItemKey__is_of(&keys.ptr[0], other_crate));
+}
+#endif
+
+#if MB_HAVE_blaze_code
+typedef struct MbCodeA64Reg {
+    uint8_t _0;
+} MbCodeA64Reg;
+typedef struct MbCodeA64OutOfReach {
+    MbStrSlice what;
+    uint64_t from;
+    uint64_t to;
+} MbCodeA64OutOfReach;
+typedef struct MbCodeResultU32Oor {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t _0;
+        } Ok;
+        struct {
+            MbCodeA64OutOfReach _0;
+        } Err;
+    } data;
+} MbCodeResultU32Oor;
+typedef struct MbCodeOptionU16 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint16_t _0;
+        } Some;
+    } data;
+} MbCodeOptionU16;
+typedef struct MbCodeOptionU32 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t _0;
+        } Some;
+    } data;
+} MbCodeOptionU32;
+typedef struct MbCodeOptionU64 {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint64_t _0;
+        } Some;
+    } data;
+} MbCodeOptionU64;
+typedef struct MbCodeSymbol {
+    uint8_t _0[32];
+} MbCodeSymbol;
+typedef struct MbCodeSpace {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+    } data;
+} MbCodeSpace;
+typedef struct MbCodeOptionSpace {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbCodeSpace _0;
+        } Some;
+    } data;
+} MbCodeOptionSpace;
+typedef struct MbCodeTarget {
+    MbCodeSpace space;
+    MbCodeSymbol symbol;
+} MbCodeTarget;
+typedef struct MbCodePositionPart {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+    } data;
+} MbCodePositionPart;
+typedef struct MbCodePositionField {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+    } data;
+} MbCodePositionField;
+typedef struct MbCodePositionRow {
+    MbCodePositionPart part;
+    uint32_t at;
+    MbU128 item;
+    uint32_t site;
+    MbCodePositionField field;
+} MbCodePositionRow;
+typedef struct MbCodeImageError {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint64_t page;
+        } Page;
+        struct {
+            uint64_t base;
+        } Base;
+        struct {
+            MbCodeSymbol symbol;
+        } TwoHomes;
+        struct {
+            MbCodeSymbol symbol;
+            uint64_t at;
+            MbStrSlice want;
+        } NotInstruction;
+        struct {
+            MbCodeSymbol symbol;
+            uint64_t at;
+            MbStrSlice what;
+        } OutOfReach;
+        struct {
+            MbCodeTarget target;
+        } Unbound;
+        struct {
+            MbCodeSymbol symbol;
+        } OutsideAddend;
+        struct {
+            MbCodeSymbol symbol;
+        } DefinedFunction;
+        struct {
+            MbCodeSymbol symbol;
+            MbCodePositionRow row;
+        } UnresolvedPosition;
+        struct {
+            MbCodeSymbol symbol;
+            MbCodePositionRow row;
+        } ZeroPosition;
+    } data;
+} MbCodeImageError;
+typedef struct MbCodeResultU32ImgErr {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t _0;
+        } Ok;
+        struct {
+            MbCodeImageError _0;
+        } Err;
+    } data;
+} MbCodeResultU32ImgErr;
+typedef struct MbCodeDatumPlace {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint64_t len;
+        } Zeroed;
+    } data;
+} MbCodeDatumPlace;
+typedef struct MbCodeTrapReason {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t _0;
+        } Other;
+    } data;
+} MbCodeTrapReason;
+typedef struct MbCodeUnwindFrame {
+    uint8_t x_pairs;
+    uint8_t d_pairs;
+} MbCodeUnwindFrame;
+typedef struct MbCodeOptionUnwindFrame {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbCodeUnwindFrame _0;
+        } Some;
+    } data;
+} MbCodeOptionUnwindFrame;
+typedef struct MbCodeUnwindAction {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+    } data;
+} MbCodeUnwindAction;
+typedef struct MbCodeOptionUnwindAction {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbCodeUnwindAction _0;
+        } Some;
+    } data;
+} MbCodeOptionUnwindAction;
+typedef struct MbCodeUnwindError {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t word;
+            uint32_t form;
+        } FrameForm;
+        struct {
+            uint32_t word;
+        } FrameBits;
+        struct {
+            uint32_t pads;
+        } PadsWithoutFrame;
+        struct {
+            uint32_t start;
+            uint32_t action;
+        } PadAction;
+        struct {
+            uint32_t start;
+            uint32_t len;
+        } PadShape;
+        struct {
+            uint32_t start;
+            uint32_t prologue;
+        } PadInPrologue;
+        struct {
+            uint32_t start;
+            uint32_t len;
+            uint32_t code;
+        } PadOutside;
+        struct {
+            uint32_t start;
+        } PadsOverlap;
+        struct {
+            uint32_t start;
+            uint32_t landing;
+            MbCodeUnwindAction action;
+        } PadLanding;
+    } data;
+} MbCodeUnwindError;
+typedef struct MbCodeResultU32UnwindErr {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            uint32_t _0;
+        } Ok;
+        struct {
+            MbCodeUnwindError _0;
+        } Err;
+    } data;
+} MbCodeResultU32UnwindErr;
+typedef struct MbCodeResultOptFrameUnwindErr {
+    uint32_t tag;
+    union {
+        uint8_t _empty;
+        struct {
+            MbCodeOptionUnwindFrame _0;
+        } Ok;
+        struct {
+            MbCodeUnwindError _0;
+        } Err;
+    } data;
+} MbCodeResultOptFrameUnwindErr;
+uint64_t blaze_code__mb_fn_a64__up(uint64_t n, uint64_t to);
+uint32_t blaze_code__mb_fn_a64__read32(MbSliceConst_u8 code, uint64_t at);
+void blaze_code__mb_fn_a64__write32(MbSlice_u8 code, uint64_t at, uint32_t value);
+MbCodeA64Reg blaze_code__a64__Reg__new(uint8_t n);
+uint32_t blaze_code__a64__Reg__number(MbCodeA64Reg self);
+void blaze_code__mb_fn_a64__mov_u64_fixed(uint32_t (*_mb_sret)[4], MbCodeA64Reg rd, uint64_t value);
+MbCodeOptionU64 blaze_code__mb_fn_a64__mov_u64_fixed_value(const uint32_t words[4]);
+MbCodeResultU32ImgErr blaze_code__mb_fn_a64__bl(uint64_t pc, uint64_t to, MbCodeSymbol symbol);
+MbCodeOptionU64 blaze_code__mb_fn_a64__bl_target(uint32_t inst, uint64_t pc);
+MbCodeResultU32Oor blaze_code__mb_fn_a64__b(uint64_t pc, uint64_t to);
+MbCodeOptionU64 blaze_code__mb_fn_a64__branch_target(uint32_t inst, uint64_t pc);
+MbCodeResultU32Oor blaze_code__mb_fn_a64__cbz(MbCodeA64Reg rt, uint64_t pc, uint64_t to);
+MbCodeResultU32Oor blaze_code__mb_fn_a64__cbnz(MbCodeA64Reg rt, uint64_t pc, uint64_t to);
+MbCodeOptionU64 blaze_code__mb_fn_a64__cond_target(uint32_t inst, uint64_t pc);
+MbCodeResultU32Oor blaze_code__mb_fn_a64__adr(MbCodeA64Reg rd, uint64_t pc, uint64_t to);
+MbCodeOptionU64 blaze_code__mb_fn_a64__adr_target(uint32_t inst, uint64_t pc);
+uint32_t blaze_code__mb_fn_a64__ret(MbCodeA64Reg rn);
+bool blaze_code__mb_fn_a64__is_ret(uint32_t inst);
+bool blaze_code__mb_fn_a64__is_terminator(uint32_t inst);
+uint32_t blaze_code__mb_fn_a64__brk(uint16_t imm16);
+MbCodeOptionU16 blaze_code__mb_fn_a64__brk_code(uint32_t inst);
+MbCodeOptionU32 blaze_code__mb_fn_trap__brk(uint32_t word);
+MbCodeSymbol blaze_code__record__Symbol__of_name(MbStrSlice name);
+uint8_t blaze_code__record__Space__byte(MbCodeSpace self);
+MbCodeOptionSpace blaze_code__record__Space__from_byte(uint8_t byte);
+bool blaze_code__record__Space__is_outside(MbCodeSpace self);
+uint8_t blaze_code__datum__Place__byte(MbCodeDatumPlace self);
+MbCodeTrapReason blaze_code__trap__Reason__of(uint32_t code);
+uint32_t blaze_code__trap__Reason__code(MbCodeTrapReason self);
+MbStrSlice blaze_code__trap__Reason__says(MbCodeTrapReason self);
+MbCodeResultU32UnwindErr blaze_code__unwind__Frame__word(MbCodeUnwindFrame self);
+MbCodeResultOptFrameUnwindErr blaze_code__unwind__Frame__of_word(uint32_t word);
+uint32_t blaze_code__unwind__Frame__prologue(MbCodeUnwindFrame self);
+uint32_t blaze_code__unwind__Action__code(MbCodeUnwindAction self);
+MbCodeOptionUnwindAction blaze_code__unwind__Action__of_code(uint32_t code);
+MbStrSlice blaze_code__unwind__Action__name(MbCodeUnwindAction self);
+
+static void run_code(void) {
+    CHECK(blaze_code__mb_fn_a64__up(13u, 16u) == 16u);
+    CHECK(blaze_code__mb_fn_a64__up(16u, 16u) == 16u);
+
+    uint8_t code_buf[8];
+    memset(code_buf, 0, sizeof(code_buf));
+    blaze_code__mb_fn_a64__write32((MbSlice_u8){code_buf, sizeof(code_buf)}, 4u, UINT32_C(0xdeadbeef));
+    CHECK(blaze_code__mb_fn_a64__read32((MbSliceConst_u8){code_buf, sizeof(code_buf)}, 4u) == UINT32_C(0xdeadbeef));
+
+    MbCodeA64Reg x0 = blaze_code__a64__Reg__new(0u);
+    MbCodeA64Reg x30 = blaze_code__a64__Reg__new(30u);
+    CHECK(blaze_code__a64__Reg__number(x0) == 0u && blaze_code__a64__Reg__number(x30) == 30u);
+
+    /* AArch64 4-instruction movz/movk 64-bit constant encode/decode round-trip. */
+    const uint64_t imm_cases[3] = {UINT64_C(0), UINT64_C(0x0123456789abcdef), UINT64_MAX};
+    for (size_t i = 0u; i < 3u; ++i) {
+        uint32_t insns[4];
+        blaze_code__mb_fn_a64__mov_u64_fixed(&insns, x0, imm_cases[i]);
+        MbCodeOptionU64 decoded = blaze_code__mb_fn_a64__mov_u64_fixed_value(insns);
+        CHECK(decoded.tag == 1u && decoded.data.Some._0 == imm_cases[i]);
+    }
+
+    /* AArch64 branch, call, conditional branch, adr, ret, and brk round-trips. */
+    MbCodeSymbol sym_a = blaze_code__record__Symbol__of_name(text("blaze_stage1_entry"));
+    MbCodeSymbol sym_b = blaze_code__record__Symbol__of_name(text("blaze_stage1_other"));
+    CHECK(memcmp(sym_a._0, sym_b._0, 32u) != 0);
+
+    MbCodeResultU32ImgErr bl_res = blaze_code__mb_fn_a64__bl(0x1000u, 0x1240u, sym_a);
+    CHECK(bl_res.tag == 0u);
+    if (bl_res.tag == 0u) {
+        MbCodeOptionU64 tgt = blaze_code__mb_fn_a64__bl_target(bl_res.data.Ok._0, 0x1000u);
+        CHECK(tgt.tag == 1u && tgt.data.Some._0 == 0x1240u);
+    }
+    MbCodeResultU32Oor b_res = blaze_code__mb_fn_a64__b(0x2000u, 0x1f80u);
+    CHECK(b_res.tag == 0u);
+    if (b_res.tag == 0u) {
+        MbCodeOptionU64 tgt = blaze_code__mb_fn_a64__branch_target(b_res.data.Ok._0, 0x2000u);
+        CHECK(tgt.tag == 1u && tgt.data.Some._0 == 0x1f80u);
+        CHECK(blaze_code__mb_fn_a64__is_terminator(b_res.data.Ok._0));
+    }
+    MbCodeResultU32Oor cbz_res = blaze_code__mb_fn_a64__cbz(x0, 0x3000u, 0x3040u);
+    MbCodeResultU32Oor cbnz_res = blaze_code__mb_fn_a64__cbnz(x0, 0x3000u, 0x2fc0u);
+    CHECK(cbz_res.tag == 0u && cbnz_res.tag == 0u);
+    if (cbz_res.tag == 0u && cbnz_res.tag == 0u) {
+        MbCodeOptionU64 t1 = blaze_code__mb_fn_a64__cond_target(cbz_res.data.Ok._0, 0x3000u);
+        MbCodeOptionU64 t2 = blaze_code__mb_fn_a64__cond_target(cbnz_res.data.Ok._0, 0x3000u);
+        CHECK(t1.tag == 1u && t1.data.Some._0 == 0x3040u);
+        CHECK(t2.tag == 1u && t2.data.Some._0 == 0x2fc0u);
+    }
+    MbCodeResultU32Oor adr_res = blaze_code__mb_fn_a64__adr(x0, 0x4000u, 0x4123u);
+    CHECK(adr_res.tag == 0u);
+    if (adr_res.tag == 0u) {
+        MbCodeOptionU64 tgt = blaze_code__mb_fn_a64__adr_target(adr_res.data.Ok._0, 0x4000u);
+        CHECK(tgt.tag == 1u && tgt.data.Some._0 == 0x4123u);
+    }
+    uint32_t ret_insn = blaze_code__mb_fn_a64__ret(x30);
+    CHECK(blaze_code__mb_fn_a64__is_ret(ret_insn) && blaze_code__mb_fn_a64__is_terminator(ret_insn));
+    uint32_t brk_insn = blaze_code__mb_fn_a64__brk(0x0105u);
+    MbCodeOptionU16 brk_c = blaze_code__mb_fn_a64__brk_code(brk_insn);
+    MbCodeOptionU32 trap_c = blaze_code__mb_fn_trap__brk(brk_insn);
+    CHECK(brk_c.tag == 1u && brk_c.data.Some._0 == 0x0105u);
+    CHECK(trap_c.tag == 1u && trap_c.data.Some._0 == 0x0105u);
+
+    /* record::Space, datum::Place, trap::Reason, and unwind::Frame/Action round-trips. */
+    MbCodeOptionSpace sp = blaze_code__record__Space__from_byte(0u);
+    CHECK(sp.tag == 1u && blaze_code__record__Space__byte(sp.data.Some._0) == 0u);
+    CHECK(!blaze_code__record__Space__is_outside(sp.data.Some._0));
+    CHECK(blaze_code__datum__Place__byte((MbCodeDatumPlace){0u, {0u}}) == 0u);
+
+    MbCodeTrapReason reason = blaze_code__trap__Reason__of(1u);
+    CHECK(blaze_code__trap__Reason__code(reason) == 1u);
+    CHECK(blaze_code__trap__Reason__says(reason).len > 0u);
+
+    MbCodeUnwindFrame uf = {2u, 1u};
+    MbCodeResultU32UnwindErr uw = blaze_code__unwind__Frame__word(uf);
+    CHECK(uw.tag == 0u && blaze_code__unwind__Frame__prologue(uf) > 0u);
+    if (uw.tag == 0u) {
+        MbCodeResultOptFrameUnwindErr dec = blaze_code__unwind__Frame__of_word(uw.data.Ok._0);
+        CHECK(dec.tag == 0u && dec.data.Ok._0.tag == 1u &&
+              dec.data.Ok._0.data.Some._0.x_pairs == 2u &&
+              dec.data.Ok._0.data.Some._0.d_pairs == 1u);
+    }
+    MbCodeOptionUnwindAction act = blaze_code__unwind__Action__of_code(0u);
+    CHECK(act.tag == 1u && blaze_code__unwind__Action__code(act.data.Some._0) == 0u &&
+          blaze_code__unwind__Action__name(act.data.Some._0).len > 0u);
+}
+#endif
+
+#if MB_STAGE1_LIVE_MONO
+uint64_t stage1_live_mono__mb_fn_exercise_own_cap_vec_box(MbOwnAlloc alloc);
+uint64_t stage1_live_mono__mb_fn_exercise_swiss_ctrl8_probe(uint64_t seed);
+uint64_t stage1_live_mono__mb_fn_exercise_swiss_cap_map(MbOwnAlloc alloc);
+uint64_t stage1_live_mono__mb_fn_exercise_swiss_cap_set(MbOwnAlloc alloc);
+uint64_t stage1_live_mono__mb_fn_exercise_code_datum_roundtrip(MbOwnAlloc alloc);
+
+static void run_live_mono(void) {
+    LiveArena arena;
+    MbOwnAlloc alloc = live_arena_init(&arena);
+
+    /* Sum_{i=0..63} (3*i + 1) = 3 * 2016 + 64 = 6112. */
+    CHECK(stage1_live_mono__mb_fn_exercise_own_cap_vec_box(alloc) == UINT64_C(6112));
+    /* Sum_{k=0..19} (10*(2k+1) + 3) = 20*13 + 20*200 - 200 = 4060. */
+    CHECK(stage1_live_mono__mb_fn_exercise_swiss_ctrl8_probe(UINT64_C(0x2040b1a2e)) == UINT64_C(4060));
+    /* 200 inserts - 67 deletes (multiples of 3) + 100 inserts = 233 surviving entries. */
+    CHECK(stage1_live_mono__mb_fn_exercise_swiss_cap_map(alloc) == UINT64_C(233));
+    /* 120 inserts - 60 deletes = 60 surviving entries. */
+    CHECK(stage1_live_mono__mb_fn_exercise_swiss_cap_set(alloc) == UINT64_C(60));
+    /* Full Datum::new_in -> outside -> seal -> encode -> DatumView::read round-trip. */
+    CHECK(stage1_live_mono__mb_fn_exercise_code_datum_roundtrip(alloc) == UINT64_C(42));
+
+    CHECK(arena.alloc_calls >= 5u);
+    CHECK(arena.dealloc_calls > 0u); /* proves Vec/Map/Set rehash frees intermediate slabs */
+    live_arena_destroy(&arena);
+    CHECK(arena.slab_count == 0u);
+}
+#endif
+
 /* =========================================================================
  * Modular front-end drop-in hook: blaze_lex + parser on real 01_hello.rs
  *
@@ -1909,6 +3341,36 @@ int main(int argc, char **argv) {
     run("rustc_lexer", run_rustc_lexer);
 #else
     run("rustc_lexer", NULL);
+#endif
+#if MB_HAVE_blaze_swiss
+    run("blaze_swiss", run_swiss);
+#else
+    run("blaze_swiss", NULL);
+#endif
+#if MB_HAVE_blaze_hash
+    run("blaze_hash", run_hash);
+#else
+    run("blaze_hash", NULL);
+#endif
+#if MB_HAVE_blaze_ids
+    run("blaze_ids", run_ids);
+#else
+    run("blaze_ids", NULL);
+#endif
+#if MB_HAVE_blaze_id
+    run("blaze_id", run_id);
+#else
+    run("blaze_id", NULL);
+#endif
+#if MB_HAVE_blaze_code
+    run("blaze_code", run_code);
+#else
+    run("blaze_code", NULL);
+#endif
+#if MB_STAGE1_LIVE_MONO
+    run("stage1_live_mono", run_live_mono);
+#else
+    run("stage1_live_mono", NULL);
 #endif
 #if MB_HAVE_blaze_lex || MB_HAVE_parser
     run("hook_blaze_lex_and_parser", run_hook_blaze_lex_and_parser);
