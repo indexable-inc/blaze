@@ -120,6 +120,12 @@ pub(crate) fn elided_module_out(name: &str, version: &str) -> ContentId {
     elided_subject_out(subject_of(name, version))
 }
 
+/// Canonical `MacroModule` output digest for a compiled proc-macro module's `module-sha256`
+/// (shared between `macros::run` and `engine_scripts::prepare_lookup`, Rule 30).
+pub(crate) fn module_out(module_sha256: &str) -> ContentId {
+    ContentId::of(OUT_DOMAIN, module_sha256.as_bytes())
+}
+
 fn elided_subject_out(subject: ContentId) -> ContentId {
     let mut hash = blaze_ids::Hasher::new(ELIDED_OUT_DOMAIN);
     hash.part(COMPTIME_PATCH_VERSION).id(&subject);
@@ -714,7 +720,7 @@ pub(crate) fn run<'b>(
     match found {
         Ok((_key, module_sha256)) => {
             let mut made = Made::new_in(name, held);
-            made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());
+            made.out = module_out(&module_sha256);
             if let Some(dep_probes) = listed.dep_probes {
                 made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
             }
@@ -735,7 +741,7 @@ pub(crate) fn run<'b>(
                 ) {
                     Ok(module_sha256) => {
                         let mut made = Made::new_in(name, held);
-                        made.out = ContentId::of(OUT_DOMAIN, module_sha256.as_bytes());
+                        made.out = module_out(&module_sha256);
                         if let Some(dep_probes) = listed.dep_probes {
                             made.payload.extend_from_slice(dep_probes.as_str().as_bytes());
                         }

@@ -46,7 +46,7 @@ use blaze_ladder::run::make_one::NamesRecords;
 use blaze_ladder::run::special::{EntryForm as SpecialEntryForm, MakerStart, Roots, run_roots};
 use blaze_ladder::symbols::{encode_instance, fn_symbol_of_name, static_symbol, tls_desc_symbol, tls_getter_symbol};
 use blaze_ladder::tls_index::{make_ender_entry, tls_ender_symbol};
-use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_mem::{Arena, Frame, Tag};
 use blaze_own::arc::Weak as OwnWeak;
 use blaze_own::{AVec, Alloc, Arc as OwnArc, Bump, Erased, SharedAlloc, Vec as OwnVec};
@@ -56,7 +56,7 @@ use blaze_proc_macro::script_sandbox::{ScriptRoot, Tree, dir_tree, mem_tree_with
 use blaze_proc_macro::script_unit::{self, Setting};
 use blaze_proc_macro::spawn_route::SpawnSetting;
 use blaze_scope::crate_env::{BinNames, CrateEnv, EnvFacts, SeenRoot};
-use blaze_scope::crate_scope::{Ready, Solved, resolve_kept};
+use blaze_scope::crate_scope::{Kept, Ready, Solved, resolve_kept};
 use blaze_scope::graph::{CrateId, Sysroot};
 use blaze_scope::resolve::{CrateInput, SourceTexts, aligned};
 use blaze_scope::task::{Par, Scratch, Serial, proc_macro_decls_key};
@@ -131,19 +131,34 @@ const MAX_NATIVE_CODE_CACHE_ENTRY_BYTES: usize = 16 << 20;
 const MAX_NATIVE_CODE_CACHE_FILE_BYTES: usize = 256 << 20;
 
 struct SharedNativeCodeInner {
-    entries: Map<CodeKey, SharedEntryBytes, FixedState, SharedAlloc<'static>>,
+    /// Cached pure `CodeRecord` entries: `(bytes, is_strict_toolchain)`.
+    /// Both host toolchain (`core`/`alloc`/`std`/`proc_macro`) and immutable crates.io host
+    /// dependency crates (`syn`, `quote`, `proc-macro2`, `unicode-ident`, ...) share entries in
+    /// memory across the command wave via [`NativeWaveLease`]; disk persistence under
+    /// `<store>/native-code-v1/` writes ONLY verified strict host-toolchain entries so third-party
+    /// dependencies can never bloat, evict, or corrupt the toolchain cache across commands.
+    entries: Map<CodeKey, (SharedEntryBytes, bool), FixedState, SharedAlloc<'static>>,
     pointers: Map<CodeKey, CodeKey, FixedState, SharedAlloc<'static>>,
     verified: Set<(CodeKey, CodeKey), FixedState, SharedAlloc<'static>>,
-    loaded_from_disk: bool,
-    dirty: bool,
+    /// Distinct cache file paths already loaded into this partition (handles distinct sysroot
+    /// sets such as with vs. without `bstd` in one command).
+    loaded_paths: std::vec::Vec<PathBuf>,
+    /// Monotonically incremented whenever a strict host-toolchain entry or pointer changes.
+    dirty_gen: u64,
+    /// Last `dirty_gen` durably published per cache file path.
+    saved_path_gens: std::vec::Vec<(PathBuf, u64)>,
 }
 
-/// Thread-safe, wave-scoped cache of host-toolchain (`core`/`alloc`/`std`/`proc_macro`)
+/// Thread-safe, wave-scoped cache of host-toolchain (`core`/`alloc`/`std`/`proc_macro`) and
+/// immutable crates.io host-dependency (`syn`/`quote`/`proc-macro2`/`unicode-ident`/...)
 /// compiled [`CodeRecord`] entries shared across all build scripts or proc macros in the same
-/// [`NativeCodePartition`] within a command wave, persisted as content-addressed verified records
-/// under `<store>/native-code-v1/` across commands (Rule 21, Rule 51, Rule 74).
+/// [`NativeCodePartition`] within a command wave, with strict host-toolchain records persisted
+/// atomically under `<store>/native-code-v1/` across commands (Rule 21, Rule 51, Rule 74).
 struct SharedNativeCodeCache {
     inner: BlazeLock<SharedNativeCodeInner>,
+    /// Serializes disk loads and snapshots per partition so a loader cannot race a concurrent
+    /// save and an older snapshot can never rename over a newer one.
+    save_lock: BlazeLock<()>,
     shared: SharedAlloc<'static>,
 }
 
@@ -156,17 +171,19 @@ impl SharedNativeCodeCache {
                     entries: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
                     pointers: Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
                     verified: Set::new(SetOpts { hasher: FixedState, alloc: shared, capacity: None }),
-                    loaded_from_disk: false,
-                    dirty: false,
+                    loaded_paths: std::vec::Vec::new(),
+                    dirty_gen: 0,
+                    saved_path_gens: std::vec::Vec::new(),
                 },
             ),
+            save_lock: BlazeLock::new("native_compile.wave.shared_code.save", ()),
             shared,
         }
     }
 
     fn get_entry(&self, key: CodeKey) -> Option<SharedEntryBytes> {
         let guard = self.inner.lock();
-        guard.entries.get(&key).map(OwnArc::clone)
+        guard.entries.get(&key).map(|(bytes, _)| OwnArc::clone(bytes))
     }
 
     fn pointed(&self, key: CodeKey) -> Option<CodeKey> {
@@ -179,40 +196,45 @@ impl SharedNativeCodeCache {
         guard.verified.contains(&(key, under))
     }
 
+    #[cfg(test)]
     fn put(&self, key: CodeKey, bytes: &[u8]) -> Result<(), StoreError> {
+        self.put_classified(key, bytes, true)
+    }
+
+    fn put_classified(&self, key: CodeKey, bytes: &[u8], is_strict_toolchain: bool) -> Result<(), StoreError> {
         let mut guard = self.inner.lock();
-        if let Some(existing) = guard.entries.get(&key) {
+        if let Some((existing, existing_tc)) = guard.entries.get_mut(&key) {
             return if existing.as_ref() == bytes {
+                if is_strict_toolchain && !*existing_tc {
+                    *existing_tc = true;
+                    guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
+                }
                 Ok(())
             } else {
                 Err(StoreError::TwoValues { key })
             };
         }
         let stored = OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(bytes, self.shared);
-        guard.entries.insert(key, stored);
-        guard.dirty = true;
+        guard.entries.insert(key, (stored, is_strict_toolchain));
+        if is_strict_toolchain {
+            guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
+        }
         Ok(())
     }
 
     fn point(&self, key: CodeKey, content: CodeKey) {
         let mut guard = self.inner.lock();
         let prev = guard.pointers.insert(key, content);
-        if prev != Some(content) {
-            guard.dirty = true;
+        if prev != Some(content) && guard.entries.get(&content).is_some_and(|(_, is_tc)| *is_tc) {
+            guard.dirty_gen = guard.dirty_gen.wrapping_add(1);
         }
         guard.verified.insert((key, content));
     }
 
-    /// Loads verified persisted host-toolchain [`CodeRecord`] entries from `path` at most once
-    /// per wave. Returns `true` iff at least one verified pointer/entry was loaded from disk.
-    fn load_from_disk_once(&self, path: &Path) -> bool {
-        {
-            let mut guard = self.inner.lock();
-            if guard.loaded_from_disk {
-                return !guard.pointers.is_empty();
-            }
-            guard.loaded_from_disk = true;
-        }
+    /// Reads and merges verified persisted host-toolchain [`CodeRecord`] entries from `path`
+    /// while `self.save_lock` is held. Returns `true` iff at least one verified pointer/entry
+    /// exists after merging.
+    fn merge_from_disk_locked(&self, path: &Path) -> bool {
         let Ok(bytes) = std::fs::read(path) else {
             return false;
         };
@@ -226,8 +248,10 @@ impl SharedNativeCodeCache {
         }
         let mut guard = self.inner.lock();
         for (key, payload) in decoded_entries {
-            if !guard.entries.contains_key(&key) {
-                guard.entries.insert(key, payload);
+            if let Some((_, is_tc)) = guard.entries.get_mut(&key) {
+                *is_tc = true;
+            } else {
+                guard.entries.insert(key, (payload, true));
             }
         }
         for (key, content) in decoded_pointers {
@@ -239,29 +263,71 @@ impl SharedNativeCodeCache {
         !guard.pointers.is_empty()
     }
 
-    /// Atomically persists this partition's pure host-toolchain [`CodeRecord`] cache to `path`
-    /// when new entries or pointers were recorded during this wave (Rule 51).
-    fn save_to_disk_if_dirty(&self, path: &Path) {
-        let (entries, pointers) = {
-            let mut guard = self.inner.lock();
-            if !guard.dirty || guard.entries.is_empty() || guard.pointers.is_empty() {
-                return;
+    /// Loads verified persisted host-toolchain [`CodeRecord`] entries from `path` at most once
+    /// per `(partition, path)` under `save_lock` so a concurrent save can never race a load.
+    fn load_from_disk_once(&self, path: &Path) -> bool {
+        let _io_guard = self.save_lock.lock();
+        {
+            let guard = self.inner.lock();
+            if guard.loaded_paths.iter().any(|p| p == path) {
+                return !guard.pointers.is_empty();
             }
-            if guard.entries.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
-                || guard.pointers.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+        }
+        let loaded = self.merge_from_disk_locked(path);
+        let mut guard = self.inner.lock();
+        if !guard.loaded_paths.iter().any(|p| p == path) {
+            guard.loaded_paths.push(path.to_path_buf());
+        }
+        loaded || !guard.pointers.is_empty()
+    }
+
+    /// Atomically persists this partition's strict host-toolchain [`CodeRecord`] cache to `path`
+    /// when new strict host-toolchain entries or pointers were recorded during this wave (Rule 51).
+    /// Serialized per partition via `save_lock`, merges any on-disk entries written by another
+    /// wave/process before encoding, and advances the per-path saved generation ONLY after atomic
+    /// rename succeeds.
+    fn save_to_disk_if_dirty(&self, path: &Path) {
+        let _save_guard = self.save_lock.lock();
+        let needs_save = {
+            let guard = self.inner.lock();
+            if guard.dirty_gen == 0 || guard.entries.is_empty() || guard.pointers.is_empty() {
+                false
+            } else {
+                guard
+                    .saved_path_gens
+                    .iter()
+                    .find(|(p, _)| p == path)
+                    .is_none_or(|&(_, saved)| saved != guard.dirty_gen)
+            }
+        };
+        if !needs_save {
+            return;
+        }
+        // Merge any concurrent wave/process snapshot already at `path` before writing our merged
+        // snapshot so we never drop entries persisted by another command.
+        let _ = self.merge_from_disk_locked(path);
+        let (target_gen, entries, pointers) = {
+            let guard = self.inner.lock();
+            let mut entries = std::vec::Vec::new();
+            for (&k, (v, is_tc)) in guard.entries.iter() {
+                if *is_tc {
+                    entries.push((k, OwnArc::clone(v)));
+                }
+            }
+            let mut pointers = std::vec::Vec::new();
+            for (&k, &c) in guard.pointers.iter() {
+                if guard.entries.get(&c).is_some_and(|(_, is_tc)| *is_tc) {
+                    pointers.push((k, c));
+                }
+            }
+            if entries.is_empty()
+                || pointers.is_empty()
+                || entries.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
+                || pointers.len() > MAX_NATIVE_CODE_CACHE_ENTRIES
             {
                 return;
             }
-            let mut entries = std::vec::Vec::with_capacity(guard.entries.len());
-            for (&k, v) in guard.entries.iter() {
-                entries.push((k, OwnArc::clone(v)));
-            }
-            let mut pointers = std::vec::Vec::with_capacity(guard.pointers.len());
-            for (&k, &c) in guard.pointers.iter() {
-                pointers.push((k, c));
-            }
-            guard.dirty = false;
-            (entries, pointers)
+            (guard.dirty_gen, entries, pointers)
         };
         let Some(blob) = encode_native_code_cache(&entries, &pointers) else {
             return;
@@ -281,7 +347,14 @@ impl SharedNativeCodeCache {
             std::process::id()
         ));
         if std::fs::write(&tmp, &blob).is_ok() {
-            if std::fs::rename(&tmp, path).is_err() {
+            if std::fs::rename(&tmp, path).is_ok() {
+                let mut guard = self.inner.lock();
+                if let Some((_, saved)) = guard.saved_path_gens.iter_mut().find(|(p, _)| p == path) {
+                    *saved = target_gen;
+                } else {
+                    guard.saved_path_gens.push((path.to_path_buf(), target_gen));
+                }
+            } else {
                 let _ = std::fs::remove_file(&tmp);
             }
         } else {
@@ -733,6 +806,22 @@ impl Drop for CompileGateGuard<'_> {
     }
 }
 
+/// Maximum number of concurrent steady-state native module self-compiles for a pool of
+/// `total_workers` threads (ONE canonical home shared by `CompileGate` and `engine_scripts`,
+/// Rule 30).
+pub(crate) fn steady_max_compiles(total_workers: usize) -> usize {
+    let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
+    (total / 6).clamp(1, 4)
+}
+
+/// Pool-slot budget (coordinator thread + `CodePool` workers) reserved per steady-state native
+/// module self-compile (ONE canonical home shared by `CompileGate` and `engine_scripts`, Rule 30).
+pub(crate) fn steady_worker_budget(total_workers: usize) -> usize {
+    let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
+    let steady_max = steady_max_compiles(total);
+    (total / steady_max).clamp(1, crate::code_pool::MAX_WORKERS)
+}
+
 impl CompileGate {
     fn new_in(shared: SharedAlloc<'static>) -> Self {
         Self {
@@ -750,9 +839,7 @@ impl CompileGate {
     }
 
     fn steady_worker_budget(total_workers: usize) -> usize {
-        let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
-        let steady_max = (total / 6).clamp(1, 4);
-        (total / steady_max).clamp(1, crate::code_pool::MAX_WORKERS)
+        steady_worker_budget(total_workers)
     }
 
     /// Marks `partition` as already warmed (e.g. after loading verified persisted host-toolchain
@@ -777,6 +864,7 @@ impl CompileGate {
         }
     }
 
+    #[cfg(test)]
     fn acquire<'a>(
         &'a self,
         cx: &bstd::cx::Cx,
@@ -785,8 +873,21 @@ impl CompileGate {
         total_workers: usize,
         shared: SharedAlloc<'static>,
     ) -> Result<CompileGateGuard<'a>, SelfCompileError> {
+        self.acquire_capped(cx, clock, partition, total_workers, None, shared)
+    }
+
+    fn acquire_capped<'a>(
+        &'a self,
+        cx: &bstd::cx::Cx,
+        clock: &bstd::clock::Clock,
+        partition: NativeCodePartition,
+        total_workers: usize,
+        max_budget: Option<usize>,
+        shared: SharedAlloc<'static>,
+    ) -> Result<CompileGateGuard<'a>, SelfCompileError> {
         let total = total_workers.clamp(1, crate::code_pool::MAX_WORKERS);
         let steady_budget = Self::steady_worker_budget(total);
+        let cap_budget = max_budget.map(|b| b.clamp(1, total));
         let idx = partition.index();
         let wait_clock = ModuleWaitClock(clock);
         let cap = blaze_core::wait::Deadline::after(
@@ -811,7 +912,8 @@ impl CompileGate {
                     if !inner.warming[idx]
                         && (inner.active_workers == 0 || inner.active_workers + steady_budget <= total)
                     {
-                        let budget = total.saturating_sub(inner.active_workers).max(1);
+                        let raw_budget = total.saturating_sub(inner.active_workers).max(1);
+                        let budget = cap_budget.map_or(raw_budget, |c| c.min(raw_budget)).max(1);
                         inner.warming[idx] = true;
                         inner.active_workers += budget;
                         return Ok(CompileGateGuard {
@@ -822,8 +924,11 @@ impl CompileGate {
                             mark_warmed: false,
                         });
                     }
-                } else if inner.active_workers + steady_budget <= total || inner.active_workers == 0 {
-                    let budget = steady_budget.min(total.saturating_sub(inner.active_workers)).max(1);
+                } else if inner.active_workers + cap_budget.unwrap_or(steady_budget) <= total
+                    || inner.active_workers == 0
+                {
+                    let want = cap_budget.unwrap_or(steady_budget);
+                    let budget = want.min(total.saturating_sub(inner.active_workers)).max(1);
                     inner.active_workers += budget;
                     return Ok(CompileGateGuard {
                         gate: self,
@@ -1135,6 +1240,143 @@ fn open_dep_linux_native_run(
     ))
 }
 
+/// Frozen resolved scope records for one immutable crates.io host dependency crate
+/// (`syn`, `quote`, `proc-macro2`, `unicode-ident`, ...) cached in [`WaveDepScopeCache`] so
+/// subsequent proc-macros and build scripts in the same command wave reuse `Solved::Found` via
+/// `blaze_scope::crate_scope::resolve_kept` without re-lexing, re-parsing, or re-expanding
+/// (Rule 21, Rule 51).
+struct CachedDepScope {
+    exports: SharedEntryBytes,
+    inner: SharedEntryBytes,
+    read: SharedEntryBytes,
+    names: SharedEntryBytes,
+    items: SharedEntryBytes,
+    link_table: SharedEntryBytes,
+    files: OwnVec<
+        (blaze_own::String<SharedAlloc<'static>>, blaze_own::String<SharedAlloc<'static>>),
+        SharedAlloc<'static>,
+    >,
+    expansions: OwnVec<(LibKey, blaze_own::String<SharedAlloc<'static>>), SharedAlloc<'static>>,
+    origins: OwnVec<(LibKey, SharedEntryBytes), SharedAlloc<'static>>,
+}
+
+/// Wave-scoped thread-safe cache of resolved immutable crates.io host dependency crates,
+/// keyed by [`CrateItemKey`] (which already covers host triple, package name/version/checksum,
+/// edition, features, dependency build-script outputs, and transitive dependency keys).
+struct WaveDepScopeCache {
+    inner: BlazeLock<
+        Map<
+            CrateItemKey,
+            OwnArc<CachedDepScope, SharedAlloc<'static>>,
+            FixedState,
+            SharedAlloc<'static>,
+        >,
+    >,
+}
+
+impl WaveDepScopeCache {
+    fn new_in(shared: SharedAlloc<'static>) -> Self {
+        Self {
+            inner: BlazeLock::new(
+                "native_compile.wave.dep_scopes",
+                Map::new(MapOpts { hasher: FixedState, alloc: shared, capacity: None }),
+            ),
+        }
+    }
+
+    fn get(&self, key: CrateItemKey) -> Option<OwnArc<CachedDepScope, SharedAlloc<'static>>> {
+        let guard = self.inner.lock();
+        guard.get(&key).map(OwnArc::clone)
+    }
+
+    fn insert(&self, key: CrateItemKey, scope: OwnArc<CachedDepScope, SharedAlloc<'static>>) {
+        let mut guard = self.inner.lock();
+        guard.entry(key).or_insert(scope);
+    }
+}
+
+/// Composite [`Kept`] adapter layering [`WaveDepScopeCache`] (for immutable crates.io host
+/// dependency crates `0..unit_order.len()`) over [`crate::native_sysroot::ResolvedHostSysrootKept`]
+/// (for host toolchain crates `tc_base..`).
+struct WaveResolveKept<'a, 's> {
+    sysroot: crate::native_sysroot::ResolvedHostSysrootKept<'s>,
+    hits: OwnVec<Option<OwnArc<CachedDepScope, SharedAlloc<'static>>>, SharedAlloc<'static>>,
+    made_blobs: BlazeLock<
+        OwnVec<Option<(SharedEntryBytes, SharedEntryBytes, SharedEntryBytes)>, SharedAlloc<'static>>,
+    >,
+    shareable_deps: &'a [bool],
+    shared: SharedAlloc<'static>,
+}
+
+impl<'a, 's> WaveResolveKept<'a, 's> {
+    fn new(
+        sysroot: crate::native_sysroot::ResolvedHostSysrootKept<'s>,
+        crates: &[CrateInput<'_>],
+        unit_count: usize,
+        shareable_deps: &'a [bool],
+        cache: Option<&WaveDepScopeCache>,
+        shared: SharedAlloc<'static>,
+    ) -> Self {
+        let mut hits = OwnVec::with_capacity_in(unit_count, shared);
+        let mut made_blobs = OwnVec::with_capacity_in(unit_count, shared);
+        for krate in 0..unit_count {
+            let hit = if shareable_deps.get(krate).copied().unwrap_or(false)
+                && let Some(dep_cache) = cache
+                && let Some(input) = crates.get(krate)
+            {
+                dep_cache.get(input.key)
+            } else {
+                None
+            };
+            hits.push(hit);
+            made_blobs.push(None);
+        }
+        Self {
+            sysroot,
+            hits,
+            made_blobs: BlazeLock::new("native_compile.wave.resolve_kept_made", made_blobs),
+            shareable_deps,
+            shared,
+        }
+    }
+
+    fn hit(&self, krate: usize) -> Option<&CachedDepScope> {
+        self.hits.get(krate).and_then(Option::as_deref)
+    }
+
+    fn take_made(&self, krate: usize) -> Option<(SharedEntryBytes, SharedEntryBytes, SharedEntryBytes)> {
+        let mut guard = self.made_blobs.lock();
+        guard.get_mut(krate).and_then(Option::take)
+    }
+}
+
+impl Kept for WaveResolveKept<'_, '_> {
+    fn find(&self, krate: usize) -> Option<(&[u8], &[u8], &[u8])> {
+        if let Some(Some(cached)) = self.hits.get(krate) {
+            return Some((
+                cached.exports.as_ref(),
+                cached.inner.as_ref(),
+                cached.read.as_ref(),
+            ));
+        }
+        self.sysroot.find(krate)
+    }
+
+    fn made(&self, krate: usize, record: &[u8], inner: &[u8], read: &[u8]) {
+        if !self.shareable_deps.get(krate).copied().unwrap_or(false) {
+            return;
+        }
+        let mut guard = self.made_blobs.lock();
+        if let Some(slot) = guard.get_mut(krate) {
+            *slot = Some((
+                OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(record, self.shared),
+                OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(inner, self.shared),
+                OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(read, self.shared),
+            ));
+        }
+    }
+}
+
 /// Active-wave shared front-end handle held via `Weak` ONLY while at least one
 /// `native_module_compile` call in the same command wave is running (Rule 51, Rule 70): when the
 /// last concurrent build-script / proc-macro compile finishes, strong count hits 0 and 100% of
@@ -1144,10 +1386,14 @@ pub(crate) struct NativeWaveCache {
     /// `BuildScript(VerifiedSafe)`, `BuildScript(Allowlisted)`, and `ProcMacro` NEVER share
     /// `SharedLazyFront` state (Rule 21).
     shared_front: [SharedLazyFrontHandle; NativeCodePartition::COUNT],
-    /// Partitioned compiled host-toolchain (`CodeClass::Toolchain`) code records reused across all
-    /// build scripts and proc macros sharing the same [`NativeCodePartition`] in this active
-    /// command wave (Rule 21, Rule 51).
+    /// Partitioned compiled host-toolchain & immutable crates.io host-dependency code records
+    /// reused across all build scripts and proc macros sharing the same [`NativeCodePartition`]
+    /// in this active command wave (Rule 21, Rule 51).
     shared_code: [SharedNativeCodeCache; NativeCodePartition::COUNT],
+    /// Wave-shared resolved scope records for immutable crates.io host dependency crates (`syn`,
+    /// `quote`, `proc-macro2`, `unicode-ident`, ...) reused across `resolve_kept` calls in this
+    /// active command wave (Rule 21, Rule 51).
+    dep_scopes: WaveDepScopeCache,
     /// Wave-wide concurrency & worker-budget gate so warmup leaders compile `std` once at full
     /// width and subsequent compiles never oversubscribe the machine across partitions.
     compile_gate: CompileGate,
@@ -1172,6 +1418,8 @@ pub(crate) struct NativeWaveCache {
 const _: fn() = || {
     fn assert_sync<T: Sync>() {}
     assert_sync::<SharedNativeCodeCache>();
+    assert_sync::<WaveDepScopeCache>();
+    assert_sync::<WaveResolveKept<'_, '_>>();
     assert_sync::<CompileGate>();
     assert_sync::<ModuleSingleflight>();
     assert_sync::<DepLinuxNativeRun>();
@@ -1183,6 +1431,7 @@ impl NativeWaveCache {
         Self {
             shared_front: core::array::from_fn(|_| Arc::new_in(SharedLazyFront::new_in(shared), shared)),
             shared_code: core::array::from_fn(|_| SharedNativeCodeCache::new_in(shared)),
+            dep_scopes: WaveDepScopeCache::new_in(shared),
             compile_gate: CompileGate::new_in(shared),
             sysroot: crate::native_sysroot::HostSysrootSingleflight::new_in(shared),
             _sysroot_lease: crate::native_sysroot::acquire_command_lease(),
@@ -1200,6 +1449,11 @@ impl NativeWaveCache {
     #[inline]
     fn shared_code_for(&self, partition: NativeCodePartition) -> &SharedNativeCodeCache {
         &self.shared_code[partition.index()]
+    }
+
+    #[inline]
+    fn dep_scopes(&self) -> &WaveDepScopeCache {
+        &self.dep_scopes
     }
 
     #[inline]
@@ -1314,6 +1568,23 @@ fn wave_cache_key(
     h.part(&blaze_blake3::hash(inputs.lock));
     h.part(checkout.path().as_os_str().as_encoded_bytes());
     h.finish()
+}
+
+/// Command-scoped strong lease holding [`NativeWaveCache`] alive across sequential and
+/// concurrent cold native compiles in `Stage::Scripts` so the isolated warmup leader's
+/// `SharedNativeCodeCache`, `WaveDepScopeCache`, and `SharedLazyFront` survive hand-off to all
+/// subsequent proc-macros and build scripts, then reclaim 100% of memory when `ScriptQueue` drops
+/// (Rule 51, Rule 70).
+pub(crate) struct NativeWaveLease {
+    _wave: OwnArc<NativeWaveCache, SharedAlloc<'static>>,
+}
+
+/// Acquires a command-scoped strong [`NativeWaveLease`] for `inputs` when compiling against an
+/// on-disk checkout.
+pub(crate) fn acquire_wave_lease(inputs: CompileInputs<'_>) -> Option<NativeWaveLease> {
+    let checkout = inputs.checkout?;
+    let wave = acquire_wave_cache(wave_cache_key(blaze_toolchain::PINNED, inputs, checkout), inputs.heap);
+    Some(NativeWaveLease { _wave: wave })
 }
 
 fn acquire_wave_cache(
@@ -1755,6 +2026,9 @@ pub(crate) struct CompileInputs<'a> {
     pub probes: Option<crate::scripts::CommandProbes<'a>>,
     /// Edge-read host executable dir, offline policy, and TLS cert locations (Rule 75).
     pub host_env: NativeHostEnv<'a>,
+    /// Optional pool-slot budget reserved by `engine_scripts` (`1` coordinator thread +
+    /// `reserved.saturating_sub(1)` `CodePool` workers). `None` uses `cx.workers()`.
+    pub worker_budget: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1764,6 +2038,7 @@ struct DepScriptProbes<'a> {
     expected_probes: Option<Hex64>,
     wave: Option<&'a NativeWaveCache>,
     host_env: NativeHostEnv<'a>,
+    worker_budget: Option<usize>,
 }
 
 impl<'a> DepScriptProbes<'a> {
@@ -1774,6 +2049,7 @@ impl<'a> DepScriptProbes<'a> {
             expected_probes: None,
             wave: None,
             host_env: inputs.host_env,
+            worker_budget: inputs.worker_budget,
         }
     }
 
@@ -1791,6 +2067,7 @@ impl<'a> DepScriptProbes<'a> {
             expected_probes: self.expected_probes,
             wave: Some(wave),
             host_env: self.host_env,
+            worker_budget: self.worker_budget,
         }
     }
 }
@@ -2990,7 +3267,7 @@ fn ensure_build_script_unit(
         || (|| -> Result<_, SelfCompileError> {
             let built = compile_unit_to_native(
                 cx, clock, store, graph, lock, checkout, members, producers, heap,
-                dep_probes.with_expected(frozen_probes), slot, None, script_id, CompileMode::BuildScript, depth,
+                dep_probes.with_expected(frozen_probes), slot, dep_probes.worker_budget, script_id, CompileMode::BuildScript, depth,
             )?;
             if let (Some(shared), Some(expected)) = (dep_probes.shared, frozen_probes) {
                 revalidate_dep_probes(cx, shared, expected, unit.name.as_str(), heap.alloc())?;
@@ -3134,7 +3411,7 @@ fn ensure_proc_macro_unit(
                     heap,
                     dep_probes.with_expected(frozen_probes),
                     slot,
-                    None,
+                    dep_probes.worker_budget,
                     pm_id,
                     CompileMode::ProcMacro,
                     depth,
@@ -3259,7 +3536,7 @@ pub(crate) fn compile_proc_macro(
         inputs.heap,
         DepScriptProbes::from_inputs(inputs).with_expected(frozen_probes).with_wave(&wave),
         slot,
-        None,
+        inputs.worker_budget,
         pm_id,
         CompileMode::ProcMacro,
         0,
@@ -3979,21 +4256,69 @@ fn unit_closure_needs_bstd(graph: &UnitGraph<'_>, unit_order: &[UnitId]) -> bool
     })
 }
 
+/// Canonical position-independent virtual pack prefix for a crates.io / registry package so
+/// `root`, `shown_from`, `file!()`, and `#[track_caller]` locations are identical across every
+/// proc-macro / build-script closure regardless of DFS order `pos` (Rule 21, Rule 25).
+fn canonical_pack_prefix<'a>(crate_key: CrateItemKey, bump: Bump<'a>) -> &'a str {
+    let hex = Hex64::from_bytes(crate_key.0.0);
+    let prefix_hex = hex.as_str().get(..32).unwrap_or(hex.as_str());
+    bump.alloc_str(&std::format!("/pack/{prefix_hex}/"))
+}
+
+struct NativeUnitKeyInputs<'i, 'g, 'l> {
+    host_triple: &'i str,
+    tc_id: ToolchainId,
+    tc_cfg: &'i [(std::string::String, Option<std::string::String>)],
+    graph: &'i UnitGraph<'g>,
+    lock: &'i Lock<'l>,
+    members: &'i [(LockId, &'i str, blaze_world::PathKind)],
+    unit_order: &'i [UnitId],
+    unit_to_pos: &'i blaze_own::cap::BTreeMap<UnitId, usize>,
+    dep_script_bytes: &'i HashMap<UnitId, &'i [u8]>,
+}
+
 fn compute_native_unit_keys<'a>(
-    host_triple: &str,
-    graph: &UnitGraph<'_>,
-    unit_order: &[UnitId],
-    unit_to_pos: &blaze_own::cap::BTreeMap<UnitId, usize>,
-    dep_script_bytes: &HashMap<UnitId, &[u8]>,
+    inputs: &NativeUnitKeyInputs<'_, '_, '_>,
     alloc: Alloc<'a>,
-) -> crate::guarded::Scratch<'a, CrateItemKey> {
+) -> (crate::guarded::Scratch<'a, CrateItemKey>, crate::guarded::Scratch<'a, bool>) {
+    let NativeUnitKeyInputs {
+        host_triple,
+        tc_id,
+        tc_cfg,
+        graph,
+        lock,
+        members,
+        unit_order,
+        unit_to_pos,
+        dep_script_bytes,
+    } = *inputs;
     with alloc = alloc {
         let n = unit_order.len();
         let mut keys = crate::guarded::Scratch::<Option<CrateItemKey>>::with_capacity(n);
         keys.resize(n, None);
+        let mut shareable = crate::guarded::Scratch::with_capacity(n);
+        shareable.resize(n, false);
         let mut visited = crate::guarded::Scratch::with_capacity(n);
         visited.resize(n, 0u8);
         let mut stack = crate::guarded::Scratch::new();
+
+        let tc_cfg_digest = {
+            let mut h = blaze_ids::Hasher::new("blaze native unit tc cfg 1");
+            h.part(&tc_id.0);
+            for (k, v) in tc_cfg {
+                h.part(k.as_bytes());
+                match v {
+                    Some(val) => {
+                        h.part(&[1]);
+                        h.part(val.as_bytes());
+                    }
+                    None => {
+                        h.part(&[0]);
+                    }
+                }
+            }
+            h.finish()
+        };
 
         for root_pos in 0..n {
             if visited.get(root_pos) == Some(&2) {
@@ -4014,9 +4339,12 @@ fn compute_native_unit_keys<'a>(
                     let Some(u) = graph.units.get(uid.index()) else {
                         continue;
                     };
+                    let pkg = lock.packages.get(u.package.index());
+                    let is_member = members.iter().any(|(id, _, _)| *id == u.package);
                     let mut key_buf = crate::guarded::Scratch::new();
                     key_buf.extend_from_slice(host_triple.as_bytes());
                     key_buf.push(0);
+                    key_buf.extend_from_slice(&tc_cfg_digest.0);
                     key_buf.extend_from_slice(u.name.as_str().as_bytes());
                     key_buf.push(0);
                     key_buf.extend_from_slice(u.version.as_str().as_bytes());
@@ -4034,8 +4362,43 @@ fn compute_native_unit_keys<'a>(
                         _ => 8,
                     };
                     key_buf.push(kind_byte);
+                    key_buf.push(u.edition.syntax as u8);
+                    let blaze_ed = match u.edition.blaze {
+                        None => 0u8,
+                        Some(ed) => 1u8.saturating_add(ed as u8),
+                    };
+                    key_buf.push(blaze_ed);
+                    key_buf.push(u8::from(u.build_script.is_some()));
                     key_buf.extend_from_slice(u.root.as_str().as_bytes());
                     key_buf.push(0);
+                    if let Some(meta) = graph.meta_of(u.package) {
+                        key_buf.push(1);
+                        for (mk, mv) in meta.vars().pairs() {
+                            key_buf.extend_from_slice(mk.as_bytes());
+                            key_buf.push(0);
+                            key_buf.extend_from_slice(mv.as_bytes());
+                            key_buf.push(0);
+                        }
+                    } else {
+                        key_buf.push(0);
+                    }
+                    let registry_sha256 = pkg.and_then(|p| {
+                        if p.source.is_crates_io() {
+                            match &p.checksum {
+                                Checksum::Sha256(hex) => Some(hex.as_str()),
+                                Checksum::Absent => None,
+                            }
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(hex) = registry_sha256 {
+                        key_buf.push(1);
+                        key_buf.extend_from_slice(hex.as_bytes());
+                        key_buf.push(0);
+                    } else {
+                        key_buf.push(0);
+                    }
                     let mut sorted_feats = crate::guarded::Scratch::with_capacity(u.features.len());
                     for f in u.features.iter() {
                         sorted_feats.push(f.as_str());
@@ -4053,11 +4416,15 @@ fn compute_native_unit_keys<'a>(
                         key_buf.push(0);
                     }
                     let mut dep_entries = crate::guarded::Scratch::<(&str, [u8; 32])>::with_capacity(u.deps.len());
+                    let mut all_deps_shareable = true;
                     for dep in u.deps.iter() {
-                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit)
-                            && let Some(dep_key) = keys.get(dep_pos).copied().flatten()
-                        {
-                            dep_entries.push((dep.name.as_str(), dep_key.0.0));
+                        if let Some(&dep_pos) = unit_to_pos.get(&dep.unit) {
+                            if !shareable.get(dep_pos).copied().unwrap_or(false) {
+                                all_deps_shareable = false;
+                            }
+                            if let Some(dep_key) = keys.get(dep_pos).copied().flatten() {
+                                dep_entries.push((dep.name.as_str(), dep_key.0.0));
+                            }
                         }
                     }
                     dep_entries.sort_unstable();
@@ -4067,8 +4434,16 @@ fn compute_native_unit_keys<'a>(
                         key_buf.push(0);
                         key_buf.extend_from_slice(&dep_id);
                     }
+                    let is_shareable_dep = pos > 0
+                        && u.kind == UnitKind::Lib
+                        && !is_member
+                        && registry_sha256.is_some()
+                        && all_deps_shareable;
+                    if let Some(slot) = shareable.get_mut(pos) {
+                        *slot = is_shareable_dep;
+                    }
                     if let Some(slot) = keys.get_mut(pos) {
-                        *slot = Some(CrateItemKey(ContentId::of("blaze native unit 1", key_buf.as_slice())));
+                        *slot = Some(CrateItemKey(ContentId::of("blaze native unit 2", key_buf.as_slice())));
                     }
                     if let Some(slot) = visited.get_mut(pos) {
                         *slot = 2;
@@ -4101,7 +4476,7 @@ fn compute_native_unit_keys<'a>(
         for &key in keys.iter() {
             out.push(key.unwrap_or(CrateItemKey(ContentId([0; 32]))));
         }
-        out
+        (out, shareable)
     }
 }
 
@@ -4256,7 +4631,20 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     let pm_tc_crate_idx = tc.proc_macro().map(|i| tc_base + i);
 
-    let unit_keys = compute_native_unit_keys(host_triple, graph, unit_order, unit_to_pos, &dep_script_bytes, alloc);
+    let (unit_keys, shareable_deps) = compute_native_unit_keys(
+        &NativeUnitKeyInputs {
+            host_triple,
+            tc_id,
+            tc_cfg: &tc_cfg_owned,
+            graph,
+            lock,
+            members,
+            unit_order,
+            unit_to_pos,
+            dep_script_bytes: &dep_script_bytes,
+        },
+        alloc,
+    );
     let mut pm_crate_key: Option<CrateItemKey> = None;
     let file_area_dir = store.join(blaze_build_script::outputs::FILE_AREA);
     let mut unit_script_entries: OwnVec<Option<(ContentId, OutputsRef<'a>)>, Bump<'a>> =
@@ -4314,7 +4702,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 let (view, dir) = store_sources.files(u.package).map_err(|e| {
                     std::format!("locating fetched package {} {}: {e}", u.name.as_str(), u.version.as_str())
                 })?;
-                let prefix: &'a str = bump.alloc_str(&std::format!("/pack/{pos}/"));
+                let prefix: &'a str = canonical_pack_prefix(crate_key, bump);
                 let dir_s: &'a str = bump.alloc_str(dir.as_str());
                 (prefix, CrateOrigin::Pack { view, prefix, dir: dir_s }, SeenRoot::Package)
             };
@@ -4516,6 +4904,14 @@ fn compile_unit_in<'a, 'tc: 'a>(
         let scope_alloc = scope_erased.handle();
 
         let sysroot_kept = crate::native_sysroot::ResolvedHostSysrootKept::new(tc_base, resolved_sysroot);
+        let wave_kept = WaveResolveKept::new(
+            sysroot_kept,
+            crates.as_slice(),
+            unit_order.len(),
+            shareable_deps.as_slice(),
+            dep_probes.wave.map(NativeWaveCache::dep_scopes),
+            heap.shared(),
+        );
 
         let solved = {
             let _resolve_span = cx.span("native compile: resolve_kept");
@@ -4528,7 +4924,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 scope_sources,
                 &par,
                 &ready,
-                &sysroot_kept,
+                &wave_kept,
                 scope_bump,
             )
             .map_err(|(at, e)| {
@@ -4565,6 +4961,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
         // Freeze records into `frame` so `scope_frame` drops cleanly before native codegen.
         let _freeze_span = cx.span("native compile: freeze records");
+        let shared_alloc = heap.shared();
         for (krate, entry) in solved.iter().enumerate() {
             let tc_pack = (krate >= tc_base).then(|| tc_packs[krate - tc_base]);
             kept_tc_packs.push(tc_pack);
@@ -4589,14 +4986,18 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     kept_items_proofs.push(
                         blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
                     );
-                    if krate < unit_order.len() {
+                    let link_table_slice: Option<&'a [u8]> = if krate < unit_order.len() {
                         let mut lt_buf: AVec<'_, u8> = OwnVec::new_in(scope_alloc);
                         blaze_ladder::native_links::scope_table(c, &mut lt_buf, scope_bump)
                             .map_err(|e| SelfCompileError::Failed(std::format!("native link table for `{}`: {e:?}", c.name)))?;
-                        kept_link_tables.push(bump.alloc_slice_copy(lt_buf.as_slice()));
-                    }
-                    if krate >= tc_base {
-                        kept_files.push(&[]);
+                        let lt = bump.alloc_slice_copy(lt_buf.as_slice());
+                        kept_link_tables.push(lt);
+                        Some(lt)
+                    } else {
+                        None
+                    };
+                    let files_slice: &'a [(&'a str, &'a str)] = if krate >= tc_base {
+                        &[]
                     } else {
                         let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
                             OwnVec::with_capacity_in(c.files.len(), bump);
@@ -4605,8 +5006,9 @@ fn compile_unit_in<'a, 'tc: 'a>(
                         }
                         f_vec.sort_unstable_by_key(|(p, _)| *p);
                         f_vec.dedup_by_key(|(p, _)| *p);
-                        kept_files.push(f_vec.into_bump_slice());
-                    }
+                        f_vec.into_bump_slice()
+                    };
+                    kept_files.push(files_slice);
 
                     let mut e_map = blaze_own::BTreeMap::new_in(scope_alloc);
                     let mut o_map = blaze_own::BTreeMap::new_in(scope_alloc);
@@ -4630,11 +5032,92 @@ fn compile_unit_in<'a, 'tc: 'a>(
                     for (&call, &bytes) in o_map.iter() {
                         o_vec.push((call, bump.alloc_slice_copy(bytes)));
                     }
-                    kept_expansions.push(e_vec.into_bump_slice());
-                    kept_origins.push(o_vec.into_bump_slice());
+                    let exp_slice: &'a [(LibKey, &'a str)] = e_vec.into_bump_slice();
+                    let orig_slice: &'a [(LibKey, &'a [u8])] = o_vec.into_bump_slice();
+                    kept_expansions.push(exp_slice);
+                    kept_origins.push(orig_slice);
                     kept_mapped_expansions.push(None);
+
+                    if krate < unit_order.len()
+                        && shareable_deps.get(krate).copied().unwrap_or(false)
+                        && let Some(w) = dep_probes.wave
+                        && let Some(lt) = link_table_slice
+                        && let Some((exports, inner, read)) = wave_kept.take_made(krate)
+                        && let Some(input) = crates.get(krate)
+                    {
+                        let mut cached_files = OwnVec::with_capacity_in(files_slice.len(), shared_alloc);
+                        for &(p, text) in files_slice {
+                            cached_files.push((
+                                blaze_own::String::from_str_in(p, shared_alloc),
+                                blaze_own::String::from_str_in(text, shared_alloc),
+                            ));
+                        }
+                        let mut cached_exps = OwnVec::with_capacity_in(exp_slice.len(), shared_alloc);
+                        for &(call, text) in exp_slice {
+                            cached_exps.push((call, blaze_own::String::from_str_in(text, shared_alloc)));
+                        }
+                        let mut cached_origs = OwnVec::with_capacity_in(orig_slice.len(), shared_alloc);
+                        for &(call, bytes) in orig_slice {
+                            cached_origs.push((
+                                call,
+                                OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(bytes, shared_alloc),
+                            ));
+                        }
+                        let cached = OwnArc::new_in(
+                            CachedDepScope {
+                                exports,
+                                inner,
+                                read,
+                                names: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(names_bytes, shared_alloc),
+                                items: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(items_bytes, shared_alloc),
+                                link_table: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(lt, shared_alloc),
+                                files: cached_files,
+                                expansions: cached_exps,
+                                origins: cached_origs,
+                            },
+                            shared_alloc,
+                        );
+                        w.dep_scopes().insert(input.key, cached);
+                    }
                 }
                 Solved::Found { .. } => {
+                    if krate < unit_order.len()
+                        && let Some(cached) = wave_kept.hit(krate)
+                    {
+                        let names_bytes = aligned(cached.names.as_ref(), bump);
+                        let items_bytes = aligned(cached.items.as_ref(), bump);
+                        kept_names.push(names_bytes);
+                        kept_names_proofs.push(
+                            blaze_scope::names_record::Verified::check_header(names_bytes)
+                                .ok()
+                                .map(|v| v.bind_bump_cache(bump)),
+                        );
+                        kept_items.push(items_bytes);
+                        kept_items_proofs.push(
+                            blaze_scope::items_record::VerifiedItems::check_header(items_bytes).ok(),
+                        );
+                        kept_link_tables.push(bump.alloc_slice_copy(cached.link_table.as_ref()));
+                        let mut f_vec: OwnVec<(&'a str, &'a str), Bump<'a>> =
+                            OwnVec::with_capacity_in(cached.files.len(), bump);
+                        for (p, text) in cached.files.iter() {
+                            f_vec.push((bump.alloc_str(p.as_str()), bump.alloc_str(text.as_str())));
+                        }
+                        kept_files.push(f_vec.into_bump_slice());
+                        let mut e_vec: OwnVec<(LibKey, &'a str), Bump<'a>> =
+                            OwnVec::with_capacity_in(cached.expansions.len(), bump);
+                        for (call, text) in cached.expansions.iter() {
+                            e_vec.push((*call, bump.alloc_str(text.as_str())));
+                        }
+                        kept_expansions.push(e_vec.into_bump_slice());
+                        let mut o_vec: OwnVec<(LibKey, &'a [u8]), Bump<'a>> =
+                            OwnVec::with_capacity_in(cached.origins.len(), bump);
+                        for (call, bytes) in cached.origins.iter() {
+                            o_vec.push((*call, bump.alloc_slice_copy(bytes.as_ref())));
+                        }
+                        kept_origins.push(o_vec.into_bump_slice());
+                        kept_mapped_expansions.push(None);
+                        continue;
+                    }
                     let Some(cached) = krate
                         .checked_sub(tc_base)
                         .and_then(|tc_idx| resolved_sysroot.crate_at(tc_idx))
@@ -4755,10 +5238,6 @@ fn compile_unit_in<'a, 'tc: 'a>(
     let records: &'a Records<'a> =
         frame.alloc(Records::new(keys_slice, worker_load, log, frame, alloc));
 
-    let worker_budget = worker_budget_override
-        .unwrap_or_else(|| usize::try_from(cx.workers()).unwrap_or(1))
-        .clamp(1, crate::code_pool::MAX_WORKERS);
-
     // Lay out any native C static archives, system libraries, Rust C exports, and initializer
     // statics produced by dependency build scripts in link order (dependent before dependency,
     // Issue #2988). Fast-paths to `None` when every crate has no dep build script and an empty
@@ -4806,6 +5285,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         keys_slice,
         crate_names_slice,
         lang_crates_slice,
+        shareable_deps.as_slice(),
         unit_order.len(),
         is_verified_safe,
         frozen_kept,
@@ -4818,7 +5298,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
         module_name,
         pm_crate_key,
         native_export.as_ref(),
-        worker_budget,
+        worker_budget_override,
         dep_probes.wave,
         live_slot,
         frame,
@@ -4889,23 +5369,37 @@ fn item_crate_prefix(item: ItemKey) -> [u8; 8] {
 
 /// [`BodyIds`] for on-demand native build-script and proc-macro self-compilation (Rule 21):
 ///
-/// - **Host toolchain crates (`krate` in `lang_crates`, i.e. `krate >= tc_base`)** receive
-///   deterministic keys covering `(host_triple, tc_id, producers, builder.edition, partition.mode,
-///   partition.is_verified_safe, crate_key, item)` with one immutable partition-scoped
-///   `toolchain_read`, so compiled `core`/`alloc`/`std`/`proc_macro` machine code (including
-///   `std::sys`/`io`/`fs`/`env`/`__rust_*`) is shared across every module in the same
-///   [`NativeCodePartition`] while staying cryptographically disjoint across partitions.
-/// - **Non-toolchain crates (`krate < tc_base`: build script, proc macro, host deps, shim)** stay
-///   unkeyed (`reads: &[]`), so they are always compiled fresh per module with zero stale-cache risk.
+/// - **Host toolchain crates (`krate` in `lang_crates`, i.e. `krate >= tc_base`) AND immutable
+///   crates.io host dependency crates (`shareable_deps[krate] == true`, e.g. `syn`, `quote`,
+///   `proc-macro2`, `unicode-ident`)** receive deterministic keys covering `(host_triple, tc_id,
+///   producers, builder.edition, partition.mode, partition.is_verified_safe, crate_key, item)`
+///   with one immutable partition-scoped `toolchain_read`, so compiled `core`/`alloc`/`std`/
+///   `proc_macro` AND `syn`/`quote`/`proc-macro2` machine code is shared across every module in
+///   the same [`NativeCodePartition`] while staying cryptographically disjoint across partitions.
+/// - **Mutable / root / non-registry crates (`is_shareable == false`: root build script, root
+///   proc macro, workspace/path/git deps, proc-macro deps, shim)** stay unkeyed (`reads: &[]`),
+///   so they are always compiled fresh per module with zero stale-cache risk.
 struct NativeToolchainBodyIds<'a> {
-    /// Sorted by 8-byte crate prefix: `(prefix, crate_key, is_toolchain)`.
-    crates: crate::guarded::Scratch<'a, ([u8; 8], CrateItemKey, bool)>,
+    /// Sorted by 8-byte crate prefix: `(prefix, crate_key, is_shareable, is_strict_toolchain)`.
+    crates: crate::guarded::Scratch<'a, ([u8; 8], CrateItemKey, bool, bool)>,
+    has_shareable_deps: bool,
     tc_id: ToolchainId,
     producers_digest: ContentId,
     toolchain_read: BodyRead,
 }
 
+struct NativeBodyIdsConfig<'c> {
+    keys: &'c [CrateItemKey],
+    lang_crates: &'c [usize],
+    shareable_deps: &'c [bool],
+    tc_id: ToolchainId,
+    producers: &'c Producers,
+    builder: &'c Builder,
+    partition: NativeCodePartition,
+}
+
 impl<'a> NativeToolchainBodyIds<'a> {
+    #[cfg(test)]
     fn new(
         keys: &[CrateItemKey],
         lang_crates: &[usize],
@@ -4915,14 +5409,44 @@ impl<'a> NativeToolchainBodyIds<'a> {
         partition: NativeCodePartition,
         alloc: Alloc<'a>,
     ) -> Self {
+        Self::new_with_config(
+            &NativeBodyIdsConfig {
+                keys,
+                lang_crates,
+                shareable_deps: &[],
+                tc_id,
+                producers,
+                builder,
+                partition,
+            },
+            alloc,
+        )
+    }
+
+    fn new_with_config(cfg: &NativeBodyIdsConfig<'_>, alloc: Alloc<'a>) -> Self {
+        let NativeBodyIdsConfig {
+            keys,
+            lang_crates,
+            shareable_deps,
+            tc_id,
+            producers,
+            builder,
+            partition,
+        } = *cfg;
+        let mut has_shareable_deps = false;
         let mut crates = with alloc = alloc {
             let mut crates = crate::guarded::Scratch::with_capacity(keys.len());
             crates.extend_from_iter(keys.iter().enumerate().map(|(idx, &key)| {
-                (key.prefix(), key, lang_crates.contains(&idx))
+                let is_tc = lang_crates.contains(&idx);
+                let is_dep = !is_tc && shareable_deps.get(idx).copied().unwrap_or(false);
+                if is_dep {
+                    has_shareable_deps = true;
+                }
+                (key.prefix(), key, is_tc || is_dep, is_tc)
             }));
             crates
         };
-        crates.sort_unstable_by_key(|&(prefix, _, _)| prefix);
+        crates.sort_unstable_by_key(|&(prefix, _, _, _)| prefix);
 
         let mut prod_h = blaze_ids::Hasher::new(NATIVE_TC_DIGEST_DOMAIN);
         prod_h.part(crate::graph::TRIPLE.as_bytes());
@@ -4948,21 +5472,26 @@ impl<'a> NativeToolchainBodyIds<'a> {
             fact: ContentId::of(NATIVE_TC_FACT_DOMAIN, b"native host toolchain").0,
             digest: producers_digest.0,
         };
-        Self { crates, tc_id, producers_digest, toolchain_read }
+        Self { crates, has_shareable_deps, tc_id, producers_digest, toolchain_read }
     }
 
     #[inline]
-    fn crate_row(&self, item: ItemKey) -> Option<(CrateItemKey, bool)> {
+    fn crate_row(&self, item: ItemKey) -> Option<(CrateItemKey, bool, bool)> {
         let prefix = item_crate_prefix(item);
-        let idx = self.crates.binary_search_by_key(&prefix, |&(p, _, _)| p).ok()?;
-        let &(_, key, is_tc) = self.crates.get(idx)?;
-        Some((key, is_tc))
+        let idx = self.crates.binary_search_by_key(&prefix, |&(p, _, _, _)| p).ok()?;
+        let &(_, key, is_shareable, is_tc) = self.crates.get(idx)?;
+        Some((key, is_shareable, is_tc))
+    }
+
+    #[inline]
+    fn is_strict_toolchain(&self, item: ItemKey) -> bool {
+        matches!(self.crate_row(item), Some((_, _, true)))
     }
 }
 
 impl BodyIds for NativeToolchainBodyIds<'_> {
     fn body_check(&self, item: ItemKey) -> Option<BodyId<'_>> {
-        if let Some((crate_key, true)) = self.crate_row(item) {
+        if let Some((crate_key, true, _)) = self.crate_row(item) {
             let mut h = blaze_ids::Hasher::new(NATIVE_TC_BODY_DOMAIN);
             h.id(&self.producers_digest);
             h.part(&self.tc_id.0);
@@ -4987,8 +5516,8 @@ impl BodyIds for NativeToolchainBodyIds<'_> {
             return None;
         }
         match self.crate_row(item) {
-            Some((_, true)) => Some(self.toolchain_read),
-            Some((crate_key, false)) => Some(BodyRead {
+            Some((_, true, _)) => Some(self.toolchain_read),
+            Some((crate_key, false, _)) => Some(BodyRead {
                 fact: ContentId::of(NATIVE_PROG_CRATE_FACT_DOMAIN, &crate_key.0.0).0,
                 digest: crate_key.0.0,
             }),
@@ -5004,7 +5533,7 @@ impl BodyIds for NativeToolchainBodyIds<'_> {
 
     fn class(&self, item: ItemKey) -> CodeClass {
         match self.crate_row(item) {
-            Some((_, true)) => CodeClass::Toolchain,
+            Some((_, true, _)) => CodeClass::Toolchain,
             _ => CodeClass::Program,
         }
     }
@@ -5151,16 +5680,63 @@ fn is_pure_wave_toolchain_entry(entry: &[u8], ids: &dyn BodyIds) -> bool {
     true
 }
 
+/// Returns `true` iff `entry` (already validated by [`is_pure_wave_toolchain_entry`]) belongs
+/// strictly to host toolchain crates (`core`/`alloc`/`std`/`proc_macro`) rather than a shareable
+/// third-party registry dependency crate (`syn`, `quote`, `proc-macro2`), used as the fallback
+/// persistence filter if a workspace wave exceeds `MAX_NATIVE_CODE_CACHE_ENTRIES`.
+fn is_strict_toolchain_entry(entry: &[u8], ids: &NativeToolchainBodyIds<'_>) -> bool {
+    if !ids.has_shareable_deps {
+        return true;
+    }
+    if entry.starts_with(&statics::STATIC_ENTRY_MAGIC[..]) {
+        return false;
+    }
+    let Ok(view) = EntryView::read(entry) else {
+        return false;
+    };
+    let drop_impl_kind = blaze_ladder::code_records::reads::ReadKind::DropImpl as u8;
+    let mut saw_any = false;
+    for row in view.reads() {
+        let Ok((question, _)) = row else {
+            return false;
+        };
+        let is_drop_impl = question.first().copied() == Some(drop_impl_kind);
+        let Some(q_name) = question.get(9..) else {
+            return false;
+        };
+        let mut all_strict = true;
+        if each_item(q_name, |item| {
+            if is_drop_impl && item == ItemKey(0) {
+                return;
+            }
+            saw_any = true;
+            if all_strict && !ids.is_strict_toolchain(item) {
+                all_strict = false;
+            }
+        })
+        .is_err()
+            || !all_strict
+        {
+            return false;
+        }
+    }
+    saw_any
+}
+
 /// Per-compile [`CodeStore`] layering a private `MemoryStore` (for `CodeClass::Program` /
 /// non-shareable entries) over the wave's [`SharedNativeCodeCache`] (for pure host-toolchain
-/// entries), pinning shared hits into `frame` so [`CodeStore::get`] returns `&[u8]` with zero
-/// `unsafe`.
+/// and immutable crates.io host-dependency entries), pinning shared hits into `frame` so
+/// [`CodeStore::get`] returns `&[u8]` with zero `unsafe`.
 struct WaveCodeStore<'s, 'a> {
     local: MemoryStore<'static>,
     shared: Option<&'s SharedNativeCodeCache>,
     ids: &'s NativeToolchainBodyIds<'a>,
     pinned: RefCell<Map<CodeKey, &'a [u8], FixedState, Alloc<'a>>>,
     shared_puts: Set<CodeKey, FixedState, Alloc<'a>>,
+    /// Owner-level classification set by `NativeSelfWalkHost` right before `walk.finish_with_poly`:
+    /// `true` iff the row's own `tabled` `ItemKey` belongs to a strict host-toolchain crate
+    /// (`core`/`alloc`/`std`/`proc_macro`) rather than a shareable third-party registry dep.
+    next_put_strict_tc: bool,
     frame: &'a Frame,
 }
 
@@ -5178,8 +5754,14 @@ impl<'s, 'a> WaveCodeStore<'s, 'a> {
             ids,
             pinned: RefCell::new(Map::new(MapOpts { hasher: FixedState, alloc, capacity: None })),
             shared_puts: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            next_put_strict_tc: true,
             frame,
         }
+    }
+
+    #[inline]
+    fn set_next_put_strict_toolchain(&mut self, is_strict_tc: bool) {
+        self.next_put_strict_tc = is_strict_tc;
     }
 
     #[inline]
@@ -5216,7 +5798,8 @@ impl CodeStore for WaveCodeStore<'_, '_> {
             && let Some(shared) = self.shared
             && is_pure_wave_toolchain_entry(bytes, self.ids)
         {
-            shared.put(key, bytes)?;
+            let is_strict_tc = self.next_put_strict_tc && is_strict_toolchain_entry(bytes, self.ids);
+            shared.put_classified(key, bytes, is_strict_tc)?;
             self.shared_puts.insert(key);
             return Ok(());
         }
@@ -6352,6 +6935,7 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
                 match self.maker.make_order(order, &SelfCompileGrant, name_copy.as_slice(), &mut entry) {
                     Ok(()) => {
                         let poly_artifact = self.maker.take_poly_artifact();
+                        self.codes.set_next_put_strict_toolchain(self.ids.is_strict_toolchain(tabled));
                         self.walk
                             .finish_with_poly::<RunError>(
                                 pend, entry.as_slice(), poly_artifact.as_ref(), self.ids,
@@ -6451,6 +7035,8 @@ impl crate::code_pool::BatchWalkHost<SelfCompileGrant, ()> for NativeSelfWalkHos
             .ok_or_else(|| SelfCompileError::Failed(std::format!("missing pending row {row}")))?;
         match done.result {
             Ok(crate::code_pool::CompileSuccess::Made(entry_bytes)) => {
+                let tabled = self.walk.tabled(row);
+                self.codes.set_next_put_strict_toolchain(self.ids.is_strict_toolchain(tabled));
                 self.walk
                     .finish_with_poly::<RunError>(
                         pend, entry_bytes.as_slice(), done.poly_artifact.as_ref(), self.ids,
@@ -6579,6 +7165,7 @@ fn emit_native_from_records<'a, 'p>(
     keys: &'a [CrateItemKey],
     crate_names: &'a [&'a str],
     lang_crates: &'a [usize],
+    shareable_deps: &'a [bool],
     untrusted_count: usize,
     is_verified_safe: bool,
     frozen_kept: &'a FrozenKeptRecords<'a>,
@@ -6591,7 +7178,7 @@ fn emit_native_from_records<'a, 'p>(
     module_name: &str,
     pm_crate_key: Option<CrateItemKey>,
     native_export: Option<&crate::engine_native::ExportNative<'a>>,
-    worker_budget: usize,
+    worker_budget_override: Option<usize>,
     wave: Option<&NativeWaveCache>,
     slot: crate::engine_status::SlotHandle<'_>,
     frame: &'a Frame,
@@ -6620,13 +7207,16 @@ fn emit_native_from_records<'a, 'p>(
     };
 
     let mut walk = Walk::new_in(heap_alloc);
-    let ids = NativeToolchainBodyIds::new(
-        keys,
-        lang_crates,
-        tc_id,
-        producers,
-        &builder,
-        partition,
+    let ids = NativeToolchainBodyIds::new_with_config(
+        &NativeBodyIdsConfig {
+            keys,
+            lang_crates,
+            shareable_deps,
+            tc_id,
+            producers,
+            builder: &builder,
+            partition,
+        },
         alloc,
     );
     let mut codes = WaveCodeStore::new(
@@ -6820,13 +7410,30 @@ fn emit_native_from_records<'a, 'p>(
         w.compile_gate().mark_partition_warmed(partition);
     }
 
+    let total_workers = usize::try_from(cx.workers())
+        .unwrap_or(1)
+        .clamp(1, crate::code_pool::MAX_WORKERS);
     let mut next_row = 0usize;
     let effective_worker_budget = {
         let mut gate_guard = match wave {
-            Some(w) => Some(w.compile_gate().acquire(cx, clock, partition, worker_budget, shared_alloc)?),
+            Some(w) => Some(w.compile_gate().acquire_capped(
+                cx,
+                clock,
+                partition,
+                total_workers,
+                worker_budget_override,
+                shared_alloc,
+            )?),
             None => None,
         };
-        let walk_workers = gate_guard.as_ref().map_or(worker_budget, CompileGateGuard::worker_budget);
+        let gate_budget = gate_guard.as_ref().map_or(total_workers, CompileGateGuard::worker_budget);
+        let reserved_threads = worker_budget_override
+            .map_or(gate_budget, |ov| ov.clamp(1, crate::code_pool::MAX_WORKERS).min(gate_budget));
+        // Reserve 1 thread for this outer `MacroModule` coordinator; spawn up to
+        // `reserved_threads - 1` `must_overlap` walk workers on genuinely idle pool threads
+        // (`1 + (reserved_threads - 1) == reserved_threads`, zero oversubscription and zero
+        // `Pool::reserve` starvation back to single-threaded serial compilation).
+        let walk_workers = reserved_threads.saturating_sub(1);
         let _walk_span = cx.span("native compile: closure walk");
         let walk_runner = LocalCodePoolRunner;
         walk_runner.run_native_walk(
@@ -6844,12 +7451,14 @@ fn emit_native_from_records<'a, 'p>(
         if let Some(g) = gate_guard.as_mut() {
             g.mark_warmed();
         }
-        walk_workers
+        reserved_threads
     };
     if let Some(w) = wave {
         w.shared_code_for(partition).save_to_disk_if_dirty(&cache_path);
     }
-    let worker_budget = effective_worker_budget;
+    // Keep assembly + export fan-out within the reserved thread budget (1 outer thread +
+    // `reserved_threads - 1` child tasks = `reserved_threads`, at least 1).
+    let worker_budget = effective_worker_budget.saturating_sub(1).max(1);
 
     let results = host.results;
     drop(coord_maker);
@@ -8961,5 +9570,296 @@ mod tests {
         drop(run1);
         drop(wave);
         drop(wave_no_exe);
+    }
+
+    #[test]
+    fn shareable_deps_classification_and_canonical_pack_prefix() {
+        use blaze_manifest::lock::Lock;
+        use std::collections::HashMap;
+
+        let heap = blaze_own::testing::heap();
+        let frame = Frame::new(Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = erased.handle();
+        let edition = edition::PackageEdition::of_manifest("2021").expect("2021 edition");
+        let lock_text = b"version = 3\n\
+\n\
+[[package]]\n\
+name = \"serde_derive\"\n\
+version = \"1.0.219\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"0000000000000000000000000000000000000000000000000000000000000001\"\n\
+\n\
+[[package]]\n\
+name = \"syn\"\n\
+version = \"2.0.100\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"0000000000000000000000000000000000000000000000000000000000000002\"\n\
+\n\
+[[package]]\n\
+name = \"proc-macro2\"\n\
+version = \"1.0.94\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"0000000000000000000000000000000000000000000000000000000000000003\"\n\
+\n\
+[[package]]\n\
+name = \"local_helper\"\n\
+version = \"0.1.0\"\n\
+\n\
+[[package]]\n\
+name = \"tainted_reg\"\n\
+version = \"0.1.0\"\n\
+source = \"registry+https://github.com/rust-lang/crates.io-index\"\n\
+checksum = \"0000000000000000000000000000000000000000000000000000000000000005\"\n";
+        let lock = Lock::read(lock_text, alloc).expect("parse Cargo.lock");
+        let pkg_id = |name: &str| {
+            let idx = lock
+                .packages
+                .iter()
+                .position(|p| p.name.as_str() == name)
+                .expect("package in lock");
+            LockId(u32::try_from(idx).expect("small lock id"))
+        };
+        let mk = |name: &str, ver: &str, kind: UnitKind<'static>, deps: &[(&str, u32)]| -> Unit<'_> {
+            let mut dep_vec = OwnVec::with_capacity_in(deps.len(), alloc);
+            for &(dn, du) in deps {
+                dep_vec.push(UnitDep { name: Text::from_str_in(dn, alloc), unit: UnitId(du) });
+            }
+            Unit {
+                package: pkg_id(name),
+                name: Text::from_str_in(name, alloc),
+                version: Text::from_str_in(ver, alloc),
+                kind,
+                for_host: true,
+                feature_side: HostFeatureSide::Host,
+                edition,
+                crate_name: Text::from_str_in(&name.replace('-', "_"), alloc),
+                root: Text::from_str_in("src/lib.rs", alloc),
+                features: OwnVec::new_in(alloc),
+                cfg: OwnVec::new_in(alloc),
+                deps: dep_vec,
+                build_script: None,
+                links: None,
+            }
+        };
+        let mut units = OwnVec::with_capacity_in(5, alloc);
+        units.push(mk("serde_derive", "1.0.219", UnitKind::ProcMacro, &[("syn", 1), ("local_helper", 3), ("tainted_reg", 4)]));
+        units.push(mk("syn", "2.0.100", UnitKind::Lib, &[("proc_macro2", 2)]));
+        units.push(mk("proc-macro2", "1.0.94", UnitKind::Lib, &[]));
+        units.push(mk("local_helper", "0.1.0", UnitKind::Lib, &[("proc_macro2", 2)]));
+        units.push(mk("tainted_reg", "0.1.0", UnitKind::Lib, &[("local_helper", 3)]));
+        let graph = UnitGraph {
+            units,
+            resolver: blaze_unit_graph::Resolver::V2,
+            meta: OwnVec::new_in(alloc),
+            left_out: OwnVec::new_in(alloc),
+        };
+        let members = [(pkg_id("local_helper"), "crates/local_helper", blaze_world::PathKind::Member)];
+        let order_a = [UnitId(0), UnitId(1), UnitId(2), UnitId(3), UnitId(4)];
+        let map_a = with alloc = alloc {
+            let mut m = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            for (pos, &uid) in order_a.iter().enumerate() {
+                m.0.insert(uid, pos);
+            }
+            m
+        };
+        let mut dep_scripts_a = HashMap::new();
+        dep_scripts_a.insert(UnitId(2), b"cfg=wrap_proc_macro".as_slice());
+        let (keys_a, shareable_a) = super::compute_native_unit_keys(
+            &super::NativeUnitKeyInputs {
+                host_triple: crate::graph::TRIPLE,
+                tc_id: blaze_toolchain::PINNED,
+                tc_cfg: &[],
+                graph: &graph,
+                lock: &lock,
+                members: &members,
+                unit_order: &order_a,
+                unit_to_pos: &map_a.0,
+                dep_script_bytes: &dep_scripts_a,
+            },
+            alloc,
+        );
+        assert!(!shareable_a[0], "root proc-macro must NEVER be shareable");
+        assert!(shareable_a[1], "immutable crates.io lib `syn` must be shareable");
+        assert!(shareable_a[2], "immutable crates.io lib `proc-macro2` must be shareable");
+        assert!(!shareable_a[3], "workspace member `local_helper` must NEVER be shareable");
+        assert!(!shareable_a[4], "registry dep depending on a member must NEVER be shareable");
+
+        // Different DFS order (`syn` at pos 3 instead of pos 1) must yield IDENTICAL key & `/pack/` prefix.
+        let order_b = [UnitId(0), UnitId(4), UnitId(3), UnitId(1), UnitId(2)];
+        let map_b = with alloc = alloc {
+            let mut m = crate::guarded::guard(blaze_own::cap::BTreeMap::new(), alloc);
+            for (pos, &uid) in order_b.iter().enumerate() {
+                m.0.insert(uid, pos);
+            }
+            m
+        };
+        let (keys_b, _) = super::compute_native_unit_keys(
+            &super::NativeUnitKeyInputs {
+                host_triple: crate::graph::TRIPLE,
+                tc_id: blaze_toolchain::PINNED,
+                tc_cfg: &[],
+                graph: &graph,
+                lock: &lock,
+                members: &members,
+                unit_order: &order_b,
+                unit_to_pos: &map_b.0,
+                dep_script_bytes: &dep_scripts_a,
+            },
+            alloc,
+        );
+        assert_eq!(keys_a[1], keys_b[3], "`syn` CrateItemKey must be invariant to DFS order");
+        assert_eq!(
+            super::canonical_pack_prefix(keys_a[1], bump),
+            super::canonical_pack_prefix(keys_b[3], bump),
+            "`/pack/<key>/` prefix must be invariant to DFS order"
+        );
+
+        // Moving `proc-macro2` dep build-script outputs must invalidate BOTH `proc-macro2` and `syn`.
+        let mut dep_scripts_b = HashMap::new();
+        dep_scripts_b.insert(UnitId(2), b"cfg=fallback".as_slice());
+        let (keys_c, _) = super::compute_native_unit_keys(
+            &super::NativeUnitKeyInputs {
+                host_triple: crate::graph::TRIPLE,
+                tc_id: blaze_toolchain::PINNED,
+                tc_cfg: &[],
+                graph: &graph,
+                lock: &lock,
+                members: &members,
+                unit_order: &order_a,
+                unit_to_pos: &map_a.0,
+                dep_script_bytes: &dep_scripts_b,
+            },
+            alloc,
+        );
+        assert_ne!(keys_a[2], keys_c[2], "changing proc-macro2 build.rs output must move its key");
+        assert_ne!(keys_a[1], keys_c[1], "changing proc-macro2 build.rs output must transitively move syn's key");
+        let _ = heap;
+    }
+
+    #[test]
+    fn shareable_dep_code_records_and_wave_dep_scopes_reuse_across_proc_macros() {
+        use blaze_own::{Arc as OwnArc, SharedAlloc};
+
+        let heap = blaze_own::testing::heap();
+        let shared = heap.shared();
+        let frame = Frame::new(Tag::Other).expect("frame");
+        let erased = Erased::new(&frame);
+        let alloc = erased.handle();
+        let wave = NativeWaveCache::new_in(shared);
+        let producers = crate::producers::table(b"test-shareable-dep-reuse");
+        let edition = edition::PackageEdition::of_manifest("2024").expect("2024 edition");
+        let builder = Builder {
+            isa: Isa { arch: blaze_emit::Arch::Arm64, lse: true, os: Os::MacOs },
+            tier: TierName::Fast,
+            settings: Settings::baseline(OverflowChecks::Off, blaze_ladder::run::Panic::Unwind),
+            toolchain: blaze_toolchain::PINNED,
+            producer: producers.get::<blaze_ids::producer::CodeBuilder>(),
+            edition,
+        };
+        let pm_a = CrateItemKey(ContentId([0x11; 32]));
+        let pm_b = CrateItemKey(ContentId([0x22; 32]));
+        let syn_crate = CrateItemKey(ContentId([0x55; 32]));
+        let std_crate = CrateItemKey(ContentId([0x99; 32]));
+        let syn_item = item_in_crate(syn_crate, 7);
+        let pm_a_item = item_in_crate(pm_a, 1);
+
+        let part = NativeCodePartition { mode: CompileMode::ProcMacro, is_verified_safe: false };
+        let ids_a = NativeToolchainBodyIds::new_with_config(
+            &super::NativeBodyIdsConfig {
+                keys: &[pm_a, syn_crate, std_crate],
+                lang_crates: &[2],
+                shareable_deps: &[false, true],
+                tc_id: blaze_toolchain::PINNED,
+                producers: &producers,
+                builder: &builder,
+                partition: part,
+            },
+            alloc,
+        );
+        let ids_b = NativeToolchainBodyIds::new_with_config(
+            &super::NativeBodyIdsConfig {
+                keys: &[pm_b, syn_crate, std_crate],
+                lang_crates: &[2],
+                shareable_deps: &[false, true],
+                tc_id: blaze_toolchain::PINNED,
+                producers: &producers,
+                builder: &builder,
+                partition: part,
+            },
+            alloc,
+        );
+        assert_eq!(ids_a.class(syn_item), CodeClass::Toolchain, "shareable dep `syn` classifies as shareable");
+        assert_eq!(ids_a.class(pm_a_item), CodeClass::Program, "root proc-macro stays unshared Program");
+        assert_eq!(
+            ids_a.body_check(syn_item).expect("syn body key").key,
+            ids_b.body_check(syn_item).expect("syn body key").key,
+            "identical `syn` item must produce identical BodyId across two distinct proc-macros"
+        );
+
+        let mut store_a = WaveCodeStore::new(
+            Some(wave.shared_code_for(part)),
+            &ids_a,
+            &frame,
+            alloc,
+            heap.alloc(),
+        );
+        let store_b = WaveCodeStore::new(
+            Some(wave.shared_code_for(part)),
+            &ids_b,
+            &frame,
+            alloc,
+            heap.alloc(),
+        );
+        let syn_rec = make_outside_code_record("memcpy", alloc);
+        let syn_entry = wrap_as_code_entry_with_reads(syn_rec.as_slice(), &[syn_item], alloc);
+        let syn_code_key = CodeKey(ContentId([0x77; 32]));
+        store_a.set_next_put_strict_toolchain(false);
+        store_a
+            .put(CodeClass::Toolchain, syn_code_key, syn_entry.as_slice())
+            .expect("put shareable syn entry");
+        assert!(
+            store_b.get(syn_code_key).expect("cross-proc-macro syn get").is_some(),
+            "second proc-macro must hit `syn` CodeRecord directly in SharedNativeCodeCache"
+        );
+        // Dep-owned entries must NOT dirty strict-toolchain disk persistence.
+        let tmp = std::env::temp_dir().join(std::format!(
+            "blaze-native-dep-not-persisted-{}.bin",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        wave.shared_code_for(part).save_to_disk_if_dirty(&tmp);
+        assert!(!tmp.exists(), "third-party dep entries must stay in wave memory, not <store>/native-code-v1/");
+
+        let impure_entry = wrap_as_code_entry_with_reads(syn_rec.as_slice(), &[pm_a_item], alloc);
+        let impure_key = CodeKey(ContentId([0x88; 32]));
+        store_a
+            .put(CodeClass::Toolchain, impure_key, impure_entry.as_slice())
+            .expect("local put for root-tainted entry");
+        assert!(
+            store_b.get(impure_key).expect("cross-proc-macro impure get").is_none(),
+            "entry reading root proc-macro A must NEVER leak to proc-macro B"
+        );
+
+        // WaveDepScopeCache round-trip for `syn`.
+        let cached = OwnArc::new_in(
+            super::CachedDepScope {
+                exports: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"exp", shared),
+                inner: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"inn", shared),
+                read: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"rd", shared),
+                names: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"nm", shared),
+                items: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"it", shared),
+                link_table: OwnArc::<[u8], SharedAlloc<'static>>::from_slice_in(b"lt", shared),
+                files: OwnVec::new_in(shared),
+                expansions: OwnVec::new_in(shared),
+                origins: OwnVec::new_in(shared),
+            },
+            shared,
+        );
+        wave.dep_scopes().insert(syn_crate, cached);
+        let got = wave.dep_scopes().get(syn_crate).expect("wave dep scope hit");
+        assert_eq!(got.exports.as_ref(), b"exp");
+        assert_eq!(got.names.as_ref(), b"nm");
     }
 }
