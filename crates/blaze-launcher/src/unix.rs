@@ -3,8 +3,8 @@
 //! `mode=run`), and `--viewer` telemetry UI host.
 //!
 //! Default `blaze run` / `blaze jit-exec` executes directly in 1 process via
-//! `blaze_launch_rt::run_mode::run_in_process` with zero Unix-socket IPC; standalone `--bundle`
-//! binaries boot directly in 1 process here via `read_bundle` -> `start_bundle` (`MmapBundleSlice`).
+//! `blaze_launch_rt::run_mode::run_in_process` with zero Unix-socket IPC. Standalone
+//! `--bundle=all` and `--bundle=hot` binaries boot here via `read_bundle` -> `start_bundle`.
 
 // The launcher's own messages go to its stderr, as a loader's do: it has no other channel.
 use crate::comptime;
@@ -1291,6 +1291,7 @@ pub(crate) fn main() {
         Ok(exe) => exe,
         Err(why) => stop(CANNOT_RUN, &format!("this process's own path does not read: {why}")),
     };
+    // Both bundle scopes boot before any EMBEDDED_STUB_SLOT configuration is consulted.
     match read_bundle(&exe) {
         Ok(Some((bundle, proof))) => start_bundle(bundle, proof, &exe, os, shared),
         Ok(None) => {}

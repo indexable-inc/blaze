@@ -3,7 +3,8 @@
 //!
 //! A program thread does three things and no other. It **loads a word** and jumps to it
 //! (every call; in machine code, [`Shared::target`] for a caller written in Rust). It **fires a
-//! stub** ([`resolve`]): asks the control thread for a slot's code and waits. It **reports**
+//! stub** ([`resolve`]): asks the control thread for code in a parent-driven run, or reports an
+//! unbundled symbol in a hot bundle. It **reports**
 //! at a safepoint ([`Mutator::safepoint`]): the epoch it loaded, then the frames of its own
 //! stack that lie in the code area. It never writes a word, the epoch or code.
 //!
@@ -27,6 +28,8 @@ use blaze_queue::SegQueue;
 
 use blaze_core::wait::{Clock, Deadline, Monotonic, Waited};
 
+#[cfg(unix)]
+use crate::run_mode::RunModeError;
 use crate::stub_wait::{self, Answer, Waiters};
 use crate::{arch, sys};
 
@@ -77,6 +80,10 @@ pub struct Shared {
     area: Range<usize>,
     /// The address of the stub region.
     stubs: usize,
+    /// Bundle-only cold slots in slot order, written during loading before the resolver
+    /// context is installed. Parent-driven stubs instead ask the control thread for code.
+    #[cfg(unix)]
+    bundle_cold: Option<blaze_own::Vec<(Slot, [u8; 32]), SharedAlloc<'static>>>,
     /// The address of slot 0's entry thunk.
     thunks: usize,
     /// What threads say to the control thread, in the order they said it. A queue, not a
@@ -151,6 +158,8 @@ impl Shared {
             threads: AtomicU64::new(0),
             area,
             stubs,
+            #[cfg(unix)]
+            bundle_cold: None,
             thunks,
             queue: SegQueue::new_in(alloc),
             bell: AtomicU64::new(0),
@@ -169,6 +178,26 @@ impl Shared {
             #[cfg(target_os = "linux")]
             quiesce_armed: AtomicBool::new(false),
         }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn for_bundle(mut self, alloc: SharedAlloc<'static>) -> Self {
+        self.bundle_cold = Some(blaze_own::Vec::new_in(alloc));
+        self
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn add_bundle_cold(&mut self, slot: Slot, symbol: [u8; 32]) -> Result<(), RunModeError> {
+        let cold = self.bundle_cold.as_mut().ok_or(RunModeError::BootImage { why: "missing bundle resolver context" })?;
+        cold.push((slot, symbol));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn bundle_cold_symbol(&self, slot: Slot) -> Option<&[u8; 32]> {
+        let cold = self.bundle_cold.as_ref()?;
+        let index = cold.binary_search_by_key(&slot.0, |(slot, _)| slot.0).ok()?;
+        cold.get(index).map(|(_, symbol)| symbol)
     }
 
     /// Publishes a lazily loaded native library's initializer list so the waking mutator thread
@@ -772,21 +801,33 @@ impl Drop for ErrnoGuard {
     }
 }
 
-/// What a stub calls, through `arch::resolver`: asks the control thread for the code of the
-/// slot whose stub is at `stub` and waits for it; gives the address of the slot's word, which
-/// the resolver jumps through. When no code can come it stops the process, naming why
-/// (launcher.md, section 4: a stub that fires on a function with an error stops the program
-/// with the diagnostic).
+/// Resolves a stub through `arch::resolver`. Returns the slot's word after parent-driven
+/// publication, or ends the process with a diagnostic when the code is unavailable.
 pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const usize {
-    let _errno = ErrnoGuard::save();
-    // SAFETY: `context` is the pointer `Driver::new` wrote into the stub region's head: an
-    // `Arc<Shared>` whose count it leaked for exactly this, so the `Shared` lives as long as
-    // the process, and a `Shared` is `Sync`.
+    // SAFETY: the stub region's head holds a pointer to a Sync Shared. The parent-driven
+    // launcher retains an Arc count for the process. A bundle owns its Arc until process exit.
     let shared = unsafe { &*context.cast::<Shared>() };
     let slot = (stub - shared.stubs - arch::STUB_HEAD) / arch::STUB;
-    let Some(word) = u32::try_from(slot).ok().and_then(|slot| shared.word(Slot(slot))) else {
+    let Ok(slot_id) = u32::try_from(slot) else {
         stop(slot, "its stub is not one of the launcher's");
     };
+    let Some(word) = shared.word(Slot(slot_id)) else {
+        stop(slot, "its stub is not one of the launcher's");
+    };
+    #[cfg(unix)]
+    if shared.bundle_cold.is_some() {
+        let Some(symbol) = shared.bundle_cold_symbol(Slot(slot_id)) else {
+            stop(slot, "its stub is missing from the bundle's cold-slot table");
+        };
+        let mut hex = [0; 64];
+        let mut line = stub_wait::Line::new();
+        line.text("blaze: hot bundle called unbundled function ")
+            .text(blaze_hex::encode_array_str(symbol, &mut hex))
+            .text("; rebuild with --bundle=all\n")
+            .say();
+        blaze_sys::posix::signal::exit_now(127);
+    }
+    let _errno = ErrnoGuard::save();
     // A forked child of the program has the parent's words and stubs and none of its
     // threads: no control thread would ever answer. It stops and says so, where it would
     // otherwise wait for ever (a `fork` without an `exec` that reaches a function the parent
@@ -809,7 +850,7 @@ pub(crate) extern "C" fn resolve(stub: usize, context: *const c_void) -> *const 
     // or takes a lock but the safepoint's report: a stub can fire inside a signal handler
     // (THREADS.md D6, stub_wait.rs).
     let thread = Thread(CURRENT.get());
-    let row = match shared.waiters.claim(slot as u32, thread.0) {
+    let row = match shared.waiters.claim(slot_id, thread.0) {
         Ok(row) => row,
         Err(full) => full.stop(),
     };

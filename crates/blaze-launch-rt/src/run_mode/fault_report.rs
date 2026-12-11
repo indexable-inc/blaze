@@ -1192,8 +1192,8 @@ mod tests {
     #[test]
     fn a_crash_names_the_function_and_the_static_placed_where_it_struck() {
         let area = BASE + 0x6000;
-        let f = Row::new(Kind::Code, area + 0x100, 0x80, CodeSymbol([0xf1; 32]), RecordId([0xc1; 32]));
-        let s = Row::new(Kind::ReadOnlyDatum, area + 0x40, 0x10, CodeSymbol([0x51; 32]), RecordId([0x77; 32]));
+        let f = Row::new(Kind::Code, area + 0x100, 0x80, blaze_code::record::Symbol([0xf1; 32]), RecordId([0xc1; 32]));
+        let s = Row::new(Kind::ReadOnlyDatum, area + 0x40, 0x10, blaze_code::record::Symbol([0x51; 32]), RecordId([0x77; 32]));
         let line = said(os::SIGBUS, Some(area + 0x140), area + 0x48, Some(true), &[s, f]);
         assert_eq!(
             line,

@@ -79,7 +79,7 @@ fn digest_prefix(payload: &[u8]) -> [u8; 8] {
     blaze_ids::b3::hash(payload).as_chunks::<8>().0[0]
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleError {
     LauncherMarker,
     MissingTrailer,

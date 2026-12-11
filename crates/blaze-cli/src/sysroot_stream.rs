@@ -130,6 +130,7 @@ enum SysrootIgnore {
     CancelWakeup,
     SymlinkExists,
     SupersededPumpError,
+    CacheProbeFailed,
 }
 
 impl bstd::error::Why for SysrootIgnore {
@@ -142,6 +143,9 @@ impl bstd::error::Why for SysrootIgnore {
             SysrootIgnore::SymlinkExists => "v2/toolchain compatibility symlink already exists",
             SysrootIgnore::SupersededPumpError => {
                 "superseded-pump-error: worker timeout or decode failure already diagnosed the streaming abort, superseding the pump's secondary error"
+            }
+            SysrootIgnore::CacheProbeFailed => {
+                "local CAS cache probe failed; safely falling back to downloading and verifying the remote BZSB01 segment"
             }
         }
     }
@@ -401,23 +405,44 @@ fn local_segment_cached_keys<D: Driver>(
     let receipt_key = segment_membership_key(seg_digest);
     let rec = match lent.get(&receipt_key) {
         Ok(Some(rec)) => rec,
-        Ok(None) | Err(_) => return None,
+        Ok(None) => return None,
+        Err(err) => {
+            bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
+            return None;
+        }
     };
     if rec.tag != ReservedTag::Drive.tag() {
         return None;
     }
     let (mut cas_keys, pointers, shelf_ids) = decode_segment_membership(seg_digest, rec.bytes)?;
     for key in &cas_keys {
-        if !matches!(lent.tag_of(key), Ok(Some(_))) {
-            return None;
+        match lent.tag_of(key) {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(err) => {
+                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
+                return None;
+            }
         }
     }
     for (ptr_key, tgt_key) in &pointers {
-        if lent.pointed(ReservedTag::Code.tag(), ptr_key).ok().flatten() != Some(*tgt_key) {
+        let pointed = match lent.pointed(ReservedTag::Code.tag(), ptr_key) {
+            Ok(pointed) => pointed,
+            Err(err) => {
+                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
+                return None;
+            }
+        };
+        if pointed != Some(*tgt_key) {
             return None;
         }
-        if !matches!(lent.tag_of(tgt_key), Ok(Some(_))) {
-            return None;
+        match lent.tag_of(tgt_key) {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(err) => {
+                bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
+                return None;
+            }
         }
         cas_keys.push(*ptr_key);
         cas_keys.push(*tgt_key);
@@ -455,7 +480,11 @@ fn bundle_verified_receipt_matches<D: Driver>(
                 None => true,
             }
         }
-        Ok(None) | Err(_) => false,
+        Ok(None) => false,
+        Err(err) => {
+            bstd::error::ignored(err, SysrootIgnore::CacheProbeFailed);
+            false
+        }
     }
 }
 
@@ -1675,10 +1704,12 @@ where
                     most: u64::try_from(usize::MAX).unwrap_or(u64::MAX),
                 })
             })?;
-            let rel_end = rel_start.checked_add(seg_len).ok_or(SysrootError::Bundle(StoreBundleError::Malformed {
-                what: "range segment relative end overflow",
-                at: entry.wire_offset,
-            }))?;
+            let Some(rel_end) = rel_start.checked_add(seg_len) else {
+                return Err(SysrootError::Bundle(StoreBundleError::Malformed {
+                    what: "range segment relative end overflow",
+                    at: entry.wire_offset,
+                }));
+            };
             let Some(seg_bytes) = fetched_slice.get(rel_start..rel_end) else {
                 return Err(SysrootError::Bundle(StoreBundleError::Malformed {
                     what: "range response shorter than directory segment slice",

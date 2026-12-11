@@ -147,7 +147,7 @@ const LTO_VALUES: &[PossibleValue<'static>] = &[
 const BUNDLE_SCOPE_VALUES: &[PossibleValue<'static>] = &[
     PossibleValue {
         name: "hot",
-        help: "Compile ONLY PGO-hot/entry symbols in parallel and leave cold symbols lazy (CodePool/Tier-0; default when `--bundle` has no value)",
+        help: "Embed PGO-hot functions and entry roots in a standalone executable (default when `--bundle` has no value). Calling an omitted function exits 127.",
         ..
     },
     PossibleValue {
@@ -461,7 +461,7 @@ const BUILD_OPTS: &[OptSpec<'static>] = &[
         long: "bundle",
         value_name: "SCOPE",
         default_missing_value: Some("hot"),
-        help: "Bundle JIT code into an executable (`hot` default: PGO-hot/entry symbols with lazy cold Tier-0; `all`: full standalone closure)",
+        help: "Bundle JIT code into a standalone executable (`hot` default: hot functions and entry roots; `all`: every reachable function)",
         possible_values: BUNDLE_SCOPE_VALUES,
         ..
     },
@@ -2500,7 +2500,7 @@ const SELF_UPGRADE_CMD: CommandSpec<'static> = CommandSpec {
     flags: &[
         FlagSpec {
             long: "hot",
-            help: "Fast self-iteration: build with `--bundle=hot --fast-dev` (compiles only hot/entry symbols, leaves cold symbols lazy)",
+            help: "Fast self-iteration: build a standalone hot bundle with `--bundle=hot --fast-dev`",
             ..
         },
         FlagSpec {

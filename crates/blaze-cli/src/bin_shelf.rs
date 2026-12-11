@@ -974,7 +974,7 @@ pub(crate) fn run_self_command(
                     ("already_present", Value::Bool(promoted.already_present)),
                 ], alloc))
             } else {
-                let mode = if hot { "hot-tiered" } else { "full-bundle" };
+                let mode = if hot { "hot-bundle" } else { "full-bundle" };
                 let verb = if promoted.already_present { "Already active" } else { "Upgraded to" };
                 out.line(cx, format_args!("{verb} generation #{} ({}, {mode})", generation.gen_id, generation.hash()))?;
                 None

@@ -3569,13 +3569,23 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         queue: blaze_own::SharedAlloc<'static>,
         unwind: crate::unwind_reg::Writer<'static>,
     ) -> Result<NativeMemory<'a, B>, RunModeError> {
+        Self::new_with_image_mode(bind, alloc, queue, unwind, ImageLoadMode::ParentDriven)
+    }
+
+    fn new_with_image_mode(
+        bind: B,
+        alloc: Alloc<'a>,
+        queue: blaze_own::SharedAlloc<'static>,
+        unwind: crate::unwind_reg::Writer<'static>,
+        image_mode: ImageLoadMode,
+    ) -> Result<NativeMemory<'a, B>, RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let layout = Layout::of(page)?;
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
         let base = code.base();
         #[cfg(unix)]
         let _ = crate::poll::ensure_poll_page_near(base.saturating_add(layout.whole));
-        let shared = std::sync::Arc::new(crate::table::Shared::new(
+        let shared = crate::table::Shared::new(
             MOST_SLOTS,
             base + layout.words,
             base + layout.stubs,
@@ -3583,16 +3593,21 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             base + layout.area..base + layout.whole,
             crate::stub_wait::Waiters::reserve(crate::stub_wait::MOST_WAITERS).map_err(RunModeError::Sys)?,
             queue,
-        ));
-        // The stubs hand this pointer to `table::resolve` for as long as the process runs
-        // code: one count of the `Arc` is leaked for it (as `Driver::new` does).
-        let context = std::sync::Arc::into_raw(std::sync::Arc::clone(&shared)) as u64;
-        let entry = crate::arch::resolver as usize as u64;
+        );
+        #[cfg(unix)]
+        let shared = match image_mode {
+            ImageLoadMode::ParentDriven | ImageLoadMode::BundleAll => shared,
+            ImageLoadMode::BundleHot => shared.for_bundle(queue),
+        };
+        let shared = std::sync::Arc::new(shared);
         let mut next = layout.area;
         let mut init_batch = code.begin_patch_batch();
-        init_batch
-            .write_exec(layout.stubs, &crate::arch::stub_head(context, entry))
-            .map_err(RunModeError::Sys)?;
+        if image_mode == ImageLoadMode::ParentDriven {
+            // Parent-driven guest code can outlive the control thread's NativeMemory.
+            let context = std::sync::Arc::into_raw(std::sync::Arc::clone(&shared)) as u64;
+            let entry = crate::arch::resolver as *const () as usize as u64;
+            init_batch.write_exec(layout.stubs, &crate::arch::stub_head(context, entry)).map_err(RunModeError::Sys)?;
+        }
         #[cfg(all(unix, target_arch = "aarch64"))]
         let (hook_veneer, span_veneer, alloc_veneer) = {
             let hv_off = next;
@@ -4796,6 +4811,37 @@ pub use crate::bundle_mmap::{
     BundleStamp, BundleVerifyOutcome, MmapBundleSlice, VerifiedBundleProof,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageLoadMode {
+    ParentDriven,
+    #[cfg(unix)]
+    BundleAll,
+    #[cfg(unix)]
+    BundleHot,
+}
+
+impl ImageLoadMode {
+    fn is_hot_bundle(self) -> bool {
+        match self {
+            Self::ParentDriven => false,
+            #[cfg(unix)]
+            Self::BundleAll => false,
+            #[cfg(unix)]
+            Self::BundleHot => true,
+        }
+    }
+
+    fn requires_placed_slot(self, mandatory: bool) -> bool {
+        match (self, mandatory) {
+            (Self::ParentDriven, _) => false,
+            #[cfg(unix)]
+            (Self::BundleAll, _) => true,
+            #[cfg(unix)]
+            (Self::BundleHot, mandatory) => mandatory,
+        }
+    }
+}
+
 /// Reads the entry symbol and calling convention of a verified `BZBA01` bundle archive payload.
 ///
 /// Requires `&MmapBundleSlice` and `&VerifiedBundleProof` by construction so standalone bundle
@@ -4846,9 +4892,15 @@ pub fn run_bundle(
     };
     let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
         .map_err(RunModeError::BundleArchive)?;
+    let (flags, _) = boot_image_rt::image_header(archive.boot_image())?;
+    let image_mode = if flags & blaze_launch::BUNDLE_HOT_IMAGE_FLAG != 0 {
+        ImageLoadMode::BundleHot
+    } else {
+        ImageLoadMode::BundleAll
+    };
     let unwind = personality::run_registry(queue)?;
     let alloc = queue.local();
-    let mut memory = NativeMemory::new(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind)?;
+    let mut memory = NativeMemory::new_with_image_mode(LauncherOwn::for_bundle(Dlsym), alloc, queue, unwind, image_mode)?;
     let mut mode = RunMode::new(alloc);
     let mut acts = Vec::new_in(alloc);
     let slot = mode.start(start.entry, &mut acts)?;
@@ -4865,7 +4917,7 @@ pub fn run_bundle(
         None
     };
 
-    boot_image_rt::load_image_bytes(archive.boot_image(), start.entry, &mut mode, &mut memory, true)?;
+    boot_image_rt::load_image_bytes(archive.boot_image(), start.entry, &mut mode, &mut memory, image_mode)?;
 
     let loaded_inits = if let Some((primary_idx, primary_record)) = primary_native {
         let entry = archive
@@ -4882,6 +4934,9 @@ pub fn run_bundle(
                 .declared
                 .get(&sym)
                 .ok_or(RunModeError::BootImage { why: "BZBA01 native word symbol missing from BZBI01" })?;
+            if memory.shared.bundle_cold_symbol(Slot(word_slot.0)).is_some() {
+                return Err(RunModeError::BootImage { why: "BZBA01 native word points to an unplaced BZBI01 slot" });
+            }
             word_slots.push(crate::native_lib::NativeWordSlot { slot: word_slot, is_new: false });
         }
         let mut natives = memory
@@ -6242,7 +6297,9 @@ mod boot_image_rt {
             return Err(err("unsupported BZBI01 version"));
         }
         let flags = read_u32(bytes, 12)?;
-        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
+        let bundle_flags = blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG
+            | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG
+            | blaze_launch::BUNDLE_HOT_IMAGE_FLAG;
         if flags & !(FLAG_HAS_TLS | FLAG_CLOSED_PREFIX | FLAG_OPT_PROMOTED | bundle_flags) != 0 {
             return Err(err("unknown BZBI01 header flags"));
         }
@@ -6426,7 +6483,7 @@ mod boot_image_rt {
         if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
             return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"));
         }
-        load_image_bytes(raw, expected_entry, mode, memory, false)
+        load_image_bytes(raw, expected_entry, mode, memory, ImageLoadMode::ParentDriven)
     }
 
     pub(super) fn load_image_bytes<B: Bind>(
@@ -6434,10 +6491,13 @@ mod boot_image_rt {
         expected_entry: CodeSymbol,
         mode: &mut RunMode<'_>,
         memory: &mut NativeMemory<'_, B>,
-        standalone: bool,
+        image_mode: ImageLoadMode,
     ) -> Result<(), RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let img = parse_image(raw, expected_entry, page, &memory.layout)?;
+        if (img.flags & blaze_launch::BUNDLE_HOT_IMAGE_FLAG != 0) != image_mode.is_hot_bundle() {
+            return Err(err("BZBI01 hot-bundle flag disagrees with image load mode"));
+        }
 
         if img.area_start < memory.next {
             return Err(err("area_start overlaps observe veneers"));
@@ -6576,11 +6636,13 @@ mod boot_image_rt {
             if code_off != NONE_U32 {
                 let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
                 let code_len_usize = usize::try_from(code_len).map_err(|_| err("code_len"))?;
-                if standalone && code_len_usize == 0 {
+                if image_mode != ImageLoadMode::ParentDriven && code_len_usize == 0 {
                     return Err(err("bundled BZBI01 contains an empty function body"));
                 }
                 #[cfg(target_arch = "aarch64")]
-                if standalone && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4)) {
+                if image_mode != ImageLoadMode::ParentDriven
+                    && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4))
+                {
                     return Err(err("bundled BZBI01 function body is not instruction-aligned"));
                 }
                 if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
@@ -6626,11 +6688,18 @@ mod boot_image_rt {
                     ));
                 }
             } else {
-                if standalone {
-                    return Err(err("bundled BZBI01 contains an unplaced function slot"));
+                let mandatory = i == 0 || slot_u32 == img.personality_slot || slot_u32 == img.tls_ender_slot;
+                if image_mode.requires_placed_slot(mandatory) {
+                    return Err(err("bundled BZBI01 contains an unplaced required function slot"));
                 }
                 if (slot_flags & SLOT_FLAGS_KNOWN) != 0 {
                     return Err(err("slot tier-up flag set on stubbed BZBI01 slot"));
+                }
+                #[cfg(unix)]
+                if image_mode == ImageLoadMode::BundleHot {
+                    let shared = std::sync::Arc::get_mut(&mut memory.shared)
+                        .ok_or_else(|| err("bundle resolver context was already shared"))?;
+                    shared.add_bundle_cold(Slot(slot_u32), sym)?;
                 }
                 any_stubbed = true;
                 let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
@@ -6750,6 +6819,14 @@ mod boot_image_rt {
             .record_exec_range(memory.layout.thunks, slot_count * crate::arch::THUNK)
             .map_err(RunModeError::Sys)?;
         if any_stubbed {
+            #[cfg(unix)]
+            if image_mode == ImageLoadMode::BundleHot {
+                // The table is complete. NativeMemory keeps the Arc alive through guest exit.
+                let context = std::sync::Arc::as_ptr(&memory.shared) as u64;
+                let entry = crate::arch::resolver as *const () as usize as u64;
+                batch.write_exec(memory.layout.stubs, &crate::arch::stub_head(context, entry))
+                    .map_err(RunModeError::Sys)?;
+            }
             batch
                 .record_exec_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
                 .map_err(RunModeError::Sys)?;

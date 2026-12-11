@@ -133,6 +133,8 @@ pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;
 pub const BUNDLE_C_MAIN_IMAGE_FLAG: u32 = 1 << 3;
 /// A bundled BZBI01 image enters through bstd's hosted entry.
 pub const BUNDLE_HOSTED_IMAGE_FLAG: u32 = 1 << 4;
+/// A bundled BZBI01 image may omit cold function bodies.
+pub const BUNDLE_HOT_IMAGE_FLAG: u32 = 1 << 5;
 
 /// Capacity of the in-binary stub configuration slot in `blaze-launcher` (16 KiB, 4 KiB-aligned
 /// so macOS Mach-O ad-hoc page re-hashing touches at most 4 code pages).

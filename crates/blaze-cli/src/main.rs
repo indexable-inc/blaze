@@ -702,7 +702,7 @@ pub(crate) struct Flags<'a> {
     pub(crate) patch_no_activate_got: bool,
     /// `--compile-all`: eagerly compile all reachable functions to CodeRecords in parallel (JIT, no AOT linking).
     pub(crate) compile_all: bool,
-    /// `--bundle=<hot|all>`: bundle JIT code (`hot`: PGO-hot/entry symbols with lazy cold Tier-0; `all`: full standalone closure).
+    /// `--bundle=<hot|all>`: embed hot functions and entry roots or the full reachable closure.
     pub(crate) bundle: Option<crate::build::BundleScope>,
     /// `--fast-dev`: skip expensive multi-pass optimization on cold/dev functions (`OptTier::FastDev`).
     pub(crate) fast_dev: bool,
