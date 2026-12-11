@@ -495,12 +495,13 @@ static bool parse_type_args(MbParser *p, MbType ***out_args, size_t *out_count) 
         if (p_at(p, MB_TOK_LBRACE)) {
             MbSpan bsp = p_cur(p)->span;
             MbType *ct;
-            if (!skip_balanced(p, MB_TOK_LBRACE, MB_TOK_RBRACE)) {
+            MbExpr *block = parse_block(p);
+            if (block == NULL) {
                 vec_free(&args);
                 return false;
             }
             ct = alloc_type(p, MB_TY_CONST_VAL, bsp);
-            ct->array_len = 0u;
+            ct->array_len_expr = block;
             ct->prim = MB_PRIM_USIZE;
             if (!vec_push(&args, &ct)) {
                 vec_free(&args);
@@ -2840,6 +2841,10 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
             proj->inner = qbase;
             proj->path_segs = qtrait.segs;
             proj->path_seg_count = qtrait.seg_count;
+            if (qtrait_ty != NULL) {
+                proj->projection_trait_args = qtrait_ty->type_args;
+                proj->projection_trait_arg_count = qtrait_ty->type_arg_count;
+            }
             proj->name = item_name;
             proj->type_args = item_targs;
             proj->type_arg_count = item_targ_count;

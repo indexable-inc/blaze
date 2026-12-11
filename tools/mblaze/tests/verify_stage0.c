@@ -270,6 +270,12 @@ static const Stage0Case CASES[] = {
         "tests/43_wave_m1_methods_iter_str.rs",
         "",
         0
+    },
+    {
+        "44_wave_m3_gat_result_method_mut",
+        "tests/44_wave_m3_gat_result_method_mut.rs",
+        "",
+        0
     }
 };
 
