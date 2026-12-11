@@ -31,17 +31,27 @@ blaze-ty.workspace = true
 blaze-solve.workspace = true
 blaze-id.workspace = true
 blaze-ids.workspace = true
-blaze-comptime.workspace = true
+blaze-comptime = { path = "../blaze-comptime", default-features = false }
 blaze-zir.workspace = true
 blaze-surface.workspace = true
 blaze-format-core.workspace = true
-blaze-machine.workspace = true
-blaze-formal.workspace = true
-blaze-lint-defs.workspace = true
+blaze-machine = { workspace = true, optional = true }
+blaze-formal = { workspace = true, optional = true }
+blaze-lint-defs = { workspace = true, optional = true }
 blaze-regex.workspace = true
 edition.workspace = true
 
 [features]
+# Optional front-end extensions (`contracts`, `machine-check`, `typed-lints`) are opt-in here and
+# enabled via root `[workspace.dependencies]` so `blaze-cli` keeps all three while `blaze-bootstrap`
+# and Stage-1 `mblaze` shed `blaze-formal`, `blaze-machine`, and `blaze-lint-defs`.
+default = []
+# Octagon DBM contract verifier (`rules::contracts`, `blaze-formal`).
+contracts = ["dep:blaze-formal"]
+# Verified `machine` state-machine / Myhill-Nerode / Büchi checker (`rules::machine_check`, `blaze-machine`).
+machine-check = ["dep:blaze-machine"]
+# Late typed lint dispatch (`check_with_typed_lints`, `ActiveLintMask`, `blaze-lint-defs`).
+typed-lints = ["dep:blaze-lint-defs"]
 # `fixture` (a hand-written world and body builder, on `std`, its allocator the test heap
 # `blaze_own::testing::heap()`) for `examples/cost.rs`; always on under `cfg(test)`.
 testing = ["blaze-own/testing"]

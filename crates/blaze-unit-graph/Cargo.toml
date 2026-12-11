@@ -30,7 +30,7 @@ edition.workspace = true
 # by the fetch plan's `SourceId`; a git commit's id. Directly on `blaze-pack`, severing the 36K LOC
 # `blaze-fetch` + HTTP/tar/bzip2 choke edge.
 blaze-pack.workspace = true
-blaze-git-fetch.workspace = true
+blaze-git-fetch = { path = "../blaze-git-fetch", default-features = false }
 # `sources`: the fetch crate's refusals shown in our errors (`Shown`).
 blaze-text.workspace = true
 # `record`: the source digest a graph's record is keyed by (`Hasher`, `ContentId`); by path, as

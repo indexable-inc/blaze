@@ -15,7 +15,8 @@ doctest = false
 
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types.
-blaze-typeck.workspace = true
+# `default-features = false` sheds `blaze-formal`, `blaze-machine`, and `blaze-lint-defs`.
+blaze-typeck = { path = "../blaze-typeck", default-features = false }
 # Portable AIR, verified target lowering, and the sink bridge (no `c-import` or `jit-runner`).
 blaze-air = { path = "../blaze-air", default-features = false, features = ["emit"] }
 blaze-flow.workspace = true
@@ -27,10 +28,8 @@ blaze-own.workspace = true
 blaze-borrow.workspace = true
 # `ContentId` and `Hasher`: an instance's key.
 blaze-ids.workspace = true
-# Shared `SCHEMA_DOMAIN` ("blaze v2 schema 1") for `#[blaze::hot_state]` schema hashes.
+# Shared `SCHEMA_DOMAIN`, `FIELD_ID_DOMAIN`, and `FN_SIG_DOMAIN` for hot-reload state & signature hashes.
 blaze-format-core.workspace = true
-# Shared `FIELD_ID_DOMAIN` and `FN_SIG_DOMAIN` for hot-reload state & signature hashes.
-blaze-state.workspace = true
 # `tls`: the thread-local descriptor, row and table forms (one home with the emitter and the
 # launcher's run mode).
 blaze-code.workspace = true
@@ -45,7 +44,7 @@ testing = ["dep:blaze-emit", "dep:blaze-launch-rt"]
 [dev-dependencies]
 # `InferCtx`: the bodies of the tests are checked before they are built. `testing`: the
 # checker's fixture world (`fixture::{Fx, Bb}`), whose trait facts the trait-object tests use.
-blaze-typeck = { workspace = true, features = ["testing"] }
+blaze-typeck = { path = "../blaze-typeck", default-features = false, features = ["testing"] }
 # The evaluator a built function's result is compared with.
 blaze-lir = { workspace = true, features = ["eval"] }
 blaze-own = { workspace = true, features = ["std", "testing"] }

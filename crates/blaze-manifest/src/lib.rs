@@ -34,6 +34,7 @@ pub mod lock;
 mod lock_ban_tests;
 pub mod names;
 // The root manifest's pinned native inputs and their pin files (native-inputs.md).
+#[cfg(feature = "native")]
 pub mod native;
 // cargo's `build.rustflags` rule: the `--cfg`s a unit's cfg takes.
 pub mod rustflags;

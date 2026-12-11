@@ -36,16 +36,21 @@ pub mod comptime_types;
 pub mod compute_contracts;
 pub(crate) mod const_check;
 pub mod context;
+#[cfg(feature = "contracts")]
 pub mod contracts;
 pub(crate) mod control;
 pub(crate) mod coroutine;
 pub(crate) mod cost;
 pub(crate) mod do_expr;
+#[cfg(feature = "typed-lints")]
 pub(crate) mod dispatch;
-#[cfg(test)]
+#[cfg(all(test, feature = "typed-lints"))]
 mod dispatch_tests;
+#[cfg(feature = "typed-lints")]
 mod clippy_lints;
+#[cfg(feature = "typed-lints")]
 mod wave2_lints;
+#[cfg(feature = "typed-lints")]
 mod rustc_lints;
 pub mod drop_with;
 pub(crate) mod expect_inputs;
@@ -55,6 +60,7 @@ pub mod immovable;
 pub(crate) mod impl_sig;
 pub(crate) mod legacy_const;
 pub(crate) mod lit_path;
+#[cfg(feature = "machine-check")]
 pub mod machine_check;
 pub(crate) mod match_exhaust;
 pub(crate) mod method;

@@ -115,8 +115,8 @@ blaze-screen.workspace = true
 # Compiler-enforced capability sandbox (`CapabilityPolicy`, `.blzcap` manifest, Seatbelt/Landlock).
 blaze-cap.workspace = true
 # The workspace's layout (`layout::Layout`), sans-IO: members, targets, dependencies, each on its
-# line. Without `cargo`: no serde, on blaze's own crates only.
-blaze-manifest = { workspace = true, default-features = false }
+# line, plus `[workspace.metadata.blaze.native.*]` pinned native inputs (`native`).
+blaze-manifest = { workspace = true, features = ["native"] }
 # What each crate is given with nothing in its manifest (`implicit`), the one rule.
 blaze-unit-graph.workspace = true
 # The `MacroModule` task (macros.rs): a module's identity, its key and the module store's lookup;

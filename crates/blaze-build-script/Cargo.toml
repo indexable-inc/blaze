@@ -13,30 +13,47 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `runner`: build-script environment computation, host tool/clang probes, sandboxed spawn
+# requests (`blaze-spawn`), and `.git` answering (`blaze-git-fetch`). Opt-in (enabled via root
+# `[workspace.dependencies]`) so `blaze-scope` and Stage-1 `mblaze` compile only `instr`, `outputs`,
+# and `cx`.
+default = []
+runner = [
+    "dep:blaze-unit-graph",
+    "dep:blaze-git-fetch",
+    "dep:blaze-spawn",
+    "dep:blaze-surface",
+    "dep:blaze-pins",
+    "dep:blaze-json",
+]
+
 [dependencies]
 # `Alloc`, `AVec`, `String`: every owner in the caller's allocator.
 blaze-own.workspace = true
 # `ContentId`, `Hasher`: the record's base key and the digests of what a run read.
 blaze-ids.workspace = true
 # A unit's cfgs, features, kind and target: what the environment is computed from.
-blaze-unit-graph.workspace = true
+blaze-unit-graph = { workspace = true, optional = true }
 # `ExpandCx`: `cx::ScriptCx` lays the outputs over a crate's expansion host (sans-IO, so the
 # names library takes it too).
 blaze-expand.workspace = true
 # `Oid`: the commit a fetched git source is (D54), and later the object store's reader.
-blaze-git-fetch.workspace = true
+blaze-git-fetch = { workspace = true, optional = true }
 # `SpawnRequest`: a deferred C request made a request for the deterministic sandbox (`c_request`).
-blaze-spawn.workspace = true
+blaze-spawn = { workspace = true, optional = true }
 # `lang_features`: what `#![feature(name)]` of a language feature is (probe_ask's decider).
-blaze-surface.workspace = true
+blaze-surface = { workspace = true, optional = true }
 # The pinned nightly's version answers and the clang pin table (pins/, read at compile time).
-blaze-pins.workspace = true
+blaze-pins = { workspace = true, optional = true }
 # `c_tasks_probe`: pins/answers/clang.json read with the no_std pull reader (no tree built).
-blaze-json.workspace = true
+blaze-json = { workspace = true, optional = true }
 # Hex, its one home: probe subjects, pins, `OUT_DIR` names, refusals' digests.
 blaze-hex.workspace = true
 
 [dev-dependencies]
+# Self dev-dep enables `runner` so `blaze test -p blaze-build-script` runs the full suite.
+blaze-build-script.workspace = true
 # `Alloc::global()` in the tests and the census; `testing::heap()`, a test's root allocator (D102).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 # The census's entry frame and each test's top frame: memory from the OS, handed down.
@@ -54,6 +71,10 @@ blaze-sha1.workspace = true
 blaze-hash.workspace = true
 # Tests: canonical `.blaze/` checkout and home paths (`blaze_paths`).
 blaze-paths.workspace = true
+
+[[example]]
+name = "census"
+required-features = ["runner"]
 
 [lints]
 workspace = true

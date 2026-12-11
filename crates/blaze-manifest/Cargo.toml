@@ -13,6 +13,13 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `native`: `[workspace.metadata.blaze.native.*]` / `[package.metadata.blaze.native]` reader and
+# pin JSON decoder (`blaze-c`, `blaze-data`, `blaze-json`). Opt-in so minimal/bootstrap graphs
+# (including per-crate Stage-1 `mblaze --lib --workspace` compilation) shed `blaze-c` + JSON.
+default = []
+native = ["dep:blaze-c", "dep:blaze-data", "dep:blaze-json"]
+
 [dependencies]
 blaze-own.workspace = true
 # Cargo.toml and Cargo.lock, read with every key's byte range (`layout`, `lock`, `rustflags`).
@@ -30,16 +37,20 @@ blaze-semver.workspace = true
 blaze-unicode.workspace = true
 # `native`: the native table and its pin files read strictly (an unknown key named), the pin as
 # JSON. The layout test's `expected.json` reads with them too.
-blaze-data.workspace = true
-blaze-json.workspace = true
+blaze-data = { workspace = true, optional = true }
+blaze-json = { workspace = true, optional = true }
 # The safety mode shared by package-native declarations and the C frontend.
-blaze-c.workspace = true
+blaze-c = { workspace = true, optional = true }
 
 [dev-dependencies]
 # `blaze_own::testing::heap()`, the tests' root allocator.
 blaze-own = { workspace = true, features = ["testing"] }
 # `Root`: the root heap a test makes at its top (src/layout/meta_tests.rs), its handles borrowed.
 blaze-mem.workspace = true
+# `tests/layout.rs` and `native::tests`: exercise `native` + JSON fixture decoding under `blaze test`.
+blaze-manifest = { workspace = true, features = ["native"] }
+blaze-data.workspace = true
+blaze-json.workspace = true
 
 [lints]
 workspace = true

@@ -66,8 +66,8 @@ blaze-trace.workspace = true
 # `script_unit.rs`: a unit graph's build-script units, run for the units they serve.
 blaze-unit-graph = { workspace = true, optional = true }
 # `module.rs`: a module key's lock closure walks the lock blaze-manifest's one reader read
-# (`lock::Lock`, sans-IO, on blaze-own; rule 30).
-blaze-manifest = { workspace = true, default-features = false }
+# (`lock::Lock`, sans-IO, on blaze-own; rule 30), and `dep_mount` uses `native::MOUNT`.
+blaze-manifest = { workspace = true, features = ["native"] }
 # The source corrections (`blaze_fetch::correct`, D58): a corrected package's pin in a module's
 # closure names the row's digest, so the module key changes when the row does.
 blaze-fetch.workspace = true

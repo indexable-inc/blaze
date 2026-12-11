@@ -16,9 +16,9 @@ doctest = false
 # Zero third-party crates.
 [dependencies]
 # The input: the body form (`BodyView`), the check's record (`Checked`), portable types, `Def`, `Adt`.
-blaze-typeck.workspace = true
+blaze-typeck = { path = "../blaze-typeck", default-features = false }
 # Typed comptime structural type construction (`Type::struct_from`, `SynthesizedStructKey`).
-blaze-comptime.workspace = true
+blaze-comptime = { path = "../blaze-comptime", default-features = false }
 # `ground` (a type of another table at an instance's arguments) and `InstanceKey` (a fn
 # pointer's target in a record): the one home of both.
 blaze-build.workspace = true
@@ -50,7 +50,7 @@ blaze-expand.workspace = true
 blaze-id.workspace = true
 blaze-surface.workspace = true
 blaze-zir.workspace = true
-blaze-typeck.workspace = true
+blaze-typeck = { path = "../blaze-typeck", default-features = false }
 # The examples are bstd programs: their output, clock, arguments, folder and heap are grants.
 blaze-std.workspace = true
 

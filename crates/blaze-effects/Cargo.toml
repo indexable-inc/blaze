@@ -13,12 +13,18 @@ repository.workspace = true
 [lib]
 doctest = false
 
+[features]
+# `cap`: `EffectCapSummary` and `EffectCapBridge` mapping `EffectSet` rows onto `blaze-cap`'s
+# `CapabilityPolicy` / `ResourceLimits`. Opt-in (enabled via root `[workspace.dependencies]`).
+default = []
+cap = ["dep:blaze-cap"]
+
 # core only beside the crates it names; the allocator is a value the caller passes in.
 [dependencies]
 # Stage A rows, places, constants, and callees (no `c-import` or `jit-runner`).
 blaze-air = { path = "../blaze-air", default-features = false }
 # `CapabilityPolicy` / `ResourceLimits`: bridged directly from unified `EffectSet` rows.
-blaze-cap.workspace = true
+blaze-cap = { workspace = true, optional = true }
 # A static's identity survives the body-local reference directory.
 blaze-ids.workspace = true
 # `Cast`: integer conversions that say what they do.
@@ -31,6 +37,8 @@ blaze-own.workspace = true
 blaze-ty.workspace = true
 
 [dev-dependencies]
+# Self dev-dep enables `cap` so `blaze test -p blaze-effects` exercises `EffectCapBridge`.
+blaze-effects.workspace = true
 # The test heap (`blaze_own::testing::heap()`).
 blaze-own = { workspace = true, features = ["std", "testing"] }
 

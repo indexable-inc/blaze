@@ -16,9 +16,9 @@ producer = ["lowering"]
 doctest = false
 
 [dependencies]
-parser.workspace = true
+parser = { path = "../parser", default-features = false }
 blaze-blake3.workspace = true
-blaze-comptime.workspace = true
+blaze-comptime = { path = "../blaze-comptime", default-features = false }
 blaze-expand.workspace = true
 blaze-format.workspace = true
 blaze-hash.workspace = true
