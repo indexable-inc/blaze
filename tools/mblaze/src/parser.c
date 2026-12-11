@@ -2767,6 +2767,7 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         let_st->span = sp;
         let_st->name = cap_name;
         let_st->is_mut = true;
+        let_st->is_using_let = true;
         let_st->init = cap_val;
         stmt_arr = (MbStmt **)mb_arena_alloc_array(p->arena, 1u, sizeof(MbStmt *), 8u);
         stmt_arr[0] = let_st;
@@ -5208,6 +5209,12 @@ static bool parse_use_tree(MbParser *p, const MbStr *prefix, size_t prefix_len, 
         MbUseEntry ue;
         memset(&ue, 0, sizeof(ue));
         ue.span = sp;
+        if (cur.len >= 2u) {
+            const MbStr *arr = (const MbStr *)cur.data;
+            if (mb_str_eq_cstr(arr[cur.len - 1u], "self")) {
+                cur.len -= 1u;
+            }
+        }
         if (p_eat(p, MB_TOK_KW_AS)) {
             if (!p_expect_ident(p, &ue.alias, NULL)) {
                 vec_free(&cur);
@@ -5215,9 +5222,6 @@ static bool parse_use_tree(MbParser *p, const MbStr *prefix, size_t prefix_len, 
             }
         } else if (cur.len > 0u) {
             const MbStr *arr = (const MbStr *)cur.data;
-            if (mb_str_eq_cstr(arr[cur.len - 1u], "self") && cur.len >= 2u) {
-                cur.len -= 1u;
-            }
             if (mb_str_eq_cstr(arr[cur.len - 1u], "*")) {
                 ue.is_glob = true;
             }
