@@ -417,12 +417,38 @@ impl TranscriptHash {
     }
 }
 
-/// Stateful RFC 8446 §7.1 key schedule (no PSK / 1-RTT full handshake).
+/// Stateful RFC 8446 §7.1 key schedule (full 1-RTT or PSK 0-RTT handshake).
 ///
 /// Automatically zeroizes all intermediate secrets on transition and on `Drop`.
 pub struct KeySchedule {
     alg: HashAlgorithm,
     current_secret: SecretBytes,
+}
+
+/// Master secret retained briefly after Server Finished to derive `resumption_master_secret`
+/// once Client Finished enters the transcript (RFC 8446 §7.1). Zeroized on `Drop`.
+pub struct MasterSecret {
+    alg: HashAlgorithm,
+    secret: SecretBytes,
+}
+
+impl MasterSecret {
+    /// Derive `resumption_master_secret = Derive-Secret(master_secret, "res master", Hash(CH..CF))`.
+    #[must_use]
+    pub fn derive_resumption_master_secret(&self, ch_to_cf_hash: &Digest) -> SecretBytes {
+        derive_secret(self.alg, self.secret.as_bytes(), b"res master", ch_to_cf_hash.as_bytes())
+    }
+}
+
+/// Derive a resumption PSK from `resumption_master_secret` and `ticket_nonce` (RFC 8446 §4.6.1):
+/// `HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, Hash.length)`.
+#[must_use]
+pub fn derive_resumption_psk(
+    alg: HashAlgorithm,
+    resumption_master_secret: &SecretBytes,
+    ticket_nonce: &[u8],
+) -> SecretBytes {
+    derive_secret(alg, resumption_master_secret.as_bytes(), b"resumption", ticket_nonce)
 }
 
 impl KeySchedule {
@@ -433,6 +459,29 @@ impl KeySchedule {
         let hash_len = alg.hash_len();
         let early_secret = hkdf_extract(alg, &zeros[..hash_len], &zeros[..hash_len]);
         Self { alg, current_secret: early_secret }
+    }
+
+    /// Initialize the key schedule with a resumption PSK:
+    /// `early_secret = HKDF-Extract(0, psk)` (RFC 8446 §7.1).
+    #[must_use]
+    pub fn new_with_psk(alg: HashAlgorithm, psk: &[u8]) -> Self {
+        let zeros = [0u8; MAX_HASH_LEN];
+        let hash_len = alg.hash_len();
+        let early_secret = hkdf_extract(alg, &zeros[..hash_len], psk);
+        Self { alg, current_secret: early_secret }
+    }
+
+    /// Derive the resumption binder key: `Derive-Secret(early_secret, "res binder", "")`.
+    #[must_use]
+    pub fn derive_binder_key(&self) -> SecretBytes {
+        let empty = self.alg.empty_hash();
+        derive_secret(self.alg, self.current_secret.as_bytes(), b"res binder", empty.as_bytes())
+    }
+
+    /// Derive `client_early_traffic_secret = Derive-Secret(early_secret, "c e traffic", Hash(CH))`.
+    #[must_use]
+    pub fn derive_client_early_traffic_secret(&self, ch_hash: &Digest) -> SecretBytes {
+        derive_secret(self.alg, self.current_secret.as_bytes(), b"c e traffic", ch_hash.as_bytes())
     }
 
     /// Hash algorithm of this key schedule.
@@ -482,6 +531,18 @@ impl KeySchedule {
         self,
         ch_to_sf_hash: &Digest,
     ) -> (SecretBytes, SecretBytes) {
+        let (c, s, _master) = self.derive_application_and_master_secrets(ch_to_sf_hash);
+        (c, s)
+    }
+
+    /// Advance from `handshake_secret` -> `master_secret` and return
+    /// `(client_app_0, server_app_0, master_secret)` so callers can also derive
+    /// `resumption_master_secret` after Client Finished (RFC 8446 §7.1).
+    #[must_use]
+    pub fn derive_application_and_master_secrets(
+        self,
+        ch_to_sf_hash: &Digest,
+    ) -> (SecretBytes, SecretBytes, MasterSecret) {
         let empty = self.alg.empty_hash();
         let derived = derive_secret(
             self.alg,
@@ -504,6 +565,6 @@ impl KeySchedule {
             b"s ap traffic",
             ch_to_sf_hash.as_bytes(),
         );
-        (client_ap, server_ap)
+        (client_ap, server_ap, MasterSecret { alg: self.alg, secret: master_secret })
     }
 }

@@ -30,7 +30,9 @@ extern crate std;
 pub mod error;
 pub mod handshake;
 pub mod key_schedule;
+pub mod quic_keys;
 pub mod record;
+pub mod server;
 pub mod x509;
 
 #[cfg(test)]
@@ -47,77 +49,89 @@ pub use handshake::{
     AlpnList, ClientEntropy, HELLO_RETRY_REQUEST_RANDOM, NamedGroup, ProtocolVersion,
     SignatureScheme, TLS_VERSION_13, TlsPolicy,
 };
-pub use key_schedule::{Digest, HashAlgorithm, KeySchedule, SecretBytes, TranscriptHash};
+pub use key_schedule::{
+    Digest, HashAlgorithm, KeySchedule, MasterSecret, SecretBytes, TranscriptHash,
+    derive_resumption_psk,
+};
+pub use quic_keys::{
+    MAX_QUIC_TRANSPORT_PARAMS_LEN, MAX_SERIALIZED_TICKET_LEN, QUIC_V1_INITIAL_SALT,
+    QuicEncryptionLevel, QuicKeyPair, QuicPacketKeys, QuicTicketData, QuicTlsClient,
+    QuicTlsOutput, QuicTlsServer, derive_initial_keys, derive_initial_secrets, update_quic_secret,
+};
 pub use record::{
     AEAD_TAG_LEN, CipherSuite, ContentType, MAX_CIPHERTEXT_LEN, MAX_PLAINTEXT_LEN,
     MAX_WIRE_RECORD_LEN, RECORD_HEADER_LEN, RecordCipher,
 };
+pub use server::{
+    MAX_SERVER_CERT_LEN, MAX_SERVER_KEY_LEN, ServerEntropy, ServerSigningKey, TlsServerConfig,
+    TlsServerConnection,
+};
 pub use x509::{
-    BasicConstraints, CertSignatureAlgorithm, DerCursor, KeyUsage, OwnedPublicKey, ParsedCert,
-    PublicKey, RootCertStore, RootStore, ServerName, TrustAnchor, parse_certificate,
-    parse_trust_anchor, verify_server_chain,
+    BasicConstraints, CertSignatureAlgorithm, CertVerifier, DerCursor, KeyUsage, OwnedPublicKey,
+    ParsedCert, PublicKey, RootCertStore, RootStore, RootStoreVerifier, ServerName, TrustAnchor,
+    parse_certificate, parse_trust_anchor, verify_server_chain,
 };
 
 use handshake::{HandshakeMachine, Phase};
 use record::{inspect_record, LEGACY_VERSION_TLS12};
 
 /// Bounded wire buffer capacity (holds a full max-size 16645-byte TLS 1.3 record + headroom).
-const WIRE_BUF_CAP: usize = 18_432;
+pub(crate) const WIRE_BUF_CAP: usize = 18_432;
 
 /// Bounded plaintext receive buffer capacity (holds a full max-size 16384-byte decrypted record).
-const PLAIN_BUF_CAP: usize = 18_432;
+pub(crate) const PLAIN_BUF_CAP: usize = 18_432;
 
 /// Bounded early-plaintext buffer capacity for callers calling `write_plaintext` before the
 /// handshake finishes.
-const EARLY_PLAIN_CAP: usize = 4_096;
+pub(crate) const EARLY_PLAIN_CAP: usize = 4_096;
 
 /// Bounded handshake message reassembly capacity (holds multi-record certificate chains up to 32 KiB).
-const HS_REASSEMBLY_CAP: usize = 32_768;
+pub(crate) const HS_REASSEMBLY_CAP: usize = 32_768;
 
 /// Fixed-capacity inline byte buffer (zero heap allocation, zero panics).
-struct ByteBuf<const N: usize> {
+pub(crate) struct ByteBuf<const N: usize> {
     data: [u8; N],
     len: usize,
 }
 
 impl<const N: usize> ByteBuf<N> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self { data: [0u8; N], len: 0 }
     }
 
     #[inline]
-    const fn len(&self) -> usize {
+    pub(crate) const fn len(&self) -> usize {
         self.len
     }
 
     #[inline]
-    const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
-    const fn remaining_capacity(&self) -> usize {
+    pub(crate) const fn remaining_capacity(&self) -> usize {
         N - self.len
     }
 
     #[inline]
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         &self.data[..self.len]
     }
 
     #[inline]
-    fn spare_mut(&mut self) -> &mut [u8] {
+    pub(crate) fn spare_mut(&mut self) -> &mut [u8] {
         &mut self.data[self.len..]
     }
 
-    fn push_slice(&mut self, src: &[u8]) -> usize {
+    pub(crate) fn push_slice(&mut self, src: &[u8]) -> usize {
         let take = src.len().min(self.remaining_capacity());
         self.data[self.len..self.len + take].copy_from_slice(&src[..take]);
         self.len += take;
         take
     }
 
-    fn try_extend(&mut self, src: &[u8]) -> bool {
+    pub(crate) fn try_extend(&mut self, src: &[u8]) -> bool {
         if src.len() > self.remaining_capacity() {
             return false;
         }
@@ -126,11 +140,11 @@ impl<const N: usize> ByteBuf<N> {
         true
     }
 
-    fn commit(&mut self, written: usize) {
+    pub(crate) fn commit(&mut self, written: usize) {
         self.len = (self.len + written).min(N);
     }
 
-    fn consume(&mut self, n: usize) {
+    pub(crate) fn consume(&mut self, n: usize) {
         let drop_n = n.min(self.len);
         if drop_n == self.len {
             self.len = 0;
@@ -140,7 +154,7 @@ impl<const N: usize> ByteBuf<N> {
         }
     }
 
-    fn drain_into(&mut self, dst: &mut [u8]) -> usize {
+    pub(crate) fn drain_into(&mut self, dst: &mut [u8]) -> usize {
         let take = self.len.min(dst.len());
         if take > 0 {
             dst[..take].copy_from_slice(&self.data[..take]);
@@ -149,7 +163,11 @@ impl<const N: usize> ByteBuf<N> {
         take
     }
 
-    fn zeroize(&mut self) {
+    pub(crate) fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    pub(crate) fn zeroize(&mut self) {
         zeroize_bytes(&mut self.data);
         self.len = 0;
     }
@@ -434,6 +452,15 @@ impl TlsClientConnection {
     /// server's certificate chain against `roots` during the handshake and decrypting application
     /// records once connected.
     pub fn process_new_packets(&mut self, roots: &dyn RootStore) -> Result<IoState, TlsError> {
+        self.process_new_packets_with_verifier(&RootStoreVerifier(roots))
+    }
+
+    /// Process all complete TLS records buffered via [`read_tls`](Self::read_tls), verifying the
+    /// server's certificate with a custom [`CertVerifier`].
+    pub fn process_new_packets_with_verifier(
+        &mut self,
+        verifier: &dyn CertVerifier,
+    ) -> Result<IoState, TlsError> {
         if self.closed_or_failed {
             return Err(TlsError::ConnectionClosed);
         }
@@ -469,7 +496,8 @@ impl TlsClientConnection {
                 .copy_from_slice(&self.in_wire.as_slice()[RECORD_HEADER_LEN..total_record_len]);
             self.in_wire.consume(total_record_len);
 
-            let res = self.process_one_record(outer_ct, header, &mut rec_buf[..payload_len], roots);
+            let res =
+                self.process_one_record(outer_ct, header, &mut rec_buf[..payload_len], verifier);
             zeroize_bytes(&mut rec_buf[..payload_len]);
             if let Err(e) = res {
                 self.closed_or_failed = true;
@@ -502,7 +530,7 @@ impl TlsClientConnection {
         outer_ct: ContentType,
         header: [u8; RECORD_HEADER_LEN],
         payload: &mut [u8],
-        roots: &dyn RootStore,
+        verifier: &dyn CertVerifier,
     ) -> Result<(), TlsError> {
         match outer_ct {
             ContentType::ChangeCipherSpec => {
@@ -529,7 +557,7 @@ impl TlsClientConnection {
                 if self.recv_cipher.is_some() {
                     return Err(RecordError::UnexpectedPlaintextRecord(outer_ct.to_u8()).into());
                 }
-                self.handle_handshake_bytes(payload, roots)
+                self.handle_handshake_bytes(payload, verifier)
             }
             ContentType::ApplicationData => {
                 let cipher = self
@@ -553,7 +581,7 @@ impl TlsClientConnection {
                         }
                         Ok(())
                     }
-                    ContentType::Handshake => self.handle_handshake_bytes(plain, roots),
+                    ContentType::Handshake => self.handle_handshake_bytes(plain, verifier),
                     ContentType::Alert => self.handle_alert(plain),
                     ContentType::ChangeCipherSpec => {
                         // RFC 8446 §5: encrypted ChangeCipherSpec is forbidden.
@@ -580,7 +608,7 @@ impl TlsClientConnection {
     fn handle_handshake_bytes(
         &mut self,
         chunk: &[u8],
-        roots: &dyn RootStore,
+        verifier: &dyn CertVerifier,
     ) -> Result<(), TlsError> {
         if chunk.is_empty() {
             return Err(HandshakeError::MalformedMessage("empty handshake record").into());
@@ -616,7 +644,7 @@ impl TlsClientConnection {
 
             let step = self.hs.handle_message(
                 &msg_copy[..total],
-                roots,
+                verifier,
                 &mut self.send_cipher,
                 &mut self.recv_cipher,
                 self.max_record_size,

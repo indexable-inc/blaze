@@ -150,6 +150,13 @@ pub fn with_roots_policy(roots: RootCertStore, policy: TlsPolicy) -> Result<Tls,
     })))
 }
 
+/// Host OS boundary: gather 32 bytes of CSPRNG entropy (CID seed / ephemeral ticket key).
+pub(crate) fn os_random_32() -> Result<[u8; 32], ()> {
+    let mut bytes = [0u8; 32];
+    blaze_sys::fill_os_random(&mut bytes).map_err(|_| ())?;
+    Ok(bytes)
+}
+
 /// Host OS boundary: gather 64 bytes of CSPRNG entropy for a TLS 1.3 client handshake.
 pub(crate) fn os_handshake_seed() -> Result<[u8; 64], ()> {
     let mut seed = [0u8; 64];

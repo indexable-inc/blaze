@@ -1,0 +1,524 @@
+//! Loopback client <-> server tests for `blaze-quic`:
+//! - RFC 9000 VarInt & TransportParams codecs
+//! - Full post-quantum `X25519MLKEM768` TLS 1.3 QUIC handshake
+//! - Bidirectional & unidirectional stream multiplexing + flow control + `StreamEvent::Finished`
+//! - RFC 9221 unreliable `DATAGRAM` framing
+//! - RFC 9001 0-RTT session ticket issuance, acceptance, and fresh-server refusal
+//! - RFC 9002 packet loss recovery & PTO retransmission
+//! - `CONNECTION_CLOSE` and idle timeout
+
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
+use core::time::Duration;
+
+use blaze_own::{Arc, SharedAlloc, Vec, testing::heap};
+use blaze_pqc::nist_ecc::{P256SigningKey, p256_scalar_from_random};
+use blaze_tls::{
+    AlpnList, CertVerifier, OwnedPublicKey, QuicTicketData, ServerName, TlsClientConfig,
+    TlsServerConfig, X509Error, parse_certificate,
+};
+
+use crate::{
+    ClientConfig, Connection, ConnectionError, DatagramEvent, Dir, Endpoint, EndpointConfig, Event,
+    ReadError, ServerConfig, StreamEvent, TransportConfig, TransportParams, VARINT_MAX, VarInt,
+};
+
+const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4433);
+const CLIENT_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 50_000);
+const NOW_UNIX_S: u64 = 1_780_000_000;
+
+fn alloc() -> SharedAlloc<'static> {
+    heap().shared()
+}
+
+struct PinVerifier {
+    pin: [u8; 32],
+}
+
+impl CertVerifier for PinVerifier {
+    fn verify_server_cert(
+        &self,
+        leaf_der: &[u8],
+        _intermediate_ders: &[&[u8]],
+        _server_name: &ServerName,
+        _now_unix_secs: u64,
+    ) -> Result<OwnedPublicKey, X509Error> {
+        if blaze_sha256::digest(leaf_der) != self.pin {
+            return Err(X509Error::UnknownIssuer);
+        }
+        let parsed = parse_certificate(leaf_der)?;
+        OwnedPublicKey::from_borrowed(parsed.public_key)
+    }
+}
+
+fn der_tlv(tag: u8, body: &[u8]) -> std::vec::Vec<u8> {
+    let mut out = std::vec::Vec::with_capacity(body.len() + 4);
+    out.push(tag);
+    if body.len() < 0x80 {
+        out.push(body.len() as u8);
+    } else if body.len() <= 0xff {
+        out.push(0x81);
+        out.push(body.len() as u8);
+    } else {
+        out.push(0x82);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn der_seq(parts: &[&[u8]]) -> std::vec::Vec<u8> {
+    let mut body = std::vec::Vec::new();
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_tlv(0x30, &body)
+}
+
+fn der_bit_string(bytes: &[u8]) -> std::vec::Vec<u8> {
+    let mut body = std::vec::Vec::with_capacity(bytes.len() + 1);
+    body.push(0x00);
+    body.extend_from_slice(bytes);
+    der_tlv(0x03, &body)
+}
+
+fn make_test_identity(seed_byte: u8) -> (std::vec::Vec<u8>, std::vec::Vec<u8>, [u8; 32]) {
+    let scalar = p256_scalar_from_random([seed_byte; 32]);
+    let key = P256SigningKey::from_scalar_be(&scalar).expect("valid P-256 scalar");
+    let alg = &[0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+    let cn = der_seq(&[&der_tlv(
+        0x31,
+        &der_seq(&[&[0x06, 0x03, 0x55, 0x04, 0x03], &der_tlv(0x0c, b"localhost")]),
+    )]);
+    // 2025-01-01 .. 2028-01-01
+    let validity = der_seq(&[
+        &der_tlv(0x17, b"250101000000Z"),
+        &der_tlv(0x17, b"280101000000Z"),
+    ]);
+    let spki_alg = der_seq(&[
+        &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01],
+        &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+    ]);
+    let spki = der_seq(&[&spki_alg, &der_bit_string(key.public_key_uncompressed())]);
+    let san_val = der_seq(&[&der_tlv(0x82, b"localhost")]);
+    let san_ext = der_seq(&[&[0x06, 0x03, 0x55, 0x1d, 0x11], &der_tlv(0x04, &san_val)]);
+    let exts = der_tlv(0xa3, &der_seq(&[&san_ext]));
+    let tbs = der_seq(&[
+        &[0xa0, 0x03, 0x02, 0x01, 0x02],
+        &[0x02, 0x01, seed_byte.max(1)],
+        alg,
+        &cn,
+        &validity,
+        &cn,
+        &spki,
+        &exts,
+    ]);
+    let (sig, sig_len) = key.sign_sha256_der(&tbs);
+    let cert_der = der_seq(&[&tbs, alg, &der_bit_string(&sig[..sig_len])]);
+    let pin = blaze_sha256::digest(&cert_der);
+    (cert_der, key.to_pkcs8_der().to_vec(), pin)
+}
+
+struct LoopbackPair {
+    server_ep: Endpoint<'static>,
+    client_ep: Endpoint<'static>,
+    server_handle: Option<crate::ConnectionHandle>,
+    server_conn: Option<Connection<'static>>,
+    client_handle: crate::ConnectionHandle,
+    client_conn: Connection<'static>,
+    now: Duration,
+    server_events: Vec<Event<'static>, SharedAlloc<'static>>,
+    client_events: Vec<Event<'static>, SharedAlloc<'static>>,
+}
+
+impl LoopbackPair {
+    fn new_with_ticket(
+        ticket: Option<&QuicTicketData>,
+        server_ticket_key: [u8; 32],
+        cert_der: &[u8],
+        key_der: &[u8],
+        pin: [u8; 32],
+    ) -> Self {
+        let mut server_tls = TlsServerConfig::new(cert_der, key_der).unwrap();
+        assert!(server_tls.alpn.push(b"h3"));
+        server_tls.ticket_key = server_ticket_key;
+        server_tls.accept_early_data = true;
+        let server_cfg = ServerConfig::new(server_tls, TransportConfig::default());
+        let server_ep = Endpoint::new(EndpointConfig::default(), Some(server_cfg), [0x11; 32], alloc());
+
+        let mut client_tls = TlsClientConfig::new();
+        assert!(client_tls.alpn.push(b"h3"));
+        let verifier: Arc<dyn CertVerifier + Send + Sync, SharedAlloc<'static>> =
+            Arc::new_in(PinVerifier { pin }, alloc());
+        let client_cfg = ClientConfig::new(client_tls, verifier, TransportConfig::default());
+        let mut client_ep = Endpoint::new(EndpointConfig::default(), None, [0x22; 32], alloc());
+
+        let (client_handle, client_conn) = client_ep
+            .connect(
+                Duration::ZERO,
+                client_cfg,
+                SERVER_ADDR,
+                "localhost",
+                ticket,
+                [0x33; 64],
+                NOW_UNIX_S,
+            )
+            .unwrap();
+
+        Self {
+            server_ep,
+            client_ep,
+            server_handle: None,
+            server_conn: None,
+            client_handle,
+            client_conn,
+            now: Duration::ZERO,
+            server_events: Vec::new_in(alloc()),
+            client_events: Vec::new_in(alloc()),
+        }
+    }
+
+    fn new() -> Self {
+        let (cert, key, pin) = make_test_identity(7);
+        Self::new_with_ticket(None, [0xaa; 32], &cert, &key, pin)
+    }
+
+    fn pump(&mut self) {
+        self.pump_with_drop(0);
+    }
+
+    fn pump_with_drop(&mut self, drop_every_n: usize) {
+        let mut pkt_counter = 0usize;
+        for _ in 0..256 {
+            let mut moved = false;
+
+            // Client -> Server
+            loop {
+                let mut buf = Vec::new_in(alloc());
+                let Some(tx) = self.client_conn.poll_transmit(self.now, 1, &mut buf) else {
+                    break;
+                };
+                buf.truncate(tx.size);
+                moved = true;
+                pkt_counter += 1;
+                if drop_every_n > 0 && pkt_counter.is_multiple_of(drop_every_n) {
+                    continue;
+                }
+                match self.server_ep.handle(self.now, CLIENT_ADDR, &buf) {
+                    Some(DatagramEvent::NewConnection(inc)) => {
+                        let mut resp = Vec::new_in(alloc());
+                        let (sh, sc) = self
+                            .server_ep
+                            .accept(inc, self.now, [0x44; 64], NOW_UNIX_S, &mut resp)
+                            .unwrap();
+                        self.server_handle = Some(sh);
+                        self.server_conn = Some(sc);
+                    }
+                    Some(DatagramEvent::ConnectionEvent(_h, ev)) => {
+                        if let Some(sc) = self.server_conn.as_mut() {
+                            sc.handle_event(ev);
+                        }
+                    }
+                    None => {}
+                }
+            }
+
+            // Pump server endpoint events (e.g. multi-packet PQ ClientHello 0-RTT nonce checks).
+            if let (Some(sh), Some(sc)) = (self.server_handle, self.server_conn.as_mut()) {
+                while let Some(ep_ev) = sc.poll_endpoint_events() {
+                    moved = true;
+                    if let Some(back) = self.server_ep.handle_event(sh, ep_ev) {
+                        sc.handle_event(back);
+                    }
+                }
+            }
+
+            // Server -> Client
+            if let Some(sc) = self.server_conn.as_mut() {
+                loop {
+                    let mut buf = Vec::new_in(alloc());
+                    let Some(tx) = sc.poll_transmit(self.now, 1, &mut buf) else {
+                        break;
+                    };
+                    buf.truncate(tx.size);
+                    moved = true;
+                    pkt_counter += 1;
+                    if drop_every_n > 0 && pkt_counter.is_multiple_of(drop_every_n) {
+                        continue;
+                    }
+                    if let Some(DatagramEvent::ConnectionEvent(_h, ev)) =
+                        self.client_ep.handle(self.now, SERVER_ADDR, &buf)
+                    {
+                        self.client_conn.handle_event(ev);
+                    }
+                }
+            }
+
+            while let Some(ep_ev) = self.client_conn.poll_endpoint_events() {
+                moved = true;
+                if let Some(back) = self.client_ep.handle_event(self.client_handle, ep_ev) {
+                    self.client_conn.handle_event(back);
+                }
+            }
+
+            while let Some(ev) = self.client_conn.poll() {
+                self.client_events.push(ev);
+            }
+            if let Some(sc) = self.server_conn.as_mut() {
+                while let Some(ev) = sc.poll() {
+                    self.server_events.push(ev);
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+
+    fn advance(&mut self, delta: Duration) {
+        self.now += delta;
+        self.client_conn.handle_timeout(self.now);
+        if let Some(sc) = self.server_conn.as_mut() {
+            sc.handle_timeout(self.now);
+        }
+        self.pump();
+    }
+}
+
+#[test]
+fn varint_roundtrip_all_widths() {
+    let cases = [
+        (0u64, 1usize),
+        (63, 1),
+        (64, 2),
+        (16_383, 2),
+        (16_384, 4),
+        (1_073_741_823, 4),
+        (1_073_741_824, 8),
+        (VARINT_MAX, 8),
+    ];
+    for (val, expected_len) in cases {
+        let vi = VarInt::from_u64(val).unwrap();
+        assert_eq!(vi.encoded_len(), expected_len);
+        let mut buf = [0u8; 8];
+        let written = vi.encode(&mut buf).unwrap();
+        assert_eq!(written, expected_len);
+        let (decoded, used) = VarInt::decode(&buf[..written]).unwrap();
+        assert_eq!(decoded.into_inner(), val);
+        assert_eq!(used, expected_len);
+    }
+    assert!(VarInt::from_u64(VARINT_MAX + 1).is_err());
+}
+
+#[test]
+fn transport_params_roundtrip() {
+    let cfg = TransportConfig::default();
+    let scid = crate::ConnectionId::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let orig = crate::ConnectionId::from_slice(&[9, 8, 7, 6, 5, 4, 3, 2]).unwrap();
+    let tp = TransportParams::from_config(&cfg, scid, Some(orig), 1200);
+    let mut buf = [0u8; 256];
+    let n = tp.encode(&mut buf).unwrap();
+    let decoded = TransportParams::decode(&buf[..n]).unwrap();
+    assert_eq!(decoded.orig_dcid, Some(orig));
+    assert_eq!(decoded.initial_scid, Some(scid));
+    assert_eq!(decoded.initial_max_data, cfg.initial_max_data);
+    assert_eq!(decoded.initial_max_streams_bidi, cfg.initial_max_streams_bidi);
+    assert_eq!(decoded.max_datagram_frame_size, cfg.max_datagram_frame_size);
+}
+
+#[test]
+fn loopback_handshake_streams_datagrams_and_close() {
+    let mut pair = LoopbackPair::new();
+    pair.pump();
+
+    assert!(!pair.client_conn.is_handshaking(), "client connected");
+    let server_conn = pair.server_conn.as_mut().expect("server accepted");
+    assert!(!server_conn.is_handshaking(), "server connected");
+
+    // 1. Bidirectional stream echo (multi-packet 8 KiB payload).
+    let sid = pair.client_conn.streams().open(Dir::Bi).expect("open bi stream");
+    let payload: std::vec::Vec<u8> = (0..8_192usize).map(|i| (i * 13 + 5) as u8).collect();
+    let mut off = 0;
+    while off < payload.len() {
+        off += pair.client_conn.send_stream(sid).write(&payload[off..]).unwrap();
+    }
+    pair.client_conn.send_stream(sid).finish().unwrap();
+    pair.pump();
+    pair.advance(Duration::from_millis(30));
+
+    let sc = pair.server_conn.as_mut().unwrap();
+    let accepted = sc.streams().accept(Dir::Bi).expect("server accepts stream");
+    assert_eq!(accepted, sid);
+
+    let mut received = std::vec::Vec::new();
+    let mut got_fin = false;
+    {
+        let mut rs = sc.recv_stream(accepted);
+        let mut chunks = rs.read(true).unwrap();
+        loop {
+            match chunks.next(4096) {
+                Ok(Some(c)) => received.extend_from_slice(&c.bytes),
+                Ok(None) => {
+                    got_fin = true;
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(e) => panic!("unexpected read error: {e:?}"),
+            }
+        }
+        let _ = chunks.finalize();
+    }
+    assert_eq!(received, payload);
+    assert!(got_fin);
+    assert!(
+        pair.client_events
+            .iter()
+            .any(|e| matches!(e, Event::Stream(StreamEvent::Finished { id }) if *id == sid)),
+        "client received StreamEvent::Finished after server ACK"
+    );
+
+    // 2. Unreliable RFC 9221 DATAGRAM frame.
+    pair.client_conn.datagrams().send(b"hello-webtransport-dgram").unwrap();
+    pair.pump();
+    let dgram = pair
+        .server_conn
+        .as_mut()
+        .unwrap()
+        .datagrams()
+        .pop_received()
+        .expect("datagram received");
+    assert_eq!(dgram.as_slice(), b"hello-webtransport-dgram");
+
+    // 3. Application CONNECTION_CLOSE.
+    pair.client_conn.close(pair.now, VarInt::from_u32(0x100), b"done");
+    pair.pump();
+    assert!(
+        pair.server_events.iter().any(|e| matches!(
+            e,
+            Event::ConnectionLost { reason: ConnectionError::ApplicationClosed(c) }
+            if c.error_code.into_inner() == 0x100 && c.reason.as_bytes() == b"done"
+        )),
+        "server observed application close"
+    );
+}
+
+#[test]
+fn zero_rtt_ticket_acceptance_and_fresh_server_refusal() {
+    let (cert, key, pin) = make_test_identity(11);
+    let ticket_key = [0xbb; 32];
+
+    // First connection obtains a session ticket.
+    let mut first = LoopbackPair::new_with_ticket(None, ticket_key, &cert, &key, pin);
+    first.pump();
+    let ticket = first
+        .client_events
+        .iter()
+        .find_map(|e| match e {
+            Event::Ticket(t) => Some(t.clone_ticket()),
+            _ => None,
+        })
+        .expect("server emitted NewSessionTicket");
+
+    // Second connection to SAME server key: 0-RTT accepted and early stream bytes arrive once!
+    let mut resumed = LoopbackPair::new_with_ticket(Some(&ticket), ticket_key, &cert, &key, pin);
+    assert!(resumed.client_conn.has_0rtt());
+    let early_sid = resumed.client_conn.streams().open(Dir::Bi).expect("0-RTT stream open");
+    resumed.client_conn.send_stream(early_sid).write(b"early-get").unwrap();
+    resumed.client_conn.send_stream(early_sid).finish().unwrap();
+    resumed.pump();
+    assert!(resumed.client_conn.accepted_0rtt(), "same server accepted 0-RTT");
+    assert!(resumed.server_conn.as_ref().unwrap().accepted_0rtt());
+    let sc = resumed.server_conn.as_mut().unwrap();
+    let got_sid = sc.streams().accept(Dir::Bi).expect("server accepted 0-RTT stream");
+    assert_eq!(got_sid, early_sid);
+    let mut early_buf = std::vec::Vec::new();
+    {
+        let mut rs = sc.recv_stream(got_sid);
+        let mut chunks = rs.read(true).unwrap();
+        while let Ok(Some(c)) = chunks.next(256) {
+            early_buf.extend_from_slice(&c.bytes);
+        }
+        let _ = chunks.finalize();
+    }
+    assert_eq!(early_buf, b"early-get");
+    assert!(sc.streams().accept(Dir::Bi).is_none(), "early stream delivered exactly once");
+
+    // Third connection to FRESH server with DIFFERENT ticket_key: 0-RTT refused cleanly & 1-RTT resend succeeds!
+    let mut refused = LoopbackPair::new_with_ticket(Some(&ticket), [0xcc; 32], &cert, &key, pin);
+    assert!(refused.client_conn.has_0rtt());
+    let early_sid2 = refused.client_conn.streams().open(Dir::Bi).expect("0-RTT stream open");
+    refused.client_conn.send_stream(early_sid2).write(b"early-get").unwrap();
+    refused.client_conn.send_stream(early_sid2).finish().unwrap();
+    refused.pump();
+    assert!(!refused.client_conn.is_handshaking());
+    assert!(!refused.client_conn.accepted_0rtt(), "fresh server refused 0-RTT");
+    assert!(!refused.server_conn.as_ref().unwrap().accepted_0rtt());
+    assert!(
+        refused.server_conn.as_mut().unwrap().streams().accept(Dir::Bi).is_none(),
+        "rejected 0-RTT data was not delivered"
+    );
+    // Client stream IDs rolled back cleanly to 0; resending on 1-RTT delivers exact bytes.
+    let retry_sid = refused.client_conn.streams().open(Dir::Bi).expect("1-RTT resend open");
+    assert_eq!(retry_sid, early_sid2);
+    refused.client_conn.send_stream(retry_sid).write(b"retry-1rtt").unwrap();
+    refused.client_conn.send_stream(retry_sid).finish().unwrap();
+    refused.pump();
+    let sc2 = refused.server_conn.as_mut().unwrap();
+    let got_sid2 = sc2.streams().accept(Dir::Bi).expect("server accepted 1-RTT resend stream");
+    let mut retry_buf = std::vec::Vec::new();
+    {
+        let mut rs = sc2.recv_stream(got_sid2);
+        let mut chunks = rs.read(true).unwrap();
+        while let Ok(Some(c)) = chunks.next(256) {
+            retry_buf.extend_from_slice(&c.bytes);
+        }
+        let _ = chunks.finalize();
+    }
+    assert_eq!(retry_buf, b"retry-1rtt");
+}
+
+#[test]
+fn loss_recovery_delivers_stream_under_packet_drops() {
+    let mut pair = LoopbackPair::new();
+    pair.pump();
+
+    let sid = pair.client_conn.streams().open(Dir::Uni).expect("open uni stream");
+    let data: std::vec::Vec<u8> = (0..12_000usize).map(|i| (i * 7) as u8).collect();
+    pair.client_conn.send_stream(sid).write(&data).unwrap();
+    pair.client_conn.send_stream(sid).finish().unwrap();
+
+    // Drop every 3rd packet initially, then advance timers to trigger loss/PTO recovery.
+    pair.pump_with_drop(3);
+    for _ in 0..8 {
+        pair.advance(Duration::from_millis(400));
+    }
+
+    let sc = pair.server_conn.as_mut().unwrap();
+    let accepted = sc.streams().accept(Dir::Uni).expect("server accepted uni stream");
+    let mut got = std::vec::Vec::new();
+    let mut fin = false;
+    {
+        let mut rs = sc.recv_stream(accepted);
+        let mut chunks = rs.read(true).unwrap();
+        loop {
+            match chunks.next(4096) {
+                Ok(Some(c)) => got.extend_from_slice(&c.bytes),
+                Ok(None) => {
+                    fin = true;
+                    break;
+                }
+                Err(ReadError::Blocked) => break,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let _ = chunks.finalize();
+    }
+    assert_eq!(got, data);
+    assert!(fin);
+}
+
+#[test]
+fn unused_alpn_import_check() {
+    let mut alpn = AlpnList::empty();
+    assert!(alpn.push(b"h3"));
+    assert_eq!(alpn.get(0), Some(b"h3".as_slice()));
+}

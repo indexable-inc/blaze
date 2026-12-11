@@ -251,7 +251,6 @@ debug = false
 incremental = false
 
 [patch.'crates-io']
-rustls = { path = "../vendor/rustls" }
 cef-dll-sys = { path = "../crates/harness/vendor/cef-dll-sys" }
 
 [workspace.dependencies]
@@ -335,6 +334,7 @@ blaze-term-api = { path = "../crates/blaze-term-api" }
 blaze-text = { path = "../crates/blaze-text" }
 blaze-text-size = { path = "../crates/blaze-text-size" }
 blaze-tiling = { path = "../crates/blaze-tiling" }
+blaze-tls = { path = "../crates/blaze-tls" }
 blaze-toml = { path = "../crates/blaze-toml" }
 blaze-trace = { path = "../crates/blaze-trace" }
 blaze-ui = { path = "../crates/blaze-ui" }
@@ -437,7 +437,6 @@ read-fonts = "=0.45.0"
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 rustc_apfloat = "0.2.3"
 rustc_lexer = { path = "../crates/rustc_lexer" }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "blaze-pqc"] }
 syn = "2.0.117"
 syntax = { path = "../crates/syntax", version = "0.0.0" }
 syntax-tree = { path = "../crates/syntax-tree", version = "0.0.0" }
