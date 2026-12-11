@@ -151,10 +151,13 @@ typedef enum MbVariantKind {
     MB_VAR_STRUCT
 } MbVariantKind;
 
+typedef struct MbExpr MbExpr;
+
 typedef struct MbFieldDecl {
     MbStr name;
     MbType *ty;
     MbSpan span;
+    MbExpr *default_expr;
 } MbFieldDecl;
 
 typedef struct MbVariantDecl {
@@ -231,7 +234,6 @@ struct MbPat {
     MbStr resolved_c_name;
 };
 
-typedef struct MbExpr MbExpr;
 typedef struct MbStmt MbStmt;
 
 typedef struct MbFieldInit {
@@ -314,6 +316,7 @@ typedef enum MbRtMethodKind {
     MB_RT_MEM_REPLACE,
     MB_RT_MEM_FORGET,
     MB_RT_MEM_DROP,
+    MB_RT_MEM_NEEDS_DROP,
     MB_RT_SLICE_AS_PTR,
     MB_RT_SLICE_AS_MUT_PTR,
     MB_RT_SLICE_IS_EMPTY,
@@ -457,7 +460,9 @@ typedef enum MbRtMethodKind {
     MB_RT_IPV4_FROM_BITS,
     MB_RT_IPV4_TO_BITS,
     MB_RT_LAYOUT_FROM_SIZE_ALIGN,
+    MB_RT_LAYOUT_FROM_SIZE_ALIGN_UNCHECKED,
     MB_RT_LAYOUT_NEW,
+    MB_RT_LAYOUT_FOR_VALUE_RAW,
     MB_RT_LAYOUT_SIZE,
     MB_RT_LAYOUT_ALIGN,
     MB_RT_LAYOUT_ALIGN_TO,
@@ -472,16 +477,19 @@ typedef enum MbRtMethodKind {
     MB_RT_CELL_NEW,
     MB_RT_CELL_GET,
     MB_RT_UNSAFE_CELL_GET,
+    MB_RT_UNSAFE_CELL_GET_MUT,
     MB_RT_CELL_SET,
     MB_RT_CELL_REPLACE,
     MB_RT_CELL_TAKE,
     MB_RT_NONNULL_NEW,
     MB_RT_NONNULL_DANGLING,
     MB_RT_NONNULL_AS_PTR,
+    MB_RT_NONNULL_LEN,
     MB_RT_MAYBEUNINIT_UNINIT,
     MB_RT_MAYBEUNINIT_NEW,
     MB_RT_MAYBEUNINIT_WRITE,
     MB_RT_MAYBEUNINIT_ASSUME_INIT,
+    MB_RT_MAYBEUNINIT_ASSUME_INIT_DROP,
     MB_RT_MAYBEUNINIT_AS_PTR,
     MB_RT_MAYBEUNINIT_AS_MUT_PTR,
     MB_RT_ATOMIC_NEW,
@@ -503,6 +511,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STRING_FROM_STR,
     MB_RT_STRING_EXTEND_ESCAPE,
     MB_RT_STRING_PUSH_CHAR,
+    MB_RT_STRING_PUSH_STR,
     MB_RT_STRING_FMT,
     MB_RT_TO_STRING,
     MB_RT_COW_STR_INTO_OWNED,
@@ -847,6 +856,7 @@ struct MbExpr {
     /* Struct / Array / Tuple literals */
     MbFieldInit *fields;
     size_t field_count;
+    bool has_default_rest;
     MbExpr *struct_base; /* `..base` in struct update syntax */
     MbExpr **elems;
     size_t elem_count;
@@ -1008,6 +1018,7 @@ struct MbItem {
     bool is_mut;        /* MB_ITEM_STATIC */
     bool is_const_fn;   /* MB_ITEM_FN */
     bool is_unsafe;     /* MB_ITEM_FN */
+    bool is_default;    /* MB_ITEM_FN or MB_ITEM_IMPL */
     MbStr name;         /* local name (or mangled name once concrete) */
     MbStr mod_prefix;   /* module C prefix e.g. "" or "math__" */
 
@@ -1018,12 +1029,17 @@ struct MbItem {
     size_t inst_type_arg_count;
 
     /* Struct / Union */
+    int32_t field_default_mod_id;
     MbFieldDecl *fields;
     size_t field_count;
     bool is_tuple_struct;
     bool is_unit_struct;
     bool is_dst_struct;
     bool is_union;
+
+    /* Resolved core::ops::Drop method for a concrete struct or enum. */
+    bool drop_needed;
+    struct MbItem *drop_method;
 
     /* Enum */
     MbVariantDecl *variants;

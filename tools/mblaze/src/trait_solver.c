@@ -1298,6 +1298,34 @@ int32_t mb_ts_add_inherent_impl(MbTraitSolver *s, const MbTsInherentImpl *impl) 
     return id;
 }
 
+static size_t mb_ts_pattern_specificity(const MbTraitSolver *s, MbTyId id) {
+    const MbTsType *ty = mb_ts_get_type(s, id);
+    size_t score;
+    size_t i;
+    if (ty == NULL || ty->kind == MB_TS_TY_PARAM || ty->kind == MB_TS_TY_CONST_PARAM ||
+        ty->kind == MB_TS_TY_VAR) { return 0u; }
+    score = 1u;
+    if (ty->kind == MB_TS_TY_REF || ty->kind == MB_TS_TY_RAW_PTR || ty->kind == MB_TS_TY_SLICE ||
+        ty->kind == MB_TS_TY_ARRAY || ty->kind == MB_TS_TY_FN_PTR || ty->kind == MB_TS_TY_PROJ) {
+        score += mb_ts_pattern_specificity(s, ty->inner);
+    }
+    if (ty->kind == MB_TS_TY_ARRAY) { score += mb_ts_pattern_specificity(s, ty->array_len); }
+    for (i = 0u; i < ty->arg_count; i += 1u) {
+        score += mb_ts_pattern_specificity(s, ty->args[i]);
+    }
+    return score;
+}
+
+static int mb_ts_impl_priority(const MbTsTraitImpl *a, bool a_default,
+                               const MbTsTraitImpl *b, bool b_default) {
+    a_default = a_default || a->is_default;
+    b_default = b_default || b->is_default;
+    if (a_default != b_default) { return a_default ? -1 : 1; }
+    if (!a_default) { return 0; }
+    if (a->specificity == b->specificity) { return 0; }
+    return a->specificity > b->specificity ? 1 : -1;
+}
+
 int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     MbTsTraitImpl copy;
     const MbTsType *target;
@@ -1314,6 +1342,11 @@ int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl) {
     copy.target_ty = impl->target_ty;
     target = mb_ts_get_type(s, impl->target_ty);
     copy.is_blanket = impl->is_blanket || (target != NULL && target->kind == MB_TS_TY_PARAM);
+    copy.is_default = impl->is_default;
+    copy.specificity = mb_ts_pattern_specificity(s, copy.target_ty);
+    for (size_t i = 0u; i < copy.trait_arg_count; i += 1u) {
+        copy.specificity += mb_ts_pattern_specificity(s, copy.trait_args[i]);
+    }
     copy.where_preds = mb_ts_dup_where_preds(s->arena, impl->where_preds, impl->where_count);
     copy.where_count = impl->where_count;
     copy.assocs = mb_ts_dup_assocs(s->arena, impl->assocs, impl->assoc_count);
@@ -2003,8 +2036,14 @@ MbSolveStatus mb_solve_obligation(
         mb_ts_rollback(s, snap);
 
         if (cs == MB_SOLVE_OK) {
-            match_count += 1u;
-            winning_impl_idx = i;
+            int priority = match_count == 0u ? 1 :
+                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_impl_idx], false);
+            if (priority > 0) {
+                match_count = 1u;
+                winning_impl_idx = i;
+            } else if (priority == 0) {
+                match_count += 1u;
+            }
         } else if (cs == MB_SOLVE_AMBIGUOUS) {
             ambiguous_count += 1u;
         } else if (cs == MB_SOLVE_CYCLE) {
@@ -2306,8 +2345,14 @@ MbSolveStatus mb_project_assoc(
         }
         mb_ts_rollback(s, snap);
         if (ok) {
-            match_count += 1u;
-            winning_idx = i;
+            int priority = match_count == 0u ? 1 :
+                mb_ts_impl_priority(&s->trait_impls[i], false, &s->trait_impls[winning_idx], false);
+            if (priority > 0) {
+                match_count = 1u;
+                winning_idx = i;
+            } else if (priority == 0) {
+                match_count += 1u;
+            }
             winner_is_assumption = true;
         }
     }
@@ -3052,6 +3097,17 @@ MbMethodStatus mb_resolve_method_call(
                     mb_ts_rollback(s, snap);
 
                     if (ps == MB_SOLVE_OK) {
+                        if (match_count > 0u && !winner.from_assumption) {
+                            const MbTsTraitImpl *prev = &s->trait_impls[winner.impl_or_assumption_idx];
+                            if (mb_str_eq(imp->trait_name, prev->trait_name)) {
+                                bool prev_default = winner.method_from_trait_def ||
+                                                    prev->methods[winner.method_idx].is_default;
+                                int priority = mb_ts_impl_priority(imp, from_trait_def || meth->is_default,
+                                                                   prev, prev_default);
+                                if (priority < 0) { continue; }
+                                if (priority > 0 && match_count == 1u) { match_count = 0u; }
+                            }
+                        }
                         match_count += 1u;
                         winner.from_assumption = false;
                         winner.impl_or_assumption_idx = j;

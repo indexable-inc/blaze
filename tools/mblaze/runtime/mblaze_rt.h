@@ -184,7 +184,12 @@ static inline bool mb_fmt_string_sink(void *ctx, const char *ptr, size_t len) {
     return true;
 }
 
+static inline void MbString__push_str(MbString *self, MbStrSlice src) {
+    MbString__append(self, src.ptr, src.len);
+}
+
 static inline void MbString__push_char(MbString *self, uint32_t ch) {
+
     uint8_t bytes[4];
     size_t len = mb_char_encode_utf8(ch, bytes);
     if (len == 0u) { mblaze_panic("String::push: invalid char"); }
@@ -394,6 +399,8 @@ typedef struct MbSliceConst_u32 { const uint32_t *ptr; size_t len; } MbSliceCons
 
 typedef struct MbSlice_u64 { uint64_t *ptr; size_t len; } MbSlice_u64;
 typedef struct MbSliceConst_u64 { const uint64_t *ptr; size_t len; } MbSliceConst_u64;
+typedef struct MbSlice_u128 { MbU128 *ptr; size_t len; } MbSlice_u128;
+typedef struct MbSliceConst_u128 { const MbU128 *ptr; size_t len; } MbSliceConst_u128;
 
 typedef struct MbSlice_usize { size_t *ptr; size_t len; } MbSlice_usize;
 typedef struct MbSliceConst_usize { const size_t *ptr; size_t len; } MbSliceConst_usize;
@@ -409,6 +416,8 @@ typedef struct MbSliceConst_i32 { const int32_t *ptr; size_t len; } MbSliceConst
 
 typedef struct MbSlice_i64 { int64_t *ptr; size_t len; } MbSlice_i64;
 typedef struct MbSliceConst_i64 { const int64_t *ptr; size_t len; } MbSliceConst_i64;
+typedef struct MbSlice_i128 { MbI128 *ptr; size_t len; } MbSlice_i128;
+typedef struct MbSliceConst_i128 { const MbI128 *ptr; size_t len; } MbSliceConst_i128;
 
 typedef struct MbSlice_isize { ptrdiff_t *ptr; size_t len; } MbSlice_isize;
 typedef struct MbSliceConst_isize { const ptrdiff_t *ptr; size_t len; } MbSliceConst_isize;

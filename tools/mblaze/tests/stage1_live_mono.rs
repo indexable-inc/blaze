@@ -5,8 +5,9 @@
 //! `blaze-ids`, `blaze-id`, and `blaze-code` are monomorphized, linked with 0
 //! symbol collisions, and executed live under ASan + UBSan.
 
+use alloc::alloc::Global;
 use blaze_code::datum::{Datum, DatumView, Place};
-use blaze_hash::{KeyHash, SipKey};
+use blaze_hash::{FixedState, KeyHash, Map, MapOpts, SipKey};
 use blaze_hash::cap::{Map as CapMap, Set as CapSet};
 use blaze_own::Alloc;
 use blaze_own::cap::{Box as CapBox, Vec as CapVec};
@@ -24,9 +25,7 @@ impl KeyHash<u64> for SipU64 {
 
 /// Exercise `blaze_own::cap::Vec<u64>` (dynamic growth across multiple reallocs)
 /// and `blaze_own::cap::Box<u64>` backed by a caller-provided `Alloc`.
-/// Uses `drop_in_bump()` so the caller's tracked arena reclaims every slab
-/// cleanly (note: `CapVec::free` / `CapBox::free` rely on `core::mem::DropGuard`
-/// scope-exit cleanup — tracked in `45_repro_drop_guard_leak.rs`).
+/// Frees both owners through their DropGuard cleanup.
 pub fn exercise_own_cap_vec_box() -> u64 using alloc: Alloc<'_> {
     let mut v: CapVec<u64> = CapVec::new();
     let mut i: u64 = 0;
@@ -35,7 +34,7 @@ pub fn exercise_own_cap_vec_box() -> u64 using alloc: Alloc<'_> {
         i += 1;
     }
     if v.len() != 64 {
-        v.drop_in_bump();
+        v.free();
         return 1;
     }
     let mut sum: u64 = 0;
@@ -46,8 +45,8 @@ pub fn exercise_own_cap_vec_box() -> u64 using alloc: Alloc<'_> {
     }
     let boxed: CapBox<u64> = CapBox::new(sum);
     let out: u64 = *boxed;
-    boxed.drop_in_bump();
-    v.drop_in_bump();
+    boxed.free();
+    v.free();
     out
 }
 
@@ -150,24 +149,23 @@ pub fn exercise_swiss_ctrl8_probe(seed: u64) -> u64 {
     sum
 }
 
-/// Exercise real heap-allocating SwissTable (`blaze_hash::cap::Map<u64, u64, SipU64>`):
+/// Exercise real heap-allocating SwissTable (`blaze_hash::cap::Map<u64, u64, FixedState>`):
 /// insert 200 entries across multiple table doublings/rehashes, verify every lookup,
 /// overwrite 100 entries, delete 67 entries (tombstones), insert 100 more forcing
 /// rehash over tombstones, and verify all 300 keys (returns 233 on success).
 pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
-    let hasher = SipU64(SipKey::new(0x0706050403020100, 0x0f0e0d0c0b0a0908));
-    let mut m: CapMap<u64, u64, SipU64> = CapMap::with_hasher(hasher);
+    let mut m: CapMap<u64, u64, FixedState> = CapMap::with_hasher(FixedState);
 
     let mut i: u64 = 0;
     while i < 200 {
         if m.insert(i, i * 10 + 7).is_some() {
-            m.drop_in_bump();
+            m.free();
             return 1;
         }
         i += 1;
     }
     if m.len() != 200 {
-        m.drop_in_bump();
+        m.free();
         return 2;
     }
     i = 0;
@@ -175,7 +173,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
         match m.get(&i) {
             Some(v) if *v == i * 10 + 7 => {}
             _ => {
-                m.drop_in_bump();
+                m.free();
                 return 3;
             }
         }
@@ -188,7 +186,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
             match m.insert(i, i * 100 + 1) {
                 Some(old) if old == i * 10 + 7 => {}
                 _ => {
-                    m.drop_in_bump();
+                    m.free();
                     return 4;
                 }
             }
@@ -200,7 +198,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
     while i < 200 {
         if i % 3 == 0 {
             if m.remove(&i).is_none() {
-                m.drop_in_bump();
+                m.free();
                 return 5;
             }
         }
@@ -210,7 +208,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
     i = 200;
     while i < 300 {
         if m.insert(i, i * 10 + 7).is_some() {
-            m.drop_in_bump();
+            m.free();
             return 6;
         }
         i += 1;
@@ -220,7 +218,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
     while i < 300 {
         if i < 200 && i % 3 == 0 {
             if m.get(&i).is_some() {
-                m.drop_in_bump();
+                m.free();
                 return 7;
             }
         } else {
@@ -228,7 +226,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
             match m.get(&i) {
                 Some(v) if *v == want => {}
                 _ => {
-                    m.drop_in_bump();
+                    m.free();
                     return 8;
                 }
             }
@@ -236,7 +234,7 @@ pub fn exercise_swiss_cap_map() -> u64 using alloc: Alloc<'_> {
         i += 1;
     }
     let len = m.len() as u64;
-    m.drop_in_bump();
+    m.free();
     len
 }
 
@@ -248,19 +246,19 @@ pub fn exercise_swiss_cap_set() -> u64 using alloc: Alloc<'_> {
     let mut i: u64 = 0;
     while i < 120 {
         if !s.insert(i * 17) {
-            s.drop_in_bump();
+            s.free();
             return 1;
         }
         i += 1;
     }
     if s.insert(17) {
-        s.drop_in_bump();
+        s.free();
         return 2;
     }
     i = 0;
     while i < 60 {
         if !s.remove(&(i * 34)) {
-            s.drop_in_bump();
+            s.free();
             return 3;
         }
         i += 1;
@@ -270,13 +268,13 @@ pub fn exercise_swiss_cap_set() -> u64 using alloc: Alloc<'_> {
         let key = i * 17;
         let expected = !(i % 2 == 0 && (i / 2) < 60);
         if s.contains(&key) != expected {
-            s.drop_in_bump();
+            s.free();
             return 4;
         }
         i += 1;
     }
     let len = s.len() as u64;
-    s.drop_in_bump();
+    s.free();
     len
 }
 
@@ -319,4 +317,28 @@ pub fn exercise_code_datum_roundtrip() -> u64 using alloc: Alloc<'_> {
         Some(name) if name == "blaze_live_sym" => 42,
         _ => 7,
     }
+}
+
+/// Check owning types release their backing allocations on scope exit.
+pub fn exercise_owning_box_map() -> bool {
+    let boxed: blaze_own::Box<u64, Global> = blaze_own::Box::new_in(42u64, Global);
+    let mut map: Map<u64, u64, FixedState, Global> =
+        Map::new(MapOpts { hasher: FixedState, alloc: Global, capacity: None });
+    if *boxed != 42 || map.insert(7u64, *boxed).is_some() {
+        return false;
+    }
+    match map.get(&7u64) {
+        Some(value) if *value == 42 => {}
+        _ => return false,
+    }
+    match map.remove(&7u64) {
+        Some(42) => map.get(&7u64).is_none(),
+        _ => false,
+    }
+}
+
+pub fn exercise_sip_hash_one() -> bool {
+    let key = SipKey::new(0x0706050403020100, 0x0f0e0d0c0b0a0908);
+    let hash = key.hash_one(&42u64);
+    hash != 0 && hash == key.hash_one(&42u64)
 }

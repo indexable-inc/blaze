@@ -1940,6 +1940,7 @@ static MbExpr *parse_struct_lit_body(
 ) {
     MbVec fields;
     MbExpr *struct_base = NULL;
+    bool has_default_rest = false;
     MbExpr *e;
     if (!p_expect(p, MB_TOK_LBRACE)) {
         return NULL;
@@ -1955,7 +1956,8 @@ static MbExpr *parse_struct_lit_body(
             break;
         }
         if (p_eat(p, MB_TOK_DOTDOT)) {
-            if (!p_at(p, MB_TOK_RBRACE)) {
+            has_default_rest = p_at(p, MB_TOK_RBRACE) || p_at(p, MB_TOK_COMMA);
+            if (!has_default_rest) {
                 struct_base = parse_expr(p, 1, true);
                 if (struct_base == NULL) {
                     vec_free(&fields);
@@ -2000,6 +2002,7 @@ static MbExpr *parse_struct_lit_body(
     e->type_arg_count = type_arg_count;
     e->fields = (MbFieldInit *)vec_freeze(p->arena, &fields, 8u, &e->field_count);
     e->struct_base = struct_base;
+    e->has_default_rest = has_default_rest;
     return e;
 }
 
@@ -4077,8 +4080,8 @@ static MbItem *parse_struct(MbParser *p, bool is_pub) {
             }
             /* Optional default field value: `pub rounds: u32 = SPIN_ROUNDS,` */
             if (p_eat(p, MB_TOK_EQ)) {
-                MbExpr *def_e = parse_expr(p, 1, true);
-                if (def_e == NULL) {
+                fd.default_expr = parse_expr(p, 1, true);
+                if (fd.default_expr == NULL) {
                     vec_free(&fields);
                     return NULL;
                 }
@@ -4133,8 +4136,8 @@ static MbItem *parse_struct(MbParser *p, bool is_pub) {
             }
             /* Optional default field value: `pub rounds: u32 = SPIN_ROUNDS,` */
             if (p_eat(p, MB_TOK_EQ)) {
-                MbExpr *def_e = parse_expr(p, 1, true);
-                if (def_e == NULL) {
+                fd.default_expr = parse_expr(p, 1, true);
+                if (fd.default_expr == NULL) {
                     vec_free(&fields);
                     return NULL;
                 }
@@ -5060,9 +5063,8 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
         if (p_eat(p, MB_TOK_SEMI)) {
             continue;
         }
-        if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "default")) {
-            (void)p_advance(p);
-        }
+        bool m_default = p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "default");
+        if (m_default) { (void)p_advance(p); }
         m_const = p_eat(p, MB_TOK_KW_CONST);
         if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "async") &&
             (p_peek(p, 1u)->kind == MB_TOK_KW_FN || p_peek(p, 1u)->kind == MB_TOK_KW_UNSAFE)) {
@@ -5080,6 +5082,7 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
                 vec_free(&assoc_consts);
                 return NULL;
             }
+            m->is_default = m_default;
             if (!skip_test && !vec_push(&methods, &m)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
@@ -5574,6 +5577,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         bool skip_cfg_test = false;
         bool is_pub = false;
         bool is_const_fn = false;
+        bool is_default = false;
         bool is_unsafe = false;
         bool is_comptime = false;
         MbStr path_attr = mb_str_empty();
@@ -5590,6 +5594,12 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
         }
         if (!parse_vis(p, &is_pub)) {
             goto item_failed;
+        }
+
+        if (p_at(p, MB_TOK_IDENT) && mb_str_eq_cstr(p_cur(p)->text, "default") &&
+            (p_peek(p, 1u)->kind == MB_TOK_KW_IMPL || p_peek(p, 1u)->kind == MB_TOK_KW_UNSAFE)) {
+            (void)p_advance(p);
+            is_default = true;
         }
 
         if (p_at(p, MB_TOK_KW_CONST) &&
@@ -5715,6 +5725,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 goto item_failed;
             }
             it = parse_impl(p, is_unsafe);
+            if (it != NULL) { it->is_default = is_default; }
         } else if (p_at(p, MB_TOK_KW_MOD)) {
             it = parse_mod(p, is_pub, skip_cfg_test, path_attr);
         } else if (p_at(p, MB_TOK_KW_USE)) {

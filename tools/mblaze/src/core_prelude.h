@@ -243,6 +243,7 @@ typedef enum MbCoreTraitId {
     MB_CORE_TR_ORD,
     MB_CORE_TR_HASH,
     MB_CORE_TR_HASHER,
+    MB_CORE_TR_BUILD_HASHER,
     MB_CORE_TR_FROM,
     MB_CORE_TR_INTO,
     MB_CORE_TR_TRY_FROM,
@@ -316,6 +317,8 @@ typedef struct MbCoreTraitInfo {
     const char *primary_methods[MB_CORE_MAX_TRAIT_METHODS];
 } MbCoreTraitInfo;
 
+const char *mb_core_hash_source(void);
+const char *mb_core_allocator_source(void);
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path);
 const MbCoreTraitInfo *mb_core_trait_by_id(MbCoreTraitId id);
 size_t mb_core_trait_count(void);

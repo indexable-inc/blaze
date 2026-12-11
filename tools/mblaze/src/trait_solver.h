@@ -106,6 +106,7 @@ typedef struct MbTsMethodSig {
     MbTsWherePred *where_preds;
     size_t where_count;
     int32_t ast_fn_idx;
+    bool is_default;
 } MbTsMethodSig;
 
 /*
@@ -147,6 +148,8 @@ typedef struct MbTsTraitImpl {
     size_t trait_arg_count;
     MbTyId target_ty;
     bool is_blanket;
+    bool is_default;
+    size_t specificity;
     MbTsWherePred *where_preds;
     size_t where_count;
     MbTsAssocBinding *assocs;
