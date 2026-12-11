@@ -359,6 +359,12 @@ int main(int argc, char **argv) {
             }
             esrc_arena[esrc_len] = '\0';
             free(esrc);
+            {
+                MbStr ext_crate;
+                ext_crate.ptr = externs[ei].name;
+                ext_crate.len = externs[ei].name_len;
+                mb_macro_env_set_current_crate(&macro_env, ext_crate);
+            }
             mb_set_active_features(externs[ei].features, externs[ei].feature_count);
             if (!mb_lex_all(&arena, externs[ei].path, esrc_arena, esrc_len, &eraw, stderr)) {
                 goto cleanup;
@@ -381,6 +387,7 @@ int main(int argc, char **argv) {
             extern_mod_items[ei] = em_item;
         }
 
+        mb_macro_env_set_current_crate(&macro_env, mb_str_empty());
         mb_set_active_features(root_features, root_feature_count);
         if (!mb_lex_all(&arena, input_path, src, src_len, &raw_tokens, stderr)) {
             goto cleanup;
