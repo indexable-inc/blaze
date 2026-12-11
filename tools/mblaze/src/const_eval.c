@@ -171,6 +171,11 @@ void mb_const_env_free(MbConstEnv *env) {
     free(env->fns);
     free(env->type_defs);
     free(env->layouts);
+    free(env->const_idx.slots);
+    free(env->fn_idx.slots);
+    free(env->fn_next);
+    free(env->type_def_idx.slots);
+    free(env->layout_idx.slots);
     free(env->generic_frames);
     free(env->locals);
     free(env->monos);
@@ -949,9 +954,31 @@ static MbConstVal cval_deep_clone(MbArena *arena, const MbConstVal *v) {
     }
     out = *v;
     if (v->kind == MB_CVAL_ARRAY && v->v.arr.len > 0u) {
+        bool all_scalar = true;
         out.v.arr.elems = (MbConstVal *)mb_arena_alloc_array(arena, v->v.arr.len, sizeof(MbConstVal), 8u);
-        for (i = 0u; i < v->v.arr.len; i += 1u) {
-            out.v.arr.elems[i] = cval_deep_clone(arena, &v->v.arr.elems[i]);
+        for (i = 0u; i < v->v.arr.len && all_scalar; i += 1u) {
+            switch (v->v.arr.elems[i].kind) {
+                case MB_CVAL_UNIT:
+                case MB_CVAL_BOOL:
+                case MB_CVAL_I64:
+                case MB_CVAL_U64:
+                case MB_CVAL_I128:
+                case MB_CVAL_U128:
+                case MB_CVAL_CHAR:
+                case MB_CVAL_STR:
+                case MB_CVAL_BYTES:
+                    break;
+                default:
+                    all_scalar = false;
+                    break;
+            }
+        }
+        if (all_scalar) {
+            memcpy(out.v.arr.elems, v->v.arr.elems, v->v.arr.len * sizeof(MbConstVal));
+        } else {
+            for (i = 0u; i < v->v.arr.len; i += 1u) {
+                out.v.arr.elems[i] = cval_deep_clone(arena, &v->v.arr.elems[i]);
+            }
         }
     } else if (v->kind == MB_CVAL_STRUCT && v->v.st.field_count > 0u) {
         out.v.st.fields = (MbConstField *)mb_arena_alloc_array(
@@ -1388,14 +1415,88 @@ void mb_cval_format_into(MbStrBuf *sb, const MbConstVal *v) {
  * Registration & lookup helpers
  * ========================================================================= */
 
-static MbConstItemRec *find_const_rec(MbConstEnv *env, MbStr name) {
+struct MbConstIndexSlot {
+    MbStr owner;
+    MbStr name;
+    uint64_t hash;
+    uint32_t index;
+};
+
+static uint64_t index_hash_bytes(uint64_t hash, MbStr str) {
     size_t i;
-    for (i = env->const_count; i > 0u; i -= 1u) {
-        if (mb_str_eq(env->consts[i - 1u].name, name)) {
-            return &env->consts[i - 1u];
+    for (i = 0u; i < str.len; i += 1u) {
+        unsigned char ch = str.ptr != NULL ? (unsigned char)str.ptr[i] : 0u;
+        hash = (hash ^ ch) * UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+static uint64_t index_hash(MbStr owner, MbStr name) {
+    uint64_t hash = index_hash_bytes(UINT64_C(14695981039346656037), owner);
+    /* Feed a separator byte between the two key components. */
+    return index_hash_bytes(hash * UINT64_C(1099511628211), name);
+}
+
+static MbConstIndexSlot *index_slot(const MbConstIndex *table, MbStr owner, MbStr name, uint64_t hash) {
+    size_t mask = table->cap - 1u;
+    size_t i = (size_t)hash & mask;
+    while (table->slots[i].name.len != 0u) {
+        MbConstIndexSlot *slot = &table->slots[i];
+        if (slot->hash == hash && mb_str_eq(slot->name, name) && mb_str_eq(slot->owner, owner)) {
+            return slot;
+        }
+        i = (i + 1u) & mask;
+    }
+    return &table->slots[i];
+}
+
+static uint32_t index_find(const MbConstIndex *table, MbStr owner, MbStr name) {
+    const MbConstIndexSlot *slot;
+    if (table->cap == 0u) {
+        return UINT32_MAX;
+    }
+    slot = index_slot(table, owner, name, index_hash(owner, name));
+    return slot->name.len != 0u ? slot->index : UINT32_MAX;
+}
+
+static void index_set(MbConstIndex *table, MbStr owner, MbStr name, size_t index) {
+    uint64_t hash = index_hash(owner, name);
+    MbConstIndexSlot *slot = NULL;
+    if (index >= UINT32_MAX) {
+        mb_ce_oom("const index capacity");
+    }
+    if (table->cap != 0u) {
+        slot = index_slot(table, owner, name, hash);
+        if (slot->name.len != 0u) {
+            slot->index = (uint32_t)index;
+            return;
         }
     }
-    return NULL;
+    if (table->count == table->cap / 2u) {
+        MbConstIndex old = *table;
+        size_t i;
+        if (old.cap > SIZE_MAX / 2u) {
+            mb_ce_oom("const index capacity");
+        }
+        table->cap = old.cap == 0u ? 32u : old.cap * 2u;
+        table->slots = mb_ce_realloc(NULL, table->cap, sizeof(*table->slots), "const index");
+        memset(table->slots, 0, table->cap * sizeof(*table->slots));
+        for (i = 0u; i < old.cap; i += 1u) {
+            MbConstIndexSlot entry = old.slots[i];
+            if (entry.name.len != 0u) {
+                *index_slot(table, entry.owner, entry.name, entry.hash) = entry;
+            }
+        }
+        free(old.slots);
+        slot = index_slot(table, owner, name, hash);
+    }
+    *slot = (MbConstIndexSlot){ owner, name, hash, (uint32_t)index };
+    table->count += 1u;
+}
+
+static MbConstItemRec *find_const_rec(MbConstEnv *env, MbStr name) {
+    uint32_t index = index_find(&env->const_idx, mb_str_empty(), name);
+    return index == UINT32_MAX ? NULL : &env->consts[index];
 }
 
 /* A scope includes its final separator, so it can be prepended directly. */
@@ -1431,10 +1532,34 @@ static MbStr join_name(MbArena *arena, MbStr prefix, const char *separator, MbSt
     return result;
 }
 
+enum { CE_JOIN_BUF_SIZE = 512 };
+
+static MbStr join_probe(MbArena *arena, char buf[CE_JOIN_BUF_SIZE],
+                        MbStr prefix, const char *separator, MbStr name) {
+    size_t sep_len = prefix.len != 0u ? strlen(separator) : 0u;
+    size_t len;
+    char *dst;
+    if (prefix.len > SIZE_MAX - sep_len || name.len >= SIZE_MAX - prefix.len - sep_len) {
+        mb_ce_oom("scoped name");
+    }
+    len = prefix.len + sep_len + name.len;
+    dst = len < CE_JOIN_BUF_SIZE ? buf : mb_arena_alloc(arena, len + 1u, 1u);
+    if (prefix.len != 0u) {
+        memcpy(dst, prefix.ptr, prefix.len);
+        memcpy(dst + prefix.len, separator, sep_len);
+    }
+    if (name.len != 0u) {
+        memcpy(dst + prefix.len + sep_len, name.ptr, name.len);
+    }
+    dst[len] = '\0';
+    return (MbStr){ dst, len };
+}
+
 static MbConstItemRec *find_scoped_const_rec(MbConstEnv *env, MbStr name, bool bare) {
     MbStr scope;
     for (scope = env->cur_scope_prefix; scope.len > 0u; scope = parent_scope_prefix(scope)) {
-        MbConstItemRec *rec = find_const_rec(env, join_name(env->arena, scope, "", name));
+        char buf[CE_JOIN_BUF_SIZE];
+        MbConstItemRec *rec = find_const_rec(env, join_probe(env->arena, buf, scope, "", name));
         if (rec != NULL) {
             return rec;
         }
@@ -1459,6 +1584,8 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
     MbStr tail;
     MbStr joined;
     MbStr dunder;
+    char joined_buf[CE_JOIN_BUF_SIZE];
+    char dunder_buf[CE_JOIN_BUF_SIZE];
     if (expr == NULL || (expr->kind != MB_EXPR_IDENT && expr->kind != MB_EXPR_PATH)) {
         return NULL;
     }
@@ -1485,8 +1612,8 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
         }
         head = env->cur_impl_type;
     }
-    joined = join_name(env->arena, head, "::", tail);
-    dunder = join_name(env->arena, head, "__", tail);
+    joined = join_probe(env->arena, joined_buf, head, "::", tail);
+    dunder = join_probe(env->arena, dunder_buf, head, "__", tail);
     rec = find_scoped_const_rec(env, dunder, false);
     if (rec == NULL) {
         rec = find_scoped_const_rec(env, joined, false);
@@ -1525,57 +1652,72 @@ static MbStr fn_definition_scope(const MbConstFnRec *rec) {
     return scope;
 }
 
+/* The old backward scan visited the union of matching keys in reverse
+ * registration order. Advance every cursor at the selected index. */
+static const MbConstFnRec *next_fn_match(const MbConstEnv *env, uint32_t *heads, size_t count) {
+    uint32_t newest = UINT32_MAX;
+    size_t i;
+    for (i = 0u; i < count; i += 1u) {
+        if (heads[i] != UINT32_MAX && (newest == UINT32_MAX || heads[i] > newest)) {
+            newest = heads[i];
+        }
+    }
+    if (newest == UINT32_MAX) {
+        return NULL;
+    }
+    for (i = 0u; i < count; i += 1u) {
+        if (heads[i] == newest) {
+            heads[i] = env->fn_next[newest];
+        }
+    }
+    return &env->fns[newest];
+}
+
 static const MbConstFnRec *find_fn_rec_scoped(MbConstEnv *env, MbStr owner_type, MbStr name, size_t arg_count) {
     MbStr scope;
+    MbStr empty = mb_str_empty();
     const MbConstFnRec *best = NULL;
+    const MbConstFnRec *rec;
     unsigned best_rank = 0u;
-    size_t i;
-    MbStr qualified = owner_type.len > 0u ? join_name(env->arena, owner_type, "__", name) : name;
+    uint32_t heads[3];
+    char qualified_buf[CE_JOIN_BUF_SIZE];
+    MbStr qualified = owner_type.len > 0u ?
+        join_probe(env->arena, qualified_buf, owner_type, "__", name) : name;
     for (scope = env->cur_scope_prefix; scope.len > 0u; scope = parent_scope_prefix(scope)) {
-        MbStr scoped_name = join_name(env->arena, scope, "", name);
-        MbStr scoped_owner = join_name(env->arena, scope, "", owner_type);
-        MbStr scoped_qualified = join_name(env->arena, scope, "", qualified);
+        char buf[CE_JOIN_BUF_SIZE];
         const MbConstFnRec *any = NULL;
-        for (i = env->fn_count; i > 0u; i -= 1u) {
-            const MbConstFnRec *rec = &env->fns[i - 1u];
-            if ((mb_str_eq(rec->owner_type, owner_type) && mb_str_eq(rec->name, scoped_name)) ||
-                (owner_type.len > 0u && mb_str_eq(rec->owner_type, scoped_owner) && mb_str_eq(rec->name, name)) ||
-                (rec->owner_type.len == 0u && mb_str_eq(rec->name, scoped_qualified))) {
-                if (rec->fn_item->is_const_fn && fn_exact_arity(rec->fn_item, arg_count)) {
-                    return rec;
-                }
-                if (any == NULL) {
-                    any = rec;
-                }
+        heads[0] = index_find(&env->fn_idx, owner_type, join_probe(env->arena, buf, scope, "", name));
+        heads[1] = owner_type.len > 0u ?
+            index_find(&env->fn_idx, join_probe(env->arena, buf, scope, "", owner_type), name) : UINT32_MAX;
+        heads[2] = index_find(&env->fn_idx, empty, join_probe(env->arena, buf, scope, "", qualified));
+        while ((rec = next_fn_match(env, heads, 3u)) != NULL) {
+            if (rec->fn_item->is_const_fn && fn_exact_arity(rec->fn_item, arg_count)) {
+                return rec;
+            }
+            if (any == NULL) {
+                any = rec;
             }
         }
         if (any != NULL) {
             return any;
         }
     }
-    for (i = env->fn_count; i > 0u; i -= 1u) {
-        const MbConstFnRec *rec = &env->fns[i - 1u];
-        if ((mb_str_eq(rec->owner_type, owner_type) && mb_str_eq(rec->name, name)) ||
-            (rec->owner_type.len == 0u && mb_str_eq(rec->name, qualified))) {
-            unsigned rank = (rec->fn_item->is_const_fn ? 2u : 0u) +
-                            (fn_exact_arity(rec->fn_item, arg_count) ? 1u : 0u);
-            if (best == NULL || rank > best_rank) {
-                best = rec;
-                best_rank = rank;
-            }
+    heads[0] = index_find(&env->fn_idx, owner_type, name);
+    heads[1] = index_find(&env->fn_idx, empty, qualified);
+    while ((rec = next_fn_match(env, heads, 2u)) != NULL) {
+        unsigned rank = (rec->fn_item->is_const_fn ? 2u : 0u) +
+                        (fn_exact_arity(rec->fn_item, arg_count) ? 1u : 0u);
+        if (best == NULL || rank > best_rank) {
+            best = rec;
+            best_rank = rank;
         }
     }
     return best;
 }
 
 static const MbItem *find_type_def(const MbConstEnv *env, MbStr name) {
-    size_t i;
-    for (i = env->type_def_count; i > 0u; i -= 1u) {
-        if (mb_str_eq(env->type_defs[i - 1u].name, name)) {
-            return env->type_defs[i - 1u].item;
-        }
-    }
-    return NULL;
+    uint32_t index = index_find(&env->type_def_idx, mb_str_empty(), name);
+    return index == UINT32_MAX ? NULL : env->type_defs[index].item;
 }
 
 static const MbItem *find_scoped_type_def(MbConstEnv *env, MbStr name) {
@@ -1583,19 +1725,15 @@ static const MbItem *find_scoped_type_def(MbConstEnv *env, MbStr name) {
     MbStr scope;
     for (scope = env->cur_scope_prefix; item == NULL && scope.len > 0u;
          scope = parent_scope_prefix(scope)) {
-        item = find_type_def(env, join_name(env->arena, scope, "", name));
+        char buf[CE_JOIN_BUF_SIZE];
+        item = find_type_def(env, join_probe(env->arena, buf, scope, "", name));
     }
     return item;
 }
 
 static const MbTypeLayout *find_layout(const MbConstEnv *env, MbStr name) {
-    size_t i;
-    for (i = env->layout_count; i > 0u; i -= 1u) {
-        if (mb_str_eq(env->layouts[i - 1u].type_name, name)) {
-            return &env->layouts[i - 1u];
-        }
-    }
-    return NULL;
+    uint32_t index = index_find(&env->layout_idx, mb_str_empty(), name);
+    return index == UINT32_MAX ? NULL : &env->layouts[index];
 }
 
 static const MbType *lookup_type_param(const MbConstEnv *env, MbStr name) {
@@ -1693,6 +1831,7 @@ bool mb_const_env_register_const(
     env->consts[env->const_count].expr = expr;
     env->consts[env->const_count].val = mb_cval_unit();
     env->consts[env->const_count].state = MB_CEVAL_UNVISITED;
+    index_set(&env->const_idx, mb_str_empty(), env->consts[env->const_count].name, env->const_count);
     env->const_count += 1u;
     return true;
 }
@@ -1714,27 +1853,36 @@ bool mb_const_env_register_method(
     MbStr method_name,
     const MbItem *fn_item
 ) {
-    size_t i;
+    uint32_t head;
+    uint32_t i;
     if (env == NULL || method_name.len == 0u || fn_item == NULL) {
         return false;
     }
-    for (i = 0u; i < env->fn_count; i += 1u) {
-        if (mb_str_eq(env->fns[i].owner_type, owner_type) &&
-            mb_str_eq(env->fns[i].name, method_name) && env->fns[i].fn_item == fn_item) {
+    head = index_find(&env->fn_idx, owner_type, method_name);
+    for (i = head; i != UINT32_MAX; i = env->fn_next[i]) {
+        if (env->fns[i].fn_item == fn_item) {
             return true;
         }
     }
     if (env->fn_count == env->fn_cap) {
         size_t next_cap = (env->fn_cap == 0u) ? 32u : (env->fn_cap * 2u);
+        size_t j;
         env->fns = (MbConstFnRec *)mb_ce_realloc(
             env->fns, next_cap, sizeof(MbConstFnRec), "fns"
         );
+        env->fn_next = mb_ce_realloc(env->fn_next, next_cap, sizeof(*env->fn_next), "fn_next");
+        for (j = env->fn_cap; j < next_cap; j += 1u) {
+            env->fn_next[j] = UINT32_MAX;
+        }
         env->fn_cap = next_cap;
     }
     env->fns[env->fn_count].name = mb_arena_copy_str(env->arena, method_name);
     env->fns[env->fn_count].owner_type =
         (owner_type.len > 0u) ? mb_arena_copy_str(env->arena, owner_type) : mb_str_empty();
     env->fns[env->fn_count].fn_item = fn_item;
+    env->fn_next[env->fn_count] = head;
+    index_set(&env->fn_idx, env->fns[env->fn_count].owner_type,
+              env->fns[env->fn_count].name, env->fn_count);
     env->fn_count += 1u;
     return true;
 }
@@ -1744,15 +1892,14 @@ bool mb_const_env_register_fn(MbConstEnv *env, MbStr name, const MbItem *fn_item
 }
 
 static void register_type_def(MbConstEnv *env, MbStr name, const MbItem *item) {
-    size_t i;
+    uint32_t index;
     if (env == NULL || name.len == 0u || item == NULL) {
         return;
     }
-    for (i = 0u; i < env->type_def_count; i += 1u) {
-        if (mb_str_eq(env->type_defs[i].name, name)) {
-            env->type_defs[i].item = item;
-            return;
-        }
+    index = index_find(&env->type_def_idx, mb_str_empty(), name);
+    if (index != UINT32_MAX) {
+        env->type_defs[index].item = item;
+        return;
     }
     if (env->type_def_count == env->type_def_cap) {
         size_t next_cap = (env->type_def_cap == 0u) ? 32u : (env->type_def_cap * 2u);
@@ -1763,11 +1910,14 @@ static void register_type_def(MbConstEnv *env, MbStr name, const MbItem *item) {
     }
     env->type_defs[env->type_def_count].name = mb_arena_copy_str(env->arena, name);
     env->type_defs[env->type_def_count].item = item;
+    index_set(&env->type_def_idx, mb_str_empty(), env->type_defs[env->type_def_count].name,
+              env->type_def_count);
     env->type_def_count += 1u;
 }
 
 bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
     MbTypeLayout copy;
+    uint32_t index;
     size_t i;
     if (env == NULL || layout == NULL || layout->type_name.len == 0u) {
         return false;
@@ -1786,11 +1936,10 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
             copy.fields[i].name = mb_arena_copy_str(env->arena, layout->fields[i].name);
         }
     }
-    for (i = 0u; i < env->layout_count; i += 1u) {
-        if (mb_str_eq(env->layouts[i].type_name, copy.type_name)) {
-            env->layouts[i] = copy;
-            return true;
-        }
+    index = index_find(&env->layout_idx, mb_str_empty(), copy.type_name);
+    if (index != UINT32_MAX) {
+        env->layouts[index] = copy;
+        return true;
     }
     if (env->layout_count == env->layout_cap) {
         size_t next_cap = (env->layout_cap == 0u) ? 32u : (env->layout_cap * 2u);
@@ -1800,6 +1949,7 @@ bool mb_const_env_register_layout(MbConstEnv *env, const MbTypeLayout *layout) {
         env->layout_cap = next_cap;
     }
     env->layouts[env->layout_count] = copy;
+    index_set(&env->layout_idx, mb_str_empty(), copy.type_name, env->layout_count);
     env->layout_count += 1u;
     return true;
 }
@@ -5188,6 +5338,74 @@ static bool eval_const_initializer_len(
     return ok;
 }
 
+/* Match identifier evaluation's local and const-parameter shadowing. */
+static MbConstVal *peek_ident_array(MbConstEnv *env, const MbExpr *expr) {
+    MbConstLocal *local;
+    MbConstItemRec *rec;
+    MbConstVal *value;
+    if (expr == NULL || expr->kind != MB_EXPR_IDENT) {
+        return NULL;
+    }
+    local = lookup_local(env, expr->name);
+    if (local != NULL) {
+        value = local->is_init ? &local->val : NULL;
+    } else {
+        if (lookup_const_param(env, expr->name, NULL)) {
+            return NULL;
+        }
+        rec = find_expr_const_rec(env, expr);
+        if (rec == NULL || rec->state != MB_CEVAL_DONE ||
+            lookup_const_param(env, rec->name, NULL)) {
+            return NULL;
+        }
+        value = &rec->val;
+    }
+    value = cval_auto_deref(env, value);
+    return value != NULL && value->kind == MB_CVAL_ARRAY ? value : NULL;
+}
+
+/* A lazy const can execute code. Borrow only across expressions that
+ * cannot execute user code or write through an alias. */
+static bool index_rhs_is_read_only(MbConstEnv *env, const MbExpr *expr, unsigned depth) {
+    MbBinOp compound_op;
+    MbConstItemRec *rec;
+    if (expr == NULL || depth == 0u) {
+        return false;
+    }
+    switch (expr->kind) {
+        case MB_EXPR_UNIT:
+        case MB_EXPR_INT:
+        case MB_EXPR_BOOL:
+        case MB_EXPR_CHAR:
+        case MB_EXPR_STR:
+        case MB_EXPR_BYTE_STR:
+            return true;
+        case MB_EXPR_IDENT:
+            if (lookup_local(env, expr->name) != NULL || lookup_const_param(env, expr->name, NULL)) {
+                return true;
+            }
+            rec = find_expr_const_rec(env, expr);
+            return rec != NULL && rec->state == MB_CEVAL_DONE;
+        case MB_EXPR_UNARY:
+            return expr->un_op != MB_UN_REF_MUT &&
+                   index_rhs_is_read_only(env, expr->lhs, depth - 1u);
+        case MB_EXPR_CAST:
+        case MB_EXPR_FIELD:
+        case MB_EXPR_TUPLE_INDEX:
+            return index_rhs_is_read_only(env, expr->lhs, depth - 1u);
+        case MB_EXPR_BINARY:
+            if (is_assign_binop(expr->bin_op, &compound_op)) {
+                return false;
+            }
+            /* fall through */
+        case MB_EXPR_INDEX:
+            return index_rhs_is_read_only(env, expr->lhs, depth - 1u) &&
+                   index_rhs_is_read_only(env, expr->rhs, depth - 1u);
+        default:
+            return false;
+    }
+}
+
 static bool eval_expr_flow(
     MbConstEnv *env,
     const MbExpr *expr,
@@ -5842,8 +6060,14 @@ static bool eval_expr_flow(
             if (live) {
                 target = mut_ref_target(env, recv_ref);
             } else {
-                if (env->last_err.kind != MB_CERR_NONE ||
-                    !eval_expr_flow(env, expr->lhs, MB_PRIM_NONE, &recv_value, flow)) {
+                MbConstVal *array = tentative && env->last_err.kind == MB_CERR_NONE &&
+                    (expr->rt_method < MB_RT_REFLECT_VARIANTS || expr->rt_method > MB_RT_REFLECT_FIELD_ID) ?
+                    peek_ident_array(env, expr->lhs) : NULL;
+                if (array != NULL) {
+                    receiver_ok = ce_tick(env, expr->lhs->span);
+                    recv_value = *array;
+                } else if (env->last_err.kind != MB_CERR_NONE ||
+                           !eval_expr_flow(env, expr->lhs, MB_PRIM_NONE, &recv_value, flow)) {
                     receiver_ok = false;
                 }
                 target = &recv_value;
@@ -6004,18 +6228,30 @@ static bool eval_expr_flow(
             MbConstVal idx_v;
             MbConstVal *target;
             uint64_t idx;
-            if (!eval_expr_flow(env, expr->lhs, MB_PRIM_NONE, &base, flow)) {
-                return false;
+            target = peek_ident_array(env, expr->lhs);
+            if (target != NULL && index_rhs_is_read_only(env, expr->rhs, 64u)) {
+                if (!ce_tick(env, expr->lhs->span)) {
+                    return false;
+                }
+                if (flow->kind != MB_FLOW_NONE) {
+                    return true;
+                }
+                /* Keep the header by value, independent of the local/const record. */
+                base = *target;
+            } else {
+                if (!eval_expr_flow(env, expr->lhs, MB_PRIM_NONE, &base, flow)) {
+                    return false;
+                }
+                if (flow->kind != MB_FLOW_NONE) {
+                    return true;
+                }
+                target = cval_auto_deref(env, &base);
+                if (target == NULL) {
+                    ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span, "expired mutable reference");
+                    return false;
+                }
+                base = *target;
             }
-            if (flow->kind != MB_FLOW_NONE) {
-                return true;
-            }
-            target = cval_auto_deref(env, &base);
-            if (target == NULL) {
-                ce_set_err(env, MB_CERR_NON_CONST_EXPR, expr->span, "expired mutable reference");
-                return false;
-            }
-            base = *target;
             if (expr->rhs != NULL && expr->rhs->kind == MB_EXPR_RANGE) {
                 return eval_range_index(env, expr->rhs, &base, out, flow);
             }
