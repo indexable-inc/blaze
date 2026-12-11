@@ -8,8 +8,9 @@ use blaze_air::tys::{
     Place, PlaceId, PortableTy, PortableTys, Range, Span, Statement, StmtKind, Unwind, Value,
 };
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
-    BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, Mutbl, PNode, PTy, Pat, PatId,
+    BodyView, CaptureKind, Checked, Expr, ExprId, FnSig, ItemKey, List, Mutbl, PNode, PTy, Pat, PatId,
 };
 
 use crate::guarded::{Guarded, guard};
@@ -231,16 +232,34 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
 pub(crate) struct ReadyCoroutine<A: Allocator> {
     pub air: LoweredAir<A>,
     pub state_pointer: AirTy,
+    pub env_ty: PTy,
     pub unresumed: Block,
+    pub panic_returned: Option<Block>,
+    pub panic_panicked: Option<Block>,
     pub poll: PTy,
+    pub local_identities: Vec<Option<Identity>, A>,
+    pub local_exprs: Vec<Option<ExprId>, A>,
+    pub upvar_identities: Vec<(PlaceId, Identity), A>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct CoroLower {
+    pub(super) cx: PlaceId,
+    pub(super) result: PlaceId,
+    pub(super) poll_ty: AirTy,
+    pub(super) items: crate::AsyncItems,
+    pub(super) plant: crate::coroutine_state::StatePlant,
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit coroutine lowering inputs avoid ambient state")]
 pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
+    expr: ExprId,
     root: ExprId,
     output: PTy,
     items: crate::AsyncItems,
+    plant: crate::coroutine_state::StatePlant,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     backing: A,
@@ -256,7 +275,27 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
         let unit = cx.new_type(PNode::Tuple(List::EMPTY))?;
         cx.local(unit, NonParamLocalKind::Return, true)?;
         let unit_ground = cx.ground_types[unit.index()];
-        let pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
+        let cx_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, unit_ground))?;
+
+        let mut stored = Vec::new_in(backing);
+        let mut referents = Vec::new_in(backing);
+        for field in checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
+            let ty =
+                field.place_ty(checked).ok_or(malformed("a coroutine's captured place type"))?;
+            let referent = cx.check_type(ty)?;
+            let wrapped = cx.capture_type(field, referent)?;
+            stored.push(cx.ground_types[wrapped.index()]);
+            referents.push((field, wrapped, referent));
+        }
+        let env_list = cx
+            .subst
+            .ground
+            .intern_list(&stored)
+            .map_err(|_| malformed("a coroutine environment type list"))?;
+        let env_ty = cx.new_type(PNode::Tuple(env_list))?;
+        let env_ground = cx.ground_types[env_ty.index()];
+        let state_pointer = cx.new_type(PNode::Ptr(Mutbl::Mut, env_ground))?;
+
         let output = cx.check_type(output)?;
         let output_ground = cx.ground_types[output.index()];
         let args = cx
@@ -266,26 +305,83 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
             .map_err(|_| malformed("a coroutine's Poll argument list"))?;
         let poll = cx.new_type(PNode::Adt(items.poll, args))?;
         let poll_ground = cx.ground_types[poll.index()];
-        let result = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
-        let result = cx.declare_param(AbiParamTy::from_synthetic(result), 0, false)?;
-        cx.declare_param(AbiParamTy::from_synthetic(pointer), 1, false)?;
-        cx.declare_param(AbiParamTy::from_synthetic(pointer), 2, false)?;
+        let result_ptr = cx.new_type(PNode::Ptr(Mutbl::Mut, poll_ground))?;
+        let result = cx.declare_param(AbiParamTy::from_synthetic(result_ptr), 0, false)?;
+        let state = cx.declare_param(AbiParamTy::from_synthetic(state_pointer), 1, false)?;
+        let cx_param = cx.declare_param(AbiParamTy::from_synthetic(cx_pointer), 2, false)?;
         let dest = cx.project(result, blaze_air::tys::Proj::Deref, poll)?;
-        let ret = cx.local(output, NonParamLocalKind::Temp(root.0), true)?;
+        let env_place = cx.project(state, blaze_air::tys::Proj::Deref, env_ty)?;
+
+        let span = cx.span(expr);
+        for (i, &(capture, field_ty, referent_ty)) in referents.iter().enumerate() {
+            let field = cx.project(env_place, blaze_air::tys::Proj::Field(ix(i)?), field_ty)?;
+            let referent = if capture.how == CaptureKind::ByValue {
+                field
+            } else {
+                cx.project(field, blaze_air::tys::Proj::Deref, referent_ty)?
+            };
+            if capture.is_whole() {
+                cx.bind(capture.base, referent)?;
+            }
+            if capture.how == CaptureKind::ByValue {
+                cx.schedule(field, false, span)?;
+                if capture.is_whole() {
+                    cx.upvar_identities.push((field, Identity::Binding(capture.base)));
+                }
+            }
+            cx.capture_fields.push(capture);
+            cx.captures.push(closure::CapturePlace { field, referent });
+        }
+
+        let ret = cx.local_with_identity(
+            output,
+            NonParamLocalKind::Temp(root.0),
+            true,
+            None,
+            Some(root),
+        )?;
         cx.ret = Some(ret);
         cx.ready = Some((dest, poll, items.ready));
+        cx.coro = Some(CoroLower {
+            cx: cx_param,
+            result: dest,
+            poll_ty: poll,
+            items,
+            plant,
+        });
         cx.lower_into(root, ret)?;
         if cx.current.is_some() {
             cx.return_now(cx.span(root))?;
         }
         let unresumed = cx.block(BlockKind::Normal)?;
         cx.begin(unresumed)?;
+        if !referents.is_empty() && cx.place_needs_drop(env_place)? {
+            let done = cx.block(BlockKind::Normal)?;
+            cx.emit(
+                StmtKind::DropPlace { place: env_place, next: done, unwind: Unwind::Terminate },
+                span,
+            )?;
+            cx.begin(done)?;
+        }
         cx.emit(StmtKind::Cancelled, cx.span(root))?;
+
+        let panic_returned = cx.coroutine_panic_block("panic_const_async_fn_resumed", span)?;
+        let panic_panicked = cx.coroutine_panic_block("panic_const_async_fn_resumed_panic", span)?;
+
+        let local_identities = core::mem::replace(&mut cx.local_identities, Vec::new_in(backing));
+        let local_exprs = core::mem::replace(&mut cx.local_exprs, Vec::new_in(backing));
+        let upvar_identities = core::mem::replace(&mut cx.upvar_identities, Vec::new_in(backing));
         Ok(ReadyCoroutine {
             air: cx.finish(false)?,
-            state_pointer: pointer,
+            state_pointer,
+            env_ty: env_ground,
             unresumed,
+            panic_returned,
+            panic_panicked,
             poll: poll_ground,
+            local_identities,
+            local_exprs,
+            upvar_identities,
         })
     }
 }
@@ -492,6 +588,10 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     resume: Option<Block>,
     ret: Option<PlaceId>,
     ready: Option<(PlaceId, AirTy, u32)>,
+    coro: Option<CoroLower>,
+    local_identities: Vec<Option<Identity>, A>,
+    local_exprs: Vec<Option<ExprId>, A>,
+    upvar_identities: Vec<(PlaceId, Identity), A>,
     depth: u32,
     backing: A,
 }
@@ -582,9 +682,44 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             resume: None,
             ret: None,
             ready: None,
+            coro: None,
+            local_identities: Vec::new_in(backing),
+            local_exprs: Vec::new_in(backing),
+            upvar_identities: Vec::new_in(backing),
             depth: 0,
             backing,
         }
+    }
+
+    fn coroutine_panic_block(
+        &mut self,
+        lang_name: &str,
+        span: Span,
+    ) -> Result<Option<Block>, BuildError> using alloc: Alloc<'a> {
+        let Some(item) = self.adts.lang_fn(lang_name) else {
+            return Ok(None);
+        };
+        let block = self.block(BlockKind::Normal)?;
+        self.begin(block)?;
+        let callee = self.direct_callee(item, List::EMPTY, false)?;
+        let unwind = if self.adts.panic() == crate::Panic::Unwind {
+            Unwind::Continue
+        } else {
+            Unwind::Unreachable
+        };
+        self.emit(
+            StmtKind::CallPoly {
+                callee,
+                witness_args: Range::EMPTY,
+                using_args: Range::EMPTY,
+                args: Range::EMPTY,
+                dest: None,
+                next: None,
+                unwind,
+            },
+            span,
+        )?;
+        Ok(Some(block))
     }
 
     fn function(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> using alloc: Alloc<'a>
@@ -874,7 +1009,10 @@ using alloc: Alloc<'a> {
         index: u32,
         mutable: bool,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        local_gate::param(&mut self.air.0, &mut self.roots, ty, index, mutable)
+        let place = local_gate::param(&mut self.air.0, &mut self.roots, ty, index, mutable)?;
+        self.local_identities.push(None);
+        self.local_exprs.push(None);
+        Ok(place)
     }
 
     pub(super) fn declare_var(
@@ -892,7 +1030,28 @@ using alloc: Alloc<'a> {
         kind: NonParamLocalKind,
         mutable: bool,
     ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
-        local_gate::non_param(&mut self.air.0, &mut self.roots, ty, kind, mutable)
+        let (identity, expr_id) = match kind {
+            NonParamLocalKind::Return => (Some(Identity::Return), None),
+            NonParamLocalKind::Var(pat) => (Some(Identity::Binding(PatId(pat))), None),
+            NonParamLocalKind::Temp(expr) => {
+                (Some(Identity::Temp(ExprId(expr), Role::Value)), Some(ExprId(expr)))
+            }
+        };
+        self.local_with_identity(ty, kind, mutable, identity, expr_id)
+    }
+
+    pub(super) fn local_with_identity(
+        &mut self,
+        ty: AirTy,
+        kind: NonParamLocalKind,
+        mutable: bool,
+        identity: Option<Identity>,
+        expr_id: Option<ExprId>,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        let place = local_gate::non_param(&mut self.air.0, &mut self.roots, ty, kind, mutable)?;
+        self.local_identities.push(identity);
+        self.local_exprs.push(expr_id);
+        Ok(place)
     }
 
     fn project(
@@ -952,21 +1111,6 @@ using alloc: Alloc<'a> {
             self.field_expanded_words.resize(word + 1, 0);
         }
         self.field_expanded_words[word] |= 1u64 << bit;
-    }
-
-    pub(super) fn find_projection_any_ty(
-        &self,
-        parent: PlaceId,
-        projection: blaze_air::tys::Proj,
-    ) -> Option<PlaceId> {
-        let hash = hash_proj_key(parent, projection);
-        let places = &self.air.0.places;
-        self.proj_slots
-            .find_by(&self.proj_places, hash, |&pid| {
-                let row = &places[pid.index()];
-                row.parent == Some(parent) && row.projection == Some(projection)
-            })
-            .map(|i| self.proj_places[i])
     }
 
     fn intern_projection(
@@ -1249,6 +1393,9 @@ using alloc: Alloc<'a> {
                 self.live[i].cleanup = Some(block);
             }
             head = Some(block);
+        }
+        if head.is_none() && self.coro.is_some() {
+            head = Some(self.resume_block(span)?);
         }
         self.current = current;
         Ok(head.map_or(Unwind::Continue, Unwind::Cleanup))

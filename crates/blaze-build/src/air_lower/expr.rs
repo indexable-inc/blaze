@@ -6,6 +6,7 @@ use blaze_air::tys::{
     UnOp, Unwind, Value, ref_kind,
 };
 use blaze_own::{Alloc, Vec};
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::regex_dfa::{
     CompiledMultiDfa, CompleteDfa, MintermTable, NO_ARM, RegexArm, RegexDfaLimits,
     ReverseSuffixTrie, check_regex_match,
@@ -1734,11 +1735,18 @@ using alloc: Alloc<'a> {
                 self.binary(expr, dest, op, lhs, rhs)
             }
             Expr::Assign { lhs, rhs } => {
-                let source = self.operand(rhs)?;
-                let source = self.freeze(source, expr)?;
                 if matches!(self.expr(lhs)?, Expr::Underscore) {
+                    if self.is_pure_local_place(rhs)? {
+                        return self.unit(dest, span);
+                    }
+                    let _ = self.place_base(rhs)?;
+                    if self.current.is_none() {
+                        return Ok(());
+                    }
                     return self.unit(dest, span);
                 }
+                let source = self.operand(rhs)?;
+                let source = self.freeze(source, expr)?;
                 let target = self.place(lhs)?;
                 let drop = self.place_needs_drop(target)?;
                 if drop {
@@ -1865,8 +1873,10 @@ using alloc: Alloc<'a> {
                 Err(self.unsupported(expr, "an AIR let expression outside a condition"))
             }
             Expr::Become { value } => self.lower_become(value),
-            Expr::Closure { is_async: true, .. } | Expr::AsyncBlock { .. } | Expr::Await(_) => {
-                Err(self.unsupported(expr, "an async coroutine expression in AIR"))
+            Expr::AsyncBlock { .. } => self.coroutine_value(expr, dest),
+            Expr::Await(operand) => self.lower_await(expr, operand, dest),
+            Expr::Closure { is_async: true, .. } => {
+                Err(self.unsupported(expr, "an async closure expression in AIR"))
             }
             Expr::Asm { pieces, operands, options, clobber_abis, arch } => {
                 self.inline_asm(expr, dest, pieces, operands, options, clobber_abis, arch)
@@ -1972,12 +1982,22 @@ using alloc: Alloc<'a> {
         self.assign(dest, value, self.span(expr))
     }
 
-    fn closure_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
+    pub(super) fn is_pure_local_place(&self, mut expr: ExprId) -> Result<bool, BuildError> {
+        loop {
+            expr = self.unadjusted_parens(expr)?;
+            if !self.adjustments(expr).is_empty() {
+                return Ok(false);
+            }
+            match self.expr(expr)? {
+                Expr::Local(_) => return Ok(true),
+                Expr::Field { base, .. } | Expr::TupleField { base, .. } => expr = base,
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    fn capture_env_tuple(&mut self, expr: ExprId) -> Result<PlaceId, BuildError>
 using alloc: Alloc<'a> {
-        let ty = self.air.0.places[dest.index()].ty;
-        let PNode::Closure { .. } = self.node(ty)? else {
-            return Err(malformed("a closure expression's AIR type"));
-        };
         let mut captures = Vec::new_in(self.backing);
         let mut capture_types = Vec::new_in(self.backing);
         for field in self.checked.env_fields_by::<crate::layout::BuildEnv>(expr) {
@@ -2033,8 +2053,347 @@ using alloc: Alloc<'a> {
             Value::Aggregate { kind: AggregateKind::Tuple, ty: tuple_ty, operands: captures },
             span,
         )?;
+        Ok(tuple)
+    }
+
+    fn closure_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
+using alloc: Alloc<'a> {
+        let ty = self.air.0.places[dest.index()].ty;
+        let PNode::Closure { .. } = self.node(ty)? else {
+            return Err(malformed("a closure expression's AIR type"));
+        };
+        let tuple = self.capture_env_tuple(expr)?;
         let operands = self.ops(&[Operand::Move(tuple)])?;
-        self.assign(dest, Value::Aggregate { kind: AggregateKind::Closure, ty, operands }, span)
+        self.assign(
+            dest,
+            Value::Aggregate { kind: AggregateKind::Closure, ty, operands },
+            self.span(expr),
+        )
+    }
+
+    fn coroutine_value(&mut self, expr: ExprId, dest: PlaceId) -> Result<(), BuildError>
+using alloc: Alloc<'a> {
+        let ty = self.air.0.places[dest.index()].ty;
+        let PNode::Coroutine { .. } = self.node(ty)? else {
+            return Err(malformed("a coroutine expression's AIR type"));
+        };
+        let tuple = self.capture_env_tuple(expr)?;
+        let operands = self.ops(&[Operand::Move(tuple)])?;
+        self.assign(
+            dest,
+            Value::Aggregate { kind: AggregateKind::Coroutine, ty, operands },
+            self.span(expr),
+        )
+    }
+
+    fn enum_discriminant_type(
+        &mut self,
+        expr: ExprId,
+        item: ItemKey,
+    ) -> Result<AirTy, BuildError> using alloc: Alloc<'a> {
+        let adt = self.adts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+        if adt.kind != AdtKind::Enum {
+            return Err(self.unsupported(expr, "an AIR discriminant of a struct or union"));
+        }
+        let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
+        let repr = self.adts.facts().repr(item).map_err(missing)?;
+        let ty = match repr.int {
+            Some(crate::layout::IntRepr::Signed(ty)) => PNode::Int(ty),
+            Some(crate::layout::IntRepr::Unsigned(ty)) => PNode::Uint(ty),
+            None => PNode::Int(blaze_typeck::IntTy::Isize),
+        };
+        self.new_type(ty)
+    }
+
+    fn variant_discriminant(&self, item: ItemKey, variant: u32) -> Result<u128, BuildError> {
+        let missing = |m: crate::layout::Missing| BuildError::MissingRecord { item: m.item };
+        let value = self
+            .adts
+            .facts()
+            .discriminant(item, variant)
+            .map_err(missing)?
+            .unwrap_or(i128::from(variant));
+        Ok(value as u128)
+    }
+
+    fn lower_await(
+        &mut self,
+        expr: ExprId,
+        operand: ExprId,
+        dest: PlaceId,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        let coro = self
+            .coro
+            .ok_or(malformed("an AIR `.await` outside a coroutine body"))?;
+        let span = self.span(expr);
+        let poll_item = self
+            .adts
+            .future_poll()
+            .ok_or(BuildError::NoLangFn { expr: Some(expr), name: "poll" })?;
+        let (into_item, into_args) = self.callee_of(expr).ok_or_else(|| {
+            self.unsupported(expr, "`.await` with no `IntoFuture::into_future` callee")
+        })?;
+        let held_checked = self.checked.awaited_of(expr).ok_or_else(|| {
+            self.unsupported(expr, "`.await` whose held future the check did not record")
+        })?;
+        let held_ty = self.check_type(held_checked)?;
+        let held_ground = self.ground_types[held_ty.index()];
+
+        let op_mark = self.live.len();
+        let op = self.operand(operand)?;
+        if self.current.is_none() {
+            return Ok(());
+        }
+
+        let fut = self.local_with_identity(
+            held_ty,
+            NonParamLocalKind::Temp(expr.0),
+            true,
+            Some(Identity::Temp(expr, Role::Awaitee)),
+            Some(expr),
+        )?;
+        let fut_local = self.air.0.places[fut.index()].local;
+        self.emit(StmtKind::StorageLive(fut_local), span)?;
+
+        let into_args = self.ground_args(into_args)?;
+        let into_callee = self.direct_callee(into_item, into_args, true)?;
+        self.emit_call(into_callee, &[op], &[], Some(fut), expr)?;
+        if self.current.is_none() {
+            return Ok(());
+        }
+
+        // End storage for a fresh top-level operand temp that `into_future` just
+        // consumed by value so it is never retained across a subsequent suspension.
+        if let Operand::Move(op_place) | Operand::Copy(op_place) = op {
+            let op_row = self.air.0.places[op_place.index()];
+            if op_row.parent.is_none()
+                && matches!(
+                    self.air.0.locals[op_row.local.index()].kind,
+                    blaze_air::tys::LocalKind::Temp(_)
+                )
+                && let Some(pos) = self.live[op_mark..]
+                    .iter()
+                    .rposition(|live| live.place == op_place && live.storage)
+            {
+                let idx = op_mark + pos;
+                let storage = self.live[idx].storage;
+                self.remove_live_range(idx, idx + 1);
+                if storage {
+                    self.emit(StmtKind::StorageDead(op_row.local), span)?;
+                }
+            }
+        }
+
+        let fut_mark = self.live.len();
+        let defer_mark = self.defers.len();
+        // `fut` already had `StorageLive` emitted before `into_future`; schedule its
+        // drop and `StorageDead` from here through the `Ready` edge (or cancel/unwind).
+        self.schedule(fut, false, span)?;
+        if let Some(last) = self.live.last_mut() {
+            last.storage = true;
+        }
+
+        // Test-only planted-bug control (`StatePlant::BuilderSlot`): keep an unnamed
+        // local alive across the suspend and read it on `ready` so `split_in` must
+        // refuse it at `expr` with `UNNAMED_ACROSS`.
+        let planted = if cfg!(test)
+            && coro.plant == crate::coroutine_state::StatePlant::BuilderSlot
+        {
+            let u64_ty = self.new_type(PNode::Uint(UintTy::U64))?;
+            let slot = self.local_with_identity(
+                u64_ty,
+                NonParamLocalKind::Temp(expr.0),
+                true,
+                None,
+                Some(expr),
+            )?;
+            let local = self.air.0.places[slot.index()].local;
+            self.emit(StmtKind::StorageLive(local), span)?;
+            let seven = self.constant(u64_ty, ConstKind::Scalar { bits: 7 })?;
+            self.assign(slot, Value::Use(seven), span)?;
+            Some((slot, local, u64_ty))
+        } else {
+            None
+        };
+
+        let out_ty = self.air.0.places[dest.index()].ty;
+        let out_ground = self.ground_types[out_ty.index()];
+        let out_never = matches!(self.node(out_ty)?, PNode::Never);
+        let fut_ref_ty = self.new_type(PNode::Ref(Mutbl::Mut, held_ground))?;
+        let fut_ref_ground = self.ground_types[fut_ref_ty.index()];
+        let pin_args = self
+            .subst
+            .ground
+            .intern_list(&[fut_ref_ground])
+            .map_err(|_| malformed("a coroutine Pin argument list"))?;
+        let pin_ty = self.new_type(PNode::Adt(coro.items.pin, pin_args))?;
+        let poll_args = self
+            .subst
+            .ground
+            .intern_list(&[out_ground])
+            .map_err(|_| malformed("a coroutine Poll argument list"))?;
+        let poll_ty = self.new_type(PNode::Adt(coro.items.poll, poll_args))?;
+        let poll_callee_args = self
+            .subst
+            .ground
+            .intern_list(&[held_ground])
+            .map_err(|_| malformed("a Future::poll argument list"))?;
+        let poll_callee = self.direct_callee(poll_item, poll_callee_args, true)?;
+
+        // Loop-local scratch slots: live strictly within one poll iteration,
+        // never across `StmtKind::Suspend`.
+        let fut_ref = self.local_with_identity(
+            fut_ref_ty,
+            NonParamLocalKind::Temp(expr.0),
+            true,
+            None,
+            Some(expr),
+        )?;
+        let fut_ref_local = self.air.0.places[fut_ref.index()].local;
+        let pin = self.local_with_identity(
+            pin_ty,
+            NonParamLocalKind::Temp(expr.0),
+            true,
+            None,
+            Some(expr),
+        )?;
+        let pin_local = self.air.0.places[pin.index()].local;
+        let poll_res = self.local_with_identity(
+            poll_ty,
+            NonParamLocalKind::Temp(expr.0),
+            true,
+            None,
+            Some(expr),
+        )?;
+        let poll_res_local = self.air.0.places[poll_res.index()].local;
+
+        let head = self.block(BlockKind::Normal)?;
+        self.emit(StmtKind::Goto(head), span)?;
+        self.begin(head)?;
+
+        if let Some((slot, _, u64_ty)) = planted {
+            let sink = self.local_with_identity(
+                u64_ty,
+                NonParamLocalKind::Temp(expr.0),
+                true,
+                None,
+                Some(expr),
+            )?;
+            let sink_local = self.air.0.places[sink.index()].local;
+            self.emit(StmtKind::StorageLive(sink_local), span)?;
+            self.assign(sink, Value::Use(Operand::Copy(slot)), span)?;
+            self.emit(StmtKind::StorageDead(sink_local), span)?;
+        }
+
+        self.emit(StmtKind::StorageLive(fut_ref_local), span)?;
+        self.borrow(fut_ref, fut, BorrowKind::Mut, span)?;
+        self.emit(StmtKind::StorageLive(pin_local), span)?;
+        let pin_ops = self.ops(&[Operand::Move(fut_ref)])?;
+        self.assign(
+            pin,
+            Value::Aggregate { kind: AggregateKind::Adt(0), ty: pin_ty, operands: pin_ops },
+            span,
+        )?;
+        self.emit(StmtKind::StorageDead(fut_ref_local), span)?;
+        self.emit(StmtKind::StorageLive(poll_res_local), span)?;
+        self.emit_call(
+            poll_callee,
+            &[Operand::Move(pin), Operand::Copy(coro.cx)],
+            &[],
+            Some(poll_res),
+            expr,
+        )?;
+        if self.current.is_none() {
+            return Ok(());
+        }
+        self.emit(StmtKind::StorageDead(pin_local), span)?;
+
+        let pending = self.block(BlockKind::Normal)?;
+        let cancel = self.block(BlockKind::Normal)?;
+        if out_never {
+            self.emit(StmtKind::Goto(pending), span)?;
+        } else {
+            let ready = self.block(BlockKind::Normal)?;
+            let tag_ty = self.enum_discriminant_type(expr, coro.items.poll)?;
+            let tag = self.local_with_identity(
+                tag_ty,
+                NonParamLocalKind::Temp(expr.0),
+                true,
+                None,
+                Some(expr),
+            )?;
+            let tag_local = self.air.0.places[tag.index()].local;
+            self.emit(StmtKind::StorageLive(tag_local), span)?;
+            self.assign(tag, Value::Discriminant(poll_res), span)?;
+            let ready_disc = self.variant_discriminant(coro.items.poll, coro.items.ready)?;
+            let case_start = ix(self.air.0.cases.len())?;
+            self.air.0.cases.push(SwitchCase { value: ready_disc, target: ready });
+            let cases = Range { start: case_start, end: ix(self.air.0.cases.len())? };
+            self.emit(
+                StmtKind::SwitchInt { on: Operand::Copy(tag), cases, otherwise: pending },
+                span,
+            )?;
+
+            self.begin(pending)?;
+            self.emit(StmtKind::StorageDead(tag_local), span)?;
+            self.emit(StmtKind::StorageDead(poll_res_local), span)?;
+            let pending_ops = self.ops(&[])?;
+            self.assign(
+                coro.result,
+                Value::Aggregate {
+                    kind: AggregateKind::Adt(coro.items.pending),
+                    ty: coro.poll_ty,
+                    operands: pending_ops,
+                },
+                span,
+            )?;
+            self.emit(
+                StmtKind::Suspend { kind: SuspendKind::Await, resume: head, drop: cancel },
+                span,
+            )?;
+
+            self.begin(cancel)?;
+            self.exit_scope(0, 0, span)?;
+            self.emit(StmtKind::Cancelled, span)?;
+
+            self.begin(ready)?;
+            self.emit(StmtKind::StorageDead(tag_local), span)?;
+            let down = self.project(poll_res, Proj::Downcast(coro.items.ready), poll_ty)?;
+            let payload = self.project(down, Proj::Field(0), out_ty)?;
+            let value = self.consume(payload)?;
+            self.assign(dest, Value::Use(value), span)?;
+            self.emit(StmtKind::StorageDead(poll_res_local), span)?;
+            if let Some((_, local, _)) = planted {
+                self.emit(StmtKind::StorageDead(local), span)?;
+            }
+            self.exit_scope(fut_mark, defer_mark, span)?;
+            self.live.truncate(fut_mark);
+            self.defers.truncate(defer_mark);
+            return Ok(());
+        }
+
+        // `out_never` path: `Poll::Ready(!)` is uninhabited, so poll always yields `Pending`.
+        self.begin(pending)?;
+        self.emit(StmtKind::StorageDead(poll_res_local), span)?;
+        let pending_ops = self.ops(&[])?;
+        self.assign(
+            coro.result,
+            Value::Aggregate {
+                kind: AggregateKind::Adt(coro.items.pending),
+                ty: coro.poll_ty,
+                operands: pending_ops,
+            },
+            span,
+        )?;
+        self.emit(
+            StmtKind::Suspend { kind: SuspendKind::Await, resume: head, drop: cancel },
+            span,
+        )?;
+
+        self.begin(cancel)?;
+        self.exit_scope(0, 0, span)?;
+        self.emit(StmtKind::Cancelled, span)?;
+        Ok(())
     }
 
     fn capture_source(&mut self, field: blaze_typeck::EnvField) -> Result<(PlaceId, u32), BuildError>
@@ -2059,25 +2418,11 @@ using alloc: Alloc<'a> {
             })
             .ok_or(malformed("a nested closure capture without an enclosing binding or capture"))?;
 
-        let receiver = *self.roots.get(1).ok_or(malformed("an enclosing closure without a receiver"))?;
-        let receiver_ty = self.air.0.places[receiver.index()].ty;
-        let closure = if let PNode::Ref(_, pointee) = self.node(receiver_ty)? {
-            let ty = self.air_type(pointee)?;
-            self.project(receiver, Proj::Deref, ty)?
-        } else {
-            receiver
-        };
-        let project = |parent, projection| -> Result<PlaceId, BuildError> {
-            self.find_projection_any_ty(parent, projection)
-                .ok_or(malformed("an enclosing closure capture without an AIR place"))
-        };
-        let storage = project(closure, Proj::Field(0))?;
-        let captured = project(storage, Proj::Field(ix(index)?))?;
-        let place = if outer.how == CaptureKind::ByValue {
-            captured
-        } else {
-            project(captured, Proj::Deref)?
-        };
+        let place = self
+            .captures
+            .get(index)
+            .map(|capture| capture.referent)
+            .ok_or(malformed("an enclosing closure capture without an AIR place"))?;
         Ok((place, outer.len))
     }
 

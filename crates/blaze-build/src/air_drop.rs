@@ -137,7 +137,7 @@ pub(crate) fn analyze<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
-    analyze_with_linear(body, ground_types, layouts, layout_cx, adts, &[], alloc)
+    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, &[], None, alloc)
 }
 
 pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
@@ -147,6 +147,20 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
     layout_cx: &mut LayoutCx<'_, '_>,
     adts: &dyn Adts,
     linear_locals: &[Local],
+    alloc: A,
+) -> Result<DropAnalysis<A>, BuildError> {
+    analyze_with_coroutine(body, ground_types, layouts, layout_cx, adts, linear_locals, None, alloc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "explicit drop-analysis inputs avoid ambient state")]
+pub(crate) fn analyze_with_coroutine<A: Allocator + Copy>(
+    body: VerifiedAirBody<'_>,
+    ground_types: &[PTy],
+    layouts: &mut Layouts<A>,
+    layout_cx: &mut LayoutCx<'_, '_>,
+    adts: &dyn Adts,
+    linear_locals: &[Local],
+    coroutine_state: Option<Local>,
     alloc: A,
 ) -> Result<DropAnalysis<A>, BuildError> {
     let view = body.view();
@@ -166,8 +180,8 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
     {
         return Ok(analysis);
     }
-    let projection = Projection::new(view, alloc)?;
-    let Projection { builder, places, mut obligations, uncertain, changed, .. } =
+    let projection = Projection::new(view, coroutine_state, alloc)?;
+    let Projection { builder, places, mut obligations, uncertain, changed, env_local, .. } =
         projection.run(linear_locals)?;
     let error = |what| BuildError::AirDrop { statement: 0, what };
     let flow = builder.finish().map_err(|_| error("invalid control flow for move analysis"))?;
@@ -175,7 +189,9 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
         .map_err(|_| error("move analysis exceeded its bounds"))?;
     let mut children = Vec::new_in(alloc);
     for (index, row) in view.places.iter().enumerate() {
-        if let Some(parent) = row.parent {
+        if let Some(parent) = row.parent
+            && !is_coroutine_env_deref(view, PlaceId(index as u32), coroutine_state)
+        {
             children.push((places[parent.index()], places[index], PlaceId(index as u32)));
         }
     }
@@ -269,7 +285,7 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
         let step_start = analysis.steps.len();
         let state = if !inits.reached[block.index()] {
             State::Uninit
-        } else if indirect(view, row.place) {
+        } else if indirect(view, row.place, coroutine_state) {
             // An overwrite drops the pointee independently of the pointer's move state.
             State::Init
         } else if let Some(what) = uncertain[place.local.index()] {
@@ -315,8 +331,14 @@ pub(crate) fn analyze_with_linear<A: Allocator + Copy>(
         ranges.resize(flow.places.len(), Range::EMPTY);
         let mut pending = Vec::new_in(alloc);
         // A preorder puts a place's own flag first and keeps its subtree contiguous.
-        for local in 0..view.locals.len() {
-            pending.push((flow.local_place(FlowLocal(local as u32)), false));
+        let root_count = view.locals.len() + usize::from(env_local.is_some());
+        for idx in 0..root_count {
+            let root_place = if idx < view.locals.len() {
+                flow.local_place(FlowLocal(idx as u32))
+            } else {
+                env_local.expect("checked root_count")
+            };
+            pending.push((root_place, false));
             while let Some((path, exiting)) = pending.pop() {
                 let range = &mut ranges[path.index()];
                 let cursor = analysis.flags.len() as u32;
@@ -356,8 +378,31 @@ fn children_of(
     &children[start..end]
 }
 
-fn indirect(view: AirBodyView<'_>, mut place: PlaceId) -> bool {
-    has_projection(view, place, |proj| matches!(proj, Proj::Deref))
+fn is_coroutine_env_deref(
+    view: AirBodyView<'_>,
+    place: PlaceId,
+    coroutine_state: Option<Local>,
+) -> bool {
+    let Some(state_local) = coroutine_state else { return false };
+    let row = view.places[place.index()];
+    row.projection == Some(Proj::Deref)
+        && row.parent.is_some_and(|parent| {
+            let p = view.places[parent.index()];
+            p.parent.is_none() && p.local == state_local
+        })
+}
+
+fn indirect(view: AirBodyView<'_>, mut place: PlaceId, coroutine_state: Option<Local>) -> bool {
+    loop {
+        let row = view.places[place.index()];
+        if matches!(row.projection, Some(Proj::Deref))
+            && !is_coroutine_env_deref(view, place, coroutine_state)
+        {
+            return true;
+        }
+        let Some(parent) = row.parent else { return false };
+        place = parent;
+    }
 }
 
 fn indexed(view: AirBodyView<'_>, place: PlaceId) -> bool {
@@ -706,12 +751,14 @@ struct Projection<'a, A: Allocator + Copy> {
     changed: Vec<bool, A>,
     obligations: Vec<ObligationRow, A>,
     scratch: FlowPlace,
+    env_local: Option<FlowPlace>,
+    coroutine_state: Option<Local>,
     operands: Vec<FlowOperand, A>,
     targets: Vec<FlowBlock, A>,
 }
 
 impl<'a, A: Allocator + Copy> Projection<'a, A> {
-    fn new(view: AirBodyView<'a>, alloc: A) -> Result<Self, BuildError> {
+    fn new(view: AirBodyView<'a>, coroutine_state: Option<Local>, alloc: A) -> Result<Self, BuildError> {
         // Points double statement IDs. Each source row adds at most five rows.
         const LIMIT: usize = u32::MAX as usize / 10;
         if view.locals.len() >= LIMIT
@@ -729,8 +776,10 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             .iter()
             .take_while(|decl| matches!(decl.kind, LocalKind::Param(_)))
             .count() as u32;
-        let mut builder = FlowBuilder::new_in(view.locals.len() as u32 + 1, args, alloc);
+        let extra = u32::from(coroutine_state.is_some());
+        let mut builder = FlowBuilder::new_in(view.locals.len() as u32 + 1 + extra, args, alloc);
         let scratch = builder.local(view.locals.len() as u32);
+        let env_local = coroutine_state.map(|_| builder.local(view.locals.len() as u32 + 1));
         for (index, decl) in view.locals.iter().enumerate() {
             if matches!(view.tys.get(decl.ty), Some(PortableTy::OutRef(_))) {
                 builder.mark_out_param(FlowLocal(index as u32));
@@ -741,46 +790,53 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         }
         let mut places: Vec<FlowPlace, A> = Vec::new_in(alloc);
         let mut ambiguous: Vec<bool, A> = Vec::new_in(alloc);
-        for row in view.places {
-            let (place, aliases) = match (row.parent, row.projection) {
-                (Some(parent), Some(proj)) => {
-                    let at = places[parent.index()];
-                    let aliases = match proj {
-                        Proj::Index(_) | Proj::Fields(_) | Proj::Subslice { .. } => true,
-                        Proj::ConstIndex { offset, from_end, .. } => array_index(
-                            view.tys.get(view.places[parent.index()].ty),
-                            offset,
-                            from_end,
-                        )
-                        .is_none(),
-                        _ => false,
-                    };
-                    let projected = match proj {
-                        Proj::Field(index) => builder.project(at, FlowProj::Field(index)),
-                        Proj::Fields(mask) => builder.project_fields(at, mask),
-                        Proj::Deref => builder.project(at, FlowProj::Deref),
-                        Proj::DerefBox => builder.project(at, FlowProj::DerefBox),
-                        Proj::Index(_) => builder.project(at, FlowProj::Index),
-                        Proj::ConstIndex { offset, min_length, from_end } => {
-                            let ty = view.places[parent.index()].ty;
-                            let proj = array_index(view.tys.get(ty), offset, from_end).unwrap_or(
-                                FlowProj::ConstantIndex { offset, min_length, from_end },
-                            );
-                            builder.project(at, proj)
-                        }
-                        Proj::Subslice { from, to, from_end } => {
-                            builder.project(at, FlowProj::Subslice { from, to, from_end })
-                        }
-                        Proj::Downcast(variant) => builder.project(at, FlowProj::Downcast(variant)),
-                    };
-                    (projected, aliases || ambiguous[parent.index()])
-                }
-                (None, None) => (builder.local(row.local.0), false),
-                _ => {
-                    return Err(BuildError::AirDrop {
-                        statement: 0,
-                        what: "invalid place during move analysis",
-                    });
+        for (place_idx, row) in view.places.iter().enumerate() {
+            let pid = PlaceId(place_idx as u32);
+            let (place, aliases) = if let Some(env_place) = env_local
+                && is_coroutine_env_deref(view, pid, coroutine_state)
+            {
+                (env_place, false)
+            } else {
+                match (row.parent, row.projection) {
+                    (Some(parent), Some(proj)) => {
+                        let at = places[parent.index()];
+                        let aliases = match proj {
+                            Proj::Index(_) | Proj::Fields(_) | Proj::Subslice { .. } => true,
+                            Proj::ConstIndex { offset, from_end, .. } => array_index(
+                                view.tys.get(view.places[parent.index()].ty),
+                                offset,
+                                from_end,
+                            )
+                            .is_none(),
+                            _ => false,
+                        };
+                        let projected = match proj {
+                            Proj::Field(index) => builder.project(at, FlowProj::Field(index)),
+                            Proj::Fields(mask) => builder.project_fields(at, mask),
+                            Proj::Deref => builder.project(at, FlowProj::Deref),
+                            Proj::DerefBox => builder.project(at, FlowProj::DerefBox),
+                            Proj::Index(_) => builder.project(at, FlowProj::Index),
+                            Proj::ConstIndex { offset, min_length, from_end } => {
+                                let ty = view.places[parent.index()].ty;
+                                let proj = array_index(view.tys.get(ty), offset, from_end).unwrap_or(
+                                    FlowProj::ConstantIndex { offset, min_length, from_end },
+                                );
+                                builder.project(at, proj)
+                            }
+                            Proj::Subslice { from, to, from_end } => {
+                                builder.project(at, FlowProj::Subslice { from, to, from_end })
+                            }
+                            Proj::Downcast(variant) => builder.project(at, FlowProj::Downcast(variant)),
+                        };
+                        (projected, aliases || ambiguous[parent.index()])
+                    }
+                    (None, None) => (builder.local(row.local.0), false),
+                    _ => {
+                        return Err(BuildError::AirDrop {
+                            statement: 0,
+                            what: "invalid place during move analysis",
+                        });
+                    }
                 }
             };
             places.push(place);
@@ -799,6 +855,8 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
             changed,
             obligations: Vec::new_in(alloc),
             scratch,
+            env_local,
+            coroutine_state,
             operands: Vec::new_in(alloc),
             targets: Vec::new_in(alloc),
         })
@@ -809,21 +867,21 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     }
 
     fn mark_uncertain(&mut self, place: PlaceId, what: &'static str) {
-        if !indirect(self.view, place) {
+        if !indirect(self.view, place, self.coroutine_state) {
             self.uncertain[self.view.places[place.index()].local.index()] = Some(what);
         }
     }
 
     fn write(&mut self, place: PlaceId) -> FlowPlace {
         // Pointee writes and dynamic-index replacements preserve the owner's move state.
-        if indirect(self.view, place) || indexed(self.view, place) {
+        if indirect(self.view, place, self.coroutine_state) || indexed(self.view, place) {
             return self.scratch;
         }
         self.invalidate(place, "drop after writing through an overlapping projection")
     }
 
     fn invalidate(&mut self, place: PlaceId, what: &'static str) -> FlowPlace {
-        if indirect(self.view, place) {
+        if indirect(self.view, place, self.coroutine_state) {
             return self.scratch;
         }
         self.changed[place.index()] = true;
@@ -837,7 +895,7 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
         match operand {
             Operand::Copy(place) => FlowOperand::Copy(self.place(place)),
             // Reading a moved pointee leaves the pointer and its owner initialized.
-            Operand::Move(place) if indirect(self.view, place) => FlowOperand::Copy(self.place(place)),
+            Operand::Move(place) if indirect(self.view, place, self.coroutine_state) => FlowOperand::Copy(self.place(place)),
             Operand::Move(place) => {
                 FlowOperand::Move(self.invalidate(place, "drop after moving through an overlapping projection"))
             }
@@ -929,6 +987,11 @@ impl<'a, A: Allocator + Copy> Projection<'a, A> {
     fn run(mut self, linear_locals: &[Local]) -> Result<Self, BuildError> {
         for (block, row) in self.view.blocks.iter().enumerate() {
             self.builder.start(FlowBlock(block as u32));
+            if block == 0
+                && let Some(env_place) = self.env_local
+            {
+                self.builder.assign(env_place, FlowOperand::Const, FlowSpan::default());
+            }
             for statement in row.stmts.range() {
                 let row = self.view.statements[statement];
                 let span = FlowSpan { lo: row.span.lo, hi: row.span.hi };

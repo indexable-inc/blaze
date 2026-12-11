@@ -30,24 +30,26 @@
 
 use core::alloc::Allocator;
 
-use blaze_air::lower_stage_b::CoroutinePlan;
+use blaze_air::lower_stage_b::{CoroutinePlan, CoroutineRegionPlan, StageBError};
+use blaze_air::tys::Local;
 use blaze_lir::builder::{MemAttrs, Param, Variadic};
-use blaze_lir::coroutine::StateLayout;
+use blaze_lir::coroutine::{CoroutineError, StateLayout};
 use blaze_lir::func::{Conv, RefKind, SlotKind};
-use blaze_lir::{BlockKind, Builder, Flags, Ty};
+use blaze_lir::{BlockKind, Builder, Flags, Op, Ty};
 use blaze_own::{Alloc, DropWith, Erased, LinearGuard, Vec};
+use blaze_typeck::borrow_air::identity::{Identity, Role};
 use blaze_typeck::{
     BodyView, Checked, Expr, ExprId, FnSig, ItemKey, List, PNode, PTy, PTys, PortableTys,
 };
 
 use crate::abi::{self, Pass};
 use crate::air_lower::{ReadyCoroutine, lower_ready_coroutine};
-use crate::air_stage_b::build_from_stage_b;
-use crate::coroutine_state::StatePlan;
+use crate::air_stage_b::{CoroutineSlotMap, build_air_stage_b_coroutine, build_from_stage_b};
+use crate::coroutine_state::{StatePlan, StatePlant, UNNAMED_ACROSS};
 use crate::layout::{LayoutCx, LayoutError, Layouts};
 use crate::{
-    Adts, AirCoroutine, AsyncItems, BuildError, Built, BuiltCoroutine, Instance, Panic, Subst,
-    build_air_stage_b, build_do_machine_body, niche_of,
+    Adts, AirCoroutine, AsyncItems, BuildError, Built, BuiltCoroutine, Instance, Subst,
+    build_do_machine_body, niche_of,
 };
 
 /// The async blocks of `body` with their ORDINALS: a block's position among its owner body's
@@ -124,15 +126,6 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let Some(Expr::AsyncBlock { body: root, .. }) = body.exprs.get(expr.ix()).copied() else {
         return Err(BuildError::Unsupported { expr, what: "an async closure frame in AIR" });
     };
-    if checked.env_fields(expr).next().is_some() {
-        return Err(BuildError::Unsupported {
-            expr,
-            what: "an async block with a captured AIR frame",
-        });
-    }
-    if adts.panic() == Panic::Unwind {
-        return Err(BuildError::Unsupported { expr, what: "an AIR coroutine with unwinding" });
-    }
     let items = adts
         .async_items()
         .ok_or(BuildError::NoLangFn { expr: Some(expr), name: "Poll and Pin" })?;
@@ -149,29 +142,178 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         })?;
     let owner_args = subst.ground.intern_list(subst.args).map_err(|_| full_ground())?;
     let coro_ty = identity(subst.ground, body.owner, ordinal, owner_args)?;
-    let ReadyCoroutine { air, state_pointer, unresumed, poll: poll_ty } =
-        lower_ready_coroutine(body, checked, root, output, items, subst, adts, alloc)?;
+    let ReadyCoroutine {
+        air,
+        state_pointer,
+        env_ty,
+        unresumed,
+        panic_returned,
+        panic_panicked,
+        poll: poll_ty,
+        local_identities,
+        local_exprs,
+        upvar_identities,
+    } = lower_ready_coroutine(
+        body,
+        checked,
+        expr,
+        root,
+        output,
+        items,
+        planned.map_or(StatePlant::None, |plan| plan.plant),
+        subst,
+        adts,
+        alloc,
+    )?;
     let _ = core::any::type_name::<A>();
     let erased = Erased::new(alloc);
     let scratch = erased.handle();
     let air = LinearGuard::new(air, |air| air.drop_with(scratch));
+    let (prefix_size, prefix_align, local_offsets, flag_offsets, rest_bases) = {
+        let mut layouts = Layouts::new_in(alloc);
+        let mut cx = LayoutCx { ground: subst.ground, facts: adts.facts(), scratch: subst.scratch };
+        let env_id = layouts.of(env_ty, &mut cx).map_err(crate::shims::layout_error)?;
+        let env_layout = layouts.get(env_id);
+        let prefix_size = u32::try_from(env_layout.size).map_err(|_| BuildError::Malformed {
+            what: "a coroutine environment larger than u32 bytes",
+        })?;
+        let prefix_align = env_layout.align;
+
+        let air_view = air.body.view();
+        let mut local_offsets: Vec<Option<u32>, A> =
+            Vec::with_capacity_in(air_view.locals.len(), alloc);
+        local_offsets.resize(air_view.locals.len(), None);
+        let mut flag_offsets: Vec<Option<u32>, A> =
+            Vec::with_capacity_in(air_view.places.len(), alloc);
+        flag_offsets.resize(air_view.places.len(), None);
+        let mut rest_bases: Vec<Option<u32>, A> =
+            Vec::with_capacity_in(air_view.places.len(), alloc);
+        rest_bases.resize(air_view.places.len(), None);
+
+        if let Some(plan) = planned {
+            let mut root_places: Vec<Option<usize>, A> =
+                Vec::with_capacity_in(air_view.locals.len(), alloc);
+            root_places.resize(air_view.locals.len(), None);
+            for (pid, place) in air_view.places.iter().enumerate() {
+                if place.parent.is_none() {
+                    root_places[place.local.index()] = Some(pid);
+                }
+            }
+            let mut used_offsets: Vec<u32, A> = Vec::new_in(alloc);
+            for (i, local) in air_view.locals.iter().enumerate() {
+                let Some(id) = local_identities.get(i).copied().flatten() else {
+                    continue;
+                };
+                let pty = air.ground_types[local.ty.index()];
+                let lid = layouts.of(pty, &mut cx).map_err(crate::shims::layout_error)?;
+                let layout = layouts.get(lid);
+                let Ok(size) = u32::try_from(layout.size) else {
+                    continue;
+                };
+                let align_bytes = 1u64.checked_shl(u32::from(layout.align)).unwrap_or(0);
+                if align_bytes == 0 {
+                    continue;
+                }
+                let fits = |row: crate::coroutine_state::StateName, used: &[u32]| {
+                    row.size == size
+                        && (size == 0
+                            || (u64::from(row.offset) % align_bytes == 0
+                                && !used.contains(&row.offset)))
+                };
+                let matched = match id {
+                    Identity::Temp(e, Role::Value) => [Role::Value, Role::Result, Role::Borrow]
+                        .into_iter()
+                        .find_map(|role| {
+                            plan.names
+                                .get(Identity::Temp(e, role))
+                                .filter(|&row| fits(row, &used_offsets))
+                        }),
+                    other => plan.names.get(other).filter(|&row| fits(row, &used_offsets)),
+                };
+                if let Some(row) = matched {
+                    if size > 0 {
+                        local_offsets[i] = Some(row.offset);
+                        used_offsets.push(row.offset);
+                    }
+                    if let Some(pid) = root_places[i] {
+                        if let Some(flag) = row.flag {
+                            flag_offsets[pid] = Some(flag);
+                        }
+                        if let Some(rest) = row.rest {
+                            rest_bases[pid] = Some(rest);
+                        }
+                    }
+                }
+            }
+            for &(place, id) in upvar_identities.iter() {
+                if let Some(row) = plan.names.get(id) {
+                    if let Some(flag) = row.flag {
+                        flag_offsets[place.index()] = Some(flag);
+                    }
+                    if let Some(rest) = row.rest {
+                        rest_bases[place.index()] = Some(rest);
+                    }
+                }
+            }
+            for (pid, place) in air_view.places.iter().enumerate() {
+                if rest_bases[pid].is_none()
+                    && let Some(parent) = place.parent
+                {
+                    rest_bases[pid] = rest_bases[parent.index()];
+                }
+            }
+        }
+        (prefix_size, prefix_align, local_offsets, flag_offsets, rest_bases)
+    };
+    let region = planned.map(|plan| CoroutineRegionPlan {
+        start: plan.laid.region.start,
+        end: plan.laid.region.end,
+        tag_offset: plan.laid.shape.tag_offset,
+        tag_ty: plan.laid.shape.tag_ty,
+        size: plan.laid.shape.size,
+        align: plan.laid.shape.align,
+    });
     let plan = CoroutinePlan {
         state_param: 1,
-        prefix_size: 0,
-        prefix_align: 0,
+        prefix_size,
+        prefix_align,
         unresumed,
+        panic_returned,
+        panic_panicked,
         do_machine: None,
         pending_bits: 0,
         expected_tag: planned.map(|plan| (plan.laid.shape.tag_offset, plan.laid.shape.tag_ty)),
+        region,
     };
-    let lowered = build_air_stage_b(
+    let slot_map = planned.map(|_| CoroutineSlotMap {
+        local_offsets: &local_offsets,
+        flag_offsets: &flag_offsets,
+        rest_bases: &rest_bases,
+    });
+    let mut slot_locals: std::vec::Vec<(u32, Local), A> = std::vec::Vec::new_in(alloc);
+    let lowered = match build_air_stage_b_coroutine(
         &air,
         subst,
         adts,
-        Some(AirCoroutine { ty: state_pointer, plan }),
+        AirCoroutine { ty: state_pointer, plan },
+        slot_map,
+        &mut slot_locals,
         scratch,
         alloc,
-    )?;
+    ) {
+        Ok(lowered) => lowered,
+        Err(BuildError::AirStageB(StageBError::Coroutine(
+            CoroutineError::UnnamedAcrossSuspend { slot },
+        ))) => {
+            let err_expr = slot_locals
+                .iter()
+                .find(|&&(s, _)| s == slot)
+                .and_then(|&(_, local)| local_exprs.get(local.index()).copied().flatten())
+                .unwrap_or(expr);
+            return Err(BuildError::Unsupported { expr: err_expr, what: UNNAMED_ACROSS });
+        }
+        Err(error) => return Err(error),
+    };
     let state_layout = lowered
         .lir
         .state_layout()
@@ -187,7 +329,13 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     let (resume, coroutine) = lowered.lir.into_parts();
     let (drop_glue, _) = coroutine
         .ok_or(BuildError::Malformed { what: "Stage B returned no coroutine drop entry" })?;
-    let drop = build_from_stage_b(drop_glue, lowered.refs.clone(), lowered.statics.clone(), lowered.vtables.clone(), alloc);
+    let drop = build_from_stage_b(
+        drop_glue,
+        lowered.refs.clone(),
+        lowered.statics.clone(),
+        lowered.vtables.clone(),
+        alloc,
+    );
     let resume = build_from_stage_b(resume, lowered.refs, lowered.statics, lowered.vtables, alloc);
     let poll = build_poll_entry(coro_ty, poll_ty, items, subst, adts, alloc)?;
     Ok(BuiltCoroutine { poll, resume, drop, state, niche })
@@ -260,13 +408,24 @@ fn build_poll_entry<A: Allocator + Copy>(
     builder.call(Flags::NONE, resume, call_sig, &[result, state, context]);
     match poll_pass {
         Pass::Ref | Pass::Ignore => builder.ret(&[]),
+        Pass::Scalar { ty: Ty::I1, .. } => {
+            let byte = builder.load(Ty::I8, Flags::NONE, result, 0, MemAttrs::default());
+            let value = builder.convert(Op::Trunc, Flags::NONE, Ty::I1, byte);
+            builder.ret(&[value]);
+        }
         Pass::Scalar { ty, .. } => {
             let value = builder.load(ty, Flags::NONE, result, 0, MemAttrs::default());
             builder.ret(&[value]);
         }
+        Pass::Wide { metadata } => {
+            let ptr_bytes = i32::from(layouts.ptr_bytes());
+            let data = builder.load(Ty::PTR, Flags::NONE, result, 0, MemAttrs::default());
+            let meta = builder.load(metadata, Flags::NONE, result, ptr_bytes, MemAttrs::default());
+            builder.ret(&[data, meta]);
+        }
         _ => {
             return Err(BuildError::UnsupportedSig {
-                what: "a Poll result outside the scalar and indirect Rust ABI",
+                what: "a Poll result outside the scalar, wide, and indirect Rust ABI",
             });
         }
     }
