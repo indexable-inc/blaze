@@ -3630,6 +3630,8 @@ static void emit_cmp_value(MbEmitter *em, const MbType *ty, MbStr a, MbStr b, Mb
         }
     } else if (mb_str_eq_cstr(ty->name, "MbDuration")) {
         emit_cmp_call(em, "MbDuration__cmp", a, b, result);
+    } else if (mb_str_eq_cstr(ty->name, "MbIpv4Addr")) {
+        emit_cmp_call(em, "MbIpv4Addr__cmp", a, b, result);
     } else if (mb_str_eq_cstr(ty->name, "MbOrdering")) {
         emit_cmp_scalar(em, a, b, result, equality, false);
     } else if (ty->kind == MB_TY_RAW_PTR) {
@@ -5919,6 +5921,35 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 MbStr v = emit_expr(em, e->args[0]);
                 mb_strbuf_init(&sb);
                 mb_strbuf_push_cstr(&sb, e->rt_method == MB_RT_DUR_FROM_NANOS ? "MbDuration__from_nanos(" : "MbDuration__from_secs(");
+                mb_strbuf_push_str(&sb, v);
+                mb_strbuf_push_char(&sb, ')');
+                res = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
+                mb_strbuf_free(&sb);
+                return res;
+            }
+            if (e->rt_method == MB_RT_IPV4_NEW) {
+                MbStr a = emit_expr(em, e->args[0]);
+                MbStr b = emit_expr(em, e->args[1]);
+                MbStr c = emit_expr(em, e->args[2]);
+                MbStr d = emit_expr(em, e->args[3]);
+                mb_strbuf_init(&sb);
+                mb_strbuf_push_cstr(&sb, "MbIpv4Addr__new(");
+                mb_strbuf_push_str(&sb, a);
+                mb_strbuf_push_cstr(&sb, ", ");
+                mb_strbuf_push_str(&sb, b);
+                mb_strbuf_push_cstr(&sb, ", ");
+                mb_strbuf_push_str(&sb, c);
+                mb_strbuf_push_cstr(&sb, ", ");
+                mb_strbuf_push_str(&sb, d);
+                mb_strbuf_push_char(&sb, ')');
+                res = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
+                mb_strbuf_free(&sb);
+                return res;
+            }
+            if (e->rt_method == MB_RT_IPV4_FROM_BITS) {
+                MbStr v = emit_expr(em, e->args[0]);
+                mb_strbuf_init(&sb);
+                mb_strbuf_push_cstr(&sb, "MbIpv4Addr__from_bits(");
                 mb_strbuf_push_str(&sb, v);
                 mb_strbuf_push_char(&sb, ')');
                 res = mb_arena_copy_str(em->arena, mb_strbuf_as_str(&sb));
@@ -19450,6 +19481,10 @@ static void emit_const_expr_inner(MbEmitter *em, const MbExpr *e) {
         return;
     }
     if (e->kind == MB_EXPR_IDENT) {
+        if (e->resolved_fn_idx >= 0 && e->resolved_ty != NULL && e->resolved_ty->kind == MB_TY_FN_PTR) {
+            push_fn_c_name(em, em->out, em->prog->fns[e->resolved_fn_idx]);
+            return;
+        }
         MbStr target = (e->resolved_ident_c_name.len > 0u) ? e->resolved_ident_c_name : e->name;
         const MbItem *c = emit_const_item(em, e, target);
         if (c != NULL) {
@@ -20082,6 +20117,7 @@ static bool is_core_rt_struct_name(MbStr name) {
            mb_str_eq_cstr(name, "MbMatches") || mb_str_eq_cstr(name, "MbMatchIndices") ||
            mb_str_eq_cstr(name, "MbUtf8Chunk") ||
            mb_str_eq_cstr(name, "MbUtf8Error") ||
+           mb_str_eq_cstr(name, "MbIpv4Addr") ||
            mb_str_eq_cstr(name, "MbAtomicU8") || mb_str_eq_cstr(name, "MbAtomicU16") ||
            mb_str_eq_cstr(name, "MbAtomicU32") || mb_str_eq_cstr(name, "MbAtomicU64") ||
            mb_str_eq_cstr(name, "MbAtomicI32") || mb_str_eq_cstr(name, "MbAtomicI64") ||

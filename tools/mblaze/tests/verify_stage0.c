@@ -282,6 +282,12 @@ static const Stage0Case CASES[] = {
         "tests/48_wave_n4_args_infer.rs",
         "",
         0
+    },
+    {
+        "49_wave_n3_compiler_walls",
+        "tests/49_wave_n3_compiler_walls.rs",
+        "",
+        0
     }
 };
 

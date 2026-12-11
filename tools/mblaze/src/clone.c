@@ -176,9 +176,15 @@ MbType *mb_clone_type_subst(MbArena *arena, const MbType *ty, const MbSubst *s) 
     }
 
     if (s != NULL && ty->kind == MB_TY_NAMED && ty->path_seg_count == 2u &&
-        ty->type_arg_count == 0u && mb_str_eq_cstr(ty->path_segs[0], "Self") &&
-        mb_str_eq_cstr(ty->path_segs[1], "Output")) {
-        const MbType *rep = subst_lookup(s, mb_str_from_cstr("Self::Output"));
+        ty->type_arg_count == 0u) {
+        MbStrBuf qsb;
+        const MbType *rep;
+        mb_strbuf_init(&qsb);
+        mb_strbuf_push_str(&qsb, ty->path_segs[0]);
+        mb_strbuf_push_cstr(&qsb, "::");
+        mb_strbuf_push_str(&qsb, ty->path_segs[1]);
+        rep = subst_lookup(s, mb_strbuf_as_str(&qsb));
+        mb_strbuf_free(&qsb);
         if (rep != NULL) {
             out = mb_clone_type_subst(arena, rep, NULL);
             out->assoc_binding_name = ty->assoc_binding_name;
@@ -356,6 +362,8 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     return out;
 }
 
+static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const MbSubst *s, bool preserve_generics);
+
 MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) {
     MbStmt *out;
     if (st == NULL) {
@@ -380,7 +388,7 @@ MbStmt *mb_clone_stmt_subst(MbArena *arena, const MbStmt *st, const MbSubst *s) 
         out->expr = mb_clone_expr_subst(arena, st->expr, s);
     }
     if (st->item != NULL) {
-        out->item = mb_clone_item_subst(arena, st->item, s);
+        out->item = mb_clone_item_subst_impl(arena, st->item, s, true);
     }
     return out;
 }
@@ -522,16 +530,71 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     return out;
 }
 
-MbItem *mb_clone_item_subst(MbArena *arena, const MbItem *it, const MbSubst *s) {
+static MbItem *mb_clone_item_subst_impl(MbArena *arena, const MbItem *it, const MbSubst *s, bool preserve_generics) {
     MbItem *out;
+    MbSubst filtered;
+    const MbSubst *use_s = s;
     size_t i;
     if (it == NULL) {
         return NULL;
     }
     out = (MbItem *)mb_arena_alloc(arena, sizeof(MbItem), 8u);
     *out = *it;
-    out->generics = NULL;
-    out->generic_count = 0u;
+    if (preserve_generics && it->generic_count > 0u) {
+        out->generics = (MbGenericParam *)mb_arena_alloc_array(arena, it->generic_count, sizeof(MbGenericParam), 8u);
+        out->generic_count = it->generic_count;
+        if (s != NULL && s->count > 0u) {
+            MbStr *fnames = (MbStr *)mb_arena_alloc_array(arena, s->count, sizeof(MbStr), 8u);
+            MbType **ftys = (MbType **)mb_arena_alloc_array(arena, s->count, sizeof(MbType *), 8u);
+            size_t fc = 0u;
+            for (i = 0u; i < s->count; i += 1u) {
+                size_t g;
+                bool shadowed = false;
+                for (g = 0u; g < it->generic_count; g += 1u) {
+                    if (mb_str_eq(s->names[i], it->generics[g].name)) {
+                        shadowed = true;
+                        break;
+                    }
+                }
+                if (!shadowed) {
+                    fnames[fc] = s->names[i];
+                    ftys[fc] = s->tys[i];
+                    fc += 1u;
+                }
+            }
+            filtered.names = fnames;
+            filtered.tys = ftys;
+            filtered.count = fc;
+            use_s = (fc > 0u) ? &filtered : NULL;
+        }
+        for (i = 0u; i < it->generic_count; i += 1u) {
+            out->generics[i] = it->generics[i];
+            if (it->generics[i].default_ty != NULL) {
+                out->generics[i].default_ty = mb_clone_type_subst(arena, it->generics[i].default_ty, use_s);
+            }
+            if (it->generics[i].default_const_expr != NULL) {
+                out->generics[i].default_const_expr = mb_clone_expr_subst(arena, it->generics[i].default_const_expr, use_s);
+            }
+            if (it->generics[i].const_ty != NULL) {
+                out->generics[i].const_ty = mb_clone_type_subst(arena, it->generics[i].const_ty, use_s);
+            }
+            if (it->generics[i].bound_count > 0u) {
+                size_t b;
+                out->generics[i].bounds = (MbTraitBound *)mb_arena_alloc_array(arena, it->generics[i].bound_count, sizeof(MbTraitBound), 8u);
+                for (b = 0u; b < it->generics[i].bound_count; b += 1u) {
+                    out->generics[i].bounds[b] = it->generics[i].bounds[b];
+                    if (it->generics[i].bounds[b].type_arg_count > 0u) {
+                        out->generics[i].bounds[b].type_args = clone_type_args(
+                            arena, it->generics[i].bounds[b].type_args, it->generics[i].bounds[b].type_arg_count, use_s);
+                    }
+                }
+            }
+        }
+    } else {
+        out->generics = NULL;
+        out->generic_count = 0u;
+    }
+    s = use_s;
 
     if (it->field_count > 0u) {
         out->fields = (MbFieldDecl *)mb_arena_alloc_array(arena, it->field_count, sizeof(MbFieldDecl), 8u);
@@ -611,4 +674,8 @@ MbItem *mb_clone_item_subst(MbArena *arena, const MbItem *it, const MbSubst *s) 
         out->const_val = mb_clone_expr_subst(arena, it->const_val, s);
     }
     return out;
+}
+
+MbItem *mb_clone_item_subst(MbArena *arena, const MbItem *it, const MbSubst *s) {
+    return mb_clone_item_subst_impl(arena, it, s, false);
 }

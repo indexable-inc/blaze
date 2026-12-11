@@ -453,6 +453,9 @@ typedef enum MbRtMethodKind {
     MB_RT_DUR_FROM_SECS,
     MB_RT_DUR_NEW,
     MB_RT_DUR_AS_NANOS,
+    MB_RT_IPV4_NEW,
+    MB_RT_IPV4_FROM_BITS,
+    MB_RT_IPV4_TO_BITS,
     MB_RT_LAYOUT_FROM_SIZE_ALIGN,
     MB_RT_LAYOUT_NEW,
     MB_RT_LAYOUT_SIZE,
@@ -940,6 +943,7 @@ struct MbStmt {
     MbSpan span;
     MbStr name;
     bool is_mut;
+    bool is_using_let;
     MbPat *pat; /* non-NULL for pattern destructuring / `let Pat = expr else { ... };` */
     MbType *ty;
     MbExpr *init;
