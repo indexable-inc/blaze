@@ -230,10 +230,11 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".hero .hud-chip", &[("font-size", "11px"), ("letter-spacing", "0.02em"), ("text-transform", "none")]);
     s.rule(".hero .hud-chip:hover", &[("background", "var(--flame)"), ("color", "var(--on-flame)")]);
     s.rule(".print", &[("position", "absolute"), ("inset", "0"), ("z-index", "0"), ("margin", "0"), ("overflow", "hidden")]);
-    s.rule(".print-still,.print-still img,.print-video,.print-live,.ending-still,.ending-still img", &[("position", "absolute"), ("inset", "0"), ("display", "block"), ("width", "100%"), ("height", "100%")]);
-    s.rule(".print-still img,.print-video,.ending-still img", &[("object-fit", "cover"), ("image-rendering", "pixelated")]);
-    s.rule(".print-video,.print-live", &[("opacity", "0"), ("transition", "opacity 0.25s ease")]);
-    s.rule(".print[data-video] .print-video,.print[data-live] .print-live", &[("opacity", "1")]);
+    s.rule(".print-still,.print-still img,.print-live,.ending-still,.ending-still img", &[("position", "absolute"), ("inset", "0"), ("display", "block"), ("width", "100%"), ("height", "100%")]);
+    s.rule(".print-still img,.ending-still img", &[("object-fit", "cover"), ("image-rendering", "crisp-edges"), ("image-rendering", "pixelated")]);
+    s.rule(".print-live", &[("object-fit", "cover"), ("image-rendering", "crisp-edges"), ("image-rendering", "pixelated"), ("opacity", "0"), ("transition", "opacity 0.3s ease")]);
+    s.rule(".print[data-live] .print-live", &[("opacity", "1")]);
+    s.rule(".print[data-live] .print-still", &[("visibility", "hidden"), ("transition", "visibility 0s 0.3s")]);
     s.rule(".print-shade", &[("display", "none")]);
     s.rule(".dither-hero", &[("position", "absolute"), ("left", "0"), ("bottom", "0"), ("z-index", "1"), ("border", "0"), ("scale", "1 -1"), ("pointer-events", "none")]);
     s.rule(".hero-words", &[("position", "relative"), ("z-index", "2"), ("grid-row", "2"), ("justify-self", "end"), ("display", "flex"), ("flex-direction", "column"), ("box-sizing", "border-box"), ("width", "min(var(--col),calc(100% - 2 * var(--gutter)))"), ("margin", "clamp(6px,2.6vh,30px) var(--gutter) var(--foot) 0")]);
@@ -440,6 +441,9 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
         m.rule(".contents", &[("grid-template-columns", "repeat(2,minmax(0,1fr))")]);
     });
     s.media("(max-width: 700px)", |m| {
+        m.rule(".print,.ending-still,.ending-shade", &[("aspect-ratio", "1 / 1.06")]);
+        m.rule(".print-still img,.print-live", &[("object-position", "50% 72%")]);
+        m.rule(".ending-still img", &[("object-position", "50% 60%")]);
         m.rule(".pick-head", &[("display", "none")]);
         m.rule(".pick", &[("grid-template-columns", "10px minmax(0,1fr) 70px 44px"), ("grid-template-areas", "\"cur name b b\" \". bars c x\""), ("gap", "8px 12px"), ("padding", "13px 14px 12px")]);
         m.rule(".pick-cur", &[("grid-area", "cur")]);

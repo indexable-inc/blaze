@@ -8,7 +8,6 @@ use core::fmt::Write as _;
 use blaze_own::{Alloc, String as OwnString};
 
 use crate::html::{HtmlDoc, write_escaped, write_href};
-use crate::pages::sha256_hex_prefix;
 use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
 use crate::{BuildInputs, SiteGenError};
@@ -356,7 +355,6 @@ pub(crate) fn render_home<'a>(
     let mut doc = HtmlDoc::new_in(32 * 1024, alloc);
     let page_title = "blaze: the Rust compiler built for AI agents";
     let desc = "blaze rebuilds your edits in milliseconds, so an agent can check every change it makes. It is a drop-in: your existing Rust projects work unchanged.";
-    let og_ver = sha256_hex_prefix(inputs.og_mp4_bytes, 12, alloc);
 
     doc.raw("<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\" />\n")
         .meta("viewport", "width=device-width, initial-scale=1")
@@ -371,17 +369,22 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" />\n");
     doc.meta("description", desc)
         .meta("twitter:card", "summary_large_image")
-        .meta_prop("og:type", "video.other")
+        .meta_prop("og:type", "website")
         .meta_prop("og:site_name", "blaze")
         .meta_prop("og:title", page_title)
         .meta_prop("og:description", desc);
     if !served.origin.is_empty() {
         let _ = write!(
             doc.buf,
-            "<link rel=\"canonical\" href=\"{}{}/\" />\n<meta property=\"og:url\" content=\"{}{}/\" />\n<meta property=\"og:image\" content=\"{}{}/og.png\" />\n<meta property=\"og:video\" content=\"{}{}/og.mp4?v={}\" />\n",
-            served.origin, served.base, served.origin, served.base, served.origin, served.base, served.origin, served.base, og_ver.as_str()
+            "<link rel=\"canonical\" href=\"{}{}/\" />\n<meta property=\"og:url\" content=\"{}{}/\" />\n<meta property=\"og:image\" content=\"{}{}/og.png\" />\n",
+            served.origin, served.base, served.origin, served.base, served.origin, served.base
         );
     }
+    doc.raw("<link rel=\"preload\" href=\"");
+    write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
+    doc.raw("\" as=\"image\" type=\"image/webp\" media=\"(max-width: 700px)\" fetchpriority=\"high\" />\n<link rel=\"preload\" href=\"");
+    write_href(&mut doc.buf, served, "/brand/first-fire.webp");
+    doc.raw("\" as=\"image\" type=\"image/webp\" media=\"not all and (max-width: 700px)\" fetchpriority=\"high\" />\n");
     write_head_assets(&mut doc.buf, served, true);
     doc.script_module_shim(served, "/blaze_shim.js", "/blaze_site.wasm");
     doc.raw("</head>\n<body class=\"home\">\n");
@@ -395,7 +398,7 @@ pub(crate) fn render_home<'a>(
     doc.raw("<section class=\"hero machine\" id=\"top\">\n");
     write_bar(&mut doc.buf, served, inputs.yc_svg, false);
     doc.raw("<figure class=\"print\"><picture class=\"print-still\"><source media=\"(max-width: 700px)\" srcset=\"");
-    write_href(&mut doc.buf, served, "/brand/first-fire-phone-poster.webp");
+    write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
     doc.raw("\" width=\"400\" height=\"500\" /><img src=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire.webp");
     doc.raw("\" width=\"1200\" height=\"675\" fetchpriority=\"high\" alt=\"An isometric pixel-art clearing with a robot at a terminal wired to a furnace-engine and a flame-tailed fox.\" /></picture><canvas class=\"print-live\" aria-hidden=\"true\"></canvas><span class=\"print-shade\" aria-hidden=\"true\"></span></figure>\n");

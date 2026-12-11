@@ -76,7 +76,6 @@ pub struct BuildInputs<'a> {
     pub tweets_json: &'a str,
     pub github_json: &'a str,
     pub brand_json: &'a str,
-    pub og_mp4_bytes: &'a [u8],
     pub shim_js_bytes: &'a [u8],
     pub wasm_bytes: &'a [u8],
 }

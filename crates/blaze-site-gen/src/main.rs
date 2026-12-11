@@ -191,7 +191,6 @@ fn main(
     let tweets_bytes = read_optional(cx, &root, "site/gen/tweets.json", alloc);
     let github_bytes = read_optional(cx, &root, "site/gen/github.json", alloc);
     let brand_bytes = read_optional(cx, &root, "site/gen/brand.json", alloc);
-    let og_mp4_bytes = read_optional(cx, &root, "site/static/og.mp4", alloc);
     let shim_bytes = read_optional(cx, &root, "site/static/blaze_shim.js", alloc);
     let wasm_bytes = read_optional(cx, &root, wasm_path, alloc);
 
@@ -201,7 +200,6 @@ fn main(
         tweets_json: core::str::from_utf8(tweets_bytes.as_slice()).unwrap_or("{}"),
         github_json: core::str::from_utf8(github_bytes.as_slice()).unwrap_or("{}"),
         brand_json: core::str::from_utf8(brand_bytes.as_slice()).unwrap_or("{}"),
-        og_mp4_bytes: og_mp4_bytes.as_slice(),
         shim_js_bytes: shim_bytes.as_slice(),
         wasm_bytes: wasm_bytes.as_slice(),
     };
