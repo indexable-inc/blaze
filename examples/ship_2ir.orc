@@ -3,7 +3,7 @@
 swarm ship_2ir [budget: wall 90m, cpu 6]:
 
 # Agent and run declarations are top-level. Every job declares prior, probe, stop_when, and time ladder.
-agent fix_frontend [engine: codex, model: gpt-6.2-sol:low -> gpt-6.2-sol:med @ 10m, lease: crates/blaze-typeck/**, uses: cpu]:
+agent fix_frontend [engine: codex, model: gpt-6.3-astra:low -> gpt-6.3-astra:med @ 10m, lease: crates/blaze-typeck/**, uses: cpu]:
     prompt: "Tighten body lowering and resolve 2-IR typeck mismatches"
     done when: "test -f .swarm/fix_frontend.ok"
     prior: expected = guess(17m, because: "v6 typeck body-lowering sweep took 16m-18m"), p_hang = guess(0.10, because: "codex editing loops stall ~1 in 10 runs")
