@@ -816,6 +816,7 @@ struct MbExpr {
     bool is_slice_len;
     bool is_array_index;
     bool is_slice_range_index;
+    bool is_index_mutable;
     bool for_is_range;
     bool for_is_rev_range;
     bool for_is_chunks;
