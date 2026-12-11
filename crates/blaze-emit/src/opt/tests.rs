@@ -1228,7 +1228,20 @@ pub(super) mod std_readiness_tests {
                 if s == Symbol::of_name("fmodf") {
                     return Some(fmodf as *const () as usize as u64);
                 }
-                for name in [c"__udivti3", c"__divti3", c"__umodti3", c"__modti3"] {
+                for name in [
+                    c"__udivti3",
+                    c"__divti3",
+                    c"__umodti3",
+                    c"__modti3",
+                    c"__fixdfti",
+                    c"__fixunsdfti",
+                    c"__fixsfti",
+                    c"__fixunssfti",
+                    c"__floattidf",
+                    c"__floatuntidf",
+                    c"__floattisf",
+                    c"__floatuntisf",
+                ] {
                     if s == Symbol::of_name(name.to_str().expect("ASCII runtime symbol")) {
                         use blaze_sys::posix::thread::{RTLD_DEFAULT, dlsym};
                         // SAFETY: the name is NUL-terminated and the search handle is valid.
@@ -4597,6 +4610,248 @@ block4 normal:
                 assert_eq!(f_bal(nv, sv), expected, "Balanced diverged on ({nv}, {sv})");
                 assert_eq!(f_rel(nv, sv), expected, "Release diverged on ({nv}, {sv})");
             }
+        }
+    }
+
+    #[test]
+    fn misel_a64_int_float_and_i128_conversions() {
+        use blaze_lir::VerifiedFunc;
+        use crate::opt::{CallMode, misel};
+
+        let alloc = test_alloc();
+        let build_conv = |op: Op, flags: Flags, from: Ty, to: Ty| {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            if from == Ty::I128 {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(to)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let ptr = b.param(Ty::PTR);
+                let x = b.load(Ty::I128, Flags::NONE, ptr, 0, MemAttrs::aligned(4));
+                let y = b.convert(op, flags, to, x);
+                b.ret(&[y]);
+            } else if to == Ty::I128 {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from), Param::of(Ty::PTR)], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let x = b.param(from);
+                let out_ptr = b.param(Ty::PTR);
+                let y = b.convert(op, flags, Ty::I128, x);
+                b.store(Flags::NONE, y, out_ptr, 0, MemAttrs::aligned(4));
+                b.ret(&[]);
+            } else {
+                let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                let x = b.param(from);
+                let y = b.convert(op, flags, to, x);
+                b.ret(&[y]);
+            }
+            VerifiedFunc::new(b.finish().expect("finish")).expect("verify")
+        };
+
+        #[derive(Clone, Copy)]
+        enum ConvCase {
+            U32ToF64,
+            I64ToF64,
+            I128ToF64,
+            U128ToF64,
+            I128ToF32,
+            U128ToF32,
+            F64ToI64,
+            F64ToU64,
+            F64ToI128,
+            F64ToU128,
+            F32ToI128,
+            F32ToU128,
+            F64ToI128InRange,
+            F64ToU128InRange,
+            F32ToF64,
+            F64ToF32,
+        }
+
+        let cases: &[(ConvCase, Op, Flags, Ty, Ty)] = &[
+            (ConvCase::U32ToF64, Op::UitoFp, Flags::NONE, Ty::I32, Ty::F64),
+            (ConvCase::I64ToF64, Op::SitoFp, Flags::NONE, Ty::I64, Ty::F64),
+            (ConvCase::I128ToF64, Op::SitoFp, Flags::NONE, Ty::I128, Ty::F64),
+            (ConvCase::U128ToF64, Op::UitoFp, Flags::NONE, Ty::I128, Ty::F64),
+            (ConvCase::I128ToF32, Op::SitoFp, Flags::NONE, Ty::I128, Ty::F32),
+            (ConvCase::U128ToF32, Op::UitoFp, Flags::NONE, Ty::I128, Ty::F32),
+            (ConvCase::F64ToI64, Op::FptoSi, Flags::NONE, Ty::F64, Ty::I64),
+            (ConvCase::F64ToU64, Op::FptoUi, Flags::NONE, Ty::F64, Ty::I64),
+            (ConvCase::F64ToI128, Op::FptoSi, Flags::NONE, Ty::F64, Ty::I128),
+            (ConvCase::F64ToU128, Op::FptoUi, Flags::NONE, Ty::F64, Ty::I128),
+            (ConvCase::F32ToI128, Op::FptoSi, Flags::NONE, Ty::F32, Ty::I128),
+            (ConvCase::F32ToU128, Op::FptoUi, Flags::NONE, Ty::F32, Ty::I128),
+            (ConvCase::F64ToI128InRange, Op::FptoSi, Flags::IN_RANGE, Ty::F64, Ty::I128),
+            (ConvCase::F64ToU128InRange, Op::FptoUi, Flags::IN_RANGE, Ty::F64, Ty::I128),
+            (ConvCase::F32ToF64, Op::Fpext, Flags::NONE, Ty::F32, Ty::F64),
+            (ConvCase::F64ToF32, Op::Fptrunc, Flags::NONE, Ty::F64, Ty::F32),
+        ];
+
+        let opts = misel::MIseOpts {
+            machine: MAC_ARM64,
+            call_mode: CallMode::GotSlot,
+            scratch_gpr_order: None,
+            preserve_all_cold: false,
+            call_clobbers: &[],
+            internal_fast: false,
+            internal_fast_calls: &[],
+            fast_mode: false,
+            sfi: None,
+        };
+
+        for &(case, op, flags, from, to) in cases {
+            let vf = build_conv(op, flags, from, to);
+            misel::check_misel_subset(&vf.view(), &NoNames, opts)
+                .unwrap_or_else(|e| panic!("misel subset must accept {op:?} {from:?}->{to:?}: {e}"));
+            let (emitted, _, _) = misel::emit_mfunc_ssa_a64_with_verify(vf.verified(), &NoNames, opts, true, alloc)
+                .unwrap_or_else(|e| panic!("misel emit failed for {op:?} {from:?}->{to:?}: {e}"));
+            assert!(!emitted.code.is_empty());
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let (exec, _) = load_exec_with_syms(emitted, &[]);
+                match case {
+                    ConvCase::U32ToF64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(u32) -> f64>() };
+                        for v in [0u32, 1, 42, u32::MAX] {
+                            assert_eq!(f(v).to_bits(), f64::from(v).to_bits());
+                        }
+                    }
+                    ConvCase::I64ToF64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(i64) -> f64>() };
+                        for v in [i64::MIN, -42, 0, 42, i64::MAX] {
+                            assert_eq!(f(v).to_bits(), (v as f64).to_bits());
+                        }
+                    }
+                    ConvCase::I128ToF64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(*const i128) -> f64>() };
+                        for v in [i128::MIN, -1_000_000_000_000_000_000_000i128, -1, 0, 1, i128::MAX] {
+                            assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+                        }
+                    }
+                    ConvCase::U128ToF64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(*const u128) -> f64>() };
+                        for v in [0u128, 1, 1u128 << 100, u128::MAX] {
+                            assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+                        }
+                    }
+                    ConvCase::I128ToF32 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(*const i128) -> f32>() };
+                        for v in [i128::MIN, -42, 0, 42, i128::MAX] {
+                            assert_eq!(f(&v).to_bits(), (v as f32).to_bits());
+                        }
+                    }
+                    ConvCase::U128ToF32 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(*const u128) -> f32>() };
+                        for v in [0u128, 42, 1u128 << 100, u128::MAX] {
+                            assert_eq!(f(&v).to_bits(), (v as f32).to_bits());
+                        }
+                    }
+                    ConvCase::F64ToI64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> i64>() };
+                        for v in [f64::NAN, f64::NEG_INFINITY, f64::MIN, -42.9, -0.0, 0.0, 42.9, f64::MAX, f64::INFINITY] {
+                            assert_eq!(f(v), v as i64);
+                        }
+                    }
+                    ConvCase::F64ToU64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> u64>() };
+                        for v in [f64::NAN, f64::NEG_INFINITY, -1.0, -0.5, -0.0, 0.0, 42.9, f64::MAX, f64::INFINITY] {
+                            assert_eq!(f(v), v as u64);
+                        }
+                    }
+                    ConvCase::F64ToI128 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut i128)>() };
+                        for v in [
+                            f64::NAN,
+                            f64::NEG_INFINITY,
+                            f64::MIN,
+                            -170141183460469231731687303715884105728.0, // -2^127
+                            -42.9,
+                            -0.0,
+                            0.0,
+                            42.9,
+                            170141183460469231731687303715884105728.0, // 2^127
+                            f64::MAX,
+                            f64::INFINITY,
+                        ] {
+                            let mut got = 0i128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as i128, "f64->i128 misel mismatch on {v:?}");
+                        }
+                    }
+                    ConvCase::F64ToU128 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut u128)>() };
+                        for v in [
+                            f64::NAN,
+                            f64::NEG_INFINITY,
+                            -1.0,
+                            -0.5,
+                            -0.0,
+                            0.0,
+                            0.9999,
+                            1.0,
+                            42.9,
+                            340282366920938463463374607431768211456.0, // 2^128
+                            f64::MAX,
+                            f64::INFINITY,
+                        ] {
+                            let mut got = 0u128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as u128, "f64->u128 misel mismatch on {v:?}");
+                        }
+                    }
+                    ConvCase::F32ToI128 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f32, *mut i128)>() };
+                        for v in [f32::NAN, f32::NEG_INFINITY, f32::MIN, -42.9, 0.0, 42.9, f32::MAX, f32::INFINITY] {
+                            let mut got = 0i128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as i128, "f32->i128 misel mismatch on {v:?}");
+                        }
+                    }
+                    ConvCase::F32ToU128 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f32, *mut u128)>() };
+                        for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.5, 0.0, 0.5, 1.0, 42.9, f32::MAX, f32::INFINITY] {
+                            let mut got = 0u128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as u128, "f32->u128 misel mismatch on {v:?}");
+                        }
+                    }
+                    ConvCase::F64ToI128InRange => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut i128)>() };
+                        for v in [-42.9, 0.0, 42.9, 1e20, -1e20] {
+                            let mut got = 0i128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as i128);
+                        }
+                    }
+                    ConvCase::F64ToU128InRange => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64, *mut u128)>() };
+                        for v in [0.0, 1.0, 42.9, 1e20] {
+                            let mut got = 0u128;
+                            f(v, &mut got);
+                            assert_eq!(got, v as u128);
+                        }
+                    }
+                    ConvCase::F32ToF64 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f32) -> f64>() };
+                        for v in [-1.5f32, -0.0, 0.0, 1.5, f32::INFINITY] {
+                            assert_eq!(f(v).to_bits(), f64::from(v).to_bits());
+                        }
+                    }
+                    ConvCase::F64ToF32 => {
+                        let f = unsafe { exec.as_fn::<extern "C" fn(f64) -> f32>() };
+                        for v in [-1.5f64, -0.0, 0.0, 1.5, f64::INFINITY] {
+                            assert_eq!(f(v).to_bits(), (v as f32).to_bits());
+                        }
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+            let _ = case;
         }
     }
 }
