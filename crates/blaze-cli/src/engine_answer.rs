@@ -1535,16 +1535,39 @@ impl<'a> Stored<'a> {
         self.for_each_woken_reader_on(page, blaze_engine::CellDelta::all(*cell), visit)
     }
 
-    /// The units planner and script ordering consume these full prior results: from a current
-    /// shard, or from the row's page when the index is absent (resolving `TaskId`s through the
-    /// `BEXT` `TaskTable` on compact `BER7`/`BEP7` roots).
-    pub(crate) fn planner_row<'r>(&self, name: Name, alloc: SharedAlloc<'r>) -> Result<Option<blaze_engine::Row<'r>>, PagesError> {
-        if self.root.is_compact() && self.headers.current().is_none() {
-            let Some(page) = self.page(name)? else { return Ok(None) };
-            let Some(tasks) = self.task_table()? else { return Ok(None) };
-            return Ok(page.row_with_tasks(name, tasks).map(|row| row.to_owned_with_tasks(tasks, alloc)));
+    /// Reads `name`'s full stored [`blaze_engine::Row`] for ANY task kind (Rules 30, 54):
+    /// uses the O(1) header-shard fast path for planner kinds (`Units`, `UnitGraph`, `Fetch`,
+    /// `Script`) when `Headers::Current` is present, and reads directly from the content page for
+    /// all other kinds (`Signature`, `ImplBucket`, `BodyCheck`, `CrateScope`, ...) and when
+    /// headers are absent — eliminating the class of silent `Ok(None)` bugs on non-planner kinds.
+    pub(crate) fn row<'r>(&self, name: Name, alloc: SharedAlloc<'r>) -> Result<Option<blaze_engine::Row<'r>>, PagesError> {
+        if matches!(name.kind, Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::Script)
+            && !(self.root.is_compact() && self.headers.current().is_none())
+        {
+            return self.headers.planner_row(name, |index| self.headers_at(index), || self.page(name), alloc);
         }
-        self.headers.planner_row(name, |index| self.headers_at(index), || self.page(name), alloc)
+        let Some(page) = self.page(name)? else { return Ok(None) };
+        let Some(stored) = self.row_on(page, name)? else { return Ok(None) };
+        if page.is_compact() || stored.is_gen_reads() {
+            let Some(tasks) = self.task_table()? else { return Ok(None) };
+            return Ok(Some(stored.to_owned_with_tasks(tasks, alloc)));
+        }
+        Ok(Some(stored.to_owned(alloc)))
+    }
+
+    /// Zero-allocation check for whether `name`'s stored row (of ANY task kind, compact or full)
+    /// records a read on any task in `targets_sorted`.
+    pub(crate) fn row_reads_any_of(&self, name: Name, targets_sorted: &[Name]) -> Result<bool, PagesError> {
+        if targets_sorted.is_empty() {
+            return Ok(false);
+        }
+        let Some(page) = self.page(name)? else { return Ok(false) };
+        let Some(stored) = self.row_on(page, name)? else { return Ok(false) };
+        if stored.is_gen_reads() {
+            let Some(tasks) = self.task_table()? else { return Ok(false) };
+            return Ok(stored.gen_reads_with_tasks(tasks).any(|cell| targets_sorted.binary_search(&cell.of).is_ok()));
+        }
+        Ok(stored.reads().any(|(cell, _)| targets_sorted.binary_search(&cell.of).is_ok()))
     }
 
     /// The header index this answer names (the profile's `headers:` word).
@@ -6427,7 +6450,7 @@ mod reach_shard_tests {
         assert!(tasks_loaded.id_of(task_a).is_some(), "TaskTable must contain task_a");
         let hdr_a = stored_hashed.header(task_a).expect("header").expect("task_a header");
         assert_eq!(hdr_a.record, Some(rec_a));
-        let pr_a = stored_hashed.planner_row(task_a, alloc).expect("planner_row").expect("task_a row");
+        let pr_a = stored_hashed.row(task_a, alloc).expect("row").expect("task_a row");
         assert_eq!(pr_a.out, rec_a.0);
 
         let mut visited_cold = std::vec::Vec::new();
@@ -7204,5 +7227,90 @@ mod reach_shard_tests {
             let root = open_root(&cx2, &mut store2, ptr.root, alloc).expect("open").expect("valid");
             assert!(verify_reach_roots(&lent2, tc_root.as_str(), &root, false, alloc, frame2).expect("verify").is_ok(), "rebuilt tool-base reach must be intact");
         }
+    }
+
+    /// Regression + causal proof for Bug 2's root cause (`Stored::row` & `Stored::row_reads_any_of`):
+    /// Under a phase-committed `Headers::Current` answer, `Headers::planner_row` returns `Ok(None)`
+    /// for `Kind::Signature` (because only `Units`/`UnitGraph`/`Fetch`/`Script` are stored full in
+    /// header shards), whereas `Stored::row` and `Stored::row_reads_any_of` read directly from the
+    /// content page and find both the `Kind::Signature` row and its `Kind::CrateScope` reads.
+    #[test]
+    fn stored_row_and_row_reads_any_of_cover_signature_under_current_headers() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let io = bstd::io::Io::simulated(bstd::sim::World::new(77, bstd::sim::Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let fs = io.fs();
+        let err = io.err();
+        let clock = io.clock();
+        let frame = cx.frame();
+        let erased = blaze_own::Erased::new(frame);
+        let home = crate::home::Home::open_in(&cx, &fs, None, "home", frame).expect("home");
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 1 }, heap.alloc()).expect("open");
+        let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("store");
+
+        let tools = blaze_engine::Tools::for_tests(1);
+        let toolchain = blaze_toolchain::PINNED;
+        let target = crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin);
+        let file = Name::new(Kind::FileItems, ContentId::of("sig-row-file", b"dep/src/lib.rs"));
+        let sig = Name::new(Kind::Signature, ContentId::of("sig-row-task", b"dep/src/lib.rs"));
+        let scope = Name::new(Kind::CrateScope, ContentId::of("sig-row-scope", b"dep_test"));
+        let other_scope = Name::new(Kind::CrateScope, ContentId::of("sig-row-other", b"other"));
+        let read_cell = blaze_engine::CellId { of: scope, cell: blaze_drive::cells::WHOLE };
+        let sig_src = ContentId::of("sig-row-src", b"s");
+        let sig_rec = blaze_drive::key::content_key(b"sig-payload");
+        store.put(&cx, sig_rec, b"sig-payload").expect("put sig");
+
+        let mut kept = Kept::new_in(alloc);
+        kept.answer.serial = Gen(1);
+        kept.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(sig);
+        let mut reads = blaze_own::Vec::new_in(alloc);
+        reads.push((read_cell, blaze_drive::key::ABSENT));
+        kept.answer.rows.insert(sig, Row {
+            key: tools.key(sig, &sig_src),
+            phase: Phase::new(Stage::Heads, 0),
+            file,
+            source: sig_src,
+            out: sig_rec.0,
+            serial: Gen(1),
+            defines: blaze_own::Vec::new_in(alloc),
+            reads,
+            by_cell: blaze_own::Vec::new_in(alloc),
+            findings: 0,
+            inline: false,
+            failed: false,
+        });
+        kept.causes.insert(sig, (Gen(1), Cause::New));
+        kept.records.insert(sig, sig_rec);
+
+        let rows = Rows::new_in(frame);
+        let journal = crate::journal_sweep::take(&cx, &fs, home.dir(), home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+        let lines = crate::engine_lines::Lines::new_in(alloc).record();
+        let _ = save_edit(
+            &cx, &mut store, &lent, "sig.current", toolchain, target, &tools, &kept,
+            Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+        ).expect("save_edit");
+        lent.commit().expect("commit");
+
+        let ptr = load_pointer(&cx, &mut store, "sig.current").expect("load").expect("present").expect("valid");
+        assert!(ptr.headers.current().is_some(), "phase commit must write Headers::Current");
+        let root = open_root(&cx, &mut store, ptr.root, alloc).expect("open").expect("valid");
+        let snap = store.snapshot_in(alloc).expect("snap");
+        let stored = Stored::new(&root, &snap, &ptr.headers, pages::Check::Store, alloc);
+
+        // Causal control: `Headers::planner_row` returns `Ok(None)` for `Kind::Signature`.
+        assert!(
+            ptr.headers.planner_row(sig, |index| stored.headers_at(index), || stored.page(sig), alloc).expect("planner_row").is_none(),
+            "control: Headers::planner_row must return None for Kind::Signature (the bug our unification eliminates)",
+        );
+
+        // Unified `Stored::row` and `Stored::row_reads_any_of` must find the `Kind::Signature` row
+        // and detect its `Kind::CrateScope` read under `Headers::Current`.
+        let got = stored.row(sig, alloc).expect("stored.row").expect("Kind::Signature row must be found");
+        assert_eq!(got.out, sig_rec.0);
+        assert!(stored.row_reads_any_of(sig, &[scope]).expect("reads scope"));
+        assert!(!stored.row_reads_any_of(sig, &[other_scope]).expect("does not read other_scope"));
     }
 }
