@@ -403,6 +403,12 @@ static void test_end_to_end_live_c99_compile_and_run(void) {
         "}\n"
         "typedef struct BoxedHandle { int64_t token; } BoxedHandle;\n"
         "static int64_t consume_boxed(BoxedHandle h) { return h.token * 3; }\n"
+        "typedef struct CustomCounter { int64_t next, end; } CustomCounter;\n"
+        "typedef struct CustomOption { bool some; int64_t value; } CustomOption;\n"
+        "static CustomOption custom_next(CustomCounter *counter) {\n"
+        "    if (counter->next == counter->end) return (CustomOption){ false, 0 };\n"
+        "    return (CustomOption){ true, counter->next++ };\n"
+        "}\n"
         "typedef struct PairKey { int64_t k; int64_t v; } PairKey;\n"
         "static PairKey clone_pair_key(const PairKey *p) {\n"
         "    PairKey out = { p->k, p->v + 100 };\n"
@@ -1041,6 +1047,19 @@ static void test_end_to_end_live_c99_compile_and_run(void) {
             mb_iter_free(&p_any_all);
             mb_iter_free(&p_min_nth);
             mb_iter_free(&p_slice_mut);
+        }
+
+        {
+            MbIterPipeline custom;
+            mb_iter_init(&custom, 62u);
+            CHECK(mb_iter_set_custom(&custom, "CustomCounter", "(CustomCounter){ 1, 7 }",
+                                     "custom_next", "CustomOption", "some", "value", "int64_t").err == MB_CI_OK);
+            CHECK(mb_iter_add_filter(&custom, "({item} % 2) != 0").err == MB_CI_OK);
+            CHECK(mb_iter_add_map(&custom, "{item} * 2", "int64_t").err == MB_CI_OK);
+            CHECK(mb_iter_term_sum(&custom, "custom_sum", "int64_t").err == MB_CI_OK);
+            CHECK(mb_iter_emit_c99(&custom, &code, 1u).err == MB_CI_OK);
+            mb_ci_buf_puts(&code, "    assert(custom_sum == 18);\n");
+            mb_iter_free(&custom);
         }
 
         mb_ci_buf_puts(&code, "    return 0;\n}\n");

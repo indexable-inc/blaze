@@ -249,7 +249,8 @@ typedef enum MbIterSourceKind {
     MB_ITER_SRC_STR_BYTES,       /* s.bytes() */
     MB_ITER_SRC_STR_CHARS,       /* s.chars() */
     MB_ITER_SRC_REPEAT,          /* core::iter::repeat(v) */
-    MB_ITER_SRC_ONCE             /* core::iter::once(v) */
+    MB_ITER_SRC_ONCE,            /* core::iter::once(v) */
+    MB_ITER_SRC_CUSTOM
 } MbIterSourceKind;
 
 typedef enum MbIterAdapterKind {
@@ -301,6 +302,11 @@ typedef struct MbIterSource {
     bool has_static_size;
     char *elem_c_type;      /* underlying T */
     char *yield_c_type;     /* actual yielded C99 type (e.g. T, const T*, T*) */
+    char *state_c_type;
+    char *next_fn_name;
+    char *option_c_type;
+    char *option_tag;
+    char *option_payload;
     bool inclusive;         /* Range a..=b */
     bool yield_ptr;         /* SliceIter yields const T* vs T */
 } MbIterSource;
@@ -423,6 +429,12 @@ MbCiResult mb_iter_set_repeat(MbIterPipeline *pipe,
 MbCiResult mb_iter_set_once(MbIterPipeline *pipe,
                             const char *val_expr,
                             const char *elem_c_type);
+
+MbCiResult mb_iter_set_custom(MbIterPipeline *pipe,
+                              const char *state_c_type, const char *state_expr,
+                              const char *next_fn_name, const char *option_c_type,
+                              const char *option_tag, const char *option_payload,
+                              const char *yield_c_type);
 
 /* Adapter builders (templates use `{item}` for current item variable) */
 MbCiResult mb_iter_add_map(MbIterPipeline *pipe,

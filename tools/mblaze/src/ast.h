@@ -685,7 +685,10 @@ typedef enum MbRtMethodKind {
     MB_RT_BOX_INTO_RAW,
     MB_RT_BOX_FROM_RAW,
     MB_RT_ITER_TRY_FOLD,
-    MB_RT_ITER_SKIP_WHILE
+    MB_RT_ITER_SKIP_WHILE,
+    MB_RT_ITER_ADAPTER,
+    MB_RT_ITER_CONSUMER,
+    MB_RT_ITER_LOOP
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
