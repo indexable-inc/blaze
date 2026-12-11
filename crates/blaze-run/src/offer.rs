@@ -29,7 +29,9 @@ use core::fmt;
 use blaze_own::{AVec, Alloc, Vec};
 
 use crate::tier::Callee;
-use crate::{CodeId, Hex, InstanceKey, Plant};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeId, Hex, InstanceKey};
 
 /// One instance's body as the offer sees it: its code identity, and its size in LIR
 /// instructions.
@@ -95,7 +97,7 @@ pub fn offer<'a>(
     bound: OfferBound,
     alloc: Alloc<'a>,
 ) -> Result<AVec<'a, Callee>, OfferError> {
-    offer_planted(root, graph, bound, alloc, Plant::None)
+    offer_inner(root, graph, bound, alloc, false)
 }
 
 /// A candidate in the heap: the instance an edge reached, the edge's heat, its body, and the
@@ -123,12 +125,23 @@ fn before(a: &Candidate, b: &Candidate) -> bool {
 
 /// [`offer`] with a safeguard taken out for the tests' planted-bug control:
 /// [`Plant::IgnoreTotal`] takes a body whatever the running total.
+#[cfg(test)]
 pub(crate) fn offer_planted<'a>(
     root: InstanceKey,
     graph: &dyn Graph,
     bound: OfferBound,
     alloc: Alloc<'a>,
     plant: Plant,
+) -> Result<AVec<'a, Callee>, OfferError> {
+    offer_inner(root, graph, bound, alloc, plant == Plant::IgnoreTotal)
+}
+
+fn offer_inner<'a>(
+    root: InstanceKey,
+    graph: &dyn Graph,
+    bound: OfferBound,
+    alloc: Alloc<'a>,
+    ignore_total: bool,
 ) -> Result<AVec<'a, Callee>, OfferError> {
     // `taken` is kept sorted by instance (it is the answer); `refused` sorted too. Both are as
     // long as the instances decided, which the bounds keep small, so a shifting insert is
@@ -154,7 +167,7 @@ pub(crate) fn offer_planted<'a>(
             Err(at) => at,
         };
         let size = u64::from(next.size);
-        let under_total = plant == Plant::IgnoreTotal || running + size <= u64::from(bound.total);
+        let under_total = ignore_total || running + size <= u64::from(bound.total);
         if next.size > bound.one || !under_total {
             refused.insert_shift(at_refused, next.instance);
             continue;

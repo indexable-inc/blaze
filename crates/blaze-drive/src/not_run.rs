@@ -49,9 +49,16 @@ impl core::fmt::Display for NotRunError {
 }
 
 /// The waited tasks of `failures`, grouped by cause: groups sorted by cause, each group's tasks
-/// sorted and without repeats. A cause with no waited task makes no group. `O(n log n + n d)`
-/// for `n` failures and chains `d` long.
+/// sorted and without repeats. A cause with no waited task makes no group. `O(n log n)`
+/// for `n` failures regardless of chain depth.
 pub fn by_cause<'a>(failures: &[TaskFailure], alloc: Alloc<'a>) -> Result<AVec<'a, NotRun<'a>>, NotRunError> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Unvisited,
+        Visiting,
+        Done(Cause),
+    }
+
     // (name, what it waited on), sorted by name: `None` for a failure of its own.
     let mut on: AVec<'a, (Name, Option<Name>)> = Vec::with_capacity_in(failures.len(), alloc);
     for failure in failures {
@@ -62,32 +69,61 @@ pub fn by_cause<'a>(failures: &[TaskFailure], alloc: Alloc<'a>) -> Result<AVec<'
         on.push((failure.name, waited));
     }
     on.sort_unstable_by_key(|(name, _)| *name);
+    let mut state: AVec<'a, State> = Vec::from_elem_in(State::Unvisited, on.len(), alloc);
+    let mut path: AVec<'a, usize> = Vec::new_in(alloc);
     // (cause, waited task), one a waited failure.
-    let mut pairs: AVec<'a, (Cause, Name)> = Vec::new_in(alloc);
-    for &(name, first) in on.iter() {
-        let Some(mut at) = first else { continue };
-        let mut steps = 0usize;
-        let cause = loop {
-            match on.binary_search_by_key(&at, |(name, _)| *name) {
-                Err(_) => break Cause::Dropped(at),
-                Ok(i) => match on[i].1 {
-                    None => break Cause::Failed(at),
-                    Some(next) => {
-                        steps += 1;
-                        // A chain longer than the list repeats a name: a ring.
-                        if steps > on.len() {
-                            return Err(NotRunError::Cycle { at: name });
-                        }
-                        at = next;
+    let waited_count = on.iter().filter(|(_, w)| w.is_some()).count();
+    let mut pairs: AVec<'a, (Cause, Name)> = Vec::with_capacity_in(waited_count, alloc);
+    for i in 0..on.len() {
+        let (name, first) = on[i];
+        let Some(mut next) = first else {
+            state[i] = State::Done(Cause::Failed(name));
+            continue;
+        };
+        let cause = match state[i] {
+            State::Done(cause) => cause,
+            State::Visiting => return Err(NotRunError::Cycle { at: name }),
+            State::Unvisited => {
+                path.clear();
+                path.push(i);
+                state[i] = State::Visiting;
+                let resolved = loop {
+                    match on.binary_search_by_key(&next, |(name, _)| *name) {
+                        Err(_) => break Cause::Dropped(next),
+                        Ok(j) => match state[j] {
+                            State::Done(cause) => break cause,
+                            State::Visiting => return Err(NotRunError::Cycle { at: name }),
+                            State::Unvisited => match on[j].1 {
+                                None => {
+                                    let cause = Cause::Failed(on[j].0);
+                                    state[j] = State::Done(cause);
+                                    break cause;
+                                }
+                                Some(after) => {
+                                    state[j] = State::Visiting;
+                                    path.push(j);
+                                    next = after;
+                                }
+                            },
+                        },
                     }
-                },
+                };
+                for &idx in path.iter() {
+                    state[idx] = State::Done(resolved);
+                }
+                resolved
             }
         };
         pairs.push((cause, name));
     }
     pairs.sort_unstable();
     pairs.dedup();
-    let mut groups: AVec<'a, NotRun<'a>> = Vec::new_in(alloc);
+    let group_count = pairs
+        .iter()
+        .enumerate()
+        .filter(|&(idx, &(cause, _))| idx == 0 || pairs[idx - 1].0 != cause)
+        .count();
+    let mut groups: AVec<'a, NotRun<'a>> = Vec::with_capacity_in(group_count, alloc);
     let mut i = 0;
     while i < pairs.len() {
         let cause = pairs[i].0;

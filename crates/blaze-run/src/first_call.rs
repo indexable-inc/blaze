@@ -155,8 +155,8 @@ impl State {
 impl core::error::Error for Error {}
 
 /// A safeguard taken out, for the simulation's planted-bug controls (rule 43).
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code, reason = "only the tests plant a bug"))]
 pub(crate) enum Slip {
     None,
     /// A second thread firing an asked slot asks the parent again.
@@ -178,6 +178,7 @@ pub struct FirstCall<'a> {
     by_symbol: Map<Symbol, SlotId, FixedState, Alloc<'a>>,
     /// Threads waiting in a stub, each with its slot; at most `config.most_waiters`.
     waiters: AVec<'a, (SlotId, ThreadId)>,
+    #[cfg(test)]
     pub(crate) slip: Slip,
 }
 
@@ -188,6 +189,7 @@ impl<'a> FirstCall<'a> {
             rows: Vec::new_in(alloc),
             by_symbol: Map::new(MapOpts { hasher: FixedState, alloc: alloc, capacity: None }),
             waiters: Vec::new_in(alloc),
+            #[cfg(test)]
             slip: Slip::None,
         }
     }
@@ -280,6 +282,7 @@ impl<'a> FirstCall<'a> {
                 out.push(Do::Ask { slot, symbol: row.symbol });
             }
             State::Known(code) => self.publish(slot, code, out)?,
+            #[cfg(test)]
             State::Asked { .. } if self.slip == Slip::AskTwice => out.push(Do::Ask { slot, symbol: row.symbol }),
             // Single flight: the ask or the publish under way answers this thread too.
             State::Asked { .. } | State::Publishing(_) => {}
@@ -322,7 +325,11 @@ impl<'a> FirstCall<'a> {
             return Err(Error::NotPublishing { slot, state });
         };
         self.row_mut(slot)?.state = State::Bound(code);
-        if self.slip != Slip::WakeBeforeStore {
+        #[cfg(test)]
+        let wake_early = self.slip == Slip::WakeBeforeStore;
+        #[cfg(not(test))]
+        let wake_early = false;
+        if !wake_early {
             self.wake(slot, Woken::Again, out);
         }
         Ok(())
@@ -346,6 +353,7 @@ impl<'a> FirstCall<'a> {
     fn publish(&mut self, slot: SlotId, code: CodeRef, out: &mut AVec<'_, Do>) -> Result<(), Error> {
         self.row_mut(slot)?.state = State::Publishing(code);
         out.push(Do::Publish { slot, code });
+        #[cfg(test)]
         if self.slip == Slip::WakeBeforeStore {
             self.wake(slot, Woken::Again, out);
         }

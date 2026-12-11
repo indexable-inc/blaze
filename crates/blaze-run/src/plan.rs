@@ -285,8 +285,8 @@ impl fmt::Display for PlanError {
 impl core::error::Error for PlanError {}
 
 /// A safeguard taken out, for the simulation's planted-bug controls. Always `None` outside tests.
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code, reason = "only the tests plant a bug"))]
 pub(crate) enum Plant {
     None,
     /// Only the first moved ask is looked up in the postings.
@@ -338,6 +338,7 @@ pub struct Plan<'a, 'r> {
     fail_fast_skipped: u32,
     decided: bool,
     alloc: Alloc<'a>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -357,6 +358,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             fail_fast_skipped: 0,
             decided: false,
             alloc,
+            #[cfg(test)]
             plant: Plant::None,
         })
     }
@@ -387,10 +389,13 @@ impl<'a, 'r> Plan<'a, 'r> {
         // The candidates: each test a moved ask names, with the least such ask (for `Missed`).
         let mut named: AVec<'_, TestId> = Vec::new_in(self.alloc);
         let mut candidates: AVec<'_, (TestId, Ask)> = Vec::new_in(self.alloc);
+        #[cfg(test)]
         let looked_up = match self.plant {
             Plant::FirstMovedOnly => moved.len().min(1),
             _ => moved.len(),
         };
+        #[cfg(not(test))]
+        let looked_up = moved.len();
         for ask in &moved[..looked_up] {
             named.clear();
             postings.tests_of(*ask, &mut named);
@@ -401,6 +406,9 @@ impl<'a, 'r> Plan<'a, 'r> {
         candidates.sort_unstable();
         candidates.dedup_by(|later, first| later.0 == first.0);
 
+        let kept_count = asked.iter().filter(|one| self.lets_through(one)).count();
+        self.rows.reserve(kept_count);
+        self.by_test.reserve(kept_count);
         for one in asked {
             let head = kept.binary_search_by(|row| row.test.cmp(&one.test)).ok().map(|row| kept[row]);
             let candidate = candidates.binary_search_by(|(test, _)| test.cmp(&one.test)).ok().map(|found| candidates[found].1);
@@ -440,6 +448,7 @@ impl<'a, 'r> Plan<'a, 'r> {
             };
             match (last, candidate) {
                 (Err(missed), _) => self.enqueue(at, missed),
+                #[cfg(test)]
                 (Ok(Last::Failed), _) if self.plant == Plant::KeepFailures => {
                     out.push(Effect::Report { test: one.test, outcome: Outcome::Cached(Basis::Unchanged) });
                 }
@@ -489,7 +498,11 @@ impl<'a, 'r> Plan<'a, 'r> {
 
     /// Drops every unstarted queued row when `--fail-fast` triggers after a failure.
     fn trigger_fail_fast(&mut self) {
-        if self.config.fail_fast != FailFast::On || self.plant == Plant::NoFailFast || self.fail_fast_triggered {
+        #[cfg(test)]
+        let no_fail_fast = self.plant == Plant::NoFailFast;
+        #[cfg(not(test))]
+        let no_fail_fast = false;
+        if self.config.fail_fast != FailFast::On || no_fail_fast || self.fail_fast_triggered {
             return;
         }
         self.fail_fast_triggered = true;
@@ -589,6 +602,7 @@ impl<'a, 'r> Plan<'a, 'r> {
 
     /// The driver's clock reached `now`: every run past its deadline is killed, in row order.
     pub fn tick(&mut self, now: Nanos, out: &mut AVec<'_, Effect>) {
+        #[cfg(test)]
         if self.plant == Plant::NoDeadline {
             return;
         }

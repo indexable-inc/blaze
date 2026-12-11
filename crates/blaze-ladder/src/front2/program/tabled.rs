@@ -236,7 +236,6 @@ pub(super) fn left_out_or_stop(
 /// is then NOT lowered again: rule 77), or a body that does not lower again (`Lower`, filed by
 /// its row path). Before this, `make` returned either from the whole program, so in a survey
 /// one such fn ended the census (survey-left-out-1).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lowered_row<'n>(
     names: &'n Names<'n>,
     prepared: &Prepares<'n>,

@@ -50,7 +50,9 @@ use core::fmt;
 
 use blaze_own::{AVec, BrandedAlloc, DropWith, UnmanagedVec, soa};
 
-use crate::{CodeRef, Plant, SlotId, ThreadId, Tier, Watch};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeRef, SlotId, ThreadId, Tier, Watch};
 
 /// A placed body, by its number among every body the program ever placed: the offset the code
 /// area handed out for it, which is never handed out again (launcher.md, "Code is appended").
@@ -253,6 +255,7 @@ pub struct Slots<'id> {
     freed_through: u64,
     /// The most bodies the code area numbers.
     most_bodies: u32,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -286,6 +289,7 @@ impl<'id> Slots<'id> {
             epoch: 0,
             freed_through: 0,
             most_bodies,
+            #[cfg(test)]
             plant: Plant::None,
         })
     }
@@ -358,8 +362,15 @@ impl<'id> Slots<'id> {
         self.bodies.push(alloc, Placed { slot, tier, code, life: Life::Bound });
         let word = Word::of(body, tier);
         self.table.body_words_mut()[at] = word;
-        let plain = self.table.slot_words()[at] == old || self.plant == Plant::PublishOverStub;
+        #[cfg(test)]
+        let publish_over_stub = self.plant == Plant::PublishOverStub;
+        #[cfg(not(test))]
+        let publish_over_stub = false;
+        #[cfg(test)]
         let early = self.plant == Plant::StoreBeforePlace;
+        #[cfg(not(test))]
+        let early = false;
+        let plain = self.table.slot_words()[at] == old || publish_over_stub;
         if !early {
             out.push(Write::Place { body, slot, code });
         }
@@ -495,8 +506,12 @@ impl<'id> Slots<'id> {
     ) -> usize {
         let mut freed = 0;
         let mut at = 0;
+        #[cfg(test)]
+        let free_early = self.plant == Plant::FreeEarly;
+        #[cfg(not(test))]
+        let free_early = false;
         while at < self.batches.len() {
-            if !self.batches[at].waiting.is_empty() && self.plant != Plant::FreeEarly {
+            if !self.batches[at].waiting.is_empty() && !free_early {
                 at += 1;
                 continue;
             }

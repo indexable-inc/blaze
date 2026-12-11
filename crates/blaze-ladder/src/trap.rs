@@ -63,12 +63,9 @@
 //! name ([`TrapError::NotThisSystem`]) and nothing is entered there anyway (stub.rs `enter` is
 //! AArch64-only).
 #![blaze::host_glue]
-#![cfg_attr(
-    not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))),
-    allow(dead_code, unused_imports, reason = "the handler that uses them exists on AArch64 macOS and Linux only")
-)]
 
 use core::cell::UnsafeCell;
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 use core::ffi::{c_int, c_void};
 use core::ops::Range;
 use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
@@ -340,8 +337,10 @@ impl core::error::Error for TrapError {}
 /// leaves what it caught. Lives on the stack of `Placed::call` for the run.
 pub struct Watch {
     code: Bounds,
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     stack: Bounds,
     /// stub.rs `Stops::jump`: the buffer `leave` returns through.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     jump: usize,
     /// Written only by the handler on the run's own thread, read only by that thread after the
     /// run returned ([`Armed::disarm`]).
@@ -364,9 +363,14 @@ impl Watch {
     /// A watch for a run on THIS thread of the code at `code`, leaving through `jump` (stub.rs
     /// `Stops::jump`). Reads this thread's stack bounds now: never in the handler.
     pub fn new(code: Range<usize>, jump: *mut crate::stub::Jump) -> Result<Watch, TrapError> {
+        let stack = this_stack()?;
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux"))))]
+        let _ = (stack, jump);
         Ok(Watch {
             code: Bounds { lo: code.start, hi: code.end },
-            stack: this_stack()?,
+            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
+            stack,
+            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
             jump: jump as usize,
             caught: UnsafeCell::new(None),
         })
@@ -396,6 +400,7 @@ impl Watch {
 
     /// The trap at `regs`, when it is this run's: the pc in its code, at a `brk`. Run in the
     /// handler on the run's own thread.
+    #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
     fn catch(&self, regs: &Regs) -> Option<Caught> {
         if !self.code.holds(regs.pc) || regs.pc % 4 != 0 {
             return None;
@@ -584,6 +589,7 @@ fn this_stack() -> Result<Bounds, TrapError> {
 }
 
 /// The interrupted thread's registers the handler reads.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 struct Regs {
     pc: usize,
     fp: usize,
@@ -592,21 +598,21 @@ struct Regs {
 
 /// The action SIGTRAP had before this module's: written once, before the handler is installed,
 /// and read only by the handler after.
-#[cfg(unix)]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 struct Previous(UnsafeCell<core::mem::MaybeUninit<blaze_sys::posix::signal::sigaction>>);
 
 // SAFETY: written by the one thread that wins `INSTALLED` before the handler that reads it can
 // run (the handler is installed after the write); never written again.
-#[cfg(unix)]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 unsafe impl Sync for Previous {}
 
-#[cfg(unix)]
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 static PREVIOUS: Previous = Previous(UnsafeCell::new(core::mem::MaybeUninit::uninit()));
 
 /// 0: no handler; 1: one thread is installing it; 2: installed.
 static INSTALLED: AtomicU8 = AtomicU8::new(0);
 
-/// Installs [`on_trap`] for SIGTRAP once per process; a second caller waits (bounded) for the
+/// Installs `on_trap` for SIGTRAP once per process; a second caller waits (bounded) for the
 /// first.
 fn install() -> Result<(), TrapError> {
     match INSTALLED.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
@@ -802,6 +808,7 @@ fn say_other_thread(code: TrapCode, area_offset: u64) {
 }
 
 /// `value` in lowercase hexadecimal, no prefix, in `out`'s tail.
+#[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "linux")))]
 fn hex(value: u64, out: &mut [u8; 16]) -> &[u8] {
     let mut at = out.len();
     let mut rest = value;

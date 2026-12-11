@@ -309,7 +309,6 @@ pub struct BodyWorld<'w, 'n, S = &'n Names<'n>> {
 /// this world was dropped with them: a ctor's `Missing` (an ADT's `Drop` bucket no check made)
 /// reached `make_asked` with nothing to make, and the instance was refused by the bare "the
 /// world has no answer to ..", which no round could fill (rule 3: nothing quietly dropped).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
     names: S,
     keys: &Keys,

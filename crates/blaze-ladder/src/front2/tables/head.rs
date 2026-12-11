@@ -671,7 +671,6 @@ pub fn freeze_seeded<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
 /// [`freeze_seeded`], each need its making met noted in `needed` as it is met (before its seed),
 /// whether the freeze ends made or failed: what a FAILED cell read of other heads, up to and
 /// with the need whose seed failed ([`SeededHeads::failure`]).
-#[allow(clippy::too_many_arguments)]
 fn freeze_noting<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
     names: N,
     sized: Option<LibKey>,
@@ -782,7 +781,6 @@ impl<'n, 'a> MakingFrame<'n, 'a> {
 }
 
 /// Resumable step of [`freeze_noting`] operating on a parked [`MakingFrame`].
-#[allow(clippy::too_many_arguments)]
 fn freeze_frame_step<'n, 'a, N: NamesSource<'n>, H: ConstSource<'n>>(
     names: N,
     frame: &mut MakingFrame<'n, 'a>,
@@ -887,7 +885,6 @@ fn eval_const_into<'n, H: ConstSource<'n>>(
 
 /// Resumable [`ensure_in`]: operates on caller-owned `stack` and records `pending_seed` if a
 /// seed fails with [`FreezeError::Unfrozen`].
-#[allow(clippy::too_many_arguments)]
 fn ensure_in_stack<'n, 'a, N: NamesSource<'n>, H: HeadSource>(
     names: N,
     own: Want,
@@ -937,7 +934,6 @@ enum Need {
 }
 
 /// `target` made in `store` (cell `own`'s freeze), each need seeded from `source`.
-#[allow(clippy::too_many_arguments)]
 fn ensure_in<'n, 'a, N: NamesSource<'n>, H: HeadSource>(
     names: N,
     own: Want,
@@ -1014,7 +1010,6 @@ pub fn seed<'n, N: NamesSource<'n>, H: HeadSource>(names: N, own: Option<Want>, 
     Ok(Seeded::Filed)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn seed_cached<'n, N: NamesSource<'n>, H: HeadSource>(
     names: N,
     own: Option<Want>,
@@ -1388,7 +1383,6 @@ pub fn file_frozen_cached<'n, N: NamesSource<'n>>(
     file_frozen_cached_in(names, cell, frozen, store, keys, &cache.0, None, scratch)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn file_frozen_cached_in<'n, N: NamesSource<'n>>(
     names: N,
     cell: Want,
@@ -2078,14 +2072,15 @@ fn head_result<'a, H: HeadCells>(source: &mut H, want: Want, id: CellId, key: Ke
     }
 }
 
+type HeadTaskMade<'a> = (ContentId, RecordBytes<'a>, AVec<'a, (Cell, ContentId)>, AVec<'a, (CellId, ContentId)>);
+
 /// What [`head_task`] made of `want`: its meaning, bytes, defines and sorted reads.
-#[allow(clippy::type_complexity)]
 fn head_task_made<'a, H: HeadCells>(
     source: &mut H,
     want: Want,
     id: CellId,
     alloc: Alloc<'a>,
-) -> Result<(ContentId, RecordBytes<'a>, AVec<'a, (Cell, ContentId)>, AVec<'a, (CellId, ContentId)>), FreezeError> {
+) -> Result<HeadTaskMade<'a>, FreezeError> {
     let (frozen, read) = source.cell(want)?;
     let out = frozen.meaning();
     let mut bytes = RecordBytes::with_capacity_in(frozen.bytes().len(), alloc);

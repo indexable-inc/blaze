@@ -1180,7 +1180,6 @@ impl<'n> Consts<'n> {
     /// same work list as [`Consts::value`]'s (a cycle is the evaluator's typed refusal).
     /// `build` is the build's table of its checked fn bodies' closures: a closure type among
     /// `args` is laid out from its owner's facts there.
-    #[allow(clippy::too_many_arguments)]
     pub fn value_with_args<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, from: tc::PTys<'_>, args: &[tc::PTy], build: Option<super::const_at::BuildFacts<'_>>, scratch: Alloc<'_>) -> Result<&ConstRecord<Alloc<'static>>, ConstFail> {
         let list = self.args_in_unit(item, from, args, r.store.work_alloc(), scratch)?;
         let build = build.map(|b| EvalBuild { closures: b.closures, coroutines: b.coroutines.map(|coroutines| BuildCoroutines { coroutines, ground: from }) });
@@ -1193,7 +1192,6 @@ impl<'n> Consts<'n> {
     /// read from the root expression (`BodyRootEntry`) under `key` (const_at.rs `block_key` /
     /// `promoted_key`), then evaluated as any constant. `build` as [`Consts::value_with_args`]
     /// takes it.
-    #[allow(clippy::too_many_arguments)]
     pub fn body_value<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, owner: ItemKey, root: BodyRoot, key: ItemKey, from: tc::PTys<'_>, args: &[tc::PTy], build: Option<super::const_at::BuildFacts<'_>>, scratch: Alloc<'_>) -> Result<&ConstRecord<Alloc<'static>>, ConstFail> {
         self.body_value_prechecked(r, prepared, owner, root, key, from, args, build, None, scratch)
     }
@@ -1201,7 +1199,6 @@ impl<'n> Consts<'n> {
     /// Like [`Consts::body_value`], reusing a caller-supplied pre-lowered and pre-checked owner
     /// body (`prechecked`) when `prechecked.owner == owner` and proof capture is inactive
     /// (`const_proofs.is_none()`), avoiding any redundant lowering or typechecking of `owner`.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn body_value_prechecked<S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,
@@ -1763,7 +1760,6 @@ impl<'n> Consts<'n> {
     /// Ensures `owner`'s checked body is available (reusing `prechecked` if its owner matches and
     /// proof capture is off, otherwise lowering and checking `owner` once into `self.bodies`) and
     /// caches the lightweight `(owner, root, skip_adjusts)` entry under `key` in `body_roots`.
-    #[allow(clippy::too_many_arguments)]
     fn ensure_body_root<S: NamesSource<'n>>(
         &mut self,
         r: &mut Records<'_, 'n, S>,

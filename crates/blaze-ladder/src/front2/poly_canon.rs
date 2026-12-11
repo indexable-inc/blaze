@@ -1846,7 +1846,6 @@ pub fn propagate_call_graph<'a, 't>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn propagate_arg_ty(
     root: PTy,
     root_ctx: WalkCtx,
@@ -4234,7 +4233,6 @@ fn is_zero_arg_intrinsic_of_param(
 /// - Only emits `BY_VALUE | DROP_GLUE` (`LayoutOnly`), which [`canonicalize_args`] restricts to
 ///   sized `!needs_drop` types and [`AbiClass::Ptr64`] vs [`AbiClass::Int64`] keeps 100%
 ///   `lir_signature_invariant`.
-#[allow(clippy::too_many_arguments)]
 fn analyze_witness_free_pure_layout<'a>(
     sig: &blaze_typeck::FnSig<'_>,
     is_impl_method: bool,
@@ -8509,11 +8507,6 @@ impl<'a> CanonTable<'a> {
                 _ => at = (at + 1) & mask,
             }
         }
-    }
-
-    #[allow(dead_code)]
-    fn alloc(&self) -> Alloc<'a> {
-        self.alloc
     }
 }
 

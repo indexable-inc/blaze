@@ -62,7 +62,6 @@ pub(super) fn manually_drop<'n, S: NamesSource<'n>>(names: S, index: &Index<'n>,
 /// as run.rs answers the builder), or `Ok(None)`. Every answer is `Some`: this world always
 /// answers; what it could not answer yet is an `Err` with the fills or gaps noted in `project`
 /// (see [`answer`]).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn drop_impl<'n, S: NamesSource<'n>>(
     names: S,
     keys: &Keys,
@@ -138,7 +137,6 @@ pub(super) fn drop_impl<'n, S: NamesSource<'n>>(
 /// which is `concrete`), as `ConstWorld::implements_trait` asks for `type_id_vtable`:
 /// uses `blaze_typeck::instance::select_impl` with the exact same `fills`/`gaps` protocol as
 /// [`drop_impl`], never guessing `false` when impl buckets or headers have not been made yet.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn implements_trait<'n, S: NamesSource<'n>>(
     names: S,
     keys: &Keys,

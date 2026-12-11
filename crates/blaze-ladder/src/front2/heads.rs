@@ -5873,7 +5873,6 @@ impl<'n> Store<'n> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn file_adt_head(
         &self,
         key: LibKey,
@@ -5928,7 +5927,6 @@ impl<'n> Store<'n> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn file_trait_assoc_sides(
         &self,
         want: Want,
@@ -5996,7 +5994,6 @@ impl<'n> Store<'n> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn file_trait_head(
         &self,
         want: Want,
@@ -6076,7 +6073,6 @@ impl<'n> Store<'n> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn file_impl_head(
         &self,
         want: Want,

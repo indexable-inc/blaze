@@ -33,7 +33,9 @@ use core::fmt;
 use blaze_own::{ABTreeMap, AVec, Alloc, BTreeMap, Vec};
 
 use crate::heat::{self, Heat};
-use crate::{CodeRef, Plant, SlotId};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeRef, SlotId};
 
 /// One slot's samples in one pass.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -131,6 +133,7 @@ pub struct Promote<'a> {
     placed: AVec<'a, bool>,
     /// The hot region's next free byte.
     next: u64,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -154,6 +157,7 @@ impl<'a> Promote<'a> {
             ready: Vec::new_in(alloc),
             placed: Vec::from_elem_in(false, slots as usize, alloc),
             next: 0,
+            #[cfg(test)]
             plant: Plant::None,
         })
     }
@@ -242,7 +246,11 @@ impl<'a> Promote<'a> {
             out.push(Placement { slot, code, at: start, len });
         }
         self.next = next;
-        if self.plant != Plant::PromoteTwice {
+        #[cfg(test)]
+        let promote_twice = self.plant == Plant::PromoteTwice;
+        #[cfg(not(test))]
+        let promote_twice = false;
+        if !promote_twice {
             self.ready.clear();
         }
         Ok(())
@@ -294,8 +302,8 @@ impl<'a> Promote<'a> {
             if u128::from(call) * 10 <= u128::from(weight(node)) {
                 continue;
             }
-            let into = leader_of(&leader, caller);
-            let from = leader_of(&leader, node);
+            let into = leader_of(&mut leader, caller);
+            let from = leader_of(&mut leader, node);
             if into == from {
                 continue;
             }
@@ -338,10 +346,17 @@ fn denser(a: (u64, u64), b: (u64, u64)) -> core::cmp::Ordering {
     (u128::from(a.0) * u128::from(b.1)).cmp(&(u128::from(b.0) * u128::from(a.1)))
 }
 
-/// The leader of `at`'s cluster: a merged leader points at the cluster it joined.
-fn leader_of(leader: &[usize], mut at: usize) -> usize {
-    while leader[at] != at {
-        at = leader[at];
+/// The leader of `at`'s cluster: a merged leader points at the cluster it joined, compressed on
+/// lookup so repeated unions stay effectively O(1) amortized.
+fn leader_of(leader: &mut [usize], mut at: usize) -> usize {
+    let mut root = at;
+    while leader[root] != root {
+        root = leader[root];
     }
-    at
+    while leader[at] != root {
+        let next = leader[at];
+        leader[at] = root;
+        at = next;
+    }
+    root
 }

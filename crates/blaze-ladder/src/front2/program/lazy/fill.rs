@@ -843,7 +843,6 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         Ok(self.push(key, kind, build, symbols.track_caller, symbols.fn_attrs, at, &path, symbol, symbols.export.as_deref(), intrinsic))
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push(&mut self, key: ItemKey, kind: FnKind, build: BuildAbi, track_caller: bool, fn_attrs: blaze_lir::func::FnAttrs, at: At, path: &str, symbol: &str, export: Option<&str>, intrinsic: Option<Intrinsic>) -> usize {
         let i = self.rows.len();
         let path = self.rows.put(path);
@@ -1500,8 +1499,8 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
     /// seam's `coroutine_recipe` (coroutine_recipes.rs `recipes_of` and `find`, the one home).
     /// A block whose flow is refused is filed with its refusal, as `make_from` files it.
     fn body_recipes(&mut self, made: &crate::front2::body::Body<'_>, checked: &Checked<'static>, function: &str) -> Result<(), LazyRefusal> {
-        let mut recipes: Vec<crate::front2::coroutine_recipes::RecipeRow, Global> = Vec::new_in(Global);
         let alloc = self.alloc;
+        let mut recipes: Vec<crate::front2::coroutine_recipes::RecipeRow, Alloc<'n>> = Vec::new_in(alloc);
         {
             let mut r = self.records(true);
             crate::front2::coroutine_recipes::recipes_of(&mut r, made, checked, &mut recipes, alloc)

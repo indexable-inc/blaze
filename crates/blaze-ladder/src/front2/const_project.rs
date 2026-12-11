@@ -120,7 +120,6 @@ impl<'w> ProjectAsk<'w> {
     /// by the checker's solver over the store; the answer is interned in `ground`. Not
     /// answered: the fills and gaps the world noted, and the refusal, are kept for the caller,
     /// and the build's own refusal is returned (`BuildError::Projection`, naming it).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn normalize<'n, S: NamesSource<'n>>(
         &self,
         names: S,

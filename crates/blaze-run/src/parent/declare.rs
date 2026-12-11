@@ -31,8 +31,10 @@ use blaze_own::{AVec, Alloc, BrandedAlloc, Vec};
 
 use super::{Compiled, Config, Effect, Error, FastRecord, Function, Parent, Row, State};
 use crate::first_call::Symbol;
-use crate::tier::{Inlined, usable_planted};
-use crate::{CodeRef, CompileError, Hooks, InstanceKey, Nanos, Plant, RecordKey, SlotId, ThreadId, Tier, Why};
+use crate::tier::Inlined;
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeRef, CompileError, Hooks, InstanceKey, Nanos, RecordKey, SlotId, ThreadId, Tier, Why};
 
 /// The program's manifest as the parent reads it: which function a code record's symbol names.
 /// A pure lookup (the manifest is a record of this snapshot); `None` when it names none.
@@ -121,10 +123,13 @@ impl<'id, 'a> Parent<'id, 'a> {
         function: Function,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<SlotId, Error> {
+        #[cfg(test)]
         let known = match self.plant {
             Plant::DeclareTwice => None,
             _ => self.names.by_instance.get(&function.instance).copied(),
         };
+        #[cfg(not(test))]
+        let known = self.names.by_instance.get(&function.instance).copied();
         if let Some(slot) = known {
             if self.table.functions()[slot.index()].code != function.code {
                 return Err(Error::TwoCodes { instance: function.instance, slot });
@@ -219,7 +224,7 @@ impl<'id, 'a> Parent<'id, 'a> {
         let Some(found) = found else {
             return self.looked(slot, None, out);
         };
-        let optimized = found.optimized.filter(|it| usable_planted(it.inlined, &*self, self.plant).is_ok());
+        let optimized = found.optimized.filter(|it| self.is_usable(it.inlined));
         let (tier, code, targets) = match optimized {
             Some(optimized) => (Tier::Optimized, optimized.code, optimized.targets),
             None => (Tier::Fast, found.fast, found.targets),
@@ -233,7 +238,10 @@ impl<'id, 'a> Parent<'id, 'a> {
             self.pump(out);
             return Ok(());
         }
+        #[cfg(test)]
         let late = self.plant == Plant::PublishBeforeTell;
+        #[cfg(not(test))]
+        let late = false;
         if !late {
             out.extend_from_slice(&told);
         }
@@ -273,7 +281,10 @@ impl<'id, 'a> Parent<'id, 'a> {
             return self.compiled(slot, Compiled::Failed(Why::Unresolved { symbol }), now, out);
         }
         let record = FastRecord { code, callees, reads: Vec::new_in(self.alloc) };
+        #[cfg(test)]
         let late = self.plant == Plant::PublishBeforeTell;
+        #[cfg(not(test))]
+        let late = false;
         if !late {
             out.extend_from_slice(&told);
         }

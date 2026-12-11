@@ -32,7 +32,9 @@ use core::fmt;
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{ABTreeMap, ADeque, AVec, Alloc, BTreeMap, BrandedAlloc, DropWith, Vec, VecDeque, soa};
 
-use crate::{CodeId, CodeRef, CompileError, InstanceKey, Made, Plant, RecordKey, SlotId, Snapshot, Why};
+#[cfg(test)]
+use crate::Plant;
+use crate::{CodeId, CodeRef, CompileError, InstanceKey, Made, RecordKey, SlotId, Snapshot, Why};
 
 soa! {
     unmanaged
@@ -94,9 +96,16 @@ pub struct Stale {
 
 /// Whether a record that absorbed `inlined` holds against today's identities.
 pub fn usable(inlined: &[Inlined], now: &impl Identities) -> Result<(), Stale> {
-    usable_planted(inlined, now, Plant::None)
+    for each in inlined {
+        let current = now.code_id(each.instance);
+        if current != Some(each.code) {
+            return Err(Stale { callee: each.instance, was: each.code, now: current });
+        }
+    }
+    Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn usable_planted(
     inlined: &[Inlined],
     now: &impl Identities,
@@ -105,13 +114,7 @@ pub(crate) fn usable_planted(
     if plant == Plant::TrustOptimized {
         return Ok(());
     }
-    for each in inlined {
-        let current = now.code_id(each.instance);
-        if current != Some(each.code) {
-            return Err(Stale { callee: each.instance, was: each.code, now: current });
-        }
-    }
-    Ok(())
+    usable(inlined, now)
 }
 
 /// One optimization to run.

@@ -67,7 +67,9 @@ use crate::plan::{Exit, Failure, NotKept, Ran};
 use crate::postings::{FnName, ReadName};
 use crate::result::{Captured, Ended, OUTPUT_CAP, Place, Refusal, Why};
 use crate::wire::{self, Frame, Message, Outcome, STREAM_CAP};
-use crate::{Nanos, Plant, TestId};
+#[cfg(test)]
+use crate::Plant;
+use crate::{Nanos, TestId};
 
 /// How long a child past its deadline has to write its stacks before its group is killed; also
 /// how long a child that ended is waited for when something it started still holds its pipes.
@@ -434,6 +436,7 @@ pub struct Pool<'a> {
     live: AVec<'a, Live<'a>>,
     done: VecDeque<Finished<'a>, Alloc<'a>>,
     alloc: Alloc<'a>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -448,6 +451,7 @@ impl<'a> Pool<'a> {
             live: Vec::new_in(alloc),
             done: VecDeque::new_in(alloc),
             alloc,
+            #[cfg(test)]
             plant: Plant::None,
         })
     }
@@ -662,8 +666,14 @@ impl<'a> Pool<'a> {
     /// Decides the run at `at` and hands its result on.
     fn settle(&mut self, at: usize, now: Nanos) {
         let alloc = self.alloc;
+        #[cfg(test)]
         let check_digest = self.plant != Plant::TrustTornReport;
+        #[cfg(not(test))]
+        let check_digest = true;
+        #[cfg(test)]
         let killed_stands = self.plant == Plant::KilledReportStands;
+        #[cfg(not(test))]
+        let killed_stands = false;
         let live = &mut self.live[at];
         live.decided = true;
         let report = core::mem::replace(&mut live.report, Vec::new_in(alloc));

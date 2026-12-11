@@ -19,7 +19,9 @@
 
 use blaze_own::{AVec, Alloc, Vec};
 
-use crate::{Plant, SlotId};
+#[cfg(test)]
+use crate::Plant;
+use crate::SlotId;
 
 /// The heat's parameters.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,6 +54,7 @@ pub struct Heat<'a> {
     config: Config,
     /// A flag a slot: given to the tier (once, for the run). One column, scanned by nothing.
     hot: AVec<'a, bool>,
+    #[cfg(test)]
     pub(crate) plant: Plant,
 }
 
@@ -60,7 +63,12 @@ impl<'a> Heat<'a> {
         if config.bound == 0 {
             return Err(Error::Config { what: "a bound of 0 makes every function hot", value: 0 });
         }
-        Ok(Heat { config, hot: Vec::from_elem_in(false, slots as usize, alloc), plant: Plant::None })
+        Ok(Heat {
+            config,
+            hot: Vec::from_elem_in(false, slots as usize, alloc),
+            #[cfg(test)]
+            plant: Plant::None,
+        })
     }
 
     /// What a count stub's counter starts at.
@@ -82,7 +90,11 @@ impl<'a> Heat<'a> {
         let Some(was) = self.hot.get_mut(slot.index()) else {
             return Err(Error::NoSlot { slot, slots });
         };
-        if !*was || self.plant == Plant::HotTwice {
+        #[cfg(test)]
+        let hot_twice = self.plant == Plant::HotTwice;
+        #[cfg(not(test))]
+        let hot_twice = false;
+        if !*was || hot_twice {
             *was = true;
             hot.push(slot);
         }
