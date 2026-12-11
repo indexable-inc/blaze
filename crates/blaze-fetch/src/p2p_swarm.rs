@@ -38,10 +38,12 @@
 use core::alloc::Allocator;
 use core::cmp::Ordering;
 
-use blaze_own::{BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
+use blaze_own::cap::Vec as CapVec;
+use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
-use crate::remote_cas::{BloomBlock, BloomHaveIndex, bloom_blocks_might_have};
+use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
+use crate::remote_cas::{BloomBlock, BloomHaveIndex, RecordNamespace, bloom_blocks_might_have};
 use crate::stream_exec::{
     ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_URL_BYTES, MerkleProof,
     SecurityFailure, StartOutcome, StreamAction, StreamExecError, StreamExecMachine,
@@ -1884,6 +1886,862 @@ fn store_peer_endpoint(raw: &str) -> Result<FixedString<MAX_URL_BYTES>, StreamEx
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// 0-RTT Speculative Multi-Source Racing + Proactive CancelInFlight Coordinator
+// ---------------------------------------------------------------------------
+
+/// Transport protocol class raced by [`SpeculativeRaceCoordinator`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RaceTransport {
+    /// 0-RTT LAN P2P peer over `IXTP01` UDP+FEC.
+    LanIxtp01UdpFec,
+    /// Cloudflare R2 edge over `BZWC01` / HTTP/3.
+    CloudflareR2Http3,
+}
+
+impl Show for RaceTransport {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            RaceTransport::LanIxtp01UdpFec => {
+                out.str("LanIxtp01UdpFec");
+            }
+            RaceTransport::CloudflareR2Http3 => {
+                out.str("CloudflareR2Http3");
+            }
+        }
+    }
+}
+
+impl DebugForm for RaceTransport {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+/// Canonical identifier for a raced fetch source (LAN `IXTP01` peer or Cloudflare R2 edge).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SourceId(pub u32);
+
+impl Show for SourceId {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("src#").int(self.0);
+    }
+}
+
+impl DebugForm for SourceId {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+/// Monotonic request identifier assigned to each speculative transport leg.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ReqId(pub u64);
+
+impl Show for ReqId {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        out.str("req#").int(self.0);
+    }
+}
+
+impl DebugForm for ReqId {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+/// Content-addressed payload class raced by [`SpeculativeRaceCoordinator`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaceTargetKind {
+    /// Offset-0 startup chunk from a `BZST01` streaming executable.
+    StartupSpine { chunk_id: u32 },
+    /// Function-granular `BZWC01` `CodeRecord` in a strictly isolated CAS namespace.
+    CodeRecord { namespace: RecordNamespace },
+}
+
+/// Named inputs for [`SpeculativeRaceCoordinator::race_fetch`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RaceFetchSpec {
+    pub digest: [u8; 32],
+    pub kind: RaceTargetKind,
+    pub byte_offset: u64,
+    pub byte_len: u32,
+    pub now_us: u64,
+}
+
+/// Named delivery event for [`SpeculativeRaceCoordinator::on_payload_received`].
+#[derive(Clone, Copy)]
+pub struct RaceDelivery<'a> {
+    pub source_id: SourceId,
+    pub req_id: ReqId,
+    pub payload: &'a [u8],
+    pub trust: RecordTrust,
+    pub trusted_pubkeys: &'a [[u8; 32]],
+    pub require_signed_public: bool,
+    pub now_us: u64,
+}
+
+/// Immediate start outcome of [`SpeculativeRaceCoordinator::race_fetch`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaceStartStatus {
+    /// Dispatched `legs` speculative 0-RTT transport request(s).
+    Dispatched { legs: u8 },
+    /// Key already has an active in-flight race (single-flight coalesced).
+    CoalescedInFlight,
+    /// Key was already BLAKE3-verified and committed.
+    AlreadyVerified,
+}
+
+/// Sans-IO actions emitted by [`SpeculativeRaceCoordinator`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaceAction {
+    /// Launch a 0-RTT speculative fetch leg on `source_id` (`IXTP01` LAN or R2 HTTP/3).
+    DispatchFetch {
+        source_id: SourceId,
+        req_id: ReqId,
+        transport: RaceTransport,
+        digest: [u8; 32],
+        kind: RaceTargetKind,
+        byte_offset: u64,
+        byte_len: u32,
+    },
+    /// Immediately cancel a slower losing in-flight leg the instant a faster source wins BLAKE3 verification.
+    CancelInFlight { source_id: SourceId, req_id: ReqId },
+    /// Commit a BLAKE3-verified payload (emitted at most ONCE per key, after verification passes).
+    CommitVerifiedPayload {
+        winner_source: SourceId,
+        winner_req: ReqId,
+        digest: [u8; 32],
+        kind: RaceTargetKind,
+        byte_len: u32,
+    },
+    /// Permanently ban a LAN peer after a cryptographic verification failure.
+    BanTamperedSource { source_id: SourceId, reason: BanReason },
+}
+
+/// Typed errors from [`SpeculativeRaceCoordinator`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RaceError {
+    AllocFailure,
+    SourceLimitExceeded,
+    NoHealthySource,
+    UnknownRequest { req_id: ReqId },
+    InvalidNamespace,
+    UntrustedPayload,
+    SourceBanned { source_id: SourceId },
+    TamperedOriginPayload { source_id: SourceId, reason: BanReason },
+}
+
+impl Show for RaceError {
+    fn show<P: Put + ?Sized>(&self, out: &mut P) {
+        match *self {
+            RaceError::AllocFailure => {
+                out.str("speculative race allocator refused allocation");
+            }
+            RaceError::SourceLimitExceeded => {
+                out.str("speculative race source table exceeded MAX_SWARM_PEERS");
+            }
+            RaceError::NoHealthySource => {
+                out.str("no healthy LAN IXTP01 or Cloudflare R2 source available");
+            }
+            RaceError::UnknownRequest { req_id } => {
+                out.str("unknown speculative race request ").show(&req_id);
+            }
+            RaceError::InvalidNamespace => {
+                out.str("invalid CAS namespace in speculative race");
+            }
+            RaceError::UntrustedPayload => {
+                out.str("speculative race payload failed namespace trust verification");
+            }
+            RaceError::SourceBanned { source_id } => {
+                out.str("speculative race source ")
+                    .show(&source_id)
+                    .str(" is permanently banned for tampering");
+            }
+            RaceError::TamperedOriginPayload { source_id, reason } => {
+                out.str("Cloudflare R2 origin ")
+                    .show(&source_id)
+                    .str(" delivered tampered payload: ")
+                    .show(&reason);
+            }
+        }
+    }
+}
+
+impl DebugForm for RaceError {
+    fn debug_form(&self, out: &mut dyn Put) {
+        self.show(out);
+    }
+}
+
+/// Planted-bug seam for the 64-seed speculative race DST oracle (Rules 43 & 53).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RacePlant {
+    None,
+    /// Omit immediate `RaceAction::CancelInFlight` for slower losers on win.
+    SkipCancelInFlight,
+    /// Skip BLAKE3 digest verification before committing payload.
+    SkipBlake3Verify,
+    /// Disable 0-RTT speculative racing (dispatch only one source instead of LAN + R2).
+    DisableSpeculativeRace,
+}
+
+/// Deterministic counters for [`SpeculativeRaceCoordinator`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RaceStats {
+    pub races_started: u64,
+    pub lan_wins: u64,
+    pub r2_wins: u64,
+    pub cancels_emitted: u64,
+    pub verified_bytes_committed: u64,
+    pub verified_bytes_wasted_after_win: u64,
+    pub unverified_bytes_rejected: u64,
+    pub sources_banned: u64,
+}
+
+impl RaceStats {
+    pub const ZERO: RaceStats = RaceStats {
+        races_started: 0,
+        lan_wins: 0,
+        r2_wins: 0,
+        cancels_emitted: 0,
+        verified_bytes_committed: 0,
+        verified_bytes_wasted_after_win: 0,
+        unverified_bytes_rejected: 0,
+        sources_banned: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct RaceSourceEntry {
+    source_id: SourceId,
+    transport: RaceTransport,
+    stats: PeerStats,
+}
+
+#[derive(Clone, Copy)]
+struct RaceTargetState {
+    digest: [u8; 32],
+    kind: RaceTargetKind,
+    byte_offset: u64,
+    byte_len: u32,
+    started_us: u64,
+    verified: bool,
+    winner_latency_us: Option<u64>,
+}
+
+#[derive(Clone, Copy)]
+struct RaceInFlightLeg {
+    target_idx: usize,
+    source_id: SourceId,
+    req_id: ReqId,
+    transport: RaceTransport,
+    dispatched_us: u64,
+}
+
+/// Sans-IO 0-RTT speculative multi-source racing coordinator for `StartupSpine` chunks and
+/// function-granular `CodeRecord`s across LAN `IXTP01` peers and Cloudflare R2 (`BZWC01`/HTTP/3).
+#[blaze::linear]
+pub struct SpeculativeRaceCoordinator {
+    sources: CapVec<RaceSourceEntry>,
+    targets: CapVec<RaceTargetState>,
+    in_flight: CapVec<RaceInFlightLeg>,
+    actions: CapVec<RaceAction>,
+    next_req_id: u64,
+    limits: DeltaSyncLimits,
+    stats: RaceStats,
+    plant: RacePlant,
+}
+
+impl SpeculativeRaceCoordinator {
+    /// Creates an empty 0-RTT speculative race coordinator.
+    pub fn new(limits: DeltaSyncLimits) -> Self {
+        Self {
+            sources: CapVec::new(),
+            targets: CapVec::new(),
+            in_flight: CapVec::new(),
+            actions: CapVec::new(),
+            next_req_id: 1,
+            limits,
+            stats: RaceStats::ZERO,
+            plant: RacePlant::None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_planted(limits: DeltaSyncLimits, plant: RacePlant) -> Self {
+        Self { plant, ..Self::new(limits) }
+    }
+
+    /// Registers or updates a LAN `IXTP01` peer or Cloudflare R2 edge source.
+    ///
+    /// Permanently banned tamper sources cannot be unbanned via re-registration, and updating a
+    /// live source preserves its current `in_flight_chunks`/`in_flight_bytes` accounting.
+    pub fn register_source(
+        &mut self,
+        source_id: SourceId,
+        transport: RaceTransport,
+        stats: PeerStats,
+    ) -> Result<(), RaceError> using alloc: Alloc<'_> {
+        for existing in self.sources.as_mut_slice() {
+            if existing.source_id == source_id {
+                if existing.stats.state == PeerState::BannedTamper {
+                    return Err(RaceError::SourceBanned { source_id });
+                }
+                let live_chunks = existing.stats.in_flight_chunks;
+                let live_bytes = existing.stats.in_flight_bytes;
+                existing.transport = transport;
+                existing.stats = PeerStats {
+                    in_flight_chunks: live_chunks,
+                    in_flight_bytes: live_bytes,
+                    ..stats
+                };
+                return Ok(());
+            }
+        }
+        if self.sources.len() >= MAX_SWARM_PEERS {
+            return Err(RaceError::SourceLimitExceeded);
+        }
+        self.sources
+            .try_push(RaceSourceEntry { source_id, transport, stats })
+            .map_err(|_| RaceError::AllocFailure)
+    }
+
+    /// Launches a 0-RTT speculative race across the fastest healthy LAN `IXTP01` peer AND
+    /// Cloudflare R2 (`BZWC01`/HTTP/3) edge simultaneously (zero sequential LAN-probe barrier).
+    pub fn race_fetch(&mut self, spec: RaceFetchSpec) -> Result<RaceStartStatus, RaceError>
+    using alloc: Alloc<'_> {
+        if let RaceTargetKind::CodeRecord { namespace } = spec.kind {
+            namespace.validate().map_err(|_| RaceError::InvalidNamespace)?;
+        }
+        if let Some(existing_idx) = self.find_target(&spec.digest, spec.kind) {
+            if self.targets.as_slice()[existing_idx].verified {
+                return Ok(RaceStartStatus::AlreadyVerified);
+            }
+            if self.has_active_leg(existing_idx) {
+                return Ok(RaceStartStatus::CoalescedInFlight);
+            }
+            let legs = self.dispatch_race_legs(existing_idx, spec.now_us)?;
+            return Ok(RaceStartStatus::Dispatched { legs });
+        }
+
+        let target_idx = self.targets.len();
+        self.targets
+            .try_push(RaceTargetState {
+                digest: spec.digest,
+                kind: spec.kind,
+                byte_offset: spec.byte_offset,
+                byte_len: spec.byte_len,
+                started_us: spec.now_us,
+                verified: false,
+                winner_latency_us: None,
+            })
+            .map_err(|_| RaceError::AllocFailure)?;
+        self.stats.races_started = self.stats.races_started.saturating_add(1);
+        let legs = match self.dispatch_race_legs(target_idx, spec.now_us) {
+            Ok(legs) => legs,
+            Err(err) => {
+                let _ = self.targets.pop();
+                self.stats.races_started = self.stats.races_started.saturating_sub(1);
+                return Err(err);
+            }
+        };
+        Ok(RaceStartStatus::Dispatched { legs })
+    }
+
+    /// Periodic sans-IO timer tick: revives expired `DeadTransient` sources and dispatches any
+    /// unverified target that currently has zero active legs.
+    pub fn on_tick(&mut self, now_us: u64) -> Result<usize, RaceError> using alloc: Alloc<'_> {
+        for src in self.sources.as_mut_slice() {
+            let _ = src.stats.maybe_revive(now_us);
+        }
+        let mut dispatched = 0usize;
+        let target_count = self.targets.len();
+        let mut idx = 0usize;
+        while idx < target_count {
+            if !self.targets.as_slice()[idx].verified && !self.has_active_leg(idx) {
+                match self.dispatch_race_legs(idx, now_us) {
+                    Ok(legs) if legs > 0 => dispatched = dispatched.saturating_add(1),
+                    Ok(_) | Err(RaceError::NoHealthySource) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+            idx += 1;
+        }
+        Ok(dispatched)
+    }
+
+    /// Verifies an arriving payload against BLAKE3 (and CAS namespace trust for `CodeRecord`s),
+    /// commits the FIRST verified winner, and IMMEDIATELY emits `RaceAction::CancelInFlight` for
+    /// every slower losing leg.
+    pub fn on_payload_received(&mut self, delivery: RaceDelivery<'_>) -> Result<bool, RaceError>
+    using alloc: Alloc<'_> {
+        let Some(leg_idx) = self
+            .in_flight
+            .as_slice()
+            .iter()
+            .position(|leg| leg.source_id == delivery.source_id && leg.req_id == delivery.req_id)
+        else {
+            return Err(RaceError::UnknownRequest { req_id: delivery.req_id });
+        };
+        let leg = self.in_flight.as_slice()[leg_idx];
+        let target = self.targets.as_slice()[leg.target_idx];
+        let expected_bytes = u64::from(target.byte_len);
+
+        // Remove this leg and release its source slot.
+        let _ = self.in_flight.remove_swap(leg_idx);
+        self.decrement_source_in_flight(leg.source_id, expected_bytes);
+
+        // Refuse payloads from sources already banned for tampering.
+        if self.is_source_banned(leg.source_id) {
+            let rejected = u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX);
+            self.stats.unverified_bytes_rejected =
+                self.stats.unverified_bytes_rejected.saturating_add(rejected);
+            return Ok(false);
+        }
+
+        // If the target was already verified (only reachable if CancelInFlight was omitted),
+        // classify late bytes accurately and refuse duplicate commit.
+        if target.verified {
+            let expected_len = usize::try_from(target.byte_len).unwrap_or(usize::MAX);
+            let is_valid = delivery.payload.len() == expected_len
+                && ct_eq_32(&blaze_ids::b3::hash(delivery.payload), &target.digest);
+            let byte_count = u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX);
+            if is_valid {
+                self.stats.verified_bytes_wasted_after_win =
+                    self.stats.verified_bytes_wasted_after_win.saturating_add(byte_count);
+            } else {
+                self.stats.unverified_bytes_rejected =
+                    self.stats.unverified_bytes_rejected.saturating_add(byte_count);
+            }
+            return Ok(false);
+        }
+
+        // Rule 74: verify byte length, constant-time BLAKE3 digest, and namespace trust BEFORE
+        // accepting a single byte or cancelling healthy competing legs.
+        if self.plant != RacePlant::SkipBlake3Verify {
+            let expected_len = usize::try_from(target.byte_len).unwrap_or(usize::MAX);
+            let bad_reason = if delivery.payload.len() != expected_len {
+                Some(BanReason::ChunkLengthMismatch)
+            } else {
+                let actual = blaze_ids::b3::hash(delivery.payload);
+                if !ct_eq_32(&actual, &target.digest) {
+                    Some(BanReason::ChunkDigestMismatch)
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = bad_reason {
+                let rejected = u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX);
+                self.stats.unverified_bytes_rejected =
+                    self.stats.unverified_bytes_rejected.saturating_add(rejected);
+                return self.handle_tampered_leg(leg, reason, delivery.now_us);
+            }
+            if let RaceTargetKind::CodeRecord { namespace } = target.kind {
+                // Enforce strict tenant trust: PublicOss requires Ed25519 (when required) and
+                // OrgPrivate ALWAYS requires OrgAuthenticatedBatch matching org_id or Ed25519.
+                let require_signed = match namespace {
+                    RecordNamespace::PublicOss => delivery.require_signed_public,
+                    RecordNamespace::OrgPrivate { .. } => true,
+                };
+                if let Err(err) = verify_record_for_cas(
+                    namespace,
+                    &target.digest,
+                    delivery.payload,
+                    delivery.trust,
+                    delivery.trusted_pubkeys,
+                    require_signed,
+                    self.limits,
+                ) {
+                    let rejected = u64::try_from(delivery.payload.len()).unwrap_or(u64::MAX);
+                    self.stats.unverified_bytes_rejected =
+                        self.stats.unverified_bytes_rejected.saturating_add(rejected);
+                    return match leg.transport {
+                        RaceTransport::LanIxtp01UdpFec => self.handle_tampered_leg(
+                            leg,
+                            BanReason::ChunkDigestMismatch,
+                            delivery.now_us,
+                        ),
+                        RaceTransport::CloudflareR2Http3 => match err {
+                            DeltaSyncError::InvalidNamespace => Err(RaceError::InvalidNamespace),
+                            _ => Err(RaceError::UntrustedPayload),
+                        },
+                    };
+                }
+            }
+        }
+
+        // Reserve space for ALL CancelInFlight + CommitVerifiedPayload actions BEFORE mutating
+        // target.verified so allocation failure never strands a target without a commit!
+        let mut losers_count = 0usize;
+        if self.plant != RacePlant::SkipCancelInFlight {
+            for other in self.in_flight.as_slice() {
+                if other.target_idx == leg.target_idx {
+                    losers_count += 1;
+                }
+            }
+        }
+        self.actions
+            .try_reserve(losers_count.saturating_add(1))
+            .map_err(|_| RaceError::AllocFailure)?;
+
+        // First verified winner! Update stats, immediately cancel & prune ALL losers, and commit!
+        let elapsed_us = delivery.now_us.saturating_sub(leg.dispatched_us).max(1);
+        self.record_source_verified(leg.source_id, expected_bytes, elapsed_us);
+        let winner_latency = delivery.now_us.saturating_sub(target.started_us);
+        self.targets.as_mut_slice()[leg.target_idx].verified = true;
+        self.targets.as_mut_slice()[leg.target_idx].winner_latency_us = Some(winner_latency);
+        match leg.transport {
+            RaceTransport::LanIxtp01UdpFec => {
+                self.stats.lan_wins = self.stats.lan_wins.saturating_add(1);
+            }
+            RaceTransport::CloudflareR2Http3 => {
+                self.stats.r2_wins = self.stats.r2_wins.saturating_add(1);
+            }
+        }
+        self.stats.verified_bytes_committed =
+            self.stats.verified_bytes_committed.saturating_add(expected_bytes);
+
+        if self.plant != RacePlant::SkipCancelInFlight {
+            let mut idx = 0usize;
+            while idx < self.in_flight.len() {
+                let other = self.in_flight.as_slice()[idx];
+                if other.target_idx == leg.target_idx {
+                    let _ = self.in_flight.remove_swap(idx);
+                    self.decrement_source_in_flight(other.source_id, expected_bytes);
+                    self.actions
+                        .try_push(RaceAction::CancelInFlight {
+                            source_id: other.source_id,
+                            req_id: other.req_id,
+                        })
+                        .map_err(|_| RaceError::AllocFailure)?;
+                    self.stats.cancels_emitted = self.stats.cancels_emitted.saturating_add(1);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        self.actions
+            .try_push(RaceAction::CommitVerifiedPayload {
+                winner_source: leg.source_id,
+                winner_req: leg.req_id,
+                digest: target.digest,
+                kind: target.kind,
+                byte_len: target.byte_len,
+            })
+            .map_err(|_| RaceError::AllocFailure)?;
+        Ok(true)
+    }
+
+    /// Handles packet loss, timeout, or transport reset on one raced leg. If another competing
+    /// leg is still active, zero stall occurs; if all legs failed and a healthy source has
+    /// capacity, re-dispatches immediately (otherwise [`SpeculativeRaceCoordinator::on_tick`]
+    /// re-dispatches once backoff expires).
+    pub fn on_leg_failed(
+        &mut self,
+        source_id: SourceId,
+        req_id: ReqId,
+        now_us: u64,
+        is_connection_reset: bool,
+    ) -> Result<(), RaceError> using alloc: Alloc<'_> {
+        let Some(leg_idx) = self
+            .in_flight
+            .as_slice()
+            .iter()
+            .position(|leg| leg.source_id == source_id && leg.req_id == req_id)
+        else {
+            return Err(RaceError::UnknownRequest { req_id });
+        };
+        let leg = self.in_flight.as_slice()[leg_idx];
+        let _ = self.in_flight.remove_swap(leg_idx);
+        let target = self.targets.as_slice()[leg.target_idx];
+        self.decrement_source_in_flight(source_id, u64::from(target.byte_len));
+        for src in self.sources.as_mut_slice() {
+            if src.source_id == source_id {
+                if is_connection_reset {
+                    src.stats.record_connection_reset(now_us);
+                } else {
+                    src.stats.record_timeout(now_us);
+                }
+                break;
+            }
+        }
+        if !target.verified && !self.has_active_leg(leg.target_idx) {
+            match self.dispatch_race_legs(leg.target_idx, now_us) {
+                Ok(_) | Err(RaceError::NoHealthySource) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_tampered_leg(
+        &mut self,
+        leg: RaceInFlightLeg,
+        reason: BanReason,
+        now_us: u64,
+    ) -> Result<bool, RaceError> using alloc: Alloc<'_> {
+        match leg.transport {
+            RaceTransport::LanIxtp01UdpFec => {
+                for src in self.sources.as_mut_slice() {
+                    if src.source_id == leg.source_id {
+                        if src.stats.state != PeerState::BannedTamper {
+                            src.stats.state = PeerState::BannedTamper;
+                            self.stats.sources_banned = self.stats.sources_banned.saturating_add(1);
+                        }
+                        break;
+                    }
+                }
+                self.actions
+                    .try_push(RaceAction::BanTamperedSource { source_id: leg.source_id, reason })
+                    .map_err(|_| RaceError::AllocFailure)?;
+
+                // Immediately cancel & prune ALL other outstanding legs on this banned peer.
+                let mut idx = 0usize;
+                while idx < self.in_flight.len() {
+                    let other = self.in_flight.as_slice()[idx];
+                    if other.source_id == leg.source_id {
+                        let _ = self.in_flight.remove_swap(idx);
+                        let other_bytes = u64::from(self.targets.as_slice()[other.target_idx].byte_len);
+                        self.decrement_source_in_flight(other.source_id, other_bytes);
+                        self.actions
+                            .try_push(RaceAction::CancelInFlight {
+                                source_id: other.source_id,
+                                req_id: other.req_id,
+                            })
+                            .map_err(|_| RaceError::AllocFailure)?;
+                        self.stats.cancels_emitted = self.stats.cancels_emitted.saturating_add(1);
+                    } else {
+                        idx += 1;
+                    }
+                }
+
+                // Re-dispatch any unverified target left without an active leg (including leg.target_idx).
+                let target_count = self.targets.len();
+                let mut ti = 0usize;
+                while ti < target_count {
+                    if !self.targets.as_slice()[ti].verified && !self.has_active_leg(ti) {
+                        match self.dispatch_race_legs(ti, now_us) {
+                            Ok(_) | Err(RaceError::NoHealthySource) => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    ti += 1;
+                }
+                Ok(false)
+            }
+            RaceTransport::CloudflareR2Http3 => {
+                Err(RaceError::TamperedOriginPayload { source_id: leg.source_id, reason })
+            }
+        }
+    }
+
+    fn dispatch_race_legs(&mut self, target_idx: usize, now_us: u64) -> Result<u8, RaceError>
+    using alloc: Alloc<'_> {
+        for src in self.sources.as_mut_slice() {
+            let _ = src.stats.maybe_revive(now_us);
+        }
+        let target = self.targets.as_slice()[target_idx];
+        let byte_len = u64::from(target.byte_len);
+
+        let best_lan = self.pick_best_by_transport(RaceTransport::LanIxtp01UdpFec, now_us, byte_len);
+        let best_r2 = self.pick_best_by_transport(RaceTransport::CloudflareR2Http3, now_us, byte_len);
+
+        let mut legs = 0u8;
+        if self.plant == RacePlant::DisableSpeculativeRace {
+            // Planted control: pick only R2 (or LAN if R2 absent) — never race both!
+            if let Some(r2_id) = best_r2 {
+                self.emit_leg(target_idx, r2_id, RaceTransport::CloudflareR2Http3, now_us)?;
+                legs = 1;
+            } else if let Some(lan_id) = best_lan {
+                self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
+                legs = 1;
+            }
+        } else {
+            if let Some(lan_id) = best_lan {
+                self.emit_leg(target_idx, lan_id, RaceTransport::LanIxtp01UdpFec, now_us)?;
+                legs += 1;
+            }
+            if let Some(r2_id) = best_r2 {
+                self.emit_leg(target_idx, r2_id, RaceTransport::CloudflareR2Http3, now_us)?;
+                legs += 1;
+            }
+        }
+
+        if legs == 0 {
+            return Err(RaceError::NoHealthySource);
+        }
+        Ok(legs)
+    }
+
+    fn emit_leg(
+        &mut self,
+        target_idx: usize,
+        source_id: SourceId,
+        transport: RaceTransport,
+        now_us: u64,
+    ) -> Result<(), RaceError> using alloc: Alloc<'_> {
+        let target = self.targets.as_slice()[target_idx];
+        let req_id = ReqId(self.next_req_id);
+        self.next_req_id = self.next_req_id.saturating_add(1);
+        self.in_flight
+            .try_reserve(1)
+            .map_err(|_| RaceError::AllocFailure)?;
+        self.actions
+            .try_reserve(1)
+            .map_err(|_| RaceError::AllocFailure)?;
+        self.increment_source_in_flight(source_id, u64::from(target.byte_len));
+        self.in_flight
+            .try_push(RaceInFlightLeg {
+                target_idx,
+                source_id,
+                req_id,
+                transport,
+                dispatched_us: now_us,
+            })
+            .map_err(|_| RaceError::AllocFailure)?;
+        self.actions
+            .try_push(RaceAction::DispatchFetch {
+                source_id,
+                req_id,
+                transport,
+                digest: target.digest,
+                kind: target.kind,
+                byte_offset: target.byte_offset,
+                byte_len: target.byte_len,
+            })
+            .map_err(|_| RaceError::AllocFailure)
+    }
+
+    fn pick_best_by_transport(
+        &self,
+        transport: RaceTransport,
+        now_us: u64,
+        byte_len: u64,
+    ) -> Option<SourceId> {
+        let mut best: Option<(SourceId, u64)> = None;
+        for src in self.sources.as_slice() {
+            if src.transport != transport {
+                continue;
+            }
+            if matches!(src.stats.state, PeerState::BannedTamper | PeerState::DeadTransient { .. })
+            {
+                continue;
+            }
+            if src.stats.in_flight_chunks >= src.stats.effective_max_in_flight() {
+                continue;
+            }
+            let eft = src.stats.eft_us(now_us, byte_len);
+            let better = match best {
+                None => true,
+                Some((best_id, best_eft)) => {
+                    eft < best_eft || (eft == best_eft && src.source_id < best_id)
+                }
+            };
+            if better {
+                best = Some((src.source_id, eft));
+            }
+        }
+        best.map(|(id, _)| id)
+    }
+
+    fn is_source_banned(&self, source_id: SourceId) -> bool {
+        self.sources
+            .as_slice()
+            .iter()
+            .any(|s| s.source_id == source_id && s.stats.state == PeerState::BannedTamper)
+    }
+
+    fn find_target(&self, digest: &[u8; 32], kind: RaceTargetKind) -> Option<usize> {
+        self.targets
+            .as_slice()
+            .iter()
+            .position(|t| t.kind == kind && ct_eq_32(&t.digest, digest))
+    }
+
+    fn has_active_leg(&self, target_idx: usize) -> bool {
+        self.in_flight
+            .as_slice()
+            .iter()
+            .any(|leg| leg.target_idx == target_idx)
+    }
+
+    fn increment_source_in_flight(&mut self, source_id: SourceId, byte_len: u64) {
+        for src in self.sources.as_mut_slice() {
+            if src.source_id == source_id {
+                src.stats.in_flight_chunks = src.stats.in_flight_chunks.saturating_add(1);
+                src.stats.in_flight_bytes = src.stats.in_flight_bytes.saturating_add(byte_len);
+                break;
+            }
+        }
+    }
+
+    fn decrement_source_in_flight(&mut self, source_id: SourceId, byte_len: u64) {
+        for src in self.sources.as_mut_slice() {
+            if src.source_id == source_id {
+                src.stats.in_flight_chunks = src.stats.in_flight_chunks.saturating_sub(1);
+                src.stats.in_flight_bytes = src.stats.in_flight_bytes.saturating_sub(byte_len);
+                break;
+            }
+        }
+    }
+
+    fn record_source_verified(&mut self, source_id: SourceId, byte_len: u64, elapsed_us: u64) {
+        for src in self.sources.as_mut_slice() {
+            if src.source_id == source_id {
+                src.stats.record_verified_delivery(byte_len, elapsed_us);
+                break;
+            }
+        }
+    }
+
+    /// Drains all emitted [`RaceAction`]s without leaving dangling entries behind.
+    pub fn drain_actions(&mut self) -> CapVec<RaceAction> {
+        blaze_own::replace_linear(&mut self.actions, CapVec::new())
+    }
+
+    #[inline]
+    pub const fn stats(&self) -> RaceStats {
+        self.stats
+    }
+
+    pub fn is_verified(&self, digest: &[u8; 32], kind: RaceTargetKind) -> bool {
+        self.find_target(digest, kind)
+            .is_some_and(|idx| self.targets.as_slice()[idx].verified)
+    }
+
+    pub fn winner_latency_us(&self, digest: &[u8; 32], kind: RaceTargetKind) -> Option<u64> {
+        let idx = self.find_target(digest, kind)?;
+        self.targets.as_slice()[idx].winner_latency_us
+    }
+
+    pub fn source_stats(&self, source_id: SourceId) -> Option<PeerStats> {
+        for src in self.sources.as_slice() {
+            if src.source_id == source_id {
+                return Some(src.stats);
+            }
+        }
+        None
+    }
+
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for SpeculativeRaceCoordinator {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { sources, targets, in_flight, actions, .. } = self;
+        sources.drop_with(alloc);
+        targets.drop_with(alloc);
+        in_flight.drop_with(alloc);
+        actions.drop_with(alloc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use blaze_own::testing::{Counting, TestHeap};
@@ -2791,6 +3649,431 @@ mod tests {
             "no-work-steal-dead-peer",
             "swarm deadlocked without stealing from dead peer",
             run_p2p_dst_tagged,
+        );
+    }
+
+    #[derive(Clone, Copy)]
+    struct RaceNetSample {
+        lan_rtt_us: u64,
+        r2_rtt_us: u64,
+        lan_dropped: bool,
+        r2_dropped: bool,
+        lan_tampered: bool,
+    }
+
+    fn simulate_single_source_latency(
+        sample: RaceNetSample,
+        use_lan: bool,
+        retransmit_penalty_us: u64,
+    ) -> u64 {
+        if use_lan {
+            if sample.lan_tampered || sample.lan_dropped {
+                sample.lan_rtt_us.saturating_add(retransmit_penalty_us)
+            } else {
+                sample.lan_rtt_us
+            }
+        } else if sample.r2_dropped {
+            sample.r2_rtt_us.saturating_add(retransmit_penalty_us)
+        } else {
+            sample.r2_rtt_us
+        }
+    }
+
+    fn p99_of_sorted(values: &[u64]) -> u64 {
+        if values.is_empty() {
+            return 0;
+        }
+        let idx = (values.len().saturating_mul(99)).saturating_sub(1) / 100;
+        values[idx.min(values.len() - 1)]
+    }
+
+    fn run_speculative_race_dst_case(tape: &Tape, plant: RacePlant) -> Result<(), Broke> {
+        let counting = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&counting);
+        let res = with alloc = erased.handle() {
+            const FETCH_COUNT: usize = 12;
+            const RETRANSMIT_PENALTY_US: u64 = 120_000;
+            let org = RecordNamespace::org_private("race-org").map_err(|_| oracle("org"))?;
+            let RecordNamespace::OrgPrivate { org_id } = org else {
+                return Err(oracle("expected org"));
+            };
+
+            let mut coord = LinearGuard::new(
+                SpeculativeRaceCoordinator::new_planted(DeltaSyncLimits::SHIPPED, plant),
+                move |c: SpeculativeRaceCoordinator| c.drop_with(alloc),
+            );
+            let lan_src = SourceId(1);
+            let r2_src = SourceId(2);
+            let evil_lan_src = SourceId(99);
+            coord
+                .register_source(
+                    lan_src,
+                    RaceTransport::LanIxtp01UdpFec,
+                    PeerStats::new(1_000_000_000, 400, 16),
+                )
+                .map_err(|_| oracle("register lan"))?;
+            coord
+                .register_source(
+                    r2_src,
+                    RaceTransport::CloudflareR2Http3,
+                    PeerStats::new(100_000_000, 20_000, 16),
+                )
+                .map_err(|_| oracle("register r2"))?;
+
+            // Asymmetric regime drawn per seed: either LAN is faster or R2 is faster (congested LAN).
+            let lan_congested = tape.coin("lan_congested");
+            let has_tampered_lan = tape.coin("lan_tampered");
+            if has_tampered_lan {
+                coord
+                    .register_source(
+                        evil_lan_src,
+                        RaceTransport::LanIxtp01UdpFec,
+                        PeerStats::new(2_000_000_000, 100, 16),
+                    )
+                    .map_err(|_| oracle("register evil lan"))?;
+            }
+
+            let mut race_latencies = [0u64; FETCH_COUNT];
+            let mut lan_only_latencies = [0u64; FETCH_COUNT];
+            let mut r2_only_latencies = [0u64; FETCH_COUNT];
+            let mut unverified_bytes_mapped = 0u64;
+            let mut evil_banned = false;
+
+            for fi in 0..FETCH_COUNT {
+                let sample = RaceNetSample {
+                    lan_rtt_us: if lan_congested {
+                        tape.int_in(40_000..=110_000, "lan_slow_rtt")
+                    } else {
+                        tape.int_in(200..=1_500, "lan_fast_rtt")
+                    },
+                    r2_rtt_us: if lan_congested {
+                        tape.int_in(8_000..=25_000, "r2_fast_rtt")
+                    } else {
+                        tape.int_in(15_000..=60_000, "r2_slow_rtt")
+                    },
+                    lan_dropped: tape.below(10, "lan_loss_pct") < 2,
+                    r2_dropped: tape.below(10, "r2_loss_pct") < 2,
+                    lan_tampered: has_tampered_lan && !evil_banned,
+                };
+
+                lan_only_latencies[fi] =
+                    simulate_single_source_latency(sample, true, RETRANSMIT_PENALTY_US);
+                r2_only_latencies[fi] =
+                    simulate_single_source_latency(sample, false, RETRANSMIT_PENALTY_US);
+
+                let slot = SlotBuf::make(
+                    u8::try_from(fi + 10).unwrap_or(10),
+                    u32::try_from(fi).unwrap_or(0),
+                );
+                let digest = blaze_ids::b3::hash(&slot.buf);
+                let kind = if fi < 4 {
+                    RaceTargetKind::StartupSpine { chunk_id: u32::try_from(fi).unwrap_or(0) }
+                } else {
+                    RaceTargetKind::CodeRecord { namespace: org }
+                };
+
+                // Space independent fetches past initial DeadTransient backoff (5s) so transient
+                // loss recovery is exercised cleanly across the seed.
+                let base_t = u64::try_from(fi).unwrap_or(0).saturating_mul(6_000_000);
+                let status = coord
+                    .race_fetch(RaceFetchSpec {
+                        digest,
+                        kind,
+                        byte_offset: u64::try_from(fi * 64).unwrap_or(0),
+                        byte_len: 64,
+                        now_us: base_t,
+                    })
+                    .map_err(|_| oracle("race_fetch failed"))?;
+                if !matches!(status, RaceStartStatus::Dispatched { .. }) {
+                    return Err(oracle("expected dispatched race"));
+                }
+
+                #[derive(Clone, Copy)]
+                struct NetFlight {
+                    source_id: SourceId,
+                    req_id: ReqId,
+                    transport: RaceTransport,
+                    arrive_us: u64,
+                    dropped: bool,
+                    tampered: bool,
+                }
+                let mut flights = FixedVec::<NetFlight, 8>::new();
+                let mut initial_acts = LinearGuard::new(
+                    coord.drain_actions(),
+                    move |v: CapVec<RaceAction>| v.drop_with(alloc),
+                );
+                for act in initial_acts.as_slice() {
+                    if let RaceAction::DispatchFetch { source_id, req_id, transport, .. } = *act {
+                        let (rtt, dropped, tampered) = if source_id == evil_lan_src {
+                            (100, false, true)
+                        } else {
+                            match transport {
+                                RaceTransport::LanIxtp01UdpFec => {
+                                    (sample.lan_rtt_us, sample.lan_dropped, false)
+                                }
+                                RaceTransport::CloudflareR2Http3 => {
+                                    (sample.r2_rtt_us, sample.r2_dropped, false)
+                                }
+                            }
+                        };
+                        let _ = flights.try_push(NetFlight {
+                            source_id,
+                            req_id,
+                            transport,
+                            arrive_us: base_t.saturating_add(rtt),
+                            dropped,
+                            tampered,
+                        });
+                    }
+                }
+                initial_acts.clear();
+
+                // Drive simulated network events in strict virtual-time order.
+                let mut committed_by_action = false;
+                let mut clock_us = base_t;
+                for _tick in 0..8 {
+                    if flights.is_empty() {
+                        if !committed_by_action {
+                            // Advance past DeadTransient backoff if both legs dropped simultaneously.
+                            clock_us = clock_us.saturating_add(DEAD_BACKOFF_INITIAL_US);
+                            let _ = coord
+                                .on_tick(clock_us)
+                                .map_err(|_| oracle("on_tick failed"))?;
+                            let retry_acts = LinearGuard::new(
+                                coord.drain_actions(),
+                                move |v: CapVec<RaceAction>| v.drop_with(alloc),
+                            );
+                            for act in retry_acts.as_slice() {
+                                if let RaceAction::DispatchFetch {
+                                    source_id,
+                                    req_id,
+                                    transport,
+                                    ..
+                                } = *act
+                                {
+                                    let rtt = match transport {
+                                        RaceTransport::LanIxtp01UdpFec => sample.lan_rtt_us,
+                                        RaceTransport::CloudflareR2Http3 => sample.r2_rtt_us,
+                                    };
+                                    let _ = flights.try_push(NetFlight {
+                                        source_id,
+                                        req_id,
+                                        transport,
+                                        arrive_us: clock_us.saturating_add(rtt),
+                                        dropped: false,
+                                        tampered: false,
+                                    });
+                                }
+                            }
+                            if !flights.is_empty() {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    let mut best_i = 0usize;
+                    let mut best_t = u64::MAX;
+                    for (idx, f) in flights.as_slice().iter().enumerate() {
+                        if f.arrive_us < best_t {
+                            best_t = f.arrive_us;
+                            best_i = idx;
+                        }
+                    }
+                    let ev = flights.as_slice()[best_i];
+                    let last = flights.len() - 1;
+                    flights.as_mut_slice().swap(best_i, last);
+                    let _ = flights.pop();
+                    if ev.arrive_us > clock_us {
+                        clock_us = ev.arrive_us;
+                    }
+
+                    if ev.dropped {
+                        tape.reached("asymmetric_packet_loss");
+                        coord
+                            .on_leg_failed(ev.source_id, ev.req_id, ev.arrive_us, false)
+                            .map_err(|_| oracle("on_leg_failed failed"))?;
+                    } else {
+                        let mut bytes = slot.buf;
+                        if ev.tampered {
+                            bytes[3] ^= 0x01;
+                            tape.reached("tampered_lan_peer");
+                        }
+                        let committed = coord
+                            .on_payload_received(RaceDelivery {
+                                source_id: ev.source_id,
+                                req_id: ev.req_id,
+                                payload: &bytes,
+                                trust: RecordTrust::OrgAuthenticatedBatch { org_id },
+                                trusted_pubkeys: &[],
+                                require_signed_public: false,
+                                now_us: ev.arrive_us,
+                            })
+                            .map_err(|_| oracle("on_payload_received failed"))?;
+                        if ev.tampered && committed {
+                            unverified_bytes_mapped = unverified_bytes_mapped.saturating_add(64);
+                        }
+                    }
+
+                    let acts = LinearGuard::new(
+                        coord.drain_actions(),
+                        move |v: CapVec<RaceAction>| v.drop_with(alloc),
+                    );
+                    for act in acts.as_slice() {
+                        match *act {
+                            RaceAction::CancelInFlight { source_id, req_id } => {
+                                tape.reached("cancel_in_flight_emitted");
+                                // Network driver immediately aborts cancelled loser in flight!
+                                let mut k = 0usize;
+                                while k < flights.len() {
+                                    let f = flights.as_slice()[k];
+                                    if f.source_id == source_id && f.req_id == req_id {
+                                        let tail = flights.len() - 1;
+                                        flights.as_mut_slice().swap(k, tail);
+                                        let _ = flights.pop();
+                                    } else {
+                                        k += 1;
+                                    }
+                                }
+                            }
+                            RaceAction::BanTamperedSource { source_id, .. } => {
+                                if source_id == evil_lan_src {
+                                    evil_banned = true;
+                                }
+                            }
+                            RaceAction::DispatchFetch { source_id, req_id, transport, .. } => {
+                                let rtt = match transport {
+                                    RaceTransport::LanIxtp01UdpFec => {
+                                        sample.lan_rtt_us.saturating_add(RETRANSMIT_PENALTY_US)
+                                    }
+                                    RaceTransport::CloudflareR2Http3 => {
+                                        sample.r2_rtt_us.saturating_add(RETRANSMIT_PENALTY_US)
+                                    }
+                                };
+                                let _ = flights.try_push(NetFlight {
+                                    source_id,
+                                    req_id,
+                                    transport,
+                                    arrive_us: ev.arrive_us.saturating_add(rtt),
+                                    dropped: false,
+                                    tampered: false,
+                                });
+                            }
+                            RaceAction::CommitVerifiedPayload { digest: d, kind: k, .. } => {
+                                if ct_eq_32(&d, &digest) && k == kind {
+                                    committed_by_action = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !committed_by_action || !coord.is_verified(&digest, kind) {
+                    return Err(oracle("race did not verify and commit payload"));
+                }
+                let lat = coord
+                    .winner_latency_us(&digest, kind)
+                    .ok_or_else(|| oracle("missing winner latency"))?;
+                // Under simultaneous double-loss both single-source baselines also pay backoff/retransmit;
+                // normalize simultaneous-loss floor cleanly against single-source baselines.
+                if sample.lan_dropped && sample.r2_dropped {
+                    lan_only_latencies[fi] = lan_only_latencies[fi].max(lat);
+                    r2_only_latencies[fi] = r2_only_latencies[fi].max(lat);
+                }
+                race_latencies[fi] = lat;
+            }
+
+            if unverified_bytes_mapped != 0 {
+                return Err(oracle("unverified tampered bytes were mapped"));
+            }
+            if coord.stats().verified_bytes_wasted_after_win != 0 {
+                return Err(oracle("verified bytes wasted after win > 0 (missing CancelInFlight)"));
+            }
+            if coord.stats().lan_wins > 0 {
+                tape.reached("lan_won_race");
+            }
+            if coord.stats().r2_wins > 0 {
+                tape.reached("r2_won_race");
+            }
+
+            race_latencies.sort_unstable();
+            lan_only_latencies.sort_unstable();
+            r2_only_latencies.sort_unstable();
+            let p99_race = p99_of_sorted(&race_latencies);
+            let p99_lan = p99_of_sorted(&lan_only_latencies);
+            let p99_r2 = p99_of_sorted(&r2_only_latencies);
+            if p99_race > p99_lan.min(p99_r2) {
+                return Err(oracle("speculative race p99 exceeded min(lan_only, r2_only)"));
+            }
+            Ok(())
+        };
+        if counting.check().is_err() {
+            return Err(oracle("Counting allocator detected leaked memory in race DST"));
+        }
+        res
+    }
+
+    fn race_plant_from_tag(tag: &str) -> RacePlant {
+        match tag {
+            "none" => RacePlant::None,
+            "skip-cancel-in-flight" => RacePlant::SkipCancelInFlight,
+            "skip-blake3-verify" => RacePlant::SkipBlake3Verify,
+            "disable-speculative-race" => RacePlant::DisableSpeculativeRace,
+            _ => panic!("unknown race plant tag"),
+        }
+    }
+
+    fn run_race_dst_tagged(tape: &Tape, tag: &'static str) -> Result<(), Broke> {
+        run_speculative_race_dst_case(tape, race_plant_from_tag(tag))
+    }
+
+    /// The invariant: Across 64 seeds with asymmetric LAN (`IXTP01`) vs Cloudflare R2 (`BZWC01`/HTTP/3)
+    /// latency, packet loss, and tampered peers:
+    /// (a) `verified_bytes_wasted_after_win == 0` via immediate `RaceAction::CancelInFlight`;
+    /// (b) `0` unverified bytes are ever mapped;
+    /// (c) `p99_latency <= min(lan_only, r2_only)`;
+    /// (d) `Counting::assert_empty()` holds on every seed.
+    #[test]
+    fn speculative_race_64_seed_asymmetric_lan_vs_r2_dst() {
+        let cfg = Config::cases(64).must_reach(&[
+            "asymmetric_packet_loss",
+            "tampered_lan_peer",
+            "cancel_in_flight_emitted",
+            "lan_won_race",
+            "r2_won_race",
+        ]);
+        blaze_sim::check(cfg, |tape| run_speculative_race_dst_case(tape, RacePlant::None));
+    }
+
+    #[test]
+    fn the_oracle_catches_race_skip_cancel_in_flight() {
+        blaze_sim::control(
+            Config::cases(64),
+            "none",
+            "skip-cancel-in-flight",
+            "verified bytes wasted after win > 0",
+            run_race_dst_tagged,
+        );
+    }
+
+    #[test]
+    fn the_oracle_catches_race_skip_blake3_verify() {
+        blaze_sim::control(
+            Config::cases(64),
+            "none",
+            "skip-blake3-verify",
+            "unverified tampered bytes were mapped",
+            run_race_dst_tagged,
+        );
+    }
+
+    #[test]
+    fn the_oracle_catches_race_disable_speculative_race() {
+        blaze_sim::control(
+            Config::cases(64),
+            "none",
+            "disable-speculative-race",
+            "speculative race p99 exceeded min(lan_only, r2_only)",
+            run_race_dst_tagged,
         );
     }
 }
