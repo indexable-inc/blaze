@@ -1,0 +1,1076 @@
+//! cef: package harness's macOS apps and fetch the pinned Chromium Embedded Framework (CEF).
+//!
+//! Pure Blaze Rust replacement for `crates/harness/scripts/cef.py`.
+//!
+//!     blaze run -q -p scripts --bin cef -- '{"op": "fetch"}'
+//!     blaze run -q -p scripts --bin cef -- '{"op": "bundle", "profile": "release"}'
+//!     blaze run -q -p scripts --bin cef -- '{"op": "install"}'
+//!     blaze run -q -p scripts --bin cef -- selftest
+
+#![forbid(unsafe_code)]
+
+const DOC: &str = r#"cef: package harness's macOS apps and fetch the pinned CEF.
+
+    blaze run -q -p scripts --bin cef -- '{"op": "fetch"}'
+    blaze run -q -p scripts --bin cef -- '{"op": "bundle", "profile": "release"}'
+    blaze run -q -p scripts --bin cef -- '{"op": "install"}'
+    blaze run -q -p scripts --bin cef -- selftest
+
+The input is one JSON object:
+
+    op           "fetch" | "bundle" | "install"
+    profile      build profile under target/ (default: "release")
+    target_dir   target directory (default: "<root>/target")
+    cache        CEF cache root (default: "~/Library/Caches/inc.indexable.harness/cef")
+    destination  install destination .app (default: "/Applications/blaze.app")
+    root         repository root (default: ".")
+"#;
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Read as _, Write as _},
+    path::{Component, Path, PathBuf},
+    time::Duration,
+};
+
+use blaze_script::{
+    TempDir, expect, fail,
+    input::{self, Fields, Input, InputError},
+    json, run_within, toml, which,
+};
+
+const SCRIPT: &str = "cef";
+const SERVER: &str = "https://cef-builds.spotifycdn.com/";
+const FRAMEWORK: &str = "Chromium Embedded Framework.framework";
+const APP: &str = "Harness Browser";
+const BUNDLE_ID: &str = "inc.indexable.harness.browser";
+const NATIVE_APP: &str = "blaze";
+const NATIVE_BUNDLE_ID: &str = "inc.indexable.harness";
+
+const PIN_VERSION: &str = "156.0.15+gcf671c0+chromium-156.0.8078.80";
+const PIN_ARCHIVE: &str = "cef_binary_156.0.15+gcf671c0+chromium-156.0.8078.80_macosarm64_minimal.tar.bz2";
+const PIN_SHA1: &str = "bcdd1877edb300b0fb91d8f71c0b14aae256cd0f";
+const PIN_SHA256: &str = "a27f1d856e84047657ed2a14caf355fb04480c4fe1963f04249a8a3184af1c30";
+
+const LOCATION_WHY: &str = "Pages you open in harness, and agents you ask, can use where this Mac is.";
+const PRIVACY_WHY: [(&str, &str); 5] = [
+    (
+        "NSBluetoothAlwaysUsageDescription",
+        "Pages you open in harness can sign you in with a passkey on your phone or a security key.",
+    ),
+    (
+        "NSCameraUsageDescription",
+        "Pages you open in harness can use the camera when you allow it.",
+    ),
+    ("NSLocationUsageDescription", LOCATION_WHY),
+    ("NSLocationWhenInUseUsageDescription", LOCATION_WHY),
+    (
+        "NSMicrophoneUsageDescription",
+        "Pages you open in harness can use the microphone when you allow it.",
+    ),
+];
+
+const HELPERS: [(&str, &str); 4] = [
+    ("", ""),
+    (" (GPU)", ".gpu"),
+    (" (Renderer)", ".renderer"),
+    (" (Plugin)", ".plugin"),
+];
+
+const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(300);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(600);
+
+struct Args {
+    op: String,
+    profile: String,
+    target_dir: Option<String>,
+    cache: Option<String>,
+    destination: String,
+    root: String,
+}
+
+impl Input for Args {
+    const FIELDS: &'static [&'static str] = &["op", "profile", "target_dir", "cache", "destination", "root"];
+
+    fn parse(f: &Fields<'_>) -> Result<Args, InputError> {
+        Ok(Args {
+            op: f.one_of("op", &["fetch", "bundle", "install"], None)?,
+            profile: f.str("profile", Some("release"))?,
+            target_dir: f.str_or_null("target_dir")?,
+            cache: f.str_or_null("cache")?,
+            destination: f.str("destination", Some("/Applications/blaze.app"))?,
+            root: f.str("root", Some("."))?,
+        })
+    }
+}
+
+fn write_stdout_line(line: &str) {
+    let mut out = std::io::stdout().lock();
+    if out.write_all(line.as_bytes()).is_ok() && out.write_all(b"\n").is_ok() {
+        match out.flush() {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn write_stderr_line(line: &str) {
+    let mut err = std::io::stderr().lock();
+    if err.write_all(line.as_bytes()).is_ok() && err.write_all(b"\n").is_ok() {
+        match err.flush() {
+            Ok(()) | Err(_) => {}
+        }
+    }
+}
+
+fn push_line(buf: &mut String, line: &str) {
+    buf.push_str(line);
+    buf.push('\n');
+}
+
+/// Pure streaming RFC 3174 SHA-1 for verifying Spotify CEF CDN's index digest without buffering
+/// the ~135 MB archive in memory.
+struct Sha1 {
+    state: [u32; 5],
+    pending: [u8; 64],
+    pending_len: usize,
+    len: u64,
+}
+
+impl Sha1 {
+    const fn new() -> Sha1 {
+        Sha1 {
+            state: [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0],
+            pending: [0; 64],
+            pending_len: 0,
+            len: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let base = i * 4;
+            *slot = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.pending_len > 0 {
+            let take = (64 - self.pending_len).min(data.len());
+            self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&data[..take]);
+            self.pending_len += take;
+            data = &data[take..];
+            if self.pending_len == 64 {
+                let block = self.pending;
+                Self::compress(&mut self.state, &block);
+                self.pending_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.pending[..data.len()].copy_from_slice(data);
+            self.pending_len = data.len();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 20] {
+        let bit_len = self.len.wrapping_mul(8);
+        self.pending[self.pending_len] = 0x80;
+        self.pending_len += 1;
+        if self.pending_len > 56 {
+            self.pending[self.pending_len..64].fill(0);
+            let block = self.pending;
+            Self::compress(&mut self.state, &block);
+            self.pending_len = 0;
+        }
+        self.pending[self.pending_len..56].fill(0);
+        self.pending[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.pending;
+        Self::compress(&mut self.state, &block);
+        let mut digest = [0u8; 20];
+        for (i, word) in self.state.into_iter().enumerate() {
+            digest[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        digest
+    }
+}
+
+fn sha1_hex(data: &[u8]) -> String {
+    let mut hasher = Sha1::new();
+    hasher.update(data);
+    blaze_hex::Hex(&hasher.finish()).to_string()
+}
+
+fn hash_file_sha1_sha256(path: &Path) -> Result<(String, String), String> {
+    let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
+    let mut sha1 = Sha1::new();
+    let mut sha256 = blaze_sha256::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("reading {}: {e}", path.display())),
+        };
+        sha1.update(&buf[..n]);
+        sha256.update(&buf[..n]);
+    }
+    Ok((
+        blaze_hex::Hex(&sha1.finish()).to_string(),
+        blaze_hex::Hex(&sha256.finish()).to_string(),
+    ))
+}
+
+fn percent_encode_path_segment(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0F)]));
+        }
+    }
+    out
+}
+
+fn home_dir() -> Result<PathBuf, String> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| "HOME is not set".to_owned())
+}
+
+fn expand_tilde(raw: &str) -> Result<PathBuf, String> {
+    if raw == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return Ok(home_dir()?.join(rest));
+    }
+    Ok(PathBuf::from(raw))
+}
+
+fn absolutize(path: PathBuf) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(std::env::current_dir()
+            .map_err(|e| format!("cwd: {e}"))?
+            .join(path))
+    }
+}
+
+fn cache_root(given: Option<&str>) -> Result<PathBuf, String> {
+    match given {
+        Some(path) => absolutize(expand_tilde(path)?),
+        None => Ok(home_dir()?.join("Library/Caches/inc.indexable.harness/cef")),
+    }
+}
+
+fn resolve_target_dir(given: Option<&str>, root: &Path) -> Result<PathBuf, String> {
+    match given {
+        Some(dir) => absolutize(expand_tilde(dir)?),
+        None => Ok(root.join("target")),
+    }
+}
+
+fn verified_line() -> String {
+    format!("sha256 {PIN_SHA256}")
+}
+
+fn is_verified(dist: &Path) -> bool {
+    let marker = dist.join(".verified");
+    let Ok(text) = fs::read_to_string(marker) else {
+        return false;
+    };
+    let want = verified_line();
+    text.lines().any(|line| line == want)
+}
+
+fn run_step(step: &str, cmd: &[&str], cwd: &Path, timeout: Duration) -> Result<String, String> {
+    let ran = run_within(cmd, cwd, timeout)?
+        .ok_or_else(|| format!("{step}: `{}` still running after {} s", cmd.join(" "), timeout.as_secs()))?;
+    if ran.status != 0 {
+        let stderr = ran.err();
+        let lines: Vec<&str> = stderr.trim().lines().collect();
+        let start = lines.len().saturating_sub(15);
+        let tail = lines[start..].join("\n");
+        return Err(format!("{step}: `{}` exited {}:\n{tail}", cmd.join(" "), ran.status));
+    }
+    Ok(ran.out())
+}
+
+fn inspect_archive_top(listing: &str, archive: &Path) -> Result<String, String> {
+    let mut tops = BTreeSet::new();
+    for raw in listing.lines() {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let p = Path::new(entry);
+        let mut first: Option<String> = None;
+        for comp in p.components() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) | Component::ParentDir => {
+                    return Err(format!("extract {}: unsafe archive path `{entry}`", archive.display()));
+                }
+                Component::CurDir => {}
+                Component::Normal(part) => {
+                    if first.is_none() {
+                        first = Some(part.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        if let Some(top) = first {
+            tops.insert(top);
+        }
+    }
+    if tops.len() != 1 {
+        let sorted: Vec<String> = tops.into_iter().collect();
+        return Err(format!(
+            "extract {}: expected one top directory, found {sorted:?}",
+            archive.display()
+        ));
+    }
+    tops.into_iter()
+        .next()
+        .ok_or_else(|| format!("extract {}: empty archive", archive.display()))
+}
+
+enum PlistVal<'a> {
+    Str(&'a str),
+    Bool(bool),
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn render_plist(entries: &[(&str, PlistVal<'_>)]) -> String {
+    let mut sorted: Vec<(&str, &PlistVal<'_>)> = entries.iter().map(|(k, v)| (*k, v)).collect();
+    sorted.sort_by_key(|(k, _)| *k);
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n",
+    );
+    for (key, val) in sorted {
+        push_line(&mut out, &format!("\t<key>{}</key>", xml_escape(key)));
+        match val {
+            PlistVal::Str(s) => push_line(&mut out, &format!("\t<string>{}</string>", xml_escape(s))),
+            PlistVal::Bool(true) => out.push_str("\t<true/>\n"),
+            PlistVal::Bool(false) => out.push_str("\t<false/>\n"),
+        }
+    }
+    out.push_str("</dict>\n</plist>\n");
+    out
+}
+
+fn browser_info_plist(name: &str, ident: &str) -> String {
+    let short_ver = PIN_VERSION.split('+').next().unwrap_or(PIN_VERSION);
+    let mut entries = Vec::with_capacity(18);
+    entries.extend([
+        ("CFBundleDevelopmentRegion", PlistVal::Str("en")),
+        ("CFBundleDisplayName", PlistVal::Str(name)),
+        ("CFBundleExecutable", PlistVal::Str(name)),
+        ("CFBundleIdentifier", PlistVal::Str(ident)),
+        ("CFBundleInfoDictionaryVersion", PlistVal::Str("6.0")),
+        ("CFBundleName", PlistVal::Str(name)),
+        ("CFBundlePackageType", PlistVal::Str("APPL")),
+        ("CFBundleShortVersionString", PlistVal::Str(short_ver)),
+        ("CFBundleVersion", PlistVal::Str(short_ver)),
+        ("LSMinimumSystemVersion", PlistVal::Str("13.0")),
+        ("LSUIElement", PlistVal::Bool(true)),
+        ("NSPrincipalClass", PlistVal::Str("NSApplication")),
+        ("NSSupportsAutomaticGraphicsSwitching", PlistVal::Bool(true)),
+    ]);
+    for (k, v) in PRIVACY_WHY {
+        entries.push((k, PlistVal::Str(v)));
+    }
+    render_plist(&entries)
+}
+
+fn native_info_plist(version: &str, icon_file: &str) -> String {
+    let mut entries = Vec::with_capacity(20);
+    entries.extend([
+        ("CFBundleDevelopmentRegion", PlistVal::Str("en")),
+        ("CFBundleDisplayName", PlistVal::Str(NATIVE_APP)),
+        ("CFBundleExecutable", PlistVal::Str(NATIVE_APP)),
+        ("CFBundleIconFile", PlistVal::Str(icon_file)),
+        ("CFBundleIdentifier", PlistVal::Str(NATIVE_BUNDLE_ID)),
+        ("CFBundleInfoDictionaryVersion", PlistVal::Str("6.0")),
+        ("CFBundleName", PlistVal::Str(NATIVE_APP)),
+        ("CFBundlePackageType", PlistVal::Str("APPL")),
+        ("CFBundleShortVersionString", PlistVal::Str(version)),
+        ("CFBundleVersion", PlistVal::Str(version)),
+        ("LSApplicationCategoryType", PlistVal::Str("public.app-category.developer-tools")),
+        ("LSMinimumSystemVersion", PlistVal::Str("13.0")),
+        ("NSHighResolutionCapable", PlistVal::Bool(true)),
+        ("NSPrincipalClass", PlistVal::Str("NSApplication")),
+        ("NSSupportsAutomaticGraphicsSwitching", PlistVal::Bool(true)),
+    ]);
+    for (k, v) in PRIVACY_WHY {
+        entries.push((k, PlistVal::Str(v)));
+    }
+    render_plist(&entries)
+}
+
+fn plist_has_bundle_id(plist_text: &str, expected_id: &str) -> bool {
+    let key_tag = "<key>CFBundleIdentifier</key>";
+    let Some(pos) = plist_text.find(key_tag) else {
+        return false;
+    };
+    let rest = plist_text[pos + key_tag.len()..].trim_start();
+    let expected_tag = format!("<string>{}</string>", xml_escape(expected_id));
+    rest.starts_with(&expected_tag)
+}
+
+fn read_toml_package_version(path: &Path) -> Result<Option<String>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    let doc = toml::parse(&text).map_err(|e| format!("parsing {}: {}", path.display(), e.display(&text)))?;
+    if let Some(ver) = doc
+        .get("package")
+        .and_then(toml::Value::as_map)
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+    {
+        return Ok(Some(ver.to_owned()));
+    }
+    if let Some(ver) = doc
+        .get("workspace")
+        .and_then(toml::Value::as_map)
+        .and_then(|w| w.get("package"))
+        .and_then(toml::Value::as_map)
+        .and_then(|p| p.get("version"))
+        .and_then(toml::Value::as_str)
+    {
+        return Ok(Some(ver.to_owned()));
+    }
+    Ok(None)
+}
+
+fn resolve_native_version(harness: &Path, root: &Path) -> Result<String, String> {
+    for candidate in [
+        harness.join("harness-native/Cargo.toml"),
+        harness.join("Cargo.toml"),
+        root.join("Cargo.toml"),
+    ] {
+        if candidate.is_file()
+            && let Some(ver) = read_toml_package_version(&candidate)?
+        {
+            return Ok(ver);
+        }
+    }
+    Err(format!(
+        "could not resolve package.version from {}, {}, or {}",
+        harness.join("harness-native/Cargo.toml").display(),
+        harness.join("Cargo.toml").display(),
+        root.join("Cargo.toml").display()
+    ))
+}
+
+#[cfg(unix)]
+fn set_executable(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .map_err(|e| format!("chmod {}: {e}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_executable(_path: &Path) -> Result<(), String> {
+    Err("setting executable permissions requires Unix".to_owned())
+}
+
+#[cfg(unix)]
+fn make_symlink(original: &str, link: &Path) -> Result<(), String> {
+    std::os::unix::fs::symlink(original, link)
+        .map_err(|e| format!("symlink {} -> {original}: {e}", link.display()))
+}
+
+#[cfg(not(unix))]
+fn make_symlink(_original: &str, _link: &Path) -> Result<(), String> {
+    Err("creating symlinks requires Unix".to_owned())
+}
+
+fn make_app(app: &Path, name: &str, ident: &str, binary: &Path) -> Result<(), String> {
+    let macos = app.join("Contents/MacOS");
+    fs::create_dir_all(&macos).map_err(|e| format!("mkdir {}: {e}", macos.display()))?;
+    let plist_path = app.join("Contents/Info.plist");
+    fs::write(&plist_path, browser_info_plist(name, ident))
+        .map_err(|e| format!("writing {}: {e}", plist_path.display()))?;
+    let exe = macos.join(name);
+    fs::copy(binary, &exe).map_err(|e| format!("copying {} to {}: {e}", binary.display(), exe.display()))?;
+    set_executable(&exe)?;
+    Ok(())
+}
+
+fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
+    if path.exists() || fs::symlink_metadata(path).is_ok() {
+        fs::remove_dir_all(path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Atomically swaps `staging` into `dest`, backing up any existing `dest` into `backup` and
+/// restoring `backup` if the replacement rename fails. Returns `Ok(true)` if `work` is safe to
+/// remove, or `Err` (leaving `backup` intact if rollback also failed).
+fn swap_bundle(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String> {
+    let had_existing = dest.exists();
+    if had_existing {
+        remove_dir_if_exists(backup)?;
+        fs::rename(dest, backup)
+            .map_err(|e| format!("backup {} -> {}: {e}", dest.display(), backup.display()))?;
+    }
+    if let Err(err) = fs::rename(staging, dest) {
+        if had_existing && backup.exists() {
+            if let Err(restore_err) = fs::rename(backup, dest) {
+                return Err(format!(
+                    "swap {} -> {} failed ({err}); rollback from {} also failed ({restore_err}); previous app preserved at {}",
+                    staging.display(),
+                    dest.display(),
+                    backup.display(),
+                    backup.display()
+                ));
+            }
+        }
+        return Err(format!("swap {} -> {}: {err}", staging.display(), dest.display()));
+    }
+    Ok(())
+}
+
+fn fetch(args: &Args, root: &Path) -> Result<(), String> {
+    let version_dir = cache_root(args.cache.as_deref())?.join(PIN_VERSION);
+    let dist = version_dir.join("cef_macos_aarch64");
+    if is_verified(&dist) {
+        write_stdout_line(&format!("cef: {PIN_VERSION} already at {}", dist.display()));
+        return Ok(());
+    }
+    fs::create_dir_all(&version_dir).map_err(|e| format!("mkdir {}: {e}", version_dir.display()))?;
+    let work = version_dir.join(format!(".fetch-{}", std::process::id()));
+    remove_dir_if_exists(&work)?;
+    fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+
+    let result = (|| -> Result<(), String> {
+        let url = format!("{SERVER}{}", percent_encode_path_segment(PIN_ARCHIVE));
+        let archive = work.join(PIN_ARCHIVE);
+        let archive_s = archive.to_string_lossy().into_owned();
+        write_stdout_line(&format!("cef: downloading {url}"));
+        run_step(
+            &format!("download {url}"),
+            &["curl", "-fsSL", "--max-time", "1800", "-o", &archive_s, &url],
+            root,
+            DOWNLOAD_TIMEOUT,
+        )?;
+
+        let (sha1, sha256) = hash_file_sha1_sha256(&archive)?;
+        if sha1 != PIN_SHA1 {
+            return Err(format!("download {url}: sha1 {sha1}, the pin says {PIN_SHA1}"));
+        }
+        if sha256 != PIN_SHA256 {
+            return Err(format!("download {url}: sha256 {sha256}, the pin says {PIN_SHA256}"));
+        }
+
+        let listing = run_step(
+            &format!("list {}", archive.display()),
+            &["/usr/bin/tar", "-tjf", &archive_s],
+            &work,
+            EXTRACT_TIMEOUT,
+        )?;
+        let top_name = inspect_archive_top(&listing, &archive)?;
+        let work_s = work.to_string_lossy().into_owned();
+        run_step(
+            &format!("extract {}", archive.display()),
+            &["/usr/bin/tar", "-xjf", &archive_s, "-C", &work_s],
+            &work,
+            EXTRACT_TIMEOUT,
+        )?;
+
+        let top = work.join(&top_name);
+        if !top.join("Release").join(FRAMEWORK).is_dir() {
+            return Err(format!("extract {}: no Release/{FRAMEWORK} in {}", archive.display(), top.display()));
+        }
+        let backup = work.join("previous-dist");
+        swap_bundle(&top, &dist, &backup)?;
+        fs::write(
+            dist.join(".verified"),
+            format!("{}\nsha1 {PIN_SHA1}\nversion {PIN_VERSION}\n", verified_line()),
+        )
+        .map_err(|e| format!("writing .verified: {e}"))?;
+        Ok(())
+    })();
+
+    if result.is_ok() {
+        remove_dir_if_exists(&work)?;
+    }
+    result?;
+    write_stdout_line(&format!("cef: {PIN_VERSION} verified at {}", dist.display()));
+    Ok(())
+}
+
+fn bundle(args: &Args, root: &Path) -> Result<(), String> {
+    let target = resolve_target_dir(args.target_dir.as_deref(), root)?;
+    let out = target.join(&args.profile);
+    let binary = out.join("harness-browser");
+    if !binary.is_file() {
+        return Err(format!(
+            "bundle: no {}; build it first, from the repository root: blaze build --profile {} -p harness-browser",
+            binary.display(),
+            args.profile
+        ));
+    }
+    let dist = cache_root(args.cache.as_deref())?
+        .join(PIN_VERSION)
+        .join("cef_macos_aarch64");
+    if !is_verified(&dist) {
+        return Err(format!(
+            "bundle: CEF {PIN_VERSION} is not fetched at {}; run `blaze run -q -p scripts --bin cef -- '{{\"op\": \"fetch\"}}'`",
+            dist.display()
+        ));
+    }
+    let app = out.join(format!("{APP}.app"));
+    let pid = std::process::id();
+    let staging = out.join(format!(".{APP}.app.new-{pid}"));
+    let backup = out.join(format!(".{APP}.app.prev-{pid}"));
+    remove_dir_if_exists(&staging)?;
+    make_app(&staging, APP, BUNDLE_ID, &binary)?;
+
+    let frameworks = staging.join("Contents/Frameworks");
+    fs::create_dir(&frameworks).map_err(|e| format!("mkdir {}: {e}", frameworks.display()))?;
+    let src_fw = dist.join("Release").join(FRAMEWORK);
+    let dst_fw = frameworks.join(FRAMEWORK);
+    let src_fw_s = src_fw.to_string_lossy().into_owned();
+    let dst_fw_s = dst_fw.to_string_lossy().into_owned();
+    run_step("clone framework", &["/bin/cp", "-cR", &src_fw_s, &dst_fw_s], root, DEFAULT_CMD_TIMEOUT)?;
+
+    let mut helpers = Vec::with_capacity(HELPERS.len());
+    for (suffix, ident) in HELPERS {
+        let name = format!("{APP} Helper{suffix}");
+        let helper = frameworks.join(format!("{name}.app"));
+        make_app(&helper, &name, &format!("{BUNDLE_ID}.helper{ident}"), &binary)?;
+        helpers.push(helper);
+    }
+
+    run_step(
+        "sign framework",
+        &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &dst_fw_s],
+        root,
+        DEFAULT_CMD_TIMEOUT,
+    )?;
+
+    let sign_errors: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = helpers
+            .iter()
+            .map(|helper| {
+                let path_s = helper.to_string_lossy().into_owned();
+                let label = format!("sign {}", helper.file_name().unwrap_or_default().to_string_lossy());
+                s.spawn(move || {
+                    run_step(
+                        &label,
+                        &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &path_s],
+                        root,
+                        DEFAULT_CMD_TIMEOUT,
+                    )
+                    .err()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| match h.join() {
+                Ok(err) => err,
+                Err(_) => Some("helper signing thread panicked".to_owned()),
+            })
+            .collect()
+    });
+    if !sign_errors.is_empty() {
+        return Err(sign_errors.join("\n"));
+    }
+
+    let staging_s = staging.to_string_lossy().into_owned();
+    run_step(
+        &format!("sign {APP}.app"),
+        &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &staging_s],
+        root,
+        DEFAULT_CMD_TIMEOUT,
+    )?;
+    run_step(
+        &format!("verify {APP}.app"),
+        &["/usr/bin/codesign", "--verify", "--deep", "--strict", &staging_s],
+        root,
+        DEFAULT_CMD_TIMEOUT,
+    )?;
+
+    swap_bundle(&staging, &app, &backup)?;
+    remove_dir_if_exists(&backup)?;
+    write_stdout_line(&format!("cef: bundled {}", app.display()));
+    Ok(())
+}
+
+fn install(args: &Args, root: &Path) -> Result<(), String> {
+    let harness = root.join("crates/harness");
+    let target = resolve_target_dir(args.target_dir.as_deref(), root)?;
+    let out = target.join(&args.profile);
+    let app = absolutize(expand_tilde(&args.destination)?)?;
+    if app.extension().and_then(|s| s.to_str()) != Some("app") {
+        return Err(format!("install: destination {} must end in .app", app.display()));
+    }
+    if app.exists() {
+        let plist = app.join("Contents/Info.plist");
+        let plist_s = plist.to_string_lossy().into_owned();
+        let ok = run_within(
+            &["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", &plist_s],
+            root,
+            Duration::from_secs(10),
+        )
+        .is_ok_and(|ran| ran.status == 0 && ran.out().trim() == NATIVE_BUNDLE_ID);
+        if !ok {
+            return Err(format!("install: {} is not a harness app; refusing to replace it", app.display()));
+        }
+    }
+
+    let bun = which("bun")
+        .ok_or_else(|| "install: bun is not on PATH; install Bun before packaging harness".to_owned())?;
+    let required = [
+        out.join("harness-native"),
+        out.join("harness"),
+        out.join(format!("{APP}.app")),
+        harness.join("mcp/src/mcp.ts"),
+        harness.join("mcp/node_modules"),
+    ];
+    for path in &required {
+        if !path.exists() {
+            return Err(format!(
+                "install: missing {}; build the release binaries, bundle the browser, and bun install in mcp first",
+                path.display()
+            ));
+        }
+    }
+
+    let parent = app
+        .parent()
+        .ok_or_else(|| format!("install: {} has no parent directory", app.display()))?;
+    fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+
+    let version = resolve_native_version(&harness, root)?;
+    let work = parent.join(format!(".harness-install-{}", std::process::id()));
+    remove_dir_if_exists(&work)?;
+    fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+
+    let backup = work.join("previous.app");
+    let install_result = (|| -> Result<(), String> {
+        let app_name = app
+            .file_name()
+            .ok_or_else(|| format!("install: {} has no filename", app.display()))?;
+        let staging = work.join(app_name);
+        let contents = staging.join("Contents");
+        let macos = contents.join("MacOS");
+        let resources = contents.join("Resources");
+        fs::create_dir_all(&macos).map_err(|e| format!("mkdir {}: {e}", macos.display()))?;
+        fs::create_dir_all(&resources).map_err(|e| format!("mkdir {}: {e}", resources.display()))?;
+
+        let icon_file = format!("{NATIVE_APP}.icns");
+        fs::write(contents.join("Info.plist"), native_info_plist(&version, &icon_file))
+            .map_err(|e| format!("writing Info.plist: {e}"))?;
+        fs::write(contents.join("PkgInfo"), b"APPL????")
+            .map_err(|e| format!("writing PkgInfo: {e}"))?;
+        let path_env = std::env::var("PATH").unwrap_or_default();
+        fs::write(resources.join("tool-path"), &path_env)
+            .map_err(|e| format!("writing tool-path: {e}"))?;
+
+        let bun_resolved = fs::canonicalize(&bun).unwrap_or(bun);
+        let binaries = [
+            ("harness-native", out.join("harness-native")),
+            ("harness", out.join("harness")),
+            ("bun", bun_resolved),
+        ];
+        let mut provenance = Vec::with_capacity(binaries.len());
+        for (name, source) in &binaries {
+            let src_s = source.to_string_lossy().into_owned();
+            let dst_s = macos.join(name).to_string_lossy().into_owned();
+            run_step(&format!("copy {name}"), &["/bin/cp", "-c", &src_s, &dst_s], root, Duration::from_secs(30))?;
+            let bytes = fs::read(source).map_err(|e| format!("reading {}: {e}", source.display()))?;
+            provenance.push((*name, json::text(&sha256_hex(&bytes))));
+        }
+        make_symlink("bun", &macos.join("bunx"))?;
+
+        let browser_src = out.join(format!("{APP}.app")).to_string_lossy().into_owned();
+        let browser_dst = macos.join(format!("{APP}.app")).to_string_lossy().into_owned();
+        run_step("copy browser", &["/bin/cp", "-cR", &browser_src, &browser_dst], root, Duration::from_secs(60))?;
+
+        let kernel = resources.join("mcp");
+        fs::create_dir(&kernel).map_err(|e| format!("mkdir {}: {e}", kernel.display()))?;
+        for name in ["src", "skills", "node_modules", "package.json", "bun.lock", "bunfig.toml"] {
+            let src_s = harness.join("mcp").join(name).to_string_lossy().into_owned();
+            let dst_s = kernel.join(name).to_string_lossy().into_owned();
+            run_step(&format!("copy kernel {name}"), &["/bin/cp", "-cR", &src_s, &dst_s], root, Duration::from_secs(60))?;
+        }
+        let prov_json = format!("{}\n", json::to_string_pretty(&json::object(provenance)));
+        fs::write(resources.join("binaries.json"), prov_json)
+            .map_err(|e| format!("writing binaries.json: {e}"))?;
+
+        let launcher_src = harness.join("harness-native/macos/launcher.c").to_string_lossy().into_owned();
+        let launcher_dst = macos.join(NATIVE_APP).to_string_lossy().into_owned();
+        run_step(
+            "compile app launcher",
+            &["/usr/bin/clang", "-Os", "-Wall", "-Wextra", "-Werror", &launcher_src, "-o", &launcher_dst],
+            root,
+            Duration::from_secs(60),
+        )?;
+
+        let iconset = work.join(format!("{NATIVE_APP}.iconset"));
+        fs::create_dir(&iconset).map_err(|e| format!("mkdir {}: {e}", iconset.display()))?;
+        let icon = root.join("docs/brand/icon-1024.png").to_string_lossy().into_owned();
+        for size in [16u32, 32, 128, 256, 512] {
+            for scale in [1u32, 2] {
+                let pixels = (size * scale).to_string();
+                let suffix = if scale == 2 { "@2x" } else { "" };
+                let out_png = iconset
+                    .join(format!("icon_{size}x{size}{suffix}.png"))
+                    .to_string_lossy()
+                    .into_owned();
+                run_step(
+                    "size blaze app icon",
+                    &["/usr/bin/sips", "-z", &pixels, &pixels, &icon, "--out", &out_png],
+                    root,
+                    Duration::from_secs(10),
+                )?;
+            }
+        }
+        let iconset_s = iconset.to_string_lossy().into_owned();
+        let icns_s = resources.join(&icon_file).to_string_lossy().into_owned();
+        run_step(
+            "package app icon",
+            &["/usr/bin/iconutil", "-c", "icns", &iconset_s, "-o", &icns_s],
+            root,
+            Duration::from_secs(30),
+        )?;
+
+        for name in ["harness", "harness-native", "bun"] {
+            let p = macos.join(name).to_string_lossy().into_owned();
+            run_step(
+                &format!("sign {name}"),
+                &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &p],
+                root,
+                Duration::from_secs(30),
+            )?;
+        }
+        let staging_s = staging.to_string_lossy().into_owned();
+        run_step(
+            &format!("sign {NATIVE_APP}.app"),
+            &["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none", &staging_s],
+            root,
+            Duration::from_secs(60),
+        )?;
+        run_step(
+            &format!("verify {NATIVE_APP}.app"),
+            &["/usr/bin/codesign", "--verify", "--deep", "--strict", &staging_s],
+            root,
+            Duration::from_secs(60),
+        )?;
+
+        swap_bundle(&staging, &app, &backup)
+    })();
+
+    // Clean up staging workdir ONLY when it does not hold an un-restored backup.
+    if install_result.is_ok() || !backup.exists() {
+        match remove_dir_if_exists(&work) {
+            Ok(()) | Err(_) => {}
+        }
+    }
+    install_result?;
+
+    let app_s = app.to_string_lossy().into_owned();
+    run_step(
+        &format!("register {NATIVE_APP}.app"),
+        &[
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            "-f",
+            &app_s,
+        ],
+        root,
+        Duration::from_secs(30),
+    )?;
+    write_stdout_line(&format!("harness: installed {}", app.display()));
+    Ok(())
+}
+
+fn selftest() {
+    expect(
+        SCRIPT,
+        sha1_hex(b"abc") == "a9993e364706816aba3e25717850c26c9cd0d89d",
+        "SHA-1 matches RFC 3174 vector for \"abc\"",
+    );
+    expect(
+        SCRIPT,
+        sha1_hex(b"") == "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+        "SHA-1 matches empty-input vector",
+    );
+    let mut streamed = Sha1::new();
+    for chunk in b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".chunks(7) {
+        streamed.update(chunk);
+    }
+    expect(
+        SCRIPT,
+        blaze_hex::Hex(&streamed.finish()).to_string() == "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+        "streaming SHA-1 matches RFC 3174 multi-block vector across chunk boundaries",
+    );
+    expect(
+        SCRIPT,
+        percent_encode_path_segment("cef_156+gcf.tar.bz2") == "cef_156%2Bgcf.tar.bz2",
+        "percent-encoding escapes + in CEF archive names",
+    );
+    let plist = browser_info_plist(APP, BUNDLE_ID);
+    expect(
+        SCRIPT,
+        plist_has_bundle_id(&plist, BUNDLE_ID) && plist.contains("<key>LSUIElement</key>\n\t<true/>"),
+        "browser Info.plist encodes bundle id and LSUIElement",
+    );
+    let native = native_info_plist("0.1.0", "blaze.icns");
+    expect(
+        SCRIPT,
+        plist_has_bundle_id(&native, NATIVE_BUNDLE_ID) && !plist_has_bundle_id(&native, "other.id"),
+        "native Info.plist encodes and verifies inc.indexable.harness",
+    );
+    expect(
+        SCRIPT,
+        inspect_archive_top("cef_top/\ncef_top/Release/foo\n", Path::new("a.tar.bz2"))
+            == Ok("cef_top".to_owned()),
+        "single top directory archive passes",
+    );
+    expect(
+        SCRIPT,
+        inspect_archive_top("../escape\n", Path::new("a.tar.bz2")).is_err(),
+        "path traversal entry in tar archive is refused",
+    );
+    expect(
+        SCRIPT,
+        inspect_archive_top("a/x\nb/y\n", Path::new("a.tar.bz2")).is_err(),
+        "multiple top directories in tar archive are refused",
+    );
+    let tmp = TempDir::new("blaze-cef-selftest-")
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("tempdir failed: {e}")));
+    let dist = tmp.path().join("dist");
+    if let Err(e) = fs::create_dir(&dist) {
+        fail(SCRIPT, &format!("mkdir failed: {e}"));
+    }
+    expect(SCRIPT, !is_verified(&dist), "missing .verified is unverified");
+    if let Err(e) = fs::write(dist.join(".verified"), format!("{}\n", verified_line())) {
+        fail(SCRIPT, &format!("write .verified failed: {e}"));
+    }
+    expect(SCRIPT, is_verified(&dist), "matching .verified marker is verified");
+    let pkg_toml = tmp.path().join("Cargo.toml");
+    if let Err(e) = fs::write(&pkg_toml, "[workspace.package]\nversion = \"0.9.1\"\n") {
+        fail(SCRIPT, &format!("write Cargo.toml failed: {e}"));
+    }
+    expect(
+        SCRIPT,
+        read_toml_package_version(&pkg_toml) == Ok(Some("0.9.1".to_owned())),
+        "workspace.package.version fallback parses",
+    );
+    write_stdout_line(&format!("{SCRIPT} selftest: ok"));
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("selftest") if args.len() == 1 => {
+            selftest();
+            return;
+        }
+        Some("-h" | "--help") => {
+            write_stdout_line(DOC);
+            return;
+        }
+        _ if args.len() > 1 => {
+            write_stderr_line(DOC);
+            fail(SCRIPT, "expected at most one JSON argument or `selftest`");
+        }
+        _ => {}
+    }
+    let raw = args.first().map_or("{}", String::as_str);
+    let parsed: Args = input::parse(raw, SCRIPT);
+    if !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        fail(
+            SCRIPT,
+            &format!(
+                "the pinned CEF is the macOS arm64 build; this is {} {}",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+        );
+    }
+    let root = fs::canonicalize(&parsed.root)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("canonicalizing root {}: {e}", parsed.root)));
+    let res = match parsed.op.as_str() {
+        "fetch" => fetch(&parsed, &root),
+        "bundle" => bundle(&parsed, &root),
+        "install" => install(&parsed, &root),
+        other => Err(format!("unknown op `{other}`")),
+    };
+    if let Err(err) = res {
+        fail(SCRIPT, &err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selftest_passes() {
+        selftest();
+    }
+}

@@ -6,10 +6,9 @@
 //!     blaze run -q -p scripts --bin docs -- check      fail naming each problem (CI); else print
 //!                                                      how many docs hold
 //!     blaze run -q -p scripts --bin docs -- write      regenerate docs/README.md, the index, from
-//!                                                      the front matter, and take the files that
-//!                                                      are gone out of tools/python-allowed.txt
+//!                                                      the front matter
 //!     blaze run -q -p scripts --bin docs -- python '{"left": 0}'   at most `left` Python files
-//!                                                      remain
+//!                                                      remain (hard-zero enforced)
 //!     blaze run -q -p scripts --bin docs -- selftest
 //!
 //! Each docs/**/*.md but docs/README.md (generated) and docs/upstream/ (others' text, as fetched)
@@ -51,9 +50,8 @@
 //! with one key are two answers to one question, and one of them is stale (two rows for the
 //! gate's workflow once stood one after the other in docs/harness.md and disagreed).
 //!
-//! No new Python: tools/python-allowed.txt lists every `.py` file in the tree, a path a line.
-//! `check` fails for a `.py` file that is not listed and for a line whose file is gone; `write`
-//! takes such lines out and never adds one, so the list only shrinks.
+//! Zero Python (Rule 101): `check` fails on any `.py` file in the tree and refuses re-creating
+//! the retired legacy allowlist (`tools/python-allowed.txt`).
 //!
 //! Where this differs from the Python, on purpose: a heading's anchor keeps a character when
 //! Rust's `char::is_alphanumeric` holds or it is in the combining-mark blocks of `mark`, where
@@ -94,10 +92,6 @@ const SWITCHES_FILE: &str = "tools/switches.txt";
 /// the harness's vendored crates (as vendor/) and the flecs skills, about other projects.
 const NOT_OURS: [&str; 6] =
     ["docs/", "library/", "vendor/", "crates/harness/vendor/", ".agents/skills/flecs/", ".agents/skills/flecs-ui/"];
-const ALLOWED_HEAD: &str = "# The Python files left (docs/plan/design/scripts.md). `blaze run -q -p scripts --bin docs --
-# check` fails for a .py file that is not here; `... --bin docs -- write` takes out the lines whose
-# file is gone and never adds one. A new script is written in Rust.
-";
 const PLAN_RATCHET_HEAD: &str = "# Legacy `status: plan` docs that do not yet declare `phase: unstarted | partial | unwired`.
 # `blaze run -q -p scripts --bin docs -- check` refuses any new plan doc missing `phase:`, and
 # refuses any entry here that now declares `phase:`, is no longer a plan, or no longer exists.
@@ -1034,10 +1028,13 @@ fn tracked(root: &Path) -> Vec<String> {
     git_z(root, &["ls-files", "-z"])
 }
 
-/// Every .py file in the tree that git does not ignore, tracked or not.
+/// Every .py file in the tree that git does not ignore, tracked or not (including dangling symlinks).
 fn python_files(root: &Path) -> Vec<String> {
     let found = git_z(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"]);
-    let found: BTreeSet<String> = found.into_iter().filter(|it| root.join(it).exists()).collect();
+    let found: BTreeSet<String> = found
+        .into_iter()
+        .filter(|it| std::fs::symlink_metadata(root.join(it)).is_ok())
+        .collect();
     found.into_iter().collect()
 }
 
@@ -1048,39 +1045,25 @@ fn allowed(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// What is wrong between the .py `files` of the tree and the paths `listed` as allowed.
-fn python_problems(files: &[String], listed: &[String]) -> Vec<String> {
+/// Hard zero-Python check (Rule 101): refuse any `.py` file in the tree and refuse re-adding the
+/// retired legacy `tools/python-allowed.txt` allowlist.
+fn python_problems(files: &[String], has_legacy_allowlist: bool) -> Vec<String> {
     let mut errors: Vec<String> = files
         .iter()
-        .filter(|path| !listed.contains(path))
         .map(|path| {
             format!(
-                "{path}: a new Python file: write it as a Rust script (docs/plan/design/scripts.md); \
-                 tools/python-allowed.txt only shrinks"
+                "{path}: Python is banned (Rule 101): write it as a Rust script in scripts/src/bin/ \
+                 (docs/plan/design/scripts.md)"
             )
         })
         .collect();
-    errors.extend(listed.iter().filter(|path| !files.contains(path)).map(|path| {
-        format!("tools/python-allowed.txt: {path} is gone: run `blaze run -q -p scripts --bin docs -- write` and commit it")
-    }));
-    let sorted: Vec<&String> = listed.iter().collect::<BTreeSet<_>>().into_iter().collect();
-    if errors.is_empty() && listed.iter().collect::<Vec<_>>() != sorted {
+    if has_legacy_allowlist {
         errors.push(
-            "tools/python-allowed.txt: not sorted, or a path twice: run `blaze run -q -p scripts --bin docs -- write`".to_owned(),
+            "tools/python-allowed.txt: legacy Python allowlist was retired at 0 .py files; delete it"
+                .to_owned(),
         );
     }
     errors
-}
-
-/// The list `write` leaves: what was listed and is still there. Never a path that was not listed.
-fn allowed_after(files: &[String], listed: &[String]) -> String {
-    let kept: BTreeSet<&String> = listed.iter().filter(|path| files.contains(path)).collect();
-    let mut out = ALLOWED_HEAD.to_owned();
-    for path in kept {
-        out.push_str(path);
-        out.push('\n');
-    }
-    out
 }
 
 /// `python`'s input, `{"left": N}`: a field it does not have is refused.
@@ -1105,8 +1088,8 @@ fn left(text: &str) -> i64 {
     }
 }
 
-fn allowed_now(root: &Path) -> Vec<String> {
-    allowed(&read_text(&root.join("tools").join("python-allowed.txt")).unwrap_or_default())
+fn has_legacy_python_allowlist(root: &Path) -> bool {
+    std::fs::symlink_metadata(root.join("tools").join("python-allowed.txt")).is_ok()
 }
 
 /// Active `(old_path, new_path)` keys from `tools/switches.txt` (non-comment TAB-separated rows).
@@ -1260,7 +1243,7 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
     if docs.is_empty() {
         errors.push(format!("{}: no doc was found under docs/: nothing was checked", root.display()));
     }
-    errors.extend(python_problems(&python_files(root), &allowed_now(root)));
+    errors.extend(python_problems(&python_files(root), has_legacy_python_allowlist(root)));
     errors.extend(plan_ratchet_problems(&docs, &plan_ratchet_now(root)));
     let active = switches_now(root);
     let mut settings: BTreeSet<String> = BTreeSet::new();
@@ -1395,34 +1378,22 @@ fn write_file(path: &Path, text: &str) {
 fn selftest(p: &Patterns) {
     let expect = |holds: bool, what: &str| blaze_script::expect(SAYS, holds, what);
     let paths = |names: &[&str]| -> Vec<String> { names.iter().map(|it| (*it).to_owned()).collect() };
-    // tools/docs.py's selftest, case for case.
+    // Hard zero-Python enforcement (Rule 101).
+    expect(python_problems(&[], false).is_empty(), "zero Python and no allowlist hold");
+    let added = python_problems(&paths(&["new.py"]), false);
     expect(
-        python_problems(&paths(&["a.py", "b/c.py"]), &paths(&["a.py", "b/c.py"])).is_empty(),
-        "a tree that is its list holds",
+        added.len() == 1 && added[0].starts_with("new.py: Python is banned"),
+        "any Python file is refused, by name",
     );
-    let added = python_problems(&paths(&["a.py", "new.py"]), &paths(&["a.py"]));
+    let legacy = python_problems(&[], true);
     expect(
-        added.len() == 1 && added[0].starts_with("new.py: a new Python file"),
-        "a file that is not listed is refused, by name",
-    );
-    let gone = python_problems(&paths(&["a.py"]), &paths(&["a.py", "gone.py"]));
-    expect(
-        gone.len() == 1 && gone[0].contains("gone.py is gone"),
-        "a line whose file is gone is refused, by name",
+        legacy.len() == 1 && legacy[0].starts_with("tools/python-allowed.txt:"),
+        "retired python allowlist is refused",
     );
     expect(
-        !python_problems(&paths(&["a.py", "b.py"]), &paths(&["b.py", "a.py"])).is_empty(),
-        "an unsorted list is refused",
-    );
-    expect(
-        allowed(&allowed_after(&paths(&["a.py", "new.py"]), &paths(&["a.py", "gone.py"]))) == paths(&["a.py"]),
-        "write drops what is gone and adds nothing",
-    );
-    expect(
-        allowed(&format!("{ALLOWED_HEAD}\n a.py \n# b.py\n")) == paths(&["a.py"]),
+        allowed("# comment\n a.md \n# b.md\n") == paths(&["a.md"]),
         "comments and blank lines are not paths",
     );
-    expect(python_problems(&[], &[]).is_empty(), "no Python and an empty list hold");
     // The patterns Python wrote with a lookaround or a backreference, one case each way.
     expect(
         p.settings("BLAZE_HOME, BLAZE_X_ (BLAZE_A_B) BLAZE_*, BLAZE_FOO* xBLAZE_NO BLAZE_lower")
@@ -1780,12 +1751,9 @@ pub(crate) fn run_cli(args: &[String]) {
     match args.as_slice() {
         ["python", input] => {
             let (most, files) = (left(input), python_files(root));
-            let mut errors = python_problems(&files, &allowed_now(root));
+            let mut errors = python_problems(&files, has_legacy_python_allowlist(root));
             if i64::try_from(files.len()).unwrap_or(i64::MAX) > most {
-                errors.push(format!(
-                    "{} Python files are left (tools/python-allowed.txt), more than {most}",
-                    files.len()
-                ));
+                errors.push(format!("{} Python files are left, more than {most}", files.len()));
             }
             end(errors);
         }
@@ -1797,8 +1765,6 @@ pub(crate) fn run_cli(args: &[String]) {
                 std::process::exit(1);
             }
             write_file(&root.join("docs").join("README.md"), &index(&docs));
-            let kept = allowed_after(&python_files(root), &allowed_now(root));
-            write_file(&root.join("tools").join("python-allowed.txt"), &kept);
             let kept_plans = plan_ratchet_after(&docs, &plan_ratchet_now(root));
             write_file(&root.join(PLAN_RATCHET), &kept_plans);
         }
