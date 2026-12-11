@@ -210,6 +210,315 @@ pub struct PgoSlotWeight {
     pub weight: u64,
 }
 
+/// Profile-guided call-graph startup entry for one lazy `CodeRecord` slot.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct PgoStartupProfile {
+    pub slot_id: u32,
+    /// Deterministic PGO call-graph execution rank during startup (`Some(0)` = earliest
+    /// entry/`main()`, ascending in execution order; `None` = not on the startup spine).
+    pub startup_rank: Option<u32>,
+    /// Observed PGO hot entry count (breaks ties within identical `startup_rank` descending,
+    /// and ranks `HotCore` slots descending when `startup_rank` is `None`).
+    pub hot_entry_count: u64,
+}
+
+/// Named inputs for [`pack_pgo_ordered_spine`] and [`PgoSpinePlanner::pack`].
+#[derive(Clone, Copy)]
+pub struct PgoSpinePackSpec<'a> {
+    pub package: &'a str,
+    pub bin: &'a str,
+    pub target: &'a str,
+    pub slots: &'a [SlotPayload<'a>],
+    pub profiles: &'a [PgoStartupProfile],
+    pub cap_manifest_digest: [u8; 32],
+    pub attestation_digest: [u8; 32],
+    pub max_chunk_bytes: u32,
+}
+
+/// Deterministic PGO-ordered `StartupSpine` layout plan (zero stored allocators).
+#[blaze::linear]
+pub struct PgoSpinePlan<'id> {
+    startup_order: UnmanagedVec<'id, u32>,
+    hot_weights: UnmanagedVec<'id, PgoSlotWeight>,
+    startup_total_bytes: u64,
+    total_bytes: u64,
+}
+
+impl<'id> PgoSpinePlan<'id> {
+    /// `StartupSpine` slot IDs sorted strictly in PGO call-graph execution order
+    /// (`startup_rank` ascending, `hot_entry_count` descending, `slot_id` ascending).
+    #[inline]
+    pub fn startup_order(&self) -> &[u32] {
+        self.startup_order.as_slice()
+    }
+
+    /// `HotCore` slot weights sorted by `hot_entry_count` descending.
+    #[inline]
+    pub fn hot_weights(&self) -> &[PgoSlotWeight] {
+        self.hot_weights.as_slice()
+    }
+
+    /// Exact contiguous byte length of the offset-0 `StartupSpine` prefix.
+    #[inline]
+    pub const fn startup_total_bytes(&self) -> u64 {
+        self.startup_total_bytes
+    }
+
+    /// Total payload bytes across all slots.
+    #[inline]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    #[blaze::consumes]
+    pub fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
+        let PgoSpinePlan { startup_order, hot_weights, .. } = self;
+        let _g = LinearGuard::new(hot_weights, move |v| v.free(alloc));
+        startup_order.free(alloc);
+    }
+}
+
+impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for PgoSpinePlan<'id> {
+    #[inline]
+    #[blaze::consumes]
+    fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
+        self.free(cx);
+    }
+}
+
+/// Planner and verifier for PGO call-graph ordered contiguous offset-0 `StartupSpine` layouts.
+pub struct PgoSpinePlanner;
+
+impl PgoSpinePlanner {
+    /// Computes the deterministic PGO startup execution order and hot-core weights for `slots`.
+    pub fn plan<'id, A: Allocator>(
+        slots: &[SlotPayload<'_>],
+        profiles: &[PgoStartupProfile],
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<PgoSpinePlan<'id>, StreamExecError> {
+        if slots.is_empty() {
+            return Err(StreamExecError::EmptyBundle);
+        }
+        let slot_count_u32 = u32::try_from(slots.len()).map_err(|_| StreamExecError::TooManySlots {
+            count: slots.len(),
+            max: MAX_SLOTS,
+        })?;
+        if slot_count_u32 > MAX_SLOTS {
+            return Err(StreamExecError::TooManySlots {
+                count: slots.len(),
+                max: MAX_SLOTS,
+            });
+        }
+
+        let mut seen_ids = LinearGuard::new(
+            UnmanagedVec::try_with_capacity_in(alloc, slots.len())
+                .map_err(|_| StreamExecError::AllocFailure)?,
+            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        );
+        for sp in slots {
+            seen_ids
+                .try_push(alloc, sp.slot_id)
+                .map_err(|_| StreamExecError::AllocFailure)?;
+        }
+        seen_ids.as_mut_slice().sort_unstable();
+        let seen_slice = seen_ids.as_slice();
+        let mut dup_idx = 1usize;
+        while dup_idx < seen_slice.len() {
+            if seen_slice[dup_idx - 1] == seen_slice[dup_idx] {
+                return Err(StreamExecError::DuplicateSlotId { slot_id: seen_slice[dup_idx] });
+            }
+            dup_idx += 1;
+        }
+        drop(seen_ids);
+
+        #[derive(Clone, Copy)]
+        struct StartupEntry {
+            slot_id: u32,
+            rank: u32,
+            hot_entry_count: u64,
+        }
+
+        let mut startup_entries = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, StartupEntry>| v.free(alloc),
+        );
+        let mut hot_weights = LinearGuard::new(
+            UnmanagedVec::new(),
+            move |v: UnmanagedVec<'id, PgoSlotWeight>| v.free(alloc),
+        );
+        let mut startup_total_bytes = 0u64;
+        let mut total_bytes = 0u64;
+
+        // Sort profiles by slot_id once (O(M log M)) so per-slot lookup is O(log M),
+        // keeping planning strictly O((N + M) log M) even at MAX_SLOTS = 262_144.
+        let mut sorted_profiles = LinearGuard::new(
+            UnmanagedVec::try_from_slice_in(alloc, profiles)
+                .map_err(|_| StreamExecError::AllocFailure)?,
+            move |v: UnmanagedVec<'id, PgoStartupProfile>| v.free(alloc),
+        );
+        sorted_profiles
+            .as_mut_slice()
+            .sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
+        let prof_slice = sorted_profiles.as_slice();
+
+        for sp in slots {
+            let slot_bytes =
+                u64::try_from(sp.bytes.len()).map_err(|_| StreamExecError::AllocFailure)?;
+            total_bytes = total_bytes
+                .checked_add(slot_bytes)
+                .ok_or(StreamExecError::AllocFailure)?;
+
+            let mut best_rank: Option<u32> = None;
+            let mut best_hot = 0u64;
+            let mut lo = 0usize;
+            let mut hi = prof_slice.len();
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if prof_slice[mid].slot_id < sp.slot_id {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let mut idx = lo;
+            while idx < prof_slice.len() && prof_slice[idx].slot_id == sp.slot_id {
+                let prof = prof_slice[idx];
+                if let Some(rank) = prof.startup_rank {
+                    best_rank = Some(match best_rank {
+                        Some(prev) => prev.min(rank),
+                        None => rank,
+                    });
+                }
+                if prof.hot_entry_count > best_hot {
+                    best_hot = prof.hot_entry_count;
+                }
+                idx += 1;
+            }
+            if let Some(rank) = best_rank {
+                startup_total_bytes = startup_total_bytes
+                    .checked_add(slot_bytes)
+                    .ok_or(StreamExecError::AllocFailure)?;
+                startup_entries
+                    .try_push(
+                        alloc,
+                        StartupEntry { slot_id: sp.slot_id, rank, hot_entry_count: best_hot },
+                    )
+                    .map_err(|_| StreamExecError::AllocFailure)?;
+            } else if best_hot > 0 {
+                hot_weights
+                    .try_push(alloc, PgoSlotWeight { slot_id: sp.slot_id, weight: best_hot })
+                    .map_err(|_| StreamExecError::AllocFailure)?;
+            }
+        }
+
+        startup_entries.as_mut_slice().sort_unstable_by(|a, b| {
+            a.rank
+                .cmp(&b.rank)
+                .then_with(|| b.hot_entry_count.cmp(&a.hot_entry_count))
+                .then_with(|| a.slot_id.cmp(&b.slot_id))
+        });
+        hot_weights.as_mut_slice().sort_unstable_by(|a, b| {
+            b.weight
+                .cmp(&a.weight)
+                .then_with(|| a.slot_id.cmp(&b.slot_id))
+        });
+
+        let mut startup_order = LinearGuard::new(
+            UnmanagedVec::try_with_capacity_in(alloc, startup_entries.len())
+                .map_err(|_| StreamExecError::AllocFailure)?,
+            move |v: UnmanagedVec<'id, u32>| v.free(alloc),
+        );
+        for entry in startup_entries.as_slice() {
+            startup_order
+                .try_push(alloc, entry.slot_id)
+                .map_err(|_| StreamExecError::AllocFailure)?;
+        }
+
+        Ok(PgoSpinePlan {
+            startup_order: LinearGuard::dismiss(startup_order),
+            hot_weights: LinearGuard::dismiss(hot_weights),
+            startup_total_bytes,
+            total_bytes,
+        })
+    }
+
+    /// Packs a `BZST01` [`StreamBundle`] whose `StartupSpine` `CodeRecord` chunks sit strictly in
+    /// PGO call-graph execution order contiguously starting at byte offset `0`.
+    pub fn pack<'id, A: Allocator>(
+        spec: &PgoSpinePackSpec<'_>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<StreamBundle<'id>, StreamExecError> {
+        let plan = LinearGuard::new(
+            Self::plan(spec.slots, spec.profiles, alloc)?,
+            move |p: PgoSpinePlan<'id>| p.free(alloc),
+        );
+        pack_stream_bundle_ordered(
+            &PackOrderedArgs {
+                package: spec.package,
+                bin: spec.bin,
+                target: spec.target,
+                slots: spec.slots,
+                startup_list: plan.startup_order(),
+                pgo_weights: plan.hot_weights(),
+                cap_manifest_digest: spec.cap_manifest_digest,
+                attestation_digest: spec.attestation_digest,
+                max_chunk_bytes: spec.max_chunk_bytes,
+                order_mode: SpineOrderMode::PgoCallGraphOrder,
+            },
+            alloc,
+        )
+    }
+
+    /// Verifies that all `StartupSpine` chunks in `header` form one contiguous byte range
+    /// starting strictly at byte offset `0` (`[0, startup_bytes)`), enabling 1-RTT sequential launch.
+    pub fn verify_contiguous_offset_zero(
+        header: &VerifiedStreamHeader<'_>,
+    ) -> Result<ByteRange, StreamExecError> {
+        let startup_chunks = usize::try_from(header.startup_chunk_count()).unwrap_or(usize::MAX);
+        if startup_chunks == 0 {
+            return Ok(ByteRange { offset: 0, len: 0 });
+        }
+        let chunks = header.chunks();
+        if startup_chunks > chunks.len() {
+            return Err(StreamExecError::StartupBytesMismatch {
+                header_startup: header.startup_bytes(),
+                computed_startup: 0,
+            });
+        }
+        let mut cursor = 0u64;
+        for (idx, desc) in chunks[..startup_chunks].iter().enumerate() {
+            if desc.priority != ChunkPriority::StartupSpine {
+                return Err(StreamExecError::NonMonotonicPriority { chunk_id: desc.chunk_id });
+            }
+            if idx == 0 && desc.byte_offset != 0 {
+                return Err(StreamExecError::NonMonotonicChunkRange { chunk_id: desc.chunk_id });
+            }
+            if desc.byte_offset != cursor {
+                return Err(StreamExecError::NonMonotonicChunkRange { chunk_id: desc.chunk_id });
+            }
+            cursor = cursor
+                .checked_add(u64::from(desc.byte_len))
+                .ok_or(StreamExecError::NonMonotonicChunkRange { chunk_id: desc.chunk_id })?;
+        }
+        if cursor != header.startup_bytes() {
+            return Err(StreamExecError::StartupBytesMismatch {
+                header_startup: header.startup_bytes(),
+                computed_startup: cursor,
+            });
+        }
+        Ok(ByteRange { offset: 0, len: cursor })
+    }
+}
+
+/// Convenience entrypoint packing a `BZST01` [`StreamBundle`] with PGO call-graph ordered
+/// `StartupSpine` chunks placed contiguously starting at byte offset `0`.
+pub fn pack_pgo_ordered_spine<'id, A: Allocator>(
+    spec: &PgoSpinePackSpec<'_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<StreamBundle<'id>, StreamExecError> {
+    PgoSpinePlanner::pack(spec, alloc)
+}
+
 /// Canonical BLAKE3 binary Merkle inclusion proof for a single chunk.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct MerkleProof {
@@ -1180,6 +1489,25 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StreamBundle<
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpineOrderMode {
+    SharedDepGrouped,
+    PgoCallGraphOrder,
+}
+
+struct PackOrderedArgs<'a, 'b> {
+    package: &'a str,
+    bin: &'a str,
+    target: &'a str,
+    slots: &'a [SlotPayload<'b>],
+    startup_list: &'a [u32],
+    pgo_weights: &'a [PgoSlotWeight],
+    cap_manifest_digest: [u8; 32],
+    attestation_digest: [u8; 32],
+    max_chunk_bytes: u32,
+    order_mode: SpineOrderMode,
+}
+
 /// Internal ranked slot descriptor used during `pack_stream_bundle` ordering.
 #[derive(Clone, Copy)]
 struct RankedSlot {
@@ -1192,16 +1520,24 @@ struct RankedSlot {
 }
 
 impl RankedSlot {
-    fn cmp_pack_order(&self, other: &RankedSlot) -> Ordering {
+    fn cmp_pack_order(&self, other: &RankedSlot, mode: SpineOrderMode) -> Ordering {
         self.priority
             .cmp(&other.priority)
-            // Keep shared_dep chunks isolated from binary-local chunks inside each tier so
-            // monorepo binaries produce byte-identical shared chunk digests.
-            .then_with(|| other.shared_dep.cmp(&self.shared_dep))
-            .then_with(|| match self.priority {
-                ChunkPriority::StartupSpine => self.startup_order.cmp(&other.startup_order),
-                ChunkPriority::HotCore => other.pgo_weight.cmp(&self.pgo_weight),
-                ChunkPriority::ColdTail => Ordering::Equal,
+            .then_with(|| match (mode, self.priority) {
+                // PGO call-graph execution order: keep StartupSpine strictly in PGO startup rank
+                // order contiguously from byte offset 0 so cold launch finishes in 1 RTT; chunk
+                // boundaries still split on `shared_dep` so no chunk mixes local and shared code.
+                (SpineOrderMode::PgoCallGraphOrder, ChunkPriority::StartupSpine) => self
+                    .startup_order
+                    .cmp(&other.startup_order)
+                    .then_with(|| other.pgo_weight.cmp(&self.pgo_weight)),
+                // Keep shared_dep chunks isolated from binary-local chunks inside each tier so
+                // monorepo binaries produce byte-identical shared chunk digests.
+                _ => other.shared_dep.cmp(&self.shared_dep).then_with(|| match self.priority {
+                    ChunkPriority::StartupSpine => self.startup_order.cmp(&other.startup_order),
+                    ChunkPriority::HotCore => other.pgo_weight.cmp(&self.pgo_weight),
+                    ChunkPriority::ColdTail => Ordering::Equal,
+                }),
             })
             .then_with(|| self.slot_id.cmp(&other.slot_id))
     }
@@ -1250,6 +1586,37 @@ pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
     max_chunk_bytes: u32,
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<StreamBundle<'id>, StreamExecError> {
+    pack_stream_bundle_ordered(
+        &PackOrderedArgs {
+            package,
+            bin,
+            target,
+            slots,
+            startup_list,
+            pgo_weights,
+            cap_manifest_digest,
+            attestation_digest,
+            max_chunk_bytes,
+            order_mode: SpineOrderMode::SharedDepGrouped,
+        },
+        alloc,
+    )
+}
+
+fn pack_stream_bundle_ordered<'id, A: Allocator>(
+    args: &PackOrderedArgs<'_, '_>,
+    alloc: &BrandedAlloc<'id, A>,
+) -> Result<StreamBundle<'id>, StreamExecError> {
+    let package = args.package;
+    let bin = args.bin;
+    let target = args.target;
+    let slots = args.slots;
+    let startup_list = args.startup_list;
+    let pgo_weights = args.pgo_weights;
+    let cap_manifest_digest = args.cap_manifest_digest;
+    let attestation_digest = args.attestation_digest;
+    let max_chunk_bytes = args.max_chunk_bytes;
+    let order_mode = args.order_mode;
     let pkg_id = store_ident(package)?;
     let bin_id = store_ident(bin)?;
     let target_id = store_ident(target)?;
@@ -1287,6 +1654,32 @@ pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
         StreamExecError::InvalidChunkSize { byte_len: max_chunk_bytes, max: STREAM_CHUNK_SIZE }
     })?;
 
+    // Sort startup_list and pgo_weights once by slot_id so per-slot lookup is O(log N).
+    let mut startup_lookup = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, startup_list.len())
+            .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, (u32, u32)>| v.free(alloc),
+    );
+    for (pos, &sid) in startup_list.iter().enumerate() {
+        startup_lookup
+            .try_push(alloc, (sid, u32::try_from(pos).unwrap_or(u32::MAX)))
+            .map_err(|_| StreamExecError::AllocFailure)?;
+    }
+    startup_lookup
+        .as_mut_slice()
+        .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let startup_slice = startup_lookup.as_slice();
+
+    let mut weight_lookup = LinearGuard::new(
+        UnmanagedVec::try_from_slice_in(alloc, pgo_weights)
+            .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, PgoSlotWeight>| v.free(alloc),
+    );
+    weight_lookup
+        .as_mut_slice()
+        .sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id).then_with(|| b.weight.cmp(&a.weight)));
+    let weight_slice = weight_lookup.as_slice();
+
     // Build ranked slot list and validate slot sizes + uniqueness.
     let mut ranked = LinearGuard::new(
         UnmanagedVec::try_with_capacity_in(alloc, slots.len())
@@ -1307,17 +1700,33 @@ pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
             .ok_or(StreamExecError::AllocFailure)?;
 
         let mut startup_order = u32::MAX;
-        for (pos, &sid) in startup_list.iter().enumerate() {
-            if sid == sp.slot_id {
-                startup_order = u32::try_from(pos).unwrap_or(u32::MAX);
-                break;
+        let mut lo = 0usize;
+        let mut hi = startup_slice.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if startup_slice[mid].0 < sp.slot_id {
+                lo = mid + 1;
+            } else {
+                hi = mid;
             }
         }
+        if lo < startup_slice.len() && startup_slice[lo].0 == sp.slot_id {
+            startup_order = startup_slice[lo].1;
+        }
+
         let mut pgo_weight = 0u64;
-        for w in pgo_weights {
-            if w.slot_id == sp.slot_id && w.weight > pgo_weight {
-                pgo_weight = w.weight;
+        let mut wlo = 0usize;
+        let mut whi = weight_slice.len();
+        while wlo < whi {
+            let mid = wlo + (whi - wlo) / 2;
+            if weight_slice[mid].slot_id < sp.slot_id {
+                wlo = mid + 1;
+            } else {
+                whi = mid;
             }
+        }
+        if wlo < weight_slice.len() && weight_slice[wlo].slot_id == sp.slot_id {
+            pgo_weight = weight_slice[wlo].weight;
         }
         let priority = if startup_order != u32::MAX {
             ChunkPriority::StartupSpine
@@ -1364,7 +1773,9 @@ pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
     drop(seen_ids);
 
     // Deterministic priority-first ordering: StartupSpine -> HotCore (PGO desc) -> ColdTail.
-    ranked.as_mut_slice().sort_unstable_by(RankedSlot::cmp_pack_order);
+    ranked
+        .as_mut_slice()
+        .sort_unstable_by(|a, b| a.cmp_pack_order(b, order_mode));
 
     let mut chunks = LinearGuard::new(
         UnmanagedVec::new(),
@@ -2636,6 +3047,13 @@ impl<'id> StreamExecMachine<'id> {
     #[inline]
     pub fn header(&self) -> &VerifiedStreamHeader<'id> {
         &self.header
+    }
+
+    /// Returns the verified contiguous offset-0 byte range `[0, startup_bytes)` covering all
+    /// `StartupSpine` chunks so a single sequential stream launches `main()` in 1 RTT.
+    #[inline]
+    pub fn startup_spine_byte_range(&self) -> Result<ByteRange, StreamExecError> {
+        PgoSpinePlanner::verify_contiguous_offset_zero(&self.header)
     }
 
     #[inline]
@@ -4817,6 +5235,227 @@ mod tests {
             must_ok(bad_dec.push_bytes(b"BADMAG\x01\x00\x00\x00", &alloc), "push bad");
             let _ = must_err(bad_dec.next_event(), "bad magic must fail");
             assert!(bad_dec.has_failed());
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn pgo_ordered_spine_launches_main_in_one_rtt_vs_scattered_range_stalls() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            // 24 lazy CodeRecord slots (64 B each). 6 slots form the startup call graph
+            // mixing shared_dep and local functions, fed in scrambled input order.
+            const N: usize = 24;
+            let mut bufs = [SlotBytes::EMPTY; N];
+            let mut i = 0usize;
+            while i < N {
+                bufs[i] = make_slot_bytes(88, u32::try_from(i).unwrap_or(0), 64);
+                i += 1;
+            }
+            // Deliberately scrambled input order so slot IDs are scattered across the table.
+            let input_order: [usize; N] = [
+                17, 3, 21, 9, 0, 14, 6, 19, 11, 2, 23, 8, 15, 4, 20, 12, 1, 18, 7, 22, 10, 5, 16,
+                13,
+            ];
+            let mut payloads = FixedVec::<SlotPayload<'_>, N>::new();
+            for &sid_idx in &input_order {
+                let sid = u32::try_from(sid_idx).unwrap_or(0);
+                let _ = payloads.try_push(SlotPayload {
+                    slot_id: sid,
+                    bytes: bufs[sid_idx].as_slice(),
+                    // Mix shared_dep=true and shared_dep=false inside the startup call graph.
+                    shared_dep: sid_idx % 2 == 1,
+                });
+            }
+
+            // PGO call-graph execution order during startup:
+            // rank 0: slot 19 (main)
+            // rank 1: slot 3 (shared runtime init, hot_entry_count=900)
+            // rank 1: slot 14 (local arg parser, hot_entry_count=500 -> after slot 3 via hot tie-break)
+            // rank 2: slot 7 (shared store open)
+            // rank 3: slot 22 (JIT slot warm)
+            // rank 4: slot 11 (shared enter_app)
+            let expected_startup_call_graph: [u32; 6] = [19, 3, 14, 7, 22, 11];
+            let profiles = [
+                PgoStartupProfile { slot_id: 11, startup_rank: Some(4), hot_entry_count: 100 },
+                PgoStartupProfile { slot_id: 14, startup_rank: Some(1), hot_entry_count: 500 },
+                PgoStartupProfile { slot_id: 19, startup_rank: Some(0), hot_entry_count: 1000 },
+                PgoStartupProfile { slot_id: 22, startup_rank: Some(3), hot_entry_count: 300 },
+                PgoStartupProfile { slot_id: 3, startup_rank: Some(1), hot_entry_count: 900 },
+                PgoStartupProfile { slot_id: 7, startup_rank: Some(2), hot_entry_count: 700 },
+                PgoStartupProfile { slot_id: 5, startup_rank: None, hot_entry_count: 4000 },
+                PgoStartupProfile { slot_id: 12, startup_rank: None, hot_entry_count: 2000 },
+            ];
+
+            // 1. Treatment: pack_pgo_ordered_spine places all 6 startup CodeRecords strictly in
+            //    PGO call-graph execution order contiguously starting at byte offset 0!
+            let pgo_bundle = LinearGuard::new(
+                must_ok(
+                    pack_pgo_ordered_spine(
+                        &PgoSpinePackSpec {
+                            package: "sol-pkg",
+                            bin: "sol-bin",
+                            target: TEST_TARGET,
+                            slots: payloads.as_slice(),
+                            profiles: &profiles,
+                            cap_manifest_digest: cap_digest(88),
+                            attestation_digest: att_digest(88),
+                            max_chunk_bytes: 64,
+                        },
+                        &alloc,
+                    ),
+                    "pack pgo spine",
+                ),
+                |b| b.free(&alloc),
+            );
+
+            let pgo_hdr = must_ok(
+                verify_stream_header(pgo_bundle.header_bytes(), true, &alloc),
+                "verify pgo hdr",
+            );
+            let spine_range = must_ok(
+                PgoSpinePlanner::verify_contiguous_offset_zero(&pgo_hdr),
+                "contiguous offset-0 spine",
+            );
+            assert!(spine_range.offset == 0);
+            assert!(spine_range.len == 6 * 64);
+            assert!(pgo_hdr.startup_chunk_count() == 6);
+            for (pos, &sid) in expected_startup_call_graph.iter().enumerate() {
+                let cid = u32::try_from(pos).unwrap_or(0);
+                assert!(pgo_hdr.chunk_for_slot(sid) == Some(cid));
+                let desc = pgo_hdr.chunk(cid).expect("spine chunk");
+                assert!(desc.priority == ChunkPriority::StartupSpine);
+                assert!(desc.byte_offset == u64::try_from(pos * 64).unwrap_or(0));
+            }
+
+            // Cold run: 1 single sequential stream starting at byte offset 0 delivers the entire
+            // contiguous StartupSpine prefix [0, startup_bytes) in 1 RTT!
+            let mut pgo_run = LinearGuard::new(
+                must_ok(StreamExecMachine::start(pgo_hdr, |_| false, &alloc), "start pgo run"),
+                |s| s.free(&alloc),
+            );
+            assert!(pgo_run.machine.startup_spine_byte_range() == Ok(spine_range));
+            assert!(pgo_run.actions.len() == 1);
+            assert!(matches!(
+                pgo_run.actions.as_slice()[0],
+                StreamAction::StartSequentialStream {
+                    from_chunk: 0,
+                    byte_range: ByteRange { offset: 0, .. }
+                }
+            ));
+
+            let mut pgo_actions = LinearGuard::new(
+                UnmanagedVec::new(),
+                |v: UnmanagedVec<'_, StreamAction>| v.free(&alloc),
+            );
+            // RTT 1: deliver the single sequential offset-0 StartupSpine prefix (chunks 0..6).
+            let mut pgo_rtts_to_launch_main = 1u32;
+            for cid in 0u32..6u32 {
+                pgo_actions.clear();
+                must_ok(
+                    pgo_run.machine.on_chunk_received(
+                        cid,
+                        pgo_bundle.chunk_bytes(cid).expect("pgo chunk"),
+                        pgo_bundle.proof(cid).expect("pgo proof"),
+                        &mut pgo_actions,
+                        &alloc,
+                    ),
+                    "pgo seq chunk",
+                );
+            }
+            assert!(pgo_run.machine.is_launched());
+
+            // Walk the entire startup call graph: ZERO PriorityRangeFetch stalls!
+            let mut pgo_range_stalls = 0u32;
+            for &sid in &expected_startup_call_graph {
+                match must_ok(pgo_run.machine.on_lazy_slot_fault(sid, &alloc), "pgo fault") {
+                    FaultResolution::AlreadyMapped { .. } => {}
+                    FaultResolution::PreemptAndPark { .. }
+                    | FaultResolution::ParkedWaitingInFlight { .. } => {
+                        pgo_range_stalls += 1;
+                        pgo_rtts_to_launch_main += 1;
+                    }
+                }
+            }
+            assert!(pgo_range_stalls == 0);
+            assert!(pgo_rtts_to_launch_main == 1);
+
+            // 2. Causal control: scattered layout (only main/slot 19 is in StartupSpine; the other
+            //    5 startup call-graph slots are scattered across ColdTail chunks at non-contiguous
+            //    offsets throughout the binary).
+            let scattered_bundle = LinearGuard::new(
+                must_ok(
+                    pack_stream_bundle_with_chunk_size(
+                        "sol-pkg",
+                        "sol-bin",
+                        TEST_TARGET,
+                        payloads.as_slice(),
+                        &[19],
+                        &[],
+                        cap_digest(88),
+                        att_digest(88),
+                        64,
+                        &alloc,
+                    ),
+                    "pack scattered",
+                ),
+                |b| b.free(&alloc),
+            );
+            let scat_hdr = must_ok(
+                verify_stream_header(scattered_bundle.header_bytes(), true, &alloc),
+                "verify scat hdr",
+            );
+            let mut scat_run = LinearGuard::new(
+                must_ok(StreamExecMachine::start(scat_hdr, |_| false, &alloc), "start scat run"),
+                |s| s.free(&alloc),
+            );
+            // RTT 1 delivers only chunk 0 (offset-0 stub = slot 19).
+            let mut scat_rtts_to_launch_main = 1u32;
+            let mut scat_range_stalls = 0u32;
+            pgo_actions.clear();
+            must_ok(
+                scat_run.machine.on_chunk_received(
+                    0,
+                    scattered_bundle.chunk_bytes(0).expect("scat chunk 0"),
+                    scattered_bundle.proof(0).expect("scat proof 0"),
+                    &mut pgo_actions,
+                    &alloc,
+                ),
+                "scat chunk 0",
+            );
+            // Executing the exact same startup call graph stalls on every scattered ColdTail slot!
+            for &sid in &expected_startup_call_graph {
+                match must_ok(scat_run.machine.on_lazy_slot_fault(sid, &alloc), "scat fault") {
+                    FaultResolution::AlreadyMapped { .. } => {}
+                    FaultResolution::PreemptAndPark {
+                        action: StreamAction::PriorityRangeFetch { chunk_id, .. },
+                    } => {
+                        scat_range_stalls += 1;
+                        scat_rtts_to_launch_main += 1;
+                        pgo_actions.clear();
+                        must_ok(
+                            scat_run.machine.on_chunk_received(
+                                chunk_id,
+                                scattered_bundle.chunk_bytes(chunk_id).expect("scat range chunk"),
+                                scattered_bundle.proof(chunk_id).expect("scat range proof"),
+                                &mut pgo_actions,
+                                &alloc,
+                            ),
+                            "scat range reply",
+                        );
+                    }
+                    FaultResolution::PreemptAndPark { .. }
+                    | FaultResolution::ParkedWaitingInFlight { .. } => {
+                        panic!("unexpected fault resolution");
+                    }
+                }
+            }
+            // Causal proof: PGO-ordered spine launches in 1 RTT (0 stalls) vs scattered requiring
+            // 6 RTTs (5 PriorityRangeFetch stalls)!
+            assert!(scat_range_stalls == 5);
+            assert!(scat_rtts_to_launch_main == 6);
+            assert!(pgo_rtts_to_launch_main == 1 && pgo_rtts_to_launch_main < scat_rtts_to_launch_main);
         });
         counting.assert_empty();
     }

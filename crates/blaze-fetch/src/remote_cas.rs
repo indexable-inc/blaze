@@ -16,10 +16,16 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, U
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
 
 pub use crate::delta_sync::{
-    CrossWorktreeSync, DeltaKeyResolution, DeltaSyncError, DeltaSyncLimits, DeltaSyncStats,
-    IbltMessage, PeelOutcome, RatelessSketch, ReconcileStep, RecordTrust, RibbonFilter,
-    VerifiedCasRecord, VerifiedRibbonFilter, WorktreeSyncHit, WorktreeSyncKind, WorktreeSyncPlan,
-    decode_iblt_message, decode_ribbon, encode_iblt_message,
+    BZWC01_HEADER_BYTES, BZWC01_MAGIC, CrossWorktreeSync, DeltaKeyResolution, DeltaSyncError,
+    DeltaSyncLimits, DeltaSyncStats, FunctionCodeRecordRef, FunctionDeltaUpgradePlan, IbltMessage,
+    LocalStoreIndex, PeelOutcome, RatelessSketch, ReconcileStep, RecordTrust,
+    RemoteReleaseManifest, RibbonFilter, VerifiedCasRecord, VerifiedRibbonFilter, WorktreeSyncHit,
+    WorktreeSyncKind, WorktreeSyncPlan, decode_iblt_message, decode_ribbon, encode_iblt_message,
+    plan_function_delta_upgrade,
+};
+pub use crate::p2p_swarm::{
+    RaceAction, RaceDelivery, RaceError, RaceFetchSpec, RaceStartStatus, RaceStats,
+    RaceTargetKind, RaceTransport, ReqId, SourceId, SpeculativeRaceCoordinator,
 };
 use blaze_text::{DebugForm, Put, Show, Writes};
 
@@ -1686,6 +1692,62 @@ impl RemoteCasSync {
         self.delta.on_iblt_reconcile_response(resp_wire, local_keys, ns, now_ms).map_err(RemoteCasError::from)
     }
 
+    /// Plans a function-granular `BZWC01` `CodeRecord` delta upgrade via rateless IBLT (+ optional
+    /// split-block Bloom fast-reject), queues ONLY the missing changed function keys for fetch in
+    /// this session, and strictly enforces `PublicOss` vs `OrgPrivate` tenant isolation.
+    pub fn plan_function_delta_upgrade(
+        &mut self,
+        local_store_index: LocalStoreIndex<'_>,
+        remote_manifest: RemoteReleaseManifest<'_>,
+        now_ms: u64,
+    ) -> Result<FunctionDeltaUpgradePlan, RemoteCasError> using alloc: Alloc<'_> {
+        let plan = LinearGuard::new(
+            plan_function_delta_upgrade(
+                local_store_index,
+                remote_manifest,
+                DeltaSyncLimits::SHIPPED,
+            )?,
+            move |p: FunctionDeltaUpgradePlan| p.drop_with(alloc),
+        );
+        let mut keys = LinearGuard::new(
+            Vec::try_with_capacity(plan.missing_functions().len())
+                .map_err(|_| RemoteCasError::AllocFailure)?,
+            move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+        );
+        for missing in plan.missing_functions() {
+            keys.try_push(missing.key)
+                .map_err(|_| RemoteCasError::AllocFailure)?;
+        }
+        self.delta
+            .queue_confirmed_missing_keys(remote_manifest.namespace, keys.as_slice(), now_ms)?;
+        Ok(LinearGuard::dismiss(plan))
+    }
+
+    /// Launches 0-RTT speculative LAN (`IXTP01`) vs Cloudflare R2 (`BZWC01`/HTTP/3) races for
+    /// every missing function `CodeRecord` in `plan`.
+    pub fn race_missing_code_records(
+        plan: &FunctionDeltaUpgradePlan,
+        coordinator: &mut SpeculativeRaceCoordinator,
+        now_us: u64,
+    ) -> Result<usize, RaceError> using alloc: Alloc<'_> {
+        let mut dispatched = 0usize;
+        for missing in plan.missing_functions() {
+            let byte_len =
+                u32::try_from(missing.wire_bytes).map_err(|_| RaceError::AllocFailure)?;
+            let status = coordinator.race_fetch(RaceFetchSpec {
+                digest: missing.key,
+                kind: RaceTargetKind::CodeRecord { namespace: missing.namespace },
+                byte_offset: 0,
+                byte_len,
+                now_us,
+            })?;
+            if matches!(status, RaceStartStatus::Dispatched { .. }) {
+                dispatched = dispatched.saturating_add(1);
+            }
+        }
+        Ok(dispatched)
+    }
+
     pub fn on_key_needed(
         &mut self, key: [u8; 32], ns: RecordNamespace, is_local_hit: bool, now_ms: u64,
     ) -> Result<DeltaKeyResolution, RemoteCasError> using alloc: Alloc<'_> {
@@ -2378,6 +2440,222 @@ mod tests {
             request.free();
             sync.free();
         }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn remote_cas_function_delta_upgrade_wired_with_bloom_and_speculative_race() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let brand_alloc = BrandedAlloc::new(&counting, brand);
+            let mut bloom = must_ok(BloomHaveIndex::try_default_64k(&brand_alloc), "bloom");
+
+            let erased = Erased::new(&counting);
+            with alloc = erased.handle() {
+                let ns = must_ok(RecordNamespace::org_private("acme"), "acme ns");
+                let RecordNamespace::OrgPrivate { org_id } = ns else { panic!("expected org") };
+                let config = must_ok(RemoteCasSyncConfig::try_new(Some("acme")), "config");
+                let mut sync = must_ok(RemoteCasSync::start(config), "sync start");
+                must_ok(sync.drain_actions(), "drain boot").drop_with(alloc);
+                must_ok(sync.on_boot_ribbon_absent(), "ribbon absent");
+
+                // 500 functions (~5 MB segment); only function #42 is edited (~4 KB BZWC01 payload).
+                const FN_COUNT: u32 = 500;
+                const CHANGED_FN: u32 = 42;
+                const CHANGED_LEN: usize = 4_096;
+
+                let mut local_keys = must_ok(
+                    Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
+                    "local_keys",
+                );
+                let mut manifest_fns = must_ok(
+                    Vec::try_with_capacity(usize::try_from(FN_COUNT).unwrap_or(500)),
+                    "manifest_fns",
+                );
+                for fn_id in 0..FN_COUNT {
+                    let key = blaze_ids::b3::hash(&fn_id.to_le_bytes());
+                    bloom.insert(&key);
+                    must_ok(local_keys.try_push(key), "push local key");
+                    if fn_id != CHANGED_FN {
+                        must_ok(
+                            manifest_fns.try_push(FunctionCodeRecordRef {
+                                fn_id,
+                                key,
+                                wire_bytes: 10_000,
+                                namespace: ns,
+                            }),
+                            "push unchanged fn",
+                        );
+                    }
+                }
+
+                // Construct the single canonical 4 KB BZWC01 CodeRecord for edited function #42.
+                let mut bzwc01_payload = must_ok(Vec::try_with_capacity(CHANGED_LEN), "payload");
+                for _ in 0..CHANGED_LEN {
+                    must_ok(bzwc01_payload.try_push(0u8), "push zero");
+                }
+                {
+                    let slice = bzwc01_payload.as_mut_slice();
+                    slice[..6].copy_from_slice(&BZWC01_MAGIC);
+                    slice[6..8].copy_from_slice(&1u16.to_le_bytes());
+                    slice[8] = 3; // PayloadKind::Aarch64Code
+                    slice[9] = 0; // Method::Raw
+                    let body_len =
+                        u64::try_from(CHANGED_LEN - BZWC01_HEADER_BYTES).expect("body len");
+                    slice[16..24].copy_from_slice(&body_len.to_le_bytes());
+                    for (i, b) in slice[BZWC01_HEADER_BYTES..].iter_mut().enumerate() {
+                        *b = u8::try_from((i * 13 + 7) & 0xff).unwrap_or(0);
+                    }
+                    let inner = crate::delta_sync::bzwc01_payload_digest(
+                        3,
+                        &slice[BZWC01_HEADER_BYTES..],
+                    );
+                    slice[24..56].copy_from_slice(&inner);
+                }
+                let changed_key = blaze_ids::b3::hash(bzwc01_payload.as_slice());
+                must_ok(
+                    manifest_fns.try_push(FunctionCodeRecordRef {
+                        fn_id: CHANGED_FN,
+                        key: changed_key,
+                        wire_bytes: u64::try_from(CHANGED_LEN).unwrap_or(0),
+                        namespace: ns,
+                    }),
+                    "push changed fn",
+                );
+
+                // Plan upgrade via Bloom + rateless IBLT wired through RemoteCasSync!
+                let plan = must_ok(
+                    sync.plan_function_delta_upgrade(
+                        LocalStoreIndex {
+                            namespace: ns,
+                            local_keys: local_keys.as_slice(),
+                            bloom_blocks: Some(bloom.blocks()),
+                        },
+                        RemoteReleaseManifest {
+                            namespace: ns,
+                            functions: manifest_fns.as_slice(),
+                            iblt_seed: 9,
+                            require_signed_public: true,
+                        },
+                        0,
+                    ),
+                    "plan upgrade",
+                );
+                assert!(plan.reused_functions() == 499);
+                assert!(plan.missing_functions().len() == 1);
+                assert!(plan.missing_functions()[0].fn_id == CHANGED_FN);
+                assert!(plan.delta_bytes() * 100 < plan.full_segment_bytes());
+
+                // Flush RemoteCasSync: ONLY the single changed CodeRecord key is queued for fetch.
+                must_ok(sync.on_tick(config.flush_window_ms), "flush tick");
+                let cas_actions = must_ok(sync.drain_actions(), "cas actions");
+                assert!(cas_actions.len() == 1);
+                let [RemoteCasAction::FetchBatch { batch_id, key_count, namespace, .. }] =
+                    cas_actions.as_slice()
+                else {
+                    panic!("expected single FetchBatch for 1 changed function");
+                };
+                assert!(*key_count == 1 && *namespace == ns);
+                assert!(sync.pull_batch_keys(*batch_id) == Some(&[changed_key][..]));
+                cas_actions.drop_with(alloc);
+
+                // Race that single missing CodeRecord across LAN IXTP01 vs Cloudflare R2 HTTP/3!
+                let mut coord = SpeculativeRaceCoordinator::new(DeltaSyncLimits::SHIPPED);
+                must_ok(
+                    coord.register_source(
+                        SourceId(1),
+                        RaceTransport::LanIxtp01UdpFec,
+                        crate::p2p_swarm::PeerStats::default_lan_peer(),
+                    ),
+                    "reg lan",
+                );
+                must_ok(
+                    coord.register_source(
+                        SourceId(2),
+                        RaceTransport::CloudflareR2Http3,
+                        crate::p2p_swarm::PeerStats::default_origin_cdn(),
+                    ),
+                    "reg r2",
+                );
+                let raced = must_ok(
+                    RemoteCasSync::race_missing_code_records(&plan, &mut coord, 0),
+                    "race missing",
+                );
+                assert!(raced == 1);
+                let race_acts = coord.drain_actions();
+                assert!(race_acts.len() == 2);
+                let mut lan_req = None;
+                let mut r2_req = None;
+                for act in race_acts.as_slice() {
+                    if let RaceAction::DispatchFetch { source_id, req_id, .. } = *act {
+                        if source_id == SourceId(1) {
+                            lan_req = Some(req_id);
+                        } else if source_id == SourceId(2) {
+                            r2_req = Some(req_id);
+                        }
+                    }
+                }
+                let lan_req = lan_req.expect("lan leg");
+                let r2_req = r2_req.expect("r2 leg");
+                race_acts.drop_with(alloc);
+
+                // LAN IXTP01 wins in 300 us -> immediately cancels R2 leg via CancelInFlight!
+                let won = must_ok(
+                    coord.on_payload_received(RaceDelivery {
+                        source_id: SourceId(1),
+                        req_id: lan_req,
+                        payload: bzwc01_payload.as_slice(),
+                        trust: RecordTrust::OrgAuthenticatedBatch { org_id },
+                        trusted_pubkeys: &[],
+                        require_signed_public: true,
+                        now_us: 300,
+                    }),
+                    "lan win",
+                );
+                assert!(won);
+                let win_acts = coord.drain_actions();
+                assert!(win_acts.as_slice().iter().any(|a| matches!(
+                    a,
+                    RaceAction::CancelInFlight { source_id, req_id }
+                        if *source_id == SourceId(2) && *req_id == r2_req
+                )));
+                assert!(coord.stats().verified_bytes_wasted_after_win == 0);
+                win_acts.drop_with(alloc);
+
+                // Plan verify_delta_payload accepts the verified BZWC01 payload and fails closed on 1-bit tamper.
+                let verified = must_ok(
+                    plan.verify_delta_payload(
+                        &changed_key,
+                        bzwc01_payload.as_slice(),
+                        RecordTrust::OrgAuthenticatedBatch { org_id },
+                        &[],
+                    ),
+                    "verify delta",
+                );
+                assert!(verified.payload().len() == CHANGED_LEN);
+                bzwc01_payload.as_mut_slice()[100] ^= 0x01;
+                assert!(matches!(
+                    must_err(
+                        plan.verify_delta_payload(
+                            &changed_key,
+                            bzwc01_payload.as_slice(),
+                            RecordTrust::OrgAuthenticatedBatch { org_id },
+                            &[],
+                        ),
+                        "1-bit tamper must fail closed",
+                    ),
+                    DeltaSyncError::InvalidDigest | DeltaSyncError::RecordDigestMismatch
+                ));
+
+                coord.free();
+                plan.free();
+                bzwc01_payload.drop_with(alloc);
+                manifest_fns.drop_with(alloc);
+                local_keys.drop_with(alloc);
+                sync.free();
+            }
+            bloom.free(&brand_alloc);
+        });
         counting.assert_empty();
     }
 }

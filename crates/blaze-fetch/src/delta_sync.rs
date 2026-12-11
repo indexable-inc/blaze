@@ -8,11 +8,11 @@ use blaze_own::{Alloc, DropWith, FixedString, LinearGuard};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
 use crate::remote_cas::{
-    DEFAULT_MAX_RECORD_BYTES, FixedOrgId, MAX_BATCH_KEYS, MAX_BATCH_PAYLOAD_BYTES, MAX_URL_BYTES,
-    NamespacedKey, ProducedRecord, PushAuth, PushEnqueueOutcome, RecordNamespace, RemoteCasError,
-    PUBLIC_RECONCILE_URL, PUBLIC_RIBBON_URL, authorize_push, fixed_url,
-    org_private_batch_url, org_private_reconcile_url, org_private_ribbon_url,
-    public_batch_url, public_trusted_push_batch_url,
+    BloomBlock, DEFAULT_MAX_RECORD_BYTES, FixedOrgId, MAX_BATCH_KEYS, MAX_BATCH_PAYLOAD_BYTES,
+    MAX_URL_BYTES, NamespacedKey, ProducedRecord, PushAuth, PushEnqueueOutcome, RecordNamespace,
+    RemoteCasError, PUBLIC_RECONCILE_URL, PUBLIC_RIBBON_URL, authorize_push,
+    bloom_blocks_might_have, fixed_url, org_private_batch_url, org_private_reconcile_url,
+    org_private_ribbon_url, public_batch_url, public_trusted_push_batch_url,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -414,6 +414,437 @@ fn classify_worktree_hits(
         hits.try_push(WorktreeSyncHit { key, kind }).map_err(|_| DeltaSyncError::Allocation)?;
     }
     Ok(WorktreeSyncPlan { hits: LinearGuard::dismiss(hits) })
+}
+
+/// Canonical 6-byte magic of Blaze's ONE unified `BZWC01` wire codec (`crates/blaze-format/src/wire_codec.rs`).
+pub const BZWC01_MAGIC: [u8; 6] = *b"BZWC01";
+
+/// Fixed 56-byte header size of Blaze's ONE unified `BZWC01` wire codec.
+pub const BZWC01_HEADER_BYTES: usize = 56;
+
+/// Canonical domain separation string for `BZWC01` inner payload digests.
+const BZWC01_DIGEST_DOMAIN: &str = "blaze-format wire_codec BZWC01 v1";
+
+/// Computes the canonical `BZWC01` inner payload digest (`blaze_format::wire_codec::payload_digest`).
+pub(crate) fn bzwc01_payload_digest(payload_kind: u8, raw: &[u8]) -> [u8; 32] {
+    let mut hasher = blaze_ids::Hasher::new(BZWC01_DIGEST_DOMAIN);
+    let len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
+    hasher
+        .update(&[payload_kind])
+        .update(&len.to_le_bytes())
+        .update(raw);
+    hasher.finish().0
+}
+
+/// Validates a canonical `BZWC01` `CodeRecord` wire frame header (version, `Aarch64Code`/
+/// `X86_64Code` payload kind, codec method & architecture transform flags, zero reserved bytes,
+/// non-empty body for compressed non-zero payloads, and for `Method::Raw`, exact uncompressed
+/// length + inner BLAKE3 digest).
+pub(crate) fn validate_bzwc01_frame(frame: &[u8]) -> Result<(), DeltaSyncError> {
+    if frame.len() < BZWC01_HEADER_BYTES {
+        return Err(DeltaSyncError::InvalidHeader);
+    }
+    if frame[..6] != BZWC01_MAGIC || frame[6..8] != [1, 0] {
+        return Err(DeltaSyncError::InvalidHeader);
+    }
+    let kind = frame[8];
+    let method = frame[9];
+    let flags = frame[10];
+    // CodeRecord frames MUST carry PayloadKind::Aarch64Code (3) or PayloadKind::X86_64Code (4)
+    // and reserved[11..16] == 0.
+    if (kind != 3 && kind != 4) || frame[11..16] != [0, 0, 0, 0, 0] {
+        return Err(DeltaSyncError::InvalidHeader);
+    }
+    let body = &frame[BZWC01_HEADER_BYTES..];
+    match method {
+        // Method::Raw (0): forbids transform flags and binds exact body length + inner BLAKE3 digest.
+        0 => {
+            if flags != 0 {
+                return Err(DeltaSyncError::InvalidHeader);
+            }
+            let body_len = u64::try_from(body.len()).map_err(|_| DeltaSyncError::InvalidLength)?;
+            if frame[16..24] != body_len.to_le_bytes() {
+                return Err(DeltaSyncError::InvalidLength);
+            }
+            if !ct_eq(&bzwc01_payload_digest(kind, body), &frame[24..56]) {
+                return Err(DeltaSyncError::InvalidDigest);
+            }
+        }
+        // Method::Rans4 (3) / Method::LzRans4 (4): architecture-matching BCJ flags only; non-zero
+        // uncompressed_len MUST carry a non-empty compressed body and non-zero inner digest slot.
+        // Outer BLAKE3 + Ed25519/OrgAuthenticatedBatch verification in `verify_record_for_cas`
+        // covers every compressed byte; full rANS/LZ decoding stays in `blaze-format::wire_codec`
+        // (Rule 30: zero duplicate codec).
+        3 | 4 => {
+            let allowed_flag = if kind == 3 { 0x01 } else { 0x02 };
+            if (flags & !allowed_flag) != 0 {
+                return Err(DeltaSyncError::InvalidHeader);
+            }
+            if frame[16..24] != [0; 8] {
+                if body.is_empty() {
+                    return Err(DeltaSyncError::InvalidLength);
+                }
+                if frame[24..56] == [0; 32] {
+                    return Err(DeltaSyncError::InvalidDigest);
+                }
+            }
+        }
+        _ => return Err(DeltaSyncError::InvalidHeader),
+    }
+    Ok(())
+}
+
+/// One function-granular `CodeRecord` entry inside a release manifest (carried over `BZWC01`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FunctionCodeRecordRef {
+    pub fn_id: u32,
+    pub key: [u8; 32],
+    pub wire_bytes: u64,
+    pub namespace: RecordNamespace,
+}
+
+/// Borrowed view of locally cached content-addressed `CodeRecord` keys in `~/.blaze/store`.
+#[derive(Clone, Copy)]
+pub struct LocalStoreIndex<'a> {
+    pub namespace: RecordNamespace,
+    pub local_keys: &'a [[u8; 32]],
+    pub bloom_blocks: Option<&'a [BloomBlock]>,
+}
+
+/// Remote release manifest listing every function's `BZWC01` `CodeRecord` in the target release.
+#[derive(Clone, Copy)]
+pub struct RemoteReleaseManifest<'a> {
+    pub namespace: RecordNamespace,
+    pub functions: &'a [FunctionCodeRecordRef],
+    pub iblt_seed: u32,
+    pub require_signed_public: bool,
+}
+
+/// Linear function-granular delta upgrade plan produced by [`plan_function_delta_upgrade`].
+///
+/// Contains ONLY the changed/missing function `CodeRecord`s peeled by rateless IBLT (with optional
+/// split-block Bloom fast-reject) and verifies each delivered `BZWC01` delta payload fail-closed.
+#[blaze::linear]
+pub struct FunctionDeltaUpgradePlan {
+    namespace: RecordNamespace,
+    require_signed_public: bool,
+    limits: DeltaSyncLimits,
+    full_segment_bytes: u64,
+    delta_bytes: u64,
+    reused_functions: u32,
+    reconcile_rounds: u32,
+    iblt_symbols_used: u32,
+    missing_functions: Vec<FunctionCodeRecordRef>,
+}
+
+impl FunctionDeltaUpgradePlan {
+    #[inline]
+    pub const fn namespace(&self) -> RecordNamespace {
+        self.namespace
+    }
+
+    #[inline]
+    pub const fn full_segment_bytes(&self) -> u64 {
+        self.full_segment_bytes
+    }
+
+    #[inline]
+    pub const fn delta_bytes(&self) -> u64 {
+        self.delta_bytes
+    }
+
+    #[inline]
+    pub const fn reused_functions(&self) -> u32 {
+        self.reused_functions
+    }
+
+    #[inline]
+    pub const fn reconcile_rounds(&self) -> u32 {
+        self.reconcile_rounds
+    }
+
+    #[inline]
+    pub const fn iblt_symbols_used(&self) -> u32 {
+        self.iblt_symbols_used
+    }
+
+    #[inline]
+    pub fn missing_functions(&self) -> &[FunctionCodeRecordRef] {
+        self.missing_functions.as_slice()
+    }
+
+    /// Rule-74 verify-once fail-closed check for a delivered `BZWC01` function `CodeRecord` delta.
+    ///
+    /// Enforces canonical `BZWC01` framing, exact byte length, strict `PublicOss` vs `OrgPrivate`
+    /// tenant authentication (refusing `RecordTrust::Unsigned` unconditionally), and constant-time
+    /// BLAKE3 content digest equality.
+    pub fn verify_delta_payload<'a>(
+        &self,
+        fn_key: &[u8; 32],
+        bzwc01_payload: &'a [u8],
+        trust: RecordTrust,
+        trusted_pubkeys: &[[u8; 32]],
+    ) -> Result<VerifiedCasRecord<'a>, DeltaSyncError> {
+        let Some(expected) = self
+            .missing_functions
+            .as_slice()
+            .iter()
+            .find(|entry| ct_eq(&entry.key, fn_key))
+        else {
+            return Err(DeltaSyncError::UnexpectedResponse);
+        };
+        let actual_len =
+            u64::try_from(bzwc01_payload.len()).map_err(|_| DeltaSyncError::InvalidLength)?;
+        if actual_len != expected.wire_bytes {
+            return Err(DeltaSyncError::InvalidLength);
+        }
+        validate_bzwc01_frame(bzwc01_payload)?;
+        verify_record_for_cas(
+            self.namespace,
+            fn_key,
+            bzwc01_payload,
+            trust,
+            trusted_pubkeys,
+            // Require explicit trust for both PublicOss (Ed25519) and OrgPrivate (OrgAuthenticatedBatch or Ed25519).
+            true,
+            self.limits,
+        )
+    }
+
+    #[blaze::consumes]
+    pub fn free(self) using alloc: Alloc<'_> {
+        self.drop_with(alloc);
+    }
+}
+
+impl<'a> DropWith<Alloc<'a>> for FunctionDeltaUpgradePlan {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        let Self { missing_functions, .. } = self;
+        missing_functions.drop_with(alloc);
+    }
+}
+
+/// Plans a function-granular `CodeRecord` delta upgrade over Blaze's ONE `BZWC01` wire codec
+/// using rateless IBLT reconciliation (+ optional split-block Bloom fast-reject) while strictly
+/// enforcing `PublicOss` vs `OrgPrivate` tenant isolation.
+pub fn plan_function_delta_upgrade(
+    local_store_index: LocalStoreIndex<'_>,
+    remote_manifest: RemoteReleaseManifest<'_>,
+    limits: DeltaSyncLimits,
+) -> Result<FunctionDeltaUpgradePlan, DeltaSyncError> using alloc: Alloc<'_> {
+    local_store_index
+        .namespace
+        .validate()
+        .map_err(|_| DeltaSyncError::InvalidNamespace)?;
+    remote_manifest
+        .namespace
+        .validate()
+        .map_err(|_| DeltaSyncError::InvalidNamespace)?;
+    if local_store_index.namespace != remote_manifest.namespace {
+        return Err(DeltaSyncError::InvalidNamespace);
+    }
+
+    let min_wire_bytes =
+        u64::try_from(BZWC01_HEADER_BYTES).map_err(|_| DeltaSyncError::InvalidLength)?;
+    let mut full_segment_bytes = 0u64;
+    let mut bloom_guaranteed_missing = LinearGuard::new(
+        Vec::new(),
+        move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+    );
+    let mut iblt_remote_candidates = LinearGuard::new(
+        Vec::try_with_capacity(remote_manifest.functions.len())
+            .map_err(|_| DeltaSyncError::Allocation)?,
+        move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+    );
+
+    let mut key_lengths = LinearGuard::new(
+        Vec::try_with_capacity(remote_manifest.functions.len())
+            .map_err(|_| DeltaSyncError::Allocation)?,
+        move |v: Vec<([u8; 32], u64)>| v.drop_with(alloc),
+    );
+    for entry in remote_manifest.functions {
+        if entry.namespace != remote_manifest.namespace {
+            return Err(DeltaSyncError::InvalidNamespace);
+        }
+        if entry.wire_bytes < min_wire_bytes {
+            return Err(DeltaSyncError::InvalidLength);
+        }
+        if entry.wire_bytes > limits.max_record_bytes {
+            return Err(DeltaSyncError::RecordTooLarge);
+        }
+        key_lengths
+            .try_push((entry.key, entry.wire_bytes))
+            .map_err(|_| DeltaSyncError::Allocation)?;
+        full_segment_bytes = full_segment_bytes
+            .checked_add(entry.wire_bytes)
+            .ok_or(DeltaSyncError::InvalidLength)?;
+
+        if let Some(blocks) = local_store_index.bloom_blocks
+            && !bloom_blocks_might_have(blocks, &entry.key)
+        {
+            bloom_guaranteed_missing
+                .try_push(entry.key)
+                .map_err(|_| DeltaSyncError::Allocation)?;
+        } else {
+            iblt_remote_candidates
+                .try_push(entry.key)
+                .map_err(|_| DeltaSyncError::Allocation)?;
+        }
+    }
+    // Reject manifests declaring conflicting wire lengths for identical content-addressed keys.
+    key_lengths.as_mut_slice().sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for pair in key_lengths.as_slice().windows(2) {
+        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+            return Err(DeltaSyncError::InvalidLength);
+        }
+    }
+    drop(key_lengths);
+
+    let mut missing_keys = LinearGuard::new(
+        Vec::new(),
+        move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+    );
+    canonicalize(&mut bloom_guaranteed_missing);
+    if bloom_guaranteed_missing.len() > limits.max_digest_count {
+        return Err(DeltaSyncError::DigestLimitExceeded);
+    }
+    missing_keys
+        .try_extend_from_slice(bloom_guaranteed_missing.as_slice())
+        .map_err(|_| DeltaSyncError::Allocation)?;
+
+    let mut reconcile_rounds = 0u32;
+    let mut iblt_symbols_used = 0u32;
+
+    if !iblt_remote_candidates.is_empty() {
+        canonicalize(&mut iblt_remote_candidates);
+        // Scope local store keys through a RibbonFilter of remote candidates (0% FN, ~0.1% FP)
+        // so unrelated cached crates in `~/.blaze/store` cannot bloat the IBLT difference set!
+        let remote_ribbon = LinearGuard::new(
+            RibbonFilter::from_keys(iblt_remote_candidates.as_slice())?,
+            move |r: RibbonFilter| r.drop_with(alloc),
+        );
+        let mut scoped_local = LinearGuard::new(
+            Vec::new(),
+            move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+        );
+        for &k in local_store_index.local_keys {
+            if remote_ribbon.contains(&k) {
+                scoped_local
+                    .try_push(k)
+                    .map_err(|_| DeltaSyncError::Allocation)?;
+            }
+        }
+        canonicalize(&mut scoped_local);
+        drop(remote_ribbon);
+
+        let max_symbols = limits.max_iblt_symbols.min(MAX_IBLT_SYMBOLS);
+        let mut end = DEFAULT_INITIAL_IBLT_SYMBOLS.min(max_symbols);
+        if end == 0 || limits.max_reconcile_rounds == 0 {
+            return Err(DeltaSyncError::ReconcileBudgetExceeded);
+        }
+        let mut diff = LinearGuard::new(
+            RatelessSketch::from_keys(&[], 0, 0, remote_manifest.iblt_seed)?,
+            move |v: RatelessSketch| v.drop_with(alloc),
+        );
+        let mut start = 0u32;
+        let mut peeled = false;
+        for round in 1..=limits.max_reconcile_rounds {
+            reconcile_rounds = round;
+            iblt_symbols_used = end;
+            let local = LinearGuard::new(
+                RatelessSketch::from_keys(
+                    scoped_local.as_slice(),
+                    start,
+                    end - start,
+                    remote_manifest.iblt_seed,
+                )?,
+                move |v: RatelessSketch| v.drop_with(alloc),
+            );
+            let remote = LinearGuard::new(
+                RatelessSketch::from_keys(
+                    iblt_remote_candidates.as_slice(),
+                    start,
+                    end - start,
+                    remote_manifest.iblt_seed,
+                )?,
+                move |v: RatelessSketch| v.drop_with(alloc),
+            );
+            let tail = LinearGuard::new(
+                remote.subtract(&local)?,
+                move |v: RatelessSketch| v.drop_with(alloc),
+            );
+            diff.extend_from(&tail)?;
+            let outcome = LinearGuard::new(diff.peel()?, move |v: PeelOutcome| v.drop_with(alloc));
+            match &*outcome {
+                PeelOutcome::Complete { only_local: remote_only, only_remote: _ } => {
+                    if missing_keys.len().saturating_add(remote_only.len()) > limits.max_digest_count {
+                        return Err(DeltaSyncError::DigestLimitExceeded);
+                    }
+                    missing_keys
+                        .try_extend_from_slice(remote_only.as_slice())
+                        .map_err(|_| DeltaSyncError::Allocation)?;
+                    peeled = true;
+                    break;
+                }
+                PeelOutcome::NeedMore { next_symbol_count } => {
+                    start = end;
+                    end = (*next_symbol_count).min(max_symbols);
+                    if end <= start {
+                        break;
+                    }
+                }
+            }
+        }
+        if !peeled {
+            return Err(DeltaSyncError::ReconcileBudgetExceeded);
+        }
+    }
+
+    canonicalize(&mut missing_keys);
+    if missing_keys.len() > limits.max_digest_count {
+        return Err(DeltaSyncError::DigestLimitExceeded);
+    }
+    let mut missing_functions = LinearGuard::new(
+        Vec::try_with_capacity(missing_keys.len()).map_err(|_| DeltaSyncError::Allocation)?,
+        move |v: Vec<FunctionCodeRecordRef>| v.drop_with(alloc),
+    );
+    let mut accounted_keys = LinearGuard::new(
+        Vec::try_with_capacity(missing_keys.len()).map_err(|_| DeltaSyncError::Allocation)?,
+        move |v: Vec<[u8; 32]>| v.drop_with(alloc),
+    );
+    let mut delta_bytes = 0u64;
+    let mut reused_functions = 0u32;
+
+    for &entry in remote_manifest.functions {
+        if missing_keys.as_slice().binary_search(&entry.key).is_ok() {
+            missing_functions
+                .try_push(entry)
+                .map_err(|_| DeltaSyncError::Allocation)?;
+            if !accounted_keys.as_slice().contains(&entry.key) {
+                accounted_keys
+                    .try_push(entry.key)
+                    .map_err(|_| DeltaSyncError::Allocation)?;
+                delta_bytes = delta_bytes
+                    .checked_add(entry.wire_bytes)
+                    .ok_or(DeltaSyncError::InvalidLength)?;
+            }
+        } else {
+            reused_functions = reused_functions.saturating_add(1);
+        }
+    }
+
+    Ok(FunctionDeltaUpgradePlan {
+        namespace: remote_manifest.namespace,
+        require_signed_public: remote_manifest.require_signed_public,
+        limits,
+        full_segment_bytes,
+        delta_bytes,
+        reused_functions,
+        reconcile_rounds,
+        iblt_symbols_used,
+        missing_functions: LinearGuard::dismiss(missing_functions),
+    })
 }
 
 pub const RIBBON_MAGIC: [u8; 8] = *b"BLZRIB01";
@@ -1569,6 +2000,30 @@ impl DeltaSyncMachine {
         push(&mut self.pending_pulls[index], Queued { item: key.key, since_ms: now_ms })
     }
 
+    pub(crate) fn queue_confirmed_missing_keys(
+        &mut self,
+        namespace: RecordNamespace,
+        keys: &[[u8; 32]],
+        now_ms: u64,
+    ) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
+        if self.finished {
+            return Err(DeltaSyncError::BuildFinished);
+        }
+        self.validate_namespace(namespace)?;
+        for &raw_key in keys {
+            let key = NamespacedKey { namespace, key: raw_key };
+            if let Some(index) = self.awaiting_ribbon.as_slice().iter().position(|entry| entry.item == key) {
+                let queued = self.awaiting_ribbon.as_slice()[index];
+                self.append_pull(key, queued.since_ms)?;
+                self.awaiting_ribbon.remove_swap(index);
+                self.stats.sync_singleflight_coalesced += 1;
+            } else if !self.coalesce(key, DeltaSyncPlants::NONE) {
+                self.queue_pull(key, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
     fn queue_pull(&mut self, key: NamespacedKey, now_ms: u64) -> Result<(), DeltaSyncError> using alloc: Alloc<'_> {
         self.in_flight_pulls.try_reserve(1).map_err(|_| DeltaSyncError::Allocation)?;
         self.append_pull(key, now_ms)?;
@@ -2365,5 +2820,254 @@ mod tests {
     #[test]
     fn the_oracle_catches_delta_sync_skip_singleflight_dedup() {
         blaze_sim::control(Config::cases(256), "none", "dedup", "duplicate pull escaped single flight", control_case);
+    }
+
+    fn make_bzwc01_code_record(fn_id: u32, revision: u8, total_len: usize) -> Vec<u8>
+    using alloc: Alloc<'_> {
+        let mut frame = must(filled_vec(total_len, 0u8));
+        let slice = frame.as_mut_slice();
+        slice[..6].copy_from_slice(&BZWC01_MAGIC);
+        slice[6..8].copy_from_slice(&1u16.to_le_bytes());
+        slice[8] = 3; // PayloadKind::Aarch64Code
+        slice[9] = 0; // Method::Raw
+        let raw_len = u64::try_from(total_len - BZWC01_HEADER_BYTES).expect("raw len fits u64");
+        slice[16..24].copy_from_slice(&raw_len.to_le_bytes());
+        let seed = blaze_ids::b3::hash(&[
+            fn_id.to_le_bytes()[0],
+            fn_id.to_le_bytes()[1],
+            fn_id.to_le_bytes()[2],
+            fn_id.to_le_bytes()[3],
+            revision,
+        ]);
+        for (i, byte) in slice[BZWC01_HEADER_BYTES..].iter_mut().enumerate() {
+            *byte = seed[i % 32] ^ u8::try_from(i & 0xff).unwrap_or(0);
+        }
+        let body_digest = bzwc01_payload_digest(3, &slice[BZWC01_HEADER_BYTES..]);
+        slice[24..56].copy_from_slice(&body_digest);
+        frame
+    }
+
+    #[test]
+    fn function_delta_upgrade_1_edit_in_500_fn_5mb_app_transfers_under_1pct_and_fails_closed_on_tamper() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            const FN_COUNT: usize = 500;
+            const UNCHANGED_FN_BYTES: u64 = 10_000; // 500 * 10 KB ~= 5 MB full release segment
+            const CHANGED_FN_ID: u32 = 237;
+            const CHANGED_FN_BYTES: usize = 4_096; // ~4 KB single changed CodeRecord over BZWC01
+
+            let org_a = RecordNamespace::org_private("acme-corp").expect("org-a");
+            let org_b = RecordNamespace::org_private("other-org").expect("org-b");
+
+            // Build v1 local store (500 functions in PublicOss) and v2 remote manifest (only fn 237 edited).
+            let mut local_keys = must(Vec::try_with_capacity(FN_COUNT).map_err(|_| DeltaSyncError::Allocation));
+            let mut remote_manifest_fns =
+                must(Vec::try_with_capacity(FN_COUNT).map_err(|_| DeltaSyncError::Allocation));
+            for i in 0..FN_COUNT {
+                let fn_id = u32::try_from(i).expect("fn index fits u32");
+                let v1_key = numbered_key(fn_id);
+                must(local_keys.try_push(v1_key).map_err(|_| DeltaSyncError::Allocation));
+                if fn_id != CHANGED_FN_ID {
+                    must(
+                        remote_manifest_fns
+                            .try_push(FunctionCodeRecordRef {
+                                fn_id,
+                                key: v1_key,
+                                wire_bytes: UNCHANGED_FN_BYTES,
+                                namespace: PUBLIC,
+                            })
+                            .map_err(|_| DeltaSyncError::Allocation),
+                    );
+                }
+            }
+
+            let changed_bzwc01 = make_bzwc01_code_record(CHANGED_FN_ID, 2, CHANGED_FN_BYTES);
+            let changed_key = blaze_ids::b3::hash(changed_bzwc01.as_slice());
+            must(
+                remote_manifest_fns
+                    .try_push(FunctionCodeRecordRef {
+                        fn_id: CHANGED_FN_ID,
+                        key: changed_key,
+                        wire_bytes: u64::try_from(CHANGED_FN_BYTES).expect("changed bytes fits u64"),
+                        namespace: PUBLIC,
+                    })
+                    .map_err(|_| DeltaSyncError::Allocation),
+            );
+
+            // 1. Causal delta proof: 1-function edit in a 500-function (~5 MB) app transfers ONLY
+            //    that single ~4 KB BZWC01 CodeRecord (< 1% of full segment bytes) in 1 IBLT round!
+            let plan = must(plan_function_delta_upgrade(
+                LocalStoreIndex {
+                    namespace: PUBLIC,
+                    local_keys: local_keys.as_slice(),
+                    bloom_blocks: None,
+                },
+                RemoteReleaseManifest {
+                    namespace: PUBLIC,
+                    functions: remote_manifest_fns.as_slice(),
+                    iblt_seed: 42,
+                    require_signed_public: true,
+                },
+                DeltaSyncLimits::SHIPPED,
+            ));
+            assert!(plan.reconcile_rounds() == 1);
+            assert!(plan.reused_functions() == 499);
+            assert!(plan.missing_functions().len() == 1);
+            assert!(plan.missing_functions()[0].fn_id == CHANGED_FN_ID);
+            assert!(plan.missing_functions()[0].key == changed_key);
+            assert!(plan.delta_bytes() == u64::try_from(CHANGED_FN_BYTES).expect("u64"));
+            assert!(plan.full_segment_bytes() > 4_900_000);
+            assert!(plan.delta_bytes() * 100 < plan.full_segment_bytes());
+
+            // 2. Verify valid signed PublicOss BZWC01 delta payload passes.
+            let signing_key = Ed25519SigningKey::from_seed(&[19; 32]);
+            let public_key = *signing_key.public_key();
+            let signature = signing_key.sign_parts(&statement_signing_parts(
+                &PUBLIC,
+                &changed_key,
+                &u64::try_from(CHANGED_FN_BYTES).expect("u64").to_le_bytes(),
+            ));
+            let trust = RecordTrust::Ed25519Signed { public_key, signature };
+            let verified = must(plan.verify_delta_payload(
+                &changed_key,
+                changed_bzwc01.as_slice(),
+                trust,
+                &[public_key],
+            ));
+            assert!(verified.payload() == changed_bzwc01.as_slice());
+
+            // 3. Unsigned PublicOss delta payload MUST fail closed.
+            assert!(matches!(
+                plan.verify_delta_payload(
+                    &changed_key,
+                    changed_bzwc01.as_slice(),
+                    RecordTrust::Unsigned,
+                    &[public_key],
+                ),
+                Err(DeltaSyncError::UntrustedRecord)
+            ));
+
+            // 4. 1-bit tampered delta payload (in BZWC01 body AND header) MUST fail closed!
+            let mut tampered_body = must(copy_vec(changed_bzwc01.as_slice()));
+            tampered_body.as_mut_slice()[BZWC01_HEADER_BYTES + 17] ^= 0x01;
+            assert!(matches!(
+                plan.verify_delta_payload(
+                    &changed_key,
+                    tampered_body.as_slice(),
+                    trust,
+                    &[public_key],
+                ),
+                Err(DeltaSyncError::InvalidDigest | DeltaSyncError::RecordDigestMismatch)
+            ));
+            let mut tampered_magic = must(copy_vec(changed_bzwc01.as_slice()));
+            tampered_magic.as_mut_slice()[0] ^= 0x01;
+            assert!(matches!(
+                plan.verify_delta_payload(
+                    &changed_key,
+                    tampered_magic.as_slice(),
+                    trust,
+                    &[public_key],
+                ),
+                Err(DeltaSyncError::InvalidHeader)
+            ));
+            // Also verify OrgPrivate rejects RecordTrust::Unsigned fail-closed!
+
+            // 5. Strict PublicOss vs OrgPrivate tenant isolation: cross-tenant planning fails closed!
+            assert!(matches!(
+                plan_function_delta_upgrade(
+                    LocalStoreIndex {
+                        namespace: org_a,
+                        local_keys: local_keys.as_slice(),
+                        bloom_blocks: None,
+                    },
+                    RemoteReleaseManifest {
+                        namespace: PUBLIC,
+                        functions: remote_manifest_fns.as_slice(),
+                        iblt_seed: 42,
+                        require_signed_public: true,
+                    },
+                    DeltaSyncLimits::SHIPPED,
+                ),
+                Err(DeltaSyncError::InvalidNamespace)
+            ));
+
+            // Mixed-tenant manifest (PublicOss entry inside OrgPrivate manifest) fails closed!
+            assert!(matches!(
+                plan_function_delta_upgrade(
+                    LocalStoreIndex {
+                        namespace: org_a,
+                        local_keys: local_keys.as_slice(),
+                        bloom_blocks: None,
+                    },
+                    RemoteReleaseManifest {
+                        namespace: org_a,
+                        functions: remote_manifest_fns.as_slice(),
+                        iblt_seed: 42,
+                        require_signed_public: true,
+                    },
+                    DeltaSyncLimits::SHIPPED,
+                ),
+                Err(DeltaSyncError::InvalidNamespace)
+            ));
+
+            // OrgPrivate upgrade succeeds ONLY for its own org_id and rejects other orgs' auth!
+            let org_a_fn = [FunctionCodeRecordRef {
+                fn_id: CHANGED_FN_ID,
+                key: changed_key,
+                wire_bytes: u64::try_from(CHANGED_FN_BYTES).expect("u64"),
+                namespace: org_a,
+            }];
+            let org_plan = must(plan_function_delta_upgrade(
+                LocalStoreIndex {
+                    namespace: org_a,
+                    local_keys: &[],
+                    bloom_blocks: None,
+                },
+                RemoteReleaseManifest {
+                    namespace: org_a,
+                    functions: &org_a_fn,
+                    iblt_seed: 42,
+                    require_signed_public: true,
+                },
+                DeltaSyncLimits::SHIPPED,
+            ));
+            let RecordNamespace::OrgPrivate { org_id: org_a_id } = org_a else { panic!("org_a") };
+            let RecordNamespace::OrgPrivate { org_id: org_b_id } = org_b else { panic!("org_b") };
+            assert!(matches!(
+                org_plan.verify_delta_payload(
+                    &changed_key,
+                    changed_bzwc01.as_slice(),
+                    RecordTrust::OrgAuthenticatedBatch { org_id: org_b_id },
+                    &[],
+                ),
+                Err(DeltaSyncError::UntrustedRecord)
+            ));
+            assert!(matches!(
+                org_plan.verify_delta_payload(
+                    &changed_key,
+                    changed_bzwc01.as_slice(),
+                    RecordTrust::Unsigned,
+                    &[],
+                ),
+                Err(DeltaSyncError::UntrustedRecord)
+            ));
+            let org_verified = must(org_plan.verify_delta_payload(
+                &changed_key,
+                changed_bzwc01.as_slice(),
+                RecordTrust::OrgAuthenticatedBatch { org_id: org_a_id },
+                &[],
+            ));
+            assert!(org_verified.namespace() == org_a);
+
+            org_plan.free();
+            tampered_magic.drop_with(alloc);
+            tampered_body.drop_with(alloc);
+            plan.free();
+            changed_bzwc01.drop_with(alloc);
+            remote_manifest_fns.drop_with(alloc);
+            local_keys.drop_with(alloc);
+        }
+        counting.assert_empty();
     }
 }
