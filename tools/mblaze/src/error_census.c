@@ -31,7 +31,6 @@ typedef struct CensusOptions {
 
 typedef struct Crate {
     char *name;
-    char *dir;
     char *lib_path;
     char *pal_path;
     bool compiler_passed;
@@ -204,42 +203,6 @@ static bool parent_dir(char *path)
     return true;
 }
 
-static char *crate_dir(const char *lib_path)
-{
-    char *dir = strdup(lib_path);
-    char *fallback;
-    if (dir == NULL) return NULL;
-    (void)parent_dir(dir);
-    fallback = strdup(dir);
-    if (fallback == NULL) {
-        free(dir);
-        return NULL;
-    }
-    {
-        const char *last = strrchr(fallback, '/');
-        if (strcmp(last == NULL ? fallback : last + 1, "src") == 0) {
-            (void)parent_dir(fallback);
-        }
-    }
-    do {
-        char *manifest = join_path(dir, "Cargo.toml");
-        bool found;
-        if (manifest == NULL) {
-            free(dir);
-            free(fallback);
-            return NULL;
-        }
-        found = access(manifest, R_OK) == 0;
-        free(manifest);
-        if (found) {
-            free(fallback);
-            return dir;
-        }
-    } while (parent_dir(dir));
-    free(dir);
-    return fallback;
-}
-
 static char *find_repo_file(const char *start, bool is_file, const char *rel)
 {
     char *dir = strdup(start);
@@ -280,12 +243,11 @@ static char *current_dir(void)
 static void free_crate(Crate *crate)
 {
     free(crate->name);
-    free(crate->dir);
     free(crate->lib_path);
     free(crate->pal_path);
 }
 
-static bool add_crate(Census *census, const CensusOptions *opts, char *line)
+static bool add_crate(Census *census, char *line)
 {
     Crate crate = {0};
     const char *cursor = line;
@@ -305,9 +267,7 @@ static bool add_crate(Census *census, const CensusOptions *opts, char *line)
 
     crate.name = strdup(cursor);
     crate.lib_path = strdup(path);
-    /* Legacy graphs denote a bin-only root without a library path. */
-    crate.dir = strcmp(path, "<bin-only>") == 0 ? strdup(opts->workspace) : crate_dir(path);
-    if (crate.name == NULL || crate.lib_path == NULL || crate.dir == NULL) {
+    if (crate.name == NULL || crate.lib_path == NULL) {
         free_crate(&crate);
         return false;
     }
@@ -376,7 +336,7 @@ static bool discover(Census *census, const CensusOptions *opts)
         ok = false;
     } else {
         while (getline(&line, &cap, stream) >= 0) {
-            if (!add_crate(census, opts, line)) {
+            if (!add_crate(census, line)) {
                 (void)fprintf(stderr, "error census: invalid graph row or allocation failure near %.120s\n", line);
                 ok = false;
                 break;
@@ -713,7 +673,7 @@ static bool start_worker(Worker *worker, struct pollfd *poll_fd, const CensusOpt
 {
     const Crate *crate = &census->crates[crate_index];
     char max_errors[32];
-    char *args[14];
+    char *args[18];
     size_t argc = 0u;
     worker->crate_index = crate_index;
     worker->records = 0u;
@@ -723,7 +683,9 @@ static bool start_worker(Worker *worker, struct pollfd *poll_fd, const CensusOpt
     args[argc++] = "--lib";
     if (crate->pal_path == NULL) {
         args[argc++] = "--workspace";
-        args[argc++] = crate->dir;
+        args[argc++] = (char *)opts->workspace;
+        args[argc++] = "--workspace-pkg";
+        args[argc++] = crate->name;
     }
     args[argc++] = "--all-errors";
     args[argc++] = "--jsonl-errors";

@@ -3544,6 +3544,106 @@ bool mb_ws_resolve_graph(
     return true;
 }
 
+bool mb_ws_select_subgraph(
+    const MbWorkspaceGraph *graph,
+    const char *pkg_or_lib_name,
+    size_t *out_root_idx,
+    size_t *out_order,
+    size_t out_cap,
+    size_t *out_count,
+    MbWsError *err
+) {
+    size_t root_idx;
+    size_t i;
+    size_t reachable_count = 0u;
+    size_t order_count = 0u;
+    bool *reachable;
+    size_t *queue;
+    const char *path = NULL;
+
+    mb_ws_error_clear(err);
+    if (graph != NULL) {
+        path = graph->workspace.manifest_path;
+        if (path == NULL && graph->node_count > 0u && graph->nodes != NULL) {
+            path = graph->nodes[0].manifest.manifest_path;
+        }
+    }
+    if (!graph || !pkg_or_lib_name || !pkg_or_lib_name[0] || !out_root_idx || !out_order
+        || !out_count || out_cap < graph->topo_count
+        || (graph->node_count != 0u && !graph->nodes)
+        || (graph->topo_count != 0u && !graph->topo_order)) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "invalid subgraph selection arguments");
+        return false;
+    }
+
+    for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
+        const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
+        if (manifest->lib_name && strcmp(manifest->lib_name, pkg_or_lib_name) == 0) {
+            break;
+        }
+    }
+    if (root_idx == graph->node_count) {
+        for (root_idx = 0u; root_idx < graph->node_count; ++root_idx) {
+            const MbCrateManifest *manifest = &graph->nodes[root_idx].manifest;
+            if (manifest->name && strcmp(manifest->name, pkg_or_lib_name) == 0) {
+                break;
+            }
+        }
+    }
+    if (root_idx == graph->node_count) {
+        mb_ws_set_err(err, MB_WS_ERR_NOT_FOUND, path, 0u, "crate '%s' not found in workspace graph", pkg_or_lib_name);
+        return false;
+    }
+
+    reachable = (bool *)calloc(graph->node_count, sizeof(*reachable));
+    queue = (size_t *)calloc(graph->node_count, sizeof(*queue));
+    if (!reachable || !queue) {
+        mb_ws_set_err(err, MB_WS_ERR_OOM, path, 0u, "out of memory selecting crate '%s'", pkg_or_lib_name);
+        free(queue);
+        free(reachable);
+        return false;
+    }
+
+    reachable[root_idx] = true;
+    queue[reachable_count++] = root_idx;
+    for (i = 0u; i < reachable_count; ++i) {
+        const MbGraphNode *node = &graph->nodes[queue[i]];
+        size_t j;
+        for (j = 0u; j < node->dep_count; ++j) {
+            size_t dep_idx = node->dep_indices[j];
+            if (dep_idx >= graph->node_count) {
+                mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "dependency index out of range in workspace graph");
+                free(queue);
+                free(reachable);
+                return false;
+            }
+            if (!reachable[dep_idx]) {
+                reachable[dep_idx] = true;
+                queue[reachable_count++] = dep_idx;
+            }
+        }
+    }
+
+    for (i = 0u; i < graph->topo_count; ++i) {
+        size_t idx = graph->topo_order[i];
+        if (idx >= graph->node_count) {
+            mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "topological index out of range in workspace graph");
+            free(queue);
+            free(reachable);
+            return false;
+        }
+        if (reachable[idx]) {
+            out_order[order_count++] = idx;
+        }
+    }
+
+    free(queue);
+    free(reachable);
+    *out_root_idx = root_idx;
+    *out_count = order_count;
+    return true;
+}
+
 /* =========================================================================
  * Section 5: Cross-Crate Public Interface Table (.mbi format, O(1) lookup)
  * ========================================================================= */
