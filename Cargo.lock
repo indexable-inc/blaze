@@ -939,6 +939,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-frost"
+version = "0.0.0"
+dependencies = [
+ "blaze-ed25519",
+ "blaze-int",
+]
+
+[[package]]
 name = "blaze-git"
 version = "0.0.0"
 dependencies = [
