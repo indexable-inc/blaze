@@ -78,7 +78,6 @@ members = [
     "../crates/intern",
     "../crates/syntax",
     "../crates/syntax-tree",
-    "../site/v0.2/shaders",
     "../tools/astlog/cli",
     "../tools/astlog/core",
     "../tools/astlog/edit-applier",
@@ -341,7 +340,6 @@ blaze-trace = { path = "../crates/blaze-trace" }
 blaze-ui = { path = "../crates/blaze-ui" }
 blaze-unicode = { path = "../crates/blaze-unicode" }
 blaze-units = { path = "../crates/blaze-units" }
-blaze-v02-shaders = { path = "../site/v0.2/shaders" }
 blaze-vim = { path = "../crates/blaze-vim" }
 blaze-vt = { path = "../crates/blaze-vt" }
 block2 = "0.6.2"
