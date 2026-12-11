@@ -531,10 +531,16 @@ if [ -z "$NO_TOOLCHAIN" ]; then
     printf '[package]\nname = "hello"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n' > "$tmp/hello/Cargo.toml"
     printf 'fn main() { println!("hello"); }\n' > "$tmp/hello/src/main.rs"
     # In the background with a watchdog, since macOS has no timeout(1). A non-interactive shell
-    # starts background jobs ignoring SIGINT, so an interrupt has to stop the check itself.
-    (cd "$tmp/hello" && exec env BLAZE_HOME="$blaze_home" "$bin/blaze" check --color never) >"$tmp/check" 2>&1 &
+    # starts background jobs ignoring SIGINT, so an interrupt has to stop the check itself, along
+    # with the `blaze sysroot fetch` it may have started (pkill is missing from slim containers).
+    # stdin is /dev/null so nothing can read the rest of a script piped in from curl.
+    (cd "$tmp/hello" && exec env BLAZE_HOME="$blaze_home" "$bin/blaze" check --color never) </dev/null >"$tmp/check" 2>&1 &
     check_pid=$!
-    trap 'kill "$check_pid" 2>/dev/null; exit 130' INT TERM
+    stop_check() {
+        if command -v pkill >/dev/null 2>&1; then pkill -TERM -P "$check_pid" 2>/dev/null || true; fi
+        kill "$check_pid" 2>/dev/null || true
+    }
+    trap 'stop_check; exit 130' INT TERM
     waited=0
     while kill -0 "$check_pid" 2>/dev/null && [ "$waited" -lt "$check_limit" ]; do
         sleep 1
@@ -542,7 +548,7 @@ if [ -z "$NO_TOOLCHAIN" ]; then
     done
     check_timed_out=""
     if kill -0 "$check_pid" 2>/dev/null; then
-        kill "$check_pid" 2>/dev/null || true
+        stop_check
         check_timed_out=1
     fi
     if wait "$check_pid"; then check_status=0; else check_status=$?; fi
