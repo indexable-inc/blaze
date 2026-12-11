@@ -483,6 +483,10 @@ pub(crate) enum TierPlant {
     /// output passes [`Tiers::segment_most`], and a row at the cap is merged again (tests,
     /// `the_cap_oracle_catches_a_merge_past_the_cap`).
     PastCap,
+    /// Pre-fix policy that only split tiered merges at `self.cap` (4 GiB) rather than per-tier
+    /// `slice_cap(hi) = min(cap, 2 * tier_top(hi))`, causing a Tier-2 backlog of ~110 segments
+    /// (~33 MiB each) to plan one giant 3.64 GiB merge slice.
+    UnboundedSlice,
 }
 
 /// THE MERGE POLICY: size-tiered, with one invariant (rule 53).
@@ -640,6 +644,34 @@ impl Tiers {
         (tiers - 1 + 5).saturating_mul(written).saturating_add(tier_zero.saturating_mul(commits))
     }
 
+    /// The exclusive upper bound of `tier`: `B * G^(tier + 1)` (the floor of `tier + 1`).
+    /// For the highest open tier (`tier(cap) - 2`), this equals [`Tiers::closed_from`].
+    pub(crate) const fn tier_top(self, tier: usize) -> u64 {
+        let mut top = self.floor.saturating_mul(self.growth);
+        let mut i = 0;
+        while i < tier {
+            top = top.saturating_mul(self.growth);
+            i += 1;
+        }
+        top
+    }
+
+    /// Maximum output estimate for one tiered merge slice whose highest input tier is `hi`:
+    /// `min(cap, 2 * tier_top(hi))`. Because every open row in `0..=hi` has `len < tier_top(hi)`,
+    /// any two rows always fit (`n >= 2`), and any split rejecting the next row strictly exceeds
+    /// `tier_top(hi)` so every kept byte climbs at least one tier (preserving the `16 W`
+    /// amortization bound) while capping Tier-0..4 slices to `8M / 32M / 128M / 512M / 2G`
+    /// instead of merging multi-GB backlogs in one slice.
+    pub(crate) const fn slice_cap(self, hi: usize) -> u64 {
+        match self.plant {
+            TierPlant::PastCap => return u64::MAX,
+            TierPlant::UnboundedSlice => return self.cap,
+            TierPlant::None | TierPlant::RefusedPastSlice => {}
+        }
+        let two_top = self.tier_top(hi).saturating_mul(2);
+        if self.cap < two_top { self.cap } else { two_top }
+    }
+
     /// The merge that restores the invariant over `rows` (one namespace's, in the manifest's
     /// order), none when it holds: see [`Tiers`]. The list in `alloc`, the caller's.
     pub(crate) fn merge<A: Allocator>(self, rows: &[TierRow], alloc: A) -> TierMerge<A> {
@@ -647,6 +679,7 @@ impl Tiers {
         // A closed row is outside the merge and the counts ([`Tiers`], THE CAP); the planted
         // policy of before is blind to the cap.
         let blind = self.plant == TierPlant::PastCap;
+        let unbounded_slice = self.plant == TierPlant::UnboundedSlice;
         let open = move |it: &TierRow| it.mergeable && (blind || !self.closed(it.len));
         let mut count = [0usize; TIERS_MOST];
         for row in rows.iter().filter(|it| open(it)) {
@@ -654,23 +687,38 @@ impl Tiers {
         }
         let Some(over) = (0..TIERS_MOST).find(|&t| count[t] > self.most) else { return none(alloc) };
         // From the lowest FULL tier: a copy that drops much may land under `over`, in a tier
-        // that must then have room.
+        // that must then have room. Start `hi` at the lowest overfull tier `over` so a backlog
+        // in a lower tier drains in small bounded slices without pulling larger higher tiers
+        // into a single multi-GB merge.
         let lo = (0..=over).find(|&t| count[t] >= self.most).expect("the tier over is full");
-        let mut hi = (0..TIERS_MOST).rev().find(|&t| count[t] > self.most).expect("a tier is over");
+        let mut hi = if blind || unbounded_slice {
+            (0..TIERS_MOST).rev().find(|&t| count[t] > self.most).expect("a tier is over")
+        } else {
+            over
+        };
         let taken = |lo: usize, hi: usize| rows.iter().filter(move |it| open(it) && (lo..=hi).contains(&self.tier(it.len)));
         // The output, nothing dropped ([`Tiers::estimate`]).
         let out_of = |lo: usize, hi: usize| {
             let (bytes, n) = taken(lo, hi).fold((0u64, 0u64), |(bytes, n), it| (bytes.saturating_add(it.len), n + 1));
             Tiers::estimate(bytes, n)
         };
-        // The estimate is the most the output can be (a copy drops a pointer's older values and
-        // re-lays one index, never adds), so the output lands in a tier at or under the
-        // estimate's: every tier above `hi` up to it must have room, and the highest full one
-        // joins the merge (with every tier under it) until all have.
+        // Cascade upward into higher full tiers only when the enlarged selection still fits
+        // within that higher tier's `slice_cap`; otherwise finish `lo..=hi` cleanly in this
+        // bounded slice and let the next slice handle the higher tier (`more = true`).
         let mut out_len = out_of(lo, hi);
-        while let Some(full) = (hi + 1..=self.tier(out_len)).rev().find(|&t| count[t] + 1 > self.most) {
+        let mut slice_cap = self.slice_cap(hi);
+        while out_len <= slice_cap {
+            let Some(full) = (hi + 1..=self.tier(out_len)).rev().find(|&t| count[t] + 1 > self.most) else {
+                break;
+            };
+            let next_out = out_of(lo, full);
+            let next_cap = self.slice_cap(full);
+            if !blind && !unbounded_slice && next_out > next_cap {
+                break;
+            }
             hi = full;
-            out_len = out_of(lo, hi);
+            out_len = next_out;
+            slice_cap = next_cap;
         }
         let mut picked = Vec::new_in(alloc);
         picked.extend(rows.iter().enumerate().filter(|(_, it)| open(it) && (lo..=hi).contains(&self.tier(it.len))).map(|(i, _)| i));
@@ -678,21 +726,28 @@ impl Tiers {
             picked.clear();
             return TierMerge { rows: picked, out_len: 0, more: false };
         }
-        if !blind && out_len > self.cap {
-            // SPLIT ([`Tiers`], THE CAP): the planned rows oldest first, each taken while the
-            // estimate stays at most `C` (first fit); the rest is the next slice's. Every open
-            // row is under `C / G`, so the first two always fit and the split makes progress.
+        if !blind && out_len > slice_cap {
+            // Bounded split: restrict to rows of the overfull tier `hi` (already >= K + 1 rows
+            // when `!unbounded_slice`, or `lo..=hi` for the planted `UnboundedSlice` control) and
+            // take them oldest first while the estimate stays within `slice_cap = min(cap, 2 *
+            // tier_top(hi))`. Every row in tier `hi` is strictly under `tier_top(hi)` so at least
+            // two fit (`n >= 2`), `max_in_tier` of picked rows is guaranteed to equal `hi`, and
+            // either all `>= K + 1` rows of tier `hi` fit (output >= 5/4 * tier_top(hi)) or the
+            // first rejected row guarantees `split_out > tier_top(hi)` (every kept byte climbs).
             let (mut bytes, mut n) = (0u64, 0u64);
             picked.retain(|&i| {
+                if !unbounded_slice && self.tier(rows[i].len) != hi {
+                    return false;
+                }
                 let with = bytes.saturating_add(rows[i].len);
-                if Tiers::estimate(with, n + 1) > self.cap {
+                if Tiers::estimate(with, n + 1) > slice_cap {
                     return false;
                 }
                 bytes = with;
                 n += 1;
                 true
             });
-            debug_assert!(n >= 2, "two open rows always fit one segment");
+            debug_assert!(n >= 2, "two open rows always fit within slice_cap");
             return TierMerge { rows: picked, out_len: Tiers::estimate(bytes, n), more: true };
         }
         let mut after = count;
@@ -702,7 +757,7 @@ impl Tiers {
         if blind || !self.closed(out_len) {
             after[self.tier(out_len)] += 1;
         }
-        let more = after.iter().any(|&c| c > self.most);
+        let more = after.iter().any(|&c| c > self.most) || (hi + 1..=self.tier(out_len)).any(|t| count[t] >= self.most);
         TierMerge { rows: picked, out_len, more }
     }
 }
@@ -1421,6 +1476,10 @@ pub(crate) enum Plant {
     /// Planted bug: `Liveness::Reached` forces `prune = true` on `plan_tiered` merges and ignores
     /// `young` (`WINDOW = 16`) protection on brand-new 1-2 gen segments.
     ReachedIgnoresYoung,
+    /// Planted bug: pre-fix livelock where `Liveness::Reached` tiered merges run as
+    /// `SliceMode::Pruned` and `apply_slice` aborts lossless merges on concurrent `.touched` bumps,
+    /// preventing background GC from draining segment backlogs under concurrent foreground commits.
+    TieredMergePrunesAndAbortsOnTouch,
     /// Planted bug: allows `already_named` commits (and `named_copy` matches) to skip writing
     /// bytes and blindly push `seg.id` into `m.segments` under the flip lock even after
     /// concurrent compaction retired and unlinked `seg-<id>` from disk (`segment_resurrect_tests`
@@ -9879,14 +9938,27 @@ impl<A: Allocator + Clone> Plain<A> {
                 if foreign_roots {
                     return (it, false, merged);
                 }
-                let protect_young_merge = merged && !over_or_evict && self.plant() != Plant::ReachedIgnoresYoung;
-                let current = self.manifest.generation;
-                let prune = if protect_young_merge {
-                    it.iter().any(|seg| seg.generation.saturating_add(WINDOW) <= current && !self.leased(seg, now_ns))
-                } else {
-                    true
-                };
-                (it, prune, merged)
+                if merged {
+                    // Tiered merges consolidate segment count losslessly (`SliceMode::Lossless`) so
+                    // background compaction never aborts on concurrent foreground root updates or
+                    // segment `.touched` bumps (livelock prevention), while keeping young and leased
+                    // records intact. Dead bytes are reclaimed cleanly by sweep slices (`merged == false`).
+                    let prune = match self.plant() {
+                        Plant::ReachedIgnoresYoung => true,
+                        Plant::TieredMergePrunesAndAbortsOnTouch => {
+                            let protect_young_merge = !over_or_evict;
+                            let current = self.manifest.generation;
+                            if protect_young_merge {
+                                it.iter().any(|seg| seg.generation.saturating_add(WINDOW) <= current && !self.leased(seg, now_ns))
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false,
+                    };
+                    return (it, prune, true);
+                }
+                (it, true, false)
             }),
         };
         let (candidates, prune, merged) = match planned {
@@ -10319,7 +10391,7 @@ impl<A: Allocator + Clone> Plain<A> {
             }
             !pending.is_empty()
         };
-        let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, stats: &mut Sliced| -> bool {
+        let apply_slice = |m: &mut Manifest, seg: &mut Option<(Segment, FileName)>, candidates: &[u64], orphans: &[(u64, bool)], evict: Option<&EvictPlan<A>>, roots_conflict: bool, lossless: bool, stats: &mut Sliced| -> bool {
             let alloc = &self.alloc;
             // The copy's bytes may equal a named segment's (a merge of pointers keeps each
             // name's newest value alone, which can be one candidate's whole content or an
@@ -10389,17 +10461,23 @@ impl<A: Allocator + Clone> Plain<A> {
             };
             // Pre-index segment metadata in `O(S log S)` so candidate verification and filtering
             // avoid `O(C * S)` linear scans under the exclusive flip lock.
+            // For `SliceMode::Lossless` merges (`lossless == true`), every non-pointer record in
+            // every candidate is preserved intact in the merged copy, so a concurrent commit
+            // bumping `seg.touched` (reusing a cached record) does not invalidate the merge —
+            // only `(id, generation)` identity must match, and the merged segment inherits
+            // `max(candidate.touched)` below. Pruning slices (`lossless == false`) still require
+            // exact `(id, generation, touched)` equality so no concurrently reused record is dropped.
             let mut candidates_changed = false;
             if !roots_conflict && !evict_conflict && !candidates.is_empty() {
                 let mut own_meta: blaze_own::Vec<(u64, u64, u64), &A> = blaze_own::Vec::with_capacity_in(own_segments.len(), alloc);
                 for it in own_segments {
-                    own_meta.push((it.id, it.generation, it.touched));
+                    own_meta.push((it.id, it.generation, if lossless { 0 } else { it.touched }));
                 }
                 own_meta.sort_by_key(|&(id, _, _)| id);
                 let mut cur_local: blaze_own::Vec<(u64, u64, u64), &A> = blaze_own::Vec::with_capacity_in(m.segments.len(), alloc);
                 for it in &m.segments {
                     if it.local {
-                        cur_local.push((it.id, it.generation, it.touched));
+                        cur_local.push((it.id, it.generation, if lossless { 0 } else { it.touched }));
                     }
                 }
                 cur_local.sort_unstable();
@@ -10472,6 +10550,7 @@ impl<A: Allocator + Clone> Plain<A> {
             // would move after the copy's newer one and read as the newest.)
             let newest = m.segments.iter().rposition(|it| is_cand(it.id));
             let place = newest.map(|at| m.segments[..at].iter().filter(|it| it.published || !is_cand(it.id)).count());
+            let max_cand_touched = m.segments.iter().filter(|it| is_cand(it.id)).map(|it| it.touched).max().unwrap_or(0);
             // A published candidate stays named, as not here: a source has it.
             for it in m.segments.iter_mut().filter(|it| it.published && is_cand(it.id)) {
                 it.local = false;
@@ -10498,7 +10577,14 @@ impl<A: Allocator + Clone> Plain<A> {
                     }
                 }
                 seg.generation = leased_max.or(oldest).unwrap_or(generation);
+                seg.touched = seg.touched.max(max_cand_touched);
                 m.insert_segment(place.unwrap_or(0).min(m.segments.len()), *seg);
+            } else if let Some(copy_id) = copy {
+                for it in m.segments.iter_mut() {
+                    if it.id == copy_id {
+                        it.touched = it.touched.max(max_cand_touched);
+                    }
+                }
             }
             for id in candidates.iter().filter(|id| copy != Some(**id)) {
                 retire(m, *id, false);
@@ -10940,7 +11026,8 @@ impl<A: Allocator + Clone> Plain<A> {
                         } else {
                             false
                         };
-                        slice.stats.aborted = apply_slice(&mut m, &mut slice.seg, &slice.candidates, &slice.orphans, slice.evict.as_ref(), folded_base_roots_conflict || folded_revived_conflict, &mut slice.stats);
+                        let folded_lossless = matches!(slice.mode, SliceMode::Lossless) && self.plant() != Plant::TieredMergePrunesAndAbortsOnTouch;
+                        slice.stats.aborted = apply_slice(&mut m, &mut slice.seg, &slice.candidates, &slice.orphans, slice.evict.as_ref(), folded_base_roots_conflict || folded_revived_conflict, folded_lossless, &mut slice.stats);
                         if !slice.stats.aborted && self.plant() == Plant::UnlinkEarly {
                             let copy = slice.seg.as_ref().map(|(it, _)| it.id);
                             for id in slice.candidates.iter().copied().filter(|id| copy != Some(*id)) {
@@ -10999,7 +11086,8 @@ impl<A: Allocator + Clone> Plain<A> {
                 let roots_conflict = !skip_roots_check
                     && !candidates.is_empty()
                     && matches!(mode, SliceMode::Pruned { plan_now_ns } if roots_may_have_gained_reach(own_roots, &m.roots, *plan_now_ns, now_ns, &self.alloc));
-                aborted = apply_slice(&mut m, seg, candidates, orphans, evict.as_ref(), roots_conflict, stats);
+                let lossless = matches!(mode, SliceMode::Lossless) && self.plant() != Plant::TieredMergePrunesAndAbortsOnTouch;
+                aborted = apply_slice(&mut m, seg, candidates, orphans, evict.as_ref(), roots_conflict, lossless, stats);
             }
         }
         // What expired by the clock this flip passes in, or whose owning PID on this boot was
