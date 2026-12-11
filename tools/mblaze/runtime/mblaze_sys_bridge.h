@@ -66,7 +66,9 @@ const char *mb_sys_err_str(MbSysErr err);
  * 1. Virtual memory (blaze-mem / blaze-sys::posix::io::mem)
  * ------------------------------------------------------------------------- */
 
+#ifndef MBLAZE_SYS_PAL_H
 size_t mb_sys_page_size(void);
+#endif
 void *mb_sys_vm_reserve(size_t bytes, MbSysErr *err_out);
 bool mb_sys_vm_commit(void *ptr, size_t bytes, MbSysErr *err_out);
 bool mb_sys_vm_decommit(void *ptr, size_t bytes, MbSysErr *err_out);
