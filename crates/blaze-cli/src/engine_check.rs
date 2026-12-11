@@ -8007,7 +8007,7 @@ fn checking<'f, 's: 'f>(
                 if row.phase.stage == Stage::Scripts {
                     if name.kind == Kind::Script {
                         let script = stored.as_ref().ok_or(EngineCheckError::MissingIndexedRow { name })?
-                            .planner_row(name, alloc).map_err(crate::engine_answer::page_error)?
+                            .row(name, alloc).map_err(crate::engine_answer::page_error)?
                             .ok_or(EngineCheckError::MissingIndexedRow { name })?;
                         scripts.restore(name, made, &script, start.owed_tasks.contains_key(&name), frame);
                     } else {
@@ -8020,33 +8020,55 @@ fn checking<'f, 's: 'f>(
             }
             Ok(())
         })?;
-        // When widening from `OwnScoped` to `Whole`, if any member unit's `CrateScope` was
-        // preserved in `OwnScoped` without its `ImplBucket` (from `preserve_standing_sibling_names`
-        // during a prior scoped run), wake any `Signature` task whose stored reads touch that
-        // preserved-only `CrateScope` so `Whole` is guaranteed to freeze that unit's heads too.
-        if own_scoped
+        // Whenever any active member unit in today's scope lacked an `ImplBucket` in the adopted
+        // stored base `last` (for example after `preserve_standing_sibling_names` kept a sibling
+        // `lib`/`test` unit's `CrateScope` alive without its `ImplBucket`, or when widening from
+        // `blaze test -p <other>` / `blaze test -p <crate> --lib` to `blaze test -p <crate>` or
+        // `Whole`), wake every standing `Signature` task reachable by that unit (via `bodies.reach`
+        // or its stored row's reads read directly from its page — NEVER `planner_row`, which only
+        // covers planner kinds and silently returned `None` for `Kind::Signature` under
+        // `Headers::Current`!). Steady-state warm checks have empty `missing_scopes` and pay O(0)
+        // page reads.
+        #[cfg(test)]
+        let skip_missing_head_units_wakeup = SKIP_MISSING_HEAD_UNITS_WAKEUP.with(core::cell::Cell::get);
+        #[cfg(not(test))]
+        let skip_missing_head_units_wakeup = false;
+        if !skip_missing_head_units_wakeup
             && let (Some(last), Some(stage)) = (stored.as_ref(), names.as_ref())
             && let Some(world) = stage.names.as_ref()
         {
             own_frame(|| -> Result<(), CliError> {
                 let list = world.list();
-                let mut preserved_only: SVec<'_, Name> = SVec::new_in(alloc);
+                let reach = bodies.reach();
+                let mut missing_scopes: SVec<'_, Name> = SVec::new_in(alloc);
+                let mut missing_ranks: SVec<'_, u32> = SVec::new_in(alloc);
                 for at in 0..blaze_world::crate_list::CrateGraph::len(list) {
-                    if list.member(at) && blaze_world::check_scope::has_check_scope(list, at) {
+                    if list.member(at)
+                        && scoped.is_none_or(|s| s.allows(at))
+                        && blaze_world::check_scope::has_check_scope(list, at)
+                    {
                         let scope_name = blaze_drive::key::crate_scope_name(&list.key(at));
                         let tables_name = blaze_ladder::front2::buckets::impl_tables_name(list.key(at));
-                        if last.header(scope_name).map_err(crate::engine_answer::page_error)?.is_some()
-                            && last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none()
-                        {
-                            preserved_only.push(scope_name);
+                        if last.header(tables_name).map_err(crate::engine_answer::page_error)?.is_none_or(|h| h.facts.failed) {
+                            missing_scopes.push(scope_name);
+                            if let Some(rank) = reach.and_then(|r| r.rank_of(scope_name)) {
+                                missing_ranks.push(rank);
+                            }
                         }
                     }
                 }
-                if !preserved_only.is_empty() {
-                    preserved_only.sort_unstable();
+                if !missing_scopes.is_empty() {
+                    missing_scopes.sort_unstable();
+                    missing_ranks.sort_unstable();
                     for task in planned.iter().filter(|one| one.name.kind == Kind::Signature) {
-                        if let Some(row) = last.planner_row(task.name, alloc).map_err(crate::engine_answer::page_error)?
-                            && row.reads.iter().any(|(cell, _)| preserved_only.binary_search(&cell.of).is_ok())
+                        if last.header(task.name).map_err(crate::engine_answer::page_error)?.is_none() {
+                            continue;
+                        }
+                        let reached_by_missing = reach.is_some_and(|r| {
+                            r.ranks(task.file).iter().any(|&(_, rank)| missing_ranks.binary_search(&rank).is_ok())
+                        });
+                        if reached_by_missing
+                            || last.row_reads_any_of(task.name, &missing_scopes).map_err(crate::engine_answer::page_error)?
                         {
                             start.owed_tasks.insert(task.name, *task);
                         }
@@ -14890,7 +14912,7 @@ fn ready_pre_heads<'f, 'r, 'm>(
         let mut wave_moved: SVec<'r, crate::engine_ready_edit::Moved> = SVec::new_in(alloc);
         for done in head_buf.done.drain(..) {
             let owed = head_buf.owed.contains(&done.name);
-            let old_row = stored.planner_row(done.name, alloc).map_err(crate::engine_answer::page_error)?;
+            let old_row = stored.row(done.name, alloc).map_err(crate::engine_answer::page_error)?;
             match old_row.as_ref() {
                 Some(old) => crate::engine_ready_edit::moved_cells(done.name, old.defines.iter().copied(), &done.defines, &mut wave_moved),
                 None => crate::engine_ready_edit::moved_cells(done.name, core::iter::empty(), &done.defines, &mut wave_moved),
@@ -16275,6 +16297,19 @@ std::thread_local! {
     static PLAN_DELAY_BEFORE_LAYOUT: core::cell::Cell<Option<core::time::Duration>> = const { core::cell::Cell::new(None) };
     static SKIP_MAP_ALL_BEFORE_SWEEP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
     static SWEEP_DELAY_BEFORE_FOLLOW: core::cell::Cell<Option<core::time::Duration>> = const { core::cell::Cell::new(None) };
+    static SKIP_MISSING_HEAD_UNITS_WAKEUP: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn with_skip_missing_head_units_wakeup<R>(run: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SKIP_MISSING_HEAD_UNITS_WAKEUP.set(self.0);
+        }
+    }
+    let _restore = Restore(SKIP_MISSING_HEAD_UNITS_WAKEUP.replace(true));
+    run()
 }
 
 /// Plant the pre-fix bug where `checking` skips `Store::map_all` past the certificate fast paths
@@ -16571,7 +16606,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
 
     for &name in stored.root.units.iter() {
         units_read = units_read.saturating_add(1);
-        let Some(row) = stored.planner_row(name, request).map_err(crate::engine_answer::page_error)? else {
+        let Some(row) = stored.row(name, request).map_err(crate::engine_answer::page_error)? else {
             return Err(EngineCheckError::MissingIndexedRow { name }.into());
         };
         if row.failed || row.phase.stage != Stage::Units {
@@ -16861,7 +16896,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
             return Ok(None);
         };
         units_read = units_read.saturating_add(1);
-        let row = stored.planner_row(*name, request).map_err(crate::engine_answer::page_error)?;
+        let row = stored.row(*name, request).map_err(crate::engine_answer::page_error)?;
         if row.is_none() && stored.root.units.contains(name) {
             return Err(EngineCheckError::MissingIndexedRow { name: *name }.into());
         }
@@ -16875,7 +16910,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
     }
     let graph_name = Name::unit_graph();
     units_read = units_read.saturating_add(1);
-    let graph_row = stored.planner_row(graph_name, request).map_err(crate::engine_answer::page_error)?;
+    let graph_row = stored.row(graph_name, request).map_err(crate::engine_answer::page_error)?;
     if graph_row.is_none() && stored.root.units.contains(&graph_name) {
         return Err(EngineCheckError::MissingIndexedRow { name: graph_name }.into());
     }
@@ -16902,7 +16937,7 @@ fn try_read_back_units_without_graph<'f, 's, 'r, 'q>(
     let mut fetches: Vec<(Name, blaze_ids::ContentId), &Frame> = Vec::with_capacity_in(stored_fetches.len(), frame);
     for fetch in stored_fetches.iter() {
         units_read = units_read.saturating_add(1);
-        let Some(row) = stored.planner_row(*fetch, request).map_err(crate::engine_answer::page_error)? else {
+        let Some(row) = stored.row(*fetch, request).map_err(crate::engine_answer::page_error)? else {
             return Err(EngineCheckError::MissingIndexedRow { name: *fetch }.into());
         };
         if row.failed || row.phase.stage != Stage::Units || row.key != tools.key(*fetch, &fetch.subject) {
@@ -17578,7 +17613,7 @@ impl<'a> crate::engine_units::StoredUnits<'a> for AnswerUnits<'_, '_, 'a> {
 
     fn row(&self, name: Name) -> Result<Option<blaze_engine::Row<'a>>, CliError> {
         let Some(stored) = self.stored else { return Ok(None) };
-        let row = stored.planner_row(name, self.alloc).map_err(crate::engine_answer::page_error)?;
+        let row = stored.row(name, self.alloc).map_err(crate::engine_answer::page_error)?;
         // A row the answer's directory lists and its headers do not hold is a damaged answer
         // (rule 3), as the eager read refused it.
         if row.is_none() && stored.root.units.contains(&name) {
@@ -19911,6 +19946,124 @@ fn main() {
         assert!(
             real_unused_errs > 0,
             "CheckScope::Whole must still deny a genuinely unused dev-dependency"
+        );
+    }
+
+    /// Regression + Rule-23 planted-bug control for workspace `blaze test -p <crate>` (without
+    /// `--lib`) lib-vs-test head-freeze collision (`head was frozen by its head task under unit(s)`):
+    ///
+    /// - Workspace has `dep` (`lib` + `#[cfg(test)]` unit tests) and `app` depending on `dep`.
+    /// - Direction 1: `blaze test -p dep --lib` -> `blaze test -p app` (preserves `dep(test)`'s
+    ///   `CrateScope` without `ImplBucket`, freezes `dep/src/lib.rs` under `dep(lib)` only) ->
+    ///   `blaze test -p dep` without `--lib` (adopts `app`'s `OwnScoped` base; must wake
+    ///   `Signature(dep/src/lib.rs)` to freeze BOTH `dep(lib)` and `dep(test)`).
+    /// - Direction 2: `blaze test -p app` -> `blaze test -p dep --lib` (preserves `dep(lib)`'s
+    ///   `CrateScope` without `ImplBucket`, freezes `dep/src/lib.rs` under `dep(test)` only) ->
+    ///   `blaze test -p dep` without `--lib` (must wake `Signature(dep/src/lib.rs)` to freeze BOTH).
+    /// - Planted-bug control (`with_skip_missing_head_units_wakeup`): reproduces the pre-fix dead
+    ///   `planner_row` no-op and verifies it fails with `"was frozen by its head task under unit(s)"`.
+    #[test]
+    fn scoped_test_without_lib_wakes_signatures_for_preserved_sibling_units() {
+        let seed_two_crates = |io: &Io, dir: &str| {
+            write_file_in(io, dir, "Cargo.toml", "[workspace]\nmembers = [\"dep\", \"app\"]\nresolver = \"2\"\n");
+            write_file_in(
+                io,
+                dir,
+                "Cargo.lock",
+                "version = 4\n\n[[package]]\nname = \"dep\"\nversion = \"0.1.0\"\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"dep\"]\n",
+            );
+            write_file_in(io, dir, "dep/Cargo.toml", "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+            write_file_in(
+                io,
+                dir,
+                "dep/src/lib.rs",
+                "pub fn helper() -> u32 {\n    7\n}\n\npub fn lib_caller() -> u32 {\n    helper() + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit_calls_helper() {\n        let _ = super::helper();\n    }\n}\n",
+            );
+            write_file_in(
+                io,
+                dir,
+                "app/Cargo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndep = { path = \"../dep\" }\n",
+            );
+            write_file_in(
+                io,
+                dir,
+                "app/src/lib.rs",
+                "pub fn use_dep() -> u32 {\n    dep::helper() + 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn app_calls_dep() {\n        let _ = dep::helper();\n    }\n}\n",
+            );
+        };
+
+        let dep_lib_only = CheckScope::Test {
+            packages: &["dep"],
+            bin: None,
+            bin_roots: &["dep/src/lib.rs"],
+        };
+        let app_scope = CheckScope::Test {
+            packages: &["app"],
+            bin: None,
+            bin_roots: &[],
+        };
+        let dep_all = CheckScope::Test {
+            packages: &["dep"],
+            bin: None,
+            bin_roots: &[],
+        };
+
+        // Direction 1: `dep --lib` -> `app` -> `dep` (without `--lib`).
+        let io1 = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let tc1 = install_test_shelf(&io1);
+        seed_two_crates(&io1, "ws");
+        let (e1, c1) = run_check_in(&io1, "ws", tc1, dep_lib_only, false, None);
+        assert_eq!((e1, c1.failures, c1.seeds.bodies.refused), (0, 0, 0), "dep --lib must pass: {:?}", c1.bodies.0);
+        let (e2, c2) = run_check_in(&io1, "ws", tc1, app_scope, false, None);
+        assert_eq!((e2, c2.failures, c2.seeds.bodies.refused), (0, 0, 0), "app test must pass: {:?}", c2.bodies.0);
+        let (e3, c3) = run_check_in(&io1, "ws", tc1, dep_all, false, None);
+        assert_eq!(
+            (e3, c3.failures, c3.seeds.bodies.refused),
+            (0, 0, 0),
+            "dep without --lib after dep --lib -> app must freeze BOTH lib & test units with zero refusals: {:?}",
+            c3.bodies.0,
+        );
+        assert!(c3.bodies.0.is_empty(), "zero head-freeze refusals expected: {:?}", c3.bodies.0);
+
+        // Direction 2: `app` -> `dep --lib` -> `dep` (without `--lib`).
+        let io2 = Io::simulated(SimWorld::new(92, Limits::USUAL));
+        let tc2 = install_test_shelf(&io2);
+        seed_two_crates(&io2, "ws");
+        let (r1, rc1) = run_check_in(&io2, "ws", tc2, app_scope, false, None);
+        assert_eq!((r1, rc1.failures, rc1.seeds.bodies.refused), (0, 0, 0), "app test must pass: {:?}", rc1.bodies.0);
+        let (r2, rc2) = run_check_in(&io2, "ws", tc2, dep_lib_only, false, None);
+        assert_eq!((r2, rc2.failures, rc2.seeds.bodies.refused), (0, 0, 0), "dep --lib must pass: {:?}", rc2.bodies.0);
+        let (r3, rc3) = run_check_in(&io2, "ws", tc2, dep_all, false, None);
+        assert_eq!(
+            (r3, rc3.failures, rc3.seeds.bodies.refused),
+            (0, 0, 0),
+            "dep without --lib after app -> dep --lib must freeze BOTH lib & test units with zero refusals: {:?}",
+            rc3.bodies.0,
+        );
+        assert!(rc3.bodies.0.is_empty(), "zero head-freeze refusals expected: {:?}", rc3.bodies.0);
+
+        // Planted-bug control (Rule 23): skipping the missing-head-units wakeup reproduces the
+        // exact pre-fix `"was frozen by its head task under unit(s)"` collision on `dep` without `--lib`.
+        let io_plant = Io::simulated(SimWorld::new(91, Limits::USUAL));
+        let tc_plant = install_test_shelf(&io_plant);
+        seed_two_crates(&io_plant, "ws");
+        let (pe1, pc1) = run_check_in(&io_plant, "ws", tc_plant, dep_lib_only, false, None);
+        assert_eq!((pe1, pc1.failures), (0, 0));
+        let (pe2, pc2) = run_check_in(&io_plant, "ws", tc_plant, app_scope, false, None);
+        assert_eq!((pe2, pc2.failures), (0, 0));
+        let (_pe3, pc3) = with_skip_missing_head_units_wakeup(|| {
+            run_check_in(&io_plant, "ws", tc_plant, dep_all, false, None)
+        });
+        assert!(
+            pc3.seeds.bodies.refused > 0
+                && pc3.bodies.0.iter().any(|note| {
+                    note.contains("was frozen by its head task under unit(s)")
+                        && note.contains("requested defining unit")
+                }),
+            "planted control must reproduce the exact head-freeze unit collision; got refused={}, notes={:?}",
+            pc3.seeds.bodies.refused,
+            pc3.bodies.0,
         );
     }
 
