@@ -9,11 +9,17 @@
 #![no_std]
 
 use core::fmt;
-use core::ptr::NonNull;
 
 extern "C" {
     fn mb_sys_page_size() -> usize;
-    fn mb_sys_mmap(len: usize, prot_bits: u32, flags_bits: u32, err_out: *mut i32) -> *mut u8;
+    fn mb_sys_mmap_at(
+        addr: *mut u8, len: usize, prot_bits: u32, flags_bits: u32,
+        fd: i32, offset: i64, err_out: *mut i32,
+    ) -> *mut u8;
+    fn mb_sys_errno() -> i32;
+    fn mb_sys_open_ro(path: *const u8, path_len: usize, err_out: *mut i32) -> i32;
+    fn mb_sys_read_fd(fd: i32, buf: *mut u8, len: usize, err_out: *mut i32) -> isize;
+    fn mb_sys_close_fd(fd: i32) -> i32;
     fn mb_sys_munmap(addr: *mut u8, len: usize) -> i32;
     fn mb_sys_mprotect(addr: *mut u8, len: usize, prot_bits: u32) -> i32;
     fn mb_sys_madvise(addr: *mut u8, len: usize, advice_code: u32) -> i32;
@@ -21,6 +27,13 @@ extern "C" {
     fn mb_sys_sched_yield() -> i32;
     fn mb_sys_uname_copy(sysname_out: *mut i8, sys_cap: usize, release_out: *mut i8, rel_cap: usize) -> i32;
     fn mb_sys_abort() -> !;
+}
+
+// These accessors use mblaze's C99 Duration representation.
+#[allow(improper_ctypes, non_snake_case)]
+extern "C" {
+    fn MbDuration__as_secs(d: core::time::Duration) -> u64;
+    fn MbDuration__subsec_nanos(d: core::time::Duration) -> u32;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -41,6 +54,7 @@ pub enum Errno {
     Inval,
     Pipe,
     NoSys,
+    TimedOut,
     Other(u16),
 }
 
@@ -63,6 +77,7 @@ impl Errno {
             22 => Errno::Inval,
             32 => Errno::Pipe,
             38 | 78 => Errno::NoSys,
+            60 | 110 => Errno::TimedOut,
             other => Errno::Other(other as u16),
         }
     }
@@ -85,6 +100,7 @@ impl Errno {
             Errno::Inval => 22,
             Errno::Pipe => 32,
             Errno::NoSys => 38,
+            Errno::TimedOut => 110,
             Errno::Other(v) => v,
         }
     }
@@ -107,6 +123,7 @@ impl Errno {
             Errno::Inval => "EINVAL",
             Errno::Pipe => "EPIPE",
             Errno::NoSys => "ENOSYS",
+            Errno::TimedOut => "ETIMEDOUT",
             Errno::Other(_) => "EOTHER",
         }
     }
@@ -122,11 +139,15 @@ impl fmt::Display for Errno {
 pub struct Fd(pub i32);
 
 impl Fd {
+    pub const fn new(raw: i32) -> Fd {
+        Fd(raw)
+    }
+
     pub const fn raw(self) -> i32 {
         self.0
     }
     pub const fn from_raw(raw: i32) -> Fd {
-        Fd(raw)
+        Fd::new(raw)
     }
 }
 
@@ -134,6 +155,16 @@ impl Fd {
 pub struct Timespec {
     pub sec: i64,
     pub nsec: i64,
+}
+
+impl Timespec {
+    pub fn from_duration(d: core::time::Duration) -> Timespec {
+        // SAFETY: mblaze lowers Duration and both accessors to the same C99 ABI.
+        let secs = unsafe { MbDuration__as_secs(d) };
+        let sec = if secs > i64::MAX as u64 { i64::MAX } else { secs as i64 };
+        let nsec = unsafe { MbDuration__subsec_nanos(d) } as i64;
+        Timespec { sec, nsec }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +205,10 @@ pub mod facts {
     }
 
     impl Aux {
+        pub fn from_proc() -> Result<Aux, AuxError> {
+            Self::from_system()
+        }
+
         pub fn from_system() -> Result<Aux, AuxError> {
             let p = unsafe { mb_sys_page_size() };
             if p == 0 || !p.is_power_of_two() {
@@ -193,8 +228,9 @@ pub mod posix {
         use core::ops::BitOr;
         use core::ptr::NonNull;
         use super::super::{
-            Errno, Fd, Path, Timespec, mb_sys_clock_gettime, mb_sys_madvise, mb_sys_mmap,
-            mb_sys_mprotect, mb_sys_munmap,
+            Errno, Fd, Path, Timespec, mb_sys_clock_gettime, mb_sys_close_fd,
+            mb_sys_madvise, mb_sys_mmap_at, mb_sys_mprotect, mb_sys_munmap,
+            mb_sys_open_ro, mb_sys_read_fd,
         };
 
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -284,16 +320,39 @@ pub mod posix {
 
         pub struct OwnedFd(pub Fd);
 
+        impl OwnedFd {
+            pub const fn as_fd(&self) -> Fd {
+                self.0
+            }
+        }
+
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                // Closing again after an error could close a recycled descriptor.
+                let _ = unsafe { mb_sys_close_fd(self.0.raw()) };
+            }
+        }
+
         pub unsafe fn mmap(
-            _addr: Option<NonNull<u8>>,
+            addr: Option<NonNull<u8>>,
             len: usize,
             prot: Prot,
             flags: MapFlags,
-            _fd: Option<Fd>,
-            _offset: i64,
+            fd: Option<Fd>,
+            offset: i64,
         ) -> Result<NonNull<u8>, Errno> {
             let mut err: i32 = 0;
-            let p = mb_sys_mmap(len, prot.0, flags.0, &mut err as *mut i32);
+            let raw_addr = match addr {
+                Some(addr) => addr.as_ptr(),
+                None => core::ptr::null_mut(),
+            };
+            let raw_fd = match fd {
+                Some(fd) => fd.raw(),
+                None => -1,
+            };
+            let p = unsafe {
+                mb_sys_mmap_at(raw_addr, len, prot.0, flags.0, raw_fd, offset, &mut err as *mut i32)
+            };
             match NonNull::new(p) {
                 Some(nn) => Ok(nn),
                 None => Err(Errno::from_raw(if err != 0 { err } else { 12 })),
@@ -322,12 +381,26 @@ pub mod posix {
             if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
         }
 
-        pub fn open(_path: Path<'_>, _flags: OpenFlags, _mode: u32) -> Result<OwnedFd, Errno> {
-            Err(Errno::NoSys)
+        pub fn open(path: Path<'_>, flags: OpenFlags, _mode: u32) -> Result<OwnedFd, Errno> {
+            if flags.0 & !OpenFlags::CLOSE_ON_EXEC.0 != 0 {
+                return Err(Errno::Inval);
+            }
+            let bytes = path.as_bytes();
+            let mut err = 0;
+            // SAFETY: the path slice and error slot are live during the call.
+            let raw = unsafe {
+                mb_sys_open_ro(bytes.as_ptr() as *const u8, bytes.len(), &mut err as *mut i32)
+            };
+            if raw < 0 { Err(Errno::from_raw(err)) } else { Ok(OwnedFd(Fd::new(raw))) }
         }
 
-        pub fn read(_fd: Fd, _buf: &mut [u8]) -> Result<usize, Errno> {
-            Err(Errno::NoSys)
+        pub fn read(fd: Fd, buf: &mut [u8]) -> Result<usize, Errno> {
+            let mut err = 0;
+            // SAFETY: the buffer is writable for its length and the error slot is live.
+            let count = unsafe {
+                mb_sys_read_fd(fd.raw(), buf.as_mut_ptr(), buf.len(), &mut err as *mut i32)
+            };
+            if count < 0 { Err(Errno::from_raw(err)) } else { Ok(count as usize) }
         }
     }
 
@@ -341,7 +414,12 @@ pub mod posix {
     }
 
     pub mod signal {
-        use super::super::mb_sys_abort;
+        use super::super::{Errno, mb_sys_abort, mb_sys_errno};
+
+        pub fn errno() -> Errno {
+            // SAFETY: the PAL reads errno for the calling thread.
+            Errno::from_raw(unsafe { mb_sys_errno() })
+        }
 
         pub fn abort() -> ! {
             unsafe { mb_sys_abort() }
@@ -376,6 +454,21 @@ pub mod posix {
 
 pub mod macos {
     use super::Errno;
+
+    #[cfg(target_os = "macos")]
+    pub mod cold {
+        use core::ffi::c_void;
+
+        extern "C" {
+            pub fn mach_absolute_time() -> u64;
+            pub fn os_sync_wait_on_address(addr: *mut c_void, value: u64, size: usize, flags: u32) -> i32;
+            pub fn os_sync_wait_on_address_with_deadline(
+                addr: *mut c_void, value: u64, size: usize, flags: u32, clockid: u32, deadline: u64,
+            ) -> i32;
+            pub fn os_sync_wake_by_address_any(addr: *mut c_void, size: usize, flags: u32) -> i32;
+            pub fn os_sync_wake_by_address_all(addr: *mut c_void, size: usize, flags: u32) -> i32;
+        }
+    }
 
     #[derive(Clone, Copy, Debug)]
     pub struct ThreadCounts {
@@ -420,5 +513,73 @@ pub mod macos {
 
     pub fn process_usage() -> Result<(Rusage, RusageInfoV4), Errno> {
         Err(Errno::NoSys)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub mod macos_proc {
+    use super::Errno;
+
+    extern "C" {
+        fn mb_sys_mach_timebase(numer_out: *mut u32, denom_out: *mut u32) -> i32;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct Timebase {
+        pub numer: u32,
+        pub denom: u32,
+    }
+
+    pub fn mach_timebase() -> Result<Timebase, Errno> {
+        let mut numer = 0;
+        let mut denom = 0;
+        // SAFETY: both output slots are live and writable.
+        let rc = unsafe { mb_sys_mach_timebase(&mut numer as *mut u32, &mut denom as *mut u32) };
+        if rc != 0 {
+            return Err(Errno::from_raw(rc));
+        }
+        Ok(Timebase { numer, denom })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use core::sync::atomic::AtomicU32;
+    use super::{Errno, Timespec};
+
+    pub use super::posix::io::{ClockId, clock_gettime};
+
+    extern "C" {
+        fn mb_sys_futex_wait_bitset(
+            word: *const u32, expected: u32, sec: *const i64, nsec: *const i64, bitset: u32,
+        ) -> i32;
+        fn mb_sys_futex_wake(word: *const u32, most: u32, count_out: *mut u32) -> i32;
+    }
+
+    pub const FUTEX_ANY: u32 = u32::MAX;
+
+    pub fn futex_wait_bitset(
+        word: &AtomicU32, expected: u32, at: Option<Timespec>, bitset: u32,
+    ) -> Result<(), Errno> {
+        let mut sec = core::ptr::null();
+        let mut nsec = core::ptr::null();
+        if let Some(ref deadline) = at {
+            sec = &deadline.sec;
+            nsec = &deadline.nsec;
+        }
+        // SAFETY: the atomic and optional deadline stay live during the call.
+        let rc = unsafe {
+            mb_sys_futex_wait_bitset(word.as_ptr() as *const u32, expected, sec, nsec, bitset)
+        };
+        if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(()) }
+    }
+
+    pub fn futex_wake(word: &AtomicU32, most: u32) -> Result<u32, Errno> {
+        let mut count = 0;
+        // SAFETY: the atomic names a live word and the output slot is writable.
+        let rc = unsafe {
+            mb_sys_futex_wake(word.as_ptr() as *const u32, most, &mut count as *mut u32)
+        };
+        if rc != 0 { Err(Errno::from_raw(rc)) } else { Ok(count) }
     }
 }

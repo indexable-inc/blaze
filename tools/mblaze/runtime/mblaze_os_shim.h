@@ -572,7 +572,7 @@ static inline bool mb_os_pread(
         }
         h = (HANDLE)osf;
         memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
         ov.OffsetHigh = (DWORD)(offset >> 32u);
         chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
         if (!ReadFile(h, buf, chunk, &got, &ov)) {
@@ -646,7 +646,7 @@ static inline bool mb_os_pwrite(
         }
         h = (HANDLE)osf;
         memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & 0xFFFFFFFFULL);
+        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
         ov.OffsetHigh = (DWORD)(offset >> 32u);
         chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
         if (!WriteFile(h, buf, chunk, &wrote, &ov)) {
@@ -760,29 +760,36 @@ typedef struct MbOsStat {
 
 #if MBLAZE_OS_POSIX
 static inline void mb_os_fill_stat(const struct stat *st, MbOsStat *out) {
-    out->size = (st->st_size > 0) ? (uint64_t)st->st_size : 0ULL;
+    out->size = (st->st_size > 0) ? (uint64_t)st->st_size : UINT64_C(0);
     out->mode = (uint32_t)(st->st_mode & 07777u);
     out->exists = true;
     if (S_ISREG(st->st_mode)) {
         out->kind = MB_OS_FILE_REGULAR;
     } else if (S_ISDIR(st->st_mode)) {
         out->kind = MB_OS_FILE_DIR;
+#if defined(S_ISLNK)
     } else if (S_ISLNK(st->st_mode)) {
         out->kind = MB_OS_FILE_SYMLINK;
+#endif
     } else {
         out->kind = MB_OS_FILE_OTHER;
     }
 #if defined(__APPLE__)
     {
-        uint64_t sec = (st->st_mtimespec.tv_sec > 0) ? (uint64_t)st->st_mtimespec.tv_sec : 0ULL;
-        uint64_t nsec = (st->st_mtimespec.tv_nsec > 0) ? (uint64_t)st->st_mtimespec.tv_nsec : 0ULL;
-        out->mtime_ns = sec * 1000000000ULL + nsec;
+        uint64_t sec = (st->st_mtimespec.tv_sec > 0) ? (uint64_t)st->st_mtimespec.tv_sec : UINT64_C(0);
+        uint64_t nsec = (st->st_mtimespec.tv_nsec > 0) ? (uint64_t)st->st_mtimespec.tv_nsec : UINT64_C(0);
+        out->mtime_ns = sec * UINT64_C(1000000000) + nsec;
+    }
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(_GNU_SOURCE) || defined(_DEFAULT_SOURCE)
+    {
+        uint64_t sec = (st->st_mtim.tv_sec > 0) ? (uint64_t)st->st_mtim.tv_sec : UINT64_C(0);
+        uint64_t nsec = (st->st_mtim.tv_nsec > 0) ? (uint64_t)st->st_mtim.tv_nsec : UINT64_C(0);
+        out->mtime_ns = sec * UINT64_C(1000000000) + nsec;
     }
 #else
     {
-        uint64_t sec = (st->st_mtim.tv_sec > 0) ? (uint64_t)st->st_mtim.tv_sec : 0ULL;
-        uint64_t nsec = (st->st_mtim.tv_nsec > 0) ? (uint64_t)st->st_mtim.tv_nsec : 0ULL;
-        out->mtime_ns = sec * 1000000000ULL + nsec;
+        uint64_t sec = (st->st_mtime > 0) ? (uint64_t)st->st_mtime : UINT64_C(0);
+        out->mtime_ns = sec * UINT64_C(1000000000);
     }
 #endif
 }
@@ -791,16 +798,16 @@ static inline void mb_os_fill_stat(const struct stat *st, MbOsStat *out) {
 #if MBLAZE_OS_WINDOWS
 static inline uint64_t mb_os_filetime_to_unix_ns(FILETIME ft) {
     uint64_t ticks = (((uint64_t)ft.dwHighDateTime) << 32u) | (uint64_t)ft.dwLowDateTime;
-    const uint64_t epoch_diff = 116444736000000000ULL;
+    const uint64_t epoch_diff = UINT64_C(116444736000000000);
     uint64_t delta;
     if (ticks <= epoch_diff) {
-        return 0ULL;
+        return UINT64_C(0);
     }
     delta = ticks - epoch_diff;
-    if (delta > UINT64_MAX / 100ULL) {
+    if (delta > UINT64_MAX / UINT64_C(100)) {
         return UINT64_MAX;
     }
-    return delta * 100ULL;
+    return delta * UINT64_C(100);
 }
 
 static inline void mb_os_fill_win_attrs(
@@ -1522,10 +1529,10 @@ static inline void mb_os_abort(void) {
 }
 
 static inline uint64_t mb_os_monotonic_ns(void) {
-#if MBLAZE_OS_POSIX
+#if MBLAZE_OS_POSIX && defined(CLOCK_MONOTONIC)
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
-        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
     }
 #elif MBLAZE_OS_WINDOWS
     LARGE_INTEGER counter;
@@ -1538,28 +1545,28 @@ static inline uint64_t mb_os_monotonic_ns(void) {
         uint64_t f = (uint64_t)freq.QuadPart;
         uint64_t sec = c / f;
         uint64_t rem = c % f;
-        return sec * 1000000000ULL + (rem * 1000000000ULL) / f;
+        return sec * UINT64_C(1000000000) + (rem * UINT64_C(1000000000)) / f;
     }
 #endif
     {
         clock_t c = clock();
         if (c > (clock_t)0) {
-            return ((uint64_t)c * 1000000000ULL) / (uint64_t)CLOCKS_PER_SEC;
+            return ((uint64_t)c * UINT64_C(1000000000)) / (uint64_t)CLOCKS_PER_SEC;
         }
-        return 0ULL;
+        return UINT64_C(0);
     }
 }
 
 static inline uint64_t mb_os_monotonic_elapsed_ns(uint64_t start_ns) {
     uint64_t now = mb_os_monotonic_ns();
-    return (now >= start_ns) ? (now - start_ns) : 0ULL;
+    return (now >= start_ns) ? (now - start_ns) : UINT64_C(0);
 }
 
 static inline uint64_t mb_os_realtime_ns(void) {
-#if MBLAZE_OS_POSIX
+#if MBLAZE_OS_POSIX && defined(CLOCK_REALTIME)
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts) == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0) {
-        return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+        return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
     }
 #elif MBLAZE_OS_WINDOWS
     {
@@ -1571,9 +1578,9 @@ static inline uint64_t mb_os_realtime_ns(void) {
     {
         time_t t = time(NULL);
         if (t > (time_t)0) {
-            return (uint64_t)t * 1000000000ULL;
+            return (uint64_t)t * UINT64_C(1000000000);
         }
-        return 0ULL;
+        return UINT64_C(0);
     }
 }
 
