@@ -499,6 +499,59 @@ impl<'a> LastAnswer for Answer<'a> {
         }))
     }
 
+    fn take_row_fast<'m>(
+        &self,
+        task: Name,
+        alloc: Alloc<'m>,
+    ) -> Result<Option<Option<(RowFacts, AVec<'m, CellId>, AVec<'m, (Cell, CellDigest)>, bool)>>, LastError> {
+        if self.work.as_ref().is_some_and(|w| w.rows.contains_key(&task)) || self.rows.contains_key(&task) {
+            return Ok(None);
+        }
+        let Some(page) = self.page(task, Ask::Row)? else {
+            return Ok(Some(None));
+        };
+        let tasks = if page.is_compact() {
+            let Some(t) = self.task_table()? else {
+                return Ok(Some(None));
+            };
+            Some(t)
+        } else {
+            None
+        };
+        let stored = match tasks {
+            Some(t) => page.row_with_tasks(task, t),
+            None => page.row(task),
+        };
+        let Some(stored) = stored else {
+            return Ok(Some(None));
+        };
+        let mut facts = stored.facts;
+        if let Some(planned) = self.current_owed_tasks().get(&task) {
+            facts.phase = planned.phase;
+            facts.file = planned.file;
+            facts.source = planned.source;
+        }
+        let mut reads = Vec::with_capacity_in(stored.reads_len(), alloc);
+        if stored.is_gen_reads() {
+            if let Some(t) = tasks {
+                reads.extend(stored.gen_reads_with_tasks(t));
+            } else {
+                reads.extend(stored.reads().map(|(id, _)| id));
+            }
+        } else {
+            reads.extend(stored.reads().map(|(id, _)| id));
+        }
+        let defs = stored.defines();
+        let mut defines = Vec::with_capacity_in(defs.len(), alloc);
+        for (cell, digest) in defs {
+            defines.push((cell, CellDigest::of(&digest)));
+        }
+        let has_grown = self.work.as_ref().is_some_and(|w| w.by_file.contains_key(&task))
+            || self.by_file.contains_key(&task)
+            || page.has_file_with_tasks(task, tasks);
+        Ok(Some(Some((facts, reads, defines, has_grown))))
+    }
+
     fn reads(&self, task: Name) -> Option<MemReads<'_>> {
         match self.entry(task).ok()? {
             Some(Entry::Owned(row)) => Some(MemReads { inner: ReadsInner::Seen(MemSeen::Owned(row.reads.iter())) }),
@@ -833,8 +886,9 @@ impl<'a> LastAnswer for Answer<'a> {
         if let Some(page) = self.page(file, Ask::File)? {
             if page.is_compact() {
                 if let Some(tasks) = self.task_table()? {
-                    out.reserve(page.file_members_len_with_tasks(file, Some(tasks)));
-                    for (name, page_key) in page.file_member_keys_with_tasks(file, tasks) {
+                    let (cap, members) = page.file_member_keys_with_tasks_counted(file, tasks);
+                    out.reserve(cap);
+                    for (name, page_key) in members {
                         let key = match row_key(name) {
                             Some(overridden) => overridden,
                             None => page_key,

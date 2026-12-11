@@ -811,6 +811,15 @@ pub trait ReaderIndex<'a> {
     /// a pair wins.
     fn write(&mut self, id: CellId, reader: Name, reads: bool);
 
+    /// Batch version of [`Self::write`] for one `reader` across `cells`, allowing implementations
+    /// to intern `reader` once and reuse consecutive `id.of` lookups.
+    fn write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) {
+        self.reserve(cells.len());
+        for &id in cells {
+            self.write(id, reader, reads);
+        }
+    }
+
     /// This request's writes of `id`'s readers into `out` (cleared first): each reader once,
     /// with its newest write, ascending by name. May sort what was written since the last
     /// question (`&mut`): the one sort a phase's writes get.
@@ -1149,6 +1158,47 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
         self.tail.push(tail_pack(cell, reader_id, reads, place));
         self.allocations += u64::from(self.tail.capacity() != had);
         self.writes += 1;
+    }
+
+    fn write_reader_batch(&mut self, reader: Name, cells: &[CellId], reads: bool) {
+        if cells.is_empty() {
+            return;
+        }
+        self.reserve(cells.len());
+        let cap = usize::try_from(u32::MAX).unwrap_or(usize::MAX);
+        let reader_id = self.intern_name(reader);
+        let mut last_of: Option<(Name, u32)> = None;
+        for &id in cells {
+            if self.tail.len() >= cap {
+                self.seal();
+            }
+            let of = match last_of {
+                Some((prev_name, prev_id)) if prev_name == id.of => prev_id,
+                _ => {
+                    let interned = self.intern_name(id.of);
+                    last_of = Some((id.of, interned));
+                    interned
+                }
+            };
+            let key = CompactCell { of, cell: id.cell };
+            let cell = if let Some(&cid) = self.cell_map.get(&key) {
+                cid
+            } else {
+                let cid = u32::try_from(self.cells.len()).unwrap_or(u32::MAX);
+                let had_vec = self.cells.capacity();
+                self.cells.push(key);
+                self.allocations += u64::from(self.cells.capacity() != had_vec);
+                let had_map = self.cell_map.capacity();
+                self.cell_map.insert(key, cid);
+                self.allocations += u64::from(self.cell_map.capacity() != had_map);
+                cid
+            };
+            let place = u32::try_from(self.tail.len()).unwrap_or(u32::MAX);
+            let had = self.tail.capacity();
+            self.tail.push(tail_pack(cell, reader_id, reads, place));
+            self.allocations += u64::from(self.tail.capacity() != had);
+            self.writes += 1;
+        }
     }
 
     fn edits_of(&mut self, id: CellId, out: &mut SVec<'a, (Name, bool)>) {

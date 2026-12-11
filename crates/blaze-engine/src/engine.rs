@@ -1546,6 +1546,25 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let mut file_entries: SVec<'a, (Name, Option<SVec<'a, (Name, Option<Key>)>>, SVec<'a, Name>, usize)> =
                 Vec::with_capacity_in(edit.files.len(), alloc);
             for (file_idx, (file, plan)) in edit.files.iter().enumerate() {
+                if plan.is_empty() {
+                    let old_names = engine.view.take_file(*file)?;
+                    if !old_names.is_empty() {
+                        engine.has_prior_rows = true;
+                        for name in old_names.iter() {
+                            engine.view.unowe(*name);
+                            retire_stack.push(*name);
+                        }
+                    }
+                    let owed_start = owed_before.partition_point(|planned| planned.file < *file);
+                    for planned in owed_before.get(owed_start..).unwrap_or(&[]) {
+                        if planned.file != *file {
+                            break;
+                        }
+                        engine.view.unowe(planned.name);
+                        retire_stack.push(planned.name);
+                    }
+                    continue;
+                }
                 let old = engine.view.take_file_members(*file)?;
                 if !old.names.is_empty() {
                     engine.has_prior_rows = true;
@@ -1574,9 +1593,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                         retire_stack.push(planned.name);
                     }
                 }
-                if !plan.is_empty() {
-                    file_entries.push((*file, old.standing, names, file_idx));
-                }
+                file_entries.push((*file, old.standing, names, file_idx));
             }
             engine.retire_batch(retire_stack, None)?;
             for (file, standing, names, file_idx) in file_entries.into_iter() {
@@ -2433,6 +2450,43 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.orphans.clear();
             return Ok(());
         }
+        if self.plant == Plant::None {
+            // Batch orphan retirement in fixpoint waves so `Paired::seal` runs O(waves) times
+            // instead of once per orphaned inline row (eliminating 27k+ per-orphan seals).
+            let alloc = self.alloc;
+            while !self.orphans.is_empty() {
+                let mut candidates: SVec<'a, Name> = Vec::with_capacity_in(self.orphans.len(), alloc);
+                while let Some(name) = self.orphans.pop_first() {
+                    candidates.push(name);
+                }
+                let mut dead: SVec<'a, Name> = Vec::new_in(alloc);
+                let mut names = core::mem::replace(&mut self.names, Vec::new_in(alloc));
+                for &name in candidates.iter() {
+                    let Some(row) = self.view.row(name)? else { continue };
+                    if !row.inline || self.planned.contains_key(&name) {
+                        continue;
+                    }
+                    let mut read = false;
+                    for cell in self.view.defines(name)?.iter() {
+                        self.readers_into(CellId { of: name, cell: *cell }, &mut names)?;
+                        if names.iter().any(|reader| *reader != name) {
+                            read = true;
+                            break;
+                        }
+                    }
+                    if !read {
+                        self.view.unowe(name);
+                        dead.push(name);
+                    }
+                }
+                self.names = names;
+                if dead.is_empty() {
+                    break;
+                }
+                self.retire_batch(dead, self.passed)?;
+            }
+            return Ok(());
+        }
         while let Some(name) = self.orphans.pop_first() {
             let Some(row) = self.view.row(name)? else { continue };
             if !row.inline || self.planned.contains_key(&name) {
@@ -2961,25 +3015,42 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         if stack.is_empty() {
             return Ok(());
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct OrphanNameKey(Name);
+        impl blaze_hash::DigestKey for OrphanNameKey {
+            #[inline(always)]
+            fn digest_word(&self) -> u64 {
+                blaze_hash::fold_part(
+                    blaze_hash::digest_word(&self.0.subject.0),
+                    u64::from(self.0.kind as u8),
+                )
+            }
+        }
         let alloc = self.alloc;
-        let mut orphan_candidates: SSet<'a, Name> = BTreeSet::new_in(alloc);
+        let mut orphan_candidates: blaze_hash::Set<OrphanNameKey, blaze_hash::DigestState, SharedAlloc<'a>> =
+            blaze_hash::Set::new(blaze_hash::SetOpts {
+                hasher: blaze_hash::DigestState,
+                alloc,
+                capacity: None,
+            });
         let mut retired_cells: SVec<'a, CellId> = Vec::new_in(alloc);
         while let Some(name) = stack.pop() {
-            let Some(row) = self.view.take_row(name)? else { continue };
+            let Some((row, has_grown)) = self.view.take_row_with_grown(name)? else { continue };
             self.report.retired += 1;
             self.clear_bloom_skipped_for_reader(name);
             self.view.set_findings(name, false);
-            self.index.reserve(row.reads.len());
+            self.index.write_reader_batch(name, &row.reads, false);
+            let mut prev_of: Option<Name> = None;
             for id in row.reads.iter() {
-                self.index.write(*id, name, false);
-                if id.of != name {
-                    orphan_candidates.insert(id.of);
+                if id.of != name && prev_of != Some(id.of) {
+                    prev_of = Some(id.of);
+                    let _ = orphan_candidates.insert(OrphanNameKey(id.of));
                 }
             }
             for (cell, _) in row.defines.iter() {
                 retired_cells.push(CellId { of: name, cell: *cell });
             }
-            if row.facts.file != name {
+            if row.facts.file != name && has_grown {
                 let grown = self.view.take_file(name)?;
                 for one in grown.iter() {
                     self.view.unowe(*one);
@@ -2990,9 +3061,16 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
             }
         }
-        for &definer in orphan_candidates.iter() {
-            if self.view.row(definer)?.is_some_and(|row| row.inline) {
-                self.orphans.insert(definer);
+        if !orphan_candidates.is_empty() {
+            let mut sorted_orphans: SVec<'a, Name> = Vec::with_capacity_in(orphan_candidates.len(), alloc);
+            for key in orphan_candidates.iter() {
+                sorted_orphans.push(key.0);
+            }
+            sorted_orphans.sort_unstable();
+            for &definer in sorted_orphans.iter() {
+                if self.view.row(definer)?.is_some_and(|row| row.inline) {
+                    self.orphans.insert(definer);
+                }
             }
         }
         retired_cells.sort_unstable();
@@ -3229,6 +3307,53 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.settle.compared += compared;
             self.report.settle.owed = owed_count;
             self.report.settle.settled = owed_count.saturating_sub(still_owed);
+        } else if self.plant == Plant::None {
+            // Fast settle: check every moved cell directly against `self.view.stale_of(id)`
+            // without inserting and immediately deleting millions of already-settled cells in
+            // `work.owed_cells`.
+            let mut owed_count = 0u32;
+            let mut settled_count = 0u32;
+            for id in self.moved.keys() {
+                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                let is_settled = match self.view.stale_of(id) {
+                    Some(count) => count == skipped,
+                    None => return Err(EngineError::StaleCount { cell: *id }),
+                };
+                owed_count = owed_count.saturating_add(1);
+                if is_settled {
+                    settled_count = settled_count.saturating_add(1);
+                    if self.view.is_owed_cell(id) {
+                        self.view.settle(*id);
+                    }
+                } else {
+                    self.view.owe_cell(*id, self.serial);
+                }
+            }
+            let prior_owed = self.view.owed_cells();
+            let mut settled_prior: SVec<'a, CellId> = Vec::new_in(self.alloc);
+            for id in prior_owed.iter() {
+                if self.moved.contains_key(id) {
+                    continue;
+                }
+                owed_count = owed_count.saturating_add(1);
+                let skipped = self.bloom_skipped_count.get(id).copied().unwrap_or(0);
+                match self.view.stale_of(id) {
+                    Some(count) if count == skipped => {
+                        settled_count = settled_count.saturating_add(1);
+                        settled_prior.push(*id);
+                    }
+                    Some(_) => {}
+                    None => return Err(EngineError::StaleCount { cell: *id }),
+                }
+            }
+            for id in settled_prior.iter() {
+                self.view.settle(*id);
+            }
+            let (saw_calls, compared) = self.view.take_cost();
+            self.report.settle.saw_calls += saw_calls;
+            self.report.settle.compared += compared;
+            self.report.settle.owed = owed_count;
+            self.report.settle.settled = settled_count;
         } else {
             for id in self.moved.keys() {
                 self.view.owe_cell(*id, self.serial);

@@ -202,6 +202,18 @@ pub trait LastAnswer {
     /// `task`'s row: what `Engine::new_in` and `next_phase` compare the planned key with, and
     /// what an owed or moved task is planned again from (`planned_of`).
     fn row(&self, task: Self::Task) -> Result<Option<LastRow>, LastError>;
+    /// Single-lookup detachment helper for `Overlay::take_row` when `stale` is empty: returns
+    /// `Ok(Some(Some((facts, reads, defines, has_grown))))` from one page lookup instead of four
+    /// separate `header`/`reads`/`defines`/`file_tasks` probes, `Ok(Some(None))` when no row
+    /// exists, or `Ok(None)` to fall back to the individual seam methods.
+    #[expect(clippy::type_complexity, reason = "single-pass detachment tuple for LastAnswer fast path")]
+    fn take_row_fast<'m>(
+        &self,
+        _task: Self::Task,
+        _alloc: Alloc<'m>,
+    ) -> Result<Option<Option<(crate::overlay::RowFacts, AVec<'m, CellId>, AVec<'m, (Cell, CellDigest)>, bool)>>, LastError> {
+        Ok(None)
+    }
     /// `task`'s reads, in the order recorded: the engine stops at the first that moved.
     fn reads(&self, task: Self::Task) -> Option<Self::Reads<'_>>;
     /// The cells `task` defines and their digests (the merge's early cutoff compares them).

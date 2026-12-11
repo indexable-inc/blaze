@@ -7924,13 +7924,17 @@ fn checking<'f, 's: 'f>(
     heads.head_sources = head_sources;
     let planned_now: &SVec<'_, Planned> = &planned;
     // The edit's files and each phase's count, in a frame of their own ([`own_frame`]).
-    let (files, phase_counts) = own_frame(|| {
+    let (mut files, phase_counts, kept_files, retired_files) = own_frame(|| {
         let mut files: SVec<'_, (Name, &[Planned])> = SVec::new_in(alloc);
         let mut today: SSet<'_, Name> = SSet::new_in(alloc);
+        let mut kept_files: SVec<'_, Name> = SVec::new_in(alloc);
         let mut phase_counts = SMap::new_in(alloc);
         for group in planned_now.chunk_by(|a, b| a.file == b.file) {
             let file = group[0].file;
             today.insert(file);
+            if last_root.is_some_and(|root| root.files.contains_key(&file)) {
+                kept_files.push(file);
+            }
             for task in group {
                 let count = phase_counts.entry(task.phase).or_insert(0u32);
                 *count = count.saturating_add(1);
@@ -7946,11 +7950,13 @@ fn checking<'f, 's: 'f>(
         // now): in the edit with no tasks, so its rows go and their cells move to absent. The phase
         // path's alone: the ready path plans the edited files only, and `choose_driver` woke it because no
         // file was added or removed (engine_ready_edit.rs `PhasesWhy::FileAddedOrRemoved`).
+        let mut retired_files = 0usize;
         if let Some(root) = last_root {
             let whole_plan = matches!(chosen, crate::engine_ready_edit::Chosen::Phases(_));
             for file in root.files.keys() {
                 if (whole_plan || file.kind == Kind::Given) && !today.contains(file) {
                     files.push((*file, &[]));
+                    retired_files = retired_files.saturating_add(1);
                 }
             }
             if whole_plan && !root.owed_tasks.is_empty() {
@@ -7959,11 +7965,12 @@ fn checking<'f, 's: 'f>(
                     let file = planned.file;
                     if !today.contains(&file) && !root.files.contains_key(&file) && retired_owed_files.insert(file) {
                         files.push((file, &[]));
+                        retired_files = retired_files.saturating_add(1);
                     }
                 }
             }
         }
-        (files, phase_counts)
+        (files, phase_counts, kept_files, retired_files)
     });
     // Restore the producer marks the current plan can consume. Only a build script needs its
     // old read list, to order this request's checkout reads and script runs. In a frame of its
@@ -8290,13 +8297,29 @@ fn checking<'f, 's: 'f>(
 
     // 2. Drive: each phase run, merged, its records put; or, on the ready path, the start held
     // for the engine the wake scopes ([`ready_drive`]).
+    let mut projected_records: Option<SMap<'_, Name, blaze_drive::Key>> = None;
+    let mut projected_causes: Option<SMap<'_, Name, (blaze_engine::Gen, blaze_engine::Cause)>> = None;
+    let mut did_project = false;
     let driving = match chosen {
         crate::engine_ready_edit::Chosen::Phases(why) => {
-            let _index_span = cx.span("engine: load stored index");
+            phases.mark_cx(cx, "plan (tasks pruned and edit built)", frame);
             let _index_op = board.enter_coordinator(CoordinatorOp::Planning, board.now(clock));
+            if let Some(prev_stored) = stored.as_ref()
+                && blaze_engine::should_project_kept_base(kept_files.len(), retired_files)
+            {
+                let _project_span = cx.span("engine: project scoped base");
+                let projected = blaze_engine::project_kept_base(prev_stored, &start, kept_files.as_slice(), alloc)
+                    .map_err(crate::engine_answer::page_error)?;
+                start = projected.answer;
+                projected_records = Some(projected.records);
+                projected_causes = Some(projected.causes);
+                files.retain(|(_, plan)| !plan.is_empty());
+                did_project = true;
+            }
+            let _index_span = cx.span("engine: load stored index");
             let engine = own_frame(|| Engine::new_in(tools, start, &Edit { files: &files }, Everything, blaze_engine::Plant::None, alloc).map(|engine| blaze_own::Box::new_in(engine, heap.alloc())))?;
-            drop(_index_op);
             drop(_index_span);
+            drop(_index_op);
             phases.mark_cx(cx, "engine setup (index loaded)", frame);
             Driving::Phases(engine, why)
         }
@@ -8629,7 +8652,23 @@ fn checking<'f, 's: 'f>(
             }
         }
         let mut payloads = SMap::new_in(alloc);
-        payloads.extend(records.changes.into_iter().filter_map(|(name, key)| key.map(|key| (name, key))));
+        if let Some(base_records) = projected_records {
+            for (name, key) in base_records.into_iter() {
+                if finished.answer.rows.contains_key(&name) {
+                    payloads.insert(name, key);
+                }
+            }
+        }
+        for (name, key) in records.changes.into_iter() {
+            match key {
+                Some(key) => {
+                    payloads.insert(name, key);
+                }
+                None => {
+                    payloads.remove(&name);
+                }
+            }
+        }
         // The causes the commit keeps: every entered task's; a test's plant leaves the first out
         // (engine_ready_edit.rs `CommitPlant`, rule 23's control of the drivers' world test).
         let causes = match ready_plant {
@@ -8642,7 +8681,8 @@ fn checking<'f, 's: 'f>(
             | crate::engine_ready_edit::CommitPlant::DeferredNeverVisited => &finished.causes[..],
             crate::engine_ready_edit::CommitPlant::DropsMovedPage => finished.causes.get(1..).unwrap_or(&[]),
         };
-        let mut kept_answer = blaze_engine::pages::Kept::after(SMap::new_in(alloc), finished.answer, causes, payloads);
+        let prior_causes = projected_causes.unwrap_or_else(|| SMap::new_in(alloc));
+        let mut kept_answer = blaze_engine::pages::Kept::after(prior_causes, finished.answer, causes, payloads);
         for &(cell, reader, bloom) in bodies.reader_blooms() {
             crate::engine_answer::insert_changed_reader_bloom(&mut kept_answer.answer, stored.as_ref(), cell, reader, bloom)
                 .map_err(crate::engine_answer::page_error)?;
@@ -8744,9 +8784,11 @@ fn checking<'f, 's: 'f>(
         } else {
             crate::engine_answer::SaveBase::Skip
         };
+        let save_stored = if did_project { None } else { stored.as_ref() };
+        let save_last_root = if did_project { None } else { pointer.as_ref().map(|pointer| pointer.root) };
         let save = match (chosen, stored.as_ref()) {
             (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => crate::engine_answer::save_changes(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), prev_stored, &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base, save_hint),
-            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), stored.as_ref(), &rows, &journal, alloc, frame, kept_beside, (pointer.as_ref().map(|pointer| pointer.root), workers), save_base),
+            _ => crate::engine_answer::save_edit(cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer, printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside, (save_last_root, workers), save_base),
         };
         // A carried payload can disappear after diagnostics have been emitted. The page
         // preflight or reach-index build has refused publication; preserve the check's result.
