@@ -4418,13 +4418,15 @@ static MbItem *parse_type_alias(MbParser *p, bool is_pub) {
     return item;
 }
 
-static MbItem *parse_fn(
+static MbItem *parse_fn_in_scope(
     MbParser *p,
     bool is_pub,
     bool is_const_fn,
     bool is_unsafe,
     bool allow_self,
-    bool allow_bodyless
+    bool allow_bodyless,
+    const MbGenericParam *parent_params,
+    size_t parent_count
 ) {
     MbSpan sp = p_cur(p)->span;
     MbStr name;
@@ -4432,6 +4434,8 @@ static MbItem *parse_fn(
     size_t generic_count = 0u;
     MbGenericParam *outer_where_params = NULL;
     size_t outer_where_param_count = 0u;
+    (void)parent_params;
+    (void)parent_count;
     MbSelfKind self_kind = MB_SELF_NONE;
     MbVec params;
     MbVec param_pats;
@@ -4796,6 +4800,11 @@ static MbItem *parse_fn(
     return item;
 }
 
+static MbItem *parse_fn(MbParser *p, bool is_pub, bool is_const_fn, bool is_unsafe,
+                        bool allow_self, bool allow_bodyless) {
+    return parse_fn_in_scope(p, is_pub, is_const_fn, is_unsafe, allow_self, allow_bodyless, NULL, 0u);
+}
+
 static MbItem *parse_trait(MbParser *p, bool is_pub) {
     MbSpan sp = p_cur(p)->span;
     MbStr name;
@@ -4937,7 +4946,7 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
             (void)p_eat(p, MB_TOK_STRING);
         }
         {
-            MbItem *m = parse_fn(p, m_pub, m_const, m_unsafe, true, true);
+            MbItem *m = parse_fn_in_scope(p, m_pub, m_const, m_unsafe, true, true, generics, generic_count);
             if (m == NULL) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
@@ -5107,7 +5116,7 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
             (void)p_eat(p, MB_TOK_STRING);
         }
         {
-            MbItem *m = parse_fn(p, m_pub, m_const, m_unsafe, true, false);
+            MbItem *m = parse_fn_in_scope(p, m_pub, m_const, m_unsafe, true, false, generics, generic_count);
             if (m == NULL) {
                 vec_free(&methods);
                 vec_free(&assoc_types);

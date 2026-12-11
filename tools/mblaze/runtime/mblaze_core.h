@@ -840,6 +840,8 @@ static inline bool mb_escape_debug_next(MbEscapeDebug *e, uint32_t *out) {
 typedef struct MbFmtFormatter {
     FILE *out;
     size_t written;
+    struct MbString *string;
+    bool alternate;
 } MbFmtFormatter;
 
 typedef struct MbLocation {
@@ -870,30 +872,15 @@ typedef struct MbGlobal { uint8_t _zst; } MbGlobal;
 typedef struct AllocError { uint8_t _zst; } AllocError;
 typedef struct MbInfallible { uint8_t _zst; } MbInfallible;
 typedef struct MbFmtError { uint8_t _zst; } MbFmtError;
-typedef enum MbFmtArgKind {
-    MB_FMT_ARG_STR,
-    MB_FMT_ARG_I128,
-    MB_FMT_ARG_U128,
-    MB_FMT_ARG_CHAR
-} MbFmtArgKind;
-
-typedef struct MbFmtArg {
-    const char *name;
-    size_t name_len;
-    MbFmtArgKind kind;
-    union {
-        struct { const char *ptr; size_t len; } str;
-        MbI128 signed_value;
-        MbU128 unsigned_value;
-        uint32_t character;
-    } value;
-} MbFmtArg;
-
+typedef struct MbFmtPiece {
+    const char *ptr;
+    size_t len;
+} MbFmtPiece;
 typedef struct MbFmtArguments {
-    const char *template_ptr;
-    size_t template_len;
-    const MbFmtArg *args;
-    size_t arg_count;
+    MbFmtPiece literal;
+    const MbFmtPiece *pieces;
+    size_t piece_count;
+    size_t estimated_capacity;
 } MbFmtArguments;
 typedef struct MbRangeFull { uint8_t _zst; } MbRangeFull;
 typedef struct MbTryFromIntError { uint8_t _zst; } MbTryFromIntError;
@@ -1036,12 +1023,36 @@ typedef struct MbString {
     size_t len;
     size_t cap;
 } MbString;
+
+static inline void MbString__append(MbString *self, const char *ptr, size_t len) {
+    size_t needed;
+    if (len == 0u) { return; }
+    if (len > SIZE_MAX - self->len) { mblaze_panic("String capacity overflow"); }
+    needed = self->len + len;
+    if (needed > self->cap) {
+        size_t cap = self->cap <= SIZE_MAX / 2u ? self->cap * 2u : SIZE_MAX;
+        char *data;
+        if (cap < needed) { cap = needed; }
+        data = (char *)realloc(self->ptr, cap);
+        if (data == NULL) { mblaze_panic("String allocation failed"); }
+        self->ptr = data;
+        self->cap = cap;
+    }
+    memcpy(self->ptr + self->len, ptr, len);
+    self->len = needed;
+}
+
 typedef struct MbUtf8Chunks {
     const uint8_t *ptr;
     size_t len;
 } MbUtf8Chunks;
 
 static inline bool mb_fmt_write_cstr(MbFmtFormatter *f, const char *s, size_t len) {
+    if (f != NULL && f->string != NULL) {
+        MbString__append(f->string, s, len);
+        f->written = f->string->len;
+        return true;
+    }
     if (f != NULL && f->out != NULL && s != NULL && len > 0u) {
         size_t n = fwrite(s, 1u, len, f->out);
         f->written += n;
@@ -2347,6 +2358,20 @@ static inline bool mb_str_ends_with(MbStr s, MbStr suffix) {
     return memcmp(s.ptr + (s.len - suffix.len), suffix.ptr, suffix.len) == 0;
 }
 
+static inline MbStr mb_str_trim_matches(MbStr text, MbStr pattern, bool front, bool back) {
+    if (pattern.len == 0u) {
+        return text;
+    }
+    while (front && mb_str_starts_with(text, pattern)) {
+        text.ptr += pattern.len;
+        text.len -= pattern.len;
+    }
+    while (back && mb_str_ends_with(text, pattern)) {
+        text.len -= pattern.len;
+    }
+    return text;
+}
+
 static inline bool mb_str_find_byte(MbStr s, uint8_t needle, size_t *out_idx) {
     const void *found;
     if (s.len == 0u) {
@@ -2995,6 +3020,38 @@ static inline void mb_slice_reverse(void *ptr, size_t count, size_t elem_size) {
     }
 }
 
+static inline void mb_slice_rotate(void *ptr, size_t count, size_t elem_size,
+                                   size_t mid, bool right) {
+    uint8_t *base = (uint8_t *)ptr;
+    if (mid > count) {
+        mblaze_panic("mb_slice_rotate: rotation exceeds slice length");
+    }
+    if (mid == 0u || mid == count || elem_size == 0u) {
+        return;
+    }
+    if (base == NULL || count > SIZE_MAX / elem_size) {
+        mblaze_panic("mb_slice_rotate: invalid slice");
+    }
+    if (right) {
+        mid = count - mid;
+    }
+    mb_slice_reverse(base, mid, elem_size);
+    mb_slice_reverse(base + mid * elem_size, count - mid, elem_size);
+    mb_slice_reverse(base, count, elem_size);
+}
+
+static inline void mb_slice_swap_with_slice(void *left, size_t left_count,
+                                            void *right, size_t right_count,
+                                            size_t elem_size) {
+    if (left_count != right_count) {
+        mblaze_panic("mb_slice_swap_with_slice: length mismatch");
+    }
+    if (elem_size != 0u && left_count > SIZE_MAX / elem_size) {
+        mblaze_panic("mb_slice_swap_with_slice: byte size overflow");
+    }
+    mb_mem_swap(left, right, left_count * elem_size);
+}
+
 static inline MbBinarySearchResult mb_slice_binary_search(const void *ptr,
                                                           size_t count,
                                                           size_t elem_size,
@@ -3522,6 +3579,19 @@ static inline bool mb_fmt_hex_lower(MbFmtBuf *b, uint64_t val) {
 
 static inline bool mb_fmt_hex_upper(MbFmtBuf *b, uint64_t val) {
     return mb_fmt_hex_impl(b, val, "0123456789ABCDEF");
+}
+
+static inline bool mb_fmt_hex128(MbFmtBuf *b, MbU128 val, bool upper) {
+    const char *alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    uint8_t digits[32];
+    size_t pos = sizeof(digits);
+    do {
+        pos -= 1u;
+        digits[pos] = (uint8_t)alphabet[val.lo & UINT64_C(15)];
+        val.lo = (val.lo >> 4u) | (val.hi << 60u);
+        val.hi >>= 4u;
+    } while (val.lo != UINT64_C(0) || val.hi != UINT64_C(0));
+    return mb_fmt_write_bytes(b, digits + pos, sizeof(digits) - pos);
 }
 
 static inline bool mb_fmt_bin(MbFmtBuf *b, uint64_t val) {

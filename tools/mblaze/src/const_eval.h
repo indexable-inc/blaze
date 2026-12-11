@@ -244,6 +244,7 @@ typedef struct {
 typedef struct MbConstEnv {
     MbArena *arena;
     FILE *err_out;
+    const struct MbResolvedProgram *resolved_program;
     const MbReflectType *reflect_types;
     size_t reflect_type_count;
 
