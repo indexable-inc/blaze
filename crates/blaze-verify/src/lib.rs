@@ -33,6 +33,7 @@ pub mod plant;
 pub mod proof_db;
 pub mod smtlib2;
 pub mod solver;
+pub mod tv_cert;
 pub mod unsafe_prove;
 pub mod vc;
 
@@ -70,6 +71,13 @@ pub use smtlib2::{SmtEmitError, SmtLogic, emit_smtlib2};
 pub use solver::{
     AssumeWitness, ProofDigest, UnknownReason, Verdict, VerifiedProof, prove_pred,
     prove_pred_planted, verify_contract, verify_contract_planted,
+};
+pub use tv_cert::{
+    AssumeAtom, AssumeHint, AssumeLowerReport, AssumeScope, RegMapEntry, TvAirBlock, TvAirInst,
+    TvAirTerm, TvBinOp, TvCertDigest, TvCertError, TvCertReport, TvCertificate, TvExprId,
+    TvExprNode, TvIntCond, TvUnOp, TvWidth, assume_hint_to_tv_inst, compute_tv_cert_digest,
+    emit_transval_cert, lower_contract_to_assume_hints, lower_pred_to_assume_hints,
+    verify_contract_and_lower_assumes,
 };
 pub use unsafe_prove::{
     AxiomReasonDigest, EntryParamFacts, EntryParamKind, RefinementCounterexample,

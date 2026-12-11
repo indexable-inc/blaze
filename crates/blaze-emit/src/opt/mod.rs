@@ -317,6 +317,8 @@ pub struct OptTierEmissionStats {
     pub licm_runs: u32,
     pub bce_runs: u32,
     pub heavy_opt_runs: u32,
+    /// Number of LIR instructions covered by Lean-verified AArch64 ISel rules (`verified_isel.rs`).
+    pub verified_isel_ops: u32,
     pub fast_mode: bool,
 }
 
@@ -2191,6 +2193,11 @@ pub fn emit_with_opt_tier<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(Emitted<'a>, OptTierEmissionStats), TierError> {
     let opt = tier.optimizer(call_mode);
+    let verified_isel_ops = if machine.arch == Arch::Arm64 {
+        crate::verified_isel::count_verified_isel_ops(func.view())
+    } else {
+        0
+    };
     let (emitted, c, fast_mode) = opt.emit_with_counters(func, names, machine, alloc)?;
     let heavy_opt_runs = c
         .bce_hoist_runs
@@ -2219,6 +2226,7 @@ pub fn emit_with_opt_tier<'a>(
             licm_runs: c.licm_runs,
             bce_runs: c.bce_runs,
             heavy_opt_runs,
+            verified_isel_ops,
             fast_mode,
         },
     ))
