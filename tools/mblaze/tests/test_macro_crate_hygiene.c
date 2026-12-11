@@ -303,7 +303,7 @@ static void test_e2e_extern_macro_resolve_and_emit_c99(void) {
     rmod.item_count = 1u + rmod.item_count;
 
     CHECK(mb_resolve_module(&arena, &rmod, &prog, stderr));
-    CHECK(mb_emit_c99(&arena, &prog, "mblaze_rt.h", false, &out_c, stderr));
+    CHECK(mb_emit_c99(&arena, &prog, "mblaze_rt.h", false, NULL, &out_c, stderr));
     CHECK(out_c.len > 0u);
 
     mb_strbuf_free(&out_c);

@@ -213,7 +213,7 @@ done
 
 echo "PASS [compile]: 29/29 real Blaze crates + queue_mono + mblaze_std_shim + mblaze_sys_bridge compiled to strict C99 .o"
 
-echo "=== [4/5] Direct unmodified 25/29-crate link check (ZERO renaming/scoping, ZERO --extern duplicates) ==="
+echo "=== [4/5] Direct unmodified 29/29-crate link check (ZERO renaming/scoping, ZERO --extern duplicates) ==="
 cat > "${WORK_DIR}/direct25_main.c" <<'EOF'
 #include "mblaze_core.h"
 #include "mblaze_std_shim.h"
@@ -225,6 +225,7 @@ EOF
 "${CC}" "${CFLAGS[@]}" \
     "${WORK_DIR}/blaze_blake3.o" \
     "${WORK_DIR}/blaze_sha256.o" \
+    "${WORK_DIR}/blaze_sha1.o" \
     "${WORK_DIR}/blaze_sfi_verify.o" \
     "${WORK_DIR}/blaze_unicode.o" \
     "${WORK_DIR}/blaze_memchr.o" \
@@ -234,11 +235,13 @@ EOF
     "${WORK_DIR}/blaze_fixed.o" \
     "${WORK_DIR}/blaze_text_size.o" \
     "${WORK_DIR}/blaze_rng.o" \
+    "${WORK_DIR}/blaze_phf.o" \
     "${WORK_DIR}/blaze_sniff.o" \
     "${WORK_DIR}/edition.o" \
     "${WORK_DIR}/rustc_lexer.o" \
     "${WORK_DIR}/blaze_query.o" \
     "${WORK_DIR}/blaze_own.o" \
+    "${WORK_DIR}/blaze_hex.o" \
     "${WORK_DIR}/blaze_base64.o" \
     "${WORK_DIR}/blaze_zstd.o" \
     "${WORK_DIR}/blaze_deflate.o" \
@@ -247,6 +250,7 @@ EOF
     "${WORK_DIR}/blaze_paths.o" \
     "${WORK_DIR}/blaze_spin.o" \
     "${WORK_DIR}/blaze_data.o" \
+    "${WORK_DIR}/blaze_semver.o" \
     "${WORK_DIR}/blaze_queue.o" \
     "${WORK_DIR}/queue_mono.o" \
     "${WORK_DIR}/mblaze_std_shim.o" \
@@ -254,41 +258,13 @@ EOF
     "${WORK_DIR}/direct25_main.o" \
     -o "${WORK_DIR}/direct25_bin"
 "${WORK_DIR}/direct25_bin"
-echo "PASS [direct-25]: 25/29 unmodified crate .o files + runtime shims linked with ZERO scoping & ZERO --extern dups"
+echo "PASS [direct-29]: 29/29 unmodified crate .o files + runtime shims linked with ZERO scoping & ZERO duplicates"
 
 echo "=== [5/5] Full 29/29-crate + runtime live ASan/UBSan executable ==="
-# Remaining emit_c99.c unprefixed top-level/type-method symbol collisions (9 symbols across 4 crates;
-# ZERO --extern duplicates remain thanks to Wave I's `static inline` linkage fix!):
-#   (1) blaze-sha1 vs blaze-sha256 : mb_fn_digest, mb_fn_hmac
-#   (2) blaze-phf  vs blaze-blake3 : mb_fn_hash
-#   (3) blaze-hex  vs blaze-leb128 : mb_fn_encode_u64, mb_fn_decode_u64
-#       blaze-hex  vs blaze-base64 : DecodeError__fmt, OutputTooSmall__fmt
-#   (4) blaze-semver vs rustc_lexer: Cursor__new, Cursor__number
-"${CC}" "${CFLAGS[@]}" \
-    -Dmb_fn_digest=blaze_sha1__mb_fn_digest \
-    -Dmb_fn_hmac=blaze_sha1__mb_fn_hmac \
-    -c "${WORK_DIR}/blaze_sha1.c" -o "${WORK_DIR}/blaze_sha1_scoped.o"
-
-"${CC}" "${CFLAGS[@]}" \
-    -Dmb_fn_hash=blaze_phf__mb_fn_hash \
-    -c "${WORK_DIR}/blaze_phf.c" -o "${WORK_DIR}/blaze_phf_scoped.o"
-
-"${CC}" "${CFLAGS[@]}" \
-    -Dmb_fn_encode_u64=blaze_hex__mb_fn_encode_u64 \
-    -Dmb_fn_decode_u64=blaze_hex__mb_fn_decode_u64 \
-    -DDecodeError__fmt=blaze_hex__DecodeError__fmt \
-    -DOutputTooSmall__fmt=blaze_hex__OutputTooSmall__fmt \
-    -c "${WORK_DIR}/blaze_hex.c" -o "${WORK_DIR}/blaze_hex_scoped.o"
-
-"${CC}" "${CFLAGS[@]}" \
-    -DCursor__new=blaze_semver__Cursor__new \
-    -DCursor__number=blaze_semver__Cursor__number \
-    -c "${WORK_DIR}/blaze_semver.c" -o "${WORK_DIR}/blaze_semver_scoped.o"
-
 LINK_OBJS=(
     "${WORK_DIR}/blaze_blake3.o"
     "${WORK_DIR}/blaze_sha256.o"
-    "${WORK_DIR}/blaze_sha1_scoped.o"
+    "${WORK_DIR}/blaze_sha1.o"
     "${WORK_DIR}/blaze_sfi_verify.o"
     "${WORK_DIR}/blaze_unicode.o"
     "${WORK_DIR}/blaze_memchr.o"
@@ -298,13 +274,13 @@ LINK_OBJS=(
     "${WORK_DIR}/blaze_fixed.o"
     "${WORK_DIR}/blaze_text_size.o"
     "${WORK_DIR}/blaze_rng.o"
-    "${WORK_DIR}/blaze_phf_scoped.o"
+    "${WORK_DIR}/blaze_phf.o"
     "${WORK_DIR}/blaze_sniff.o"
     "${WORK_DIR}/edition.o"
     "${WORK_DIR}/rustc_lexer.o"
     "${WORK_DIR}/blaze_query.o"
     "${WORK_DIR}/blaze_own.o"
-    "${WORK_DIR}/blaze_hex_scoped.o"
+    "${WORK_DIR}/blaze_hex.o"
     "${WORK_DIR}/blaze_base64.o"
     "${WORK_DIR}/blaze_zstd.o"
     "${WORK_DIR}/blaze_deflate.o"
@@ -313,7 +289,7 @@ LINK_OBJS=(
     "${WORK_DIR}/blaze_paths.o"
     "${WORK_DIR}/blaze_spin.o"
     "${WORK_DIR}/blaze_data.o"
-    "${WORK_DIR}/blaze_semver_scoped.o"
+    "${WORK_DIR}/blaze_semver.o"
     "${WORK_DIR}/blaze_queue.o"
     "${WORK_DIR}/queue_mono.o"
     "${WORK_DIR}/mblaze_std_shim.o"

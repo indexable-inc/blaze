@@ -12,6 +12,7 @@ bool mb_emit_c99(
     const MbResolvedProgram *prog,
     const char *rt_header,
     bool is_lib,
+    const char *crate_prefix,
     MbStrBuf *out_c,
     FILE *err_out
 );
