@@ -2280,10 +2280,11 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     Ok(Some(value))
                 }
             }
-            Some(VaListKind::Aapcs64) => {
+            Some(kind @ (VaListKind::Aapcs64 | VaListKind::SysV64)) => {
                 let dest = dest.ok_or(StageBError::Layout { ty })?;
+                let start = kind.place_start().ok_or(StageBError::Layout { ty })?;
                 let sig = builder.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-                let id = builder.intrinsic("blaze.va_start_aapcs64", sig);
+                let id = builder.intrinsic(start, sig);
                 builder.target_intrinsic(id, &[dest]);
                 Ok(None)
             }

@@ -20,9 +20,11 @@
 //! one past the caller's end (a call as its last word), so the caller is the range holding the
 //! address minus one word.
 //!
-//! **AArch64 only.** The words and the prologue's length are AArch64's; run mode places AArch64
-//! code only (run_mode.rs refuses x86-64 by name), and an x86-64 attribution (the return address at
-//! `[rsp]` at a `ret`, a one-byte `push rbp`) is a different rule, not this one with other numbers.
+//! **AArch64 only.** The words and the prologue's length are AArch64's. An x86-64 attribution is a
+//! different rule, not this one with other numbers: the return address is at `[rsp]` at a
+//! function's first byte, at a `ret` and through all of a frameless leaf (blaze's x86-64 opt
+//! keeps no frame where it makes no call, spill or slot), and at `[rsp + 8]` after the one-byte
+//! `push rbp`, so it needs the stack's top word in the entry and which ranges are frameless.
 //!
 //! **Nothing quietly dropped**: an entry whose program counter is in no placed range, one with no
 //! caller to read (the frame check refused, so `frame_ret` is 0), and one whose caller is outside

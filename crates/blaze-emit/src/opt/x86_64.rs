@@ -785,8 +785,10 @@ fn check_x64_sig(view: &View<'_>, sig_id: SigId, inst: Option<u32>) -> Result<X6
     let Some(abi) = Conv::from_byte(rec.conv).and_then(X64Abi::of_conv) else {
         return Err(TierError::Refused { tier: TIER, inst, what: "unsupported x86-64 calling convention" });
     };
-    if (inst.is_none() || abi != X64Abi::SysV64) && rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
-        return Err(TierError::Refused { tier: TIER, inst, what: "variadic x86-64 signature" });
+    // A SysV64 C-variadic call passes `al`; a SysV64 C-variadic definition keeps a register save
+    // area for `blaze.va_start_sysv64` (`X64VaStart`). Win64's variadic convention is not built.
+    if abi != X64Abi::SysV64 && rec.bits & blaze_lir::func::SigRec::VARIADIC != 0 {
+        return Err(TierError::Refused { tier: TIER, inst, what: "variadic Win64 signature" });
     }
     let sig = view.sig(sig_id);
     let mut sret_count = 0usize;
@@ -1629,6 +1631,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                 | Op::Ceil
                 | Op::Ftrunc
                 | Op::Nearest
+                | Op::Fround
                 | Op::Fcopysign
                 | Op::FminNum
                 | Op::FmaxNum
@@ -1850,7 +1853,7 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "unsupported x86-64 fp-to-int" });
                 }
             }
-            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
+            Op::Frem | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fcopysign | Op::FminNum | Op::FmaxNum if vec_ty.is_none() => {
                 if is_fp_ty(ty).is_none() {
                     return Err(TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what: "non-scalar x86-64 fp op" });
                 }
@@ -1947,6 +1950,9 @@ fn check_x64_subset(view: &View<'_>, has_fma: bool, has_avx2: bool, has_avx512: 
             } else if name == b"blaze.prefetch.r1" && argc == 1 && ty == Ty::NONE {
                 let arg_ty = ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)));
                 is_supported_x64_scalar(arg_ty) && is_fp_ty(arg_ty).is_none() && arg_ty != Ty::NONE
+            } else if name == b"blaze.va_start_sysv64" && argc == 1 && ty == Ty::NONE {
+                // The emitter refuses it by name outside a SysV64 C-variadic definition.
+                ty_at(view.tys, to_idx(at_u32(view.extra, at + 2))) == Ty::PTR
             } else if has_avx2 && name == b"blaze.neon.tbl16" && argc == 2 {
                 is_vec128_ty(ty) == Some((0, false))
                     && is_vec128_ty(ty_at(view.tys, to_idx(at_u32(view.extra, at + 2)))) == Some((0, false))
@@ -2282,8 +2288,28 @@ fn emit_parallel_x64_xmm<A: Allocator>(
 }
 
 /// Shared read-only emission context for Phase 4 of [`emit_opt_x64`].
+/// The bytes of a SysV64 C-variadic definition's register save area: `rdi, rsi, rdx, rcx, r8,
+/// r9` (48), then `xmm0..xmm7` (128), as the psABI's `reg_save_area` is laid out (§3.5.7).
+const X64_VA_SAVE_BYTES: u64 = 176;
+
+/// How a SysV64 C-variadic definition's `blaze.va_start_sysv64(dst)` fills the 24-byte
+/// `va_list` `{ gp_offset: u32, fp_offset: u32, overflow_arg_area: ptr, reg_save_area: ptr }`.
+#[derive(Clone, Copy, Debug)]
+struct X64VaStart {
+    /// `rbp`-relative address of the register save area the prologue fills.
+    save_rbp: i32,
+    /// The first variadic GPR's offset in the area: 8 per named GPR (48 once all six are named).
+    gp_offset: u32,
+    /// The first variadic XMM's offset in the area: 48 + 16 per named XMM (176 once all eight are).
+    fp_offset: u32,
+    /// `rbp`-relative address of the first variadic stack argument (past the named ones).
+    overflow_rbp: i32,
+}
+
 struct X64EmitCtx<'b, 'a> {
     view: View<'b>,
+    /// `Some` in a SysV64 C-variadic definition (see [`X64VaStart`]).
+    va_start: Option<X64VaStart>,
     names: &'b dyn Names,
     call_mode: CallMode,
     func_abi: X64Abi,
@@ -3534,6 +3560,7 @@ fn emit_opt_x64_inner<'a>(
                                 | Op::Ceil
                                 | Op::Ftrunc
                                 | Op::Nearest
+                                | Op::Fround
                                 | Op::Fcopysign
                                 | Op::FminNum
                                 | Op::FmaxNum
@@ -4197,8 +4224,20 @@ fn emit_x64_body<'a>(
         return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
     };
     let raw_frame = xmm_save_base_u64 + u64::try_from(saved_cs_xmm.len()).unwrap_or(0) * 16;
+    // A SysV64 C-variadic definition: its register save area, 16-aligned past the rest of the frame.
+    let is_variadic = func_abi == X64Abi::SysV64
+        && view.sigs.get(SigId(view.head.sig).index()).is_some_and(|s| s.bits & blaze_lir::func::SigRec::VARIADIC != 0);
+    let va_save_at = is_variadic.then(|| raw_frame.next_multiple_of(16));
+    let raw_frame = va_save_at.map_or(raw_frame, |at| at + X64_VA_SAVE_BYTES);
     let has_landing = (0..view.blocks()).any(|b| view.block_kind(Block(u32_of(b))).is_landing());
-    let mut needs_frame = has_calls || has_landing || has_dyn_alloca || !saved_cs.is_empty() || !saved_cs_xmm.is_empty() || raw_frame > 0 || has_incoming_stack_args;
+    let mut needs_frame = has_calls
+        || has_landing
+        || has_dyn_alloca
+        || !saved_cs.is_empty()
+        || !saved_cs_xmm.is_empty()
+        || raw_frame > 0
+        || has_incoming_stack_args
+        || is_variadic;
     // SysV64/Win64: on entry `rsp % 16 == 8`; `push rbp` makes `rsp % 16 == 0`; ensure total pushes + frame_bytes % 16 == 0!
     let cs_odd = saved_cs.len() % 2 == 1;
     let mut frame_bytes: i32 = if raw_frame == 0 && !cs_odd {
@@ -4273,12 +4312,41 @@ fn emit_x64_body<'a>(
     }
 
     let cs_bytes_i32 = i32_of(saved_cs.len()).wrapping_mul(8);
+    // The C-variadic register save area, filled before any named parameter leaves its register:
+    // every argument GPR, then every argument XMM (whole: `al` only bounds how many the caller
+    // set, and storing all eight is what the area's layout asks).
+    let va_start = match va_save_at {
+        Some(at) => {
+            let Ok(at) = i32::try_from(at) else {
+                return Err(TierError::Refused { tier: TIER, inst: None, what: "x86-64 frame overflow" });
+            };
+            let save_rbp = at.wrapping_sub(cs_bytes_i32).wrapping_sub(frame_bytes);
+            for (k, &r) in SYSV64_ABI.arg_gprs.iter().enumerate() {
+                x64::store_disp(&mut code, 8, r, RBP, save_rbp.wrapping_add(i32_of(k).wrapping_mul(8)));
+            }
+            for (k, &x) in SYSV64_ABI.arg_fps.iter().enumerate() {
+                x64::movdqu_store(&mut code, x, RBP, save_rbp.wrapping_add(48).wrapping_add(i32_of(k).wrapping_mul(16)));
+            }
+            let (mut gi, mut fi, mut sb) = (0usize, 0usize, 0u32);
+            for (k, p) in func_sig.params.iter().enumerate() {
+                let _ = next_x64_arg(&view, func_abi, k, p, &mut gi, &mut fi, &mut sb);
+            }
+            Some(X64VaStart {
+                save_rbp,
+                gp_offset: u32_of(gi.min(SYSV64_ABI.arg_gprs.len()) * 8),
+                fp_offset: u32_of(48 + fi.min(SYSV64_ABI.arg_fps.len()) * 16),
+                overflow_rbp: func_abi.incoming_stack_base().wrapping_add(i32_of(sb)),
+            })
+        }
+        None => None,
+    };
     let frame_reg = if has_dyn_alloca { RBP } else { RSP };
     let frame_delta = if has_dyn_alloca { -(cs_bytes_i32.wrapping_add(frame_bytes)) } else { 0 };
     let spill_base = spill_base.wrapping_add(frame_delta);
 
     let ctx = X64EmitCtx {
         view,
+        va_start,
         names,
         call_mode,
         func_abi,
@@ -9742,6 +9810,87 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         x64::store_fp_disp(&mut code, double, vd, frame_reg, spill_off(spill_base, s));
                     }
                 }
+                Op::Fround => {
+                    // Round half away from zero (`round`/`roundf`; no SSE4.1 rounding mode is it), exact
+                    // on baseline SSE2: t = trunc(x) carrying x's sign (round(-0.3) is -0.0), d = x - t,
+                    // exact as t and x share a sign and |t| <= |x| < 2^52 (2^23 for f32), then
+                    // t + copysign(1, x) when |d| >= 0.5. NaN, +-Inf and |x| >= 2^52 (2^23) are
+                    // integral already (or NaN) and pass through unchanged.
+                    let double = fp_ty.ok_or(TierError::Refused {
+                        tier: TIER,
+                        inst: Some(u32_of(inst)),
+                        what: "non-fp x64 round op",
+                    })?;
+                    let (vd, sp) = dst_xmm(inst)?;
+                    let vs = load_xmm(&mut code, at_u32(view.data, inst), double, XMM14)?;
+                    let abs_mask = if double { 0x7fff_ffff_ffff_ffffu64 } else { 0x7fff_ffffu64 };
+                    let sign_mask = if double { 1u64 << 63 } else { 0x8000_0000u64 };
+                    let int_limit = if double { 0x4330_0000_0000_0000u64 } else { 0x4b00_0000u64 };
+                    let half_bits = if double { 0x3fe0_0000_0000_0000u64 } else { 0x3f00_0000u64 };
+                    let one_bits = if double { 0x3ff0_0000_0000_0000u64 } else { 0x3f80_0000u64 };
+                    if vs != XMM14 {
+                        x64::movfp_rr(&mut code, double, XMM14, vs);
+                    }
+                    // |x| >= the first float with no fraction bits (or NaN/Inf): unchanged.
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM14);
+                    x64::mov_rr(&mut code, true, R11, R10);
+                    if double {
+                        x64::mov_imm64(&mut code, R10, abs_mask);
+                        x64::alu_rr(&mut code, true, 0x21, R11, R10);
+                        x64::mov_imm64(&mut code, R10, int_limit);
+                        x64::alu_rr(&mut code, true, 0x39, R11, R10);
+                    } else {
+                        x64::alu_ri(&mut code, false, 4, R11, 0x7fff_ffff);
+                        x64::alu_ri(&mut code, false, 7, R11, 0x4b00_0000);
+                    }
+                    let to_unchanged = x64::jcc_rel32(&mut code, Cc::Ae);
+                    // XMM15 = trunc(x), with x's sign bit ORed in (keeps -0.0).
+                    x64::cvtts2si(&mut code, double, double, R11, XMM14);
+                    x64::cvtsi2s(&mut code, double, double, XMM15, R11);
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM14);
+                    x64::mov_imm64(&mut code, R11, sign_mask);
+                    x64::alu_rr(&mut code, double, 0x21, R10, R11);
+                    x64::mov_xmm_to_gpr(&mut code, double, R11, XMM15);
+                    x64::alu_rr(&mut code, double, 0x09, R11, R10);
+                    x64::mov_gpr_to_xmm(&mut code, double, XMM15, R11);
+                    // XMM14 = d = x - t; |d| < 0.5 keeps t (finite, so its bits order as its value).
+                    x64::fp_bin(&mut code, double, 0x5c, XMM14, XMM15);
+                    x64::mov_xmm_to_gpr(&mut code, double, R11, XMM14);
+                    if double {
+                        x64::mov_imm64(&mut code, R10, abs_mask);
+                        x64::alu_rr(&mut code, true, 0x21, R11, R10);
+                        x64::mov_imm64(&mut code, R10, half_bits);
+                        x64::alu_rr(&mut code, true, 0x39, R11, R10);
+                    } else {
+                        x64::alu_ri(&mut code, false, 4, R11, 0x7fff_ffff);
+                        x64::alu_ri(&mut code, false, 7, R11, 0x3f00_0000);
+                    }
+                    let skip_adj = x64::jcc_rel32(&mut code, Cc::B);
+                    // t += copysign(1.0, t): t carries x's sign.
+                    x64::mov_xmm_to_gpr(&mut code, double, R10, XMM15);
+                    x64::mov_imm64(&mut code, R11, sign_mask);
+                    x64::alu_rr(&mut code, double, 0x21, R10, R11);
+                    x64::mov_imm64(&mut code, R11, one_bits);
+                    x64::alu_rr(&mut code, double, 0x09, R10, R11);
+                    x64::mov_gpr_to_xmm(&mut code, double, XMM14, R10);
+                    x64::fp_bin(&mut code, double, 0x58, XMM15, XMM14);
+                    let adj_done = code.len();
+                    patch_rel32(&mut code, skip_adj, adj_done);
+                    if vd != XMM15 {
+                        x64::movfp_rr(&mut code, double, vd, XMM15);
+                    }
+                    let to_done = x64::jmp_rel32(&mut code);
+                    let unch_off = code.len();
+                    patch_rel32(&mut code, to_unchanged, unch_off);
+                    if vd != XMM14 {
+                        x64::movfp_rr(&mut code, double, vd, XMM14);
+                    }
+                    let done_off = code.len();
+                    patch_rel32(&mut code, to_done, done_off);
+                    if let Some(s) = sp {
+                        x64::store_fp_disp(&mut code, double, vd, frame_reg, spill_off(spill_base, s));
+                    }
+                }
                 Op::Fcopysign => {
                     let double = fp_ty.ok_or(TierError::Refused {
                         tier: TIER,
@@ -10578,6 +10727,24 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                         let ptr_v = at_u32(view.extra, at + 2);
                         let rptr = load_gpr(&mut code, ptr_v, R10)?;
                         x64::prefetcht0(&mut code, rptr, 0);
+                    } else if name == b"blaze.va_start_sysv64" {
+                        // psABI §3.5.7: `{ gp_offset: u32, fp_offset: u32, overflow_arg_area, reg_save_area }`.
+                        let Some(va) = ctx.va_start else {
+                            return Err(TierError::Refused {
+                                tier: TIER,
+                                inst: Some(u32_of(inst)),
+                                what: "`blaze.va_start_sysv64` outside a SysV64 C-variadic definition",
+                            });
+                        };
+                        let rdst = load_gpr(&mut code, at_u32(view.extra, at + 2), R10)?;
+                        x64::mov_imm64(&mut code, R11, u64::from(va.gp_offset));
+                        x64::store_disp(&mut code, 4, R11, rdst, 0);
+                        x64::mov_imm64(&mut code, R11, u64::from(va.fp_offset));
+                        x64::store_disp(&mut code, 4, R11, rdst, 4);
+                        x64::lea_base_disp(&mut code, true, R11, RBP, va.overflow_rbp);
+                        x64::store_disp(&mut code, 8, R11, rdst, 8);
+                        x64::lea_base_disp(&mut code, true, R11, RBP, va.save_rbp);
+                        x64::store_disp(&mut code, 8, R11, rdst, 16);
                     } else if name == b"llvm.x86.sse2.pause" {
                         code.extend_from_slice(&[0xF3, 0x90]);
                     } else if name == b"llvm.x86.xgetbv" {
@@ -10809,6 +10976,67 @@ mod tests {
             emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]),
             "expected xgetbv opcode 0F 01 D0 in {:02x?}",
             emitted.code.as_slice()
+        );
+    }
+
+    /// A SysV64 C-variadic definition keeps a 176-byte register save area: its prologue stores
+    /// all six argument GPRs and all eight argument XMMs `rbp`-relative before any named
+    /// parameter moves, and `blaze.va_start_sysv64` fills the `va_list`. `blaze.va_start_sysv64`
+    /// outside such a definition, and a Win64 variadic definition, are refused by name.
+    #[test]
+    fn emits_sysv64_c_variadic_definition_register_save_area() {
+        let alloc = test_alloc();
+        let build = |conv: Conv, variadic: Variadic| {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(conv, variadic, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let va_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            let va_start = b.intrinsic("blaze.va_start_sysv64", va_sig);
+            let slot = b.slot(24, 3, blaze_lir::func::SlotKind::Named);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let a = b.param(Ty::I64);
+            let va = b.slot_addr(slot);
+            let _ = b.target_intrinsic(va_start, &[va]);
+            let area = b.load(Ty::I64, Flags::NONE, va, 16, MemAttrs::aligned(3));
+            let r = b.binary(Op::Add, Flags::NONE, a, area);
+            b.ret(&[r]);
+            b.finish_checked().expect("variadic LIR builds")
+        };
+
+        let func = build(Conv::C, Variadic::Yes);
+        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+            .unwrap_or_else(|e| panic!("a SysV64 C-variadic definition emits: {e:?}"));
+        let code = emitted.code.as_slice();
+        // `movdqu [rbp + disp], xmmN` (N < 8: no REX): `F3 0F 7F` with rm = rbp, mod 01 or 10.
+        let xmm_saves = code
+            .windows(4)
+            .filter(|w| w[..3] == [0xf3, 0x0f, 0x7f] && w[3] & 7 == 5 && matches!(w[3] >> 6, 1 | 2))
+            .count();
+        assert_eq!(xmm_saves, 8, "all eight argument XMMs saved rbp-relative: {code:02x?}");
+        // `mov [rbp + disp], r64`: `REX.W(R) 89` with rm = rbp; rdi, rsi, rdx, rcx then r8, r9.
+        let gpr_saves: usize = [(0x48u8, 7u8), (0x48, 6), (0x48, 2), (0x48, 1), (0x4c, 0), (0x4c, 1)]
+            .iter()
+            .filter(|&&(rex, reg)| {
+                code.windows(3).any(|w| w[0] == rex && w[1] == 0x89 && w[2] & 7 == 5 && (w[2] >> 3) & 7 == reg && matches!(w[2] >> 6, 1 | 2))
+            })
+            .count();
+        assert_eq!(gpr_saves, 6, "all six argument GPRs saved rbp-relative: {code:02x?}");
+        assert!(emitted.unwind_frame.is_some(), "a C-variadic definition keeps a frame");
+
+        let not_variadic = build(Conv::C, Variadic::No);
+        let refused = emit_opt_x64(not_variadic.view(), &NoNames, CallMode::DirectBl, 0, alloc);
+        assert!(
+            matches!(refused, Err(blaze_tier::TierError::Refused { what, .. }) if what.contains("va_start_sysv64")),
+            "va_start outside a C-variadic definition is refused by name: {:?}",
+            refused.as_ref().err()
+        );
+        let win64 = build(Conv::Win64, Variadic::Yes);
+        let refused = emit_opt_x64(win64.view(), &NoNames, CallMode::DirectBl, 0, alloc);
+        assert!(
+            matches!(refused, Err(blaze_tier::TierError::Refused { what: "variadic Win64 signature", .. })),
+            "a Win64 C-variadic definition is refused by name: {:?}",
+            refused.as_ref().err()
         );
     }
 
@@ -11391,8 +11619,8 @@ mod tests {
             );
         }
 
-        // 2. Unary FP ops: Fneg, Fabs, Sqrt, Floor, Ceil, Ftrunc, Nearest (both baseline SSE2 and SSE4.1!).
-        for op in [Op::Fneg, Op::Fabs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest] {
+        // 2. Unary FP ops: Fneg, Fabs, Sqrt, Floor, Ceil, Ftrunc, Nearest, Fround (both baseline SSE2 and SSE4.1!).
+        for op in [Op::Fneg, Op::Fabs, Op::Sqrt, Op::Floor, Op::Ceil, Op::Ftrunc, Op::Nearest, Op::Fround] {
             for ty in [Ty::F32, Ty::F64] {
                 let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
                 let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty)], &[Param::of(ty)]);

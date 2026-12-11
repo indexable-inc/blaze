@@ -659,16 +659,17 @@ pub fn callers_from(walked: (u8, [u64; MOST_CALLERS], WalkEnd), rows: &[Row]) ->
     callers
 }
 
-/// Walks the interrupted thread's callers from its `fp` (x29) and `sp` into `out` (`None` off
-/// AArch64). Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
+/// Walks the interrupted thread's callers from its frame pointer (AArch64 x29, x86-64 rbp: both
+/// frame records are `[fp]` the caller's fp, `[fp + 8]` the return address) and `sp` into
+/// `out`. Marked `#[inline(never)]` so its stack frame does not overlap with `fault_frame`.
 #[inline(never)]
 fn fill_callers_into(out: &mut Option<Callers>, regs: &Regs, rows: &[Row]) {
-    let Regs::Arm64(a) = regs else {
-        *out = None;
-        return;
+    let (fp, sp) = match regs {
+        Regs::Arm64(a) => (a.x[29], a.sp),
+        Regs::X86_64(x) => (x.gpr[5], x.gpr[4]),
     };
-    let bounds = stack_bounds(a.sp);
-    let (len, ret, end) = walk_frames(a.x[29], bounds, &mut |at| read_stack_word(at));
+    let bounds = stack_bounds(sp);
+    let (len, ret, end) = walk_frames(fp, bounds, &mut |at| read_stack_word(at));
     let dst = out.get_or_insert(Callers { len: 0, ret: [0; MOST_CALLERS], at: [None; NAMED_CALLERS], end: WalkEnd::Top });
     dst.len = len;
     dst.ret = ret;
@@ -802,9 +803,21 @@ unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
     Some(Regs::Arm64(Arm64 { x: mc.regs, sp: mc.sp, pc: mc.pc, pstate: mc.pstate }))
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+unsafe fn thread_state(ctx: *mut c_void) -> Option<Regs> {
+    // SAFETY: the caller's contract; Linux's `ucontext_t` holds the saved registers inline.
+    let mc = unsafe { &(*ctx.cast::<os::ucontext_t>()).uc_mcontext };
+    let greg = |idx: c_int| usize::try_from(idx).ok().and_then(|i| mc.gregs.get(i).copied()).map(i64::cast_unsigned);
+    let mut gpr = [0u64; 16];
+    for (word, idx) in gpr.iter_mut().zip(os::GREGS_BY_ENCODING) {
+        *word = greg(idx)?;
+    }
+    Some(Regs::X86_64(blaze_launch::wire::fault::X86_64 { gpr, rip: greg(os::REG_RIP)?, rflags: greg(os::REG_EFL)? }))
+}
+
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "x86_64", target_os = "linux"))))]
 unsafe fn thread_state(_ctx: *mut c_void) -> Option<Regs> {
-    // Run mode is AArch64 only (`run_mode::run` refuses x86-64 before any code).
+    // Run mode is arm64 and x86-64 Linux only (`run_mode::run` refuses any other before code).
     None
 }
 

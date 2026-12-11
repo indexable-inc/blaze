@@ -1401,7 +1401,10 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                 }
 
                 let idiom_opts = SimdIdiomOpts {
-                    enable_tbl: true,
+                    // NEON `tbl16`/`tbl64` byte LUTs: x86-64 emits no `tbl64` and `tbl16` only
+                    // with AVX2, so a baseline x86-64 build refused the lowered loop
+                    // (`blaze_columns::enc::bits::unpack`'s scalar `swizzle_dyn`).
+                    enable_tbl: machine.arch == Arch::Arm64,
                     enable_dotprod: (machine.features & Machine::DOTPROD) != 0,
                     enable_sort_net: true,
                     enable_crc32: (machine.features & Machine::CRC32) != 0,

@@ -43,7 +43,7 @@
 //! ([`EhError::NoPersonality`]; run_mode/personality.rs); an outside name the run's binder
 //! does not bind, naming the record, the symbol and the name ([`RunModeError::Outside`]); an
 //! entry form none of `unit`, `c-main`, `hosted` and `comptime` ([`Start::parse`]); run
-//! mode on x86-64 (code records are AArch64). A parent's `Failed` stops the program with
+//! mode off arm64 and x86-64 Linux. A parent's `Failed` stops the program with
 //! [`STOPPED`] (D86) naming the function.
 //!
 //! **C names** (THE BINDER SEAM, run_mode/bind.rs): a record's `Space::Outside` target, from a
@@ -3511,12 +3511,13 @@ pub struct NativeMemory<'a, B: Bind> {
     /// observe two different `__dso_handle` values.
     lazy_native_pending: bool,
     /// Shared veneers for `observe::hook_entry`, `observe::span_entry`, and `observe::alloc_entry`
-    /// (reachable within ±128 MiB from every observe stub placed in the code area).
-    #[cfg(all(unix, target_arch = "aarch64"))]
+    /// (reachable within ±128 MiB from every observe stub placed in the code area); on x86-64,
+    /// whose stubs jump through an absolute word, the entries' own addresses.
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     hook_veneer: u64,
-    #[cfg(all(unix, target_arch = "aarch64"))]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     span_veneer: u64,
-    #[cfg(all(unix, target_arch = "aarch64"))]
+    #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
     alloc_veneer: u64,
     /// Emitted non-Count observe stubs per `(slot, kind)` with their run-view address (each emitted
     /// once; its trailing `.quad body` is updated atomically by `store_body_word`).
@@ -3627,6 +3628,13 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             next += crate::observe::VENEER;
             ((base + hv_off) as u64, (base + sv_off) as u64, (base + av_off) as u64)
         };
+        // x86-64 stubs jump through an absolute word: the entries themselves, no veneer.
+        #[cfg(all(unix, target_arch = "x86_64"))]
+        let (hook_veneer, span_veneer, alloc_veneer) = (
+            crate::observe::hook_entry as *const () as usize as u64,
+            crate::observe::span_entry as *const () as usize as u64,
+            crate::observe::alloc_entry as *const () as usize as u64,
+        );
         let _ = init_batch.finish().map_err(RunModeError::Sys)?;
         let hot_next = layout.hot;
         let at = |offset: usize| (base + offset) as u64;
@@ -3666,11 +3674,11 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             page_size: page,
             natives: None,
             lazy_native_pending: false,
-            #[cfg(all(unix, target_arch = "aarch64"))]
+            #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
             hook_veneer,
-            #[cfg(all(unix, target_arch = "aarch64"))]
+            #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
             span_veneer,
-            #[cfg(all(unix, target_arch = "aarch64"))]
+            #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
             alloc_veneer,
             observe_stubs: guard(cap::Vec::new(), alloc),
             count_stub_at: guard(cap::Vec::new(), alloc),
@@ -3992,11 +4000,11 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     stub_at[slot.index()] = at;
                     Ok(at)
                 }
-                #[cfg(not(all(unix, target_arch = "aarch64")))]
+                #[cfg(not(all(unix, any(target_arch = "aarch64", target_arch = "x86_64"))))]
                 ObserveKind::Hook | ObserveKind::Span | ObserveKind::Alloc(_) | ObserveKind::Mark => {
                     Err(RunModeError::NotBuilt { what: "hook, span, alloc and mark observe stubs on this platform" })
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
                 ObserveKind::Hook => {
                     let at = self.reserve(crate::observe::HOOK_STUB, 8)?;
                     let bytes = crate::observe::hook_stub_slot(at, self.hook_veneer, slot.0, 0)
@@ -4007,7 +4015,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
                 ObserveKind::Span => {
                     let at = self.reserve(crate::observe::SPAN_STUB, 8)?;
                     let bytes = crate::observe::span_stub(at, self.span_veneer, slot.0, 0)
@@ -4018,7 +4026,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
                 ObserveKind::Alloc(ak) => {
                     let at = self.reserve(crate::observe::ALLOC_STUB, 8)?;
                     let bytes = crate::observe::alloc_stub(at, self.alloc_veneer, ak, 0)
@@ -4029,7 +4037,7 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
                     with alloc = *alloc { stubs.push((slot, kind, at)); }
                     Ok(at)
                 }
-                #[cfg(all(unix, target_arch = "aarch64"))]
+                #[cfg(all(unix, any(target_arch = "aarch64", target_arch = "x86_64")))]
                 ObserveKind::Mark => Err(RunModeError::NotBuilt {
                     what: "mark observe stubs in run_mode (use Count, Hook, Span, or Alloc)",
                 }),
