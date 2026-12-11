@@ -298,6 +298,117 @@ jobs:
             fi
           done < "$yaml_list"
 
+          # Check 3: Prevent silent crates/blaze-toolchain/PINNED drift whenever a PR touches
+          # library/, pins/answers/{rustc,own_targets}.json, or blaze-std's default closure
+          # (mirrors .github/scripts/release-meta.sh so drift is caught on PRs in ~5s instead of
+          # breaking release.yaml later).
+          pin_drift_files=()
+          pin_updated=0
+          while IFS= read -r -d '' path; do
+            if [ "$path" = "crates/blaze-toolchain/PINNED" ]; then
+              pin_updated=1
+              break
+            fi
+          done < "$changed_list"
+
+          if [ "$pin_updated" -eq 0 ]; then
+            bstd_manifests=()
+            while IFS= read -r m; do
+              [ -n "$m" ] && bstd_manifests+=("$m")
+            done < <(find crates -maxdepth 4 -name Cargo.toml \
+              ! -path '*/target/*' ! -path '*/tests/*' ! -path '*/benches/*' ! -path '*/examples/*' ! -path '*/vendor/*' \
+              -type f | sort)
+
+            bstd_dirs=()
+            if [ "${#bstd_manifests[@]}" -gt 0 ]; then
+              while IFS= read -r d; do
+                [ -n "$d" ] && bstd_dirs+=("$d")
+              done < <(awk '
+                FNR == 1 {
+                  cur_dir = FILENAME
+                  sub(/\/Cargo\.toml$/, "", cur_dir)
+                  cur_pkg = ""
+                  section = ""
+                }
+                /^\[/ {
+                  section = $0
+                  sub(/[ \t]*#.*$/, "", section)
+                  next
+                }
+                section == "[package]" && cur_pkg == "" && /^[ \t]*name[ \t]*=/ {
+                  v = $0
+                  sub(/^[^"]*"/, "", v)
+                  sub(/".*$/, "", v)
+                  cur_pkg = v
+                  pkg_dir[cur_pkg] = cur_dir
+                  next
+                }
+                (section == "[dependencies]" || section ~ /^\[target\..*\.dependencies\]$/) && cur_pkg != "" {
+                  line = $0
+                  sub(/#.*$/, "", line)
+                  if (line ~ /optional[ \t]*=[ \t]*true/) next
+                  if (line ~ /^[ \t]*[A-Za-z0-9_-]+[ \t]*(\.|=)/) {
+                    k = line
+                    sub(/^[ \t]*/, "", k)
+                    sub(/[ \t]*(\.|=).*$/, "", k)
+                    if (line ~ /package[ \t]*=[ \t]*"/) {
+                      p = line
+                      sub(/^.*package[ \t]*=[ \t]*"/, "", p)
+                      sub(/".*$/, "", p)
+                      dep = p
+                    } else {
+                      dep = k
+                    }
+                    deps[cur_pkg] = deps[cur_pkg] "\t" dep
+                  }
+                }
+                END {
+                  q[1] = "blaze-std"; h = 1; t = 1
+                  while (h <= t) {
+                    p = q[h++]
+                    if (seen[p]++) continue
+                    if (p in pkg_dir) {
+                      print pkg_dir[p]
+                      n = split(deps[p], arr, "\t")
+                      for (i = 2; i <= n; i++) {
+                        if (arr[i] != "" && !seen[arr[i]]) q[++t] = arr[i]
+                      }
+                    }
+                  }
+                }
+              ' "${bstd_manifests[@]}" | sort -u)
+            fi
+
+            while IFS= read -r -d '' path; do
+              [ -z "$path" ] && continue
+              case "$path" in
+                .*/|*/*/.|*/target/*) continue ;;
+              esac
+              is_tc_input=0
+              case "$path" in
+                library/*|pins/answers/rustc.json|pins/answers/own_targets.json)
+                  is_tc_input=1
+                  ;;
+                *)
+                  for d in "${bstd_dirs[@]}"; do
+                    if [ "$path" = "$d" ] || [[ "$path" == "$d/"* ]]; then
+                      is_tc_input=1
+                      break
+                    fi
+                  done
+                  ;;
+              esac
+              if [ "$is_tc_input" -eq 1 ]; then
+                pin_drift_files+=("$path")
+              fi
+            done < "$changed_list"
+
+            if [ "${#pin_drift_files[@]}" -gt 0 ]; then
+              echo "::error file=crates/blaze-toolchain/PINNED::Toolchain input(s) changed (${pin_drift_files[0]}$([ "${#pin_drift_files[@]}" -gt 1 ] && printf ' +%d more' "$(( ${#pin_drift_files[@]} - 1 ))")) without refreshing crates/blaze-toolchain/PINNED; run: blaze run -q -p scripts-release --bin toolchain_cut -- '{\"tree\": \".\", \"shelf\": \"~/.blaze/toolchain\", \"sources\": \"~/.blaze/sources\", \"registry\": \"~/.blaze/registry\", \"write_pin\": true, \"fetch\": true}'"
+              hard_fail=1
+            fi
+          fi
+
           # Emit crisp Job Summary (and print to step log).
           summary_file="${GITHUB_STEP_SUMMARY:-/dev/null}"
           {
@@ -318,6 +429,11 @@ jobs:
               printf '| All `.github/` Actions pinned to 40-char SHA | PASS | 0 |\n'
             else
               printf '| All `.github/` Actions pinned to 40-char SHA | FAIL | %d |\n' "${#unpinned_actions[@]}"
+            fi
+            if [ "${#pin_drift_files[@]}" -eq 0 ]; then
+              printf '| `crates/blaze-toolchain/PINNED` in sync with toolchain inputs | PASS | 0 |\n'
+            else
+              printf '| `crates/blaze-toolchain/PINNED` in sync with toolchain inputs | FAIL | %d |\n' "${#pin_drift_files[@]}"
             fi
             if [ "${#unsafe_highlights[@]}" -eq 0 ]; then
               printf '| New `unsafe` / `extern "C"` in Tier 1/2 | NONE | 0 |\n'
@@ -358,6 +474,13 @@ jobs:
             if [ "${#unpinned_actions[@]}" -gt 0 ]; then
               printf '### Blocking: Unpinned GitHub Actions\n'
               for hit in "${unpinned_actions[@]}"; do
+                printf -- '- `%s`\n' "$hit"
+              done
+              printf '\n'
+            fi
+            if [ "${#pin_drift_files[@]}" -gt 0 ]; then
+              printf '### Blocking: Stale `crates/blaze-toolchain/PINNED`\n'
+              for hit in "${pin_drift_files[@]}"; do
                 printf -- '- `%s`\n' "$hit"
               done
               printf '\n'
