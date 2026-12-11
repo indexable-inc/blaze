@@ -875,7 +875,7 @@ pub struct Overlay<'a, L> {
     /// with [`EngineError::ViewRefused`]. A view answers infallibly, so the refusal is kept here.
     refused: AtomicBool,
     /// Each visited cell's stale readers (the module's "Stale counts").
-    stale: SMap<'a, CellId, u32>,
+    stale: CellTable<'a, u32>,
     /// Only these readers can have reversed a membership change in this request.
     replaced_again: SSet<'a, Name>,
     /// The `saw` questions `take_row` asked and the reads they compared, for the engine's report.
@@ -910,7 +910,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             owed_cells,
         };
         Ok(Overlay {
-            last, work, plant, refused: AtomicBool::new(false), stale: BTreeMap::new_in(alloc),
+            last, work, plant, refused: AtomicBool::new(false), stale: CellTable::new_in(alloc),
             replaced_again: BTreeSet::new_in(alloc), saw_calls: 0, compared: 0,
         })
     }
@@ -1025,6 +1025,12 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
 
     /// Takes `name`'s row out of the tables, giving its facts and lists; `None`: no row.
     pub fn take_row(&mut self, name: Name) -> Result<Option<Taken<'a>>, EngineError> {
+        Ok(self.take_row_with_grown(name)?.map(|(taken, _)| taken))
+    }
+
+    /// Like [`Self::take_row`], plus a conservative `has_grown` hint (`false` only when the
+    /// single-page fast path proved `name` has no `FILES` entry in `last` or `work.by_file`).
+    pub(crate) fn take_row_with_grown(&mut self, name: Name) -> Result<Option<(Taken<'a>, bool)>, EngineError> {
         let alloc = self.work.alloc;
         if let Some(slot) = self.work.rows.get_mut(&name) {
             self.replaced_again.insert(name);
@@ -1041,9 +1047,24 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             for (cell, digest) in row.defines.iter() {
                 defines.push((*cell, CellDigest::of(digest)));
             }
-            return Ok(Some(Taken { facts: RowFacts::of(&row), reads, defines, from_last: false }));
+            return Ok(Some((Taken { facts: RowFacts::of(&row), reads, defines, from_last: false }, true)));
         }
         let Some(task) = self.last.task(&name) else { return Ok(None) };
+        if self.stale.is_empty() && self.plant == Plant::None
+            && let Some(fast) = self.last.take_row_fast(task, Alloc::from(alloc))?
+        {
+            let Some((facts, fast_reads, fast_defines, last_has_grown)) = fast else {
+                return Ok(None);
+            };
+            let mut reads = Vec::with_capacity_in(fast_reads.len(), alloc);
+            reads.extend_from_slice(fast_reads.as_slice());
+            let mut defines = Vec::with_capacity_in(fast_defines.len(), alloc);
+            defines.extend_from_slice(fast_defines.as_slice());
+            defines.sort_unstable_by_key(|(cell, _)| *cell);
+            let has_grown = last_has_grown || self.work.by_file.contains_key(&name);
+            self.work.rows.insert(name, None);
+            return Ok(Some((Taken { facts, reads, defines, from_last: true }, has_grown)));
+        }
         let Some(facts) = self.last_facts(task)? else { return Ok(None) };
         let mut reads = Vec::new_in(alloc);
         let mut stale_seen: SVec<'a, (CellId, ContentId)> = Vec::new_in(alloc);
@@ -1121,7 +1142,7 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
         }
         self.work.rows.insert(name, None);
-        Ok(Some(Taken { facts, reads, defines, from_last: true }))
+        Ok(Some((Taken { facts, reads, defines, from_last: true }, true)))
     }
 
     /// Puts `name`'s row as this request made it; its stale reads of counted cells join the
@@ -1254,7 +1275,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     pub(crate) fn prepare_saw(&self, id: CellId, now: ContentId) -> SawCell<L::Cell> {
         let last_cell = self.last.cell(&id);
         let moved_now = last_cell.is_some_and(|cell| self.moved_now(&id, cell));
-        let last_moved = last_cell.map_or(Serial(0), |cell| self.last.moved(cell));
+        let last_moved = if moved_now && self.plant != Plant::GenSawIgnoresRequest {
+            Serial(0)
+        } else {
+            last_cell.map_or(Serial(0), |cell| self.last.moved(cell))
+        };
         SawCell { id, now, last_cell, moved_now, last_moved }
     }
 
@@ -1597,7 +1622,9 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
             }
         }
         out.sort_unstable();
-        self.work.by_file.insert(file, None);
+        if !out.is_empty() {
+            self.work.by_file.insert(file, None);
+        }
         Ok(out)
     }
 
@@ -1649,6 +1676,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// `id` moved at `at` while a reader of it may not have seen it.
     pub fn owe_cell(&mut self, id: CellId, at: Gen) {
         self.work.owed_cells.insert(id, at);
+    }
+
+    /// Whether `id` is currently in the owed-cells map.
+    pub(crate) fn is_owed_cell(&self, id: &CellId) -> bool {
+        self.work.owed_cells.contains_key(id)
     }
 
     /// Every reader of `id` saw it.

@@ -82,6 +82,14 @@ impl<'a, V> CellTable<'a, V> {
         self.lookup::<false>(id)
     }
 
+    pub fn get_mut(&mut self, id: &CellId) -> Option<&mut V> {
+        if self.is_empty() {
+            return None;
+        }
+        let (_, row) = self.probe::<false>(id, tag(id)).ok()?;
+        Some(&mut self.rows[row].1)
+    }
+
     fn lookup<const TAG_ONLY: bool>(&self, id: &CellId) -> Option<&V> {
         if self.is_empty() {
             return None;

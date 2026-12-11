@@ -949,6 +949,26 @@ impl<'b> StoredRow<'b> {
         self.to_owned_with_tasks_inner(tasks, alloc, |_, _| {})
     }
 
+    /// Materializes this row (compact or self-contained) into an owned [`Row`], reporting every
+    /// attached `bloom_runs` entry `(cid, bloom)` in wire order before any `CellId` re-sorting.
+    pub fn to_owned_with_blooms<'a>(
+        &self,
+        tasks: Option<&TaskTable<'_>>,
+        alloc: SharedAlloc<'a>,
+        mut on_bloom: impl FnMut(CellId, ModBloom),
+    ) -> Row<'a> {
+        if let Some(tasks) = tasks.filter(|_| self.global_delta || self.gen_reads) {
+            return self.to_owned_with_tasks_inner(tasks, alloc, on_bloom);
+        }
+        let row = self.to_owned(alloc);
+        for (read_idx, bloom) in self.bloom_runs() {
+            if let Some(&(cid, _)) = row.reads.get(usize::from(read_idx)) {
+                on_bloom(cid, bloom);
+            }
+        }
+        row
+    }
+
     /// Materializes a compact generation-checked row into an owned [`Row`] and reports each
     /// attached `bloom_runs` entry `(cid, bloom)` against wire-order reads BEFORE restoring
     /// canonical `CellId` order.
@@ -2383,6 +2403,46 @@ impl<'b> VerifiedPage<'b> {
     pub fn file_members_len_with_tasks(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> usize {
         let t = if self.is_compact() { tasks } else { None };
         self.file_members_with_tasks(wanted, t).len() / FILE_MEMBER_V7
+    }
+
+    /// O(1) when this page has no `FILES` entries, otherwise O(log F) check for whether `wanted`
+    /// has a stored `FILES` entry (e.g. a file plan or a grower's grown tasks).
+    #[inline]
+    pub fn has_file_with_tasks(&self, wanted: Name, tasks: Option<&TaskTable<'_>>) -> bool {
+        let from = self.first.get(FILES).copied().unwrap_or(0);
+        let to = self.first.get(FILES + 1).copied().unwrap_or(from);
+        if from == to {
+            return false;
+        }
+        let t = if self.is_compact() { tasks } else { None };
+        !self.file_members_with_tasks(wanted, t).is_empty()
+    }
+
+    /// All live members of `wanted`'s stored file plan with each standing member's certified key
+    /// on either a compact `TaskTable` or self-contained `BEP8` page, alongside an exact upper
+    /// bound on the member count from a single `FILES` lookup.
+    pub fn file_member_keys_with_tasks_counted<'s>(
+        &'s self,
+        wanted: Name,
+        tasks: &'s TaskTable<'_>,
+    ) -> (usize, impl Iterator<Item = (Name, Option<Key>)> + 's) {
+        let t = if self.is_compact() { Some(tasks) } else { None };
+        let dicts = self.dicts;
+        let members = self.file_members_with_tasks(wanted, t);
+        let cap = members.len() / FILE_MEMBER_V7;
+        let iter = members.chunks_exact(FILE_MEMBER_V7).filter_map(move |b| {
+            let name = match t {
+                Some(t) => t.name_of(TaskId(word(b)))?,
+                None => dicts.name(word(b)),
+            };
+            let standing = if b.get(4).copied() == Some(1) {
+                Some(Key(dicts.id(word(b.get(5..).unwrap_or(&[])))))
+            } else {
+                None
+            };
+            Some((name, standing))
+        });
+        (cap, iter)
     }
 
     /// All live members of `wanted`'s stored file plan with each standing member's certified key
