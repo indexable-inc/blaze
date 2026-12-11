@@ -29,21 +29,21 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -fsanitize=address
   tools/mblaze/src/trait_solver.c tools/mblaze/src/workspace.c tools/mblaze/src/parser.c \
   tools/mblaze/src/resolve.c tools/mblaze/src/emit_c99.c tools/mblaze/src/main.c -o /tmp/mblaze
 
-# 2. Run full suite (25/25 tests incl. 27 real crates live + 16 leaf .o + 29 full real crates .o + 5-mod harness)
+# 2. Run full suite (27/27 tests incl. 37 real crates live + 16 leaf .o + 39 full real crates .o + 5-mod harness)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/tests/verify_stage0.c -o /tmp/verify_stage0
 /tmp/verify_stage0 --ladder /tmp/mblaze tools/mblaze cc -fsanitize=address,undefined
 
-# 3. Run zero-dep DDC SHA-256 chain verifier across all 70 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
+# 3. Run zero-dep DDC SHA-256 chain verifier across all 82 targets (pass --cc1 clang --cc2 gcc-14 --cc3 filcc for 3-family DDC)
 cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
   tools/mblaze/src/verify_chain.c -o /tmp/verify_chain
 /tmp/verify_chain
 ```
 
-## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–J)
+## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–K)
 
-- **Wired Engines & Runtime Shims (Waves F–J):**
-  - **Foundation Spine & Core Data/Concurrency/SemVer/Paths (Waves H–J):** **29/29** complete unmodified real Blaze crates compile to strict ISO C99 `.o` (27 executing live under ASan+UBSan, 70/70 DDC SHA-256 verified), including `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-hex`, `blaze-base64`, `blaze-zstd`, `blaze-deflate`, `blaze-glob`, `blaze-radix`, `blaze-paths`, `blaze-spin`, `blaze-data` (39.3K C99 lines), `blaze-semver`, and `blaze-queue` — with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols! Wave J added `?` `From<E1>` error conversion, comptime `str::as_bytes`/`slice::split_at`/`str::from_utf8`/`Self`, `eval_const_u64` const-struct field access & `div_ceil`, blanket trait default methods on `&dyn Trait`, `NonZero*::MIN/MAX`, `f32`/`f64` IEEE-754 consts & methods, `char::encode_utf8`/`escape_debug`, `Ordering::then_with`, `<str as Ord>::cmp`, `i128` checked math, `UnsafeCell::get`, `NonNull::slice_from_raw_parts`, and recursive enum unification.
+- **Wired Engines & Runtime Shims (Waves F–K):**
+  - **40 Real Crates (`39/39` full `.o` + `blaze_sys` PAL; `29/72` = 40.3% of slimmed `blaze-bootstrap`) + 37 Live ASan+UBSan Execution (Waves H–K):** **39/39** complete unmodified real Blaze crates compile to strict ISO C99 `.o` (**37 executing live under ASan+UBSan, 82/82 DDC SHA-256 verified**), including `blaze-own` (55 files / 56.6K LOC / 205 `using` clauses), `blaze-text` (55.7K C99 lines + compile-time 128-bit Ryu `POW5`/`POW5_INV` tables), `blaze-tar` (66.6K C99 lines), `blaze-cond` (77.0K C99 lines BDD/cfg solver), `blaze-data` (39.3K C99 lines), `blaze-zstd`, `blaze-deflate`, `blaze-regex`, `blaze-roots`, `blaze-meter`, `blaze-reclaim`, `blaze-trace`, `blaze-machine`, `blaze-units`, `blaze-semver`, and `blaze-queue` — with zero duplicate `--extern` or `mb_lib_keep_*` linker symbols and full Linux 8 MB ASan stack + strict C99 `posix_madvise` cleanliness! Wave K added `#[rustc_comptime]` body stubbing, `const_eval` `&mut self` writeback + 128-bit static table emission, `dyn Trait` vtable/coercion/DST fixes, trait-vs-trait and trait-vs-inherent `__t__<Trait>` method disambiguation, `ManuallyDrop<T>` auto-deref, `#[derive(Default)]` `T::default()`, `RangeBounds`, `MbUtf8Chunks`/`MbUtf8Chunk`, `Iter::try_fold`/`skip_while`/`flatten`, `FilterIter::all`/`any`, `iter::from_fn` `.any()`/`.all()`, `slice::binary_search`/`sort_unstable_by_key`, `Reverse<T>`, and iterative `else if` flattening in `resolve.c`/`emit_c99.c`.
   - `src/core_prelude.{h,c}` wired into `resolve.c` (58 built-in `core::`/`alloc::` types including
     `Location`, `Allocator`, `NonZero*`, `Ordering`, `Pin`, `Layout`, `ManuallyDrop`, `Simd`; 69
     built-in traits; 393 methods).

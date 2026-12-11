@@ -99,13 +99,13 @@ static inline int32_t mb_sys_mprotect(uint8_t *addr, size_t len, uint32_t prot_b
 }
 
 static inline int32_t mb_sys_madvise(uint8_t *addr, size_t len, uint32_t advice_code) {
-#if MBLAZE_PAL_POSIX
+#if MBLAZE_PAL_POSIX && defined(MADV_NORMAL) && defined(MADV_DONTNEED)
     int adv = MADV_NORMAL;
     switch (advice_code) {
         case 1u: adv = MADV_DONTNEED; break;
 #if defined(MADV_FREE_REUSABLE)
         case 2u: adv = MADV_FREE_REUSABLE; break;
-#elif defined(MADV_DONTNEED)
+#else
         case 2u: adv = MADV_DONTNEED; break;
 #endif
 #if defined(MADV_FREE_REUSE)
@@ -120,6 +120,19 @@ static inline int32_t mb_sys_madvise(uint8_t *addr, size_t len, uint32_t advice_
         return (int32_t)errno;
     }
     return 0;
+#elif MBLAZE_PAL_POSIX && defined(POSIX_MADV_NORMAL) && defined(POSIX_MADV_DONTNEED)
+    int adv = POSIX_MADV_NORMAL;
+    int rc;
+    switch (advice_code) {
+        case 1u: adv = POSIX_MADV_DONTNEED; break;
+        case 2u: adv = POSIX_MADV_DONTNEED; break;
+#if defined(POSIX_MADV_WILLNEED)
+        case 4u: adv = POSIX_MADV_WILLNEED; break;
+#endif
+        default: adv = POSIX_MADV_NORMAL; break;
+    }
+    rc = posix_madvise((void *)addr, len, adv);
+    return (rc != 0) ? (int32_t)rc : 0;
 #else
     (void)addr;
     (void)len;

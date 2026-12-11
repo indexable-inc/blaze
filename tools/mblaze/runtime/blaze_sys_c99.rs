@@ -88,6 +88,28 @@ impl Errno {
             Errno::Other(v) => v,
         }
     }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Errno::Perm => "EPERM",
+            Errno::NoEnt => "ENOENT",
+            Errno::Srch => "ESRCH",
+            Errno::Intr => "EINTR",
+            Errno::Io => "EIO",
+            Errno::Badf => "EBADF",
+            Errno::Again => "EAGAIN",
+            Errno::NoMem => "ENOMEM",
+            Errno::Acces => "EACCES",
+            Errno::Fault => "EFAULT",
+            Errno::Exist => "EEXIST",
+            Errno::NotDir => "ENOTDIR",
+            Errno::IsDir => "EISDIR",
+            Errno::Inval => "EINVAL",
+            Errno::Pipe => "EPIPE",
+            Errno::NoSys => "ENOSYS",
+            Errno::Other(_) => "EOTHER",
+        }
+    }
 }
 
 impl fmt::Display for Errno {
@@ -349,5 +371,54 @@ pub mod posix {
             }
             Ok(u)
         }
+    }
+}
+
+pub mod macos {
+    use super::Errno;
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct ThreadCounts {
+        pub user_mach: u64,
+        pub system_mach: u64,
+        pub instructions: u64,
+        pub cycles: u64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Timeval {
+        pub sec: i64,
+        pub usec: i64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct Rusage {
+        pub user: Timeval,
+        pub system: Timeval,
+        pub minflt: i64,
+        pub majflt: i64,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub struct RusageInfoV4 {
+        pub words: [u64; 37],
+    }
+
+    impl RusageInfoV4 {
+        pub const MOST_FOOTPRINT: usize = 27;
+        pub const INSTRUCTIONS: usize = 35;
+        pub const CYCLES: usize = 36;
+    }
+
+    pub fn timebase() -> (u32, u32) {
+        (1, 1)
+    }
+
+    pub fn thread_counts() -> Result<ThreadCounts, Errno> {
+        Err(Errno::NoSys)
+    }
+
+    pub fn process_usage() -> Result<(Rusage, RusageInfoV4), Errno> {
+        Err(Errno::NoSys)
     }
 }

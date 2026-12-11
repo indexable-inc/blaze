@@ -162,6 +162,18 @@ static const Stage0Case CASES[] = {
         "tests/25_wavej_live_paths_spin_data_semver_queue.rs",
         "paths=tools/mblaze/src spin_rounds=16 data_pos=1337 semver_lim=1024 qsum=60\n",
         7
+    },
+    {
+        "26_wavek_live_text_units_tar_cond",
+        "tests/26_wavek_live_text_units_tar_cond.rs",
+        "text_bytes=15 parsed=-42 units_bytes=1536 len_nm=2500000 tar_ok=1 tar_none=1 cond_ok=1\n",
+        8
+    },
+    {
+        "27_wavek_live_regex_roots_meter_reclaim_trace_machine",
+        "tests/27_wavek_live_regex_roots_meter_reclaim_trace_machine.rs",
+        "re_ok=1 roots_ok=1 meter=3/1500/13 reclaim=42/0 trace_ok=1 mach=2/99\n",
+        9
     }
 };
 
@@ -228,7 +240,21 @@ static const RealLeafTarget RUNG1_REAL_LEAVES[] = {
     { "crates/blaze-spin/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs " },
     { "crates/blaze-data/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
     { "crates/blaze-semver/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs --extern blaze_data=crates/blaze-data/src/lib.rs " },
-    { "crates/blaze-queue/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_spin=crates/blaze-spin/src/lib.rs " }
+    { "crates/blaze-queue/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_spin=crates/blaze-spin/src/lib.rs " },
+    /* Wave K: +10 MORE COMPLETE unmodified real Blaze crates -> strict ISO C99 .o (39/39 total + blaze_sys PAL = 40!)
+     * `blaze-machine`, `blaze-regex`, `blaze-reclaim`, `blaze-trace`, `blaze-roots`, `blaze-meter`,
+     * `blaze-text` (55.7K C99 lines + comptime 128-bit Ryu POW5/POW5_INV tables), `blaze-units`,
+     * `blaze-tar` (66.6K C99 lines), and `blaze-cond` (77.0K C99 lines BDD/cfg solver)! */
+    { "crates/blaze-machine/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs " },
+    { "crates/blaze-regex/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
+    { "crates/blaze-reclaim/src/lib.rs", "" },
+    { "crates/blaze-trace/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
+    { "crates/blaze-roots/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_blake3=crates/blaze-blake3/src/lib.rs --extern blaze_glob=crates/blaze-glob/src/lib.rs " },
+    { "crates/blaze-meter/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs " },
+    { "crates/blaze-text/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs " },
+    { "crates/blaze-units/src/lib.rs", "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_hex=crates/blaze-hex/src/lib.rs --extern blaze_text=crates/blaze-text/src/lib.rs " },
+    { "crates/blaze-tar/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs " },
+    { "crates/blaze-cond/src/lib.rs", "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs --extern blaze_int=crates/blaze-int/src/lib.rs --extern blaze_memchr=crates/blaze-memchr/src/lib.rs --extern blaze_own=crates/blaze-own/src/lib.rs --extern blaze_blake3=crates/blaze-blake3/src/lib.rs " }
 };
 
 static bool read_file_bytes(const char *path, char *buf, size_t cap, size_t *out_len) {
@@ -295,7 +321,7 @@ static bool run_case(
     size_t idx,
     const Stage0Case *tc
 ) {
-    char cmd[2048];
+    char cmd[4096];
     char c_path[256];
     char c_path_b[256];
     char bin_path[256];
@@ -317,7 +343,7 @@ static bool run_case(
     n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_stage0_%lu.out", (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
-    char ext_flags[1024];
+    char ext_flags[2048];
     if (tc->extern_mode == 1) {
         n = snprintf(ext_flags, sizeof(ext_flags),
                      "--extern ext_fmt_core=%s/tests/ext_fmt_core.rs "
@@ -386,6 +412,39 @@ static bool run_case(
                      "--extern blaze_data=crates/blaze-data/src/lib.rs "
                      "--extern blaze_semver=crates/blaze-semver/src/lib.rs "
                      "--extern blaze_queue=crates/blaze-queue/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 8) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                     "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                     "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                     "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                     "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                     "--extern blaze_text=crates/blaze-text/src/lib.rs "
+                     "--extern blaze_units=crates/blaze-units/src/lib.rs "
+                     "--extern blaze_sha256=crates/blaze-sha256/src/lib.rs "
+                     "--extern blaze_tar=crates/blaze-tar/src/lib.rs "
+                     "--extern blaze_cond=crates/blaze-cond/src/lib.rs ");
+        if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
+    } else if (tc->extern_mode == 9) {
+        n = snprintf(ext_flags, sizeof(ext_flags),
+                     "--extern blaze_sys=tools/mblaze/runtime/blaze_sys_c99.rs "
+                     "--extern blaze_int=crates/blaze-int/src/lib.rs "
+                     "--extern blaze_fixed=crates/blaze-fixed/src/lib.rs "
+                     "--extern blaze_memchr=crates/blaze-memchr/src/lib.rs "
+                     "--extern blaze_own=crates/blaze-own/src/lib.rs "
+                     "--extern blaze_hex=crates/blaze-hex/src/lib.rs "
+                     "--extern blaze_blake3=crates/blaze-blake3/src/lib.rs "
+                     "--extern blaze_spin=crates/blaze-spin/src/lib.rs "
+                     "--extern blaze_glob=crates/blaze-glob/src/lib.rs "
+                     "--extern blaze_regex=crates/blaze-regex/src/lib.rs "
+                     "--extern blaze_roots=crates/blaze-roots/src/lib.rs "
+                     "--extern blaze_meter=crates/blaze-meter/src/lib.rs "
+                     "--extern blaze_reclaim=crates/blaze-reclaim/src/lib.rs "
+                     "--extern blaze_trace=crates/blaze-trace/src/lib.rs "
+                     "--extern blaze_machine=crates/blaze-machine/src/lib.rs ");
         if (n < 0 || (size_t)n >= sizeof(ext_flags)) { return false; }
     } else {
         ext_flags[0] = '\0';
@@ -569,10 +628,10 @@ static bool run_rung1_real_leaves(
 
 static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("\n--- mblaze 2-Stage Bootstrap Ladder ---\n");
-    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..J (%lu/%lu tests, DDC-deterministic): %s\n",
+    (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..K (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 29/29 FULL real crates .o (blaze-fixed, edition, blaze-unicode, blaze-phf, blaze-int, rustc_lexer, blaze-rng, blaze-leb128, blaze-memchr, blaze-bitflags, blaze-sha256, blaze-blake3, blaze-sha1, blaze-sfi-verify, blaze-text-size, blaze-sniff, blaze-query, blaze-own, blaze-hex, blaze-base64, blaze-zstd, blaze-deflate, blaze-glob, blaze-radix, blaze-paths, blaze-spin, blaze-data, blaze-semver, blaze-queue) + 27-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 39/39 FULL real crates .o (+ blaze_sys PAL = 40 total; 29/72 = 40.3%% slimmed blaze-bootstrap) + 37-crate live ASan+UBSan run: %s\n",
                  rung1_ok ? "VERIFIED" : "FAILED");
     (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + Cargo features + portable core::simd + blaze_sys_c99 PAL + zero-dup extern linkage): VERIFIED\n");
     (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
