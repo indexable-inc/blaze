@@ -563,16 +563,16 @@ $check_tail"; fi
 
 Run \`blaze check\` in any Rust project to finish setting it up."
     elif [ "$check_status" -ne 0 ]; then
-        # A 404 or 410 means the release names files it does not publish. Any other trouble
-        # fetching the pinned toolchain (no answer, a proxy's 403 or 407, a 429 or 5xx, the fetch's
-        # own time limit, another process holding the shelf lock) is the network or the server, and
-        # the first build retries it. Every other failure is blaze itself.
-        if grep -Eq 'HTTP (404|410)' "$tmp/check"; then
-            check_download_failed=""
-        elif grep -Eq 'streaming sysroot from|failed fetching pinned toolchain|waiting for toolchain shelf lock' "$tmp/check"; then
+        # blaze reports any trouble fetching the pinned toolchain the same way, so look at what the
+        # fetch said. A 404 or 410, a checksum or bundle it refused, or a fetch that ran but left no
+        # toolchain mean the release itself is wrong. No answer, a proxy's 403 or 407, a 408, 429 or
+        # 5xx, a time limit, or another process holding the shelf lock are the network or the
+        # server, and the first build retries them. Anything else is blaze itself.
+        check_download_failed=""
+        if grep -Eq 'HTTP (404|410)|SHA-256 mismatch|BZSB01 bundle:|shelf blob [0-9a-f]* invalid|the .fetch. feature|succeeded without installing' "$tmp/check"; then
+            :
+        elif grep -Eq 'streaming sysroot from [^ ]*: (HTTP (403|407|408|429|5[0-9][0-9])|[^H])|sysroot fetch --target [^ ]*. timed out after|timed out waiting for|waiting for toolchain shelf lock' "$tmp/check"; then
             check_download_failed=1
-        else
-            check_download_failed=""
         fi
         if [ -n "$check_download_failed" ]; then
             check_warn="blaze ${tag:+${tag#v} }is installed, but Rust could not be downloaded to check a hello-world crate.$check_tail
