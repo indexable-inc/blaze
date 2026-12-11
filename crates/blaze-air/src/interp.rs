@@ -617,6 +617,17 @@ fn float_value(ty: Ty, bits: u128) -> Result<f64, EvalOutcome> {
     }
 }
 
+fn int_to_float(op: Op, bits: u128, from_width: u32, to: Ty) -> Result<u128, EvalOutcome> {
+    let raw = bits & width_mask(from_width);
+    match (op == Op::SitoFp, to) {
+        (true, Ty::F32) => Ok(u128::from((sign_extend(raw, from_width) as f32).to_bits())),
+        (true, Ty::F64) => Ok(u128::from((sign_extend(raw, from_width) as f64).to_bits())),
+        (false, Ty::F32) => Ok(u128::from((raw as f32).to_bits())),
+        (false, Ty::F64) => Ok(u128::from((raw as f64).to_bits())),
+        _ => Err(EvalOutcome::EvalFailed("unsupported integer-to-float conversion")),
+    }
+}
+
 fn float_to_int(op: Op, flags: Flags, value: f64, width: u32) -> Result<u128, EvalOutcome> {
     let signed = op == Op::FptoSi;
     let upper = f64::from_bits((1023 + u64::from(width - u32::from(signed))) << 52);
@@ -1182,6 +1193,15 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             float_to_int(op, flags, value, width)
                         })?
                     }
+                    Op::UitoFp | Op::SitoFp => {
+                        let input = o.value();
+                        let from = view.ty(input).lane();
+                        let from_width = from.bits(ptr_bits);
+                        let to = ty.lane();
+                        map_lanes(ty, ptr_bits, |i| {
+                            int_to_float(op, lane(vals[input.index()], i, from_width)?, from_width, to)
+                        })?
+                    }
                     Op::Bitcast => {
                         let a = o.value();
                         let from = view.ty(a);
@@ -1397,7 +1417,65 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                     }
                     Op::Trap => return Err(EvalOutcome::Trapped(o.imm())),
                     Op::Unreachable => return Err(ub(UbKind::Unreachable)),
-                    _ => return Err(EvalOutcome::EvalFailed("unsupported Stage B operation")),
+                    Op::Param
+                    | Op::Umulhi
+                    | Op::Smulhi
+                    | Op::UaddOverflow
+                    | Op::SaddOverflow
+                    | Op::UsubOverflow
+                    | Op::SsubOverflow
+                    | Op::UmulOverflow
+                    | Op::SmulOverflow
+                    | Op::Sqrt
+                    | Op::Floor
+                    | Op::Ceil
+                    | Op::Ftrunc
+                    | Op::Nearest
+                    | Op::Fround
+                    | Op::Fma
+                    | Op::Fmuladd
+                    | Op::Expose
+                    | Op::FromExposed
+                    | Op::PtrWithAddr
+                    | Op::FuncAddr
+                    | Op::TlsAddr
+                    | Op::AtomicLoad
+                    | Op::AtomicStore
+                    | Op::AtomicRmw
+                    | Op::Cmpxchg
+                    | Op::Fence
+                    | Op::ReduceFmin
+                    | Op::ReduceFmax
+                    | Op::MaskedLoad
+                    | Op::MaskedStore
+                    | Op::Gather
+                    | Op::Scatter
+                    | Op::CallIndirect
+                    | Op::TargetIntrinsic
+                    | Op::Asm
+                    | Op::FrameAddress
+                    | Op::ReturnAddress
+                    | Op::StackPointer
+                    | Op::Resume
+                    | Op::Invoke
+                    | Op::InvokeIndirect
+                    | Op::TailCallIndirect
+                    | Op::AsmBr
+                    | Op::Suspend
+                    | Op::Cancelled
+                    | Op::AddrSpaceCast
+                    | Op::GpuBarrier
+                    | Op::SubgroupOp
+                    | Op::GpuBuiltin
+                    | Op::GpuDiscard
+                    | Op::GpuDeriv
+                    | Op::TexSample
+                    | Op::RayQuery
+                    | Op::DynAlloca
+                    | Op::StackSave
+                    | Op::StackRestore => {
+                        return Err(EvalOutcome::EvalFailed("unsupported Stage B operation"));
+                    }
                 };
                 vals[inst] = result;
                 self.vec_ops += u64::from(vector);
@@ -1530,5 +1608,45 @@ mod tests {
                 assert_eq!(mem.bytes(id), Some(&[1, 1, 2][..]));
             }
         }
+    }
+
+    #[test]
+    fn float_and_int_conversions_round_trip_and_saturate() {
+        let alloc = heap().alloc();
+        let eval_one = |op: Op, from_ty: Ty, to_ty: Ty, input_bits: u128| -> u128 {
+            let mut b: Builder<Alloc<'_>> = Builder::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from_ty)], &[Param::of(to_ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(from_ty);
+            let y = b.convert(op, Flags::NONE, to_ty, x);
+            b.ret(&[y]);
+            let func = b.finish_verified().expect("verified conversion");
+            let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+            let report = eval_stage_b(func.view(), &[SimVal::Scalar(input_bits)], &mut mem, &NoCallees, alloc);
+            match report.outcome {
+                EvalOutcome::Returned([bits, _], 1) => bits,
+                other => panic!("{op:?} {from_ty:?}->{to_ty:?} unexpected outcome: {other:?}"),
+            }
+        };
+
+        // u32 -> f64, i64 -> f64, i128 -> f64, u128 -> f64
+        assert_eq!(eval_one(Op::UitoFp, Ty::I32, Ty::F64, u128::from(u32::MAX)), u128::from(f64::from(u32::MAX).to_bits()));
+        assert_eq!(eval_one(Op::SitoFp, Ty::I64, Ty::F64, (-42i64) as u64 as u128), u128::from((-42.0f64).to_bits()));
+        assert_eq!(eval_one(Op::SitoFp, Ty::I8, Ty::F32, u128::from((-5i8) as u8)), u128::from((-5.0f32).to_bits()));
+        assert_eq!(eval_one(Op::SitoFp, Ty::I128, Ty::F64, i128::MIN as u128), u128::from((i128::MIN as f64).to_bits()));
+        assert_eq!(eval_one(Op::UitoFp, Ty::I128, Ty::F64, u128::MAX), u128::from((u128::MAX as f64).to_bits()));
+
+        // f64 -> i64, f64 -> u64, f64 -> i128, f64 -> u128 (including NaN & saturation)
+        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I64, u128::from((-42.9f64).to_bits())), (-42i64) as u64 as u128);
+        assert_eq!(eval_one(Op::FptoUi, Ty::F64, Ty::I64, u128::from(42.9f64.to_bits())), 42u128);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I128, u128::from(f64::MIN.to_bits())), i128::MIN as u128);
+        assert_eq!(eval_one(Op::FptoUi, Ty::F64, Ty::I128, u128::from(f64::MAX.to_bits())), u128::MAX);
+        assert_eq!(eval_one(Op::FptoSi, Ty::F64, Ty::I128, u128::from(f64::NAN.to_bits())), 0u128);
+
+        // f32 <-> f64
+        assert_eq!(eval_one(Op::Fpext, Ty::F32, Ty::F64, u128::from(1.25f32.to_bits())), u128::from(1.25f64.to_bits()));
+        assert_eq!(eval_one(Op::Fptrunc, Ty::F64, Ty::F32, u128::from(1.25f64.to_bits())), u128::from(1.25f32.to_bits()));
     }
 }

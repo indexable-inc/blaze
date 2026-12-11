@@ -203,9 +203,19 @@ pub fn direct_op_admission(
             && (is_scalar_int_or_ptr(ty) || ty == Ty::I128), "unsupported integer extension"),
         DirectOpRule::IntTruncate => check(is_scalar_int_or_ptr(ty)
             && (is_scalar_int_or_ptr(data_ty()) || data_ty() == Ty::I128), "unsupported integer truncation"),
-        DirectOpRule::IntToFloat => check(is_scalar_int_or_ptr(data_ty()) && is_scalar_fp(ty), "non-scalar int-to-fp"),
-        DirectOpRule::FloatToInt => check(is_scalar_fp(data_ty()) && is_scalar_int_or_ptr(ty), "non-scalar fp-to-int"),
-        DirectOpRule::FloatConvert => check(is_scalar_fp(data_ty()) && is_scalar_fp(ty), "non-f32/f64 fpext/fptrunc"),
+        DirectOpRule::IntToFloat => check(
+            ((is_scalar_int_or_ptr(data_ty()) && data_ty() != Ty::PTR) || data_ty() == Ty::I128)
+                && is_scalar_fp(ty),
+            "non-scalar int-to-fp",
+        ),
+        DirectOpRule::FloatToInt => check(
+            is_scalar_fp(data_ty()) && matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128),
+            "non-scalar fp-to-int",
+        ),
+        DirectOpRule::FloatConvert => check(
+            matches!((op, data_ty(), ty), (Op::Fpext, Ty::F32, Ty::F64) | (Op::Fptrunc, Ty::F64, Ty::F32)),
+            "non-f32/f64 fpext/fptrunc",
+        ),
         DirectOpRule::Bitcast => {
             let src = data_ty();
             check((is_supported_scalar(src) && is_supported_scalar(ty)) || (is_q128_ty(src) && is_q128_ty(ty)),
@@ -3521,7 +3531,31 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::SitoFp | Op::UitoFp => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_int_or_ptr(src_ty) || !is_scalar_fp(ty) {
+                if src_ty == Ty::I128 && is_scalar_fp(ty) {
+                    self.uses_fp = true;
+                    let double = ty == Ty::F64;
+                    let target = match self.targets.intern_c_name(super::misel::i128_to_fp_name(op == Op::SitoFp, double)) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            self.fail(DirectIselError::Tier(error));
+                            return;
+                        }
+                    };
+                    let src = self.get_i128_pair(a, true);
+                    self.has_calls = true;
+                    let call_mode = self.opts.call_mode;
+                    if let Some(dst) = self.alloc_res_vreg(val, ty) {
+                        super::misel::emit_i128_to_fp_raw(
+                            &mut self.mfunc,
+                            |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
+                            dst,
+                            src,
+                            double,
+                        );
+                    }
+                    return;
+                }
+                if !is_scalar_int_or_ptr(src_ty) || src_ty == Ty::PTR || !is_scalar_fp(ty) {
                     self.fail_unsupported(op, val, "non-scalar int-to-fp");
                     return;
                 }
@@ -3546,7 +3580,36 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::FptoSi | Op::FptoUi => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_fp(src_ty) || !is_scalar_int_or_ptr(ty) {
+                if is_scalar_fp(src_ty) && ty == Ty::I128 {
+                    self.uses_fp = true;
+                    let double = src_ty == Ty::F64;
+                    let target = match self.targets.intern_c_name(super::misel::fp_to_i128_name(op == Op::FptoSi, double)) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            self.fail(DirectIselError::Tier(error));
+                            return;
+                        }
+                    };
+                    let ar = self.get_val(a, false);
+                    let dst = self.alloc_i128_pair(val);
+                    self.has_calls = true;
+                    let call_mode = self.opts.call_mode;
+                    super::misel::emit_fp_to_i128_raw(
+                        &mut self.mfunc,
+                        &mut self.cur_mblk,
+                        &mut self.next_vflag,
+                        |mf, _| mf.new_block(false),
+                        1,
+                        |mf| { emit_direct_call_site_raw(mf, call_mode, target, CallClobbers::C_ABI_ARM64); },
+                        dst,
+                        op,
+                        flags,
+                        ar,
+                        double,
+                    );
+                    return;
+                }
+                if !is_scalar_fp(src_ty) || !matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
                     self.fail_unsupported(op, val, "non-scalar fp-to-int");
                     return;
                 }
@@ -3568,7 +3631,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             Op::Fpext | Op::Fptrunc => {
                 let a = Value(data);
                 let src_ty = self.vals.get(a.index()).map_or(Ty::NONE, |e| e.ty);
-                if !is_scalar_fp(src_ty) || !is_scalar_fp(ty) {
+                if !matches!((op, src_ty, ty), (Op::Fpext, Ty::F32, Ty::F64) | (Op::Fptrunc, Ty::F64, Ty::F32)) {
                     self.fail_unsupported(op, val, "non-f32/f64 fpext/fptrunc");
                     return;
                 }
@@ -4151,7 +4214,44 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 );
             }
 
-            _ => {
+            Op::TargetIntrinsic
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::DynAlloca
+            | Op::Asm
+            | Op::AsmBr
+            | Op::Invoke
+            | Op::InvokeIndirect
+            | Op::Resume
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::Swizzle
+            | Op::MaskedLoad
+            | Op::MaskedStore
+            | Op::Gather
+            | Op::Scatter
+            | Op::ReduceAdd
+            | Op::ReduceMul
+            | Op::ReduceAnd
+            | Op::ReduceOr
+            | Op::ReduceXor
+            | Op::ReduceUmin
+            | Op::ReduceUmax
+            | Op::ReduceSmin
+            | Op::ReduceSmax
+            | Op::ReduceFadd
+            | Op::ReduceFmul
+            | Op::ReduceFmin
+            | Op::ReduceFmax
+            | Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => {
                 self.fail_unsupported(op, val, "outside DirectFastIselSink cold scalar subset");
             }
         }
@@ -6833,5 +6933,224 @@ mod tests {
             let f_ov: extern "C" fn(i64, i64) -> i64 = e_ov.as_fn();
             assert_eq!(f_ov(0x1111_2222, 0x3333_4444), 0x4444_6666);
         }
+    }
+
+    #[test]
+    fn direct_isel_handles_all_int_float_and_i128_conversions() {
+        // Admission parity: scalar & i128 conversions admitted, invalid shapes rejected.
+        for op in [Op::SitoFp, Op::UitoFp] {
+            for src in [Ty::I1, Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
+                for dst in [Ty::F32, Ty::F64] {
+                    assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_ok(), "{op:?} {src:?}->{dst:?}");
+                }
+            }
+            assert!(direct_op_admission(op, Ty::F64, 0, &[], |_| Ty::PTR, false).is_err());
+        }
+        for op in [Op::FptoSi, Op::FptoUi] {
+            for src in [Ty::F32, Ty::F64] {
+                for dst in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
+                    assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_ok(), "{op:?} {src:?}->{dst:?}");
+                }
+                assert!(direct_op_admission(op, Ty::I1, 0, &[], |_| src, false).is_err());
+                assert!(direct_op_admission(op, Ty::PTR, 0, &[], |_| src, false).is_err());
+            }
+        }
+        assert!(direct_op_admission(Op::Fpext, Ty::F64, 0, &[], |_| Ty::F32, false).is_ok());
+        assert!(direct_op_admission(Op::Fpext, Ty::F64, 0, &[], |_| Ty::F64, false).is_err());
+        assert!(direct_op_admission(Op::Fptrunc, Ty::F32, 0, &[], |_| Ty::F64, false).is_ok());
+        assert!(direct_op_admission(Op::Fptrunc, Ty::F32, 0, &[], |_| Ty::F32, false).is_err());
+
+        let alloc = heap().alloc();
+
+        // Exact `core::convert::num::<const impl From<u32> for f64>::from` pattern:
+        // checks `f64::MIN as i128 <= 0` and `u32::MAX as u128 <= f64::MAX as u128`, then `u32 -> f64`.
+        let from_u32_out = compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, |b| {
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::F64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            let ok1 = b.create_block(BlockKind::Normal);
+            let ok2 = b.create_block(BlockKind::Normal);
+            let trap = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let small = b.param(Ty::I32);
+            let fmin = b.fconst(Ty::F64, u128::from(f64::MIN.to_bits()));
+            let fmin_i128 = b.convert(Op::FptoSi, Flags::NONE, Ty::I128, fmin);
+            let u32_min_i128 = b.iconst(Ty::I128, 0);
+            let c1 = b.icmp(IntCond::Sle, fmin_i128, u32_min_i128);
+            b.br(Flags::NONE, c1, (ok1, &[]), (trap, &[]));
+            b.begin(ok1);
+            let fmax = b.fconst(Ty::F64, u128::from(f64::MAX.to_bits()));
+            let fmax_u128 = b.convert(Op::FptoUi, Flags::NONE, Ty::I128, fmax);
+            let u32_max_u128 = b.iconst(Ty::I128, u128::from(u32::MAX));
+            let c2 = b.icmp(IntCond::Ule, u32_max_u128, fmax_u128);
+            b.br(Flags::NONE, c2, (ok2, &[]), (trap, &[]));
+            b.begin(ok2);
+            let out = b.convert(Op::UitoFp, Flags::NONE, Ty::F64, small);
+            b.ret(&[out]);
+            b.begin(trap);
+            b.trap(1);
+        }, alloc);
+        assert!(from_u32_out.stats.mverify_runs >= 1);
+
+        let compile_conv = |op: Op, flags: Flags, from: Ty, to: Ty| {
+            compile_via_direct_sink_with_machine(MAC_A64, CallMode::GotSlot, |b| {
+                if from == Ty::I128 {
+                    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(to)]);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let ptr = b.param(Ty::PTR);
+                    let x = b.load(Ty::I128, Flags::NONE, ptr, 0, MemAttrs::aligned(4));
+                    let y = b.convert(op, flags, to, x);
+                    b.ret(&[y]);
+                } else if to == Ty::I128 {
+                    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from), Param::of(Ty::PTR)], &[]);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let x = b.param(from);
+                    let out_ptr = b.param(Ty::PTR);
+                    let y = b.convert(op, flags, Ty::I128, x);
+                    b.store(Flags::NONE, y, out_ptr, 0, MemAttrs::aligned(4));
+                    b.ret(&[]);
+                } else {
+                    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(from)], &[Param::of(to)]);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let x = b.param(from);
+                    let y = b.convert(op, flags, to, x);
+                    b.ret(&[y]);
+                }
+            }, alloc)
+        };
+
+        let i64_to_f64 = compile_conv(Op::SitoFp, Flags::NONE, Ty::I64, Ty::F64);
+        let i128_to_f64 = compile_conv(Op::SitoFp, Flags::NONE, Ty::I128, Ty::F64);
+        let u128_to_f64 = compile_conv(Op::UitoFp, Flags::NONE, Ty::I128, Ty::F64);
+        let f64_to_i64 = compile_conv(Op::FptoSi, Flags::NONE, Ty::F64, Ty::I64);
+        let f64_to_u64 = compile_conv(Op::FptoUi, Flags::NONE, Ty::F64, Ty::I64);
+        let f64_to_i128 = compile_conv(Op::FptoSi, Flags::NONE, Ty::F64, Ty::I128);
+        let f64_to_u128 = compile_conv(Op::FptoUi, Flags::NONE, Ty::F64, Ty::I128);
+        let f32_to_i128 = compile_conv(Op::FptoSi, Flags::NONE, Ty::F32, Ty::I128);
+        let f32_to_u128 = compile_conv(Op::FptoUi, Flags::NONE, Ty::F32, Ty::I128);
+        let f32_to_f64 = compile_conv(Op::Fpext, Flags::NONE, Ty::F32, Ty::F64);
+        let f64_to_f32 = compile_conv(Op::Fptrunc, Flags::NONE, Ty::F64, Ty::F32);
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        #[expect(unsafe_code, reason = "execute verified AArch64 direct-isel code with matching C ABI")]
+        unsafe {
+            use crate::opt::tests::std_readiness_tests::load_exec_with_syms;
+
+            let (exec_from_u32, _) = load_exec_with_syms(from_u32_out.emitted, &[]);
+            let f_from_u32: extern "C" fn(u32) -> f64 = exec_from_u32.as_fn();
+            for v in [0u32, 1, 42, u32::MAX] {
+                assert_eq!(f_from_u32(v).to_bits(), f64::from(v).to_bits());
+            }
+
+            let (ex, _) = load_exec_with_syms(i64_to_f64.emitted, &[]);
+            let f: extern "C" fn(i64) -> f64 = ex.as_fn();
+            for v in [i64::MIN, -42, 0, 42, i64::MAX] {
+                assert_eq!(f(v).to_bits(), (v as f64).to_bits());
+            }
+
+            let (ex, _) = load_exec_with_syms(i128_to_f64.emitted, &[]);
+            let f: extern "C" fn(*const i128) -> f64 = ex.as_fn();
+            for v in [i128::MIN, -42, 0, 42, i128::MAX] {
+                assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+            }
+
+            let (ex, _) = load_exec_with_syms(u128_to_f64.emitted, &[]);
+            let f: extern "C" fn(*const u128) -> f64 = ex.as_fn();
+            for v in [0u128, 42, 1u128 << 100, u128::MAX] {
+                assert_eq!(f(&v).to_bits(), (v as f64).to_bits());
+            }
+
+            let (ex, _) = load_exec_with_syms(f64_to_i64.emitted, &[]);
+            let f: extern "C" fn(f64) -> i64 = ex.as_fn();
+            for v in [f64::NAN, f64::NEG_INFINITY, f64::MIN, -42.9, 0.0, 42.9, f64::MAX, f64::INFINITY] {
+                assert_eq!(f(v), v as i64);
+            }
+
+            let (ex, _) = load_exec_with_syms(f64_to_u64.emitted, &[]);
+            let f: extern "C" fn(f64) -> u64 = ex.as_fn();
+            for v in [f64::NAN, f64::NEG_INFINITY, -1.0, -0.5, 0.0, 42.9, f64::MAX, f64::INFINITY] {
+                assert_eq!(f(v), v as u64);
+            }
+
+            let (ex, _) = load_exec_with_syms(f64_to_i128.emitted, &[]);
+            let f: extern "C" fn(f64, *mut i128) = ex.as_fn();
+            for v in [
+                f64::NAN,
+                f64::NEG_INFINITY,
+                f64::MIN,
+                -170141183460469231731687303715884105728.0,
+                -42.9,
+                -0.0,
+                0.0,
+                42.9,
+                170141183460469231731687303715884105728.0,
+                f64::MAX,
+                f64::INFINITY,
+            ] {
+                let mut got = 0i128;
+                f(v, &mut got);
+                assert_eq!(got, v as i128, "direct_isel f64->i128 mismatch on {v:?}");
+            }
+
+            let (ex, _) = load_exec_with_syms(f64_to_u128.emitted, &[]);
+            let f: extern "C" fn(f64, *mut u128) = ex.as_fn();
+            for v in [
+                f64::NAN,
+                f64::NEG_INFINITY,
+                -1.0,
+                -0.5,
+                -0.0,
+                0.0,
+                0.9999,
+                1.0,
+                42.9,
+                340282366920938463463374607431768211456.0,
+                f64::MAX,
+                f64::INFINITY,
+            ] {
+                let mut got = 0u128;
+                f(v, &mut got);
+                assert_eq!(got, v as u128, "direct_isel f64->u128 mismatch on {v:?}");
+            }
+
+            let (ex, _) = load_exec_with_syms(f32_to_i128.emitted, &[]);
+            let f: extern "C" fn(f32, *mut i128) = ex.as_fn();
+            for v in [f32::NAN, f32::NEG_INFINITY, f32::MIN, -42.9, 0.0, 42.9, f32::MAX, f32::INFINITY] {
+                let mut got = 0i128;
+                f(v, &mut got);
+                assert_eq!(got, v as i128, "direct_isel f32->i128 mismatch on {v:?}");
+            }
+
+            let (ex, _) = load_exec_with_syms(f32_to_u128.emitted, &[]);
+            let f: extern "C" fn(f32, *mut u128) = ex.as_fn();
+            for v in [f32::NAN, f32::NEG_INFINITY, -1.0, -0.5, 0.0, 0.5, 1.0, 42.9, f32::MAX, f32::INFINITY] {
+                let mut got = 0u128;
+                f(v, &mut got);
+                assert_eq!(got, v as u128, "direct_isel f32->u128 mismatch on {v:?}");
+            }
+
+            let (ex, _) = load_exec_with_syms(f32_to_f64.emitted, &[]);
+            let f: extern "C" fn(f32) -> f64 = ex.as_fn();
+            for v in [-1.5f32, -0.0, 0.0, 1.5, f32::INFINITY] {
+                assert_eq!(f(v).to_bits(), f64::from(v).to_bits());
+            }
+
+            let (ex, _) = load_exec_with_syms(f64_to_f32.emitted, &[]);
+            let f: extern "C" fn(f64) -> f32 = ex.as_fn();
+            for v in [-1.5f64, -0.0, 0.0, 1.5, f64::INFINITY] {
+                assert_eq!(f(v).to_bits(), (v as f32).to_bits());
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+        let _ = (
+            &i64_to_f64, &i128_to_f64, &u128_to_f64, &f64_to_i64, &f64_to_u64,
+            &f64_to_i128, &f64_to_u128, &f32_to_i128, &f32_to_u128, &f32_to_f64, &f64_to_f32,
+        );
     }
 }

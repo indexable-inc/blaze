@@ -3300,14 +3300,15 @@ pub(crate) fn check_misel_subset(
             Op::UitoFp | Op::SitoFp => {
                 let a = o.value();
                 let src_ty = view.ty(a);
-                if !is_scalar_int_or_ptr(src_ty) || src_ty == Ty::PTR || !is_scalar_fp(res_ty) {
+                let src_ok = (is_scalar_int_or_ptr(src_ty) && src_ty != Ty::PTR) || src_ty == Ty::I128;
+                if !src_ok || !is_scalar_fp(res_ty) {
                     return Err(refuse(Some(inst), "int-to-float on unsupported type"));
                 }
             }
             Op::FptoUi | Op::FptoSi => {
                 let a = o.value();
                 if !is_scalar_fp(view.ty(a))
-                    || !matches!(res_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64)
+                    || !matches!(res_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::I128)
                 {
                     return Err(refuse(Some(inst), "float-to-int on unsupported type"));
                 }
@@ -3606,7 +3607,31 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "stack_restore operand is not ptr"));
                 }
             }
-            _ => {
+            Op::Asm
+            | Op::AsmBr
+            | Op::Fcopysign
+            | Op::Vconst
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::MaskedLoad
+            | Op::MaskedStore
+            | Op::Gather
+            | Op::Scatter
+            | Op::ReduceMul
+            | Op::ReduceFmul
+            | Op::ReduceFmin
+            | Op::ReduceFmax
+            | Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => {
                 return Err(refuse(Some(inst), op.name()));
             }
         }
@@ -6630,6 +6655,224 @@ pub(super) fn i128_div_rem_name(op: Op) -> &'static str {
         Op::Srem => "__modti3",
         _ => unreachable!("expected an I128 division or remainder"),
     }
+}
+
+pub(super) fn i128_to_fp_name(signed: bool, double: bool) -> &'static str {
+    match (signed, double) {
+        (true, true) => "__floattidf",
+        (false, true) => "__floatuntidf",
+        (true, false) => "__floattisf",
+        (false, false) => "__floatuntisf",
+    }
+}
+
+pub(super) fn fp_to_i128_name(signed: bool, double: bool) -> &'static str {
+    match (signed, double) {
+        (true, true) => "__fixdfti",
+        (false, true) => "__fixunsdfti",
+        (true, false) => "__fixsfti",
+        (false, false) => "__fixunssfti",
+    }
+}
+
+/// Shared `SitoFp`/`UitoFp` from `i128` (`x0:x1`) to `f32`/`f64` (`s0`/`d0`) via compiler-rt.
+pub(super) fn emit_i128_to_fp_raw<'a>(
+    mfunc: &mut MFunc<'a>,
+    emit_call: impl FnOnce(&mut MFunc<'a>),
+    dst: VReg,
+    (src_lo, src_hi): (MReg, MReg),
+    double: bool,
+) {
+    mfunc.push_parallel_copy(
+        &[(MReg::gpr(0), src_lo), (MReg::gpr(1), src_hi)],
+        MInstFlags::NONE,
+    );
+    emit_call(mfunc);
+    mfunc.push_inst(
+        MOp::FpAlu {
+            op: FpAluOp::Mov,
+            dst: MReg::V(dst),
+            rn: MReg::vec(0),
+            rm: None,
+            ra: None,
+            double,
+        },
+        MInstFlags::NONE,
+    );
+}
+
+/// Shared saturating (or `IN_RANGE`) `FptoSi`/`FptoUi` from `f32`/`f64` to `i128` (`x0:x1`)
+/// via compiler-rt, matching `blaze_lir::eval` and `pass/runtime.rs` bit-for-bit.
+#[expect(clippy::too_many_arguments, reason = "shared machine lowering takes each selector's state")]
+pub(super) fn emit_fp_to_i128_raw<'a>(
+    mfunc: &mut MFunc<'a>,
+    cur_blk: &mut MBlock,
+    next_vflag: &mut u32,
+    mut new_block: impl FnMut(&mut MFunc<'a>, u32) -> MBlock,
+    weight: u32,
+    emit_call: impl FnOnce(&mut MFunc<'a>),
+    (dst_lo, dst_hi): (VReg, VReg),
+    op: Op,
+    flags: Flags,
+    ar: MReg,
+    double: bool,
+) {
+    if flags.contains(Flags::IN_RANGE) {
+        mfunc.push_parallel_copy(&[(MReg::vec(0), ar)], MInstFlags::NONE);
+        emit_call(mfunc);
+        mfunc.push_parallel_copy(
+            &[(MReg::V(dst_lo), MReg::gpr(0)), (MReg::V(dst_hi), MReg::gpr(1))],
+            MInstFlags::NONE,
+        );
+        return;
+    }
+
+    const F64_2_128: u64 = (1023 + 128) << 52;
+    const F64_2_127: u64 = (1023 + 127) << 52;
+    const F64_NEG_2_127: u64 = (1 << 63) | F64_2_127;
+    const F64_ONE: u64 = 1023 << 52;
+    const F32_INF: u64 = 0xff << 23;
+    const F32_2_127: u64 = (127 + 127) << 23;
+    const F32_NEG_2_127: u64 = (1 << 31) | F32_2_127;
+    const F32_ONE: u64 = 127 << 23;
+
+    let emit_sat_block = |mfunc: &mut MFunc<'a>, blk: MBlock, done_blk: MBlock, lo: u64, hi: u64| {
+        mfunc.begin_block(blk);
+        let lo_reg = if lo == 0 {
+            MReg::XZR
+        } else {
+            MReg::V(emit_materialize_int_const(mfunc, lo, true))
+        };
+        let hi_reg = if hi == 0 {
+            MReg::XZR
+        } else if hi == lo {
+            lo_reg
+        } else {
+            MReg::V(emit_materialize_int_const(mfunc, hi, true))
+        };
+        mfunc.push_parallel_copy(
+            &[(MReg::V(dst_lo), lo_reg), (MReg::V(dst_hi), hi_reg)],
+            MInstFlags::NONE,
+        );
+        mfunc.push_inst(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(blk);
+    };
+
+    let call_blk = new_block(mfunc, weight);
+    let zero_blk = new_block(mfunc, 1);
+    let max_blk = new_block(mfunc, 1);
+    let done_blk = new_block(mfunc, weight);
+
+    if op == Op::FptoSi {
+        let chk_hi_blk = new_block(mfunc, weight);
+        let chk_lo_blk = new_block(mfunc, weight);
+        let min_blk = new_block(mfunc, 1);
+
+        // NaN: unordered with itself -> 0.
+        let (_, vf_nan) = push_i128_flag_writer(
+            mfunc,
+            next_vflag,
+            MOp::FpCmp { rn: ar, rm: ar, double },
+            MInstFlags::NONE,
+        );
+        let br_nan = mfunc.push_inst(
+            MOp::BCond { cond: MCond::Vs, target: zero_blk },
+            MInstFlags::TERMINATOR,
+        );
+        mfunc.set_vflag_use(br_nan, vf_nan);
+        mfunc.push_inst(MOp::B { target: chk_hi_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(*cur_blk);
+
+        // Ordered: x >= 2^127 (including +inf) -> i128::MAX.
+        mfunc.begin_block(chk_hi_blk);
+        let hi_c = emit_materialize_fp_const(mfunc, if double { F64_2_127 } else { F32_2_127 }, double);
+        let (_, vf_hi) = push_i128_flag_writer(
+            mfunc,
+            next_vflag,
+            MOp::FpCmp { rn: ar, rm: MReg::V(hi_c), double },
+            MInstFlags::NONE,
+        );
+        let br_hi = mfunc.push_inst(
+            MOp::BCond { cond: MCond::Ge, target: max_blk },
+            MInstFlags::TERMINATOR,
+        );
+        mfunc.set_vflag_use(br_hi, vf_hi);
+        mfunc.push_inst(MOp::B { target: chk_lo_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(chk_hi_blk);
+
+        // Ordered: x <= -2^127 (including -inf) -> i128::MIN.
+        mfunc.begin_block(chk_lo_blk);
+        let lo_c = emit_materialize_fp_const(mfunc, if double { F64_NEG_2_127 } else { F32_NEG_2_127 }, double);
+        let (_, vf_lo) = push_i128_flag_writer(
+            mfunc,
+            next_vflag,
+            MOp::FpCmp { rn: ar, rm: MReg::V(lo_c), double },
+            MInstFlags::NONE,
+        );
+        let br_lo = mfunc.push_inst(
+            MOp::BCond { cond: MCond::Le, target: min_blk },
+            MInstFlags::TERMINATOR,
+        );
+        mfunc.set_vflag_use(br_lo, vf_lo);
+        mfunc.push_inst(MOp::B { target: call_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(chk_lo_blk);
+
+        emit_sat_block(mfunc, zero_blk, done_blk, 0, 0);
+        emit_sat_block(mfunc, max_blk, done_blk, u64::MAX, u64::MAX >> 1);
+        emit_sat_block(mfunc, min_blk, done_blk, 0, 1u64 << 63);
+    } else {
+        let chk_hi_blk = new_block(mfunc, weight);
+
+        // NaN or x < 1.0 (negative, -0.0, +0.0, (0, 1)) -> 0.
+        // In AArch64 FCMP, `Lt` (`N != V`) holds for both ordered `<` (`N=1,V=0`) and unordered NaN (`N=0,V=1`).
+        let one_c = emit_materialize_fp_const(mfunc, if double { F64_ONE } else { F32_ONE }, double);
+        let (_, vf_lo) = push_i128_flag_writer(
+            mfunc,
+            next_vflag,
+            MOp::FpCmp { rn: ar, rm: MReg::V(one_c), double },
+            MInstFlags::NONE,
+        );
+        let br_lo = mfunc.push_inst(
+            MOp::BCond { cond: MCond::Lt, target: zero_blk },
+            MInstFlags::TERMINATOR,
+        );
+        mfunc.set_vflag_use(br_lo, vf_lo);
+        mfunc.push_inst(MOp::B { target: chk_hi_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(*cur_blk);
+
+        // Ordered x >= 1.0: x >= 2^128 (or +inf for f32) -> u128::MAX.
+        mfunc.begin_block(chk_hi_blk);
+        let hi_c = emit_materialize_fp_const(mfunc, if double { F64_2_128 } else { F32_INF }, double);
+        let (_, vf_hi) = push_i128_flag_writer(
+            mfunc,
+            next_vflag,
+            MOp::FpCmp { rn: ar, rm: MReg::V(hi_c), double },
+            MInstFlags::NONE,
+        );
+        let br_hi = mfunc.push_inst(
+            MOp::BCond { cond: MCond::Ge, target: max_blk },
+            MInstFlags::TERMINATOR,
+        );
+        mfunc.set_vflag_use(br_hi, vf_hi);
+        mfunc.push_inst(MOp::B { target: call_blk }, MInstFlags::TERMINATOR);
+        mfunc.end_block(chk_hi_blk);
+
+        emit_sat_block(mfunc, zero_blk, done_blk, 0, 0);
+        emit_sat_block(mfunc, max_blk, done_blk, u64::MAX, u64::MAX);
+    }
+
+    mfunc.begin_block(call_blk);
+    mfunc.push_parallel_copy(&[(MReg::vec(0), ar)], MInstFlags::NONE);
+    emit_call(mfunc);
+    mfunc.push_parallel_copy(
+        &[(MReg::V(dst_lo), MReg::gpr(0)), (MReg::V(dst_hi), MReg::gpr(1))],
+        MInstFlags::NONE,
+    );
+    mfunc.push_inst(MOp::B { target: done_blk }, MInstFlags::TERMINATOR);
+    mfunc.end_block(call_blk);
+
+    mfunc.begin_block(done_blk);
+    *cur_blk = done_blk;
 }
 
 /// Emits the I128 division traps and the compiler-rt C-ABI call.
@@ -12526,29 +12769,38 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
             Op::UitoFp | Op::SitoFp => {
                 let a = o.value();
-                let src_bits = int_bits(self.view.ty(a));
-                let double = res_ty == Ty::F64;
-                let int_wide = src_bits == 64;
-                let ar_raw = self.get_val(a, true);
-                let ar = if op == Op::SitoFp && src_bits < 32 {
-                    self.sign_extend_operand(ar_raw, src_bits, false)
+                if self.view.ty(a) == Ty::I128 {
+                    self.lower_i128_to_fp(inst, op, a, res_ty)?;
                 } else {
-                    ar_raw
-                };
-                let fp_op = if op == Op::SitoFp {
-                    FpAluOp::Scvtf { int_wide }
-                } else {
-                    FpAluOp::Ucvtf { int_wide }
-                };
-                let dst = self.alloc_res_vreg(inst, res_ty);
-                self.push_op(
-                    MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn: ar, rm: None, ra: None, double },
-                    MInstFlags::NONE,
-                );
+                    let src_bits = int_bits(self.view.ty(a));
+                    let double = res_ty == Ty::F64;
+                    let int_wide = src_bits == 64;
+                    let ar_raw = self.get_val(a, true);
+                    let ar = if op == Op::SitoFp && src_bits < 32 {
+                        self.sign_extend_operand(ar_raw, src_bits, false)
+                    } else {
+                        ar_raw
+                    };
+                    let fp_op = if op == Op::SitoFp {
+                        FpAluOp::Scvtf { int_wide }
+                    } else {
+                        FpAluOp::Ucvtf { int_wide }
+                    };
+                    let dst = self.alloc_res_vreg(inst, res_ty);
+                    self.push_op(
+                        MOp::FpAlu { op: fp_op, dst: MReg::V(dst), rn: ar, rm: None, ra: None, double },
+                        MInstFlags::NONE,
+                    );
+                }
             }
 
             Op::FptoUi | Op::FptoSi => {
-                self.lower_fp_to_int(inst, op, o.value(), res_ty);
+                let a = o.value();
+                if res_ty == Ty::I128 {
+                    self.lower_fp_to_i128(inst, op, self.view.flags(inst), a)?;
+                } else {
+                    self.lower_fp_to_int(inst, op, a, res_ty);
+                }
             }
 
             Op::Call => {
@@ -12752,7 +13004,31 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 );
             }
 
-            _ => return Err(refuse(Some(inst), op.name())),
+            Op::Asm
+            | Op::AsmBr
+            | Op::Fcopysign
+            | Op::Vconst
+            | Op::FrameAddress
+            | Op::ReturnAddress
+            | Op::StackPointer
+            | Op::Suspend
+            | Op::Cancelled
+            | Op::MaskedLoad
+            | Op::MaskedStore
+            | Op::Gather
+            | Op::Scatter
+            | Op::ReduceMul
+            | Op::ReduceFmul
+            | Op::ReduceFmin
+            | Op::ReduceFmax
+            | Op::AddrSpaceCast
+            | Op::GpuBarrier
+            | Op::SubgroupOp
+            | Op::GpuBuiltin
+            | Op::GpuDiscard
+            | Op::GpuDeriv
+            | Op::TexSample
+            | Op::RayQuery => return Err(refuse(Some(inst), op.name())),
         }
 
         Ok(())
@@ -13993,6 +14269,53 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             self.cur_weight, (zero_trap, ovf_trap),
             |mf| { emit_selector_call_site_raw(mf, opts.sfi, opts.call_mode, target, CallClobbers::C_ABI_ARM64); },
             dst, a, b,
+        );
+        Ok(())
+    }
+
+    fn lower_i128_to_fp(&mut self, inst: usize, op: Op, a: Value, res_ty: Ty) -> Result<(), TierError> {
+        let double = res_ty == Ty::F64;
+        let target = self.targets.intern_c_name(i128_to_fp_name(op == Op::SitoFp, double))?;
+        let src = self.get_i128_pair(a, true);
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        self.live_cmp = None;
+        self.has_calls = true;
+        let opts = self.opts;
+        emit_i128_to_fp_raw(
+            &mut self.mfunc,
+            |mf| { emit_selector_call_site_raw(mf, opts.sfi, opts.call_mode, target, CallClobbers::C_ABI_ARM64); },
+            dst,
+            src,
+            double,
+        );
+        Ok(())
+    }
+
+    fn lower_fp_to_i128(&mut self, inst: usize, op: Op, flags: Flags, a: Value) -> Result<(), TierError> {
+        let double = self.view.ty(a) == Ty::F64;
+        let target = self.targets.intern_c_name(fp_to_i128_name(op == Op::FptoSi, double))?;
+        let ar = self.get_val(a, false);
+        let dst = self.alloc_i128_pair(inst);
+        self.live_cmp = None;
+        self.has_calls = true;
+        let block_weights = &mut self.block_weights;
+        let opts = self.opts;
+        emit_fp_to_i128_raw(
+            &mut self.mfunc,
+            &mut self.cur_blk,
+            &mut self.next_vflag,
+            |mf, weight| {
+                let block = mf.new_block(false);
+                block_weights.push(weight);
+                block
+            },
+            self.cur_weight,
+            |mf| { emit_selector_call_site_raw(mf, opts.sfi, opts.call_mode, target, CallClobbers::C_ABI_ARM64); },
+            dst,
+            op,
+            flags,
+            ar,
+            double,
         );
         Ok(())
     }
