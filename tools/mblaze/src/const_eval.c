@@ -5178,7 +5178,7 @@ static bool eval_layout_intrinsic_call(
                         : ((expr->callee != NULL && expr->callee->type_arg_count == 1u)
                                ? expr->callee->type_args[0]
                                : NULL);
-        field_name = expr->rt_field_name;
+        field_name = expr->rt_name;
     } else if (expr->callee != NULL) {
         MbStr cname = mb_str_empty();
         if (expr->callee->kind == MB_EXPR_IDENT) {

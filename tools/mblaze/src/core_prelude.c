@@ -681,6 +681,11 @@ static const MbCoreTypeInfo k_core_types[MB_CORE_TY_COUNT] = {
         0u, 0u, false, false, false, false, MB_RECV_LOCAL_KEY
     },
     {
+        MB_CORE_TY_ACCESS_ERROR, "AccessError", "std::thread::AccessError", "thread", "thread::local",
+        MB_CRATE_MASK_STD, false, 0u, 0u, 0u, MB_ABI_ZST, "MbAccessError",
+        0u, 1u, true, false, false, true, MB_RECV_NONE
+    },
+    {
         MB_CORE_TY_LOCATION, "Location", "core::panic::Location", "panic", NULL,
         CORE_STD, false, 0u, 0u, 1u, MB_ABI_STRUCT, "MbLocation",
         24u, 8u, false, false, false, true, MB_RECV_LOCATION
@@ -999,6 +1004,13 @@ static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
         1u, { "from_iter", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
     },
     {
+        MB_CORE_TR_FROM_STR, "FromStr", "core::str::FromStr", "str", NULL,
+        CORE_STD, false, false, false, false, 0u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Err", NULL, NULL, NULL },
+        1u, { "from_str", NULL, NULL, NULL, NULL, NULL, NULL, NULL }
+    },
+    {
         MB_CORE_TR_EXTEND, "Extend", "core::iter::Extend", "iter", NULL,
         CORE_STD, true, false, false, false, 1u,
         0u, { NULL, NULL, NULL, NULL },
@@ -1214,6 +1226,13 @@ static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
         0u, { NULL, NULL, NULL, NULL },
         0u, { NULL, NULL, NULL, NULL },
         6u, { "allocate", "allocate_zeroed", "deallocate", "grow", "grow_zeroed", "shrink", NULL, NULL }
+    },
+    {
+        MB_CORE_TR_SLICE_INDEX, "SliceIndex", "core::slice::SliceIndex", "slice", NULL,
+        CORE_STD, false, false, false, true, 1u,
+        0u, { NULL, NULL, NULL, NULL },
+        1u, { "Output", NULL, NULL, NULL },
+        6u, { "get", "get_mut", "get_unchecked", "get_unchecked_mut", "index", "index_mut", NULL, NULL }
     }
 };
 
@@ -1445,6 +1464,12 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_STR, "trim_end", MB_CORE_SELF_REF, 0u, 0u, false, false, "&str",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+    { MB_RECV_STR, "trim_matches", MB_CORE_SELF_REF, 1u, 1u, false, false, "&str",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_chars_trim_matches", NULL, NULL },
+    { MB_RECV_STR, "trim_start_matches", MB_CORE_SELF_REF, 1u, 1u, false, false, "&str",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_chars_trim_matches", NULL, NULL },
+    { MB_RECV_STR, "trim_end_matches", MB_CORE_SELF_REF, 1u, 1u, false, false, "&str",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_chars_trim_matches", NULL, NULL },
     { MB_RECV_STR, "starts_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_str_starts_with",
       "mb_str_starts_with(({r}), ({0}))", NULL },
@@ -1971,6 +1996,12 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_CHAR, "is_ascii_alphanumeric", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_alphanumeric",
       "mb_char_is_ascii_alphanumeric({r})", NULL },
+    { MB_RECV_CHAR, "is_alphabetic", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_alphabetic",
+      "mb_char_is_alphabetic({r})", NULL },
+    { MB_RECV_CHAR, "is_alphanumeric", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "bool",
+      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_alphanumeric",
+      "mb_char_is_alphanumeric({r})", NULL },
     { MB_RECV_CHAR, "is_ascii_whitespace", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "mb_char_is_ascii_whitespace",
       "mb_char_is_ascii_whitespace({r})", NULL },
@@ -2241,7 +2272,7 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_MANUALLY_DROP, "drop", MB_CORE_SELF_ASSOC, 1u, 1u, true, false, "()",
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "((void)({0}))", NULL },
     { MB_RECV_MANUALLY_DROP, "take", MB_CORE_SELF_ASSOC, 1u, 1u, true, false, "T",
-      MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL, "(*({0}))", NULL },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
 
     /* =========================== MaybeUninit<T> =========================== */
     { MB_RECV_MAYBE_UNINIT, "new", MB_CORE_SELF_ASSOC, 1u, 1u, false, true, "MaybeUninit<T>",
@@ -2290,7 +2321,7 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLayout__pad_to_align",
       "MbLayout__pad_to_align({r})", NULL },
     { MB_RECV_LAYOUT, "align_to", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<Layout, LayoutError>",
-      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "MbLayout__align_to", NULL, NULL },
     { MB_RECV_LAYOUT, "extend", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<(Layout, usize), LayoutError>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_LAYOUT, "repeat", MB_CORE_SELF_REF, 1u, 1u, false, true, "Result<(Layout, usize), LayoutError>",
@@ -2347,8 +2378,7 @@ static const MbCoreMethodInfo k_core_methods[] = {
 
     /* =========================== Location =========================== */
     { MB_RECV_LOCATION, "caller", MB_CORE_SELF_ASSOC, 0u, 0u, false, true, "&Location",
-      MB_LOWER_CALL_DIRECT, MB_HDR_CORE, "MbLocation__new",
-      "MbLocation__new(__FILE__, sizeof(__FILE__) - 1u, (uint32_t)__LINE__, 1u)", NULL },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_LOCATION, "file", MB_CORE_SELF_REF, 0u, 0u, false, true, "&str",
       MB_LOWER_FIELD, MB_HDR_CORE, NULL, "({r}).file", NULL },
     { MB_RECV_LOCATION, "line", MB_CORE_SELF_REF, 0u, 0u, false, true, "u32",

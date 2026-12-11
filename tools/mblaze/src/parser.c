@@ -290,8 +290,7 @@ static MbExpr *alloc_expr(MbParser *p, MbExprKind kind, MbSpan span) {
     e->resolved_closure_id = -1;
     e->resolved_closure_call_id = -1;
     e->resolved_try_ret_enum_idx = -1;
-    e->resolved_dyn_trait_idx = -1;
-    e->resolved_dyn_method_idx = -1;
+    e->resolved_dyn_method = NULL;
     e->resolved_const_item_idx = -1;
     return e;
 }
@@ -902,6 +901,8 @@ static MbType *parse_type(MbParser *p) {
         MbPathRef tr;
         MbStr aname;
         MbType *ty;
+        MbType **trait_args = NULL;
+        size_t trait_arg_count = 0u;
         memset(&tr, 0, sizeof(tr));
         (void)p_eat_lt(p);
         base = parse_type(p);
@@ -912,12 +913,8 @@ static MbType *parse_type(MbParser *p) {
             if (!parse_path_ref(p, &tr)) {
                 return NULL;
             }
-            if (p_at_lt(p)) {
-                MbType **dummy_a = NULL;
-                size_t dummy_n = 0u;
-                if (!parse_type_args(p, &dummy_a, &dummy_n)) {
-                    return NULL;
-                }
+            if (p_at_lt(p) && !parse_type_args(p, &trait_args, &trait_arg_count)) {
+                return NULL;
             }
         }
         if (!p_expect_gt(p) || !p_expect(p, MB_TOK_COLONCOLON) || !p_expect_ident(p, &aname, NULL)) {
@@ -927,6 +924,8 @@ static MbType *parse_type(MbParser *p) {
         ty->inner = base;
         ty->path_segs = tr.segs;
         ty->path_seg_count = tr.seg_count;
+        ty->projection_trait_args = trait_args;
+        ty->projection_trait_arg_count = trait_arg_count;
         ty->name = aname;
         if (p_at_lt(p)) {
             if (!parse_type_args(p, &ty->type_args, &ty->type_arg_count)) {

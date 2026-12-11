@@ -59,6 +59,168 @@ typedef struct MbStrSlice {
     size_t len;
 } MbStrSlice;
 
+static inline MbString MbString__new(void) {
+    MbString result = {NULL, 0u, 0u};
+    return result;
+}
+
+static inline void MbString__append(MbString *self, const char *ptr, size_t len) {
+    size_t needed;
+    if (len == 0u) { return; }
+    if (len > SIZE_MAX - self->len) { mblaze_panic("String capacity overflow"); }
+    needed = self->len + len;
+    if (needed > self->cap) {
+        size_t cap = self->cap <= SIZE_MAX / 2u ? self->cap * 2u : SIZE_MAX;
+        char *data;
+        if (cap < needed) { cap = needed; }
+        data = (char *)realloc(self->ptr, cap);
+        if (data == NULL) { mblaze_panic("String allocation failed"); }
+        self->ptr = data;
+        self->cap = cap;
+    }
+    memcpy(self->ptr + self->len, ptr, len);
+    self->len = needed;
+}
+
+static inline MbString MbString__from_str(MbStrSlice src) {
+    MbString result = MbString__new();
+    MbString__append(&result, src.ptr, src.len);
+    return result;
+}
+
+static inline void MbString__push_char(MbString *self, uint32_t ch) {
+    uint8_t bytes[4];
+    size_t len = mb_char_encode_utf8(ch, bytes);
+    if (len == 0u) { mblaze_panic("String::push: invalid char"); }
+    MbString__append(self, (const char *)bytes, len);
+}
+
+static inline void MbString__extend_escape(MbString *self, MbEscapeDebug escape) {
+    uint32_t ch;
+    while (mb_escape_debug_next(&escape, &ch)) { MbString__push_char(self, ch); }
+}
+
+typedef struct MbStrPatternIter {
+    MbStrSlice text;
+    MbStrSlice pattern;
+    uint8_t char_bytes[4];
+    size_t cursor;
+    size_t segment;
+    size_t remaining;
+    bool char_pattern;
+    bool finished;
+} MbStrPatternIter;
+
+typedef MbStrPatternIter MbSplitN;
+typedef MbStrPatternIter MbMatches;
+typedef MbStrPatternIter MbMatchIndices;
+typedef MbStrPatternIter MbSplitWhitespace;
+
+static inline MbStrPatternIter mb_str_pattern_iter(MbStrSlice text, size_t limit, MbStrSlice pattern) {
+    MbStrPatternIter iter = {0};
+    iter.text = text;
+    iter.pattern = pattern;
+    iter.remaining = limit;
+    return iter;
+}
+
+static inline MbStrPatternIter mb_str_char_pattern_iter(MbStrSlice text, size_t limit, uint32_t ch) {
+    MbStrPatternIter iter = mb_str_pattern_iter(text, limit, (MbStrSlice){NULL, 0u});
+    iter.char_pattern = true;
+    iter.pattern.len = mb_char_encode_utf8(ch, iter.char_bytes);
+    if (iter.pattern.len == 0u) { mblaze_panic("invalid char pattern"); }
+    return iter;
+}
+
+static inline MbStrSlice mb_str_slice_substr(MbStrSlice str, size_t lo, size_t hi) {
+    return (MbStrSlice){lo != 0u ? str.ptr + lo : str.ptr, hi - lo};
+}
+
+static inline bool mb_str_slice_get(MbStrSlice str, size_t lo, size_t hi, bool inclusive, MbStrSlice *out) {
+    MbStr value = mb_str_from_raw((const uint8_t *)str.ptr, str.len);
+    if (inclusive) {
+        if (hi >= str.len) { return false; }
+        hi += 1u;
+    }
+    if (lo > hi || !mb_str_is_char_boundary(value, lo) || !mb_str_is_char_boundary(value, hi)) {
+        return false;
+    }
+    *out = mb_str_slice_substr(str, lo, hi);
+    return true;
+}
+
+static inline size_t mb_str_advance_char(MbStrSlice text, size_t start, uint32_t *ch) {
+    size_t advance;
+    if (!mb_utf8_decode_next((const uint8_t *)text.ptr + start, text.len - start, ch, &advance)) {
+        mblaze_panic("invalid UTF-8 in str");
+    }
+    return start + advance;
+}
+
+static inline bool mb_str_pattern_next(MbStrPatternIter *it, size_t *at, MbStrSlice *out) {
+    const uint8_t *pattern = it->char_pattern ? it->char_bytes : (const uint8_t *)it->pattern.ptr;
+    if (it->finished) { return false; }
+    if (it->pattern.len == 0u) {
+        uint32_t ch;
+        *at = it->cursor;
+        it->finished = it->cursor == it->text.len;
+        if (!it->finished) { it->cursor = mb_str_advance_char(it->text, it->cursor, &ch); }
+    } else {
+        MbStrSlice suffix = mb_str_slice_substr(it->text, it->cursor, it->text.len);
+        size_t offset;
+        if (!mb_str_find_substr(mb_str_from_raw((const uint8_t *)suffix.ptr, suffix.len),
+                                mb_str_from_raw(pattern, it->pattern.len), &offset)) {
+            it->finished = true;
+            return false;
+        }
+        *at = it->cursor + offset;
+        it->cursor = *at + it->pattern.len;
+    }
+    *out = mb_str_slice_substr(it->text, *at, *at + it->pattern.len);
+    return true;
+}
+
+static inline bool mb_str_splitn_next(MbSplitN *it, MbStrSlice *out) {
+    size_t at;
+    MbStrSlice match;
+    if (it->remaining == 0u) { return false; }
+    it->remaining -= 1u;
+    if (it->remaining != 0u && mb_str_pattern_next(it, &at, &match)) {
+        *out = mb_str_slice_substr(it->text, it->segment, at);
+        it->segment = at + match.len;
+    } else {
+        *out = mb_str_slice_substr(it->text, it->segment, it->text.len);
+        it->remaining = 0u;
+    }
+    return true;
+}
+
+static inline bool mb_str_matches_next(MbMatches *it, MbStrSlice *out) {
+    size_t at;
+    return mb_str_pattern_next(it, &at, out);
+}
+
+static inline bool mb_str_whitespace_next(MbSplitWhitespace *it, MbStrSlice *out) {
+    size_t start = it->cursor;
+    size_t end;
+    uint32_t ch;
+    while (start < it->text.len) {
+        end = mb_str_advance_char(it->text, start, &ch);
+        if (!mb_char_is_whitespace(ch)) { break; }
+        start = end;
+    }
+    if (start == it->text.len) { return false; }
+    end = start;
+    while (end < it->text.len) {
+        size_t next = mb_str_advance_char(it->text, end, &ch);
+        if (mb_char_is_whitespace(ch)) { break; }
+        end = next;
+    }
+    it->cursor = end;
+    *out = mb_str_slice_substr(it->text, start, end);
+    return true;
+}
+
 static inline MbStrSlice MbLocation__file_slice(const MbLocation *self) {
     MbStr str = MbLocation__file(self);
     MbStrSlice file = {(const char *)str.ptr, str.len};

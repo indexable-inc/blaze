@@ -23,8 +23,9 @@ SRCS := \
 OUT ?= /tmp/mblaze
 PARALLEL_OBJ_DIR := $(OUT).obj
 PARALLEL_OBJS := $(patsubst src/%.c,$(PARALLEL_OBJ_DIR)/%.o,$(SRCS))
+WORKSPACE_CRATES ?= blaze-memchr blaze-ids blaze-id blaze-code
 
-.PHONY: all mblaze mblaze-parallel force-parallel-object error-census test test-diag test-engines verify-chain clean
+.PHONY: all mblaze mblaze-parallel force-parallel-object error-census test test-diag test-engines test-workspace-c99 verify-chain clean
 
 all: mblaze
 
@@ -45,15 +46,31 @@ error-census: src/diag.c src/diag.h src/error_census.c
 	$(CC) $(CFLAGS) $(SANFLAGS) src/diag.c src/error_census.c -o /tmp/mblaze_error_census
 
 test-diag: mblaze
-	$(CC) $(CFLAGS) $(SANFLAGS) src/diag.c tests/test_diag.c -o /tmp/mblaze_test_diag
-	/tmp/mblaze_test_diag $(OUT)
-	rm -f /tmp/mblaze_test_diag
+	$(CC) $(CFLAGS) $(SANFLAGS) '-DMB_DIAG_TEMP_PREFIX="$(abspath $(OUT))"' src/diag.c tests/test_diag.c -o "$(OUT)_test_diag"
+	"$(OUT)_test_diag" "$(OUT)"
+	rm -f "$(OUT)_test_diag"
+
+test-workspace-c99:
+	@test -x "$(abspath $(OUT))" || { printf '%s\n' 'Build mblaze with the same OUT first.' >&2; exit 1; }
+	@test -n "$(strip $(WORKSPACE_CRATES))" || { printf '%s\n' 'WORKSPACE_CRATES must name at least one crate.' >&2; exit 1; }
+	@set -e; cd ../..; \
+	for crate in $(WORKSPACE_CRATES); do \
+	    prefix="$(abspath $(OUT))_$${crate}"; \
+	    printf 'Checking %s resolution\n' "$$crate"; \
+	    timeout 30 "$(abspath $(OUT))" --check --workspace "crates/$$crate"; \
+	    printf 'Emitting %s as C99\n' "$$crate"; \
+	    timeout 30 "$(abspath $(OUT))" --lib --workspace "crates/$$crate" -o "$$prefix.c"; \
+	    printf 'Compiling %s to an object\n' "$$crate"; \
+	    timeout 60 $(CC) -std=c99 -O2 -Wall -Wextra -Werror \
+	        -Wno-unused-function -Wno-unused-parameter -Wno-unused-variable \
+	        -c -I tools/mblaze/runtime "$$prefix.c" -o "$$prefix.o"; \
+	done
 
 test-engines:
-	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/trait_solver.c tests/test_trait_solver.c -o /tmp/mblaze_test_ts && /tmp/mblaze_test_ts
-	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/const_eval.c tests/test_const_eval.c -o /tmp/mblaze_test_ce && /tmp/mblaze_test_ce
-	$(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_shims.c -o /tmp/mblaze_test_rt && /tmp/mblaze_test_rt
-	rm -f /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt
+	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/trait_solver.c tests/test_trait_solver.c -o "$(OUT)_test_ts" && "$(abspath $(OUT))_test_ts"
+	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/const_eval.c tests/test_const_eval.c -o "$(OUT)_test_ce" && "$(abspath $(OUT))_test_ce"
+	$(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
+	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt"
 
 test: test-engines test-diag
 	$(CC) $(CFLAGS) tests/verify_stage0.c -o /tmp/mblaze_verify_stage0
@@ -66,7 +83,7 @@ verify-chain:
 	rm -f /tmp/mblaze_verify_chain
 
 clean:
-	rm -f $(OUT) /tmp/mblaze_verify_stage0 /tmp/mblaze_verify_chain /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+	rm -f $(OUT) "$(OUT)_test_diag" /tmp/mblaze_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
 	rm -f $(PARALLEL_OBJS)
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 

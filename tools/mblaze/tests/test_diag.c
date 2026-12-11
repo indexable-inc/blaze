@@ -9,6 +9,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#ifndef MB_DIAG_TEMP_PREFIX
+#define MB_DIAG_TEMP_PREFIX "/tmp/mblaze"
+#endif
+
 static void expect_key(const char *msg, const char *expected) {
     char key[MB_DIAG_KEY_CAP];
     mb_diag_normalize(msg, key, sizeof(key));
@@ -168,7 +172,7 @@ static void run_command(char *const args[], int expected_exit, char *out, size_t
 
 static void run_mblaze(char *mblaze, const char *source, char *const flags[],
                        char *out, size_t cap) {
-    char path[] = "/tmp/mblaze_diag_XXXXXX";
+    char path[] = MB_DIAG_TEMP_PREFIX "_diag_XXXXXX";
     char *args[9];
     size_t i = 0u;
     int src_fd = mkstemp(path);
@@ -243,7 +247,7 @@ static void test_partial_c(char *mblaze) {
     const char *resolve_bad =
         "pub fn bad() -> i32 { missing_value }\n"
         "pub fn good() -> i32 { 42 }\n";
-    char path[] = "/tmp/mblaze_diag_c_XXXXXX";
+    char path[] = MB_DIAG_TEMP_PREFIX "_diag_c_XXXXXX";
     int fd = mkstemp(path);
     char out[65536];
     char *runtime_dir = access("tools/mblaze/runtime/mblaze_rt.h", R_OK) == 0

@@ -99,8 +99,11 @@ fn main() {
 
     // thread_local!
     let tls_before = TLS_COUNT.with(|cell| cell.get());
-    TLS_COUNT.with(|cell| cell.set(tls_before + 3u64));
-    let tls_after = TLS_COUNT.with(|cell| cell.get());
+    let before_ref: &u64 = tls_before.borrow();
+    let updated: Result<(), std::thread::AccessError> =
+        TLS_COUNT.try_with(|cell| cell.set(*before_ref + 3u64));
+    assert!(updated.is_ok());
+    let tls_after = TLS_COUNT.try_with(core::cell::Cell::get).ok().unwrap();
 
     println!("counter={}", c.get());
     println!("sum={}", s);

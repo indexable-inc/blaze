@@ -560,6 +560,45 @@ static inline ptrdiff_t mb_wrapping_neg_isize(ptrdiff_t a) {
     return mb_bits_usize_to_isize((size_t)0u - mb_bits_isize_to_usize(a));
 }
 
+#define MB_DEF_UNSIGNED_WRAPPING_EXTRA(N, T, S)                              \
+    static inline T mb_wrapping_div_##N(T a, T b) {                         \
+        if (b == 0u) { mb_intr_trap("wrapping_div_" #N " division by zero"); } \
+        return (T)(a / b);                                                  \
+    }                                                                        \
+    static inline T mb_wrapping_rem_##N(T a, T b) {                         \
+        if (b == 0u) { mb_intr_trap("wrapping_rem_" #N " division by zero"); } \
+        return (T)(a % b);                                                  \
+    }                                                                        \
+    static inline T mb_wrapping_add_signed_##N(T a, S b) {                   \
+        return mb_wrapping_add_##N(a, (T)b);                                \
+    }
+
+MB_DEF_UNSIGNED_WRAPPING_EXTRA(u8, uint8_t, int8_t)
+MB_DEF_UNSIGNED_WRAPPING_EXTRA(u16, uint16_t, int16_t)
+MB_DEF_UNSIGNED_WRAPPING_EXTRA(u32, uint32_t, int32_t)
+MB_DEF_UNSIGNED_WRAPPING_EXTRA(u64, uint64_t, int64_t)
+MB_DEF_UNSIGNED_WRAPPING_EXTRA(usize, size_t, ptrdiff_t)
+#undef MB_DEF_UNSIGNED_WRAPPING_EXTRA
+
+#define MB_DEF_SIGNED_WRAPPING_DIV(N, T, MIN)                                \
+    static inline T mb_wrapping_div_##N(T a, T b) {                         \
+        if (b == 0) { mb_intr_trap("wrapping_div_" #N " division by zero"); } \
+        if (a == (MIN) && b == -1) { return (MIN); }                        \
+        return (T)(a / b);                                                  \
+    }                                                                        \
+    static inline T mb_wrapping_rem_##N(T a, T b) {                         \
+        if (b == 0) { mb_intr_trap("wrapping_rem_" #N " division by zero"); } \
+        if (b == -1) { return 0; }                                         \
+        return (T)(a % b);                                                  \
+    }
+
+MB_DEF_SIGNED_WRAPPING_DIV(i8, int8_t, INT8_MIN)
+MB_DEF_SIGNED_WRAPPING_DIV(i16, int16_t, INT16_MIN)
+MB_DEF_SIGNED_WRAPPING_DIV(i32, int32_t, INT32_MIN)
+MB_DEF_SIGNED_WRAPPING_DIV(i64, int64_t, INT64_MIN)
+MB_DEF_SIGNED_WRAPPING_DIV(isize, ptrdiff_t, PTRDIFF_MIN)
+#undef MB_DEF_SIGNED_WRAPPING_DIV
+
 /* -------------------------------------------------------------------------
  * Saturating arithmetic (all 10 integer widths, zero UB)
  * ------------------------------------------------------------------------- */
@@ -1289,6 +1328,11 @@ static inline MbCheckedIsize mb_checked_div_isize(ptrdiff_t a, ptrdiff_t b) {
         return mb_checked_add_##N(a, (T)(rem == 0u ? 0u :                   \
                                          (uintmax_t)b - (uintmax_t)rem));    \
     }                                                                        \
+    static inline bool mb_next_multiple_checked_##N(T a, T b, T *out) {     \
+        MbChecked##C r = mb_checked_next_multiple_of_##N(a, b);              \
+        if (r.is_some) { *out = r.val; }                                    \
+        return r.is_some;                                                   \
+    }                                                                       \
     static inline T mb_next_multiple_of_##N(T a, T b) {                     \
         MbChecked##C r = mb_checked_next_multiple_of_##N(a, b);              \
         if (!r.is_some) {                                                    \
@@ -1947,6 +1991,9 @@ MB_DEF_FLOAT_VALUE(f64, double, uint64_t, UINT64_C(0x8000000000000000), UINT64_C
         }                                                                     \
         if (mb_##F##_is_nan(x)) { return x; }                                  \
         return x < min ? min : (x > max ? max : x);                            \
+    }                                                                         \
+    static inline T mb_clamp_##F(T x, T min, T max) {                        \
+        return mb_##F##_clamp(x, min, max);                                  \
     }                                                                         \
     static inline int mb_##F##_total_cmp(T a, T b) {                          \
         U ka = mb_##F##_to_bits(a), kb = mb_##F##_to_bits(b);                  \

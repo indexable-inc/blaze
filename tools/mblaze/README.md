@@ -70,7 +70,21 @@ exit status 1. `--check` stops after resolution.
 
 The census groups diagnostics and deduplicates repeated reports at exact source locations.
 Its `--emit-partial` mode uses Clang to check the partial C output.
-Run `make -C tools/mblaze test-diag` to test diagnostics.
+Run `make -C tools/mblaze test-diag` to test diagnostics. Set `OUT` to a unique
+absolute path such as `/tmp/mblaze_w1_san` to isolate the compiler, test runner,
+and diagnostic fixtures in concurrent runs.
+
+After building mblaze, use the same `OUT` to check workspace crate resolution
+before emitting C99 and compiling objects with warnings treated as errors.
+
+```sh
+timeout 125 make -C tools/mblaze CC=clang OUT=/tmp/mblaze_w1_san test-workspace-c99 WORKSPACE_CRATES=blaze-ids
+```
+
+`WORKSPACE_CRATES` defaults to `blaze-memchr blaze-ids blaze-id blaze-code`.
+Optionally override it with `WORKSPACE_CRATES=blaze-ids` as above, or a quoted
+list such as `WORKSPACE_CRATES="blaze-ids blaze-id"`. The target uses the existing
+compiler at `OUT` and leaves `<OUT>_<crate>.c` and `<OUT>_<crate>.o` for inspection.
 
 ## Implemented Subset (Stage 0 + M2 + Rung 1..3 + Waves D–K)
 

@@ -358,6 +358,7 @@ bool mb_ts_type_eq(MbTraitSolver *s, MbTyId a, MbTyId b);
 size_t mb_ts_add_trait(MbTraitSolver *s, const MbTsTraitDef *def);
 int32_t mb_ts_add_inherent_impl(MbTraitSolver *s, const MbTsInherentImpl *impl);
 int32_t mb_ts_add_trait_impl(MbTraitSolver *s, const MbTsTraitImpl *impl);
+void mb_ts_add_slice_index_impls(MbTraitSolver *s);
 void mb_ts_add_assumption(MbTraitSolver *s, const MbTsWherePred *pred);
 void mb_ts_clear_assumptions(MbTraitSolver *s);
 

@@ -2069,6 +2069,45 @@ MbSolveStatus mb_solve_obligation(
  * Associated Type Projection (`mb_project_assoc`)
  * ========================================================================= */
 
+void mb_ts_add_slice_index_impls(MbTraitSolver *s) {
+    static const char *const range_names[] = {
+        "Range__usize", "RangeInclusive__usize", "RangeFrom__usize",
+        "RangeTo__usize", "RangeToInclusive__usize", "MbRangeFull"
+    };
+    MbTsGenericParam elem = {0};
+    MbTsAssocBinding output = {0};
+    MbTsTraitImpl impl = {0};
+    MbTyId slice;
+    MbTyId str = mb_ts_ty_prim(s, MB_PRIM_STR);
+    elem.name = mb_str_from_cstr("T");
+    output.name = mb_str_from_cstr("Output");
+    output.ty = mb_ts_ty_param(s, 0u, elem.name);
+    slice = mb_ts_ty_slice(s, output.ty);
+    impl.impl_id = -1;
+    impl.generics = &elem;
+    impl.generic_count = 1u;
+    impl.trait_name = mb_str_from_cstr("SliceIndex");
+    impl.trait_args = &slice;
+    impl.trait_arg_count = 1u;
+    impl.target_ty = mb_ts_ty_prim(s, MB_PRIM_USIZE);
+    impl.assocs = &output;
+    impl.assoc_count = 1u;
+    (void)mb_ts_add_trait_impl(s, &impl);
+    output.ty = slice;
+    for (size_t i = 0u; i < sizeof(range_names) / sizeof(range_names[0]); i += 1u) {
+        impl.target_ty = mb_ts_ty_adt(s, mb_str_from_cstr(range_names[i]), NULL, 0u);
+        (void)mb_ts_add_trait_impl(s, &impl);
+    }
+    impl.generics = NULL;
+    impl.generic_count = 0u;
+    impl.trait_args = &str;
+    output.ty = str;
+    for (size_t i = 0u; i < sizeof(range_names) / sizeof(range_names[0]); i += 1u) {
+        impl.target_ty = mb_ts_ty_adt(s, mb_str_from_cstr(range_names[i]), NULL, 0u);
+        (void)mb_ts_add_trait_impl(s, &impl);
+    }
+}
+
 static MbTyId mb_ts_find_assoc_in_impl(
     const MbTraitSolver *s,
     const MbTsTraitImpl *impl,
@@ -3349,13 +3388,13 @@ MbTyId mb_ts_from_ast_type(
                 ? ast_ty->path_segs[ast_ty->path_seg_count - 1u]
                 : mb_str_empty();
             MbTyId *targs = NULL;
-            if (ast_ty->type_arg_count > 0u) {
-                targs = (MbTyId *)mb_arena_alloc_array(s->arena, ast_ty->type_arg_count, sizeof(MbTyId), 4u);
-                for (i = 0u; i < ast_ty->type_arg_count; i += 1u) {
-                    targs[i] = mb_ts_from_ast_type(s, ast_ty->type_args[i], scope_params, scope_param_count);
+            if (ast_ty->projection_trait_arg_count > 0u) {
+                targs = (MbTyId *)mb_arena_alloc_array(s->arena, ast_ty->projection_trait_arg_count, sizeof(MbTyId), 4u);
+                for (i = 0u; i < ast_ty->projection_trait_arg_count; i += 1u) {
+                    targs[i] = mb_ts_from_ast_type(s, ast_ty->projection_trait_args[i], scope_params, scope_param_count);
                 }
             }
-            return mb_ts_ty_proj(s, self_ty, trait_name, targs, ast_ty->type_arg_count, ast_ty->name);
+            return mb_ts_ty_proj(s, self_ty, trait_name, targs, ast_ty->projection_trait_arg_count, ast_ty->name);
         }
 
         case MB_TY_IMPL_TRAIT:
@@ -3493,11 +3532,11 @@ MbType *mb_ts_to_ast_type(MbTraitSolver *s, MbArena *arena, MbTyId ty) {
             out->path_segs = (MbStr *)mb_arena_alloc_array(arena, 1u, sizeof(MbStr), 8u);
             out->path_segs[0] = mb_arena_copy_str(arena, t->name);
             out->path_seg_count = 1u;
-            out->type_arg_count = t->arg_count;
+            out->projection_trait_arg_count = t->arg_count;
             if (t->arg_count > 0u) {
-                out->type_args = (MbType **)mb_arena_alloc_array(arena, t->arg_count, sizeof(MbType *), 8u);
+                out->projection_trait_args = (MbType **)mb_arena_alloc_array(arena, t->arg_count, sizeof(MbType *), 8u);
                 for (i = 0u; i < t->arg_count; i += 1u) {
-                    out->type_args[i] = mb_ts_to_ast_type(s, arena, t->args[i]);
+                    out->projection_trait_args[i] = mb_ts_to_ast_type(s, arena, t->args[i]);
                 }
             }
             return out;

@@ -173,9 +173,49 @@ fn built_in_sources() {
     assert!(seq.sum::<u8>() == 6);
 }
 
+struct Byte(u8);
+
+impl Byte {
+    fn value(&self) -> u8 { self.0 }
+}
+
+enum Entry { Value(u8) }
+
+fn read_byte(value: &u8) -> u8 { *value }
+
+fn retain_byte(value: &u8) -> Option<u8> {
+    if *value > 1 { Some(*value) } else { None }
+}
+
+fn byte_range(value: &u8) -> core::ops::Range<u8> { 0..*value }
+
+fn repeated_byte(value: &u8) -> [u8; 2] { [*value, *value] }
+
+fn discard_byte(_value: &u8) {}
+
+fn callables() {
+    let bytes = [1u8, 2, 3];
+    assert!(bytes.iter().map(read_byte).sum::<u8>() == 6);
+    assert!([Byte(1), Byte(2)].iter().map(Byte::value).sum::<u8>() == 3);
+    assert!(bytes.iter().filter_map(retain_byte).sum::<u8>() == 5);
+    assert!(bytes.iter().flat_map(retain_byte).sum::<u8>() == 5);
+    assert!(bytes.iter().flat_map(byte_range).count() == 6);
+    assert!(bytes.iter().flat_map(repeated_byte).sum::<u8>() == 12);
+    assert!(bytes.iter().map(discard_byte).count() == 3);
+
+    let val = Some(3u8).map(Byte).unwrap();
+    assert!(val.0 == 3);
+    assert!(Some(&val).map(Byte::value).unwrap() == 3);
+    let result: Result<u8, u8> = Ok(7u8);
+    match result.map(Entry::Value).unwrap() {
+        Entry::Value(n) => assert!(n == 7),
+    }
+}
+
 fn main() {
     built_in_sources();
     ranges();
     custom();
     terminals();
+    callables();
 }

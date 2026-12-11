@@ -246,6 +246,30 @@ static const Stage0Case CASES[] = {
         "tests/39_generic_inference.rs",
         "",
         0
+    },
+    {
+        "40_maybe_uninit_array",
+        "tests/40_maybe_uninit_array.rs",
+        "",
+        0
+    },
+    {
+        "41_iterator_context",
+        "tests/41_iterator_context.rs",
+        "",
+        0
+    },
+    {
+        "42_double_ended_iterators",
+        "tests/42_double_ended_iterators.rs",
+        "",
+        0
+    },
+    {
+        "43_wave_m1_methods_iter_str",
+        "tests/43_wave_m1_methods_iter_str.rs",
+        "",
+        0
     }
 };
 
