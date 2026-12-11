@@ -6,12 +6,13 @@ import BlazeVerifiedBootstrap.MultiFunc
 import BlazeVerifiedBootstrap.BinFormat
 import BlazeVerifiedBootstrap.ArenaSlices
 import BlazeVerifiedBootstrap.SelfHostCore
+import BlazeVerifiedBootstrap.QttReflection
 
 /-!
 # BlazeVerifiedBootstrap.Axioms — Kernel Axiom Audit
 
 Prints the exact Lean 4 kernel axioms depended on by every master theorem in
-`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat, ArenaSlices, SelfHostCore}`.
+`BlazeVerifiedBootstrap.{MiniBlaze, RefCompiler, ProofKernel, QttErasure, MultiFunc, BinFormat, ArenaSlices, SelfHostCore, QttReflection}`.
 
 Every theorem below must depend ONLY on standard Lean 4 kernel axioms
 (`propext`, `Classical.choice`, `Quot.sound`) — ZERO `sorryAx`, ZERO custom axioms,
@@ -140,3 +141,47 @@ cd lean && lake env lean BlazeVerifiedBootstrap/Axioms.lean
 #print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_sfi_verified
 #print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_source_witness
 #print axioms BlazeVerifiedBootstrap.SelfHostCore.selfHostStrict_end_to_end_verified
+
+-- Verified Reflection for QTT + Pluggable Safety Games (Pure DTT, Zero Kernel Extensions)
+#print axioms BlazeVerifiedBootstrap.QttReflection.Own_sep_disjoint_ptrs
+#print axioms BlazeVerifiedBootstrap.QttReflection.Exclusive_sep_Exclusive_disjoint
+#print axioms BlazeVerifiedBootstrap.QttReflection.Exclusive_sep_Shared_disjoint
+#print axioms BlazeVerifiedBootstrap.QttReflection.SepConj_comm
+#print axioms BlazeVerifiedBootstrap.QttReflection.capsFrame_eraseZeroCaps
+#print axioms BlazeVerifiedBootstrap.QttReflection.runErased_eq_runNodesErased
+#print axioms BlazeVerifiedBootstrap.QttReflection.eraseNode_zero_is_none
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkQtt_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkQtt_boundary_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkRustBorrow_implies_checkQtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkRustBorrow_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkRegionGame_implies_checkQtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkRegionGame_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkSepLogicGame_implies_checkQtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.checkSepLogicGame_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.cross_game_composition_sound
+#print axioms BlazeVerifiedBootstrap.QttReflection.raw_asm_refines_spec_composes
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_qtt_full_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_qtt_full_memsafe
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_zero_tag_erasure
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_rust_borrow_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_rust_borrow_boundary_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_region_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_region_boundary_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_seplogic_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_seplogic_boundary_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_cross_game_caller_valid
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_cross_game_composition_e2e
+#print axioms BlazeVerifiedBootstrap.QttReflection.rawAsmBumpCell0_refines_spec
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_pos_raw_asm_composes_e2e
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_aliased_mut_rust
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_aliased_mut_qtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_shared_and_mut_rust
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_shared_and_mut_qtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_double_move_qtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_double_move_rust
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_use_after_region_exit_region
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_use_after_region_exit_qtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_overlapping_frame_seplogic
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_overlapping_frame_qtt
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_write_shared_rust
+#print axioms BlazeVerifiedBootstrap.QttReflection.test_neg_write_shared_qtt

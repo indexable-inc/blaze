@@ -6,6 +6,7 @@ import BlazeVerifiedBootstrap.MultiFunc
 import BlazeVerifiedBootstrap.BinFormat
 import BlazeVerifiedBootstrap.ArenaSlices
 import BlazeVerifiedBootstrap.SelfHostCore
+import BlazeVerifiedBootstrap.QttReflection
 
 /-!
 # BlazeVerifiedBootstrap — Pure-Math Verified Bootstrap Endgame Foundation
@@ -45,6 +46,12 @@ on top of `BlazeAarch64` and `BlazeSemantics` (zero duplicate ISA or memory mode
   MiniBlaze (`selfHostCoreProg`), compiled via `MultiFunc.compileMultiFunc` → AArch64 words →
   ELF64 & Mach-O executables with `selfHostCore_end_to_end_verified` and strict zero-TCB SFI
   counterpart `selfHostStrict_end_to_end_verified` (`verifyAarch64Blob .strict = true`).
+- `BlazeVerifiedBootstrap.QttReflection`: Pure-DTT verified reflection for Quantitative Type Theory
+  (`{Zero, One, Many}`) and 4 pluggable flat-graph safety games (`checkQtt`, `checkRustBorrow`,
+  `checkRegionGame`, `checkSepLogicGame`) with `checkQtt_sound`, `checkRustBorrow_sound`,
+  `checkRegionGame_sound`, `checkSepLogicGame_sound`, polymorphic `cross_game_composition_sound`,
+  direct raw-asm escape hatch `raw_asm_refines_spec_composes`, and `decide`-verified positive &
+  negative end-to-end witnesses.
 - `BlazeVerifiedBootstrap.Axioms`: Kernel `#print axioms` audit over all master theorems
   verifying zero `sorry`, zero custom axioms, and zero `Lean.ofReduceBool`.
 -/
