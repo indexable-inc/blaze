@@ -44,7 +44,8 @@ typedef enum MbTypeKind {
     MB_TY_ASSOC_PROJ,
     MB_TY_IMPL_TRAIT,
     MB_TY_DYN_TRAIT,
-    MB_TY_FN_PTR
+    MB_TY_FN_PTR,
+    MB_TY_INFER            /* Explicit `_` in a type position. */
 } MbTypeKind;
 
 typedef struct MbType MbType;
@@ -54,6 +55,7 @@ struct MbType {
     MbSpan span;
     MbPrimKind prim;
     MbStr name;             /* MB_TY_NAMED (final / mangled name), MB_TY_TYPE_PARAM */
+    MbStr assoc_binding_name; /* Associated binding name in `Trait<Assoc = Type>`. */
     MbStr *path_segs;       /* MB_TY_NAMED optional multi-segment path */
     size_t path_seg_count;
     MbType **type_args;     /* MB_TY_NAMED generic args, MB_TY_TUPLE elements */
@@ -85,6 +87,7 @@ typedef struct MbTraitBound {
     MbPathRef path;
     MbType **type_args;
     size_t type_arg_count;
+    MbType *fn_ty;
 } MbTraitBound;
 
 typedef struct MbGenericParam {
@@ -760,6 +763,9 @@ struct MbExpr {
     size_t path_seg_count;
     MbType **type_args;
     size_t type_arg_count;
+    size_t path_type_arg_seg_count; /* Number of path segments before the final turbofish. */
+    MbType **path_qualifier_type_args;
+    size_t path_qualifier_type_arg_count;
 
     /* Unary / Binary / Cast / Range / Tuple index */
     MbUnOp un_op;

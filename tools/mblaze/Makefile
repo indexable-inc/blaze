@@ -21,13 +21,25 @@ SRCS := \
 	src/main.c
 
 OUT ?= /tmp/mblaze
+PARALLEL_OBJ_DIR := $(OUT).obj
+PARALLEL_OBJS := $(patsubst src/%.c,$(PARALLEL_OBJ_DIR)/%.o,$(SRCS))
 
-.PHONY: all mblaze error-census test test-diag test-engines verify-chain clean
+.PHONY: all mblaze mblaze-parallel force-parallel-object error-census test test-diag test-engines verify-chain clean
 
 all: mblaze
 
 mblaze: $(SRCS)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o $(OUT)
+
+mblaze-parallel: $(PARALLEL_OBJS)
+	$(CC) $(CFLAGS) -Wsign-conversion $(SANFLAGS) $(PARALLEL_OBJS) -o $(OUT)
+
+$(PARALLEL_OBJ_DIR):
+	mkdir -p "$@"
+
+# Recompile each translation unit so CC, CFLAGS and SANFLAGS can change between runs.
+$(PARALLEL_OBJS): $(PARALLEL_OBJ_DIR)/%.o: src/%.c force-parallel-object | $(PARALLEL_OBJ_DIR)
+	$(CC) $(CFLAGS) -Wsign-conversion $(SANFLAGS) -c "$<" -o "$@"
 
 error-census: src/diag.c src/diag.h src/error_census.c
 	$(CC) $(CFLAGS) $(SANFLAGS) src/diag.c src/error_census.c -o /tmp/mblaze_error_census
@@ -55,6 +67,8 @@ verify-chain:
 
 clean:
 	rm -f $(OUT) /tmp/mblaze_verify_stage0 /tmp/mblaze_verify_chain /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+	rm -f $(PARALLEL_OBJS)
+	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 
 BOOTSTRAP_OUT ?= $(OUT)-bootstrap
 STAGE0_OUT ?= $(OUT)-stage0
