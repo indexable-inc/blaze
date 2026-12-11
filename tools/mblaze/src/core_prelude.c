@@ -1243,6 +1243,43 @@ static const MbCoreTraitInfo k_core_traits[MB_CORE_TR_COUNT] = {
     }
 };
 
+const char *mb_core_float_const_literal(const char *name, size_t len) {
+    /* Preserve enough digits for either C99 literal suffix to round independently. */
+    static const struct {
+        const char *name;
+        const char *literal;
+    } constants[] = {
+        { "E", "2.71828182845904523536028747135266250" },
+        { "FRAC_1_PI", "0.318309886183790671537767526745028724" },
+        { "FRAC_1_SQRT_2", "0.707106781186547524400844362104849039" },
+        { "FRAC_1_SQRT_3", "0.577350269189625764509148780501957456" },
+        { "FRAC_2_PI", "0.636619772367581343075535053490057448" },
+        { "FRAC_2_SQRT_PI", "1.12837916709551257389615890312154517" },
+        { "FRAC_PI_2", "1.57079632679489661923132169163975144" },
+        { "FRAC_PI_3", "1.04719755119659774615421446109316763" },
+        { "FRAC_PI_4", "0.785398163397448309615660845819875721" },
+        { "FRAC_PI_6", "0.523598775598298873077107230546583814" },
+        { "FRAC_PI_8", "0.392699081698724154807830422909937860" },
+        { "LN_10", "2.30258509299404568401799145468436421" },
+        { "LN_2", "0.693147180559945309417232121458176568" },
+        { "LOG10_2", "0.301029995663981195213738894724493027" },
+        { "LOG10_E", "0.434294481903251827651128918916605082" },
+        { "LOG2_10", "3.32192809488736234787031942948939018" },
+        { "LOG2_E", "1.44269504088896340735992468100189214" },
+        { "PI", "3.14159265358979323846264338327950288" },
+        { "SQRT_2", "1.41421356237309504880168872420969808" },
+        { "SQRT_3", "1.73205080756887729352744634150587237" },
+        { "TAU", "6.28318530717958647692528676655900577" },
+    };
+    size_t i;
+    for (i = 0u; i < sizeof(constants) / sizeof(constants[0]); i += 1u) {
+        if (strlen(constants[i].name) == len && memcmp(constants[i].name, name, len) == 0) {
+            return constants[i].literal;
+        }
+    }
+    return NULL;
+}
+
 /* Parse ordinary trait bodies so dispatch and overrides share the normal resolver. */
 const char *mb_core_hash_source(void) {
 #define HASH_INT(T) \

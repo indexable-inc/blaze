@@ -62,6 +62,7 @@ struct MbType {
     size_t type_arg_count;
     MbType **projection_trait_args; /* MB_TY_ASSOC_PROJ qualifier args */
     size_t projection_trait_arg_count;
+    struct MbProjectionContext *projection_context;
     bool is_mut;            /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE */
     MbType *inner;          /* MB_TY_REF, MB_TY_RAW_PTR, MB_TY_SLICE, MB_TY_ARRAY */
     uint64_t array_len;     /* MB_TY_ARRAY, or MB_TY_CONST_VAL integer/bool value */
@@ -204,6 +205,7 @@ struct MbPat {
     bool is_ref;
     bool is_ref_mut;
     bool has_rest;          /* `..` rest pattern in struct/tuple/variant */
+    bool is_const_pattern;  /* Structural value expanded by the resolver */
     uint64_t int_val;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
@@ -1019,12 +1021,15 @@ struct MbItem {
     bool is_const_fn;   /* MB_ITEM_FN */
     bool is_unsafe;     /* MB_ITEM_FN */
     bool is_default;    /* MB_ITEM_FN or MB_ITEM_IMPL */
+    bool derives_default; /* MB_ITEM_STRUCT */
     MbStr name;         /* local name (or mangled name once concrete) */
     MbStr mod_prefix;   /* module C prefix e.g. "" or "math__" */
 
     /* Generics */
     MbGenericParam *generics;
     size_t generic_count;
+    MbGenericParam *outer_where_params; /* Method predicates on enclosing type parameters. */
+    size_t outer_where_param_count;
     MbType **inst_type_args;
     size_t inst_type_arg_count;
 
