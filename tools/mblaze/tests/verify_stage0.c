@@ -1,9 +1,21 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 typedef struct Stage0Case {
     const char *name;
@@ -432,6 +444,7 @@ static bool run_case(
     const char *mblaze_dir,
     const char *cc_bin,
     const char *extra_cflags,
+    unsigned long run_pid,
     size_t idx,
     const Stage0Case *tc
 ) {
@@ -445,16 +458,16 @@ static bool run_case(
     size_t exp_len = strlen(tc->expected_stdout);
     int n;
 
-    n = snprintf(c_path, sizeof(c_path), "/tmp/mblaze_stage0_%lu.c", (unsigned long)idx);
+    n = snprintf(c_path, sizeof(c_path), "/tmp/mblaze_s0_%lu_%lu.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path)) { return false; }
 
-    n = snprintf(c_path_b, sizeof(c_path_b), "/tmp/mblaze_stage0_%lu_b.c", (unsigned long)idx);
+    n = snprintf(c_path_b, sizeof(c_path_b), "/tmp/mblaze_s0_%lu_%lu_b.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path_b)) { return false; }
 
-    n = snprintf(bin_path, sizeof(bin_path), "/tmp/mblaze_stage0_%lu.bin", (unsigned long)idx);
+    n = snprintf(bin_path, sizeof(bin_path), "/tmp/mblaze_s0_%lu_%lu.bin", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(bin_path)) { return false; }
 
-    n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_stage0_%lu.out", (unsigned long)idx);
+    n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_s0_%lu_%lu.out", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
     char ext_flags[2048];
@@ -575,12 +588,14 @@ static bool run_case(
     n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 1 failed\n", tc->name);
+        (void)remove(c_path);
         return false;
     }
     n = snprintf(cmd, sizeof(cmd), "%s %s%s/%s -o %s", mblaze_bin, ext_flags, mblaze_dir, tc->rel_path, c_path_b);
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: mblaze transpile run 2 failed\n", tc->name);
         (void)remove(c_path);
+        (void)remove(c_path_b);
         return false;
     }
     if (!files_equal(c_path, c_path_b)) {
@@ -605,6 +620,7 @@ static bool run_case(
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [%s]: C99 compilation failed\n", tc->name);
         (void)remove(c_path);
+        (void)remove(bin_path);
         return false;
     }
 
@@ -641,73 +657,92 @@ static bool run_case(
     return true;
 }
 
-static bool run_rung1_real_leaves(
+static bool run_rung1_leaf(
     const char *mblaze_bin,
     const char *mblaze_dir,
     const char *cc_bin,
-    const char *extra_cflags
+    const char *extra_cflags,
+    unsigned long run_pid,
+    size_t idx,
+    const RealLeafTarget *leaf
 ) {
     char cmd[2048];
-    size_t i;
-    size_t leaf_count = sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0]);
+    char c_a[256];
+    char c_b[256];
+    char o_path[256];
+    FILE *probe = fopen(leaf->path, "rb");
     int n;
 
-    for (i = 0u; i < leaf_count; i += 1u) {
-        char c_a[256];
-        char c_b[256];
-        char o_path[256];
-        FILE *probe = fopen(RUNG1_REAL_LEAVES[i].path, "rb");
-        if (probe == NULL) {
-            (void)fprintf(stderr, "FAIL [rung1]: missing real Blaze target %s\n", RUNG1_REAL_LEAVES[i].path);
-            return false;
-        }
-        (void)fclose(probe);
+    if (probe == NULL) {
+        (void)fprintf(stderr, "FAIL [rung1]: missing real Blaze target %s\n", leaf->path);
+        return false;
+    }
+    (void)fclose(probe);
 
-        n = snprintf(c_a, sizeof(c_a), "/tmp/mblaze_r1_leaf_%lu.c", (unsigned long)i);
-        if (n < 0 || (size_t)n >= sizeof(c_a)) { return false; }
-        n = snprintf(c_b, sizeof(c_b), "/tmp/mblaze_r1_leaf_%lu_b.c", (unsigned long)i);
-        if (n < 0 || (size_t)n >= sizeof(c_b)) { return false; }
-        n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_leaf_%lu.o", (unsigned long)i);
-        if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
+    n = snprintf(c_a, sizeof(c_a), "/tmp/mblaze_r1_%lu_leaf_%lu.c", run_pid, (unsigned long)idx);
+    if (n < 0 || (size_t)n >= sizeof(c_a)) { return false; }
+    n = snprintf(c_b, sizeof(c_b), "/tmp/mblaze_r1_%lu_leaf_%lu_b.c", run_pid, (unsigned long)idx);
+    if (n < 0 || (size_t)n >= sizeof(c_b)) { return false; }
+    n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)idx);
+    if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
 
-        n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
-                     mblaze_bin, RUNG1_REAL_LEAVES[i].extra_flags, RUNG1_REAL_LEAVES[i].path, c_a);
-        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", RUNG1_REAL_LEAVES[i].path);
-            return false;
-        }
-        n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
-                     mblaze_bin, RUNG1_REAL_LEAVES[i].extra_flags, RUNG1_REAL_LEAVES[i].path, c_b);
-        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", RUNG1_REAL_LEAVES[i].path);
-            (void)remove(c_a);
-            return false;
-        }
-        if (!files_equal(c_a, c_b)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: non-deterministic C99 output\n", RUNG1_REAL_LEAVES[i].path);
-            (void)remove(c_a);
-            (void)remove(c_b);
-            return false;
-        }
-        (void)remove(c_b);
-
-        n = snprintf(
-            cmd,
-            sizeof(cmd),
-            "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime -c %s -o %s",
-            cc_bin,
-            extra_cflags,
-            mblaze_dir,
-            c_a,
-            o_path
-        );
-        if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
-            (void)fprintf(stderr, "FAIL [rung1:%s]: strict C99 compile failed\n", RUNG1_REAL_LEAVES[i].path);
-            (void)remove(c_a);
-            return false;
-        }
+    n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+                 mblaze_bin, leaf->extra_flags, leaf->path, c_a);
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+        (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 1 failed\n", leaf->path);
         (void)remove(c_a);
-        (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", RUNG1_REAL_LEAVES[i].path);
+        return false;
+    }
+    n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
+                 mblaze_bin, leaf->extra_flags, leaf->path, c_b);
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+        (void)fprintf(stderr, "FAIL [rung1:%s]: transpile run 2 failed\n", leaf->path);
+        (void)remove(c_a);
+        (void)remove(c_b);
+        return false;
+    }
+    if (!files_equal(c_a, c_b)) {
+        (void)fprintf(stderr, "FAIL [rung1:%s]: non-deterministic C99 output\n", leaf->path);
+        (void)remove(c_a);
+        (void)remove(c_b);
+        return false;
+    }
+    (void)remove(c_b);
+
+    n = snprintf(
+        cmd,
+        sizeof(cmd),
+        "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime -c %s -o %s",
+        cc_bin,
+        extra_cflags,
+        mblaze_dir,
+        c_a,
+        o_path
+    );
+    if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
+        (void)fprintf(stderr, "FAIL [rung1:%s]: strict C99 compile failed\n", leaf->path);
+        (void)remove(c_a);
+        (void)remove(o_path);
+        return false;
+    }
+    (void)remove(c_a);
+    (void)printf("PASS [rung1:%s] (deterministic C99 .o)\n", leaf->path);
+    return true;
+}
+
+static bool run_rung1_harness(
+    const char *mblaze_dir,
+    const char *cc_bin,
+    const char *extra_cflags,
+    unsigned long run_pid
+) {
+    char cmd[4096];
+    char harness_path[256];
+    int n;
+
+    n = snprintf(harness_path, sizeof(harness_path), "/tmp/mblaze_r1_%lu_harness", run_pid);
+    if (n < 0 || (size_t)n >= sizeof(harness_path)) {
+        return false;
     }
 
     /* Link & run harness_rung1.c against align.o (0), racy.o (1), disjoint_ranges.o (3), xxhash.o (4), line_break.o (15) */
@@ -715,28 +750,370 @@ static bool run_rung1_real_leaves(
         cmd,
         sizeof(cmd),
         "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion %s -I%s/runtime "
-        "%s/tests/harness_rung1.c /tmp/mblaze_r1_leaf_0.o /tmp/mblaze_r1_leaf_1.o "
-        "/tmp/mblaze_r1_leaf_3.o /tmp/mblaze_r1_leaf_4.o /tmp/mblaze_r1_leaf_15.o "
-        "-o /tmp/mblaze_r1_harness && /tmp/mblaze_r1_harness",
+        "%s/tests/harness_rung1.c /tmp/mblaze_r1_%lu_leaf_0.o /tmp/mblaze_r1_%lu_leaf_1.o "
+        "/tmp/mblaze_r1_%lu_leaf_3.o /tmp/mblaze_r1_%lu_leaf_4.o /tmp/mblaze_r1_%lu_leaf_15.o "
+        "-o %s && %s",
         cc_bin,
         extra_cflags,
         mblaze_dir,
-        mblaze_dir
+        mblaze_dir,
+        run_pid,
+        run_pid,
+        run_pid,
+        run_pid,
+        run_pid,
+        harness_path,
+        harness_path
     );
     if (n < 0 || (size_t)n >= sizeof(cmd) || !run_cmd(cmd)) {
         (void)fprintf(stderr, "FAIL [rung1:harness]: real-crate harness link/run failed\n");
+        (void)remove(harness_path);
+        return false;
+    }
+    (void)remove(harness_path);
+    (void)printf("PASS [rung1:harness] (align + racy + disjoint_ranges + xxhash64 + parser/line_break)\n");
+    return true;
+}
+
+static void cleanup_rung1_artifacts(unsigned long run_pid, size_t leaf_count) {
+    size_t i;
+    char path[256];
+    int n;
+
+    for (i = 0u; i < leaf_count; i += 1u) {
+        n = snprintf(path, sizeof(path), "/tmp/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)i);
+        if (n >= 0 && (size_t)n < sizeof(path)) {
+            (void)remove(path);
+        }
+    }
+    n = snprintf(path, sizeof(path), "/tmp/mblaze_r1_%lu_harness", run_pid);
+    if (n >= 0 && (size_t)n < sizeof(path)) {
+        (void)remove(path);
+    }
+}
+
+typedef enum VerifyTaskKind {
+    TASK_STAGE0_CASE = 0,
+    TASK_RUNG1_LEAF = 1
+} VerifyTaskKind;
+
+typedef struct VerifyTask {
+    VerifyTaskKind kind;
+    size_t idx;
+    bool ok;
+    bool completed;
+    bool spawn_failed;
+    bool signaled;
+    int exit_code;
+    int sig_num;
+    char log_path[256];
+} VerifyTask;
+
+typedef struct ActiveWorker {
+    pid_t pid;
+    size_t task_idx;
+} ActiveWorker;
+
+static size_t default_jobs(void) {
+#if defined(_SC_NPROCESSORS_ONLN)
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1L) {
+        return 1u;
+    }
+    if (ncpu > 16L) {
+        return 16u;
+    }
+    return (size_t)ncpu;
+#else
+    return 1u;
+#endif
+}
+
+static bool parse_jobs_arg(const char *s, size_t *out_jobs) {
+    char *end = NULL;
+    long val;
+
+    if (s == NULL || s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    errno = 0;
+    val = strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0' || val < 1L || val > 64L) {
+        return false;
+    }
+    *out_jobs = (size_t)val;
+    return true;
+}
+
+static bool replay_log_file(const char *path, FILE *dest, bool *had_bytes) {
+    FILE *f = fopen(path, "rb");
+    char buf[4096];
+    size_t n;
+
+    *had_bytes = false;
+    if (f == NULL) {
+        return false;
+    }
+    for (;;) {
+        n = fread(buf, 1u, sizeof(buf), f);
+        if (n > 0u) {
+            *had_bytes = true;
+            (void)fwrite(buf, 1u, n, dest);
+        }
+        if (n < sizeof(buf)) {
+            break;
+        }
+    }
+    (void)fclose(f);
+    return true;
+}
+
+static bool run_parallel_suite(
+    const char *mblaze_bin,
+    const char *mblaze_dir,
+    const char *cc_bin,
+    const char *extra_cflags,
+    unsigned long run_pid,
+    size_t jobs,
+    size_t *out_passed,
+    bool *out_rung1_ok
+) {
+    size_t case_count = sizeof(CASES) / sizeof(CASES[0]);
+    size_t leaf_count = sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0]);
+    size_t total_tasks = case_count + leaf_count;
+    size_t effective_jobs = (jobs > total_tasks) ? total_tasks : jobs;
+    VerifyTask *tasks = NULL;
+    size_t *dispatch_order = NULL;
+    ActiveWorker *active = NULL;
+    size_t i;
+    size_t dpos = 0u;
+    size_t next_dispatch = 0u;
+    size_t active_count = 0u;
+    size_t passed = 0u;
+    bool all_leaves_ok = true;
+    bool rung1_ok = false;
+    int mode;
+
+    tasks = (VerifyTask *)calloc(total_tasks, sizeof(VerifyTask));
+    dispatch_order = (size_t *)calloc(total_tasks, sizeof(size_t));
+    active = (ActiveWorker *)calloc(effective_jobs, sizeof(ActiveWorker));
+    if (tasks == NULL || dispatch_order == NULL || active == NULL) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: out of memory allocating worker pool\n");
+        free(tasks);
+        free(dispatch_order);
+        free(active);
+        *out_passed = 0u;
+        *out_rung1_ok = false;
         return false;
     }
 
+    for (i = 0u; i < case_count; i += 1u) {
+        tasks[i].kind = TASK_STAGE0_CASE;
+        tasks[i].idx = i;
+    }
     for (i = 0u; i < leaf_count; i += 1u) {
-        char o_path[256];
-        n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_leaf_%lu.o", (unsigned long)i);
-        if (n >= 0 && (size_t)n < sizeof(o_path)) {
-            (void)remove(o_path);
+        tasks[case_count + i].kind = TASK_RUNG1_LEAF;
+        tasks[case_count + i].idx = i;
+    }
+    for (i = 0u; i < effective_jobs; i += 1u) {
+        active[i].pid = -1;
+        active[i].task_idx = 0u;
+    }
+
+    /* LPT heaviest-first dispatch: multi-crate live tests & big Wave H..K crates first, tiny tests last. */
+    {
+        int max_mode = 0;
+        for (i = 0u; i < case_count; i += 1u) {
+            if (CASES[i].extern_mode > max_mode) {
+                max_mode = CASES[i].extern_mode;
+            }
+        }
+        for (mode = max_mode; mode >= 1; mode -= 1) {
+            for (i = 0u; i < case_count; i += 1u) {
+                if (CASES[i].extern_mode == mode) {
+                    dispatch_order[dpos++] = i;
+                }
+            }
         }
     }
-    (void)remove("/tmp/mblaze_r1_harness");
-    (void)printf("PASS [rung1:harness] (align + racy + disjoint_ranges + xxhash64 + parser/line_break)\n");
+    for (i = leaf_count; i > 0u; i -= 1u) {
+        dispatch_order[dpos++] = case_count + (i - 1u);
+    }
+    for (i = case_count; i > 0u; i -= 1u) {
+        if (CASES[i - 1u].extern_mode <= 0) {
+            dispatch_order[dpos++] = i - 1u;
+        }
+    }
+    if (dpos != total_tasks) {
+        (void)fprintf(stderr, "FAIL [verify_stage0]: internal dispatch mismatch (%lu != %lu)\n",
+                      (unsigned long)dpos, (unsigned long)total_tasks);
+        free(tasks);
+        free(dispatch_order);
+        free(active);
+        *out_passed = 0u;
+        *out_rung1_ok = false;
+        return false;
+    }
+
+    while (next_dispatch < dpos || active_count > 0u) {
+        while (active_count < effective_jobs && next_dispatch < dpos) {
+            size_t t_idx = dispatch_order[next_dispatch];
+            VerifyTask *t = &tasks[t_idx];
+            int n;
+            pid_t pid;
+
+            next_dispatch += 1u;
+            n = snprintf(t->log_path, sizeof(t->log_path), "/tmp/mblaze_v_%lu_log_%lu.txt",
+                         run_pid, (unsigned long)t_idx);
+            if (n < 0 || (size_t)n >= sizeof(t->log_path)) {
+                t->spawn_failed = true;
+                t->completed = true;
+                t->ok = false;
+                t->exit_code = ENAMETOOLONG;
+                continue;
+            }
+
+            (void)fflush(stdout);
+            (void)fflush(stderr);
+            pid = fork();
+            if (pid == 0) {
+                int fd = open(t->log_path, O_CREAT | O_WRONLY | O_TRUNC, (mode_t)0600);
+                bool ok = false;
+                if (fd < 0) {
+                    _exit(126);
+                }
+                if (dup2(fd, STDOUT_FILENO) < 0 || dup2(fd, STDERR_FILENO) < 0) {
+                    (void)close(fd);
+                    _exit(126);
+                }
+                (void)close(fd);
+
+                if (t->kind == TASK_STAGE0_CASE) {
+                    ok = run_case(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
+                                  run_pid, t->idx, &CASES[t->idx]);
+                } else {
+                    ok = run_rung1_leaf(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
+                                        run_pid, t->idx, &RUNG1_REAL_LEAVES[t->idx]);
+                }
+                (void)fflush(stdout);
+                (void)fflush(stderr);
+                _exit(ok ? 0 : 1);
+            } else if (pid < 0) {
+                t->spawn_failed = true;
+                t->completed = true;
+                t->ok = false;
+                t->exit_code = errno;
+            } else {
+                size_t s;
+                for (s = 0u; s < effective_jobs; s += 1u) {
+                    if (active[s].pid == -1) {
+                        active[s].pid = pid;
+                        active[s].task_idx = t_idx;
+                        active_count += 1u;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (active_count > 0u) {
+            int status = 0;
+            pid_t done;
+            size_t s;
+            do {
+                done = waitpid(-1, &status, 0);
+            } while (done < 0 && errno == EINTR);
+
+            if (done < 0) {
+                (void)fprintf(stderr, "FAIL [verify_stage0]: waitpid failed (errno=%d)\n", errno);
+                for (s = 0u; s < effective_jobs; s += 1u) {
+                    if (active[s].pid != -1) {
+                        VerifyTask *t = &tasks[active[s].task_idx];
+                        t->completed = true;
+                        t->ok = false;
+                        t->exit_code = -1;
+                        active[s].pid = -1;
+                    }
+                }
+                active_count = 0u;
+                break;
+            }
+
+            for (s = 0u; s < effective_jobs; s += 1u) {
+                if (active[s].pid == done) {
+                    VerifyTask *t = &tasks[active[s].task_idx];
+                    t->completed = true;
+                    if (WIFEXITED(status)) {
+                        t->exit_code = WEXITSTATUS(status);
+                        t->ok = (t->exit_code == 0);
+                    } else if (WIFSIGNALED(status)) {
+                        t->signaled = true;
+                        t->sig_num = WTERMSIG(status);
+                        t->ok = false;
+                    } else {
+                        t->ok = false;
+                        t->exit_code = -1;
+                    }
+                    active[s].pid = -1;
+                    active_count -= 1u;
+                    break;
+                }
+            }
+        }
+    }
+
+    /* Deterministic canonical output replay: Stage-0 cases 0..N-1, then Rung-1 leaves 0..M-1. */
+    for (i = 0u; i < case_count; i += 1u) {
+        VerifyTask *t = &tasks[i];
+        bool had_bytes = false;
+        if (t->log_path[0] != '\0') {
+            (void)replay_log_file(t->log_path, t->ok ? stdout : stderr, &had_bytes);
+            (void)remove(t->log_path);
+        }
+        if (t->ok) {
+            passed += 1u;
+        } else if (t->spawn_failed) {
+            (void)fprintf(stderr, "FAIL [%s]: fork() failed (errno=%d)\n", CASES[i].name, t->exit_code);
+        } else if (t->signaled) {
+            (void)fprintf(stderr, "FAIL [%s]: worker terminated by signal %d\n", CASES[i].name, t->sig_num);
+        } else if (!had_bytes) {
+            (void)fprintf(stderr, "FAIL [%s]: worker exited with status %d\n", CASES[i].name, t->exit_code);
+        }
+    }
+
+    for (i = 0u; i < leaf_count; i += 1u) {
+        VerifyTask *t = &tasks[case_count + i];
+        bool had_bytes = false;
+        if (t->log_path[0] != '\0') {
+            (void)replay_log_file(t->log_path, t->ok ? stdout : stderr, &had_bytes);
+            (void)remove(t->log_path);
+        }
+        if (!t->ok) {
+            all_leaves_ok = false;
+            if (t->spawn_failed) {
+                (void)fprintf(stderr, "FAIL [rung1:%s]: fork() failed (errno=%d)\n",
+                              RUNG1_REAL_LEAVES[i].path, t->exit_code);
+            } else if (t->signaled) {
+                (void)fprintf(stderr, "FAIL [rung1:%s]: worker terminated by signal %d\n",
+                              RUNG1_REAL_LEAVES[i].path, t->sig_num);
+            } else if (!had_bytes) {
+                (void)fprintf(stderr, "FAIL [rung1:%s]: worker exited with status %d\n",
+                              RUNG1_REAL_LEAVES[i].path, t->exit_code);
+            }
+        }
+    }
+
+    free(tasks);
+    free(dispatch_order);
+    free(active);
+
+    if (all_leaves_ok) {
+        rung1_ok = run_rung1_harness(mblaze_dir, cc_bin, extra_cflags, run_pid);
+    }
+    cleanup_rung1_artifacts(run_pid, leaf_count);
+
+    *out_passed = passed;
+    *out_rung1_ok = rung1_ok;
     return true;
 }
 
@@ -764,12 +1141,29 @@ int main(int argc, char **argv) {
     int pos_idx = 0;
     int ai;
     size_t count = sizeof(CASES) / sizeof(CASES[0]);
-    size_t i;
+    size_t leaf_count = sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0]);
+    size_t jobs = default_jobs();
+    unsigned long run_pid = (unsigned long)getpid();
     size_t passed = 0u;
 
     for (ai = 1; ai < argc; ai += 1) {
         if (strcmp(argv[ai], "--ladder") == 0) {
             show_ladder = true;
+            continue;
+        }
+        if (strcmp(argv[ai], "--jobs") == 0) {
+            if (ai + 1 >= argc || !parse_jobs_arg(argv[ai + 1], &jobs)) {
+                (void)fprintf(stderr, "FAIL [verify_stage0]: invalid --jobs value (expected 1..64)\n");
+                return 1;
+            }
+            ai += 1;
+            continue;
+        }
+        if (strncmp(argv[ai], "--jobs=", 7u) == 0) {
+            if (!parse_jobs_arg(argv[ai] + 7, &jobs)) {
+                (void)fprintf(stderr, "FAIL [verify_stage0]: invalid --jobs value (expected 1..64)\n");
+                return 1;
+            }
             continue;
         }
         if (pos_idx == 0) { mblaze_bin = argv[ai]; }
@@ -779,13 +1173,28 @@ int main(int argc, char **argv) {
         pos_idx += 1;
     }
 
-    for (i = 0u; i < count; i += 1u) {
-        if (run_case(mblaze_bin, mblaze_dir, cc_bin, extra_cflags, i, &CASES[i])) {
-            passed += 1u;
+    if (jobs <= 1u) {
+        size_t i;
+        bool all_leaves_ok = true;
+        for (i = 0u; i < count; i += 1u) {
+            if (run_case(mblaze_bin, mblaze_dir, cc_bin, extra_cflags, run_pid, i, &CASES[i])) {
+                passed += 1u;
+            }
         }
+        for (i = 0u; i < leaf_count; i += 1u) {
+            if (!run_rung1_leaf(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
+                                run_pid, i, &RUNG1_REAL_LEAVES[i])) {
+                all_leaves_ok = false;
+            }
+        }
+        if (all_leaves_ok) {
+            rung1_ok = run_rung1_harness(mblaze_dir, cc_bin, extra_cflags, run_pid);
+        }
+        cleanup_rung1_artifacts(run_pid, leaf_count);
+    } else {
+        (void)run_parallel_suite(mblaze_bin, mblaze_dir, cc_bin, extra_cflags,
+                                 run_pid, jobs, &passed, &rung1_ok);
     }
-
-    rung1_ok = run_rung1_real_leaves(mblaze_bin, mblaze_dir, cc_bin, extra_cflags);
 
     (void)printf("Stage-0 + Rung-1a mblaze verification: %lu/%lu tests passed, real-crate harness=%s\n",
                  (unsigned long)passed, (unsigned long)count, rung1_ok ? "PASS" : "FAIL");
