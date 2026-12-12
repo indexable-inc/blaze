@@ -1622,7 +1622,7 @@ using alloc: Alloc<'a> {
                     self.subst.ground,
                     self.subst.scratch,
                     self.adts.facts(),
-                )?;
+                ).map_err(|error| error.in_field(item, fields.start + field))?;
                 self.air_type(ty)
             }
             _ => Err(malformed("a field on a non-aggregate type")),

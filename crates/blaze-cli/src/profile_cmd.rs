@@ -22,10 +22,11 @@ use blaze_remote::store_bundle::{
     bundle_prefix_len, inspect_store_bundle, parse_bundle_prefix_checked, plan_missing_segment_ranges,
     validate_bundle_header,
 };
+use bstd::args::Args;
 use bstd::cli::{Matches, ParseOutcome, format_help_with_path_into, parse_in};
 use bstd::clock::Clock;
 use bstd::cx::Cx;
-use bstd::entry::{Args, Status};
+use bstd::entry::Status;
 use bstd::env::Env;
 use bstd::fs::{Content, Dir, Durable, Fs, FsError, FsKind, HomeError, ReadWrite};
 use bstd::mem::Bytes;

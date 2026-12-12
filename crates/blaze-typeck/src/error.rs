@@ -125,6 +125,9 @@ pub enum Malformed {
     EmptyPatternSet,
     /// A const term where a type is needed, or a type where a const is needed: `node` is it.
     Sort { node: u32 },
+    /// The portable length lowered to a type instead of a constant. Retain both
+    /// portable ids and the use site alongside the rejected inference handle.
+    ArrayLength { array: PTy, length: PTy, node: u32, cause: crate::ty::Cause },
     /// A trait object's list holds a node that is no `ExTrait`, `ExProj` or `ExAuto`, or two
     /// `ExTrait`s (the Reference, "Trait object types": "not more than one non-auto trait"):
     /// `node` is the offending one.

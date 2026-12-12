@@ -165,8 +165,9 @@ pub fn needs_drop<'g, E>(
                 }
                 for variant in adt.variants {
                     let fields = adt.fields.get(variant.fields.range()).ok_or(NeedsDropError::Malformed { what: "an ADT's fields past their column" })?;
-                    for f in fields {
-                        let ft = ground(adt.types, f.ty, &args, ground_tys, scratch, facts).map_err(NeedsDropError::Ground)?;
+                    for (i, f) in fields.iter().enumerate() {
+                        let ft = ground(adt.types, f.ty, &args, ground_tys, scratch, facts)
+                            .map_err(|error| NeedsDropError::Ground(error.in_field(k, variant.fields.start + i as u32)))?;
                         todo.push(ft);
                     }
                 }

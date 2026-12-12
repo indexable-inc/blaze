@@ -38,3 +38,20 @@ fn a_field_with_no_ground_form_is_refused_by_name() {
     assert!(matches!(error.why, Refusal::FieldGround { adt, field: 1, name: Name(1), .. } if adt == s), "{error:?}");
     assert!(shown.contains("field 1 (name 0x1) of ADT 0x1000"), "{shown}");
 }
+
+#[test]
+fn malformed_field_keeps_its_flat_row_when_building() {
+    let mut w = World::default();
+    let key = w.def(
+        blaze_typeck::AdtKind::Enum,
+        0,
+        &[&[F::Leaf(PNode::Bool)], &[F::Leaf(PNode::Error)]],
+        ReprAttrs::RUST,
+    );
+    let mut g = G::new();
+    let mut ls = Layouts::new_in(Global);
+    let t = g.n(PNode::Adt(key, List::EMPTY));
+    let error = crate::shims::layout_error(lay(&w, &mut g, &mut ls, t).unwrap_err());
+    assert!(matches!(error, crate::BuildError::MalformedField { adt, field: 1, what }
+        if adt == key && what.contains("error type")), "{error:?}");
+}

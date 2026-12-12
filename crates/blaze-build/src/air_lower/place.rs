@@ -206,8 +206,9 @@ impl<A: Allocator + Copy> Lower<'_, '_, '_, '_, '_, '_, '_, A> {
                     }
                     let mut owned_args = Vec::new_in(self.backing);
                     owned_args.extend_from_slice(args);
-                    for field in adt.fields {
-                        work.push(ground(adt.types, field.ty, &owned_args, &mut types, scratch, facts)?);
+                    for (i, field) in adt.fields.iter().enumerate() {
+                        work.push(ground(adt.types, field.ty, &owned_args, &mut types, scratch, facts)
+                            .map_err(|error| error.in_field(item, i as u32))?);
                     }
                 }
                 PNode::Closure { owner, ordinal, args } => {

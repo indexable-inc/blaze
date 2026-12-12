@@ -27,8 +27,8 @@
 //!   single-term [`Observer`]s and multi-term [`Monitor`]s with bounded zero-recursion dispatch.
 //! - [`pipeline`]: Canonical Flecs 4.2 [`Phase`]s and deterministic conflict-free parallel
 //!   [`Pipeline`] batch scheduling (with automatic typed [`Pipeline::add_query`] access sets).
-//! - [`snapshot`]: Full deterministic binary world snapshot save & restore (`save_world_snapshot`
-//!   / `restore_world_snapshot`).
+//! - [`snapshot`]: Deterministic binary world snapshots via [`World::save_snapshot`]
+//!   and [`World::restore_snapshot`].
 //! - [`typed`]: Zero-string [`short_type_name`], typed [`Relation`] / [`Bundle`] / [`Prefab`]
 //!   hierarchies, fluent [`EntityMut`], and zero-macro [`SceneBuilder`].
 //! - [`fetch`]: 1-line typed [`QueryFetch`] (`&T`, `&mut T`, 2..=4 tuples, automatically skipping
@@ -103,7 +103,7 @@ pub use reactive::{
     EffectId, IncrementalCount, IncrementalFilter, Memo, NodeId, ReactiveGraph, ReadCx, Signal,
 };
 pub use reflect::{FieldDesc, ReflectComponent, ReflectError, ReflectType, TypeReflect, TypeTag};
-pub use snapshot::{SNAPSHOT_MAGIC, restore_world_snapshot, save_world_snapshot};
+pub use snapshot::SNAPSHOT_MAGIC;
 pub use table::Table;
 pub use typed::{
     Bundle, ChildOf, CopyBundle, EntityMut, IsA, NoParent, Prefab, PrefabInit, PrefabParent,

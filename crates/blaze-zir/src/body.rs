@@ -756,11 +756,29 @@ pub fn lower_anon_const_expanding<'a, 't>(
     expand: &mut dyn Expand,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
+    lower_anon_const_expanding_with_marks(text, range, None, edition, cfg, values, expand, alloc)
+}
+
+/// As [`lower_anon_const_expanding`], preserving the text's token origins
+/// when the anonymous constant was written by a macro.
+pub fn lower_anon_const_expanding_with_marks<'a, 't>(
+    text: &'t str,
+    range: Range,
+    marks: Option<mark_site::ItemMarks<'t>>,
+    edition: Edition,
+    cfg: &mut dyn Cfg,
+    values: &mut dyn ValueNames,
+    expand: &mut dyn Expand,
+    alloc: Alloc<'a>,
+) -> Result<ZirBody<'a, 't>, Need<'a>> {
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, range.of(text));
     let input = lexed.to_input(pe);
     let output = parser::TopEntryPoint::Expr.parse(input.tokens());
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    if let Some(marks) = marks {
+        m.mark_item(marks);
+    }
     expand.begin_body();
     feed::feed_expanding(&mut m, &lexed, &output, range.start, expand);
     m.finish()

@@ -165,12 +165,69 @@ stage1-debug-link:
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
-STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli
+
+# The executable translation unit embeds only the Stage-1 dependency graph.
+ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke gate-d,$(MAKECMDGOALS)),)
+STAGE1_OBJ_DIR := $(abspath $(OUT)).stage1
+STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,main.o mblaze_std_shim.o mblaze_sys_bridge.o)
+.DELETE_ON_ERROR:
+.PHONY: stage1-blaze-bootstrap gate-d
+stage1-blaze-bootstrap: $(STAGE1_BIN)
+
+$(OUT): $(SRCS) $(wildcard src/*.h) Makefile
+	mkdir -p "$(@D)"
+	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+
+$(STAGE1_OBJ_DIR):
+	mkdir -p "$@"
+
+# Make remakes this include after building Stage-0, then rereads the graph.
+STAGE1_GRAPH := $(STAGE1_OBJ_DIR)/graph.mk
+include $(STAGE1_GRAPH)
+STAGE1_MANIFESTS := $(addsuffix /Cargo.toml,$(STAGE1_CRATES))
+# A removed dependency can disappear before the graph is refreshed.
+$(STAGE1_MANIFESTS):
+$(STAGE1_GRAPH): $(OUT) ../../Cargo.toml ../../Cargo.lock $(STAGE1_MANIFESTS) | $(STAGE1_OBJ_DIR)
+	cd ../.. && "$(abspath $(OUT))" --workspace crates/blaze-bootstrap --print-graph > "$@.raw"
+	awk 'BEGIN { printf "STAGE1_CRATES :=" } \
+		{ if (NF != 3 || !sub(/^\(/, "", $$3) || !sub(/\/src\/lib\.rs\)$$/, "", $$3)) \
+		    { print "Invalid Stage-1 graph row: " $$0 > "/dev/stderr"; exit 1 } \
+		  printf " %s", $$3 } \
+		END { print ""; if (NR != 50) { print "Expected 50 Stage-1 crates, got " NR > "/dev/stderr"; exit 1 } }' "$@.raw" > "$@.tmp"
+	mv "$@.tmp" "$@"
+
+# Include directories so removing or renaming a module invalidates the C.
+STAGE1_ROOTS := $(wildcard $(addsuffix /src,$(STAGE1_CRATES)))
+ifneq ($(STAGE1_ROOTS),)
+STAGE1_INPUTS := $(shell fd --threads 2 --type f --type d . $(STAGE1_ROOTS) || echo FAILED)
+ifneq ($(filter FAILED,$(STAGE1_INPUTS)),)
+$(error Could not list Stage-1 source files with fd)
+endif
+endif
+$(STAGE1_OBJ_DIR)/main.c: $(STAGE1_GRAPH) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
+	cd ../.. && "$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$@"
+
+$(STAGE1_OBJ_DIR)/main.o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h)
+	$(CC) -std=c99 -O0 -I runtime -c "$<" -o "$@"
+
+$(STAGE1_OBJ_DIR)/%.o: runtime/%.c $(wildcard runtime/*.h) Makefile | $(STAGE1_OBJ_DIR)
+	$(CC) -std=c99 -O0 -I runtime -c "$<" -o "$@"
+
+$(STAGE1_BIN): $(STAGE1_OBJS)
+	mkdir -p "$(@D)"
+	$(CC) $(STAGE1_OBJS) -o "$@"
+
+stage1-front-smoke: stage1-blaze-bootstrap
+gate-d: stage1-blaze-bootstrap
+	cd ../.. && "$(abspath $(STAGE1_BIN))" build -p blaze-cli --bin blaze -o "$(abspath $(STAGE1_SMOKE_DIR))/stage2-blaze"
+endif
+
+STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
 .PHONY: test-stage1-println $(STAGE1_CHECKS)
 test-stage1-println: test-stage1-hello test-stage1-front
 
 test-stage1-hello: pkg = hello_println
-test-stage1-front: pkg = front-smoke
+test-stage1-front stage1-front-smoke: pkg = front-smoke
 test-stage1-shim: pkg = blaze-fact-shim
 test-stage1-cli: pkg = blaze-cli
 
@@ -197,12 +254,12 @@ $(STAGE1_CHECKS):
 	    blaze-cli) name=blaze; dest="$$out/stage2"; set -- --bin blaze ;; \
 	esac; \
 	bin="$$work/$$name"; \
-	timeout 900 "$(abspath $(STAGE1_BIN))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
+	$(if $(filter test-stage1-%,$@),timeout 900) "$(abspath $(STAGE1_BIN))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
 	kind=$$(file -b "$$bin"); \
 	case "$$kind" in 'Mach-O 64-bit executable arm64'*) ;; *) echo "$(pkg): $$kind" >&2; exit 1 ;; esac; \
 	unset BLAZE_FACT_SHIM_RUN; set --; expected=0; \
 	case $(pkg) in blaze-fact-shim) expected=127 ;; blaze-cli) set -- --version ;; esac; \
-	rc=0; timeout 10 "$$bin" "$$@" > "$$bin.stdout" 2> "$$bin.stderr" || rc=$$?; \
+	rc=0; $(if $(filter test-stage1-%,$@),timeout 10) "$$bin" "$$@" > "$$bin.stdout" 2> "$$bin.stderr" || rc=$$?; \
 	echo "$(pkg) exit=$$rc"; cat "$$bin.stdout"; cat "$$bin.stderr" >&2; \
 	test "$$rc" -eq "$$expected"; \
 	case $(pkg) in \
