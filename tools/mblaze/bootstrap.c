@@ -1186,6 +1186,8 @@ static bool cc_compile_logged(
         argv[argc++] = "/Zc:preprocessor";
         argv[argc++] = (strcmp(opt_flag, "-O0") == 0) ? "/Od" : "/O2";
         if (compile_only) {
+            /* A generated Stage-1 crate can exceed the classic COFF section limit. */
+            argv[argc++] = "/bigobj";
             argv[argc++] = "/c";
             n = snprintf(msvc_out, sizeof(msvc_out), "/Fo:%s", out_path);
         } else {
