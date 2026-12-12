@@ -207,6 +207,7 @@ struct MbPat {
     bool is_ref_mut;
     bool has_rest;          /* `..` rest pattern in struct/tuple/variant */
     bool is_const_pattern;  /* Structural value expanded by the resolver */
+    MbStr struct_const_name; /* Compare primitive fields against the emitted constant. */
     uint64_t int_val;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
@@ -899,7 +900,14 @@ typedef enum MbFormatKind {
 
 /* Format placeholder tokens pack the argument index above the format spec. */
 #define MB_FMT_SPEC_BITS 32u
-#define MB_FMT_WIDTH_MAX (UINT32_MAX >> 4u)
+#define MB_FMT_ZERO_PAD UINT64_C(8)
+#define MB_FMT_LEFT UINT64_C(16)
+#define MB_FMT_RIGHT UINT64_C(32)
+#define MB_FMT_PREFIX UINT64_C(64)
+#define MB_FMT_HEX_DEBUG UINT64_C(128)
+#define MB_FMT_PRECISION UINT64_C(256)
+#define MB_FMT_WIDTH_SHIFT 9u
+#define MB_FMT_WIDTH_MAX (UINT32_MAX >> MB_FMT_WIDTH_SHIFT)
 
 static inline size_t mb_fmt_arg_index(uint64_t placeholder) {
     return (size_t)(placeholder >> MB_FMT_SPEC_BITS);
@@ -910,12 +918,27 @@ static inline MbFormatKind mb_fmt_kind(uint64_t placeholder) {
 }
 
 static inline uint32_t mb_fmt_width(uint64_t placeholder) {
-    return (uint32_t)placeholder >> 4u;
+    return (uint32_t)placeholder >> MB_FMT_WIDTH_SHIFT;
+}
+
+static inline bool mb_fmt_align_left(uint64_t placeholder, bool numeric) {
+    return (placeholder & (MB_FMT_LEFT | MB_FMT_RIGHT)) == 0u ? !numeric : (placeholder & MB_FMT_LEFT) != 0u;
 }
 
 static inline bool mb_fmt_zero_pad(uint64_t placeholder) {
-    return (placeholder & UINT64_C(8)) != 0u;
+    return (placeholder & MB_FMT_ZERO_PAD) != 0u;
 }
+
+typedef struct MbHashImpl {
+    const MbType *ty;
+    int32_t fn;
+    struct MbHashImpl *next;
+} MbHashImpl;
+
+typedef struct MbHashPlan {
+    int32_t writes[MB_PRIM_NEVER + 1u];
+    MbHashImpl *impls;
+} MbHashPlan;
 
 struct MbExpr {
     MbExprKind kind;
@@ -1037,13 +1060,13 @@ struct MbExpr {
     MbStr rt_name; /* field for offset_of, source file for Location::caller */
     union {
         uint64_t *simd_swizzle; /* validated Self::INDEX for concat_swizzle */
-        int32_t *hash_prim_write_fns; /* Hasher methods indexed by MbPrimKind, -1 if absent */
+        MbHashPlan *hash;
     } rt_indices;
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;
     MbStr *closure_cap_names;
     MbStr *closure_cap_c_names;
-    bool *closure_cap_by_mut_ptr;
+    bool *closure_cap_by_ptr;
     size_t closure_cap_count;
 };
 
@@ -1157,7 +1180,11 @@ struct MbItem {
     MbFieldDecl *fields;
     size_t field_count;
     bool is_tuple_struct;
+    uint32_t repr_align; /* Minimum alignment requested by repr(align(N)), zero if absent. */
+    uint8_t repr_tag_bytes; /* Explicit width of a fieldless unsigned enum. */
     bool is_unit_struct;
+    bool is_phantom_data; /* Built-in marker has size zero even in aggregate layouts. */
+    bool borrows_captures; /* Non-move closure fields do not own the captured storage. */
     bool is_dst_struct;
     bool is_union;
 

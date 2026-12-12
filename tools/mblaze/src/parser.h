@@ -9,7 +9,6 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-bool mb_parse_std_declarations(MbArena *arena, const char *source, MbModule *out);
 bool mb_parse_module(
     MbArena *arena,
     const char *filename,

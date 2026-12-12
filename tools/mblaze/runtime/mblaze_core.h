@@ -1634,6 +1634,17 @@ static inline bool mb_char_indices_next(MbCharIndices *ci, size_t *out_idx, uint
     return true;
 }
 
+static inline bool mb_char_indices_next_back(MbCharIndices *ci, size_t *out_idx, uint32_t *out_cp) {
+    MbChars remaining;
+    if (ci->pos >= ci->len) { return false; }
+    remaining.ptr = ci->ptr + ci->pos;
+    remaining.len = ci->len - ci->pos;
+    if (!mb_chars_next_back(&remaining, out_cp)) { return false; }
+    ci->len = ci->pos + remaining.len;
+    *out_idx = ci->len;
+    return true;
+}
+
 static inline bool mb_str_is_ascii(const char *ptr, size_t len) {
     size_t i;
     for (i = 0u; i < len; i += 1u) {

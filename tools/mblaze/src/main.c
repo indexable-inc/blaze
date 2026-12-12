@@ -121,7 +121,7 @@ typedef struct MbExternSpec {
 } MbExternSpec;
 
 static bool parse_source(MbArena *arena, const char *path, const char *src, size_t src_len,
-                         MbMacroEnv *macro_env, MbModule *mod) {
+                         MbMacroEnv *macro_env, MbModule *mod, bool *host) {
     MbTokenList raw_tokens = {0};
     MbTokenList tokens = {0};
     if (!mb_lex_all(arena, path, src, src_len, &raw_tokens, stderr)) {
@@ -130,6 +130,19 @@ static bool parse_source(MbArena *arena, const char *path, const char *src, size
     mb_prescan_mod_tree(arena, path, &raw_tokens, macro_env, 0u);
     if (!mb_expand_macros(arena, path, &raw_tokens, &tokens, macro_env, stderr)) {
         return false;
+    }
+    if (host != NULL) {
+        for (size_t i = 2u; i < tokens.len; ++i) {
+            if (tokens.items[i - 1u].kind != MB_TOK_COLONCOLON ||
+                !mb_str_eq_cstr(tokens.items[i - 2u].text, "std")) { continue; }
+            MbStr name = tokens.items[i].text;
+            if (mb_str_eq_cstr(name, "process") || mb_str_eq_cstr(name, "path") ||
+                mb_str_eq_cstr(name, "env") || mb_str_eq_cstr(name, "io") ||
+                mb_str_eq_cstr(name, "fs") || mb_str_eq_cstr(name, "collections")) {
+                *host = true;
+                break;
+            }
+        }
     }
     return mb_parse_module(arena, path, &tokens, macro_env, mod, stderr);
 }
@@ -348,13 +361,6 @@ int main(int argc, char **argv) {
         const size_t *order_ptr;
         size_t order_count;
         size_t ti;
-        tcfg.target_arch = "c99";
-        tcfg.target_os = "macos";
-        tcfg.target_family = "unix";
-        tcfg.target_pointer_width = "64";
-        tcfg.target_endian = "little";
-        tcfg.debug_assertions = false;
-        tcfg.cfg_test = false;
         memset(&ropts, 0, sizeof(ropts));
         ropts.target_cfg = &tcfg;
         ropts.allow_external_deps = true;
@@ -498,7 +504,8 @@ int main(int argc, char **argv) {
 
     {
         MbItem **extern_mod_items = NULL;
-        if (extern_count > 0u || check_only) {
+        bool include_host = check_only;
+        if (extern_count > 0u || include_host || !is_lib) {
             extern_mod_items = (MbItem **)mb_arena_alloc_array(&arena, extern_count + 1u, sizeof(MbItem *), 8u);
         }
         for (ei = 0u; ei < extern_count; ei += 1u) {
@@ -524,7 +531,7 @@ int main(int argc, char **argv) {
             }
             activate_features(&arena, externs[ei].features, externs[ei].feature_count,
                               cli_features, cli_feature_count);
-            if (!parse_source(&arena, externs[ei].path, esrc_arena, esrc_len, &macro_env, &emod)) {
+            if (!parse_source(&arena, externs[ei].path, esrc_arena, esrc_len, &macro_env, &emod, NULL)) {
                 if (!all_errors) {
                     goto cleanup;
                 }
@@ -544,15 +551,25 @@ int main(int argc, char **argv) {
 
         mb_macro_env_set_current_crate(&macro_env, mb_str_empty());
         activate_features(&arena, root_features, root_feature_count, cli_features, cli_feature_count);
-        if (!parse_source(&arena, input_path, src, src_len, &macro_env, &mod) || any_parse_err) {
+        if (!parse_source(&arena, input_path, src, src_len, &macro_env, &mod, is_lib ? NULL : &include_host) || any_parse_err) {
             goto cleanup;
         }
-        if (extern_count > 0u || check_only) {
-            if (check_only) {
+        if (extern_count > 0u || include_host) {
+            if (include_host) {
                 MbModule host = {0};
-                if (!mb_parse_std_declarations(&arena, mb_std_host_source(), &host) || host.item_count != 1u) {
+                MbStrBuf buf;
+                mb_strbuf_init(&buf);
+                for (size_t part = 0; mb_std_host_source[part] != NULL; ++part) {
+                    mb_strbuf_push_cstr(&buf, mb_std_host_source[part]);
+                }
+                const char *source = mb_arena_strdup(&arena, mb_strbuf_as_str(&buf));
+                mb_strbuf_free(&buf);
+                MbTokenList tokens = {0};
+                if (!mb_lex_all(&arena, "<std>", source, strlen(source), &tokens, stderr) ||
+                    !mb_parse_module(&arena, "<std>", &tokens, NULL, &host, stderr) || host.item_count != 1u) {
                     goto cleanup;
                 }
+                host.items[0]->mod_filename = host.filename;
                 extern_mod_items[extern_count++] = host.items[0];
             }
             size_t total = extern_count + mod.item_count;

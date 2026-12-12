@@ -27,6 +27,7 @@ typedef struct MbMacroEnv {
     size_t count;
     size_t cap;
     MbStr current_crate;
+    const char *target_arch;
 } MbMacroEnv;
 
 void mb_macro_env_init(MbMacroEnv *env);

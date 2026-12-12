@@ -1,6 +1,7 @@
 #include "macro.h"
 #include "ast.h"
 #include "diag.h"
+#include "workspace.h"
 
 #include <ctype.h>
 #include <stdarg.h>
@@ -155,6 +156,7 @@ void mb_set_active_features(const char *const *features, size_t count) {
 }
 
 void mb_macro_env_init(MbMacroEnv *env) {
+    env->target_arch = mb_target_cfg_host().target_arch;
     env->defs = NULL;
     env->count = 0u;
     env->cap = 0u;
@@ -298,7 +300,21 @@ static size_t find_matching_delim(const MbToken *toks, size_t len, size_t open_i
  * #[cfg(...)] / cfg!(...) predicate evaluator
  * ------------------------------------------------------------------------- */
 
-bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
+/* Intrinsic dispatch modules need the portable C99 implementation. Host
+ * descriptors and ordinary source modules use the native ABI. */
+static const char *module_arch(const MbTokenList *in) {
+    for (size_t i = 0u; i + 3u < in->len; ++i) {
+        if (in->items[i + 1u].kind == MB_TOK_COLONCOLON &&
+            in->items[i + 3u].kind == MB_TOK_COLONCOLON &&
+            mb_str_eq_cstr(in->items[i + 2u].text, "arch") &&
+            (mb_str_eq_cstr(in->items[i].text, "core") || mb_str_eq_cstr(in->items[i].text, "std"))) {
+            return "c99";
+        }
+    }
+    return mb_target_cfg_host().target_arch;
+}
+
+static bool eval_cfg(const MbToken *toks, size_t len, size_t *pos_io, const char *arch) {
     size_t p = *pos_io;
     if (p >= len) {
         return false;
@@ -314,14 +330,14 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
                 return false;
             }
             if (mb_str_eq_cstr(name, "not")) {
-                bool inner = mb_eval_cfg_tokens(toks, close_idx, &cur);
+                bool inner = eval_cfg(toks, close_idx, &cur, arch);
                 *pos_io = close_idx + 1u;
                 return !inner;
             }
             if (mb_str_eq_cstr(name, "all")) {
                 bool acc = true;
                 while (cur < close_idx) {
-                    bool sub = mb_eval_cfg_tokens(toks, close_idx, &cur);
+                    bool sub = eval_cfg(toks, close_idx, &cur, arch);
                     if (!sub) { acc = false; }
                     if (cur < close_idx && toks[cur].kind == MB_TOK_COMMA) {
                         cur += 1u;
@@ -335,7 +351,7 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
             if (mb_str_eq_cstr(name, "any")) {
                 bool acc = false;
                 while (cur < close_idx) {
-                    bool sub = mb_eval_cfg_tokens(toks, close_idx, &cur);
+                    bool sub = eval_cfg(toks, close_idx, &cur, arch);
                     if (sub) { acc = true; }
                     if (cur < close_idx && toks[cur].kind == MB_TOK_COMMA) {
                         cur += 1u;
@@ -352,24 +368,12 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
         if (p < len && toks[p].kind == MB_TOK_EQ && p + 1u < len && toks[p + 1u].kind == MB_TOK_STRING) {
             MbStr val = toks[p + 1u].str_val;
             *pos_io = p + 2u;
-            if (mb_str_eq_cstr(name, "target_pointer_width")) {
-                return mb_str_eq_cstr(val, "64");
-            }
-            if (mb_str_eq_cstr(name, "target_endian")) {
-                return mb_str_eq_cstr(val, "little");
-            }
-            if (mb_str_eq_cstr(name, "target_os")) {
-                return mb_str_eq_cstr(val, "macos");
-            }
-            if (mb_str_eq_cstr(name, "target_arch")) {
-                return mb_str_eq_cstr(val, "c99");
-            }
-            if (mb_str_eq_cstr(name, "target_arch")) {
-                return mb_str_eq_cstr(val, "aarch64");
-            }
-            if (mb_str_eq_cstr(name, "target_family")) {
-                return mb_str_eq_cstr(val, "unix");
-            }
+            MbTargetCfg cfg = mb_target_cfg_host();
+            if (mb_str_eq_cstr(name, "target_pointer_width")) { return mb_str_eq_cstr(val, cfg.target_pointer_width); }
+            if (mb_str_eq_cstr(name, "target_endian")) { return mb_str_eq_cstr(val, cfg.target_endian); }
+            if (mb_str_eq_cstr(name, "target_os")) { return mb_str_eq_cstr(val, cfg.target_os); }
+            if (mb_str_eq_cstr(name, "target_arch")) { return mb_str_eq_cstr(val, arch); }
+            if (mb_str_eq_cstr(name, "target_family")) { return mb_str_eq_cstr(val, cfg.target_family); }
             if (mb_str_eq_cstr(name, "feature")) {
                 if (g_active_features != NULL) {
                     size_t fi;
@@ -384,11 +388,14 @@ bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
             return false;
         }
         *pos_io = p;
-        if (mb_str_eq_cstr(name, "unix") || mb_str_eq_cstr(name, "true")) {
+        if (mb_str_eq_cstr(name, "unix") || mb_str_eq_cstr(name, "windows")) {
+            return mb_str_eq_cstr(name, mb_target_cfg_host().target_family);
+        }
+        if (mb_str_eq_cstr(name, "true")) {
             return true;
         }
         if (mb_str_eq_cstr(name, "test") || mb_str_eq_cstr(name, "blaze_check") ||
-            mb_str_eq_cstr(name, "windows") || mb_str_eq_cstr(name, "false") ||
+            mb_str_eq_cstr(name, "false") ||
             mb_str_eq_cstr(name, "debug_assertions") || mb_str_eq_cstr(name, "miri") ||
             mb_str_eq_cstr(name, "doc")) {
             return false;
@@ -1312,54 +1319,6 @@ static size_t split_top_commas(
     return count;
 }
 
-/* Preserve literal pieces and inline Display captures for Formatter writes. */
-static bool emit_display_pieces(MbArena *arena, MbTokVec *out, MbStr format, MbSpan span) {
-    MbStrBuf literal;
-    size_t i = 0u;
-    size_t start_len = out->len;
-    mb_strbuf_init(&literal);
-    while (i < format.len) {
-        char ch = format.ptr[i++];
-        if ((ch == '{' || ch == '}') && i < format.len && format.ptr[i] == ch) {
-            mb_strbuf_push_char(&literal, ch);
-            i += 1u;
-        } else if (ch == '{') {
-            size_t start = i;
-            MbToken ident;
-            if (i == format.len ||
-                (!isalpha((unsigned char)format.ptr[i]) && format.ptr[i] != '_')) {
-                goto unsupported;
-            }
-            do { i += 1u; } while (i < format.len &&
-                (isalnum((unsigned char)format.ptr[i]) || format.ptr[i] == '_'));
-            if (i == format.len || format.ptr[i] != '}') { goto unsupported; }
-            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
-            tv_push(out, make_str_tok(arena, mb_strbuf_as_str(&literal), span));
-            mb_strbuf_free(&literal);
-            mb_strbuf_init(&literal);
-            tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
-            tv_push(out, make_syn_tok(MB_TOK_AMP, "&", span));
-            ident = make_syn_tok(MB_TOK_IDENT, "", span);
-            ident.text = mb_arena_copy_str(arena, (MbStr){ format.ptr + start, i - start });
-            tv_push(out, ident);
-            i += 1u;
-        } else if (ch == '}') {
-            goto unsupported;
-        } else {
-            mb_strbuf_push_char(&literal, ch);
-        }
-    }
-    tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
-    tv_push(out, make_str_tok(arena, mb_strbuf_as_str(&literal), span));
-    mb_strbuf_free(&literal);
-    return true;
-
-unsupported:
-    out->len = start_len;
-    mb_strbuf_free(&literal);
-    return false;
-}
-
 static bool expand_tokens_rec(
     MbArena *arena,
     const char *filename,
@@ -1384,7 +1343,7 @@ static size_t format_name_bucket(MbStr name, size_t count) {
  * literal pieces and placeholders encoding an argument index and format kind. */
 static bool expand_format_args(
     MbArena *arena, const char *filename, const MbToken *args, size_t arg_len,
-    MbMacroEnv *env, MbTokVec *out, MbSpan span, uint32_t depth, FILE *err_out
+    MbMacroEnv *env, MbTokVec *out, MbSpan span, uint32_t depth, FILE *err_out, bool newline
 ) {
     size_t *starts = mb_arena_alloc_array(arena, arg_len + 1u, sizeof(*starts), 8u);
     size_t *ends = mb_arena_alloc_array(arena, arg_len + 1u, sizeof(*ends), 8u);
@@ -1438,6 +1397,7 @@ static bool expand_format_args(
             MbFormatKind kind = MB_FMT_DISPLAY;
             uint32_t width = 0u;
             bool zero_pad = false;
+            uint64_t flags = 0u;
             while (i < format.len && format.ptr[i] != '}' && format.ptr[i] != ':') { i += 1u; }
             end = i;
             if (i < format.len && format.ptr[i] == ':') {
@@ -1447,11 +1407,24 @@ static bool expand_format_args(
                 spec = (MbStr){ format.ptr + spec_start, i - spec_start };
                 if (mb_str_eq_cstr(spec, "?")) { kind = MB_FMT_DEBUG; }
                 else if (mb_str_eq_cstr(spec, "#?")) { kind = MB_FMT_DEBUG_ALTERNATE; }
-                else if (spec.len != 0u &&
-                         (spec.ptr[spec.len - 1u] == 'x' || spec.ptr[spec.len - 1u] == 'X')) {
-                    kind = spec.ptr[spec.len - 1u] == 'x' ? MB_FMT_LOWER_HEX : MB_FMT_UPPER_HEX;
-                    zero_pad = spec.ptr[0] == '0';
-                    for (j = 0u; j + 1u < spec.len; j += 1u) {
+                else if (spec.len != 0u) {
+                    size_t first = 0u;
+                    if (spec.ptr[0] == '<' || spec.ptr[0] == '>') {
+                        flags = spec.ptr[0] == '<' ? MB_FMT_LEFT : MB_FMT_RIGHT;
+                        ++first;
+                    }
+                    if (first < spec.len && spec.ptr[first] == '#') { flags |= MB_FMT_PREFIX; ++first; }
+                    if (first < spec.len && spec.ptr[first] == '.') { flags |= MB_FMT_PRECISION; ++first; }
+                    if (spec.len >= 2u && spec.ptr[spec.len - 1u] == '?' &&
+                        spec.ptr[spec.len - 2u] == 'x') { flags |= MB_FMT_HEX_DEBUG; --spec.len; }
+                    if (spec.ptr[spec.len - 1u] == 'x' || spec.ptr[spec.len - 1u] == 'X') {
+                        kind = spec.ptr[spec.len - 1u] == 'x' ? MB_FMT_LOWER_HEX : MB_FMT_UPPER_HEX;
+                        --spec.len;
+                    }
+                    if ((flags & MB_FMT_PREFIX) && kind == MB_FMT_DISPLAY) { goto done; }
+                    if ((flags & MB_FMT_PRECISION) && (kind != MB_FMT_DISPLAY || first == spec.len)) { goto done; }
+                    zero_pad = first < spec.len && spec.ptr[first] == '0';
+                    for (j = first; j < spec.len; j += 1u) {
                         uint32_t digit;
                         if (!isdigit((unsigned char)spec.ptr[j])) { goto done; }
                         digit = (uint32_t)(spec.ptr[j] - '0');
@@ -1459,7 +1432,6 @@ static bool expand_format_args(
                         width = width * 10u + digit;
                     }
                 }
-                else if (spec.len != 0u) { goto done; }
             }
             if (i == format.len) { goto done; }
             if (end == start) {
@@ -1503,8 +1475,8 @@ static bool expand_format_args(
             mb_strbuf_init(&literal);
             tv_push(&pieces, make_syn_tok(MB_TOK_COMMA, ",", span));
             tv_push(&pieces, make_int_tok(((uint64_t)(index - 1u) << MB_FMT_SPEC_BITS) |
-                                          ((uint64_t)width << 4u) |
-                                          (zero_pad ? UINT64_C(8) : UINT64_C(0)) | (uint64_t)kind,
+                                          ((uint64_t)width << MB_FMT_WIDTH_SHIFT) | flags |
+                                          (zero_pad ? MB_FMT_ZERO_PAD : UINT64_C(0)) | (uint64_t)kind,
                                           "u64", span));
             i += 1u;
         } else if (ch == '}') {
@@ -1533,6 +1505,7 @@ done:
                 break;
             }
         }
+        if (newline) { mb_strbuf_push_char(&literal, '\n'); }
         tv_push_slice(out, captured.items, captured.len);
         tv_push_slice(out, pieces.items, pieces.len);
         tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
@@ -1679,25 +1652,34 @@ static bool expand_builtin_macro(
         return true;
     }
 
-    /* Forward plain Display pieces to the Formatter intrinsic. */
+    /* Write to the receiver using the same format pieces as format_args!. */
     if (mb_str_eq_cstr(name, "write") || mb_str_eq_cstr(name, "writeln")) {
-        size_t s[4], e[4];
-        size_t n = split_top_commas(args, arg_len, s, e, 4u);
+        size_t starts[2], ends[2];
+        size_t n = split_top_commas(args, arg_len, starts, ends, 2u);
+        bool newline = mb_str_eq_cstr(name, "writeln");
+        MbToken empty = make_str_tok(arena, mb_str_from_cstr(""), span);
         *handled_out = true;
-        size_t callee = out->len;
         tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_fmt_write", span));
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        if (n >= 1u && e[0] > s[0]) {
-            tv_push_slice(out, args + s[0], e[0] - s[0]);
+        if (n > 0u && ends[0] > 0u &&
+            !expand_tokens_rec(arena, filename, args, ends[0], env, out, depth + 1u, err_out)) {
+            return false;
         }
-        if ((n == 2u || (n == 3u && s[2] == e[2])) &&
-            e[1] == s[1] + 1u && args[s[1]].kind == MB_TOK_STRING &&
-            emit_display_pieces(arena, out, args[s[1]].str_val, span)) {
-            out->items[callee] = make_syn_tok(MB_TOK_IDENT, "__mb_fmt_write_display", span);
-            if (mb_str_eq_cstr(name, "writeln")) {
-                tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
-                tv_push(out, make_str_tok(arena, mb_str_from_cstr("\n"), span));
-            }
+        tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+        size_t first = n >= 2u ? starts[1] : arg_len;
+        bool bare = newline && first == arg_len;
+        if (first < arg_len && args[first].kind == MB_TOK_IDENT && mb_str_eq_cstr(args[first].text, "concat")) {
+            MbTokVec expanded;
+            tv_init(&expanded);
+            bool ok = expand_tokens_rec(arena, filename, args + first, arg_len - first,
+                                        env, &expanded, depth + 1u, err_out) &&
+                      expand_format_args(arena, filename, expanded.items, expanded.len,
+                                         env, out, span, depth, err_out, newline);
+            tv_free(&expanded);
+            if (!ok) { return false; }
+        } else if (!expand_format_args(arena, filename, bare ? &empty : args + first,
+                                bare ? 1u : arg_len - first, env, out, span, depth, err_out, newline)) {
+            return false;
         }
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
@@ -1706,7 +1688,7 @@ static bool expand_builtin_macro(
     /* cfg!(pred) -> true / false */
     if (mb_str_eq_cstr(name, "cfg")) {
         size_t pos = 0u;
-        bool val = mb_eval_cfg_tokens(args, arg_len, &pos);
+        bool val = eval_cfg(args, arg_len, &pos, env->target_arch);
         *handled_out = true;
         tv_push(out, make_syn_tok(val ? MB_TOK_KW_TRUE : MB_TOK_KW_FALSE, val ? "true" : "false", span));
         return true;
@@ -1782,7 +1764,7 @@ static bool expand_builtin_macro(
 
     if (mb_str_eq_cstr(name, "format_args")) {
         *handled_out = true;
-        return expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out);
+        return expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out, false);
     }
 
     /* Share the format_args! parser and render its pieces into an owned String. */
@@ -1790,20 +1772,9 @@ static bool expand_builtin_macro(
         *handled_out = true;
         tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format", span));
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out)) {
+        if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out, false)) {
             return false;
         }
-        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
-        return true;
-    }
-
-    /* write!(f, ...) / writeln!(f, ...) -> Ok(()) (matches core::fmt::Result) */
-    if (mb_str_eq_cstr(name, "write") || mb_str_eq_cstr(name, "writeln")) {
-        *handled_out = true;
-        tv_push(out, make_syn_tok(MB_TOK_IDENT, "Ok", span));
-        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
@@ -2080,7 +2051,7 @@ static bool expand_builtin_macro(
                         args[p + 3u].kind == MB_TOK_LPAREN) {
                         size_t ccl = find_matching_delim(args, acl, p + 3u);
                         size_t cpos = p + 4u;
-                        cond_ok = mb_eval_cfg_tokens(args, ccl, &cpos);
+                        cond_ok = eval_cfg(args, ccl, &cpos, env->target_arch);
                     }
                     p = (acl < arg_len) ? (acl + 1u) : arg_len;
                 }
@@ -2140,7 +2111,7 @@ static bool expand_tokens_rec(
                 toks[i + 4u].kind == MB_TOK_LPAREN) {
                 size_t ccl = find_matching_delim(toks, acl, i + 4u);
                 size_t cpos = i + 5u;
-                if (!mb_eval_cfg_tokens(toks, ccl, &cpos)) {
+                if (!eval_cfg(toks, ccl, &cpos, env->target_arch)) {
                     /* Entire file/module disabled by #![cfg(...)] */
                     return true;
                 }
@@ -2168,10 +2139,9 @@ static bool expand_tokens_rec(
                 toks[i + 3u].kind == MB_TOK_LPAREN) {
                 size_t ccl = find_matching_delim(toks, acl, i + 3u);
                 size_t cpos = i + 4u;
-                if (!mb_eval_cfg_tokens(toks, ccl, &cpos)) {
-                    i = skip_one_item_tokens(toks, len, acl + 1u);
-                    continue;
-                }
+                i = eval_cfg(toks, ccl, &cpos, env->target_arch)
+                    ? acl + 1u : skip_one_item_tokens(toks, len, acl + 1u);
+                continue;
             }
             if (acl < len) {
                 tv_push_slice(out, toks + i, (acl + 1u) - i);
@@ -2423,6 +2393,10 @@ static void prescan_macro_aliases(const MbTokenList *in, MbMacroEnv *env) {
     }
 }
 
+bool mb_eval_cfg_tokens(const MbToken *toks, size_t len, size_t *pos_io) {
+    return eval_cfg(toks, len, pos_io, mb_target_cfg_host().target_arch);
+}
+
 void mb_prescan_macros(
     MbArena *arena,
     const char *filename,
@@ -2572,6 +2546,7 @@ void mb_prescan_mod_tree(
         return;
     }
     mb_prescan_macros(arena, filename, in, env);
+    const char *arch = module_arch(in);
 
     while (i < in->len) {
         MbTokKind k = in->items[i].kind;
@@ -2585,7 +2560,7 @@ void mb_prescan_mod_tree(
                 in->items[i + 3u].kind == MB_TOK_LPAREN) {
                 size_t cfg_pos = i + 4u;
                 size_t cfg_cl = find_matching_delim(in->items, cl, i + 3u);
-                if (cfg_cl < cl && !mb_eval_cfg_tokens(in->items, cfg_cl, &cfg_pos)) {
+                if (cfg_cl < cl && !eval_cfg(in->items, cfg_cl, &cfg_pos, arch)) {
                     skip_next_mod = true;
                 }
             } else if (cl < in->len && i + 4u < cl &&
@@ -2643,6 +2618,7 @@ bool mb_expand_macros(
         return false;
     }
     content_len = in->len;
+    env->target_arch = module_arch(in);
     memset(&eof_tok, 0, sizeof(eof_tok));
     eof_tok.kind = MB_TOK_EOF;
     if (content_len > 0u && in->items[content_len - 1u].kind == MB_TOK_EOF) {

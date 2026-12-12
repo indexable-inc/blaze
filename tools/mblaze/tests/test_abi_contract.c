@@ -119,6 +119,20 @@ int main(int argc, char **argv) {
         "tests/60_abi_layout_contract.rs",
         "tests/62_partial_move.rs",
         "tests/63_trait_return_hint.rs",
+        "tests/66_stage1_constants.rs",
+        "tests/67_str_display.rs",
+        "tests/68_imported_const_pattern.rs",
+        "tests/69_explicit_rhs_equality.rs",
+        "tests/70_write_args.rs",
+        "tests/71_bit_counts.rs",
+        "tests/72_option_move.rs",
+        "tests/73_slice_marker.rs",
+        "tests/74_repr_align.rs",
+        "tests/75_tuple_order.rs",
+        "tests/76_slice_contains.rs",
+        "tests/77_capture_storage.rs",
+        "tests/78_tuple_borrow.rs",
+        "tests/79_empty_array_param.rs",
         "tests/61_comptime_erased.rs"
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
@@ -167,6 +181,7 @@ int main(int argc, char **argv) {
         }
         printf("PASS [%s]\n", cases[i]);
     }
-    printf("ABI contract passed (%u C layout checks and 4 generated programs)\n", checks);
+    printf("ABI contract passed (%u C layout checks and %zu generated programs)\n",
+           checks, sizeof(cases) / sizeof(cases[0]));
     return 0;
 }
