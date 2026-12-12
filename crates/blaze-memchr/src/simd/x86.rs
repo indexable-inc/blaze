@@ -193,6 +193,8 @@ pub mod sse2 {
 }
 
 /// Thirty-two-byte chunks constructed with an AVX2 feature proof.
+// The C99 bootstrap uses the portable backend for modules that import SIMD intrinsics.
+#[cfg(target_arch = "x86_64")]
 pub mod avx2 {
     use core::arch::x86_64::{
         __m256i, _mm_cvtsi128_si64, _mm_srli_si128, _mm256_add_epi8, _mm256_and_si256,
