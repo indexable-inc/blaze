@@ -364,10 +364,12 @@ pub fn unit_crates<'a>(
     triple: &'a str,
     alloc: Alloc<'a>,
 ) -> Result<UnitCrates<'a>, UnitsError<'a>> {
-    with alloc = alloc { unit_crates_in(graph, lock, members, toolchain, triple) }
+    collect_units(graph, lock, members, Some((toolchain, triple)), alloc)
 }
 
-fn unit_crates_in<'a>(
+/// Assemble workspace units for a freestanding build. The caller must check
+/// the resolved root attributes of every crate for `#![no_core]`.
+pub fn freestanding_units<'a>(
     graph: &'a UnitGraph<'_>,
     lock: &'a Lock<'_>,
     members: &[Member<'a>],
@@ -508,6 +510,9 @@ fn unit_crates_in<'a>(
             continue;
         }
         let name = u.crate_name.as_str();
+        if installed.is_none() && macro_code(at) {
+            return Err(UnitsError::NoMacroToolchain { krate: name, target: blaze_toolchain::MACRO_TRIPLE });
+        }
         let base = numbered("/package/", u.package.0, alloc);
         let root = joined_root(&base, u.root.as_str()).ok_or(UnitsError::RootLeavesPackage { krate: name, root: u.root.as_str() })?;
         let mut deps = GuardedVec::new_in(alloc);

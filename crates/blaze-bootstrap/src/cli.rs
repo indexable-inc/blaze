@@ -178,6 +178,7 @@ impl<'a> BuildArgs<'a> {
             out_dir: None,
             cache_dir: None,
             sysroot: None,
+            no_sysroot: false,
             print_closure: false,
             check_items: None,
             check_changes: None,

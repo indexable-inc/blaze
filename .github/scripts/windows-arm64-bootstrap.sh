@@ -42,3 +42,18 @@ check_closure() {
 check_closure aarch64-pc-windows-msvc
 check_closure aarch64-pc-windows-msvc --target aarch64-pc-windows-msvc
 check_closure aarch64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+
+# Exercise the full source-to-PE path without fetching a toolchain shelf.
+fixture=crates/blaze-bootstrap/tests
+"$compiler" build --manifest-path "$fixture/freestanding/Cargo.toml" --no-sysroot --out-dir "$out"
+header=$("$bin/llvm-readobj.exe" --file-headers "$out/freestanding.exe")
+[[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]]
+status=0
+"$out/freestanding.exe" || status=$?
+[[ "$status" == 42 ]] || { echo "::error::freestanding.exe returned $status, expected 42" >&2; exit 1; }
+
+if diagnostic=$("$compiler" build --manifest-path "$fixture/front/Cargo.toml" --no-sysroot 2>&1); then
+  echo "::error::--no-sysroot accepted a crate that requires the toolchain" >&2
+  exit 1
+fi
+[[ "$diagnostic" == *'--no-sysroot requires #![no_core]'* ]]
