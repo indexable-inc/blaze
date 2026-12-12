@@ -217,9 +217,33 @@ For a runtime probe after editing generated C, relink the self-contained main
 unit with both runtime shims. This leaves the full bootstrap build intact.
 
 ```sh
-timeout 320 make -C tools/mblaze -j2 stage1-debug-link CC=clang OUT=/tmp/mblaze_stage1 STAGE1_MAIN_C="$stage1/obj/blaze_bootstrap_bin.c"
+make -C tools/mblaze -j2 stage1-debug-link CC=clang OUT=/tmp/mblaze_stage1 STAGE1_MAIN_C="$stage1/obj/blaze_bootstrap_bin.c"
 timeout 10 /tmp/mblaze_stage1_stage1_debug --help
 ```
 
 Use the full `bootstrap --stage1 --jobs 2` build for verification. The debug
 link omits the library object collision audit and uses unoptimized C.
+
+### Run Stage-1 checks on Apple silicon
+
+With the pinned toolchain shelf installed and the linked compiler at
+`/tmp/blaze-stage-out/stage1-blaze-bootstrap`, run each gate in order.
+
+```sh
+timeout 930 make -C tools/mblaze -j2 test-stage1-println
+timeout 930 make -C tools/mblaze -j2 test-stage1-shim
+timeout 930 make -C tools/mblaze -j2 test-stage1-cli
+```
+
+The hello check uses `$STAGE1_SMOKE_DIR/Cargo.toml` when present and otherwise
+creates a temporary workspace for `hello_println`.
+
+Gate B runs `test-stage1-hello` and `test-stage1-front` in parallel and
+compares stdout byte for byte. Gate C checks that `blaze-fact-shim`
+refuses to run outside its native runner with exit 127 and a diagnostic.
+Gate D checks the `stage2/blaze --version` banner.
+
+Override `STAGE1_BIN` to select another compiler and `STAGE1_SMOKE_DIR`
+to change the output directory. Each check builds a fresh ARM64 Mach-O
+in a private temporary directory and publishes the binary, stdout and
+stderr only on success. A failure leaves previous verified outputs intact.

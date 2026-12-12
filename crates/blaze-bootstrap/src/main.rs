@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use core::cell::Cell;
+use core::fmt;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
@@ -576,6 +577,17 @@ enum SourcePlace<'a> {
     Pack(PackView<'a>, String),
 }
 
+// Give the Display object a sized, arena-backed payload even when the message is a slice.
+struct ReadFailure<'a> {
+    message: &'a str,
+}
+
+impl fmt::Display for ReadFailure<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message)
+    }
+}
+
 struct OfflineTexts<'a> {
     places: Vec<(String, SourcePlace<'a>)>,
     envs: Vec<CrateEnv<'a>>,
@@ -593,10 +605,10 @@ impl<'a> OfflineTexts<'a> {
     }
 
     fn unread(&self, path: &str, why: String) -> Unread<'a> {
-        let message: &'a str = self.bump.alloc_str(&why);
+        let failure = ReadFailure { message: self.bump.alloc_str(&why) };
         let cause = Unread {
             path: self.bump.alloc_str(path),
-            why: self.bump.alloc_val(message),
+            why: self.bump.alloc_val(failure),
         };
         if self.unread.get().is_none() {
             self.unread.set(Some(cause));

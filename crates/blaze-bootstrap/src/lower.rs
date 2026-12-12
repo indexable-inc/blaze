@@ -8,6 +8,10 @@
 //! `Sized` unless `?Sized`), purity/repr/valid-range attributes, and full `LangItem` mapping.
 
 use blaze_build::layout::{IntRepr, ReprAttrs, ValidRange};
+use blaze_expand::{
+    ExpandCx, HostAsk, HostError, HostWhy, IncludeAs, Included, MacroDefinition, Place, PlaceOf,
+    ProcCall, Produced, TokenStream,
+};
 use blaze_hash::{FixedState, Map};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_ids::{ContentId, Hasher};
@@ -17,10 +21,10 @@ use blaze_scope::names::Written;
 use blaze_scope::resolve::Names;
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind};
 use blaze_typeck::dyn_compat::{FnFacts, MemberFacts, MemberShape, Receiver};
-use blaze_typeck::zir::Refused;
+use blaze_typeck::zir::{Refused, parse_pattern_type, pattern_type};
 use blaze_typeck::{
     Abi, DiscrRepr, FloatTy, FnPtrHeader, IntTy, ItemKey, LangItem, List, Mutbl, Name, PClause,
-    PNode, PTy, PTys, PortableTys, Prim, Safety, TraitFlags, TypeAttrs, UintTy, UsingParam,
+    PNode, PTy, PTys, PortableTys, Prim, Safety, ScopeId, TraitFlags, TypeAttrs, UintTy, UsingParam,
 };
 use blaze_zir::body::form::{
     self, Bound, ConstIdx, GenericArg, GenericParam, Param, PathIdx, SegKind, Segment,
@@ -37,12 +41,16 @@ pub struct IndexedItem<'n> {
     pub krate: usize,
     pub module: ScopeItemKey,
     pub detail: ItemDetail,
+    /// A foreign function's ABI is written on its block, outside `text`.
+    pub foreign_abi: Option<Abi>,
     pub name: Option<&'n str>,
     pub text: &'n str,
     /// Enclosing `trait` or `impl` item key if this item is an associated member.
     pub container: Option<ItemKey>,
     /// Expansion inside a trait or impl that wrote this member, if any.
     pub written_by: Option<ScopeItemKey>,
+    pub local_marks: Option<blaze_zir::body::mark_site::TextMarks<'n>>,
+    pub local_location: Option<(blaze_scope::task::Loc, bool)>,
 }
 
 /// Converts a 32-byte `blaze_id::ItemKey` to its 16-byte `blaze_typeck::ItemKey` prefix.
@@ -88,6 +96,8 @@ pub struct ParamEntry {
 /// `Param(i)` / `ConstParam(i)` convention).
 pub struct ParamScope<'a> {
     pub entries: AVec<'a, ParamEntry>,
+    /// Direct trait bounds of generic parameters, in this scope's type table.
+    pub bounds: AVec<'a, (u32, ItemKey, List)>,
     pub parent_count: u32,
     pub own_count: u32,
     pub declared_count: u32,
@@ -96,6 +106,17 @@ pub struct ParamScope<'a> {
     pub self_ty: Option<PTy>,
     /// Trait key when lowering inside a `trait` definition (`Self::Assoc` -> `PNode::Alias`).
     pub self_trait: Option<ItemKey>,
+    /// Inside an impl the trait's arguments are not the impl's generic parameters.
+    pub self_impl: Option<(ItemKey, List)>,
+    pub body_owner: Option<ItemKey>,
+    pub body_modules: AVec<'a, ScopeItemKey>,
+    pub field_owner: Option<ItemKey>,
+    pub pending_length: Option<(ItemKey, blaze_surface::Range)>,
+    pub pending_bound: Option<ItemKey>,
+    /// Set only while walking the output. Nested `impl Trait` occurrences
+    /// share the defining function and are numbered in source preorder.
+    pub return_owner: Option<ItemKey>,
+    pub return_bounds: AVec<'a, (ItemKey, AVec<'a, PClause>)>,
     /// Const generic parameter types `(index, ty)` sorted by `index`.
     pub const_params: AVec<'a, (u32, PTy)>,
 }
@@ -104,11 +125,20 @@ impl<'a> ParamScope<'a> {
     pub fn empty(alloc: Alloc<'a>) -> Self {
         Self {
             entries: AVec::new_in(alloc),
+            bounds: AVec::new_in(alloc),
             parent_count: 0,
             own_count: 0,
             declared_count: 0,
             self_ty: None,
             self_trait: None,
+            self_impl: None,
+            body_owner: None,
+            body_modules: AVec::new_in(alloc),
+            field_owner: None,
+            pending_length: None,
+            pending_bound: None,
+            return_owner: None,
+            return_bounds: AVec::new_in(alloc),
             const_params: AVec::new_in(alloc),
         }
     }
@@ -117,16 +147,27 @@ impl<'a> ParamScope<'a> {
     pub fn child_of(parent: &ParamScope<'_>, alloc: Alloc<'a>) -> Self {
         let mut entries = AVec::with_capacity_in(parent.entries.len(), alloc);
         entries.extend_from_slice(&parent.entries);
+        let mut bounds = AVec::with_capacity_in(parent.bounds.len(), alloc);
+        bounds.extend_from_slice(&parent.bounds);
         let mut const_params = AVec::with_capacity_in(parent.const_params.len(), alloc);
         const_params.extend_from_slice(&parent.const_params);
         let total = parent.parent_count.saturating_add(parent.own_count);
         Self {
             entries,
+            bounds,
             parent_count: total,
             own_count: 0,
             declared_count: 0,
             self_ty: parent.self_ty,
             self_trait: parent.self_trait,
+            self_impl: parent.self_impl,
+            body_owner: None,
+            body_modules: AVec::new_in(alloc),
+            field_owner: None,
+            pending_length: None,
+            pending_bound: None,
+            return_owner: None,
+            return_bounds: AVec::new_in(alloc),
             const_params,
         }
     }
@@ -168,6 +209,14 @@ impl<'a> ParamScope<'a> {
 /// Optional resolver for named/path constants and type alias definitions during signature lowering.
 pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
+    fn path(
+        &self,
+        block: Option<(ItemKey, ScopeId)>,
+        site: ScopeItemKey,
+        ns: Namespace,
+        written: Written<'_, &str>,
+        alloc: Alloc<'_>,
+    ) -> Result<blaze_scope::names::Resolved, blaze_scope::names::PathError>;
     /// Signatures borrow the item's marks. Expanded bodies carry their own in ZIR.
     fn text_marks(&self) -> Option<blaze_scope::crate_roots::TextMarks<'n>> {
         None
@@ -175,11 +224,16 @@ pub trait LowerContext<'n> {
     fn items(&self) -> &Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>;
     fn lang_item(&self, item: LangItem) -> Option<ItemKey>;
     fn eval_const_u64(&self, item: ItemKey) -> Option<u64>;
+    fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)>;
+    fn type_defaults(&self, item: ItemKey) -> Option<(&[Option<PTy>], Option<PTys<'_>>)>;
     /// Returns `(generics, aliased_ty, source_tys)`. When `source_tys` is `None`, `aliased_ty`
     /// already lives in the caller's target `PortableTys` and can be substituted in place via
     /// `tys.subst(...)`; when `Some(src)`, `tys.copy_from(src, ...)` is used instead.
     fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)>;
+    fn trait_alias(&self, item: ItemKey) -> Option<(u32, &[PClause], Option<PTys<'_>>)>;
     fn trait_is_auto(&self, trait_: ItemKey) -> bool;
+    fn direct_supers(&self, trait_: ItemKey) -> Option<(&[blaze_build::vtable::ObjectSuper], Option<PTys<'_>>)>;
+    fn declares_type(&self, trait_: ItemKey, name: Name) -> bool;
 }
 
 /// Populates `scope` with the non-lifetime generic parameters declared on `view`.
@@ -231,7 +285,7 @@ pub fn collect_generic_params<'n>(
     Ok(())
 }
 
-/// Lowers generic parameter defaults (`<T = Default>`), skipping `Self` if `skip_self` is set.
+/// One slot per declared type or const parameter. Lifetimes and implicit `Self` have no slot.
 pub fn lower_generic_defaults<'n>(
     view: &ZirBodyView<'_>,
     module: ScopeItemKey,
@@ -281,16 +335,22 @@ pub fn lower_predicates<'n>(
     out_clauses: &mut AVec<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let sized_trait = ctx.lang_item(LangItem::Sized);
-    let mut relaxed_sized = AVec::new_in(alloc);
+    // A trait alias adds only the bounds as written.
+    let sized_trait = if ctx.items().get(&owner).is_some_and(|info| info.detail == ItemDetail::TraitAlias) {
+        None
+    } else {
+        ctx.lang_item(LangItem::Sized)
+    };
+    let mut where_sizes = AVec::new_in(alloc);
 
     // 1. Collect `?Sized` relaxations from `where` clauses first so implicit `Sized` is accurate.
     if let Ok(where_rows) = view.rows(view.list(head::WHERE)) {
         for &node in where_rows {
             if let Ok(WherePred::Type { ty, bounds, .. }) = WherePred::decode(node) {
                 let subj = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
-                if has_maybe_sized(view, bounds, module, ctx, sized_trait, alloc) {
-                    relaxed_sized.push(subj);
+                let sizing = written_size(view, bounds, module, ctx, alloc);
+                if sizing != Sizing::Default {
+                    where_sizes.push((subj, sizing));
                 }
             }
         }
@@ -311,12 +371,13 @@ pub fn lower_predicates<'n>(
                 GenericParam::Lifetime { .. } => {}
                 GenericParam::Type { bounds, .. } => {
                     let param_ty = tys.intern(PNode::Param(own_param_idx))?;
-                    let relaxed_inline =
-                        has_maybe_sized(view, bounds, module, ctx, sized_trait, alloc);
-                    if !relaxed_inline
-                        && !relaxed_sized.contains(&param_ty)
-                        && let Some(sized) = sized_trait
-                    {
+                    let mut sizing = written_size(view, bounds, module, ctx, alloc);
+                    for &(subj, written) in where_sizes.iter() {
+                        if subj == param_ty && sizing != Sizing::Explicit {
+                            sizing = written;
+                        }
+                    }
+                    if let Some(sized) = sizing.implied(ctx, sized_trait) {
                         let args = tys.intern_list(&[param_ty])?;
                         out_clauses.push(PClause::Trait { trait_: sized, args });
                     }
@@ -413,35 +474,105 @@ pub fn lower_supertraits<'n>(
     lower_bound_list(view, self_ty, bounds, module, ctx, scope, tys, out_clauses, alloc)
 }
 
-fn has_maybe_sized<'n>(
+fn identity_args<'n>(
+    scope: &ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<List, Refused> {
+    let mut args = AVec::new_in(alloc);
+    for i in 0..scope.total_count() {
+        let node = if scope.entries.iter().any(|e| e.index == i && e.is_const) {
+            PNode::ConstParam(i)
+        } else {
+            PNode::Param(i)
+        };
+        args.push(tys.intern(node)?);
+    }
+    Ok(tys.intern_list(&args)?)
+}
+
+pub(crate) fn lower_assoc_bounds<'n>(
+    view: &ZirBodyView<'_>,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    trait_: ItemKey,
+    name: Name,
+    item: ItemKey,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<AVec<'n, PClause>, Refused> {
+    let args = identity_args(scope, tys, alloc)?;
+    let projection = tys.intern(PNode::Alias { trait_, name, args })?;
+    let mut clauses = AVec::new_in(alloc);
+    let bounds = view.list(head::BOUNDS);
+    lower_bound_list(view, projection, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
+    let sizing = written_size(view, bounds, module, ctx, alloc);
+    if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
+        let args = tys.intern_list(&[projection])?;
+        // A nested bound such as `type A: Trait<B: Sized>` only sizes B.
+        if !clauses.iter().any(|c| {
+            matches!(c, PClause::Trait { trait_, args: subject } if *trait_ == sized && *subject == args)
+        }) {
+            clauses.push(PClause::Trait { trait_: sized, args });
+        }
+    }
+    lower_predicates(view, item, module, ctx, scope, tys, &mut clauses, alloc)?;
+    Ok(clauses)
+}
+
+/// RFC 3729: `?Sized` weakens the default by one step, to `MetaSized`.
+/// Any explicitly written sizedness trait overrides that default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sizing {
+    Default,
+    Relaxed,
+    Explicit,
+}
+
+impl Sizing {
+    fn implied(self, ctx: &dyn LowerContext<'_>, sized: Option<ItemKey>) -> Option<ItemKey> {
+        let sized = sized?;
+        match self {
+            Self::Default => Some(sized),
+            Self::Relaxed => ctx.lang_item(LangItem::MetaSized),
+            Self::Explicit => None,
+        }
+    }
+}
+
+fn written_size<'n>(
     view: &ZirBodyView<'_>,
     bounds: List,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
-    sized_trait: Option<ItemKey>,
     alloc: Alloc<'n>,
-) -> bool {
+) -> Sizing {
     let Ok(rows) = view.rows(bounds) else {
-        return false;
+        return Sizing::Default;
     };
+    let mut sizing = Sizing::Default;
     for &node in rows {
         if let Ok(Bound::Trait { ty, mods, .. }) = Bound::decode(node)
-            && mods.maybe
             && let Ok(TypeRef::Path(pid)) = view.ty(ty)
-            && let Some((tr_key, _)) = resolve_trait_path_key(view, pid, module, ctx, alloc)
+            && let Some((tr_key, _)) = resolve_trait_path_key(view, pid, None, module, ctx, alloc)
         {
-            if sized_trait == Some(tr_key) {
-                return true;
+            if mods.negative {
+                continue;
             }
-            // Fallback name match for `?Sized` / `?PointeeSized` / `?MetaSized`.
-            if let Some(info) = ctx.items().get(&tr_key)
-                && matches!(info.name, Some("Sized" | "PointeeSized" | "MetaSized"))
+            if mods.maybe {
+                if ctx.lang_item(LangItem::Sized) == Some(tr_key) {
+                    sizing = Sizing::Relaxed;
+                }
+            } else if ctx.lang_item(LangItem::Sized) == Some(tr_key)
+                || ctx.lang_item(LangItem::PointeeSized) == Some(tr_key)
+                || ctx.lang_item(LangItem::MetaSized) == Some(tr_key)
             {
-                return true;
+                return Sizing::Explicit;
             }
         }
     }
-    false
+    sizing
 }
 
 /// Lowers a list of `Bound` rows applied to `subject`, emitting `PClause::Trait` and
@@ -502,7 +633,7 @@ fn lower_for_fields_bounds<'n>(
         let Ok(TypeRef::Path(pid)) = view.ty(ty) else {
             continue;
         };
-        let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, module, ctx, alloc) else {
+        let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
             continue;
         };
         let mut after_self = AVec::new_in(alloc);
@@ -512,6 +643,7 @@ fn lower_for_fields_bounds<'n>(
             module,
             ctx,
             scope,
+            None,
             tys,
             &mut after_self,
             alloc,
@@ -533,7 +665,7 @@ fn lower_trait_bound_path<'n>(
     out_clauses: &mut AVec<'n, PClause>,
     alloc: Alloc<'n>,
 ) -> Result<(), Refused> {
-    let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, module, ctx, alloc) else {
+    let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc) else {
         return Ok(());
     };
     let mut full_args = AVec::new_in(alloc);
@@ -553,7 +685,10 @@ fn lower_trait_bound_path<'n>(
         let tuple_ty = tys.intern(PNode::Tuple(tuple_list))?;
         full_args.push(tuple_ty);
         let trait_args = tys.intern_list(&full_args)?;
-        out_clauses.push(PClause::Trait { trait_, args: trait_args });
+        // Parenthesized bounds also introduce shorthand projections such
+        // as F::Output in the return type or another member's signature.
+        let range = view.site(view.path_range(pid)?)?;
+        push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, alloc, range, 0)?;
 
         let out_ty = match last_seg.ty {
             Some(ret) => lower_type_ref(view, ret, module, ctx, scope, None, tys, alloc)?,
@@ -578,12 +713,25 @@ fn lower_trait_bound_path<'n>(
         module,
         ctx,
         scope,
+        None,
         tys,
         &mut full_args,
         alloc,
     )?;
+    // Trait defaults omit Self in the declaration, but reference it at
+    // parameter zero. In particular T: PartialEq means T: PartialEq<T>.
+    if let Some((defaults, source)) = ctx.type_defaults(trait_) {
+        while let Some(&Some(default)) = defaults.get(full_args.len() - 1) {
+            let arg = match source {
+                Some(table) => tys.copy_from(table, default, Some(&full_args))?,
+                None => tys.subst(default, &full_args)?,
+            };
+            full_args.push(arg);
+        }
+    }
     let trait_args = tys.intern_list(&full_args)?;
-    out_clauses.push(PClause::Trait { trait_, args: trait_args });
+    let range = view.site(view.path_range(pid)?)?;
+    push_bound(trait_, trait_args, ctx, scope, tys, out_clauses, alloc, range, 0)?;
 
     // Lower associated type bindings (`Trait<Item = T>`) and associated bounds (`Trait<Item: B>`).
     if let Ok(arg_rows) = view.rows(last_seg.args) {
@@ -592,9 +740,11 @@ fn lower_trait_bound_path<'n>(
                 Ok(GenericArg::AssocType { name, args: gat_args, ty }) => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
                     let term = lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
+                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, alloc, range, 0)?
+                        .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
                         view,
-                        &full_args,
+                        base,
                         gat_args,
                         module,
                         ctx,
@@ -611,9 +761,11 @@ fn lower_trait_bound_path<'n>(
                 }
                 Ok(GenericArg::AssocBound { name, args: gat_args, bounds }) => {
                     let assoc_name = Name::of(view.name_text(name).unwrap_or(""));
+                    let (trait_, base) = declaring_trait(trait_, trait_args, assoc_name, ctx, tys, alloc, range, 0)?
+                        .unwrap_or((trait_, trait_args));
                     let proj_args = append_gat_args(
                         view,
-                        &full_args,
+                        base,
                         gat_args,
                         module,
                         ctx,
@@ -646,9 +798,125 @@ fn lower_trait_bound_path<'n>(
     Ok(())
 }
 
+/// Expand the alias's predicates in the caller's type table. In particular
+/// `Thin` carries a projection equality, not just a bound on `Pointee`.
+fn push_bound<'n>(
+    trait_: ItemKey,
+    args: List,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    out: &mut AVec<'n, PClause>,
+    alloc: Alloc<'n>,
+    range: blaze_surface::Range,
+    depth: u32,
+) -> Result<(), Refused> {
+    let Some((arity, clauses, src)) = ctx.trait_alias(trait_) else {
+        out.push(PClause::Trait { trait_, args });
+        if let Some(&subject) = tys.view().list(args)?.first()
+            && let PNode::Param(index) = tys.view().node(subject)?
+        {
+            scope.bounds.push((index, trait_, args));
+        }
+        return Ok(());
+    };
+    if depth >= 128 {
+        return Err(Refused::Form { what: "recursive trait alias", range });
+    }
+    if args.len != arity {
+        return Err(Refused::Form { what: "wrong number of trait alias arguments", range });
+    }
+    let mut actual = AVec::new_in(alloc);
+    actual.extend_from_slice(tys.view().list(args)?);
+    for &clause in clauses {
+        let ty = |tys: &mut PortableTys<'_>, t: PTy| match src {
+            Some(src) => tys.copy_from(src, t, Some(&actual)),
+            None => tys.subst(t, &actual),
+        };
+        let list = |tys: &mut PortableTys<'_>, l: List| -> Result<List, Refused> {
+            let mut copied = AVec::new_in(alloc);
+            match src {
+                Some(src) => copied.extend_from_slice(src.list(l)?),
+                None => copied.extend_from_slice(tys.view().list(l)?),
+            }
+            for item in copied.iter_mut() {
+                *item = ty(tys, *item)?;
+            }
+            Ok(tys.intern_list(&copied)?)
+        };
+        match clause {
+            PClause::Trait { trait_, args } => {
+                let args = list(tys, args)?;
+                push_bound(trait_, args, ctx, scope, tys, out, alloc, range, depth + 1)?;
+            }
+            PClause::Projection { trait_, args, name, term } => out.push(PClause::Projection {
+                trait_, args: list(tys, args)?, name, term: ty(tys, term)?,
+            }),
+            PClause::Const { cond, args } => out.push(PClause::Const { cond, args: list(tys, args)? }),
+            PClause::ForFields { container, trait_, args } => out.push(PClause::ForFields {
+                container: ty(tys, container)?, trait_, args: list(tys, args)?,
+            }),
+            PClause::TypeOutlives { ty: t, region } => out.push(PClause::TypeOutlives { ty: ty(tys, t)?, region }),
+            PClause::RowLacks { row, field } => out.push(PClause::RowLacks { row: ty(tys, row)?, field }),
+            PClause::RegionOutlives { .. } => out.push(clause),
+        }
+    }
+    Ok(())
+}
+
+/// A projection is keyed by the declaring trait, even when accessed from
+/// a subtrait. Substitute each edge (including reordered generic arguments)
+/// before appending any arguments of the associated type itself.
+fn declaring_trait<'n>(
+    trait_: ItemKey,
+    args: List,
+    name: Name,
+    ctx: &dyn LowerContext<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+    range: blaze_surface::Range,
+    depth: u32,
+) -> Result<Option<(ItemKey, List)>, Refused> {
+    if ctx.declares_type(trait_, name) {
+        return Ok(Some((trait_, args)));
+    }
+    let Some((supers, source)) = ctx.direct_supers(trait_) else { return Ok(None) };
+    if supers.is_empty() {
+        return Ok(None);
+    }
+    if depth >= 128 {
+        return Err(Refused::Form { what: "recursive supertrait projection", range });
+    }
+    let mut actual = AVec::new_in(alloc);
+    actual.extend_from_slice(tys.view().list(args)?);
+    let mut candidate = None;
+    for parent in supers {
+        let mut applied = AVec::new_in(alloc);
+        applied.push(actual[0]);
+        match source {
+            Some(src) => applied.extend_from_slice(src.list(parent.args)?),
+            None => applied.extend_from_slice(tys.view().list(parent.args)?),
+        }
+        for ty in applied.iter_mut().skip(1) {
+            *ty = match source {
+                Some(src) => tys.copy_from(src, *ty, Some(&actual))?,
+                None => tys.subst(*ty, &actual)?,
+            };
+        }
+        let args = tys.intern_list(&applied)?;
+        if let Some(found) = declaring_trait(parent.trait_, args, name, ctx, tys, alloc, range, depth + 1)? {
+            if candidate.is_some() && candidate != Some(found) {
+                return Err(Refused::Form { what: "ambiguous supertrait projection", range });
+            }
+            candidate = Some(found);
+        }
+    }
+    Ok(candidate)
+}
+
 fn append_gat_args<'n>(
     view: &ZirBodyView<'_>,
-    base: &[PTy],
+    base: List,
     gat_args: List,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
@@ -656,8 +924,8 @@ fn append_gat_args<'n>(
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<List, Refused> {
-    let mut all = AVec::with_capacity_in(base.len(), alloc);
-    all.extend_from_slice(base);
+    let mut all = AVec::new_in(alloc);
+    all.extend_from_slice(tys.view().list(base)?);
     if let Ok(rows) = view.rows(gat_args) {
         for &an in rows {
             match GenericArg::decode(an) {
@@ -678,6 +946,7 @@ fn append_gat_args<'n>(
 pub fn resolve_trait_path_key<'n>(
     view: &ZirBodyView<'_>,
     pid: PathIdx,
+    owner: Option<ItemKey>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     alloc: Alloc<'n>,
@@ -692,7 +961,7 @@ pub fn resolve_trait_path_key<'n>(
         };
         if seg.kind == SegKind::Ident
             && let Some(nidx) = seg.name
-            && let Ok(text) = view.name_text(nidx)
+            && let Ok(text) = view.name_text(nidx) && text != "$crate"
         {
             seg_texts.push(text);
         }
@@ -704,11 +973,11 @@ pub fn resolve_trait_path_key<'n>(
     }
     let (site, kind) = type_path_site(ctx, module, view, pid, pr)?;
     let written = Written { kind, segments: &seg_texts };
-    let resolved = ctx.names().path(site, Namespace::Types, written, alloc).ok()?;
+    let resolved = ctx.path(owner.zip(pr.scope), site, Namespace::Types, written, alloc).ok()?;
     let def = resolved.whole(seg_texts.len())?;
     let key = to_tc_key(def.key);
     let is_trait = matches!(def.kind, DefKind::Trait)
-        || matches!(ctx.items().get(&key).map(|i| i.detail), Some(ItemDetail::Trait));
+        || matches!(ctx.items().get(&key).map(|i| i.detail), Some(ItemDetail::Trait | ItemDetail::TraitAlias));
     is_trait.then_some((key, last_seg))
 }
 
@@ -719,6 +988,7 @@ pub fn collect_positional_generic_args<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
+    mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     out: &mut AVec<'n, PTy>,
     alloc: Alloc<'n>,
@@ -727,7 +997,7 @@ pub fn collect_positional_generic_args<'n>(
         for &an in arg_rows {
             match GenericArg::decode(an) {
                 Ok(GenericArg::Type(t)) => {
-                    out.push(lower_type_ref(view, t, module, ctx, scope, None, tys, alloc)?);
+                    out.push(lower_type_ref(view, t, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc)?);
                 }
                 Ok(GenericArg::Const(c)) => {
                     out.push(lower_const_expr_arg(view, c, module, ctx, scope, tys, alloc)?);
@@ -769,6 +1039,14 @@ pub fn lower_const_expr_arg<'n>(
     if let Some(val) = parse_int_literal(trimmed).and_then(|v| u64::try_from(v).ok()) {
         return Ok(tys.usize_value(val)?);
     }
+    if let Some(value) = literal_array_length(trimmed, module, ctx, alloc) {
+        return Ok(tys.usize_value(value)?);
+    }
+    if trimmed.ends_with(')')
+        && let Some(bytes) = integer_size_bound(trimmed, module, ctx, scope, tys.view(), alloc)
+    {
+        return Ok(tys.usize_value(u64::from(bytes))?);
+    }
     // Check lexical const generic parameters in scope (`const N: usize`).
     if let Some(entry) = scope.lookup(Name::of(trimmed))
         && entry.is_const
@@ -807,14 +1085,153 @@ pub fn lower_const_expr_arg<'n>(
             });
         };
         let written = Written { kind, segments: &segs[prefix..] };
-        if let Ok(resolved) = ctx.names().path(site, Namespace::Values, written, alloc)
+        if let Ok(resolved) = ctx.path(None, site, Namespace::Values, written, alloc)
             && resolved.consumed == written.segments.len()
-            && let Some(val) = ctx.eval_const_u64(to_tc_key(resolved.def.key))
         {
-            return Ok(tys.usize_value(val)?);
+            let key = to_tc_key(resolved.def.key);
+            if let Some((adt, index)) = ctx.unit_variant(key) {
+                return Ok(tys.variant_value(adt, index)?);
+            }
+            if let Some(val) = signature_usize(ctx, key, alloc) {
+                return Ok(tys.usize_value(val)?);
+            }
         }
     }
     Ok(tys.intern(PNode::Error)?)
+}
+
+/// An impl header can contain a closed array length before there is a world
+/// to evaluate it in. In particular core recursively expands array lengths as
+/// (N - 1) with N already substituted. Parse the expression with ZIR and use
+/// the target's constant arithmetic. Anything needing names waits for the world.
+fn literal_array_length<'n>(
+    text: &str,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    alloc: Alloc<'n>,
+) -> Option<u64> {
+    use blaze_consteval::arith::{Plant, int_binop};
+    use form::{BinOp, Expr, ExprId, IntSuffix, Lit};
+    fn evaluate(view: &ZirBodyView<'_>, expr: ExprId, width: u32, depth: u32) -> Option<u128> {
+        if depth >= 256 {
+            return None;
+        }
+        match view.expr(expr).ok()? {
+            Expr::Paren(inner) => evaluate(view, inner, width, depth + 1),
+            Expr::Lit(Lit::Int(None | Some(IntSuffix::Uint(UintTy::Usize)))) => {
+                let value = parse_int_literal(view.text_at(view.expr_range(expr).ok()?).ok()?)?;
+                (value < (1u128 << width)).then_some(value)
+            }
+            Expr::Binary { op, lhs, rhs } if matches!(op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem |
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+            ) => {
+                let a = evaluate(view, lhs, width, depth + 1)?;
+                let b = evaluate(view, rhs, width, depth + 1)?;
+                int_binop(op, a, b, width, false, (width, false), Plant::None).ok()
+            }
+            _ => None,
+        }
+    }
+    let text = text.trim();
+    if !matches!(text.as_bytes().first(), Some(b'(' | b'0'..=b'9')) {
+        return None;
+    }
+    let names = ctx.names();
+    let krate = names.crate_of(module)?;
+    let cfg = &names.krate(krate).cfg;
+    let width = cfg.atoms().iter().find(|(name, _)| *name == "target_pointer_width")?.1?.parse::<u32>().ok()?;
+    if width > 64 { return None }
+    let range = blaze_surface::Range { start: 0, end: u32::try_from(text.len()).ok()? };
+    let body = blaze_zir::body::lower_anon_const(
+        text, range, names.edition(krate), &mut crate::front::CrateCfg(cfg), &mut blaze_zir::body::NoModule, alloc,
+    ).ok()?;
+    let view = body.view();
+    if view.diags().next().is_some() || view.unhandled().next().is_some() {
+        return None;
+    }
+    u64::try_from(evaluate(&view, view.body()?.0, width, 0)?).ok()
+}
+
+/// Integer byte conversions declare their lengths with `size_of::<Self>()`.
+/// Resolve the callee before folding so a shadowing function is never treated
+/// as core's size query. Widths come from the target, including for usize.
+fn integer_size_bound<'n>(
+    source: &str,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    scope: &ParamScope<'n>,
+    types: PTys<'_>,
+    alloc: Alloc<'n>,
+) -> Option<u8> {
+    use blaze_expand::TokenKind;
+    let names = ctx.names();
+    let krate = names.crate_of(module)?;
+    let tokens = blaze_expand::lex(source, names.edition(krate), alloc).ok()?;
+    let [callee, a, b, lt, arg, gt, open, close] = tokens.tokens() else { return None };
+    if !matches!(a.kind, TokenKind::Punct { char: ':', .. })
+        || !matches!(b.kind, TokenKind::Punct { char: ':', .. })
+        || !matches!(lt.kind, TokenKind::Punct { char: '<', .. })
+        || !matches!(gt.kind, TokenKind::Punct { char: '>', .. })
+        || !matches!(open.kind, TokenKind::Open(blaze_expand::Delim::Paren))
+        || !matches!(close.kind, TokenKind::Close(blaze_expand::Delim::Paren))
+    {
+        return None;
+    }
+    let written = Written { kind: PathKind::Plain, segments: &[tokens.text_of(callee)] };
+    let def = names.path(module, Namespace::Values, written, alloc).ok()?.whole(1)?;
+    let item = ctx.items().get(&to_tc_key(def.key))?;
+    if names.krate(item.krate).name != "core" || item.name != Some("size_of") {
+        return None;
+    }
+    let node = match tokens.text_of(arg) {
+        "Self" => types.node(scope.self_ty?).ok()?,
+        text => pnode_of_prim(parse_prim(text)?),
+    };
+    let bits = names.krate(krate).cfg.atoms().iter()
+        .find(|(name, _)| *name == "target_pointer_width")?.1?.parse::<u8>().ok()?;
+    match node {
+        PNode::Int(i) => Some(i.storage_bytes(bits)),
+        PNode::Uint(u) => Some(u.storage_bytes(bits)),
+        _ => None,
+    }
+}
+
+/// Type heads can refer to free constants before any bodies have been checked.
+/// Only fold a complete, single-token usize initializer here. Expressions need
+/// the ordinary evaluator, even when the first token happens to be a number.
+fn signature_usize<'n>(ctx: &dyn LowerContext<'n>, key: ItemKey, alloc: Alloc<'n>) -> Option<u64> {
+    use blaze_expand::{LitKind, Raw, TokenKind};
+    if let Some(value) = ctx.eval_const_u64(key) {
+        return Some(value);
+    }
+    let info = ctx.items().get(&key)?;
+    if info.container.is_some() || !matches!(info.detail, ItemDetail::Const { .. }) {
+        return None;
+    }
+    let stream = blaze_expand::lex(info.text, ctx.names().edition(info.krate), alloc).ok()?;
+    // The declaration may have attributes and visibility before the keyword.
+    let [.., kw, name, colon, ty, eq, value, semi] = stream.tokens() else { return None };
+    // Punctuation carries its character in the kind and has empty token text.
+    if !matches!(kw.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(kw) != "const"
+        || !matches!(name.kind, TokenKind::Ident { .. }) || Some(stream.text_of(name)) != info.name
+        || !matches!(colon.kind, TokenKind::Punct { char: ':', .. })
+        || !matches!(ty.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(ty) != "usize"
+        || !matches!(eq.kind, TokenKind::Punct { char: '=', .. })
+        || !matches!(semi.kind, TokenKind::Punct { char: ';', .. })
+    {
+        return None;
+    }
+    let TokenKind::Literal { kind: LitKind::Integer, suffix_len, .. } = value.kind else {
+        return None;
+    };
+    let literal = stream.text_of(value);
+    let digits = match suffix_len {
+        0 => literal,
+        5 => literal.strip_suffix("usize")?,
+        _ => return None,
+    };
+    u64::try_from(parse_int_literal(digits)?).ok()
 }
 
 /// Lowers any ZIR `TypeRef` into `tys` using the active `ParamScope` and `LowerContext`.
@@ -876,7 +1293,18 @@ pub fn lower_type_ref<'n>(
         TypeRef::Array { elem, len } => {
             let elem_ty =
                 lower_type_ref(view, elem, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
-            let len_ty = lower_const_expr_arg(view, len, module, ctx, scope, tys, alloc)?;
+            let mut len_ty = lower_const_expr_arg(view, len, module, ctx, scope, tys, alloc)?;
+            if let Some(owner) = scope.field_owner
+                && matches!(tys.view().node(len_ty), Ok(PNode::Error))
+                && let Some(range) = view.item_relative(view.const_range(len)?)
+            {
+                let key = anon_const_key(owner, 9, len.0);
+                if let Some(bits) = ctx.eval_const_u64(key) {
+                    len_ty = tys.usize_value(bits)?;
+                } else {
+                    scope.pending_length = Some((key, range));
+                }
+            }
             PNode::Array(elem_ty, len_ty)
         }
         TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
@@ -916,7 +1344,7 @@ pub fn lower_type_ref<'n>(
             PNode::FnPtr(interned, header)
         }
         TypeRef::Path(pid) => {
-            return lower_path_type(view, pid, module, ctx, scope, tys, alloc);
+            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc);
         }
         TypeRef::Dyn(bounds) => {
             return lower_dyn_type(view, bounds, module, ctx, scope, tys, alloc);
@@ -925,19 +1353,39 @@ pub fn lower_type_ref<'n>(
             if let Some(clauses) = impl_trait_clauses {
                 let idx = scope.push_anon_type_param();
                 let param_ty = tys.intern(PNode::Param(idx))?;
-                let sized_trait = ctx.lang_item(LangItem::Sized);
-                if !has_maybe_sized(view, bounds, module, ctx, sized_trait, alloc)
-                    && let Some(sized) = sized_trait
-                {
+                let sizing = written_size(view, bounds, module, ctx, alloc);
+                if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
                     let args = tys.intern_list(&[param_ty])?;
                     clauses.push(PClause::Trait { trait_: sized, args });
                 }
                 lower_bound_list(view, param_ty, bounds, module, ctx, scope, tys, clauses, alloc)?;
                 return Ok(param_ty);
             }
-            // Return-position `impl Trait` outside a tracked opaque binder: fall back to dynamic
-            // trait object shape when a principal exists, else `Error`.
-            return lower_dyn_type(view, bounds, module, ctx, scope, tys, alloc);
+            let Some(owner) = scope.return_owner else {
+                return Err(Refused::Form {
+                    what: "impl Trait outside a function binder",
+                    range: view.site(view.type_range(tid)?)?,
+                });
+            };
+            let slot = scope.return_bounds.len();
+            let mut hash = Hasher::new("blaze-bootstrap opaque return 1");
+            hash.update(&owner.0.to_le_bytes());
+            hash.update(&(slot as u64).to_le_bytes());
+            let mut bytes = [0u8; 16];
+            bytes.copy_from_slice(&hash.finish().0[..16]);
+            let key = ItemKey(u128::from_le_bytes(bytes));
+            let args = identity_args(scope, tys, alloc)?;
+            let opaque = tys.intern(PNode::Opaque(key, args))?;
+            scope.return_bounds.push((key, AVec::new_in(alloc)));
+            let mut clauses = AVec::new_in(alloc);
+            lower_bound_list(view, opaque, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
+            let sizing = written_size(view, bounds, module, ctx, alloc);
+            if let Some(sized) = sizing.implied(ctx, ctx.lang_item(LangItem::Sized)) {
+                let args = tys.intern_list(&[opaque])?;
+                clauses.push(PClause::Trait { trait_: sized, args });
+            }
+            scope.return_bounds[slot].1 = clauses;
+            return Ok(opaque);
         }
         TypeRef::InRegion { ty, .. } => {
             return lower_type_ref(view, ty, module, ctx, scope, impl_trait_clauses, tys, alloc);
@@ -948,12 +1396,121 @@ pub fn lower_type_ref<'n>(
         TypeRef::Refined { base, .. } => {
             return lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc);
         }
-        TypeRef::Pat { base, .. } => {
-            return lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc);
+        TypeRef::Pat { base, pat } => {
+            let base_ty = lower_type_ref(view, base, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
+            let range = view.site(view.type_range(tid)?)?;
+            let mut written = AString::from_str_in(view.text_at(view.type_range(base)?)?, alloc);
+            written.push_str(" is ");
+            match pat {
+                form::TyPat::NotNull => written.push_str("!null"),
+                form::TyPat::Of(p) => written.push_str(view.text_at(view.pat_range(p)?)?),
+                form::TyPat::In(c) => {
+                    written.push_str("in ");
+                    written.push_str(view.text_at(view.const_range(c)?)?);
+                }
+            }
+            let pattern = parse_pattern_type(written.as_str(), range)?;
+            let names = ctx.names();
+            let krate = names.crate_of(module).ok_or(Refused::Form {
+                what: "pattern type outside a known crate", range,
+            })?;
+            let width = names.krate(krate).cfg.atoms().iter()
+                .find(|(name, _)| *name == "target_pointer_width")
+                .and_then(|(_, value)| value.and_then(|v| v.parse::<u32>().ok()))
+                .ok_or(Refused::Form { what: "missing pattern type target pointer width", range })?;
+            return pattern_type(tys, base_ty, &pattern, width, range, &mut |path| {
+                let mut segments = AVec::new_in(alloc);
+                for part in path.split("::") {
+                    segments.push(part.trim());
+                }
+                let prefix = path_prefix(&segments);
+                let refusal = || Refused::Form { what: "unresolved pattern bound", range };
+                let (site, kind) = path_site(names, module, None, segments[0], prefix)
+                    .ok_or_else(refusal)?;
+                let written = Written { kind, segments: &segments[prefix..] };
+                let resolved = names.path(site, Namespace::Values, written, alloc)
+                    .map_err(|_| refusal())?;
+                let key = to_tc_key(resolved.whole(written.segments.len()).ok_or_else(refusal)?.key);
+                if let Some(v) = ctx.eval_const_u64(key) {
+                    return Ok(u128::from(v));
+                }
+                scope.pending_bound = Some(key);
+                Err(Refused::Form { what: "unevaluated pattern type constant", range })
+            });
         }
-        TypeRef::Macro(_) | TypeRef::Record(_) | TypeRef::Union(_) | TypeRef::Error => PNode::Error,
+        TypeRef::Macro(_) => {
+            // Signatures are unexpanded. Lower the call in its defining module, with
+            // the item's token marks. Type ids in the expansion belong to that view.
+            let span = view.type_range(tid)?;
+            let range = view.site(span)?;
+            let refusal = |what| Refused::Form { what, range };
+            let text = view.text_at(span)?;
+            let names = ctx.names();
+            let krate = names.crate_of(module).ok_or(refusal("type macro outside a known crate"))?;
+            let scoped = blaze_scope::body_macros::Scoped { names, module, prepared: None };
+            let host = TypeHost { cfg: &names.krate(krate).cfg, alloc };
+            let mut expand = blaze_zir::body::by_name::ByName::with_names(&scoped, host, alloc);
+            let mut cfg = crate::front::CrateCfg(&names.krate(krate).cfg);
+            let edition = names.edition(krate);
+            let lowered = match ctx.text_marks() {
+                Some(marks) => {
+                    let marked = blaze_zir::body::mark_site::ItemMarks::of(text, marks)
+                        .map_err(|_| refusal("type macro outside its marked text"))?;
+                    blaze_zir::body::lower_type_text_expanding_marked(marked, edition, &mut cfg, &mut expand, alloc)
+                }
+                None => blaze_zir::body::lower_type_text_expanding(text, edition, &mut cfg, &mut expand, alloc),
+            }.map_err(|_| refusal("invalid type macro input"))?;
+            let expanded = lowered.view();
+            if !expand.findings().is_empty() || !expanded.diags.is_empty() || !expanded.unhandled.is_empty() {
+                return Err(refusal("type macro expansion failed"));
+            }
+            // The expanding feed already handled nested calls within its budget.
+            // Never restart that budget for a macro left in the resulting type.
+            for i in 0..expanded.types.len() {
+                if matches!(expanded.ty(TypeId(i as u32))?, TypeRef::Macro(_)) {
+                    return Err(refusal("unexpanded macro in an expanded type"));
+                }
+            }
+            let root = expanded.type_root().ok_or(refusal("type macro produced no type"))?;
+            return lower_type_ref(&expanded, root, module, ctx, scope, impl_trait_clauses, tys, alloc);
+        }
+        TypeRef::Record(_) | TypeRef::Union(_) | TypeRef::Error => PNode::Error,
     };
     Ok(tys.intern(node)?)
+}
+
+/// Signature lowering has the module's cfg but no file or environment capabilities.
+struct TypeHost<'a> {
+    cfg: &'a blaze_scope::task::Cfg<'a, 'a>,
+    alloc: Alloc<'a>,
+}
+
+impl ExpandCx for TypeHost<'_> {
+    fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
+        blaze_zir::body::cfg_outcome(predicate, &mut crate::front::CrateCfg(self.cfg), self.alloc)
+    }
+
+    fn cfg_version_enabled(&self) -> bool {
+        self.cfg.cfg_version_enabled()
+    }
+
+    fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
+        Err(HostError { ask: HostAsk::Env, why: HostWhy::Refused })
+    }
+
+    fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
+        Err(HostError { ask: HostAsk::Include, why: HostWhy::Refused })
+    }
+
+    fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> {
+        Err(HostError { ask: HostAsk::Place, why: HostWhy::Refused })
+    }
+
+    fn run_proc_macro<'a>(
+        &self, _: &MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>,
+    ) -> Result<Produced<'a>, HostError> {
+        Err(HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused })
+    }
 }
 
 fn lower_dyn_type<'n>(
@@ -978,7 +1535,7 @@ fn lower_dyn_type<'n>(
             let Ok(TypeRef::Path(pid)) = view.ty(ty) else {
                 continue;
             };
-            let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, module, ctx, alloc)
+            let Some((trait_, last_seg)) = resolve_trait_path_key(view, pid, scope.body_owner, module, ctx, alloc)
             else {
                 continue;
             };
@@ -1026,6 +1583,7 @@ fn lower_dyn_type<'n>(
                         module,
                         ctx,
                         scope,
+                        None,
                         tys,
                         &mut after_self,
                         alloc,
@@ -1042,7 +1600,7 @@ fn lower_dyn_type<'n>(
                                     lower_type_ref(view, ty, module, ctx, scope, None, tys, alloc)?;
                                 let proj_args = append_gat_args(
                                     view,
-                                    &after_self,
+                                    list,
                                     gat_args,
                                     module,
                                     ctx,
@@ -1075,10 +1633,13 @@ fn lower_path_type<'n>(
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
+    mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
 ) -> Result<PTy, Refused> {
     let pr = view.path(pid)?;
+    // A local type alias or use can occur inside a nested generic argument.
+    let module = pr.scope.and_then(|s| scope.body_modules.get(s.0 as usize)).copied().unwrap_or(module);
     let seg_nodes = view.segments(pr)?;
     if seg_nodes.is_empty() {
         return Ok(tys.intern(PNode::Error)?);
@@ -1095,7 +1656,7 @@ fn lower_path_type<'n>(
         if let Some(tr_ty_id) = first_seg.trait_
             && seg_nodes.len() >= 2
             && let Ok(TypeRef::Path(tr_pid)) = view.ty(tr_ty_id)
-            && let Some((trait_, tr_seg)) = resolve_trait_path_key(view, tr_pid, module, ctx, alloc)
+            && let Some((trait_, tr_seg)) = resolve_trait_path_key(view, tr_pid, scope.body_owner, module, ctx, alloc)
         {
             let assoc_seg = Segment::decode(seg_nodes[1])?;
             let assoc_name = assoc_seg
@@ -1110,6 +1671,7 @@ fn lower_path_type<'n>(
                 module,
                 ctx,
                 scope,
+                impl_trait_clauses.as_deref_mut(),
                 tys,
                 &mut all_args,
                 alloc,
@@ -1120,6 +1682,7 @@ fn lower_path_type<'n>(
                 module,
                 ctx,
                 scope,
+                impl_trait_clauses.as_deref_mut(),
                 tys,
                 &mut all_args,
                 alloc,
@@ -1138,7 +1701,7 @@ fn lower_path_type<'n>(
         if seg_nodes.len() == 1 {
             return Ok(self_ty);
         }
-        if let Some(trait_) = scope.self_trait {
+        if let Some(trait_) = scope.self_trait.or_else(|| scope.self_impl.map(|(key, _)| key)) {
             let assoc_seg = Segment::decode(seg_nodes[1])?;
             let assoc_name = assoc_seg
                 .name
@@ -1146,18 +1709,30 @@ fn lower_path_type<'n>(
                 .map_or(Name::of(""), Name::of);
             let mut all_args = AVec::new_in(alloc);
             // Inside a trait, `Self` is `Param(0)` and trait's own params are `Param(1..n)`.
-            let trait_params = scope.parent_count.max(scope.declared_count);
-            for i in 0..trait_params {
-                let is_const = scope.entries.iter().any(|e| e.index == i && e.is_const);
-                let n = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
-                all_args.push(tys.intern(n)?);
+            if let Some((_, rest)) = scope.self_impl {
+                all_args.push(self_ty);
+                all_args.extend_from_slice(tys.view().list(rest)?);
+            } else {
+                let trait_params = if scope.parent_count == 0 { scope.total_count() } else { scope.parent_count };
+                for i in 0..trait_params {
+                    let is_const = scope.entries.iter().any(|e| e.index == i && e.is_const);
+                    let n = if is_const { PNode::ConstParam(i) } else { PNode::Param(i) };
+                    all_args.push(tys.intern(n)?);
+                }
             }
+            let args = tys.intern_list(&all_args)?;
+            let range = view.site(view.path_range(pid)?)?;
+            let (trait_, base) = declaring_trait(trait_, args, assoc_name, ctx, tys, alloc, range, 0)?
+                .unwrap_or((trait_, args));
+            all_args.clear();
+            all_args.extend_from_slice(tys.view().list(base)?);
             collect_positional_generic_args(
                 view,
                 assoc_seg,
                 module,
                 ctx,
                 scope,
+                impl_trait_clauses.as_deref_mut(),
                 tys,
                 &mut all_args,
                 alloc,
@@ -1177,11 +1752,43 @@ fn lower_path_type<'n>(
         };
         if seg.kind == SegKind::Ident
             && let Some(name_idx) = seg.name
-            && let Ok(text) = view.name_text(name_idx)
+            && let Ok(text) = view.name_text(name_idx) && text != "$crate"
         {
             seg_texts.push(text);
         }
         decoded_segs.push(seg);
+    }
+
+    // Resolve T::Assoc through the parameter's bounds before module lookup.
+    if !pr.absolute && decoded_segs.len() == 2 && seg_texts.len() == 2
+        && let Some(param) = scope.lookup(Name::of(seg_texts[0]))
+        && !param.is_const
+    {
+        let name = Name::of(seg_texts[1]);
+        let mut candidate = None;
+        for &(index, trait_, args) in scope.bounds.iter() {
+            if index == param.index
+                && let Some((trait_, args)) = declaring_trait(
+                    trait_, args, name, ctx, tys, alloc, view.site(view.path_range(pid)?)?, 0,
+                )?
+            {
+                if candidate.is_some() && candidate != Some((trait_, args)) {
+                    return Err(Refused::Form {
+                        what: "ambiguous associated type", range: view.site(view.path_range(pid)?)?,
+                    });
+                }
+                candidate = Some((trait_, args));
+            }
+        }
+        if let Some((trait_, args)) = candidate {
+            let mut all_args = AVec::new_in(alloc);
+            all_args.extend_from_slice(tys.view().list(args)?);
+            collect_positional_generic_args(
+                view, decoded_segs[1], module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
+            )?;
+            let args = tys.intern_list(&all_args)?;
+            return Ok(tys.intern(PNode::Alias { trait_, name, args })?);
+        }
     }
 
     // 3. Single plain identifier: primitive or lexical generic parameter.
@@ -1211,7 +1818,16 @@ fn lower_path_type<'n>(
         });
     };
     let written = Written { kind, segments: &seg_texts };
-    let Ok(resolved) = ctx.names().path(site, Namespace::Types, written, alloc) else {
+    let Ok(resolved) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Types, written, alloc) else {
+        // Rust parses a bare identifier in angle brackets as a type. If it
+        // names only a value, recover its const kind before checking arguments.
+        if !pr.absolute && seg_texts.len() == 1 && first_seg.kind == SegKind::Ident
+            && let Ok(value) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
+            && let Some(def) = value.whole(1)
+            && let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc)
+        {
+            return Ok(tys.usize_value(bits)?);
+        }
         return Ok(tys.intern(PNode::Error)?);
     };
     // The scope walker stops at an associated item. Never substitute the prefix
@@ -1229,10 +1845,23 @@ fn lower_path_type<'n>(
         module,
         ctx,
         scope,
+        impl_trait_clauses.as_deref_mut(),
         tys,
         &mut lowered_args,
         alloc,
     )?;
+
+    // Defaults may refer to earlier arguments. Substitute each in declaration order
+    // before creating an ADT node or expanding an alias.
+    if let Some((defaults, source)) = ctx.type_defaults(tc_key) {
+        while let Some(&Some(default)) = defaults.get(lowered_args.len()) {
+            let arg = match source {
+                Some(table) => tys.copy_from(table, default, Some(&lowered_args))?,
+                None => tys.subst(default, &lowered_args)?,
+            };
+            lowered_args.push(arg);
+        }
+    }
 
     // Expand type aliases eagerly when already lowered.
     if let Some(info) = ctx.items().get(&tc_key)
@@ -1308,7 +1937,8 @@ fn type_path_site(
     let first = if pr.absolute {
         "{{root}}"
     } else {
-        match Segment::decode(*rows.first()?).ok()?.kind {
+        let head = Segment::decode(*rows.first()?).ok()?;
+        match head.kind {
             SegKind::Crate => "crate",
             SegKind::DollarCrate => "$crate",
             SegKind::SelfMod => "self",
@@ -1321,7 +1951,8 @@ fn type_path_site(
                 }
                 "super"
             }
-            SegKind::Ident | SegKind::SelfTy | SegKind::Anchor => "",
+            SegKind::Ident => view.name_text(head.name?).ok()?,
+            SegKind::SelfTy | SegKind::Anchor => "",
         }
     };
     let mut mark = view.mark_of_path(pid).ok()?;
@@ -1427,6 +2058,7 @@ pub fn trait_fn_member_facts(
     receiver: Receiver,
     own_non_lifetime_params: u32,
     flags: u32,
+    opaque_return: bool,
     clauses: &[PClause],
     sized_trait: Option<ItemKey>,
     tys: PTys<'_>,
@@ -1448,7 +2080,7 @@ pub fn trait_fn_member_facts(
             own_non_lifetime_params,
             where_self_sized,
             is_async: (flags & sig::ASYNC) != 0,
-            opaque_return: false,
+            opaque_return,
             self_outside_receiver: false,
         }),
     }
@@ -1491,6 +2123,7 @@ pub fn parse_trait_flags(view: &ZirBodyView<'_>, flags: u32) -> TraitFlags {
 /// Parses an `extern "<abi>"` ABI string into `blaze_typeck::Abi`.
 pub fn parse_abi_str(abi: &str) -> Abi {
     match abi {
+        "llvm-intrinsic" => Abi::LlvmIntrinsic,
         "Rust" => Abi::Rust,
         "rust-call" => Abi::RustCall,
         "rust-cold" => Abi::RustCold,
@@ -1524,7 +2157,9 @@ pub fn parse_fn_abi(view: &ZirBodyView<'_>, flags: u32) -> Abi {
 /// Parsed function-level attributes (export/linkage/intrinsic/inline/effects/purity).
 pub struct ParsedFnMeta<'a> {
     pub no_mangle: bool,
-    pub export_name: Option<AString<'a>>,
+    /// Active attribute after cfg_attr selection. Value macros resolve at
+    /// the declaring item's site, not in the call site's namespace.
+    pub symbol: Option<(&'a str, &'a str)>,
     pub is_intrinsic: bool,
     pub is_nounwind: bool,
     pub is_track_caller: bool,
@@ -1535,12 +2170,11 @@ pub struct ParsedFnMeta<'a> {
 
 /// Parses function attributes including purity, ABI, intrinsic, and inline hints.
 pub fn parse_fn_meta<'a>(
-    view: &ZirBodyView<'_>,
+    view: &ZirBodyView<'a>,
     flags: u32,
-    alloc: Alloc<'a>,
 ) -> ParsedFnMeta<'a> {
     let mut no_mangle = false;
-    let mut export_name = None;
+    let mut symbol = None;
     let mut is_intrinsic = false;
     let mut is_nounwind = false;
     let mut is_track_caller = false;
@@ -1563,14 +2197,12 @@ pub fn parse_fn_meta<'a>(
                 continue;
             };
             let args_text = view.text_at(attr.args).ok().unwrap_or("");
-            match path {
+            match path.trim() {
                 "blaze::pure" => type_attrs.0 |= TypeAttrs::PURE,
                 "no_mangle" => no_mangle = true,
                 "export_name" | "link_name" => {
                     let rhs = args_text.trim().trim_start_matches('=').trim();
-                    if let Some(s) = strip_plain_string_quotes(rhs) {
-                        export_name = Some(AString::from_str_in(s, alloc));
-                    }
+                    symbol = Some((path.trim(), rhs));
                 }
                 "rustc_intrinsic" | "rustc_intrinsic_const_stable_indirect" => {
                     is_intrinsic = true;
@@ -1601,7 +2233,7 @@ pub fn parse_fn_meta<'a>(
 
     ParsedFnMeta {
         no_mangle,
-        export_name,
+        symbol,
         is_intrinsic,
         is_nounwind,
         is_track_caller,
@@ -1801,7 +2433,7 @@ pub fn parse_int_literal(raw: &str) -> Option<u128> {
     };
     let mut acc: u128 = 0;
     let mut saw_digit = false;
-    for b in body.bytes() {
+    for (offset, b) in body.bytes().enumerate() {
         if b == b'_' {
             continue;
         }
@@ -1809,7 +2441,12 @@ pub fn parse_int_literal(raw: &str) -> Option<u128> {
             b'0'..=b'9' => u32::from(b - b'0'),
             b'a'..=b'f' if radix == 16 => u32::from(b - b'a') + 10,
             b'A'..=b'F' if radix == 16 => u32::from(b - b'A') + 10,
-            b'i' | b'u' => break,
+            b'i' | b'u' => {
+                if !matches!(parse_prim(&body[offset..]), Some(Prim::Int(_) | Prim::Uint(_))) {
+                    return None;
+                }
+                break;
+            }
             _ => return None,
         };
         if digit >= radix {

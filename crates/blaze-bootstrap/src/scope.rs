@@ -9,7 +9,9 @@ use blaze_expand::{
     PlaceOf, ProcCall, Produced, TokenStream,
 };
 use blaze_id::ItemKey;
-use blaze_own::{AString, Alloc, Bump};
+use blaze_own::{AString, AVec, Alloc, Bump};
+use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_scope::crate_roots::Copied;
 use blaze_scope::resolve::{At, CrateNames, Found, Names, SourceFile, SourceTexts, resolve_crates};
 use blaze_scope::task::{Loc, Serial};
 use blaze_scope::units::{Origin, UnitCrates};
@@ -18,33 +20,83 @@ use blaze_unit_graph::UnitId;
 
 use crate::error::{BootstrapError, fmt_msg};
 
-/// File position of an item or member. An expansion fixes all its calls at the outermost
-/// written call. Member texts are slices of the original outline, so identity distinguishes
-/// two identical declarations without searching the file for their spelling.
-pub(crate) fn body_location(
-    names: &Names<'_>,
-    krate: usize,
+/// Scope files block-local impls and functions in synthetic expansion
+/// fragments. These copy declarations and are not macro invocations.
+struct BlockSource<'a> {
     owner: ItemKey,
-    text: &str,
-) -> Option<(Loc, bool)> {
-    let c = names.krate(krate);
-    let mut place = names.place(owner)?;
-    if place.krate != krate {
-        return None;
-    }
-    if !core::ptr::eq(names.item_text(owner)?.text, text) {
-        let member = names.members(owner)?.iter().find(|m| core::ptr::eq(m.text, text))?;
-        place.item = member.item;
-        if let Some(call) = member.written_by {
-            place.at = At::Expansion(call);
+    text: &'a str,
+    copies: core::cell::OnceCell<Option<AVec<'a, Copied>>>,
+}
+
+pub(crate) struct BodyLocations<'a> {
+    names: &'a Names<'a>,
+    blocks: Map<ItemKey, BlockSource<'a>, FixedState, Alloc<'a>>,
+}
+
+impl<'a> BodyLocations<'a> {
+    pub(crate) fn new(names: &'a Names<'a>) -> Self {
+        Self {
+            names,
+            blocks: Map::new(MapOpts { hasher: FixedState, alloc: names.alloc(), capacity: Some(128) }),
         }
     }
-    match place.at {
-        At::Expansion(call) => Some((c.tables.calls.get(&call)?.loc, true)),
-        At::File(file) => {
-            let item = c.files.get(file as usize)?.outline.items().get(place.item.at())?;
-            Some((Loc { file, offset: item.range.start }, false))
+
+    pub(crate) fn index(&mut self, krate: usize, key: ItemKey, owner: ItemKey, text: &'a str) {
+        let c = self.names.krate(krate);
+        let fragment = blaze_scope::task::key_of(c.key, key, "blocks", "", 0);
+        if c.expansions.get(&fragment).is_some() {
+            self.blocks.insert(fragment, BlockSource { owner, text, copies: core::cell::OnceCell::new() });
         }
+    }
+
+    /// Count an item-relative byte through each copied declaration. Only a
+    /// real expansion fixes the site at the outermost invocation.
+    pub(crate) fn locate(&self, krate: usize, mut owner: ItemKey, mut text: &'a str) -> Option<(Loc, bool)> {
+        let c = self.names.krate(krate);
+        let mut offset = 0u32;
+        for _ in 0..=self.blocks.len() {
+            let mut place = self.names.place(owner)?;
+            if place.krate != krate {
+                return None;
+            }
+            if !core::ptr::eq(self.names.item_text(owner)?.text, text) {
+                let member = self.names.members(owner)?.iter().find(|m| core::ptr::eq(m.text, text))?;
+                place.item = member.item;
+                if let Some(call) = member.written_by {
+                    place.at = At::Expansion(call);
+                }
+            }
+            let At::Expansion(call) = place.at else {
+                let At::File(file) = place.at else { return None };
+                let item = c.files.get(file as usize)?.outline.items().get(place.item.at())?;
+                return Some((Loc { file, offset: item.range.start.checked_add(offset)? }, false));
+            };
+            let Some(parent) = self.blocks.get(&call) else {
+                return Some((c.tables.calls.get(&call)?.loc, true));
+            };
+            let made = c.expansions.get(&call)?.made?;
+            let start = made.outline.items().get(place.item.at())?.range.start;
+            let at = start.checked_add(offset)?;
+            let copies = parent.copies.get_or_init(|| {
+                let alloc = self.names.alloc();
+                let nested = blaze_zir::nested::scan(parent.text, alloc);
+                let mut copies: AVec<'_, Copied> = AVec::new_in(alloc);
+                let rendered = blaze_scope::blocks::module_text(
+                    parent.text, &nested, &mut |copy| copies.push(copy), alloc,
+                );
+                (rendered.as_str() == made.text).then_some(copies)
+            }).as_ref()?;
+            let after = copies.partition_point(|copy| copy.to <= at);
+            let copy = copies.get(after.checked_sub(1)?)?;
+            let delta = at.checked_sub(copy.to)?;
+            if delta >= copy.len {
+                return None;
+            }
+            offset = copy.from.checked_add(delta)?;
+            owner = parent.owner;
+            text = parent.text;
+        }
+        None
     }
 }
 
@@ -67,8 +119,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
         sources: &'s dyn SourceTexts<'a>,
         krate: usize,
         module: ItemKey,
-        text: &'a str,
-        owner: ItemKey,
+        location: Option<(Loc, bool)>,
         alloc: Alloc<'a>,
         missing_place: &'s Cell<Option<PlaceOf>>,
     ) -> Self {
@@ -77,7 +128,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
             krate,
             names: names.krate(krate),
             module,
-            location: body_location(names, krate, owner, text),
+            location,
             shown: core::cell::OnceCell::new(),
             alloc,
             missing_place,

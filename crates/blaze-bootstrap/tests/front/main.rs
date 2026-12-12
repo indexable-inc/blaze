@@ -11,7 +11,10 @@ make_sum!(sum);
 macro_rules! run_add_two {
     () => {{
         use helper::add_two;
-        add_two!(2)
+        fn input() -> i32 {
+            2
+        }
+        add_two!(input())
     }};
 }
 
@@ -35,6 +38,8 @@ fn main() {
     assert!(x == 4);
     assert!(sum() == x);
     assert!(via_import() == x);
+    helper::check_local_lengths_and_defaults();
+    helper::check_projected_field();
     println!("hello");
     println!("{}{}", concat!(stringify!(sum), " = "), format_args!("{}", x));
 }

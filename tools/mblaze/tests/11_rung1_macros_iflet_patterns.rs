@@ -61,6 +61,28 @@ fn classify(x: i64) -> i64 {
 }
 
 fn main() {
+    // The stage-1 scanner uses this shape to recognize a literal prefix.
+    let prefix = true;
+    let outline = false;
+    let brace = false;
+    let stop = if prefix || outline && brace { true } else { false };
+    assert!(stop);
+    let mut entered = false;
+    while !entered || outline && brace {
+        entered = true;
+    }
+    assert!(entered);
+    let guarded = match 1i64 {
+        1 if prefix || outline && brace => true,
+        _ => false,
+    };
+    assert!(guarded);
+    if (prefix || outline) && let Some(n) = Some(3i64) && n > 2 {
+        assert!(n == 3);
+    } else {
+        panic!("lost let-chain binding");
+    }
+
     let c = MyCounter::new(const { 20i64 + 22i64 });
     let s = sum_all!(1i64, 2i64, 3i64, 4i64);
     assert!(s == 10i64);

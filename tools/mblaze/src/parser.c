@@ -1484,14 +1484,24 @@ static MbPat *parse_single_pattern(MbParser *p) {
         while (!p_at(p, MB_TOK_RBRACKET) && !p_at(p, MB_TOK_EOF)) {
             MbPat *sub;
             if (p_eat(p, MB_TOK_DOTDOT)) {
-                has_rest = true;
-                (void)p_eat(p, MB_TOK_COMMA);
-                continue;
+                /* Keep the rest position even without a binding. Elements
+                 * after it are indexed from the end of the scrutinee. */
+                sub = alloc_pat(p, MB_PAT_WILDCARD, sp);
+                sub->has_rest = true;
+            } else {
+                sub = parse_pattern(p);
             }
-            sub = parse_pattern(p);
             if (sub == NULL) {
                 vec_free(&subs);
                 return NULL;
+            }
+            if (mb_pat_is_slice_rest(sub)) {
+                if (has_rest) {
+                    vec_free(&subs);
+                    p_error(p, sub->span, "multiple rest patterns in array or slice");
+                    return NULL;
+                }
+                has_rest = true;
             }
             if (!vec_push(&subs, &sub)) {
                 vec_free(&subs);
@@ -2072,6 +2082,51 @@ typedef struct MbIfChainItem {
     MbExpr *expr;
 } MbIfChainItem;
 
+/* A plain condition uses the expression parser's normal || and && precedence.
+ * Only an && followed by let starts another binding. After a binding, keep
+ * top-level || out of the chain and leave each && to the chain parser. */
+static bool parse_condition(MbParser *p, MbIfChainItem *chain, size_t *len,
+                            bool *has_let, bool allow_struct_lit) {
+    do {
+        MbIfChainItem *item;
+        if (*len == 32u) {
+            p_error(p, p_cur(p)->span, "too many conditions in let chain");
+            return false;
+        }
+        item = &chain[(*len)++];
+        memset(item, 0, sizeof(*item));
+        item->span = p_cur(p)->span;
+        item->is_let = p_eat(p, MB_TOK_KW_LET);
+        if (item->is_let) {
+            *has_let = true;
+            item->pat = parse_pattern(p);
+            if (item->pat == NULL || !p_expect(p, MB_TOK_EQ)) {
+                return false;
+            }
+        }
+        item->expr = parse_expr(p, *has_let ? 5 : 4, allow_struct_lit);
+        if (item->expr == NULL) {
+            return false;
+        }
+        /* Parentheses are erased from the AST. Observe an outer || here,
+         * before folding it, so (a || b) && let ... remains legal. */
+        if (p_at(p, MB_TOK_OROR)) {
+            MbSpan span = p_cur(p)->span;
+            if (!*has_let) {
+                item->expr = parse_expr_rhs(p, item->expr, 3, allow_struct_lit);
+                if (item->expr == NULL) {
+                    return false;
+                }
+            }
+            if (*has_let || p_at(p, MB_TOK_ANDAND)) {
+                p_error(p, span, "parenthesize || in a let chain");
+                return false;
+            }
+        }
+    } while (p_eat(p, MB_TOK_ANDAND));
+    return true;
+}
+
 static MbExpr *parse_if_expr(MbParser *p) {
     MbSpan sp = p_cur(p)->span;
     MbIfChainItem chain[32];
@@ -2085,51 +2140,8 @@ static MbExpr *parse_if_expr(MbParser *p) {
         return NULL;
     }
 
-    for (;;) {
-        MbIfChainItem ci;
-        memset(&ci, 0, sizeof(ci));
-        ci.span = p_cur(p)->span;
-        if (p_eat(p, MB_TOK_KW_LET)) {
-            ci.is_let = true;
-            has_let = true;
-            ci.pat = parse_pattern(p);
-            if (ci.pat == NULL || !p_expect(p, MB_TOK_EQ)) {
-                return NULL;
-            }
-            ci.expr = parse_expr(p, 5, false);
-            if (ci.expr == NULL) {
-                return NULL;
-            }
-        } else {
-            ci.is_let = false;
-            ci.expr = parse_expr(p, 5, false);
-            if (ci.expr == NULL) {
-                return NULL;
-            }
-            /* Fold plain `||` onto boolean condition when not inside a let-chain item */
-            while (!has_let && p_at(p, MB_TOK_OROR)) {
-                MbSpan bsp = p_cur(p)->span;
-                MbExpr *rhs;
-                MbExpr *bin;
-                (void)p_advance(p);
-                rhs = parse_expr(p, 5, false);
-                if (rhs == NULL) { return NULL; }
-                bin = alloc_expr(p, MB_EXPR_BINARY, bsp);
-                bin->bin_op = MB_BIN_OR;
-                bin->lhs = ci.expr;
-                bin->rhs = rhs;
-                ci.expr = bin;
-            }
-        }
-        if (chain_len < 32u) {
-            chain[chain_len] = ci;
-            chain_len += 1u;
-        }
-        if (p_at(p, MB_TOK_ANDAND)) {
-            (void)p_advance(p);
-            continue;
-        }
-        break;
+    if (!parse_condition(p, chain, &chain_len, &has_let, false)) {
+        return NULL;
     }
 
     then_b = parse_block(p);
@@ -2147,19 +2159,9 @@ static MbExpr *parse_if_expr(MbParser *p) {
         }
     }
 
-    /* Fast path: no `let` in chain -> fold into single boolean `&&` condition */
     if (!has_let) {
-        size_t i;
-        MbExpr *cond = chain[0].expr;
-        for (i = 1u; i < chain_len; i += 1u) {
-            MbExpr *bin = alloc_expr(p, MB_EXPR_BINARY, chain[i].span);
-            bin->bin_op = MB_BIN_AND;
-            bin->lhs = cond;
-            bin->rhs = chain[i].expr;
-            cond = bin;
-        }
         e = alloc_expr(p, MB_EXPR_IF, sp);
-        e->cond = cond;
+        e->cond = chain[0].expr;
         e->then_branch = then_b;
         e->else_branch = else_b;
         return e;
@@ -2228,67 +2230,12 @@ static MbExpr *parse_match_expr(MbParser *p) {
             MbIfChainItem gchain[32];
             size_t gchain_len = 0u;
             bool g_has_let = false;
-            for (;;) {
-                MbIfChainItem ci;
-                memset(&ci, 0, sizeof(ci));
-                ci.span = p_cur(p)->span;
-                if (p_eat(p, MB_TOK_KW_LET)) {
-                    ci.is_let = true;
-                    g_has_let = true;
-                    ci.pat = parse_pattern(p);
-                    if (ci.pat == NULL || !p_expect(p, MB_TOK_EQ)) {
-                        vec_free(&arms);
-                        return NULL;
-                    }
-                    ci.expr = parse_expr(p, 5, true);
-                    if (ci.expr == NULL) {
-                        vec_free(&arms);
-                        return NULL;
-                    }
-                } else {
-                    ci.is_let = false;
-                    ci.expr = parse_expr(p, 5, true);
-                    if (ci.expr == NULL) {
-                        vec_free(&arms);
-                        return NULL;
-                    }
-                    while (!g_has_let && p_at(p, MB_TOK_OROR)) {
-                        MbSpan bsp = p_cur(p)->span;
-                        MbExpr *rhs;
-                        MbExpr *bin;
-                        (void)p_advance(p);
-                        rhs = parse_expr(p, 5, true);
-                        if (rhs == NULL) {
-                            vec_free(&arms);
-                            return NULL;
-                        }
-                        bin = alloc_expr(p, MB_EXPR_BINARY, bsp);
-                        bin->bin_op = MB_BIN_OR;
-                        bin->lhs = ci.expr;
-                        bin->rhs = rhs;
-                        ci.expr = bin;
-                    }
-                }
-                if (gchain_len < 32u) {
-                    gchain[gchain_len] = ci;
-                    gchain_len += 1u;
-                }
-                if (p_eat(p, MB_TOK_ANDAND)) {
-                    continue;
-                }
-                break;
+            if (!parse_condition(p, gchain, &gchain_len, &g_has_let, true)) {
+                vec_free(&arms);
+                return NULL;
             }
             if (!g_has_let) {
-                size_t gi;
-                MbExpr *gc = gchain[0].expr;
-                for (gi = 1u; gi < gchain_len; gi += 1u) {
-                    MbExpr *bin = alloc_expr(p, MB_EXPR_BINARY, gchain[gi].span);
-                    bin->bin_op = MB_BIN_AND;
-                    bin->lhs = gc;
-                    bin->rhs = gchain[gi].expr;
-                    gc = bin;
-                }
-                arm.guard = gc;
+                arm.guard = gchain[0].expr;
             } else {
                 size_t gi;
                 MbExpr *gcond = NULL;
@@ -3119,67 +3066,16 @@ static MbExpr *parse_primary(MbParser *p, bool allow_struct_lit) {
         bool has_let = false;
         MbExpr *body;
         (void)p_advance(p);
-        for (;;) {
-            MbIfChainItem ci;
-            memset(&ci, 0, sizeof(ci));
-            ci.span = p_cur(p)->span;
-            if (p_eat(p, MB_TOK_KW_LET)) {
-                ci.is_let = true;
-                has_let = true;
-                ci.pat = parse_pattern(p);
-                if (ci.pat == NULL || !p_expect(p, MB_TOK_EQ)) {
-                    return NULL;
-                }
-                ci.expr = parse_expr(p, 5, false);
-                if (ci.expr == NULL) {
-                    return NULL;
-                }
-            } else {
-                ci.is_let = false;
-                ci.expr = parse_expr(p, 5, false);
-                if (ci.expr == NULL) {
-                    return NULL;
-                }
-                while (!has_let && p_at(p, MB_TOK_OROR)) {
-                    MbSpan bsp = p_cur(p)->span;
-                    MbExpr *rhs;
-                    MbExpr *bin;
-                    (void)p_advance(p);
-                    rhs = parse_expr(p, 5, false);
-                    if (rhs == NULL) { return NULL; }
-                    bin = alloc_expr(p, MB_EXPR_BINARY, bsp);
-                    bin->bin_op = MB_BIN_OR;
-                    bin->lhs = ci.expr;
-                    bin->rhs = rhs;
-                    ci.expr = bin;
-                }
-            }
-            if (chain_len < 32u) {
-                chain[chain_len] = ci;
-                chain_len += 1u;
-            }
-            if (p_eat(p, MB_TOK_ANDAND)) {
-                continue;
-            }
-            break;
+        if (!parse_condition(p, chain, &chain_len, &has_let, false)) {
+            return NULL;
         }
         body = parse_block(p);
         if (body == NULL) {
             return NULL;
         }
         if (!has_let) {
-            size_t i;
-            MbExpr *cond = chain[0].expr;
-            MbExpr *e;
-            for (i = 1u; i < chain_len; i += 1u) {
-                MbExpr *bin = alloc_expr(p, MB_EXPR_BINARY, chain[i].span);
-                bin->bin_op = MB_BIN_AND;
-                bin->lhs = cond;
-                bin->rhs = chain[i].expr;
-                cond = bin;
-            }
-            e = alloc_expr(p, MB_EXPR_WHILE, sp);
-            e->cond = cond;
+            MbExpr *e = alloc_expr(p, MB_EXPR_WHILE, sp);
+            e->cond = chain[0].expr;
             e->then_branch = body;
             return e;
         }
@@ -3802,6 +3698,9 @@ static MbExpr *parse_expr_rhs(MbParser *p, MbExpr *lhs, int min_prec, bool allow
             MbBinOp op = MB_BIN_ADD;
             bool right_assoc = false;
             int prec = binop_info(p_cur(p)->kind, &op, &right_assoc);
+            if (op == MB_BIN_AND && p_peek(p, 1u)->kind == MB_TOK_KW_LET) {
+                break;
+            }
             if (prec == 0 || prec < min_prec) {
                 break;
             }
@@ -4362,8 +4261,8 @@ static MbItem *parse_enum(MbParser *p, bool is_pub) {
         }
         if (p_eat(p, MB_TOK_EQ)) {
             /* Explicit discriminant: `Variant = 0` or `Variant { f: u8 } = 1` */
-            MbExpr *disc = parse_expr(p, 1, true);
-            if (disc == NULL) {
+            vd.discriminant = parse_expr(p, 1, true);
+            if (vd.discriminant == NULL) {
                 vec_free(&variants);
                 return NULL;
             }

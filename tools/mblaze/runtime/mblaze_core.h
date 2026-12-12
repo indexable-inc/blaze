@@ -3373,6 +3373,15 @@ static inline void mb_slice_sort_unstable(void *ptr,
     }
 }
 
+static inline int mb_cmp_byte_arrays(const void *a, const void *b, void *ctx) {
+    return memcmp(a, b, *(const size_t *)ctx);
+}
+
+/* Equal [u8; N] values have identical storage, so this also implements stable sort. */
+static inline void mb_slice_sort_byte_arrays(void *ptr, size_t count, size_t width) {
+    mb_slice_sort_unstable(ptr, count, width, mb_cmp_byte_arrays, &width);
+}
+
 /*
  * Deterministic stable bottom-up merge sort with insertion-sort base runs (size 16).
  * Preserves relative order of equal elements (cmp == 0), O(n log n) worst case.
