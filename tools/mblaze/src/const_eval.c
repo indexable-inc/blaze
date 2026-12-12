@@ -2163,7 +2163,7 @@ static bool compute_struct_layout(
     MbTypeLayout *out_layout
 ) {
     uint64_t offset = 0u;
-    uint64_t max_align = 1u;
+    uint64_t max_align = st->repr_align != 0u ? st->repr_align : 1u;
     uint64_t total_size = 0u;
     MbLayoutField *fields = NULL;
     size_t i;
@@ -2291,9 +2291,8 @@ static bool compute_enum_layout(
     out_layout->fields = NULL;
     out_layout->field_count = 0u;
     if (!has_payload) {
-        /* C-style unit enum discriminant (int32_t / C enum) */
-        out_layout->size = 4u;
-        out_layout->align = 4u;
+        out_layout->size = en->repr_tag_bytes != 0u ? en->repr_tag_bytes : 4u;
+        out_layout->align = out_layout->size;
         return true;
     }
     {
@@ -4475,6 +4474,13 @@ static bool eval_builtin_method(
         return true;
     }
     if (cval_is_int(recv)) {
+        if (mb_str_eq_cstr(method, "next_multiple_of") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
+            MbConstVal rem, delta;
+            if (!eval_int_binop(env, MB_BIN_REM, *recv, args[0], false, span, &rem)) { return false; }
+            if (rem.v.u64 == 0u) { *out = *recv; return true; }
+            return eval_int_binop(env, MB_BIN_SUB, args[0], rem, false, span, &delta) &&
+                   eval_int_binop(env, MB_BIN_ADD, *recv, delta, false, span, out);
+        }
         if (mb_str_eq_cstr(method, "div_ceil") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
             MbConstVal lhs = *recv;
             MbConstVal rhs = args[0];
@@ -4596,23 +4602,6 @@ static bool eval_builtin_method(
             unsigned bits = prim_bit_width(recv->int_prim, env->ptr_size);
             uint64_t raw = (recv->kind == MB_CVAL_U64) ? recv->v.u64 : (uint64_t)recv->v.i64;
             *out = mb_cval_u64((uint64_t)trailing_zeros_u64(raw & u64_mask_bits(bits), bits), MB_PRIM_U32);
-            return true;
-        }
-        if (mb_str_eq_cstr(method, "div_ceil") && arg_count == 1u && recv->kind == MB_CVAL_U64) {
-            MbConstVal rhs = args[0];
-            MbConstVal lhs = *recv;
-            uint64_t q;
-            uint64_t r;
-            if (!unify_int_operands(env, &lhs, &rhs, span)) {
-                return false;
-            }
-            if (rhs.v.u64 == 0u) {
-                ce_set_err(env, MB_CERR_DIV_BY_ZERO, span, "div_ceil by zero");
-                return false;
-            }
-            q = lhs.v.u64 / rhs.v.u64;
-            r = lhs.v.u64 % rhs.v.u64;
-            *out = mb_cval_u64(q + ((r != 0u) ? 1u : 0u), lhs.int_prim);
             return true;
         }
         if ((mb_str_eq_cstr(method, "min") || mb_str_eq_cstr(method, "max")) && arg_count == 1u) {
@@ -6154,16 +6143,18 @@ static bool eval_expr_flow(
                                          expr->resolved_variant_idx, eval_args, expr->arg_count);
                 return true;
             }
-            if (env->resolved_program != NULL && expr->rt_method == MB_RT_NONE && expr->resolved_struct_idx >= 0 &&
+            if (env->resolved_program != NULL &&
+                (expr->rt_method == MB_RT_NONE || expr->rt_method == MB_RT_CELL_NEW) &&
+                expr->resolved_struct_idx >= 0 &&
                 (size_t)expr->resolved_struct_idx < env->resolved_program->struct_count) {
                 const MbItem *st = env->resolved_program->structs[expr->resolved_struct_idx];
-                if (st->is_tuple_struct && st->field_count == expr->arg_count) {
+                if ((st->is_tuple_struct || expr->rt_method == MB_RT_CELL_NEW) && st->field_count == expr->arg_count) {
                     MbConstField *fields = mb_arena_alloc_array(env->arena, expr->arg_count,
                                                                sizeof(*fields), 8u);
                     for (i = 0u; i < expr->arg_count; i += 1u) {
                         fields[i] = (MbConstField){ st->fields[i].name, &eval_args[i] };
                     }
-                    *out = mb_cval_struct(env->arena, st->name, fields, expr->arg_count, true);
+                    *out = mb_cval_struct(env->arena, st->name, fields, expr->arg_count, st->is_tuple_struct);
                     return true;
                 }
             }

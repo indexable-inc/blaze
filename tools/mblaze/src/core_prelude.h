@@ -321,7 +321,7 @@ typedef struct MbCoreTraitInfo {
     const char *primary_methods[MB_CORE_MAX_TRAIT_METHODS];
 } MbCoreTraitInfo;
 
-const char *mb_std_host_source(void);
+extern const char *const mb_std_host_source[];
 const char *mb_core_hash_source(void);
 const char *mb_core_allocator_source(void);
 const char *mb_core_cell_source(void);

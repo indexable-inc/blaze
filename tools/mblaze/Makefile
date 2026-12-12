@@ -122,3 +122,43 @@ test-abi-contract: mblaze
 	$(CC) $(STAGE1_CFLAGS) -I src src/hop_chain.c tests/test_hop_chain.c -o "$(OUT)_receipt_test"
 	"$(abspath $(OUT))_receipt_test"
 	rm -f "$(OUT)_contract_test" "$(OUT)_receipt_test"
+
+.PHONY: test-host
+test-host:
+	@set -eu; cd ../..; \
+	for fixture in 64_exit_code 65_host; do \
+	    prefix="$(abspath $(OUT))_$$fixture"; \
+	    timeout 30 "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
+	    timeout 30 $(CC) $(CFLAGS) $(SANFLAGS) -I tools/mblaze/runtime "$$prefix.c" \
+	        tools/mblaze/runtime/mblaze_std_shim.c -o "$$prefix"; \
+	    expected=0; if test "$$fixture" = 64_exit_code; then expected=17; fi; \
+	    actual=0; timeout 30 "$$prefix" || actual=$$?; \
+	    test "$$actual" -eq "$$expected" || { echo "$$fixture exited $$actual, expected $$expected" >&2; exit 1; }; \
+	    rm -f "$$prefix.c" "$$prefix"; \
+	done
+
+# Reproduce a subset of the Stage-1 driver plan without rebuilding Stage 0.
+# Keep the workspace root fixed so dependency features match the full link.
+STAGE1_UNITS ?= parser blaze_air main
+.PHONY: test-stage1-units $(addprefix stage1-unit-,$(STAGE1_UNITS))
+test-stage1-units: $(addprefix stage1-unit-,$(STAGE1_UNITS))
+$(addprefix stage1-unit-,$(STAGE1_UNITS)): stage1-unit-%:
+	@set -eu; cd ../..; \
+	prefix="$(abspath $(OUT))_stage1_$*"; \
+	case "$*" in \
+	    main) set -- --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs ;; \
+	    blaze_sys) set -- --lib --crate-name blaze_sys tools/mblaze/runtime/blaze_sys_c99.rs ;; \
+	    *) set -- --lib --workspace crates/blaze-bootstrap --workspace-pkg "$*" ;; \
+	esac; \
+	printf 'Emitting %s\n' "$*"; \
+	timeout 240 "$(abspath $(OUT))" --max-errors 20 "$$@" -o "$$prefix.c"; \
+	timeout 900 $(CC) -std=c99 -O2 -Werror -Itools/mblaze/runtime -c "$$prefix.c" -o "$$prefix.o"; \
+	printf 'PASS %s.o\n' "$$prefix"
+
+# The main translation unit embeds its Rust dependencies. Use the two host
+# shims for quick runtime probes, then verify the complete link separately.
+STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
+.PHONY: stage1-debug-link
+stage1-debug-link:
+	timeout 300 $(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
+		runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"

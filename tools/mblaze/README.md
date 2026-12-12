@@ -51,6 +51,14 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
 /tmp/verify_chain
 ```
 
+## Host CLI checks
+
+Run `make -j2 -C tools/mblaze test-host CC=clang OUT=/tmp/mblaze` against a built
+compiler to check native exit statuses, path operations, file reads and map lookups.
+Programs using the host prelude link `runtime/mblaze_std_shim.c`. The generated
+entry point forwards argv and unwraps `std::process::ExitCode` into the process status.
+
+
 ## Bootstrap receipts
 
 Use `mb_verify_bootstrap_receipt` to check an mblaze receipt. It validates the
@@ -174,7 +182,8 @@ compiler at `OUT` and leaves `<OUT>_<crate>.c` and `<OUT>_<crate>.o` for inspect
   `crate::` roots, `pub use` re-exports, `use Enum::*;` glob variant imports, order-independent
   sibling-module macro tree prescanning (`mb_prescan_mod_tree`), `use Macro_ as Macro;` aliases
   (`T![#]`, `$crate`), and cross-crate `#[macro_export] macro_rules!` expansion; portable
-  deterministic `#[cfg(...)]` / `cfg!(...)` evaluator (`target_arch="c99"`, `target_os="linux"`,
+  host `#[cfg(...)]` / `cfg!(...)` evaluator (modules importing `core::arch` or `std::arch`
+  use `target_arch="c99"` to select portable implementations,
   `debug_assertions=false`, no-op `debug_assert*!`); built-in `offset_of!`, `matches!`, `assert!`,
   `assert_eq!`, `assert_ne!`, `panic!`, `unreachable!`, `todo!`, `unimplemented!`, `format!`,
   `vec!`, `write!`, `writeln!`, `stringify!`, `thread_local!`, `cfg_if!`.
@@ -192,3 +201,25 @@ compiler at `OUT` and leaves `<OUT>_<crate>.c` and `<OUT>_<crate>.o` for inspect
   `or_else`/`unwrap_or_default`/`is_some_and`/`is_none_or`), `Iterator` (`map`/`find`/`all`/
   `position`/`rposition`/`eq`/`from_fn`), `memchr`, and C99 `core` prelude (`runtime/mblaze_core.h`
   + `runtime/mblaze_rt.h`).
+
+### Check individual Stage-1 objects
+
+With an existing compiler, run the same workspace selection and C99 optimization
+as the link driver. This target promotes Clang warnings to errors and keeps each
+generated C file and object beside the compiler. Use library names from
+`--workspace crates/blaze-bootstrap --print-graph` or `main` for the executable.
+
+```sh
+timeout 1800 make -C tools/mblaze -j2 test-stage1-units CC=clang OUT=/tmp/mblaze_stage1 STAGE1_UNITS="parser blaze_air main"
+```
+
+For a runtime probe after editing generated C, relink the self-contained main
+unit with both runtime shims. This leaves the full bootstrap build intact.
+
+```sh
+timeout 320 make -C tools/mblaze -j2 stage1-debug-link CC=clang OUT=/tmp/mblaze_stage1 STAGE1_MAIN_C="$stage1/obj/blaze_bootstrap_bin.c"
+timeout 10 /tmp/mblaze_stage1_stage1_debug --help
+```
+
+Use the full `bootstrap --stage1 --jobs 2` build for verification. The debug
+link omits the library object collision audit and uses unoptimized C.

@@ -70,6 +70,65 @@ static inline MbString MbString__from_str(MbStrSlice src) {
     return result;
 }
 
+static inline MbString mb_fmt_location(MbLocation loc) {
+    char tail[32];
+    int n = snprintf(tail, sizeof(tail), ":%u:%u", (unsigned)loc.line, (unsigned)loc.column);
+    if (n < 0 || (size_t)n >= sizeof(tail)) { mblaze_panic("formatting Location failed"); }
+    MbString out = MbString__from_str((MbStrSlice){loc.file, loc.file_len});
+    MbString__append(&out, tail, (size_t)n);
+    return out;
+}
+
+static inline MbString mb_fmt_utf8_error(MbUtf8Error err) {
+    char buf[112];
+    int n = err.error_len == 0u
+        ? snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: None }", err.valid_up_to)
+        : snprintf(buf, sizeof(buf), "Utf8Error { valid_up_to: %zu, error_len: Some(%zu) }", err.valid_up_to, err.error_len);
+    if (n < 0 || (size_t)n >= sizeof(buf)) { mblaze_panic("formatting Utf8Error failed"); }
+    return MbString__from_str((MbStrSlice){buf, (size_t)n});
+}
+
+/* Width is measured in Unicode scalars, not bytes. The argument owns its
+ * buffer until the last borrowed piece has been written. */
+static inline void mb_fmt_pad(MbString *text, size_t width, bool left, bool zero) {
+    size_t chars = 0u;
+    for (size_t i = 0u; i < text->len && chars < width; ++i) {
+        if (!mb_utf8_is_cont((uint8_t)text->ptr[i])) { ++chars; }
+    }
+    if (chars >= width) { return; }
+    size_t padding = width - chars;
+    if (padding > SIZE_MAX - text->len) { mblaze_panic("format width overflow"); }
+    size_t len = text->len + padding;
+    if (len > text->cap) {
+        char *bytes = (char *)realloc(text->ptr, len);
+        if (bytes == NULL) { mblaze_panic("format padding allocation failed"); }
+        text->ptr = bytes;
+        text->cap = len;
+    }
+    size_t offset = left ? text->len : 0u;
+    if (zero) { offset = text->len != 0u && text->ptr[0] == '-' ? 1u : 0u; }
+    if (zero && text->len >= 2u && text->ptr[0] == '0' && text->ptr[1] == 'x') { offset = 2u; }
+    memmove(text->ptr + offset + padding, text->ptr + offset, text->len - offset);
+    memset(text->ptr + offset, zero ? '0' : ' ', padding);
+    text->len = len;
+}
+
+static inline void mb_fmt_hex_prefix(MbString *text) {
+    MbString__append(text, "0x", 2u);
+    memmove(text->ptr + 2u, text->ptr, text->len - 2u);
+    memcpy(text->ptr, "0x", 2u);
+}
+
+static inline MbString mb_fmt_precision(double value, unsigned precision) {
+    int n = snprintf(NULL, 0u, "%.*f", (int)precision, value);
+    if (n < 0) { mblaze_panic("formatting float failed"); }
+    char *buf = (char *)malloc((size_t)n + 1u);
+    if (buf == NULL || snprintf(buf, (size_t)n + 1u, "%.*f", (int)precision, value) != n) {
+        mblaze_panic("formatting float failed");
+    }
+    return (MbString){buf, (size_t)n, (size_t)n + 1u};
+}
+
 static inline bool mb_fmt_args_is_literal(MbFmtArguments args) {
     return args.piece_count == 0u;
 }
@@ -91,6 +150,10 @@ static inline bool mb_fmt_write_args(MbFmtSink write, void *ctx, MbFmtArguments 
         }
     }
     return true;
+}
+
+static inline bool mb_fmt_formatter_sink(void *ctx, const char *ptr, size_t len) {
+    return mb_fmt_write_cstr((MbFmtFormatter *)ctx, ptr, len);
 }
 
 static inline bool mb_fmt_string_sink(void *ctx, const char *ptr, size_t len) {
@@ -354,6 +417,7 @@ typedef struct MbStrSplitChars {
     bool reverse;
     bool inclusive;
     bool finished;
+    bool (*predicate)(uint32_t);
 } MbStrSplitChars;
 
 static inline bool mb_str_split_chars_next(MbStrSplitChars *iter, MbStrSlice *out) {
@@ -368,7 +432,7 @@ static inline bool mb_str_split_chars_next(MbStrSplitChars *iter, MbStrSlice *ou
             iter->finished = true;
             return true;
         }
-        if (!mb_char_matches(ch, NULL, iter->set, iter->count)) { continue; }
+        if (!mb_char_matches(ch, iter->predicate, iter->set, iter->count)) { continue; }
         if (iter->reverse) {
             *out = (MbStrSlice){ iter->text.ptr + before.len, iter->text.len - before.len };
         } else {
@@ -404,6 +468,12 @@ typedef struct MbSliceConst_i128 { const MbI128 *ptr; size_t len; } MbSliceConst
 
 typedef struct MbSlice_isize { ptrdiff_t *ptr; size_t len; } MbSlice_isize;
 typedef struct MbSliceConst_isize { const ptrdiff_t *ptr; size_t len; } MbSliceConst_isize;
+
+typedef struct MbSlice_f32 { float *ptr; size_t len; } MbSlice_f32;
+typedef struct MbSliceConst_f32 { const float *ptr; size_t len; } MbSliceConst_f32;
+
+typedef struct MbSlice_f64 { double *ptr; size_t len; } MbSlice_f64;
+typedef struct MbSliceConst_f64 { const double *ptr; size_t len; } MbSliceConst_f64;
 
 typedef struct MbSlice_str { MbStrSlice *ptr; size_t len; } MbSlice_str;
 typedef struct MbSliceConst_str { const MbStrSlice *ptr; size_t len; } MbSliceConst_str;
