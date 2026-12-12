@@ -946,6 +946,9 @@ typedef struct CompilerInfo {
     char version_line[256];
     CompilerFamily family;
     bool available;
+#ifdef _WIN32
+    bool clang_msvc_target;
+#endif
 } CompilerInfo;
 
 static const char *compiler_family_name(CompilerFamily fam) {
@@ -1047,6 +1050,9 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     out->available = true;
     if (contains_ci(out->version_line, "clang")) {
         out->family = CC_FAMILY_CLANG;
+#ifdef _WIN32
+        out->clang_msvc_target = contains_ci(cap, "windows-msvc");
+#endif
     } else if (contains_ci(out->version_line, "tinycc") || contains_ci(out->version_line, "tcc")) {
         out->family = CC_FAMILY_TCC;
     } else if (contains_ci(out->version_line, "gcc") ||
@@ -1229,7 +1235,12 @@ static bool cc_compile_logged(
             argv[argc++] = sources[i];
         }
 #ifdef _WIN32
-        if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
+        if (!compile_only && cc->clang_msvc_target) {
+            if (argc + 5u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "-Wl,/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            argv[argc++] = "-Wl,/DEFAULTLIB:bcrypt.lib";
+            argv[argc++] = "-Wl,/DEFAULTLIB:synchronization.lib";
+        } else if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
             if (argc + 5u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = "-Wl,--stack," BOOTSTRAP_WINDOWS_STACK_RESERVE;
             /* GNU-style linkers need the Windows bridge's imports after the objects. */
