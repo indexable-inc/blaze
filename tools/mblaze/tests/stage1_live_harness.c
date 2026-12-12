@@ -637,6 +637,9 @@ typedef struct SpinWait {
 } SpinWait;
 SpinWait blaze_spin__SpinWait__new(void);
 bool blaze_spin__SpinWait__spin(SpinWait *self);
+#if defined(_WIN32)
+void blaze_spin__mb_fn_busy(MbDuration duration);
+#endif
 
 static void run_spin(void) {
     SpinWait spin = blaze_spin__SpinWait__new();
@@ -644,6 +647,20 @@ static void run_spin(void) {
         CHECK(blaze_spin__SpinWait__spin(&spin) && spin.round == round);
     }
     CHECK(!blaze_spin__SpinWait__spin(&spin) && spin.round == 16u);
+#if defined(_WIN32)
+    int64_t ticks;
+    int64_t frequency;
+    uint32_t error = mb_sys_qpc_sample(&ticks, &frequency);
+    CHECK(error == 0u);
+    if (error == 0u) {
+        CHECK(ticks >= 0 && frequency > 0);
+        const uint64_t delay = UINT64_C(1000000);
+        uint64_t start = mb_sys_mono_ns();
+        blaze_spin__mb_fn_busy(MbDuration__from_nanos(delay));
+        uint64_t end = mb_sys_mono_ns();
+        CHECK(end >= start && end - start >= delay);
+    }
+#endif
 }
 #endif
 

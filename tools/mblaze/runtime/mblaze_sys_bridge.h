@@ -158,6 +158,10 @@ void mb_sys_dir_list_free(MbSysDirList *list);
  * ------------------------------------------------------------------------- */
 
 uint64_t mb_sys_mono_ns(void);
+#if defined(_WIN32)
+/* A Win32 error code, or zero with nonnegative ticks and positive frequency. */
+uint32_t mb_sys_qpc_sample(int64_t *ticks_out, int64_t *frequency_out);
+#endif
 uint64_t mb_sys_wall_ns(void);
 bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out);
 
