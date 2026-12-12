@@ -73,14 +73,67 @@ struct Entry {
 /// The pool of a record, and so the body's placed length. A function of the record alone.
 pub struct Pool<A: Allocator> {
     entries: blaze_own::Vec<Entry, A>,
+    /// Indexed by fixup ordinal. Direct and slot references need no entry, so a
+    /// trailing run of those (including a wholly pool-free record) costs nothing.
+    indices: blaze_own::Vec<usize, A>,
     /// The body's length, placed: its code, then the pool.
     pub len: u64,
 }
 
-impl<A: Allocator> Pool<A> {
-    fn entry(&self, through: Through, to: To) -> Option<u64> {
-        self.entries.iter().find(|it| it.through == through && it.to == to).map(|it| it.at)
+const NO_ENTRY: usize = usize::MAX;
+
+/// Linear probing in a temporary, at most half-full table of entry ordinals.
+/// Fibonacci hashing takes the high bits so adjacent place numbers spread out.
+fn bucket(entries: &[Entry], slots: &[usize], through: Through, to: To) -> usize {
+    let target = match to {
+        To::Own => 0,
+        To::Place(n) => 1 + 2 * u64::from(n),
+        To::Data(n) => 2 + 2 * u64::from(n),
+    };
+    let key = (target << 2) | through as u64;
+    let hash = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mut slot = (hash >> (64 - slots.len().trailing_zeros())) as usize;
+    while let Some(entry) = entries.get(slots[slot]) {
+        if (entry.through, entry.to) == (through, to) {
+            break;
+        }
+        slot = (slot + 1) & (slots.len() - 1);
     }
+    slot
+}
+
+/// Append only on first use. The index never determines layout and dies before placement.
+#[inline]
+fn intern<A: Allocator>(
+    entries: &mut blaze_own::Vec<Entry, A>,
+    slots: &mut blaze_own::Vec<usize, A>,
+    entry: Entry,
+) -> usize {
+    const TINY: usize = 8;
+    let next = entries.len();
+    if next <= TINY {
+        if let Some(i) = entries.iter().position(|e| (e.through, e.to) == (entry.through, entry.to)) {
+            return i;
+        }
+        if next < TINY {
+            entries.push(entry);
+            return next;
+        }
+    }
+    if next == slots.len() / 2 || slots.is_empty() {
+        slots.clear();
+        slots.resize(next * 4, NO_ENTRY);
+        for (i, e) in entries.iter().enumerate() {
+            let slot = bucket(entries, slots, e.through, e.to);
+            slots[slot] = i;
+        }
+    }
+    let slot = bucket(entries, slots, entry.through, entry.to);
+    if slots[slot] == NO_ENTRY {
+        slots[slot] = next;
+        entries.push(entry);
+    }
+    slots[slot]
 }
 
 /// Lays out the pool of `record`, a function's: one entry for each distinct thing a fixup
@@ -90,11 +143,16 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
         return Err(PlaceError { at: None, what: "a static's record placed as code", value: 0 });
     }
     // Which places are functions, read once: a list in a record is read item by item.
-    // clone: the allocator's handle, for a second list of the same lifetime
+    // clone: allocator handles for the scratch index and both retained columns.
     let mut functions = blaze_own::Vec::with_capacity_in(record.places.len(), alloc.clone());
     functions.extend(record.places.iter().map(|it| it == Place::Function));
-    let mut pool = Pool { entries: blaze_own::Vec::new_in(alloc), len: record.size.next_multiple_of(8) };
-    for fixup in record.fixups.iter() {
+    let mut slots = blaze_own::Vec::new_in(alloc.clone());
+    let mut pool = Pool {
+        entries: blaze_own::Vec::new_in(alloc.clone()),
+        indices: blaze_own::Vec::new_in(alloc),
+        len: record.size.next_multiple_of(8),
+    };
+    for (ordinal, fixup) in record.fixups.iter().enumerate() {
         let through = fixup.kind.through();
         let function = match fixup.to {
             To::Place(place) => functions.get(place as usize).copied().unwrap_or(false),
@@ -108,10 +166,14 @@ pub fn pool<A: Allocator + Clone>(record: &Record<'_>, alloc: A) -> Result<Pool<
             Through::Tlv => 32,
             Through::TlsDesc => 16,
         };
-        if pool.entry(through, fixup.to).is_none() {
-            pool.entries.push(Entry { through, to: fixup.to, at: pool.len });
+        let entry = Entry { through, to: fixup.to, at: pool.len };
+        let next = pool.entries.len();
+        let index = intern(&mut pool.entries, &mut slots, entry);
+        if index == next {
             pool.len += bytes;
         }
+        pool.indices.resize(ordinal, NO_ENTRY);
+        pool.indices.push(index);
     }
     Ok(pool)
 }
@@ -258,54 +320,50 @@ pub fn place<A: Allocator, O: Bytes>(
     out.clear();
     out.extend_from_slice(record.bytes);
     out.resize(pool.len as usize, 0);
-    // The pool first: a fixup's field then names an entry that is already whole.
-    for fixup in record.fixups.iter() {
+    // Entries occur in first-use order. Only the first fixup for each cell
+    // initializes it, and every use reads its ordinal without a key search.
+    let mut initialized = 0;
+    for (ordinal, fixup) in record.fixups.iter().enumerate() {
+        let index = pool.indices.get(ordinal).copied().unwrap_or(NO_ENTRY);
         let through = fixup.kind.through();
-        let Some(entry) = pool.entry(through, fixup.to) else { continue };
-        let words: [u64; 3] = match through {
-            Through::Direct => continue,
-            Through::Got => [address(&fixup, fixup.to, at, bounds, data)?, 0, 0],
-            Through::Tlv | Through::TlsDesc => {
-                let (thunk, arg) = thread_local(&fixup, bounds)?;
-                [thunk, arg, 0]
+        let target = if let Some(entry) = pool.entries.get(index) {
+            if (entry.through, entry.to) != (through, fixup.to) {
+                return Err(refuse(&fixup, "does not match the pool entry", entry.at));
             }
-        };
-        let mut put = |offset: u64, word: u64| {
-            let offset = offset as usize;
-            out[offset..offset + 8].copy_from_slice(&word.to_le_bytes());
-        };
-        match through {
-            Through::Direct => {}
-            Through::Got => put(entry, words[0]),
-            // The cell, which holds the address of the descriptor after it.
-            Through::Tlv => {
-                put(entry, at + entry + 8);
-                put(entry + 8, words[0]);
-                put(entry + 16, words[1]);
-                put(entry + 24, 0);
-            }
-            Through::TlsDesc => {
-                put(entry, words[0]);
-                put(entry + 8, words[1]);
-            }
-        }
-    }
-    for fixup in record.fixups.iter() {
-        let through = fixup.kind.through();
-        let target = match (through, pool.entry(through, fixup.to)) {
-            (Through::Direct, _) => address(&fixup, fixup.to, at, bounds, data)?,
-            (_, Some(entry)) => at + entry,
-            // Through the GOT with no pool entry: a function's slot word.
-            (_, None) => match fixup.to {
-                To::Place(place) => match bounds.get(place as usize) {
-                    Some(Bound::Function { word, .. }) => *word,
-                    _ => {
-                        let what = "goes through a word and the pool has none for it";
-                        return Err(refuse(&fixup, what, u64::from(place)));
+            if index == initialized {
+                let offset = entry.at as usize;
+                let mut put = |delta: usize, word: u64| {
+                    out[offset + delta..offset + delta + 8].copy_from_slice(&word.to_le_bytes());
+                };
+                match through {
+                    Through::Direct => return Err(refuse(&fixup, "unexpected pool entry", entry.at)),
+                    Through::Got => put(0, address(&fixup, fixup.to, at, bounds, data)?),
+                    Through::Tlv | Through::TlsDesc => {
+                        let (thunk, arg) = thread_local(&fixup, bounds)?;
+                        let descriptor = if through == Through::Tlv {
+                            put(0, at + entry.at + 8);
+                            // The descriptor's third word is already zero from resize.
+                            8
+                        } else {
+                            0
+                        };
+                        put(descriptor, thunk);
+                        put(descriptor + 8, arg);
                     }
-                },
-                _ => return Err(refuse(&fixup, "goes through a word and the pool has none", 0)),
-            },
+                }
+                initialized += 1;
+            }
+            at + entry.at
+        } else if through == Through::Direct {
+            address(&fixup, fixup.to, at, bounds, data)?
+        } else if let (Through::Got, To::Place(place)) = (through, fixup.to) {
+            let Some(Bound::Function { word, .. }) = bounds.get(place as usize) else {
+                let what = "goes through a word and the pool has none for it";
+                return Err(refuse(&fixup, what, u64::from(place)));
+            };
+            *word
+        } else {
+            return Err(refuse(&fixup, "goes through a word and the pool has none", 0));
         };
         let field = &mut out[fixup.at as usize..];
         let value = target.wrapping_add(fixup.addend as u64);
@@ -439,4 +497,86 @@ fn patch(arch: Arch, fixup: &Fixup, field: &mut [u8], value: u64, p: u64) -> Res
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::List;
+
+    #[test]
+    fn promotion_preserves_both_parts_of_the_key() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut entries = blaze_own::Vec::new_in(alloc);
+        let mut slots = blaze_own::Vec::new_in(alloc);
+        let keys = [
+            (Through::Got, To::Own),
+            (Through::Got, To::Place(0)),
+            (Through::Got, To::Data(0)),
+            (Through::Tlv, To::Place(1)),
+            (Through::TlsDesc, To::Place(1)),
+            (Through::Got, To::Data(1)),
+            (Through::Got, To::Data(2)),
+            (Through::Got, To::Data(3)),
+            (Through::Got, To::Data(4)),
+        ];
+        for n in [8, 9] {
+            for (i, &(through, to)) in keys[..n].iter().enumerate() {
+                let entry = Entry { through, to, at: entries.len() as u64 };
+                assert_eq!(intern(&mut entries, &mut slots, entry), i);
+                assert_eq!(intern(&mut entries, &mut slots, entry), i);
+            }
+            assert_eq!(slots.is_empty(), n == 8);
+            assert_eq!(entries.len(), n);
+        }
+        for (i, &(through, to)) in keys.iter().enumerate() {
+            assert_eq!(slots[bucket(&entries, &slots, through, to)], i);
+        }
+    }
+
+    #[test]
+    fn large_pool_reuses_first_use_indices_across_growth_and_reverse_references() {
+        const N: usize = 257;
+        let bytes = [0; N * 8];
+        let places = [Place::Static; N];
+        let target = |i: usize| (i * 73 + 19) % N;
+        let mut fixups = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+        for (ordinal, i) in (0..N).chain((0..N).rev()).enumerate() {
+            fixups.push(Fixup {
+                at: (ordinal * 4) as u32,
+                kind: Kind::GotPcRel32,
+                to: To::Place(target(i) as u32),
+                addend: -4,
+            });
+        }
+        let record = Record {
+            arch: Arch::X86_64,
+            what: What::Code,
+            align: 8,
+            size: bytes.len() as u64,
+            bytes: &bytes,
+            fixups: List::of(&fixups),
+            places: List::of(&places),
+            data: List::of(&[]),
+            unwind: None,
+            name: "large_pool",
+        };
+        let layout = pool(&record, blaze_own::testing::heap().alloc()).expect("layout");
+        assert_eq!(layout.entries.len(), N);
+        assert_eq!(layout.len, (N * 16) as u64);
+        let bounds: [Bound; N] = core::array::from_fn(|i| Bound::At(0x1000 + i as u64));
+        let mut out = blaze_own::Vec::<u8, _>::new_in(blaze_own::testing::heap().alloc());
+        place(&record, &layout, 0x8000, &bounds, &[], &mut out).expect("placement");
+        for i in 0..N {
+            let cell = bytes.len() + i * 8;
+            assert_eq!(layout.entries[i].to, To::Place(target(i) as u32));
+            assert_eq!(layout.entries[i].at, cell as u64);
+            assert_eq!(out[cell..cell + 8], (0x1000 + target(i) as u64).to_le_bytes());
+            for ordinal in [i, 2 * N - 1 - i] {
+                assert_eq!(layout.indices[ordinal], i);
+                let field = 4 * ordinal;
+                assert_eq!(field + 4 + read32(&out[field..]) as usize, cell);
+            }
+        }
+    }
 }

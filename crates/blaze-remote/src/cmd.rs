@@ -749,7 +749,7 @@ pub fn doctor<'a>(root: &'a Path, env: Env<'_>, now_s: u64, alloc: Alloc<'a>) ->
     rows
 }
 
-/// Typed failure unpacking a `BZSB01` pre-warmed store bundle straight into `~/.blaze/store`.
+/// Typed failure unpacking a `BZEX01` pre-warmed store bundle straight into `~/.blaze/store`.
 #[derive(Debug)]
 pub enum StoreBundleInstallError {
     Bundle(crate::store_bundle::StoreBundleError),
@@ -769,7 +769,7 @@ impl fmt::Display for StoreBundleInstallError {
 
 impl core::error::Error for StoreBundleInstallError {}
 
-/// Atomically unpack and verify a `BZSB01` (`BZWC01`-backed) pre-indexed sysroot/CAS store bundle
+/// Atomically unpack and verify a `BZEX01` (`BZWC01`-backed) pre-indexed sysroot/CAS store bundle
 /// directly into a plain store root (`~/.blaze/store`) with verify-once semantics.
 ///
 /// 1. Enforces optional authenticated [`crate::store_bundle::StoreBundleExpect`] and

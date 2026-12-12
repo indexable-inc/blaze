@@ -22,7 +22,7 @@ use blaze_own::{SharedAlloc, Vec as OwnVec};
 
 use crate::bootstrap_stream::{
     BOOTSTRAP_USAGE, BootstrapArgs, BootstrapCliOutcome, BootstrapEffect, BootstrapError,
-    BootstrapSummary, BootstrapUnpacker, LocalStoreView, StreamSegmentMeta, parse_bootstrap_args,
+    BootstrapSummary, BootstrapUnpacker, LocalStoreView, BundleDirEntry, parse_bootstrap_args,
 };
 
 /// Exit status for malformed CLI invocations.
@@ -110,7 +110,7 @@ struct OsLocalStoreView<'a> {
 }
 
 impl LocalStoreView for OsLocalStoreView<'_> {
-    fn has_verified_segment(&self, store_rel_path: &str, seg_meta: StreamSegmentMeta) -> bool {
+    fn has_verified_segment(&self, store_rel_path: &str, seg_meta: BundleDirEntry) -> bool {
         let Ok(full) =
             ensure_no_symlink_components(self.home, store_rel_path, "probing cached BLPS segment")
         else {
@@ -119,17 +119,13 @@ impl LocalStoreView for OsLocalStoreView<'_> {
         let Ok(meta) = fs::symlink_metadata(&full) else {
             return false;
         };
-        if !meta.is_file() || meta.len() != seg_meta.raw_len {
+        if !meta.is_file() || meta.len() != seg_meta.extent.len {
             return false;
         }
         let Ok(bytes) = fs::read(&full) else {
             return false;
         };
-        check_segment(&bytes).is_ok_and(|desc| {
-            desc.digest == seg_meta.digest
-                && desc.namespace == seg_meta.namespace
-                && desc.count == seg_meta.record_count
-        })
+        seg_meta.verify_raw(&bytes).is_ok()
     }
 }
 
@@ -480,7 +476,7 @@ fn cleanup_on_error<A: Allocator + Copy>(
     }
 }
 
-/// Streams a `BZSB01` byte stream from `reader` through [`BootstrapUnpacker`] into `args.home`.
+/// Streams a `BZEX01` byte stream from `reader` through [`BootstrapUnpacker`] into `args.home`.
 pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
     args: &BootstrapArgs<A>,
     mut reader: R,
@@ -513,7 +509,7 @@ pub(crate) fn run_bootstrap_reader<R: io::Read, A: Allocator + Copy>(
             Err(detail) => {
                 cleanup_on_error(home_path, &unpacker, &mut owned, alloc);
                 return Err(DriverError::Io {
-                    action: "reading BZSB01 stream from stdin",
+                    action: "reading BZEX01 stream from stdin",
                     detail,
                 });
             }
@@ -655,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn e2e_driver_streams_bzsb01_to_disk_skips_cached_and_rejects_corrupt() {
+    fn e2e_driver_streams_bzex01_to_disk_skips_cached_and_rejects_corrupt() {
         let alloc = SharedAlloc::global();
         let home = TempHome::new("e2e");
         let home_str = home.0.to_str().expect("utf8 temp path");

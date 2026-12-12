@@ -682,19 +682,12 @@ pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
     assert!(trailer.verify(payload).is_ok(), "verify BZBUNDL1 payload");
     let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(payload).expect("decode BZBA01");
     let image = archive.boot_image();
-    assert_eq!(image[..8], blaze_launch::WARM_BOOT_IMAGE_MAGIC);
-    assert_eq!(image[16..48], blaze_blake3::hash(&image[48..]));
-    let word = |bytes: &[u8], at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().expect("BZBI01 word"));
-    assert_ne!(word(image, 12) & BUNDLE_HOT_IMAGE_FLAG, 0);
-
-    // BZBI01 places slot rows after the 16-byte-padded area and data slabs.
-    let slot_start = 224 + (word(image, 108) as usize).next_multiple_of(16) + (word(image, 116) as usize).next_multiple_of(16);
-    let slot_count = word(image, 124) as usize;
-    let slots = &image[slot_start..slot_start + slot_count * 88];
-    assert_eq!(slots[..32], image[48..80], "entry symbol must occupy slot 0");
-    assert_ne!(word(slots, 64), u32::MAX, "entry slot must be placed");
-    let mut cold_slots = slots.chunks_exact(88).filter(|row| word(row, 64) == u32::MAX);
-    let cold_symbol: &[u8; 32] = cold_slots.next().expect("cold slot")[..32].try_into().expect("cold symbol");
+    let view = blaze_launch_rt::bzbi::BzbiView::verify(image).expect("verify embedded boot graph");
+    assert_ne!(view.header.flags & BUNDLE_HOT_IMAGE_FLAG, 0);
+    assert_eq!(view.slot(0).symbol, view.header.entry_symbol, "entry symbol must occupy slot 0");
+    assert_ne!(view.slot(0).code_off, u32::MAX, "entry slot must be placed");
+    let mut cold_slots = (0..view.slot_count()).map(|i| view.slot(i)).filter(|slot| slot.code_off == u32::MAX);
+    let cold_symbol = cold_slots.next().expect("cold slot").symbol;
     assert!(cold_slots.next().is_none(), "fixture has exactly one function beyond the fallback entry spine");
 
     let launcher = &file[..payload_start];
@@ -726,7 +719,7 @@ pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
     let cold = run_with_deadline(call_cold, "standalone hot bundle / cold path", secs(15));
     assert_eq!(cold.status.code(), Some(127), "stderr: {}", utf8(&cold.stderr));
     assert!(cold.stdout.is_empty());
-    let symbol_hex = blaze_hex::encode_array::<32, 64>(cold_symbol);
+    let symbol_hex = blaze_hex::encode_array::<32, 64>(&cold_symbol);
     let diagnostic = format!("blaze: hot bundle called unbundled function {}; rebuild with --bundle=all", utf8(&symbol_hex));
     assert!(utf8(&cold.stderr).lines().any(|line| line == diagnostic), "stderr: {}", utf8(&cold.stderr));
     assert!(!isolated.join(blaze_paths::home::names::STORE).exists());

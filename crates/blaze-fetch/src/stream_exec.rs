@@ -23,8 +23,8 @@
 //! 4. **Early startup launch & zero-byte 2nd-run `DirectMmap` ([`StreamExecMachine`]):**
 //!    Locally cached chunks in `~/.blaze/store` are immediately marked verified & mapped (`0`
 //!    network bytes on 2nd run -> instant `LaunchMainNow { launch_mode: DirectMmap }`). On cold
-//!    or partial runs, each arriving chunk's payload BLAKE3 digest and [`MerkleProof`] are checked
-//!    once against `VerifiedStreamHeader.merkle_root()` before mapping, and `LaunchMainNow` fires
+//!    or partial runs, each arriving payload is checked against its authenticated descriptor
+//!    before mapping. Wire proofs are checked when supplied. `LaunchMainNow` fires
 //!    the exact step all `StartupSpine` chunks are verified & mapped while `HotCore`/`ColdTail`
 //!    continue streaming in the background. Any tampered chunk triggers an immediate hard
 //!    [`StreamExecError::SecurityRefusal`] and halts the machine (rule 3).
@@ -142,6 +142,34 @@ impl Show for ChunkPriority {
 impl DebugForm for ChunkPriority {
     fn debug_form(&self, out: &mut dyn Put) {
         self.show(out);
+    }
+}
+
+/// Evidence carried from the scheduler to the mapping step. Only this module
+/// can construct it, and the mapping step checks the destination descriptor.
+pub(crate) struct VerifiedChunk(ChunkDesc);
+
+impl VerifiedChunk {
+    pub(crate) fn check(
+        header: &VerifiedStreamHeader<'_>,
+        desc: ChunkDesc,
+        bytes: &[u8],
+        proof: Option<&MerkleProof>,
+    ) -> Result<Self, BanReason> {
+        if usize::try_from(desc.byte_len).ok() != Some(bytes.len()) {
+            return Err(BanReason::ChunkLengthMismatch);
+        }
+        if !ct_eq_32(&blaze_ids::b3::hash(bytes), &desc.digest) {
+            return Err(BanReason::ChunkDigestMismatch);
+        }
+        if let Some(proof) = proof
+            && !verify_merkle_proof(
+                desc.chunk_id, &desc.digest, proof, &header.merkle_root(), header.chunk_count(),
+            )
+        {
+            return Err(BanReason::InvalidMerkleProof);
+        }
+        Ok(Self(desc))
     }
 }
 
@@ -1053,129 +1081,116 @@ pub fn merkle_parent_hash(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     hasher.finalize()
 }
 
+/// Borrowed levels in leaf-to-root order. Odd nodes are promoted unchanged.
+struct MerkleTree<'a> {
+    nodes: &'a [[u8; 32]],
+    leaf_count: u32,
+    #[cfg(test)]
+    hashes: usize,
+}
+
+impl MerkleTree<'_> {
+    fn root(&self) -> Result<[u8; 32], StreamExecError> {
+        self.nodes.last().copied().ok_or(StreamExecError::EmptyBundle)
+    }
+
+    /// Walk the stored levels without hashing or allocating.
+    fn proof_for(&self, chunk_id: u32) -> Result<MerkleProof, StreamExecError> {
+        let leaf_count = self.leaf_count;
+        let unknown = StreamExecError::UnknownChunkId { chunk_id, chunk_count: leaf_count };
+        if chunk_id >= leaf_count {
+            return Err(unknown);
+        }
+        let mut index = usize::try_from(chunk_id).map_err(|_| unknown)?;
+        let mut width = usize::try_from(leaf_count).map_err(|_| StreamExecError::AllocFailure)?;
+        let mut levels = self.nodes;
+        let mut proof = MerkleProof {
+            leaf_index: chunk_id,
+            leaf_count,
+            depth: 0,
+            siblings: [[0; 32]; MAX_MERKLE_DEPTH],
+        };
+        while width > 1 {
+            let (level, rest) = levels.split_at(width);
+            if let Some(sibling) = level.get(index ^ 1) {
+                // MAX_CHUNKS bounds the depth to 16, below MAX_MERKLE_DEPTH.
+                proof.siblings[usize::from(proof.depth)] = *sibling;
+                proof.depth += 1;
+            }
+            levels = rest;
+            index /= 2;
+            width = width.div_ceil(2);
+        }
+        Ok(proof)
+    }
+}
+
+/// Build all levels in one allocation and release them as soon as the caller is done.
+fn with_merkle_tree<'id, A: Allocator, T>(
+    chunks: &[ChunkDesc],
+    alloc: &BrandedAlloc<'id, A>,
+    use_tree: impl FnOnce(MerkleTree<'_>) -> Result<T, StreamExecError>,
+) -> Result<T, StreamExecError> {
+    if chunks.is_empty() {
+        return Err(StreamExecError::EmptyBundle);
+    }
+    let leaf_count = u32::try_from(chunks.len())
+        .ok()
+        .filter(|&count| count <= MAX_CHUNKS)
+        .ok_or(StreamExecError::TooManyChunks { count: chunks.len(), max: MAX_CHUNKS })?;
+    let mut width = chunks.len();
+    let mut capacity = width;
+    while width > 1 {
+        width = width.div_ceil(2);
+        capacity = capacity.checked_add(width).ok_or(StreamExecError::AllocFailure)?;
+    }
+    let mut nodes = LinearGuard::new(
+        UnmanagedVec::try_with_capacity_in(alloc, capacity)
+            .map_err(|_| StreamExecError::AllocFailure)?,
+        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
+    );
+    #[cfg(test)]
+    let mut hashes = 0;
+    for chunk in chunks {
+        nodes.try_push(alloc, chunk_leaf_hash(chunk.chunk_id, &chunk.digest))
+            .map_err(|_| StreamExecError::AllocFailure)?;
+        #[cfg(test)]
+        {
+            hashes += 1;
+        }
+    }
+    let mut start = 0;
+    while nodes.len() - start > 1 {
+        let end = nodes.len();
+        for i in (start..end).step_by(2) {
+            let level = nodes.as_slice();
+            let parent = if i + 1 < end {
+                #[cfg(test)]
+                {
+                    hashes += 1;
+                }
+                merkle_parent_hash(&level[i], &level[i + 1])
+            } else {
+                level[i]
+            };
+            nodes.try_push(alloc, parent).map_err(|_| StreamExecError::AllocFailure)?;
+        }
+        start = end;
+    }
+    use_tree(MerkleTree {
+        nodes: nodes.as_slice(),
+        leaf_count,
+        #[cfg(test)]
+        hashes,
+    })
+}
+
 /// Computes the canonical BLAKE3 binary Merkle root over `chunks` using odd-node promotion.
 pub fn compute_merkle_root<'id, A: Allocator>(
     chunks: &[ChunkDesc],
     alloc: &BrandedAlloc<'id, A>,
 ) -> Result<[u8; 32], StreamExecError> {
-    if chunks.is_empty() {
-        return Err(StreamExecError::EmptyBundle);
-    }
-    let mut cur = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunks.len())
-            .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-    );
-    let mut next = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunks.len().div_ceil(2))
-            .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-    );
-    for c in chunks {
-        cur.try_push(alloc, chunk_leaf_hash(c.chunk_id, &c.digest))
-            .map_err(|_| StreamExecError::AllocFailure)?;
-    }
-    while cur.len() > 1 {
-        next.clear();
-        let slice = cur.as_slice();
-        let mut i = 0usize;
-        while i < slice.len() {
-            if i + 1 < slice.len() {
-                next.try_push(alloc, merkle_parent_hash(&slice[i], &slice[i + 1]))
-                    .map_err(|_| StreamExecError::AllocFailure)?;
-            } else {
-                next.try_push(alloc, slice[i])
-                    .map_err(|_| StreamExecError::AllocFailure)?;
-            }
-            i += 2;
-        }
-        cur.clear();
-        cur.try_extend_from_slice(alloc, next.as_slice())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-    }
-    let root = cur.as_slice().first().copied().ok_or(StreamExecError::EmptyBundle)?;
-    Ok(root)
-}
-
-/// Builds the canonical [`MerkleProof`] for `chunk_id` in `chunks`.
-pub fn build_merkle_proof<'id, A: Allocator>(
-    chunks: &[ChunkDesc],
-    chunk_id: u32,
-    alloc: &BrandedAlloc<'id, A>,
-) -> Result<MerkleProof, StreamExecError> {
-    let chunk_count = u32::try_from(chunks.len())
-        .map_err(|_| StreamExecError::TooManyChunks { count: chunks.len(), max: MAX_CHUNKS })?;
-    if chunk_count == 0 {
-        return Err(StreamExecError::EmptyBundle);
-    }
-    if chunk_id >= chunk_count {
-        return Err(StreamExecError::UnknownChunkId { chunk_id, chunk_count });
-    }
-    let mut cur = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunks.len())
-            .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-    );
-    let mut next = LinearGuard::new(
-        UnmanagedVec::try_with_capacity_in(alloc, chunks.len().div_ceil(2))
-            .map_err(|_| StreamExecError::AllocFailure)?,
-        move |v: UnmanagedVec<'id, [u8; 32]>| v.free(alloc),
-    );
-    for c in chunks {
-        cur.try_push(alloc, chunk_leaf_hash(c.chunk_id, &c.digest))
-            .map_err(|_| StreamExecError::AllocFailure)?;
-    }
-    let mut siblings = [[0u8; 32]; MAX_MERKLE_DEPTH];
-    let mut depth = 0usize;
-    let mut idx = usize::try_from(chunk_id).map_err(|_| StreamExecError::UnknownChunkId {
-        chunk_id,
-        chunk_count,
-    })?;
-    while cur.len() > 1 {
-        let slice = cur.as_slice();
-        if idx % 2 == 0 {
-            if idx + 1 < slice.len() {
-                if depth >= MAX_MERKLE_DEPTH {
-                    return Err(StreamExecError::TooManyChunks {
-                        count: chunks.len(),
-                        max: MAX_CHUNKS,
-                    });
-                }
-                siblings[depth] = slice[idx + 1];
-                depth += 1;
-            }
-        } else {
-            if depth >= MAX_MERKLE_DEPTH {
-                return Err(StreamExecError::TooManyChunks {
-                    count: chunks.len(),
-                    max: MAX_CHUNKS,
-                });
-            }
-            siblings[depth] = slice[idx - 1];
-            depth += 1;
-        }
-        next.clear();
-        let mut i = 0usize;
-        while i < slice.len() {
-            if i + 1 < slice.len() {
-                next.try_push(alloc, merkle_parent_hash(&slice[i], &slice[i + 1]))
-                    .map_err(|_| StreamExecError::AllocFailure)?;
-            } else {
-                next.try_push(alloc, slice[i])
-                    .map_err(|_| StreamExecError::AllocFailure)?;
-            }
-            i += 2;
-        }
-        cur.clear();
-        cur.try_extend_from_slice(alloc, next.as_slice())
-            .map_err(|_| StreamExecError::AllocFailure)?;
-        idx /= 2;
-    }
-    let depth_u8 = u8::try_from(depth).map_err(|_| StreamExecError::TooManyChunks {
-        count: chunks.len(),
-        max: MAX_CHUNKS,
-    })?;
-    Ok(MerkleProof { leaf_index: chunk_id, leaf_count: chunk_count, depth: depth_u8, siblings })
+    with_merkle_tree(chunks, alloc, |tree| tree.root())
 }
 
 /// Verifies a chunk's [`MerkleProof`] against `expected_root` with exact leaf-index & count binding.
@@ -1545,7 +1560,7 @@ impl RankedSlot {
 
 /// Packs lazy function slots into a startup-priority `BZST01` streaming executable bundle using
 /// the standard 64 KiB ([`STREAM_CHUNK_SIZE`]) chunk cap.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "explicit package identity, slot plan, trust digests and allocator")]
 pub fn pack_stream_bundle<'id, A: Allocator>(
     package: &str,
     bin: &str,
@@ -1573,7 +1588,7 @@ pub fn pack_stream_bundle<'id, A: Allocator>(
 
 /// Packs lazy function slots into a startup-priority `BZST01` streaming executable bundle with an
 /// explicit chunk byte cap (`1..=STREAM_CHUNK_SIZE`).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "same pack inputs plus an explicit chunk size limit")]
 pub fn pack_stream_bundle_with_chunk_size<'id, A: Allocator>(
     package: &str,
     bin: &str,
@@ -1914,16 +1929,18 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
         .as_mut_slice()
         .sort_unstable_by(|a, b| a.slot_id.cmp(&b.slot_id));
 
-    let merkle_root = compute_merkle_root(chunks.as_slice(), alloc)?;
     let mut proofs = LinearGuard::new(
         UnmanagedVec::try_with_capacity_in(alloc, chunks.len())
             .map_err(|_| StreamExecError::AllocFailure)?,
         move |v: UnmanagedVec<'id, MerkleProof>| v.free(alloc),
     );
-    for c in chunks.as_slice() {
-        let proof = build_merkle_proof(chunks.as_slice(), c.chunk_id, alloc)?;
-        proofs.try_push(alloc, proof).map_err(|_| StreamExecError::AllocFailure)?;
-    }
+    let merkle_root = with_merkle_tree(chunks.as_slice(), alloc, |tree| {
+        for c in chunks.as_slice() {
+            let proof = tree.proof_for(c.chunk_id)?;
+            proofs.try_push(alloc, proof).map_err(|_| StreamExecError::AllocFailure)?;
+        }
+        tree.root()
+    })?;
 
     let total_bytes =
         u64::try_from(payload_bytes.len()).map_err(|_| StreamExecError::AllocFailure)?;
@@ -2682,8 +2699,8 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for StartOutcome<
 ///
 /// Consumes a [`VerifiedStreamHeader`], marks content-addressed local `~/.blaze/store` hits
 /// immediately (0 network bytes on 2nd run -> `DirectMmap`), streams missing chunks in
-/// `StartupSpine -> HotCore -> ColdTail` order, verifies each arriving chunk's BLAKE3 digest +
-/// [`MerkleProof`] once before mapping, emits [`StreamAction::LaunchMainNow`] the instant all
+/// `StartupSpine -> HotCore -> ColdTail` order, verifies each arriving chunk's BLAKE3 digest and
+/// any supplied [`MerkleProof`] once before mapping, emits [`StreamAction::LaunchMainNow`] the instant all
 /// `StartupSpine` chunks are verified & mapped, and handles deduplicated lazy-slot cold
 /// preemption via [`StreamAction::PriorityRangeFetch`].
 #[blaze::linear]
@@ -2868,13 +2885,13 @@ impl<'id> StreamExecMachine<'id> {
         })
     }
 
-    /// Processes an arriving network chunk, verifying BLAKE3 digest + [`MerkleProof`] once
-    /// against [`VerifiedStreamHeader::merkle_root`] before emitting mapping and launch actions.
-    pub fn on_chunk_received<A: Allocator>(
+    /// The verified header binds every digest to the root. Pass `None` for payload-only
+    /// transfers, or the external proof when the wire protocol includes one.
+    pub fn on_chunk_received<'proof, A: Allocator>(
         &mut self,
         chunk_id: u32,
         bytes: &[u8],
-        merkle_proof: &MerkleProof,
+        merkle_proof: impl Into<Option<&'proof MerkleProof>>,
         out_actions: &mut UnmanagedVec<'id, StreamAction>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
@@ -2895,40 +2912,40 @@ impl<'id> StreamExecMachine<'id> {
             return Ok(());
         }
 
-        if self.plant != StreamExecPlant::SkipMerkleProofCheck {
-            let expected_len = usize::try_from(desc.byte_len).unwrap_or(usize::MAX);
-            if bytes.len() != expected_len {
+        let receipt = if self.plant == StreamExecPlant::SkipMerkleProofCheck {
+            VerifiedChunk(desc)
+        } else {
+            VerifiedChunk::check(&self.header, desc, bytes, merkle_proof.into()).map_err(|reason| {
                 self.halted = true;
-                return Err(StreamExecError::SecurityRefusal(
-                    SecurityFailure::ChunkLengthMismatch {
-                        chunk_id,
-                        expected: desc.byte_len,
-                        actual: bytes.len(),
-                    },
-                ));
-            }
-            let actual_digest = blaze_ids::b3::hash(bytes);
-            if !ct_eq_32(&actual_digest, &desc.digest) {
-                self.halted = true;
-                return Err(StreamExecError::SecurityRefusal(
-                    SecurityFailure::ChunkDigestMismatch { chunk_id },
-                ));
-            }
-            if !verify_merkle_proof(
-                chunk_id,
-                &desc.digest,
-                merkle_proof,
-                &self.header.merkle_root(),
-                chunk_count,
-            ) {
-                self.halted = true;
-                return Err(StreamExecError::SecurityRefusal(
-                    SecurityFailure::InvalidMerkleProof { chunk_id },
-                ));
-            }
-            self.verified_checks += 1;
-        }
+                StreamExecError::SecurityRefusal(crate::p2p_swarm::security_failure_for(
+                    chunk_id, desc.byte_len, bytes.len(), reason,
+                ))
+            })?
+        };
+        self.on_verified_chunk(receipt, out_actions, alloc)
+    }
 
+    pub(crate) fn on_verified_chunk<A: Allocator>(
+        &mut self,
+        VerifiedChunk(desc): VerifiedChunk,
+        out_actions: &mut UnmanagedVec<'id, StreamAction>,
+        alloc: &BrandedAlloc<'id, A>,
+    ) -> Result<(), StreamExecError> {
+        if self.halted {
+            return Err(StreamExecError::MachineHalted);
+        }
+        let chunk_id = desc.chunk_id;
+        if self.header.chunk(chunk_id) != Some(&desc) {
+            self.halted = true;
+            return Err(StreamExecError::SecurityRefusal(SecurityFailure::ChunkDigestMismatch { chunk_id }));
+        }
+        let idx = usize::try_from(chunk_id).map_err(|_| StreamExecError::UnknownChunkId {
+            chunk_id, chunk_count: self.header.chunk_count(),
+        })?;
+        if self.chunk_states.as_slice()[idx] == ChunkState::VerifiedAndMapped {
+            return Ok(());
+        }
+        self.verified_checks += 1;
         self.chunk_states.as_mut_slice()[idx] = ChunkState::VerifiedAndMapped;
         self.bytes_downloaded = self
             .bytes_downloaded
@@ -3745,6 +3762,40 @@ mod tests {
     }
 
     #[test]
+    fn all_merkle_proofs_share_n_leaf_and_n_minus_one_parent_hashes() {
+        let counting = Counting::new(TestHeap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(&counting, brand);
+            let mut chunks = [ChunkDesc {
+                chunk_id: 0,
+                digest: [7; 32],
+                byte_offset: 0,
+                byte_len: 1,
+                priority: ChunkPriority::StartupSpine,
+                shared_dep: false,
+            }; 257];
+            for (index, chunk) in chunks.iter_mut().enumerate() {
+                chunk.chunk_id = u32::try_from(index).expect("small test index");
+                chunk.byte_offset = u64::from(chunk.chunk_id);
+            }
+            for n in [1, 2, 3, 127, 128, 129, 256, 257] {
+                must_ok(
+                    with_merkle_tree(&chunks[..n], &alloc, |tree| {
+                        for chunk in &chunks[..n] {
+                            let proof = tree.proof_for(chunk.chunk_id)?;
+                            assert!(proof.leaf_index == chunk.chunk_id);
+                        }
+                        assert!(tree.hashes == 2 * n - 1);
+                        Ok(())
+                    }),
+                    "build shared Merkle tree",
+                );
+            }
+        });
+        counting.assert_empty();
+    }
+
+    #[test]
     fn stream_exec_merkle_proof_verification_and_tampered_byte_refusal() {
         let counting = Counting::new(TestHeap);
         with_brand(|brand| {
@@ -3829,7 +3880,7 @@ mod tests {
                     start.machine.on_chunk_received(
                         0,
                         tampered.as_slice(),
-                        bundle.proof(0).expect("proof 0"),
+                        None,
                         &mut actions,
                         &alloc,
                     ),
@@ -3989,7 +4040,7 @@ mod tests {
                 start.machine.on_chunk_received(
                     0,
                     bundle.chunk_bytes(0).expect("chunk 0"),
-                    bundle.proof(0).expect("proof 0"),
+                    None,
                     &mut actions,
                     &alloc,
                 ),

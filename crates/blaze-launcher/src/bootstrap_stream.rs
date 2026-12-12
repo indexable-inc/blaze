@@ -1,7 +1,7 @@
-//! Sans-IO native `BZSB01`/`BZWC01` bootstrap unpacker core.
+//! Sans-IO native `BZEX01`/`BZWC01` bootstrap unpacker core.
 //!
-//! Decodes Blaze's ONE canonical `BZSB01` store bundle format (`BZS1` v3 / `BZWC01` wire
-//! segments via [`blaze_remote::store_bundle`]) directly into 4 KiB page-aligned `BLPS` store
+//! Decodes Blaze's ONE canonical `BZEX01` store bundle format (`BZWC01` wire
+//! segments via [`blaze_remote::store_bundle`]) directly into 16 KiB page-aligned `BLPS` store
 //! segments and atomic immutable releases under `$BLAZE_HOME/releases/<digest>/` + atomic
 //! `$BLAZE_HOME/releases/current` pointer flip — requiring zero `gzip`, `xz`, `tar`, or `shasum`
 //! on the host (Rule 30, Rule 14).
@@ -13,20 +13,18 @@
 use core::alloc::Allocator;
 use core::fmt;
 
-use blaze_cas::plain::{Namespace, PlaceName, check_segment};
+use blaze_cas::plain::{Namespace, PlaceName};
 use blaze_ids::ContentId;
-use blaze_keyed::store::StoreError;
 use blaze_own::{AllocFailure, FixedString, String as OwnString, Vec as OwnVec};
 use blaze_remote::name::PART_MOST;
 pub use blaze_remote::store_bundle::{
-    BUNDLE_DIR_ENTRY, BUNDLE_HEADER_LEN, StoreBundleError, StoreBundleExpect, StoreBundleHeader,
-    StoreBundleLimits, StoreBundleMeta, StreamBundleDecoder, StreamProgress, StreamSegmentMeta,
+    BUNDLE_HEADER_LEN, BundleDirEntry, StoreBundleError, StoreBundleExpect, StoreBundleHeader,
+    StoreBundleLimits, StreamBundleDecoder, StreamProgress, bundle_prefix_len,
 };
-use blaze_remote::wire_segment::{WireSegmentError, decode_wire_segment};
 use blaze_sha256::Sha256;
 
-/// Target page alignment (4 KiB) for unpacked `BLPS` store segments.
-pub const PAGE_SIZE: usize = 4096;
+/// Target page alignment (16 KiB) for unpacked `BLPS` store segments.
+pub const PAGE_SIZE: usize = blaze_ids::extent::STORE_EXTENT_ALIGNMENT as usize;
 
 /// Maximum accepted byte length for `$BLAZE_HOME` or any validated relative path.
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -38,11 +36,11 @@ pub const RELEASE_CURRENT_REL: &str = "releases/current";
 pub const BOOTSTRAP_USAGE: &str = "\
 usage: blaze-launcher bootstrap --bundle-stdin --expected-digest <hex> --home <dir> [options]\n\
 \n\
-Stream a canonical BZSB01 (BZWC01-encoded) store bundle from stdin into 4 KiB page-aligned\n\
+Stream a canonical BZEX01 (BZWC01-encoded) store bundle from stdin into 16 KiB page-aligned\n\
 BLPS segments under <dir>/store/plain/ and atomically flip <dir>/releases/current.\n\
 \n\
 Required:\n\
-  --bundle-stdin              Read the BZSB01 byte stream from standard input\n\
+  --bundle-stdin              Read the BZEX01 byte stream from standard input\n\
   --expected-digest <digest>  Expected 64-hex BLAKE3 digest (or blake3:<hex> / sha256:<hex>)\n\
   --home <dir>                Target BLAZE_HOME directory\n\
 \n\
@@ -52,8 +50,8 @@ Optional:\n\
   --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 2 GiB)\n\
   -h, --help                  Show this usage text\n";
 
-/// One 4 KiB page-aligned backing block (`#[repr(C, align(4096))]`, zero `unsafe`).
-#[repr(C, align(4096))]
+/// One 16 KiB page-aligned backing block (`#[repr(C, align(16384))]`, zero `unsafe`).
+#[repr(C, align(16384))]
 #[derive(Clone, Copy)]
 pub struct PageBlock(pub [u8; PAGE_SIZE]);
 
@@ -61,14 +59,14 @@ impl PageBlock {
     const ZERO: Self = Self([0u8; PAGE_SIZE]);
 }
 
-/// Verified canonical `BLPS` format-4 segment held in 4 KiB page-aligned memory blocks.
+/// Verified canonical `BLPS` format-4 segment held in 16 KiB page-aligned memory blocks.
 pub struct PageAlignedSegment<A: Allocator> {
     pages: OwnVec<PageBlock, A>,
     len: usize,
 }
 
 impl<A: Allocator> PageAlignedSegment<A> {
-    /// Copies canonical `BLPS` bytes into 4 KiB page-aligned blocks inside `alloc`.
+    /// Copies canonical `BLPS` bytes into 16 KiB page-aligned blocks inside `alloc`.
     pub fn from_bytes_in(bytes: &[u8], alloc: A) -> Result<Self, AllocFailure> {
         let page_count = bytes.len().div_ceil(PAGE_SIZE);
         let mut pages = OwnVec::try_with_capacity_in(page_count, alloc)?;
@@ -92,21 +90,21 @@ impl<A: Allocator> PageAlignedSegment<A> {
         self.len == 0
     }
 
-    /// Number of 4 KiB page blocks backing this segment.
+    /// Number of 16 KiB page blocks backing this segment.
     #[inline]
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
 
-    /// Iterates over 4 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
-    /// exact canonical `BLPS` segment (`file_offset % 4096 == 0`, `(bytes.as_ptr() as usize) % 4096 == 0`).
+    /// Iterates over 16 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
+    /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `(bytes.as_ptr() as usize) % PAGE_SIZE == 0`).
     #[inline]
     pub fn chunks(&self) -> PageChunks<'_> {
         PageChunks { pages: self.pages.as_slice(), page_index: 0, remaining: self.len }
     }
 }
 
-/// Iterator over 4 KiB page-aligned slices of a [`PageAlignedSegment`].
+/// Iterator over 16 KiB page-aligned slices of a [`PageAlignedSegment`].
 pub struct PageChunks<'a> {
     pages: &'a [PageBlock],
     page_index: usize,
@@ -147,16 +145,16 @@ pub fn segment_id_of(digest: ContentId) -> u64 {
     ])
 }
 
-/// Cryptographic root digest expectation verified over the incoming `BZSB01` byte stream.
+/// Cryptographic root digest expectation verified over the incoming `BZEX01` byte stream.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpectedDigest {
-    /// Canonical `BZSB01` bundle BLAKE3 digest (`BUNDLE_DIGEST_DOMAIN`), checked at byte 256
-    /// before allocating directory/segment buffers and cryptographically verified at `finish`.
+    /// Canonical `BZEX01` bundle BLAKE3 digest, checked at the header boundary
+    /// before allocating directory/segment buffers and authenticated when the prefix is complete.
     Blake3(ContentId),
-    /// FIPS 180-4 SHA-256 digest over the raw `BZSB01` wire stream, streamed in one pass and
+    /// FIPS 180-4 SHA-256 digest over the raw `BZEX01` wire stream, streamed in one pass and
     /// verified before any atomic promotion at `finish`.
     Sha256([u8; 32]),
-    /// Both canonical `BZSB01` BLAKE3 digest and raw wire stream SHA-256 digest must match.
+    /// Both canonical `BZEX01` BLAKE3 digest and raw wire stream SHA-256 digest must match.
     Both { blake3: ContentId, sha256: [u8; 32] },
 }
 
@@ -203,7 +201,7 @@ impl ExpectedDigest {
         }
     }
 
-    /// Expected `BZSB01` bundle BLAKE3 digest, if pinned.
+    /// Expected `BZEX01` bundle BLAKE3 digest, if pinned.
     #[inline]
     pub const fn expected_blake3(self) -> Option<ContentId> {
         match self {
@@ -611,7 +609,7 @@ where
     Ok(BootstrapCliOutcome::Run(BootstrapArgs { expected_digest: expected, home, limits }))
 }
 
-/// Typed lossless refusal from the sans-IO `BZSB01` bootstrap unpacker.
+/// Typed lossless refusal from the sans-IO `BZEX01` bootstrap unpacker.
 #[derive(Debug)]
 pub enum BootstrapError {
     BadCliArg { why: &'static str },
@@ -619,12 +617,6 @@ pub enum BootstrapError {
     PathEscape { why: &'static str },
     EmptyBundle,
     Bundle(StoreBundleError),
-    WireDecode { segment: ContentId, error: WireSegmentError },
-    SegmentVerify { segment: ContentId, error: StoreError },
-    SegmentDigestMismatch { claimed: ContentId, computed: ContentId },
-    SegmentNamespaceMismatch { segment: ContentId, found: Namespace, wanted: Namespace },
-    SegmentCountMismatch { segment: ContentId, claimed: u32, computed: u32 },
-    SegmentLenMismatch { segment: ContentId, claimed: u64, computed: u64 },
     DuplicateSegmentId { segment_id: u64, first: ContentId, second: ContentId },
     Sha256Mismatch { expected: [u8; 32], computed: [u8; 32] },
     StreamAlreadyFailed,
@@ -640,27 +632,9 @@ impl fmt::Display for BootstrapError {
             Self::InvalidExpectedDigest { why } => write!(f, "bootstrap expected digest invalid: {why}"),
             Self::PathEscape { why } => write!(f, "bootstrap path refused: {why}"),
             Self::EmptyBundle => {
-                write!(f, "bootstrap BZSB01 bundle contains zero segments; refusing empty release")
+                write!(f, "bootstrap BZEX01 bundle contains zero segments; refusing empty release")
             }
-            Self::Bundle(err) => write!(f, "bootstrap BZSB01 bundle failed: {err}"),
-            Self::WireDecode { segment, error } => {
-                write!(f, "bootstrap segment {segment} BZWC01 decode failed: {error}")
-            }
-            Self::SegmentVerify { segment, error } => {
-                write!(f, "bootstrap segment {segment} BLPS verification failed: {error}")
-            }
-            Self::SegmentDigestMismatch { claimed, computed } => {
-                write!(f, "bootstrap segment BLAKE3 digest mismatch: directory claimed {claimed}, decoded {computed}")
-            }
-            Self::SegmentNamespaceMismatch { segment, found, wanted } => {
-                write!(f, "bootstrap segment {segment} namespace mismatch: found {:#x}, expected {:#x}", found.0, wanted.0)
-            }
-            Self::SegmentCountMismatch { segment, claimed, computed } => {
-                write!(f, "bootstrap segment {segment} record count mismatch: directory claimed {claimed}, decoded {computed}")
-            }
-            Self::SegmentLenMismatch { segment, claimed, computed } => {
-                write!(f, "bootstrap segment {segment} length mismatch: directory claimed {claimed}, decoded {computed}")
-            }
+            Self::Bundle(err) => write!(f, "bootstrap BZEX01 bundle failed: {err}"),
             Self::DuplicateSegmentId { segment_id, first, second } => {
                 write!(f, "bootstrap bundle has colliding 64-bit segment id {segment_id:016x} for {first} and {second}")
             }
@@ -686,13 +660,13 @@ pub trait LocalStoreView {
     fn has_verified_segment(
         &self,
         store_rel_path: &str,
-        meta: StreamSegmentMeta,
+        meta: BundleDirEntry,
     ) -> bool;
 }
 
 /// Atomic filesystem effect emitted by [`BootstrapUnpacker`] for its thin driver to execute.
 pub enum BootstrapEffect<A: Allocator> {
-    /// Write a newly decoded, BLAKE3-verified, 4 KiB page-aligned `BLPS` segment into private
+    /// Write a newly decoded, BLAKE3-verified, 16 KiB page-aligned `BLPS` segment into private
     /// staging under `releases/.staging-<bundle_digest>-<nonce>/` and fsync.
     WriteStagedSegment {
         staged_path: SafeRelPath<A>,
@@ -734,7 +708,7 @@ pub enum BootstrapEffect<A: Allocator> {
     },
 }
 
-/// Directory-diff summary available as soon as the leading ~4 KB header + directory arrive.
+/// Directory-diff summary available as soon as the header and authenticated directory arrive.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DirectoryPlan {
     pub segment_count: u32,
@@ -769,7 +743,7 @@ struct StagedSegmentRecord {
     segment_id: u64,
 }
 
-/// Streaming sans-IO native `BZSB01`/`BZWC01` bootstrap unpacker.
+/// Streaming sans-IO native `BZEX01`/`BZWC01` bootstrap unpacker.
 pub struct BootstrapUnpacker<A: Allocator + Copy> {
     alloc: A,
     expected: ExpectedDigest,
@@ -790,11 +764,11 @@ pub struct BootstrapUnpacker<A: Allocator + Copy> {
 }
 
 impl<A: Allocator + Copy> BootstrapUnpacker<A> {
-    /// Creates a streaming `BZSB01` bootstrap unpacker bounded by `limits`, pinned to `expected`,
+    /// Creates a streaming `BZEX01` bootstrap unpacker bounded by `limits`, pinned to `expected`,
     /// and isolated under a caller-supplied per-run `staging_nonce` (Rule 75: no ambient PID/RNG
     /// inside the sans-IO core).
     ///
-    /// When `expected` carries a BLAKE3 root digest, `StreamBundleDecoder` enforces it at byte 256
+    /// When `expected` carries a BLAKE3 root digest, `StreamBundleDecoder` enforces it at the header boundary
     /// BEFORE allocating directory or segment buffers.
     pub fn try_new(
         expected: ExpectedDigest,
@@ -826,21 +800,21 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         })
     }
 
-    /// Validated 256-byte `BZSB01` header once bytes `0..256` have arrived.
+    /// Validated `BZEX01` header once all fixed fields have arrived.
     #[inline]
     pub fn header(&self) -> Option<&StoreBundleHeader> {
         self.decoder.header()
     }
 
-    /// Validated directory diff plan once the leading ~4 KB header + directory have arrived.
+    /// Validated directory diff plan once the header and authenticated directory have arrived.
     #[inline]
     pub fn directory_plan(&self) -> Option<DirectoryPlan> {
         self.directory_plan
     }
 
-    /// Feeds an arbitrary chunk of `BZSB01` wire bytes.
+    /// Feeds an arbitrary chunk of `BZEX01` wire bytes.
     ///
-    /// Splits at the exact 256-byte header and directory boundaries so header limits, empty-bundle
+    /// Splits at the exact header and directory boundaries so header limits, empty-bundle
     /// checks, colliding segment-ID checks, and local-store diffing ALWAYS execute before any
     /// segment payload bytes are buffered or decoded — regardless of caller chunk size.
     pub fn feed<V: LocalStoreView>(
@@ -859,11 +833,11 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         let mut cursor = 0usize;
         let mut last_progress = self.progress_snapshot();
 
-        // Phase 1: feed up to the exact 256-byte BZSB01 header boundary before allocating directory.
+        // Phase 1: feed up to the exact BZEX01 header boundary before allocating directory.
         if self.header_digest.is_none() {
-            let hdr_len_u64 = u64::try_from(BUNDLE_HEADER_LEN).unwrap_or(256);
+            let hdr_len_u64 = BUNDLE_HEADER_LEN as u64;
             let need_u64 = hdr_len_u64.saturating_sub(self.decoder.bytes_fed());
-            let need = usize::try_from(need_u64).unwrap_or(BUNDLE_HEADER_LEN);
+            let need = need_u64 as usize;
             let take = need.min(chunk.len().saturating_sub(cursor));
             if take > 0 {
                 let slice = &chunk[cursor..cursor + take];
@@ -886,19 +860,17 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             }
         }
 
-        // Phase 2: feed up to the exact 52-byte-per-segment directory boundary, then diff against
+        // Phase 2: feed up to the exact directory boundary, then diff against
         // `local_store` and check for colliding segment IDs BEFORE buffering any segment payload.
         if self.header_digest.is_some()
             && self.directory_plan.is_none()
             && cursor < chunk.len()
         {
-            let seg_count = self.decoder.header().map_or(0, |h| h.segment_count);
-            let dir_end_u64 = u64::try_from(BUNDLE_HEADER_LEN)
-                .unwrap_or(256)
-                .saturating_add(
-                    u64::from(seg_count)
-                        .saturating_mul(u64::try_from(BUNDLE_DIR_ENTRY).unwrap_or(52)),
-                );
+            let header = self.decoder.header().ok_or(StoreBundleError::Malformed {
+                what: "missing header for extent directory",
+                at: self.decoder.bytes_fed(),
+            })?;
+            let dir_end_u64 = bundle_prefix_len(header)?;
             let need_u64 = dir_end_u64.saturating_sub(self.decoder.bytes_fed());
             let need = usize::try_from(need_u64).unwrap_or(usize::MAX);
             let take = need.min(chunk.len().saturating_sub(cursor));
@@ -923,14 +895,14 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         }
 
         // Phase 3: stream wire segments, skipping already-cached segments (0 redundant writes)
-        // and decoding missing segments directly into 4 KiB page-aligned verified BLPS segments.
+        // and decoding missing segments directly into 16 KiB page-aligned verified BLPS segments.
         if cursor < chunk.len() {
             let slice = &chunk[cursor..];
             self.sha256.update(slice);
             let Some(bundle_digest) = self.header_digest else {
                 self.failed = true;
                 return Err(BootstrapError::Bundle(StoreBundleError::Malformed {
-                    what: "missing validated BZSB01 header before segment payload",
+                    what: "missing validated BZEX01 header before segment payload",
                     at: self.decoder.bytes_fed(),
                 }));
             };
@@ -988,7 +960,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         Ok(last_progress)
     }
 
-    /// Finalizes the stream, verifies zero truncation, verifies the bundle-wide BLAKE3 digest AND
+    /// Finalizes the stream, checks the length and
     /// any pinned SHA-256 digest, and ONLY THEN emits atomic segment promotions, immutable release
     /// directory promotion, and the atomic `releases/current` pointer flip.
     pub fn finish(
@@ -1000,7 +972,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         }
         let alloc = self.alloc;
         let total_wire_bytes = self.decoder.bytes_fed();
-        let mut dir_entries: OwnVec<StreamSegmentMeta, A> = OwnVec::new_in(alloc);
+        let mut dir_entries: OwnVec<BundleDirEntry, A> = OwnVec::new_in(alloc);
         if let Some(dir) = self.decoder.directory() {
             dir_entries.try_reserve(dir.len())?;
             for &entry in dir {
@@ -1030,7 +1002,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         let accounted = self.segments_written.saturating_add(self.segments_reused);
         if accounted != header.segment_count {
             return Err(BootstrapError::Bundle(StoreBundleError::Malformed {
-                what: "processed segment count disagrees with BZSB01 header",
+                what: "processed segment count disagrees with BZEX01 header",
                 at: total_wire_bytes,
             }));
         }
@@ -1051,8 +1023,9 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
         }
 
         // 2. Write immutable release manifest inside private staging dir.
-        let manifest_bytes =
-            encode_release_manifest(&header, &computed_sha256, dir_entries.as_slice(), alloc)?;
+        // The root authenticates decoded extents. Cached frames may have different wire
+        // bytes, so the transport SHA-256 belongs only in the pin check and summary.
+        let manifest_bytes = encode_release_manifest(&header, dir_entries.as_slice(), alloc)?;
         let staged_manifest = staged_manifest_rel_path(header.digest, staging_nonce, alloc)?;
         effects
             .try_push(BootstrapEffect::WriteStagedReleaseFile {
@@ -1174,10 +1147,10 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
             self.cached_flags.try_push(is_cached).map_err(|rej| rej.why)?;
             if is_cached {
                 cached_segments = cached_segments.saturating_add(1);
-                cached_raw_bytes = cached_raw_bytes.saturating_add(entry.raw_len);
+                cached_raw_bytes = cached_raw_bytes.saturating_add(entry.extent.len);
             } else {
                 missing_segments = missing_segments.saturating_add(1);
-                missing_raw_bytes = missing_raw_bytes.saturating_add(entry.raw_len);
+                missing_raw_bytes = missing_raw_bytes.saturating_add(entry.extent.len);
             }
         }
 
@@ -1197,7 +1170,7 @@ impl<A: Allocator + Copy> BootstrapUnpacker<A> {
 fn decode_and_stage_segment<A: Allocator + Copy>(
     bundle_digest: ContentId,
     staging_nonce: u64,
-    meta: StreamSegmentMeta,
+    meta: BundleDirEntry,
     wire: &[u8],
     staged_segments: &mut OwnVec<StagedSegmentRecord, A>,
     segments_written: &mut u32,
@@ -1206,43 +1179,7 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
     effects: &mut OwnVec<BootstrapEffect<A>, A>,
     alloc: A,
 ) -> Result<(), BootstrapError> {
-    let mut blps_buf: OwnVec<u8, A> = OwnVec::new_in(alloc);
-    decode_wire_segment(wire, meta.raw_len, &mut blps_buf, alloc)
-        .map_err(|error| BootstrapError::WireDecode { segment: meta.digest, error })?;
-
-    let actual_len = u64::try_from(blps_buf.len()).unwrap_or(u64::MAX);
-    if actual_len != meta.raw_len {
-        return Err(BootstrapError::SegmentLenMismatch {
-            segment: meta.digest,
-            claimed: meta.raw_len,
-            computed: actual_len,
-        });
-    }
-
-    // Verify EVERY decoded BLPS byte ONCE via BLAKE3 (`check_segment`).
-    let described = check_segment(blps_buf.as_slice())
-        .map_err(|error| BootstrapError::SegmentVerify { segment: meta.digest, error })?;
-    if described.digest != meta.digest {
-        return Err(BootstrapError::SegmentDigestMismatch {
-            claimed: meta.digest,
-            computed: described.digest,
-        });
-    }
-    if described.namespace != meta.namespace {
-        return Err(BootstrapError::SegmentNamespaceMismatch {
-            segment: meta.digest,
-            found: described.namespace,
-            wanted: meta.namespace,
-        });
-    }
-    if described.count != meta.record_count {
-        return Err(BootstrapError::SegmentCountMismatch {
-            segment: meta.digest,
-            claimed: meta.record_count,
-            computed: described.count,
-        });
-    }
-
+    let blps_buf = meta.decode_raw(wire, alloc)?;
     let page_aligned = PageAlignedSegment::from_bytes_in(blps_buf.as_slice(), alloc)?;
     let segment_id = segment_id_of(meta.digest);
     let staged_path = staged_segment_rel_path(bundle_digest, staging_nonce, meta.digest, alloc)?;
@@ -1250,7 +1187,7 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
         .try_push(StagedSegmentRecord { digest: meta.digest, segment_id })
         .map_err(|rej| rej.why)?;
     *segments_written = segments_written.saturating_add(1);
-    *bytes_written = bytes_written.saturating_add(meta.raw_len);
+    *bytes_written = bytes_written.saturating_add(meta.extent.len);
     *staging_touched = true;
 
     effects
@@ -1258,7 +1195,7 @@ fn decode_and_stage_segment<A: Allocator + Copy>(
             staged_path,
             digest: meta.digest,
             segment_id,
-            raw_len: meta.raw_len,
+            raw_len: meta.extent.len,
             data: page_aligned,
         })
         .map_err(|rej| rej.why)?;
@@ -1289,21 +1226,17 @@ fn push_u64_decimal<A: Allocator>(
 
 fn encode_release_manifest<A: Allocator>(
     header: &StoreBundleHeader,
-    sha256: &[u8; 32],
-    entries: &[StreamSegmentMeta],
+    entries: &[BundleDirEntry],
     alloc: A,
 ) -> Result<OwnVec<u8, A>, BootstrapError> {
     let digest_hex = blaze_hex::encode_array::<32, 64>(&header.digest.0);
-    let sha_hex = blaze_hex::encode_array::<32, 64>(sha256);
     let ns_hex = blaze_hex::encode_u64(header.namespace.0);
 
     let est = 256usize.saturating_add(entries.len().saturating_mul(112));
     let mut out = OwnVec::try_with_capacity_in(est, alloc)?;
-    out.try_extend_from_slice(b"format=BZSB01\n")?;
+    out.try_extend_from_slice(b"format=BZEX01\n")?;
     out.try_extend_from_slice(b"digest=")?;
     out.try_extend_from_slice(&digest_hex)?;
-    out.try_extend_from_slice(b"\nsha256=")?;
-    out.try_extend_from_slice(&sha_hex)?;
     out.try_extend_from_slice(b"\nnamespace=")?;
     out.try_extend_from_slice(&ns_hex)?;
     out.try_extend_from_slice(b"\ntoolchain=")?;
@@ -1326,7 +1259,7 @@ fn encode_release_manifest<A: Allocator>(
         out.try_extend_from_slice(b" ")?;
         out.try_extend_from_slice(&seg_dig_hex)?;
         out.try_extend_from_slice(b" ")?;
-        push_u64_decimal(&mut out, entry.raw_len)?;
+        push_u64_decimal(&mut out, entry.extent.len)?;
         out.try_extend_from_slice(b" ")?;
         push_u64_decimal(&mut out, u64::from(entry.record_count))?;
         out.try_extend_from_slice(b"\n")?;
@@ -1339,18 +1272,18 @@ mod tests {
     use std::collections::BTreeMap;
 
     use blaze_cas::plain::{Namespace, check_segment, seal_segment};
-    use blaze_ids::{ContentId, Hasher};
+    use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
     use blaze_keyed::kind::{CodeRecord, Kind as _, SpanTable, Tag};
     use blaze_own::{SharedAlloc, Vec as OwnVec};
     use blaze_remote::store_bundle::{
-        BUNDLE_DIGEST_DOMAIN, StoreBundleMeta, StoreBundleSummary, pack_store_bundle,
+        StoreBundleMeta, StoreBundleSummary, pack_store_bundle,
     };
 
     use super::*;
 
     /// Deterministic in-memory filesystem driving [`BootstrapEffect`] with strict invariants:
-    /// - Every `WriteStagedSegment` chunk MUST have 4 KiB page-aligned pointer & offset.
+    /// - Every `WriteStagedSegment` chunk MUST have 16 KiB page-aligned pointer & offset.
     /// - Immutable release directories under `releases/<digest>` MUST never be overwritten in place.
     /// - Tracks exact redundant write counts and byte totals.
     struct SimFs {
@@ -1395,15 +1328,15 @@ mod tests {
                         let mut expected_off: u64 = 0;
                         for (offset, bytes) in data.chunks() {
                             assert_eq!(
-                                offset % u64::try_from(PAGE_SIZE).unwrap_or(4096),
+                                offset % blaze_ids::extent::STORE_EXTENT_ALIGNMENT,
                                 0,
-                                "segment chunk offset {offset} must be 4 KiB aligned"
+                                "segment chunk offset {offset} must be 16 KiB aligned"
                             );
                             assert_eq!(offset, expected_off, "chunk offsets must be contiguous");
                             assert_eq!(
                                 bytes.as_ptr().addr() % PAGE_SIZE,
                                 0,
-                                "segment chunk backing memory must be 4 KiB page-aligned"
+                                "segment chunk backing memory must be 16 KiB page-aligned"
                             );
                             assembled.extend_from_slice(bytes);
                             expected_off = expected_off.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
@@ -1505,19 +1438,12 @@ mod tests {
         fn has_verified_segment(
             &self,
             store_rel_path: &str,
-            meta: StreamSegmentMeta,
+            meta: BundleDirEntry,
         ) -> bool {
             let Some(bytes) = self.files.get(store_rel_path) else {
                 return false;
             };
-            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != meta.raw_len {
-                return false;
-            }
-            check_segment(bytes.as_slice()).is_ok_and(|desc| {
-                desc.digest == meta.digest
-                    && desc.namespace == meta.namespace
-                    && desc.count == meta.record_count
-            })
+            meta.verify_raw(bytes.as_slice()).is_ok()
         }
     }
 
@@ -1547,9 +1473,9 @@ mod tests {
         [u8; 32],
     ) {
         let alloc = SharedAlloc::global();
-        // Segment 1 (> 4 KiB raw so multi-page 4 KiB chunking is exercised!).
-        let mut spans = OwnVec::with_capacity_in(8192, alloc);
-        for i in 0..2048u32 {
+        // Segment 1 (> 16 KiB raw so multi-page 16 KiB chunking is exercised!).
+        let mut spans = OwnVec::with_capacity_in(PAGE_SIZE, alloc);
+        for i in 0..4096u32 {
             spans.extend_from_slice(&(1000u32.saturating_add(i.saturating_mul(8))).to_le_bytes());
         }
         let mut code = OwnVec::with_capacity_in(2048, alloc);
@@ -1564,7 +1490,7 @@ mod tests {
         let seg1 = make_segment(&[(SpanTable::TAG, spans.as_slice()), (CodeRecord::TAG, code.as_slice())]);
         let seg2 = make_segment(&[
             (Tag(3), b"pub mod bstd { pub fn bootstrap_ok() {} }\npub mod bstd { pub fn bootstrap_ok() {} }\n"),
-            (Tag(9), b"blaze native zero-decompressor BZSB01/BZWC01 store segment payload"),
+            (Tag(9), b"blaze native zero-decompressor BZEX01/BZWC01 store segment payload"),
         ]);
 
         let meta = StoreBundleMeta {
@@ -1582,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_bzsb01_unpacks_page_aligned_blps_and_flips_release_pointer() {
+    fn round_trip_bzex01_unpacks_page_aligned_blps_and_flips_release_pointer() {
         let alloc = SharedAlloc::global();
         let (seg1, seg2, bundle, summary, sha256) = make_test_bundle();
         let d1 = check_segment(seg1.as_slice()).expect("seg1 valid").digest;
@@ -1617,7 +1543,7 @@ mod tests {
                 }
                 fs.apply(&mut effects);
             }
-            assert!(saw_early_plan, "directory plan must be available in first ~4 KB");
+            assert!(saw_early_plan, "directory plan must be available before promotion");
             // Nothing promoted before `finish()`!
             assert_eq!(fs.segment_promotions, 0);
             assert_eq!(fs.release_promotions, 0);
@@ -1654,7 +1580,7 @@ mod tests {
             let rel_files = fs.immutable_releases.get(rel_dir.as_str()).expect("immutable release");
             let manifest = core::str::from_utf8(rel_files.get("manifest.txt").expect("manifest"))
                 .expect("utf8 manifest");
-            assert!(manifest.contains("format=BZSB01\n"));
+            assert!(manifest.contains("format=BZEX01\n"));
             assert!(manifest.contains("toolchain=nightly-2026-12-11\n"));
             assert!(manifest.contains("target=aarch64-apple-darwin\n"));
         }
@@ -1705,11 +1631,16 @@ mod tests {
             alloc,
         )
         .expect("try_new 2");
-        for piece in bundle.as_slice().chunks(1024) {
+        // A changed byte in a skipped frame changes the transport digest. SimFs requires
+        // the same immutable manifest as the pristine stream during release promotion.
+        let mut cached_wire = bundle.as_slice().to_vec();
+        *cached_wire.last_mut().expect("frame payload") ^= 0x80;
+        for piece in cached_wire.chunks(1024) {
             unpacker2.feed(piece, &fs, &mut effects).expect("feed 2");
             fs.apply(&mut effects);
         }
         let done2 = unpacker2.finish(&mut effects).expect("finish 2");
+        assert_ne!(done2.sha256, done.sha256);
         fs.apply(&mut effects);
         assert_eq!(done2.segments_reused, 2);
         assert_eq!(done2.segments_written, 0);
@@ -1730,7 +1661,7 @@ mod tests {
         let p2 = store_segment_rel_path(segment_id_of(d2), alloc).expect("p2");
 
         // Flip 1 bit in magic, header target, header digest, directory entry, and wire payload.
-        let offsets = [0usize, 100usize, 230usize, BUNDLE_HEADER_LEN + 5, bundle.len() - 1];
+        let offsets = [0usize, 100usize, 32usize, BUNDLE_HEADER_LEN + 5, bundle.len() - 1];
         for off in offsets {
             let mut mutated = bundle.as_slice().to_vec();
             mutated[off] ^= 0x01;
@@ -1767,7 +1698,7 @@ mod tests {
         }
 
         // Flip 1 bit inside an ALREADY-CACHED segment payload: MUST still fail at finish() via
-        // bundle-wide BLAKE3/SHA-256!
+        // the raw stream SHA-256 pin.
         let mut cached_fs = SimFs::new();
         cached_fs.files.insert(std::string::String::from(p1.as_str()), seg1.as_slice().to_vec());
         cached_fs.files.insert(std::string::String::from(p2.as_str()), seg2.as_slice().to_vec());
@@ -1792,20 +1723,16 @@ mod tests {
         );
         assert_eq!(cached_fs.current_flips, 0);
 
-        // Forged bundle: flip 1 bit in payload AND recompute outer BLAKE3 + SHA-256 to match!
+        // A forged wire SHA-256 cannot override the authenticated extent ID.
         // Inner `check_segment` / `decode_wire_segment` MUST catch it before any promotion!
         let mut forged = bundle.as_slice().to_vec();
         let last_idx = forged.len() - 1;
         forged[last_idx] ^= 0x01;
-        let mut hasher = Hasher::new(BUNDLE_DIGEST_DOMAIN);
-        hasher.update(&forged[..224]).update(&forged[BUNDLE_HEADER_LEN..]);
-        let forged_blake3 = hasher.finish();
-        forged[224..256].copy_from_slice(&forged_blake3.0);
         let forged_sha256 = blaze_sha256::digest(&forged);
 
         let mut forged_fs = SimFs::new();
         let mut forged_unpacker = BootstrapUnpacker::try_new(
-            ExpectedDigest::Both { blake3: forged_blake3, sha256: forged_sha256 },
+            ExpectedDigest::Both { blake3: summary.digest, sha256: forged_sha256 },
             StoreBundleLimits::DEFAULT,
             203,
             alloc,
@@ -1859,7 +1786,7 @@ mod tests {
         assert!(unpacker.feed(&trailing, &fs, &mut effects).is_err());
         assert_eq!(fs.current_flips, 0);
 
-        // 3. Oversized segment_count & total_raw_bytes rejected at byte 256 BEFORE allocation.
+        // 3. Oversized segment_count & total_raw_bytes rejected at the header boundary BEFORE allocation.
         let hdr_only = &bundle.as_slice()[..BUNDLE_HEADER_LEN];
         let tight_segs = StoreBundleLimits {
             max_segments: 1,

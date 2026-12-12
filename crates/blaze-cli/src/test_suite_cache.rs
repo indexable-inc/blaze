@@ -365,7 +365,7 @@ impl<'a> ChildSent<'a> {
         }
     }
 
-    /// Marks statics already placed by BZBI01. Needs tracks the placed function slots separately.
+    /// Marks statics already placed by BZEX01. Needs tracks the placed function slots separately.
     /// A slab holds relocated code, so its record IDs do not seed the inline byte cache. A cold
     /// slot can need the same record as a warm slot (for example, two symbols with identical code).
     pub(crate) fn mark_boot_image(&mut self, view: &crate::boot_image::ImageView<'_>, warm_cursor: usize) {
@@ -1591,7 +1591,7 @@ impl<'h> SuiteCache<'h> {
         Some(SiteShown { file: file.into(), line, column })
     }
 
-    /// Builds a deterministic, content-addressed `BZBI01` warm-boot slab (`out_image`) and its
+    /// Builds a deterministic, content-addressed `BZEX01` warm-boot slab (`out_image`) and its
     /// matching `BZBF01` stubbed-slot walk frontier (`out_frontier`) directly from the warm
     /// functions and datums already cached in `self` (zero extra CAS reads).
     ///
@@ -1767,7 +1767,7 @@ impl<'h> SuiteCache<'h> {
     }
 
     /// Seeds `self.walk` with the stubbed-slot `(tabled, name, declarer)` chains persisted in a
-    /// `BZBF01` frontier record so cold misses from a CAS-loaded `BZBI01` slab resolve cleanly
+    /// `BZBF01` frontier record so cold misses from a CAS-loaded `BZEX01` slab resolve cleanly
     /// including body-local closures (`local_enclosers_of`).
     ///
     /// Returns `Ok(true)` when valid and seeded, or `Ok(false)` when the frontier bytes fail
@@ -1804,7 +1804,7 @@ impl<'h> SuiteCache<'h> {
     }
 }
 
-/// Magic header for the `BZBF01` stubbed-slot walk frontier paired with a `BZBI01` image.
+/// Magic header for the `BZBF01` stubbed-slot walk frontier paired with a `BZEX01` image.
 const BOOT_FRONTIER_MAGIC: [u8; 8] = *b"BZBF01\0\0";
 const BOOT_FRONTIER_HEADER_LEN: usize = 44;
 const BOOT_FRONTIER_MAX_NAME: usize = 64 * 1024;

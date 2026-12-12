@@ -342,7 +342,7 @@ fn regex_pattern_literals_parse_in_blaze_edition_and_leave_plain_rust_untouched(
         match name {
             re".*\.tar\.gz" => "application/gzip",
             re"/v(?<ver>[0-9]+)" => "api",
-            re#".*\.bzsb01"# => "application/x-blaze-bundle",
+            re#".*\.bzex01"# => "application/x-blaze-bundle",
             _ => "application/octet-stream",
         }
     }"##;
@@ -357,7 +357,7 @@ fn regex_pattern_literals_parse_in_blaze_edition_and_leave_plain_rust_untouched(
     ]);
     check_parse(src, extensions, &[
         StepExpect::Enter(SyntaxKind::REGEX_PAT),
-        StepExpect::Token(SyntaxKind::REGEX_STRING, r##"re#".*\.bzsb01"#"##),
+        StepExpect::Token(SyntaxKind::REGEX_STRING, r##"re#".*\.bzex01"#"##),
     ]);
 
     // Plain Rust 2024 (`Extensions::NONE`) must reject `re"..."` patterns.

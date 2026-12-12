@@ -2769,7 +2769,7 @@ fn with_native<'a>(mut profile: AString<'a>, store: &str, native: Option<crate::
     Ok(profile)
 }
 
-/// Grants explicit read-only Seatbelt access to a materialized `BZBI01` warm-boot image so
+/// Grants explicit read-only Seatbelt access to a materialized `BZEX01` warm-boot image so
 /// spawned helper binaries (`CARGO_BIN_EXE_*`) can open and read-only `mmap` the warm slab.
 #[cfg(any(target_os = "macos", test))]
 fn with_boot_image<'a>(mut profile: AString<'a>, image_path: &str) -> Result<AString<'a>, OneError> {
@@ -3134,6 +3134,8 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
         let mut bin_dir_text: Option<String<&Frame>> = None;
         #[cfg(target_os = "linux")]
         let mut bin_sock_dir_text: Option<String<&Frame>> = None;
+        #[cfg(target_os = "linux")]
+        let mut bin_extent_dir_text: Option<String<&Frame>> = None;
         #[cfg(target_os = "macos")]
         let mut bin_socket_text: Option<String<&Frame>> = None;
         #[cfg(target_os = "macos")]
@@ -3155,6 +3157,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                 #[cfg(target_os = "linux")]
                 {
                     bin_sock_dir_text = Some(String::from_str_in(bins_ref.sock_dir(), frame));
+                    bin_extent_dir_text = Some(String::from_str_in(bins_ref.extent_dir(), frame));
                 }
                 #[cfg(target_os = "macos")]
                 {
@@ -3219,6 +3222,7 @@ impl<'c> Launched<'c, '_, '_, '_, '_, '_, '_> {
                     cwd: self.place.dir,
                     bins_dir: bin_dir_text.as_ref().map(|s| s.as_str()),
                     bins_sock_dir: bin_sock_dir_text.as_ref().map(|s| s.as_str()),
+                    bins_extent_dir: bin_extent_dir_text.as_ref().map(|s| s.as_str()),
                     native_hex: self.native.map(|send| send.hex),
                     harnessed: self.tests.harnessed(),
                 },
@@ -5934,13 +5938,13 @@ mod should_panic_tests {
     fn with_boot_image_allows_exact_readonly_literal_and_rejects_unsafe_paths() {
         let alloc = blaze_own::testing::heap().alloc();
         let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
-        let image = std::format!("/h/{}/{}/records/0123456789abcdef.bzbi", blaze_paths::home::ROOT, blaze_paths::home::RUN);
+        let image = std::format!("/h/{}/0123456789abcdef", blaze_paths::home::EXTENTS);
         let profile = match with_boot_image(base, &image) {
             Ok(profile) => profile,
             Err(why) => panic!("safe boot image path refused: {why:?}"),
         };
         assert!(profile.as_str().ends_with(&std::format!("(allow file-read-data file-read-metadata (literal \"{image}\"))\n")));
-        for bad in ["/h/\"bad.bzbi", "/h/\\bad.bzbi", "/h/bad\n.bzbi"] {
+        for bad in ["/h/\"bad", "/h/\\bad", "/h/bad\n"] {
             let base = bstd::test::expect_ok(blaze_run::child::seatbelt("/h/.blaze/test/tmp/1/0/3", None, alloc));
             match with_boot_image(base, bad) {
                 Err(OneError::Profile { .. }) => {}

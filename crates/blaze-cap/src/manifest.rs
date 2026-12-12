@@ -2,7 +2,7 @@
 //! bounds) and Rule-74 verify-once [`VerifiedCapManifest`] decoder.
 //!
 //! Designed for embedding directly into AOT executables (`.blzcap` section in ELF/Mach-O/PE) and
-//! `WarmBootImage` (`.bzbi`). Encoding sorts and deduplicates every section so identical policies
+//! `WarmBootImage` (`BZEX01`). Encoding sorts and deduplicates every section so identical policies
 //! produce byte-identical manifests regardless of rule insertion order (Rule 25).
 
 #![blaze::sans_io]

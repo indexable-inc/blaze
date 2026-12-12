@@ -125,7 +125,7 @@ pub use drive::{Config, Driver, EditError, Error, Place, REACH, Records};
 pub use embed::{
     DEFAULT_EMBED_AREA_BYTES, DEFAULT_EMBED_DATA_BYTES, DEFAULT_EMBED_SLOTS, EmbedError, EmbedOpts,
     EmbeddedRuntime, LoadedBundle, MAX_CALL_I64_ARGS, NoExternalResolver, OutsideResolver,
-    RecordStore, ReloadItem, ReloadMode, ReloadPayload, ReloadReport, RootDigestMode,
+    RecordStore, ReloadItem, ReloadMode, ReloadPayload, ReloadReport,
     SliceResolver, StoreReadError, SymbolHandle,
 };
 #[cfg(unix)]

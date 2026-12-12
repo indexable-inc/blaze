@@ -154,8 +154,8 @@ stage_target() {
   if [[ "$TARGET" == aarch64-unknown-linux-gnu ]]; then
     bash .github/scripts/release-smoke.sh "$PWD/$SRC/blaze"
   fi
-  bounded 300 "$compiler" sysroot pack --out "dist/sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01" --target "$TARGET"
-  (cd dist && sha256sum "sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01" > "sysroot-v$BLAZE_RELEASE-$TARGET.bzsb01.sha256")
+  bounded 300 "$compiler" sysroot pack --out "dist/sysroot-v$BLAZE_RELEASE-$TARGET.bzex01" --target "$TARGET"
+  (cd dist && sha256sum "sysroot-v$BLAZE_RELEASE-$TARGET.bzex01" > "sysroot-v$BLAZE_RELEASE-$TARGET.bzex01.sha256")
 }
 
 use_native_compiler() {

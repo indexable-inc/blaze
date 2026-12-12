@@ -119,21 +119,17 @@ pub enum Tier {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct CodeId(pub [u8; 32]);
 
-/// Magic header for `WarmBootImage` version 1 (`BZBI01\0\0`), shared by `blaze-cli` (writer)
-/// and `blaze-launch-rt` (mmap loader).
-pub const WARM_BOOT_IMAGE_MAGIC: [u8; 8] = *b"BZBI01\0\0";
 pub const WARM_BOOT_IMAGE_ENV: &str = "BLAZE_LAUNCH_IMAGE";
 pub const WARM_BOOT_IMAGE_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE";
 pub const WARM_BOOT_IMAGE_DIGEST_ENV: &str = "BLAZE_LAUNCH_IMAGE_DIGEST";
 pub const WARM_BOOT_IMAGE_DIGEST_ENV_C: &core::ffi::CStr = c"BLAZE_LAUNCH_IMAGE_DIGEST";
-pub const WARM_BOOT_IMAGE_RECORD_DOMAIN: &str = "blaze-cli warm boot image rec 1";
-/// The maximum byte length of a BZBI01 image, embedded or on disk.
+/// The maximum byte length of a BZEX01 image, embedded or on disk.
 pub const MOST_BOOT_IMAGE_BYTES: usize = 512 << 20;
-/// A bundled BZBI01 image enters through C `main(argc, argv)`.
+/// A bundled BZEX01 image enters through C `main(argc, argv)`.
 pub const BUNDLE_C_MAIN_IMAGE_FLAG: u32 = 1 << 3;
-/// A bundled BZBI01 image enters through bstd's hosted entry.
+/// A bundled BZEX01 image enters through bstd's hosted entry.
 pub const BUNDLE_HOSTED_IMAGE_FLAG: u32 = 1 << 4;
-/// A bundled BZBI01 image may omit cold function bodies.
+/// A bundled BZEX01 image may omit cold function bodies.
 pub const BUNDLE_HOT_IMAGE_FLAG: u32 = 1 << 5;
 
 /// Capacity of the in-binary stub configuration slot in `blaze-launcher` (16 KiB, 4 KiB-aligned

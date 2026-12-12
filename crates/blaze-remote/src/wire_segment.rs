@@ -42,6 +42,7 @@ use blaze_cas::plain::{
     record_crc,
 };
 use blaze_format::wire_codec::{self, PayloadKind, WireCodecError};
+use blaze_ids::extent::{ExtentId, ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::{CodeRecord, ItemRows, Kind as _, SpanTable, Tag, TestIndex, TestPostings};
 use blaze_keyed::store::StoreError;
@@ -883,6 +884,7 @@ struct VerifiedRecord {
 pub struct VerifiedWireSegment<'w, A: Allocator + Copy> {
     wire: &'w [u8],
     described: Described,
+    pub(crate) extent: ExtentRef,
     decoded_streams: Vec<u8, A>,
     records: Vec<VerifiedRecord, A>,
 }
@@ -1172,7 +1174,12 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     // Stream the exact canonical BLPS bytes through BLAKE3 without copying payloads into a second
     // whole-segment buffer.
     let mut hasher = Hasher::new(BLPS_SEGMENT_DIGEST);
-    hasher.update(&header(namespace));
+    let mut extent = ExtentId::hasher(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, raw_len);
+    let mut absorb = |bytes: &[u8]| {
+        hasher.update(bytes);
+        extent.update(bytes);
+    };
+    absorb(&header(namespace));
 
     let mut index_buf: Vec<u8, A> = Vec::try_with_capacity_in(count.saturating_mul(ENTRY), alloc)?;
     let mut records: Vec<VerifiedRecord, A> = Vec::try_with_capacity_in(count, alloc)?;
@@ -1217,14 +1224,14 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
             *p = next_pos;
         }
 
-        hasher.update(payload);
+        absorb(payload);
         let entry_at = payload_at;
         payload_at = payload_at.saturating_add(u64::from(len_u32));
         let rem = usize::try_from(payload_at % ALIGN).unwrap_or(0);
         if rem != 0 {
             let pad = align_usize.saturating_sub(rem);
             if let Some(z) = ZEROS.get(..pad) {
-                hasher.update(z);
+                absorb(z);
                 payload_at = payload_at.saturating_add(u64::try_from(pad).unwrap_or(0));
             }
         }
@@ -1237,17 +1244,24 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
     if payload_at != index_at {
         return Err(WireSegmentError::Malformed { what: "streamed payload end disagrees with index_at", at: 24 });
     }
-    hasher.update(index_buf.as_slice());
+    absorb(index_buf.as_slice());
 
-    hasher.update(&footer_head(temperature, count_u32, index_at));
+    absorb(&footer_head(temperature, count_u32, index_at));
 
     let computed = hasher.finish();
     if computed != claimed {
         return Err(WireSegmentError::DigestMismatch { claimed, computed });
     }
 
+    // The BLPS digest excludes its own bytes. Extent identity covers the complete segment.
+    extent.update(&computed.0);
+    let extent = extent.finish().ok_or(WireSegmentError::Malformed {
+        what: "reconstructed extent length differs from raw length",
+        at: 24,
+    })?;
     Ok(VerifiedWireSegment {
         wire,
+        extent,
         described: Described { namespace, count: count_u32, index_at, digest: claimed },
         decoded_streams,
         records,
@@ -1255,7 +1269,7 @@ pub fn decode_wire_segment_verified<'w, A: Allocator + Copy>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use blaze_cas::plain::{Namespace, check_segment, seal_segment};
     use blaze_ids::ContentId;
     use blaze_keyed::exec::RecordRef;
@@ -1266,7 +1280,7 @@ mod tests {
 
     use super::*;
 
-    fn make_segment<A: Allocator + Copy>(records: &[(Tag, &[u8])], alloc: A) -> OwnVec<u8, A> {
+    pub(crate) fn make_segment<A: Allocator + Copy>(records: &[(Tag, &[u8])], alloc: A) -> OwnVec<u8, A> {
         let mut refs: OwnVec<(RecordRef, &[u8]), A> = OwnVec::with_capacity_in(records.len(), alloc);
         for (i, &(tag, payload)) in records.iter().enumerate() {
             let mut seed = [0u8; 10];

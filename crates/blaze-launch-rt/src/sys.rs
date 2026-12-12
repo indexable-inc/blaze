@@ -1744,7 +1744,7 @@ impl Data {
     }
 
     /// Adds `delta` (wrapping) to the little-endian 64-bit word at byte offset `offset` within
-    /// the reserved prefix of this data mapping (used during `BZBI01` load-time rebasing before
+    /// the reserved prefix of this data mapping (used during `BZEX01` load-time rebasing before
     /// any guest thread executes).
     pub(crate) fn add_u64_le(&mut self, offset: usize, delta: u64) -> Result<(), SysError> {
         if offset.checked_add(8).is_none_or(|end| end > self.end) {

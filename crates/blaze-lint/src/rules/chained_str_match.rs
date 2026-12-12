@@ -314,7 +314,7 @@ mod tests {
                 "application/gzip"
             } else if name.ends_with(".gz") {
                 "application/gzip"
-            } else if name.ends_with(".bzsb01") {
+            } else if name.ends_with(".bzex01") {
                 "application/x-blaze-bundle"
             } else {
                 "application/octet-stream"

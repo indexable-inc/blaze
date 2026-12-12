@@ -46,6 +46,8 @@ pub(crate) const VAR_SANDBOX_TEMP: &str = "BLAZE_LAUNCH_SANDBOX_TEMP";
 pub(crate) const VAR_BINS_DIR: &str = "BLAZE_LAUNCH_BINS_DIR";
 /// Environment variable naming the `CARGO_BIN_EXE_*` host code-server socket directory.
 pub(crate) const VAR_BINS_SOCK_DIR: &str = "BLAZE_LAUNCH_BINS_SOCK_DIR";
+/// Read-only helper image directory, separate from the served code records.
+pub(crate) const VAR_BINS_EXTENT_DIR: &str = "BLAZE_LAUNCH_BINS_EXTENT_DIR";
 /// Environment variable naming the launcher unwind sink (`fd:4` on Linux for harnessed tests).
 pub(crate) const VAR_UNWOUND_FILE: &str = "BLAZE_LAUNCH_UNWOUND_FILE";
 
@@ -58,6 +60,7 @@ pub(crate) struct LinuxSandboxInputs<'a> {
     pub(crate) cwd: &'a str,
     pub(crate) bins_dir: Option<&'a str>,
     pub(crate) bins_sock_dir: Option<&'a str>,
+    pub(crate) bins_extent_dir: Option<&'a str>,
     pub(crate) native_hex: Option<&'a str>,
     pub(crate) harnessed: bool,
 }
@@ -65,7 +68,7 @@ pub(crate) struct LinuxSandboxInputs<'a> {
 /// Validated proof of one Linux test launch's sandbox configuration (`verify-once`, rule 74).
 ///
 /// Built only by [`LinuxSandboxPlan::prepare`], guaranteeing every path (`temp`, `store`,
-/// `launcher`, `cwd`, optional `bins_dir` / `bins_sock_dir`, optional `native_hex`) satisfies
+/// `launcher`, `cwd`, optional helper stub, socket and extent directories, optional `native_hex`) satisfies
 /// `enter_test_sandbox`'s absolute/NUL-free/length invariants and that
 /// `BLAZE_LAUNCH_UNWOUND_FILE=fd:4` stays synchronized with `TestSandbox::unwound_channel`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -73,6 +76,7 @@ pub(crate) struct LinuxSandboxPlan<'a> {
     temp: &'a str,
     bins_dir: Option<&'a str>,
     bins_sock_dir: Option<&'a str>,
+    bins_extent_dir: Option<&'a str>,
     harnessed: bool,
 }
 
@@ -109,6 +113,14 @@ impl<'a> LinuxSandboxPlan<'a> {
         if let Some(sock_dir) = inputs.bins_sock_dir {
             validate_abs_path("bins_sock_dir", sock_dir, frame)?;
         }
+        if let Some(dir) = inputs.bins_extent_dir {
+            validate_abs_path("bins_extent_dir", dir, frame)?;
+        }
+        if inputs.bins_dir.is_some() != inputs.bins_extent_dir.is_some()
+            || inputs.bins_dir.is_some() != inputs.bins_sock_dir.is_some()
+        {
+            return Err(OneError::Profile { why: "Linux test helpers require stub, socket and extent directories together".into() });
+        }
         if let Some(hex) = inputs.native_hex {
             if hex.is_empty() || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 let text = bstd::mem::format_in!(
@@ -135,6 +147,7 @@ impl<'a> LinuxSandboxPlan<'a> {
             temp: inputs.temp,
             bins_dir: inputs.bins_dir,
             bins_sock_dir: inputs.bins_sock_dir,
+            bins_extent_dir: inputs.bins_extent_dir,
             harnessed: inputs.harnessed,
         })
     }
@@ -149,6 +162,9 @@ impl<'a> LinuxSandboxPlan<'a> {
         if let Some(sock_dir) = self.bins_sock_dir {
             out.push((VAR_BINS_SOCK_DIR, sock_dir));
         }
+        if let Some(dir) = self.bins_extent_dir {
+            out.push((VAR_BINS_EXTENT_DIR, dir));
+        }
         if self.harnessed {
             out.push((VAR_UNWOUND_FILE, UNWOUND_FD_ENV));
         }
@@ -162,7 +178,7 @@ impl<'a> LinuxSandboxPlan<'a> {
     }
 
     /// Number of read-only subtrees (`store`, `cwd`, optional `bins_dir`, optional
-    /// `bins_sock_dir`) preserved across `enter_test_sandbox`'s masked `/tmp` mount (capped at 6
+    /// `bins_sock_dir`, `bins_extent_dir`) preserved across the masked `/tmp` mount (capped at 6
     /// inside `blaze_sys::linux::confine::enter_test_sandbox`).
     #[cfg(test)]
     pub(crate) const fn keep_ro_count(&self) -> usize {
@@ -171,6 +187,9 @@ impl<'a> LinuxSandboxPlan<'a> {
             count += 1;
         }
         if self.bins_sock_dir.is_some() {
+            count += 1;
+        }
+        if self.bins_extent_dir.is_some() {
             count += 1;
         }
         count
@@ -218,6 +237,7 @@ mod tests {
             cwd: "/workspace/crates/demo",
             bins_dir: None,
             bins_sock_dir: None,
+            bins_extent_dir: None,
             native_hex: None,
             harnessed: true,
         }
@@ -245,6 +265,7 @@ mod tests {
             LinuxSandboxInputs {
                 bins_dir: Some("/tmp/blaze-bins/row-0"),
                 bins_sock_dir: Some("/tmp/blaze-bins/sock"),
+                bins_extent_dir: Some("/tmp/home/.blaze/store/extents"),
                 native_hex: Some("0123456789abcdef"),
                 ..base_inputs()
             },
@@ -253,7 +274,7 @@ mod tests {
 
         assert_eq!(plan.temp(), "/home/user/.blaze/test/tmp/suite/0");
         assert!(plan.harnessed());
-        assert_eq!(plan.keep_ro_count(), 4);
+        assert_eq!(plan.keep_ro_count(), 5);
 
         let mut env: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
         env.push(("BLAZE_LAUNCH_FD", "3"));
@@ -267,6 +288,7 @@ mod tests {
         assert!(env.iter().any(|&(k, v)| k == VAR_SANDBOX_TEMP && v == plan.temp()));
         assert!(env.iter().any(|&(k, v)| k == VAR_BINS_DIR && v == "/tmp/blaze-bins/row-0"));
         assert!(env.iter().any(|&(k, v)| k == VAR_BINS_SOCK_DIR && v == "/tmp/blaze-bins/sock"));
+        assert!(env.iter().any(|&(k, v)| k == VAR_BINS_EXTENT_DIR && v == "/tmp/home/.blaze/store/extents"));
         assert!(env.iter().any(|&(k, v)| k == VAR_UNWOUND_FILE && v == UNWOUND_FD_ENV));
 
         // Unharnessed tests omit the fd-4 unwind env var and keep `keep_ro_count` at 2 without bins.
@@ -281,6 +303,7 @@ mod tests {
         assert!(!env2.iter().any(|&(k, _)| k == VAR_UNWOUND_FILE));
         assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_DIR));
         assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_SOCK_DIR));
+        assert!(!env2.iter().any(|&(k, _)| k == VAR_BINS_EXTENT_DIR));
     }
 
     #[test]
@@ -305,6 +328,19 @@ mod tests {
 
         let msg = expect_profile_err(LinuxSandboxPlan::prepare(LinuxSandboxInputs { bins_sock_dir: Some("rel/sock"), ..base_inputs() }, &frame));
         assert!(msg.contains("`bins_sock_dir`") && msg.contains("not absolute"), "{msg}");
+
+        let msg = expect_profile_err(LinuxSandboxPlan::prepare(LinuxSandboxInputs { bins_extent_dir: Some("rel/extents"), ..base_inputs() }, &frame));
+        assert!(msg.contains("`bins_extent_dir`") && msg.contains("not absolute"), "{msg}");
+
+        let msg = expect_profile_err(LinuxSandboxPlan::prepare(
+            LinuxSandboxInputs {
+                bins_dir: Some("/tmp/blaze-bins/row-0"),
+                bins_sock_dir: Some("/tmp/blaze-bins/sock"),
+                ..base_inputs()
+            },
+            &frame,
+        ));
+        assert!(msg.contains("extent directories together"), "{msg}");
 
         // NUL bytes refused.
         let msg = expect_profile_err(LinuxSandboxPlan::prepare(LinuxSandboxInputs { temp: "/tmp/bad\0path", ..base_inputs() }, &frame));

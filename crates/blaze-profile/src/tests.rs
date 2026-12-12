@@ -6,18 +6,29 @@
 
 #![blaze::sans_io]
 
+use blaze_ids::extent::{
+    ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN, ManifestRole,
+    STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
+};
 use blaze_own::testing::{Counting, every_failure, heap};
 use blaze_own::{BrandedAlloc, LinearGuard, UnmanagedVec, with_brand};
 
 use crate::{
-    AppHash, CodeRecordHash, CodeRecordInput, GcPolicy, GenerationId, ProfileError, ProfileStore,
-    ReclaimPlan, ResolutionSource, WIRE_DIGEST_LEN, WIRE_FLAGS_NONE, WIRE_HEADER_LEN, WIRE_MAGIC,
-    WIRE_VERSION, compute_code_record_hash, compute_def_hash, compute_generation_hash,
-    compute_payload_digest, compute_wire_root_digest,
+    AppHash, CodeRecordContext, CodeRecordHash, CodeRecordIdentity, CodeRecordInput, GcPolicy,
+    GenerationId, ProfileError, ProfileStore,
+    ReclaimPlan, ResolutionSource, compute_code_record_hash, compute_def_hash, record_payload_digest,
+    empty_generation_hash,
 };
 
 const TARGET_TRIPLE: &str = "aarch64-apple-darwin";
 const TARGET_CHIP: &str = "apple-m4";
+const CONTEXT: CodeRecordContext = CodeRecordContext {
+    abi_version: 1,
+    cpu_features: [2; 32],
+    layout_digest: [3; 32],
+    producer_semantics: 4,
+    opt_assumptions: [5; 32],
+};
 
 /// Helper constructing a verified [`CodeRecordInput`] from canonical definition tag + bytes.
 fn make_record<'a>(
@@ -27,11 +38,37 @@ fn make_record<'a>(
     payload: &'a [u8],
 ) -> CodeRecordInput<'a> {
     CodeRecordInput {
-        def_hash: compute_def_hash(def_tag),
-        mono_args,
-        target_chip,
-        expected_payload_digest: compute_payload_digest(payload),
+        identity: CodeRecordIdentity {
+            def_hash: compute_def_hash(def_tag),
+            mono_args,
+            target_chip,
+            context: CONTEXT,
+        },
+        expected_payload_digest: record_payload_digest(target_chip, payload),
         payload,
+    }
+}
+
+#[test]
+fn code_record_identity_separates_all_dimensions_and_field_boundaries() {
+    let base = make_record(b"f", b"a", "bc", b"code").identity;
+    let hash = compute_code_record_hash(base);
+    for context in [
+        CodeRecordContext { abi_version: 2, ..CONTEXT },
+        CodeRecordContext { cpu_features: [7; 32], ..CONTEXT },
+        CodeRecordContext { layout_digest: [7; 32], ..CONTEXT },
+        CodeRecordContext { producer_semantics: 5, ..CONTEXT },
+        CodeRecordContext { opt_assumptions: [7; 32], ..CONTEXT },
+    ] {
+        assert_ne!(hash, compute_code_record_hash(CodeRecordIdentity { context, ..base }));
+    }
+    for changed in [
+        CodeRecordIdentity { def_hash: compute_def_hash(b"g"), ..base },
+        CodeRecordIdentity { mono_args: b"ab", ..base },
+        CodeRecordIdentity { target_chip: "c", ..base },
+        CodeRecordIdentity { mono_args: b"ab", target_chip: "c", ..base },
+    ] {
+        assert_ne!(hash, compute_code_record_hash(changed));
     }
 }
 
@@ -145,14 +182,6 @@ fn four_apps_cross_app_coderecord_dedup_and_verify_once() {
             assert_eq!(page.app_ref_count(), 4);
         }
 
-        // Different mono_args or target_chip must NEVER falsely deduplicate.
-        let h_u8 = compute_code_record_hash(r_bstd_vec.def_hash, b"u8", TARGET_CHIP);
-        let h_u64 = compute_code_record_hash(r_bstd_vec.def_hash, b"u64", TARGET_CHIP);
-        let h_x86 = compute_code_record_hash(r_bstd_vec.def_hash, b"u8", "znver5");
-        assert_ne!(h_u8, h_u64);
-        assert_ne!(h_u8, h_x86);
-        assert_ne!(h_u64, h_x86);
-
         // Verify-once invariant (Rule 74 & Rule 23): launching/reading verified pages 100x
         // performs ZERO additional BLAKE3 verifications.
         let verifs_after_install = store.registry().install_verifications();
@@ -189,14 +218,8 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
         let mut tampered_payload = good_payload;
         tampered_payload[257] ^= 0x01; // 1-bit flip!
 
-        let expected_digest = compute_payload_digest(&good_payload);
-        let bad_input = CodeRecordInput {
-            def_hash: compute_def_hash(b"bstd::crypto::verify"),
-            mono_args: b"",
-            target_chip: TARGET_CHIP,
-            expected_payload_digest: expected_digest,
-            payload: &tampered_payload,
-        };
+        let valid_input = make_record(b"bstd::crypto::verify", b"", TARGET_CHIP, &good_payload);
+        let bad_input = CodeRecordInput { payload: &tampered_payload, ..valid_input };
 
         let err = store
             .install_app(&alloc, "evil", TARGET_TRIPLE, &[bad_input])
@@ -207,24 +230,14 @@ fn tampered_coderecord_and_conflict_rejected_loudly() {
         assert_eq!(store.registry().live_page_count(), 0);
 
         // Install valid app first.
-        let valid_input = CodeRecordInput {
-            def_hash: compute_def_hash(b"bstd::crypto::verify"),
-            mono_args: b"",
-            target_chip: TARGET_CHIP,
-            expected_payload_digest: expected_digest,
-            payload: &good_payload,
-        };
         let _ = store
             .install_app(&alloc, "good", TARGET_TRIPLE, &[valid_input])
             .expect("install good");
 
-        // Conflicting payload claiming same (def_hash, mono_args, target_chip) must fail loudly.
+        // The same compilation identity cannot describe two distinct payloads.
         let conflicting_input = CodeRecordInput {
-            def_hash: compute_def_hash(b"bstd::crypto::verify"),
-            mono_args: b"",
-            target_chip: TARGET_CHIP,
-            expected_payload_digest: compute_payload_digest(&tampered_payload),
-            payload: &tampered_payload,
+            expected_payload_digest: record_payload_digest(bad_input.identity.target_chip, &tampered_payload),
+            ..bad_input
         };
         let conflict_err = store
             .install_app(&alloc, "spoof", TARGET_TRIPLE, &[conflicting_input])
@@ -476,7 +489,7 @@ fn assert_gc_oracle<'id, A: core::alloc::Allocator>(
     );
 
     // 2. Soundness: every binding in every surviving generation & directory pin resolves to an
-    //    installed manifest whose every CodeRecord page is live and matches its PayloadDigest.
+    //    installed manifest whose every CodeRecord page is live and matches its ExtentId.
     for g in store.generations().generations() {
         for b in g.bindings.as_slice() {
             let m = store
@@ -488,7 +501,7 @@ fn assert_gc_oracle<'id, A: core::alloc::Allocator>(
                     .registry()
                     .read_verified_page_by_hash(&rec.record_hash)
                     .expect("surviving app CodeRecord must be live");
-                assert_eq!(compute_payload_digest(page.bytes()), rec.payload_digest);
+                assert_eq!(record_payload_digest(page.identity().target_chip, page.bytes()), rec.payload_digest);
             }
         }
     }
@@ -502,7 +515,7 @@ fn assert_gc_oracle<'id, A: core::alloc::Allocator>(
                 .registry()
                 .read_verified_page_by_hash(&rec.record_hash)
                 .expect("pinned dir CodeRecord must be live");
-            assert_eq!(compute_payload_digest(page.bytes()), rec.payload_digest);
+            assert_eq!(record_payload_digest(page.identity().target_chip, page.bytes()), rec.payload_digest);
         }
     }
 }
@@ -528,12 +541,10 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
         let r_rg = make_record(b"ripgrep::only", b"", TARGET_CHIP, &rg_only);
         let r_arbor = make_record(b"arbor::only", b"", TARGET_CHIP, &arbor_only);
 
-        let bstd_hash = compute_code_record_hash(r_bstd.def_hash, r_bstd.mono_args, TARGET_CHIP);
-        let blake3_hash =
-            compute_code_record_hash(r_blake3.def_hash, r_blake3.mono_args, TARGET_CHIP);
-        let v1_rec_hash = compute_code_record_hash(r_v1.def_hash, r_v1.mono_args, TARGET_CHIP);
-        let arbor_rec_hash =
-            compute_code_record_hash(r_arbor.def_hash, r_arbor.mono_args, TARGET_CHIP);
+        let bstd_hash = compute_code_record_hash(r_bstd.identity);
+        let blake3_hash = compute_code_record_hash(r_blake3.identity);
+        let v1_rec_hash = compute_code_record_hash(r_v1.identity);
+        let arbor_rec_hash = compute_code_record_hash(r_arbor.identity);
 
         let blaze_v1 = store
             .install_app(&alloc, "blaze", TARGET_TRIPLE, &[r_bstd, r_blake3, r_v1])
@@ -688,11 +699,117 @@ fn gc_reclaims_dead_gen_preserves_shared_and_planted_bug_controls() {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Deterministic BZPROF01 Wire Round-Trip & 1-Bit Corruption Rejection
+// 6. Deterministic BZEX01 Wire Round-Trip & 1-Bit Corruption Rejection
 // ---------------------------------------------------------------------------
 
 #[test]
-fn wire_bzprof01_roundtrip_determinism_and_1bit_corruption() {
+fn profile_payloads_share_extent_identity_by_role() {
+    let bytes = b"same bytes";
+    for (chip, kind) in [
+        (TARGET_CHIP, ExtentKind::Executable),
+        (crate::AUXILIARY_CHIP, ExtentKind::ColdPayload),
+        (crate::SEGMENT_CHIP, ExtentKind::ReadOnly),
+    ] {
+        assert_eq!(record_payload_digest(chip, bytes), ExtentRef::new(kind, STORE_EXTENT_ALIGNMENT, bytes).id);
+    }
+}
+
+#[test]
+fn exhausted_generation_keeps_wire_and_active_root_unchanged() {
+    let counting = Counting::new(heap().alloc());
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        let app = store
+            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
+            .expect("install");
+        let active = store.promote(&alloc, "tool", app).expect("active");
+        store.generations.set_wire_header_state(u64::MAX - 1, Some(active)).expect("last valid next id");
+        let before = LinearGuard::new(store.encode_wire(&alloc).expect("before"), |e| e.free(&alloc));
+        assert_eq!(store.remove_command(&alloc, "tool"), Err(ProfileError::GenerationIdOverflow));
+        let after = LinearGuard::new(store.encode_wire(&alloc).expect("after"), |e| e.free(&alloc));
+        assert_eq!(before.as_bytes(), after.as_bytes());
+        let loaded = LinearGuard::new(
+            ProfileStore::decode_wire(&alloc, after.as_bytes()).expect("round trip"),
+            |d| d.free(&alloc),
+        );
+        assert_eq!(loaded.store.generations().active_generation_id(), Some(active));
+        assert_eq!(loaded.store.generations().next_generation_id(), u64::MAX - 1);
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn generation_wire_shares_unchanged_bindings_across_branches_and_gc() {
+    let counting = Counting::new(heap().alloc());
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(&counting, brand);
+        let mut store = LinearGuard::new(ProfileStore::new(), |s| s.free(&alloc));
+        let first = store
+            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v1", b"", TARGET_CHIP, b"one")])
+            .expect("install v1");
+        let second = store
+            .install_app(&alloc, "tool", TARGET_TRIPLE, &[make_record(b"v2", b"", TARGET_CHIP, b"two")])
+            .expect("install v2");
+        let names = [
+            "a", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al",
+            "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay",
+        ];
+        let base = store.promote_batch(&alloc, &names.map(|name| (name, first))).expect("base");
+        let initial = LinearGuard::new(store.encode_wire(&alloc).expect("base wire"), |e| e.free(&alloc));
+        let mut tip = base;
+        for round in 0..24 {
+            let app = if round % 2 == 0 { second } else { first };
+            tip = store.promote(&alloc, "a", app).expect("replace prefix");
+        }
+        let log = store.generations();
+        assert_eq!(
+            log.get_generation(base).expect("base").root_hash,
+            log.get_generation(tip).expect("tip").root_hash
+        );
+        store.switch_generation(base).expect("fork");
+        let fork = store.remove_command(&alloc, "a").expect("delete prefix");
+        let image = LinearGuard::new(store.encode_wire(&alloc).expect("history"), |e| e.free(&alloc));
+        // Even just the unchanged app hashes in flat snapshots would exceed this bound.
+        assert!(image.as_bytes().len() - initial.as_bytes().len() < 25 * (names.len() - 1) * 32);
+        let mut decoded = LinearGuard::new(
+            ProfileStore::decode_wire(&alloc, image.as_bytes()).expect("decode history"),
+            |d| d.free(&alloc),
+        );
+        let restored = &mut decoded.store;
+        assert_eq!(restored.generations().active_generation_id(), Some(fork));
+        assert_eq!(restored.resolve_command_canonical("/", "a").expect("deleted"), None);
+        assert_eq!(restored.rollback().expect("fork parent"), base);
+        restored.switch_generation(tip).expect("other branch");
+        restored.rollback().expect("previous replacement");
+        assert_eq!(
+            restored.resolve_command_canonical("/", "a").expect("lookup").map(|r| r.app_hash),
+            Some(second)
+        );
+
+        // Removing the parent must leave the surviving branch independently decodable.
+        restored.switch_generation(fork).expect("select fork");
+        let plan = LinearGuard::new(restored.plan_gc(&alloc, GcPolicy::strict()).expect("plan"), |p| {
+            p.free(&alloc)
+        });
+        restored.apply_gc(&alloc, &plan).expect("prune");
+        let pruned = LinearGuard::new(restored.encode_wire(&alloc).expect("encode fork"), |e| e.free(&alloc));
+        let mut survivor = LinearGuard::new(
+            ProfileStore::decode_wire(&alloc, pruned.as_bytes()).expect("decode fork"),
+            |d| d.free(&alloc),
+        );
+        assert_eq!(survivor.store.rollback(), Err(ProfileError::GenerationNotFound { id: base }));
+        let active = survivor.store.generations().active_generation().expect("surviving fork");
+        assert_eq!(active.lookup("a"), None);
+        for name in &names[1..] {
+            assert_eq!(active.lookup(name), Some(first));
+        }
+    });
+    counting.assert_empty();
+}
+
+#[test]
+fn wire_bzex01_roundtrip_determinism_and_1bit_corruption() {
     let counting = Counting::new(heap().alloc());
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
@@ -746,7 +863,11 @@ fn wire_bzprof01_roundtrip_determinism_and_1bit_corruption() {
             e.free(&alloc)
         });
 
-        assert_eq!(&enc_a.as_bytes()[..8], &WIRE_MAGIC);
+        let manifest = UnifiedExtentManifest::decode(enc_a.as_bytes()).expect("authenticated prefix");
+        assert_eq!(manifest.header.mode, ExtentManifestMode::ProfileGraph);
+        assert_eq!(manifest.header.role, ManifestRole::Profile);
+        assert_eq!(manifest.header.root, enc_a.root_digest.0);
+        assert_eq!(manifest.entries().count(), store_a.registry().live_page_count());
         assert_eq!(enc_a.root_digest, enc_b.root_digest);
         assert_eq!(enc_a.as_bytes(), enc_b.as_bytes());
 
@@ -770,34 +891,22 @@ fn wire_bzprof01_roundtrip_determinism_and_1bit_corruption() {
             store_a.resolve_command_canonical("/other", "ix").expect("res")
         );
 
-        // Re-encoding decoded store reproduces byte-for-byte identical BZPROF01 wire image.
+        // Re-encoding decoded store reproduces byte-for-byte identical BZEX01 wire image.
         let enc_rt = LinearGuard::new(
             decoded.store.encode_wire(&alloc).expect("re-encode"),
             |e| e.free(&alloc),
         );
         assert_eq!(enc_rt.as_bytes(), enc_a.as_bytes());
 
-        // 1-bit corruption at EVERY structural offset (header, payload, manifests, generations,
-        // directory pins, and trailing BLAKE3 digest) MUST be rejected!
+        // Probe header fields, root, contract, extent table and payloads.
         let orig = enc_a.as_bytes();
         let len = orig.len();
-        assert!(len > WIRE_HEADER_LEN + WIRE_DIGEST_LEN + 64);
-
-        // Exact offset of first page payload byte:
-        // header (16) + page_count (4) + 3 hashes (96) + mono_len (4) + mono + chip_len (4) + chip + payload_len (4)
-        // Minimum header-to-first-payload offset is > 130; probe offset 150 hits first page payload directly.
+        let table = MANIFEST_HEADER_LEN + manifest.contract.len();
         let probe_offsets = [
-            0usize,                      // magic byte 0
-            7,                           // magic byte 7
-            8,                           // version byte
-            10,                          // flags byte
-            12,                          // body_len byte
-            WIRE_HEADER_LEN,             // page_count
-            WIRE_HEADER_LEN + 150,       // inside first CodeRecord payload bytes
-            len / 2,                     // mid body
-            len - WIRE_DIGEST_LEN - 1,   // last body byte (dir pin)
-            len - WIRE_DIGEST_LEN,       // first digest byte
-            len - 1,                     // last digest byte
+            0usize, 6, 7, 8, 12, 16, MANIFEST_HEADER_LEN - 1,
+            MANIFEST_HEADER_LEN, MANIFEST_HEADER_LEN + 150,
+            table - 1, table, manifest.header.prefix_len - 1,
+            manifest.header.prefix_len, len - 1,
         ];
         for &offset in &probe_offsets {
             let mut corrupted = LinearGuard::new(
@@ -810,6 +919,24 @@ fn wire_bzprof01_roundtrip_determinism_and_1bit_corruption() {
             assert!(res.is_err(), "1-bit flip at offset {offset} MUST be rejected");
             if let Ok(d) = res {
                 d.free(&alloc);
+            }
+        }
+
+        // A valid outer root cannot authorize a contradictory startup bit.
+        let mut forged = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
+        forged.try_extend_from_slice(&alloc, orig).expect("copy");
+        forged.as_mut_slice()[table] ^= 1;
+        let header = UnifiedExtentManifest::encode(
+            manifest.header.mode, manifest.header.role, manifest.contract,
+            &forged.as_slice()[table..manifest.header.prefix_len],
+        ).expect("recompute manifest root");
+        forged.as_mut_slice()[..MANIFEST_HEADER_LEN].copy_from_slice(&header);
+        match ProfileStore::decode_wire(&alloc, forged.as_slice()) {
+            Err(ProfileError::WireRecordMetadataMismatch { .. }) => {}
+            Err(error) => panic!("expected descriptor mismatch, got {error:?}"),
+            Ok(decoded) => {
+                decoded.free(&alloc);
+                panic!("accepted a startup bit contradicting the producer");
             }
         }
 
@@ -894,19 +1021,37 @@ fn exhaustive_oom_zero_leaks_and_no_panics() {
 // 8. Crafted-Wire Inner Validation (Valid Outer Checksum, Malicious Body)
 // ---------------------------------------------------------------------------
 
+fn append_context<'id, A: core::alloc::Allocator>(
+    alloc: &BrandedAlloc<'id, A>,
+    body: &mut UnmanagedVec<'id, u8>,
+) {
+    body.try_extend_from_slice(alloc, &CONTEXT.abi_version.to_le_bytes()).expect("ABI");
+    body.try_extend_from_slice(alloc, &CONTEXT.cpu_features).expect("CPU");
+    body.try_extend_from_slice(alloc, &CONTEXT.layout_digest).expect("layout");
+    body.try_extend_from_slice(alloc, &CONTEXT.producer_semantics.to_le_bytes()).expect("producer");
+    body.try_extend_from_slice(alloc, &CONTEXT.opt_assumptions).expect("assumptions");
+}
+
 fn wrap_wire_body<'id, A: core::alloc::Allocator>(
     alloc: &BrandedAlloc<'id, A>,
     body: &[u8],
+    payload: Option<&[u8]>,
 ) -> UnmanagedVec<'id, u8> {
+    let entry = payload.map(|bytes| ExtentEntry {
+        extent: ExtentRef::new(ExtentKind::Executable, STORE_EXTENT_ALIGNMENT, bytes),
+        startup: true,
+    }.encode());
+    let table = entry.as_ref().map_or(&[][..], |bytes| &bytes[..]);
+    let header = UnifiedExtentManifest::encode(
+        ExtentManifestMode::ProfileGraph, ManifestRole::Profile, body, table,
+    ).expect("authenticated test manifest");
     let mut wire = UnmanagedVec::new();
-    wire.try_extend_from_slice(alloc, &WIRE_MAGIC).expect("magic");
-    wire.try_extend_from_slice(alloc, &WIRE_VERSION.to_le_bytes()).expect("ver");
-    wire.try_extend_from_slice(alloc, &WIRE_FLAGS_NONE.to_le_bytes()).expect("flags");
-    let body_len = u32::try_from(body.len()).expect("len");
-    wire.try_extend_from_slice(alloc, &body_len.to_le_bytes()).expect("body_len");
-    wire.try_extend_from_slice(alloc, body).expect("body");
-    let digest = compute_wire_root_digest(wire.as_slice());
-    wire.try_extend_from_slice(alloc, digest.as_bytes()).expect("digest");
+    wire.try_extend_from_slice(alloc, &header).expect("header");
+    wire.try_extend_from_slice(alloc, body).expect("contract");
+    wire.try_extend_from_slice(alloc, table).expect("table");
+    if let Some(bytes) = payload {
+        wire.try_extend_from_slice(alloc, bytes).expect("payload");
+    }
     wire
 }
 
@@ -916,29 +1061,45 @@ fn crafted_wire_inner_validation_adversarial() {
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(&counting, brand);
 
+        let bundle = UnifiedExtentManifest::encode(
+            ExtentManifestMode::InlineStream, ManifestRole::StoreBundle, &[], &[],
+        ).expect("authenticated bundle header");
+        let mut oversized = UnifiedExtentManifest::encode(
+            ExtentManifestMode::ProfileGraph, ManifestRole::Profile, &[], &[],
+        ).expect("profile header");
+        oversized[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+        for (header, expected) in [
+            (bundle, ProfileError::WireWrongRole),
+            (oversized, ProfileError::WireLimitExceeded),
+        ] {
+            match ProfileStore::decode_wire(&alloc, &header) {
+                Err(error) => assert_eq!(error, expected),
+                Ok(decoded) => {
+                    decoded.free(&alloc);
+                    panic!("accepted an invalid profile header");
+                }
+            }
+        }
+
         // 1. Forged CodeRecordHash (valid payload digest & valid outer BLAKE3 checksum, wrong key!).
         {
             let payload = [0x99u8; 32];
             let def = compute_def_hash(b"legit::fn");
-            let pd = compute_payload_digest(&payload);
             let forged_key = CodeRecordHash::from_bytes([0xDE; 32]);
             let mut body = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            body.try_extend_from_slice(&alloc, &1u32.to_le_bytes()).expect("pc");
             body.try_extend_from_slice(&alloc, forged_key.as_bytes()).expect("rk");
-            body.try_extend_from_slice(&alloc, pd.as_bytes()).expect("pd");
             body.try_extend_from_slice(&alloc, def.as_bytes()).expect("def");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("mono len");
             body.try_extend_from_slice(&alloc, &8u32.to_le_bytes()).expect("chip len");
             body.try_extend_from_slice(&alloc, b"apple-m4").expect("chip");
-            body.try_extend_from_slice(&alloc, &32u32.to_le_bytes()).expect("plen");
-            body.try_extend_from_slice(&alloc, &payload).expect("payload");
+            append_context(&alloc, &mut body);
             // 0 apps, empty gens, 0 pins
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("apps");
             body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("next");
             body.try_extend_from_slice(&alloc, &0u64.to_le_bytes()).expect("active");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("gens");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("pins");
-            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice()), |v| v.free(&alloc));
+            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice(), Some(&payload)), |v| v.free(&alloc));
             match ProfileStore::decode_wire(&alloc, wire.as_slice()) {
                 Err(ProfileError::WireRecordHashMismatch { expected, .. }) => {
                     assert_eq!(expected, forged_key);
@@ -955,25 +1116,26 @@ fn crafted_wire_inner_validation_adversarial() {
         {
             let payload = [0x88u8; 16];
             let def = compute_def_hash(b"orphan::fn");
-            let rk = compute_code_record_hash(def, b"", TARGET_CHIP);
-            let pd = compute_payload_digest(&payload);
+            let rk = compute_code_record_hash(CodeRecordIdentity {
+                def_hash: def,
+                mono_args: b"",
+                target_chip: TARGET_CHIP,
+                context: CONTEXT,
+            });
             let mut body = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            body.try_extend_from_slice(&alloc, &1u32.to_le_bytes()).expect("pc");
             body.try_extend_from_slice(&alloc, rk.as_bytes()).expect("rk");
-            body.try_extend_from_slice(&alloc, pd.as_bytes()).expect("pd");
             body.try_extend_from_slice(&alloc, def.as_bytes()).expect("def");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("mono");
             let chip_len = u32::try_from(TARGET_CHIP.len()).expect("clen");
             body.try_extend_from_slice(&alloc, &chip_len.to_le_bytes()).expect("clen");
             body.try_extend_from_slice(&alloc, TARGET_CHIP.as_bytes()).expect("chip");
-            body.try_extend_from_slice(&alloc, &16u32.to_le_bytes()).expect("plen");
-            body.try_extend_from_slice(&alloc, &payload).expect("payload");
+            append_context(&alloc, &mut body);
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 apps");
             body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("next");
             body.try_extend_from_slice(&alloc, &0u64.to_le_bytes()).expect("active");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 gens");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 pins");
-            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice()), |v| v.free(&alloc));
+            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice(), Some(&payload)), |v| v.free(&alloc));
             match ProfileStore::decode_wire(&alloc, wire.as_slice()) {
                 Err(ProfileError::WireOrphanPage { record_hash }) => assert_eq!(record_hash, rk),
                 Ok(d) => {
@@ -984,76 +1146,49 @@ fn crafted_wire_inner_validation_adversarial() {
             }
         }
 
-        // 3. Inflated count (claims 500,000 pages in a 4-byte body) rejected with WireTruncated
+        // 3. Inflated count (claims 200,000 apps in a 4-byte body) rejected with WireTruncated
         //    BEFORE any allocation!
         {
             let mut body = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            body.try_extend_from_slice(&alloc, &500_000u32.to_le_bytes()).expect("pc");
-            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice()), |v| v.free(&alloc));
+            body.try_extend_from_slice(&alloc, &200_000u32.to_le_bytes()).expect("apps");
+            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice(), None), |v| v.free(&alloc));
             match ProfileStore::decode_wire(&alloc, wire.as_slice()) {
                 Err(ProfileError::WireTruncated) => {}
                 Ok(d) => {
                     d.free(&alloc);
-                    panic!("inflated page_count must fail");
+                    panic!("inflated app_count must fail");
                 }
                 Err(other) => panic!("expected WireTruncated, got {other:?}"),
             }
         }
 
-        // 4. Self-parent generation (`id = 1, parent = Some(1)`) rejected with WireInvalidParent!
-        {
-            let g1 = GenerationId::new(1).expect("g1");
-            let gh = compute_generation_hash(g1, Some(g1), &[]);
+        // Isolate each generation invariant with a valid outer checksum.
+        let g1 = GenerationId::new(1).expect("g1");
+        let empty = empty_generation_hash();
+        let forged = crate::GenerationHash::ZERO;
+        for (active, parent, root, expected) in [
+            (1u64, 1u64, empty, ProfileError::WireInvalidParent { id: g1, parent: g1 }),
+            (0, 0, empty, ProfileError::WireMissingActiveGeneration),
+            (1, 0, forged, ProfileError::WireGenerationHashMismatch { expected: forged, actual: empty }),
+        ] {
             let mut body = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 pages");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 apps");
             body.try_extend_from_slice(&alloc, &2u64.to_le_bytes()).expect("next");
-            body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("active");
+            body.try_extend_from_slice(&alloc, &active.to_le_bytes()).expect("active");
             body.try_extend_from_slice(&alloc, &1u32.to_le_bytes()).expect("1 gen");
             body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("id 1");
-            body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("parent 1");
+            body.try_extend_from_slice(&alloc, &parent.to_le_bytes()).expect("parent");
             body.try_push(&alloc, 0u8).expect("unpinned");
-            body.try_extend_from_slice(&alloc, gh.as_bytes()).expect("gh");
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 bindings");
+            body.try_extend_from_slice(&alloc, root.as_bytes()).expect("root");
+            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 changes");
             body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 pins");
-            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice()), |v| v.free(&alloc));
+            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice(), None), |v| v.free(&alloc));
             match ProfileStore::decode_wire(&alloc, wire.as_slice()) {
-                Err(ProfileError::WireInvalidParent { id, parent }) => {
-                    assert_eq!(id, g1);
-                    assert_eq!(parent, g1);
-                }
+                Err(error) => assert_eq!(error, expected),
                 Ok(d) => {
                     d.free(&alloc);
-                    panic!("self-parent generation must be rejected");
+                    panic!("expected {expected:?}");
                 }
-                Err(other) => panic!("expected WireInvalidParent, got {other:?}"),
-            }
-        }
-
-        // 5. Missing active_gen (`active_gen = 0`) while surviving generations exist -> rejected!
-        {
-            let g1 = GenerationId::new(1).expect("g1");
-            let gh = compute_generation_hash(g1, None, &[]);
-            let mut body = LinearGuard::new(UnmanagedVec::new(), |v| v.free(&alloc));
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 pages");
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 apps");
-            body.try_extend_from_slice(&alloc, &2u64.to_le_bytes()).expect("next");
-            body.try_extend_from_slice(&alloc, &0u64.to_le_bytes()).expect("active none");
-            body.try_extend_from_slice(&alloc, &1u32.to_le_bytes()).expect("1 gen");
-            body.try_extend_from_slice(&alloc, &1u64.to_le_bytes()).expect("id 1");
-            body.try_extend_from_slice(&alloc, &0u64.to_le_bytes()).expect("parent none");
-            body.try_push(&alloc, 0u8).expect("unpinned");
-            body.try_extend_from_slice(&alloc, gh.as_bytes()).expect("gh");
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 bindings");
-            body.try_extend_from_slice(&alloc, &0u32.to_le_bytes()).expect("0 pins");
-            let wire = LinearGuard::new(wrap_wire_body(&alloc, body.as_slice()), |v| v.free(&alloc));
-            match ProfileStore::decode_wire(&alloc, wire.as_slice()) {
-                Err(ProfileError::WireMissingActiveGeneration) => {}
-                Ok(d) => {
-                    d.free(&alloc);
-                    panic!("missing active_gen with non-empty generations must be rejected");
-                }
-                Err(other) => panic!("expected WireMissingActiveGeneration, got {other:?}"),
             }
         }
     });
@@ -1153,7 +1288,7 @@ fn root_pins_windows_aliases_ancestor_retention_and_gc_slot_reuse() {
             let payload = [round.wrapping_add(0x50); 64];
             let def_tag = [b'c', b'h', b'u', b'r', b'n', round];
             let rec = make_record(&def_tag, b"", TARGET_CHIP, &payload);
-            let rec_hash = compute_code_record_hash(rec.def_hash, rec.mono_args, TARGET_CHIP);
+            let rec_hash = compute_code_record_hash(rec.identity);
             let h = store
                 .install_app(&alloc, "churn", TARGET_TRIPLE, &[rec])
                 .expect("install churn");

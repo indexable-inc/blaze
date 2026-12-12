@@ -848,7 +848,7 @@ pub(crate) fn compile_blzlir_to_opt_with_cache_in<'t>(
 ///
 /// Supports both position-free and positioned (`view.positions() > 0`) functions; late-bound
 /// `core::panic::Location` `values` are resolved by the parent via `for_publication` before
-/// shipping `TierUpReady` or embedding in `BZBI01`.
+/// shipping `TierUpReady` or embedding in `BZEX01`.
 ///
 /// Returns `None` if legalization requires extra undeclared soft-float symbols.
 #[cfg(test)]

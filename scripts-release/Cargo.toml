@@ -11,24 +11,26 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-blaze-toml.workspace = true
-blaze-script.workspace = true
-blaze-sha256.workspace = true
-blaze-hex.workspace = true
 # `toolchain_cut` & `library_archive`: archive digests and fetch-store packs.
 blaze-fetch.workspace = true
-# A refused pack's reason as words (`Shown`).
-blaze-text.workspace = true
-# Allocator handles and collections (`blaze-own`).
-blaze-own = { workspace = true, features = ["std"] }
+blaze-hex.workspace = true
+blaze-manifest = { workspace = true, default-features = false }
 # A plain `fn main`'s one frame (memory from the OS), handed down in place of a heap from nowhere.
 blaze-mem.workspace = true
+# Allocator handles and collections (`blaze-own`).
+blaze-own = { workspace = true, features = ["std"] }
+blaze-pins.workspace = true
+# Validate published sysroots with the same header parser as the fetcher.
+blaze-remote.workspace = true
+blaze-script.workspace = true
+blaze-sha256.workspace = true
+# A refused pack's reason as words (`Shown`).
+blaze-text.workspace = true
+blaze-toml.workspace = true
 # `toolchain_cut`: the toolchain record it writes and the reader it checks against; the sysroot's
 # units (`blaze-unit-graph`), the layouts and lockfiles it resolves (`blaze-manifest`), pins, and editions.
 blaze-toolchain.workspace = true
 blaze-unit-graph.workspace = true
-blaze-pins.workspace = true
-blaze-manifest = { workspace = true, default-features = false }
 edition.workspace = true
 
 [lints]

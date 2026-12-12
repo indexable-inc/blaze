@@ -52,7 +52,7 @@ fn native_archive_name<'f>(hex: &str, platform: Platform, frame: &'f Frame) -> b
     blaze_text::text_in(frame, |out| out.str("lib").str(hex).str(ext))
 }
 
-#[expect(clippy::too_many_arguments, reason = "assembles a BZBI01 boot image plus optional embedded BNL2 native library into BZBA01")]
+#[expect(clippy::too_many_arguments, reason = "assembles a BZEX01 boot image plus optional embedded BNL2 native library into BZBA01")]
 pub(super) fn boot_image<D: blaze_core::Driver>(
     cx: &Cx,
     native_ask: &NativeAsk<'_>,
@@ -179,11 +179,9 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
     let geometry = Geometry::for_host().map_err(image_error)?;
     let mut boot_bytes = Vec::new_in(alloc);
     build_image(head, groups.as_slice(), geometry, false, alloc, &mut boot_bytes).map_err(image_error)?;
-    crate::boot_image::set_bundle_entry_form(&mut boot_bytes, roots.form);
-    match bundle_scope {
-        super::BundleScope::All => {}
-        super::BundleScope::Hot => crate::boot_image::set_bundle_hot_flag(&mut boot_bytes),
-    }
+    crate::boot_image::set_bundle_flags(
+        &mut boot_bytes, roots.form, matches!(bundle_scope, super::BundleScope::Hot),
+    ).map_err(image_error)?;
     let image = ImageView::read(boot_bytes.as_slice()).map_err(image_error)?;
     skipped.as_mut_slice().sort_unstable();
     for i in 0..image.slot_count() {
@@ -202,7 +200,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
             }
         };
         if !permitted {
-            return Err(refused(blaze_text::show_with(|out| _ = out.str("unplaced BZBI01 slot ").hex_bytes(&slot.symbol)), frame, heap));
+            return Err(refused(blaze_text::show_with(|out| _ = out.str("unplaced BZEX01 slot ").hex_bytes(&slot.symbol)), frame, heap));
         }
     }
 
@@ -224,7 +222,7 @@ pub(super) fn boot_image<D: blaze_core::Driver>(
                             _ = out
                                 .str("native library export word ")
                                 .hex_bytes(&send.words[wi].0)
-                                .str(" has no placed body in BZBI01");
+                                .str(" has no placed body in BZEX01");
                         }),
                         frame,
                         heap,

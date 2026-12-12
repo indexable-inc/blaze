@@ -127,7 +127,7 @@ impl fmt::Display for BundleNativeError {
 
 impl core::error::Error for BundleNativeError {}
 
-/// Verified, opened native libraries ready for `BZBI01` symbol binding and `NativeLoad::start`.
+/// Verified, opened native libraries ready for `BZEX01` symbol binding and `NativeLoad::start`.
 pub struct OpenedBundleNatives {
     /// Opened `DlNatives` holding the primary `BNL2` handle (if any) and auxiliary `DynamicLib`
     /// handles in declared bundle order.
@@ -784,7 +784,7 @@ mod tests {
 
         let alloc = blaze_own::testing::heap().alloc();
         let target = host_target_triple();
-        let boot = b"BZBI01\0\0synthetic-boot";
+        let boot = b"BZEX01\0\0synthetic-boot";
         let payload = b"\xcf\xfa\xed\xfesynthetic-native-payload-for-round-trip-extraction";
         let input = [NativeArtifactInput {
             record_id: [0x33; 32],
@@ -1147,7 +1147,7 @@ mod tests {
             payload: bnl2_file.as_slice(),
         }];
         let mut archive_bytes = AVec::new_in(alloc);
-        encode(b"BZBI01\0\0placeholder", &inputs, &mut archive_bytes).expect("encode BZBA01");
+        encode(b"BZEX01\0\0placeholder", &inputs, &mut archive_bytes).expect("encode BZBA01");
 
         let view = BundleArchiveView::decode(archive_bytes.as_slice()).expect("decode BZBA01");
         let entry = view.native(0).expect("bnl2 entry");

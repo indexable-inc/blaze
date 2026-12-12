@@ -1622,19 +1622,6 @@ pub(crate) fn sweep_aux_with(
 /// [`sweep_aux_with`] honoring the store's resolved `cap_bytes`: when `cap_bytes == u64::MAX`
 /// (unlimited via `BLAZE_STORE_MAX_GB=0`, `BLAZE_STORE_MAX_BYTES=0`, or `--max-gb 0`), auxiliary
 /// caches sweep by age only so live `build-script/files` artifacts are never LRU-evicted.
-#[allow(dead_code, reason = "called by gc_tests without explicit home_abs")]
-pub(crate) fn sweep_aux_for_budget(
-    cx: &Cx,
-    blaze_dir: &Dir<ReadWrite>,
-    now_ns: u64,
-    cap_bytes: u64,
-    probe: &impl PidProbe,
-    dry_run: bool,
-    plant: AuxSweepPlant,
-) -> AuxSummary {
-    sweep_aux_for_budget_in_home(cx, blaze_dir, None, now_ns, cap_bytes, probe, dry_run, plant)
-}
-
 #[expect(clippy::too_many_arguments, reason = "aux sweep entry parameterized by optional host home for bin shelf retention")]
 pub(crate) fn sweep_aux_for_budget_in_home(
     cx: &Cx,
@@ -2284,40 +2271,43 @@ fn sweep_run_records(cx: &Cx, blaze_dir: &Dir<ReadWrite>, ctx: &mut AuxSweepCtx)
     if ctx.exhausted() {
         return;
     }
-    let Ok(rec_root) = Path::new(RUN_RECORDS_DIR) else {
-        return;
-    };
-    let Ok(Some(entries)) = blaze_dir.entries(cx, &rec_root) else {
-        return;
-    };
     let cap_bytes = ctx.limits.caps.run_records;
     let frame = cx.frame();
     let mut kept: blaze_own::Vec<AuxEntry, &bstd::mem::Frame> = blaze_own::Vec::new_in(frame);
     let mut total_bytes = 0u64;
-    let limit = entries.len().min(ctx.limits.max_visits);
-    for i in 0..limit {
-        if ctx.exhausted() {
-            return;
-        }
-        if entries.kind(i) != EntryKind::File {
-            continue;
-        }
-        let name = entries.name(i);
-        if name.ends_with(".bstd-new") {
-            continue;
-        }
-        let Ok(path) = entries.path(i) else {
+    // Both materializations are reproducible from CAS and share a single eviction budget.
+    for dir in [RUN_RECORDS_DIR, "store/extents"] {
+        let Ok(rec_root) = Path::new(dir) else {
             continue;
         };
-        let len = entries.len_of(i);
-        let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
+        let Ok(Some(entries)) = blaze_dir.entries(cx, &rec_root) else {
             continue;
         };
-        if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS && !ctx.is_mtime_pinned(mtime_ns) {
-            ctx.remove_file(cx, blaze_dir, &path, len);
-        } else if cap_bytes > 0 {
-            total_bytes = total_bytes.saturating_add(len);
-            kept.push(AuxEntry { mtime_ns, bytes: len, is_dir: false, path });
+        let limit = entries.len().min(ctx.limits.max_visits);
+        for i in 0..limit {
+            if ctx.exhausted() {
+                return;
+            }
+            if entries.kind(i) != EntryKind::File {
+                continue;
+            }
+            let name = entries.name(i);
+            if name.ends_with(".bstd-new") {
+                continue;
+            }
+            let Ok(path) = entries.path(i) else {
+                continue;
+            };
+            let len = entries.len_of(i);
+            let Some(mtime_ns) = ctx.entry_modified_ns(cx, blaze_dir, &entries, i, &path) else {
+                continue;
+            };
+            if ctx.now_ns.saturating_sub(mtime_ns) >= AUX_EXPIRY_NS && !ctx.is_mtime_pinned(mtime_ns) {
+                ctx.remove_file(cx, blaze_dir, &path, len);
+            } else if cap_bytes > 0 {
+                total_bytes = total_bytes.saturating_add(len);
+                kept.push(AuxEntry { mtime_ns, bytes: len, is_dir: false, path });
+            }
         }
     }
     evict_aux_lru(cx, blaze_dir, &mut kept, total_bytes, cap_bytes, ctx);

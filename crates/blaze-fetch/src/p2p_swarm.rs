@@ -18,7 +18,7 @@
 //! 3. **Regime 1 — Latency-critical (`StartupSpine` + lazy-slot `PriorityRangeFetch`):**
 //!    Happy-Eyeballs speculative race at `t = 0` dispatches simultaneously to both the lowest-EFT
 //!    `LanPeer` AND `OriginCdn` (zero sequential LAN-probe barrier). The microsecond either wins
-//!    BLAKE3 + `MerkleProof`, the scheduler immediately emits
+//!    BLAKE3 + `MerkleProof` (when supplied), the scheduler immediately emits
 //!    [`StreamAction::CancelTransfer`] for every losing leg!
 //! 4. **Regime 2 — Throughput-critical (`HotCore` `.blzpgo`-ordered -> `ColdTail`):**
 //!    Earliest-Finish-Time (EFT) cooperative work-stealing assigns disjoint chunks across all
@@ -29,8 +29,9 @@
 //!    transitions `Active -> Suspect -> DeadTransient`.
 //! 5. **Zero-trust cryptographic verification & immediate seeding (Rule 74 + Rule 100):**
 //!    Every chunk from ANY peer is verified against `BLAKE3(chunk) == desc.digest` and
-//!    [`verify_merkle_proof`] against `VerifiedStreamHeader::merkle_root` BEFORE mapping or
-//!    seeding, then immediately advertised via [`StreamAction::AdvertiseLocalChunk`].
+//!    any supplied proof is checked with [`crate::stream_exec::verify_merkle_proof`] against
+//!    `VerifiedStreamHeader::merkle_root` BEFORE mapping or seeding, then immediately advertised
+//!    via [`StreamAction::AdvertiseLocalChunk`].
 
 #![blaze::sans_io]
 #![forbid(unsafe_code)]
@@ -47,7 +48,7 @@ use crate::remote_cas::{BloomBlock, BloomHaveIndex, RecordNamespace, bloom_block
 use crate::stream_exec::{
     ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_URL_BYTES, MerkleProof,
     SecurityFailure, StartOutcome, StreamAction, StreamExecError, StreamExecMachine,
-    VerifiedStreamHeader, verify_merkle_proof,
+    VerifiedChunk, VerifiedStreamHeader,
 };
 
 /// Upper bound on registered peers per streaming run (Rule 18).
@@ -1321,8 +1322,9 @@ impl<'id> SwarmPeerScheduler<'id> {
 
     /// Processes a chunk received from `source` after `elapsed_us` microseconds.
     ///
-    /// - Verifies byte length, constant-time BLAKE3 digest, and [`MerkleProof`] against
+    /// - Verifies byte length, constant-time BLAKE3 digest, and any supplied [`MerkleProof`] against
     ///   `VerifiedStreamHeader::merkle_root` BEFORE mapping any byte (Rule 74).
+    ///   Accepts a proof reference or an optional proof reference; `None` skips only the proof check.
     /// - Tampered untrusted peer -> permanently marks `PeerState::BannedTamper`, emits
     ///   [`StreamAction::BanPeer`], maps ZERO bytes, and immediately re-dispatches the chunk to
     ///   the next fastest clean source (if no clean hedge leg is already running).
@@ -1332,17 +1334,18 @@ impl<'id> SwarmPeerScheduler<'id> {
     ///   advances [`StreamExecMachine`], emits [`StreamAction::AdvertiseLocalChunk`], and triggers
     ///   straggler work-stealing!
     #[expect(clippy::too_many_arguments, reason = "explicit sans-IO event inputs and branded allocator")]
-    pub fn on_chunk_received_from<A: Allocator>(
+    pub fn on_chunk_received_from<'proof, A: Allocator>(
         &mut self,
         source: ChunkSource,
         chunk_id: u32,
         bytes: &[u8],
-        merkle_proof: &MerkleProof,
+        merkle_proof: impl Into<Option<&'proof MerkleProof>>,
         elapsed_us: u64,
         now_us: u64,
         out_actions: &mut UnmanagedVec<'id, StreamAction>,
         alloc: &BrandedAlloc<'id, A>,
     ) -> Result<(), StreamExecError> {
+        let merkle_proof = merkle_proof.into();
         if self.machine.is_halted() {
             return Err(StreamExecError::MachineHalted);
         }
@@ -1370,85 +1373,70 @@ impl<'id> SwarmPeerScheduler<'id> {
         }
 
         // Verify cryptographically BEFORE accepting, rewarding stats, or calling StreamExecMachine.
-        if self.plant != SwarmPlant::SkipPeerMerkleCheck {
-            let expected_len = usize::try_from(desc.byte_len).unwrap_or(usize::MAX);
-            let failure_reason = if bytes.len() != expected_len {
-                Some(BanReason::ChunkLengthMismatch)
-            } else {
-                let actual = blaze_ids::b3::hash(bytes);
-                if !ct_eq_32(&actual, &desc.digest) {
-                    Some(BanReason::ChunkDigestMismatch)
-                } else if !verify_merkle_proof(
-                    chunk_id,
-                    &desc.digest,
-                    merkle_proof,
-                    &self.machine.header().merkle_root(),
-                    chunk_count,
-                ) {
-                    Some(BanReason::InvalidMerkleProof)
-                } else {
-                    None
-                }
-            };
-
-            if let Some(reason) = failure_reason {
-                match source {
-                    ChunkSource::LanPeer(peer_id) | ChunkSource::WanPeer(peer_id) => {
-                        self.ban_peer(peer_id);
-                        out_actions
-                            .try_push(alloc, StreamAction::BanPeer { peer: peer_id, reason })
-                            .map_err(|_| StreamExecError::AllocFailure)?;
-                        if self.machine.chunk_state(chunk_id) != Some(ChunkState::VerifiedAndMapped)
-                        {
-                            let flight = self.in_flight.as_slice()[ci];
-                            let next_src = if flight.primary.is_none() && flight.hedge.is_none() {
-                                self.pick_fastest_source(&desc, now_us, None)
-                            } else if flight.primary.is_none() {
-                                self.pick_fastest_peer_only(&desc, now_us, flight.hedge)
-                            } else {
-                                None
-                            };
-                            if let Some(next_src) = next_src {
-                                self.increment_in_flight(next_src, byte_len);
-                                self.in_flight.as_mut_slice()[ci].primary = Some(next_src);
-                                self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
-                                out_actions
-                                    .try_push(
-                                        alloc,
-                                        StreamAction::FetchChunkFrom {
-                                            source: next_src,
-                                            chunk_id: desc.chunk_id,
-                                            byte_offset: desc.byte_offset,
-                                            byte_len: desc.byte_len,
-                                            hedged: false,
-                                        },
-                                    )
-                                    .map_err(|_| StreamExecError::AllocFailure)?;
-                            } else if flight.primary.is_none()
-                                && flight.hedge.is_none()
-                                && self.origin_stats.state == PeerState::BannedTamper
+        let receipt = if self.plant == SwarmPlant::SkipPeerMerkleCheck {
+            None
+        } else {
+            match VerifiedChunk::check(self.machine.header(), desc, bytes, merkle_proof) {
+                Ok(receipt) => Some(receipt),
+                Err(reason) => {
+                    match source {
+                        ChunkSource::LanPeer(peer_id) | ChunkSource::WanPeer(peer_id) => {
+                            self.ban_peer(peer_id);
+                            out_actions
+                                .try_push(alloc, StreamAction::BanPeer { peer: peer_id, reason })
+                                .map_err(|_| StreamExecError::AllocFailure)?;
+                            if self.machine.chunk_state(chunk_id) != Some(ChunkState::VerifiedAndMapped)
                             {
-                                return Err(StreamExecError::SecurityRefusal(
-                                    security_failure_for(
-                                        chunk_id,
-                                        desc.byte_len,
-                                        bytes.len(),
-                                        reason,
-                                    ),
-                                ));
+                                let flight = self.in_flight.as_slice()[ci];
+                                let next_src = if flight.primary.is_none() && flight.hedge.is_none() {
+                                    self.pick_fastest_source(&desc, now_us, None)
+                                } else if flight.primary.is_none() {
+                                    self.pick_fastest_peer_only(&desc, now_us, flight.hedge)
+                                } else {
+                                    None
+                                };
+                                if let Some(next_src) = next_src {
+                                    self.increment_in_flight(next_src, byte_len);
+                                    self.in_flight.as_mut_slice()[ci].primary = Some(next_src);
+                                    self.in_flight.as_mut_slice()[ci].primary_dispatched_us = now_us;
+                                    out_actions
+                                        .try_push(
+                                            alloc,
+                                            StreamAction::FetchChunkFrom {
+                                                source: next_src,
+                                                chunk_id: desc.chunk_id,
+                                                byte_offset: desc.byte_offset,
+                                                byte_len: desc.byte_len,
+                                                hedged: false,
+                                            },
+                                        )
+                                        .map_err(|_| StreamExecError::AllocFailure)?;
+                                } else if flight.primary.is_none()
+                                    && flight.hedge.is_none()
+                                    && self.origin_stats.state == PeerState::BannedTamper
+                                {
+                                    return Err(StreamExecError::SecurityRefusal(
+                                        security_failure_for(
+                                            chunk_id,
+                                            desc.byte_len,
+                                            bytes.len(),
+                                            reason,
+                                        ),
+                                    ));
+                                }
                             }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    ChunkSource::OriginCdn => {
-                        self.origin_stats.state = PeerState::BannedTamper;
-                        return self
-                            .machine
-                            .on_chunk_received(chunk_id, bytes, merkle_proof, out_actions, alloc);
+                        ChunkSource::OriginCdn => {
+                            self.origin_stats.state = PeerState::BannedTamper;
+                            return self
+                                .machine
+                                .on_chunk_received(chunk_id, bytes, merkle_proof, out_actions, alloc);
+                        }
                     }
                 }
             }
-        }
+        };
 
         // Cryptographically verified: update Jacobson/Karels SRTT + RTTVAR + goodput + BDP stats.
         self.record_verified_stats(source, byte_len, elapsed_us);
@@ -1484,8 +1472,10 @@ impl<'id> SwarmPeerScheduler<'id> {
             }
         }
 
-        self.machine
-            .on_chunk_received(chunk_id, bytes, merkle_proof, out_actions, alloc)?;
+        match receipt {
+            Some(receipt) => self.machine.on_verified_chunk(receipt, out_actions, alloc)?,
+            None => self.machine.on_chunk_received(chunk_id, bytes, merkle_proof, out_actions, alloc)?,
+        }
 
         // Rule 100: immediately advertise the newly verified chunk for LAN/swarm P2P seeding!
         out_actions
@@ -1852,7 +1842,7 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-fn security_failure_for(
+pub(crate) fn security_failure_for(
     chunk_id: u32,
     expected: u32,
     actual: usize,
@@ -1957,7 +1947,7 @@ pub enum RaceTargetKind {
     StartupSpine { chunk_id: u32 },
     /// Function-granular `BZWC01` `CodeRecord` in a strictly isolated CAS namespace.
     CodeRecord { namespace: RecordNamespace },
-    /// BZSB01 segment whose digest names decoded canonical BLPS bytes.
+    /// BZEX01 segment whose digest names decoded canonical BLPS bytes.
     StoreBundleSegment,
 }
 
@@ -2374,7 +2364,7 @@ impl SpeculativeRaceCoordinator {
         self.commit_winner(leg, target, delivery.now_us)
     }
 
-    /// Verifies a BZSB01 wire delivery with the canonical segment decoder. The decoder compares
+    /// Verifies a BZEX01 wire delivery with the canonical segment decoder. The decoder compares
     /// the authenticated directory digest with the decoded BLPS digest and returns its verified
     /// records. The same records can be persisted by the caller after processing cancellation.
     pub fn on_store_bundle_segment_received<T>(

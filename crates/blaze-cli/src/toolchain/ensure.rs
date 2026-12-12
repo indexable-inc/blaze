@@ -369,7 +369,7 @@ pub(crate) trait ToolchainCutter {
 enum EnsureStrategy {
     /// Cut in-process from matching Blaze workspace sources.
     CutWorkspace { workspace_root: PathBuf },
-    /// Fetch verified `BZSB01`/`BZSH01` sysroot bundle from remote R2 via `blaze sysroot fetch`.
+    /// Fetch verified `BZEX01`/`BZSH01` sysroot bundle from remote R2 via `blaze sysroot fetch`.
     FetchRemote,
 }
 

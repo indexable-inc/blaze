@@ -5,8 +5,8 @@
 //!
 //! 1. **Zero-fork in-process Stage-B execution (`FastRunGate`):**
 //!    Pure or sandboxed 1-shot dev scripts and small binaries (no C FFI, no `#[link]` native
-//!    libraries, no custom `#[global_allocator]`, verified Stage-B AIR complete, and loop
-//!    iterations below `hot_loop_threshold`) execute directly in-process via
+//!    libraries, no custom `#[global_allocator]`, verified Stage-B AIR complete, and a bounded
+//!    reachable instruction count) execute directly in-process via
 //!    [`blaze_air::interp::eval_stage_b_with_config`], skipping native codegen, `clonefile`,
 //!    `execve`, and child JIT warmup.
 //!    If `OutOfFuel` or an unsupported Stage-B operation is encountered, execution hands off
@@ -26,15 +26,17 @@ use core::fmt;
 use blaze_air::interp::{
     EvalMem, EvalOutcome, EvalReport, InterpConfig, SimVal, UbKind, eval_stage_b_with_config,
 };
-use blaze_air::opt::CalleeProvider;
+use blaze_air::opt::{CalleeInfo, CalleeProvider};
 use blaze_code::record::Symbol;
 use blaze_export::{
     DeltaRefusal, ExportError, IncrementalPatchResult, PatchCommitState, PatchEdit,
     SequentialExportRunner, SlotTable, apply_patch_batch_to_slice, compute_record_abi_hash,
     plan_records_par_incremental_patch_checked, raw_record_digest,
 };
-use blaze_lir::View;
-use blaze_own::{AVec, Alloc, Box as OwnBox, DropWith, LinearGuard};
+use blaze_ladder::run::make_one::{BuiltCallee, BuiltLir};
+use blaze_lir::func::{FnAttrs, RefId, RefKind, SigId};
+use blaze_lir::{Op, View};
+use blaze_own::{AVec, Alloc, Box as OwnBox, DropWith, LinearGuard, SharedAlloc};
 use blaze_tier::record::RecordView;
 use bstd::env::Env;
 
@@ -69,8 +71,12 @@ pub(crate) fn read_opt_inproc_env<'e>(env: Option<&'e Env>) -> Result<Option<&'e
 }
 /// Default Stage-B interpreter step budget before seamlessly handing off hot runs to native code.
 pub(crate) const DEFAULT_INPROC_MAX_STEPS: u64 = 250_000;
-/// Default hot-loop iteration threshold above which `FastRunGate` routes directly to native code.
-pub(crate) const DEFAULT_HOT_LOOP_THRESHOLD: u64 = 10_000;
+/// Bound speculative lowering independently of dynamic interpreter fuel.
+const MAX_FUNCTIONS: usize = 32;
+const MAX_INSTRUCTIONS: usize = 4096;
+const MAX_FRAME_BYTES: usize = 16 * 1024;
+// EvalMem retains allocation identities after a frame returns.
+const MAX_SLOT_RECORDS: u64 = 128 * 1024;
 /// Default call-stack depth bound for in-process Stage-B execution.
 pub(crate) const DEFAULT_MAX_CALL_DEPTH: u32 = 32;
 
@@ -126,7 +132,6 @@ pub(crate) struct FastRunPolicy {
     pub(crate) mode: FastRunMode,
     pub(crate) max_steps: u64,
     pub(crate) max_call_depth: u32,
-    pub(crate) hot_loop_threshold: u64,
 }
 
 impl FastRunPolicy {
@@ -136,7 +141,6 @@ impl FastRunPolicy {
             mode: FastRunMode::Auto,
             max_steps: DEFAULT_INPROC_MAX_STEPS,
             max_call_depth: DEFAULT_MAX_CALL_DEPTH,
-            hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
         }
     }
 
@@ -146,8 +150,8 @@ impl FastRunPolicy {
     }
 }
 
-/// Static + PGO program properties inspected by [`is_pure_or_sandboxed_inproc_eligible`].
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Checked launch and reachable program properties inspected by [`is_pure_or_sandboxed_inproc_eligible`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) struct FastRunProgramFacts {
     /// True if the program links or calls any C FFI symbol (`native.send.is_some()` or extern C).
     pub(crate) has_native_ffi: bool,
@@ -161,8 +165,8 @@ pub(crate) struct FastRunProgramFacts {
     pub(crate) live_hot_reload: bool,
     /// True if the program requires ambient host I/O outside deterministic in-proc capture.
     pub(crate) has_unhandled_host_io: bool,
-    /// Estimated hot-loop trip count (from persisted PGO or static loop bound analysis).
-    pub(crate) estimated_hot_loop_iters: u64,
+    pub(crate) functions: usize,
+    pub(crate) instructions: usize,
 }
 
 /// Explicit reason a program is ineligible for in-process Stage-B fast execution.
@@ -175,7 +179,7 @@ pub(crate) enum InprocIneligibleReason {
     HasCustomGlobalAllocator,
     StageBAirIncomplete,
     UnhandledHostIo,
-    HotLoopAboveThreshold { estimated_iters: u64, threshold: u64 },
+    ProgramTooLarge,
 }
 
 impl fmt::Display for InprocIneligibleReason {
@@ -202,11 +206,8 @@ impl fmt::Display for InprocIneligibleReason {
             InprocIneligibleReason::UnhandledHostIo => {
                 write!(f, "program requests host I/O grants outside deterministic in-proc sandbox")
             }
-            InprocIneligibleReason::HotLoopAboveThreshold { estimated_iters, threshold } => {
-                write!(
-                    f,
-                    "estimated hot-loop trip count {estimated_iters} meets or exceeds in-proc threshold {threshold}"
-                )
+            InprocIneligibleReason::ProgramTooLarge => {
+                write!(f, "reachable Stage-B program exceeds the in-process budget")
             }
         }
     }
@@ -240,17 +241,14 @@ pub(crate) fn is_pure_or_sandboxed_inproc_eligible(
     if facts.has_custom_global_allocator {
         return FastRunEligibility::Ineligible(InprocIneligibleReason::HasCustomGlobalAllocator);
     }
-    if !facts.stage_b_air_complete {
-        return FastRunEligibility::Ineligible(InprocIneligibleReason::StageBAirIncomplete);
-    }
     if facts.has_unhandled_host_io {
         return FastRunEligibility::Ineligible(InprocIneligibleReason::UnhandledHostIo);
     }
-    if facts.estimated_hot_loop_iters >= policy.hot_loop_threshold {
-        return FastRunEligibility::Ineligible(InprocIneligibleReason::HotLoopAboveThreshold {
-            estimated_iters: facts.estimated_hot_loop_iters,
-            threshold: policy.hot_loop_threshold,
-        });
+    if facts.functions > MAX_FUNCTIONS || facts.instructions > MAX_INSTRUCTIONS {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::ProgramTooLarge);
+    }
+    if !facts.stage_b_air_complete {
+        return FastRunEligibility::Ineligible(InprocIneligibleReason::StageBAirIncomplete);
     }
     FastRunEligibility::Eligible
 }
@@ -361,6 +359,137 @@ pub(crate) struct StageBEntry<'a, C: CalleeProvider> {
     pub(crate) view: View<'a>,
     pub(crate) args: &'a [SimVal],
     pub(crate) callees: &'a C,
+}
+
+type Shared = SharedAlloc<'static>;
+type Instance = (blaze_typeck::ItemKey, blaze_own::Vec<u8, Shared>);
+
+/// The function index is the instance symbol's position in the bounded worklist.
+/// RefId stays local to each caller. Only the external place is relocated.
+pub(crate) struct StageBProgram<'a> {
+    functions: AVec<'a, blaze_lir::Func<Shared>>,
+}
+
+impl<'a> StageBProgram<'a> {
+    pub(crate) fn collect(
+        root: blaze_ladder::run::special::RootRow<'_>,
+        facts: &mut FastRunProgramFacts,
+        shared: Shared,
+        alloc: Alloc<'a>,
+        mut lower: impl FnMut(blaze_typeck::ItemKey, &[u8])
+            -> Result<Option<(BuiltLir<Shared>, blaze_own::Vec<Instance, Shared>)>, crate::CliError>,
+    ) -> Result<Option<Self>, crate::CliError> {
+        facts.stage_b_air_complete = false;
+        let mut work = AVec::new_in(alloc);
+        let mut name = blaze_own::Vec::with_capacity_in(root.name.len(), shared);
+        name.extend_from_slice(root.name);
+        work.push((root.symbol, root.tabled, name));
+        let mut program = Self { functions: AVec::new_in(alloc) };
+        facts.functions = work.len();
+        while program.functions.len() < work.len() {
+            let (_, item, name) = &work[program.functions.len()];
+            let Some((mut body, declared)) = lower(*item, name.as_slice())? else {
+                return Ok(None);
+            };
+            let view = body.func.view();
+            facts.instructions = facts.instructions.saturating_add(view.len());
+            if facts.instructions > MAX_INSTRUCTIONS {
+                return Ok(None);
+            }
+            if !body.c_text.is_empty() || !body.c_statics.is_empty()
+                || body.funcs.iter().any(|target| matches!(target, BuiltCallee::C { .. }))
+            {
+                facts.has_native_ffi = true;
+                return Ok(None);
+            }
+            // No host addresses, indirect dispatch, or externally visible memory.
+            let signature = view.sig(SigId(view.head.sig));
+            if program.functions.is_empty() && (!signature.params.is_empty() || !signature.rets.is_empty()) {
+                return Ok(None);
+            }
+            if !body.statics.is_empty() || !body.tls.is_empty() || !body.vtables.is_empty()
+                || !view.data_relocs.is_empty()
+                || view.slots.len() > 64
+                || view.slots.iter().fold(0usize, |n, s| n.saturating_add(s.size as usize)) > MAX_FRAME_BYTES
+                || !blaze_air::interp::supports_stage_b_body(view)
+            {
+                return Ok(None);
+            }
+            for reference in body.func.refs.iter_mut() {
+                if reference.kind != RefKind::Func as u32 {
+                    return Ok(None);
+                }
+                let Some(&BuiltCallee::Symbol(symbol)) = body.funcs.get(reference.place as usize) else {
+                    return Ok(None);
+                };
+                let index = match work.iter().position(|row| row.0 == symbol) {
+                    Some(index) => index,
+                    None => {
+                        facts.functions += 1;
+                        if facts.functions > MAX_FUNCTIONS {
+                            return Ok(None);
+                        }
+                        let Some((key, bytes)) = declared.iter().find(|(_, bytes)| {
+                            blaze_ladder::symbols::fn_symbol_of_name(bytes.as_slice()) == symbol
+                        }) else {
+                            return Ok(None);
+                        };
+                        work.push((symbol, *key, bytes.clone()));
+                        work.len() - 1
+                    }
+                };
+                reference.place = index as u32;
+            }
+            program.functions.push(body.func);
+        }
+        facts.stage_b_air_complete = program.closed();
+        Ok(facts.stage_b_air_complete.then_some(program))
+    }
+
+    /// Local verification cannot check signatures across instance boundaries.
+    fn closed(&self) -> bool {
+        self.functions.iter().all(|function| {
+            let view = function.view();
+            (0..view.len()).filter(|&i| matches!(view.op(i), Op::Call | Op::TailCall)).all(|i| {
+                let mut args = view.operands(i);
+                let Some(target) = self.lookup_callee_from(view, args.reference()) else {
+                    return false;
+                };
+                view.sig(args.sig()) == target.view.sig(SigId(target.view.head.sig))
+            })
+        })
+    }
+
+    pub(crate) fn entry(&self) -> StageBEntry<'_, Self> {
+        StageBEntry { view: self.functions[0].view(), args: &[], callees: self }
+    }
+
+    pub(crate) fn bound_fuel(&self, policy: &mut FastRunPolicy) {
+        // Every frame except the entry consumes at least one call instruction.
+        let slots = self.functions.iter().map(|f| f.slots.len()).max().unwrap_or(0);
+        if slots != 0 {
+            policy.max_steps = policy.max_steps.min(MAX_SLOT_RECORDS / slots as u64 - 1);
+        }
+    }
+}
+
+impl CalleeProvider for StageBProgram<'_> {
+    fn lookup_callee(&self, id: RefId) -> Option<CalleeInfo<'_>> {
+        self.lookup_callee_from(self.functions.first()?.view(), id)
+    }
+
+    fn lookup_callee_from(&self, caller: View<'_>, id: RefId) -> Option<CalleeInfo<'_>> {
+        let reference = caller.refs.get(id.index())?;
+        if reference.kind != RefKind::Func as u32 {
+            return None;
+        }
+        let view = self.functions.get(reference.place as usize)?.view();
+        Some(CalleeInfo { name: "", is_cold: view.head.attrs & FnAttrs::COLD != 0, is_panic: false, view })
+    }
+
+    fn models_rust_allocators(&self) -> bool {
+        false
+    }
 }
 
 /// Outcome of attempting to execute a program through [`FastRunGate`].
@@ -753,7 +882,7 @@ mod tests {
     };
     use blaze_lir::builder::{Builder, Param, Variadic};
     use blaze_lir::func::{BlockKind, Conv};
-    use blaze_lir::{Flags, IntCond, Op, Ty};
+    use blaze_lir::{Flags, IntCond, Ty};
     use blaze_own::testing::heap;
 
     /// Builds a verified Stage-B LIR function returning `a + b` (1-shot eligible fast-path case).
@@ -810,8 +939,124 @@ mod tests {
             stage_b_air_complete: true,
             live_hot_reload: false,
             has_unhandled_host_io: false,
-            estimated_hot_loop_iters: 16,
+            functions: 1,
+            instructions: 16,
         }
+    }
+
+    fn verified_body(
+        b: Builder<Shared>, funcs: blaze_own::Vec<BuiltCallee, Shared>, shared: Shared,
+    ) -> BuiltLir<Shared> {
+        use blaze_own::Vec;
+
+        BuiltLir {
+            func: b.finish_verified().expect("verified function").into_func(),
+            funcs,
+            statics: Vec::new_in(shared),
+            c_statics: Vec::new_in(shared),
+            vtables: Vec::new_in(shared),
+            vtable_data: Vec::new_in(shared),
+            tls: Vec::new_in(shared),
+            traps: Vec::new_in(shared),
+            c_text: Vec::new_in(shared),
+        }
+    }
+
+    #[test]
+    fn incomplete_shapes_never_admit_a_verified_unit_entry() {
+        use blaze_ladder::run::special::RootRow;
+        use blaze_ladder::symbols::fn_symbol_of_name;
+        use blaze_lir::ty::Scalar;
+        use blaze_own::Vec;
+        use blaze_typeck::ItemKey;
+
+        let shared = heap().shared();
+        let alloc = heap().alloc();
+        for ty in [
+            Ty::F16,
+            Ty::vector(Scalar::I32, 16).expect("512 bits"),
+            Ty::vector(Scalar::I1, 8).expect("packed predicates"),
+        ] {
+            let root = RootRow { tabled: ItemKey(1), name: b"main", symbol: fn_symbol_of_name(b"main") };
+            let mut facts = FastRunProgramFacts { stage_b_air_complete: true, ..Default::default() };
+            let program = StageBProgram::collect(root, &mut facts, shared, alloc, |_, _| {
+                let mut b = Builder::new_in(64, shared);
+                let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+                b.set_signature(sig);
+                let entry = b.create_block(BlockKind::Normal);
+                b.begin(entry);
+                if ty == Ty::F16 {
+                    let x = b.fconst(ty, 0);
+                    let _ = b.binary(Op::Fadd, Flags::NONE, x, x);
+                } else {
+                    let mut v = b.uninit(ty);
+                    let one = b.iconst(ty.lane(), 1);
+                    for i in 0..ty.lanes() {
+                        v = b.insert(v, one, i);
+                    }
+                    let _ = b.extract(v, 0);
+                }
+                b.ret(&[]);
+                Ok(Some((verified_body(b, Vec::new_in(shared), shared), Vec::new_in(shared))))
+            }).expect("lower");
+            assert!(program.is_none(), "{ty:?}");
+            assert!(!facts.stage_b_air_complete, "{ty:?}");
+        }
+    }
+
+    #[test]
+    fn checked_unit_entry_resolves_reachable_air_and_runs_without_native() {
+        use blaze_ladder::run::special::RootRow;
+        use blaze_ladder::symbols::fn_symbol_of_name;
+        use blaze_own::Vec;
+        use blaze_typeck::ItemKey;
+
+        let shared = heap().shared();
+        let alloc = heap().alloc();
+        let root = RootRow { tabled: ItemKey(1), name: b"main", symbol: fn_symbol_of_name(b"main") };
+        let mut facts = FastRunProgramFacts::default();
+        let mut visited = 0;
+        let program = StageBProgram::collect(root, &mut facts, shared, alloc, |item, name| {
+            visited += 1;
+            let mut b: Builder<Shared> = Builder::new_in(64, shared);
+            let mut funcs = Vec::new_in(shared);
+            let mut declared = Vec::new_in(shared);
+            let helper = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            let entry = b.create_block(BlockKind::Normal);
+            if item == ItemKey(1) {
+                assert_eq!(name, b"main");
+                let main = b.sig(Conv::C, Variadic::No, &[], &[]);
+                b.set_signature(main);
+                b.begin(entry);
+                let target = b.reference(RefKind::Func, 0);
+                let result = b.call(Flags::NONE, target, helper, &[]);
+                let expected = b.iconst(Ty::I64, 42);
+                let equal = b.icmp(IntCond::Eq, result, expected);
+                b.assume(equal);
+                b.ret(&[]);
+                funcs.push(BuiltCallee::Symbol(fn_symbol_of_name(b"answer")));
+                let mut bytes = Vec::new_in(shared);
+                bytes.extend_from_slice(b"answer");
+                declared.push((ItemKey(2), bytes));
+            } else {
+                assert_eq!(item, ItemKey(2));
+                assert_eq!(name, b"answer");
+                b.set_signature(helper);
+                b.begin(entry);
+                let value = b.iconst(Ty::I64, 42);
+                b.ret(&[value]);
+            }
+            Ok(Some((verified_body(b, funcs, shared), declared)))
+        }).expect("lower").expect("complete AIR");
+        assert_eq!(visited, 2);
+        assert!(facts.stage_b_air_complete);
+        assert_eq!(facts.functions, 2);
+        assert_eq!(facts.instructions, 7);
+        let mut gate = FastRunGate::new(FastRunPolicy::auto_default());
+        let result = gate.run_or_handoff(&facts, Some(&program.entry()), alloc).expect("execute");
+        assert!(matches!(result, FastRunExecution::CompletedInproc { exit_code: 0, return_count: 0, .. }));
+        assert_eq!(gate.metrics().inproc_hits, 1);
+        assert_eq!(gate.metrics().native_handoffs, 0);
     }
 
     /// Rule-23 causal test:
@@ -886,7 +1131,6 @@ mod tests {
             mode: FastRunMode::Auto,
             max_steps: 40,
             max_call_depth: 16,
-            hot_loop_threshold: DEFAULT_HOT_LOOP_THRESHOLD,
         };
         let mut fuel_gate = FastRunGate::new(tight_policy);
         let fuel_exec = fuel_gate

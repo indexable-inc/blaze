@@ -21,6 +21,7 @@ blaze-sfi-verify.workspace = true
 blaze-queue.workspace = true
 # A record's id is the BLAKE3 hash of its bytes: checked when the daemon gives one.
 blaze-blake3.workspace = true
+blaze-ids.workspace = true
 # `viewer`: the WebSocket handshake's `Sec-WebSocket-Accept` (SHA-1, its one home).
 blaze-sha1.workspace = true
 # `viewer`: the same accept key's base64 (standard, padded): its one home.

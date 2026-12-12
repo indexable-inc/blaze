@@ -174,7 +174,7 @@ enum Ignore {
     SpeculativeOverlay,
     /// Background opt tier-up LIR build or cache read/write failed; execution continues on `-O0`.
     OptTierUp,
-    /// A `BZBI01` static table entry read failed inside `0..view.static_count()`.
+    /// A `BZEX01` static table entry read failed inside `0..view.static_count()`.
     BootImageStaticEntry,
 }
 
@@ -185,7 +185,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SpeculativePrewarm => "speculative-prewarm: speculative start-list pre-warm failed; the child still resolves any called symbol on demand and surfaces its real refusal there",
             Ignore::SpeculativeOverlay => "speculative-overlay: speculative overlay pre-collection skipped a symbol that did not resolve cleanly from CAS; it stays stubbed and resolves on demand if called",
             Ignore::OptTierUp => "opt-tier-up: background optimizing LIR build or CAS lookup/put failed; the function continues running at -O0",
-            Ignore::BootImageStaticEntry => "boot-image-static-entry: reading a validated BZBI01 static entry within static_count failed; the static will be sent on demand if referenced",
+            Ignore::BootImageStaticEntry => "boot-image-static-entry: reading a validated BZEX01 static entry within static_count failed; the static will be sent on demand if referenced",
         }
     }
 }
@@ -592,7 +592,7 @@ pub(crate) fn launch_env<'e, A: Allocator>(
 ) {
     // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE, BLAZE_LAUNCH_IMAGE_DIGEST and BLAZE_LAUNCH_TELEMETRY
     // are the parent's word alone: one of the command's own is never passed on.
-    const OURS: [&str; 14] = [
+    const OURS: [&str; 15] = [
         "BLAZE_LAUNCH_FD",
         "BLAZE_LAUNCH_STORE",
         "BLAZE_LAUNCH_ENTRY",
@@ -603,6 +603,7 @@ pub(crate) fn launch_env<'e, A: Allocator>(
         "BLAZE_LAUNCH_SANDBOX_TEMP",
         "BLAZE_LAUNCH_BINS_DIR",
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
+        "BLAZE_LAUNCH_BINS_EXTENT_DIR",
         "BLAZE_LAUNCH_BIN_MAP",
         blaze_launch::grants::VAR,
         blaze_launch::telemetry::VAR,
@@ -1818,7 +1819,7 @@ pub(crate) struct RunTally {
     pub opt_hits: u32,
     pub opt_promoted: u32,
     /// Sub-phase wall times inside `program_run` (Rule 16): pre-spawn boot/front setup,
-    /// child JIT loop, and post-exit `start_list`/`BZBI01`/`BPG1`/root persistence.
+    /// child JIT loop, and post-exit `start_list`/`BZEX01`/`BPG1`/root persistence.
     pub pre_front_ms: u64,
     pub jit_loop_ms: u64,
     pub post_boot_image_ms: u64,
@@ -1911,7 +1912,7 @@ struct Started<'a, S, I, M> {
 }
 
 /// Owned variant of [`start_list::Group`] used by [`Lazy::collect_unchanged_workspace_groups`]
-/// when overlaying unchanged workspace functions into a `BZBI01` boot image on `Held::Other`.
+/// when overlaying unchanged workspace functions into a `BZEX01` boot image on `Held::Other`.
 pub(crate) struct OwnedGroup<'a> {
     pub data: AVec<'a, Datum>,
     pub named: AVec<'a, Symbol>,
@@ -3619,11 +3620,11 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// every remaining `start_list` symbol via `walk.begin`:
     /// - CAS hits (`Begun::Stepped(Found(under))`) are unchanged workspace functions whose entries
     ///   are collected as [`OwnedGroup`]s (with their `Runnable` gate proof) to overlay directly
-    ///   into the `BZBI01` boot image slab;
+    ///   into the `BZEX01` boot image slab;
     /// - CAS misses (`Begun::Make(pending)`) are edited/new functions whose `pending` row is
-    ///   abandoned immediately so they stay stubbed in `BZBI01` and compile lazily on demand.
+    ///   abandoned immediately so they stay stubbed in `BZEX01` and compile lazily on demand.
     ///
-    /// Every stepped row is also queued in `self.ahead` so if `BZBI01` construction is skipped,
+    /// Every stepped row is also queued in `self.ahead` so if `BZEX01` construction is skipped,
     /// `Lazy::publication` serves those rows without double-stepping.
     pub(crate) fn collect_unchanged_workspace_groups<'g>(
         &mut self,
@@ -3943,7 +3944,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         Ok(out)
     }
 
-    /// Marks overlaid unchanged-workspace groups as already loaded into the child via `BZBI01`,
+    /// Marks overlaid unchanged-workspace groups as already loaded into the child via `BZEX01`,
     /// keeping `self.folder`, `self.placed`, `self.told`, `self.ahead`, and `self.tally` in sync.
     pub(crate) fn note_boot_image_overlay_loaded(&mut self, groups: &[(OwnedGroup<'_>, Runnable)]) {
         let mut rows = 0usize;
@@ -5791,7 +5792,7 @@ impl<'a> Needs<'a> {
     }
 
     /// Returns `true` when `symbol` was published AND proven executed (placed from prior
-    /// `start_list`/`BZBI01`, demanded via `Up::Need`, or promoted via `mark_executed`), rather
+    /// `start_list`/`BZEX01`, demanded via `Up::Need`, or promoted via `mark_executed`), rather
     /// than remaining an uncalled unsolicited speculative publish.
     pub(crate) fn is_executed(&self, symbol: &[u8; 32]) -> bool {
         matches!(self.met.get(symbol), Some(Met::Published { .. })) && !self.speculated.contains_key(symbol)
@@ -6196,7 +6197,7 @@ impl<'a> Needs<'a> {
     }
 
     /// Synchronizes parent slot, static, and start-list bookkeeping with a `WarmBootImage`
-    /// (`BZBI01`) that the child maps via `BLAZE_LAUNCH_IMAGE` and verifies against the CAS
+    /// (`BZEX01`) that the child maps via `BLAZE_LAUNCH_IMAGE` and verifies against the CAS
     /// digest in its filename. All image slots `0..slot_count` are registered as already declared on the
     /// child (bound slots as `Met::Published`, stubbed slots as `Met::Declared`), all image
     /// statics (including `tls_desc_symbol` when present) are marked sent, and `groups` are
@@ -6239,7 +6240,7 @@ impl<'a> Needs<'a> {
     }
 
     /// Variant of [`Self::load_boot_image`] taking [`start_list::Group`] items (used when a
-    /// `BZBI01` slab combines `Held::Other` closed groups with unchanged workspace overlay groups).
+    /// `BZEX01` slab combines `Held::Other` closed groups with unchanged workspace overlay groups).
     pub(crate) fn load_boot_image_groups<'g>(
         &mut self,
         view: &crate::boot_image::ImageView<'_>,

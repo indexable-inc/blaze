@@ -1,5 +1,5 @@
 //! blaze's launcher: the process a program runs in under `blaze run` and `blaze test`
-//! (docs/plan/design/launcher.md, section 2), plus native `BZSB01`/`BZWC01` bootstrap mode.
+//! (docs/plan/design/launcher.md, section 2), plus native `BZEX01`/`BZWC01` bootstrap mode.
 
 // allocator_api: sans-IO `BootstrapUnpacker<A: Allocator>`;
 // default_field_values: comptime.rs `Limits { page, .. }` (rule 83);

@@ -1,4 +1,4 @@
-//! Content-addressed relocatable mmap boot images (`BZBI01`) for `blaze run`.
+//! Content-addressed relocatable mmap boot images (`BZEX01`) for `blaze run`.
 //!
 //! A `WarmBootImage` pre-places a run's start-list groups (either the full `Held::Today` set or
 //! the workspace-independent `Closed` prefix under `Held::Other`) against `code_base = 0` and
@@ -20,10 +20,9 @@
 //! - Keyed deterministically by content (`full_key` for `Held::Today`, `closed_key` for
 //!   `Held::Other`), covering every input (certificate or `closed_crates_digest`, entry head,
 //!   start-list / closed-groups digest, launcher geometry, host page size, ISA/OS, format version).
-//! - Stored in the command's CAS under [`ReservedTag::Image`] (`Namespace::LOCAL`) via pointer +
-//!   content record and rooted under [`crate::store::roots::WarmBootImage`] (`boot.<id>`).
-//! - Materialized atomically at `<home>/.blaze/run/records/<64hex>.bzbi` for direct read-only
-//!   `mmap` via `BLAZE_LAUNCH_IMAGE`, authenticated explicitly via `BLAZE_LAUNCH_IMAGE_DIGEST`.
+//! - The CAS root `boot.<id>` retains the pointer, LocalStore manifest and image extent.
+//! - Publish at `<home>/.blaze/store/extents/<64hex>` for `BLAZE_LAUNCH_IMAGE`.
+//!   The launcher checks its snapshot against `BLAZE_LAUNCH_IMAGE_DIGEST`.
 
 use core::fmt;
 
@@ -41,6 +40,10 @@ use blaze_core::Driver;
 use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_hash::cap::Map;
+use blaze_ids::extent::{
+    ExtentEntry, ExtentManifestMode, ExtentRef, MANIFEST_HEADER_LEN, MANIFEST_MAGIC,
+    ManifestHeader, ManifestRole, UnifiedExtentManifest,
+};
 use blaze_ids::{ContentId, Hasher};
 use blaze_keyed::kind::ReservedTag;
 use blaze_ladder::code_records::{CodeKey, CodeStore, EntryError, StoreError, entry_of};
@@ -67,7 +70,7 @@ enum Ignore {
     AfterFirstRefusal,
     /// A malformed vtable entry skipped while scanning for a vtable datum; missing datum fails at the caller.
     MalformedVtableEntry,
-    /// A cached `BZBI01` image that fails structural validation is treated as a cache miss and rebuilt.
+    /// A cached `BZEX01` image that fails structural validation is treated as a cache miss and rebuilt.
     InvalidCachedImage,
 }
 
@@ -76,20 +79,19 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::AfterFirstRefusal => "after-first-refusal: BuildBinder::refused already holds the first failure that the build returns; this later one was met on the way out",
             Ignore::MalformedVtableEntry => "malformed-vtable-entry: vtable entry scan failed while searching for a datum; absent datum is refused by the caller as MissingStatic",
-            Ignore::InvalidCachedImage => "invalid-cached-image: cached BZBI01 bytes failed structural verification and are treated as a cache miss so a fresh image is built",
+            Ignore::InvalidCachedImage => "invalid-cached-image: cached BZEX01 bytes failed structural verification and are treated as a cache miss so a fresh image is built",
         }
     }
 }
 
-/// Canonical `BZBI01` constants and schema types owned by `blaze-launch-rt::bzbi` (Rule 30).
+/// Canonical `BZEX01` constants and schema types owned by `blaze-launch-rt::bzbi` (Rule 30).
 pub(crate) use blaze_launch_rt::bzbi::{
-    BzbiError, BzbiView, DATA_BYTES, FIX_ROW_LEN, FLAG_CLOSED_PREFIX, FLAG_HAS_TLS,
-    FLAG_OPT_PROMOTED, FixEntry, FixKind, HEADER_LEN, HOT_BYTES, MAGIC, MOST_FIXES,
+    BzbiError, BzbiView, DATA_BYTES, FLAG_CLOSED_PREFIX, FLAG_HAS_TLS,
+    FLAG_OPT_PROMOTED, FixEntry, FixKind, HEADER_LEN, HOT_BYTES, MOST_FIXES,
     MOST_IMAGE_BYTES, MOST_OUTSIDE, MOST_OUTSIDE_TEXT, MOST_SLOTS, MOST_STATICS,
-    MOST_UNWIND_SPANS, NONE_U32, OUTSIDE_ROW_LEN, OutsideEntry, REACH_BYTES,
-    RECORD_DOMAIN as REC_DOMAIN, SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT, SLOT_FLAGS_KNOWN,
-    SLOT_ROW_LEN, STATIC_ROW_LEN, Slab, SlotEntry, StaticEntry, TLS_VAR_ROW_LEN, TlsVarEntry,
-    UNWIND_ROW_LEN, UnwindSpanEntry, VERSION, host_page_size, opt_digest_of,
+    MOST_UNWIND_SPANS, NONE_U32, OutsideEntry, REACH_BYTES, SLOT_FLAG_NO_TIERUP,
+    SLOT_FLAG_OPT, SLOT_FLAGS_KNOWN, Slab, SlotEntry, StaticEntry, TABLE_START, TlsVarEntry,
+    UnwindSpanEntry, host_page_size, opt_digest_of,
 };
 
 /// Cache / key domain strings (also documented in `docs/plan/design/caches.md`).
@@ -98,7 +100,7 @@ pub(crate) const CLOSED_KEY_DOMAIN: &str = "blaze-cli warm boot closed image key
 pub(crate) const BIN_KEY_DOMAIN: &str = "blaze-cli test bin warm boot image key 1";
 pub(crate) const BIN_FRONTIER_PTR_DOMAIN: &str = "blaze-cli test bin warm boot frontier ptr 1";
 pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot frontier rec 1";
-pub(crate) const PTR_DOMAIN: &str = "blaze-cli warm boot image ptr 1";
+pub(crate) const PTR_DOMAIN: &str = "blaze-cli local image manifest ptr 1";
 pub(crate) const ROOT_DOMAIN: &str = "blaze-cli warm boot image root 1";
 
 /// Exact reservation geometry delegated to [`blaze_launch_rt::bzbi::Geometry`] (Rule 30).
@@ -158,7 +160,7 @@ impl ImageKey {
     ) -> ImageKey {
         let list_id = ContentId::of("blaze-cli warm boot start list digest 1", start_list_bytes);
         let mut h = Hasher::new(FULL_KEY_DOMAIN);
-        h.update(&VERSION.to_le_bytes());
+        h.update(&MANIFEST_MAGIC);
         h.update(certificate.bytes());
         hash_head(&mut h, head);
         h.id(&list_id);
@@ -179,7 +181,7 @@ impl ImageKey {
         native_library: Option<[u8; 32]>,
     ) -> ImageKey {
         let mut h = Hasher::new(CLOSED_KEY_DOMAIN);
-        h.update(&VERSION.to_le_bytes());
+        h.update(&MANIFEST_MAGIC);
         h.update(&closed_crates_digest);
         hash_head(&mut h, head);
         geometry.hash_into(&mut h);
@@ -206,7 +208,7 @@ impl ImageKey {
         ImageKey(h.finish())
     }
 
-    /// Deterministic key for a `blaze test` workspace helper binary's warm-boot image (`BZBI01`),
+    /// Deterministic key for a `blaze test` workspace helper binary's warm-boot image (`BZEX01`),
     /// covering every build/runtime input: format version, today's workspace/toolchain certificate,
     /// binary `cache_id` (package, bin name, `CrateItemKey`, builder settings), entry/personality
     /// `StartHead`, host reservation `Geometry`, target `Isa`, and optional native library digest
@@ -220,7 +222,7 @@ impl ImageKey {
         native_library: Option<[u8; 32]>,
     ) -> ImageKey {
         let mut h = Hasher::new(BIN_KEY_DOMAIN);
-        h.update(&VERSION.to_le_bytes());
+        h.update(&MANIFEST_MAGIC);
         h.update(certificate.bytes());
         h.id(&cache_id);
         hash_head(&mut h, head);
@@ -230,8 +232,8 @@ impl ImageKey {
         ImageKey(h.finish())
     }
 
-    /// CAS pointer key pointing to the `ReservedTag::Image` content record.
-    pub(crate) fn ptr_key(self) -> CasKey {
+    /// Mutable pointer to this key's authenticated local manifest.
+    fn ptr_key(self) -> CasKey {
         CasKey(ContentId::of(PTR_DOMAIN, &self.0.0))
     }
 
@@ -239,15 +241,16 @@ impl ImageKey {
     pub(crate) fn root_id(self) -> ContentId {
         ContentId::of(ROOT_DOMAIN, &self.0.0)
     }
+
+    pub(crate) fn rooted<const N: usize>(self, keys: [CasKey; N]) -> [(ContentId, CasKey); N] {
+        let root = self.root_id();
+        keys.map(|key| (root, key))
+    }
 }
 
 /// Name a materialized image by its immutable CAS record digest.
-pub(crate) fn record_file_name(record: CasKey) -> [u8; 69] {
-    let digits: [u8; 64] = blaze_hex::encode_array(&record.0.0);
-    let mut out = [0u8; 69];
-    out[..64].copy_from_slice(&digits);
-    out[64..69].copy_from_slice(b".bzbi");
-    out
+pub(crate) fn record_file_name(record: CasKey) -> [u8; 64] {
+    blaze_hex::encode_array(&record.0.0)
 }
 
 fn hash_head(h: &mut Hasher, head: StartHead) {
@@ -296,7 +299,7 @@ fn hash_native_library(h: &mut Hasher, native_library: Option<[u8; 32]>) {
     }
 }
 
-/// Decoded header of a `BZBI01` image, wrapping [`blaze_launch_rt::bzbi::Header`] with
+/// Decoded header of a `BZEX01` image, wrapping [`blaze_launch_rt::bzbi::Header`] with
 /// [`Geometry`] typed as `boot_image::Geometry`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Header {
@@ -323,8 +326,7 @@ impl Header {
 pub(crate) enum BootImageError {
     Oversized { len: usize },
     Short { len: usize, want: usize },
-    BadMagic { found: [u8; 8] },
-    BadVersion { found: u32 },
+    Manifest(blaze_ids::extent::ManifestError),
     BadFlags { found: u32 },
     DigestMismatch,
     InvalidGeometry { what: &'static str },
@@ -354,34 +356,33 @@ pub(crate) enum BootImageError {
 impl fmt::Display for BootImageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            BootImageError::Oversized { len } => write!(f, "BZBI01 image is {len} bytes, past cap {MOST_IMAGE_BYTES}"),
-            BootImageError::Short { len, want } => write!(f, "BZBI01 image is {len} bytes, expected {want}"),
-            BootImageError::BadMagic { found } => write!(f, "BZBI01 bad magic {found:?}"),
-            BootImageError::BadVersion { found } => write!(f, "BZBI01 unsupported version {found} (want {VERSION})"),
-            BootImageError::BadFlags { found } => write!(f, "BZBI01 unknown flags {found:#x}"),
-            BootImageError::DigestMismatch => f.write_str("BZBI01 content digest mismatch"),
-            BootImageError::InvalidGeometry { what } => write!(f, "BZBI01 invalid geometry: {what}"),
-            BootImageError::Overflow { what } => write!(f, "BZBI01 arithmetic overflow in {what}"),
-            BootImageError::LimitExceeded { what, count, cap } => write!(f, "BZBI01 {what} count {count} exceeds cap {cap}"),
-            BootImageError::BadSection { what } => write!(f, "BZBI01 malformed section: {what}"),
-            BootImageError::MissingRecord { .. } => f.write_str("BZBI01 missing code or datum record in store"),
-            BootImageError::MissingStatic { .. } => f.write_str("BZBI01 referenced static not present in image groups"),
-            BootImageError::MissingOutsideName { .. } => f.write_str("BZBI01 outside target missing C symbol name"),
-            BootImageError::DuplicateSlot { .. } => f.write_str("BZBI01 duplicate bound function slot"),
-            BootImageError::DuplicateStatic { .. } => f.write_str("BZBI01 duplicate static symbol"),
-            BootImageError::DecodeCode { why, .. } => write!(f, "BZBI01 code decode: {why}"),
-            BootImageError::DecodeDatum { why, .. } => write!(f, "BZBI01 datum decode: {why}"),
-            BootImageError::Place { why, .. } => write!(f, "BZBI01 place: {why}"),
-            BootImageError::Fill { why, .. } => write!(f, "BZBI01 datum fill: {why}"),
-            BootImageError::Unwind { why, .. } => write!(f, "BZBI01 unwind: {why}"),
-            BootImageError::Eh { why, .. } => write!(f, "BZBI01 eh: {why}"),
-            BootImageError::EhOffsetMismatch { what, .. } => write!(f, "BZBI01 eh ABSPTR offset mismatch for {what}"),
-            BootImageError::UnsupportedTarget { space, .. } => write!(f, "BZBI01 unsupported target space {space:?}"),
-            BootImageError::Store(why) => write!(f, "BZBI01 code store: {why}"),
-            BootImageError::Cas(why) => write!(f, "BZBI01 CAS store: {why}"),
-            BootImageError::Entry(why) => write!(f, "BZBI01 entry decode: {why}"),
-            BootImageError::Path(why) => write!(f, "BZBI01 path: {why}"),
-            BootImageError::Fs(why) => write!(f, "BZBI01 fs: {why}"),
+            BootImageError::Oversized { len } => write!(f, "BZEX01 image is {len} bytes, past cap {MOST_IMAGE_BYTES}"),
+            BootImageError::Short { len, want } => write!(f, "BZEX01 image is {len} bytes, expected {want}"),
+            BootImageError::Manifest(why) => write!(f, "boot image: {why}"),
+            BootImageError::BadFlags { found } => write!(f, "BZEX01 unknown flags {found:#x}"),
+            BootImageError::DigestMismatch => f.write_str("BZEX01 content digest mismatch"),
+            BootImageError::InvalidGeometry { what } => write!(f, "BZEX01 invalid geometry: {what}"),
+            BootImageError::Overflow { what } => write!(f, "BZEX01 arithmetic overflow in {what}"),
+            BootImageError::LimitExceeded { what, count, cap } => write!(f, "BZEX01 {what} count {count} exceeds cap {cap}"),
+            BootImageError::BadSection { what } => write!(f, "BZEX01 malformed section: {what}"),
+            BootImageError::MissingRecord { .. } => f.write_str("BZEX01 missing code or datum record in store"),
+            BootImageError::MissingStatic { .. } => f.write_str("BZEX01 referenced static not present in image groups"),
+            BootImageError::MissingOutsideName { .. } => f.write_str("BZEX01 outside target missing C symbol name"),
+            BootImageError::DuplicateSlot { .. } => f.write_str("BZEX01 duplicate bound function slot"),
+            BootImageError::DuplicateStatic { .. } => f.write_str("BZEX01 duplicate static symbol"),
+            BootImageError::DecodeCode { why, .. } => write!(f, "BZEX01 code decode: {why}"),
+            BootImageError::DecodeDatum { why, .. } => write!(f, "BZEX01 datum decode: {why}"),
+            BootImageError::Place { why, .. } => write!(f, "BZEX01 place: {why}"),
+            BootImageError::Fill { why, .. } => write!(f, "BZEX01 datum fill: {why}"),
+            BootImageError::Unwind { why, .. } => write!(f, "BZEX01 unwind: {why}"),
+            BootImageError::Eh { why, .. } => write!(f, "BZEX01 eh: {why}"),
+            BootImageError::EhOffsetMismatch { what, .. } => write!(f, "BZEX01 eh ABSPTR offset mismatch for {what}"),
+            BootImageError::UnsupportedTarget { space, .. } => write!(f, "BZEX01 unsupported target space {space:?}"),
+            BootImageError::Store(why) => write!(f, "BZEX01 code store: {why}"),
+            BootImageError::Cas(why) => write!(f, "BZEX01 CAS store: {why}"),
+            BootImageError::Entry(why) => write!(f, "BZEX01 entry decode: {why}"),
+            BootImageError::Path(why) => write!(f, "BZEX01 path: {why}"),
+            BootImageError::Fs(why) => write!(f, "BZEX01 fs: {why}"),
         }
     }
 }
@@ -391,8 +392,7 @@ impl BootImageError {
         match err {
             BzbiError::Oversized { len } => BootImageError::Oversized { len },
             BzbiError::Short { len, want } => BootImageError::Short { len, want },
-            BzbiError::BadMagic { found } => BootImageError::BadMagic { found },
-            BzbiError::BadVersion { found } => BootImageError::BadVersion { found },
+            BzbiError::Manifest(why) => BootImageError::Manifest(why),
             BzbiError::BadFlags { found } => BootImageError::BadFlags { found },
             BzbiError::DigestMismatch => BootImageError::DigestMismatch,
             BzbiError::InvalidGeometry { what } => BootImageError::InvalidGeometry { what },
@@ -414,7 +414,7 @@ pub(crate) struct DatumInput<'a> {
     pub(crate) bytes: &'a [u8],
 }
 
-/// An opt-promoted `CodeRecord` that supersedes a symbol's `-O0` record when building `BZBI01`.
+/// An opt-promoted `CodeRecord` that supersedes a symbol's `-O0` record when building `BZEX01`.
 #[derive(Clone, Copy)]
 pub(crate) struct OptOverride<'a> {
     pub(crate) record_id: [u8; 32],
@@ -434,7 +434,7 @@ pub(crate) struct GroupInput<'a> {
     pub(crate) slot_flags: u32,
 }
 
-/// Zero-copy validated view over a `BZBI01` byte buffer, delegating directly to the canonical
+/// Zero-copy validated view over a `BZEX01` byte buffer, delegating directly to the canonical
 /// [`blaze_launch_rt::bzbi::BzbiView`] parser and verifier (Rule 30).
 #[derive(Clone, Copy)]
 pub(crate) struct ImageView<'b> {
@@ -449,7 +449,7 @@ impl<'b> ImageView<'b> {
         Ok(ImageView { header: Header::from_bzbi(inner.header), inner })
     }
 
-    /// Reads and verifies the full BLAKE3 content digest over `bytes[48..]`.
+    /// Authenticates the boot manifest and its inline extents.
     pub(crate) fn verify(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
         let inner = BzbiView::verify(bytes).map_err(BootImageError::from_bzbi)?;
         Ok(ImageView { header: Header::from_bzbi(inner.header), inner })
@@ -520,9 +520,9 @@ impl<'b> ImageView<'b> {
     }
 }
 
-/// Pure sans-IO `BZBI01` builder: lays out all `groups` against `code_base = 0` and
+/// Pure sans-IO `BZEX01` builder: lays out all `groups` against `code_base = 0` and
 /// `data_base = 0` for `geometry`, records every absolute-pointer `Fix` and pre-sorted
-/// `UnwindSpanEntry`, and appends the canonical sealed `BZBI01` bytes to `out`.
+/// `UnwindSpanEntry`, and appends the canonical sealed `BZEX01` bytes to `out`.
 pub(crate) fn build_image(
     head: StartHead,
     groups: &[GroupInput<'_>],
@@ -1057,7 +1057,7 @@ pub(crate) fn build_image(
         }
     }
 
-    // 6. Encode header + all sections canonically, then stamp BLAKE3 digest in [16..48].
+    // 6. Encode the boot contract and inline sections, then seal the manifest.
     let mut opt_entries = with alloc = alloc { Scratch::new() };
     for s in slot_list.iter() {
         if s.code_off != NONE_U32 && (s.flags & SLOT_FLAG_OPT) != 0 {
@@ -1076,19 +1076,9 @@ pub(crate) fn build_image(
         | (if has_opt_slots { FLAG_OPT_PROMOTED } else { 0 });
 
     let to_u32 = |v: usize, what: &'static str| u32::try_from(v).map_err(|_| BootImageError::Overflow { what });
-    let header_words = [
-        VERSION,
-        flags,
-    ];
-    out.extend_from_slice(&MAGIC);
-    for w in header_words {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    // Digest placeholder [16..48], filled at the end.
-    out.extend_from_slice(&[0u8; 32]);
-    // [48..80]: entry_symbol.
+    out.extend_from_slice(&[0; MANIFEST_HEADER_LEN]);
+    out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&head.line.symbol.0);
-    // [80..176]: 24 u32 fields.
     let meta_words: [u32; 24] = [
         geometry.page_size,
         geometry.area_start,
@@ -1118,12 +1108,13 @@ pub(crate) fn build_image(
     for w in meta_words {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    // [176..224]: opt header summary (count + reserved + 32-byte digest + 8-byte reserved).
+    // Optimization summary (count + reserved + 32-byte digest + 8-byte reserved).
     out.extend_from_slice(&opt_slot_count.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&opt_digest);
     out.extend_from_slice(&[0u8; 8]);
-    debug_assert_eq!(out.len() - start_pos, HEADER_LEN);
+    debug_assert_eq!(out.len() - start_pos, TABLE_START);
+    out.extend_from_slice(&[0; HEADER_LEN - TABLE_START]);
 
     let pad8 = |buf: &mut AVec<'_, u8>, base: usize| {
         while !(buf.len() - base).is_multiple_of(8) {
@@ -1213,11 +1204,10 @@ pub(crate) fn build_image(
         out.truncate(start_pos);
         return Err(BootImageError::Oversized { len: total_len });
     }
-    let payload = out.get(start_pos + 48..).ok_or_else(|| BootImageError::Short { len: out.len(), want: start_pos + 48 })?;
-    let digest = blaze_blake3::hash(payload);
-    let out_len = out.len();
-    out.get_mut(start_pos + 16..start_pos + 48).ok_or_else(|| BootImageError::Short { len: out_len, want: start_pos + 48 })?
-        .copy_from_slice(&digest);
+    if let Err(why) = blaze_launch_rt::bzbi::seal_image(&mut out.as_mut_slice()[start_pos..]) {
+        out.truncate(start_pos);
+        return Err(BootImageError::from_bzbi(why));
+    }
     Ok(())
 }
 
@@ -1475,7 +1465,7 @@ pub(crate) fn filter_standing_groups<'b, 'a>(
 }
 
 /// Resolves a list of [`Group`]s (e.g. from `needs.first()` at exit) against `store`, builds
-/// a `BZBI01` image into `out`, and returns `Ok(true)` if built, or `Ok(false)` if any record
+/// a `BZEX01` image into `out`, and returns `Ok(true)` if built, or `Ok(false)` if any record
 /// was missing from the store (e.g. unkeyed instance) so the caller can skip caching cleanly.
 pub(crate) fn build_from_groups<'g, 'a, 'o, F: Front, I: Iterator<Item = Group<'g>>>(
     head: StartHead,
@@ -1758,47 +1748,111 @@ fn fetch_datum_bytes<'a, F: Front>(
     Ok(None)
 }
 
-/// Loads a `WarmBootImage` from CAS (`ReservedTag::Image`) via `key.ptr_key()`.
-pub(crate) fn load_cas<'m, D: Driver>(
-    lent: &'m Lent<D, StoreAlloc>,
+/// GC retains the mutable pointer, the authenticated manifest and its immutable backing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageKeys {
+    pointer: CasKey,
+    manifest: CasKey,
+    pub(crate) record: CasKey,
+}
+
+impl ImageKeys {
+    pub(crate) fn all(self) -> [CasKey; 3] {
+        [self.pointer, self.manifest, self.record]
+    }
+
+    pub(crate) fn with_companion(self, pointer: CasKey, record: CasKey) -> [CasKey; 5] {
+        let [image, manifest, extent] = self.all();
+        [image, manifest, extent, pointer, record]
+    }
+}
+
+fn local_image<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
     key: ImageKey,
-) -> Result<Option<(CasKey, CasKey, &'m [u8])>, BootImageError> {
+) -> Result<Option<(ImageKeys, ExtentRef)>, BootImageError> {
     let ptr = key.ptr_key();
-    let tag = ReservedTag::Image.tag();
-    let rec = match lent.pointed(tag, &ptr) {
-        Ok(Some(rec)) => rec,
+    let manifest = match lent.pointed(ReservedTag::Image.tag(), &ptr) {
+        Ok(Some(found)) => found,
         Ok(None) | Err(LentError::TargetGone { .. }) => return Ok(None),
         Err(why) => return Err(BootImageError::Cas(why)),
     };
-    let Some(held) = lent.get(&rec).map_err(BootImageError::Cas)? else {
+    let Some(held) = lent.get(&manifest).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
-    Ok(Some((ptr, rec, held.bytes)))
+    let (image_key, extent) = blaze_launch_rt::bzbi::local_extent(held.bytes, manifest.0.0)
+        .map_err(BootImageError::from_bzbi)?;
+    if image_key != key.0.0 {
+        return Err(BootImageError::DigestMismatch);
+    }
+    let record = CasKey(ContentId(extent.id.0));
+    Ok(Some((ImageKeys { pointer: ptr, manifest, record }, extent)))
 }
 
-/// Persists `bytes` (already built `BZBI01`) into CAS under `ReservedTag::Image` and points
-/// `key.ptr_key()` at it; returns `(ptr_key, rec_key)` for GC rooting.
+/// Probe liveness without faulting in the image's pages. Execution verifies the file digest.
+pub(crate) fn probe_cas<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    key: ImageKey,
+) -> Result<Option<CasKey>, BootImageError> {
+    let Some((ImageKeys { record, .. }, _)) = local_image(lent, key)? else {
+        return Ok(None);
+    };
+    match lent.tag_of(&record).map_err(BootImageError::Cas)? {
+        None => Ok(None),
+        Some(tag) if tag == ReservedTag::Image.tag() => Ok(Some(record)),
+        Some(_) => Err(BootImageError::BadSection { what: "local boot image tag" }),
+    }
+}
+
+/// Resolve the store extent in place without concatenation or decompression.
+/// Alignment describes the destination mapping. CAS packs records at 16-byte offsets,
+/// so the standalone extent starts at file offset zero. Only immutable backing may
+/// remain mapped after verification.
+pub(crate) fn load_cas<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    key: ImageKey,
+) -> Result<Option<(ImageKeys, &'m [u8])>, BootImageError> {
+    let Some((keys, extent)) = local_image(lent, key)? else {
+        return Ok(None);
+    };
+    let Some(held) = lent.get(&keys.record).map_err(BootImageError::Cas)? else {
+        return Ok(None);
+    };
+    if held.tag != ReservedTag::Image.tag() || held.bytes.len() as u64 != extent.len
+        || blaze_launch_rt::bzbi::record_id(held.bytes) != extent.id.0
+    {
+        return Err(BootImageError::DigestMismatch);
+    }
+    Ok(Some((keys, held.bytes)))
+}
+
+/// Publish the extent before its manifest and update the mutable pointer last.
 pub(crate) fn save_cas<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     key: ImageKey,
     bytes: &[u8],
-) -> Result<(CasKey, CasKey), BootImageError> {
-    let ptr = key.ptr_key();
-    let rec = CasKey(ContentId::of(REC_DOMAIN, bytes));
-    let tag = ReservedTag::Image.tag();
-    let already = match lent.pointed(tag, &ptr) {
-        Ok(Some(cur)) => cur == rec,
-        Ok(None) | Err(LentError::TargetGone { .. }) => false,
-        Err(why) => return Err(BootImageError::Cas(why)),
-    };
-    if !already {
-        lent.put(&rec, Namespace::LOCAL, tag, bytes).map_err(BootImageError::Cas)?;
-        lent.point(tag, &ptr, &rec).map_err(BootImageError::Cas)?;
+) -> Result<ImageKeys, BootImageError> {
+    if bytes.len() > MOST_IMAGE_BYTES {
+        return Err(BootImageError::Oversized { len: bytes.len() });
     }
-    Ok((ptr, rec))
+    let ptr = key.ptr_key();
+    let extent = blaze_launch_rt::bzbi::image_extent(bytes);
+    let backing = CasKey(ContentId(extent.id.0));
+    let table = ExtentEntry { extent, startup: true }.encode();
+    let contract = &key.0.0;
+    let header = UnifiedExtentManifest::encode(
+        ExtentManifestMode::LocalStore, ManifestRole::BootImage, contract, &table,
+    ).map_err(BootImageError::Manifest)?;
+    let manifest = CasKey(ContentId(ManifestHeader::parse(&header)
+        .map_err(BootImageError::Manifest)?.root));
+    let tag = ReservedTag::Image.tag();
+    lent.put(&backing, Namespace::LOCAL, tag, bytes).map_err(BootImageError::Cas)?;
+    lent.put_parts(&manifest, Namespace::LOCAL, tag, &[&header, contract, &table]).map_err(BootImageError::Cas)?;
+    lent.point(tag, &ptr, &manifest).map_err(BootImageError::Cas)?;
+    Ok(ImageKeys { pointer: ptr, manifest, record: backing })
 }
 
-/// CAS pointer key linking a specific `BZBI01` content record (`rec`) to its matching
+/// CAS pointer key linking a specific `BZEX01` content record (`rec`) to its matching
 /// `BinBootFrontier` walk-seed record (`BZBF01`) so the two can never drift out of sync.
 pub(crate) fn bin_frontier_ptr_key(rec: CasKey) -> CasKey {
     CasKey(ContentId::of(BIN_FRONTIER_PTR_DOMAIN, &rec.0.0))
@@ -1826,7 +1880,7 @@ pub(crate) fn save_bin_frontier<D: Driver>(
     Ok((ptr, frec))
 }
 
-/// Loads the `BZBF01` walk-seed frontier associated with a specific `BZBI01` content record `rec`.
+/// Loads the `BZBF01` walk-seed frontier associated with a specific `BZEX01` content record `rec`.
 pub(crate) fn load_bin_frontier<'m, D: Driver>(
     lent: &'m Lent<D, StoreAlloc>,
     rec: CasKey,
@@ -1855,7 +1909,7 @@ pub(crate) fn materialize_record(
     let name = core::str::from_utf8(&name_buf).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
     let rel = Path::new(name).map_err(BootImageError::Path)?;
     if records_dir.stat(cx, &rel).map_err(BootImageError::Fs)?.is_none() {
-        if ContentId::of(REC_DOMAIN, bytes) != record.0 {
+        if blaze_launch_rt::bzbi::record_id(bytes) != record.0.0 {
             return Err(BootImageError::DigestMismatch);
         }
         records_dir.publish_new(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
@@ -1865,14 +1919,14 @@ pub(crate) fn materialize_record(
 
 /// Resolves `key` in CAS and materializes the image under its record digest if needed.
 /// Validates structural integrity once (Rule 74 `verify-once`)
-/// and returns `Ok(Some((ptr_key, rec_key, view)))` on hit so callers reuse the proof-carrying view.
+/// and returns `Ok(Some((keys, view)))` on hit so callers reuse the proof-carrying view.
 pub(crate) fn find_and_materialize<'m, D: Driver>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
     lent: &'m Lent<D, StoreAlloc>,
     key: ImageKey,
-) -> Result<Option<(CasKey, CasKey, ImageView<'m>)>, BootImageError> {
-    let Some((ptr, rec, bytes)) = load_cas(lent, key)? else {
+) -> Result<Option<(ImageKeys, ImageView<'m>)>, BootImageError> {
+    let Some((keys, bytes)) = load_cas(lent, key)? else {
         return Ok(None);
     };
     // Structural check once before trusting cached image for fast boot (Rule 74).
@@ -1883,37 +1937,24 @@ pub(crate) fn find_and_materialize<'m, D: Driver>(
             return Ok(None);
         }
     };
-    materialize_record(cx, records_dir, rec, bytes)?;
-    Ok(Some((ptr, rec, view)))
+    materialize_record(cx, records_dir, keys.record, bytes)?;
+    Ok(Some((keys, view)))
 }
 
-/// Annotate a newly built image with the entry ABI for the standalone launcher.
-pub(crate) fn set_bundle_entry_form(bytes: &mut [u8], form: EntryForm) {
+/// Authenticate the standalone launcher ABI and bundle scope in one pass.
+pub(crate) fn set_bundle_flags(bytes: &mut [u8], form: EntryForm, hot: bool) -> Result<(), BootImageError> {
     let entry_flag = match form {
         EntryForm::CMain => blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG,
         EntryForm::Hosted => blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG,
         EntryForm::Unit | EntryForm::Comptime => 0,
     };
-    set_bundle_image_flag(bytes, entry_flag);
+    let flags = entry_flag | if hot { blaze_launch::BUNDLE_HOT_IMAGE_FLAG } else { 0 };
+    blaze_launch_rt::bzbi::add_bundle_flags(bytes, flags).map_err(BootImageError::from_bzbi)
 }
 
-/// Mark a newly built image as a hot bundle before hashing the outer archive.
-pub(crate) fn set_bundle_hot_flag(bytes: &mut [u8]) {
-    set_bundle_image_flag(bytes, blaze_launch::BUNDLE_HOT_IMAGE_FLAG);
-}
-
-fn set_bundle_image_flag(bytes: &mut [u8], flag: u32) {
-    // The flags precede the image's content digest range and are covered by
-    // the outer bundle digest.
-    let flags = read_u32(bytes, 12) | flag;
-    bytes[12..16].copy_from_slice(&flags.to_le_bytes());
-}
-
+#[cfg(test)]
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
-    match bytes.get(at..at + 4) {
-        Some(&[b0, b1, b2, b3]) => u32::from_le_bytes([b0, b1, b2, b3]),
-        _ => 0,
-    }
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("test field"))
 }
 
 #[cfg(test)]
@@ -2048,10 +2089,18 @@ mod tests {
         let mut img_a = Vec::new_in(alloc);
         build_image(head, &groups, geom, false, alloc, &mut img_a).expect("build A");
         let mut img_b = Vec::new_in(alloc);
+        img_b.extend_from_slice(b"prefix");
         build_image(head, &groups, geom, false, alloc, &mut img_b).expect("build B");
-        assert_eq!(img_a.as_slice(), img_b.as_slice(), "BZBI01 build must be deterministic");
+        let (before, appended) = img_b.as_slice().split_at(b"prefix".len());
+        assert_eq!(before, b"prefix");
+        assert_eq!(img_a.as_slice(), appended, "manifest offsets are relative to the image");
+        let graph = UnifiedExtentManifest::decode(appended).expect("authenticated boot prefix");
+        assert_eq!(graph.header.mode, ExtentManifestMode::InlineStream);
+        assert_eq!(graph.header.role, ManifestRole::BootImage);
+        assert_eq!(graph.header.prefix_len, HEADER_LEN);
 
         let view = ImageView::verify(&img_a).expect("verify digest & structure");
+        assert_eq!(view.header.content_digest, graph.header.root);
         assert_eq!(view.header.entry_symbol, entry_sym);
         assert_eq!(view.header.geometry, geom);
         assert_eq!(view.header.personality_slot, 1);
@@ -2339,7 +2388,7 @@ mod tests {
         )
         .expect("build with opt");
         assert!(built);
-        let view = ImageView::verify(&img).expect("verify opt BZBI01");
+        let view = ImageView::verify(&img).expect("verify opt BZEX01");
         assert_ne!(view.header.flags & FLAG_OPT_PROMOTED, 0, "FLAG_OPT_PROMOTED must be set");
         assert_eq!(view.header.opt_slot_count, 1, "opt_slot_count must equal 1");
         assert_ne!(view.header.opt_digest, [0u8; 32], "opt_digest must be populated");
@@ -2404,17 +2453,27 @@ mod tests {
             };
             let mut image = Vec::new_in(alloc);
             build_image(head, &[group], geom, false, alloc, &mut image).expect("build image");
-            let (_, rec) = save_cas(&lent, key, &image).expect("save CAS revision");
-            let (_, selected, _) = find_and_materialize(&cx, &records, &lent, key)
+            let saved = save_cas(&lent, key, &image).expect("save CAS revision");
+            let (selected, _) = find_and_materialize(&cx, &records, &lent, key)
                 .expect("materialize revision")
                 .expect("cached image");
-            assert_eq!(rec, selected);
-            (record_file_name(rec), image)
+            assert_eq!(saved, selected);
+            assert_eq!(probe_cas(&lent, key).expect("probe local image"), Some(saved.record));
+            (record_file_name(saved.record), image)
         };
 
         let (old_name, old_image) = save_revision(0);
         let (new_name, new_image) = save_revision(SLOT_FLAG_NO_TIERUP);
         assert_ne!(old_name, new_name);
+        // Sharing the extent across two launch contracts is valid. Replaying one
+        // contract's authentic manifest under the other pointer must be rejected.
+        let (selected, _) = load_cas(&lent, key).expect("resolve revision").expect("selected revision");
+        let other = ImageKey(ContentId([0x99; 32]));
+        let shared = save_cas(&lent, other, &new_image).expect("reuse backing");
+        assert_eq!(selected.record, shared.record);
+        assert_ne!(selected.manifest, shared.manifest);
+        lent.point(ReservedTag::Image.tag(), &shared.pointer, &selected.manifest).expect("swap manifest");
+        assert!(matches!(load_cas(&lent, other), Err(BootImageError::DigestMismatch)));
         for (name, image) in [(old_name, old_image), (new_name, new_image)] {
             let path = Path::new(core::str::from_utf8(&name).expect("ASCII filename")).expect("image path");
             let mut read = bstd::mem::Bytes::new_in(cx.frame(), "materialized image revision");
@@ -2455,12 +2514,11 @@ mod tests {
     }
 
     #[test]
-    fn cas_record_digest_matches_launcher_derive_key_formula() {
-        let sample = b"BZBI01\0\0sample-warm-boot-image-bytes";
-        assert_eq!(REC_DOMAIN, blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN);
-        let cas_id = ContentId::of(REC_DOMAIN, sample);
-        let launcher_digest = blaze_blake3::derive_key(blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN, sample);
-        assert_eq!(cas_id.0, launcher_digest);
+    fn cas_record_digest_matches_launcher_extent_id() {
+        use blaze_ids::extent::{ExtentKind, STORE_EXTENT_ALIGNMENT};
+        let sample = b"sample-warm-boot-image-bytes";
+        let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, sample);
+        assert_eq!(extent.id.0, blaze_launch_rt::bzbi::record_id(sample));
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -2494,7 +2552,7 @@ mod tests {
             slot_flags: 0,
         };
         let mut img = Vec::new_in(alloc);
-        build_image(head, &[group], geom, false, alloc, &mut img).expect("build BZBI01");
+        build_image(head, &[group], geom, false, alloc, &mut img).expect("build BZEX01");
 
         let mut opts = blaze_launch_rt::EmbedOpts::new(blaze_own::SharedAlloc::global());
         opts.expected_digest = Some(blaze_launch_rt::bzbi::record_id(&img));
@@ -2503,7 +2561,7 @@ mod tests {
             &blaze_launch_rt::NoExternalResolver,
             opts,
         )
-        .expect("load built BZBI01 in EmbeddedRuntime");
+        .expect("load built BZEX01 in EmbeddedRuntime");
         assert_eq!(rt.call_i64("cli_embed_entry", &[]).expect("call v1"), 42);
 
         let mov = (0xd280_0000u32 | (99u32 << 5)).to_le_bytes();

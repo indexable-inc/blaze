@@ -1,6 +1,6 @@
 use blaze_cas::plain::Settings;
 use blaze_own::{BrandedAlloc, LinearGuard, Share as _, with_brand};
-use blaze_profile::{GenerationId, ProfileStore, ResolutionSource, ResolvedCommand, compute_payload_digest};
+use blaze_profile::{GenerationId, ProfileStore, ResolutionSource, ResolvedCommand, record_payload_digest};
 use bstd::cx::Cx;
 use bstd::fs::{Content, Dir, Durable, ReadWrite};
 use bstd::mem::{Bytes, TASK_FRAME};
@@ -30,9 +30,9 @@ fn verify_current<'id>(
     verify: impl FnOnce(&ProfileStore<'id>),
 ) {
     let current = read_profile_file(cx, home, "current");
-    let wire = read_profile_file(cx, home, "profile.bzprof01");
+    let wire = read_profile_file(cx, home, "profile.bzex01");
     let decoded = LinearGuard::new(
-        ProfileStore::decode_wire(alloc, &wire).expect("verify persisted BZPROF01"),
+        ProfileStore::decode_wire(alloc, &wire).expect("verify persisted BZEX01"),
         |decoded| decoded.free(alloc),
     );
     let store = &decoded.store;
@@ -98,9 +98,9 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
         let v3 = install(b"tool executable version three");
         assert_eq!([v1.generation.raw(), v2.generation.raw(), v3.generation.raw()], [1, 2, 3]);
         let snapshots = [
-            "generations/gen-1.bzprof01",
-            "generations/gen-2.bzprof01",
-            "generations/gen-3.bzprof01",
+            "generations/gen-1.bzex01",
+            "generations/gen-2.bzex01",
+            "generations/gen-3.bzex01",
         ];
         let originals = snapshots.map(|path| read_profile_file(&cx, &home, path));
         for (wire, id) in originals.iter().zip([v1.generation, v2.generation, v3.generation]) {
@@ -111,7 +111,7 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
             assert_eq!(decoded.store.generations().active_generation_id(), Some(id));
         }
         let [record_v1, record_v2, record_v3] = {
-            let wire = read_profile_file(&cx, &home, "profile.bzprof01");
+            let wire = read_profile_file(&cx, &home, "profile.bzex01");
             let decoded = LinearGuard::new(
                 ProfileStore::decode_wire(&alloc, &wire).expect("verify initial profile"),
                 |decoded| decoded.free(&alloc),
@@ -181,14 +181,14 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
             assert_eq!(&read_profile_file(&cx, &home, path), original);
         }
 
-        let before_gc = read_profile_file(&cx, &home, "profile.bzprof01");
+        let before_gc = read_profile_file(&cx, &home, "profile.bzex01");
         let ProfileOutput::Gc(dry_run) = execute(
             WORKSPACE,
             ProfileAction::Gc { keep_ancestors: 0, dry_run: true },
         ) else {
             panic!("expected GC report");
         };
-        assert_eq!(read_profile_file(&cx, &home, "profile.bzprof01"), before_gc);
+        assert_eq!(read_profile_file(&cx, &home, "profile.bzex01"), before_gc);
         let ProfileOutput::Gc(reclaimed) = execute(
             WORKSPACE,
             ProfileAction::Gc { keep_ancestors: 0, dry_run: false },
@@ -216,7 +216,7 @@ fn profile_commands_switch_rollback_pin_and_collect_real_generations() {
             ] {
                 let page = registry.lookup_page(&record).expect("live record");
                 assert_eq!(registry.read_verified_page(page).expect("verified record").bytes(), expected);
-                let key = page_key(compute_payload_digest(expected));
+                let key = page_key(record_payload_digest(super::EXECUTABLE_CHIP, expected));
                 let cached = lent.get(&key).expect("read Lent page").expect("cached live record");
                 assert_eq!(cached.bytes, expected);
             }

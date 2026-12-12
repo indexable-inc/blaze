@@ -121,7 +121,7 @@ fn raw_segment(namespace: Namespace, key: ContentId, tag: Tag, bytes: &[u8]) -> 
 }
 
 #[test]
-fn bzsb01_launches_before_cold_range_and_cancels_the_origin() {
+fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
     const IMAGE: &[u8] = b"#!/bin/sh\nexit 0\n";
     let heap = blaze_own::testing::heap();
     let namespace = Namespace::PUBLIC;
@@ -211,7 +211,7 @@ fn bzsb01_launches_before_cold_range_and_cancels_the_origin() {
     let cfg = plain_place::config(driver.dir().share(), &Settings::default(), Facts { boot: Some(1), nonce: 3702 }, heap.alloc());
     let lent = plain_place::open(driver, cfg, heap.alloc()).expect("open real Lent store");
     let mut transport = HttpStreamTransport::new(&clock, heap);
-    let url = std::format!("http://{}/tool.bzsb01", origin.address);
+    let url = std::format!("http://{}/tool.bzex01", origin.address);
     let peer_url = std::format!("http://{}", peer.address);
 
     with_brand(|brand| {
@@ -222,7 +222,7 @@ fn bzsb01_launches_before_cold_range_and_cancels_the_origin() {
                 .expect("configure LAN peer"),
             |peers| peers.free(&alloc),
         );
-        let (_, report) = run_bzsb01_streaming_package(
+        let (_, report) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, None, host_target_triple(),
             peers.as_slice(), &mut transport, &alloc,
             |image, session| {
@@ -261,7 +261,7 @@ fn bzsb01_launches_before_cold_range_and_cancels_the_origin() {
         assert!(cached_bundle_segment(&lent, &cold_a).expect("background cache lookup").is_some());
 
         let prefix_len = usize::try_from(prefix.dir_end).expect("directory length");
-        let (_, cached) = run_bzsb01_streaming_package(
+        let (_, cached) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, Some(&wire.as_slice()[..prefix_len]),
             host_target_triple(), peers.as_slice(), &mut transport, &alloc,
             |image, _session| {

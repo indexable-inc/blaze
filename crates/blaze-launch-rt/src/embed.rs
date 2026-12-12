@@ -1,7 +1,7 @@
 //! Clean, typed, embeddable in-process JIT runtime facade (`EmbeddedRuntime`) over
 //! `blaze-launch` + [`Driver`] + [`crate::bzbi`].
 //!
-//! Embedders (game engines, plugin hosts, servers, and `blaze-cli`) load verified `BZBI01` /
+//! Embedders (game engines, plugin hosts, servers, and `blaze-cli`) load verified `BZEX01` /
 //! `BZBA01` bundles or content-addressed `CodeRecord`s directly in-process in ~5 lines:
 //!
 //! - **Verify once on load (Rule 74):** full BLAKE3 content digest and structural bounds are
@@ -12,9 +12,9 @@
 //!   relocates, flushes icache, and commits through [`Driver::edit`] (with lock-free multi-slot
 //!   gates under [`ReloadMode::AtomicTogether`]) and reclaims retired bodies via
 //!   [`EmbeddedRuntime::collect_retired`].
-//! - **Clean `Drop`:** settles pending epochs, deregisters unwind frames, unmaps both RX/RW
-//!   dual-mapped code views and writable data slabs, closes backing descriptors (`memfd`/section),
-//!   and reclaims the stub context `Arc` with zero leaked mappings or FDs.
+//! - **Clean `Drop`:** settles pending epochs, deregisters unwind frames, unmaps runtime
+//!   code and data slabs, and releases the stub context. The cache retains at most
+//!   one authenticated immutable image for the next invocation.
 
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -36,6 +36,197 @@ use crate::records::Loaded;
 use crate::sys::{self, Data, SysError};
 use crate::table::{Birth, Shared};
 
+#[cfg(target_os = "linux")]
+pub(crate) use bzbi::SealedImage as CachedImage;
+#[cfg(not(target_os = "linux"))]
+pub(crate) use bzbi::PinnedImage as CachedImage;
+
+/// Retain one immutable backing between invocations. A new key evicts the
+/// previous backing without disturbing concurrent installs. No cache lock
+/// spans file I/O, verification, mapping, or guest code.
+pub(crate) struct ImageCache(std::sync::Mutex<Option<Arc<CachedImage>>>);
+
+pub(crate) static IMAGE_CACHE: ImageCache = ImageCache(std::sync::Mutex::new(None));
+
+impl ImageCache {
+    pub(crate) fn get_or_prepare<E>(
+        &self,
+        digest: [u8; 32],
+        prepare: impl FnOnce() -> Result<CachedImage, E>,
+    ) -> Result<Arc<CachedImage>, E> {
+        let lock = || self.0.lock().expect("image cache poisoned");
+        if let Some(image) = lock().as_ref().filter(|image| image.digest() == digest) {
+            return Ok(Arc::clone(image));
+        }
+        let image = Arc::new(prepare()?);
+        assert_eq!(image.digest(), digest, "image prepared for a different record");
+        let mut last = lock();
+        if let Some(existing) = last.as_ref().filter(|existing| existing.digest() == digest) {
+            return Ok(Arc::clone(existing));
+        }
+        let old = last.replace(Arc::clone(&image));
+        drop(last);
+        drop(old);
+        Ok(image)
+    }
+}
+
+/// Only a sealed object can replace reservation pages.
+#[derive(Clone, Copy)]
+pub(crate) enum BootImage<'a> {
+    Bytes(BzbiView<'a>),
+    #[cfg(target_os = "linux")]
+    Sealed(&'a bzbi::SealedImage),
+}
+
+impl<'a> BootImage<'a> {
+    pub(crate) fn view(self) -> BzbiView<'a> {
+        match self {
+            Self::Bytes(view) => view,
+            #[cfg(target_os = "linux")]
+            Self::Sealed(image) => image.view(),
+        }
+    }
+
+    /// # Safety
+    /// The caller exclusively owns both unpublished destination reservations.
+    /// Data is writable for the initialized length. No later patch may target
+    /// mapped area pages (the dual write view still names the original pages).
+    pub(crate) unsafe fn install(
+        self,
+        code: &mut sys::Code,
+        data: usize,
+    ) -> Result<Vec<core::ops::Range<usize>>, SysError> {
+        let view = self.view();
+        let start = view.header.geometry.area_start as usize;
+        let exec_end = start + view.header.code_exec_len as usize;
+        let area = view.area_bytes();
+        let mut dirty = Vec::new();
+        let mut copy = |code: &mut sys::Code, lo: usize, hi: usize| -> Result<(), SysError> {
+            if lo < hi {
+                code.copy_raw(lo, &area[lo - start..hi - start])?;
+                if lo < exec_end {
+                    dirty.push(lo..hi.min(exec_end));
+                }
+            }
+            Ok(())
+        };
+        let (area_tail, data_tail) = match self {
+            Self::Bytes(_) => (start, 0),
+            #[cfg(target_os = "linux")]
+            Self::Sealed(image) => {
+                let page = sys::page()?;
+                // Keep all pages intersecting a fixup in the original dual mapping.
+                let patches = image.patch_pages();
+                let mut tail = start;
+                let mut data_tail = 0;
+                for extent in image.extents() {
+                    if extent.len == 0 {
+                        continue;
+                    }
+                    let mut lo = extent.target_offset;
+                    let hi = lo + extent.len;
+                    if matches!(extent.access, bzbi::ExtentAccess::PrivateData) {
+                        // SAFETY: only complete initialized pages in the exclusive data reservation.
+                        unsafe { map_pages(image, &extent, data, view.data_bytes().len(), lo..hi)? };
+                        data_tail = hi;
+                        continue;
+                    }
+                    copy(code, tail, lo)?;
+                    for &at in patches.iter().filter(|&&at| at >= extent.target_offset && at < hi) {
+                        // SAFETY: only unpatched pages wholly inside the immutable area.
+                        unsafe { map_pages(image, &extent, code.base(), code.len(), lo..at)? };
+                        copy(code, at, at + page)?;
+                        lo = at + page;
+                    }
+                    // SAFETY: as above, through the final complete page.
+                    unsafe { map_pages(image, &extent, code.base(), code.len(), lo..hi)? };
+                    tail = hi;
+                }
+                (tail, data_tail)
+            }
+        };
+        copy(code, area_tail, start + area.len())?;
+        let tail = &view.data_bytes()[data_tail..];
+        if !tail.is_empty() {
+            // SAFETY: the caller owns the initialized data range and it is disjoint
+            // from the image. No guest has observed the reservation yet.
+            unsafe { core::ptr::copy_nonoverlapping(tail.as_ptr(), (data + data_tail) as *mut u8, tail.len()) };
+        }
+        Ok(dirty)
+    }
+
+    /// Apply the validated fixups before publishing any callable word.
+    pub(crate) fn rebase(
+        self,
+        code: &mut sys::Code,
+        data: usize,
+        outside: &[u64],
+        mut add_data: impl FnMut(usize, u64) -> Result<(), SysError>,
+    ) -> Result<(), SysError> {
+        let view = self.view();
+        let start = view.header.geometry.area_start as usize;
+        for index in 0..view.fix_count() {
+            let fix = view.fix_entry(index).expect("validated BZEX01 fix row");
+            let delta = match fix.kind {
+                FixKind::CodeBase => code.base() as u64,
+                FixKind::DataBase => data as u64,
+                FixKind::Outside => outside[fix.index as usize],
+            };
+            let off = fix.offset as usize;
+            match fix.slab {
+                Slab::Area => code.add_u64_raw(start + off, delta)?,
+                Slab::Data => add_data(off, delta)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+/// # Safety
+/// The destination range lies in an exclusive, unpublished reservation of len
+/// bytes at base, and must never be written via a separate alias after mapping.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn map_pages(
+    image: &bzbi::SealedImage,
+    extent: &bzbi::PageMapping,
+    base: usize,
+    len: usize,
+    range: core::ops::Range<usize>,
+) -> Result<(), SysError> {
+    use blaze_sys::linux::{MapFlags, Prot, mmap};
+    use bzbi::ExtentAccess;
+    if range.is_empty() {
+        return Ok(());
+    }
+    let failure = |errno: blaze_sys::Errno| SysError {
+        call: "mmap(sealed BZEX01 extent)",
+        errno: errno.raw().into(),
+        at: range.start,
+        len: range.len(),
+    };
+    let page = sys::page()?;
+    if !image.contains(extent) || range.start < extent.target_offset || range.end > extent.target_offset + extent.len
+        || range.end > len || !range.start.is_multiple_of(page) || !range.end.is_multiple_of(page)
+    {
+        return Err(failure(blaze_sys::Errno::Inval));
+    }
+    let dest = core::ptr::NonNull::new((base + range.start) as *mut u8)
+        .ok_or_else(|| failure(blaze_sys::Errno::Inval))?;
+    let prot = match extent.access {
+        ExtentAccess::Execute => Prot::READ | Prot::EXEC,
+        ExtentAccess::ReadOnly => Prot::READ,
+        ExtentAccess::PrivateData => Prot::READ | Prot::WRITE,
+    };
+    let offset = extent.file_offset + (range.start - extent.target_offset);
+    // SAFETY: range checked above, caller exclusively owns these pages. The sealed
+    // file cannot shrink or change and PRIVATE keeps each launch's data isolated.
+    unsafe {
+        mmap(Some(dest), range.len(), prot, MapFlags::PRIVATE | MapFlags::FIXED, Some(image.fd()), offset as u64)
+    }.map_err(failure)?;
+    Ok(())
+}
+
 /// Default number of function slots reserved for compact (`from_store` / `CodeRecord`) runtimes.
 pub const DEFAULT_EMBED_SLOTS: u32 = 256;
 /// Default code area reservation (16 MiB, demand-paged) for compact (`from_store`) runtimes.
@@ -46,34 +237,22 @@ pub const DEFAULT_EMBED_DATA_BYTES: usize = 16 << 20;
 /// Maximum positional `i64` arguments accepted by [`EmbeddedRuntime::call_i64`].
 pub const MAX_CALL_I64_ARGS: usize = 6;
 
-/// How [`EmbeddedRuntime::from_store`] authenticates a `BZBI01` root record against `root_id`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RootDigestMode {
-    /// Authenticate `BZBI01` roots using Blaze's canonical keyed CAS domain
-    /// ([`bzbi::record_id`]), and `BZBA01` / `CodeRecord` roots using raw BLAKE3.
-    Canonical,
-    /// Authenticate all root blobs using raw `blaze_blake3::hash(bytes) == root_id.0`.
-    RawBlake3,
-}
-
 /// Explicit configuration and capabilities for constructing an [`EmbeddedRuntime`]
 /// (Rule 75: zero ambient allocator or hidden defaults).
 #[derive(Clone, Copy, Debug)]
 pub struct EmbedOpts {
     /// Allocator for the runtime's shared thread event queue (`table::Shared`).
     pub alloc: SharedAlloc<'static>,
-    /// Maximum function slots for compact (`CodeRecord`) runtimes (ignored for `BZBI01`, which
+    /// Maximum function slots for compact (`CodeRecord`) runtimes (ignored for `BZEX01`, which
     /// uses the image's exact [`Geometry`]).
     pub slots: u32,
     /// Virtual code area size in bytes for compact runtimes (rounded up to OS page size).
     pub area_bytes: u64,
     /// Virtual writable data slab size in bytes for compact runtimes.
     pub data_bytes: usize,
-    /// Optional expected keyed CAS digest (`bzbi::record_id(bytes)`) verified on
+    /// Optional expected extent ID (`bzbi::record_id(bytes)`) verified on
     /// [`EmbeddedRuntime::from_bundle_bytes`].
     pub expected_digest: Option<[u8; 32]>,
-    /// Digest rule used by [`EmbeddedRuntime::from_store`] for `BZBI01` roots.
-    pub root_digest: RootDigestMode,
 }
 
 impl EmbedOpts {
@@ -85,7 +264,6 @@ impl EmbedOpts {
             area_bytes: DEFAULT_EMBED_AREA_BYTES,
             data_bytes: DEFAULT_EMBED_DATA_BYTES,
             expected_digest: None,
-            root_digest: RootDigestMode::Canonical,
         }
     }
 }
@@ -201,7 +379,7 @@ impl SymbolHandle {
     }
 }
 
-/// Verified metadata snapshot of a `BZBI01` bundle loaded inside [`EmbeddedRuntime`].
+/// Verified metadata snapshot of a `BZEX01` bundle loaded inside [`EmbeddedRuntime`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LoadedBundle {
     pub header: Header,
@@ -306,7 +484,7 @@ pub enum EmbedError {
 impl fmt::Display for EmbedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EmbedError::Bzbi(why) => write!(f, "embedded runtime BZBI01 error: {why}"),
+            EmbedError::Bzbi(why) => write!(f, "embedded runtime BZEX01 error: {why}"),
             EmbedError::BundleArchive(why) => write!(f, "embedded runtime BZBA01 error: {why}"),
             EmbedError::Driver(why) => write!(f, "embedded runtime driver error: {why}"),
             EmbedError::Edit(why) => write!(f, "embedded runtime hot-swap error: {why}"),
@@ -323,7 +501,7 @@ impl fmt::Display for EmbedError {
             ),
             EmbedError::PageSizeMismatch { image, host } => write!(
                 f,
-                "embedded runtime BZBI01 page size {image} disagrees with host page size {host}",
+                "embedded runtime BZEX01 page size {image} disagrees with host page size {host}",
             ),
             EmbedError::UnresolvedExternal { name } => {
                 write!(f, "embedded runtime unresolved external symbol `{name}`")
@@ -581,9 +759,9 @@ impl EmbeddedRuntime {
         })
     }
 
-    /// Loads a `BZBI01` boot image (or `BZBA01` self-contained bundle archive) directly in-process:
+    /// Loads a `BZEX01` boot image (or `BZBA01` self-contained bundle archive) directly in-process:
     ///
-    /// 1. Verifies the full BLAKE3 content digest and structural invariants once ([`BzbiView::verify`]).
+    /// 1. Verifies the manifest root, extent identities and structural invariants ([`BzbiView::verify`]).
     /// 2. Maps dual-view RX/RW executable memory via [`Driver`] and writable data slab via [`Data`].
     /// 3. Resolves external symbols explicitly through `resolver` and applies all rebase fixes in 1 pass.
     /// 4. Populates entry thunks & slot words and flushes icache in 1 [`crate::sys::CodePatchBatch`].
@@ -604,21 +782,64 @@ impl EmbeddedRuntime {
             bytes
         };
 
-        if let Some(expected) = opts.expected_digest {
-            let got = bzbi::record_id(boot_bytes);
-            if got != expected {
-                return Err(EmbedError::DigestMismatch {
-                    what: "BZBI01 record",
-                    expected,
-                    got,
-                });
+        let verify_error = |why| match (why, opts.expected_digest) {
+            (BzbiError::DigestMismatch, Some(expected)) => {
+                let got = bzbi::record_id(boot_bytes);
+                if got == expected {
+                    EmbedError::Bzbi(BzbiError::DigestMismatch)
+                } else {
+                    EmbedError::DigestMismatch { what: "BZEX01 record", expected, got }
+                }
             }
+            (other, _) => EmbedError::Bzbi(other),
+        };
+        if let Some(expected) = opts.expected_digest {
+            let image = IMAGE_CACHE.get_or_prepare(expected, || CachedImage::new(boot_bytes, expected))
+                .map_err(verify_error)?;
+            // The bytes API promises to check the caller's actual input, even
+            // when an earlier launch already authenticated the requested id.
+            if image.view().raw() != boot_bytes {
+                return Err(verify_error(BzbiError::DigestMismatch));
+            }
+            #[cfg(target_os = "linux")]
+            return Self::from_sealed_image(&image, resolver, opts);
+            #[cfg(not(target_os = "linux"))]
+            return Self::from_image(BootImage::Bytes(image.view()), resolver, opts);
         }
+        let verified = bzbi::VerifiedImage::verify(boot_bytes, opts.expected_digest)
+            .map_err(verify_error)?;
+        Self::from_image(BootImage::Bytes(verified.view()), resolver, opts)
+    }
 
-        let view = BzbiView::verify(boot_bytes).map_err(EmbedError::Bzbi)?;
+    /// Reuses authenticated sealed pages across independent runtimes.
+    /// The caller can drop the handle once construction returns.
+    #[cfg(target_os = "linux")]
+    pub fn from_sealed_image<R: OutsideResolver>(
+        image: &bzbi::SealedImage,
+        resolver: &R,
+        opts: EmbedOpts,
+    ) -> Result<Self, EmbedError> {
+        if let Some(expected) = opts.expected_digest
+            && image.digest() != expected
+        {
+            return Err(EmbedError::DigestMismatch {
+                what: "sealed BZEX01 record",
+                expected,
+                got: image.digest(),
+            });
+        }
+        Self::from_image(BootImage::Sealed(image), resolver, opts)
+    }
+
+    fn from_image<R: OutsideResolver>(
+        image: BootImage<'_>,
+        resolver: &R,
+        opts: EmbedOpts,
+    ) -> Result<Self, EmbedError> {
+        let view = image.view();
         if (view.header.flags & bzbi::FLAG_HAS_TLS) != 0 {
             return Err(EmbedError::UnsupportedFeature {
-                what: "BZBI01 thread-locals require full RunMode",
+                what: "BZEX01 thread-locals require full RunMode",
             });
         }
 
@@ -641,7 +862,7 @@ impl EmbeddedRuntime {
         let hot_limit = REACH_BYTES - HOT_BYTES;
         if dynamic_area >= hot_limit {
             return Err(EmbedError::Bzbi(BzbiError::BadSection {
-                what: "BZBI01 area leaves no room for dynamic hot-swap area",
+                what: "BZEX01 area leaves no room for dynamic hot-swap area",
             }));
         }
         let dynamic_area_len = ((hot_limit - dynamic_area) & !(page - 1)) as u64;
@@ -670,17 +891,13 @@ impl EmbeddedRuntime {
             bzbi_data: None,
         };
 
-        // Map and populate writable BZBI01 data slab if needed.
+        // Map and populate writable BZEX01 data slab if needed.
         let data_reserved = usize::try_from(view.header.data_reserved_len)
             .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "data_reserved_len" }))?;
         let data_base: u64 = if data_reserved > 0 {
             let map_len = data_reserved.next_multiple_of(page);
             let mut data = Data::map(map_len).map_err(EmbedError::Sys)?;
-            let addr = data.reserve(data_reserved, 1).map_err(EmbedError::Sys)?;
-            if !view.data_bytes().is_empty() {
-                data.fill(addr, view.data_bytes()).map_err(EmbedError::Sys)?;
-            }
-            let base = data.base() as u64;
+            let base = data.reserve(data_reserved, 1).map_err(EmbedError::Sys)? as u64;
             resources.bzbi_data = Some(data);
             base
         } else {
@@ -690,13 +907,10 @@ impl EmbeddedRuntime {
         let driver = resources.driver.as_mut().expect("driver live");
         let code_base = driver.code_base() as u64;
 
-        // 1. Copy the pre-placed BZBI01 area slab (executable code + RO statics + relro + .eh_frame).
-        if !view.area_bytes().is_empty() {
-            driver
-                .code_mut()
-                .copy_raw(area_start, view.area_bytes())
-                .map_err(EmbedError::Sys)?;
-        }
+        // SAFETY: both reservations are fresh, private and unpublished. Dynamic
+        // edits start past the image and install excludes all area rebase pages.
+        let dirty = unsafe { image.install(driver.code_mut(), data_base as usize) }
+            .map_err(EmbedError::Sys)?;
 
         // 2. Resolve deduplicated external symbols explicitly via `resolver`.
         let outside_count = view.outside_count();
@@ -717,37 +931,9 @@ impl EmbeddedRuntime {
             outside_addrs.push(addr);
         }
 
-        // 3. Apply all rebase fixes in one linear pass.
-        for i in 0..view.fix_count() {
-            let fix = view.fix_entry(i).map_err(EmbedError::Bzbi)?;
-            let delta = match fix.kind {
-                FixKind::CodeBase => code_base,
-                FixKind::DataBase => data_base,
-                FixKind::Outside => {
-                    let idx = usize::try_from(fix.index)
-                        .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "fix index" }))?;
-                    *outside_addrs.get(idx).ok_or(EmbedError::Bzbi(BzbiError::BadSection {
-                        what: "outside fix index out of range",
-                    }))?
-                }
-            };
-            let off = usize::try_from(fix.offset)
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "fix offset" }))?;
-            match fix.slab {
-                Slab::Area => {
-                    driver
-                        .code_mut()
-                        .add_u64_raw(area_start + off, delta)
-                        .map_err(EmbedError::Sys)?;
-                }
-                Slab::Data => {
-                    let data = resources.bzbi_data.as_mut().ok_or(EmbedError::Bzbi(
-                        BzbiError::BadSection { what: "data fix with empty data slab" },
-                    ))?;
-                    data.add_u64_le(off, delta).map_err(EmbedError::Sys)?;
-                }
-            }
-        }
+        image.rebase(driver.code_mut(), data_base as usize, &outside_addrs, |off, delta| {
+            resources.bzbi_data.as_mut().expect("validated BZEX01 data fix").add_u64_le(off, delta)
+        }).map_err(EmbedError::Sys)?;
 
         // 4. Populate static pointer words.
         for i in 0..view.static_count() {
@@ -792,12 +978,12 @@ impl EmbeddedRuntime {
             by_symbol.insert(entry.symbol, slot);
         }
 
-        // 6. Single coalesced icache flush + core settle for the BZBI01 executable code prefix.
-        let code_exec_len = usize::try_from(view.header.code_exec_len)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "code_exec_len" }))?;
-        if code_exec_len > 0 {
+        // Only copied executable pages need icache maintenance.
+        if !dirty.is_empty() {
             let mut batch = driver.code_mut().begin_patch_batch();
-            batch.record_exec_range(area_start, code_exec_len).map_err(EmbedError::Sys)?;
+            for span in dirty {
+                batch.record_exec_range(span.start, span.len()).map_err(EmbedError::Sys)?;
+            }
             let _ = batch.finish().map_err(EmbedError::Sys)?;
         }
 
@@ -813,7 +999,7 @@ impl EmbeddedRuntime {
         })
     }
 
-    /// Loads an executable root (`BZBI01` boot image, `BZBA01` bundle archive, or a single
+    /// Loads an executable root (`BZEX01` boot image, `BZBA01` bundle archive, or a single
     /// `blaze_launch::record::Record` `CodeRecord`) from a content-addressed [`RecordStore`].
     ///
     /// Verifies the root blob's BLAKE3 digest against `root_id` once before decoding or mapping.
@@ -829,43 +1015,46 @@ impl EmbeddedRuntime {
             return Err(EmbedError::RecordNotFound { id: root_id });
         }
 
-        if bytes.starts_with(&bzbi::MAGIC) {
-            let got = match opts.root_digest {
-                RootDigestMode::Canonical => bzbi::record_id(&bytes),
-                RootDigestMode::RawBlake3 => blaze_blake3::hash(&bytes),
+        if bytes.starts_with(&blaze_ids::extent::MANIFEST_MAGIC) {
+            use blaze_ids::extent::{ExtentManifestMode, ManifestHeader};
+            if let Some(expected) = opts.expected_digest
+                && expected != root_id.0
+            {
+                return Err(EmbedError::DigestMismatch {
+                    what: "store BZEX01 root", expected, got: root_id.0,
+                });
+            }
+            let header = ManifestHeader::parse(&bytes)
+                .map_err(|why| EmbedError::Bzbi(BzbiError::Manifest(why)))?;
+            let expected = if header.mode == ExtentManifestMode::LocalStore {
+                let (_, extent) = bzbi::local_extent(&bytes, root_id.0).map_err(EmbedError::Bzbi)?;
+                let id = RecordId(extent.id.0);
+                bytes.clear();
+                if !store.read_record(id, &mut bytes).map_err(EmbedError::Store)? {
+                    return Err(EmbedError::RecordNotFound { id });
+                }
+                if bytes.len() as u64 != extent.len {
+                    return Err(EmbedError::Bzbi(BzbiError::BadSection { what: "local image length" }));
+                }
+                id.0
+            } else {
+                root_id.0
             };
-            if got != root_id.0 {
-                return Err(EmbedError::DigestMismatch {
-                    what: "store BZBI01 root",
-                    expected: root_id.0,
-                    got,
-                });
-            }
-            // Already authenticated against `root_id` above; clear duplicate check.
-            opts.expected_digest = None;
+            // Require a single inline boot image, including after a store lookup.
+            bzbi::image_header(&bytes).map_err(EmbedError::Bzbi)?;
+            opts.expected_digest = Some(expected);
             return Self::from_bundle_bytes(&bytes, resolver, opts);
         }
-
-        if bytes.starts_with(&blaze_launch::bundle_archive::MAGIC) {
-            let got = blaze_blake3::hash(&bytes);
-            if got != root_id.0 {
-                return Err(EmbedError::DigestMismatch {
-                    what: "store BZBA01 root",
-                    expected: root_id.0,
-                    got,
-                });
-            }
-            return Self::from_bundle_bytes(&bytes, resolver, opts);
-        }
-
-        // Single content-addressed `blaze_launch::record::Record` (`CodeRecord`).
         let got = blaze_blake3::hash(&bytes);
         if got != root_id.0 {
             return Err(EmbedError::DigestMismatch {
-                what: "store CodeRecord root",
+                what: "store root",
                 expected: root_id.0,
                 got,
             });
+        }
+        if bytes.starts_with(&blaze_launch::bundle_archive::MAGIC) {
+            return Self::from_bundle_bytes(&bytes, resolver, opts);
         }
         let decoded = blaze_launch::record::Record::decode(&bytes)
             .map_err(|why| EmbedError::RecordDecode { why: why.to_string() })?;
@@ -927,7 +1116,7 @@ impl EmbeddedRuntime {
         Some(SymbolHandle { slot, symbol, thunk_addr })
     }
 
-    /// Returns the verified [`LoadedBundle`] metadata if this runtime was loaded from a `BZBI01`
+    /// Returns the verified [`LoadedBundle`] metadata if this runtime was loaded from a `BZEX01`
     /// bundle.
     pub fn loaded_bundle(&self) -> Option<LoadedBundle> {
         let header = self.bzbi_header?;
@@ -1373,16 +1562,16 @@ mod tests {
         // rdi = in_ptr, rsi = in_len, rdx = out_ptr, rcx = out_cap
         vec![
             0x48, 0x39, 0xce, // cmp rsi, rcx
-            0x77, 0x16, // ja err (+22)
+            0x77, 0x1a, // ja err (+26)
             0x48, 0x31, 0xc0, // xor rax, rax
             // loop:
             0x48, 0x39, 0xf0, // cmp rax, rsi
-            0x73, 0x0d, // jae done (+13)
+            0x73, 0x11, // jae done (+17)
             0x44, 0x0f, 0xb6, 0x04, 0x07, // movzx r8d, byte ptr [rdi + rax]
             0x41, 0xff, 0xc0, // inc r8d
             0x44, 0x88, 0x04, 0x02, // mov byte ptr [rdx + rax], r8b
             0x48, 0xff, 0xc0, // inc rax
-            0xeb, 0xe9, // jmp loop (-23)
+            0xeb, 0xea, // jmp loop (-22)
             // done:
             0xc3, // ret (rax == rsi)
             // err:
@@ -1391,7 +1580,7 @@ mod tests {
         ]
     }
 
-    /// Builds a valid, BLAKE3-verified `BZBI01` image containing multiple exported functions and
+    /// Builds a valid, BLAKE3-verified `BZEX01` image containing multiple exported functions and
     /// one external symbol (`host_bias`) rebased into `relro`.
     fn build_test_bzbi(funcs: &[(&str, Vec<u8>)], outside_name: &str) -> Vec<u8> {
         let page = bzbi::host_page_size();
@@ -1417,11 +1606,8 @@ mod tests {
         let outside_bytes = outside_name.as_bytes();
 
         let mut buf = Vec::with_capacity(1024);
-        // Header (224 bytes).
-        buf.extend_from_slice(&bzbi::MAGIC);
-        buf.extend_from_slice(&bzbi::VERSION.to_le_bytes());
+        buf.resize(blaze_ids::extent::MANIFEST_HEADER_LEN, 0);
         buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-        buf.extend_from_slice(&[0u8; 32]); // content_digest filled below
         buf.extend_from_slice(&entry_sym);
         buf.extend_from_slice(&geom.page_size.to_le_bytes());
         buf.extend_from_slice(&geom.area_start.to_le_bytes());
@@ -1451,7 +1637,8 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
         buf.extend_from_slice(&[0u8; 32]); // opt_digest
         buf.extend_from_slice(&[0u8; 8]); // reserved2
-        assert_eq!(buf.len(), bzbi::HEADER_LEN);
+        assert_eq!(buf.len(), crate::bzbi::TABLE_START);
+        buf.resize(crate::bzbi::HEADER_LEN, 0);
 
         let pad8 = |out: &mut Vec<u8>| {
             let padded = out.len().next_multiple_of(8);
@@ -1504,10 +1691,81 @@ mod tests {
         pad8(&mut buf);
         // 9. unwind_spans (empty)
 
-        // Seal canonical BLAKE3 content digest over `buf[48..]`.
-        let digest = blaze_blake3::hash(&buf[48..]);
-        buf[16..48].copy_from_slice(&digest);
+        crate::bzbi::seal_image(&mut buf).expect("seal test image");
         buf
+    }
+
+    #[test]
+    fn image_cache_reuses_concurrent_publication_and_keeps_live_readers() {
+        let cache = ImageCache(std::sync::Mutex::new(None));
+        let bytes = build_test_bzbi(&[("answer", emit_ret_const(42))], "host_sym");
+        let id = bzbi::record_id(&bytes);
+        let mut winner = None;
+        let image = cache.get_or_prepare(id, || {
+            // Simulate a second miss publishing while the first is preparing.
+            winner = Some(cache.get_or_prepare(id, || CachedImage::new(&bytes, id))?);
+            CachedImage::new(&bytes, id)
+        }).expect("race");
+        assert!(Arc::ptr_eq(&image, &winner.expect("winner")));
+        let hit = cache.get_or_prepare(id, || Err(())).expect("no new read");
+        assert!(Arc::ptr_eq(&image, &hit));
+        let next = build_test_bzbi(&[("answer", emit_ret_const(43))], "host_sym");
+        let next_id = bzbi::record_id(&next);
+        cache.get_or_prepare(next_id, || CachedImage::new(&next, next_id)).expect("replace");
+        assert_eq!(image.view().raw(), bytes.as_slice());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_extents_survive_source_drop_and_keep_data_private() {
+        let page = sys::page().expect("host page");
+        let mut body = emit_ret_const(42);
+        body.resize(2 * page, 0);
+        let mut bytes = build_test_bzbi(&[("answer", body)], "host_sym");
+        // Extend the relro word to two pages. Only the first needs rebasing.
+        // Add initialized data aligned to the same page phase as the reservation.
+        let old_end = bzbi::HEADER_LEN + 2 * page + 8;
+        let rows = bytes.split_off(old_end);
+        bytes.resize(bzbi::HEADER_LEN + 4 * page, 0);
+        bytes.resize(bzbi::HEADER_LEN + 5 * page, 0x31);
+        bytes.extend_from_slice(&rows);
+        for (off, len) in [(64, 4 * page), (68, 4 * page), (72, page), (76, page)] {
+            let off = blaze_ids::extent::MANIFEST_HEADER_LEN + off;
+            bytes[off..off + 4].copy_from_slice(&(len as u32).to_le_bytes());
+        }
+        bzbi::seal_image(&mut bytes).expect("seal larger test image");
+        let id = bzbi::record_id(&bytes);
+        let sealed = bzbi::SealedImage::new(&bytes, id).expect("seal");
+        for extent in sealed.extents() {
+            assert!(extent.len >= page);
+            assert_eq!(extent.file_offset % page, 0);
+            assert_eq!(extent.target_offset % page, 0);
+        }
+        bytes[bzbi::HEADER_LEN] ^= 1;
+        assert!(matches!(bzbi::SealedImage::new(&bytes, id), Err(BzbiError::DigestMismatch)));
+        drop(bytes);
+
+        let resolver = SliceResolver::new(&[("host_sym", 0x1000)]);
+        let mut opts = EmbedOpts::new(blaze_own::testing::heap().shared());
+        opts.expected_digest = Some([0xff; 32]);
+        assert!(matches!(
+            EmbeddedRuntime::from_sealed_image(&sealed, &resolver, opts),
+            Err(EmbedError::DigestMismatch { .. })
+        ));
+        opts.expected_digest = Some(id);
+        let mut first = EmbeddedRuntime::from_sealed_image(&sealed, &resolver, opts).expect("first");
+        let second = EmbeddedRuntime::from_sealed_image(&sealed, &resolver, opts).expect("second");
+        drop(sealed);
+        let data = first.resources.bzbi_data.as_mut().expect("first data");
+        data.fill(data.base(), &[0x42]).expect("private write");
+        let other = second.resources.bzbi_data.as_ref().expect("second data");
+        // SAFETY: both runtimes still own live initialized pages with no guest executing.
+        unsafe {
+            assert_eq!(*(data.base() as *const u8), 0x42);
+            assert_eq!(*(other.base() as *const u8), 0x31);
+        }
+        assert_eq!(first.call_i64("answer", &[]).expect("mapped body"), 42);
+        assert_eq!(second.call_i64("answer", &[]).expect("reused body"), 42);
     }
 
     struct MemStore {
@@ -1547,12 +1805,12 @@ mod tests {
         opts.expected_digest = Some(bzbi::record_id(&bzbi));
 
         let mut rt =
-            EmbeddedRuntime::from_bundle_bytes(&bzbi, &resolver, opts).expect("load BZBI01");
+            EmbeddedRuntime::from_bundle_bytes(&bzbi, &resolver, opts).expect("load BZEX01");
         let bundle = rt.loaded_bundle().expect("bundle metadata");
         assert_eq!(bundle.slot_count, 2);
         assert_eq!(rt.symbol_count(), 2);
 
-        // Direct in-process call_i64 & call_bytes against the loaded BZBI01 machine code.
+        // Direct in-process call_i64 & call_bytes against the loaded BZEX01 machine code.
         assert_eq!(rt.call_i64("add", &[19, 23]).expect("call add v1"), 42);
         let mut out = [0u8; 8];
         let n = rt.call_bytes("shift_bytes", b"abc", &mut out).expect("call shift_bytes");
@@ -1566,7 +1824,7 @@ mod tests {
             Err(EmbedError::GuestReturnedError { code: -1 })
         ));
 
-        // Live atomic hot-swap V1 (BZBI01) -> V2 (+100 bias) via `Driver::edit`.
+        // Live atomic hot-swap V1 (BZEX01) -> V2 (+100 bias) via `Driver::edit`.
         let v2_code = emit_add_bias(100);
         let v2_id = RecordId(blaze_blake3::hash(&v2_code));
         let r1 = rt
@@ -1602,8 +1860,18 @@ mod tests {
 
     #[test]
     fn from_store_loads_bzbi_and_code_record_and_rejects_tampering() {
+        use blaze_ids::extent::{ExtentEntry, ExtentManifestMode, ManifestHeader, ManifestRole, UnifiedExtentManifest};
         let bzbi = build_test_bzbi(&[("answer", emit_ret_const(42))], "host_sym");
         let bzbi_id = RecordId(bzbi::record_id(&bzbi));
+        let table = ExtentEntry { extent: bzbi::image_extent(&bzbi), startup: true }.encode();
+        let key = [9; 32];
+        let header = UnifiedExtentManifest::encode(
+            ExtentManifestMode::LocalStore, ManifestRole::BootImage, &key, &table,
+        ).expect("local boot manifest");
+        let local_id = RecordId(ManifestHeader::parse(&header).expect("header").root);
+        let mut local = header.to_vec();
+        local.extend_from_slice(&key);
+        local.extend_from_slice(&table);
 
         // Build a real encoded `blaze_launch::record::Record` (`CodeRecord`).
         #[cfg(target_arch = "aarch64")]
@@ -1627,13 +1895,14 @@ mod tests {
         rec.encode(&mut encoded_rec);
         let rec_id = RecordId(blaze_blake3::hash(&encoded_rec));
 
-        // Tampered BZBI01 stored under the untampered digest.
+        // Tampered BZEX01 stored under the untampered digest.
         let mut tampered_bzbi = bzbi.clone();
         tampered_bzbi[bzbi::HEADER_LEN] ^= 0xff;
         let tampered_id = RecordId([0xee; 32]);
 
         let mut entries = BTreeMap::new();
         entries.insert(bzbi_id.0, bzbi);
+        entries.insert(local_id.0, local);
         entries.insert(rec_id.0, encoded_rec);
         entries.insert(tampered_id.0, tampered_bzbi);
         let store = MemStore { entries };
@@ -1641,11 +1910,22 @@ mod tests {
         let resolver = SliceResolver::new(&[("host_sym", 0x1000)]);
         let opts = EmbedOpts::new(blaze_own::testing::heap().shared());
 
-        // 1. Load BZBI01 from store & invoke.
+        // 1. Load BZEX01 from store & invoke.
         let rt_bzbi = EmbeddedRuntime::from_store(&store, bzbi_id, &resolver, opts)
-            .expect("from_store BZBI01");
+            .expect("from_store BZEX01");
         assert_eq!(rt_bzbi.call_i64("answer", &[]).expect("call answer"), 42);
         drop(rt_bzbi);
+        let local = EmbeddedRuntime::from_store(&store, local_id, &resolver, opts).expect("local manifest");
+        assert_eq!(local.call_i64("answer", &[]).expect("local call"), 42);
+        drop(local);
+
+        // Reusing an authenticated id must still check fresh input on the bytes API.
+        let mut pinned = opts;
+        pinned.expected_digest = Some(bzbi_id.0);
+        assert!(matches!(
+            EmbeddedRuntime::from_bundle_bytes(&store.entries[&tampered_id.0], &resolver, pinned),
+            Err(EmbedError::DigestMismatch { .. })
+        ));
 
         // 2. Load raw `CodeRecord` from store & invoke.
         #[cfg(unix)]

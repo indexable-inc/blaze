@@ -16,7 +16,7 @@ path = "src/main.rs"
 test = true
 doctest = false
 
-# Cross-platform dependencies for native `BZSB01`/`BZWC01` bootstrap unpacking (Linux, macOS, and
+# Cross-platform dependencies for native `BZEX01`/`BZWC01` bootstrap unpacking (Linux, macOS, and
 # Windows: Rule 30 single canonical codec, zero external tar/gzip/xz/zstd/shasum).
 [dependencies]
 blaze-cas.workspace = true

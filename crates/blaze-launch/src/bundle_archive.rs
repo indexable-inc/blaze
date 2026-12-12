@@ -1,4 +1,4 @@
-//! Deterministic self-contained JIT bundle archive (`BZBA01`): packages a closed `BZBI01` boot
+//! Deterministic self-contained JIT bundle archive (`BZBA01`): packages a closed `BZEX01` boot
 //! image together with zero or more embedded project-built native libraries (`.dylib`/`.so`
 //! `BNL2` images and auxiliary native artifacts), each carrying its full 32-byte BLAKE3 content
 //! digest, host-path-free archive filename, target triple metadata, and ordered Rust C-export
@@ -189,7 +189,7 @@ impl fmt::Display for BundleArchiveError {
             Self::BadMagic => f.write_str("bundle payload does not start with BZBA01 magic"),
             Self::BadVersion { found } => write!(f, "unsupported BZBA01 bundle archive version {found} (expected {VERSION})"),
             Self::ReservedHeader => f.write_str("non-zero reserved flags or bytes in BZBA01 header"),
-            Self::BootImageBounds => f.write_str("embedded BZBI01 boot image is empty or exceeds limit"),
+            Self::BootImageBounds => f.write_str("embedded BZEX01 boot image is empty or exceeds limit"),
             Self::TooManyNatives { count } => {
                 write!(f, "bundle archive has {count} embedded native libraries, exceeding limit {MOST_EMBEDDED_NATIVES}")
             }
@@ -277,7 +277,7 @@ fn read_u64(bytes: &[u8], at: usize) -> Result<u64, BundleArchiveError> {
     Ok(u64::from_le_bytes(raw))
 }
 
-/// Encodes a `BZBI01` boot image and zero or more embedded native libraries into a canonical,
+/// Encodes a `BZEX01` boot image and zero or more embedded native libraries into a canonical,
 /// deterministic `BZBA01` bundle archive appended to `out`.
 pub fn encode(
     boot_image: &[u8],
@@ -728,7 +728,7 @@ impl<'a> BundleArchiveView<'a> {
         })
     }
 
-    /// Raw embedded `BZBI01` boot image bytes.
+    /// Raw embedded `BZEX01` boot image bytes.
     pub const fn boot_image(&self) -> &'a [u8] {
         self.boot_image
     }
@@ -795,7 +795,7 @@ mod tests {
     #[test]
     fn pure_rust_archive_round_trips_deterministically() {
         let alloc = blaze_own::testing::heap().alloc();
-        let boot = b"BZBI01\0\0synthetic-boot-image";
+        let boot = b"BZEX01\0\0synthetic-boot-image";
         let mut first = AVec::new_in(alloc);
         let mut second = AVec::new_in(alloc);
         encode(boot, &[], &mut first).expect("encode pure-rust archive");
@@ -819,7 +819,7 @@ mod tests {
     #[test]
     fn native_archive_round_trips_verifies_blake3_and_rejects_tamper() {
         let alloc = blaze_own::testing::heap().alloc();
-        let boot = b"BZBI01\0\0boot-with-native";
+        let boot = b"BZEX01\0\0boot-with-native";
         let bnl2_payload = b"\xcf\xfa\xed\xfesynthetic-bnl2-dylib-bytes-0123456789";
         let aux_payload = b"\xcf\xfa\xed\xfeauxiliary-dylib";
         let words = [[0x11u8; 32], [0x22u8; 32]];
@@ -890,7 +890,7 @@ mod tests {
     #[test]
     fn refuses_host_paths_traversal_bad_targets_and_structural_corruption() {
         let alloc = blaze_own::testing::heap().alloc();
-        let boot = b"BZBI01\0\0boot";
+        let boot = b"BZEX01\0\0boot";
         let payload = b"native-bytes";
 
         for bad_name in [

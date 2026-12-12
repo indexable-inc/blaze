@@ -1,4 +1,4 @@
-//! Canonical zero-copy `BZBI01` boot-image schema, launcher reservation geometry, structural
+//! Canonical zero-copy `BZEX01` boot-image schema, launcher reservation geometry, structural
 //! validation, BLAKE3 verification, and pure rebase helper (Rule 30: one concept, one home).
 //!
 //! Shared across:
@@ -6,23 +6,28 @@
 //! - [`crate::run_mode`] (`boot_image_rt` fast warm-boot & standalone `--bundle` loader), and
 //! - `blaze-cli` (`boot_image.rs` builder & CAS verification).
 //!
-//! Pure `core` + `blaze-blake3` + `blaze-code` + `blaze-launch` (zero heap allocation, zero
-//! ambient state).
+//! The parser and mapping geometry are allocation free. Linux can also materialize a reusable
+//! sealed backing whose page offsets match the launcher's reservation.
 
 use core::fmt;
+
+use blaze_ids::extent::{
+    EXTENT_ENTRY_LEN, ExtentEntry, ExtentKind, ExtentManifestMode, ExtentRef,
+    MANIFEST_HEADER_LEN, ManifestError, ManifestRole, STORE_EXTENT_ALIGNMENT, UnifiedExtentManifest,
+};
+#[cfg(target_os = "linux")]
+use blaze_ids::extent::ExtentId;
 
 use blaze_code::tls::{CAP as TLS_CAP, DESC_BYTES as TLS_DESC_BYTES, ROW_BYTES as TLS_ROW_BYTES};
 
 use crate::arch::{STUB as ARCH_STUB, STUB_HEAD as ARCH_STUB_HEAD, THUNK as ARCH_THUNK};
 
-/// Magic header for `WarmBootImage` (`BZBI01\0\0`, owned by `blaze_launch`).
-pub const MAGIC: [u8; 8] = blaze_launch::WARM_BOOT_IMAGE_MAGIC;
-
-/// Binary schema version of `WarmBootImage` (v2 adds per-slot `SLOT_FLAG_OPT` + header opt count/digest).
-pub const VERSION: u32 = 2;
-
-/// Fixed header length in bytes (multiple of 16).
-pub const HEADER_LEN: usize = 224;
+/// The boot contract is flags, entry symbol, geometry and optimization summary.
+const CONTRACT_LEN: usize = 4 + 32 + 24 * 4 + 48;
+const EXTENT_COUNT: usize = 10;
+pub const TABLE_START: usize = MANIFEST_HEADER_LEN + CONTRACT_LEN;
+/// First inline byte after the authenticated boot contract and extent table.
+pub const HEADER_LEN: usize = TABLE_START + EXTENT_COUNT * EXTENT_ENTRY_LEN;
 
 /// Sentinel value for absent `u32` slot / static indices.
 pub const NONE_U32: u32 = u32::MAX;
@@ -42,7 +47,7 @@ pub const SLOT_FLAG_OPT: u32 = 1 << 0;
 /// Per-slot row flag: slot is verified ineligible for opt tier-up.
 pub const SLOT_FLAG_NO_TIERUP: u32 = 1 << 1;
 
-/// Bitmask of all valid per-slot flags in schema version 2.
+/// Bitmask of all valid per-slot flags in the boot contract.
 pub const SLOT_FLAGS_KNOWN: u32 = SLOT_FLAG_OPT | SLOT_FLAG_NO_TIERUP;
 
 /// Hard bounds (Rule 18: every table and buffer is bounded).
@@ -54,7 +59,7 @@ pub const MOST_OUTSIDE_TEXT: usize = 4 << 20;
 pub const MOST_FIXES: usize = 1 << 22;
 pub const MOST_UNWIND_SPANS: usize = 1 << 20;
 
-/// Row byte sizes in the `BZBI01` binary sections.
+/// Row byte sizes in the `BZEX01` binary sections.
 pub const SLOT_ROW_LEN: usize = 88;
 pub const STATIC_ROW_LEN: usize = 48;
 pub const OUTSIDE_ROW_LEN: usize = 44;
@@ -70,10 +75,7 @@ pub const REACH_BYTES: usize = crate::drive::REACH as usize;
 pub const HOT_BYTES: usize = 256 << 20;
 pub const DATA_BYTES: usize = 1 << 30;
 
-/// CAS keyed-BLAKE3 domain for `BZBI01` content records (owned by `blaze_launch`).
-pub const RECORD_DOMAIN: &str = blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN;
-
-/// Exact reservation geometry shared between `BZBI01` builders, `run_mode`, and `EmbeddedRuntime`.
+/// Exact reservation geometry shared between `BZEX01` builders, `run_mode`, and `EmbeddedRuntime`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Geometry {
     pub page_size: u32,
@@ -169,9 +171,39 @@ pub fn host_page_size() -> usize {
     }
 }
 
-/// Computes the canonical keyed-BLAKE3 CAS record digest for a `BZBI01` byte buffer.
+/// The complete inline stream is a read-only extent when kept in the local store.
 pub fn record_id(bytes: &[u8]) -> [u8; 32] {
-    blaze_blake3::derive_key(RECORD_DOMAIN, bytes)
+    image_extent(bytes).id.0
+}
+
+/// A complete inline image can itself be shared as one immutable store extent.
+pub fn image_extent(bytes: &[u8]) -> ExtentRef {
+    ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, bytes)
+}
+
+/// A LocalStore boot contract binds a 32-byte image key to one inline image.
+pub fn local_extent(bytes: &[u8], root: [u8; 32]) -> Result<([u8; 32], ExtentRef), BzbiError> {
+    if bytes.len() != MANIFEST_HEADER_LEN + 32 + EXTENT_ENTRY_LEN {
+        return Err(BzbiError::BadSection { what: "local boot manifest length" });
+    }
+    let graph = UnifiedExtentManifest::decode(bytes).map_err(BzbiError::Manifest)?;
+    if graph.header.root != root {
+        return Err(BzbiError::DigestMismatch);
+    }
+    if graph.header.mode != ExtentManifestMode::LocalStore || graph.header.role != ManifestRole::BootImage
+        || graph.header.count != 1
+    {
+        return Err(BzbiError::BadSection { what: "local boot manifest" });
+    }
+    let key = graph.contract.try_into().map_err(|_| BzbiError::BadSection { what: "local image key" })?;
+    let entry = graph.entries().next().ok_or(BzbiError::BadSection { what: "missing boot extent" })?;
+    if !entry.startup || entry.extent.kind != ExtentKind::ReadOnly
+        || entry.extent.alignment != STORE_EXTENT_ALIGNMENT
+        || entry.extent.len > MOST_IMAGE_BYTES as u64
+    {
+        return Err(BzbiError::BadSection { what: "local boot extent" });
+    }
+    Ok((key, entry.extent))
 }
 
 /// Deterministic digest over a set of opt-promoted `(symbol, record_id)` pairs (sorted ascending),
@@ -292,7 +324,7 @@ pub struct UnwindSpanEntry {
     pub slot: u32,
 }
 
-/// Decoded header of a `BZBI01` image.
+/// Decoded header of a `BZEX01` image.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
     pub flags: u32,
@@ -319,13 +351,12 @@ pub struct Header {
     pub opt_digest: [u8; 32],
 }
 
-/// Why a `BZBI01` image could not be parsed, validated, verified, or rebased.
+/// Why a `BZEX01` image could not be parsed, validated, verified, or rebased.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BzbiError {
     Oversized { len: usize },
     Short { len: usize, want: usize },
-    BadMagic { found: [u8; 8] },
-    BadVersion { found: u32 },
+    Manifest(ManifestError),
     BadFlags { found: u32 },
     DigestMismatch,
     InvalidGeometry { what: &'static str },
@@ -338,23 +369,20 @@ impl fmt::Display for BzbiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             BzbiError::Oversized { len } => {
-                write!(f, "BZBI01 image is {len} bytes, past cap {MOST_IMAGE_BYTES}")
+                write!(f, "BZEX01 image is {len} bytes, past cap {MOST_IMAGE_BYTES}")
             }
             BzbiError::Short { len, want } => {
-                write!(f, "BZBI01 image is {len} bytes, expected {want}")
+                write!(f, "BZEX01 image is {len} bytes, expected {want}")
             }
-            BzbiError::BadMagic { found } => write!(f, "BZBI01 bad magic {found:?}"),
-            BzbiError::BadVersion { found } => {
-                write!(f, "BZBI01 unsupported version {found} (want {VERSION})")
-            }
-            BzbiError::BadFlags { found } => write!(f, "BZBI01 unknown flags {found:#x}"),
-            BzbiError::DigestMismatch => f.write_str("BZBI01 content digest mismatch"),
-            BzbiError::InvalidGeometry { what } => write!(f, "BZBI01 invalid geometry: {what}"),
-            BzbiError::Overflow { what } => write!(f, "BZBI01 arithmetic overflow in {what}"),
+            BzbiError::Manifest(why) => write!(f, "boot image: {why}"),
+            BzbiError::BadFlags { found } => write!(f, "BZEX01 unknown flags {found:#x}"),
+            BzbiError::DigestMismatch => f.write_str("BZEX01 content digest mismatch"),
+            BzbiError::InvalidGeometry { what } => write!(f, "BZEX01 invalid geometry: {what}"),
+            BzbiError::Overflow { what } => write!(f, "BZEX01 arithmetic overflow in {what}"),
             BzbiError::LimitExceeded { what, count, cap } => {
-                write!(f, "BZBI01 {what} count {count} exceeds cap {cap}")
+                write!(f, "BZEX01 {what} count {count} exceeds cap {cap}")
             }
-            BzbiError::BadSection { what } => write!(f, "BZBI01 malformed section: {what}"),
+            BzbiError::BadSection { what } => write!(f, "BZEX01 malformed section: {what}"),
         }
     }
 }
@@ -362,31 +390,41 @@ impl fmt::Display for BzbiError {
 impl core::error::Error for BzbiError {}
 
 fn read_u32_le(bytes: &[u8], at: usize) -> u32 {
-    match bytes.get(at..at + 4) {
-        Some(&[b0, b1, b2, b3]) => u32::from_le_bytes([b0, b1, b2, b3]),
-        _ => 0,
-    }
+    u32::from_le_bytes(bytes[at..at + 4].try_into().expect("fixed-width field"))
 }
 
-/// Parses just the fixed header prefix (magic, version, flags, and entry symbol) in O(1).
-pub fn image_header(bytes: &[u8]) -> Result<(u32, [u8; 32]), BzbiError> {
-    let len = bytes.len();
+fn check_size(len: usize) -> Result<(), BzbiError> {
     if len > MOST_IMAGE_BYTES {
         return Err(BzbiError::Oversized { len });
     }
     if len < HEADER_LEN {
         return Err(BzbiError::Short { len, want: HEADER_LEN });
     }
-    let mut magic = [0u8; 8];
-    magic.copy_from_slice(&bytes[..8]);
-    if magic != MAGIC {
-        return Err(BzbiError::BadMagic { found: magic });
+    Ok(())
+}
+
+fn manifest(bytes: &[u8]) -> Result<UnifiedExtentManifest<'_>, BzbiError> {
+    check_size(bytes.len())?;
+    // Limit work even for a hostile count or contract length.
+    let manifest = UnifiedExtentManifest::decode(&bytes[..HEADER_LEN])
+        .map_err(BzbiError::Manifest)?;
+    if manifest.header.mode != ExtentManifestMode::InlineStream
+        || manifest.header.role != ManifestRole::BootImage
+        || manifest.contract.len() != CONTRACT_LEN
+        || manifest.header.count as usize != EXTENT_COUNT
+    {
+        return Err(BzbiError::BadSection { what: "wrong boot manifest shape" });
     }
-    let version = read_u32_le(bytes, 8);
-    if version != VERSION {
-        return Err(BzbiError::BadVersion { found: version });
-    }
-    let flags = read_u32_le(bytes, 12);
+    Ok(manifest)
+}
+
+/// Authenticate the fixed prefix before interpreting the entry ABI.
+pub fn image_header(bytes: &[u8]) -> Result<(u32, [u8; 32]), BzbiError> {
+    entry(manifest(bytes)?.contract)
+}
+
+fn entry(contract: &[u8]) -> Result<(u32, [u8; 32]), BzbiError> {
+    let flags = read_u32_le(contract, 0);
     let bundle_entry_flags =
         blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG;
     let known = FLAG_HAS_TLS
@@ -398,11 +436,42 @@ pub fn image_header(bytes: &[u8]) -> Result<(u32, [u8; 32]), BzbiError> {
         return Err(BzbiError::BadFlags { found: flags });
     }
     let mut entry_symbol = [0u8; 32];
-    entry_symbol.copy_from_slice(&bytes[48..80]);
+    entry_symbol.copy_from_slice(&contract[4..36]);
     Ok((flags, entry_symbol))
 }
 
-/// Zero-copy structurally validated view over a `BZBI01` byte buffer.
+/// Finalize a freshly written boot contract and its inline, padded sections.
+/// Derive all edges from exactly the same checked slices the loader will consume.
+pub fn seal_image(bytes: &mut [u8]) -> Result<(), BzbiError> {
+    check_size(bytes.len())?;
+    let (view, _) = BzbiView::parse_sections(bytes, [0; 32])?;
+    let entries = view.extents();
+    for (row, edge) in bytes[TABLE_START..HEADER_LEN].chunks_exact_mut(EXTENT_ENTRY_LEN).zip(entries) {
+        row.copy_from_slice(&edge.encode());
+    }
+    seal_prefix(bytes)
+}
+
+fn seal_prefix(bytes: &mut [u8]) -> Result<(), BzbiError> {
+    let (header, rest) = bytes[..HEADER_LEN].split_at_mut(MANIFEST_HEADER_LEN);
+    let (contract, table) = rest.split_at(CONTRACT_LEN);
+    let encoded = UnifiedExtentManifest::encode(
+        ExtentManifestMode::InlineStream, ManifestRole::BootImage, contract, table,
+    ).map_err(BzbiError::Manifest)?;
+    header.copy_from_slice(&encoded);
+    Ok(())
+}
+
+/// Bind standalone ABI and hot-mode flags without rehashing unchanged slabs.
+pub fn add_bundle_flags(bytes: &mut [u8], flags: u32) -> Result<(), BzbiError> {
+    let (current, _) = image_header(bytes)?;
+    let contract = &mut bytes[MANIFEST_HEADER_LEN..TABLE_START];
+    contract[..4].copy_from_slice(&(current | flags).to_le_bytes());
+    entry(contract)?;
+    seal_prefix(bytes)
+}
+
+/// Zero-copy structurally validated view over a `BZEX01` byte buffer.
 #[derive(Clone, Copy)]
 pub struct BzbiView<'b> {
     bytes: &'b [u8],
@@ -423,46 +492,55 @@ impl<'b> BzbiView<'b> {
     /// row invariants without recomputing the full-body BLAKE3 digest (use [`BzbiView::verify`]
     /// unless an outer digest has already authenticated `bytes`).
     pub fn read(bytes: &'b [u8]) -> Result<BzbiView<'b>, BzbiError> {
-        let (flags, entry_symbol) = image_header(bytes)?;
-        let mut content_digest = [0u8; 32];
-        content_digest.copy_from_slice(&bytes[16..48]);
+        let (view, tls_desc_end) = Self::sections(bytes)?;
+        view.validate_rows(tls_desc_end)?;
+        Ok(view)
+    }
 
-        let page_size = read_u32_le(bytes, 80);
-        let area_start = read_u32_le(bytes, 84);
-        let personality_slot = read_u32_le(bytes, 88);
-        let tls_ender_slot = read_u32_le(bytes, 92);
-        let tls_desc_static_index = read_u32_le(bytes, 96);
-        let tls_desc_area_off = read_u32_le(bytes, 100);
-        let code_exec_len = read_u32_le(bytes, 104);
-        let area_bytes_len = read_u32_le(bytes, 108);
-        let area_reserved_len = read_u32_le(bytes, 112);
-        let data_bytes_len = read_u32_le(bytes, 116);
-        let data_reserved_len = read_u32_le(bytes, 120);
-        let slot_count = read_u32_le(bytes, 124);
-        let static_count = read_u32_le(bytes, 128);
-        let outside_count = read_u32_le(bytes, 132);
-        let outside_text_len = read_u32_le(bytes, 136);
-        let tls_var_count = read_u32_le(bytes, 140);
-        let fix_count = read_u32_le(bytes, 144);
-        let unwind_count = read_u32_le(bytes, 148);
+    // Constant-time section slicing is also used to reborrow a previously validated sealed image.
+    fn sections(bytes: &'b [u8]) -> Result<(Self, u64), BzbiError> {
+        Self::parse_sections(bytes, manifest(bytes)?.header.root)
+    }
+
+    fn parse_sections(bytes: &'b [u8], content_digest: [u8; 32]) -> Result<(Self, u64), BzbiError> {
+        let contract = &bytes[MANIFEST_HEADER_LEN..TABLE_START];
+        let (flags, entry_symbol) = entry(contract)?;
+        let page_size = read_u32_le(contract, 36);
+        let area_start = read_u32_le(contract, 40);
+        let personality_slot = read_u32_le(contract, 44);
+        let tls_ender_slot = read_u32_le(contract, 48);
+        let tls_desc_static_index = read_u32_le(contract, 52);
+        let tls_desc_area_off = read_u32_le(contract, 56);
+        let code_exec_len = read_u32_le(contract, 60);
+        let area_bytes_len = read_u32_le(contract, 64);
+        let area_reserved_len = read_u32_le(contract, 68);
+        let data_bytes_len = read_u32_le(contract, 72);
+        let data_reserved_len = read_u32_le(contract, 76);
+        let slot_count = read_u32_le(contract, 80);
+        let static_count = read_u32_le(contract, 84);
+        let outside_count = read_u32_le(contract, 88);
+        let outside_text_len = read_u32_le(contract, 92);
+        let tls_var_count = read_u32_le(contract, 96);
+        let fix_count = read_u32_le(contract, 100);
+        let unwind_count = read_u32_le(contract, 104);
 
         let geometry = Geometry {
             page_size,
-            words: read_u32_le(bytes, 152),
-            address_words: read_u32_le(bytes, 156),
-            outside: read_u32_le(bytes, 160),
-            statics: read_u32_le(bytes, 164),
-            stubs: read_u32_le(bytes, 168),
-            thunks: read_u32_le(bytes, 172),
+            words: read_u32_le(contract, 108),
+            address_words: read_u32_le(contract, 112),
+            outside: read_u32_le(contract, 116),
+            statics: read_u32_le(contract, 120),
+            stubs: read_u32_le(contract, 124),
+            thunks: read_u32_le(contract, 128),
             area_start,
         };
-        let opt_slot_count = read_u32_le(bytes, 176);
-        let reserved_opt = read_u32_le(bytes, 180);
-        if reserved_opt != 0 || bytes[216..224] != [0u8; 8] {
+        let opt_slot_count = read_u32_le(contract, 132);
+        let reserved_opt = read_u32_le(contract, 136);
+        if reserved_opt != 0 || contract[172..180] != [0u8; 8] {
             return Err(BzbiError::BadSection { what: "non-zero reserved header bytes" });
         }
         let mut opt_digest = [0u8; 32];
-        opt_digest.copy_from_slice(&bytes[184..216]);
+        opt_digest.copy_from_slice(&contract[140..172]);
         if opt_slot_count > slot_count {
             return Err(BzbiError::BadSection { what: "opt_slot_count exceeds slot_count" });
         }
@@ -690,17 +768,24 @@ impl<'b> BzbiView<'b> {
             unwind_spans,
         };
 
-        // Validate slot 0 matches `entry_symbol` and all row invariants.
-        if view.slot(0).symbol != entry_symbol {
+        Ok((view, tls_desc_end))
+    }
+
+    fn validate_rows(&self, tls_desc_end: u64) -> Result<(), BzbiError> {
+        let Header {
+            entry_symbol, code_exec_len, area_bytes_len, area_reserved_len, data_bytes_len,
+            data_reserved_len, opt_slot_count, outside_count, tls_desc_static_index, slot_count, ..
+        } = self.header;
+        if self.slot(0).symbol != entry_symbol {
             return Err(BzbiError::BadSection {
                 what: "slot 0 symbol does not match entry_symbol",
             });
         }
         let mut counted_opt_slots = 0u32;
-        for i in 0..n_slots {
-            let s = view.slot(i);
+        for i in 0..self.slot_count() {
+            let s = self.slot(i);
             let row_base = i * SLOT_ROW_LEN;
-            if read_u32_le(slots, row_base + 84) != 0 {
+            if read_u32_le(self.slots, row_base + 84) != 0 {
                 return Err(BzbiError::BadSection { what: "non-zero slot row padding" });
             }
             if s.flags & !SLOT_FLAGS_KNOWN != 0 {
@@ -731,8 +816,8 @@ impl<'b> BzbiView<'b> {
                 what: "opt_slot_count does not match SLOT_FLAG_OPT rows",
             });
         }
-        for i in 0..n_statics {
-            let st = view.static_entry(i)?;
+        for i in 0..self.static_count() {
+            let st = self.static_entry(i)?;
             let limit = match st.room {
                 Slab::Area => u64::from(area_reserved_len),
                 Slab::Data => u64::from(data_reserved_len),
@@ -744,8 +829,8 @@ impl<'b> BzbiView<'b> {
                 return Err(BzbiError::BadSection { what: "static out of range or bad alignment" });
             }
         }
-        for i in 0..n_outside {
-            let o = view.outside_entry(i)?;
+        for i in 0..self.outside_count() {
+            let o = self.outside_entry(i)?;
             let start = usize::try_from(o.name_off)
                 .map_err(|_| BzbiError::Overflow { what: "outside name_off" })?;
             let end = start
@@ -754,15 +839,15 @@ impl<'b> BzbiView<'b> {
                         .map_err(|_| BzbiError::Overflow { what: "outside name_len" })?,
                 )
                 .ok_or(BzbiError::Overflow { what: "outside name end" })?;
-            let Some(name_bytes) = outside_text.get(start..end) else {
+            let Some(name_bytes) = self.outside_text.get(start..end) else {
                 return Err(BzbiError::BadSection { what: "outside name past outside_text" });
             };
             if core::str::from_utf8(name_bytes).is_err() {
                 return Err(BzbiError::BadSection { what: "outside name not UTF-8" });
             }
         }
-        for i in 0..n_tls_vars {
-            let tv = view.tls_var(i);
+        for i in 0..self.tls_var_count() {
+            let tv = self.tls_var(i);
             let want_idx =
                 u32::try_from(i).map_err(|_| BzbiError::Overflow { what: "tls var index" })?;
             let want_off = tls_desc_end
@@ -781,8 +866,8 @@ impl<'b> BzbiView<'b> {
                 });
             }
         }
-        for i in 0..n_fixes {
-            let fix = view.fix_entry(i)?;
+        for i in 0..self.fix_count() {
+            let fix = self.fix_entry(i)?;
             let limit = match fix.slab {
                 Slab::Area => u64::from(area_bytes_len),
                 Slab::Data => u64::from(data_bytes_len),
@@ -798,8 +883,8 @@ impl<'b> BzbiView<'b> {
             }
         }
         let mut prev_hi = 0u32;
-        for i in 0..n_unwinds {
-            let span = view.unwind_span(i);
+        for i in 0..self.unwind_count() {
+            let span = self.unwind_span(i);
             if span.code_lo_off >= span.code_hi_off
                 || span.code_hi_off > code_exec_len
                 || span.eh_len == 0
@@ -819,17 +904,44 @@ impl<'b> BzbiView<'b> {
             }
             prev_hi = span.code_hi_off;
         }
+        Ok(())
+    }
+
+    /// Verify each inline extent against the authenticated ordered table.
+    pub fn verify(bytes: &'b [u8]) -> Result<BzbiView<'b>, BzbiError> {
+        let graph = manifest(bytes)?;
+        let (view, tls_desc_end) = Self::parse_sections(bytes, graph.header.root)?;
+        if !graph.entries().eq(view.extents()) {
+            return Err(BzbiError::DigestMismatch);
+        }
+        view.validate_rows(tls_desc_end)?;
         Ok(view)
     }
 
-    /// Reads and verifies the full BLAKE3 content digest over `bytes[48..]` (Rule 74: verify once).
-    pub fn verify(bytes: &'b [u8]) -> Result<BzbiView<'b>, BzbiError> {
-        let view = BzbiView::read(bytes)?;
-        let got = blaze_blake3::hash(&bytes[48..]);
-        if got != view.header.content_digest {
-            return Err(BzbiError::DigestMismatch);
-        }
-        Ok(view)
+    fn extents(&self) -> [ExtentEntry; EXTENT_COUNT] {
+        let (code, ro) = self.area_bytes.split_at(self.header.code_exec_len as usize);
+        let startup = |kind, alignment, bytes: &[u8]| ExtentEntry {
+            extent: ExtentRef::new(kind, alignment, bytes),
+            startup: true,
+        };
+        // Alignment describes the installed address, independent of transport
+        // padding. Code starts after the veneers (4 KiB into a 16 KiB page on
+        // macOS), RO follows code, and private data starts at a fresh page.
+        let geometry = self.header.geometry;
+        let page = u64::from(geometry.page_size);
+        let installed_alignment = |offset: u32| (1u64 << offset.trailing_zeros()).min(page);
+        [
+            startup(ExtentKind::Executable, installed_alignment(geometry.area_start), code),
+            startup(ExtentKind::ReadOnly, installed_alignment(geometry.area_start + self.header.code_exec_len), ro),
+            startup(ExtentKind::WritableInit, page, self.data_bytes),
+            startup(ExtentKind::SlotTable, 8, self.slots),
+            startup(ExtentKind::Metadata, 8, self.statics),
+            startup(ExtentKind::Metadata, 8, self.outside),
+            startup(ExtentKind::Metadata, 8, self.outside_text),
+            startup(ExtentKind::Metadata, 8, self.tls_vars),
+            startup(ExtentKind::RelocTable, 8, self.fixes),
+            startup(ExtentKind::Metadata, 8, self.unwind_spans),
+        ]
     }
 
     pub const fn raw(&self) -> &'b [u8] {
@@ -1079,4 +1191,531 @@ pub fn rebase_buffers(
         slot.copy_from_slice(&updated);
     }
     Ok(())
+}
+
+/// A checked borrow of the exact bytes consumed by the loader. An optional external CAS id
+/// authenticates the complete inline file, including the manifest root.
+#[derive(Clone, Copy)]
+pub struct VerifiedImage<'b> {
+    view: BzbiView<'b>,
+    expected: Option<[u8; 32]>,
+}
+
+impl<'b> VerifiedImage<'b> {
+    pub fn verify(bytes: &'b [u8], expected: Option<[u8; 32]>) -> Result<Self, BzbiError> {
+        if bytes.len() > MOST_IMAGE_BYTES {
+            return Err(BzbiError::Oversized { len: bytes.len() });
+        }
+        if expected.is_some_and(|id| record_id(bytes) != id) {
+            return Err(BzbiError::DigestMismatch);
+        }
+        Ok(Self { view: BzbiView::verify(bytes)?, expected })
+    }
+
+    pub const fn view(&self) -> BzbiView<'b> {
+        self.view
+    }
+
+    /// Portable logical identity, independent of the host's backing file layout.
+    pub fn manifest_root(&self) -> [u8; 32] {
+        self.view.header.content_digest
+    }
+
+    /// Rebind the checked graph to an immutable launch backing. Parsing bounds and
+    /// canonical padding first makes every byte either a graph input or a checked zero.
+    fn verify_backing(&self, bytes: &[u8]) -> Result<(), BzbiError> {
+        let installed = BzbiView::verify(bytes)?;
+        if installed.header.content_digest != self.manifest_root() {
+            return Err(BzbiError::DigestMismatch);
+        }
+        Ok(())
+    }
+
+    pub fn digest(&self) -> [u8; 32] {
+        self.expected.unwrap_or_else(|| record_id(self.view.raw()))
+    }
+}
+
+/// Immutable owned snapshot for platforms which copy into private reservations.
+#[cfg(not(target_os = "linux"))]
+pub(crate) struct PinnedImage {
+    bytes: Box<[u8]>,
+    digest: [u8; 32],
+}
+
+#[cfg(not(target_os = "linux"))]
+impl PinnedImage {
+    pub(crate) fn new(bytes: &[u8], expected: [u8; 32]) -> Result<Self, BzbiError> {
+        let checked = VerifiedImage::verify(bytes, Some(expected))?;
+        let snapshot = Box::<[u8]>::from(bytes);
+        checked.verify_backing(&snapshot)?;
+        Ok(Self { bytes: snapshot, digest: checked.digest() })
+    }
+
+    pub(crate) const fn digest(&self) -> [u8; 32] {
+        self.digest
+    }
+
+    pub(crate) fn view(&self) -> BzbiView<'_> {
+        BzbiView::sections(&self.bytes)
+            .expect("owned image sections were validated before publication").0
+    }
+}
+
+/// Page protections after installation. Indirection words are process-local and never RX.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub enum ExtentAccess {
+    Execute,
+    ReadOnly,
+    PrivateData,
+}
+
+#[cfg(target_os = "linux")]
+impl ExtentAccess {
+    const fn kind(self) -> ExtentKind {
+        match self {
+            Self::Execute => ExtentKind::Executable,
+            Self::ReadOnly => ExtentKind::ReadOnly,
+            Self::PrivateData => ExtentKind::WritableInit,
+        }
+    }
+}
+
+/// A whole-page interval in an immutable backing. The target is relative to the code base
+/// for RX/R pages and the private data base for RW pages. The digest covers exactly these
+/// source bytes, so physical placement in the backing does not change the content identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(target_os = "linux")]
+pub struct PageMapping {
+    pub access: ExtentAccess,
+    pub file_offset: usize,
+    pub target_offset: usize,
+    pub len: usize,
+    pub digest: ExtentId,
+}
+
+#[cfg(target_os = "linux")]
+pub use sealed::SealedImage;
+
+#[cfg(target_os = "linux")]
+mod sealed {
+    use super::*;
+    use crate::bundle_mmap::MmapBundleSlice;
+    use blaze_sys::{Errno, Fd, Path, posix::{io, proc}};
+
+    /// An authenticated, immutable object, never a path or a cache stamp. All views borrow
+    /// the same sealed mapping. A private mapping made from its fd retains its own kernel
+    /// reference even after the last loader drops this object.
+    pub struct SealedImage {
+        fd: io::OwnedFd,
+        mapping: MmapBundleSlice,
+        wire: core::ops::Range<usize>,
+        digest: [u8; 32],
+        slabs: [PageMapping; 3],
+        slots: [PageMapping; 2],
+        patch_pages: Box<[usize]>,
+    }
+
+    // SAFETY: MmapBundleSlice owns an immutable read-only mapping. All file mutation and
+    // truncation is sealed before mmap, and the last owner alone drops the mapping and fd.
+    unsafe impl Send for SealedImage {}
+    // SAFETY: shared borrows expose only read-only bytes, immutable descriptors and a
+    // crate-private borrowed descriptor for mmap. No method mutates the mapping.
+    unsafe impl Sync for SealedImage {}
+
+    fn write_at(fd: Fd, mut offset: usize, mut bytes: &[u8]) -> Result<(), BzbiError> {
+        while !bytes.is_empty() {
+            match io::pwrite(fd, bytes, offset as u64) {
+                Err(Errno::Intr) => continue,
+                Err(_) | Ok(0) => return Err(BzbiError::BadSection { what: "pwrite image extent" }),
+                Ok(n) => {
+                    offset += n;
+                    bytes = &bytes[n..];
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Only pages containing area rebases need the launcher's writable alias. Bound
+    /// temporary space by image pages, even if every fix references the same page.
+    fn patch_pages(view: BzbiView<'_>, page: usize) -> Result<Box<[usize]>, BzbiError> {
+        if view.fix_count() == 0 {
+            return Ok(Box::default());
+        }
+        let start = view.header.geometry.area_start as usize;
+        let base = start / page;
+        let mut marked = vec![false; (start + view.area_bytes().len()).div_ceil(page) - base];
+        for i in 0..view.fix_count() {
+            let fix = view.fix_entry(i)?;
+            if fix.slab == Slab::Area {
+                let at = start + fix.offset as usize;
+                // The parser checked all eight bytes, including unaligned page crossings.
+                marked[at / page - base] = true;
+                marked[(at + 7) / page - base] = true;
+            }
+        }
+        Ok(marked.into_iter().enumerate()
+            .filter_map(|(i, set)| set.then_some((base + i) * page))
+            .collect())
+    }
+
+    /// Source and destination have identical page phase. Exclude both partial pages so
+    /// installing a range cannot replace adjacent mutable words, veneers or TLS bytes.
+    fn whole_pages(
+        page: usize, access: ExtentAccess, source: usize, target: usize, len: usize,
+    ) -> PageMapping {
+        let head = target.next_multiple_of(page) - target;
+        let len = len.saturating_sub(head) & !(page - 1);
+        PageMapping {
+            access,
+            file_offset: source + head,
+            target_offset: target + head,
+            len,
+            digest: ExtentId([0; 32]),
+        }
+    }
+
+    /// Stubs and thunks are PC-relative on both architectures. Generate their complete
+    /// pages once. Empty stub blocks remain holes in the memfd, never executable targets.
+    fn emit_slots(
+        fd: Fd, view: BzbiView<'_>, file_offset: usize, stubs: bool,
+    ) -> Result<PageMapping, BzbiError> {
+        let g = view.header.geometry;
+        let (first, stride) = if stubs {
+            (g.stubs as usize + ARCH_STUB_HEAD, ARCH_STUB)
+        } else {
+            (g.thunks as usize, ARCH_THUNK)
+        };
+        let page = g.page_size as usize;
+        let mut extent = whole_pages(
+            page, ExtentAccess::Execute, file_offset + first % page, first,
+            view.slot_count() * stride,
+        );
+        let first_slot = (extent.target_offset - first) / stride;
+        let mut hasher = ExtentId::hasher(extent.access.kind(), page as u64, extent.len as u64);
+        let mut block = [0u8; 4096];
+        for offset in (0..extent.len).step_by(block.len()) {
+            block.fill(0);
+            let mut populated = false;
+            for (i, dst) in block.chunks_exact_mut(stride).enumerate() {
+                let index = first_slot + offset / stride + i;
+                let slot = u32::try_from(index)
+                    .map_err(|_| BzbiError::Overflow { what: "sealed slot index" })?;
+                if stubs {
+                    if view.slot(index).code_off != NONE_U32 {
+                        continue;
+                    }
+                    dst.copy_from_slice(&crate::arch::stub(slot).map_err(|_| {
+                        BzbiError::InvalidGeometry { what: "sealed stub out of reach" }
+                    })?);
+                } else {
+                    dst.copy_from_slice(&crate::arch::thunk(g.thunk_off(slot), g.slot_word_off(slot))
+                        .map_err(|_| BzbiError::InvalidGeometry { what: "sealed thunk out of reach" })?);
+                }
+                populated = true;
+            }
+            hasher.update(&block);
+            if populated {
+                write_at(fd, extent.file_offset + offset, &block)?;
+            }
+        }
+        extent.digest = hasher.finish()
+            .ok_or(BzbiError::BadSection { what: "generated slot extent length" })?.id;
+        Ok(extent)
+    }
+
+    impl SealedImage {
+        /// Prepare once from a stable snapshot. No mutable source fd survives this call.
+        /// The wire image remains contiguous for zero-copy metadata views. The inline stream has an
+        /// eight-byte data alignment, so only incongruent full data pages need a second home.
+        pub fn new(bytes: &[u8], expected: [u8; 32]) -> Result<Self, BzbiError> {
+            let checked = VerifiedImage::verify(bytes, Some(expected))?;
+            let view = checked.view();
+            let g = view.header.geometry;
+            let page = crate::sys::page()
+                .map_err(|_| BzbiError::InvalidGeometry { what: "host page size" })?;
+            if page != g.page_size as usize {
+                return Err(BzbiError::InvalidGeometry { what: "image and host page size differ" });
+            }
+            // All supported targets are 64-bit. Image, code reservation, slot count and
+            // data lengths are already bounded by the structural parser.
+            let area = g.area_start as usize;
+            let start = (area - HEADER_LEN) % page;
+            let wire = start..start + bytes.len();
+            let flags = io::MemfdFlags::CLOSE_ON_EXEC.with(io::MemfdFlags::ALLOW_SEALING);
+            let fd = io::memfd_create(Path::new(c"blaze-bzbi"), flags)
+                .map_err(|_| BzbiError::BadSection { what: "memfd_create image" })?;
+            write_at(fd.fd(), start, bytes)?;
+            let area_file = start + HEADER_LEN;
+            let exec = (area + view.header.code_exec_len as usize).next_multiple_of(page)
+                .saturating_sub(area).min(view.area_bytes().len());
+            let data_file = area_file + view.area_bytes().len().next_multiple_of(8);
+            let mut cursor = wire.end.next_multiple_of(page);
+            let data_len = view.data_bytes().len() & !(page - 1);
+            let data_source = if data_file.is_multiple_of(page) {
+                data_file
+            } else {
+                let source = cursor;
+                write_at(fd.fd(), source, &view.data_bytes()[..data_len])?;
+                cursor += data_len;
+                source
+            };
+            let mut slabs = [
+                whole_pages(page, ExtentAccess::Execute, area_file, area, exec),
+                whole_pages(page, ExtentAccess::ReadOnly, area_file + exec, area + exec,
+                    view.area_bytes().len() - exec),
+                whole_pages(page, ExtentAccess::PrivateData, data_source, 0, data_len),
+            ];
+            let stubs = emit_slots(fd.fd(), view, cursor, true)?;
+            let thunks = emit_slots(fd.fd(), view, stubs.file_offset + stubs.len, false)?;
+            let len = thunks.file_offset + thunks.len;
+            io::ftruncate(fd.fd(), len as u64)
+                .map_err(|_| BzbiError::BadSection { what: "ftruncate image" })?;
+            let seals = io::Seals::SHRINK.with(io::Seals::GROW)
+                .with(io::Seals::WRITE).with(io::Seals::SEAL);
+            io::add_seals(fd.fd(), seals)
+                .map_err(|_| BzbiError::BadSection { what: "seal image" })?;
+            let stat = proc::stat_fd(fd.fd())
+                .map_err(|_| BzbiError::BadSection { what: "stat sealed image" })?;
+            if usize::try_from(stat.st_size) != Ok(len) {
+                return Err(BzbiError::BadSection { what: "sealed image size changed" });
+            }
+            let mapping = MmapBundleSlice::map_fd(fd.fd(), 0, len, page)
+                .map_err(|_| BzbiError::BadSection { what: "map sealed image" })?;
+            let sealed = mapping.as_bytes();
+            // Compare *after* sealing, including any separately aligned copy and the
+            // deterministic code generated from authenticated rows. No pre-seal write can
+            // race this check and execution.
+            checked.verify_backing(&sealed[wire.clone()])?;
+            if sealed[data_source..data_source + data_len] != view.data_bytes()[..data_len] {
+                return Err(BzbiError::DigestMismatch);
+            }
+            let hash = |e: &PageMapping| {
+                ExtentRef::new(
+                    e.access.kind(), page as u64, &sealed[e.file_offset..e.file_offset + e.len],
+                ).id
+            };
+            for extent in &mut slabs {
+                extent.digest = hash(extent);
+            }
+            let slots = [stubs, thunks];
+            if slots.iter().any(|e| hash(e) != e.digest) {
+                return Err(BzbiError::DigestMismatch);
+            }
+            let patch_pages = patch_pages(view, page)?;
+            Ok(Self { fd, mapping, wire, digest: checked.digest(), slabs, slots, patch_pages })
+        }
+
+        pub fn view(&self) -> BzbiView<'_> {
+            BzbiView::sections(&self.mapping.as_bytes()[self.wire.clone()])
+                .expect("sealed image sections were validated before publication").0
+        }
+
+        pub const fn digest(&self) -> [u8; 32] {
+            self.digest
+        }
+
+        pub(crate) fn fd(&self) -> Fd {
+            self.fd.fd()
+        }
+
+        pub const fn extents(&self) -> [PageMapping; 3] {
+            self.slabs
+        }
+
+        pub const fn slot_extents(&self) -> [PageMapping; 2] {
+            self.slots
+        }
+
+        pub(crate) fn patch_pages(&self) -> &[usize] {
+            &self.patch_pages
+        }
+
+        /// Require the exact digest, protections and bounds from this sealed plan.
+        pub(crate) fn contains(&self, extent: &PageMapping) -> bool {
+            self.slabs.contains(extent) || self.slots.contains(extent)
+        }
+    }
+}
+
+#[cfg(test)]
+mod extent_tests {
+    use super::*;
+
+    // Deliberately unaligned data, a complete cold stub block and a block with no stubs.
+    fn image(page: usize) -> Vec<u8> {
+        let g = Geometry::for_page_size(page).expect("test geometry");
+        let area = 4 * page + 8;
+        let data = page + 8;
+        let count = 6 * page / ARCH_STUB;
+        let slots = HEADER_LEN + area + data;
+        let mut bytes = vec![0u8; slots + count * SLOT_ROW_LEN];
+        for (off, word) in [
+            (36, g.page_size), (40, g.area_start),
+            (44, NONE_U32), (48, NONE_U32), (52, NONE_U32),
+            (60, (2 * page) as u32), (64, area as u32), (68, area as u32),
+            (72, data as u32), (76, data as u32), (80, count as u32),
+            (108, g.words), (112, g.address_words), (116, g.outside), (120, g.statics),
+            (124, g.stubs), (128, g.thunks),
+        ] {
+            let off = MANIFEST_HEADER_LEN + off;
+            bytes[off..off + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes[HEADER_LEN..HEADER_LEN + area].fill(0x51);
+        bytes[HEADER_LEN + area..slots].fill(0x63);
+        for (i, row) in bytes[slots..].chunks_exact_mut(SLOT_ROW_LEN).enumerate() {
+            row[..4].copy_from_slice(&(i as u32).to_le_bytes());
+            if i > 0 && i < count / 2 {
+                row[64..68].copy_from_slice(&NONE_U32.to_le_bytes());
+            } else {
+                row[68..72].copy_from_slice(&4u32.to_le_bytes());
+            }
+        }
+        seal_image(&mut bytes).expect("seal test image");
+        bytes
+    }
+
+    #[test]
+    fn inline_graph_binds_placement_flags_and_padding() {
+        for page in [4096, 16_384] {
+            let mut bytes = image(page);
+            let graph = manifest(&bytes).expect("boot graph");
+            let original = graph.header.root;
+            assert_eq!(graph.header.prefix_len, HEADER_LEN);
+            assert_eq!(graph.entries().next().expect("code").extent.alignment, 4096);
+            assert_eq!(graph.entries().nth(2).expect("data").extent.alignment, page as u64);
+            add_bundle_flags(&mut bytes, blaze_launch::BUNDLE_HOT_IMAGE_FLAG).expect("mark hot");
+            let view = BzbiView::verify(&bytes).expect("updated ABI");
+            assert_ne!(view.header.content_digest, original);
+            assert_eq!(view.header.flags, blaze_launch::BUNDLE_HOT_IMAGE_FLAG);
+
+            // A single twelve-byte fix ends in four bytes of canonical padding.
+            let count = MANIFEST_HEADER_LEN + 100;
+            bytes[count..count + 4].copy_from_slice(&1u32.to_le_bytes());
+            bytes.extend_from_slice(&[0; FIX_ROW_LEN + 4]);
+            seal_image(&mut bytes).expect("one fix");
+            BzbiView::verify(&bytes).expect("canonical padding");
+            *bytes.last_mut().expect("fix padding") = 1;
+            assert!(matches!(BzbiView::verify(&bytes), Err(BzbiError::BadSection {
+                what: "non-zero section alignment padding",
+            })));
+        }
+    }
+
+    #[test]
+    fn root_binds_both_slabs_even_when_the_manifest_is_resealed() {
+        let original = image(4096);
+        let root = record_id(&original);
+        let verified = VerifiedImage::verify(&original, Some(root)).expect("valid root");
+        assert_eq!(verified.digest(), root);
+        verified.verify_backing(&original).expect("identical graph");
+        let data = HEADER_LEN + verified.view().area_bytes().len();
+        let slots = data + verified.view().data_bytes().len();
+        // The original root must detect replacements of contract, edges or payload.
+        for at in [MANIFEST_HEADER_LEN, TABLE_START, HEADER_LEN, HEADER_LEN + 8192, data, slots + 32] {
+            let mut replaced = original.clone();
+            replaced[at] ^= if at == MANIFEST_HEADER_LEN { 2 } else { 1 };
+            assert!(matches!(
+                verified.verify_backing(&replaced),
+                Err(BzbiError::DigestMismatch | BzbiError::Manifest(ManifestError::RootMismatch))
+            ));
+        }
+        for at in [HEADER_LEN, data] {
+            let mut tampered = original.clone();
+            tampered[at] ^= 1;
+            assert!(matches!(VerifiedImage::verify(&tampered, None), Err(BzbiError::DigestMismatch)));
+            seal_image(&mut tampered).expect("reseal tampered graph");
+            let changed = VerifiedImage::verify(&tampered, None).expect("resealed graph");
+            assert_ne!(changed.manifest_root(), verified.manifest_root());
+            assert!(matches!(verified.verify_backing(&tampered), Err(BzbiError::DigestMismatch)));
+            assert!(matches!(
+                VerifiedImage::verify(&tampered, Some(root)), Err(BzbiError::DigestMismatch)
+            ));
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn pinned_backing_outlives_source_and_rejects_replacement() {
+        let mut bytes = image(16_384);
+        let digest = record_id(&bytes);
+        let pinned = PinnedImage::new(&bytes, digest).expect("verified snapshot");
+        bytes[HEADER_LEN] ^= 1;
+        assert!(matches!(PinnedImage::new(&bytes, digest), Err(BzbiError::DigestMismatch)));
+        drop(bytes);
+        assert_eq!(pinned.digest(), digest);
+        assert_eq!(pinned.view().area_bytes()[0], 0x51);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn patch_pages_include_both_sides_of_a_crossing_only_once() {
+        let page = crate::sys::page().expect("page size");
+        let mut bytes = image(page);
+        let start = read_u32_le(&bytes, MANIFEST_HEADER_LEN + 40) as usize;
+        let edge = (start + 2 * page).next_multiple_of(page);
+        bytes[MANIFEST_HEADER_LEN + 100..MANIFEST_HEADER_LEN + 104].copy_from_slice(&3u32.to_le_bytes());
+        for (at, slab) in [
+            (edge - start - 4, Slab::Area),
+            (edge - start - 12, Slab::Area),
+            (0, Slab::Data),
+        ] {
+            let mut row = [0; FIX_ROW_LEN];
+            row[..4].copy_from_slice(&(at as u32).to_le_bytes());
+            row[8] = slab as u8;
+            bytes.extend_from_slice(&row);
+        }
+        bytes.resize(bytes.len().next_multiple_of(8), 0);
+        seal_image(&mut bytes).expect("seal test image");
+        let sealed = SealedImage::new(&bytes, record_id(&bytes)).expect("seal image");
+        assert_eq!(sealed.patch_pages(), &[edge - page, edge]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_pages_are_aligned_authenticated_and_immutable() {
+        use blaze_sys::posix::io;
+
+        let page = crate::sys::page().expect("page size");
+        let mut bytes = image(page);
+        let root = record_id(&bytes);
+        let sealed = SealedImage::new(&bytes, root).expect("seal image");
+        bytes[HEADER_LEN] ^= 1;
+        assert!(matches!(SealedImage::new(&bytes, root), Err(BzbiError::DigestMismatch)));
+        assert_eq!(sealed.view().area_bytes()[0], 0x51);
+        assert_eq!(sealed.digest(), root);
+        let [rx, ro, rw] = sealed.extents();
+        assert_eq!(rx.access, ExtentAccess::Execute);
+        assert_eq!(ro.access, ExtentAccess::ReadOnly);
+        assert_eq!(rw.access, ExtentAccess::PrivateData);
+        assert_eq!(rx.target_offset + rx.len, ro.target_offset);
+        assert_eq!(rw.len, page);
+        assert!(!sealed.contains(&PageMapping { access: ExtentAccess::Execute, ..rw }));
+        let [stubs, thunks] = sealed.slot_extents();
+        let g = sealed.view().header.geometry;
+        assert!(stubs.target_offset >= g.stubs as usize + ARCH_STUB_HEAD);
+        assert!(stubs.target_offset + stubs.len <= g.thunks as usize);
+        for extent in [rx, ro, rw, stubs, thunks] {
+            assert!(extent.len > 0 && extent.len.is_multiple_of(page));
+            assert!(extent.file_offset.is_multiple_of(page));
+            assert!(extent.target_offset.is_multiple_of(page));
+            let mapped = crate::bundle_mmap::MmapBundleSlice::map_fd(
+                sealed.fd(), extent.file_offset as u64, extent.len, page,
+            ).expect("map checked extent");
+            assert_eq!(
+                ExtentRef::new(extent.access.kind(), page as u64, mapped.as_bytes()).id,
+                extent.digest,
+            );
+            assert!(io::pwrite(sealed.fd(), &[0xff], extent.file_offset as u64).is_err());
+            if extent == stubs {
+                let first = (stubs.target_offset - g.stubs as usize - ARCH_STUB_HEAD) / ARCH_STUB;
+                let expected = crate::arch::stub(first as u32).expect("cold stub");
+                assert_eq!(&mapped.as_bytes()[..ARCH_STUB], &expected);
+                assert!(mapped.as_bytes()[stubs.len - page..].iter().all(|&b| b == 0));
+            }
+        }
+        assert!(io::ftruncate(sealed.fd(), 0).is_err());
+    }
 }

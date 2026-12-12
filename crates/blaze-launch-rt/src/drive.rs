@@ -233,7 +233,7 @@ struct StubContext(*const Shared);
 // SAFETY: `Shared` is `Send + Sync`, and `StubContext` owns a live `Arc<Shared>` refcount.
 unsafe impl Send for StubContext {}
 
-/// Explicit reservation offsets for [`Driver::new_with_layout`] (e.g., matching a `BZBI01`
+/// Explicit reservation offsets for [`Driver::new_with_layout`] (e.g., matching a `BZEX01`
 /// image's [`crate::bzbi::Geometry`] while keeping `Driver`'s slot words, thunks, gates, and
 /// epoch-retired area).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -263,7 +263,7 @@ pub struct Driver {
     shared: Arc<Shared>,
     /// Raw `Arc<Shared>` pointer stored in `stub_head`, reclaimed on [`Driver::release`].
     stub_context: StubContext,
-    /// Optional pre-placed initial body addresses (e.g. from `BZBI01`) for slots not yet bound
+    /// Optional pre-placed initial body addresses (e.g. from `BZEX01`) for slots not yet bound
     /// through `Launch::commit`, so a first atomic gate edit uses the initial body as `old`.
     initial_targets: Vec<Option<usize>>,
     /// The writes of the core's last call.
@@ -307,7 +307,7 @@ impl Driver {
     }
 
     /// Creates a `Driver` with explicit reservation offsets (`stubs`, `thunks`, `area`,
-    /// `area_len`) — used by [`crate::embed::EmbeddedRuntime`] when hosting a `BZBI01` slab
+    /// `area_len`) — used by [`crate::embed::EmbeddedRuntime`] when hosting a `BZEX01` slab
     /// directly inside `Code` before `Launch`'s bump-allocated hot-swap area.
     pub(crate) fn new_with_layout(
         layout: DriverLayout,
@@ -368,7 +368,7 @@ impl Driver {
     }
 
     /// Mutable access to the underlying dual-mapped `Code` region (used by `EmbeddedRuntime`
-    /// during initial `BZBI01` slab placement before guest execution starts).
+    /// during initial `BZEX01` slab placement before guest execution starts).
     pub(crate) fn code_mut(&mut self) -> &mut Code {
         &mut self.code
     }
@@ -383,7 +383,7 @@ impl Driver {
         self.core.declared()
     }
 
-    /// Records an initial pre-placed body address (e.g. from `BZBI01`) for `slot` so a first
+    /// Records an initial pre-placed body address (e.g. from `BZEX01`) for `slot` so a first
     /// atomic gate edit transitions cleanly from `body_addr` to the newly compiled body.
     pub(crate) fn set_initial_target(&mut self, slot: Slot, body_addr: usize) {
         let idx = slot.0 as usize;
@@ -445,7 +445,7 @@ impl Driver {
     }
 
     /// The address a word holds for `to`. `slot` is the word's slot: a stub is its slot's
-    /// (or its initial pre-placed `BZBI01` body if one was registered before the first edit).
+    /// (or its initial pre-placed `BZEX01` body if one was registered before the first edit).
     fn address(&self, slot: Slot, to: Target) -> usize {
         match to {
             Target::Stub => self

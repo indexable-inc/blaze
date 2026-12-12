@@ -6,7 +6,7 @@
 //!
 //! - **1 process, 0 sockets:** `blaze-cli`'s compiler coordinator and `blaze-launch-rt`'s
 //!   `NativeMemory` + `RunMode` control loop execute inside the same process.
-//! - **Direct `BZBI01` / `DirectMmap` boot:** warm boot images are passed directly as typed slices
+//! - **Direct `BZEX01` / `DirectMmap` boot:** warm boot images are passed directly as typed slices
 //!   (zero `setenv`/`getenv` races) and mapped into `NativeMemory` with `CodePatchBatch` (one
 //!   coalesced icache invalidation).
 //! - **Lock-free hot promotion (`ShmPromoteRing`):** hot-function counters push [`PromoteReq`]
@@ -448,7 +448,7 @@ fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char)
 /// Runs a JIT program directly inside the current process with **zero Unix sockets** (`0`
 /// `socketpair`, `0` `fork`, `0` `execve`, `0` `read_socket` thread).
 ///
-/// - Maps `NativeMemory` and optional warm `BZBI01` boot image directly via `CodePatchBatch`.
+/// - Maps `NativeMemory` and optional warm `BZEX01` boot image directly via `CodePatchBatch`.
 /// - Runs `control_in_process` over [`InProcessBridge`] + lock-free [`ShmPromoteRing`].
 /// - Executes guest `entry` on a thread with >= 32 MiB stack (`JIT_ENTRY_STACK_BYTES = 64 MiB`),
 ///   flushes final call counts directly to `bridge`, stops `control_in_process`, and returns
@@ -718,7 +718,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         }
         acts.clear();
         if let Err(why) =
-            boot_image_rt::load_boot_image(image_path, image_digest, entry_symbol, &mut mode, &mut memory)
+            boot_image_rt::load_repeated_boot_image(source, image_path, image_digest, entry_symbol, &mut mode, &mut memory)
         {
             return ready.send(Err(why));
         }

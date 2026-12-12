@@ -12,11 +12,11 @@
 //!    its Mach-O `LC_CODE_SIGNATURE` ONCE per binary instead of once per test row), then for each
 //!    test row hardlinks that single signed inode into
 //!    `/tmp/bzb-<nonce>-r<suite>-<row>/<package>/<bin_name>` beside a tiny per-row sidecar
-//!    `<bin_name>.blaze-program` carrying `owner=<suite>:<row>` and optional `BZBI01` warm-boot
+//!    `<bin_name>.blaze-program` carrying `owner=<suite>:<row>` and optional `BZEX01` warm-boot
 //!    image coordinates (`image_hex=...`, `image_gen=<u32>`). Stubs remain runnable even if a test
 //!    copies `CARGO_BIN_EXE_<name>` to another path without copying the sidecar.
 //! 3. After the first cold spawn of a helper binary completes (or immediately at startup from CAS
-//!    on warm repeat runs), builds and content-addresses a relocatable `BZBI01` warm-boot slab
+//!    on warm repeat runs), builds and content-addresses a relocatable `BZEX01` warm-boot slab
 //!    (`boot_image.rs`) paired with its `BZBF01` stubbed-slot walk frontier so every subsequent
 //!    spawn mmaps the entire warm slab via `BLAZE_LAUNCH_IMAGE` in <1 ms with ~0 RPCs.
 //! 4. On Linux, bind-mounts `<mine>/b` read-only at `/target/debug/bin` inside the sandbox's
@@ -25,7 +25,7 @@
 //!    all work natively) and sets runtime `CARGO_BIN_EXE_<bin_name>` to that exact path. On macOS,
 //!    sets runtime `CARGO_BIN_EXE_<bin_name>=<host_stub>`, installs `BLAZE_LAUNCH_BIN_MAP` for
 //!    compile-time literal remapping inside `LauncherOwn`, and grants explicit read-only Seatbelt
-//!    access to any attached `BZBI01` warm-boot image.
+//!    access to any attached `BZEX01` warm-boot image.
 //! 5. Multiplexes all concurrent child binary connections through a sans-I/O protocol state machine
 //!    ([`BinProtocol`], capped at [`MAX_CONNS`] peers and [`max_inbox`]/[`MAX_OUTBOX`] wire
 //!    buffers) driven by non-blocking `poll` inside [`BinServer::pump`], propagating host-side
@@ -90,15 +90,15 @@ const MAX_OUTBOX: usize = 64 * 1024 * 1024;
 const OUTBOX_COMPACT_AT: usize = 64 * 1024;
 
 /// Fixed handshake sent by `blaze-launcher` `mode=run`:
-/// `[bin_id: u32, suite: u32, row: u32, image_gen: u32]` LE (`image_gen == 0` means no `BZBI01`
+/// `[bin_id: u32, suite: u32, row: u32, image_gen: u32]` LE (`image_gen == 0` means no `BZEX01`
 /// warm-boot slab was mapped; `image_gen >= 1` names the 1-based `BinBootImage` generation).
 const HANDSHAKE_LEN: usize = 16;
 
-/// Maximum `BZBI01` warm-boot slab builds per workspace binary during one `blaze test` command
+/// Maximum `BZEX01` warm-boot slab builds per workspace binary during one `blaze test` command
 /// (1st build after the first cold peer finishes + at most 1 richer upgrade, Rule 18).
 const MAX_BOOT_IMAGE_REBUILDS: usize = 2;
 
-/// Minimum newly warmed functions before upgrading an already-built `BZBI01` slab mid-run.
+/// Minimum newly warmed functions before upgrading an already-built `BZEX01` slab mid-run.
 const BOOT_IMAGE_UPGRADE_MIN_DELTA: usize = 256;
 
 use crate::launcher_stub::{
@@ -191,7 +191,7 @@ pub(crate) enum BinServeWhy {
     /// The binary's code could not be made for an earlier test ([`BinServeWhy::spoils_binary`]):
     /// this peer is refused at its handshake, and nothing is made for it again (no retry, rule 3).
     Unservable,
-    /// Building, loading, or materializing a `BZBI01` warm-boot image failed (rule 3: no fallback).
+    /// Building, loading, or materializing a `BZEX01` warm-boot image failed (rule 3: no fallback).
     BootImage(AString<'static>),
 }
 
@@ -249,7 +249,7 @@ impl fmt::Display for BinServeError {
             ),
             BinServeWhy::BootImage(why) => write!(
                 f,
-                "binary `{}/{}` warm-boot image (BZBI01) failed: {why}",
+                "binary `{}/{}` warm-boot image (BZEX01) failed: {why}",
                 self.package, self.bin
             ),
         }
@@ -327,7 +327,7 @@ enum Ignore {
     /// the guard's drop has no caller to give it to, and the path was made by this file and
     /// opened through the same conversion, so it cannot fail here unless it already failed there.
     CleanupPath,
-    /// A cached `BZBI01` image or its paired `BZBF01` walk frontier failed structural validation
+    /// A cached `BZEX01` image or its paired `BZBF01` walk frontier failed structural validation
     /// or seeding on startup and is treated as a cache miss so a fresh slab is built.
     InvalidCachedBootImage,
     /// A `BootImageError` whose full formatted display message was captured into
@@ -339,7 +339,7 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::CleanupPath => "cleanup-path: a cleanup guard's own /tmp/bzb path could not be made a C string in its drop, which has no caller; the same conversion made the path",
-            Ignore::InvalidCachedBootImage => "invalid-cached-boot-image: cached BZBI01 slab or BZBF01 frontier failed validation/seeding on startup and is treated as a cache miss so a fresh image is built",
+            Ignore::InvalidCachedBootImage => "invalid-cached-boot-image: cached BZEX01 slab or BZBF01 frontier failed validation/seeding on startup and is treated as a cache miss so a fresh image is built",
             Ignore::BootImageReported => "boot-image-reported: BootImageError was formatted into BinServeWhy::BootImage and propagated to the caller",
         }
     }
@@ -441,18 +441,18 @@ impl<'a> SharedStubsPool<'a> {
 }
 
 /// Per-test-row materialized launcher stubs (hardlinked to the shared signed binary) + tiny
-/// per-row sidecars (`owner=<suite>:<row>` + optional `BZBI01` coordinates), cleaned up
+/// per-row sidecars (`owner=<suite>:<row>` + optional `BZEX01` coordinates), cleaned up
 /// automatically when the test row finishes.
 pub(crate) struct RowStubs<'f> {
     pub guard: PrivateBinsDir,
     pub env_pairs: Vec<(&'f str, &'f str), &'f Frame>,
     pub bin_map: Option<String<&'f Frame>>,
-    /// Materialized `BZBI01` warm-boot image paths referenced by this row's sidecars so macOS
+    /// Materialized `BZEX01` warm-boot image paths referenced by this row's sidecars so macOS
     /// Seatbelt grants explicit read-only access to each image path.
     pub boot_images: Vec<&'f str, &'f Frame>,
 }
 
-/// One materialized `BZBI01` warm-boot slab generation attached to a [`BinRuntime`].
+/// One materialized `BZEX01` warm-boot slab generation attached to a [`BinRuntime`].
 struct BinBootImage<'a> {
     generation: u32,
     path: AString<'a>,
@@ -461,11 +461,11 @@ struct BinBootImage<'a> {
     warm_count: usize,
 }
 
-/// Latest GC-rootable CAS keys for a helper binary's `BZBI01` warm-boot image + `BZBF01` frontier.
+/// Latest GC-rootable CAS keys for a helper binary's `BZEX01` warm-boot image + `BZBF01` frontier.
 #[derive(Clone, Copy)]
 struct BinBootRoot {
     root_id: blaze_ids::ContentId,
-    keys: [blaze_cas::Key; 4],
+    keys: [blaze_cas::Key; 5],
 }
 
 struct BinRuntime<'a, 'h, 'm> {
@@ -530,7 +530,7 @@ trait BinBackend<'a> {
 
     /// Initializes per-peer state once the 16-byte handshake completes, writing initial frames
     /// (`Down::Native`, `Down::Personality`, bounded warm prepublish) into `outbox` — or syncing
-    /// directly with the peer's mapped `BZBI01` warm-boot slab when `image_gen > 0`.
+    /// directly with the peer's mapped `BZEX01` warm-boot slab when `image_gen > 0`.
     #[expect(clippy::too_many_arguments, reason = "pure protocol handshake step over one peer's slot and buffers")]
     fn on_handshake(
         &mut self,
@@ -1169,7 +1169,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
                     owner,
                     package: owned_text(bin.package, self.tables),
                     bin: owned_text(bin.bin_name, self.tables),
-                    why: BinServeWhy::Protocol("unknown BZBI01 boot image generation"),
+                    why: BinServeWhy::Protocol("unknown BZEX01 boot image generation"),
                 });
             };
             let held = self
@@ -1189,7 +1189,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinBackend<'a> for RealBackend<'_, 'a, 'h, 'm, 'p, 
                     package: owned_text(bin.package, self.tables),
                     bin: owned_text(bin.bin_name, self.tables),
                     why: BinServeWhy::BootImage(owned_text(
-                        "BZBI01 record disappeared from CAS during run",
+                        "BZEX01 record disappeared from CAS during run",
                         self.tables,
                     )),
                 })?;
@@ -1427,10 +1427,10 @@ impl Drop for BinServer<'_, '_, '_, '_, '_, '_> {
 #[cfg(unix)]
 impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     /// Creates a short private (`0o700`) `/tmp/bzb-<nonce>` socket dir and binds `<sock_dir>/s`
-    /// (`0o600`), then initializes per-binary `SuiteCache`s (and loads any cached `BZBI01`
+    /// (`0o600`), then initializes per-binary `SuiteCache`s (and loads any cached `BZEX01`
     /// warm-boot slabs from CAS under today's certificate). Per-test-row hardlinks to the single
     /// shared signed launcher stub + tiny per-row sidecars (`owner=<suite>:<row>` + optional
-    /// `BZBI01` coordinates) are materialized on demand by [`Self::prepare_row_stubs`].
+    /// `BZEX01` coordinates) are materialized on demand by [`Self::prepare_row_stubs`].
     #[expect(clippy::too_many_arguments, reason = "prepares the command's binary stub server from run_dirty's capabilities")]
     pub(crate) fn start(
         cx: &Cx,
@@ -1452,8 +1452,11 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         _frame: &Frame,
         alloc: Alloc<'a>,
     ) -> Result<BinServer<'a, 'h, 'm, 'p, 's, 'n>, BinStubError> {
-        let records_rel = Path::new(crate::run_parent::RECORDS).map_err(BinStubError::Path)?;
+        let records_rel = Path::new(blaze_paths::home::EXTENTS).map_err(BinStubError::Path)?;
         let records_dir = fs.home(cx, home, &records_rel).map_err(BinStubError::Home)?;
+        let mut extent_dir = String::new_in(alloc);
+        write!(extent_dir, "{}/{}", home.trim_end_matches('/'), blaze_paths::home::EXTENTS)
+            .expect("writing an extent directory into a string");
         let sock_dir_guard = create_private_socket_dir(sock_nonce, tables)?;
         let listener = blaze_sys::posix::net::listen_unix(sock_dir_guard.socket.as_bytes(), 128).map_err(|errno| {
             BinStubError::Socket { path: owned_text(sock_dir_guard.socket.as_str(), tables), errno }
@@ -1543,7 +1546,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
                     key,
                     head,
                     geom,
-                    store,
+                    extent_dir.as_str(),
                     &mut sc,
                     alloc,
                 ) {
@@ -1609,7 +1612,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             records_dir,
             sock_nonce,
             launcher_abs: String::from_str_in(launcher, alloc),
-            store_dir: String::from_str_in(store.trim_end_matches('/'), alloc),
+            store_dir: extent_dir,
             store_hex,
             cached_launcher: RefCell::new(None),
             shared_stubs: RefCell::new(SharedStubsPool::new(bin_count, alloc)),
@@ -1638,8 +1641,13 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         self.sock_dir_guard.dir.as_str()
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn extent_dir(&self) -> &str {
+        self.store_dir.as_str()
+    }
+
     /// Persists any newly verified `(instance_key, content_key)` pairs (`BZTV`) and pins any
-    /// `BZBI01` warm-boot slabs (+ `BZBF01` frontiers) for each binary served during this command
+    /// `BZEX01` warm-boot slabs (+ `BZBF01` frontiers) for each binary served during this command
     /// under today's `certificate`.
     pub(crate) fn save_verified(
         &self,
@@ -1681,7 +1689,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             if let Some(root) = *bin.boot_root.borrow() {
                 crate::store::roots::keep_warm_boot_image(lent, &root.root_id, &root.keys).map_err(|e| {
                     DriveError::CacheStore {
-                        what: "pinning binary stub BZBI01 warm-boot image root",
+                        what: "pinning binary stub BZEX01 warm-boot image root",
                         why: crate::test_cache::CacheError::Root(e),
                     }
                 })?;
@@ -1713,7 +1721,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
     }
 
     /// Materializes per-test-row hardlinks to ONE shared signed launcher stub per binary + tiny
-    /// per-row sidecars (`owner=<suite>:<row>` + optional `BZBI01` warm-boot image coordinates)
+    /// per-row sidecars (`owner=<suite>:<row>` + optional `BZEX01` warm-boot image coordinates)
     /// under `/tmp/bzb-<nonce>-r<suite>-<row>` so:
     /// - each binary is copied, patched, and Mach-O-signed ONCE per `blaze test` instead of once
     ///   per test row (sharing one signed inode and macOS `cs_blob` validation across all rows),
@@ -1816,7 +1824,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         return Ok(Some(RowStubs { guard, env_pairs, bin_map: Some(bin_map), boot_images }));
     }
 
-    /// Builds and persists a `BZBI01` warm-boot slab (+ `BZBF01` walk frontier) for `bin_id` once
+    /// Builds and persists a `BZEX01` warm-boot slab (+ `BZBF01` walk frontier) for `bin_id` once
     /// its first cold spawn finishes (or upgrades at most once if `warm_len` later grows by >= 256
     /// and >= 50%), so every subsequent spawn mmaps the warm slab in <1 ms with ~0 RPCs.
     fn maybe_build_boot_image(
@@ -1861,14 +1869,15 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
             bin: owned_text(bin.bin_name, self.tables),
             why: BinServeWhy::BootImage(owned_boot_err(why, self.tables)),
         };
-        let (ptr, rec) = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
+        let keys = crate::boot_image::save_cas(lent, boot_key, img_buf.as_slice()).map_err(make_err)?;
+        let rec = keys.record;
         let (fptr, frec) =
             crate::boot_image::save_bin_frontier(lent, rec, frontier_buf.as_slice()).map_err(make_err)?;
         crate::boot_image::materialize_record(cx, &self.records_dir, rec, img_buf.as_slice())
             .map_err(make_err)?;
         let name_buf = crate::boot_image::record_file_name(rec);
         let file_name = core::str::from_utf8(&name_buf).map_err(|_| {
-            make_err(crate::boot_image::BootImageError::BadSection { what: "BZBI01 file name not UTF-8" })
+            make_err(crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })
         })?;
         let mut path = String::new_in(self.alloc);
         let _ = write!(path, "{}/{}", self.store_dir.as_str(), file_name);
@@ -1886,7 +1895,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
         });
         *bin.boot_root.borrow_mut() = Some(BinBootRoot {
             root_id: boot_key.root_id(),
-            keys: [ptr, rec, fptr, frec],
+            keys: keys.with_companion(fptr, frec),
         });
         bin.boot_rebuilds.set(bin.boot_rebuilds.get().saturating_add(1));
         Ok(())
@@ -2483,7 +2492,7 @@ impl<'a, 'h, 'm, 'p, 's, 'n> BinServer<'a, 'h, 'm, 'p, 's, 'n> {
 }
 
 /// Sans-IO policy deciding when a helper binary's `SuiteCache` should build (or upgrade) its
-/// `BZBI01` warm-boot slab: build immediately after the first cold peer finishes (`prev_warm == 0`),
+/// `BZEX01` warm-boot slab: build immediately after the first cold peer finishes (`prev_warm == 0`),
 /// and upgrade at most once if `warm_len` later grows by >= `BOOT_IMAGE_UPGRADE_MIN_DELTA` and >= 50%.
 fn should_build_warm_boot_image(warm_len: usize, prev_warm: usize) -> bool {
     if warm_len == 0 {
@@ -2496,7 +2505,7 @@ fn should_build_warm_boot_image(warm_len: usize, prev_warm: usize) -> bool {
         && warm_len >= prev_warm.saturating_add(prev_warm / 2)
 }
 
-#[expect(clippy::too_many_arguments, reason = "loads and validates one cached BZBI01 + BZBF01 pair from CAS")]
+#[expect(clippy::too_many_arguments, reason = "loads and validates one cached BZEX01 + BZBF01 pair from CAS")]
 fn load_cached_bin_boot_image<'a>(
     cx: &Cx,
     records_dir: &Dir<ReadWrite>,
@@ -2508,9 +2517,10 @@ fn load_cached_bin_boot_image<'a>(
     sc: &mut SuiteCache<'_>,
     alloc: Alloc<'a>,
 ) -> Result<Option<(BinBootImage<'a>, BinBootRoot)>, crate::boot_image::BootImageError> {
-    let Some((ptr, rec, img_bytes)) = crate::boot_image::load_cas(lent, boot_key)? else {
+    let Some((keys, img_bytes)) = crate::boot_image::load_cas(lent, boot_key)? else {
         return Ok(None);
     };
+    let rec = keys.record;
     let Some((fptr, frec, frontier_bytes)) = crate::boot_image::load_bin_frontier(lent, rec)? else {
         return Ok(None);
     };
@@ -2535,7 +2545,7 @@ fn load_cached_bin_boot_image<'a>(
     crate::boot_image::materialize_record(cx, records_dir, rec, img_bytes)?;
     let name_buf = crate::boot_image::record_file_name(rec);
     let file_name = core::str::from_utf8(&name_buf)
-        .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZBI01 file name not UTF-8" })?;
+        .map_err(|_| crate::boot_image::BootImageError::BadSection { what: "BZEX01 file name not UTF-8" })?;
     let mut path = String::new_in(alloc);
     let _ = write!(path, "{}/{}", store.trim_end_matches('/'), file_name);
     let mut path_hex = String::with_capacity_in(path.len().saturating_mul(2), alloc);
@@ -2550,7 +2560,7 @@ fn load_cached_bin_boot_image<'a>(
         },
         BinBootRoot {
             root_id: boot_key.root_id(),
-            keys: [ptr, rec, fptr, frec],
+            keys: keys.with_companion(fptr, frec),
         },
     )))
 }
@@ -4189,7 +4199,7 @@ mod dst_tests {
     /// Proves Fix #2: `prepare_shared_row_stub_files` creates, patches, and Mach-O-signs ONE
     /// shared launcher binary across N rows (sharing one inode + valid signature) instead of N
     /// separate copies/re-signs, while writing distinct per-row `.blaze-program` sidecars with
-    /// each row's `owner=<suite>:<row>` and optional `BZBI01` coordinates (`image_hex`/`image_gen`),
+    /// each row's `owner=<suite>:<row>` and optional `BZEX01` coordinates (`image_hex`/`image_gen`),
     /// and cleaning up every hardlink, sidecar, and shared stub directory on drop.
     #[test]
     fn prepare_shared_row_stubs_signs_once_across_many_rows_with_distinct_sidecars() {
@@ -4247,7 +4257,7 @@ mod dst_tests {
         ok_stub(write_small_file_posix(launcher_path.as_str(), macho.as_slice(), 0o755, alloc), "write fake launcher");
 
         let base_config = b"mode=run\nsocket=/tmp/bzb-test/s\nbin=0\nstore_hex=2f746d70\nentry=c-main:11\n";
-        let boot_path = "/tmp/fake-store/0123456789abcdef.bzbi";
+        let boot_path = "/tmp/fake-store/0123456789abcdef";
         let mut boot_hex = String::new_in(alloc);
         blaze_hex::encode_append(boot_path.as_bytes(), &mut boot_hex);
         let boot_digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -4256,7 +4266,7 @@ mod dst_tests {
         let mut shared_stubs = SharedStubsPool::new(1, alloc);
         let mut first_ino: Option<u64> = None;
 
-        // 2. Prepare 16 rows (first 4 cold without BZBI01, next 12 warm with BZBI01 gen=1).
+        // 2. Prepare 16 rows (first 4 cold without BZEX01, next 12 warm with BZEX01 gen=1).
         for row in 0..16u32 {
             let suite = row / 8;
             let rel_name = bstd::mem::format_in!(&frame, "bzb-{nonce:016x}-r{suite}-{row}");
@@ -4318,7 +4328,7 @@ mod dst_tests {
                 );
                 assert!(
                     sidecar_text.contains(expected_img.as_str()),
-                    "warm row {row} sidecar missing BZBI01 coordinates: `{sidecar_text}`"
+                    "warm row {row} sidecar missing BZEX01 coordinates: `{sidecar_text}`"
                 );
             } else {
                 assert!(
@@ -4443,7 +4453,7 @@ mod dst_tests {
                     owner,
                     package: owned_text("ripgrep", self.tables),
                     bin: owned_text("rg", self.tables),
-                    why: BinServeWhy::Protocol("unknown BZBI01 boot image generation"),
+                    why: BinServeWhy::Protocol("unknown BZEX01 boot image generation"),
                 });
             }
             Ok(WarmSession { needs, child_sent })
@@ -4511,7 +4521,7 @@ mod dst_tests {
         }
     }
 
-    fn build_test_bzbi01<'a>(
+    fn build_test_bzex01<'a>(
         entry_sym: [u8; 32],
         warm_callee: [u8; 32],
         cold_callee: [u8; 32],
@@ -4558,19 +4568,19 @@ mod dst_tests {
         };
         let geom = ok_boot(Geometry::for_page_size(16_384), "16K geom");
         let mut img_bytes = Vec::new_in(alloc);
-        ok_boot(build_image(head, &groups, geom, false, alloc, &mut img_bytes), "build BZBI01");
+        ok_boot(build_image(head, &groups, geom, false, alloc, &mut img_bytes), "build BZEX01");
         (head, geom, img_bytes)
     }
 
-    fn verify_test_bzbi01_slots(img_bytes: &[u8]) -> (usize, u32, u32, u32) {
-        let view = ok_boot(crate::boot_image::ImageView::verify(img_bytes), "verify BZBI01");
+    fn verify_test_bzex01_slots(img_bytes: &[u8]) -> (usize, u32, u32, u32) {
+        let view = ok_boot(crate::boot_image::ImageView::verify(img_bytes), "verify BZEX01");
         (view.slot_count(), view.slot(0).code_off, view.slot(1).code_off, view.slot(2).code_off)
     }
 
     /// Proves `ImageKey::for_bin` Rule-21 determinism/input sensitivity, `should_build_warm_boot_image`
     /// policy, and 16-byte handshake wire encoding.
     #[test]
-    fn bzbi01_bin_image_key_handshake_and_rebuild_policy() {
+    fn bzex01_bin_image_key_handshake_and_rebuild_policy() {
         use blaze_code::record::Symbol as CodeSymbol;
         use blaze_emit::{Isa, Os};
         use blaze_ids::ContentId;
@@ -4618,7 +4628,7 @@ mod dst_tests {
 
     /// Proves Fix #1:
     /// 1. `ImageKey::for_bin` is deterministic and covers every input (Rule 21).
-    /// 2. `Needs::load_boot_image_head` + `ChildSent::mark_boot_image` sync a `BZBI01` warm-boot
+    /// 2. `Needs::load_boot_image_head` + `ChildSent::mark_boot_image` sync a `BZEX01` warm-boot
     ///    slab with ZERO wire bytes emitted at handshake (bound warm functions settled; stubbed
     ///    cold callees declared for on-demand resolution).
     /// 3. `BinProtocol` delivers `image_gen` from the 16-byte handshake to `on_handshake`, keeps
@@ -4627,7 +4637,7 @@ mod dst_tests {
     /// 4. `should_build_warm_boot_image` builds immediately after the first warm run and upgrades
     ///    only when `warm_len` grows substantially (`>= 256` and `>= 50%`).
     #[test]
-    fn bzbi01_warm_boot_image_syncs_handshake_with_zero_wire_bytes_and_rejects_unknown_gen() {
+    fn bzex01_warm_boot_image_syncs_handshake_with_zero_wire_bytes_and_rejects_unknown_gen() {
         use blaze_emit::{Isa, Os};
         use blaze_ids::ContentId;
 
@@ -4640,7 +4650,7 @@ mod dst_tests {
         let cold_callee = [0x33u8; 32];
         let static_sym = [0x44u8; 32];
 
-        let (head, geom, img_bytes) = build_test_bzbi01(entry_sym, warm_callee, cold_callee, static_sym, alloc);
+        let (head, geom, img_bytes) = build_test_bzex01(entry_sym, warm_callee, cold_callee, static_sym, alloc);
 
         // 1. Verify `ImageKey::for_bin` determinism and input sensitivity (Rule 21).
         let cert_a = Certificate::for_tests([0xA1; 32]);
@@ -4655,8 +4665,8 @@ mod dst_tests {
         assert_ne!(k1, ImageKey::for_bin(&cert_a, cid_b, head, geom, isa, None), "cache_id must change key");
         assert_ne!(k1, ImageKey::for_bin(&cert_a, cid_a, head, geom, isa, Some([0x77; 32])), "native must change key");
 
-        // 2. Verify the `BZBI01` image layout.
-        let (slot_count, off0, off1, off2) = verify_test_bzbi01_slots(img_bytes.as_slice());
+        // 2. Verify the `BZEX01` image layout.
+        let (slot_count, off0, off1, off2) = verify_test_bzex01_slots(img_bytes.as_slice());
         assert_eq!(slot_count, 3, "entry, warm_callee, and stubbed cold_callee");
         assert_ne!(off0, NONE_U32);
         assert_ne!(off1, NONE_U32);
@@ -4681,18 +4691,18 @@ mod dst_tests {
         assert!(!proto.pending_out(0).is_empty(), "cold peer emits initial frames");
         assert!(proto.conn(0).expect("c0").keep.is_ok());
 
-        // Warm BZBI01 peer (gen = 1): ZERO wire bytes emitted at handshake, both warm functions
+        // Warm BZEX01 peer (gen = 1): ZERO wire bytes emitted at handshake, both warm functions
         // settled in `Needs`, cold callee declared (not settled), and `keep` marked `Untraced`.
         proto.accept(true, ()).expect("accept warm");
         let mut hs1 = Vec::new_in(alloc);
         encode_handshake_with_image(0, Some((0, 1)), 1, &mut hs1);
         proto.feed_bytes(1, hs1.as_slice(), &mut backend).expect("warm handshake");
-        assert!(proto.pending_out(1).is_empty(), "BZBI01 warm-boot handshake must emit 0 wire bytes");
+        assert!(proto.pending_out(1).is_empty(), "BZEX01 warm-boot handshake must emit 0 wire bytes");
         let c1 = proto.conn(1).expect("c1");
         assert_eq!(c1.keep, Err(NotKept::Untraced));
         let s1 = c1.session.as_ref().expect("s1");
-        assert!(s1.needs.is_settled(&Symbol(entry_sym)), "entry_sym must be settled via BZBI01");
-        assert!(s1.needs.is_settled(&Symbol(warm_callee)), "warm_callee must be settled via BZBI01");
+        assert!(s1.needs.is_settled(&Symbol(entry_sym)), "entry_sym must be settled via BZEX01");
+        assert!(s1.needs.is_settled(&Symbol(warm_callee)), "warm_callee must be settled via BZEX01");
         assert!(!s1.needs.is_settled(&Symbol(cold_callee)), "cold_callee stays stubbed for on-demand RPC");
         assert_eq!(s1.child_sent.warm_cursor, 2);
 
