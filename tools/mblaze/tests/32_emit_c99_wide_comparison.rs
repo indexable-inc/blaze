@@ -47,6 +47,12 @@ fn main() {
     assert!(matches!(u128::MAX, u128::MAX));
     assert!(matches!(i128::MIN, i128::MIN));
 
+    let mut keys = [(high, -1i128), (3u128, 9i128), (high, negative)];
+    keys[..].sort_unstable();
+    assert!(keys[0] == (3u128, 9i128));
+    assert!(keys[1] == (high, negative));
+    assert!(keys[2] == (high, -1i128));
+
     let name = "name";
     let name_ref = &name;
     assert!(core::ptr::eq(*name_ref, name) || *name_ref == name);

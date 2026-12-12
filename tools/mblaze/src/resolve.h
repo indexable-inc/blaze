@@ -13,6 +13,8 @@ typedef struct MbDynTraitRec {
     MbStr name;
     MbItem *trait_item;
     int32_t trait_idx;
+    MbType **assoc_args;
+    size_t assoc_count;
 } MbDynTraitRec;
 
 typedef struct MbDynImplRec {

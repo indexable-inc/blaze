@@ -3880,12 +3880,17 @@ static inline bool mb_str_parse_bool(const char *ptr, size_t len, bool *out) {
 }
 
 #define MB_DEF_PARSE_INT(T, N, WIDE, PARSE, MIN, MAX)                         \
-    static inline bool mb_str_parse_##N(const char *ptr, size_t len, T *out) { \
+    static inline bool mb_str_parse_##N##_radix(const char *ptr, size_t len,  \
+                                                 uint32_t radix, T *out) {   \
         MbStr s = { (const uint8_t *)ptr, len };                             \
         WIDE v;                                                             \
-        if (!PARSE(s, 10u, &v) || v < (MIN) || v > (MAX)) { return false; }  \
+        if (radix < 2u || radix > 36u) { mblaze_panic("invalid radix"); }    \
+        if (!PARSE(s, radix, &v) || v < (MIN) || v > (MAX)) { return false; }\
         *out = (T)v;                                                        \
         return true;                                                       \
+    }                                                                       \
+    static inline bool mb_str_parse_##N(const char *ptr, size_t len, T *out) { \
+        return mb_str_parse_##N##_radix(ptr, len, 10u, out);                \
     }
 MB_DEF_PARSE_INT(uint8_t, u8, uint64_t, mb_parse_u64_radix, 0u, UINT8_MAX)
 MB_DEF_PARSE_INT(uint16_t, u16, uint64_t, mb_parse_u64_radix, 0u, UINT16_MAX)
@@ -3899,25 +3904,35 @@ MB_DEF_PARSE_INT(int64_t, i64, int64_t, mb_parse_i64_radix, INT64_MIN, INT64_MAX
 MB_DEF_PARSE_INT(ptrdiff_t, isize, int64_t, mb_parse_i64_radix, PTRDIFF_MIN, PTRDIFF_MAX)
 #undef MB_DEF_PARSE_INT
 
-static inline bool mb_str_parse_u128(const char *ptr, size_t len, MbU128 *out) {
+static inline bool mb_str_parse_u128_radix(const char *ptr, size_t len, uint32_t radix, MbU128 *out) {
     MbStr s = { (const uint8_t *)ptr, len };
-    return mb_parse_u128_radix(s, 10u, out);
+    if (radix < 2u || radix > 36u) { mblaze_panic("invalid radix"); }
+    return mb_parse_u128_radix(s, radix, out);
 }
 
-static inline bool mb_str_parse_i128(const char *ptr, size_t len, MbI128 *out) {
+static inline bool mb_str_parse_u128(const char *ptr, size_t len, MbU128 *out) {
+    return mb_str_parse_u128_radix(ptr, len, 10u, out);
+}
+
+static inline bool mb_str_parse_i128_radix(const char *ptr, size_t len, uint32_t radix, MbI128 *out) {
     bool negative = len != 0u && ptr[0] == '-';
     const MbU128 limit = negative ? mb_u128_from_i128(mb_i128_min())
                                  : mb_u128_from_i128(mb_i128_max());
     MbU128 mag;
+    if (radix < 2u || radix > 36u) { mblaze_panic("invalid radix"); }
     if (negative) {
         ptr += 1;
         len -= 1u;
         if (len != 0u && ptr[0] == '+') { return false; }
     }
-    if (!mb_str_parse_u128(ptr, len, &mag) || mb_u128_cmp(mag, limit) > 0) { return false; }
+    if (!mb_str_parse_u128_radix(ptr, len, radix, &mag) || mb_u128_cmp(mag, limit) > 0) { return false; }
     if (negative) { mag = mb_u128_sub(mb_u128_from_u64(0u), mag); }
     *out = mb_i128_from_u128(mag);
     return true;
+}
+
+static inline bool mb_str_parse_i128(const char *ptr, size_t len, MbI128 *out) {
+    return mb_str_parse_i128_radix(ptr, len, 10u, out);
 }
 
 static inline double mb_f64_ceil(double x) {

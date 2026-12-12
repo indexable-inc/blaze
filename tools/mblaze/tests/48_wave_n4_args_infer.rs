@@ -510,8 +510,45 @@ fn format_arguments() {
     assert!(out.as_str() == "7: hello q {} hello true");
 }
 
+fn write_string(out: &mut impl core::fmt::Write) -> core::fmt::Result {
+    out.write_str("x")?;
+    out.write_char('é')
+}
+
+struct NumberReader;
+
+impl NumberReader {
+    fn number<T: core::str::FromStr>(&mut self, word: &str) -> Result<T, ()> {
+        word.parse().map_err(|_| ())
+    }
+}
+
+struct ParsedNumber {
+    value: u128,
+}
+
+fn parse_number(reader: &mut NumberReader) -> Result<ParsedNumber, ()> {
+    let value = reader.number("18446744073709551616")?;
+    Ok(ParsedNumber { value })
+}
+
+fn parse_into_vec(reader: &mut NumberReader, output: &mut alloc::vec::Vec<u32>) -> Result<(), ()> {
+    let value = reader.number("42")?;
+    output.push(value);
+    Ok(())
+}
+
 fn main() {
     format_arguments();
+    let mut formatted = String::new();
+    write_string(&mut formatted).unwrap();
+    assert!(formatted.as_str() == "xé");
+    assert!(formatted.len() == 3 && formatted.as_bytes()[0] == b'x');
+    let mut reader = NumberReader;
+    assert!(parse_number(&mut reader).unwrap().value == (1u128 << 64));
+    let mut numbers = alloc::vec::Vec::<u32>::new();
+    parse_into_vec(&mut reader, &mut numbers).unwrap();
+    assert!(numbers[0] == 42);
     assert!(matches!(checked_char(65), Ok('A')));
     assert!(matches!(checked_char(0xD800), Err(9)));
     assert!(matches!(checked_char(0x110000), Err(7)));

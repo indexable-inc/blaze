@@ -1309,6 +1309,14 @@ const char *mb_core_hash_source(void) {
            "   state.finish()\n"
            " }\n"
            "}\n"
+           "struct BuildHasherDefault<H>;\n"
+           "impl<H> Default for BuildHasherDefault<H> {\n"
+           " fn default() -> Self { BuildHasherDefault::<H> }\n"
+           "}\n"
+           "impl<H: Hasher + Default> BuildHasher for BuildHasherDefault<H> {\n"
+           " type Hasher = H;\n"
+           " fn build_hasher(&self) -> H { H::default() }\n"
+           "}\n"
            HASH_INT(u8) HASH_INT(u16) HASH_INT(u32) HASH_INT(u64) HASH_INT(u128) HASH_INT(usize)
            HASH_INT(i8) HASH_INT(i16) HASH_INT(i32) HASH_INT(i64) HASH_INT(i128) HASH_INT(isize)
            "impl Hash for bool { fn hash<H: Hasher>(&self, state: &mut H) { state.write_u8(*self as u8); } }\n"
@@ -1329,17 +1337,16 @@ const char *mb_core_hash_source(void) {
 }
 
 const char *mb_core_allocator_source(void) {
-    return "use core::alloc::{AllocError, Layout};\n"
-           "use core::ptr::NonNull;\n"
-           "unsafe trait Allocator {\n"
-           " fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError>;\n"
-           " unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout);\n"
-           " fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+    /* The synthetic trait shares the crate root; qualify types to avoid import collisions. */
+    return "unsafe trait Allocator {\n"
+           " fn allocate(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError>;\n"
+           " unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout);\n"
+           " fn allocate_zeroed(&self, layout: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {\n"
            "   let block = self.allocate(layout)?;\n"
            "   unsafe { block.cast::<u8>().as_ptr().write_bytes(0u8, block.len()); }\n"
            "   Ok(block)\n"
            " }\n"
-           " unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           " unsafe fn grow(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {\n"
            "   let block = self.allocate(new)?;\n"
            "   unsafe {\n"
            "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), old.size());\n"
@@ -1347,7 +1354,7 @@ const char *mb_core_allocator_source(void) {
            "   }\n"
            "   Ok(block)\n"
            " }\n"
-           " unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           " unsafe fn grow_zeroed(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {\n"
            "   let block = self.allocate_zeroed(new)?;\n"
            "   unsafe {\n"
            "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), old.size());\n"
@@ -1355,7 +1362,7 @@ const char *mb_core_allocator_source(void) {
            "   }\n"
            "   Ok(block)\n"
            " }\n"
-           " unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {\n"
+           " unsafe fn shrink(&self, ptr: core::ptr::NonNull<u8>, old: core::alloc::Layout, new: core::alloc::Layout) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {\n"
            "   let block = self.allocate(new)?;\n"
            "   unsafe {\n"
            "     core::ptr::copy_nonoverlapping(ptr.as_ptr(), block.cast::<u8>().as_ptr(), new.size());\n"
@@ -1485,6 +1492,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "chunks", MB_CORE_SELF_REF, 1u, 1u, false, false, "Chunks<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "chunk_by", MB_CORE_SELF_REF, 1u, 1u, false, false, "ChunkBy<T, P>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "chunks_exact", MB_CORE_SELF_REF, 1u, 1u, false, false, "ChunksExact<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "rchunks", MB_CORE_SELF_REF, 1u, 1u, false, false, "RChunks<T>",
@@ -1494,6 +1503,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_SLICE, "windows", MB_CORE_SELF_REF, 1u, 1u, false, false, "Windows<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "iter", MB_CORE_SELF_REF, 0u, 0u, false, false, "Iter<T>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_SLICE, "is_sorted_by_key", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "starts_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
@@ -1689,6 +1700,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
     { MB_RECV_ITER, "min", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<Self::Item>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_ITER, "max", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "Option<Self::Item>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
+    { MB_RECV_ITER, "max_by_key", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Option<Self::Item>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_ITER, "collect", MB_CORE_SELF_VALUE, 0u, 0u, false, false, "B",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },

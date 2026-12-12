@@ -145,6 +145,24 @@ fn check_vec_inference() {
     assert!(aliased.allocator.tag == 9u32);
 }
 
+unsafe impl core::alloc::Allocator for Global {
+    fn allocate(&self, layout: core::alloc::Layout)
+        -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError>
+    {
+        alloc::alloc::Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
+        unsafe { alloc::alloc::Global.deallocate(ptr, layout) }
+    }
+}
+
+fn check_prelude_vec_allocator() {
+    let values: alloc::vec::Vec<u16, Global> = alloc::vec::Vec::new_in(Global { tag: 11u32 });
+    assert!(values.is_empty());
+    assert!(values.allocator().tag == 11u32);
+}
+
 fn check_closure_inference() {
     let parcel = KestrelParcel::pack(41u32);
     let mut slot = None;
@@ -201,6 +219,63 @@ fn check_enum_inference() {
         KestrelJoin::Empty { code } => assert!(code == 47u32),
         KestrelJoin::Value(value) => assert!(false),
     }
+
+    for pass in 0u32..3u32 {
+        let (joined, expected) = if pass == 0u32 {
+            (KestrelJoin::Empty { code: 47u32 }, 47u32)
+        } else if pass == 1u32 {
+            (KestrelJoin::Value(53u16), 53u32)
+        } else {
+            continue;
+        };
+        match joined {
+            KestrelJoin::Empty { code } => assert!(code == expected),
+            KestrelJoin::Value(value) => assert!((value as u32) == expected),
+        }
+    }
+}
+
+fn first_or<T: Copy>(values: &[T], fallback: T) -> T {
+    if values.is_empty() { fallback } else { values[0] }
+}
+
+fn check_branch_integer_inference(flag: bool, words: &[u32]) {
+    let word = if flag { 0 } else { first_or(words, 1) };
+    assert!(word == 13u32);
+
+    let pair = if flag { None } else { Some((0, word)) };
+    let concrete: Option<(u32, u32)> = pair;
+    assert!(concrete == Some((0u32, 13u32)));
+}
+
+struct One<T>([T; 1]);
+
+impl<'a, T> IntoIterator for &'a One<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut One<T> {
+    type Item = &'a mut T;
+    type IntoIter = core::slice::IterMut<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+fn check_mutable_iterator() {
+    let mut one = One([13u32]);
+    for x in &mut one {
+        *x += 1u32;
+    }
+    for x in &one {
+        assert!(*x == 14u32);
+    }
 }
 
 fn main() {
@@ -224,7 +299,10 @@ fn main() {
 
     check_guard_inference();
     check_vec_inference();
+    check_prelude_vec_allocator();
     check_closure_inference();
     check_const_inference();
     check_enum_inference();
+    check_branch_integer_inference(false, &[13u32]);
+    check_mutable_iterator();
 }
