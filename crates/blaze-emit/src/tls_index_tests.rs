@@ -47,6 +47,15 @@ fn the_indexed_access_names_the_descriptor_the_getter_and_the_index() {
     }
 }
 
+#[test]
+fn windows_arm64_refuses_the_unix_tls_sequence() {
+    let isa = Isa { arch: crate::Arch::Arm64, lse: false, os: Os::Windows };
+    assert!(matches!(
+        emitted_for(bump().view(), &[], isa),
+        Err(crate::EmitError::Unsupported { op: Op::TlsAddr, why: crate::WINDOWS_TLS, .. })
+    ));
+}
+
 /// The test getter, shared with tier_tests/thread_locals.rs.
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub(crate) mod run {

@@ -314,7 +314,9 @@ fn stacked_offsets_per_os() {
     };
     let at = |v: Vec<Stacked>| v.iter().map(|it| (it.at, it.bytes)).collect::<Vec<_>>();
     assert_eq!(at(walk(Os::MacOs)), [(0, 1), (16, 16), (32, 4), (36, 4), (40, 8), (48, 2), (56, 8)]);
-    assert_eq!(at(walk(Os::Linux)), [(0, 8), (16, 16), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8)]);
+    for os in [Os::Linux, Os::Windows] {
+        assert_eq!(at(walk(os)), [(0, 8), (16, 16), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8)]);
+    }
 }
 
 /// The callee's first stacked loads, against the words `clang -c -arch arm64` assembles:
@@ -333,10 +335,11 @@ fn the_callee_loads_its_slots_by_the_os() {
         let code = emitted_for(func.view(), &[], Isa { arch: crate::Arch::Arm64, lse: true, os }).unwrap_or_else(|why| panic!("{why}"));
         code.bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect()
     };
-    let (mac, linux) = (words(Os::MacOs), words(Os::Linux));
+    let (mac, linux, windows) = (words(Os::MacOs), words(Os::Linux), words(Os::Windows));
     assert!(mac.contains(&LDURB_W9_FP_16) && !mac.contains(&LDUR_X9_FP_16), "Apple: the `i8` is one byte");
     assert!(linux.contains(&LDUR_X9_FP_16) && !linux.contains(&LDURB_W9_FP_16), "Linux: its slot is 8 bytes");
-    for words in [&mac, &linux] {
+    assert!(windows.contains(&LDUR_X9_FP_16) && !windows.contains(&LDURB_W9_FP_16), "Windows: its slot is 8 bytes");
+    for words in [&mac, &linux, &windows] {
         assert!(words.contains(&LDUR_X9_FP_32) && words.contains(&LDUR_X9_FP_40), "the `i128` at 16..32 of the area");
     }
 }

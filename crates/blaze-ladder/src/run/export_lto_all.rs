@@ -923,6 +923,13 @@ fn hash_policy_and_opts(
     h.update(&BZCODE10_MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
     h.update(producer.as_bytes());
+    let arch_byte: u8 = match opts.machine.arch {
+        Arch::Arm64 => 1,
+        Arch::X86_64 => 2,
+        Arch::Nvptx64 => 3,
+        Arch::Amdgpu => 4,
+    };
+    let os_byte = opts.machine.os.key_byte();
     let lto_mode_byte: u8 = match opts.lto_mode {
         ExportLtoMode::Thin => 0,
         ExportLtoMode::Full => 1,
@@ -7553,7 +7560,15 @@ fn thin_summary_base_digest(producer: LtoProducerId, opts: &ExportLtoOpts<'_>) -
     h.update(LTO_THIN_SUMMARY_MAGIC);
     h.update(&blaze_lir::persist::SCHEMA.0.0);
     h.update(producer.as_bytes());
-    session::hash_machine(&mut h, opts.machine, None);
+    let arch_byte: u8 = match opts.machine.arch {
+        Arch::Arm64 => 1,
+        Arch::X86_64 => 2,
+        Arch::Nvptx64 => 3,
+        Arch::Amdgpu => 4,
+    };
+    let os_byte = opts.machine.os.key_byte();
+    h.update(&[arch_byte, os_byte]);
+    h.update(&opts.machine.features.to_le_bytes());
     h.update(&u64::try_from(opts.max_callee_insts).unwrap_or(u64::MAX).to_le_bytes());
     h.update(&u64::try_from(opts.max_always_inline_insts).unwrap_or(u64::MAX).to_le_bytes());
     h.update(&opts.policy.max_callee_insts.to_le_bytes());

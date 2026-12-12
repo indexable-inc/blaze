@@ -31,7 +31,14 @@ for exe in "$out/stage0/mblaze.exe" "$compiler"; do
 done
 test -s "$out/bootstrap_chain.bzhc01"
 "$compiler" --help
-closure=$("$compiler" build --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml \
-  --target aarch64-unknown-linux-gnu --print-closure)
-printf '%s\n' "$closure"
-[[ "$closure" == *front-smoke* && "$closure" == *helper* ]]
+check_closure() {
+  local target=$1 closure
+  shift
+  closure=$("$compiler" build --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml \
+    "$@" --print-closure)
+  printf '%s\n' "$closure"
+  [[ "$closure" == *"target=$target,"* && "$closure" == *front-smoke* && "$closure" == *helper* ]]
+}
+check_closure aarch64-pc-windows-msvc
+check_closure aarch64-pc-windows-msvc --target aarch64-pc-windows-msvc
+check_closure aarch64-unknown-linux-gnu --target aarch64-unknown-linux-gnu

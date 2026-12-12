@@ -3402,10 +3402,7 @@ pub fn portable_machine(isa: Isa) -> Machine {
         Arch::X86_64 => Machine::X64_LEVEL,
         Arch::Nvptx64 | Arch::Amdgpu => 0,
     };
-    let os = match isa.os {
-        crate::Os::MacOs => blaze_tier::Os::MacOs,
-        crate::Os::Linux => blaze_tier::Os::Linux,
-    };
+    let os = isa.os.tier();
     Machine { arch: isa.arch, os, features }
 }
 

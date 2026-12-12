@@ -1427,6 +1427,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
+        if self.isa.os == crate::Os::Windows && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
+            return Err(unsupported(inst, op, crate::WINDOWS_EH));
+        }
         let flags = view.flags(inst);
         // Promises and hints only allow UB or say nothing, so they are dropped; a meaning must
         // be honoured. `volatile` on a load or store is: each is exactly one access of its

@@ -404,6 +404,9 @@ const BASE_ARM64_MACOS: &[&str] = &[
 /// aarch64-unknown-linux-gnu, CPU `generic`: rustc.json's `cfg` for it.
 const BASE_ARM64_LINUX: &[&str] = &["neon", "outline-atomics"];
 
+/// aarch64-pc-windows-msvc, CPU `generic`: rustc.json's `cfg` for it.
+const BASE_ARM64_WINDOWS: &[&str] = &["neon"];
+
 /// x86_64-apple-darwin: rustc.json's `cfg` and `nightly_cfg` for it.
 const BASE_X86_64_MACOS: &[&str] =
     &["cmpxchg16b", "fxsr", "lahfsahf", "sse", "sse2", "sse3", "sse4.1", "ssse3", "x87"];

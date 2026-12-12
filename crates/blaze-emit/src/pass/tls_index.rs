@@ -74,6 +74,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
             // The launcher is the executable, so its local-exec `ROOT` is at one offset from
             // `tpidr_el0` on every thread: the descriptor's root.
             Os::Linux => self.put(enc_tls::mrs_tpidr_el0(X11)),
+            Os::Windows => return Err(unsupported(inst, op, crate::WINDOWS_TLS)),
         }
         self.put(enc::add(X11, X11, X10));
         self.put(enc::ldr(Size::X, X12, X11, 0));

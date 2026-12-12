@@ -2154,6 +2154,9 @@ fn check_sig_c_abi(
         return Err(refuse(inst, "unsupported AArch64 calling convention or result shape"));
     }
     if (sig_rec.bits & SigRec::VARIADIC) != 0 {
+        if os == Os::Windows {
+            return Err(refuse(inst, variadic::WINDOWS_VARIADIC));
+        }
         match site {
             SigSite::Call if !internal_fast => {}
             SigSite::Call => return Err(refuse(inst, "InternalFast on variadic call")),
@@ -2374,6 +2377,9 @@ pub(crate) fn check_misel_subset(
         match view.block_kind(blk) {
             BlockKind::Normal | BlockKind::Cold => {}
             BlockKind::Cleanup | BlockKind::Catch | BlockKind::Terminate => {
+                if machine.os == Os::Windows {
+                    return Err(refuse(None, crate::WINDOWS_EH));
+                }
                 has_landing_blocks = true;
                 let params = view.params(blk);
                 if params.len() != 1 || ty_at(view, params.start) != Ty::PTR {
@@ -2398,8 +2404,13 @@ pub(crate) fn check_misel_subset(
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
         let flags = view.flags(inst);
-        let require = |ok: bool, why: &'static str| {
-            if ok { Ok(()) } else { Err(refuse(Some(inst), why)) }
+        if machine.os == Os::Windows && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
+            return Err(refuse(Some(inst), crate::WINDOWS_EH));
+        }
+        let honoured = match op {
+            Op::Load | Op::Store => Flags::VOLATILE.0,
+            Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence => 0xff,
+            _ => 0,
         };
         let check_name = |outside: Outside, c_error: Option<&'static str>| {
             match names.name(outside) {
@@ -2579,8 +2590,42 @@ pub(crate) fn check_misel_subset(
                             }
                         }
                     }
-                    Some(RefKind::Func | RefKind::Tls) | None => {
-                        return Err(refuse(Some(inst), "unsupported data_addr kind"));
+                    _ => return Err(refuse(Some(inst), "unsupported data_addr kind")),
+                }
+            }
+            Op::FuncAddr => {
+                if res_ty != Ty::PTR {
+                    return Err(refuse(Some(inst), "non-ptr func_addr"));
+                }
+                let ref_id = o.reference();
+                let Some(ref_rec) = view.refs.get(ref_id.index()).copied() else {
+                    return Err(refuse(Some(inst), "func_addr ref out of bounds"));
+                };
+                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
+                    return Err(refuse(Some(inst), "non-func func_addr"));
+                }
+                let outside = Outside::Func(ref_rec.place);
+                if names.name(outside).is_none() {
+                    return Err(TierError::NoName { tier: TIER, of: outside });
+                }
+            }
+            Op::TlsAddr => {
+                if machine.os == Os::Windows {
+                    return Err(refuse(Some(inst), crate::WINDOWS_TLS));
+                }
+                if res_ty != Ty::PTR {
+                    return Err(refuse(Some(inst), "non-ptr tls_addr"));
+                }
+                let ref_id = o.reference();
+                let Some(ref_rec) = view.refs.get(ref_id.index()).copied() else {
+                    return Err(refuse(Some(inst), "tls_addr ref out of bounds"));
+                };
+                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Tls) {
+                    return Err(refuse(Some(inst), "non-tls tls_addr"));
+                }
+                for outside in [Outside::TlsDesc, Outside::Tls(ref_rec.place), Outside::TlsGetter] {
+                    if names.name(outside).is_none() {
+                        return Err(TierError::NoName { tier: TIER, of: outside });
                     }
                 }
             }
@@ -14712,6 +14757,27 @@ mod tests {
 
     fn test_alloc() -> Alloc<'static> {
         blaze_own::testing::heap().alloc()
+    }
+
+    #[test]
+    fn windows_arm64_uses_separate_fp_and_integer_registers_and_even_pairs() {
+        use super::{AbiLoc, AbiWalk, MemSize};
+
+        let isa = crate::Isa { arch: Arch::Arm64, lse: false, os: crate::Os::Windows };
+        let machine = crate::opt::portable_machine(isa);
+        assert_eq!(machine.os, Os::Windows);
+        assert_eq!(machine.features, 0);
+        assert_eq!(super::to_pass_os(machine.os), isa.os);
+        let mut walk = AbiWalk::new(machine.os, false);
+        assert!(matches!(walk.next_arg(Ty::I64), Some(AbiLoc::Gpr(0))));
+        assert!(matches!(walk.next_arg(Ty::F64), Some(AbiLoc::Fp(0))));
+        assert!(matches!(walk.next_arg(Ty::I128), Some(AbiLoc::GprPair(2, 3))));
+        for expected in 4..8 {
+            assert!(matches!(walk.next_arg(Ty::I64), Some(AbiLoc::Gpr(r)) if r == expected));
+        }
+        assert!(matches!(walk.next_arg(Ty::I8), Some(AbiLoc::Stack { off: 0, size: MemSize::X64 })));
+        assert!(matches!(walk.next_arg(Ty::I16), Some(AbiLoc::Stack { off: 8, size: MemSize::X64 })));
+        assert!(matches!(walk.next_arg(Ty::F32), Some(AbiLoc::Fp(1))));
     }
 
     fn default_opts() -> MIseOpts<'static> {

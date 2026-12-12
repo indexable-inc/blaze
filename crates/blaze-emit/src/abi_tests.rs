@@ -280,6 +280,12 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     let func = must_ok_msg(b.finish_checked(), "builds");
     let built = emitted(func.view(), &[Via::Address]);
     assert!(built.is_ok(), "a variadic call is built: {:?}", built.err());
+    // The Windows variadic ABI also changes how named arguments are passed.
+    let windows = Isa { os: Os::Windows, ..crate::tests::ISA };
+    assert!(matches!(
+        emitted_for(func.view(), &[Via::Address], windows),
+        Err(EmitError::Unsupported { op: Op::Call, why: crate::pass::variadic::WINDOWS_VARIADIC, .. })
+    ));
 
     // A function whose own signature is variadic: built on Apple arm64 (variadic args sit on
     // the caller's stack at `fp + 16 + nsaa`), refused on Linux (AAPCS64 register save area).
@@ -300,6 +306,10 @@ fn stack_arguments_and_variadic_definitions_are_refused() {
     b.ret(&[sum2]);
     let func = must_ok_msg(b.finish_checked(), "builds");
     let linux_isa = Isa { os: Os::Linux, ..crate::tests::ISA };
+    assert!(matches!(
+        emitted_for(func.view(), &[], windows),
+        Err(EmitError::Signature { why: crate::pass::variadic::WINDOWS_VARIADIC })
+    ));
     let refused = emitted_for(func.view(), &[Via::Address], linux_isa).err();
     assert!(
         matches!(refused, Some(EmitError::Unsupported { why: "`blaze.va_start` outside an Apple arm64 C-variadic function", .. })),

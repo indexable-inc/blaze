@@ -20,7 +20,7 @@ fn feature_union_requires_the_same_architecture() {
 }
 
 /// The arm64 description's sets do not overlap where they must not: nothing allocatable is
-/// scratch, an argument register, x18 (Apple's platform register), x29, x30 or 31 (sp/xzr).
+/// scratch, an argument register, x18 (reserved on macOS and Windows), x29, x30 or 31 (sp/xzr).
 /// Expected: passes. Fails if a mask is mistyped (each bit is named here).
 #[test]
 fn arm64_sets_are_disjoint() {
@@ -32,12 +32,24 @@ fn arm64_sets_are_disjoint() {
         assert!(ARM64.allocatable.contains(Reg(reg)), "register {reg} must be allocatable");
     }
     assert!(ARM64.scratch == RegSet::EMPTY.with(Reg(16)).with(Reg(17)));
+    assert!(!ARM64.callee_saved.contains(Reg(18)));
     assert!(ARM64.run_context.is_none(), "D100 point 3: no reserved register");
     for &(a, b) in ARM64.save_pairs {
         assert!(ARM64.callee_saved.contains(a) && ARM64.callee_saved.contains(b), "pair {a:?} {b:?}");
     }
     assert_eq!(ARM64.allocatable.of(crate::RegClass::Gpr).len(), 17);
     assert_eq!(ARM64.allocatable.of(crate::RegClass::Fpr).len(), 24);
+}
+
+#[test]
+fn windows_arm64_uses_the_pinned_feature_set_and_a_distinct_cache_tag() {
+    use crate::{Arch, Os, features};
+
+    let windows = features::base(Arch::Arm64, Os::Windows);
+    assert_eq!(windows, features::parse(Arch::Arm64, "neon").expect("known ARM64 feature"));
+    assert_eq!(windows.contains("outline-atomics"), Some(false));
+    assert_eq!(windows.contains("lse"), Some(false));
+    assert_eq!([Os::MacOs.key_byte(), Os::Linux.key_byte(), Os::Device.key_byte(), Os::Windows.key_byte()], [1, 2, 3, 4]);
 }
 
 /// A loop header whose range runs past `live` gives `None`, never a shorter slice.
