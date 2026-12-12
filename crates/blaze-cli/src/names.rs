@@ -2595,6 +2595,19 @@ impl<'w> blaze_world::Packages<'w> for CheckoutOnly<'_, 'w> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ScriptDigestIgnore {
+    KeptAsWords,
+}
+
+impl bstd::error::Why for ScriptDigestIgnore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::KeptAsWords => "kept-as-words: the CliError is formatted into NamesError::World and returned",
+        }
+    }
+}
+
 /// The names world made from the graph record `graph_record`, the lock and the checkout path
 /// packages' directories, anchor-relative ([`world`], [`Names::made_or_make`]). When `stored_list`
 /// is `Some`, builds lazily via `open_list_light` + `world_from_list` + `SyncLazyTrees` without
@@ -2759,35 +2772,52 @@ fn make_world<'f>(
                 frame.alloc_slice_copy(feat_buf.as_slice())
             };
             io_scratch.reset();
-            let files = paths
-                .iter()
-                .find(|p| p.id == script.package)
-                .map(|p| crate::macro_files::script_files_digest_in_dir(&span_cx, &reader.root, p.dir, script.root.as_str(), frame, &io_scratch))
-                .transpose()
-                .map_err(|error| NamesError::World(std::format!("reading build script files of {}: {error}", script.name.as_str())))?;
+            let files = match paths.iter().find(|p| p.id == script.package) {
+                Some(p) => match crate::macro_files::script_files_digest_in_dir(
+                    &span_cx,
+                    &reader.root,
+                    p.dir,
+                    script.root.as_str(),
+                    frame,
+                    &io_scratch,
+                ) {
+                    Ok(digest) => Some(digest),
+                    Err(error) => {
+                        let msg = std::format!("reading build script files of {}: {error}", script.name.as_str());
+                        bstd::error::ignored(error, ScriptDigestIgnore::KeptAsWords);
+                        return Err(NamesError::World(msg));
+                    }
+                },
+                None => None,
+            };
             io_scratch.reset();
-            let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
+            let deps = match blaze_proc_macro::script_unit::script_deps_digest_with(
                 graph,
                 None,
                 lock,
                 script_id,
                 |dep_pkg| {
                     let slot = pkg_files_cache.get_mut(dep_pkg.index())
-                        .ok_or(CliError::Text { what: "build dependency outside the lock" })?;
+                        .ok_or_else(|| CliError::Text { what: "build dependency outside the lock" })?;
                     if let Some(hex) = *slot {
                         return Ok(hex);
                     }
                     let member = members.iter().find(|p| p.id == dep_pkg)
-                        .ok_or(CliError::Text { what: "no checkout directory for path build dependency" })?;
+                        .ok_or_else(|| CliError::Text { what: "no checkout directory for path build dependency" })?;
                     let digest = crate::macro_files::package_files_digest_in_dir(&span_cx, &reader.root, member.dir, &script_scratch, &io_scratch)?;
                     io_scratch.reset();
                     *slot = Some(digest);
                     Ok::<_, CliError>(digest)
                 },
                 &script_scratch,
-            )
-            .map_err(|error| NamesError::World(std::format!("build dependencies of {}: {error}", script.name.as_str())))?
-            .map(|hex| &*frame.alloc_str(hex.as_str()));
+            ) {
+                Ok(opt) => opt.map(|hex| &*frame.alloc_str(hex.as_str())),
+                Err(error) => {
+                    let msg = std::format!("build dependencies of {}: {error}", script.name.as_str());
+                    bstd::error::ignored(error, ScriptDigestIgnore::KeptAsWords);
+                    return Err(NamesError::World(msg));
+                }
+            };
             // The subject is the graph's facts alone (it is in the crate list, under the graph's
             // key); `files` and `deps` are the lookup's own, keyed by its source (rule 21,
             // script_modules.rs `subject`, `part_source`).

@@ -91,7 +91,7 @@ pub enum CratesError {
     NoTarget,
     /// A pack opened and verified but is no pack form (cannot happen after `open_pack`).
     Pack { krate: String },
-    /// A toolchain crate's edition is none of 2015 to 2024.
+    /// A toolchain crate's edition is neither a Rust edition (2015..2024) nor a Blaze edition.
     Edition { krate: String, written: String },
     /// A kept unit depends on a unit the closure does not keep (not a target-side library).
     DependencyNotKept { krate: String, dep: String, kind: String, for_host: bool },
@@ -103,22 +103,12 @@ impl fmt::Display for CratesError {
             CratesError::Toolchain(e) => write!(f, "{e}"),
             CratesError::NoTarget => write!(f, "the toolchain holds no sysroot for `{TRIPLE}`"),
             CratesError::Pack { krate } => write!(f, "the toolchain's pack of `{krate}` is no pack"),
-            CratesError::Edition { krate, written } => write!(f, "the toolchain crate `{krate}` has the edition `{written}`, no Rust edition"),
+            CratesError::Edition { krate, written } => write!(f, "the toolchain crate `{krate}` has the edition `{written}`, neither a Rust edition nor a Blaze edition"),
             CratesError::DependencyNotKept { krate, dep, kind, for_host } => {
                 write!(f, "the toolchain crate `{krate}` depends on `{dep}`, a {kind} unit (for host: {for_host}) the program's crates do not hold")
             }
         }
     }
-}
-
-fn edition_of(written: &str) -> Option<Edition> {
-    Some(match written {
-        "2015" => Edition::E2015,
-        "2018" => Edition::E2018,
-        "2021" => Edition::E2021,
-        "2024" => Edition::E2024,
-        _ => return None,
-    })
 }
 
 /// The program's own crate: its files (paths absolute), its root, its edition.
@@ -140,7 +130,7 @@ pub struct UserCrate<'u> {
 /// dependencies (by index among the units kept).
 struct Unit {
     name: String,
-    edition: Edition,
+    edition: PackageEdition,
     root: String,
     shown_from: String,
     features: Vec<String>,
@@ -222,8 +212,8 @@ impl Toolchain {
                 continue;
             }
             let krate = view.krate(row.krate);
-            let edition = edition_of(krate.edition)
-                .ok_or_else(|| CratesError::Edition { krate: krate.name.into(), written: krate.edition.into() })?;
+            let edition = PackageEdition::of_manifest(krate.edition)
+                .map_err(|_| CratesError::Edition { krate: krate.name.into(), written: krate.edition.into() })?;
             let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(CratesError::Toolchain)?;
             let base = format!("/toolchain/{u}/");
             let root = if krate.dir.is_empty() || row.root.starts_with(krate.dir) {
@@ -432,9 +422,6 @@ impl<'t> Inputs<'t> {
 
     /// The crate inputs, the program's at index 0.
     pub fn crates(&'t self) -> Vec<CrateInput<'t>> {
-        let rust = PackageEdition { syntax: edition::Edition::Edition2024, blaze: None };
-        let lib = implicit(rust, &blaze_unit_graph::UnitKind::Lib);
-        let proc_macro = implicit(rust, &blaze_unit_graph::UnitKind::ProcMacro);
         let mut out = Vec::with_capacity(self.tc.units.len() + 1);
         let syntax = syntax_of(self.user.edition);
         out.push(CrateInput {
@@ -455,8 +442,8 @@ impl<'t> Inputs<'t> {
             out.push(CrateInput {
                 name: &u.name,
                 key: u.key,
-                edition: u.edition,
-                implicit: if u.proc_macro { proc_macro } else { lib },
+                edition: syntax_of(u.edition),
+                implicit: implicit(u.edition, if u.proc_macro { &blaze_unit_graph::UnitKind::ProcMacro } else { &blaze_unit_graph::UnitKind::Lib }),
                 root: &u.root,
                 shown_from: &u.shown_from,
                 features: &self.features[i + 1],
@@ -603,6 +590,84 @@ mod tests {
             unit_key(&pack, feats.iter().copied(), [("custom_flag", None)].into_iter()),
             unit_key(&pack, feats.iter().copied(), [("custom_flag", Some(""))].into_iter()),
         );
+        Ok(())
+    }
+
+    #[test]
+    fn toolchain_open_target_accepts_blaze_2026_11_edition_and_rejects_unknown_edition() -> Result<(), &'static str> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let limits = blaze_fetch::pack::Limits { most_files: 16, most_bytes: 1 << 16, most_path: 128 };
+        let mut pb = blaze_fetch::pack::Builder::new(blaze_fetch::pack::Kind::Tree, [3; 32], limits, 0, alloc).map_err(|_| "pack builder")?;
+        pb.file("src/lib.rs", blaze_fetch::Mode::File, b"#![no_core]\n").map_err(|_| "pack file")?;
+        let pack = pb.finish().map_err(|_| "pack finish")?.to_vec();
+        let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).map_err(|_| "pack footer")?;
+        let pack_hex = blaze_toolchain::Hex::of(&pack_digest);
+
+        let dir = std::env::temp_dir().join(format!("blaze-ladder-edition-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|_| "mkdir")?;
+        std::fs::write(dir.join(pack_hex.as_str()), &pack).map_err(|_| "write pack")?;
+
+        let write_manifest = |ecs_edition: &'static str| -> Result<blaze_toolchain::ToolchainId, &'static str> {
+            let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
+                name,
+                version: "0.0.0",
+                edition,
+                lib: name,
+                root: "src/lib.rs",
+                dir: "",
+                role,
+                pack_kind: 3,
+                pack_len: pack.len() as u64,
+                pack: pack_digest,
+            };
+            let crates = [
+                krate("core", "2024", blaze_toolchain::Role::Core),
+                krate("alloc", "2024", blaze_toolchain::Role::Alloc),
+                krate("std", "2024", blaze_toolchain::Role::Std),
+                krate("proc_macro", "2024", blaze_toolchain::Role::ProcMacro),
+                krate("blaze_ecs", ecs_edition, blaze_toolchain::Role::Library),
+                krate("bstd", "blaze-2026.11", blaze_toolchain::Role::Bstd),
+            ];
+            let lib = |krate: u32, deps: &'static [(&'static str, u32)]| blaze_toolchain::record::UnitIn {
+                krate,
+                kind: blaze_toolchain::UnitKind::Lib,
+                for_host: false,
+                root: "src/lib.rs",
+                features: &[],
+                deps,
+                sysroot: blaze_toolchain::ImplicitSysroot::Core,
+            };
+            let units = [
+                lib(0, &[]),
+                lib(1, &[("core", 0)]),
+                lib(2, &[("alloc", 1), ("core", 0)]),
+                lib(3, &[("core", 0), ("std", 2)]),
+                lib(4, &[("core", 0)]),
+                lib(5, &[("core", 0), ("blaze_ecs", 4)]),
+            ];
+            let cfg = [("target_os", Some("linux")), ("unix", None)];
+            let target = TargetIn { triple: "aarch64-unknown-linux-gnu", units: &units, cfg: &cfg };
+            let bytes = write(&crates, &[target], alloc).map_err(|_| "encode")?;
+            let id = ToolchainView::id_of_bytes(bytes.as_slice());
+            std::fs::write(dir.join(blaze_toolchain::Hex::of(&id.0).as_str()), bytes.as_slice()).map_err(|_| "write manifest")?;
+            Ok(id)
+        };
+
+        let ok_id = write_manifest("blaze-2026.11")?;
+        let mut shelf = super::DirShelf::new(dir.to_string_lossy().into_owned());
+        let tc = super::Toolchain::open_target(&mut shelf, ok_id, "aarch64-unknown-linux-gnu")
+            .map_err(|_| "blaze-2026.11 toolchain crate must open")?;
+        let ecs = tc.units.iter().find(|u| u.name == "blaze_ecs").ok_or("blaze_ecs unit missing")?;
+        assert_eq!(super::syntax_of(ecs.edition), blaze_surface::Edition::E2024);
+
+        let bad_id = write_manifest("1999")?;
+        let err = super::Toolchain::open_target(&mut shelf, bad_id, "aarch64-unknown-linux-gnu")
+            .err()
+            .ok_or("unknown edition must fail")?;
+        assert!(matches!(err, super::CratesError::Edition { ref krate, ref written } if krate == "blaze_ecs" && written == "1999"));
+
+        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 }

@@ -303,3 +303,67 @@ fn a_member_proc_macro_resolves_its_dependencies_on_the_macro_side() {
     );
     assert_eq!(crates.refusal(6), Some(&UnitsError::NoMacroToolchain { krate: "pm", target: MACRO }));
 }
+
+#[test]
+fn toolchain_crate_accepts_blaze_edition_and_rejects_unknown_edition() {
+    let mk_manifest = |ecs_edition: &'static str| -> Vec<u8> {
+        let krate = |name: &'static str, edition: &'static str, role: Role, digest: u8| CrateIn {
+            name,
+            version: "0.0.0",
+            edition,
+            lib: name,
+            root: "src/lib.rs",
+            dir: name,
+            role,
+            pack_kind: 3,
+            pack_len: 1,
+            pack: [digest; 32],
+        };
+        let crates = [
+            krate("core", "2024", Role::Core, 1),
+            krate("alloc", "2024", Role::Alloc, 2),
+            krate("std", "2024", Role::Std, 3),
+            krate("proc_macro", "2024", Role::ProcMacro, 4),
+            krate("blaze_ecs", ecs_edition, Role::Library, 5),
+            krate("bstd", "blaze-2026.11", Role::Bstd, 6),
+        ];
+        let lib = |krate: u32, deps: &'static [(&'static str, u32)]| UnitIn {
+            krate,
+            kind: ToolchainKind::Lib,
+            for_host: false,
+            root: "src/lib.rs",
+            features: &[],
+            deps,
+            sysroot: blaze_toolchain::ImplicitSysroot::Core,
+        };
+        let units = [
+            lib(0, &[]),
+            lib(1, &[("core", 0)]),
+            lib(2, &[("alloc", 1), ("core", 0)]),
+            lib(3, &[("core", 0), ("std", 2)]),
+            lib(4, &[("core", 0)]),
+            lib(5, &[("core", 0), ("blaze_ecs", 4)]),
+        ];
+        let cfg = [("target_os", Some("linux")), ("unix", None)];
+        let target = TargetIn { triple: TRIPLE, units: &units, cfg: &cfg };
+        blaze_toolchain::record::write(&crates, &[target], a()).expect("manifest").to_vec()
+    };
+
+    let lock = Lock::read(LOCK.as_bytes(), a()).expect("the lock");
+    let members = [member(0)];
+    let mut app = unit(0, "app", UnitKind::Lib, false, &[]);
+    app.edition = PackageEdition::of_manifest("blaze-2026.11").expect("blaze edition");
+    let g = graph(std::vec![app]);
+
+    let ok_bytes = mk_manifest("blaze-2026.11");
+    let ok_view = ToolchainView::open(&ok_bytes, ToolchainView::id_of_bytes(&ok_bytes)).expect("view");
+    let crates = unit_crates(&g, &lock, &members, ok_view, TRIPLE, a()).expect("blaze-2026.11 toolchain crate accepted");
+    let ecs = crates.crates.iter().find(|c| c.name == "blaze_ecs").expect("blaze_ecs in toolchain crates");
+    assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
+    assert!(matches!(ecs.implicit.prelude, blaze_unit_graph::Prelude::Blaze(_)));
+
+    let bad_bytes = mk_manifest("1999");
+    let bad_view = ToolchainView::open(&bad_bytes, ToolchainView::id_of_bytes(&bad_bytes)).expect("view");
+    let err = unit_crates(&g, &lock, &members, bad_view, TRIPLE, a()).err();
+    assert_eq!(err, Some(UnitsError::ToolchainEdition { krate: "blaze_ecs", written: "1999" }));
+}

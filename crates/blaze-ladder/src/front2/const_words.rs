@@ -80,6 +80,12 @@ impl<'t> Word<'t> {
 /// comment. Identifiers inside macro-invocation token trees are classified conservatively as
 /// [`Word::Head`].
 pub(super) fn words(edition: Edition, text: &str) -> impl Iterator<Item = Word<'_>> {
+    words_with_macro(edition, text).map(|(w, _)| w)
+}
+
+/// Like [`words`], also reporting whether each yielded word lies inside a macro-invocation token
+/// tree (`path!(...)`, `path![...]`, `path!{...}`).
+pub(super) fn words_with_macro(edition: Edition, text: &str) -> impl Iterator<Item = (Word<'_>, bool)> {
     let lexed = LexedStr::new(edition, text);
     let mut i = 0;
     // Whether the significant token before is `::` or a lone `.`: the next name is a tail.
@@ -123,12 +129,12 @@ pub(super) fn words(edition: Edition, text: &str) -> impl Iterator<Item = Word<'
                 SyntaxKind::COLON if !in_macro => member = prev == Some(SyntaxKind::COLON) && !after_member,
                 // A `.` joint to a `.` is a range (`..`, `..=`), after which a head starts.
                 SyntaxKind::DOT if !in_macro => member = prev != Some(SyntaxKind::DOT),
-                SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER => return text.get(range).map(Word::Number),
+                SyntaxKind::INT_NUMBER | SyntaxKind::FLOAT_NUMBER => return text.get(range).map(|w| (Word::Number(w), in_macro)),
                 k if k == SyntaxKind::IDENT || k == SyntaxKind::UNDERSCORE || k.is_any_identifier() => {
                     prev_ident = k == SyntaxKind::IDENT;
                     let Some(w) = text.get(range) else { continue };
                     let w = w.strip_prefix("r#").unwrap_or(w);
-                    return Some(if after_member && !in_macro { Word::Tail(w) } else { Word::Head(w) });
+                    return Some((if after_member && !in_macro { Word::Tail(w) } else { Word::Head(w) }, in_macro));
                 }
                 _ => {}
             }
@@ -276,5 +282,24 @@ mod tests {
         assert!(self_typed(ed, "usize::MAX"));
         assert!(!self_typed(ed, "foo::<_>()"));
         assert!(!self_typed(ed, "1 + usize::MAX"));
+    }
+
+    #[test]
+    fn named_by_macro_separates_direct_and_macro_arg_generic_params() {
+        use super::super::anon::{Named, named, named_by_macro};
+        use blaze_typeck::Name;
+
+        let ed = Edition::Edition2024;
+        let w_param = [(Name::of("W"), 0u32)];
+        let zerocopy_expr = "crate::cryptocorrosion_derive_traits!(@struct_padding_check #[repr(transparent)] ([W; 4]))";
+        let (outside, inside) = named_by_macro(ed, zerocopy_expr, &w_param);
+        assert_eq!(outside, Named { self_ty: false, param: false }, "W only appears inside macro args");
+        assert_eq!(inside, Named { self_ty: false, param: true }, "W is detected inside macro args");
+        assert_eq!(named(ed, zerocopy_expr, &w_param), Named { self_ty: false, param: true });
+
+        let direct_and_macro = "crate::pick!(0) + core::mem::size_of::<W>()";
+        let (outside2, inside2) = named_by_macro(ed, direct_and_macro, &w_param);
+        assert_eq!(outside2, Named { self_ty: false, param: true });
+        assert_eq!(inside2, Named { self_ty: false, param: false });
     }
 }

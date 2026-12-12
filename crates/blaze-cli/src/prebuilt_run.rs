@@ -756,15 +756,21 @@ pub(crate) fn resolve_for_run<D: Driver>(
             .filter(|s| !s.is_empty())
     });
 
-    let target_kind = classify_run_target_with_origin(
+    let target_kind = match classify_run_target_with_origin(
         dir_arg,
         resolved_commit_sha,
         package_override,
         bin_override,
         host_target_triple(),
         effective_registry,
-    )
-    .map_err(|e| to_cli_error(&e))?;
+    ) {
+        Ok(kind) => kind,
+        Err(e) => {
+            let cli = to_cli_error(&e);
+            bstd::error::ignored(e, Ignore::ChunkStoreErrorTranslated);
+            return Err(cli);
+        }
+    };
 
     let RunTargetKind::Remote(spec) = target_kind else {
         return Ok(LivePrebuiltDecision::LocalWorkspace);
@@ -949,7 +955,7 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
                         header_url: hdr.header_url,
                         payload_url: hdr.payload_url,
                         monorepo_index_url: hdr.monorepo_index_url,
-                        cas_envelope_key: envelope_key.ok_or(PrebuiltRunError::Resolve(PrebuiltResolveError::ProtocolViolation))?,
+                        cas_envelope_key: envelope_key.ok_or_else(|| PrebuiltRunError::Resolve(PrebuiltResolveError::ProtocolViolation))?,
                     };
                     return Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { source, artifact, plan });
                 }
@@ -3509,9 +3515,9 @@ fn consume_bundle_segment<D: Driver>(
             continue;
         }
         let index = profile_cmd::executable_page_index(key, tag)
-            .ok_or(ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
+            .ok_or_else(|| ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
         let (pages, alloc) = executable.as_mut()
-            .ok_or(ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
+            .ok_or_else(|| ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
         let mut bytes = blaze_own::Vec::new_in(*alloc);
         bytes.extend_from_slice(payload);
         pages.push((index, bytes));
@@ -3858,7 +3864,7 @@ fn execute_store_bundle<D: Driver>(
     frame: &Frame,
 ) -> Result<(Status, StreamedPrebuiltReport), CliError> {
     let root = crate::store::HomeRoot::from_env(env)?
-        .ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+        .ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
     let home = crate::store::Home::of(cx, fs, Some(root))?;
     let heap = transport.alloc;
     let profile = profile_cmd::open_profile_dir(cx, &home).map_err(|error| error.into_cli(heap))?;
@@ -4079,7 +4085,7 @@ fn checked_prebuilt_grants<'a>(
     inherited: Option<&str>,
     wire: Option<&'a str>,
 ) -> Result<&'a str, CliError> {
-    let wire = wire.ok_or(CliError::Text { what: "missing remote prebuilt grants" })?;
+    let wire = wire.ok_or_else(|| CliError::Text { what: "missing remote prebuilt grants" })?;
     if inherited == Some("") {
         return Err(CliError::Text { what: "empty inherited BLAZE_CAP_MANIFEST path" });
     }

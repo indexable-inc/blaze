@@ -1664,6 +1664,8 @@ enum Ignore {
     ErrorReturned,
     /// The command stopped cleanly due to `SIGINT`/`SIGTERM` and exits with `128 + signum`.
     Interrupted,
+    /// A `--color` flag failed to parse while formatting an already-captured command error.
+    ColorHintOnError,
 }
 
 impl bstd::error::Why for Ignore {
@@ -1673,6 +1675,7 @@ impl bstd::error::Why for Ignore {
             Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
             Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
+            Ignore::ColorHintOnError => "color-hint-on-error: while rendering an already-captured CLI error, an invalid `--color` hint falls back to auto color",
         }
     }
 }
@@ -1781,10 +1784,11 @@ fn write_program_error(
         bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle())
     {
         view = parsed.opt("view").and_then(View::parse);
-        if let Some(word) = parsed.opt("color")
-            && let Ok(selected) = choice(word)
-        {
-            color = selected;
+        if let Some(word) = parsed.opt("color") {
+            match choice(word) {
+                Ok(selected) => color = selected,
+                Err(hint_err) => bstd::error::ignored(hint_err, Ignore::ColorHintOnError),
+            }
         }
     }
     let words = bstd::mem::format_in!(frame, "{error}");
