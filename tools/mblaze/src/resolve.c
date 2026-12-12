@@ -3850,9 +3850,9 @@ static int32_t ensure_dyn_impl(MbResolver *r, int32_t dyn_trait_idx, MbType *con
     return (int32_t)(r->dyn_impls.len - 1u);
 }
 
-/* Identifier arguments (e.g. an existing &T binding) need the same vtable
- * as explicit borrows when passed to a parameter of type &dyn Trait. */
-static bool ensure_argument_vtable(MbResolver *r, const MbType *param, const MbType *arg, MbSpan span) {
+/* A coercion from an existing reference (including a call result) needs
+ * the same vtable as an explicit borrow at the coercion site. */
+static bool ensure_coercion_vtable(MbResolver *r, const MbType *param, const MbType *arg, MbSpan span) {
     if (param->kind != MB_TY_REF || param->inner == NULL || param->inner->kind != MB_TY_DYN_TRAIT ||
         param->inner->dyn_trait_idx < 0 || param->inner->is_fn_trait ||
         arg->kind != MB_TY_REF || arg->inner == NULL || arg->inner->kind == MB_TY_DYN_TRAIT) {
@@ -5855,6 +5855,16 @@ static int32_t lookup_method_opt_inner(
                 resolved_name = mb_mangle_inst_name(r->arena, method_name, resolved_args, resolved_count);
                 if (qual != NULL) { resolved_name = mangle_trait_member(r, qual, resolved_name); }
             }
+            /* Extend<T> and Extend<&T> share the receiver. Resolve the input's
+             * IntoIterator::Item before selecting an impl or caching its body. */
+            if (ir->trait_idx >= 0 && resolved_count == 1u &&
+                mb_str_eq_cstr(method_name, "extend") &&
+                mb_str_eq_cstr(get_trait(r, (size_t)ir->trait_idx)->item->name, "Extend")) {
+                MbType *item = builtin_iterator_projection(r, resolved_args[0], mb_str_from_cstr("IntoIterator"),
+                                                           mb_str_from_cstr("Item"), use_span);
+                MbQualifiedTrait extend = { ir->trait_idx, &item, 1u };
+                if (item != NULL && item->kind == MB_TY_REF && !match_qualified_trait(r, ir, &extend, bindings)) { continue; }
+            }
             /* Build combined substitution: impl generics + method generics + Self -> target_ty */
             {
                 bool index_dispatch = pass == 1 &&
@@ -6450,7 +6460,7 @@ static bool eval_const_u64(MbResolver *r, const MbExpr *e, int32_t mod_id, uint6
                     const MbItem *en = get_enum_tmpl(r, (size_t)eti)->item;
                     int32_t vi = find_enum_variant(en, rp.tail_name);
                     if (vi >= 0 && en->variants[vi].kind == MB_VAR_UNIT) {
-                        *out = (uint64_t)vi;
+                        *out = (uint64_t)en->variants[vi].discriminant_value;
                         return true;
                     }
                 }
@@ -9171,7 +9181,7 @@ static bool resolve_pat_rec(
                 return false;
             }
             if (deref_ty->kind == MB_TY_ARRAY) {
-                if (pat->sub_pat_count > deref_ty->array_len) {
+                if (pat->sub_pat_count - (pat->has_rest ? 1u : 0u) > deref_ty->array_len) {
                     r_error(r, pat->span, "array pattern length exceeds array length");
                     return false;
                 }
@@ -9185,8 +9195,7 @@ static bool resolve_pat_rec(
             for (i = 0u; i < pat->sub_pat_count; i += 1u) {
                 bool sub_irref = false;
                 MbType *el_t = deref_ty->inner;
-                if (pat->sub_pats[i]->has_rest && deref_ty->kind == MB_TY_SLICE) {
-                    pat->has_rest = true;
+                if (mb_pat_is_slice_rest(pat->sub_pats[i]) && deref_ty->kind == MB_TY_SLICE) {
                     el_t = deref_ty;
                 } else if (deref_ty->kind == MB_TY_SLICE && !deref_ty->is_unsized_slice) {
                     /* Nested destructuring inherits the slice's borrow too. */
@@ -9737,7 +9746,7 @@ static bool slice_pat_covers_length(const MbPat *pat, size_t length, size_t *tai
     if (pat->kind != MB_PAT_ARRAY) { return false; }
     for (i = 0u; i < pat->sub_pat_count; i += 1u) {
         if (!simple_irrefutable_pat(pat->sub_pats[i])) { return false; }
-        if (!pat->sub_pats[i]->has_rest) { required += 1u; }
+        if (!mb_pat_is_slice_rest(pat->sub_pats[i])) { required += 1u; }
     }
     if (pat->has_rest) {
         if (required < *tail_start) { *tail_start = required; }
@@ -11293,7 +11302,7 @@ static MbType *resolve_fn_tmpl_call(
             r_error(r, e->args[i]->span, "argument type mismatch in function call");
             return NULL;
         }
-        if (!ensure_argument_vtable(r, fn->params[i].ty, at, e->args[i]->span)) { return NULL; }
+        if (!ensure_coercion_vtable(r, fn->params[i].ty, at, e->args[i]->span)) { return NULL; }
     }
     if (!resolve_opaque_callee(r, (size_t)fi)) { return NULL; }
     if (!resolve_using_for_call(r, e, fn)) {
@@ -12077,25 +12086,41 @@ static bool core_hash_receiver(const MbType *ty) {
     return (ty->kind == MB_TY_NAMED || ty->kind == MB_TY_TUPLE) && ty->resolved_sym_idx >= 0;
 }
 
-/* Tuple and sequence Hash forward to each element, including explicit impls. */
-static bool plan_element_hash(MbResolver *r, MbHashPlan *plan, MbType *ty, MbType *state, MbSpan sp) {
+static int32_t equality_method(MbResolver *r, MbType *lt, MbType *rt, MbStr method, MbSpan sp) {
+    MbQualifiedTrait qual = { find_trait_in(r, 0, mb_str_from_cstr("PartialEq")), &rt, 1u };
+    if (qual.idx < 0) { return -1; }
+    /* PartialEq<Rhs> can bind impl generics even when Rhs is Self. */
+    int32_t fi = lookup_method_opt(r, lt, method, NULL, 0u, sp, &qual, NULL, NULL, true);
+    if (fi < 0 && !r->had_error && mb_type_eq(lt, rt)) {
+        qual.arg_count = 0u;
+        fi = lookup_method_opt(r, lt, method, NULL, 0u, sp, &qual, NULL, NULL, true);
+    }
+    return fi;
+}
+
+/* Tuple and sequence Hash and PartialEq forward to each element's implementation. */
+static bool plan_element_impls(MbResolver *r, MbElementImpl **impls, MbType *ty, MbType *hasher, MbSpan sp) {
     while (ty->kind == MB_TY_REF || ty->kind == MB_TY_SLICE || ty->kind == MB_TY_ARRAY) {
         ty = ty->inner;
     }
     if (ty->kind == MB_TY_TUPLE) {
         for (size_t i = 0u; i < ty->type_arg_count; ++i) {
-            if (!plan_element_hash(r, plan, ty->type_args[i], state, sp)) { return false; }
+            if (!plan_element_impls(r, impls, ty->type_args[i], hasher, sp)) { return false; }
         }
     } else if (ty->kind == MB_TY_NAMED) {
-        MbQualifiedTrait trait = { find_trait_in(r, 0, mb_str_from_cstr("Hash")), NULL, 0u };
-        if (trait.idx < 0) { return true; }
-        int32_t fn = lookup_method_opt(r, ty, mb_str_from_cstr("hash"), &state, 1u, sp,
-                                       &trait, NULL, NULL, true);
+        int32_t fn;
+        if (hasher != NULL) {
+            MbQualifiedTrait trait = { find_trait_in(r, 0, mb_str_from_cstr("Hash")), NULL, 0u };
+            if (trait.idx < 0) { return true; }
+            fn = lookup_method_opt(r, ty, mb_str_from_cstr("hash"), &hasher, 1u, sp, &trait, NULL, NULL, true);
+        } else {
+            fn = equality_method(r, ty, ty, mb_str_from_cstr("eq"), sp);
+        }
         if (r->had_error) { return false; }
         if (fn >= 0) {
-            MbHashImpl *impl = mb_arena_alloc(r->arena, sizeof(*impl), 8u);
-            *impl = (MbHashImpl){ ty, fn, plan->impls };
-            plan->impls = impl;
+            MbElementImpl *impl = mb_arena_alloc(r->arena, sizeof(*impl), 8u);
+            *impl = (MbElementImpl){ ty, fn, *impls };
+            *impls = impl;
         }
     }
     return true;
@@ -12143,7 +12168,7 @@ static MbType *resolve_core_hash(MbResolver *r, MbExpr *e, MbType *receiver, MbT
     }
     r->cur_trait_hint = saved_trait;
     if (r->had_error) { return NULL; }
-    if (!plan_element_hash(r, plan, receiver, state->inner, e->span)) { return NULL; }
+    if (!plan_element_impls(r, &plan->impls, receiver, state->inner, e->span)) { return NULL; }
     e->rt_indices.hash = plan;
     e->resolved_fn_idx = write;
     e->rt_method = MB_RT_HASH;
@@ -18810,24 +18835,13 @@ static MbType *resolve_binary_trait(MbResolver *r, MbExpr *e, MbType *lt, MbType
 static MbType *resolve_explicit_equality(MbResolver *r, MbExpr *e, MbType *lt, MbType *rt) {
     const bool neq = e->bin_op == MB_BIN_NE;
     MbStr method = mb_str_from_cstr(neq ? "ne" : "eq");
-    MbQualifiedTrait qual;
     int32_t fi;
     const MbItem *fn;
     const MbType *param;
     MbExpr *borrow;
     bool negate = false;
-    qual.idx = find_trait_in(r, 0, mb_str_from_cstr("PartialEq"));
-    if (qual.idx < 0) { return NULL; }
-    qual.args = &rt;
     for (;;) {
-        /* PartialEq<Rhs> can bind impl generics even when Rhs is Self.
-         * Only the shorthand impl PartialEq omits that argument. */
-        qual.arg_count = 1u;
-        fi = lookup_method_opt(r, lt, method, NULL, 0u, e->span, &qual, NULL, NULL, true);
-        if (fi < 0 && !r->had_error && mb_type_eq(lt, rt)) {
-            qual.arg_count = 0u;
-            fi = lookup_method_opt(r, lt, method, NULL, 0u, e->span, &qual, NULL, NULL, true);
-        }
+        fi = equality_method(r, lt, rt, method, e->span);
         if (fi >= 0 || r->had_error || !neq || negate) { break; }
         method = mb_str_from_cstr("eq");
         negate = true;
@@ -21390,6 +21404,12 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         if (overloaded != NULL || r->had_error) { return overloaded; }
                     }
                     r_error_sym2(r, e->span, "comparison operand types do not match, expected", type_canonical_name(r, lt), "got", rt ? type_canonical_name(r, rt) : mb_str_from_cstr("<error>"));
+                    return NULL;
+                }
+                e->rt_indices.equality = NULL;
+                if ((e->bin_op == MB_BIN_EQ || e->bin_op == MB_BIN_NE) &&
+                    e->rt_extra_ty->kind != MB_TY_NAMED &&
+                    !plan_element_impls(r, &e->rt_indices.equality, e->rt_extra_ty, NULL, e->span)) {
                     return NULL;
                 }
                 e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
@@ -31688,6 +31708,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                             e->arg_count = 0u;
                             e->callee = NULL;
                             e->rt_extra_ty = common;
+                            e->rt_indices.equality = NULL;
+                            if (!plan_element_impls(r, &e->rt_indices.equality, common, NULL, e->span)) { return NULL; }
                             e->resolved_ty = make_prim_ty(r, MB_PRIM_BOOL, e->span);
                             return e->resolved_ty;
                         }
@@ -31912,7 +31934,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         r_error(r, e->args[i]->span, "argument type mismatch in method call");
                         return NULL;
                     }
-                    if (!ensure_argument_vtable(r, fn->params[i].ty, at, e->args[i]->span)) { return NULL; }
+                    if (!ensure_coercion_vtable(r, fn->params[i].ty, at, e->args[i]->span)) { return NULL; }
                 }
                 if (!resolve_opaque_callee(r, (size_t)fi) || !resolve_using_for_call(r, e, fn)) {
                     return NULL;
@@ -32106,6 +32128,8 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                     e->resolved_ty = make_ref_ty(r, make_prim_ty(r, MB_PRIM_STR, e->span), target.want_mut, e->span);
                 } else if (range) {
                     e->resolved_ty = make_slice_ty(r, base->inner, target.want_mut, e->span);
+                    /* Range indexing yields a [T] place. An explicit borrow forms &[T]. */
+                    e->resolved_ty->is_unsized_slice = true;
                 } else {
                     e->resolved_ty = base->inner;
                 }
@@ -32314,6 +32338,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                                      type_canonical_name(r, fty), "found", type_canonical_name(r, vt));
                         return NULL;
                     }
+                    if (!ensure_coercion_vtable(r, fty, vt, e->fields[i].span)) { return NULL; }
                 }
                 e->resolved_enum_idx = conc_ei;
                 e->resolved_variant_idx = vi;
@@ -32563,6 +32588,7 @@ static MbType *resolve_expr_inner(MbResolver *r, MbExpr *e, MbType *expected) {
                         r_error(r, e->fields[i].span, "field initializer type mismatch");
                         return NULL;
                     }
+                    if (!ensure_coercion_vtable(r, st->fields[fi].ty, vt, e->fields[i].span)) { return NULL; }
                 }
                 e->resolved_struct_idx = conc_si;
                 e->resolved_ty = make_named_ty(r, cname, conc_si, false, false, e->span);
@@ -36812,6 +36838,31 @@ bool mb_resolve_module(
         goto done;
     }
     populate_const_env(&r, mod);
+
+    /* Keep declaration-order variant indices for payload access. Rust integer
+     * casts instead use the value assigned here, including implicit successors. */
+    for (i = 0u; i < r.enum_tmpls.len; ++i) {
+        MbSymItem *tmpl = get_enum_tmpl(&r, i);
+        MbItem *en = tmpl->item;
+        size_t j;
+        for (j = 0u; j < en->variant_count; ++j) {
+            MbVariantDecl *v = &en->variants[j];
+            if (v->discriminant != NULL) {
+                MbConstVal value;
+                if (!eval_const_value(&r, v->discriminant, tmpl->mod_id, &value) ||
+                    !mb_cval_as_i64(&value, &v->discriminant_value)) {
+                    r_error_sym(&r, v->span, "cannot evaluate enum discriminant as i64", v->name);
+                    goto done;
+                }
+            } else if (j != 0u) {
+                if (en->variants[j - 1u].discriminant_value == INT64_MAX) {
+                    r_error_sym(&r, v->span, "enum discriminant exceeds i64", v->name);
+                    goto done;
+                }
+                v->discriminant_value = en->variants[j - 1u].discriminant_value + 1;
+            }
+        }
+    }
 
     /* Pass 2a: Link trait impls & verify required trait methods are implemented */
     for (i = 0u; i < r.impls.len; i += 1u) {

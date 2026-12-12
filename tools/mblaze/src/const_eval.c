@@ -2720,6 +2720,17 @@ static bool eval_cast_prim(
     MbConstVal *out
 ) {
     /* Rust `as` cast semantics: truncating / zero-extending / sign-extending */
+    if (src->kind == MB_CVAL_ENUM) {
+        const MbItem *en = find_scoped_type_def(env, src->v.en.enum_name);
+        int32_t index = src->v.en.variant_idx;
+        MbConstVal number;
+        if (en == NULL || en->kind != MB_ITEM_ENUM || index < 0 || (size_t)index >= en->variant_count) {
+            ce_set_err(env, MB_CERR_INVALID_CAST, span, "missing enum declaration for discriminant");
+            return false;
+        }
+        number = mb_cval_i64(en->variants[index].discriminant_value, MB_PRIM_I64);
+        return eval_cast_prim(env, &number, dst, span, out);
+    }
     if (dst == MB_PRIM_CHAR) {
         if (src->kind == MB_CVAL_CHAR) {
             *out = *src;
@@ -2784,7 +2795,6 @@ static bool eval_cast_prim(
             case MB_CVAL_I64:  raw = (uint64_t)src->v.i64; break;
             case MB_CVAL_U128: raw = src->v.u128.lo; break;
             case MB_CVAL_I128: raw = src->v.i128.lo; break;
-            case MB_CVAL_ENUM: raw = (uint64_t)(int64_t)src->v.en.variant_idx; break;
             default:
                 ce_set_err(env, MB_CERR_INVALID_CAST, span, "cannot cast value to integer");
                 return false;
@@ -3531,7 +3541,7 @@ static bool match_pat_rec(
                 return false;
             }
             for (i = 0u; i < pat->sub_pat_count; i += 1u) {
-                if (pat->sub_pats[i]->has_rest) {
+                if (mb_pat_is_slice_rest(pat->sub_pats[i])) {
                     rest = i;
                     break;
                 }

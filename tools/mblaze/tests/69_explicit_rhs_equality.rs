@@ -1,4 +1,5 @@
 // Keys compare by content, regardless of allocator identity.
+#[derive(Clone, Copy)]
 struct Key<A> {
     text: &'static str,
     allocator: A,
@@ -17,4 +18,8 @@ fn main() {
     assert!(a == b);
     assert!(!(a != b));
     assert!(a != c);
+    assert!(&(0u32, a) == &(0u32, b));
+    assert!(PartialEq::eq(&(0u32, a), &(0u32, b)));
+    assert!((0u32, [a]) == (0u32, [b]));
+    assert!((0u32, [a]) != (0u32, [c]));
 }

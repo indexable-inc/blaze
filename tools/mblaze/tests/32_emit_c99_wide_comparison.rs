@@ -3,6 +3,12 @@ struct Key {
     low: i128,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Digest([u8; 32]);
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ItemKey(Digest);
+
 enum Token {
     Pair(Key, u128),
     Unit,
@@ -52,6 +58,29 @@ fn main() {
     assert!(keys[0] == (3u128, 9i128));
     assert!(keys[1] == (high, negative));
     assert!(keys[2] == (high, -1i128));
+
+    // OriginColumn sorts 84-byte marks. Exercise duplicate keys across partitions,
+    // unsigned ordering at the first byte and ties broken at the last byte.
+    let mut marks = [[0u8; 84]; 64];
+    for i in 0..64usize {
+        marks[i][0] = if i % 2 == 0 { 255u8 } else { 0u8 };
+        marks[i][83] = ((63 - i) / 4) as u8;
+    }
+    marks[..0].sort();
+    marks[..].sort_unstable();
+    for i in 0..64usize {
+        assert!(marks[i][0] == if i < 32 { 0u8 } else { 255u8 });
+        assert!(marks[i][83] == ((i % 32) / 2) as u8);
+    }
+
+    let mut wrapped = [ItemKey(Digest([0u8; 32])); 64];
+    for i in 0..64usize {
+        wrapped[i].0.0[31] = (255 - i) as u8;
+    }
+    wrapped[..].sort();
+    for i in 0..64usize {
+        assert!(wrapped[i].0.0[31] == (192 + i) as u8);
+    }
 
     let name = "name";
     let name_ref = &name;

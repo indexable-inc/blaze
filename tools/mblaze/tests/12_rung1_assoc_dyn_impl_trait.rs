@@ -61,13 +61,46 @@ fn score_dyn(m: &dyn Measure) -> i64 {
     m.score()
 }
 
+struct Measured<'a> {
+    value: &'a dyn Measure,
+}
+
+fn circle_ref(c: &Circle) -> &Circle {
+    c
+}
+
+fn record_call(calls: &mut u32) -> Result<(), core::convert::Infallible> {
+    *calls += 1;
+    Ok(())
+}
+
+enum Counts {
+    Pair(u32, u32),
+}
+
+fn record_pair(calls: &mut u32) -> Counts {
+    *calls += 1;
+    Counts::Pair(*calls, *calls + 1)
+}
+
 fn main() {
+    // A destructuring let evaluates its initializer once, regardless of the binding count.
+    let mut calls = 0u32;
+    let Ok(()) = record_call(&mut calls);
+    assert_eq!(calls, 1);
+    let Counts::Pair(first, second) = record_pair(&mut calls);
+    assert_eq!(calls, 2);
+    assert_eq!(first, 2);
+    assert_eq!(second, 3);
+
     let r = Rect { w: 3i64, h: 4i64 };
     let c = Circle { r: 5i64 };
     let p = PairI64 { a: 77i64, b: 88i64 };
 
     let d1 = score_dyn(&r);
-    let d2 = score_dyn(&c);
+    // Only this field coercion requests Circle's vtable, after the borrow.
+    let measured = Measured { value: circle_ref(&c) };
+    let d2 = score_dyn(measured.value);
     let first_val = read_first(&p);
     let delta = 5i64;
     let applied = apply_twice(10i64, |v: i64| v + delta);

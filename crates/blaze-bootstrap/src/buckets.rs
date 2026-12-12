@@ -5,17 +5,19 @@
 //! inherent impl member under `(Shape, Name)`, using `blaze-impls` (`SelfShape`, `trait_mark`)
 //! for canonical shape classification and deterministic sorting.
 
+use blaze_build::vtable::{MethodDispatch, ObjectMethod, ObjectSuper, ObjectTrait};
 use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_ids::{ContentId, Hasher};
 use blaze_id::ItemKey as ScopeItemKey;
 use blaze_impls::{
     FloatWidth, IntWidth, Mutability, SelfShape, Shape as SurfaceShape, UintWidth, trait_mark,
 };
 use blaze_own::{AVec, Alloc};
-use blaze_typeck::dyn_compat::MemberFacts;
+use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
 use blaze_typeck::{
     ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, FloatTy,
     ImplHeader, ImplPolarity, IntTy, ItemKey, LangItem, Mutbl, Name, PClause, PNode, PTy, PTys,
-    Shape, TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
+    PortableTys, Shape, TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
 };
 
 /// Lowered trait definition owned by `ImplBuckets`.
@@ -26,9 +28,32 @@ pub struct LoweredTraitDef<'a> {
     pub supertraits: AVec<'a, PClause>,
     pub assoc_types: AVec<'a, AssocTyDef>,
     pub members: AVec<'a, MemberFacts>,
+    pub object_methods: AVec<'a, ObjectMethod>,
+    pub object_supers: AVec<'a, ObjectSuper>,
+    pub object_shape: core::cell::Cell<Option<ContentId>>,
     pub defaults: AVec<'a, Option<PTy>>,
     pub predicates: AVec<'a, PClause>,
     pub const_params: AVec<'a, (u32, PTy)>,
+}
+
+/// Keep the same slot policy as the ladder's method_dispatch. Only FnOnce and
+/// AsyncFnOnce support the by-value receiver shim.
+pub fn object_method(item: ItemKey, member: &MemberFacts, lang: Option<LangItem>) -> ObjectMethod {
+    let dispatch = match member.shape {
+        MemberShape::Fn(f) if !f.where_self_sized && member_verdict(member) == MemberVerdict::Compatible => {
+            if f.receiver != Receiver::Value {
+                MethodDispatch::Direct
+            } else if matches!(lang, Some(LangItem::FnOnce | LangItem::AsyncFnOnce))
+                && f.own_non_lifetime_params == 0 && !f.self_outside_receiver && !f.is_async && !f.opaque_return
+            {
+                MethodDispatch::ByValueShim
+            } else {
+                MethodDispatch::None
+            }
+        }
+        _ => MethodDispatch::None,
+    };
+    ObjectMethod { item, dispatch }
 }
 
 /// Lowered trait or inherent impl header owned by `ImplBuckets`.
@@ -48,6 +73,10 @@ pub struct LoweredImplHeader<'a> {
 pub struct ImplBuckets<'a> {
     alloc: Alloc<'a>,
     pub traits: Map<ItemKey, LoweredTraitDef<'a>, FixedState, Alloc<'a>>,
+    /// Trait aliases name a conjunction of predicates, without their own impls.
+    /// Known before alias RHSs are lowered, including dyn types inside aliases.
+    pub auto_traits: Map<ItemKey, (), FixedState, Alloc<'a>>,
+    pub trait_aliases: Map<ItemKey, (u32, AVec<'a, PClause>), FixedState, Alloc<'a>>,
     pub impls: Map<ItemKey, LoweredImplHeader<'a>, FixedState, Alloc<'a>>,
     pub assoc_items: Map<(ItemKey, Name), AssocItem, FixedState, Alloc<'a>>,
     pub assoc_parents: Map<ItemKey, AssocParent, FixedState, Alloc<'a>>,
@@ -68,10 +97,67 @@ pub struct ImplBuckets<'a> {
 }
 
 impl<'a> ImplBuckets<'a> {
+    /// Hash only reached traits, in postorder. A table's identity includes
+    /// transitive slot order and generic arguments, never global type indices.
+    pub fn object_trait<'w>(&'w self, key: ItemKey, tys: PTys<'w>) -> Option<ObjectTrait<'w>> {
+        let root = self.traits.get(&key)?;
+        if root.object_shape.get().is_none() {
+            let mut stack = AVec::new_in(self.alloc);
+            stack.push((key, 0usize));
+            while let Some((at, next)) = stack.pop() {
+                let row = self.traits.get(&at)?;
+                if row.object_shape.get().is_some() {
+                    continue;
+                }
+                if let Some(parent) = row.object_supers.get(next) {
+                    if parent.trait_ == at || stack.iter().any(|&(t, _)| t == parent.trait_) {
+                        return None;
+                    }
+                    stack.push((at, next + 1));
+                    stack.push((parent.trait_, 0));
+                    continue;
+                }
+                let mut h = Hasher::new("blaze-bootstrap object trait 1");
+                h.update(&at.0.to_le_bytes());
+                h.update(&(row.object_methods.len() as u64).to_le_bytes());
+                for m in row.object_methods.iter() {
+                    let tag: u8 = match m.dispatch {
+                        MethodDispatch::None => 0,
+                        MethodDispatch::Direct => 1,
+                        MethodDispatch::ByValueShim => 2,
+                    };
+                    h.update(&m.item.0.to_le_bytes()).update(&[tag]);
+                }
+                for parent in row.object_supers.iter() {
+                    let below = self.traits.get(&parent.trait_)?.object_shape.get()?;
+                    h.update(&below.0).update(&parent.args.len.to_le_bytes());
+                    if parent.args.len != 0 {
+                        let mut canonical = PortableTys::new_in(self.alloc);
+                        let mut roots = AVec::new_in(self.alloc);
+                        for &arg in tys.list(parent.args).ok()? {
+                            roots.push(canonical.copy_from(tys, arg, None).ok()?);
+                        }
+                        let digest = blaze_typeck::ground_args_digest(&roots, canonical.view());
+                        h.update(&digest.to_le_bytes());
+                    }
+                }
+                row.object_shape.set(Some(h.finish()));
+            }
+        }
+        Some(ObjectTrait {
+            supers: &root.object_supers,
+            tys,
+            methods: &root.object_methods,
+            shape: root.object_shape.get()?,
+        })
+    }
+
     pub fn new_in(alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
             traits: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+            auto_traits: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            trait_aliases: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             impls: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) }),
             assoc_items: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
             assoc_parents: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(1024) }),
@@ -262,7 +348,7 @@ impl<'a> ImplBuckets<'a> {
     }
 
     pub fn trait_is_auto(&self, trait_: ItemKey) -> bool {
-        self.traits.get(&trait_).is_some_and(|t| t.flags.has(TraitFlags::AUTO))
+        self.auto_traits.get(&trait_).is_some()
     }
 }
 

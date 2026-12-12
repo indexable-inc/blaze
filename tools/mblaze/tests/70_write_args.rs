@@ -1,3 +1,4 @@
+use core::cell::RefCell;
 use core::fmt::Write;
 
 #[derive(Debug)]
@@ -32,6 +33,12 @@ fn extra(out: &mut dyn Write) {
     write!(out, " {:02x?} {:02x?}", &bytes[..1], bytes[1]).unwrap();
 }
 
+fn guarded_extra(out: &mut dyn Write) {
+    let cell = RefCell::new(out);
+    // Reborrowing a trait object must evaluate the guard factory exactly once.
+    extra(&mut **cell.borrow_mut());
+}
+
 fn main() {
     let mut out = Writer { text: String::new() };
     let pos = 1usize;
@@ -39,7 +46,7 @@ fn main() {
     writeln!(out, "closure {} {:?}", 1usize, Edition::E2024).unwrap();
     write!(out, "[{pos:>3}] u{:03} {kind:<6} {:<2} {:04}", 7u32, "é", -2i32).unwrap();
     writeln!(out).unwrap();
-    extra(&mut out);
+    guarded_extra(&mut out);
     let bad = [0xffu8];
     let err = core::str::from_utf8(&bad).err().unwrap();
     let mut text = String::new();

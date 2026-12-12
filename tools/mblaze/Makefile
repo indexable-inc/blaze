@@ -162,3 +162,54 @@ STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 stage1-debug-link:
 	timeout 300 $(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
 		runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
+
+STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
+STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
+STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli
+.PHONY: test-stage1-println $(STAGE1_CHECKS)
+test-stage1-println: test-stage1-hello test-stage1-front
+
+test-stage1-hello: pkg = hello_println
+test-stage1-front: pkg = front-smoke
+test-stage1-shim: pkg = blaze-fact-shim
+test-stage1-cli: pkg = blaze-cli
+
+# Each probe builds and runs a fresh binary under its real basename. Only
+# publish it after verification, even when a previous run left a valid file.
+$(STAGE1_CHECKS):
+	@set -eu; cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; \
+	mkdir -p "$$out"; \
+	work=$$(mktemp -d "$$out/$(pkg).XXXXXX"); \
+	trap 'rm -r "$$work"' EXIT; \
+	manifest=Cargo.toml; name=$(pkg); dest="$$out"; set --; \
+	case $(pkg) in \
+	    hello_println) \
+	        if test -f "$$out/Cargo.toml"; then \
+	            manifest="$$out/Cargo.toml"; \
+	        else \
+	            manifest="$$work/Cargo.toml"; \
+	            printf '%s\n' 'fn main() {' '    println!("hello from blaze stage1: {}", 2 + 2);' '}' > "$$work/hello_println.rs"; \
+	            printf '%s\n' '[workspace]' 'resolver = "3"' '' '[package]' 'name = "hello_println"' \
+	                'version = "0.1.0"' 'edition = "2024"' '' '[[bin]]' 'name = "hello_println"' 'path = "hello_println.rs"' > "$$manifest"; \
+	            printf '%s\n' 'version = 4' '' '[[package]]' 'name = "hello_println"' 'version = "0.1.0"' > "$$work/Cargo.lock"; \
+	        fi ;; \
+	    front-smoke) manifest=crates/blaze-bootstrap/tests/front/Cargo.toml ;; \
+	    blaze-cli) name=blaze; dest="$$out/stage2"; set -- --bin blaze ;; \
+	esac; \
+	bin="$$work/$$name"; \
+	timeout 900 "$(abspath $(STAGE1_BIN))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
+	kind=$$(file -b "$$bin"); \
+	case "$$kind" in 'Mach-O 64-bit executable arm64'*) ;; *) echo "$(pkg): $$kind" >&2; exit 1 ;; esac; \
+	unset BLAZE_FACT_SHIM_RUN; set --; expected=0; \
+	case $(pkg) in blaze-fact-shim) expected=127 ;; blaze-cli) set -- --version ;; esac; \
+	rc=0; timeout 10 "$$bin" "$$@" > "$$bin.stdout" 2> "$$bin.stderr" || rc=$$?; \
+	echo "$(pkg) exit=$$rc"; cat "$$bin.stdout"; cat "$$bin.stderr" >&2; \
+	test "$$rc" -eq "$$expected"; \
+	case $(pkg) in \
+	    hello_println) printf 'hello from blaze stage1: 4\n' | cmp - "$$bin.stdout" ;; \
+	    front-smoke) printf 'hello\nsum = 4\n' | cmp - "$$bin.stdout" ;; \
+	    blaze-fact-shim) test ! -s "$$bin.stdout"; rg -q 'no BLAZE_FACT_SHIM_RUN' "$$bin.stderr" ;; \
+	    blaze-cli) rg -q '^blaze .+' "$$bin.stdout" ;; \
+	esac; \
+	mkdir -p "$$dest"; mv "$$bin" "$$bin.stdout" "$$bin.stderr" "$$dest/"; \
+	wc -c "$$dest/$$name"; shasum -a 256 "$$dest/$$name"

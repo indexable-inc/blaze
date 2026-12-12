@@ -5,8 +5,44 @@ unsafe extern "C" {
     fn free(ptr: *mut ());
 }
 
+#[derive(Clone, Copy)]
+enum Lane {
+    Narrow,
+    Wide,
+}
+
+fn lanes(wide: bool) -> &'static [Lane] {
+    match wide {
+        true => &[Lane::Wide, Lane::Wide],
+        false => &[Lane::Narrow, Lane::Narrow],
+    }
+}
+
+fn sizes() -> &'static [usize; 2] {
+    &[8, 16]
+}
+
 fn main() {
+    let first = lanes(true);
+    let second = lanes(false);
+    assert!(matches!(first[1], Lane::Wide));
+    assert!(matches!(second[0], Lane::Narrow));
+    assert_eq!(sizes()[1], 16usize);
+    // Mutable borrows retain a fresh array on every evaluation.
+    for _ in 0..2 {
+        let scratch: &mut [usize] = &mut [0, 1];
+        assert_eq!(scratch[0], 0usize);
+        scratch[0] += 1;
+    }
     let bytes: &[u8] = b"abyz";
+    let [.., y, z] = bytes else { panic!("missing suffix") };
+    assert_eq!(*y, b'y');
+    assert_eq!(*z, b'z');
+    assert!(matches!(bytes, [b'a', .., b'z']));
+    assert!(!matches!(bytes, [.., b'a']));
+    let [first, .., last] = [1u8, 2u8, 3u8, 4u8];
+    assert_eq!(first, 1u8);
+    assert_eq!(last, 4u8);
     assert!(bytes.starts_with(PREFIX));
     assert!(bytes.ends_with(SUFFIX));
     assert!(!bytes.starts_with(SUFFIX));
@@ -19,6 +55,17 @@ fn main() {
     assert_eq!(remainder[0], b'a');
     let mut values: Vec<u8> = Vec::new();
     values.push(42u8);
+    // A slice place binds a copied index, while a borrowed slice binds a reference.
+    if let [only] = values[..] {
+        assert_eq!(bytes[only as usize - 40], b'y');
+    } else {
+        panic!("expected one index");
+    }
+    if let [only] = &values[..] {
+        assert_eq!(*only, 42u8);
+    } else {
+        panic!("expected one borrowed index");
+    }
     let boxed = values.into_boxed_slice();
     let raw = Box::into_raw(boxed);
     assert_eq!(unsafe { (*raw).len() }, 1usize);

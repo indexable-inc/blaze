@@ -153,7 +153,39 @@ fn check_local_enum() {
     assert!(inferred.value.unwrap() == 42u32);
 }
 
+#[repr(u8)]
+enum PathCode {
+    IntoIter = 1,
+    Next,
+    Other = 1 << 4,
+    Last,
+}
+
+impl PathCode {
+    fn discriminant(self) -> u16 {
+        self as u16
+    }
+}
+
+const LAST_CODE: u16 = PathCode::Last as u16;
+
+#[repr(i16)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SignedCode {
+    High = 100,
+    Low = -12,
+    Following,
+}
+
 fn check_discriminants() {
+    assert_eq!(PathCode::IntoIter as u16, 1u16);
+    assert_eq!(PathCode::Next as u16, 2u16);
+    assert_eq!(PathCode::Next.discriminant(), 2u16);
+    assert_eq!(PathCode::Other as u16, 16u16);
+    assert_eq!(LAST_CODE, 17u16);
+    assert_eq!(PathCode::Last as u16, LAST_CODE);
+    assert_eq!(SignedCode::Following as i64, -11i64);
+    assert!(SignedCode::Low < SignedCode::High);
     // Compare variant identities without assuming their numeric representation.
     let first = core::mem::discriminant(&Payload::First(3u32));
     let first_other = core::mem::discriminant(&Payload::First(97u32));

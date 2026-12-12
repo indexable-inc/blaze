@@ -7,7 +7,7 @@ use blaze_manifest::layout::Units;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::{AString, AVec, Alloc, Bump, Vec};
 use blaze_scope::units::{Member, Origin, UnitCrates, unit_crates};
-use blaze_toolchain::ToolchainView;
+use blaze_toolchain::{Role, ToolchainView};
 use blaze_toolchain::record::{self, CrateIn, TargetIn, UnitIn};
 use blaze_unit_graph::{Ask, Unit, UnitGraph, UnitId, UnitKind, implicit};
 use edition::{BlazeEdition, PackageEdition};
@@ -42,6 +42,27 @@ pub fn bootstrap_crates<'a>(
     for c in &mut result.crates[..result.toolchain] {
         if let Origin::Toolchain { krate, .. } = c.origin {
             let row = pinned.krate(krate);
+            // The shelf records the target default. Compile library sources
+            // with the binary's actual panic strategy (TargetSpec and Adts).
+            for (name, value) in c.cfg.iter_mut() {
+                if *name == "panic" && *value != Some("abort") {
+                    *value = Some("abort");
+                    let mut key = blaze_ids::Hasher::new("blaze-bootstrap panic abort 1");
+                    key.update(&c.key.0.0);
+                    key.update(triple.as_bytes());
+                    c.key = blaze_id::CrateItemKey(key.finish());
+                }
+            }
+            if row.role == Role::Std {
+                // library/std/build.rs emits this unconditionally. On the supported
+                // macOS and Linux targets it is the only build-script cfg; without
+                // it the embedded backtrace sources try to import std from itself.
+                c.cfg.push(("backtrace_in_libstd", None));
+                let mut key = blaze_ids::Hasher::new("blaze-bootstrap std backtrace_in_libstd 1");
+                key.update(&c.key.0.0);
+                key.update(triple.as_bytes());
+                c.key = blaze_id::CrateItemKey(key.finish());
+            }
             let edition = PackageEdition::of_manifest(row.edition).map_err(|err| {
                 BootstrapError::Toolchain(fmt_msg(
                     format_args!("crate `{}` edition `{}`: {err}", row.lib, row.edition),

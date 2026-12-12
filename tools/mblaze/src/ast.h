@@ -166,6 +166,8 @@ typedef struct MbVariantDecl {
     MbStr name;
     MbVariantKind kind;
     MbSpan span;
+    MbExpr *discriminant;
+    int64_t discriminant_value;
     MbType **tuple_tys;
     size_t tuple_count;
     MbFieldDecl *fields;
@@ -238,6 +240,11 @@ struct MbPat {
     MbType *resolved_pat_ty;
     MbStr resolved_c_name;
 };
+
+/* A nested pattern can itself contain `..` without being the rest element. */
+static inline bool mb_pat_is_slice_rest(const MbPat *pat) {
+    return pat->has_rest && (pat->kind == MB_PAT_WILDCARD || pat->kind == MB_PAT_IDENT);
+}
 
 typedef struct MbStmt MbStmt;
 
@@ -929,15 +936,15 @@ static inline bool mb_fmt_zero_pad(uint64_t placeholder) {
     return (placeholder & MB_FMT_ZERO_PAD) != 0u;
 }
 
-typedef struct MbHashImpl {
+typedef struct MbElementImpl {
     const MbType *ty;
     int32_t fn;
-    struct MbHashImpl *next;
-} MbHashImpl;
+    struct MbElementImpl *next;
+} MbElementImpl;
 
 typedef struct MbHashPlan {
     int32_t writes[MB_PRIM_NEVER + 1u];
-    MbHashImpl *impls;
+    MbElementImpl *impls;
 } MbHashPlan;
 
 struct MbExpr {
@@ -1061,6 +1068,7 @@ struct MbExpr {
     union {
         uint64_t *simd_swizzle; /* validated Self::INDEX for concat_swizzle */
         MbHashPlan *hash;
+        MbElementImpl *equality;
     } rt_indices;
     MbUsingArg *resolved_using_args;
     size_t resolved_using_arg_count;

@@ -87,6 +87,20 @@ fn text_into_bound(value: impl Into<TextLength>) -> TextLength {
 
 struct Total { sum: u32, count: usize }
 
+struct Last<T> { value: T }
+
+impl<T> Extend<T> for Last<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
+        for value in values.into_iter() { self.value = value; }
+    }
+}
+
+impl<'a, T: Copy + 'a> Extend<&'a T> for Last<T> {
+    fn extend<I: IntoIterator<Item = &'a T>>(&mut self, values: I) {
+        for value in values.into_iter() { self.value = *value; }
+    }
+}
+
 impl Extend<u32> for Total {
     fn extend<I: IntoIterator<Item = u32>>(&mut self, values: I) {
         for value in values {
@@ -202,6 +216,12 @@ fn main() -> i32 {
     total.extend(Counter { next: 8, end: 10 });
     extend_local(&mut total, core::iter::empty::<u32>());
     if total.sum != 33 || total.count != 5 { return 5; }
+    let mut last = Last { value: 0u32 };
+    let values: &[u32] = &[35u32, 36];
+    last.extend(values.first());
+    assert!(last.value == 35);
+    last.extend(Some(41u32));
+    assert!(last.value == 41);
 
     // 3. str::parse must dispatch on the requested FromStr implementation.
     let signed: i32 = "-27".parse().unwrap();
