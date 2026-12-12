@@ -234,8 +234,29 @@ stdout contains exactly two lines, `hello` and `sum = 4`.
 ```sh
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-blaze-bootstrap
 make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-front-smoke
-make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated gate-d
+log=$(mktemp /tmp/blaze-stage-out/gate-d.XXXXXX) &&
+    printf 'Gate D log %s\n' "$log" &&
+    make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated gate-d >"$log" 2>&1
 ```
+
+Direct redirection keeps Make’s exit status and captures both streams. Follow
+the printed path with `tail -f` in another shell. Every 65,536 instances and
+at the end of a large walk, Stage-1 reports `processed/queued`. The denominator
+includes completed work and grows as new callees appear. Equal counts mean
+the walk finished. Native emission and linking still have to succeed.
+
+`items` counts distinct definitions. The five largest `name[ItemKey]=count`
+entries include pending specializations. Many instances can share one checked
+body. A `reachability limit` error gives both the number of same-item ancestors
+on the discovery path and the total distinct instance count. Check which limit
+tripped before investigating recursive type growth or broad fan-out.
+`inconsistent reachability index` means a queued instance failed the lookup
+check against its interned arguments or structural key.
+
+For a consteval `Missing` error, look for the `body` and `missing` lines.
+They identify the evaluating body (when known) and the requested item by
+hex key, with names and source anchors when available. `unindexed` means
+the bootstrap item index has no entry for that key.
 
 Stage-0 lists the 50 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
 refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.

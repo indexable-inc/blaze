@@ -93,6 +93,14 @@ impl<'a> OwnedLits<'a> {
     }
 }
 
+/// Generic facts share the owner's portable type table. Each ground argument
+/// list selects one split, including both its layout and its three functions.
+pub(crate) struct Coroutine<'a> {
+    pub env: PTy,
+    pub output: PTy,
+    pub instances: Map<AVec<'a, PTy>, blaze_build::BuiltCoroutine<Alloc<'a>>, FixedState, Alloc<'a>>,
+}
+
 /// Cached lowered + type-checked body for a single `ItemKey` (function, method, `const`, `static`,
 /// or anonymous constant). Checked once and shared across monomorphization, closure facts,
 /// opaque-type hidden facts, and `blaze-consteval`.
@@ -105,9 +113,11 @@ pub struct CheckedBodyEntry<'a> {
     pub checked: Checked<'a>,
     pub lits: OwnedLits<'a>,
     /// Precomputed `blaze-build` closure facts `(kind, sig, env)` per closure ordinal in
-    /// `closure_tys`, built via `blaze_build::layout::closure_facts`.
+    /// `capture_tys`, built via `blaze_build::layout::closure_facts`.
     pub build_closures: AVec<'a, Option<(FnTrait, PTy, PTy)>>,
-    pub closure_tys: PortableTys<'a>,
+    // Async closures use CLOSURE_BASE + closure ordinal, disjoint from async blocks.
+    pub(crate) coroutines: Map<u32, Coroutine<'a>, FixedState, Alloc<'a>>,
+    pub capture_tys: PortableTys<'a>,
 }
 
 impl<'a> CheckedBodyEntry<'a> {
@@ -119,7 +129,7 @@ impl<'a> CheckedBodyEntry<'a> {
         checked: Checked<'a>,
         generics: u32,
         alloc: Alloc<'a>,
-    ) -> Self {
+    ) -> Result<Self, blaze_build::BuildError> {
         let mut h = Hasher::new("blaze-bootstrap body text 1");
         h.update(text.as_bytes());
         let hash = h.finish();
@@ -127,9 +137,9 @@ impl<'a> CheckedBodyEntry<'a> {
 
         let closure_count = checked.closures.len();
         let mut build_closures = AVec::with_capacity_in(closure_count, alloc);
-        let mut closure_tys = PortableTys::new_in(alloc);
+        let mut capture_tys = PortableTys::new_in(alloc);
+        let bv = tc_body.view(body_tys.view());
         if closure_count > 0 {
-            let bv = tc_body.view(body_tys.view());
             for ord in 0..closure_count {
                 let ord_u32 = u32::try_from(ord).unwrap_or(u32::MAX);
                 let facts = closure_facts(
@@ -137,7 +147,7 @@ impl<'a> CheckedBodyEntry<'a> {
                     &checked,
                     ord_u32,
                     generics,
-                    &mut closure_tys,
+                    &mut capture_tys,
                     alloc,
                 )
                 .ok();
@@ -145,7 +155,18 @@ impl<'a> CheckedBodyEntry<'a> {
             }
         }
 
-        Self {
+        let mut coroutines = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        for (ordinal, _) in blaze_build::coroutines_in(&bv) {
+            let (env, output) = blaze_build::coroutine_facts(
+                &bv, &checked, ordinal, generics, &mut capture_tys, alloc,
+            )?;
+            coroutines.insert(ordinal, Coroutine {
+                env, output,
+                instances: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            });
+        }
+
+        Ok(Self {
             text,
             hash,
             zir,
@@ -154,8 +175,9 @@ impl<'a> CheckedBodyEntry<'a> {
             checked,
             lits,
             build_closures,
-            closure_tys,
-        }
+            coroutines,
+            capture_tys,
+        })
     }
 
     pub fn body_view(&self) -> BodyView<'_> {
@@ -165,7 +187,7 @@ impl<'a> CheckedBodyEntry<'a> {
     pub fn build_closure_facts(&self, ordinal: u32) -> Option<BuildClosureFacts<'_>> {
         let (kind, sig, env) = self.build_closures.get(ordinal as usize).copied().flatten()?;
         Some(BuildClosureFacts {
-            types: self.closure_tys.view(),
+            types: self.capture_tys.view(),
             kind,
             sig,
             env,

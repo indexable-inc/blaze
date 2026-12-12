@@ -14,7 +14,7 @@ use core::alloc::Allocator;
 
 use blaze_ids::{ContentId, Hasher};
 use blaze_own::{Alloc, Vec};
-use blaze_typeck::{BodyView, ItemKey, List, PNode, PTy, PTys, PortableTys};
+use blaze_typeck::{BodyView, ItemKey, List, Name, PNode, PTy, PTys, PortableTys, StableHasher};
 
 use crate::{Adts, BuildError, FnTrait};
 use crate::layout::LayoutFacts;
@@ -723,6 +723,103 @@ pub fn witness_body_key_args(
         return Err(BuildError::Malformed { what: "witness body args malformed" });
     };
     ground.intern_list(&[marker, owner_ty, bounds_ty]).map_err(full)
+}
+
+const MAX_RPITIT_NODES: usize = 1 << 16;
+
+/// The synthetic associated type's name for the trait fn's opaque `opaque`.
+pub fn rpitit_name(opaque: ItemKey) -> Name {
+    let mut h = StableHasher::new("blaze front2 rpitit: a required trait fn's impl Trait as an associated type");
+    h.u128(opaque.0);
+    Name(h.finish())
+}
+
+/// Append each distinct opaque's key, type and arguments in return type order.
+/// Opaque arguments identify the opaque. Its bounds have no position in the return type.
+/// Callers select the opaques owned by the method whose signature they are reading.
+pub fn rpitit_opaques(
+    types: PTys<'_>,
+    output: PTy,
+    out: &mut Vec<(ItemKey, PTy, List), Alloc<'_>>,
+    scratch: Alloc<'_>,
+) -> Result<(), &'static str> {
+    const PAST: &str = "its return type names a type past the heads' type table";
+    let mut work: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
+    work.push(output);
+    let mut seen = 0usize;
+    while let Some(t) = work.pop() {
+        seen += 1;
+        if seen > MAX_RPITIT_NODES {
+            return Err("its return type has more type nodes than one walk visits (rule 18)");
+        }
+        let node = types.node(t).map_err(|_| PAST)?;
+        if let PNode::Opaque(k, args) = node {
+            if !out.iter().any(|&(o, _, _)| o == k) {
+                out.push((k, t, args));
+            }
+            continue;
+        }
+        let at = work.len();
+        types.children_of(node, &mut work).map_err(|_| PAST)?;
+        // Children in declaration order: the walk takes the first child first.
+        work[at..].reverse();
+    }
+    Ok(())
+}
+
+/// Find the type in the impl method's return `imp` that corresponds to opaque `o` in
+/// the trait method's return `tr`. Descend only through matching constructors and arities.
+/// The result belongs to `iv` and still uses the impl method's generic parameters.
+/// Both synthetic associated types and instance layout use this correspondence.
+pub fn rpitit_place(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, alloc: Alloc<'_>) -> Result<PTy, &'static str> {
+    const PAST: &str = "its return type or its trait fn's names a type past the heads' type table";
+    let mut work: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
+    let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    let mut b: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
+    work.push((tr, imp));
+    let mut seen = 0usize;
+    while let Some((t, i)) = work.pop() {
+        seen += 1;
+        if seen > MAX_RPITIT_NODES {
+            return Err("its return type has more type nodes than one walk visits (rule 18)");
+        }
+        let (nt, ni) = (tv.node(t).map_err(|_| PAST)?, iv.node(i).map_err(|_| PAST)?);
+        match nt {
+            PNode::Opaque(k, _) if k == o => return Ok(i),
+            PNode::Opaque(..) => continue,
+            _ if !same_head(nt, ni) => continue,
+            _ => {}
+        }
+        a.clear();
+        b.clear();
+        tv.children_of(nt, &mut a).map_err(|_| PAST)?;
+        iv.children_of(ni, &mut b).map_err(|_| PAST)?;
+        if a.len() != b.len() {
+            continue;
+        }
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            work.push((x, y));
+        }
+    }
+    Err("its return type is not its trait fn's around the place of the trait fn's `impl Trait` (another type is written there), so the value it gives that `impl Trait` is not read")
+}
+
+/// Whether two type nodes have one constructor (their children aside): the walk of
+/// [`rpitit_place`] goes on below them.
+fn same_head(a: PNode, b: PNode) -> bool {
+    use PNode as N;
+    match (a, b) {
+        (N::Tuple(x), N::Tuple(y)) | (N::Union(x), N::Union(y)) | (N::Dynamic(x), N::Dynamic(y)) => x.len == y.len,
+        (N::Record(s1, x), N::Record(s2, y)) => s1 == s2 && x.len == y.len,
+        (N::Ref(m, _), N::Ref(n, _)) | (N::Ptr(m, _), N::Ptr(n, _)) => m == n,
+        (N::Array(..), N::Array(..)) | (N::Slice(_), N::Slice(_)) => true,
+        (N::Adt(k, _), N::Adt(j, _)) | (N::FnDef(k, _), N::FnDef(j, _)) | (N::ExTrait(k, _), N::ExTrait(j, _)) | (N::Foreign(k), N::Foreign(j)) => k == j,
+        (N::FnPtr(_, h), N::FnPtr(_, g)) => h == g,
+        (N::Alias { trait_: t, name: n, .. }, N::Alias { trait_: u, name: m, .. }) | (N::ExProj { trait_: t, name: n, .. }, N::ExProj { trait_: u, name: m, .. }) => {
+            t == u && n == m
+        }
+        _ => false,
+    }
 }
 
 /// The one function every type lowered at an instance passes through (signatures, locals,
