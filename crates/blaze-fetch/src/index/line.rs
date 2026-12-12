@@ -611,21 +611,7 @@ impl<'a> Line<'_, '_, 'a> {
 
 /// 64 hex digits as 32 bytes.
 fn hex32(text: &Str<'_>) -> Option<[u8; 32]> {
-    let digits = text.as_plain()?.as_bytes();
-    if digits.len() != 64 {
-        return None;
-    }
-    let nibble = |d: u8| match d {
-        b'0'..=b'9' => Some(d - b'0'),
-        b'a'..=b'f' => Some(d - b'a' + 10),
-        b'A'..=b'F' => Some(d - b'A' + 10),
-        _ => None,
-    };
-    let mut out = [0; 32];
-    for (at, pair) in digits.chunks_exact(2).enumerate() {
-        out[at] = nibble(pair[0])? << 4 | nibble(pair[1])?;
-    }
-    Some(out)
+    blaze_hex::decode_array::<32>(text.as_plain()?.as_bytes()).ok()
 }
 
 /// Whether `text` is a time as cargo's `parse_pubtime` takes one: `%Y-%m-%dT%H:%M:%SZ`, padded,

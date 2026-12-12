@@ -160,17 +160,6 @@ fn set_at<T>(slice: &mut [T], idx: usize, val: T) {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn int_cond_word(c: IntCond) -> u32 {
     IntCond::ALL
         .iter()
@@ -824,7 +813,7 @@ fn defunc_one<A: Allocator + Copy>(
         // Emit `K` direct `Op::Call` arms (`arm_0 .. arm_{K-1}`)!
         for &callee in &cands {
             func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let call_extra = u32_of(func.extra.len());
             func.extra.push(callee.0);
             func.extra.push(site.sig.0);
@@ -848,7 +837,7 @@ fn defunc_one<A: Allocator + Copy>(
         match site.default_policy {
             ClosedDefault::Trap => {
                 func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Cold));
+                func.block_kinds.push(BlockKind::Cold.to_byte());
                 push_inst(
                     &mut func,
                     Op::Trap,
@@ -860,7 +849,7 @@ fn defunc_one<A: Allocator + Copy>(
             }
             ClosedDefault::ColdIndirectFallback => {
                 func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Cold));
+                func.block_kinds.push(BlockKind::Cold.to_byte());
                 let slow_extra = u32_of(func.extra.len());
                 push_emit_val(&mut func, fp_emit, &mut fixups);
                 func.extra.push(site.sig.0);
@@ -891,7 +880,7 @@ fn defunc_one<A: Allocator + Copy>(
 
         // Emit `merge_blk`: receives the call result via `Op::Param` and runs the rest of `split_b`.
         func.block_starts.push(u32_of(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         if ret_ty != Ty::NONE {
             let merged_val = push_inst(&mut func, Op::Param, Flags::NONE, ret_ty, 0, loc);
             set_at(&mut val_map, ci, merged_val);

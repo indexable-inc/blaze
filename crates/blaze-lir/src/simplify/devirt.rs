@@ -379,17 +379,6 @@ fn u32_of(v: usize) -> u32 {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn int_cond_word(c: IntCond) -> u32 {
     IntCond::ALL.iter().position(|&x| x == c).and_then(|i| u32::try_from(i).ok()).unwrap_or(0)
 }
@@ -567,7 +556,7 @@ fn devirt_one<A: Allocator + Copy>(
 
             // Fast block 1: direct `Op::Call(callee1, sig, args...)` -> ready for immediate inlining!
             func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let fast_call_at = u32_of(func.extra.len());
             func.extra.push(target.callee.0);
             func.extra.push(sig_id.0);
@@ -589,7 +578,7 @@ fn devirt_one<A: Allocator + Copy>(
             // Optional bimorphic second target (`dyn Trait` 2-target inline cache)!
             if let Some((callee2, _)) = secondary {
                 func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let (lhs2, exp2) = if let (Some(vt_ref2), Some(vt_emit)) = (vt2_guard, vtable_base_emit) {
                     let exp = push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt_ref2.0, loc);
                     (vt_emit, exp)
@@ -611,7 +600,7 @@ fn devirt_one<A: Allocator + Copy>(
                 push(&mut func, Op::Br, Flags::EXPECT_TRUE, Ty::NONE, br2_at, loc);
 
                 func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let fast2_call_at = u32_of(func.extra.len());
                 func.extra.push(callee2.0);
                 func.extra.push(sig_id.0);
@@ -633,7 +622,7 @@ fn devirt_one<A: Allocator + Copy>(
 
             // Slow block: cold `Op::CallIndirect` fallback (automatically sunk out of hot loops!).
             func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let slow_call_at = u32_of(func.extra.len());
             push_emit_val(&mut func, fp_emit, &mut fixups);
             func.extra.push(sig_id.0);
@@ -654,7 +643,7 @@ fn devirt_one<A: Allocator + Copy>(
 
             // Merge block: receives `call` result via block param and runs remaining instructions of `split_b`.
             func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             if ret_ty != Ty::NONE {
                 let merged = push(&mut func, Op::Param, Flags::NONE, ret_ty, 0, loc);
                 set_at(&mut val_map, ci, merged);

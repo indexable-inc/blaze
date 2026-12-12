@@ -188,17 +188,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-const fn block_kind_byte(kind: BlockKind) -> u8 {
-    match kind {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 const fn int_cond_word(c: IntCond) -> u32 {
     match c {
         IntCond::Eq => 0,
@@ -212,21 +201,6 @@ const fn int_cond_word(c: IntCond) -> u32 {
         IntCond::Sgt => 8,
         IntCond::Sge => 9,
     }
-}
-
-#[inline]
-fn conv_byte(c: Conv) -> u8 {
-    Conv::ALL.iter().position(|&x| x == c).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn ext_byte(e: Ext) -> u8 {
-    Ext::ALL.iter().position(|&x| x == e).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn param_kind_byte(k: ParamKind) -> u8 {
-    ParamKind::ALL.iter().position(|&x| x == k).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
 }
 
 #[inline]
@@ -407,7 +381,7 @@ fn push_br<A: Allocator>(
 fn begin_block<A: Allocator>(func: &mut Func<A>, kind: BlockKind) -> u32 {
     let id = to_u32(func.block_starts.len());
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(kind));
+    func.block_kinds.push(kind.to_byte());
     id
 }
 
@@ -443,9 +417,9 @@ fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
         }
     }
 
-    let c_conv = conv_byte(Conv::C);
-    let no_ext = ext_byte(Ext::None);
-    let val_kind = param_kind_byte(ParamKind::Value);
+    let c_conv = Conv::C.to_byte();
+    let no_ext = Ext::None.to_byte();
+    let val_kind = ParamKind::Value.to_byte();
 
     let existing_sig = func.sigs.iter().enumerate().find_map(|(r, s)| {
         (s.conv == c_conv

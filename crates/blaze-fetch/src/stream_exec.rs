@@ -42,6 +42,7 @@ use core::cmp::Ordering;
 use blaze_own::{BrandedAlloc, DropWith, FixedString, LinearGuard, UnmanagedVec};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
+use crate::digest::ct_eq_32;
 pub use crate::p2p_swarm::{
     BanReason, ChunkSource, PeerId, PeerState, PeerStats, SwarmPeerScheduler, SwarmPlant,
     SwarmStartOutcome,
@@ -398,17 +399,7 @@ impl PgoSpinePlanner {
 
             let mut best_rank: Option<u32> = None;
             let mut best_hot = 0u64;
-            let mut lo = 0usize;
-            let mut hi = prof_slice.len();
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if prof_slice[mid].slot_id < sp.slot_id {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            let mut idx = lo;
+            let mut idx = prof_slice.partition_point(|prof| prof.slot_id < sp.slot_id);
             while idx < prof_slice.len() && prof_slice[idx].slot_id == sp.slot_id {
                 let prof = prof_slice[idx];
                 if let Some(rank) = prof.startup_rank {
@@ -1001,18 +992,6 @@ pub enum StreamExecPlant {
     DownloadSiblingMonorepoPackages,
     /// `verify_stream_header` ignores missing/failed GitHub Actions OIDC SLSA attestation.
     SkipHeaderAttestationCheck,
-}
-
-/// Constant-time 32-byte digest comparison.
-#[inline]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
 }
 
 #[inline]
@@ -1715,31 +1694,13 @@ fn pack_stream_bundle_ordered<'id, A: Allocator>(
             .ok_or(StreamExecError::AllocFailure)?;
 
         let mut startup_order = u32::MAX;
-        let mut lo = 0usize;
-        let mut hi = startup_slice.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if startup_slice[mid].0 < sp.slot_id {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
+        let lo = startup_slice.partition_point(|entry| entry.0 < sp.slot_id);
         if lo < startup_slice.len() && startup_slice[lo].0 == sp.slot_id {
             startup_order = startup_slice[lo].1;
         }
 
         let mut pgo_weight = 0u64;
-        let mut wlo = 0usize;
-        let mut whi = weight_slice.len();
-        while wlo < whi {
-            let mid = wlo + (whi - wlo) / 2;
-            if weight_slice[mid].slot_id < sp.slot_id {
-                wlo = mid + 1;
-            } else {
-                whi = mid;
-            }
-        }
+        let wlo = weight_slice.partition_point(|entry| entry.slot_id < sp.slot_id);
         if wlo < weight_slice.len() && weight_slice[wlo].slot_id == sp.slot_id {
             pgo_weight = weight_slice[wlo].weight;
         }
@@ -2047,6 +2008,10 @@ impl<'id> MonorepoIndex<'id> {
         self.entries.as_slice()
     }
 
+    fn search(&self, key: &StreamBinaryKey) -> Result<usize, usize> {
+        self.entries().binary_search_by(|entry| entry.key.cmp_key(key))
+    }
+
     /// Registers one `(package, bin, target) -> StreamBinaryRef` entry, refusing duplicates.
     pub fn register<A: Allocator>(
         &mut self,
@@ -2060,17 +2025,13 @@ impl<'id> MonorepoIndex<'id> {
             return Err(StreamExecError::TooManyMonorepoBinaries { max: MAX_MONOREPO_BINARIES });
         }
         let key = StreamBinaryKey::try_new(package, bin, target)?;
-        for existing in self.entries.as_slice() {
-            if existing.key.cmp_key(&key) == Ordering::Equal {
-                return Err(StreamExecError::DuplicateMonorepoBinary);
-            }
-        }
+        let Err(at) = self.search(&key) else {
+            return Err(StreamExecError::DuplicateMonorepoBinary);
+        };
         self.entries
             .try_push(alloc, PlannedBinaryFetch { key, binary })
             .map_err(|_| StreamExecError::AllocFailure)?;
-        self.entries
-            .as_mut_slice()
-            .sort_unstable_by(|a, b| a.key.cmp_key(&b.key));
+        self.entries.as_mut_slice()[at..].rotate_right(1);
         Ok(())
     }
 
@@ -2082,18 +2043,8 @@ impl<'id> MonorepoIndex<'id> {
         target: &str,
     ) -> Result<StreamBinaryRef, StreamExecError> {
         let key = StreamBinaryKey::try_new(package, bin, target)?;
-        let slice = self.entries.as_slice();
-        let mut lo = 0usize;
-        let mut hi = slice.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match slice[mid].key.cmp_key(&key) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(slice[mid].binary),
-            }
-        }
-        Err(StreamExecError::MonorepoBinaryNotFound)
+        let at = self.search(&key).map_err(|_| StreamExecError::MonorepoBinaryNotFound)?;
+        Ok(self.entries()[at].binary)
     }
 
     /// Plans the network fetch for running `(package, bin, target)`: strictly isolated to that
@@ -2129,18 +2080,18 @@ impl<'id> MonorepoIndex<'id> {
         alloc: &BrandedAlloc<'out, A>,
     ) -> Result<MonorepoFetchPlan<'out>, StreamExecError> {
         let key = StreamBinaryKey::try_new(package, bin, target)?;
-        let target_ref = self.resolve(package, bin, target)?;
+        let at = self.search(&key).map_err(|_| StreamExecError::MonorepoBinaryNotFound)?;
         let mut targets = LinearGuard::new(
             UnmanagedVec::try_with_capacity_in(alloc, 1)
                 .map_err(|_| StreamExecError::AllocFailure)?,
             move |v: UnmanagedVec<'out, PlannedBinaryFetch>| v.free(alloc),
         );
         targets
-            .try_push(alloc, PlannedBinaryFetch { key, binary: target_ref })
+            .try_push(alloc, self.entries()[at])
             .map_err(|_| StreamExecError::AllocFailure)?;
         if plant == StreamExecPlant::DownloadSiblingMonorepoPackages {
-            for entry in self.entries.as_slice() {
-                if entry.key.cmp_key(&key) != Ordering::Equal {
+            for (index, entry) in self.entries().iter().enumerate() {
+                if index != at {
                     targets
                         .try_push(alloc, *entry)
                         .map_err(|_| StreamExecError::AllocFailure)?;
@@ -2257,17 +2208,8 @@ impl<'id> VerifiedStreamHeader<'id> {
     /// Binary-searches `slot_id` in `O(log N)` returning its owning `chunk_id`.
     pub fn chunk_for_slot(&self, slot_id: u32) -> Option<u32> {
         let slice = self.slots.as_slice();
-        let mut lo = 0usize;
-        let mut hi = slice.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            match slice[mid].slot_id.cmp(&slot_id) {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Some(slice[mid].chunk_id),
-            }
-        }
-        None
+        let at = slice.binary_search_by(|entry| entry.slot_id.cmp(&slot_id)).ok()?;
+        Some(slice[at].chunk_id)
     }
 
     /// Returns the slice of all lazy `slot_id`s belonging to `chunk_id` in `O(1)` without allocating.

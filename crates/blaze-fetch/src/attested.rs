@@ -33,7 +33,7 @@
 use blaze_own::{FixedString, Full};
 use blaze_text::{DebugForm, Put, Show, Writes};
 
-use crate::digest::{Algo, Blake3, Hashed};
+use crate::digest::{self, Algo, Blake3, Hashed, ct_eq_32};
 
 /// Exact GitHub Actions OIDC issuer required for keyless SLSA build provenance attestations.
 pub const GITHUB_OIDC_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -735,15 +735,15 @@ impl Show for AttestationError {
             }
             AttestationError::Sha256DigestMismatch { expected, actual } => {
                 out.str("SHA-256 subject digest mismatch: expected ")
-                    .str(hex32(&expected).as_str())
+                    .str(digest::hex_inline::<64>(&expected).as_str())
                     .str(", got ")
-                    .str(hex32(&actual).as_str());
+                    .str(digest::hex_inline::<64>(&actual).as_str());
             }
             AttestationError::PredicateDigestMismatch { expected, actual } => {
                 out.str("SLSA predicate digest mismatch: expected ")
-                    .str(hex32(&expected).as_str())
+                    .str(digest::hex_inline::<64>(&expected).as_str())
                     .str(", got ")
-                    .str(hex32(&actual).as_str());
+                    .str(digest::hex_inline::<64>(&actual).as_str());
             }
         }
     }
@@ -1651,26 +1651,6 @@ fn push_trunc<const N: usize>(out: &mut FixedString<N>, text: &str) {
     match out.try_push_str(text) {
         Ok(()) | Err(Full { value: _, cap: _ }) => {}
     }
-}
-
-fn hex32(bytes: &[u8; 32]) -> FixedString<64> {
-    let mut buf = [0u8; 64];
-    let mut out = FixedString::<64>::new();
-    if let Ok(text) = blaze_hex::encode_into(bytes, &mut buf) {
-        push_trunc(&mut out, text);
-    }
-    out
-}
-
-/// Constant-time equality over 32-byte cryptographic digests.
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
 }
 
 fn is_safe_bin_name(name: &str) -> bool {

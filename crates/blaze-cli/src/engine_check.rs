@@ -8708,12 +8708,6 @@ fn checking<'f, 's: 'f>(
             crate::engine_answer::insert_changed_reader_bloom(&mut kept_answer.answer, stored.as_ref(), cell, reader, bloom)
                 .map_err(crate::engine_answer::page_error)?;
         }
-        if let Some(names) = names.as_mut() {
-            for &(cell, reader, bloom) in names.reader_blooms() {
-                crate::engine_answer::insert_changed_reader_bloom(&mut kept_answer.answer, stored.as_ref(), cell, reader, bloom)
-                    .map_err(crate::engine_answer::page_error)?;
-            }
-        }
         for &(cell, reader, bloom) in heads.reader_blooms() {
             crate::engine_answer::insert_changed_reader_bloom(&mut kept_answer.answer, stored.as_ref(), cell, reader, bloom)
                 .map_err(crate::engine_answer::page_error)?;

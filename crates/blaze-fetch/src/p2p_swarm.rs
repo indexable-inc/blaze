@@ -44,6 +44,7 @@ use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, LinearGuard, Unmanag
 use blaze_text::{DebugForm, Put, Show, Writes};
 
 use crate::delta_sync::{DeltaSyncError, DeltaSyncLimits, RecordTrust, verify_record_for_cas};
+use crate::digest::ct_eq_32;
 use crate::remote_cas::{BloomBlock, BloomHaveIndex, RecordNamespace, bloom_blocks_might_have};
 use crate::stream_exec::{
     ChunkDesc, ChunkPriority, ChunkState, FaultResolution, LaunchMode, MAX_URL_BYTES, MerkleProof,
@@ -1829,17 +1830,6 @@ impl<'a, 'id, A: Allocator> DropWith<&'a BrandedAlloc<'id, A>> for SwarmPeerSche
     fn drop_with(self, cx: &'a BrandedAlloc<'id, A>) {
         self.free(cx);
     }
-}
-
-#[inline]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
 }
 
 pub(crate) fn security_failure_for(

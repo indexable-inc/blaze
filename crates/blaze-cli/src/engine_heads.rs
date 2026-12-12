@@ -896,7 +896,6 @@ impl HeadsStage {
 
     /// Deduplicated, bitwise-OR-unioned `(CellId, reader, ModBloom)` triples collected from
     /// entered `Signature` tasks (hook for `engine_check.rs` -> `Answer::insert_reader_bloom`).
-    #[allow(dead_code, reason = "hook for `engine_check.rs` reader bloom wiring")]
     pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
         crate::engine_scope_reads::union_reader_blooms(&mut self.reader_blooms);
         self.reader_blooms.as_slice()
@@ -923,7 +922,6 @@ impl HeadsStage {
 
     /// Writes a human-readable label for a `Kind::Signature` task (`entry_name`, e.g. `foo::Bar`),
     /// returning `true` when known (mirrors `BodiesStage::task_label` for `engine_check.rs`).
-    #[allow(dead_code, reason = "hook for `engine_check.rs` task label printer")]
     pub(crate) fn task_label(&self, name: Name, into: &mut dyn core::fmt::Write) -> bool {
         self.task_labels
             .binary_search_by_key(&name, |(n, _)| *n)

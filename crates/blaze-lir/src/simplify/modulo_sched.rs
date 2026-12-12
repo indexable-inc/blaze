@@ -195,17 +195,6 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let ty = Ty(at(view.tys, inst));
     if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
@@ -1457,7 +1446,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             // 1. Optional `guard` (`HeaderBody` only): skips loop completely when `n == 0`.
             if has_guard {
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let has_any = push_icmp_emit(&mut func, plan.cmp_cond, iv_init_emit, bound_emit, &mut fixups);
                 let mut g_exit_args =
                     Vec::with_capacity_in(plan.exit_args.len() + plan.promoted_header_params.len(), alloc);
@@ -1479,7 +1468,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             // 2. `prologue`: executes Stage 0 for iteration `0` (`val_0 = load(ptr_0)`),
             //    then branches to `kernel` (if `>= 2` iterations) or `epilogue` (`n == 1`).
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut pro_map = copy_u32_vec(&val_map, alloc);
             let mut pro_aliases = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -1527,7 +1516,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             //    BOTTOM OF BLOCK: Stage 1 for iteration `i` using prefetched `loaded` (`val_i`).
             //    Stops while `i + 1` is still in bounds so `ptr[n]` is NEVER loaded!
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut k_params = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
@@ -1600,7 +1589,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             // 4. `epilogue`: finishes Stage 1 for the final iteration `n - 1` using the last
             //    already-loaded value(s) — zero extra loads!
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut e_params = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },

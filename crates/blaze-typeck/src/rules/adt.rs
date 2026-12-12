@@ -295,7 +295,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     Def::TyParam(i) => Some(AssocPrefix::Param(i)),
                     Def::SelfTy => Some(AssocPrefix::ImplSelf),
                     Def::Adt(k) if by_self && self.assoc_route_for_adt(k, segs[c].name)? => Some(AssocPrefix::ImplSelf),
-                    _ => None,
+                    Def::Fn(_)
+                    | Def::Const(_)
+                    | Def::Static(_, _)
+                    | Def::Ctor { .. }
+                    | Def::Adt(_)
+                    | Def::Trait(_)
+                    | Def::Prim(_)
+                    | Def::Alias(_) => None,
                 };
                 if let Some(prefix) = prefix {
                     return self.assoc_struct_path(at, prefix, segs[c], last);
@@ -306,7 +313,14 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             Ok(r) if r.consumed as usize == segs.len() => match r.def {
                 Def::Adt(k) => (k, None, r.def),
                 Def::Ctor { adt, variant, .. } => (adt, Some(variant), r.def),
-                _ => {
+                Def::Fn(_)
+                | Def::Const(_)
+                | Def::Static(_, _)
+                | Def::Trait(_)
+                | Def::TyParam(_)
+                | Def::Prim(_)
+                | Def::SelfTy
+                | Def::Alias(_) => {
                     self.diag(DiagCode::NotAStruct, at, About::path(last));
                     return Ok(None);
                 }

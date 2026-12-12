@@ -211,14 +211,6 @@ fn closing(tokens: &[Sig], open: usize) -> Option<usize> {
     None
 }
 
-/// Whether `text` is `digest` in lowercase hex.
-fn hex_is(text: &str, digest: &[u8; 32]) -> bool {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let text = text.as_bytes();
-    text.len() == 64
-        && digest.iter().enumerate().all(|(i, b)| text[2 * i] == HEX[usize::from(b >> 4)] && text[2 * i + 1] == HEX[usize::from(b & 15)])
-}
-
 impl<A: Allocator + Clone> Row<A> {
     /// Whether the row names this crate version.
     pub fn applies<B: Allocator>(&self, name: &str, version: &Version<B>) -> bool {
@@ -362,7 +354,9 @@ impl<A: Allocator + Clone> Row<A> {
                 let mut hasher = blaze_sha256::Sha256::new();
                 hasher.update(bytes);
                 let found = hasher.finish();
-                let pinned = self.digests.iter().any(|pin| pin.version.as_str() == version && pin.file.as_str() == file && hex_is(&pin.sha256, &found));
+                let pinned = self.digests.iter().any(|pin| {
+                    pin.version.as_str() == version && pin.file.as_str() == file && blaze_hex::is_encoding(&pin.sha256, &found)
+                });
                 if !pinned {
                     return Err(Refused::Changed { name, version, file, decision, found });
                 }

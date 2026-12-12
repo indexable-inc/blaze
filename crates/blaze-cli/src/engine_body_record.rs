@@ -170,7 +170,6 @@ pub(crate) fn typed_key(bytes: &[u8]) -> Key {
 /// Encodes a body's raw `Checked` record bytes through the selective `BZR1` fast-Zstd envelope
 /// (`>= 4 KiB` and `< 85%` of raw size -> compressed; small/incompressible -> raw zero-copy) and
 /// computes its content key [`typed_key`]. Deterministic across runs (rule 25).
-#[allow(dead_code, reason = "called by Bodies stage workers to compress large TypedBody puts")]
 pub(crate) fn prepare_typed_in<'a, A: Allocator + Copy>(
     raw: &'a [u8],
     alloc: A,

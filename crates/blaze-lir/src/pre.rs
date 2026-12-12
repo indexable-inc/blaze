@@ -167,17 +167,6 @@ fn set_at<T>(slice: &mut [T], idx: usize, val: T) {
     }
 }
 
-#[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
 /// Returns whether `op` is strictly pure, deterministic, non-trapping, and safe for LCM motion
 /// when carrying `Flags::NONE`.
 ///
@@ -1826,7 +1815,7 @@ fn pre_round<A: Allocator + Copy>(
         let loc = at(view.locs, src_term, 0);
 
         func.block_starts.push(u32_of(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
 
         // Emit all expressions inserted along this critical edge!
         for (ai, &e) in active_exprs.iter().enumerate() {

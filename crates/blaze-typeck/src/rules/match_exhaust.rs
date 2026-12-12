@@ -671,7 +671,15 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     fn pat_ctor_def(&self, p: PatId) -> Option<(ItemKey, u32)> {
         self.defs.iter().rev().find(|&&(at, _)| at == At::Pat(p)).and_then(|&(_, d)| match d {
             Def::Ctor { adt, variant, .. } => Some((adt, variant)),
-            _ => None,
+            Def::Fn(_)
+            | Def::Const(_)
+            | Def::Static(_, _)
+            | Def::Adt(_)
+            | Def::Trait(_)
+            | Def::TyParam(_)
+            | Def::Prim(_)
+            | Def::SelfTy
+            | Def::Alias(_) => None,
         })
     }
 
@@ -1525,19 +1533,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
                     let mut sub: Vec<Vec<Cell, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(norm.len(), self.alloc);
                     for r in norm {
+                        let Some(cell) = r.first().copied() else { continue };
+                        if let Cell::Pat(p) = cell
+                            && self.pat_ctor_def(p) != Some((adt_key, v_u32))
+                        {
+                            continue;
+                        }
                         let mut nr: Vec<Cell, Alloc<'a>> =
                             Vec::with_capacity_in(next_tys.len(), self.alloc);
-                        match r.first().copied() {
-                            Some(Cell::Wild) => {
+                        match cell {
+                            Cell::Wild => {
                                 for _ in 0..field_tys.len() {
                                     nr.push(Cell::Wild);
                                 }
                             }
-                            Some(Cell::Pat(p)) => {
-                                let Some((c_adt, c_var)) = self.pat_ctor_def(p) else { continue };
-                                if c_adt != adt_key || c_var != v_u32 {
-                                    continue;
-                                }
+                            Cell::Pat(p) => {
                                 if !self.push_ctor_subpats(
                                     p,
                                     adt_key,
@@ -1549,7 +1559,6 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                                     continue;
                                 }
                             }
-                            None => continue,
                         }
                         nr.extend_from_slice(r.get(1..).unwrap_or(&[]));
                         sub.push(nr);

@@ -170,21 +170,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn conv_byte(c: Conv) -> u8 {
-    Conv::ALL.iter().position(|&x| x == c).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn ext_byte(e: Ext) -> u8 {
-    Ext::ALL.iter().position(|&x| x == e).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn param_kind_byte(k: ParamKind) -> u8 {
-    ParamKind::ALL.iter().position(|&x| x == k).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 const fn int_cond_word(c: IntCond) -> u32 {
     match c {
         IntCond::Eq => 0,
@@ -197,17 +182,6 @@ const fn int_cond_word(c: IntCond) -> u32 {
         IntCond::Sle => 7,
         IntCond::Sgt => 8,
         IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
     }
 }
 
@@ -384,9 +358,9 @@ fn ensure_intrinsic<A: Allocator>(
 ) -> IntrinsicId {
     let want = name.as_bytes();
     let want_params_u16 = to_u16(params.len());
-    let c_conv = conv_byte(Conv::C);
-    let no_ext = ext_byte(Ext::None);
-    let val_kind = param_kind_byte(ParamKind::Value);
+    let c_conv = Conv::C.to_byte();
+    let no_ext = Ext::None.to_byte();
+    let val_kind = ParamKind::Value.to_byte();
 
     let sig_matches = |sig: SigRec, sig_params: &[ParamRec]| -> bool {
         if sig.conv != c_conv || sig.bits != 0 || sig.params != want_params_u16 || sig.rets != 1 {
@@ -1530,7 +1504,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
 
         // --- `vpre`: hoist LUT register loads (1 or 4 x 16B) and index mask/shift splat ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let kmask64 = push_iconst(&mut func, Ty::I64, !63u64);
         let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, kmask64);
         let vend = if is_ptr_iv {
@@ -1602,7 +1576,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
         // --- optional `vchunk`: outer 16,384-element chunking for overflow-free `i64` sum ---
         let (inner_end, chunk_acc_param) = if use_chunked_i64 {
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_c = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let acc_c = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let rem_c = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, vend, iv_c);
@@ -1617,7 +1591,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
 
         // --- `vloop`: 4x-unrolled 64B/iter NEON `TBL` kernel ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
         let acc_vec_ty = if udot_id.is_some() { v4i32 } else { v16i8 };
         let mut vaccs = [NONE; 4];
@@ -1768,7 +1742,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
             if needs_vtail {
                 push_br(&mut func, keep, vloop_blk, &[iv_next], vtail_blk, &[iv_next]);
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_done = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 emit_tail_jump(&mut func, &mut fixups, iv_done, NONE);
             } else {
@@ -1781,7 +1755,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
 
             // --- `vred`: horizontal reduction of 4 independent vector accumulators ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_r = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let r0 = push_inst(&mut func, Op::Param, Flags::NONE, acc_vec_ty, 0, 0);
             let r1 = push_inst(&mut func, Op::Param, Flags::NONE, acc_vec_ty, 0, 0);
@@ -1817,7 +1791,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
                 if needs_vtail {
                     push_br(&mut func, more, vchunk_blk, &[iv_r, acc_after], vtail_blk, &[iv_r, acc_after]);
                     func.block_starts.push(to_u32(func.ops.len()));
-                    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                    func.block_kinds.push(BlockKind::Normal.to_byte());
                     let iv_t = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                     let acc_t = push_inst(&mut func, Op::Param, Flags::NONE, plan.lp.acc_ty, 0, 0);
                     emit_tail_jump(&mut func, &mut fixups, iv_t, acc_t);
@@ -2215,7 +2189,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
 
         // --- `vpre`: compute `vend` and initialize `<4 x i32>` zero accumulator ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let kmask64 = push_iconst(&mut func, Ty::I64, !63u64);
         let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, kmask64);
         let vend = if is_ptr_iv {
@@ -2242,7 +2216,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
         // --- optional `vchunk`: 16,384-element chunking prevents 32-bit lane overflow for `i64` ---
         let (inner_end, chunk_acc_param) = if use_chunked_i64 {
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_c = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let acc_c = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let rem_c = push_bin(&mut func, Op::Sub, Flags::NONE, Ty::I64, vend, iv_c);
@@ -2257,7 +2231,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
 
         // --- `vloop`: 4x-unrolled 64 MACs/iter `sdot.4s` / `udot.4s` kernel ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
         let va0 = push_inst(&mut func, Op::Param, Flags::NONE, v4i32, 0, 0);
         let va1 = push_inst(&mut func, Op::Param, Flags::NONE, v4i32, 0, 0);
@@ -2310,7 +2284,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
 
         // --- `vred`: sum 4 independent `<4 x i32>` accumulators + horizontal `ReduceAdd` ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let iv_r = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
         let r0 = push_inst(&mut func, Op::Param, Flags::NONE, v4i32, 0, 0);
         let r1 = push_inst(&mut func, Op::Param, Flags::NONE, v4i32, 0, 0);
@@ -2409,7 +2383,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
             if needs_vtail {
                 push_br(&mut func, more, vchunk_blk, &[iv_r, acc_after], vtail_blk, &[iv_r, acc_after]);
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_t = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let acc_t = push_inst(&mut func, Op::Param, Flags::NONE, plan.lp.acc_ty, 0, 0);
                 emit_tail_jump(&mut func, &mut fixups, iv_t, acc_t);
@@ -3836,7 +3810,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 0. `verify_hdr(i: I32, diff: I32)`: prove `table[i] == crc32{,c}b(0, i)` for all 256 entries.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let i_v = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let diff_v = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let exp = push_target_intrinsic(func, crc_b_id, Ty::I32, &[ctx.k0_32, i_v]);
@@ -3852,7 +3826,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 1. `verify_check(diff: I32)`: enter fast path iff `diff == 0`; else fall back to scalar loop.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let diff_final = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let table_exact = push_icmp(func, IntCond::Eq, Ty::I1, diff_final, ctx.k0_32);
     push_br_emit(
@@ -3867,7 +3841,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 2. `fast_pre`: compute 32B/8B aligned end pointers and enter the 4x-unrolled `crc32x` loop.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let p_base = match ctx.plan.iv_kind {
         CrcIvKind::Pointer { .. } => emit_offset_base(func, ctx.orig_iv_init, ctx.plan.src_off, fixups),
         CrcIvKind::Counted { src_base } => {
@@ -3896,7 +3870,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 3. `fast32_loop(p: PTR, crc: I32)`: 4x-unrolled 32 B/iter unaligned `Load(I64)` + `crc32{,c}x`.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let p32 = push_inst(func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
     let crc32_in = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let w0 = push_load(func, Ty::I64, p32, 0, 0);
@@ -3913,7 +3887,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 4. `fast8_check(p: PTR, crc: I32)`: dispatch remaining 8..=24 B words to `fast8_loop`.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let p8_chk = push_inst(func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
     let crc8_chk = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let has8 = push_icmp(func, IntCond::Ult, Ty::I1, p8_chk, end8);
@@ -3921,7 +3895,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 5. `fast8_loop(p: PTR, crc: I32)`: 8 B/iter hardware `crc32{,c}x`.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let p8 = push_inst(func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
     let crc8_in = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let w = push_load(func, Ty::I64, p8, 0, 0);
@@ -3932,7 +3906,7 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
 
     // 6. `tail_check(p: PTR, crc: I32)`: dispatch `< 8` B tail to original scalar loop (or exit).
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let p_tail = push_inst(func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
     let crc_tail = push_inst(func, Op::Param, Flags::NONE, Ty::I32, 0, 0);
     let iv_after = match ctx.plan.iv_kind {
@@ -4138,7 +4112,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
 
         // --- `crc_gate_blk`: require `rem >= 64` and non-wrapping range ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let (has_rem, rem) = match plan.iv_kind {
             CrcIvKind::Counted { .. } => {
                 let hr = push_icmp_emit(&mut func, IntCond::Ult, orig_iv_init, orig_bound, &mut fixups);
@@ -4176,7 +4150,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
 
         // --- `crc_probe_ieee_blk`: quick O(1) probe on `table[128] == 0xEDB8_8320` ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let table_base_adj = emit_offset_base(&mut func, table_base, plan.table_off, &mut fixups);
         let t128 = push_load_emit(&mut func, Ty::I32, table_base_adj, 512, plan.table_attr, &mut fixups);
         let k_ieee = push_iconst(&mut func, Ty::I32, CRC32_IEEE_POLY);
@@ -4196,7 +4170,7 @@ fn apply_crc32_plan<A: Allocator + Copy>(
 
         // --- `crc_probe_cast_blk`: quick O(1) probe on `table[128] == 0x82F6_3B78` ---
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+        func.block_kinds.push(BlockKind::Normal.to_byte());
         let k_cast = push_iconst(&mut func, Ty::I32, CRC32_CASTAGNOLI_POLY);
         let is_cast = push_icmp(&mut func, IntCond::Eq, Ty::I1, t128, k_cast);
         push_br_emit(

@@ -2116,35 +2116,28 @@ fn pick_unknown_in_flight(
         }
         return None;
     }
-    let current_max_seq = in_flight.iter().map(|f| f.seq).max().unwrap_or(0);
+    let current_max_seq = || in_flight.iter().map(|f| f.seq).max().unwrap_or(0);
     let pos = if let Some(pos) = unknown_probes.iter().position(|p| p.symbol == symbol) {
         let probe = &mut unknown_probes[pos];
         if walk_len > probe.walk_len {
             probe.walk_len = walk_len;
-            probe.max_seq = current_max_seq;
+            probe.max_seq = current_max_seq();
         }
         pos
     } else {
         unknown_probes.push(UnknownProbe {
             symbol,
-            max_seq: current_max_seq,
+            max_seq: current_max_seq(),
             walk_len,
             waits: 0,
         });
         unknown_probes.len() - 1
     };
     let probe = &mut unknown_probes[pos];
-    let demand_cand = in_flight
+    let cand = in_flight
         .iter()
-        .filter(|f| f.kind == FlightKind::Demand && f.seq <= probe.max_seq)
-        .min_by_key(|f| f.seq);
-    let cand = if demand_cand.is_some() {
-        demand_cand
-    } else if probe.waits < MAX_UNKNOWN_IN_FLIGHT_WAITS {
-        in_flight.iter().filter(|f| f.seq <= probe.max_seq).min_by_key(|f| f.seq)
-    } else {
-        None
-    };
+        .filter(|f| f.seq <= probe.max_seq && (f.kind == FlightKind::Demand || probe.waits < MAX_UNKNOWN_IN_FLIGHT_WAITS))
+        .min_by_key(|f| (f.kind != FlightKind::Demand, f.seq));
     if let Some(flight) = cand {
         probe.waits = probe.waits.saturating_add(1);
         Some(flight.symbol)

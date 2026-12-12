@@ -150,17 +150,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let ty = Ty(at(view.tys, inst));
     if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
@@ -934,7 +923,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
             // --- `u_pre`: compute `u_end = iv_init + (rem & !3)`, running pointers, and init accumulators ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_starts_zero = const_u64(&view, to_idx(plan.iv_init)) == Some(0);
             let k_mask = push_iconst(&mut func, plan.iv_ty, !(unroll_u64 - 1));
             let u_cnt = push_bin(&mut func, Op::And, plan.iv_ty, rem_val, k_mask);
@@ -1040,7 +1029,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
             // --- `u_loop`: 4x unrolled scalar loop with pointer-IV + breadth-first ILP! ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut ptr_params = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(ptr_streams.len()) },
                 move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -1342,7 +1331,7 @@ pub fn unroll_scalar_loops<A: Allocator + Copy>(
 
             // --- `u_red`: tree-reduce associative accumulators (uses `u_end` from `u_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut reduced_vals = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.reductions.len()) },
                 move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },

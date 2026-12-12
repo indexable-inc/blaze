@@ -91,6 +91,17 @@ impl BlockKind {
         BlockKind::Terminate,
     ];
 
+    #[inline]
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            BlockKind::Normal => 0,
+            BlockKind::Cold => 1,
+            BlockKind::Cleanup => 2,
+            BlockKind::Catch => 3,
+            BlockKind::Terminate => 4,
+        }
+    }
+
     pub const fn from_byte(byte: u8) -> Option<BlockKind> {
         match (byte as usize) < BlockKind::ALL.len() {
             true => Some(BlockKind::ALL[byte as usize]),
@@ -259,6 +270,22 @@ impl Conv {
         Conv::GpuDevice,
     ];
 
+    #[inline]
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Conv::C => 0,
+            Conv::SysV64 => 1,
+            Conv::Win64 => 2,
+            Conv::Aapcs => 3,
+            Conv::PreserveMost => 4,
+            Conv::BlazeResult => 5,
+            Conv::GpuVertex => 6,
+            Conv::GpuFragment => 7,
+            Conv::GpuKernel => 8,
+            Conv::GpuDevice => 9,
+        }
+    }
+
     pub const fn from_byte(byte: u8) -> Option<Conv> {
         match (byte as usize) < Conv::ALL.len() {
             true => Some(Conv::ALL[byte as usize]),
@@ -324,6 +351,15 @@ pub enum Ext {
 impl Ext {
     pub const ALL: [Ext; 3] = [Ext::None, Ext::Zext, Ext::Sext];
 
+    #[inline]
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            Ext::None => 0,
+            Ext::Zext => 1,
+            Ext::Sext => 2,
+        }
+    }
+
     pub const fn from_byte(byte: u8) -> Option<Ext> {
         match (byte as usize) < Ext::ALL.len() {
             true => Some(Ext::ALL[byte as usize]),
@@ -354,6 +390,15 @@ pub enum ParamKind {
 
 impl ParamKind {
     pub const ALL: [ParamKind; 3] = [ParamKind::Value, ParamKind::Sret, ParamKind::Byval];
+
+    #[inline]
+    pub(crate) const fn to_byte(self) -> u8 {
+        match self {
+            ParamKind::Value => 0,
+            ParamKind::Sret => 1,
+            ParamKind::Byval => 2,
+        }
+    }
 
     pub const fn from_byte(byte: u8) -> Option<ParamKind> {
         match (byte as usize) < ParamKind::ALL.len() {
