@@ -504,6 +504,8 @@ static bool is_c99_reserved_ident(MbStr s) {
         /* SDK headers also define these identifiers as macros. */
         "errno", "sa_sigaction", "s6_addr",
 #if defined(_WIN32)
+        /* MSVC treats this spelling as an assembly keyword on x64, too. */
+        "_asm",
         "far", "near",
         /* Generated aggregates also call these CRT functions. */
         "memcpy", "memset",
