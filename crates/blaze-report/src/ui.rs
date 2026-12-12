@@ -4,8 +4,7 @@
 //! - **Human-readable units**: `fmt_bytes` (`705.8 MiB`, `2.97 GiB`), `fmt_count` (`1,234`),
 //!   `fmt_duration_ns` (`452 µs`, `4.02 s`), `fmt_rate_per_core` (`143.1 MB/s/core`), and
 //!   `fmt_delta_pct` (`-94.2%`).
-//! - **ANSI-aware word wrapping** (`wrap_styled`): wraps cleanly on word boundaries to terminal
-//!   width with hanging indents, never breaking mid-word.
+//! - **ANSI-aware word wrapping** (`wrap_words`): wraps at words with hanging indents.
 //! - **Collapsible `NoticeGroup`**: turns N repetitive notices (such as multiple stale cache
 //!   stores) into one crisp summary block with a single action hint.
 //! - **Aligned `Table`** & **styled `RunFooter`** using [`crate::palette`]'s WCAG-AA semantic tokens.
@@ -93,54 +92,65 @@ pub fn fmt_delta_pct(prev: u64, cur: u64) -> String {
     }
 }
 
-/// Computes the visible column width of `s`, ignoring ANSI CSI (`\x1b[...m`) escape sequences.
-pub fn visible_width(s: &str) -> usize {
-    let mut width = 0usize;
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for esc in chars.by_ref() {
-                if esc.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
-        }
-        width += 1;
-    }
-    width
+/// Display columns after removing CSI and OSC sequences.
+pub fn visible_width(text: &str) -> usize {
+    crate::frame::text::columns(text, std::alloc::Global)
 }
 
 /// Wraps `text` cleanly on word boundaries to `max_cols`, prefixing the first line with
 /// `first_prefix` and continuation lines with `hang_prefix`. Never splits mid-word unless a
-/// single token exceeds the available line width.
+/// single token exceeds the available line width. If a prefix would take the entire
+/// row, put the label on its own rows and omit any full-width continuation indent.
 pub fn wrap_words(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -> String {
-    let limit = max_cols.max(24);
-    let first_w = visible_width(first_prefix);
-    let hang_w = visible_width(hang_prefix);
-    let mut out = String::with_capacity(text.len() + 32);
-    out.push_str(first_prefix);
-    let mut col = first_w;
-    let mut first_word_on_line = true;
+    use crate::frame::text::styled_rows;
+    use std::alloc::Global;
 
-    for word in text.split_whitespace() {
-        let ww = visible_width(word);
-        let need = if first_word_on_line { ww } else { 1 + ww };
-        if !first_word_on_line && col + need > limit {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(text.len() + 32);
+    let hang_width = visible_width(hang_prefix);
+    let (hang_prefix, rest) = if hang_width >= max_cols {
+        ("", max_cols)
+    } else {
+        (hang_prefix, max_cols - hang_width)
+    };
+    let label_width = visible_width(first_prefix);
+    let mut initial = label_width < max_cols;
+    let first = if initial {
+        max_cols - label_width
+    } else {
+        styled_rows(first_prefix, max_cols, max_cols, Global, |line, _| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(line);
+        });
+        if text.is_empty() {
+            return out;
+        }
+        rest
+    };
+    // As with split_whitespace, input line endings and tabs separate words. A raw
+    // tab would move to a terminal-dependent stop and invalidate the measured width.
+    let normalized;
+    let breaks = ['\r', '\n', '\t'];
+    let text = if text.contains(breaks) {
+        normalized = text.replace("\r\n", " ").replace(breaks, " ");
+        normalized.as_str()
+    } else {
+        text
+    };
+    styled_rows(text, first, rest, Global, |line, _| {
+        if initial {
+            out.push_str(first_prefix);
+            initial = false;
+        } else {
             out.push('\n');
             out.push_str(hang_prefix);
-            col = hang_w;
-            first_word_on_line = true;
         }
-        if !first_word_on_line {
-            out.push(' ');
-            col += 1;
-        }
-        out.push_str(word);
-        col += ww;
-        first_word_on_line = false;
-    }
+        out.push_str(line);
+    });
     out
 }
 
@@ -156,7 +166,7 @@ impl Theme {
         Theme {
             depth: if caps.color { Depth::True } else { Depth::None },
             ground: Ground::Dark,
-            width: caps.width.map_or(88, usize::from).clamp(40, 120),
+            width: caps.width.map_or(88, usize::from).min(120),
         }
     }
 

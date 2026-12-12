@@ -64,7 +64,7 @@ const ERASE_WAIT: Duration = Duration::from_millis(50);
 const LAUNCH_PKG_BYTES: usize = 128;
 /// Maximum UTF-8 bytes kept for the formatted `` `<bin> <args...>` `` command line.
 const LAUNCH_CMD_BYTES: usize = 1024;
-/// Stack buffer for a persistent Cargo-style status line batch (`Checking`, or `Finished` + `Running`).
+/// Stack buffer for the persistent checking line.
 const STATUS_BYTES: usize = 2048;
 /// Default interval between periodic plain-text `blaze build` per-phase heartbeat lines off-TTY.
 const DEFAULT_PLAIN_BUILD_EVERY: Duration = Duration::from_secs(2);
@@ -182,6 +182,7 @@ impl LineOpts {
 /// Persistent Cargo-style status line configuration for `blaze run` on stderr.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StatusOpts {
+    remote: bool,
     /// Emit persistent `Checking` / `Finished` / `Running` lines on stderr (`Command::Run`,
     /// `View::Person`, `!quiet`), both on TTYs (colored) and non-TTYs (plain).
     pub enabled: bool,
@@ -189,11 +190,12 @@ pub(crate) struct StatusOpts {
 }
 
 impl StatusOpts {
-    pub(crate) const OFF: StatusOpts = StatusOpts { enabled: false, terminal: Terminal::PIPE };
+    pub(crate) const OFF: StatusOpts = StatusOpts { remote: false, enabled: false, terminal: Terminal::PIPE };
+    pub(crate) const REMOTE: StatusOpts = StatusOpts { remote: true, ..Self::OFF };
 
     /// Enables Cargo-style persistent stderr status lines for human-facing non-quiet `blaze run`.
     pub(crate) fn for_run(command: Command, view: View, quiet: bool, terminal: Terminal) -> StatusOpts {
-        StatusOpts { enabled: command == Command::Run && matches!(view, View::Person) && !quiet, terminal }
+        StatusOpts { remote: false, enabled: command == Command::Run && matches!(view, View::Person) && !quiet, terminal }
     }
 }
 
@@ -252,7 +254,7 @@ impl LaunchInfo {
         let mut capped = CappedLine::<LAUNCH_CMD_BYTES>::new();
         let _ = write_command_line(&mut capped, bin, args);
         if capped.truncated {
-            let _ = capped.buf.write_str("...`");
+            let _ = capped.buf.write_str("...");
         }
         Self { package: pkg_buf, cmd: capped.buf }
     }
@@ -289,7 +291,14 @@ fn write_started_lines(
         *failed = Some(RunLineError::Encode);
         return;
     }
-    let mut buf = LineBuf::<STATUS_BYTES>::new();
+    let erased = blaze_own::Erased::new(cx.frame());
+    let mut buf = blaze_own::AString::new_in(erased.handle());
+    let mut command = blaze_own::AString::new_in(erased.handle());
+    let caps = match terminal.depth() {
+        blaze_report::palette::Depth::None => blaze_report::frame::Caps::LINES,
+        _ => blaze_report::frame::Caps::ANSI,
+    };
+    blaze_report::frame::code(&mut command, launch.cmd.as_str(), caps);
     let pkg = launch.package.as_str();
     let finished_ok = if pkg.is_empty() {
         write_status_line(&mut buf, terminal, StatusVerb::Finished, format_args!("in {}", dur.as_str()))
@@ -297,7 +306,7 @@ fn write_started_lines(
         write_status_line(&mut buf, terminal, StatusVerb::Finished, format_args!("{pkg} in {}", dur.as_str()))
     };
     if finished_ok.is_err()
-        || write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("{}", launch.cmd.as_str())).is_err()
+        || write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("{}", command.as_str())).is_err()
     {
         *failed = Some(RunLineError::Encode);
         return;
@@ -400,15 +409,15 @@ fn put(
     frame: &StatusFrame<'_>,
 ) {
     let is_leave_alt = matches!(frame, StatusFrame::LeaveAltScreen);
-    let is_clear = matches!(frame, StatusFrame::LeaveAltScreen | StatusFrame::Erase | StatusFrame::EraseLines(_));
-    if failed.is_some() && !(is_leave_alt && *alt_screen_written) {
+    let is_clear = matches!(frame, StatusFrame::LeaveAltScreen | StatusFrame::EraseRemote | StatusFrame::Erase | StatusFrame::EraseLines(_));
+    if failed.is_some() && !matches!(frame, StatusFrame::EraseRemote) && !(is_leave_alt && *alt_screen_written) {
         return;
     }
     if matches!(frame, StatusFrame::EnterAltScreen(_) | StatusFrame::EnterTestTui(_)) {
         // Mark entered before writing so even a partial write triggers emergency restore on drop.
         *alt_screen_written = true;
     }
-    if terminal.progress && !is_clear {
+    if terminal.progress && !is_clear && !matches!(frame, StatusFrame::Remote { .. }) {
         *osc_progress_written = true;
     }
     frame_buf.clear();
@@ -434,6 +443,11 @@ fn put(
             }
         }
         Err(why) => {
+            if matches!(frame, StatusFrame::Remote { .. } | StatusFrame::EraseRemote) {
+                // A short write may have stopped after disabling wrap or before clearing the row.
+                // Preserve the first error even if the stream refuses recovery too.
+                _ = err.write_all(cx, blaze_screen::ERASE_REMOTE_EMERGENCY).and_then(|()| err.flush(cx));
+            }
             if failed.is_none() {
                 *failed = Some(RunLineError::Out(why));
             }
@@ -540,11 +554,16 @@ impl Line<'_> {
                 return;
             }
         };
-        let mut sampler = CoreLoadSampler::new();
+        // CPU deltas invalidate a dashboard frame, but a remote label only changes on phase
+        // transitions and resize. Do not keep repainting the same row on telemetry ticks.
+        let remote = self.shared.lock().status.remote;
+        let mut sampler = (!remote).then(CoreLoadSampler::new);
         let mut shared = self.shared.lock();
         while !shared.core.is_over() {
             let now = self.now_ms();
-            if sampler.is_due(now) {
+            if let Some(sampler) = &mut sampler
+                && sampler.is_due(now)
+            {
                 let workers = shared.core.worker_counts();
                 drop(shared);
                 let sampled = sampler.sample(now, workers);
@@ -713,6 +732,17 @@ pub(crate) struct RunStatusOut<'l, 'a> {
 
 impl RunStatusOut<'_, '_> {
     pub(crate) const NONE: RunStatusOut<'static, 'static> = RunStatusOut { target: StatusTarget::Off };
+
+    /// Set the one remote phase label. A cached source tree only arms the label in case
+    /// the image turns out to need compilation.
+    pub(crate) fn remote_phase(&self, label: &str, active: bool) {
+        if let StatusTarget::Live { line, cx } = self.target {
+            let mut shared = line.shared.lock();
+            shared.core.remote_phase(line.now_ms(), label, active);
+            shared.due(cx);
+            line.woken.notify_one();
+        }
+    }
 
     /// Writes `    Checking <target>` to stderr (erasing any active live TUI first).
     pub(crate) fn checking(&self, target: &str) {
@@ -1147,7 +1177,11 @@ pub(crate) fn watched_run<R>(
         // (`LayoutMode::Compact` is selected whenever `rows < 14`, while still fitting all 4 `WorkKind`s).
         caps.rows = caps.rows.min(13);
     }
-    let core = RunStatus::new(RunStatusOpts { caps, command: opts.command });
+    let core = if status.remote {
+        RunStatus::remote(caps)
+    } else {
+        RunStatus::new(RunStatusOpts { caps, command: opts.command })
+    };
     let line = Line {
         shared: Lock::new(
             "run.line",
@@ -1176,7 +1210,7 @@ pub(crate) fn watched_run<R>(
             .map_err(|why| RunLineError::Ticker { kind: why.kind() })?;
         let over = Over { line: &line, cx };
         let bg = ProgressSink { line: Some(&line) };
-        let status_out = if status.enabled {
+        let status_out = if status.enabled || status.remote {
             RunStatusOut { target: StatusTarget::Live { line: &line, cx } }
         } else {
             RunStatusOut { target: StatusTarget::Off }
@@ -1267,6 +1301,31 @@ mod tests {
     }
 
     #[test]
+    fn remote_run_has_no_persistent_status_on_pipes_or_warm_terminals() {
+        for tty in [false, true] {
+            let io = Io::simulated(SimWorld::new(15, Limits::USUAL));
+            if tty {
+                io.script(|host| {
+                    host.ttys[1] = Tty::Terminal(Some(Size { cols: 80, rows: 24 }));
+                }).expect("sim host");
+            }
+            let cx = io.cx(Duration::from_secs(5), 1 << 20).expect("cx");
+            let err = io.need_err().expect("err");
+            let clock = io.need_clock().expect("clock");
+            let opts = LineOpts::new(&|_| None, &err, Choice::Auto, Command::Run, View::Person, false);
+            assert_eq!(opts.live, tty);
+            watched_run(&cx, &err, &clock, opts, StatusOpts::REMOTE, |watch, _, out| {
+                out.remote_phase("Building ripgrep (3e85c6c) from source", !tty);
+                out.checking("ripgrep");
+                watch.see(Step::Began(blaze_screen::Stage::Checking));
+                out.set_launch("ripgrep", "rg", &["ends up underfull"]);
+                watch.see(Step::Started);
+            }).expect("remote run");
+            assert_eq!(io.script(|host| host.err.len()).expect("sim host"), 0);
+        }
+    }
+
+    #[test]
     fn run_status_lines_emit_on_tty_with_color_and_on_pipe_without_ansi() {
         // Non-TTY (piped/CI/agent): plain right-aligned verbs, zero ANSI escape sequences.
         let pipe = Io::simulated(SimWorld::new(11, Limits::USUAL));
@@ -1335,7 +1394,9 @@ mod tests {
             "missing bold-green Finished: {tty_err:?}"
         );
         assert!(
-            tty_err.contains("     \x1b[1;32mRunning\x1b[0m `rules write`\n"),
+            tty_err.contains("     \x1b[1;32mRunning\x1b[0m ")
+                && tty_err.contains("rules write")
+                && !tty_err.contains('`'),
             "missing bold-green Running: {tty_err:?}"
         );
     }

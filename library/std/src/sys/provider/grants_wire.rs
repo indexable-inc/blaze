@@ -44,6 +44,9 @@ pub const VAR: &str = "__BLAZE_GRANTS";
 /// `VAR` followed by `=`, used to scan raw `environ` entries without calling `getenv`.
 pub const VAR_EQ: &[u8] = b"__BLAZE_GRANTS=";
 
+/// Startup fields private to the parent and launcher, never guest environment.
+pub const LAUNCH_PREFIX: &[u8] = b"BLAZE_LAUNCH_";
+
 /// Version prefix of the wire header (`"1:"`).
 pub const VERSION_PREFIX: &[u8] = b"1:";
 

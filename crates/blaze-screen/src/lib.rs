@@ -61,7 +61,8 @@ pub use osc_progress::{
     OSC_PROGRESS_CLEAR, OscProgress, supports_osc_progress, supports_osc_progress_with_tmux, write_osc_progress,
 };
 pub use run_line::{
-    ALT_SCREEN_QUIET_MS, ActiveGroupRef, ActiveItemRef, Activity, Answered, HINT_BYTES, ITEM_LABEL_BYTES,
+    ALT_SCREEN_QUIET_MS, ActiveGroupRef, ActiveItemRef, Activity, Answered, ERASE_REMOTE_EMERGENCY,
+    HINT_BYTES, ITEM_LABEL_BYTES,
     LEAVE_ALT_EMERGENCY, LineBuf, MAX_GROUP_ITEMS, PATH_BYTES, RUN_EVERY_MS, RUN_QUIET_MS, RunStatus,
     RunStatusOpts, STATUS_VERB_WIDTH, Stage, StatusBlock, StatusFrame, StatusGroup, StatusItem, StatusLine,
     StatusVerb, Step, TARGET_BYTES, Unwatched, WORK_KINDS, Watch, WorkKind, WorkerCounts,

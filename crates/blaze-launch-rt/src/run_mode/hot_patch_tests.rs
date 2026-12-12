@@ -267,6 +267,7 @@ fn live_same_pid_hot_patch_swaps_v1_to_v2_refuses_sig_mismatch_and_updates_blob(
                 store_ref,
                 ENTRY_SYM,
                 None,
+                None,
                 Handed::Unit,
                 TestBind,
                 End::Return,

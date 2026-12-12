@@ -22,7 +22,7 @@
 //!    Probes sources in deterministic order `LocalCas -> IxEdgeR2 -> GitHubRelease ->
 //!    LocalJitCompile` under an explicit [`PrebuiltPolicy`]. NEVER executes an unattested
 //!    prebuilt binary: when an unattested asset is encountered or no attested GitHub Actions
-//!    release exists, emits an [`UnattestedWarning`] with copy-paste workflow instructions and
+//!    release exists, records the reason in [`UnattestedWarning`] and
 //!    compiles cleanly from source under [`PrebuiltPolicy::PreferPrebuilt`] (or refuses with
 //!    [`PrebuiltResolveError::UnattestedRefusal`] under [`PrebuiltPolicy::RequireAttestedPrebuilt`]).
 //!    A mismatch terminates immediately with
@@ -1060,7 +1060,7 @@ fn verify_attested_artifact_inner(
 pub enum PrebuiltPolicy {
     /// Probe `LocalCas -> IxEdgeR2 -> GitHubRelease`; run immediately with zero warning if a valid
     /// GitHub Actions attested prebuilt is found. If only unattested assets exist or no attested
-    /// GitHub Actions release is found, emit [`UnattestedWarning`] with setup instructions and
+    /// GitHub Actions release is found, record [`UnattestedWarning`] and
     /// compile cleanly from source via Blaze JIT. Any tampered/forged attestation fails loudly
     /// with [`PrebuiltResolveError::SecurityRefusal`].
     PreferPrebuilt,
@@ -1314,9 +1314,8 @@ impl DebugForm for UnattestedReason {
     }
 }
 
-/// Structured warning emitted when `blaze run` refuses an unattested prebuilt artifact or finds no
-/// GitHub Actions attested prebuilt: the facts blaze-cli (`prebuilt_run::render_unattested`) draws
-/// as a warning with a fix box showing the workflow steps for OIDC SLSA v1 build provenance.
+/// Why the resolver skipped a prebuilt. The CLI reports a missing attestation only
+/// when the caller explicitly requires one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct UnattestedWarning {
     pub source: PrebuiltSource,
@@ -1343,8 +1342,6 @@ impl UnattestedWarning {
 }
 
 /// One line for logs and error chains: `<source>: <reason> (package `p`, bin `b`, target `t`)`.
-/// In the terminal, blaze-cli's `prebuilt_run::render_unattested` draws a coloured warning and a
-/// fix box showing the GitHub Actions OIDC SLSA v1 workflow steps.
 impl Show for UnattestedWarning {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.show(&self.source)
@@ -1417,7 +1414,7 @@ pub enum PrebuiltResolveError {
     /// NEVER falls through to the next source and NEVER falls back to local compile (rule 3).
     SecurityRefusal { source: PrebuiltSource, error: AttestationError },
     /// `PrebuiltPolicy::RequireAttestedPrebuilt` (`--require-attested`) was set and no GitHub
-    /// Actions attested prebuilt was available (carries warning + copy-paste setup instructions).
+    /// Actions attested prebuilt was available.
     UnattestedRefusal(UnattestedWarning),
     /// A source returned a non-404 transport/IO error (refused loudly, rule 3).
     TransportFailure { source: PrebuiltSource, error: ProbeTransportError },
@@ -3008,7 +3005,7 @@ mod tests {
     /// 256-seed adversarial DST proving that:
     /// - Valid GitHub Actions attested minimal artifacts verify across all sources and policies.
     /// - Unattested or missing prebuilt artifacts are NEVER executed, always emit an
-    ///   `UnattestedWarning` with copy-paste workflow instructions under `PreferPrebuilt`, and
+    ///   `UnattestedWarning` as resolver metadata under `PreferPrebuilt`, and
     ///   fail with `UnattestedRefusal` under `RequireAttestedPrebuilt`.
     /// - 1-bit payload flips, identity/issuer/workflow_ref/predicate tampering, and forbidden
     ///   bundle entries ALWAYS hard-fail with `SecurityRefusal` (never executing or falling back).

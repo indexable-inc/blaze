@@ -10,7 +10,7 @@ Every human-facing surface in blaze obeys one discipline: **instant clarity for 
 ## 1. Visual Hierarchy & Action Emphasis (CLI / `blaze-report`)
 
 - **Lead with the fix, never bury it:** Put the primary copy-pasteable remedy in a prominent rounded emerald/teal **`frame::fix_box`** (`FixBox` + `FixOption` → `draw::fix_callout` in `crates/blaze-report/src/frame/{mod.rs, draw.rs}`), with crisp ASCII fallback when `!caps.unicode`. Never hide the command a user needs in dim trailing prose at the bottom of an error.
-  - On narrow terminals, `draw::fix_callout` intentionally leaves the right border open on overflowing command lines so copy-pasting never splits a shell command or config entry.
+  - On narrow terminals, `draw::fix_callout` measures the wrapped rows with `frame::text::styled_rows`. Keep both borders aligned. Split only tokens wider than the available row, and keep commands intact in `Form::Lines`. Below five columns omit the frame.
 - **Test-parse every rendered fix against the real parser:** Never guess CLI flag spellings or `Cargo.toml` TOML schema in diagnostic strings. Derive syntax from canonical helpers (e.g. `UnsafeBlockedTarget::toml_kind()` matching `blaze-manifest`) and add a unit test that feeds the rendered snippet straight into the real CLI/manifest parser.
 - **No raw markdown backticks in colored TTY output:** In `crates/blaze-report/src/frame/text.rs`, use **`Pen::code`** for standalone identifiers/keywords and **`Pen::inline_rich`** for prose containing `` `code` `` spans. When `caps.colour != Colour::None`, paired backticks are stripped and the token is rendered in bold/contrast style; only when `caps.colour == Colour::None` are literal backticks preserved to delimit code in plain text.
 - **Semantic badges & three-tier contrast:**
@@ -26,10 +26,18 @@ Every human-facing surface in blaze obeys one discipline: **instant clarity for 
 ## 2. Interactive Terminal & Live TUI (`blaze-screen`)
 
 - **Zero flash on fast runs (`< 150 ms`):** Gate inline status behind **`RUN_QUIET_MS`** (`150 ms` in `crates/blaze-screen/src/run_line.rs`) and full-screen alt-screen dashboards behind **`ALT_SCREEN_QUIET_MS`** (`200 ms`). Warm runs under the threshold add 0 ms and draw zero chrome.
+  - For GitHub runs use `RunStatus::remote` and `remote_phase`. Show a single temporary line only for fetch or build work. Erase at `Step::Started` and keep cached runs and pipes silent.
 - **Scrollback-preserving exit:** Normal CLI commands (`check`, `build`, `run`, `test`) must never leave alt-screen amnesia or mangled partial lines behind. Collapse temporary status blocks or split panes on exit (`StatusFrame::Erase`, `StatusFrame::EraseLines`, `StatusFrame::LeaveAltScreen`, plus `LEAVE_ALT_EMERGENCY` for panic/signal hooks) cleanly back to pure stdout/stderr + one closing summary line (`frame::closing`; omitted for `blaze run` when the user program ran, because the program's output is the output).
 - **Zero interference when piped or in CI:** Probe capabilities once at the CLI edge into **`blaze_screen::Caps`** via `caps::live` / `caps::alt_screen` / `caps::unicode` (`crates/blaze-screen/src/caps.rs`). Off a TTY, or under `CI`, `TF_BUILD`, `TERM=dumb`, or `BLAZE_UI=plain`, use `Caps::PIPE` and `Unwatched` for pure byte-for-byte passthrough.
 - **Transparency over silence:** Any operation exceeding `RUN_QUIET_MS` shows live phase, active workers, or JIT resolution (`Step::Activity`, `Step::Progress`, `Step::Dashboard`, with `WorkKind` separating external `build.rs`/`fetch`/`proc-macro` waits from Blaze's own compiler work) — never a frozen black box. Version/build banners show short git SHA and human-readable binary age (e.g. `blaze 30dd99f8 (2m ago)`) so users immediately know which binary they are running.
 - **Synchronized, flicker-free rendering:** Wrap every redraw in DEC synchronized updates (`\x1b[?2026h`…`\x1b[?2026l`) with autowrap disabled (`\x1b[?7l`…`\x1b[?7h`), clamp every row strictly to `cols - 1` display columns via `blaze_unicode`, and clear only with EL (`\x1b[K` / `\x1b[2K`) in `crates/blaze-screen/src/{encode.rs, dashboard.rs}` — **never** full-screen clear (`\x1b[2J`).
+
+For static review, bypass difftastic's Blaze syntax parser and locate the status and width regression tests from the repository root.
+
+```sh
+git diff --no-ext-diff -- crates/blaze-report/src/frame crates/blaze-screen/src/run_line.rs crates/blaze-cli/src/run_line.rs
+rg -n '^\s*fn (remote_\w+|fix_rows_\w+|command_messages_\w+)\(\)' crates/blaze-screen/src/run_line.rs crates/blaze-report/src/frame/tests.rs
+```
 
 ## 3. Web / HTML Projections & Dashboards
 

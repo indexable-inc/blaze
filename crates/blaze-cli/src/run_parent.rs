@@ -592,7 +592,7 @@ pub(crate) fn launch_env<'e, A: Allocator>(
 ) {
     // BLAZE_LAUNCH_NATIVE, BLAZE_LAUNCH_IMAGE, BLAZE_LAUNCH_IMAGE_DIGEST and BLAZE_LAUNCH_TELEMETRY
     // are the parent's word alone: one of the command's own is never passed on.
-    const OURS: [&str; 15] = [
+    const OURS: [&str; 16] = [
         "BLAZE_LAUNCH_FD",
         "BLAZE_LAUNCH_STORE",
         "BLAZE_LAUNCH_ENTRY",
@@ -605,6 +605,7 @@ pub(crate) fn launch_env<'e, A: Allocator>(
         "BLAZE_LAUNCH_BINS_SOCK_DIR",
         "BLAZE_LAUNCH_BINS_EXTENT_DIR",
         "BLAZE_LAUNCH_BIN_MAP",
+        "BLAZE_LAUNCH_WORKSPACE",
         blaze_launch::grants::VAR,
         blaze_launch::telemetry::VAR,
         "BLAZE_LAUNCH_EXPLORE",

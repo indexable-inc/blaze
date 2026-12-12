@@ -1209,3 +1209,149 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
         assert!(s.contains("chained-str-match"), "\n{s}");
     }
 }
+
+#[test]
+fn fix_rows_close_at_the_same_column_for_every_terminal_width() {
+    use super::{FixBox, FixOption, fix_box};
+    use crate::ui::visible_width;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let options = [
+        FixOption {
+            label: "Build and attest a `prebuilt` (repo owner)",
+            file_hint: ".github/workflows/release.yml",
+            command: "blaze run --grant fs-read=. github:BurntSushi/ripgrep",
+            code_lines: &["  café e\u{301} 界 🧑‍💻", "a\tb", "", "[workspace.metadata.blaze.grants]"],
+        },
+        FixOption {
+            label: "\x1b[31mRun once with fs-read enabled\x1b[0m",
+            file_hint: "\x1b]8;;file:///tmp/a b\x1b\\文件\x1b]8;;\x07",
+            command: "https://example.com/one/very/long/unbreakable/path",
+            code_lines: &[],
+        },
+    ];
+    for base in [Caps::RICH, Caps::ANSI, Caps::FRAMES, Caps { unicode: false, ..Caps::ANSI }] {
+        for width in 5..=110 {
+            let caps = Caps { width, ..base };
+            let mut out = AString::new_in(alloc);
+            let title = if width < 32 { "Long title 界 for a narrow terminal" } else { "fix" };
+            fix_box(&mut out, &FixBox { title, options: &options }, caps);
+            let plain = strip(&out);
+            let count = plain.lines().count();
+            assert!(count >= 4);
+            assert!(!plain.contains('\x1b') && !plain.contains("file:///"));
+            assert_eq!(plain.contains('`'), caps.colour == Colour::None);
+            let cols = visible_width(out.lines().next().expect("top border"));
+            assert!(cols <= usize::from(width), "width={width}\n{plain}");
+            for (i, (styled, line)) in out.lines().zip(plain.lines()).enumerate() {
+                assert_eq!(visible_width(styled), cols, "width={width}\n{plain}");
+                assert_eq!(blaze_unicode::str_width(line), cols, "width={width}\n{plain}");
+                let (left, right) = match (caps.unicode, i == 0, i + 1 == count) {
+                    (true, true, _) => ('╭', '╮'),
+                    (true, _, true) => ('╰', '╯'),
+                    (true, false, false) => ('│', '│'),
+                    (false, false, false) => ('|', '|'),
+                    (false, _, _) => ('+', '+'),
+                };
+                assert!(line.trim_start().starts_with(left) && line.ends_with(right), "{line:?}");
+                assert_eq!(line.len() - line.trim_start().len(), if width >= 16 { 2 } else { 0 });
+            }
+        }
+    }
+}
+
+#[test]
+fn fix_keeps_whole_words_and_reopens_colour_inside_each_rail() {
+    use super::{FixBox, FixOption, fix_box};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let options = [FixOption {
+        label: "\x1b[31mRun once with fs-read enabled\x1b[0m",
+        file_hint: "",
+        command: "0123456789abcdef",
+        code_lines: &[],
+    }];
+    let mut out = AString::new_in(alloc);
+    fix_box(&mut out, &FixBox { title: "fix", options: &options }, Caps { width: 20, ..Caps::RICH });
+    let plain = strip(&out);
+    let body: Vec<_> = plain
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix('│')?.strip_suffix('│'))
+        .map(str::trim)
+        .collect();
+    assert_eq!(body, ["Run once", "with fs-read", "enabled", "0123456789abcdef"]);
+    for row in looks(&out).iter().skip(1).take(3) {
+        for &(glyph, look, _) in row {
+            if glyph == '│' {
+                assert_eq!(look.rgb, Some([63, 185, 80]));
+            } else if glyph != ' ' {
+                assert_eq!(look.fg, Some(31), "{glyph}");
+            }
+        }
+    }
+
+    // Even in a wide terminal, a short fix uses exactly its text plus the box margins.
+    let short = [FixOption { label: "", command: "rg 界", ..options[0] }];
+    out.clear();
+    fix_box(&mut out, &FixBox { title: "fix", options: &short }, Caps::ANSI);
+    assert!(strip(&out).lines().all(|line| blaze_unicode::str_width(line) == 13));
+}
+
+#[test]
+fn command_messages_wrap_rich_spans_but_machine_lines_stay_whole() {
+    use super::{code, message};
+    use crate::ui::{visible_width, wrap_words};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut out = AString::new_in(alloc);
+    message(
+        &mut out,
+        Severity::Error,
+        "Run once with `fs-read` enabled",
+        &["Try `blaze run` again"],
+        Caps { width: 20, ..Caps::ANSI },
+    );
+    assert_eq!(strip(&out), "error: Run once with\n       fs-read\n       enabled\n  Try blaze run\n  again\n");
+    assert!(out.lines().all(|line| visible_width(line) <= 20));
+    out.clear();
+    message(&mut out, Severity::Error, "run `0123456789abcdef`", &[], Caps { width: 20, ..Caps::ANSI });
+    assert_eq!(strip(&out), "error: run\n    0123456789abcdef\n");
+    out.clear();
+    message(&mut out, Severity::Error, "`0123456789abcdef`", &["0123456789abcdefghij"], Caps { width: 20, ..Caps::ANSI });
+    assert_eq!(strip(&out), "error:\n    0123456789abcdef\n0123456789abcdefghij\n");
+    out.clear();
+    code(&mut out, "rg \"ends up underfull\"", Caps::RICH);
+    assert_eq!(strip(&out), "rg \"ends up underfull\"");
+    assert!(out.ends_with("\x1b[0m"));
+    out.clear();
+    message(&mut out, Severity::Error, "Run once with `fs-read` enabled", &[], Caps { width: 20, ..Caps::LINES });
+    assert_eq!(out.as_str(), "error: Run once with `fs-read` enabled\n");
+
+    let linked = "\x1b]8;;https://example.org/a b\x1b\\界界 Run fs-read\x1b]8;;\x1b\\";
+    let rows = wrap_words(linked, 9, "> ", "  ");
+    assert_eq!(strip(&rows), "> 界界\n  Run\n  fs-read");
+    assert!(rows.lines().all(|line| visible_width(line) <= 9 && line.ends_with("\x1b]8;;\x1b\\")));
+    assert_eq!(visible_width("│🧑\x1b[31m‍💻\x1b[0me\u{301}│"), 5);
+}
+
+#[test]
+fn tiny_terminals_fit_labels_and_graphemes_wider_than_the_row() {
+    use super::{FixBox, FixOption, fix_box, lint_fix_box, message};
+    use crate::ui::visible_width;
+
+    let mut out = AString::new_in(blaze_own::testing::heap().alloc());
+    // Two Hangul leading consonants form one four-column cluster.
+    let options = [FixOption { label: "", file_hint: "", command: "界 \u{1100}\u{1100}", code_lines: &[] }];
+    for width in 1..=12 {
+        let caps = Caps { width, ..Caps::RICH };
+        out.clear();
+        message(&mut out, Severity::Warning, "run \u{17d8}", &["界"], caps);
+        fix_box(&mut out, &FixBox { title: "fix", options: &options }, caps);
+        assert!(out.lines().all(|line| visible_width(line) <= usize::from(width)), "width={width}\n{out}");
+        assert_eq!(out.contains('╭'), width >= 5);
+    }
+    out.clear();
+    let guidance = lint_fix_box("unproven-unsafe").expect("proof guidance");
+    fix_box(&mut out, &guidance, Caps::RICH);
+    assert!(!out.contains('`'), "{out}");
+}

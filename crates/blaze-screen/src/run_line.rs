@@ -36,6 +36,8 @@ pub const ALT_SCREEN_QUIET_MS: u64 = 200;
 /// Emergency raw escape sequence restoring the primary screen, cursor visibility, autowrap,
 /// and clearing OSC 9;4 progress (for signal handlers and panic hooks without a `Terminal`).
 pub const LEAVE_ALT_EMERGENCY: &[u8] = b"\x1b[?25h\x1b[?7h\x1b[?1049l\x1b]9;4;0\x07";
+/// Recover after a partial remote update left SGR, autowrap or synchronized output active.
+pub const ERASE_REMOTE_EMERGENCY: &[u8] = b"\x1b[0m\x1b[?7h\r\x1b[2K\x1b[?2026l";
 /// The live status is redrawn at most this often.
 pub const RUN_EVERY_MS: u64 = 50;
 /// The bytes of an item's path the single-line status keeps: its end, the part that names the item.
@@ -327,6 +329,10 @@ impl StatusBlock<'_> {
 pub enum StatusFrame<'a> {
     /// Single line drawn at the cursor (over what was drawn before).
     Draw(StatusLine<'a>),
+    /// Remote runs own one full row until the executable starts.
+    Remote { label: &'a str, cols: u16, unicode: bool },
+    /// Clear the full remote row and place the cursor in column one.
+    EraseRemote,
     /// Multi-line inline TUI block drawn in-place over `prev_rows`, leaving the cursor at row 0.
     DrawBlock(StatusBlock<'a>),
     /// Enters the alternate screen, renders the adaptive full-screen dashboard, and updates
@@ -509,6 +515,7 @@ pub struct RunStatus {
     command: Command,
     now: u64,
     stage: Option<Stage>,
+    remote: bool,
     /// Live stage progress verb and `(done, total)` counts when inside a checking/building phase.
     progress: Option<(&'static str, u32, u32)>,
     /// Structured grouped activity snapshot when reporting live build tasks.
@@ -561,6 +568,7 @@ impl RunStatus {
             command: opts.command,
             now: 0,
             stage: None,
+            remote: false,
             progress: None,
             activity: None,
             dashboard: None,
@@ -587,6 +595,26 @@ impl RunStatus {
             changed: false,
             tenth: 0,
         }
+    }
+
+    /// Stay dormant until a network request or a source build actually starts.
+    pub fn remote(caps: Caps) -> Self {
+        let mut line = Self::new(RunStatusOpts { caps, command: Command::Run });
+        line.remote = true;
+        line.held = true;
+        line
+    }
+
+    /// A cached checkout may still need compilation. Keep its label ready until a build
+    /// starts, without painting anything on a warm image hit (even if the disk is slow).
+    pub fn remote_phase(&mut self, now_ms: u64, label: &str, active: bool) {
+        self.at(now_ms);
+        if self.started || (self.target_str() == Some(label) && self.held != active) {
+            return;
+        }
+        self.target_len = u8::try_from(copy_prefix(label, &mut self.target)).expect("target length fits");
+        self.held = !active || self.target_len == 0;
+        self.changed = true;
     }
 
     /// Time has passed: it is `now_ms`.
@@ -676,6 +704,21 @@ impl RunStatus {
     /// One event, at `now_ms`.
     pub fn see(&mut self, now_ms: u64, step: Step<'_>) {
         self.at(now_ms);
+        if self.remote {
+            // Never redraw over a running child, including during lazy JIT requests.
+            if !self.started {
+                match step {
+                    Step::Started => self.started = true,
+                    Step::Says => self.held = true,
+                    Step::Began(Stage::BodyIds | Stage::Linking) if self.held && self.target_len > 0 => {
+                        self.held = false;
+                        self.changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         self.held = false;
         self.changed = true;
         match step {
@@ -862,8 +905,10 @@ impl RunStatus {
     }
 
     /// Erase frame matching the currently drawn row count.
-    fn erase_frame(rows: u16) -> StatusFrame<'static> {
-        if rows > 1 {
+    fn erase_frame(&self, rows: u16) -> StatusFrame<'static> {
+        if self.remote {
+            StatusFrame::EraseRemote
+        } else if rows > 1 {
             StatusFrame::EraseLines(rows)
         } else {
             StatusFrame::Erase
@@ -945,7 +990,19 @@ impl RunStatus {
                 return None;
             }
             self.changed = true;
-            return Some(Self::erase_frame(prev));
+            return Some(self.erase_frame(prev));
+        }
+        if self.remote {
+            if !self.changed && self.drawn_rows > 0 {
+                return None;
+            }
+            self.drawn_rows = 1;
+            self.changed = false;
+            return Some(StatusFrame::Remote {
+                label: self.target_str().expect("remote phase has a label"),
+                cols: self.caps.cols,
+                unicode: self.caps.unicode,
+            });
         }
         if self.in_alt_screen && !self.wants_alt_screen() {
             self.in_alt_screen = false;
@@ -1205,6 +1262,9 @@ impl RunStatus {
         if self.in_alt_screen && !self.wants_alt_screen() {
             return Some(self.now);
         }
+        if self.remote && self.drawn_rows > 0 && !self.changed {
+            return None;
+        }
         let shows_at = match (self.started, self.waiting_since) {
             (false, _) => self.quiet_ms(),
             (true, Some(since)) => since.saturating_add(RUN_QUIET_MS),
@@ -1231,7 +1291,7 @@ impl RunStatus {
         }
         let prev = core::mem::replace(&mut self.drawn_rows, 0);
         if prev > 0 {
-            Some(Self::erase_frame(prev))
+            Some(self.erase_frame(prev))
         } else {
             None
         }
@@ -1336,9 +1396,8 @@ pub fn write_elapsed_secs(out: &mut dyn fmt::Write, elapsed_ms: u64) -> fmt::Res
     }
 }
 
-/// Formats a launched binary and its arguments inside backticks (`` `bin arg1 "arg 2"` ``).
+/// Formats the command payload. The report pen supplies code styling or plain delimiters.
 pub fn write_command_line(out: &mut dyn fmt::Write, bin: &str, args: &[&str]) -> fmt::Result {
-    out.write_char('`')?;
     out.write_str(bin)?;
     for arg in args {
         out.write_char(' ')?;
@@ -1356,7 +1415,7 @@ pub fn write_command_line(out: &mut dyn fmt::Write, bin: &str, args: &[&str]) ->
             out.write_str(arg)?;
         }
     }
-    out.write_char('`')
+    Ok(())
 }
 
 impl<const N: usize> LineBuf<N> {
@@ -1412,6 +1471,79 @@ mod tests {
 
     fn status(cols: u16) -> RunStatus {
         RunStatus::new(RunStatusOpts { caps: caps(cols), command: Command::Run })
+    }
+
+    #[test]
+    fn remote_run_replaces_one_line_and_gives_the_child_the_terminal() {
+        let mut line = RunStatus::remote(caps(80));
+        line.remote_phase(0, "Fetching ripgrep", true);
+        line.at(RUN_QUIET_MS - 1);
+        assert_eq!(line.frame(), None);
+        line.at(RUN_QUIET_MS);
+        let mut raw = LineBuf::<256>::new();
+        encode_status(&line.frame().expect("fetch"), &Terminal::PIPE, &mut raw).expect("fits");
+        assert_eq!(raw.as_str(), "\x1b[?2026h\x1b[?7l\r\x1b[2KFetching ripgrep…\x1b[?7h\x1b[?2026l");
+        line.remote_phase(300, "Building ripgrep (3e85c6c) from source", true);
+        raw.clear();
+        encode_status(&line.frame().expect("source build"), &Terminal::PIPE, &mut raw).expect("fits");
+        assert!(raw.as_str().contains("\r\x1b[2KBuilding ripgrep (3e85c6c) from source…"));
+        assert!(!raw.as_str().contains('\n'));
+        line.see(500, Step::Began(Stage::Checking));
+        assert_eq!(line.frame(), None);
+        line.see(600, Step::Started);
+        raw.clear();
+        encode_status(&line.frame().expect("erase"), &Terminal::PIPE, &mut raw).expect("fits");
+        assert_eq!(raw.as_str(), "\r\x1b[2K");
+        line.see(700, Step::Waits);
+        line.at(5_000);
+        assert_eq!(line.frame(), None);
+        assert_eq!(line.finish(), None);
+    }
+
+    #[test]
+    fn remote_width_is_bounded_even_for_wide_targets() {
+        for cols in 10..80 {
+            let mut line = RunStatus::remote(caps(cols));
+            line.remote_phase(500, "Building 界界界界界界界界界界界界界界界界 (3e85c6c) from source", true);
+            let mut raw = LineBuf::<256>::new();
+            encode_status(&line.frame().expect("build"), &Terminal::PIPE, &mut raw).expect("fits");
+            let text = raw.as_str().strip_prefix("\x1b[?2026h\x1b[?7l\r\x1b[2K").expect("redraw")
+                .strip_suffix("\x1b[?7h\x1b[?2026l").expect("end sync");
+            assert!(blaze_unicode::str_width(text) < usize::from(cols));
+            assert!(text.ends_with('…'));
+        }
+    }
+
+    #[test]
+    fn remote_label_preserves_whole_graphemes_and_erases_before_diagnostics() {
+        let mut line = RunStatus::remote(caps(10));
+        line.remote_phase(500, "1234567❤️", true);
+        let mut raw = LineBuf::<128>::new();
+        encode_status(&line.frame().expect("draw"), &Terminal::PIPE, &mut raw).expect("fits");
+        assert!(raw.as_str().contains("1234567…"));
+        assert_eq!(line.next_ms(), None);
+        line.see(501, Step::Says);
+        assert_eq!(line.frame(), Some(StatusFrame::EraseRemote));
+        assert_eq!(line.finish(), None);
+    }
+
+    #[test]
+    fn remote_cache_hit_pipe_and_error_paths() {
+        let mut warm = RunStatus::remote(caps(80));
+        warm.remote_phase(500, "Building ripgrep", false);
+        warm.see(1_000, Step::Began(Stage::Checking));
+        assert_eq!(warm.frame(), None);
+        let mut miss = warm.clone();
+        warm.see(2_000, Step::Started);
+        assert_eq!(warm.frame(), None);
+        assert_eq!(warm.finish(), None);
+        miss.see(2_000, Step::Began(Stage::BodyIds));
+        assert!(matches!(miss.frame(), Some(StatusFrame::Remote { .. })));
+        assert_eq!(miss.finish(), Some(StatusFrame::EraseRemote));
+        let mut pipe = RunStatus::remote(Caps::PIPE);
+        pipe.remote_phase(10_000, "Building ripgrep", true);
+        assert_eq!(pipe.frame(), None);
+        assert_eq!(pipe.finish(), None);
     }
 
     fn check_status(cols: u16, rows: u16) -> RunStatus {
@@ -1847,9 +1979,9 @@ mod tests {
         buf.clear();
         let mut cmd = LineBuf::<128>::new();
         write_command_line(&mut cmd, "hello", &["--port", "8080", "two words", ""]).expect("cmd fits");
-        assert_eq!(cmd.as_str(), "`hello --port 8080 \"two words\" \"\"`");
+        assert_eq!(cmd.as_str(), "hello --port 8080 \"two words\" \"\"");
         write_status_line(&mut buf, &plain, StatusVerb::Running, format_args!("{}", cmd.as_str())).expect("fits");
-        assert_eq!(buf.as_str(), "     Running `hello --port 8080 \"two words\" \"\"`\n");
+        assert_eq!(buf.as_str(), "     Running hello --port 8080 \"two words\" \"\"\n");
 
         // Colored output (both ANSI 16 and truecolor terminals) always emits Cargo's standard
         // ANSI 16 bold green (`\x1b[1;32m`) for every status verb so it matches the terminal theme.
@@ -1871,8 +2003,8 @@ mod tests {
             assert_eq!(buf.as_str(), "    \x1b[1;32mFinished\x1b[0m hello in 0.14s\n");
 
             buf.clear();
-            write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("`hello`")).expect("fits");
-            assert_eq!(buf.as_str(), "     \x1b[1;32mRunning\x1b[0m `hello`\n");
+            write_status_line(&mut buf, terminal, StatusVerb::Running, format_args!("hello")).expect("fits");
+            assert_eq!(buf.as_str(), "     \x1b[1;32mRunning\x1b[0m hello\n");
         }
 
         // Long durations format with minutes and hundredths.
