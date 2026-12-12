@@ -1193,6 +1193,12 @@ static bool cc_compile_logged(
             if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = sources[i];
         }
+        if (!compile_only) {
+            if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            /* Match the Rust Windows compiler's stack reserve for recursive AST walks. */
+            argv[argc++] = "/link";
+            argv[argc++] = "/STACK:16777216";
+        }
         argv[argc] = NULL;
     } else {
         argv[argc++] = cc->bin;

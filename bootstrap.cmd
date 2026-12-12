@@ -23,8 +23,10 @@ if "%CC_BIN%"=="" (
 
 set "SOURCE_DATE_EPOCH=0"
 set "IS_CL=0"
-if /i "%CC_BIN%"=="cl" set "IS_CL=1"
-if /i "%CC_BIN%"=="cl.exe" set "IS_CL=1"
+for %%C in ("%CC_BIN%") do (
+    if /i "%%~nxC"=="cl" set "IS_CL=1"
+    if /i "%%~nxC"=="cl.exe" set "IS_CL=1"
+)
 if "%IS_CL%"=="1" (
     "%CC_BIN%" /nologo /TC /O2 /Fe:target\bootstrap\driver.exe /Fo:target\bootstrap\ tools\mblaze\bootstrap.c || (popd >nul & exit /b 1)
 ) else (
