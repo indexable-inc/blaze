@@ -949,6 +949,17 @@ fn emit_macro_files<'a>(
     let member_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.members.get(idx).copied().unwrap_or(false));
     let path_in_scope = |idx: usize| scoped_reach.as_ref().is_none_or(|r| r.paths.get(idx).copied().unwrap_or(false));
 
+    // The layout has resolved explicit and implicit build scripts and path
+    // proc macros. Their sandboxes and module digests need real checkout paths.
+    if let Some(tree) = crate::source_tree::active_source_tree() {
+        let mut selected = units.members.iter().enumerate()
+            .filter(|(idx, _)| member_in_scope(*idx))
+            .chain(units.path_packages.iter().enumerate().filter(|(idx, _)| path_in_scope(*idx)));
+        if selected.any(|(_, pkg)| pkg.build.is_some() || pkg.lib.iter().any(|lib| lib.proc_macro)) {
+            tree.prepare_native_inputs(cx, root, frame)?;
+        }
+    }
+
     let mut whole_dirs: blaze_own::BTreeSet<&'a str, &Frame> = blaze_own::BTreeSet::new_in(frame);
     let mut dep_stack: Vec<(bool, usize), &Frame> = Vec::new_in(frame);
     let mut seen_pkgs: blaze_own::BTreeSet<(bool, usize), &Frame> = blaze_own::BTreeSet::new_in(frame);
@@ -1281,114 +1292,126 @@ struct Walked<'a> {
     digest: ContentId,
 }
 
-/// Extracts the exact `[build-dependencies]` and `[target.*.build-dependencies]` package names
-/// declared in `<dir>/Cargo.toml` (resolving `package = "..."` aliases and workspace-inherited
-/// `[workspace.dependencies]` renames). Returns `None` if the manifest is absent or unreadable,
-/// in which case callers fall back conservatively to walking all `Cargo.lock` edges of the root.
-fn build_dep_package_names<'f>(
+/// Read through the same checkout view as layout, including on a standing graph read-back.
+/// A missing or malformed manifest must not change which lock edges key the script.
+fn with_script_manifest<R>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    path: &str,
+    frame: &Frame,
+    read: impl FnOnce(&blaze_toml::Document<'_, '_>) -> R,
+) -> Result<R, CliError> {
+    let mut bytes = Bytes::new_in(frame, "build-dependencies manifest scan");
+    sweep::read_checkout_file(cx, root, path, &mut bytes)?;
+    let refused = |err: &dyn core::fmt::Display| {
+        CliError::Program(crate::ManifestRefused::of(&format_args!("{path}: {err}"), frame))
+    };
+    let text = core::str::from_utf8(bytes.as_slice()).map_err(|err| refused(&err))?;
+    blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, read).map_err(|err| refused(&err))
+}
+
+fn script_manifest_path<'f>(dir: &str, frame: &'f Frame) -> &'f str {
+    if dir.is_empty() {
+        MANIFEST
+    } else {
+        &*frame.alloc_str(bstd::mem::format_in!(frame, "{dir}/{MANIFEST}").as_str())
+    }
+}
+
+/// Like layout's root search, stop at the nearest enclosing workspace that
+/// hasn't excluded the package. The checkout anchor bounds the search.
+fn enclosing_script_workspace<'f>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
     dir: &str,
     frame: &'f Frame,
-) -> Option<blaze_own::BTreeSet<&'f str, &'f Frame>> {
-    let manifest_rel = if dir.is_empty() {
-        blaze_own::String::from_str_in("Cargo.toml", frame)
-    } else {
-        let mut s = blaze_own::String::with_capacity_in(dir.len() + 1 + "Cargo.toml".len(), frame);
-        s.push_str(dir);
-        s.push('/');
-        s.push_str("Cargo.toml");
-        s
-    };
-    #[derive(Clone, Copy)]
-    struct BuildDepScanIgnore;
-    impl bstd::error::Why for BuildDepScanIgnore {
-        fn id(self) -> &'static str {
-            "units-build-dep-scan: optional build-dependencies manifest scan fell back to conservative lock closure on read/parse error"
+) -> Result<&'f str, CliError> {
+    let mut ancestor = dir;
+    while !ancestor.is_empty() {
+        ancestor = ancestor.rsplit_once('/').map_or("", |(parent, _)| parent);
+        let path = script_manifest_path(ancestor, frame);
+        let relative = dir[ancestor.len()..].trim_start_matches('/');
+        if sweep::stat_checkout_entry(cx, root, path)?.is_some()
+            && with_script_manifest(cx, root, path, frame, |doc| {
+                doc.root().get("workspace").is_some_and(|ws| !crate::run_package::left_out(&ws, relative))
+            })?
+        {
+            return Ok(path);
         }
     }
-    let path = match bstd::path::Path::new(manifest_rel.as_str()) {
-        Ok(p) => p,
-        Err(err) => {
-            bstd::error::ignored(err, BuildDepScanIgnore);
-            return None;
-        }
-    };
-    let mut bytes = Bytes::new_in(frame, "build-dependencies manifest scan");
-    if let Err(err) = root.read_all(cx, &path, &mut bytes) {
-        bstd::error::ignored(err, BuildDepScanIgnore);
-        return None;
-    }
-    let text = match core::str::from_utf8(bytes.as_slice()) {
-        Ok(t) => t,
-        Err(err) => {
-            bstd::error::ignored(err, BuildDepScanIgnore);
-            return None;
-        }
-    };
-    let (mut names, workspace_keys) = match blaze_toml::Document::with_parsed(text, blaze_toml::Limits::CARGO, frame, |doc| {
-        let mut names: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
-        let mut ws_keys: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    Err(CliError::Program(crate::ManifestRefused::of(
+        &format_args!("{}: no workspace for inherited build dependencies", script_manifest_path(dir, frame)), frame,
+    )))
+}
+
+/// Reconstruct the layout's `DepKind::Build` names for a checkout script. The persisted
+/// graph's lock edges do not distinguish build, runtime and dev dependencies.
+fn build_dep_package_names<'f>(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    dir: &str,
+    kind: blaze_world::PathKind,
+    frame: &'f Frame,
+) -> Result<blaze_own::BTreeSet<&'f str, &'f Frame>, CliError> {
+    let manifest = script_manifest_path(dir, frame);
+    let mut names: blaze_own::BTreeSet<&'f str, &'f Frame> = blaze_own::BTreeSet::new_in(frame);
+    let mut workspace_keys: Vec<&'f str, &'f Frame> = Vec::new_in(frame);
+    let (own_workspace, explicit) = with_script_manifest(cx, root, manifest, frame, |doc| {
         let mut collect = |table: blaze_toml::Item<'_, '_, '_>| {
-            for dep in table.children() {
-                if let Some(pkg) = dep.get("package").and_then(|p| p.as_str()) {
-                    names.insert(&*frame.alloc_str(pkg));
-                } else {
-                    let key: &'f str = &*frame.alloc_str(dep.key());
-                    names.insert(key);
+            // Match blaze-manifest layout/raw.rs dep_tables, including pre-2024 spelling.
+            for spelling in ["build-dependencies", "build_dependencies"] {
+                let Some(deps) = table.get(spelling) else { continue };
+                for dep in deps.children() {
                     if dep.get("workspace").and_then(|w| w.as_bool()) == Some(true) {
-                        ws_keys.push(key);
+                        workspace_keys.push(&*frame.alloc_str(dep.key()));
+                    } else {
+                        let package = dep.get("package").and_then(|p| p.as_str()).unwrap_or(dep.key());
+                        names.insert(&*frame.alloc_str(package));
                     }
                 }
             }
         };
-        if let Some(bd) = doc.root().get("build-dependencies") {
-            collect(bd);
-        }
+        collect(doc.root());
         if let Some(targets) = doc.root().get("target") {
             for target in targets.children() {
-                if let Some(bd) = target.get("build-dependencies") {
-                    collect(bd);
-                }
+                collect(target);
             }
         }
-        (names, ws_keys)
-    }) {
-        Ok(v) => v,
-        Err(err) => {
-            bstd::error::ignored(err, BuildDepScanIgnore);
-            return None;
-        }
-    };
+        let explicit = doc.root().get("package").and_then(|p| p.get("workspace"))
+            .and_then(|w| w.as_str()).map(|path| &*frame.alloc_str(path));
+        (doc.root().get("workspace").is_some(), explicit)
+    })?;
     if !workspace_keys.is_empty() {
-        let ws_manifest = active_manifest_path(frame).unwrap_or("Cargo.toml");
-        match bstd::path::Path::new(ws_manifest) {
-            Ok(ws_path) => {
-                let mut ws_bytes = Bytes::new_in(frame, "workspace dependencies alias scan");
-                match root.read_all(cx, &ws_path, &mut ws_bytes) {
-                    Ok(_) => match core::str::from_utf8(ws_bytes.as_slice()) {
-                        Ok(ws_text) => {
-                            if let Err(err) = blaze_toml::Document::with_parsed(ws_text, blaze_toml::Limits::CARGO, frame, |doc| {
-                                if let Some(ws_deps) = doc.root().get("workspace").and_then(|w| w.get("dependencies")) {
-                                    for &key in workspace_keys.iter() {
-                                        if let Some(pkg) = ws_deps.get(key).and_then(|d| d.get("package")).and_then(|p| p.as_str()) {
-                                            names.insert(&*frame.alloc_str(pkg));
-                                        }
-                                    }
-                                }
-                            }) {
-                                bstd::error::ignored(err, BuildDepScanIgnore);
-                            }
-                        }
-                        Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
-                    },
-                    Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
+        let path = match kind {
+            blaze_world::PathKind::Member => active_root_manifest(frame),
+            blaze_world::PathKind::External if own_workspace => manifest,
+            blaze_world::PathKind::External => match explicit {
+                Some(rel) => {
+                    let base = crate::run_package::join_within_ceiling(dir, rel, frame).ok_or_else(|| {
+                        CliError::Program(crate::ManifestRefused::of(
+                            &format_args!("{manifest}: package.workspace '{rel}' leaves the checkout"), frame,
+                        ))
+                    })?;
+                    script_manifest_path(base, frame)
                 }
+                None => enclosing_script_workspace(cx, root, dir, frame)?,
+            },
+        };
+        with_script_manifest(cx, root, path, frame, |doc| {
+            let deps = doc.root().get("workspace").and_then(|w| w.get("dependencies"));
+            for &key in workspace_keys.iter() {
+                let Some(dep) = deps.and_then(|table| table.get(key)) else {
+                    return Err(CliError::Program(crate::ManifestRefused::of(
+                        &format_args!("{path}: missing workspace.dependencies.{key} required by {manifest}"), frame,
+                    )));
+                };
+                let package = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+                names.insert(&*frame.alloc_str(package));
             }
-            Err(err) => bstd::error::ignored(err, BuildDepScanIgnore),
-        }
+            Ok(())
+        })??;
     }
-    Some(names)
+    Ok(names)
 }
 
 /// The one lock walk of [`emit_proc_macro_lock_files`] and [`script_closure_digests`] (rule 30):
@@ -1409,11 +1432,11 @@ fn closure_digests<'a, 'f>(
     frame: &'f Frame,
 ) -> Result<Vec<Walked<'a>, &'f Frame>, CliError> {
     let pkg_count = lock.packages.len();
-    let mut dir_of_lock: Vec<Option<&str>, &Frame> = Vec::with_capacity_in(pkg_count, frame);
+    let mut dir_of_lock: Vec<Option<&crate::graph::CheckoutDir>, &Frame> = Vec::with_capacity_in(pkg_count, frame);
     dir_of_lock.resize(pkg_count, None);
     for entry in checkout_dirs.iter() {
         if let Some(slot) = dir_of_lock.get_mut(entry.id.index()) {
-            *slot = Some(entry.dir.as_str());
+            *slot = Some(entry);
         }
     }
     let mut seen_gen: Vec<u32, &Frame> = Vec::with_capacity_in(pkg_count, frame);
@@ -1452,7 +1475,7 @@ fn closure_digests<'a, 'f>(
             let build_dep_filter = if own == OwnDir::Out
                 && let Some(Some(root_dir)) = dir_of_lock.get(root_id.index())
             {
-                build_dep_package_names(cx, root, root_dir, frame)
+                Some(build_dep_package_names(cx, root, root_dir.dir.as_str(), root_dir.kind, frame)?)
             } else {
                 None
             };
@@ -1477,7 +1500,8 @@ fn closure_digests<'a, 'f>(
             }
             while let Some(id) = lock_stack.pop() {
                 let kept = own == OwnDir::In || id != root_id;
-                if kept && let Some(Some(dir)) = dir_of_lock.get(id.index()) {
+                if kept && let Some(Some(entry)) = dir_of_lock.get(id.index()) {
+                    let dir = entry.dir.as_str();
                     closure_dirs.push(dir);
                     needed_dirs.insert(dir);
                 }
@@ -3769,7 +3793,7 @@ dev-dep = { path = \"../dev-dep\" }
             };
             let graph = mk_graph();
             let ro = root.read_only();
-            let files = crate::macro_files::script_files_digest_in_dir(&cx, &ro, "crates/app", "build.rs", frame, frame);
+            let files = Some(crate::macro_files::script_files_digest_in_dir(&cx, &ro, "crates/app", "build.rs", frame, frame).expect("script files"));
             let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 &graph,
                 None,
@@ -3779,7 +3803,8 @@ dev-dep = { path = \"../dev-dep\" }
                     members
                         .iter()
                         .find(|p| p.id == dep_pkg)
-                        .and_then(|p| crate::macro_files::package_files_digest_in_dir(&cx, &ro, p.dir.as_str(), frame, frame))
+                        .map(|p| crate::macro_files::package_files_digest_in_dir(&cx, &ro, p.dir.as_str(), frame, frame))
+                        .expect("build dependency member")
                 },
                 frame,
             )
@@ -4172,6 +4197,41 @@ cfg-if = { path = \"../outside/cfg-if\" }
                 assert_eq!((package.as_str(), dep.as_str(), path.as_str()), ("[patch.crates-io]", "cfg-if", "../outside/cfg-if"));
             }
             other => panic!("expected PathOutsideAnchor for outside-anchor [patch.crates-io], got {}", match other { Err(e) => format!("{e}"), _ => "Ok".into() }),
+        }
+    }
+
+    #[test]
+    fn script_build_edges_include_legacy_tables_and_resolve_aliases() {
+        let io = Io::simulated(SimWorld::new(77, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+        let root = io.need_fs().expect("fs").open_dir(&cx, &Path::new("ws").expect("ws")).expect("open");
+        let put = |path: &str, text: &str| {
+            root.publish(&cx, &Path::new(path).expect("path"), Content::bytes(text.as_bytes()), Durable::No).expect("write");
+        };
+        put("Cargo.toml", r#"[workspace.dependencies]
+helper = { package = "real-helper", version = "1" }
+"#);
+        put("app/Cargo.toml", r#"[dependencies]
+runtime = "1"
+[build_dependencies]
+helper.workspace = true
+[target.'cfg(unix)'.build_dependencies]
+native = { package = "real-native", version = "1" }
+"#);
+        let names = build_dep_package_names(&cx, &root, "app", blaze_world::PathKind::Member, cx.frame()).expect("build dependencies");
+        assert!(names.contains("real-helper"));
+        assert!(names.contains("real-native"));
+        assert!(!names.contains("helper"));
+        assert!(!names.contains("runtime"));
+        assert!(build_dep_package_names(&cx, &root, "missing", blaze_world::PathKind::Member, cx.frame()).is_err());
+
+        put("vendor/Cargo.toml", "[workspace.dependencies]\nhelper = { package = \"nested-helper\", version = \"1\" }\n");
+        put("vendor/libs/pkg/Cargo.toml", "[build-dependencies]\nhelper.workspace = true\n");
+        put("other/Cargo.toml", "[package]\nworkspace = \"../vendor\"\n[build-dependencies]\nhelper.workspace = true\n");
+        for dir in ["vendor/libs/pkg", "other"] {
+            let names = build_dep_package_names(&cx, &root, dir, blaze_world::PathKind::External, cx.frame()).expect("nested workspace");
+            assert!(names.contains("nested-helper"));
+            assert!(!names.contains("real-helper"));
         }
     }
 

@@ -1,5 +1,5 @@
 //! Checkout source reads and live edits. Local checkouts read from the filesystem.
-//! Generated workspaces and remote Git PACKs are served entirely from memory.
+//! Generated workspaces and remote Git PACKs serve compiler reads from memory.
 
 use core::cell::RefCell;
 use core::ops::Bound::{Included, Unbounded};
@@ -388,12 +388,32 @@ struct OverlayHolder {
 /// A checkout snapshot with live file edits.
 pub(crate) struct SourceTree {
     heap: &'static Heap,
+    remote_commit: Option<Oid>,
+    remote_executables: BTreeSet<String>,
     base: BaseIndex,
     overlay: RwLock<OverlayHolder>,
     /// `true` for local checkouts (disk fallback allowed on uncached misses); `false` for remote
-    /// GitHub PACK v2 checkouts (zero unpacked working-tree files on disk).
+    /// GitHub PACK v2 checkouts (the PACK remains authoritative for compiler reads).
     has_disk_backing: bool,
     stats: SourceTreeStats,
+}
+
+/// Only an untracked regular file beside its intended target can be an
+/// interrupted bstd publish: `.<leaf>.[<16 hex nonce>.]<sequence>.bstd-new`.
+fn checkout_temporary(leaf: &str, expected: &[(String, bool)]) -> bool {
+    let Some(tagged) = leaf.strip_prefix('.').and_then(|s| s.strip_suffix(".bstd-new")) else {
+        return false;
+    };
+    let Some((stem, sequence)) = tagged.rsplit_once('.') else { return false };
+    if sequence.starts_with('+') || sequence.parse::<u64>().is_err() {
+        return false;
+    }
+    let tracked_file = |name: &str| {
+        expected.binary_search_by(|(entry, _)| entry.as_str().cmp(name)).is_ok_and(|i| !expected[i].1)
+    };
+    tracked_file(stem) || stem.rsplit_once('.').is_some_and(|(name, nonce)| {
+        nonce.len() == 16 && nonce.bytes().all(|b| b.is_ascii_hexdigit()) && tracked_file(name)
+    })
 }
 
 impl SourceTree {
@@ -406,6 +426,8 @@ impl SourceTree {
         let BaseTree { index, overlay } = base;
         Self {
             heap,
+            remote_commit: None,
+            remote_executables: BTreeSet::new(),
             base: index,
             overlay: RwLock::new(OverlayHolder {
                 overlay,
@@ -432,23 +454,41 @@ impl SourceTree {
         pack_bytes: &[u8],
         heap: &'static Heap,
     ) -> Result<Self, String> {
-        use blaze_git_fetch::{Index, PackLimits, TreeLimits, files};
+        use blaze_git_fetch::{Index, Mode, PackLimits, TreeLimits, files};
 
         let alloc = heap.alloc();
         let limits = PackLimits::SHIPPED;
         let mut index = Index::new_in(pack_bytes, limits, alloc)
             .map_err(|error| format!("invalid Git PACK: {error:?}"))?;
         let mut listed = Vec::new();
+        let mut executables = BTreeSet::new();
         let mut unsupported = None;
         files(&mut index, commit_oid, TreeLimits::SHIPPED, alloc, |file| {
-            if let Some(object) = file.object {
-                listed.push((file.path.to_owned(), object));
-            } else if unsupported.is_none() {
-                unsupported = Some(file.path.to_owned());
+            if unsupported.is_some() {
+                return;
+            }
+            match (file.mode, file.object) {
+                (Mode::File | Mode::Exec, Some(object)) => {
+                    if file.mode == Mode::Exec {
+                        executables.insert(file.path.to_owned());
+                    }
+                    listed.push((file.path.to_owned(), object));
+                }
+                // The virtual tree has no link resolution. Never serve the target
+                // pathname as the file's contents or follow it on disk.
+                (Mode::Symlink, _) => {
+                    unsupported = Some(format!("Git PACK contains an unsupported symlink at {}", file.path));
+                }
+                (Mode::Submodule, _) => {
+                    unsupported = Some(format!("Git PACK contains an unavailable submodule at {}", file.path));
+                }
+                (Mode::File | Mode::Exec, None) => {
+                    unsupported = Some(format!("Git PACK lacks the blob at {}", file.path));
+                }
             }
         }).map_err(|error| format!("could not read tree for {commit_oid}: {error:?}"))?;
-        if let Some(path) = unsupported {
-            return Err(format!("Git PACK contains an unavailable submodule at {path}"));
+        if let Some(error) = unsupported {
+            return Err(error);
         }
 
         let mut files = BTreeMap::new();
@@ -469,7 +509,101 @@ impl SourceTree {
             }
         }
         let base = BaseTree::from_files(files);
-        Ok(Self::from_base(base, false, heap))
+        let mut tree = Self::from_base(base, false, heap);
+        tree.remote_commit = Some(commit_oid);
+        tree.remote_executables = executables;
+        Ok(tree)
+    }
+
+    /// Native scripts and path macros can open arbitrary checkout-relative inputs.
+    /// Project the complete verified snapshot only for layouts that need that API.
+    /// Files become visible atomically. The next opener checks every existing entry
+    /// and can complete an interrupted projection without trusting a marker.
+    pub(crate) fn prepare_native_inputs(
+        &self, cx: &bstd::cx::Cx, root: &Dir<ReadWrite>, frame: &Frame,
+    ) -> Result<(), crate::CliError> {
+        use bstd::fs::{Content, Durable, EntryKind, FileMode};
+        use bstd::path::Path;
+        use crate::CliError;
+
+        let Some(commit) = self.remote_commit else { return Ok(()) };
+        let Some(name) = root.name().name() else {
+            return Err(CliError::Text { what: "missing GitHub checkout anchor for native inputs" });
+        };
+        let anchor = name.as_str();
+        // Fs::home names the anchor relative to HOME on native drivers, and
+        // beneath the simulated home prefix on the single simulation driver.
+        let expected_anchor = format!("{}/pack-{commit}", crate::remote_checkout::REMOTE_CHECKOUTS);
+        if !anchor.strip_suffix(expected_anchor.as_str()).is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/')) {
+            return Err(CliError::Changed { paths: anchor.to_owned() });
+        }
+        let home = root.world().need_fs()?.root();
+        let lock = home.lock_exclusive(cx, &Path::new(&format!("{anchor}.lock"))?)?;
+        let guard = self.overlay.read().map_err(|error| CliError::Changed {
+            paths: format!("{anchor}: cannot read source overlay: {error}"),
+        })?;
+        if !guard.entries.is_empty() {
+            return Err(CliError::Changed { paths: anchor.to_owned() });
+        }
+        let mut buf = Bytes::new_in(frame, "verifying native checkout input");
+        // BTreeMap order visits each parent before its children.
+        for (dir, expected) in &self.base.dirs {
+            let folder = if dir.is_empty() { anchor.to_owned() } else { format!("{anchor}/{dir}") };
+            let entries = home.entries_confined(cx, &Path::new(&folder)?)?
+                .ok_or_else(|| CliError::Changed { paths: folder.clone() })?;
+            for (leaf, kind) in entries.iter() {
+                // The engine writes profiles and package indexes between runs.
+                // The sandbox excludes this root directory from served inputs.
+                if dir.is_empty() && leaf == crate::clean::CHECKOUT_STATE && kind == EntryKind::Dir {
+                    continue;
+                }
+                match expected.binary_search_by(|(name, _)| name.as_str().cmp(leaf)) {
+                    Ok(i) if kind == (if expected[i].1 { EntryKind::Dir } else { EntryKind::File }) => {}
+                    Err(_) if kind == EntryKind::File && checkout_temporary(leaf, expected) => {
+                        // The checkout lock excludes a live publisher. This can
+                        // also be a second link to an already published file.
+                        root.remove(cx, &Path::new(&join_rel(dir, leaf))?, Durable::No)?;
+                    }
+                    _ => return Err(CliError::Changed { paths: format!("{folder}/{leaf}") }),
+                }
+            }
+            for (leaf, is_dir) in expected {
+                let rel = join_rel(dir, leaf);
+                let path = Path::new(&rel)?;
+                let existing = entries.find(leaf);
+                if *is_dir {
+                    if existing.is_none() {
+                        root.make_dir(cx, &path, Durable::No)?;
+                    }
+                    continue;
+                }
+                let bytes = guard.overlay.lookup(&rel).ok_or_else(|| CliError::Changed { paths: rel.clone() })?;
+                if let Some(i) = existing {
+                    buf.clear();
+                    if entries.len_of(i) != bytes.len() as u64
+                        || root.read_all_confined(cx, &path, &mut buf)? != bytes.len()
+                        || buf.as_slice() != bytes
+                    {
+                        return Err(CliError::Changed { paths: rel });
+                    }
+                } else if !root.publish_if_absent(cx, &path, Content::bytes(bytes), Durable::No)? {
+                    return Err(CliError::Changed { paths: rel });
+                }
+                if cfg!(unix) {
+                    let mode = if self.remote_executables.contains(&rel) { FileMode::EXECUTABLE } else { FileMode::FILE };
+                    // Repair older checkouts and interruptions between publication
+                    // and chmod. Never chmod an existing, possibly shared inode.
+                    if existing.map_or(0, |i| entries.mode(i) & 0o111) != (mode.bits() & 0o111) {
+                        if existing.is_some() {
+                            root.publish(cx, &path, Content::bytes(bytes), Durable::No)?;
+                        }
+                        root.set_mode(cx, &path, mode, Durable::No)?;
+                    }
+                }
+            }
+        }
+        lock.unlock(cx)?;
+        Ok(())
     }
 
     pub(crate) fn apply_workspace_edit(

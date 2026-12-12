@@ -455,7 +455,7 @@ pub(crate) struct Scripts<'f> {
     files: std::vec::Vec<(LockId, Files<'f>), Global>,
     /// Memoized checkout path-package `files_digest` hex strings (in `frame`), sorted by `LockId`,
     /// so `script_deps_digest_with` hashes each path build-dependency at most once per command.
-    dep_files: blaze_own::Vec<(LockId, Option<&'f str>), &'f Frame>,
+    dep_files: blaze_own::Vec<(LockId, &'f str), &'f Frame>,
     /// The shared setups opened ([`Scripts::shared`]): 1 when a job was made ready, else 0.
     setups_opened: u32,
 }
@@ -2211,15 +2211,14 @@ pub(crate) fn job<'f: 'j, 'j>(
         lock,
         script,
         |dep_pkg| match dep_files.binary_search_by_key(&dep_pkg, |(id, _)| *id) {
-            Ok(at) => dep_files.get(at).and_then(|(_, hex)| *hex),
+            Ok(at) => Ok::<_, CliError>(dep_files[at].1),
             Err(at) => {
-                let held = members
-                    .iter()
-                    .find(|m| m.id == dep_pkg)
-                    .and_then(|m| crate::macro_files::package_files_digest_in_dir(&cx, &root.read_only(), m.dir, frame, &io_scratch));
+                let member = members.iter().find(|m| m.id == dep_pkg)
+                    .ok_or(CliError::Text { what: "no checkout directory for path build dependency" })?;
+                let held = crate::macro_files::package_files_digest_in_dir(&cx, &root.read_only(), member.dir, frame, &io_scratch)?;
                 io_scratch.reset();
                 dep_files.insert_shift(at, (dep_pkg, held));
-                held
+                Ok(held)
             }
         },
         frame,
@@ -2390,7 +2389,14 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     let files_digest = match (&job.files, shared.checkout) {
         (Files::Member { dir } | Files::External { dir }, crate::engine_script_reads::Served::Root(checkout)) => {
             let pkg_dir = if dir.is_empty() { checkout.path().to_path_buf() } else { checkout.path().join(dir) };
-            script_unit::script_files_digest(&pkg_dir, unit.root.as_str()).ok()
+            match script_unit::script_files_digest(&pkg_dir, unit.root.as_str()) {
+                Ok(digest) => Some(digest),
+                Err(error) => return failed(
+                    "cannot digest build script inputs",
+                    format_args!("the build script of {package} at {}: {error}", pkg_dir.display()),
+                    true,
+                ),
+            }
         }
         _ => None,
     };

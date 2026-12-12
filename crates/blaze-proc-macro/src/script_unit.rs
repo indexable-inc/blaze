@@ -17,6 +17,7 @@ use blaze_build_script::{
     env::{DepMetadata, Given, PackageFacts},
     key::{CMode, RunLimits},
     probe::Row,
+    served::{InPackage, in_package},
     toolchain::Mode,
 };
 use blaze_own::Alloc;
@@ -227,18 +228,25 @@ pub fn module_of_native_files(
     Ok(None)
 }
 
-/// Failure allocating the scratch frame needed to walk a build script's dependency closure
-/// (`script_deps_digest`). Never falls back to a weaker digest (rule 3, rule 21).
+/// Dependency keys require a digest for every checkout package in the build closure.
 #[derive(Debug)]
-pub struct DepsDigestError(pub bstd::mem::MemError);
+pub enum DepsDigestError<E = &'static str> {
+    Frame(bstd::mem::MemError),
+    Path { package: LockId, error: E },
+    InvalidPackage(LockId),
+}
 
-impl core::fmt::Display for DepsDigestError {
+impl<E: core::fmt::Display> core::fmt::Display for DepsDigestError<E> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "allocating build-script dependency-digest scratch frame: {:?}", self.0)
+        match self {
+            Self::Frame(error) => write!(f, "allocating build-script dependency-digest scratch frame: {error:?}"),
+            Self::Path { package, error } => write!(f, "reading build dependency {package:?}: {error}"),
+            Self::InvalidPackage(package) => write!(f, "build dependency {package:?} is outside the lock"),
+        }
     }
 }
 
-impl core::error::Error for DepsDigestError {}
+impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for DepsDigestError<E> {}
 
 /// Canonical SHA-256 digest of a build-script unit's transitive `UnitKind::Lib | UnitKind::ProcMacro`
 /// build-dependencies (resolved against `wasm_graph` when present and uniquely matching the
@@ -259,9 +267,10 @@ pub fn script_deps_digest(
     wasm_graph: Option<&UnitGraph<'_>>,
     lock: &blaze_manifest::lock::Lock<'_>,
     script: UnitId,
-    path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<String>,) -> Result<Option<String>, DepsDigestError> {
-    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError)?;
-    Ok(script_deps_digest_with(graph, wasm_graph, lock, script, path_files, &frame)?.map(|s| s.as_str().to_owned()))
+    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<String>,
+) -> Result<Option<String>, DepsDigestError> {
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError::Frame)?;
+    Ok(script_deps_digest_with(graph, wasm_graph, lock, script, |id| path_files(id).ok_or("missing required path digest"), &frame)?.map(|s| s.as_str().to_owned()))
 }
 
 /// Resolved graph and root unit for walking a build script's dependency closure.
@@ -296,9 +305,6 @@ impl<'g, 'u> ScriptClosureSource<'g, 'u> {
     }
 }
 
-/// Like [`script_deps_digest`], accepting any `AsRef<str>` return from `path_files` (e.g. `&str`
-/// from a caller-side memoization cache) and allocating the returned hex digest in `alloc` so
-/// callers avoid global heap allocations on both cache hits and results.
 fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [bool], stack: &mut CapVec<UnitId>) using alloc: Alloc<'_> {
     for dep in u.deps.iter() {
         let idx = dep.unit.index();
@@ -315,58 +321,66 @@ fn push_unit_deps(active_graph: &UnitGraph<'_>, u: &Unit<'_>, visited: &mut [boo
     }
 }
 
-fn write_path_pin_cached<'a, S: AsRef<str>>(
-    path_cache: &mut CapVec<Option<Option<Guarded<'a, CapString>>>>,
-    path_files: &mut impl FnMut(LockId) -> Option<S>,
-    row: &mut CapString,
-    pkg_id: LockId,
-) using alloc: Alloc<'a> {
-    let cached = if let Some(slot) = path_cache.get_mut(pkg_id.index()) {
-        if slot.is_none() {
-            let pin = match path_files(pkg_id) {
-                Some(hex) => Some(guard(CapString::from_str(hex.as_ref()), alloc)),
-                None => None,
-            };
-            *slot = Some(pin);
-        }
-        slot.as_ref().and_then(Option::as_ref)
-    } else {
-        None
-    };
-    match cached {
-        Some(hex) => format_into(row, format_args!("files:{}", hex.0.as_str())),
-        None => row.push_str("path:unpinned"),
+fn enqueue_package<E>(id: LockId, seen: &mut [bool], stack: &mut CapVec<LockId>) -> Result<(), DepsDigestError<E>> using alloc: Alloc<'_> {
+    let slot = seen.get_mut(id.index()).ok_or(DepsDigestError::InvalidPackage(id))?;
+    if !*slot {
+        *slot = true;
+        stack.push(id);
     }
+    Ok(())
 }
 
-pub fn script_deps_digest_with<S: AsRef<str>, A: core::alloc::Allocator>(
+fn write_path_pin_cached<'a, S: AsRef<str>, E>(
+    path_cache: &mut CapVec<Option<Guarded<'a, CapString>>>,
+    path_files: &mut impl FnMut(LockId) -> Result<S, E>,
+    row: &mut CapString,
+    pkg_id: LockId,
+) -> Result<(), DepsDigestError<E>> using alloc: Alloc<'a> {
+    let slot = path_cache.get_mut(pkg_id.index()).ok_or(DepsDigestError::InvalidPackage(pkg_id))?;
+    let hex = match slot {
+        Some(hex) => hex,
+        None => {
+            let pin = path_files(pkg_id).map_err(|error| DepsDigestError::Path { package: pkg_id, error })?;
+            slot.insert(guard(CapString::from_str(pin.as_ref()), alloc))
+        }
+    };
+    format_into(row, format_args!("files:{}", hex.0.as_str()));
+    Ok(())
+}
+
+/// Like [`script_deps_digest`], accepting any `AsRef<str>` return from `path_files` (e.g. `&str`
+/// from a caller-side memoization cache) and allocating the returned hex digest in `alloc` so
+/// callers avoid global heap allocations on both cache hits and results.
+pub fn script_deps_digest_with<S: AsRef<str>, E, A: core::alloc::Allocator>(
     graph: &UnitGraph<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
     lock: &blaze_manifest::lock::Lock<'_>,
     script: UnitId,
-    path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
+    path_files: impl FnMut(blaze_manifest::lock::LockId) -> Result<S, E>,
     alloc: A,
-) -> Result<Option<blaze_own::String<A>>, DepsDigestError> {
+) -> Result<Option<blaze_own::String<A>>, DepsDigestError<E>> {
     let Some(root) = graph.units.get(script.index()) else { return Ok(None) };
-    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError)?;
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).map_err(DepsDigestError::Frame)?;
     let scratch = blaze_own::Erased::new(&frame);
     let scratch_alloc = scratch.handle();
     let Some(digest) = (with alloc = scratch_alloc {
         script_deps_digest_inner(graph, root, wasm_graph, lock, script, path_files)
-    }) else {
+    })? else {
         return Ok(None);
     };
     Ok(Some(blaze_hex::encode_in(&digest, alloc)))
 }
 
-fn script_deps_digest_inner<'a, S: AsRef<str>>(
+fn script_deps_digest_inner<'a, S: AsRef<str>, E>(
     graph: &UnitGraph<'_>,
     root: &Unit<'_>,
     wasm_graph: Option<&UnitGraph<'_>>,
     lock: &blaze_manifest::lock::Lock<'_>,
     script: UnitId,
-    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Option<S>,
-) -> Option<[u8; 32]> using alloc: Alloc<'a> {
+    mut path_files: impl FnMut(blaze_manifest::lock::LockId) -> Result<S, E>,
+) -> Result<Option<[u8; 32]>, DepsDigestError<E>> using alloc: Alloc<'a> {
+    let package = |id: LockId| lock.packages.get(id.index()).ok_or(DepsDigestError::<E>::InvalidPackage(id));
+    let root_package = package(root.package)?;
     let scratch_alloc = alloc;
     {
         // When the resolved `wasm64-blaze-wasip1` host-unit graph is available and contains a unique
@@ -427,7 +441,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
         let active_root = source.root();
         let active_root_unit = active_graph.units.get(active_root.index());
         if source.is_wasm() && !source.has_extra_wasm_root_feats() && active_root_unit.is_none_or(|u| u.deps.is_empty()) {
-            return None;
+            return Ok(None);
         }
 
         let mut visited = Scratch::with_capacity(active_graph.units.len());
@@ -442,7 +456,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
 
         // Memoize `path_files(pkg_id)` inside this call so each `LockId` is hashed at most once even
         // when multiple units in `active_graph` share a package.
-        let mut path_cache: Scratch<'a, Option<Option<Guarded<'a, CapString>>>> =
+        let mut path_cache: Scratch<'a, Option<Guarded<'a, CapString>>> =
             Scratch::with_capacity(lock.packages.len());
         for _ in 0..lock.packages.len() {
             path_cache.push(None);
@@ -457,16 +471,9 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
             // Path packages NOT in `active_graph` are NEVER hashed via `path_files` here because
             // `Cargo.lock` mixes normal/dev/build deps and `UnitGraph`'s key only sweeps build-deps
             // (rule 21).
-            if let Some(slot) = lock_seen.get_mut(root.package.index()) {
-                *slot = true;
-            }
-            for &child in lock.package(root.package).deps.iter() {
-                if let Some(slot) = lock_seen.get_mut(child.index())
-                    && !*slot
-                {
-                    *slot = true;
-                    lock_stack.push(child);
-                }
+            lock_seen[root.package.index()] = true;
+            for &child in root_package.deps.iter() {
+                enqueue_package(child, &mut lock_seen, &mut lock_stack)?;
             }
         }
 
@@ -486,6 +493,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
         }
         while let Some(uid) = stack.pop() {
             let Some(u) = active_graph.units.get(uid.index()) else { continue };
+            let pkg = package(u.package)?;
             push_unit_deps(active_graph, u, &mut visited, &mut stack);
             if let Some(dep_bs) = u.build_script
                 && let Some(slot) = visited.get_mut(dep_bs.index())
@@ -496,19 +504,14 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
                     push_unit_deps(active_graph, bs_unit, &mut visited, &mut stack);
                 }
             }
-            if !source.is_wasm()
-                && let Some(slot) = lock_seen.get_mut(u.package.index())
-                && !*slot
-            {
-                *slot = true;
-                lock_stack.push(u.package);
+            if !source.is_wasm() {
+                enqueue_package(u.package, &mut lock_seen, &mut lock_stack)?;
             }
             let feats = sorted_unit_features(u);
             let kind_word = match u.kind {
                 UnitKind::ProcMacro => "proc-macro",
                 _ => "lib",
             };
-            let pkg = lock.package(u.package);
             let mut row = format_scratch(scratch_alloc, format_args!("{} {} {} ", u.name.as_str(), u.version.as_str(), kind_word));
             for (i, f) in feats.iter().enumerate() {
                 if i > 0 {
@@ -521,7 +524,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
                 (Checksum::Sha256(sum), _) => {
                     format_into(&mut row.0, format_args!("checksum:{} {}", sum.as_str(), pkg.source_text.as_str()));
                 }
-                (Checksum::Absent, LockSource::Path) => write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, u.package),
+                (Checksum::Absent, LockSource::Path) => write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, u.package)?,
                 (Checksum::Absent, LockSource::Git { commit, .. }) => {
                     format_into(&mut row.0, format_args!("git:{} {}", commit.as_str(), pkg.source_text.as_str()));
                 }
@@ -534,14 +537,9 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
 
         let mut lock_lines = Scratch::new();
         while let Some(pkg_id) = lock_stack.pop() {
-            let pkg = lock.package(pkg_id);
+            let pkg = package(pkg_id)?;
             for &child in pkg.deps.iter() {
-                if let Some(slot) = lock_seen.get_mut(child.index())
-                    && !*slot
-                {
-                    *slot = true;
-                    lock_stack.push(child);
-                }
+                enqueue_package(child, &mut lock_seen, &mut lock_stack)?;
             }
             let mut row = format_scratch(scratch_alloc, format_args!("lock {} {} ", pkg.name.as_str(), pkg.version));
             match (&pkg.checksum, &pkg.source) {
@@ -556,7 +554,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
                 // `Cargo.lock` mixes normal/dev deps not in `UnitGraph`'s key (prevents `TwoValues`).
                 (Checksum::Absent, LockSource::Path) => {
                     if wasm_graph.is_some() {
-                        write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, pkg_id);
+                        write_path_pin_cached(&mut path_cache, &mut path_files, &mut row.0, pkg_id)?;
                     } else {
                         row.0.push_str("path:lock");
                     }
@@ -571,7 +569,7 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
             lock_lines.push(row);
         }
         if lines.is_empty() && lock_lines.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut joined = guard(CapString::new(), scratch_alloc);
         for rows in [&mut lines, &mut lock_lines] {
@@ -589,12 +587,12 @@ fn script_deps_digest_inner<'a, S: AsRef<str>>(
                 previous = Some(text);
             }
         }
-        Some(blaze_sha256::digest(joined.0.as_bytes()))
+        Ok(Some(blaze_sha256::digest(joined.0.as_bytes())))
     }
 }
 
 /// Relative paths under a package directory that contribute to a workspace-member or path
-/// package's build script (`Cargo.toml`, `script_root`, top-level `*.rs`, and any `*.rs` under
+/// package's build script (`Cargo.toml`, `script_root`, top-level `*.rs` and `*.bl`, and any such files under
 /// `script_root`'s parent directory when that directory is neither `""` nor `"src"`). Never
 /// descends into `src/`, `tests/`, `benches/`, or `examples/`, so ordinary edits to library or
 /// binary sources do not recompile `build.rs` (rule 60) while edits to `build.rs`, its helper
@@ -609,15 +607,14 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
     };
     add_path("Cargo.toml");
     add_path(script_root);
-    if let Ok(entries) = std::fs::read_dir(pkg_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if let Some(s) = name.to_str()
-                && s.ends_with(".rs")
-                && entry.file_type().is_ok_and(|t| t.is_file())
-            {
-                add_path(s);
-            }
+    for entry in std::fs::read_dir(pkg_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(s) = name.to_str()
+            && (s.ends_with(".rs") || s.ends_with(".bl"))
+            && entry.file_type()?.is_file()
+        {
+            add_path(s);
         }
     }
     let script_rel = script_root.trim_start_matches("./");
@@ -629,14 +626,17 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
         let mut stack = vec![parent.to_owned()];
         while let Some(dir_rel) = stack.pop() {
             let full_dir = pkg_dir.join(&dir_rel);
-            let Ok(entries) = std::fs::read_dir(&full_dir) else { continue };
-            for entry in entries.flatten() {
+            for entry in std::fs::read_dir(&full_dir)? {
+                let entry = entry?;
                 let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+                let ft = entry.file_type()?;
+                if !in_package(name.as_bytes(), ft.is_dir(), InPackage::Beneath) {
+                    continue;
+                }
                 let child = format!("{dir_rel}/{name}");
-                let Ok(ft) = entry.file_type() else { continue };
                 if ft.is_dir() {
                     stack.push(child);
-                } else if ft.is_file() && name.ends_with(".rs") {
+                } else if ft.is_file() && (name.ends_with(".rs") || name.ends_with(".bl")) {
                     add_path(&child);
                 }
             }
@@ -646,10 +646,8 @@ pub fn script_files_digest(pkg_dir: &Path, script_root: &str) -> Result<String, 
     let mut hasher = crate::module::FilesHasher::new();
     for norm in seen.iter() {
         let full = pkg_dir.join(norm);
-        if full.is_file() {
-            let bytes = std::fs::read(&full)?;
-            hasher.update_file(norm.as_str(), bytes.as_slice());
-        }
+        let bytes = std::fs::read(&full)?;
+        hasher.update_file(norm.as_str(), bytes.as_slice());
     }
     Ok(blaze_hex::Hex(&hasher.finish()).to_string())
 }
@@ -1629,6 +1627,17 @@ mod tests {
             .expect("frame ok")
             .expect("digest b");
         assert_ne!(d1, d2, "script_deps_digest must change when a wasm64-only transitive locked dep (`errno`) changes");
+
+        let mut graph = graph;
+        for index in [0usize, 1] {
+            let original = graph.units[index].package;
+            graph.units[index].package = LockId(3);
+            assert!(matches!(
+                super::script_deps_digest(&graph, None, &lock_a, UnitId(0), |_| None),
+                Err(super::DepsDigestError::InvalidPackage(LockId(3)))
+            ));
+            graph.units[index].package = original;
+        }
     }
 
     #[test]
@@ -1750,6 +1759,10 @@ mod tests {
         // Without `wasm_graph` (minimal toolchain fallback), `normal_dep` (3) and `dev_dep` (4)
         // must STILL never be passed to `path_files` (Rule 21: prevents `TwoValues` when normal
         // or dev workspace crates are edited).
+        assert!(matches!(
+            super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |_| None),
+            Err(super::DepsDigestError::Path { package: LockId(1), .. })
+        ));
         let no_wg_a = super::script_deps_digest(&graph_sib, None, &lock_sib, UnitId(0), |id| match id {
             LockId(1) => Some("host-v1".into()),
             LockId(3) | LockId(4) => panic!("must never hash normal/dev path dep {id:?} outside active_graph"),
@@ -2077,6 +2090,8 @@ mod tests {
         fs::write(dir.join("Cargo.toml"), b"[package]\nname = \"s\"\n").expect("Cargo.toml");
         fs::write(dir.join("build/main.rs"), b"mod helper; fn main() {}\n").expect("build/main.rs");
         fs::write(dir.join("build/helper.rs"), b"pub fn h() {}\n").expect("build/helper.rs");
+        fs::create_dir_all(dir.join("build/.git")).expect("mkdir .git");
+        fs::write(dir.join("build/.git/ignored.rs"), b"ignored").expect("VCS metadata");
         fs::write(dir.join("top.rs"), b"// top\n").expect("top.rs");
         fs::write(dir.join("src/lib.rs"), b"// ignored by script_files_digest\n").expect("src/lib.rs");
 
@@ -2099,6 +2114,7 @@ mod tests {
         };
         let oracle = crate::module::sha256_hex(wire.as_slice());
         assert_eq!(super::script_files_digest(&dir, "./build/main.rs").expect("digest"), oracle);
+        assert_eq!(super::script_files_digest(&dir, "missing.rs").expect_err("required script").kind(), std::io::ErrorKind::NotFound);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2264,15 +2280,20 @@ mod tests {
         wg_ambig_units.push(mk_unit(0, "app", UnitKind::BuildScript, true, HostFeatureSide::Host, &["default", "extra_b", "std"], &[], None));
         let wg_ambig = UnitGraph { units: wg_ambig_units, resolver: Resolver::V2, meta: OwnVec::new_in(alloc), left_out: OwnVec::new_in(alloc) };
 
+        let lock_pin = |id| match id {
+            LockId(1) => Some("h-v1".to_owned()),
+            LockId(3) => Some("w-v1".to_owned()),
+            _ => None,
+        };
         for (label, hg, wg) in [
             ("wrong side superset", &host_target_libc, &wg_sup_a),
             ("missing requested feature", &host_missing_libc, &wg_sup_a),
             ("ambiguous supersets", &host_libc_graph, &wg_ambig),
         ] {
-            let d_lock_a = super::script_deps_digest(hg, Some(wg), &lock_a, UnitId(0), |id| (id == LockId(3)).then(|| "w-v1".to_owned()))
+            let d_lock_a = super::script_deps_digest(hg, Some(wg), &lock_a, UnitId(0), lock_pin)
                 .expect("ok")
                 .expect("fallback must return Some");
-            let d_lock_b = super::script_deps_digest(hg, Some(wg), &lock_b, UnitId(0), |id| (id == LockId(3)).then(|| "w-v1".to_owned()))
+            let d_lock_b = super::script_deps_digest(hg, Some(wg), &lock_b, UnitId(0), lock_pin)
                 .expect("ok")
                 .expect("fallback must return Some for lock_b");
             assert_ne!(d_lock_a, d_lock_b, "{label}: must fall back to lock walk instead of matching invalid wasm root");

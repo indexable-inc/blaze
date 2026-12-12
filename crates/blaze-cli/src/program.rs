@@ -149,7 +149,7 @@ pub(crate) fn run<'h>(
     // program's, unchanged; a failure of the parent's own is `CliError::OwnProcess`, which
     // `run` ends with `NOT_RUN` (main.rs).
     let roots = blaze_own::Erased::new(frame);
-    let grants_wire = encode_launch_grants_wire_for(&cx, root, launch, roots.handle())?;
+    let grants_wire = encode_launch_grants_wire_for(&cx, root, overrides.is_remote, launch, roots.handle())?;
     // The Rust fns the program's C calls are roots of its walk (run_parent.rs `CommandFront`).
     let exports = native.map_or(&[][..], |send| send.items);
     // The make watch's clock starts here, at the command's edge (rule 75).
@@ -220,10 +220,12 @@ pub(crate) fn encode_grants_wire<'a>(
 pub(crate) fn encode_launch_grants_wire_for<'a>(
     cx: &Cx,
     root: &Dir<ReadWrite>,
+    is_remote: bool,
     launch: &Launch<'_>,
     alloc: blaze_own::Alloc<'a>,
 ) -> Result<Option<blaze_own::AString<'a>>, CliError> {
-    let remote = is_remote_checkout(cx, root)?;
+    // PACK-backed checkouts have no on-disk sentinel. Test keys and launches share this decision.
+    let remote = is_remote || is_remote_checkout(cx, root)?;
     encode_launch_grants_wire_parts(launch.grants, launch.grants_specs, launch.raw_grants, remote, alloc)
 }
 

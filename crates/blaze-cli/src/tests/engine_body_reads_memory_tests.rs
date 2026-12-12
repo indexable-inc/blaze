@@ -514,7 +514,7 @@ fn a_dependency_bumped_enters_only_the_bodies_that_read_it() {
 /// A FETCH THAT FAILED OUTSIDE THE CHECKOUT IS OWED, NEVER REPLAYED (turso, 2026-11-20: after a
 /// command whose 152 fetches failed, their sources were put in cargo's cache, and the next
 /// command replayed the 152 failures from the stored answer's certificate). The first command
-/// finds `dep` in no place on the machine and has no network (fetch.rs `NETWORK`): its fetch
+/// finds `dep` in no place on the machine and runs offline: its fetch
 /// fails, owed (engine_units.rs `owes`). The archive is then put in cargo's cache, and nothing in
 /// the checkout moves. The second command must not stand on the certificate: it runs the fetch
 /// again, adopts the archive by the lock's pin and checks the caller with no failure, and its
@@ -532,10 +532,10 @@ fn a_fetch_failed_for_want_of_its_source_is_fetched_by_the_next_command() {
         crate::fetch::NETWORK.with(|n| n.set(false));
         let first = dependency_answer(&io, false);
         crate::fetch::NETWORK.with(|n| n.set(true));
-        // fetch.rs: with `fetch` the Hole's words name the unit and the client's refusal; without
+        // fetch.rs: with `fetch` the Hole's words name the unit and the offline policy; without
         // it, the Done that cannot fetch names the unit and the places tried.
         #[cfg(feature = "fetch")]
-        assert!(first.lines().contains("no network in this test"), "the first command's fetch fails, naming why:\n{}", first.lines());
+        assert!(first.lines().contains("--offline forbids network access"), "the first command's fetch fails, naming why:\n{}", first.lines());
         assert!(first.lines().contains("crate dep 1.0.0"), "the failure names its source:\n{}", first.lines());
         assert_eq!(first.checked.plan.owed_again, 0, "nothing was owed before the first command");
         cache_archive(&io, archive.as_slice());

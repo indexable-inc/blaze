@@ -68,25 +68,38 @@ pub fn ls_refs<B: Allocator>(prefixes: &[&str], out: &mut Vec<u8, B>) -> Result<
     pkt::flush(out)
 }
 
-/// The commit a ref names, from an `ls-refs` answer: the peeled id for an annotated tag.
-pub fn find_ref(body: &[u8], name: &str) -> Result<Option<Oid>, PktWhy> {
+/// Read the complete `ls-refs` answer once, preferring earlier names regardless of
+/// the server's order. A truncated or ambiguous reply cannot select a commit.
+pub fn find_ref<const N: usize>(body: &[u8], names: [&str; N]) -> Result<Option<Oid>, PktWhy> {
     let mut lines = Lines::new(body);
+    let mut found = [None; N];
     loop {
         match lines.expect_line()? {
-            Pkt::Flush => return Ok(None),
+            Pkt::Flush => {
+                if lines.offset() != body.len() {
+                    return Err(PktWhy::Unexpected);
+                }
+                return Ok(found.into_iter().flatten().next());
+            }
             Pkt::Data(line) => {
                 let line = pkt::text(line);
                 let mut parts = line.split(|&b| b == b' ');
                 let oid = parts.next().and_then(Oid::parse_hex).ok_or(PktWhy::Unexpected)?;
                 let refname = parts.next().ok_or(PktWhy::Unexpected)?;
-                if refname != name.as_bytes() {
+                let Some(index) = names.iter().position(|name| name.as_bytes() == refname) else {
                     continue;
-                }
-                let peeled = parts.find_map(|attr| attr.strip_prefix(b"peeled:"));
-                return match peeled {
-                    Some(hex) => Oid::parse_hex(hex).map(Some).ok_or(PktWhy::Unexpected),
-                    None => Ok(Some(oid)),
                 };
+                if found[index].is_some() {
+                    return Err(PktWhy::Unexpected);
+                }
+                let mut peeled = parts.filter_map(|attr| attr.strip_prefix(b"peeled:"));
+                found[index] = Some(match peeled.next() {
+                    Some(hex) => Oid::parse_hex(hex).ok_or(PktWhy::Unexpected)?,
+                    None => oid,
+                });
+                if peeled.next().is_some() {
+                    return Err(PktWhy::Unexpected);
+                }
             }
             Pkt::Delim | Pkt::End => return Err(PktWhy::Unexpected),
         }

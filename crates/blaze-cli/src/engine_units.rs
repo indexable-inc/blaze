@@ -820,8 +820,8 @@ impl From<bstd::task::TaskError> for PreAdoptError {
 /// with full network fetching and refusal diagnostics.
 fn pre_adopt_crates_parallel<'f>(
     cx: &Cx,
-    lock: &blaze_manifest::lock::Lock<'static>,
-    pending: &[(usize, Name)],
+    lockfile: &mut crate::fetch::Lockfile<'_>,
+    pending: &[Name],
     env: &FetchEnv<'_>,
     workers: core::num::NonZeroU32,
     frame: &'f Frame,
@@ -836,16 +836,11 @@ fn pre_adopt_crates_parallel<'f>(
         return Ok(out);
     }
     let span = cx.span("fetch: parallel crate unpack and hash");
-    let sources = crate::fetch::sources_dir(&span, env)?;
+    // Clone the directory capability once for the worker group. Reopening it here would
+    // sweep the entire shared store again for every level of the dependency graph.
+    let sources = lockfile.source_store(&span, env)?.clone();
     let scratch = Frame::new(bstd::mem::Tag::Other)
         .map_err(|_| CliError::Text { what: "a scratch frame for parallel crate adoption could not be reserved" })?;
-    let erased = blaze_own::Erased::new(&scratch);
-    let scratch_alloc = erased.handle();
-    let Ok(planned) = blaze_fetch::plan::plan(lock, scratch_alloc) else {
-        return Ok(out);
-    };
-    let units = planned.units.as_slice();
-    let index = blaze_drive::fetch_task::index(units, scratch_alloc);
 
     // Open cargo's `registry/cache` crates.io folder list once on the coordinator (read-only).
     let mut cache_folders: Vec<Path, &Frame> = Vec::new_in(&scratch);
@@ -884,17 +879,15 @@ fn pre_adopt_crates_parallel<'f>(
         result: PreAdopt,
     }
     let mut jobs: Vec<Job<'_>, &Frame> = Vec::with_capacity_in(pending.len(), &scratch);
-    for &(_, fetch) in pending.iter() {
-        let target = blaze_drive::fetch_task::unit_of(&index, fetch)
-            .and_then(|at| usize::try_from(at).ok())
-            .and_then(|at| units.get(at))
+    for &fetch in pending.iter() {
+        let target = lockfile.unit(fetch)
             .and_then(|unit| match unit {
                 blaze_fetch::plan::Unit::Crate { package, name, version, sha256 } => Some(CrateTarget {
                     package: *package,
                     name: *name,
                     version: version.as_str(),
                     sha256: *sha256,
-                    key: unit.key(),
+                    key: fetch.subject,
                     archive: blaze_fetch::local::archive_name(unit).ok(),
                 }),
                 blaze_fetch::plan::Unit::Git { .. } => None,
@@ -928,19 +921,12 @@ fn pre_adopt_crates_parallel<'f>(
                 };
 
                 // 1. Check whether `sources` already holds a verified pack for `unit`.
-                if let Ok(Some(meta)) = sources_ref.stat(wcx, &rec_path)
-                    && !meta.dir
-                    && let Ok(reserve) = usize::try_from(meta.len)
-                    && let Ok(check_frame) = Frame::with_reserve(reserve.max(1 << 16).saturating_add(1 << 16), bstd::mem::Tag::Other)
-                {
-                    let mut bytes = Bytes::new_in(&check_frame, "a source record, verified in parallel");
-                    if sources_ref.read_all(wcx, &rec_path, &mut bytes).is_ok() {
-                        if blaze_fetch::pack::PackView::open_source(&source, bytes.as_slice()).is_ok() {
-                            job.result = PreAdopt::Ready(key);
-                            continue;
-                        }
-                        let _ = sources_ref.remove(wcx, &rec_path, Durable::No);
+                if let Ok(mapping) = sources_ref.map_read(wcx, &rec_path) {
+                    if blaze_fetch::pack::PackView::open_source(&source, mapping.bytes()).is_ok() {
+                        job.result = PreAdopt::Ready(key);
                     }
+                    // Leave corrupt records to held_record's canonical removal and diagnostics.
+                    continue;
                 }
 
                 // 2. Try adopting the `.crate` archive from `<cargo_home>/registry/cache`.
@@ -1109,16 +1095,16 @@ pub(crate) fn discover<'f>(
                         };
                         // One level's lock entries, each fetched and handed to the next level.
                         // Standing fetches resolve immediately; missing `.crate` archives fan out
-                        // across `cx.scope()` via `par_split` before serial `fetch::run` handles
-                        // network downloads, git repos, or refusal diagnostics.
+                        // across `cx.scope()` via `par_split` before the shared fetch machine
+                        // overlaps network downloads, git repos, or refusal diagnostics.
                         let fetch_mark = board.phase_began(blaze_engine::Stage::Units, u64::try_from(wants.len()).unwrap_or(u64::MAX), board.now(&env.clock));
                         enum WantState {
                             Standing(ContentId),
                             NeedFetch(UnitsCause),
                         }
                         let mut states: Vec<(Name, Key, WantState), &Frame> = Vec::with_capacity_in(wants.len(), frame);
-                        let mut pending_fetches: Vec<(usize, Name), &Frame> = Vec::new_in(frame);
-                        for (idx, want) in wants.iter().enumerate() {
+                        let mut pending_fetches: Vec<Name, &Frame> = Vec::new_in(frame);
+                        for want in wants.iter() {
                             let fetch = want.name;
                             if fetch.kind != Kind::Fetch
                                 || inputs.iter().any(|input| input.name == fetch)
@@ -1138,12 +1124,21 @@ pub(crate) fn discover<'f>(
                             match stands {
                                 Ok(out) => states.push((fetch, fetch_key, WantState::Standing(out))),
                                 Err(why) => {
-                                    pending_fetches.push((idx, fetch));
+                                    pending_fetches.push(fetch);
                                     states.push((fetch, fetch_key, WantState::NeedFetch(why)));
                                 }
                             }
                         }
-                        let pre_adopted = pre_adopt_crates_parallel(&cx, lockfile.lock, &pending_fetches, env, workers, frame)?;
+                        let pre_adopted = pre_adopt_crates_parallel(&cx, lockfile, &pending_fetches, env, workers, frame)?;
+                        // Queuing before verification would make the first missing unit repeat
+                        // the lookups for all standing and already adopted records in this level.
+                        let pending = pending_fetches.iter().zip(pre_adopted.iter()).filter_map(|(&name, state)| {
+                            match state {
+                                PreAdopt::Ready(_) => None,
+                                PreAdopt::Fallback => Some(name),
+                            }
+                        });
+                        lockfile.want_ahead(pending, env);
                         let mut pending_at = 0usize;
                         for (fetch, fetch_key, state) in states.into_iter() {
                             let made = match state {

@@ -2359,10 +2359,10 @@ struct CompilePar {
 impl CompilePar {
     fn new() -> Result<Self, SelfCompileError> {
         let call_frame = Frame::new(Tag::Expand).map_err(|_| {
-            SelfCompileError::Failed("failed to reserve native call scratch frame".into())
+            SelfCompileError::StoreError("failed to reserve native call scratch frame".into())
         })?;
         let solve_frame = Frame::new(Tag::Nameres).map_err(|_| {
-            SelfCompileError::Failed("failed to reserve native solve scratch frame".into())
+            SelfCompileError::StoreError("failed to reserve native solve scratch frame".into())
         })?;
         Ok(Self {
             call_frame: RefCell::new(call_frame),
@@ -2877,8 +2877,8 @@ pub(crate) enum SelfCompileError {
         symbol: std::string::String,
         detail: std::string::String,
     },
-    /// Transient local cache/store record read error: outside the task's key and reads, so callers
-    /// return `Did::Hole` and never persist it as a cached `MacroModule` failure.
+    /// Transient filesystem or allocation error outside the task's key. Callers return
+    /// `Did::Hole` and never persist it as a cached module failure.
     StoreError(std::string::String),
     /// Missing host tool or host environment setup failure (e.g. `blaze-fact-shim` missing beside
     /// `blaze`, clang/SDK shelf unavailable, jobserver/probe setup failure): outside the crate's
@@ -3016,7 +3016,7 @@ pub(crate) fn compile_build_script(
         )));
     };
     let frame = Frame::with_reserve(64 << 20, Tag::Other)
-        .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve native compile frame")))?;
+        .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve native compile frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let decoded = blaze_unit_graph::record::decode(inputs.graph, alloc)
@@ -3050,19 +3050,33 @@ fn path_pkg_files_digest(
     checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     members: &[(LockId, &str, blaze_world::PathKind)],
     pkg_id: LockId,
-) -> Option<std::string::String> {
-    let (_, dir, _) = members.iter().find(|(id, _, _)| *id == pkg_id)?;
-    let pkg_dir = if dir.is_empty() {
-        checkout.path().to_path_buf()
-    } else {
-        checkout.path().join(dir)
-    };
-    let scratch = Frame::new(Tag::Other).ok()?;
-    let hex = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, &scratch).ok()?;
-    Some(std::string::String::from(hex.as_str()))
+) -> Result<std::string::String, SelfCompileError> {
+    let (_, dir, _) = members.iter().find(|(id, _, _)| *id == pkg_id)
+        .ok_or_else(|| SelfCompileError::Failed(std::format!("no checkout directory for path dependency {pkg_id:?}")))?;
+    let pkg_dir = checkout.path().join(dir);
+    let scratch = Frame::new(Tag::Other)
+        .map_err(|e| SelfCompileError::StoreError(std::format!("allocating digest scratch for {}: {e}", pkg_dir.display())))?;
+    let hex = blaze_proc_macro::module::package_files_digest_in(&pkg_dir, &scratch)
+        .map_err(|e| SelfCompileError::StoreError(std::format!("reading path dependency {}: {e}", pkg_dir.display())))?;
+    Ok(std::string::String::from(hex.as_str()))
+}
+
+fn script_deps_error(
+    unit_name: &str,
+    err: script_unit::DepsDigestError<SelfCompileError>,
+) -> SelfCompileError {
+    use blaze_proc_macro::script_unit::DepsDigestError;
+    let msg = std::format!("build-script deps digest of {unit_name}: {err}");
+    match err {
+        DepsDigestError::Frame(_)
+        | DepsDigestError::Path { error: SelfCompileError::StoreError(_), .. } => SelfCompileError::StoreError(msg),
+        DepsDigestError::Path { error, .. } => error,
+        DepsDigestError::InvalidPackage(_) => SelfCompileError::Failed(msg),
+    }
 }
 
 fn member_script_files_digest<'a>(
+    lock: &Lock<'_>,
     checkout: &blaze_proc_macro::script_sandbox::RealRoot,
     members: &[(LockId, &str, blaze_world::PathKind)],
     pkg_id: LockId,
@@ -3071,6 +3085,9 @@ fn member_script_files_digest<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Option<blaze_own::String<Alloc<'a>>>, SelfCompileError> {
     let Some((_, dir, _)) = members.iter().find(|(id, _, _)| *id == pkg_id) else {
+        if matches!(lock.package(pkg_id).source, LockSource::Path) {
+            return Err(SelfCompileError::Failed(std::format!("no checkout directory for build script of {unit_name}")));
+        }
         return Ok(None);
     };
     let pkg_dir = if dir.is_empty() {
@@ -3081,7 +3098,7 @@ fn member_script_files_digest<'a>(
     let hex = script_unit::script_files_digest(&pkg_dir, unit_root).map_err(|e| {
         let mut msg = blaze_own::String::new_in(alloc);
         let _ = write!(msg, "reading build script files of {unit_name}: {e}");
-        SelfCompileError::Failed(msg.as_str().into())
+        SelfCompileError::StoreError(msg.as_str().into())
     })?;
     Ok(Some(blaze_own::String::from_str_in(hex.as_str(), alloc)))
 }
@@ -3106,7 +3123,7 @@ fn lookup_cached_build_script_module<'a>(
                     "reading bin-sha256 for cached build-script binary {name} {version} in {}: {e}",
                     record_dir.display()
                 );
-                SelfCompileError::Failed(msg.as_str().into())
+                SelfCompileError::StoreError(msg.as_str().into())
             })?;
             Ok(Some(blaze_own::String::from_str_in(digest.trim(), alloc)))
         }
@@ -3118,7 +3135,7 @@ fn lookup_cached_build_script_module<'a>(
                 "looking up cached build-script binary {name} {version} in {}: {e}",
                 store.display()
             );
-            Err(SelfCompileError::Failed(msg.as_str().into()))
+            Err(SelfCompileError::StoreError(msg.as_str().into()))
         }
     }
 }
@@ -3156,6 +3173,7 @@ fn ensure_build_script_unit(
     let mut feats: std::vec::Vec<&str> = unit.features.iter().map(|f| f.as_str()).collect();
     feats.sort_unstable();
     let computed_files = member_script_files_digest(
+        lock,
         checkout,
         members,
         unit.package,
@@ -3165,14 +3183,11 @@ fn ensure_build_script_unit(
     )?;
     let files_digest = caller_files_digest.or(computed_files.as_deref());
 
-    let deps_digest = script_unit::script_deps_digest(graph, None, lock, script_id, |dep_pkg| {
+    let deps_digest = script_unit::script_deps_digest_with(graph, None, lock, script_id, |dep_pkg| {
         path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        let mut msg = blaze_own::String::new_in(heap.alloc());
-        let _ = write!(msg, "build-script deps digest of {}: {e}", unit.name.as_str());
-        SelfCompileError::Failed(msg.as_str().into())
-    })?;
+    }, heap.alloc())
+    .map(|digest| digest.map(|hex| std::string::String::from(hex.as_str())))
+    .map_err(|e| script_deps_error(unit.name.as_str(), e))?;
     let (deps_digest, frozen_probes) = if let Some(shared) = dep_probes.shared {
         let has_dep_scripts = unit_has_dep_build_scripts(graph, script_id, false, shared.shared()).map_err(|e| {
             let mut msg = blaze_own::String::new_in(heap.alloc());
@@ -3277,7 +3292,7 @@ fn ensure_build_script_unit(
             }
             let bin_sha256 = sha256_hex(&built.bytes);
             publish_build_script_module(store, &key, &id_text, &built.bytes, &bin_sha256, built.safety)
-                .map_err(|e| std::format!("{e}"))?;
+                .map_err(|e| SelfCompileError::StoreError(std::format!("{e}")))?;
             Ok(bin_sha256)
         })().map_err(FlightRunError::Compile),
     ).map_err(|error| match error {
@@ -3350,9 +3365,22 @@ fn ensure_proc_macro_unit(
         heap.alloc(),
     )
     .map_err(|e| std::format!("identifying proc-macro dep {} {}: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?
-    .with_unit_features(lock, graph, unit.package, |dep_id| path_pkg_files_digest(checkout, members, dep_id), heap.alloc())
-    .map_err(|e| {
+    .map_err(|e| std::format!("proc-macro dep {} {} not identified: {e}", unit.name.as_str(), unit.version.as_str()))?;
+    // The feature walker rejects a missing pin. Keep the underlying read failure as well.
+    let mut read_error = None;
+    let identity = identity.with_unit_features(lock, graph, unit.package, |dep_id| {
+        match path_pkg_files_digest(checkout, members, dep_id) {
+            Ok(hex) => Some(hex),
+            Err(error) => {
+                read_error = Some(error);
+                None
+            }
+        }
+    }, heap.alloc());
+    if let Some(error) = read_error {
+        return Err(error);
+    }
+    let identity = identity.map_err(|e| {
         let mut msg = blaze_own::String::new_in(heap.alloc());
         let _ = write!(msg, "proc-macro dep {} {} features not identified: {e}", unit.name.as_str(), unit.version.as_str());
         SelfCompileError::Failed(msg.as_str().into())
@@ -3472,7 +3500,7 @@ pub(crate) fn compile_proc_macro(
         )));
     };
     let frame = Frame::with_reserve(64 << 20, Tag::Other)
-        .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve native compile frame")))?;
+        .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve native compile frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let decoded = blaze_unit_graph::record::decode(inputs.graph, alloc)
@@ -3759,7 +3787,7 @@ fn run_dep_build_script(
         depth + 1,
     )?;
     let frame = Frame::with_reserve(128 << 20, Tag::Other)
-        .map_err(|_| SelfCompileError::Failed(std::string::String::from("failed to reserve dep build-script frame")))?;
+        .map_err(|_| SelfCompileError::StoreError(std::string::String::from("failed to reserve dep build-script frame")))?;
     let erased = Erased::new(&frame);
     let alloc = erased.handle();
     let Some(unit) = graph.units.get(bs_id.index()) else {
@@ -3844,6 +3872,7 @@ fn run_dep_build_script(
     table.extend_from_slice(tc_feature_rows);
     table.sort_unstable_by_key(|r| r.key);
     let files_digest = member_script_files_digest(
+        lock,
         checkout,
         members,
         unit.package,
@@ -3851,12 +3880,11 @@ fn run_dep_build_script(
         unit.name.as_str(),
         alloc,
     )?;
-    let deps_digest = script_unit::script_deps_digest(graph, None, lock, bs_id, |dep_pkg| {
+    let deps_digest = script_unit::script_deps_digest_with(graph, None, lock, bs_id, |dep_pkg| {
         path_pkg_files_digest(checkout, members, dep_pkg)
-    })
-    .map_err(|e| {
-        SelfCompileError::Failed(bstd::mem::format_in!(&frame, "dep build-script deps digest of {}: {e}", unit.name.as_str()).as_str().into())
-    })?;
+    }, alloc)
+    .map(|digest| digest.map(|hex| std::string::String::from(hex.as_str())))
+    .map_err(|e| script_deps_error(unit.name.as_str(), e))?;
     let deps_digest = if let Some(shared) = dep_probes.shared {
         let has_dep_scripts = unit_has_dep_build_scripts(graph, bs_id, false, shared.shared()).map_err(|e| {
             SelfCompileError::HostToolUnavailable(
@@ -4040,7 +4068,7 @@ fn compile_unit_to_native(
     depth: u8,
 ) -> Result<CompiledNative, SelfCompileError> {
     let resolve_frame = Frame::with_reserve(64 << 20, Tag::Other)
-        .map_err(|_| SelfCompileError::Failed("failed to reserve native resolve frame".into()))?;
+        .map_err(|_| SelfCompileError::StoreError("failed to reserve native resolve frame".into()))?;
     let resolve_erased = Erased::new(&resolve_frame);
     let resolve_alloc = resolve_erased.handle();
 
@@ -4204,9 +4232,9 @@ fn compile_unit_to_native(
     })?;
 
     let frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
-        .map_err(|_| SelfCompileError::Failed("failed to reserve native compile frame".into()))?;
+        .map_err(|_| SelfCompileError::StoreError("failed to reserve native compile frame".into()))?;
     let infer_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Infer)
-        .map_err(|_| SelfCompileError::Failed("failed to reserve native infer frame".into()))?;
+        .map_err(|_| SelfCompileError::StoreError("failed to reserve native infer frame".into()))?;
     let arena = Arena::new(Tag::Other);
     let erased = Erased::new(&frame);
     let bump = erased.bump();
@@ -4898,7 +4926,7 @@ fn compile_unit_in<'a, 'tc: 'a>(
 
     {
         let scope_frame = Frame::with_reserve(COMPILE_FRAME_RESERVE, Tag::Other)
-            .map_err(|_| SelfCompileError::Failed("failed to reserve native scope frame".into()))?;
+            .map_err(|_| SelfCompileError::StoreError("failed to reserve native scope frame".into()))?;
         let scope_erased = Erased::new(&scope_frame);
         let scope_bump = scope_erased.bump();
         let scope_alloc = scope_erased.handle();
@@ -7851,6 +7879,21 @@ mod tests {
     use blaze_own::{AVec, Alloc, Erased, Vec as OwnVec};
     use blaze_typeck::ItemKey;
     use blaze_unit_graph::{HostFeatureSide, Text, Unit, UnitDep, UnitGraph, UnitId, UnitKind};
+
+    #[test]
+    fn script_digest_errors_preserve_transient_failures() {
+        use super::{SelfCompileError, script_deps_error};
+        use blaze_proc_macro::script_unit::DepsDigestError;
+
+        let frame = blaze_mem::MemError::Exhausted { tag: Tag::Other, reserved: 1, wanted: 2 };
+        assert!(script_deps_error("example", DepsDigestError::Frame(frame)).is_hole());
+        let read = DepsDigestError::Path {
+            package: LockId(0),
+            error: SelfCompileError::StoreError("read interrupted".into()),
+        };
+        assert!(script_deps_error("example", read).is_hole());
+        assert!(!script_deps_error("example", DepsDigestError::InvalidPackage(LockId(1))).is_hole());
+    }
 
     fn make_outside_code_record<'a>(sym: &str, alloc: Alloc<'a>) -> AVec<'a, u8> {
         let mut rec = Emitted::new_in(alloc);

@@ -2,7 +2,7 @@
 //!
 //! Accepts GitHub targets (`github:owner/repo`, `https://github.com/owner/repo`, `@rev`,
 //! `/tree/<ref>`, `/commit/<40-hex>`), resolves mutable refs via git smart HTTP protocol v2
-//! (`info/refs` + `ls-refs` through [`blaze_git_fetch::protocol`]), checks the local CAS store
+//! (`ls-refs` through [`blaze_git_fetch::protocol`]), checks the local CAS store
 //! before downloading, and on a miss fetches the immutable commit tarball from
 //! `https://codeload.github.com/<owner>/<repo>/tar.gz/<40-hex>`.
 //!
@@ -16,7 +16,7 @@ use core::fmt;
 
 use blaze_git_fetch::{
     Oid, PktWhy,
-    protocol::{check_advertisement, find_ref, ls_refs},
+    protocol::{find_ref, ls_refs},
 };
 use blaze_own::{Alloc, AllocFailure, String, Vec};
 
@@ -30,15 +30,11 @@ pub const GITHUB_HTTPS_PREFIX: &str = "https://github.com/";
 /// explicitly with [`RemoteSpecError::PlainHttp`].
 pub const GITHUB_HTTP_PREFIX: &str = "http://github.com/";
 
-/// Maximum bytes accepted for a git protocol v2 `info/refs` advertisement (1 MiB).
-pub const MAX_ADVERT_BYTES: u64 = 1024 * 1024;
 /// Maximum bytes accepted for a git protocol v2 `ls-refs` response (1 MiB).
 pub const MAX_LS_REFS_BYTES: u64 = 1024 * 1024;
 /// Maximum bytes accepted for a GitHub codeload commit tarball (256 MiB).
 pub const MAX_TARBALL_BYTES: u64 = 256 * 1024 * 1024;
 
-/// HTTP headers required for a git protocol v2 `info/refs` GET.
-pub const GIT_ADVERT_HEADERS: &[(&str, &str)] = &[("Git-Protocol", "version=2")];
 /// HTTP headers required for a git protocol v2 `git-upload-pack` POST (`ls-refs`).
 pub const GIT_UPLOAD_HEADERS: &[(&str, &str)] = &[
     ("Content-Type", "application/x-git-upload-pack-request"),
@@ -270,7 +266,7 @@ pub enum RemoteResolveError {
     HttpNet(NetFailure),
     /// Response body exceeded the step's byte cap.
     TooBig { max_bytes: u64, got: u64 },
-    /// Git protocol v2 advertisement or `ls-refs` framing/protocol failure.
+    /// Git protocol v2 `ls-refs` framing/protocol failure.
     GitProtocol(PktWhy),
     /// The requested branch, tag, or `HEAD` was not advertised by the repository.
     RefNotFound,
@@ -317,7 +313,6 @@ impl core::error::Error for RemoteResolveError {}
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemoteState {
     Init,
-    Advert,
     LsRefs,
     CheckCas(Oid),
     DownloadTarball(Oid),
@@ -366,10 +361,10 @@ pub enum RemoteEvent<'a> {
 /// Sans-IO state machine resolving a [`RemoteSpec`] to a commit [`Oid`] and optional tarball.
 ///
 /// State graph:
-/// `Init -> Advert -> LsRefs -> CheckCas(Oid) -> DownloadTarball(Oid) -> Done(Oid) | Failed(RemoteResolveError)`
+/// `Init -> LsRefs -> CheckCas(Oid) -> DownloadTarball(Oid) -> Done(Oid) | Failed(RemoteResolveError)`
 ///
 /// Shortcuts:
-/// - [`RemoteRev::Commit`] skips `Advert` and `LsRefs`, going straight from `Init` to `CheckCas`.
+/// - [`RemoteRev::Commit`] skips `LsRefs`, going straight from `Init` to `CheckCas`.
 /// - A CAS hit skips `DownloadTarball`, going straight from `CheckCas` to `Done` with `tarball: None`.
 pub struct RemoteResolveMachine<'a> {
     spec: RemoteSpec<'a>,
@@ -405,9 +400,6 @@ impl<'a> RemoteResolveMachine<'a> {
     pub fn step(&mut self, event: RemoteEvent<'a>) -> Result<RemoteEffect<'a>, RemoteResolveError> {
         match (self.state, event) {
             (RemoteState::Init, RemoteEvent::Start) => self.on_start(),
-            (RemoteState::Advert, RemoteEvent::HttpResponse { status, body }) => {
-                self.on_advert(status, body.as_slice())
-            }
             (RemoteState::LsRefs, RemoteEvent::HttpResponse { status, body }) => {
                 self.on_ls_refs(status, body.as_slice())
             }
@@ -418,7 +410,7 @@ impl<'a> RemoteResolveMachine<'a> {
                 self.on_tarball(oid, status, body)
             }
             (
-                RemoteState::Advert | RemoteState::LsRefs | RemoteState::DownloadTarball(_),
+                RemoteState::LsRefs | RemoteState::DownloadTarball(_),
                 RemoteEvent::HttpError(failure),
             ) => Err(self.fail(RemoteResolveError::HttpNet(failure))),
             (RemoteState::Done(_) | RemoteState::Failed(_), _) => {
@@ -434,58 +426,9 @@ impl<'a> RemoteResolveMachine<'a> {
     }
 
     fn on_start(&mut self) -> Result<RemoteEffect<'a>, RemoteResolveError> {
-        match self.spec.rev {
-            RemoteRev::Commit(oid) => {
-                self.state = RemoteState::CheckCas(oid);
-                Ok(RemoteEffect::CheckCas { sha: oid })
-            }
-            RemoteRev::DefaultBranch | RemoteRev::Ref(_) => {
-                let url = push_parts(
-                    &[
-                        GITHUB_HTTPS_PREFIX,
-                        self.spec.owner,
-                        "/",
-                        self.spec.repo,
-                        ".git/info/refs?service=git-upload-pack",
-                    ],
-                    self.alloc,
-                )
-                .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
-                self.state = RemoteState::Advert;
-                Ok(RemoteEffect::HttpGet {
-                    url,
-                    headers: GIT_ADVERT_HEADERS,
-                    max_bytes: MAX_ADVERT_BYTES,
-                })
-            }
-        }
-    }
-
-    fn on_advert(
-        &mut self,
-        status: u16,
-        body: &[u8],
-    ) -> Result<RemoteEffect<'a>, RemoteResolveError> {
-        if status != 200 {
-            return Err(self.fail(RemoteResolveError::HttpStatus { status }));
-        }
-        let got = body.len() as u64;
-        if got > MAX_ADVERT_BYTES {
-            return Err(self.fail(RemoteResolveError::TooBig {
-                max_bytes: MAX_ADVERT_BYTES,
-                got,
-            }));
-        }
-        if let Err(why) = check_advertisement(body) {
-            return Err(self.fail(RemoteResolveError::GitProtocol(why)));
-        }
-
-        let url = push_parts(
-            &[GITHUB_HTTPS_PREFIX, self.spec.owner, "/", self.spec.repo, ".git/git-upload-pack"],
-            self.alloc,
-        )
-        .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
-
+        // GitHub's upload-pack endpoint accepts stateless v2 requests. Send the
+        // protocol version on the POST itself and require a valid SHA-1 ls-refs
+        // reply. Generic git hosts still need capability discovery.
         let mut req_body = Vec::new_in(self.alloc);
         let encode_res = match self.spec.rev {
             RemoteRev::DefaultBranch => ls_refs(&["HEAD"], &mut req_body),
@@ -499,8 +442,9 @@ impl<'a> RemoteResolveMachine<'a> {
                     .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
                 ls_refs(&[tag_ref.as_str(), head_ref.as_str()], &mut req_body)
             }
-            RemoteRev::Commit(_) => {
-                return Err(self.fail(RemoteResolveError::UnexpectedEvent));
+            RemoteRev::Commit(oid) => {
+                self.state = RemoteState::CheckCas(oid);
+                return Ok(RemoteEffect::CheckCas { sha: oid });
             }
         };
         if let Err(why) = encode_res {
@@ -511,6 +455,11 @@ impl<'a> RemoteResolveMachine<'a> {
             return Err(self.fail(mapped));
         }
 
+        let url = push_parts(
+            &[GITHUB_HTTPS_PREFIX, self.spec.owner, "/", self.spec.repo, ".git/git-upload-pack"],
+            self.alloc,
+        )
+        .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
         self.state = RemoteState::LsRefs;
         Ok(RemoteEffect::HttpPost {
             url,
@@ -537,28 +486,20 @@ impl<'a> RemoteResolveMachine<'a> {
         }
 
         let resolved = match self.spec.rev {
-            RemoteRev::DefaultBranch => find_ref(body, "HEAD")
-                .map_err(|why| self.fail(RemoteResolveError::GitProtocol(why)))?,
-            RemoteRev::Ref(r) if r.starts_with("refs/") || r == "HEAD" => find_ref(body, r)
-                .map_err(|why| self.fail(RemoteResolveError::GitProtocol(why)))?,
+            RemoteRev::DefaultBranch => find_ref(body, ["HEAD"]),
+            RemoteRev::Ref(r) if r.starts_with("refs/") || r == "HEAD" => find_ref(body, [r]),
             RemoteRev::Ref(r) => {
                 let tag_ref = push_parts(&["refs/tags/", r], self.alloc)
                     .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
-                if let Some(oid) = find_ref(body, tag_ref.as_str())
-                    .map_err(|why| self.fail(RemoteResolveError::GitProtocol(why)))?
-                {
-                    Some(oid)
-                } else {
-                    let head_ref = push_parts(&["refs/heads/", r], self.alloc)
-                        .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
-                    find_ref(body, head_ref.as_str())
-                        .map_err(|why| self.fail(RemoteResolveError::GitProtocol(why)))?
-                }
+                let head_ref = push_parts(&["refs/heads/", r], self.alloc)
+                    .map_err(|e| self.fail(RemoteResolveError::Alloc(e)))?;
+                find_ref(body, [tag_ref.as_str(), head_ref.as_str()])
             }
             RemoteRev::Commit(_) => {
                 return Err(self.fail(RemoteResolveError::UnexpectedEvent));
             }
-        };
+        }
+        .map_err(|why| self.fail(RemoteResolveError::GitProtocol(why)))?;
 
         let Some(oid) = resolved else {
             return Err(self.fail(RemoteResolveError::RefNotFound));
@@ -617,7 +558,7 @@ pub fn tarball_url<'a>(
     alloc: Alloc<'a>,
 ) -> Result<String<Alloc<'a>>, AllocFailure> {
     let hex_bytes = sha.hex();
-    let hex_str = core::str::from_utf8(&hex_bytes).unwrap_or("");
+    let hex_str = core::str::from_utf8(&hex_bytes).expect("Oid::hex emits ASCII");
     push_parts(
         &["https://codeload.github.com/", spec.owner, "/", spec.repo, "/tar.gz/", hex_str],
         alloc,
@@ -639,7 +580,7 @@ mod tests {
     use blaze_own::{Alloc, Vec, format_in};
 
     use super::{
-        GIT_ADVERT_HEADERS, GIT_UPLOAD_HEADERS, MAX_ADVERT_BYTES, MAX_LS_REFS_BYTES,
+        GIT_UPLOAD_HEADERS, MAX_LS_REFS_BYTES,
         RemoteEffect, RemoteEvent, RemoteResolveError, RemoteResolveMachine, RemoteRev,
         RemoteSpec, RemoteSpecError, RemoteState, TARBALL_HEADERS, is_remote_spec,
         parse_remote_spec,
@@ -657,19 +598,6 @@ mod tests {
     fn bytes_in<'a>(alloc: Alloc<'a>, slice: &[u8]) -> Vec<u8, Alloc<'a>> {
         let mut out = Vec::with_capacity_in(slice.len(), alloc);
         out.extend_from_slice(slice);
-        out
-    }
-
-    fn v2_advert_body<'a>(alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
-        let mut out = Vec::new_in(alloc);
-        pkt::data(b"# service=git-upload-pack\n", &mut out).unwrap();
-        pkt::flush(&mut out).unwrap();
-        pkt::data(b"version 2\n", &mut out).unwrap();
-        pkt::data(b"agent=git/github-g12345\n", &mut out).unwrap();
-        pkt::data(b"ls-refs=unborn\n", &mut out).unwrap();
-        pkt::data(b"fetch=shallow wait-for-done filter\n", &mut out).unwrap();
-        pkt::data(b"object-format=sha1\n", &mut out).unwrap();
-        pkt::flush(&mut out).unwrap();
         out
     }
 
@@ -891,7 +819,7 @@ mod tests {
         let mut m = RemoteResolveMachine::new(spec, alloc);
         assert_eq!(m.state(), RemoteState::Init);
 
-        // Skips Advert and LsRefs straight to CheckCas.
+        // Skips LsRefs straight to CheckCas.
         let eff1 = m.start().unwrap();
         assert!(matches!(eff1, RemoteEffect::CheckCas { sha } if sha == target));
         assert_eq!(m.state(), RemoteState::CheckCas(target));
@@ -913,24 +841,7 @@ mod tests {
         let spec = parse_remote_spec("github:tokio-rs/tokio").unwrap();
         let mut m = RemoteResolveMachine::new(spec, alloc);
 
-        let eff1 = m.start().unwrap();
-        match eff1 {
-            RemoteEffect::HttpGet { url, headers, max_bytes } => {
-                assert_eq!(
-                    url.as_str(),
-                    "https://github.com/tokio-rs/tokio.git/info/refs?service=git-upload-pack"
-                );
-                assert_eq!(headers, GIT_ADVERT_HEADERS);
-                assert_eq!(max_bytes, MAX_ADVERT_BYTES);
-            }
-            other => panic!("expected HttpGet for advert, got {other:?}"),
-        }
-        assert_eq!(m.state(), RemoteState::Advert);
-
-        let eff2 = m
-            .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-            .unwrap();
-        match eff2 {
+        match m.start().unwrap() {
             RemoteEffect::HttpPost { url, headers, body, max_bytes } => {
                 assert_eq!(url.as_str(), "https://github.com/tokio-rs/tokio.git/git-upload-pack");
                 assert_eq!(headers, GIT_UPLOAD_HEADERS);
@@ -988,11 +899,7 @@ mod tests {
         let spec = parse_remote_spec("github:org/repo@v1.0").unwrap();
         let mut m = RemoteResolveMachine::new(spec, alloc);
 
-        let _ = m.start().unwrap();
-        let eff_ls = m
-            .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-            .unwrap();
-        match eff_ls {
+        match m.start().unwrap() {
             RemoteEffect::HttpPost { body, .. } => {
                 let mut expected = Vec::new_in(alloc);
                 ls_refs(&["refs/tags/v1.0", "refs/heads/v1.0"], &mut expected).unwrap();
@@ -1022,10 +929,6 @@ mod tests {
         let mut m = RemoteResolveMachine::new(spec, alloc);
 
         let _ = m.start().unwrap();
-        let _ = m
-            .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-            .unwrap();
-
         let prefix_only = format_in!(alloc, "{SHA_A} refs/heads/feat/new-parser-v2\n");
         let exact_branch = format_in!(alloc, "{SHA_B} refs/heads/feat/new-parser\n");
         let eff = m
@@ -1044,11 +947,7 @@ mod tests {
         let spec = parse_remote_spec("github:org/repo@refs/tags/v3.0").unwrap();
         let mut m = RemoteResolveMachine::new(spec, alloc);
 
-        let _ = m.start().unwrap();
-        let eff_ls = m
-            .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-            .unwrap();
-        match eff_ls {
+        match m.start().unwrap() {
             RemoteEffect::HttpPost { body, .. } => {
                 let mut expected = Vec::new_in(alloc);
                 ls_refs(&["refs/tags/v3.0"], &mut expected).unwrap();
@@ -1071,7 +970,7 @@ mod tests {
     fn http_and_protocol_errors_transition_to_failed() {
         let alloc = blaze_own::testing::heap().alloc();
 
-        // 1. 404 on advert.
+        // 1. 404 on ls-refs.
         let spec = parse_remote_spec("github:org/missing").unwrap();
         {
             let mut m = RemoteResolveMachine::new(spec, alloc);
@@ -1086,7 +985,7 @@ mod tests {
             );
         }
 
-        // 2. Transport error on advert.
+        // 2. Transport error on ls-refs.
         {
             let mut m = RemoteResolveMachine::new(spec, alloc);
             let _ = m.start().unwrap();
@@ -1118,9 +1017,6 @@ mod tests {
         {
             let mut m = RemoteResolveMachine::new(ref_spec, alloc);
             let _ = m.start().unwrap();
-            let _ = m
-                .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-                .unwrap();
             let err = m
                 .step(RemoteEvent::HttpResponse { status: 200, body: ls_refs_body(alloc, &[]) })
                 .unwrap_err();
@@ -1132,9 +1028,6 @@ mod tests {
         {
             let mut m = RemoteResolveMachine::new(ref_spec, alloc);
             let _ = m.start().unwrap();
-            let _ = m
-                .step(RemoteEvent::HttpResponse { status: 200, body: v2_advert_body(alloc) })
-                .unwrap();
             let err = m
                 .step(RemoteEvent::HttpResponse { status: 500, body: Vec::new_in(alloc) })
                 .unwrap_err();

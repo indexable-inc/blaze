@@ -1,8 +1,8 @@
 //! The command adopts (fetch.md, "End state: dependencies on the command path", piece 2; D78): a
 //! `Fetch` task whose unit the sources store lacks takes the archive cargo keeps on this machine
 //! when, and only when, its SHA-256 is the lock's; the record it writes is the network path's
-//! record of the same bytes, at the same key. No test here opens a socket: with `fetch`, the
-//! adopted unit is answered by the machine's `lookup` before any request is made, and the
+//! record of the same bytes, at the same key. No test here opens a socket: offline requests
+//! verify local archives without starting the fetch machine, and the
 //! tampered archive is tried through the second place alone (`adopt_local`), then, in a build
 //! without `fetch`, through the whole task. Piece 3: the record lives in the machine's sources
 //! store under the home, so a second worktree of the project fetches and adopts nothing.
@@ -133,6 +133,24 @@ fn fetch_c<'b>(io: &Io, cx: &Cx, checkout: &'static str, lock: &[u8], held: &'b 
 /// Whether a `Fetch` task answered its unit held, with no finding.
 fn answered_held(did: &Did<'_>, subject: blaze_ids::ContentId) -> bool {
     matches!(did, Did::Done(record) if record.out == subject && record.findings.is_empty())
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn offline_miss_never_starts_the_network_machine() {
+    let io = Io::simulated(SimWorld::new(17, Limits::USUAL));
+    let cx = io.cx(BUDGET, TASK_FRAME).expect("a root context");
+    let lock = lock_text(&[42; 32]);
+    let mut env = env(&io, CHECKOUT);
+    env.lan_peer = super::LanPeerConfig::DEFAULT;
+    let mut lockfile = Lockfile::read(lock.as_str().as_bytes(), env.heap, cx.frame())
+        .unwrap_or_else(|words| panic!("the lock is refused: {}", words.as_str()));
+    let name = fetch_task::name(unit_c(lockfile.units));
+    lockfile.want_ahead(core::iter::once(name), &env);
+    assert!(lockfile.net.is_none());
+    let did = run(&cx, &mut lockfile, &env, name, cx.frame()).expect("offline fetch");
+    assert!(matches!(did, Did::Hole(_, words) if words.contains("--offline forbids network access")));
+    assert!(lockfile.net.is_none());
 }
 
 /// D78, the place believed by its pin only: with no record in the sources store and no network

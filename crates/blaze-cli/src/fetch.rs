@@ -147,16 +147,21 @@ pub struct Lockfile<'f> {
 }
 
 impl<'f> Lockfile<'f> {
+    /// Share the opened store and its one cleanup sweep across discovery levels.
+    pub(crate) fn source_store(&mut self, cx: &Cx, env: &FetchEnv<'_>) -> Result<&Dir<ReadWrite>, CliError> {
+        Ok(match &mut self.sources {
+            Some(dir) => dir,
+            slot => slot.insert(sources_dir(cx, env)?),
+        })
+    }
+
     /// The fetched source record `key`, mapped read-only from the sources store through the
     /// directory `Fetch` opened (opened here when this command's fetches were all satisfied
     /// by an earlier one): the unit graph reads its records in place through the same
     /// directory the fetch wrote them by, never through a path of the host's (lane BD4: a
     /// simulated world has no such path, so no graph was made of a registry crate there).
     pub(crate) fn map_source(&mut self, cx: &Cx, env: &FetchEnv<'_>, key: &ContentId) -> Result<blaze_core::Mapping, CliError> {
-        let dir = match &mut self.sources {
-            Some(dir) => dir,
-            slot => slot.insert(sources_dir(cx, env)?),
-        };
+        let dir = self.source_store(cx, env)?;
         Ok(dir.map_read(cx, &record_path(key)?)?)
     }
 
@@ -164,10 +169,7 @@ impl<'f> Lockfile<'f> {
     /// returning `Ok(None)` when absent (or a directory). Combines the existence check and mmap
     /// into a single open+fstat+mmap instead of statting and then re-opening.
     pub(crate) fn try_map_source(&mut self, cx: &Cx, env: &FetchEnv<'_>, key: &ContentId) -> Result<Option<blaze_core::Mapping>, CliError> {
-        let dir = match &mut self.sources {
-            Some(dir) => dir,
-            slot => slot.insert(sources_dir(cx, env)?),
-        };
+        let dir = self.source_store(cx, env)?;
         match dir.map_read(cx, &record_path(key)?) {
             Ok(mapping) => Ok(Some(mapping)),
             Err(error) if matches!(error.kind, FsKind::NotFound | FsKind::IsADirectory) => Ok(None),
@@ -209,10 +211,15 @@ impl<'f> Lockfile<'f> {
         })
     }
 
+    /// Look up one requested lock entry in the command's existing plan.
+    pub(crate) fn unit(&self, name: Name) -> Option<&'f Unit<'f, 'static>> {
+        let at = usize::try_from(fetch_task::unit_of(&self.index, name)?).ok()?;
+        self.units.get(at)
+    }
+
     /// Short human-readable crate or repository name for a `Fetch` task (for live status display).
     pub(crate) fn display_name(&self, name: Name) -> Option<&str> {
-        let at = usize::try_from(fetch_task::unit_of(&self.index, name)?).ok()?;
-        match self.units.get(at)? {
+        match self.unit(name)? {
             Unit::Crate { name, .. } => Some(name),
             Unit::Git { repo, .. } => {
                 let trimmed = repo.trim_end_matches('/').trim_end_matches(".git");
@@ -225,22 +232,21 @@ impl<'f> Lockfile<'f> {
     /// command's machine at once, before their tasks run one after another: each task then
     /// steps the machine, so the level's fetches overlap up to its in-flight limit. Nothing is
     /// looked up or sent here. A subject no unit has is left to its task, which names it.
-    pub(crate) fn want_ahead(&mut self, subjects: &[ContentId], env: &FetchEnv<'_>) {
+    pub(crate) fn want_ahead(&mut self, pending: impl Iterator<Item = Name>, env: &FetchEnv<'_>) {
         #[cfg(feature = "fetch")]
         {
-            let units = self.units;
-            let net = match &mut self.net {
-                Some(net) => net,
-                none => none.insert(net::Net::new(units, env)),
-            };
-            for subject in subjects {
-                if let Some(at) = fetch_task::unit_of(&self.index, Name::new(blaze_drive::Kind::Fetch, *subject)) {
-                    net.want(at);
+            if env.shelf_mode == blaze_proc_macro::clang_shelf::ShelfMode::Offline {
+                return;
+            }
+            for name in pending {
+                if let Some(at) = fetch_task::unit_of(&self.index, name) {
+                    let units = self.units;
+                    self.net.get_or_insert_with(|| net::Net::new(units, env)).want(at);
                 }
             }
         }
         #[cfg(not(feature = "fetch"))]
-        let _ = (subjects, env);
+        let _ = (pending, env);
     }
 }
 
@@ -293,7 +299,7 @@ pub struct FetchEnv<'f> {
     /// Optional LAN UDP peer-to-peer `.crate` fetch configuration, read at the edge (rule 75:
     /// `BLAZE_NO_LAN_PEER=1` disables it; disabled in offline unit tests).
     pub lan_peer: LanPeerConfig,
-    /// Whether on-demand pinned clang shelf fetch may access the network (`--offline` / simulated
+    /// Whether dependency and pinned clang shelf fetches may access the network (`--offline` / simulated
     /// worlds set `Offline`, rule 75).
     pub shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode,
     /// Runtime compilation target (`--target <TRIPLE>`), defaulting to the host target triple.
@@ -384,7 +390,9 @@ pub(crate) fn run<'b>(
         none => &*none.insert(sources_dir(&cx, env)?),
     };
     #[cfg(feature = "fetch")]
-    let made = {
+    let made = if env.shelf_mode == blaze_proc_macro::clang_shelf::ShelfMode::Offline {
+        local_only(&cx, root, &mut lockfile.cargo, env, unit, "; --offline forbids network access")?
+    } else {
         let units = lockfile.units;
         let net = match &mut lockfile.net {
             Some(net) => net,
@@ -433,21 +441,7 @@ pub(crate) fn run<'b>(
     // place (the registry). Not a fallback (rule 3): every place gives the same bytes at the same
     // key or is refused, and a unit no place gives fails naming every place tried.
     #[cfg(not(feature = "fetch"))]
-    let made = match held_record(&cx, root, unit)? {
-        true => fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 },
-        false => {
-            let mut tries = blaze_own::Vec::new_in(env.heap.alloc());
-            tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
-            match adopt_local(&cx, root, &mut lockfile.cargo, env, unit, &mut tries)? {
-                true => fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 },
-                false => {
-                    let mut message = blaze_own::String::new_in(env.heap.alloc());
-                    message.show(&local::Tried { unit, tries: tries.as_slice() }).str("; this build cannot fetch (built without `fetch`)");
-                    fetch_task::Made::Failed { message, lasting: false }
-                }
-            }
-        }
-    };
+    let made = local_only(&cx, root, &mut lockfile.cargo, env, unit, "; this build cannot fetch (built without `fetch`)")?;
     let mut record = Made::new_in(name, held);
     match made {
         fetch_task::Made::Held { out, .. } => record.out = out,
@@ -470,6 +464,26 @@ pub(crate) fn run<'b>(
         }
     }
     Ok(Did::Done(record))
+}
+
+/// Both offline requests and builds without HTTPS verify the same local sources. An offline
+/// miss is transient so a later online request can complete it.
+fn local_only(
+    cx: &Cx,
+    root: &Dir<ReadWrite>,
+    cargo: &mut CargoCache,
+    env: &FetchEnv<'_>,
+    unit: &Unit<'_, '_>,
+    reason: &str,
+) -> Result<fetch_task::Made<'static>, CliError> {
+    let mut tries = blaze_own::Vec::new_in(env.heap.alloc());
+    tries.push(Try { place: STORE_PLACE, miss: Miss::Absent });
+    if held_record(cx, root, unit)? || adopt_local(cx, root, cargo, env, unit, &mut tries)? {
+        return Ok(fetch_task::Made::Held { out: fetch_task::source(unit), down: 0 });
+    }
+    let mut message = blaze_own::String::new_in(env.heap.alloc());
+    message.show(&local::Tried { unit, tries: tries.as_slice() }).str(reason);
+    Ok(fetch_task::Made::Failed { message, lasting: false })
 }
 
 /// Holds a mapped fetched source record alive on the process heap for the duration of the command
@@ -1594,6 +1608,15 @@ mod net {
         io: Io,
     }
 
+    #[cfg(test)]
+    impl super::Lockfile<'_> {
+        /// A registry failure alone cannot prove the peer was exercised.
+        pub(crate) fn peer_result(&self, ip: core::net::IpAddr) -> (u64, bool) {
+            let machine = &self.net.as_ref().expect("peer fetch must start the network machine").machine;
+            (machine.peer_wins(), machine.is_peer_banned(ip))
+        }
+    }
+
     impl<'f> Net<'f> {
         /// The machine over the lock's plan, wanting nothing yet: a unit is wanted when the
         /// graph reaches it ([`Lockfile::want_ahead`]) or its task asks ([`Net::outcome`]), so
@@ -1674,7 +1697,11 @@ mod net {
             at: u32,
         ) -> Result<Result<Outcome, Untrusted>, CliError> {
             self.machine.want(at);
-            let mut scope = Scope { io: &mut self.io, cx, root, cargo, env, units, index, failed: None };
+            let mut scope = Scope {
+                io: &mut self.io, cx, root, cargo, env, units, index, failed: None,
+                #[cfg(test)]
+                refused_registry: None,
+            };
             let mut budget = StepBudget::new(&self.machine, STEPS_MOST);
             loop {
                 if !matches!(self.machine.outcome(at), Outcome::Pending) {
@@ -1840,6 +1867,10 @@ mod net {
         index: &'s [(ContentId, u32)],
         /// The first error the store gave that is the tool's, not the unit's.
         failed: Option<CliError>,
+        /// The loopback fixture refuses WAN traffic. Deliver the refusal once the real peer
+        /// is in flight so a fast registry failure cannot race ahead of UDP discovery.
+        #[cfg(test)]
+        refused_registry: Option<(Ask, bool)>,
     }
 
     impl Scope<'_, '_> {
@@ -1913,6 +1944,11 @@ mod net {
         }
 
         fn send(&mut self, ask: Ask, method: Method, url: &str, headers: &[(&str, &str)], body: &[u8], most: u64, deadline_ns: u64) {
+            #[cfg(test)]
+            if self.env.lan_peer.unicast_target.is_some_and(|target| target.ip().is_loopback()) {
+                assert!(self.refused_registry.replace((ask, false)).is_none(), "single-crate loopback fixture");
+                return;
+            }
             let within = Duration::from_nanos(deadline_ns.saturating_sub(self.now()));
             // The request's text in the client's allocator: the driver's thread owns it.
             let alloc = self.io.heap.shared();
@@ -1987,6 +2023,11 @@ mod net {
                 range: None,
             };
             handle.fetch_for_race(request, within, key_of(ask), true);
+            #[cfg(test)]
+            if let Some((registry, started)) = &mut self.refused_registry {
+                assert_eq!(registry.unit, ask.unit);
+                *started = true;
+            }
         }
 
         fn cancel(&mut self, ask: Ask) {
@@ -2001,6 +2042,15 @@ mod net {
                 return Woke::Other;
             }
             let wait = Duration::from_nanos(until_ns.map_or(STEP_MOST_NS, |at| at.saturating_sub(self.now())));
+            #[cfg(test)]
+            let wait = match self.refused_registry {
+                Some((ask, true)) => {
+                    self.refused_registry = None;
+                    return Woke::Answer { ask, reply: Reply::Failed(NetFailure::Refused) };
+                }
+                Some((_, false)) => wait.min(Duration::from_secs(5)),
+                None => wait,
+            };
             match mailbox::answer("a dependency's HTTPS answer", &self.io.answers, wait) {
                 Ok(Some(FetchEvent::Http { key, fetched })) => {
                     let ask = Ask { unit: (key >> 32) as u32, seq: key as u32 };
@@ -2026,7 +2076,13 @@ mod net {
                 }
                 // The channel's sender is held here or by the driver thread.
                 Ok(None) => Woke::Other,
-                Err(_due) => Woke::Due,
+                Err(_due) => {
+                    #[cfg(test)]
+                    if let Some((ask, _)) = self.refused_registry.take() {
+                        return Woke::Answer { ask, reply: Reply::Failed(NetFailure::Refused) };
+                    }
+                    Woke::Due
+                }
             }
         }
 

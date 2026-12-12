@@ -619,6 +619,9 @@ pub(crate) struct Flags<'a> {
     /// `--offline`: forbid network access (e.g. on-demand clang shelf fetch fails loudly naming
     /// `blaze warm-toolchain` and the expected shelf path).
     pub(crate) offline: bool,
+    /// Resolved before prebuilt selection, reused by the source checkout.
+    github_commit: Option<blaze_git::Oid>,
+    refresh_github: bool,
     /// `--each`: every consequence finding (a task waiting on a failed one, an item not
     /// checked) drawn one by one as well as counted under its cause (print.rs `Shown::each`).
     each: bool,
@@ -775,6 +778,8 @@ impl<'a> Flags<'a> {
             color: Choice::Auto,
             stats: false,
             offline: false,
+            github_commit: None,
+            refresh_github: false,
             each: false,
             verbose: false,
             origin: None,
@@ -852,11 +857,27 @@ impl<'a> Flags<'a> {
         self.targets.len().max(1)
     }
 
+    pub(crate) fn validate_offline_origin(&self) -> Result<(), CliError> {
+        if self.offline
+            && let Some((scheme, _)) = self.origin.and_then(|raw| raw.split_once("://"))
+            && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        {
+            return Err(CliError::Usage("--offline requires a local folder for --origin"));
+        }
+        Ok(())
+    }
+
+    fn github_run(&self) -> bool {
+        self.subcommand == "run" && self.dir.is_some_and(blaze_fetch::github::is_remote_spec)
+    }
+
     /// Formats the invoked subcommand plus relevant target, safety, and passthrough arguments
     /// (without a leading `"blaze "`) for actionable remedy hints.
     pub(crate) fn rerun_command_in<'f>(&self, frame: &'f Frame) -> &'f str {
         let sub = if self.subcommand.is_empty() { "check" } else { self.subcommand };
         let has_extra = self.dir.is_some()
+            || self.offline
+            || self.refresh_github
             || self.manifest_path.is_some()
             || !self.packages.is_empty()
             || self.select.package.is_some()
@@ -887,6 +908,12 @@ impl<'a> Flags<'a> {
         out.push_str(sub);
         if let Some(dir) = self.dir {
             push_shell_arg(&mut out, dir);
+        }
+        if self.offline {
+            out.push_str(" --offline");
+        }
+        if self.refresh_github {
+            out.push_str(" --refresh");
         }
         if let Some(manifest) = self.manifest_path {
             out.push_str(" --manifest-path");
@@ -1186,6 +1213,12 @@ pub(crate) fn parse_flags_in<'a>(
     if parsed.flag("offline") {
         flags.offline = true;
     }
+    if parsed.flag("refresh") {
+        if flags.offline || !flags.github_run() {
+            return Err(CliError::Usage("--refresh requires an online GitHub run"));
+        }
+        flags.refresh_github = true;
+    }
     if parsed.flag("each") {
         flags.each = true;
     }
@@ -1345,6 +1378,7 @@ pub(crate) fn parse_flags_in<'a>(
     if let Some(origin) = parsed.opt("origin") {
         flags.origin = Some(origin);
     }
+    flags.validate_offline_origin()?;
     if let Some(key) = parsed.opt("origin-key") {
         flags.origin_key = Some(key);
     }
@@ -1881,16 +1915,11 @@ fn command(
         };
         return Err(parse_error_to_cli(cli_err));
     };
-    #[cfg(windows)]
-    if show_windows_banner(spec.name) {
-        let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
-    }
     if !matches!(spec.name, "warm-toolchain" | "__complete" | "self" | "sysroot" | "profile")
         && args.each().skip(2).take_while(|a| *a != "--").any(|a| matches!(a, "-h" | "--help"))
     {
         return print_help(cx, Some(spec.name), out);
     }
-    env_cmd::maybe_warn_outdated_blaze(cx, args, fs, env, &clock, err);
     // Thin CLI wrapper for strict JSON specs: `blaze build '{...}'`, `blaze test '{...}'`,
     // `blaze run '{...}'`, `blaze check '{...}'` decode strictly via `blaze-api` (refusing
     // unknown fields with a crisp `FixBox` hint) and lower into the exact same command core.
@@ -1904,6 +1933,13 @@ fn command(
         None
     };
     let effective_args = expanded_json_args.as_ref().unwrap_or(args);
+    if spec.name != "run" || !flags_in(effective_args, cx.frame())?.github_run() {
+        #[cfg(windows)]
+        if show_windows_banner(spec.name) {
+            let _ = err.line(cx, WINDOWS_EXPERIMENTAL_BANNER);
+        }
+        env_cmd::maybe_warn_outdated_blaze(cx, effective_args, fs, env, &clock, err);
+    }
     let manifest_path = if matches!(spec.name, "check" | "build" | "run" | "test" | "why" | "patch") {
         let path = extract_manifest_path(effective_args)?;
         if let Some(raw) = path {
@@ -2657,6 +2693,7 @@ fn rpc_error_code(error: &CliError) -> &'static str {
         | CliError::FetchStalled { .. }
         | CliError::FactShim { .. }
         | CliError::Sdk(_)
+        | CliError::Sysroot(_)
         | CliError::RemoteCheckout(_)
         | CliError::Remote(_)
         | CliError::Store(_)
@@ -4026,6 +4063,17 @@ mod tests {
         let empty = args_of(&[]);
         assert!(flags(&empty).expect("empty args").dir.is_none());
 
+        for origin in ["http://example.org", "https://example.org", "HTTPS://example.org"] {
+            let offline = args_of(&["blaze", "run", "--origin", origin, "--offline"]);
+            assert!(matches!(flags(&offline), Err(CliError::Usage("--offline requires a local folder for --origin"))));
+        }
+        let local = args_of(&["blaze", "run", "--offline", "--origin", "./cache"]);
+        assert_eq!(flags(&local).expect("local origin").origin, Some("./cache"));
+        let option = args_of(&["blaze", "run", "--origin", "https://github.com/a/b", "--", "github:a/b"]);
+        assert!(!flags(&option).expect("option and passthrough").github_run());
+        let positional = args_of(&["blaze", "run", "--bin", "rg", "github:BurntSushi/ripgrep"]);
+        assert!(flags(&positional).expect("GitHub positional").github_run());
+
         let build = args_of(&["blaze", "build", "app_dir", "-p", "a", "--package=b", "--bin", "main", "-o", "./out", "--workers", "4", "--stats"]);
         let mut pkgs = std::vec::Vec::new();
         let parsed = parse_flags(&build, |name| pkgs.push(name)).expect("build flags");
@@ -4563,6 +4611,11 @@ mod tests {
         assert_eq!(parse_rerun(&["blaze", "check"]), "check");
         assert_eq!(parse_rerun(&["blaze", "build"]), "build");
         assert_eq!(parse_rerun(&["blaze", "run"]), "run");
+        assert_eq!(parse_rerun(&["blaze", "run", "--offline"]), "run --offline");
+        assert_eq!(
+            parse_rerun(&["blaze", "run", "--refresh", "github:a/b", "--", "--offline"]),
+            "run github:a/b --refresh -- --offline"
+        );
         assert_eq!(parse_rerun(&["blaze", "test"]), "test");
         assert_eq!(parse_rerun(&["blaze", "run", "--", "seize"]), "run -- seize");
         assert_eq!(parse_rerun(&["blaze", "check", "--no-reflect-patches"]), "check --no-reflect-patches");
