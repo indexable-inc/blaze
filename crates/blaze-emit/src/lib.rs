@@ -138,6 +138,7 @@
 //! there, and a key from `pthread_key_create` is its slot's index; the test
 //! `the_direct_tsd_read_equals_pthread_getspecific` fails if an OS changes that layout. On Linux
 //! ([`Os::Linux`]) the launcher's own thread-local at `tpidr_el0 + root`, which the getter keeps.
+//! Windows ARM64 refuses `tls_addr` until the runtime supplies its own thread-local layout.
 //!
 //! # The subset
 //!
@@ -519,12 +520,28 @@ pub struct Isa {
     pub os: Os,
 }
 
-/// The operating system the code runs under, as far as the code depends on it (thread-locals).
+/// The operating system whose calling convention and thread-local ABI the code uses.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Os {
     MacOs,
     Linux,
+    /// Windows ARM64 uses AAPCS64 for fixed-argument C functions and reserves x18.
+    Windows,
 }
+
+impl Os {
+    /// The corresponding target for the machine-code tiers.
+    pub const fn tier(self) -> blaze_tier::Os {
+        match self {
+            Self::MacOs => blaze_tier::Os::MacOs,
+            Self::Linux => blaze_tier::Os::Linux,
+            Self::Windows => blaze_tier::Os::Windows,
+        }
+    }
+}
+
+const WINDOWS_TLS: &str = "Windows ARM64 thread-local storage";
+const WINDOWS_EH: &str = "Windows ARM64 exception handling";
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,
 /// AAPCS64: a 128-bit integer in an `x` register pair, low word first, starting at `x0` or

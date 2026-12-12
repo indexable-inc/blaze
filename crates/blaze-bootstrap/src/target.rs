@@ -1,8 +1,9 @@
 //! Target triple descriptions, `cfg` atom tables, backend `Machine`s, and linker `Platform`s.
 
 use blaze_export::Platform;
-use blaze_export::check::{self, CheckError};
-use blaze_own::Alloc;
+use blaze_export::check;
+use blaze_export::pe::{PeArch, verify_pe32plus};
+use blaze_own::{AVec, Alloc};
 use blaze_tier::record::{Emitted, FormError, Sealed, seal, seal_x86_64};
 use blaze_tier::{Arch, Machine, Os};
 use blaze_unit_graph::{CfgAtom, TargetDesc};
@@ -15,6 +16,7 @@ pub enum TargetSpec {
     MacosArm64,
     LinuxArm64,
     LinuxX86_64,
+    WindowsArm64,
 }
 
 impl TargetSpec {
@@ -24,9 +26,10 @@ impl TargetSpec {
             "aarch64-apple-darwin" => Ok(Self::MacosArm64),
             "aarch64-unknown-linux-gnu" => Ok(Self::LinuxArm64),
             "x86_64-unknown-linux-gnu" => Ok(Self::LinuxX86_64),
+            "aarch64-pc-windows-msvc" => Ok(Self::WindowsArm64),
             other => Err(BootstrapError::Target(fmt_msg(
                 format_args!(
-                    "unsupported target `{other}`; supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu"
+                    "unsupported target `{other}`; supported: aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc"
                 ),
                 alloc,
             ))),
@@ -47,10 +50,15 @@ impl TargetSpec {
         {
             Some(Self::LinuxX86_64)
         }
+        #[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+        {
+            Self::WindowsArm64
+        }
         #[cfg(not(any(
             all(target_arch = "aarch64", target_os = "macos"),
             all(target_arch = "aarch64", target_os = "linux"),
             all(target_arch = "x86_64", target_os = "linux"),
+            all(target_arch = "aarch64", target_os = "windows"),
         )))]
         {
             None
@@ -71,6 +79,7 @@ impl TargetSpec {
             Self::MacosArm64 => "aarch64-apple-darwin",
             Self::LinuxArm64 => "aarch64-unknown-linux-gnu",
             Self::LinuxX86_64 => "x86_64-unknown-linux-gnu",
+            Self::WindowsArm64 => "aarch64-pc-windows-msvc",
         }
     }
 
@@ -80,6 +89,7 @@ impl TargetSpec {
             Self::MacosArm64 => Platform::MacosArm64,
             Self::LinuxArm64 => Platform::LinuxArm64,
             Self::LinuxX86_64 => Platform::LinuxX86_64,
+            Self::WindowsArm64 => Platform::WindowsArm64,
         }
     }
 
@@ -102,6 +112,12 @@ impl TargetSpec {
                 os: Os::Linux,
                 features: 0,
             },
+            Self::WindowsArm64 => Machine {
+                arch: Arch::Arm64,
+                os: Os::Windows,
+                // The pinned Windows baseline includes NEON but does not require LSE.
+                features: 0,
+            },
         }
     }
 
@@ -111,6 +127,7 @@ impl TargetSpec {
             Self::MacosArm64 => MACOS_ARM64_CFG,
             Self::LinuxArm64 => LINUX_ARM64_CFG,
             Self::LinuxX86_64 => LINUX_X86_64_CFG,
+            Self::WindowsArm64 => WINDOWS_ARM64_CFG,
         };
         let cfg = atoms.iter().map(|&(name, value)| match value {
             Some(v) => CfgAtom::pair(name, v, alloc),
@@ -122,29 +139,60 @@ impl TargetSpec {
     /// Seals an emitted `bzcode10` record for this target's ISA.
     pub fn seal<'a>(self, emitted: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
         match self {
-            Self::MacosArm64 | Self::LinuxArm64 => seal(emitted),
+            Self::MacosArm64 | Self::LinuxArm64 | Self::WindowsArm64 => seal(emitted),
             Self::LinuxX86_64 => seal_x86_64(emitted),
         }
     }
 
-    /// Structurally verifies the linked native binary image with `blaze-export::check`.
-    pub fn verify_image(self, bytes: &[u8]) -> Result<(), CheckError> {
+    /// Checks the executable format and rejects PE images for a different architecture or a DLL.
+    pub fn verify_image<'a>(self, bytes: &[u8], alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
         match self {
-            Self::MacosArm64 => {
-                let _facts = check::macho(bytes)?;
-                Ok(())
-            }
-            Self::LinuxArm64 => {
-                let _facts = check::elf(bytes)?;
-                Ok(())
-            }
-            Self::LinuxX86_64 => {
-                let _facts = check::elf_x86_64(bytes)?;
-                Ok(())
+            Self::MacosArm64 => check::macho(bytes).map(|_| ()),
+            Self::LinuxArm64 => check::elf(bytes).map(|_| ()),
+            Self::LinuxX86_64 => check::elf_x86_64(bytes).map(|_| ()),
+            Self::WindowsArm64 => {
+                let facts = verify_pe32plus(bytes).map_err(|err| {
+                    BootstrapError::Check(fmt_msg(format_args!("PE32+ verification failed: {err:?}"), alloc))
+                })?;
+                if facts.arch != PeArch::Aarch64 || facts.is_dll {
+                    return Err(BootstrapError::Check(fmt_msg(
+                        format_args!("expected an ARM64 PE executable, got machine {:#x}, DLL={}", facts.arch.machine(), facts.is_dll),
+                        alloc,
+                    )));
+                }
+                return Ok(());
             }
         }
+        .map_err(|err| BootstrapError::Check(fmt_msg(format_args!("{err}"), alloc)))
     }
 }
+
+// Target atoms in pins/answers/rustc.json plus the bootstrap's abort-only panic strategy.
+const WINDOWS_ARM64_CFG: &[(&str, Option<&str>)] = &[
+    ("panic", Some("abort")),
+    ("target_abi", Some("")),
+    ("target_arch", Some("aarch64")),
+    ("target_endian", Some("little")),
+    ("target_env", Some("msvc")),
+    ("target_family", Some("windows")),
+    ("target_feature", Some("neon")),
+    ("target_has_atomic", Some("128")),
+    ("target_has_atomic", Some("16")),
+    ("target_has_atomic", Some("32")),
+    ("target_has_atomic", Some("64")),
+    ("target_has_atomic", Some("8")),
+    ("target_has_atomic", Some("ptr")),
+    ("target_has_atomic_primitive_alignment", Some("128")),
+    ("target_has_atomic_primitive_alignment", Some("16")),
+    ("target_has_atomic_primitive_alignment", Some("32")),
+    ("target_has_atomic_primitive_alignment", Some("64")),
+    ("target_has_atomic_primitive_alignment", Some("8")),
+    ("target_has_atomic_primitive_alignment", Some("ptr")),
+    ("target_os", Some("windows")),
+    ("target_pointer_width", Some("64")),
+    ("target_vendor", Some("pc")),
+    ("windows", None),
+];
 
 const MACOS_ARM64_CFG: &[(&str, Option<&str>)] = &[
     ("panic", Some("abort")),

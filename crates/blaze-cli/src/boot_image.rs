@@ -318,6 +318,7 @@ fn hash_isa(h: &mut Hasher, isa: Isa) {
     let os_byte: u8 = match isa.os {
         blaze_emit::Os::MacOs => 0,
         blaze_emit::Os::Linux => 1,
+        blaze_emit::Os::Windows => 2,
     };
     h.update(&[arch_byte, u8::from(isa.lse), os_byte]);
 }

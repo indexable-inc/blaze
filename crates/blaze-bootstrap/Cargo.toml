@@ -28,7 +28,7 @@ blaze-consteval.workspace = true
 blaze-emit = { path = "../blaze-emit", default-features = false }
 # Same expander and feature set used by blaze-scope and blaze-zir.
 blaze-expand = { path = "../blaze-expand", default-features = false }
-# Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker, without `blaze-native`.
+# Sans-IO Mach-O, ELF64 and PE32+ linker and structural checker without `blaze-native`.
 blaze-export = { path = "../blaze-export", default-features = false }
 # O(1) SwissTable maps in explicit caller allocators (without `shared` / `blaze-reclaim`).
 blaze-hash = { path = "../blaze-hash", default-features = false }

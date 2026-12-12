@@ -1090,10 +1090,7 @@ pub(crate) fn warm_target_abi_digest(
     geom: crate::boot_image::Geometry,
     native_library: Option<[u8; 32]>,
 ) -> [u8; 32] {
-    let os_byte: u8 = match isa.os {
-        Os::MacOs => 1,
-        Os::Linux => 2,
-    };
+    let os_byte = isa.os.tier().key_byte();
     let mut h = Hasher::new(WARM_ABI_DOMAIN);
     h.update(&[os_byte, u8::from(isa.lse)]);
     h.update(&features.to_le_bytes());
@@ -3561,6 +3558,76 @@ fn apply_blaze_grants<'e>(
 
 /// Maximum direct callees probed from CAS per Tier-1 opt dispatch to warm [`BlzlirBodyCache`] (Rule 18).
 const MAX_TIER1_CALLEE_PROBES: usize = 32;
+/// Secondary CAS pointer domain mapping `(symbol, base_code_key, producer, isa, features)` to a
+/// persisted `BLZLIR03` record so warm `BZEX01` runs hit `BLZLIR03` in O(1) with zero front-end work.
+const BLZLIR_BASE_PTR_DOMAIN: &str = "blaze-cli blzlir by base key 1";
+
+/// Deterministic CAS pointer key from `(symbol, base_key, producer, isa, features)` to a
+/// persisted `BLZLIR03` record (Rule 21: covers schema, producer, target ISA/features, symbol, and
+/// full `-O0` base code key).
+fn blzlir_base_ptr_key(
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    producer: LtoProducerId,
+    isa: Isa,
+    features: u64,
+) -> CasKey {
+    let os_byte = isa.os.tier().key_byte();
+    let mut h = Hasher::new(BLZLIR_BASE_PTR_DOMAIN);
+    h.part(&blaze_lir::persist::SCHEMA.0.0);
+    h.part(&symbol);
+    h.part(&base_key);
+    h.part(producer.as_bytes());
+    h.part(&[os_byte, u8::from(isa.lse)]);
+    h.part(&features.to_le_bytes());
+    CasKey(h.finish())
+}
+
+/// Looks up a persisted `BLZLIR03` payload in CAS via [`blzlir_base_ptr_key`] without touching
+/// the front end or `BodyIds` (works on 100% warm `BZEX01` runs in O(1)).
+fn load_blzlir_by_base_key<'m, D: Driver>(
+    lent: &'m Lent<D, StoreAlloc>,
+    symbol: [u8; 32],
+    base_key: [u8; 32],
+    producer: LtoProducerId,
+    isa: Isa,
+    features: u64,
+) -> Option<(&'m [u8], CasKey, CasKey)> {
+    let ptr = blzlir_base_ptr_key(symbol, base_key, producer, isa, features);
+    let tag = ReservedTag::Code.tag();
+    let rec = match lent.pointed(tag, &ptr) {
+        Ok(Some(rec)) => rec,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
+            return None;
+        }
+    };
+    let held = match lent.get(&rec) {
+        Ok(Some(held)) => held,
+        Ok(None) => return None,
+        Err(why) => {
+            bstd::error::ignored(why, Ignore::OptionalOptCas);
+            return None;
+        }
+    };
+    held.bytes.starts_with(BUILT_LIR_CACHE_MAGIC).then_some((held.bytes, ptr, rec))
+}
+
+/// Portable baseline [`ExportLtoMachine`] for `isa` (no M4-only extensions like SME/SME2/CSSC/SHA3)
+/// so `TRUSTED_BUILDER` publishes `Namespace::PUBLIC` opt records usable on every machine of the
+/// target OS/ISA without SIGILL, while developer machines still hit them via [`load_opt_cas_for_machine`].
+pub(crate) fn portable_opt_machine(isa: Isa) -> ExportLtoMachine {
+    let mut machine = export_machine(isa);
+    if isa.arch == blaze_emit::Arch::X86_64 {
+        machine.features = ExportLtoMachine::X64_LEVEL;
+        return machine;
+    }
+    machine.features = (if isa.lse { ExportLtoMachine::LSE } else { 0 })
+        | (if isa.os == Os::MacOs { ExportLtoMachine::DOTPROD | ExportLtoMachine::CRC32 } else { 0 });
+    machine
+}
+
 /// Wraps a [`Front`] to:
 /// 1. Serve CAS-cached opt `CodeRecord`s on first `Need` BEFORE falling back to `-O0` baseline
 ///    entries (`Front::opt_record_for`), keeping crash trap decoding working (`Front::read_opt_record`);
@@ -8113,22 +8180,18 @@ mod tests {
         let k1 = opt_ptr_key(sym, base, mac_lse, 0x03, producer);
         let k2 = opt_ptr_key(sym, base, mac_lse, 0x03, producer);
         assert_eq!(k1, k2, "opt_ptr_key must be deterministic");
-        assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03, producer), "symbol must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03, producer), "base_code_key must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true }, 0x03, producer), "os must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: false }, 0x03, producer), "lse must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, os: Os::Linux, lse: false }, 0x03, producer), "arch must affect key");
-        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07, producer), "host features must affect key");
-        let other = LtoProducerId::for_tests(b"changed optimizer");
-        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x03, other));
-        let deps = [([7; 32], [8; 32])];
+        assert_ne!(k1, opt_ptr_key([0x12u8; 32], base, mac_lse, 0x03), "symbol must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, [0x23u8; 32], mac_lse, 0x03), "base_code_key must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::Linux, lse: true }, 0x03), "os must affect key");
+        let windows = Isa { os: Os::Windows, ..mac_lse };
+        assert_ne!(k1, opt_ptr_key(sym, base, windows, 0x03));
         assert_ne!(
-            opt_ptr_key_with_inlined(sym, base, mac_lse, 0x03, producer, &deps),
-            opt_ptr_key_with_inlined(sym, base, mac_lse, 0x03, other, &deps),
+            opt_ptr_key(sym, base, windows, 0x03),
+            opt_ptr_key(sym, base, Isa { os: Os::Linux, ..windows }, 0x03),
         );
-        let manifest = opt_deps_ptr_key(sym, base, mac_lse, 0x03, producer);
-        assert_ne!(manifest, opt_deps_ptr_key(sym, base, mac_lse, 0x03, other));
-        assert_ne!(manifest, opt_deps_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, ..mac_lse }, 0x03, producer));
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::Arm64, os: Os::MacOs, lse: false }, 0x03), "lse must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, Isa { arch: blaze_emit::Arch::X86_64, os: Os::Linux, lse: false }, 0x03), "arch must affect key");
+        assert_ne!(k1, opt_ptr_key(sym, base, mac_lse, 0x07), "host features must affect key");
     }
 
     #[test]

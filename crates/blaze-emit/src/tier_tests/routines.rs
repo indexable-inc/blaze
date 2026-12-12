@@ -73,7 +73,8 @@ fn isa(machine: Machine) -> Isa {
     let os = match machine.os {
         blaze_tier::Os::MacOs => Os::MacOs,
         blaze_tier::Os::Linux => Os::Linux,
-        blaze_tier::Os::Device => panic!("the routine test requires a macOS or Linux host"),
+        blaze_tier::Os::Windows => Os::Windows,
+        blaze_tier::Os::Device => panic!("the routine test requires a host target"),
     };
     Isa { arch: machine.arch, lse: machine.features & Machine::LSE != 0, os }
 }

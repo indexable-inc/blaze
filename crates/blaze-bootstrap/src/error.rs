@@ -44,9 +44,9 @@ pub enum BootstrapError<'a> {
     /// `bzcode10` record declaration, sealing, or read-back error (`blaze-tier`).
     Record(Text<'a>),
     /// Standalone executable linking error (`blaze-export`).
-    Export(Text<'a>),
-    /// Post-link Mach-O/ELF structural verification error (`blaze-export::check`).
-    Check(Text<'a>),
+    Export(AString<'a>),
+    /// Post-link Mach-O/ELF/PE32+ structural verification error.
+    Check(AString<'a>),
     /// Host filesystem or process IO error (from the thin OS driver).
     Io(Text<'a>),
 }

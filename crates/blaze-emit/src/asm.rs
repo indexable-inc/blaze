@@ -65,6 +65,8 @@ pub(crate) enum Dialect {
     Darwin,
     /// ELF (Linux): `;` separates statements.
     Elf,
+    /// COFF (Windows): `;` separates statements.
+    Coff,
 }
 
 impl Dialect {
@@ -72,6 +74,7 @@ impl Dialect {
         match os {
             crate::Os::MacOs => Dialect::Darwin,
             crate::Os::Linux => Dialect::Elf,
+            crate::Os::Windows => Dialect::Coff,
         }
     }
 }
@@ -326,7 +329,7 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                             self.lex = Lex::LineComment;
                             Ok(())
                         }
-                        Dialect::Elf => self.end_statement(),
+                        Dialect::Elf | Dialect::Coff => self.end_statement(),
                     },
                     b'#' if self.blank() => {
                         self.lex = Lex::LineComment;

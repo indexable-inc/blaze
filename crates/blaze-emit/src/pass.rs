@@ -509,6 +509,9 @@ pub(crate) fn run<A: Allocator>(
     let sig = view.sig(SigId(view.head.sig));
     let is_naked = (view.head.attrs & blaze_lir::func::FnAttrs::NAKED) != 0;
     let is_variadic = sig_rec.bits & SigRec::VARIADIC != 0;
+    if is_naked && isa.os == crate::Os::Windows && is_variadic {
+        return Err(EmitError::Signature { why: variadic::WINDOWS_VARIADIC });
+    }
     if !is_naked {
         check_sig(view, isa, sig_rec, sig.params, sig.rets)
             .map_err(|why| EmitError::Signature { why })?;
@@ -761,6 +764,9 @@ fn check_return_widths(rets: &[ParamRec]) -> Result<(), &'static str> {
 fn check_sig(view: View<'_>, isa: Isa, rec: SigRec, params: &[ParamRec], rets: &[ParamRec]) -> Result<(), &'static str> {
     if Conv::from_byte(rec.conv) != Some(Conv::C) {
         return Err("a calling convention other than the target's C one");
+    }
+    if isa.os == crate::Os::Windows && rec.bits & SigRec::VARIADIC != 0 {
+        return Err(variadic::WINDOWS_VARIADIC);
     }
     // A variadic signature's `params` are its declared ones, checked below as any; a call's
     // values past them are placed by pass/variadic.rs; a variadic definition is refused in
@@ -1419,6 +1425,9 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let value = inst_value(inst)?;
         let view = self.view;
         let op = view.op(inst);
+        if self.isa.os == crate::Os::Windows && matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume) {
+            return Err(unsupported(inst, op, crate::WINDOWS_EH));
+        }
         let flags = view.flags(inst);
         // Promises and hints only allow UB or say nothing, so they are dropped; a meaning must
         // be honoured. `volatile` on a load or store is: each is exactly one access of its

@@ -1930,31 +1930,25 @@ mod tests {
     }
 
     #[test]
-    fn mverify_rejects_x18_on_macos_but_allows_on_linux() {
-        let mut mac = new_post_ra(Os::MacOs);
-        let b0 = mac.new_block(false);
-        mac.begin_block(b0);
-        let bad = mac.push_inst(
+    fn mverify_rejects_x18_on_macos_and_windows_but_allows_on_linux() {
+        let mut func = new_post_ra(Os::MacOs);
+        let b0 = func.new_block(false);
+        func.begin_block(b0);
+        let bad = func.push_inst(
             MOp::Mov { dst: MReg::p(PReg::X18), src: MReg::p(PReg::X0), wide: true },
             MInstFlags::NONE,
         );
-        mac.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
-        mac.end_block(b0);
-        assert_eq!(
-            mverify(&mac),
-            Err(MVerifyError::ReservedPlatformReg { inst: bad, preg: PReg::X18 })
-        );
-
-        let mut linux = new_post_ra(Os::Linux);
-        let lb0 = linux.new_block(false);
-        linux.begin_block(lb0);
-        linux.push_inst(
-            MOp::Mov { dst: MReg::p(PReg::X18), src: MReg::p(PReg::X0), wide: true },
-            MInstFlags::NONE,
-        );
-        linux.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
-        linux.end_block(lb0);
-        assert_eq!(mverify(&linux), Ok(()));
+        func.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+        func.end_block(b0);
+        for os in [Os::MacOs, Os::Windows] {
+            func.os = os;
+            assert_eq!(
+                mverify(&func),
+                Err(MVerifyError::ReservedPlatformReg { inst: bad, preg: PReg::X18 })
+            );
+        }
+        func.os = Os::Linux;
+        assert_eq!(mverify(&func), Ok(()));
     }
 
     #[test]

@@ -53,6 +53,10 @@ use super::{EmitError, Loc, Pass, Regs, unsupported};
 use crate::Os;
 use crate::enc::{SP, Size, X9};
 
+/// Windows ARM64 switches even the named floating-point arguments of a variadic function
+/// to the integer calling convention. Neither the Apple nor the Linux layout applies.
+pub(crate) const WINDOWS_VARIADIC: &str = "the Windows ARM64 C-variadic calling convention";
+
 /// Why a function whose OWN signature is variadic is not emitted (pass.rs, `emit`): a C-variadic
 /// definition in Rust (`unsafe extern "C" fn f(x: i32, mut args: ...)`, the unstable
 /// `c_variadic`) needs its `VaListImpl` laid out per platform (Apple: one pointer into the
@@ -204,6 +208,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         let base = slots_base(named_end);
         let area = call_area(named_end, slots);
+        // Unlike the probed frame, open_area lowers SP without touching intervening pages.
+        if os == Os::Windows && area >= super::probe::PROBE_STEP {
+            return Err(EmitError::TooLarge { what: "unprobed Windows ARM64 stacked arguments (4 KiB)" });
+        }
         if area >= super::stack::MOST_AREA || self.cells_end + u64::from(area) >= super::FRAME_LIMIT {
             return Err(EmitError::TooLarge { what: "a call's stacked arguments (1 MiB, and every cell below 16 MiB while they are open)" });
         }

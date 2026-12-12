@@ -600,7 +600,7 @@ fn drive<'a>(
         return phase("done").map(|()| 0);
     };
 
-    // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
+    // Stage 6: Native codegen + standalone Mach-O/ELF/PE32+ linking.
     phase("emit")?;
     let CompiledProgram { mut world, emit } = compiled;
     let view = world.view().map_err(BootstrapError::World)?;
@@ -1369,8 +1369,8 @@ fn offline_records_dirs<'a>(out_dir: Option<&str>, alloc: Alloc<'a>) -> Buffer<'
     if let Ok(home) = std::env::var("BLAZE_HOME") {
         dirs.push(PathBuf::from(home).join("records"));
     }
-    if let Ok(home) = std::env::var("HOME") {
-        dirs.push(PathBuf::from(home).join(".blaze").join("records"));
+    if let Some(home) = user_home() {
+        dirs.push(home.join(".blaze").join("records"));
     }
     dirs
 }
@@ -1382,13 +1382,13 @@ fn resolve_sysroot_dir<'a>(
     if let Some(dir) = explicit {
         return Ok(PathBuf::from(dir));
     }
-    let home = std::env::var("HOME").map_err(|err| {
+    let home = user_home().ok_or_else(|| {
         BootstrapError::Toolchain(fmt_msg(
-            format_args!("--sysroot was not specified and HOME is unavailable: {}", err),
+            format_args!("--sysroot was not specified and the home directory is unavailable"),
             alloc,
         ))
     })?;
-    Ok(PathBuf::from(home).join(HOME_SHELF))
+    Ok(home.join(HOME_SHELF))
 }
 
 struct DiskFnCache {

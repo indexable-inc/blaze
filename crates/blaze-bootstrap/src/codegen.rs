@@ -1,5 +1,5 @@
 //! Native machine-code emission (`blaze-emit`), `bzcode10` sealing (`blaze-tier`), and
-//! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
+//! standalone Mach-O/ELF/PE32+ linking + structural verification (`blaze-export`).
 
 use core::cell::RefCell;
 
@@ -1734,8 +1734,8 @@ mod cache_tests {
 }
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
-/// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
-pub fn emit_and_link<'a, R: ExportRunner>(
+/// Mach-O/ELF/PE32+ executable via `blaze-export`, and structurally verifies the resulting image.
+pub fn emit_and_link<'a>(
     view: &CompiledWorldView<'_, ()>,
     program: &EmitData<'a>,
     bin_name: &str,
@@ -1750,6 +1750,12 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     cache: Option<&dyn FnCodeCache>,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
+    if has_tls && target == TargetSpec::WindowsArm64 {
+        return Err(BootstrapError::Emit(fmt_msg(
+            format_args!("thread-local storage is not supported for {}", target.triple()),
+            alloc,
+        )));
+    }
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
     let mut encoded_records: Buffer<'a, (Buffer<'a, u8>, Tier)> = Buffer::with_capacity_in(fn_count, alloc);
     let mut symbol_names: Buffer<'a, (Symbol, &str)> = Buffer::with_capacity_in(fn_count, alloc);
@@ -2059,9 +2065,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
     drop(captured);
 
-    target
-        .verify_image(out_bytes.as_slice())
-        .map_err(|err| BootstrapError::Check(fmt_msg(format_args!("{err}"), alloc)))?;
+    target.verify_image(out_bytes.as_slice(), alloc)?;
 
     Ok(LinkedBinary {
         bytes: Buffer::from_cap(LinearGuard::dismiss(out_bytes), alloc),
