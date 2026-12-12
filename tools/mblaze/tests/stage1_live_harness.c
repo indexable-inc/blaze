@@ -2997,6 +2997,7 @@ static void run_code(void) {
 #endif
 
 #if MB_STAGE1_LIVE_MONO
+bool stage1_live_mono__mb_fn_host_is_windows_arm64(void);
 uint64_t stage1_live_mono__mb_fn_exercise_own_cap_vec_box(MbOwnAlloc alloc);
 uint64_t stage1_live_mono__mb_fn_exercise_swiss_ctrl8_probe(uint64_t seed);
 uint64_t stage1_live_mono__mb_fn_exercise_swiss_cap_map(MbOwnAlloc alloc);
@@ -3011,6 +3012,12 @@ bool stage1_live_mono__mb_fn_exercise_bits(void);
 static void run_live_mono(void) {
     LiveArena arena;
     MbOwnAlloc alloc = live_arena_init(&arena);
+
+#if defined(_WIN32) && (defined(_M_ARM64) || defined(__aarch64__))
+    CHECK(stage1_live_mono__mb_fn_host_is_windows_arm64());
+#else
+    CHECK(!stage1_live_mono__mb_fn_host_is_windows_arm64());
+#endif
 
     /* Sum_{i=0..63} (3*i + 1) = 3 * 2016 + 64 = 6112. */
     CHECK(stage1_live_mono__mb_fn_exercise_own_cap_vec_box(alloc) == UINT64_C(6112));

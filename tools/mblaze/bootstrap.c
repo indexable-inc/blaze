@@ -1298,6 +1298,10 @@ static bool detect_primary_compiler(const char *override_cc, CompilerInfo *out) 
 
     {
         static const char *const CANDS[] = {
+#if defined(_WIN32) && (defined(__aarch64__) || defined(_M_ARM64))
+            /* Prefer the native GNU ABI even when an MSVC-targeting clang is on PATH. */
+            "aarch64-w64-mingw32-clang.exe",
+#endif
             "cc", "clang", "gcc", "tcc"
 #ifdef _WIN32
             , "cl"
@@ -1544,6 +1548,7 @@ static bool cc_compile_logged(
     const char *argv[BOOTSTRAP_MAX_ARGV];
     char inc_arg[BOOTSTRAP_PATH_CAP + 4u];
     char msvc_out[BOOTSTRAP_PATH_CAP + 8u];
+    char msvc_obj_dir[BOOTSTRAP_PATH_CAP + 8u];
     size_t argc = 0u;
     size_t i;
     int rc = -1;
@@ -3080,6 +3085,33 @@ static bool write_binary_file(const char *path, const uint8_t *data, size_t len)
     return cache_commit(tmp, path);
 }
 
+#ifdef _WIN32
+/* MSVC may reject empty structs and Clang's MSVC ABI may give them storage.
+ * Test the generated representation before compiling the full workspace. */
+static bool check_stage1_layout(const CompilerInfo *cc, const char *dir) {
+    static const char probe[] =
+        "typedef struct PhantomData {} PhantomData;\n"
+        "typedef char require_zero_size[sizeof(PhantomData) == 0 ? 1 : -1];\n";
+    char source[BOOTSTRAP_PATH_CAP], object[BOOTSTRAP_PATH_CAP];
+    const char *sources[] = {source};
+    bool ok;
+    if (!path_join2(source, sizeof(source), dir, "stage1_layout.c") ||
+        !path_join2(object, sizeof(object), dir, "stage1_layout.obj") ||
+        !write_binary_file(source, (const uint8_t *)probe, sizeof(probe) - 1u)) {
+        return false;
+    }
+    ok = cc_compile(cc, "-O0", true, NULL, sources, 1u, object);
+    os_remove_if_exists(source);
+    os_remove_if_exists(object);
+    if (!ok) {
+        (void)fprintf(stderr, "error[stage1]: '%s' failed the zero-size PhantomData layout check. "
+                      "Set CC to the LLVM-MinGW clang.exe for your architecture or pass --cc.\n",
+                      cc->bin);
+    }
+    return ok;
+}
+#endif
+
 static bool emit_and_verify_hop_chain(
     const char *out_path,
     const MbBootstrapHop *hops,
@@ -4609,6 +4641,13 @@ int main(int argc, char **argv) {
         (void)printf("\nSTAGE-0 COMPLETE: %s (sha256: %s)\n", stage0_bin, stage0_sha);
         return 0;
     }
+
+#ifdef _WIN32
+    if ((cfg.stage1_live || cfg.stage1_bin_override == NULL) &&
+        !check_stage1_layout(&cc, stage0_dir)) {
+        return 1;
+    }
+#endif
 
     if (cfg.stage1_live) {
         if (!run_stage1_live(&cfg, &cc, stage0_bin, stage0_dig)) {

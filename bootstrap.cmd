@@ -6,6 +6,12 @@ pushd "%ROOT%" >nul || exit /b 1
 if not exist "target\bootstrap" mkdir "target\bootstrap"
 
 set "CC_BIN=%CC%"
+rem An emulated shell reports its own architecture in PROCESSOR_ARCHITECTURE.
+set "HOST_ARCH=%PROCESSOR_ARCHITECTURE%"
+if defined PROCESSOR_ARCHITEW6432 set "HOST_ARCH=%PROCESSOR_ARCHITEW6432%"
+if not defined CC_BIN if /i "%HOST_ARCH%"=="ARM64" (
+    where aarch64-w64-mingw32-clang.exe >nul 2>&1 && set "CC_BIN=aarch64-w64-mingw32-clang.exe"
+)
 if "%CC_BIN%"=="" (
     where clang >nul 2>&1 && set "CC_BIN=clang"
 )
@@ -33,6 +39,8 @@ if "%IS_CL%"=="1" (
     "%CC_BIN%" -std=c99 -O2 tools\mblaze\bootstrap.c -o target\bootstrap\driver.exe || (popd >nul & exit /b 1)
 )
 
+rem Keep the driver on the same compiler unless explicitly overridden by --cc.
+set "CC=%CC_BIN%"
 "target\bootstrap\driver.exe" %*
 set "RC=%ERRORLEVEL%"
 popd >nul
