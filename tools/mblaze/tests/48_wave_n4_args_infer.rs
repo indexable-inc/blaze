@@ -29,6 +29,27 @@ fn result_from_closure(entry: Option<u32>) -> Result<u32, u8> {
     }).map_err(|_| 8u8)?
 }
 
+enum ReadError { Byte(u8) }
+enum LoadError { Read(ReadError), Row(u32) }
+
+impl From<ReadError> for LoadError {
+    fn from(error: ReadError) -> Self { LoadError::Read(error) }
+}
+
+impl From<u32> for LoadError {
+    fn from(row: u32) -> Self { LoadError::Row(row) }
+}
+
+fn load_byte(input: Result<u8, u8>) -> Result<u8, LoadError> {
+    let byte = input.map_err(ReadError::Byte)?;
+    Ok(byte)
+}
+
+fn convert_errors(input: Result<u8, ReadError>, row: Result<u8, u32>) -> Result<u8, LoadError> {
+    input.map_err(LoadError::from)?;
+    row.map_err(LoadError::from)
+}
+
 trait Sample {
     fn sample() -> Self;
 }
@@ -155,6 +176,33 @@ impl core::ops::BitOr for Flags {
 
     fn bitor(self, other: Flags) -> Flags {
         Flags(self.0 | other.0)
+    }
+}
+
+impl core::ops::BitOrAssign for Flags {
+    fn bitor_assign(&mut self, other: Flags) {
+        self.0 |= other.0;
+    }
+}
+
+fn local_number(value: u32) -> u32 {
+    enum Local { Value(u32) }
+    match Local::Value(value) {
+        Local::Value(number) => number + 1,
+    }
+}
+
+fn local_text(value: &str) -> usize {
+    enum Local<'a> { Value(&'a str) }
+    match Local::Value(value) {
+        Local::Value(text) => text.len(),
+    }
+}
+
+fn delimiter_end(text: &str, search: bool) -> Option<usize> {
+    match search {
+        true => text.find(':').map(|end| end + 1),
+        false => None,
     }
 }
 
@@ -505,6 +553,8 @@ fn append_arguments(out: &mut String, args: core::fmt::Arguments<'_>) {
 fn format_arguments() {
     assert_literal(format_args!("literal"));
     let n = 7i32;
+    let owned = if n == 0 { String::new() } else { format!("{n}/{}", "path") };
+    assert!(owned.as_str() == "7/path");
     let mut out = String::new();
     append_arguments(&mut out, format_args!("{n}: {} {named} {{}} {0} {}", "hello", true, named = 'q'));
     assert!(out.as_str() == "7: hello q {} hello true");
@@ -538,6 +588,22 @@ fn parse_into_vec(reader: &mut NumberReader, output: &mut alloc::vec::Vec<u32>) 
     Ok(())
 }
 
+struct MaybeByte(Option<u8>);
+
+impl MaybeByte {
+    fn read(&self) -> Result<Option<u8>, bool> {
+        Ok(self.0)
+    }
+
+    fn widened(&self) -> Option<u32> {
+        match self.read() {
+            Err(_) => None,
+            Ok(None) => None,
+            Ok(Some(n)) => Some(n as u32),
+        }
+    }
+}
+
 fn main() {
     format_arguments();
     let mut formatted = String::new();
@@ -549,6 +615,8 @@ fn main() {
     let mut numbers = alloc::vec::Vec::<u32>::new();
     parse_into_vec(&mut reader, &mut numbers).unwrap();
     assert!(numbers[0] == 42);
+    assert!(MaybeByte(Some(3u8)).widened() == Some(3u32));
+    assert!(MaybeByte(None).widened().is_none());
     assert!(matches!(checked_char(65), Ok('A')));
     assert!(matches!(checked_char(0xD800), Err(9)));
     assert!(matches!(checked_char(0x110000), Err(7)));
@@ -625,6 +693,9 @@ fn main() {
     assert!(twice == 4);
     assert!(result_from_closure(None).unwrap() == 42);
     assert!(result_from_closure(Some(0)) == Err(7));
+    assert!(matches!(load_byte(Err(3)), Err(LoadError::Read(ReadError::Byte(3)))));
+    assert!(matches!(convert_errors(Err(ReadError::Byte(4)), Ok(1)), Err(LoadError::Read(ReadError::Byte(4)))));
+    assert!(matches!(convert_errors(Ok(1), Err(5)), Err(LoadError::Row(5))));
     assert!(sample_or_error::<u16>(true) == Ok(9u16));
     assert!(sample_or_error::<u16>(false) == Err(7));
     assert!(call_chosen() == 9);
@@ -632,6 +703,16 @@ fn main() {
     assert!(is_min_normal_f64(f64::MIN_POSITIVE));
     assert!(is_min_normal_f32(f32::MIN_POSITIVE));
     assert!((Flags(1) | Flags(4)).0 == 5);
+    let mut flags = Flags(1);
+    flags |= Flags(4);
+    flags |= Flags(1);
+    assert!(flags.0 == 5);
+    assert!(local_number(7) == 8);
+    assert!(local_text("é") == 2);
+    assert!(delimiter_end("é:tail", true) == Some(3));
+    assert!(delimiter_end(":", true) == Some(1));
+    assert!(delimiter_end("missing", true).is_none());
+    assert!(delimiter_end(":", false).is_none());
     assert!(sum_offsets() == 121);
     let higher = (2u64, Reverse(0usize));
     let lower = (0, Reverse(0usize));

@@ -56,6 +56,7 @@ struct MbType {
     MbPrimKind prim;
     MbStr name;             /* MB_TY_NAMED (final / mangled name), MB_TY_TYPE_PARAM */
     MbStr assoc_binding_name; /* Associated binding name in `Trait<Assoc = Type>`. */
+    MbStr receiver_param;    /* Original bounded parameter for method selection after substitution. */
     MbStr *path_segs;       /* MB_TY_NAMED optional multi-segment path */
     size_t path_seg_count;
     MbType **type_args;     /* MB_TY_NAMED generic args, MB_TY_TUPLE elements */
@@ -209,6 +210,7 @@ struct MbPat {
     uint64_t int_val;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
+    bool range_end_path;    /* path_segs denotes the upper, not lower, bound */
     bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
     bool range_is_char;     /* MB_PAT_RANGE: char bounds */
     bool range_no_start;    /* MB_PAT_RANGE: `..=hi` / `..hi` */
@@ -345,6 +347,7 @@ typedef enum MbRtMethodKind {
     MB_RT_INTO_FROM,
     MB_RT_ORD_MIN,
     MB_RT_ORD_MAX,
+    MB_RT_ORD_CLAMP,
     MB_RT_SLICE_TRY_INTO_ARR,
     MB_RT_FMT_ARGS,
     MB_RT_FMT_ARGS_WRITE_STRING,
@@ -613,6 +616,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_FROM_UTF8_UNCHECKED,
     MB_RT_ITER_ANY,
     MB_RT_STR_CONTAINS,
+    MB_RT_STR_REPLACE,
     MB_RT_STR_TRIM,
     MB_RT_STR_TRIM_START,
     MB_RT_STR_TRIM_END,
@@ -720,7 +724,6 @@ typedef enum MbRtMethodKind {
     MB_RT_VEC_NEW,
     MB_RT_VEC_REPEAT,
     MB_RT_VEC_DRAIN,
-    MB_RT_VEC_NEW_IN,
     MB_RT_DERIVE_CMP,
     MB_RT_DERIVE_PARTIAL_CMP,
     MB_RT_MUTEX_LOCK,
@@ -784,7 +787,7 @@ typedef enum MbRtMethodKind {
     MB_RT_FMT_FLAG_FALSE,
     MB_RT_FMT_FILL,
     MB_RT_OPT_AS_REF,
-    MB_RT_OPT_AS_DEREF,
+    MB_RT_AS_DEREF,
     MB_RT_ITER_FIND_MAP,
     MB_RT_FLOAT_IS_FINITE,
     MB_RT_FLOAT_IS_SIGN_NEG,
@@ -797,6 +800,7 @@ typedef enum MbRtMethodKind {
     MB_RT_LAYOUT_FROM_SIZE_ALIGN_CHECKED,
     MB_RT_CHAR_IS_DIGIT,
     MB_RT_INT_POW,
+    MB_RT_INT_SATURATING_POW,
     MB_RT_ITER_SUCCESSORS,
     MB_RT_SUCCESSORS_NEXT,
     MB_RT_CHARS_REV,
@@ -809,12 +813,20 @@ typedef enum MbRtMethodKind {
     MB_RT_ITER_ADAPTER,
     MB_RT_ITER_CONSUMER,
     MB_RT_ITER_ONCE,
+    MB_RT_ITER_REPEAT_WITH,
     MB_RT_ITER_EMPTY,
     MB_RT_ITER_REPEAT_N,
     MB_RT_FMT_WRITE_CHAR,
     MB_RT_ARRAY_INTO_ITER,
     MB_RT_OPTION_ITER,
     MB_RT_RANGE_QUERY,
+    MB_RT_ARRAY_EACH_REF,
+    MB_RT_OPT_AND,
+    MB_RT_OPT_AS_SLICE,
+    MB_RT_RES_AS_REF,
+    MB_RT_RES_AND_THEN,
+    MB_RT_PTR_ALIGN_OFFSET,
+    MB_RT_STR_MIN,
     MB_RT_ITER_LOOP,
     MB_RT_SIMD_CONCAT_SWIZZLE,
     MB_RT_HASH,
@@ -826,7 +838,18 @@ typedef enum MbRtMethodKind {
     MB_RT_ORD_IS_LE,
     MB_RT_ORD_IS_GT,
     MB_RT_ORD_IS_GE,
-    MB_RT_RES_AND_THEN,
+    MB_RT_NUM_REM_EUCLID,
+    MB_RT_NUM_DIV_EUCLID,
+    MB_RT_NUM_SIGNUM,
+    MB_RT_FLOAT_COPYSIGN,
+    MB_RT_FLOAT_PARTIAL_CMP,
+    MB_RT_INT_CHECKED_DIV,
+    MB_RT_INT_CHECKED_REM,
+    MB_RT_INT_CHECKED_DIV_EUCLID,
+    MB_RT_INT_CHECKED_ABS,
+    MB_RT_INT_CHECKED_ILOG2,
+    MB_RT_INT_ILOG2,
+    MB_RT_INT_FROM_STR_RADIX,
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -871,10 +894,28 @@ typedef enum MbFormatKind {
     MB_FMT_DEBUG_ALTERNATE,
     MB_FMT_LOWER_HEX,
     MB_FMT_UPPER_HEX,
-    MB_FMT_LOWER_HEX_02,
-    MB_FMT_UPPER_HEX_02,
     MB_FMT_KIND_COUNT
 } MbFormatKind;
+
+/* Format placeholder tokens pack the argument index above the format spec. */
+#define MB_FMT_SPEC_BITS 32u
+#define MB_FMT_WIDTH_MAX (UINT32_MAX >> 4u)
+
+static inline size_t mb_fmt_arg_index(uint64_t placeholder) {
+    return (size_t)(placeholder >> MB_FMT_SPEC_BITS);
+}
+
+static inline MbFormatKind mb_fmt_kind(uint64_t placeholder) {
+    return (MbFormatKind)(placeholder & UINT64_C(7));
+}
+
+static inline uint32_t mb_fmt_width(uint64_t placeholder) {
+    return (uint32_t)placeholder >> 4u;
+}
+
+static inline bool mb_fmt_zero_pad(uint64_t placeholder) {
+    return (placeholder & UINT64_C(8)) != 0u;
+}
 
 struct MbExpr {
     MbExprKind kind;
@@ -949,6 +990,7 @@ struct MbExpr {
     int32_t resolved_fn_idx;
     int32_t resolved_alt_fn_idx;
     struct MbExpr *element_clone_plan;
+    struct MbExpr **format_children; /* Derived Debug fields in declaration order. */
     int32_t resolved_struct_idx;
     int32_t resolved_enum_idx;
     int32_t resolved_variant_idx;
@@ -967,6 +1009,7 @@ struct MbExpr {
     bool is_try_option;
     bool is_method_self_ref;
     bool is_method_self_mut;
+    bool is_compound_assign; /* Trait assignment call: capture the receiver place before RHS. */
     bool receiver_is_ptr;
     bool is_slice_len;
     bool is_array_index;
@@ -1049,6 +1092,7 @@ typedef struct MbUseEntry {
     size_t seg_count;
     MbStr alias;
     bool is_glob;
+    bool is_type_only; /* A grouped `self` import has no value-namespace binding. */
     MbSpan span;
 } MbUseEntry;
 
@@ -1093,6 +1137,9 @@ struct MbItem {
     bool derives_copy;  /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
     bool derives_debug;
     bool derives_clone; /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
+    bool derives_ord;
+    MbStr debug_name;   /* Source name for a derived Debug impl. */
+    bool format_as_field; /* Synthetic numeric wrapper forwards formatting to its sole field. */
     MbStr name;         /* local name (or mangled name once concrete) */
     MbStr mod_prefix;   /* module C prefix e.g. "" or "math__" */
 
@@ -1103,6 +1150,7 @@ struct MbItem {
     size_t outer_where_param_count;
     MbType **inst_type_args;
     size_t inst_type_arg_count;
+    MbStr inst_struct_name; /* Unmangled declaration name, excluding generic arguments. */
 
     /* Struct / Union */
     int32_t field_default_mod_id;

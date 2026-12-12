@@ -1336,6 +1336,150 @@ const char *mb_core_hash_source(void) {
 #undef HASH_INT
 }
 
+const char *mb_core_cell_source(void) {
+    /* OnceCell never overwrites an occupied slot, so references returned by
+     * get stay valid. Check occupancy after init in case it reenters set. */
+    return
+        "pub struct OnceCell<T> { value: UnsafeCell<Option<T>> }\n"
+        "impl<T> OnceCell<T> {\n"
+        "    pub const fn new() -> Self { Self { value: UnsafeCell::new(None) } }\n"
+        "    pub fn get(&self) -> Option<&T> {\n"
+        "        unsafe { (&*self.value.get()).as_ref() }\n"
+        "    }\n"
+        "    pub fn set(&self, value: T) -> Result<(), T> {\n"
+        "        if self.get().is_some() { return Err(value); }\n"
+        "        unsafe { *self.value.get() = Some(value); }\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn get_or_init(&self, init: impl FnOnce() -> T) -> &T {\n"
+        "        if let Some(value) = self.get() { return value; }\n"
+        "        if self.set(init()).is_err() { __mb_panic(\"reentrant OnceCell initialization\"); }\n"
+        "        self.get().unwrap()\n"
+        "    }\n"
+        "}\n"
+        "pub struct RefCell<T> { value: UnsafeCell<T>, borrow_flag: Cell<isize> }\n"
+        "pub struct Ref<T> { value: &T, borrow_flag: &Cell<isize> }\n"
+        "pub struct RefMut<T> { value: &mut T, borrow_flag: &Cell<isize> }\n"
+        "impl<T> RefCell<T> {\n"
+        "    pub const fn new(value: T) -> Self {\n"
+        "        Self { value: UnsafeCell::new(value), borrow_flag: Cell::new(0isize) }\n"
+        "    }\n"
+        "    pub fn borrow(&self) -> Ref<T> {\n"
+        "        let count = self.borrow_flag.get();\n"
+        "        if count < 0 || count == isize::MAX { __mb_panic(\"RefCell is already borrowed\"); }\n"
+        "        self.borrow_flag.set(count + 1);\n"
+        "        Ref { value: unsafe { &*self.value.get() }, borrow_flag: &self.borrow_flag }\n"
+        "    }\n"
+        "    pub fn borrow_mut(&self) -> RefMut<T> {\n"
+        "        if self.borrow_flag.get() != 0 { __mb_panic(\"RefCell is already borrowed\"); }\n"
+        "        self.borrow_flag.set(-1);\n"
+        "        RefMut { value: unsafe { &mut *self.value.get() }, borrow_flag: &self.borrow_flag }\n"
+        "    }\n"
+        "    pub fn get_mut(&mut self) -> &mut T { self.value.get_mut() }\n"
+        "    pub fn into_inner(self) -> T { self.value.into_inner() }\n"
+        "}\n"
+        "impl<T> Deref for Ref<T> {\n"
+        "    type Target = T;\n"
+        "    fn deref(&self) -> &T { self.value }\n"
+        "}\n"
+        "impl<T> Deref for RefMut<T> {\n"
+        "    type Target = T;\n"
+        "    fn deref(&self) -> &T { &*self.value }\n"
+        "}\n"
+        "impl<T> DerefMut for RefMut<T> {\n"
+        "    fn deref_mut(&mut self) -> &mut T { &mut *self.value }\n"
+        "}\n"
+        "impl<T> Drop for Ref<T> {\n"
+        "    fn drop(&mut self) { self.borrow_flag.set(self.borrow_flag.get() - 1); }\n"
+        "}\n"
+        "impl<T> Drop for RefMut<T> {\n"
+        "    fn drop(&mut self) { self.borrow_flag.set(0); }\n"
+        "}\n";
+}
+
+const char *mb_core_vec_source(void) {
+    return
+        "impl<T, A: Allocator> std::vec::Vec<T, A> {\n"
+        "    pub const fn new_in(alloc: A) -> Self {\n"
+        "        Self { ptr: core::ptr::null_mut::<T>(), len: 0, cap: 0, alloc }\n"
+        "    }\n"
+        "    pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {\n"
+        "        let mut out = Self::new_in(alloc);\n"
+        "        out.reserve_exact(capacity);\n"
+        "        out\n"
+        "    }\n"
+        "    pub const fn allocator(&self) -> &A { &self.alloc }\n"
+        "    pub const fn capacity(&self) -> usize { self.cap }\n"
+        "    fn reserve_exact(&mut self, additional: usize) {\n"
+        "        let cap = self.len.checked_add(additional).unwrap();\n"
+        "        if cap <= self.cap { return; }\n"
+        "        let layout = core::alloc::Layout::array::<T>(cap).unwrap();\n"
+        "        let block = if self.cap == 0 { self.alloc.allocate(layout) } else {\n"
+        "            let old = core::alloc::Layout::array::<T>(self.cap).unwrap();\n"
+        "            let ptr = unsafe { NonNull::new_unchecked(self.ptr.cast::<u8>()) };\n"
+        "            unsafe { self.alloc.grow(ptr, old, layout) }\n"
+        "        };\n"
+        "        self.ptr = match block {\n"
+        "            Ok(ptr) => ptr.cast::<T>().as_ptr(),\n"
+        "            Err(_) => __mb_panic(\"Vec allocation failed\"),\n"
+        "        };\n"
+        "        self.cap = cap;\n"
+        "    }\n"
+        "    fn reserve(&mut self, additional: usize) {\n"
+        "        if additional <= self.cap - self.len { return; }\n"
+        "        let doubled = self.cap.checked_mul(2).unwrap_or(usize::MAX);\n"
+        "        let additional = if doubled - self.len > additional { doubled - self.len } else { additional };\n"
+        "        self.reserve_exact(additional);\n"
+        "    }\n"
+        "    fn push(&mut self, value: T) {\n"
+        "        self.reserve(1);\n"
+        "        unsafe { self.ptr.add(self.len).write(value); }\n"
+        "        self.len += 1;\n"
+        "    }\n"
+        "    fn clear(&mut self) {\n"
+        "        while self.len != 0 {\n"
+        "            self.len -= 1;\n"
+        "            unsafe { core::ptr::drop_in_place(self.ptr.add(self.len)); }\n"
+        "        }\n"
+        "    }\n"
+        /* Swap retained elements into the prefix so every slot stays initialized
+         * until the tail is shortened and dropped. */
+        "    pub fn dedup(&mut self) where T: PartialEq {\n"
+        "        if self.len <= 1 { return; }\n"
+        "        let mut write = 1usize;\n"
+        "        let mut read = 1usize;\n"
+        "        while read < self.len {\n"
+        "            if unsafe { *self.ptr.add(read) != *self.ptr.add(write - 1) } {\n"
+        "                if write != read {\n"
+        "                    unsafe { core::mem::swap(&mut *self.ptr.add(write), &mut *self.ptr.add(read)); }\n"
+        "                }\n"
+        "                write += 1;\n"
+        "            }\n"
+        "            read += 1;\n"
+        "        }\n"
+        "        while self.len > write {\n"
+        "            self.len -= 1;\n"
+        "            unsafe { core::ptr::drop_in_place(self.ptr.add(self.len)); }\n"
+        "        }\n"
+        "    }\n"
+        "    fn extend_from_slice(&mut self, values: &[T]) where T: Clone {\n"
+        "        self.reserve(values.len());\n"
+        "        for value in values { self.push(value.clone()); }\n"
+        "    }\n"
+        "    fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {\n"
+        "        for value in values { self.push(value); }\n"
+        "    }\n"
+        "    fn resize(&mut self, len: usize, value: T) where T: Clone {\n"
+        "        while self.len > len {\n"
+        "            self.len -= 1;\n"
+        "            unsafe { core::ptr::drop_in_place(self.ptr.add(self.len)); }\n"
+        "        }\n"
+        "        self.reserve(len - self.len);\n"
+        "        while self.len < len { self.push(value.clone()); }\n"
+        "    }\n"
+        "}\n";
+}
+
 const char *mb_core_allocator_source(void) {
     /* The synthetic trait shares the crate root; qualify types to avoid import collisions. */
     return "unsafe trait Allocator {\n"
@@ -1504,8 +1648,6 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "iter", MB_CORE_SELF_REF, 0u, 0u, false, false, "Iter<T>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
-    { MB_RECV_SLICE, "is_sorted_by_key", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
-      MB_LOWER_COMPILER_BUILTIN, MB_HDR_NONE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "starts_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_SLICE, "ends_with", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
@@ -1567,6 +1709,8 @@ static const MbCoreMethodInfo k_core_methods[] = {
       "mb_slice_sort_unstable(({r}).ptr, ({r}).len, sizeof(*({r}).ptr), ({0}), NULL)", NULL },
     { MB_RECV_MUT_SLICE, "sort_unstable_by_key", MB_CORE_SELF_MUT_REF, 1u, 1u, false, false, "()",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_slice_sort_unstable", NULL, NULL },
+    { MB_RECV_SLICE, "is_sorted_by_key", MB_CORE_SELF_REF, 1u, 1u, false, false, "bool",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, NULL },
     { MB_RECV_MUT_SLICE, "reverse", MB_CORE_SELF_MUT_REF, 0u, 0u, false, true, "()",
       MB_LOWER_CALL_SLICE_SIZE, MB_HDR_CORE, "mb_slice_reverse",
       "mb_slice_reverse(({r}).ptr, ({r}).len, sizeof(*({r}).ptr))", NULL },
@@ -1885,8 +2029,9 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_mul_{ty}",
       "mb_checked_mul_{ty}(({r}), ({0}))", "u64" },
     { MB_RECV_INT, "checked_div", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
-      MB_LOWER_CALL_TYPED_PFX, MB_HDR_INTRINSICS, "mb_checked_div_{ty}",
-      "mb_checked_div_{ty}(({r}), ({0}))", "u64" },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
+    { MB_RECV_INT, "checked_div_euclid", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
     { MB_RECV_INT, "checked_rem", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Option<Self>",
       MB_LOWER_COMPILER_BUILTIN, MB_HDR_INTRINSICS, NULL, NULL, "u64" },
     { MB_RECV_INT, "checked_neg", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Option<Self>",
@@ -2033,7 +2178,11 @@ static const MbCoreMethodInfo k_core_methods[] = {
       MB_LOWER_UNARY_EXPR, MB_HDR_NONE, NULL,
       "(({r}) > 0 ? 1 : (({r}) < 0 ? -1 : 0))", "i64" },
     { MB_RECV_INT, "from_str_radix", MB_CORE_SELF_ASSOC, 2u, 2u, false, true, "Result<Self, ParseIntError>",
-      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, "mb_parse_{ty}_radix", NULL, "u64" },
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, "u64" },
+    { MB_RECV_INT, "rem_euclid", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, "i64" },
+    { MB_RECV_INT, "div_euclid", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_CORE, NULL, NULL, "i64" },
 
     /* u8 ASCII helpers on Int receiver */
     { MB_RECV_INT, "is_ascii", MB_CORE_SELF_REF, 0u, 0u, false, true, "bool",
@@ -2077,6 +2226,16 @@ static const MbCoreMethodInfo k_core_methods[] = {
       "((uint8_t)mb_char_to_ascii_uppercase((uint32_t)({r})))", "u8" },
 
     /* =========================== Float =========================== */
+    { MB_RECV_FLOAT, "rem_euclid", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_MATH, NULL, NULL, "f64" },
+    { MB_RECV_FLOAT, "div_euclid", MB_CORE_SELF_VALUE, 1u, 1u, false, false, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_MATH, NULL, NULL, "f64" },
+    { MB_RECV_FLOAT, "copysign", MB_CORE_SELF_VALUE, 1u, 1u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_MATH, NULL, NULL, "f64" },
+    { MB_RECV_FLOAT, "signum", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "Self",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_MATH, NULL, NULL, "f64" },
+    { MB_RECV_FLOAT, "partial_cmp", MB_CORE_SELF_REF, 1u, 1u, false, false, "Option<Ordering>",
+      MB_LOWER_COMPILER_BUILTIN, MB_HDR_MATH, NULL, NULL, "f64" },
     { MB_RECV_FLOAT, "to_bits", MB_CORE_SELF_VALUE, 0u, 0u, false, true, "u64",
       MB_LOWER_CALL_TYPED_PFX, MB_HDR_CORE, "mb_{ty}_to_bits",
       "mb_{ty}_to_bits({r})", "f64" },
@@ -2750,4 +2909,65 @@ size_t mb_core_emit_method_call(const MbCoreMethodInfo *method,
     }
 
     return pos;
+}
+
+/* Signatures for type checking host APIs. No C99 runtime is implied. */
+const char *mb_std_host_source(void) {
+    return "mod __mb_host {\n"
+           "pub mod collections {\n"
+           " pub struct BTreeMap<K,V> { marker: *const (K,V) }\n"
+           " impl<K: Ord,V> BTreeMap<K,V> { pub fn new() -> Self;\n"
+           "   pub fn contains_key(&self, key: &K) -> bool; pub fn get(&self, key: &K) -> Option<&V>;\n"
+           "   pub fn insert(&mut self, key: K, value: V) -> Option<V>; }\n"
+           "}\n"
+           "pub mod io {\n"
+           " pub struct Error; pub enum ErrorKind { NotFound, Other }\n"
+           " impl Error { pub fn kind(&self) -> ErrorKind; }\n"
+           " impl Display for Error { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result; }\n"
+           " pub type Result<T> = core::result::Result<T, Error>;\n"
+           " pub struct Stdout; pub struct Stderr; pub struct StdoutLock; pub struct StderrLock;\n"
+           " pub fn stdout() -> Stdout; pub fn stderr() -> Stderr;\n"
+           " impl Stdout { pub fn lock(&self) -> StdoutLock; }\n"
+           " impl Stderr { pub fn lock(&self) -> StderrLock; }\n"
+           " impl StdoutLock { pub fn write_all(&mut self, buf: &[u8]) -> Result<()>; }\n"
+           " impl StderrLock { pub fn write_all(&mut self, buf: &[u8]) -> Result<()>; }\n"
+           "}\n"
+           "pub mod path {\n"
+           " pub struct Path; #[derive(Clone)] pub struct PathBuf;\n"
+           " pub struct PathDisplay; impl Display for PathDisplay { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result; }\n"
+           " impl Path { pub fn new<S: AsRef<str> + ?Sized>(s: &S) -> &Path;\n"
+           "   pub fn display(&self) -> PathDisplay;\n"
+           "   pub fn join<P: AsRef<Path>>(&self, p: P) -> PathBuf;\n"
+           "   pub fn to_path_buf(&self) -> PathBuf; pub fn as_os_str(&self) -> &str; }\n"
+           " impl PathBuf { pub fn from<S: AsRef<str>>(s: S) -> PathBuf;\n"
+           "   pub fn join<P: AsRef<Path>>(&self, p: P) -> PathBuf;\n"
+           "   pub fn parent(&self) -> Option<&Path>; pub fn is_absolute(&self) -> bool; }\n"
+           " impl Deref for PathBuf { type Target = Path; fn deref(&self) -> &Path; }\n"
+           "}\n"
+           "pub mod fs {\n"
+           " use super::io::Result; use super::path::Path;\n"
+           " pub struct Metadata; pub struct Permissions; pub struct DirEntry; pub struct FileType;\n"
+           " pub struct ReadDir; pub struct OsString;\n"
+           " pub fn read<P: AsRef<Path>>(p: P) -> Result<Vec<u8>>;\n"
+           " pub fn read_to_string<P: AsRef<Path>>(p: P) -> Result<String>;\n"
+           " pub fn metadata<P: AsRef<Path>>(p: P) -> Result<Metadata>;\n"
+           " pub fn set_permissions<P: AsRef<Path>>(p: P, perms: Permissions) -> Result<()>;\n"
+           " pub fn create_dir_all<P: AsRef<Path>>(p: P) -> Result<()>;\n"
+           " pub fn write<P: AsRef<Path>>(p: P, bytes: &[u8]) -> Result<()>;\n"
+           " pub fn read_dir<P: AsRef<Path>>(p: P) -> Result<ReadDir>;\n"
+           " impl ReadDir { pub fn flatten(self) -> CopiedIter<DirEntry>; }\n"
+           " impl DirEntry { pub fn file_name(&self) -> OsString; pub fn file_type(&self) -> Result<FileType>; }\n"
+           " impl OsString { pub fn to_string_lossy(&self) -> Cow<str>; }\n"
+           " impl FileType { pub fn is_dir(&self) -> bool; }\n"
+           " impl Metadata { pub fn len(&self) -> u64; pub fn permissions(&self) -> Permissions; }\n"
+           " impl Permissions { pub fn set_mode(&mut self, mode: u32); }\n"
+           "}\n"
+           "pub mod env { pub struct VarError; pub fn args() -> CopiedIter<String>;\n"
+           " impl Display for VarError { fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result; }\n"
+           " pub fn current_dir() -> super::io::Result<super::path::PathBuf>;\n"
+           " pub fn var(key: &str) -> Result<String, VarError>; }\n"
+           "pub mod process { pub struct ExitCode { code: u8 } impl ExitCode {\n"
+           " pub const SUCCESS: ExitCode = ExitCode { code: 0 }; pub const FAILURE: ExitCode = ExitCode { code: 1 };\n"
+           " pub fn from(code: u8) -> ExitCode; } }\n"
+           "}\n";
 }

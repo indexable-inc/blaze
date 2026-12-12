@@ -474,25 +474,46 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
     }
     if (is_comma_elem) {
         size_t angle = 0u;
+        size_t after_block = len;
         while (i < len && toks[i].kind != MB_TOK_EOF) {
             MbTokKind k = toks[i].kind;
-            /* A braced match arm can end without a comma. The braces
-             * before the arrow belong to the pattern, not the body. */
-            if (k == MB_TOK_FATARROW && i + 1u < len && toks[i + 1u].kind == MB_TOK_LBRACE) {
-                size_t close = find_matching_delim(toks, len, i + 1u);
-                if (close >= len) { return len; }
-                i = close + 1u;
-                if (i >= len) { return i; }
-                if (toks[i].kind == MB_TOK_COMMA) { return i + 1u; }
-                /* ( and [ start patterns here; only . and ? continue the body. */
-                if (toks[i].kind != MB_TOK_DOT && toks[i].kind != MB_TOK_QUESTION) {
-                    return i;
-                }
-                continue;
-            }
+            /* Tokens such as (x, y), [x] and &x can also start the next
+             * pattern. Its top-level arrow disambiguates a comma-less arm. */
+            if (k == MB_TOK_FATARROW && after_block < len) { return after_block; }
             if (k == MB_TOK_LPAREN || k == MB_TOK_LBRACKET || k == MB_TOK_LBRACE) {
                 size_t cl = find_matching_delim(toks, len, i);
                 if (cl >= len) { return len; }
+                if (angle == 0u && k == MB_TOK_LBRACE && i > 0u &&
+                    toks[i - 1u].kind == MB_TOK_FATARROW) {
+                    /* A direct block arm may omit its comma, unless the block
+                     * is the start of a larger postfix/infix expression. */
+                    MbTokKind next = (cl + 1u < len) ? toks[cl + 1u].kind : MB_TOK_EOF;
+                    after_block = cl + 1u;
+                    switch (next) {
+                        case MB_TOK_LT:
+                            /* This is a comparison, not generic arguments. */
+                            i = cl + 2u;
+                            continue;
+                        case MB_TOK_DOT: case MB_TOK_QUESTION:
+                        case MB_TOK_LPAREN: case MB_TOK_LBRACKET:
+                        case MB_TOK_KW_AS:
+                        case MB_TOK_PLUS: case MB_TOK_MINUS: case MB_TOK_STAR:
+                        case MB_TOK_SLASH: case MB_TOK_PERCENT:
+                        case MB_TOK_EQ: case MB_TOK_EQEQ: case MB_TOK_NE:
+                        case MB_TOK_LE: case MB_TOK_GT: case MB_TOK_GE:
+                        case MB_TOK_ANDAND: case MB_TOK_OROR:
+                        case MB_TOK_AMP: case MB_TOK_PIPE: case MB_TOK_CARET:
+                        case MB_TOK_SHL: case MB_TOK_SHR:
+                        case MB_TOK_PLUS_EQ: case MB_TOK_MINUS_EQ: case MB_TOK_STAR_EQ:
+                        case MB_TOK_SLASH_EQ: case MB_TOK_PERCENT_EQ:
+                        case MB_TOK_AMP_EQ: case MB_TOK_PIPE_EQ: case MB_TOK_CARET_EQ:
+                        case MB_TOK_SHL_EQ: case MB_TOK_SHR_EQ:
+                        case MB_TOK_DOTDOT: case MB_TOK_DOTDOTEQ:
+                            break;
+                        default:
+                            return cl + ((next == MB_TOK_COMMA) ? 2u : 1u);
+                    }
+                }
                 i = cl + 1u;
                 continue;
             }
@@ -1350,6 +1371,15 @@ static bool expand_tokens_rec(
     FILE *err_out
 );
 
+static size_t format_name_bucket(MbStr name, size_t count) {
+    uint64_t hash = UINT64_C(14695981039346656037);
+    size_t i;
+    for (i = 0u; i < name.len; ++i) {
+        hash = (hash ^ (unsigned char)name.ptr[i]) * UINT64_C(1099511628211);
+    }
+    return (size_t)hash % count;
+}
+
 /* Encode the arguments once, in source order, followed by alternating
  * literal pieces and placeholders encoding an argument index and format kind. */
 static bool expand_format_args(
@@ -1360,6 +1390,8 @@ static bool expand_format_args(
     size_t *ends = mb_arena_alloc_array(arena, arg_len + 1u, sizeof(*ends), 8u);
     bool *used = mb_arena_alloc_array(arena, arg_len + 1u, sizeof(*used), 8u);
     size_t count = split_top_commas(args, arg_len, starts, ends, arg_len + 1u);
+    size_t *named = NULL;
+    size_t *links = NULL;
     size_t captures = 0u;
     size_t next = 1u;
     size_t i = 0u;
@@ -1377,6 +1409,19 @@ static bool expand_format_args(
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
+    /* Zero is the format literal's index and terminates each chain. */
+    for (j = count - 1u; j > 0u; --j) {
+        size_t first = starts[j];
+        if (ends[j] - first >= 3u && args[first + 1u].kind == MB_TOK_EQ) {
+            size_t bucket = format_name_bucket(args[first].text, count);
+            if (named == NULL) {
+                named = mb_arena_alloc_array(arena, count, sizeof(*named), 8u);
+                links = mb_arena_alloc_array(arena, count, sizeof(*links), 8u);
+            }
+            links[j] = named[bucket];
+            named[bucket] = j;
+        }
+    }
     format = args[0].str_val;
     tv_init(&pieces);
     tv_init(&captured);
@@ -1391,6 +1436,8 @@ static bool expand_format_args(
             size_t end;
             size_t index = 0u;
             MbFormatKind kind = MB_FMT_DISPLAY;
+            uint32_t width = 0u;
+            bool zero_pad = false;
             while (i < format.len && format.ptr[i] != '}' && format.ptr[i] != ':') { i += 1u; }
             end = i;
             if (i < format.len && format.ptr[i] == ':') {
@@ -1400,10 +1447,18 @@ static bool expand_format_args(
                 spec = (MbStr){ format.ptr + spec_start, i - spec_start };
                 if (mb_str_eq_cstr(spec, "?")) { kind = MB_FMT_DEBUG; }
                 else if (mb_str_eq_cstr(spec, "#?")) { kind = MB_FMT_DEBUG_ALTERNATE; }
-                else if (mb_str_eq_cstr(spec, "x")) { kind = MB_FMT_LOWER_HEX; }
-                else if (mb_str_eq_cstr(spec, "X")) { kind = MB_FMT_UPPER_HEX; }
-                else if (mb_str_eq_cstr(spec, "02x")) { kind = MB_FMT_LOWER_HEX_02; }
-                else if (mb_str_eq_cstr(spec, "02X")) { kind = MB_FMT_UPPER_HEX_02; }
+                else if (spec.len != 0u &&
+                         (spec.ptr[spec.len - 1u] == 'x' || spec.ptr[spec.len - 1u] == 'X')) {
+                    kind = spec.ptr[spec.len - 1u] == 'x' ? MB_FMT_LOWER_HEX : MB_FMT_UPPER_HEX;
+                    zero_pad = spec.ptr[0] == '0';
+                    for (j = 0u; j + 1u < spec.len; j += 1u) {
+                        uint32_t digit;
+                        if (!isdigit((unsigned char)spec.ptr[j])) { goto done; }
+                        digit = (uint32_t)(spec.ptr[j] - '0');
+                        if (width > (MB_FMT_WIDTH_MAX - digit) / 10u) { goto done; }
+                        width = width * 10u + digit;
+                    }
+                }
                 else if (spec.len != 0u) { goto done; }
             }
             if (i == format.len) { goto done; }
@@ -1427,13 +1482,14 @@ static bool expand_format_args(
                 for (j = 1u; j < name.len; j += 1u) {
                     if (!isalnum((unsigned char)name.ptr[j]) && name.ptr[j] != '_') { goto done; }
                 }
-                for (index = 1u; index < count; index += 1u) {
-                    size_t first = starts[index];
-                    if (ends[index] - first >= 3u && args[first + 1u].kind == MB_TOK_EQ &&
-                        mb_str_eq(args[first].text, name)) { break; }
+                if (named != NULL) {
+                    index = named[format_name_bucket(name, count)];
+                    while (index != 0u && !mb_str_eq(args[starts[index]].text, name)) {
+                        index = links[index];
+                    }
                 }
-                if (index == count) {
-                    index += captures++;
+                if (index == 0u) {
+                    index = count + captures++;
                     ident = make_syn_tok(MB_TOK_IDENT, "", span);
                     ident.text = mb_arena_copy_str(arena, name);
                     tv_push(&captured, make_syn_tok(MB_TOK_COMMA, ",", span));
@@ -1446,7 +1502,9 @@ static bool expand_format_args(
             mb_strbuf_free(&literal);
             mb_strbuf_init(&literal);
             tv_push(&pieces, make_syn_tok(MB_TOK_COMMA, ",", span));
-            tv_push(&pieces, make_int_tok((uint64_t)(index - 1u) * MB_FMT_KIND_COUNT + (uint64_t)kind,
+            tv_push(&pieces, make_int_tok(((uint64_t)(index - 1u) << MB_FMT_SPEC_BITS) |
+                                          ((uint64_t)width << 4u) |
+                                          (zero_pad ? UINT64_C(8) : UINT64_C(0)) | (uint64_t)kind,
                                           "u64", span));
             i += 1u;
         } else if (ch == '}') {
@@ -1727,12 +1785,14 @@ static bool expand_builtin_macro(
         return expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out);
     }
 
-    /* format! owns the rendered text of the same pieces as format_args!. */
+    /* Share the format_args! parser and render its pieces into an owned String. */
     if (mb_str_eq_cstr(name, "format")) {
         *handled_out = true;
-        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format_string", span));
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format", span));
         tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
-        if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out)) { return false; }
+        if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out)) {
+            return false;
+        }
         tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
@@ -2095,6 +2155,13 @@ static bool expand_tokens_rec(
         /* Outer attribute #[cfg(...)] -> skip entire following item if false */
         if (toks[i].kind == MB_TOK_HASH && i + 1u < len && toks[i + 1u].kind == MB_TOK_LBRACKET) {
             size_t acl = find_matching_delim(toks, len, i + 1u);
+            /* Stage 0 builds without a test harness. Like cfg(test), #[test]
+             * must disappear before expanding references to test-only code. */
+            if (acl < len && acl == i + 3u && toks[i + 2u].kind == MB_TOK_IDENT &&
+                mb_str_eq_cstr(toks[i + 2u].text, "test")) {
+                i = skip_one_item_tokens(toks, len, acl + 1u);
+                continue;
+            }
             if (acl < len && i + 3u < acl &&
                 toks[i + 2u].kind == MB_TOK_IDENT &&
                 mb_str_eq_cstr(toks[i + 2u].text, "cfg") &&

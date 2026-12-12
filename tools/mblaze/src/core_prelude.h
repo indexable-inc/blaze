@@ -321,8 +321,11 @@ typedef struct MbCoreTraitInfo {
     const char *primary_methods[MB_CORE_MAX_TRAIT_METHODS];
 } MbCoreTraitInfo;
 
+const char *mb_std_host_source(void);
 const char *mb_core_hash_source(void);
 const char *mb_core_allocator_source(void);
+const char *mb_core_cell_source(void);
+const char *mb_core_vec_source(void);
 const MbCoreTraitInfo *mb_core_lookup_trait(const char *path);
 const MbCoreTraitInfo *mb_core_trait_by_id(MbCoreTraitId id);
 size_t mb_core_trait_count(void);

@@ -3822,7 +3822,8 @@ static bool eval_integer_builtin_method(
         "to_ascii_lowercase", "to_ascii_uppercase"
     };
     static const char *const integer_methods[] = {
-        "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
+        "checked_div", "checked_div_euclid", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
+        "checked_abs", "checked_ilog2", "signum", "rem_euclid", "div_euclid",
         "wrapping_div", "wrapping_rem", "next_power_of_two", "ilog2", "swap_bytes",
         "reverse_bits", "rotate_left", "rotate_right", "abs", "unsigned_abs", "abs_diff",
         "to_le_bytes", "to_be_bytes", "to_ne_bytes", "cast_signed", "cast_unsigned"
@@ -3892,7 +3893,9 @@ static bool eval_integer_builtin_method(
         }
     }
     if (!*handled) return true;
-    binary = mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
+    binary = mb_str_eq_cstr(method, "checked_div_euclid") ||
+             mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
+             mb_str_eq_cstr(method, "rem_euclid") || mb_str_eq_cstr(method, "div_euclid") ||
              mb_str_eq_cstr(method, "checked_shl") || mb_str_eq_cstr(method, "checked_shr") ||
              mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem") ||
              mb_str_eq_cstr(method, "rotate_left") || mb_str_eq_cstr(method, "rotate_right") ||
@@ -3927,6 +3930,68 @@ static bool eval_integer_builtin_method(
     }
     sign_bit = u128_shl_bits(mb_u128_from_u64(1u), width - 1u);
     negative = sign && ((raw.hi & sign_bit.hi) != 0u || (raw.lo & sign_bit.lo) != 0u);
+    if (mb_str_eq_cstr(method, "rem_euclid") || mb_str_eq_cstr(method, "div_euclid") ||
+        mb_str_eq_cstr(method, "checked_div_euclid")) {
+        bool checked = mb_str_eq_cstr(method, "checked_div_euclid");
+        MbConstVal quot;
+        MbConstVal rem;
+        if (checked) {
+            MbU128 divisor = integer_builtin_bits(&rhs, width);
+            if ((divisor.hi == 0u && divisor.lo == 0u) ||
+                (sign && mb_u128_cmp(raw, sign_bit) == 0 &&
+                 ((rhs.kind == MB_CVAL_I64 && rhs.v.i64 == -1) ||
+                  (rhs.kind == MB_CVAL_I128 && rhs.v.i128.hi == UINT64_MAX && rhs.v.i128.lo == UINT64_MAX)))) {
+                *out = integer_builtin_option(env, NULL);
+                return true;
+            }
+        }
+        if (!eval_int_binop(env, MB_BIN_DIV, lhs, rhs, false, span, &quot) ||
+            !eval_int_binop(env, MB_BIN_REM, lhs, rhs, false, span, &rem)) { return false; }
+        if ((rem.kind == MB_CVAL_I64 && rem.v.i64 < 0) ||
+            (rem.kind == MB_CVAL_I128 && i128_is_neg(rem.v.i128))) {
+            bool rhs_negative = (rhs.kind == MB_CVAL_I64 && rhs.v.i64 < 0) ||
+                                (rhs.kind == MB_CVAL_I128 && i128_is_neg(rhs.v.i128));
+            MbConstVal one = integer_builtin_value(mb_u128_from_u64(1u), lhs.int_prim, width, sign);
+            if (!eval_int_binop(env, rhs_negative ? MB_BIN_SUB : MB_BIN_ADD, rem, rhs, false, span, &rem) ||
+                !eval_int_binop(env, rhs_negative ? MB_BIN_ADD : MB_BIN_SUB, quot, one, false, span, &quot)) { return false; }
+        }
+        *out = checked ? integer_builtin_option(env, &quot) :
+               mb_str_eq_cstr(method, "rem_euclid") ? rem : quot;
+        return true;
+    }
+    if (mb_str_eq_cstr(method, "signum") || mb_str_eq_cstr(method, "checked_abs")) {
+        MbConstVal result;
+        if (!sign) {
+            ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "signum and checked_abs require a signed integer");
+            return false;
+        }
+        if (mb_str_eq_cstr(method, "signum")) {
+            raw = negative ? u128_neg_wrap(mb_u128_from_u64(1u)) :
+                  mb_u128_from_u64(raw.hi != 0u || raw.lo != 0u ? 1u : 0u);
+            *out = integer_builtin_value(raw, lhs.int_prim, width, true);
+        } else if (mb_u128_cmp(raw, sign_bit) == 0) {
+            *out = integer_builtin_option(env, NULL);
+        } else {
+            result = integer_builtin_value(negative ? u128_neg_wrap(raw) : raw, lhs.int_prim, width, true);
+            *out = integer_builtin_option(env, &result);
+        }
+        return true;
+    }
+    if (mb_str_eq_cstr(method, "checked_ilog2")) {
+        unsigned log = 0u;
+        MbConstVal result;
+        if (negative || (raw.hi == 0u && raw.lo == 0u)) {
+            *out = integer_builtin_option(env, NULL);
+            return true;
+        }
+        while (raw.hi != 0u || raw.lo > 1u) {
+            raw = u128_shr_bits(raw, 1u);
+            log += 1u;
+        }
+        result = mb_cval_u64(log, MB_PRIM_U32);
+        *out = integer_builtin_option(env, &result);
+        return true;
+    }
     if (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
         mb_str_eq_cstr(method, "wrapping_div") || mb_str_eq_cstr(method, "wrapping_rem")) {
         bool checked = mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem");
@@ -4324,6 +4389,62 @@ static bool eval_option_result_method(
         }
     }
     return false;
+}
+
+static bool eval_integer_from_str_radix(
+    MbConstEnv *env, const MbExpr *expr, const MbConstVal *text, const MbConstVal *base, MbConstVal *out
+) {
+    MbPrimKind pk = expr->rt_extra_ty->prim;
+    unsigned width = prim_bit_width(pk, env->ptr_size);
+    bool sign = prim_is_signed_int(pk);
+    bool negative = false;
+    uint64_t radix;
+    uint8_t error = 0u;
+    size_t at = 0u;
+    MbU128 acc = mb_u128_from_u64(0u);
+    MbU128 limit;
+    MbConstVal payload;
+    if (text->kind != MB_CVAL_STR || !mb_cval_as_u64(base, &radix) || radix < 2u || radix > 36u) {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "from_str_radix requires a string and radix in 2..=36");
+        return false;
+    }
+    if (text->v.str.len == 0u) { error = 1u; }
+    else if (text->v.str.ptr[0] == '+' || (sign && text->v.str.ptr[0] == '-')) {
+        negative = text->v.str.ptr[0] == '-';
+        at = 1u;
+        if (at == text->v.str.len) { error = 2u; }
+    }
+    if (sign) {
+        limit = u128_shl_bits(mb_u128_from_u64(1u), width - 1u);
+        if (!negative) { limit = u128_sub_wrap(limit, mb_u128_from_u64(1u), NULL); }
+    } else {
+        limit = width == 128u ? mb_u128_make(UINT64_MAX, UINT64_MAX) : mb_u128_from_u64(u64_mask_bits(width));
+    }
+    for (; error == 0u && at < text->v.str.len; ++at) {
+        unsigned char c = (unsigned char)text->v.str.ptr[at];
+        uint32_t digit = c >= '0' && c <= '9' ? (uint32_t)(c - '0') :
+                         c >= 'a' && c <= 'z' ? (uint32_t)(c - 'a') + 10u :
+                         c >= 'A' && c <= 'Z' ? (uint32_t)(c - 'A') + 10u : 36u;
+        MbU128 next;
+        if (!ce_tick(env, expr->span)) { return false; }
+        if (digit >= radix) { error = 2u; break; }
+        if (!mb_u128_checked_mul(acc, mb_u128_from_u64(radix), &next) ||
+            !mb_u128_checked_add(next, mb_u128_from_u64(digit), &next) || mb_u128_cmp(next, limit) > 0) {
+            error = negative ? 4u : 3u;
+            break;
+        }
+        acc = next;
+    }
+    if (error == 0u) {
+        payload = integer_builtin_value(negative ? u128_neg_wrap(acc) : acc, pk, width, sign);
+    } else {
+        MbConstVal kind = mb_cval_u64(error, MB_PRIM_U8);
+        MbConstField field = {mb_str_from_cstr("_invalid_integer"), &kind};
+        payload = mb_cval_struct(env->arena, mb_str_from_cstr("MbParseIntError"), &field, 1u, false);
+    }
+    *out = mb_cval_enum_tuple(env->arena, expr->resolved_ty->name,
+        mb_str_from_cstr(error == 0u ? "Ok" : "Err"), error == 0u ? 0 : 1, &payload, 1u);
+    return true;
 }
 
 static bool eval_builtin_method(
@@ -6018,6 +6139,9 @@ static bool eval_expr_flow(
                         return true;
                     }
                 }
+            }
+            if (expr->rt_method == MB_RT_INT_FROM_STR_RADIX) {
+                return eval_integer_from_str_radix(env, expr, &eval_args[0], &eval_args[1], out);
             }
             if (resolved_const_fn(env, expr, &resolved_fn)) {
                 return eval_registered_const_call(env, &resolved_fn, expr, expr->callee,

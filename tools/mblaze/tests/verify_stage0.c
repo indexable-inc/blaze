@@ -350,6 +350,12 @@ static const Stage0Case CASES[] = {
         "tests/58_wave_p4_emit_clang_zero.rs",
         "",
         0
+    },
+    {
+        "59_wave_p5_top8_crates",
+        "tests/59_wave_p5_top8_crates.rs",
+        "",
+        0
     }
 };
 

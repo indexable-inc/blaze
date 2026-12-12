@@ -7,12 +7,18 @@ enum Tok<'a> {
     Num(u32),
 }
 
+fn write_num(f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+    f.write_str("num")?;
+    Ok(())
+}
+
 impl<'a> fmt::Display for Tok<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Tok::Word(word) => f.write_str(word),
-            Tok::Num(_) => f.write_str("num"),
-        }
+            Tok::Num(_) => write_num(f),
+        }?;
+        Ok(())
     }
 }
 
@@ -24,6 +30,8 @@ enum Op {
     Add(u32),
     Load { reg: u32 },
 }
+
+type Opcode = Op;
 
 fn is_term(op: &&Op) -> bool {
     match op {
@@ -137,14 +145,40 @@ fn map_err_to_array(r: Result<u8, u8>) -> Result<u8, [u8; 4]> {
     r.map_err(|e| [e, e + 1, e + 2, e + 3])
 }
 
+fn delayed_array(first: bool) -> u32 {
+    let pair: [u32; 2];
+    let part: &[u32] = if first {
+        pair = [11, 22];
+        &pair[..1]
+    } else {
+        pair = [33, 44];
+        &pair[1..]
+    };
+    part[0]
+}
+
 fn main() {
+    assert_eq!(delayed_array(true), 11u32);
+    assert_eq!(delayed_array(false), 44u32);
+    assert_eq!(10u64.saturating_pow(4), 10000u64);
+    assert_eq!(10u64.saturating_pow(32), u64::MAX);
+    assert_eq!((-5i8).saturating_pow(5), i8::MIN);
+    assert_eq!(0u32.saturating_pow(0), 1u32);
+    assert_eq!(2u128.saturating_pow(128), u128::MAX);
+    let mut wide = [0; 2];
+    for (dst, &src) in wide.iter_mut().zip(&[1i128, 2i128]) {
+        *dst = src;
+    }
+    assert_eq!(wide[1], 2i128);
     /* 1A */
     let tok = Tok::Word("hello");
     let formatted = tok.to_string();
     assert_eq!(formatted.as_str(), "hello");
+    let number = Tok::Num(7);
+    assert_eq!(number.to_string().as_str(), "num");
 
     /* 1B */
-    let ops = [Op::Ret, Op::Br, Op::Add(7), Op::Load { reg: 5 }];
+    let ops = [Opcode::Ret, Op::Br, Op::Add(7), Op::Load { reg: 5 }];
     let r0 = &ops[0];
     let r2 = &ops[2];
     let r3 = &ops[3];

@@ -4,6 +4,9 @@ use core::cmp::Ordering;
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Bytes([u8; 3]);
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Rank(u32, u32);
+
 fn increment(n: &u8) -> u8 {
     *n + 1
 }
@@ -19,6 +22,8 @@ fn wrap(n: &u8) -> Bytes {
 
 fn iterators() {
     let data = [1u8, 2, 3];
+    let reversed = data.iter().rev();
+    assert!(reversed.len() == 3);
     let mut iter = data.iter();
     assert!(*iter.next_back().unwrap() == 3);
     assert!(*iter.next().unwrap() == 1);
@@ -73,9 +78,13 @@ fn strings() {
     assert!(bytes.next().is_none());
     assert!((*text).bytes().count() == 3);
     assert!("123".bytes().all(|b| b.is_ascii_digit()));
+    assert!(" é \t\r\n".trim_end_matches(|c: char| c.is_ascii_whitespace()) == " é");
+    assert!("\t \n".trim_end_matches(|c: char| c.is_ascii_whitespace()) == "");
+    assert!("é\u{a0}".trim_end_matches(|c: char| c.is_ascii_whitespace()) == "é\u{a0}");
     let empty = String::new();
     assert!(empty.as_str() == "");
     let owned = "é".to_owned();
+    assert!(owned.len() == 2);
     assert!(owned.as_str() == "é");
     let from = String::from("blaze");
     assert!(from.as_str() == "blaze");
@@ -106,6 +115,9 @@ thread_local! {
 }
 
 fn options_and_traits() {
+    assert!(Some([9u8; 3]).map(Bytes).unwrap().0[2] == 9);
+    let no_bytes: Option<[u8; 3]> = None;
+    assert!(no_bytes.map(Bytes).is_none());
     let result: Result<u64, u64> = Err(5u64);
     assert!(result.err().unwrap() == 5);
     let mut value = 2u64;
@@ -130,6 +142,15 @@ fn options_and_traits() {
 }
 
 fn arrays_and_integers() {
+    let low = Rank(1, 7);
+    let high = Rank(1, 9);
+    assert!(high.min(low).1 == 7);
+    assert!(low.max(high).1 == 9);
+    assert!(Rank(0, 10).clamp(low, high).1 == 7);
+    assert!(Rank(2, 0).clamp(low, high).1 == 9);
+    assert!(Rank(1, 8).clamp(low, high).1 == 8);
+    assert!(9usize.ilog2() == 3u32);
+    assert!(u128::MAX.ilog2() == 127u32);
     let bytes: &[u8] = &[1, 2, 3];
     let mut array: [u8; 3] = bytes.try_into().unwrap();
     let slice: &mut [u8] = &mut array[..];
@@ -143,9 +164,126 @@ fn arrays_and_integers() {
     assert!((-20i128).wrapping_rem(3i128) == -2i128);
 }
 
+fn checked_integer_methods() {
+    assert!(20i64.checked_rem(3i64).unwrap() == 2i64);
+    assert!((-20i64).checked_rem(3i64).unwrap() == -2i64);
+    assert!(20i64.checked_rem(-3i64).unwrap() == 2i64);
+    assert!((-20i64).checked_rem(-3i64).unwrap() == -2i64);
+    assert!(0i64.checked_rem(3i64).unwrap() == 0i64);
+    assert!(20i64.checked_rem(0i64).is_none());
+    assert!(0i64.checked_rem(0i64).is_none());
+    assert!(i64::MIN.checked_rem(-1i64).is_none());
+    assert!(20u64.checked_rem(3u64).unwrap() == 2u64);
+    assert!(u64::MAX.checked_rem(2u64).unwrap() == 1u64);
+    assert!(0u64.checked_rem(3u64).unwrap() == 0u64);
+    assert!(20u64.checked_rem(0u64).is_none());
+    assert!(0u64.checked_rem(0u64).is_none());
+
+    assert!(20i64.checked_div_euclid(3i64).unwrap() == 6i64);
+    assert!((-20i64).checked_div_euclid(3i64).unwrap() == -7i64);
+    assert!(20i64.checked_div_euclid(-3i64).unwrap() == -6i64);
+    assert!((-20i64).checked_div_euclid(-3i64).unwrap() == 7i64);
+    assert!((-21i64).checked_div_euclid(3i64).unwrap() == -7i64);
+    assert!((-21i64).checked_div_euclid(-3i64).unwrap() == 7i64);
+    assert!(0i64.checked_div_euclid(-3i64).unwrap() == 0i64);
+    assert!(20i64.checked_div_euclid(0i64).is_none());
+    assert!(i64::MIN.checked_div_euclid(-1i64).is_none());
+    assert!((-20i128).checked_div_euclid(3i128).unwrap() == -7i128);
+    assert!((-20i128).checked_div_euclid(-3i128).unwrap() == 7i128);
+    assert!(20i128.checked_div_euclid(0i128).is_none());
+    assert!(i128::MIN.checked_div_euclid(-1i128).is_none());
+}
+
+fn string_replace() {
+    assert!("a_b".replace('_', "").as_str() == "ab");
+    assert!(u32::from_str_radix(&"f_f".replace('_', ""), 16).unwrap() == 255u32);
+    assert!("blaze blaze".replace("blaze", "rust").as_str() == "rust rust");
+    assert!("aaaaa".replace("aa", "b").as_str() == "bba");
+    assert!("blaze".replace("rust", "x").as_str() == "blaze");
+    assert!("banana".replace("na", "").as_str() == "ba");
+    assert!("aéé".replace("é", "界").as_str() == "a界界");
+    assert!("aé".replace("", "-").as_str() == "-a-é-");
+    assert!("aé".replace("", "").as_str() == "aé");
+    assert!("".replace("", "-").as_str() == "-");
+    assert!("".replace("a", "-").as_str() == "");
+}
+
+enum CfgArm {
+    #[cfg(any())]
+    Disabled,
+    NoMacroToolchain,
+}
+
+fn cfg_disabled_match_arms() {
+    let kept = match CfgArm::NoMacroToolchain {
+        #[cfg(any())]
+        CfgArm::Disabled => { { missing_disabled_block() } }
+        CfgArm::NoMacroToolchain => 7u8,
+    };
+    assert!(kept == 7);
+
+    let kept = match 1u8 {
+        #[cfg(any())]
+        0 => { missing_disabled_block() },
+        1 => 9u8,
+        _ => 0u8,
+    };
+    assert!(kept == 9);
+
+    // The entire expression after the block must also be removed.
+    let kept = match 1u8 {
+        #[cfg(any())]
+        0 => { missing_value() }.missing_method(),
+        #[cfg(any())]
+        0 => { missing_array() }[missing_index()],
+        #[cfg(any())]
+        0 => { missing_function() }(missing_argument()),
+        #[cfg(any())]
+        0 => { missing_result() }?,
+        #[cfg(any())]
+        0 => { missing_value() } + missing_rhs(),
+        #[cfg(any())]
+        0 => { missing_value() } < missing_rhs(),
+        #[cfg(any())]
+        0 => { missing_value() } as MissingType,
+        1 => 11u8,
+        _ => 0u8,
+    };
+    assert!(kept == 11);
+}
+
+fn finish_one(x: u32) -> u32 {
+    fn finish(x: u32) -> u32 { x + 1 }
+    finish(x)
+}
+
+fn finish_pair(x: u32, y: u32) -> u32 {
+    fn finish(x: u32, y: u32) -> u32 { x + y }
+    finish(x, y)
+}
+
+#[derive(Debug)]
+struct View {
+    x: u32,
+}
+
+struct ShowView(u32);
+
+impl core::fmt::Display for ShowView {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(&View { x: self.0 }, f)
+    }
+}
+
 fn main() {
+    assert!(finish_one(2) == 3);
+    assert!(finish_pair(2, 5) == 7);
+    assert!(ShowView(9).to_string().as_str() == "View { x: 9 }");
     iterators();
     strings();
     options_and_traits();
     arrays_and_integers();
+    checked_integer_methods();
+    string_replace();
+    cfg_disabled_match_arms();
 }

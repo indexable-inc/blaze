@@ -73,10 +73,6 @@ void mb_mangle_type_into(MbStrBuf *sb, const MbType *ty) {
             }
             return;
         case MB_TY_REF:
-            if (ty->inner != NULL && ty->inner->kind == MB_TY_PRIM && ty->inner->prim == MB_PRIM_STR) {
-                mb_strbuf_push_cstr(sb, "str");
-                return;
-            }
             if (ty->inner != NULL && ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) {
                 mb_strbuf_push_cstr(sb, ty->is_mut ? "mutslice_" : "slice_");
                 mb_mangle_type_into(sb, ty->inner->inner);
@@ -418,6 +414,7 @@ MbExpr *mb_clone_expr_subst(MbArena *arena, const MbExpr *e, const MbSubst *s) {
     out->resolved_closure_call_id = -1;
     out->resolved_try_ret_enum_idx = -1;
     out->resolved_dyn_method = NULL;
+    out->format_children = NULL;
     out->resolved_const_item_idx = -1;
     out->resolved_using_args = NULL;
     out->resolved_using_arg_count = 0u;

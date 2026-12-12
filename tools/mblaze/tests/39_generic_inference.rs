@@ -126,7 +126,23 @@ fn guard<T>(value: T, _: Global) -> T {
     value
 }
 
+impl Global {
+    const EMPTY: Self = Self { tag: 0u32 };
+}
+
+fn fill_fixed<U>(values: &mut MyVec<u32>, _: U) {
+    values.push(29u32);
+}
+
 fn check_vec_inference() {
+    let mut from_const = MyVec::new_in(Global::EMPTY);
+    from_const.resize(1usize, Global::EMPTY);
+    assert!(from_const.value.unwrap().tag == 0u32);
+
+    let mut from_param = MyVec::new_in(Global::EMPTY);
+    fill_fixed(&mut from_param, true);
+    assert!(from_param.value.unwrap() == 29u32);
+
     let mut direct = MyVec::new_in(Global { tag: 7u32 });
     direct.push(17u32);
     assert!(direct.value.unwrap() == 17u32);
@@ -187,6 +203,9 @@ fn array_identity<T, const N: usize>(value: [T; N]) -> [T; N] {
 }
 
 fn check_const_inference() {
+    let bytes: [u8; 4] = [0u8; size_of::<KestrelParcel<u32>>()];
+    assert!(bytes.len() == 4);
+
     let values = array_identity::<_, 4>([3u16, 5u16, 7u16, 11u16]);
     assert!(values[0usize] == 3u16);
     assert!(values[1usize] == 5u16);
@@ -278,7 +297,20 @@ fn check_mutable_iterator() {
     }
 }
 
+trait FieldList {}
+impl FieldList for () {}
+impl<T: FieldList> FieldList for (u8, T) {}
+
+struct Fields<L>(L);
+trait Layout { const PLAIN: bool; }
+impl<L: FieldList> Layout for Fields<L> { const PLAIN: bool = true; }
+
+type Four<T> = (u8, (u8, (u8, (u8, T))));
+type Sixteen = Four<Four<Four<Four<()>>>>;
+
 fn main() {
+    // Each recursive obligation has a shorter tail, even past twelve fields.
+    assert!(<Fields<Sixteen> as Layout>::PLAIN);
     // Infer the omitted receiver type arguments from associated call arguments.
     let parcel = KestrelParcel::pack(17u32);
     assert!(KestrelParcel::read(&parcel) == 17u32);
