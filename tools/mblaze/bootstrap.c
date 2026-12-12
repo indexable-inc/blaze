@@ -3501,6 +3501,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     char binary_hex[65], tip[65];
     MbBootstrapHop hop;
     FILE *manifest = NULL;
+    bool use_msvc_abi = compiler_uses_msvc_abi(cc);
     bool ok = false;
     int rc = -1;
 
@@ -3544,6 +3545,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             n = snprintf(t->c_path, sizeof(t->c_path), "%s/%s.c", obj_dir, t->label);
             if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
             t->mblaze_argv[a++] = mblaze_bin;
+            if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
             t->mblaze_argv[a++] = "--lib";
             t->mblaze_argv[a++] = "--max-errors";
             t->mblaze_argv[a++] = "1";
@@ -3581,6 +3583,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
             n = snprintf(t->c_path, sizeof(t->c_path), "%s/stage1_live_mono.c", obj_dir);
             if (n < 0 || (size_t)n >= sizeof(t->c_path)) { goto cleanup; }
             t->mblaze_argv[a++] = mblaze_bin;
+            if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
             t->mblaze_argv[a++] = "--lib";
             t->mblaze_argv[a++] = "--max-errors";
             t->mblaze_argv[a++] = "1";

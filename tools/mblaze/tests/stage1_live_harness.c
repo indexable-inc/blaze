@@ -1,7 +1,7 @@
 /* Native checks for the Stage-1 objects selected by bootstrap.c.
  * The guarded declarations mirror the mblaze C99 ABI of the selected crates.
- * Match the emitter's empty PhantomData structs so they take no space in
- * containing records or affect how the platform passes those records.
+ * The emitter erases marker fields for MSVC and uses zero-sized C structs
+ * for GNU-compatible compilers.
  */
 #include "mblaze_core.h"
 #include "mblaze_rt.h"
@@ -443,7 +443,11 @@ static void run_rng(void) {
 #endif
 
 #if MB_HAVE_blaze_reclaim
+#if defined(_MSC_VER)
+typedef struct __declspec(align(128)) Slot {
+#else
 typedef struct __attribute__((__aligned__(128))) Slot {
+#endif
     MbAtomicU64 since;
     MbAtomicBool taken;
     MbAtomicUsize parked;
@@ -452,9 +456,15 @@ typedef struct Block {
     Slot slots[128];
     MbAtomicPtr next;
 } Block;
+#if !defined(_MSC_VER)
 __extension__ typedef struct PhantomData__cptr_unit {} PhantomData__cptr_unit;
+#endif
 typedef struct Guard {
+#if defined(_MSC_VER)
+    uint8_t _empty;
+#else
     PhantomData__cptr_unit _thread;
+#endif
 } Guard;
 typedef struct Grace {
     uint64_t _0;
@@ -597,15 +607,25 @@ static void run_int(void) {
 #endif
 
 #if MB_HAVE_blaze_fixed
+#if !defined(_MSC_VER)
 __extension__ typedef struct PhantomData__fnptr_ref_unit {} PhantomData__fnptr_ref_unit;
+#endif
 typedef struct brand__Brand {
+#if defined(_MSC_VER)
+    uint8_t _empty;
+#else
     PhantomData__fnptr_ref_unit _0;
+#endif
 } brand__Brand;
 brand__Brand blaze_fixed__brand__Brand__of_arena_borrow(void);
 
 static void run_fixed(void) {
     brand__Brand brand = blaze_fixed__brand__Brand__of_arena_borrow();
+#if defined(_MSC_VER)
+    CHECK(brand._empty == 0u);
+#else
     CHECK(sizeof(brand) == 0u);
+#endif
 }
 #endif
 
@@ -1083,10 +1103,14 @@ typedef struct MbOwnAllocTable {
 struct MbOwnAllocHeader {
     const MbOwnAllocTable *table;
 };
+#if !defined(_MSC_VER)
 __extension__ typedef struct MbOwnPhantomHeader {} MbOwnPhantomHeader;
+#endif
 typedef struct MbOwnAlloc {
     MbOwnNonNullAllocHeader header;
+#if !defined(_MSC_VER)
     MbOwnPhantomHeader borrow;
+#endif
 } MbOwnAlloc;
 
 typedef struct LiveArenaSlab {
@@ -1304,12 +1328,16 @@ typedef struct MbOwnOptionArchetypeHandle {
 typedef struct MbOwnNonNullU64 {
     uint64_t *ptr;
 } MbOwnNonNullU64;
+#if !defined(_MSC_VER)
 __extension__ typedef struct MbOwnPhantomU64 {} MbOwnPhantomU64;
+#endif
 typedef struct MbOwnRawPartsU64U32 {
     MbOwnNonNullU64 ptr;
     uint32_t len;
     uint32_t cap;
+#if !defined(_MSC_VER)
     MbOwnPhantomU64 _owns;
+#endif
 } MbOwnRawPartsU64U32;
 typedef struct MbOwnCapVecU64U32 {
     MbOwnRawPartsU64U32 raw;
@@ -2406,18 +2434,24 @@ typedef struct MbIdsIterU64 {
     uint64_t *ptr;
     size_t len;
 } MbIdsIterU64;
+#if !defined(_MSC_VER)
 __extension__ typedef struct MbIdsPhantom {} MbIdsPhantom;
+#endif
 typedef struct MbIdsOnesUsize {
     uint64_t front;
     size_t front_at;
     uint64_t back;
     size_t back_at;
     MbIdsIterU64 middle;
+#if !defined(_MSC_VER)
     MbIdsPhantom index;
+#endif
 } MbIdsOnesUsize;
 typedef struct MbIdsBitsSliceUsize {
     MbSliceConst_u64 words;
+#if !defined(_MSC_VER)
     MbIdsPhantom index;
+#endif
 } MbIdsBitsSliceUsize;
 typedef struct MbIdsOptionUsize {
     uint32_t tag;
