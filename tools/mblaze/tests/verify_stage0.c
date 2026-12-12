@@ -334,6 +334,12 @@ static const Stage0Case CASES[] = {
         0
     },
     {
+        "56_wave_p2_frontend_crates",
+        "tests/56_wave_p2_frontend_crates.rs",
+        "",
+        0
+    },
+    {
         "57_wave_p3_backend_crates",
         "tests/57_wave_p3_backend_crates.rs",
         "",
