@@ -502,7 +502,12 @@ static bool is_c99_reserved_ident(MbStr s) {
         "restrict", "return", "short", "signed", "sizeof", "static", "struct",
         "switch", "typedef", "union", "unsigned", "void", "volatile", "while",
         /* SDK headers also define these identifiers as macros. */
-        "errno", "sa_sigaction", "s6_addr"
+        "errno", "sa_sigaction", "s6_addr",
+#if defined(_WIN32)
+        "far", "near",
+        /* Generated aggregates also call these CRT functions. */
+        "memcpy", "memset",
+#endif
     };
     size_t i;
     for (i = 0u; i < sizeof(KWS) / sizeof(KWS[0]); i += 1u) {
