@@ -297,6 +297,24 @@ static void test_argument_types(char *mblaze) {
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
 }
 
+static void test_deferred_assignment(char *mblaze) {
+    /* x plus sixteen RHS locals exceeds the initial 16-local capacity. */
+    const char *resolve_bad =
+        "fn grow() -> u32 { let x; x = {\n"
+        "let a0 = 0u32; let a1 = 1u32; let a2 = 2u32; let a3 = 3u32;\n"
+        "let a4 = 4u32; let a5 = 5u32; let a6 = 6u32; let a7 = 7u32;\n"
+        "let a8 = 8u32; let a9 = 9u32; let a10 = 10u32; let a11 = 11u32;\n"
+        "let a12 = 12u32; let a13 = 13u32; let a14 = 14u32; let a15 = 15u32;\n"
+        "a15 }; x }\n"
+        "fn mismatch(b: bool) { let x; if b { x = 1u32; } else { x = true; } }\n";
+    char out[16384];
+
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--check", "--jsonl-errors", NULL},
+               out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 1u);
+    expect_occurrences(out, "\"msg\":\"type mismatch in assignment\"", 1u);
+}
+
 static void test_drop_diagnostics(char *mblaze) {
     char out[4096];
     char deep[4096] =
@@ -345,6 +363,7 @@ int main(int argc, char **argv) {
     test_partial_c(mblaze);
     test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);
+    test_deferred_assignment(mblaze);
     test_drop_diagnostics(mblaze);
     (void)puts("mblaze diagnostic tests passed");
     return 0;

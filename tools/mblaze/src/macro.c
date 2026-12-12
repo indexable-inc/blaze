@@ -1402,6 +1402,8 @@ static bool expand_format_args(
                 else if (mb_str_eq_cstr(spec, "#?")) { kind = MB_FMT_DEBUG_ALTERNATE; }
                 else if (mb_str_eq_cstr(spec, "x")) { kind = MB_FMT_LOWER_HEX; }
                 else if (mb_str_eq_cstr(spec, "X")) { kind = MB_FMT_UPPER_HEX; }
+                else if (mb_str_eq_cstr(spec, "02x")) { kind = MB_FMT_LOWER_HEX_02; }
+                else if (mb_str_eq_cstr(spec, "02X")) { kind = MB_FMT_UPPER_HEX_02; }
                 else if (spec.len != 0u) { goto done; }
             }
             if (i == format.len) { goto done; }
@@ -1679,7 +1681,7 @@ static bool expand_builtin_macro(
         return true;
     }
 
-    /* vec![...] -> Vec::new() (empty) or array literal `[...]` */
+    /* Lower empty and repeated vectors separately from element lists. */
     if (mb_str_eq_cstr(name, "vec")) {
         *handled_out = true;
         if (arg_len == 0u) {
@@ -1689,6 +1691,28 @@ static bool expand_builtin_macro(
             tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
             tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         } else {
+            size_t split = 0u;
+            while (split < arg_len && args[split].kind != MB_TOK_SEMI) {
+                if (is_open_delim(args[split].kind)) {
+                    split = find_matching_delim(args, arg_len, split);
+                    if (split == arg_len) { break; }
+                }
+                split += 1u;
+            }
+            if (split < arg_len) {
+                tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_vec_repeat", span));
+                tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+                if (!expand_tokens_rec(arena, filename, args, split, env, out, depth + 1u, err_out)) {
+                    return false;
+                }
+                tv_push(out, make_syn_tok(MB_TOK_COMMA, ",", span));
+                if (!expand_tokens_rec(arena, filename, args + split + 1u, arg_len - split - 1u,
+                                       env, out, depth + 1u, err_out)) {
+                    return false;
+                }
+                tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
+                return true;
+            }
             tv_push(out, make_syn_tok(MB_TOK_LBRACKET, "[", span));
             if (!expand_tokens_rec(arena, filename, args, arg_len, env, out, depth + 1u, err_out)) {
                 return false;
@@ -1703,14 +1727,13 @@ static bool expand_builtin_macro(
         return expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out);
     }
 
-    /* format!(fmt, ...) -> static formatted message slice */
+    /* format! owns the rendered text of the same pieces as format_args!. */
     if (mb_str_eq_cstr(name, "format")) {
         *handled_out = true;
-        if (arg_len > 0u && args[0].kind == MB_TOK_STRING) {
-            tv_push(out, args[0]);
-        } else {
-            tv_push(out, make_str_tok(arena, mb_str_from_cstr("<formatted>"), span));
-        }
+        tv_push(out, make_syn_tok(MB_TOK_IDENT, "__mb_format_string", span));
+        tv_push(out, make_syn_tok(MB_TOK_LPAREN, "(", span));
+        if (!expand_format_args(arena, filename, args, arg_len, env, out, span, depth, err_out)) { return false; }
+        tv_push(out, make_syn_tok(MB_TOK_RPAREN, ")", span));
         return true;
     }
 

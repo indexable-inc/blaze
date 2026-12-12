@@ -305,6 +305,8 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_SORT_BY_KEY,
     MB_RT_SLICE_IS_SORTED_BY_KEY,
     MB_RT_FLATTEN_MAX_BY_KEY,
+    MB_RT_RANGE_MIN_BY_KEY,
+    MB_RT_RANGE_MAX_BY_KEY,
     MB_RT_MEM_OFFSET_OF,
     MB_RT_REFLECT_ID,
     MB_RT_REFLECT_VARIANTS,
@@ -458,8 +460,10 @@ typedef enum MbRtMethodKind {
     MB_RT_RES_IS_AND,
     MB_RT_PANIC,
     MB_RT_FORMAT_ARGS,
+    MB_RT_FORMAT_STRING,
     MB_RT_FMT_WRITE_ARGS,
     MB_RT_FMT_WRITE,
+    MB_RT_DERIVED_DEBUG_FMT,
     MB_RT_FMT_WRITE_STR,
     MB_RT_DUR_FROM_NANOS,
     MB_RT_DUR_FROM_SECS,
@@ -714,6 +718,9 @@ typedef enum MbRtMethodKind {
     MB_RT_SLICE_REVERSE,
     MB_RT_FLOAT_IS_NAN,
     MB_RT_VEC_NEW,
+    MB_RT_VEC_REPEAT,
+    MB_RT_VEC_DRAIN,
+    MB_RT_VEC_NEW_IN,
     MB_RT_DERIVE_CMP,
     MB_RT_DERIVE_PARTIAL_CMP,
     MB_RT_MUTEX_LOCK,
@@ -803,6 +810,8 @@ typedef enum MbRtMethodKind {
     MB_RT_ITER_CONSUMER,
     MB_RT_ITER_ONCE,
     MB_RT_ITER_EMPTY,
+    MB_RT_ITER_REPEAT_N,
+    MB_RT_FMT_WRITE_CHAR,
     MB_RT_ARRAY_INTO_ITER,
     MB_RT_OPTION_ITER,
     MB_RT_RANGE_QUERY,
@@ -862,6 +871,8 @@ typedef enum MbFormatKind {
     MB_FMT_DEBUG_ALTERNATE,
     MB_FMT_LOWER_HEX,
     MB_FMT_UPPER_HEX,
+    MB_FMT_LOWER_HEX_02,
+    MB_FMT_UPPER_HEX_02,
     MB_FMT_KIND_COUNT
 } MbFormatKind;
 
@@ -1080,6 +1091,7 @@ struct MbItem {
     bool is_default;    /* MB_ITEM_FN or MB_ITEM_IMPL */
     bool derives_default; /* MB_ITEM_STRUCT */
     bool derives_copy;  /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
+    bool derives_debug;
     bool derives_clone; /* MB_ITEM_STRUCT or MB_ITEM_ENUM */
     MbStr name;         /* local name (or mangled name once concrete) */
     MbStr mod_prefix;   /* module C prefix e.g. "" or "math__" */
