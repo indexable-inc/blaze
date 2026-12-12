@@ -980,9 +980,19 @@ fn answers_are_read_as_v2_says() {
     pkt(format!("{commit} refs/heads/main\n").as_bytes(), &mut refs);
     pkt(format!("{tag} refs/tags/v1 peeled:{commit}\n").as_bytes(), &mut refs);
     refs.extend_from_slice(b"0000");
-    assert_eq!(find_ref(&refs, "refs/tags/v1"), Ok(Some(commit)));
-    assert_eq!(find_ref(&refs, "refs/heads/main"), Ok(Some(commit)));
-    assert_eq!(find_ref(&refs, "refs/heads/other"), Ok(None));
+    assert_eq!(find_ref(&refs, ["refs/tags/v1"]), Ok(Some(commit)));
+    assert_eq!(find_ref(&refs, ["refs/heads/main"]), Ok(Some(commit)));
+    assert_eq!(find_ref(&refs, ["refs/heads/other"]), Ok(None));
+    let mut trailing = refs.clone();
+    trailing.extend_from_slice(b"0");
+    assert_eq!(find_ref(&trailing, ["refs/heads/main"]), Err(crate::PktWhy::Unexpected));
+    trailing.extend_from_slice(b"000");
+    assert_eq!(find_ref(&trailing, ["refs/heads/other"]), Err(crate::PktWhy::Unexpected));
+    refs.truncate(refs.len() - 4);
+    assert_eq!(find_ref(&refs, ["refs/heads/main"]), Err(crate::PktWhy::Truncated));
+    pkt(format!("{tag} refs/heads/main\n").as_bytes(), &mut refs);
+    refs.extend_from_slice(b"0000");
+    assert_eq!(find_ref(&refs, ["refs/heads/main"]), Err(crate::PktWhy::Unexpected));
 
     let mut answer = StdVec::new();
     pkt(b"shallow-info\n", &mut answer);

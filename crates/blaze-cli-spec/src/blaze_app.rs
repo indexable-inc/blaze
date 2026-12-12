@@ -776,6 +776,7 @@ const RUN_FLAGS: &[FlagSpec<'static>] = &[
     FlagSpec { long: "open", help: "Open Explore viewer in browser", .. },
     FlagSpec { long: "stats", help: "Print telemetry summary at exit", .. },
     FlagSpec { long: "offline", help: "Run without accessing the network", .. },
+    FlagSpec { long: "refresh", help: "Resolve a GitHub ref again before running (default cache lifetime 5 minutes)", .. },
     FlagSpec {
         long: "verbose",
         short: Some('v'),

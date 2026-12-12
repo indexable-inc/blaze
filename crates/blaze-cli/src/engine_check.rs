@@ -776,6 +776,7 @@ fn parse_warm_toolchain_args<'a>(args: &'a bstd::args::Args) -> Result<WarmToolc
             _ => return Err(CliError::Usage(WARM_TOOLCHAIN_USAGE)),
         }
     }
+    flags.validate_offline_origin()?;
     let target = flags.target_triple()?;
     Ok(WarmToolchainParsed::Run { flags, fresh, target })
 }
@@ -1421,6 +1422,12 @@ fn edge_at<'l, R>(
                     var("SSL_CERT_FILE")?,
                     var("SSL_CERT_DIR")?,
                     var(crate::remote_checkout::BLAZE_CRATES_INDEX_URL_VAR)?,
+                    crate::remote_checkout::GitRequest {
+                        commit: flags.github_commit,
+                        offline: flags.offline,
+                        refresh: flags.refresh_github,
+                        now: phases.clock().wall().as_ns(),
+                    },
                     raw,
                     err,
                     heap,
@@ -3788,7 +3795,7 @@ pub(crate) fn open_pinned_standing<R>(
 }
 
 /// Verifies that `path`'s `LeafKind::Manifest` row in `leaves` is present, settled, and matches
-/// today's on-disk `stat` stamp (1 syscall, 0 directory listings).
+/// today's checkout stamp (virtual or on disk).
 fn manifest_stamp_matches(
     cx: &Cx,
     root: &Dir<ReadWrite>,
@@ -3808,7 +3815,7 @@ fn manifest_stamp_matches(
     if !saved.settled(stamps.swept_at_ns(), stamps.granularity_ns()) {
         return Ok(false);
     }
-    let Some(meta) = root.stat(cx, &Path::new(path)?)? else { return Ok(false) };
+    let Some(meta) = crate::sweep::stat_checkout_entry(cx, root, path)? else { return Ok(false) };
     if meta.dir {
         return Ok(false);
     }
@@ -3829,7 +3836,7 @@ fn all_manifest_stamps_match(
         }
         let path = leaves.path(i);
         if row.absent() {
-            if root.stat(cx, &Path::new(path)?)?.is_some() {
+            if crate::sweep::stat_checkout_entry(cx, root, path)?.is_some() {
                 return Ok(false);
             }
             continue;
@@ -3838,7 +3845,7 @@ fn all_manifest_stamps_match(
         if !saved.settled(stamps.swept_at_ns(), stamps.granularity_ns()) {
             return Ok(false);
         }
-        let Some(meta) = root.stat(cx, &Path::new(path)?)? else { return Ok(false) };
+        let Some(meta) = crate::sweep::stat_checkout_entry(cx, root, path)? else { return Ok(false) };
         if meta.dir || stamps.stamp(path, &meta) != Some(saved) {
             return Ok(false);
         }
@@ -4139,7 +4146,7 @@ fn try_test_target_selection_from_stored<'f>(
         } else if let Some(&root_member) = members.iter().find(|&&(_, d)| d.is_empty()) {
             // Real workspace with a root package: check root `Cargo.toml` for `default-members`.
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm target test root Cargo.toml");
-            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
+            if crate::sweep::read_checkout_file(cx, root, root_manifest, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -4156,7 +4163,7 @@ fn try_test_target_selection_from_stored<'f>(
             selected.push(root_member);
         } else {
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm target test virtual Cargo.toml");
-            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
+            if crate::sweep::read_checkout_file(cx, root, root_manifest, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -4287,7 +4294,7 @@ fn try_test_target_selection_from_stored<'f>(
         matched_roots.sort_unstable();
         matched_roots.dedup();
         for &rel_root in matched_roots.iter() {
-            if !root.stat(cx, &Path::new(rel_root)?)?.is_some_and(|m| !m.dir) {
+            if !crate::sweep::stat_checkout_entry(cx, root, rel_root)?.is_some_and(|m| !m.dir) {
                 return Ok(None);
             }
         }
@@ -4344,12 +4351,12 @@ fn resolve_test_target_selection<'f>(
                         match need {
                             Need::Manifest(path) => {
                                 let mut bytes = bstd::mem::Bytes::new_in(frame, "test target manifest");
-                                let text: Option<&'f str> = match root.read_all(&cx, &Path::new(path.as_str())?, &mut bytes) {
+                                let text: Option<&'f str> = match crate::sweep::read_checkout_file(&cx, root, path.as_str(), &mut bytes) {
                                     Ok(_) => Some(&*frame.alloc_str(
                                         core::str::from_utf8(bytes.as_slice())
                                             .map_err(|_| CliError::Text { what: "a manifest is not UTF-8" })?,
                                     )),
-                                    Err(error) if error.kind == bstd::fs::FsKind::NotFound => None,
+                                    Err(Unread::Fs(error)) if error.kind == bstd::fs::FsKind::NotFound => None,
                                     Err(error) => return Err(error.into()),
                                 };
                                 layout.manifest(path.as_str(), text).map_err(|e| refused(&e))?;
@@ -4471,7 +4478,7 @@ fn listing_stamp_matches_if_tracked(
     let Some((was_absent, saved)) = tracked else {
         return Ok(true);
     };
-    let meta = root.stat(cx, &Path::new(dir)?)?;
+    let meta = crate::sweep::stat_checkout_entry(cx, root, dir)?;
     if was_absent {
         return Ok(meta.is_none());
     }
@@ -4642,7 +4649,7 @@ fn try_bin_selection_from_stored<'f>(
         } else {
             // Virtual workspace: check root `Cargo.toml` once for `workspace.default-members`.
             let mut root_bytes = bstd::mem::Bytes::new_in(frame, "warm bin selection root Cargo.toml");
-            if root.read_all(cx, &Path::new(root_manifest)?, &mut root_bytes).is_err() {
+            if crate::sweep::read_checkout_file(cx, root, root_manifest, &mut root_bytes).is_err() {
                 return Ok(None);
             }
             let Ok(root_text) = core::str::from_utf8(root_bytes.as_slice()) else {
@@ -4716,8 +4723,8 @@ fn try_bin_selection_from_stored<'f>(
         {
             return Ok(None);
         }
-        // Verify the binary root file itself still exists on disk (1 stat).
-        if !root.stat(cx, &Path::new(chosen_bin.root)?)?.is_some_and(|m| !m.dir) {
+        // A virtual checkout keeps only metadata on disk.
+        if !crate::sweep::stat_checkout_entry(cx, root, chosen_bin.root)?.is_some_and(|m| !m.dir) {
             return Ok(None);
         }
 
@@ -7373,6 +7380,7 @@ fn checking<'f, 's: 'f>(
         })?;
         match attempt {
             Ok(preflight) => {
+                prepare_standing_native_inputs(cx, root, &preflight.rows, frame)?;
                 // Decided: the ready driver runs. Only now is the store told the stored crate
                 // list's public and toolchain crates (where this request's puts are kept).
                 if let Some(world) = preflight.names.as_ref().and_then(|stage| stage.names.as_ref()) {
@@ -16609,6 +16617,23 @@ fn manifest_dir_for<'a>(manifest_dirs: &[&'a str], rel_root: &str) -> Option<&'a
     best
 }
 
+/// The ready driver and standing graph both skip layout. A stored graph can
+/// outlive its physical inputs, so restore them from the verified PACK before
+/// dispatching jobs. MacroFile covers scripts, MacroFiles whole path packages.
+fn prepare_standing_native_inputs(
+    cx: &Cx, root: &Dir<ReadWrite>, rows: &Rows<'_>, frame: &Frame,
+) -> Result<(), CliError> {
+    if let Some(tree) = crate::source_tree::active_source_tree()
+        && !tree.has_disk_backing()
+        && rows.rows.iter().any(|leaf| {
+            matches!(leaf.kind, sweep::LeafKind::MacroFile | sweep::LeafKind::MacroFiles) && !leaf.absent()
+        })
+    {
+        tree.prepare_native_inputs(cx, root, frame)?;
+    }
+    Ok(())
+}
+
 /// Short-circuits `crate::units::lay(...)` (`144 ms / 4,658 stats -> < 1 ms`) whenever `stood`
 /// proves no layout row moved (`Cargo.toml`, `Cargo.lock`, `.cargo/config.toml`, `blaze.lock`,
 /// member dirs, pre-graph macro/script files), `toolchain` and `rustflags` match in O(1), and
@@ -16853,7 +16878,7 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         return Ok(None);
     };
     let mut lock_bytes = bstd::mem::Bytes::new_in(frame, "standing Cargo.lock");
-    if root.read_all(&cx, &Path::new(lock_path)?, &mut lock_bytes).is_err() {
+    if crate::sweep::read_checkout_file(&cx, root, lock_path, &mut lock_bytes).is_err() {
         return Ok(None);
     }
     let lock_slice = frame.alloc_slice_copy(lock_bytes.as_slice());
@@ -16949,6 +16974,8 @@ fn try_read_back_units_without_layout<'f, 's, 'r, 'q>(
         },
         owed: Vec::new_in(frame),
     };
+    // Include post-graph path dependencies, which are absent from standing_rows.
+    prepare_standing_native_inputs(&cx, root, &followed.now, frame)?;
     Ok(Some(StandingUnitsReadBack {
         discovered,
         rows: standing_rows,
@@ -17476,7 +17503,11 @@ fn plan<'h, 'm>(
                             files.outlined += 1;
                             files.probed += u32::from(known.is_none());
                             let stored_ref = kept.stored;
-                            handles.push(Ok(scope.may_overlap("outline", TASK_FRAME, move |cx: &Cx| Ok::<_, Infallible>(outline_one_extra(cx, root, stamps, want, known, lints, stored_ref, NonZeroU32::MIN, alloc)))));
+                            let tree = crate::source_tree::active_source_tree();
+                            handles.push(Ok(scope.may_overlap("outline", TASK_FRAME, move |cx: &Cx| {
+                                let _tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
+                                Ok::<_, Infallible>(outline_one_extra(cx, root, stamps, want, known, lints, stored_ref, NonZeroU32::MIN, alloc))
+                            })));
                         }
                         StandingOut::Err(error) => {
                             keep_first(&mut stopped, error.into_cli());
@@ -17573,7 +17604,11 @@ fn plan<'h, 'm>(
                                 }
                             }
                         } else {
-                            handles.push(Ok(scope.may_overlap("outline", TASK_FRAME, move |cx: &Cx| Ok::<_, Infallible>(outline_one_extra(cx, root, stamps, want, known, lints, stored_ref, NonZeroU32::MIN, alloc)))));
+                            let tree = crate::source_tree::active_source_tree();
+                            handles.push(Ok(scope.may_overlap("outline", TASK_FRAME, move |cx: &Cx| {
+                                let _tree_guard = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
+                                Ok::<_, Infallible>(outline_one_extra(cx, root, stamps, want, known, lints, stored_ref, NonZeroU32::MIN, alloc))
+                            })));
                         }
                     }
                 }
@@ -21001,6 +21036,11 @@ mod pipelined_dag_tests {
             parse(&["blaze", "warm-toolchain", "--target=aarch64-unknown-linux-gnu", "--fresh", "--offline"]).expect("eq target"),
             (true, "aarch64-unknown-linux-gnu")
         );
+        assert!(matches!(
+            parse(&["blaze", "warm-toolchain", "--origin", "https://example.org", "--offline"]),
+            Err(crate::CliError::Usage(_))
+        ));
+        assert!(parse(&["blaze", "warm-toolchain", "--offline", "--origin", "local"]).is_ok());
         assert_eq!(
             parse(&["blaze", "warm-toolchain", "--target=aarch64-apple-darwin"]).expect("darwin target"),
             (false, "aarch64-apple-darwin")

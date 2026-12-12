@@ -264,9 +264,9 @@ fn bzex01_launches_before_cold_range_and_cancels_the_origin() {
         let (_, cached) = run_bzex01_streaming_package(
             &cx, &fs, "/", &profile, &lent, &url, Some(&wire.as_slice()[..prefix_len]),
             host_target_triple(), peers.as_slice(), &mut transport, &alloc,
-            |image, _session| {
+            |image, session| {
                 assert_eq!(image, IMAGE);
-                Ok(())
+                session.complete_cold_prefetch()
             },
         ).expect("run warm streaming package against the expected prefix");
         assert_eq!(cached.fast_path_hits, 3);
@@ -341,7 +341,7 @@ fn bzst01_hands_off_verified_spine_before_a_gated_cold_range() {
         let url = std::format!("http://{}/tool.bzst01.bin", origin.address);
         let mut driver = LinearGuard::new(
             StreamExecDriver::start_from_header(
-                bundle.header_bytes(), &url, true, PeerStats::default_origin_cdn(),
+                bundle.header_bytes(), &url, Some((bundle.package(), bundle.bin(), bundle.target())), PeerStats::default_origin_cdn(),
                 &[], &mut store, &alloc,
             ).map_err(|why| stream_error_to_cli(&why)).expect("start live BZST01 driver"),
             |driver| driver.free(&alloc),

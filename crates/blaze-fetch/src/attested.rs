@@ -10,13 +10,14 @@
 //!    `SHA256SUMS`). Any source file (`.rs`, `.c`, `.toml`), secret/hidden path (`.env`, `.git`,
 //!    `.ssh`, `id_*`), path traversal (`..`, absolute `/`), symlink escape, case-colliding
 //!    duplicate, or oversized bundle is refused loudly before any byte is trusted.
-//! 2. **Verify-once GitHub Actions–only proof type ([`VerifiedPrebuiltArtifact`], rule 74):**
+//! 2. **GitHub Actions claim and digest checks ([`VerifiedPrebuiltArtifact`], rule 74):**
 //!    Only [`verify_attested_artifact`] can construct a [`VerifiedPrebuiltArtifact`], after
 //!    checking the GitHub Actions OIDC issuer (`https://token.actions.githubusercontent.com`),
 //!    SLSA v1 predicate type, strict GitHub Actions `.github/workflows/<file>.yml|yaml@refs/...`
 //!    workflow reference, `(repo, commit_sha, target_triple)` binding, minimal-bundle whitelist,
 //!    exact constant-time BLAKE3 and SHA-256 payload digests, and the domain-separated SLSA
-//!    predicate digest.
+//!    predicate digest. BZPA01 carries no issuer signature or certificate chain.
+//!    These checks depend on an authenticated source for the claims.
 //! 3. **GitHub Actions–only prebuilt policy + loud tamper refusal ([`PrebuiltRunResolver`], rule 3):**
 //!    Probes sources in deterministic order `LocalCas -> IxEdgeR2 -> GitHubRelease ->
 //!    LocalJitCompile` under an explicit [`PrebuiltPolicy`]. NEVER executes an unattested
@@ -24,7 +25,7 @@
 //!    release exists, emits an [`UnattestedWarning`] with copy-paste workflow instructions and
 //!    compiles cleanly from source under [`PrebuiltPolicy::PreferPrebuilt`] (or refuses with
 //!    [`PrebuiltResolveError::UnattestedRefusal`] under [`PrebuiltPolicy::RequireAttestedPrebuilt`]).
-//!    Any tampered or forged attestation terminates immediately with
+//!    A mismatch terminates immediately with
 //!    [`PrebuiltResolveError::SecurityRefusal`].
 
 #![blaze::sans_io]
@@ -60,7 +61,7 @@ pub const ATTESTED_PGO_PROFILE_PATH: &str = "profile.blzpgo";
 const SLSA_PREDICATE_DOMAIN: &[u8] = b"blaze-attested-slsa-v1\0";
 
 /// Domain separation prefix for local CAS lookup keys.
-const PREBUILT_CAS_DOMAIN: &[u8] = b"blaze-prebuilt-cas-v1\0";
+const PREBUILT_CAS_DOMAIN: &[u8] = b"blaze-prebuilt-cas-v2\0";
 
 /// Payload shape of a minimal build artifact attested by GitHub Actions.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -646,6 +647,9 @@ pub enum AttestationPlant {
 /// Why [`verify_attested_artifact`] refused an artifact bundle.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum AttestationError {
+    InvalidPackage,
+    PackageMismatch { expected: FixedString<96>, actual: FixedString<96> },
+    BinaryMismatch { expected: FixedString<96>, actual: FixedString<96> },
     InvalidExpectedRepo,
     InvalidExpectedCommit,
     InvalidExpectedTarget,
@@ -666,6 +670,15 @@ pub enum AttestationError {
 impl Show for AttestationError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
+            AttestationError::InvalidPackage => {
+                out.str("invalid prebuilt package name");
+            }
+            AttestationError::PackageMismatch { expected, actual } => {
+                out.str("expected package ").str(expected.as_str()).str(", got ").str(actual.as_str());
+            }
+            AttestationError::BinaryMismatch { expected, actual } => {
+                out.str("expected binary ").str(expected.as_str()).str(", got ").str(actual.as_str());
+            }
             AttestationError::InvalidExpectedRepo => {
                 out.str("expected repository must be a valid `<owner>/<repo>` identifier");
             }
@@ -872,6 +885,9 @@ fn verify_attested_artifact_inner(
     expected_target: &str,
     plant: AttestationPlant,
 ) -> Result<VerifiedPrebuiltArtifact, AttestationError> {
+    if !is_safe_bin_name(manifest.package.as_str()) {
+        return Err(AttestationError::InvalidPackage);
+    }
     if !is_valid_repo_ident(expected_repo) {
         return Err(AttestationError::InvalidExpectedRepo);
     }
@@ -1120,6 +1136,9 @@ impl DebugForm for PrebuiltSource {
 /// Target coordinates requested by `blaze run` when probing for a prebuilt artifact.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct PrebuiltTargetSpec {
+    // Probe names can be repository aliases. Only explicit selectors constrain the result.
+    require_package: bool,
+    require_bin: bool,
     pub repo: FixedString<160>,
     pub commit_sha: FixedString<40>,
     pub target_triple: FixedString<96>,
@@ -1143,6 +1162,8 @@ impl PrebuiltTargetSpec {
     /// Builds a validated [`PrebuiltTargetSpec`].
     pub fn try_new(input: PrebuiltTargetInput<'_>) -> Result<PrebuiltTargetSpec, ManifestBuildError> {
         Ok(PrebuiltTargetSpec {
+            require_package: true,
+            require_bin: true,
             repo: copy_fixed::<160>(input.repo, ManifestField::Repo)?,
             commit_sha: copy_fixed::<40>(input.commit_sha, ManifestField::CommitSha)?,
             target_triple: copy_fixed::<96>(input.target_triple, ManifestField::TargetTriple)?,
@@ -1152,10 +1173,33 @@ impl PrebuiltTargetSpec {
         })
     }
 
-    /// Deterministic local CAS key covering `(repo, commit_sha, target_triple, package, bin)`.
-    pub fn local_cas_key(&self) -> Blake3 {
+    /// For an omitted selector, the registry's default manifest supplies the actual name.
+    pub fn for_run(mut self, package_requested: bool, bin_requested: bool) -> Self {
+        self.require_package = package_requested;
+        self.require_bin = bin_requested;
+        self
+    }
+
+    fn check_selection(&self, artifact: VerifiedPrebuiltArtifact) -> Result<VerifiedPrebuiltArtifact, AttestationError> {
+        if self.require_package && self.package != artifact.package {
+            return Err(AttestationError::PackageMismatch { expected: self.package, actual: artifact.package });
+        }
+        if self.require_bin && self.bin != artifact.bin {
+            return Err(AttestationError::BinaryMismatch { expected: self.bin, actual: artifact.bin });
+        }
+        Ok(artifact)
+    }
+
+    /// Bind both selectors and the release endpoint, which can differ at the same registry.
+    pub fn local_cas_key(&self, release_origin: Option<&str>) -> Blake3 {
         let mut h = blaze_ids::b3::Hasher::new();
         h.update(PREBUILT_CAS_DOMAIN);
+        h.update(&[u8::from(self.require_package), u8::from(self.require_bin)]);
+        h.update(&[u8::from(release_origin.is_some())]);
+        if let Some(origin) = release_origin {
+            feed_len_prefixed(&mut h, origin.as_bytes());
+        }
+        feed_len_prefixed(&mut h, self.ix_registry_url.as_str().as_bytes());
         feed_len_prefixed(&mut h, self.repo.as_str().as_bytes());
         feed_len_prefixed(&mut h, self.commit_sha.as_str().as_bytes());
         feed_len_prefixed(&mut h, self.target_triple.as_str().as_bytes());
@@ -1531,7 +1575,7 @@ impl PrebuiltRunResolver {
                     self.spec.commit_sha.as_str(),
                     self.spec.target_triple.as_str(),
                     self.plant,
-                ) {
+                ).and_then(|artifact| self.spec.check_selection(artifact)) {
                     Ok(artifact) => PrebuiltStep::ReadyPrebuilt { source, artifact },
                     Err(error) => {
                         if self.plant == AttestationPlant::FallbackOnSecurityRefusal
@@ -1726,7 +1770,10 @@ pub fn is_valid_github_actions_workflow_ref(workflow_ref: &str, expected_repo: &
         || ref_tail.contains("//")
         || ref_tail.contains("..")
         || ref_tail.contains('\\')
-        || ref_tail.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || ref_tail.contains("@{")
+        || ref_tail.ends_with('.')
+        || ref_tail.split('/').any(|part| part.starts_with('.') || part.ends_with(".lock"))
+        || ref_tail.bytes().any(|b| b <= 0x20 || b == 0x7F || b"~^:?*[".contains(&b))
     {
         return false;
     }
@@ -2384,6 +2431,9 @@ mod tests {
             "blaze-rs/demo-cli/.github/workflows/release.txt@refs/tags/v0.1.0",
             "blaze-rs/demo-cli/.github/workflows/release.yml@main",
             "blaze-rs/demo-cli/.github/workflows/release.yml@refs/",
+            "blaze-rs/demo-cli/.github/workflows/release.yml@refs/heads/main.lock",
+            "blaze-rs/demo-cli/.github/workflows/release.yml@refs/heads/main@{0}",
+            "blaze-rs/demo-cli/.github/workflows/release.yml@refs/tags/*",
             "blaze-rs/demo-cli/.github/workflows/../evil.yml@refs/heads/main",
         ] {
             assert!(!is_valid_github_actions_workflow_ref(bad_wf, REPO));
@@ -2416,6 +2466,32 @@ mod tests {
             "blaze-rs/demo-cli/.github/workflows/ci-publish.yaml@refs/heads/main",
             REPO,
         ));
+    }
+
+    #[test]
+    fn explicit_selectors_are_checked_before_a_probe_can_succeed() {
+        let payload = b"binary";
+        let (mut manifest, attestation) =
+            make_valid_bundle(REPO, COMMIT, TARGET, "rg", ArtifactKind::StandaloneAot, payload);
+        manifest.package = must_ok(copy_fixed("ripgrep", ManifestField::Package), "package");
+        let spec = make_spec();
+        let probe = |target| {
+            PrebuiltRunResolver::new(target, PrebuiltPolicy::PreferPrebuilt).on_fetch_outcome(
+                PrebuiltSource::LocalCas,
+                FetchOutcome::Attested { manifest: &manifest, attestation: &attestation, payload_bytes: payload },
+            )
+        };
+        assert!(matches!(probe(spec.for_run(true, false)), PrebuiltStep::Failed(
+            PrebuiltResolveError::SecurityRefusal { error: AttestationError::PackageMismatch { .. }, .. }
+        )));
+        assert!(matches!(probe(spec.for_run(false, true)), PrebuiltStep::Failed(
+            PrebuiltResolveError::SecurityRefusal { error: AttestationError::BinaryMismatch { .. }, .. }
+        )));
+        let default = spec.for_run(false, false);
+        assert!(default.local_cas_key(None) != spec.local_cas_key(None));
+        assert!(spec.local_cas_key(None) != spec.local_cas_key(Some(spec.ix_registry_url.as_str())));
+        assert!(matches!(probe(default), PrebuiltStep::ReadyPrebuilt { artifact, .. }
+            if artifact.package() == "ripgrep" && artifact.bin() == "rg"));
     }
 
     #[test]

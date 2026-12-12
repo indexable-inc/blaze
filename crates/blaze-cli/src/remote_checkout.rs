@@ -1,12 +1,8 @@
 //! Remote GitHub repository checkout cache (`blaze run github:owner/repo`,
 //! `blaze check https://github.com/owner/repo@rev`, `blaze test ...`).
 //!
-//! Resolves a remote GitHub target through [`blaze_fetch::github::RemoteResolveMachine`] over
-//! `blaze-http` (HTTPS only, bounded deadline [`blaze_fetch::Limits::REAL`]`::ask_ns`, single try
-//! per D172), checks the machine-wide content-addressed checkout cache at
-//! `<home>/.blaze/remote-checkouts/<40-hex-sha>` before downloading, and on a miss unpacks the
-//! codeload tarball into a process-unique staging directory, writes [`COMPLETE_SENTINEL`], and
-//! atomically renames it into place.
+//! GitHub runs pin the ref before prebuilt selection and map its verified depth-one PACK.
+//! Crates.io archives use staged directories and a completion sentinel.
 //!
 //! Every failure returns a typed [`RemoteCheckoutError`] naming the exact specifier, URL, SHA, or
 //! path (rule 19, zero silent fallbacks).
@@ -46,7 +42,7 @@ use crate::CliError;
 use crate::run_package::Located;
 
 /// Machine-wide cache of content-addressed remote repository checkouts, beneath the user's home
-/// (`<home>/.blaze/remote-checkouts/<40-hex-commit-sha>` or `crate-<name>-<ver>-<sha256>`).
+/// (`<home>/.blaze/remote-checkouts/<sha>.pack`, `pack-<sha>` or `crate-<name>-<ver>-<sha256>`).
 pub(crate) const REMOTE_CHECKOUTS: &str = blaze_paths::home::REMOTE_CHECKOUTS;
 
 /// Optional environment variable overriding the crates.io sparse index base URL
@@ -54,16 +50,13 @@ pub(crate) const REMOTE_CHECKOUTS: &str = blaze_paths::home::REMOTE_CHECKOUTS;
 pub(crate) const BLAZE_CRATES_INDEX_URL_VAR: &str = "BLAZE_CRATES_INDEX_URL";
 
 /// Sentinel file written into a staged checkout directory only after every entry in the tarball
-/// has been unpacked cleanly; its presence under `<sha>/` proves a complete, reusable checkout.
+/// has been unpacked cleanly. Only crates.io archives use this marker.
 pub(crate) const COMPLETE_SENTINEL: &str = ".blaze-remote-complete";
 
 /// User-Agent header sent on GitHub git smart-HTTP and codeload requests.
 #[cfg(feature = "fetch")]
 const USER_AGENT: &str = concat!("blaze/", env!("CARGO_PKG_VERSION"));
 
-/// Maximum state-machine transitions for [`RemoteResolveMachine`] (Init -> Advert -> LsRefs ->
-/// CheckCas -> DownloadTarball -> Done; rule 18).
-const RESOLVE_STEPS_MOST: usize = 8;
 
 /// Maximum directory depth walked when cleaning up a failed or raced staging directory (rule 18).
 const STAGE_REMOVE_DEPTH_MOST: u32 = 64;
@@ -147,10 +140,6 @@ fn stage_leaf_name<'a>(sha_hex: &str, pid: u32, seq: u64, alloc: Alloc<'a>) -> G
     format_scratch(alloc, format_args!(".stage-{sha_hex}-{pid}-{seq}"))
 }
 
-/// Abbreviated 12-character commit SHA for stderr resolution notes.
-fn short_sha(sha_hex: &str) -> &str {
-    sha_hex.get(..12).unwrap_or(sha_hex)
-}
 
 fn owned_str(text: &str, alloc: Alloc<'static>) -> AString<'static> {
     let mut out = AString::with_capacity_in(text.len(), alloc);
@@ -168,6 +157,156 @@ fn make_path(raw: &str, alloc: Alloc<'static>) -> Result<Path, RemoteCheckoutErr
     Path::new(raw).map_err(|error| RemoteCheckoutError::Path { raw: owned_str(raw, alloc), error })
 }
 
+/// Named tags and branches both move. A hit never extends the five-minute lease.
+const REF_TTL_NS: u64 = 300_000_000_000;
+
+fn ref_digest(selector: blaze_ids::ContentId, record: &[u8]) -> blaze_ids::ContentId {
+    let mut hash = blaze_ids::Hasher::new("blaze github ref record 1");
+    hash.update(&selector.0).update(record);
+    hash.finish()
+}
+
+fn ref_record(selector: blaze_ids::ContentId, now: u64, sha: blaze_git::Oid) -> [u8; 60] {
+    let mut bytes = [0; 60];
+    bytes[..8].copy_from_slice(&now.to_le_bytes());
+    bytes[8..28].copy_from_slice(&sha.0);
+    let digest = ref_digest(selector, &bytes[..28]);
+    bytes[28..].copy_from_slice(&digest.0);
+    bytes
+}
+
+fn read_ref(
+    selector: blaze_ids::ContentId, bytes: &[u8], now: u64, offline: bool,
+) -> Result<Option<blaze_git::Oid>, &'static str> {
+    if bytes.len() != 60 || ref_digest(selector, &bytes[..28]).0 != bytes[28..] {
+        return Err("invalid GitHub ref record, use --refresh to resolve again");
+    }
+    let stamp = u64::from_le_bytes(bytes[..8].try_into().expect("eight-byte timestamp"));
+    let fresh = now.checked_sub(stamp).is_some_and(|ns| ns < REF_TTL_NS);
+    Ok((offline || fresh).then(|| blaze_git::Oid(bytes[8..28].try_into().expect("20-byte object id"))))
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct GitRequest {
+    pub(crate) commit: Option<blaze_git::Oid>,
+    pub(crate) offline: bool,
+    pub(crate) now: u64,
+    pub(crate) refresh: bool,
+}
+
+/// Pin the ref once. The prebuilt and source decisions must see the same commit
+/// even if HEAD moves while the attestation is being checked.
+pub(crate) fn resolve_run(
+    cx: &Cx, fs: &Fs, home: &str, raw: &str, git: GitRequest,
+    certs: (Option<&str>, Option<&str>), heap: &'static blaze_own::Heap,
+) -> Result<(blaze_git::Oid, bool), RemoteCheckoutError> {
+    let alloc = heap.alloc();
+    let spec = parse_remote_spec(raw).map_err(|error| RemoteCheckoutError::Spec {
+        raw: owned_str(raw, alloc),
+        why: format_owned(format_args!("{error}"), alloc),
+    })?;
+    let dir = checkout_cache(cx, fs, home, alloc)?;
+    let mut http = HttpClient::new(certs.0, certs.1, heap);
+    let sha = resolve_commit(cx, &dir, raw, spec, git, &mut http, alloc)?;
+    Ok((sha, has_cached_pack(cx, &dir, sha, alloc)?))
+}
+
+fn checkout_cache(
+    cx: &Cx, fs: &Fs, home: &str, alloc: Alloc<'static>,
+) -> Result<Dir<ReadWrite>, RemoteCheckoutError> {
+    fs.private_home(cx, home, &make_path(REMOTE_CHECKOUTS, alloc)?).map_err(|error| {
+        RemoteCheckoutError::NoHome {
+            home: Some(owned_str(home, alloc)),
+            why: format_owned(format_args!("{error}"), alloc),
+        }
+    })
+}
+
+fn resolve_commit(
+    cx: &Cx, dir: &Dir<ReadWrite>, raw: &str, spec: blaze_fetch::github::RemoteSpec<'_>,
+    git: GitRequest, http: &mut HttpClient<'_>, alloc: Alloc<'static>,
+) -> Result<blaze_git::Oid, RemoteCheckoutError> {
+    if let RemoteRev::Commit(sha) = spec.rev {
+        return Ok(sha);
+    }
+    if let Some(sha) = git.commit {
+        return Ok(sha);
+    }
+    let id = blaze_ids::ContentId::of("blaze github ref 1", raw.as_bytes());
+    let leaf = format_owned(format_args!("ref-{id:x}"), alloc);
+    let path = make_path(leaf.as_str(), alloc)?;
+    let fs_error = |error| RemoteCheckoutError::Fs { path: owned_str(leaf.as_str(), alloc), error };
+    let invalid = |why: &str| RemoteCheckoutError::Resolve {
+        raw: owned_str(raw, alloc), why: owned_str(why, alloc),
+    };
+    if !git.refresh {
+        match dir.map_read(cx, &path) {
+            Ok(mapped) => {
+                if let Some(sha) = read_ref(id, mapped.bytes(), git.now, git.offline).map_err(invalid)? {
+                    return Ok(sha);
+                }
+            }
+            Err(error) if error.kind == FsKind::NotFound => {}
+            Err(error) => return Err(fs_error(error)),
+        }
+    }
+    if git.offline {
+        return Err(invalid("offline and no cached GitHub ref for this selector"));
+    }
+    let mut machine = RemoteResolveMachine::new(spec, alloc);
+    let RemoteEffect::HttpPost { url, headers, body, max_bytes } =
+        machine.start().map_err(|error| map_resolve_error(error, raw, raw, alloc))?
+    else {
+        return Err(invalid("expected GitHub ls-refs request"));
+    };
+    let reply = http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)?;
+    let event = match reply {
+        HttpReply::Response { status, body } => RemoteEvent::HttpResponse { status, body },
+        HttpReply::TransportError { net, detail } => {
+            let _ = machine.step(RemoteEvent::HttpError(net));
+            return Err(RemoteCheckoutError::Http { url: owned_str(url.as_str(), alloc), why: detail });
+        }
+    };
+    let RemoteEffect::CheckCas { sha } =
+        machine.step(event).map_err(|error| map_resolve_error(error, raw, url.as_str(), alloc))?
+    else {
+        return Err(invalid("expected a GitHub commit after ls-refs"));
+    };
+    publish_ref(cx, dir, id, git, sha, alloc)?;
+    Ok(sha)
+}
+
+/// Keep newer observations when ordinary requests race. An explicit refresh
+/// overrides timestamp ordering so it can repair a ref after clock rollback.
+fn publish_ref(
+    cx: &Cx, dir: &Dir<ReadWrite>, id: blaze_ids::ContentId, git: GitRequest,
+    sha: blaze_git::Oid, alloc: Alloc<'static>,
+) -> Result<(), RemoteCheckoutError> {
+    use bstd::fs::BoundedRead;
+    ensure_checkouts_root(cx, dir, alloc)?;
+    let leaf = format_owned(format_args!("ref-{id:x}"), alloc);
+    let path = make_path(leaf.as_str(), alloc)?;
+    let lock_leaf = format_owned(format_args!("ref-{id:x}.lock"), alloc);
+    let fs_error = |error| RemoteCheckoutError::Fs { path: owned_str(leaf.as_str(), alloc), error };
+    let lock = dir.lock_exclusive(cx, &make_path(lock_leaf.as_str(), alloc)?).map_err(fs_error)?;
+    let replace = match lock.read_bounded(cx, &path, 60, false, alloc).map_err(fs_error)? {
+        BoundedRead::Whole(record) if read_ref(id, record.as_slice(), git.now, true).is_ok() => {
+            let current = u64::from_le_bytes(record[..8].try_into().expect("validated ref timestamp"));
+            git.refresh || current < git.now
+        }
+        // A successful online resolution also repairs damaged records on --refresh.
+        BoundedRead::Absent | BoundedRead::Oversized | BoundedRead::Whole(_) => true,
+        BoundedRead::Grew => return Err(RemoteCheckoutError::Resolve {
+            raw: owned_str(leaf.as_str(), alloc),
+            why: owned_str("GitHub ref grew under exclusive lock", alloc),
+        }),
+    };
+    if replace {
+        lock.publish_unsynced(cx, &path, &ref_record(id, git.now, sha)).map_err(fs_error)?;
+    }
+    lock.unlock(cx).map_err(fs_error)
+}
+
 /// Resolves a remote GitHub (`github:owner/repo[@rev]`,
 /// `https://github.com/owner/repo[/tree/<ref>|/commit/<40-hex>]`) or crates.io
 /// (`crate:<name>[@version]`) specifier, ensures its immutable checkout exists under
@@ -181,12 +320,13 @@ pub(crate) fn prepare<'f>(
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
+    git: GitRequest,
     raw: &str,
     err: &Out,
     heap: &'static blaze_own::Heap,
     frame: &'f Frame,
 ) -> Result<Located<'f>, CliError> {
-    prepare_inner(cx, fs, home_var, cert_file, cert_dir, crates_index_override, raw, err, heap, frame)
+    prepare_inner(cx, fs, home_var, cert_file, cert_dir, crates_index_override, git, raw, err, heap, frame)
         .map_err(|error| CliError::RemoteCheckout(blaze_own::Box::new_in(error, heap.alloc())))
 }
 
@@ -199,6 +339,7 @@ pub(crate) fn prepare_inner<'f>(
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
+    git: GitRequest,
     raw: &str,
     err: &Out,
     heap: &'static blaze_own::Heap,
@@ -212,6 +353,7 @@ pub(crate) fn prepare_inner<'f>(
             cert_file,
             cert_dir,
             crates_index_override,
+            git.offline,
             raw,
             err,
             heap,
@@ -224,169 +366,99 @@ pub(crate) fn prepare_inner<'f>(
         raw: owned_str(raw, alloc),
         why: format_owned(format_args!("{spec_err}"), alloc),
     })?;
-    let is_floating = !matches!(spec.rev, RemoteRev::Commit(_));
-
-    // Validate and open `<home>/.blaze/remote-checkouts` before opening any network socket.
     let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
         home: None,
         why: owned_str("set HOME to use remote GitHub checkouts", alloc),
     })?;
-    let checkouts_path = make_path(REMOTE_CHECKOUTS, alloc)?;
-    let checkouts_dir = fs.home(cx, home, &checkouts_path).map_err(|home_err| {
-        RemoteCheckoutError::NoHome {
-            home: Some(owned_str(home, alloc)),
-            why: format_owned(format_args!("{home_err}"), alloc),
-        }
-    })?;
-
-    // Drive `RemoteResolveMachine` with lazy HTTPS setup: a pinned-SHA CAS hit never touches TLS
-    // or spawns the HTTP driver thread.
+    let checkouts_dir = checkout_cache(cx, fs, home, alloc)?;
     let mut http = HttpClient::new(cert_file, cert_dir, heap);
-    let mut machine = RemoteResolveMachine::new(spec, alloc);
-    let mut effect = machine.start().map_err(|resolve_err| RemoteCheckoutError::Resolve {
-        raw: owned_str(raw, alloc),
-        why: format_owned(format_args!("{resolve_err}"), alloc),
-    })?;
-
-    let mut last_url = guard(CapString::new(), alloc);
-    let mut printed_resolution = false;
-    let mut resolved = None;
-    let mut pack_source_tree: Option<std::sync::Arc<crate::source_tree::SourceTree>> = None;
-
-    for _ in 0..RESOLVE_STEPS_MOST {
-        let next_event = match effect {
-            RemoteEffect::HttpGet { url, headers, max_bytes } => {
-                last_url.0.clear();
-                with alloc = alloc { last_url.0.push_str(url.as_str()); }
-                match http.execute(HttpMethod::Get, url.as_str(), headers, &[], max_bytes, true)? {
-                    HttpReply::Response { status, body } => {
-                        RemoteEvent::HttpResponse { status, body }
-                    }
-                    HttpReply::TransportError { net, detail } => {
-                        // Feed transport error into the machine so its state transitions to Failed,
-                        // then surface the full URL + detailed error to the caller.
-                        let _ = machine.step(RemoteEvent::HttpError(net));
-                        return Err(RemoteCheckoutError::Http { url: owned_str(url.as_str(), alloc), why: detail });
-                    }
-                }
-            }
-            RemoteEffect::HttpPost { url, headers, body, max_bytes } => {
-                last_url.0.clear();
-                with alloc = alloc { last_url.0.push_str(url.as_str()); }
-                match http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)? {
-                    HttpReply::Response { status, body } => {
-                        RemoteEvent::HttpResponse { status, body }
-                    }
-                    HttpReply::TransportError { net, detail } => {
-                        let _ = machine.step(RemoteEvent::HttpError(net));
-                        return Err(RemoteCheckoutError::Http { url: owned_str(url.as_str(), alloc), why: detail });
-                    }
-                }
-            }
-            RemoteEffect::CheckCas { sha } => {
-                let hex_bytes = sha.hex();
-                let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
-                if is_floating && !printed_resolution {
-                    err.line(cx, format_args!("resolved {raw} -> {}", short_sha(sha_hex)))
-                        .map_err(|out_err| RemoteCheckoutError::Resolve {
-                            raw: owned_str(raw, alloc),
-                            why: format_owned(format_args!("writing resolution note to stderr: {out_err}"), alloc),
-                        })?;
-                    printed_resolution = true;
-                }
-                if has_complete_checkout(cx, &checkouts_dir, sha_hex, alloc)? {
-                    RemoteEvent::CasResult { hit: true }
-                } else {
-                    // Cache miss: stream shallow Git Protocol v2 PACK v2 directly into an
-                    // in-memory `SourceTree` (zero unpacked working-tree files on disk!).
-                    let tree = fetch_github_pack_v2_into_source_tree(
-                        &mut http,
-                        spec.owner,
-                        spec.repo,
-                        sha,
-                        heap,
-                    )?;
-                    pack_source_tree = Some(std::sync::Arc::new(tree));
-                    RemoteEvent::CasResult { hit: true }
-                }
-            }
-            RemoteEffect::Done { sha, tarball } => {
-                resolved = Some((sha, tarball));
-                break;
-            }
-        };
-
-        effect = machine.step(next_event).map_err(|resolve_err| {
-            map_resolve_error(resolve_err, raw, last_url.0.as_str(), alloc)
-        })?;
-    }
-
-    let Some((sha, tarball)) = resolved else {
-        return Err(RemoteCheckoutError::Resolve {
-            raw: owned_str(raw, alloc),
-            why: format_owned(
-                format_args!("resolution machine did not finish within {RESOLVE_STEPS_MOST} steps (rule 18)"),
-                alloc,
-            ),
-        });
-    };
-
+    let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc)?;
     let hex_bytes = sha.hex();
-    let sha_hex = core::str::from_utf8(&hex_bytes).unwrap_or("");
-    let checkout_rel = checkout_rel_dir(sha_hex, alloc);
-
-    if pack_source_tree.is_some() {
-        // Ensure ONLY the empty anchor directory `<home>/.blaze/remote-checkouts/<sha>` exists
-        // for `.blaze/` pointer/profile metadata — ZERO unpacked working-tree source files!
-        ensure_checkouts_root(cx, &checkouts_dir, alloc)?;
-        let leaf = make_path(sha_hex, alloc)?;
-        match checkouts_dir.make_dir(cx, &leaf, Durable::No) {
-            Ok(_dir) => {}
-            Err(err) if err.kind == FsKind::Exists => {}
-            Err(error) => {
-                return Err(RemoteCheckoutError::Fs {
-                    path: owned_str(checkout_rel.0.as_str(), alloc),
-                    error,
-                });
-            }
-        }
-    } else if let Some(archive) = tarball {
-        let download_url = if last_url.0.is_empty() {
-            blaze_fetch::github::tarball_url(spec, sha, alloc).unwrap_or_else(|_| owned_str(raw, alloc))
-        } else {
-            owned_str(last_url.0.as_str(), alloc)
-        };
-        materialize_tarball(
-            cx,
-            &checkouts_dir,
-            home,
-            sha_hex,
-            download_url.as_str(),
-            archive.as_slice(),
-            alloc,
-            frame,
-        )?;
-    }
-
+    let sha_hex = core::str::from_utf8(&hex_bytes).expect("ASCII Git object id");
+    // Never mix a legacy tarball's files or completion sentinel with PACK inputs.
+    let tree = fetch_github_pack_v2_into_source_tree(
+        cx, &checkouts_dir, &mut http, spec, sha, git.offline, heap,
+    )?;
+    let anchor = format_owned(format_args!("pack-{sha_hex}"), alloc);
+    let checkout_rel = checkout_rel_dir(anchor.as_str(), alloc);
+    ensure_dir_chain(cx, &checkouts_dir, anchor.as_str(), alloc)?;
     let mut located = open_located(cx, fs, home, checkout_rel.0.as_str(), alloc, frame)?;
-    located.source_tree = pack_source_tree;
+    located.source_tree = Some(std::sync::Arc::new(tree));
     Ok(located)
 }
 
-/// Fetches a shallow Git Protocol v2 PACK v2 stream for `commit_oid` from
+fn pack_leaf(sha: blaze_git::Oid, alloc: Alloc<'static>) -> AString<'static> {
+    format_owned(format_args!("{sha}.pack"), alloc)
+}
+
+/// Availability hint only. The actual checkout still verifies the mapped PACK against `sha`.
+fn has_cached_pack(
+    cx: &Cx,
+    dir: &Dir<ReadWrite>,
+    sha: blaze_git::Oid,
+    alloc: Alloc<'static>,
+) -> Result<bool, RemoteCheckoutError> {
+    let leaf = pack_leaf(sha, alloc);
+    let path = make_path(leaf.as_str(), alloc)?;
+    match dir.stat(cx, &path) {
+        Ok(meta) => Ok(meta.is_some_and(|m| !m.dir)),
+        Err(error) if error.kind == FsKind::NotFound => Ok(false),
+        Err(error) => Err(RemoteCheckoutError::Fs { path: leaf, error }),
+    }
+}
+
+/// Maps a previously verified PACK, or fetches a shallow PACK for `commit_oid` from
 /// `https://github.com/<owner>/<repo>.git/git-upload-pack` using [`blaze_git::wire::WireClient`]
 /// and decodes it into an in-memory [`crate::source_tree::SourceTree`] with
 /// **zero unpacked working-tree files on disk**.
 fn fetch_github_pack_v2_into_source_tree(
+    cx: &Cx,
+    checkouts_dir: &Dir<ReadWrite>,
     http: &mut HttpClient<'_>,
-    owner: &str,
-    repo: &str,
+    spec: blaze_fetch::github::RemoteSpec<'_>,
     commit_oid: blaze_git::Oid,
+    offline: bool,
     heap: &'static blaze_own::Heap,
 ) -> Result<crate::source_tree::SourceTree, RemoteCheckoutError> {
     let alloc = heap.alloc();
+    let leaf = pack_leaf(commit_oid, alloc);
+    let path = make_path(leaf.as_str(), alloc)?;
+    let fs_error = |error| RemoteCheckoutError::Fs {
+        path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{}", leaf.as_str()), alloc),
+        error,
+    };
+    let import = |bytes: &[u8], origin: &str| {
+        crate::source_tree::SourceTree::open_or_import_remote_pack(commit_oid, bytes, heap)
+            .map_err(|why| RemoteCheckoutError::Unpack {
+                sha: format_owned(format_args!("{commit_oid}"), alloc),
+                url: owned_str(origin, alloc),
+                why: owned_str(&why, alloc),
+            })
+    };
+    match checkouts_dir.map_read(cx, &path) {
+        Ok(pack) => {
+            let len = pack.bytes().len();
+            if !matches!(u64::try_from(len), Ok(n) if n <= MAX_TARBALL_BYTES) {
+                return Err(RemoteCheckoutError::Unpack {
+                    sha: format_owned(format_args!("{commit_oid}"), alloc),
+                    url: owned_str(leaf.as_str(), alloc),
+                    why: format_owned(format_args!("cached PACK exceeds {MAX_TARBALL_BYTES} bytes ({len})"), alloc),
+                });
+            }
+            return import(pack.bytes(), leaf.as_str());
+        }
+        Err(error) if error.kind == FsKind::NotFound => {
+            if offline {
+                return Err(RemoteCheckoutError::Resolve {
+                    raw: format_owned(format_args!("github:{}/{}@{commit_oid}", spec.owner, spec.repo), alloc),
+                    why: owned_str("offline and no cached PACK for this commit", alloc),
+                });
+            }
+        }
+        Err(error) => return Err(fs_error(error)),
+    }
     let upload_url = format_owned(
-        format_args!("https://github.com/{owner}/{repo}.git/git-upload-pack"),
+        format_args!("https://github.com/{}/{}.git/git-upload-pack", spec.owner, spec.repo),
         alloc,
     );
     let mut req_body = AVec::new_in(alloc);
@@ -424,31 +496,26 @@ fn fetch_github_pack_v2_into_source_tree(
             why: format_owned(format_args!("extract PACK v2 stream from sideband: {pkt_err:?}"), alloc),
         })?;
 
-    crate::source_tree::SourceTree::open_or_import_remote_pack(
-        commit_oid,
-        pack_bytes.as_slice(),
-        heap,
-    )
-    .map_err(|why| RemoteCheckoutError::Unpack {
-        sha: format_owned(format_args!("{commit_oid}"), alloc),
-        url: upload_url,
-        why: owned_str(&why, alloc),
-    })
+    // Verify the pack and requested tree before atomic publication. Concurrent writers
+    // may receive different delta encodings of the same commit. Each is independently
+    // valid, and an existing reader retains its mapping across rename.
+    let tree = import(pack_bytes.as_slice(), upload_url.as_str())?;
+    ensure_checkouts_root(cx, checkouts_dir, alloc)?;
+    checkouts_dir.publish_synced(cx, &path, Content::bytes(pack_bytes.as_slice())).map_err(fs_error)?;
+    Ok(tree)
 }
 
 /// Returns `true` only for explicit loopback plain-HTTP overrides (`http://127.0.0.1...`,
 /// `http://[::1]...`, `http://localhost...`) used in local E2E tests.
-fn is_loopback_http(url: &str) -> bool {
+pub(crate) fn is_loopback_http(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("http://") else {
         return false;
     };
     let authority = rest.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+    let local = |host: &str| host == "127.0.0.1" || host == "[::1]" || host.eq_ignore_ascii_case("localhost");
+    local(authority) || authority.rsplit_once(':').is_some_and(|(host, port)| {
+        local(host) && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    })
 }
 
 /// Resolves `crate:<name>[@version]` via the crates.io sparse index, verifies the `.crate`
@@ -462,6 +529,7 @@ fn prepare_crate_checkout<'f>(
     cert_file: Option<&str>,
     cert_dir: Option<&str>,
     crates_index_override: Option<&str>,
+    offline: bool,
     raw: &str,
     err: &Out,
     heap: &'static blaze_own::Heap,
@@ -472,6 +540,13 @@ fn prepare_crate_checkout<'f>(
         raw: owned_str(raw, alloc),
         why: format_owned(format_args!("{spec_err}"), alloc),
     })?;
+    // Even an exact version needs the sparse index checksum to identify its checkout.
+    if offline {
+        return Err(RemoteCheckoutError::Resolve {
+            raw: owned_str(raw, alloc),
+            why: owned_str("--offline forbids the registry index lookup required by crate: targets", alloc),
+        });
+    }
 
     let home = home_var.ok_or_else(|| RemoteCheckoutError::NoHome {
         home: None,
@@ -553,7 +628,7 @@ fn prepare_crate_checkout<'f>(
     })?;
     let checkout_rel = checkout_rel_dir(leaf.as_str(), alloc);
 
-    if !has_complete_checkout(cx, &checkouts_dir, leaf.as_str(), alloc)? {
+    if !has_complete_crate_checkout(cx, &checkouts_dir, leaf.as_str(), alloc)? {
         // Resolve the registry `dl` template (`config.json` when using a custom/loopback index,
         // or canonical crates.io static CDN template by default).
         let dl_template: AString<'static> = if custom_base.is_some() {
@@ -659,7 +734,7 @@ fn map_resolve_error(
 ) -> RemoteCheckoutError {
     match err {
         RemoteResolveError::HttpStatus { status: 401 }
-            if last_url.contains("info/refs?service=git-upload-pack") =>
+            if last_url.ends_with("/git-upload-pack") =>
         {
             RemoteCheckoutError::Http {
                 url: owned_str(last_url, alloc),
@@ -691,15 +766,17 @@ fn map_resolve_error(
     }
 }
 
-/// Returns `true` when `<sha_hex>/.blaze-remote-complete` exists as a regular file beneath
-/// `checkouts_dir`.
-fn has_complete_checkout(
+/// A completion marker applies exclusively to staged crates.io archives.
+fn has_complete_crate_checkout(
     cx: &Cx,
     checkouts_dir: &Dir<ReadWrite>,
-    sha_hex: &str,
+    leaf: &str,
     alloc: Alloc<'static>,
 ) -> Result<bool, RemoteCheckoutError> {
-    let sentinel_rel = format_scratch(alloc, format_args!("{sha_hex}/{COMPLETE_SENTINEL}"));
+    if !leaf.starts_with("crate-") {
+        return Ok(false);
+    }
+    let sentinel_rel = format_scratch(alloc, format_args!("{leaf}/{COMPLETE_SENTINEL}"));
     let sentinel_path = make_path(sentinel_rel.0.as_str(), alloc)?;
     match checkouts_dir.stat(cx, &sentinel_path) {
         Ok(Some(meta)) => Ok(!meta.dir),
@@ -797,11 +874,13 @@ fn materialize_tarball(
             // If another concurrent `blaze` process won the race and published `<sha_hex>`
             // (producing EEXIST/ENOTEMPTY on directory rename), discard our stage dir and use the
             // published checkout.
-            if has_complete_checkout(cx, checkouts_dir, sha_hex, alloc).unwrap_or(false) {
-                let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
+            let complete = has_complete_crate_checkout(cx, checkouts_dir, sha_hex, alloc);
+            remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0).map_err(|error| {
+                RemoteCheckoutError::Fs { path: owned_str(stage_rel.0.as_str(), alloc), error }
+            })?;
+            if complete? {
                 Ok(())
             } else {
-                let _ = remove_dir_tree(cx, checkouts_dir, &stage_leaf_path, 0);
                 Err(RemoteCheckoutError::Fs {
                     path: format_owned(format_args!("{REMOTE_CHECKOUTS}/{sha_hex}"), alloc),
                     error: rename_err,
@@ -1321,13 +1400,126 @@ impl<'a> HttpClient<'a> {
 #[cfg(test)]
 mod tests {
     use bstd::io::{Io, Limits, SimWorld};
-    use bstd::mem::{Bytes, TASK_FRAME, Tag};
+    #[cfg(feature = "fetch")]
+    use bstd::mem::Bytes;
+    use bstd::mem::{TASK_FRAME, Tag};
     use bstd::test::BUDGET;
 
     use super::*;
 
     const SHA_40: &str = "0123456789abcdef0123456789abcdef01234567";
     const TEST_HOME: &str = "/h";
+
+    #[test]
+    fn ref_ttl_expires_without_sliding_and_offline_accepts_stale() {
+        let sha = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("oid");
+        let id = blaze_ids::ContentId([1; 32]);
+        let record = ref_record(id, 1, sha);
+        assert_eq!(read_ref(id, &record, REF_TTL_NS, false), Ok(Some(sha)));
+        assert_eq!(read_ref(id, &record, REF_TTL_NS + 1, false), Ok(None));
+        assert_eq!(read_ref(id, &record, 0, false), Ok(None));
+        assert_eq!(read_ref(id, &record, u64::MAX, true), Ok(Some(sha)));
+        assert!(read_ref(id, &record[..27], u64::MAX, true).is_err());
+        assert!(read_ref(blaze_ids::ContentId([2; 32]), &record, 1, true).is_err());
+    }
+
+    #[test]
+    fn only_explicit_refresh_replaces_a_future_ref() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let dir = io.need_fs().expect("fs").root();
+        let id = blaze_ids::ContentId([1; 32]);
+        let newest = blaze_git::Oid([2; 20]);
+        let request = GitRequest { now: 1, ..GitRequest::default() };
+        let path = Path::new(&std::format!("ref-{id:x}")).expect("path");
+        publish_ref(&cx, &dir, id, GitRequest { now: 2, ..request }, newest, alloc).expect("newer response");
+        publish_ref(&cx, &dir, id, request, blaze_git::Oid([1; 20]), alloc).expect("late response");
+        let record = dir.map_read(&cx, &path).expect("record");
+        assert_eq!(read_ref(id, record.bytes(), 2, false), Ok(Some(newest)));
+        let refreshed = blaze_git::Oid([3; 20]);
+        publish_ref(&cx, &dir, id, GitRequest { refresh: true, ..request }, refreshed, alloc).expect("refresh");
+        let record = dir.map_read(&cx, &path).expect("refreshed record");
+        assert_eq!(read_ref(id, record.bytes(), 1, false), Ok(Some(refreshed)));
+    }
+
+    #[test]
+    fn offline_pack_requires_requested_commit_and_survives_atomic_replacement() {
+        use blaze_git::ObjectKind;
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = MemStore::new(alloc);
+        let blob = store.write_object(ObjectKind::Blob, b"fn main() {}").expect("blob");
+        let mut scratch = AVec::new_in(alloc);
+        let entries = [TreeBuildEntry { mode: 0o100755, name: b"main.rs", oid: blob }];
+        encode_tree(&entries, alloc, &mut scratch).expect("tree");
+        let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("root");
+        let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1, tz: "+0000" };
+        encode_commit(root, &[], author, author, "demo", &mut scratch);
+        let sha = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
+        let mut pack = AVec::new_in(alloc);
+        write_pack_from_store(&store, &[sha, root, blob], PackWriteOpts::FAST, alloc, &mut pack).expect("pack");
+
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let dir = io.need_fs().expect("fs").root();
+        let spec = parse_remote_spec("github:acme/demo").expect("spec");
+        let load = |oid| {
+            let mut http = HttpClient::new(None, None, heap);
+            fetch_github_pack_v2_into_source_tree(&cx, &dir, &mut http, spec, oid, true, heap)
+        };
+        let path = |oid| make_path(pack_leaf(oid, alloc).as_str(), alloc).expect("path");
+        assert!(!has_cached_pack(&cx, &dir, sha, alloc).expect("probe"));
+        assert!(matches!(load(sha), Err(RemoteCheckoutError::Resolve { .. })));
+        dir.publish_synced(&cx, &path(sha), Content::bytes(pack.as_slice())).expect("publish");
+        assert!(has_cached_pack(&cx, &dir, sha, alloc).expect("hit"));
+        let tree = load(sha).expect("offline hit");
+        assert_eq!(tree.base_file_count(), 1);
+        let anchor = std::format!("{REMOTE_CHECKOUTS}/pack-{sha}");
+        ensure_dir_chain(&cx, &dir, &anchor, alloc).expect("anchor");
+        let checkout = dir.subdir(&Path::new(&anchor).expect("path"));
+        assert!(checkout.own_entries(&cx).expect("virtual").is_empty());
+        let residue = Path::new(".main.rs.0123456789abcdef.123.bstd-new").expect("temporary path");
+        checkout.publish_synced(&cx, &residue, Content::bytes(b"partial")).expect("interrupted write");
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("physical inputs");
+        assert!(checkout.stat(&cx, &residue).expect("check residue").is_none());
+        let source = Path::new("main.rs").expect("path");
+        #[cfg(unix)]
+        assert_eq!(checkout.look(&cx, &source).expect("script mode").mode & 0o111, 0o111);
+        assert_eq!(checkout.map_read(&cx, &source).expect("projected").bytes(), b"fn main() {}");
+        crate::print::ensure_checkout_ignore(&cx, &checkout).expect("engine state between runs");
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("verify existing");
+        checkout.remove(&cx, &source, Durable::No).expect("simulate missing unsynced file");
+        tree.prepare_native_inputs(&cx, &checkout, cx.frame()).expect("repopulate lost input");
+        assert_eq!(checkout.map_read(&cx, &source).expect("restored").bytes(), b"fn main() {}");
+        checkout.publish_unsynced(&cx, &source, Content::bytes(b"fn evil() {}"), Unsynced::No).expect("alter");
+        assert!(matches!(tree.prepare_native_inputs(&cx, &checkout, cx.frame()), Err(CliError::Changed { .. })));
+
+        let other = blaze_git::Oid::parse_hex(SHA_40.as_bytes()).expect("other commit");
+        dir.publish_synced(&cx, &path(other), Content::bytes(pack.as_slice())).expect("wrong pack");
+        assert!(matches!(load(other), Err(RemoteCheckoutError::Unpack { .. })));
+        let reader = dir.map_read(&cx, &path(sha)).expect("first reader");
+        dir.publish_synced(&cx, &path(sha), Content::bytes(b"truncated")).expect("replace");
+        assert_eq!(reader.bytes(), pack.as_slice());
+        assert!(matches!(load(sha), Err(RemoteCheckoutError::Unpack { .. })));
+    }
+
+    #[test]
+    fn offline_crate_resolution_stops_before_home_or_registry_access() {
+        let heap = blaze_own::testing::heap();
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("sim fs");
+        let err = io.need_err().expect("sim err");
+        for raw in ["crate:demo", "crate:demo@1.2.3"] {
+            let git = GitRequest { offline: true, ..GitRequest::default() };
+            let result = prepare_inner(&cx, &fs, None, None, None, None, git, raw, &err, heap, cx.frame());
+            assert!(matches!(result, Err(RemoteCheckoutError::Resolve { why, .. }) if why.as_str().contains("--offline")));
+        }
+    }
 
     #[test]
     fn checkout_rel_dir_formats_under_remote_checkouts() {
@@ -1425,7 +1617,7 @@ mod tests {
     }
 
     #[test]
-    fn cas_hit_short_circuits_with_zero_network() {
+    fn legacy_github_sentinel_cannot_replace_verified_pack() {
         let heap = blaze_own::testing::heap();
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
@@ -1459,28 +1651,16 @@ mod tests {
             None,
             None,
             None,
+            GitRequest { offline: true, ..GitRequest::default() },
             spec_raw.as_str(),
             &err,
             heap,
             &frame,
-        )
-        .expect("pinned-SHA CAS hit must succeed without network");
-
-        assert_eq!(located.member, "");
-        assert_eq!(
-            located.at,
-            bstd::mem::format_in!(&frame, "{TEST_HOME}/{REMOTE_CHECKOUTS}/{SHA_40}").as_str()
         );
-
-        let mut read_back = Bytes::new_in(&frame, "read manifest from located root");
-        located
-            .root
-            .read_all(&cx, &Path::new("Cargo.toml").expect("Cargo.toml"), &mut read_back)
-            .expect("read Cargo.toml through located.root");
-        assert_eq!(read_back.as_slice(), manifest);
+        assert!(matches!(located, Err(RemoteCheckoutError::Resolve { .. })));
 
         // Missing HOME fails cleanly before any network activity.
-        let missing_home = prepare_inner(&cx, &fs, None, None, None, None, spec_raw.as_str(), &err, heap, &frame);
+        let missing_home = prepare_inner(&cx, &fs, None, None, None, None, GitRequest::default(), spec_raw.as_str(), &err, heap, &frame);
         assert!(matches!(missing_home, Err(RemoteCheckoutError::NoHome { home: None, .. })));
 
         // Plain HTTP spec is refused at parse time.
@@ -1491,6 +1671,7 @@ mod tests {
             None,
             None,
             None,
+            GitRequest::default(),
             "http://github.com/acme/demo",
             &err,
             heap,
@@ -1506,6 +1687,7 @@ mod tests {
             None,
             None,
             None,
+            GitRequest::default(),
             "crate:ripgrep@not-semver",
             &err,
             heap,
@@ -1515,9 +1697,9 @@ mod tests {
     }
 
     #[test]
-    fn github_401_on_info_refs_includes_helpful_repo_or_token_hint() {
+    fn github_401_on_upload_pack_includes_helpful_repo_or_token_hint() {
         let alloc = blaze_own::testing::heap().alloc();
-        let url = "https://github.com/ripgrep/ripgrep.git/info/refs?service=git-upload-pack";
+        let url = "https://github.com/ripgrep/ripgrep.git/git-upload-pack";
         let err = map_resolve_error(
             RemoteResolveError::HttpStatus { status: 401 },
             "github:ripgrep/ripgrep",
@@ -1687,6 +1869,7 @@ mod tests {
             None,
             None,
             Some(base_url.as_str()),
+            GitRequest::default(),
             "crate:mini-cli",
             &err,
             heap,
@@ -1719,6 +1902,7 @@ mod tests {
             None,
             None,
             Some(base_url.as_str()),
+            GitRequest::default(),
             "crate:mini-cli@1.2.3",
             &err,
             heap,

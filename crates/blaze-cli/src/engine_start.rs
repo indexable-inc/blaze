@@ -44,6 +44,8 @@ enum Ignore {
     SaidInRefusal,
     /// A second failure of one command, said on stderr by name, while the first is returned.
     SaidBeforeAnother,
+    /// Cache finalization can report an error, but the launched child's status belongs to the caller.
+    ChildStatusWins,
     /// A later store read of one decode failed after the first read's failure was kept.
     AfterFirstRead,
     /// The error's words are the start's refusal returned: the error borrows the start's frame
@@ -62,6 +64,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidInRefusal => "said-in-refusal: the error is written into a refusal of words by design, handed to each user of it (`ProcsByNeed::procs` to every proc-macro call, a suite's `native` to each of its tests' refusals); nothing goes on as if it had not failed",
             Ignore::SaidBeforeAnother => "said-before-another: the command already fails with another error, which is returned; this one is said on stderr by name first",
+            Ignore::ChildStatusWins => "child-status-wins: report store cleanup failures without replacing the prebuilt program's result",
             Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
             Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
             Ignore::OptionalWarmReuse => "optional-warm-reuse: probing an optional warm-reuse cache record or home .blzpgo profile failed; execution proceeds cleanly via the standard start path",
@@ -313,6 +316,18 @@ fn first_of<T, #[blaze::linear] E: fmt::Display>(cx: &Cx, err: &Out, command: &s
     first
 }
 
+/// Finish the store even when launch failed. Neither cleanup nor reporting can change the run result.
+fn finish_prebuilt<T>(cx: &Cx, err: &Out, ran: Result<Status, CliError>, cleanup: Result<T, CliError>) -> Result<Status, CliError> {
+    if let Err(why) = cleanup {
+        let told = err.line(cx, format_args!("blaze run: prebuilt store cleanup failed: {why}"));
+        bstd::error::ignored(why, Ignore::ChildStatusWins);
+        if let Err(unsaid) = told {
+            bstd::error::ignored(unsaid, Ignore::ChildStatusWins);
+        }
+    }
+    ran
+}
+
 fn requested_run_mode(env: Option<&bstd::env::Env>) -> Result<crate::fast_run::FastRunMode, CliError> {
     crate::fast_run::FastRunMode::from_env_and_flag(crate::fast_run::read_opt_inproc_env(env)?, false)
         .map_err(|err| CliError::Usage(err.summary()))
@@ -414,6 +429,19 @@ pub(crate) fn command(
     } else {
         crate::code_pool::FailurePolicy::KeepGoing
     };
+    let github = flags.dir.filter(|raw| command == Command::Run && blaze_fetch::github::is_remote_spec(raw));
+    if github.is_some() {
+        // Release attestations identify the package and binary, but carry no manifest path.
+        if flags.manifest_path.is_some()
+            && flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt
+        {
+            return Err(CliError::Usage("GitHub --require-attested cannot verify --manifest-path"));
+        }
+        if packages.len() > 1 {
+            return Err(CliError::Usage("a GitHub run selects one package"));
+        }
+        flags.quiet |= !flags.verbose;
+    }
     if !flags.quiet {
         match command {
             Command::Run => crate::print_blaze_version(cx, err)?,
@@ -518,7 +546,6 @@ pub(crate) fn command(
     let prebuilt_home_root = crate::store::HomeRoot::from_env(env)?;
     let mut configured_peers: blaze_own::Vec<crate::prebuilt_run::ConfiguredSwarmPeer, &bstd::mem::Frame> =
         blaze_own::Vec::new_in(cx.frame());
-    let mut prebuilt_resolved_early = false;
     // How `blaze run` draws a refused or missing prebuilt on stderr (prebuilt_run.rs `render_unattested`).
     let prebuilt_caps = crate::print::report_caps(env, err, flags.color)?;
     if command == Command::Run {
@@ -568,16 +595,32 @@ pub(crate) fn command(
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
             let peers = if flags.offline { &[] } else { configured_peers.as_slice() };
             let ran = crate::prebuilt_run::execute_bzex01(
-                cx, fs, env, host, user_home, &flags, source, peers, &mut transport, &lent,
+                cx, fs, env, host, err, user_home, &flags, source, peers, &mut transport, &lent,
                 cx.frame(),
             );
             let cleanup = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err);
-            return match ran {
-                Ok(status) => cleanup.map(|_| status),
-                Err(why) => Err(first_of(cx, err, "run", why, cleanup)),
-            };
+            return finish_prebuilt(cx, err, ran, cleanup);
         }
-        if !from_source && flags.dir.is_some_and(blaze_fetch::github::is_remote_spec) {
+        if let Some(raw) = github && !from_source && flags.manifest_path.is_none() {
+            let home = prebuilt_home.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let git = crate::remote_checkout::GitRequest {
+                commit: None,
+                offline: flags.offline,
+                refresh: flags.refresh_github,
+                now: clock.wall().as_ns(),
+            };
+            let certs = (crate::env_var(env, "SSL_CERT_FILE")?, crate::env_var(env, "SSL_CERT_DIR")?);
+            let (commit, cached_source) = crate::remote_checkout::resolve_run(
+                cx, fs, home, raw, git, certs, heap,
+            ).map_err(|why| CliError::RemoteCheckout(blaze_own::Box::new_in(why, heap.alloc())))?;
+            flags.github_commit = Some(commit);
+            let hex = commit.hex();
+            let resolved = Some(core::str::from_utf8(&hex).expect("ASCII Git object id"));
+            // Prefer a local verified envelope, then the already-fetched immutable source.
+            // Explicit mirrors and mandatory attestation still require a live probe on miss.
+            let local_only = flags.offline || (cached_source && !flags.refresh_github
+                && flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::PreferPrebuilt
+                && prebuilt_origin.is_none() && ix_registry_url.is_none());
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
             let early_store = if let Some(home_root) = prebuilt_home_root {
                 let home = crate::store::Home::of(cx, fs, Some(home_root))?;
@@ -596,12 +639,13 @@ pub(crate) fn command(
                         cx,
                         err,
                         flags.dir,
-                        None,
+                        resolved,
                         flags.select.package,
                         flags.select.bin,
                         flags.prebuilt_policy,
                         flags.quiet,
-                        flags.offline,
+                        local_only,
+                        flags.refresh_github,
                         net,
                         prebuilt_origin,
                         ix_registry_url,
@@ -615,12 +659,13 @@ pub(crate) fn command(
                     cx,
                     err,
                     flags.dir,
-                    None,
+                    resolved,
                     flags.select.package,
                     flags.select.bin,
                     flags.prebuilt_policy,
                     flags.quiet,
-                    flags.offline,
+                    local_only,
+                    flags.refresh_github,
                     net,
                     prebuilt_origin,
                     ix_registry_url,
@@ -642,7 +687,7 @@ pub(crate) fn command(
                         ));
                     };
                     let mut chunk_store = crate::prebuilt_run::LocalCasChunkStore::new(&lent);
-                    let (status, _report) = crate::prebuilt_run::execute_verified_prebuilt(
+                    let ran = crate::prebuilt_run::execute_verified_prebuilt(
                         cx,
                         fs,
                         env,
@@ -653,18 +698,18 @@ pub(crate) fn command(
                         source,
                         &artifact,
                         &plan,
-                        configured_peers.as_slice(),
+                        if flags.offline { &[] } else { configured_peers.as_slice() },
                         &mut transport,
                         &mut chunk_store,
                         cx.frame(),
-                    )?;
-                    let _ = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err)?;
-                    return Ok(status);
+                    ).map(|(status, _report)| status);
+                    let cleanup = crate::store::after_answer_printed(cx, lent, &home, flags.stats, clock, err);
+                    return finish_prebuilt(cx, err, ran, cleanup);
                 }
-                crate::prebuilt_run::LivePrebuiltDecision::CompileFromSource { .. } => {
-                    prebuilt_resolved_early = true;
+                crate::prebuilt_run::LivePrebuiltDecision::CompileFromSource { .. } => {}
+                crate::prebuilt_run::LivePrebuiltDecision::LocalWorkspace => {
+                    return Err(CliError::Usage("GitHub run lost its resolved commit"));
                 }
-                crate::prebuilt_run::LivePrebuiltDecision::LocalWorkspace => {}
             }
             if let Some((home, lent)) = early_store {
                 let _ = crate::store::after_answer_printed(cx, lent, &home, false, clock, err)?;
@@ -714,70 +759,11 @@ pub(crate) fn command(
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
-                Command::Run => {
-                    let mut prebuilt_status: Option<Status> = None;
-                    if standing.is_remote && !from_source && !prebuilt_resolved_early {
-                        let resolved_sha = standing
-                            .place
-                            .served
-                            .root_text()
-                            .and_then(crate::prebuilt_run::extract_commit_sha_from_checkout_path);
-                        let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
-                        let mut chunk_store = crate::prebuilt_run::LocalCasChunkStore::new(standing.lent);
-                        match crate::prebuilt_run::resolve_for_run(
-                            cx,
-                            err,
-                            flags.dir,
-                            resolved_sha,
-                            flags.select.package,
-                            flags.select.bin,
-                            flags.prebuilt_policy,
-                            flags.quiet,
-                            flags.offline,
-                            net,
-                            prebuilt_origin,
-                            ix_registry_url,
-                            &mut transport,
-                            Some(&mut chunk_store),
-                            frame,
-                            prebuilt_caps,
-                        )? {
-                            crate::prebuilt_run::LivePrebuiltDecision::RunVerifiedPrebuilt {
-                                source,
-                                artifact,
-                                plan,
-                            } => {
-                                watch.see(blaze_screen::Step::Started);
-                                let (status, _report) = crate::prebuilt_run::execute_verified_prebuilt(
-                                    cx,
-                                    fs,
-                                    env,
-                                    host,
-                                    err,
-                                    prebuilt_home,
-                                    &flags,
-                                    source,
-                                    &artifact,
-                                    &plan,
-                                    configured_peers.as_slice(),
-                                    &mut transport,
-                                    &mut chunk_store,
-                                    frame,
-                                )?;
-                                prebuilt_status = Some(status);
-                            }
-                            crate::prebuilt_run::LivePrebuiltDecision::LocalWorkspace
-                            | crate::prebuilt_run::LivePrebuiltDecision::CompileFromSource { .. } => {}
-                        }
-                    }
-                    match prebuilt_status {
-                        Some(status) => Ok(status),
-                        None => match standing.picked {
-                            Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
-                            None => run_package::pick(cx, root, select, frame).and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
-                        },
-                    }
-                }
+                Command::Run => match standing.picked {
+                    Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
+                    None => run_package::pick(cx, root, select, frame)
+                        .and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
+                },
                 Command::Test => {
                     let resolved_pkgs = match standing.test_packages {
                         Some(packages) => Ok(packages.to_vec()),
@@ -801,9 +787,11 @@ pub(crate) fn command(
                 }
                 Command::Check => Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
             };
-            // A profile that cannot be written fails the command; the run's own error, when it
-            // failed too, is said by name first (a `?` here dropped it).
-            if let Err(why) = write_start_profile(cx, root, phases, frame) {
+            // The GitHub anchor is private cache metadata. Skip writing timing text there
+            // on ordinary runs. JIT records and the warm launch image are kept independently.
+            if (github.is_none() || flags.stats || flags.verbose)
+                && let Err(why) = write_start_profile(cx, root, phases, frame)
+            {
                 let said_as = if command == Command::Run { "run" } else { "test" };
                 return Err(first_of(cx, err, said_as, why, started));
             }
@@ -2821,10 +2809,12 @@ fn run_program_with(
     // `native_image_for_cached` (`Max`, never `Sum`, Rule 100).
     let (native_res, prefetch) = if cx.workers() > 1 {
         let scope = cx.scope();
+        let tree = crate::source_tree::active_source_tree();
         let prefetch_handle = scope.may_overlap(
             "run: prefetch manifest and pgo",
             2 << 20,
             move |wcx: &Cx| -> Result<RunStartupPrefetch, core::convert::Infallible> {
+                let _tree = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
                 Ok(prefetch_run_startup(wcx, root, root_manifest, launch_fs, home_dir, pgo_shape, pgo_profile, heap, wcx.frame()))
             },
         );
@@ -2871,6 +2861,9 @@ fn run_program_with(
         overrides.pgo_shape = Some(pgo_shape);
     }
     overrides.is_remote = standing.is_remote;
+    if standing.is_remote && overrides.arg0.is_none() {
+        overrides.arg0 = Some(picked.bin);
+    }
     if overrides.workspace_root.is_none() {
         overrides.workspace_root = standing.place.served.root_text();
     }
@@ -3301,7 +3294,7 @@ pub(crate) fn profile_settings(
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
     let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
-    root.read_all(cx, &bstd::path::Path::new(root_manifest)?, &mut bytes)?;
+    crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
     parse_profile_settings(text, root_manifest, profile, frame)
 }
@@ -3388,9 +3381,11 @@ struct TestStartupPrefetch {
     tools_digest: [u8; 32],
 }
 
+#[expect(clippy::too_many_arguments, reason = "the worker needs the command's remote origin and root manifest")]
 fn prefetch_test_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
+    is_remote: bool,
     root_manifest: &str,
     launch: &program::Launch<'_>,
     tools: &[Tool; KINDS],
@@ -3399,7 +3394,7 @@ fn prefetch_test_startup(
 ) -> TestStartupPrefetch {
     let profile_settings = dev_profile_settings(cx, root, root_manifest, frame).map_err(StartupPrefetchError::from_cli);
     let erased = blaze_own::Erased::new(frame);
-    let grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, launch, erased.handle())
+    let grants_wire = crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, erased.handle())
         .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
         .map_err(StartupPrefetchError::from_cli);
     let tools_digest = crate::test_cache::tools_digest(tools);
@@ -3454,13 +3449,16 @@ pub(crate) fn run_tests_status(
     // `Sum`, Rule 100). Results are only consumed when `!args.list`, preserving identical error
     // behavior for `--list`.
     let tools_copy = standing.tools;
+    let is_remote = standing.is_remote;
     let (inventory_res, test_prefetch) = if cx.workers() > 1 {
         let scope = cx.scope();
+        let tree = crate::source_tree::active_source_tree();
         let prefetch_handle = scope.may_overlap(
             "test: prefetch manifest, grants, tools digest",
             2 << 20,
             move |wcx: &Cx| -> Result<TestStartupPrefetch, core::convert::Infallible> {
-                Ok(prefetch_test_startup(wcx, root, root_manifest, launch, &tools_copy, heap, wcx.frame()))
+                let _tree = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
+                Ok(prefetch_test_startup(wcx, root, is_remote, root_manifest, launch, &tools_copy, heap, wcx.frame()))
             },
         );
         let inventory_res = (|| -> Result<_, CliError> {
@@ -3594,10 +3592,10 @@ pub(crate) fn run_tests_status(
         let test_grants_wire = match prefetched_grants {
             Some(Ok(v)) => v,
             Some(Err(err)) => err.into_cli_or(|| {
-                crate::program::encode_launch_grants_wire_for(cx, root, launch, alloc)
+                crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, alloc)
                     .map(|opt| opt.map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())))
             })?,
-            None => crate::program::encode_launch_grants_wire_for(cx, root, launch, alloc)?
+            None => crate::program::encode_launch_grants_wire_for(cx, root, is_remote, launch, alloc)?
                 .map(|wire| blaze_own::String::from_str_in(wire.as_str(), heap.shared())),
         };
         let tools_digest = prefetched_tools_digest.unwrap_or_else(|| crate::test_cache::tools_digest(&standing.tools));
@@ -3953,6 +3951,19 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(bin, whole);
         assert_ne!(bin, a);
+    }
+
+    #[test]
+    fn prebuilt_cleanup_failure_preserves_child_exit_code() {
+        use bstd::io::{Io, Limits, SimWorld};
+        let io = Io::simulated(SimWorld::new(712, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+        let err = io.need_err().expect("stderr");
+        for code in [0, 1, 2, 255] {
+            let cleanup = Err::<(), _>(crate::CliError::Text { what: "store commit failed" });
+            let status = super::finish_prebuilt(&cx, &err, Ok(super::Status(code)), cleanup).expect("child status");
+            assert_eq!(status.0, code);
+        }
     }
 
     #[test]
@@ -4320,6 +4331,20 @@ mod tests {
             Io::simulated(world).need_args().expect("args")
         };
 
+        let implicit = args_of(&["blaze", "run", "github:BurntSushi/ripgrep"]);
+        let parsed = crate::flags_in(&implicit, &frame).expect("manifest-selected GitHub target");
+        assert_eq!((parsed.select.package, parsed.select.bin), (None, None));
+        let remote = args_of(&[
+            "blaze", "run", "--refresh", "--bin", "rg", "github:BurntSushi/ripgrep",
+            "--", "ends up underfull", "--offline", "--", "",
+        ]);
+        let parsed = crate::flags_in(&remote, &frame).expect("GitHub selector");
+        assert_eq!(parsed.select.bin, Some("rg"));
+        assert!(parsed.refresh_github && !parsed.offline);
+        assert_eq!(parsed.program.as_slice(), &["ends up underfull", "--offline", "--", ""]);
+        let conflict = args_of(&["blaze", "run", "--refresh", "--offline", "github:owner/repo"]);
+        assert!(crate::flags_in(&conflict, &frame).is_err());
+
         let a_short = args_of(&["blaze", "run", "-q", "-p", "scripts", "--bin", "rules"]);
         let quiet_short = crate::flags_in(&a_short, &frame).expect("short -q");
         assert!(quiet_short.quiet);
@@ -4571,7 +4596,10 @@ mod tests {
             args: &[],
         };
 
-        let test_pref = super::prefetch_test_startup(&cx, &root, root_manifest, &launch, &tools, heap, &frame);
+        let test_pref = super::prefetch_test_startup(&cx, &root, false, root_manifest, &launch, &tools, heap, &frame);
+        assert!(matches!(test_pref.grants_wire, Ok(None)));
+        let remote = super::prefetch_test_startup(&cx, &root, true, root_manifest, &launch, &tools, heap, &frame);
+        assert!(matches!(remote.grants_wire, Ok(Some(wire)) if wire.as_str() == "1:"));
         let run_pref = super::prefetch_run_startup(&cx, &root, root_manifest, &fs, None, shape, None, heap, &frame);
         let rel_pref = super::release_profile_settings(&cx, &root, root_manifest, &frame);
 

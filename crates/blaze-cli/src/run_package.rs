@@ -1301,7 +1301,7 @@ fn read_above_or_here(
 
 /// Joins relative `rel` onto normalized ceiling-relative directory `base`. Returns `None` if `rel`
 /// is absolute or climbs above the ceiling (security boundary).
-fn join_within_ceiling<'f>(base: &str, rel: &str, frame: &'f Frame) -> Option<&'f str> {
+pub(crate) fn join_within_ceiling<'f>(base: &str, rel: &str, frame: &'f Frame) -> Option<&'f str> {
     if rel.starts_with('/') || rel.starts_with('\\') {
         return None;
     }
@@ -1798,7 +1798,7 @@ fn above(cx: &Cx, fs: &Fs, package: &str, want: Want, frame: &Frame) -> Result<O
 /// cargo's `is_excluded` (layout.rs `excluded`) for a root above the start folder: `path` (the
 /// package's folder from the root) is under an `exclude` entry and under no `members` entry,
 /// each read as a path, not a glob.
-fn left_out(workspace: &blaze_toml::Item<'_, '_, '_>, path: &str) -> bool {
+pub(crate) fn left_out(workspace: &blaze_toml::Item<'_, '_, '_>, path: &str) -> bool {
     let under = |key: &str| workspace.get(key).is_some_and(|list| list.children().any(|entry| entry.as_str().is_some_and(|entry| beneath(path, entry))));
     under("exclude") && !under("members")
 }
@@ -1884,9 +1884,9 @@ pub(crate) fn fast_test_selection<'f>(cx: &Cx, root: &Dir<ReadWrite>, select: Se
     }
     let cx = cx.span("blaze test: root manifest fast selection");
     let mut bytes = Bytes::new_in(frame, "the root manifest");
-    match root.read_all(&cx, &Path::new(MANIFEST)?, &mut bytes) {
+    match crate::sweep::read_checkout_file(&cx, root, MANIFEST, &mut bytes) {
         Ok(_) => {}
-        Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => {
+        Err(crate::work::Unread::Fs(error)) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => {
             return Ok(FastTestSelection::NeedsMembers);
         }
         Err(error) => return Err(error.into()),
@@ -2485,7 +2485,13 @@ fn load_or_build_workspace<'f>(
     needs_defaults: bool,
     frame: &'f Frame,
 ) -> Result<WorkspaceSnapshot<'f>, CliError> {
-    let clock = root.world().clock();
+    // A PACK checkout's disk anchor only holds metadata. Its file stamps cannot
+    // validate a BPI1 selection against the active in-memory manifests.
+    let clock = if crate::source_tree::active_source_tree().is_some_and(|tree| !tree.has_disk_backing()) {
+        None
+    } else {
+        root.world().clock()
+    };
     if let Some(clock) = &clock {
         let stamps = FromMeta::now(clock);
         if let Some(hit) = try_load_workspace_index(cx, root, start, &stamps, needs_defaults, frame)? {
@@ -2501,7 +2507,8 @@ fn load_or_build_workspace<'f>(
         root_listed: false,
         root_listing_id: [0u8; 32],
     };
-    let snapshot = with_layout_inner(cx, root, start, Some(&mut recorded), frame, |units, root_text| {
+    let guards = stamps.as_ref().map(|_| &mut recorded);
+    let snapshot = with_layout_inner(cx, root, start, guards, frame, |units, root_text| {
         let raw_members = units.members.as_slice();
         let mut members: Vec<IndexedMember<'f>, &'f Frame> = Vec::with_capacity_in(raw_members.len(), frame);
         for member in raw_members.iter() {
@@ -2585,9 +2592,10 @@ fn with_layout_inner<'f, T>(
             match need {
                 Need::Manifest(path) => {
                     let mut bytes = Bytes::new_in(frame, "a manifest");
-                    let text = match root.read_all(cx, &Path::new(path.as_str())?, &mut bytes) {
+                    let manifest = Path::new(path.as_str())?;
+                    let text = match crate::sweep::read_checkout_file(cx, root, manifest.as_str(), &mut bytes) {
                         Ok(_) => Some(kept(core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "a manifest is not UTF-8" })?, frame)?),
-                        Err(error) if error.kind == bstd::fs::FsKind::NotFound => None,
+                        Err(crate::work::Unread::Fs(error)) if error.kind == bstd::fs::FsKind::NotFound => None,
                         Err(error) => return Err(error.into()),
                     };
                     if let Some(rec) = recorded.as_deref_mut() {
@@ -2691,6 +2699,23 @@ mod tests {
 
     fn package(name: &str) -> std::string::String {
         std::format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n")
+    }
+
+    #[test]
+    fn remote_pick_reads_virtual_manifest_and_bin_without_disk_index() {
+        checkout(&[], |cx, root| {
+            let tree = std::sync::Arc::new(crate::source_tree::SourceTree::new_virtual(blaze_own::testing::heap()));
+            let manifest = package("ripgrep") + "\n[[bin]]\nname = \"rg\"\npath = \"crates/core/main.rs\"\n";
+            tree.apply_workspace_edit(MANIFEST, manifest.as_bytes(), None).expect("manifest");
+            tree.apply_workspace_edit("crates/core/main.rs", b"fn main() {}", None).expect("binary");
+            let _guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(tree.clone()));
+            for bin in [None, Some("rg")] {
+                let program = pick(cx, root, Select { bin, ..Select::NONE }, cx.frame()).expect("virtual pick");
+                assert_eq!((program.package, program.bin, program.root), ("ripgrep", "rg", "crates/core/main.rs"));
+            }
+            assert_eq!(tree.stats_snapshot().disk_fallbacks, 0);
+            assert!(root.stat(cx, &pkg_index_path("", cx.frame()).expect("path")).expect("stat").is_none());
+        });
     }
 
     fn strings(items: &[&str]) -> Owneds {

@@ -2736,7 +2736,7 @@ fn make_world<'f>(
     let mut placements = std::vec::Vec::new_in(Global);
     let script_scratch = Frame::new(bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?;
     let mut io_scratch = Frame::new(bstd::mem::Tag::Other).map_err(|_| NamesError::Frame)?;
-    let mut pkg_files_cache: blaze_own::Vec<Option<Option<&str>>, &Frame> =
+    let mut pkg_files_cache: blaze_own::Vec<Option<&str>, &Frame> =
         blaze_own::Vec::with_capacity_in(lock.packages.len(), &script_scratch);
     for _ in 0..lock.packages.len() {
         pkg_files_cache.push(None);
@@ -2762,7 +2762,9 @@ fn make_world<'f>(
             let files = paths
                 .iter()
                 .find(|p| p.id == script.package)
-                .and_then(|p| crate::macro_files::script_files_digest_in_dir(&span_cx, &reader.root, p.dir, script.root.as_str(), frame, &io_scratch));
+                .map(|p| crate::macro_files::script_files_digest_in_dir(&span_cx, &reader.root, p.dir, script.root.as_str(), frame, &io_scratch))
+                .transpose()
+                .map_err(|error| NamesError::World(std::format!("reading build script files of {}: {error}", script.name.as_str())))?;
             io_scratch.reset();
             let deps = blaze_proc_macro::script_unit::script_deps_digest_with(
                 graph,
@@ -2770,19 +2772,21 @@ fn make_world<'f>(
                 lock,
                 script_id,
                 |dep_pkg| {
-                    let slot = pkg_files_cache.get_mut(dep_pkg.index())?;
-                    *slot.get_or_insert_with(|| {
-                        let digest = members
-                            .iter()
-                            .find(|p| p.id == dep_pkg)
-                            .and_then(|p| crate::macro_files::package_files_digest_in_dir(&span_cx, &reader.root, p.dir, &script_scratch, &io_scratch));
-                        io_scratch.reset();
-                        digest
-                    })
+                    let slot = pkg_files_cache.get_mut(dep_pkg.index())
+                        .ok_or(CliError::Text { what: "build dependency outside the lock" })?;
+                    if let Some(hex) = *slot {
+                        return Ok(hex);
+                    }
+                    let member = members.iter().find(|p| p.id == dep_pkg)
+                        .ok_or(CliError::Text { what: "no checkout directory for path build dependency" })?;
+                    let digest = crate::macro_files::package_files_digest_in_dir(&span_cx, &reader.root, member.dir, &script_scratch, &io_scratch)?;
+                    io_scratch.reset();
+                    *slot = Some(digest);
+                    Ok::<_, CliError>(digest)
                 },
                 &script_scratch,
             )
-            .map_err(|_| NamesError::Frame)?
+            .map_err(|error| NamesError::World(std::format!("build dependencies of {}: {error}", script.name.as_str())))?
             .map(|hex| &*frame.alloc_str(hex.as_str()));
             // The subject is the graph's facts alone (it is in the crate list, under the graph's
             // key); `files` and `deps` are the lookup's own, keyed by its source (rule 21,

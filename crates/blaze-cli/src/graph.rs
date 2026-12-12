@@ -7,8 +7,8 @@
 //! - **Each entry** replays the resolution from the roots over the records of the `Fetch` jobs it
 //!   was handed, MAPPED and read in place: a manifest is read before its dependencies are known,
 //!   so the reach is fetched level by level, and a lock entry nothing reaches is never fetched
-//!   nor reported. A level's asks are wanted of the fetch machine at once
-//!   ([`Lockfile::want_ahead`]), so their fetches overlap.
+//!   nor reported. After parallel local verification, engine_units queues the level's remaining
+//!   asks at once ([`Lockfile::want_ahead`]), so their fetches overlap.
 //! - **A blaze-edition member's** `bstd` (or `blaze-std`) line is dropped here: the toolchain
 //!   gives it (`blaze_unit_graph::implicit`), with `std`, `core` and `alloc`; none is fetched.
 //! - **A `Fetch` that failed** this command leaves no graph record (an incomplete graph must never
@@ -1075,7 +1075,6 @@ pub(crate) fn run_session<'s, 'f: 's, 'b>(
     }
     match entry {
         Ok(SessionEntry::Need(subjects)) => {
-            lockfile.want_ahead(&subjects, env);
             let mut wants = Vec::with_capacity_in(subjects.len(), held);
             for subject in subjects.iter() {
                 let fetch = Name::new(Kind::Fetch, *subject);

@@ -2191,20 +2191,25 @@ mod tests {
     use core::sync::atomic::{AtomicBool, Ordering};
     use core::time::Duration;
 
-    use blaze_drive::fetch_task;
-    use blaze_fetch::pack::PackView;
-    use blaze_fetch::plan::Unit;
-    use blaze_own::{Alloc, String as OwnString};
-    use blaze_tar::{Make, Writer};
-    use blaze_text::Writes as _;
+    use blaze_own::Alloc;
     use bstd::fs::{Content, Durable};
     use bstd::io::Io;
-    use bstd::mem::{Bytes, TASK_FRAME};
+    use bstd::mem::TASK_FRAME;
 
     use super::*;
-    use crate::fetch::{FetchEnv, LanPeerConfig, Lockfile};
-    use crate::work::Did;
+    use crate::fetch::LanPeerConfig;
+    #[cfg(feature = "fetch")]
+    use {
+        blaze_drive::fetch_task,
+        blaze_fetch::{pack::PackView, plan::Unit},
+        blaze_own::String as OwnString,
+        blaze_tar::{Make, Writer},
+        blaze_text::Writes as _,
+        crate::fetch::{FetchEnv, Lockfile},
+        crate::work::Did,
+    };
 
+    #[cfg(feature = "fetch")]
     fn make_crate_bytes(name: &str, version: &str, lib_rs: &[u8]) -> OwnVec<u8, Alloc<'static>> {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tar = OwnVec::new_in(alloc);
@@ -2229,6 +2234,7 @@ mod tests {
         gz
     }
 
+    #[cfg(feature = "fetch")]
     fn lock_for_crate(name: &str, version: &str, digest: &[u8; 32]) -> OwnString<Alloc<'static>> {
         let mut s = OwnString::new_in(blaze_own::testing::heap().alloc());
         s.str("version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n \"")
@@ -2244,6 +2250,7 @@ mod tests {
     }
 
     /// Outcome of a loopback peer fetch test (flattened so `Did<'f>` doesn't escape the frame).
+    #[cfg(feature = "fetch")]
     enum LoopbackDid {
         DoneClean,
         DoneWithFindings,
@@ -2252,6 +2259,7 @@ mod tests {
 
     /// Runs a real loopback `blaze peer` server on a bstd worker thread and drives
     /// `crate::fetch::run` from the parent thread against it (zero `std::fs` / `std::thread`).
+    #[cfg(feature = "fetch")]
     fn run_loopback_case(
         label: &str,
         crate_name: &str,
@@ -2366,7 +2374,8 @@ mod tests {
                 linux_sysroot: Ok(None),
                 exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
                 lan_peer: LanPeerConfig { enabled: true, udp_port, unicast_target: Some(udp_addr) },
-                shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
+                // This test deliberately uses real UDP discovery and an HTTP peer.
+                shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Online,
                 target: crate::graph::TargetTriple::host().unwrap_or(crate::graph::TargetTriple::Aarch64AppleDarwin),
                 target_given: false,
                 target_sysroot_env: None,
@@ -2375,8 +2384,11 @@ mod tests {
 
             let did = crate::fetch::run(cx, &mut lockfile, &env, task_name, cx.frame()).expect("fetch run");
             stop.store(true, Ordering::Relaxed);
-            let _ = peer_task.join(cx);
-            let _ = scope.join(cx);
+            let peer_result = lockfile.peer_result(udp_addr.ip());
+            drop(lockfile); // Release the HTTP client before waiting for the peer's keep-alive connection.
+            peer_task.join(cx).expect("the peer server ends without a failure");
+            scope.join(cx).expect("the test's scope");
+            assert_eq!(peer_result, (u64::from(!corrupt), corrupt));
             let outcome = match did {
                 Did::Done(record) if record.findings.is_empty() => LoopbackDid::DoneClean,
                 Did::Done(_) => LoopbackDid::DoneWithFindings,
@@ -2430,6 +2442,7 @@ mod tests {
     /// - A client with an empty sources store and empty local cargo cache fetches `lan_demo`
     ///   through `crate::fetch::run`, receiving the verified `.crate` from the loopback peer,
     ///   verifying SHA-256, and writing a valid `BLZFPK03` record into `<HOME>/.blaze/sources`.
+    #[cfg(feature = "fetch")]
     #[test]
     fn loopback_peer_serves_verified_crate_to_client_fetch() {
         let lib = b"pub fn from_lan() -> u32 { 7 }\n";
@@ -2448,6 +2461,7 @@ mod tests {
     /// - A corrupted loopback peer flips a byte of the `.crate` before serving it.
     /// - The client's SHA-256 verification catches the corruption, bans the peer, NEVER writes
     ///   corrupted bytes into `<HOME>/.blaze/sources`, and falls through cleanly.
+    #[cfg(feature = "fetch")]
     #[test]
     fn corrupted_loopback_peer_is_rejected_and_never_stored() {
         let name = "blaze_nonexistent_corrupt_peer_test_crate_99999";
