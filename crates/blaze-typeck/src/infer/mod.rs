@@ -641,7 +641,14 @@ impl<W: World> crate::instance::Asked<'_, '_, '_, W> {
         &mut self, cx: &mut InferCtxIn<'_, '_>, owner: ItemKey, ordinal: u32, args: TyList, depth: u32,
     ) -> Result<Ty, Stop> {
         let q = crate::world::Question::Coroutine(owner, ordinal);
-        let facts = self.reads.coroutine(owner, ordinal)?
+        // Instance selection can use a coroutine's nominal identity and output
+        // before flow has determined the saved locals. Leave its witness open:
+        // a structural auto-trait obligation must then remain ambiguous. Body
+        // analysis still requires an exact witness for this import.
+        let facts = match cx.mode {
+            TypingMode::PostAnalysis => self.reads.coroutine_record(owner, ordinal)?,
+            TypingMode::Analysis | TypingMode::Coherence => self.reads.coroutine(owner, ordinal)?,
+        }
             .ok_or(CheckError::Malformed(crate::error::Malformed::NoRecord(q)))?;
         let mut subst = Vec::with_capacity_in(cx.list_len(args) as usize, cx.alloc());
         for i in 0..cx.list_len(args) {
@@ -656,7 +663,10 @@ impl<W: World> crate::instance::Asked<'_, '_, '_, W> {
             })
         };
         let output = import_field(facts.output)?;
-        let interior = import_field(facts.interior)?;
+        let interior = match facts.is {
+            crate::InteriorIs::Exact => import_field(facts.interior)?,
+            crate::InteriorIs::Superset => cx.fresh(VarKind::Ty)?,
+        };
         Ok(cx.imported_coroutine(owner, ordinal, args, output, interior)?)
     }
 }

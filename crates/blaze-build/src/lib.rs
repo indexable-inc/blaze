@@ -1037,7 +1037,27 @@ pub struct Built<A: Allocator> {
     pub copy_insts: u64,
 }
 
+fn copy_rows_in<T: Copy, A: Allocator>(rows: &[T], alloc: A) -> Vec<T, A> {
+    let mut copy = Vec::with_capacity_in(rows.len(), alloc);
+    copy.extend_from_slice(rows);
+    copy
+}
+
 impl<A: Allocator> Built<A> {
+    /// Keep only the verified function and its directories in the program
+    /// arena. Instance arguments still refer to the program's ground table.
+    pub fn copy_in<B: Allocator + Copy>(&self, alloc: B) -> Built<B> {
+        Built {
+            func: self.func.verified().to_verified_in(alloc),
+            refs: copy_rows_in(&self.refs, alloc),
+            statics: copy_rows_in(&self.statics, alloc),
+            thread_locals: copy_rows_in(&self.thread_locals, alloc),
+            vtables: copy_rows_in(&self.vtables, alloc),
+            traps: copy_rows_in(&self.traps, alloc),
+            copy_insts: self.copy_insts,
+        }
+    }
+
     /// Deterministic 128-bit ABI signature fingerprint of this compiled function, independent of
     /// its body instructions, stack slots, spans, and non-ABI optimization hints.
     pub fn fn_sig_hash(&self) -> Result<hot_sig::FnSigHash, hot_sig::HotSigError> {
