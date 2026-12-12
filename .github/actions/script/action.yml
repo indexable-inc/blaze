@@ -61,7 +61,7 @@ runs:
         "$GITHUB_ACTION_PATH/check.sh" "$dir" "$key" "$SCRIPT_JOB"
         echo "BLAZE_SCRIPTS=$dir" >> "$GITHUB_ENV"
     - name: save incremental blaze store for scripts
-      if: inputs.setup-blaze == 'true' && inputs.save-store == 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow != 'release' && inputs.setup-blaze == 'true' && inputs.save-store == 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

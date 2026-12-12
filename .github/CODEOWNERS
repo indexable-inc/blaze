@@ -13,6 +13,9 @@
 /lean/ @andrewgazelka
 /.github/workflows/ @andrewgazelka
 /.github/actions/ @andrewgazelka
+/.github/scripts/ @andrewgazelka
+/.github/SECURITY.md @andrewgazelka
+/.github/blaze-cli-version @andrewgazelka
 /.github/CODEOWNERS @andrewgazelka
 
 # -----------------------------------------------------------------------------

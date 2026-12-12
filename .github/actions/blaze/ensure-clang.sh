@@ -1,10 +1,5 @@
 #!/usr/bin/env bash
-# ensure-clang.sh: streams, hashes, and unpacks the pinned clang-23 shelf from pins/clang.json
-# for Linux ARM64, Linux X64, or macOS ARM64 into $BLAZE_HOME/toolchain/clang/<sha256>.
-# Overlaps network download, SHA-256 hashing (via FIFO + tee), and xz decompression into
-# $TMP_STAGE with zero 1.8 GB archive written to disk, then verifies the exact pinned SHA-256
-# digest BEFORE atomically moving $TMP_STAGE into $shelf_dir (deleting $TMP_STAGE on any error
-# or digest mismatch).
+# Verify the complete pinned shelf before giving any archive bytes to tar.
 set -euo pipefail
 
 die() {
@@ -122,24 +117,10 @@ mkdir -p "$shelf_root"
 download_url="$release_url/$archive_name"
 
 TMP_STAGE="$shelf_dir.stage.$$"
-pipe_tmp=$(mktemp -d "${TMPDIR:-/tmp}/blaze-clang-stream.XXXXXX")
-hash_fifo="$pipe_tmp/stream.fifo"
-hash_out="$pipe_tmp/sha256.txt"
-hash_pid=""
-
-cleanup() {
-  if [ -n "$hash_pid" ]; then
-    kill "$hash_pid" 2>/dev/null || true
-    wait "$hash_pid" 2>/dev/null || true
-  fi
-  rm -rf "$TMP_STAGE" "$pipe_tmp"
-}
-trap cleanup EXIT
+archive=$(mktemp "${TMPDIR:-/tmp}/blaze-clang.XXXXXXXX")
+trap 'rm -rf -- "$TMP_STAGE" "$archive"' EXIT
 trap 'exit 130' INT TERM
-
-rm -rf "$TMP_STAGE"
-mkdir -p "$TMP_STAGE"
-mkfifo "$hash_fifo"
+mkdir "$TMP_STAGE"
 
 members=(
   "$top_dir/bin/clang"
@@ -157,46 +138,11 @@ if [ "${#extra_members[@]}" -gt 0 ]; then
   done
 fi
 
-# Start the SHA-256 consumer on the FIFO before streaming so `tee` never blocks and `wait "$hash_pid"`
-# guarantees race-free completion before digest verification.
-sha256_stdin < "$hash_fifo" > "$hash_out" &
-hash_pid=$!
-
-stream_status=0
-run_bounded 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 "$download_url" \
-  | tee "$hash_fifo" \
-  | {
-      tar_rc=0
-      run_bounded 600 tar -xJf - -C "$TMP_STAGE" --strip-components=1 ${tar_extra_flags[@]+"${tar_extra_flags[@]}"} "${members[@]}" || tar_rc=$?
-      if [ "$tar_rc" -eq 0 ]; then
-        # Drain any trailing archive bytes after all requested members are extracted so `tee`
-        # feeds 100% of the downloaded archive to sha256 without hitting SIGPIPE.
-        run_bounded 120 cat >/dev/null || true
-      fi
-      exit "$tar_rc"
-    } || stream_status=$?
-
-if [ "$stream_status" -ne 0 ]; then
-  kill "$hash_pid" 2>/dev/null || true
-  wait "$hash_pid" 2>/dev/null || true
-  hash_pid=""
-  rm -rf "$TMP_STAGE"
-  die "streaming download/extract failed (exit $stream_status) for $download_url"
-fi
-
-hash_rc=0
-wait "$hash_pid" || hash_rc=$?
-hash_pid=""
-if [ "$hash_rc" -ne 0 ]; then
-  rm -rf "$TMP_STAGE"
-  die "streaming SHA-256 verification process failed (exit $hash_rc) for $archive_name"
-fi
-
-actual_sha=$(tr -d '[:space:]' < "$hash_out")
-if [ -z "$actual_sha" ] || [ "$actual_sha" != "$shelf_sha" ]; then
-  rm -rf "$TMP_STAGE"
-  die "SHA-256 mismatch for $archive_name: expected $shelf_sha, got ${actual_sha:-<empty>} (staging dir deleted)"
-fi
+run_bounded 600 curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --max-time 600 "$download_url" -o "$archive"
+actual_sha=$(sha256_stdin < "$archive")
+[[ "$actual_sha" == "$shelf_sha" ]] || die "SHA-256 mismatch for $archive_name"
+run_bounded 600 tar -xJf "$archive" -C "$TMP_STAGE" --strip-components=1 \
+  ${tar_extra_flags[@]+"${tar_extra_flags[@]}"} "${members[@]}"
 
 if [ ! -x "$TMP_STAGE/bin/clang-$clang_major" ] || [ ! -d "$TMP_STAGE/lib/clang/$clang_major" ] || [ ! -r "$TMP_STAGE/$libclang_member" ]; then
   rm -rf "$TMP_STAGE"
@@ -204,4 +150,4 @@ if [ ! -x "$TMP_STAGE/bin/clang-$clang_major" ] || [ ! -d "$TMP_STAGE/lib/clang/
 fi
 
 rm -rf "$shelf_dir" && mv "$TMP_STAGE" "$shelf_dir"
-echo "streamed and verified clang-$clang_ver shelf ($triple, sha256=$actual_sha) at $shelf_dir"
+echo "verified clang-$clang_ver shelf ($triple, sha256=$actual_sha) at $shelf_dir"

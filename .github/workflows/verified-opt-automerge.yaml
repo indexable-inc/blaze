@@ -33,8 +33,7 @@ concurrency:
   group: verified-opt-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   BLAZE_CORES: all
@@ -83,6 +82,7 @@ jobs:
         id: gate1
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ steps.meta.outputs.base_sha }}
         run: |
           set -euo pipefail
@@ -119,7 +119,7 @@ jobs:
           fi
 
           if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch -q --depth=1 origin "$BASE_SHA"
+            git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BASE_SHA"
           fi
 
           changed_list="$RUNNER_TEMP/gate1_changed.tsv"
@@ -231,15 +231,12 @@ jobs:
             echo "touched_rules=$touched_rules"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Cache elan and lean core .lake
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache lean core .lake
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.elan
-            lean/.lake
-          key: verified-opt-lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml') }}-${{ hashFiles('lean/BlazeLir/**/*.lean', 'lean/BlazeSemantics/**/*.lean') }}
-          restore-keys: |
-            verified-opt-lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml') }}-
+          path: lean/.lake
+          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
+          restore-keys: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-
 
       - name: setup pinned Lean toolchain via elan 4.2.4
         run: |
@@ -663,6 +660,7 @@ jobs:
     if: >-
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository &&
+      github.base_ref == 'main' &&
       !github.event.pull_request.draft &&
       needs.verify-rules.outputs.eligible == 'true' &&
       needs.verify-rules.outputs.gates_passed == 'true'
@@ -687,37 +685,25 @@ jobs:
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/receipt/verified-opt-receipt.json"
-          test -f "$receipt"
+          [[ "$EXPECTED_PR" =~ ^[1-9][0-9]*$ && "$EXPECTED_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ -f "$receipt" && ! -L "$receipt" && ! -L "$RUNNER_TEMP/receipt" ]]
 
-          # Verify receipt matches exact PR number, exact head commit SHA, and passing gates.
-          grep -q "\"pr_number\": \"${EXPECTED_PR}\"" "$receipt"
-          grep -q "\"head_sha\": \"${EXPECTED_SHA}\"" "$receipt"
-          grep -q '"same_repo": true' "$receipt"
-          grep -q '"eligible": true' "$receipt"
-          grep -q '"gates_passed": true' "$receipt"
+          jq -se --arg pr "$EXPECTED_PR" --arg sha "$EXPECTED_SHA" '
+            .pr_number == $pr and .head_sha == $sha and .same_repo == true and
+            .gate1_status == "PASS" and .eligible == true and .gates_passed == true and .gate4_status == "PASS"
+          ' "$receipt" >/dev/null
 
           # Defense-in-depth: independently re-verify every PR file via GitHub API so no edit to
           # `.github/**` or any non-allowlisted file can ever pass auto-merge.
-          api_files=$(gh api "repos/${REPO}/pulls/${EXPECTED_PR}/files" --paginate --jq '.[].filename')
-          if [ -z "$api_files" ]; then
-            echo "::error::auto-merge refused: empty PR file list from GitHub API"
-            exit 1
-          fi
-          while IFS= read -r f; do
-            [ -n "$f" ] || continue
-            case "$f" in
-              lean/BlazeSemantics/VerifiedRules.lean|\
-              lean/BlazeSemantics/RewriteVerify.lean|\
-              lean/BlazeLir/BlazeAirRules.lean|\
-              crates/blaze-air/src/rules.blzrules)
-                ;;
-              *)
-                echo "::error::auto-merge refused: PR modifies non-allowlisted file via GitHub API: $f"
-                exit 1 ;;
-            esac
-          done <<< "$api_files"
-
-          jq -e '.gate4_status == "PASS"' "$receipt" >/dev/null
+          gh api "repos/$REPO/pulls/$EXPECTED_PR/files" --paginate --slurp |
+            jq -e '
+              add | length > 0 and length <= 4 and all(.[];
+                (.status == "modified" or .status == "added") and
+                (.filename == "lean/BlazeSemantics/VerifiedRules.lean" or
+                 .filename == "lean/BlazeSemantics/RewriteVerify.lean" or
+                 .filename == "lean/BlazeLir/BlazeAirRules.lean" or
+                 .filename == "crates/blaze-air/src/rules.blzrules"))
+            ' >/dev/null
 
           # Enable squash auto-merge pinned to the exact verified head commit SHA.
           if gh pr merge "$EXPECTED_PR" --repo "$REPO" --auto --squash --match-head-commit "$EXPECTED_SHA"; then

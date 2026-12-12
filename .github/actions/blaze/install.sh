@@ -29,6 +29,8 @@ if [ "${RUNNER_OS:-}" = "Linux" ]; then
 fi
 
 blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
+[[ "$store_max_gb" =~ ^[0-9]+$ ]] || die "invalid store-max-gb"
+[[ "$blaze_home" != *$'\n'* && "$blaze_home" != *$'\r'* ]] || die "multiline BLAZE_HOME"
 export BLAZE_HOME="$blaze_home"
 bin="$blaze_home/bin"
 export PATH="$bin:$PATH"

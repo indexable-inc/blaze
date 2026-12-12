@@ -97,7 +97,7 @@ runs:
     # Cache both bin/ entry points and their ../bins/current/ targets from blaze self promote.
     - name: restore pinned blaze binary and toolchain shelf
       id: tools-cache
-      if: inputs.install-pinned == 'true'
+      if: github.workflow != 'release' && inputs.install-pinned == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -111,7 +111,7 @@ runs:
     # Restored before install so a dual tools+clang cache miss overlaps both downloads concurrently.
     - name: restore pinned clang-23 shelf (pins/clang.json)
       id: clang-cache
-      if: steps.resolve.outputs.need-clang == 'true'
+      if: github.workflow != 'release' && steps.resolve.outputs.need-clang == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.blaze/toolchain/clang
@@ -151,7 +151,7 @@ runs:
 
     # Save tools cache immediately on miss so a failing check/test never loses the downloaded release.
     - name: save pinned blaze binary and toolchain shelf
-      if: inputs.install-pinned == 'true' && steps.tools-cache.outputs.cache-hit != 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow != 'release' && inputs.install-pinned == 'true' && steps.tools-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -162,7 +162,7 @@ runs:
         key: ${{ steps.resolve.outputs.tools-key }}
 
     - name: save pinned clang-23 shelf (pins/clang.json)
-      if: steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow != 'release' && steps.resolve.outputs.need-clang == 'true' && steps.clang-cache.outputs.cache-hit != 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.blaze/toolchain/clang
@@ -171,7 +171,7 @@ runs:
     # Cache 3: incremental Blaze home store directories + portable PGO (~/.blaze/pgo).
     - name: restore incremental blaze store
       id: store-cache
-      if: inputs.cache-store == 'true'
+      if: github.workflow != 'release' && inputs.cache-store == 'true'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -195,7 +195,7 @@ runs:
     # Only restored when store-cache is enabled and completely missed so we never overlay an existing store generation.
     - name: restore immutable warmed stdlib seed
       id: warm-stdlib-cache
-      if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && steps.store-cache.outputs.cache-matched-key == ''
+      if: github.workflow != 'release' && inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && steps.store-cache.outputs.cache-matched-key == ''
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -219,7 +219,7 @@ runs:
 
     # Immediately save clean stdlib-only seed before any repo build runs so future cold branches hit in ~2s.
     - name: save immutable warmed stdlib seed
-      if: inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.workflow != 'release' && inputs.warm-toolchain == 'true' && inputs.cache-store == 'true' && steps.store-cache.outputs.cache-matched-key == '' && steps.warm-stdlib-cache.outputs.cache-hit != 'true' && steps.warm.outputs.ran-warm == 'true'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |

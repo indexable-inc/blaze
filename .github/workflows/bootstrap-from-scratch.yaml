@@ -10,11 +10,19 @@ on:
         type: boolean
         default: false
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: bootstrap-from-scratch-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   bootstrap:
+    outputs:
+      seed: ${{ steps.package.outputs.seed }}
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
     runs-on: ubuntu-26.04
     timeout-minutes: 300
     container:
@@ -28,33 +36,86 @@ jobs:
         shell: bash
         run: bash .github/scripts/bootstrap-from-scratch.sh
       - name: Package executable with its mode intact
+        id: package
         shell: bash
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/bootstrap"
           tar --mtime=@0 --owner=0 --group=0 -czf blaze-linux-x64.tar.gz stage4/blaze
-          sha256sum blaze-linux-x64.tar.gz >> SHA256SUMS
+          mkdir "$RUNNER_TEMP/seed"
+          for i in 2 3 4; do cp "stage$i/blaze" "$RUNNER_TEMP/seed/blaze-stage$i"; done
+          cp bootstrap_chain.bzhc01 blaze-linux-x64.tar.gz "$RUNNER_TEMP/SHA256SUMS.mblaze" "$RUNNER_TEMP/seed/"
+          {
+            printf 'fil-c\t%s\n' "$FILC_VERSION"
+            dpkg-query -W -f='${Package}\t${Version}\n' clang gcc libc6-dev
+            printf 'fil-c-sha256\t%s\n' "$FILC_SHA256"
+          } > "$RUNNER_TEMP/seed/compilers.tsv"
+          cd "$RUNNER_TEMP/seed"
+          export LC_ALL=C
+          sha256sum * | sha256sum | awk '{print "seed=" $1}' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: seed
+          path: ${{ runner.temp }}/seed/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    outputs:
+      sums: ${{ steps.verify.outputs.sums }}
+    needs: bootstrap
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            crates/blaze-toolchain
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: seed
+          path: out
+      - id: verify
+        env:
+          BUILD_DIGEST: ${{ needs.bootstrap.outputs.seed }}
+        run: bash .github/scripts/verify-assets.sh bootstrap attest
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bootstrap
+          path: out/
           if-no-files-found: error
-          path: |
-            ${{ runner.temp }}/bootstrap/SHA256SUMS
-            ${{ runner.temp }}/bootstrap/bootstrap_chain.bzhc01
-            ${{ runner.temp }}/bootstrap/blaze-linux-x64.tar.gz
-            ${{ runner.temp }}/SHA256SUMS.mblaze
 
   publish:
-    needs: bootstrap
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main'
+    needs: attest
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            crates/blaze-toolchain
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bootstrap
+          path: out
+      - name: Recheck the attested inventory
+        env:
+          SIGNED_SUMS: ${{ needs.attest.outputs.sums }}
+        run: bash .github/scripts/verify-assets.sh bootstrap publish
       - name: Publish only after all assets reach the draft
         env:
           TOKEN: ${{ github.token }}
@@ -67,7 +128,7 @@ jobs:
           draft=$(curl -fsS -H "$auth" -H 'Content-Type: application/json' -d "$body" "$api")
           id=$(jq -er .id <<< "$draft")
           upload=$(jq -er '.upload_url | split("{")[0]' <<< "$draft")
-          for asset in SHA256SUMS.mblaze bootstrap/{SHA256SUMS,bootstrap_chain.bzhc01,blaze-linux-x64.tar.gz}; do
+          for asset in out/*; do
             curl -fsS -H "$auth" -H 'Content-Type: application/octet-stream' \
               --data-binary "@$asset" "$upload?name=${asset##*/}" >/dev/null
           done
