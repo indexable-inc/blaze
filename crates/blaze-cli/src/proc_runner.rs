@@ -430,8 +430,8 @@ mod with_sandbox {
     /// expansion records kept under `<home>/.blaze/proc-macro/expansions`, and each calling
     /// crate's sandbox package built lazily on first proc-macro call in that crate.
     pub(crate) fn make(cx: &bstd::cx::Cx, names: &crate::names::NamesWorld<'_>, list: CrateList<'static>, side: &MacroSide<'_, '_, '_>) -> Result<&'static ProcRunner<'static>, MakeError> {
-        let home = side.place.home.ok_or(MakeError::NoHome)?;
-        let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+        let home_root = side.place.home_root.ok_or(MakeError::NoHome)?;
+        let modules = home_root.store_dir();
         let locked = LockedPackages::of(side.lock.lock);
         let folders = git_folders(&modules).map_err(|e| MakeError::Store(e.to_string()))?;
         // The process's heap, handed from `main` through the side (D102, D120).

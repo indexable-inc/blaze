@@ -263,14 +263,14 @@ enum ScriptWork<'f> {
 enum ModuleJob<'a> {
     Build {
         wanted: crate::script_modules::Wanted<'a>,
-        home: Option<&'a str>,
+        home_root: Option<crate::store::HomeRoot<'a>>,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
         compile: Option<crate::native_module_compile::CompileInputs<'a>>,
     },
     Proc {
         elided: bool,
         crates: Option<std::sync::Arc<crate::macros::MacroCrates>>,
-        home: Option<&'a str>,
+        home_root: Option<crate::store::HomeRoot<'a>>,
         checkout: &'a str,
         graph: Option<Input>,
         scripts_producer: blaze_ids::producer::ProducerId<blaze_ids::producer::Scripts>,
@@ -359,20 +359,20 @@ impl ModuleJob<'_> {
         let name = task.planned.name;
         let drive = |inputs| drive_task(name, task.key, task.planned.source, inputs, Vec::new_in(alloc), alloc);
         let did = match self {
-            Self::Build { wanted, home, scripts_producer, compile } => {
-                crate::script_modules::run(cx, home, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
+            Self::Build { wanted, home_root, scripts_producer, compile } => {
+                crate::script_modules::run(cx, home_root, wanted, scripts_producer, compile, slot, &drive(Vec::new_in(alloc)), frame)?
             }
             #[cfg(test)]
             Self::Fixture => return Ok(WorkerOutput::Module(ModuleAnswer::Found {
                 out: name.subject,
                 payload: Vec::new_in(heap.shared()),
             })),
-            Self::Proc { elided, mut crates, home, checkout, graph, scripts_producer, compile } => {
+            Self::Proc { elided, mut crates, home_root, checkout, graph, scripts_producer, compile } => {
                 let mut handed = LookupStore { name, graph: None };
                 let mut inputs = Vec::new_in(alloc);
                 inputs.extend(graph);
                 let rows = crate::sweep::Rows::new_in(frame);
-                let place = crate::macros::Place { home, checkout, members: None, rows: &rows };
+                let place = crate::macros::Place { home_root, checkout, members: None, rows: &rows };
                 crate::macros::run(cx, &mut handed, None, &mut crates, place, scripts_producer, compile, elided, slot, &drive(inputs), frame, frame)?
             }
         };
@@ -647,6 +647,7 @@ impl<'s> ScriptQueue<'s> {
                 shelf_mode: handles.env.shelf_mode,
                 cert_file: handles.env.cert_file,
                 cert_dir: handles.env.cert_dir,
+                linux_sysroot_env: handles.env.linux_sysroot_env,
             },
             worker_budget: None,
         };
@@ -2576,10 +2577,11 @@ impl<'f> ScriptsStage<'f> {
                 handles,
             )?;
             let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
+            let home_root = handles.env.home_root();
             if compile.is_some()
-                && let Some(home) = handles.env.home
+                && let Some(root) = home_root
             {
-                let store_dir = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                let store_dir = root.store_dir();
                 let producer_id = crate::producers::proc_macro_compiler_id(scripts_producer);
                 match blaze_proc_macro::script_unit::module_of_native_files(
                     &store_dir,
@@ -2600,7 +2602,7 @@ impl<'f> ScriptsStage<'f> {
                     Ok(None) => {
                         let weight = queue.module_weight_for_unit(wanted.script_unit);
                         return Ok(Dispatch::ColdCompile {
-                            job: ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile },
+                            job: ModuleJob::Build { wanted, home_root, scripts_producer, compile },
                             drive,
                             weight,
                         });
@@ -2608,7 +2610,7 @@ impl<'f> ScriptsStage<'f> {
                     Ok(Some(_)) | Err(_) => {}
                 }
             }
-            return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home: handles.env.home, scripts_producer, compile }), drive));
+            return Ok(Dispatch::Run(ScriptWork::Module(ModuleJob::Build { wanted, home_root, scripts_producer, compile }), drive));
         }
         #[cfg(test)]
         if self.runner.is_some() && runner_clock().is_some_and(|clock| clock.simulate_macro_modules()) {
@@ -2621,13 +2623,13 @@ impl<'f> ScriptsStage<'f> {
         let graph = drive.inputs.iter().find(|input| input.name == Name::unit_graph()).copied();
         let elided = handles.elided_macros.binary_search(&name.subject).is_ok();
         if !elided && self.macros.is_none()
-            && let Some(home) = side.place.home
+            && let Some(home_root) = side.place.home_root
         {
             let graph = graph.ok_or(EngineCheckError::Unseen { task: name, read: Name::unit_graph() })?;
             let scratch = Frame::with_reserve(crate::scripts::SCRIPT_FRAME, bstd::mem::Tag::Other)
                 .map_err(|_| CliError::Text { what: "a proc-macro lookup scratch frame could not be reserved" })?;
             let read = work::payload(cx, store, &graph, &scratch)?;
-            let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+            let modules = home_root.store_dir();
             let erased = blaze_own::Erased::new(&scratch);
             let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
             match crate::macros::list(
@@ -2656,12 +2658,12 @@ impl<'f> ScriptsStage<'f> {
         let scripts_producer = handles.producers.get::<blaze_ids::producer::Scripts>();
         if !elided
             && compile.is_some()
-            && let Some(home) = side.place.home
+            && let Some(home_root) = side.place.home_root
             && let Some(crates) = self.macros.as_ref()
         {
             let at = crates.partition_point(|(subject, _)| *subject < name.subject);
             if let Some((_, Ok(listed))) = crates.get(at).filter(|(subject, _)| *subject == name.subject) {
-                let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+                let modules = home_root.store_dir();
                 match listed.identity.with_id(|id| blaze_proc_macro::module::find_module(&modules, id)) {
                     Ok((_key, module_sha256)) => {
                         let mut made = work::Made::new_in(name, frame);
@@ -2676,7 +2678,7 @@ impl<'f> ScriptsStage<'f> {
                         let lookup = ModuleJob::Proc {
                             elided,
                             crates: self.macros.as_ref().map(std::sync::Arc::clone),
-                            home: side.place.home,
+                            home_root: side.place.home_root,
                             checkout: side.place.checkout,
                             graph,
                             scripts_producer,
@@ -2691,7 +2693,7 @@ impl<'f> ScriptsStage<'f> {
         let lookup = ModuleJob::Proc {
             elided,
             crates: self.macros.as_ref().map(std::sync::Arc::clone),
-            home: side.place.home,
+            home_root: side.place.home_root,
             checkout: side.place.checkout,
             graph,
             scripts_producer,
@@ -3700,12 +3702,14 @@ mod readiness_tests {
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
             home: Some("/h"),
+            blaze_home: None,
             cargo_home: None,
             start: None,
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("sim fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
             linux_sysroot: Ok(None),
+            linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

@@ -160,7 +160,7 @@ impl Kept {
             return trees;
         }
         let trees = (|| {
-            let packs = SyncLazyTrees::new_in_heap(env.home, env.heap, list)?;
+            let packs = SyncLazyTrees::new_in_heap(env.home_root(), env.heap, list)?;
             let corrected = corrected_of(&list, env.heap)?;
             Ok((packs, corrected))
         })();
@@ -490,7 +490,7 @@ impl CachedPack {
 /// read from disk, UTF-8 checked, and BLAKE3-hashed (`FILE_DOMAIN`) at most once across all
 /// workers, jobs, and stretches.
 pub(crate) struct SyncLazyTrees<'f> {
-    home: Option<&'f str>,
+    home_root: Option<crate::store::HomeRoot<'f>>,
     heap: &'static blaze_own::Heap,
     list: CrateList<'static>,
     slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>>,
@@ -499,12 +499,15 @@ pub(crate) struct SyncLazyTrees<'f> {
 }
 
 impl<'f> SyncLazyTrees<'f> {
-    pub(crate) fn new(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>, frame: &'f Frame) -> SyncLazyTrees<'f> {
+    pub(crate) fn new(home_root: Option<crate::store::HomeRoot<'_>>, heap: &'static blaze_own::Heap, list: CrateList<'static>, frame: &'f Frame) -> SyncLazyTrees<'f> {
         let mut slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>> = Vec::with_capacity_in(list.trees(), heap.shared());
         slots.resize_with(list.trees(), || Once::new("source pack"));
-        let home = home.map(|h| crate::work::held_str(h, frame));
+        let home_root = home_root.map(|root| match root {
+            crate::store::HomeRoot::BlazeHome(bh) => crate::store::HomeRoot::BlazeHome(crate::work::held_str(bh, frame)),
+            crate::store::HomeRoot::UserHome(uh) => crate::store::HomeRoot::UserHome(crate::work::held_str(uh, frame)),
+        });
         SyncLazyTrees {
-            home,
+            home_root,
             heap,
             list,
             slots,
@@ -513,16 +516,23 @@ impl<'f> SyncLazyTrees<'f> {
         }
     }
 
-    pub(crate) fn new_in_heap(home: Option<&str>, heap: &'static blaze_own::Heap, list: CrateList<'static>) -> Result<&'static SyncLazyTrees<'static>, &'static str> {
+    pub(crate) fn new_in_heap(home_root: Option<crate::store::HomeRoot<'_>>, heap: &'static blaze_own::Heap, list: CrateList<'static>) -> Result<&'static SyncLazyTrees<'static>, &'static str> {
         let g = heap.alloc();
         let mut slots: Vec<Once<Result<CachedPack, &'static str>>, blaze_own::SharedAlloc<'static>> = Vec::new_in(heap.shared());
         if slots.try_reserve_exact(list.trees()).is_err() {
             return Err(TREES_REFUSED);
         }
         slots.resize_with(list.trees(), || Once::new("source pack"));
-        let home: Option<&'static str> = home.map(|h| &*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(h, g).into_boxed_str()));
+        let home_root = home_root.map(|root| match root {
+            crate::store::HomeRoot::BlazeHome(bh) => {
+                crate::store::HomeRoot::BlazeHome(&*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(bh, g).into_boxed_str()))
+            }
+            crate::store::HomeRoot::UserHome(uh) => {
+                crate::store::HomeRoot::UserHome(&*blaze_own::Box::leak_static(blaze_own::AString::from_str_in(uh, g).into_boxed_str()))
+            }
+        });
         let lazy = SyncLazyTrees {
-            home,
+            home_root,
             heap,
             list,
             slots,
@@ -548,7 +558,7 @@ impl<'f> SyncLazyTrees<'f> {
         let mut newly_opened = false;
         let got = slot.get_or_make(cx, |open_cx| {
             newly_opened = true;
-            let from = PackHome { home: self.home, fs, heap: self.heap };
+            let from = PackHome { home_root: self.home_root, fs, heap: self.heap };
             let opened = match dirs {
                 Some(shared) => open_tree_shared(open_cx, from, &self.list, k, shared, scratch).map_err(|r| r.0),
                 None => {
@@ -673,14 +683,14 @@ pub(crate) fn corrected_of(list: &CrateList<'static>, heap: &'static blaze_own::
 /// on for the command.
 #[derive(Clone, Copy)]
 pub(crate) struct PackHome<'e> {
-    pub(crate) home: Option<&'e str>,
+    pub(crate) home_root: Option<crate::store::HomeRoot<'e>>,
     pub(crate) fs: &'e bstd::fs::Fs,
     pub(crate) heap: &'static blaze_own::Heap,
 }
 
 impl<'e> PackHome<'e> {
     pub(crate) fn of(env: &'e crate::fetch::FetchEnv<'_>) -> PackHome<'e> {
-        PackHome { home: env.home, fs: &env.fs, heap: env.heap }
+        PackHome { home_root: env.home_root(), fs: &env.fs, heap: env.heap }
     }
 }
 
@@ -761,30 +771,31 @@ fn map_pack_in_dir(
     Ok(view)
 }
 
-fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, folder: &str, at: &str, scratch: &Frame) -> Result<Dir<ReadOnly>, PackRefusal> {
+fn open_home_pack_dir(cx: &Cx, from: PackHome<'_>, rel: &str, at: &str, scratch: &Frame) -> Result<Dir<ReadOnly>, PackRefusal> {
     let heap = from.heap;
     let kept = |words: &str| -> PackRefusal { PackRefusal(blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str())) };
-    let Some(home) = from.home else {
-        return Err(kept(bstd::mem::format_in!(scratch, "{at}: HOME is not set, and the pack is beneath it").as_str()));
+    let Some(home_root) = from.home_root else {
+        return Err(kept(bstd::mem::format_in!(scratch, "{at}: BLAZE_HOME and HOME are not set, and the pack is beneath them").as_str()));
     };
-    let path = Path::new(folder).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
-    let opened = from.fs.home(cx, home, &path).map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
+    let opened = home_root
+        .open_subpath(cx, from.fs, rel, scratch)
+        .map_err(|e| kept(bstd::mem::format_in!(scratch, "{at}: {e}").as_str()))?;
     Ok(opened.read_only())
 }
 
 fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &SyncPackDirs, scratch: &Frame) -> Result<PackView<'static>, PackRefusal> {
-    let (folder, name, slot) = match row.origin {
-        PackOrigin::Shelf { digest } => (crate::toolchain::SHELF, digest, &dirs.shelf),
-        PackOrigin::Source { key } => (crate::fetch::SOURCES, key.0, &dirs.sources),
+    let (rel, name, slot) = match row.origin {
+        PackOrigin::Shelf { digest } => (blaze_paths::home::names::TOOLCHAIN, digest, &dirs.shelf),
+        PackOrigin::Source { key } => (blaze_paths::home::names::SOURCES, key.0, &dirs.sources),
     };
     let hex = crate::fetch::key_hex(&ContentId(name));
     let hex = core::str::from_utf8(&hex).map_err(|_| PackRefusal("a pack's name is not hex (fetch.rs `key_hex`)"))?;
-    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<home>/{folder}/{hex}`");
+    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
     let dir_owned;
     let dir = match slot.get() {
         Some(dir) => dir,
         None => {
-            let opened = open_home_pack_dir(cx, from, folder, at.as_str(), scratch)?;
+            let opened = open_home_pack_dir(cx, from, rel, at.as_str(), scratch)?;
             // If another thread raced and is still in `WRITING`, `slot.set` returns `Err(mine)`
             // while `slot.get()` is briefly `None`; borrow `dir_owned` for this call so it never
             // fails spuriously, then drop it cleanly on return.
@@ -813,15 +824,15 @@ fn open_row_shared(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &S
 pub(crate) fn open_row(cx: &Cx, from: PackHome<'_>, row: TreeRow, k: usize, dirs: &mut PackDirs, scratch: &Frame) -> Result<PackView<'static>, &'static str> {
     let heap = from.heap;
     let kept = |words: &str| -> &'static str { blaze_own::Box::leak_static(blaze_own::AString::from_str_in(words, heap.alloc()).into_boxed_str()) };
-    let (folder, name, dir) = match row.origin {
-        PackOrigin::Shelf { digest } => (crate::toolchain::SHELF, digest, &mut dirs.shelf),
-        PackOrigin::Source { key } => (crate::fetch::SOURCES, key.0, &mut dirs.sources),
+    let (rel, name, dir) = match row.origin {
+        PackOrigin::Shelf { digest } => (blaze_paths::home::names::TOOLCHAIN, digest, &mut dirs.shelf),
+        PackOrigin::Source { key } => (blaze_paths::home::names::SOURCES, key.0, &mut dirs.sources),
     };
     let hex = crate::fetch::key_hex(&ContentId(name));
     let hex = core::str::from_utf8(&hex).map_err(|_| "a pack's name is not hex (fetch.rs `key_hex`)")?;
-    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<home>/{folder}/{hex}`");
+    let at = bstd::mem::format_in!(scratch, "tree {k} of the crate list, `<blaze_home>/{rel}/{hex}`");
     if dir.is_none() {
-        *dir = Some(open_home_pack_dir(cx, from, folder, at.as_str(), scratch).map_err(|r| r.0)?);
+        *dir = Some(open_home_pack_dir(cx, from, rel, at.as_str(), scratch).map_err(|r| r.0)?);
     }
     let Some(dir) = dir.as_ref() else {
         return Err(kept(bstd::mem::format_in!(scratch, "{at}: its folder was not opened").as_str()));
@@ -1001,7 +1012,7 @@ pub(crate) fn owner_env_by<'j>(
     handed: &dyn Fn(Name) -> Option<Input>,
     list: &CrateList<'static>,
     at: usize,
-    home: Option<&str>,
+    home_root: Option<crate::store::HomeRoot<'_>>,
     jobs: &'j Frame,
 ) -> Result<Result<OwnerEnv<'j>, &'static str>, CliError> {
     let script = match owner_script(list, at) {
@@ -1021,7 +1032,7 @@ pub(crate) fn owner_env_by<'j>(
             Some(bytes)
         }
     };
-    match row_env(list, at, payload, home, jobs) {
+    match row_env(list, at, payload, home_root, jobs) {
         Ok(env) => Ok(Ok((Some(EnvLent::new(env)), read))),
         Err(refused) => Ok(Err(refused)),
     }
@@ -1036,7 +1047,7 @@ pub(crate) fn owner_env_by<'j>(
 /// files join (the files read from the home's file area as the names task reads them). Made in
 /// `jobs`. Refused by name: a script record that is not an outputs record, a version that is
 /// not SemVer.
-pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&'j [u8]>, home: Option<&str>, jobs: &'j Frame) -> Result<&'j blaze_scope::crate_env::CrateEnv<'j>, &'static str> {
+pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&'j [u8]>, home_root: Option<crate::store::HomeRoot<'_>>, jobs: &'j Frame) -> Result<&'j blaze_scope::crate_env::CrateEnv<'j>, &'static str> {
     let erased: &'j blaze_own::Erased<&'j Frame> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(blaze_own::Erased::new(jobs), jobs));
     let alloc = erased.handle();
     let mut facts: blaze_scope::crate_env::EnvFacts<'j> = list.env_facts(at);
@@ -1047,7 +1058,7 @@ pub(crate) fn row_env<'j>(list: &CrateList<'static>, at: usize, script: Option<&
         let Ok(outputs) = blaze_build_script::outputs::OutputsRef::open(record) else {
             return Err("a crate's build-script record is not an outputs record (blaze-build-script `OutputsRef::open`)");
         };
-        let area: &'j blaze_world::StoredFiles = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(crate::scripts::file_area(home, &outputs), jobs));
+        let area: &'j blaze_world::StoredFiles = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(crate::scripts::file_area(home_root, &outputs), jobs));
         facts.script = Some(outputs.with_area(area));
     }
     let Ok(env) = blaze_scope::crate_env::CrateEnv::of(facts, alloc) else {
@@ -1130,7 +1141,7 @@ mod shared_pack_tests {
 
         let dirs = SyncPackDirs::default();
         bstd::test::assert_eq!(dirs.opened_count(), 0);
-        let from = PackHome { home: Some(home), fs: &fs, heap };
+        let from = PackHome { home_root: Some(crate::store::HomeRoot::UserHome(home)), fs: &fs, heap };
         let row = TreeRow { origin: PackOrigin::Source { key }, kind: PackKind::Crate, files: verified.tree().0 };
 
         for _ in 0..64 {

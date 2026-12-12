@@ -145,9 +145,11 @@ fn check_image_payload_header<'w>(key: Key, payload: &[u8]) -> Result<usize, Nat
 pub(crate) struct NativeAsk<'r> {
     /// The native linker producer's id (D105): `producers.get::<Native>()`.
     pub(crate) producer: ProducerId<Native>,
-    /// `HOME`, read at the edge: where a native script's stored archives are mapped from
-    /// (scripts.rs `file_area`).
+    /// `HOME`, read at the edge (needed by `blaze-proc-macro` clang shelf setup and run records).
     pub(crate) home: Option<&'r str>,
+    /// Canonical home root (`BLAZE_HOME` overriding `HOME/.blaze`): where a native script's
+    /// stored archives and C caches live (`scripts::file_area`, `CTasks`).
+    pub(crate) home_root: Option<crate::store::HomeRoot<'r>>,
     /// The command's frame, where a refusal's words are kept for the caller to print.
     pub(crate) words: &'r Frame,
     /// The file system the command was handed: the SDK's library stubs are read through it.
@@ -881,6 +883,7 @@ fn prepare_crates<'r, 'm: 's, 's>(
     // (`Sysroot::Pinned` via `VerifiedPinnedSysroot`).
     let mut c_tasks = Some(crate::native_runner_c::CTasks::new(
         ask.home,
+        ask.home_root,
         checkout_root,
         target,
         target_sdk,
@@ -1086,7 +1089,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
         }
         match c.script {
             None => outputs.push(None),
-            Some(script) => match native_image::script_outputs(script.payload, ask.home) {
+            Some(script) => match native_image::script_outputs(script.payload, ask.home_root) {
                 Ok((opened, area)) => {
                     let area: &blaze_world::StoredFiles = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(area, out_frame));
                     outputs.push(Some((script.out, opened.with_area(area))));
@@ -1476,7 +1479,7 @@ fn image_in_with_payload<'s, 'w>(
         }
         match c.script {
             None => outputs.push(None),
-            Some(script) => match native_image::script_outputs(script.payload, ask.home) {
+            Some(script) => match native_image::script_outputs(script.payload, ask.home_root) {
                 Ok((opened, area)) => {
                     // Held in the scratch frame for as long as the link reads the outputs.
                     let area: &blaze_world::StoredFiles = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(area, scratch));
@@ -1747,6 +1750,7 @@ mod tests {
         let ask = NativeAsk {
             producer: f.producer,
             home: None,
+            home_root: None,
             words: &f.words,
             fs: f.io.need_fs().expect("files"),
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
@@ -1965,6 +1969,7 @@ mod tests {
         let ask = NativeAsk {
             producer: f.producer,
             home: None,
+            home_root: None,
             words: &f.words,
             fs: f.io.need_fs().expect("files"),
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,

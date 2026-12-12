@@ -275,7 +275,7 @@ impl<'n> RunProcs<'n, '_> {
             reflect_patches: self.reflect_patches,
             elided_macros: elided_macros.as_slice(),
             lock: lockfile,
-            place: crate::macros::Place { home: env.home, checkout: env.checkout, members, rows: &rows },
+            place: crate::macros::Place { home_root: env.home_root(), checkout: env.checkout, members, rows: &rows },
             probes: self.probes.with_env(env).with_sdk(resolved_sdk).with_checked_snapshot(),
             scripts_producer: self.scripts_producer,
             heap: env.heap,

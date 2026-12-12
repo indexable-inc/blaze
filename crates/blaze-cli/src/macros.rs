@@ -79,7 +79,7 @@ pub type MacroCrates = std::vec::Vec<(ContentId, Result<ListedMacro, MacroListFa
 /// the members were not matched to the lock this command), and the command's leaf rows, which
 /// hold each member macro crate's files digest (macro_files.rs).
 pub(crate) struct Place<'p, 'r> {
-    pub home: Option<&'p str>,
+    pub home_root: Option<crate::store::HomeRoot<'p>>,
     pub checkout: &'p str,
     pub members: Option<&'p [crate::graph::CheckoutDir]>,
     pub rows: &'p crate::sweep::Rows<'r>,
@@ -674,10 +674,10 @@ pub(crate) fn run<'b>(
         return Ok(Did::Done(made));
     }
     let refused = |what: &'static str| TaskFailure { name, why: Why::Refused { what, rule: RULE } };
-    let Some(home) = place.home else {
-        return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under the home, and HOME is not set"));
+    let Some(home_root) = place.home_root else {
+        return Ok(Did::Hole(refused("no home: the module store is under it"), "the proc-macro module store is under BLAZE_HOME or HOME, and neither is set"));
     };
-    let modules = std::path::Path::new(home).join(blaze_paths::home::ROOT);
+    let modules = home_root.store_dir();
     if crates.is_none() {
         let Some(graph) = task.inputs.iter().find(|input: &&Input| input.name == Name::unit_graph()) else {
             let mut wants = blaze_own::Vec::with_capacity_in(1, held);

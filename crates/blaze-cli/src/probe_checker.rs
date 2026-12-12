@@ -78,21 +78,18 @@ pub(crate) fn open_command_rustc_probes(
     cx: &Cx,
     fs: &Fs,
     clock: &Clock,
-    home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     tc_id: ToolchainId,
     producers: &Producers,
     heap: &'static Heap,
 ) -> Result<ScriptProbes, std::string::String> {
-    let home_rel = bstd::path::Path::new(blaze_paths::home::ROOT)
-        .map_err(|e| std::format!("invalid blaze home path: {e}"))?;
-    let blaze_dir = fs
-        .home(cx, home, &home_rel)
-        .map_err(|e| std::format!("probe store home capability under `{home}`: {e}"))?;
+    let blaze_dir = home_root
+        .open_dir(cx, fs)
+        .map_err(|e| std::format!("probe store home capability under `{}`: {e}", home_root.anchor_for_fs()))?;
     let io = blaze_dir.world();
     let records: Arc<dyn ProbeStore + Send + Sync> =
         Arc::new(DirStore::probes(io.spawner(), io.boot().ok(), &blaze_dir));
-    let mut store = PathBuf::from(home);
-    store.push(blaze_paths::home::ROOT);
+    let store = home_root.store_dir();
     let checker: Arc<dyn ProbeChecker + Send + Sync> = Arc::new(BlazeProbeChecker::new(
         store,
         tc_id,

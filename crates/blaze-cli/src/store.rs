@@ -919,6 +919,57 @@ impl<'a> HomeRoot<'a> {
         }
     }
 
+    /// Returns the host filesystem path of blaze's `.blaze` root directory:
+    /// - [`HomeRoot::BlazeHome`]: `<blaze_home>` directly.
+    /// - [`HomeRoot::UserHome`]: `<user_home>/.blaze`.
+    pub(crate) fn store_dir(self) -> std::path::PathBuf {
+        match self {
+            HomeRoot::BlazeHome(bh) => std::path::PathBuf::from(bh),
+            HomeRoot::UserHome(uh) => std::path::Path::new(uh).join(HOME_FOLDER),
+        }
+    }
+
+    /// Returns an absolute path anchor for opening the filesystem root capability (`open_fs_root`).
+    pub(crate) fn anchor_for_fs(self) -> &'a str {
+        match self {
+            HomeRoot::BlazeHome(bh) => bh,
+            HomeRoot::UserHome(uh) => uh,
+        }
+    }
+
+    /// Opens blaze's `.blaze` root directory through `Fs::home`, honoring `$BLAZE_HOME`.
+    pub(crate) fn open_dir(self, cx: &Cx, fs: &Fs) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, folder) = self.split_for_fs()?;
+        let path = Path::new(folder).map_err(|_| bstd::fs::HomeError {
+            home: self.anchor_for_fs().into(),
+            why: bstd::fs::HomeWhy::Dotted,
+        })?;
+        fs.home(cx, parent, &path)
+    }
+
+    /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
+    /// `$BLAZE_HOME`.
+    pub(crate) fn open_subpath(
+        self,
+        cx: &Cx,
+        fs: &Fs,
+        rel: &str,
+        frame: &bstd::mem::Frame,
+    ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
+        let (parent, folder) = self.split_for_fs()?;
+        let rel = rel.trim_start_matches(['/', '\\']);
+        let joined = if rel.is_empty() {
+            bstd::mem::format_in!(frame, "{folder}")
+        } else {
+            bstd::mem::format_in!(frame, "{folder}/{rel}")
+        };
+        let path = Path::new(joined.as_str()).map_err(|_| bstd::fs::HomeError {
+            home: self.anchor_for_fs().into(),
+            why: bstd::fs::HomeWhy::Dotted,
+        })?;
+        fs.home(cx, parent, &path)
+    }
+
     /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`.
     pub(crate) fn format_subpath<'f>(
         self,

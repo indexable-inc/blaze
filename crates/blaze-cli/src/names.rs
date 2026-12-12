@@ -2613,7 +2613,7 @@ fn make_world<'f>(
 ) -> Result<NamesWorld<'f>, NamesError> {
     let lock: &'f Lock<'f> = lock_whole;
     let heap: Alloc<'static> = env.heap.alloc();
-    let Some(home) = env.home else { return Err(NamesError::NoHome) };
+    let Some(home_root) = env.home_root() else { return Err(NamesError::NoHome) };
     let reader_owner = std::rc::Rc::new(Reader {
         cx: cx.until(cx.deadline()),
         root: root.read_only(),
@@ -2638,7 +2638,7 @@ fn make_world<'f>(
     let cx = &reader.cx;
     let mut shelf = {
         let _cx = cx.span("names: the toolchain's shelf opened");
-        crate::toolchain::HomeShelf::open_ensured(cx, env, home, frame).map_err(NamesError::Shelf)?
+        crate::toolchain::HomeShelf::open_ensured(cx, env, home_root, frame).map_err(NamesError::Shelf)?
     };
     let mut by_dir: blaze_own::Vec<(&str, &str), Global> = blaze_own::Vec::with_capacity_in(members.len(), Global);
     for entry in members.iter() {
@@ -2688,7 +2688,7 @@ fn make_world<'f>(
             let _cx = cx.span("names: the world built from crate list (lazy)");
             blaze_world::world_from_list(graph, lock, listed, &stored, &mut packages, checkout, bump).map_err(&world_err)?
         };
-        let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home), env.heap, stored).map_err(|why| NamesError::World(String::from(why)))?;
+        let lazy_trees = crate::body_types::SyncLazyTrees::new_in_heap(Some(home_root), env.heap, stored).map_err(|why| NamesError::World(String::from(why)))?;
         (world, blaze_own::Vec::new_in(heap), Some(lazy_trees))
     } else {
         let mut sources = {
@@ -2748,7 +2748,7 @@ fn make_world<'f>(
         graph.units.len(),
         &script_scratch,
         |script_id| -> Result<ComputedScript, NamesError> {
-            let ran_as = crate::scripts::placement(Some(home), graph, script_id, heap);
+            let ran_as = crate::scripts::placement(Some(home_root), graph, script_id, heap);
             let Some(script) = graph.units.get(script_id.index()) else {
                 return Err(NamesError::ListFact { row: script_id.index(), what: "build-script unit id out of range" });
             };

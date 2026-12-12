@@ -21,15 +21,6 @@ use bstd::path::Path;
 /// The shelf's folder beneath the home (blaze-toolchain's, which its errors name).
 pub const SHELF: &str = blaze_toolchain::shelf::HOME_SHELF;
 
-/// Windows display spelling of [`SHELF`] for human-facing [`ShelfError::place`] diagnostics.
-const WINDOWS_SHELF: &str = ".blaze\\toolchain";
-
-fn shelf_place_parts(home: &str) -> (&str, char, &'static str) {
-    let trimmed = home.trim_end_matches(['/', '\\']);
-    let use_backslash = cfg!(windows) || trimmed.contains('\\');
-    if use_backslash { (trimmed, '\\', WINDOWS_SHELF) } else { (trimmed, '/', SHELF) }
-}
-
 /// Why the shelf's folder could not be reached: the folder, as a person would look for it,
 /// and what was said.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -96,34 +87,48 @@ impl AsRef<[u8]> for Held<'_> {
 }
 
 impl<'c, 'f> HomeShelf<'c, 'f> {
-    /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
-    /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
-    pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
-        let (trimmed, sep, shelf) = shelf_place_parts(home);
-        let mut place = trimmed.to_owned();
-        place.push(sep);
-        place.push_str(shelf);
-        let failed = |said: String| ShelfError { place: place.clone(), said };
-        let folder = Path::new(SHELF).map_err(|e| failed(format!("{e}")))?;
-        let dir = fs.home(cx, home, &folder).map_err(|e| failed(format!("{e}")))?.read_only();
+    /// The shelf under `home_root` (`$BLAZE_HOME/toolchain` or `$HOME/.blaze/toolchain`), through
+    /// the effect layer's home capability (`Fs::home`): the one way a command reaches a folder
+    /// outside its root.
+    pub fn open_root(
+        cx: &'c Cx,
+        fs: &Fs,
+        home_root: crate::store::HomeRoot<'_>,
+        frame: &'f Frame,
+    ) -> Result<HomeShelf<'c, 'f>, ShelfError> {
+        let place = home_root
+            .format_subpath(blaze_paths::home::names::TOOLCHAIN, frame)
+            .as_str()
+            .to_owned();
+        let dir = home_root
+            .open_subpath(cx, fs, blaze_paths::home::names::TOOLCHAIN, frame)
+            .map_err(|e| ShelfError { place, said: format!("{e}") })?
+            .read_only();
         Ok(HomeShelf { dir, cx, frame })
     }
 
-    /// Opens the shelf under `home`, first ensuring `env.toolchain` is installed and verified
-    /// locally on non-simulated hosts via [`ensure::ensure_local_toolchain_shelf`].
+    /// The shelf under `home` (absolute, as the driver gave it), through the effect layer's
+    /// home capability (`Fs::home`): the one way a command reaches a folder outside its root.
+    pub fn open(cx: &'c Cx, fs: &Fs, home: &str, frame: &'f Frame) -> Result<HomeShelf<'c, 'f>, ShelfError> {
+        Self::open_root(cx, fs, crate::store::HomeRoot::UserHome(home), frame)
+    }
+
+    /// Opens the shelf under `home_root` (`$BLAZE_HOME/toolchain` or `$HOME/.blaze/toolchain`),
+    /// first ensuring `env.toolchain` is installed and verified locally on non-simulated hosts via
+    /// [`ensure::ensure_local_toolchain_shelf`].
     pub(crate) fn open_ensured(
         cx: &'c Cx,
         env: &crate::fetch::FetchEnv<'_>,
-        home: &str,
+        home_root: crate::store::HomeRoot<'_>,
         frame: &'f Frame,
     ) -> Result<HomeShelf<'c, 'f>, ShelfError> {
         if !cx.is_simulated() {
-            let (trimmed, sep, shelf) = shelf_place_parts(home);
-            let mut place = trimmed.to_owned();
-            place.push(sep);
-            place.push_str(shelf);
+            let place = home_root
+                .format_subpath(blaze_paths::home::names::TOOLCHAIN, frame)
+                .as_str()
+                .to_owned();
             let erased = blaze_own::Erased::new(frame);
-            let outcome = match ensure::ensure_local_toolchain_shelf(cx, env, home, erased.handle()) {
+            let outcome = match ensure::ensure_local_toolchain_shelf(cx, env, home_root, erased.handle()) {
                 Ok(outcome) => outcome,
                 Err(e) => return Err(ShelfError { place, said: format!("{e}") }),
             };
@@ -134,7 +139,7 @@ impl<'c, 'f> HomeShelf<'c, 'f> {
                 });
             }
         }
-        HomeShelf::open(cx, &env.fs, home, frame)
+        HomeShelf::open_root(cx, &env.fs, home_root, frame)
     }
 
     fn path(&self, name: &str) -> Result<Path, String> {
@@ -235,12 +240,17 @@ mod tests {
     }
 
     #[test]
-    fn format_shelf_place_handles_posix_and_windows_homes() {
-        assert_eq!(shelf_place_parts(r"C:\Users\runneradmin"), (r"C:\Users\runneradmin", '\\', WINDOWS_SHELF));
-        assert_eq!(shelf_place_parts(r"C:\Users\runneradmin\"), (r"C:\Users\runneradmin", '\\', WINDOWS_SHELF));
-        if !cfg!(windows) {
-            assert_eq!(shelf_place_parts("/u/me"), ("/u/me", '/', SHELF));
-            assert_eq!(shelf_place_parts("/u/me/"), ("/u/me", '/', SHELF));
-        }
+    fn format_shelf_place_handles_posix_and_blaze_home_roots() {
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
+        let posix = crate::store::HomeRoot::UserHome("/u/me/");
+        assert_eq!(
+            posix.format_subpath(blaze_paths::home::names::TOOLCHAIN, &frame).as_str(),
+            "/u/me/.blaze/toolchain"
+        );
+        let blaze_home = crate::store::HomeRoot::BlazeHome("/var/cache/blaze/");
+        assert_eq!(
+            blaze_home.format_subpath(blaze_paths::home::names::TOOLCHAIN, &frame).as_str(),
+            "/var/cache/blaze/toolchain"
+        );
     }
 }

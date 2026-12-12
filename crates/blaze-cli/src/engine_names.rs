@@ -860,7 +860,7 @@ impl<'f> NamesStage<'f> {
         let outlined = handles.outlined;
         let root = handles.root;
         let clock = &handles.env.clock;
-        let home = handles.env.home;
+        let home_root = handles.env.home_root();
         let board = handles.board;
         let workers = handles.workers;
         let kept = handles.env.heap.shared();
@@ -1067,7 +1067,7 @@ impl<'f> NamesStage<'f> {
                                     }
                                 }
                             }
-                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, prev_scope_key, prev_snap, script: script_bytes, macro_module, home, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve, unsafe_policy };
+                            let job = Job { at, crates, all, deps: &deps, uncommitted_snap: None, prev_scope_key, prev_snap, script: script_bytes, macro_module, home_root, env, packs, corrected, procs, kept, shared_prepares: job_prepares, workers, oracle, clock, board, serve, unsafe_policy };
                             job.run(cx, root, task, outlined, alloc)
                         });
                         shown.end(board.now(clock));
@@ -2499,7 +2499,7 @@ impl<'j, 'a: 'j> NamesQueue<'j, 'a> {
             .copied()
             .filter(|&h| h > 0)
             .unwrap_or_else(|| u64::from(prio));
-        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, prev_scope_key, prev_snap, script: script_bytes, macro_module, home: handles.env.home, env, packs: columns.packs,
+        let job = Job { at, crates: columns.crates, all, deps, uncommitted_snap, prev_scope_key, prev_snap, script: script_bytes, macro_module, home_root: handles.env.home_root(), env, packs: columns.packs,
             corrected: columns.corrected, procs: gate.as_ref().ok().copied().flatten(), kept: handles.env.heap.shared(),
             shared_prepares: self.shared_prepares.as_ref().map(crate::names::SharedPrepares::share),
             workers, oracle: handles.oracle, clock: &handles.env.clock, board: handles.board, serve: handles.serve(),
@@ -2720,7 +2720,7 @@ struct Job<'j, 'd> {
     /// succeeding) wakes this `CrateScope` and refreshes both `proc_macro_key` and module-derived
     /// `proc_exports` (Rule 21).
     macro_module: Option<(Input, bool)>,
-    home: Option<&'j str>,
+    home_root: Option<crate::store::HomeRoot<'j>>,
     env: Option<EnvLent<'j, 'j>>,
     packs: crate::job_texts::SyncPacks<'j>,
     corrected: &'j [(u32, &'j str, &'j str)],
@@ -2981,7 +2981,7 @@ impl Job<'_, '_> {
             let record = crate::scripts::payload_parts(bytes).ok_or(blaze_build_script::outputs::RecordError::Layout);
             match record.and_then(|(_, record)| blaze_build_script::outputs::OutputsRef::open(record)) {
                 Ok(outputs) => {
-                    area = crate::scripts::file_area(self.home, &outputs);
+                    area = crate::scripts::file_area(self.home_root, &outputs);
                     Some(outputs.with_area(&area))
                 }
                 Err(error) => return Ok(refuse("a build script's record", blaze_own::format_in!(alloc, "crate `{}`: its build script's record ({:?}) is not an outputs record: {error:?}", krate.input.name, script.name))),

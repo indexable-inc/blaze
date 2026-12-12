@@ -111,10 +111,10 @@ pub(crate) fn run_is_public(_crate_public: bool, ran_as: RanAs) -> bool {
 
 /// How the run of build-script unit `script` is placed: D112 / D175 zero-Wasm choice point,
 /// made before anything runs; the same function the job asks (`job`), so the key and the run agree.
-pub(crate) fn placement(home: Option<&str>, graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> RanAs {
-    match home {
-        Some(home) => {
-            let store = Path::new(home).join(STORE_UNDER_HOME);
+pub(crate) fn placement(home_root: Option<crate::store::HomeRoot<'_>>, graph: &UnitGraph<'_>, script: UnitId, alloc: Alloc<'_>) -> RanAs {
+    match home_root {
+        Some(home_root) => {
+            let store = home_root.store_dir();
             RanAs::of(&blaze_proc_macro::native_unit::placed_in_store(&store, graph, script, MODE, crate::graph::TRIPLE, alloc))
         }
         None => RanAs::of(&placed(graph, script, MODE, alloc)),
@@ -133,11 +133,12 @@ pub(crate) fn payload_parts(payload: &[u8]) -> Option<(RanAs, &[u8])> {
     Some((ran_as, record))
 }
 
-/// The stored files of `outputs` as this command reads them: from the home's file area
-/// (`<home>/.blaze/build-script/files/<sha256 hex>`, `HOME` read at the edge), each mapped
-/// on its first ask ([`blaze_world::StoredFiles`]); no home, no area (each ask refused).
-pub(crate) fn file_area(home: Option<&str>, outputs: &OutputsRef<'_>) -> blaze_world::StoredFiles {
-    let folder = home.map(|home| Path::new(home).join(STORE_UNDER_HOME).join(blaze_build_script::outputs::FILE_AREA));
+/// The stored files of `outputs` as this command reads them: from the canonical home root's
+/// file area (`<home_root>/build-script/files/<sha256 hex>`, honoring `BLAZE_HOME` over `HOME`),
+/// each mapped on its first ask ([`blaze_world::StoredFiles`]); no home root, no area (each ask
+/// refused).
+pub(crate) fn file_area(home_root: Option<crate::store::HomeRoot<'_>>, outputs: &OutputsRef<'_>) -> blaze_world::StoredFiles {
+    let folder = home_root.map(|root| root.store_dir().join(blaze_build_script::outputs::FILE_AREA));
     blaze_world::StoredFiles::new(folder, outputs.stored().map(|file| *file.sha256))
 }
 
@@ -633,7 +634,7 @@ impl<'f> Scripts<'f> {
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
-        let home = env.home.ok_or(SetupError::NoHome)?;
+        let home_root = env.home_root().ok_or(SetupError::NoHome)?;
         let lock_ref: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
         let listed_members = members.ok_or(SetupError::NoMembers)?;
         let mut held_members = blaze_own::Vec::with_capacity_in(listed_members.len(), frame);
@@ -645,7 +646,7 @@ impl<'f> Scripts<'f> {
         let graph = Self::decode_graph(cx, graph_record, frame)?;
         let mut shelf = {
             let _cx = cx.span("scripts: toolchain shelf opened");
-            crate::toolchain::HomeShelf::open_ensured(cx, env, home, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
+            crate::toolchain::HomeShelf::open_ensured(cx, env, home_root, frame).map_err(|e| SetupError::Setting(said(frame, format_args!("toolchain shelf: {e}"))))?
         };
         let mut packages = MembersOnly { members: member_slice, lock: lock_ref, bump };
         let listed = {
@@ -685,7 +686,7 @@ impl<'f> Scripts<'f> {
         members: Option<&[crate::graph::CheckoutDir]>,
         frame: &'f Frame,
     ) -> Result<Scripts<'f>, SetupError<'f>> {
-        if env.home.is_none() {
+        if env.home_root().is_none() {
             return Err(SetupError::NoHome);
         }
         let lock: &'f Lock<'f> = lock.ok_or(SetupError::NoLock)?;
@@ -753,11 +754,10 @@ impl<'f> Scripts<'f> {
         graph_record: &'f [u8],
         frame: &'f Frame,
     ) -> Result<&'f Shared<'f>, SetupError<'f>> {
-        let home = env.home.ok_or(SetupError::NoHome)?;
+        let home_root = env.home_root().ok_or(SetupError::NoHome)?;
         // The heap, for the setting: it lives to the command's end ([`Scripts::open`]).
         let alloc: Alloc<'f> = env.heap.alloc();
-        let mut store = PathBuf::from(home);
-        store.push(STORE_UNDER_HOME);
+        let store = home_root.store_dir();
         let fs_root = probes
             .fs_root(cx)
             .map_err(|error| SetupError::Runtime(crate::work::held_str(error.detail.as_str(), frame)))?;
@@ -1256,14 +1256,14 @@ impl<'a> CommandProbes<'a> {
             .inner
             .fs_root
             .get_or_make(cx, |init_cx| {
-                let Some(home) = self.env.home else {
+                let Some(home_root) = self.env.home_root() else {
                     return Ok::<_, core::convert::Infallible>(Err(ProbeSetupError::from_str(
                         ProbeErrorKind::NativeRunOpen,
-                        "HOME is not set: cannot open reusable filesystem-root capability",
+                        "BLAZE_HOME and HOME are not set: cannot open reusable filesystem-root capability",
                         shared,
                     )));
                 };
-                let opened = blaze_proc_macro::record::open_fs_root(init_cx, &self.env.fs, home).map_err(|error| {
+                let opened = blaze_proc_macro::record::open_fs_root(init_cx, &self.env.fs, home_root.anchor_for_fs()).map_err(|error| {
                     let msg = blaze_text::text_in(shared, |out| {
                         use blaze_text::{PutDisplay as _, Writes as _};
                         out.str("opening command filesystem root: ").put_display(&error)
@@ -1374,7 +1374,7 @@ impl<'a> CommandProbes<'a> {
             .inner
             .rustc_probes
             .get_or_make(cx, |cx| {
-                let Some(home) = self.env.home else {
+                let Some(home_root) = self.env.home_root() else {
                     return Ok::<_, core::convert::Infallible>(Ok(None));
                 };
                 let default_producers;
@@ -1389,7 +1389,7 @@ impl<'a> CommandProbes<'a> {
                     cx,
                     &self.env.fs,
                     &self.env.clock,
-                    home,
+                    home_root,
                     self.env.toolchain,
                     prod,
                     self.env.heap,
@@ -2718,12 +2718,14 @@ mod shared_command_probes_dst {
             cert_dir: None,
             rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
             home: Some("/h"),
+            blaze_home: None,
             cargo_home: None,
             start: None,
             toolchain: blaze_toolchain::PINNED,
             fs: io.need_fs().expect("sim fs"),
             sdk: crate::sdk::NONE_IN_TESTS,
             linux_sysroot: Ok(None),
+            linux_sysroot_env: crate::sdk::LinuxSysrootEnv::default(),
             exe_dir: Err(crate::fetch::ExeDirWhy::NotRead),
             lan_peer: crate::fetch::LanPeerConfig::DISABLED,
             shelf_mode: blaze_proc_macro::clang_shelf::ShelfMode::Offline,
