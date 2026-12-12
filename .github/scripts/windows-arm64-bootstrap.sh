@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Git Bash on the Windows ARM64 runner. Verify the toolchain before extraction.
+version=20261202
+archive="llvm-mingw-$version-ucrt-aarch64"
+sha256=cd0f47fbc4ce22b9b584fc57e0b9a0107fca4230c462c26302415834fa880d0a
+tools=$(mktemp -d "$(cygpath -u "$RUNNER_TEMP")/llvm-mingw.XXXXXXXX")
+(
+  cd "$tools"
+  curl -fsSL --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/$version/$archive.zip" -o "$archive.zip"
+  printf '%s  %s\n' "$sha256" "$archive.zip" | sha256sum -c -
+  # Git Bash's GNU tar cannot read ZIP files. Use the Windows bsdtar.
+  "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$archive.zip"
+)
+
+bin="$tools/$archive/bin"
+CC=$(cygpath -w "$bin/aarch64-w64-mingw32-clang.exe")
+export CC
+# Preserve cmd.exe switches instead of letting MSYS convert them to paths.
+MSYS2_ARG_CONV_EXCL='*' cmd.exe /d /c bootstrap.cmd --stage1
+
+out=target/bootstrap
+compiler="$out/stage1/blaze-bootstrap.exe"
+for exe in "$out/stage0/mblaze.exe" "$compiler"; do
+  header=$("$bin/llvm-readobj.exe" --file-headers "$exe")
+  [[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]] || {
+    echo "::error::$exe is not a native Windows ARM64 executable" >&2
+    exit 1
+  }
+done
+test -s "$out/bootstrap_chain.bzhc01"
+"$compiler" --help
+closure=$("$compiler" build --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml \
+  --target aarch64-unknown-linux-gnu --print-closure)
+printf '%s\n' "$closure"
+[[ "$closure" == *front-smoke* && "$closure" == *helper* ]]
