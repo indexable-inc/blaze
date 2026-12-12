@@ -44,7 +44,7 @@ use blaze_fetch::stream_exec::{
     BOOT_STREAM_MAGIC, BootStreamDecoder, BootStreamEvent, ByteRange, ChunkPriority, ChunkState,
     FaultResolution, LaunchMode, MAX_IDENT_BYTES, MAX_MONOREPO_BINARIES, MAX_URL_BYTES,
     MonorepoIndex, PgoSlotWeight, PgoSpinePackSpec, PgoSpinePlanner, PgoStartupProfile, STREAM_CHUNK_SIZE, STREAM_MAGIC, SlotPayload, StreamAction,
-    StreamBinaryRef, StreamExecError, build_merkle_proof, encode_boot_stream, pack_stream_bundle,
+    StreamBinaryRef, StreamExecError, encode_boot_stream,
     verify_stream_header,
 };
 use blaze_keyed::kind::ReservedTag;
@@ -53,10 +53,9 @@ use blaze_own::{AString, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_remote::store_bundle::{
-    BundleDirEntry, BundlePrefix, StoreBundleLimits, parse_bundle_prefix_checked,
-    plan_missing_segment_ranges, verify_and_decode_range_segment,
+    BundleDirEntry, BundlePrefix, CoalescedSegmentRange, StoreBundleLimits, parse_bundle_prefix_checked,
+    plan_missing_segment_ranges,
 };
-use blaze_remote::wire_segment::VerifiedWireSegment;
 use crate::guarded::{Guarded, guard};
 use blaze_text::{Put, Show, Writes};
 use bstd::Cx;
@@ -157,8 +156,8 @@ pub(crate) enum PrebuiltStreamMode {
     StreamBundleBzst01,
     /// Standalone attested executable bytes carried directly in the verified `BZPA01` envelope.
     StandaloneBinary,
-    /// A signed byte-zero BZSB01 directory followed by verified segment ranges.
-    StoreBundleBzsb01,
+    /// A signed byte-zero BZEX01 directory followed by verified segment ranges.
+    StoreBundleBzex01,
 }
 
 impl PrebuiltStreamMode {
@@ -168,7 +167,7 @@ impl PrebuiltStreamMode {
             PrebuiltStreamMode::StandaloneBinary => 0,
             PrebuiltStreamMode::BootStreamBzbt01 => 1,
             PrebuiltStreamMode::StreamBundleBzst01 => 2,
-            PrebuiltStreamMode::StoreBundleBzsb01 => 3,
+            PrebuiltStreamMode::StoreBundleBzex01 => 3,
         }
     }
 
@@ -178,7 +177,7 @@ impl PrebuiltStreamMode {
             0 => Ok(PrebuiltStreamMode::StandaloneBinary),
             1 => Ok(PrebuiltStreamMode::BootStreamBzbt01),
             2 => Ok(PrebuiltStreamMode::StreamBundleBzst01),
-            3 => Ok(PrebuiltStreamMode::StoreBundleBzsb01),
+            3 => Ok(PrebuiltStreamMode::StoreBundleBzex01),
             _ => Err(StreamDriverError::InvalidPrebuiltEnvelope),
         }
     }
@@ -1137,7 +1136,7 @@ impl Show for StreamDriverError {
                 out.str("BZPA01 prebuilt attestation envelope is malformed or truncated");
             }
             StreamDriverError::InvalidStoreBundle => {
-                out.str("BZSB01 startup directory, segment, or executable layout failed verification");
+                out.str("BZEX01 startup directory, segment, or executable layout failed verification");
             }
             StreamDriverError::InvalidMonorepoIndex => {
                 out.str("monorepo-index.bzmi is malformed or truncated");
@@ -1834,9 +1833,13 @@ impl<D: Driver> StreamChunkStore for LocalCasChunkStore<'_, D> {
         let key = Self::chunk_cas_key(digest);
         match self.lent.get(&key) {
             Ok(Some(held)) => {
+                let start = out_buf.len();
                 out_buf
                     .try_extend_from_slice(alloc, held.bytes)
                     .map_err(|_| StreamDriverError::AllocFailure)?;
+                if !ct_eq_32(&blaze_ids::b3::hash(&out_buf.as_slice()[start..]), digest) {
+                    return Err(StreamDriverError::ChunkStoreFailed);
+                }
                 Ok(true)
             }
             Ok(None) => Ok(false),
@@ -2251,7 +2254,7 @@ impl<'id> StreamExecDriver<'id> {
     }
 
     /// Completes the preemptive Range-GET / peer fetch for a faulted chunk `chunk_id`, verifies it
-    /// via BLAKE3 + Merkle proof, caches & advertises it, and returns the woken parked slot count.
+    /// via BLAKE3 against the authenticated descriptor, caches & advertises it, and returns the woken parked slot count.
     pub(crate) fn complete_lazy_slot_preempt<
         T: StreamTransport,
         S: StreamChunkStore,
@@ -2336,7 +2339,7 @@ impl<'id> StreamExecDriver<'id> {
     }
 
     /// One-shot lazy-slot fault handler: emits deduplicated `PriorityRangeFetch`, fetches via
-    /// fastest peer/origin, verifies BLAKE3 + Merkle proof, stores & wakes parked slots.
+    /// fastest peer/origin, verifies BLAKE3 against the authenticated descriptor, stores & wakes parked slots.
     pub(crate) fn handle_lazy_slot_fault<
         T: StreamTransport,
         S: StreamChunkStore,
@@ -2491,9 +2494,6 @@ impl<'id> StreamExecDriver<'id> {
         };
         *now_us = now_us.saturating_add(elapsed_us);
 
-        let proof = build_merkle_proof(self.scheduler.machine().header().chunks(), chunk_id, alloc)
-            .map_err(StreamDriverError::Stream)?;
-
         let mut out_actions = LinearGuard::new(
             UnmanagedVec::new(),
             move |v: UnmanagedVec<'id, StreamAction>| v.free(alloc),
@@ -2503,7 +2503,7 @@ impl<'id> StreamExecDriver<'id> {
                 source,
                 chunk_id,
                 chunk_buf.as_slice(),
-                &proof,
+                None,
                 elapsed_us,
                 *now_us,
                 &mut out_actions,
@@ -2515,7 +2515,7 @@ impl<'id> StreamExecDriver<'id> {
         for act in out_actions.as_slice() {
             match *act {
                 StreamAction::MapChunkAndPatchSlots { from_local_store: false, .. } => {
-                    // Rule 74: persist ONLY after `on_chunk_received_from` verified BLAKE3 + Merkle proof!
+                    // Rule 74: persist ONLY after `on_chunk_received_from` checked the authenticated descriptor digest.
                     chunk_store.put_chunk(&desc.digest, chunk_buf.as_slice())?;
                 }
                 StreamAction::AdvertiseLocalChunk { digest, chunk_id: adv_id } => {
@@ -3085,6 +3085,9 @@ pub(crate) fn stream_and_verify_prebuilt_payload<'id, D: Driver, T: StreamTransp
                 && let Ok((_, payload)) = decode_prebuilt_envelope(env_buf.as_slice())
                 && payload.starts_with(&BOOT_STREAM_MAGIC)
             {
+                if !ct_eq_32(&blaze_ids::b3::hash(payload), &artifact.bundle_blake3().0) {
+                    return Err(StreamDriverError::InvalidPrebuiltEnvelope);
+                }
                 boot_wire
                     .try_extend_from_slice(alloc, payload)
                     .map_err(|_| StreamDriverError::AllocFailure)?;
@@ -3217,6 +3220,9 @@ pub(crate) fn stream_and_verify_prebuilt_payload<'id, D: Driver, T: StreamTransp
                     && let Ok((_, payload)) = decode_prebuilt_envelope(env_buf.as_slice())
                     && payload.starts_with(&STREAM_MAGIC)
                 {
+                    if !ct_eq_32(&blaze_ids::b3::hash(payload), &artifact.bundle_blake3().0) {
+                        return Err(StreamDriverError::HeaderDigestMismatch);
+                    }
                     hdr_bytes
                         .try_extend_from_slice(alloc, payload)
                         .map_err(|_| StreamDriverError::AllocFailure)?;
@@ -3275,7 +3281,7 @@ pub(crate) fn stream_and_verify_prebuilt_payload<'id, D: Driver, T: StreamTransp
             })
         }
 
-        PrebuiltStreamMode::StoreBundleBzsb01 => Err(StreamDriverError::InvalidPrebuiltEnvelope),
+        PrebuiltStreamMode::StoreBundleBzex01 => Err(StreamDriverError::InvalidPrebuiltEnvelope),
 
         PrebuiltStreamMode::StandaloneBinary => {
             let mut env_buf = LinearGuard::new(
@@ -3288,6 +3294,9 @@ pub(crate) fn stream_and_verify_prebuilt_payload<'id, D: Driver, T: StreamTransp
             let (_, payload) = decode_prebuilt_envelope(env_buf.as_slice())?;
             if payload.is_empty() {
                 return Err(StreamDriverError::BundleEmptyArtifact);
+            }
+            if !ct_eq_32(&blaze_ids::b3::hash(payload), &artifact.bundle_blake3().0) {
+                return Err(StreamDriverError::InvalidPrebuiltEnvelope);
             }
             out_binary
                 .try_extend_from_slice(alloc, payload)
@@ -3322,7 +3331,7 @@ pub(crate) fn run_bzst01_streaming_package<'id, T: StreamTransport, S: StreamChu
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Bzsb01StreamingReport {
+pub(crate) struct Bzex01StreamingReport {
     pub(crate) cold_bytes_fetched_at_launch: u64,
     pub(crate) cold_bytes_fetched: u64,
     pub(crate) fast_path_hits: u32,
@@ -3338,6 +3347,7 @@ fn invalid_store_bundle() -> CliError {
     stream_error_to_cli(&StreamDriverError::InvalidStoreBundle)
 }
 
+#[cfg(feature = "fetch")]
 fn record_race_stats(total: &mut RaceStats, sample: RaceStats) {
     total.races_started = total.races_started.saturating_add(sample.races_started);
     total.lan_wins = total.lan_wins.saturating_add(sample.lan_wins);
@@ -3349,13 +3359,15 @@ fn record_race_stats(total: &mut RaceStats, sample: RaceStats) {
     total.sources_banned = total.sources_banned.saturating_add(sample.sources_banned);
 }
 
+type StartupRange = CoalescedSegmentRange<StoreAlloc>;
+
 struct StoreBundleSource<'a, 'c> {
     cx: &'a Cx,
     fs: &'a Fs,
     cwd: &'a str,
     name: &'a str,
     transport: &'a mut HttpStreamTransport<'c>,
-    peers: &'a [ConfiguredSwarmPeer],
+    profile_dir: &'a Dir<ReadWrite>,
 }
 
 impl StoreBundleSource<'_, '_> {
@@ -3374,21 +3386,87 @@ impl StoreBundleSource<'_, '_> {
             profile_cmd::read_local_range(self.cx, self.fs, self.cwd, self.name, range, alloc)
         }
     }
+
+    fn read_startup_ranges(
+        &mut self,
+        ranges: &[StartupRange],
+        heap: StoreAlloc,
+        mut receive: impl FnMut(&StartupRange, &[u8]) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        #[cfg(feature = "fetch")]
+        if self.is_http() && !ranges.is_empty() {
+            use blaze_http::driver::Fetched;
+            use blaze_http::{Method, Range, Request, mailbox};
+
+            let shared = self.transport.shared;
+            let https_only = self.name.starts_with("https://");
+            let handle = self.transport.ensure_handle(https_only)
+                .map_err(|err| stream_error_to_cli(&err))?;
+            // The mailbox belongs to this plan. Keys are plan indices, so out-of-order
+            // completions never select a segment by arrival order.
+            let (tx, rx) = blaze_core::chan::unbounded::<(u64, Fetched<'static>)>();
+            let mut pending = ranges.iter().enumerate();
+            let mut in_flight = 0;
+            loop {
+                while in_flight < 8 {
+                    let Some((index, span)) = pending.next() else { break };
+                    let request = Request {
+                        method: Method::Get,
+                        url: blaze_own::String::from_str_in(self.name, shared),
+                        range: Some(Range { first: span.start_offset, last: Some(span.end_offset - 1) }),
+                        headers: blaze_own::Vec::new_in(shared),
+                        body: blaze_own::Vec::new_in(shared),
+                        gzip: false,
+                        most: span.byte_len(),
+                        https_only,
+                    };
+                    let key = u64::try_from(index).map_err(|_| invalid_store_bundle())?;
+                    handle.fetch(request, STREAM_HTTP_TIMEOUT, key, &tx);
+                    in_flight += 1;
+                }
+                if in_flight == 0 {
+                    return Ok(());
+                }
+                let wait = STREAM_HTTP_TIMEOUT.saturating_add(STREAM_HTTP_WAIT_SLACK);
+                let (key, fetched) = mailbox::answer("BZEX01 startup ranges", &rx, wait)
+                    .map_err(|_| stream_error_to_cli(&StreamDriverError::TransportTimedOut))?
+                    .ok_or_else(|| stream_error_to_cli(&StreamDriverError::TransportFailed))?;
+                let index = usize::try_from(key).map_err(|_| invalid_store_bundle())?;
+                let span = ranges.get(index).ok_or_else(invalid_store_bundle)?;
+                let body = match fetched {
+                    Fetched::Answered { status: 206, body, .. } => body,
+                    Fetched::Answered { status, .. } => return Err(stream_error_to_cli(&StreamDriverError::HttpStatus { status })),
+                    Fetched::Failed(_) => return Err(stream_error_to_cli(&StreamDriverError::TransportFailed)),
+                    Fetched::TimedOut => return Err(stream_error_to_cli(&StreamDriverError::TransportTimedOut)),
+                };
+                receive(span, body.as_slice())?;
+                in_flight -= 1;
+            }
+        }
+        for span in ranges {
+            let wire = self.read(span.start_offset..span.end_offset, heap)
+                .map_err(|error| error.into_cli(heap))?;
+            receive(span, wire.as_slice())?;
+        }
+        Ok(())
+    }
 }
 
-pub(crate) struct Bzsb01StreamingSession<'a, 'c, D: Driver> {
+pub(crate) struct Bzex01StreamingSession<'a, 'c, D: Driver> {
     source: StoreBundleSource<'a, 'c>,
     lent: &'a Lent<D, StoreAlloc>,
     prefix: BundlePrefix<StoreAlloc>,
     complete: blaze_own::Vec<bool, StoreAlloc>,
-    report: Bzsb01StreamingReport,
+    // Sorted by bundle index. Some(empty) also caches an entirely negative lookup.
+    cold_profile: Option<BundlePages>,
+    report: Bzex01StreamingReport,
     alloc: StoreAlloc,
     startup: usize,
     next_cold: usize,
 }
 
-impl<D: Driver> Bzsb01StreamingSession<'_, '_, D> {
-    pub(crate) fn report(&self) -> Bzsb01StreamingReport {
+impl<D: Driver> Bzex01StreamingSession<'_, '_, D> {
+    pub(crate) fn report(&self) -> Bzex01StreamingReport {
         self.report
     }
 
@@ -3411,18 +3489,54 @@ impl<D: Driver> Bzsb01StreamingSession<'_, '_, D> {
             return Ok(false);
         }
         let entry = self.prefix.entries[index];
-        let wire = self.source.read(entry.wire_offset..entry.wire_end(), self.alloc)
-            .map_err(|error| error.into_cli(self.alloc))?;
-        let verified = verify_and_decode_range_segment(entry, wire.as_slice(), StoreBundleLimits::DEFAULT, self.alloc)
-            .map_err(|_| invalid_store_bundle())?;
-        consume_bundle_segment(self.lent, entry, wire.as_slice(), &verified, None)
-            .map_err(|err| stream_error_to_cli(&err))?;
-        self.lent.commit().map_err(|error| ProfileCliError::from(error).into_cli(self.alloc))?;
-        self.complete(index, entry.wire_len);
+        let heap = self.alloc;
+        let cached = profile_cmd::cached_bundle_segment(self.lent, &entry)
+            .map_err(|error| error.into_cli(heap))?;
+        // Keep the all-CAS path free of profile I/O. On the first cold miss,
+        // own the remaining matching bytes so the lock and decoded registry
+        // are released before any transport request or segment decode.
+        if cached.is_none() && self.cold_profile.is_none() {
+            let hits = with_brand(|brand| {
+                let alloc = BrandedAlloc::new(heap, brand);
+                profile_cmd::with_profile(self.source.cx, self.source.profile_dir, &alloc, |profile| {
+                    let mut hits = BundlePages::new_in(heap);
+                    for (i, candidate) in self.prefix.entries.iter().enumerate().skip(self.startup) {
+                        if !self.complete[i]
+                            && let Some(raw) = profile_cmd::profile_segment(profile, candidate)
+                        {
+                            hits.push((candidate.index, blaze_own::Vec::from_slice_in(raw, heap)));
+                        }
+                    }
+                    Ok(hits)
+                })
+            }).map_err(|error| error.into_cli(heap))?;
+            self.cold_profile = Some(hits);
+        }
+        let local = cached.or_else(|| {
+            let hits = self.cold_profile.as_ref()?;
+            let pos = hits.binary_search_by_key(&entry.index, |(i, _)| *i).ok()?;
+            Some(hits[pos].1.as_slice())
+        });
+        if let Some(raw) = local {
+            entry.verify_raw(raw).map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
+            consume_bundle_segment(self.lent, entry, raw, None)
+                .map_err(|error| error.into_cli(heap))?;
+            self.report.fast_path_hits += 1;
+            self.report.bytes_saved_via_range = self.report.bytes_saved_via_range.saturating_add(entry.wire_len);
+        } else {
+            let wire = self.source.read(entry.wire_offset..entry.wire_end(), heap)
+                .map_err(|error| error.into_cli(heap))?;
+            decode_bundle_segment(self.lent, entry, wire.as_slice(), heap, None)
+                .map_err(|error| error.into_cli(heap))?;
+        }
+        if cached.is_none() {
+            self.lent.commit().map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
+        }
+        self.complete(index, if local.is_some() { 0 } else { entry.wire_len });
         Ok(true)
     }
 
-    /// Downloads one remaining cold segment, without holding the child process's wait.
+    /// Completes one remaining cold segment from cache or transport while the child runs.
     pub(crate) fn step_background_cold_prefetch(&mut self) -> Result<bool, CliError> {
         while self.next_cold < self.prefix.entries.len() {
             let index = self.next_cold;
@@ -3439,30 +3553,40 @@ impl<D: Driver> Bzsb01StreamingSession<'_, '_, D> {
 
 type BundlePages = blaze_own::Vec<(u32, blaze_own::Vec<u8, StoreAlloc>), StoreAlloc>;
 
-fn consume_bundle_segment<D: Driver, A: Allocator + Copy>(
+fn decode_bundle_segment<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     entry: BundleDirEntry,
     wire: &[u8],
-    verified: &VerifiedWireSegment<'_, A>,
-    executable: Option<(&mut BundlePages, StoreAlloc)>,
-) -> Result<(), StreamDriverError> {
-    let mut executable = executable;
-    for (key, tag, payload) in verified.iter() {
+    heap: StoreAlloc,
+    pages: Option<&mut BundlePages>,
+) -> Result<(), ProfileCliError> {
+    let raw = entry.decode_raw(wire, heap)?;
+    consume_bundle_segment(lent, entry, raw.as_slice(), pages.map(|pages| (pages, heap)))
+}
+
+fn consume_bundle_segment<D: Driver>(
+    lent: &Lent<D, StoreAlloc>,
+    entry: BundleDirEntry,
+    raw: &[u8],
+    mut executable: Option<(&mut BundlePages, StoreAlloc)>,
+) -> Result<(), ProfileCliError> {
+    for (key, tag, payload) in profile_cmd::bundle_records(entry, raw)? {
         if tag != profile_cmd::EXECUTABLE_PAGE_TAG {
             continue;
         }
-        let index = profile_cmd::executable_page_index(key, tag).ok_or(StreamDriverError::InvalidStoreBundle)?;
-        let (pages, alloc) = executable.as_mut().ok_or(StreamDriverError::InvalidStoreBundle)?;
+        let index = profile_cmd::executable_page_index(key, tag)
+            .ok_or(ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
+        let (pages, alloc) = executable.as_mut()
+            .ok_or(ProfileCliError::Transport(StreamDriverError::InvalidStoreBundle))?;
         let mut bytes = blaze_own::Vec::new_in(*alloc);
         bytes.extend_from_slice(payload);
         pages.push((index, bytes));
     }
-    profile_cmd::cache_verified_bundle_segment(lent, &entry, wire)
-        .map_err(|_| StreamDriverError::ChunkStoreFailed)
+    profile_cmd::cache_verified_bundle_segment(lent, &entry, raw)
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit profile, transport, store and launch capabilities")]
-pub(crate) fn run_bzsb01_streaming_package<'id, D: Driver, T>(
+pub(crate) fn run_bzex01_streaming_package<'id, D: Driver, T>(
     cx: &Cx,
     fs: &Fs,
     cwd: &str,
@@ -3474,10 +3598,10 @@ pub(crate) fn run_bzsb01_streaming_package<'id, D: Driver, T>(
     peers: &[ConfiguredSwarmPeer],
     transport: &mut HttpStreamTransport<'_>,
     alloc: &BrandedAlloc<'id, StoreAlloc>,
-    launch: impl FnOnce(&[u8], &mut Bzsb01StreamingSession<'_, '_, D>) -> Result<T, CliError>,
-) -> Result<(T, Bzsb01StreamingReport), CliError> {
+    launch: impl FnOnce(&[u8], &mut Bzex01StreamingSession<'_, '_, D>) -> Result<T, CliError>,
+) -> Result<(T, Bzex01StreamingReport), CliError> {
     let heap = *alloc.alloc();
-    let mut source = StoreBundleSource { cx, fs, cwd, name, transport, peers };
+    let mut source = StoreBundleSource { cx, fs, cwd, name, transport, profile_dir };
     let prefix = match expected_prefix {
         Some(signed) => {
             let length = u64::try_from(signed.len()).map_err(|_| invalid_store_bundle())?;
@@ -3496,38 +3620,31 @@ pub(crate) fn run_bzsb01_streaming_package<'id, D: Driver, T>(
     if prefix.header.target.as_str() != target || prefix.entries.is_empty() {
         return Err(invalid_store_bundle());
     }
-    // Unmarked v1 bundles have no authenticated executable/cold partition.
+    // A zero startup count declares no partition, so verify every segment before launch.
     let startup = if prefix.header.startup_segments == 0 {
         prefix.entries.len()
     } else {
         usize::try_from(prefix.header.startup_segments).map_err(|_| invalid_store_bundle())?
     };
+    let entries = prefix.entries.as_slice().get(..startup).ok_or_else(invalid_store_bundle)?;
     let mut pages = BundlePages::new_in(heap);
     let mut complete = blaze_own::Vec::new_in(heap);
     profile_cmd::with_profile(cx, profile_dir, alloc, |profile| {
-        for (index, entry) in prefix.entries.iter().enumerate() {
+        for entry in entries {
             let hit = profile_cmd::cached_bundle_segment(lent, entry)?
                 .or_else(|| profile_cmd::profile_segment(profile, entry));
-            if let Some(wire) = hit {
-                let verified = verify_and_decode_range_segment(*entry, wire, StoreBundleLimits::DEFAULT, heap)?;
-                let executable = (index < startup).then_some((&mut pages, heap));
-                consume_bundle_segment(lent, *entry, wire, &verified, executable)
-                    .map_err(|_| ProfileCliError::Input("cached BZSB01 segment or executable layout failed verification"))?;
+            if let Some(raw) = hit {
+                entry.verify_raw(raw)?;
+                consume_bundle_segment(lent, *entry, raw, Some((&mut pages, heap)))?;
             }
             complete.push(hit.is_some());
         }
         Ok(())
     }).map_err(|error| error.into_cli(heap))?;
-    let mut cached = blaze_own::Vec::new_in(heap);
-    for (entry, &hit) in prefix.entries.iter().zip(complete.iter()) {
-        if hit {
-            cached.push(entry.digest);
-        }
-    }
-    cached.sort_unstable();
-    let plan = plan_missing_segment_ranges(&prefix.entries, |digest| cached.binary_search(digest).is_ok(), 0, heap)
+    complete.resize(prefix.entries.len(), false);
+    let plan = plan_missing_segment_ranges(entries, |entry| complete[entry.index as usize], 0, heap)
         .map_err(|_| invalid_store_bundle())?;
-    let report = Bzsb01StreamingReport {
+    let mut report = Bzex01StreamingReport {
         cold_bytes_fetched_at_launch: 0,
         cold_bytes_fetched: 0,
         fast_path_hits: plan.cached_segments,
@@ -3538,33 +3655,60 @@ pub(crate) fn run_bzsb01_streaming_package<'id, D: Driver, T>(
         race_stats: RaceStats::ZERO,
         bytes_downloaded: 0,
     };
-    let mut session = Bzsb01StreamingSession {
-        source, lent, prefix, complete, report, alloc: heap, startup, next_cold: startup,
-    };
-    for index in 0..startup {
-        if session.complete[index] {
-            continue;
-        }
-        let entry = session.prefix.entries[index];
-        #[cfg(feature = "fetch")]
-        if session.source.is_http() && !session.source.peers.is_empty() {
-            let (_, stats) = range_race::race_wire(
-                session.source.transport, session.source.name, session.source.peers, entry,
-                |wire, verified| consume_bundle_segment(lent, entry, wire, &verified, Some((&mut pages, heap))),
-            ).map_err(|err| stream_error_to_cli(&err))?;
-            record_race_stats(&mut session.report.race_stats, stats);
-            session.complete(index, entry.wire_len);
-            continue;
-        }
-        let wire = session.source.read(entry.wire_offset..entry.wire_end(), heap)
-            .map_err(|error| error.into_cli(heap))?;
-        let verified = verify_and_decode_range_segment(entry, wire.as_slice(), StoreBundleLimits::DEFAULT, heap)
-            .map_err(|_| invalid_store_bundle())?;
-        consume_bundle_segment(lent, entry, wire.as_slice(), &verified, Some((&mut pages, heap)))
+    let ranges = plan.ranges.as_slice();
+    // Peers address individual digests. Only a singleton plan can race a peer
+    // without breaking up a merged request or serializing independent spans.
+    #[cfg(feature = "fetch")]
+    let ranges = if source.is_http() && !peers.is_empty()
+        && let [span] = ranges
+        && let &[index] = span.segment_indices.as_slice()
+    {
+        let entry = entries[index];
+        let (raw, stats) = range_race::race_wire(source.transport, source.name, peers, entry)
             .map_err(|err| stream_error_to_cli(&err))?;
-        session.complete(index, entry.wire_len);
+        consume_bundle_segment(lent, entry, raw.as_slice(), Some((&mut pages, heap)))
+            .map_err(|error| error.into_cli(heap))?;
+        record_race_stats(&mut report.race_stats, stats);
+        complete[index] = true;
+        &ranges[..0]
+    } else {
+        ranges
+    };
+    #[cfg(not(feature = "fetch"))]
+    let _ = peers;
+    source.read_startup_ranges(ranges, heap, |span, body| {
+        for segment in span.split_response(entries, body).map_err(|_| invalid_store_bundle())? {
+            let (index, entry, wire) = segment.map_err(|_| invalid_store_bundle())?;
+            if complete[index] {
+                return Err(invalid_store_bundle());
+            }
+            decode_bundle_segment(lent, entry, wire, heap, Some(&mut pages))
+                .map_err(|error| error.into_cli(heap))?;
+            complete[index] = true;
+        }
+        Ok(())
+    })?;
+    if !complete.as_slice()[..startup].iter().all(|&done| done) {
+        return Err(invalid_store_bundle());
     }
+    report.segments_completed += plan.missing_segments;
+    report.bytes_downloaded = plan.range_fetch_bytes;
+    let mut session = Bzex01StreamingSession {
+        source, lent, prefix, complete, cold_profile: None, report, alloc: heap, startup, next_cold: startup,
+    };
     lent.commit().map_err(|error| ProfileCliError::from(error).into_cli(heap))?;
+    let binary = assemble_bundle_image(pages, session.prefix.header.executable_len, heap)?;
+    session.report.cold_bytes_fetched_at_launch = session.report.cold_bytes_fetched;
+    let result = launch(binary.as_slice(), &mut session)?;
+    while session.step_background_cold_prefetch()? {}
+    Ok((result, session.report()))
+}
+
+fn assemble_bundle_image(
+    mut pages: BundlePages,
+    executable_len: u64,
+    heap: StoreAlloc,
+) -> Result<blaze_own::Vec<u8, StoreAlloc>, CliError> {
     pages.sort_unstable_by_key(|(index, _)| *index);
     let mut binary = blaze_own::Vec::new_in(heap);
     for (expected, (index, page)) in pages.iter().enumerate() {
@@ -3573,13 +3717,172 @@ pub(crate) fn run_bzsb01_streaming_package<'id, D: Driver, T>(
         }
         binary.extend_from_slice(page.as_slice());
     }
-    if binary.is_empty() {
+    // Consecutive indices alone cannot distinguish a full image from its prefix.
+    // The authenticated size covers executable pages in every partition.
+    if binary.is_empty() || u64::try_from(binary.len()).ok() != Some(executable_len) {
         return Err(invalid_store_bundle());
     }
-    session.report.cold_bytes_fetched_at_launch = session.report.cold_bytes_fetched;
-    let result = launch(binary.as_slice(), &mut session)?;
-    while session.step_background_cold_prefetch()? {}
-    Ok((result, session.report()))
+    Ok(binary)
+}
+
+// A held descriptor pins the inode until the child exits, including when an
+// interpreter reopens a script by name. Neither launch path resolves the cache name.
+#[cfg(unix)]
+struct PinnedExecutable {
+    file: blaze_sys::posix::io::OwnedFd,
+    program: FixedString<96>,
+    stamp: bstd::fs::Stamp,
+}
+
+#[cfg(unix)]
+impl PinnedExecutable {
+    fn checked_path(&self) -> Result<&str, CliError> {
+        if executable_stamp(self.file.fd())? != self.stamp {
+            return Err(invalid_store_bundle());
+        }
+        self.program.text().map_err(|_| invalid_store_bundle())
+    }
+}
+
+#[cfg(unix)]
+fn executable_stamp(fd: blaze_sys::Fd) -> Result<bstd::fs::Stamp, CliError> {
+    use blaze_sys::posix::proc::{S_IFMT, S_IFREG, stat_fd};
+
+    let stat = stat_fd(fd).map_err(|_| invalid_store_bundle())?;
+    if stat.st_mode & S_IFMT != S_IFREG || stat.st_ino == 0 || stat.st_nlink > 1 {
+        return Err(invalid_store_bundle());
+    }
+    #[cfg(target_os = "linux")]
+    let dev = stat.st_dev;
+    #[cfg(target_os = "macos")]
+    let dev = u64::from(stat.st_dev.cast_unsigned());
+    let ns = |s: i64, n: i64| s.cast_unsigned().wrapping_mul(1_000_000_000).wrapping_add(n.cast_unsigned());
+    Ok(bstd::fs::Stamp {
+        dev,
+        ino: stat.st_ino,
+        len: u64::try_from(stat.st_size).map_err(|_| invalid_store_bundle())?,
+        modified_ns: if stat.st_mtime < 0 {
+            0
+        } else {
+            stat.st_mtime.cast_unsigned().saturating_mul(1_000_000_000)
+                .saturating_add(stat.st_mtime_nsec.cast_unsigned())
+        },
+        changed_ns: ns(stat.st_ctime, stat.st_ctime_nsec),
+    })
+}
+
+#[cfg(unix)]
+fn verify_open_executable(fd: blaze_sys::Fd, expected: &[u8]) -> Result<bstd::fs::Stamp, CliError> {
+    let before = executable_stamp(fd)?;
+    if usize::try_from(before.len).ok() != Some(expected.len()) {
+        return Err(invalid_store_bundle());
+    }
+    let mut scratch = [0; 16384];
+    let mut at = 0;
+    while at < expected.len() {
+        let len = scratch.len().min(expected.len() - at);
+        let offset = u64::try_from(at).map_err(|_| invalid_store_bundle())?;
+        let n = blaze_sys::posix::io::pread(fd, &mut scratch[..len], offset)
+            .map_err(|_| invalid_store_bundle())?;
+        if n == 0 || scratch[..n] != expected[at..at + n] {
+            return Err(invalid_store_bundle());
+        }
+        at += n;
+    }
+    if executable_stamp(fd)? != before {
+        return Err(invalid_store_bundle());
+    }
+    Ok(before)
+}
+
+// Linux needs no named publication or reusable receipt. Seal first, then
+// authenticate exactly the object the kernel will execute.
+#[cfg(target_os = "linux")]
+fn sealed_executable(bytes: &[u8]) -> Result<PinnedExecutable, CliError> {
+    use blaze_sys::posix::io::{MemfdExec, MemfdFlags, Seals, add_seals, memfd_create, probe_memfd_exec, write};
+    use blaze_sys::posix::proc::change_mode;
+
+    let failed = |_| stream_error_to_cli(&StreamDriverError::LaunchFailed);
+    let flags = MemfdFlags::CLOSE_ON_EXEC.with(MemfdFlags::ALLOW_SEALING);
+    let flags = match probe_memfd_exec().map_err(failed)? {
+        MemfdExec::Supported => flags.with(MemfdFlags::EXEC),
+        MemfdExec::LegacyKernel => flags,
+        MemfdExec::Denied(error) => return Err(failed(error)),
+    };
+    let file = memfd_create(blaze_sys::Path::new(c"blaze-bundle"), flags).map_err(failed)?;
+    let fd = file.fd();
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let n = write(fd, remaining).map_err(failed)?;
+        if n == 0 {
+            return Err(invalid_store_bundle());
+        }
+        remaining = &remaining[n..];
+    }
+    change_mode(fd, 0o500).map_err(failed)?;
+    add_seals(fd, Seals::WRITE.with(Seals::GROW).with(Seals::SHRINK).with(Seals::SEAL)).map_err(failed)?;
+    let stamp = verify_open_executable(fd, bytes)?;
+    let mut program = FixedString::new();
+    // The parent keeps its CLOEXEC descriptor through wait, even for shebangs.
+    let _ = program.str("/proc/").int(blaze_sys::linux::getpid()).str("/fd/").int(fd.raw());
+    Ok(PinnedExecutable { file, program, stamp })
+}
+
+#[cfg(target_os = "macos")]
+fn with_private_executable<T>(
+    home: &str,
+    bytes: &[u8],
+    launch: impl FnOnce(&PinnedExecutable) -> Result<T, CliError>,
+) -> Result<T, CliError> {
+    use blaze_sys::posix::io::{CWD, OpenFlags, getentropy, openat, write};
+    use blaze_sys::posix::proc::{Unlink, change_mode, unlink_at};
+
+    // Never reuse a cache inode. Even chmod cannot revoke an existing writer.
+    // Create without access permissions and grant only read/execute after writing.
+    let failed = |_| stream_error_to_cli(&StreamDriverError::LaunchFailed);
+    let mut nonce = [0; 16];
+    getentropy(&mut nonce).map_err(failed)?;
+    let mut hex = [0; 32];
+    let mut name = FixedString::<96>::new();
+    let _ = name.str(".blaze-exec-").str(blaze_hex::encode_array_str::<16, 32>(&nonce, &mut hex));
+    let mut base = [0; 4096];
+    let directory = blaze_sys::Path::in_buffer(home.as_bytes(), &mut base).map_err(failed)?;
+    let dir = openat(CWD, directory, OpenFlags::READ.with(OpenFlags::DIRECTORY).with(OpenFlags::CLOSE_ON_EXEC), 0)
+        .map_err(failed)?;
+    let mut buffer = [0; 96];
+    let path = blaze_sys::Path::in_buffer(name.as_str().as_bytes(), &mut buffer).map_err(failed)?;
+    let flags = OpenFlags::CLOSE_ON_EXEC.with(OpenFlags::NO_FOLLOW);
+    let writer = openat(dir.fd(), path, flags.with(OpenFlags::CREATE).with(OpenFlags::EXCLUSIVE).with(OpenFlags::WRITE), 0)
+        .map_err(failed)?;
+    let result = (|| {
+        let fd = writer.fd();
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            let n = write(fd, remaining).map_err(failed)?;
+            if n == 0 {
+                return Err(invalid_store_bundle());
+            }
+            remaining = &remaining[n..];
+        }
+        change_mode(fd, 0o500).map_err(failed)?;
+        let original = executable_stamp(fd)?;
+        // Keep the inode live across the handoff to the read-only descriptor.
+        // Darwin volfs also pins interpreter reopens independently of the name.
+        let mut program = FixedString::new();
+        let _ = program.str("/.vol/").int(original.dev).str("/").int(original.ino);
+        let mut lookup = [0; 96];
+        let volume_path = blaze_sys::Path::in_buffer(program.as_str().as_bytes(), &mut lookup).map_err(failed)?;
+        let file = openat(CWD, volume_path, flags.with(OpenFlags::READ).with(OpenFlags::NONBLOCK), 0)
+            .map_err(failed)?;
+        drop(writer);
+        let stamp = verify_open_executable(file.fd(), bytes)?;
+        if stamp.dev != original.dev || stamp.ino != original.ino {
+            return Err(invalid_store_bundle());
+        }
+        launch(&PinnedExecutable { file, program, stamp })
+    })();
+    unlink_at(dir.fd(), path, Unlink::File).map_err(failed)?;
+    result
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit command capabilities and stream coordinates")]
@@ -3608,39 +3911,35 @@ fn execute_store_bundle<D: Driver>(
     let mut image_len = 0;
     let (status, report) = with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap, brand);
-        run_bzsb01_streaming_package(
+        run_bzex01_streaming_package(
             cx, fs, cwd.as_str(), &profile, lent, source, signed_prefix, target, peers, transport, &alloc,
             |bytes, cold| {
-                image_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                let digest = blaze_ids::b3::hash(bytes);
-                let mut hex = [0; 64];
-                let digest = blaze_hex::encode_array_str::<32, 64>(&digest, &mut hex);
-                let mut leaf = FixedString::<96>::new();
-                let _ = leaf.str("run-bin-").str(digest);
-                let path = Path::new(leaf.as_str())?;
-                if profile.stat(cx, &path)?.is_none() {
-                    profile.publish_new_synced(cx, &path, Content::bytes(bytes))?;
+                image_len = u64::try_from(bytes.len()).map_err(|_| invalid_store_bundle())?;
+                let mut launch = |program: LaunchProgram<'_>| {
+                    launch_verified_executable_during(
+                        cx, fs, env, host, user_home, flags, program, command, frame,
+                        || {
+                            // The child is running independently while the parent services cold ranges.
+                            while cold.step_background_cold_prefetch()? {}
+                            Ok(())
+                        },
+                    )
+                };
+                if cx.is_simulated() {
+                    use blaze_ids::extent::{ExtentKind, ExtentRef, STORE_EXTENT_ALIGNMENT};
+                    let digest = ExtentRef::new(ExtentKind::Executable, STORE_EXTENT_ALIGNMENT, bytes).id.0;
+                    let mut hex = [0; 64];
+                    let encoded = blaze_hex::encode_array_str::<32, 64>(&digest, &mut hex);
+                    let mut leaf = FixedString::<96>::new();
+                    let _ = leaf.str("run-bin-").str(encoded);
+                    let path = Path::new(leaf.as_str())?;
+                    let mut relative = FixedString::<112>::new();
+                    let _ = relative.str("profile/").str(leaf.as_str());
+                    let executable = root.format_subpath(relative.as_str(), frame);
+                    profile.publish_synced(cx, &path, Content::bytes(bytes))?;
+                    return launch(LaunchProgram::Path(executable.as_str()));
                 }
-                let mut existing = bstd::mem::Bytes::new_in(frame, "verify BZSB01 launch image");
-                profile.read_all_confined(cx, &path, &mut existing)?;
-                if existing.as_slice() != bytes {
-                    return Err(invalid_store_bundle());
-                }
-                let mut relative = FixedString::<112>::new();
-                let _ = relative.str("profile/").str(leaf.as_str());
-                let executable = root.format_subpath(relative.as_str(), frame);
-                #[cfg(unix)]
-                if !cx.is_simulated() {
-                    chmod_prebuilt_executable(executable.as_str()).map_err(|error| stream_error_to_cli(&error))?;
-                }
-                launch_verified_executable_during(
-                    cx, fs, env, host, user_home, flags, executable.as_str(), command, frame,
-                    || {
-                        // The child is running independently while the parent services cold ranges.
-                        while cold.step_background_cold_prefetch()? {}
-                        Ok(())
-                    },
-                )
+                with_pinned_executable(user_home, bytes, launch)
             },
         )
     })?;
@@ -3660,7 +3959,7 @@ fn execute_store_bundle<D: Driver>(
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit command capabilities and stream coordinates")]
-pub(crate) fn execute_bzsb01<D: Driver>(
+pub(crate) fn execute_bzex01<D: Driver>(
     cx: &Cx,
     fs: &Fs,
     env: &Env,
@@ -3679,37 +3978,26 @@ pub(crate) fn execute_bzsb01<D: Driver>(
     ).map(|(status, _)| status)
 }
 
-/// Marks a materialized prebuilt executable path `0o755` via `blaze_sys::posix` (`openat` +
-/// `fchmod`, zero `unsafe`).
-#[cfg(unix)]
-pub(crate) fn chmod_prebuilt_executable(abs_path: &str) -> Result<(), StreamDriverError> {
-    use blaze_sys::posix::io::{CWD, OpenFlags, openat};
-    use blaze_sys::posix::proc::change_mode;
-
-    let bytes = abs_path.as_bytes();
-    let mut buf = [0u8; 4096];
-    if bytes.len() >= buf.len() || bytes.contains(&0) {
-        return Err(StreamDriverError::LaunchFailed);
+fn with_pinned_executable(
+    home: &str,
+    bytes: &[u8],
+    launch: impl FnOnce(LaunchProgram<'_>) -> Result<Status, CliError>,
+) -> Result<Status, CliError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = home;
+        let pinned = sealed_executable(bytes)?;
+        launch(LaunchProgram::Pinned(&pinned))
     }
-    let Some(dst) = buf.get_mut(..bytes.len()) else {
-        return Err(StreamDriverError::LaunchFailed);
-    };
-    dst.copy_from_slice(bytes);
-    let Some(with_nul) = buf.get(..=bytes.len()) else {
-        return Err(StreamDriverError::LaunchFailed);
-    };
-    let Ok(cstr) = core::ffi::CStr::from_bytes_with_nul(with_nul) else {
-        return Err(StreamDriverError::LaunchFailed);
-    };
-    let fd = openat(
-        CWD,
-        blaze_sys::Path::new(cstr),
-        OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC),
-        0,
-    )
-    .map_err(|_| StreamDriverError::LaunchFailed)?;
-    change_mode(fd.fd(), 0o755).map_err(|_| StreamDriverError::LaunchFailed)?;
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        with_private_executable(home, bytes, |pinned| launch(LaunchProgram::Pinned(pinned)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (home, bytes, launch);
+        Err(stream_error_to_cli(&StreamDriverError::LaunchFailed))
+    }
 }
 
 /// Streams, verifies, materializes, sandboxes, and directly launches a verified GitHub Actions
@@ -3734,7 +4022,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     let Some(home) = home_str else {
         return Err(stream_error_to_cli(&StreamDriverError::LaunchFailed));
     };
-    if plan.stream_mode == PrebuiltStreamMode::StoreBundleBzsb01 {
+    if plan.stream_mode == PrebuiltStreamMode::StoreBundleBzex01 {
         if plan.payload_url.is_empty() || flags.offline {
             return Err(invalid_store_bundle());
         }
@@ -3760,7 +4048,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     let erased = blaze_own::Erased::new(frame);
     let alloc = erased.handle();
 
-    let (bin_abs_path, report) = with_brand(move |brand| -> Result<(FixedString<512>, StreamedPrebuiltReport), StreamDriverError> {
+    with_brand(|brand| {
         let ba = BrandedAlloc::new(alloc, brand);
         let mut binary_bytes = LinearGuard::new(
             UnmanagedVec::new(),
@@ -3774,77 +4062,31 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
             chunk_store,
             &mut binary_bytes,
             &ba,
-        )?;
+        ).map_err(|error| stream_error_to_cli(&error))?;
         if binary_bytes.is_empty() {
-            return Err(StreamDriverError::BundleEmptyArtifact);
+            return Err(stream_error_to_cli(&StreamDriverError::BundleEmptyArtifact));
         }
 
-        // Materialize verified binary under `<home>/.blaze/prebuilt-bins/<blake3_hex>/<bin>`.
-        let bin_digest = blaze_ids::b3::hash(binary_bytes.as_slice());
-        let mut digest_hex_buf = [0u8; 64];
-        let digest_hex = blaze_hex::encode_array_str::<32, 64>(&bin_digest, &mut digest_hex_buf);
-
-        let mut dir_rel = FixedString::<256>::new();
-        let _ = dir_rel.str(PREBUILT_BINS_DIR).str("/").str(digest_hex);
-        if dir_rel.is_refused() {
-            return Err(StreamDriverError::LaunchFailed);
-        }
-        let dir_rel_path =
-            Path::new(dir_rel.as_str()).map_err(|_: BstdPathError| StreamDriverError::LaunchFailed)?;
-        let bin_dir = fs
-            .home(cx, home, &dir_rel_path)
-            .map_err(|_: HomeError| StreamDriverError::LaunchFailed)?;
-        let bin_name = artifact.bin();
-        let bin_rel =
-            Path::new(bin_name).map_err(|_: BstdPathError| StreamDriverError::LaunchFailed)?;
-        let already_exists = bin_dir
-            .stat(cx, &bin_rel)
-            .ok()
-            .flatten()
-            .is_some_and(|meta| !meta.dir && meta.len == report.total_binary_bytes);
-        if !already_exists {
-            bin_dir
-                .publish(cx, &bin_rel, Content::bytes(binary_bytes.as_slice()), Durable::No)
-                .map_err(|_: FsError| StreamDriverError::LaunchFailed)?;
+        if !flags.quiet {
+            let mut note = FixedString::<256>::new();
+            let _ = note
+                .str("verified prebuilt ")
+                .str(artifact.bin())
+                .str(" (")
+                .show(&source)
+                .str(", ")
+                .show(&report.launch_mode)
+                .str(", ")
+                .int(report.chunks_verified)
+                .str(" chunks)\n");
+            let _ = err.write_all(cx, note.as_bytes());
         }
 
-        let mut abs_bin = FixedString::<512>::new();
-        let _ = abs_bin
-            .str(home.trim_end_matches('/'))
-            .str("/")
-            .str(dir_rel.as_str())
-            .str("/")
-            .str(bin_name);
-        if abs_bin.is_refused() {
-            return Err(StreamDriverError::LaunchFailed);
-        }
-        #[cfg(unix)]
-        if !cx.is_simulated() {
-            chmod_prebuilt_executable(abs_bin.as_str())?;
-        }
-        Ok((abs_bin, report))
+        let status = launch_verified_executable(
+            cx, fs, env, host, home, flags, binary_bytes.as_slice(), artifact.bin(), frame,
+        )?;
+        Ok((status, report))
     })
-    .map_err(|e| stream_error_to_cli(&e))?;
-
-    if !flags.quiet {
-        let mut note = FixedString::<256>::new();
-        let _ = note
-            .str("verified prebuilt ")
-            .str(artifact.bin())
-            .str(" (")
-            .show(&source)
-            .str(", ")
-            .show(&report.launch_mode)
-            .str(", ")
-            .int(report.chunks_verified)
-            .str(" chunks)\n");
-        let _ = err.write_all(cx, note.as_bytes());
-    }
-
-    let status = launch_verified_executable(
-        cx, fs, env, host, home, flags, bin_abs_path.as_str(), artifact.bin(), frame,
-    )?;
-    Ok((status, report))
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit launch capabilities")]
@@ -3855,11 +4097,32 @@ pub(crate) fn launch_verified_executable(
     host: &Host,
     home: &str,
     flags: &crate::Flags<'_>,
-    bin_abs_path: &str,
+    bytes: &[u8],
     arg0: &str,
     frame: &Frame,
 ) -> Result<Status, CliError> {
-    launch_verified_executable_during(cx, fs, env, host, home, flags, bin_abs_path, arg0, frame, || Ok(()))
+    let launch = |program: LaunchProgram<'_>| {
+        launch_verified_executable_during(cx, fs, env, host, home, flags, program, arg0, frame, || Ok(()))
+    };
+    if cx.is_simulated() {
+        let digest = blaze_ids::b3::hash(bytes);
+        let mut hex = [0; 64];
+        let leaf = blaze_hex::encode_array_str::<32, 64>(&digest, &mut hex);
+        let dir = fs
+            .home(cx, home, &Path::new(PREBUILT_BINS_DIR)?)
+            .map_err(|_: HomeError| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
+        dir.publish_synced(cx, &Path::new(leaf)?, Content::bytes(bytes))?;
+        let mut path = FixedString::<512>::new();
+        let _ = path.str(home.trim_end_matches('/')).str("/").str(PREBUILT_BINS_DIR).str("/").str(leaf);
+        return launch(LaunchProgram::Path(path.text().map_err(|_| invalid_store_bundle())?));
+    }
+    with_pinned_executable(home, bytes, launch)
+}
+
+enum LaunchProgram<'a> {
+    Path(&'a str),
+    #[cfg(unix)]
+    Pinned(&'a PinnedExecutable),
 }
 
 #[expect(clippy::too_many_arguments, reason = "explicit launch capabilities")]
@@ -3870,7 +4133,7 @@ fn launch_verified_executable_during(
     host: &Host,
     home: &str,
     flags: &crate::Flags<'_>,
-    bin_abs_path: &str,
+    program: LaunchProgram<'_>,
     arg0: &str,
     frame: &Frame,
     while_running: impl FnOnce() -> Result<(), CliError>,
@@ -3918,7 +4181,11 @@ fn launch_verified_executable_during(
         .spawner()
         .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
     let spec = bstd::procs::RunSpec {
-        program: bin_abs_path,
+        program: match program {
+            LaunchProgram::Path(path) => path,
+            #[cfg(unix)]
+            LaunchProgram::Pinned(pinned) => pinned.checked_path()?,
+        },
         arg0: Some(arg0),
         args: flags.program.as_slice(),
         env: launch_env.as_slice(),
@@ -3927,10 +4194,10 @@ fn launch_verified_executable_during(
         own_group: false,
         parent_death: bstd::procs::ParentDeath::STRONGEST,
     };
+    let held = bstd::procs::ForegroundGuard::enter()
+        .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
     let bstd::procs::Started { mut child, pipes: _ } = spawner
         .start(cx, &spec)
-        .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
-    let held = bstd::procs::ForegroundGuard::enter()
         .map_err(|_| stream_error_to_cli(&StreamDriverError::LaunchFailed))?;
     let prefetch = while_running();
     let exit = loop {
@@ -3963,6 +4230,188 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
     #[cfg(feature = "fetch")]
     use std::sync::Arc;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sealed_bundle_rejects_overwrite_and_truncation() {
+        use blaze_sys::posix::io::{ftruncate, pwrite};
+
+        let pinned = sealed_executable(b"good").expect("sealed launch image");
+        assert!(pwrite(pinned.file.fd(), b"evil", 0).is_err());
+        assert!(ftruncate(pinned.file.fd(), 0).is_err());
+        assert_eq!(std::fs::read(pinned.checked_path().expect("pinned")).expect("read memfd"), b"good");
+        assert!(verify_open_executable(pinned.file.fd(), b"evil").is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn retained_cache_writer_cannot_change_the_private_image() {
+        use std::os::unix::fs::FileExt as _;
+
+        let dir = blaze_core::temp::TempDir::for_test("blaze-bundle-private-");
+        let cache = std::fs::File::create(dir.path().join("cached-image")).expect("cache writer");
+        cache.write_all_at(b"good", 0).expect("publish cache image");
+        with_private_executable(dir.path().to_str().expect("path"), b"good", |pinned| {
+            cache.write_all_at(b"evil", 0).expect("mutate through retained writer");
+            assert_eq!(std::fs::read(pinned.checked_path()?).expect("private image"), b"good");
+            cache.set_len(0).expect("truncate cache image");
+            verify_open_executable(pinned.file.fd(), b"good")?;
+            Ok(())
+        }).expect("launch private image");
+    }
+
+    #[cfg(feature = "fetch")]
+    #[test]
+    fn bzex01_fetches_merged_spans_concurrently_and_defers_bad_cached_cold_bytes() {
+        use blaze_cas::plain::{Settings, seal_segment};
+        use blaze_ids::ContentId;
+        use blaze_keyed::exec::RecordRef;
+        use blaze_own::Share as _;
+        use blaze_remote::store_bundle::{StoreBundleMeta, pack_startup_store_bundle};
+        use crate::store::plain_place::{self, Facts};
+        use std::io::{BufRead, BufReader};
+
+        let heap = blaze_own::testing::heap();
+        let namespace = CasNamespace::PUBLIC;
+        let page = |index: u32, payload: &[u8]| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(b"BZEXE001");
+            key[28..].copy_from_slice(&index.to_be_bytes());
+            let record = RecordRef { key: ContentId(key), tag: profile_cmd::EXECUTABLE_PAGE_TAG };
+            let mut raw = std::vec::Vec::new_in(heap.alloc());
+            seal_segment(namespace, &[(record, payload)], &mut raw).expect("seal page");
+            raw
+        };
+        let cold = |id: u8| {
+            let mut raw = std::vec::Vec::new_in(heap.alloc());
+            let record = RecordRef { key: ContentId([id; 32]), tag: blaze_keyed::kind::Tag(3) };
+            seal_segment(namespace, &[(record, &b"cold"[..])], &mut raw).expect("seal cold segment");
+            raw
+        };
+        let mut bundle = blaze_own::Vec::new_in(heap.alloc());
+        // A perfectly consecutive startup prefix must not launch if the last
+        // executable page was assigned to the cold partition.
+        pack_startup_store_bundle(
+            StoreBundleMeta { namespace, toolchain: "stable", target: SAMPLE_TARGET, cfg: "default" },
+            &[&page(0, b"a"), &page(1, b"bc")], 1, &mut bundle, heap.alloc(),
+        ).expect("pack split executable");
+        let split = parse_bundle_prefix_checked(bundle.as_slice(), None, StoreBundleLimits::DEFAULT, heap.alloc())
+            .expect("split prefix");
+        assert_eq!(split.header.executable_len, 3);
+        let mut partial = BundlePages::new_in(heap.alloc());
+        partial.push((0, blaze_own::Vec::from_slice_in(b"a", heap.alloc())));
+        assert!(assemble_bundle_image(partial, split.header.executable_len, heap.alloc()).is_err());
+        pack_startup_store_bundle(
+            StoreBundleMeta { namespace, toolchain: "stable", target: SAMPLE_TARGET, cfg: "default" },
+            &[&page(0, b"a"), &page(1, b"b"), &page(2, b"c"), &page(3, b"d"), &page(4, b"ef"),
+              &cold(9), &cold(10), &cold(11)],
+            5, &mut bundle, heap.alloc(),
+        ).expect("pack startup pages");
+        let prefix = parse_bundle_prefix_checked(bundle.as_slice(), None, StoreBundleLimits::DEFAULT, heap.alloc())
+            .expect("bundle prefix");
+        let start = usize::try_from(prefix.dir_end).expect("prefix length");
+        let middle = prefix.entries[2];
+        let left = usize::try_from(middle.wire_offset).expect("cached start");
+        let right = usize::try_from(middle.wire_end()).expect("cached end");
+        let end = usize::try_from(prefix.entries[5].wire_offset).expect("cold boundary");
+        let cold_ranges = [6usize, 7].map(|i| {
+            let entry = prefix.entries[i];
+            (usize::try_from(entry.wire_offset).expect("start"), usize::try_from(entry.wire_end()).expect("end"))
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").expect("range listener");
+        let url = std::format!("http://{}/bundle", listener.local_addr().expect("address"));
+        let wire = bundle.as_slice().to_vec();
+        let server = std::thread::spawn(move || {
+            let request = || {
+                let (mut socket, _) = listener.accept().expect("range connection");
+                let mut input = BufReader::new(&mut socket);
+                let mut line = std::string::String::new();
+                let mut found = None;
+                loop {
+                    line.clear();
+                    assert_ne!(input.read_line(&mut line).expect("request header"), 0);
+                    if line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("range")
+                    {
+                        let (first, last) = value.trim().strip_prefix("bytes=").expect("range").split_once('-').expect("bounds");
+                        found = Some((first.parse::<usize>().expect("first"), last.parse::<usize>().expect("last") + 1));
+                    }
+                }
+                drop(input);
+                (socket, found.expect("range header"))
+            };
+            let send = |mut socket: TcpStream, (first, limit): (usize, usize)| {
+                let head = std::format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {first}-{}/{}\r\nConnection: close\r\n\r\n",
+                    limit - first, limit - 1, wire.len(),
+                );
+                socket.write_all(head.as_bytes()).expect("response headers");
+                socket.write_all(&wire[first..limit]).expect("response body");
+            };
+            let (socket, prefix_range) = request();
+            assert_eq!(prefix_range, (0, start));
+            send(socket, prefix_range);
+            // Neither range gets a response until both are in flight.
+            let (a, first) = request();
+            let (b, second) = request();
+            let mut spans = [first, second];
+            spans.sort_unstable();
+            assert_eq!(spans, [(start, left), (right, end)]);
+            send(b, second);
+            send(a, first);
+            for expected in cold_ranges {
+                let (socket, range) = request();
+                assert_eq!(range, expected);
+                send(socket, range);
+            }
+        });
+        let temp = blaze_core::temp::TempDir::for_test("blaze-merged-startup-");
+        let io = bstd::test::native(temp.path()).expect("native world");
+        let cx = io.cx(core::time::Duration::from_secs(15), bstd::mem::TASK_FRAME).expect("context");
+        let fs = io.need_fs().expect("filesystem");
+        let clock = io.need_clock().expect("clock");
+        let root = fs.root();
+        let profile = root.make_dir(&cx, &Path::new("profile").expect("path"), Durable::Yes).expect("profile");
+        let driver = root.lend(&Path::new("store").expect("store path"));
+        let cfg = plain_place::config(driver.dir().share(), &Settings::default(), Facts { boot: Some(1), nonce: 3704 }, heap.alloc());
+        let lent = plain_place::open(driver, cfg, heap.alloc()).expect("store");
+        let cached = &bundle.as_slice()[left..right];
+        let raw = middle.decode_raw(cached, heap.alloc())
+            .expect("verify middle page");
+        profile_cmd::cache_verified_bundle_segment(&lent, &middle, raw.as_slice()).expect("cache middle page");
+        // Deliberately inject corrupt storage under the genuine cold key.
+        profile_cmd::cache_verified_bundle_segment(&lent, &prefix.entries[5], b"corrupt").expect("inject corruption");
+        lent.commit().expect("commit fixture");
+        let mut transport = HttpStreamTransport::new(&clock, heap);
+        with_brand(|brand| {
+            let alloc = BrandedAlloc::new(heap.alloc(), brand);
+            let mut launched = false;
+            let result = run_bzex01_streaming_package(
+                &cx, &fs, "/", &profile, &lent, &url, Some(&bundle.as_slice()[..start]),
+                SAMPLE_TARGET, &[], &mut transport, &alloc,
+                |image, session| {
+                    launched = true;
+                    assert_eq!(image, b"abcdef");
+                    assert_eq!(session.report().segments_completed, 5);
+                    assert_eq!(session.report().fast_path_hits, 1);
+                    assert_eq!(session.report().bytes_downloaded, u64::try_from(left - start + end - right).expect("span bytes"));
+                    assert!(session.fault_fill_cold_segment(5).is_err());
+                    assert!(session.cold_profile.is_none());
+                    assert!(session.fault_fill_cold_segment(6).expect("first cold miss"));
+                    // The first miss captured an empty profile. A second lookup
+                    // would try to decode this deliberately invalid replacement.
+                    profile.publish_synced(&cx, &Path::new("profile.bzex01").expect("path"), Content::bytes(b"invalid"))
+                        .expect("replace profile");
+                    assert!(session.fault_fill_cold_segment(7).expect("second miss must reuse profile snapshot"));
+                    Ok(())
+                },
+            );
+            assert!(launched);
+            assert!(result.is_err(), "background verification must reject corrupt cold bytes");
+        });
+        server.join().expect("exact prefix and merged startup requests");
+    }
 
     const SAMPLE_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
     const SAMPLE_REPO: &str = "indexable-inc/demo-cli";

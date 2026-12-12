@@ -619,6 +619,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "blaze-export"
+version = "0.0.0"
+dependencies = [
+ "blaze-code",
+ "blaze-emit",
+ "blaze-export",
+ "blaze-hash",
+ "blaze-hex",
+ "blaze-ids",
+ "blaze-leb128",
+ "blaze-lir",
+ "blaze-mem",
+ "blaze-native",
+ "blaze-own",
+ "blaze-paths",
+ "blaze-pins",
+ "blaze-sha256",
+ "blaze-sim",
+ "blaze-text",
+ "blaze-tier",
+]
+
+[[package]]
 name = "blaze-fixed"
 version = "0.0.0"
 
@@ -840,7 +863,9 @@ dependencies = [
  "blaze-code",
  "blaze-comptime-sys",
  "blaze-core",
+ "blaze-export",
  "blaze-hex",
+ "blaze-ids",
  "blaze-launch",
  "blaze-leb128",
  "blaze-native",
@@ -848,6 +873,7 @@ dependencies = [
  "blaze-paths",
  "blaze-queue",
  "blaze-run",
+ "blaze-sfi-verify",
  "blaze-sha1",
  "blaze-sys",
  "blaze-tier",

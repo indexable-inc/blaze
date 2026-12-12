@@ -277,6 +277,7 @@ pub mod home {
         pub const INFLIGHT: &str = "inflight";
         pub const SOURCES: &str = "sources";
         pub const STORE: &str = "store";
+        pub const EXTENTS: &str = "extents";
         pub const TOOLCHAIN: &str = "toolchain";
         pub const V2: &str = "v2";
         pub const V2_LIVE: &str = "live";
@@ -288,6 +289,7 @@ pub mod home {
 
         pub const ROOT: &ConstPath = ROOT_PATH;
         pub const STORE: &ConstPath = &ROOT.join(names::STORE);
+        pub const EXTENTS: &ConstPath = &STORE.join(names::EXTENTS);
         pub const TOOLCHAIN: &ConstPath = &ROOT.join(names::TOOLCHAIN);
         pub const SOURCES: &ConstPath = &ROOT.join(names::SOURCES);
         pub const BIN: &ConstPath = &ROOT.join(names::BIN);
@@ -321,6 +323,7 @@ pub mod home {
 
     pub const ROOT: &str = paths::ROOT.as_str();
     pub const STORE: &str = paths::STORE.as_str();
+    pub const EXTENTS: &str = paths::EXTENTS.as_str();
     pub const TOOLCHAIN: &str = paths::TOOLCHAIN.as_str();
     pub const SOURCES: &str = paths::SOURCES.as_str();
     pub const BIN: &str = paths::BIN.as_str();

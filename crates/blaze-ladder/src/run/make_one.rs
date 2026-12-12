@@ -931,7 +931,7 @@ struct BuiltPhase<'f> {
 
 enum OwnBuilt<'f> {
     PreparedAir(blaze_build::PreparedAirStageB<'f>),
-    Air(blaze_build::AirStageB<Alloc<'f>>),
+    Air(blaze_build::AirStageB<Alloc<'f>, blaze_air::sink_bridge::PlainLir<Alloc<'f>>>),
     Generated(blaze_build::Built<Alloc<'f>>),
 }
 
@@ -4116,7 +4116,7 @@ fn build_lir_phase<'f, P: FrontEnd>(
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
                 let lowered = build_regular_air(
-                    view, done, &program.sig(i), &mut subst, &adts, stream_cold_air, g,
+                    view, done, &program.sig(i), &mut subst, &adts, stream_cold_air.then_some(work.isa), g,
                 )
                 .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
                 if let (Some(c), Some(from)) = (work.clock, built_from) {
@@ -4141,20 +4141,21 @@ fn build_regular_air<'a>(
     sig: &blaze_typeck::FnSig<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
-    stream_cold_air: bool,
+    cold_isa: Option<Isa>,
     alloc: Alloc<'a>,
 ) -> Result<OwnBuilt<'a>, BuildError> {
     use blaze_own::{DropWith, LinearGuard};
 
     let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
-    if stream_cold_air {
-        return match blaze_build::prepare_air_stage_b_cold(air, subst, adts, alloc)? {
+    if let Some(isa) = cold_isa {
+        let selection = crate::code_records::portable_selection(isa);
+        return match blaze_build::prepare_air_stage_b_cold(air, selection, subst, adts, alloc)? {
             blaze_build::ColdAirStageB::Direct(prepared) => Ok(OwnBuilt::PreparedAir(prepared)),
             blaze_build::ColdAirStageB::Materialized(lir) => Ok(OwnBuilt::Air(lir)),
         };
     }
     let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc).map(OwnBuilt::Air)
+    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)?.into_plain().map(OwnBuilt::Air)
 }
 
 /// Parses a decimal `u32` literal (allowing `_` separators) with zero allocation.

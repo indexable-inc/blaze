@@ -152,9 +152,311 @@ fn x64_vector_candidate_checks_intrinsic_bodies() {
         b.ret(&[result]);
         let func = b.finish_verified().expect("verified vector intrinsic and reduction");
 
-        assert!(!super::x64_lanes_needed(&func.view(), machine));
+        assert_eq!(super::x64_lanes_needed(&func.view(), machine), !native);
         assert_eq!(super::x64_accepts_vector_pass(&func.view(), machine), native);
+        if !native {
+            let (legal, _) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc)
+                .expect("retain the shuffle while expanding its reduction");
+            let view = legal.view();
+            assert!((0..view.len()).any(|i| view.op(i) == Op::TargetIntrinsic));
+            assert!(!super::x64_lanes_needed(&view, machine));
+        }
     }
+}
+
+#[test]
+fn x64_legalization_preserves_native_add_and_block_argument_next_to_reduce_mul() {
+    let alloc = test_alloc();
+    for (lanes, features) in [(4, 0), (8, Machine::AVX2)] {
+        let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features };
+        let ty = Ty::vector(blaze_lir::Scalar::I32, lanes).unwrap();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let join = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        let left = b.load(ty, Flags::NONE, base, 0, MemAttrs::aligned(0));
+        let right = b.load(ty, Flags::NONE, base, 32, MemAttrs::aligned(0));
+        let sum = b.binary(Op::Add, Flags::NONE, left, right);
+        b.jump((join, &[sum]));
+        b.begin(join);
+        let arg = b.param(ty);
+        let product = b.convert(Op::ReduceMul, Flags::NONE, Ty::I32, arg);
+        b.ret(&[product]);
+        let func = b.finish_verified().expect("valid vector block argument");
+        assert!(super::x64_lanes_needed(&func.view(), machine));
+        let (legal, called) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc)
+            .expect("lower the unsupported reduction");
+        assert_eq!(called, crate::Called::NONE);
+        let view = legal.view();
+        assert!(!super::x64_lanes_needed(&view, machine));
+        for op in [Op::Add, Op::Param] {
+            assert_eq!((0..view.len()).filter(|&i| view.op(i) == op && Ty(view.tys[i]) == ty).count(), 1);
+        }
+        assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Extract).count(), lanes as usize);
+        assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::Insert | Op::ReduceMul)));
+    }
+}
+
+#[test]
+fn x64_select_scalarizes_a_narrower_physical_mask() {
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let narrow = Ty::vector(blaze_lir::Scalar::I32, 4).unwrap();
+    let wide = Ty::vector(blaze_lir::Scalar::I64, 4).unwrap();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let [a, c] = [0, 16].map(|off| b.load(narrow, Flags::NONE, base, off, MemAttrs::aligned(0)));
+    let [x, y] = [32, 64].map(|off| b.load(wide, Flags::NONE, base, off, MemAttrs::aligned(0)));
+    let mask = b.icmp(IntCond::Eq, a, c);
+    let selected = b.select(Flags::NONE, mask, x, y);
+    b.store(Flags::NONE, selected, base, 96, MemAttrs::aligned(0));
+    b.ret(&[]);
+    let func = b.finish_verified().unwrap();
+    assert!(super::x64_lanes_needed(&func.view(), machine));
+    let (legal, _) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc).unwrap();
+    let view = legal.view();
+    assert!(!super::x64_lanes_needed(&view, machine));
+    assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Select && Ty(view.tys[i]) == Ty::I64).count(), 4);
+    super::x86_64::emit_opt_x64(view, &NoNames, super::CallMode::GotSlot, machine.features, false, alloc)
+        .expect("emit scalar selects after splitting the mask");
+}
+
+#[test]
+fn x64_spilled_unsigned_compare_and_select_keep_all_inputs() {
+    let alloc = test_alloc();
+    for (features, lanes) in [(0, 4), (Machine::AVX2, 8)] {
+        let ty = Ty::vector(blaze_lir::Scalar::I32, lanes).unwrap();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        // Keep the whole register pool live past the blend, including its output.
+        let live: [_; 14] = core::array::from_fn(|i| {
+            b.load(ty, Flags::NONE, base, i as i32 * 32, MemAttrs::aligned(0))
+        });
+        let [a, c, x, y] = [448, 480, 512, 544].map(|off| {
+            b.load(ty, Flags::NONE, base, off, MemAttrs::aligned(0))
+        });
+        let mask = b.icmp(IntCond::Ult, a, c);
+        let selected = b.select(Flags::NONE, mask, x, y);
+        b.store(Flags::NONE, selected, base, 576, MemAttrs::aligned(0));
+        for (i, value) in live.into_iter().enumerate() {
+            b.store(Flags::NONE, value, base, 608 + i as i32 * 32, MemAttrs::aligned(0));
+        }
+        b.ret(&[]);
+        let func = b.finish_verified().unwrap();
+        let emitted = super::x86_64::emit_opt_x64(
+            func.view(), &NoNames, super::CallMode::GotSlot, features, false, alloc,
+        ).unwrap();
+        let contains = |seq: &[u8]| emitted.code.windows(seq.len()).any(|bytes| bytes == seq);
+        // Both XORs read register 13, then signed greater-than compares 14 and 15.
+        // The blend needs false in 13, mask in 14 and true in 15, even when storing via 14.
+        if features == Machine::AVX2 {
+            assert!(contains(&[
+                0xc4, 0x41, 0x0d, 0xef, 0xf5, 0xc4, 0x41, 0x05, 0xef, 0xfd, 0xc4, 0x41, 0x0d, 0x66, 0xf7,
+            ]));
+            assert!(contains(&[0xc4, 0x43, 0x15, 0x4c, 0xf7, 0xe0]));
+        } else {
+            assert!(contains(&[
+                0x66, 0x45, 0x0f, 0xef, 0xf5, 0x66, 0x45, 0x0f, 0xef, 0xfd, 0x66, 0x45, 0x0f, 0x66, 0xf7,
+            ]));
+            assert!(contains(&[
+                0x66, 0x45, 0x0f, 0xdb, 0xfe, 0x66, 0x45, 0x0f, 0xdf, 0xf5, 0x66, 0x45, 0x0f, 0xeb, 0xf7,
+            ]));
+        }
+    }
+}
+
+#[test]
+fn x64_store_of_a_native_compare_mask_legalizes_before_selection() {
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let ty = Ty::vector(blaze_lir::Scalar::I32, 8).unwrap();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let [a, c] = [0, 32].map(|off| b.load(ty, Flags::NONE, base, off, MemAttrs::aligned(0)));
+    let mask = b.icmp(IntCond::Ult, a, c);
+    b.store(Flags::NONE, mask, base, 64, MemAttrs::aligned(0));
+    b.ret(&[]);
+    let func = b.finish_verified().unwrap();
+    assert!(super::x64_lanes_needed(&func.view(), machine));
+    let (legal, _) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc).unwrap();
+    let view = legal.view();
+    assert!(!super::x64_lanes_needed(&view, machine));
+    let store = (0..view.len()).find(|&i| view.op(i) == Op::Store).unwrap();
+    assert_eq!(view.ty(view.operands(store).value()), Ty::I8);
+    super::x86_64::emit_opt_x64(view, &NoNames, super::CallMode::GotSlot, machine.features, false, alloc)
+        .expect("one packed byte store");
+}
+
+#[test]
+fn x64_seeded_sum_requires_reassociation_and_preserves_spills() {
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let lanes = Ty::vector(blaze_lir::Scalar::F64, 4).unwrap();
+    for flags in [Flags::NONE, Flags::REASSOC] {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::F64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let base = b.param(Ty::PTR);
+        // Keep all fourteen allocatable XMM registers live across seed, vector and result.
+        let live: [_; 14] = std::array::from_fn(|i| {
+            b.load(Ty::F64, Flags::NONE, base, i as i32 * 8, MemAttrs::aligned(0))
+        });
+        let seed = b.load(Ty::F64, Flags::NONE, base, 112, MemAttrs::aligned(0));
+        let vector = b.load(lanes, Flags::NONE, base, 128, MemAttrs::aligned(0));
+        let sum = b.reduce_ordered(Op::ReduceFadd, flags, seed, vector);
+        for (i, value) in live.into_iter().enumerate() {
+            b.store(Flags::NONE, value, base, 160 + i as i32 * 8, MemAttrs::aligned(0));
+        }
+        b.ret(&[sum]);
+        let func = b.finish_verified().unwrap();
+        if flags == Flags::NONE {
+            assert!(super::x64_lanes_needed(&func.view(), machine));
+            let (legal, _) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc).unwrap();
+            let view = legal.view();
+            assert!(!super::x64_lanes_needed(&view, machine));
+            // Walk the returned value backwards to prove both the order and the initial seed.
+            let returned = view.operands(view.len() - 1).values();
+            let mut acc = returned.0[0] as usize;
+            for lane in (0..4).rev() {
+                assert_eq!(view.op(acc), Op::Fadd);
+                let mut add = view.operands(acc);
+                acc = add.value().0 as usize;
+                let rhs = add.value().0 as usize;
+                assert_eq!(view.op(rhs), Op::Extract);
+                let mut extract = view.operands(rhs);
+                extract.value();
+                assert_eq!(extract.imm(), lane);
+            }
+            assert_eq!(view.op(acc), Op::Load);
+            let mut load = view.operands(acc);
+            load.value();
+            assert_eq!(load.imm(), 112);
+            continue;
+        }
+        assert!(!super::x64_lanes_needed(&func.view(), machine));
+        let emitted = super::x86_64::emit_opt_x64(
+            func.view(), &NoNames, super::CallMode::GotSlot, machine.features, false, alloc,
+        ).unwrap();
+        // addsd xmm14,xmm15 followed by the spilled seed reload, then the same add and result store.
+        let add = [0xf2, 0x45, 0x0f, 0x58, 0xf7];
+        let mut adds = emitted.code.windows(9).filter(|w| w.starts_with(&add));
+        assert_eq!(&adds.next().unwrap()[5..], &[0xf2, 0x44, 0x0f, 0x10]);
+        assert_eq!(&adds.next().unwrap()[5..], &[0xf2, 0x44, 0x0f, 0x11]);
+    }
+}
+
+#[test]
+fn x64_splits_wide_add_and_keeps_quad_routine_binding() {
+    use blaze_lir::legalize::{LegalizeError, SoftFloat};
+
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let wide = Ty::vector(blaze_lir::Scalar::I32, 16).unwrap();
+    let half = Ty::vector(blaze_lir::Scalar::I32, 8).unwrap();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let q = Param::of(Ty::F128);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), q, q], &[q]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let x = b.param(Ty::F128);
+    let y = b.param(Ty::F128);
+    let left = b.load(wide, Flags::NONE, base, 0, MemAttrs::aligned(0));
+    let right = b.load(wide, Flags::NONE, base, 64, MemAttrs::aligned(0));
+    let sum = b.binary(Op::Add, Flags::NONE, left, right);
+    b.store(Flags::NONE, sum, base, 128, MemAttrs::aligned(0));
+    let total = b.convert(Op::ReduceAdd, Flags::NONE, Ty::I32, sum);
+    b.store(Flags::NONE, total, base, 192, MemAttrs::aligned(0));
+    let quad = b.binary(Op::Fadd, Flags::NONE, x, y);
+    b.store(Flags::NONE, quad, base, 208, MemAttrs::aligned(0));
+    b.ret(&[quad]);
+    let func = b.finish_verified().expect("valid mixed vector and quad function");
+    assert!(matches!(
+        super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc),
+        Err(LegalizeError::NoRoutine(SoftFloat::AddTf3))
+    ));
+    let mut places = RoutinePlaces::NONE;
+    places.bind(SoftFloat::AddTf3, 17);
+    let (legal, called) = super::x64_legalized(func.view(), &places, machine, alloc)
+        .expect("split the add and lower the quad operation");
+    let view = legal.view();
+    assert_eq!(called.bits(), SoftFloat::AddTf3.bit());
+    assert_eq!(view.refs[0].place, 17);
+    assert!(!super::x64_lanes_needed(&view, machine));
+    assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Add && Ty(view.tys[i]) == half).count(), 2);
+    assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::ReduceAdd).count(), 2);
+    assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::Insert | Op::Extract)));
+
+    struct QuadNames(RoutinePlaces);
+    impl Names for QuadNames {
+        fn name(&self, of: Outside) -> Option<blaze_tier::Named<'_>> {
+            matches!(of, Outside::Func(17)).then_some(blaze_tier::Named::C("__addtf3"))
+        }
+
+        fn routines(&self) -> RoutinePlaces {
+            self.0
+        }
+    }
+    let emitted = super::x86_64::emit_opt_x64(
+        view, &QuadNames(places), super::CallMode::GotSlot, machine.features, false, alloc,
+    ).expect("emit the legalized SysV quad call");
+    let target = Target { space: Space::Outside, symbol: Symbol::of_name("__addtf3") };
+    let call = emitted.relocs.iter()
+        .find(|r| !r.in_relro && emitted.targets.get(r.target as usize) == Some(&target))
+        .expect("code relocation for __addtf3");
+    let at = call.at as usize;
+    assert_eq!(&emitted.code[at - 2..at], &[0xff, 0x15], "call [rip + disp32]");
+}
+
+#[test]
+fn x64_compare_keeps_native_bitmask_and_passes_scalar_mask_parameters() {
+    let alloc = test_alloc();
+    let machine = Machine { arch: Arch::X86_64, os: Os::Linux, features: Machine::AVX2 };
+    let ty = Ty::vector(blaze_lir::Scalar::I32, 8).expect("v8i32");
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let join = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let base = b.param(Ty::PTR);
+    let a = b.load(ty, Flags::NONE, base, 0, MemAttrs::aligned(0));
+    let c = b.load(ty, Flags::NONE, base, 32, MemAttrs::aligned(0));
+    let mask = b.icmp(IntCond::Eq, a, c);
+    let bits = b.convert(Op::Bitmask, Flags::NONE, Ty::I32, mask);
+    b.jump((join, &[mask, bits]));
+    b.begin(join);
+    let arg = b.param(ty.with_elem(blaze_lir::Scalar::I1));
+    let bits = b.param(Ty::I32);
+    let lane = b.extract(arg, 3);
+    let bit = b.convert(Op::Zext, Flags::NONE, Ty::I32, lane);
+    let result = b.binary(Op::Add, Flags::NONE, bits, bit);
+    b.ret(&[result]);
+    let func = b.finish_verified().expect("mask crosses a block edge");
+    let (legal, _) = super::x64_legalized(func.view(), &RoutinePlaces::NONE, machine, alloc)
+        .expect("materialize the mask before the branch");
+    let view = legal.view();
+    assert_eq!(view.params(join).len(), 9);
+    assert!((0..view.len()).any(|i| view.op(i) == Op::Bitmask));
+    assert!(!super::x64_lanes_needed(&view, machine));
 }
 
 /// Places an `Emitted` record into executable memory on this Apple Silicon host.

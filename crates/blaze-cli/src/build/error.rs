@@ -270,7 +270,7 @@ impl fmt::Display for ExportCliError {
             ExportCliError::BundleImage(why) => write!(
                 f, "{}", blaze_text::adapt::Shown(blaze_text::show_with(|out| {
                     use blaze_text::adapt::PutDisplay as _;
-                    out.str("blaze build: JIT bundle: building BZBI01: ").put_display(why);
+                    out.str("blaze build: JIT bundle: building BZEX01: ").put_display(why);
                 }))
             ),
             ExportCliError::LauncherBeside(why) => write!(f, "blaze build: jit launcher: {why} (engine_export.rs)"),

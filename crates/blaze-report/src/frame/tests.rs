@@ -1142,7 +1142,7 @@ fn chained_str_match_renders_fix_box_and_keeps_machine_views_pure() {
     use super::render;
 
     let alloc = blaze_own::testing::heap().alloc();
-    let src = b"fn content_type(name: &str) -> &str { if name.ends_with(\".tar.gz\") { \"gz\" } else if name.ends_with(\".gz\") { \"gz\" } else if name.ends_with(\".bzsb01\") { \"b\" } else { \"bin\" } }\n";
+    let src = b"fn content_type(name: &str) -> &str { if name.ends_with(\".tar.gz\") { \"gz\" } else if name.ends_with(\".gz\") { \"gz\" } else if name.ends_with(\".bzex01\") { \"b\" } else { \"bin\" } }\n";
     let sources = [Source { shown: "src/lib.rs", absolute: "/ws/src/lib.rs", text: src, first_line: 0 }];
     let msg = "chained string `if`/`else if` (>= 3 branches) on the same target: replace with `match <target> { re\"...\" => ..., _ => ... }`";
     let finding = Finding {

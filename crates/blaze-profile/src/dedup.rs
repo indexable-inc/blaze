@@ -2,10 +2,10 @@
 //!
 //! Every installed application (`blaze`, `ripgrep`, `arbor`, `ix`, ...) is represented as an
 //! immutable [`AppManifest`] referencing content-addressed `CodeRecord` pages keyed by
-//! `BLAKE3(DefHash, mono_args, target_chip)` rather than a monolithic duplicated binary.
+//! the complete [`CodeRecordIdentity`].
 //!
 //! - **Verify-once integrity (Rule 74):** every `CodeRecord` payload is verified against its
-//!   expected `BLAKE3` digest AND its key identity `BLAKE3(DefHash, mono_args, target_chip)`
+//!   expected `BLAKE3` digest AND its full key identity
 //!   exactly once on install or wire decode. Subsequent launches read a [`VerifiedCodePage`]
 //!   directly from the read-only slab in O(1) with zero re-hashing.
 //! - **Single-slab SoA layout (Rule 95):** page metadata lives in one alignment-sorted
@@ -22,6 +22,7 @@ use core::hash::{Hash, Hasher as CoreHasher};
 
 use blaze_blake3::{Engine, Hasher as Blake3Hasher, Mode};
 use blaze_hash::{BuildKeyHasher, UnmanagedMap};
+use blaze_ids::extent::{ExtentEntry, ExtentGraphManifest, ExtentId, ExtentKind, ExtentRef, ManifestError, STORE_EXTENT_ALIGNMENT};
 use blaze_own::{
     AllocFailure, BrandedAlloc, DropWith, LinearGuard, Refused, UnmanagedBitCol, UnmanagedSoa,
     UnmanagedString, UnmanagedVec, replace_linear,
@@ -29,12 +30,11 @@ use blaze_own::{
 
 use crate::generation::GenerationId;
 
-/// Domain tag for `CodeRecordHash = BLAKE3(DefHash, mono_args, target_chip)`.
-const DOMAIN_CODE_RECORD_KEY: &[u8] = b"blaze-profile.v1.code-record-key";
-/// Domain tag for `PayloadDigest = BLAKE3(payload_bytes)`.
-const DOMAIN_CODE_RECORD_PAYLOAD: &[u8] = b"blaze-profile.v1.code-record-payload";
-/// Domain tag for `AppHash = BLAKE3(app_name, target_triple, code_records)`.
-const DOMAIN_APP_MANIFEST: &[u8] = b"blaze-profile.v1.app-manifest";
+/// Domain for the complete compilation identity.
+const DOMAIN_CODE_RECORD_KEY: &[u8] = b"blaze-profile.v2.code-record-key";
+/// Reserved producer tags in the v2 CodeRecord identity.
+pub const AUXILIARY_CHIP: &str = "bundle-code-page-v1";
+pub const SEGMENT_CHIP: &str = "bzex01-segment-v1";
 /// Domain tag for `DefHash` helper construction.
 const DOMAIN_DEF_HASH: &[u8] = b"blaze-profile.v1.def-hash";
 
@@ -73,8 +73,7 @@ impl DefHash {
     }
 }
 
-/// 32-byte BLAKE3 identity of a compiled `CodeRecord`:
-/// `BLAKE3(DefHash, mono_args, target_chip)`.
+/// 32-byte BLAKE3 digest of a [`CodeRecordIdentity`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct CodeRecordHash(pub [u8; 32]);
@@ -87,34 +86,6 @@ impl Hash for CodeRecordHash {
 }
 
 impl CodeRecordHash {
-    pub const ZERO: Self = Self([0u8; 32]);
-
-    #[inline]
-    #[must_use]
-    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-/// 32-byte BLAKE3 digest of a `CodeRecord`'s compiled machine-code page bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
-#[repr(transparent)]
-pub struct PayloadDigest(pub [u8; 32]);
-
-impl Hash for PayloadDigest {
-    #[inline]
-    fn hash<H: CoreHasher>(&self, state: &mut H) {
-        state.write(&self.0);
-    }
-}
-
-impl PayloadDigest {
     pub const ZERO: Self = Self([0u8; 32]);
 
     #[inline]
@@ -186,7 +157,7 @@ impl GenerationHash {
     }
 }
 
-/// 32-byte BLAKE3 root digest of a serialized `BZPROF01` wire image.
+/// 32-byte BLAKE3 root digest of a serialized `BZEX01` wire image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[repr(transparent)]
 pub struct ProfileDigest(pub [u8; 32]);
@@ -216,8 +187,8 @@ impl ProfileDigest {
 
 /// Feeds a length-prefixed byte slice (`u64` LE length followed by bytes) into a BLAKE3 hasher.
 #[inline]
-pub(crate) fn hash_bytes(h: &mut Blake3Hasher, bytes: &[u8]) {
-    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+fn hash_bytes(h: &mut Blake3Hasher, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("slice length fits the 64-bit hash format");
     h.update(&len.to_le_bytes());
     h.update(bytes);
 }
@@ -231,28 +202,69 @@ pub fn compute_def_hash(def_bytes: &[u8]) -> DefHash {
     DefHash(h.finalize())
 }
 
-/// Computes the canonical [`CodeRecordHash`] for `(def_hash, mono_args, target_chip)`.
+/// Producer-supplied compilation contract. The three digests commit to canonical
+/// feature sets, target data layout (including platform ABI), and optimization
+/// assumptions respectively. Versions describe the producer, never the host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodeRecordContext {
+    pub abi_version: u32,
+    pub cpu_features: [u8; 32],
+    pub layout_digest: [u8; 32],
+    pub producer_semantics: u32,
+    pub opt_assumptions: [u8; 32],
+}
+
+/// Every input that determines whether two compiled records can be shared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRecordIdentity<'a> {
+    pub def_hash: DefHash,
+    pub mono_args: &'a [u8],
+    pub target_chip: &'a str,
+    pub context: CodeRecordContext,
+}
+
+/// Hash fields in schema order, with independent length framing for every field.
 #[must_use]
-pub fn compute_code_record_hash(
-    def_hash: DefHash,
-    mono_args: &[u8],
-    target_chip: &str,
-) -> CodeRecordHash {
+pub fn compute_code_record_hash(identity: CodeRecordIdentity<'_>) -> CodeRecordHash {
+    let CodeRecordIdentity { def_hash, mono_args, target_chip, context } = identity;
+    let CodeRecordContext {
+        abi_version, cpu_features, layout_digest, producer_semantics, opt_assumptions,
+    } = context;
     let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
     hash_bytes(&mut h, DOMAIN_CODE_RECORD_KEY);
-    h.update(def_hash.as_bytes());
+    hash_bytes(&mut h, def_hash.as_bytes());
     hash_bytes(&mut h, mono_args);
     hash_bytes(&mut h, target_chip.as_bytes());
+    hash_bytes(&mut h, &abi_version.to_le_bytes());
+    hash_bytes(&mut h, &cpu_features);
+    hash_bytes(&mut h, &layout_digest);
+    hash_bytes(&mut h, &producer_semantics.to_le_bytes());
+    hash_bytes(&mut h, &opt_assumptions);
     CodeRecordHash(h.finalize())
 }
 
-/// Computes the canonical [`PayloadDigest`] of compiled `CodeRecord` page bytes.
+// The authenticated producer tag must agree with the kind in its extent descriptor.
+pub(crate) fn payload_kind(chip: &str) -> ExtentKind {
+    match chip {
+        SEGMENT_CHIP => ExtentKind::ReadOnly,
+        AUXILIARY_CHIP => ExtentKind::ColdPayload,
+        _ => ExtentKind::Executable,
+    }
+}
+
+/// Transport packing does not change the store alignment. The authenticated producer
+/// tag distinguishes startup code from read-only segments and cold records.
 #[must_use]
-pub fn compute_payload_digest(payload: &[u8]) -> PayloadDigest {
-    let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
-    hash_bytes(&mut h, DOMAIN_CODE_RECORD_PAYLOAD);
-    hash_bytes(&mut h, payload);
-    PayloadDigest(h.finalize())
+pub fn record_payload_digest(chip: &str, payload: &[u8]) -> ExtentId {
+    ExtentRef::new(payload_kind(chip), STORE_EXTENT_ALIGNMENT, payload).id
+}
+
+/// One descriptor policy for the application root and the enclosing profile graph.
+pub(crate) fn page_entry(kind: ExtentKind, id: ExtentId, len: u64) -> ExtentEntry {
+    ExtentEntry {
+        extent: ExtentRef { kind, id, alignment: STORE_EXTENT_ALIGNMENT, len },
+        startup: kind == ExtentKind::Executable,
+    }
 }
 
 /// Computes the canonical [`AppHash`] root digest for an [`AppManifest`].
@@ -262,19 +274,18 @@ pub fn compute_app_hash(
     target_triple: &str,
     code_records: &[CodeRecordRef],
 ) -> AppHash {
-    let mut h = Blake3Hasher::on(Engine::SCALAR, Mode::Hash);
-    hash_bytes(&mut h, DOMAIN_APP_MANIFEST);
-    hash_bytes(&mut h, app_name.as_bytes());
-    hash_bytes(&mut h, target_triple.as_bytes());
-    let count = u64::try_from(code_records.len()).unwrap_or(u64::MAX);
-    h.update(&count.to_le_bytes());
+    let mut graph = ExtentGraphManifest::new(b"BZEX01.app");
+    graph.push(ExtentRef::new(ExtentKind::Metadata, 1, app_name.as_bytes()), true);
+    graph.push(ExtentRef::new(ExtentKind::Metadata, 1, target_triple.as_bytes()), true);
     for rec in code_records {
-        h.update(rec.record_hash.as_bytes());
-        h.update(rec.payload_digest.as_bytes());
-        h.update(rec.def_hash.as_bytes());
-        h.update(&rec.byte_len.to_le_bytes());
+        let entry = page_entry(rec.kind, rec.payload_digest, u64::from(rec.byte_len));
+        let mut identity = [0; 64];
+        identity[..32].copy_from_slice(rec.record_hash.as_bytes());
+        identity[32..].copy_from_slice(rec.def_hash.as_bytes());
+        graph.push(ExtentRef::new(ExtentKind::Metadata, 1, &identity), entry.startup);
+        graph.push(entry.extent, entry.startup);
     }
-    AppHash(h.finalize())
+    AppHash(graph.root())
 }
 
 /// Generational read-only shared page handle inside [`SharedCodeRegistry`].
@@ -339,6 +350,7 @@ impl SlabSpan {
 /// Packed metadata stored per page in [`SharedCodeRegistry`]'s SoA slab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PageMeta {
+    pub context: CodeRecordContext,
     pub payload: SlabSpan,
     pub mono_args: SlabSpan,
     pub target_chip: SlabSpan,
@@ -349,10 +361,12 @@ pub struct PageMeta {
 /// Immutable reference to one content-addressed `CodeRecord` inside an [`AppManifest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CodeRecordRef {
-    /// Content-addressed key `BLAKE3(DefHash, mono_args, target_chip)`.
+    /// Derived from the verified producer tag.
+    pub kind: ExtentKind,
+    /// Content-addressed key for the complete compilation identity.
     pub record_hash: CodeRecordHash,
     /// Expected `BLAKE3` digest of the compiled page bytes.
-    pub payload_digest: PayloadDigest,
+    pub payload_digest: ExtentId,
     /// Function definition identity.
     pub def_hash: DefHash,
     /// Exact byte length of the compiled page.
@@ -360,17 +374,29 @@ pub struct CodeRecordRef {
 }
 
 /// Unverified input descriptor passed to [`SharedCodeRegistry::install_app`].
-///
-/// Note: callers targeting distinct ABIs/OSes on the same microarchitecture chip should encode
-/// ABI/target distinctions in `target_chip` (e.g. `"apple-m4-darwin"` vs `"apple-m4-linux"`) or
-/// `mono_args` so incompatible binaries never collide on `CodeRecordHash`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeRecordInput<'a> {
-    pub def_hash: DefHash,
-    pub mono_args: &'a [u8],
-    pub target_chip: &'a str,
-    pub expected_payload_digest: PayloadDigest,
+    pub identity: CodeRecordIdentity<'a>,
+    pub expected_payload_digest: ExtentId,
     pub payload: &'a [u8],
+}
+
+impl CodeRecordInput<'_> {
+    fn validate_lengths(&self) -> Result<u32, ProfileError> {
+        validate_target_str(self.identity.target_chip, ProfileError::InvalidTargetChip)?;
+        let mono_len = self.identity.mono_args.len();
+        if mono_len > MAX_MONO_ARGS_LEN {
+            return Err(ProfileError::MonoArgsTooLarge { len: mono_len });
+        }
+        let len = self.payload.len();
+        if len == 0 {
+            return Err(ProfileError::EmptyCodeRecord);
+        }
+        if len > MAX_CODE_RECORD_BYTES {
+            return Err(ProfileError::PayloadTooLarge { len });
+        }
+        u32::try_from(len).map_err(|_| ProfileError::PayloadTooLarge { len })
+    }
 }
 
 /// Read-only proof handle returned exclusively by [`SharedCodeRegistry`] for a page whose
@@ -380,10 +406,8 @@ pub struct CodeRecordInput<'a> {
 pub struct VerifiedCodePage<'a> {
     page_id: SharedPageId,
     record_hash: CodeRecordHash,
-    payload_digest: PayloadDigest,
-    def_hash: DefHash,
-    mono_args: &'a [u8],
-    target_chip: &'a str,
+    payload_digest: ExtentId,
+    identity: CodeRecordIdentity<'a>,
     bytes: &'a [u8],
     app_ref_count: u32,
 }
@@ -403,26 +427,14 @@ impl<'a> VerifiedCodePage<'a> {
 
     #[inline]
     #[must_use]
-    pub const fn payload_digest(&self) -> PayloadDigest {
+    pub const fn payload_digest(&self) -> ExtentId {
         self.payload_digest
     }
 
     #[inline]
     #[must_use]
-    pub const fn def_hash(&self) -> DefHash {
-        self.def_hash
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn mono_args(&self) -> &'a [u8] {
-        self.mono_args
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn target_chip(&self) -> &'a str {
-        self.target_chip
+    pub const fn identity(&self) -> CodeRecordIdentity<'a> {
+        self.identity
     }
 
     #[inline]
@@ -515,13 +527,13 @@ pub enum ProfileError {
     DuplicateRecordInManifest { record_hash: CodeRecordHash },
     CorruptCodeRecord {
         record_hash: CodeRecordHash,
-        expected: PayloadDigest,
-        actual: PayloadDigest,
+        expected: ExtentId,
+        actual: ExtentId,
     },
     ConflictingCodeRecord {
         record_hash: CodeRecordHash,
-        existing_digest: PayloadDigest,
-        incoming_digest: PayloadDigest,
+        existing_digest: ExtentId,
+        incoming_digest: ExtentId,
         existing_def: DefHash,
         incoming_def: DefHash,
         existing_len: u32,
@@ -539,12 +551,10 @@ pub enum ProfileError {
     CannotReclaimLiveRecord { record_hash: CodeRecordHash },
     CannotReclaimLiveApp { app_hash: AppHash },
     CannotReclaimLiveGeneration { id: GenerationId },
-    WireInvalidMagic,
-    WireUnsupportedVersion { version: u16 },
-    WireUnsupportedFlags { flags: u16 },
+    WireManifest(ManifestError),
+    WireWrongRole,
     WireTruncated,
     WireTrailingBytes { remaining: usize },
-    WireChecksumMismatch { expected: ProfileDigest, actual: ProfileDigest },
     WireLimitExceeded,
     WireInvalidUtf8,
     WireInvalidBool { byte: u8 },
@@ -615,14 +625,14 @@ pub(crate) struct PreparedPageReclaim<'id> {
     dead_slots: UnmanagedVec<'id, (SharedPageId, CodeRecordHash)>,
     new_payload_slab: UnmanagedVec<'id, u8>,
     new_key_slab: UnmanagedVec<'id, u8>,
-    new_spans: UnmanagedVec<'id, (usize, PageMeta)>,
+    new_offsets: UnmanagedVec<'id, (usize, u32, u32, u32)>,
     reclaimed_bytes: u64,
 }
 
 impl<'id> PreparedPageReclaim<'id> {
     #[blaze::consumes]
     pub(crate) fn free<A: Allocator>(self, alloc: &BrandedAlloc<'id, A>) {
-        self.new_spans.free(alloc);
+        self.new_offsets.free(alloc);
         self.new_key_slab.free(alloc);
         self.new_payload_slab.free(alloc);
         self.dead_slots.free(alloc);
@@ -631,7 +641,7 @@ impl<'id> PreparedPageReclaim<'id> {
 
 /// Single-slab SoA row for each `CodeRecord` page in [`SharedCodeRegistry`]:
 /// `(record_hash, payload_digest, def_hash, PageMeta)`.
-pub type PageColumns = (CodeRecordHash, PayloadDigest, DefHash, PageMeta);
+pub type PageColumns = (CodeRecordHash, ExtentId, DefHash, PageMeta);
 
 /// Universal cross-app content-addressed `CodeRecord` registry and manifest store.
 ///
@@ -772,9 +782,7 @@ impl<'id> SharedCodeRegistry<'id> {
             page_id,
             record_hash,
             payload_digest,
-            def_hash,
-            mono_args,
-            target_chip,
+            identity: CodeRecordIdentity { def_hash, mono_args, target_chip, context: meta.context },
             bytes,
             app_ref_count: meta.app_ref_count,
         })
@@ -869,20 +877,9 @@ impl<'id> SharedCodeRegistry<'id> {
         let mut batch_dedup_hits = 0u64;
 
         for input in records {
-            validate_target_str(input.target_chip, ProfileError::InvalidTargetChip)?;
-            if input.mono_args.len() > MAX_MONO_ARGS_LEN {
-                return Err(ProfileError::MonoArgsTooLarge { len: input.mono_args.len() });
-            }
-            if input.payload.is_empty() {
-                return Err(ProfileError::EmptyCodeRecord);
-            }
-            if input.payload.len() > MAX_CODE_RECORD_BYTES {
-                return Err(ProfileError::PayloadTooLarge { len: input.payload.len() });
-            }
-            let byte_len = u32::try_from(input.payload.len())
-                .map_err(|_| ProfileError::PayloadTooLarge { len: input.payload.len() })?;
-            let record_hash =
-                compute_code_record_hash(input.def_hash, input.mono_args, input.target_chip);
+            let identity = input.identity;
+            let byte_len = input.validate_lengths()?;
+            let record_hash = compute_code_record_hash(identity);
             if seen.contains_key(&record_hash) {
                 return Err(ProfileError::DuplicateRecordInManifest { record_hash });
             }
@@ -890,7 +887,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 .map_err(|_| ProfileError::AllocFailed)?;
 
             // Verify-once cryptographic integrity check.
-            let actual_digest = compute_payload_digest(input.payload);
+            let actual_digest = record_payload_digest(identity.target_chip, input.payload);
             self.install_verifications = self.install_verifications.saturating_add(1);
             if actual_digest != input.expected_payload_digest {
                 return Err(ProfileError::CorruptCodeRecord {
@@ -901,31 +898,20 @@ impl<'id> SharedCodeRegistry<'id> {
             }
 
             if let Some(existing_id) = self.by_hash.get(&record_hash).copied() {
-                let idx = existing_id.index();
-                let existing_digest = self.pages.column::<1>()[idx];
-                let existing_def = self.pages.column::<2>()[idx];
-                let existing_meta = self.pages.column::<3>()[idx];
-                let existing_mono = existing_meta
-                    .mono_args
-                    .slice(self.key_slab.as_slice())
-                    .unwrap_or(&[]);
-                let existing_chip = existing_meta
-                    .target_chip
-                    .slice(self.key_slab.as_slice())
-                    .unwrap_or(&[]);
+                let page = self.read_verified_page(existing_id).ok_or(ProfileError::SlabOverflow)?;
+                let existing_digest = page.payload_digest();
+                let existing_len = self.pages.column::<3>()[existing_id.index()].payload.len;
                 if existing_digest != actual_digest
-                    || existing_def != input.def_hash
-                    || existing_meta.payload.len != byte_len
-                    || existing_mono != input.mono_args
-                    || existing_chip != input.target_chip.as_bytes()
+                    || page.identity() != identity
+                    || existing_len != byte_len
                 {
                     return Err(ProfileError::ConflictingCodeRecord {
                         record_hash,
                         existing_digest,
                         incoming_digest: actual_digest,
-                        existing_def,
-                        incoming_def: input.def_hash,
-                        existing_len: existing_meta.payload.len,
+                        existing_def: page.identity().def_hash,
+                        incoming_def: identity.def_hash,
+                        existing_len,
                         incoming_len: byte_len,
                     });
                 }
@@ -938,17 +924,18 @@ impl<'id> SharedCodeRegistry<'id> {
                     .checked_add(input.payload.len())
                     .ok_or(ProfileError::SlabOverflow)?;
                 new_key_bytes = new_key_bytes
-                    .checked_add(input.mono_args.len())
-                    .and_then(|v| v.checked_add(input.target_chip.len()))
+                    .checked_add(identity.mono_args.len())
+                    .and_then(|v| v.checked_add(identity.target_chip.len()))
                     .ok_or(ProfileError::SlabOverflow)?;
             }
 
             refs.try_push(
                 alloc,
                 CodeRecordRef {
+                    kind: payload_kind(identity.target_chip),
                     record_hash,
                     payload_digest: actual_digest,
-                    def_hash: input.def_hash,
+                    def_hash: identity.def_hash,
                     byte_len,
                 },
             )?;
@@ -1017,6 +1004,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let prev_key_slab_len = self.key_slab.len();
 
         for (i, input) in records.iter().enumerate() {
+            let identity = input.identity;
             let rec_ref = refs.as_slice()[i];
             if let Some(existing_id) = self.by_hash.get(&rec_ref.record_hash).copied() {
                 let idx = existing_id.index();
@@ -1062,7 +1050,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         return Err(ProfileError::SlabOverflow);
                     }
                 };
-                let mono_len = match u32::try_from(input.mono_args.len()) {
+                let mono_len = match u32::try_from(identity.mono_args.len()) {
                     Ok(v) => v,
                     Err(_) => {
                         self.rollback_partial_install(
@@ -1073,10 +1061,10 @@ impl<'id> SharedCodeRegistry<'id> {
                             incremented_existing.as_slice(),
                             reused_slots.as_slice(),
                         );
-                        return Err(ProfileError::MonoArgsTooLarge { len: input.mono_args.len() });
+                        return Err(ProfileError::MonoArgsTooLarge { len: identity.mono_args.len() });
                     }
                 };
-                let chip_len = match u32::try_from(input.target_chip.len()) {
+                let chip_len = match u32::try_from(identity.target_chip.len()) {
                     Ok(v) => v,
                     Err(_) => {
                         self.rollback_partial_install(
@@ -1092,7 +1080,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 };
 
                 if self.payload_slab.try_extend_from_slice(alloc, input.payload).is_err()
-                    || self.key_slab.try_extend_from_slice(alloc, input.mono_args).is_err()
+                    || self.key_slab.try_extend_from_slice(alloc, identity.mono_args).is_err()
                 {
                     self.rollback_partial_install(
                         alloc,
@@ -1120,7 +1108,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 };
                 if self
                     .key_slab
-                    .try_extend_from_slice(alloc, input.target_chip.as_bytes())
+                    .try_extend_from_slice(alloc, identity.target_chip.as_bytes())
                     .is_err()
                 {
                     self.rollback_partial_install(
@@ -1134,17 +1122,19 @@ impl<'id> SharedCodeRegistry<'id> {
                     return Err(ProfileError::AllocFailed);
                 }
 
-                if let Some(slot_id) = self.free_slots.pop() {
-                    let idx = slot_id.index();
+                let make_row = |slot_epoch| -> PageColumns {
                     let meta = PageMeta {
+                        context: identity.context,
                         payload: SlabSpan { offset: payload_off, len: rec_ref.byte_len },
                         mono_args: SlabSpan { offset: mono_off, len: mono_len },
                         target_chip: SlabSpan { offset: chip_off, len: chip_len },
                         app_ref_count: 1,
-                        slot_epoch: slot_id.epoch(),
+                        slot_epoch,
                     };
-                    let row: PageColumns =
-                        (rec_ref.record_hash, rec_ref.payload_digest, rec_ref.def_hash, meta);
+                    (rec_ref.record_hash, rec_ref.payload_digest, rec_ref.def_hash, meta)
+                };
+                if let Some(slot_id) = self.free_slots.pop() {
+                    let idx = slot_id.index();
                     if self.by_hash.try_insert(alloc, rec_ref.record_hash, slot_id).is_err() {
                         let _ = self.free_slots.try_push(alloc, slot_id);
                         self.rollback_partial_install(
@@ -1157,7 +1147,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         );
                         return Err(ProfileError::AllocFailed);
                     }
-                    self.pages.set(idx, row);
+                    self.pages.set(idx, make_row(slot_id.epoch()));
                     self.live.set(idx, true);
                     let _ = reused_slots.try_push(alloc, slot_id);
                 } else {
@@ -1176,16 +1166,7 @@ impl<'id> SharedCodeRegistry<'id> {
                         }
                     };
                     let page_id = SharedPageId::new(raw_id, 1);
-                    let meta = PageMeta {
-                        payload: SlabSpan { offset: payload_off, len: rec_ref.byte_len },
-                        mono_args: SlabSpan { offset: mono_off, len: mono_len },
-                        target_chip: SlabSpan { offset: chip_off, len: chip_len },
-                        app_ref_count: 1,
-                        slot_epoch: 1,
-                    };
-                    let row: PageColumns =
-                        (rec_ref.record_hash, rec_ref.payload_digest, rec_ref.def_hash, meta);
-                    if self.pages.try_push(alloc, row).is_err()
+                    if self.pages.try_push(alloc, make_row(page_id.epoch())).is_err()
                         || self.live.try_push(alloc, true).is_err()
                         || self.by_hash.try_insert(alloc, rec_ref.record_hash, page_id).is_err()
                     {
@@ -1277,37 +1258,26 @@ impl<'id> SharedCodeRegistry<'id> {
     }
 
     /// Inserts a single verified `CodeRecord` page during wire decoding, verifying BOTH
-    /// `compute_code_record_hash(def_hash, mono_args, target_chip) == record_hash` AND
-    /// `compute_payload_digest(payload) == expected_payload_digest`.
+    /// `compute_code_record_hash(identity) == record_hash` AND
+    /// `record_payload_digest(identity.target_chip, payload) == expected_payload_digest`.
     pub(crate) fn insert_verified_wire_page<A: Allocator>(
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
         record_hash: CodeRecordHash,
-        expected_payload_digest: PayloadDigest,
-        def_hash: DefHash,
-        mono_args: &[u8],
-        target_chip: &str,
+        expected_payload_digest: ExtentId,
+        identity: CodeRecordIdentity<'_>,
         payload: &[u8],
     ) -> Result<SharedPageId, ProfileError> {
-        validate_target_str(target_chip, ProfileError::InvalidTargetChip)?;
-        if mono_args.len() > MAX_MONO_ARGS_LEN {
-            return Err(ProfileError::MonoArgsTooLarge { len: mono_args.len() });
-        }
-        if payload.is_empty() {
-            return Err(ProfileError::EmptyCodeRecord);
-        }
-        if payload.len() > MAX_CODE_RECORD_BYTES {
-            return Err(ProfileError::PayloadTooLarge { len: payload.len() });
-        }
-        let byte_len = u32::try_from(payload.len())
-            .map_err(|_| ProfileError::PayloadTooLarge { len: payload.len() })?;
+        let CodeRecordIdentity { def_hash, mono_args, target_chip, context } = identity;
+        let byte_len = CodeRecordInput { identity, expected_payload_digest, payload }
+            .validate_lengths()?;
         let mono_len = u32::try_from(mono_args.len())
             .map_err(|_| ProfileError::MonoArgsTooLarge { len: mono_args.len() })?;
         let chip_len = u32::try_from(target_chip.len())
             .map_err(|_| ProfileError::InvalidTargetChip)?;
 
         // Recompute key identity BEFORE inserting into hash table (prevents forged keys & hash flooding).
-        let actual_record_hash = compute_code_record_hash(def_hash, mono_args, target_chip);
+        let actual_record_hash = compute_code_record_hash(identity);
         if actual_record_hash != record_hash {
             return Err(ProfileError::WireRecordHashMismatch {
                 expected: record_hash,
@@ -1318,7 +1288,7 @@ impl<'id> SharedCodeRegistry<'id> {
             return Err(ProfileError::WireDuplicatePage { record_hash });
         }
 
-        let actual_digest = compute_payload_digest(payload);
+        let actual_digest = record_payload_digest(target_chip, payload);
         self.install_verifications = self.install_verifications.saturating_add(1);
         if actual_digest != expected_payload_digest {
             return Err(ProfileError::CorruptCodeRecord {
@@ -1363,6 +1333,7 @@ impl<'id> SharedCodeRegistry<'id> {
         let chip_off = u32::try_from(self.key_slab.len() + mono_args.len())
             .map_err(|_| ProfileError::SlabOverflow)?;
         let meta = PageMeta {
+            context,
             payload: SlabSpan { offset: payload_off, len: byte_len },
             mono_args: SlabSpan { offset: mono_off, len: mono_len },
             target_chip: SlabSpan { offset: chip_off, len: chip_len },
@@ -1566,7 +1537,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 dead_slots: UnmanagedVec::new(),
                 new_payload_slab: UnmanagedVec::new(),
                 new_key_slab: UnmanagedVec::new(),
-                new_spans: UnmanagedVec::new(),
+                new_offsets: UnmanagedVec::new(),
                 reclaimed_bytes: 0,
             });
         }
@@ -1647,7 +1618,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 dead_slots: LinearGuard::dismiss(dead_slots),
                 new_payload_slab: UnmanagedVec::new(),
                 new_key_slab: UnmanagedVec::new(),
-                new_spans: UnmanagedVec::new(),
+                new_offsets: UnmanagedVec::new(),
                 reclaimed_bytes: 0,
             });
         }
@@ -1688,7 +1659,7 @@ impl<'id> SharedCodeRegistry<'id> {
             UnmanagedVec::try_with_capacity_in(alloc, live_key_total)?,
             |v| v.free(alloc),
         );
-        let mut new_spans = LinearGuard::new(
+        let mut new_offsets = LinearGuard::new(
             UnmanagedVec::try_with_capacity_in(alloc, live_survivor_count)?,
             |v| v.free(alloc),
         );
@@ -1721,19 +1692,7 @@ impl<'id> SharedCodeRegistry<'id> {
                 u32::try_from(new_key_slab.len()).map_err(|_| ProfileError::SlabOverflow)?;
             new_key_slab.try_extend_from_slice(alloc, c_slice)?;
 
-            new_spans.try_push(
-                alloc,
-                (
-                    idx,
-                    PageMeta {
-                        payload: SlabSpan { offset: new_p_off, len: meta.payload.len },
-                        mono_args: SlabSpan { offset: new_m_off, len: meta.mono_args.len },
-                        target_chip: SlabSpan { offset: new_c_off, len: meta.target_chip.len },
-                        app_ref_count: meta.app_ref_count,
-                        slot_epoch: meta.slot_epoch,
-                    },
-                ),
-            )?;
+            new_offsets.try_push(alloc, (idx, new_p_off, new_m_off, new_c_off))?;
         }
 
         // Pre-reserve free_slots so commit is 100% infallible.
@@ -1743,7 +1702,7 @@ impl<'id> SharedCodeRegistry<'id> {
             dead_slots: LinearGuard::dismiss(dead_slots),
             new_payload_slab: LinearGuard::dismiss(new_payload_slab),
             new_key_slab: LinearGuard::dismiss(new_key_slab),
-            new_spans: LinearGuard::dismiss(new_spans),
+            new_offsets: LinearGuard::dismiss(new_offsets),
             reclaimed_bytes,
         })
     }
@@ -1776,18 +1735,18 @@ impl<'id> SharedCodeRegistry<'id> {
             }
         }
         // Apply updated compacted slab offsets while preserving post-`remove_dead_apps` ref counts.
-        for &(idx, updated) in prepared.new_spans.as_slice() {
+        for &(idx, payload, mono, chip) in prepared.new_offsets.as_slice() {
             let cur = &mut self.pages.column_mut::<3>()[idx];
-            cur.payload = updated.payload;
-            cur.mono_args = updated.mono_args;
-            cur.target_chip = updated.target_chip;
+            cur.payload.offset = payload;
+            cur.mono_args.offset = mono;
+            cur.target_chip.offset = chip;
         }
 
         let old_payload = replace_linear(&mut self.payload_slab, prepared.new_payload_slab);
         old_payload.free(alloc);
         let old_key = replace_linear(&mut self.key_slab, prepared.new_key_slab);
         old_key.free(alloc);
-        prepared.new_spans.free(alloc);
+        prepared.new_offsets.free(alloc);
         prepared.dead_slots.free(alloc);
 
         (reclaimed_records, reclaimed_bytes)

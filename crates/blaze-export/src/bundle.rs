@@ -404,7 +404,7 @@ mod tests {
         let mut launcher = AVec::with_capacity_in(64, alloc);
         launcher.extend_from_slice(b"\x7fELF native launcher");
         launcher.extend_from_slice(&BUNDLE_LAUNCHER_MARKER);
-        let payload = b"BZBI01 payload";
+        let payload = b"BZEX01 payload";
         let mut file = assemble(&launcher, payload, alloc).expect("assemble EOF trailer");
         assert_eq!(locate_bytes(&launcher, false).unwrap(), None);
         assert_eq!(file[launcher.len() - 1], BUNDLE_REQUIRED_BYTE);

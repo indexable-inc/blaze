@@ -1,24 +1,26 @@
-//! Durable command profiles and the BZSB01 range installer.
+//! Durable command profiles and the BZEX01 range installer.
 #![forbid(unsafe_code)]
 
 use core::fmt;
 use core::ops::Range;
 
 use blaze_cas::Key;
-use blaze_cas::plain::{Lent, Namespace};
+use blaze_cas::plain::{ENTRY, Entry, FOOTER, Lent, Namespace};
 use blaze_core::Driver;
 use blaze_ids::ContentId;
+use blaze_ids::extent::{ExtentId, MANIFEST_MAGIC};
 use blaze_keyed::kind::{ReservedTag, Tag};
 use blaze_own::{BrandedAlloc, Heap, LinearGuard, UnmanagedVec, Vec, with_brand};
 use blaze_profile::{
-    AppHash, CodeRecordInput, DefHash, GenerationId, GcPolicy, MAX_CODE_RECORD_BYTES,
-    PayloadDigest, ProfileError, ProfileStore, ReclaimReport, ResolutionSource, ResolvedCommand,
-    compute_code_record_hash, compute_def_hash, compute_payload_digest,
+    AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, CodeRecordContext, CodeRecordIdentity, CodeRecordInput, DefHash, GenerationId,
+    GcPolicy, MAX_CODE_RECORD_BYTES,
+    ProfileError, ProfileStore, ReclaimReport, ResolutionSource, ResolvedCommand,
+    compute_code_record_hash, compute_def_hash, record_payload_digest,
 };
 use blaze_remote::store_bundle::{
     BUNDLE_HEADER_LEN, BundleDirEntry, BundlePrefix, StoreBundleError, StoreBundleLimits,
     bundle_prefix_len, inspect_store_bundle, parse_bundle_prefix_checked, plan_missing_segment_ranges,
-    validate_bundle_header, verify_and_decode_range_segment,
+    validate_bundle_header,
 };
 use bstd::cli::{Matches, ParseOutcome, format_help_with_path_into, parse_in};
 use bstd::clock::Clock;
@@ -36,13 +38,11 @@ use crate::store::{Home, HomeRoot, plain_place::StoreAlloc};
 use crate::CliError;
 use blaze_fetch::stream_exec::{ByteRange, ChunkSource};
 
-const PROFILE_FILE: &str = "profile.bzprof01";
+const PROFILE_FILE: &str = "profile.bzex01";
 const CURRENT_FILE: &str = "current";
 const PAGE_BYTES: usize = 64 * 1024;
 const EXECUTABLE_CHIP: &str = "native-image-page-v1";
-const AUXILIARY_CHIP: &str = "bundle-code-page-v1";
-const SEGMENT_CHIP: &str = "bzsb01-wire-page-v1";
-pub(crate) const EXECUTABLE_PAGE_TAG: Tag = Tag(0x7ffe);
+pub(crate) use blaze_remote::store_bundle::EXECUTABLE_PAGE_TAG;
 
 pub(crate) enum ProfileCliError {
     Profile(ProfileError),
@@ -59,7 +59,7 @@ impl fmt::Display for ProfileCliError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Profile(error) => write!(out, "profile rejected the operation: {error:?}"),
-            Self::Bundle(error) => write!(out, "BZSB01 bundle: {error}"),
+            Self::Bundle(error) => write!(out, "BZEX01 bundle: {error}"),
             Self::Fs(error) => write!(out, "profile storage: {error}"),
             Self::Home(error) => write!(out, "profile storage: {error}"),
             Self::Path(error) => write!(out, "profile path: {error}"),
@@ -103,11 +103,11 @@ fn cli_error(error: ProfileCliError, heap: &'static Heap) -> CliError {
 }
 
 fn generation_path(cx: &Cx, generation: GenerationId) -> Result<Path, ProfileCliError> {
-    let path = bstd::mem::format_in!(cx.frame(), "generations/gen-{}.bzprof01", generation.raw());
+    let path = bstd::mem::format_in!(cx.frame(), "generations/gen-{}.bzex01", generation.raw());
     Ok(Path::new(path.as_str())?)
 }
 
-/// The verified BZPROF01 image is the transaction authority. A crash may leave current or
+/// The verified BZEX01 image is the transaction authority. A crash may leave current or
 /// a generation snapshot unpublished. Every caller takes the same lock and repairs that
 /// state before performing another mutation, including a switch away from that generation.
 fn reconcile_profile(
@@ -145,10 +145,10 @@ pub(crate) fn with_profile<'id, T>(
     let lock = home.lock_exclusive(cx, &Path::new("profile.lock")?)?;
     let result = (|| {
         let path = Path::new(PROFILE_FILE)?;
-        let mut wire = Bytes::new_in(cx.frame(), "profile BZPROF01");
+        let mut wire = Bytes::new_in(cx.frame(), "profile BZEX01");
         if home.stat(cx, &path)?.is_none() {
             if home.stat(cx, &Path::new(CURRENT_FILE)?)?.is_some() {
-                return Err(ProfileCliError::Input("profile.bzprof01 is missing while current exists"));
+                return Err(ProfileCliError::Input("profile.bzex01 is missing while current exists"));
             }
             let mut profile = LinearGuard::new(ProfileStore::new(), |profile| profile.free(alloc));
             return action(&mut profile);
@@ -226,40 +226,50 @@ fn promote_install<'id, D: Driver>(
     })
 }
 
-fn page_key(digest: PayloadDigest) -> Key {
-    Key(ContentId::of("blaze profile CodeRecord payload v1", &digest.0))
+fn page_key(digest: ExtentId) -> Key {
+    Key(ContentId(digest.0))
 }
 
-fn segment_key(entry: &BundleDirEntry) -> Key {
-    let mut identity = [0; 40];
-    identity[..32].copy_from_slice(&entry.digest.0);
-    identity[32..].copy_from_slice(&entry.wire_len.to_le_bytes());
-    Key(ContentId::of("blaze profile BZSB01 segment wire v2", &identity))
+/// Iterate a BLPS index after BundleDirEntry::decode_raw or verify_raw has
+/// checked its geometry, key ordering and every payload range.
+pub(crate) fn bundle_records(
+    entry: BundleDirEntry,
+    raw: &[u8],
+) -> Result<impl Iterator<Item = (ContentId, Tag, &[u8])>, ProfileCliError> {
+    let index_len = usize::try_from(entry.record_count).ok()
+        .and_then(|n| n.checked_mul(ENTRY))
+        .ok_or(ProfileCliError::Input("bundle index size overflow"))?;
+    let end = raw.len().checked_sub(FOOTER)
+        .ok_or(ProfileCliError::Input("bundle segment missing footer"))?;
+    let start = end.checked_sub(index_len)
+        .ok_or(ProfileCliError::Input("bundle segment missing index"))?;
+    Ok(raw[start..end].chunks_exact(ENTRY).map(move |row| {
+        let record = Entry::decode(row).expect("verified BLPS index entry");
+        let at = usize::try_from(record.at).expect("verified BLPS offset fits the slice");
+        let len = usize::try_from(record.len).expect("verified BLPS payload fits the slice");
+        (record.key, record.tag, &raw[at..at + len])
+    }))
 }
 
 pub(crate) fn cached_bundle_segment<'lent, D: Driver>(
     lent: &'lent Lent<D, StoreAlloc>,
     entry: &BundleDirEntry,
 ) -> Result<Option<&'lent [u8]>, ProfileCliError> {
-    Ok(lent.get(&segment_key(entry))?.map(|record| record.bytes))
+    Ok(lent.get(&page_key(entry.extent.id))?.map(|record| record.bytes))
 }
 
-/// Only call after verify_and_decode_range_segment succeeded for this directory entry.
+/// Cache the verified raw extent under its canonical ID, independent of compression.
 pub(crate) fn cache_verified_bundle_segment<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     entry: &BundleDirEntry,
-    wire: &[u8],
+    raw: &[u8],
 ) -> Result<(), ProfileCliError> {
-    let key = segment_key(entry);
-    if lent.tag_of(&key)?.is_none() {
-        lent.put(&key, Namespace::LOCAL, ReservedTag::Drive.tag(), wire)?;
-    }
-    Ok(())
+    cache_payload(lent, entry.extent.id, raw)
 }
 
 fn cache_payload<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
-    digest: PayloadDigest,
+    digest: ExtentId,
     payload: &[u8],
 ) -> Result<(), ProfileCliError> {
     let key = page_key(digest);
@@ -271,30 +281,49 @@ fn cache_payload<D: Driver>(
 
 type OwnedBytes = Vec<u8, StoreAlloc>;
 
+// This producer stores opaque bytes. It neither emits CPU instructions nor
+// applies optimizations. The definition commits to the already-produced bytes.
+// Executable and auxiliary pages additionally bind the declared target layout.
+fn page_context(layout: &[u8]) -> CodeRecordContext {
+    CodeRecordContext {
+        abi_version: 1,
+        cpu_features: ContentId::of("blaze profile opaque page CPU requirements v1", &[]).0,
+        layout_digest: ContentId::of("blaze profile page layout v1", layout).0,
+        producer_semantics: 1,
+        opt_assumptions: ContentId::of("blaze profile byte-preserving copy v1", &[]).0,
+    }
+}
+
+// A serialized segment is addressed independently of the target that fetched it.
+fn segment_context() -> CodeRecordContext {
+    page_context(&MANIFEST_MAGIC)
+}
+
 struct InstallPage {
     bytes: OwnedBytes,
     def: DefHash,
-    digest: PayloadDigest,
+    digest: ExtentId,
     executable_index: Option<u32>,
     chip: &'static str,
 }
 
 impl InstallPage {
     fn payload(payload: &[u8], executable_index: Option<u32>, alloc: StoreAlloc) -> Self {
+        let chip = if executable_index.is_some() { EXECUTABLE_CHIP } else { AUXILIARY_CHIP };
         Self {
             bytes: Vec::from_slice_in(payload, alloc),
             def: compute_def_hash(payload),
-            digest: compute_payload_digest(payload),
+            digest: record_payload_digest(chip, payload),
             executable_index,
-            chip: if executable_index.is_some() { EXECUTABLE_CHIP } else { AUXILIARY_CHIP },
+            chip,
         }
     }
 
-    fn segment(entry: &BundleDirEntry, wire: &[u8], alloc: StoreAlloc) -> Self {
+    fn segment(entry: &BundleDirEntry, raw: &[u8], alloc: StoreAlloc) -> Self {
         Self {
-            bytes: Vec::from_slice_in(wire, alloc),
-            def: DefHash(segment_key(entry).0.0),
-            digest: compute_payload_digest(wire),
+            bytes: Vec::from_slice_in(raw, alloc),
+            def: DefHash(entry.extent.id.0),
+            digest: entry.extent.id,
             executable_index: None,
             chip: SEGMENT_CHIP,
         }
@@ -316,7 +345,7 @@ fn install_pages<'id, D: Driver>(
     let mut num_executable = 0u32;
     for page in pages.iter().take_while(|page| page.executable_index.is_some()) {
         if page.executable_index != Some(num_executable) {
-            return Err(ProfileCliError::Input("BZSB01 executable page indices must be consecutive and unique"));
+            return Err(ProfileCliError::Input("BZEX01 executable page indices must be consecutive and unique"));
         }
         num_executable = num_executable.saturating_add(1);
     }
@@ -350,10 +379,17 @@ fn install_pages<'id, D: Driver>(
         }
     }
     let mut records = Vec::with_capacity_in(pages.len(), heap);
+    let target = page_context(options.target.as_bytes());
+    let segment = segment_context();
     for (page, occurrence) in pages.iter().zip(&occurrences) {
         let mono_args = if *occurrence == [0; 4] { &[][..] } else { &occurrence[..] };
         records.push(CodeRecordInput {
-            def_hash: page.def, mono_args, target_chip: page.chip,
+            identity: CodeRecordIdentity {
+                def_hash: page.def,
+                mono_args,
+                target_chip: page.chip,
+                context: if page.chip == SEGMENT_CHIP { segment } else { target },
+            },
             expected_payload_digest: page.digest, payload: &page.bytes,
         });
     }
@@ -392,7 +428,7 @@ fn exact_range(
 ) -> Result<OwnedBytes, ProfileCliError> {
     let bytes = fetch(start..end)?;
     if u64::try_from(bytes.len()).ok() != end.checked_sub(start) {
-        return Err(ProfileCliError::Input("BZSB01 Range response length disagrees with the request"));
+        return Err(ProfileCliError::Input("BZEX01 Range response length disagrees with the request"));
     }
     Ok(bytes)
 }
@@ -413,12 +449,17 @@ pub(crate) fn fetch_bundle_prefix(
 }
 
 pub(crate) fn profile_segment<'s>(profile: &'s ProfileStore<'_>, entry: &BundleDirEntry) -> Option<&'s [u8]> {
-    let hash = compute_code_record_hash(DefHash(segment_key(entry).0.0), &[], SEGMENT_CHIP);
+    let hash = compute_code_record_hash(CodeRecordIdentity {
+        def_hash: DefHash(entry.extent.id.0),
+        mono_args: &[],
+        target_chip: SEGMENT_CHIP,
+        context: segment_context(),
+    });
     let slot = profile.registry().lookup_page(&hash)?;
     Some(profile.registry().read_verified_page(slot)?.bytes())
 }
 
-pub(crate) fn install_bzsb01_via_range_transport<'id, D: Driver>(
+pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
     cx: &Cx,
     home: &Dir<ReadWrite>,
     lent: &Lent<D, StoreAlloc>,
@@ -429,59 +470,63 @@ pub(crate) fn install_bzsb01_via_range_transport<'id, D: Driver>(
     let heap = *alloc.alloc();
     let prefix = fetch_bundle_prefix(&mut fetch, heap)?;
     if prefix.header.target.as_str() != options.target {
-        return Err(ProfileCliError::Input("BZSB01 bundle target does not match the requested install target"));
+        return Err(ProfileCliError::Input("BZEX01 bundle target does not match the requested install target"));
     }
-    with_profile(cx, home, alloc, |profile| {
-        let mut cached = Vec::with_capacity_in(prefix.entries.len(), heap);
-        let mut digests = Vec::new_in(heap);
-        for entry in &prefix.entries {
-            let from_lent = cached_bundle_segment(lent, entry)?;
-            let wire = from_lent.or_else(|| profile_segment(profile, entry));
-            if wire.is_some() {
-                digests.push(entry.digest);
-            }
-            cached.push(wire);
-        }
-        digests.sort_unstable();
-        let plan = plan_missing_segment_ranges(&prefix.entries, |digest| digests.binary_search(digest).is_ok(), 0, heap)?;
-        let mut pages = Vec::new_in(heap);
-        let mut decode = |entry: BundleDirEntry, wire: &[u8]| -> Result<(), ProfileCliError> {
-            let verified = verify_and_decode_range_segment(entry, wire, StoreBundleLimits::DEFAULT, heap)?;
-            for (key, tag, payload) in verified.iter() {
-                let executable_index = executable_page_index(key, tag);
-                if tag == EXECUTABLE_PAGE_TAG && executable_index.is_none() {
-                    return Err(ProfileCliError::Input("invalid BZSB01 executable page key"));
+    let mut pages = Vec::new_in(heap);
+    let mut executable_len = 0u64;
+    let mut collect = |entry: BundleDirEntry, raw: &[u8]| -> Result<(), ProfileCliError> {
+        for (key, tag, payload) in bundle_records(entry, raw)? {
+            let executable_index = executable_page_index(key, tag);
+            if tag == EXECUTABLE_PAGE_TAG {
+                if executable_index.is_none() || payload.is_empty() {
+                    return Err(ProfileCliError::Input("invalid BZEX01 executable page"));
                 }
-                pages.push(InstallPage::payload(payload, executable_index, heap));
+                executable_len = executable_len.checked_add(payload.len() as u64)
+                    .ok_or(ProfileCliError::Input("BZEX01 executable length overflow"))?;
             }
-            cache_verified_bundle_segment(lent, &entry, wire)?;
-            if wire.len() <= MAX_CODE_RECORD_BYTES {
-                pages.push(InstallPage::segment(&entry, wire, heap));
-            }
-            Ok(())
-        };
-        for (entry, wire) in prefix.entries.iter().zip(cached) {
-            if let Some(wire) = wire {
-                decode(*entry, wire)?;
+            pages.push(InstallPage::payload(payload, executable_index, heap));
+        }
+        cache_verified_bundle_segment(lent, &entry, raw)?;
+        if raw.len() <= MAX_CODE_RECORD_BYTES {
+            pages.push(InstallPage::segment(&entry, raw, heap));
+        }
+        Ok(())
+    };
+    // Materialize verified hits once. Release the profile lock before any
+    // transport read, then commit against the latest generation.
+    let mut digests = Vec::new_in(heap);
+    with_profile(cx, home, alloc, |profile| {
+        for entry in &prefix.entries {
+            let cached = cached_bundle_segment(lent, entry)?;
+            if let Some(raw) = cached.or_else(|| profile_segment(profile, entry)) {
+                entry.verify_raw(raw)?;
+                collect(*entry, raw)?;
+                digests.push(entry.extent.id);
             }
         }
-        for range in &plan.ranges {
-            let bytes = exact_range(&mut fetch, range.start_offset, range.end_offset)?;
-            for &index in &range.segment_indices {
-                let entry = prefix.entries[index];
-                let lo = usize::try_from(entry.wire_offset - range.start_offset)
-                    .map_err(|_| ProfileCliError::Input("BZSB01 segment offset exceeds address space"))?;
-                let hi = usize::try_from(entry.wire_end() - range.start_offset)
-                    .map_err(|_| ProfileCliError::Input("BZSB01 segment offset exceeds address space"))?;
-                let wire = bytes.get(lo..hi).ok_or(ProfileCliError::Input("BZSB01 segment extends past the Range response"))?;
-                decode(entry, wire)?;
-            }
+        Ok(())
+    })?;
+    digests.sort_unstable();
+    let plan = plan_missing_segment_ranges(
+        &prefix.entries, |entry| digests.binary_search(&entry.extent.id).is_ok(), 0, heap,
+    )?;
+    for range in &plan.ranges {
+        let bytes = exact_range(&mut fetch, range.start_offset, range.end_offset)?;
+        for segment in range.split_response(prefix.entries.as_slice(), bytes.as_slice())? {
+            let (_, entry, wire) = segment?;
+            let raw = entry.decode_raw(wire, heap)?;
+            collect(entry, raw.as_slice())?;
         }
-        let stats = RangeStats {
-            bytes_fetched_shared: plan.range_fetch_bytes.saturating_sub(plan.missing_wire_bytes),
-            fast_path_hits: plan.cached_segments,
-            bytes_saved_via_range: plan.bytes_saved_via_range,
-        };
+    }
+    if executable_len != prefix.header.executable_len {
+        return Err(ProfileCliError::Input("BZEX01 executable length disagrees with manifest"));
+    }
+    let stats = RangeStats {
+        bytes_fetched_shared: plan.range_fetch_bytes.saturating_sub(plan.missing_wire_bytes),
+        fast_path_hits: plan.cached_segments,
+        bytes_saved_via_range: plan.bytes_saved_via_range,
+    };
+    with_profile(cx, home, alloc, |profile| {
         install_pages(cx, home, lent, alloc, profile, options, pages, stats)
     })
 }
@@ -558,7 +603,7 @@ pub(crate) fn execute_profile_command<'id>(
             ProfileAction::List => {
                 let active = profile.generations().active_generation_id();
                 let mut entries = Vec::new_in(*alloc.alloc());
-                entries.extend(profile.generations().generations().iter().map(|g| GenerationEntry {
+                entries.extend(profile.generations().generations().map(|g| GenerationEntry {
                     id: g.id, parent: g.parent, pinned: g.pinned, active: active == Some(g.id),
                 }));
                 return Ok(ProfileOutput::Generations(entries));
@@ -679,9 +724,9 @@ pub(crate) fn read_http_range(
     })
 }
 
-pub(crate) fn try_resolve_installed_command<'f>(
-    cx: &'f Cx, fs: &Fs, env: Option<&Env>, cwd: &str, command: &str, heap: &'static Heap,
-) -> Result<Option<blaze_own::String<&'f bstd::mem::Frame>>, CliError> {
+pub(crate) fn try_resolve_installed_command(
+    cx: &Cx, fs: &Fs, env: Option<&Env>, cwd: &str, command: &str, heap: &'static Heap,
+) -> Result<Option<OwnedBytes>, CliError> {
     let Some(root) = HomeRoot::from_env(env)? else { return Ok(None) };
     let home = Home::of(cx, fs, Some(root))?;
     let rel = Path::new("profile")?;
@@ -702,35 +747,14 @@ pub(crate) fn try_resolve_installed_command<'f>(
             for record in app.code_records {
                 let page = profile.registry().read_verified_page_by_hash(&record.record_hash)
                     .ok_or(ProfileCliError::Input("installed app CodeRecord is missing"))?;
-                if page.target_chip() == EXECUTABLE_CHIP {
+                if page.identity().target_chip == EXECUTABLE_CHIP {
                     image.extend_from_slice(page.bytes());
                 }
             }
             if image.is_empty() {
                 return Err(ProfileCliError::Input("installed app has no native executable image"));
             }
-            let digest = blaze_ids::b3::hash(image.as_slice());
-            let mut hex = [0; 64];
-            let digest = blaze_hex::encode_array_str::<32, 64>(&digest, &mut hex);
-            ensure_dir(cx, &profile_dir, "apps")?;
-            let relative = bstd::mem::format_in!(cx.frame(), "apps/{digest}");
-            let path = Path::new(relative.as_str())?;
-            if profile_dir.stat(cx, &path)?.is_none() {
-                profile_dir.publish_new_synced(cx, &path, Content::bytes(image.as_slice()))?;
-            } else {
-                let mut existing = Bytes::new_in(cx.frame(), "installed executable");
-                profile_dir.read_all(cx, &path, &mut existing)?;
-                if existing.as_slice() != image.as_slice() {
-                    return Err(ProfileCliError::Input("materialized executable failed content verification"));
-                }
-            }
-            let abs_rel = bstd::mem::format_in!(cx.frame(), "profile/{relative}");
-            let absolute = root.format_subpath(abs_rel.as_str(), cx.frame());
-            #[cfg(unix)]
-            if !cx.is_simulated() {
-                crate::prebuilt_run::chmod_prebuilt_executable(absolute.as_str()).map_err(ProfileCliError::Transport)?;
-            }
-            Ok(Some(absolute))
+            Ok(Some(image))
         })
     }).map_err(|error| cli_error(error, heap))
 }
@@ -877,11 +901,11 @@ pub(crate) fn run_install(
         let source = url.or(file).unwrap_or(target);
         let remote = file.is_none() && (url.is_some() || source.starts_with("https://") || source.starts_with("http://"));
         if remote && matches.flag("offline") {
-            return Err(CliError::Usage("--offline needs a local binary or BZSB01 file"));
+            return Err(CliError::Usage("--offline needs a local binary or BZEX01 file"));
         }
         let source_path = source.split(['?', '#']).next().unwrap_or(source);
         let inferred = source_path.rsplit(['/', '\\']).next().unwrap_or(source_path);
-        let inferred = inferred.strip_suffix(".bzsb01").or_else(|| inferred.strip_suffix(".exe")).unwrap_or(inferred);
+        let inferred = inferred.strip_suffix(".bzex01").or_else(|| inferred.strip_suffix(".exe")).unwrap_or(inferred);
         let command = matches.opt("name").or_else(|| matches.opt("bin")).or_else(|| matches.opt("package")).unwrap_or(inferred);
         let target = TargetTriple::resolve(matches.opt("target"))?;
         let cwd = profile_cwd(cx, env)?;
@@ -899,15 +923,16 @@ pub(crate) fn run_install(
             let alloc = BrandedAlloc::new(heap.alloc(), brand);
             if remote {
                 let mut transport = HttpStreamTransport::new(clock, heap);
-                return install_bzsb01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
                     read_http_range(&mut transport, source, range, heap.alloc())
                 });
             }
             let (dir, path) = local_file(cx, fs, source)?;
             let mut magic = Bytes::new_in(cx.frame(), "profile input magic");
-            dir.read_range_confined(cx, &path, 0, blaze_remote::store_bundle::BUNDLE_MAGIC.len(), &mut magic)?;
-            if magic.as_slice() == blaze_remote::store_bundle::BUNDLE_MAGIC {
-                return install_bzsb01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
+            dir.read_range_confined(cx, &path, 0, MANIFEST_MAGIC.len(), &mut magic)?;
+            // The prefix parser checks InlineStream and StoreBundle before issuing payload reads.
+            if magic.as_slice() == MANIFEST_MAGIC {
+                return install_bzex01_via_range_transport(cx, &profile_dir, &lent, &alloc, options, |range| {
                     let len = usize::try_from(range.end - range.start)
                         .map_err(|_| ProfileCliError::Input("local bundle range is too large"))?;
                     let mut bytes = Bytes::new_in(cx.frame(), "profile bundle range");

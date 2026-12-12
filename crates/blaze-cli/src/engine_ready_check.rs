@@ -232,7 +232,9 @@ impl From<KindError> for EngineCheckError {
 
 impl<'a, 'f> Sink<'a, 'f> {
     /// A request's sink over the body rows `prepare` decided.
-    pub(crate) fn new(decided: blaze_engine::Buffer<'a>, alloc: SharedAlloc<'a>) -> Sink<'a, 'f> {
+    pub(crate) fn new(mut decided: blaze_engine::Buffer<'a>, alloc: SharedAlloc<'a>) -> Sink<'a, 'f> {
+        decided.done.sort_unstable_by_key(|row| row.name);
+        decided.owed.sort_unstable();
         let mut lanes = SVec::with_capacity_in(SINK_LANES, alloc);
         for _ in 0..SINK_LANES {
             lanes.push(CachePadded::new(SinkLane::new()));
@@ -266,13 +268,20 @@ impl<'a, 'f> Sink<'a, 'f> {
     /// phase merge's: owed when the setup listed it owed, else on its reads.
     fn decided(&self, src: &Recorded<'_, 'a>, task: &Task, alloc: SharedAlloc<'a>) -> Option<(Done<'a>, Standing)> {
         let name = task.planned.name;
-        let row = self.decided.done.iter().find(|done| done.name == name)?;
+        let at = self.decided.done.binary_search_by_key(&name, |done| done.name).ok()?;
+        let row = &self.decided.done[at];
         let mut defines = SVec::with_capacity_in(row.defines.len(), alloc);
         defines.extend_from_slice(&row.defines);
         let mut reads = SVec::with_capacity_in(row.reads.len(), alloc);
-        reads.extend(row.reads.iter().map(|(id, _)| (*id, src.peek(id).unwrap_or(blaze_drive::key::ABSENT))));
+        if task.planned.phase.stage == Stage::Units {
+            // Discovery already resolved these exact digests. Have placed()
+            // verify them against the graph as their producers become final.
+            reads.extend_from_slice(&row.reads);
+        } else {
+            reads.extend(row.reads.iter().map(|(id, _)| (*id, src.peek(id).unwrap_or(blaze_drive::key::ABSENT))));
+        }
         let done = Done { name, key: row.key, out: row.out, defines, reads, findings: row.findings, failed: row.failed };
-        let standing = match self.decided.owed.contains(&name) {
+        let standing = match self.decided.owed.binary_search(&name).is_ok() {
             true => Standing::Owed,
             false => Standing::As(Stands::ByReads),
         };
@@ -323,6 +332,31 @@ pub(crate) fn stopped(error: blaze_engine::ready::Error<'_>, sunk: &mut Sunk<'_,
         return EngineCheckError::from(kept).into();
     }
     EngineCheckError::Ready(error.detach_in(heap)).into()
+}
+
+/// Discovery has resolved each manifest, graph and fetch. Publish those rows
+/// when their recorded inputs settle, using the same sink as decided bodies.
+struct PublishedKind<'p, 'a, 'f> {
+    kind: Kind,
+    sink: &'p Sink<'a, 'f>,
+}
+
+impl<'a> TaskKind<'a, Cx> for PublishedKind<'_, 'a, '_> {
+    fn facts(&self) -> KindFacts {
+        KindFacts { kind: self.kind, stage: Stage::Units, grows_into: None }
+    }
+
+    fn plan(&self, ask: Ask, _out: &mut SVec<'a, Planned>) -> Result<(), Refusal> {
+        Err(Refusal::CannotPlan { kind: self.kind, ask })
+    }
+
+    fn run(&self, _cx: &Cx, src: &Recorded<'_, 'a>, task: &Task, out: &mut Out<'a>) -> Ran<'a> {
+        let name = task.planned.name;
+        match self.sink.decided(src, task, out.alloc()) {
+            Some((done, standing)) => ran_of(src, done, standing, out),
+            None => self.sink.fail(name, KindError::Host { task: name, what: "discovery published no row for this unit task" }),
+        }
+    }
 }
 
 /// `FileItems`: an edited file's outline, made by the planner and published here as the phase
@@ -607,11 +641,9 @@ pub(crate) struct Stages<'p, 'f, 'r, 'a> {
     pub(crate) head_entering: &'p [Name],
 }
 
-/// One edit on `Ready` (D187): `engine` (made by the coordinator over the last answer with the
-/// edited files' plans, each from engine_ready_edit.rs `file_tasks`, and scoped to the forward
-/// wake's entering names, which the precondition `admit` let through: every one a `FileItems`,
-/// `Given`, `Signature`, `ImplBucket`, `Lint` or `BodyCheck` task) driven on `pool` by its six
-/// kinds, and finished. A stop is the command's typed error: a kind's own (rule 19) or the
+/// Drive the admitted scope on `Ready`. Edits enter the forward wake. An empty
+/// answer enters every planned task, including the published discovery rows.
+/// A stop is the command's typed error: a kind's own (rule 19) or the
 /// driver's ([`stopped`]), copied into `heap`. Nothing here reads a header shard or a page beyond
 /// what the host reads for a woken task's row and its reads' definers.
 #[expect(clippy::too_many_arguments, reason = "the request's edge: each argument one handle of it")]
@@ -634,7 +666,10 @@ pub(crate) fn drive_edit<'a, 'f>(
         let impl_buckets = HeadKind { kind: Kind::ImplBucket, pre: stages.pre_heads, sink: &sink };
         let lint = LintKind { lints: stages.lints, root: stages.root, outlined, sink: &sink };
         let body = BodyKind { runner: stages.runner, sink: &sink, given_entering, head_entering: stages.head_entering };
-        let list: [&dyn TaskKind<'a, Cx>; 6] = [&outlines, &given, &signatures, &impl_buckets, &lint, &body];
+        let units = PublishedKind { kind: Kind::Units, sink: &sink };
+        let graph = PublishedKind { kind: Kind::UnitGraph, sink: &sink };
+        let fetch = PublishedKind { kind: Kind::Fetch, sink: &sink };
+        let list: [&dyn TaskKind<'a, Cx>; 9] = [&outlines, &given, &signatures, &impl_buckets, &lint, &body, &units, &graph, &fetch];
         let kinds = blaze_engine::kinds::Kinds::new(&list).map_err(EngineCheckError::ReadyKinds)?;
         // Every other kind is the plan's and stood (kinds.rs `KindTable::stood`): its rows served
         // as stored, and a name of it with no row that nothing plans or owes read as absent, as
@@ -741,6 +776,40 @@ impl<'a> blaze_engine::shell::Pool<'a> for Workers<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_answer_publishes_discovered_units_on_ready() {
+        use crate::engine_ready_edit::{Chosen, Driver, DriverFacts, Entering, StoredBase, choose_driver, cold_candidates};
+        use bstd::io::{Io, Limits, SimWorld};
+        let facts = DriverFacts { forced: Some(Driver::Ready), root: None, base: StoredBase::Own, changed: &[], stood: false, lines: false };
+        assert!(matches!(choose_driver(&facts, || panic!("no stored readers")), Ok(Ok(Chosen::Wake { files: 0 }))));
+        let io = Io::simulated(SimWorld::new(45, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let clock = io.need_clock().expect("clock");
+        let root = io.need_fs().expect("fs").root();
+        let alloc = blaze_own::testing::heap().shared();
+        let source = ContentId([7; 32]);
+        let tools = blaze_engine::Tools([blaze_drive::Tool(source); blaze_drive::key::KINDS]);
+        let name = Name::units();
+        let planned = [Planned { name, phase: blaze_engine::Phase::new(Stage::Units, 0), source, file: name }];
+        let (names, tasks) = cold_candidates(&planned, &tools, alloc).expect("admitted");
+        let files = [(name, planned.as_slice())];
+        let engine = blaze_engine::Engine::new_in(
+            tools, blaze_engine::Answer::new_in(alloc), &blaze_engine::Edit { files: &files },
+            Entering::new(&names).expect("ordered"), blaze_engine::Plant::None, alloc,
+        ).expect("empty answer");
+        let mut decided = blaze_engine::Buffer::new_in(alloc);
+        let mut defines = SVec::new_in(alloc);
+        defines.push((crate::engine_tasks::WHOLE, source));
+        decided.push(Done { name, key: tasks[0].key, out: source, defines, reads: SVec::new_in(alloc), findings: 0, failed: false }, Stands::ByReads);
+        let lints = LintsStage::new(None, source);
+        let stages = Stages { lints: &lints, root: &root, runner: None, decided, pre_heads: &[], head_entering: &[] };
+        let mut workers = Workers { cx: &cx, clock: &clock, start: clock.now(), workers: core::num::NonZeroU32::MIN };
+        let driven = drive_edit(engine, &[], &[], &[], stages, &mut workers, alloc, alloc).expect("ready drive");
+        assert!(driven.panicked.is_empty());
+        assert_eq!(driven.finished.entered.as_slice(), &[name]);
+        assert_eq!(driven.finished.answer.row_facts(name).expect("answer").expect("units").out, source);
+    }
 
     #[test]
     fn sink_lock_free_lanes_collect_across_chunk_rollovers() {

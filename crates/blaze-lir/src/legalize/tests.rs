@@ -1,18 +1,33 @@
-//! Legalize's two checks (INTRINSICS.md P3): a vector add made scalar computes what the
-//! vector add means, and an `f128` add becomes the call of compiler_builtins' `__addtf3`.
+//! Scalar and target-aware vector legalization, and soft-float routine binding.
 
 use blaze_own::Alloc;
 use blaze_own::testing::{TestHeap, heap};
 
-use super::{LegalizeError, QuadRoutines, SoftFloat, legalize};
+use super::{LegalizeError, QuadRoutines, SoftFloat, VectorTarget, legalize, legalize_for};
 use crate::{
-    BlockKind, Builder, Flags, Full, Func, Op, Ty, Value,
+    BlockKind, Builder, Flags, Full, Func, Op, Ty, Value, View,
     builder::{Param, Variadic},
     eval::{Outcome, Val, run_in},
     func::{Conv, RefId, RefKind},
     print,
     ty::Scalar,
 };
+
+#[test]
+fn previous_legalization_version_is_rejected() {
+    // Records are addressed by key. A miss rejects old code before its bytes are opened.
+    let prefix = || blaze_ids::Hasher::new("legalization code record test");
+    let mut current = prefix();
+    super::hash_version(&mut current);
+    let mut previous = prefix();
+    previous.part(&1u32.to_le_bytes());
+    let mut expected = prefix();
+    expected.part(&2u32.to_le_bytes());
+    let key = current.finish();
+    assert_eq!(key, expected.finish());
+    assert_ne!(key, previous.finish());
+    assert_ne!(key, prefix().finish(), "unversioned records must also miss");
+}
 
 /// Binds no routine.
 struct NoRoutines;
@@ -34,6 +49,178 @@ impl QuadRoutines for AddOnly {
 
 const I32: Param = Param::of(Ty::I32);
 const F128: Param = Param::of(Ty::F128);
+
+/// A test target with one register width and no vector subtraction or reduction.
+struct Registers(Ty);
+
+impl VectorTarget for Registers {
+    fn native(&self, ty: Ty) -> bool {
+        ty == self.0
+    }
+
+    fn supports(&self, view: &View<'_>, inst: usize) -> bool {
+        let ty = Ty(view.tys[inst]);
+        (!ty.is_vector() || self.native(ty)) && !matches!(view.op(inst), Op::Sub | Op::ReduceMul)
+    }
+}
+
+#[test]
+fn mask_stores_pack_lane_zero_lowest_and_preserve_byte_boundaries() {
+    use crate::{builder::MemAttrs, func::SlotKind};
+
+    for lanes in [4, 8, 16, 32, 64, 128] {
+        let ty = Ty::vector(Scalar::I1, lanes).unwrap();
+        let int = Ty::int(lanes.max(8)).unwrap();
+        let bits = 0xb8e3_016b_8742_f5aa_0321_f0dc_3578_49b5u128 >> (128 - lanes);
+        let words: [u32; 4] = core::array::from_fn(|i| (bits >> (32 * i)) as u32);
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(int)]);
+        b.set_signature(sig);
+        let slot = b.slot(1 + lanes.div_ceil(8), 0, SlotKind::Temp);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.slot_addr(slot);
+        let mask = b.vconst(ty, &words[..ty.const_words() as usize]);
+        b.store(Flags::NONE, mask, ptr, 1, MemAttrs::aligned(0));
+        let packed = b.load(int, Flags::NONE, ptr, 1, MemAttrs::aligned(0));
+        b.ret(&[packed]);
+        let mut func = b.finish_checked().expect("valid mask store");
+        legalize(&mut func, &NoRoutines, heap().alloc()).expect("pack the mask");
+        let outcome = run_in(func.view(), &[], 10_000, TestHeap).expect("evaluate packed store");
+        let Outcome::Returned(values) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(&values[..], &[Val::Int(bits)], "{lanes} lanes");
+    }
+}
+
+#[test]
+fn only_wide_arguments_split_and_only_reductions_read_lanes() {
+    for lanes in [4, 8] {
+        let native = Ty::vector(Scalar::I32, lanes).expect("native width");
+        let wide = Ty::vector(Scalar::I32, lanes * 2).expect("double width");
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[I32], &[I32; 2]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let join = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let a = b.convert(Op::Splat, Flags::NONE, native, x);
+        let c = b.convert(Op::Splat, Flags::NONE, wide, x);
+        b.jump((join, &[a, c]));
+        b.begin(join);
+        let a = b.param(native);
+        let c = b.param(wide);
+        let mut product = |v| {
+            let sum = b.binary(Op::Add, Flags::NONE, v, v);
+            b.convert(Op::ReduceMul, Flags::NONE, Ty::I32, sum)
+        };
+        let results = [product(a), product(c)];
+        b.ret(&results);
+        let mut func = b.finish_checked().expect("mixed vector widths");
+        legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))).expect("split the wide argument");
+        let view = func.view();
+        assert_eq!(view.params(join).len(), 3);
+        assert!(view.params(join).all(|i| Ty(view.tys[i]) == native));
+        assert!(view.tys.iter().all(|&bits| Ty(bits) != wide));
+        let count = |op| (0..view.len()).filter(|&i| view.op(i) == op).count();
+        assert_eq!(count(Op::Add), 3);
+        assert_eq!(count(Op::Splat), 3);
+        assert_eq!(count(Op::ReduceMul), 0);
+        assert_eq!(count(Op::Extract), 3 * lanes as usize);
+        assert_eq!(count(Op::Insert), 0);
+    }
+}
+
+#[test]
+fn rejected_vector_params_repack_after_the_full_prefix() {
+    struct ScalarParams(Registers);
+
+    impl VectorTarget for ScalarParams {
+        fn native(&self, ty: Ty) -> bool {
+            self.0.native(ty)
+        }
+
+        fn supports(&self, view: &View<'_>, inst: usize) -> bool {
+            !(view.op(inst) == Op::Param && Ty(view.tys[inst]).is_vector()) && self.0.supports(view, inst)
+        }
+    }
+
+    let native = Ty::vector(Scalar::I32, 4).expect("v4i32");
+    for vector in [native, Ty::vector(Scalar::I32, 8).expect("v8i32")] {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[I32; 2], &[I32]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let join = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let y = b.param(Ty::I32);
+        let a = b.convert(Op::Splat, Flags::NONE, vector, x);
+        let c = b.convert(Op::Splat, Flags::NONE, vector, y);
+        let diff = b.binary(Op::Sub, Flags::NONE, a, c);
+        b.jump((join, &[a, diff, y]));
+        b.begin(join);
+        let a = b.param(vector);
+        let diff = b.param(vector);
+        let y = b.param(Ty::I32);
+        let sum = b.binary(Op::Add, Flags::NONE, a, diff);
+        let lane = b.extract(sum, vector.lanes() - 1);
+        let result = b.binary(Op::Sub, Flags::NONE, lane, y);
+        b.ret(&[result]);
+
+        let mut func = b.finish_checked().expect("two vector parameters and a scalar");
+        legalize_for(&mut func, &|_| None, heap().alloc(), Some(&ScalarParams(Registers(native)))).expect("scalar edges");
+        let view = func.view();
+        let scalars = 2 * vector.lanes() as usize;
+        assert_eq!(view.params(join).len(), scalars + 1);
+        assert!(view.params(join).all(|i| Ty(view.tys[i]) == Ty::I32));
+        assert_eq!(view.block(join).filter(|&i| view.op(i) == Op::Insert).count(), scalars);
+        assert!(view.block(join).any(|i| view.op(i) == Op::Add && Ty(view.tys[i]) == native));
+
+        legalize(&mut func, &NoRoutines, heap().alloc()).expect("expand retained vectors");
+        let outcome = run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap).expect("evaluate");
+        let Outcome::Returned(values) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(&values[..], &[Val::Int(6)]);
+    }
+}
+
+#[test]
+fn scalarized_producer_feeds_native_add() {
+    let native = Ty::vector(Scalar::I32, 4).expect("v4i32");
+    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, heap().alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[I32; 2], &[I32]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I32);
+    let y = b.param(Ty::I32);
+    let a = b.convert(Op::Splat, Flags::NONE, native, x);
+    let c = b.convert(Op::Splat, Flags::NONE, native, y);
+    let diff = b.binary(Op::Sub, Flags::NONE, a, c);
+    let sum = b.binary(Op::Add, Flags::NONE, diff, a);
+    let result = b.extract(sum, 3);
+    b.ret(&[result]);
+    let mut func = b.finish_checked().expect("subtraction followed by addition");
+    legalize_for(&mut func, &|_| None, heap().alloc(), Some(&Registers(native))).expect("repack subtraction");
+    let view = func.view();
+    let count = |op, ty| (0..view.len()).filter(|&i| view.op(i) == op && Ty(view.tys[i]) == ty).count();
+    assert_eq!(count(Op::Sub, Ty::I32), 4);
+    assert_eq!(count(Op::Sub, native), 0);
+    assert_eq!(count(Op::Add, native), 1);
+    assert_eq!(count(Op::Add, Ty::I32), 0);
+
+    // The evaluator takes scalar LIR, so expand the retained vectors before checking the result.
+    legalize(&mut func, &NoRoutines, heap().alloc()).expect("expand retained vectors");
+    let outcome = run_in(func.view(), &[Val::Int(7), Val::Int(4)], 10_000, TestHeap).expect("evaluate");
+    let Outcome::Returned(values) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(&values[..], &[Val::Int(10)]);
+}
 
 /// `fn(a0..a3, b0..b3: i32) -> (i32, i32, i32, i32)`: the lanes of `<a> + <b>` as
 /// `<4 x i32>`, built with `insert`, `add` and `extract`.
@@ -133,4 +320,14 @@ fn f128_add_becomes_call() {
     let (mut unbound, _) = add_f128();
     let refused = legalize(&mut unbound, &NoRoutines, heap().alloc());
     assert_eq!(refused, Err(LegalizeError::NoRoutine(SoftFloat::AddTf3)));
+}
+
+#[test]
+fn targeted_quad_binding_reuses_the_existing_function_reference() {
+    let (mut func, addtf3) = add_f128();
+    let target = Registers(Ty::vector(Scalar::I32, 4).unwrap());
+    let stats = legalize_for(&mut func, &|_| Some(0), heap().alloc(), Some(&target)).expect("bind by place");
+    assert_eq!(stats.routines, SoftFloat::AddTf3.bit());
+    assert_eq!(func.refs.len(), 1);
+    assert_eq!(func.refs[addtf3.index()].place, 0);
 }

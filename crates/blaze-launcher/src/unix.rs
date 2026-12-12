@@ -39,6 +39,7 @@ const LAUNCH_VARS: &[&str] = &[
     "BLAZE_LAUNCH_SANDBOX_TEMP",
     "BLAZE_LAUNCH_BINS_DIR",
     "BLAZE_LAUNCH_BINS_SOCK_DIR",
+    "BLAZE_LAUNCH_BINS_EXTENT_DIR",
     "BLAZE_LAUNCH_BIN_MAP",
     "BLAZE_LAUNCH_WORKSPACE",
     blaze_launch::grants::VAR,
@@ -88,7 +89,7 @@ fn stop_now(status: i32, why: &str) -> ! {
 enum Sidecar {
     /// `mode=run` stub sidecar (e.g. `blaze test` `CARGO_BIN_EXE_*` launcher stubs): connects to
     /// `socket`, writes the 16-byte little-endian `[bin, owner_suite, owner_row, image_gen]`
-    /// handshake, optionally maps a content-addressed `BZBI01` warm-boot image via
+    /// handshake, optionally maps a content-addressed `BZEX01` warm-boot image via
     /// `BLAZE_LAUNCH_IMAGE`, then speaks the `run_mode` wire protocol (`blaze_launch::wire::run`)
     /// directly over that stream.
     Run {
@@ -576,6 +577,15 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
         ),
         (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
     };
+    #[cfg(target_os = "linux")]
+    let bins_extent_dir = match (env::var_os("BLAZE_LAUNCH_BINS_EXTENT_DIR"), start.form) {
+        (None, _) => None,
+        (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
+            CANNOT_RUN,
+            "BLAZE_LAUNCH_BINS_EXTENT_DIR is set for a non-test entry",
+        ),
+        (Some(raw), EntryForm::Unit | EntryForm::CMain) => Some(raw),
+    };
     let bin_map = match (env::var_os("BLAZE_LAUNCH_BIN_MAP"), start.form) {
         (None, _) => None,
         (Some(_), EntryForm::Comptime | EntryForm::Hosted) => stop(
@@ -650,25 +660,15 @@ fn run_mode(fd: OsString, os: &'static blaze_core::Os, shared: blaze_own::Shared
                 Err(_) => stop(CANNOT_RUN, "BLAZE_LAUNCH_BINS_SOCK_DIR holds a NUL byte"),
             },
         };
-        let mut keep_ro_buf: [&core::ffi::CStr; 4] = [store_c.as_c_str(); 4];
-        let mut keep_ro_len = 1usize;
-        if let Some(slot) = keep_ro_buf.get_mut(keep_ro_len) {
-            *slot = cwd_c.as_c_str();
-            keep_ro_len += 1;
-        }
-        if let Some(bins) = bins_c.as_ref()
-            && let Some(slot) = keep_ro_buf.get_mut(keep_ro_len)
-        {
-            *slot = bins.as_c_str();
-            keep_ro_len += 1;
-        }
-        if let Some(sock) = sock_c.as_ref()
-            && let Some(slot) = keep_ro_buf.get_mut(keep_ro_len)
-        {
-            *slot = sock.as_c_str();
-            keep_ro_len += 1;
-        }
-        let keep_ro = keep_ro_buf.get(..keep_ro_len).unwrap_or(&[]);
+        let extent_c = bins_extent_dir.map(|raw| {
+            CString::new(raw.into_vec()).unwrap_or_else(|_| stop(CANNOT_RUN, "BLAZE_LAUNCH_BINS_EXTENT_DIR holds a NUL byte"))
+        });
+        // Helpers can publish new images after confinement. Preserve their directory read-only.
+        let keep_ro: &[&core::ffi::CStr] = match (bins_c.as_deref(), sock_c.as_deref(), extent_c.as_deref()) {
+            (None, None, None) => &[store_c.as_c_str(), cwd_c.as_c_str()],
+            (Some(bins), Some(sock), Some(extents)) => &[store_c.as_c_str(), cwd_c.as_c_str(), bins, sock, extents],
+            _ => stop(CANNOT_RUN, "Linux test helpers require stub, socket and extent directories together"),
+        };
         let temp_mount = match blaze_sys::linux::confine::enter_test_sandbox(
             temp_c.as_c_str(),
             keep_ro,

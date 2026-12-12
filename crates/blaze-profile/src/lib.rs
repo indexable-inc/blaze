@@ -7,20 +7,20 @@
 //!
 //! 1. **[`dedup`] (`SharedCodeRegistry`, `AppManifest`, `CodeRecordRef`, `DedupStats`)**:
 //!    Content-addressed function-level `CodeRecord` store keyed by
-//!    `BLAKE3(DefHash, mono_args, target_chip)`. Verifies every payload digest once on install
+//!    the full [`CodeRecordIdentity`]. Verifies every payload digest once on install
 //!    (never re-hashed on launch) and deduplicates identical compiled pages across all installed
 //!    apps into shared read-only [`SharedPageId`] handles.
 //! 2. **[`generation`] (`GenerationLog`, `Generation`, `GenerationId`, `DirectoryPin`)**:
-//!    Immutable append-only generation log with O(1) atomic `promote`/`rollback`/`switch_to`
-//!    pointer flips and cross-platform per-directory pinning (`resolve_command` walks canonical
-//!    ancestor directories cleanly before falling back to `active_gen`, rejecting path traversal).
+//!    Persistent authenticated radix tree sharing unchanged branches across generations.
+//!    Rollback and switching select an existing root. Command resolution checks canonical
+//!    ancestor directories for pins before consulting the active generation.
 //! 3. **[`gc`] (`compute_reclaim_plan`, `apply_reclaim_plan`, `ReclaimPlan`, `ReclaimReport`)**:
 //!    Reachability GC marking all `CodeRecord`s reachable from the active generation, pinned
 //!    generations, and active directory pins, reclaiming dead generations/apps/pages cleanly while
 //!    never deleting any `CodeRecord` still referenced by any surviving app.
-//! 4. **[`wire`] (`encode_profile`, `decode_profile`, `BZPROF01`)**:
-//!    Deterministic binary serialization with trailing 32-byte BLAKE3 root digest verified before
-//!    decoding (rejecting any 1-bit corruption).
+//! 4. **[`wire`] (`encode_profile`, `decode_profile`, `BZEX01`)**:
+//!    The authenticated profile contract binds generation deltas, application roots and
+//!    page identities to the shared extent table.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -48,22 +48,22 @@ use core::alloc::Allocator;
 use blaze_own::{BrandedAlloc, DropWith};
 
 pub use dedup::{
-    AppHash, AppManifest, AppManifestView, CodeRecordHash, CodeRecordInput, CodeRecordRef,
+    AUXILIARY_CHIP, SEGMENT_CHIP, AppHash, AppManifest, AppManifestView, CodeRecordContext, CodeRecordHash,
+    CodeRecordIdentity, CodeRecordInput, CodeRecordRef,
     DedupStats, DefHash, GenerationHash, MAX_CODE_RECORD_BYTES, MAX_MONO_ARGS_LEN, MAX_NAME_LEN,
-    PageColumns, PageMeta, PayloadDigest, ProfileDigest, ProfileError, SharedCodeRegistry,
+    PageColumns, PageMeta, ProfileDigest, ProfileError, SharedCodeRegistry,
     SharedPageId, SlabSpan, VerifiedCodePage, compute_app_hash, compute_code_record_hash,
-    compute_def_hash, compute_payload_digest,
+    compute_def_hash, record_payload_digest,
 };
 pub use gc::{GcPolicy, ReclaimPlan, ReclaimReport, apply_reclaim_plan, compute_reclaim_plan};
 pub use generation::{
     CommandBinding, DirectoryPin, Generation, GenerationId, GenerationLog, MAX_PATH_LEN,
-    ResolutionSource, ResolvedCommand, canonicalize_dir_path, compute_generation_hash,
+    ResolutionSource, ResolvedCommand, canonicalize_dir_path, empty_generation_hash,
 };
 pub use wire::{
     DecodedProfile, EncodedProfile, MAX_WIRE_APPS, MAX_WIRE_BINDINGS_PER_GEN, MAX_WIRE_DIR_PINS,
     MAX_WIRE_GENERATIONS, MAX_WIRE_PAGES, MAX_WIRE_PAYLOAD_BYTES, MAX_WIRE_REFS_PER_APP,
-    WIRE_DIGEST_LEN, WIRE_FLAGS_NONE, WIRE_HEADER_LEN, WIRE_MAGIC, WIRE_VERSION,
-    compute_wire_root_digest, decode_profile, encode_profile,
+    decode_profile, encode_profile,
 };
 
 /// Unified Post-Nix profile store binding [`SharedCodeRegistry`] and [`GenerationLog`] under
@@ -153,12 +153,12 @@ impl<'id> ProfileStore<'id> {
         self.generations.remove_command(alloc, command_name)
     }
 
-    /// O(1) atomic rollback flipping `active_gen` back to its parent generation.
+    /// Atomically selects the parent generation.
     pub fn rollback(&mut self) -> Result<GenerationId, ProfileError> {
         self.generations.rollback()
     }
 
-    /// O(1) atomic switch of `active_gen` to any surviving generation.
+    /// Atomically selects a surviving generation.
     pub fn switch_generation(&mut self, id: GenerationId) -> Result<(), ProfileError> {
         self.generations.switch_to(id)
     }
@@ -247,7 +247,7 @@ impl<'id> ProfileStore<'id> {
         apply_reclaim_plan(alloc, &mut self.registry, &mut self.generations, plan)
     }
 
-    /// Encodes the full profile store into a canonical `BZPROF01` binary image.
+    /// Encodes the full profile store into a canonical `BZEX01` binary image.
     pub fn encode_wire<A: Allocator>(
         &self,
         alloc: &BrandedAlloc<'id, A>,
@@ -255,7 +255,7 @@ impl<'id> ProfileStore<'id> {
         encode_profile(alloc, &self.registry, &self.generations)
     }
 
-    /// Decodes and verifies a `BZPROF01` wire image into a [`DecodedProfile`].
+    /// Decodes and verifies a `BZEX01` wire image into a [`DecodedProfile`].
     pub fn decode_wire<A: Allocator>(
         alloc: &BrandedAlloc<'id, A>,
         wire: &[u8],

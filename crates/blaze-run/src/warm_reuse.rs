@@ -1,7 +1,7 @@
 //! Sans-IO zero-re-JIT warm-launch and incremental slot-reuse planner.
 //!
 //! Decides how a `blaze run` / `blaze test` launch reuses a previously persisted warm JIT image
-//! (`BZBI01`) without touching the filesystem, clock, or global allocator:
+//! (`BZEX01`) without touching the filesystem, clock, or global allocator:
 //!
 //! - **Case 1 (`CertMatch::Today` — unchanged rerun):** Even when `sota_slot_count == 0`, if
 //!   `target_abi_digest`, `pgo_digest`, and `sota_tier_epoch` match, emits
@@ -34,6 +34,75 @@ pub struct WarmImageIdentity {
     pub target_abi_digest: [u8; 32],
     pub pgo_digest: [u8; 32],
     pub sota_tier_epoch: u32,
+}
+
+/// A full image key commits to the certificate and ordered symbol/code-key manifest.
+/// Its CAS target can still change independently when optimized bodies are published.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WarmCheckpoint {
+    pub identity: WarmImageIdentity,
+    pub manifest: [u8; 32],
+    pub image: [u8; 32],
+}
+
+/// Changes known without consulting any individual symbol.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointDelta {
+    Unchanged,
+    TierPolicy,
+    Slots,
+    Cold,
+}
+
+/// Only an exact match proves that the slot delta is empty.
+pub fn plan_checkpoint(previous: Option<WarmCheckpoint>, current: WarmCheckpoint) -> CheckpointDelta {
+    let Some(previous) = previous else { return CheckpointDelta::Cold };
+    if previous.identity.target_abi_digest != current.identity.target_abi_digest {
+        CheckpointDelta::Cold
+    } else if previous.manifest != current.manifest || previous.image != current.image {
+        CheckpointDelta::Slots
+    } else if previous.identity != current.identity {
+        CheckpointDelta::TierPolicy
+    } else {
+        CheckpointDelta::Unchanged
+    }
+}
+
+/// Sorted fixed-width rows in a persisted index. A hit is a scheduling hint only.
+/// A caller must still verify the current body and its assumptions before reuse.
+#[derive(Clone, Copy)]
+pub struct WarmSlotIndex<'a>(&'a [[u8; 68]]);
+
+impl<'a> WarmSlotIndex<'a> {
+    pub fn read(bytes: &'a [u8]) -> Option<Self> {
+        let (rows, tail) = bytes.as_chunks::<68>();
+        tail.is_empty().then_some(Self(rows))
+    }
+
+    pub fn row(symbol: [u8; 32], slot: u32, key: [u8; 32]) -> [u8; 68] {
+        let mut row = [0; 68];
+        row[..32].copy_from_slice(&symbol);
+        row[32..36].copy_from_slice(&slot.to_le_bytes());
+        row[36..].copy_from_slice(&key);
+        row
+    }
+
+    pub fn lookup(self, symbol: &[u8; 32]) -> Option<(u32, [u8; 32])> {
+        let pos = self.0.binary_search_by(|row| row[..32].cmp(symbol)).ok()?;
+        let row = self.0.get(pos)?;
+        Some((u32::from_le_bytes(row[32..36].try_into().ok()?), row[36..].try_into().ok()?))
+    }
+
+    /// The index records base keys only. Never infer optimized code from an index hit.
+    pub fn baseline(self, symbol_digest: [u8; 32]) -> Option<PlacedSlotRecord> {
+        let (_, code_key) = self.lookup(&symbol_digest)?;
+        Some(PlacedSlotRecord {
+            symbol_digest,
+            code_key,
+            tier: PlacedTier::Fast,
+            sota_scanned: false,
+        })
+    }
 }
 
 /// Compilation tier of one placed slot inside a warm JIT image.
@@ -326,14 +395,19 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
 
     // Case 2: Incremental slot diff by `(symbol_digest, code_key)`.
     let mut prev_sorted = LinearGuard::new(
-        alloc_vec(alloc, prev.slots.len())?,
+        UnmanagedVec::new(),
         move |v: UnmanagedVec<'id, PlacedSlotRecord>| v.free(alloc),
     );
-    prev_sorted
-        .try_extend_from_slice(alloc, prev.slots)
-        .map_err(|_| WarmReuseError::AllocFailure)?;
-    prev_sorted.sort_unstable_by(|a, b| a.symbol_digest.cmp(&b.symbol_digest));
-    ensure_unique_prev(prev_sorted.as_slice())?;
+    let prev_slice = if prev.slots.is_sorted_by_key(|row| row.symbol_digest) {
+        prev.slots
+    } else {
+        prev_sorted
+            .try_extend_from_slice(alloc, prev.slots)
+            .map_err(|_| WarmReuseError::AllocFailure)?;
+        prev_sorted.sort_unstable_by_key(|row| row.symbol_digest);
+        prev_sorted.as_slice()
+    };
+    ensure_unique_prev(prev_slice)?;
 
     let mut cur_sorted = LinearGuard::new(
         alloc_vec(alloc, current_slots.len())?,
@@ -361,7 +435,6 @@ pub(crate) fn plan_warm_launch_planted<'id, A: Allocator>(
     let discard_on_other =
         plant.has(WarmReusePlant::DiscardSlotsOnHeldOther) && current_cert_hit == CertMatch::Other;
 
-    let prev_slice = prev_sorted.as_slice();
     let cur_slice = cur_sorted.as_slice();
     let mut prev_idx: usize = 0;
 
@@ -912,6 +985,24 @@ mod tests {
         });
         assert!(counting_b.allocations() == 0);
         counting_b.assert_empty();
+    }
+
+    #[test]
+    fn sparse_index_only_proves_baseline_keys() {
+        use super::WarmSlotIndex;
+        let mut rows: std::vec::Vec<_> = (0..4096u32)
+            .map(|i| WarmSlotIndex::row(digest_u32(1, i), i, digest_u32(2, i)))
+            .collect();
+        rows.sort_unstable();
+        let bytes = rows.as_slice().as_flattened();
+        assert!(WarmSlotIndex::read(&bytes[1..]).is_none());
+        let index = WarmSlotIndex::read(bytes).expect("complete rows");
+        let edited = digest_u32(1, 2049);
+        assert_eq!(index.lookup(&edited), Some((2049, digest_u32(2, 2049))));
+        let row = index.baseline(edited).expect("indexed");
+        assert_eq!(row.code_key, digest_u32(2, 2049));
+        assert!(row.tier == PlacedTier::Fast && !row.sota_scanned);
+        assert!(index.baseline(digest_u32(1, 4096)).is_none());
     }
 
     #[test]

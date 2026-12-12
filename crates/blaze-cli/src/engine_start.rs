@@ -313,6 +313,11 @@ fn first_of<T, #[blaze::linear] E: fmt::Display>(cx: &Cx, err: &Out, command: &s
     first
 }
 
+fn requested_run_mode(env: Option<&bstd::env::Env>) -> Result<crate::fast_run::FastRunMode, CliError> {
+    crate::fast_run::FastRunMode::from_env_and_flag(crate::fast_run::read_opt_inproc_env(env)?, false)
+        .map_err(|err| CliError::Usage(err.summary()))
+}
+
 /// main.rs's `run` and `test` arms: the arguments, the engine's check, then the start. `run`'s
 /// words go to stderr (its stdout is its program's), `test`'s to stdout (main.rs `words`).
 #[expect(clippy::too_many_arguments, reason = "the command's edge: each argument one specific capability")]
@@ -342,8 +347,13 @@ pub(crate) fn command(
     if flags.fix.is_some() {
         return Err(CliError::Usage("--fix is `blaze check`'s"));
     }
-    if command != Command::Run && flags.open == blaze_run::viewer::OpenExplore::Open {
-        return Err(CliError::Usage("--open is `blaze run`'s"));
+    if flags.open == blaze_run::viewer::OpenExplore::Open {
+        if command != Command::Run {
+            return Err(CliError::Usage("--open is `blaze run`'s"));
+        }
+        if requested_run_mode(env)? == crate::fast_run::FastRunMode::ForceInproc {
+            return Err(CliError::Usage("--open requires native launcher telemetry and conflicts with BLAZE_INPROC=1"));
+        }
     }
     if command != Command::Run && flags.live {
         return Err(CliError::Usage("--live / --hot is `blaze run`'s"));
@@ -482,7 +492,7 @@ pub(crate) fn command(
                         }
                         let home = crate::user_home(env)?.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
                         return crate::prebuilt_run::launch_verified_executable(
-                            cx, fs, env, host, home, &flags, executable.as_str(), raw, cx.frame(),
+                            cx, fs, env, host, home, &flags, executable.as_slice(), raw, cx.frame(),
                         );
                     }
                     false
@@ -546,7 +556,7 @@ pub(crate) fn command(
                 PrebuiltPolicy::PreferPrebuilt => {}
             }
             if flags.offline && is_http_target(source) {
-                return Err(CliError::Usage("--offline needs a local .bzsb01 file"));
+                return Err(CliError::Usage("--offline needs a local .bzex01 file"));
             }
             let env = env.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
             let user_home = prebuilt_home.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
@@ -557,7 +567,7 @@ pub(crate) fn command(
             let lent = home.open_store(&settings, crate::store::Facts { boot, nonce }, heap.alloc())?;
             let mut transport = crate::prebuilt_run::HttpStreamTransport::new(clock, heap);
             let peers = if flags.offline { &[] } else { configured_peers.as_slice() };
-            let ran = crate::prebuilt_run::execute_bzsb01(
+            let ran = crate::prebuilt_run::execute_bzex01(
                 cx, fs, env, host, user_home, &flags, source, peers, &mut transport, &lent,
                 cx.frame(),
             );
@@ -837,7 +847,7 @@ fn is_store_bundle_target(raw: &str) -> bool {
         }
         raw
     };
-    path.ends_with(".bzsb01")
+    path.ends_with(".bzex01")
 }
 
 fn checking_target<'f>(
@@ -2958,7 +2968,12 @@ fn run_program_with(
     let lazy_snapshot = found.snapshot();
     let store = &mut *standing.store;
     let (bodies, reads, seen_ref, dirs_ref) = (&mut facts.bodies, &mut read, &seen, &pack_dirs);
+    // A speculative AIR walk and a native handoff share the same checked inputs.
+    let mut opened = None;
     let mut names = || {
+        if let Some(pair) = opened {
+            return Ok(pair);
+        }
         let _span = cx.span("run names: open the names records");
         let crates = run_names::crates_of_by_need(cx, &found, owner, &mut *store, &mut *bodies, &mut *reads, &scope_records, env, dirs_ref, frame, heap)
             .map_err(|error| {
@@ -2972,97 +2987,162 @@ fn run_program_with(
                 bstd::error::ignored(error, Ignore::KeptAsWords);
                 crate::run_parent::ParentError::Names { shown }
             })?;
+        opened = Some((records, crates));
         Ok((records, crates))
     };
+    let warm_image = lazy_bytes_opt.is_some();
     let mut ids = || {
-        if let Some(ready) = made.take() {
+        if let Some(ready) = made {
             return Ok(ready);
         }
         if let Some(table_bytes) = lazy_bytes_opt.take() {
-            return mount_lazy_run_ids(table_bytes, lazy_snapshot, lazy_rows, &asked, bump, frame);
+            let ready = mount_lazy_run_ids(table_bytes, lazy_snapshot, lazy_rows, &asked, bump, frame)?;
+            made = Some(ready);
+            return Ok(ready);
         }
-        Err(crate::run_parent::ParentError::BodyIds { shown: std::boxed::Box::from("the body ids were asked a second time (run_parent.rs `CommandFront` asks once)") })
+        Err(crate::run_parent::ParentError::BodyIds { shown: std::boxed::Box::from("neither checked body ids nor their mapped table are available") })
     };
     if let Some(status_out) = status_out {
         status_out.set_launch(picked.package, picked.bin, launch.args);
     }
-    let fast_mode = crate::fast_run::FastRunMode::from_env_and_flag(
-        crate::fast_run::read_opt_inproc_env(launch.env)?,
-        false,
-    )
-    .map_err(|err| CliError::Usage(err.summary()))?;
-    let fast_facts = crate::fast_run::FastRunProgramFacts {
-        has_native_ffi: native.send.is_some(),
-        has_link_native_libs: native.send.is_some(),
-        has_custom_global_allocator: false,
-        stage_b_air_complete: false,
-        live_hot_reload: launch.live,
-        has_unhandled_host_io: !launch.raw_grants.is_empty(),
-        estimated_hot_loop_iters: 0,
+    // The command rejects forced in-process execution with --open before resolving targets.
+    let fast_mode = if launch.open == blaze_run::viewer::OpenExplore::Open {
+        crate::fast_run::FastRunMode::NativeOnly
+    } else {
+        requested_run_mode(launch.env)?
     };
-    let mut fast_gate = crate::fast_run::FastRunGate::new(crate::fast_run::FastRunPolicy::with_mode(fast_mode));
-    match fast_gate
-        .run_or_handoff::<blaze_air::opt::NoCallees>(&fast_facts, None, alloc)
-        .map_err(|err| CliError::Usage(err.summary()))?
-    {
-        crate::fast_run::FastRunExecution::CompletedInproc {
-            exit_code,
-            return_values,
-            return_count,
-            report,
-        } => {
-            let _ = (return_values, return_count, report.steps_executed);
-            phases.mark_cx(cx, "fast_run_inproc", frame);
-            return Ok(Status(exit_code));
-        }
-        crate::fast_run::FastRunExecution::TrappedInproc { trap_code, report } => {
-            let _ = report.steps_executed;
-            phases.mark_cx(cx, "fast_run_inproc_trap", frame);
-            return Ok(Status(u8::try_from(trap_code).unwrap_or(1).max(1)));
-        }
-        crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
-            let _ = (reason, had_side_effects);
-            let patch_status = crate::fast_run::try_patch_dirty_code_records(
-                None,
-                fast_gate.metrics_mut(),
-                alloc,
-            )
-            .map_err(|err| CliError::Usage(err.summary()))?;
-            match patch_status {
-                crate::fast_run::DirtySlotPatchStatus::NoBaselineSlots
-                | crate::fast_run::DirtySlotPatchStatus::Outcome(
-                    crate::fast_run::DirtySlotPatchOutcome::AlreadyUpToDate,
-                ) => {}
-                crate::fast_run::DirtySlotPatchStatus::Outcome(
-                    crate::fast_run::DirtySlotPatchOutcome::PatchedInPlace {
-                        patched_slots,
-                        bytes_written,
-                        skipped_clonefile,
-                        updated_slots,
-                    },
-                ) => {
-                    let _ = (patched_slots, bytes_written, skipped_clonefile);
-                    drop(updated_slots);
-                }
-                crate::fast_run::DirtySlotPatchStatus::Outcome(
-                    crate::fast_run::DirtySlotPatchOutcome::RequiresFullLink { reason },
-                ) => {
-                    let _ = reason;
-                }
+    let ran = (|| -> Result<u8, CliError> {
+        use crate::run_parent::{Front, Gate};
+        use blaze_ladder::front2::source::NamesSource;
+        let caps = launch.cap_flags;
+        let mut policy = crate::fast_run::FastRunPolicy::with_mode(fast_mode);
+        let mut fast_facts = crate::fast_run::FastRunProgramFacts {
+            has_native_ffi: native.send.is_some(),
+            has_link_native_libs: native.send.is_some(),
+            live_hot_reload: launch.live,
+            has_unhandled_host_io: overrides.is_remote || !launch.args.is_empty()
+                || !launch.grants.is_empty() || !launch.grants_specs.is_empty()
+                || !launch.raw_grants.is_empty() || caps.allow_all || !caps.allow_read.is_empty()
+                || !caps.allow_write.is_empty() || !caps.allow_env.is_empty()
+                || !caps.allow_net.is_empty() || !caps.allow_run.is_empty(),
+            ..Default::default()
+        };
+        // Probe only when the sole missing proof is the AIR closure. A warm mapped
+        // image stays lazy in Auto mode, even for programs with thousands of crates.
+        let probe = matches!(
+            crate::fast_run::is_pure_or_sandboxed_inproc_eligible(&fast_facts, &policy),
+            crate::fast_run::FastRunEligibility::Ineligible(crate::fast_run::InprocIneligibleReason::StageBAirIncomplete)
+        ) && (!warm_image || fast_mode == crate::fast_run::FastRunMode::ForceInproc);
+        let air = if probe {
+            let (records, _) = names().map_err(parent)?;
+            for &krate in records.lang_crates {
+                records.records.each_lang(krate, &mut |name, _| {
+                    fast_facts.has_custom_global_allocator |= name == blaze_ladder::front2::alloc_shim::OWN_ALLOCATOR_ROW;
+                });
             }
-            let fast_metrics = fast_gate.metrics();
-            let _ = (
-                fast_metrics.inproc_hits,
-                fast_metrics.native_handoffs,
-                fast_metrics.clonefile_skipped,
-                fast_metrics.execve_skipped,
-                fast_metrics.dirty_slots_patched,
-                fast_metrics.interp_steps,
-                fast_metrics.last_handoff_reason,
+            let mut front = crate::run_parent::CommandFront::new(
+                root, &mut names, &mut ids, typed, builder, heap, alloc, watch, &[],
+                crate::run_parent::command_make_watch(), None, backing_heads.clone(), None, impl_shelf,
             );
+            let roots = front.start().map_err(parent)?;
+            if fast_facts.has_custom_global_allocator || roots.form != blaze_ladder::run::special::EntryForm::Unit {
+                None
+            } else {
+                let checked = front.ids().map_err(parent)?;
+                let mut lower = front.maker(&roots, &checked).map_err(parent)?;
+                let machine = crate::own_process::portable_opt_machine(isa);
+                let mut bytes = blaze_own::AVec::new_in(heap.alloc());
+                crate::fast_run::StageBProgram::collect(
+                    roots.root(0), &mut fast_facts, heap.shared(), alloc, |item, name| {
+                        let Ok(grant) = Gate::runnable(&checked, item) else {
+                            // The native demand walk reports a refusal only if execution reaches it.
+                            return Ok(None);
+                        };
+                        bytes.clear();
+                        if !lower.build_blzlir(&grant, item, name, machine, &mut bytes) {
+                            return Ok(None);
+                        }
+                        blaze_ladder::run::make_one::export_lto::decode_built_lir(bytes.as_slice(), heap.shared())
+                            .map(Some)
+                            .map_err(|why| {
+                                let shown = bstd::mem::format_in!(frame, "fast-run Stage-B record for {item:?}: {why}").as_str().into();
+                                parent(crate::run_parent::ParentError::BodyIds { shown })
+                            })
+                    },
+                )?
+            }
+        } else {
+            None
+        };
+        if let Some(program) = &air {
+            program.bound_fuel(&mut policy);
         }
-    }
-    let ran = program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame);
+        let mut fast_gate = crate::fast_run::FastRunGate::new(policy);
+        let entry = air.as_ref().map(crate::fast_run::StageBProgram::entry);
+        match fast_gate
+            .run_or_handoff(&fast_facts, entry.as_ref(), heap.alloc())
+            .map_err(|err| CliError::Usage(err.summary()))?
+        {
+            crate::fast_run::FastRunExecution::CompletedInproc {
+                exit_code,
+                return_values,
+                return_count,
+                report,
+            } => {
+                let _ = (return_values, return_count, report.steps_executed);
+                phases.mark_cx(cx, "fast_run_inproc", frame);
+                return Ok(exit_code);
+            }
+            crate::fast_run::FastRunExecution::TrappedInproc { trap_code, report } => {
+                let _ = report.steps_executed;
+                phases.mark_cx(cx, "fast_run_inproc_trap", frame);
+                return Ok(u8::try_from(trap_code).unwrap_or(1).max(1));
+            }
+            crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
+                let _ = (reason, had_side_effects);
+                let patch_status = crate::fast_run::try_patch_dirty_code_records(
+                    None,
+                    fast_gate.metrics_mut(),
+                    alloc,
+                )
+                .map_err(|err| CliError::Usage(err.summary()))?;
+                match patch_status {
+                    crate::fast_run::DirtySlotPatchStatus::NoBaselineSlots
+                    | crate::fast_run::DirtySlotPatchStatus::Outcome(
+                        crate::fast_run::DirtySlotPatchOutcome::AlreadyUpToDate,
+                    ) => {}
+                    crate::fast_run::DirtySlotPatchStatus::Outcome(
+                        crate::fast_run::DirtySlotPatchOutcome::PatchedInPlace {
+                            patched_slots,
+                            bytes_written,
+                            skipped_clonefile,
+                            updated_slots,
+                        },
+                    ) => {
+                        let _ = (patched_slots, bytes_written, skipped_clonefile);
+                        drop(updated_slots);
+                    }
+                    crate::fast_run::DirtySlotPatchStatus::Outcome(
+                        crate::fast_run::DirtySlotPatchOutcome::RequiresFullLink { reason },
+                    ) => {
+                        let _ = reason;
+                    }
+                }
+                let fast_metrics = fast_gate.metrics();
+                let _ = (
+                    fast_metrics.inproc_hits,
+                    fast_metrics.native_handoffs,
+                    fast_metrics.clonefile_skipped,
+                    fast_metrics.execve_skipped,
+                    fast_metrics.dirty_slots_patched,
+                    fast_metrics.interp_steps,
+                    fast_metrics.last_handoff_reason,
+                );
+            }
+        }
+        drop(air);
+        program::run(cx, root, launch, picked, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
+    })();
     drop(names);
     drop(ids);
     read.add_by_need(scope_records.counts());

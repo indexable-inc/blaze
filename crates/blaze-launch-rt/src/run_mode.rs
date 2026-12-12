@@ -313,6 +313,13 @@ impl TierState {
 /// them into, read in place (today's control). A run whose parent sends them inline
 /// (`Down::Bytes`) reads none from here (run_mode/received.rs: one run reads one way).
 pub trait RecordSource {
+    /// An optional preauthenticated backing for the parent-requested boot image.
+    /// A supplied backing must match the requested digest or launch fails.
+    #[cfg(target_os = "linux")]
+    fn sealed_image(&self) -> Option<&crate::bzbi::SealedImage> {
+        None
+    }
+
     /// The bytes of record `id`, whole, checked to be that record's (once, when first read).
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError>;
 
@@ -690,7 +697,7 @@ pub enum RunModeError {
     Sent { record: RecordId, why: SentRefused },
     /// An uncaught guest exception unwound out of the program's entry under [`End::Return`].
     Unwound,
-    /// The warm boot image (`BZBI01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
+    /// The warm boot image (`BZEX01`, `BLAZE_LAUNCH_IMAGE`) could not be opened, mapped, or validated.
     BootImage { why: &'static str },
     /// The self-contained bundle archive (`BZBA01`) failed structural decoding or integrity verification.
     BundleArchive(blaze_launch::bundle_archive::BundleArchiveError),
@@ -838,7 +845,7 @@ impl fmt::Display for RunModeError {
                 write!(f, "an uncaught panic unwound out of the program's entry")
             }
             RunModeError::BootImage { why } => {
-                write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZBI01) failed: {why}")
+                write!(f, "warm boot image (BLAZE_LAUNCH_IMAGE, BZEX01) failed: {why}")
             }
             RunModeError::BundleArchive(why) => {
                 write!(f, "bundle archive (BZBA01) failed: {why}")
@@ -3145,13 +3152,26 @@ impl Start {
 /// each file is mapped once; a mapping is kept for the process's life (placed code was copied
 /// out of it; unmapping after placement comes with the store's pack form).
 pub struct Folder<'p> {
+    #[cfg(target_os = "linux")]
+    image: Option<&'p crate::bzbi::SealedImage>,
     path: &'p [u8],
 }
 
 impl<'p> Folder<'p> {
     /// `path` is the folder, without a trailing `/`.
     pub fn new(path: &'p [u8]) -> Folder<'p> {
-        Folder { path }
+        Folder {
+            path,
+            #[cfg(target_os = "linux")]
+            image: None,
+        }
+    }
+
+    /// Pin an image once for repeated launches from this store.
+    #[cfg(target_os = "linux")]
+    pub fn with_sealed_image(mut self, image: &'p crate::bzbi::SealedImage) -> Self {
+        self.image = Some(image);
+        self
     }
 }
 
@@ -3163,6 +3183,11 @@ impl RecordFiles for Folder<'_> {
 }
 
 impl RecordSource for Folder<'_> {
+    #[cfg(target_os = "linux")]
+    fn sealed_image(&self) -> Option<&crate::bzbi::SealedImage> {
+        self.image
+    }
+
     fn bytes(&self, id: RecordId) -> Result<&[u8], RunModeError> {
         #[cfg(unix)]
         {
@@ -3432,10 +3457,6 @@ impl<'a> BatchedCode<'a> {
         self.code.copy_raw(at, bytes)
     }
 
-    fn add_u64_data(&mut self, at: usize, delta: u64) -> Result<(), crate::sys::SysError> {
-        self.code.add_u64_raw(at, delta)
-    }
-
     fn stage_word(&mut self, at: usize, word: u64) -> Result<(), crate::sys::SysError> {
         if self.batch_depth > 0 && self.pending_exec_len > 0 {
             let (words, alloc) = self.pending_words.get_mut();
@@ -3479,6 +3500,8 @@ pub struct NativeMemory<'a, B: Bind> {
     /// How a C name the program does not define is bound: [`Dlsym`] or [`Table`].
     bind: B,
     code: BatchedCode<'a>,
+    #[cfg(target_os = "linux")]
+    sealed_slots: usize,
     layout: Layout,
     base: u64,
     /// The next free byte of the area, from the mapping's base.
@@ -3651,6 +3674,8 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
         Ok(NativeMemory {
             bind,
             code: batched_code,
+            #[cfg(target_os = "linux")]
+            sealed_slots: 0,
             layout,
             base: base as u64,
             next,
@@ -3702,7 +3727,7 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
             let ptr = (self.data_base + self.data_committed as u64) as *mut core::ffi::c_void;
             // SAFETY: `ptr..ptr + delta` lies inside this `NativeMemory`'s reserved `DATA_BYTES`
             // region (`map_data`), has never been committed before, and no guest thread can read
-            // or write it before `reserve_data` / `load_image_bytes` publishes it.
+            // or write it before `reserve_data` / `load_image` publishes it.
             unsafe {
                 blaze_sys::windows::memory::virtual_alloc(
                     ptr,
@@ -3738,6 +3763,10 @@ impl<B: Bind> Memory for NativeMemory<'_, B> {
     }
 
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
+        #[cfg(target_os = "linux")]
+        if slot.index() < self.sealed_slots {
+            return Err(RunModeError::BootImage { why: "attempted to rewrite a sealed BZEX01 slot" });
+        }
         if slot.0 >= MOST_SLOTS {
             return Err(RunModeError::SlotPast { slot: Slot(slot.0), most: MOST_SLOTS });
         }
@@ -4807,9 +4836,44 @@ fn call_entry_with(thunk: u64, handed: Handed, argc: core::ffi::c_int, argv: *co
 static THREAD_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(unix)]
-pub use crate::bundle_mmap::{
-    BundleStamp, BundleVerifyOutcome, MmapBundleSlice, VerifiedBundleProof,
-};
+pub use crate::bundle_mmap::{BundleStamp, BundleVerifyOutcome, MmapBundleSlice};
+
+/// Own the authenticated bytes. A boot marker alone cannot pin a private
+/// mapping against later writes to its backing file.
+#[cfg(unix)]
+pub struct VerifiedBundleProof(std::boxed::Box<[u8]>);
+
+#[cfg(unix)]
+impl VerifiedBundleProof {
+    fn snapshot(
+        payload: &[u8],
+        trailer: &blaze_export::bundle::Trailer,
+    ) -> Result<Self, blaze_export::bundle::BundleError> {
+        let bytes = std::boxed::Box::<[u8]>::from(payload);
+        trailer.verify(&bytes)?;
+        Ok(Self(bytes))
+    }
+
+    /// The outcome describes only the boot marker. Even on a marker hit we
+    /// authenticate the exact snapshot consumed by entry and native loading.
+    pub fn verify_or_reuse_boot_marker(
+        slice: &MmapBundleSlice,
+        trailer: &blaze_export::bundle::Trailer,
+        stamp: Option<BundleStamp>,
+        cache_dir: Option<&[u8]>,
+        force_verify: bool,
+    ) -> Result<(Self, BundleVerifyOutcome), blaze_export::bundle::BundleError> {
+        let (_, outcome) = crate::bundle_mmap::VerifiedBundleProof::verify_or_reuse_boot_marker(
+            slice, trailer, stamp, cache_dir, force_verify,
+        )?;
+        Ok((Self::snapshot(slice.as_bytes(), trailer)?, outcome))
+    }
+
+    fn archive(&self) -> Result<blaze_launch::bundle_archive::BundleArchiveView<'_>, RunModeError> {
+        blaze_launch::bundle_archive::BundleArchiveView::decode(&self.0)
+            .map_err(RunModeError::BundleArchive)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ImageLoadMode {
@@ -4844,33 +4908,35 @@ impl ImageLoadMode {
 
 /// Reads the entry symbol and calling convention of a verified `BZBA01` bundle archive payload.
 ///
-/// Requires `&MmapBundleSlice` and `&VerifiedBundleProof` by construction so standalone bundle
-/// launch cannot heap-copy or skip boot-scoped verification (Rule 51, Rule 54, Rule 74).
+/// The launcher retains the mapping until handoff. Only the snapshot is trusted.
 #[cfg(unix)]
-pub fn bundle_start(bundle: &MmapBundleSlice, _proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
-    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
-        .map_err(RunModeError::BundleArchive)?;
-    let (flags, entry) = boot_image_rt::image_header(archive.boot_image())?;
+pub fn bundle_start(_bundle: &MmapBundleSlice, proof: &VerifiedBundleProof) -> Result<Start, RunModeError> {
+    bundle_entry(proof.archive()?.boot_image())
+}
+
+#[cfg(unix)]
+fn bundle_entry(boot: &[u8]) -> Result<Start, RunModeError> {
+    let (flags, entry) = boot_image_rt::image_header(boot)?;
     let form = match flags & (blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG | blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG) {
         0 => EntryForm::Unit,
         blaze_launch::BUNDLE_C_MAIN_IMAGE_FLAG => EntryForm::CMain,
         blaze_launch::BUNDLE_HOSTED_IMAGE_FLAG => EntryForm::Hosted,
-        _ => return Err(RunModeError::BootImage { why: "BZBI01 names two bundled entry calling conventions" }),
+        _ => return Err(RunModeError::BootImage { why: "BZEX01 names two bundled entry calling conventions" }),
     };
     Ok(Start { entry, form })
 }
 
-/// Installs a complete `BZBA01` bundle archive (embedded native libraries + `BZBI01` boot image)
+/// Installs a complete `BZBA01` bundle archive (embedded native libraries + `BZEX01` boot image)
 /// and runs its entry on the initial thread.
 ///
-/// Takes [`MmapBundleSlice`] + [`VerifiedBundleProof`] by construction (zero heap copy, verified
-/// at least once per boot). Any embedded native libraries are verified by full 32-byte BLAKE3
+/// Consumes the same authenticated snapshot used to choose the entry convention.
+/// Embedded native libraries are verified by full 32-byte BLAKE3
 /// digest, materialized into a user-private cache slot (or sealed Linux memfd), and opened before
-/// `BZBI01` rebasing so symbol resolution order matches `blaze run`.
+/// `BZEX01` rebasing so symbol resolution order matches `blaze run`.
 #[cfg(unix)]
 pub fn run_bundle(
     bundle: MmapBundleSlice,
-    _proof: VerifiedBundleProof,
+    proof: VerifiedBundleProof,
     start: Start,
     handed: Handed,
     queue: blaze_own::SharedAlloc<'static>,
@@ -4888,12 +4954,16 @@ pub fn run_bundle(
                 (0, core::ptr::null(), 0, core::ptr::null())
             }
         }
-        _ => return Err(RunModeError::BootImage { why: "BZBI01 entry calling convention disagrees with arguments" }),
+        _ => return Err(RunModeError::BootImage { why: "BZEX01 entry calling convention disagrees with arguments" }),
     };
-    let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(bundle.as_bytes())
-        .map_err(RunModeError::BundleArchive)?;
-    let (flags, _) = boot_image_rt::image_header(archive.boot_image())?;
-    let image_mode = if flags & blaze_launch::BUNDLE_HOT_IMAGE_FLAG != 0 {
+    drop(bundle);
+    let archive = proof.archive()?;
+    let boot = archive.boot_image();
+    let view = crate::bzbi::BzbiView::verify(boot).map_err(boot_image_rt::map_bzbi_err)?;
+    if bundle_entry(boot)? != start {
+        return Err(RunModeError::BootImage { why: "BZEX01 entry changed after bundle verification" });
+    }
+    let image_mode = if view.header.flags & blaze_launch::BUNDLE_HOT_IMAGE_FLAG != 0 {
         ImageLoadMode::BundleHot
     } else {
         ImageLoadMode::BundleAll
@@ -4917,7 +4987,7 @@ pub fn run_bundle(
         None
     };
 
-    boot_image_rt::load_image_bytes(archive.boot_image(), start.entry, &mut mode, &mut memory, image_mode)?;
+    boot_image_rt::load_image(crate::embed::BootImage::Bytes(view), start.entry, &mut mode, &mut memory, image_mode)?;
 
     let loaded_inits = if let Some((primary_idx, primary_record)) = primary_native {
         let entry = archive
@@ -4933,9 +5003,9 @@ pub fn run_bundle(
                 .slots
                 .declared
                 .get(&sym)
-                .ok_or(RunModeError::BootImage { why: "BZBA01 native word symbol missing from BZBI01" })?;
+                .ok_or(RunModeError::BootImage { why: "BZBA01 native word symbol missing from BZEX01" })?;
             if memory.shared.bundle_cold_symbol(Slot(word_slot.0)).is_some() {
-                return Err(RunModeError::BootImage { why: "BZBA01 native word points to an unplaced BZBI01 slot" });
+                return Err(RunModeError::BootImage { why: "BZBA01 native word points to an unplaced BZEX01 slot" });
             }
             word_slots.push(crate::native_lib::NativeWordSlot { slot: word_slot, is_new: false });
         }
@@ -4961,7 +5031,7 @@ pub fn run_bundle(
         None
     };
 
-    drop(bundle);
+    drop(proof);
     drop(mode);
     drop(acts);
 
@@ -5127,7 +5197,7 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         Err(why) => return ready.put(Err(why)),
     };
     if let Some((image_path, image_digest)) = boot_image {
-        // When both a `BZBI01` boot image and a native library are present, open the native dylib
+        // When both a `BZEX01` boot image and a native library are present, open the native dylib
         // FIRST and install its opened `DlNatives` handle in `memory.natives` so `memory.outside(...)`
         // resolves all native-dylib and framework symbols during `boot_image_rt::load_boot_image`.
         // When `Act::Native` arrives from the wire afterward, it reuses `memory.natives` without a
@@ -5137,10 +5207,8 @@ fn control<S: RecordSource + RecordFiles, B: Bind>(
         {
             return ready.put(Err(why));
         }
-        // Fast path: mmap content-addressed `BZBI01` image, 1 memcpy per slab, 1 linear rebase
-        // pass, batched `flush_range` (<=3 icache flushes total), and bulk monotonic unwind registration.
         acts.clear();
-        if let Err(why) = boot_image_rt::load_boot_image(image_path, image_digest, entry_symbol, &mut mode, &mut memory) {
+        if let Err(why) = boot_image_rt::load_boot_image(source, image_path, image_digest, entry_symbol, &mut mode, &mut memory) {
             return ready.put(Err(why));
         }
     } else {
@@ -5434,7 +5502,7 @@ fn load_library_opened_with<B: Bind>(
 
 /// Pre-opens the native library before `boot_image_rt::load_boot_image` and installs its handle in
 /// `memory.natives` so `memory.outside(...)` resolves all native-dylib and framework symbols while
-/// rebasing the `BZBI01` slab. The installed [`crate::native_lib::DlNatives`] retains its
+/// rebasing the `BZEX01` slab. The installed [`crate::native_lib::DlNatives`] retains its
 /// pre-opened `(record, base)` tag so the later `Act::Native` reuses it without a duplicate
 /// `dlopen`.
 fn open_native_for_boot_image<S: RecordFiles, B: Bind>(
@@ -6130,67 +6198,32 @@ fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'
     std::vec::Vec::new_in(alloc)
 }
 
-/// Runtime mmap loader for content-addressed `BZBI01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
+/// Runtime mmap loader for content-addressed `BZEX01` `WarmBootImage`s (`BLAZE_LAUNCH_IMAGE`).
 ///
 /// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
 mod boot_image_rt {
     use super::*;
     use crate::bzbi::{
-        self, BzbiError, BzbiView, FIX_ROW_LEN, FLAG_HAS_TLS, HEADER_LEN, NONE_U32,
+        self, BzbiError, BzbiView, FLAG_HAS_TLS, HEADER_LEN, NONE_U32,
         OBSERVE_VENEERS_BYTES, OUTSIDE_ROW_LEN, SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT,
         SLOT_FLAGS_KNOWN, SLOT_ROW_LEN, STATIC_ROW_LEN, TLS_VAR_ROW_LEN, UNWIND_ROW_LEN,
     };
 
-    fn map_bzbi_err(why: BzbiError) -> RunModeError {
+    use crate::embed::BootImage;
+
+    pub(super) fn map_bzbi_err(why: BzbiError) -> RunModeError {
         let msg = match why {
-            BzbiError::Oversized { .. } | BzbiError::Short { .. } => "BZBI01 image length out of bounds",
-            BzbiError::BadMagic { .. } => "bad BZBI01 magic",
-            BzbiError::BadVersion { .. } => "unsupported BZBI01 version",
-            BzbiError::BadFlags { .. } => "unknown BZBI01 header flags",
-            BzbiError::DigestMismatch => "BZBI01 content digest mismatch",
+            BzbiError::Oversized { .. } | BzbiError::Short { .. } => "BZEX01 image length out of bounds",
+            BzbiError::Manifest(blaze_ids::extent::ManifestError::RootMismatch) => "BZEX01 boot manifest root mismatch",
+            BzbiError::Manifest(_) => "malformed BZEX01 boot manifest",
+            BzbiError::BadFlags { .. } => "unknown BZEX01 header flags",
+            BzbiError::DigestMismatch => "BZEX01 content digest mismatch",
             BzbiError::InvalidGeometry { what }
             | BzbiError::Overflow { what }
             | BzbiError::LimitExceeded { what, .. }
             | BzbiError::BadSection { what } => what,
         };
         RunModeError::BootImage { why: msg }
-    }
-
-    /// RAII guard for the read-only `mmap` (Unix) or buffered read (Windows) of a `.bzbi` file.
-    #[cfg(unix)]
-    struct MmapGuard {
-        ptr: core::ptr::NonNull<u8>,
-        len: usize,
-    }
-
-    #[cfg(unix)]
-    impl MmapGuard {
-        fn as_bytes(&self) -> &[u8] {
-            // SAFETY: `self.ptr..self.ptr + self.len` is a valid read-only private mapping alive
-            // until `self` drops.
-            unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for MmapGuard {
-        fn drop(&mut self) {
-            // SAFETY: `self.ptr` and `self.len` came from a successful `io::mmap` in
-            // `map_file` and are unmapped exactly once when `MmapGuard` drops.
-            let _ = unsafe { blaze_sys::posix::io::munmap(self.ptr, self.len) };
-        }
-    }
-
-    #[cfg(target_os = "windows")]
-    struct MmapGuard {
-        bytes: std::vec::Vec<u8>,
-    }
-
-    #[cfg(target_os = "windows")]
-    impl MmapGuard {
-        fn as_bytes(&self) -> &[u8] {
-            self.bytes.as_slice()
-        }
     }
 
     fn err(why: &'static str) -> RunModeError {
@@ -6204,61 +6237,30 @@ mod boot_image_rt {
         Ok(u32::from_le_bytes(raw))
     }
 
-    fn map_file(raw_bytes: &[u8]) -> Result<MmapGuard, RunModeError> {
+    /// Mutable files must be snapshotted before hashing. A private file mapping
+    /// still observes concurrent writes and truncation until each page is dirtied.
+    fn read_image(path: &[u8]) -> Result<std::vec::Vec<u8>, RunModeError> {
+        use std::io::Read as _;
+        if path.is_empty() || path.len() >= PATH_MOST || path.contains(&0) {
+            return Err(err("image path invalid or too long"));
+        }
         #[cfg(unix)]
-        {
-            use blaze_sys::Path;
-            use blaze_sys::posix::{io, proc};
-
-            if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
-                return Err(err("image path invalid or too long"));
-            }
-            let mut cpath = [0u8; PATH_MOST];
-            cpath
-                .get_mut(..raw_bytes.len())
-                .ok_or_else(|| err("image path invalid or too long"))?
-                .copy_from_slice(raw_bytes);
-            let cstr = core::ffi::CStr::from_bytes_until_nul(&cpath).map_err(|_| err("image path invalid or too long"))?;
-            let fd = io::open(Path::new(cstr), io::OpenFlags::READ | io::OpenFlags::CLOSE_ON_EXEC, 0)
-                .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
-            let stat = proc::stat_fd(fd.fd()).map_err(|_| err("image file size invalid or past cap"))?;
-            let size = usize::try_from(stat.st_size).unwrap_or(0);
-            if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
-                return Err(err("image file size invalid or past cap"));
-            }
-            // SAFETY: private read-only mapping of an open regular file descriptor; kernel picks
-            // a fresh unaliased address.
-            let at = unsafe { io::mmap(None, size, io::Prot::READ, io::MapFlags::PRIVATE, Some(fd.fd()), 0) }
-                .map_err(|_| err("mmap failed for BLAZE_LAUNCH_IMAGE"))?;
-            drop(fd);
-            Ok(MmapGuard { ptr: at, len: size })
-        }
+        let path = {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::ffi::OsStr::from_bytes(path)
+        };
         #[cfg(target_os = "windows")]
-        {
-            use std::io::Read as _;
-
-            if raw_bytes.is_empty() || raw_bytes.len() >= PATH_MOST || raw_bytes.contains(&0) {
-                return Err(err("image path invalid or too long"));
-            }
-            let path_str = core::str::from_utf8(raw_bytes).map_err(|_| err("image path is not UTF-8"))?;
-            let mut file = std::fs::File::open(path_str)
-                .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
-            let size = file
-                .metadata()
-                .ok()
-                .and_then(|meta| usize::try_from(meta.len()).ok())
-                .unwrap_or(0);
-            if size < HEADER_LEN || size > MOST_BOOT_IMAGE_BYTES {
-                return Err(err("image file size invalid or past cap"));
-            }
-            let mut bytes = std::vec::Vec::with_capacity(size);
-            file.read_to_end(&mut bytes)
-                .map_err(|_| err("read failed for BLAZE_LAUNCH_IMAGE"))?;
-            if bytes.len() != size {
-                return Err(err("image file size changed while reading BLAZE_LAUNCH_IMAGE"));
-            }
-            Ok(MmapGuard { bytes })
+        let path = core::str::from_utf8(path).map_err(|_| err("image path is not UTF-8"))?;
+        let mut file = std::fs::File::open(path)
+            .map_err(|_| err("open failed for BLAZE_LAUNCH_IMAGE"))?;
+        let meta = file.metadata().map_err(|_| err("image metadata unavailable"))?;
+        let size = usize::try_from(meta.len()).map_err(|_| err("image size overflow"))?;
+        if !meta.is_file() || !(HEADER_LEN..=MOST_BOOT_IMAGE_BYTES).contains(&size) {
+            return Err(err("image file size invalid or past cap"));
         }
+        let mut bytes = std::vec![0; size];
+        file.read_exact(&mut bytes).map_err(|_| err("read failed for BLAZE_LAUNCH_IMAGE"))?;
+        Ok(bytes)
     }
 
     pub(super) struct ParsedImage<'b> {
@@ -6273,13 +6275,11 @@ mod boot_image_rt {
         pub(super) area_reserved_len: usize,
         pub(super) data_reserved_len: usize,
         pub(super) area_bytes: &'b [u8],
-        pub(super) data_bytes: &'b [u8],
         pub(super) slots: &'b [u8],
         pub(super) statics: &'b [u8],
         pub(super) outside: &'b [u8],
         pub(super) outside_text: &'b [u8],
         pub(super) tls_vars: &'b [u8],
-        pub(super) fixes: &'b [u8],
         pub(super) unwind_spans: &'b [u8],
     }
 
@@ -6289,12 +6289,11 @@ mod boot_image_rt {
     }
 
     pub(super) fn parse_image<'b>(
-        bytes: &'b [u8],
+        view: BzbiView<'b>,
         expected_entry: CodeSymbol,
         page_size: usize,
         layout: &Layout,
     ) -> Result<ParsedImage<'b>, RunModeError> {
-        let view = BzbiView::read(bytes).map_err(map_bzbi_err)?;
         let h = view.header;
         if h.entry_symbol != expected_entry.0 {
             return Err(err("entry symbol does not match BLAZE_LAUNCH_ENTRY"));
@@ -6342,80 +6341,106 @@ mod boot_image_rt {
             area_reserved_len,
             data_reserved_len,
             area_bytes: view.area_bytes(),
-            data_bytes: view.data_bytes(),
             slots: view.slots_bytes(),
             statics: view.statics_bytes(),
             outside: view.outside_bytes(),
             outside_text: view.outside_text_bytes(),
             tls_vars: view.tls_vars_bytes(),
-            fixes: view.fixes_bytes(),
             unwind_spans: view.unwind_spans_bytes(),
         })
     }
 
-    /// Single source of truth in `blaze-launch` (Rule 30): the CAS record digest covers the
-    /// entire image, including its embedded BZBI01 checksum.
-    pub(super) const RECORD_DOMAIN: &str = blaze_launch::WARM_BOOT_IMAGE_RECORD_DOMAIN;
+    fn parent_digest(expected_digest_hex: Option<&[u8]>) -> Result<[u8; 32], RunModeError> {
+        let digest_hex = expected_digest_hex.ok_or_else(|| {
+            err("BLAZE_LAUNCH_IMAGE requires BLAZE_LAUNCH_IMAGE_DIGEST (parent/launcher version mismatch: rebuild matching blaze and blaze-launcher)")
+        })?;
+        blaze_hex::decode_array::<32>(digest_hex)
+            .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))
+    }
 
-    /// Maps the image at `path` and verifies it against the explicit parent-supplied
-    /// `BLAZE_LAUNCH_IMAGE_DIGEST` (`expected_digest_hex`). Copies executable/read-only/writable
-    /// slabs in 1 memcpy each, binds deduplicated external C symbols, applies rebase fixes in 1 pass,
-    /// populates runtime tables in O(N), issues <=3 batched `flush_range` calls, and registers
-    /// pre-sorted unwind spans in O(N).
+    fn parent_image_error(why: BzbiError) -> RunModeError {
+        match why {
+            BzbiError::DigestMismatch => err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"),
+            other => map_bzbi_err(other),
+        }
+    }
+
+    /// In-process runs can outlive the file naming the image. Reuse only by
+    /// the authenticated record id, never by a pathname or mutable file stamp.
+    pub(super) fn load_repeated_boot_image<B: Bind>(
+        source: &(impl RecordSource + RecordFiles),
+        path: &[u8],
+        digest_hex: Option<&[u8]>,
+        entry: CodeSymbol,
+        mode: &mut RunMode<'_>,
+        memory: &mut NativeMemory<'_, B>,
+    ) -> Result<(), RunModeError> {
+        #[cfg(target_os = "linux")]
+        if source.sealed_image().is_some() {
+            return load_boot_image(source, path, digest_hex, entry, mode, memory);
+        }
+        let digest = parent_digest(digest_hex)?;
+        let image = crate::embed::IMAGE_CACHE.get_or_prepare(digest, || {
+            crate::embed::CachedImage::new(&read_image(path)?, digest).map_err(parent_image_error)
+        })?;
+        #[cfg(target_os = "linux")]
+        {
+            let pinned = Folder::new(source.folder()).with_sealed_image(&image);
+            load_boot_image(&pinned, path, digest_hex, entry, mode, memory)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = source;
+            load_image(BootImage::Bytes(image.view()), entry, mode, memory, ImageLoadMode::ParentDriven)
+        }
+    }
+
+    /// The parent authenticates the entire record. An explicitly supplied sealed
+    /// backing is bound to this digest and never needs to be rehashed or reopened.
     pub(super) fn load_boot_image<B: Bind>(
+        source: &impl RecordSource,
         path: &[u8],
         expected_digest_hex: Option<&[u8]>,
         expected_entry: CodeSymbol,
         mode: &mut RunMode<'_>,
         memory: &mut NativeMemory<'_, B>,
     ) -> Result<(), RunModeError> {
-        let digest_hex = expected_digest_hex.ok_or_else(|| {
-            err("BLAZE_LAUNCH_IMAGE requires BLAZE_LAUNCH_IMAGE_DIGEST (parent/launcher version mismatch: rebuild matching blaze and blaze-launcher)")
-        })?;
-        let expected_digest = blaze_hex::decode_array::<32>(digest_hex)
-            .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))?;
-        let guard = map_file(path)?;
-        let raw = guard.as_bytes();
-        if blaze_blake3::derive_key(RECORD_DOMAIN, raw) != expected_digest {
-            return Err(err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"));
+        let expected_digest = parent_digest(expected_digest_hex)?;
+        #[cfg(target_os = "linux")]
+        if let Some(image) = source.sealed_image() {
+            if image.digest() != expected_digest {
+                return Err(err("sealed image does not match BLAZE_LAUNCH_IMAGE_DIGEST"));
+            }
+            return load_image(BootImage::Sealed(image), expected_entry, mode, memory, ImageLoadMode::ParentDriven);
         }
-        load_image_bytes(raw, expected_entry, mode, memory, ImageLoadMode::ParentDriven)
+        #[cfg(not(target_os = "linux"))]
+        let _ = source;
+        let raw = read_image(path)?;
+        let verified = bzbi::VerifiedImage::verify(&raw, Some(expected_digest)).map_err(parent_image_error)?;
+        load_image(BootImage::Bytes(verified.view()), expected_entry, mode, memory, ImageLoadMode::ParentDriven)
     }
 
-    pub(super) fn load_image_bytes<B: Bind>(
-        raw: &[u8],
+    pub(super) fn load_image<B: Bind>(
+        image: BootImage<'_>,
         expected_entry: CodeSymbol,
         mode: &mut RunMode<'_>,
         memory: &mut NativeMemory<'_, B>,
         image_mode: ImageLoadMode,
     ) -> Result<(), RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
-        let img = parse_image(raw, expected_entry, page, &memory.layout)?;
+        let img = parse_image(image.view(), expected_entry, page, &memory.layout)?;
         if (img.flags & blaze_launch::BUNDLE_HOT_IMAGE_FLAG != 0) != image_mode.is_hot_bundle() {
-            return Err(err("BZBI01 hot-bundle flag disagrees with image load mode"));
+            return Err(err("BZEX01 hot-bundle flag disagrees with image load mode"));
         }
-
         if img.area_start < memory.next {
             return Err(err("area_start overlaps observe veneers"));
         }
 
-        // 1. Single memcpy for area slab (executable code + RO statics + relro + .eh_frame).
-        memory.code.copy_data(img.area_start, img.area_bytes).map_err(RunModeError::Sys)?;
-
-        // 2. Single memcpy for initialized writable data; tail up to `data_reserved_len` is already zero.
         memory.ensure_data_committed(img.data_reserved_len)?;
-        if !img.data_bytes.is_empty() {
-            // SAFETY: `memory.data_base..memory.data_base + DATA_BYTES` is a live writable
-            // anonymous mapping (`map_data`), and `img.data_bytes.len() <= img.data_reserved_len <= DATA_BYTES`
-            // was verified in `parse_image`. No guest code has started yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    img.data_bytes.as_ptr(),
-                    memory.data_base as *mut u8,
-                    img.data_bytes.len(),
-                );
-            }
-        }
+        // SAFETY: parse_image checked both reservations. TLS and subsequent
+        // allocations start past the immutable area. No guest has started.
+        let dirty = unsafe { image.install(&mut memory.code.code, memory.data_base as usize) }
+            .map_err(RunModeError::Sys)?;
         memory.data_next = img.data_reserved_len;
 
         // 3. Bind every deduplicated external C symbol once and capture its runtime address.
@@ -6442,47 +6467,41 @@ mod boot_image_rt {
             with alloc = mode.alloc { outside_addrs.get_mut().0.push(bound.value); }
         }
 
-        // 4. Apply compact flat rebase table in a single linear pass.
-        for row in img.fixes.chunks_exact(FIX_ROW_LEN) {
-            let offset = usize::try_from(read_u32(row, 0)?).map_err(|_| err("fix offset"))?;
-            let index = usize::try_from(read_u32(row, 4)?).map_err(|_| err("fix index"))?;
-            let slab = row[8];
-            let kind = row[9];
-            let delta = match kind {
-                0 => memory.base,
-                1 => memory.data_base,
-                2 => *outside_addrs.get().0.get(index).ok_or_else(|| err("fix outside index out of range"))?,
-                _ => return Err(err("invalid fix kind")),
-            };
-            match slab {
-                0 => {
-                    let end = offset.checked_add(8).ok_or_else(|| err("area fix overflow"))?;
-                    if end > img.area_bytes.len() {
-                        return Err(err("area fix past area_bytes"));
-                    }
-                    memory.code.add_u64_data(img.area_start + offset, delta).map_err(RunModeError::Sys)?;
-                }
-                1 => {
-                    let end = offset.checked_add(8).ok_or_else(|| err("data fix overflow"))?;
-                    if end > img.data_bytes.len() {
-                        return Err(err("data fix past data_bytes"));
-                    }
-                    // SAFETY: `offset + 8 <= img.data_bytes.len() <= DATA_BYTES`, pointing inside
-                    // the live writable data mapping before any guest thread runs.
-                    unsafe {
-                        let ptr = (memory.data_base as *mut u8).add(offset);
-                        let mut raw_word = [0u8; 8];
-                        core::ptr::copy_nonoverlapping(ptr, raw_word.as_mut_ptr(), 8);
-                        let updated = u64::from_le_bytes(raw_word).wrapping_add(delta).to_le_bytes();
-                        core::ptr::copy_nonoverlapping(updated.as_ptr(), ptr, 8);
-                    }
-                }
-                _ => return Err(err("invalid fix slab")),
+        let data = memory.data_base as usize;
+        image.rebase(&mut memory.code.code, data, outside_addrs.get().0.as_slice(), |off, delta| {
+            // SAFETY: BzbiView checked the entire word against initialized
+            // data. Exclusive access holds until publication.
+            let ptr = (data + off) as *mut u64;
+            unsafe {
+                let old = u64::from_le(ptr.read_unaligned());
+                ptr.write_unaligned(old.wrapping_add(delta).to_le());
             }
-        }
+            Ok(())
+        }).map_err(RunModeError::Sys)?;
 
-        // 5. Populate all slots `0..slot_count` in O(N) using `copy_raw` (no per-slot icache flush).
+        // The v2 ABI uses absolute process-local call and address words. Its
+        // PC-relative stubs and thunks can stay entirely cold until first use.
         let slot_count = img.slots.len() / SLOT_ROW_LEN;
+        let [stub_pages, thunk_pages] = match image {
+            BootImage::Bytes(_) => [0..0, 0..0],
+            #[cfg(target_os = "linux")]
+            BootImage::Sealed(sealed) => {
+                memory.sealed_slots = slot_count;
+                let extents = sealed.slot_extents();
+                for extent in &extents {
+                    let start = extent.target_offset;
+                    // SAFETY: these are complete pages of position-independent
+                    // slot code, disjoint from words, stub head and future slots.
+                    unsafe {
+                        crate::embed::map_pages(
+                            sealed, extent, memory.code.code.base(), memory.code.code.len(),
+                            start..start + extent.len,
+                        )
+                    }.map_err(RunModeError::Sys)?;
+                }
+                extents.map(|e| e.target_offset..e.target_offset + e.len)
+            }
+        };
         with alloc = mode.alloc { mode.slots.to_local.get_mut().0.resize(slot_count, NONE); }
         let mut any_stubbed = false;
         let mut counted_opt_slots = 0u32;
@@ -6499,10 +6518,10 @@ mod boot_image_rt {
             let relro_len = read_u32(row, 76)?;
             let slot_flags = read_u32(row, 80)?;
             if read_u32(row, 84)? != 0 {
-                return Err(err("non-zero BZBI01 slot row padding"));
+                return Err(err("non-zero BZEX01 slot row padding"));
             }
             if slot_flags & !SLOT_FLAGS_KNOWN != 0 {
-                return Err(err("unknown BZBI01 slot row flags"));
+                return Err(err("unknown BZEX01 slot row flags"));
             }
 
             let slot_u32 = u32::try_from(i).map_err(|_| err("slot index overflow"))?;
@@ -6514,7 +6533,7 @@ mod boot_image_rt {
             } else {
                 let (numbered, new) = mode.slots.number(CodeSymbol(sym))?;
                 if !new || numbered.0 != slot_u32 {
-                    return Err(err("duplicate or misordered slot symbol in BZBI01"));
+                    return Err(err("duplicate or misordered slot symbol in BZEX01"));
                 }
                 numbered
             };
@@ -6525,21 +6544,23 @@ mod boot_image_rt {
             // Emit entry thunk and address word for every slot.
             let thunk_off = memory.layout.thunks + i * crate::arch::THUNK;
             let thunk_addr = memory.at(thunk_off);
-            let thunk_bytes = crate::arch::thunk(thunk_addr, memory.word(local)).map_err(RunModeError::Reach)?;
-            memory.code.copy_data(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
+            if !thunk_pages.contains(&thunk_off) {
+                let thunk_bytes = crate::arch::thunk(thunk_addr, memory.word(local)).map_err(RunModeError::Reach)?;
+                memory.code.copy_data(thunk_off, &thunk_bytes).map_err(RunModeError::Sys)?;
+            }
             memory.code.store_word(memory.layout.address_words + i * 8, thunk_addr).map_err(RunModeError::Sys)?;
 
             if code_off != NONE_U32 {
                 let code_off_usize = usize::try_from(code_off).map_err(|_| err("code_off"))?;
                 let code_len_usize = usize::try_from(code_len).map_err(|_| err("code_len"))?;
                 if image_mode != ImageLoadMode::ParentDriven && code_len_usize == 0 {
-                    return Err(err("bundled BZBI01 contains an empty function body"));
+                    return Err(err("bundled BZEX01 contains an empty function body"));
                 }
                 #[cfg(target_arch = "aarch64")]
                 if image_mode != ImageLoadMode::ParentDriven
                     && (!code_off_usize.is_multiple_of(4) || !code_len_usize.is_multiple_of(4))
                 {
-                    return Err(err("bundled BZBI01 function body is not instruction-aligned"));
+                    return Err(err("bundled BZEX01 function body is not instruction-aligned"));
                 }
                 if code_off_usize.checked_add(code_len_usize).is_none_or(|end| end > img.code_exec_len) {
                     return Err(err("slot code range past code_exec_len"));
@@ -6586,10 +6607,10 @@ mod boot_image_rt {
             } else {
                 let mandatory = i == 0 || slot_u32 == img.personality_slot || slot_u32 == img.tls_ender_slot;
                 if image_mode.requires_placed_slot(mandatory) {
-                    return Err(err("bundled BZBI01 contains an unplaced required function slot"));
+                    return Err(err("bundled BZEX01 contains an unplaced required function slot"));
                 }
                 if (slot_flags & SLOT_FLAGS_KNOWN) != 0 {
-                    return Err(err("slot tier-up flag set on stubbed BZBI01 slot"));
+                    return Err(err("slot tier-up flag set on stubbed BZEX01 slot"));
                 }
                 #[cfg(unix)]
                 if image_mode == ImageLoadMode::BundleHot {
@@ -6600,13 +6621,15 @@ mod boot_image_rt {
                 any_stubbed = true;
                 let stub_off = memory.layout.stubs + crate::arch::STUB_HEAD + i * crate::arch::STUB;
                 let stub_addr = memory.at(stub_off);
-                let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
-                memory.code.copy_data(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
+                if !stub_pages.contains(&stub_off) {
+                    let stub_bytes = crate::arch::stub(local.0).map_err(RunModeError::Reach)?;
+                    memory.code.copy_data(stub_off, &stub_bytes).map_err(RunModeError::Sys)?;
+                }
                 memory.code.store_word(memory.layout.words + i * 8, stub_addr).map_err(RunModeError::Sys)?;
             }
         }
         if counted_opt_slots != img.opt_slot_count {
-            return Err(err("BZBI01 opt_slot_count disagrees with slot rows"));
+            return Err(err("BZEX01 opt_slot_count disagrees with slot rows"));
         }
 
         // 6. Personality routine slot (if present).
@@ -6647,7 +6670,7 @@ mod boot_image_rt {
             memory.code.store_word(memory.layout.statics + i * 8, at).map_err(RunModeError::Sys)?;
             let idx_u32 = u32::try_from(i).map_err(|_| err("static index overflow"))?;
             if !mode.statics.insert(sym, StaticAt { index: idx_u32, at, len: u64::from(len), align: u64::from(align) }) {
-                return Err(err("duplicate static in BZBI01"));
+                return Err(err("duplicate static in BZEX01"));
             }
             memory.note(fault_report::Row::new(kind, at, u64::from(len), CodeSymbol(sym), RecordId([0; 32])));
         }
@@ -6707,13 +6730,19 @@ mod boot_image_rt {
         }
         memory.next = img.area_start + img.area_reserved_len;
 
-        // 9. Batched `CodePatchBatch` icache invalidation: ONE call for executable code, ONE for
-        //    thunks, and at most ONE for stubs (if any slot stays stubbed), plus ONE `settle_cores`.
+        // Flush copied code and only the partial pages around mapped slot blocks.
+        let edges = |start: usize, len: usize, mapped: core::ops::Range<usize>| {
+            let end = start + len;
+            if mapped.is_empty() {
+                [start..end, end..end]
+            } else {
+                [start..mapped.start, mapped.end..end]
+            }
+        };
         let mut batch = memory.code.begin_patch_batch();
-        batch.record_exec_range(img.area_start, img.code_exec_len).map_err(RunModeError::Sys)?;
-        batch
-            .record_exec_range(memory.layout.thunks, slot_count * crate::arch::THUNK)
-            .map_err(RunModeError::Sys)?;
+        for span in dirty.into_iter().chain(edges(memory.layout.thunks, slot_count * crate::arch::THUNK, thunk_pages)) {
+            batch.record_exec_range(span.start, span.len()).map_err(RunModeError::Sys)?;
+        }
         if any_stubbed {
             #[cfg(unix)]
             if image_mode == ImageLoadMode::BundleHot {
@@ -6723,9 +6752,9 @@ mod boot_image_rt {
                 batch.write_exec(memory.layout.stubs, &crate::arch::stub_head(context, entry))
                     .map_err(RunModeError::Sys)?;
             }
-            batch
-                .record_exec_range(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB)
-                .map_err(RunModeError::Sys)?;
+            for span in edges(memory.layout.stubs + crate::arch::STUB_HEAD, slot_count * crate::arch::STUB, stub_pages) {
+                batch.record_exec_range(span.start, span.len()).map_err(RunModeError::Sys)?;
+            }
         }
         let _ = batch.finish().map_err(RunModeError::Sys)?;
 
@@ -6743,7 +6772,7 @@ mod boot_image_rt {
                 || eh_len == 0
                 || eh_at_off.checked_add(usize::try_from(eh_len).map_err(|_| err("unwind eh_len"))?).is_none_or(|end| end > img.area_bytes.len())
             {
-                return Err(err("invalid or unsorted unwind span in BZBI01"));
+                return Err(err("invalid or unsorted unwind span in BZEX01"));
             }
             prev_hi = code_hi_off;
             let span = crate::unwind_reg::Span {
@@ -6766,13 +6795,50 @@ mod boot_image_rt {
 mod boot_image_rt_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_rejects_reencoded_native_and_pins_the_original() {
+        use blaze_export::bundle::{BundleError, Trailer};
+        use blaze_launch::bundle_archive::{NativeArtifactInput, NativeArtifactKind, encode};
+
+        let heap = blaze_own::testing::heap();
+        let mut bytes = AVec::new_in(heap.alloc());
+        let boot = b"BZEX01\0\0boot";
+        let native = NativeArtifactInput {
+            record_id: [0x11; 32],
+            kind: NativeArtifactKind::Bnl2Dylib,
+            eager: true,
+            name: "libnative.dylib",
+            target: "aarch64-apple-darwin",
+            words: &[[0x22; 32]],
+            payload: b"original",
+        };
+        encode(boot, &[native], &mut bytes).expect("original archive");
+        let trailer = Trailer {
+            payload_offset: 1,
+            payload_len: bytes.len() as u64,
+            digest_prefix: blaze_blake3::hash(bytes.as_slice()).as_chunks::<8>().0[0],
+        };
+        let proof = VerifiedBundleProof::snapshot(bytes.as_slice(), &trailer).expect("verified archive");
+        bytes.clear();
+        let changed = NativeArtifactInput { payload: b"replaced", ..native };
+        encode(boot, &[changed], &mut bytes).expect("internally consistent replacement");
+        assert!(matches!(
+            VerifiedBundleProof::snapshot(bytes.as_slice(), &trailer), Err(BundleError::Digest)
+        ));
+        let archive = proof.archive().expect("pinned archive");
+        assert_eq!(archive.boot_image(), boot);
+        assert_eq!(archive.native(0).expect("pinned native").payload(), native.payload);
+    }
+
     #[test]
     fn parse_image_refuses_bad_magic_and_geometry_mismatch() {
         let layout = Layout::of(16_384).expect("layout");
         let entry = CodeSymbol([0x11u8; 32]);
-        let bad = [0u8; 224];
+        let bad = [0u8; crate::bzbi::HEADER_LEN];
         assert!(matches!(
-            boot_image_rt::parse_image(&bad, entry, 16_384, &layout),
+            crate::bzbi::BzbiView::read(&bad).map_err(boot_image_rt::map_bzbi_err)
+                .and_then(|view| boot_image_rt::parse_image(view, entry, 16_384, &layout)),
             Err(RunModeError::BootImage { .. })
         ));
     }
@@ -6796,7 +6862,7 @@ mod boot_image_rt_tests {
     }
 }
 
-/// Deterministic simulation proof of `BZBI01` boot-image loading combined with `NativeStart::Eager`
+/// Deterministic simulation proof of `BZEX01` boot-image loading combined with `NativeStart::Eager`
 /// and `NativeStart::Lazy` (both `words = []` and `words != []`): single `dlopen` before
 /// `load_boot_image`, handle reuse on `Act::Native` without duplicate `dlopen`, eager `ready`
 /// ordering after `Act::Native`, and deadlock freedom across every failure path (Rule 43).
@@ -6810,7 +6876,7 @@ mod boot_image_native_dst {
         /// Planted bug: call `dlopen` a second time on `Act::Native` instead of reusing the
         /// pre-opened handle installed before `load_boot_image`.
         DuplicateDlopen,
-        /// Planted bug: load `BZBI01` before opening the native library (breaks `outside` lookup).
+        /// Planted bug: load `BZEX01` before opening the native library (breaks `outside` lookup).
         LoadImageBeforeOpen,
         /// Planted bug: release `ready` before `Act::Native` binds `words` under `Eager`.
         ReleaseReadyBeforeActNative,
@@ -7053,12 +7119,12 @@ mod boot_image_native_dst {
     }
 
     #[test]
-    fn bzbi01_native_handoff_is_single_open_ordered_and_deadlock_free() {
+    fn bzex01_native_handoff_is_single_open_ordered_and_deadlock_free() {
         check(Config::cases(4_000), |tape| run_case(tape, Plant::None));
     }
 
     #[test]
-    fn bzbi01_native_handoff_planted_bugs_are_caught() {
+    fn bzex01_native_handoff_planted_bugs_are_caught() {
         control(
             Config::cases(1_000),
             Plant::None,
@@ -7090,7 +7156,7 @@ mod boot_image_native_dst {
     }
 }
 
-/// Real `BZBI01` + real `DlNatives` tests covering `NativeStart::Eager` and `NativeStart::Lazy`,
+/// Real `BZEX01` + real `DlNatives` tests covering `NativeStart::Eager` and `NativeStart::Lazy`,
 /// with both `words = []` and `words != []`, plus Rule-23 control without pre-open.
 #[cfg(all(test, any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 mod boot_image_native_tests {
@@ -7138,7 +7204,7 @@ mod boot_image_native_tests {
     const MOV_W0_7: u32 = 0x5280_00E0;
     const RET: u32 = 0xd65f_03c0;
 
-    /// Binder that resolves nothing — proves `c_seven` in `BZBI01` resolves ONLY through the
+    /// Binder that resolves nothing — proves `c_seven` in `BZEX01` resolves ONLY through the
     /// pre-opened `memory.natives` dylib handle.
     struct EmptyBind;
 
@@ -7300,11 +7366,8 @@ mod boot_image_native_tests {
         let to_u32 = |v: usize| u32::try_from(v).expect("u32");
 
         let mut buf = std::vec::Vec::with_capacity(512);
-        // Header (224 bytes).
-        buf.extend_from_slice(b"BZBI01\0\0");
-        buf.extend_from_slice(&2u32.to_le_bytes()); // VERSION
+        buf.resize(blaze_ids::extent::MANIFEST_HEADER_LEN, 0);
         buf.extend_from_slice(&0u32.to_le_bytes()); // flags
-        buf.extend_from_slice(&[0u8; 32]); // digest placeholder (filled below)
         buf.extend_from_slice(&entry_sym);
         buf.extend_from_slice(&to_u32(page).to_le_bytes());
         buf.extend_from_slice(&to_u32(area_start).to_le_bytes());
@@ -7334,7 +7397,8 @@ mod boot_image_native_tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
         buf.extend_from_slice(&[0u8; 32]); // opt_digest
         buf.extend_from_slice(&[0u8; 8]); // reserved2
-        assert_eq!(buf.len(), 224);
+        assert_eq!(buf.len(), crate::bzbi::TABLE_START);
+        buf.resize(crate::bzbi::HEADER_LEN, 0);
 
         let pad8 = |out: &mut std::vec::Vec<u8>| {
             let padded = out.len().next_multiple_of(8);
@@ -7382,8 +7446,7 @@ mod boot_image_native_tests {
         pad8(&mut buf);
 
         // 9. unwind_spans (0 bytes).
-        let digest = blaze_blake3::hash(&buf);
-        buf[16..48].copy_from_slice(&digest);
+        crate::bzbi::seal_image(&mut buf).expect("seal test image");
         buf
     }
 
@@ -7410,16 +7473,16 @@ mod boot_image_native_tests {
         let c_seven: extern "C" fn() -> i32 = unsafe { core::mem::transmute(c_seven_addr as usize) };
         assert_eq!(c_seven(), 7, "rebased native dylib symbol must execute and return 7");
 
-        // Verify slot 0 kept its pre-placed `BZBI01` body (`mov x0, #42; ret`) and was NOT re-stubbed.
+        // Verify slot 0 kept its pre-placed `BZEX01` body (`mov x0, #42; ret`) and was NOT re-stubbed.
         // SAFETY: `memory.word(SlotId(0))` points to the live 8-byte aligned slot 0 word in `memory`.
         let slot0_word = unsafe { (memory.word(SlotId(0)) as *const u64).read() };
-        assert_eq!(slot0_word, memory.at(area_start), "BZBI01 slot 0 must keep its placed body");
+        assert_eq!(slot0_word, memory.at(area_start), "BZEX01 slot 0 must keep its placed body");
         // SAFETY: slot 0 thunk jumps to flushed `mov x0, #42; ret` while `memory` is alive.
         let entry_fn: extern "C" fn() -> u64 = unsafe { core::mem::transmute(memory.thunk(SlotId(0)) as usize) };
-        assert_eq!(entry_fn(), 42, "BZBI01 entry thunk must execute and return 42");
+        assert_eq!(entry_fn(), 42, "BZEX01 entry thunk must execute and return 42");
 
         if with_words {
-            // Word 0 -> slot 0 (already in BZBI01); word 1 -> slot 1 (newly declared & stubbed by Act::Native).
+            // Word 0 -> slot 0 (already in BZEX01); word 1 -> slot 1 (newly declared & stubbed by Act::Native).
             // SAFETY: `loaded.base + WORDS_AT` is word 0 in the loaded dylib's writable `__blaze_words`.
             let word0 = unsafe { ((loaded.base + WORDS_AT) as *const u64).read() };
             // SAFETY: `loaded.base + WORDS_AT + 8` is word 1 in the loaded dylib's writable `__blaze_words`.
@@ -7454,11 +7517,11 @@ mod boot_image_native_tests {
         let layout = Layout::of(page).expect("layout");
         let image = build_bzbi(ENTRY_SYM.0, page, &layout);
         let other = build_bzbi([0x77; 32], page, &layout);
-        let expected = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &other);
+        let expected = crate::bzbi::record_id(&other);
         let expected_hex: [u8; 64] = blaze_hex::encode_array(&expected);
         let folder = std::env::temp_dir().join(format!("blaze-bzbi-mismatch-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
-        let path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&expected)));
+        let path = folder.join(format!("{}", blaze_hex::Hex(&expected)));
         std::fs::write(&path, &image).expect("write mismatched image");
         let mut memory = make_memory(heap.shared());
         let next = memory.next;
@@ -7467,6 +7530,7 @@ mod boot_image_native_tests {
         let mut acts = Vec::new_in(heap.alloc());
         mode.start(ENTRY_SYM, &mut acts).expect("start");
         let result = boot_image_rt::load_boot_image(
+            &Folder::new(b""),
             path.as_os_str().as_encoded_bytes(),
             Some(&expected_hex),
             ENTRY_SYM,
@@ -7491,11 +7555,11 @@ mod boot_image_native_tests {
         let page = crate::sys::page().expect("page size");
         let layout = Layout::of(page).expect("layout");
         let image = build_bzbi(ENTRY_SYM.0, page, &layout);
-        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest = crate::bzbi::record_id(&image);
         let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
         let folder = std::env::temp_dir().join(format!("blaze-bzbi-explicit-digest-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
-        let path = folder.join("arbitrary-non-digest-name.bzbi");
+        let path = folder.join("arbitrary-non-digest-name");
         std::fs::write(&path, &image).expect("write image");
         let path_bytes = path.as_os_str().as_encoded_bytes();
 
@@ -7505,7 +7569,7 @@ mod boot_image_native_tests {
             let mut mode = RunMode::new(heap.alloc());
             let mut acts = Vec::new_in(heap.alloc());
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(path_bytes, None, ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(&Folder::new(b""), path_bytes, None, ENTRY_SYM, &mut mode, &mut memory);
             assert!(
                 matches!(err, Err(RunModeError::BootImage { why }) if why.contains("BLAZE_LAUNCH_IMAGE_DIGEST")),
                 "missing digest must report clear version mismatch: {err:?}"
@@ -7518,7 +7582,7 @@ mod boot_image_native_tests {
             let mut mode = RunMode::new(heap.alloc());
             let mut acts = Vec::new_in(heap.alloc());
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(path_bytes, Some(b"not-hex"), ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(&Folder::new(b""), path_bytes, Some(b"not-hex"), ENTRY_SYM, &mut mode, &mut memory);
             assert!(
                 matches!(err, Err(RunModeError::BootImage { why: "BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars" })),
                 "malformed digest must be rejected: {err:?}"
@@ -7526,13 +7590,13 @@ mod boot_image_native_tests {
         }
 
         // Valid explicit BLAZE_LAUNCH_IMAGE_DIGEST succeeds even when filename is NOT a digest.
-        // (Reaches `Outside(c_seven)` after passing digest verification and full BZBI01 parsing.)
+        // (Reaches `Outside(c_seven)` after passing digest verification and full BZEX01 parsing.)
         {
             let mut memory = make_memory(heap.shared());
             let mut mode = RunMode::new(heap.alloc());
             let mut acts = Vec::new_in(heap.alloc());
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(path_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(&Folder::new(b""), path_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
             let expected_sym = CodeSymbol::of_name("c_seven");
             assert!(
                 matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
@@ -7544,7 +7608,7 @@ mod boot_image_native_tests {
     }
 
     #[test]
-    fn bzbi01_with_eager_and_lazy_native_empty_and_nonempty_words() {
+    fn bzex01_with_eager_and_lazy_native_empty_and_nonempty_words() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
         let shared_alloc = heap.shared();
@@ -7555,9 +7619,9 @@ mod boot_image_native_tests {
         let folder = std::env::temp_dir().join(format!("blaze-bzbi-native-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
         let image = build_bzbi(ENTRY_SYM.0, page, &layout);
-        let digest = blaze_blake3::derive_key(boot_image_rt::RECORD_DOMAIN, &image);
+        let digest = crate::bzbi::record_id(&image);
         let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
-        let bzbi_path = folder.join(format!("{}.bzbi", blaze_hex::Hex(&digest)));
+        let bzbi_path = folder.join(format!("{}", blaze_hex::Hex(&digest)));
         std::fs::write(&bzbi_path, &image)
             .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
         let bzbi_bytes = bzbi_path.as_os_str().as_encoded_bytes();
@@ -7569,7 +7633,7 @@ mod boot_image_native_tests {
             let mut mode = RunMode::new(alloc);
             let mut acts = Vec::new_in(alloc);
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
             let expected_sym = CodeSymbol::of_name("c_seven");
             assert!(
                 matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
@@ -7577,7 +7641,7 @@ mod boot_image_native_tests {
             );
         }
 
-        // Cases 1 & 2: `BZBI01` + `NativeStart::Eager`, with `words = []` and `words != []`.
+        // Cases 1 & 2: `BZEX01` + `NativeStart::Eager`, with `words = []` and `words != []`.
         for (lib_byte, with_words) in [(0x61u8, false), (0x62u8, true)] {
             let lib_id = RecordId([lib_byte; 32]);
             let word_count = if with_words { 2 } else { 0 };
@@ -7597,9 +7661,9 @@ mod boot_image_native_tests {
                     let mut open_gate = EagerOpenGate { bridge: Some((&open_ask, &open_ans)) };
 
                     open_native_for_boot_image(NativeStart::Eager(lib_id), &source, &mut open_gate, &mut memory)
-                        .expect("eager pre-open before BZBI01");
-                    boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
-                        .expect("BZBI01 loads with pre-opened eager native library");
+                        .expect("eager pre-open before BZEX01");
+                    boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                        .expect("BZEX01 loads with pre-opened eager native library");
 
                     send_down_native(&mut mode, lib_id, with_words, &mut acts);
                     let loaded = load_eager_native(lib_id, &mut mode, &mut open_gate, &mut memory)
@@ -7621,7 +7685,7 @@ mod boot_image_native_tests {
             native_lib::run_inits(loaded).expect("eager C initializer runs cleanly");
         }
 
-        // Cases 3 & 4: `BZBI01` + `NativeStart::Lazy`, with `words = []` and `words != []`.
+        // Cases 3 & 4: `BZEX01` + `NativeStart::Lazy`, with `words = []` and `words != []`.
         let lazy_inits: u32 = if cfg!(target_os = "linux") { 0 } else { 1 };
         for (lib_byte, with_words) in [(0x63u8, false), (0x64u8, true)] {
             let lib_id = RecordId([lib_byte; 32]);
@@ -7635,9 +7699,9 @@ mod boot_image_native_tests {
             let mut open_gate = EagerOpenGate { bridge: None };
 
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
-                .expect("lazy pre-open before BZBI01");
-            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
-                .expect("BZBI01 loads with pre-opened lazy native library");
+                .expect("lazy pre-open before BZEX01");
+            boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZEX01 loads with pre-opened lazy native library");
 
             send_down_native(&mut mode, lib_id, with_words, &mut acts);
             let loaded = load_lazy_native(&mut mode, &source, &mut memory)
@@ -7649,8 +7713,8 @@ mod boot_image_native_tests {
             native_lib::run_inits(loaded).expect("lazy C initializer runs cleanly");
         }
 
-        // Case 5 (regression for BZBI01 + DSO-bound symbol): binding `__dso_handle` while
-        // `memory.natives` is already pre-opened for `BZBI01` must bind against the guest handle
+        // Case 5 (regression for BZEX01 + DSO-bound symbol): binding `__dso_handle` while
+        // `memory.natives` is already pre-opened for `BZEX01` must bind against the guest handle
         // and NOT be rejected as `NoNativeLibrary` when `Act::Native` subsequently arrives.
         {
             let lib_id = RecordId([0x65u8; 32]);
@@ -7666,10 +7730,10 @@ mod boot_image_native_tests {
             let mut open_gate = EagerOpenGate { bridge: None };
 
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
-                .expect("pre-open native before BZBI01");
+                .expect("pre-open native before BZEX01");
             let preopened_base = memory.natives.as_ref().and_then(DlNatives::base).expect("pre-opened base");
-            boot_image_rt::load_boot_image(bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
-                .expect("BZBI01 loads with pre-opened native");
+            boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                .expect("BZEX01 loads with pre-opened native");
             let dso_sym = CodeSymbol::of_name("__dso_handle");
             let bound = memory.outside(lib_id, dso_sym, "__dso_handle", false)
                 .expect("binding __dso_handle after pre-open succeeds");
@@ -7677,7 +7741,7 @@ mod boot_image_native_tests {
 
             send_down_native(&mut mode, lib_id, false, &mut acts);
             let loaded = load_lazy_native(&mut mode, &source, &mut memory)
-                .expect("Act::Native must accept pre-opened handle after BZBI01 bound __dso_handle");
+                .expect("Act::Native must accept pre-opened handle after BZEX01 bound __dso_handle");
             assert_eq!(loaded.base, preopened_base);
         }
 

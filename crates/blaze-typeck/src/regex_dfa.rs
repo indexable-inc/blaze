@@ -602,7 +602,7 @@ fn strip_outer_anchors<A: Allocator>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "each arm supplies its own AST and budget while sharing the NFA state and class buffers")]
 fn emit_ast_into_nfa<A: Allocator + Copy>(
     ast: &Ast<A>,
     root: NodeId,
@@ -1278,7 +1278,7 @@ fn eps_closure<A: Allocator>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "subset interning borrows the NFA and updates separate packed subset, accept and hash tables")]
 fn intern_subset<A: Allocator + Copy>(
     bits: &[u64],
     nfa: &MintermNfa<A>,
@@ -1614,7 +1614,7 @@ fn product_dfa<A: Allocator + Copy>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "product construction borrows both DFAs and updates the pair, accept and hash tables in place")]
 fn intern_pair<A: Allocator + Copy>(
     pair: (u32, u32),
     a: &CompleteDfa<A>,
@@ -2246,7 +2246,7 @@ mod tests {
         let arms = [
             RegexArm { pattern: r".*\.tar\.gz" },
             RegexArm { pattern: r".*\.gz" },
-            RegexArm { pattern: r".*\.bzsb01" },
+            RegexArm { pattern: r".*\.bzex01" },
         ];
 
         let report =
@@ -2263,7 +2263,7 @@ mod tests {
             ("archive.tar.gz", Some(0)),
             (".tar.gz", Some(0)),
             ("notes.gz", Some(1)),
-            ("bundle.bzsb01", Some(2)),
+            ("bundle.bzex01", Some(2)),
             ("readme.txt", None),
         ];
         for (input, expected) in cases {

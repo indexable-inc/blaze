@@ -10,9 +10,9 @@
     against the published SHA256SUMS, promotes blaze.exe and its helper binaries atomically
     into -InstallDir (or %BLAZE_HOME%\bin, default: %USERPROFILE%\.blaze\bin) using an
     immutable release directory and locked-exe .old swap, invokes `blaze.exe sysroot fetch`
-    to stream the pre-indexed BZSB01/BZWC01 std/bstd sysroot bundle straight into
+    to stream the pre-indexed BZEX01/BZWC01 std/bstd sysroot bundle straight into
     %BLAZE_HOME%\store (using HTTP Range partial-segment pulls when a store already exists;
-    falling back to .zip/.tar.xz/.tar.gz strictly for legacy pre-BZSB01 releases), and
+    falling back to .zip/.tar.xz/.tar.gz strictly for legacy pre-BZEX01 releases), and
     idempotently registers the install folder in the current user's PATH.
 
     Usage:
@@ -31,7 +31,7 @@
       BLAZE_HOME            Installation root (default: %USERPROFILE%\.blaze)
       BLAZE_INSTALL_DIR     Override binary install directory (same as -InstallDir)
       BLAZE_ARCHIVE         Local .exe.gz, .exe, or legacy .zip/.tar.gz/.tar.xz release asset
-      BLAZE_NO_TOOLCHAIN    Set to '1' to skip BZSB01 sysroot streaming during install
+      BLAZE_NO_TOOLCHAIN    Set to '1' to skip BZEX01 sysroot streaming during install
       BLAZE_NO_COMPLETIONS  Set to '1' to skip installing shell completions
 
 .NOTES
@@ -448,7 +448,7 @@ try {
             }
         }
 
-        # Prefer canonical streaming single-file `.exe.gz` + BZSB01 sysroot (matching site/install.sh).
+        # Prefer canonical streaming single-file `.exe.gz` + BZEX01 sysroot (matching site/install.sh).
         $ExeBase = "blaze-$Tag-$Target.exe"
         $ExeGzAsset = "$ExeBase.gz"
         $NoExtBase = "blaze-$Tag-$Target"
@@ -492,12 +492,12 @@ try {
                 -ScratchDir $TempDir `
                 -Headers $Headers
 
-            $SysrootAsset = "sysroot-$Tag-$Target.bzsb01"
+            $SysrootAsset = "sysroot-$Tag-$Target.bzex01"
             if ($Sums.ContainsKey($SysrootAsset)) {
                 $WantSysrootSha = $Sums[$SysrootAsset]
             }
         } else {
-            # Legacy fallback ONLY for pre-BZSB01 releases published as .zip/.tar.xz/.tar.gz.
+            # Legacy fallback ONLY for pre-BZEX01 releases published as .zip/.tar.xz/.tar.gz.
             $AssetName = ''
             $WantArcHash = ''
             if ($HaveSums) {
@@ -727,7 +727,7 @@ try {
             Install-File -SrcFile $ExploreWasm -DestName 'explore-core.wasm'
         }
 
-        # Sync bundled content-addressed toolchain shelf for legacy pre-BZSB01 archives.
+        # Sync bundled content-addressed toolchain shelf for legacy pre-BZEX01 archives.
         $SrcToolchain = Join-Path $SourceDir 'toolchain'
         if (Test-Path -LiteralPath $SrcToolchain -PathType Container) {
             $DestToolchain = Join-Path $BlazeHome 'toolchain'
@@ -805,7 +805,7 @@ try {
         }
     }
 
-    # Stream pre-indexed BZSB01/BZWC01 std/bstd sysroot into %BLAZE_HOME%\store (matching site/install.sh).
+    # Stream pre-indexed BZEX01/BZWC01 std/bstd sysroot into %BLAZE_HOME%\store (matching site/install.sh).
     $BlazeExe = Join-Path $BinDir 'blaze.exe'
     $StoreDir = Join-Path $BlazeHome 'store'
     $HasExistingStore = (Test-Path -LiteralPath $StoreDir -PathType Container) -and
@@ -839,7 +839,7 @@ try {
             }
         }
     } elseif ($SkipToolchain) {
-        Step 'BZSB01 sysroot stream skipped (-NoToolchain); run `blaze sysroot fetch` anytime'
+        Step 'BZEX01 sysroot stream skipped (-NoToolchain); run `blaze sysroot fetch` anytime'
     } else {
         Write-Host "Streaming pre-indexed std/bstd sysroot into $StoreDir..."
         $SysrootArgs = @('sysroot', 'fetch')
@@ -849,7 +849,7 @@ try {
             }
             $SysrootUrl = "$ReleaseBaseUrl/$SysrootAsset"
             if ($HasExistingStore) {
-                # Warm store: probe BZSB01 prefix via HTTP Range and fetch ONLY missing BZWC01 segments.
+                # Warm store: probe BZEX01 prefix via HTTP Range and fetch ONLY missing BZWC01 segments.
                 $SysrootArgs += @('--url', $SysrootUrl)
             } else {
                 $SysrootArgs += @('--url', $SysrootUrl, '--sha256', $WantSysrootSha)
@@ -878,7 +878,7 @@ try {
             }
         }
         if ($SysrootCode -ne 0) {
-            Fail 'blaze is installed, but streaming the verified BZSB01 sysroot bundle failed; run `blaze sysroot fetch` to retry.' $SysrootOut
+            Fail 'blaze is installed, but streaming the verified BZEX01 sysroot bundle failed; run `blaze sysroot fetch` to retry.' $SysrootOut
         }
         if ($SysrootOut) {
             Step $SysrootOut

@@ -64,7 +64,7 @@ struct Put {
 fn content_type(name: &str) -> &'static str {
     if name.ends_with(".gz") {
         "application/gzip"
-    } else if name.ends_with(".bzsb01") {
+    } else if name.ends_with(".bzex01") {
         "application/octet-stream"
     } else if name.ends_with(".tar.xz") {
         "application/x-xz"
@@ -131,7 +131,7 @@ fn split_tagged_asset(name: &str) -> Option<(&'static str, &str, &str)> {
     };
 
     let stem = if prefix == "sysroot-" {
-        rest.strip_suffix(".bzsb01")?
+        rest.strip_suffix(".bzex01")?
     } else if let Some(s) = rest
         .strip_suffix(".tar.gz")
         .or_else(|| rest.strip_suffix(".tar.xz"))
@@ -191,38 +191,24 @@ fn files(root: &Path, recursive: bool) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
-fn read_padded_64_str(field: &[u8]) -> Option<&str> {
-    if field.len() != 64 {
-        return None;
-    }
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    if field[end..].iter().any(|&b| b != 0) {
-        return None;
-    }
-    std::str::from_utf8(&field[..end]).ok()
-}
-
-fn verify_bzsb01_header(path: &Path, expected_pin: &str, expected_target: &str) -> Result<(), String> {
+fn verify_bzex01_header(path: &Path, expected_pin: &str, expected_target: &str) -> Result<(), String> {
     let mut file = fs::File::open(path).map_err(|e| format!("opening {}: {e}", path.display()))?;
-    let mut hdr = [0u8; 256];
+    let mut hdr = [0u8; blaze_remote::store_bundle::BUNDLE_HEADER_LEN];
     file.read_exact(&mut hdr)
-        .map_err(|e| format!("reading 256-byte BZSB01 header of {}: {e}", path.display()))?;
-    if &hdr[0..6] != b"BZSB01" {
-        return Err(format!("{}: expected BZSB01 magic", path.display()));
-    }
-    let tc = read_padded_64_str(&hdr[32..96])
-        .ok_or_else(|| format!("{}: malformed toolchain coordinate in BZSB01 header", path.display()))?;
-    let target = read_padded_64_str(&hdr[96..160])
-        .ok_or_else(|| format!("{}: malformed target coordinate in BZSB01 header", path.display()))?;
+        .map_err(|e| format!("reading BZEX01 header of {}: {e}", path.display()))?;
+    let header = blaze_remote::inspect_store_bundle(&hdr)
+        .map_err(|e| format!("{}: invalid BZEX01 sysroot header: {e}", path.display()))?;
+    let tc = header.toolchain.as_str();
+    let target = header.target.as_str();
     if tc != expected_pin {
         return Err(format!(
-            "{}: BZSB01 header toolchain {tc} disagrees with requested pin {expected_pin}",
+            "{}: BZEX01 header toolchain {tc} disagrees with requested pin {expected_pin}",
             path.display()
         ));
     }
     if target != expected_target {
         return Err(format!(
-            "{}: BZSB01 header target {target} disagrees with filename triple {expected_target}",
+            "{}: BZEX01 header target {target} disagrees with filename triple {expected_target}",
             path.display()
         ));
     }
@@ -333,8 +319,8 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
                 if prefix != "sysroot-" || asset_tag != args.tag {
                     continue;
                 }
-                verify_bzsb01_header(&path, &args.pin, triple)?;
-                let key = format!("sysroot/{}/sysroot-{triple}.bzsb01", args.pin);
+                verify_bzex01_header(&path, &args.pin, triple)?;
+                let key = format!("sysroot/{}/sysroot-{triple}.bzex01", args.pin);
                 let size = fs::metadata(&path)
                     .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?
                     .len();
@@ -350,7 +336,7 @@ fn planned(args: &Args) -> Result<Vec<Put>, String> {
             }
             if puts.is_empty() {
                 return Err(format!(
-                    "{} has no sysroot-{}-<target>.bzsb01 bundles",
+                    "{} has no sysroot-{}-<target>.bzex01 bundles",
                     root.display(),
                     args.tag
                 ));
@@ -727,13 +713,14 @@ fn selftest() -> Result<(), String> {
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz", payload)?;
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.gz.sha256", b"")?;
     write("blaze-v0.2-x86_64-pc-windows-msvc.exe.sha256", b"")?;
-    let mut fake_bzsb01 = [0u8; 256];
-    fake_bzsb01[0..6].copy_from_slice(b"BZSB01");
-    fake_bzsb01[6..8].copy_from_slice(&1u16.to_le_bytes());
-    fake_bzsb01[32..96].copy_from_slice(digest.as_bytes());
+    let mut fake_bzex01 = [0u8; blaze_remote::store_bundle::BUNDLE_HEADER_LEN];
+    fake_bzex01[..8].copy_from_slice(b"BZEX01\x02\x02"); // Inline stream, store bundle.
+    fake_bzex01[16..24].copy_from_slice(&220u64.to_le_bytes()); // Fixed contract, no segments.
+    fake_bzex01[76..140].copy_from_slice(digest.as_bytes());
     let triple_bytes = b"aarch64-apple-darwin";
-    fake_bzsb01[96..96 + triple_bytes.len()].copy_from_slice(triple_bytes);
-    write("sysroot-v0.2-aarch64-apple-darwin.bzsb01", &fake_bzsb01)?;
+    fake_bzex01[140..140 + triple_bytes.len()].copy_from_slice(triple_bytes);
+    fake_bzex01[204..211].copy_from_slice(b"release");
+    write("sysroot-v0.2-aarch64-apple-darwin.bzex01", &fake_bzex01)?;
     write("unrelated.tar.gz", b"")?;
     let release = planned(&args)?;
     expect(
@@ -750,7 +737,7 @@ fn selftest() -> Result<(), String> {
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz",
                 "v0.2/blaze-v0.2-x86_64-unknown-linux.tar.gz.sha256",
                 &format!("v0.2/{library}"),
-                "v0.2/sysroot-v0.2-aarch64-apple-darwin.bzsb01",
+                "v0.2/sysroot-v0.2-aarch64-apple-darwin.bzex01",
             ]
             && release.iter().all(|put| put.cache == IMMUTABLE)
             && release[2].content_type == "application/gzip"
@@ -768,7 +755,7 @@ fn selftest() -> Result<(), String> {
         file_sha256_hex(&release[2].path).map_err(|e| e.to_string())? == payload_hash,
         "streaming file digest matches the AWS example payload",
     );
-    // Verify `kind: "sysroot"` publishes immutable `sysroot/<pin>/sysroot-<target>.bzsb01`.
+    // Verify `kind: "sysroot"` publishes immutable `sysroot/<pin>/sysroot-<target>.bzex01`.
     let sysroot_args = Args {
         kind: "sysroot".to_owned(),
         dir: path.display().to_string(),
@@ -780,7 +767,7 @@ fn selftest() -> Result<(), String> {
     let sysroot_puts = planned(&sysroot_args)?;
     expect(
         SCRIPT,
-        keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzsb01")]
+        keys(&sysroot_puts) == [format!("sysroot/{digest}/sysroot-aarch64-apple-darwin.bzex01")]
             && sysroot_puts[0].cache == FRESH
             && sysroot_puts[0].content_type == "application/octet-stream",
         "pinned sysroot R2 object key, header verification, and cache policy",
@@ -789,7 +776,7 @@ fn selftest() -> Result<(), String> {
     expect(
         SCRIPT,
         planned(&wrong_pin_args).is_err_and(|e| e.contains("disagrees with requested pin")),
-        "refuse uploading sysroot bundle whose BZSB01 header pin disagrees",
+        "refuse uploading sysroot bundle whose BZEX01 header pin disagrees",
     );
     write("blaze-v1.0-aarch64-apple-darwin.tar.xz", b"")?;
     expect(

@@ -5,35 +5,11 @@
 use blaze_fetch::p2p_swarm::RaceStats;
 use blaze_own::SharedAlloc;
 use blaze_remote::store_bundle::BundleDirEntry;
-use blaze_remote::wire_segment::VerifiedWireSegment;
 
 use super::{ConfiguredSwarmPeer, HttpStreamTransport, StreamDriverError};
 
-pub(super) fn race_wire<T>(
-    transport: &mut HttpStreamTransport<'_>,
-    url: &str,
-    peers: &[ConfiguredSwarmPeer],
-    entry: BundleDirEntry,
-    consume: impl FnOnce(
-        &[u8],
-        VerifiedWireSegment<'_, SharedAlloc<'static>>,
-    ) -> Result<T, StreamDriverError>,
-) -> Result<(T, RaceStats), StreamDriverError> {
-    #[cfg(feature = "fetch")]
-    {
-        live::race_wire(transport, url, peers, entry, consume)
-    }
-    #[cfg(not(feature = "fetch"))]
-    {
-        let _ = (transport, url, peers, entry, consume);
-        Err(StreamDriverError::TransportUnavailable)
-    }
-}
+pub(super) use live::{RaceDriverCache, race_wire};
 
-#[cfg(feature = "fetch")]
-pub(super) use live::RaceDriverCache;
-
-#[cfg(feature = "fetch")]
 mod live {
     use blaze_fetch::delta_sync::DeltaSyncLimits;
     use blaze_fetch::p2p_swarm::{
@@ -45,7 +21,7 @@ mod live {
     use blaze_own::cap::Vec as CapVec;
     use blaze_own::fixed::FixedString;
     use blaze_own::{Alloc, DropWith, LinearGuard};
-    use blaze_remote::store_bundle::{StoreBundleError, StoreBundleLimits, verify_and_decode_range_segment};
+    use blaze_remote::store_bundle::StoreBundleError;
     use blaze_remote::wire_segment::WireSegmentError;
     use blaze_text::Put;
 
@@ -178,16 +154,12 @@ mod live {
         Ok(RaceDriver { handle, events: rx, next_key: 1 })
     }
 
-    pub(super) fn race_wire<T>(
+    pub(in crate::prebuilt_run) fn race_wire(
         transport: &mut HttpStreamTransport<'_>,
         url: &str,
         peers: &[ConfiguredSwarmPeer],
         entry: BundleDirEntry,
-        consume: impl FnOnce(
-            &[u8],
-            VerifiedWireSegment<'_, SharedAlloc<'static>>,
-        ) -> Result<T, StreamDriverError>,
-    ) -> Result<(T, RaceStats), StreamDriverError> {
+    ) -> Result<(blaze_own::Vec<u8, SharedAlloc<'static>>, RaceStats), StreamDriverError> {
         let alloc = transport.alloc;
         let shared = transport.shared;
         let clock = transport.clock;
@@ -272,7 +244,7 @@ mod live {
 
             let left = deadline.saturating_sub(elapsed());
             let Some(FetchEvent::Http { key, fetched }) =
-                mailbox::answer("BZSB01 segment race", &pending.driver.events, left)
+                mailbox::answer("BZEX01 segment race", &pending.driver.events, left)
                     .map_err(|_| StreamDriverError::TransportTimedOut)?
             else {
                 return Err(StreamDriverError::TransportFailed);
@@ -300,17 +272,14 @@ mod live {
                         if digest != entry.digest.0 {
                             return Err(StoreBundleVerificationError::Tampered(BanReason::ChunkDigestMismatch));
                         }
-                        verify_and_decode_range_segment(
-                            entry, bytes.as_slice(), StoreBundleLimits::DEFAULT, shared,
-                        )
-                        .map_err(segment_verification_error)
+                        entry.decode_raw(bytes.as_slice(), shared).map_err(segment_verification_error)
                     },
                 )
             }
             .map_err(race_error)?;
             if let Some(segment) = verified {
                 cancel_losers(&mut race, &mut pending, alloc);
-                return consume(bytes.as_slice(), segment).map(|result| (result, race.stats()));
+                return Ok((segment, race.stats()));
             }
             last_error = StreamDriverError::HeaderDigestMismatch;
         }

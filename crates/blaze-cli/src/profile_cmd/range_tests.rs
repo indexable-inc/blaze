@@ -15,7 +15,7 @@ use bstd::mem::{Bytes, TASK_FRAME};
 use bstd::path::Path;
 use bstd::test::BUDGET;
 
-use super::{EXECUTABLE_PAGE_TAG, InstallOptions, install_bzsb01_via_range_transport, read_http_range};
+use super::{EXECUTABLE_PAGE_TAG, InstallOptions, install_bzex01_via_range_transport, read_http_range};
 use crate::prebuilt_run::{HttpStreamTransport, host_target_triple};
 use crate::store::plain_place::{self, Facts};
 
@@ -30,8 +30,8 @@ fn reply(
     let mut line = std::string::String::new();
     reader.read_line(&mut line).expect("HTTP request line");
     let (app, bytes) = match line.split_ascii_whitespace().nth(1) {
-        Some("/a.bzsb01") => ("a", a),
-        Some("/b.bzsb01") => ("b", b),
+        Some("/a.bzex01") => ("a", a),
+        Some("/b.bzex01") => ("b", b),
         other => panic!("unexpected bundle request {other:?}"),
     };
     let mut range = None;
@@ -99,11 +99,11 @@ fn different_apps_reuse_shared_code_records_over_real_http_ranges() {
     let prefix_a = parse_bundle_prefix(a.as_slice(), StoreBundleLimits::DEFAULT, alloc).expect("app A directory");
     let prefix_b = parse_bundle_prefix(b.as_slice(), StoreBundleLimits::DEFAULT, alloc).expect("app B directory");
     let shared: std::vec::Vec<_> = prefix_b.entries.iter().filter(|entry|
-        prefix_a.entries.iter().any(|a| a.digest == entry.digest)
+        prefix_a.entries.iter().any(|a| a.extent == entry.extent)
     ).collect();
     assert_eq!(shared.len(), 1);
     let shared_range = shared[0].wire_offset..shared[0].wire_end();
-    let b_unique = prefix_b.entries.iter().find(|entry| entry.digest != shared[0].digest).expect("app B unique segment");
+    let b_unique = prefix_b.entries.iter().find(|entry| entry.extent != shared[0].extent).expect("app B unique segment");
     let b_unique_range = b_unique.wire_offset..b_unique.wire_end();
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind local Range origin");
@@ -143,11 +143,11 @@ fn different_apps_reuse_shared_code_records_over_real_http_ranges() {
     with_brand(|brand| {
         let branded = BrandedAlloc::new(alloc, brand);
         let mut install = |command| {
-            let url = std::format!("http://127.0.0.1:{port}/{command}.bzsb01");
+            let url = std::format!("http://127.0.0.1:{port}/{command}.bzex01");
             let options = InstallOptions {
                 command, target: meta.target, pin_generation: false, directory: None,
             };
-            install_bzsb01_via_range_transport(
+            install_bzex01_via_range_transport(
                 &cx, &home, &lent, &branded, options,
                 |range| read_http_range(&mut transport, &url, range, alloc),
             ).expect("production range install")
@@ -163,11 +163,20 @@ fn different_apps_reuse_shared_code_records_over_real_http_ranges() {
         assert_eq!(b.bytes_saved_via_range, shared_range.end - shared_range.start);
 
         let mut bytes = Bytes::new_in(cx.frame(), "profile range E2E read");
-        home.read_all(&cx, &Path::new("profile.bzprof01").expect("profile path"), &mut bytes)
+        home.read_all(&cx, &Path::new("profile.bzex01").expect("profile path"), &mut bytes)
             .expect("read both installed apps");
         let decoded = LinearGuard::new(
-            ProfileStore::decode_wire(&branded, bytes.as_slice()).expect("verify persisted BZPROF01"),
+            ProfileStore::decode_wire(&branded, bytes.as_slice()).expect("verify persisted BZEX01"),
             |decoded| decoded.free(&branded),
+        );
+        assert_eq!(
+            super::profile_segment(&decoded.store, shared[0]),
+            Some(shared_segment.as_slice()),
+            "the profile stores the uncompressed shared extent",
+        );
+        assert_eq!(
+            super::cached_bundle_segment(&lent, shared[0]).expect("read cached extent"),
+            Some(shared_segment.as_slice()),
         );
         let stats = decoded.store.dedup_stats();
         assert!(stats.shared_records_count > 0);

@@ -136,11 +136,51 @@ pub(crate) struct Changed {
 /// today differs (sweep.rs `Followed::changed`), by its kind, and whether it is present both in
 /// the table and today. A moved layout with no row of its own moved is a manifest's change.
 pub(crate) fn changed_leaves<'h>(followed: &crate::sweep::Followed<'_>, alloc: blaze_own::SharedAlloc<'h>) -> SVec<'h, Changed> {
+    changed_at(followed, 0..followed.now.rows.len(), alloc)
+}
+
+/// Compact the journal's mark column without loading the corresponding leaf metadata.
+/// Follow also recomputes three ranges even without a mark (sweep.rs
+/// `follow_served_by_with_sdk`). The wire table verifies (kind, path) order.
+pub(crate) fn dirty_rows<'f>(
+    followed: &crate::sweep::Followed<'_>,
+    marked: Option<&[bool]>,
+    frame: &'f bstd::mem::Frame,
+) -> (bool, Option<blaze_own::Vec<usize, &'f bstd::mem::Frame>>) {
+    use crate::sweep::{FACT_MOUNT, LeafKind};
+    let rows = &followed.now;
+    let Some(marks) = marked else {
+        return (followed.layout_moved || (0..rows.rows.len()).any(|at| followed.changed(at)), None);
+    };
+    assert_eq!(marks.len(), rows.rows.len());
+    let mut ids = blaze_own::Vec::new_in(frame);
+    for (kind, prefix) in [(LeafKind::MacroFiles, ""), (LeafKind::ScriptFile, FACT_MOUNT), (LeafKind::DepProbes, "")] {
+        let start = rows.rows.partition_point(|leaf| (leaf.kind, rows.path(leaf)) < (kind, prefix));
+        for (at, leaf) in rows.rows.iter().enumerate().skip(start) {
+            if leaf.kind != kind || !rows.path(leaf).starts_with(prefix) {
+                break;
+            }
+            if !marks[at] && followed.changed(at) {
+                ids.push(at);
+            }
+        }
+    }
+    ids.extend(marks.iter().enumerate().filter_map(|(at, &marked)| (marked && followed.changed(at)).then_some(at)));
+    (followed.layout_moved || !ids.is_empty(), Some(ids))
+}
+
+/// Row IDs belong to exactly one sweep. Journal candidates may include unchanged rows.
+pub(crate) fn changed_at<'h>(
+    followed: &crate::sweep::Followed<'_>,
+    ids: impl IntoIterator<Item = usize>,
+    alloc: blaze_own::SharedAlloc<'h>,
+) -> SVec<'h, Changed> {
     let mut changed = SVec::new_in(alloc);
-    for (at, now) in followed.now.rows.iter().enumerate() {
+    for at in ids {
         if !followed.changed(at) {
             continue;
         }
+        let now = &followed.now.rows[at];
         let was_absent = followed.was[at].0 & crate::sweep::ABSENT != 0;
         changed.push(Changed { kind: now.kind, both: !now.absent() && !was_absent });
     }
@@ -170,9 +210,8 @@ pub(crate) enum EditPath<'e> {
     Phases(PhasesWhy),
 }
 
-/// What [`choose_driver`] decided, the driver and why: the ready driver because only the texts
-/// of `files` edited files moved (the wake reads their pages and their readers'), or the phase
-/// path and why. Recorded on the profile's `driver:` line every request.
+/// Ready starts with an empty frontier on a missing answer. Discovery supplies
+/// its candidates instead of a stored reader index. Both plans require admission.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Chosen {
     Wake { files: usize },
@@ -438,7 +477,7 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
         Some(Driver::Ready) => Ok(Err(ReadyRefused::Root(why))),
         None | Some(Driver::Phases) => Ok(Ok(Chosen::Phases(why))),
     };
-    let Some(root) = facts.root else { return refuse(PhasesWhy::NoAnswer) };
+    let Some(root) = facts.root else { return Ok(Ok(Chosen::Wake { files: 0 })) };
     match facts.base {
         StoredBase::Own | StoredBase::OtherCheckout => {}
         StoredBase::ToolsMoved => return refuse(PhasesWhy::ToolsMoved),
@@ -475,6 +514,28 @@ pub(crate) fn choose_driver(facts: &DriverFacts<'_, '_>, script_wakes: impl FnOn
     Ok(Ok(Chosen::Wake { files: changed.len() }))
 }
 
+/// Cold discovery publishes the units rows before dispatch. A plan requiring
+/// the live names/scripts pipeline or a head without a precomputed result
+/// needs that producer before its bodies can run.
+pub(crate) fn cold_candidates<'a>(
+    planned: &[blaze_engine::Planned],
+    tools: &blaze_engine::Tools,
+    alloc: blaze_own::SharedAlloc<'a>,
+) -> Result<(SVec<'a, Name>, SVec<'a, blaze_engine::Task>), ReadyRefused> {
+    use blaze_drive::Kind;
+    if let Some(one) = planned.iter().find(|one| {
+        !matches!(one.name.kind, Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::Lint | Kind::BodyCheck)
+    }) {
+        return Err(ReadyRefused::Kind { name: one.name });
+    }
+    let mut tasks = SVec::with_capacity_in(planned.len(), alloc);
+    tasks.extend(planned.iter().map(|&one| blaze_engine::Task { planned: one, key: tools.key(one.name, &one.source) }));
+    tasks.sort_unstable_by_key(|task| task.planned.name);
+    let mut names = SVec::with_capacity_in(tasks.len(), alloc);
+    names.extend(tasks.iter().map(|task| task.planned.name));
+    Ok((names, tasks))
+}
+
 /// The second step of the choice: the ready preflight's refusal (engine_check.rs, the ready
 /// setup, the reach, the wake and [`admit`], none of which writes to the store, the answer or
 /// the stages) decided once. With no override, a refusal that is a fact of the edit or of the
@@ -488,100 +549,95 @@ pub(crate) fn decide_ready(forced: Option<Driver>, refused: ReadyRefused) -> Res
     }
 }
 
-/// [`choose_driver`]'s last fact, read when the sweep reports a moved `by_script()` leaf
-/// (`ScriptFile`, `ScriptListing`, `ScriptStat`, `ScriptGit`): checks whether any moved or
-/// removed `Kind::Given` cell wakes a `Kind::Script` task whose stored read list saw another
-/// digest (exact short-circuit of [`wake`] + [`forward`] + [`admit`] for
-/// [`PhasesWhy::ScriptRead`]), so the choice is made before the ready setup, the reach, the
-/// outlining and the wake run.
+/// The authenticated readers index is the reverse script index. Each changed
+/// checkout question maps directly to its Given cell. Follow preserves every
+/// question, including missing files (their answer is NONE). A retired question
+/// dropped by keep_rows has no readers, so it cannot wake a script.
 pub(crate) fn wakes_script(
     stored: &Stored<'_>,
     followed: &crate::sweep::Followed<'_>,
-    tools: &blaze_engine::Tools,
+    dirty: Option<&[usize]>,
     alloc: blaze_own::SharedAlloc<'_>,
 ) -> Result<bool, CliError> {
-    let given_planned = crate::engine_script_reads::plan(&followed.now, alloc);
-    let mut moved: SVec<'_, Moved> = SVec::new_in(alloc);
-    for (one, answer, _) in given_planned.iter() {
-        let name = one.name;
-        let unchanged = stored
-            .root
-            .files
-            .get(&name)
-            .copied()
-            .flatten()
-            .is_some_and(|was| was == blaze_engine::pages::plan_digest(name, core::slice::from_ref(one), tools, alloc));
-        if unchanged {
-            continue;
-        }
-        let now = [(crate::engine_tasks::WHOLE, *answer)];
-        if let Some(row) = row_for(stored, name)? {
-            moved_cells(name, row.defines(), &now, &mut moved);
-        } else {
-            moved_cells(name, core::iter::empty(), &now, &mut moved);
-        }
+    let mut moved = SVec::new_in(alloc);
+    for (file, answer) in changed_questions(followed, dirty) {
+        moved_given(stored, file, answer, &mut moved)?;
     }
-    for &file in stored.root.files.keys() {
-        if file.kind == blaze_drive::Kind::Given
-            && given_planned.binary_search_by_key(&file, |(one, _, _)| one.name).is_err()
-            && let Some(row) = row_for(stored, file)?
-        {
-            moved_cells(file, row.defines(), &[], &mut moved);
-        }
-    }
-    if moved.is_empty() {
-        return Ok(false);
-    }
-    moved.sort_unstable_by_key(|one| one.id);
-    let mut scripts: SVec<'_, Name> = SVec::new_in(alloc);
-    for item in moved.iter() {
-        // No readers page for the cell's slot: the stored answer holds no reader of it, so it
-        // wakes no script (a page the root names but the store lacks is the `?`'s error).
-        let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&item.id), blaze_engine::Ask::Readers)? else {
-            continue;
-        };
-        stored
-            .for_each_reader_on(page, &item.id, |name| {
-                if name.kind == blaze_drive::Kind::Script {
-                    scripts.push(name);
-                }
-            })
-            .map_err(crate::engine_answer::page_error)?;
-    }
-    if scripts.is_empty() {
-        return Ok(false);
-    }
-    scripts.sort_unstable();
-    scripts.dedup();
-    for &script in scripts.iter() {
-        // A reader the readers section names with no row: [`forward`] enters it neither (it is
-        // no keyed part) and counts it (`Forward::no_row`, the `wake:` line's "woken with no
-        // row") when the ready path this answer chooses runs. Skipped here as there, so this
-        // short-circuit and the wake decide alike; it is said on that line, not dropped.
-        let Some(row) = row_for(stored, script)? else {
-            continue;
-        };
-        if row.is_gen_reads() {
-            let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else {
-                continue;
-            };
-            for read in row.gen_reads_with_tasks(tasks) {
-                if moved.binary_search_by(|one| one.id.cmp(&read)).is_ok() {
-                    return Ok(true);
-                }
+    let mut scripts = SVec::new_in(alloc);
+    for change in &moved {
+        scripts.clear();
+        visit_readers(stored, change, |name| {
+            if name.kind == blaze_drive::Kind::Script {
+                scripts.push(name);
             }
-        } else {
-            for (read, digest) in row.reads() {
-                if let Ok(at) = moved.binary_search_by(|one| one.id.cmp(&read))
-                    && let Some(entry) = moved.get(at)
-                    && entry.now != digest
-                {
-                    return Ok(true);
-                }
+        })?;
+        // The reverse index supplies the candidate. Verify only this read,
+        // even when the script watched thousands of other cells.
+        for &script in &scripts {
+            let Some(row) = row_for(stored, script)? else { continue };
+            let enters = if row.is_gen_reads() {
+                let Some(tasks) = stored.task_table().map_err(crate::engine_answer::page_error)? else { continue };
+                row.read_of_gen(&change.id, tasks).0.is_some()
+            } else {
+                row.read_of(&change.id).0.is_some_and(|digest| digest != change.now)
+            };
+            if enters {
+                return Ok(true);
             }
         }
     }
     Ok(false)
+}
+
+fn changed_questions<'a>(
+    followed: &'a crate::sweep::Followed<'_>,
+    dirty: Option<&'a [usize]>,
+) -> impl Iterator<Item = (Name, ContentId)> + 'a {
+    let count = dirty.map_or(followed.now.rows.len(), |ids| ids.len());
+    (0..count).filter_map(move |i| {
+        let at = dirty.map_or(i, |ids| ids[i]);
+        let leaf = &followed.now.rows[at];
+        let kind = crate::engine_script_reads::ReadKind::of_leaf(leaf.kind)?;
+        followed.changed(at).then(|| (crate::engine_script_reads::cell_name(kind, followed.now.path(leaf)), leaf.id))
+    })
+}
+
+fn moved_given(stored: &Stored<'_>, file: Name, answer: ContentId, moved: &mut SVec<'_, Moved>) -> Result<(), CliError> {
+    let now = [(crate::engine_tasks::WHOLE, answer)];
+    if let Some(row) = row_for(stored, file)? {
+        moved_cells(file, row.defines(), &now, moved);
+    } else {
+        moved_cells(file, core::iter::empty(), &now, moved);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_feed_visits_only_supplied_questions_and_retains_always_followed_facts() {
+    use crate::sweep::{Followed, LeafKind, Rows};
+    let frame = bstd::mem::Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let alloc = blaze_own::testing::heap().shared();
+    let mut now = Rows::new_in(&frame);
+    let mut was = blaze_own::Vec::new_in(&frame);
+    let old = ContentId([1; 32]);
+    let new = ContentId([2; 32]);
+    for path in ["/blaze/facts/pins", "a", "b", "c"] {
+        now.push(LeafKind::ScriptFile, 0, path, None, if path == "a" { old } else { new });
+        was.push((0, old));
+    }
+    let followed = Followed { now, was, layout_moved: false, looks: Default::default() };
+    let (moved, ids) = dirty_rows(&followed, Some(&[false, true, true, true]), &frame);
+    assert!(moved);
+    let ids = ids.expect("journal");
+    assert_eq!(ids.as_slice(), &[0, 2, 3]);
+    assert_eq!(changed_at(&followed, ids.iter().copied(), alloc), changed_leaves(&followed, alloc));
+    // An index selecting only b must not observe either of the other differences.
+    let wanted = crate::engine_script_reads::cell_name(crate::engine_script_reads::ReadKind::File, "b");
+    assert!(changed_questions(&followed, Some(&[2])).eq([(wanted, new)]));
+    assert_eq!(changed_questions(&followed, Some(&[])).count(), 0);
+    assert_eq!(changed_questions(&followed, None).count(), 3);
+    assert_eq!(changed_at(&followed, [2], alloc).len(), 1);
 }
 
 /// The edit's scope on `Ready`: exactly the names the forward wake entered ([`forward`]'s
@@ -782,10 +838,7 @@ pub(crate) struct ReaderCount {
 pub(crate) fn readers(stored: &Stored<'_>, moved: &[Moved], woken: &mut SVec<'_, (Name, Woken)>) -> Result<ReaderCount, CliError> {
     let mut count = ReaderCount::default();
     for moved in moved {
-        let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&moved.id), blaze_engine::Ask::Readers)? else { continue };
-        let entries = stored
-            .for_each_woken_reader_on(page, moved.delta(), |name| woken.push((name, Woken::Reader)))
-            .map_err(crate::engine_answer::page_error)?;
+        let entries = visit_readers(stored, moved, |name| woken.push((name, Woken::Reader)))?;
         count.entries += entries;
         if entries > count.largest {
             count.largest = entries;
@@ -795,6 +848,13 @@ pub(crate) fn readers(stored: &Stored<'_>, moved: &[Moved], woken: &mut SVec<'_,
     woken.sort_unstable();
     woken.dedup_by_key(|(name, _)| *name);
     Ok(count)
+}
+
+fn visit_readers(stored: &Stored<'_>, moved: &Moved, visit: impl FnMut(Name)) -> Result<usize, CliError> {
+    let Some(page) = page_for(stored, blaze_engine::pages::readers_slot(&moved.id), blaze_engine::Ask::Readers)? else {
+        return Ok(0);
+    };
+    stored.for_each_woken_reader_on(page, moved.delta(), visit).map_err(crate::engine_answer::page_error)
 }
 
 /// What [`wake`] did, for the profile's `wake:` line.
@@ -869,12 +929,7 @@ pub(crate) fn wake<'a>(
                     task: file,
                     what: "a moved `Given` task with no planned checkout read answer (engine_ready_edit.rs `wake`)",
                 })?;
-            let now = [(crate::engine_tasks::WHOLE, answer)];
-            if let Some(row) = row_for(stored, file)? {
-                moved_cells(file, row.defines(), &now, &mut moved);
-            } else {
-                moved_cells(file, core::iter::empty(), &now, &mut moved);
-            }
+            moved_given(stored, file, answer, &mut moved)?;
             woken.push((file, Woken::Keyed));
             continue;
         }

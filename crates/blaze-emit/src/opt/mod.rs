@@ -105,8 +105,8 @@ use blaze_lir::{
     unroll::{rotate_loops, unroll_scalar_loops},
     unswitch::unswitch_loops,
     vectorize::{auto_vectorize_loops_with_width, vectorize_iv_div_loops},
-    Func, VerifiedFunc, VerifyError, View,
-    legalize::LegalizeError,
+    Func, Ty, VerifiedFunc, VerifyError, View,
+    legalize::{LegalizeError, VectorTarget},
 };
 use blaze_own::Alloc;
 use blaze_tier::{Arch, CallClobbers, Emitted, Machine, Names, Tier, TierError, TierName};
@@ -2055,49 +2055,81 @@ fn optimize_opt_midend_inner<'i, 'a>(
     Ok(st)
 }
 
-/// Empty soft-float routine table for x86-64 vector lane legalization (`x64_lanes_needed`).
-struct NoQuad;
+/// The selector's feature set for both candidate screening and local legalization.
+struct X64Vectors(Machine);
 
-impl blaze_lir::legalize::QuadRoutines for NoQuad {
-    fn routine(&self, _r: blaze_lir::legalize::SoftFloat) -> Option<blaze_lir::func::RefId> {
-        None
+impl X64Vectors {
+    fn avx2(&self) -> bool {
+        self.0.features & Machine::AVX2 != 0
+    }
+
+    fn avx512(&self) -> bool {
+        self.0.features & Machine::AVX512 != 0
     }
 }
 
-/// Whether `view` holds a vector no `machine` register holds (a 512-bit one without AVX-512,
-/// one of other than 64, 128 or 256 bits), or a 64-bit one in an op not built for it: then the
-/// whole function is taken to its lanes (`blaze-lir` `legalize`) before the selector runs. A
-/// compare's mask is the selector's.
+impl VectorTarget for X64Vectors {
+    fn native(&self, ty: Ty) -> bool {
+        self.packable(ty) || lir_helpers::is_vec_mask_ty(ty).is_some()
+    }
+
+    fn packable(&self, ty: Ty) -> bool {
+        x86_64::x64_packable(ty, self.avx2(), self.avx512())
+    }
+
+    fn supports(&self, view: &View<'_>, inst: usize) -> bool {
+        x86_64::x64_inst_vec_supported(
+            view, inst, self.0.features & Machine::FMA != 0, self.avx2(), self.avx512(),
+        )
+    }
+}
+
+/// Check each operation independently, including those next to a native target intrinsic.
 fn x64_lanes_needed(view: &View<'_>, machine: Machine) -> bool {
-    x64_vector_needs_lanes(view, machine, true)
-}
-
-/// A vector-producing pass may publish its candidate only when x86-64 can select its vector form.
-/// This includes functions whose input contains a vector target intrinsic, since lane legalization
-/// cannot generally split those intrinsics.
-fn x64_accepts_vector_pass(view: &View<'_>, machine: Machine) -> bool {
-    machine.arch != Arch::X86_64 || !x64_vector_needs_lanes(view, machine, false)
-}
-
-fn x64_vector_needs_lanes(view: &View<'_>, machine: Machine, preserve_intrinsics: bool) -> bool {
-    let (fma, avx2, avx512) = (
-        machine.features & Machine::FMA != 0,
-        machine.features & Machine::AVX2 != 0,
-        machine.features & Machine::AVX512 != 0,
-    );
-    let held = |ty: blaze_lir::Ty| {
-        matches!(ty.form(), blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound)
-            || x86_64::is_x64_vec_ty(ty, avx2, avx512).is_some()
-            || lir_helpers::is_vec_mask_ty(ty).is_some()
+    let target = X64Vectors(machine);
+    let unsupported = |ty: Ty| match ty.form() {
+        blaze_lir::ty::Form::Scalar | blaze_lir::ty::Form::Compound => false,
+        blaze_lir::ty::Form::Scalable => true,
+        blaze_lir::ty::Form::Vector => !target.native(ty),
     };
-    let check_ops = !preserve_intrinsics
-        || !(0..view.len()).any(|inst| x86_64::x64_is_vec_target_intrinsic(view, inst));
-    view.tys.iter().any(|&bits| !held(blaze_lir::Ty(bits)))
-        || view.sig_params.iter().any(|p| !held(blaze_lir::Ty(p.ty)))
-        || (0..view.len()).any(|inst| {
-            x86_64::x64_vec64_unbuilt(view, inst)
-                || (check_ops && !x86_64::x64_inst_vec_supported(view, inst, fma, avx2, avx512))
+    view.sig_params.iter().any(|p| unsupported(Ty(p.ty)))
+        || view.compound_tys.iter().any(|&bits| unsupported(Ty(bits)))
+        || view.tys.iter().enumerate().any(|(inst, &bits)| {
+            let ty = Ty(bits);
+            unsupported(ty) || !target.supports(view, inst)
         })
+}
+
+/// A vector-producing pass may publish only forms the selector can take directly.
+fn x64_accepts_vector_pass(view: &View<'_>, machine: Machine) -> bool {
+    machine.arch != Arch::X86_64 || !x64_lanes_needed(view, machine)
+}
+
+fn x64_needs_legalization(view: &View<'_>, machine: Machine) -> bool {
+    x64_lanes_needed(view, machine) || soft_fp_abi::has_scalar_soft_fp(view)
+}
+
+fn x64_legalize_error(error: LegalizeError) -> TierError {
+    let tier = TierName::Optimizer;
+    match error {
+        LegalizeError::NoRoutine(r) => TierError::Refused { tier, inst: None, what: r.symbol() },
+        LegalizeError::Scalable => TierError::Refused { tier, inst: None, what: "scalable vector" },
+        LegalizeError::Refused { inst, what, .. } => TierError::Refused { tier, inst: Some(inst as u32), what },
+        LegalizeError::Full { table } => TierError::TooLarge { tier, what: table },
+        LegalizeError::Verify(why) => TierError::PassBrokeVerify { tier, pass: "legalize_for", why },
+    }
+}
+
+/// Both x64 entry points use the same representation and routine bindings. A routine's
+/// place is external to the function, while legalize needs its local reference index.
+fn x64_legalized<'a>(
+    view: View<'_>,
+    routines: &RoutinePlaces,
+    machine: Machine,
+    alloc: Alloc<'a>,
+) -> Result<(VerifiedFunc<Alloc<'a>>, Called), LegalizeError> {
+    let (owned, called) = crate::routines::bind_and_legalize(view, routines, Some(&X64Vectors(machine)), alloc)?;
+    Ok((VerifiedFunc::new(owned).map_err(LegalizeError::Verify)?, called))
 }
 
 impl Optimizer {
@@ -2108,18 +2140,10 @@ impl Optimizer {
         machine: Machine,
         alloc: Alloc<'a>,
     ) -> Result<(Emitted<'a>, MidendCounters, bool), TierError> {
-        let x64_legal = if machine.arch == Arch::X86_64 && x64_lanes_needed(&func.view(), machine) {
-            let mut owned = func.view().to_func_in(alloc);
-            blaze_lir::legalize::legalize(&mut owned, &NoQuad, alloc).map_err(|_| TierError::Refused {
-                tier: Self::NAME,
-                inst: None,
-                what: "x86-64 vector legalization",
-            })?;
-            Some(VerifiedFunc::new(owned).map_err(|_| TierError::Refused {
-                tier: Self::NAME,
-                inst: None,
-                what: "x86-64 legalized function verification",
-            })?)
+        let x64_legal = if machine.arch == Arch::X86_64 && x64_needs_legalization(&func.view(), machine) {
+            let (legal, _) = x64_legalized(func.view(), &names.routines(), machine, alloc)
+                .map_err(x64_legalize_error)?;
+            Some(legal)
         } else {
             None
         };
@@ -2309,10 +2333,6 @@ pub fn apply_trap_sources<'a>(emitted: &mut Emitted<'a>, traps: &[TrapSource], a
     }
 }
 
-fn has_f16_or_f128(view: &blaze_lir::View<'_>) -> bool {
-    soft_fp_abi::has_scalar_soft_fp(view)
-}
-
 /// Configuration for [`emit_opt_record_for_machine_with_abi`] (Rule 83: one options struct).
 #[derive(Clone, Copy, Debug)]
 pub struct OptRecordAbiOpts<'a> {
@@ -2440,23 +2460,16 @@ fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
             return false;
         }
     }
-    let mut has_call = false;
+    let nounwind = (view.head.attrs & FnAttrs::NOUNWIND) != 0;
     for inst in 0..view.len() {
-        match view.op(inst) {
-            Op::Invoke
-            | Op::InvokeIndirect
-            | Op::Resume
-            | Op::TailCall
-            | Op::TailCallIndirect
-            | Op::Asm
-            | Op::AsmBr => return false,
-            Op::Call | Op::CallIndirect => {
-                has_call = true;
-            }
-            _ => {}
+        let op = view.op(inst);
+        if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume | Op::TailCall | Op::TailCallIndirect | Op::Asm | Op::AsmBr)
+            || (!nounwind && matches!(op, Op::Call | Op::CallIndirect))
+        {
+            return false;
         }
     }
-    !has_call || (view.head.attrs & FnAttrs::NOUNWIND) != 0
+    true
 }
 
 /// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
@@ -2858,16 +2871,15 @@ fn try_emit_opt_a64_core<'a>(
     // `effective_preserve_all_cold` disables TCO and saves/restores modified scratch regs.
     if !effective_preserve_all_cold {
         for inst in 0..full_view.len() {
-            match full_view.op(inst) {
-                Op::Call | Op::Invoke | Op::TailCall => {
-                    let callee_clob = lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS);
-                    clobbers.clobbered = clobbers.clobbered.union(callee_clob.clobbered);
-                }
-                Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
-                    clobbers.clobbered = clobbers.clobbered.union(CallClobbers::C_ABI_ARM64.clobbered);
-                }
-                _ => {}
-            }
+            let op = full_view.op(inst);
+            let callee = if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+                lookup_clobbers(inst).unwrap_or(UNSUMMARISED_CALLEE_CLOBBERS)
+            } else if matches!(op, Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect) {
+                CallClobbers::C_ABI_ARM64
+            } else {
+                continue;
+            };
+            clobbers.clobbered = clobbers.clobbered.union(callee.clobbered);
         }
     }
     Ok(CoreOut::Made { record: emitted, insts, clobbers, choice })
@@ -3018,16 +3030,12 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         let is_naked = (func.view().head.attrs & FnAttrs::NAKED) != 0;
         let effective_profile = if is_naked || is_mega_fn(func.view()) { EmitProfile::Fast } else { profile };
         let fast_mode = effective_profile == EmitProfile::Fast;
-        let (legal_owned, called) = if !is_naked && (x64_lanes_needed(&func.view(), machine) || has_f16_or_f128(&func.view())) {
-            crate::routines::legalized(func.view(), routines, alloc).map_err(RecordEmitError::Legalize)?
+        let (legal_v, called) = if !is_naked && x64_needs_legalization(&func.view(), machine) {
+            let (legal, called) = x64_legalized(func.view(), routines, machine, alloc)
+                .map_err(RecordEmitError::Legalize)?;
+            (Some(legal), called)
         } else {
             (None, Called::NONE)
-        };
-        let legal_v = match legal_owned {
-            Some(owned) => Some(
-                VerifiedFunc::new(owned).map_err(|why| RecordEmitError::Legalize(LegalizeError::Verify(why)))?,
-            ),
-            None => None,
         };
         let input = legal_v.as_ref().map_or(func, VerifiedFunc::verified);
         let mut st = match effective_profile {
@@ -3194,6 +3202,12 @@ pub fn emit_opt_record_measured_routed<'a>(
     traps: &[TrapSource],
     alloc: Alloc<'a>,
 ) -> Result<OptRecordMade<'a>, RecordEmitError> {
+    let machine = portable_machine(isa);
+    emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+}
+
+/// Baseline for cached records, independent of extensions available only on the build host.
+pub fn portable_machine(isa: Isa) -> Machine {
     let features = match isa.arch {
         Arch::Arm64 => (if isa.lse { Machine::LSE } else { 0 })
             | (if isa.os == crate::Os::MacOs { Machine::DOTPROD | Machine::CRC32 | Machine::SHA2 } else { 0 }),
@@ -3204,6 +3218,5 @@ pub fn emit_opt_record_measured_routed<'a>(
         crate::Os::MacOs => blaze_tier::Os::MacOs,
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
-    let machine = Machine { arch: isa.arch, os, features };
-    emit_opt_record_routed(func, names, routines, OptRecordAbiOpts::for_machine_fast(machine), traps, alloc)
+    Machine { arch: isa.arch, os, features }
 }

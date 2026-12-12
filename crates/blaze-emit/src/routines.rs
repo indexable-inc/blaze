@@ -6,18 +6,17 @@
 //! an `f128` (or `f16`) operation to its compiler_builtins routine, and the record emitter
 //! runs it (record.rs `emit_record_up_to`). So the caller hands ONE table covering every
 //! routine its program's compiler_builtins exports (blaze-ladder front2/builtins_shim.rs), the
-//! emitter adds a reference row for each bound routine to its copy of the function, legalizes,
+//! emitter binds reference rows on demand while legalizing its copy of the function,
 //! and returns [`Called`]: the caller declares exactly those as the record's callees. A caller
 //! with no table passes [`RoutinePlaces::NONE`]: an `f128` operation is then refused by name
 //! (`legalize: the routine `__addtf3` is not bound`).
 
-use blaze_lir::func::{RefId, RefKind, RefRec};
-use blaze_lir::legalize::{self, LegalizeError, QuadRoutines, SoftFloat};
+use blaze_lir::legalize::{self, LegalizeError, SoftFloat, VectorTarget};
 use blaze_lir::{Func, View};
 use blaze_own::Alloc;
 
 /// The record emitter's first step (record.rs `emit_record_up_to`): a function holding a vector,
-/// `f16` or `f128` value, copied into `alloc` with a reference row per routine `routines` binds,
+/// `f16` or `f128` value, copied into `alloc` with a reference row per routine called,
 /// legalized, and the routines it now calls; `None` (and no routine) for a function holding none,
 /// which is emitted as it is.
 pub(crate) fn legalized<'a>(
@@ -28,10 +27,8 @@ pub(crate) fn legalized<'a>(
     if !legalize::needed(&func)? {
         return Ok((None, Called::NONE));
     }
-    let mut owned = func.to_func_in(alloc);
-    let rows = add_rows(routines, &mut owned)?;
-    let done = legalize::legalize(&mut owned, &rows, alloc)?;
-    Ok((Some(owned), Called::of_bits(done.routines)))
+    let (owned, called) = bind_and_legalize(func, routines, None, alloc)?;
+    Ok((Some(owned), called))
 }
 
 /// Whether `func` holds an `f128` value: the one type whose operations become routine calls
@@ -49,41 +46,16 @@ pub(crate) fn holds_quad(func: &View<'_>) -> bool {
 /// The routine table: blaze-tier's, the seam's input (`blaze_tier::Names::routines`).
 pub use blaze_tier::RoutinePlaces;
 
-/// How many routines there are: [`SoftFloat::ALL`]'s length.
-const COUNT: usize = SoftFloat::ALL.len();
-
-/// No row: the routine is not bound.
-const UNBOUND: u32 = u32::MAX;
-
-/// Adds a `RefKind::Func` row to `func` for each routine `routines` binds (the rows legalize's
-/// calls name) and gives legalize's view of them.
-fn add_rows(routines: &RoutinePlaces, func: &mut Func<Alloc<'_>>) -> Result<Rows, LegalizeError> {
-    let mut rows = Rows { rows: [UNBOUND; COUNT] };
-    for r in SoftFloat::ALL {
-        let Some(place) = routines.place(r) else { continue };
-        let row = u32::try_from(func.refs.len()).map_err(|_| LegalizeError::Full { table: "references" })?;
-        if row == UNBOUND {
-            return Err(LegalizeError::Full { table: "references" });
-        }
-        func.refs.push(RefRec { place, kind: RefKind::Func as u32 });
-        rows.rows[r as usize] = row;
-    }
-    Ok(rows)
-}
-
-/// The function's own reference row of each bound routine: what legalize asks
-/// ([`QuadRoutines`]).
-pub(crate) struct Rows {
-    rows: [u32; COUNT],
-}
-
-impl QuadRoutines for Rows {
-    fn routine(&self, r: SoftFloat) -> Option<RefId> {
-        match self.rows[r as usize] {
-            UNBOUND => None,
-            row => Some(RefId(row)),
-        }
-    }
+/// Let legalization reuse or add a local reference only when it emits a call.
+pub(crate) fn bind_and_legalize<'a>(
+    view: View<'_>,
+    routines: &RoutinePlaces,
+    target: Option<&dyn VectorTarget>,
+    alloc: Alloc<'a>,
+) -> Result<(Func<Alloc<'a>>, Called), LegalizeError> {
+    let mut owned = view.to_func_in(alloc);
+    let done = legalize::legalize_for(&mut owned, &|r| routines.place(r), alloc, target)?;
+    Ok((owned, Called::of_bits(done.routines)))
 }
 
 /// The routines a record calls: bit [`SoftFloat::bit`] of each (legalize's
@@ -165,6 +137,7 @@ mod tests {
         assert_eq!(called, Called::of_bits(SoftFloat::AddTf3.bit()));
         let legal = legal.expect("an f128 add is rewritten");
         let view = legal.view();
+        assert_eq!(view.refs.len(), 1, "unused routines must not add references");
         let add_place = 100 + SoftFloat::AddTf3 as u32;
         let text = blaze_lir::print(view);
         let row = view

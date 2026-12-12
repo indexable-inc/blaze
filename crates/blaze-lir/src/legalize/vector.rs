@@ -6,8 +6,8 @@
 //! as type ty2"; both targets in scope, aarch64 and x86-64, are little-endian).
 //!
 //! What is refused by name: masked and gathered accesses (their lanes are conditional, and the
-//! pass makes no blocks), volatile vector accesses (one access may not become several),
-//! vectors of `i1` in memory, a lane index past the end, pointer vectors' arithmetic, and a
+//! pass makes no blocks), splitting volatile accesses, loads of `i1` vectors,
+//! a lane index past the end, pointer vectors' arithmetic, and a
 //! vector crossing an ABI (a call's argument or result, a `return`, the function's own
 //! parameter). An `asm!` operand is the one ABI rewritten: a vector of 64 or 128 bits passes
 //! as the integer of its width (`Out::asm`).
@@ -26,23 +26,23 @@ impl Out<'_, '_, '_> {
         let flags = view.flags[inst];
         let n = ty.lanes();
         let lane = ty.lane();
-        match op {
-            Op::Uninit => {
+        match lowering(op) {
+            Lowering::Uninit => {
                 self.begin_lanes(inst);
                 for _ in 0..n {
                     let value = self.raw(Op::Uninit, 0, lane, 0, 0);
                     self.push_lane(value);
                 }
             }
-            Op::Vconst => self.vconst(inst, ty)?,
-            Op::Splat => {
+            Lowering::Vconst => self.vconst(inst, ty)?,
+            Lowering::Splat => {
                 let scalar = self.get(view.data[inst], 0);
                 self.begin_lanes(inst);
                 for _ in 0..n {
                     self.push_lane(scalar);
                 }
             }
-            Op::Insert => {
+            Lowering::Insert => {
                 let (vector, value, at) = (self.word(inst, 0), self.word(inst, 1), self.word(inst, 2));
                 if at >= n {
                     return Err(self.refuse(inst, "an `insert` past the vector's last lane"));
@@ -57,7 +57,7 @@ impl Out<'_, '_, '_> {
                     self.push_lane(it);
                 }
             }
-            Op::Extract => {
+            Lowering::Extract => {
                 let (vector, at) = (self.word(inst, 0), self.word(inst, 1));
                 if at >= self.ty_of(vector).lanes() {
                     return Err(self.refuse(inst, "an `extract` past the vector's last lane"));
@@ -66,7 +66,7 @@ impl Out<'_, '_, '_> {
                 self.set(inst, value);
                 self.stats.scalarized += 1;
             }
-            Op::Shuffle => {
+            Lowering::Shuffle => {
                 let start = view.data[inst] as usize;
                 let (a, b) = (view.extra[start], view.extra[start + 1]);
                 let count = view.extra[start + 2];
@@ -85,37 +85,13 @@ impl Out<'_, '_, '_> {
                     self.push_lane(it);
                 }
             }
-            Op::Swizzle => self.swizzle(inst, ty)?,
-            Op::Load => self.load(inst, flags, ty)?,
-            Op::Store => self.store(inst, flags)?,
-            Op::Bitcast => self.bitcast(inst, ty)?,
-            Op::ReduceAdd
-            | Op::ReduceMul
-            | Op::ReduceAnd
-            | Op::ReduceOr
-            | Op::ReduceXor
-            | Op::ReduceUmin
-            | Op::ReduceUmax
-            | Op::ReduceSmin
-            | Op::ReduceSmax
-            | Op::ReduceFmin
-            | Op::ReduceFmax => {
+            Lowering::Swizzle => self.swizzle(inst, ty)?,
+            Lowering::Load => self.load(inst, flags, ty, lane)?,
+            Lowering::Store => self.store(inst, flags, self.ty_of(self.word(inst, 0)).lane())?,
+            Lowering::Bitcast => self.bitcast(inst, ty)?,
+            Lowering::Reduce(each) => {
                 let vector = self.word(inst, 0);
-                let (each, flags) = match op {
-                    Op::ReduceAdd => (Op::Add, 0),
-                    Op::ReduceMul => (Op::Mul, 0),
-                    Op::ReduceAnd => (Op::And, 0),
-                    Op::ReduceOr => (Op::Or, 0),
-                    Op::ReduceXor => (Op::Xor, 0),
-                    Op::ReduceUmin => (Op::Umin, 0),
-                    Op::ReduceUmax => (Op::Umax, 0),
-                    Op::ReduceSmin => (Op::Smin, 0),
-                    Op::ReduceSmax => (Op::Smax, 0),
-                    // LLVM LangRef, `llvm.vector.reduce.fmin`: "This instruction has the same
-                    // comparison semantics as the 'llvm.minnum.*' intrinsic".
-                    Op::ReduceFmin => (Op::FminNum, flags),
-                    _ => (Op::FmaxNum, flags),
-                };
+                let flags = if matches!(each, Op::FminNum | Op::FmaxNum) { flags } else { 0 };
                 let mut acc = self.get(vector, 0);
                 for k in 1..self.ty_of(vector).lanes() {
                     let it = self.get(vector, k);
@@ -126,12 +102,8 @@ impl Out<'_, '_, '_> {
             }
             // "The start, then the vector: in lane order, unless `reassoc`" (op.rs): lane order
             // is right with or without it.
-            Op::ReduceFadd | Op::ReduceFmul => {
+            Lowering::Seeded(each) => {
                 let (start, vector) = (self.word(inst, 0), self.word(inst, 1));
-                let each = match op {
-                    Op::ReduceFadd => Op::Fadd,
-                    _ => Op::Fmul,
-                };
                 let mut acc = self.get(start, 0);
                 for k in 0..self.ty_of(vector).lanes() {
                     let it = self.get(vector, k);
@@ -141,38 +113,23 @@ impl Out<'_, '_, '_> {
                 self.stats.scalarized += 1;
             }
             // "An integer of each `<n x i1>` lane's bit, lane 0 lowest" (op.rs).
-            Op::Bitmask => {
+            Lowering::Bitmask => {
                 let vector = self.word(inst, 0);
                 let lanes = self.ty_of(vector).lanes();
                 if ty.bits(self.ptr_bits()) < lanes || !ty.is_int() {
                     return Err(self.refuse(inst, "a `bitmask` whose integer is narrower than its lanes"));
                 }
-                let mut acc = match ty == Ty::I1 {
-                    true => self.get(vector, 0),
-                    false => self.iconst(ty, 0),
-                };
-                for k in 0..lanes {
-                    if ty == Ty::I1 {
-                        break;
-                    }
-                    let bit = self.get(vector, k);
-                    let mut it = self.emit(Op::Zext, 0, ty, 0, &[bit]);
-                    if k > 0 {
-                        let shift = self.iconst(ty, u128::from(k));
-                        it = self.emit(Op::Shl, 0, ty, 0, &[it, shift]);
-                    }
-                    acc = self.emit(Op::Or, 0, ty, 0, &[acc, it]);
-                }
+                let acc = self.pack(inst, vector, 0, ty)?;
                 self.set(inst, acc);
                 self.stats.scalarized += 1;
             }
-            Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter => {
+            Lowering::Conditional => {
                 return Err(self.refuse(inst, "a masked or gathered vector access (its lanes are conditional; legalize makes no blocks)"));
             }
-            Op::Asm => self.asm(inst, ty)?,
-            Op::TargetIntrinsic => self.sha256_target_intrinsic(inst, ty)?,
-            _ if lane_by_lane(op) => self.lane_by_lane(inst, op, flags, ty)?,
-            _ => return Err(self.refuse(inst, "a vector operation legalize does not scalarize")),
+            Lowering::Asm => self.asm(inst, ty)?,
+            Lowering::TargetIntrinsic => self.sha256_target_intrinsic(inst, ty)?,
+            Lowering::Each => self.lane_by_lane(inst, op, flags, ty)?,
+            Lowering::Unsupported => return Err(self.refuse(inst, "a vector operation legalize does not scalarize")),
         }
         Ok(())
     }
@@ -180,37 +137,8 @@ impl Out<'_, '_, '_> {
     /// An operation done lane by lane: each lane the scalar operation over the operands'
     /// lanes (a scalar operand, a `select`'s `i1` condition, used by every lane).
     fn lane_by_lane(&mut self, inst: usize, op: Op, flags: u8, ty: Ty) -> Result<(), LegalizeError> {
-        let view = self.view;
-        let mut operands = [0u32; 3];
-        let mut count = 0;
-        let mut cond = 0;
-        match op.info().layout {
-            crate::op::Layout::Data(crate::op::Field::Value) => {
-                operands[0] = view.data[inst];
-                count = 1;
-            }
-            crate::op::Layout::Extra(fields) => {
-                let start = view.data[inst] as usize;
-                for (k, &field) in fields.iter().enumerate() {
-                    let word = view.extra[start + k];
-                    match field {
-                        crate::op::Field::IntCond | crate::op::Field::FloatCond => cond = word,
-                        crate::op::Field::Value if count < 3 => {
-                            operands[count] = word;
-                            count += 1;
-                        }
-                        _ => return Err(self.refuse(inst, "a lane-by-lane operation of an unexpected form")),
-                    }
-                }
-            }
-            crate::op::Layout::None | crate::op::Layout::Data(_) => {
-                return Err(self.refuse(inst, "a lane-by-lane operation of an unexpected form"));
-            }
-        }
-        let src = match op {
-            Op::Select => ty.lane(),
-            _ => self.ty_of(operands[0]).lane(),
-        };
+        let (cond, operands, count) = self.plain_args(inst, op)?;
+        let src = if op == Op::Select { ty.lane() } else { self.ty_of(operands[0]).lane() };
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let mut args = [0u32; 3];
@@ -288,7 +216,7 @@ impl Out<'_, '_, '_> {
     /// The byte size of a lane of `ty` in memory; refused for `i1` lanes (bits, not bytes).
     fn lane_bytes(&self, inst: usize, ty: Ty) -> Result<u32, LegalizeError> {
         match ty.elem() {
-            Scalar::I1 => Err(self.refuse(inst, "a load or store of a vector of `i1` (its lanes are bits)")),
+            Scalar::I1 => Err(self.refuse(inst, "a load of a vector of `i1` (its lanes are bits)")),
             elem => Ok(elem.bits(self.ptr_bits()) / 8),
         }
     }
@@ -302,49 +230,67 @@ impl Out<'_, '_, '_> {
         Ok((at as u32, from))
     }
 
-    /// `load <n x T>`: one load per lane.
-    fn load(&mut self, inst: usize, flags: u8, ty: Ty) -> Result<(), LegalizeError> {
+    /// `load <n x T>`: one load per register or scalar lane.
+    pub(super) fn load(&mut self, inst: usize, flags: u8, ty: Ty, part: Ty) -> Result<(), LegalizeError> {
         if flags & Flags::VOLATILE.0 != 0 {
             return Err(self.refuse(inst, "a volatile vector access (one access may not become several)"));
         }
-        let size = self.lane_bytes(inst, ty)?;
+        let size = self.lane_bytes(inst, ty)? * part.lanes();
         let (ptr, offset) = (self.word(inst, 0), self.word(inst, 1));
         let ptr = self.get(ptr, 0);
         let attrs = self.view.attrs[inst];
-        self.begin_lanes(inst);
-        for k in 0..ty.lanes() {
+        if part.is_vector() {
+            self.start_parts(inst);
+        } else {
+            self.begin_lanes(inst);
+        }
+        for k in 0..ty.lanes() / part.lanes() {
             let (at, from) = self.lane_offset(inst, offset, k, size)?;
             let lane_attrs = self.lane_attrs(attrs, from);
             let start = self.extra_at();
             self.push_value(ptr);
             self.push_word(at);
-            let value = self.raw(Op::Load, flags, ty.lane(), start, lane_attrs);
+            let value = self.raw(Op::Load, flags, part, start, lane_attrs);
             self.push_lane(value);
         }
         Ok(())
     }
 
-    /// `store <n x T>`: one store per lane.
-    fn store(&mut self, inst: usize, flags: u8) -> Result<(), LegalizeError> {
-        if flags & Flags::VOLATILE.0 != 0 {
-            return Err(self.refuse(inst, "a volatile vector access (one access may not become several)"));
-        }
+    /// `store <n x T>`: one store per register, scalar lane or packed mask word.
+    pub(super) fn store(&mut self, inst: usize, flags: u8, part: Ty) -> Result<(), LegalizeError> {
         let (value, ptr, offset) = (self.word(inst, 0), self.word(inst, 1), self.word(inst, 2));
         let ty = self.ty_of(value);
-        let size = self.lane_bytes(inst, ty)?;
+        // Lane zero is the least significant bit. Sub-byte masks occupy one byte,
+        // and wider masks split only at whole words on our little-endian targets.
+        let (word, size, count) = if ty.elem() == Scalar::I1 {
+            let bits = ty.lanes().clamp(8, 64);
+            let int = Ty::int(bits).ok_or_else(|| self.refuse(inst, "unsupported packed mask width"))?;
+            (Some(int), bits / 8, ty.lanes().div_ceil(bits))
+        } else {
+            (None, self.lane_bytes(inst, ty)? * part.lanes(), ty.lanes() / part.lanes())
+        };
+        if flags & Flags::VOLATILE.0 != 0 && count > 1 {
+            return Err(self.refuse(inst, "a volatile vector access (one access may not become several)"));
+        }
         let ptr = self.get(ptr, 0);
         let attrs = self.view.attrs[inst];
-        for k in 0..ty.lanes() {
+        for k in 0..count {
             let (at, from) = self.lane_offset(inst, offset, k, size)?;
             let lane_attrs = self.lane_attrs(attrs, from);
-            let lane = self.get(value, k);
+            let lane = if let Some(int) = word {
+                self.pack(inst, value, from * 8, int)?
+            } else if part.is_vector() {
+                self.piece(value, k)
+            } else {
+                self.get(value, k)
+            };
             let start = self.extra_at();
             self.push_value(lane);
             self.push_value(ptr);
             self.push_word(at);
             self.raw(Op::Store, flags, Ty::NONE, start, lane_attrs);
         }
-        self.stats.scalarized += 1;
+        self.stats.scalarized += u32::from(!part.is_vector());
         Ok(())
     }
 
@@ -374,7 +320,7 @@ impl Out<'_, '_, '_> {
             return Err(self.refuse(inst, "a `bitcast` between vector shapes of more than 128 bits"));
         };
         let whole = match src.is_vector() {
-            true => self.pack(inst, from, src, int)?,
+            true => self.pack(inst, from, 0, int)?,
             false => {
                 let it = self.get(from, 0);
                 match src.is_float() {
@@ -395,9 +341,9 @@ impl Out<'_, '_, '_> {
         self.unpack(inst, whole, ty, int)
     }
 
-    /// The lanes of input vector `from` (of type `src`) as one output integer of type `int`,
-    /// its whole width: lane 0 lowest, each float lane by its bits.
-    fn pack(&mut self, inst: usize, from: u32, src: Ty, int: Ty) -> Result<u32, LegalizeError> {
+    /// Pack up to one integer of lanes starting at `first`, lowest lane first.
+    fn pack(&mut self, inst: usize, from: u32, first: u32, int: Ty) -> Result<u32, LegalizeError> {
+        let src = self.ty_of(from);
         let ptr_bits = self.ptr_bits();
         let total = int.bits(ptr_bits);
         let width = src.lane().bits(ptr_bits);
@@ -405,8 +351,8 @@ impl Out<'_, '_, '_> {
             return Err(self.refuse(inst, "a vector whose lanes are no integer width, as one integer (a `bitcast`, an `asm!` operand)"));
         };
         let mut acc = None;
-        for k in 0..src.lanes() {
-            let mut it = self.get(from, k);
+        for k in 0..(src.lanes() - first).min(total / width) {
+            let mut it = self.get(from, first + k);
             if src.lane().is_float() {
                 it = self.emit(Op::Bitcast, 0, lane_int, 0, &[it]);
             }
@@ -491,7 +437,7 @@ impl Out<'_, '_, '_> {
             renamed[k] = match vector.is_vector() {
                 true => {
                     let int = whole(self, vector)?;
-                    self.pack(inst, value, vector, int)?
+                    self.pack(inst, value, 0, int)?
                 }
                 false => self.get(value, 0),
             };
@@ -648,75 +594,188 @@ impl Out<'_, '_, '_> {
     }
 }
 
-/// Whether `op` on vectors is the scalar operation on each lane (op.rs: arithmetic,
-/// bitwise operations, shifts, comparisons, `select` and conversions are "lane by lane").
-fn lane_by_lane(op: Op) -> bool {
-    matches!(
-        op,
+/// Semantics of dividing an operation, independent of target capabilities.
+pub(super) enum Lowering {
+    Uninit,
+    Vconst,
+    Splat,
+    Insert,
+    Extract,
+    Shuffle,
+    Swizzle,
+    Load,
+    Store,
+    Bitcast,
+    Bitmask,
+    Asm,
+    TargetIntrinsic,
+    Each,
+    Reduce(Op),
+    Seeded(Op),
+    Conditional,
+    Unsupported,
+}
+
+pub(super) fn lowering(op: Op) -> Lowering {
+    match op {
+        Op::Uninit => Lowering::Uninit,
+        Op::Vconst => Lowering::Vconst,
+        Op::Splat => Lowering::Splat,
+        Op::Insert => Lowering::Insert,
+        Op::Extract => Lowering::Extract,
+        Op::Shuffle => Lowering::Shuffle,
+        Op::Swizzle => Lowering::Swizzle,
+        Op::Load => Lowering::Load,
+        Op::Store => Lowering::Store,
+        Op::Bitcast => Lowering::Bitcast,
+        Op::Bitmask => Lowering::Bitmask,
+        Op::Asm => Lowering::Asm,
+        Op::TargetIntrinsic => Lowering::TargetIntrinsic,
+        Op::ReduceAdd => Lowering::Reduce(Op::Add),
+        Op::ReduceMul => Lowering::Reduce(Op::Mul),
+        Op::ReduceAnd => Lowering::Reduce(Op::And),
+        Op::ReduceOr => Lowering::Reduce(Op::Or),
+        Op::ReduceXor => Lowering::Reduce(Op::Xor),
+        Op::ReduceUmin => Lowering::Reduce(Op::Umin),
+        Op::ReduceUmax => Lowering::Reduce(Op::Umax),
+        Op::ReduceSmin => Lowering::Reduce(Op::Smin),
+        Op::ReduceSmax => Lowering::Reduce(Op::Smax),
+        Op::ReduceFadd => Lowering::Seeded(Op::Fadd),
+        Op::ReduceFmul => Lowering::Seeded(Op::Fmul),
+        Op::ReduceFmin => Lowering::Reduce(Op::FminNum),
+        Op::ReduceFmax => Lowering::Reduce(Op::FmaxNum),
+        Op::MaskedLoad
+        | Op::MaskedStore
+        | Op::Gather
+        | Op::Scatter => Lowering::Conditional,
         Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umulhi
-            | Op::Smulhi
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Select
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::FptoUi
-            | Op::FptoSi
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Fcopysign
-            | Op::Fneg
-            | Op::Fabs
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround
-            | Op::Fma
-            | Op::Fmuladd
-            | Op::Freeze
-    )
+        | Op::Sub
+        | Op::Mul
+        | Op::Neg
+        | Op::Udiv
+        | Op::Sdiv
+        | Op::Urem
+        | Op::Srem
+        | Op::And
+        | Op::Or
+        | Op::Xor
+        | Op::Not
+        | Op::Shl
+        | Op::Lshr
+        | Op::Ashr
+        | Op::Rotl
+        | Op::Rotr
+        | Op::Umulhi
+        | Op::Smulhi
+        | Op::UaddSat
+        | Op::SaddSat
+        | Op::UsubSat
+        | Op::SsubSat
+        | Op::Umin
+        | Op::Umax
+        | Op::Smin
+        | Op::Smax
+        | Op::Clz
+        | Op::Ctz
+        | Op::Popcnt
+        | Op::Bswap
+        | Op::Bitrev
+        | Op::Icmp
+        | Op::Fcmp
+        | Op::Select
+        | Op::Zext
+        | Op::Sext
+        | Op::Trunc
+        | Op::Fpext
+        | Op::Fptrunc
+        | Op::FptoUi
+        | Op::FptoSi
+        | Op::UitoFp
+        | Op::SitoFp
+        | Op::Fadd
+        | Op::Fsub
+        | Op::Fmul
+        | Op::Fdiv
+        | Op::Frem
+        | Op::FminNum
+        | Op::FmaxNum
+        | Op::Fminimum
+        | Op::Fmaximum
+        | Op::Fcopysign
+        | Op::Fneg
+        | Op::Fabs
+        | Op::Sqrt
+        | Op::Floor
+        | Op::Ceil
+        | Op::Ftrunc
+        | Op::Nearest
+        | Op::Fround
+        | Op::Fma
+        | Op::Fmuladd
+        | Op::Freeze => Lowering::Each,
+        Op::Param
+        | Op::Iconst
+        | Op::IconstWide
+        | Op::Fconst
+        | Op::FconstWide
+        | Op::Null
+        | Op::UaddOverflow
+        | Op::SaddOverflow
+        | Op::UsubOverflow
+        | Op::SsubOverflow
+        | Op::UmulOverflow
+        | Op::SmulOverflow
+        | Op::Assume
+        | Op::PtrAdd
+        | Op::PtrAddr
+        | Op::Expose
+        | Op::FromExposed
+        | Op::PtrWithAddr
+        | Op::FuncAddr
+        | Op::DataAddr
+        | Op::TlsAddr
+        | Op::SlotAddr
+        | Op::SlotLive
+        | Op::SlotDead
+        | Op::Memcpy
+        | Op::Memmove
+        | Op::Memset
+        | Op::Memcmp
+        | Op::AtomicLoad
+        | Op::AtomicStore
+        | Op::AtomicRmw
+        | Op::Cmpxchg
+        | Op::Fence
+        | Op::Call
+        | Op::CallIndirect
+        | Op::Project
+        | Op::FrameAddress
+        | Op::ReturnAddress
+        | Op::StackPointer
+        | Op::Jump
+        | Op::Br
+        | Op::Switch
+        | Op::Return
+        | Op::Unreachable
+        | Op::Trap
+        | Op::Resume
+        | Op::Invoke
+        | Op::InvokeIndirect
+        | Op::TailCall
+        | Op::TailCallIndirect
+        | Op::AsmBr
+        | Op::Suspend
+        | Op::Cancelled
+        | Op::AddrSpaceCast
+        | Op::GpuBarrier
+        | Op::SubgroupOp
+        | Op::GpuBuiltin
+        | Op::GpuDiscard
+        | Op::GpuDeriv
+        | Op::TexSample
+        | Op::RayQuery
+        | Op::DynAlloca
+        | Op::StackSave
+        | Op::StackRestore => Lowering::Unsupported,
+    }
 }

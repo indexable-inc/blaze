@@ -21,8 +21,8 @@ use blaze_lir::{
 use blaze_own::cap::Vec;
 use blaze_own::{AVec, Alloc, DropWith, LinearGuard};
 use blaze_tier::record::{FormError, Sealed, encode, seal};
-pub use blaze_tier::Names;
-use blaze_tier::{Arch, CallClobbers, Machine, Named, Outside, RoutinePlaces, TierError};
+pub use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
+use blaze_tier::{Arch, CallClobbers, Machine, TierError};
 
 use crate::lower_stage_b::{
     StageBError, StageBLowerCx, StageBOpts, StageBStats, VerifiedStageB, lower_stage_a_to_sink_in,
@@ -505,94 +505,189 @@ pub fn select_stage_b_cold_direct_isel<'a>(
     Ok(out)
 }
 
-/// Cold selection's block directory and size metadata. Planning retains no instructions.
+/// Metadata retained by the ladder alongside the selected machine code.
 pub struct AirDirectPlan<'a> {
-    places: AVec<'a, u32>,
-    kinds: AVec<'a, BlockKind>,
+    blocks: u32,
     slots: AVec<'a, SlotRec>,
     insts: u32,
 }
 
 impl AirDirectPlan<'_> {
-    pub fn blocks(&self) -> u32 {
-        self.kinds.len() as u32
+    pub fn blocks(&self) -> u32 { self.blocks }
+    pub fn insts(&self) -> u32 { self.insts }
+    pub fn slots(&self) -> &[SlotRec] { &self.slots }
+}
+
+/// Non-coroutine LIR from either ordinary lowering or a rejected direct stream.
+pub struct PlainLir<A: Allocator> {
+    func: blaze_lir::VerifiedFunc<A>,
+    stats: StageBStats,
+}
+
+impl<A: Allocator> PlainLir<A> {
+    pub fn from_stage_b(lir: VerifiedStageB<A>) -> Result<Self, StageBError> {
+        let stats = lir.stats();
+        let (func, coroutine) = lir.into_parts();
+        if coroutine.is_some() {
+            return Err(StageBError::CoroutineLayout);
+        }
+        Ok(Self { func, stats })
     }
 
-    pub fn insts(&self) -> u32 {
-        self.insts
-    }
+    pub fn verified(&self) -> Verified<'_> { self.func.verified() }
+    pub fn stats(&self) -> StageBStats { self.stats }
+}
 
-    pub fn slots(&self) -> &[SlotRec] {
-        &self.slots
+pub enum ColdSelection<'a, O = DirectIselOut<'a>> {
+    Direct(AirDirectPlan<'a>, O),
+    Materialized(PlainLir<Alloc<'a>>),
+}
+
+/// A flat journal keeps borrowed operands and creation-order fixups alive until
+/// admission is final. Only a rejected stream builds the columnar function.
+enum Event {
+    Create(BlockKind),
+    Begin(Block),
+    Op { op: Op, flags: Flags, data: u32, extra: usize, fixups: usize, attrs: u32, loc: u32 },
+}
+
+struct Journal<'a> {
+    events: AVec<'a, Event>,
+    words: AVec<'a, u32>,
+}
+
+impl<'a> Journal<'a> {
+    fn materialize(
+        self, tys: &[u16], tables: LirTables<Alloc<'a>>, places: &[u32],
+    ) -> Result<PlainLir<Alloc<'a>>, BuildError> {
+        let mut sink = FuncSink::new_in(*tables.allocator());
+        for &slot in &tables.slots {
+            sink.push_slot(slot);
+        }
+        let mut words = self.words.as_slice();
+        for event in self.events {
+            match event {
+                Event::Create(kind) => { sink.create_block(kind); }
+                Event::Begin(block) => sink.begin_block(block),
+                Event::Op { op, flags, data, extra, fixups, attrs, loc } => {
+                    let (operands, tail) = words.split_at(extra);
+                    let (offsets, rest) = tail.split_at(fixups);
+                    words = rest;
+                    let val = Value(sink.value_count());
+                    sink.push_op_with_tables(
+                        val, op, flags, Ty(tys[val.index()]), data, operands, offsets,
+                        attrs, loc, &tables.view(),
+                    );
+                }
+            }
+        }
+        let columns = sink.allocated_op_block_columns();
+        let func = blaze_lir::VerifiedFunc::new(sink.finish(tables, places)?)
+            .map_err(BuildError::Verify)?;
+        Ok(PlainLir {
+            func,
+            stats: StageBStats {
+                verified_func_materializations: 1,
+                func_sink_op_block_allocs: columns,
+                ..StageBStats::default()
+            },
+        })
     }
 }
 
-struct PlanSink<'a> {
+/// The selector creates an MBlock for each creation-order Block and records
+/// layout separately on begin. Keep branch operands symbolic until encoding.
+struct ColdAirSink<'a> {
     alloc: Alloc<'a>,
+    journal: Journal<'a>,
+    verifier: blaze_lir::StreamVerifier<Alloc<'a>>,
+    direct: DirectFastIselSink<'a>,
+    os: blaze_tier::Os,
     tys: AVec<'a, u16>,
-    kinds: AVec<'a, BlockKind>,
     edges: AVec<'a, (Block, Block)>,
     current: Block,
-    slots: u32,
     eligible: bool,
 }
 
-impl<'a> PlanSink<'a> {
-    fn new(alloc: Alloc<'a>) -> Self {
+impl<'a> ColdAirSink<'a> {
+    fn new(names: &'a dyn Names, opts: DirectIselOpts<'a>, alloc: Alloc<'a>) -> Self {
         Self {
             alloc,
+            journal: Journal { events: AVec::new_in(alloc), words: AVec::new_in(alloc) },
+            verifier: blaze_lir::StreamVerifier::new(alloc),
+            direct: DirectFastIselSink::new(names, opts, alloc),
+            os: opts.machine.os,
             tys: AVec::new_in(alloc),
-            kinds: AVec::new_in(alloc),
             edges: AVec::new_in(alloc),
             current: Block(NONE),
-            slots: 0,
             eligible: true,
         }
     }
 }
 
-impl<'a> Sink<Alloc<'a>> for PlanSink<'a> {
+impl<'a> Sink<Alloc<'a>> for ColdAirSink<'a> {
     type State = Self;
 }
 
-impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
-    type Out = Option<AirDirectPlan<'a>>;
+impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
+    type Out = ColdSelection<'a, Result<DirectIselOut<'a>, DirectIselError>>;
 
     fn create_block(&mut self, kind: BlockKind) -> Block {
-        let block = Block(self.kinds.len() as u32);
-        self.kinds.push(kind);
+        self.journal.events.push(Event::Create(kind));
+        let id = self.verifier.create_block(kind);
+        let direct = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut self.direct, kind);
+        assert_eq!(id, direct);
         self.eligible &= !kind.is_landing();
-        block
+        id
     }
 
-    fn begin_block(&mut self, block: Block) {
+    fn begin_block(&mut self, _: Block) {
+        unreachable!("cold AIR requires block signature tables")
+    }
+
+    fn begin_block_with_tables(&mut self, block: Block, tables: &LirTablesView<'_>) {
+        self.journal.events.push(Event::Begin(block));
         self.current = block;
+        self.verifier.begin_block(block, tables);
+        if self.eligible && self.verifier.is_valid() {
+            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::begin_block_with_tables(
+                &mut self.direct, block, tables,
+            );
+        }
     }
 
     fn push_slot(&mut self, rec: SlotRec) -> SlotId {
         self.eligible &= direct_slot_admitted(rec);
-        let slot = SlotId(self.slots);
-        self.slots += 1;
-        slot
+        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut self.direct, rec)
     }
 
-    fn push_op(&mut self, _: Value, _: Op, _: Flags, ty: Ty, _: u32, _: &[u32], _: u32, _: u32) {
-        self.tys.push(ty.0);
-        self.eligible = false;
+    fn push_op(&mut self, _: Value, _: Op, _: Flags, _: Ty, _: u32, _: &[u32], _: u32, _: u32) {
+        unreachable!("cold AIR requires operation tables")
     }
 
     fn push_op_with_tables(
-        &mut self, val: Value, op: Op, _: Flags, ty: Ty, data: u32, extra: &[u32],
-        fixups: &[u32], _: u32, _: u32, tables: &LirTablesView<'_>,
+        &mut self, val: Value, op: Op, flags: Flags, ty: Ty, data: u32, extra: &[u32],
+        fixups: &[u32], attrs: u32, loc: u32, tables: &LirTablesView<'_>,
     ) {
+        self.journal.events.push(Event::Op {
+            op, flags, data, extra: extra.len(), fixups: fixups.len(), attrs, loc,
+        });
+        self.journal.words.extend_from_slice(extra);
+        self.journal.words.extend_from_slice(fixups);
         self.tys.push(ty.0);
         if !self.eligible {
             return;
         }
-        // The prepared direct path does not carry a TLS symbol directory.
-        self.eligible = direct_op_eligible(val, op, ty, data, extra, &self.tys, tables, false, None);
-        if self.eligible {
+        self.eligible = direct_op_eligible(val, op, ty, data, extra, &self.tys, tables, false, Some(self.os));
+        if !self.eligible {
+            return;
+        }
+        self.verifier.push_op(val, op, flags, ty, data, extra, attrs, loc, tables);
+        if self.verifier.is_valid() {
             self.edges.extend(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
+            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
+                &mut self.direct, val, op, flags, ty, data, extra, fixups, attrs, loc, tables,
+            );
         }
     }
 
@@ -600,33 +695,27 @@ impl<'a> LirSink<Alloc<'a>> for PlanSink<'a> {
         self.tys.get(val.index()).copied().map_or(Ty::NONE, Ty)
     }
 
-    fn value_count(&self) -> u32 {
-        self.tys.len() as u32
-    }
+    fn value_count(&self) -> u32 { self.tys.len() as u32 }
 
     fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
-        let view = tables.view();
-        if !self.eligible || self.kinds.is_empty() || places.contains(&NONE)
-            || !direct_tables_eligible(&view)
-            || has_cycle(places, &self.edges, self.alloc)
-        {
-            return Ok(None);
+        use blaze_lir::func::RefKind;
+        let admitted = self.eligible && !places.is_empty() && !places.contains(&NONE)
+            && direct_tables_eligible(&tables.view())
+            && !tables.refs.iter().any(|r| matches!(RefKind::from_word(r.kind), Some(RefKind::Static | RefKind::Tls)));
+        if admitted {
+            self.verifier.finish(&tables.view()).map_err(BuildError::Verify)?;
         }
-        let mut kinds = AVec::new_in(self.alloc);
-        kinds.resize(places.len(), BlockKind::Normal);
-        for (&place, &kind) in places.iter().zip(&self.kinds) {
-            kinds[place as usize] = kind;
+        if !admitted || has_cycle(places, &self.edges, self.alloc) {
+            return self.journal.materialize(&self.tys, tables, places).map(ColdSelection::Materialized);
         }
-        let mut directory = AVec::with_capacity_in(places.len(), self.alloc);
-        directory.extend_from_slice(places);
         let mut slots = AVec::with_capacity_in(tables.slots.len(), self.alloc);
         slots.extend_from_slice(&tables.slots);
-        Ok(Some(AirDirectPlan {
-            places: directory,
-            kinds,
+        let plan = AirDirectPlan {
+            blocks: places.len() as u32,
             slots,
-            insts: self.value_count(),
-        }))
+            insts: self.tys.len() as u32,
+        };
+        Ok(ColdSelection::Direct(plan, self.direct.finish_selection()))
     }
 }
 
@@ -747,15 +836,18 @@ fn has_cycle(places: &[u32], edges: &[(Block, Block)], alloc: Alloc<'_>) -> bool
     visited != places.len()
 }
 
-/// Discover generated references and cold selector eligibility through the
-/// Stage B producer before resolving names. Only types and CFG metadata survive
-/// individual instruction callbacks.
-pub fn plan_stage_a_cold_direct_isel<'a>(
+/// Drive verification, eligibility and direct selection from one producer invocation.
+pub fn select_stage_a_cold_direct_isel<'a>(
     body: &VerifiedAirBody<'_>,
     cx: &mut impl StageBLowerCx,
     opts: StageBOpts,
+    names: &'a dyn Names,
+    selection: DirectIselOpts<'a>,
     alloc: Alloc<'a>,
-) -> Result<Option<AirDirectPlan<'a>>, SinkBridgeError> {
+) -> Result<ColdSelection<'a>, SinkBridgeError> {
+    if selection.machine.arch != Arch::Arm64 {
+        return Err(SinkBridgeError::UnsupportedMachine(selection.machine));
+    }
     let view = body.view();
     if opts.ptr_bits != 64 || opts.conv != Conv::C || opts.coroutine_ty.is_some()
         || view.blocks.iter().any(|block| block.kind != crate::tys::BlockKind::Normal)
@@ -763,19 +855,36 @@ pub fn plan_stage_a_cold_direct_isel<'a>(
             StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
             | StmtKind::Suspend { .. } | StmtKind::Cancelled => true,
             StmtKind::CallPoly { callee, .. } => matches!(view.callees[callee.index()], Callee::Intrinsic { .. }),
-            _ => false,
+            StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_) | StmtKind::LoadPlace { .. } | StmtKind::StorePlace { .. }
+            | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. } | StmtKind::DropWith { .. }
+            | StmtKind::StorageLive(_) | StmtKind::StorageDead(_) | StmtKind::MakeClosure { .. }
+            | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume
+            | StmtKind::Unreachable | StmtKind::Assert { .. } | StmtKind::Assume(_)
+            | StmtKind::RefineCheck { .. } | StmtKind::SetDiscriminant { .. } | StmtKind::Terminate
+            | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_) | StmtKind::TailCall { .. } => false,
         })
     {
-        return Ok(None);
+        return crate::lower_stage_b::lower_stage_a_to_b_in(body, cx, opts, alloc)
+            .and_then(PlainLir::from_stage_b)
+            .map(ColdSelection::Materialized)
+            .map_err(SinkBridgeError::StageB);
     }
-    if cx.entry_abi(opts.conv).map_err(SinkBridgeError::StageB)?.variadic.is_some() {
-        return Ok(None);
-    }
-    let sink = PlanSink::new(alloc);
-    let (plan, stats) = lower_stage_a_to_sink_in(body, cx, opts, sink, alloc)
+    let sink = ColdAirSink::new(names, selection, alloc);
+    let (selected, stats) = lower_stage_a_to_sink_in(body, cx, opts, sink, alloc)
         .map_err(SinkBridgeError::StageB)?;
-    check_no_materialization(stats)?;
-    Ok(plan)
+    match selected {
+        ColdSelection::Direct(plan, out) => Ok(ColdSelection::Direct(plan, finish_stage_a_selection(out, stats)?)),
+        ColdSelection::Materialized(mut lir) => {
+            check_no_materialization(stats)?;
+            lir.stats = StageBStats {
+                verified_func_materializations: lir.stats.verified_func_materializations,
+                func_sink_op_block_allocs: lir.stats.func_sink_op_block_allocs,
+                ..stats
+            };
+            Ok(ColdSelection::Materialized(lir))
+        }
+    }
 }
 
 fn check_no_materialization(stats: StageBStats) -> Result<(), SinkBridgeError> {
@@ -786,137 +895,6 @@ fn check_no_materialization(stats: StageBStats) -> Result<(), SinkBridgeError> {
         });
     }
     Ok(())
-}
-
-/// Verify the producer's stream and present the same layout-order block IDs
-/// that the selector sees when handed a finished LIR function.
-struct ColdAirSink<'p, 'a> {
-    plan: &'p AirDirectPlan<'p>,
-    verifier: blaze_lir::StreamVerifier<Alloc<'a>>,
-    direct: DirectFastIselSink<'a>,
-    words: AVec<'a, u32>,
-    next_block: u32,
-    next_slot: u32,
-    changed: bool,
-}
-
-impl<'a> Sink<Alloc<'a>> for ColdAirSink<'_, 'a> {
-    type State = Self;
-}
-
-impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'_, 'a> {
-    type Out = Result<DirectIselOut<'a>, DirectIselError>;
-
-    fn create_block(&mut self, kind: BlockKind) -> Block {
-        let block = self.verifier.create_block(kind);
-        self.changed |= self.plan.places.get(block.index())
-            .and_then(|&layout| self.plan.kinds.get(layout as usize)) != Some(&kind);
-        block
-    }
-
-    fn begin_block(&mut self, _: Block) {
-        self.changed = true;
-    }
-
-    fn begin_block_with_tables(&mut self, block: Block, tables: &LirTablesView<'_>) {
-        let ordinal = self.next_block;
-        self.next_block += 1;
-        self.changed |= self.plan.places.get(block.index()) != Some(&ordinal);
-        self.verifier.begin_block(block, tables);
-        if !self.changed && self.verifier.is_valid() {
-            <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::begin_block_with_tables(
-                &mut self.direct, Block(ordinal), tables,
-            );
-        }
-    }
-
-    fn push_slot(&mut self, rec: SlotRec) -> SlotId {
-        let id = SlotId(self.next_slot);
-        self.next_slot += 1;
-        self.changed |= self.plan.slots.get(id.index()) != Some(&rec);
-        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_slot(&mut self.direct, rec);
-        id
-    }
-
-    fn push_op(&mut self, _: Value, _: Op, _: Flags, _: Ty, _: u32, _: &[u32], _: u32, _: u32) {
-        self.changed = true;
-    }
-
-    fn push_op_with_tables(
-        &mut self, val: Value, op: Op, flags: Flags, ty: Ty, data: u32, extra: &[u32],
-        fixups: &[u32], attrs: u32, loc: u32, tables: &LirTablesView<'_>,
-    ) {
-        self.verifier.push_op(val, op, flags, ty, data, extra, attrs, loc, tables);
-        if self.changed || !self.verifier.is_valid() {
-            return;
-        }
-        let operands = if fixups.is_empty() {
-            extra
-        } else {
-            self.words.clear();
-            self.words.extend_from_slice(extra);
-            for &i in fixups {
-                let target = &mut self.words[i as usize];
-                *target = self.plan.places[*target as usize];
-            }
-            self.words.as_slice()
-        };
-        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
-            &mut self.direct, val, op, flags, ty, data, operands, &[], attrs, loc, tables,
-        );
-    }
-
-    fn value_ty(&self, val: Value) -> Ty {
-        self.verifier.value_ty(val)
-    }
-
-    fn value_count(&self) -> u32 {
-        self.verifier.value_count()
-    }
-
-    fn finish(self, tables: LirTables<Alloc<'a>>, places: &[u32]) -> Result<Self::Out, BuildError> {
-        if self.changed || places != self.plan.places.as_slice()
-            || self.value_count() != self.plan.insts || self.next_slot as usize != self.plan.slots.len()
-        {
-            return Err(BuildError::Operand { op: Op::Param, rule: "a different Stage B layout than planned" });
-        }
-        self.verifier.finish(&tables.view()).map_err(BuildError::Verify)?;
-        Ok(self.direct.finish_selection())
-    }
-}
-
-/// Select directly from Stage A after the plan's reference directory has been resolved.
-pub fn select_stage_a_cold_direct_isel<'a>(
-    body: &VerifiedAirBody<'_>,
-    cx: &mut impl StageBLowerCx,
-    lower: StageBOpts,
-    plan: &AirDirectPlan<'_>,
-    names: &'a dyn Names,
-    opts: DirectIselOpts<'a>,
-    alloc: Alloc<'a>,
-) -> Result<DirectIselOut<'a>, SinkBridgeError> {
-    if opts.machine.arch != Arch::Arm64 {
-        return Err(SinkBridgeError::UnsupportedMachine(opts.machine));
-    }
-    if lower.ptr_bits != 64 {
-        return Err(SinkBridgeError::PointerWidth(lower.ptr_bits));
-    }
-    let mut direct = DirectFastIselSink::new(names, opts, alloc);
-    for &kind in &plan.kinds {
-        <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut direct, kind);
-    }
-    let sink = ColdAirSink {
-        plan,
-        verifier: blaze_lir::StreamVerifier::new(alloc),
-        direct,
-        words: AVec::new_in(alloc),
-        next_block: 0,
-        next_slot: 0,
-        changed: false,
-    };
-    let (selected, stats) = lower_stage_a_to_sink_in(body, cx, lower, sink, alloc)
-        .map_err(SinkBridgeError::StageB)?;
-    finish_stage_a_selection(selected, stats)
 }
 
 fn finish_stage_a_selection(
@@ -1179,9 +1157,17 @@ mod tests {
         }
     }
 
-    struct ScalarFacts;
+    #[derive(Default)]
+    struct ScalarFacts {
+        visits: core::cell::Cell<u32>,
+    }
 
     impl StageBLowerCx for ScalarFacts {
+        fn entry_attrs(&self) -> blaze_lir::func::FnAttrs {
+            self.visits.set(self.visits.get() + 1);
+            blaze_lir::func::FnAttrs::default()
+        }
+
         fn layout_of(
             &mut self,
             ty: PortableId,
@@ -1283,7 +1269,47 @@ mod tests {
     const LOWER: StageBOpts = StageBOpts { ptr_bits: 64, conv: Conv::C, coroutine_ty: None };
 
     #[test]
-    fn cold_plan_rejects_unsupported_vector_memory_and_conversions() {
+    fn forward_branch_fixups_match_layout_order_selection() {
+        fn branch<'a, S: Sink<Alloc<'a>>>(builder: &mut Builder<Alloc<'a>, S>) {
+            let word = [Param::of(Ty::I64)];
+            let sig = builder.sig(Conv::C, Variadic::No, &word, &word);
+            builder.set_signature(sig);
+            let entry = builder.create_block(BlockKind::Normal);
+            let zero = builder.create_block(BlockKind::Normal);
+            let nonzero = builder.create_block(BlockKind::Normal);
+            builder.begin(entry);
+            let input = builder.param(Ty::I64);
+            let constant = builder.iconst(Ty::I64, 0);
+            let cond = builder.icmp(blaze_lir::IntCond::Eq, input, constant);
+            builder.br(Flags::NONE, cond, (zero, &[]), (nonzero, &[]));
+            builder.begin(nonzero);
+            let yes = builder.iconst(Ty::I64, 7);
+            builder.ret(&[yes]);
+            builder.begin(zero);
+            let no = builder.iconst(Ty::I64, 11);
+            builder.ret(&[no]);
+        }
+
+        let alloc = heap().alloc();
+        let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
+        let mut direct = Builder::with_sink(64, alloc, ColdAirSink::new(&FixtureNames, opts, alloc));
+        branch(&mut direct);
+        let ColdSelection::Direct(plan, selected) = direct.finish_sink().expect("verify branches") else {
+            panic!("expected eligible branches");
+        };
+        let selected = selected.expect("select symbolic edges");
+        let mut control = Builder::new_in(64, alloc);
+        branch(&mut control);
+        let verified = control.finish_verified().expect("materialize branches");
+        let control = select_stage_b_cold_direct_isel(&verified.verified(), &FixtureNames, opts, alloc)
+            .expect("select layout-order edges");
+        assert_eq!(plan.blocks(), 3);
+        assert_eq!(selected.emitted.code.as_slice(), control.emitted.code.as_slice());
+        assert_eq!(selected.emitted.relocs.as_slice(), control.emitted.relocs.as_slice());
+    }
+
+    #[test]
+    fn cold_sink_rejects_unsupported_vector_memory_and_conversions() {
         use blaze_lir::builder::MemAttrs;
         use blaze_lir::ty::Scalar;
 
@@ -1291,19 +1317,23 @@ mod tests {
         let lanes = Ty::vector(Scalar::I16, 8).unwrap();
         let narrow = Ty::vector(Scalar::I8, 8).unwrap();
         let wide = Ty::vector(Scalar::I32, 8).unwrap();
+        #[derive(Clone, Copy, Debug)]
+        enum Case { Load, Store, Convert(Op) }
+
         for (op, ty, eligible) in [
-            (Op::Load, narrow, false),
-            (Op::Load, lanes, true),
-            (Op::Store, lanes, true),
-            (Op::Store, Ty::vector(Scalar::I1, 8).unwrap(), false),
-            (Op::Sext, wide, false),
-            (Op::Zext, wide, false),
-            (Op::Trunc, narrow, false),
-            (Op::Sext, Ty::I128, true),
-            (Op::Zext, Ty::I128, true),
-            (Op::Trunc, Ty::I1, true),
+            (Case::Load, narrow, false),
+            (Case::Load, lanes, true),
+            (Case::Store, lanes, true),
+            (Case::Store, Ty::vector(Scalar::I1, 8).unwrap(), false),
+            (Case::Convert(Op::Sext), wide, false),
+            (Case::Convert(Op::Zext), wide, false),
+            (Case::Convert(Op::Trunc), narrow, false),
+            (Case::Convert(Op::Sext), Ty::I128, true),
+            (Case::Convert(Op::Zext), Ty::I128, true),
+            (Case::Convert(Op::Trunc), Ty::I1, true),
         ] {
-            let mut builder = Builder::with_sink(64, alloc, PlanSink::new(alloc));
+            let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
+            let mut builder = Builder::with_sink(64, alloc, ColdAirSink::new(&FixtureNames, opts, alloc));
             let signature = builder.sig(Conv::C, Variadic::No, &[], &[]);
             builder.set_signature(signature);
             let block = builder.create_block(BlockKind::Normal);
@@ -1312,15 +1342,15 @@ mod tests {
             let ptr = builder.slot_addr(slot);
             let attrs = MemAttrs::default();
             match op {
-                Op::Load => { builder.load(ty, Flags::NONE, ptr, 0, attrs); }
-                Op::Store => {
+                Case::Load => { builder.load(ty, Flags::NONE, ptr, 0, attrs); }
+                Case::Store => {
                     let value = builder.vconst(lanes, &[0; 4]);
                     let value = if ty == lanes { value } else {
                         builder.icmp(blaze_lir::IntCond::Eq, value, value)
                     };
                     builder.store(Flags::NONE, value, ptr, 0, attrs);
                 }
-                _ => {
+                Case::Convert(op) => {
                     let value = if ty.is_vector() {
                         builder.vconst(lanes, &[0; 4])
                     } else {
@@ -1330,7 +1360,7 @@ mod tests {
                 }
             }
             builder.ret(&[]);
-            assert_eq!(builder.finish_sink().unwrap().is_some(), eligible, "{op:?} {ty:?}");
+            assert_eq!(matches!(builder.finish_sink().unwrap(), ColdSelection::Direct(..)), eligible, "{op:?} {ty:?}");
         }
     }
 
@@ -1338,9 +1368,40 @@ mod tests {
         let body = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
         let checked = body.verify().expect("verify rich XOR fixture");
         with alloc = alloc {
-            lower_stage_a_to_b(&checked, &mut ScalarFacts, LOWER)
+            lower_stage_a_to_b(&checked, &mut ScalarFacts::default(), LOWER)
                 .expect("lower rich XOR fixture")
         }
+    }
+
+    #[test]
+    fn rejected_loop_materializes_from_one_producer_visit() {
+        let alloc = heap().alloc();
+        let air = with alloc = alloc {
+            let mut builder = rich_body(alloc).into_builder();
+            let again = StmtKind::Goto(crate::tys::Block(1));
+            builder.statements[3].kind = again;
+            builder.statements.push(Statement { kind: again, span: Span::default() });
+            builder.blocks.push(BlockDecl {
+                stmts: Range { start: 4, end: 5 },
+                kind: AirBlockKind::Normal,
+            });
+            builder.finish()
+        };
+        let air = LinearGuard::new(air, |body: AirBody| body.drop_with(alloc));
+        let body = air.verify().expect("verify loop");
+        let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
+        let mut facts = ScalarFacts::default();
+        let ColdSelection::Materialized(lir) = select_stage_a_cold_direct_isel(
+            &body, &mut facts, LOWER, &FixtureNames, opts, alloc,
+        ).expect("lower loop") else { panic!("cyclic body reached direct emission"); };
+        assert_eq!(facts.visits.get(), 1);
+        assert_eq!(lir.stats().verified_func_materializations, 1);
+        assert!(lir.stats().func_sink_op_block_allocs > 0);
+        assert!(blaze_lir::summary::FnSummary::compute(lir.verified().view(), &alloc).has_loops);
+        let control = crate::lower_stage_b::lower_stage_a_to_b_in(
+            &body, &mut ScalarFacts::default(), LOWER, alloc,
+        ).expect("lower loop directly to LIR");
+        assert_eq!(lir.verified().view(), control.view());
     }
 
     #[test]
@@ -1348,13 +1409,14 @@ mod tests {
         let alloc = heap().alloc();
         let air = LinearGuard::new(rich_body(alloc), |body: AirBody| body.drop_with(alloc));
         let body = air.verify().expect("verify rich XOR fixture");
-        let plan = plan_stage_a_cold_direct_isel(&body, &mut ScalarFacts, LOWER, alloc)
-            .expect("plan rich XOR fixture").expect("eligible");
         let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
-        let streamed = select_stage_a_cold_direct_isel(&body, &mut ScalarFacts, LOWER, &plan, &FixtureNames, opts, alloc)
-            .expect("stream rich XOR fixture");
+        let mut facts = ScalarFacts::default();
+        let ColdSelection::Direct(plan, streamed) = select_stage_a_cold_direct_isel(
+            &body, &mut facts, LOWER, &FixtureNames, opts, alloc,
+        ).expect("stream rich XOR fixture") else { panic!("expected eligible XOR"); };
+        assert_eq!(facts.visits.get(), 1);
         let materialized = with alloc = alloc {
-            lower_stage_a_to_b(&body, &mut ScalarFacts, LOWER).expect("materialize control")
+            lower_stage_a_to_b(&body, &mut ScalarFacts::default(), LOWER).expect("materialize control")
         };
         let replayed = select_stage_b_cold_direct_isel(&materialized, &FixtureNames, opts, alloc)
             .expect("select materialized control");

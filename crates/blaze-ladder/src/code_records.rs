@@ -27,7 +27,7 @@
 //! 6. the builder's SETTINGS that change code ([`Settings`]: overflow checks, debug
 //!    assertions, the panic strategy);
 //! 7. the TOOLCHAIN's identity (`blaze_toolchain::ToolchainId`);
-//! 8. the FORM's version ([`ENTRY_FORM`] and blaze-code's `MAGIC`).
+//! 8. the legalization version and record form ([`ENTRY_FORM`] and blaze-code's `MAGIC`).
 //!
 //! Then the code builder's identity (D105 `ProducerId<CodeBuilder>`) and the program
 //! package's edition ([`Builder`]).
@@ -328,6 +328,7 @@ fn hash_builder(h: &mut Hasher, builder: &Builder, plant: KeyPlant) {
         };
         h.part(&[builder.edition.syntax as u8, blaze]);
     }
+    blaze_lir::legalize::hash_version(h);
     h.part(&ENTRY_FORM.to_le_bytes());
     h.part(&MAGIC);
 }
@@ -954,10 +955,9 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
 ) -> Result<(AVec<'a, u8>, DirectIselAttempt), CodeRecordError> {
     // The entry key records the target ISA and LSE setting. Use the same baseline
     // on every host that can build this entry.
-    let machine = target_machine(isa, false);
+    let opts = portable_selection(isa);
     let (mut record, insts, called, attempt) = match body {
         CodeBody::PreparedAir(air) => {
-            let opts = DirectIselOpts::new(machine, CallMode::GotSlot);
             let selected = air.select(names, opts, alloc).map_err(|error| match error {
                 blaze_build::BuildError::AirSink(why) => sink_error(why),
                 error => CodeRecordError::AirBuild(error),
@@ -966,8 +966,9 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
             (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::AirStreamHit)
         }
         CodeBody::Lir(func) => {
+            let machine = opts.machine;
             let selected = try_emit_direct_fast_isel_a64(
-                func, names, traps, machine, CallMode::GotSlot, None, false, &[], false, alloc,
+                func, names, traps, machine, opts.call_mode, None, false, &[], false, alloc,
             )?;
             if let Some((record, insts, _)) = selected {
                 (record, insts, blaze_emit::Called::NONE, DirectIselAttempt::Hit)
@@ -1043,41 +1044,30 @@ pub(crate) fn make_body_entry_with_vtables<'a, 'd>(
     Ok((out, attempt))
 }
 
-/// Target [`Machine`] for export, including the host's optional macOS ARM64 features.
-pub fn export_machine(isa: Isa) -> Machine {
-    target_machine(isa, true)
+/// AIR preparation and cached record emission must agree on the target and call ABI.
+pub(crate) fn portable_selection(isa: Isa) -> DirectIselOpts<'static> {
+    DirectIselOpts::new(blaze_emit::opt::portable_machine(isa), CallMode::GotSlot)
 }
 
-fn target_machine(isa: Isa, probe_host_extensions: bool) -> Machine {
-    let os = match isa.os {
-        Os::MacOs => blaze_tier::Os::MacOs,
-        Os::Linux => blaze_tier::Os::Linux,
-    };
-    let mut features = match isa.arch {
-        Arch::Arm64 => if isa.lse { Machine::LSE } else { 0 },
-        Arch::X86_64 => Machine::X64_LEVEL,
-        _ => 0,
-    };
-    let macos_arm64 = isa.os == Os::MacOs && isa.arch == Arch::Arm64;
-    if macos_arm64 {
-        features |= Machine::DOTPROD | Machine::CRC32 | Machine::SHA2;
-    }
-    if macos_arm64 && probe_host_extensions {
+/// Target [`Machine`] for export, including the host's optional macOS ARM64 features.
+pub fn export_machine(isa: Isa) -> Machine {
+    let mut machine = blaze_emit::opt::portable_machine(isa);
+    if isa.os == Os::MacOs && isa.arch == Arch::Arm64 {
         let (sme, sme2, cssc, sha3) = blaze_sys::host::macos_arm64_optional_features();
         if sme {
-            features |= Machine::SME;
+            machine.features |= Machine::SME;
         }
         if sme2 {
-            features |= Machine::SME2;
+            machine.features |= Machine::SME2;
         }
         if cssc {
-            features |= Machine::CSSC;
+            machine.features |= Machine::CSSC;
         }
         if sha3 {
-            features |= Machine::SHA3;
+            machine.features |= Machine::SHA3;
         }
     }
-    Machine { arch: isa.arch, os, features }
+    machine
 }
 
 /// Emits a sealed canonical `CodeRecord` for `func` targeting explicit host `machine` features

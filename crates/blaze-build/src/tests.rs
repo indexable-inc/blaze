@@ -1402,7 +1402,7 @@ fn union_widen_lowers_and_remaps_tags_via_air_interp() {
 }
 
 #[test]
-fn cold_air_preplans_generated_references_and_streams_the_same_record() {
+fn cold_air_binds_generated_references_and_streams_the_same_record() {
     use blaze_air::sink_bridge::{DirectIselOpts, select_stage_b_cold_direct_isel};
     use blaze_emit::opt::CallMode;
     use blaze_tier::record::{encode, seal};
@@ -1459,21 +1459,22 @@ fn cold_air_preplans_generated_references_and_streams_the_same_record() {
             .expect("typed source lowers to AIR")
     };
 
-    let air = lower(&mut subst);
-    let crate::ColdAirStageB::Direct(prepared) =
-        crate::prepare_air_stage_b_cold(air, &mut subst, &adts, alloc).expect("prepare cold AIR")
-    else {
-        panic!("forward-only scalar calls must be cold-stream eligible");
-    };
-    assert_eq!(prepared.refs().len(), 2);
-    assert!(prepared.refs().iter().any(|reference| reference.item == PANIC_CONST));
-    assert!(prepared.refs().iter().any(|reference| reference.item == DROP_IN_PLACE));
-
-    let names = Resolved(prepared.refs());
     let opts = DirectIselOpts::new(
         Machine { arch: Arch::Arm64, os: Os::MacOs, features: 0 },
         CallMode::GotSlot,
     );
+    let air = lower(&mut subst);
+    let crate::ColdAirStageB::Direct(prepared) =
+        crate::prepare_air_stage_b_cold(air, opts, &mut subst, &adts, alloc).expect("prepare cold AIR")
+    else {
+        panic!("forward-only scalar calls must be cold-stream eligible");
+    };
+    assert_eq!(prepared.refs().len(), 2);
+    assert!(prepared.select(&Resolved(&[]), opts, alloc).is_err());
+    assert!(prepared.refs().iter().any(|reference| reference.item == PANIC_CONST));
+    assert!(prepared.refs().iter().any(|reference| reference.item == DROP_IN_PLACE));
+
+    let names = Resolved(prepared.refs());
     let streamed = prepared.select(&names, opts, alloc).expect("select prepared AIR");
     let materialized_air = guard(lower(&mut subst), alloc);
     let stage = crate::build_air_stage_b(&materialized_air.0, &mut subst, &adts, None, alloc, alloc)
@@ -1493,6 +1494,10 @@ fn cold_air_preplans_generated_references_and_streams_the_same_record() {
         stage_stats.func_sink_op_block_allocs,
     ));
     assert_eq!(streamed.stats.lir_op_allocs, 0);
+    assert_eq!(streamed.stats.lir_ops_streamed, prepared.plan().insts());
+    assert_eq!(streamed.stats.slot_fixups_patched, replayed.stats.slot_fixups_patched);
+    assert_eq!(streamed.emitted.targets.as_slice(), replayed.emitted.targets.as_slice());
+    assert_eq!(streamed.emitted.relocs.as_slice(), replayed.emitted.relocs.as_slice());
     assert_eq!(streamed.emitted.code.as_slice(), replayed.emitted.code.as_slice());
     let mut direct_bytes = blaze_own::Vec::new_in(alloc);
     let mut replayed_bytes = blaze_own::Vec::new_in(alloc);

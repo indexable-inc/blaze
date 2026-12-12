@@ -1545,14 +1545,14 @@ const WARM_TOOLCHAIN_CMD: CommandSpec<'static> = CommandSpec {
 
 const SYSROOT_PACK_CMD: CommandSpec<'static> = CommandSpec {
     name: "pack",
-    about: "Pack pinned std/bstd sysroot store records into a deterministic BZSB01 bundle",
+    about: "Pack pinned std/bstd sysroot store records into a deterministic BZEX01 bundle",
     usage_args: "--out <PATH> [--target <TRIPLE>] [--cfg <NAME>]",
     opts: &[
         OptSpec {
             long: "out",
             short: Some('o'),
             value_name: "PATH",
-            help: "Destination `.bzsb01` bundle file path",
+            help: "Destination `.bzex01` bundle file path",
             value_hint: ValueHint::FilePath,
             ..
         },
@@ -1577,7 +1577,7 @@ const SYSROOT_PACK_CMD: CommandSpec<'static> = CommandSpec {
 
 const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
     name: "fetch",
-    about: "Stream, verify, and atomically install a BZSB01 sysroot bundle into ~/.blaze/store",
+    about: "Stream, verify, and atomically install a BZEX01 sysroot bundle into ~/.blaze/store",
     usage_args: "[--url <URL> | --file <PATH>] [--target <TRIPLE>] [--cfg <NAME>] [--digest <BLAKE3_HEX>] [--sha256 <SHA256_HEX>] [--quiet]",
     flags: &[FlagSpec {
         long: "quiet",
@@ -1589,14 +1589,14 @@ const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
         OptSpec {
             long: "url",
             value_name: "URL",
-            help: "HTTPS URL of a `.bzsb01` sysroot bundle (defaults to public R2 release URL)",
+            help: "HTTPS URL of a `.bzex01` sysroot bundle (defaults to public R2 release URL)",
             value_hint: ValueHint::Url,
             ..
         },
         OptSpec {
             long: "file",
             value_name: "PATH",
-            help: "Local `.bzsb01` sysroot bundle file to stream-verify and install",
+            help: "Local `.bzex01` sysroot bundle file to stream-verify and install",
             value_hint: ValueHint::FilePath,
             ..
         },
@@ -1617,13 +1617,13 @@ const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
         OptSpec {
             long: "digest",
             value_name: "HEX",
-            help: "Expected 64-hex BZSB01 bundle BLAKE3 digest (verified before allocating)",
+            help: "Expected 64-hex BZEX01 bundle BLAKE3 digest (verified before allocating)",
             ..
         },
         OptSpec {
             long: "sha256",
             value_name: "HEX",
-            help: "Expected 64-hex SHA-256 digest of the `.bzsb01` wire stream (verified before committing)",
+            help: "Expected 64-hex SHA-256 digest of the `.bzex01` wire stream (verified before committing)",
             ..
         },
     ],
@@ -1633,7 +1633,7 @@ const SYSROOT_FETCH_CMD: CommandSpec<'static> = CommandSpec {
 
 const SYSROOT_CMD: CommandSpec<'static> = CommandSpec {
     name: "sysroot",
-    about: "Pack or stream-fetch pre-indexed BZSB01 std/bstd sysroot bundles",
+    about: "Pack or stream-fetch pre-indexed BZEX01 std/bstd sysroot bundles",
     usage_args: "<pack|fetch> [options]",
     subcommands: &[
         SubcommandSpec { name: "pack", about: SYSROOT_PACK_CMD.about, spec: &SYSROOT_PACK_CMD, .. },
@@ -1641,9 +1641,9 @@ const SYSROOT_CMD: CommandSpec<'static> = CommandSpec {
     ],
     examples: &[
         "blaze sysroot fetch",
-        "blaze sysroot fetch --url https://blaze-releases.ix.dev/sysroot/<pin>/sysroot-aarch64-apple-darwin.bzsb01",
-        "blaze sysroot fetch --file ./sysroot-aarch64-apple-darwin.bzsb01",
-        "blaze sysroot pack --out ./sysroot-aarch64-apple-darwin.bzsb01",
+        "blaze sysroot fetch --url https://blaze-releases.ix.dev/sysroot/<pin>/sysroot-aarch64-apple-darwin.bzex01",
+        "blaze sysroot fetch --file ./sysroot-aarch64-apple-darwin.bzex01",
+        "blaze sysroot pack --out ./sysroot-aarch64-apple-darwin.bzex01",
     ],
     accepts_passthrough: false,
     ..
@@ -3143,7 +3143,7 @@ mod tests {
             &BLAZE_APP,
             &[
                 "install", "tools", "--name", "tool", "--bin", "helper", "--package", "tools",
-                "--url", "https://example.com/tool.bzsb01", "--pin", "--dir", "./workspace",
+                "--url", "https://example.com/tool.bzex01", "--pin", "--dir", "./workspace",
                 "--target", "aarch64-apple-darwin", "--quiet", "--json",
             ],
             alloc,
@@ -3156,7 +3156,7 @@ mod tests {
             ("name", "tool"),
             ("bin", "helper"),
             ("package", "tools"),
-            ("url", "https://example.com/tool.bzsb01"),
+            ("url", "https://example.com/tool.bzex01"),
             ("dir", "./workspace"),
             ("target", "aarch64-apple-darwin"),
         ] {

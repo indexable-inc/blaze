@@ -21,7 +21,7 @@ The input is one JSON object:
     command   archive  verify library/DIGEST and write <out>/library-<digest>.tar.xz, printing
                        `digest=<digest>` and `archive=<path>`
               sums     hash every `blaze-*.gz`, `blaze-launcher-*.gz`, `blaze-fact-shim-*.gz`,
-                       `sysroot-*.bzsb01` (and historical `blaze-*.tar.{gz,xz}`) in <dir>,
+                       `sysroot-*.bzex01` (and historical `blaze-*.tar.{gz,xz}`) in <dir>,
                        merging uncompressed binary `.sha256` sidecars into <dir>/SHA256SUMS
                        and writing <dir>/B3SUMS in sorted filename order
               check    verify library/DIGEST matches the BLAKE3 tree digest of library/
@@ -363,7 +363,7 @@ fn spawn_xz_writer(part_path: &Path) -> Result<std::process::Child, String> {
 }
 
 fn is_release_hash_asset(name: &str) -> bool {
-    if name.starts_with("sysroot-") && name.ends_with(".bzsb01") {
+    if name.starts_with("sysroot-") && name.ends_with(".bzex01") {
         return true;
     }
     let is_bin = name.starts_with("blaze-")
@@ -376,7 +376,7 @@ fn is_uncompressed_bin_sha256(name: &str) -> bool {
     let Some(stem) = name.strip_suffix(".sha256") else {
         return false;
     };
-    if stem.ends_with(".gz") || stem.ends_with(".tar.xz") || stem.ends_with(".bzsb01") {
+    if stem.ends_with(".gz") || stem.ends_with(".tar.xz") || stem.ends_with(".bzex01") {
         return false;
     }
     stem.starts_with("blaze-")
@@ -384,7 +384,7 @@ fn is_uncompressed_bin_sha256(name: &str) -> bool {
         || stem.starts_with("blaze-fact-shim-")
 }
 
-/// Hash every release `.gz` binary, `.bzsb01` sysroot bundle (and historical `.tar.{gz,xz}`
+/// Hash every release `.gz` binary, `.bzex01` sysroot bundle (and historical `.tar.{gz,xz}`
 /// archive) in `dir`, writing `SHA256SUMS` (including uncompressed binary digests from
 /// `<bin>.sha256` sidecars for streaming `curl | gzip -dc` verification) and `B3SUMS`.
 fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
@@ -417,7 +417,7 @@ fn write_sums(dir: &Path) -> Result<(PathBuf, PathBuf, usize), String> {
     }
     assets.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     if assets.is_empty() {
-        return Err(format!("{}: no release assets (*.gz, *.bzsb01, *.tar.xz) found to hash", dir.display()));
+        return Err(format!("{}: no release assets (*.gz, *.bzex01, *.tar.xz) found to hash", dir.display()));
     }
 
     let mut b3_lines = String::new();
@@ -561,7 +561,7 @@ fn verify_selftest() -> Result<(), String> {
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z\n",
     )
     .map_err(|e| e.to_string())?;
-    fs::write(sums_dir.join("sysroot-v0.1-a.bzsb01"), b"").map_err(|e| e.to_string())?;
+    fs::write(sums_dir.join("sysroot-v0.1-a.bzex01"), b"").map_err(|e| e.to_string())?;
     fs::write(sums_dir.join("library-0000.tar.xz"), b"ignored").map_err(|e| e.to_string())?;
     let (sha_path, b3_path, count) = write_sums(&sums_dir)?;
     if count != 2 {
@@ -570,11 +570,11 @@ fn verify_selftest() -> Result<(), String> {
     let want_sha = concat!(
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z\n",
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  blaze-v0.1-z.gz\n",
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sysroot-v0.1-a.bzsb01\n",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  sysroot-v0.1-a.bzex01\n",
     );
     let want_b3 = concat!(
         "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85  blaze-v0.1-z.gz\n",
-        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262  sysroot-v0.1-a.bzsb01\n",
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262  sysroot-v0.1-a.bzex01\n",
     );
     let got_sha = fs::read_to_string(&sha_path).map_err(|e| e.to_string())?;
     let got_b3 = fs::read_to_string(&b3_path).map_err(|e| e.to_string())?;

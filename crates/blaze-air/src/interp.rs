@@ -7,7 +7,7 @@ use core::ops::Range;
 use blaze_ids::b3;
 use blaze_lir::func::{DataId, RefId, RefKind, SigId};
 use blaze_lir::op::Target;
-use blaze_lir::ty::Form;
+use blaze_lir::ty::{Form, Scalar};
 use blaze_lir::{Block, Flags, Op, Ty, Value, View};
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith};
@@ -337,7 +337,7 @@ fn scalar(value: SimVal) -> Result<u128, EvalOutcome> {
         SimVal::Scalar(bits) => Ok(bits),
         SimVal::Uninit => Err(ub(UbKind::Uninitialized)),
         SimVal::Poison(kind) => Err(ub(kind)),
-        _ => Err(EvalOutcome::EvalFailed("expected scalar")),
+        SimVal::Ptr { .. } | SimVal::Vec { .. } => Err(EvalOutcome::EvalFailed("expected scalar")),
     }
 }
 
@@ -346,7 +346,7 @@ fn pointer(value: SimVal) -> Result<(u32, i64), EvalOutcome> {
         SimVal::Ptr { alloc, offset } => Ok((alloc, offset)),
         SimVal::Uninit => Err(ub(UbKind::Uninitialized)),
         SimVal::Poison(kind) => Err(ub(kind)),
-        _ => Err(EvalOutcome::EvalFailed("expected pointer")),
+        SimVal::Scalar(_) | SimVal::Vec { .. } => Err(EvalOutcome::EvalFailed("expected pointer")),
     }
 }
 
@@ -458,6 +458,78 @@ fn map_lanes(
     Ok(SimVal::Vec { bytes, init_mask: byte_mask((lanes * width as usize).div_ceil(8)), ty })
 }
 
+// Shared by execution and preflight so unsupported instructions cannot drift.
+macro_rules! unsupported_stage_b_ops {
+    () => {(
+        Op::Umulhi | Op::Smulhi | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+        | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Sqrt | Op::Floor | Op::Ceil
+        | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::TlsAddr | Op::AtomicLoad
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::ReduceFmin
+        | Op::ReduceFmax | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+        | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::FrameAddress | Op::ReturnAddress
+        | Op::StackPointer | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCallIndirect
+        | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample
+        | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore
+    )};
+}
+
+macro_rules! int_binary_ops {
+    () => {(
+        Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or
+        | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umin | Op::Umax | Op::Smin
+        | Op::Smax | Op::UaddSat | Op::UsubSat | Op::SaddSat | Op::SsubSat
+    )};
+}
+
+macro_rules! float_binary_ops {
+    () => {(
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign
+    )};
+}
+
+macro_rules! unary_ops {
+    () => {(
+        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fneg | Op::Fabs
+    )};
+}
+
+macro_rules! reduction_ops {
+    () => {(
+        Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+    )};
+}
+
+macro_rules! branch_ops {
+    () => {(
+        Op::Jump | Op::Br | Op::Switch
+    )};
+}
+
+macro_rules! direct_ops {
+    () => {(
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Freeze | Op::Assume | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::PtrAdd | Op::Load
+        | Op::Store | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
+        | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Icmp | Op::Fcmp | Op::Select | Op::Splat
+        | Op::Insert | Op::Extract | Op::Shuffle | Op::Swizzle | Op::Bitmask | Op::Call | Op::Project
+        | Op::Return | Op::Trap | Op::Unreachable | Op::Param | Op::TailCall
+    )};
+}
+
+macro_rules! memory_ops {
+    () => {(
+        Op::DataAddr | Op::PtrAddr | Op::Memcmp | Op::Memcpy | Op::Memmove | Op::Memset
+    )};
+}
+
+macro_rules! other_ops {
+    () => {(direct_ops!() | memory_ops!() | unsupported_stage_b_ops!())};
+}
+
 fn int_bin(
     op: Op, flags: Flags, a: u128, b: u128, width: u32, strict: bool,
 ) -> Result<u128, EvalOutcome> {
@@ -468,57 +540,63 @@ fn int_bin(
     let sb = sign_extend(b, width);
     let min = sign_extend(1 << (width - 1), width);
     let max = !min;
-    let result = match op {
-        Op::Add | Op::Sub | Op::Mul => {
-            let (unsigned, signed, wrapped) = match op {
-                Op::Add => (a.checked_add(b), sa.checked_add(sb), a.wrapping_add(b)),
-                Op::Sub => (a.checked_sub(b), sa.checked_sub(sb), a.wrapping_sub(b)),
-                _ => (a.checked_mul(b), sa.checked_mul(sb), a.wrapping_mul(b)),
-            };
-            let signed_overflow = !signed.is_some_and(|s| (min..=max).contains(&s));
-            let unsigned_overflow = !unsigned.is_some_and(|u| u <= mask);
-            if flags.contains(Flags::NSW) && signed_overflow {
-                return Err(ub(UbKind::SignedOverflow));
-            }
-            if flags.contains(Flags::NUW) && unsigned_overflow {
-                return Err(ub(UbKind::UnsignedOverflow));
-            }
-            if strict && (signed_overflow || unsigned_overflow) {
-                return Err(EvalOutcome::ArithTrap);
-            }
-            wrapped
+    let checked = |unsigned: Option<u128>, signed: Option<i128>, wrapped| {
+        let signed_overflow = !signed.is_some_and(|s| (min..=max).contains(&s));
+        let unsigned_overflow = !unsigned.is_some_and(|u| u <= mask);
+        if flags.contains(Flags::NSW) && signed_overflow {
+            return Err(ub(UbKind::SignedOverflow));
         }
-        Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem => {
-            if b == 0 {
-                return Err(if flags.contains(Flags::NONZERO) {
-                    ub(UbKind::ZeroViolation)
-                } else {
-                    EvalOutcome::ArithTrap
-                });
+        if flags.contains(Flags::NUW) && unsigned_overflow {
+            return Err(ub(UbKind::UnsignedOverflow));
+        }
+        if strict && (signed_overflow || unsigned_overflow) {
+            return Err(EvalOutcome::ArithTrap);
+        }
+        Ok(wrapped)
+    };
+    if matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) && b == 0 {
+        return Err(if flags.contains(Flags::NONZERO) {
+            ub(UbKind::ZeroViolation)
+        } else {
+            EvalOutcome::ArithTrap
+        });
+    }
+    let shift = || {
+        if flags.contains(Flags::IN_RANGE) && b >= u128::from(width) {
+            return Err(ub(UbKind::ShiftOutOfRange));
+        }
+        let n = (b % u128::from(width)) as u32;
+        if matches!(op, Op::Lshr | Op::Ashr)
+            && flags.contains(Flags::EXACT) && a & width_mask(n) != 0
+        {
+            return Err(ub(UbKind::InexactOp));
+        }
+        Ok(n)
+    };
+    let result = match op {
+        Op::Add => checked(a.checked_add(b), sa.checked_add(sb), a.wrapping_add(b))?,
+        Op::Sub => checked(a.checked_sub(b), sa.checked_sub(sb), a.wrapping_sub(b))?,
+        Op::Mul => checked(a.checked_mul(b), sa.checked_mul(sb), a.wrapping_mul(b))?,
+        Op::Urem => a % b,
+        Op::Srem => sa.wrapping_rem(sb) as u128,
+        Op::Udiv => {
+            if flags.contains(Flags::EXACT) && a % b != 0 {
+                return Err(ub(UbKind::InexactOp));
             }
-            if op == Op::Sdiv && sa == min && sb == -1 {
+            a / b
+        }
+        Op::Sdiv => {
+            if sa == min && sb == -1 {
                 return Err(if flags.contains(Flags::NSW) {
                     ub(UbKind::SignedOverflow)
                 } else {
                     EvalOutcome::ArithTrap
                 });
             }
-            match op {
-                Op::Urem => a % b,
-                Op::Srem => sa.wrapping_rem(sb) as u128,
-                Op::Udiv => {
-                    if flags.contains(Flags::EXACT) && a % b != 0 {
-                        return Err(ub(UbKind::InexactOp));
-                    }
-                    a / b
-                }
-                _ => {
-                    if flags.contains(Flags::EXACT) && sa % sb != 0 {
-                        return Err(ub(UbKind::InexactOp));
-                    }
-                    (sa / sb) as u128
-                }
+            if flags.contains(Flags::EXACT) && sa % sb != 0 {
+                return Err(ub(UbKind::InexactOp));
             }
+            (sa / sb) as u128
         }
         Op::And => a & b,
         Op::Or => {
@@ -528,35 +606,24 @@ fn int_bin(
             a | b
         }
         Op::Xor => a ^ b,
-        Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr => {
-            if matches!(op, Op::Shl | Op::Lshr | Op::Ashr)
-                && flags.contains(Flags::IN_RANGE) && b >= u128::from(width)
-            {
-                return Err(ub(UbKind::ShiftOutOfRange));
+        Op::Shl => {
+            let n = shift()?;
+            if flags.contains(Flags::NUW) && a >> (width - n - 1) > 1 {
+                return Err(ub(UbKind::UnsignedOverflow));
             }
+            let shifted = a << n;
+            if flags.contains(Flags::NSW) && sign_extend(shifted, width) >> n != sa {
+                return Err(ub(UbKind::SignedOverflow));
+            }
+            shifted
+        }
+        Op::Lshr => a >> shift()?,
+        Op::Ashr => (sa >> shift()?) as u128,
+        Op::Rotl | Op::Rotr => {
             let n = (b % u128::from(width)) as u32;
-            if matches!(op, Op::Lshr | Op::Ashr)
-                && flags.contains(Flags::EXACT) && a & width_mask(n) != 0
-            {
-                return Err(ub(UbKind::InexactOp));
-            }
-            match op {
-                Op::Shl => {
-                    if flags.contains(Flags::NUW) && a >> (width - n - 1) > 1 {
-                        return Err(ub(UbKind::UnsignedOverflow));
-                    }
-                    let shifted = a << n;
-                    if flags.contains(Flags::NSW) && sign_extend(shifted, width) >> n != sa {
-                        return Err(ub(UbKind::SignedOverflow));
-                    }
-                    shifted
-                }
-                Op::Lshr => a >> n,
-                Op::Ashr => (sa >> n) as u128,
-                _ if n == 0 => a,
-                Op::Rotl => (a << n) | (a >> (width - n)),
-                _ => (a >> n) | (a << (width - n)),
-            }
+            if n == 0 { a }
+            else if op == Op::Rotl { (a << n) | (a >> (width - n)) }
+            else { (a >> n) | (a << (width - n)) }
         }
         Op::Umin => a.min(b),
         Op::Umax => a.max(b),
@@ -566,7 +633,8 @@ fn int_bin(
         Op::UsubSat => a.saturating_sub(b),
         Op::SaddSat => sa.saturating_add(sb).clamp(min, max) as u128,
         Op::SsubSat => sa.saturating_sub(sb).clamp(min, max) as u128,
-        _ => return Err(EvalOutcome::EvalFailed("unsupported integer binary operation")),
+        float_binary_ops!() | unary_ops!() | reduction_ops!() | branch_ops!()
+        | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported integer binary operation")),
     };
     Ok(result & mask)
 }
@@ -604,27 +672,42 @@ fn int_unary(op: Op, flags: Flags, a: u128, width: u32, strict: bool) -> Result<
         Op::Bitrev => a.reverse_bits() >> (128 - width),
         Op::Fneg => a ^ (1 << (width - 1)),
         Op::Fabs => a & !(1 << (width - 1)),
-        _ => return Err(EvalOutcome::EvalFailed("unsupported unary operation")),
+        int_binary_ops!() | float_binary_ops!() | reduction_ops!() | branch_ops!()
+        | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported unary operation")),
     };
     Ok(result & mask)
 }
 
+#[derive(Clone, Copy)]
+enum Precision {
+    Single,
+    Double,
+}
+
+fn precision(ty: Ty) -> Result<Precision, EvalOutcome> {
+    match ty.elem() {
+        Scalar::F32 => Ok(Precision::Single),
+        Scalar::F64 => Ok(Precision::Double),
+        Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
+        | Scalar::I128 | Scalar::F16 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d
+        | Scalar::Sampler | Scalar::Tlas => Err(EvalOutcome::EvalFailed("unsupported floating-point width")),
+    }
+}
+
 fn float_value(ty: Ty, bits: u128) -> Result<f64, EvalOutcome> {
-    match ty {
-        Ty::F32 => Ok(f64::from(f32::from_bits(bits as u32))),
-        Ty::F64 => Ok(f64::from_bits(bits as u64)),
-        _ => Err(EvalOutcome::EvalFailed("unsupported floating-point width")),
+    match precision(ty)? {
+        Precision::Single => Ok(f64::from(f32::from_bits(bits as u32))),
+        Precision::Double => Ok(f64::from_bits(bits as u64)),
     }
 }
 
 fn int_to_float(op: Op, bits: u128, from_width: u32, to: Ty) -> Result<u128, EvalOutcome> {
     let raw = bits & width_mask(from_width);
-    match (op == Op::SitoFp, to) {
-        (true, Ty::F32) => Ok(u128::from((sign_extend(raw, from_width) as f32).to_bits())),
-        (true, Ty::F64) => Ok(u128::from((sign_extend(raw, from_width) as f64).to_bits())),
-        (false, Ty::F32) => Ok(u128::from((raw as f32).to_bits())),
-        (false, Ty::F64) => Ok(u128::from((raw as f64).to_bits())),
-        _ => Err(EvalOutcome::EvalFailed("unsupported integer-to-float conversion")),
+    match (op == Op::SitoFp, precision(to)?) {
+        (true, Precision::Single) => Ok(u128::from((sign_extend(raw, from_width) as f32).to_bits())),
+        (true, Precision::Double) => Ok(u128::from((sign_extend(raw, from_width) as f64).to_bits())),
+        (false, Precision::Single) => Ok(u128::from((raw as f32).to_bits())),
+        (false, Precision::Double) => Ok(u128::from((raw as f64).to_bits())),
     }
 }
 
@@ -668,15 +751,15 @@ fn float_bin(op: Op, ty: Ty, a: u128, b: u128) -> Result<u128, EvalOutcome> {
                 Op::Fmaximum if a == b => <$float>::from_bits(a.to_bits() & b.to_bits()),
                 Op::Fminimum => a.min(b),
                 Op::Fmaximum => a.max(b),
-                _ => return Err(EvalOutcome::EvalFailed("unsupported floating-point operation")),
+                int_binary_ops!() | unary_ops!() | reduction_ops!() | branch_ops!()
+                | other_ops!() => return Err(EvalOutcome::EvalFailed("unsupported floating-point operation")),
             };
             Ok(u128::from(result.to_bits()))
         }};
     }
-    match ty {
-        Ty::F32 => evaluate!(f32, u32),
-        Ty::F64 => evaluate!(f64, u64),
-        _ => Err(EvalOutcome::EvalFailed("unsupported floating-point width")),
+    match precision(ty)? {
+        Precision::Single => evaluate!(f32, u32),
+        Precision::Double => evaluate!(f64, u64),
     }
 }
 
@@ -865,7 +948,7 @@ fn initialized(value: SimVal, ptr_bits: u32) -> Result<SimVal, EvalOutcome> {
         {
             Err(ub(UbKind::Uninitialized))
         }
-        _ => Ok(value),
+        SimVal::Scalar(_) | SimVal::Ptr { .. } | SimVal::Vec { .. } => Ok(value),
     }
 }
 
@@ -887,7 +970,7 @@ fn freeze(value: SimVal, ty: Ty, ptr_bits: u32) -> Result<SimVal, EvalOutcome> {
                 ty,
             })
         }
-        _ => Ok(value),
+        SimVal::Scalar(_) | SimVal::Ptr { .. } => Ok(value),
     }
 }
 
@@ -933,6 +1016,54 @@ struct Interpreter<'m, C> {
     steps: u64,
     vec_ops: u64,
     volatile: b3::Hasher,
+}
+
+// Each operand of a verified body has an SSA definition, including block parameters.
+// Checking each definition once also covers source types of conversions and extracts.
+fn stage_b_value(ty: Ty, ptr_bits: u32) -> bool {
+    let numeric = ty.is_int() || (ty.is_float() && precision(ty).is_ok());
+    match ty.form() {
+        Form::Scalar => numeric || ty == Ty::PTR,
+        // Initialization is tracked per byte. Neighboring lanes must never share one.
+        Form::Vector => numeric && vector_shape(ty, ptr_bits).is_ok_and(|(_, width)| width >= 8),
+        Form::Scalable | Form::Compound => false,
+    }
+}
+
+/// Check every local shape before claiming that a closed program can run directly.
+pub fn supports_stage_b_body(view: View<'_>) -> bool {
+    let ptr_bits = view.head.ptr_bits;
+    let signature = |id| {
+        let sig = view.sig(id);
+        sig.rets.len() <= 2 && sig.params.iter().chain(sig.rets).all(|p| stage_b_value(Ty(p.ty), ptr_bits))
+    };
+    signature(SigId(view.head.sig)) && (0..view.len()).all(|i| {
+        let op = view.op(i);
+        if !supports_stage_b_op(op) || view.flags(i).contains(Flags::VOLATILE) {
+            return false;
+        }
+        if matches!(op, Op::Call | Op::TailCall) {
+            let mut operands = view.operands(i);
+            let _ = operands.reference();
+            // Verified variadic calls can supply extra arguments, but frame entry
+            // binds exactly one argument per declared parameter.
+            let id = operands.sig();
+            return operands.values().len() == view.sig(id).params.len() && signature(id);
+        }
+        let ty = view.ty(Value(i as u32));
+        ty.is_none() || stage_b_value(ty, ptr_bits)
+    })
+}
+
+/// Operations eligible for isolated direct execution of verified Stage B bodies.
+/// The caller must bound frame storage and resolve
+/// every direct call to a signature-compatible body in the same closed program.
+fn supports_stage_b_op(op: Op) -> bool {
+    match op {
+        direct_ops!() | int_binary_ops!() | float_binary_ops!() | unary_ops!()
+        | reduction_ops!() | branch_ops!() => true,
+        memory_ops!() | unsupported_stage_b_ops!() => false,
+    }
 }
 
 impl<C: CalleeProvider> Interpreter<'_, C> {
@@ -1087,7 +1218,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             }
                             match initialized(value, ptr_bits) {
                                 Err(error) if !load_only_frozen(view, inst) => return Err(error),
-                                _ => value,
+                                Ok(_) | Err(_) => value,
                             }
                         }
                     }
@@ -1141,24 +1272,19 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         }
                         SimVal::Uninit
                     }
-                    Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
-                    | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
-                    | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddSat | Op::UsubSat
-                    | Op::SaddSat | Op::SsubSat => {
+                    int_binary_ops!() => {
                         let a = vals[o.value().index()];
                         let b = vals[o.value().index()];
                         map_lanes(ty, ptr_bits, |i| {
                             int_bin(op, flags, lane(a, i, width)?, lane(b, i, width)?, width, self.config.strict_overflow_traps)
                         })?
                     }
-                    Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum
-                    | Op::Fminimum | Op::Fmaximum | Op::Fcopysign => {
+                    float_binary_ops!() => {
                         let a = vals[o.value().index()];
                         let b = vals[o.value().index()];
                         map_lanes(ty, ptr_bits, |i| float_bin(op, ty.lane(), lane(a, i, width)?, lane(b, i, width)?))?
                     }
-                    Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
-                    | Op::Fneg | Op::Fabs => {
+                    unary_ops!() => {
                         let a = vals[o.value().index()];
                         map_lanes(ty, ptr_bits, |i| int_unary(op, flags, lane(a, i, width)?, width, self.config.strict_overflow_traps))?
                     }
@@ -1177,10 +1303,9 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let from_width = from.bits(ptr_bits);
                         map_lanes(ty, ptr_bits, |i| {
                             let value = float_value(from, lane(vals[input.index()], i, from_width)?)?;
-                            match ty.lane() {
-                                Ty::F32 => Ok(u128::from((value as f32).to_bits())),
-                                Ty::F64 => Ok(u128::from(value.to_bits())),
-                                _ => Err(EvalOutcome::EvalFailed("unsupported floating-point conversion")),
+                            match precision(ty.lane())? {
+                                Precision::Single => Ok(u128::from((value as f32).to_bits())),
+                                Precision::Double => Ok(u128::from(value.to_bits())),
                             }
                         })?
                     }
@@ -1262,21 +1387,21 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         let vec = vals[o.value().index()];
                         let value = scalar(vals[o.value().index()])?;
                         let index = o.imm() as usize;
-                        let (lanes, w) = vector_shape(ty, ptr_bits)?;
+                        let (_, w) = vector_shape(ty, ptr_bits)?;
+                        if w < 8 {
+                            return Err(EvalOutcome::EvalFailed("sub-byte vector insert"));
+                        }
                         let (mut bytes, mut init_mask) = match vec {
                             SimVal::Uninit => ([0; 32], 0),
                             SimVal::Vec { bytes, init_mask, .. } => (bytes, init_mask),
                             SimVal::Poison(kind) => return Err(ub(kind)),
-                            _ => return Err(EvalOutcome::EvalFailed("insert requires a vector")),
+                            SimVal::Ptr { .. } | SimVal::Scalar(_) => {
+                                return Err(EvalOutcome::EvalFailed("insert requires a vector"));
+                            }
                         };
                         let start = index * w as usize;
-                        let end = start + w as usize;
                         write_bits(&mut bytes, start, w, value);
-                        for byte in start.div_ceil(8)..end.div_ceil(8) {
-                            if end >= ((byte + 1) * 8).min(lanes * w as usize) {
-                                init_mask |= 1 << byte;
-                            }
-                        }
+                        init_mask |= byte_mask(w as usize / 8) << (start / 8);
                         SimVal::Vec { bytes, init_mask, ty }
                     }
                     Op::Extract => {
@@ -1317,9 +1442,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         vector = true;
                         SimVal::Scalar(mask)
                     }
-                    Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-                    | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-                    | Op::ReduceFadd | Op::ReduceFmul => {
+                    reduction_ops!() => {
                         let float = matches!(op, Op::ReduceFadd | Op::ReduceFmul);
                         let start = if float { Some(scalar(vals[o.value().index()])?) } else { None };
                         let v = o.value();
@@ -1329,7 +1452,9 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                             Op::ReduceAnd => Op::And, Op::ReduceOr => Op::Or, Op::ReduceXor => Op::Xor,
                             Op::ReduceUmin => Op::Umin, Op::ReduceUmax => Op::Umax,
                             Op::ReduceSmin => Op::Smin, Op::ReduceSmax => Op::Smax,
-                            Op::ReduceFadd => Op::Fadd, _ => Op::Fmul,
+                            Op::ReduceFadd => Op::Fadd, Op::ReduceFmul => Op::Fmul,
+                            int_binary_ops!() | float_binary_ops!() | unary_ops!() | branch_ops!()
+                            | other_ops!() => unreachable!("reduction dispatch"),
                         };
                         let (mut sum, first) = match start {
                             Some(value) => (value, 0),
@@ -1384,7 +1509,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                         }
                         values[index]
                     }
-                    Op::Jump | Op::Br | Op::Switch => {
+                    branch_ops!() => {
                         let target = match op {
                             Op::Jump => o.target(),
                             Op::Br => {
@@ -1393,13 +1518,15 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                                 let no = o.target();
                                 if c != 0 { yes } else { no }
                             }
-                            _ => {
+                            Op::Switch => {
                                 let tag = o.value();
                                 let value = scalar(vals[tag.index()])?;
                                 let default = o.target();
                                 o.cases(tag).find_map(|(words, t)| (words_bits(words) == value).then_some(t))
                                     .unwrap_or(default)
                             }
+                            int_binary_ops!() | float_binary_ops!() | unary_ops!() | reduction_ops!()
+                            | other_ops!() => unreachable!("branch dispatch"),
                         };
                         block = take_edge(view, target, vals.as_mut_slice(), &mut scratch, alloc);
                         continue 'blocks;
@@ -1417,63 +1544,7 @@ impl<C: CalleeProvider> Interpreter<'_, C> {
                     }
                     Op::Trap => return Err(EvalOutcome::Trapped(o.imm())),
                     Op::Unreachable => return Err(ub(UbKind::Unreachable)),
-                    Op::Param
-                    | Op::Umulhi
-                    | Op::Smulhi
-                    | Op::UaddOverflow
-                    | Op::SaddOverflow
-                    | Op::UsubOverflow
-                    | Op::SsubOverflow
-                    | Op::UmulOverflow
-                    | Op::SmulOverflow
-                    | Op::Sqrt
-                    | Op::Floor
-                    | Op::Ceil
-                    | Op::Ftrunc
-                    | Op::Nearest
-                    | Op::Fround
-                    | Op::Fma
-                    | Op::Fmuladd
-                    | Op::Expose
-                    | Op::FromExposed
-                    | Op::PtrWithAddr
-                    | Op::FuncAddr
-                    | Op::TlsAddr
-                    | Op::AtomicLoad
-                    | Op::AtomicStore
-                    | Op::AtomicRmw
-                    | Op::Cmpxchg
-                    | Op::Fence
-                    | Op::ReduceFmin
-                    | Op::ReduceFmax
-                    | Op::MaskedLoad
-                    | Op::MaskedStore
-                    | Op::Gather
-                    | Op::Scatter
-                    | Op::CallIndirect
-                    | Op::TargetIntrinsic
-                    | Op::Asm
-                    | Op::FrameAddress
-                    | Op::ReturnAddress
-                    | Op::StackPointer
-                    | Op::Resume
-                    | Op::Invoke
-                    | Op::InvokeIndirect
-                    | Op::TailCallIndirect
-                    | Op::AsmBr
-                    | Op::Suspend
-                    | Op::Cancelled
-                    | Op::AddrSpaceCast
-                    | Op::GpuBarrier
-                    | Op::SubgroupOp
-                    | Op::GpuBuiltin
-                    | Op::GpuDiscard
-                    | Op::GpuDeriv
-                    | Op::TexSample
-                    | Op::RayQuery
-                    | Op::DynAlloca
-                    | Op::StackSave
-                    | Op::StackRestore => {
+                    Op::Param | unsupported_stage_b_ops!() => {
                         return Err(EvalOutcome::EvalFailed("unsupported Stage B operation"));
                     }
                 };
@@ -1533,10 +1604,10 @@ pub fn eval_stage_b_with_config<C: CalleeProvider>(
 }
 
 fn scalar_returns_equivalent(a: u128, b: u128, ty: Ty) -> bool {
-    a == b || match ty {
-        Ty::F32 => f32::from_bits(a as u32).is_nan() && f32::from_bits(b as u32).is_nan(),
-        Ty::F64 => f64::from_bits(a as u64).is_nan() && f64::from_bits(b as u64).is_nan(),
-        _ => false,
+    a == b || match precision(ty) {
+        Ok(Precision::Single) => f32::from_bits(a as u32).is_nan() && f32::from_bits(b as u32).is_nan(),
+        Ok(Precision::Double) => f64::from_bits(a as u64).is_nan() && f64::from_bits(b as u64).is_nan(),
+        Err(_) => false,
     }
 }
 
@@ -1555,7 +1626,7 @@ pub fn outcomes_equivalent(before: &EvalReport, after: &EvalReport) -> bool {
                 && a[..count].iter().zip(&b).zip(before.return_types).all(|((&a, &b), ty)| {
                     match (a, b) {
                         (SimVal::Scalar(a), SimVal::Scalar(b)) => scalar_returns_equivalent(a, b, ty),
-                        _ => a == b,
+                        (left, right) => left == right,
                     }
                 })
         }
@@ -1572,7 +1643,74 @@ mod tests {
     use blaze_own::LinearGuard;
     use blaze_own::testing::heap;
 
-    use crate::opt::NoCallees;
+    use crate::opt::{CalleeInfo, NoCallees, SliceCalleeProvider};
+
+    #[test]
+    fn preflight_rejects_extra_variadic_arguments_before_frame_entry() {
+        let mut b = Builder::new_in(64, heap().alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        let target_sig = b.sig(Conv::C, Variadic::Yes, &[Param::of(Ty::I32)], &[]);
+        b.set_signature(sig);
+        let target = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.iconst(Ty::I32, 1);
+        let _ = b.call(Flags::NONE, target, target_sig, &[x, x]);
+        b.ret(&[]);
+        let caller = b.finish_verified().expect("verified variadic call");
+        assert!(!supports_stage_b_body(caller.view()));
+    }
+
+    #[test]
+    fn direct_calls_share_the_entry_step_budget() {
+        let alloc = heap().alloc();
+        let word = Param::of(Ty::I32);
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[word], &[word]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let doubled = b.binary(Op::Add, Flags::NONE, x, x);
+        b.ret(&[doubled]);
+        let double = b.finish_verified().expect("verified double");
+
+        let mut b = Builder::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[word], &[word]);
+        b.set_signature(sig);
+        let target = b.reference(RefKind::Func, 0);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I32);
+        let result = b.call(Flags::NONE, target, sig, &[x]);
+        b.ret(&[result]);
+        let caller = b.finish_verified().expect("verified caller");
+        let entries = [(target, CalleeInfo {
+            name: "double", is_cold: false, is_panic: false, view: double.view(),
+        })];
+        let callees = SliceCalleeProvider { entries: &entries };
+        for view in [caller.view(), double.view()] {
+            assert!(supports_stage_b_body(view));
+        }
+        assert!(supports_stage_b_op(Op::TailCall));
+        for op in [Op::TailCallIndirect, Op::CallIndirect, Op::AtomicStore, Op::Asm] {
+            assert!(!supports_stage_b_op(op));
+        }
+
+        // Call, add, callee return, caller return. Parameters consume no steps.
+        for (max_steps, expected) in [
+            (3, EvalOutcome::OutOfFuel),
+            (4, EvalOutcome::Returned([42, 0], 1)),
+        ] {
+            let mut mem = LinearGuard::new(EvalMem::new(), |mem| mem.drop_with(alloc));
+            let config = InterpConfig { max_steps, ..InterpConfig::default() };
+            let report = eval_stage_b_with_config(
+                caller.view(), &[SimVal::Scalar(21)], &mut mem, &callees, config, alloc,
+            );
+            assert_eq!(report.outcome, expected);
+            assert_eq!(report.steps_executed, max_steps);
+        }
+    }
 
     /// The invariant: bulk copies preserve byte state, including through overlapping moves.
     /// The refinement: an overlapping memcpy is rejected before its first byte changes.

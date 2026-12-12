@@ -16,7 +16,7 @@ use super::{
     DEFAULT_BUDGET, GcError, GcOpts, ORPHAN_GRACE_NS, PidProbe, PidState, VIEWER_DEAD_GRACE_NS,
     acquire_session_lease, parse_args, parse_budget_values, parse_meta_pid, parse_native_work_pid,
     parse_pid_prefix, parse_session_lease, run_with, run_with_probe, scan_session_leases,
-    should_sweep_run, sweep_aux_for_budget, sweep_aux_with, sweep_aux_with_caps,
+    should_sweep_run, sweep_aux_for_budget_in_home, sweep_aux_with, sweep_aux_with_caps,
     sweep_aux_with_limits, sweep_toolchain_packs, try_acquire_gc_lock,
 };
 use crate::CliError;
@@ -701,7 +701,7 @@ fn unlimited_budget_preserves_unexpired_build_script_files() {
     let now_ns = clock.wall().as_ns();
     let probe = FixedPids(&[]);
     // `cap_bytes == u64::MAX` (`BLAZE_STORE_MAX_GB=0`): no byte-cap eviction of unexpired files.
-    let res = sweep_aux_for_budget(&cx, home.dir(), now_ns, u64::MAX, &probe, false, AuxSweepPlant::None);
+    let res = sweep_aux_for_budget_in_home(&cx, home.dir(), None, now_ns, u64::MAX, &probe, false, AuxSweepPlant::None);
     assert_eq!(res.files, 0, "unlimited budget must not evict unexpired aux cache files: {res:?}");
     for kept in [
         "build-script/files/fresh-lib.a",
@@ -793,7 +793,7 @@ fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release()
     let dead_rel = bstd::mem::format_in!(cx.frame(), "{}", dead_lease.rel_path());
 
     // Write freshly materialized JIT records while live PID 1001 is warming up.
-    put("run/records/ecff0416.bzbi", &[7u8; 200]);
+    put("store/extents/ecff0416", &[7u8; 200]);
     put("build-script/files/df4ad3a3.a", &[8u8; 200]);
 
     let probe = FixedPids(&[1001]);
@@ -849,7 +849,7 @@ fn gc_session_lease_pins_live_store_and_aux_records_and_reclaims_after_release()
     assert_eq!(aux_pinned.files, 2, "only the 2 ancient pre-session entries should evict under tight cap: {aux_pinned:?}");
     assert!(home.dir().stat(&cx, &Path::new("run/records/ancient-stale").expect("p")).expect("s").is_none());
     assert!(home.dir().stat(&cx, &Path::new("build-script/files/ancient.a").expect("p")).expect("s").is_none());
-    assert!(home.dir().stat(&cx, &Path::new("run/records/ecff0416.bzbi").expect("p")).expect("s").is_some(), "active JIT record must survive GC");
+    assert!(home.dir().stat(&cx, &Path::new("store/extents/ecff0416").expect("p")).expect("s").is_some(), "active JIT record must survive GC");
     assert!(home.dir().stat(&cx, &Path::new("build-script/files/df4ad3a3.a").expect("p")).expect("s").is_some(), "active build-script record must survive GC");
 
     // 6. Planted-bug control (Rule 43): ignoring session leases deletes the active JIT records!

@@ -31,10 +31,14 @@ use crate::b3::ContextKey;
 
 pub mod b3;
 pub mod bits;
-#[allow(unsafe_code)]
+#[cfg_attr(
+    any(target_arch = "aarch64", target_arch = "x86_64"),
+    expect(unsafe_code, reason = "CRC32C instructions require the CPU feature checks in crc32c")
+)]
 pub mod crc32c;
 /// [`ContentId::of_array`] and [`ContentId::of_each`]: many IDs into the caller's slots.
 mod each;
+pub mod extent;
 pub mod fuse;
 pub mod git_oid;
 /// [`key::KeyWriter`] and [`key::KeyPart`]: the one way new code feeds a key digest
@@ -391,13 +395,13 @@ impl<T> hash::Hash for Idx<T> {
 // SAFETY: `#[repr(transparent)]` over a `u32` and a zero-sized `PhantomData`, so no padding
 // and no address; equal exactly when `raw` is, so when the four bytes are. Not uniform: an
 // index is small and sequential, so `hash_plain` mixes it.
-#[allow(unsafe_code, reason = "a `PlainKey` impl: the promise its SAFETY comment states")]
+#[expect(unsafe_code, reason = "Idx is a transparent u32 key without padding")]
 unsafe impl<T> blaze_hash::PlainKey for Idx<T> {}
 
 // SAFETY: `#[repr(transparent)]` over `[u8; 32]` with derived `Eq`: no padding, no address,
 // equal exactly when the bytes are. Uniform: a BLAKE3 digest, so its first word is its hash,
 // as `ByHash` takes it.
-#[allow(unsafe_code, reason = "a `PlainKey` impl: the promise its SAFETY comment states")]
+#[expect(unsafe_code, reason = "ContentId is a transparent BLAKE3 digest with bytewise equality")]
 unsafe impl blaze_hash::PlainKey for ContentId {
     const UNIFORM: bool = true;
 }
@@ -405,7 +409,7 @@ unsafe impl blaze_hash::PlainKey for ContentId {
 // SAFETY: `#[repr(transparent)]` over a `u128` with derived `Eq`: no padding, no address,
 // equal exactly when the bytes are. Uniform: its bits are a BLAKE3 digest's first 128
 // (`ContentId::fingerprint`).
-#[allow(unsafe_code, reason = "a `PlainKey` impl: the promise its SAFETY comment states")]
+#[expect(unsafe_code, reason = "Fingerprint is a transparent u128 digest prefix with bytewise equality")]
 unsafe impl blaze_hash::PlainKey for Fingerprint {
     const UNIFORM: bool = true;
 }

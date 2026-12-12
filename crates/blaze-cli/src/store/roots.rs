@@ -100,7 +100,7 @@ impl Class for TestSuite {
     const WHAT: &'static str = "a test suite's kept results";
 }
 
-/// A program's pre-placed relocatable mmap warm-boot image (`BZBI01`, boot_image.rs).
+/// A program's pre-placed relocatable mmap warm-boot image (`BZEX01`, boot_image.rs).
 #[derive(Debug)]
 pub(crate) enum WarmBootImage {}
 
@@ -118,12 +118,16 @@ impl Class for RunIdsAnchor {
 
 /// The proof that a root of class `C` names some keys from the next commit on: only the
 /// functions of this module and `PlainPlace::pin`/`pin_through` make one (rule 76).
-#[derive(Debug)]
 pub(crate) struct Rooted<C: Class> {
     /// The root's record key.
-    #[allow(dead_code, reason = "the proof's root, read by the reach tests; the cleanup line counts roots from the store (blaze-cas `Plain::named`)")]
     pub(crate) root: CasKey,
     class: PhantomData<C>,
+}
+
+impl<C: Class> fmt::Debug for Rooted<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rooted").field("class", &C::WHAT).field("root", &self.root).finish()
+    }
 }
 
 impl<C: Class> Rooted<C> {
@@ -350,7 +354,7 @@ pub(crate) fn collect_code_keys_with_targets<D: Driver, A: core::alloc::Allocato
 
 /// Renews an existing `boot.<id>` warm-boot image root's lease in O(1) without rewriting its
 /// index record (used by unchanged warm `blaze run` / `jit-exec` exits where zero new code was
-/// compiled and the existing `BZBI01` slab was reused verbatim).
+/// compiled and the existing `BZEX01` slab was reused verbatim).
 pub(crate) fn renew_warm_boot_image<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
     image: &blaze_ids::ContentId,
@@ -359,7 +363,7 @@ pub(crate) fn renew_warm_boot_image<D: Driver>(
     let _ = lent.renew_root(root.as_str(), ROOT_LIFE_NS);
 }
 
-/// Pins a program's `BZBI01` warm-boot image CAS pointer and record keys under `boot.<id>` for
+/// Pins a program's `BZEX01` warm-boot image CAS pointer, manifest and extent keys under `boot.<id>` for
 /// [`ROOT_LIFE_NS`].
 pub(crate) fn keep_warm_boot_image<D: Driver>(
     lent: &Lent<D, StoreAlloc>,
@@ -373,7 +377,7 @@ pub(crate) fn keep_warm_boot_image<D: Driver>(
     Ok(Rooted::new(at))
 }
 
-/// Pins a `BZBI01` warm-boot image's CAS keys (`image_keys`: slab pointer/record + launch meta
+/// Pins a `BZEX01` warm-boot image's CAS keys (`image_keys`: pointer/manifest/extent + launch meta
 /// pointer/record) TOGETHER with every placed row's verified code key and pointer target
 /// (`placed_keys`) under `boot.<id>` for [`ROOT_LIFE_NS`]. Prevents disk-cap GC from sweeping a
 /// placed row's content key out from under a still-live boot image when `code.<list>` is evicted
@@ -789,7 +793,7 @@ mod tests {
     /// Causal regression test (rule 23) for GC reachability of placed-row verified content keys:
     ///
     /// - A live `boot.<id>` root pinned via `keep_warm_boot_image_with_placed` preserves the
-    ///   `BZBI01` slab (`img_ptr`/`img_rec`), its `WarmLaunchMeta` (`meta_ptr`/`meta_rec`),
+    ///   `BZEX01` pointer, manifest and extent, its `WarmLaunchMeta` (`meta_ptr`/`meta_rec`),
     ///   AND every placed row's code pointer + target content key across `Liveness::Reached` GC
     ///   compaction — even with no `code.<list>` root present!
     /// - Control: an unrooted code record placed in the same segment IS swept by GC.
@@ -797,10 +801,7 @@ mod tests {
     fn keep_warm_boot_image_with_placed_preserves_placed_content_keys_under_gc() {
         let alloc = blaze_own::testing::heap().alloc();
         let sim = std::rc::Rc::new(core::cell::RefCell::new(Sim::new(81, Faults::default())));
-        let img_id = ContentId::of("warm boot img id", b"scripts-bin");
-
-        let img_ptr = key("boot img ptr", 1);
-        let img_rec = key("boot img rec", 2);
+        let image = crate::boot_image::ImageKey(ContentId::of("warm boot img id", b"scripts-bin"));
         let meta_ptr = key("boot meta ptr", 3);
         let meta_rec = key("boot meta rec", 4);
         let placed_code_ptr = key("placed code ptr", 5);
@@ -810,8 +811,7 @@ mod tests {
 
         {
             let s = open_shared(&sim, 1, alloc);
-            s.put(&img_rec, Namespace::LOCAL, ReservedTag::Image.tag(), b"bzbi01-slab").expect("put img_rec");
-            s.point(ReservedTag::Image.tag(), &img_ptr, &img_rec).expect("point img_ptr");
+            let keys = crate::boot_image::save_cas(&s, image, b"image bytes").expect("save boot extent");
             s.put(&meta_rec, Namespace::LOCAL, ReservedTag::Image.tag(), b"warm-meta").expect("put meta_rec");
             s.point(ReservedTag::Image.tag(), &meta_ptr, &meta_rec).expect("point meta_ptr");
 
@@ -822,8 +822,8 @@ mod tests {
 
             super::keep_warm_boot_image_with_placed(
                 &s,
-                &img_id,
-                &[img_ptr, img_rec, meta_ptr, meta_rec],
+                &image.root_id(),
+                &keys.with_companion(meta_ptr, meta_rec),
                 &[placed_code_ptr, placed_direct_content],
             )
             .expect("keep_warm_boot_image_with_placed");
@@ -843,7 +843,10 @@ mod tests {
         {
             let gc = open_shared(&sim, 3, alloc);
             let _ = gc.compact_foreground(32).expect("gc compact pass 2");
-            assert_eq!(gc.get(&img_rec).expect("get img_rec").expect("img_rec survives GC").bytes, b"bzbi01-slab");
+            let (keys, bytes) = crate::boot_image::load_cas(&gc, image)
+                .expect("verify local manifest and extent").expect("boot image survives GC");
+            assert_eq!(bytes, b"image bytes");
+            assert_eq!(crate::boot_image::probe_cas(&gc, image).expect("probe image"), Some(keys.record));
             assert_eq!(gc.get(&meta_rec).expect("get meta_rec").expect("meta_rec survives GC").bytes, b"warm-meta");
             assert_eq!(
                 gc.pointed(ReservedTag::Code.tag(), &placed_code_ptr).expect("pointed placed_code_ptr"),

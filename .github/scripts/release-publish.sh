@@ -43,8 +43,8 @@ for target in "${targets[@]}"; do
     [[ -s "out/$companion.gz" ]] || die "missing companion binary stream $companion.gz"
     verify_gz_stream_sidecar "$companion"
   done
-  sysroot="sysroot-$TAG-$target.bzsb01"
-  [[ -s "out/$sysroot" ]] || die "missing BZSB01 sysroot bundle $sysroot"
+  sysroot="sysroot-$TAG-$target.bzex01"
+  [[ -s "out/$sysroot" ]] || die "missing BZEX01 sysroot bundle $sysroot"
   verify_sha256_sidecar "$sysroot"
   verified=$((verified + 1))
 done
@@ -63,7 +63,7 @@ if [[ "$MAIN_CANARY" != true ]]; then
   # `out/blaze-*.gz` and `out/blaze-*.sha256` already cover companion binaries and `.gz.sha256` sidecars.
   ASSETS=(
     out/blaze-*.gz out/blaze-*.sha256
-    out/sysroot-*.bzsb01 out/sysroot-*.bzsb01.sha256
+    out/sysroot-*.bzex01 out/sysroot-*.bzex01.sha256
     out/SHA256SUMS out/B3SUMS out/library-*.tar.xz
   )
   [ "${#ASSETS[@]}" -gt 0 ] || { echo "::error::no release assets found in out/" >&2; exit 1; }

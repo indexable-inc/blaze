@@ -113,7 +113,7 @@ jobs:
             dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.gz*
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.bzsb01*
+            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.bzex01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
@@ -127,7 +127,7 @@ jobs:
             dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.gz*
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.bzsb01*
+            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.bzex01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
@@ -141,7 +141,7 @@ jobs:
             dist/blaze-launcher-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.gz*
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.bzsb01*
+            dist/sysroot-${{ steps.meta.outputs.tag }}-aarch64-apple-darwin.bzex01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == '' && inputs.targets != 'aarch64-unknown-linux-gnu'
@@ -155,7 +155,7 @@ jobs:
             dist/blaze-launcher-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.gz*
             dist/blaze-fact-shim-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.exe.sha256
-            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.bzsb01*
+            dist/sysroot-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.bzex01*
           if-no-files-found: error
           compression-level: 0
       - if: inputs.publish_from_run == ''
@@ -183,7 +183,7 @@ jobs:
         with:
           name: blaze-${{ needs.build.outputs.tag }}-x86_64-unknown-linux-gnu
           path: dist
-      - name: Verify single-file gzip stream and BZSB01 sysroot on x86-64
+      - name: Verify single-file gzip stream and BZEX01 sysroot on x86-64
         run: |
           set -euo pipefail
           if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]] &&
@@ -207,7 +207,7 @@ jobs:
             [[ "$got" == "$want" ]] || { echo "::error::SHA-256 mismatch for ${bin}" >&2; exit 1; }
             chmod 755 "$stage/${bin}"
           done
-          sysroot="sysroot-${TAG}-${TARGET}.bzsb01"
+          sysroot="sysroot-${TAG}-${TARGET}.bzex01"
           (cd dist && sha256sum -c "${sysroot}.sha256")
           timeout -k 10 120 "$stage/blaze" sysroot fetch --file "dist/${sysroot}" --target "$TARGET"
           bash .github/scripts/release-smoke.sh "$stage/blaze"

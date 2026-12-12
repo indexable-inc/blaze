@@ -6592,6 +6592,8 @@ fn checking<'f, 's: 'f>(
     // The scripts' status answers start from what the last command kept, at the journal's place.
     if let Some(sweep) = script_sweep.as_mut() { sweep.prepare(cx, &mut store, pointer_root_name, &journal, frame)?; }
     let mut followed_kept = None;
+    // Indices are meaningful only for the sweep of the pointer that supplied the marks.
+    let mut dirty_rows = None;
     let mut own_scoped_moved = false;
     let owned_probes = crate::scripts::SharedCommandProbes::new();
     let command_probes = shared_probes.unwrap_or(&owned_probes);
@@ -6665,7 +6667,8 @@ fn checking<'f, 's: 'f>(
         // keeps paths out of it, which would hold that exclusive borrow past the later readers.
         followed_kept = Some(followed);
         let followed: &sweep::Followed<'_> = followed_kept.as_ref().expect("set on the line above");
-        let moved = followed.layout_moved || followed.now.rows.iter().zip(followed.was.iter()).any(|(now, was)| now.state() != *was);
+        let (moved, dirty) = crate::engine_ready_edit::dirty_rows(followed, marked.as_deref(), frame);
+        dirty_rows = dirty;
         own_scoped_moved = moved;
         phases.mark_cx(cx, "sweep", frame);
         let facts = pointer.facts;
@@ -6835,8 +6838,7 @@ fn checking<'f, 's: 'f>(
         let whole_sweep_workers = whole_journal.needs_parallel_sweep().then_some(workers);
         let (whole_followed, whole_statted) = follow.follow_served_with_sdk_parallel(cx, root, Some(opened.home.dir()), place.home, &whole_ptr.leaves, whole_marked.as_deref(), None, Some(&sdk_digest_fn), Some(&dep_probes_fn), whole_sweep_workers, frame)?;
         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
-        let whole_moved = whole_followed.layout_moved
-            || whole_followed.now.rows.iter().zip(whole_followed.was.iter()).any(|(now, was)| now.state() != *was);
+        let (whole_moved, whole_dirty) = crate::engine_ready_edit::dirty_rows(&whole_followed, whole_marked.as_deref(), frame);
         if !whole_moved {
             let whole_now_places = crate::journal_checkpoint::Places::of_taken(&whole_journal, frame);
             let mut whole_journal_counts = crate::journal_checkpoint::Counts::of(whole_ptr.journal, &whole_chosen, whole_now_places.stored());
@@ -6908,6 +6910,7 @@ fn checking<'f, 's: 'f>(
             base_aux = crate::engine_answer::BaseAux::default();
             *used_pointer = pointer.as_ref().map(|p| (p.key, false));
             followed_kept = Some(whole_followed);
+            dirty_rows = whole_dirty;
             sweep_counts = whole_sweep_counts;
             journal_counts = whole_journal_counts;
             journal = whole_journal;
@@ -6997,6 +7000,7 @@ fn checking<'f, 's: 'f>(
                         let follow_ns = phases.clock().now().since(follow_began).map_or(0, |it| u64::try_from(it.as_nanos()).unwrap_or(u64::MAX));
                         sweep_counts = journal.counts(statted, u32::try_from(new_ptr.leaves.len()).unwrap_or(u32::MAX)).with_parts(journal.parts(&new_ptr.leaves, frame)).with_looks(followed.looks, follow_ns);
                         followed_kept = Some(followed);
+                        dirty_rows = None;
                     }
                     Some(loaded.root)
                 } else {
@@ -7023,7 +7027,10 @@ fn checking<'f, 's: 'f>(
     // When narrowing from this checkout's whole-workspace answer into a scoped root (`own_whole`),
     // the phase path is chosen so out-of-scope rows (and any out-of-scope findings) are dropped
     // while standing scoped Heads and Bodies are preserved.
-    let changed = followed_kept.as_ref().map(|followed| crate::engine_ready_edit::changed_leaves(followed, request));
+    let changed = followed_kept.as_ref().map(|followed| match dirty_rows.as_deref() {
+        Some(ids) => crate::engine_ready_edit::changed_at(followed, ids.iter().copied(), request),
+        None => crate::engine_ready_edit::changed_leaves(followed, request),
+    });
     let choose_base = if own_whole
         || own_scoped
         || (base == crate::engine_ready_edit::StoredBase::OtherCheckout && !check_scope.is_whole())
@@ -7061,7 +7068,7 @@ fn checking<'f, 's: 'f>(
         match (&last, &snapshot, followed_kept.as_ref()) {
             (Some((root, headers)), Some(snapshot), Some(followed)) => {
                 let headers: &blaze_engine::pages::Headers = ready_headers.as_deref().unwrap_or(*headers);
-                crate::engine_ready_edit::wakes_script(&open_stored(root, snapshot, headers, request), followed, &tools, request)
+                crate::engine_ready_edit::wakes_script(&open_stored(root, snapshot, headers, request), followed, dirty_rows.as_deref(), request)
             }
             _ => Ok(false),
         }
@@ -7139,7 +7146,7 @@ fn checking<'f, 's: 'f>(
     let demand = CheckDemand::from_scope(check_scope, CheckLints::from_skip(skip_lints));
     let lazy_dep_bodies = demand.is_reachable_only();
     let mut ready_preflight = None;
-    if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. }) && !crate::engine_units::ready_lays_out() {
+    if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. }) && last_root.is_some() && !crate::engine_units::ready_lays_out() {
         let attempt = own_frame(|| -> Result<Result<blaze_own::Box<CheckedSetup<'_, '_>, blaze_own::Alloc<'static>>, crate::engine_ready_edit::ReadyRefused>, CliError> {
             #[cfg(test)]
             stack_probe::at("checking: the setup");
@@ -7889,7 +7896,19 @@ fn checking<'f, 's: 'f>(
     let setup = &mut *setup;
     let elided_macros = setup.elided_macros.as_slice();
     let laid_now: Option<&crate::units::Laid<'_>> = setup.laid.as_deref();
-    let ready_woken = setup.ready_woken.take();
+    let mut ready_woken = setup.ready_woken.take();
+    if matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. }) && last_root.is_none() {
+        match crate::engine_ready_edit::cold_candidates(&setup.planned, &tools, alloc) {
+            Ok((names, tasks)) => {
+                let woke = crate::engine_ready_edit::Woke { files: setup.outlined.len(), woken: names.len(), ..Default::default() };
+                ready_woken = Some((names, woke, tasks));
+            }
+            Err(ReadyRefused::Kind { .. }) if driver.is_none() => {
+                chosen = crate::engine_ready_edit::Chosen::Phases(crate::engine_ready_edit::PhasesWhy::NoAnswer);
+            }
+            Err(why) => return Err(EngineCheckError::ReadyRefused(why).into()),
+        }
+    }
     let rows = &mut setup.rows;
     let discovered = &mut setup.discovered;
     let outlined = &mut setup.outlined;
@@ -8109,7 +8128,7 @@ fn checking<'f, 's: 'f>(
             _ => (SVec::new_in(alloc), None, SVec::new_in(alloc)),
         },
     };
-    if woke.is_some() {
+    if woke.is_some() && last_root.is_some() {
         match crate::engine_ready_edit::admit(&woken).map_err(EngineCheckError::ReadyRefused)? {
             crate::engine_ready_edit::EditPath::Ready(_) => {}
             crate::engine_ready_edit::EditPath::Phases(why) => return Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(why)).into()),
@@ -8288,6 +8307,8 @@ fn checking<'f, 's: 'f>(
         (SVec::new_in(alloc), 0u32, false)
     };
     let entering = match woke {
+        Some(_) if last_root.is_none() => Some(crate::engine_ready_edit::Entering::new(&woken)
+            .map_err(|why| EngineCheckError::ReadyRefused(ReadyRefused::Unsorted { at: why.at }))?),
         Some(_) => match crate::engine_ready_edit::admit(&woken).map_err(EngineCheckError::ReadyRefused)? {
             crate::engine_ready_edit::EditPath::Ready(entering) => Some(entering),
             crate::engine_ready_edit::EditPath::Phases(why) => return Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(why)).into()),
@@ -8443,7 +8464,7 @@ fn checking<'f, 's: 'f>(
             }
         }
         Err(start) => match (stored.as_ref(), woke, entering) {
-            (Some(last), Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), pre_heads.as_slice(), outlines_already_put, last, &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
+            (last, Some(woke), Some(entering)) => ready_drive(rq, start, &files, (woken.as_slice(), entering, woke, entering_tasks.as_slice(), given_answers.as_slice()), pre_heads.as_slice(), outlines_already_put, last, &mut store, &mut *read, &mut records, last_lines.as_ref(), ready_plant).map(Drove::Ready),
             _ => Err(EngineCheckError::ReadyRefused(crate::engine_ready_edit::ReadyRefused::Root(crate::engine_ready_edit::PhasesWhy::NoAnswer)).into()),
         },
     };
@@ -9813,8 +9834,7 @@ struct Drive<'d, 'f, 'r, 's, 'w> {
     /// `Bodies` within this command (dropped when `checking` ends; zero cross-command state,
     /// Rule 51).
     expansion_cache: &'d blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>,
-    /// Reboot-proof `resplit` sidecars (`"BFR1"`) produced for large outlined files (`>= 64 KiB`),
-    /// sorted by file `Name` and persisted via `store.put_local` during `Stage::Outlines` put.
+    /// New syntax pages and roots sorted by file name, published with the outline.
     resplit_sidecars: &'d [ResplitSidecarEntry<'r>],
 }
 
@@ -13761,6 +13781,7 @@ struct ReadyDrove<'r> {
 struct ReadyFacts {
     woke: crate::engine_ready_edit::Woke,
     entering: u32,
+    published: u32,
     entered: [u32; 6],
 }
 
@@ -13770,6 +13791,9 @@ impl fmt::Display for ReadyFacts {
         writeln!(f, "driver: ready ({} tasks entering)", self.entering)?;
         writeln!(f, "{}", self.woke)?;
         write!(f, "ready tasks entered by kind: {files} FileItems")?;
+        if self.published > 0 {
+            write!(f, ", {} published unit tasks", self.published)?;
+        }
         if given > 0 {
             write!(f, ", {given} Given")?;
         }
@@ -13824,7 +13848,7 @@ struct ReadySetup<'f, 'h> {
     rows_read: u32,
     /// Already-verified edited file bytes kept in hand for `LintsStage::keep_text`.
     lint_texts: SVec<'h, InHandLintText>,
-    /// Reboot-proof `resplit` sidecars (`"BFR1"`) for large outlined files (`>= 64 KiB`).
+    /// Changed syntax pages and their outline bindings.
     resplit_sidecars: SVec<'h, ResplitSidecarEntry<'h>>,
 }
 
@@ -15108,7 +15132,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     (names, entering, woke, tasks, given_answers): (&[Name], crate::engine_ready_edit::Entering<'_>, crate::engine_ready_edit::Woke, &[Task], &[(Name, blaze_ids::ContentId)]),
     pre_heads: &[crate::engine_ready_check::PreHead<'r>],
     outlines_already_put: bool,
-    stored: &crate::engine_answer::Stored<'_>,
+    stored: Option<&crate::engine_answer::Stored<'_>>,
     store: &mut crate::store::CommandStore<'m, '_, bstd::io::LentDriver>,
     read: &mut crate::engine_records::EngineRecords<'m>,
     records: &mut RecordKeys<'_>,
@@ -15125,6 +15149,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         out
     };
     let (outline_tasks, lint_tasks, body_tasks) = (of_kind(Kind::FileItems), of_kind(Kind::Lint), of_kind(Kind::BodyCheck));
+    let mut unit_tasks = SVec::new_in(alloc);
+    unit_tasks.extend(tasks.iter().filter(|task| task.planned.phase.stage == Stage::Units).copied());
     let mut given_entering: SVec<'r, Name> = SVec::new_in(alloc);
     given_entering.extend(tasks.iter().filter(|task| task.planned.name.kind == Kind::Given).map(|task| task.planned.name));
     let mut head_entering: SVec<'r, Name> = SVec::new_in(alloc);
@@ -15142,6 +15168,9 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     } else {
         ready_put(rq, store, records, Stage::Outlines, &outline_tasks, None, &mem)?
     };
+    if !unit_tasks.is_empty() {
+        puts += ready_put(rq, store, records, Stage::Units, &unit_tasks, None, &mem)?;
+    }
     // 3b. Each entered file's last lint record, read before the drive (its runs read the stage,
     // never write it), so a unit its key keeps is copied, not linted.
     lint_priors(cx, &mut *store, &*records, rq.fresh, rq.workers, &lint_tasks, &mut *rq.lints, alloc)?;
@@ -15155,16 +15184,17 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     // row at all is still refused by name, and a standing row naming no record is this
     // request's error below.
     let names_missing: bstd::sync::PublishOnce<Name> = bstd::sync::PublishOnce::new();
-    let names_stood = crate::engine_names::Stood { pages: stored, missing: &names_missing };
     share_names_trees(rq);
-    let names_inputs = rq.names.as_ref().map(|stage| crate::engine_names::NamesInputs::stood(stage, names_stood));
+    let names_inputs = rq.names.as_ref().zip(stored).map(|(stage, pages)| {
+        crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages, missing: &names_missing })
+    });
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
     let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped };
     // The crates' impl tables, overlaid with any `ImplBucket` entered in `ready_pre_heads`,
     // lazily paging all standing crates in place from CAS mmap.
     let entered_impl_bucket = pre_heads.iter().any(|one| one.done.name.kind == Kind::ImplBucket);
     let superseded_shelf = build_shelf_superseded(&records.changes, entered_impl_bucket, frame);
-    let stored_shelf = StoredShelfOverlay::new(stored, &superseded_shelf[..], heap);
+    let stored_shelf = stored.map(|pages| StoredShelfOverlay::new(pages, &superseded_shelf[..], heap));
     rq.bodies.heads_failed = crate::engine_head_notes::Failed::of(&*rq.heads, last_lines, heap.alloc())?;
     let seed_root = crate::engine_seeds::root_name(tools, frame);
     let seed_tool = crate::engine_seeds::tool_of(tools);
@@ -15180,8 +15210,8 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
         | crate::engine_ready_edit::CommitPlant::HoldersKeyedByText
         | crate::engine_ready_edit::CommitPlant::DeferredNeverVisited => crate::engine_seeds::PagedPlant::None,
     };
-    let mut request_heads = match (rq.heads_from, names_inputs, rq.graph) {
-        (crate::engine_seeds::HeadsFrom::Frozen, Some(inputs), Some(graph)) => match rq.bodies.kept.list(cx, &mut *store, &graph, frame)? {
+    let mut request_heads = match (rq.heads_from, names_inputs, rq.graph, stored) {
+        (crate::engine_seeds::HeadsFrom::Frozen, Some(inputs), Some(graph), Some(stored)) => match rq.bodies.kept.list(cx, &mut *store, &graph, frame)? {
             Some(list) => {
                 let crates = crate::engine_seeds::crates_unasked(&list);
                 let paged = if pre_heads.is_empty() {
@@ -15223,7 +15253,12 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     let listing_snapshot = crate::store::Store::snapshot(&*store)?;
     let listings = rq.heads.listings(heap, listing_snapshot.as_ref(), handles.tool);
     let mut decided = Buffer::new_in(alloc);
-    rq.bodies.stand_members(names, plant, heap.alloc());
+    for task in unit_tasks.iter() {
+        decided.push(publish(rq.discovered, task, alloc), rq.discovered.stands(task.planned.name));
+    }
+    if stored.is_some() {
+        rq.bodies.stand_members(names, plant, heap.alloc());
+    }
     let prepared = rq.bodies.prepare(cx, &mut *store, &mut *read, &handles, &body_tasks, &engine.view(), &mut decided, request_heads.as_ref(), listings, alloc, frame)?;
     // 5. The drive, on the command's workers.
     let mut pool = crate::engine_ready_check::Workers { cx, clock, start: clock.now(), workers: rq.workers };
@@ -15231,7 +15266,10 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     let stages = crate::engine_ready_check::Stages {
         lints: &*rq.lints,
         root: rq.root,
-        runner: prepared.runner(rq.bodies.reads_paged(&stored_shelf), &by_need),
+        runner: prepared.runner(match &stored_shelf {
+            Some(shelf) => rq.bodies.reads_paged(shelf),
+            None => rq.bodies.reads_view(),
+        }, &by_need),
         decided,
         pre_heads,
         head_entering: &head_entering,
@@ -15249,7 +15287,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     if let Some((cell, _)) = owed_cells.iter().find(|(cell, _)| names.binary_search(&cell.of).is_err()) {
         return Err(EngineCheckError::ReadyHost { task: cell.of, what: "a cell it defines is owed by the ready scope: the forward wake did not enter its definer (engine_ready_edit.rs `wake`)" }.into());
     }
-    if let Some(error) = StoredPages::refusal(stored) {
+    if let Some(error) = stored.and_then(StoredPages::refusal) {
         return Err(crate::engine_answer::page_error(error));
     }
     if let Some(&name) = names_missing.get() {
@@ -15258,7 +15296,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     if let Some(what) = request_heads.as_ref().and_then(|table| table.fault()) {
         return Err(CliError::Text { what });
     }
-    if let Some(fault) = stored_shelf.fault() {
+    if let Some(fault) = stored_shelf.as_ref().and_then(StoredShelfOverlay::fault) {
         return Err(EngineCheckError::StoredShelf(fault).into());
     }
     // 6. The lint units kept, and THE ONE JOIN of the bodies' runs.
@@ -15270,13 +15308,15 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     rq.bodies.add_by_need(by_need.counts());
     drop(by_need);
     drop(prepared);
-    rq.heads.read_back += stored_shelf.read();
+    if let Some(shelf) = &stored_shelf {
+        rq.heads.read_back += shelf.read();
+    }
     match &request_heads {
         Some(table) => *rq.seed_counts = table.merge(cx, &mut *store, &seed_root, &mut *rq.ledger, rq.bodies.seeds)?,
         None => rq.seed_counts.bodies = rq.bodies.seeds,
     }
     drop(request_heads);
-    if let Some(error) = StoredPages::refusal(stored) {
+    if let Some(error) = stored.and_then(StoredPages::refusal) {
         return Err(crate::engine_answer::page_error(error));
     }
     if let Some(&name) = names_missing.get() {
@@ -15300,13 +15340,17 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     rq.board.phase_mem(row.stage, rq.phase_mem.add(row));
     // The profile: one stretch for the drive, and each kind's entered tasks as its stage's row.
     let mut by_kind = [0u32; 6];
+    let mut published = 0u32;
     for name in finished.entered.iter() {
         if let Some(at) = READY_KINDS.iter().position(|kind| *kind == name.kind) {
             by_kind[at] = by_kind[at].saturating_add(1);
+        } else if matches!(name.kind, Kind::Units | Kind::UnitGraph | Kind::Fetch) {
+            published = published.saturating_add(1);
         }
     }
     let heads_count = by_kind[2].saturating_add(by_kind[3]);
     for (stage, count) in [
+        (Stage::Units, published),
         (Stage::Outlines, by_kind[0]),
         (Stage::Scripts, by_kind[1]),
         (Stage::Heads, heads_count),
@@ -15319,7 +15363,7 @@ fn ready_drive<'d, 'f, 'r, 's, 'w, 'm>(
     }
     let ended = clock.now();
     rq.phase_times.push(rq.times.fold(Phase::new(Stage::Bodies, 0), ns(began.since_start()), ns(ended.since_start()), 0, 0));
-    let facts = ReadyFacts { woke, entering: u32::try_from(names.len()).unwrap_or(u32::MAX), entered: by_kind };
+    let facts = ReadyFacts { woke, entering: u32::try_from(names.len()).unwrap_or(u32::MAX), published, entered: by_kind };
     Ok(ReadyDrove { finished, facts })
 }
 
@@ -15357,13 +15401,15 @@ fn ready_put<'m>(
         let outline = || outlined.binary_search_by(|one| one.name.cmp(&name)).ok().and_then(|at| outlined[at].made.as_ref().ok());
         let listing = match stage {
             Stage::Outlines => outline().map(crate::engine_store::Listing::of),
+            Stage::Units if name.kind == Kind::Units => rq.discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(crate::engine_store::Listing::of),
             _ => None,
         };
         let found = match stage {
+            Stage::Units => rq.discovered.get(name).and_then(|one| one.made.as_ref().ok()).map(|record| (record.out, &record.reads[..], record.payload_bytes())),
             Stage::Outlines => outline().map(|record| (record.out, &record.reads[..], record.payload_bytes())),
             Stage::Lints => lints.result(name).map(|one| (one.record.out, &one.record.reads[..], one.record.payload_bytes())),
             Stage::Bodies => facts_at.get(index).map(|&(out, from, to)| (out, &[][..], Ok(&facts_bytes[from..to]))),
-            Stage::Units | Stage::Scripts | Stage::Names | Stage::Heads => None,
+            Stage::Scripts | Stage::Names | Stage::Heads => None,
         };
         let Some((out, reads, payload)) = found else {
             records.changes.insert(name, None);
@@ -15371,7 +15417,7 @@ fn ready_put<'m>(
         };
         let payload = payload?;
         let key = match stage {
-            Stage::Outlines => task.key,
+            Stage::Units | Stage::Outlines => task.key,
             _ => crate::engine_store::record_key(task.key, out, reads, payload),
         };
         records.changes.insert(name, Some(key));
@@ -18038,24 +18084,16 @@ pub(crate) fn absent_module_out() -> blaze_ids::ContentId {
     blaze_ids::ContentId::of(ABSENT_MODULE_DOMAIN, b"")
 }
 
-/// Minimum file size (bytes) to engage incremental `blaze_zir::resplit` + `"BFR1"` CAS
-/// sidecars and parallel `split_top_level` + `Assembled` outlining.
-const HUGE_FILE_RESPLIT_BYTES: usize = 64 << 10;
 /// Maximum file size (bytes) kept in memory between `outline_one_extra` and `LintsStage` so lints
 /// borrow already-verified bytes zero-copy without re-reading disk or re-hashing BLAKE3.
 const MAX_IN_HAND_LINT_BYTES: usize = 32 << 20;
-/// Magic header for reboot-proof `resplit` CAS sidecars.
-const RESPLIT_SIDECAR_MAGIC: &[u8; 4] = b"BFR1";
-/// Domain for `resplit` sidecars bound to both the outline and its producer.
-const RESPLIT_SIDECAR_DOMAIN: &str = "blaze-cli outline resplit sidecar 2";
-/// Maximum number of changed parts handled on the incremental `resplit` splice fast path.
-const RESPLIT_MAX_CHANGED_PARTS: usize = 16;
+const RESPLIT_SIDECAR_DOMAIN: &str = "blaze-cli outline region tree 3";
 
 type InHandLintText = (Name, blaze_ids::ContentId, blaze_own::Arc<[u8], SharedAlloc<'static>>);
-type ResplitSidecarEntry<'h> = (Name, blaze_own::Arc<[u8], SharedAlloc<'h>>);
+type ResplitSidecarEntry<'h> = (Name, RegionWrites<'h>);
 
 /// Side outputs produced alongside an [`Outlined`] file: already-verified bytes for zero-copy
-/// linting and an optional `"BFR1"` sidecar for large files.
+/// linting and optional persistent syntax regions.
 #[derive(Default)]
 struct OutlineExtra<'h> {
     lint_text: Option<InHandLintText>,
@@ -18085,148 +18123,245 @@ fn put_resplit_sidecar<'h>(
         return Ok(());
     }
     if let Ok(at) = sidecars.binary_search_by_key(&name, |(one, _)| *one)
-        && let Some((_, bytes)) = sidecars.get(at)
+        && let Some((_, writes)) = sidecars.get(at)
     {
-        let sidecar_key = resplit_sidecar_key(outline_key);
-        let put = crate::store::Store::put_record(
-            store,
-            cx,
-            sidecar_key,
-            blaze_keyed::kind::ReservedTag::Drive.tag(),
-            &[],
-            bytes.as_ref(),
-        )?;
-        ledger.put_sidecar(Stage::Outlines, sidecar_key, bytes.as_ref(), put);
+        // Publish children before their parent and the outline binding last.
+        for (sidecar_key, bytes) in writes.pages.iter().map(|(key, bytes)| (*key, bytes))
+            .chain(core::iter::once((resplit_sidecar_key(outline_key), &writes.root)))
+        {
+            let put = crate::store::Store::put_record(
+                store,
+                cx,
+                sidecar_key,
+                blaze_keyed::kind::ReservedTag::Drive.tag(),
+                &[],
+                bytes.as_slice(),
+            )?;
+            ledger.put_sidecar(Stage::Outlines, sidecar_key, bytes.as_slice(), put);
+        }
     }
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct SidecarPart {
-    range: blaze_surface::Range,
-    digest: blaze_ids::ContentId,
-    item_start: u32,
-    item_end: u32,
-    attr_start: u32,
-    attr_end: u32,
+// Each edge counts bytes and preorder items relative to its parent. Only neutral
+// top-level lexer cuts are admitted. A leaf stores the old spelling followed by
+// one names digest per item. Branch pages contain at most FANOUT edges.
+const REGION_DOMAIN: &str = "blaze-cli neutral syntax region 1";
+const REGION_PARTS: usize = 8;
+const FANOUT: usize = 16;
+const EDGE_BYTES: usize = 72;
+
+struct RegionWrites<'h> {
+    root: SVec<'h, u8>,
+    pages: SVec<'h, (blaze_drive::Key, SVec<'h, u8>)>,
 }
 
-const SIDECAR_HEADER_LEN: usize = 20;
-const SIDECAR_PART_LEN: usize = 56;
+#[derive(Clone, Copy)]
+struct RegionEdge {
+    bytes: u32,
+    items: u32,
+    source: blaze_ids::ContentId,
+    page: blaze_ids::ContentId,
+}
 
 fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let slice = bytes.get(at..end)?;
-    let arr: [u8; 4] = slice.try_into().ok()?;
-    Some(u32::from_le_bytes(arr))
+    Some(u32::from_le_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
-fn encode_resplit_sidecar<'h>(
-    edition: u8,
-    flags: u8,
-    text: &str,
-    parts: &[SidecarPart],
-    item_names: &[blaze_ids::ContentId],
-    scratch: &Frame,
-    alloc: SharedAlloc<'h>,
-) -> Option<blaze_own::Arc<[u8], SharedAlloc<'h>>> {
-    let text_len = u32::try_from(text.len()).ok()?;
-    let part_count = u32::try_from(parts.len()).ok()?;
-    let item_count = u32::try_from(item_names.len()).ok()?;
-    let total = SIDECAR_HEADER_LEN
-        .checked_add(text.len())?
-        .checked_add(parts.len().checked_mul(SIDECAR_PART_LEN)?)?
-        .checked_add(item_names.len().checked_mul(32)?)?;
-    let mut buf: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(total, scratch);
-    buf.extend_from_slice(RESPLIT_SIDECAR_MAGIC);
-    buf.push(edition);
-    buf.push(flags);
-    buf.push(0);
-    buf.push(0);
-    buf.extend_from_slice(&text_len.to_le_bytes());
-    buf.extend_from_slice(&part_count.to_le_bytes());
-    buf.extend_from_slice(&item_count.to_le_bytes());
-    buf.extend_from_slice(text.as_bytes());
-    for part in parts.iter() {
-        buf.extend_from_slice(&part.range.start.to_le_bytes());
-        buf.extend_from_slice(&part.range.end.to_le_bytes());
-        buf.extend_from_slice(&part.digest.0);
-        buf.extend_from_slice(&part.item_start.to_le_bytes());
-        buf.extend_from_slice(&part.item_end.to_le_bytes());
-        buf.extend_from_slice(&part.attr_start.to_le_bytes());
-        buf.extend_from_slice(&part.attr_end.to_le_bytes());
-    }
-    for name in item_names.iter() {
-        buf.extend_from_slice(&name.0);
-    }
-    blaze_own::Arc::try_from_slice_in(buf.as_slice(), alloc).ok()
-}
-
-struct DecodedSidecar<'a> {
-    prev_text: &'a str,
-    parts_bytes: &'a [u8],
-    part_count: usize,
-    names_bytes: &'a [u8],
-    item_count: usize,
-}
-
-impl<'a> DecodedSidecar<'a> {
-    fn parse(raw: &'a [u8], expect_edition: u8, expect_flags: u8) -> Option<DecodedSidecar<'a>> {
-        if raw.len() < SIDECAR_HEADER_LEN || raw.get(0..4)? != RESPLIT_SIDECAR_MAGIC {
-            return None;
-        }
-        if *raw.get(4)? != expect_edition || *raw.get(5)? != expect_flags {
-            return None;
-        }
-        let text_len = usize::try_from(read_u32_le(raw, 8)?).ok()?;
-        let part_count = usize::try_from(read_u32_le(raw, 12)?).ok()?;
-        let item_count = usize::try_from(read_u32_le(raw, 16)?).ok()?;
-        let text_end = SIDECAR_HEADER_LEN.checked_add(text_len)?;
-        let parts_len = part_count.checked_mul(SIDECAR_PART_LEN)?;
-        let parts_end = text_end.checked_add(parts_len)?;
-        let names_len = item_count.checked_mul(32)?;
-        let names_end = parts_end.checked_add(names_len)?;
-        if raw.len() != names_end {
-            return None;
-        }
-        let prev_text = core::str::from_utf8(raw.get(SIDECAR_HEADER_LEN..text_end)?).ok()?;
-        let parts_bytes = raw.get(text_end..parts_end)?;
-        let names_bytes = raw.get(parts_end..names_end)?;
-        Some(DecodedSidecar { prev_text, parts_bytes, part_count, names_bytes, item_count })
-    }
-
-    fn part(&self, at: usize) -> Option<SidecarPart> {
-        let base = at.checked_mul(SIDECAR_PART_LEN)?;
-        let start = read_u32_le(self.parts_bytes, base)?;
-        let end = read_u32_le(self.parts_bytes, base.checked_add(4)?)?;
-        let d_start = base.checked_add(8)?;
-        let d_end = d_start.checked_add(32)?;
-        let digest: [u8; 32] = self.parts_bytes.get(d_start..d_end)?.try_into().ok()?;
-        let item_start = read_u32_le(self.parts_bytes, base.checked_add(40)?)?;
-        let item_end = read_u32_le(self.parts_bytes, base.checked_add(44)?)?;
-        let attr_start = read_u32_le(self.parts_bytes, base.checked_add(48)?)?;
-        let attr_end = read_u32_le(self.parts_bytes, base.checked_add(52)?)?;
-        Some(SidecarPart {
-            range: blaze_surface::Range::new(start, end),
-            digest: blaze_ids::ContentId(digest),
-            item_start,
-            item_end,
-            attr_start,
-            attr_end,
+impl RegionEdge {
+    fn read(row: &[u8]) -> Option<Self> {
+        Some(Self {
+            bytes: read_u32_le(row, 0)?,
+            items: read_u32_le(row, 4)?,
+            source: blaze_ids::ContentId(row.get(8..40)?.try_into().ok()?),
+            page: blaze_ids::ContentId(row.get(40..EDGE_BYTES)?.try_into().ok()?),
         })
     }
 
-    fn name_digest(&self, at: usize) -> Option<blaze_ids::ContentId> {
-        let base = at.checked_mul(32)?;
-        let end = base.checked_add(32)?;
-        let bytes: [u8; 32] = self.names_bytes.get(base..end)?.try_into().ok()?;
-        Some(blaze_ids::ContentId(bytes))
+    fn write(self, out: &mut SVec<'_, u8>) {
+        out.extend_from_slice(&self.bytes.to_le_bytes());
+        out.extend_from_slice(&self.items.to_le_bytes());
+        out.extend_from_slice(&self.source.0);
+        out.extend_from_slice(&self.page.0);
+    }
+}
+
+impl<'h> RegionWrites<'h> {
+    fn new(edition: u8, flags: u8, alloc: SharedAlloc<'h>) -> Self {
+        let mut root = SVec::new_in(alloc);
+        root.extend_from_slice(&[edition, flags]);
+        Self { root, pages: SVec::new_in(alloc) }
+    }
+
+    fn page(&mut self, text: &str, items: u32, data: SVec<'h, u8>) -> Option<RegionEdge> {
+        let page = blaze_ids::ContentId::of(REGION_DOMAIN, &data);
+        self.pages.push((blaze_drive::Key(page), data));
+        Some(RegionEdge {
+            bytes: u32::try_from(text.len()).ok()?,
+            items,
+            source: blaze_zir::part_digest(text.as_bytes()),
+            page,
+        })
+    }
+}
+
+fn outline_regions<'h>(
+    edition: u8, flags: u8, text: &str, ranges: &[blaze_surface::Range],
+    outline: &blaze_zir::file_items::Outline<'_>, scratch: &Frame, alloc: SharedAlloc<'h>,
+) -> Option<RegionWrites<'h>> {
+    if ranges.len() < 2 || !outline.file_attrs().is_empty() || !outline.own_flags().is_empty() {
+        return None;
+    }
+    let mut writes = RegionWrites::new(edition, flags, alloc);
+    let mut level = Vec::new_in(scratch);
+    let mut cursor = 0;
+    for group in ranges.chunks(REGION_PARTS) {
+        let range = blaze_surface::Range::new(group.first()?.start, group.last()?.end);
+        let part = text.get(range.to_usize())?;
+        let mut data = SVec::new_in(alloc);
+        data.extend_from_slice(part.as_bytes());
+        let first = cursor;
+        while let Some(item) = outline.items().get(cursor) {
+            if item.range.start >= range.end {
+                break;
+            }
+            if item.range.start < range.start || item.range.end > range.end {
+                return None;
+            }
+            let at = blaze_surface::ItemIndex(u32::try_from(cursor).ok()?);
+            data.extend_from_slice(&outline.names_digest(at).0);
+            cursor += 1;
+        }
+        level.push(writes.page(part, u32::try_from(cursor - first).ok()?, data)?);
+    }
+    if cursor != outline.items().len() {
+        return None;
+    }
+    let mut height = 0u8;
+    while level.len() > 1 {
+        let mut next = Vec::new_in(scratch);
+        let mut start = 0usize;
+        for group in level.chunks(FANOUT) {
+            let mut data = SVec::new_in(alloc);
+            let mut items = 0u32;
+            let mut end = start;
+            for &edge in group {
+                edge.write(&mut data);
+                items = items.checked_add(edge.items)?;
+                end = end.checked_add(usize::try_from(edge.bytes).ok()?)?;
+            }
+            next.push(writes.page(text.get(start..end)?, items, data)?);
+            start = end;
+        }
+        level = next;
+        height = height.checked_add(1)?;
+    }
+    writes.root.push(height);
+    level.first()?.write(&mut writes.root);
+    Some(writes)
+}
+
+struct RegionEdit<'a> {
+    start: u32,
+    end: u32,
+    item: u32,
+    len: u32,
+    old: &'a str,
+    names: &'a [u8],
+}
+
+// Descend only through changed edges. For a length change, unchanged suffixes
+// are anchored from the right. Reject ambiguous cuts before publishing any page.
+struct RegionSplice<'a, 'h, F> {
+    read: F,
+    writes: RegionWrites<'h>,
+    edits: SVec<'h, RegionEdit<'a>>,
+    alloc: SharedAlloc<'h>,
+}
+
+impl<'a, 'h, F: Fn(blaze_drive::Key) -> Option<&'a [u8]>> RegionSplice<'a, 'h, F> {
+    fn splice(&mut self, edge: RegionEdge, height: u8, start: u32, item: u32, text: &str) -> Option<RegionEdge> {
+        let data = (self.read)(blaze_drive::Key(edge.page))?;
+        if blaze_ids::ContentId::of(REGION_DOMAIN, data) != edge.page {
+            return None;
+        }
+        let mut next = SVec::new_in(self.alloc);
+        if height == 0 {
+            let len = usize::try_from(edge.bytes).ok()?;
+            let old = core::str::from_utf8(data.get(..len)?).ok()?;
+            let names = data.get(len..)?;
+            if names.len() != usize::try_from(edge.items).ok()?.checked_mul(32)?
+                || blaze_zir::part_digest(old.as_bytes()) != edge.source
+            {
+                return None;
+            }
+            self.edits.push(RegionEdit { start, end: start.checked_add(edge.bytes)?, item, len: u32::try_from(text.len()).ok()?, old, names });
+            next.extend_from_slice(text.as_bytes());
+            next.extend_from_slice(names);
+        } else {
+            if data.is_empty() || data.len() > FANOUT * EDGE_BYTES || data.len() % EDGE_BYTES != 0 {
+                return None;
+            }
+            let mut offset = 0usize;
+            let mut count = 0u32;
+            let mut old_bytes = 0u32;
+            let mut delta = i64::try_from(text.len()).ok()? - i64::from(edge.bytes);
+            for row in data.chunks_exact(EDGE_BYTES) {
+                let child = RegionEdge::read(row)?;
+                let end = offset.checked_add(usize::try_from(child.bytes).ok()?)?;
+                if text.as_bytes().get(offset..end).is_some_and(|s| blaze_zir::part_digest(s) == child.source) {
+                    next.extend_from_slice(row);
+                    offset = end;
+                } else {
+                    let end = usize::try_from(i64::try_from(end).ok()?.checked_add(delta)?).ok()?;
+                    delta = 0;
+                    self.splice(child, height - 1, start.checked_add(old_bytes)?, item.checked_add(count)?, text.get(offset..end)?)?.write(&mut next);
+                    offset = end;
+                }
+                old_bytes = old_bytes.checked_add(child.bytes)?;
+                count = count.checked_add(child.items)?;
+            }
+            if count != edge.items || offset != text.len() || old_bytes != edge.bytes {
+                return None;
+            }
+        }
+        self.writes.page(text, edge.items, next)
     }
 }
 
 fn shift_u32_signed(value: u32, delta: i64) -> Option<u32> {
     let shifted = i64::from(value).checked_add(delta)?;
     u32::try_from(shifted).ok()
+}
+
+fn outline_item_parts<A: core::alloc::Allocator + Copy>(
+    job_name: Name,
+    file: crate::signature::SignatureFile,
+    outline: &blaze_zir::file_items::Outline<'_>,
+    text: &str,
+    base: u32,
+    parts: &mut Vec<blaze_drive::Part, A>,
+) -> Option<()> {
+    for (index, item) in outline.items().iter().enumerate() {
+        if work::checked_body(outline, item).is_some() || work::expansion_entry(outline, item, text) {
+            let name = work::body_name(job_name, outline, item, text);
+            parts.push(blaze_drive::Part {
+                name,
+                locate: Locate::Source(crate::body_types::body_source(item.hash)),
+                place: base.checked_add(item.range.start)?,
+            });
+        }
+        if crate::signature::is_signature_entry(outline, item) {
+            let at = blaze_surface::ItemIndex(u32::try_from(index).ok()?);
+            let name = file.entry(outline, item, text);
+            parts.push(blaze_drive::Part {
+                name,
+                locate: Locate::Source(crate::engine_heads::outline_head_source(outline, at, text)),
+                place: base.checked_add(item.range.start)?,
+            });
+        }
+    }
+    Some(())
 }
 
 fn has_file_part_item(items: &[blaze_surface::Item]) -> bool {
@@ -18245,6 +18380,7 @@ fn has_file_part_item(items: &[blaze_surface::Item]) -> bool {
 fn record_from_clean_outline<'h>(
     job_name: Name,
     path: &str,
+    edition: work::FileEdition,
     expect: blaze_ids::ContentId,
     text: &str,
     outline: &blaze_zir::file_items::Outline<'_>,
@@ -18267,34 +18403,14 @@ fn record_from_clean_outline<'h>(
         locate: Locate::Source(surface),
         place: 0,
     });
-    for item in outline.items() {
-        if work::checked_body(outline, item).is_some() || work::expansion_entry(outline, item, text) {
-            let name = work::body_name(job_name, outline, item, text);
-            parts.push(blaze_drive::Part {
-                name,
-                locate: Locate::Source(crate::body_types::body_source(item.hash)),
-                place: item.range.start,
-            });
-        }
-    }
-    for (index, item) in outline.items().iter().enumerate() {
-        if crate::signature::is_signature_entry(outline, item) {
-            let at = blaze_surface::ItemIndex(u32::try_from(index).ok()?);
-            let name = file.entry(outline, item, text);
-            parts.push(blaze_drive::Part {
-                name,
-                locate: Locate::Source(crate::engine_heads::outline_head_source(outline, at, text)),
-                place: item.range.start,
-            });
-        }
-    }
+    outline_item_parts(job_name, file, outline, text, 0, &mut parts)?;
     if let Some(rules) = lints.as_ref()
         && let Err(what) = crate::lints::parts_in(
             outline,
             text,
             path,
             file.subject(),
-            crate::lints::marks_of(text, text),
+            crate::lints::marks_for_file(edition, text),
             rules,
             erased.handle(),
             &mut parts,
@@ -18311,15 +18427,14 @@ fn record_from_clean_outline<'h>(
     Some(Ok(made))
 }
 
-/// Incremental huge-file outline via `blaze_zir::resplit` + `outline_item` + `Assembled`:
-/// re-parses and re-hashes ONLY the changed top-level part(s) when a reboot-proof `"BFR1"` CAS
-/// sidecar and prior `FileItems` record are available and top-level item structure/surface stood.
+/// A structural change requires a new outline. Stable surface edits replace only
+/// touched syntax pages and merge fresh parts into the stored name order.
 #[expect(clippy::too_many_arguments, reason = "incremental resplit outline edge")]
 fn try_resplit_outline<'h>(
     job_name: Name,
     path: &str,
     edition_byte: u8,
-    edition: blaze_surface::Edition,
+    edition: work::FileEdition,
     flags: u8,
     expect: blaze_ids::ContentId,
     text: &str,
@@ -18327,7 +18442,7 @@ fn try_resplit_outline<'h>(
     stored: &crate::engine_answer::Stored<'_>,
     scratch: &Frame,
     alloc: SharedAlloc<'h>,
-) -> Option<(work::Record<SharedAlloc<'h>>, blaze_own::Arc<[u8], SharedAlloc<'h>>)> {
+) -> Option<(work::Record<SharedAlloc<'h>>, RegionWrites<'h>)> {
     let header = stored.header(job_name).ok()??;
     if header.facts.phase.stage != Stage::Outlines || header.facts.failed {
         return None;
@@ -18349,240 +18464,221 @@ fn try_resplit_outline<'h>(
             return None;
         }
     };
-    let sidecar = DecodedSidecar::parse(sidecar_bytes, edition_byte, flags)?;
     let prev_record = crate::engine_store::outline_from(job_name, prev_key, prev_rec_bytes, scratch).ok()?;
+    splice_outline(job_name, path, edition_byte, edition, flags, expect, text, lints, &prev_record,
+        sidecar_bytes, |key| match stored.snapshot_record(key) {
+            Ok(page) => page,
+            Err(error) => {
+                bstd::error::ignored(error, Ignore::ResplitSnapshot);
+                None
+            }
+        }, scratch, alloc)
+}
+
+#[expect(clippy::too_many_arguments, reason = "verified source, previous answer and region reader")]
+fn splice_outline<'a, 'h, A: core::alloc::Allocator + Copy>(
+    job_name: Name,
+    path: &str,
+    edition_byte: u8,
+    edition: work::FileEdition,
+    flags: u8,
+    expect: blaze_ids::ContentId,
+    text: &str,
+    lints: Option<blaze_lint::RuleSet>,
+    prev_record: &work::Record<A>,
+    sidecar_bytes: &[u8],
+    read: impl Fn(blaze_drive::Key) -> Option<&'a [u8]>,
+    scratch: &Frame,
+    alloc: SharedAlloc<'h>,
+) -> Option<(work::Record<SharedAlloc<'h>>, RegionWrites<'h>)> {
+    if sidecar_bytes.len() != 3 + EDGE_BYTES || sidecar_bytes.get(..2)? != [edition_byte, flags] {
+        return None;
+    }
+    let height = *sidecar_bytes.get(2)?;
+    let root = RegionEdge::read(sidecar_bytes.get(3..)?)?;
+    if height > 8 {
+        return None;
+    }
+    let mut splice = RegionSplice {
+        read,
+        writes: RegionWrites::new(edition_byte, flags, alloc),
+        edits: SVec::new_in(alloc),
+        alloc,
+    };
+    let next = splice.splice(root, height, 0, 0, text)?;
+    splice.writes.root.push(height);
+    next.write(&mut splice.writes.root);
+    let edits = splice.edits.as_slice();
+    if edits.is_empty() {
+        return None;
+    }
     let prev_payload = prev_record.payload_bytes().ok()?;
     let prev_view = blaze_surface::FileItemsView::read(prev_payload).ok()?;
-    if prev_view.file_attrs().next().is_some() || prev_view.errors().next().is_some() || prev_view.len() != sidecar.item_count {
+    if prev_view.file_attrs().next().is_some() || prev_view.errors().next().is_some() || prev_view.len() != usize::try_from(root.items).ok()? {
         return None;
     }
     let erased = blaze_own::Erased::new(scratch);
-    let mut prev_parts: blaze_own::Vec<blaze_zir::Part, &Frame> = blaze_own::Vec::with_capacity_in(sidecar.part_count, scratch);
-    let mut prev_meta: blaze_own::Vec<SidecarPart, &Frame> = blaze_own::Vec::with_capacity_in(sidecar.part_count, scratch);
-    for i in 0..sidecar.part_count {
-        let p = sidecar.part(i)?;
-        prev_meta.push(p);
-        prev_parts.push(blaze_zir::Part { range: p.range, digest: p.digest });
-    }
-    if prev_parts.is_empty() {
-        return None;
-    }
-    let resplit = blaze_zir::resplit(sidecar.prev_text, prev_parts.as_slice(), text, erased.handle());
-    if !resplit.synced {
-        return None;
-    }
-    let prefix_parts = prev_meta.partition_point(|p| p.range.end <= resplit.rescanned.start);
-    let delta: i64 = i64::try_from(text.len()).ok()?.checked_sub(i64::try_from(sidecar.prev_text.len()).ok()?)?;
-    let old_suffix_byte = shift_u32_signed(resplit.rescanned.end, -delta)?;
-    let old_suffix_start = prev_meta.binary_search_by_key(&old_suffix_byte, |p| p.range.start).ok()?;
-    if old_suffix_start <= prefix_parts {
-        return None;
-    }
-    let suffix_count = prev_meta.len().checked_sub(old_suffix_start)?;
-    let new_suffix_start = resplit.parts.len().checked_sub(suffix_count)?;
-    if new_suffix_start <= prefix_parts {
-        return None;
-    }
-    let changed_new_parts = resplit.parts.get(prefix_parts..new_suffix_start)?;
-    if changed_new_parts.is_empty() || changed_new_parts.len() > RESPLIT_MAX_CHANGED_PARTS {
-        return None;
-    }
-    let old_start = prev_meta.get(prefix_parts)?.range.start;
-    let old_end = prev_meta.get(old_suffix_start)?.range.start;
-    let old_item_start = prev_meta.get(prefix_parts)?.item_start;
-    let old_item_end = prev_meta.get(old_suffix_start)?.item_start;
-    let old_attr_start = prev_meta.get(prefix_parts)?.attr_start;
-    let old_attr_end = prev_meta.get(old_suffix_start)?.attr_start;
-    let old_changed_text = sidecar.prev_text.get(usize::try_from(old_start).ok()?..usize::try_from(old_end).ok()?)?;
-    let new_changed_text = text.get(usize::try_from(resplit.rescanned.start).ok()?..usize::try_from(resplit.rescanned.end).ok()?)?;
-    if old_changed_text.contains("include") || new_changed_text.contains("include") {
-        return None;
-    }
-
-    // Outline ONLY the changed part(s) and assemble them with `Assembled`.
-    let mut part_outlines: blaze_own::Vec<(u32, blaze_zir::file_items::Outline<'_>), &Frame> =
-        blaze_own::Vec::with_capacity_in(changed_new_parts.len(), scratch);
-    for p in changed_new_parts.iter() {
-        let rel_base = p.range.start.checked_sub(resplit.rescanned.start)?;
-        let part_text = text.get(usize::try_from(p.range.start).ok()?..usize::try_from(p.range.end).ok()?)?;
-        let out = blaze_zir::file_items::outline_item(part_text, edition, erased.handle());
-        if !out.file_attrs().is_empty() || !out.own_flags().is_empty() || !out.errors().is_empty() {
-            return None;
-        }
-        part_outlines.push((rel_base, out));
-    }
-    let assembled = blaze_zir::Assembled::new(
-        part_outlines.iter().map(|(base, out)| (*base, out)),
-        erased.handle(),
-    );
-    let changed_outline = assembled.to_outline(erased.handle());
-    if !changed_outline.file_attrs().is_empty()
-        || !changed_outline.own_flags().is_empty()
-        || !changed_outline.errors().is_empty()
-        || has_file_part_item(changed_outline.items())
-    {
-        return None;
-    }
-    let old_item_count = usize::try_from(old_item_end.checked_sub(old_item_start)?).ok()?;
-    if changed_outline.items().len() != old_item_count {
-        return None;
-    }
-
-    // Verify top-level item identity, disambiguator invariance, and surface invariance.
-    let mut skip_until: usize = 0;
-    let mut prev_top_end_old: usize = 0;
-    let mut prev_top_end_new: usize = 0;
-    let mut top_trivia_equal = true;
-    for (local_idx, new_item) in changed_outline.items().iter().enumerate() {
-        let old_idx_u32 = old_item_start.checked_add(u32::try_from(local_idx).ok()?)?;
-        let old_fi = prev_view.item(blaze_surface::ItemIndex(old_idx_u32))?;
-        let old_item = old_fi.item;
-        if old_item.kind() != new_item.kind()
-            || matches!(
-                old_item.detail,
-                blaze_surface::ItemDetail::Mod { inline: false, .. }
-                    | blaze_surface::ItemDetail::MacroCall { .. }
-            )
-        {
-            return None;
-        }
-        let expected_old_parent = new_item
-            .parent
-            .map(|p| p.0.checked_add(old_item_start).map(blaze_surface::ItemIndex));
-        let expected_old_parent = match expected_old_parent {
-            None => None,
-            Some(Some(idx)) => Some(idx),
-            Some(None) => return None,
-        };
-        if old_item.parent != expected_old_parent {
-            return None;
-        }
-        if new_item.parent.is_none() {
-            let new_name = new_item.name?;
-            if old_item.disambiguator != 0 || old_item.name.is_none() {
-                return None;
-            }
-            if old_fi.name != new_item.text(new_changed_text, new_name) {
-                return None;
-            }
-            let old_rel_start = usize::try_from(old_item.range.start.checked_sub(old_start)?).ok()?;
-            let old_rel_end = usize::try_from(old_item.range.end.checked_sub(old_start)?).ok()?;
-            let new_rel_start = usize::try_from(new_item.range.start).ok()?;
-            let new_rel_end = usize::try_from(new_item.range.end).ok()?;
-            if old_changed_text.get(prev_top_end_old..old_rel_start)
-                != new_changed_text.get(prev_top_end_new..new_rel_start)
-            {
-                top_trivia_equal = false;
-            }
-            prev_top_end_old = old_rel_end;
-            prev_top_end_new = new_rel_end;
-        }
-        if local_idx >= skip_until {
-            let old_names = sidecar.name_digest(usize::try_from(old_idx_u32).ok()?)?;
-            let new_names = changed_outline.names_digest(blaze_surface::ItemIndex(u32::try_from(local_idx).ok()?));
-            if old_names != new_names {
-                return None;
-            }
-            if new_item.kind() == blaze_surface::ItemKind::Function {
-                skip_until = new_item.end.at().max(local_idx + 1);
-            }
-        }
-    }
-    if old_changed_text.get(prev_top_end_old..) != new_changed_text.get(prev_top_end_new..) {
-        top_trivia_equal = false;
-    }
-
-    // Check lint incremental preconditions when linting is enabled.
+    let extensions = edition.extensions(text);
     let file_sig = crate::signature::SignatureFile::new(path.as_bytes());
     let file_subject = file_sig.subject();
-    let marks = crate::lints::marks_of(text, text);
-    if let Some(rules) = lints {
-        if !top_trivia_equal || crate::lints::reads_own_heads(marks, path) {
-            return None;
-        }
-        let marked_rules = crate::lints::effective_rules(marks, rules, path);
-        if marked_rules.runs(blaze_lint::Rule::UnusedImport)
-            || (marked_rules.runs(blaze_lint::Rule::VariantCount) && text.contains("enum"))
-            || (marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
-                && changed_outline.items().iter().any(|item| {
-                    item.parent.is_none()
-                        && matches!(
-                            item.kind(),
-                            blaze_surface::ItemKind::Use
-                                | blaze_surface::ItemKind::Module
-                                | blaze_surface::ItemKind::ExternCrate
-                        )
-                }))
+    let marks = crate::lints::marks_for_file(edition, text);
+    let mut changes = Vec::new_in(scratch);
+    let mut delta = 0i64;
+    for edit in edits {
+        let old_start = edit.start;
+        let old_item_start = edit.item;
+        let old_changed_text = edit.old;
+        let base = shift_u32_signed(old_start, delta)?;
+        let end = base.checked_add(edit.len)?;
+        let new_changed_text = text.get(blaze_surface::Range::new(base, end).to_usize())?;
+        delta += i64::from(edit.len) - i64::from(edit.end - old_start);
+        if new_changed_text.contains("include")
+            || (base != 0 && new_changed_text.starts_with("#!"))
+            || (base == 0 && edition.extensions(old_changed_text) != extensions)
         {
             return None;
         }
-    }
-
-    // Splice `FileItems` items and attrs arrays.
-    let old_attr_count = old_attr_end.checked_sub(old_attr_start)?;
-    let mut new_changed_attrs_len = 0u32;
-    for (_, part_out) in part_outlines.iter() {
-        for item in part_out.items() {
-            new_changed_attrs_len = new_changed_attrs_len.checked_add(u32::try_from(part_out.attrs(item).len()).ok()?)?;
-        }
-    }
-    // Verify total attrs in `changed_outline` by scanning its items (attrs are contiguous).
-    let mut changed_attrs: blaze_own::Vec<blaze_surface::Attr, &Frame> =
-        blaze_own::Vec::with_capacity_in(usize::try_from(new_changed_attrs_len).ok()?, scratch);
-    let mut new_items: blaze_own::Vec<blaze_surface::Item, &Frame> =
-        blaze_own::Vec::with_capacity_in(prev_view.len(), scratch);
-    let mut all_attrs: blaze_own::Vec<blaze_surface::Attr, &Frame> =
-        blaze_own::Vec::new_in(scratch);
-
-    let attr_delta: i64 = i64::from(new_changed_attrs_len).checked_sub(i64::from(old_attr_count))?;
-    let mut prefix_items_iter = prev_view.items();
-    let prefix_item_n = usize::try_from(old_item_start).ok()?;
-    for _ in 0..prefix_item_n {
-        let fi = prefix_items_iter.next()?;
-        let start = u32::try_from(all_attrs.len()).ok()?;
-        for attr in prev_view.attrs(&fi.item) {
-            all_attrs.push(attr);
-        }
-        let end = u32::try_from(all_attrs.len()).ok()?;
-        let mut item = fi.item;
-        item.attrs = blaze_surface::AttrSpan { start, end };
-        new_items.push(item);
-    }
-    for _ in 0..old_item_count {
-        let _ = prefix_items_iter.next()?;
-    }
-    for new_item in changed_outline.items() {
-        let start = u32::try_from(all_attrs.len()).ok()?;
-        for &attr in changed_outline.attrs(new_item) {
-            all_attrs.push(attr);
-            changed_attrs.push(attr);
-        }
-        let end = u32::try_from(all_attrs.len()).ok()?;
-        let mut item = *new_item;
-        item.range = item.range.shifted(resplit.rescanned.start);
-        item.parent = match item.parent {
-            None => None,
-            Some(p) => Some(blaze_surface::ItemIndex(p.0.checked_add(old_item_start)?)),
-        };
-        item.end = blaze_surface::ItemIndex(item.end.0.checked_add(old_item_start)?);
-        item.attrs = blaze_surface::AttrSpan { start, end };
-        new_items.push(item);
-    }
-    if u32::try_from(changed_attrs.len()).ok()? != new_changed_attrs_len {
-        return None;
-    }
-    for fi in prefix_items_iter {
-        let start = u32::try_from(all_attrs.len()).ok()?;
-        for attr in prev_view.attrs(&fi.item) {
-            all_attrs.push(attr);
-        }
-        let end = u32::try_from(all_attrs.len()).ok()?;
-        let mut item = fi.item;
-        item.range = blaze_surface::Range::new(
-            shift_u32_signed(item.range.start, delta)?,
-            shift_u32_signed(item.range.end, delta)?,
+        let changed_outline = blaze_zir::file_items::outline_with_extensions(
+            new_changed_text, edition.syntax, blaze_zir::Bodies::Skipped, extensions, erased.handle(),
         );
-        item.attrs = blaze_surface::AttrSpan { start, end };
+        if !changed_outline.file_attrs().is_empty() || !changed_outline.own_flags().is_empty()
+            || !changed_outline.errors().is_empty() || has_file_part_item(changed_outline.items())
+            || changed_outline.items().len() != edit.names.len() / 32
+        {
+            return None;
+        }
+        // Verify top-level item identity, disambiguator invariance, and surface invariance.
+        let mut prev_top_end_old: usize = 0;
+        let mut prev_top_end_new: usize = 0;
+        let mut top_trivia_equal = true;
+        for (local_idx, new_item) in changed_outline.items().iter().enumerate() {
+            let old_idx_u32 = old_item_start.checked_add(u32::try_from(local_idx).ok()?)?;
+            let old_fi = prev_view.item(blaze_surface::ItemIndex(old_idx_u32))?;
+            let old_item = old_fi.item;
+            if old_item.kind() != new_item.kind()
+                || matches!(
+                    old_item.detail,
+                    blaze_surface::ItemDetail::Mod { inline: false, .. }
+                        | blaze_surface::ItemDetail::MacroCall { .. }
+                )
+            {
+                return None;
+            }
+            let expected_old_parent = new_item
+                .parent
+                .map(|p| p.0.checked_add(old_item_start).map(blaze_surface::ItemIndex));
+            let expected_old_parent = match expected_old_parent {
+                None => None,
+                Some(Some(idx)) => Some(idx),
+                Some(None) => return None,
+            };
+            if old_item.parent != expected_old_parent {
+                return None;
+            }
+            if new_item.parent.is_none() {
+                if old_item.disambiguator != new_item.disambiguator
+                    || old_item.name.is_some() != new_item.name.is_some()
+                    || new_item.name.is_some_and(|name| old_fi.name != new_item.text(new_changed_text, name))
+                {
+                    return None;
+                }
+                let old_rel_start = usize::try_from(old_item.range.start.checked_sub(old_start)?).ok()?;
+                let old_rel_end = usize::try_from(old_item.range.end.checked_sub(old_start)?).ok()?;
+                let new_rel_start = usize::try_from(new_item.range.start).ok()?;
+                let new_rel_end = usize::try_from(new_item.range.end).ok()?;
+                if old_changed_text.get(prev_top_end_old..old_rel_start)
+                    != new_changed_text.get(prev_top_end_new..new_rel_start)
+                {
+                    top_trivia_equal = false;
+                }
+                prev_top_end_old = old_rel_end;
+                prev_top_end_new = new_rel_end;
+            }
+            let old_names = edit.names.get(local_idx * 32..local_idx * 32 + 32)?;
+            let new_names = changed_outline.names_digest(blaze_surface::ItemIndex(u32::try_from(local_idx).ok()?));
+            if old_names != new_names.0 {
+                return None;
+            }
+        }
+        if old_changed_text.get(prev_top_end_old..) != new_changed_text.get(prev_top_end_new..) {
+            top_trivia_equal = false;
+        }
+
+        // Check lint incremental preconditions when linting is enabled.
+        if let Some(rules) = lints {
+            if crate::lints::reads_own_heads(marks, path) {
+                return None;
+            }
+            let marked_rules = crate::lints::effective_rules(marks, rules, path);
+            if marked_rules.runs(blaze_lint::Rule::UnusedImport)
+                || (marked_rules.runs(blaze_lint::Rule::VariantCount) && text.contains("enum"))
+                || (marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
+                    && changed_outline.items().iter().any(|item| {
+                        item.parent.is_none()
+                            && matches!(
+                                item.kind(),
+                                blaze_surface::ItemKind::Use
+                                    | blaze_surface::ItemKind::Module
+                                    | blaze_surface::ItemKind::ExternCrate
+                            )
+                    }))
+            {
+                return None;
+            }
+        }
+
+        // Keep the cold grouping canonical. The lexer cuts only after a
+        // complete top-level brace or semicolon with compatible lookahead.
+        // Preserve the lookahead token at a noninitial leaf.
+        let cuts = blaze_zir::split_top_level(new_changed_text, erased.handle());
+        if !top_trivia_equal
+            || old_changed_text.as_bytes().last() != new_changed_text.as_bytes().last()
+            || cuts.len() > REGION_PARTS
+            || (edit.end < root.bytes && cuts.len() != REGION_PARTS)
+            || (base != 0 && old_changed_text.split_whitespace().next()
+                != new_changed_text.split_whitespace().next())
+        {
+            return None;
+        }
+        changes.push((base, new_changed_text, changed_outline, delta));
+    }
+
+    // The public FileItems wire format has absolute offsets and one contiguous
+    // attribute table. Materialize it once at the publication boundary.
+    let mut new_items = Vec::with_capacity_in(prev_view.len(), scratch);
+    let mut all_attrs = Vec::new_in(scratch);
+    let mut changed = 0;
+    let mut shift = 0;
+    for (index, fi) in prev_view.items().enumerate() {
+        let index = u32::try_from(index).ok()?;
+        while let Some(edit) = edits.get(changed) {
+            if index < edit.item.checked_add(u32::try_from(edit.names.len() / 32).ok()?)? {
+                break;
+            }
+            shift = changes.get(changed)?.3;
+            changed += 1;
+        }
+        let start = u32::try_from(all_attrs.len()).ok()?;
+        let mut item = if let Some(edit) = edits.get(changed).filter(|e| e.item <= index) {
+            let (base, _, outline, _) = changes.get(changed)?;
+            let mut item = *outline.items().get(usize::try_from(index - edit.item).ok()?)?;
+            all_attrs.extend_from_slice(outline.attrs(&item));
+            item.range = item.range.shifted(*base);
+            if let Some(parent) = &mut item.parent {
+                parent.0 = parent.0.checked_add(edit.item)?;
+            }
+            item.end.0 = item.end.0.checked_add(edit.item)?;
+            item
+        } else {
+            let mut item = fi.item;
+            all_attrs.extend(prev_view.attrs(&item));
+            item.range = blaze_surface::Range::new(
+                shift_u32_signed(item.range.start, shift)?,
+                shift_u32_signed(item.range.end, shift)?,
+            );
+            item
+        };
+        item.attrs = blaze_surface::AttrSpan { start, end: u32::try_from(all_attrs.len()).ok()? };
         new_items.push(item);
     }
 
@@ -18603,114 +18699,76 @@ fn try_resplit_outline<'h>(
     // regenerate only the changed part(s)' `BodyCheck`, `Signature`, and `Lint` unit parts.
     let file_lint_name = crate::lints::file_lints_name(file_subject);
     let unit_0_name = crate::lints::unit_name_of(file_subject, None);
-    let mut parts: Vec<blaze_drive::Part, SharedAlloc<'h>> = Vec::with_capacity_in(prev_record.parts.len(), alloc);
-    let mut lint_units: blaze_own::Vec<blaze_drive::Part, &Frame> = blaze_own::Vec::new_in(scratch);
-    let mut kept_surface = false;
-
+    let mut kept = Vec::new_in(scratch);
+    let mut lint_units = Vec::new_in(scratch);
     for &part in prev_record.parts.iter() {
-        match part.name.kind {
-            Kind::Surface => {
-                kept_surface = true;
-                parts.push(part);
+        let mut moved = part;
+        if part.name.kind == Kind::Lint && (lints.is_none() || part.name == file_lint_name) {
+            continue;
+        }
+        if part.name.kind != Kind::Surface && part.name != unit_0_name {
+            let at = edits.partition_point(|edit| edit.end <= part.place);
+            if edits.get(at).is_some_and(|edit| edit.start <= part.place) {
+                continue;
             }
-            Kind::Lint => {
-                if lints.is_none() || part.name == file_lint_name {
-                    continue;
-                }
-                if part.name == unit_0_name {
-                    lint_units.push(part);
-                } else if part.place < old_start {
-                    lint_units.push(part);
-                } else if part.place >= old_end {
-                    let mut moved = part;
-                    moved.place = shift_u32_signed(moved.place, delta)?;
-                    lint_units.push(moved);
-                }
-            }
-            Kind::BodyCheck | Kind::Signature => {
-                if part.place < old_start {
-                    parts.push(part);
-                } else if part.place >= old_end {
-                    let mut moved = part;
-                    moved.place = shift_u32_signed(moved.place, delta)?;
-                    parts.push(moved);
-                }
-            }
-            _ => {
-                let mut moved = part;
-                if moved.place >= old_end {
-                    moved.place = shift_u32_signed(moved.place, delta)?;
-                }
-                parts.push(moved);
+            if at > 0 {
+                moved.place = shift_u32_signed(part.place, changes.get(at - 1)?.3)?;
             }
         }
-    }
-    if !kept_surface {
-        return None;
-    }
-
-    // Add fresh `BodyCheck` and `Signature` parts from `changed_outline`.
-    for item in changed_outline.items() {
-        if work::checked_body(&changed_outline, item).is_some()
-            || work::expansion_entry(&changed_outline, item, new_changed_text)
-        {
-            let name = work::body_name(job_name, &changed_outline, item, new_changed_text);
-            let place = resplit.rescanned.start.checked_add(item.range.start)?;
-            parts.push(blaze_drive::Part {
-                name,
-                locate: Locate::Source(crate::body_types::body_source(item.hash)),
-                place,
-            });
-        }
-    }
-    for (index, item) in changed_outline.items().iter().enumerate() {
-        if crate::signature::is_signature_entry(&changed_outline, item) {
-            let at = blaze_surface::ItemIndex(u32::try_from(index).ok()?);
-            let name = file_sig.entry(&changed_outline, item, new_changed_text);
-            let place = resplit.rescanned.start.checked_add(item.range.start)?;
-            parts.push(blaze_drive::Part {
-                name,
-                locate: Locate::Source(crate::engine_heads::outline_head_source(&changed_outline, at, new_changed_text)),
-                place,
-            });
-        }
-    }
-
-    // Add fresh `Lint` unit parts from `changed_outline` and rebuild `file_part` in exact unit order.
-    if let Some(rules) = lints.as_ref() {
-        let marked_rules = crate::lints::effective_rules(marks, *rules, path);
-        let file_battery_bound = if marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
-            && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
-        {
-            blaze_lint::module_battery_bound(new_items.as_slice(), 0, text)
-        } else {
-            0
-        };
-        let mut fresh_lints: blaze_own::Vec<blaze_drive::Part, &Frame> = blaze_own::Vec::new_in(scratch);
-        crate::lints::parts_with_battery_bound::<crate::lints::Keyed, _>(
-            &changed_outline,
-            new_changed_text,
-            path,
-            file_subject,
-            marks,
-            rules,
-            file_battery_bound,
-            erased.handle(),
-            &mut fresh_lints,
-        )
-        .ok()?;
-        for part in fresh_lints.into_iter().skip(1) {
-            let mut moved = part;
-            moved.place = resplit.rescanned.start.checked_add(moved.place)?;
+        if moved.name.kind == Kind::Lint {
             lint_units.push(moved);
         }
-        lint_units.sort_unstable_by_key(|p| (p.name != unit_0_name, p.place));
-        let whole_lint = crate::lints::file_part(file_subject, lint_units.as_slice());
-        parts.extend(lint_units.iter().copied());
-        parts.push(whole_lint);
+        kept.push(moved);
     }
+    let mut fresh = Vec::new_in(scratch);
+    for &(base, new_changed_text, ref changed_outline, _) in &changes {
+        outline_item_parts(job_name, file_sig, changed_outline, new_changed_text, base, &mut fresh)?;
 
-    parts.sort_unstable_by_key(|part| part.name);
+        // Add fresh `Lint` unit parts from `changed_outline` and rebuild `file_part` in exact unit order.
+        if let Some(rules) = lints.as_ref() {
+            let marked_rules = crate::lints::effective_rules(marks, *rules, path);
+            let file_battery_bound = if marked_rules.runs(blaze_lint::Rule::PreferBstdBattery)
+                && marks.scope(crate::lints::file_scope(path)).test == blaze_lint::TestBits::NONE
+            {
+                blaze_lint::module_battery_bound(new_items.as_slice(), 0, text)
+            } else {
+                0
+            };
+            let mut fresh_lints: blaze_own::Vec<blaze_drive::Part, &Frame> = blaze_own::Vec::new_in(scratch);
+            crate::lints::parts_with_battery_bound::<crate::lints::Keyed, _>(
+                changed_outline,
+                new_changed_text,
+                path,
+                file_subject,
+                marks,
+                rules,
+                file_battery_bound,
+                erased.handle(),
+                &mut fresh_lints,
+            )
+            .ok()?;
+            for part in fresh_lints.into_iter().skip(1) {
+                let mut moved = part;
+                moved.place = base.checked_add(moved.place)?;
+                lint_units.push(moved);
+                fresh.push(moved);
+            }
+        }
+    }
+    if lints.is_some() {
+        lint_units.sort_unstable_by_key(|p| (p.name != unit_0_name, p.place));
+        fresh.push(crate::lints::file_part(file_subject, lint_units.as_slice()));
+    }
+    fresh.sort_unstable_by_key(|part| part.name);
+    let mut parts = Vec::with_capacity_in(kept.len().checked_add(fresh.len())?, alloc);
+    let mut pending = fresh.into_iter().peekable();
+    for part in kept {
+        while pending.peek().is_some_and(|other| other.name < part.name) {
+            parts.push(pending.next()?);
+        }
+        parts.push(part);
+    }
+    parts.extend(pending);
     let mut made = work::Record::new_in(job_name, alloc);
     made.out = work::parts_out(&parts);
     made.parts = parts;
@@ -18718,44 +18776,95 @@ fn try_resplit_outline<'h>(
     made.paths.extend_from_slice(&prev_record.paths);
     made.path_bytes.extend_from_slice(&prev_record.path_bytes);
 
-    // Build updated `"BFR1"` sidecar so the next edit (even after a reboot) stays on `resplit`.
-    let mut next_meta: blaze_own::Vec<SidecarPart, &Frame> = blaze_own::Vec::with_capacity_in(resplit.parts.len(), scratch);
-    next_meta.extend_from_slice(&prev_meta[..prefix_parts]);
-    let mut cur_item = old_item_start;
-    let mut cur_attr = old_attr_start;
-    for (p, (_, part_out)) in changed_new_parts.iter().zip(part_outlines.iter()) {
-        let n_items = u32::try_from(part_out.items().len()).ok()?;
-        let mut n_attrs = 0u32;
-        for item in part_out.items() {
-            n_attrs = n_attrs.checked_add(u32::try_from(part_out.attrs(item).len()).ok()?)?;
+    Some((made, splice.writes))
+}
+
+#[test]
+fn blaze_resplit_reuses_neighbor_and_matches_full_outline() {
+    let path = "test.bl";
+    check_blaze_resplit(path, work::FileEdition::from(blaze_surface::Edition::E2024).for_path(path), None);
+}
+
+#[test]
+fn blaze_resplit_matches_cold_package_edition_lint_keys() {
+    // No file attribute or extension reveals the package edition.
+    let edition = work::FileEdition {
+        syntax: blaze_surface::Edition::E2024,
+        blaze: Some(edition::BlazeEdition::LATEST),
+    };
+    let rules = blaze_lint::RuleSet::only(&[blaze_lint::Rule::BlazeEditionAsCast]);
+    check_blaze_resplit("src/module.rs", edition, Some(rules));
+}
+
+#[cfg(test)]
+fn check_blaze_resplit(path: &str, edition: work::FileEdition, lints: Option<blaze_lint::RuleSet>) {
+    let scratch = Frame::new(bstd::mem::Tag::Query).expect("outline test frame");
+    let erased = blaze_own::Erased::new(&scratch);
+    let alloc = SharedAlloc::global();
+    let name = Name::file(path.as_bytes());
+    let before = "fn read() -> u32 using cap: Cap { 1 }
+fn a() {} fn b() {} fn c() {} fn d() {} fn e() {} fn f() {} fn g() {}
+fn tail() {}";
+    let after = before.replace("{ 1 }", "{ 123 }");
+    let source = |text: &str| blaze_ids::ContentId::of(crate::sweep::FILE_DOMAIN, text.as_bytes());
+    let parse = |text: &str| blaze_zir::file_items::outline_with_extensions(
+        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text), erased.handle(),
+    );
+    let whole = parse(before);
+    assert!(whole.errors().is_empty());
+    let ranges = blaze_zir::split_top_level(before, erased.handle());
+    let tree = outline_regions(edition.byte(), 0, before, &ranges, &whole, &scratch, alloc).expect("cold tree");
+    assert_eq!(tree.pages.len(), 3);
+    let record = |text: &str| {
+        let outline = parse(text);
+        let record = record_from_clean_outline(
+            name, path, edition, source(text), text, &outline, lints, &scratch, alloc,
+        ).expect("clean file").ok().expect("outline");
+        if let Some(rules) = &lints {
+            // Use the cold work::outline_file inputs independently of both regional paths.
+            let mut cold = Vec::new_in(&scratch);
+            crate::lints::parts_in(
+                &outline, text, path, crate::signature::SignatureFile::new(path.as_bytes()).subject(),
+                crate::lints::marks_for_file(edition, text), rules, erased.handle(), &mut cold,
+            ).expect("cold lint keys");
+            cold.sort_unstable_by_key(|part| part.name);
+            assert!(cold.len() > 2);
+            assert!(record.parts.iter().filter(|part| part.name.kind == Kind::Lint).eq(cold.iter()));
         }
-        next_meta.push(SidecarPart {
-            range: p.range,
-            digest: p.digest,
-            item_start: cur_item,
-            item_end: cur_item.checked_add(n_items)?,
-            attr_start: cur_attr,
-            attr_end: cur_attr.checked_add(n_attrs)?,
-        });
-        cur_item = cur_item.checked_add(n_items)?;
-        cur_attr = cur_attr.checked_add(n_attrs)?;
-    }
-    for (p, old_p) in resplit.parts[new_suffix_start..].iter().zip(prev_meta[old_suffix_start..].iter()) {
-        next_meta.push(SidecarPart {
-            range: p.range,
-            digest: p.digest,
-            item_start: old_p.item_start,
-            item_end: old_p.item_end,
-            attr_start: shift_u32_signed(old_p.attr_start, attr_delta)?,
-            attr_end: shift_u32_signed(old_p.attr_end, attr_delta)?,
-        });
-    }
-    let mut next_names: blaze_own::Vec<blaze_ids::ContentId, &Frame> = blaze_own::Vec::with_capacity_in(sidecar.item_count, scratch);
-    for i in 0..sidecar.item_count {
-        next_names.push(sidecar.name_digest(i)?);
-    }
-    let next_sidecar = encode_resplit_sidecar(edition_byte, flags, text, next_meta.as_slice(), next_names.as_slice(), scratch, alloc)?;
-    Some((made, next_sidecar))
+        record
+    };
+    let previous = record(before);
+    let reads = core::cell::Cell::new(0);
+    let (patched, next) = splice_outline(
+        name, path, edition.byte(), edition, 0, source(&after), &after, lints, &previous,
+        &tree.root, |key| {
+            reads.set(reads.get() + 1);
+            tree.pages.iter().find(|(id, _)| *id == key).map(|(_, data)| data.as_slice())
+        }, &scratch, alloc,
+    ).expect("incremental Blaze outline");
+    assert_eq!(reads.get(), 2);
+    assert_eq!(next.pages.len(), 2);
+    let expected = record(&after);
+    assert_eq!(patched.parts.as_slice(), expected.parts.as_slice());
+    assert_eq!(patched.out, expected.out);
+    assert_eq!(patched.payload.as_slice(), expected.payload.as_slice());
+
+    // The next edit changes the reused leaf. Its start moved with the first
+    // edit, and the previous leaf is available only through the new root.
+    let later = after.replace("tail() {}", "tail() { let _ = 4; }");
+    reads.set(0);
+    let (again, _) = splice_outline(
+        name, path, edition.byte(), edition, 0, source(&later), &later, lints, &patched,
+        &next.root, |key| {
+            reads.set(reads.get() + 1);
+            next.pages.iter().chain(tree.pages.iter())
+                .find(|(id, _)| *id == key).map(|(_, data)| data.as_slice())
+        }, &scratch, alloc,
+    ).expect("second edit spans two generations of pages");
+    assert_eq!(reads.get(), 2);
+    let expected = record(&later);
+    assert_eq!(again.parts.as_slice(), expected.parts.as_slice());
+    assert_eq!(again.payload.as_slice(), expected.payload.as_slice());
 }
 
 struct FileOutlinePool<'c, 'h> {
@@ -18792,15 +18901,14 @@ impl blaze_zir::OutlinePar for FileOutlinePool<'_, '_> {
     }
 }
 
-/// Cold or structural large-file outline: split, outline and hash on the live pool, then
-/// build the BFR1 sidecar and the same record as the whole-file parser.
-#[expect(clippy::too_many_arguments, reason = "parallel huge-file outline edge")]
-fn outline_large_file_parallel<'h>(
+/// Cold and structural edits use the same syntax and region boundaries.
+#[expect(clippy::too_many_arguments, reason = "parallel source outline edge")]
+fn outline_source_regions<'h>(
     cx: &Cx,
     job_name: Name,
     path: &str,
     edition_byte: u8,
-    edition: blaze_surface::Edition,
+    edition: work::FileEdition,
     flags: u8,
     expect: blaze_ids::ContentId,
     text: &str,
@@ -18808,105 +18916,23 @@ fn outline_large_file_parallel<'h>(
     workers: NonZeroU32,
     scratch: &Frame,
     alloc: SharedAlloc<'h>,
-) -> (Option<Result<work::Record<SharedAlloc<'h>>, Why>>, Option<blaze_own::Arc<[u8], SharedAlloc<'h>>>) {
+) -> (Option<Result<work::Record<SharedAlloc<'h>>, Why>>, Option<RegionWrites<'h>>) {
     let erased = blaze_own::Erased::new(scratch);
     let par = FileOutlinePool { cx, workers, alloc };
     let chunks = usize::try_from(workers.get()).unwrap_or(usize::MAX);
     let (whole, ranges) = blaze_zir::file_items::outline_parallel_with_ranges(
-        text, edition, blaze_zir::Bodies::Skipped, blaze_zir::Extensions::NONE,
+        text, edition.syntax, blaze_zir::Bodies::Skipped, edition.extensions(text),
         chunks, &par, erased.handle(),
     );
     if ranges.is_empty() {
         return (None, None);
     }
-    let ranges_slice = ranges.as_slice();
-    let mut digests: blaze_own::Vec<blaze_ids::ContentId, &Frame> = blaze_own::Vec::with_capacity_in(ranges.len(), scratch);
-    digests.resize(ranges.len(), blaze_ids::ContentId([0; 32]));
-    if ranges.len() >= 16 && workers.get() > 1 {
-        let grain = crate::par_split::balanced_grain(ranges.len(), workers, 8);
-        let text_bytes = text.as_bytes();
-        crate::par_split::for_each_mut::<_, bstd::task::TaskError, _>(
-            cx,
-            workers,
-            digests.as_mut_slice(),
-            grain,
-            "outline huge-file part digests",
-            64 << 10,
-            |_cx: &Cx, base: usize, slice: &mut [blaze_ids::ContentId]| {
-                for (offset, slot) in slice.iter_mut().enumerate() {
-                    if let Some(r) = ranges_slice.get(base + offset)
-                        && let (Ok(start), Ok(end)) = (usize::try_from(r.start), usize::try_from(r.end))
-                        && let Some(bytes) = text_bytes.get(start..end)
-                    {
-                        *slot = blaze_zir::part_digest(bytes);
-                    }
-                }
-                Ok(())
-            },
-        ).expect("large-file part digest batch");
-    } else {
-        blaze_zir::part_digests::<blaze_zir::SideBySide>(text.as_bytes(), ranges_slice, digests.as_mut_slice());
-    }
-
-    let sidecar = if whole.file_attrs().is_empty() && whole.errors().is_empty() {
-        let mut meta: blaze_own::Vec<SidecarPart, &Frame> = blaze_own::Vec::with_capacity_in(ranges.len(), scratch);
-        let items = whole.items();
-        let mut item_cursor = 0usize;
-        let mut cur_attr = 0u32;
-        let mut ok = true;
-        for (r, d) in ranges_slice.iter().zip(digests.iter()) {
-            let Ok(item_start) = u32::try_from(item_cursor) else { ok = false; break };
-            let attr_start = cur_attr;
-            while let Some(item) = items.get(item_cursor) {
-                if item.range.start >= r.end {
-                    break;
-                }
-                if item.range.start < r.start || item.range.end > r.end {
-                    ok = false;
-                    break;
-                }
-                let Some(next) = u32::try_from(whole.attrs(item).len()).ok().and_then(|n| cur_attr.checked_add(n)) else {
-                    ok = false;
-                    break;
-                };
-                cur_attr = next;
-                item_cursor += 1;
-            }
-            if !ok {
-                break;
-            }
-            let Ok(item_end) = u32::try_from(item_cursor) else { ok = false; break };
-            meta.push(SidecarPart {
-                range: *r,
-                digest: *d,
-                item_start,
-                item_end,
-                attr_start,
-                attr_end: cur_attr,
-            });
-        }
-        if item_cursor != items.len() {
-            ok = false;
-        }
-        if ok {
-            let mut names: blaze_own::Vec<blaze_ids::ContentId, &Frame> = blaze_own::Vec::with_capacity_in(whole.items().len(), scratch);
-            for i in 0..whole.items().len() {
-                if let Ok(idx) = u32::try_from(i) {
-                    names.push(whole.names_digest(blaze_surface::ItemIndex(idx)));
-                }
-            }
-            if names.len() == whole.items().len() {
-                encode_resplit_sidecar(edition_byte, flags, text, meta.as_slice(), names.as_slice(), scratch, alloc)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    let record = record_from_clean_outline(job_name, path, edition, expect, text, &whole, lints, scratch, alloc);
+    let sidecar = if matches!(&record, Some(Ok(_))) {
+        outline_regions(edition_byte, flags, text, ranges.as_slice(), &whole, scratch, alloc)
     } else {
         None
     };
-    let record = record_from_clean_outline(job_name, path, expect, text, &whole, lints, scratch, alloc);
     (record, sidecar)
 }
 
@@ -18918,7 +18944,7 @@ fn outline_one<'h>(cx: &Cx, root: &Dir<ReadWrite>, stamps: &FromMeta, want: &Wan
     Ok((one, probed))
 }
 
-/// [`outline_one`] with incremental huge-file `blaze_zir::resplit` + `"BFR1"` sidecars and
+/// [`outline_one`] with persistent syntax regions and
 /// zero-copy in-hand file bytes forwarded to `LintsStage`.
 #[expect(clippy::too_many_arguments, reason = "file outline worker edge with optional resplit base")]
 fn outline_one_extra<'h>(
@@ -18954,9 +18980,7 @@ fn outline_one_extra<'h>(
     let outline_source = want.outline_source(edition_source_id, flags);
     let mut extra = OutlineExtra::default();
 
-    // Fast path for normal Rust source files: read & verify once in `scratch`, capture verified
-    // bytes for `LintsStage::keep_text`, and engage `resplit` / parallel `Assembled` for large
-    // files (`>= 64 KiB`).
+    // Verify source once before sharing it with region parsing and linting.
     if flags & (sweep::ABSENT | sweep::BOTH) == 0
         && !crate::data_include::is_data(want.edition)
         && let Ok(real_path_str) = core::str::from_utf8(&path)
@@ -18980,56 +19004,40 @@ fn outline_one_extra<'h>(
             && u32::try_from(text.len()).is_ok()
             && let Some(file_edition) = work::FileEdition::from_byte(want.edition)
         {
-            let edition = file_edition.syntax;
-            let plain_rust = file_edition.blaze.is_none()
-                && !edition::is_bl_file(real_path_str)
-                && blaze_zir::detect_blaze_extensions(text) == blaze_zir::Extensions::NONE;
-            if text.len() >= HUGE_FILE_RESPLIT_BYTES && plain_rust {
-                // Isolate large-file fast-path scratch allocations from the task's bump frame so
-                // a `None` fallthrough (e.g., `mod foo;` / `include`) or unwind never leaks frame
-                // headroom into `work::outline_file`.
-                if let Some(last) = stored
-                    && let Ok(resplit_frame) = Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other)
-                    && let Ok(Some((record, sidecar))) = work::unwinding(|| {
-                        try_resplit_outline(want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, last, &resplit_frame, alloc)
-                    })
-                {
-                    extra.sidecar = Some((want.name, sidecar));
-                    return Ok((
-                        Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made: Ok(record) },
-                        probed,
-                        extra,
-                    ));
-                }
-                if let Ok(large_frame) = Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other)
-                    && let Ok((maybe_record, maybe_sidecar)) = work::unwinding(|| {
-                        outline_large_file_parallel(cx, want.name, real_path_str, want.edition, edition, flags, raw_source, text, effective_lints, workers, &large_frame, alloc)
-                    })
-                {
-                    if let Some(sidecar) = maybe_sidecar {
-                        extra.sidecar = Some((want.name, sidecar));
+            let edition = file_edition.for_path(real_path_str);
+            let (made, sidecar) = match Frame::with_reserve(scratch.reserved(), bstd::mem::Tag::Other) {
+                Err(_) => (Some(Err(Why::Refused {
+                    what: "could not reserve the outline frame",
+                    rule: "blaze-cli engine_check.rs, outline_one_extra",
+                })), None),
+                Ok(mut frame) => match work::unwinding(|| {
+                    if let Some(last) = stored {
+                        let region_frame = frame.reset_guard(scratch.reserved());
+                        if let Some((record, writes)) = try_resplit_outline(
+                            want.name, real_path_str, want.edition, edition, flags, raw_source,
+                            text, effective_lints, last, &region_frame, alloc,
+                        ) {
+                            return (Some(Ok(record)), Some(writes));
+                        }
                     }
-                    if let Some(made) = maybe_record {
-                        return Ok((
-                            Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made },
-                            probed,
-                            extra,
-                        ));
-                    }
-                }
-            } else if plain_rust {
-                let fast = work::unwinding(|| {
-                    let erased = blaze_own::Erased::new(scratch);
-                    let outline = blaze_zir::file_items::outline(text, edition, erased.handle());
-                    record_from_clean_outline(want.name, real_path_str, raw_source, text, &outline, effective_lints, scratch, alloc)
-                });
-                if let Ok(Some(made)) = fast {
-                    return Ok((
-                        Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made },
-                        probed,
-                        extra,
-                    ));
-                }
+                    outline_source_regions(
+                        cx, want.name, real_path_str, want.edition, edition, flags, raw_source,
+                        text, effective_lints, workers, &frame, alloc,
+                    )
+                }) {
+                    Ok(result) => result,
+                    Err(work::Panicked) => (Some(Err(Why::Panicked {
+                        used: frame.peak() as u64, limit: frame.reserved() as u64,
+                    })), None),
+                },
+            };
+            if let Some(made) = made {
+                extra.sidecar = sidecar.map(|writes| (want.name, writes));
+                return Ok((
+                    Outlined { name: want.name, path, source: edition_source_id, outline_source, edition: want.edition, made },
+                    probed,
+                    extra,
+                ));
             }
         }
     }
