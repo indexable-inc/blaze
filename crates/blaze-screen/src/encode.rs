@@ -23,6 +23,28 @@ use crate::test_tui::{TestTuiAction, encode_test_tui_action};
 /// it is. An erase is EL from the cursor: what the draw wrote, and nothing before it.
 pub fn encode_status(frame: &StatusFrame<'_>, terminal: &Terminal, out: &mut dyn fmt::Write) -> fmt::Result {
     match frame {
+        StatusFrame::Remote { label, cols, unicode } => {
+            out.write_str("\x1b[?2026h\x1b[?7l\r\x1b[2K")?;
+            let mut text = LineBuf::<{ crate::TARGET_BYTES + 3 }>::new();
+            let end = if *unicode { "…" } else { "..." };
+            let room = usize::from(*cols).saturating_sub(1);
+            let mut left = room.saturating_sub(columns(end));
+            for cluster in blaze_unicode::graphemes(label) {
+                if cluster.chars().any(char::is_control) {
+                    continue;
+                }
+                let width = blaze_unicode::str_width(cluster);
+                if width > left {
+                    break;
+                }
+                text.write_str(cluster)?;
+                left -= width;
+            }
+            fitting(&mut text, end, room)?;
+            painted(out, terminal, Token::Dim, text.as_str())?;
+            out.write_str("\x1b[?7h\x1b[?2026l")
+        }
+        StatusFrame::EraseRemote => out.write_str("\r\x1b[2K"),
         StatusFrame::Erase => {
             out.write_str("\x1b[K")?;
             write_osc_progress(out, OscProgress::Clear, terminal.progress, terminal.tmux)

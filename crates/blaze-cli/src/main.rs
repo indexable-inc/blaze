@@ -1721,7 +1721,7 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
                     bstd::error::ignored(error, Ignore::SaidOnStderr);
                     Ok(exit)
                 }
-                Ok(false) if starts_a_program => match err.line(cx, format_args!("error: {error}")) {
+                Ok(false) if starts_a_program => match write_program_error(cx, &args, env.as_ref(), &err, &error) {
                     Ok(()) => {
                         bstd::error::ignored(error, Ignore::SaidOnStderr);
                         Ok(exit)
@@ -1741,11 +1741,11 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         // D86 and the ladder's L6: any failure of `run` or `test` before the program starts
         // (manifest, check, build, start, or a stub that stopped it) exits `program::NOT_RUN`,
         // never 1, which a program's `main` returning `Err` also exits with (std's
-        // `process.rs`, `Termination for Result`). The line's form is bstd's exit path's.
+        // `process.rs`, `Termination for Result`).
         Err(error) if starts_a_program || matches!(error, CliError::Ran { .. }) => {
-            let said = err.line(cx, format_args!("error: {error}"));
+            let said = write_program_error(cx, &args, env.as_ref(), &err, &error);
             match said {
-                // Said on stderr in bstd's form: the status is this error's answer.
+                // Said on stderr: the status is this error's answer.
                 Ok(()) => {
                     bstd::error::ignored(error, Ignore::SaidOnStderr);
                     Ok(Status(program::NOT_RUN))
@@ -1760,6 +1760,81 @@ fn run(cx: &Cx, io: Io, heap: bstd::mem::Heap) -> Result<Status, Error> {
         }
         other => other.map_err(Error::from),
     }
+}
+
+/// Render pre-launch failures once, after the live line has been erased. Recover display
+/// options from the CLI parser so flags after the guest separator have no effect here.
+fn write_program_error(
+    cx: &Cx,
+    args: &Args,
+    env: Option<&bstd::env::Env>,
+    err: &Out,
+    error: &CliError,
+) -> Result<(), CliError> {
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut argv = Vec::with_capacity_in(args.len(), frame);
+    argv.extend(args.each().skip(1));
+    let mut view = None;
+    let mut color = Choice::Auto;
+    if let Ok(bstd::cli::ParseOutcome::Matched(parsed)) =
+        bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle())
+    {
+        view = parsed.opt("view").and_then(View::parse);
+        if let Some(word) = parsed.opt("color")
+            && let Ok(selected) = choice(word)
+        {
+            color = selected;
+        }
+    }
+    let words = bstd::mem::format_in!(frame, "{error}");
+    write_run_diagnostic(cx, err, env, view, color, words.as_str())
+}
+
+fn diagnostic_caps(
+    env: Option<&bstd::env::Env>,
+    err: &Out,
+    color: Choice,
+) -> Result<blaze_report::frame::Caps, CliError> {
+    if !err.is_terminal()
+        || env_var(env, "BLAZE_UI")? == Some("plain")
+        || env_var(env, "TF_BUILD")?.is_some_and(|value| !matches!(value, "" | "false" | "0"))
+    {
+        return Ok(blaze_report::frame::Caps::LINES);
+    }
+    print::report_caps(env, err, color)
+}
+
+fn write_run_diagnostic(
+    cx: &Cx,
+    err: &Out,
+    env: Option<&bstd::env::Env>,
+    view: Option<View>,
+    color: Choice,
+    words: &str,
+) -> Result<(), CliError> {
+    use blaze_report::frame::{self, plain};
+
+    let frame = cx.frame();
+    let erased = blaze_own::Erased::new(frame);
+    let mut drawn = blaze_own::AString::new_in(erased.handle());
+    match plain::view(view, err.is_terminal()) {
+        View::Json => plain::json_refused(&mut drawn, words),
+        mode @ (View::Agent | View::Person) => {
+            let caps = if mode == View::Person {
+                diagnostic_caps(env, err, color)?
+            } else {
+                frame::Caps::LINES
+            };
+            let mut lines = words.lines();
+            let headline = lines.next().unwrap_or("");
+            let mut details = Vec::new_in(frame);
+            details.extend(lines);
+            frame::message(&mut drawn, blaze_report::Severity::Error, headline, details.as_slice(), caps);
+        }
+    }
+    err.write_all(cx, drawn.as_bytes())?;
+    Ok(())
 }
 
 /// Re-parse `args` against `BLAZE_APP` to render a TTY-aware `bstd::cli` diagnostic (emerald/teal
@@ -1924,10 +1999,12 @@ fn command(
     // `blaze run '{...}'`, `blaze check '{...}'` decode strictly via `blaze-api` (refusing
     // unknown fields with a crisp `FixBox` hint) and lower into the exact same command core.
     let expanded_json_args = if matches!(spec.name, "check" | "build" | "run" | "test") {
-        match expand_json_spec_args(cx, spec.name, args, err, heap)? {
+        match expand_json_spec_args(cx, spec.name, args, err, env, heap)? {
             JsonSpecExpansion::Passthrough => None,
             JsonSpecExpansion::Expanded(synth) => Some(synth),
-            JsonSpecExpansion::ReportedError => return Ok(Status::FAILED),
+            JsonSpecExpansion::ReportedError => {
+                return Ok(if matches!(spec.name, "run" | "test") { Status(program::NOT_RUN) } else { Status::FAILED });
+            }
         }
     } else {
         None
@@ -2086,6 +2163,7 @@ fn expand_json_spec_args(
     sub: &str,
     args: &Args,
     err: &Out,
+    env: Option<&bstd::env::Env>,
     heap: &'static blaze_own::Heap,
 ) -> Result<JsonSpecExpansion, CliError> {
     let Some(first_arg) = args.get(2) else {
@@ -2099,6 +2177,7 @@ fn expand_json_spec_args(
         emit_json_spec_fix_box(
             cx,
             err,
+            env,
             sub,
             "inline JSON spec cannot be mixed with extra CLI flags; put all options inside the JSON object",
             heap,
@@ -2111,7 +2190,7 @@ fn expand_json_spec_args(
             Ok(spec) => spec.to_cli_argv_in(alloc),
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
                 return Ok(JsonSpecExpansion::ReportedError);
             }
         },
@@ -2119,7 +2198,7 @@ fn expand_json_spec_args(
             Ok(spec) => spec.to_cli_argv_in(alloc),
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
                 return Ok(JsonSpecExpansion::ReportedError);
             }
         },
@@ -2127,7 +2206,7 @@ fn expand_json_spec_args(
             Ok(spec) => spec.to_cli_argv_in(alloc),
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
                 return Ok(JsonSpecExpansion::ReportedError);
             }
         },
@@ -2135,7 +2214,7 @@ fn expand_json_spec_args(
             Ok(spec) => spec.to_cli_argv_in(alloc),
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{e}");
-                emit_json_spec_fix_box(cx, err, sub, msg.as_str(), heap)?;
+                emit_json_spec_fix_box(cx, err, env, sub, msg.as_str(), heap)?;
                 return Ok(JsonSpecExpansion::ReportedError);
             }
         },
@@ -2152,11 +2231,12 @@ fn expand_json_spec_args(
 fn emit_json_spec_fix_box(
     cx: &Cx,
     err: &Out,
+    env: Option<&bstd::env::Env>,
     sub: &str,
     detail: &str,
     heap: &'static blaze_own::Heap,
 ) -> Result<(), CliError> {
-    use blaze_report::frame::{Caps, FixBox, FixOption, fix_box};
+    use blaze_report::frame::{FixBox, FixOption, fix_box, message};
 
     let example_json = match sub {
         "build" => {
@@ -2174,20 +2254,21 @@ fn emit_json_spec_fix_box(
         _ => r#"blaze eval 'crates.named("blaze-*").check()'"#,
     };
 
-    err.line(cx, format_args!("error: invalid `{sub}` JSON spec: {detail}"))?;
     let mut rendered = blaze_own::AString::new_in(heap.alloc());
-    let caps = if err.is_terminal() { Caps::RICH } else { Caps::LINES };
+    let caps = diagnostic_caps(env, err, Choice::Auto)?;
+    let headline = bstd::mem::format_in!(cx.frame(), "invalid `{sub}` JSON spec: {detail}");
+    message(&mut rendered, blaze_report::Severity::Error, headline.as_str(), &[], caps);
     let options = [
         FixOption {
-            label: "Pass a valid strict JSON spec (emit: jit | precompiled | bundle | standalone)",
+            label: "Pass a valid JSON spec",
             file_hint: "",
             command: example_json,
             code_lines: &[],
         },
         FixOption {
-            label: "Or use Blaze's primary typed relational REPL (`blaze eval` / `blaze repl`)",
+            label: if sub == "run" { "Or pass the arguments directly" } else { "Or use `blaze eval`" },
             file_hint: "",
-            command: example_repl,
+            command: if sub == "run" { "blaze run -p demo --bin app -- --help" } else { example_repl },
             code_lines: &[],
         },
     ];
@@ -4201,6 +4282,79 @@ mod tests {
     }
 
     #[test]
+    fn directory_read_hint_parses_without_consuming_program_arguments() {
+        let args = target_args(&[
+            "blaze", "run", "--grant", "fs-read=.", "github:BurntSushi/ripgrep", "--", "ends up underfull",
+        ]);
+        let parsed = flags(&args).expect("parse directory grant");
+        assert_eq!(parsed.program.as_slice(), &["ends up underfull"]);
+        let wire = program::encode_grants_wire(&parsed, true, blaze_own::testing::heap().alloc())
+            .expect("encode grants")
+            .expect("remote grant wire");
+        assert_eq!(wire.as_str(), "1:fs-read=.");
+    }
+
+    #[test]
+    fn invalid_inline_specs_respect_plain_terminals_and_program_exit_codes() {
+        use bstd::term::{Size, Tty};
+
+        for sub in ["run", "test", "build", "check"] {
+            let mut world = SimWorld::new(1, Limits::USUAL);
+            world.args = ["blaze", sub, "{"].into_iter().map(Into::into).collect();
+            world.env.push(("BLAZE_UI".into(), "plain".into()));
+            world.ttys[1] = Tty::Terminal(Some(Size { cols: 80, rows: 24 }));
+            let io = Io::simulated(world);
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let clock = io.need_clock().expect("clock");
+            let mut phases = crate::tests::engine_check_tests::boxed(|| Phases::new(clock.clone()));
+            let status = command(
+                &cx, &io.need_args().expect("args"), &io.need_fs().expect("fs"), io.env().as_ref(),
+                io.net().as_ref(), &io.need_host().expect("host"), clock, &mut io.need_rng().expect("rng"),
+                &io.need_out().expect("stdout"), &io.need_err().expect("stderr"), &mut phases,
+                blaze_own::testing::heap(),
+            ).expect("report invalid JSON");
+            let expected = if matches!(sub, "run" | "test") { program::NOT_RUN } else { Status::FAILED.0 };
+            assert_eq!(status.0, expected);
+            let text = std::string::String::from_utf8(io.script(|host| host.err.clone()).expect("host")).expect("UTF-8");
+            assert!(text.starts_with("error: invalid ") && !text.contains('\x1b') && !text.contains('╭'), "{text:?}");
+            if sub == "run" {
+                assert!(text.contains("blaze run -p demo --bin app -- --help"), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn program_errors_use_the_stderr_view_and_ignore_guest_options() {
+        use bstd::term::{Size, Tty};
+
+        let render = |view: &str, tty: bool| {
+            let args = target_args(&[
+                "blaze", "run", "--view", view, "github:BurntSushi/ripgrep", "--", "--color=never",
+            ]);
+            let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+            if tty {
+                io.script(|host| host.ttys[1] = Tty::Terminal(Some(Size { cols: 80, rows: 24 })))
+                    .expect("terminal");
+            }
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
+            let err = io.need_err().expect("stderr");
+            let error = CliError::Text {
+                what: "no attested prebuilt for `rg`\nRemove `--require-attested` to build from source.",
+            };
+            write_program_error(&cx, &args, None, &err, &error).expect("write");
+            std::string::String::from_utf8(io.script(|host| host.err.clone()).expect("host")).expect("UTF-8")
+        };
+        let rich = render("person", true);
+        assert!(rich.contains('\x1b') && !rich.contains('`'), "{rich:?}");
+        let plain = render("person", false);
+        assert_eq!(plain, "error: no attested prebuilt for `rg`\n  Remove `--require-attested` to build from source.\n");
+        assert_eq!(render("agent", true), plain);
+        let json = render("json", true);
+        assert!(json.starts_with("{\"refused\":") && !json.contains('\x1b'));
+        assert_eq!(json.lines().count(), 1);
+    }
+
+    #[test]
     fn build_and_check_parse_repeated_and_comma_separated_targets() {
         use graph::TargetTriple::{Aarch64UnknownLinuxGnu, X86_64UnknownLinuxGnu};
 
@@ -4766,7 +4920,7 @@ mod tests {
             "build",
             r#"{"packages":["blaze-api","blaze-repl"],"emit":"precompiled","profile":"release"}"#,
         ]);
-        match expand_json_spec_args(&cx, "build", &valid_args, &err_out, heap).expect("expand valid") {
+        match expand_json_spec_args(&cx, "build", &valid_args, &err_out, None, heap).expect("expand valid") {
             JsonSpecExpansion::Expanded(synth) => {
                 let parsed = flags(&synth).expect("expanded BuildSpec args must parse cleanly");
                 assert_eq!(parsed.emit, Some(blaze_api::EmitMode::Precompiled));
@@ -4781,7 +4935,7 @@ mod tests {
             "build",
             r#"{"emit":{"standalone":{"link":"full","lto":"full"}},"profile":"release"}"#,
         ]);
-        match expand_json_spec_args(&cx, "build", &standalone_full_json, &err_out, heap)
+        match expand_json_spec_args(&cx, "build", &standalone_full_json, &err_out, None, heap)
             .expect("expand standalone full json")
         {
             JsonSpecExpansion::Expanded(synth) => {
@@ -4800,7 +4954,7 @@ mod tests {
         }
 
         let bad_args = make_args(&["blaze", "build", r#"{"emit":"lazy","bogus":1}"#]);
-        let outcome = expand_json_spec_args(&cx, "build", &bad_args, &err_out, heap).expect("bad json");
+        let outcome = expand_json_spec_args(&cx, "build", &bad_args, &err_out, None, heap).expect("bad json");
         assert!(matches!(outcome, JsonSpecExpansion::ReportedError));
         let rendered_err = std::string::String::from_utf8(
             io.script(|host| host.err.clone()).expect("a simulated host"),

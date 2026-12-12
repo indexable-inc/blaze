@@ -488,29 +488,29 @@ fn own_var<'e>(env: &'e bstd::env::Env, name: &str) -> Result<Option<&'e str>, O
 
 impl fmt::Display for OwnError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rule = "`blaze run` did not start the program (run.md piece 6)";
+        let rule = "could not start the program";
         match self {
             OwnError::FleetJumpStart(error) => f.write_str(error),
-            OwnError::WarmPlan(error) => write!(f, "{rule}: warm slot planning failed: {error}"),
+            OwnError::WarmPlan(error) => write!(f, "{rule}: could not prepare the cached program: {error}"),
             OwnError::Parent(error) => write!(f, "{error}"),
             OwnError::Loop(error) => write!(f, "{error}"),
             OwnError::Missing(missing) => write!(f, "{rule}: {missing}"),
             OwnError::NoLauncherFolder { exe } => write!(f, "{rule}: this binary's path `{exe}` has no folder, and `{LAUNCHER}` is looked for beside it"),
             OwnError::NotStarted { launcher, exe, there, error } => match there {
-                Beside::Absent => write!(f, "{rule}: no `{LAUNCHER}` beside `{exe}` (looked for at `{launcher}`): it is built with blaze and installed next to it ({error})"),
-                Beside::Present => write!(f, "{rule}: the launcher `{launcher}` is there and did not start: {error}"),
-                Beside::NotLooked(why) => write!(f, "{rule}: the launcher `{launcher}` did not start: {error}; whether it is there could not be looked at: {why}"),
+                Beside::Absent => write!(f, "{rule}: no `{LAUNCHER}` beside `{exe}` (looked for at `{launcher}`): {error}. Reinstall Blaze to restore the launcher."),
+                Beside::Present => write!(f, "{rule}: `{launcher}` failed to start: {error}"),
+                Beside::NotLooked(why) => write!(f, "{rule}: `{launcher}` failed to start: {error}. Could not check the file: {why}"),
             },
             OwnError::GrantsNotHosted { count, form } => write!(
                 f,
-                "{rule}: {count} `--grant` given, and the program's entry is `{}`, not bstd's hosted entry: only a hosted program is handed grants (run.md, \"What a program is given\")",
+                "{rule}: {count} named grant(s) require a hosted program. Remove the named grants for this `{}` entry.",
                 form.word()
             ),
             OwnError::HostGrant(error) => write!(f, "{rule}: {error}"),
             OwnError::Grants(error) => write!(f, "{rule}: {error}"),
-            OwnError::StartList(error) => write!(f, "`blaze run` did not start the program (run.md stage 7): {error}"),
+            OwnError::StartList(error) => write!(f, "{rule}: {error}"),
             OwnError::Pgo(error) => write!(f, "{rule}: {error}"),
-            OwnError::OpenWithoutTelemetry { why } => write!(f, "{rule}: `--open` needs live telemetry, and {why}"),
+            OwnError::OpenWithoutTelemetry { why } => write!(f, "`--open` needs live telemetry. {why}. Run again without `--open`."),
             OwnError::Out(error) => write!(f, "`blaze run`: the error stream: {error}"),
             OwnError::EnvName(error) => write!(f, "{rule}: {error}"),
             OwnError::EnvNotAllowed(error) => write!(f, "{rule}: {error}"),
@@ -536,8 +536,8 @@ pub enum Beside {
 /// file's name is stat'ed there.
 fn beside(cx: &Cx, fs: &bstd::fs::Fs, launcher: &str, frame: &Frame) -> Beside {
     let not_looked = |why: &dyn fmt::Display| Beside::NotLooked(std::boxed::Box::from(bstd::mem::format_in!(frame, "{why}").as_str()));
-    let Some((folder, file)) = launcher.rsplit_once('/') else { return not_looked(&"the path has no folder") };
-    let Some((parent, name)) = folder.rsplit_once('/') else { return not_looked(&"the folder is not an absolute path") };
+    let Some((folder, file)) = blaze_paths::split_parent(launcher) else { return not_looked(&"the path has no folder") };
+    let Some((parent, name)) = blaze_paths::split_parent(folder) else { return not_looked(&"the folder is not an absolute path") };
     let parent = if parent.is_empty() { "/" } else { parent };
     let (name, file) = match (Path::new(name), Path::new(file)) {
         (Ok(name), Ok(file)) => (name, file),
@@ -1201,6 +1201,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             match pulled {
                 Ok(true) => fleet_hydrated = true,
                 Ok(false) => {}
+                // The CLI reports the refusal after clearing the remote status row.
+                Err(why) if overrides.is_remote => return Err(OwnError::FleetJumpStart(why)),
                 Err(why) => {
                     fleet_stats.rejected_untrusted = fleet_stats.rejected_untrusted.max(1);
                     err.line(cx, format_args!("blaze run fleet PGO: {why} ({fleet_stats})")).map_err(OwnError::Out)?;
@@ -1895,12 +1897,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     }
     let line = head.line;
     let entry = bstd::mem::format_in!(frame, "{line}");
-    // 3. Default JIT runs execute directly in 1 process (`blaze_launch_rt::run_mode::run_in_process`)
-    // with zero sockets and zero `blaze-launcher` spawn; resolve an external launcher path only
-    // for comptime confinement, simulated DST runs, or targets without in-process JIT.
-    let needs_external_launcher =
-        line.form == EntryForm::Comptime || cx.is_simulated() || !IN_PROCESS_JIT_SUPPORTED;
-    let exe = if needs_external_launcher && overrides.launcher.is_none() {
+    // 3. Resolve the binary and start it from the same decision. A grant wire only
+    // takes effect at process startup, including a remote checkout's empty grant set.
+    let route = launch_route(line.form, cx.is_simulated(), grants_wire);
+    let exe = if route != LaunchRoute::InProcess && overrides.launcher.is_none() {
         Some(host.exe().map_err(OwnError::Missing)?)
     } else {
         None
@@ -1963,10 +1963,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         vars.push((blaze_launch::WARM_BOOT_IMAGE_ENV, path.as_str()));
         vars.push((blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, digest.as_str()));
     }
-    // Live shared-memory telemetry ring (non-comptime, opt-out via `BLAZE_NO_TELEMETRY=1`);
-    // opening the Explore web page is opt-in via `blaze run --open`.
-    let no_telemetry = own_var(env, "BLAZE_NO_TELEMETRY")?.is_some();
-    let run_stem = if line.form != EntryForm::Comptime && !no_telemetry {
+    // A telemetry ring needs write access to the user's home. Do not create it
+    // or publish a viewer path for a sandboxed child.
+    let run_stem = if route != LaunchRoute::WithGrants
+        && line.form != EntryForm::Comptime
+        && own_var(env, "BLAZE_NO_TELEMETRY")?.is_none()
+    {
         let cert = today.certificate.prefix();
         Some(bstd::mem::format_in!(
             frame,
@@ -2015,8 +2017,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         let name = bstd::mem::format_in!(frame, "{}.build.json", stem.as_str());
         publish_run_file(cx, dir, name.as_str(), body.as_bytes(), files);
     }
-    let telemetry = match (line.form, no_telemetry, telem_path.as_ref()) {
+    let telemetry = match (line.form, route, telem_path.as_ref()) {
         (_, _, Some(path)) => Telemetry::On(path.as_str()),
+        (_, LaunchRoute::WithGrants, None) => Telemetry::Restricted,
         (EntryForm::Comptime, _, None) => Telemetry::Comptime,
         (_, _, None) => Telemetry::DisabledByEnv,
     };
@@ -2109,6 +2112,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                 launch.clock,
                 &spawner,
                 &started,
+                route,
                 #[cfg(any(
                     all(target_os = "macos", target_arch = "aarch64"),
                     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -2668,7 +2672,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.push(ptr);
         walked.push(rec);
     }
-    if fleet_stats.pgo_hits != 0 {
+    if !overrides.is_remote && fleet_stats.pgo_hits != 0 {
         fleet_stats.count_used(&fleet_warmed, &pre_opt_cas_keys, &opt_cas_keys);
         keep_unsaid(&mut unsaid, err.line(cx, format_args!("blaze run fleet PGO: {fleet_stats}")));
     }
@@ -3070,12 +3074,12 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     })
 }
 
-/// Whether live telemetry is enabled for this run: disabled by `BLAZE_NO_TELEMETRY` or on a
-/// compile-time entry.
+/// The live telemetry ring or the reason this launch cannot use it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Telemetry<'a> {
     On(&'a str),
     Comptime,
+    Restricted,
     DisabledByEnv,
 }
 
@@ -3096,9 +3100,12 @@ fn explore_env<'e>(
             }
             Ok(())
         }
-        (blaze_run::viewer::OpenExplore::No, Telemetry::Comptime | Telemetry::DisabledByEnv) => Ok(()),
+        (blaze_run::viewer::OpenExplore::No, Telemetry::Comptime | Telemetry::Restricted | Telemetry::DisabledByEnv) => Ok(()),
+        (blaze_run::viewer::OpenExplore::Open, Telemetry::Restricted) => {
+            Err(OwnError::OpenWithoutTelemetry { why: "Sandboxed runs disable telemetry" })
+        }
         (blaze_run::viewer::OpenExplore::Open, Telemetry::Comptime) => {
-            Err(OwnError::OpenWithoutTelemetry { why: "a compile-time entry emits no telemetry" })
+            Err(OwnError::OpenWithoutTelemetry { why: "A compile-time entry emits no telemetry" })
         }
         (blaze_run::viewer::OpenExplore::Open, Telemetry::DisabledByEnv) => {
             Err(OwnError::OpenWithoutTelemetry { why: "`BLAZE_NO_TELEMETRY` turned live telemetry off" })
@@ -5089,6 +5096,25 @@ const IN_PROCESS_JIT_SUPPORTED: bool = cfg!(any(
     all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
 ));
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LaunchRoute {
+    InProcess,
+    External,
+    /// The child's std provider reads its own immutable grants at startup. Give
+    /// the application its original streams, with no intervening PTY or JIT UI.
+    WithGrants,
+}
+
+fn launch_route(form: EntryForm, simulated: bool, grants_wire: Option<&str>) -> LaunchRoute {
+    if grants_wire.is_some() {
+        LaunchRoute::WithGrants
+    } else if form == EntryForm::Comptime || simulated || !IN_PROCESS_JIT_SUPPORTED {
+        LaunchRoute::External
+    } else {
+        LaunchRoute::InProcess
+    }
+}
+
 /// Typed 1-process launch parameters handed directly to [`blaze_launch_rt::run_mode::run_in_process`]
 /// without env-var serialization or Unix-socket IPC.
 #[cfg(any(
@@ -5533,6 +5559,7 @@ fn run_program_tiered<'h, 'r, 'a, 'm, 't, 'b, 'id, F: Front<Maker = run_parent::
     clock: &Clock,
     spawner: &Spawner,
     launch: &run_loop::Launch<'_>,
+    route: LaunchRoute,
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
@@ -5569,7 +5596,7 @@ where
         all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
         all(target_os = "windows", any(target_arch = "x86_64", target_arch = "aarch64")),
     ))]
-    if !cx.is_simulated() {
+    if route == LaunchRoute::InProcess {
         lazy.watch().see(Step::Started);
         let child = in_process_jit::InProcessJitChild::start(inproc, clock, heap)
             .map_err(LoopError::Start)?;
@@ -5605,8 +5632,11 @@ where
         );
     }
 
-    let (mut split_driver, pty_slave) =
-        SplitPaneDriver::prepare(env, out_stream, err_stream).map_err(LoopError::SplitPane)?;
+    let (mut split_driver, pty_slave) = if route == LaunchRoute::WithGrants {
+        (SplitPaneDriver::passthrough(), None)
+    } else {
+        SplitPaneDriver::prepare(env, out_stream, err_stream).map_err(LoopError::SplitPane)?
+    };
     #[cfg(unix)]
     let streams = match &pty_slave {
         Some(slave) => Streams::pty_outputs(slave.fd()),
@@ -7848,6 +7878,18 @@ mod tests {
         assert!(bstd::test::expect_ok(own_var(&narrowed, "PATH")).is_none(), "an allowed, unset variable");
     }
 
+    #[test]
+    fn process_grants_always_reach_a_fresh_runtime_with_inherited_streams() {
+        for form in [EntryForm::Unit, EntryForm::CMain, EntryForm::Hosted] {
+            for wire in ["1:", "1:fs-read=.", "1:all"] {
+                assert_eq!(launch_route(form, false, Some(wire)), LaunchRoute::WithGrants);
+            }
+            assert_eq!(launch_route(form, true, None), LaunchRoute::External);
+            assert_eq!(launch_route(form, false, None) == LaunchRoute::InProcess, IN_PROCESS_JIT_SUPPORTED);
+        }
+        assert_eq!(launch_route(EntryForm::Comptime, false, None), LaunchRoute::External);
+    }
+
     /// Asserts: the launcher is found beside the binary; a hosted program gets
     /// `BLAZE_LAUNCH_GRANTS` (empty with no grant, the pair with one); a `c-main` program gets
     /// no grants variable, and a `--grant` for it is refused by count; the entry line is set
@@ -7856,18 +7898,30 @@ mod tests {
     #[test]
     fn the_launcher_is_beside_and_grants_go_to_a_hosted_entry_alone() {
         let frame = Frame::new(bstd::mem::Tag::Other).expect("a frame");
-        assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), "/opt/blaze/bin/blaze-launcher");
+        let expected = bstd::mem::format_in!(&frame, "/opt/blaze/bin/{LAUNCHER}");
+        assert_eq!(launcher_beside("/opt/blaze/bin/blaze", &frame).expect("a folder").as_str(), expected.as_str());
+        let windows = bstd::mem::format_in!(&frame, r"C:\bin\{LAUNCHER}");
+        assert_eq!(launcher_beside(r"C:\bin\blaze.exe", &frame).expect("a folder").as_str(), windows.as_str());
         match launcher_beside("blaze", &frame) {
             Err(OwnError::NoLauncherFolder { .. }) => {}
             Err(other) => panic!("a bare binary name: {other:?}"),
             Ok(_) => panic!("a bare binary name found a launcher folder"),
         }
-        let command = [("PATH", "/bin"), ("BLAZE_LAUNCH_ENTRY", "theirs")];
+        let command = [
+            ("PATH", "/bin"),
+            ("BLAZE_LAUNCH_ENTRY", "theirs"),
+            ("BLAZE_LAUNCH_WORKSPACE", "/foreign"),
+            (blaze_launch::telemetry::VAR, "/foreign/ring"),
+            ("BLAZE_LAUNCH_EXPLORE", "1"),
+        ];
         let var = |vars: &[(&str, &str)], name: &str| vars.iter().filter(|(n, _)| *n == name).map(|(_, v)| std::string::String::from(*v)).collect::<std::vec::Vec<_>>();
 
         let mut granted = [0u8; MOST_BYTES];
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
         start_env(command.iter().copied(), "/h/records", "hosted:00", EntryForm::Hosted, &[], &mut granted, &frame, &mut vars).expect("a hosted start");
+        for name in ["BLAZE_LAUNCH_WORKSPACE", blaze_launch::telemetry::VAR, "BLAZE_LAUNCH_EXPLORE"] {
+            assert!(var(&vars, name).is_empty(), "inherited {name}");
+        }
         assert_eq!(var(&vars, grants::VAR), [""], "a hosted program with no grant is not told so");
         assert_eq!(var(&vars, "BLAZE_LAUNCH_ENTRY"), ["hosted:00"], "the command's own entry variable was kept");
 
@@ -7915,8 +7969,10 @@ mod tests {
             error: bstd::procs::RunError { step: bstd::procs::RunStep::Start, proc: None, fault: bstd::procs::RunFault::Host { what: "starting it", os: 0 } },
         };
         let said = std::format!("{error}");
-        assert!(said.contains("no `blaze-launcher` beside `/opt/blaze/bin/blaze`") && said.contains("/opt/blaze/bin/blaze-launcher"), "{said}");
-        fs.root().publish(&cx, &Path::new("opt/blaze/bin/blaze-launcher").expect("a path"), Content::bytes(b"launcher"), Durable::No).expect("write");
+        let missing = bstd::mem::format_in!(&frame, "no `{LAUNCHER}` beside `{exe}`");
+        assert!(said.contains(missing.as_str()) && said.contains(launcher.as_str()), "{said}");
+        let relative = launcher.as_str().strip_prefix('/').expect("absolute launcher");
+        fs.root().publish(&cx, &Path::new(relative).expect("a path"), Content::bytes(b"launcher"), Durable::No).expect("write");
         let there = beside(&cx, &fs, launcher.as_str(), &frame);
         assert!(matches!(there, Beside::Present), "the launcher was written, and the probe said {there:?}");
         println!("own process: a launcher not beside blaze is named as missing");
@@ -7951,6 +8007,12 @@ mod tests {
         assert_eq!(var(&vars, "BLAZE_LAUNCH_EXPLORE", &frame).as_slice(), ["1"]);
 
         let mut vars: Vec<(&str, &str), &Frame> = Vec::new_in(&frame);
+        explore_env(OpenExplore::No, Telemetry::Restricted, &mut vars).expect("sandboxed run");
+        assert!(vars.is_empty());
+        let refusal = explore_env(OpenExplore::Open, Telemetry::Restricted, &mut vars).expect_err("sandboxed --open");
+        let message = bstd::mem::format_in!(&frame, "{refusal}");
+        assert!(message.as_str().contains("Run again without `--open`"));
+        assert!(vars.is_empty());
         match explore_env(OpenExplore::Open, Telemetry::DisabledByEnv, &mut vars) {
             Err(OwnError::OpenWithoutTelemetry { .. }) => {}
             Err(other) => panic!("--open with telemetry disabled by the env: {other:?}"),

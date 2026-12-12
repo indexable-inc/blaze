@@ -15,21 +15,32 @@
 use core::fmt;
 use core::time::Duration;
 
-use blaze_report::terminal::{self, Color, Config, Terminal};
+use blaze_report::terminal::Terminal;
+#[cfg(unix)]
+use blaze_report::terminal::{self, Color, Config};
+#[cfg(unix)]
+use blaze_screen::split_pane_allowed;
 use blaze_screen::{
     ActiveWorkerSlots, Caps, JitTier, LEAVE_SPLIT_EMERGENCY, OUTPUT_RING_CAP, RunTelemetry, SplitMode,
-    SplitPane, SplitPaneOpts, SplitSink, Theme, ThemePreset, split_pane_allowed,
+    SplitPane, SplitPaneOpts, SplitSink, Theme, ThemePreset,
 };
-use blaze_sys::{Errno, Fd, WindowSize};
+use blaze_sys::Fd;
+#[cfg(unix)]
+use blaze_sys::{Errno, WindowSize};
 use bstd::Deadline;
-use bstd::env::{Env, VarName};
+use bstd::env::Env;
+#[cfg(unix)]
+use bstd::env::VarName;
 use bstd::out::Out;
 
 /// Maximum non-blocking PTY read chunks drained per loop turn (Rule 18 bounded turn).
+#[cfg(unix)]
 const MAX_DRAIN_CHUNKS_PER_TURN: usize = 64;
 /// Stack read buffer per non-blocking PTY master read.
+#[cfg(unix)]
 const PTY_READ_BUF: usize = 8192;
 /// Bounded `EINTR`/`EAGAIN` write retries when flushing output to the host terminal (Rule 18).
+#[cfg(unix)]
 const MAX_WRITE_SPINS: usize = 256;
 /// Minimum interval between live OS telemetry samples in milliseconds (~10 Hz, < 50 µs/sample).
 const TELEMETRY_SAMPLE_MS: u64 = 100;
@@ -215,6 +226,7 @@ pub(crate) struct SplitPaneDriver {
     terminal: Terminal,
     #[cfg(unix)]
     pty_master: Option<blaze_sys::posix::io::OwnedFd>,
+    #[cfg(unix)]
     host_tty: Fd,
     out_buf: std::vec::Vec<u8>,
     last_now_ms: u64,
@@ -290,23 +302,28 @@ impl SplitPaneDriver {
         _out: &Out,
         _err: &Out,
     ) -> Result<(SplitPaneDriver, Option<()>), blaze_sys::tty::TtyError> {
+        Ok((Self::passthrough(), None))
+    }
+
+    /// Preserve the child's own streams without probing or claiming a terminal.
+    pub(crate) fn passthrough() -> Self {
         let pane = std::boxed::Box::new(SplitPane::<OUTPUT_RING_CAP>::new(
             SplitPaneOpts::new(Caps::PIPE, true),
             0,
         ));
-        Ok((
-            SplitPaneDriver {
-                pane,
-                workers: ActiveWorkerSlots::EMPTY,
-                sampler: HudTelemetrySampler::new(),
-                terminal: Terminal::PIPE,
-                host_tty: Fd::new(1),
-                out_buf: std::vec::Vec::new(),
-                last_now_ms: 0,
-                finished: false,
-            },
-            None,
-        ))
+        Self {
+            pane,
+            workers: ActiveWorkerSlots::EMPTY,
+            sampler: HudTelemetrySampler::new(),
+            terminal: Terminal::PIPE,
+            #[cfg(unix)]
+            pty_master: None,
+            #[cfg(unix)]
+            host_tty: Fd::new(1),
+            out_buf: std::vec::Vec::new(),
+            last_now_ms: 0,
+            finished: false,
+        }
     }
 
     /// Attaches the spawned child process PID for live footprint/CPU/I/O/thread telemetry.
@@ -408,9 +425,12 @@ impl JitDock for SplitPaneDriver {
     }
 
     fn pump(&mut self, now_ms: u64, winch: bool) {
-        if self.finished {
+        // A resized local pane can still own a PTY in passthrough mode and must drain it.
+        if self.finished || (self.pane.mode() == SplitMode::PassThrough && self.pty_master_fd().is_none()) {
             return;
         }
+        #[cfg(not(unix))]
+        let _ = winch;
         self.last_now_ms = self.last_now_ms.max(now_ms);
         #[cfg(unix)]
         {
@@ -614,6 +634,18 @@ mod tests {
         let (driver, slave) = SplitPaneDriver::prepare(&env, &out, &err).expect("prepare");
         assert!(slave.is_none(), "NO_COLOR must force passthrough with zero PTY allocation");
         assert_eq!(driver.mode(), SplitMode::PassThrough);
+        assert!(!driver.handles_jit_ui());
+    }
+
+    #[test]
+    fn explicit_passthrough_stays_silent_after_the_grace_period() {
+        let mut driver = SplitPaneDriver::passthrough();
+        driver.begin_worker(0, JitTier::Jit, "app::main", 1);
+        driver.pump(5_000, true);
+        assert_eq!(driver.mode(), SplitMode::PassThrough);
+        assert_eq!(driver.next_deadline(Duration::ZERO), Deadline::NEVER);
+        assert!(driver.pty_master_fd().is_none());
+        assert!(driver.out_buf.is_empty());
         assert!(!driver.handles_jit_ui());
     }
 

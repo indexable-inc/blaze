@@ -6,7 +6,7 @@
 use blaze_own::{AString, AVec};
 use blaze_text::Writes;
 
-use super::{Caps, Colour};
+use super::{Caps, Colour, Form};
 use crate::frame::lex::Class;
 
 /// How a cell is underlined.
@@ -395,29 +395,84 @@ impl<'o, 'a> Pen<'o, 'a> {
     /// code span is drawn in `code` style; without colour, backticks are preserved verbatim.
     /// An unpaired trailing backtick is always drawn literally in `plain` style.
     pub(crate) fn inline_rich(&mut self, text: &str, plain: Style, code: Style) {
-        if !self.colour() || !text.contains('`') {
-            self.safe(plain, text);
+        self.spans(text, plain, code, Self::safe);
+    }
+
+    fn spans(&mut self, mut text: &str, plain: Style, code: Style, write: fn(&mut Self, Style, &str)) {
+        while self.colour()
+            && let Some((before, after)) = text.split_once('`')
+            && let Some((token, rest)) = after.split_once('`')
+        {
+            if !before.is_empty() {
+                write(self, plain, before);
+            }
+            if !token.is_empty() {
+                write(self, code, token);
+            }
+            text = rest;
+        }
+        if !text.is_empty() {
+            write(self, plain, text);
+        }
+    }
+
+    /// A command diagnostic hangs under the first word. Keep machine lines verbatim.
+    pub(crate) fn prose(&mut self, text: &str, plain: Style, code: Style, padding: u32) {
+        if self.caps.form == Form::Lines {
+            self.spaces(padding);
+            self.inline_rich(text, plain, code);
             return;
         }
-        let paired_spans = text.bytes().filter(|&b| b == b'`').count() / 2;
-        if paired_spans == 0 {
-            self.safe(plain, text);
-            return;
+        let alloc = *self.out.allocator();
+        let mut rendered = AString::new_in(alloc);
+        Pen::new(&mut rendered, self.caps).inline_rich(text, plain, code);
+        let width = usize::from(self.caps.width.max(1));
+        let indent = (self.cols + padding) as usize;
+        let room = width.saturating_sub(indent);
+        let rest = word_room(&rendered, room, width, alloc);
+        let mut first = true;
+        let first_room = if self.cols == 0 { rest } else { room };
+        styled_rows(&rendered, first_room, rest, alloc, |line, cols| {
+            if !first {
+                self.end();
+            }
+            if self.cols == 0 {
+                self.spaces(indent.min(width - cols) as u32);
+            } else if !line.is_empty() {
+                self.spaces(padding);
+            }
+            first = false;
+            self.put(Style::PLAIN, line, cols as u32);
+        });
+    }
+
+    /// A fix may already contain colours. Admit only numeric SGR and strip OSC and cursor
+    /// controls. Reset after the field so its style cannot reach the border or the next field.
+    pub(crate) fn field(&mut self, text: &str, style: Style, code: Option<Style>) {
+        if let Some(code) = code {
+            self.spans(text, style, code, Self::decorated);
+        } else {
+            self.decorated(style, text);
         }
-        let mut seen_ticks = 0usize;
-        for (at, part) in text.split('`').enumerate() {
-            if at > 0 {
-                let tick_idx = seen_ticks;
-                seen_ticks += 1;
-                if tick_idx >= paired_spans * 2 {
-                    self.put(plain, "`", 1);
+    }
+
+    fn decorated(&mut self, style: Style, text: &str) {
+        for part in chunks(text) {
+            if part.starts_with('\x1b') {
+                if self.colour()
+                    && let Some(params) = part.strip_prefix("\x1b[").and_then(|p| p.strip_suffix('m'))
+                    && params.bytes().all(|b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+                {
+                    self.style(style);
+                    self.out.push_str(part);
                 }
+            } else {
+                self.safe(style, part);
             }
-            if part.is_empty() {
-                continue;
-            }
-            let in_paired_code = at % 2 == 1 && (at / 2) < paired_spans;
-            self.safe(if in_paired_code { code } else { plain }, part);
+        }
+        if self.colour() && text.contains('\x1b') {
+            self.out.push_str("\x1b[0m");
+            self.now = Style::PLAIN;
         }
     }
 
@@ -440,5 +495,187 @@ impl<'o, 'a> Pen<'o, 'a> {
         self.style(Style::PLAIN);
         self.out.push_str("\n");
         self.cols = 0;
+    }
+}
+
+/// Split an already-rendered line into text and terminal controls. CSI ends at its final
+/// byte, OSC at the first BEL or ST. An unterminated sequence consumes the rest.
+fn chunks(mut text: &str) -> impl Iterator<Item = &str> {
+    core::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let len = if let Some(params) = text.strip_prefix("\x1b[") {
+            params.find(|c: char| ('@'..='~').contains(&c)).map_or(text.len(), |at| at + 3)
+        } else if let Some(osc) = text.strip_prefix("\x1b]") {
+            osc.char_indices()
+                .find_map(|(at, c)| match c {
+                    '\x07' => Some(at + 3),
+                    '\x1b' if osc[at..].starts_with("\x1b\\") => Some(at + 4),
+                    _ => None,
+                })
+                .unwrap_or(text.len())
+        } else if text.starts_with('\x1b') {
+            1
+        } else {
+            text.find('\x1b').unwrap_or(text.len())
+        };
+        let (chunk, rest) = text.split_at(len);
+        text = rest;
+        Some(chunk)
+    })
+}
+
+/// Visible columns of rendered text. Strip controls before clustering, even when an SGR
+/// change occurs between two code points of one emoji.
+pub(crate) fn columns(text: &str, alloc: impl core::alloc::Allocator) -> usize {
+    measure(text, alloc, blaze_unicode::str_width)
+}
+
+/// Borrow columns from decorative margins only when a word needs them.
+pub(crate) fn word_room(text: &str, preferred: usize, limit: usize, alloc: impl core::alloc::Allocator) -> usize {
+    if preferred == limit {
+        return preferred;
+    }
+    measure(text, alloc, |plain| {
+        plain.split_whitespace().map(blaze_unicode::str_width).max().unwrap_or(0).clamp(preferred, limit)
+    })
+}
+
+fn measure(text: &str, alloc: impl core::alloc::Allocator, width: impl FnOnce(&str) -> usize) -> usize {
+    if !text.contains('\x1b') {
+        return width(text);
+    }
+    let mut plain = blaze_own::String::new_in(alloc);
+    for part in chunks(text).filter(|part| !part.starts_with('\x1b')) {
+        plain.push_str(part);
+    }
+    width(&plain)
+}
+
+/// Next row of plain text and the offset to resume at. Preserve spaces within a line
+/// (in particular config indentation), dropping only separators at soft breaks.
+fn row(text: &str, room: usize) -> (usize, usize) {
+    let mut width = 0;
+    let mut end = 0;
+    let mut gap = None;
+    let mut space = false;
+    for cluster in blaze_unicode::graphemes(text) {
+        let blank = cluster.chars().all(char::is_whitespace);
+        if blank && !space {
+            gap = Some(end);
+        }
+        let next = width + blaze_unicode::str_width(cluster);
+        if next > room && end > 0 {
+            let cut = gap.unwrap_or(end);
+            let resume = text.len() - text[cut..].trim_start().len();
+            return (cut, resume);
+        }
+        space = blank;
+        end += cluster.len();
+        width = next;
+    }
+    (end, end)
+}
+
+/// Lay out an already-styled line once. Decorations are indexed in plain UTF-8 bytes, so
+/// neither spaces inside OSC payloads nor ANSI bytes can become break points. End each
+/// physical row in plain ink, replaying active styles only after the next row's prefix.
+pub(crate) fn styled_rows(
+    text: &str,
+    first: usize,
+    rest: usize,
+    alloc: impl core::alloc::Allocator + Copy,
+    mut emit: impl FnMut(&str, usize),
+) {
+    let mut plain = blaze_own::String::new_in(alloc);
+    let mut escapes = blaze_own::Vec::new_in(alloc);
+    for part in chunks(text) {
+        if part.starts_with('\x1b') {
+            escapes.push((plain.len(), part));
+        } else {
+            plain.push_str(part);
+        }
+    }
+    let mut escapes = escapes.iter().copied().peekable();
+    let mut active = blaze_own::String::new_in(alloc);
+    let mut link = "";
+    let mut line = blaze_own::String::new_in(alloc);
+    let mut start = 0;
+    let rest = rest.max(1);
+    let mut room = first.max(1);
+    // A long first prefix can leave less space than the hanging indent. Move the
+    // entire first word down when it fits there instead of cutting it at the prefix.
+    if room < rest
+        && let Some(word) = plain.split_whitespace().next()
+        && (room + 1..=rest).contains(&blaze_unicode::str_width(word))
+    {
+        emit("", 0);
+        room = rest;
+    }
+    loop {
+        let (len, advance) = row(&plain[start..], room);
+        let end = start + len;
+        let last = start + advance == plain.len();
+        line.clear();
+        line.push_str(link);
+        line.push_str(&active);
+        let mut at = start;
+        while let Some(&(offset, seq)) = escapes.peek() {
+            if offset >= end && !last {
+                break;
+            }
+            let _ = escapes.next();
+            let pos = offset.clamp(start, end);
+            line.push_str(&plain[at..pos]);
+            line.push_str(seq);
+            at = pos;
+            if seq.starts_with("\x1b[") && seq.ends_with('m') {
+                let reset = matches!(seq, "\x1b[m" | "\x1b[0m");
+                if reset || seq.starts_with("\x1b[0;") {
+                    active.clear();
+                }
+                if !reset {
+                    active.push_str(seq);
+                }
+            } else if let Some(payload) = seq.strip_prefix("\x1b]8;")
+                && let Some((_, uri)) = payload.split_once(';')
+            {
+                link = if matches!(uri, "\x07" | "\x1b\\") { "" } else { seq };
+            }
+        }
+        line.push_str(&plain[at..end]);
+        if !active.is_empty() {
+            line.push_str("\x1b[0m");
+        }
+        if !link.is_empty() {
+            line.push_str("\x1b]8;;\x1b\\");
+        }
+        if len > 0 || last {
+            let cells = &plain[start..end];
+            let cols = blaze_unicode::str_width(cells);
+            if cols <= room {
+                emit(&line, cols);
+            } else {
+                // A single grapheme can exceed even three columns (e.g. a run of
+                // Hangul leading consonants). Show its exact scalars in ASCII when
+                // it cannot fit intact. Never push the right rail off screen.
+                line.clear();
+                for c in cells.chars().flat_map(char::escape_unicode) {
+                    if line.len() == room {
+                        emit(&line, room);
+                        room = rest;
+                        line.clear();
+                    }
+                    line.push(c);
+                }
+                emit(&line, line.len());
+            }
+            room = rest;
+        }
+        if last {
+            break;
+        }
+        start += advance;
     }
 }

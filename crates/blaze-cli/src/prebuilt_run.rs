@@ -1,7 +1,6 @@
 //! Attested minimal-prebuilt resolution driver for `blaze run`.
 //!
-//! Wires [`blaze_fetch::attested::PrebuiltRunResolver`] and
-//! [`render_unattested`] (blaze-report `frame::message` + `frame::fix_box`) into `blaze run`:
+//! Drives [`blaze_fetch::attested::PrebuiltRunResolver`] for `blaze run`.
 //!
 //! - Local workspace runs (`blaze run --bin ...` inside a local Cargo workspace) bypass prebuilt
 //!   probing and compile/run locally with zero warning.
@@ -11,8 +10,7 @@
 //!   - `--require-attested` -> [`PrebuiltPolicy::RequireAttestedPrebuilt`] (exit non-zero unless a
 //!     verified GitHub Actions OIDC SLSA v1 minimal prebuilt is available).
 //!   - Default -> [`PrebuiltPolicy::PreferPrebuilt`] (accept ONLY verified GitHub Actions OIDC
-//!     SLSA v1 minimal prebuilts; on unattested/missing, NEVER run an unattested binary, print
-//!     [`render_unattested`]: a coloured warning and a fix box with the publish workflow step, and compile safely from source).
+//!     SLSA v1 minimal prebuilts, otherwise compile from source without a warning).
 //!   - Inconsistent claims and payload digests abort immediately with
 //!     [`PrebuiltResolveError::SecurityRefusal`] (zero fallback, Rule 3).
 //! BZPA01 has no issuer signature. Trust in the envelope depends on the registry transport.
@@ -33,8 +31,6 @@ use blaze_fetch::attested::{
     PrebuiltRunResolver, PrebuiltSource, PrebuiltStep, PrebuiltTargetInput, PrebuiltTargetSpec,
     ProbeTransportError, UnattestedReason, UnattestedWarning, VerifiedPrebuiltArtifact,
 };
-use blaze_report::Severity;
-use blaze_report::frame::{Caps, FixBox, FixOption, fix_box, message};
 use blaze_fetch::digest::Blake3;
 use blaze_fetch::github::{RemoteRev, is_remote_spec, parse_remote_spec};
 use blaze_fetch::p2p_swarm::{
@@ -50,7 +46,7 @@ use blaze_fetch::stream_exec::{
 };
 use blaze_keyed::kind::ReservedTag;
 use blaze_own::fixed::FixedString;
-use blaze_own::{AString, BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
+use blaze_own::{BrandedAlloc, DropWith, LinearGuard, UnmanagedVec, with_brand};
 use blaze_own::Alloc;
 use blaze_own::cap::Vec as CapVec;
 use blaze_remote::store_bundle::{
@@ -144,7 +140,7 @@ pub(crate) enum PrebuiltRunDecision {
     LocalWorkspace,
     /// Verified GitHub Actions OIDC SLSA v1 minimal prebuilt artifact ready for execution.
     RunVerifiedPrebuilt { source: PrebuiltSource, artifact: VerifiedPrebuiltArtifact },
-    /// Compile safely from source via Blaze JIT, with optional unattested warning.
+    /// Compile from source. The resolver's reason is metadata, never a diagnostic.
     CompileFromSource { reason: LocalCompileReason, warning: Option<UnattestedWarning> },
 }
 
@@ -220,8 +216,8 @@ pub(crate) enum LivePrebuiltDecision {
         artifact: VerifiedPrebuiltArtifact,
         plan: VerifiedStreamPlan,
     },
-    /// Compile safely from source via Blaze JIT, with optional unattested warning.
-    CompileFromSource { reason: LocalCompileReason, warning: Option<UnattestedWarning> },
+    /// The default response to a missing or unattested prebuilt.
+    CompileFromSource,
 }
 
 /// Live metrics returned by [`stream_and_verify_prebuilt_payload`] after streaming & Merkle-verifying
@@ -279,7 +275,12 @@ impl Show for PrebuiltRunError {
 /// Converts a [`PrebuiltRunError`] into [`CliError::Prebuilt`] via `blaze_text` (zero `core::fmt`).
 pub(crate) fn to_cli_error(err: &PrebuiltRunError) -> CliError {
     let mut msg = FixedString::<256>::new();
-    let _ = msg.show(err);
+    if let PrebuiltRunError::Resolve(PrebuiltResolveError::UnattestedRefusal(w)) = err {
+        let _ = msg.str("no attested prebuilt for `").str(w.bin.as_str()).str("`")
+            .str("\nRemove `--require-attested` to build from source.");
+    } else {
+        let _ = msg.show(err);
+    }
     CliError::Prebuilt(msg)
 }
 
@@ -396,63 +397,6 @@ where
         }
     }
     Err(PrebuiltResolveError::ProtocolViolation)
-}
-
-/// Draws why `blaze run` is not running a prebuilt of `run_target`: a `warning` (building from
-/// source instead) or, when `refused` (`--require-attested`), an `error`; then the reason, and a
-/// green fix box with the copy-paste command and GitHub Actions OIDC SLSA v1 workflow steps.
-/// Colour, box and width come from `caps`. `Form::Lines` draws the same words with no escapes or box.
-pub(crate) fn render_unattested(out: &mut AString<'_>, warning: &UnattestedWarning, refused: bool, run_target: &str, caps: Caps) {
-    let (package, bin, target) = (warning.package.as_str(), warning.bin.as_str(), warning.target.as_str());
-    let mut headline = FixedString::<384>::new();
-    let _ = headline.str("no attested prebuilt of `").str(bin).str("` for ").str(target);
-    let _ = if refused {
-        headline.str(", and `--require-attested` refuses to build it from source")
-    } else {
-        headline.str("; building it from source")
-    };
-    let mut why = FixedString::<256>::new();
-    let _ = why.show(&warning.source).str(": ").str(warning.reason.summary());
-    let details = [why.as_str(), "`blaze run` only runs prebuilts that GitHub Actions attested (OIDC, SLSA v1 provenance)"];
-    message(out, if refused { Severity::Error } else { Severity::Warning }, headline.as_str(), &details, caps);
-
-    let mut command = FixedString::<256>::new();
-    let _ = if refused { command.str("blaze run ") } else { command.str("blaze run --from-source ") };
-    let _ = command.str(run_target);
-    let mut package_bin_line = FixedString::<224>::new();
-    let _ = package_bin_line.str("      -p ").str(package).str(" --bin ").str(bin);
-    let mut target_line = FixedString::<128>::new();
-    let _ = target_line.str("      --target ").str(target);
-    let workflow = [
-        "permissions:",
-        "  contents: read",
-        "  id-token: write",
-        "  attestations: write",
-        "steps:",
-        "  - run: >-",
-        "      blaze build --aot-experimental",
-        package_bin_line.as_str(),
-        target_line.as_str(),
-        "      -o blaze-prebuilt",
-        "  - uses: actions/attest-build-provenance@v2",
-        "    with:",
-        "      subject-path: blaze-prebuilt",
-    ];
-    let options = [
-        FixOption {
-            label: if refused { "Build it from source" } else { "Build from source on purpose (no warning)" },
-            file_hint: "",
-            command: command.as_str(),
-            code_lines: &[],
-        },
-        FixOption {
-            label: "Build and attest a prebuilt (repo owner)",
-            file_hint: ".github/workflows/release.yml",
-            command: "",
-            code_lines: &workflow,
-        },
-    ];
-    fix_box(out, &FixBox { title: "fix", options: &options }, caps);
 }
 
 /// Computes the `~/.blaze/store` CAS key for a verified `BZPA01` prebuilt envelope.
@@ -783,22 +727,17 @@ pub(crate) fn decode_prebuilt_envelope<'a>(
 /// - Remote runs drive [`PrebuiltRunResolver`] against `LocalCas -> IxEdgeR2 -> GitHubRelease`:
 ///   - Verified GitHub Actions SLSA v1 minimal prebuilt -> persists the verified `BZPA01` envelope
 ///     into `chunk_store` and returns `Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { .. })`.
-///   - Missing / unattested under `PreferPrebuilt` -> prints [`render_unattested`] to `err`
-///     (unless `quiet`) and returns `Ok(LivePrebuiltDecision::CompileFromSource { .. })`.
-///   - Missing / unattested under `--require-attested` -> prints refusal + workflow setup snippet
-///     to `err` and returns `Err(CliError::Prebuilt(_))` (exits non-zero).
-///   - Tampered / forged attestation -> prints `SECURITY REFUSAL` to `err` and returns
-///     `Err(CliError::Prebuilt(_))` immediately (NEVER falls back to local compile).
+///   - Missing or unattested: compile from source unless attestation was required.
+///   - Invalid provenance: return the refusal for the CLI to render once.
 #[expect(clippy::too_many_arguments, reason = "explicit capabilities and CLI inputs at command edge (rule 75)")]
 pub(crate) fn resolve_for_run<D: Driver>(
     cx: &Cx,
-    err: &Out,
+    fetching: &dyn Fn(),
     dir_arg: Option<&str>,
     resolved_commit_sha: Option<&str>,
     package_override: Option<&str>,
     bin_override: Option<&str>,
     policy: PrebuiltPolicy,
-    quiet: bool,
     offline: bool,
     refresh: bool,
     net: Option<&Net>,
@@ -807,7 +746,6 @@ pub(crate) fn resolve_for_run<D: Driver>(
     transport: &mut HttpStreamTransport<'_>,
     chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
     frame: &Frame,
-    caps: Caps,
 ) -> Result<LivePrebuiltDecision, CliError> {
     let effective_origin = origin_override
         .map(str::trim)
@@ -840,19 +778,15 @@ pub(crate) fn resolve_for_run<D: Driver>(
     transport.offline = offline;
 
     resolve_spec_live(
-        cx,
-        err,
+        fetching,
         spec,
         policy,
-        quiet,
         allow_remote_http,
         refresh,
         effective_origin,
         transport,
         chunk_store,
         frame,
-        dir_arg.unwrap_or(""),
-        caps,
     )
 }
 
@@ -860,19 +794,15 @@ pub(crate) fn resolve_for_run<D: Driver>(
 /// and optional [`LocalCasChunkStore`].
 #[expect(clippy::too_many_arguments, reason = "explicit sans-IO transport, store, and policy inputs (rule 75)")]
 pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
-    cx: &Cx,
-    err: &Out,
+    fetching: &dyn Fn(),
     spec: PrebuiltTargetSpec,
     policy: PrebuiltPolicy,
-    quiet: bool,
     allow_remote_http: bool,
     refresh: bool,
     origin_override: Option<&str>,
     transport: &mut T,
     mut chunk_store: Option<&mut LocalCasChunkStore<'_, D>>,
     frame: &Frame,
-    run_target: &str,
-    caps: Caps,
 ) -> Result<LivePrebuiltDecision, CliError> {
     let selection = envelope_cas_key(&spec, origin_override);
     let erased = blaze_own::Erased::new(frame);
@@ -921,6 +851,7 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
                             if !allow_remote_http {
                                 resolver.on_fetch_outcome(source, FetchOutcome::NotFound)
                             } else {
+                                fetching();
                                 let url_res = match source {
                                     PrebuiltSource::IxEdgeR2 => format_ix_attestation_url(&spec),
                                     PrebuiltSource::GitHubRelease => {
@@ -1022,8 +953,8 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
                     };
                     return Ok(LivePrebuiltDecision::RunVerifiedPrebuilt { source, artifact, plan });
                 }
-                PrebuiltStep::UseLocalJitCompile { reason, warning } => {
-                    return Ok(LivePrebuiltDecision::CompileFromSource { reason, warning });
+                PrebuiltStep::UseLocalJitCompile { .. } => {
+                    return Ok(LivePrebuiltDecision::CompileFromSource);
                 }
                 PrebuiltStep::Failed(resolve_err) => {
                     return Err(PrebuiltRunError::Resolve(resolve_err));
@@ -1033,36 +964,12 @@ pub(crate) fn resolve_spec_live<D: Driver, T: StreamTransport>(
         Err(PrebuiltRunError::Resolve(PrebuiltResolveError::ProtocolViolation))
     });
 
-    let erased_out = blaze_own::Erased::new(frame);
-    let mut drawn = AString::new_in(erased_out.handle());
     match resolved {
-        Ok(LivePrebuiltDecision::CompileFromSource { reason, warning }) => {
-            if let Some(ref w) = warning
-                && !quiet
-            {
-                render_unattested(&mut drawn, w, false, run_target, caps);
-                err.write_all(cx, drawn.as_str().as_bytes()).map_err(CliError::Out)?;
-            }
-            Ok(LivePrebuiltDecision::CompileFromSource { reason, warning })
-        }
-        Ok(other) => Ok(other),
+        Ok(decision) => Ok(decision),
         Err(PrebuiltRunError::Store(why)) => Err(CliError::Store(
             crate::store::StoreFailure::Place(crate::store::PlaceError::Lent(why)),
         )),
-        Err(resolve_err) => {
-            match resolve_err {
-                PrebuiltRunError::Resolve(PrebuiltResolveError::UnattestedRefusal(ref w)) => {
-                    render_unattested(&mut drawn, w, true, run_target, caps);
-                }
-                _ => {
-                    let mut text = FixedString::<1024>::new();
-                    let _ = text.show(&resolve_err);
-                    message(&mut drawn, Severity::Error, text.as_str(), &[], caps);
-                }
-            }
-            let _ = err.write_all(cx, drawn.as_str().as_bytes());
-            Err(to_cli_error(&resolve_err))
-        }
+        Err(why) => Err(to_cli_error(&why)),
     }
 }
 
@@ -3933,6 +3840,7 @@ fn with_private_executable<T>(
 
 #[expect(clippy::too_many_arguments, reason = "explicit command capabilities and stream coordinates")]
 fn execute_store_bundle<D: Driver>(
+    watch: &dyn blaze_screen::Watch,
     cx: &Cx,
     fs: &Fs,
     env: Option<&Env>,
@@ -3963,12 +3871,14 @@ fn execute_store_bundle<D: Driver>(
             |bytes, cold| {
                 image_len = u64::try_from(bytes.len()).map_err(|_| invalid_store_bundle())?;
                 let mut launch = |program: LaunchProgram<'_>| {
+                    watch.see(blaze_screen::Step::Started);
                     launch_verified_executable_during(
                         cx, fs, env, host, user_home, flags, program, command, frame,
                         || {
                             // The child is running independently while the parent services cold ranges.
                             if let Err(error) = cold.complete_cold_prefetch() {
-                                let told = err.line(cx, format_args!("blaze run: cold bundle prefetch failed: {error}"));
+                                let message = bstd::mem::format_in!(frame, "could not finish downloading the program: {error}");
+                                let told = crate::write_run_diagnostic(cx, err, env, flags.view, flags.color, message.as_str());
                                 bstd::error::ignored(error, Ignore::ChildStatusWins);
                                 if let Err(unsaid) = told {
                                     bstd::error::ignored(unsaid, Ignore::ChildStatusWins);
@@ -4028,7 +3938,8 @@ pub(crate) fn execute_bzex01<D: Driver>(
     let command = flags.select.bin.unwrap_or("blaze-bundle");
     transport.offline = flags.offline;
     execute_store_bundle(
-        cx, fs, Some(env), host, err, home, flags, source, None, host_target_triple(), command, peers, transport, lent, frame,
+        &blaze_screen::Unwatched, cx, fs, Some(env), host, err, home, flags, source, None,
+        host_target_triple(), command, peers, transport, lent, frame,
     ).map(|(status, _)| status)
 }
 
@@ -4066,7 +3977,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
     err: &Out,
     home_str: Option<&str>,
     flags: &crate::Flags<'_>,
-    source: PrebuiltSource,
+    watch: &dyn blaze_screen::Watch,
     artifact: &VerifiedPrebuiltArtifact,
     plan: &VerifiedStreamPlan,
     peers: &[ConfiguredSwarmPeer],
@@ -4091,7 +4002,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
             return Err(stream_error_to_cli(&StreamDriverError::InvalidPrebuiltEnvelope));
         }
         return execute_store_bundle(
-            cx, fs, env, host, err, home, flags, plan.payload_url.as_str(), Some(signed_prefix),
+            watch, cx, fs, env, host, err, home, flags, plan.payload_url.as_str(), Some(signed_prefix),
             artifact.target_triple(), artifact.bin(), peers, transport, chunk_store.lent, frame,
         );
     }
@@ -4117,21 +4028,7 @@ pub(crate) fn execute_verified_prebuilt<D: Driver>(
             return Err(stream_error_to_cli(&StreamDriverError::BundleEmptyArtifact));
         }
 
-        if !flags.quiet && source != PrebuiltSource::LocalCas {
-            let mut note = FixedString::<256>::new();
-            let _ = note
-                .str("verified prebuilt ")
-                .str(artifact.bin())
-                .str(" (")
-                .show(&source)
-                .str(", ")
-                .show(&report.launch_mode)
-                .str(", ")
-                .int(report.chunks_verified)
-                .str(" chunks)\n");
-            let _ = err.write_all(cx, note.as_bytes());
-        }
-
+        watch.see(blaze_screen::Step::Started);
         let status = launch_verified_executable(
             cx, fs, env, host, home, flags, executable, artifact.bin(), frame,
         )?;
@@ -4714,7 +4611,7 @@ mod tests {
     }
 
     #[test]
-    fn unattested_or_missing_warns_with_publish_snippet_and_compiles_from_source() {
+    fn unattested_or_missing_compiles_from_source_without_a_diagnostic() {
         let spec = sample_spec();
         let Ok(decision) =
             resolve_prebuilt_with_probes(spec, PrebuiltPolicy::PreferPrebuilt, |source, _| {
@@ -4731,33 +4628,7 @@ mod tests {
             panic!("expected CompileFromSource");
         };
         assert!(reason == LocalCompileReason::UnattestedPrebuiltRefused);
-        let Some(warning) = warning else {
-            panic!("unattested warning must be emitted");
-        };
-        let heap = blaze_own::testing::heap();
-        // A person's terminal: a bold yellow `warning`, the reason, and the green fix box.
-        let mut rich = AString::new_in(heap.alloc());
-        render_unattested(&mut rich, &warning, false, "github:indexable-inc/demo-cli", Caps { width: 100, ..Caps::RICH });
-        let rich = rich.as_str();
-        assert!(rich.contains('\x1b') && rich.contains('╭') && rich.contains("warning"), "{rich}");
-        // A pipe or CI: the same words, no escapes, no box.
-        let mut lines = AString::new_in(heap.alloc());
-        render_unattested(&mut lines, &warning, false, "github:indexable-inc/demo-cli", Caps::LINES);
-        let text = lines.as_str();
-        assert!(!text.contains('\x1b') && !text.contains('╭') && !text.contains('│'), "{text}");
-        assert!(text.starts_with("warning: no attested prebuilt of `demo-cli` for "), "{text}");
-        assert!(text.contains("uses: actions/attest-build-provenance@v2"), "{text}");
-        assert!(text.contains("blaze run --from-source github:indexable-inc/demo-cli"), "{text}");
-        assert!(text.contains("blaze build --aot-experimental"), "{text}");
-        assert!(text.contains("-p demo-cli --bin demo-cli"), "{text}");
-        assert!(text.contains("--target ") && text.contains(SAMPLE_TARGET), "{text}");
-        // The fix it prints parses: `--from-source` is a `blaze run` flag (main.rs `parse_flags`).
-        // `--require-attested`: an error, and the fix drops the flag.
-        let mut refused = AString::new_in(heap.alloc());
-        render_unattested(&mut refused, &warning, true, "github:indexable-inc/demo-cli", Caps::LINES);
-        let refused = refused.as_str();
-        assert!(refused.starts_with("error: ") && refused.contains("`--require-attested` refuses"), "{refused}");
-        assert!(refused.contains(": blaze run github:indexable-inc/demo-cli\n"), "{refused}");
+        assert!(warning.is_some(), "preserve the resolver's reason");
     }
 
     #[test]
@@ -4771,6 +4642,13 @@ mod tests {
             panic!("require-attested must refuse missing release");
         };
         assert!(matches!(err, PrebuiltResolveError::UnattestedRefusal(_)));
+        let CliError::Prebuilt(message) = to_cli_error(&PrebuiltRunError::Resolve(err)) else {
+            panic!("expected an attestation refusal");
+        };
+        let text = message.as_str();
+        assert_eq!(text.lines().count(), 2);
+        assert!(text.starts_with("no attested prebuilt for `demo-cli`"));
+        assert!(text.ends_with("Remove `--require-attested` to build from source."));
     }
 
     #[test]
@@ -6304,16 +6182,16 @@ mod tests {
         // --- Scenario A: Live loopback HTTP BZBT01 -> BootStreamSession -> LocalCasChunkStore -> real OS launch! ---
         let mut boot_spec_arg = FixedString::<160>::new();
         let _ = boot_spec_arg.str("github:indexable-inc/live-boot@").str(SAMPLE_SHA);
+        let fetching = core::cell::Cell::new(false);
         let decision_a = must_ok(
             resolve_for_run(
                 &cx,
-                &err,
+                &|| fetching.set(true),
                 Some(boot_spec_arg.as_str()),
                 None,
                 None,
                 None,
                 PrebuiltPolicy::PreferPrebuilt,
-                true,
                 false,
                 false,
                 Some(&net),
@@ -6322,7 +6200,6 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
-                Caps::LINES,
             ),
             "live loopback resolve_for_run (BZBT01) must succeed",
         );
@@ -6331,6 +6208,7 @@ mod tests {
             panic!("expected RunVerifiedPrebuilt for Scenario A");
         };
         assert!(src_a == PrebuiltSource::IxEdgeR2);
+        assert!(fetching.replace(false), "a cold probe should signal network activity");
         assert_eq!(att_hits.load(Ordering::Relaxed), 1);
 
         let (status_a, report_a) = must_ok(
@@ -6342,7 +6220,7 @@ mod tests {
                 &err,
                 Some(home_str),
                 &flags,
-                src_a,
+                &blaze_screen::Unwatched,
                 &art_a,
                 &plan_a,
                 &[],
@@ -6361,13 +6239,12 @@ mod tests {
         let decision_a2 = must_ok(
             resolve_for_run(
                 &cx,
-                &err,
+                &|| fetching.set(true),
                 Some(boot_spec_arg.as_str()),
                 None,
                 None,
                 None,
                 PrebuiltPolicy::PreferPrebuilt,
-                true,
                 true,
                 false,
                 Some(&net),
@@ -6376,7 +6253,6 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
-                Caps::LINES,
             ),
             "2nd resolve_for_run must hit LocalCas",
         );
@@ -6386,6 +6262,7 @@ mod tests {
             panic!("expected RunVerifiedPrebuilt on 2nd run");
         };
         assert!(src_a2 == PrebuiltSource::LocalCas);
+        assert!(!fetching.get(), "a local hit must not start the fetching line");
         with_brand(|brand| {
             let alloc = BrandedAlloc::new(heap.alloc(), brand);
             let mut binary = LinearGuard::new(
@@ -6405,16 +6282,17 @@ mod tests {
 
         let refreshed = must_ok(
             resolve_for_run(
-                &cx, &err, Some(boot_spec_arg.as_str()), None, None, None,
-                PrebuiltPolicy::PreferPrebuilt, true, false, true, Some(&net),
+                &cx, &|| fetching.set(true), Some(boot_spec_arg.as_str()), None, None, None,
+                PrebuiltPolicy::PreferPrebuilt, false, true, Some(&net),
                 Some(origin_url.as_str()), None, &mut transport, Some(&mut chunk_store),
-                &frame, Caps::LINES,
+                &frame,
             ),
             "refresh must revalidate the remote envelope",
         );
         assert!(matches!(refreshed, LivePrebuiltDecision::RunVerifiedPrebuilt {
             source: PrebuiltSource::IxEdgeR2, ..
         }));
+        assert!(fetching.get(), "refresh should signal network activity");
         assert_eq!(att_hits.load(Ordering::Relaxed), 2);
 
         // --- Scenario B: Live loopback HTTP BZST01 + `--peer` P2P swarm -> StreamExecDriver -> real OS launch! ---
@@ -6423,13 +6301,12 @@ mod tests {
         let decision_b = must_ok(
             resolve_for_run(
                 &cx,
-                &err,
+                &|| {},
                 Some(swarm_spec_arg.as_str()),
                 None,
                 None,
                 None,
                 PrebuiltPolicy::PreferPrebuilt,
-                true,
                 false,
                 false,
                 Some(&net),
@@ -6438,7 +6315,6 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
-                Caps::LINES,
             ),
             "live loopback resolve_for_run (BZST01 + P2P) must succeed",
         );
@@ -6484,7 +6360,7 @@ mod tests {
                 &err,
                 Some(home_b_str),
                 &flags,
-                src_b,
+                &blaze_screen::Unwatched,
                 &art_b,
                 &plan_b,
                 peers_vec.as_slice(),
@@ -6505,13 +6381,12 @@ mod tests {
         let err_c = must_err(
             resolve_for_run(
                 &cx,
-                &err,
+                &|| {},
                 Some(tamper_spec_arg.as_str()),
                 None,
                 None,
                 None,
                 PrebuiltPolicy::PreferPrebuilt,
-                true,
                 false,
                 false,
                 Some(&net),
@@ -6520,7 +6395,6 @@ mod tests {
                 &mut transport,
                 Some(&mut chunk_store),
                 &frame,
-                Caps::LINES,
             ),
             "tampered loopback attestation MUST abort with SecurityRefusal",
         );

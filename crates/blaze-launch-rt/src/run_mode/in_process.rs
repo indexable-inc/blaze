@@ -711,15 +711,15 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
         Err(why) => return ready.send(Err(why)),
     };
     if let Some((image_path, image_digest)) = boot_image {
-        if let Some(start) = native
-            && let Err(why) = open_native_for_boot_image(start, source, &mut open_gate, &mut memory)
-        {
-            return ready.send(Err(why));
-        }
         acts.clear();
-        if let Err(why) =
-            boot_image_rt::load_repeated_boot_image(source, image_path, image_digest, entry_symbol, &mut mode, &mut memory)
-        {
+        if let Err(why) = boot_image_rt::load_repeated_boot_image(
+            source, image_path, image_digest, entry_symbol, &mut mode, &mut memory, |memory| {
+                if let Some(start) = native {
+                    open_native_for_boot_image(start, source, &mut open_gate, memory)?;
+                }
+                Ok(())
+            },
+        ) {
             return ready.send(Err(why));
         }
     } else {

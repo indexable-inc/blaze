@@ -18,7 +18,7 @@
 //! 2. A malformed or unrecognized `__BLAZE_GRANTS` value fails closed to deny-all (`1:`).
 //! 3. When `MODE == RESTRICTED`, [`install_thread_hooks`] refuses with `Err(HooksLocked)`
 //!    so untrusted code cannot install hooks to bypass capability checks.
-//! 4. When `MODE == RESTRICTED`, `__BLAZE_GRANTS` and `__BLAZE_PROVIDER` are hidden from
+//! 4. When `MODE == RESTRICTED`, `__BLAZE_GRANTS`, `__BLAZE_PROVIDER` and `BLAZE_LAUNCH_*` are hidden from
 //!    `env_get`/`env_list` and cannot be modified via `env_set`/`env_unset`.
 //! 5. [`child_grants_entry`] returns the immutable raw `__BLAZE_GRANTS=...` entry so
 //!    `Command::spawn` always propagates it to child processes, preventing escape via
@@ -729,19 +729,39 @@ fn denied_internal_var(key: &OsStr) -> io::Error {
 }
 
 fn denied_fs_bytes(path: &[u8], op: FsOp) -> io::Error {
-    let p = OsStr::from_bytes(path).to_string_lossy();
-    let msg = match op {
-        FsOp::Read => format!(
-            "permission denied: filesystem read of '{p}' requires --grant fs-read={p} (or --grant fs={p})"
-        ),
-        FsOp::Write => format!(
-            "permission denied: filesystem write to '{p}' requires --grant fs-write={p} (or --grant fs={p})"
-        ),
-        FsOp::ReadWrite => format!(
-            "permission denied: filesystem read/write of '{p}' requires --grant fs={p}"
-        ),
+    let grant = match op {
+        FsOp::Read => "fs-read",
+        FsOp::Write => "fs-write",
+        FsOp::ReadWrite => "fs",
+    };
+    let name = OsStr::from_bytes(path);
+    let msg = if crate::sys::paths::getcwd().is_ok_and(|cwd| cwd.as_os_str() == name) {
+        format!("permission denied: to {op} the current directory, add --grant {grant}=. before -- in blaze run")
+    } else if let Some(p) = name.to_str()
+        && !p.is_empty() && !p.contains(',') && !p.chars().any(char::is_control)
+    {
+        // Paths are program input. Quote them as one shell argument, including embedded quotes.
+        let quoted = p.replace('\'', "'\\''");
+        format!("permission denied: to {op} this path, add --grant {grant}='{quoted}' before -- in blaze run")
+    } else {
+        // No valid wire token names this path. Never print a malformed or broader grant.
+        format!("permission denied: cannot {op} {name:?}. Choose a path that --grant {grant} can name")
     };
     io::Error::new(ErrorKind::PermissionDenied, msg)
+}
+
+#[test]
+fn filesystem_denial_suggests_only_the_missing_access() {
+    let policy = GrantPolicy::deny_all();
+    let error = policy.check_fs_bytes(b".", FsOp::Read).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("--grant fs-read=. before --"));
+    let denied = denied_fs_bytes(b"/tmp/a'b c", FsOp::Write).to_string();
+    assert!(denied.contains("--grant fs-write='/tmp/a'\\''b c'"));
+    let denied = denied_fs_bytes(b"/tmp/one,all", FsOp::Read).to_string();
+    assert!(!denied.contains("fs-read="));
+    assert!(policy.check_fs_bytes(b"/home/u/.blaze/store", FsOp::Read).is_err());
+    assert!(policy.check_fs_bytes(b"/home/u/.blaze/bin/blaze-launcher.blaze-program", FsOp::Read).is_err());
 }
 
 fn denied_net_host(host: &str, port: u16) -> io::Error {
@@ -801,12 +821,25 @@ fn denied_time(kind: &str) -> io::Error {
 // Environment helpers (`sys/env/unix.rs`)
 // ============================================================================
 
-/// Returns `true` for internal blaze control variables (`__BLAZE_GRANTS` and
-/// `__BLAZE_PROVIDER`), which are hidden and immutable when `MODE == RESTRICTED`.
+/// Internal control variables are hidden and immutable when `MODE == RESTRICTED`.
 #[inline]
 pub fn is_internal_var(key: &OsStr) -> bool {
     let bytes = key.as_bytes();
-    bytes == grants_wire::VAR.as_bytes() || bytes == super::derive::VAR.as_bytes()
+    bytes == grants_wire::VAR.as_bytes()
+        || bytes == super::derive::VAR.as_bytes()
+        || bytes.starts_with(grants_wire::LAUNCH_PREFIX)
+}
+
+#[test]
+fn launch_fields_stay_private_with_environment_grants() {
+    let ParsedPolicy::Restricted { policy, .. } = GrantPolicy::parse(b"1:env,env-write") else {
+        panic!("environment grants must leave the process restricted");
+    };
+    for key in ["BLAZE_LAUNCH_FD", "BLAZE_LAUNCH_IMAGE", "BLAZE_LAUNCH_IMAGE_DIGEST"] {
+        assert!(is_internal_var(OsStr::new(key)));
+        assert!(!policy.allows_env_read(OsStr::new(key)));
+    }
+    assert!(policy.allows_env_read(OsStr::new("BLAZE_HOME")));
 }
 
 /// Checks whether reading `key` is permitted under the active capability policy.

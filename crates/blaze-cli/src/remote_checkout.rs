@@ -196,10 +196,12 @@ pub(crate) struct GitRequest {
 
 /// Pin the ref once. The prebuilt and source decisions must see the same commit
 /// even if HEAD moves while the attestation is being checked.
-pub(crate) fn resolve_run(
-    cx: &Cx, fs: &Fs, home: &str, raw: &str, git: GitRequest,
+#[expect(clippy::too_many_arguments, reason = "GitHub capabilities and a cache-miss notification")]
+pub(crate) fn resolve_run<'r>(
+    cx: &Cx, fs: &Fs, home: &str, raw: &'r str, git: GitRequest,
     certs: (Option<&str>, Option<&str>), heap: &'static blaze_own::Heap,
-) -> Result<(blaze_git::Oid, bool), RemoteCheckoutError> {
+    fetching: &dyn Fn(&str),
+) -> Result<(blaze_git::Oid, bool, &'r str), RemoteCheckoutError> {
     let alloc = heap.alloc();
     let spec = parse_remote_spec(raw).map_err(|error| RemoteCheckoutError::Spec {
         raw: owned_str(raw, alloc),
@@ -207,8 +209,8 @@ pub(crate) fn resolve_run(
     })?;
     let dir = checkout_cache(cx, fs, home, alloc)?;
     let mut http = HttpClient::new(certs.0, certs.1, heap);
-    let sha = resolve_commit(cx, &dir, raw, spec, git, &mut http, alloc)?;
-    Ok((sha, has_cached_pack(cx, &dir, sha, alloc)?))
+    let sha = resolve_commit(cx, &dir, raw, spec, git, &mut http, alloc, &|| fetching(spec.repo))?;
+    Ok((sha, has_cached_pack(cx, &dir, sha, alloc)?, spec.repo))
 }
 
 fn checkout_cache(
@@ -222,9 +224,10 @@ fn checkout_cache(
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "ref resolution with an explicit network activity signal")]
 fn resolve_commit(
     cx: &Cx, dir: &Dir<ReadWrite>, raw: &str, spec: blaze_fetch::github::RemoteSpec<'_>,
-    git: GitRequest, http: &mut HttpClient<'_>, alloc: Alloc<'static>,
+    git: GitRequest, http: &mut HttpClient<'_>, alloc: Alloc<'static>, fetching: &dyn Fn(),
 ) -> Result<blaze_git::Oid, RemoteCheckoutError> {
     if let RemoteRev::Commit(sha) = spec.rev {
         return Ok(sha);
@@ -259,6 +262,7 @@ fn resolve_commit(
     else {
         return Err(invalid("expected GitHub ls-refs request"));
     };
+    fetching();
     let reply = http.execute(HttpMethod::Post, url.as_str(), headers, body.as_slice(), max_bytes, true)?;
     let event = match reply {
         HttpReply::Response { status, body } => RemoteEvent::HttpResponse { status, body },
@@ -372,7 +376,7 @@ pub(crate) fn prepare_inner<'f>(
     })?;
     let checkouts_dir = checkout_cache(cx, fs, home, alloc)?;
     let mut http = HttpClient::new(cert_file, cert_dir, heap);
-    let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc)?;
+    let sha = resolve_commit(cx, &checkouts_dir, raw, spec, git, &mut http, alloc, &|| {})?;
     let hex_bytes = sha.hex();
     let sha_hex = core::str::from_utf8(&hex_bytes).expect("ASCII Git object id");
     // Never mix a legacy tarball's files or completion sentinel with PACK inputs.

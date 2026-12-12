@@ -91,7 +91,7 @@ pub struct Caps {
     pub hyperlinks: bool,
     /// Box drawing, `…` and `⋮`; ASCII stand-ins when false.
     pub unicode: bool,
-    /// The terminal's columns; at least [`MIN_WIDTH`] is used.
+    /// Actual columns. Source excerpts use at least [`MIN_WIDTH`].
     pub width: u16,
     /// Whether the background is dark or light, as far as the environment says: it picks the
     /// literals' tint on a truecolor terminal ([`tint`]).
@@ -216,7 +216,7 @@ pub fn detect<'v>(var: &dyn Fn(&str) -> Option<&'v str>, terminal: bool, width: 
         underline_colour: underlines,
         hyperlinks: colour != Colour::None && !muxed && (known || set("WT_SESSION")),
         unicode,
-        width: width.unwrap_or(80).max(MIN_WIDTH),
+        width: width.filter(|&columns| columns != 0).unwrap_or(80),
         background: background(var("COLORFGBG")),
     }
 }
@@ -625,15 +625,41 @@ pub fn closing(out: &mut AString<'_>, closing: &Closing<'_>, caps: Caps) {
     pen.end();
 }
 
+/// One inline code span, with no newline or trailing style.
+pub fn code(out: &mut AString<'_>, word: &str, caps: Caps) {
+    let mut pen = Pen::new(out, if caps.form == Form::Lines { Caps::LINES } else { caps });
+    pen.code(Style::BOLD, word);
+    pen.style(Style::PLAIN);
+}
+
+/// The fixed ASCII command labels share a line with the message when space permits.
+fn command_label(pen: &mut Pen<'_, '_>, mut label: &str, ink: Ink, punctuation: Style) {
+    let style = Style { fg: ink.colour(), ..Style::BOLD };
+    let width = usize::from(pen.caps.width.max(1));
+    if label.len() + 5 <= width {
+        pen.put(style, label, label.len() as u32);
+        pen.put(punctuation, ":", 1);
+        return;
+    }
+    while label.len() >= width {
+        let (line, rest) = label.split_at(width);
+        pen.put(style, line, width as u32);
+        pen.end();
+        label = rest;
+    }
+    pen.put(style, label, label.len() as u32);
+    pen.put(punctuation, ":", 1);
+    pen.end();
+}
+
 /// A note about the command, not about a place in a file (an old home rebuilt, what this build
 /// runs): one quiet line, `note: words`, the words dim. Drawn after the findings and before the
 /// closing line. No escapes in the [`Form::Lines`] form.
 pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
     let mut pen = Pen::new(out, caps);
-    pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "note", 4);
-    pen.put(Style::DIM, ": ", 2);
-    pen.inline_rich(words, Style::DIM, Style::BOLD);
+    command_label(&mut pen, "note", Ink::Note, Style::DIM);
+    pen.prose(words, Style::DIM, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
 }
 
@@ -644,30 +670,17 @@ pub fn note(out: &mut AString<'_>, words: &str, caps: Caps) {
 /// No escapes in the [`Form::Lines`] form.
 ///
 /// ```text
-/// warning: no attested prebuilt of `ripgrep`; building it from source
-///   github-release: no release attested by GitHub Actions for this commit
+/// error: no attested prebuilt of `ripgrep`
+///   Run without `--require-attested` to build from source.
 /// ```
 pub fn message(out: &mut AString<'_>, severity: Severity, headline: &str, details: &[&str], caps: Caps) {
     let caps = if caps.form == Form::Lines { Caps::LINES } else { caps };
-    let ink = match severity {
-        Severity::Error => Ink::Error,
-        Severity::Warning => Ink::Warning,
-        Severity::Note => Ink::Note,
-    };
-    let label = severity.label();
-    let label_width = match severity {
-        Severity::Error => 5,
-        Severity::Warning => 7,
-        Severity::Note => 4,
-    };
     let mut pen = Pen::new(out, caps);
-    pen.put(Style { bold: true, ..Style { fg: ink.colour(), ..Style::PLAIN } }, label, label_width);
-    pen.put(Style::BOLD, ": ", 2);
-    pen.inline_rich(headline, Style::BOLD, Style::BOLD);
+    command_label(&mut pen, severity.label(), ink(severity), Style::BOLD);
+    pen.prose(headline, Style::BOLD, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
     for &detail in details {
-        pen.spaces(2);
-        pen.inline_rich(detail, Style::DIM, Style::PLAIN);
+        pen.prose(detail, Style::DIM, Style::PLAIN, if caps.width >= 5 { 2 } else { 0 });
         pen.end();
     }
 }
@@ -711,9 +724,8 @@ pub fn help(out: &mut AString<'_>, words: &str, text: &[u8], fix: Option<Edit<'_
         lines = Some((number, line, before, after, e.insert));
     }
     let mut pen = Pen::new(out, caps);
-    pen.put(Style { bold: true, ..Style { fg: Ink::Note.colour(), ..Style::PLAIN } }, "help", 4);
-    pen.put(Style::PLAIN, ": ", 2);
-    pen.inline_rich(words, Style::PLAIN, Style::BOLD);
+    command_label(&mut pen, "help", Ink::Note, Style::PLAIN);
+    pen.prose(words, Style::PLAIN, Style::BOLD, u32::from(pen.cols != 0));
     pen.end();
     if let Some((number, line, before, after, insert)) = lines {
         let mut digits = [0u8; 10];
@@ -897,7 +909,7 @@ pub const fn lint_fix_box(rule: &str) -> Option<FixBox<'static>> {
             file_hint: "",
             command: "blaze prove",
             code_lines: &[
-                "#[blaze::proof(idx < slice.len())] // on `unsafe { ... }` or `unsafe impl`",
+                "#[blaze::proof(idx < slice.len())] // on unsafe { ... } or unsafe impl",
                 "unsafe fn read_at(slice: &[u8], idx: usize) requires(idx < slice.len())",
             ],
         },

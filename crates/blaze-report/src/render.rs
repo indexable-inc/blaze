@@ -13,6 +13,7 @@ use blaze_data::{ToValue, Value};
 use blaze_json::{BytesAs, KeyOrder, WriteOptions};
 use blaze_own::{AString, Alloc};
 
+use crate::ui::visible_width;
 use crate::{Report, Severity, Span, Text};
 
 const RESET: &str = "\x1b[0m";
@@ -501,35 +502,6 @@ impl<'t> Atoms<'t> {
             }
         }
     }
-}
-
-/// The columns `text` takes on a terminal, its escapes (CSI to the final byte, OSC to ST or
-/// BEL, whichever comes first) taking none; an escape never ended takes the rest.
-fn visible_width(text: &str) -> usize {
-    let mut width = 0;
-    let mut rest = text;
-    while let Some((before, after)) = rest.split_once('\x1b') {
-        width += blaze_unicode::str_width(before);
-        rest = if let Some(params) = after.strip_prefix('[') {
-            params
-                .split_once(|c: char| ('\x40'..='\x7e').contains(&c))
-                .map_or("", |(_, past)| past)
-        } else if let Some(osc) = after.strip_prefix(']') {
-            match (osc.split_once('\x07'), osc.split_once("\x1b\\")) {
-                (Some((to_bel, past_bel)), Some((to_st, past_st))) => {
-                    match to_bel.len() < to_st.len() {
-                        true => past_bel,
-                        false => past_st,
-                    }
-                }
-                (Some((_, past)), None) | (None, Some((_, past))) => past,
-                (None, None) => "",
-            }
-        } else {
-            after
-        };
-    }
-    width + blaze_unicode::str_width(rest)
 }
 
 #[cfg(test)]

@@ -94,6 +94,119 @@ fn spawn_launcher(
     (child, ours)
 }
 
+/// Remote runs start with deny-all. Neither the fd-3 protocol nor the code records
+/// need an environment or filesystem grant from the user.
+#[test]
+fn restricted_launcher_runs_the_parent_entry_without_a_sidecar() {
+    use blaze_code::unwind::Frame;
+    use blaze_tier::record::{Emitted, encode, seal};
+
+    let heap = blaze_own::testing::heap();
+    let alloc = heap.alloc();
+    let mut main = Emitted::new_in(alloc);
+    // AArch64: mov w0, #0; ret
+    for instruction in [0x5280_0000u32, 0xD65F_03C0] {
+        main.code.extend_from_slice(&instruction.to_le_bytes());
+    }
+    main.unwind_frame = Some(Frame::PLAIN);
+    let mut record = blaze_own::Vec::new_in(alloc);
+    encode(&seal(main).expect("seal entry"), &mut record);
+    let id = blaze_blake3::hash(&record);
+    let store = TestStore::new("restricted");
+    store.write_record(&id, &record);
+    let symbol = [0x23; 32];
+    let entry = format!("c-main:{}", hex_of(&symbol));
+    let (child, mut socket) = spawn_launcher(
+        store.path(),
+        &entry,
+        Duration::from_secs(15),
+        &[("__BLAZE_GRANTS", std::ffi::OsStr::new("1:"))],
+    );
+    let mut frames = blaze_own::Vec::new_in(alloc);
+    let pairs = [Declared { symbol: Symbol(symbol), slot: Slot(0) }];
+    Down::Declare { pairs: List::of(&pairs) }.encode(1, &mut frames).expect("declare");
+    Down::Publish { slot: Slot(0), tier: Tier::Zero, record: RecordId(id) }
+        .encode(2, &mut frames)
+        .expect("publish");
+    socket.write_all(&frames).expect("serve entry");
+    let output = child.wait_with_output().expect("child exit");
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+}
+
+#[test]
+fn restricted_launcher_rejects_a_non_socket_before_reading_launch_settings() {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_blaze-launcher"));
+    command
+        .env_clear()
+        .env("__BLAZE_GRANTS", "1:")
+        .env("BLAZE_LAUNCH_FD", "3")
+        .stdin(Stdio::null());
+    // SAFETY: only async-signal-safe dup2 runs between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            blaze_sys::posix::io::dup2(blaze_sys::Fd::new(0), blaze_sys::Fd::new(3))
+                .map(|_| ())
+                .map_err(|errno| std::io::Error::from_raw_os_error(i32::from(errno.raw())))
+        });
+    }
+    let output = command.output().expect("run launcher with invalid descriptor");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(error.starts_with("error: invalid connection to Blaze"), "{error}");
+}
+
+#[test]
+fn restricted_launcher_reads_only_its_adjacent_configuration() {
+    let store = TestStore::new("restricted-config");
+    let exe = store.path().join("helper");
+    std::fs::copy(env!("CARGO_BIN_EXE_blaze-launcher"), &exe).expect("copy launcher");
+    let config = store.path().join("helper.blaze-program");
+    std::fs::write(&config, "mode=run\n").expect("write incomplete configuration");
+    let output = Command::new(&exe)
+        .env_clear()
+        .env("__BLAZE_GRANTS", "1:")
+        .output()
+        .expect("run copied launcher");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(error.starts_with("error: missing `socket`"), "{error}");
+    assert!(!error.contains("--grant") && !error.contains("sidecar") && !error.contains('\x1b'));
+
+    std::fs::write(&config, vec![b' '; blaze_launch::STUB_SLOT_SIZE + 1]).expect("write oversized configuration");
+    let output = Command::new(exe)
+        .env_clear()
+        .env("__BLAZE_GRANTS", "1:")
+        .output()
+        .expect("run copied launcher");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(127));
+    assert!(error.starts_with("error: could not read the program configuration"), "{error}");
+}
+
+#[test]
+fn restricted_launcher_reads_but_rejects_an_invalid_cached_image() {
+    let store = TestStore::new("restricted-image");
+    let image = store.path().join("cached-image");
+    std::fs::write(&image, b"truncated").expect("write short image");
+    let digest = hex_of(&[0; 32]);
+    let (child, _socket) = spawn_launcher(
+        store.path(),
+        &format!("c-main:{}", hex_of(&[0x23; 32])),
+        Duration::from_secs(15),
+        &[
+            ("__BLAZE_GRANTS", std::ffi::OsStr::new("1:")),
+            (blaze_launch::WARM_BOOT_IMAGE_ENV, image.as_os_str()),
+            (blaze_launch::WARM_BOOT_IMAGE_DIGEST_ENV, std::ffi::OsStr::new(&digest)),
+        ],
+    );
+    let output = child.wait_with_output().expect("child exit");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(error.starts_with("error: ") && error.contains("image file size"), "{error}");
+    assert!(!error.contains("--grant") && !error.contains("sidecar") && !error.contains('\x1b'));
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn pause_micros(us: u64) {
     let ts = blaze_sys::Timespec::from_duration(Duration::from_micros(us));

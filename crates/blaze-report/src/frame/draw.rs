@@ -1101,123 +1101,100 @@ pub(crate) fn fix_callout(out: &mut AString<'_>, fix: &FixBox<'_>, caps: Caps) {
     let box_ch = if unicode { &CALLOUT_UNICODE } else { &CALLOUT_ASCII };
     let (border, title_style, accent, cmd_style, label_style) = fix_callout_styles(caps);
     let title = if fix.title.is_empty() { "fix" } else { fix.title };
-    let title_w = safe_width(title, unicode);
+    let alloc = *out.allocator();
+    let width = usize::from(caps.width.max(1));
+    // Two rails and the widest single scalar need five columns.
+    let boxed = width >= 5;
+    let indent = if width >= 16 { 2 } else { 0 };
+    let max_inner = if boxed { width - indent - 2 } else { width };
+    let pad = if width >= 20 { 2 } else if width >= 10 { 1 } else { 0 };
+    let mut heading = AString::new_in(alloc);
+    let mut head = Pen::new(&mut heading, caps);
+    head.field(title, title_style, Some(title_style));
+    head.style(Style::PLAIN);
+    let heading_width = super::text::columns(&heading, alloc);
+    let on_border = boxed && heading_width + 4 <= max_inner;
+    let mut inner = if on_border { heading_width + 4 } else { 0 };
 
-    const INDENT: u32 = 2;
-    let max_inner = caps.width().saturating_sub(INDENT + 2).max(16);
-
-    // Measure desired inner width across title + all option rows.
-    let mut content_max = title_w.saturating_add(6);
-    for opt in fix.options {
+    // Retain the actual wrapped rows and their column counts. The longest row determines
+    // both rules and every right rail, including rows with styled spans or file hints.
+    let mut body = AString::new_in(alloc);
+    let mut rows = AVec::new_in(alloc);
+    let mut add = |lead: usize, text: &str| {
+        let room = super::text::word_room(text, max_inner - lead - pad, max_inner, alloc);
+        super::text::styled_rows(text, room, room, alloc, |line, cols| {
+            let start = body.len();
+            body.push_str(line);
+            let lead = lead.min(max_inner - cols);
+            rows.push((start..body.len(), lead, cols));
+            inner = inner.max((lead + cols + pad).min(max_inner));
+        });
+    };
+    if !on_border {
+        add(pad, &heading);
+    }
+    let mut scratch = AString::new_in(alloc);
+    for (idx, opt) in fix.options.iter().enumerate() {
+        if idx > 0 {
+            add(0, "");
+        }
         let has_header = !opt.label.is_empty() || !opt.file_hint.is_empty();
         if has_header {
-            let mut w = 2u32;
-            if !opt.label.is_empty() {
-                w += safe_width(opt.label, unicode);
-                if caps.colour != Colour::None {
-                    let ticks = opt.label.bytes().filter(|&b| b == b'`').count() as u32;
-                    w -= ticks - ticks % 2;
-                }
-            }
+            scratch.clear();
+            let mut header = Pen::new(&mut scratch, caps);
+            header.field(opt.label, label_style, Some(cmd_style));
             if !opt.label.is_empty() && !opt.file_hint.is_empty() {
-                w += 3;
+                header.put(label_style, box_ch.dot, 3);
             }
-            if !opt.file_hint.is_empty() {
-                w += safe_width(opt.file_hint, unicode);
-            }
-            content_max = content_max.max(w + 2);
+            header.field(opt.file_hint, accent, None);
+            add(pad, &scratch);
         }
-        let lead = if has_header { 4u32 } else { 2u32 };
-        if !opt.command.is_empty() {
-            content_max = content_max.max(lead + safe_width(opt.command, unicode) + 2);
-        }
-        for &line in opt.code_lines {
-            content_max = content_max.max(lead + safe_width(line, unicode) + 2);
+        let lead = if has_header && width >= 20 { pad + 2 } else { pad };
+        let command = (!opt.command.is_empty()).then_some(opt.command);
+        for line in command.into_iter().chain(opt.code_lines.iter().copied()) {
+            scratch.clear();
+            let trimmed = line.trim();
+            let section = trimmed.starts_with('[') && trimmed.ends_with(']');
+            Pen::new(&mut scratch, caps).field(line, if section { accent } else { cmd_style }, None);
+            add(lead, &scratch);
         }
     }
-    let min_inner = 44u32.min(max_inner);
-    let inner = content_max.clamp(min_inner, max_inner);
 
     let mut pen = Pen::new(out, caps);
-
-    // Top border: `  ╭─ fix ─────────...─────────╮`
-    pen.spaces(INDENT);
-    pen.put(border, box_ch.tl, 1);
-    pen.put(border, box_ch.h, 1);
-    pen.spaces(1);
-    pen.safe(title_style, title);
-    pen.spaces(1);
-    let header_used = 3u32.saturating_add(title_w);
-    let top_fill = inner.saturating_sub(header_used);
-    for _ in 0..top_fill {
-        pen.put(border, box_ch.h, 1);
+    let rule = |pen: &mut Pen<'_, '_>, left, right, title: bool| {
+        pen.spaces(indent as u32);
+        pen.put(border, left, 1);
+        let mut fill = inner;
+        if title {
+            pen.put(border, box_ch.h, 1);
+            pen.spaces(1);
+            pen.put(Style::PLAIN, &heading, heading_width as u32);
+            pen.spaces(1);
+            fill -= heading_width + 3;
+        }
+        for _ in 0..fill {
+            pen.put(border, box_ch.h, 1);
+        }
+        pen.put(border, right, 1);
+        pen.end();
+    };
+    if boxed {
+        rule(&mut pen, box_ch.tl, box_ch.tr, on_border);
     }
-    pen.put(border, box_ch.tr, 1);
-    pen.end();
-
-    // Helper to close a content row with padding + right border when it fits `inner`, or leave
-    // the right border open on narrow terminals so long copy-paste commands stay unbroken.
-    let close_row = |pen: &mut Pen<'_, '_>, content_start: u32| {
-        let used = pen.cols.saturating_sub(content_start);
-        if used <= inner {
-            pen.spaces(inner - used);
+    for (range, lead, cols) in rows {
+        if boxed {
+            pen.spaces(indent as u32);
+            pen.put(border, box_ch.v, 1);
+        }
+        pen.spaces(lead as u32);
+        pen.put(Style::PLAIN, &body[range], cols as u32);
+        if boxed {
+            pen.spaces((inner - lead - cols) as u32);
             pen.put(border, box_ch.v, 1);
         }
         pen.end();
-    };
-
-    for (idx, opt) in fix.options.iter().enumerate() {
-        if idx > 0 {
-            pen.spaces(INDENT);
-            pen.put(border, box_ch.v, 1);
-            pen.spaces(inner);
-            pen.put(border, box_ch.v, 1);
-            pen.end();
-        }
-        let has_header = !opt.label.is_empty() || !opt.file_hint.is_empty();
-        if has_header {
-            pen.spaces(INDENT);
-            pen.put(border, box_ch.v, 1);
-            let start = pen.cols;
-            pen.spaces(2);
-            if !opt.label.is_empty() {
-                pen.inline_rich(opt.label, label_style, cmd_style);
-            }
-            if !opt.label.is_empty() && !opt.file_hint.is_empty() {
-                pen.put(label_style, box_ch.dot, 3);
-            }
-            if !opt.file_hint.is_empty() {
-                pen.safe(accent, opt.file_hint);
-            }
-            close_row(&mut pen, start);
-        }
-        let lead = if has_header { 4 } else { 2 };
-        if !opt.command.is_empty() {
-            pen.spaces(INDENT);
-            pen.put(border, box_ch.v, 1);
-            let start = pen.cols;
-            pen.spaces(lead);
-            pen.safe(cmd_style, opt.command);
-            close_row(&mut pen, start);
-        }
-        for &line in opt.code_lines {
-            pen.spaces(INDENT);
-            pen.put(border, box_ch.v, 1);
-            let start = pen.cols;
-            pen.spaces(lead);
-            let trimmed = line.trim();
-            let is_section = trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']');
-            pen.safe(if is_section { accent } else { cmd_style }, line);
-            close_row(&mut pen, start);
-        }
     }
-
-    // Bottom border: `  ╰───────────────...─────────╯`
-    pen.spaces(INDENT);
-    pen.put(border, box_ch.bl, 1);
-    for _ in 0..inner {
-        pen.put(border, box_ch.h, 1);
+    if boxed {
+        rule(&mut pen, box_ch.bl, box_ch.br, false);
     }
-    pen.put(border, box_ch.br, 1);
-    pen.end();
 }

@@ -383,6 +383,10 @@ fn ui_formatting_wrapping_notice_group_and_run_history() {
         assert!(visible_width(line) <= 28, "line exceeded 28 cols: {line:?}");
     }
     assert!(!wrapped.contains("epsil\non"));
+    assert_eq!(wrap_words("one two", 3, "note", "    "), "not\ne\none\ntwo");
+    assert_eq!(wrap_words("one\r\ntwo\tend", 5, ">", " "), ">one\n two\n end");
+    assert_eq!(wrap_words("word", 5, ">> ", " "), ">> \n word");
+    assert!(wrap_words("one", 0, ">", " ").is_empty());
 
     // NoticeGroup collapses multiple stale stores into one scannable block.
     let store_home = format!("~/{}", blaze_paths::home::STORE);

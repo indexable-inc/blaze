@@ -60,21 +60,26 @@ fn inject_child_grants(envp: Option<CStringArray>) -> Option<CStringArray> {
     let Some(grants_cstr) = crate::sys::provider::caps::child_grants_entry() else {
         return envp;
     };
-    const PREFIX: &[u8] = b"__BLAZE_GRANTS=";
-    let grants_owned = crate::ffi::CString::from(grants_cstr);
-    match envp {
-        Some(mut arr) => {
-            if let Some(idx) = arr.iter().position(|e| e.to_bytes().starts_with(PREFIX)) {
-                arr.write(idx, grants_owned);
-            } else {
-                arr.push(grants_owned);
-            }
-            Some(arr)
+    Some(restricted_child_env(envp, grants_cstr))
+}
+
+/// Command overrides bypass `env_set`. Apply the same filter to explicit and inherited
+/// entries so a guest cannot supply startup fields to a nested launcher.
+fn restricted_child_env(envp: Option<CStringArray>, grants: &crate::ffi::CStr) -> CStringArray {
+    use crate::sys::provider::grants_wire::{LAUNCH_PREFIX, VAR_EQ};
+
+    let mut arr = CStringArray::with_capacity(1 + envp.as_ref().map_or(0, |env| env.iter().len()));
+    arr.push(grants.to_owned());
+    let mut append = |entry: &crate::ffi::CStr| {
+        let bytes = entry.to_bytes();
+        if !bytes.starts_with(VAR_EQ) && !bytes.starts_with(LAUNCH_PREFIX) {
+            arr.push(entry.to_owned());
         }
+    };
+    match envp {
+        Some(env) => env.iter().for_each(append),
         None => {
             let _guard = sys::env::env_read_lock();
-            let mut arr = CStringArray::with_capacity(1);
-            let mut replaced = false;
             // SAFETY: `environ` is a null-terminated array of pointers to nul-terminated strings,
             // and holding `env_read_lock()` prevents std's writers from mutating it while we copy.
             unsafe {
@@ -83,26 +88,32 @@ fn inject_child_grants(envp: Option<CStringArray>) -> Option<CStringArray> {
                     let mut cursor = *environ_ptr;
                     if !cursor.is_null() {
                         while !(*cursor).is_null() {
-                            let entry = crate::ffi::CStr::from_ptr(*cursor);
-                            if entry.to_bytes().starts_with(PREFIX) {
-                                if !replaced {
-                                    arr.push(crate::ffi::CString::from(grants_cstr));
-                                    replaced = true;
-                                }
-                            } else {
-                                arr.push(crate::ffi::CString::from(entry));
-                            }
+                            append(crate::ffi::CStr::from_ptr(*cursor));
                             cursor = cursor.add(1);
                         }
                     }
                 }
             }
-            if !replaced {
-                arr.push(grants_owned);
-            }
-            Some(arr)
         }
     }
+    arr
+}
+
+#[test]
+fn restricted_children_receive_only_the_real_grants_and_no_launcher_fields() {
+    let mut env = CStringArray::with_capacity(5);
+    for entry in [
+        c"BLAZE_LAUNCH_FD=3",
+        c"__BLAZE_GRANTS=1:all",
+        c"KEEP=this",
+        c"BLAZE_LAUNCH_IMAGE=/tmp/image",
+        c"__BLAZE_GRANTS=1:fs",
+    ] {
+        env.push(entry.to_owned());
+    }
+    let grants = c"__BLAZE_GRANTS=1:proc";
+    let child = restricted_child_env(Some(env), grants);
+    assert!(child.iter().eq([grants, c"KEEP=this"]));
 }
 
 impl Command {
