@@ -396,7 +396,6 @@ impl<'c, S: Schedule> Workers<'c, S> {
     }
 
     /// The profile's pool line, for the phases so far.
-    #[allow(dead_code, reason = "the profile's pool line (engine_check.rs `checking`, the coordinator's switch)")]
     pub(crate) fn balance_line(&self, into: &mut impl fmt::Write) -> fmt::Result {
         self.balance.line(S::NAME, into)
     }

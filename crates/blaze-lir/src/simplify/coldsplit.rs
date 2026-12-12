@@ -64,17 +64,6 @@ fn u32_of(v: usize) -> u32 {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
@@ -286,7 +275,7 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         } else {
             old_kind
         };
-        func.block_kinds.push(block_kind_byte(kind));
+        func.block_kinds.push(kind.to_byte());
         for inst in view.block(old_blk) {
             let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }
@@ -468,7 +457,7 @@ pub fn reorder_blocks_rpo<A: Allocator + Copy>(
     for &old_b in order.iter() {
         func.block_starts.push(u32_of(func.ops.len()));
         let old_blk = Block(u32_of(old_b));
-        func.block_kinds.push(block_kind_byte(view.block_kind(old_blk)));
+        func.block_kinds.push(view.block_kind(old_blk).to_byte());
         for inst in view.block(old_blk) {
             let _ = copy_remapped_checked(&view, inst, &new_inst, Some(&new_block), &mut func)?;
         }

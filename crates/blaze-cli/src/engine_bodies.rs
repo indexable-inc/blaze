@@ -7667,7 +7667,6 @@ impl<'f> BodiesStage<'f> {
     /// `InterfaceCell::ModNames` and `InterfaceCell::ModExports` reads, sorted by `(CellId, Name)`
     /// with duplicate edges unioned by bitwise OR (rule 25) so the driver can feed them directly
     /// into `Overlay::set_reader_bloom`.
-    #[allow(dead_code, reason = "fed into Overlay::set_reader_bloom by the engine driver")]
     pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
         match self.reader_blooms.as_mut() {
             Some(blooms) => {

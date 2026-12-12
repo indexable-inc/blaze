@@ -171,17 +171,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 const fn int_cond_word(c: IntCond) -> u32 {
     match c {
         IntCond::Eq => 0,
@@ -194,40 +183,6 @@ const fn int_cond_word(c: IntCond) -> u32 {
         IntCond::Sle => 7,
         IntCond::Sgt => 8,
         IntCond::Sge => 9,
-    }
-}
-
-#[inline]
-const fn conv_byte(c: Conv) -> u8 {
-    match c {
-        Conv::C => 0,
-        Conv::SysV64 => 1,
-        Conv::Win64 => 2,
-        Conv::Aapcs => 3,
-        Conv::PreserveMost => 4,
-        Conv::BlazeResult => 5,
-        Conv::GpuVertex => 6,
-        Conv::GpuFragment => 7,
-        Conv::GpuKernel => 8,
-        Conv::GpuDevice => 9,
-    }
-}
-
-#[inline]
-const fn ext_byte(e: Ext) -> u8 {
-    match e {
-        Ext::None => 0,
-        Ext::Zext => 1,
-        Ext::Sext => 2,
-    }
-}
-
-#[inline]
-const fn param_kind_byte(k: ParamKind) -> u8 {
-    match k {
-        ParamKind::Value => 0,
-        ParamKind::Sret => 1,
-        ParamKind::Byval => 2,
     }
 }
 
@@ -417,7 +372,7 @@ fn push_inst<A: Allocator>(
 fn begin_block<A: Allocator>(func: &mut Func<A>, kind: BlockKind) -> u32 {
     let b = to_u32(func.block_starts.len());
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(kind));
+    func.block_kinds.push(kind.to_byte());
     b
 }
 
@@ -554,9 +509,9 @@ fn ensure_sme2_intrinsic_sig<A: Allocator>(
 ) -> IntrinsicId {
     let want = name.as_bytes();
     let param_count = u16::try_from(expected_tys.len()).unwrap_or(0);
-    let c_conv = conv_byte(Conv::C);
-    let no_ext = ext_byte(Ext::None);
-    let val_kind = param_kind_byte(ParamKind::Value);
+    let c_conv = Conv::C.to_byte();
+    let no_ext = Ext::None.to_byte();
+    let val_kind = ParamKind::Value.to_byte();
 
     let sig_matches = |s: SigRec, params: &[ParamRec]| -> bool {
         if s.conv != c_conv || s.bits != 0 || s.params != param_count || s.rets != 0 {

@@ -1022,7 +1022,14 @@ using alloc: Alloc<'a> {
         match self.pat_def(pat)? {
             Def::Adt(adt) => Some((adt, 0)),
             Def::Ctor { adt, variant, .. } => Some((adt, variant)),
-            _ => None,
+            Def::Fn(_)
+            | Def::Const(_)
+            | Def::Static(_, _)
+            | Def::Trait(_)
+            | Def::TyParam(_)
+            | Def::Prim(_)
+            | Def::SelfTy
+            | Def::Alias(_) => None,
         }
     }
 

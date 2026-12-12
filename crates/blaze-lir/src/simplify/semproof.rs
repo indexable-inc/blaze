@@ -501,11 +501,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn block_kind_byte(kind: BlockKind) -> u8 {
-    BlockKind::ALL.iter().position(|&k| k == kind).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
 /// If `inst` is a scalar integer constant (or `Op::Null` for pointer equality checks), returns its
 /// unsigned value.
 #[inline]
@@ -1490,7 +1485,7 @@ pub fn apply_semantic_proofs<A: Allocator + Copy>(
 
     if need_cold_unreach {
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Cold));
+        func.block_kinds.push(BlockKind::Cold.to_byte());
         func.ops.push(Op::Unreachable.to_byte());
         func.flags.push(0);
         func.tys.push(Ty::NONE.0);

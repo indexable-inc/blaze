@@ -131,17 +131,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 const fn int_cond_word(c: IntCond) -> u32 {
     match c {
         IntCond::Eq => 0,
@@ -3047,13 +3036,13 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
 
     // 2. Emit `dispatch_blk`: all dominators of `plan.preheader` are already mapped in `val_map_out`.
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     let guard = emit_combined_guard(&mut func, plan.unique_guards.as_slice(), &val_map_out, pre_loc);
     push_br(&mut func, guard, fast_pre_blk, &[], slow_pre_blk, &[], pre_loc);
 
     // 3. Emit `fast_pre` (`BlockKind::Normal`) and `L_fast` (`BlockKind::Normal`).
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+    func.block_kinds.push(BlockKind::Normal.to_byte());
     emit_pre_jump(
         &mut func,
         at(&blk_map_fast, to_idx(plan.header)),
@@ -3098,7 +3087,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
 
     // 4. Emit `slow_pre` (`BlockKind::Cold`) and `L_slow` (`BlockKind::Cold`, untouched checks).
     func.block_starts.push(to_u32(func.ops.len()));
-    func.block_kinds.push(block_kind_byte(BlockKind::Cold));
+    func.block_kinds.push(BlockKind::Cold.to_byte());
     emit_pre_jump(
         &mut func,
         at(&blk_map_slow, to_idx(plan.header)),
@@ -3110,7 +3099,7 @@ fn version_loop_without_bounds_checks<A: Allocator + Copy>(
 
     for &lb in &plan.loop_blocks {
         func.block_starts.push(to_u32(func.ops.len()));
-        func.block_kinds.push(block_kind_byte(BlockKind::Cold));
+        func.block_kinds.push(BlockKind::Cold.to_byte());
         let range = v.block(Block(lb));
         for inst in range {
             let nv = emit_remapped(

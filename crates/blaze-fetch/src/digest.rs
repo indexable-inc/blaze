@@ -202,9 +202,21 @@ impl core::str::FromStr for Digest {
     }
 }
 
+/// Compare all 32 digest bytes without an early exit.
+#[inline]
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    let mut i = 0usize;
+    while i < 32 {
+        diff |= a[i] ^ b[i];
+        i += 1;
+    }
+    diff == 0
+}
+
 /// `bytes` as lower-case hex in an inline string of `N` digits; every caller passes at most
 /// `N / 2` bytes (a digest's length), so it always fits.
-fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
+pub(crate) fn hex_inline<const N: usize>(bytes: &[u8]) -> FixedString<N> {
     let mut digits = [0u8; N];
     let mut out = FixedString::new();
     match blaze_hex::encode_into(bytes, &mut digits) {

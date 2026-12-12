@@ -262,17 +262,6 @@ const fn int_cond_word(c: IntCond) -> u32 {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let ty = Ty(at(view.tys, inst));
     if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
@@ -3299,7 +3288,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
                 }
                 // --- Emit `scan_guard` trampoline block ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
             }
 
             let iv_init_emit = EmitVal::resolve(&val_map, plan.iv_init);
@@ -3367,7 +3356,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
 
             // --- Emit `scan_pre` block ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let (init_ptr, scan_end, tail_iv_val) = match plan.iv_kind {
                 IvKind::Pointer { .. } => {
                     let k_bmask = push_iconst(&mut func, Ty::I64, !(chunk_bytes - 1));
@@ -3420,7 +3409,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
 
             // --- Emit `scan_loop` block (8-way decoupled parallel prefix scan, <= 11 live GPRs) ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let p_param = push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0, 0);
             let acc_param = push_inst(&mut func, Op::Param, Flags::NONE, plan.elem_ty, 0, 0);
 
@@ -3513,7 +3502,7 @@ fn emit_prefix_scan_loop<A: Allocator + Copy>(
                     push_br(&mut func, keep_scan, scan_loop_blk, &[p_next, acc_next], scan_tail_blk, &[acc_next]);
                     // --- Emit `scan_tail` block for `SingleBlock` do-while remainder ---
                     func.block_starts.push(to_u32(func.ops.len()));
-                    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                    func.block_kinds.push(BlockKind::Normal.to_byte());
                     let acc_final = push_inst(&mut func, Op::Param, Flags::NONE, plan.elem_ty, 0, 0);
                     let has_tail = if matches!(plan.iv_kind, IvKind::Pointer { .. })
                         && Ty(at(view.tys, to_idx(plan.bound))) != Ty::PTR
@@ -3803,7 +3792,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 }
                 // --- Emit `vec_guard` trampoline block ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
             }
             // Emit vectorization guard at end of `preheader` (or `vec_guard` when `preheader` ends in `Br`).
             let iv_init_emit = EmitVal::resolve(&val_map, plan.iv_init);
@@ -4260,7 +4249,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
             // --- Emit `vec_pre` block ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let (vec_count, vec_end_counted, ptr_vec_bytes_iv) = match plan.iv_kind {
                 IvKind::Counted { iv_ty } => {
                     let mask_val = !(unroll_step - 1);
@@ -4573,7 +4562,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
                 // --- Emit `vec_chunk` block (overflow-free chunking for widening `CountCond` reductions) ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let mut chunk_ptrs: Vec<u32, A> = Vec::with_capacity_in(streams.len(), alloc);
                 for _ in 0..streams.len() {
                     chunk_ptrs.push(push_inst(&mut func, Op::Param, Flags::NONE, Ty::PTR, 0, 0));
@@ -4632,7 +4621,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
             // --- Emit `vec_loop` block (4x = 64B/iter or 2x = 32B/iter 128-bit SIMD!) ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut ptr_params: Vec<u32, A> = Vec::with_capacity_in(streams.len(), alloc);
             let iv_v = if use_ptr_iv {
                 for _ in 0..streams.len() {
@@ -4981,7 +4970,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
 
             // --- Emit `vec_reduce` block (tree-reduces all accumulators; uses `vec_end` from `vec_pre`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let mut done_ptr_params: Vec<u32, A> = Vec::with_capacity_in(if needs_chunk { streams.len() } else { 0 }, alloc);
             if needs_chunk {
                 for _ in 0..streams.len() {
@@ -5115,7 +5104,7 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     push_br_emit(&mut func, EmitVal::New(more_chunks), vec_chunk_blk, &chunk_back_args, vec_tail_blk, &red_emit, &mut fixups);
                     // --- Emit `vec_tail` block for `SingleBlock` chunked reductions ---
                     func.block_starts.push(to_u32(func.ops.len()));
-                    func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                    func.block_kinds.push(BlockKind::Normal.to_byte());
                     let mut final_accs: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
                     for red in &plan.reductions {
                         final_accs.push(push_inst(&mut func, Op::Param, Flags::NONE, red.acc_ty, 0, 0));
@@ -5838,7 +5827,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             if can_use_4xi32 {
                 // --- `vpre` (16-wide `<4 x i32>` path with `Umulhi` + `uadalp.2d`) ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let k_mask = push_iconst(&mut func, Ty::I64, !15u64);
                 let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, k_mask);
                 let vend = push_bin_emit(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_init_emit, EmitVal::New(vcnt), &mut fixups);
@@ -5918,7 +5907,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // --- `vloop`: 4 x `<4 x i32>` = 16 elements/iter via `Umulhi` + `uadalp.2d`! ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
                 let mut vacc_params: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
@@ -6020,7 +6009,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // --- `vred`: tree-reduce 4 `<2 x i64>` accumulators & jump to scalar tail ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_done = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec32_ty, 0, 0);
                 let mut red_scalars: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
@@ -6057,7 +6046,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
             } else {
                 // --- `vpre`: build initial `<2 x i64>` `[i0, i0+1]`, splat magic32 constants & masks ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let k_mask = push_iconst(&mut func, Ty::I64, !7u64);
                 let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, k_mask);
                 let vend = push_bin_emit(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_init_emit, EmitVal::New(vcnt), &mut fixups);
@@ -6116,7 +6105,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // --- `vloop`: 4x `<2 x i64>` = 8 iterations/iter with `umull.2d` + `ushr.2d` (10 regs, 0 spills)! ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_v = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let vi0 = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                 let mut vacc_params: Vec<[u32; UNROLL], A> = Vec::with_capacity_in(plan.reductions.len(), alloc);
@@ -6217,7 +6206,7 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
 
                 // --- `vred`: tree-reduce 4 `<2 x i64>` accumulators & jump to scalar tail ---
                 func.block_starts.push(to_u32(func.ops.len()));
-                func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
                 let iv_done = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
                 let _vi_done = push_inst(&mut func, Op::Param, Flags::NONE, vec_ty, 0, 0);
                 let mut red_scalars: Vec<u32, A> = Vec::with_capacity_in(plan.reductions.len(), alloc);

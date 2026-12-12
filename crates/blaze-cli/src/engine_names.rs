@@ -387,9 +387,6 @@ pub(crate) struct NamesStage<'f> {
     /// What each crate whose names answered this command said of the files found (D161), sorted
     /// by its task's name: read once by engine_check.rs `serve_found`, after the last names phase.
     found: Vec<FoundBy, Global>,
-    /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
-    /// dependency `InterfaceCell::ModExports` cells, sorted and unioned on [`NamesStage::reader_blooms`].
-    reader_blooms: Vec<(CellId, Name, blaze_engine::ModBloom), Global>,
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered member `CrateScope` tasks,
     /// flushed in [`NamesStage::put_semantic_deps`] rather than `made.extras.records` so
     /// `CrateScope`'s `index_beside` matches `engine_answer_rows::scope_owned_keys_into` (rule 21).
@@ -622,7 +619,7 @@ impl<'f> NamesStage<'f> {
         let list = names.list();
         let mut crate_names = Vec::with_capacity_in(blaze_world::crate_list::CrateGraph::len(list), frame);
         crate_names.extend((0..blaze_world::crate_list::CrateGraph::len(list)).map(|r| blaze_drive::key::crate_scope_name(&list.key(r))));
-        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), reader_blooms: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
+        NamesStage { names: Some(names), crate_names, plan: core::cell::OnceCell::new(), admissions: Admissions(BTreeMap::new_in(Global)), heads: Vec::new_in(Global), failed_out: work::failed_out(), made: Vec::new_in(frame), results: Vec::new_in(frame), memory: crate::engine_memory::NamesMemory::new(), parallel_stats: engine_outlines::NamesParallelStats::default(), oracle: Vec::new_in(frame), oracle_missed: Vec::new_in(frame), found: Vec::new_in(Global), semantic_deps_pending: Vec::new_in(Global), semantic_deps_keys: Vec::new_in(frame) }
     }
 
     pub(crate) fn release_construction(&mut self) {
@@ -645,15 +642,6 @@ impl<'f> NamesStage<'f> {
             || self.found.capacity() != 0
             || self.semantic_deps_pending.capacity() != 0
             || self.names.as_ref().is_some_and(|names| names.made().is_some())
-    }
-
-    /// Goldilocks 3-grain `ModBloom` filters accumulated for `CrateScope` tasks reading
-    /// dependency `InterfaceCell::ModExports` cells, sorted and unioned by `(CellId, Name)`
-    /// (Rule 25) so `engine_check.rs` feeds them into `Answer::insert_reader_bloom`.
-    #[allow(dead_code, reason = "hook wired by engine_check.rs beside bodies.reader_blooms()")]
-    pub(crate) fn reader_blooms(&mut self) -> &[(CellId, Name, blaze_engine::ModBloom)] {
-        crate::engine_scope_reads::union_reader_blooms(&mut self.reader_blooms);
-        self.reader_blooms.as_slice()
     }
 
     /// What each crate whose names answered this command said of the files found (D161,
@@ -713,12 +701,6 @@ impl<'f> NamesStage<'f> {
         self.oracle_missed.iter().map(move |name| {
             names.and_then(|names| names.crate_at(name.subject).map(|at| names.crate_label(at).0)).unwrap_or("?")
         })
-    }
-
-    /// Wave-0 outline pre-pass and Kahn forward-wake parallelism stats recorded for `Stage::Names`.
-    #[allow(dead_code, reason = "profile hook exposed for engine_check.rs beside oracle_profile")]
-    pub(crate) fn parallel_stats(&self) -> engine_outlines::NamesParallelStats {
-        self.parallel_stats
     }
 
     /// The profile's oracle lines: the totals, D116's counts, then one line a crate.
@@ -1197,12 +1179,9 @@ impl<'f> NamesStage<'f> {
         let name = task.planned.name;
         self.admissions.finish(name)?;
         let (made, key, header) = match answer.result {
-            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, reader_blooms, semantic_deps, .. }) => {
+            Ok(Finished { record, resolved, ok, unresolved, key, head, oracle, found, cell_masks, semantic_deps, .. }) => {
                 if !cell_masks.is_empty() {
                     buffer.cell_masks.extend_from_slice(&cell_masks);
-                }
-                if !reader_blooms.is_empty() {
-                    self.reader_blooms.extend_from_slice(&reader_blooms);
                 }
                 if let Some(entry) = semantic_deps {
                     self.semantic_deps_pending.push(entry);
@@ -2788,8 +2767,6 @@ struct Finished<R> {
     /// Non-structural 128-bit Bloom masks for moved `ModNames`/`ModExports` cells (fed into
     /// `Buffer::cell_masks` in `NamesStage::file`).
     cell_masks: SVec<'static, (CellId, u128)>,
-    /// Per-dependency-module `ModBloom` edges accumulated for this `CrateScope` task.
-    reader_blooms: SVec<'static, (CellId, Name, blaze_engine::ModBloom)>,
 }
 
 struct Completion<'a, 'f> {
@@ -2801,7 +2778,7 @@ struct Completion<'a, 'f> {
 impl<'a> WorkerAnswer<'a> {
     fn into_completion<'f>(self, frame: &'f Frame) -> Result<Completion<'a, 'f>, CliError> {
         let result = match self.result {
-            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, reader_blooms }) => {
+            Ok(Finished { record: header, mut resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks }) => {
                 // Only the small record columns cross into the coordinator's frame. The
                 // payload and expansion buffers keep their worker allocation through the put.
                 let mut made = header.clone_in(frame).map_err(|_| EngineCheckError::Grow { what: work::HELD_REFUSED, had: header.reads.len() })?;
@@ -2814,7 +2791,7 @@ impl<'a> WorkerAnswer<'a> {
                     made.sidecars.sort_unstable_by_key(|(id, _)| *id);
                     made.sidecars.dedup_by_key(|(id, _)| *id);
                 }
-                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks, reader_blooms })
+                Ok(Finished { record: made, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras: Vec::new_in(std::alloc::Global), semantic_deps, cell_masks })
             }
             Err((failure, words)) => Err(Failure { failure, words: words.map(|s| work::held_str(s.as_str(), frame)) }),
         };
@@ -3437,7 +3414,6 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
     }
     let (defines, exports_id) = cells_of(name, &record, parts.exports, parts.cells, parts.names, parts.items, d189.as_ref(), alloc, bump)?;
     let cell_masks = compute_names_cell_masks(name, prev_names_info, parts.names, bump, heap.clone());
-    let reader_blooms = SVec::new_in(heap.clone());
     let mut d189_extras = Vec::new_in(std::alloc::Global);
     if let Some(sidecar) = d189 {
         d189_extras.reserve(3);
@@ -3477,7 +3453,7 @@ fn finish<'a>(task: &EngineTask, krate: &str, shown_from: &str, implicit_entry_r
         crate::engine_store::record_key(task.key, record.out, &record.reads, payload)
     };
     let head = SVec::from_slice_in(&header, heap);
-    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks, reader_blooms }), scope_bytes: crate::names::metered::ScopeBytes::default() })
+    Ok(WorkerAnswer { done, result: Ok(Finished { record, resolved, ok, unresolved, key, exports_id, head, oracle, found, d189_extras, semantic_deps, cell_masks }), scope_bytes: crate::names::metered::ScopeBytes::default() })
 }
 
 /// Computes non-structural 128-bit Bloom wake masks for `ModNames` and `ModExports` cells when a

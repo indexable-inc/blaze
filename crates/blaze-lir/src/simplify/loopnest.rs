@@ -97,11 +97,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
     }
 }
 
-#[inline]
-fn block_kind_byte(kind: BlockKind) -> u8 {
-    BlockKind::ALL.iter().position(|&k| k == kind).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
 fn push_inst<A: Allocator>(
     func: &mut Func<A>,
     op: Op,
@@ -1951,7 +1946,7 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
     let cmp_cond = if plan.is_signed { IntCond::Slt } else { IntCond::Ult };
     let num_red = plan.reductions.len();
-    let normal_kind = block_kind_byte(BlockKind::Normal);
+    let normal_kind = BlockKind::Normal.to_byte();
 
     let emit_hoisted_and_inner = |func: &mut Func<A>,
                                   val_map: &mut [u32],

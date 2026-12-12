@@ -98,17 +98,6 @@ const fn int_cond_word(c: IntCond) -> u32 {
 }
 
 #[inline]
-const fn block_kind_byte(k: BlockKind) -> u8 {
-    match k {
-        BlockKind::Normal => 0,
-        BlockKind::Cold => 1,
-        BlockKind::Cleanup => 2,
-        BlockKind::Catch => 3,
-        BlockKind::Terminate => 4,
-    }
-}
-
-#[inline]
 fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let ty = Ty(at(view.tys, inst));
     if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
@@ -856,7 +845,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
 
             // --- `vpre`: hoist splats & compute `vec_end = iv_init + (rem & !63)` ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let kmask = push_iconst(&mut func, Ty::I64, !63u64);
             let vcnt = push_bin(&mut func, Op::And, Flags::NONE, Ty::I64, rem, kmask);
             let vend = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv_init, vcnt);
@@ -869,7 +858,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
 
             // --- `vloop`: scan 64 bytes/iter (4x16B `ldp q, q` x2 + `4x cmeq` + `3x orr` + 1-op `umaxv.16b`!) ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv = push_inst(&mut func, Op::Param, Flags::NONE, Ty::I64, 0, 0);
             let p = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, base_ptr, iv);
             let mut hits = [0u32; 4];
@@ -894,7 +883,7 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
 
             // --- `vstep`: advance by 64 bytes ---
             func.block_starts.push(to_u32(func.ops.len()));
-            func.block_kinds.push(block_kind_byte(BlockKind::Normal));
+            func.block_kinds.push(BlockKind::Normal.to_byte());
             let iv_next = push_bin(&mut func, Op::Add, Flags::NONE, Ty::I64, iv, k64);
             let keep = push_icmp(&mut func, IntCond::Ult, Ty::I1, iv_next, vend);
             push_br(&mut func, keep, vloop_blk, &[iv_next], orig_hdr_new, &[iv_next]);

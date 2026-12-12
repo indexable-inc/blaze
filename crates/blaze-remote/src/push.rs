@@ -229,18 +229,13 @@ impl<'p, 'a> Push<'p, 'a> {
         }
         // A total order (key, segment, value), so an unstable sort is exact.
         entries.sort_unstable_by(|a, b| a.key.cmp(&b.key).then(a.segment().digest().cmp(&b.segment().digest())).then(a.value.cmp(&b.value)));
-        let mut kept: Vec<Entry, Alloc<'a>> = Vec::with_capacity_in(entries.len(), alloc);
-        for entry in entries {
-            match kept.last() {
-                Some(last) if last.key == entry.key => {
-                    if last.value != entry.value {
-                        return Err(refused("this push", Some(About::Record(entry.key)), Why::NotDeterministic { ours: last.value, theirs: entry.value }));
-                    }
-                }
-                _ => kept.push(entry),
+        for pair in entries.windows(2) {
+            let (last, entry) = (&pair[0], &pair[1]);
+            if last.key == entry.key && last.value != entry.value {
+                return Err(refused("this push", Some(About::Record(entry.key)), Why::NotDeterministic { ours: last.value, theirs: entry.value }));
             }
         }
-        let entries = kept;
+        entries.dedup_by(|a, b| a.key == b.key);
         for (key, value) in rebuilt {
             if let Ok(at) = entries.binary_search_by(|it| it.key.cmp(key))
                 && entries[at].value != *value

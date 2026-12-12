@@ -14,6 +14,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, BrandedAlloc, DropWith, FixedString, Full, LinearGuard, UnmanagedVec};
 
 use crate::delta_sync::{DEFAULT_INITIAL_IBLT_SYMBOLS, DeltaSyncAction, DeltaSyncConfig, DeltaSyncMachine};
+use crate::digest::{self, ct_eq_32};
 
 pub use crate::delta_sync::{
     BZWC01_HEADER_BYTES, BZWC01_MAGIC, CrossWorktreeSync, DeltaKeyResolution, DeltaSyncError,
@@ -309,13 +310,13 @@ impl Show for RemoteCasError {
                     .int(max);
             }
             RemoteCasError::UnsignedPublicRecord { key } => {
-                let hex = hex32(&key);
+                let hex = digest::hex_inline::<64>(&key);
                 out.str("remote CAS refused unsigned PublicOss record ")
                     .str(hex.as_str());
             }
             RemoteCasError::RecordDigestMismatch { expected, actual } => {
-                let exp_hex = hex32(&expected);
-                let act_hex = hex32(&actual);
+                let exp_hex = digest::hex_inline::<64>(&expected);
+                let act_hex = digest::hex_inline::<64>(&actual);
                 out.str("remote CAS record BLAKE3 digest mismatch: expected ")
                     .str(exp_hex.as_str())
                     .str(", actual ")
@@ -2091,29 +2092,6 @@ fn read_array_32(bytes: &[u8], offset: usize) -> Result<[u8; 32], RemoteCasError
     })?;
     let arr: [u8; 32] = slice.try_into().map_err(|_| RemoteCasError::LengthOverflow)?;
     Ok(arr)
-}
-
-/// Constant-time equality over 32-byte cryptographic digests.
-#[inline]
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    let mut i = 0usize;
-    while i < 32 {
-        diff |= a[i] ^ b[i];
-        i += 1;
-    }
-    diff == 0
-}
-
-fn hex32(bytes: &[u8; 32]) -> FixedString<64> {
-    let mut buf = [0u8; 64];
-    let mut out = FixedString::<64>::new();
-    if let Ok(text) = blaze_hex::encode_into(bytes, &mut buf) {
-        match out.try_push_str(text) {
-            Ok(()) | Err(Full { .. }) => {}
-        }
-    }
-    out
 }
 
 // ---------------------------------------------------------------------------

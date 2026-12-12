@@ -97,21 +97,6 @@ fn set_at<T>(s: &mut [T], i: usize, v: T) {
 }
 
 #[inline]
-fn conv_byte(c: Conv) -> u8 {
-    Conv::ALL.iter().position(|&x| x == c).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn ext_byte(e: Ext) -> u8 {
-    Ext::ALL.iter().position(|&x| x == e).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
-fn param_kind_byte(k: ParamKind) -> u8 {
-    ParamKind::ALL.iter().position(|&x| x == k).and_then(|i| u8::try_from(i).ok()).unwrap_or(0)
-}
-
-#[inline]
 fn const_u64(view: &View<'_>, inst: usize) -> Option<u64> {
     let ty = Ty(view.tys.get(inst).copied()?);
     if !ty.is_scalar() || !ty.is_int() || ty.bits(64) > 64 {
@@ -172,7 +157,6 @@ struct GatherLoad {
 
 /// Prefetch plan attached to a single counted loop body.
 struct LoopPrefetchPlan<A: Allocator> {
-    body: u32,
     iv: u32,
     bound: u32,
     lookahead_delta: u64,
@@ -371,9 +355,9 @@ fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> IntrinsicId {
         }
     }
 
-    let c_conv = conv_byte(Conv::C);
-    let no_ext = ext_byte(Ext::None);
-    let val_kind = param_kind_byte(ParamKind::Value);
+    let c_conv = Conv::C.to_byte();
+    let no_ext = Ext::None.to_byte();
+    let val_kind = ParamKind::Value.to_byte();
 
     // Reuse an existing `(ptr) -> ()` C signature if present; otherwise append one.
     let existing_sig = func.sigs.iter().enumerate().find_map(|(r, s)| {
@@ -461,7 +445,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<LoopPrefetchPlan<A>>| with alloc = wave_alloc { v.free() },
     );
-    let mut planned_body = filled(blocks, false, &alloc);
+    let mut planned_body = filled(blocks, usize::MAX, &alloc);
 
     for hdr_idx in 0..blocks {
         let hdr = to_u32(hdr_idx);
@@ -504,7 +488,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         };
 
         let body_i = to_idx(body);
-        if body == hdr || at_bool(&planned_body, body_i) {
+        if body == hdr || planned_body.get(body_i) != Some(&usize::MAX) {
             continue;
         }
         let bound_b = at_u32(&inst_block, to_idx(bound));
@@ -633,9 +617,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             continue;
         }
 
-        set_at(&mut planned_body, body_i, true);
+        set_at(&mut planned_body, body_i, plans.len());
         with alloc = wave_alloc { plans.push(LoopPrefetchPlan {
-            body,
             iv,
             bound,
             lookahead_delta: lookahead.saturating_mul(step),
@@ -672,7 +655,7 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         func.block_kinds.push(at_u8(view.block_kinds, b));
         let range = view.block(Block(b32));
 
-        if let Some(plan) = plans.iter().find(|p| p.body == b32) {
+        if let Some(plan) = planned_body.get(b).copied().and_then(|i| plans.as_slice().get(i)) {
             let iv_new = EmitVal::resolve(&val_map, plan.iv);
             let bound_new = EmitVal::resolve(&val_map, plan.bound);
 
