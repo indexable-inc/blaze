@@ -52,6 +52,6 @@ Each wave performs atomic whole-ports (`rule 24`) via `crates/blaze-codemod` and
 
 - **Wave 1 (1/5) — Core `bstd` / `blaze-own` containers:** implement the 12 canonical `using alloc: Alloc<'_>` containers and `DropWith` / `BumpAlloc` elision in `crates/blaze-own` and re-export through `crates/blaze-std`, with DST + leak/failure tests.
 - **Wave 2 (2/5) — Codemod & diagnostics:** add `crates/blaze-codemod` rewrites converting `Frame*` / `Unmanaged*` / `A*` / `Vec<T, A>` signatures, `region` scopes, and `DropWith` removals automatically, plus a `blaze-lint` check forbidding new duplicate families.
-- **Wave 3 (3/5) — Leaf & foundation crates:** port `blaze-data`, `blaze-cbor`, `blaze-json`, `blaze-toml`, `blaze-tab`, `blaze-format`, `blaze-text`, `blaze-hash`, and `blaze-item-merkle` in parallel disjoint batches.
+- **Wave 3 (3/5) — Leaf & foundation crates:** port `blaze-data`, `blaze-cbor`, `blaze-json`, `blaze-toml`, `blaze-tab`, `blaze-format`, `blaze-text`, and `blaze-hash` in parallel disjoint batches.
 - **Wave 4 (4/5) — Compiler & runtime crates:** port front end, `blaze-typeck`, `blaze-borrow`, `blaze-lir`, `blaze-emit`, `blaze-graph`, `blaze-engine`, `blaze-cli`, and UI/VT/CAD/GPU crates in parallel crate groups.
 - **Wave 5 (5/5) — Final deletion & ratchet lock:** delete every remaining `Unmanaged*`, `Frame*`, `A*`/`B*`, and `<..., A: Allocator>` container type, drive `stored_alloc_adts = 0` in `tools/ratchets/sans-io.txt`, and lock the gate permanently.

@@ -7,17 +7,24 @@
 # (`{"command": "orphans-check"}`) in the gate. `UNKNOWN:` marks a reason the owner must decide.
 # crate dir	why it may stay
 crates/blaze-audit	library product, no in-tree user yet: `blaze audit`'s sans-IO core (sources pinned by digest, RustSec advisories, yanked versions); no command calls it
-crates/blaze-c-front	library product (PR 1): pure-Rust `#![no_std]` zero-stored-allocator C11/C23 lexer, sans-IO preprocessor, source map, and SoA AST, pending `blaze-c` wiring
+crates/blaze-bench	benchmark library tested directly by Gate 4 in .github/workflows/verified-opt-automerge.yaml
 crates/blaze-cad-poly	library product (CAD Surpass): direct polyhedral B-Rep kernel (`PolyMesh`, semantic selectors, Catmull-Clark/extrude/bevel/FFD, BVH CSG booleans), pending `blaze-cad` wiring
+crates/blaze-db	library product, no in-tree user yet: sans-IO embedded SQL engine over 4 KiB BlockDriver pages, with a copy-on-write pager, BLAKE3-verified B+Trees, persistent catalog, cost-aware planner, and typed executor
 crates/blaze-ecs-wasm	wasm32 cdylib leaf over blaze-ecs::ui, the ECS Explorer's /explorer.wasm (blaze-ecs/src/explorer.rs loads it); a browser module no crate links
 crates/blaze-fmt	UNKNOWN: rustfmt over rust-analyzer's syntax, no rustc crates; no command calls it (blaze-cli-spec's manual lists `fmt`)
-crates/blaze-item-merkle	library product: verified zero-copy item and module Merkle records with a structural diff and deterministic simulation tests; the public binaries no longer link this format
+crates/blaze-frost	library product, no in-tree user yet: sans-IO RFC 9591 FROST Ed25519/SHA-512 threshold signing and Pedersen distributed key generation, producing standard RFC 8032 signatures with single-use signing nonces
+crates/blaze-ifc	library product, no in-tree user yet: sans-IO capability and information-flow security primitives for typed SFI compartments, sink-specific taint validation, branded tenant isolation, linear authorization/nonce proofs, and post-quantum suite policy
 crates/blaze-js	library product (Batch 14B): `#![no_std]` `#![forbid(unsafe_code)]` sans-IO idiomatic ES2024 JavaScript & TypeScript `.d.ts` backend with Cloudflare Edge Worker lowering, pending CLI target wiring
+crates/blaze-kernel	library product, no in-tree user yet: sans-IO universal proof kernel over a content-addressed graph, checking multiplicities, equality, arithmetic, Horn proofs, and linear resource traces from pluggable untrusted solvers
 crates/blaze-new	library product, no in-tree user yet: `cargo new`/`cargo init` as cargo writes them; no command calls it
+crates/blaze-p2p	library product, no in-tree user yet: sans-IO LAN/team content-addressed artifact cache with UDP framing, Reed-Solomon parity, Bloom delta sync, signed digest-verified records, and speculative peer racing
 crates/blaze-pg	library product, no in-tree user yet: blaze-sql's Postgres engine (sql.md); no driver over bstd's net is written
+crates/blaze-security	library product, no in-tree user yet: sans-IO cryptographic verification and policy core for dependency capabilities, signed SBOMs, unsafe audit attestations, threshold releases, Merkle transparency logs, capability locks, and bootstrap provenance
 crates/blaze-site	library product (W2): `#![no_std]` sans-IO Blaze website engine over `blaze-ecs` + `blaze-ui`; former `blaze-site-wasm` cdylib leaf deleted in Wave 3
+crates/blaze-site-wasm	browser WASM client runtime over blaze-ecs::World for the Blaze website; C-ABI exports drive search, UI events, and scoreboard replay through JSON DOM patches and a minimal JS shim rather than crate linkage
 crates/blaze-sqlite	library product, no in-tree user yet: blaze-sql's SQLite driver (sql.md)
+crates/blaze-state	library product, no in-tree user yet: sans-IO queryable schema state roots, typed schema diffs and deterministic auto-migration, migration prompt/verification hooks, transaction commit gating, and turn-boundary dual-version JIT reload
 crates/blaze-tts	library product (Batch 14B): `#![no_std]` sans-IO Text-to-Speech engine dogfooding `bstd::gpu` & `blaze-gpu-emit` (text normalizer, Klatt formant synth, verified GPU vocoder, WAV encoder)
-crates/blaze-verify	library product: `#![no_std]` `#![forbid(unsafe_code)]` `#![blaze::sans_io]` unbounded inductive deductive verifier (WP/Hoare VC generator, difference-logic + interval + congruence solver, SMT-LIB2 emitter) for `requires`/`ensures`/`invariant` contracts, pending typeck/CLI wiring
+crates/blaze-whole-opt	library product, no in-tree user yet: sans-IO whole-program synthesizer for telemetry-guided hot/cold layouts, SoA promotion, bit-packing, internal register ABIs, and budgeted cross-boundary specialization with TAB reports
 crates/target-features	test support: named only by blaze-scope's and blaze-tier's dev-dependencies (rustc's target feature tables)
 crates/test-utils	test support: rust-analyzer's testing utilities, named only by dev-dependencies (parser, syntax, rustc_lexer, blaze-fmt, blaze-screen)

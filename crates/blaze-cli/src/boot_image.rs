@@ -84,9 +84,9 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// Canonical `BZEX01` constants and schema types owned by `blaze-launch-rt::bzbi` (Rule 30).
-pub(crate) use blaze_launch_rt::bzbi::{
-    BzbiError, BzbiView, DATA_BYTES, FLAG_CLOSED_PREFIX, FLAG_HAS_TLS,
+/// Canonical `BZEX01` constants and schema types owned by `blaze-launch-rt::bzex` (Rule 30).
+pub(crate) use blaze_launch_rt::bzex::{
+    BzexError, BzexView, DATA_BYTES, FLAG_CLOSED_PREFIX, FLAG_HAS_TLS,
     FLAG_OPT_PROMOTED, FixEntry, FixKind, HEADER_LEN, HOT_BYTES, MOST_FIXES,
     MOST_IMAGE_BYTES, MOST_OUTSIDE, MOST_OUTSIDE_TEXT, MOST_SLOTS, MOST_STATICS,
     MOST_UNWIND_SPANS, NONE_U32, OutsideEntry, REACH_BYTES, SLOT_FLAG_NO_TIERUP,
@@ -103,13 +103,13 @@ pub(crate) const BIN_FRONTIER_REC_DOMAIN: &str = "blaze-cli test bin warm boot f
 pub(crate) const PTR_DOMAIN: &str = "blaze-cli local image manifest ptr 1";
 pub(crate) const ROOT_DOMAIN: &str = "blaze-cli warm boot image root 1";
 
-/// Exact reservation geometry delegated to [`blaze_launch_rt::bzbi::Geometry`] (Rule 30).
+/// Exact reservation geometry delegated to [`blaze_launch_rt::bzex::Geometry`] (Rule 30).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Geometry(pub(crate) blaze_launch_rt::bzbi::Geometry);
+pub(crate) struct Geometry(pub(crate) blaze_launch_rt::bzex::Geometry);
 
 impl core::ops::Deref for Geometry {
-    type Target = blaze_launch_rt::bzbi::Geometry;
+    type Target = blaze_launch_rt::bzex::Geometry;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -119,16 +119,16 @@ impl core::ops::Deref for Geometry {
 impl Geometry {
     /// Computes the exact launcher layout geometry for `page_size`.
     pub(crate) fn for_page_size(page_size: usize) -> Result<Geometry, BootImageError> {
-        blaze_launch_rt::bzbi::Geometry::for_page_size(page_size)
+        blaze_launch_rt::bzex::Geometry::for_page_size(page_size)
             .map(Geometry)
-            .map_err(BootImageError::from_bzbi)
+            .map_err(BootImageError::from_bzex)
     }
 
     /// Computes geometry for the current host OS page size.
     pub(crate) fn for_host() -> Result<Geometry, BootImageError> {
-        blaze_launch_rt::bzbi::Geometry::for_host()
+        blaze_launch_rt::bzex::Geometry::for_host()
             .map(Geometry)
-            .map_err(BootImageError::from_bzbi)
+            .map_err(BootImageError::from_bzex)
     }
 
     fn hash_into(self, h: &mut Hasher) {
@@ -299,16 +299,16 @@ fn hash_native_library(h: &mut Hasher, native_library: Option<[u8; 32]>) {
     }
 }
 
-/// Decoded header of a `BZEX01` image, wrapping [`blaze_launch_rt::bzbi::Header`] with
+/// Decoded header of a `BZEX01` image, wrapping [`blaze_launch_rt::bzex::Header`] with
 /// [`Geometry`] typed as `boot_image::Geometry`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Header {
-    inner: blaze_launch_rt::bzbi::Header,
+    inner: blaze_launch_rt::bzex::Header,
     pub(crate) geometry: Geometry,
 }
 
 impl core::ops::Deref for Header {
-    type Target = blaze_launch_rt::bzbi::Header;
+    type Target = blaze_launch_rt::bzex::Header;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -316,7 +316,7 @@ impl core::ops::Deref for Header {
 }
 
 impl Header {
-    const fn from_bzbi(inner: blaze_launch_rt::bzbi::Header) -> Self {
+    const fn from_bzex(inner: blaze_launch_rt::bzex::Header) -> Self {
         Self { inner, geometry: Geometry(inner.geometry) }
     }
 }
@@ -388,19 +388,19 @@ impl fmt::Display for BootImageError {
 }
 
 impl BootImageError {
-    pub(crate) const fn from_bzbi(err: BzbiError) -> Self {
+    pub(crate) const fn from_bzex(err: BzexError) -> Self {
         match err {
-            BzbiError::Oversized { len } => BootImageError::Oversized { len },
-            BzbiError::Short { len, want } => BootImageError::Short { len, want },
-            BzbiError::Manifest(why) => BootImageError::Manifest(why),
-            BzbiError::BadFlags { found } => BootImageError::BadFlags { found },
-            BzbiError::DigestMismatch => BootImageError::DigestMismatch,
-            BzbiError::InvalidGeometry { what } => BootImageError::InvalidGeometry { what },
-            BzbiError::Overflow { what } => BootImageError::Overflow { what },
-            BzbiError::LimitExceeded { what, count, cap } => {
+            BzexError::Oversized { len } => BootImageError::Oversized { len },
+            BzexError::Short { len, want } => BootImageError::Short { len, want },
+            BzexError::Manifest(why) => BootImageError::Manifest(why),
+            BzexError::BadFlags { found } => BootImageError::BadFlags { found },
+            BzexError::DigestMismatch => BootImageError::DigestMismatch,
+            BzexError::InvalidGeometry { what } => BootImageError::InvalidGeometry { what },
+            BzexError::Overflow { what } => BootImageError::Overflow { what },
+            BzexError::LimitExceeded { what, count, cap } => {
                 BootImageError::LimitExceeded { what, count, cap }
             }
-            BzbiError::BadSection { what } => BootImageError::BadSection { what },
+            BzexError::BadSection { what } => BootImageError::BadSection { what },
         }
     }
 }
@@ -435,24 +435,24 @@ pub(crate) struct GroupInput<'a> {
 }
 
 /// Zero-copy validated view over a `BZEX01` byte buffer, delegating directly to the canonical
-/// [`blaze_launch_rt::bzbi::BzbiView`] parser and verifier (Rule 30).
+/// [`blaze_launch_rt::bzex::BzexView`] parser and verifier (Rule 30).
 #[derive(Clone, Copy)]
 pub(crate) struct ImageView<'b> {
-    inner: BzbiView<'b>,
+    inner: BzexView<'b>,
     pub(crate) header: Header,
 }
 
 impl<'b> ImageView<'b> {
     /// Parses and structurally validates all header fields, limits, and section bounds.
     pub(crate) fn read(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
-        let inner = BzbiView::read(bytes).map_err(BootImageError::from_bzbi)?;
-        Ok(ImageView { header: Header::from_bzbi(inner.header), inner })
+        let inner = BzexView::read(bytes).map_err(BootImageError::from_bzex)?;
+        Ok(ImageView { header: Header::from_bzex(inner.header), inner })
     }
 
     /// Authenticates the boot manifest and its inline extents.
     pub(crate) fn verify(bytes: &'b [u8]) -> Result<ImageView<'b>, BootImageError> {
-        let inner = BzbiView::verify(bytes).map_err(BootImageError::from_bzbi)?;
-        Ok(ImageView { header: Header::from_bzbi(inner.header), inner })
+        let inner = BzexView::verify(bytes).map_err(BootImageError::from_bzex)?;
+        Ok(ImageView { header: Header::from_bzex(inner.header), inner })
     }
 
     pub(crate) fn raw(&self) -> &'b [u8] {
@@ -480,7 +480,7 @@ impl<'b> ImageView<'b> {
     }
 
     pub(crate) fn static_entry(&self, i: usize) -> Result<StaticEntry, BootImageError> {
-        self.inner.static_entry(i).map_err(BootImageError::from_bzbi)
+        self.inner.static_entry(i).map_err(BootImageError::from_bzex)
     }
 
     pub(crate) fn outside_count(&self) -> usize {
@@ -488,7 +488,7 @@ impl<'b> ImageView<'b> {
     }
 
     pub(crate) fn outside_entry(&self, i: usize) -> Result<OutsideEntry, BootImageError> {
-        self.inner.outside_entry(i).map_err(BootImageError::from_bzbi)
+        self.inner.outside_entry(i).map_err(BootImageError::from_bzex)
     }
 
     pub(crate) fn outside_name(&self, entry: OutsideEntry) -> Option<&'b str> {
@@ -508,7 +508,7 @@ impl<'b> ImageView<'b> {
     }
 
     pub(crate) fn fix_entry(&self, i: usize) -> Result<FixEntry, BootImageError> {
-        self.inner.fix_entry(i).map_err(BootImageError::from_bzbi)
+        self.inner.fix_entry(i).map_err(BootImageError::from_bzex)
     }
 
     pub(crate) fn unwind_count(&self) -> usize {
@@ -1204,9 +1204,9 @@ pub(crate) fn build_image(
         out.truncate(start_pos);
         return Err(BootImageError::Oversized { len: total_len });
     }
-    if let Err(why) = blaze_launch_rt::bzbi::seal_image(&mut out.as_mut_slice()[start_pos..]) {
+    if let Err(why) = blaze_launch_rt::bzex::seal_image(&mut out.as_mut_slice()[start_pos..]) {
         out.truncate(start_pos);
-        return Err(BootImageError::from_bzbi(why));
+        return Err(BootImageError::from_bzex(why));
     }
     Ok(())
 }
@@ -1418,7 +1418,7 @@ impl Words for BuildBinder<'_, '_> {
     }
 }
 
-/// Pure sans-IO rebase helper delegating to [`blaze_launch_rt::bzbi::rebase_buffers`] (Rule 30).
+/// Pure sans-IO rebase helper delegating to [`blaze_launch_rt::bzex::rebase_buffers`] (Rule 30).
 #[cfg_attr(not(test), allow(dead_code, reason = "exercised by boot_image unit tests to prove rebase determinism"))]
 pub(crate) fn rebase_buffers(
     view: &ImageView<'_>,
@@ -1428,7 +1428,7 @@ pub(crate) fn rebase_buffers(
     area_buf: &mut [u8],
     data_buf: &mut [u8],
 ) -> Result<(), BootImageError> {
-    blaze_launch_rt::bzbi::rebase_buffers(
+    blaze_launch_rt::bzex::rebase_buffers(
         &view.inner,
         code_base,
         data_base,
@@ -1436,7 +1436,7 @@ pub(crate) fn rebase_buffers(
         area_buf,
         data_buf,
     )
-    .map_err(BootImageError::from_bzbi)
+    .map_err(BootImageError::from_bzex)
 }
 
 /// Filters `groups` to the standing subset whose named statics are all satisfied by the
@@ -1780,8 +1780,8 @@ fn local_image<D: Driver>(
     let Some(held) = lent.get(&manifest).map_err(BootImageError::Cas)? else {
         return Ok(None);
     };
-    let (image_key, extent) = blaze_launch_rt::bzbi::local_extent(held.bytes, manifest.0.0)
-        .map_err(BootImageError::from_bzbi)?;
+    let (image_key, extent) = blaze_launch_rt::bzex::local_extent(held.bytes, manifest.0.0)
+        .map_err(BootImageError::from_bzex)?;
     if image_key != key.0.0 {
         return Err(BootImageError::DigestMismatch);
     }
@@ -1819,7 +1819,7 @@ pub(crate) fn load_cas<'m, D: Driver>(
         return Ok(None);
     };
     if held.tag != ReservedTag::Image.tag() || held.bytes.len() as u64 != extent.len
-        || blaze_launch_rt::bzbi::record_id(held.bytes) != extent.id.0
+        || blaze_launch_rt::bzex::record_id(held.bytes) != extent.id.0
     {
         return Err(BootImageError::DigestMismatch);
     }
@@ -1836,7 +1836,7 @@ pub(crate) fn save_cas<D: Driver>(
         return Err(BootImageError::Oversized { len: bytes.len() });
     }
     let ptr = key.ptr_key();
-    let extent = blaze_launch_rt::bzbi::image_extent(bytes);
+    let extent = blaze_launch_rt::bzex::image_extent(bytes);
     let backing = CasKey(ContentId(extent.id.0));
     let table = ExtentEntry { extent, startup: true }.encode();
     let contract = &key.0.0;
@@ -1909,7 +1909,7 @@ pub(crate) fn materialize_record(
     let name = core::str::from_utf8(&name_buf).map_err(|_| BootImageError::BadSection { what: "file name not UTF-8" })?;
     let rel = Path::new(name).map_err(BootImageError::Path)?;
     if records_dir.stat(cx, &rel).map_err(BootImageError::Fs)?.is_none() {
-        if blaze_launch_rt::bzbi::record_id(bytes) != record.0.0 {
+        if blaze_launch_rt::bzex::record_id(bytes) != record.0.0 {
             return Err(BootImageError::DigestMismatch);
         }
         records_dir.publish_new(cx, &rel, Content::bytes(bytes), Durable::No).map_err(BootImageError::Fs)?;
@@ -1949,7 +1949,7 @@ pub(crate) fn set_bundle_flags(bytes: &mut [u8], form: EntryForm, hot: bool) -> 
         EntryForm::Unit | EntryForm::Comptime => 0,
     };
     let flags = entry_flag | if hot { blaze_launch::BUNDLE_HOT_IMAGE_FLAG } else { 0 };
-    blaze_launch_rt::bzbi::add_bundle_flags(bytes, flags).map_err(BootImageError::from_bzbi)
+    blaze_launch_rt::bzex::add_bundle_flags(bytes, flags).map_err(BootImageError::from_bzex)
 }
 
 #[cfg(test)]
@@ -2518,12 +2518,12 @@ mod tests {
         use blaze_ids::extent::{ExtentKind, STORE_EXTENT_ALIGNMENT};
         let sample = b"sample-warm-boot-image-bytes";
         let extent = ExtentRef::new(ExtentKind::ReadOnly, STORE_EXTENT_ALIGNMENT, sample);
-        assert_eq!(extent.id.0, blaze_launch_rt::bzbi::record_id(sample));
+        assert_eq!(extent.id.0, blaze_launch_rt::bzex::record_id(sample));
     }
 
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn built_bzbi_executes_and_hotswaps_via_embedded_runtime() {
+    fn built_bzex_executes_and_hotswaps_via_embedded_runtime() {
         let frame = bstd::mem::Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
         let alloc = erased.handle();
@@ -2555,7 +2555,7 @@ mod tests {
         build_image(head, &[group], geom, false, alloc, &mut img).expect("build BZEX01");
 
         let mut opts = blaze_launch_rt::EmbedOpts::new(blaze_own::SharedAlloc::global());
-        opts.expected_digest = Some(blaze_launch_rt::bzbi::record_id(&img));
+        opts.expected_digest = Some(blaze_launch_rt::bzex::record_id(&img));
         let mut rt = blaze_launch_rt::EmbeddedRuntime::from_bundle_bytes(
             &img,
             &blaze_launch_rt::NoExternalResolver,

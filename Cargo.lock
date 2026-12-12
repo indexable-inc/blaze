@@ -701,13 +701,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blaze-declarative-synth"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
-]
-
-[[package]]
 name = "blaze-deflate"
 version = "0.0.0"
 dependencies = [
@@ -1134,17 +1127,6 @@ dependencies = [
 [[package]]
 name = "blaze-int"
 version = "0.0.0"
-
-[[package]]
-name = "blaze-item-merkle"
-version = "0.0.0"
-dependencies = [
- "blaze-blake3",
- "blaze-id",
- "blaze-lex",
- "blaze-own",
- "blaze-sim",
-]
 
 [[package]]
 name = "blaze-js"
@@ -1958,15 +1940,6 @@ dependencies = [
  "blaze-ids",
  "blaze-own",
  "blaze-sim",
-]
-
-[[package]]
-name = "blaze-spec-synth"
-version = "0.0.0"
-dependencies = [
- "blaze-bench",
- "blaze-blake3",
- "blaze-rng",
 ]
 
 [[package]]

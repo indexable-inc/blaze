@@ -1359,29 +1359,6 @@ pub(crate) fn shrd_ri<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg, 
     buf.extend_from_slice(&[0x0f, 0xac, modrm(3, src, dst), imm]);
 }
 
-/// `adcx dst, src` (64-bit ADX dual carry-chain add using CF only: `66 REX.W 0F 38 F6 /r`).
-#[allow(dead_code)]
-pub(crate) fn adcx_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
-    buf.push(0x66);
-    buf.push(rex(true, dst, 0, src));
-    buf.extend_from_slice(&[0x0f, 0x38, 0xf6, modrm(3, dst, src)]);
-}
-
-/// `adox dst, src` (64-bit ADX dual carry-chain add using OF only: `F3 REX.W 0F 38 F6 /r`).
-#[allow(dead_code)]
-pub(crate) fn adox_rr<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, src: XReg) {
-    buf.push(0xf3);
-    buf.push(rex(true, dst, 0, src));
-    buf.extend_from_slice(&[0x0f, 0x38, 0xf6, modrm(3, dst, src)]);
-}
-
-/// `mulx hi, lo, src` (BMI2 flagless 64x64->128 multiply `rdx * src -> hi:lo`: `VEX.LZ.F2.0F38.W1 F6 /r`).
-#[allow(dead_code)]
-pub(crate) fn mulx_r64<A: Allocator>(buf: &mut Vec<u8, A>, hi: XReg, lo: XReg, src: XReg) {
-    emit_vex3(buf, true, hi, 0, src, 2, lo, false, 3);
-    buf.extend_from_slice(&[0xf6, modrm(3, hi, src)]);
-}
-
 /// SSSE3 `pshufb dst_xmm, idx_xmm` (16-byte vectorized LUT lookup: `66 [REX] 0F 38 00 /r`).
 pub(crate) fn pshufb_xmm<A: Allocator>(buf: &mut Vec<u8, A>, dst: XReg, idx: XReg) {
     buf.push(0x66);

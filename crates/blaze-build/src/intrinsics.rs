@@ -1276,44 +1276,6 @@ pub(crate) struct RuntimeLayout {
     pub slice: bool,
 }
 
-/// The type whose layout this intrinsic can instead obtain from a witness. For a `*_of_val`
-/// query on a slice, use the element's layout and read the length from the wide pointer.
-pub(crate) fn runtime_layout_type(c: &Call<'_>, ground: PTys<'_>) -> Option<(PTy, bool)> {
-    use Which as W;
-    let ty = match c.which {
-        W::Offset | W::ArithOffset => match c.which.entry().element {
-            ElementArg::Is(i) => ty_arg(c, usize::from(i))?,
-            ElementArg::PointeeOf(i) => match ground.get(ty_arg(c, usize::from(i))?)? {
-                PNode::Ptr(_, p) | PNode::Ref(_, p) => *p,
-                _ => return None,
-            },
-            ElementArg::None => return None,
-        },
-        W::SliceGetUnchecked => ty_arg(c, 2)?,
-        W::SizeOfVal | W::AlignOfVal => {
-            let t = ty_arg(c, 0)?;
-            return Some(match ground.get(t)? {
-                PNode::Slice(elem) => (*elem, true),
-                _ => (t, false),
-            });
-        }
-        W::SizeOf
-        | W::AlignOf
-        | W::Copy
-        | W::CopyNonoverlapping
-        | W::WriteBytes
-        | W::VolatileCopyMemory
-        | W::VolatileCopyNonoverlappingMemory
-        | W::VolatileSetMemory
-        | W::ReadViaCopy
-        | W::WriteViaMove
-        | W::PtrOffsetFrom
-        | W::PtrOffsetFromUnsigned => ty_arg(c, 0)?,
-        _ => return None,
-    };
-    Some((ty, false))
-}
-
 pub(crate) fn build_with_runtime_layout<
     LA: Allocator + Clone,
     S: Sink<LA>,

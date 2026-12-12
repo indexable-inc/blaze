@@ -183,13 +183,6 @@ impl<'t, S: Sink> Parser<'t, S> {
         self.inp.extensions_at(self.pos).numeric()
     }
 
-    /// Whether the current token is of a crate that says `#![blaze::schedule]`: only then does
-    /// the grammar enable schedule extensions.
-    #[allow(dead_code)]
-    pub(crate) fn schedule_enabled(&self) -> bool {
-        self.inp.extensions_at(self.pos).schedule()
-    }
-
     /// Whether the current token belongs to a Blaze edition / extension-enabled file (never
     /// enabled on plain Rust `edition = "2015"`..`"2024"` with [`Extensions::NONE`]).
     pub(crate) fn blaze_comptime_enabled(&self) -> bool {

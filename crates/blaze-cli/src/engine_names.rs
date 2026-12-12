@@ -721,13 +721,6 @@ impl<'f> NamesStage<'f> {
         self.parallel_stats
     }
 
-    /// Formats the `names parallel:` profile line (`names_parallel_preparse_ms`,
-    /// `names_max_in_flight`, `names_avg_parallelism`).
-    #[allow(dead_code, reason = "profile hook exposed for engine_check.rs beside oracle_profile")]
-    pub(crate) fn parallel_profile(&self, text: &mut impl core::fmt::Write) {
-        self.parallel_stats.write_profile_line(text);
-    }
-
     /// The profile's oracle lines: the totals, D116's counts, then one line a crate.
     pub(crate) fn oracle_profile(&self, text: &mut impl core::fmt::Write) {
         use core::fmt::Write as _;
@@ -3562,54 +3555,6 @@ fn diff_names_cell_masks(
         if !structural && bits != 0 {
             out.push((CellId { of: name, cell: Cell(InterfaceCell::ModExports { module }.key()) }, bits));
         }
-    }
-}
-
-/// Translates per-dependency-module [`blaze_scope::asked::DepModuleRead`] summaries into
-/// fine-grained `InterfaceCell::ModExports` reads and 128-bit `ModBloom` edges for dependencies
-/// that publish module export cells (`mod_exports_digest` returns `Some(digest)`), falling back
-/// to crate-level `EXPORTS` / `WHOLE` for crate-wide (`module: None`), enum, or non-interface deps.
-#[allow(dead_code, reason = "wired to Resolved::dep_module_reads once names.rs exposes CrateScope::dep_module_reads")]
-pub(crate) fn record_dep_module_reads<'a, A: core::alloc::Allocator>(
-    task_name: Name,
-    dep_name: Name,
-    dep_exports: &blaze_scope::scope_record::DepRecord<'_>,
-    dep_reads: &[blaze_scope::asked::DepModuleRead],
-    fallback_cell: (CellId, ContentId),
-    mod_exports_digest: impl Fn(CellId) -> Option<ContentId>,
-    reads: &mut SVec<'a, (CellId, ContentId)>,
-    blooms: &mut Vec<(CellId, Name, blaze_engine::ModBloom), A>,
-) {
-    use blaze_scope::names_cells::InterfaceCell;
-    let dep_prefix = dep_exports.key().prefix();
-    let mut emitted_any = false;
-    let mut needs_crate_exports = false;
-    for read in dep_reads.iter().filter(|r| r.crate_prefix == dep_prefix) {
-        let Some(module) = read.module else {
-            needs_crate_exports = true;
-            continue;
-        };
-        if dep_exports.module_export_bloom(module).is_none() {
-            // Enum or absent module: subscribe to crate-level `EXPORTS` so no update is missed.
-            needs_crate_exports = true;
-            continue;
-        }
-        let cell_id = CellId { of: dep_name, cell: Cell(InterfaceCell::ModExports { module }.key()) };
-        if let Some(digest) = mod_exports_digest(cell_id) {
-            reads.push((cell_id, digest));
-            let bloom = if read.structural || read.bloom == u128::MAX {
-                blaze_engine::ModBloom::ALL
-            } else {
-                blaze_engine::ModBloom(read.bloom)
-            };
-            blooms.push((cell_id, task_name, bloom));
-            emitted_any = true;
-        } else {
-            needs_crate_exports = true;
-        }
-    }
-    if needs_crate_exports || !emitted_any {
-        reads.push(fallback_cell);
     }
 }
 

@@ -379,7 +379,6 @@ blaze-consteval = { path = "crates/blaze-consteval" }
 blaze-core = { path = "crates/blaze-core" }
 blaze-data = { path = "crates/blaze-data" }
 blaze-db = { path = "crates/blaze-db" }
-blaze-declarative-synth = { path = "crates/blaze-declarative-synth" }
 blaze-deflate = { path = "crates/blaze-deflate" }
 blaze-drive = { path = "crates/blaze-drive" }
 blaze-ecs = { path = "crates/blaze-ecs" }
@@ -414,7 +413,6 @@ blaze-ids = { path = "crates/blaze-ids", features = ["data", "roots", "radix", "
 blaze-ifc = { path = "crates/blaze-ifc" }
 blaze-impls = { path = "crates/blaze-impls" }
 blaze-int = { path = "crates/blaze-int" }
-blaze-item-merkle = { path = "crates/blaze-item-merkle" }
 blaze-js = { path = "crates/blaze-js" }
 blaze-json = { path = "crates/blaze-json" }
 blaze-kernel = { path = "crates/blaze-kernel" }
@@ -481,7 +479,6 @@ blaze-site-wasm = { path = "crates/blaze-site-wasm" }
 blaze-solve = { path = "crates/blaze-solve" }
 blaze-sort = { path = "crates/blaze-sort" }
 blaze-spawn = { path = "crates/blaze-spawn" }
-blaze-spec-synth = { path = "crates/blaze-spec-synth" }
 blaze-spin = { path = "crates/blaze-spin" }
 blaze-sql = { path = "crates/blaze-sql" }
 blaze-state = { path = "crates/blaze-state" }

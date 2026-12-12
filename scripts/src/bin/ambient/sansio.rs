@@ -264,7 +264,7 @@ impl Col {
                 "use one of D179's shapes, or say why none fits: `#[blaze::lock_exception(tried = \"published\"|\"gathered\"|\"claimed\", why = \"..\")]` on the statement, field, `static` or item"
             }
             Col::StoredAllocAdts => {
-                "use zero-stored-allocator branded collections (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, FrameString, FrameMap}` + `&Arena<'a>` for bump lifetimes; see `crates/blaze-item-merkle`) instead of `<A: Allocator>` / `AVec` / `AString` / `ABox` / `Vec<T, A>` / `String<A>` / `Alloc<` fields"
+                "use zero-stored-allocator branded collections (`bstd::brand::{UnmanagedVec, UnmanagedString}` + `&BrandedAlloc<'id, A>` + `DropWith` for heap lifetimes, or `bstd::arena::{FrameVec, FrameString, FrameMap}` + `&Arena<'a>` for bump lifetimes) instead of `<A: Allocator>` / `AVec` / `AString` / `ABox` / `Vec<T, A>` / `String<A>` / `Alloc<` fields"
             }
         }
     }

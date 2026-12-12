@@ -12,8 +12,7 @@
 //! - **Heap/linear lifetimes (`bstd::brand`):** [`UnmanagedVec`] (`Small*`/`Large*`),
 //!   [`UnmanagedString`] (`Small*`/`Large*`), [`UnmanagedSoa`], [`UnmanagedLists`],
 //!   [`UnmanagedBuckets`], [`UnmanagedBitCol`], and [`UnmanagedSmallTagCol`] paired with
-//!   [`Brand`]/[`with_brand`] and `&BrandedAlloc<'id, A>` + [`DropWith`] (canonical pattern:
-//!   `crates/blaze-item-merkle`).
+//!   [`Brand`]/[`with_brand`] and `&BrandedAlloc<'id, A>` + [`DropWith`].
 //!
 //! The lower-level stored-allocator containers below ([`Vec<T, A>`], [`Box<T, A>`], [`String<A>`],
 //! [`AVec`], [`AString`]) take their allocator with no default (`Vec::new_in(a)`, `Box::new_in(x, a)`)

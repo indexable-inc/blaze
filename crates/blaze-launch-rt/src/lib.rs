@@ -67,7 +67,7 @@ pub mod arch;
 pub mod bundle_mmap;
 #[cfg(unix)]
 pub mod bundle_native;
-pub mod bzbi;
+pub mod bzex;
 pub mod code_unwind;
 pub mod drive;
 pub mod embed;
