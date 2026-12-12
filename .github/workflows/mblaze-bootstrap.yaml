@@ -71,8 +71,7 @@ concurrency:
   group: mblaze-bootstrap-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   ddc-bootstrap:
@@ -81,6 +80,8 @@ jobs:
     if: >-
       (github.event_name != 'release' || (!github.event.release.prerelease && !startsWith(github.event.release.tag_name, 'v0.202') && !startsWith(github.event.release.tag_name, 'v0.203') && !startsWith(github.event.release.tag_name, 'v0.204'))) &&
       (github.ref_type != 'tag' || (!startsWith(github.ref_name, 'v0.202') && !startsWith(github.ref_name, 'v0.203') && !startsWith(github.ref_name, 'v0.204')))
+    permissions:
+      contents: read
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     defaults:

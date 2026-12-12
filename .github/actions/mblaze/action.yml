@@ -1,5 +1,5 @@
 name: Prepare C99 bootstrap
-description: Install Debian C toolchains and verify the Fil-C archive on every restore
+description: Install Debian C toolchains and verify the Fil-C archive
 runs:
   using: composite
   steps:
@@ -10,22 +10,17 @@ runs:
         apt-get update -qq
         apt-get install -y -qq --no-install-recommends ca-certificates clang curl gcc \
           libclang-rt-dev libc6-dev make patchelf xz-utils zstd
-    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-      with:
-        path: /tmp/filc.tar.xz
-        key: filc-linux-x64-${{ hashFiles('.github/actions/mblaze/action.yml') }}
     - shell: bash
       run: |
         set -euo pipefail
         version=0.687
         archive="filc-$version-linux-x86_64.tar.xz"
         digest=aab538401f78a47ab261ee79afed8c6b99e1d4848e263ae159a75b03c1288da1
-        if [[ ! -f /tmp/filc.tar.xz ]]; then
-          curl -fsSL --retry 3 "https://github.com/pizlonator/fil-c/releases/download/v$version/$archive" -o /tmp/filc.tar.xz
-        fi
+        curl -fsSL --retry 3 "https://github.com/pizlonator/fil-c/releases/download/v$version/$archive" -o /tmp/filc.tar.xz
         echo "$digest  /tmp/filc.tar.xz" | sha256sum -c -
         mkdir /opt/filc
         tar -xJf /tmp/filc.tar.xz -C /opt/filc --strip-components=1
         (cd /opt/filc && ./setup.sh)
         /opt/filc/build/bin/filcc --version
+        echo "FILC_VERSION=$version" >> "$GITHUB_ENV"
         echo "FILC_SHA256=$digest" >> "$GITHUB_ENV"

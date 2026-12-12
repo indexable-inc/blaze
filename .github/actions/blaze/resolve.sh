@@ -455,6 +455,9 @@ clang_key="blaze-clang-v2-${os}-${arch}-${clang_hash}"
 store_prefix="blaze-store-v2-${os}-${arch}-${ver_tag}"
 store_key="${store_prefix}-${safe_ref}-${sha}${scope_suffix}"
 
+for field in "$clang_reason" "$store_key" "$tools_key" "$warm_key" "$clang_key" "$pinned_full"; do
+  [[ "$field" != *$'\n'* && "$field" != *$'\r'* ]] || die "multiline action output"
+done
 printf 'version=%s\n' "$version"
 printf 'pinned-full=%s\n' "$pinned_full"
 printf 'pinned-short=%s\n' "$pinned_short"

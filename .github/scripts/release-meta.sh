@@ -4,9 +4,6 @@ set -euo pipefail
 export LC_ALL=C
 die() { echo "::error::$*" >&2; exit 1; }
 
-if [[ "$ARM64_ONLY" == true && -n "$PUBLISH_FROM_RUN" ]]; then
-  die "ARM64-only releases require a fresh build and native smoke"
-fi
 if [[ "$REF_TYPE" == tag ]]; then
   TAG="$REF_NAME"
   PROMOTE=true
@@ -18,7 +15,6 @@ else
   PROMOTE="$INPUT_STABLE"
 fi
 [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || die "invalid release tag '$TAG' (expected vMAJOR.MINOR[.PATCH])"
-if [[ "$ARM64_ONLY" == true ]]; then PROMOTE=false; fi
 
 floor=$(tr -d '[:space:]' < .github/blaze-cli-version)
 [[ "${floor#v}" =~ ^[0-9]+(\.[0-9]+)+$ ]] || die "invalid .github/blaze-cli-version '$floor'"
@@ -44,7 +40,7 @@ pin_commit=$(git log -1 --format=%H -- "$pin")
 shallow=$(git rev-parse --git-path shallow)
 # Git can report the shallow boundary as the file's creation commit.
 if [[ -f "$shallow" ]] && { [[ -z "$pin_commit" ]] || grep -Fxq -- "$pin_commit" "$shallow"; }; then
-  timeout -k 5 60 git fetch --unshallow --quiet
+  timeout -k 5 60 git -c credential.helper='!gh auth git-credential' fetch --unshallow --quiet
   pin_commit=$(git log -1 --format=%H -- "$pin")
 fi
 [[ -n "$pin_commit" ]] || die "missing history for $pin"

@@ -1,15 +1,9 @@
-# rustup on PATH, with no toolchain. GitHub-hosted Ubuntu runners already include it; installs
-# rustup-init from rustup's own server when absent.
 name: rustup
-description: rustup on PATH (installed when the runner has none)
+description: Require the hosted runner's rustup
 runs:
   using: composite
   steps:
     - shell: bash
       run: |
-        if ! command -v rustup > /dev/null; then
-          if [ ! -x "$HOME/.cargo/bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none --profile minimal
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        fi
+        set -euo pipefail
+        command -v rustup

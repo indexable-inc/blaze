@@ -1,33 +1,157 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Run from the repository root to audit workflows and composite actions.
-for script in .github/scripts/*.sh .github/actions/*/*.sh; do
-  bash -n "$script"
-  if [[ "$script" == .github/scripts/* && "$(sed -n '2p' "$script")" != 'set -euo pipefail' ]]; then
-    echo "$script: expected strict mode immediately after the shebang" >&2
-    exit 1
-  fi
-done
-ruby -ryaml <<'RUBY'
-runners = %w[ubuntu-26.04-arm ubuntu-26.04]
-# Fil-C and native execution of the x86-64 release require x86-64 hardware.
-x64_jobs = %w[bootstrap-from-scratch.yaml/bootstrap mblaze-bootstrap.yaml/ddc-bootstrap release.yaml/smoke-x86_64]
-Dir.glob(".github/{workflows/*,actions/*/action}.{yaml,yml}").sort.each do |path|
-  doc = YAML.safe_load(File.read(path))
-  steps = doc.dig("runs", "steps") || []
-  doc.fetch("jobs", {}).each do |name, job|
-    runner = job.fetch("runs-on")
+# Run from repository root. Psych parses folded, quoted and flow syntax alike.
+ruby -E UTF-8:UTF-8 -ryaml <<'RUBY'
+def check(ok, reason)
+  abort "#{@path}: #{reason}" unless ok
+end
+
+def unique_keys(node)
+  if node.mapping?
+    node.children.each_slice(2) do |key, value|
+      next unless key.value.downcase == "uses" && !value.value.start_with?("./", "docker://")
+      line = @lines.fetch(value.start_line)
+      check(line.match?(/#{Regexp.escape(value.value)}['"]?[ \t]*# v\d+\.\d+\.\d+\b/), "missing version at line #{value.start_line + 1}")
+    end
+    keys = node.children.each_slice(2).map { |key, _| key.value.downcase }
+    check(keys.uniq == keys, "duplicate mapping key")
+  end
+  node.children&.each { |child| unique_keys(child) }
+end
+
+def image(ref)
+  check(/\A[\w.\/:_-]+@sha256:[0-9a-f]{64}\z/.match?(ref), "unpinned container #{ref}")
+end
+
+def audit(node)
+  case node
+  when Array
+    node.each { |child| audit(child) }
+  when Hash
+    node.each do |key, value|
+      case key.to_s.downcase
+      when "run"
+        if value.is_a?(String)
+          IO.popen(["bash", "-n"], "w") { |io| io.write(value) }
+          check($?.success?, "invalid inline shell syntax")
+        end
+        check(!value.to_s.include?('${{'), "expression inside run")
+      when "image"
+        image(value)
+      when "container"
+        image(value) unless value.is_a?(Hash)
+      when "services"
+        value.each_value { |service| image(service) unless service.is_a?(Hash) }
+      when "uses"
+        if value.start_with?("./")
+          check(value.match?(%r{\A\./\.github/actions/[\w/-]+\z}) &&
+                Dir.glob("#{value}/action.{yml,yaml}").size == 1, "unexpected local action #{value}")
+        elsif value.start_with?("docker://")
+          image(value)
+        else
+          check(value.match?(%r{\A[\w.-]+/[\w./-]+@[a-f0-9]{40}\z}), "unpinned action #{value}")
+          action = value.downcase.split("@").first
+          if action.start_with?("actions/cache")
+            check(!@path.include?("/actions/mblaze/"), "cold bootstrap cache forbidden")
+            if @path.match?(%r{/actions/(blaze|script)/})
+              check(node["if"].to_s.include?("github.workflow != 'release'") && !node["if"].include?("||"), "release cache forbidden")
+            end
+          end
+          case action
+          when "actions/checkout"
+            check(node.dig("with", "persist-credentials") == false, "checkout persists credentials")
+          when "actions/cache", "actions/cache/save"
+            guard = "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+            condition = node["if"].to_s
+            check((condition == guard || condition.start_with?(guard + " && ")) && !condition.include?("||"), "cache write outside main push")
+          end
+        end
+      end
+      audit(value)
+    end
+  end
+end
+
+files = Dir.glob(".github/**/*", File::FNM_DOTMATCH).sort
+files.each do |path|
+  @path = path
+  check(!File.symlink?(path), "symlink under .github")
+  next unless File.file?(path)
+  @source = File.read(path, encoding: "UTF-8")
+  if path.end_with?(".sh", ".bash") || @source.match?(/\A#!.*\b(?:ba)?sh\b/)
+    check(system("bash", "-n", path), "shell syntax")
+    first = @source.lines.find { |line| !line.match?(/\A\s*(?:#|$)/) }
+    check(first&.strip == "set -euo pipefail", "strict mode must precede commands")
+  end
+  next unless path.end_with?(".yaml", ".yml")
+  @lines = @source.lines
+  stream = Psych.parse_stream(@source, filename: path)
+  check(stream.children.size == 1, "expected one YAML document")
+  unique_keys(stream)
+  doc = YAML.safe_load(@source)
+  audit(doc)
+  next unless path.start_with?(".github/workflows/")
+  check(doc["permissions"] == {}, "expected permissions: {}")
+  events = doc.fetch("on") { doc.fetch(true) } # Psych resolves plain on as true
+  events = events.is_a?(Hash) ? events.keys : Array(events)
+  events = events.map(&:downcase)
+  check(!events.include?("pull_request" + "_target"), "unsafe PR trigger")
+  concurrency = doc.fetch("concurrency")
+  check(!concurrency.fetch("group").to_s.strip.empty?, "empty concurrency group")
+  cancel = events.include?("pull_request") ? "${{ github.event_name == 'pull_request' }}" : false
+  check(concurrency["cancel-in-progress"] == cancel, "only PRs must cancel in progress")
+  signer = %w[.github/workflows/release.yaml .github/workflows/bootstrap-from-scratch.yaml].include?(path)
+  jobs = doc.fetch("jobs")
+  check(!jobs.empty?, "empty workflow")
+  if signer
+    check(!events.include?("pull_request"), "PR signing forbidden")
+    check(!@source.include?("actions/cache"), "no caches in signing workflows")
+  end
+  if signer
+    kind = File.basename(path).split(/[.-]/).first
+    check(doc["name"] == "release", "release cache guards require workflow name release") if kind == "release"
+    check(Array(jobs.fetch("publish")["needs"]).include?("attest"), "publication must follow signing")
+    %w[attest publish].each do |phase|
+      steps = jobs.fetch(phase).fetch("steps")
+      verify = steps.index { |step| step["run"] == "bash .github/scripts/verify-assets.sh #{kind} #{phase}" }
+      download = steps.rindex { |step| step["uses"].to_s.start_with?("actions/download-artifact@") }
+      check(download && verify && download < verify, "#{phase}: missing post-download verification")
+      check(!steps[verify].key?("if") && !steps[verify].key?("continue-on-error"), "verification must be mandatory")
+      if phase == "attest"
+        action = steps.fetch(verify + 1)
+        check(action["uses"].to_s.start_with?("actions/attest-build-provenance@") &&
+              action.dig("with", "subject-path") == "out/*", "attest every verified file")
+      else
+        check(steps[verify].dig("env", "SIGNED_SUMS") == "${{ needs.attest.outputs.sums }}", "missing signed digest")
+      end
+    end
+  end
+  jobs.each do |name, job|
     id = "#{File.basename(path)}/#{name}"
-    abort "#{id}: unexpected runner #{runner.inspect}" unless runners.include?(runner)
-    expected = x64_jobs.include?(id) ? runners.last : runners.first
-    abort "#{id}: expected #{expected}" unless runner == expected
-    abort "#{id}: missing timeout" unless job.fetch("timeout-minutes").positive?
-    steps.concat(job.fetch("steps"))
+    x64 = %w[bootstrap-from-scratch.yaml/bootstrap mblaze-bootstrap.yaml/ddc-bootstrap release.yaml/smoke-x86_64]
+    runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
+    check(job["runs-on"] == runner, "#{name}: expected #{runner}")
+    minutes = job["timeout-minutes"]
+    check(minutes.is_a?(Integer) && minutes.between?(1,360), "#{name}: invalid timeout")
+    permissions = job.fetch("permissions", {})
+    check(permissions.is_a?(Hash), "#{name}: explicit scopes only")
+    allowed = {"contents"=>"read"}
+    case id
+    when "release.yaml/publish", "bootstrap-from-scratch.yaml/publish"
+      allowed["contents"] = "write"
+    when "verified-opt-automerge.yaml/auto-merge"
+      allowed = {"contents"=>"write", "pull-requests"=>"write"}
+    end
+    grants = permissions.select { |key,_| %w[id-token attestations].include?(key.downcase) }
+    check(permissions.reject { |k,_| grants.key?(k) }.all? { |k,v| allowed[k] == v }, "#{name}: excessive permissions")
+    if signer && name == "attest"
+      check(job.key?("needs"), "signing must follow a build")
+      check(grants == {"id-token"=>"write", "attestations"=>"write"}, "missing signing grants")
+      check(job.fetch("steps").any? { |step| step["uses"].to_s.start_with?("actions/attest-build-provenance@") }, "missing provenance")
+    else
+      check(grants.empty?, "#{name}: signing permissions forbidden")
+    end
   end
-  external = steps.map { |step| step["uses"] }.compact.reject { |ref| ref.start_with?("./") }
-  external.each do |ref|
-    abort "#{path}: unpinned action #{ref}" unless ref.match?(/\A[^@\s]+@[0-9a-fA-F]{40}\z/)
-  end
-  puts "OK #{path} (#{external.size} external pins)"
+  puts "OK #{path}"
 end
 RUBY

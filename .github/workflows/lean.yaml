@@ -21,8 +21,7 @@ concurrency:
   group: lean-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   BLAZE_CORES: all
@@ -32,19 +31,23 @@ jobs:
     name: lean proofs
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Cache elan and Mathlib
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore-elan-mathlib
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
             lean/analysis/.lake
           key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
       - name: Cache lean core .lake
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: restore-lean-core
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
@@ -187,3 +190,17 @@ jobs:
           fi
           run_theorems_json_axioms analysis lean/analysis
           echo "ALL LEAN PROOFS VERIFIED WITH ZERO SORRYS AND STANDARD KERNEL AXIOMS ONLY."
+      - name: Save elan and Mathlib cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-elan-mathlib.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            lean/analysis/.lake
+          key: ${{ steps.restore-elan-mathlib.outputs.cache-primary-key }}
+      - name: Save lean core .lake cache
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore-lean-core.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: lean/.lake
+          key: ${{ steps.restore-lean-core.outputs.cache-primary-key }}

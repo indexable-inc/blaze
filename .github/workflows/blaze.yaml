@@ -21,8 +21,7 @@ concurrency:
   group: blaze-${{ github.event_name == 'push' && github.ref || format('{0}-{1}', github.event_name, github.event_name == 'pull_request' && github.ref || github.sha) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   BLAZE_CORES: all
@@ -30,18 +29,38 @@ env:
 jobs:
   ci:
     name: ci
+    permissions:
+      contents: read
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
+      # Keep the required check on every PR. Compare the actual merge tree without
+      # GitHub's path-filter file limit. Mixed diffs always take the full path.
+      - id: scope-ci
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$RUNNER_TEMP/paths"
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              docs/*|lean/*|tools/mblaze/*|site/*|crates/*/lean/*|crates/blaze-site-gen/*|crates/blaze-site-wasm/*) ;;
+              *.md) [[ "$file" != */* ]] || exit 0 ;;
+              *) exit 0 ;;
+            esac
+          done < "$RUNNER_TEMP/paths"
+          echo 'skip=true' >> "$GITHUB_OUTPUT"
       - name: setup prebuilt blaze and restore caches
+        if: steps.scope-ci.outputs.skip != 'true'
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
           version: ${{ github.event_name == 'workflow_dispatch' && inputs.blaze_version || '' }}
       - name: setup gate scripts
+        if: steps.scope-ci.outputs.skip != 'true'
         uses: ./.github/actions/script
         with:
           job: scripts
@@ -50,17 +69,20 @@ jobs:
           cache-store: "false"
           save-store: "false"
       - name: compute affected workspace crates
+        if: steps.scope-ci.outputs.skip != 'true'
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         run: |
           set -euo pipefail
           if [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
             if ! git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
-              git fetch -q --depth=1 origin "$BASE"
+              git -c credential.helper='!gh auth git-credential' fetch -q --depth=1 origin "$BASE"
             fi
           fi
+          unset GH_TOKEN
           if [ "$EVENT_NAME" = "pull_request" ]; then
             if git rev-parse --verify HEAD^1 >/dev/null 2>&1 && git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
               out=$(git diff --no-renames --name-only -z HEAD^1 HEAD | "$BLAZE_SCRIPTS/changed" '{"files_stdin": true, "threshold_pct": 50, "print": "github-output"}')
@@ -75,6 +97,7 @@ jobs:
           printf '%s\n' "$out"
           printf '%s\n' "$out" >> "$GITHUB_OUTPUT"
       - name: gate, real-std AOT canary, and blaze test (parallel)
+        if: steps.scope-ci.outputs.skip != 'true'
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
           SCOPE_MODE: ${{ steps.scope.outputs.mode }}
@@ -193,7 +216,7 @@ jobs:
           fi
           (( gate_rc == 0 && canary_rc == 0 && test_rc == 0 ))
       - name: save incremental blaze store
-        if: steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

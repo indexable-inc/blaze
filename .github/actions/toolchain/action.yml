@@ -1,5 +1,3 @@
-# Rust (the nightly in pins/toolchain) via rustup. Kept for `.github/workflows/site.yaml`'s
-# wasm32 renderer (`site/renderer/build.py`) and pre-migration `cargo` jobs.
 name: toolchain
 description: Rust (the nightly in pins/toolchain) via rustup
 inputs:
@@ -15,13 +13,19 @@ runs:
     - uses: ./.github/actions/rustup
     - name: Rust (the nightly in pins/toolchain)
       shell: bash
+      env:
+        COMPONENTS: ${{ inputs.components }}
+        TARGETS: ${{ inputs.targets }}
       run: |
+        set -euo pipefail
         tc=$(cat pins/toolchain)
-        components=""
-        for c in ${{ inputs.components }}; do components="$components -c $c"; done
-        rustup toolchain install "$tc" --profile minimal $components
+        read -ra components <<< "$COMPONENTS"
+        read -ra targets <<< "$TARGETS"
+        args=()
+        for c in "${components[@]}"; do args+=(-c "$c"); done
+        rustup toolchain install "$tc" --profile minimal "${args[@]}"
         rustup default "$tc"
-        for t in ${{ inputs.targets }}; do rustup target add "$t"; done
+        for t in "${targets[@]}"; do rustup target add -- "$t"; done
     # Sandboxed tests use unprivileged user namespaces, which Ubuntu's AppArmor restricts unless cleared.
     - name: user namespaces
       if: runner.os == 'Linux'

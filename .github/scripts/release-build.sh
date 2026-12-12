@@ -166,19 +166,26 @@ use_native_compiler() {
 }
 
 unpack_release() {
-  local bin base want got sysroot stage="$RUNNER_TEMP/smoke-bin"
+  local bin base got sysroot stage="$RUNNER_TEMP/smoke-bin"
+  [[ "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ && "$TARGET" =~ ^(aarch64|x86_64)-unknown-linux-gnu$ ]]
+  [[ -d dist && ! -L dist ]]
+  shopt -s dotglob nullglob
+  local members=(dist/*) member
+  [[ ${#members[@]} == 11 ]]
+  for member in "${members[@]}"; do
+    [[ ! -L "$member" && -f "$member" && -s "$member" ]]
+  done
   mkdir -p "$stage"
   for bin in blaze blaze-launcher blaze-fact-shim; do
     base="${bin}-${TAG}-${TARGET}"
-    (cd dist && sha256sum -c "${base}.gz.sha256")
+    (cd dist && sha256sum "${base}.gz" | cmp - "${base}.gz.sha256")
     gzip -dc "dist/${base}.gz" > "$stage/${bin}"
-    want=$(awk '{print $1}' "dist/${base}.sha256")
     got=$(sha256sum "$stage/${bin}" | awk '{print $1}')
-    [[ "$got" == "$want" ]] || { echo "::error::SHA-256 mismatch for ${bin}" >&2; exit 1; }
+    printf '%s  %s\n' "$got" "$base" | cmp - "dist/${base}.sha256"
     chmod 755 "$stage/${bin}"
   done
   sysroot="sysroot-${TAG}-${TARGET}.bzex01"
-  (cd dist && sha256sum -c "${sysroot}.sha256")
+  (cd dist && sha256sum "$sysroot" | cmp - "${sysroot}.sha256")
   timeout -k 10 120 "$stage/blaze" sysroot fetch --file "dist/${sysroot}" --target "$TARGET"
 }
 
