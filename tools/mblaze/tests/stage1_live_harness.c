@@ -443,7 +443,7 @@ static void run_rng(void) {
 #endif
 
 #if MB_HAVE_blaze_reclaim
-typedef struct Slot {
+typedef struct __attribute__((__aligned__(128))) Slot {
     MbAtomicU64 since;
     MbAtomicBool taken;
     MbAtomicUsize parked;
