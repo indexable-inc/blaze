@@ -2020,3 +2020,650 @@ fn opaque_fn_generic_type_args_and_primitive_self_shape_soundness() {
     let yoke_ok = run_world(&fx, &b, transform_mut, root, &world, &decls).expect("POSITIVE 2: yoke primitive SelfShape::Uint(U8) lowers cleanly");
     assert!(yoke_ok.lines.is_empty(), "POSITIVE 2 yoke transform_mut: {:?}", yoke_ok.lines);
 }
+
+/// 11. Wave 24B (`toml@1.2.3+spec-1.1.0` `src/de/parser/dearray.rs::index`):
+/// `impl<'i, I: SliceIndex<[Spanned<DeValue<'i>>]>> Index<I> for DeArray<'i>` delegating to
+/// generic `Vec<T>::index` (`impl<T, I: SliceIndex<[T]>> Index<I> for Vec<T>`).
+/// The callee's normalized alias `<Param(1) as SliceIndex<[Param(0)]>>::Output` has 0 syntactic
+/// slots (`cur.slots.len() == 0`) with `Param(0)` bound in `impl_env` to `Spanned<DeValue<'?x>>`
+/// (1 resolved slot), while the owner's normalized signature alias `<I as SliceIndex<[Spanned<DeValue<'i>>]>>::Output`
+/// has 1 syntactic slot (`cand.slots.len() == 1`). Lockstep resolved matching equates the
+/// resolved slots cleanly without demanding `I: 'a`.
+/// - POSITIVE: `DeArray<'i>::index` checks cleanly with 0 findings.
+/// - NEGATIVE 1: returning `&'b Self::Output` from `&'a DeArray<'i>` (unrelated `'a`, `'b`) MUST fail `UnprovenOutlives`.
+/// - NEGATIVE 2: demanding `<I as SliceIndex<[Spanned<DeValue<'i>>]>>::Output: 'static` MUST fail `UnprovenOutlives`.
+/// - NEGATIVE 3: delegating from `&'a DeArray<'j>` to return `&'a <DeArray<'i> as Index<I>>::Output`
+///   (unrelated universal `'j` != `'i`) MUST fail `UnprovenOutlives`.
+#[test]
+fn wave24b_toml_dearray_index_resolved_alias_slot_match_soundness() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        DeArrayIndexOk,
+        BadUnrelatedReturnLt,
+        BadStaticOutlives,
+        BadDifferentUniversalInnerLt,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let p0 = fx.param(0);
+        let p1 = fx.param(1);
+        let unit = fx.unit();
+
+        let deval_k = fx.strukt("DeValue", 0, &[]);
+        let deval = fx.adt(deval_k, &[]);
+        let spanned_k = fx.strukt("Spanned", 1, &[("inner", p0)]);
+        let spanned_deval = fx.adt(spanned_k, &[deval]);
+        let vec_k = fx.strukt("MyVec", 1, &[("buf", p0)]);
+        let vec_p0 = fx.adt(vec_k, &[p0]);
+        let vec_spanned = fx.adt(vec_k, &[spanned_deval]);
+        let dearray_k = fx.strukt("DeArray", 0, &[("items", vec_spanned)]);
+        let dearray = fx.adt(dearray_k, &[]);
+
+        let slice_p0 = fx.ty(PNode::Slice(p0));
+        let slice_spanned = fx.ty(PNode::Slice(spanned_deval));
+        let slice_idx_tr = fx.tr("SliceIndex", 2, Default::default(), &["Output"]);
+        let index_tr = fx.tr("Index", 2, Default::default(), &["Output"]);
+
+        // `impl<T, I: SliceIndex<[T]>> Index<I> for MyVec<T> { type Output = <I as SliceIndex<[T]>>::Output; }`
+        let vec_idx_out = fx.alias(slice_idx_tr, "Output", &[p1, slice_p0]);
+        let vec_self_out = fx.alias(index_tr, "Output", &[vec_p0, p1]);
+        let ref_vec_p0 = fx.r(Mutbl::Not, vec_p0);
+        let ref_vec_self_out = fx.r(Mutbl::Not, vec_self_out);
+        let b_vec_slice_idx = fx.bound(slice_idx_tr, &[p1, slice_p0]);
+        let imp_vec_index = fx.imp(
+            "impl<T, I> Index<I> for MyVec<T>",
+            2,
+            vec_p0,
+            Some((index_tr, &[p1])),
+            &[("Output", vec_idx_out)],
+            [b_vec_slice_idx].into_iter().collect(),
+        );
+        // `fn vec_index<'a, T, I: SliceIndex<[T]>>(v: &'a MyVec<T>, i: I) -> &'a <MyVec<T> as Index<I>>::Output`
+        let vec_index_fn = fx.func("vec_index", 2, &[ref_vec_p0, p1], ref_vec_self_out, [b_vec_slice_idx].into_iter().collect());
+
+        // `impl<'i, I: SliceIndex<[Spanned<DeValue<'i>>]>> Index<I> for DeArray<'i> { type Output = <I as SliceIndex<[Spanned<DeValue<'i>>]>>::Output; }`
+        let dearray_idx_out = fx.alias(slice_idx_tr, "Output", &[p0, slice_spanned]);
+        let dearray_self_out = fx.alias(index_tr, "Output", &[dearray, p0]);
+        let ref_dearray = fx.r(Mutbl::Not, dearray);
+        let ref_dearray_self_out = fx.r(Mutbl::Not, dearray_self_out);
+        let b_dearray_slice_idx = fx.bound(slice_idx_tr, &[p0, slice_spanned]);
+        let imp_dearray_index = fx.imp(
+            "impl<'i, I> Index<I> for DeArray<'i>",
+            1,
+            dearray,
+            Some((index_tr, &[p0])),
+            &[("Output", dearray_idx_out)],
+            [b_dearray_slice_idx].into_iter().collect(),
+        );
+
+        let ref_p0 = fx.r(Mutbl::Not, p0);
+        let need_static_ref = fx.func("need_static_ref", 1, &[ref_p0], unit, Default::default());
+        let ex_slice_args = fx.list(&[p0, slice_spanned]);
+        let ex_slice_trait = fx.ty(PNode::ExTrait(slice_idx_tr, ex_slice_args));
+
+        let caller = match case {
+            Case::DeArrayIndexOk | Case::BadUnrelatedReturnLt => {
+                fx.func("index", 1, &[ref_dearray, p0], ref_dearray_self_out, [b_dearray_slice_idx].into_iter().collect())
+            }
+            Case::BadStaticOutlives => {
+                fx.func("index_static_bad", 1, &[ref_dearray, p0], unit, [b_dearray_slice_idx].into_iter().collect())
+            }
+            Case::BadDifferentUniversalInnerLt => {
+                fx.func("index_diff_inner_bad", 1, &[ref_dearray, p0], ref_dearray_self_out, [b_dearray_slice_idx].into_iter().collect())
+            }
+        };
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(deval_k, 1);
+        decls.adt(spanned_k, 0);
+        decls.adt(vec_k, 0);
+        decls.adt(dearray_k, 1);
+        decls.field(dearray_k, 0, 0, vec_spanned, &[P0]);
+        decls.trait_(slice_idx_tr, 0);
+        decls.alias(slice_idx_tr, "Output", 0);
+        decls.trait_(index_tr, 0);
+        decls.alias(index_tr, "Output", 0);
+
+        // `impl<T, I> Index<I> for MyVec<T>`: 0 lifetimes; `Output` col has 0 slots (T is Param(0)!).
+        decls.imp(imp_vec_index, ImplHead { lifetimes: 0, outlives: &[], self_ty: vec_p0, self_slots: &[], trait_ref: Some((index_tr, &[p1], &[])) });
+        decls.impl_assoc(imp_vec_index, "Output", vec_idx_out, &[]);
+        decls.func(vec_index_fn, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_vec_p0, p1], output: ref_vec_self_out, slots: &[P0, P0] });
+
+        // `impl<'i, I> Index<I> for DeArray<'i>`: 1 lifetime `'i`; `Output` col has 1 slot `[P0]`!
+        decls.imp(
+            imp_dearray_index,
+            ImplHead { lifetimes: 1, outlives: &[], self_ty: dearray, self_slots: &[P0], trait_ref: Some((index_tr, &[p0], &[])) },
+        );
+        decls.impl_assoc(imp_dearray_index, "Output", dearray_idx_out, &[P0]);
+
+        decls.func(
+            need_static_ref,
+            FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[ref_p0], output: unit, slots: &[Region::Static] },
+        );
+
+        match case {
+            Case::DeArrayIndexOk => {
+                // `fn index<'i, 'a>(&'a DeArray<'i>, I) -> &'a <DeArray<'i> as Index<I>>::Output`
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 2, late: &[1], outlives: &[], inputs: &[ref_dearray, p0], output: ref_dearray_self_out, slots: &[P1, P0, P1, P0] },
+                );
+                decls.clause(caller, 0, 0, ex_slice_trait, &[P0]);
+            }
+            Case::BadUnrelatedReturnLt => {
+                // `fn index<'i, 'a, 'b>(&'a DeArray<'i>, I) -> &'b <DeArray<'i> as Index<I>>::Output`
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 3, late: &[1, 2], outlives: &[], inputs: &[ref_dearray, p0], output: ref_dearray_self_out, slots: &[P1, P0, P2, P0] },
+                );
+                decls.clause(caller, 0, 0, ex_slice_trait, &[P0]);
+            }
+            Case::BadStaticOutlives => {
+                // `fn index_static_bad<'i, 'a>(&'a DeArray<'i>, I)` calling `need_static_ref(vec_index(&self.items, i))`
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 2, late: &[1], outlives: &[], inputs: &[ref_dearray, p0], output: unit, slots: &[P1, P0] },
+                );
+                decls.clause(caller, 0, 0, ex_slice_trait, &[P0]);
+            }
+            Case::BadDifferentUniversalInnerLt => {
+                // `fn index_diff_inner_bad<'i, 'j, 'a>(&'a DeArray<'j>, I) -> &'a <DeArray<'i> as Index<I>>::Output`
+                // `'j` and `'i` are distinct universal lifetimes, so `DeArray<'j>`'s `items` MUST NOT match `DeArray<'i>`.
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 3, late: &[2], outlives: &[], inputs: &[ref_dearray, p0], output: ref_dearray_self_out, slots: &[P2, P1, P2, P0] },
+                );
+                decls.clause(caller, 0, 0, ex_slice_trait, &[P0]);
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO: [Variance; 1] = [Variance::Co];
+        world.variances.push((deval_k, &CO));
+        world.variances.push((spanned_k, &CO));
+        world.variances.push((vec_k, &CO));
+        world.variances.push((dearray_k, &CO));
+        world.adts.push((deval_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.adts.push((spanned_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.adts.push((vec_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.adts.push((dearray_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.field_counts.push((dearray_k, 1));
+        world.owner_trait_impls.push(crate::lower::OwnerTraitImpl {
+            imp: imp_dearray_index,
+            trait_: index_tr,
+            generics: 1,
+            self_shape: crate::SelfShape::Adt(dearray_k),
+            is_enclosing: true,
+        });
+
+        let mut b = Bb::new();
+        let pself = b.param("self_val");
+        let pidx = b.param("index");
+        let lself = b.local(pself);
+        let deref_self = b.deref_expr(lself);
+        let items_f = b.field_expr(deref_self, "items");
+        let bor_items = b.borrow(Mutbl::Not, items_f);
+        let lidx = b.local(pidx);
+        let pf = b.path(&["vec_index"]);
+        let call = b.call(pf, &[bor_items, lidx]);
+        let root = match case {
+            Case::DeArrayIndexOk | Case::BadUnrelatedReturnLt | Case::BadDifferentUniversalInnerLt => b.block(&[], Some(call)),
+            Case::BadStaticOutlives => {
+                let ps = b.path(&["need_static_ref"]);
+                let c2 = b.call(ps, &[call]);
+                let st = b.semi(c2);
+                b.block(&[st], None)
+            }
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(Case::DeArrayIndexOk).expect("POSITIVE: toml DeArray<'i>::index must check cleanly via resolved lockstep alias match");
+    assert!(ok.lines.is_empty(), "POSITIVE DeArray::index: {:?}", ok.lines);
+
+    let bad_ret = run_case(Case::BadUnrelatedReturnLt).expect("NEGATIVE 1: unrelated return lifetime lowers and reports UnprovenOutlives");
+    assert!(
+        bad_ret.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 1 unrelated return lifetime: {:?}",
+        bad_ret.lines
+    );
+
+    let bad_static = run_case(Case::BadStaticOutlives).expect("NEGATIVE 2: static requirement on &'a I::Output lowers and reports UnprovenOutlives");
+    assert!(
+        bad_static.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 2 static outlives: {:?}",
+        bad_static.lines
+    );
+
+    let bad_diff = run_case(Case::BadDifferentUniversalInnerLt).expect("NEGATIVE 3: distinct universal inner lifetime lowers and reports UnprovenOutlives");
+    assert!(
+        bad_diff.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 3 distinct universal inner lifetime: {:?}",
+        bad_diff.lines
+    );
+}
+
+/// 12. Wave 24B (`syn@3.0.10` `src/punctuated.rs::empty_punctuated_iter_mut` shape):
+/// Return-position `IterMut<'a, T>` where `struct IterMut<'a, T: 'a>` declares `T: 'a` implies
+/// `T: 'a` on `empty_punctuated_iter_mut<'a, T>() -> IterMut<'a, T>` even when
+/// `Facts::implied_bounds()` is `None` (through `adt_implied_param_bounds`), while rejecting
+/// `T: 'static` and rejecting an unbounded `IterMutUnbounded<'a, T>`.
+#[test]
+fn wave24b_syn_iter_mut_adt_return_implied_outlives_soundness() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        IterMutReturnOk,
+        IterMutReturnBadStatic,
+        IterMutUnboundedBad,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let p0 = fx.param(0);
+        let unit = fx.unit();
+        let u8t = fx.u8();
+        let ru8 = fx.r(Mutbl::Not, u8t);
+
+        let iter_mut_k = fx.strukt("IterMut", 1, &[]);
+        let iter_mut_t = fx.adt(iter_mut_k, &[p0]);
+        let iter_unbounded_k = fx.strukt("IterMutUnbounded", 1, &[]);
+        let iter_unbounded_t = fx.adt(iter_unbounded_k, &[p0]);
+
+        let mk_iter = fx.func("mk_iter", 1, &[], iter_mut_t, Default::default());
+        let mk_unbounded = fx.func("mk_unbounded", 1, &[], iter_unbounded_t, Default::default());
+        let need_static = fx.func("need_static", 1, &[p0], unit, Default::default());
+
+        let caller = match case {
+            Case::IterMutReturnOk => fx.func("empty_punctuated_iter_mut", 1, &[], iter_mut_t, Default::default()),
+            Case::IterMutReturnBadStatic => fx.func("empty_punctuated_bad_static", 1, &[p0], iter_mut_t, Default::default()),
+            Case::IterMutUnboundedBad => fx.func("empty_unbounded_bad", 1, &[ru8], iter_unbounded_t, Default::default()),
+        };
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.adt(iter_mut_k, 1);
+        // `struct IterMut<'a, T: 'a>` declares `T: 'a` on the ADT head.
+        decls.opaque_clause(iter_mut_k, 1, 0, 0, p0, &[]);
+        decls.opaque_outlives(iter_mut_k, 1, 0, P0);
+
+        decls.adt(iter_unbounded_k, 1);
+
+        // `fn mk_iter<'a, T: 'a>() -> IterMut<'a, T>`
+        decls.func(mk_iter, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[], output: iter_mut_t, slots: &[P0] });
+        decls.clause(mk_iter, 0, 0, p0, &[]);
+        decls.type_outlives(mk_iter, 0, P0);
+
+        // `fn mk_unbounded<'a, T: 'a>() -> IterMutUnbounded<'a, T>`
+        decls.func(mk_unbounded, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[], output: iter_unbounded_t, slots: &[P0] });
+        decls.clause(mk_unbounded, 0, 0, p0, &[]);
+        decls.type_outlives(mk_unbounded, 0, P0);
+
+        decls.func(need_static, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+        decls.clause(need_static, 0, 0, p0, &[]);
+        decls.type_outlives(need_static, 0, Region::Static);
+
+        match case {
+            Case::IterMutReturnOk => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[], output: iter_mut_t, slots: &[P0] });
+            }
+            Case::IterMutReturnBadStatic => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[p0], output: iter_mut_t, slots: &[P0] });
+            }
+            Case::IterMutUnboundedBad => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ru8], output: iter_unbounded_t, slots: &[P0, P0] });
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
+        world.adts.push((iter_mut_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.adts.push((iter_unbounded_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.variances.push((iter_mut_k, &CO2));
+        world.variances.push((iter_unbounded_k, &CO2));
+        world.drop_args.push((iter_mut_k, &[false]));
+        world.drop_args.push((iter_unbounded_k, &[false]));
+
+        let mut b = Bb::new();
+        let b_p0 = b.ty(PNode::Param(0));
+        let root = match case {
+            Case::IterMutReturnOk => {
+                let pf = b.path_args("mk_iter", &[b_p0]);
+                let c = b.call(pf, &[]);
+                b.block(&[], Some(c))
+            }
+            Case::IterMutReturnBadStatic => {
+                let px = b.param("x");
+                let lx = b.local(px);
+                let ps = b.path(&["need_static"]);
+                let cs = b.call(ps, &[lx]);
+                let st = b.semi(cs);
+                let pf = b.path_args("mk_iter", &[b_p0]);
+                let c = b.call(pf, &[]);
+                b.block(&[st], Some(c))
+            }
+            Case::IterMutUnboundedBad => {
+                let _pr = b.param("r");
+                let pf = b.path_args("mk_unbounded", &[b_p0]);
+                let c = b.call(pf, &[]);
+                b.block(&[], Some(c))
+            }
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    let ok = run_case(Case::IterMutReturnOk).expect("POSITIVE: IterMut<'a, T: 'a> return type implies T: 'a");
+    assert!(ok.lines.is_empty(), "POSITIVE syn empty_punctuated_iter_mut: {:?}", ok.lines);
+
+    let bad_static = run_case(Case::IterMutReturnBadStatic).expect("NEGATIVE 1: IterMut<'a, T: 'a> must NOT imply T: 'static");
+    assert!(
+        bad_static.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 1 IterMut static: {:?}",
+        bad_static.lines
+    );
+
+    let bad_unbounded = run_case(Case::IterMutUnboundedBad).expect("NEGATIVE 2: IterMutUnbounded<'a, T> without T: 'a must fail UnprovenOutlives");
+    assert!(
+        bad_unbounded.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+        "NEGATIVE 2 IterMutUnbounded: {:?}",
+        bad_unbounded.lines
+    );
+}
+
+/// 13. Wave 24B unified supertrait outlives & RFC 1214 implied bounds (`param_outlives.rs`):
+/// - POSITIVE 1: `U: Any` (`trait Any: 'static`) proves `U: 'static`.
+/// - POSITIVE 2: `U: Sub<'a>` (`trait Sub<'x>: Base<'x>`, `trait Base<'y>: 'y`) proves `U: 'a`.
+/// - POSITIVE 3: compound `where Boxed<U>: Any` proves `U: 'static`.
+/// - POSITIVE 4: `&'a fn(U)` and `&'a for<'x> fn(&'x U)` imply `U: 'a` (without `Facts::implied_bounds`).
+/// - POSITIVE 5: `dyn IterTrait<Item = &'a mut T> + 'a` implies `T: 'a` via `ExProj` (without `Facts::implied_bounds`).
+/// - POSITIVE 6: transitive struct ADT `Outer<'a, T>(Inner<'a, T>)` where `Inner<'a, T>(&'a T)` implies `T: 'a`.
+/// - NEGATIVE 1: `U: Plain` (no `: 'static`) demanding `U: 'static` MUST fail `UnprovenOutlives`.
+/// - NEGATIVE 2: `for<'x> fn(&'x U)` (no outer `&'a`) demanding `U: 'a` MUST fail `UnprovenOutlives`.
+/// - NEGATIVE 3: `&'a dyn PlainTrait<U> + 'a` MUST NOT leak `'a` into `U` and MUST fail `UnprovenOutlives`.
+/// - NEGATIVE 4: transitive `Outer<'a, T>` demanding `T: 'static` MUST fail `UnprovenOutlives`.
+#[test]
+fn wave24b_supertrait_any_and_rfc1214_fn_ptr_dyn_transitive_adt_soundness() {
+    #[derive(Clone, Copy)]
+    enum Case {
+        AnyStaticOk,
+        TransitiveSuperLtOk,
+        CompoundSelfAnyOk,
+        FnPtrImpliedOk,
+        HrtbFnPtrOuterRefOk,
+        DynExProjImpliedOk,
+        TransitiveAdtImpliedOk,
+        PlainTraitBadStatic,
+        HrtbFnPtrNoOuterBad,
+        RefDynDoesNotLeakBad,
+        TransitiveAdtBadStatic,
+    }
+
+    fn run_case(case: Case) -> Result<Run, Refusal> {
+        let mut fx = Fx::new();
+        let p0 = fx.param(0);
+        let unit = fx.unit();
+        let u8t = fx.u8();
+        let ru8 = fx.r(Mutbl::Not, u8t);
+        let rp0 = fx.r(Mutbl::Not, p0);
+        let rmp0 = fx.r(Mutbl::Mut, p0);
+
+        let any_tr = fx.tr("Any", 1, Default::default(), &[]);
+        let plain_tr = fx.tr("Plain", 1, Default::default(), &[]);
+        let base_tr = fx.tr("BaseLt", 1, Default::default(), &[]);
+        let sub_tr = fx.tr("SubLt", 1, Default::default(), &[]);
+        let iter_tr = fx.tr("IterTr", 1, Default::default(), &["Item"]);
+        let plain_gen_tr = fx.tr("PlainGen", 2, Default::default(), &[]);
+
+        let boxed_k = fx.strukt("Boxed", 1, &[("val", p0)]);
+        let boxed_p0 = fx.adt(boxed_k, &[p0]);
+        let inner_k = fx.strukt("Inner", 1, &[("r", rp0)]);
+        let inner_p0 = fx.adt(inner_k, &[p0]);
+        let outer_k = fx.strukt("Outer", 1, &[("inner", inner_p0)]);
+        let outer_p0 = fx.adt(outer_k, &[p0]);
+
+        let fn_u_list = fx.list(&[p0, unit]);
+        let fn_u = fx.ty(PNode::FnPtr(fn_u_list, blaze_typeck::FnPtrHeader::RUST));
+        let ref_fn_u = fx.r(Mutbl::Not, fn_u);
+        let fn_ref_u_list = fx.list(&[rp0, unit]);
+        let fn_ref_u = fx.ty(PNode::FnPtr(fn_ref_u_list, blaze_typeck::FnPtrHeader::RUST));
+        let ref_fn_ref_u = fx.r(Mutbl::Not, fn_ref_u);
+
+        let ex_iter_trait = fx.ty(PNode::ExTrait(iter_tr, blaze_typeck::List::EMPTY));
+        let ex_iter_proj = fx.ty(PNode::ExProj { trait_: iter_tr, name: Name::of("Item"), args: blaze_typeck::List::EMPTY, term: rmp0 });
+        let dyn_iter_list = fx.list(&[ex_iter_trait, ex_iter_proj]);
+        let dyn_iter = fx.ty(PNode::Dynamic(dyn_iter_list));
+        let ref_dyn_iter = fx.r(Mutbl::Not, dyn_iter);
+
+        let plain_gen_args = fx.list(&[p0]);
+        let ex_plain_gen = fx.ty(PNode::ExTrait(plain_gen_tr, plain_gen_args));
+        let dyn_plain_list = fx.list(&[ex_plain_gen]);
+        let dyn_plain = fx.ty(PNode::Dynamic(dyn_plain_list));
+        let ref_dyn_plain = fx.r(Mutbl::Not, dyn_plain);
+
+        let need_static = fx.func("need_static", 1, &[p0], unit, Default::default());
+        let need_a = fx.func("need_a", 1, &[ru8, p0], ru8, Default::default());
+
+        let self_l = fx.list(&[p0]);
+        let boxed_l = fx.list(&[boxed_p0]);
+        let ex_any_p0 = fx.ty(PNode::ExTrait(any_tr, self_l));
+        let ex_any_boxed = fx.ty(PNode::ExTrait(any_tr, boxed_l));
+        let ex_plain_p0 = fx.ty(PNode::ExTrait(plain_tr, self_l));
+        let ex_base_p0 = fx.ty(PNode::ExTrait(base_tr, self_l));
+        let ex_sub_p0 = fx.ty(PNode::ExTrait(sub_tr, self_l));
+
+        let caller = match case {
+            Case::AnyStaticOk => fx.func("any_ok", 1, &[p0], unit, Default::default()),
+            Case::TransitiveSuperLtOk => fx.func("sub_lt_ok", 1, &[ru8, p0], ru8, Default::default()),
+            Case::CompoundSelfAnyOk => fx.func("compound_any_ok", 1, &[p0], unit, Default::default()),
+            Case::FnPtrImpliedOk => fx.func("fn_ptr_ok", 1, &[ref_fn_u, ru8, p0], ru8, Default::default()),
+            Case::HrtbFnPtrOuterRefOk => fx.func("hrtb_fn_ptr_ok", 1, &[ref_fn_ref_u, ru8, p0], ru8, Default::default()),
+            Case::DynExProjImpliedOk => fx.func("dyn_proj_ok", 1, &[ref_dyn_iter, ru8, p0], ru8, Default::default()),
+            Case::TransitiveAdtImpliedOk => fx.func("trans_adt_ok", 1, &[outer_p0, ru8, p0], ru8, Default::default()),
+            Case::PlainTraitBadStatic => fx.func("plain_bad", 1, &[p0], unit, Default::default()),
+            Case::HrtbFnPtrNoOuterBad => fx.func("hrtb_no_outer_bad", 1, &[fn_ref_u, ru8, p0], ru8, Default::default()),
+            Case::RefDynDoesNotLeakBad => fx.func("ref_dyn_bad", 1, &[ref_dyn_plain, ru8, p0], ru8, Default::default()),
+            Case::TransitiveAdtBadStatic => fx.func("trans_adt_bad_static", 1, &[outer_p0, p0], unit, Default::default()),
+        };
+        fx.finish();
+
+        let mut decls = Decls::new();
+        decls.trait_(any_tr, 0);
+        decls.trait_(plain_tr, 0);
+        decls.trait_(base_tr, 1);
+        decls.trait_(sub_tr, 1);
+        decls.trait_(iter_tr, 0);
+        decls.alias(iter_tr, "Item", 0);
+        decls.trait_(plain_gen_tr, 0);
+        decls.adt(boxed_k, 0);
+        decls.adt(inner_k, 1);
+        decls.adt(outer_k, 1);
+        decls.field(inner_k, 0, 0, rp0, &[P0]);
+        decls.field(outer_k, 0, 0, inner_p0, &[P0]);
+
+        // `trait Any: 'static` (filed via `opaque_clause` + `opaque_outlives` on trait head).
+        decls.opaque_clause(any_tr, 0, 0, 0, p0, &[]);
+        decls.opaque_outlives(any_tr, 0, 0, Region::Static);
+        // `trait BaseLt<'y>: 'y` and `trait SubLt<'x>: BaseLt<'x>`.
+        decls.opaque_clause(base_tr, 1, 0, 0, p0, &[]);
+        decls.opaque_outlives(base_tr, 1, 0, P0);
+        decls.opaque_clause(sub_tr, 1, 0, 0, ex_base_p0, &[P0]);
+
+        decls.func(need_static, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+        decls.clause(need_static, 0, 0, p0, &[]);
+        decls.type_outlives(need_static, 0, Region::Static);
+
+        decls.func(need_a, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ru8, p0], output: ru8, slots: &[P0, P0] });
+        decls.clause(need_a, 0, 0, p0, &[]);
+        decls.type_outlives(need_a, 0, P0);
+
+        match case {
+            Case::AnyStaticOk => {
+                decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+                decls.clause(caller, 0, 0, ex_any_p0, &[]);
+            }
+            Case::TransitiveSuperLtOk => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ru8, p0], output: ru8, slots: &[P0, P0] });
+                decls.clause(caller, 0, 0, ex_sub_p0, &[P0]);
+            }
+            Case::CompoundSelfAnyOk => {
+                decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+                decls.clause(caller, 0, 0, ex_any_boxed, &[]);
+            }
+            Case::FnPtrImpliedOk => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_fn_u, ru8, p0], output: ru8, slots: &[P0, P0, P0] });
+            }
+            Case::HrtbFnPtrOuterRefOk => {
+                decls.func(
+                    caller,
+                    FnHead {
+                        lifetimes: 1,
+                        late: &[0],
+                        outlives: &[],
+                        inputs: &[ref_fn_ref_u, ru8, p0],
+                        output: ru8,
+                        slots: &[P0, Region::Late { binder: 0, var: 0 }, P0, P0],
+                    },
+                );
+            }
+            Case::DynExProjImpliedOk => {
+                // `f: &'a (dyn IterTr<Item = &'a mut T> + 'a)` -> slots: `[P0 (ref), P0 (obj), P0 (&mut T)]`
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_dyn_iter, ru8, p0], output: ru8, slots: &[P0, P0, P0, P0, P0] },
+                );
+            }
+            Case::TransitiveAdtImpliedOk => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[outer_p0, ru8, p0], output: ru8, slots: &[P0, P0, P0] });
+            }
+            Case::PlainTraitBadStatic => {
+                decls.func(caller, FnHead { lifetimes: 0, late: &[], outlives: &[], inputs: &[p0], output: unit, slots: &[] });
+                decls.clause(caller, 0, 0, ex_plain_p0, &[]);
+            }
+            Case::HrtbFnPtrNoOuterBad => {
+                decls.func(
+                    caller,
+                    FnHead {
+                        lifetimes: 1,
+                        late: &[0],
+                        outlives: &[],
+                        inputs: &[fn_ref_u, ru8, p0],
+                        output: ru8,
+                        slots: &[Region::Late { binder: 0, var: 0 }, P0, P0],
+                    },
+                );
+            }
+            Case::RefDynDoesNotLeakBad => {
+                // `f: &'a (dyn PlainGen<U> + 'a)` -> slots: `[P0 (ref), P0 (obj)]`
+                decls.func(
+                    caller,
+                    FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[ref_dyn_plain, ru8, p0], output: ru8, slots: &[P0, P0, P0, P0] },
+                );
+            }
+            Case::TransitiveAdtBadStatic => {
+                decls.func(caller, FnHead { lifetimes: 1, late: &[0], outlives: &[], inputs: &[outer_p0, p0], output: unit, slots: &[P0] });
+            }
+        }
+
+        let mut world = Top100World::default();
+        world.inst_drop = Some(false);
+        const CO1: [Variance; 1] = [Variance::Co];
+        const CO2: [Variance; 2] = [Variance::Co, Variance::Co];
+        world.adts.push((boxed_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 0, union: false, is_enum: false, is_box: false }));
+        world.adts.push((inner_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.adts.push((outer_k, AdtFacts { copy: false, drop_impl: false, needs_drop: false, lifetimes: 1, union: false, is_enum: false, is_box: false }));
+        world.variances.push((boxed_k, &CO1));
+        world.variances.push((inner_k, &CO2));
+        world.variances.push((outer_k, &CO2));
+        world.drop_args.push((boxed_k, &[false]));
+        world.drop_args.push((inner_k, &[false]));
+        world.drop_args.push((outer_k, &[false]));
+        world.field_counts.push((inner_k, 1));
+        world.field_counts.push((outer_k, 1));
+        world.trait_lts.push((iter_tr, 0));
+        world.alias_lts.push((iter_tr, Name::of("Item"), 0));
+        world.trait_lts.push((plain_gen_tr, 0));
+
+        let mut b = Bb::new();
+        let root = match case {
+            Case::AnyStaticOk | Case::CompoundSelfAnyOk | Case::PlainTraitBadStatic => {
+                let pu = b.param("u");
+                let lu = b.local(pu);
+                let pf = b.path(&["need_static"]);
+                let c = b.call(pf, &[lu]);
+                let st = b.semi(c);
+                b.block(&[st], None)
+            }
+            Case::TransitiveSuperLtOk => {
+                let pr = b.param("r");
+                let pu = b.param("u");
+                let lr = b.local(pr);
+                let lu = b.local(pu);
+                let pf = b.path(&["need_a"]);
+                let c = b.call(pf, &[lr, lu]);
+                b.block(&[], Some(c))
+            }
+            Case::FnPtrImpliedOk
+            | Case::HrtbFnPtrOuterRefOk
+            | Case::DynExProjImpliedOk
+            | Case::TransitiveAdtImpliedOk
+            | Case::HrtbFnPtrNoOuterBad
+            | Case::RefDynDoesNotLeakBad => {
+                let _p_sig = b.param("sig");
+                let pr = b.param("r");
+                let pu = b.param("u");
+                let lr = b.local(pr);
+                let lu = b.local(pu);
+                let pf = b.path(&["need_a"]);
+                let c = b.call(pf, &[lr, lu]);
+                b.block(&[], Some(c))
+            }
+            Case::TransitiveAdtBadStatic => {
+                let _p_sig = b.param("sig");
+                let pu = b.param("u");
+                let lu = b.local(pu);
+                let pf = b.path(&["need_static"]);
+                let c = b.call(pf, &[lu]);
+                let st = b.semi(c);
+                b.block(&[st], None)
+            }
+        };
+        run_world(&fx, &b, caller, root, &world, &decls)
+    }
+
+    for (name, case) in [
+        ("Any -> 'static", Case::AnyStaticOk),
+        ("Sub<'a>: Base<'a>: 'a", Case::TransitiveSuperLtOk),
+        ("compound Boxed<U>: Any -> U: 'static", Case::CompoundSelfAnyOk),
+        ("&'a fn(U) -> U: 'a", Case::FnPtrImpliedOk),
+        ("&'a for<'x> fn(&'x U) -> U: 'a", Case::HrtbFnPtrOuterRefOk),
+        ("dyn IterTr<Item = &'a mut T> + 'a -> T: 'a", Case::DynExProjImpliedOk),
+        ("transitive Outer<'a, T>(Inner<'a, T>) -> T: 'a", Case::TransitiveAdtImpliedOk),
+    ] {
+        let ok = run_case(case).unwrap_or_else(|e| panic!("POSITIVE {name}: refused {e:?}"));
+        assert!(ok.lines.is_empty(), "POSITIVE {name}: {:?}", ok.lines);
+    }
+
+    // NEGATIVE 1: `U: Plain` (no `: 'static` supertrait) must NOT pass `need_static` (either
+    // refuses with `ParamOutlivesUnread` for an unresolved trait bound or fails `UnprovenOutlives`).
+    match run_case(Case::PlainTraitBadStatic) {
+        Err(Refusal { form: Form::ParamOutlivesUnread { param: 0 }, .. }) => {}
+        Ok(bad) if bad.lines.iter().any(|l| l.contains("UnprovenOutlives")) => {}
+        other => panic!("NEGATIVE Plain trait (no 'static) must fail or refuse ParamOutlivesUnread, got {other:?}"),
+    }
+
+    for (name, case) in [
+        ("for<'x> fn(&'x U) without outer ref -> UnprovenOutlives", Case::HrtbFnPtrNoOuterBad),
+        ("&'a dyn PlainGen<U> + 'a must NOT leak 'a into U -> UnprovenOutlives", Case::RefDynDoesNotLeakBad),
+        ("transitive Outer<'a, T> demanding T: 'static -> UnprovenOutlives", Case::TransitiveAdtBadStatic),
+    ] {
+        let bad = run_case(case).unwrap_or_else(|e| panic!("NEGATIVE {name}: refused {e:?}"));
+        assert!(
+            bad.lines.iter().any(|l| l.contains("UnprovenOutlives")),
+            "NEGATIVE {name}: expected UnprovenOutlives, got {:?}",
+            bad.lines
+        );
+    }
+}

@@ -3603,7 +3603,7 @@ macro_rules! soft {
 /// The shadow arguments a trait object is made again with, to see where each of its written
 /// arguments lands in it: `Param(SHADOW_BASE + i)` for argument `i`. Below `u32::MAX`, the
 /// erased `Self` of `dyn_ty`.
-const SHADOW_BASE: u32 = 0xffff_0000;
+pub(super) const SHADOW_BASE: u32 = 0xffff_0000;
 
 /// One made type's region facts that its slots do not hold: its slot total, binder nodes and
 /// nodes (a subtree's, by the one walk).
@@ -5667,7 +5667,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             for k in 0..n {
                 shadow_kids.push(intern(tys, PNode::Param(SHADOW_BASE + k as u32))?);
             }
-            let Ok(shadow) = self.dyn_ty(tys, env, v, bounds, &shadow_kids, r) else {
+            let Ok(shadow) = self.dyn_ty_shadow(tys, env, v, bounds, &shadow_kids, kids, r) else {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DynRegion, r)));
             };
             let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
@@ -7380,7 +7380,7 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
                     shadow_defaults.push(intern(tys, PNode::Param(SHADOW_BASE.saturating_add(ku)))?);
                 }
             }
-            let Ok(shadow) = self.bare_dyn_ty_with_extra(tys, v, p, &segs, found_key, is_alias, &shadow_written, &shadow_defaults, r) else {
+            let Ok(shadow) = self.bare_dyn_ty_with_extra_shadow(tys, v, p, &segs, found_key, is_alias, &shadow_written, &shadow_defaults, all_args.as_slice(), r) else {
                 return Ok(Err(RegionRefusal::not_laid(NotLaidWhy::DynRegion, r)));
             };
             let arity = HeadsArity { heads: self.heads, opaques: &s.opaques, names: self.resolver.names };
