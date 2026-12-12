@@ -564,6 +564,16 @@ fn drive<'a>(
     let resolved = resolve_workspace(crates, &texts, &runner, bump);
     texts.check_reads()?;
     let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
+    if args.no_sysroot {
+        for krate in names.crates() {
+            if !krate.root_attrs.no_core {
+                return Err(BootstrapError::Toolchain(fmt_msg(
+                    format_args!("--no-sysroot requires #![no_core] in crate `{}`", krate.name),
+                    alloc,
+                )));
+            }
+        }
+    }
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
     if let Some(run) = guest {
