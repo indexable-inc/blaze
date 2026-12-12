@@ -3696,7 +3696,7 @@ mod tests {
         let mut sink = must_ok(DirectEncodeSink::new(DirectEncodeOpts {
             machine: arm64_machine(),
             plan: TpdeLivenessPlan::empty(alloc),
-            stack_bytes: 8192 + 16,
+            stack_bytes: 32 * 4096 + 16,
             emit_frame: true,
             alloc,
         }));
