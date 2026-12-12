@@ -27,6 +27,7 @@ use blaze_zir::body::form::{
     SelfKind, TypeId, TypeRef, WherePred,
 };
 use blaze_zir::body::machine::sig;
+use blaze_zir::body::mark_site::{SiteRefused, TextMark, site_of};
 use blaze_zir::body::view::{ZirBodyView, head};
 
 /// Metadata indexed for every top-level or member item discovered in `blaze-scope::resolve::Names`.
@@ -40,6 +41,8 @@ pub struct IndexedItem<'n> {
     pub text: &'n str,
     /// Enclosing `trait` or `impl` item key if this item is an associated member.
     pub container: Option<ItemKey>,
+    /// Expansion inside a trait or impl that wrote this member, if any.
+    pub written_by: Option<ScopeItemKey>,
 }
 
 /// Converts a 32-byte `blaze_id::ItemKey` to its 16-byte `blaze_typeck::ItemKey` prefix.
@@ -165,6 +168,10 @@ impl<'a> ParamScope<'a> {
 /// Optional resolver for named/path constants and type alias definitions during signature lowering.
 pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
+    /// Signatures borrow the item's marks. Expanded bodies carry their own in ZIR.
+    fn text_marks(&self) -> Option<blaze_scope::crate_roots::TextMarks<'n>> {
+        None
+    }
     fn items(&self) -> &Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>;
     fn lang_item(&self, item: LangItem) -> Option<ItemKey>;
     fn eval_const_u64(&self, item: ItemKey) -> Option<u64>;
@@ -695,11 +702,12 @@ pub fn resolve_trait_path_key<'n>(
     if seg_texts.is_empty() {
         return None;
     }
-    let kind = path_kind_of(view, pr);
+    let (site, kind) = type_path_site(ctx, module, view, pid, pr)?;
     let written = Written { kind, segments: &seg_texts };
-    let resolved = ctx.names().path(module, Namespace::Types, written, alloc).ok()?;
-    let key = to_tc_key(resolved.def.key);
-    let is_trait = matches!(resolved.def.kind, DefKind::Trait)
+    let resolved = ctx.names().path(site, Namespace::Types, written, alloc).ok()?;
+    let def = resolved.whole(seg_texts.len())?;
+    let key = to_tc_key(def.key);
+    let is_trait = matches!(def.kind, DefKind::Trait)
         || matches!(ctx.items().get(&key).map(|i| i.detail), Some(ItemDetail::Trait));
     is_trait.then_some((key, last_seg))
 }
@@ -743,7 +751,8 @@ pub fn lower_const_expr_arg<'n>(
     alloc: Alloc<'n>,
 ) -> Result<PTy, Refused> {
     let range = view.const_range(c)?;
-    let raw = view.text_at(range)?.trim();
+    let source = view.text_at(range)?;
+    let raw = source.trim();
     let trimmed = raw
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
@@ -768,36 +777,41 @@ pub fn lower_const_expr_arg<'n>(
     }
     // Try resolving a named constant item in the enclosing module.
     let mut segs = AVec::new_in(alloc);
-    let abs = trimmed.starts_with("::");
-    let stripped = trimmed.strip_prefix("::").unwrap_or(trimmed);
-    for part in stripped.split("::") {
+    if trimmed.starts_with("::") {
+        segs.push("{{root}}");
+    }
+    for part in trimmed.split("::") {
         let p = part.trim();
         if !p.is_empty() {
             segs.push(p);
         }
     }
-    if !segs.is_empty() {
-        let kind = if abs {
-            PathKind::Abs
-        } else if segs[0] == "crate" {
-            PathKind::Crate
-        } else if segs[0] == "self" {
-            PathKind::SelfMod
-        } else {
-            PathKind::Plain
+    let prefix = path_prefix(&segs);
+    if prefix < segs.len() {
+        // A braced const argument's first token may be the brace, not the path.
+        let at = view.site(range)?;
+        let offset = blaze_scope::expansion_origins::offset_in(source, trimmed)
+            .ok_or(Refused::Form { what: "const path outside its argument", range: at })?;
+        let mut mark = view.marks_in(range, alloc)?.iter()
+            .find(|(start, _)| *start == offset).map(|&(_, mark)| mark);
+        if mark.is_none() && !range.in_expansion() && let Some(marks) = ctx.text_marks() {
+            mark = marks.mark_of(trimmed).map_err(|_| Refused::Form {
+                what: "const path outside its expansion",
+                range: at,
+            })?;
+        }
+        let Some((site, kind)) = path_site(ctx.names(), module, mark, segs[0], prefix) else {
+            return Err(Refused::Form {
+                what: "const path without a valid expansion site",
+                range: at,
+            });
         };
-        let slice = match kind {
-            PathKind::Crate | PathKind::SelfMod => &segs[1..],
-            _ => &segs[..],
-        };
-        if !slice.is_empty() {
-            let written = Written { kind, segments: slice };
-            if let Ok(resolved) = ctx.names().path(module, Namespace::Values, written, alloc) {
-                let tc_key = to_tc_key(resolved.def.key);
-                if let Some(val) = ctx.eval_const_u64(tc_key) {
-                    return Ok(tys.usize_value(val)?);
-                }
-            }
+        let written = Written { kind, segments: &segs[prefix..] };
+        if let Ok(resolved) = ctx.names().path(site, Namespace::Values, written, alloc)
+            && resolved.consumed == written.segments.len()
+            && let Some(val) = ctx.eval_const_u64(to_tc_key(resolved.def.key))
+        {
+            return Ok(tys.usize_value(val)?);
         }
     }
     Ok(tys.intern(PNode::Error)?)
@@ -1190,12 +1204,22 @@ fn lower_path_type<'n>(
     if seg_texts.is_empty() {
         return Ok(tys.intern(PNode::Error)?);
     }
-    let kind = path_kind_of(view, pr);
+    let Some((site, kind)) = type_path_site(ctx, module, view, pid, pr) else {
+        return Err(Refused::Form {
+            what: "type path without a valid expansion site",
+            range: view.site(view.path_range(pid)?)?,
+        });
+    };
     let written = Written { kind, segments: &seg_texts };
-    let Ok(resolved) = ctx.names().path(module, Namespace::Types, written, alloc) else {
+    let Ok(resolved) = ctx.names().path(site, Namespace::Types, written, alloc) else {
         return Ok(tys.intern(PNode::Error)?);
     };
-    let tc_key = to_tc_key(resolved.def.key);
+    // The scope walker stops at an associated item. Never substitute the prefix
+    // ADT for a projection that the signature lowerer did not handle above.
+    let Some(def) = resolved.whole(seg_texts.len()) else {
+        return Ok(tys.intern(PNode::Error)?);
+    };
+    let tc_key = to_tc_key(def.key);
 
     let last_seg = decoded_segs.last().copied().unwrap_or(first_seg);
     let mut lowered_args = AVec::new_in(alloc);
@@ -1237,36 +1261,77 @@ fn lower_path_type<'n>(
     Ok(tys.intern(PNode::Adt(tc_key, args_list))?)
 }
 
-/// Computes `PathKind` from a ZIR `PathRef`.
-pub fn path_kind_of(view: &ZirBodyView<'_>, pr: form::PathRef) -> PathKind {
-    if pr.absolute {
-        return PathKind::Abs;
+/// Number of path segments represented by the scope resolver's `PathKind`.
+pub(crate) fn path_prefix(segments: &[&str]) -> usize {
+    match segments.first().copied() {
+        Some("{{root}}" | "crate" | "$crate" | "self") => 1,
+        Some("super") => segments.iter().take_while(|&&seg| seg == "super").count(),
+        _ => 0,
     }
-    let Ok(seg_nodes) = view.segments(pr) else {
-        return PathKind::Plain;
+}
+
+/// Resolve the first token in the same hygiene context for type and value paths.
+/// Opaque marks with a crate but no module (e.g. derives) refer to its root.
+pub(crate) fn path_site(
+    names: &Names<'_>,
+    module: ScopeItemKey,
+    mark: Option<TextMark>,
+    first: &str,
+    supers: usize,
+) -> Option<(ScopeItemKey, PathKind)> {
+    let kind = match first {
+        "{{root}}" => PathKind::Abs,
+        "crate" | "$crate" => PathKind::Crate,
+        "self" => PathKind::SelfMod,
+        "super" => PathKind::Super(u8::try_from(supers).ok()?),
+        _ => PathKind::Plain,
     };
-    let Some(&first) = seg_nodes.first() else {
-        return PathKind::Plain;
-    };
-    let Ok(seg) = Segment::decode(first) else {
-        return PathKind::Plain;
-    };
-    match seg.kind {
-        SegKind::Crate => PathKind::Crate,
-        SegKind::SelfMod => PathKind::SelfMod,
-        SegKind::Super => {
-            let mut supers = 0u8;
-            for &n in seg_nodes {
-                if matches!(Segment::decode(n).map(|s| s.kind), Ok(SegKind::Super)) {
-                    supers = supers.saturating_add(1);
-                } else {
-                    break;
-                }
-            }
-            PathKind::Super(supers)
+    match site_of(mark, first, kind == PathKind::Abs, module) {
+        Ok(site) => Some((site.module, site.dollar_crate.map_or(kind, PathKind::DollarCrate))),
+        Err(SiteRefused::UnmarkedDollarCrate) => None,
+        Err(SiteRefused::OpaqueWithoutModule { krate }) => {
+            let c = names.crates().iter().find(|c| c.key == krate)?;
+            Some((c.root, kind))
         }
-        SegKind::Ident | SegKind::SelfTy | SegKind::DollarCrate | SegKind::Anchor => PathKind::Plain,
     }
+}
+
+fn type_path_site(
+    ctx: &dyn LowerContext<'_>,
+    module: ScopeItemKey,
+    view: &ZirBodyView<'_>,
+    pid: PathIdx,
+    pr: form::PathRef,
+) -> Option<(ScopeItemKey, PathKind)> {
+    let rows = view.segments(pr).ok()?;
+    let mut supers = 0;
+    let first = if pr.absolute {
+        "{{root}}"
+    } else {
+        match Segment::decode(*rows.first()?).ok()?.kind {
+            SegKind::Crate => "crate",
+            SegKind::DollarCrate => "$crate",
+            SegKind::SelfMod => "self",
+            SegKind::Super => {
+                for &row in rows {
+                    if Segment::decode(row).ok()?.kind != SegKind::Super {
+                        break;
+                    }
+                    supers += 1;
+                }
+                "super"
+            }
+            SegKind::Ident | SegKind::SelfTy | SegKind::Anchor => "",
+        }
+    };
+    let mut mark = view.mark_of_path(pid).ok()?;
+    if mark.is_none() && let Some(marks) = ctx.text_marks() {
+        let range = view.path_range(pid).ok()?;
+        if !range.in_expansion() {
+            mark = marks.mark_of(view.text_at(range).ok()?).ok()?;
+        }
+    }
+    path_site(ctx.names(), module, mark, first, supers)
 }
 
 /// Lowers `Param` list of a function or method (including `self`, `&self`, `&mut self`,
@@ -1706,6 +1771,20 @@ pub fn pnode_of_prim(prim: Prim) -> PNode {
     }
 }
 
+/// AIR's integer operand hook also supplies the bits of character and byte literals.
+pub(crate) fn parse_scalar_literal(raw: &str) -> Option<u128> {
+    let text = raw.trim();
+    if let Some(rest) = text.strip_prefix("b'") {
+        let byte = parser::unescape::unescape_byte(rest.strip_suffix('\'')?).ok()?;
+        return Some(u128::from(byte));
+    }
+    if let Some(rest) = text.strip_prefix('\'') {
+        let ch = parser::unescape::unescape_char(rest.strip_suffix('\'')?).ok()?;
+        return Some(u128::from(u32::from(ch)));
+    }
+    parse_int_literal(text)
+}
+
 /// Parses a decimal, hex, octal, or binary integer literal (with optional underscores and suffix).
 pub fn parse_int_literal(raw: &str) -> Option<u128> {
     let trimmed = raw.trim();
@@ -1887,7 +1966,8 @@ pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
         LangItem::GetContext => "get_context",
         LangItem::PollReady => "Ready",
         LangItem::PollPending => "Pending",
-        LangItem::From => "from",
+        // Pinned core gives the method the lowercase name and the trait the uppercase one.
+        LangItem::From => "From",
         LangItem::Enum => "blaze_enum",
         LangItem::UnitEnum => "blaze_unit_enum",
         LangItem::TryAsDyn => "try_as_dyn",
@@ -1903,74 +1983,6 @@ pub fn lang_item_attr_name(item: LangItem) -> Option<&'static str> {
         LangItem::MemForget => return None,
         LangItem::Eq => "blaze_eq",
         LangItem::Hash => "blaze_hash",
-    })
-}
-
-/// Maps a `#[lang = ".."]` attribute name back to its `LangItem`, when recognized.
-pub fn lang_item_from_attr_name(name: &str) -> Option<LangItem> {
-    Some(match name {
-        "sized" => LangItem::Sized,
-        "meta_sized" => LangItem::MetaSized,
-        "pointee_sized" => LangItem::PointeeSized,
-        "copy" => LangItem::Copy,
-        "clone" => LangItem::Clone,
-        "send" => LangItem::Send,
-        "sync" => LangItem::Sync,
-        "unpin" => LangItem::Unpin,
-        "freeze" => LangItem::Freeze,
-        "drop" => LangItem::Drop,
-        "destruct" => LangItem::Destruct,
-        "deref" => LangItem::Deref,
-        "deref_mut" => LangItem::DerefMut,
-        "add" => LangItem::Add,
-        "sub" => LangItem::Sub,
-        "mul" => LangItem::Mul,
-        "div" => LangItem::Div,
-        "rem" => LangItem::Rem,
-        "bitand" => LangItem::BitAnd,
-        "bitor" => LangItem::BitOr,
-        "bitxor" => LangItem::BitXor,
-        "shl" => LangItem::Shl,
-        "shr" => LangItem::Shr,
-        "add_assign" => LangItem::AddAssign,
-        "sub_assign" => LangItem::SubAssign,
-        "mul_assign" => LangItem::MulAssign,
-        "div_assign" => LangItem::DivAssign,
-        "rem_assign" => LangItem::RemAssign,
-        "bitand_assign" => LangItem::BitAndAssign,
-        "bitor_assign" => LangItem::BitOrAssign,
-        "bitxor_assign" => LangItem::BitXorAssign,
-        "shl_assign" => LangItem::ShlAssign,
-        "shr_assign" => LangItem::ShrAssign,
-        "neg" => LangItem::Neg,
-        "not" => LangItem::Not,
-        "eq" => LangItem::PartialEq,
-        "partial_ord" => LangItem::PartialOrd,
-        "index" => LangItem::Index,
-        "index_mut" => LangItem::IndexMut,
-        "fn_once" => LangItem::FnOnce,
-        "fn_mut" => LangItem::FnMut,
-        "fn" => LangItem::Fn,
-        "fn_once_output" => LangItem::FnOnceOutput,
-        "tuple_trait" => LangItem::Tuple,
-        "unsize" => LangItem::Unsize,
-        "coerce_unsized" => LangItem::CoerceUnsized,
-        "dispatch_from_dyn" => LangItem::DispatchFromDyn,
-        "fn_ptr_trait" => LangItem::FnPtrTrait,
-        "pointee_trait" => LangItem::Pointee,
-        "metadata_type" => LangItem::Metadata,
-        "dyn_metadata" => LangItem::DynMetadata,
-        "discriminant_kind" => LangItem::DiscriminantKind,
-        "discriminant_type" => LangItem::Discriminant,
-        "phantom_data" => LangItem::PhantomData,
-        "owned_box" => LangItem::OwnedBox,
-        "CStr" => LangItem::CStr,
-        "manually_drop" => LangItem::ManuallyDrop,
-        "future_trait" => LangItem::Future,
-        "into_future" => LangItem::IntoFutureIntoFuture,
-        "future_output" => LangItem::FutureOutput,
-        "from" => LangItem::From,
-        _ => return None,
     })
 }
 
@@ -1991,4 +2003,5 @@ pub const CORE_LANG_PATHS: &[(LangItem, &[&str])] = &[
     (LangItem::From, &["convert", "From"]),
     (LangItem::Eq, &["cmp", "Eq"]),
     (LangItem::Hash, &["hash", "Hash"]),
+    (LangItem::MemForget, &["mem", "forget"]),
 ];

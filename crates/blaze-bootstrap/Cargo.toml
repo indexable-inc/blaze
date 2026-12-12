@@ -26,6 +26,8 @@ blaze-code.workspace = true
 blaze-consteval.workspace = true
 # Native AArch64 and x86-64 machine-code emission (`emit_opt_record_with_profile`), without `blaze-sfi-verify`.
 blaze-emit = { path = "../blaze-emit", default-features = false }
+# Same expander and feature set used by blaze-scope and blaze-zir.
+blaze-expand = { path = "../blaze-expand", default-features = false }
 # Sans-IO standalone Mach-O arm64 / ELF64 arm64 & x86-64 linker and structural checker, without `blaze-native`.
 blaze-export = { path = "../blaze-export", default-features = false }
 # O(1) SwissTable maps in explicit caller allocators (without `shared` / `blaze-reclaim`).
@@ -64,6 +66,8 @@ blaze-unit-graph.workspace = true
 blaze-zir.workspace = true
 # Rust and Blaze edition definitions.
 edition.workspace = true
+# Literal decoding uses the same feature set as blaze-zir.
+parser = { path = "../parser", default-features = false }
 
 [lints]
 workspace = true

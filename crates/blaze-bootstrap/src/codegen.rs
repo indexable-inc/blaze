@@ -160,6 +160,25 @@ pub fn emit_and_link<'a>(
         })?;
         let mut record_bytes = AVec::new_in(alloc);
         encode(&sealed, &mut record_bytes);
+        // The standalone linker needs concrete `Location` fields. Resolve only after
+        // sealing has checked the offsets and proved no slot overlaps a relocation.
+        if !sealed.record().position_slots.is_empty() {
+            let mut placed = AVec::new_in(alloc);
+            let result = blaze_export::materialize_record_bytes(
+                record_bytes.as_slice(),
+                |item, site| program.source_position(item, site),
+                &mut placed,
+                alloc,
+            ).map_err(|err| {
+                BootstrapError::Record(fmt_msg(
+                    format_args!("caller positions in `{}`: {err:?}", compiled.display_name.as_str()),
+                    alloc,
+                ))
+            })?;
+            if let blaze_export::MaterializedRecord::Encoded = result {
+                record_bytes = placed;
+            }
+        }
         encoded_records.push(record_bytes);
         symbols.push(compiled.symbol);
         symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
