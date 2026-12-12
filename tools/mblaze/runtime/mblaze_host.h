@@ -126,11 +126,34 @@ static inline bool mb_host_absolute(MbStrSlice path) {
 #endif
 }
 
+#if MBLAZE_OS_WINDOWS
+static inline bool mb_host_literal_path(MbStrSlice path) {
+    return path.len >= 4u && path.ptr[0] == '\\' && path.ptr[1] == '\\' &&
+        (path.ptr[2] == '?' || path.ptr[2] == '.') && path.ptr[3] == '\\';
+}
+
+static inline int mb_host_path_cmp(MbStrSlice left, MbStrSlice right) {
+    bool left_literal = mb_host_literal_path(left);
+    bool right_literal = mb_host_literal_path(right);
+    size_t len = left.len < right.len ? left.len : right.len;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char a = (unsigned char)left.ptr[i];
+        unsigned char b = (unsigned char)right.ptr[i];
+        if (!left_literal && a == '\\') { a = '/'; }
+        if (!right_literal && b == '\\') { b = '/'; }
+        if (a != b) { return a < b ? -1 : 1; }
+    }
+    return (left.len > right.len) - (left.len < right.len);
+}
+#endif
+
 static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     if (base.len == 0u || mb_host_absolute(part)) { return mb_host_copy(part.ptr, part.len); }
     bool sep = base.ptr[base.len - 1u] != '/';
+    char separator = '/';
 #if MBLAZE_OS_WINDOWS
     sep = !mb_std_path_is_sep(base.ptr[base.len - 1u]);
+    if (mb_host_literal_path(base)) { separator = '\\'; }
 #endif
     if (base.len > SIZE_MAX - 2u || part.len > SIZE_MAX - 2u - base.len) {
         mblaze_panic("host path length overflow");
@@ -138,8 +161,16 @@ static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     size_t len = base.len + (sep ? 1u : 0u) + part.len;
     char *text = (char *)mb_host_storage(len + 1u, 1u);
     memcpy(text, base.ptr, base.len);
-    if (sep) { text[base.len] = '/'; }
+    if (sep) { text[base.len] = separator; }
     if (part.len != 0u) { memcpy(text + len - part.len, part.ptr, part.len); }
+#if MBLAZE_OS_WINDOWS
+    /* Manifest-relative paths use forward slashes even under a verbatim base. */
+    if (separator == '\\') {
+        for (size_t i = len - part.len; i < len; ++i) {
+            if (text[i] == '/') { text[i] = '\\'; }
+        }
+    }
+#endif
     return (MbStrSlice){text, len};
 }
 

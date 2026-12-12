@@ -4970,6 +4970,16 @@ static void emit_cmp_element(MbEmitter *em, const MbElementImpl *impls, const Mb
             return;
         }
     }
+#if defined(_WIN32)
+    const char *path_field = NULL;
+    if (mb_str_eq_cstr(ty->name, "__mb_host__path__PathBuf")) { path_field = ".path.text"; }
+    if (mb_str_eq_cstr(ty->name, "__mb_host__path__Path")) { path_field = ".text"; }
+    if (path_field != NULL) {
+        emit_cmp_call(em, "mb_host_path_cmp", cmp_suffix(em, a, path_field),
+                      cmp_suffix(em, b, path_field), result);
+        return;
+    }
+#endif
     if (is_str_slice(ty)) {
         emit_cmp_call(em, "mb_str_slice_cmp", a, b, result);
     } else if (is_mb_string(ty)) {
