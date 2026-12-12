@@ -109,7 +109,7 @@ pub(crate) const MOST_AREA: u32 = 1 << 20;
 
 impl<A: Allocator> Pass<'_, '_, A> {
     /// The bits of the cell value a scalar of `ty` holds: its integer width or its float's.
-    fn cell_bits(&self, ty: Ty) -> Option<u32> {
+    pub(super) fn cell_bits(&self, ty: Ty) -> Option<u32> {
         match FloatWidth::of(ty) {
             Some(FloatWidth::Half) => Some(16),
             Some(FloatWidth::Single) => Some(32),
@@ -120,7 +120,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// An entry parameter of `ty` stacked at `slot` (the caller's area, `x29 + 16` up) to
+    /// An entry parameter of `ty` stacked at `slot` (the caller's area, from entry SP) to
     /// `inst`'s cell, zero-extended from its width (the cell invariant: a Linux slot's bits above
     /// the value are unspecified).
     pub(super) fn stacked_in(&mut self, inst: usize, ty: Ty, slot: Stacked) -> Result<(), EmitError> {

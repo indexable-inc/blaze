@@ -158,16 +158,15 @@
 //!   `atomic_rmw` (every kind), `cmpxchg`, `fence`, `data_addr` (own data, its relocations as
 //!   [`Reloc`]s; a static through a literal word placement fills, also a [`Reloc`]),
 //!   `func_addr`, `tls_addr`;
-//! - calls: `call` and `call_indirect` (C convention, at most 8 integer arguments past an
-//!   `sret`, `byval` copies, at most two integer returns; a C-variadic callee's variable
-//!   arguments in 8-byte stack slots on Apple and in the registers then stack slots on Linux:
-//!   pass/variadic.rs);
+//! - calls: `call` and `call_indirect` (C convention, `sret`, `byval` copies, up to two integer
+//!   returns). Variable arguments go on the stack on Apple, in registers then stack slots
+//!   on Linux, and in integer registers then stack slots on Windows ARM64 (pass/variadic.rs).
 //! - ends: `jump`, `br`, `switch`, `return`, `trap`, `unreachable`.
 //!
 //! Promise and hint flags are dropped (they only allow UB or say nothing); `volatile` on a
 //! load, store or atomic is honoured (each is one access of its width), atomic orderings as
 //! above. Refused by name: floats, vectors, `i128`, compounds other than integer pairs,
-//! (arguments past `x7`/`v7` go on the stack, both ways: pass/stack.rs), a C-variadic definition, a
+//! (arguments past `x7`/`v7` go on the stack, both ways: pass/stack.rs), a
 //! variable argument narrower than 32 bits, an `f32`, an `i128` or a compound, more than 510
 //! stacked or stacked under an `invoke`, more than two returns, a `volatile` bulk
 //! operation, `uninit`, `invoke` and unwinding, tail calls, `asm!` with `label` operands

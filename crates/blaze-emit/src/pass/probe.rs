@@ -12,11 +12,12 @@
 //!
 //! # How far `sp` drops
 //!
-//! The prologue's `stp fp, lr, [sp, #-16]!` writes at `entry - 16`; the two words at
+//! The prologue saves FP and LR at `entry - 16` (or `entry - 80` for Windows variadics).
+//! The two words at
 //! `frame_at` then take `F` (the frame) off `sp`; a function whose slots ask more than 16 bytes
 //! of alignment (`most_align`) then rounds `sp` down, which drops it by up to `most_align - 16`
 //! more (`entry` and `F` are multiples of 16). So the drop below the `stp`'s write is at most
-//! `D = F + (most_align - 16)`, and a function with `16 + D <= PROBE_STEP` pays nothing: its two
+//! `D = F + (most_align - 16)`, and a function with `entry_sp + D <= PROBE_STEP` pays nothing: its two
 //! `sub`s stay, no word is added anywhere. (The first version counted `F` alone: a 4080-byte
 //! frame with a 1 KiB-aligned slot then dropped up to 5088 bytes untouched.)
 //!

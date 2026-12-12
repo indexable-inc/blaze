@@ -15,14 +15,15 @@
 //!   an 8-byte-aligned slot from `sp + 0` up, floats included; no register carries one. (The
 //!   named arguments are placed as the generic standard says.)
 //!
-//! (The quotes are as the first writer took them from the two documents; this redo had no
-//! network to fetch them again.)
+//! - Windows ARM64 ("Overview of ARM64 ABI conventions", "Addendum: Variadic functions"):
+//!   named and unnamed floating-point arguments share the integer register sequence with
+//!   integer arguments. The first 64 bytes arrive in x0..x7, the rest on the stack.
 //!
 //! The order at the call (the record's call site is the fixed shape `adrp x16; ldr x16; blr
 //! x16` with nothing between: pass/sites.rs, `import_callee`; record_tests.rs checks it):
 //!
 //! 1. the named arguments into their registers (pass.rs, `call`);
-//! 2. [`Pass::place_varargs`]: the register-placed variable arguments (Linux) loaded, then, if
+//! 2. [`Pass::place_varargs`]: the register-placed variable arguments (Linux and Windows) loaded, then, if
 //!    any is stacked, `sub sp, sp, #area` (`area` the slots rounded up to 16: AAPCS64 keeps
 //!    `sp` 16-aligned at a public interface) and each slot stored through `x9` from its value's
 //!    cell, whose `sp` offset is `area` higher while the area is open;
@@ -53,15 +54,11 @@ use super::{EmitError, Loc, Pass, Regs, unsupported};
 use crate::Os;
 use crate::enc::{SP, Size, X9};
 
-/// Windows ARM64 switches even the named floating-point arguments of a variadic function
-/// to the integer calling convention. Neither the Apple nor the Linux layout applies.
+/// Only the Reference selector implements the Windows ARM64 variadic calling convention.
 pub(crate) const WINDOWS_VARIADIC: &str = "the Windows ARM64 C-variadic calling convention";
 
-/// Why a function whose OWN signature is variadic is not emitted (pass.rs, `emit`): a C-variadic
-/// definition in Rust (`unsafe extern "C" fn f(x: i32, mut args: ...)`, the unstable
-/// `c_variadic`) needs its `VaListImpl` laid out per platform (Apple: one pointer into the
-/// stacked slots; Linux: AAPCS64's register save areas and five-field `va_list`), which no
-/// rung builds yet. Calling a variadic function is built; defining one is refused by this name.
+/// The optimizing selector leaves variadic definitions to the Reference emitter, which
+/// constructs the platform's register save area and `va_list`.
 pub(crate) const VARIADIC_DEFINITION: &str =
     "a C-variadic definition (`...` in the function's own signature: its `va_list` and register save area are not built)";
 
@@ -155,11 +152,11 @@ fn mixed_call_area_rounds_once_after_the_last_slot() {
 }
 
 /// The place of the next variable argument, of type `ty`, on `os`: `regs` is the register walk
-/// after the named arguments (advanced on Linux), `slots` the slots taken so far (advanced when
+/// after the named arguments (advanced on Linux and Windows), `slots` the slots taken so far (advanced when
 /// this one is stacked). A pure function of its inputs: the emitter and the tests share it.
 pub(crate) fn place_of(os: Os, regs: &mut Regs, slots: &mut u32, ty: Ty) -> Result<VarLoc, VarRefusal> {
     var_class(ty)?;
-    if os == Os::Linux {
+    if os != Os::MacOs {
         match regs.next(ty) {
             Some(Loc::Pair(_)) => return Err(VarRefusal::Wide),
             Some(at) => return Ok(VarLoc::Reg(at)),
