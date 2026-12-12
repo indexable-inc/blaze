@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Execute the packaged compiler against a real std hello-world project.
 set -euo pipefail
+# Execute the packaged compiler against a real std hello-world project.
 bin=$1
 version=$(timeout -k 5 15 "$bin" --version)
 if [[ "$version" != "blaze $BLAZE_RELEASE "* ]]; then

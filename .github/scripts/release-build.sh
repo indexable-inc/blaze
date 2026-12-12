@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cut release inputs, build on the shared store, and package the selected targets.
 set -euo pipefail
+# Cut release inputs, build with the release compiler, and package the selected targets.
 export LC_ALL=C MACOSX_DEPLOYMENT_TARGET=13.0
 die() { echo "::error::$*" >&2; exit 1; }
 bounded() { local seconds=$1; shift; timeout -k 30 "$seconds" "$@"; }
@@ -8,7 +8,6 @@ bounded() { local seconds=$1; shift; timeout -k 30 "$seconds" "$@"; }
 shelf="$RUNNER_TEMP/toolchain-shelf"
 library="$RUNNER_TEMP/library"
 pinned=$(tr -d '[:space:]' < crates/blaze-toolchain/PINNED)
-remote=(--remote-cache https://pkg.ix.dev --stats)
 
 install_tools() {
   local packages=()
@@ -106,7 +105,7 @@ build_targets() {
     done
     args+=(--out-dir target/release)
   fi
-  bounded "$seconds" "$compiler" build --aot-experimental -p "$package" --bin "$bin" "${args[@]}" "${remote[@]}"
+  bounded "$seconds" "$compiler" build --aot-experimental -p "$package" --bin "$bin" "${args[@]}" --stats
 }
 
 verify_canary() {
@@ -123,9 +122,9 @@ verify_canary() {
 compress_gz() {
   local src=$1 dst=$2
   if command -v pigz >/dev/null 2>&1; then
-    bounded 300 bash -o pipefail -c 'pigz -9 -c "$1" > "$2"' -- "$src" "$dst"
+    bounded 300 bash -o pipefail -c 'pigz -n -9 -c "$1" > "$2"' -- "$src" "$dst"
   else
-    bounded 300 bash -o pipefail -c 'gzip -9 -c "$1" > "$2"' -- "$src" "$dst"
+    bounded 300 bash -o pipefail -c 'gzip -n -9 -c "$1" > "$2"' -- "$src" "$dst"
   fi
 }
 
@@ -166,7 +165,39 @@ use_native_compiler() {
   export BLAZE_CORES=all
 }
 
+unpack_release() {
+  local bin base want got sysroot stage="$RUNNER_TEMP/smoke-bin"
+  mkdir -p "$stage"
+  for bin in blaze blaze-launcher blaze-fact-shim; do
+    base="${bin}-${TAG}-${TARGET}"
+    (cd dist && sha256sum -c "${base}.gz.sha256")
+    gzip -dc "dist/${base}.gz" > "$stage/${bin}"
+    want=$(awk '{print $1}' "dist/${base}.sha256")
+    got=$(sha256sum "$stage/${bin}" | awk '{print $1}')
+    [[ "$got" == "$want" ]] || { echo "::error::SHA-256 mismatch for ${bin}" >&2; exit 1; }
+    chmod 755 "$stage/${bin}"
+  done
+  sysroot="sysroot-${TAG}-${TARGET}.bzex01"
+  (cd dist && sha256sum -c "${sysroot}.sha256")
+  timeout -k 10 120 "$stage/blaze" sysroot fetch --file "dist/${sysroot}" --target "$TARGET"
+}
+
+build_wasm() {
+  local target=wasm32-unknown-unknown runtime="$RUNNER_TEMP/blaze-site.wasm"
+  local compiler="$RUNNER_TEMP/smoke-bin/blaze" sysroot="sysroot-$TAG-$target.bzex01"
+  "$compiler" build --target "$target" -p blaze-site-wasm -o "$runtime"
+  bash .github/scripts/verify-site-wasm.sh "$runtime"
+  package_single_bin "$runtime" "blaze-$TAG-$target"
+  # The CLI verifies the BZEX01 directory, embedded BZWC01 segments, pin and target.
+  "$compiler" sysroot pack --target "$target" --out "dist/$sysroot"
+  (cd dist && sha256sum "$sysroot" > "$sysroot.sha256")
+  "$compiler" sysroot fetch --target "$target" --file "dist/$sysroot" \
+    --sha256 "$(awk '{print $1}' "dist/$sysroot.sha256")"
+}
+
 case "$1" in
+  unpack) unpack_release ;;
+  wasm) build_wasm ;;
   prepare)
     install_tools
     prepare_inputs
@@ -185,7 +216,9 @@ case "$1" in
     cli_targets=("${targets_arr[@]}")
     if [[ "$bootstrap_version" == "blaze 0.20261205.0 ("* ]]; then
       # The installed bootstrap needs a worker cap until the streaming compiler is available.
-      export BLAZE_CORES=16
+      BLAZE_CORES=$(nproc)
+      if (( BLAZE_CORES > 16 )); then BLAZE_CORES=16; fi
+      export BLAZE_CORES
       bounded 600 "$compiler" warm-toolchain --target aarch64-unknown-linux-gnu --stats
       build_targets 12000 blaze-cli blaze aarch64-unknown-linux-gnu
       use_native_compiler
@@ -239,5 +272,5 @@ case "$1" in
     (( archive_failed == 0 )) || die "release target archiving failed"
     mv "$library"/library-*.tar.xz dist/
     ;;
-  *) die "expected prepare or build" ;;
+  *) die "expected prepare, build, unpack or wasm" ;;
 esac
