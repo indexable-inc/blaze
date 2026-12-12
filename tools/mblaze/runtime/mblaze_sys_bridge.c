@@ -1771,6 +1771,26 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
  * 4. Clocks, entropy, process & telemetry (blaze-sys / meter / trace / spawn)
  * ------------------------------------------------------------------------- */
 
+#if MB_SYS_OS_WINDOWS
+uint32_t mb_sys_qpc_sample(int64_t *ticks_out, int64_t *frequency_out) {
+    LARGE_INTEGER ticks;
+    LARGE_INTEGER frequency;
+    if (ticks_out == NULL || frequency_out == NULL) {
+        return (uint32_t)ERROR_INVALID_PARAMETER;
+    }
+    if (!QueryPerformanceCounter(&ticks) || !QueryPerformanceFrequency(&frequency)) {
+        DWORD error = GetLastError();
+        return (uint32_t)(error != ERROR_SUCCESS ? error : ERROR_INVALID_FUNCTION);
+    }
+    if (ticks.QuadPart < 0 || frequency.QuadPart <= 0) {
+        return (uint32_t)ERROR_INVALID_FUNCTION;
+    }
+    *ticks_out = (int64_t)ticks.QuadPart;
+    *frequency_out = (int64_t)frequency.QuadPart;
+    return (uint32_t)ERROR_SUCCESS;
+}
+#endif
+
 uint64_t mb_sys_mono_ns(void) {
 #if MB_SYS_OS_POSIX
     {
@@ -1917,6 +1937,19 @@ static bool mb_sys_fill_urandom(uint8_t *dst, size_t len, MbSysErr *err_out) {
         done += n;
     }
     return mb_sys_close(fd, err_out);
+}
+#endif
+
+#if MB_SYS_OS_WINDOWS
+/* Preserve the OS draw even when the bootstrap's own entropy is deterministic. */
+int32_t mb_sys_process_prng(uint8_t *buf, size_t len) {
+    typedef BOOL (WINAPI *ProcessPrngFn)(PBYTE, SIZE_T);
+    HMODULE library = LoadLibraryExW(L"bcryptprimitives.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (library == NULL) { return 0; }
+    ProcessPrngFn draw = (ProcessPrngFn)(void (*)(void))GetProcAddress(library, "ProcessPrng");
+    BOOL result = draw == NULL ? FALSE : draw(buf, len);
+    (void)FreeLibrary(library);
+    return result != FALSE ? 1 : 0;
 }
 #endif
 

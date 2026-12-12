@@ -73,6 +73,8 @@
 #define BOOTSTRAP_MAX_CRATES 256u
 #define BOOTSTRAP_MAX_EXTRA_FLAGS 16u
 #define BOOTSTRAP_WIN32_CMDLINE_CAP 65536u
+/* The deepest Stage 1 crates need more than the default PE stack reserve. */
+#define BOOTSTRAP_WINDOWS_STACK_RESERVE "67108864"
 
 /* =========================================================================
  * Built-in FIPS 180-4 SHA-256 (pure ISO C99, zero external dependencies)
@@ -1161,6 +1163,9 @@ typedef struct CompilerInfo {
     char version_line[1024];
     CompilerFamily family;
     bool available;
+#ifdef _WIN32
+    bool clang_msvc_target;
+#endif
 } CompilerInfo;
 
 static const char *compiler_family_name(CompilerFamily fam) {
@@ -1253,6 +1258,9 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     out->available = true;
     if (contains_ci(out->version_line, "clang")) {
         out->family = CC_FAMILY_CLANG;
+#ifdef _WIN32
+        out->clang_msvc_target = contains_ci(cap, "windows-msvc");
+#endif
     } else if (contains_ci(out->version_line, "tinycc") || contains_ci(out->version_line, "tcc")) {
         out->family = CC_FAMILY_TCC;
     } else if (contains_ci(out->version_line, "gcc") ||
@@ -1573,6 +1581,11 @@ static bool cc_compile_logged(
         }
         for (i = 0u; i < source_count; i += 1u) {
             argv[argc++] = sources[i];
+        }
+        if (!compile_only) {
+            if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "/link";
+            argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
         }
         argv[argc] = NULL;
     } else {

@@ -151,6 +151,27 @@ static inline bool mb_host_absolute(MbStrSlice path) {
 #endif
 }
 
+#if MBLAZE_OS_WINDOWS
+static inline bool mb_host_literal_path(MbStrSlice path) {
+    return path.len >= 4u && path.ptr[0] == '\\' && path.ptr[1] == '\\' &&
+        (path.ptr[2] == '?' || path.ptr[2] == '.') && path.ptr[3] == '\\';
+}
+
+static inline int mb_host_path_cmp(MbStrSlice left, MbStrSlice right) {
+    bool left_literal = mb_host_literal_path(left);
+    bool right_literal = mb_host_literal_path(right);
+    size_t len = left.len < right.len ? left.len : right.len;
+    for (size_t i = 0u; i < len; ++i) {
+        unsigned char a = (unsigned char)left.ptr[i];
+        unsigned char b = (unsigned char)right.ptr[i];
+        if (!left_literal && a == '\\') { a = '/'; }
+        if (!right_literal && b == '\\') { b = '/'; }
+        if (a != b) { return a < b ? -1 : 1; }
+    }
+    return (left.len > right.len) - (left.len < right.len);
+}
+#endif
+
 static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     if (base.len == 0u || mb_host_absolute(part)) { return mb_host_copy(part.ptr, part.len); }
 #if MBLAZE_OS_WINDOWS

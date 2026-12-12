@@ -152,12 +152,19 @@ void mb_sys_dir_list_free(MbSysDirList *list);
  * ------------------------------------------------------------------------- */
 
 uint64_t mb_sys_mono_ns(void);
+#if defined(_WIN32)
+/* A Win32 error code, or zero with nonnegative ticks and positive frequency. */
+uint32_t mb_sys_qpc_sample(int64_t *ticks_out, int64_t *frequency_out);
+#endif
 uint64_t mb_sys_wall_ns(void);
 bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out);
 
 void mb_sys_entropy_set_deterministic(bool enabled, uint64_t seed);
 bool mb_sys_entropy_is_deterministic(void);
 bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out);
+#if defined(_WIN32)
+int32_t mb_sys_process_prng(uint8_t *buf, size_t len);
+#endif
 
 uint32_t mb_sys_getpid(void);
 uint32_t mb_sys_cpu_count(void);

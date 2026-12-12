@@ -620,4 +620,9 @@ static inline void mb_sys_abort(void) {
     abort();
 }
 
+#if defined(_WIN32)
+/* Windows thread and performance-counter calls live in the linked bridge. */
+#include "mblaze_sys_bridge.h"
+#endif
+
 #endif /* MBLAZE_SYS_PAL_H */

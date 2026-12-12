@@ -1,5 +1,7 @@
 /* Native checks for the Stage-1 objects selected by bootstrap.c.
  * The guarded declarations mirror the mblaze C99 ABI of the selected crates.
+ * Match the emitter's empty PhantomData structs so they take no space in
+ * containing records or affect how the platform passes those records.
  */
 #include "mblaze_core.h"
 #include "mblaze_rt.h"
@@ -618,17 +620,15 @@ static void run_int(void) {
 #endif
 
 #if MB_HAVE_blaze_fixed
-typedef struct PhantomData__fnptr_ref_unit_ret_ref_unit {
-    uint8_t _empty;
-} PhantomData__fnptr_ref_unit_ret_ref_unit;
+__extension__ typedef struct PhantomData__fnptr_ref_unit {} PhantomData__fnptr_ref_unit;
 typedef struct brand__Brand {
-    PhantomData__fnptr_ref_unit_ret_ref_unit _0;
+    PhantomData__fnptr_ref_unit _0;
 } brand__Brand;
 brand__Brand blaze_fixed__brand__Brand__of_arena_borrow(void);
 
 static void run_fixed(void) {
     brand__Brand brand = blaze_fixed__brand__Brand__of_arena_borrow();
-    CHECK(brand._0._empty == 0u);
+    CHECK(sizeof(brand) == 0u);
 }
 #endif
 
@@ -660,6 +660,9 @@ typedef struct SpinWait {
 } SpinWait;
 SpinWait blaze_spin__SpinWait__new(void);
 bool blaze_spin__SpinWait__spin(SpinWait *self);
+#if defined(_WIN32)
+void blaze_spin__mb_fn_busy(MbDuration duration);
+#endif
 
 static void run_spin(void) {
     SpinWait spin = blaze_spin__SpinWait__new();
@@ -667,6 +670,20 @@ static void run_spin(void) {
         CHECK(blaze_spin__SpinWait__spin(&spin) && spin.round == round);
     }
     CHECK(!blaze_spin__SpinWait__spin(&spin) && spin.round == 16u);
+#if defined(_WIN32)
+    int64_t ticks;
+    int64_t frequency;
+    uint32_t error = mb_sys_qpc_sample(&ticks, &frequency);
+    CHECK(error == 0u);
+    if (error == 0u) {
+        CHECK(ticks >= 0 && frequency > 0);
+        const uint64_t delay = UINT64_C(1000000);
+        uint64_t start = mb_sys_mono_ns();
+        blaze_spin__mb_fn_busy(MbDuration__from_nanos(delay));
+        uint64_t end = mb_sys_mono_ns();
+        CHECK(end >= start && end - start >= delay);
+    }
+#endif
 }
 #endif
 

@@ -583,7 +583,12 @@ static bool is_c99_reserved_ident(MbStr s) {
         /* Synthesized enum members must not collide with source names. */
         "tag", "mb_discriminant",
         /* SDK headers also define these identifiers as macros. */
-        "errno", "sa_sigaction", "s6_addr"
+        "errno", "sa_sigaction", "s6_addr",
+#if defined(_WIN32)
+        "far", "near",
+        /* Generated aggregates also call these CRT functions. */
+        "memcpy", "memset",
+#endif
     };
     size_t i;
     for (i = 0u; i < sizeof(KWS) / sizeof(KWS[0]); i += 1u) {
@@ -5943,6 +5948,16 @@ static void emit_cmp_element(MbEmitter *em, const MbElementImpl *impls, const Mb
             return;
         }
     }
+#if defined(_WIN32)
+    const char *path_field = NULL;
+    if (mb_str_eq_cstr(ty->name, "__mb_host__path__PathBuf")) { path_field = ".path.text"; }
+    if (mb_str_eq_cstr(ty->name, "__mb_host__path__Path")) { path_field = ".text"; }
+    if (path_field != NULL) {
+        emit_cmp_call(em, "mb_host_path_cmp", cmp_suffix(em, a, path_field),
+                      cmp_suffix(em, b, path_field), result);
+        return;
+    }
+#endif
     if (is_str_slice(ty)) {
         emit_cmp_call(em, "mb_str_slice_cmp", a, b, result);
     } else if (is_mb_string(ty)) {
@@ -25269,6 +25284,10 @@ bool mb_emit_c99_shards(
             } else if (mb_str_eq_cstr(en, "getentropy")) {
                 /* Strict C99 feature settings may hide the libc prototype. */
                 mb_strbuf_push_cstr(out_c, "extern int getentropy(void *buf, size_t len);\n");
+            } else if (mb_str_eq_cstr(en, "ProcessPrng")) {
+                /* The Windows SDK does not declare this raw DLL import. */
+                mb_strbuf_push_cstr(out_c, "extern int32_t mb_sys_process_prng(uint8_t *buf, size_t len);\n"
+                                         "#define ProcessPrng mb_sys_process_prng\n");
             }
             continue;
         }

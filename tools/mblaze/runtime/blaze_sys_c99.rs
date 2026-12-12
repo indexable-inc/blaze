@@ -5,10 +5,54 @@
 //! `sched_yield`, `uname`, `abort`) so `blaze-spin`, `blaze-mem`, `blaze-ids`,
 //! `blaze-format-core`, `parser`, and all downstream `blaze-bootstrap` crates compile
 //! cleanly to strict ISO C99 with zero inline assembly and zero `libc` crate dependency.
+//! The Windows thread yield and performance counter use `mblaze_sys_bridge.c`.
 
 #![no_std]
 
 use core::fmt;
+
+#[cfg(windows)]
+pub mod windows {
+    pub mod threading {
+        extern "C" {
+            fn mb_sys_thread_yield();
+        }
+
+        pub fn switch_to_thread() {
+            // SAFETY: the bridge yields this thread without accessing Rust memory.
+            unsafe { mb_sys_thread_yield() };
+        }
+    }
+
+    pub mod system {
+        use core::fmt;
+
+        extern "C" {
+            fn mb_sys_qpc_sample(ticks: *mut i64, frequency: *mut i64) -> u32;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub struct WinError(pub u32);
+
+        impl fmt::Display for WinError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "Win32 error {}", self.0)
+            }
+        }
+
+        pub fn monotonic_nanos() -> Result<u64, WinError> {
+            let mut ticks = 0i64;
+            let mut frequency = 0i64;
+            // SAFETY: both arguments point to live writable i64 values.
+            let error = unsafe { mb_sys_qpc_sample(&mut ticks, &mut frequency) };
+            if error != 0 {
+                return Err(WinError(error));
+            }
+            // The bridge guarantees nonnegative ticks and a positive frequency.
+            Ok(((ticks as u128 * 1_000_000_000u128) / frequency as u128) as u64)
+        }
+    }
+}
 
 extern "C" {
     fn mb_sys_page_size() -> usize;
