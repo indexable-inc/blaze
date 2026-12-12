@@ -164,6 +164,9 @@ bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out);
 void mb_sys_entropy_set_deterministic(bool enabled, uint64_t seed);
 bool mb_sys_entropy_is_deterministic(void);
 bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out);
+#if defined(_WIN32)
+int32_t mb_sys_process_prng(uint8_t *buf, size_t len);
+#endif
 
 uint32_t mb_sys_getpid(void);
 uint32_t mb_sys_cpu_count(void);

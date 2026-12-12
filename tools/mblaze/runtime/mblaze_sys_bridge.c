@@ -1926,6 +1926,19 @@ static bool mb_sys_fill_urandom(uint8_t *dst, size_t len, MbSysErr *err_out) {
 }
 #endif
 
+#if MB_SYS_OS_WINDOWS
+/* Preserve the OS draw even when the bootstrap's own entropy is deterministic. */
+int32_t mb_sys_process_prng(uint8_t *buf, size_t len) {
+    typedef BOOL (WINAPI *ProcessPrngFn)(PBYTE, SIZE_T);
+    HMODULE library = LoadLibraryExW(L"bcryptprimitives.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (library == NULL) { return 0; }
+    ProcessPrngFn draw = (ProcessPrngFn)(void (*)(void))GetProcAddress(library, "ProcessPrng");
+    BOOL result = draw == NULL ? FALSE : draw(buf, len);
+    (void)FreeLibrary(library);
+    return result != FALSE ? 1 : 0;
+}
+#endif
+
 bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out) {
     uint8_t *dst = (uint8_t *)buf;
 

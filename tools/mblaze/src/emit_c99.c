@@ -24788,6 +24788,10 @@ bool mb_emit_c99(
             } else if (mb_str_eq_cstr(en, "getentropy")) {
                 /* Strict C99 feature settings may hide the libc prototype. */
                 mb_strbuf_push_cstr(out_c, "extern int getentropy(void *buf, size_t len);\n");
+            } else if (mb_str_eq_cstr(en, "ProcessPrng")) {
+                /* The Windows SDK does not declare this raw DLL import. */
+                mb_strbuf_push_cstr(out_c, "extern int32_t mb_sys_process_prng(uint8_t *buf, size_t len);\n"
+                                         "#define ProcessPrng mb_sys_process_prng\n");
             }
             continue;
         }
