@@ -130,6 +130,7 @@ files.each do |path|
     id = "#{File.basename(path)}/#{name}"
     x64 = %w[bootstrap-from-scratch.yaml/bootstrap mblaze-bootstrap.yaml/ddc-bootstrap release.yaml/smoke-x86_64]
     runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
+    runner = "windows-11-arm" if id == "release.yaml/windows-arm64-bootstrap"
     check(job["runs-on"] == runner, "#{name}: expected #{runner}")
     minutes = job["timeout-minutes"]
     check(minutes.is_a?(Integer) && minutes.between?(1,360), "#{name}: invalid timeout")
