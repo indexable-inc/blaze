@@ -1302,6 +1302,57 @@ static bool cc_compile(
                           sources, source_count, out_path);
 }
 
+static bool cc_link_objects(
+    const CompilerInfo *cc,
+    const char *const *extra_flags,
+    size_t extra_flag_count,
+    const char *const *objects,
+    size_t object_count,
+    const char *out_path,
+    const char *log_path
+) {
+#ifdef _WIN32
+    if (cc->family == CC_FAMILY_MSVC) {
+        const char *argv[BOOTSTRAP_MAX_ARGV];
+        char linker[BOOTSTRAP_PATH_CAP];
+        char out_arg[BOOTSTRAP_PATH_CAP + 6u];
+        size_t argc = 0u;
+        size_t prefix_len = 0u;
+        size_t i;
+        int rc = -1;
+        int n;
+
+        /* cl.exe /TC treats the bootstrap's .o files as C sources. Use the
+         * matching MSVC linker directly for objects; their CRT directives still apply. */
+        for (i = 0u; cc->bin[i] != '\0'; i += 1u) {
+            if (cc->bin[i] == '/' || cc->bin[i] == '\\') { prefix_len = i + 1u; }
+        }
+        n = snprintf(linker, sizeof(linker), "%.*slink.exe", (int)prefix_len, cc->bin);
+        if (n < 0 || (size_t)n >= sizeof(linker)) { return false; }
+        n = snprintf(out_arg, sizeof(out_arg), "/OUT:%s", out_path);
+        if (n < 0 || (size_t)n >= sizeof(out_arg) || object_count > BOOTSTRAP_MAX_ARGV - 5u) {
+            return false;
+        }
+        argv[argc++] = linker;
+        argv[argc++] = "/NOLOGO";
+        argv[argc++] = out_arg;
+        argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
+        for (i = 0u; i < object_count; i += 1u) { argv[argc++] = objects[i]; }
+        argv[argc] = NULL;
+        if (!os_spawn_capture(argv, false, NULL, 0u, NULL, &rc, false, log_path)) {
+            if (log_path == NULL) {
+                (void)fprintf(stderr, "error[link]: MSVC linker '%s' failed (exit %d) building '%s'\n",
+                              linker, rc, out_path);
+            }
+            return false;
+        }
+        return true;
+    }
+#endif
+    return cc_compile_logged(cc, "-O2", false, NULL, extra_flags, extra_flag_count,
+                             objects, object_count, out_path, log_path);
+}
+
 /* =========================================================================
  * Bootstrap Configuration & Stage-0 Source Resolution
  * ========================================================================= */
@@ -2985,8 +3036,7 @@ static bool run_stage1(
             link_flags[lfc++] = "-fsanitize=address,undefined";
             link_flags[lfc++] = "-fno-sanitize-recover=all";
         }
-        if (!cc_compile_ext(cc, "-O2", false, NULL, link_flags, lfc,
-                            link_objs, task_count, out_stage1_bin)) {
+        if (!cc_link_objects(cc, link_flags, lfc, link_objs, task_count, out_stage1_bin, NULL)) {
             goto cleanup;
         }
     }
@@ -3308,8 +3358,7 @@ static bool run_subset29_smoke(
             link_flags[lfc++] = "-fsanitize=address,undefined";
             link_flags[lfc++] = "-fno-sanitize-recover=all";
         }
-        if (!cc_compile_ext(cc, "-O2", false, NULL, link_flags, lfc,
-                            link_objs, task_count, live_bin)) {
+        if (!cc_link_objects(cc, link_flags, lfc, link_objs, task_count, live_bin, NULL)) {
             goto cleanup;
         }
     }
@@ -3636,8 +3685,8 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     start = os_mono_ms();
     {
         const char *flags[] = {"-fsanitize=address,undefined", "-fno-sanitize-recover=all"};
-        if (!cc_compile_logged(cc, "-O2", false, NULL, flags, cfg->sanitize ? 2u : 0u,
-                                objects, linked, binary, link_log)) {
+        if (!cc_link_objects(cc, flags, cfg->sanitize ? 2u : 0u,
+                             objects, linked, binary, link_log)) {
             (void)fprintf(stderr, "error[stage1-live]: link failed; see %s\n", link_log);
             goto cleanup;
         }
