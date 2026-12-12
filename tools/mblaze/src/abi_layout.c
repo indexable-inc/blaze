@@ -269,7 +269,6 @@ MbAbiTarget mb_abi_target_aarch64_darwin(void) {
     t.ptr_size = UINT64_C(8);
     t.ptr_align = UINT64_C(8);
     t.max_align = UINT64_C(16);
-    t.i128_align = UINT64_C(16);
     t.i64_align = UINT64_C(8);
     t.f64_align = UINT64_C(8);
     t.c_enum_min_size = UINT64_C(4);
@@ -282,7 +281,6 @@ MbAbiTarget mb_abi_target_x86_64_linux(void) {
     t.ptr_size = UINT64_C(8);
     t.ptr_align = UINT64_C(8);
     t.max_align = UINT64_C(16);
-    t.i128_align = UINT64_C(16);
     t.i64_align = UINT64_C(8);
     t.f64_align = UINT64_C(8);
     t.c_enum_min_size = UINT64_C(4);
@@ -295,7 +293,6 @@ MbAbiTarget mb_abi_target_x86_64_windows(void) {
     t.ptr_size = UINT64_C(8);
     t.ptr_align = UINT64_C(8);
     t.max_align = UINT64_C(16);
-    t.i128_align = UINT64_C(16);
     t.i64_align = UINT64_C(8);
     t.f64_align = UINT64_C(8);
     t.c_enum_min_size = UINT64_C(4);
@@ -308,7 +305,6 @@ MbAbiTarget mb_abi_target_wasm32(void) {
     t.ptr_size = UINT64_C(4);
     t.ptr_align = UINT64_C(4);
     t.max_align = UINT64_C(16);
-    t.i128_align = UINT64_C(16);
     t.i64_align = UINT64_C(8);
     t.f64_align = UINT64_C(8);
     t.c_enum_min_size = UINT64_C(4);
@@ -323,7 +319,6 @@ MbAbiTarget mb_abi_target_host(void) {
     t.ptr_size = (uint64_t)sizeof(void *);
     t.ptr_align = (uint64_t)sizeof(void *);
     t.max_align = UINT64_C(16);
-    t.i128_align = UINT64_C(16);
     t.i64_align = (uint64_t)sizeof(uint64_t);
     t.f64_align = (uint64_t)sizeof(double);
     t.c_enum_min_size = (uint64_t)sizeof(int);
@@ -476,7 +471,7 @@ bool mb_abi_ctx_init(MbAbiCtx *ctx, MbAbiTarget target) {
         return false;
     }
     if (!mb_is_pow2(target.ptr_align) || !mb_is_pow2(target.max_align) ||
-        !mb_is_pow2(target.i128_align) || !mb_is_pow2(target.i64_align) ||
+        !mb_is_pow2(target.i64_align) ||
         !mb_is_pow2(target.f64_align) || !mb_is_pow2(target.c_enum_min_size)) {
         return false;
     }
@@ -982,7 +977,7 @@ MbLayErr mb_layout_prim(const MbAbiTarget *target, MbAbiPrim prim,
     case MB_ABI_PRIM_I128:
     case MB_ABI_PRIM_U128:
         sz = UINT64_C(16);
-        al = mb_min_u64(target->i128_align, target->max_align);
+        al = mb_min_u64(target->i64_align, target->max_align);
         break;
     case MB_ABI_PRIM_ISIZE:
     case MB_ABI_PRIM_USIZE:
@@ -1020,7 +1015,7 @@ MbLayErr mb_layout_prim(const MbAbiTarget *target, MbAbiPrim prim,
     case MB_ABI_PRIM_NONZERO_I128:
     case MB_ABI_PRIM_NONZERO_U128:
         sz = UINT64_C(16);
-        al = mb_min_u64(target->i128_align, target->max_align);
+        al = mb_min_u64(target->i64_align, target->max_align);
         niche = mb_niche_u128_nonzero(UINT64_C(0));
         break;
     case MB_ABI_PRIM_NONZERO_ISIZE:

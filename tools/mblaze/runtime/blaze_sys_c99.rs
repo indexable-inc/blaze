@@ -668,8 +668,12 @@ pub mod macos {
         pub const CYCLES: usize = 36;
     }
 
+    #[cfg(target_os = "macos")]
     pub fn timebase() -> (u32, u32) {
-        (1, 1)
+        match super::macos_proc::mach_timebase() {
+            Ok(info) => (info.numer, info.denom),
+            Err(_) => panic!("mblaze: mach_timebase_info failed or returned an invalid ratio"),
+        }
     }
 
     pub fn thread_counts() -> Result<ThreadCounts, Errno> {
@@ -702,6 +706,9 @@ pub mod macos_proc {
         let rc = unsafe { mb_sys_mach_timebase(&mut numer as *mut u32, &mut denom as *mut u32) };
         if rc != 0 {
             return Err(Errno::from_raw(rc));
+        }
+        if numer == 0 || denom == 0 {
+            return Err(Errno::Inval);
         }
         Ok(Timebase { numer, denom })
     }

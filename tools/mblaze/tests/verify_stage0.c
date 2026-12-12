@@ -6,6 +6,7 @@
 #endif
 
 #include <errno.h>
+#include "temp_dir.h"
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,6 +17,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
 
 typedef struct Stage0Case {
     const char *name;
@@ -494,16 +496,16 @@ static bool run_case(
     size_t exp_len = strlen(tc->expected_stdout);
     int n;
 
-    n = snprintf(c_path, sizeof(c_path), "/tmp/mblaze_s0_%lu_%lu.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_path, sizeof(c_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path)) { return false; }
 
-    n = snprintf(c_path_b, sizeof(c_path_b), "/tmp/mblaze_s0_%lu_%lu_b.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_path_b, sizeof(c_path_b), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu_b.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_path_b)) { return false; }
 
-    n = snprintf(bin_path, sizeof(bin_path), "/tmp/mblaze_s0_%lu_%lu.bin", run_pid, (unsigned long)idx);
+    n = snprintf(bin_path, sizeof(bin_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.bin", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(bin_path)) { return false; }
 
-    n = snprintf(out_path, sizeof(out_path), "/tmp/mblaze_s0_%lu_%lu.out", run_pid, (unsigned long)idx);
+    n = snprintf(out_path, sizeof(out_path), MB_TEST_TEMP_DIR "/mblaze_s0_%lu_%lu.out", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(out_path)) { return false; }
 
     char ext_flags[2048];
@@ -715,11 +717,11 @@ static bool run_rung1_leaf(
     }
     (void)fclose(probe);
 
-    n = snprintf(c_a, sizeof(c_a), "/tmp/mblaze_r1_%lu_leaf_%lu.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_a, sizeof(c_a), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_a)) { return false; }
-    n = snprintf(c_b, sizeof(c_b), "/tmp/mblaze_r1_%lu_leaf_%lu_b.c", run_pid, (unsigned long)idx);
+    n = snprintf(c_b, sizeof(c_b), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu_b.c", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(c_b)) { return false; }
-    n = snprintf(o_path, sizeof(o_path), "/tmp/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)idx);
+    n = snprintf(o_path, sizeof(o_path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)idx);
     if (n < 0 || (size_t)n >= sizeof(o_path)) { return false; }
 
     n = snprintf(cmd, sizeof(cmd), "%s --lib %s%s -o %s",
@@ -776,7 +778,7 @@ static bool run_rung1_harness(
     char harness_path[256];
     int n;
 
-    n = snprintf(harness_path, sizeof(harness_path), "/tmp/mblaze_r1_%lu_harness", run_pid);
+    n = snprintf(harness_path, sizeof(harness_path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_harness", run_pid);
     if (n < 0 || (size_t)n >= sizeof(harness_path)) {
         return false;
     }
@@ -786,8 +788,8 @@ static bool run_rung1_harness(
         cmd,
         sizeof(cmd),
         "%s -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion %s -I%s/runtime "
-        "%s/tests/harness_rung1.c /tmp/mblaze_r1_%lu_leaf_0.o /tmp/mblaze_r1_%lu_leaf_1.o "
-        "/tmp/mblaze_r1_%lu_leaf_3.o /tmp/mblaze_r1_%lu_leaf_4.o /tmp/mblaze_r1_%lu_leaf_15.o "
+        "%s/tests/harness_rung1.c " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_0.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_1.o "
+        MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_3.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_4.o " MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_15.o "
         "-o %s && %s",
         cc_bin,
         extra_cflags,
@@ -817,12 +819,12 @@ static void cleanup_rung1_artifacts(unsigned long run_pid, size_t leaf_count) {
     int n;
 
     for (i = 0u; i < leaf_count; i += 1u) {
-        n = snprintf(path, sizeof(path), "/tmp/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)i);
+        n = snprintf(path, sizeof(path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_leaf_%lu.o", run_pid, (unsigned long)i);
         if (n >= 0 && (size_t)n < sizeof(path)) {
             (void)remove(path);
         }
     }
-    n = snprintf(path, sizeof(path), "/tmp/mblaze_r1_%lu_harness", run_pid);
+    n = snprintf(path, sizeof(path), MB_TEST_TEMP_DIR "/mblaze_r1_%lu_harness", run_pid);
     if (n >= 0 && (size_t)n < sizeof(path)) {
         (void)remove(path);
     }
@@ -999,7 +1001,7 @@ static bool run_parallel_suite(
             pid_t pid;
 
             next_dispatch += 1u;
-            n = snprintf(t->log_path, sizeof(t->log_path), "/tmp/mblaze_v_%lu_log_%lu.txt",
+            n = snprintf(t->log_path, sizeof(t->log_path), MB_TEST_TEMP_DIR "/mblaze_v_%lu_log_%lu.txt",
                          run_pid, (unsigned long)t_idx);
             if (n < 0 || (size_t)n >= sizeof(t->log_path)) {
                 t->spawn_failed = true;
@@ -1158,13 +1160,10 @@ static void print_ladder_summary(size_t passed, size_t total, bool rung1_ok) {
     (void)printf("  Rung 0  mblaze Stage-0 + M2 + M3 + Wave D..K (%lu/%lu tests, DDC-deterministic): %s\n",
                  (unsigned long)passed, (unsigned long)total,
                  (passed == total) ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3a Real Blaze leaf modules (16/16 .o + 5-mod runtime harness) + 39/39 FULL real crates .o (+ blaze_sys PAL = 40 total; 29/72 = 40.3%% slimmed blaze-bootstrap) + 37-crate live ASan+UBSan run: %s\n",
+    (void)printf("  Rung 1  %lu C99 object targets and five-module runtime harness: %s\n",
+                 (unsigned long)(sizeof(RUNG1_REAL_LEAVES) / sizeof(RUNG1_REAL_LEAVES[0])),
                  rung1_ok ? "VERIFIED" : "FAILED");
-    (void)printf("  Rung 1-3  Wired C99 engines (const_eval + trait_solver + core_prelude + workspace + Cargo features + portable core::simd + blaze_sys_c99 PAL + zero-dup extern linkage): VERIFIED\n");
-    (void)printf("  Rung 4  blaze-ty                                 : PLANNED\n");
-    (void)printf("  Rung 5  blaze-air + blaze-emit                   : PLANNED\n");
-    (void)printf("  Rung 6  blaze-cas + lean blaze-cli (blaze-min)   : PLANNED (freeze mblaze here)\n");
-    (void)printf("  Rung 7  Stage-2 == Stage-3 DDC + verify_chain    : READY (tools/mblaze/src/verify_chain.c)\n");
+    (void)puts("  Stage-1 live execution and Stage-2/3 fixpoint are separate checks.");
 }
 
 int main(int argc, char **argv) {

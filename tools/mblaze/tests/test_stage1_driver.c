@@ -6,9 +6,7 @@
 #include "../bootstrap.c"
 #undef main
 
-#include <dirent.h>
-
-static char test_root[] = "/tmp/mblaze-stage1-test-XXXXXX";
+static char test_root[] = MB_TEST_TEMP_DIR "/mblaze-stage1-test-XXXXXX";
 static bool test_root_owned = false;
 static unsigned long test_checks = 0ul;
 static char test_output[262144];
@@ -155,7 +153,7 @@ static const char *const TEST_MOCK_LINES[] = {
     "#else\n",
     " if(n==11 && same(v[1],\"build\") && same(v[2],\"-p\") && same(v[3],\"blaze-cli\") &&\n",
     " same(v[4],\"--bin\") && same(v[5],\"blaze\") && same(v[6],\"--aot-experimental\") &&\n",
-    " same(v[7],\"--workers\") && same(v[8],\"2\") && same(v[9],\"-o\")) return mark(\"stage3\\n\")!=0 ? 1 : copy(v[0],v[10]);\n",
+    " same(v[7],\"--workers\") && same(v[8],\"2\") && same(v[9],\"-o\")) return mark(\"stage3\\n\")!=0 ? 1 : copy(getenv(\"MB_STAGE1_TEST_MISMATCH\") ? \"Cargo.toml\" : v[0],v[10]);\n",
     "#endif\n",
     " (void)fprintf(stderr,\"mock: CLI contract mismatch (%d arguments)\\n\",n); return 64;\n}\n"
 };
@@ -187,26 +185,26 @@ static void test_receipt(const char *path, const uint8_t genesis[32], size_t cou
     TEST_CHECK(parsed == count);
     TEST_CHECK(sigs[0] == 0u && (count == 1u || sigs[1] == 0u));
     TEST_CHECK(memcmp(hops[0].compiler_hash, genesis, 32u) == 0);
-    TEST_CHECK(mb_verify_hop_chain_wire(wire, len, genesis, tip, &failed) == MB_HOP_OK);
+    TEST_CHECK(mb_verify_bootstrap_receipt(wire, len, genesis, tip, &failed) == MB_HOP_OK);
     memcpy(bad, wire, len);
     bad[MB_HOP_HEADER_LEN + 8u] ^= 1u;
-    TEST_CHECK(mb_verify_hop_chain_wire(bad, len, genesis, tip, &failed) ==
+    TEST_CHECK(mb_verify_bootstrap_receipt(bad, len, genesis, tip, &failed) ==
                MB_HOP_ERR_NONZERO_GENESIS_PREV_HASH);
     TEST_CHECK(failed == 0u);
     memcpy(wrong, genesis, sizeof(wrong));
     wrong[0] ^= 1u;
-    TEST_CHECK(mb_verify_hop_chain_wire(wire, len, wrong, tip, &failed) ==
+    TEST_CHECK(mb_verify_bootstrap_receipt(wire, len, wrong, tip, &failed) ==
                MB_HOP_ERR_GENESIS_COMPILER_MISMATCH);
     if (count == 2u) {
         /* An interior bit in hop 0 must invalidate hop 1's Merkle link. */
         memcpy(bad, wire, len);
         bad[MB_HOP_HEADER_LEN + 8u + 2u * MB_HOP_HASH_LEN] ^= 1u;
-        TEST_CHECK(mb_verify_hop_chain_wire(bad, len, genesis, tip, &failed) ==
+        TEST_CHECK(mb_verify_bootstrap_receipt(bad, len, genesis, tip, &failed) ==
                    MB_HOP_ERR_BROKEN_PREV_HOP_HASH);
         TEST_CHECK(failed == 1u);
         memcpy(bad, wire, len);
         bad[MB_HOP_HEADER_LEN + MB_HOP_BODY_LEN + MB_HOP_SIG_HEADER_LEN + 8u] ^= 1u;
-        TEST_CHECK(mb_verify_hop_chain_wire(bad, len, genesis, tip, &failed) ==
+        TEST_CHECK(mb_verify_bootstrap_receipt(bad, len, genesis, tip, &failed) ==
                    MB_HOP_ERR_BROKEN_PREV_HOP_HASH);
         TEST_CHECK(failed == 1u);
     }
@@ -246,16 +244,21 @@ int main(int argc, char **argv) {
     test_compile(cc, mock, stage2, "-DTEST_STAGE2");
     {
         const char *const args[] = { driver, "--stage1-live", "--sanitize", "--mblaze-bin",
-            argv[1], "--cc", cc, "--out-dir", live, NULL };
+            argv[1], "--cc", cc, "--jobs", "2", "--out-dir", live, NULL };
         TEST_CHECK(test_run(args) == 0);
     }
     TEST_CHECK(path_join2(receipt, sizeof(receipt), live, "stage1_live/bootstrap_chain.bzhc01"));
     test_receipt(receipt, genesis, 1u, hops);
-    test_tag(&hops[0], "mblaze-stage1-live");
+    test_tag(&hops[0], "live_harness");
+    TEST_CHECK(path_join2(path, sizeof(path), live, "stage1_live/stage1_live"));
+    TEST_CHECK(sha256_file(path, stage1_hash, NULL));
+    TEST_CHECK(memcmp(hops[0].output_seed_hash, stage1_hash, 32u) == 0);
+    TEST_CHECK(mb_is_all_zero_hash(hops[0].stage2_eq_3_hash));
+
     (void)puts("PASS [stage1-driver]: sanitized live execution, receipt, genesis and prev-hop rejection");
     {
         const char *const args[] = { driver, "--stage1-link", "--sanitize", "--mblaze-bin",
-            argv[1], "--cc", cc, "--out-dir", link, NULL };
+            argv[1], "--cc", cc, "--jobs", "2", "--out-dir", link, NULL };
         rc = test_run(args);
     }
     report = strstr(test_output, "blaze-bootstrap: ");
@@ -273,10 +276,16 @@ int main(int argc, char **argv) {
                      compiled, total);
     } else {
         TEST_CHECK(rc == 0);
+        TEST_CHECK(path_join2(receipt, sizeof(receipt), link, "bootstrap_chain.bzhc01"));
+        test_receipt(receipt, genesis, 1u, hops);
+        test_tag(&hops[0], "stage1_only");
+        TEST_CHECK(mb_is_all_zero_hash(hops[0].stage2_eq_3_hash));
+
         (void)printf("PASS [stage1-driver]: stage1-link complete (%lu / %lu crates compiled to .o)\n",
                      compiled, total);
     }
     TEST_CHECK(path_join2(manifest, sizeof(manifest), smoke, "stage2_smoke/hello_pkg/Cargo.toml"));
+    TEST_CHECK(unsetenv("MB_STAGE1_TEST_MISMATCH") == 0);
     TEST_CHECK(setenv("MB_STAGE1_TEST_MB", argv[1], 1) == 0);
     TEST_CHECK(setenv("MB_STAGE1_TEST_CC", cc, 1) == 0);
     TEST_CHECK(setenv("MB_STAGE1_TEST_RT", runtime, 1) == 0);
@@ -316,14 +325,28 @@ int main(int argc, char **argv) {
     TEST_CHECK(memcmp(stage2_hash, stage3_hash, 32u) == 0);
     TEST_CHECK(path_join2(receipt, sizeof(receipt), smoke, "bootstrap_chain.bzhc01"));
     test_receipt(receipt, genesis, 2u, hops);
-    test_tag(&hops[0], "stage1-override-smoke");
-    test_tag(&hops[1], "stage1-to-stage2eq3-fixpoint");
+    test_tag(&hops[0], "stage1_override");
+    test_tag(&hops[1], "stage2_eq_3_fixpoint");
     TEST_CHECK(memcmp(hops[0].output_seed_hash, stage1_hash, 32u) == 0);
     TEST_CHECK(memcmp(hops[1].compiler_hash, stage1_hash, 32u) == 0);
-    TEST_CHECK(memcmp(hops[0].stage2_eq_3_hash, stage2_hash, 32u) == 0);
+    TEST_CHECK(mb_is_all_zero_hash(hops[0].stage2_eq_3_hash));
+    TEST_CHECK(hash_blaze_cli_sources(argv[1], stage1_hash));
+    TEST_CHECK(memcmp(hops[1].source_tree_hash, stage1_hash, 32u) == 0);
+    TEST_CHECK(memcmp(hops[0].source_tree_hash, hops[1].source_tree_hash, 32u) != 0);
+
     TEST_CHECK(memcmp(hops[1].output_seed_hash, stage2_hash, 32u) == 0);
     TEST_CHECK(memcmp(hops[1].stage2_eq_3_hash, stage3_hash, 32u) == 0);
+    /* A failed fixpoint must also invalidate the previous successful receipt. */
+    TEST_CHECK(setenv("MB_STAGE1_TEST_MISMATCH", "1", 1) == 0);
+    {
+        const char *const args[] = { driver, "--stage2-smoke", "--stage1-bin", stage1,
+            "--mblaze-bin", argv[1], "--cc", cc, "--jobs", "2", "--sanitize", "--out-dir", smoke, NULL };
+        TEST_CHECK(test_run(args) == 1);
+        TEST_CHECK(strstr(test_output, "FATAL[fixpoint]") != NULL);
+        TEST_CHECK(!os_is_file(receipt));
+    }
     (void)puts("PASS [stage1-driver]: exact CLI contracts, transpiled hello, two-hop receipt and fixpoint tamper checks");
+
     test_cleanup();
     (void)printf("PASS [test_stage1_driver]: %lu checks\n", test_checks);
     return EXIT_SUCCESS;

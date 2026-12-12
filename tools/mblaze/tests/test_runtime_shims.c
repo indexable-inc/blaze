@@ -22,6 +22,7 @@
  */
 
 #include "mblaze_os_shim.h"
+#include "temp_dir.h"
 #ifdef TEST_COINCLUDE_RT
 #include "mblaze_rt.h"
 #endif
@@ -820,9 +821,9 @@ static void test_os_shims(int argc, const char *const *argv) {
 
     /* Directory tree creation & stat */
 #if MBLAZE_OS_POSIX
-    (void)snprintf(root, sizeof(root), "/tmp/mblaze_os_shim_test_%lu", (unsigned long)getpid());
+    (void)snprintf(root, sizeof(root), MB_TEST_TEMP_DIR "/mblaze_os_shim_test_%lu", (unsigned long)getpid());
 #else
-    (void)snprintf(root, sizeof(root), "/tmp/mblaze_os_shim_test");
+    (void)snprintf(root, sizeof(root), MB_TEST_TEMP_DIR "/mblaze_os_shim_test");
 #endif
     (void)snprintf(nested, sizeof(nested), "%s/src/nested", root);
     (void)snprintf(rs_path, sizeof(rs_path), "%s/main.rs", nested);

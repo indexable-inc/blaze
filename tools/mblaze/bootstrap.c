@@ -38,6 +38,7 @@
 #  include <direct.h>
 #  include <windows.h>
 #else
+#  include <dirent.h>
 #  include <fcntl.h>
 #  include <sys/stat.h>
 #  include <sys/types.h>
@@ -2311,7 +2312,7 @@ static bool strip_lib_suffix(const char *lib_path, char *out_dir, size_t out_cap
     return false;
 }
 
-static bool discover_stage1_crates(
+static bool discover_workspace_crates(
     const char *mblaze_bin,
     const char *ws_dir,
     Stage1Crate *out_crates,
@@ -2328,7 +2329,7 @@ static bool discover_stage1_crates(
 
     *out_count = 0u;
     if (buf == NULL) {
-        (void)fprintf(stderr, "error[stage1]: out of memory for graph capture\n");
+        (void)fprintf(stderr, "error[workspace]: out of memory for graph capture\n");
         return false;
     }
 
@@ -2339,13 +2340,13 @@ static bool discover_stage1_crates(
     argv_graph[4] = NULL;
 
     if (!os_spawn(argv_graph, false, buf, cap, &len, &rc)) {
-        (void)fprintf(stderr, "error[stage1]: '%s --workspace %s --print-graph' failed (exit %d)\n",
+        (void)fprintf(stderr, "error[workspace]: '%s --workspace %s --print-graph' failed (exit %d)\n",
                       mblaze_bin, ws_dir, rc);
         free(buf);
         return false;
     }
     if (len == cap - 1u) {
-        (void)fprintf(stderr, "error[stage1]: workspace graph exceeds capture limit\n");
+        (void)fprintf(stderr, "error[workspace]: workspace graph exceeds capture limit\n");
         free(buf);
         return false;
     }
@@ -2375,18 +2376,14 @@ static bool discover_stage1_crates(
         }
 
         colon = strchr(line, ':');
-        if (colon == NULL) {
-            continue;
-        }
+        if (colon == NULL) { goto invalid_row; }
         name_start = colon + 1;
         while (*name_start == ' ') {
             name_start += 1;
         }
         lparen = strchr(name_start, '(');
         rparen = (lparen != NULL) ? strrchr(lparen + 1, ')') : NULL;
-        if (lparen == NULL || rparen == NULL || rparen <= lparen + 1) {
-            continue;
-        }
+        if (lparen == NULL || rparen == NULL || rparen <= lparen + 1) { goto invalid_row; }
         name_end = lparen;
         while (name_end > name_start && name_end[-1] == ' ') {
             name_end -= 1;
@@ -2395,7 +2392,7 @@ static bool discover_stage1_crates(
         path_len = (size_t)(rparen - (lparen + 1));
         if (name_len == 0u || name_len >= sizeof(out_crates[0].name) ||
             path_len == 0u || path_len >= sizeof(out_crates[0].lib_path)) {
-            continue;
+            goto invalid_row;
         }
         if (path_len == 10u && memcmp(lparen + 1, "<bin-only>", 10u) == 0) {
             continue;
@@ -2403,12 +2400,12 @@ static bool discover_stage1_crates(
         if (strspn(name_start, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
                 != name_len ||
             strspn(name_start, "0123456789") != 0u) {
-            (void)fprintf(stderr, "error[stage1]: invalid crate name on graph row '%s'\n", line);
+            (void)fprintf(stderr, "error[workspace]: invalid crate name on graph row '%s'\n", line);
             free(buf);
             return false;
         }
         if (count >= max_crates) {
-            (void)fprintf(stderr, "error[stage1]: workspace crate count exceeds %lu\n",
+            (void)fprintf(stderr, "error[workspace]: workspace crate count exceeds %lu\n",
                           (unsigned long)max_crates);
             free(buf);
             return false;
@@ -2426,11 +2423,17 @@ static bool discover_stage1_crates(
                            "%s", out_crates[count].lib_path);
         }
         count += 1u;
+        continue;
+
+invalid_row:
+        (void)fprintf(stderr, "error[workspace]: malformed graph row: %s\n", line);
+        free(buf);
+        return false;
     }
 
     free(buf);
     if (count == 0u) {
-        (void)fprintf(stderr, "error[stage1]: discovered 0 crates from '%s'\n", ws_dir);
+        (void)fprintf(stderr, "error[workspace]: discovered 0 crates from '%s'\n", ws_dir);
         return false;
     }
     *out_count = count;
@@ -2458,6 +2461,142 @@ static bool hash_source_manifest(
     }
     sha256_final(&ctx, out_dig);
     return true;
+}
+
+/* Include every package file (also build scripts and include_bytes! inputs),
+ * using sorted repository-relative paths, independent of checkout location
+ * and directory enumeration order. Never follow links out of the tree. */
+typedef struct SourcePaths {
+    const char **files;
+    size_t count;
+    size_t capacity;
+} SourcePaths;
+
+static bool collect_source_paths(SourcePaths *paths, const char *path) {
+    bool directory;
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        return false;
+    }
+    directory = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+#else
+    struct stat st;
+    if (lstat(path, &st) != 0 || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+        return false;
+    }
+    directory = S_ISDIR(st.st_mode);
+#endif
+    if (!directory) {
+        char *copy;
+        if (paths->count == paths->capacity) {
+            size_t cap = paths->capacity == 0u ? 128u : paths->capacity * 2u;
+            const char **more;
+            if (cap <= paths->capacity || cap > SIZE_MAX / sizeof(*more)) { return false; }
+            more = (const char **)realloc(paths->files, cap * sizeof(*more));
+            if (more == NULL) { return false; }
+            paths->files = more;
+            paths->capacity = cap;
+        }
+        copy = (char *)malloc(strlen(path) + 1u);
+        if (copy == NULL) { return false; }
+        paths->files[paths->count++] = strcpy(copy, path);
+        return true;
+    } else {
+        bool ok = true;
+        char child[BOOTSTRAP_PATH_CAP];
+#ifdef _WIN32
+        WIN32_FIND_DATAA entry;
+        HANDLE dir;
+        if (!path_join2(child, sizeof(child), path, "*")) { return false; }
+        dir = FindFirstFileA(child, &entry);
+        if (dir == INVALID_HANDLE_VALUE) { return false; }
+#else
+        DIR *dir = opendir(path);
+        if (dir == NULL) { return false; }
+#endif
+        for (;;) {
+#ifdef _WIN32
+            const char *name = entry.cFileName;
+#else
+            struct dirent *entry;
+            const char *name;
+            errno = 0;
+            entry = readdir(dir);
+            if (entry == NULL) { ok = errno == 0; break; }
+            name = entry->d_name;
+#endif
+            if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
+                (!path_join2(child, sizeof(child), path, name) ||
+                 !collect_source_paths(paths, child))) {
+                (void)fprintf(stderr, "error[sources]: cannot collect %s/%s\n", path, name);
+                ok = false;
+                break;
+            }
+#ifdef _WIN32
+            if (!FindNextFileA(dir, &entry)) { ok = GetLastError() == ERROR_NO_MORE_FILES; break; }
+#endif
+        }
+#ifdef _WIN32
+        if (FindClose(dir) == 0) { ok = false; }
+#else
+        if (closedir(dir) != 0) { ok = false; }
+#endif
+        return ok;
+    }
+}
+
+static int source_path_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static bool hash_blaze_cli_sources(const char *mblaze_bin, uint8_t out[32]) {
+    SourcePaths paths = {NULL, 0u, 0u};
+    Stage1Crate *deps = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*deps));
+    char workspace[BOOTSTRAP_PATH_CAP];
+    size_t i, count = 0u, prefix;
+    bool ok = false;
+    /* Match the absolute paths produced by workspace.c. Stripping through
+     * the last /crates/ could attest a different package in this checkout. */
+#ifdef _WIN32
+    if (_getcwd(workspace, (int)sizeof(workspace)) == NULL) { goto done; }
+    for (i = 0u; workspace[i] != '\0'; ++i) {
+        if (workspace[i] == '\\') { workspace[i] = '/'; }
+    }
+#else
+    if (getcwd(workspace, sizeof(workspace)) == NULL) { goto done; }
+#endif
+    prefix = strlen(workspace);
+    if (prefix != 0u && workspace[prefix - 1u] == '/') { --prefix; }
+    /* --print-graph lists the CLI itself as <bin-only>. Include it explicitly. */
+    if (deps == NULL ||
+        !discover_workspace_crates(mblaze_bin, "crates/blaze-cli", deps, BOOTSTRAP_MAX_CRATES, &count) ||
+        !collect_source_paths(&paths, "Cargo.toml") ||
+        !collect_source_paths(&paths, "Cargo.lock") ||
+        !collect_source_paths(&paths, "blaze.lock") ||
+        !collect_source_paths(&paths, "pins") ||
+        !collect_source_paths(&paths, "crates/blaze-cli")) { goto done; }
+    for (i = 0u; i < count; ++i) {
+        const char *root = deps[i].crate_dir;
+        if (strncmp(root, workspace, prefix) != 0 || root[prefix] != '/') {
+            (void)fprintf(stderr, "error[sources]: package outside workspace '%s'\n", root);
+            goto done;
+        }
+        root += prefix + 1u;
+        if (strncmp(root, "crates/", 7u) != 0 || strstr(root, "..") != NULL ||
+            strchr(root + 7u, '/') != NULL || !collect_source_paths(&paths, root)) {
+            (void)fprintf(stderr, "error[sources]: unsupported package path '%s'\n", root);
+            goto done;
+        }
+    }
+    qsort(paths.files, paths.count, sizeof(*paths.files), source_path_cmp);
+    ok = hash_source_manifest(paths.files, paths.count, out);
+done:
+    if (!ok) { (void)fprintf(stderr, "error[sources]: incomplete blaze-cli source closure\n"); }
+    for (i = 0u; i < paths.count; ++i) { free((void *)paths.files[i]); }
+    free(paths.files);
+    free(deps);
+    return ok;
 }
 
 static bool write_binary_file(const char *path, const uint8_t *data, size_t len) {
@@ -2501,6 +2640,12 @@ static bool emit_and_verify_hop_chain(
         (void)fprintf(stderr, "error[hop-chain]: encode failed: %s\n", mb_hop_status_str(st));
         return false;
     }
+    st = mb_verify_bootstrap_receipt(wire, wire_len, expected_genesis_mblaze, tip_dig, &failed_hop);
+    if (st != MB_HOP_OK) {
+        (void)fprintf(stderr, "error[hop-chain]: refusing receipt at hop %u: %s\n",
+                      (unsigned int)failed_hop, mb_hop_status_str(st));
+        return false;
+    }
     if (!write_binary_file(out_path, wire, wire_len)) {
         return false;
     }
@@ -2512,12 +2657,12 @@ static bool emit_and_verify_hop_chain(
     }
     read_len = fread(readback, 1u, sizeof(readback), f);
     (void)fclose(f);
-    if (read_len != wire_len) {
-        (void)fprintf(stderr, "error[hop-chain]: readback size mismatch on '%s'\n", out_path);
+    if (read_len != wire_len || memcmp(readback, wire, wire_len) != 0) {
+        (void)fprintf(stderr, "error[hop-chain]: readback mismatch on '%s'\n", out_path);
         return false;
     }
 
-    st = mb_verify_hop_chain_wire(readback, read_len, expected_genesis_mblaze, tip_dig, &failed_hop);
+    st = mb_verify_bootstrap_receipt(readback, read_len, expected_genesis_mblaze, tip_dig, &failed_hop);
     if (st != MB_HOP_OK) {
         (void)fprintf(stderr, "FATAL[hop-chain]: BZHC01 verification failed at hop %u: %s\n",
                       (unsigned int)failed_hop, mb_hop_status_str(st));
@@ -2602,7 +2747,7 @@ static bool run_stage1(
         return false;
     }
 
-    if (!discover_stage1_crates(mblaze_bin, STAGE1_WS, crates, BOOTSTRAP_MAX_CRATES, &crate_count)) {
+    if (!discover_workspace_crates(mblaze_bin, STAGE1_WS, crates, BOOTSTRAP_MAX_CRATES, &crate_count)) {
         goto cleanup;
     }
     (void)printf("  discovered %lu workspace crates for Stage-1 blaze-bootstrap (jobs=%u)\n",
@@ -2971,7 +3116,8 @@ static bool run_subset29_smoke(
         !path_join2(hop_path, sizeof(hop_path), sub_dir, "bootstrap_chain.bzhc01")) {
         return false;
     }
-    if (!os_mkdir_p(obj_dir)) {
+    if (!os_mkdir_p(obj_dir) || !clear_stage_output(hop_path) ||
+        !clear_stage_output(live_bin)) {
         return false;
     }
     if (!os_is_file(driver_c)) {
@@ -2985,7 +3131,7 @@ static bool run_subset29_smoke(
         return false;
     }
     if (os_is_file("crates/blaze-bootstrap/Cargo.toml")) {
-        if (!discover_stage1_crates(mblaze_bin, "crates/blaze-bootstrap", discovered,
+        if (!discover_workspace_crates(mblaze_bin, "crates/blaze-bootstrap", discovered,
                                     BOOTSTRAP_MAX_CRATES, &discovered_count)) {
             goto cleanup;
         }
@@ -3137,8 +3283,7 @@ static bool run_subset29_smoke(
     memcpy(hop0.compiler_hash, stage0_dig, MB_HOP_HASH_LEN);
     memcpy(hop0.source_tree_hash, src_dig, MB_HOP_HASH_LEN);
     memcpy(hop0.output_seed_hash, bin_dig, MB_HOP_HASH_LEN);
-    memcpy(hop0.stage2_eq_3_hash, bin_dig, MB_HOP_HASH_LEN);
-    if (!mb_hop_version_tag_from_cstr("mblaze-subset29-smoke", hop0.version_tag)) {
+    if (!mb_hop_version_tag_from_cstr(MB_RECEIPT_SUBSET, hop0.version_tag)) {
         goto cleanup;
     }
     if (!emit_and_verify_hop_chain(hop_path, &hop0, 1u, stage0_dig, tip_hex)) {
@@ -3272,7 +3417,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
         !clear_stage_output(exec_log)) { return false; }
     crates = (Stage1Crate *)calloc(BOOTSTRAP_MAX_CRATES, sizeof(*crates));
     if (crates == NULL ||
-        !discover_stage1_crates(mblaze_bin, STAGE1_WS, crates,
+        !discover_workspace_crates(mblaze_bin, STAGE1_WS, crates,
                                  BOOTSTRAP_MAX_CRATES, &graph_count)) { goto cleanup; }
     count = graph_count;
     if (!collect_live_crates(crates, &count, harness)) { goto cleanup; }
@@ -3464,8 +3609,7 @@ static bool run_stage1_live(const BootstrapCfg *cfg, const CompilerInfo *cc,
     memcpy(hop.compiler_hash, stage0_dig, 32u);
     memcpy(hop.source_tree_hash, source_digest, 32u);
     memcpy(hop.output_seed_hash, binary_digest, 32u);
-    memcpy(hop.stage2_eq_3_hash, binary_digest, 32u);
-    if (!mb_hop_version_tag_from_cstr("mblaze-stage1-live", hop.version_tag) ||
+    if (!mb_hop_version_tag_from_cstr(MB_RECEIPT_LIVE, hop.version_tag) ||
         !emit_and_verify_hop_chain(receipt, &hop, 1u, stage0_dig, tip)) { goto cleanup; }
     (void)printf("  stage1-live: %lu / %lu bootstrap + %lu / %lu companion compiled to .o; "
                  "%lu linked (0 -D hacks, %lu collisions), "
@@ -3725,6 +3869,7 @@ int main(int argc, char **argv) {
     const char *stage1_driver;
     uint8_t stage1_dig[32];
     uint8_t stage1_src_dig[32];
+    uint8_t blaze_cli_src_dig[32], after_build[32];
     char stage2_bin[BOOTSTRAP_PATH_CAP];
     char stage3_bin[BOOTSTRAP_PATH_CAP];
     uint8_t stage2_dig[32];
@@ -3964,9 +4109,8 @@ int main(int argc, char **argv) {
         }
     }
 
-    if ((!cfg.stage1_link || cfg.stage2_smoke) &&
-        (!path_join2(hop_chain_path, sizeof(hop_chain_path), cfg.out_dir, "bootstrap_chain.bzhc01") ||
-         !clear_stage_output(hop_chain_path))) {
+    if (!path_join2(hop_chain_path, sizeof(hop_chain_path), cfg.out_dir, "bootstrap_chain.bzhc01") ||
+        !clear_stage_output(hop_chain_path)) {
         return 1;
     }
     if (cfg.stage1_bin_override != NULL) {
@@ -3982,58 +4126,64 @@ int main(int argc, char **argv) {
                         stage1_bin, stage1_dig, stage1_src_dig)) {
             return 1;
         }
-        if (cfg.stage1_link && !cfg.stage2_smoke) {
-            return 0;
-        }
     }
-    if ((cfg.stage2_smoke && !run_stage1_hello(&cfg, stage1_driver)) ||
-        !run_stage_blaze_build(&cfg, true, stage1_driver, stage2_bin, stage2_dig, stage2_hex) ||
-        !run_stage_blaze_build(&cfg, false, stage2_bin, stage3_bin, stage3_dig, stage3_hex)) {
-        return 1;
-    }
-
-    (void)printf("\n=== Stage 3: Fixpoint Proof (sha256(stage2) == sha256(stage3)) ===\n");
-    (void)printf("  stage2 (%s): %s\n", stage2_bin, stage2_hex);
-    (void)printf("  stage3 (%s): %s\n", stage3_bin, stage3_hex);
-    if (memcmp(stage2_dig, stage3_dig, 32u) != 0) {
-        (void)fflush(stdout);
-        (void)fprintf(stderr,
-                      "FATAL[fixpoint]: Stage 2 and Stage 3 blaze binaries differ!\n"
-                      "  stage2: %s\n"
-                      "  stage3: %s\n",
-                      stage2_hex, stage3_hex);
-        return 1;
-    }
-
-    /* Emit & cryptographically verify full 2-hop BZHC01 BootstrapHop Merkle attestation:
-     *   Hop 0: Stage 0 (mblaze) -> Stage 1 (blaze-bootstrap)
-     *   Hop 1: Stage 1 (blaze-bootstrap) -> Stage 2 == Stage 3 (blaze-cli fixpoint) */
+    /* Stage 1 commits only to its artifact. Append a second hop only after
+     * the two blaze-cli builds agree and their inputs still match. */
     {
         MbBootstrapHop hops[2];
         uint8_t hop0_dig[MB_HOP_HASH_LEN];
 
         const char *hop0_tag = (cfg.stage1_bin_override != NULL)
-            ? "stage1-override-smoke"
-            : "stage0-to-stage1-mblaze";
+            ? MB_RECEIPT_OVERRIDE
+            : MB_RECEIPT_STAGE1;
         memset(hops, 0, sizeof(hops));
         hops[0].hop_index = 0u;
         memset(hops[0].prev_hop_hash, 0, MB_HOP_HASH_LEN);
         memcpy(hops[0].compiler_hash, stage0_dig, MB_HOP_HASH_LEN);
         memcpy(hops[0].source_tree_hash, stage1_src_dig, MB_HOP_HASH_LEN);
         memcpy(hops[0].output_seed_hash, stage1_dig, MB_HOP_HASH_LEN);
-        memcpy(hops[0].stage2_eq_3_hash, stage2_dig, MB_HOP_HASH_LEN);
         if (!mb_hop_version_tag_from_cstr(hop0_tag, hops[0].version_tag) ||
             !mb_hop_digest(&hops[0], hop0_dig)) {
+            return 1;
+        }
+
+        if (cfg.stage1_link && !cfg.stage2_smoke) {
+            return emit_and_verify_hop_chain(hop_chain_path, hops, 1u, stage0_dig, tip_hex) ? 0 : 1;
+        }
+
+        if ((cfg.stage2_smoke && !run_stage1_hello(&cfg, stage1_driver)) ||
+            !hash_blaze_cli_sources(stage0_bin, blaze_cli_src_dig) ||
+            !run_stage_blaze_build(&cfg, true, stage1_driver, stage2_bin, stage2_dig, stage2_hex) ||
+            !run_stage_blaze_build(&cfg, false, stage2_bin, stage3_bin, stage3_dig, stage3_hex)) {
+            return 1;
+        }
+
+        (void)printf("\n=== Stage 3: Fixpoint Proof (sha256(stage2) == sha256(stage3)) ===\n");
+        (void)printf("  stage2 (%s): %s\n", stage2_bin, stage2_hex);
+        (void)printf("  stage3 (%s): %s\n", stage3_bin, stage3_hex);
+        if (memcmp(stage2_dig, stage3_dig, 32u) != 0) {
+            (void)fflush(stdout);
+            (void)fprintf(stderr,
+                          "FATAL[fixpoint]: Stage 2 and Stage 3 blaze binaries differ!\n"
+                          "  stage2: %s\n"
+                          "  stage3: %s\n",
+                          stage2_hex, stage3_hex);
+            return 1;
+        }
+
+        if (!hash_blaze_cli_sources(stage0_bin, after_build) ||
+            memcmp(blaze_cli_src_dig, after_build, 32u) != 0) {
+            (void)fprintf(stderr, "FATAL[fixpoint]: blaze-cli inputs changed during build\n");
             return 1;
         }
 
         hops[1].hop_index = 1u;
         memcpy(hops[1].prev_hop_hash, hop0_dig, MB_HOP_HASH_LEN);
         memcpy(hops[1].compiler_hash, stage1_dig, MB_HOP_HASH_LEN);
-        memcpy(hops[1].source_tree_hash, stage1_src_dig, MB_HOP_HASH_LEN);
+        memcpy(hops[1].source_tree_hash, blaze_cli_src_dig, MB_HOP_HASH_LEN);
         memcpy(hops[1].output_seed_hash, stage2_dig, MB_HOP_HASH_LEN);
         memcpy(hops[1].stage2_eq_3_hash, stage3_dig, MB_HOP_HASH_LEN);
-        if (!mb_hop_version_tag_from_cstr("stage1-to-stage2eq3-fixpoint", hops[1].version_tag)) {
+        if (!mb_hop_version_tag_from_cstr(MB_RECEIPT_FIXPOINT, hops[1].version_tag)) {
             return 1;
         }
 

@@ -405,7 +405,50 @@ static void test_adversarial_wire_rejections(void) {
     CHECK(mb_hop_status_str(MB_HOP_ERR_BROKEN_COMPILER_LINK) != NULL);
 }
 
+/* Re-encode each forgery with valid framing and hash links. Only the
+ * evidence policy, not a stale Merkle link, can reject these receipts. */
+static MbHopStatus receipt_status(MbBootstrapHop hops[3], size_t count) {
+    uint8_t wire[512], tip[32];
+    size_t len;
+    CHECK(mb_hop_digest(&hops[0], hops[1].prev_hop_hash));
+    CHECK(mb_encode_hop_chain(hops, count, wire, sizeof(wire), &len) == MB_HOP_OK);
+    return mb_verify_bootstrap_receipt(wire, len, hops[0].compiler_hash, tip, NULL);
+}
+
+static void test_receipt_evidence(void) {
+    static const char *const single[] = {
+        "live_harness", "live_harness_subset29", "stage1_only"
+    };
+    MbBootstrapHop hops[3];
+    uint8_t genesis[32];
+    size_t i;
+    build_golden_chain(genesis, hops);
+    for (i = 0u; i < sizeof(single) / sizeof(single[0]); ++i) {
+        CHECK(mb_hop_version_tag_from_cstr(single[i], hops[0].version_tag));
+        memcpy(hops[0].stage2_eq_3_hash, hops[0].output_seed_hash, 32u);
+        CHECK(receipt_status(hops, 1u) == MB_HOP_ERR_INVALID_EVIDENCE);
+        memset(hops[0].stage2_eq_3_hash, 0, 32u);
+        CHECK(receipt_status(hops, 1u) == MB_HOP_OK);
+    }
+    CHECK(mb_hop_version_tag_from_cstr("stage2_eq_3_fixpoint", hops[1].version_tag));
+    CHECK(receipt_status(hops, 2u) == MB_HOP_ERR_INVALID_EVIDENCE);
+    memset(hops[1].stage2_eq_3_hash, 0, 32u);
+    CHECK(receipt_status(hops, 2u) == MB_HOP_ERR_INVALID_EVIDENCE);
+    memcpy(hops[1].stage2_eq_3_hash, hops[1].output_seed_hash, 32u);
+    CHECK(receipt_status(hops, 2u) == MB_HOP_OK);
+    CHECK(mb_hop_version_tag_from_cstr("live_harness", hops[0].version_tag));
+    CHECK(receipt_status(hops, 2u) == MB_HOP_ERR_INVALID_EVIDENCE);
+    CHECK(mb_hop_version_tag_from_cstr("stage1_override", hops[0].version_tag));
+    CHECK(receipt_status(hops, 2u) == MB_HOP_ERR_INVALID_EVIDENCE);
+    memcpy(hops[0].source_tree_hash, hops[0].output_seed_hash, 32u);
+    CHECK(receipt_status(hops, 2u) == MB_HOP_OK);
+    memcpy(hops[1].source_tree_hash, hops[0].source_tree_hash, 32u);
+    CHECK(receipt_status(hops, 2u) == MB_HOP_ERR_INVALID_EVIDENCE);
+}
+
 int main(void) {
+    test_receipt_evidence();
+
     test_blake3_official_vectors();
     test_version_tag_validation();
     test_golden_chain_and_wire_roundtrip();

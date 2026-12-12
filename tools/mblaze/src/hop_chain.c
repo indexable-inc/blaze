@@ -784,8 +784,56 @@ MbHopStatus mb_verify_hop_chain_wire(
     return MB_HOP_OK;
 }
 
+static bool mb_receipt_is(const MbBootstrapHop *hop, const char *kind) {
+    return strncmp((const char *)hop->version_tag, kind, MB_HOP_VERSION_TAG_LEN) == 0;
+}
+
+MbHopStatus mb_verify_bootstrap_receipt(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_genesis_mblaze[MB_HOP_HASH_LEN],
+    uint8_t out_tip_digest[MB_HOP_HASH_LEN], uint32_t *out_failed_hop_index
+) {
+    MbBootstrapHop hops[2];
+    size_t count = 0u;
+    MbHopStatus st;
+    if (out_failed_hop_index != NULL) { *out_failed_hop_index = 0u; }
+    st = mb_parse_hop_chain(wire, wire_len, hops, NULL, 2u, &count);
+    if (st != MB_HOP_OK) { return st; }
+    st = mb_verify_hop_chain(hops, count, expected_genesis_mblaze,
+                             out_tip_digest, out_failed_hop_index);
+    if (st != MB_HOP_OK) { return st; }
+    if (mb_is_all_zero_hash(hops[0].output_seed_hash) ||
+        mb_is_all_zero_hash(hops[0].source_tree_hash) ||
+        !mb_is_all_zero_hash(hops[0].stage2_eq_3_hash)) {
+        return MB_HOP_ERR_INVALID_EVIDENCE;
+    }
+    if (count == 1u) {
+        return (mb_receipt_is(&hops[0], MB_RECEIPT_LIVE) ||
+                mb_receipt_is(&hops[0], MB_RECEIPT_SUBSET) ||
+                mb_receipt_is(&hops[0], MB_RECEIPT_STAGE1))
+            ? MB_HOP_OK : MB_HOP_ERR_INVALID_EVIDENCE;
+    }
+    /* An override consumes the supplied compiler itself as its input. */
+    if (!mb_receipt_is(&hops[0], MB_RECEIPT_STAGE1) &&
+        (!mb_receipt_is(&hops[0], MB_RECEIPT_OVERRIDE) ||
+         memcmp(hops[0].source_tree_hash, hops[0].output_seed_hash, MB_HOP_HASH_LEN) != 0)) {
+        return MB_HOP_ERR_INVALID_EVIDENCE;
+    }
+    if (!mb_receipt_is(&hops[1], MB_RECEIPT_FIXPOINT) ||
+        mb_is_all_zero_hash(hops[1].stage2_eq_3_hash) ||
+        mb_is_all_zero_hash(hops[1].source_tree_hash) ||
+        memcmp(hops[1].source_tree_hash, hops[0].source_tree_hash, MB_HOP_HASH_LEN) == 0 ||
+        memcmp(hops[1].stage2_eq_3_hash, hops[1].output_seed_hash, MB_HOP_HASH_LEN) != 0) {
+        if (out_failed_hop_index != NULL) { *out_failed_hop_index = 1u; }
+        return MB_HOP_ERR_INVALID_EVIDENCE;
+    }
+    return MB_HOP_OK;
+}
+
 const char *mb_hop_status_str(MbHopStatus status) {
+
     switch (status) {
+        case MB_HOP_ERR_INVALID_EVIDENCE: return "invalid bootstrap receipt evidence";
         case MB_HOP_OK: return "ok";
         case MB_HOP_ERR_NULL_ARG: return "null argument";
         case MB_HOP_ERR_EMPTY_CHAIN: return "empty hop chain";
