@@ -2,12 +2,9 @@
 # for release), job-scoped and built via `blaze build --compile-all` with the resolved v2 `blaze`.
 # The version input or BLAZE_VERSION overrides R2 canary, which uses .github/blaze-cli-version
 # as its floor and fallback. The resolver defaults to stable when the floor file is absent.
-# Scripts are exposed as BLAZE_SCRIPTS: a step runs one as `"$BLAZE_SCRIPTS/<name>" '<json>'`. On self-hosted
-# runners (`ix-cpu-32`), persistent local NVMe caches both `~/.blaze/store` and `blaze-scripts`; on
-# hosted runners, `actions/blaze` restores `~/.blaze/store` and compiles the JIT launcher upfront
-# (zero cargo, zero rustc, zero rustup, zero `--aot-experimental`).
+# Cache the underlying store. JIT launchers must be generated against that job's store.
 name: script
-description: the repository's job-scoped built scripts, from local NVMe (self-hosted) or Actions cache (hosted), or built with pinned v2 blaze
+description: Compile job-specific scripts with Blaze and export BLAZE_SCRIPTS
 inputs:
   job:
     description: caller job name (scripts, lean, or release)
@@ -17,111 +14,54 @@ inputs:
     required: false
     default: ""
   setup-blaze:
-    description: install blaze and restore caches via actions/blaze on script cache miss (set false if caller already ran actions/blaze)
+    description: install blaze and restore caches via actions/blaze (set false if caller already ran actions/blaze)
     default: "true"
   cache-store:
-    description: restore incremental ~/.blaze store via actions/cache on hosted runners when scripts miss (set false if caller already restored it)
+    description: restore incremental ~/.blaze store via actions/cache (set false if caller already restored it)
     required: false
     default: "true"
   save-store:
-    description: save incremental ~/.blaze store via actions/cache on hosted runners when scripts miss (set false if caller saves it at job end)
+    description: save incremental ~/.blaze store via actions/cache (set false if caller saves it at job end)
     required: false
     default: "true"
 runs:
   using: composite
   steps:
-    - id: key
+    - name: Resolve script package
+      id: package
       shell: bash
       env:
-        INPUT_VERSION: ${{ inputs.version }}
-      run: |
-        set -euo pipefail
-        resolved_version=$("$GITHUB_ACTION_PATH/../blaze/resolve.sh" --version-only)
-        key=$(BLAZE_CLI_VERSION_OVERRIDE="$resolved_version" "$GITHUB_ACTION_PATH/key.sh" "${{ inputs.job }}")
-        pkg=$("$GITHUB_ACTION_PATH/bins.sh" --package "${{ inputs.job }}")
-        blaze_home="${BLAZE_HOME:-$HOME/.blaze}"
-        echo "key=$key" >> "$GITHUB_OUTPUT"
-        echo "version=$resolved_version" >> "$GITHUB_OUTPUT"
-        echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
-        echo "dir=$RUNNER_TEMP/blaze-scripts" >> "$GITHUB_OUTPUT"
-        echo "nvme-dir=$blaze_home/scripts-cache/$key" >> "$GITHUB_OUTPUT"
-    # On self-hosted runners (ix-cpu-32), serve cached scripts directly from persistent local NVMe
-    # ($HOME/.blaze/scripts-cache/<key>) with zero Actions cache tarball upload/download.
-    - id: nvme-restore
-      if: runner.environment == 'self-hosted'
-      shell: bash
-      env:
-        NVME_DIR: ${{ steps.key.outputs.nvme-dir }}
-        SCRIPT_KEY: ${{ steps.key.outputs.key }}
         SCRIPT_JOB: ${{ inputs.job }}
       run: |
         set -euo pipefail
-        if [ -d "$NVME_DIR" ] && "$GITHUB_ACTION_PATH/check.sh" "$NVME_DIR" "$SCRIPT_KEY" "$SCRIPT_JOB" >/dev/null 2>&1; then
-          touch "$NVME_DIR" 2>/dev/null || true
-          echo "Local NVMe hit for blaze-scripts: $NVME_DIR"
-          echo "cache-hit=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "Local NVMe miss for blaze-scripts: $NVME_DIR"
-          echo "cache-hit=false" >> "$GITHUB_OUTPUT"
+        if [ "$(git config --bool core.sparseCheckout || echo false)" = true ]; then
+          git sparse-checkout disable
         fi
-    - if: steps.nvme-restore.outputs.cache-hit != 'true'
-      shell: bash
-      run: |
-        if [ "$(git config --bool core.sparseCheckout || echo false)" = true ]; then git sparse-checkout disable; fi
-    # `scripts/Cargo.toml` pulls `ring`/`libc` build scripts and `blaze warm-toolchain` ensures the
-    # clang shelf; setting `need-clang: "true"` reuses the shared `blaze-clang-<pins/clang.json>`
-    # cache (~3s on hosted, 0 ms on self-hosted NVMe) instead of downloading uncached.
-    - if: inputs.setup-blaze == 'true' && steps.nvme-restore.outputs.cache-hit != 'true'
+        pkg=$("$GITHUB_ACTION_PATH/bins.sh" --package "$SCRIPT_JOB")
+        echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
+    - if: inputs.setup-blaze == 'true'
       id: blaze-setup
       uses: ./.github/actions/blaze
       with:
-        version: ${{ steps.key.outputs.version }}
+        version: ${{ inputs.version }}
         need-clang: "true"
-        cache-store: ${{ inputs.cache-store == 'true' && runner.environment != 'self-hosted' && 'true' || 'false' }}
-        # Keep BLAZE_STORE_MAX_GB=12 on hosted runners even when caller saves the store at job end
-        # (inputs.save-store only gates script/action.yml's own actions/cache/save step below).
-        save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
-        cache-scope: ${{ steps.key.outputs.pkg }}
-    - if: steps.nvme-restore.outputs.cache-hit != 'true'
+        cache-store: ${{ inputs.cache-store }}
+        cache-scope: ${{ steps.package.outputs.pkg }}
+    - name: Build and check scripts
       shell: bash
       env:
-        BLAZE_CLI_VERSION_OVERRIDE: ${{ steps.blaze-setup.outputs.blaze-version || steps.key.outputs.version }}
-      run: '"$GITHUB_ACTION_PATH/build.sh" "${{ steps.key.outputs.dir }}" "${{ steps.key.outputs.key }}" "${{ inputs.job }}"'
-    - name: save blaze-scripts to local NVMe cache
-      if: runner.environment == 'self-hosted' && steps.nvme-restore.outputs.cache-hit != 'true'
-      shell: bash
-      env:
-        BUILD_DIR: ${{ steps.key.outputs.dir }}
-        NVME_DIR: ${{ steps.key.outputs.nvme-dir }}
-        SCRIPT_KEY: ${{ steps.key.outputs.key }}
+        INPUT_VERSION: ${{ steps.blaze-setup.outputs.blaze-version || inputs.version }}
         SCRIPT_JOB: ${{ inputs.job }}
       run: |
         set -euo pipefail
-        cache_root=$(dirname "$NVME_DIR")
-        mkdir -p "$cache_root"
-        stage="$cache_root/.stage-${SCRIPT_KEY}-$$"
-        old="$cache_root/.old-${SCRIPT_KEY}-$$"
-        rm -rf "$stage" "$old"
-        cp -a "$BUILD_DIR" "$stage"
-        if [ -d "$NVME_DIR" ] && "$GITHUB_ACTION_PATH/check.sh" "$NVME_DIR" "$SCRIPT_KEY" "$SCRIPT_JOB" >/dev/null 2>&1; then
-          rm -rf "$stage"
-          echo "Local NVMe cache already populated by concurrent job: $NVME_DIR"
-        else
-          if [ -e "$NVME_DIR" ]; then
-            mv "$NVME_DIR" "$old" 2>/dev/null || true
-          fi
-          if mv "$stage" "$NVME_DIR" 2>/dev/null; then
-            rm -rf "$old"
-            echo "Cached blaze-scripts on local NVMe: $NVME_DIR"
-          else
-            rm -rf "$stage" "$old"
-            echo "Local NVMe cache already populated by concurrent job: $NVME_DIR"
-          fi
-        fi
-        # Prune stale script cache entries untouched for >14 days to keep NVMe tidy.
-        find "$cache_root" -maxdepth 1 -mindepth 1 -name 'scripts-*' -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+        version=$("$GITHUB_ACTION_PATH/../blaze/resolve.sh" --version-only)
+        key=$(BLAZE_CLI_VERSION_OVERRIDE="$version" "$GITHUB_ACTION_PATH/key.sh" "$SCRIPT_JOB")
+        dir="$RUNNER_TEMP/blaze-scripts"
+        "$GITHUB_ACTION_PATH/build.sh" "$dir" "$key" "$SCRIPT_JOB"
+        "$GITHUB_ACTION_PATH/check.sh" "$dir" "$key" "$SCRIPT_JOB"
+        echo "BLAZE_SCRIPTS=$dir" >> "$GITHUB_ENV"
     - name: save incremental blaze store for scripts
-      if: always() && inputs.setup-blaze == 'true' && inputs.save-store == 'true' && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+      if: inputs.setup-blaze == 'true' && inputs.save-store == 'true' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -136,5 +76,3 @@ runs:
           ~/.blaze/sdk-answers
           ~/.blaze/pgo
         key: ${{ steps.blaze-setup.outputs.store-cache-key }}
-    - shell: bash
-      run: echo "BLAZE_SCRIPTS=${{ steps.nvme-restore.outputs.cache-hit == 'true' && steps.key.outputs.nvme-dir || steps.key.outputs.dir }}" >> "$GITHUB_ENV"

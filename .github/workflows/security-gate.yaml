@@ -23,7 +23,7 @@ permissions:
 jobs:
   risk-tier-gate:
     name: security risk-tier gate
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 5
     defaults:
       run:
@@ -33,6 +33,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Validate workflow runners, timeouts and shell syntax
+        run: bash .github/scripts/check-ci.sh
       - name: Classify PR risk tier and enforce security hygiene checks
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -68,7 +70,7 @@ jobs:
 
           classify_tier() {
             case "$1" in
-              tools/mblaze/*|bootstrap.sh|bootstrap.cmd|lean/*|.github/workflows/*|.github/actions/*|.github/CODEOWNERS)
+              tools/mblaze/*|bootstrap.sh|bootstrap.cmd|lean/*|.github/workflows/*|.github/actions/*|.github/scripts/*|.github/CODEOWNERS)
                 echo "0"
                 ;;
               crates/blaze-tls/*|crates/blaze-pqc/*|crates/blaze-ed25519/*|crates/blaze-sha256/*|crates/blaze-security/*|crates/blaze-ifc/*|crates/blaze-sfi-verify/*|crates/blaze-spawn/*|crates/blaze-sys/*)

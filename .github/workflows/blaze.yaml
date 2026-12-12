@@ -1,7 +1,6 @@
 # blaze: the single-job merge gate (100% blaze — zero cargo, zero rustc, zero rustup, zero Python).
 #
-# One fast `ix-cpu-32` job (`ci`, the single required status check for branch protection and the
-# merge queue; forks fall back to `ubuntu-26.04-arm`): ONE checkout, ONE blaze setup, then
+# Branch protection and the merge queue share one required ARM64 job, `ci`.
 # `gate` (`tools/gate.txt`) and reverse-dep scoped `blaze test` run concurrently (`Max`, never `Sum`).
 # Lean proofs live in standalone path-gated `.github/workflows/lean.yaml`.
 name: blaze
@@ -24,7 +23,6 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 env:
   BLAZE_CORES: all
@@ -32,34 +30,17 @@ env:
 jobs:
   ci:
     name: ci
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
-      - name: configure swap headroom on 16 GiB hosted runner
-        if: runner.os == 'Linux' && runner.environment != 'self-hosted'
-        run: |
-          set -euo pipefail
-          if [ ! -f /swapfile-blaze ]; then
-            avail_gb=$(df -BG --output=avail / | tail -n 1 | tr -dc '0-9')
-            if [ "${avail_gb:-0}" -ge 24 ]; then
-              sudo fallocate -l 16G /swapfile-blaze
-              sudo chmod 600 /swapfile-blaze
-              sudo mkswap /swapfile-blaze
-              sudo swapon /swapfile-blaze
-              sudo sysctl -w vm.swappiness=10
-              free -h
-            fi
-          fi
       - name: setup prebuilt blaze and restore caches
         id: blaze-setup
         uses: ./.github/actions/blaze
         with:
           version: ${{ github.event_name == 'workflow_dispatch' && inputs.blaze_version || '' }}
-          cache-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
-          save-store: ${{ runner.environment != 'self-hosted' && 'true' || 'false' }}
       - name: setup gate scripts
         uses: ./.github/actions/script
         with:
@@ -112,7 +93,7 @@ jobs:
 
           run_canary() {
             out_bin="$RUNNER_TEMP/blaze-fact-shim-canary"
-            timeout -k 30 300 blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_bin" --remote-cache https://pkg.ix.dev --stats
+            blaze build --aot-experimental -p blaze-fact-shim --bin blaze-fact-shim -o "$out_bin" --stats
             chmod 755 "$out_bin"
             rc=0
             err_out="$(timeout -k 10 30 "$out_bin" 2>&1)" || rc=$?
@@ -131,9 +112,9 @@ jobs:
 
           if [ "$SCOPE_MODE" = "scoped" ]; then
             read -r -a pkg_args <<< "$SCOPE_ARGS"
-            test_cmd=(timeout -k 30 1800 blaze test "${pkg_args[@]}" --remote-cache https://pkg.ix.dev --stats)
+            test_cmd=(blaze test "${pkg_args[@]}" --stats)
           else
-            test_cmd=(timeout -k 30 1800 blaze test . --remote-cache https://pkg.ix.dev --stats)
+            test_cmd=(blaze test . --stats)
           fi
 
           gate_log="$RUNNER_TEMP/gate.log"
@@ -212,7 +193,7 @@ jobs:
           fi
           (( gate_rc == 0 && canary_rc == 0 && test_rc == 0 ))
       - name: save incremental blaze store
-        if: always() && runner.environment != 'self-hosted' && steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
+        if: steps.blaze-setup.outputs.store-cache-hit != 'true' && steps.blaze-setup.outputs.store-cache-key != ''
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

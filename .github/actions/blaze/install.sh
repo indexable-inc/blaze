@@ -16,7 +16,7 @@ version="${BLAZE_RESOLVED_VERSION:-}"
 pinned_toolchain="${BLAZE_PINNED_TOOLCHAIN:-}"
 require_launcher="${REQUIRE_LAUNCHER:-true}"
 save_store="${SAVE_STORE:-true}"
-store_max_gb="${STORE_MAX_GB:-12}"
+store_max_gb="${STORE_MAX_GB:-5}"
 
 if [ "$install_pinned" = "true" ]; then
   [ -n "$version" ] || die "BLAZE_RESOLVED_VERSION is empty"
@@ -47,9 +47,8 @@ if [ "$install_pinned" = "true" ]; then
     need_install=true
   elif [ "$require_launcher" = "true" ] && [ ! -x "$bin/blaze-launcher" ]; then
     need_install=true
-  elif [ -n "$pinned_toolchain" ] && ! compgen -G "$blaze_home/toolchain/[0-9a-f]*" >/dev/null; then
-    # Check that the installed release's toolchain shelf is populated without matching against the
-    # checkout's crates/blaze-toolchain/PINNED (which legitimately advances ahead of the pinned CLI).
+  elif [ -n "$pinned_toolchain" ] && [ ! -x "$blaze_home/bins/current/blaze" ] && ! compgen -G "$blaze_home/toolchain/[0-9a-f]*" >/dev/null; then
+    # Archive releases can carry a shelf. Current binary generations fetch sysroots on demand.
     need_install=true
   fi
 
@@ -81,9 +80,7 @@ fi
 
 if [ -n "${GITHUB_ENV:-}" ]; then
   echo "BLAZE_HOME=$blaze_home" >> "$GITHUB_ENV"
-  if [ "${RUNNER_ENVIRONMENT:-}" = "self-hosted" ]; then
-    echo "BLAZE_STORE_MAX_GB=200" >> "$GITHUB_ENV"
-  elif [ "$save_store" != "true" ]; then
+  if [ "$save_store" != "true" ]; then
     echo "BLAZE_STORE_MAX_GB=0" >> "$GITHUB_ENV"
   else
     echo "BLAZE_STORE_MAX_GB=$store_max_gb" >> "$GITHUB_ENV"

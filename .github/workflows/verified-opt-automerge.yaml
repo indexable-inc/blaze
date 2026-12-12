@@ -4,16 +4,15 @@
 #   Gate 1 — Strict Surface Allowlist (declarative rule files ONLY; rejects any compiler/CI/axiom edit)
 #   Gate 2 — Lean 4 Mathematical Soundness & Automated `#print axioms` Audit (0 sorry, kernel axioms only)
 #   Gate 3 — Termination & Deterministic Silicon Cost Gate (strictly decreasing cost + verified proof links)
-#   Gate 4 — Interleaved A/B Microbenchmark Gate (`crates/blaze-bench`: live when `blaze` binary is available,
-#            gracefully READY/DEFERRED otherwise while Gates 1–3 enforce today)
+#   Gate 4 — Interleaved A/B Microbenchmark Gate (crates/blaze-bench)
 #
 # Security & Fork Safety:
-# - Never uses `pull_request_target` with untrusted PR code execution.
-# - `verify-rules` runs strictly with `permissions: contents: read` (and forks NEVER touch self-hosted runners).
+# - Runs untrusted PR code only in the read-only verification job.
+# - `verify-rules` runs strictly with `permissions: contents: read`.
 # - `auto-merge` is an isolated post-verification job with zero PR checkout that ONLY runs on same-repo PRs
 #   (head.repo.full_name == github.repository) after independently re-verifying the PR's changed file list via
-#   GitHub API, verifying the exact head commit SHA receipt, and requiring either live Gate 4 PASS or maintainer
-#   APPROVED review when Gate 4 is deferred. Pair with branch protection / CODEOWNERS on `.github/workflows/**`
+#   GitHub API, verifying the exact head commit SHA receipt, and requiring Gate 4 PASS.
+#   Pair with branch protection / CODEOWNERS on `.github/workflows/**`
 #   so no unreviewed PR can modify this workflow.
 # - Cross-OS clean: normalizes CRLF (`tr -d '\r'`) so PRs authored on Windows, macOS, or Linux parse identically.
 # - 100% of external GitHub Actions are pinned to verified 40-char commit SHAs.
@@ -43,8 +42,8 @@ env:
 jobs:
   verify-rules:
     name: verified-opt gates (1–4)
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
-    timeout-minutes: 30
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
     permissions:
       contents: read
     outputs:
@@ -55,6 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - name: record PR metadata
@@ -231,23 +231,8 @@ jobs:
             echo "touched_rules=$touched_rules"
           } >> "$GITHUB_OUTPUT"
 
-      - name: restore lean core .lake cache from local NVMe
-        if: runner.environment == 'self-hosted'
-        env:
-          CORE_KEY: core-${{ hashFiles('lean/lean-toolchain') }}
-        run: |
-          set -euo pipefail
-          cache_root="${BLAZE_HOME:-$HOME/.blaze}/lean-cache"
-          if [ -d "$cache_root/$CORE_KEY" ]; then
-            rm -rf lean/.lake
-            cp -a --reflink=auto "$cache_root/$CORE_KEY" lean/.lake
-            echo "Restored lean/.lake from local NVMe ($CORE_KEY)"
-          fi
-
-      - name: restore elan and lean core .lake cache (hosted runner)
-        id: lean-cache
-        if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache elan and lean core .lake
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
@@ -255,7 +240,6 @@ jobs:
           key: verified-opt-lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml') }}-${{ hashFiles('lean/BlazeLir/**/*.lean', 'lean/BlazeSemantics/**/*.lean') }}
           restore-keys: |
             verified-opt-lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml') }}-
-            verified-opt-lean-${{ runner.arch }}-
 
       - name: setup pinned Lean toolchain via elan 4.2.4
         run: |
@@ -593,31 +577,18 @@ jobs:
             echo "rule_count=${rule_count:-0}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Set up Blaze for benchmarks
+        uses: ./.github/actions/blaze
+        with:
+          need-clang: "false"
+          warm-toolchain: "false"
+          cache-store: "false"
       - name: "Gate 4: Interleaved A/B Microbenchmark Gate (blaze-bench)"
         id: gate4
         run: |
           set -euo pipefail
-
-          if command -v blaze >/dev/null 2>&1; then
-            echo "Detected native blaze binary: $(command -v blaze)"
-            if timeout -k 30 300 blaze test -p blaze-bench; then
-              {
-                echo "status=PASS"
-                echo "mode=live"
-                echo "detail=blaze test -p blaze-bench passed (paired AB/BA + silicon cost + Wilcoxon/bootstrap)"
-              } >> "$GITHUB_OUTPUT"
-            else
-              echo "::error::Gate 4 failed: blaze test -p blaze-bench exited non-zero"
-              exit 1
-            fi
-          else
-            echo "Gate 4 READY/DEFERRED: native blaze binary not provisioned on this runner yet; Gates 1–3 enforced live."
-            {
-              echo "status=READY_DEFERRED"
-              echo "mode=deferred"
-              echo "detail=Awaiting native blaze binary cut on runner (crates/blaze-bench harness ready; Gates 1–3 live)"
-            } >> "$GITHUB_OUTPUT"
-          fi
+          blaze test -p blaze-bench
+          echo "status=PASS" >> "$GITHUB_OUTPUT"
 
       - name: write step summary and verification receipt
         id: summary
@@ -633,13 +604,12 @@ jobs:
           G3_STATUS: ${{ steps.gate3.outputs.status }}
           G3_RULES: ${{ steps.gate3.outputs.rule_count }}
           G4_STATUS: ${{ steps.gate4.outputs.status }}
-          G4_DETAIL: ${{ steps.gate4.outputs.detail }}
         run: |
           set -euo pipefail
 
           gates_passed="false"
           if [ "$G2_STATUS" = "PASS" ] && [ "$G3_STATUS" = "PASS" ] \
-            && { [ "$G4_STATUS" = "PASS" ] || [ "$G4_STATUS" = "READY_DEFERRED" ]; }; then
+            && [ "$G4_STATUS" = "PASS" ]; then
             gates_passed="true"
           fi
           echo "gates_passed=$gates_passed" >> "$GITHUB_OUTPUT"
@@ -667,7 +637,7 @@ jobs:
             echo "| **Gate 1** | Strict Surface Allowlist & Banned Tokens | **${G1_STATUS}** | ${G1_REASON} |"
             echo "| **Gate 2** | Lean 4 Soundness & \`#print axioms\` Audit | **${G2_STATUS}** | ${G2_THEOREMS:-0} theorems verified (0 \`sorry\`, kernel axioms only) |"
             echo "| **Gate 3** | Termination & Deterministic Silicon Cost | **${G3_STATUS}** | ${G3_RULES:-0} declarative rules checked (\`delta > 0\`, non-increasing ops, valid proof links) |"
-            echo "| **Gate 4** | Interleaved A/B Microbenchmark (\`blaze-bench\`) | **${G4_STATUS}** | ${G4_DETAIL} |"
+            echo "| **Gate 4** | Interleaved A/B Microbenchmark (\`blaze-bench\`) | **${G4_STATUS}** | Paired AB/BA and silicon cost tests passed |"
             echo ""
             if [ "$ELIGIBLE" = "true" ] && [ "$gates_passed" = "true" ] && [ "$SAME_REPO" = "true" ]; then
               echo "**Auto-Merge Eligibility:** Eligible (same-repo verified-rule PR; handing off to isolated \`auto-merge\` job)."
@@ -685,15 +655,6 @@ jobs:
           path: ${{ runner.temp }}/verified-opt-receipt.json
           retention-days: 7
           if-no-files-found: error
-
-      - name: save elan and lean core .lake cache (hosted runner)
-        if: always() && runner.environment != 'self-hosted' && steps.lean-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.elan
-            lean/.lake
-          key: verified-opt-lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/lakefile.toml') }}-${{ hashFiles('lean/BlazeLir/**/*.lean', 'lean/BlazeSemantics/**/*.lean') }}
 
   auto-merge:
     name: enable auto-merge (same-repo verified rules)
@@ -756,15 +717,7 @@ jobs:
             esac
           done <<< "$api_files"
 
-          # If Gate 4 is READY_DEFERRED (native blaze binary not yet provisioned on runner), require
-          # an explicit maintainer APPROVED review before enabling auto-merge.
-          if grep -q '"gate4_status": "READY_DEFERRED"' "$receipt"; then
-            decision=$(gh pr view "$EXPECTED_PR" --repo "$REPO" --json reviewDecision --jq '.reviewDecision // ""')
-            if [ "$decision" != "APPROVED" ]; then
-              echo "::notice::Gates 1–3 passed; Gate 4 is READY_DEFERRED and PR reviewDecision='${decision:-NONE}'. Awaiting maintainer approval before auto-merge."
-              exit 0
-            fi
-          fi
+          jq -e '.gate4_status == "PASS"' "$receipt" >/dev/null
 
           # Enable squash auto-merge pinned to the exact verified head commit SHA.
           if gh pr merge "$EXPECTED_PR" --repo "$REPO" --auto --squash --match-head-commit "$EXPECTED_SHA"; then

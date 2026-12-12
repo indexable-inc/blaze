@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Verify downloaded assets before updating release objects or channel pointers.
 set -euo pipefail
+# Verify downloaded assets before updating release objects or channel pointers.
 die() { echo "::error::$*" >&2; exit 1; }
 
 targets=(aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-pc-windows-msvc)
@@ -10,6 +10,9 @@ pinned_toolchain="${PINNED_TOOLCHAIN:-$(tr -d '[:space:]' < crates/blaze-toolcha
 
 verify_sha256_sidecar() {
   local file_name=$1
+  if [[ "$file_name" == *.bzex01 ]]; then
+    [[ "$(head -c 6 "out/$file_name")" == BZEX01 ]] || die "invalid BZEX01 header for $file_name"
+  fi
   [[ -s "out/$file_name.sha256" ]] || die "missing checksum file for $file_name"
   local hash file
   read -r hash file < "out/$file_name.sha256"
@@ -53,6 +56,15 @@ if [[ "$all_present" != true && ( "$MAIN_CANARY" == true || "$ARM64_ONLY" == tru
   die "missing required target streaming assets for $TAG"
 fi
 if [[ "$all_present" != true ]]; then PROMOTE_STABLE=false; fi
+wasm=wasm32-unknown-unknown
+if [[ "$ARM64_ONLY" != true ]]; then
+  if [[ "$WASM_RESULT" == success ]] || compgen -G "out/*-$wasm.*" >/dev/null; then
+    verify_gz_stream_sidecar "blaze-$TAG-$wasm"
+    verify_sha256_sidecar "sysroot-$TAG-$wasm.bzex01"
+  else
+    echo "::warning::No verified WASM runtime and sysroot for $TAG. Publishing native assets only."
+  fi
+fi
 compgen -G 'out/library-*.tar.xz' >/dev/null || die "missing library archive"
 timeout -k 30 120 "$BLAZE_SCRIPTS/library_archive" '{"command": "sums", "dir": "out"}'
 timeout -k 30 900 "$BLAZE_SCRIPTS/r2_put" "{\"kind\": \"release\", \"tag\": \"$TAG\", \"dir\": \"out\", \"run\": true}"

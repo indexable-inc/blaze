@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Resolve release metadata and check the pinned inputs before installing the compiler.
 set -euo pipefail
+# Resolve release metadata and check the pinned inputs before installing the compiler.
 export LC_ALL=C
 die() { echo "::error::$*" >&2; exit 1; }
 

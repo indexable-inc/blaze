@@ -30,44 +30,21 @@ env:
 jobs:
   lean:
     name: lean proofs
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","arm64","ix","ix-cpu-32"]') || 'ubuntu-26.04-arm' }}
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # On self-hosted runners (ix-cpu-32), ~/.elan persists on local NVMe natively; seed
-      # workspace-local .lake dirs from $HOME/.blaze/lean-cache so actions/checkout clean never
-      # wipes Mathlib or core .oleans, with zero Actions cache tarball traffic.
-      - name: restore .lake caches from local NVMe
-        if: runner.environment == 'self-hosted'
-        env:
-          ANALYSIS_KEY: analysis-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
-          CORE_KEY: core-${{ hashFiles('lean/lean-toolchain') }}
-        run: |
-          set -euo pipefail
-          cache_root="${BLAZE_HOME:-$HOME/.blaze}/lean-cache"
-          if [ -d "$cache_root/$ANALYSIS_KEY" ]; then
-            rm -rf lean/analysis/.lake
-            cp -a --reflink=auto "$cache_root/$ANALYSIS_KEY" lean/analysis/.lake
-            echo "Restored lean/analysis/.lake from local NVMe ($ANALYSIS_KEY)"
-          fi
-          if [ -d "$cache_root/$CORE_KEY" ]; then
-            rm -rf lean/.lake
-            cp -a --reflink=auto "$cache_root/$CORE_KEY" lean/.lake
-            echo "Restored lean/.lake from local NVMe ($CORE_KEY)"
-          fi
-      - name: restore elan and Mathlib cache
-        id: lean-cache
-        if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Cache elan and Mathlib
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.elan
             lean/analysis/.lake
           key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
-      - name: restore lean core .lake cache
-        id: lean-core-cache
-        if: runner.environment != 'self-hosted'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache lean core .lake
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: lean/.lake
           key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
@@ -210,49 +187,3 @@ jobs:
           fi
           run_theorems_json_axioms analysis lean/analysis
           echo "ALL LEAN PROOFS VERIFIED WITH ZERO SORRYS AND STANDARD KERNEL AXIOMS ONLY."
-      - name: save .lake caches to local NVMe
-        if: always() && runner.environment == 'self-hosted'
-        env:
-          JOB_STATUS: ${{ job.status }}
-          ANALYSIS_KEY: analysis-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
-          CORE_KEY: core-${{ hashFiles('lean/lean-toolchain') }}
-        run: |
-          set -euo pipefail
-          cache_root="${BLAZE_HOME:-$HOME/.blaze}/lean-cache"
-          mkdir -p "$cache_root"
-          publish_dir() {
-            local src="$1" dst="$2"
-            [ -d "$src" ] || return 0
-            local stage="${dst}.stage.$$"
-            local old="${dst}.old.$$"
-            rm -rf "$stage" "$old"
-            cp -a --reflink=auto "$src" "$stage"
-            if [ -d "$dst" ]; then
-              mv "$dst" "$old" 2>/dev/null || true
-            fi
-            if mv "$stage" "$dst" 2>/dev/null; then
-              rm -rf "$old"
-            else
-              rm -rf "$stage" "$old"
-            fi
-          }
-          if [ "$JOB_STATUS" = "success" ] || [ ! -d "$cache_root/$ANALYSIS_KEY" ]; then
-            publish_dir lean/analysis/.lake "$cache_root/$ANALYSIS_KEY"
-          fi
-          if [ "$JOB_STATUS" = "success" ] || [ ! -d "$cache_root/$CORE_KEY" ]; then
-            publish_dir lean/.lake "$cache_root/$CORE_KEY"
-          fi
-      - name: save elan and Mathlib cache
-        if: always() && runner.environment != 'self-hosted' && steps.lean-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.elan
-            lean/analysis/.lake
-          key: lean-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain', 'lean/analysis/lakefile.toml', 'lean/analysis/lake-manifest.json') }}
-      - name: save lean core .lake cache
-        if: always() && runner.environment != 'self-hosted' && steps.lean-core-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: lean/.lake
-          key: lean-core-${{ runner.arch }}-${{ hashFiles('lean/lean-toolchain') }}-${{ hashFiles('lean/**/*.lean', 'crates/**/lean/**/*.lean', 'lean/lakefile.toml') }}
