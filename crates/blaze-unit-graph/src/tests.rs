@@ -86,6 +86,8 @@ struct D {
     features: Vs<Txt>,
     /// A version requirement, which also picks among two locked versions.
     req: Option<Txt>,
+    /// A `path` that leaves the package's own directory.
+    outside: Option<Txt>,
 }
 
 fn dep(key: &str) -> D {
@@ -98,6 +100,7 @@ fn dep(key: &str) -> D {
         default_features: true,
         features: Vec::new_in(a()),
         req: None,
+        outside: None,
     }
 }
 
@@ -132,6 +135,10 @@ impl D {
     }
     fn req(mut self, req: &str) -> D {
         self.req = Some(req.own());
+        self
+    }
+    fn outside(mut self, path: &str) -> D {
+        self.outside = Some(path.own());
         self
     }
 }
@@ -253,7 +260,10 @@ impl P {
                 optional: d.optional,
                 default_features: d.default_features,
                 features: fs,
-                source: DepSource::Registry { req: d.req.as_ref().map(|r| t(r)) },
+                source: match &d.outside {
+                    Some(path) => DepSource::OutsideAnchor { path: t(path) },
+                    None => DepSource::Registry { req: d.req.as_ref().map(|r| t(r)) },
+                },
                 artifact: None,
             });
         }
@@ -1622,6 +1632,26 @@ version = \"0.0.0\"
     let names: Vs<&str> = graph.units.iter().map(|u| u.name.as_str()).collect_in(a());
     assert!(names.contains(&"bgit"), "bgit is a unit: {names:?}");
     assert!(!names.contains(&"winonly"), "a cfg(windows) line was reached on macOS: {names:?}");
+}
+
+/// crates.io's serial 0.4.0 is published with
+/// `serial-unix = { version = "=0.4.0", path = "../serial-unix" }`: the path names a directory
+/// of its author's checkout, and cargo takes the package the lock names from the registry.
+#[test]
+fn a_registry_packages_outside_path_resolves_to_the_locked_registry_package() {
+    let world = [
+        pkg("app").member().dep(dep("serial")),
+        pkg("serial").dep(dep("serial-unix").on("cfg(unix)").outside("../serial-unix")),
+        pkg("serial-unix"),
+    ];
+    assert_eq!(
+        ok(&world, &opts(Resolver::V2)),
+        blaze_own::vec_in![a();
+            "app 1.0.0 lib target [] -> serial=serial".own(),
+            "serial 1.0.0 lib target [] -> serial_unix=serial-unix".own(),
+            "serial-unix 1.0.0 lib target [] -> ".own(),
+        ]
+    );
 }
 
 #[test]

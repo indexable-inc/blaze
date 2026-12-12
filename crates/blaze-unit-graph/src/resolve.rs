@@ -404,7 +404,8 @@ impl<'l, 'a> Resolution<'l, 'a> {
     /// The locked package dependency entry `e` of `id` names.
     ///
     /// - A non-local (registry/git) package can NEVER resolve a [`DepSource::OutsideAnchor`]
-    ///   path dependency to a local (`LockSource::Path`) or unanswered package (sandbox boundary).
+    ///   path dependency to a local (`LockSource::Path`) package (sandbox boundary). As in cargo,
+    ///   its path is ignored: the registry or git package the lock names is asked for.
     /// - A local package's [`DepSource::OutsideAnchor`] resolves cleanly when answered via
     ///   [`Resolution::package`], and refuses with [`UnitError::PathOutsideAnchor`] when still
     ///   unanswered.
@@ -419,7 +420,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         {
             let parent_is_local = matches!(self.lock.package(id).source, LockSource::Path);
             let child_is_local = matches!(locked_child.source, LockSource::Path);
-            if child_pending || (!parent_is_local && child_is_local) {
+            if child_is_local && (child_pending || !parent_is_local) {
                 return Err(UnitError::PathOutsideAnchor {
                     package: own(package.name.as_str(), self.alloc),
                     dep: own(dep.key.as_str(), self.alloc),
