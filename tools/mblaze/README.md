@@ -51,7 +51,34 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
 /tmp/verify_chain
 ```
 
+## Bootstrap receipts
+
+Use `mb_verify_bootstrap_receipt` to check an mblaze receipt. It validates the
+BZHC01 Merkle chain and interprets its hashed `version_tag` as the evidence kind.
+The general-purpose BZHC01 verifier checks framing and hash links only.
+
+| Kind | SHA-256 in `output_seed_hash` | `stage2_eq_3_hash` |
+| --- | --- | --- |
+| `live_harness` or `live_harness_subset29` | Executed harness | Zero |
+| `stage1_only` | Linked Stage 1 compiler | Zero |
+| `stage1_override` | Supplied compiler used for a smoke run | Zero |
+| `stage2_eq_3_fixpoint` | Stage 2 compiler | Equal Stage 3 hash |
+
+Only a two-hop receipt can end in a fixpoint. Its second source hash covers
+the complete `blaze-cli` directory and every local library package in its
+`--print-graph` closure, plus `pins/`, `Cargo.toml`, `Cargo.lock` and `blaze.lock`.
+The driver hashes each sorted repository-relative path, a zero byte, and the
+file's SHA-256 into one SHA-256 digest before and after the builds. Changed
+inputs or unequal binaries prevent receipt emission. The unsigned chain records
+the comparison made by the driver. Reproducing the build and authenticating
+the compiler remain separate checks.
+
+`make -C tools/mblaze test-abi-contract CC=clang` exercises forged evidence.
+`make -C tools/mblaze test-stage1-driver CC=clang` also checks live receipts
+and uses fixture compilers to test both outcomes of the binary comparison.
+
 ## Diagnostics
+
 
 ```sh
 /tmp/mblaze --group-errors --max-errors 16 --check path/to/lib.rs

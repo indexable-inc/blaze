@@ -140,7 +140,6 @@ typedef struct Option__i64 {
 /* ---- 1. blaze-blake3 ---- */
 typedef struct engine__IsaKind {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } engine__IsaKind;
 
 typedef struct engine__Isa {
@@ -149,17 +148,14 @@ typedef struct engine__Isa {
 
 typedef struct engine__Single {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } engine__Single;
 
 typedef struct engine__Degree {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } engine__Degree;
 
 typedef struct engine__Pair {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } engine__Pair;
 
 typedef struct engine__Engine {
@@ -213,7 +209,6 @@ extern void blaze_sha1__mb_fn_hmac(uint8_t (*_mb_sret)[20], MbSliceConst_u8 key,
 /* ---- 4. blaze-sfi-verify ---- */
 typedef struct SfiVerifyPolicy {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } SfiVerifyPolicy;
 
 typedef struct VerifiedAarch64Blob {
@@ -317,7 +312,6 @@ extern Result__MbTuple2__u64__usize__LebError blaze_leb128__mb_fn_decode_u64(MbS
 /* ---- 6. rustc_lexer ---- */
 typedef struct DocStyle {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } DocStyle;
 
 typedef struct Option__DocStyle {
@@ -330,7 +324,6 @@ typedef struct Option__DocStyle {
 
 typedef struct Base {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } Base;
 
 typedef struct Option__u8 {
@@ -377,7 +370,6 @@ typedef struct Token {
 
 typedef struct FrontmatterAllowed {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } FrontmatterAllowed;
 
 typedef struct Cursor {
@@ -475,7 +467,6 @@ extern uint64_t blaze_phf__mb_fn_hash(MbSliceConst_u8 bytes, uint64_t seed);
 /* ---- 14. blaze-sniff ---- */
 typedef struct FileCategory {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } FileCategory;
 
 typedef struct MbTuple2__u32__u32 {
@@ -503,7 +494,6 @@ extern SniffResult blaze_sniff__mb_fn_sniff_file(MbStrSlice name, MbSliceConst_u
 /* ---- 15. edition ---- */
 typedef struct Edition {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } Edition;
 
 typedef struct ParseEditionError {
@@ -608,7 +598,6 @@ typedef struct Alphabet {
 
 typedef struct Padding {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } Padding;
 
 typedef struct Engine {
@@ -786,12 +775,10 @@ typedef struct value__Int {
 
 typedef struct value__Kind {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } value__Kind;
 
 typedef struct reflect__TypeTag {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } reflect__TypeTag;
 
 extern value__Int blaze_data__value__Int__from_u64(uint64_t n);
@@ -817,7 +804,6 @@ typedef struct SemverCursor {
 
 typedef struct SemverPart {
     uint32_t tag;
-    union { uint8_t _empty; } data;
 } SemverPart;
 
 typedef struct SemverWhat {

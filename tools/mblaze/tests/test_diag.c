@@ -297,6 +297,34 @@ static void test_argument_types(char *mblaze) {
     expect_occurrences(out, "\"msg\":\"argument type mismatch in function call\"", 1u);
 }
 
+static void test_drop_diagnostics(char *mblaze) {
+    char out[4096];
+    char deep[4096] =
+        "struct D0 { n: u8 }\n"
+        "impl Drop for D0 { fn drop(&mut self) {} }\n";
+    size_t used = strlen(deep);
+    for (unsigned i = 1u; i <= 66u; ++i) {
+        int n = snprintf(deep + used, sizeof(deep) - used,
+                         "struct D%u { n: D%u }\n", i, i - 1u);
+        assert(n > 0 && (size_t)n < sizeof(deep) - used);
+        used += (size_t)n;
+    }
+    const char tail[] = "fn main() { let x: D66; }\n";
+    assert(sizeof(tail) <= sizeof(deep) - used);
+    memcpy(deep + used, tail, sizeof(tail));
+    run_mblaze(mblaze, deep, (char *[]){NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: drop analysis exceeded maximum type nesting depth (64)", 1u);
+
+    const char *bad_move =
+        "struct Child { n: u8 }\n"
+        "impl Drop for Child { fn drop(&mut self) {} }\n"
+        "struct Owner { child: Child }\n"
+        "impl Drop for Owner { fn drop(&mut self) {} }\n"
+        "fn main() { let x = Owner { child: Child { n: 1u8 } }; let y = x.child; }\n";
+    run_mblaze(mblaze, bad_move, (char *[]){NULL}, out, sizeof(out));
+    expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
+}
+
 int main(int argc, char **argv) {
     char *mblaze = argc > 1 ? argv[1] : "/tmp/mblaze";
     test_normalize();
@@ -305,6 +333,7 @@ int main(int argc, char **argv) {
     test_compiler(mblaze);
     test_partial_c(mblaze);
     test_argument_types(mblaze);
+    test_drop_diagnostics(mblaze);
     (void)puts("mblaze diagnostic tests passed");
     return 0;
 }

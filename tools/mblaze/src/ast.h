@@ -1054,6 +1054,11 @@ typedef enum MbItemKind {
     MB_ITEM_USE
 } MbItemKind;
 
+typedef struct MbErasedBody {
+    MbStr name; /* Before monomorphization and mangling. */
+    MbStr filename;
+} MbErasedBody;
+
 struct MbItem {
     MbItemKind kind;
     MbSpan span;
@@ -1117,7 +1122,8 @@ struct MbItem {
     MbUsingParam *usings;
     size_t using_count;
     MbType *ret_ty;
-    MbExpr *body; /* NULL for required trait method declarations */
+    MbExpr *body; /* Only evaluable bodies have an expression. */
+    const MbErasedBody *comptime_erased;
     bool is_closure_fn;
     int32_t closure_id;
 
@@ -1143,6 +1149,10 @@ struct MbItem {
     MbUseEntry *use_entries;
     size_t use_entry_count;
 };
+
+static inline bool mb_fn_has_definition(const MbItem *fn) {
+    return fn->body != NULL || fn->comptime_erased != NULL;
+}
 
 typedef struct MbReflectType {
     uint64_t id;

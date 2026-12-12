@@ -54,7 +54,8 @@ typedef enum MbHopStatus {
     MB_HOP_ERR_GENESIS_COMPILER_MISMATCH,
     MB_HOP_ERR_NON_CONSECUTIVE_INDEX,
     MB_HOP_ERR_BROKEN_PREV_HOP_HASH,
-    MB_HOP_ERR_BROKEN_COMPILER_LINK
+    MB_HOP_ERR_BROKEN_COMPILER_LINK,
+    MB_HOP_ERR_INVALID_EVIDENCE
 } MbHopStatus;
 
 typedef struct MbBootstrapHop {
@@ -123,6 +124,21 @@ MbHopStatus mb_verify_hop_chain_wire(
     const uint8_t expected_genesis_mblaze[MB_HOP_HASH_LEN],
     uint8_t out_tip_digest[MB_HOP_HASH_LEN],
     uint32_t *out_failed_hop_index
+);
+
+/* The BZHC01 version_tag discriminates the meaning of output_seed_hash in
+ * mblaze receipts without changing the canonical Rust/C wire format. */
+#define MB_RECEIPT_LIVE "live_harness"
+#define MB_RECEIPT_SUBSET "live_harness_subset29"
+#define MB_RECEIPT_STAGE1 "stage1_only"
+#define MB_RECEIPT_OVERRIDE "stage1_override"
+#define MB_RECEIPT_FIXPOINT "stage2_eq_3_fixpoint"
+
+/* Strict mblaze receipt policy on top of the general BZHC01 verifier. */
+MbHopStatus mb_verify_bootstrap_receipt(
+    const uint8_t *wire, size_t wire_len,
+    const uint8_t expected_genesis_mblaze[MB_HOP_HASH_LEN],
+    uint8_t out_tip_digest[MB_HOP_HASH_LEN], uint32_t *out_failed_hop_index
 );
 
 /* Human-readable error string for MbHopStatus. */

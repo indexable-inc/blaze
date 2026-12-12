@@ -141,6 +141,7 @@ typedef enum MbConstArithMode {
 
 typedef struct MbLayoutField {
     MbStr name;
+    const MbType *ty; /* continue an offset_of!(Parent, child.field) path */
     uint64_t offset;
     uint64_t size;
     uint64_t align;

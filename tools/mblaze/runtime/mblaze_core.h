@@ -171,6 +171,15 @@ typedef struct MbI128 {
     int64_t hi;
 } MbI128;
 
+/* The C99 bootstrap ABI requires two limbs with natural 8-byte alignment.
+ * Reject an incompatible C target before executing generated field accesses. */
+struct MbU128Probe { char pad; MbU128 value; };
+struct MbI128Probe { char pad; MbI128 value; };
+typedef char MbWideIntegerAbi[
+    sizeof(MbU128) == 16 && offsetof(MbU128, hi) == 8 && offsetof(struct MbU128Probe, value) == 8 &&
+    sizeof(MbI128) == 16 && offsetof(MbI128, hi) == 8 && offsetof(struct MbI128Probe, value) == 8
+        ? 1 : -1];
+
 static inline MbU128 mb_u128_from_u64(uint64_t v) {
     MbU128 r;
     r.lo = v;

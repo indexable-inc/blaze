@@ -232,9 +232,6 @@ static void run_paths(void) {
 #if MB_HAVE_blaze_sfi_verify
 typedef struct SfiVerifyPolicy {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } SfiVerifyPolicy;
 typedef enum SfiVerifyPolicy__Tag {
     SfiVerifyPolicy__TAG_Basic = 0,
@@ -393,7 +390,7 @@ size_t blaze_sfi_verify__VerifiedAarch64Blob__len(const VerifiedAarch64Blob *sel
 
 static void run_sfi_verify(void) {
     uint32_t words[] = {UINT32_C(0xd503201f), UINT32_C(0xd503201f)};
-    const SfiVerifyPolicy policy = {SfiVerifyPolicy__TAG_Basic, {0}};
+    const SfiVerifyPolicy policy = {SfiVerifyPolicy__TAG_Basic};
     MbSliceConst_u32 input = {words, sizeof(words) / sizeof(words[0])};
     Result__VerifiedAarch64Blob__SfiVerifyError result = blaze_sfi_verify__mb_fn_verify_aarch64_blob(input, policy);
     CHECK(result.tag == 0u && blaze_sfi_verify__VerifiedAarch64Blob__len(&result.data.Ok._0) == input.len);
@@ -655,9 +652,6 @@ static void run_spin(void) {
 #if MB_HAVE_edition
 typedef struct Edition {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } Edition;
 typedef struct ParseEditionError {
     uint8_t _0;
@@ -702,6 +696,13 @@ static void run_edition(void) {
 }
 #endif
 
+#if MB_HAVE_blaze_own || MB_HAVE_blaze_sys
+typedef struct MbTuple2__u32__u32 {
+    uint32_t _0;
+    uint32_t _1;
+} MbTuple2__u32__u32;
+#endif
+
 #if MB_HAVE_blaze_sys
 typedef struct Timespec {
     int64_t sec;
@@ -718,9 +719,6 @@ typedef struct Errno {
 } Errno;
 typedef struct posix__io__ClockId {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } posix__io__ClockId;
 typedef enum posix__io__ClockId__Tag {
     posix__io__ClockId__TAG_Monotonic = 0,
@@ -785,8 +783,19 @@ Result__unit__Errno blaze_sys__mb_fn_posix__proc__sched_yield(void);
 Result__facts__Aux__facts__AuxError blaze_sys__facts__Aux__from_system(void);
 size_t blaze_sys__facts__Aux__page_size(const facts__Aux *self);
 
+#if defined(__APPLE__)
+#include <mach/mach_time.h>
+MbTuple2__u32__u32 blaze_sys__mb_fn_macos__timebase(void);
+#endif
+
 static void run_sys(void) {
-    posix__io__ClockId monotonic = {posix__io__ClockId__TAG_Monotonic, {0}};
+#if defined(__APPLE__)
+    mach_timebase_info_data_t native = {0};
+    MbTuple2__u32__u32 ratio = blaze_sys__mb_fn_macos__timebase();
+    CHECK(mach_timebase_info(&native) == KERN_SUCCESS);
+    CHECK(ratio._0 == native.numer && ratio._1 == native.denom && ratio._1 != 0u);
+#endif
+    posix__io__ClockId monotonic = {posix__io__ClockId__TAG_Monotonic};
     Result__Timespec__Errno first = blaze_sys__mb_fn_posix__io__clock_gettime(monotonic);
     CHECK(blaze_sys__mb_fn_posix__proc__sched_yield().tag == 0u);
     Result__Timespec__Errno second = blaze_sys__mb_fn_posix__io__clock_gettime(monotonic);
@@ -904,9 +913,6 @@ typedef struct GraceBudget {
 } GraceBudget;
 typedef struct CancelReason {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } CancelReason;
 typedef enum CancelReason__Tag {
     CancelReason__TAG_Cancelled = 0,
@@ -1251,10 +1257,6 @@ static void live_arena_destroy(LiveArena *arena) {
 #endif
 
 #if MB_HAVE_blaze_own
-typedef struct MbTuple2__u32__u32 {
-    uint32_t _0;
-    uint32_t _1;
-} MbTuple2__u32__u32;
 typedef struct MbSliceConst_MbTuple2__u32__u32 { const MbTuple2__u32__u32 *ptr; size_t len; } MbSliceConst_MbTuple2__u32__u32;
 typedef struct disjoint_ranges__DisjointRanges {
     MbSliceConst_MbTuple2__u32__u32 _0;
@@ -1453,30 +1455,18 @@ static void run_own(void) {
 #if MB_HAVE_blaze_blake3
 typedef struct engine__IsaKind {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } engine__IsaKind;
 typedef struct engine__Isa {
     engine__IsaKind kind;
 } engine__Isa;
 typedef struct engine__Single {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } engine__Single;
 typedef struct engine__Degree {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } engine__Degree;
 typedef struct engine__Pair {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } engine__Pair;
 typedef struct engine__Engine {
     engine__Single single;
@@ -1682,9 +1672,6 @@ typedef struct error__Name {
 } error__Name;
 typedef struct read__Links {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } read__Links;
 typedef struct read__Limits {
     uint32_t most_path;
@@ -1784,9 +1771,6 @@ typedef struct SemverCursor {
 } SemverCursor;
 typedef struct SemverPart {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } SemverPart;
 typedef struct SemverWhat {
     uint32_t tag;
@@ -1853,9 +1837,9 @@ static void run_semver(void) {
     CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("alpha.1"), text("alpha")) == MB_ORD_GREATER);
     CHECK(blaze_semver__mb_fn_ident__cmp_pre_text(text("01"), text("1")) == MB_ORD_GREATER);
     SemverLimits lim = {1024u, 32u};
-    SemverPart p_maj = {0u, {0u}};
-    SemverPart p_min = {1u, {0u}};
-    SemverPart p_pat = {2u, {0u}};
+    SemverPart p_maj = {0u};
+    SemverPart p_min = {1u};
+    SemverPart p_pat = {2u};
     Result__SemverCursor__SemverError cur = blaze_semver__Cursor__new(text("1.24.7-alpha.2"), lim);
     CHECK(cur.tag == 0u);
     if (cur.tag == 0u) {
@@ -1898,15 +1882,9 @@ typedef struct value__Int {
 } value__Int;
 typedef struct value__Kind {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } value__Kind;
 typedef struct reflect__TypeTag {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } reflect__TypeTag;
 value__Int blaze_data__value__Int__from_u64(uint64_t n);
 value__Int blaze_data__value__Int__from_i64(int64_t n);
@@ -1924,7 +1902,7 @@ static void run_data(void) {
     Option__i64 neg_i64 = blaze_data__value__Int__as_i64(neg);
     Option__u64 neg_u64 = blaze_data__value__Int__as_u64(neg);
     Option__u64 pos_u64 = blaze_data__value__Int__as_u64(pos);
-    value__Kind k_int = {2u, {0u}};
+    value__Kind k_int = {2u};
     reflect__TypeTag tag_u64 = blaze_data__reflect__TypeTag__from_tag_str(text("u64"));
     CHECK(blaze_data__value__Int__is_negative(neg));
     CHECK(neg_i64.tag == 1u && neg_i64.data.Some._0 == INT64_C(-42));
@@ -1982,9 +1960,6 @@ typedef struct Option__usize {
 } Option__usize;
 typedef struct DocStyle {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } DocStyle;
 typedef struct Option__DocStyle {
     uint32_t tag;
@@ -1997,9 +1972,6 @@ typedef struct Option__DocStyle {
 } Option__DocStyle;
 typedef struct Base {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } Base;
 typedef struct Option__u8 {
     uint32_t tag;
@@ -2078,9 +2050,6 @@ typedef struct Token {
 } Token;
 typedef struct FrontmatterAllowed {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } FrontmatterAllowed;
 typedef struct Cursor {
     size_t len_remaining;
@@ -2103,7 +2072,7 @@ static void run_rustc_lexer(void) {
     Option__usize shebang = rustc_lexer__mb_fn_strip_shebang(text("#!/usr/bin/env blaze\nfn main() {}"));
     CHECK(shebang.tag == 1u && shebang.data.Some._0 == 20u);
 
-    FrontmatterAllowed fm_no = {1u, {0u}};
+    FrontmatterAllowed fm_no = {1u};
     Cursor cur = rustc_lexer__Cursor__new((MbStrSlice){src, len}, fm_no);
     size_t tok_count = 0u;
     size_t tok_bytes = 0u;
@@ -2373,9 +2342,6 @@ typedef struct MbIdsFingerprint {
 } MbIdsFingerprint;
 typedef struct MbIdsB3Tag {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } MbIdsB3Tag;
 typedef struct MbIdsB3Isa {
     MbIdsB3Tag kind;
@@ -2768,9 +2734,6 @@ typedef struct MbCodeSymbol {
 } MbCodeSymbol;
 typedef struct MbCodeSpace {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } MbCodeSpace;
 typedef struct MbCodeOptionSpace {
     uint32_t tag;
@@ -2787,15 +2750,9 @@ typedef struct MbCodeTarget {
 } MbCodeTarget;
 typedef struct MbCodePositionPart {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } MbCodePositionPart;
 typedef struct MbCodePositionField {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } MbCodePositionField;
 typedef struct MbCodePositionRow {
     MbCodePositionPart part;
@@ -2891,9 +2848,6 @@ typedef struct MbCodeOptionUnwindFrame {
 } MbCodeOptionUnwindFrame;
 typedef struct MbCodeUnwindAction {
     uint32_t tag;
-    union {
-        uint8_t _empty;
-    } data;
 } MbCodeUnwindAction;
 typedef struct MbCodeOptionUnwindAction {
     uint32_t tag;

@@ -2190,6 +2190,7 @@ static bool compute_struct_layout(
             return false;
         }
         fields[i].name = mb_arena_copy_str(env->arena, st->fields[i].name);
+        fields[i].ty = st->fields[i].ty;
         fields[i].offset = aligned_off;
         fields[i].size = fl.size;
         fields[i].align = fl.align;
@@ -2402,8 +2403,9 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return true;
                 case MB_PRIM_U128:
                 case MB_PRIM_I128:
+                    /* mblaze_core.h stores two 64-bit limbs, never a native i128. */
                     out_layout->size = 16u;
-                    out_layout->align = 16u;
+                    out_layout->align = 8u;
                     return true;
                 case MB_PRIM_USIZE:
                 case MB_PRIM_ISIZE:
@@ -2430,7 +2432,8 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
         case MB_TY_RAW_PTR:
             if (ty->inner != NULL &&
                 ((ty->inner->kind == MB_TY_PRIM && ty->inner->prim == MB_PRIM_STR) ||
-                 ty->inner->kind == MB_TY_SLICE ||
+                 (ty->inner->kind == MB_TY_SLICE && ty->inner->is_unsized_slice) ||
+                 ty->inner->is_dst_struct ||
                  ty->inner->kind == MB_TY_DYN_TRAIT)) {
                 out_layout->size = env->ptr_size * 2u;
                 out_layout->align = env->ptr_align;
@@ -2495,6 +2498,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 mb_strbuf_init(&nsb);
                 mb_strbuf_push_u64(&nsb, (uint64_t)i);
                 fields[i].name = mb_arena_copy_str(env->arena, mb_strbuf_as_str(&nsb));
+                fields[i].ty = ty->type_args[i];
                 mb_strbuf_free(&nsb);
                 fields[i].offset = aligned_off;
                 fields[i].size = fl.size;
@@ -2592,21 +2596,34 @@ bool mb_const_offset_of(
     MbStr field_name,
     uint64_t *out_offset
 ) {
-    MbTypeLayout layout;
-    size_t i;
-    if (!mb_const_layout_of_type(env, ty, &layout)) {
-        return false;
-    }
-    for (i = 0u; i < layout.field_count; i += 1u) {
-        if (mb_str_eq(layout.fields[i].name, field_name)) {
-            if (out_offset != NULL) {
-                *out_offset = layout.fields[i].offset;
-            }
-            return true;
+    uint64_t offset = 0u;
+    MbStr path = field_name;
+    for (;;) {
+        MbTypeLayout layout;
+        MbStr part = path;
+        size_t i;
+        if (!mb_const_layout_of_type(env, ty, &layout)) { return false; }
+        part.len = 0u;
+        while (part.len < path.len && path.ptr[part.len] != '.') { part.len++; }
+        for (i = 0u; i < layout.field_count; i += 1u) {
+            if (mb_str_eq(layout.fields[i].name, part)) { break; }
         }
+        if (i == layout.field_count || part.len == 0u) {
+            ce_set_err_named(env, MB_CERR_UNKNOWN_FIELD, ty->span, "unknown field in offset_of: ", field_name);
+            return false;
+        }
+        if (offset > UINT64_MAX - layout.fields[i].offset) {
+            ce_set_err(env, MB_CERR_OVERFLOW, ty->span, "nested field offset overflow");
+            return false;
+        }
+        offset += layout.fields[i].offset;
+        if (part.len == path.len) { break; }
+        ty = layout.fields[i].ty;
+        path.ptr += part.len + 1u;
+        path.len -= part.len + 1u;
     }
-    ce_set_err_named(env, MB_CERR_UNKNOWN_FIELD, ty->span, "unknown field in offset_of: ", field_name);
-    return false;
+    if (out_offset != NULL) { *out_offset = offset; }
+    return true;
 }
 
 /* =========================================================================
@@ -5210,8 +5227,10 @@ static bool eval_layout_intrinsic_call(
     MbConstEnv *env,
     const MbExpr *expr,
     MbConstVal *out,
+    MbFlow *flow,
     bool *handled
 ) {
+    MbType sequence = {0};
     bool is_size_of = false;
     bool is_align_of = false;
     bool is_offset_of = false;
@@ -5272,6 +5291,30 @@ static bool eval_layout_intrinsic_call(
     if (target_ty == NULL) {
         ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, expr->span, "layout intrinsic missing target type argument");
         return false;
+    }
+    if ((is_size_of || is_align_of) && expr->arg_count == 1u) {
+        /* *_of_val measures the referent. A slice argument carries its
+         * length, whereas a reference to a slice reference measures the pair. */
+        const MbType *arg = expr->args[0]->resolved_ty;
+        MbConstVal val;
+        if (!eval_expr_flow(env, expr->args[0], MB_PRIM_NONE, &val, flow)) { return false; }
+        if (flow->kind != MB_FLOW_NONE) { return true; }
+        if (target_ty->kind == MB_TY_PRIM && target_ty->prim == MB_PRIM_STR && val.kind == MB_CVAL_STR) {
+            *out = mb_cval_u64(is_size_of ? (uint64_t)val.v.str.len : 1u, MB_PRIM_USIZE);
+            return true;
+        }
+        if (target_ty->kind == MB_TY_SLICE &&
+            (target_ty->is_unsized_slice || (arg != NULL && arg->kind == MB_TY_SLICE))) {
+            if (!cval_is_slice(&val)) {
+                ce_set_err(env, MB_CERR_UNKNOWN_LAYOUT, expr->span, "slice length unavailable for value layout");
+                return false;
+            }
+            sequence.kind = MB_TY_ARRAY;
+            sequence.span = expr->span;
+            sequence.inner = target_ty->inner;
+            sequence.array_len = (uint64_t)cval_seq_len(&val);
+            target_ty = &sequence;
+        }
     }
     if (is_size_of) {
         uint64_t sz = 0u;
@@ -5947,7 +5990,7 @@ static bool eval_expr_flow(
                 *out = reflect_const_id(env->arena, expr->resolved_array_len);
                 return true;
             }
-            if (!eval_layout_intrinsic_call(env, expr, out, &handled)) {
+            if (!eval_layout_intrinsic_call(env, expr, out, flow, &handled)) {
                 return false;
             }
             if (handled) {

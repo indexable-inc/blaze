@@ -2,7 +2,7 @@
 # Zero dependencies: builds cleanly with Clang, GCC, TinyCC, or CompCert.
 
 CC ?= cc
-CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion
+CFLAGS ?= -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wsign-conversion
 SANFLAGS ?= -fsanitize=address,undefined
 
 SRCS := \
@@ -21,6 +21,7 @@ SRCS := \
 	src/main.c
 
 OUT ?= /tmp/mblaze
+TEST_TEMP_FLAG := '-DMB_TEST_TEMP_DIR="$(abspath $(dir $(OUT)))"'
 PARALLEL_OBJ_DIR := $(OUT).obj
 PARALLEL_OBJS := $(patsubst src/%.c,$(PARALLEL_OBJ_DIR)/%.o,$(SRCS))
 WORKSPACE_CRATES ?= blaze-memchr blaze-ids blaze-id blaze-code
@@ -33,14 +34,14 @@ mblaze: $(SRCS)
 	$(CC) $(CFLAGS) $(SANFLAGS) $(SRCS) -o $(OUT)
 
 mblaze-parallel: $(PARALLEL_OBJS)
-	$(CC) $(CFLAGS) -Wsign-conversion $(SANFLAGS) $(PARALLEL_OBJS) -o $(OUT)
+	$(CC) $(CFLAGS) $(SANFLAGS) $(PARALLEL_OBJS) -o $(OUT)
 
 $(PARALLEL_OBJ_DIR):
 	mkdir -p "$@"
 
 # Recompile each translation unit so CC, CFLAGS and SANFLAGS can change between runs.
 $(PARALLEL_OBJS): $(PARALLEL_OBJ_DIR)/%.o: src/%.c force-parallel-object | $(PARALLEL_OBJ_DIR)
-	$(CC) $(CFLAGS) -Wsign-conversion $(SANFLAGS) -c "$<" -o "$@"
+	$(CC) $(CFLAGS) $(SANFLAGS) -c "$<" -o "$@"
 
 error-census: src/diag.c src/diag.h src/error_census.c
 	$(CC) $(CFLAGS) $(SANFLAGS) src/diag.c src/error_census.c -o /tmp/mblaze_error_census
@@ -69,13 +70,16 @@ test-workspace-c99:
 test-engines:
 	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/trait_solver.c tests/test_trait_solver.c -o "$(OUT)_test_ts" && "$(abspath $(OUT))_test_ts"
 	$(CC) $(CFLAGS) $(SANFLAGS) src/arena.c src/const_eval.c tests/test_const_eval.c -o "$(OUT)_test_ce" && "$(abspath $(OUT))_test_ce"
-	$(CC) $(CFLAGS) $(SANFLAGS) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
+	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) -I runtime tests/test_runtime_shims.c -o "$(OUT)_test_rt" && "$(abspath $(OUT))_test_rt"
 	rm -f "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt"
 
-test: test-engines test-diag
-	$(CC) $(CFLAGS) tests/verify_stage0.c -o /tmp/mblaze_verify_stage0
-	cd ../.. && /tmp/mblaze_verify_stage0 --ladder $(OUT) tools/mblaze $(CC) "$(SANFLAGS)"
-	rm -f /tmp/mblaze_verify_stage0
+test: test-engines test-diag test-abi-contract test-ladder
+
+.PHONY: test-ladder
+test-ladder: mblaze
+	$(CC) $(CFLAGS) $(SANFLAGS) $(TEST_TEMP_FLAG) tests/verify_stage0.c -o $(abspath $(OUT))_verify_stage0
+	cd ../.. && $(abspath $(OUT))_verify_stage0 --ladder "$(abspath $(OUT))" tools/mblaze $(CC) "$(SANFLAGS)"
+	rm -f $(abspath $(OUT))_verify_stage0
 
 verify-chain:
 	$(CC) $(CFLAGS) src/verify_chain.c -o /tmp/mblaze_verify_chain
@@ -83,7 +87,7 @@ verify-chain:
 	rm -f /tmp/mblaze_verify_chain
 
 clean:
-	rm -f $(OUT) "$(OUT)_test_diag" /tmp/mblaze_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
+	rm -f $(OUT) "$(OUT)_test_diag" $(abspath $(OUT))_verify_stage0 /tmp/mblaze_verify_chain "$(OUT)_test_ts" "$(OUT)_test_ce" "$(OUT)_test_rt" /tmp/mblaze_test_ts /tmp/mblaze_test_ce /tmp/mblaze_test_rt /tmp/mblaze_test_diag /tmp/mblaze_error_census
 	rm -f $(PARALLEL_OBJS)
 	if test -d "$(PARALLEL_OBJ_DIR)"; then rmdir "$(PARALLEL_OBJ_DIR)"; fi
 
@@ -91,7 +95,7 @@ BOOTSTRAP_OUT ?= $(OUT)-bootstrap
 STAGE0_OUT ?= $(OUT)-stage0
 STAGE1_OUT ?= $(OUT)-stage1
 STAGE1_TEST_OUT ?= $(OUT)-test-stage1-driver
-STAGE1_CFLAGS := $(CFLAGS) -Wsign-conversion $(SANFLAGS)
+STAGE1_CFLAGS := $(CFLAGS) $(SANFLAGS)
 
 .PHONY: mblaze-stage0 bootstrap stage1-live test-stage1-driver
 
@@ -105,5 +109,16 @@ stage1-live: mblaze-stage0 bootstrap
 	cd ../.. && "$(abspath $(BOOTSTRAP_OUT))" --stage1-live --sanitize --cc "$(CC)" --mblaze-bin "$(abspath $(STAGE0_OUT))" --out-dir "$(abspath $(STAGE1_OUT))"
 
 test-stage1-driver: mblaze-stage0
-	$(CC) $(STAGE1_CFLAGS) tests/test_stage1_driver.c -o "$(STAGE1_TEST_OUT)"
+	$(CC) $(STAGE1_CFLAGS) $(TEST_TEMP_FLAG) tests/test_stage1_driver.c -o "$(STAGE1_TEST_OUT)"
 	cd ../.. && "$(abspath $(STAGE1_TEST_OUT))" "$(abspath $(STAGE0_OUT))" "$(CC)"
+
+.PHONY: test-abi-contract
+test-abi-contract: mblaze
+	$(CC) $(STAGE1_CFLAGS) -I src src/abi_layout.c tests/test_abi_layout.c -o "$(OUT)_layout_test"
+	"$(abspath $(OUT))_layout_test"
+	rm -f "$(OUT)_layout_test"
+	$(CC) $(STAGE1_CFLAGS) -I runtime tests/test_abi_contract.c -o "$(OUT)_contract_test"
+	"$(abspath $(OUT))_contract_test" "$(abspath $(OUT))" "$(CC)"
+	$(CC) $(STAGE1_CFLAGS) -I src src/hop_chain.c tests/test_hop_chain.c -o "$(OUT)_receipt_test"
+	"$(abspath $(OUT))_receipt_test"
+	rm -f "$(OUT)_contract_test" "$(OUT)_receipt_test"

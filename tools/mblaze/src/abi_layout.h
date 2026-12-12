@@ -40,8 +40,7 @@ typedef struct MbAbiTarget {
     uint64_t ptr_size;        /* 8 on 64-bit, 4 on 32-bit/wasm32 */
     uint64_t ptr_align;       /* pointer alignment in bytes */
     uint64_t max_align;       /* target maximum natural primitive alignment */
-    uint64_t i128_align;      /* alignment of i128/u128 (16 on modern Rust targets) */
-    uint64_t i64_align;       /* alignment of i64/u64 (8 on 64-bit/wasm32) */
+    uint64_t i64_align;       /* also the alignment of the two-limb i128/u128 */
     uint64_t f64_align;       /* alignment of f64 (8 on 64-bit/wasm32) */
     uint64_t c_enum_min_size; /* minimum size of #[repr(C)] enum (4 on SysV/Darwin/Win/wasm32) */
     bool     is_little_endian;

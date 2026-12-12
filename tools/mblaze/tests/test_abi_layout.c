@@ -174,8 +174,8 @@ static void test_primitives_and_pointers(void) {
             { MB_ABI_PRIM_U32,   4u,  4u,  4u,  4u },
             { MB_ABI_PRIM_I64,   8u,  8u,  8u,  8u },
             { MB_ABI_PRIM_U64,   8u,  8u,  8u,  8u },
-            { MB_ABI_PRIM_I128, 16u, 16u, 16u, 16u },
-            { MB_ABI_PRIM_U128, 16u, 16u, 16u, 16u },
+            { MB_ABI_PRIM_I128, 16u,  8u, 16u,  8u },
+            { MB_ABI_PRIM_U128, 16u,  8u, 16u,  8u },
             { MB_ABI_PRIM_ISIZE, 8u,  8u,  4u,  4u },
             { MB_ABI_PRIM_USIZE, 8u,  8u,  4u,  4u },
             { MB_ABI_PRIM_F32,   4u,  4u,  4u,  4u },
@@ -268,6 +268,20 @@ static void test_structs_unions_and_live_c99(void) {
     unit_ty = mb_abi_add_prim(&ctx, MB_ABI_PRIM_UNIT);
     nz32_ty = mb_abi_add_prim(&ctx, MB_ABI_PRIM_NONZERO_U32);
     phantom_ty = mb_abi_add_phantom(&ctx);
+
+    /* Match the signed and unsigned records in 60_abi_layout_contract.rs. */
+    for (size_t i = 0; i < 2u; ++i) {
+        MbAbiTypeId wide = mb_abi_add_prim(&ctx, i == 0u ? MB_ABI_PRIM_U128 : MB_ABI_PRIM_I128);
+        MbAbiFieldDef fields[] = { { "tag", u8_ty }, { "val", wide } };
+        MbAbiTypeId record = mb_abi_add_struct(&ctx, i == 0u ? "Unsigned" : "Signed",
+                                               mb_repr_c(), fields, 2u);
+        MbLayErr err = mb_layout_compute(&ctx, record, &lay);
+        CHECK(err == MB_LAY_OK, "repr(C) wide integer record");
+        if (err != MB_LAY_OK) { continue; }
+        CHECK_EQ_U64(lay->size, 24, "wide record size");
+        CHECK_EQ_U64(lay->align, 8, "wide record alignment");
+        CHECK_EQ_U64(lay->field_offsets[1], 8, "wide payload offset");
+    }
 
     /* #[repr(C)] vs live C99 RefCStruct */
     {

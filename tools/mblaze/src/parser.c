@@ -3804,6 +3804,19 @@ static MbExpr *parse_expr(MbParser *p, int min_prec, bool allow_struct_lit) {
     return parse_expr_rhs(p, lhs, min_prec, allow_struct_lit);
 }
 
+/* Keep the signature and definition site. No expression may be resolved or
+ * constant-folded as a substitute for the original comptime-only body. */
+static void erase_comptime_body(MbParser *p, MbItem *fn) {
+    MbErasedBody *site;
+    if (fn->kind != MB_ITEM_FN || fn->body == NULL) { return; }
+    site = (MbErasedBody *)mb_arena_alloc(p->arena, sizeof(*site), 8u);
+    site->name = fn->name;
+    site->filename = mb_arena_copy_str(p->arena, mb_str_from_cstr(
+        p->filename != NULL ? p->filename : "<input>"));
+    fn->comptime_erased = site;
+    fn->body = NULL;
+}
+
 static MbExpr *parse_block(MbParser *p) {
     MbSpan sp = p_cur(p)->span;
     MbVec stmts;
@@ -3816,15 +3829,16 @@ static MbExpr *parse_block(MbParser *p) {
     vec_init(&stmts, sizeof(MbStmt *));
 
     while (!p_at(p, MB_TOK_RBRACE) && !p_at(p, MB_TOK_EOF)) {
+        bool is_comptime = false;
         if (p_eat(p, MB_TOK_SEMI)) {
             continue;
         }
         if (p_at(p, MB_TOK_HASH) && p_peek(p, 1u)->kind == MB_TOK_LBRACKET) {
-            if (!parse_outer_attrs(p, NULL)) {
+            if (!parse_outer_attrs_ex(p, NULL, NULL, &is_comptime, NULL, NULL, NULL)) {
                 vec_free(&stmts);
                 return NULL;
             }
-            continue;
+            if (!is_comptime) { continue; }
         }
         if (p_at(p, MB_TOK_KW_LET)) {
             MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
@@ -3971,6 +3985,7 @@ static MbExpr *parse_block(MbParser *p) {
             st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);
             st->kind = MB_STMT_ITEM;
             st->span = li->span;
+            if (is_comptime) { erase_comptime_body(p, li); }
             st->item = li;
             if (!vec_push(&stmts, &st)) {
                 vec_free(&stmts);
@@ -4846,7 +4861,8 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
         bool m_const = false;
         bool m_unsafe = false;
         bool skip_test = false;
-        if (!parse_outer_attrs(p, &skip_test)) {
+        bool is_comptime = false;
+        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, NULL, NULL, NULL)) {
             vec_free(&methods);
             vec_free(&assoc_types);
             vec_free(&assoc_consts);
@@ -4958,6 +4974,7 @@ static MbItem *parse_trait(MbParser *p, bool is_pub) {
                 vec_free(&assoc_consts);
                 return NULL;
             }
+            if (is_comptime) { erase_comptime_body(p, m); }
             if (!skip_test && !vec_push(&methods, &m)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
@@ -5040,7 +5057,8 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
         bool m_const = false;
         bool m_unsafe = false;
         bool skip_test = false;
-        if (!parse_outer_attrs(p, &skip_test)) {
+        bool is_comptime = false;
+        if (!parse_outer_attrs_ex(p, &skip_test, NULL, &is_comptime, NULL, NULL, NULL)) {
             vec_free(&methods);
             vec_free(&assoc_types);
             vec_free(&assoc_consts);
@@ -5129,6 +5147,7 @@ static MbItem *parse_impl(MbParser *p, bool is_unsafe) {
                 return NULL;
             }
             m->is_default = m_default;
+            if (is_comptime) { erase_comptime_body(p, m); }
             if (!skip_test && !vec_push(&methods, &m)) {
                 vec_free(&methods);
                 vec_free(&assoc_types);
@@ -5736,6 +5755,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
                 if (it == NULL) {
                     goto item_failed;
                 }
+                if (is_comptime) { erase_comptime_body(p, it); }
                 if (!skip_cfg_test && !vec_push(&items, &it)) {
                     vec_free(&items);
                     p_error(p, it->span, "out of memory");
@@ -5796,14 +5816,7 @@ static bool parse_items_into(MbParser *p, MbTokKind end_tok, MbItem ***out_items
             it->derives_copy = derives_copy;
             it->derives_clone = derives_clone;
         }
-        if (is_comptime && it->kind == MB_ITEM_FN && it->body != NULL) {
-            MbExpr *loop_blk = alloc_expr(p, MB_EXPR_BLOCK, it->span);
-            MbExpr *loop_e = alloc_expr(p, MB_EXPR_LOOP, it->span);
-            MbExpr *outer_blk = alloc_expr(p, MB_EXPR_BLOCK, it->span);
-            loop_e->then_branch = loop_blk;
-            outer_blk->tail = loop_e;
-            it->body = outer_blk;
-        }
+        if (is_comptime) { erase_comptime_body(p, it); }
         if (!vec_push(&items, &it)) {
             vec_free(&items);
             p_error(p, it->span, "out of memory");
