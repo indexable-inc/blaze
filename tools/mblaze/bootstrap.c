@@ -57,6 +57,8 @@
 #define BOOTSTRAP_MAX_CRATES 256u
 #define BOOTSTRAP_MAX_EXTRA_FLAGS 16u
 #define BOOTSTRAP_WIN32_CMDLINE_CAP 65536u
+/* The deepest Stage 1 crates need more than the default PE stack reserve. */
+#define BOOTSTRAP_WINDOWS_STACK_RESERVE "67108864"
 
 /* =========================================================================
  * Built-in FIPS 180-4 SHA-256 (pure ISO C99, zero external dependencies)
@@ -1008,7 +1010,11 @@ static void probe_compiler(const char *bin, CompilerInfo *out) {
     (void)snprintf(out->bin, sizeof(out->bin), "%s", bin);
 
 #ifdef _WIN32
-    if (strcmp(bin, "cl") == 0 || strcmp(bin, "cl.exe") == 0) {
+    const char *name = bin;
+    for (const char *part = bin; *part != '\0'; ++part) {
+        if (*part == '/' || *part == '\\') { name = part + 1; }
+    }
+    if (_stricmp(name, "cl") == 0 || _stricmp(name, "cl.exe") == 0) {
         const char *argv_cl[2];
         argv_cl[0] = bin;
         argv_cl[1] = NULL;
@@ -1171,6 +1177,7 @@ static bool cc_compile_logged(
         argv[argc++] = cc->bin;
         argv[argc++] = "/nologo";
         argv[argc++] = "/TC";
+        argv[argc++] = "/Zc:preprocessor";
         argv[argc++] = (strcmp(opt_flag, "-O0") == 0) ? "/Od" : "/O2";
         if (compile_only) {
             argv[argc++] = "/c";
@@ -1195,9 +1202,8 @@ static bool cc_compile_logged(
         }
         if (!compile_only) {
             if (argc + 2u >= BOOTSTRAP_MAX_ARGV) { return false; }
-            /* Match the Rust Windows compiler's stack reserve for recursive AST walks. */
             argv[argc++] = "/link";
-            argv[argc++] = "/STACK:16777216";
+            argv[argc++] = "/STACK:" BOOTSTRAP_WINDOWS_STACK_RESERVE;
         }
         argv[argc] = NULL;
     } else {
@@ -1222,6 +1228,15 @@ static bool cc_compile_logged(
             if (argc + 4u >= BOOTSTRAP_MAX_ARGV) { return false; }
             argv[argc++] = sources[i];
         }
+#ifdef _WIN32
+        if (!compile_only && (cc->family == CC_FAMILY_CLANG || cc->family == CC_FAMILY_GCC)) {
+            if (argc + 5u >= BOOTSTRAP_MAX_ARGV) { return false; }
+            argv[argc++] = "-Wl,--stack," BOOTSTRAP_WINDOWS_STACK_RESERVE;
+            /* GNU-style linkers need the Windows bridge's imports after the objects. */
+            argv[argc++] = "-lbcrypt";
+            argv[argc++] = "-lsynchronization";
+        }
+#endif
         argv[argc++] = "-o";
         argv[argc++] = out_path;
         argv[argc] = NULL;
@@ -1827,7 +1842,8 @@ static bool write_compile_status(
     const ParallelCompileTask *task,
     CompileStatus status,
     uint64_t mblaze_ms,
-    uint64_t cc_ms
+    uint64_t cc_ms,
+    int mblaze_exit
 ) {
     char error[512] = "";
     FILE *f;
@@ -1847,6 +1863,14 @@ static bool write_compile_status(
         if (error[0] == '\0') {
             (void)snprintf(error, sizeof(error), "command failed (see %s)",
                            status == COMPILE_FAIL_MB ? ".mb.err" : ".cc.err");
+#ifdef _WIN32
+            if (status == COMPILE_FAIL_MB && mblaze_exit != -1) {
+                (void)snprintf(error, sizeof(error), "mblaze exited with status 0x%08x (see .mb.err)",
+                               (unsigned int)mblaze_exit);
+            }
+#else
+            (void)mblaze_exit;
+#endif
         }
     }
     f = fopen(task->status_path, "w");
@@ -1904,7 +1928,7 @@ static bool run_single_compile_task(
                 (void)fprintf(stderr, "error[parallel]: mblaze failed on '%s' (exit %d)\n",
                               task->label, rc);
             }
-            return write_compile_status(task, COMPILE_FAIL_MB, mblaze_ms, UINT64_C(0));
+            return write_compile_status(task, COMPILE_FAIL_MB, mblaze_ms, UINT64_C(0), rc);
         }
     }
 
@@ -1942,7 +1966,7 @@ static bool run_single_compile_task(
     return write_compile_status(task,
                                 cc_ok && (!record || os_is_file(task->o_path))
                                     ? COMPILE_PASS_OBJ : COMPILE_FAIL_CC,
-                                mblaze_ms, os_mono_ms() - start_ms);
+                                mblaze_ms, os_mono_ms() - start_ms, -1);
 }
 
 static bool run_parallel_compile_tasks(
