@@ -884,6 +884,9 @@ static bool mb_cfg_eval_bare(const MbTargetCfg *cfg, const char *ident) {
     if (strcmp(ident, "blaze") == 0) {
         return cfg->blaze;
     }
+    if (strcmp(ident, "mblaze_windows") == 0) {
+        return cfg->target_os != NULL && strcmp(cfg->target_os, "windows") == 0;
+    }
     if (strcmp(ident, "unix") == 0) {
         return cfg->target_family != NULL && strcmp(cfg->target_family, "unix") == 0;
     }

@@ -14,7 +14,7 @@ use core::simd::num::SimdUint;
 
 use crate::Cpu;
 use crate::cpu::Path;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 use crate::vector::Avx2;
 use crate::vector::{Lookup, Portable, back, table};
 
@@ -59,7 +59,7 @@ pub fn validate(cpu: Cpu, bytes: &[u8]) -> Result<Utf8<'_>, Invalid> {
     let invalid = match cpu.path {
         Path::Scalar => first_invalid_scalar(bytes),
         Path::Portable => first_invalid::<Portable, 16>(Portable, bytes),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
         Path::Avx2(avx2) => {
             // SAFETY: `first_invalid_avx2` needs AVX2, which the `Avx2` value proves.
             unsafe { first_invalid_avx2(avx2, bytes) }
@@ -285,7 +285,7 @@ fn first_invalid<L: Lookup<N>, const N: usize>(lookup: L, bytes: &[u8]) -> Optio
     None
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 #[target_feature(enable = "avx2")]
 fn first_invalid_avx2(avx2: Avx2, bytes: &[u8]) -> Option<usize> {
     first_invalid::<Avx2, 32>(avx2, bytes)

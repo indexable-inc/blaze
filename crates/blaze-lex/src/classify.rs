@@ -21,7 +21,7 @@ use core::simd::{Mask, Simd};
 
 use crate::Cpu;
 use crate::cpu::Path;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 use crate::vector::Avx2;
 use crate::vector::{Lookup, Portable, table};
 
@@ -302,7 +302,7 @@ fn pick_16<L: Lookup<16>, S: Selection<K>, const K: usize>(lookup: L, block: &[u
 }
 
 /// The vector form at `N` lanes, `64 / N` vectors a block (used by AVX2 at `N = 32`).
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 #[inline(always)]
 fn pick<L: Lookup<N>, S: Selection<K>, const N: usize, const K: usize>(lookup: L, block: &[u8; 64]) -> [u64; K] {
     let low_a = table::<N>(&S::LOW_A);
@@ -331,7 +331,7 @@ fn pick<L: Lookup<N>, S: Selection<K>, const N: usize, const K: usize>(lookup: L
     out
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 #[target_feature(enable = "avx2")]
 fn pick_avx2<S: Selection<K>, const K: usize>(avx2: Avx2, block: &[u8; 64]) -> [u64; K] {
     pick::<Avx2, S, 32, K>(avx2, block)
@@ -343,7 +343,7 @@ pub(crate) fn select<S: Selection<K>, const K: usize>(cpu: Cpu, block: &[u8; 64]
     match cpu.path {
         Path::Scalar => pick_scalar::<S, K>(block),
         Path::Portable => pick_16::<Portable, S, K>(Portable, block),
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
         Path::Avx2(avx2) => {
             // SAFETY: `pick_avx2` needs AVX2, which the `Avx2` value proves.
             unsafe { pick_avx2::<S, K>(avx2, block) }

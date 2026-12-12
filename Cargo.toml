@@ -539,6 +539,8 @@ unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(bootstrap)',
     "cfg(blaze_check)",
+    # Set by the Windows C99 bootstrap for code that needs portable lowering.
+    "cfg(mblaze_windows)",
     # Set by blaze for every crate it compiles: what needs blaze's extensions (crates/blaze-std;
     # docs/plan/design/std.md, "Two builders").
     "cfg(blaze)",

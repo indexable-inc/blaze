@@ -25,11 +25,11 @@ impl<const N: usize> Lookup<N> for Portable {
 }
 
 /// The proof that the CPU has AVX2: made only by [`Avx2::new_unchecked`].
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Avx2(());
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 impl Avx2 {
     /// # Safety
     ///
@@ -39,7 +39,7 @@ impl Avx2 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(mblaze_windows)))]
 impl Lookup<32> for Avx2 {
     #[inline(always)]
     fn lookup(self, table: Simd<u8, 32>, idx: Simd<u8, 32>) -> Simd<u8, 32> {
