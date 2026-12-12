@@ -79,7 +79,6 @@ blaze-id	2
 blaze-ids	12
 blaze-impls	1
 blaze-int	3
-blaze-item-merkle	11
 blaze-js	8
 blaze-json	4
 blaze-keyed	21

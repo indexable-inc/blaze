@@ -66,7 +66,6 @@ blaze-http	35
 blaze-hw-probe	22
 blaze-ids	89
 blaze-int	6
-blaze-item-merkle	1
 blaze-keyed	678
 blaze-kit	2
 blaze-ladder	1358

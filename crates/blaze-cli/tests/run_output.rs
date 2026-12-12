@@ -682,7 +682,7 @@ pub extern "C" fn main(argc: i32, _: *const *const u8) -> i32 {
     assert!(trailer.verify(payload).is_ok(), "verify BZBUNDL1 payload");
     let archive = blaze_launch::bundle_archive::BundleArchiveView::decode(payload).expect("decode BZBA01");
     let image = archive.boot_image();
-    let view = blaze_launch_rt::bzbi::BzbiView::verify(image).expect("verify embedded boot graph");
+    let view = blaze_launch_rt::bzex::BzexView::verify(image).expect("verify embedded boot graph");
     assert_ne!(view.header.flags & BUNDLE_HOT_IMAGE_FLAG, 0);
     assert_eq!(view.slot(0).symbol, view.header.entry_symbol, "entry symbol must occupy slot 0");
     assert_ne!(view.slot(0).code_off, u32::MAX, "entry slot must be placed");

@@ -80,13 +80,6 @@ pub(crate) struct PreparseStats {
     pub(crate) misses: u64,
 }
 
-impl PreparseStats {
-    #[inline]
-    pub(crate) fn preparse_ms(self) -> u64 {
-        self.preparse_ns / 1_000_000
-    }
-}
-
 struct PreparsedOutlinesInner {
     entries: SharedMap<OutlineCacheKey, SharedOutline<'static>, SharedAlloc<'static>>,
     preparsed_files: AtomicU64,
@@ -666,7 +659,6 @@ impl Ord for KahnPriority {
 /// Parallelism and Wave-0 pre-pass metrics recorded for `Stage::Names` (profile/stats).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct NamesParallelStats {
-    pub(crate) names_parallel_preparse_ms: u64,
     pub(crate) names_parallel_preparse_ns: u64,
     pub(crate) preparsed_files: u64,
     pub(crate) preparsed_bytes: u64,
@@ -677,6 +669,7 @@ pub(crate) struct NamesParallelStats {
     pub(crate) total_busy_ns: u64,
     pub(crate) min_start_ns: u64,
     pub(crate) max_end_ns: u64,
+    #[cfg(test)]
     pub(crate) names_avg_parallelism: f64,
 }
 
@@ -697,6 +690,7 @@ impl NamesParallelStats {
             }
         }
         self.completed_tasks = self.completed_tasks.saturating_add(1);
+        #[cfg(test)]
         self.recompute_avg();
     }
 
@@ -710,7 +704,6 @@ impl NamesParallelStats {
     /// Refreshes Wave-0 pre-pass and outline-cache counters from a single stage-wide cache.
     pub(crate) fn apply_preparse(&mut self, preparse: PreparseStats) {
         self.names_parallel_preparse_ns = preparse.preparse_ns;
-        self.names_parallel_preparse_ms = preparse.preparse_ms();
         self.preparsed_files = preparse.preparsed_files;
         self.preparsed_bytes = preparse.preparsed_bytes;
         self.outline_cache_hits = preparse.hits;
@@ -720,7 +713,6 @@ impl NamesParallelStats {
     /// Accumulates Wave-0 pre-pass and outline-cache counters across independent `run_phase` waves.
     pub(crate) fn add_preparse(&mut self, preparse: PreparseStats) {
         self.names_parallel_preparse_ns = self.names_parallel_preparse_ns.saturating_add(preparse.preparse_ns);
-        self.names_parallel_preparse_ms = self.names_parallel_preparse_ns / 1_000_000;
         self.preparsed_files = self.preparsed_files.saturating_add(preparse.preparsed_files);
         self.preparsed_bytes = self.preparsed_bytes.saturating_add(preparse.preparsed_bytes);
         self.outline_cache_hits = self.outline_cache_hits.saturating_add(preparse.hits);
@@ -728,6 +720,7 @@ impl NamesParallelStats {
     }
 
     /// Recomputes `names_avg_parallelism = total_busy_ns / wall_ns` without numeric `as` casts.
+    #[cfg(test)]
     fn recompute_avg(&mut self) {
         let wall_ns = self.max_end_ns.saturating_sub(self.min_start_ns);
         if wall_ns == 0 {
@@ -744,12 +737,13 @@ impl NamesParallelStats {
     }
 
     /// Formats one concise profile line reporting Wave-0 pre-pass + Kahn parallelism metrics.
+    #[cfg(test)]
     pub(crate) fn write_profile_line(&self, text: &mut impl core::fmt::Write) {
         use core::fmt::Write as _;
         let _ = writeln!(
             text,
             "names parallel: names_parallel_preparse_ms={}, names_max_in_flight={}, names_avg_parallelism={:.2}x (tasks={}, preparsed_files={}, preparsed_bytes={}, outline_cache_hits={}, outline_cache_misses={})",
-            self.names_parallel_preparse_ms,
+            self.names_parallel_preparse_ns / 1_000_000,
             self.names_max_in_flight,
             self.names_avg_parallelism,
             self.completed_tasks,

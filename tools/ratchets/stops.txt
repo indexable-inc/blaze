@@ -81,7 +81,6 @@ blaze-hw-probe	64
 blaze-ids	167
 blaze-impls	4
 blaze-int	41
-blaze-item-merkle	1
 blaze-js	45
 blaze-json	32
 blaze-keyed	594

@@ -2193,28 +2193,6 @@ pub(crate) enum RhsAssignKind<'ast> {
     Ty,
 }
 
-impl<'ast> RhsAssignKind<'ast> {
-    // TODO(calebcartwright)
-    // Preemptive addition for handling RHS with chains, not yet utilized.
-    // It may make more sense to construct the chain first and then check
-    // whether there are actually chain elements.
-    #[allow(dead_code)]
-    fn is_chain(&self) -> bool {
-        match self {
-            RhsAssignKind::Expr(kind, _) => {
-                matches!(
-                    kind,
-                    ast::ExprKind::Try(..)
-                        | ast::ExprKind::Field(..)
-                        | ast::ExprKind::MethodCall(..)
-                        | ast::ExprKind::Await(_, _)
-                )
-            }
-            _ => false,
-        }
-    }
-}
-
 fn rewrite_assignment(
     context: &RewriteContext<'_>,
     lhs: &ast::Expr,

@@ -75,7 +75,6 @@ blaze-html	27
 blaze-http	60
 blaze-ids	1
 blaze-int	3
-blaze-item-merkle	5
 blaze-js	31
 blaze-keyed	13
 blaze-kit	27

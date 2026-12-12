@@ -386,10 +386,6 @@ crates/blaze-git/src/worktree.rs	BGWT_MAGIC	none
 crates/blaze-git/src/worktree.rs	BGWT_VERSION	none
 crates/blaze-ladder/src/run/export_lto.rs	BUILT_LIR_CACHE_MAGIC	none
 crates/blaze-compute-quic/src/protocol.rs	WIRE_MAGIC	not persisted: QUIC distributed compute wire protocol magic
-crates/blaze-item-merkle/src/node.rs	NODE_MAGIC	none
-crates/blaze-item-merkle/src/node.rs	NODE_VERSION	none
-crates/blaze-item-merkle/src/tree.rs	TREE_MAGIC	none
-crates/blaze-item-merkle/src/tree.rs	TREE_VERSION	none
 crates/blaze-engine/src/task_table.rs	TASK_CHUNK_MAGIC	test previous_task_chunk_magic_bext_is_rejected
 crates/blaze-export/src/layout.rs	SLOT_TABLE_MAGIC	none
 crates/blaze-export/src/layout.rs	SLOT_TABLE_VERSION	none

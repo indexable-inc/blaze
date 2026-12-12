@@ -234,7 +234,7 @@ struct StubContext(*const Shared);
 unsafe impl Send for StubContext {}
 
 /// Explicit reservation offsets for [`Driver::new_with_layout`] (e.g., matching a `BZEX01`
-/// image's [`crate::bzbi::Geometry`] while keeping `Driver`'s slot words, thunks, gates, and
+/// image's [`crate::bzex::Geometry`] while keeping `Driver`'s slot words, thunks, gates, and
 /// epoch-retired area).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct DriverLayout {

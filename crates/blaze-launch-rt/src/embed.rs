@@ -1,5 +1,5 @@
 //! Clean, typed, embeddable in-process JIT runtime facade (`EmbeddedRuntime`) over
-//! `blaze-launch` + [`Driver`] + [`crate::bzbi`].
+//! `blaze-launch` + [`Driver`] + [`crate::bzex`].
 //!
 //! Embedders (game engines, plugin hosts, servers, and `blaze-cli`) load verified `BZEX01` /
 //! `BZBA01` bundles or content-addressed `CodeRecord`s directly in-process in ~5 lines:
@@ -27,8 +27,8 @@ use blaze_launch::wire::{self, List, RecordId};
 use blaze_launch::{CodeId, Slot, Tier, Txn};
 use blaze_own::SharedAlloc;
 
-use crate::bzbi::{
-    self, BzbiError, BzbiView, FixKind, Geometry, Header, NONE_U32, REACH_BYTES, HOT_BYTES, Slab,
+use crate::bzex::{
+    self, BzexError, BzexView, FixKind, Geometry, Header, NONE_U32, REACH_BYTES, HOT_BYTES, Slab,
 };
 use crate::drive::{self, Config, Driver, DriverLayout, EditError, Place, Records};
 #[cfg(unix)]
@@ -37,9 +37,9 @@ use crate::sys::{self, Data, SysError};
 use crate::table::{Birth, Shared};
 
 #[cfg(target_os = "linux")]
-pub(crate) use bzbi::SealedImage as CachedImage;
+pub(crate) use bzex::SealedImage as CachedImage;
 #[cfg(not(target_os = "linux"))]
-pub(crate) use bzbi::PinnedImage as CachedImage;
+pub(crate) use bzex::PinnedImage as CachedImage;
 
 /// Retain one immutable backing between invocations. A new key evicts the
 /// previous backing without disturbing concurrent installs. No cache lock
@@ -74,13 +74,13 @@ impl ImageCache {
 /// Only a sealed object can replace reservation pages.
 #[derive(Clone, Copy)]
 pub(crate) enum BootImage<'a> {
-    Bytes(BzbiView<'a>),
+    Bytes(BzexView<'a>),
     #[cfg(target_os = "linux")]
-    Sealed(&'a bzbi::SealedImage),
+    Sealed(&'a bzex::SealedImage),
 }
 
 impl<'a> BootImage<'a> {
-    pub(crate) fn view(self) -> BzbiView<'a> {
+    pub(crate) fn view(self) -> BzexView<'a> {
         match self {
             Self::Bytes(view) => view,
             #[cfg(target_os = "linux")]
@@ -126,7 +126,7 @@ impl<'a> BootImage<'a> {
                     }
                     let mut lo = extent.target_offset;
                     let hi = lo + extent.len;
-                    if matches!(extent.access, bzbi::ExtentAccess::PrivateData) {
+                    if matches!(extent.access, bzex::ExtentAccess::PrivateData) {
                         // SAFETY: only complete initialized pages in the exclusive data reservation.
                         unsafe { map_pages(image, &extent, data, view.data_bytes().len(), lo..hi)? };
                         data_tail = hi;
@@ -188,14 +188,14 @@ impl<'a> BootImage<'a> {
 /// bytes at base, and must never be written via a separate alias after mapping.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn map_pages(
-    image: &bzbi::SealedImage,
-    extent: &bzbi::PageMapping,
+    image: &bzex::SealedImage,
+    extent: &bzex::PageMapping,
     base: usize,
     len: usize,
     range: core::ops::Range<usize>,
 ) -> Result<(), SysError> {
     use blaze_sys::linux::{MapFlags, Prot, mmap};
-    use bzbi::ExtentAccess;
+    use bzex::ExtentAccess;
     if range.is_empty() {
         return Ok(());
     }
@@ -250,7 +250,7 @@ pub struct EmbedOpts {
     pub area_bytes: u64,
     /// Virtual writable data slab size in bytes for compact runtimes.
     pub data_bytes: usize,
-    /// Optional expected extent ID (`bzbi::record_id(bytes)`) verified on
+    /// Optional expected extent ID (`bzex::record_id(bytes)`) verified on
     /// [`EmbeddedRuntime::from_bundle_bytes`].
     pub expected_digest: Option<[u8; 32]>,
 }
@@ -460,7 +460,7 @@ pub struct ReloadReport {
 /// Lossless typed errors for [`EmbeddedRuntime`] (Rule 19: every error names what and why).
 #[derive(Debug)]
 pub enum EmbedError {
-    Bzbi(BzbiError),
+    Bzex(BzexError),
     BundleArchive(BundleArchiveError),
     Driver(drive::Error),
     Edit(EditError),
@@ -484,7 +484,7 @@ pub enum EmbedError {
 impl fmt::Display for EmbedError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            EmbedError::Bzbi(why) => write!(f, "embedded runtime BZEX01 error: {why}"),
+            EmbedError::Bzex(why) => write!(f, "embedded runtime BZEX01 error: {why}"),
             EmbedError::BundleArchive(why) => write!(f, "embedded runtime BZBA01 error: {why}"),
             EmbedError::Driver(why) => write!(f, "embedded runtime driver error: {why}"),
             EmbedError::Edit(why) => write!(f, "embedded runtime hot-swap error: {why}"),
@@ -688,7 +688,7 @@ impl Records for EmbedRecords {
 struct RuntimeResources {
     driver: Option<Driver>,
     records: Option<EmbedRecords>,
-    bzbi_data: Option<Data>,
+    bzex_data: Option<Data>,
 }
 
 impl RuntimeResources {
@@ -707,8 +707,8 @@ impl RuntimeResources {
             // SAFETY: `driver` is already unmapped above; zero threads can execute or unwind.
             unsafe { records.release() };
         }
-        if let Some(data) = self.bzbi_data.take() {
-            // SAFETY: `driver` is already unmapped above; zero threads can reference `bzbi_data`.
+        if let Some(data) = self.bzex_data.take() {
+            // SAFETY: `driver` is already unmapped above; zero threads can reference `bzex_data`.
             unsafe { data.release() };
         }
     }
@@ -729,7 +729,7 @@ pub struct EmbeddedRuntime {
     by_name: BTreeMap<String, Slot>,
     placed_slots: Vec<bool>,
     entry_slot: Option<Slot>,
-    bzbi_header: Option<Header>,
+    bzex_header: Option<Header>,
     next_txn: u64,
 }
 
@@ -747,21 +747,21 @@ impl EmbeddedRuntime {
             resources: RuntimeResources {
                 driver: Some(driver),
                 records: Some(records),
-                bzbi_data: None,
+                bzex_data: None,
             },
             shared,
             by_symbol: BTreeMap::new(),
             by_name: BTreeMap::new(),
             placed_slots: Vec::new(),
             entry_slot: None,
-            bzbi_header: None,
+            bzex_header: None,
             next_txn: 1,
         })
     }
 
     /// Loads a `BZEX01` boot image (or `BZBA01` self-contained bundle archive) directly in-process:
     ///
-    /// 1. Verifies the manifest root, extent identities and structural invariants ([`BzbiView::verify`]).
+    /// 1. Verifies the manifest root, extent identities and structural invariants ([`BzexView::verify`]).
     /// 2. Maps dual-view RX/RW executable memory via [`Driver`] and writable data slab via [`Data`].
     /// 3. Resolves external symbols explicitly through `resolver` and applies all rebase fixes in 1 pass.
     /// 4. Populates entry thunks & slot words and flushes icache in 1 [`crate::sys::CodePatchBatch`].
@@ -783,15 +783,15 @@ impl EmbeddedRuntime {
         };
 
         let verify_error = |why| match (why, opts.expected_digest) {
-            (BzbiError::DigestMismatch, Some(expected)) => {
-                let got = bzbi::record_id(boot_bytes);
+            (BzexError::DigestMismatch, Some(expected)) => {
+                let got = bzex::record_id(boot_bytes);
                 if got == expected {
-                    EmbedError::Bzbi(BzbiError::DigestMismatch)
+                    EmbedError::Bzex(BzexError::DigestMismatch)
                 } else {
                     EmbedError::DigestMismatch { what: "BZEX01 record", expected, got }
                 }
             }
-            (other, _) => EmbedError::Bzbi(other),
+            (other, _) => EmbedError::Bzex(other),
         };
         if let Some(expected) = opts.expected_digest {
             let image = IMAGE_CACHE.get_or_prepare(expected, || CachedImage::new(boot_bytes, expected))
@@ -799,14 +799,14 @@ impl EmbeddedRuntime {
             // The bytes API promises to check the caller's actual input, even
             // when an earlier launch already authenticated the requested id.
             if image.view().raw() != boot_bytes {
-                return Err(verify_error(BzbiError::DigestMismatch));
+                return Err(verify_error(BzexError::DigestMismatch));
             }
             #[cfg(target_os = "linux")]
             return Self::from_sealed_image(&image, resolver, opts);
             #[cfg(not(target_os = "linux"))]
             return Self::from_image(BootImage::Bytes(image.view()), resolver, opts);
         }
-        let verified = bzbi::VerifiedImage::verify(boot_bytes, opts.expected_digest)
+        let verified = bzex::VerifiedImage::verify(boot_bytes, opts.expected_digest)
             .map_err(verify_error)?;
         Self::from_image(BootImage::Bytes(verified.view()), resolver, opts)
     }
@@ -815,7 +815,7 @@ impl EmbeddedRuntime {
     /// The caller can drop the handle once construction returns.
     #[cfg(target_os = "linux")]
     pub fn from_sealed_image<R: OutsideResolver>(
-        image: &bzbi::SealedImage,
+        image: &bzex::SealedImage,
         resolver: &R,
         opts: EmbedOpts,
     ) -> Result<Self, EmbedError> {
@@ -837,7 +837,7 @@ impl EmbeddedRuntime {
         opts: EmbedOpts,
     ) -> Result<Self, EmbedError> {
         let view = image.view();
-        if (view.header.flags & bzbi::FLAG_HAS_TLS) != 0 {
+        if (view.header.flags & bzex::FLAG_HAS_TLS) != 0 {
             return Err(EmbedError::UnsupportedFeature {
                 what: "BZEX01 thread-locals require full RunMode",
             });
@@ -845,39 +845,39 @@ impl EmbeddedRuntime {
 
         let page = sys::page().map_err(EmbedError::Sys)?;
         let img_page = usize::try_from(view.header.geometry.page_size)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "page_size" }))?;
+            .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "page_size" }))?;
         if img_page != page {
             return Err(EmbedError::PageSizeMismatch { image: img_page, host: page });
         }
 
         let geom: Geometry = view.header.geometry;
         let area_start = usize::try_from(geom.area_start)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "area_start" }))?;
+            .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "area_start" }))?;
         let area_reserved = usize::try_from(view.header.area_reserved_len)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "area_reserved_len" }))?;
+            .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "area_reserved_len" }))?;
         let dynamic_area = area_start
             .checked_add(area_reserved)
             .and_then(|end| end.checked_next_multiple_of(page))
-            .ok_or(EmbedError::Bzbi(BzbiError::Overflow { what: "dynamic_area" }))?;
+            .ok_or(EmbedError::Bzex(BzexError::Overflow { what: "dynamic_area" }))?;
         let hot_limit = REACH_BYTES - HOT_BYTES;
         if dynamic_area >= hot_limit {
-            return Err(EmbedError::Bzbi(BzbiError::BadSection {
+            return Err(EmbedError::Bzex(BzexError::BadSection {
                 what: "BZEX01 area leaves no room for dynamic hot-swap area",
             }));
         }
         let dynamic_area_len = ((hot_limit - dynamic_area) & !(page - 1)) as u64;
         if dynamic_area_len == 0 {
-            return Err(EmbedError::Bzbi(BzbiError::BadSection {
+            return Err(EmbedError::Bzex(BzexError::BadSection {
                 what: "dynamic hot-swap area rounded to zero pages",
             }));
         }
 
         let layout = DriverLayout {
-            slots: bzbi::MOST_SLOTS as u32,
+            slots: bzex::MOST_SLOTS as u32,
             stubs: usize::try_from(geom.stubs)
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "stubs" }))?,
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "stubs" }))?,
             thunks: usize::try_from(geom.thunks)
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "thunks" }))?,
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "thunks" }))?,
             area: dynamic_area,
             area_len: dynamic_area_len,
         };
@@ -888,17 +888,17 @@ impl EmbeddedRuntime {
         let mut resources = RuntimeResources {
             driver: Some(driver),
             records: Some(EmbedRecords::new(opts.data_bytes)),
-            bzbi_data: None,
+            bzex_data: None,
         };
 
         // Map and populate writable BZEX01 data slab if needed.
         let data_reserved = usize::try_from(view.header.data_reserved_len)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "data_reserved_len" }))?;
+            .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "data_reserved_len" }))?;
         let data_base: u64 = if data_reserved > 0 {
             let map_len = data_reserved.next_multiple_of(page);
             let mut data = Data::map(map_len).map_err(EmbedError::Sys)?;
             let base = data.reserve(data_reserved, 1).map_err(EmbedError::Sys)? as u64;
-            resources.bzbi_data = Some(data);
+            resources.bzex_data = Some(data);
             base
         } else {
             0
@@ -916,41 +916,41 @@ impl EmbeddedRuntime {
         let outside_count = view.outside_count();
         let mut outside_addrs = Vec::with_capacity(outside_count);
         for i in 0..outside_count {
-            let entry = view.outside_entry(i).map_err(EmbedError::Bzbi)?;
+            let entry = view.outside_entry(i).map_err(EmbedError::Bzex)?;
             let name = view
                 .outside_name(entry)
-                .ok_or(EmbedError::Bzbi(BzbiError::BadSection { what: "invalid outside name" }))?;
+                .ok_or(EmbedError::Bzex(BzexError::BadSection { what: "invalid outside name" }))?;
             let addr = match resolver.resolve(name) {
                 Some(addr) => addr,
                 None if entry.weak => 0,
                 None => return Err(EmbedError::UnresolvedExternal { name: name.to_owned() }),
             };
             let word_off = usize::try_from(geom.outside_word_off(i as u32))
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "outside_word_off" }))?;
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "outside_word_off" }))?;
             driver.code_mut().store(word_off, addr).map_err(EmbedError::Sys)?;
             outside_addrs.push(addr);
         }
 
         image.rebase(driver.code_mut(), data_base as usize, &outside_addrs, |off, delta| {
-            resources.bzbi_data.as_mut().expect("validated BZEX01 data fix").add_u64_le(off, delta)
+            resources.bzex_data.as_mut().expect("validated BZEX01 data fix").add_u64_le(off, delta)
         }).map_err(EmbedError::Sys)?;
 
         // 4. Populate static pointer words.
         for i in 0..view.static_count() {
-            let st = view.static_entry(i).map_err(EmbedError::Bzbi)?;
+            let st = view.static_entry(i).map_err(EmbedError::Bzex)?;
             let addr = match st.room {
                 Slab::Area => code_base + area_start as u64 + u64::from(st.off),
                 Slab::Data => data_base + u64::from(st.off),
             };
             let word_off = usize::try_from(geom.static_word_off(i as u32))
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "static_word_off" }))?;
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "static_word_off" }))?;
             driver.code_mut().store(word_off, addr).map_err(EmbedError::Sys)?;
         }
 
         // 5. Declare all slots via Driver (writes stubs & thunks at `geom.stubs` / `geom.thunks`).
         let slot_count = view.slot_count();
         let slot_count_u32 = u32::try_from(slot_count)
-            .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "slot_count" }))?;
+            .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "slot_count" }))?;
         driver.declare(slot_count_u32).map_err(EmbedError::Driver)?;
 
         let mut by_symbol = BTreeMap::new();
@@ -960,15 +960,15 @@ impl EmbeddedRuntime {
             let entry = view.slot(i);
             let thunk_addr = driver.thunk(slot).ok_or(EmbedError::SlotUnplaced { slot })? as u64;
             let addr_word_off = usize::try_from(geom.address_word_off(i as u32))
-                .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "address_word_off" }))?;
+                .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "address_word_off" }))?;
             driver.code_mut().store(addr_word_off, thunk_addr).map_err(EmbedError::Sys)?;
 
             if entry.code_off != NONE_U32 {
                 let code_off = usize::try_from(entry.code_off)
-                    .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "code_off" }))?;
+                    .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "code_off" }))?;
                 let body_addr = driver.code_base() + area_start + code_off;
                 let slot_word_off = usize::try_from(geom.slot_word_off(i as u32))
-                    .map_err(|_| EmbedError::Bzbi(BzbiError::Overflow { what: "slot_word_off" }))?;
+                    .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "slot_word_off" }))?;
                 driver.code_mut().store(slot_word_off, body_addr as u64).map_err(EmbedError::Sys)?;
                 driver.set_initial_target(slot, body_addr);
                 placed_slots.push(true);
@@ -994,7 +994,7 @@ impl EmbeddedRuntime {
             by_name: BTreeMap::new(),
             placed_slots,
             entry_slot: Some(Slot(0)),
-            bzbi_header: Some(view.header),
+            bzex_header: Some(view.header),
             next_txn: 1,
         })
     }
@@ -1025,23 +1025,23 @@ impl EmbeddedRuntime {
                 });
             }
             let header = ManifestHeader::parse(&bytes)
-                .map_err(|why| EmbedError::Bzbi(BzbiError::Manifest(why)))?;
+                .map_err(|why| EmbedError::Bzex(BzexError::Manifest(why)))?;
             let expected = if header.mode == ExtentManifestMode::LocalStore {
-                let (_, extent) = bzbi::local_extent(&bytes, root_id.0).map_err(EmbedError::Bzbi)?;
+                let (_, extent) = bzex::local_extent(&bytes, root_id.0).map_err(EmbedError::Bzex)?;
                 let id = RecordId(extent.id.0);
                 bytes.clear();
                 if !store.read_record(id, &mut bytes).map_err(EmbedError::Store)? {
                     return Err(EmbedError::RecordNotFound { id });
                 }
                 if bytes.len() as u64 != extent.len {
-                    return Err(EmbedError::Bzbi(BzbiError::BadSection { what: "local image length" }));
+                    return Err(EmbedError::Bzex(BzexError::BadSection { what: "local image length" }));
                 }
                 id.0
             } else {
                 root_id.0
             };
             // Require a single inline boot image, including after a store lookup.
-            bzbi::image_header(&bytes).map_err(EmbedError::Bzbi)?;
+            bzex::image_header(&bytes).map_err(EmbedError::Bzex)?;
             opts.expected_digest = Some(expected);
             return Self::from_bundle_bytes(&bytes, resolver, opts);
         }
@@ -1119,7 +1119,7 @@ impl EmbeddedRuntime {
     /// Returns the verified [`LoadedBundle`] metadata if this runtime was loaded from a `BZEX01`
     /// bundle.
     pub fn loaded_bundle(&self) -> Option<LoadedBundle> {
-        let header = self.bzbi_header?;
+        let header = self.bzex_header?;
         let entry = self.entry()?;
         Some(LoadedBundle { header, entry, slot_count: self.placed_slots.len() })
     }
@@ -1582,8 +1582,8 @@ mod tests {
 
     /// Builds a valid, BLAKE3-verified `BZEX01` image containing multiple exported functions and
     /// one external symbol (`host_bias`) rebased into `relro`.
-    fn build_test_bzbi(funcs: &[(&str, Vec<u8>)], outside_name: &str) -> Vec<u8> {
-        let page = bzbi::host_page_size();
+    fn build_test_bzex(funcs: &[(&str, Vec<u8>)], outside_name: &str) -> Vec<u8> {
+        let page = bzex::host_page_size();
         let geom = Geometry::for_page_size(page).expect("host geometry");
         let to_u32 = |v: usize| u32::try_from(v).expect("u32");
 
@@ -1637,8 +1637,8 @@ mod tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
         buf.extend_from_slice(&[0u8; 32]); // opt_digest
         buf.extend_from_slice(&[0u8; 8]); // reserved2
-        assert_eq!(buf.len(), crate::bzbi::TABLE_START);
-        buf.resize(crate::bzbi::HEADER_LEN, 0);
+        assert_eq!(buf.len(), crate::bzex::TABLE_START);
+        buf.resize(crate::bzex::HEADER_LEN, 0);
 
         let pad8 = |out: &mut Vec<u8>| {
             let padded = out.len().next_multiple_of(8);
@@ -1691,15 +1691,15 @@ mod tests {
         pad8(&mut buf);
         // 9. unwind_spans (empty)
 
-        crate::bzbi::seal_image(&mut buf).expect("seal test image");
+        crate::bzex::seal_image(&mut buf).expect("seal test image");
         buf
     }
 
     #[test]
     fn image_cache_reuses_concurrent_publication_and_keeps_live_readers() {
         let cache = ImageCache(std::sync::Mutex::new(None));
-        let bytes = build_test_bzbi(&[("answer", emit_ret_const(42))], "host_sym");
-        let id = bzbi::record_id(&bytes);
+        let bytes = build_test_bzex(&[("answer", emit_ret_const(42))], "host_sym");
+        let id = bzex::record_id(&bytes);
         let mut winner = None;
         let image = cache.get_or_prepare(id, || {
             // Simulate a second miss publishing while the first is preparing.
@@ -1709,8 +1709,8 @@ mod tests {
         assert!(Arc::ptr_eq(&image, &winner.expect("winner")));
         let hit = cache.get_or_prepare(id, || Err(())).expect("no new read");
         assert!(Arc::ptr_eq(&image, &hit));
-        let next = build_test_bzbi(&[("answer", emit_ret_const(43))], "host_sym");
-        let next_id = bzbi::record_id(&next);
+        let next = build_test_bzex(&[("answer", emit_ret_const(43))], "host_sym");
+        let next_id = bzex::record_id(&next);
         cache.get_or_prepare(next_id, || CachedImage::new(&next, next_id)).expect("replace");
         assert_eq!(image.view().raw(), bytes.as_slice());
     }
@@ -1721,28 +1721,28 @@ mod tests {
         let page = sys::page().expect("host page");
         let mut body = emit_ret_const(42);
         body.resize(2 * page, 0);
-        let mut bytes = build_test_bzbi(&[("answer", body)], "host_sym");
+        let mut bytes = build_test_bzex(&[("answer", body)], "host_sym");
         // Extend the relro word to two pages. Only the first needs rebasing.
         // Add initialized data aligned to the same page phase as the reservation.
-        let old_end = bzbi::HEADER_LEN + 2 * page + 8;
+        let old_end = bzex::HEADER_LEN + 2 * page + 8;
         let rows = bytes.split_off(old_end);
-        bytes.resize(bzbi::HEADER_LEN + 4 * page, 0);
-        bytes.resize(bzbi::HEADER_LEN + 5 * page, 0x31);
+        bytes.resize(bzex::HEADER_LEN + 4 * page, 0);
+        bytes.resize(bzex::HEADER_LEN + 5 * page, 0x31);
         bytes.extend_from_slice(&rows);
         for (off, len) in [(64, 4 * page), (68, 4 * page), (72, page), (76, page)] {
             let off = blaze_ids::extent::MANIFEST_HEADER_LEN + off;
             bytes[off..off + 4].copy_from_slice(&(len as u32).to_le_bytes());
         }
-        bzbi::seal_image(&mut bytes).expect("seal larger test image");
-        let id = bzbi::record_id(&bytes);
-        let sealed = bzbi::SealedImage::new(&bytes, id).expect("seal");
+        bzex::seal_image(&mut bytes).expect("seal larger test image");
+        let id = bzex::record_id(&bytes);
+        let sealed = bzex::SealedImage::new(&bytes, id).expect("seal");
         for extent in sealed.extents() {
             assert!(extent.len >= page);
             assert_eq!(extent.file_offset % page, 0);
             assert_eq!(extent.target_offset % page, 0);
         }
-        bytes[bzbi::HEADER_LEN] ^= 1;
-        assert!(matches!(bzbi::SealedImage::new(&bytes, id), Err(BzbiError::DigestMismatch)));
+        bytes[bzex::HEADER_LEN] ^= 1;
+        assert!(matches!(bzex::SealedImage::new(&bytes, id), Err(BzexError::DigestMismatch)));
         drop(bytes);
 
         let resolver = SliceResolver::new(&[("host_sym", 0x1000)]);
@@ -1756,9 +1756,9 @@ mod tests {
         let mut first = EmbeddedRuntime::from_sealed_image(&sealed, &resolver, opts).expect("first");
         let second = EmbeddedRuntime::from_sealed_image(&sealed, &resolver, opts).expect("second");
         drop(sealed);
-        let data = first.resources.bzbi_data.as_mut().expect("first data");
+        let data = first.resources.bzex_data.as_mut().expect("first data");
         data.fill(data.base(), &[0x42]).expect("private write");
-        let other = second.resources.bzbi_data.as_ref().expect("second data");
+        let other = second.resources.bzex_data.as_ref().expect("second data");
         // SAFETY: both runtimes still own live initialized pages with no guest executing.
         unsafe {
             assert_eq!(*(data.base() as *const u8), 0x42);
@@ -1789,11 +1789,11 @@ mod tests {
     }
 
     #[test]
-    fn bzbi_load_call_i64_call_bytes_atomic_hotswap_and_clean_drop() {
+    fn bzex_load_call_i64_call_bytes_atomic_hotswap_and_clean_drop() {
         let host_bias_fn: extern "C" fn() -> i64 = test_host_bias;
         let host_entries = [("host_bias", host_bias_fn as usize as u64)];
         let resolver = SliceResolver::new(&host_entries);
-        let bzbi = build_test_bzbi(
+        let bzex = build_test_bzex(
             &[
                 ("add", emit_add_bias(0)),
                 ("shift_bytes", emit_shift_bytes_plus_one()),
@@ -1802,10 +1802,10 @@ mod tests {
         );
 
         let mut opts = EmbedOpts::new(blaze_own::testing::heap().shared());
-        opts.expected_digest = Some(bzbi::record_id(&bzbi));
+        opts.expected_digest = Some(bzex::record_id(&bzex));
 
         let mut rt =
-            EmbeddedRuntime::from_bundle_bytes(&bzbi, &resolver, opts).expect("load BZEX01");
+            EmbeddedRuntime::from_bundle_bytes(&bzex, &resolver, opts).expect("load BZEX01");
         let bundle = rt.loaded_bundle().expect("bundle metadata");
         assert_eq!(bundle.slot_count, 2);
         assert_eq!(rt.symbol_count(), 2);
@@ -1859,11 +1859,11 @@ mod tests {
     }
 
     #[test]
-    fn from_store_loads_bzbi_and_code_record_and_rejects_tampering() {
+    fn from_store_loads_bzex_and_code_record_and_rejects_tampering() {
         use blaze_ids::extent::{ExtentEntry, ExtentManifestMode, ManifestHeader, ManifestRole, UnifiedExtentManifest};
-        let bzbi = build_test_bzbi(&[("answer", emit_ret_const(42))], "host_sym");
-        let bzbi_id = RecordId(bzbi::record_id(&bzbi));
-        let table = ExtentEntry { extent: bzbi::image_extent(&bzbi), startup: true }.encode();
+        let bzex = build_test_bzex(&[("answer", emit_ret_const(42))], "host_sym");
+        let bzex_id = RecordId(bzex::record_id(&bzex));
+        let table = ExtentEntry { extent: bzex::image_extent(&bzex), startup: true }.encode();
         let key = [9; 32];
         let header = UnifiedExtentManifest::encode(
             ExtentManifestMode::LocalStore, ManifestRole::BootImage, &key, &table,
@@ -1896,32 +1896,32 @@ mod tests {
         let rec_id = RecordId(blaze_blake3::hash(&encoded_rec));
 
         // Tampered BZEX01 stored under the untampered digest.
-        let mut tampered_bzbi = bzbi.clone();
-        tampered_bzbi[bzbi::HEADER_LEN] ^= 0xff;
+        let mut tampered_bzex = bzex.clone();
+        tampered_bzex[bzex::HEADER_LEN] ^= 0xff;
         let tampered_id = RecordId([0xee; 32]);
 
         let mut entries = BTreeMap::new();
-        entries.insert(bzbi_id.0, bzbi);
+        entries.insert(bzex_id.0, bzex);
         entries.insert(local_id.0, local);
         entries.insert(rec_id.0, encoded_rec);
-        entries.insert(tampered_id.0, tampered_bzbi);
+        entries.insert(tampered_id.0, tampered_bzex);
         let store = MemStore { entries };
 
         let resolver = SliceResolver::new(&[("host_sym", 0x1000)]);
         let opts = EmbedOpts::new(blaze_own::testing::heap().shared());
 
         // 1. Load BZEX01 from store & invoke.
-        let rt_bzbi = EmbeddedRuntime::from_store(&store, bzbi_id, &resolver, opts)
+        let rt_bzex = EmbeddedRuntime::from_store(&store, bzex_id, &resolver, opts)
             .expect("from_store BZEX01");
-        assert_eq!(rt_bzbi.call_i64("answer", &[]).expect("call answer"), 42);
-        drop(rt_bzbi);
+        assert_eq!(rt_bzex.call_i64("answer", &[]).expect("call answer"), 42);
+        drop(rt_bzex);
         let local = EmbeddedRuntime::from_store(&store, local_id, &resolver, opts).expect("local manifest");
         assert_eq!(local.call_i64("answer", &[]).expect("local call"), 42);
         drop(local);
 
         // Reusing an authenticated id must still check fresh input on the bytes API.
         let mut pinned = opts;
-        pinned.expected_digest = Some(bzbi_id.0);
+        pinned.expected_digest = Some(bzex_id.0);
         assert!(matches!(
             EmbeddedRuntime::from_bundle_bytes(&store.entries[&tampered_id.0], &resolver, pinned),
             Err(EmbedError::DigestMismatch { .. })
@@ -2010,13 +2010,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn concurrent_atomic_hotswap_uses_gate_and_epoch_retirement() {
-        let bzbi = build_test_bzbi(
+        let bzex = build_test_bzex(
             &[("fn_a", emit_ret_const(1)), ("fn_b", emit_ret_const(2))],
             "unused_sym",
         );
         let resolver = SliceResolver::new(&[("unused_sym", 0x1000)]);
         let opts = EmbedOpts::new(blaze_own::testing::heap().shared());
-        let mut rt = EmbeddedRuntime::from_bundle_bytes(&bzbi, &resolver, opts).expect("load");
+        let mut rt = EmbeddedRuntime::from_bundle_bytes(&bzex, &resolver, opts).expect("load");
 
         let h_a = rt.lookup_symbol("fn_a").expect("fn_a");
         let h_b = rt.lookup_symbol("fn_b").expect("fn_b");
@@ -2132,7 +2132,7 @@ mod tests {
 
     #[test]
     fn repeated_create_hotswap_and_drop_leaks_zero_fds() {
-        let bzbi = build_test_bzbi(&[("ping", emit_ret_const(11))], "noop");
+        let bzex = build_test_bzex(&[("ping", emit_ret_const(11))], "noop");
         let resolver = SliceResolver::new(&[("noop", 0x1000)]);
         let v2 = emit_ret_const(22);
         let v2_id = RecordId(blaze_blake3::hash(&v2));
@@ -2142,7 +2142,7 @@ mod tests {
         let before_fds = count_open_fds();
 
         for _ in 0..8 {
-            let mut rt = EmbeddedRuntime::from_bundle_bytes(&bzbi, &resolver, opts).expect("load");
+            let mut rt = EmbeddedRuntime::from_bundle_bytes(&bzex, &resolver, opts).expect("load");
             assert_eq!(rt.call_i64("ping", &[]).expect("v1"), 11);
             rt.reload_records(
                 &[ReloadItem::raw_code("ping", v2_id, &v2, 16, Tier::Zero)],

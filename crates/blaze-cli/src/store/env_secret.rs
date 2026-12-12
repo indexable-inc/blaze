@@ -19,7 +19,7 @@
 
 use core::fmt;
 
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::Hasher;
 use bstd::cx::Cx;
 use bstd::fs::{Dir, EntryKind, FileMode, FsError, ReadWrite, Unsynced};
 use bstd::mem::{Bytes, Frame};
@@ -61,13 +61,6 @@ impl EnvSecret {
         let mut h = Hasher::new_keyed(&self.0, domain);
         h.opt_part(value);
         h.finish().0
-    }
-
-    /// Computes a domain-separated, per-install keyed [`ContentId`] for a present environment
-    /// variable value.
-    #[cfg_attr(not(test), allow(dead_code, reason = "shared keyed-env helper for local store keys"))]
-    pub fn hash_env_bytes(&self, domain: &'static str, value: &[u8]) -> ContentId {
-        ContentId::keyed_of(&self.0, domain, value)
     }
 }
 

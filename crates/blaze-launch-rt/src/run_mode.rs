@@ -316,7 +316,7 @@ pub trait RecordSource {
     /// An optional preauthenticated backing for the parent-requested boot image.
     /// A supplied backing must match the requested digest or launch fails.
     #[cfg(target_os = "linux")]
-    fn sealed_image(&self) -> Option<&crate::bzbi::SealedImage> {
+    fn sealed_image(&self) -> Option<&crate::bzex::SealedImage> {
         None
     }
 
@@ -3153,7 +3153,7 @@ impl Start {
 /// out of it; unmapping after placement comes with the store's pack form).
 pub struct Folder<'p> {
     #[cfg(target_os = "linux")]
-    image: Option<&'p crate::bzbi::SealedImage>,
+    image: Option<&'p crate::bzex::SealedImage>,
     path: &'p [u8],
 }
 
@@ -3169,7 +3169,7 @@ impl<'p> Folder<'p> {
 
     /// Pin an image once for repeated launches from this store.
     #[cfg(target_os = "linux")]
-    pub fn with_sealed_image(mut self, image: &'p crate::bzbi::SealedImage) -> Self {
+    pub fn with_sealed_image(mut self, image: &'p crate::bzex::SealedImage) -> Self {
         self.image = Some(image);
         self
     }
@@ -3184,7 +3184,7 @@ impl RecordFiles for Folder<'_> {
 
 impl RecordSource for Folder<'_> {
     #[cfg(target_os = "linux")]
-    fn sealed_image(&self) -> Option<&crate::bzbi::SealedImage> {
+    fn sealed_image(&self) -> Option<&crate::bzex::SealedImage> {
         self.image
     }
 
@@ -4959,7 +4959,7 @@ pub fn run_bundle(
     drop(bundle);
     let archive = proof.archive()?;
     let boot = archive.boot_image();
-    let view = crate::bzbi::BzbiView::verify(boot).map_err(boot_image_rt::map_bzbi_err)?;
+    let view = crate::bzex::BzexView::verify(boot).map_err(boot_image_rt::map_bzex_err)?;
     if bundle_entry(boot)? != start {
         return Err(RunModeError::BootImage { why: "BZEX01 entry changed after bundle verification" });
     }
@@ -6203,25 +6203,25 @@ fn empty_obs_writes<'a>(alloc: Alloc<'a>) -> std::vec::Vec<ObserveWrite, Alloc<'
 /// Format invariants match `crates/blaze-cli/src/boot_image.rs` byte-for-byte.
 mod boot_image_rt {
     use super::*;
-    use crate::bzbi::{
-        self, BzbiError, BzbiView, FLAG_HAS_TLS, HEADER_LEN, NONE_U32,
+    use crate::bzex::{
+        self, BzexError, BzexView, FLAG_HAS_TLS, HEADER_LEN, NONE_U32,
         OBSERVE_VENEERS_BYTES, OUTSIDE_ROW_LEN, SLOT_FLAG_NO_TIERUP, SLOT_FLAG_OPT,
         SLOT_FLAGS_KNOWN, SLOT_ROW_LEN, STATIC_ROW_LEN, TLS_VAR_ROW_LEN, UNWIND_ROW_LEN,
     };
 
     use crate::embed::BootImage;
 
-    pub(super) fn map_bzbi_err(why: BzbiError) -> RunModeError {
+    pub(super) fn map_bzex_err(why: BzexError) -> RunModeError {
         let msg = match why {
-            BzbiError::Oversized { .. } | BzbiError::Short { .. } => "BZEX01 image length out of bounds",
-            BzbiError::Manifest(blaze_ids::extent::ManifestError::RootMismatch) => "BZEX01 boot manifest root mismatch",
-            BzbiError::Manifest(_) => "malformed BZEX01 boot manifest",
-            BzbiError::BadFlags { .. } => "unknown BZEX01 header flags",
-            BzbiError::DigestMismatch => "BZEX01 content digest mismatch",
-            BzbiError::InvalidGeometry { what }
-            | BzbiError::Overflow { what }
-            | BzbiError::LimitExceeded { what, .. }
-            | BzbiError::BadSection { what } => what,
+            BzexError::Oversized { .. } | BzexError::Short { .. } => "BZEX01 image length out of bounds",
+            BzexError::Manifest(blaze_ids::extent::ManifestError::RootMismatch) => "BZEX01 boot manifest root mismatch",
+            BzexError::Manifest(_) => "malformed BZEX01 boot manifest",
+            BzexError::BadFlags { .. } => "unknown BZEX01 header flags",
+            BzexError::DigestMismatch => "BZEX01 content digest mismatch",
+            BzexError::InvalidGeometry { what }
+            | BzexError::Overflow { what }
+            | BzexError::LimitExceeded { what, .. }
+            | BzexError::BadSection { what } => what,
         };
         RunModeError::BootImage { why: msg }
     }
@@ -6284,12 +6284,12 @@ mod boot_image_rt {
     }
 
     pub(super) fn image_header(bytes: &[u8]) -> Result<(u32, CodeSymbol), RunModeError> {
-        let (flags, entry) = bzbi::image_header(bytes).map_err(map_bzbi_err)?;
+        let (flags, entry) = bzex::image_header(bytes).map_err(map_bzex_err)?;
         Ok((flags, CodeSymbol(entry)))
     }
 
     pub(super) fn parse_image<'b>(
-        view: BzbiView<'b>,
+        view: BzexView<'b>,
         expected_entry: CodeSymbol,
         page_size: usize,
         layout: &Layout,
@@ -6358,10 +6358,10 @@ mod boot_image_rt {
             .map_err(|_| err("BLAZE_LAUNCH_IMAGE_DIGEST must be 64 hex chars"))
     }
 
-    fn parent_image_error(why: BzbiError) -> RunModeError {
+    fn parent_image_error(why: BzexError) -> RunModeError {
         match why {
-            BzbiError::DigestMismatch => err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"),
-            other => map_bzbi_err(other),
+            BzexError::DigestMismatch => err("mapped bytes do not match BLAZE_LAUNCH_IMAGE_DIGEST"),
+            other => map_bzex_err(other),
         }
     }
 
@@ -6416,7 +6416,7 @@ mod boot_image_rt {
         #[cfg(not(target_os = "linux"))]
         let _ = source;
         let raw = read_image(path)?;
-        let verified = bzbi::VerifiedImage::verify(&raw, Some(expected_digest)).map_err(parent_image_error)?;
+        let verified = bzex::VerifiedImage::verify(&raw, Some(expected_digest)).map_err(parent_image_error)?;
         load_image(BootImage::Bytes(verified.view()), expected_entry, mode, memory, ImageLoadMode::ParentDriven)
     }
 
@@ -6469,7 +6469,7 @@ mod boot_image_rt {
 
         let data = memory.data_base as usize;
         image.rebase(&mut memory.code.code, data, outside_addrs.get().0.as_slice(), |off, delta| {
-            // SAFETY: BzbiView checked the entire word against initialized
+            // SAFETY: BzexView checked the entire word against initialized
             // data. Exclusive access holds until publication.
             let ptr = (data + off) as *mut u64;
             unsafe {
@@ -6835,9 +6835,9 @@ mod boot_image_rt_tests {
     fn parse_image_refuses_bad_magic_and_geometry_mismatch() {
         let layout = Layout::of(16_384).expect("layout");
         let entry = CodeSymbol([0x11u8; 32]);
-        let bad = [0u8; crate::bzbi::HEADER_LEN];
+        let bad = [0u8; crate::bzex::HEADER_LEN];
         assert!(matches!(
-            crate::bzbi::BzbiView::read(&bad).map_err(boot_image_rt::map_bzbi_err)
+            crate::bzex::BzexView::read(&bad).map_err(boot_image_rt::map_bzex_err)
                 .and_then(|view| boot_image_rt::parse_image(view, entry, 16_384, &layout)),
             Err(RunModeError::BootImage { .. })
         ));
@@ -7359,7 +7359,7 @@ mod boot_image_native_tests {
         std::fs::write(&path, bytes.as_slice()).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
     }
 
-    fn build_bzbi(entry_sym: [u8; 32], page: usize, layout: &Layout) -> std::vec::Vec<u8> {
+    fn build_bzex(entry_sym: [u8; 32], page: usize, layout: &Layout) -> std::vec::Vec<u8> {
         let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
         let c_seven_sym = CodeSymbol::of_name("c_seven").0;
         let outside_name = b"c_seven";
@@ -7397,8 +7397,8 @@ mod boot_image_native_tests {
         buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
         buf.extend_from_slice(&[0u8; 32]); // opt_digest
         buf.extend_from_slice(&[0u8; 8]); // reserved2
-        assert_eq!(buf.len(), crate::bzbi::TABLE_START);
-        buf.resize(crate::bzbi::HEADER_LEN, 0);
+        assert_eq!(buf.len(), crate::bzex::TABLE_START);
+        buf.resize(crate::bzex::HEADER_LEN, 0);
 
         let pad8 = |out: &mut std::vec::Vec<u8>| {
             let padded = out.len().next_multiple_of(8);
@@ -7446,7 +7446,7 @@ mod boot_image_native_tests {
         pad8(&mut buf);
 
         // 9. unwind_spans (0 bytes).
-        crate::bzbi::seal_image(&mut buf).expect("seal test image");
+        crate::bzex::seal_image(&mut buf).expect("seal test image");
         buf
     }
 
@@ -7515,11 +7515,11 @@ mod boot_image_native_tests {
         let heap = blaze_own::testing::heap();
         let page = crate::sys::page().expect("page size");
         let layout = Layout::of(page).expect("layout");
-        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
-        let other = build_bzbi([0x77; 32], page, &layout);
-        let expected = crate::bzbi::record_id(&other);
+        let image = build_bzex(ENTRY_SYM.0, page, &layout);
+        let other = build_bzex([0x77; 32], page, &layout);
+        let expected = crate::bzex::record_id(&other);
         let expected_hex: [u8; 64] = blaze_hex::encode_array(&expected);
-        let folder = std::env::temp_dir().join(format!("blaze-bzbi-mismatch-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("blaze-bzex-mismatch-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
         let path = folder.join(format!("{}", blaze_hex::Hex(&expected)));
         std::fs::write(&path, &image).expect("write mismatched image");
@@ -7554,10 +7554,10 @@ mod boot_image_native_tests {
         let heap = blaze_own::testing::heap();
         let page = crate::sys::page().expect("page size");
         let layout = Layout::of(page).expect("layout");
-        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
-        let digest = crate::bzbi::record_id(&image);
+        let image = build_bzex(ENTRY_SYM.0, page, &layout);
+        let digest = crate::bzex::record_id(&image);
         let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
-        let folder = std::env::temp_dir().join(format!("blaze-bzbi-explicit-digest-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("blaze-bzex-explicit-digest-{}", std::process::id()));
         std::fs::create_dir_all(&folder).expect("create test directory");
         let path = folder.join("arbitrary-non-digest-name");
         std::fs::write(&path, &image).expect("write image");
@@ -7616,15 +7616,15 @@ mod boot_image_native_tests {
         let layout = Layout::of(page).expect("layout");
         let area_start = (layout.area + OBSERVE_VENEERS_BYTES).next_multiple_of(4096);
 
-        let folder = std::env::temp_dir().join(format!("blaze-bzbi-native-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("blaze-bzex-native-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("mkdir {}: {e}", folder.display()));
-        let image = build_bzbi(ENTRY_SYM.0, page, &layout);
-        let digest = crate::bzbi::record_id(&image);
+        let image = build_bzex(ENTRY_SYM.0, page, &layout);
+        let digest = crate::bzex::record_id(&image);
         let digest_hex: [u8; 64] = blaze_hex::encode_array(&digest);
-        let bzbi_path = folder.join(format!("{}", blaze_hex::Hex(&digest)));
-        std::fs::write(&bzbi_path, &image)
-            .unwrap_or_else(|e| panic!("write {}: {e}", bzbi_path.display()));
-        let bzbi_bytes = bzbi_path.as_os_str().as_encoded_bytes();
+        let bzex_path = folder.join(format!("{}", blaze_hex::Hex(&digest)));
+        std::fs::write(&bzex_path, &image)
+            .unwrap_or_else(|e| panic!("write {}: {e}", bzex_path.display()));
+        let bzex_bytes = bzex_path.as_os_str().as_encoded_bytes();
         let source = Folder::new(folder.as_os_str().as_encoded_bytes());
 
         // Rule 23 control: WITHOUT pre-opening the native library, `load_boot_image` fails to resolve `c_seven`.
@@ -7633,7 +7633,7 @@ mod boot_image_native_tests {
             let mut mode = RunMode::new(alloc);
             let mut acts = Vec::new_in(alloc);
             mode.start(ENTRY_SYM, &mut acts).expect("start");
-            let err = boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
+            let err = boot_image_rt::load_boot_image(&source, bzex_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory);
             let expected_sym = CodeSymbol::of_name("c_seven");
             assert!(
                 matches!(err, Err(RunModeError::Outside { symbol, .. }) if symbol == expected_sym),
@@ -7662,7 +7662,7 @@ mod boot_image_native_tests {
 
                     open_native_for_boot_image(NativeStart::Eager(lib_id), &source, &mut open_gate, &mut memory)
                         .expect("eager pre-open before BZEX01");
-                    boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+                    boot_image_rt::load_boot_image(&source, bzex_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                         .expect("BZEX01 loads with pre-opened eager native library");
 
                     send_down_native(&mut mode, lib_id, with_words, &mut acts);
@@ -7700,7 +7700,7 @@ mod boot_image_native_tests {
 
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
                 .expect("lazy pre-open before BZEX01");
-            boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+            boot_image_rt::load_boot_image(&source, bzex_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                 .expect("BZEX01 loads with pre-opened lazy native library");
 
             send_down_native(&mut mode, lib_id, with_words, &mut acts);
@@ -7732,7 +7732,7 @@ mod boot_image_native_tests {
             open_native_for_boot_image(NativeStart::Lazy(lib_id), &source, &mut open_gate, &mut memory)
                 .expect("pre-open native before BZEX01");
             let preopened_base = memory.natives.as_ref().and_then(DlNatives::base).expect("pre-opened base");
-            boot_image_rt::load_boot_image(&source, bzbi_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
+            boot_image_rt::load_boot_image(&source, bzex_bytes, Some(&digest_hex), ENTRY_SYM, &mut mode, &mut memory)
                 .expect("BZEX01 loads with pre-opened native");
             let dso_sym = CodeSymbol::of_name("__dso_handle");
             let bound = memory.outside(lib_id, dso_sym, "__dso_handle", false)
