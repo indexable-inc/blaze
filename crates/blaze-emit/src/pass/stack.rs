@@ -29,8 +29,8 @@
 //! higher above `sp`. A C-variadic call's stacked `...` values follow the named ones in the same
 //! area, from the named end rounded up to 8.
 //!
-//! The callee finds its stacked parameters at `x29 + 16 + offset`: the prologue's
-//! `stp x29, x30, [sp, #-16]!; mov x29, sp` puts the caller's `sp` at the call 16 above `x29`.
+//! The callee finds its stacked parameters at `x29 + entry_sp + offset`.
+//! The saved frame record occupies 16 bytes, plus 64 bytes for Windows variadic register homes.
 //!
 //! A landing block is entered with `sp` as the unwinder restored it, which is the `sp` at the
 //! call: lowered by the area when an `invoke` had stacked arguments. So every landing block

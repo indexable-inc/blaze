@@ -205,10 +205,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
         let base = slots_base(named_end);
         let area = call_area(named_end, slots);
-        // Unlike the probed frame, open_area lowers SP without touching intervening pages.
-        if os == Os::Windows && area >= super::probe::PROBE_STEP {
-            return Err(EmitError::TooLarge { what: "unprobed Windows ARM64 stacked arguments (4 KiB)" });
-        }
         if area >= super::stack::MOST_AREA || self.cells_end + u64::from(area) >= super::FRAME_LIMIT {
             return Err(EmitError::TooLarge { what: "a call's stacked arguments (1 MiB, and every cell below 16 MiB while they are open)" });
         }
