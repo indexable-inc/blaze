@@ -1,0 +1,18 @@
+[workspace]
+members = ["helper"]
+resolver = "3"
+
+[workspace.package]
+edition = "blaze-2026.11"
+
+[package]
+name = "front-smoke"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "front-smoke"
+path = "main.rs"
+
+[dependencies]
+helper = { path = "helper" }

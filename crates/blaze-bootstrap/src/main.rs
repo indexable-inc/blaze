@@ -8,6 +8,7 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+use core::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
@@ -19,16 +20,17 @@ use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::compile_reachable;
 use blaze_bootstrap::graph::{
-    bin_name_of, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
+    bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockSource};
 use blaze_own::{AString, Alloc, Bump, Heap, HeapArena};
-use blaze_pack::{FileBytes, PackView, SourceId};
-use blaze_scope::resolve::SourceTexts;
-use blaze_scope::units::{Member, Origin, unit_crates};
+use blaze_pack::{PackView, SourceId};
+use blaze_scope::crate_env::CrateEnv;
+use blaze_scope::resolve::{Found, SourceTexts, Unread};
+use blaze_scope::units::{Member, Origin};
 use blaze_toolchain::shelf::{HOME_SHELF, ShelfAt, open_manifest, open_pack};
 use blaze_toolchain::{PINNED, Shelf, ToolchainView};
 use blaze_unit_graph::{Package, Pass, Records, Resolution, Resolver, StoreSources};
@@ -78,10 +80,23 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     };
     let host = TargetSpec::host_default();
 
-    let (workspace_root, start_rel) = resolve_manifest_root(args.manifest_path.as_ref(), alloc)?;
+    let (workspace_root, manifest_path) = resolve_manifest_root(args.manifest_path.as_ref(), alloc)?;
 
     // Stage 1: Sans-IO workspace manifest layout (`blaze-manifest`).
-    let ws = read_workspace_layout(&workspace_root, &start_rel, alloc)?;
+    let ws = read_workspace_layout(&workspace_root, alloc)?;
+    // Compare native paths directly. A member's directory is already normalized
+    // by Layout, and the workspace's own path need not be UTF-8.
+    let member = if workspace_root.join("Cargo.toml") == manifest_path {
+        None
+    } else {
+        let selected = ws.members.iter().find(|m| {
+            workspace_root.join(m.dir.as_str()).join("Cargo.toml") == manifest_path
+        }).ok_or_else(|| BootstrapError::Layout(fmt_msg(
+            format_args!("{} is not a member of {}", manifest_path.display(), workspace_root.display()),
+            alloc,
+        )))?;
+        Some(selected.name.as_str())
+    };
 
     // Stage 2: Offline `Cargo.lock` + unit graph (`blaze-unit-graph`).
     let lock_path = workspace_root.join("Cargo.lock");
@@ -105,14 +120,18 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         ))
     })?;
 
-    let ask_val = build_ask(&ws, lock, args.package.as_ref().map(AString::as_str), alloc)?;
+    let package = match args.package.as_ref() {
+        Some(name) => Some(name.as_str()),
+        None => member,
+    };
+    let ask_val = build_ask(&ws, lock, package, alloc)?;
     let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(ask_val);
     let target_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(target.target_desc(alloc));
     let host_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(host.target_desc(alloc));
 
     let mut res = Resolution::new(lock, target_desc, host_desc, ask, resolver, alloc);
     let mut members: Vec<Member<'a>> = Vec::new();
-    let mut member_dirs: BTreeMap<u32, PathBuf> = BTreeMap::new();
+    let mut member_ids = vec![false; lock.packages.len()];
 
     for m in ws.members.iter().chain(ws.path_packages.iter()) {
         let Some(id) = lock
@@ -121,15 +140,15 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         else {
             continue;
         };
-        if member_dirs.contains_key(&id.0) {
+        if member_ids[id.index()] {
             continue;
         }
+        member_ids[id.index()] = true;
         let dir_str: &'a str = bump.alloc_str(m.dir.as_str());
         let member = Member::new(id, dir_str).map_err(|err| {
             BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc))
         })?;
         members.push(member);
-        member_dirs.insert(id.0, workspace_root.join(m.dir.as_str()));
         let pkg = Package::from_member(m, alloc);
         res.member(id, pkg).map_err(|err| {
             BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc))
@@ -147,7 +166,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     let topo = topo_sort(graph, alloc)?;
     let selected_bin = select_target_bin(
         graph,
-        args.package.as_ref().map(AString::as_str),
+        package,
         args.bin.as_ref().map(AString::as_str),
         alloc,
     );
@@ -183,13 +202,50 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         BootstrapError::Toolchain(fmt_msg(format_args!("{err}"), alloc))
     })?;
 
-    let unit_crates_val = unit_crates(graph, lock, &members, tc_view, target.triple(), alloc)
-        .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?;
+    let mut unit_crates_val = bootstrap_crates(graph, lock, &members, tc_view, target.triple(), bump)?;
+    // The scope include resolver derives a member's workspace by stripping its directory
+    // from the package folder. UnitCrates initially gives every package a numbered root.
+    for c in unit_crates_val.crates.iter_mut() {
+        if let blaze_expand::seen::SeenRoot::Member { dir } = c.seen {
+            let relative = c.root.as_str().strip_prefix(c.shown_from.as_str()).ok_or_else(|| {
+                BootstrapError::Units(fmt_msg(format_args!("invalid root for {}", c.name), alloc))
+            })?;
+            let mut base = blaze_unit_graph::Text::from_str_in(c.seen.mount(), alloc);
+            base.push_str("/");
+            if !dir.is_empty() {
+                base.push_str(dir);
+                base.push_str("/");
+            }
+            let mut root = blaze_unit_graph::Text::from_str_in(base.as_str(), alloc);
+            root.push_str(relative);
+            c.shown_from = base;
+            c.root = root;
+        }
+    }
     let crates: &'a blaze_scope::units::UnitCrates<'a> = bump.alloc_val(unit_crates_val);
 
-    let mut places = Vec::with_capacity(crates.crates.len());
+    let mut places: Vec<(String, SourcePlace<'a>)> = Vec::with_capacity(crates.crates.len());
+    let mut envs: Vec<CrateEnv<'a>> = Vec::with_capacity(crates.crates.len());
     let mut loaded_packs: BTreeMap<u32, PackView<'a>> = BTreeMap::new();
-    for c in crates.crates.iter() {
+    for (index, c) in crates.crates.iter().enumerate() {
+        let env = crates.env_of(index, graph, bump).map_err(|err| {
+            BootstrapError::Units(fmt_msg(format_args!("environment of {}: {err}", c.name), alloc))
+        })?;
+        // UnitCrates has no lock entry for sysroot units. The verified toolchain manifest
+        // supplies the package identity used by both file! and CARGO_PKG_*.
+        let env = match c.origin {
+            Origin::Toolchain { krate, .. } => {
+                let row = tc_view.krate(krate);
+                let base: &'a CrateEnv<'a> = bump.alloc_val(env);
+                let mut facts = base.facts();
+                facts.package = Some((row.name, row.version));
+                CrateEnv::of(facts, alloc).map_err(|err| {
+                    BootstrapError::Toolchain(fmt_msg(format_args!("environment of {}: {err}", c.name), alloc))
+                })?
+            }
+            Origin::Unit(_) => env,
+        };
+        envs.push(env);
         let place = match c.origin {
             Origin::Toolchain { krate, .. } => {
                 let pack_view = if let Some(&cached) = loaded_packs.get(&krate) {
@@ -213,9 +269,9 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
             }
             Origin::Unit(u) => {
                 let pkg = graph.units[u.index()].package;
-                match member_dirs.get(&pkg.0) {
-                    Some(dir) => SourcePlace::Disk(dir.clone()),
-                    None => {
+                match c.seen {
+                    blaze_expand::seen::SeenRoot::Member { .. } => SourcePlace::Disk(workspace_root.clone()),
+                    blaze_expand::seen::SeenRoot::Package | blaze_expand::seen::SeenRoot::Git { .. } => {
                         let (pv, dir) = sources.files(pkg).map_err(|err| {
                             BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc))
                         })?;
@@ -229,17 +285,27 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
                 }
             }
         };
-        places.push((c.shown_from.as_str().to_owned(), place));
+        let prefix = match &place {
+            SourcePlace::Disk(_) => format!("{}/", c.seen.mount()),
+            SourcePlace::Pack(_, _) => c.shown_from.as_str().to_owned(),
+        };
+        places.push((prefix, place));
     }
 
     // Stage 4: Offline name resolution + expansion (`blaze-scope`).
-    let texts = OfflineTexts { places, bump };
-    let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolve_workspace(crates, &texts, bump)?);
+    let texts = OfflineTexts {
+        places, envs, bump, unread: Cell::new(None),
+    };
+    let resolved = resolve_workspace(crates, &texts, bump);
+    texts.check_reads()?;
+    let names: &'a blaze_scope::resolve::Names<'a> = bump.alloc_val(resolved?);
     let scope_summary = verify_workspace_scopes(names, crates, alloc)?;
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
 
     // Stage 5: Front-end ZIR -> typeck -> AIR -> verified LIR (`blaze-zir`, `blaze-typeck`, `blaze-build`).
-    let compiled = compile_reachable(names, crates, bin_krate, alloc)?;
+    let compiled = compile_reachable(names, crates, &texts, bin_krate, bump);
+    texts.check_reads()?;
+    let compiled = compiled?;
 
     // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
     let linked = emit_and_link(&compiled, bin_name, target, alloc)?;
@@ -290,7 +356,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
 fn resolve_manifest_root<'a>(
     manifest_arg: Option<&AString<'_>>,
     alloc: Alloc<'a>,
-) -> Result<(PathBuf, String), BootstrapError<'a>> {
+) -> Result<(PathBuf, PathBuf), BootstrapError<'a>> {
     let cwd = std::env::current_dir().map_err(|err| {
         BootstrapError::Io(fmt_msg(format_args!("current_dir: {err}"), alloc))
     })?;
@@ -301,7 +367,7 @@ fn resolve_manifest_root<'a>(
         }
         None => cwd.join("Cargo.toml"),
     };
-    let root = manifest_path
+    let mut root = manifest_path
         .parent()
         .ok_or_else(|| {
             BootstrapError::Cli(fmt_msg(
@@ -310,15 +376,33 @@ fn resolve_manifest_root<'a>(
             ))
         })?
         .to_path_buf();
-    Ok((root, String::new()))
+    // Anchor Layout at the offline lock even when invoked from a member.
+    loop {
+        if present(&root.join("Cargo.lock"), alloc)? && present(&root.join("Cargo.toml"), alloc)? {
+            return Ok((root, manifest_path));
+        }
+        let Some(parent) = root.parent() else { break };
+        root = parent.to_path_buf();
+    }
+    Err(BootstrapError::Lock(fmt_msg(
+        format_args!("no Cargo.lock beside {} or in an enclosing workspace", manifest_path.display()),
+        alloc,
+    )))
+}
+
+fn present<'a>(path: &Path, alloc: Alloc<'a>) -> Result<bool, BootstrapError<'a>> {
+    match fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(BootstrapError::Io(fmt_msg(format_args!("{}: {err}", path.display()), alloc))),
+    }
 }
 
 fn read_workspace_layout<'a>(
     anchor: &Path,
-    start: &str,
     alloc: Alloc<'a>,
 ) -> Result<Units<'a>, BootstrapError<'a>> {
-    let mut reader = Layout::new(start, alloc)
+    let mut reader = Layout::new("", alloc)
         .map_err(|err| BootstrapError::Layout(fmt_msg(format_args!("{err}"), alloc)))?
         .with_path_packages();
     for _ in 0..64 {
@@ -332,7 +416,14 @@ fn read_workspace_layout<'a>(
         for need in needs.iter() {
             match need {
                 Need::Manifest(rel) => {
-                    let text = fs::read_to_string(anchor.join(rel.as_str())).ok();
+                    let path = anchor.join(rel.as_str());
+                    let text = match fs::read_to_string(&path) {
+                        Ok(text) => Some(text),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                        Err(err) => return Err(BootstrapError::Io(fmt_msg(
+                            format_args!("{}: {err}", path.display()), alloc,
+                        ))),
+                    };
                     reader.manifest(rel.as_str(), text.as_deref()).map_err(|err| {
                         BootstrapError::Layout(fmt_msg(
                             format_args!("{}: {err}", rel.as_str()),
@@ -341,26 +432,30 @@ fn read_workspace_layout<'a>(
                     })?;
                 }
                 Need::Listing(dir) => {
-                    let listed: Option<Vec<(String, bool)>> =
-                        fs::read_dir(anchor.join(dir.as_str())).ok().map(|rd| {
-                            let mut entries: Vec<(String, bool)> = rd
-                                .flatten()
-                                .map(|e| {
-                                    (
-                                        e.file_name().to_string_lossy().into_owned(),
-                                        e.file_type().is_ok_and(|t| t.is_dir()),
-                                    )
-                                })
-                                .collect();
-                            entries.sort();
-                            entries
-                        });
-                    let entries: Option<Vec<LayoutEntry<'_>>> = listed.as_ref().map(|rows| {
-                        rows.iter()
-                            .map(|(name, is_dir)| LayoutEntry { name, is_dir: *is_dir })
-                            .collect()
-                    });
-                    reader.listing(dir.as_str(), entries.as_deref());
+                    let path = anchor.join(dir.as_str());
+                    let listing = match fs::read_dir(&path) {
+                        Ok(listing) => listing,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            reader.listing(dir.as_str(), None);
+                            continue;
+                        }
+                        Err(err) => return Err(BootstrapError::Io(fmt_msg(
+                            format_args!("{}: {err}", path.display()), alloc,
+                        ))),
+                    };
+                    let mut rows: Vec<(String, bool)> = Vec::new();
+                    // mblaze exposes only flatten() on ReadDir, losing per-entry errors.
+                    for entry in listing.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        let kind = entry.file_type().map_err(|err| BootstrapError::Io(fmt_msg(
+                            format_args!("{}: {err}", path.join(name.as_str()).display()), alloc,
+                        )))?;
+                        rows.push((name, kind.is_dir()));
+                    }
+                    let entries: Vec<LayoutEntry<'_>> = rows.iter()
+                        .map(|(name, is_dir)| LayoutEntry { name, is_dir: *is_dir })
+                        .collect();
+                    reader.listing(dir.as_str(), Some(&entries));
                 }
             }
         }
@@ -483,29 +578,87 @@ enum SourcePlace<'a> {
 
 struct OfflineTexts<'a> {
     places: Vec<(String, SourcePlace<'a>)>,
+    envs: Vec<CrateEnv<'a>>,
+    // Item expansion still asks for Option. Keep the original I/O error for the driver.
+    unread: Cell<Option<Unread<'a>>>,
     bump: Bump<'a>,
 }
 
+impl<'a> OfflineTexts<'a> {
+    fn check_reads(&self) -> Result<(), BootstrapError<'a>> {
+        if let Some(err) = self.unread.get() {
+            return Err(BootstrapError::Io(fmt_msg(format_args!("{err}"), self.bump.alloc())));
+        }
+        Ok(())
+    }
+
+    fn unread(&self, path: &str, why: String) -> Unread<'a> {
+        let message: &'a str = self.bump.alloc_str(&why);
+        let cause = Unread {
+            path: self.bump.alloc_str(path),
+            why: self.bump.alloc_val(message),
+        };
+        if self.unread.get().is_none() {
+            self.unread.set(Some(cause));
+        }
+        cause
+    }
+}
+
 impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
+    fn crate_env(&self, krate: usize) -> Option<&CrateEnv<'a>> {
+        self.envs.get(krate)
+    }
+
     fn read(&self, krate: usize, path: &str) -> Option<&'a str> {
-        let (prefix, place) = self.places.get(krate)?;
-        let rest = path.strip_prefix(prefix.as_str())?;
+        match self.source(krate, path) {
+            Found::Known(text) => Some(text),
+            Found::Absent | Found::Unknown(_) => None,
+        }
+    }
+
+    fn read_data(&self, krate: usize, from: &str, path: &str) -> Option<&'a [u8]> {
+        match self.source_data(krate, from, path) {
+            Found::Known(bytes) => Some(bytes),
+            Found::Absent | Found::Unknown(_) => None,
+        }
+    }
+
+    fn source(&self, krate: usize, path: &str) -> Found<&'a str, Unread<'a>> {
+        match self.source_data(krate, path, path) {
+            Found::Known(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => Found::Known(text),
+                Err(err) => Found::Unknown(self.unread(path, format!("invalid UTF-8 at byte {}", err.valid_up_to()))),
+            },
+            Found::Absent => Found::Absent,
+            Found::Unknown(err) => Found::Unknown(err),
+        }
+    }
+
+    fn source_data(&self, krate: usize, _from: &str, path: &str) -> Found<&'a [u8], Unread<'a>> {
+        let Some((prefix, place)) = self.places.get(krate) else {
+            return Found::Unknown(self.unread(path, format!("no offline source for crate {krate}")));
+        };
+        let Some(rest) = path.strip_prefix(prefix.as_str()) else {
+            return Found::Absent;
+        };
+        if !blaze_expand::is_root_relative(rest) {
+            return Found::Unknown(self.unread(path, String::from("invalid offline source path")));
+        }
         match place {
-            SourcePlace::Disk(dir) => {
-                let text = fs::read_to_string(dir.join(rest)).ok()?;
-                Some(self.bump.alloc_str(&text))
-            }
+            SourcePlace::Disk(dir) => match fs::read(dir.join(rest)) {
+                Ok(bytes) => Found::Known(self.bump.alloc_slice_copy(&bytes)),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Found::Absent,
+                Err(err) => Found::Unknown(self.unread(path, format!("{err}"))),
+            },
             SourcePlace::Pack(view, dir) => {
                 let mut full = AString::with_capacity_in(dir.len() + rest.len(), self.bump.alloc());
                 full.push_str(dir.as_str());
                 full.push_str(rest);
-                let file = view.read(full.as_str(), self.bump.alloc()).ok()??;
-                match file.bytes {
-                    FileBytes::Borrowed(bytes) => core::str::from_utf8(bytes).ok(),
-                    FileBytes::Owned(owned) => {
-                        let text = core::str::from_utf8(owned.as_slice()).ok()?;
-                        Some(self.bump.alloc_str(text))
-                    }
+                match view.read_bump(full.as_str(), self.bump) {
+                    Ok(Some(bytes)) => Found::Known(bytes),
+                    Ok(None) => Found::Absent,
+                    Err(err) => Found::Unknown(self.unread(path, format!("{err:?}"))),
                 }
             }
         }

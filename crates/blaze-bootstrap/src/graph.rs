@@ -5,10 +5,109 @@ use core::fmt::Write as _;
 
 use blaze_manifest::layout::Units;
 use blaze_manifest::lock::{Lock, LockId, LockSource};
-use blaze_own::{AString, AVec, Alloc};
-use blaze_unit_graph::{Ask, Unit, UnitGraph, UnitId, UnitKind};
+use blaze_own::{AString, AVec, Alloc, Bump, Vec};
+use blaze_scope::units::{Member, Origin, UnitCrates, unit_crates};
+use blaze_toolchain::ToolchainView;
+use blaze_toolchain::record::{self, CrateIn, TargetIn, UnitIn};
+use blaze_unit_graph::{Ask, Unit, UnitGraph, UnitId, UnitKind, implicit};
+use edition::{BlazeEdition, PackageEdition};
 
 use crate::error::{BootstrapError, fmt_msg};
+
+fn syntax_year(edition: edition::Edition) -> &'static str {
+    match edition {
+        edition::Edition::Edition2015 => "2015",
+        edition::Edition::Edition2018 => "2018",
+        edition::Edition::Edition2021 => "2021",
+        edition::Edition::Edition2024 => "2024",
+    }
+}
+
+/// Scope's toolchain reader takes only Rust syntax years, even for a Blaze package.
+/// Give it the syntax of each verified row, then attach the package's actual prelude
+/// and language defaults before resolution. Keep the pinned view for all pack reads.
+pub fn bootstrap_crates<'a>(
+    graph: &'a UnitGraph<'_>,
+    lock: &'a Lock<'_>,
+    members: &[Member<'a>],
+    pinned: ToolchainView<'a>,
+    triple: &'a str,
+    bump: Bump<'a>,
+) -> Result<UnitCrates<'a>, BootstrapError<'a>> {
+    let alloc = bump.alloc();
+    let syntax = syntax_view(pinned, triple, bump)?;
+    let mut result = unit_crates(graph, lock, members, syntax, triple, alloc)
+        .map_err(|err| BootstrapError::Units(fmt_msg(format_args!("{err}"), alloc)))?;
+    // Macro-side toolchain dependencies always receive Rust std, as do proc macros.
+    for c in &mut result.crates[..result.toolchain] {
+        if let Origin::Toolchain { krate, .. } = c.origin {
+            let row = pinned.krate(krate);
+            let edition = PackageEdition::of_manifest(row.edition).map_err(|err| {
+                BootstrapError::Toolchain(fmt_msg(
+                    format_args!("crate `{}` edition `{}`: {err}", row.lib, row.edition),
+                    alloc,
+                ))
+            })?;
+            if edition.is_blaze() && !c.implicit.proc_macro {
+                c.implicit = implicit(edition, &UnitKind::Lib);
+            }
+        }
+    }
+    Ok(result)
+}
+
+/// Re-encode with the typed record API so indices, cfgs, implicit edges and pack
+/// identities stay intact. This in-memory view is never published to the shelf.
+fn syntax_view<'a>(
+    pinned: ToolchainView<'a>,
+    target: &str,
+    bump: Bump<'a>,
+) -> Result<ToolchainView<'a>, BootstrapError<'a>> {
+    if !pinned.crates().any(|c| matches!(BlazeEdition::of_manifest(c.edition), Ok(Some(_)))) {
+        return Ok(pinned);
+    }
+    let alloc = bump.alloc();
+    let mut crates: AVec<'_, CrateIn<'_>> = AVec::new_in(alloc);
+    for c in pinned.crates() {
+        // Preserve unknown spellings so scope rejects them exactly when reached.
+        // The shelf may also contain crates exclusive to unrelated targets.
+        let edition = match BlazeEdition::of_manifest(c.edition) {
+            Ok(Some(blaze)) => syntax_year(blaze.rust()),
+            Ok(None) | Err(_) => c.edition,
+        };
+        crates.push(CrateIn {
+            name: c.name, version: c.version, edition,
+            lib: c.lib, root: c.root,
+            dir: c.dir, role: c.role, pack_kind: c.pack_kind, pack_len: c.pack_len, pack: c.pack,
+        });
+    }
+    let mut targets: AVec<'_, TargetIn<'_>> = AVec::new_in(alloc);
+    for triple in pinned.triples() {
+        if triple != target && triple != blaze_toolchain::MACRO_TRIPLE {
+            continue;
+        }
+        let mut units: Vec<UnitIn<'_>, Bump<'_>> = Vec::new_in(bump);
+        for row in pinned.units(triple).expect("verified target has a unit range") {
+            let mut features: Vec<&str, Bump<'_>> = Vec::new_in(bump);
+            features.extend(row.features());
+            let mut deps: Vec<(&str, u32), Bump<'_>> = Vec::new_in(bump);
+            deps.extend(row.deps());
+            units.push(UnitIn {
+                krate: row.krate, kind: row.kind, for_host: row.for_host, root: row.root,
+                features: features.into_bump_slice(), deps: deps.into_bump_slice(), sysroot: row.sysroot,
+            });
+        }
+        let mut cfg: Vec<(&str, Option<&str>), Bump<'_>> = Vec::new_in(bump);
+        cfg.extend(pinned.cfg(triple).expect("verified target has a cfg range"));
+        targets.push(TargetIn { triple, units: units.into_bump_slice(), cfg: cfg.into_bump_slice() });
+    }
+    let refused = |err: record::RecordRefused| BootstrapError::Toolchain(fmt_msg(
+        format_args!("toolchain syntax view: {err}"), alloc,
+    ));
+    let encoded = record::write(&crates, &targets, alloc).map_err(refused)?;
+    let bytes = bump.alloc_val(encoded).as_slice();
+    ToolchainView::open(bytes, ToolchainView::id_of_bytes(bytes)).map_err(refused)
+}
 
 /// Builds the [`Ask`] selecting root packages for `blaze-unit-graph::Resolution`.
 ///
@@ -260,14 +359,18 @@ pub fn format_closure<'a>(
         let marker = if selected_bin == Some(id) { "*" } else { " " };
         let side = if unit.for_host { "host" } else { "target" };
         let kind = unit_kind_label(unit);
+        let edition = match unit.edition.blaze {
+            Some(blaze) => blaze.manifest(),
+            None => syntax_year(unit.edition.syntax),
+        };
         write!(
             out,
-            "{marker} [{pos:>3}] u{:03} {kind:<12} {side:<6} {} {} (crate={}, edition={:?}, root={})",
+            "{marker} [{pos:>3}] u{:03} {kind:<12} {side:<6} {} {} (crate={}, edition={}, root={})",
             id.0,
             unit.name.as_str(),
             unit.version.as_str(),
             unit.crate_name.as_str(),
-            unit.edition.syntax,
+            edition,
             unit.root.as_str(),
         )
         .expect("formatting into AString cannot fail");
