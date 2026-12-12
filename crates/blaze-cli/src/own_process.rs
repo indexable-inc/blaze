@@ -618,7 +618,7 @@ pub(crate) fn launcher_beside<'f>(exe: &str, frame: &'f Frame) -> Result<bstd::m
 pub(crate) struct OwnOverrides<'a> {
     pub(crate) launcher: Option<&'a str>,
     pub(crate) arg0: Option<&'a str>,
-    pub(crate) store_home: Option<&'a str>,
+    pub(crate) store_home: Option<crate::store::HomeRoot<'a>>,
     pub(crate) pgo_key: Option<blaze_cas::Key>,
     /// Checkout-path-free program shape keying portable `.blzpgo` export and `SotaScanEpoch`.
     pub(crate) pgo_shape: Option<blaze_ids::ContentId>,
@@ -1143,14 +1143,16 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     // executable's embedded store home when `HOME` was cleared), and the lazy parent: nothing built.
     // The folder is the launcher's `BLAZE_LAUNCH_STORE` either way (the program's native
     // library is a file there, engine_native.rs).
-    let home: &str = match overrides.store_home {
-        Some(h) => h,
-        None => own_var(env, "HOME")?.ok_or_else(|| OwnError::Parent(ParentError::NoHome))?,
+    let home_root = match overrides.store_home {
+        Some(root) => root,
+        None => crate::store::HomeRoot::resolve(
+            own_var(env, blaze_paths::env_vars::BLAZE_HOME)?,
+            own_var(env, "HOME")?,
+        )
+        .ok_or_else(|| OwnError::Parent(ParentError::NoHome))?,
     };
-    let records = Path::new(RECORDS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
-    let folder = fs.home(cx, home, &records).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
-    let extents = Path::new(blaze_paths::home::EXTENTS).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
-    let extent_dir = fs.home(cx, home, &extents).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
+    let folder = home_root.open_subpath(cx, fs, RECORDS, frame).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
+    let extent_dir = home_root.open_subpath(cx, fs, blaze_paths::home::EXTENTS, frame).map_err(|why| OwnError::Parent(ParentError::Home(why)))?;
     // `open_for_command` already pinned this command's store generation via an on-disk session
     // lease (`lent.set_session_pinned(true)`), so lazy per-segment mapping safely reads ONLY the
     // 1-2 segments holding this run's records without O(store_size) `map_all` upfront (Rule 16).
@@ -1237,7 +1239,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // THE SEAM LINE: how the records reach the program (run_bytes.rs `Delivery`; `Inline` sends
         // them over descriptor 3 and files none).
         let mut lazy = Lazy::new(cx, front, Chosen::of(Delivery::Inline, RecordsDir { cx, dir: &folder }, alloc), &mut codes, builder, alloc);
-        let store = bstd::mem::format_in!(frame, "{}/{RECORDS}", home.trim_end_matches('/'));
+        let store = home_root.format_subpath(RECORDS, frame);
         // 2. The start list held for this (program, request shape), read before the spawn; its
         // rows placed, and the entry line.
         let held = start_list::held(lent, &today.name).map_err(OwnError::StartList)?;
@@ -1296,7 +1298,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         // Load persisted home `.blzpgo` and optional `--pgo-profile <path.blzpgo>` via
         // `blaze_lir::portable_pgo::{decode_blzpgo, project_weights}` and merge into `tier_table`.
         let existing_home_blzpgo = match overrides.pgo_shape {
-            Some(shape) => match crate::pgo_store::load_home_blzpgo(cx, fs, home, shape, frame) {
+            Some(shape) => match crate::pgo_store::load_home_blzpgo(cx, fs, home_root, shape, frame) {
                 Ok(found) => found,
                 Err(why) => {
                     bstd::error::ignored(why, Ignore::WarmBootImageOptional);
@@ -1954,7 +1956,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
     let boot_image_path = boot_image_record.map(|record| {
         let name_buf = crate::boot_image::record_file_name(record);
         let name = core::str::from_utf8(&name_buf).expect("ASCII boot image filename");
-        bstd::mem::format_in!(frame, "{}/{}/{name}", home.trim_end_matches('/'), blaze_paths::home::EXTENTS)
+        let rel = bstd::mem::format_in!(frame, "{}/{name}", blaze_paths::home::EXTENTS);
+        home_root.format_subpath(rel.as_str(), frame)
     });
     let boot_image_digest = boot_image_record.map(|record| {
         bstd::mem::format_in!(frame, "{}", blaze_hex::Hex(&record.0.0))
@@ -1980,22 +1983,20 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         None
     };
     let telem_path = run_stem.as_ref().map(|stem| {
-        bstd::mem::format_in!(frame, "{}/{}/{}.telem", home.trim_end_matches('/'), blaze_paths::home::RUN, stem.as_str())
+        let rel = bstd::mem::format_in!(frame, "{}/{}.telem", blaze_paths::home::RUN, stem.as_str());
+        home_root.format_subpath(rel.as_str(), frame)
     });
     // The run viewer's folder, with telemetry on: one it cannot open is counted (TelemetryFiles).
     let mut files = run_stem.as_ref().map(|_| run_parent::TelemetryFiles::NONE);
     let runs_dir = match files.as_mut() {
         None => None,
-        Some(files) => {
-            let rel = Path::new(blaze_paths::home::RUN).map_err(|why| OwnError::Parent(ParentError::Path(why)))?;
-            match fs.home(cx, home, &rel) {
-                Ok(dir) => Some(dir),
-                Err(_) => {
-                    files.folder_unopened = true;
-                    None
-                }
+        Some(files) => match home_root.open_subpath(cx, fs, blaze_paths::home::RUN, frame) {
+            Ok(dir) => Some(dir),
+            Err(_) => {
+                files.folder_unopened = true;
+                None
             }
-        }
+        },
     };
     if let (Some(dir), Some(stem), Some(files)) = (runs_dir.as_ref(), run_stem.as_ref(), files.as_mut()) {
         let reason = match listed {
@@ -2231,9 +2232,9 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
             blaze_run::viewer::OpenExplore::Open => true,
             // A `.blaze` folder it cannot open: whether a viewer is there is unknown, so the ring
             // is kept (as under a viewer) for `blaze gc`, and that is counted.
-            blaze_run::viewer::OpenExplore::No => match Path::new(blaze_paths::home::ROOT).map(|rel| fs.home(cx, home, &rel)) {
-                Ok(Ok(blaze_dir)) => crate::gc::viewer_lock_is_held(cx, &blaze_dir),
-                Ok(Err(_)) | Err(_) => {
+            blaze_run::viewer::OpenExplore::No => match home_root.open_dir(cx, fs) {
+                Ok(blaze_dir) => crate::gc::viewer_lock_is_held(cx, &blaze_dir),
+                Err(_) => {
                     files.viewer_unknown = true;
                     true
                 }
@@ -2886,9 +2887,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
                             if let Err(why) = crate::pgo_store::export_home_blzpgo(
                                 cx,
                                 fs,
-                                home,
+                                home_root,
                                 shape,
                                 merged.as_slice(),
+                                frame,
                             ) {
                                 bstd::error::ignored(why, Ignore::KeptAfterRun);
                             }

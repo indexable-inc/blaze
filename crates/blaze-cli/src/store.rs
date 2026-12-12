@@ -947,8 +947,24 @@ impl<'a> HomeRoot<'a> {
         fs.home(cx, parent, &path)
     }
 
+    /// Strips a leading `.blaze/` (or `.blaze`) prefix from a `blaze_paths::home::*` constant so
+    /// callers can pass canonical path constants directly without duplicating relative literals.
+    fn strip_root_prefix(rel: &str) -> &str {
+        let trimmed = rel.trim_start_matches(['/', '\\']);
+        if trimmed == HOME_FOLDER {
+            ""
+        } else if let Some(rest) = trimmed.strip_prefix(HOME_FOLDER)
+            && (rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            rest.trim_start_matches(['/', '\\'])
+        } else {
+            trimmed
+        }
+    }
+
     /// Opens a subdirectory `rel` beneath blaze's `.blaze` root through `Fs::home`, honoring
-    /// `$BLAZE_HOME`.
+    /// `$BLAZE_HOME`. Accepts either bare subpaths (`"run/records"`) or `blaze_paths::home::*`
+    /// constants (`".blaze/run/records"`).
     pub(crate) fn open_subpath(
         self,
         cx: &Cx,
@@ -957,7 +973,7 @@ impl<'a> HomeRoot<'a> {
         frame: &bstd::mem::Frame,
     ) -> Result<Dir<ReadWrite>, bstd::fs::HomeError> {
         let (parent, folder) = self.split_for_fs()?;
-        let rel = rel.trim_start_matches(['/', '\\']);
+        let rel = Self::strip_root_prefix(rel);
         let joined = if rel.is_empty() {
             bstd::mem::format_in!(frame, "{folder}")
         } else {
@@ -970,15 +986,31 @@ impl<'a> HomeRoot<'a> {
         fs.home(cx, parent, &path)
     }
 
-    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`.
+    /// Formats `<blaze_home>/<rel>` or `<user_home>/.blaze/<rel>` into `frame`. Accepts either
+    /// bare subpaths (`"run/records"`) or `blaze_paths::home::*` constants (`".blaze/run/records"`).
     pub(crate) fn format_subpath<'f>(
         self,
         rel: &str,
         frame: &'f bstd::mem::Frame,
     ) -> blaze_own::String<&'f bstd::mem::Frame> {
+        let rel = Self::strip_root_prefix(rel);
         match self {
-            HomeRoot::BlazeHome(bh) => bstd::mem::format_in!(frame, "{}/{rel}", bh.trim_end_matches(['/', '\\'])),
-            HomeRoot::UserHome(uh) => bstd::mem::format_in!(frame, "{}/{}/{rel}", uh.trim_end_matches(['/', '\\']), HOME_FOLDER),
+            HomeRoot::BlazeHome(bh) => {
+                let base = bh.trim_end_matches(['/', '\\']);
+                if rel.is_empty() {
+                    bstd::mem::format_in!(frame, "{base}")
+                } else {
+                    bstd::mem::format_in!(frame, "{base}/{rel}")
+                }
+            }
+            HomeRoot::UserHome(uh) => {
+                let base = uh.trim_end_matches(['/', '\\']);
+                if rel.is_empty() {
+                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}")
+                } else {
+                    bstd::mem::format_in!(frame, "{base}/{HOME_FOLDER}/{rel}")
+                }
+            }
         }
     }
 

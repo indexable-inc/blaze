@@ -746,16 +746,16 @@ fn gc_generations(root: &ShelfRoot, keep_verified: usize, dry_run: bool, alloc: 
 }
 
 /// Resolves `blaze_exe` to its canonical immutable CAS shelf binary path whenever available:
-/// 1. Resolves any symlinks (e.g. `~/.blaze/bins/current/blaze` -> `~/.blaze/bins/<16-hex>/blaze`)
+/// 1. Resolves any symlinks (e.g. `<blaze_home>/bins/current/blaze` -> `<blaze_home>/bins/<16-hex>/blaze`)
 ///    and relative paths (e.g. `target/release/blaze`) via `std::fs::canonicalize`.
-/// 2. If the canonical path is NOT already under `<store_home>/.blaze/bins/<16-hex>/blaze`, checks
-///    whether a matching immutable snapshot exists at `<store_home>/.blaze/bins/<hash(blaze_exe)>/blaze`
+/// 2. If the canonical path is NOT already under `<blaze_home>/bins/<16-hex>/blaze`, checks
+///    whether a matching immutable snapshot exists at `<blaze_home>/bins/<hash(blaze_exe)>/blaze`
 ///    and pins to that immutable CAS path so upgrading `blaze` never breaks older `--jit` binaries.
 /// 3. Falls back cleanly to the canonical absolute path (or `blaze_exe` unchanged if not on disk,
 ///    such as in simulated unit tests).
 pub(crate) fn resolve_canonical_blaze<'a>(
     blaze_exe: &str,
-    store_home: &str,
+    home_root: crate::store::HomeRoot<'_>,
     alloc: Alloc<'a>,
 ) -> Guarded<'a, CapString> {
     let copy = |text: &str| with alloc = alloc { guard(CapString::from_str(text), alloc) };
@@ -763,7 +763,7 @@ pub(crate) fn resolve_canonical_blaze<'a>(
     let canonical = std::fs::canonicalize(exe_path).ok();
     let active_path = canonical.as_deref().unwrap_or(exe_path);
 
-    let bins_dir = ShelfRoot::from_user_home(Path::new(store_home)).bins_dir();
+    let bins_dir = ShelfRoot::from_blaze_dir(home_root.store_dir()).bins_dir();
     let canonical_bins = std::fs::canonicalize(&bins_dir).unwrap_or(bins_dir);
 
     // Already inside `<store_home>/.blaze/bins/<16-hex>/blaze` -> immutable CAS path!
@@ -1500,13 +1500,19 @@ mod tests {
 
         let alloc = test_alloc();
         let home_str = home.to_str().expect("utf8 home");
+        let home_root = crate::store::HomeRoot::UserHome(home_str);
 
         let current_bin = home.join(blaze_paths::home::BINS_CURRENT).join(BLAZE_BIN);
-        let from_current = resolve_canonical_blaze(current_bin.to_str().expect("utf8"), home_str, alloc);
+        let from_current = resolve_canonical_blaze(current_bin.to_str().expect("utf8"), home_root, alloc);
         assert!(from_current.0.as_str() == expected.to_str().expect("utf8"));
 
-        let from_mutable = resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), home_str, alloc);
+        let from_mutable = resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), home_root, alloc);
         assert!(from_mutable.0.as_str() == expected.to_str().expect("utf8"));
+
+        let blaze_dir_str = root.blaze_dir.to_str().expect("utf8 blaze_dir");
+        let from_blaze_home =
+            resolve_canonical_blaze(mutable_blaze.to_str().expect("utf8"), crate::store::HomeRoot::BlazeHome(blaze_dir_str), alloc);
+        assert!(from_blaze_home.0.as_str() == expected.to_str().expect("utf8"));
     }
 
     #[test]

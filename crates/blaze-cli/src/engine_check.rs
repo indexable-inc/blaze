@@ -3531,7 +3531,8 @@ pub(crate) fn open_pinned_standing<R>(
     phases: &mut Phases,
     heap: &'static blaze_own::Heap,
     checkout_abs: &str,
-    store_home: &str,
+    user_home: Option<&str>,
+    blaze_home: Option<&str>,
     manifest_cargo_home: Option<&str>,
     manifest_sdk_root: Option<&str>,
     reflect_patches: blaze_proc_macro::hook::ComptimePatch,
@@ -3550,7 +3551,7 @@ pub(crate) fn open_pinned_standing<R>(
     let producers = crate::producers::table_with_reflect_patches(host.build_id()?.as_bytes(), reflect_patches);
     let cargo_home_buf = match manifest_cargo_home {
         Some(c) => Some(bstd::mem::format_in!(frame, "{c}")),
-        None => Some(bstd::mem::format_in!(frame, "{}/.cargo", store_home.trim_end_matches('/'))),
+        None => user_home.map(|h| bstd::mem::format_in!(frame, "{}/.cargo", h.trim_end_matches('/'))),
     };
     // The running blaze's own folder, as the host names its file (bstd `Host::exe`).
     let exe_dir = match host.exe() {
@@ -3565,7 +3566,7 @@ pub(crate) fn open_pinned_standing<R>(
     let xcrun_env = crate::sdk::XcrunEnv {
         path: var("PATH")?,
         developer_dir: var("DEVELOPER_DIR")?,
-        home: Some(store_home),
+        home: user_home,
         toolchains: var("TOOLCHAINS")?,
     };
     let async_sdk = crate::sdk::AsyncSdk::start(
@@ -3599,7 +3600,7 @@ pub(crate) fn open_pinned_standing<R>(
         linux_sysroot_env,
         target: pinned_target,
         darwin_sysroot_env,
-        home: Some(store_home),
+        home: user_home,
         shelf_mode,
         tls: blaze_proc_macro::clang_shelf::TlsCertPlaces { cert_file, cert_dir },
         async_sdk,
@@ -3619,8 +3620,8 @@ pub(crate) fn open_pinned_standing<R>(
         cert_file,
         cert_dir,
         rustflags: blaze_manifest::rustflags::RustflagsEnv::default(),
-        home: Some(store_home),
-        blaze_home: None,
+        home: user_home,
+        blaze_home,
         max_store_bytes,
         cargo_home: cargo_home_buf.as_ref().map(|c| c.as_str()),
         start: served.root_text().or(Some(checkout_abs)),
