@@ -65,7 +65,8 @@ pub(crate) fn layout_error(error: LayoutError) -> BuildError {
         Refusal::NoCoroutine { owner, ordinal } => {
             BuildError::CoroutineOwnerUnchecked { owner, ordinal }
         }
-        Refusal::Ground(error) | Refusal::FieldGround { error, .. } => error,
+        Refusal::Ground(error) => error,
+        Refusal::FieldGround { adt, field, error, .. } => error.in_field(adt, field),
         Refusal::Missing(missing) => BuildError::MissingRecord { item: missing.item },
         Refusal::NoSize(_) => BuildError::UnsupportedSig { what: "an extern type held by value" },
     }

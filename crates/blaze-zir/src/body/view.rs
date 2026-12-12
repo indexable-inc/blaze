@@ -547,6 +547,62 @@ impl<'b> ZirBodyView<'b> {
         self.ranged("type_ranges", self.type_ranges, t.0)
     }
 
+    /// The block scope enclosing written type `t` in this body: first any path written inside `t`
+    /// (its own `scope`, exact for `[u8; SIZE]`), then the innermost `Expr::Block` whose range
+    /// covers `t` (needed when `t` contains no path, such as `*const [_; SIZE]` in `bytes`'s
+    /// `buf_try_get_impl!` macro), falling back to the call site's enclosing block when `t`
+    /// lives in a macro expansion with no block of its own.
+    pub fn type_scope(&self, t: TypeId) -> Result<Option<ScopeId>, TextAt> {
+        let at = self.type_range(t)?;
+        for p in 0..self.paths.len() {
+            let p = PathIdx(p as u32);
+            if at.cover(self.path_range(p)?) != Some(at) {
+                continue;
+            }
+            if let Some(s) = self.path(p)?.scope {
+                return Ok(Some(s));
+            }
+        }
+        let mut best: Option<(u32, ScopeId)> = None;
+        for e in 0..self.exprs.len() {
+            let eid = ExprId(e as u32);
+            if let Expr::Block { scope, .. } = self.expr(eid)? {
+                let br = self.expr_range(eid)?;
+                if br.cover(at) == Some(br) {
+                    let len = br.len();
+                    if best.is_none_or(|(b, _)| len < b) {
+                        best = Some((len, scope));
+                    }
+                }
+            }
+        }
+        if let Some((_, scope)) = best {
+            return Ok(Some(scope));
+        }
+        if at.in_expansion() {
+            let site = self.site(at)?;
+            for e in 0..self.exprs.len() {
+                let eid = ExprId(e as u32);
+                if let Expr::Block { scope, .. } = self.expr(eid)? {
+                    let br = self.expr_range(eid)?;
+                    if let Some(ir) = self.item_relative(br)
+                        && ir.start <= site.start
+                        && site.end <= ir.end
+                    {
+                        let len = ir.end.saturating_sub(ir.start);
+                        if best.is_none_or(|(b, _)| len < b) {
+                            best = Some((len, scope));
+                        }
+                    }
+                }
+            }
+            if let Some((_, scope)) = best {
+                return Ok(Some(scope));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn path_range(&self, p: PathIdx) -> Result<BodyRange, BadRow> {
         self.ranged("path_ranges", self.path_ranges, p.0)
     }

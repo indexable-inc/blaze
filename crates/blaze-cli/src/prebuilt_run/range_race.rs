@@ -23,7 +23,7 @@ mod live {
     use blaze_own::{Alloc, DropWith, LinearGuard};
     use blaze_remote::store_bundle::StoreBundleError;
     use blaze_remote::wire_segment::WireSegmentError;
-    use blaze_text::Put;
+    use blaze_text::Writes;
 
     use super::*;
     use crate::prebuilt_run::{

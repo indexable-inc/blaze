@@ -1290,7 +1290,20 @@ fn map_tree(
             }
             PNode::ExAuto(key) => PNode::ExAuto(key),
             PNode::Foreign(key) => PNode::Foreign(key),
-            PNode::Infer | PNode::Error => return Err(BuildError::Malformed { what: "a hole or error type after a clean check" }),
+            PNode::Infer => return Err(BuildError::Malformed {
+                what: match settle {
+                    Settle::Instance { own: Some(_), .. } => "an inference hole while grounding the checked body's own type",
+                    Settle::Instance { own: None, .. } => "an inference hole while grounding an instance type",
+                    Settle::Written(_) => "an inference hole while copying a checked type as written",
+                },
+            }),
+            PNode::Error => return Err(BuildError::Malformed {
+                what: match settle {
+                    Settle::Instance { own: Some(_), .. } => "an error type while grounding the checked body's own type",
+                    Settle::Instance { own: None, .. } => "an error type while grounding an instance type",
+                    Settle::Written(_) => "an error type while copying a checked type as written",
+                },
+            }),
         };
         mapped[idx] = ground.intern(node).map_err(full)?;
     }

@@ -593,7 +593,7 @@ fn fits(v: VariantHit, ns: Namespace) -> Option<Def> {
 }
 
 /// Whether a binding of visibility `vis` is visible from the module whose chain is `chain`.
-fn visible(vis: Visibility, chain: &[ItemKey], krate: CrateItemKey) -> bool {
+pub fn visible(vis: Visibility, chain: &[ItemKey], krate: CrateItemKey) -> bool {
     match vis {
         Visibility::Public => true,
         Visibility::Crate(k) => k == krate,

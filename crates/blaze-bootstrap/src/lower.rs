@@ -32,7 +32,7 @@ use blaze_zir::body::form::{
 };
 use blaze_zir::body::machine::sig;
 use blaze_zir::body::mark_site::{SiteRefused, TextMark, site_of};
-use blaze_zir::body::view::{ZirBodyView, head};
+use blaze_zir::body::view::{BodyRange, ZirBodyView, head};
 
 /// Metadata indexed for every top-level or member item discovered in `blaze-scope::resolve::Names`.
 #[derive(Clone, Copy)]
@@ -110,8 +110,8 @@ pub struct ParamScope<'a> {
     pub self_impl: Option<(ItemKey, List)>,
     pub body_owner: Option<ItemKey>,
     pub body_modules: AVec<'a, ScopeItemKey>,
-    pub field_owner: Option<ItemKey>,
-    pub pending_length: Option<(ItemKey, blaze_surface::Range)>,
+    pub length_owner: Option<ItemKey>,
+    pub pending_length: Option<(ItemKey, BodyRange, Option<ScopeId>)>,
     pub pending_bound: Option<ItemKey>,
     /// Set only while walking the output. Nested `impl Trait` occurrences
     /// share the defining function and are numbered in source preorder.
@@ -134,7 +134,7 @@ impl<'a> ParamScope<'a> {
             self_impl: None,
             body_owner: None,
             body_modules: AVec::new_in(alloc),
-            field_owner: None,
+            length_owner: None,
             pending_length: None,
             pending_bound: None,
             return_owner: None,
@@ -163,7 +163,7 @@ impl<'a> ParamScope<'a> {
             self_impl: parent.self_impl,
             body_owner: None,
             body_modules: AVec::new_in(alloc),
-            field_owner: None,
+            length_owner: None,
             pending_length: None,
             pending_bound: None,
             return_owner: None,
@@ -209,6 +209,8 @@ impl<'a> ParamScope<'a> {
 /// Optional resolver for named/path constants and type alias definitions during signature lowering.
 pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
+    /// A body-local item takes precedence over a module value or parameter.
+    fn local_value(&self, owner: ItemKey, block: ScopeId, name: Name) -> Option<ItemKey>;
     fn path(
         &self,
         block: Option<(ItemKey, ScopeId)>,
@@ -224,6 +226,7 @@ pub trait LowerContext<'n> {
     fn items(&self) -> &Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>;
     fn lang_item(&self, item: LangItem) -> Option<ItemKey>;
     fn eval_const_u64(&self, item: ItemKey) -> Option<u64>;
+    fn const_param_ty(&self, item: ItemKey, index: u32) -> Option<PTy>;
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)>;
     fn type_defaults(&self, item: ItemKey) -> Option<(&[Option<PTy>], Option<PTys<'_>>)>;
     /// Returns `(generics, aliased_ty, source_tys)`. When `source_tys` is `None`, `aliased_ty`
@@ -311,8 +314,14 @@ pub fn lower_generic_defaults<'n>(
                 };
                 defaults.push(lowered);
             }
-            GenericParam::Const { default, .. } => {
+            GenericParam::Const { name, default, .. } => {
                 let lowered = match default {
+                    Some(cid) if scope.lookup(Name::of(view.name_text(name)?))
+                        .and_then(|p| p.const_ty)
+                        .is_some_and(|ty| matches!(tys.view().node(ty), Ok(PNode::Uint(UintTy::Usize)))) =>
+                    {
+                        Some(lower_usize_expr(view, cid, None, module, ctx, scope, tys, alloc)?)
+                    }
                     Some(cid) => Some(lower_const_expr_arg(view, cid, module, ctx, scope, tys, alloc)?),
                     None => None,
                 };
@@ -640,6 +649,7 @@ fn lower_for_fields_bounds<'n>(
         collect_positional_generic_args(
             view,
             last_seg,
+            None,
             module,
             ctx,
             scope,
@@ -710,6 +720,7 @@ fn lower_trait_bound_path<'n>(
     collect_positional_generic_args(
         view,
         last_seg,
+        Some(trait_),
         module,
         ctx,
         scope,
@@ -985,6 +996,7 @@ pub fn resolve_trait_path_key<'n>(
 pub fn collect_positional_generic_args<'n>(
     view: &ZirBodyView<'_>,
     seg: Segment,
+    declaration: Option<ItemKey>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
     scope: &mut ParamScope<'n>,
@@ -995,9 +1007,21 @@ pub fn collect_positional_generic_args<'n>(
 ) -> Result<(), Refused> {
     if let Ok(arg_rows) = view.rows(seg.args) {
         for &an in arg_rows {
+            // Only head declarations share the parameter type table. Bare
+            // identifiers in const positions are parsed as type paths.
+            let expects_usize = scope.length_owner.is_some()
+                && declaration.and_then(|item| ctx.const_param_ty(item, out.len() as u32))
+                    .is_some_and(|ty| matches!(tys.view().node(ty), Ok(PNode::Uint(UintTy::Usize))));
             match GenericArg::decode(an) {
                 Ok(GenericArg::Type(t)) => {
+                    if expects_usize && let TypeRef::Path(pid) = view.ty(t)? {
+                        out.push(lower_path_type(view, pid, module, ctx, scope, None, tys, alloc, true)?);
+                        continue;
+                    }
                     out.push(lower_type_ref(view, t, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, alloc)?);
+                }
+                Ok(GenericArg::Const(c)) if expects_usize => {
+                    out.push(lower_usize_expr(view, c, None, module, ctx, scope, tys, alloc)?);
                 }
                 Ok(GenericArg::Const(c)) => {
                     out.push(lower_const_expr_arg(view, c, module, ctx, scope, tys, alloc)?);
@@ -1007,6 +1031,56 @@ pub fn collect_positional_generic_args<'n>(
         }
     }
     Ok(())
+}
+
+/// Array lengths in a body inherit the type's lexical block. Signature
+/// lengths and usize defaults share the declaration's constant namespace.
+fn lower_usize_expr<'n>(
+    view: &ZirBodyView<'_>,
+    c: ConstIdx,
+    array: Option<TypeId>,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<PTy, Refused> {
+    let range = view.const_range(c)?;
+    let mut block = None;
+    if let (Some(owner), Some(array)) = (scope.body_owner, array) {
+        let text = view.text_at(range)?.trim();
+        let name = text.strip_prefix('{').and_then(|t| t.strip_suffix('}')).map_or(text, str::trim);
+        // A constant declared in a block hides both a module constant and
+        // a generic parameter. Check it before either fast path below.
+        if parse_int_literal(name).is_none() {
+            block = view.type_scope(array)?;
+            if let Some(id) = block
+                && let Some(key) = ctx.local_value(owner, id, Name::of(blaze_scope::task::unraw(name)))
+            {
+                if !matches!(ctx.items()[&key].detail, ItemDetail::Const { .. }) {
+                    return Err(Refused::Form { what: "array length names a non-constant item", range: view.site(range)? });
+                }
+                if let Some(value) = ctx.eval_const_u64(key) {
+                    return Ok(tys.usize_value(value)?);
+                }
+                scope.pending_bound = Some(key);
+                return Err(Refused::Form { what: "unevaluated local array length", range: view.site(range)? });
+            }
+        }
+    }
+    let ty = lower_const_expr_arg(view, c, module, ctx, scope, tys, alloc)?;
+    if let Some(owner) = scope.length_owner.or(scope.body_owner)
+        && matches!(tys.view().node(ty), Ok(PNode::Error))
+        && (scope.body_owner.is_some() || !range.in_expansion())
+    {
+        // Signature and body ZIR number their constants independently.
+        let key = anon_const_key(owner, if scope.body_owner.is_some() { 13 } else { 9 }, c.0);
+        if let Some(bits) = ctx.eval_const_u64(key) {
+            return Ok(tys.usize_value(bits)?);
+        }
+        scope.pending_length = Some((key, range, block));
+    }
+    Ok(ty)
 }
 
 /// Lowers a const generic argument (integer literal, `bool`, const generic parameter name, or
@@ -1092,7 +1166,7 @@ pub fn lower_const_expr_arg<'n>(
             if let Some((adt, index)) = ctx.unit_variant(key) {
                 return Ok(tys.variant_value(adt, index)?);
             }
-            if let Some(val) = signature_usize(ctx, key, alloc) {
+            if let Some(val) = signature_usize(ctx, key, alloc, None) {
                 return Ok(tys.usize_value(val)?);
             }
         }
@@ -1200,9 +1274,14 @@ fn integer_size_bound<'n>(
 /// Type heads can refer to free constants before any bodies have been checked.
 /// Only fold a complete, single-token usize initializer here. Expressions need
 /// the ordinary evaluator, even when the first token happens to be a number.
-fn signature_usize<'n>(ctx: &dyn LowerContext<'n>, key: ItemKey, alloc: Alloc<'n>) -> Option<u64> {
+fn signature_usize<'n>(
+    ctx: &dyn LowerContext<'n>,
+    key: ItemKey,
+    alloc: Alloc<'n>,
+    pending: Option<&mut Option<ItemKey>>,
+) -> Option<u64> {
     use blaze_expand::{LitKind, Raw, TokenKind};
-    if let Some(value) = ctx.eval_const_u64(key) {
+    if pending.is_none() && let Some(value) = ctx.eval_const_u64(key) {
         return Some(value);
     }
     let info = ctx.items().get(&key)?;
@@ -1211,18 +1290,24 @@ fn signature_usize<'n>(ctx: &dyn LowerContext<'n>, key: ItemKey, alloc: Alloc<'n
     }
     let stream = blaze_expand::lex(info.text, ctx.names().edition(info.krate), alloc).ok()?;
     // The declaration may have attributes and visibility before the keyword.
-    let [.., kw, name, colon, ty, eq, value, semi] = stream.tokens() else { return None };
-    // Punctuation carries its character in the kind and has empty token text.
-    if !matches!(kw.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(kw) != "const"
-        || !matches!(name.kind, TokenKind::Ident { .. }) || Some(stream.text_of(name)) != info.name
-        || !matches!(colon.kind, TokenKind::Punct { char: ':', .. })
-        || !matches!(ty.kind, TokenKind::Ident { raw: Raw::No, .. }) || stream.text_of(ty) != "usize"
-        || !matches!(eq.kind, TokenKind::Punct { char: '=', .. })
-        || !matches!(semi.kind, TokenKind::Punct { char: ';', .. })
-    {
-        return None;
+    let start = stream.tokens().windows(5).position(|tokens| {
+        let [kw, name, colon, ty, eq] = tokens else { return false };
+        matches!(kw.kind, TokenKind::Ident { raw: Raw::No, .. }) && stream.text_of(kw) == "const"
+            && matches!(name.kind, TokenKind::Ident { .. }) && Some(stream.text_of(name)) == info.name
+            && matches!(colon.kind, TokenKind::Punct { char: ':', .. })
+            && matches!(ty.kind, TokenKind::Ident { raw: Raw::No, .. }) && stream.text_of(ty) == "usize"
+            && matches!(eq.kind, TokenKind::Punct { char: '=', .. })
+    })?;
+    if let Some(value) = ctx.eval_const_u64(key) {
+        return Some(value);
     }
+    let [value, semi] = &stream.tokens()[start + 5..] else {
+        if let Some(slot) = pending { *slot = Some(key); }
+        return None;
+    };
+    if !matches!(semi.kind, TokenKind::Punct { char: ';', .. }) { return None; }
     let TokenKind::Literal { kind: LitKind::Integer, suffix_len, .. } = value.kind else {
+        if let Some(slot) = pending { *slot = Some(key); }
         return None;
     };
     let literal = stream.text_of(value);
@@ -1293,18 +1378,7 @@ pub fn lower_type_ref<'n>(
         TypeRef::Array { elem, len } => {
             let elem_ty =
                 lower_type_ref(view, elem, module, ctx, scope, impl_trait_clauses, tys, alloc)?;
-            let mut len_ty = lower_const_expr_arg(view, len, module, ctx, scope, tys, alloc)?;
-            if let Some(owner) = scope.field_owner
-                && matches!(tys.view().node(len_ty), Ok(PNode::Error))
-                && let Some(range) = view.item_relative(view.const_range(len)?)
-            {
-                let key = anon_const_key(owner, 9, len.0);
-                if let Some(bits) = ctx.eval_const_u64(key) {
-                    len_ty = tys.usize_value(bits)?;
-                } else {
-                    scope.pending_length = Some((key, range));
-                }
-            }
+            let len_ty = lower_usize_expr(view, len, Some(tid), module, ctx, scope, tys, alloc)?;
             PNode::Array(elem_ty, len_ty)
         }
         TypeRef::FnPtr { params, ret, abi, unsafety, extern_, variadic, .. } => {
@@ -1344,7 +1418,7 @@ pub fn lower_type_ref<'n>(
             PNode::FnPtr(interned, header)
         }
         TypeRef::Path(pid) => {
-            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc);
+            return lower_path_type(view, pid, module, ctx, scope, impl_trait_clauses, tys, alloc, false);
         }
         TypeRef::Dyn(bounds) => {
             return lower_dyn_type(view, bounds, module, ctx, scope, tys, alloc);
@@ -1580,6 +1654,7 @@ fn lower_dyn_type<'n>(
                     collect_positional_generic_args(
                         view,
                         last_seg,
+                        None,
                         module,
                         ctx,
                         scope,
@@ -1636,6 +1711,7 @@ fn lower_path_type<'n>(
     mut impl_trait_clauses: Option<&mut AVec<'n, PClause>>,
     tys: &mut PortableTys<'_>,
     alloc: Alloc<'n>,
+    expects_usize: bool,
 ) -> Result<PTy, Refused> {
     let pr = view.path(pid)?;
     // A local type alias or use can occur inside a nested generic argument.
@@ -1668,6 +1744,7 @@ fn lower_path_type<'n>(
             collect_positional_generic_args(
                 view,
                 tr_seg,
+                Some(trait_),
                 module,
                 ctx,
                 scope,
@@ -1679,6 +1756,7 @@ fn lower_path_type<'n>(
             collect_positional_generic_args(
                 view,
                 assoc_seg,
+                None,
                 module,
                 ctx,
                 scope,
@@ -1729,6 +1807,7 @@ fn lower_path_type<'n>(
             collect_positional_generic_args(
                 view,
                 assoc_seg,
+                None,
                 module,
                 ctx,
                 scope,
@@ -1784,7 +1863,7 @@ fn lower_path_type<'n>(
             let mut all_args = AVec::new_in(alloc);
             all_args.extend_from_slice(tys.view().list(args)?);
             collect_positional_generic_args(
-                view, decoded_segs[1], module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
+                view, decoded_segs[1], None, module, ctx, scope, impl_trait_clauses.as_deref_mut(), tys, &mut all_args, alloc,
             )?;
             let args = tys.intern_list(&all_args)?;
             return Ok(tys.intern(PNode::Alias { trait_, name, args })?);
@@ -1821,10 +1900,17 @@ fn lower_path_type<'n>(
     let Ok(resolved) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Types, written, alloc) else {
         // Rust parses a bare identifier in angle brackets as a type. If it
         // names only a value, recover its const kind before checking arguments.
+        // Body turbofish arguments arrive individually, without the outer
+        // declaration. signature_usize checks the resolved constant's type.
         if !pr.absolute && seg_texts.len() == 1 && first_seg.kind == SegKind::Ident
             && let Ok(value) = ctx.path(scope.body_owner.zip(pr.scope), site, Namespace::Values, written, alloc)
             && let Some(def) = value.whole(1)
-            && let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc)
+            && let Some(bits) = signature_usize(ctx, to_tc_key(def.key), alloc,
+                if expects_usize || scope.body_owner.is_some() {
+                    Some(&mut scope.pending_bound)
+                } else {
+                    None
+                })
         {
             return Ok(tys.usize_value(bits)?);
         }
@@ -1842,6 +1928,7 @@ fn lower_path_type<'n>(
     collect_positional_generic_args(
         view,
         last_seg,
+        Some(tc_key),
         module,
         ctx,
         scope,
@@ -2178,10 +2265,9 @@ pub fn parse_fn_meta<'a>(
     let mut is_intrinsic = false;
     let mut is_nounwind = false;
     let mut is_track_caller = false;
-    let is_const = (flags & sig::CONST) != 0;
     let mut fn_attrs = FnAttrs::default();
     let mut type_attrs = TypeAttrs::default();
-    if is_const {
+    if (flags & sig::CONST) != 0 {
         type_attrs.0 |= TypeAttrs::CONST_BODY;
     }
     if (flags & sig::PURE) != 0 {
@@ -2213,6 +2299,7 @@ pub fn parse_fn_meta<'a>(
                     fn_attrs.0 |= FnAttrs::NOUNWIND;
                 }
                 "rustc_promotable" => type_attrs.0 |= TypeAttrs::PROMOTABLE,
+                "rustc_comptime" => type_attrs.0 |= TypeAttrs::CONST_BODY,
                 "rustc_do_not_const_check" => type_attrs.0 |= TypeAttrs::DO_NOT_CONST_CHECK,
                 "track_caller" => is_track_caller = true,
                 "cold" => fn_attrs.0 |= FnAttrs::COLD,
@@ -2237,7 +2324,7 @@ pub fn parse_fn_meta<'a>(
         is_intrinsic,
         is_nounwind,
         is_track_caller,
-        is_const,
+        is_const: type_attrs.is_const_body(),
         fn_attrs,
         type_attrs,
     }

@@ -224,6 +224,32 @@ timeout 10 /tmp/mblaze_stage1_stage1_debug --help
 Use the full `bootstrap --stage1 --jobs 2` build for verification. The debug
 link omits the library object collision audit and uses unoptimized C.
 
+### Rebuild Stage-1 and probe Gate D
+
+From the repository root, use a dedicated Stage-0 path for the incremental
+debug build. Both probes rebuild Stage-1 if needed. `stage1-front-smoke`
+compiles and runs the front-end fixture without a timeout and checks that
+stdout contains exactly two lines, `hello` and `sum = 4`.
+
+```sh
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-blaze-bootstrap
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated stage1-front-smoke
+make -j2 -C tools/mblaze OUT=/tmp/blaze-stage-out/gated gate-d
+```
+
+Stage-0 lists the 50 bootstrap crates in `$OUT.stage1/graph.mk.raw`. Make
+refreshes the graph when Stage-0, a tracked manifest or the lockfile changes.
+It uses `fd` to track files and directories in those crates’ `src/` trees.
+Editing only the CLI or ECS reuses Stage-1. The two host shim objects
+remain cached in `$OUT.stage1`. The probe runs the serial
+`/tmp/blaze-stage-out/stage1-blaze-bootstrap` and writes
+`/tmp/blaze-stage-out/stage2-blaze` on success. Use `test-stage1-cli` below
+to check the version banner under the real executable name.
+
+Stage-1 checks reachable bodies as it lowers them to AIR/LIR. For
+`Malformed(ArrayLength)`, inspect the reported declaration locations because
+each portable type ID is local to its `body` or `world` table.
+
 ### Run Stage-1 checks on Apple silicon
 
 With the pinned toolchain shelf installed and the linked compiler at

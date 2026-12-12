@@ -2936,7 +2936,13 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
                     (PNode::Infer, Lower::Body) => self.ty.fresh(VarKind::Const)?,
                     _ => Self::lowered(memo, n)?,
                 };
-                TyView::Array(Self::lowered(memo, t)?, len)
+                let array = TyView::Array(Self::lowered(memo, t)?, len);
+                return self.mk(array).map_err(|stop| match stop {
+                    Stop::Error(CheckError::Malformed(Malformed::Sort { node })) => {
+                        CheckError::Malformed(Malformed::ArrayLength { array: at, length: n, node, cause }).into()
+                    }
+                    other => other,
+                });
             }
             PNode::Slice(t) => TyView::Slice(Self::lowered(memo, t)?),
             PNode::Pat(t, l) => TyView::Pat(Self::lowered(memo, t)?, self.lowered_list(memo, types, l)?),

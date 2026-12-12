@@ -1139,6 +1139,8 @@ pub enum BuildError {
     UnsupportedSig { what: &'static str },
     /// The body or its record is not one the checker makes (a bad index, a missing type).
     Malformed { what: &'static str },
+    /// A malformed type in the ADT's flat field table, across all variants.
+    MalformedField { adt: ItemKey, field: u32, what: &'static str },
     /// The check had diagnostics: a body with type errors is not built.
     Diagnostics { count: u32 },
     /// [`Adts`] gave no value for this literal expression.
@@ -1365,6 +1367,16 @@ pub struct BuiltCoroutine<A: Allocator> {
     pub niche: StateNiche,
 }
 
+impl BuildError {
+    // Leave actionable refusals (missing facts, projections, etc.) intact for the driver.
+    fn in_field(self, adt: ItemKey, field: u32) -> Self {
+        match self {
+            Self::Malformed { what } => Self::MalformedField { adt, field, what },
+            other => other,
+        }
+    }
+}
+
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1403,6 +1415,9 @@ impl fmt::Display for BuildError {
                 write!(f, "the signature: {what} is not built to LIR yet")
             }
             BuildError::Malformed { what } => write!(f, "a malformed body or record: {what}"),
+            BuildError::MalformedField { adt, field, what } => {
+                write!(f, "malformed type in field {field} of ADT {:#x}: {what}", adt.0)
+            }
             BuildError::Diagnostics { count } => write!(f, "the body has {count} type errors"),
             BuildError::NoLiteralValue { expr } => {
                 write!(
