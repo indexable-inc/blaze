@@ -3724,14 +3724,14 @@ static MbConstVal integer_builtin_value(MbU128 raw, MbPrimKind prim, unsigned wi
                 : mb_cval_u64(raw.lo & u64_mask_bits(width), prim);
 }
 
-static MbPrimKind integer_builtin_unsigned_prim(MbPrimKind prim) {
+static MbPrimKind integer_builtin_sign_prim(MbPrimKind prim, bool sign) {
     switch (prim) {
-        case MB_PRIM_I8: return MB_PRIM_U8;
-        case MB_PRIM_I16: return MB_PRIM_U16;
-        case MB_PRIM_I32: return MB_PRIM_U32;
-        case MB_PRIM_I64: return MB_PRIM_U64;
-        case MB_PRIM_I128: return MB_PRIM_U128;
-        case MB_PRIM_ISIZE: return MB_PRIM_USIZE;
+        case MB_PRIM_I8: case MB_PRIM_U8: return sign ? MB_PRIM_I8 : MB_PRIM_U8;
+        case MB_PRIM_I16: case MB_PRIM_U16: return sign ? MB_PRIM_I16 : MB_PRIM_U16;
+        case MB_PRIM_I32: case MB_PRIM_U32: return sign ? MB_PRIM_I32 : MB_PRIM_U32;
+        case MB_PRIM_I64: case MB_PRIM_U64: return sign ? MB_PRIM_I64 : MB_PRIM_U64;
+        case MB_PRIM_I128: case MB_PRIM_U128: return sign ? MB_PRIM_I128 : MB_PRIM_U128;
+        case MB_PRIM_ISIZE: case MB_PRIM_USIZE: return sign ? MB_PRIM_ISIZE : MB_PRIM_USIZE;
         default: return prim;
     }
 }
@@ -3825,7 +3825,7 @@ static bool eval_integer_builtin_method(
         "checked_div", "checked_rem", "checked_shl", "checked_shr", "checked_neg",
         "wrapping_div", "wrapping_rem", "next_power_of_two", "ilog2", "swap_bytes",
         "reverse_bits", "rotate_left", "rotate_right", "abs", "unsigned_abs", "abs_diff",
-        "to_le_bytes", "to_be_bytes", "to_ne_bytes"
+        "to_le_bytes", "to_be_bytes", "to_ne_bytes", "cast_signed", "cast_unsigned"
     };
     size_t i;
     bool ascii = false;
@@ -3919,6 +3919,12 @@ static bool eval_integer_builtin_method(
     sign = lhs.kind == MB_CVAL_I64 || lhs.kind == MB_CVAL_I128;
     width = prim_bit_width(lhs.int_prim, env->ptr_size);
     raw = integer_builtin_bits(&lhs, width);
+    if (mb_str_eq_cstr(method, "cast_signed") || mb_str_eq_cstr(method, "cast_unsigned")) {
+        bool result_signed = mb_str_eq_cstr(method, "cast_signed");
+        MbPrimKind result_prim = integer_builtin_sign_prim(lhs.int_prim, result_signed);
+        *out = integer_builtin_value(raw, result_prim, width, result_signed);
+        return true;
+    }
     sign_bit = u128_shl_bits(mb_u128_from_u64(1u), width - 1u);
     negative = sign && ((raw.hi & sign_bit.hi) != 0u || (raw.lo & sign_bit.lo) != 0u);
     if (mb_str_eq_cstr(method, "checked_div") || mb_str_eq_cstr(method, "checked_rem") ||
@@ -3979,7 +3985,7 @@ static bool eval_integer_builtin_method(
             return false;
         }
         if (negative) raw = u128_neg_wrap(raw);
-        *out = integer_builtin_value(raw, unsigned_result ? integer_builtin_unsigned_prim(lhs.int_prim) : lhs.int_prim,
+        *out = integer_builtin_value(raw, unsigned_result ? integer_builtin_sign_prim(lhs.int_prim, false) : lhs.int_prim,
                                      width, !unsigned_result);
         return true;
     }
@@ -3988,7 +3994,7 @@ static bool eval_integer_builtin_method(
         bool other_negative = sign && ((other.hi & sign_bit.hi) != 0u || (other.lo & sign_bit.lo) != 0u);
         bool less = negative != other_negative ? negative : mb_u128_cmp(raw, other) < 0;
         raw = less ? u128_sub_wrap(other, raw, NULL) : u128_sub_wrap(raw, other, NULL);
-        *out = integer_builtin_value(raw, integer_builtin_unsigned_prim(lhs.int_prim), width, false);
+        *out = integer_builtin_value(raw, integer_builtin_sign_prim(lhs.int_prim, false), width, false);
         return true;
     }
     if (mb_str_eq_cstr(method, "next_power_of_two")) {

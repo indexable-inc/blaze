@@ -260,8 +260,8 @@ fn main() -> i32 {
     if !a.iter().copied().eq(b.iter().copied()) || a.iter().copied().eq(c.iter().copied()) {
         return 14;
     }
-    let s = "  hello!";
-    if !s.starts_with(|ch: char| ch == ' ') || s.starts_with(|ch: char| ch == 'x') {
+    let s = "\u{2003}hello!";
+    if !s.starts_with(char::is_whitespace) || s.starts_with(|ch| ch == 'x') {
         return 15;
     }
     if !s.ends_with(|ch: char| ch == '!') || s.ends_with(|ch: char| ch == '?') {

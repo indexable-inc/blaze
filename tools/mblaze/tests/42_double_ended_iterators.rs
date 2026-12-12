@@ -63,8 +63,38 @@ fn range_queries() {
     assert!(peek.next().unwrap() == 2);
 }
 
+struct Row(u32);
+
+fn chained_rows(rows: &[Row]) -> impl Iterator<Item = (usize, u32)> + '_ {
+    rows.iter().enumerate().flat_map(|(i, row)| {
+        let prior = rows.get(i.wrapping_sub(1)).and_then(|prev| {
+            (prev.0 < row.0).then_some((i, 0))
+        });
+        prior.into_iter().chain(core::iter::once((i, row.0)))
+    })
+}
+
+fn flat_map_items() {
+    let rows = [Row(1), Row(2), Row(3)];
+    let expected = [1u32, 0, 2, 0, 3];
+    let mut len = 0usize;
+    for (index, (_, value)) in chained_rows(&rows).enumerate() {
+        assert!(value == expected[index]);
+        len += 1;
+    }
+    assert!(len == expected.len());
+
+    let words = &[1u32, 2, 3][..];
+    let bits = words.iter().copied().enumerate().flat_map(|(index, mut word)| {
+        word &= 1;
+        core::iter::once((index, word))
+    });
+    assert!(bits.count() == 3);
+}
+
 fn main() {
     ends();
     sources();
     range_queries();
+    flat_map_items();
 }

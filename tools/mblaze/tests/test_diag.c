@@ -325,6 +325,17 @@ static void test_drop_diagnostics(char *mblaze) {
     expect_occurrences(out, "emit error: cannot partially move a field from a type with Drop", 1u);
 }
 
+static void test_integer_match_coverage(char *mblaze) {
+    const char *resolve_bad =
+        "fn gap(x: u32) -> u32 { match x { ..127 => 1, 128.. => 2 } }\n"
+        "fn guarded(x: i128, g: bool) -> u32 { match x { ..0 if g => 1, 0.. => 2 } }\n";
+    char out[16384];
+
+    run_mblaze(mblaze, resolve_bad, (char *[]){"--jsonl-errors", NULL}, out, sizeof(out));
+    expect_occurrences(out, "\"stage\":\"resolve\"", 2u);
+    expect_occurrences(out, "\"msg\":\"non-exhaustive match", 2u);
+}
+
 int main(int argc, char **argv) {
     char *mblaze = argc > 1 ? argv[1] : "/tmp/mblaze";
     test_normalize();
@@ -332,6 +343,7 @@ int main(int argc, char **argv) {
     test_long_identity();
     test_compiler(mblaze);
     test_partial_c(mblaze);
+    test_integer_match_coverage(mblaze);
     test_argument_types(mblaze);
     test_drop_diagnostics(mblaze);
     (void)puts("mblaze diagnostic tests passed");

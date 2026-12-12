@@ -476,6 +476,20 @@ static size_t skip_one_item_tokens(const MbToken *toks, size_t len, size_t i) {
         size_t angle = 0u;
         while (i < len && toks[i].kind != MB_TOK_EOF) {
             MbTokKind k = toks[i].kind;
+            /* A braced match arm can end without a comma. The braces
+             * before the arrow belong to the pattern, not the body. */
+            if (k == MB_TOK_FATARROW && i + 1u < len && toks[i + 1u].kind == MB_TOK_LBRACE) {
+                size_t close = find_matching_delim(toks, len, i + 1u);
+                if (close >= len) { return len; }
+                i = close + 1u;
+                if (i >= len) { return i; }
+                if (toks[i].kind == MB_TOK_COMMA) { return i + 1u; }
+                /* ( and [ start patterns here; only . and ? continue the body. */
+                if (toks[i].kind != MB_TOK_DOT && toks[i].kind != MB_TOK_QUESTION) {
+                    return i;
+                }
+                continue;
+            }
             if (k == MB_TOK_LPAREN || k == MB_TOK_LBRACKET || k == MB_TOK_LBRACE) {
                 size_t cl = find_matching_delim(toks, len, i);
                 if (cl >= len) { return len; }

@@ -303,6 +303,7 @@ typedef enum MbRtMethodKind {
     MB_RT_RANGE_START_BOUND,
     MB_RT_RANGE_END_BOUND,
     MB_RT_SLICE_SORT_BY_KEY,
+    MB_RT_SLICE_IS_SORTED_BY_KEY,
     MB_RT_FLATTEN_MAX_BY_KEY,
     MB_RT_MEM_OFFSET_OF,
     MB_RT_REFLECT_ID,
@@ -413,6 +414,8 @@ typedef enum MbRtMethodKind {
     MB_RT_INT_WRAPPING_ADD_SIGNED,
     MB_RT_INT_CHECKED_NEXT_MULTIPLE_OF,
     MB_RT_INT_WRAPPING_NEG,
+    MB_RT_INT_CHECKED_NEG,
+    MB_RT_INT_SATURATING_NEG,
     MB_RT_INT_SATURATING_ADD,
     MB_RT_INT_SATURATING_SUB,
     MB_RT_INT_SATURATING_MUL,
@@ -519,6 +522,8 @@ typedef enum MbRtMethodKind {
     MB_RT_STRING_EXTEND_ESCAPE,
     MB_RT_STRING_PUSH_CHAR,
     MB_RT_STRING_PUSH_STR,
+    MB_RT_STRING_WRITE_CHAR,
+    MB_RT_STRING_WRITE_STR,
     MB_RT_STRING_FMT,
     MB_RT_TO_STRING,
     MB_RT_COW_STR_INTO_OWNED,
@@ -573,6 +578,7 @@ typedef enum MbRtMethodKind {
     MB_RT_OPT_GET_OR_INSERT,
     MB_RT_OPT_GET_OR_INSERT_WITH,
     MB_RT_OPT_TAKE,
+    MB_RT_OPT_REPLACE,
     MB_RT_RANGE_REV,
     MB_RT_RANGE_FIND,
     MB_RT_ITER_TAKE,
@@ -724,6 +730,7 @@ typedef enum MbRtMethodKind {
     MB_RT_STR_IS_CHAR_BOUNDARY,
     MB_RT_CHAR_EQ_IGNORE_ASCII_CASE,
     MB_RT_SLICE_STRIP_PREFIX,
+    MB_RT_SLICE_TRIM_ASCII,
     MB_RT_SLICE_STRIP_SUFFIX,
     MB_RT_CHARS_SKIP_WHILE,
     MB_RT_SKIP_WHILE_CHARS_NEXT,
@@ -754,6 +761,7 @@ typedef enum MbRtMethodKind {
     MB_RT_VEC_RETAIN,
     MB_RT_PTR_DANGLING,
     MB_RT_OPT_FLATTEN,
+    MB_RT_OPT_TRANSPOSE,
     MB_RT_SLICE_SPLIT_FIND_MAP,
     MB_RT_SLICE_BSEARCH_BY_KEY,
     MB_RT_CHUNKS_MAP,
@@ -809,6 +817,7 @@ typedef enum MbRtMethodKind {
     MB_RT_ORD_IS_LE,
     MB_RT_ORD_IS_GT,
     MB_RT_ORD_IS_GE,
+    MB_RT_RES_AND_THEN,
 } MbRtMethodKind;
 
 typedef enum MbExprKind {
@@ -1019,6 +1028,7 @@ typedef enum MbSelfKind {
 
 typedef struct MbUsingParam {
     MbStr name;
+    MbStr resolved_c_name;
     MbType *ty;
     MbSpan span;
 } MbUsingParam;
