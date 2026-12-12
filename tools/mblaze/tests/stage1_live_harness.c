@@ -1,5 +1,7 @@
 /* Native checks for the Stage-1 objects selected by bootstrap.c.
  * The guarded declarations mirror the mblaze C99 ABI of the selected crates.
+ * Match the emitter's empty PhantomData structs so they take no space in
+ * containing records or affect how the platform passes those records.
  */
 #include "mblaze_core.h"
 #include "mblaze_rt.h"
@@ -450,9 +452,7 @@ typedef struct Block {
     Slot slots[128];
     MbAtomicPtr next;
 } Block;
-typedef struct PhantomData__cptr_unit {
-    uint8_t _empty;
-} PhantomData__cptr_unit;
+__extension__ typedef struct PhantomData__cptr_unit {} PhantomData__cptr_unit;
 typedef struct Guard {
     PhantomData__cptr_unit _thread;
 } Guard;
@@ -597,17 +597,15 @@ static void run_int(void) {
 #endif
 
 #if MB_HAVE_blaze_fixed
-typedef struct PhantomData__fnptr_ref_unit_ret_ref_unit {
-    uint8_t _empty;
-} PhantomData__fnptr_ref_unit_ret_ref_unit;
+__extension__ typedef struct PhantomData__fnptr_ref_unit {} PhantomData__fnptr_ref_unit;
 typedef struct brand__Brand {
-    PhantomData__fnptr_ref_unit_ret_ref_unit _0;
+    PhantomData__fnptr_ref_unit _0;
 } brand__Brand;
 brand__Brand blaze_fixed__brand__Brand__of_arena_borrow(void);
 
 static void run_fixed(void) {
     brand__Brand brand = blaze_fixed__brand__Brand__of_arena_borrow();
-    CHECK(brand._0._empty == 0u);
+    CHECK(sizeof(brand) == 0u);
 }
 #endif
 
@@ -1068,9 +1066,7 @@ typedef struct MbOwnAllocTable {
 struct MbOwnAllocHeader {
     const MbOwnAllocTable *table;
 };
-typedef struct MbOwnPhantomHeader {
-    uint8_t _empty;
-} MbOwnPhantomHeader;
+__extension__ typedef struct MbOwnPhantomHeader {} MbOwnPhantomHeader;
 typedef struct MbOwnAlloc {
     MbOwnNonNullAllocHeader header;
     MbOwnPhantomHeader borrow;
@@ -1245,7 +1241,7 @@ static const MbOwnAllocTable g_live_arena_vtable = {
 static MbOwnAlloc live_arena_init(LiveArena *arena) {
     memset(arena, 0, sizeof(*arena));
     arena->header.table = &g_live_arena_vtable;
-    return (MbOwnAlloc){{&arena->header}, {0u}};
+    return (MbOwnAlloc){.header = {&arena->header}};
 }
 
 static void live_arena_destroy(LiveArena *arena) {
@@ -1291,9 +1287,7 @@ typedef struct MbOwnOptionArchetypeHandle {
 typedef struct MbOwnNonNullU64 {
     uint64_t *ptr;
 } MbOwnNonNullU64;
-typedef struct MbOwnPhantomU64 {
-    uint8_t _empty;
-} MbOwnPhantomU64;
+__extension__ typedef struct MbOwnPhantomU64 {} MbOwnPhantomU64;
 typedef struct MbOwnRawPartsU64U32 {
     MbOwnNonNullU64 ptr;
     uint32_t len;
@@ -2395,9 +2389,7 @@ typedef struct MbIdsIterU64 {
     uint64_t *ptr;
     size_t len;
 } MbIdsIterU64;
-typedef struct MbIdsPhantom {
-    uint8_t _empty;
-} MbIdsPhantom;
+__extension__ typedef struct MbIdsPhantom {} MbIdsPhantom;
 typedef struct MbIdsOnesUsize {
     uint64_t front;
     size_t front_at;
