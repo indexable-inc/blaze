@@ -95,6 +95,15 @@ external crates (default 64, range 1..1024).
 `--emit-partial` emits partial C after recoverable resolution errors and returns
 exit status 1. `--check` stops after resolution.
 
+For a small set of workspaces, run
+`sh tools/mblaze/tests/check_owners.sh /tmp/mblaze blaze-flow blaze-build blaze-bootstrap blaze-bootstrap/main`
+from the repository root. This checks one graph at a time to bound memory use.
+Each row separates diagnostics in the target crate from the workspace total
+and reports the checker exit status. It also prints diagnostics in blaze-own,
+blaze-format-core and blaze-memchr that dependent instantiations can expose.
+An unexpected diagnostic, a crashed checker or a full diagnostic buffer
+stops the report because its counts may be incomplete.
+
 The census groups diagnostics and deduplicates repeated reports at exact source locations.
 Add `--locations` to print each diagnostic after the summary for site-by-site comparison between runs.
 Its `--emit-partial` mode uses Clang to check the partial C output.

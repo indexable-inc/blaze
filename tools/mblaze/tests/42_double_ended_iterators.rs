@@ -92,7 +92,30 @@ fn flat_map_items() {
     assert!(bits.count() == 3);
 }
 
+fn read_array(bytes: &[u8]) -> Result<[u8; 3], u8> {
+    let result: [u8; 3] = bytes.try_into().map_err(|_| 1u8)?;
+    Ok(result)
+}
+
+fn count_pairs<I: IntoIterator<Item = (usize, u8)>>(pairs: I) -> usize {
+    pairs.into_iter().count()
+}
+
+fn slice_keys() {
+    let data = [1u8, 2, 2];
+    assert!(data.is_sorted_by_key(|&x| x));
+    assert!(!data[..].is_sorted_by_key(|&x| 3u8 - x));
+    assert!(data[..0].is_sorted_by_key(|&x| x));
+    assert!(read_array(&data[..]).unwrap()[1] == 2);
+    assert!(read_array(&data[..2]).is_err());
+    assert!(count_pairs(data.iter().copied().enumerate()) == 3);
+    let mut iter = data.iter().copied().enumerate();
+    let pair = iter.next().unwrap();
+    assert!(pair.0 == 0 && pair.1 == 1);
+}
+
 fn main() {
+    slice_keys();
     ends();
     sources();
     range_queries();

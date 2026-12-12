@@ -183,6 +183,9 @@ fn library_methods() {
 }
 
 fn main() {
+    let n = NonZeroUsize::MIN.saturating_add(5usize);
+    assert_eq!(n.get(), 6);
+    assert_eq!(n.saturating_add(usize::MAX).get(), usize::MAX);
     receivers_and_patterns();
     closures();
     let lanes = vectors(Simd::<u8, 4>::splat(1).simd_eq(Simd::splat(1)), Simd::from_array([0u8, 1, 2, 0]));

@@ -1,5 +1,6 @@
 #include "arena.h"
 #include "ast.h"
+#include "core_prelude.h"
 #include "diag.h"
 #include "emit_c99.h"
 #include "lexer.h"
@@ -396,13 +397,26 @@ int main(int argc, char **argv) {
             size_t nid = order_ptr[ti];
             const MbGraphNode *gn = &ws_graph.nodes[nid];
             if (nid == selected_root_idx) {
+                bool compiling_bin_with_own_lib = false;
                 root_crate_name = gn->manifest.lib_name != NULL ? gn->manifest.lib_name : gn->manifest.name;
                 if (input_path == NULL && gn->manifest.lib_path != NULL) {
                     input_path = gn->manifest.lib_path;
+                } else if (input_path != NULL && gn->manifest.has_lib && gn->manifest.lib_path != NULL &&
+                           gn->manifest.lib_name != NULL) {
+                    size_t ilen = strlen(input_path);
+                    size_t llen = strlen(gn->manifest.lib_path);
+                    bool same_lib = (strcmp(input_path, gn->manifest.lib_path) == 0) ||
+                                    (llen > ilen && gn->manifest.lib_path[llen - ilen - 1u] == '/' &&
+                                     strcmp(gn->manifest.lib_path + (llen - ilen), input_path) == 0);
+                    if (!same_lib) {
+                        compiling_bin_with_own_lib = true;
+                    }
                 }
                 root_features = (const char *const *)gn->active_features;
                 root_feature_count = gn->active_feature_count;
-                continue;
+                if (!compiling_bin_with_own_lib) {
+                    continue;
+                }
             }
             if (gn->manifest.has_lib && gn->manifest.lib_path != NULL && gn->manifest.lib_name != NULL) {
                 bool dup = false;
@@ -484,8 +498,8 @@ int main(int argc, char **argv) {
 
     {
         MbItem **extern_mod_items = NULL;
-        if (extern_count > 0u) {
-            extern_mod_items = (MbItem **)mb_arena_alloc_array(&arena, extern_count, sizeof(MbItem *), 8u);
+        if (extern_count > 0u || check_only) {
+            extern_mod_items = (MbItem **)mb_arena_alloc_array(&arena, extern_count + 1u, sizeof(MbItem *), 8u);
         }
         for (ei = 0u; ei < extern_count; ei += 1u) {
             char *esrc = NULL;
@@ -533,7 +547,14 @@ int main(int argc, char **argv) {
         if (!parse_source(&arena, input_path, src, src_len, &macro_env, &mod) || any_parse_err) {
             goto cleanup;
         }
-        if (extern_count > 0u) {
+        if (extern_count > 0u || check_only) {
+            if (check_only) {
+                MbModule host = {0};
+                if (!mb_parse_std_declarations(&arena, mb_std_host_source(), &host) || host.item_count != 1u) {
+                    goto cleanup;
+                }
+                extern_mod_items[extern_count++] = host.items[0];
+            }
             size_t total = extern_count + mod.item_count;
             MbItem **merged = (MbItem **)mb_arena_alloc_array(&arena, total, sizeof(MbItem *), 8u);
             memcpy(merged, extern_mod_items, extern_count * sizeof(MbItem *));
