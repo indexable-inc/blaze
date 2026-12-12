@@ -951,6 +951,15 @@ typedef struct CompilerInfo {
 #endif
 } CompilerInfo;
 
+static bool compiler_uses_msvc_abi(const CompilerInfo *cc) {
+    if (cc->family == CC_FAMILY_MSVC) { return true; }
+#ifdef _WIN32
+    return cc->clang_msvc_target;
+#else
+    return false;
+#endif
+}
+
 static const char *compiler_family_name(CompilerFamily fam) {
     switch (fam) {
         case CC_FAMILY_CLANG:    return "clang";
@@ -2752,6 +2761,7 @@ static bool run_stage1(
     size_t i;
     uint64_t elapsed_ms = UINT64_C(0);
     char bin_hex[65];
+    bool use_msvc_abi = compiler_uses_msvc_abi(cc);
     bool ok = false;
     size_t passed = 0u, collisions = 0u, compiled_crates = 0u;
     char audit_path[BOOTSTRAP_PATH_CAP];
@@ -2821,6 +2831,7 @@ static bool run_stage1(
         if (n < 0 || (size_t)n >= sizeof(t->o_path)) { goto cleanup; }
 
         t->mblaze_argv[a++] = mblaze_bin;
+        if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
         t->mblaze_argv[a++] = "--lib";
         t->mblaze_argv[a++] = "--max-errors";
         t->mblaze_argv[a++] = "1";
@@ -2853,6 +2864,7 @@ static bool run_stage1(
             goto cleanup;
         }
         t->mblaze_argv[a++] = mblaze_bin;
+        if (use_msvc_abi) { t->mblaze_argv[a++] = "--msvc"; }
         t->mblaze_argv[a++] = "--max-errors";
         t->mblaze_argv[a++] = "1";
         t->mblaze_argv[a++] = "--workspace";
@@ -2925,7 +2937,8 @@ static bool run_stage1(
 
     if (mblaze_ddc_cc2 != NULL && mblaze_ddc_cc2[0] != '\0') {
         char ddc_c2[BOOTSTRAP_PATH_CAP];
-        const char *argv_mb2[7];
+        const char *argv_mb2[8];
+        size_t a = 0u;
         uint8_t d1[32];
         uint8_t d2[32];
         char h1[65];
@@ -2935,13 +2948,14 @@ static bool run_stage1(
         if (!path_join2(ddc_c2, sizeof(ddc_c2), obj_dir, "blaze_bootstrap_bin_cc2.c")) {
             goto cleanup;
         }
-        argv_mb2[0] = mblaze_ddc_cc2;
-        argv_mb2[1] = "--workspace";
-        argv_mb2[2] = STAGE1_WS;
-        argv_mb2[3] = STAGE1_ENTRY;
-        argv_mb2[4] = "-o";
-        argv_mb2[5] = ddc_c2;
-        argv_mb2[6] = NULL;
+        argv_mb2[a++] = mblaze_ddc_cc2;
+        if (use_msvc_abi) { argv_mb2[a++] = "--msvc"; }
+        argv_mb2[a++] = "--workspace";
+        argv_mb2[a++] = STAGE1_WS;
+        argv_mb2[a++] = STAGE1_ENTRY;
+        argv_mb2[a++] = "-o";
+        argv_mb2[a++] = ddc_c2;
+        argv_mb2[a] = NULL;
         if (!os_spawn(argv_mb2, false, NULL, 0u, NULL, &rc)) {
             (void)fprintf(stderr, "error[stage1-ddc]: mblaze-cc2 failed on '%s' (exit %d)\n",
                           STAGE1_ENTRY, rc);
