@@ -23806,13 +23806,16 @@ static void emit_struct_def_topo(
         mb_strbuf_push_cstr(out_c, " {};\n");
         return;
     }
-    mb_strbuf_push_cstr(out_c, "struct ");
     /* C99 lacks alignas. Attach the minimum to the definition so both
      * a containing field's offset and an array's stride reflect it. */
     if (st->repr_align != 0u) {
-        mb_strbuf_push_cstr(out_c, "__attribute__((__aligned__(");
+        mb_strbuf_push_cstr(out_c, "#if defined(_MSC_VER)\nstruct __declspec(align(");
         mb_strbuf_push_u64(out_c, st->repr_align);
-        mb_strbuf_push_cstr(out_c, "))) ");
+        mb_strbuf_push_cstr(out_c, "))\n#else\nstruct __attribute__((__aligned__(");
+        mb_strbuf_push_u64(out_c, st->repr_align);
+        mb_strbuf_push_cstr(out_c, ")))\n#endif\n");
+    } else {
+        mb_strbuf_push_cstr(out_c, "struct ");
     }
     mb_strbuf_push_str(out_c, st->name);
     mb_strbuf_push_cstr(out_c, " {\n");
