@@ -49,7 +49,8 @@ use blaze_ladder::run::closure::SharedTyping;
 use blaze_ladder::run::make_one::EmitMode;
 use blaze_ladder::run::make_one::export_lto::ExportLtoTimes;
 use blaze_ladder::run::special::run_roots;
-use blaze_own::{Erased, SharedAlloc, String, Vec};
+use blaze_manifest::layout::profile::BuiltinProfile;
+use blaze_own::{AVec, Erased, SharedAlloc, String, Vec};
 use blaze_text::{PutDisplay as _, Writes as _, show_with};
 use bstd::Cx;
 use bstd::entry::Status;
@@ -684,24 +685,23 @@ fn export_task_result<T>(
 }
 
 /// Independent front-phase disk I/O prefetched concurrently with `map_all` / `export_native_for` /
-/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass `[profile.release]`
-/// manifest parse plus optional external `--pgo-profile` file read.
+/// `body_ids` in `export_program` (`Max`, never `Sum`, Rule 100): single-pass
+/// manifest parse (unless already checked before the graph) plus optional external PGO read.
 struct ExportStartupPrefetch {
-    release_profile: Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), crate::engine_start::StartupPrefetchError>,
+    settings: Result<crate::engine_start::ProfileSettings, crate::engine_start::StartupPrefetchError>,
     ext_pgo: Result<Option<Vec<u8, SharedAlloc<'static>>>, crate::engine_start::StartupPrefetchError>,
 }
 
 fn prefetch_export_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    root_manifest: &str,
+    profile: crate::engine_start::ProgramProfile<'_>,
     fs: &Fs,
     pgo_profile: Option<&str>,
     heap: &'static blaze_own::Heap,
     frame: &Frame,
 ) -> ExportStartupPrefetch {
-    let release_profile = crate::engine_start::release_profile_settings(cx, root, root_manifest, frame)
-        .map_err(crate::engine_start::StartupPrefetchError::from_cli);
+    let settings = profile.read(cx, root, frame).map_err(crate::engine_start::StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(ext_path) => crate::pgo_store::load_external_blzpgo(cx, fs, ext_path, frame)
             .map(|(bytes, _digest)| {
@@ -712,7 +712,7 @@ fn prefetch_export_startup(
             .map_err(crate::engine_start::StartupPrefetchError::from_cli),
         None => Ok(None),
     };
-    ExportStartupPrefetch { release_profile, ext_pgo }
+    ExportStartupPrefetch { settings, ext_pgo }
 }
 
 /// Loads any cross-run persisted `BPG1` PGO profile recorded by prior JIT runs under the
@@ -900,6 +900,35 @@ fn export_program<'f>(
     }
 }
 
+/// Link a temporary executable for a local `run`. Keep the dev profile's panic and
+/// overflow behavior and never replay a previously published build into this path.
+pub(crate) fn build_run_executable<'f>(
+    cx: &Cx,
+    standing: Standing<'f, '_>,
+    picked: &run_package::Program<'f>,
+    launch: &crate::program::Launch<'_>,
+    output: &str,
+    phases: &mut Phases,
+    watch: &(dyn blaze_screen::Watch + Sync),
+) -> Result<(), CliError> {
+    let target = standing.target;
+    let mode = ExportOutputMode::Link {
+        incremental_layout: select_incremental_layout(true, false),
+        link_mode: blaze_api::LinkMode::Full,
+        profile: BuiltinProfile::Dev,
+    };
+    match export_program_core(
+        cx, standing, picked, launch.fs, Some(output), target, false, false,
+        crate::code_pool::FailurePolicy::KeepGoing, blaze_api::LtoMode::Thin, launch.pgo_profile,
+        phases.now(), phases, watch, None, mode,
+    )? {
+        ExportOutcome::Linked(_) => Ok(()),
+        ExportOutcome::Replayed | ExportOutcome::Overlay(_) => Err(CliError::Text {
+            what: "blaze run expected a freshly linked standalone executable",
+        }),
+    }
+}
+
 /// Overlay emission parameters for `blaze patch`.
 pub(crate) struct OverlayEmitRequest<'a> {
     pub(crate) target_bin: &'a str,
@@ -997,7 +1026,7 @@ pub(crate) fn emit_overlay_for_workspace(
 }
 
 enum ExportOutputMode<'a> {
-    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode },
+    Link { incremental_layout: blaze_export::IncrementalLayoutConfig, link_mode: blaze_api::LinkMode, profile: BuiltinProfile },
     Overlay { target_bin: &'a str, slots_path: &'a str, overlay_out: &'a str, activate_got: bool },
 }
 
@@ -1056,22 +1085,26 @@ fn export_program_core<'f>(
     let root = standing.checkout;
     // The start/export path does not run lints (`Standing::tools` already uses `Lints::NONE`);
     // skip reading/parsing root `Cargo.toml` for unused lint rules, and overlap the single-pass
-    // `[profile.release]` manifest parse + external `--pgo-profile` read with `map_all`,
+    // profile manifest parse + external `--pgo-profile` read with `map_all`,
     // `found_answered`, and `export_native_for` (`Max`, never `Sum`, Rule 100).
     let mut facts = start_facts(&standing, fs, phases, crate::lints::Lints::NONE);
     let answered = run_names::FromEngine { graph: standing.graph, names: standing.names };
     let asked = crate::run_ids::Asked::default();
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
     // (`ACTIVE_CLI_SCOPE` is thread-local; Rule 75).
-    let root_manifest = crate::units::active_root_manifest(frame);
+    let profile = match output_mode {
+        ExportOutputMode::Link { profile, .. } => profile,
+        ExportOutputMode::Overlay { .. } => BuiltinProfile::Release,
+    };
+    let profile = crate::engine_start::ProgramProfile::for_start(&standing, profile, frame);
     let (front_res, export_prefetch) = {
         let scope = (cx.workers() > 1).then(|| cx.scope());
         let prefetch_handle = scope.as_ref().map(|scope| {
             scope.may_overlap(
-                "export: prefetch release profile and pgo",
+                "export: prefetch profile and pgo",
                 2 << 20,
                 move |wcx: &Cx| -> Result<ExportStartupPrefetch, core::convert::Infallible> {
-                    Ok(prefetch_export_startup(wcx, root, root_manifest, fs, pgo_profile, heap, wcx.frame()))
+                    Ok(prefetch_export_startup(wcx, root, profile, fs, pgo_profile, heap, wcx.frame()))
                 },
             )
         });
@@ -1132,12 +1165,9 @@ fn export_program_core<'f>(
         tables: [ids_table, ids_table],
     };
 
-    // `blaze export` produces a release native executable: use `[profile.release]` overflow and
-    // panic settings (`OverflowChecks::Off` by default) so hot arithmetic loops compile without
-    // per-add/sub panic branches and small helpers become pure leaves for bottom-up LTO inlining.
-    let (panic_profile, overflow) = match export_prefetch.release_profile {
+    let (panic_profile, overflow) = match export_prefetch.settings {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| crate::engine_start::release_profile_settings(cx, root, root_manifest, frame))?,
+        Err(err) => err.into_cli_or(|| profile.read(cx, root, frame))?,
     };
     let prefetched_ext_pgo = match export_prefetch.ext_pgo {
         Ok(v) => v,
@@ -1634,7 +1664,7 @@ fn export_program_core<'f>(
     let assemble_ns = phases.since(assemble_began);
     phases.mark_cx(cx, "export_assemble", frame);
     let (incremental_layout, link_mode) = match output_mode {
-        ExportOutputMode::Link { incremental_layout, link_mode } => (incremental_layout, link_mode),
+        ExportOutputMode::Link { incremental_layout, link_mode, .. } => (incremental_layout, link_mode),
         ExportOutputMode::Overlay { target_bin, slots_path, overlay_out, activate_got } => {
             let emitted = emit_bzov01_overlay_for_program(
                 cx,

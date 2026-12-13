@@ -37,6 +37,8 @@ use crate::phases::Phases;
 use crate::run_ids::{ReadableRunIds, RunIds, RunIdsError};
 use crate::{CliError, program, run_names, run_package};
 
+mod windows_run;
+
 /// Why engine_start.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
@@ -62,7 +64,7 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::SaidInRefusal => "said-in-refusal: the error is written into a refusal of words by design, handed to each user of it (`ProcsByNeed::procs` to every proc-macro call, a suite's `native` to each of its tests' refusals); nothing goes on as if it had not failed",
             Ignore::SaidBeforeAnother => "said-before-another: the command already fails with another error, which is returned; this one is said on stderr by name first",
-            Ignore::ChildStatusWins => "child-status-wins: report store cleanup failures without replacing the prebuilt program's result",
+            Ignore::ChildStatusWins => "child-status-wins: report cleanup failures without replacing the program's result",
             Ignore::AfterFirstRead => "after-first-read: a decode's store reads already failed once and that first error is returned when the decode ends; a later read's failure comes after the decode is already refused",
             Ignore::KeptAsWords => "kept-as-words: the start's refusal holds the error's words, which are returned: the error borrows the start's frame or crate list (`RunIdsError<'_>`, `NativeError<'r>`) and the command's error outlives both, or its holder is words by design (run_parent.rs `ParentError::Names`)",
             Ignore::RecomputeOnCoordinator => "recompute-on-coordinator: non-Send startup prefetch CliError is discarded here and recomputed verbatim on the coordinator thread",
@@ -87,6 +89,8 @@ pub(crate) fn write_start_profile(cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWr
 /// Why `run` or `test` did not start from the engine's answer, naming the thing (rule 19).
 #[derive(Debug)]
 pub(crate) enum StartError {
+    /// The standalone process could not start or return its status.
+    Child { shown: std::boxed::Box<str> },
     /// The program's native image could not be had (engine_native.rs `NativeError`): its words,
     /// kept in the command's frame-free form because the error outlives the start's frame.
     Native { shown: std::boxed::Box<str> },
@@ -125,6 +129,7 @@ impl StartError {
 impl fmt::Display for StartError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            StartError::Child { shown } => write!(f, "running the standalone executable: {shown}"),
             StartError::Native { shown } => write!(f, "the program's native image: {shown} (engine_native.rs `image_for`)"),
             StartError::BodyIds { shown } => write!(f, "the body ids of the answer: {shown} (run_ids.rs, engine_start.rs `body_ids`)"),
             StartError::NoProgram => write!(f, "the walk of the answer found no program (run_names.rs `found_answered`, engine_start.rs `run_program`)"),
@@ -601,6 +606,7 @@ pub(crate) fn command(
         line.terminal.progress = false;
     }
     let start_scope = match command {
+        Command::Run if windows_run::on_host() && flags.cap_allow_all => crate::engine_check::StartScope::RunExport(select),
         Command::Run => crate::engine_check::StartScope::Bin(select),
         Command::Test => crate::engine_check::StartScope::Test(select),
         Command::Check => return Err(CliError::Usage("`check` is engine_check.rs's; engine_start.rs starts `run` and `test`")),
@@ -733,7 +739,8 @@ pub(crate) fn command(
             let (root, frame) = (standing.checkout, standing.frame);
             crate::check_cancelled()?;
             check_errors = standing.errors;
-            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, false) {
+            let standalone = matches!(start_scope, crate::engine_check::StartScope::RunExport(_));
+            if let Some(status) = crate::engine_check::check_blocks_start(standing.errors, standing.failures, standing.status, standalone) {
                 check_blocked = true;
                 watch.see(blaze_screen::Step::Says);
                 if let Err(why) = write_start_profile(cx, root, phases, frame) {
@@ -745,11 +752,20 @@ pub(crate) fn command(
             // The member's folder the command was given selects when no `-p` does (R3).
             let select = run_package::Select { member: standing.member, ..launch.select };
             let started = match command {
-                Command::Run => match standing.picked {
-                    Some(picked) => run_program(cx, standing, &picked, &launch, phases, watch, status_out),
-                    None => run_package::pick(cx, root, select, frame)
-                        .and_then(|picked| run_program(cx, standing, &picked, &launch, phases, watch, status_out)),
-                },
+                Command::Run => {
+                    let picked = match standing.picked {
+                        Some(picked) => Ok(picked),
+                        None => run_package::pick(cx, root, select, frame),
+                    };
+                    picked.and_then(|picked| {
+                        if windows_run::on_host()
+                            && let Some(local) = windows_run::authorize_local_run(cx, &standing, &launch, flags.multi_target_count())?
+                        {
+                            return windows_run::run_standalone(local, cx, standing, &picked, &launch, phases, watch, bg, status_out);
+                        }
+                        run_program(cx, standing, &picked, &launch, phases, watch, status_out)
+                    })
+                }
                 Command::Test => {
                     let resolved_pkgs = match standing.test_packages {
                         Some(packages) => Ok(packages.to_vec()),
@@ -2629,11 +2645,11 @@ struct RunStartupPrefetch {
     home_blzpgo_digest: Result<Option<[u8; 32]>, crate::pgo_store::PgoStoreError>,
 }
 
-#[expect(clippy::too_many_arguments, reason = "overlapped startup prefetch takes explicit root_manifest captured on the command thread")]
+#[expect(clippy::too_many_arguments, reason = "overlapped startup prefetch takes profile inputs captured on the command thread")]
 fn prefetch_run_startup(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
-    root_manifest: &str,
+    profile: ProgramProfile<'_>,
     fs: &bstd::fs::Fs,
     home_root: Option<crate::store::HomeRoot<'_>>,
     pgo_shape: ContentId,
@@ -2641,7 +2657,7 @@ fn prefetch_run_startup(
     heap: &'static blaze_own::Heap,
     frame: &bstd::mem::Frame,
 ) -> RunStartupPrefetch {
-    let profile_settings = dev_profile_settings(cx, root, root_manifest, frame).map_err(StartupPrefetchError::from_cli);
+    let profile_settings = profile.read(cx, root, frame).map_err(StartupPrefetchError::from_cli);
     let ext_pgo = match pgo_profile {
         Some(path) => crate::pgo_store::load_external_blzpgo(cx, fs, path, frame)
             .map(|(bytes, digest)| {
@@ -2681,6 +2697,30 @@ fn mount_lazy_run_ids<'a, 'r: 'a>(
         bstd::error::ignored(why, Ignore::KeptAsWords);
         crate::run_parent::ParentError::BodyIds { shown }
     })
+}
+
+/// Validate every native input even when the interpreter needs no launcher image.
+fn inspect_run_native<'r>(
+    cx: &Cx,
+    standing: &mut Standing<'r, '_>,
+    list: &blaze_world::crate_list::CrateList<'_>,
+    closure: &[crate::engine_seeds::CrateAt],
+    watch: &dyn blaze_screen::Watch,
+    interpreter_only: bool,
+) -> Result<Option<crate::engine_native::ProgramImage<'r>>, crate::engine_native::NativeError<'r>> {
+    let frame = standing.frame;
+    if !interpreter_only {
+        return native_image_for_cached(cx, standing, list, closure, true, watch, frame).map(Some);
+    }
+    let erased = blaze_own::Erased::new(frame);
+    let inputs = crate::engine_native::export_native_for(cx, standing, closure, watch, frame, erased.bump())?;
+    if inputs.image.is_some() || !inputs.items.is_empty() || !inputs.inits.is_empty() || !inputs.exports.is_empty() {
+        return Err(crate::engine_native::NativeError::Link {
+            what: "the interpreter's native inputs",
+            words: windows_run::REQUIRES_NATIVE,
+        });
+    }
+    Ok(None)
 }
 
 #[expect(clippy::too_many_arguments, reason = "shared JIT program runner for `blaze run` and `blaze jit-exec`")]
@@ -2740,10 +2780,13 @@ fn run_program_with(
     // Capture active root manifest on the command thread BEFORE spawning worker tasks
     // (`ACTIVE_CLI_SCOPE` is thread-local, so widened-anchor / `--manifest-path` checkouts
     // without a top-level `Cargo.toml` must pass `root_manifest` explicitly; Rule 75).
-    let root_manifest = crate::units::active_root_manifest(frame);
+    let profile = ProgramProfile::for_start(&standing, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame);
     // Overlap independent startup disk I/O (single-pass `[profile.dev]` manifest parse,
     // external `--pgo-profile` read, and home `.blzpgo` digest decode) with
     // `native_image_for_cached` (`Max`, never `Sum`, Rule 100).
+    // Windows PE uses loader-managed TLS and imports. Only a proved-pure AIR
+    // closure can run without the PE loader. A persisted JIT launch never enters this path.
+    let interpreter_only = windows_run::on_host() && status_out.is_some();
     let (native_res, prefetch) = if cx.workers() > 1 {
         let scope = cx.scope();
         let tree = crate::source_tree::active_source_tree();
@@ -2752,19 +2795,19 @@ fn run_program_with(
             2 << 20,
             move |wcx: &Cx| -> Result<RunStartupPrefetch, core::convert::Infallible> {
                 let _tree = crate::source_tree::ActiveSourceTreeGuard::enter(tree);
-                Ok(prefetch_run_startup(wcx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, wcx.frame()))
+                Ok(prefetch_run_startup(wcx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, wcx.frame()))
             },
         );
-        let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
+        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, interpreter_only);
         let prefetch = match prefetch_handle.join(cx) {
             Ok(p) => p,
-            Err(_) => prefetch_run_startup(cx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame),
+            Err(_) => prefetch_run_startup(cx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame),
         };
         let _ = scope.join(cx);
         (native_res, prefetch)
     } else {
-        let native_res = native_image_for_cached(cx, &mut standing, list, &closure, true, watch, frame);
-        let prefetch = prefetch_run_startup(cx, root, root_manifest, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame);
+        let native_res = inspect_run_native(cx, &mut standing, list, &closure, watch, interpreter_only);
+        let prefetch = prefetch_run_startup(cx, root, profile, launch_fs, home_root, pgo_shape, pgo_profile, heap, frame);
         (native_res, prefetch)
     };
     let native = native_res.map_err(|error| {
@@ -2775,12 +2818,19 @@ fn run_program_with(
     phases.mark_cx(cx, "run_inventory", frame);
     let (profile_panic, overflow) = match prefetch.profile_settings {
         Ok(v) => v,
-        Err(err) => err.into_cli_or(|| dev_profile_settings(cx, root, root_manifest, frame))?,
+        Err(err) => err.into_cli_or(|| profile.read(cx, root, frame))?,
     };
     let panic = blaze_ladder::panic_strategy::of_profile(profile_panic);
     let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
     let parent = move |why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Parent(why), heap.alloc()));
-    let isa = crate::run_parent::isa().map_err(parent)?;
+    let isa = if interpreter_only {
+        match standing.target.emit_isa() {
+            Some(isa) => isa,
+            None => return Err(parent(crate::run_parent::ParentError::NoCodeTarget)),
+        }
+    } else {
+        crate::run_parent::isa().map_err(parent)?
+    };
     let builder = crate::run_parent::builder_for(picked.edition, overflow, panic, producer, isa).map_err(parent)?;
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
@@ -2826,15 +2876,22 @@ fn run_program_with(
     let (pgo_keys, _) = crate::pgo_store::PgoKeyBundle::derive_for_store(
         standing.lent,
         producer,
-        today.name,
+        list_name,
         overrides.pgo_key.as_ref(),
         alloc,
     )
-    .map_err(pgo_error)?;
-    let native_library = native.send.map(|s| s.library.0);
-    let cached_closed = crate::own_process::probe_direct_mmap_for_start(
+    .map_err(|why| CliError::OwnProcess(blaze_own::Box::new_in(crate::own_process::OwnError::Pgo(why), heap.alloc())))?;
+    let native_send = native.and_then(|image| image.send);
+    let native_library = native_send.map(|s| s.library.0);
+    let scope_is_whole = matches!(standing.scope, crate::engine_check::CheckScope::Whole);
+    let direct_mmap_hit = today.as_ref().and_then(|today| probe_warm_direct_mmap(
         standing.lent,
-        &today,
+        scope_is_whole,
+        standing.root,
+        cert,
+        standing.toolchain,
+        &standing.tools,
+        today,
         &builder,
         &pgo_keys,
         native_library,
@@ -2843,11 +2900,7 @@ fn run_program_with(
         prefetch.home_blzpgo_digest.map_err(pgo_error)?,
         overrides.external_blzpgo_digest,
         alloc,
-    ).map_err(own)?;
-    let direct_mmap_hit = match cached_closed {
-        Some(closed) => standing.lent.get(&today.tables[0]).map_err(cache)?.map(|held| (closed, held.bytes)),
-        None => None,
-    };
+    ));
     let asked = crate::run_ids::Asked::default();
     let ids_snap = if direct_mmap_hit.is_some() {
         None
@@ -2954,8 +3007,8 @@ fn run_program_with(
         let caps = launch.cap_flags;
         let mut policy = crate::fast_run::FastRunPolicy::with_mode(fast_mode);
         let mut fast_facts = crate::fast_run::FastRunProgramFacts {
-            has_native_ffi: native.send.is_some(),
-            has_link_native_libs: native.send.is_some(),
+            has_native_ffi: native_send.is_some(),
+            has_link_native_libs: native_send.is_some(),
             live_hot_reload: launch.live,
             has_unhandled_host_io: overrides.is_remote || !launch.args.is_empty()
                 || !launch.grants.is_empty() || !launch.grants_specs.is_empty()
@@ -3016,7 +3069,7 @@ fn run_program_with(
         }
         let mut fast_gate = crate::fast_run::FastRunGate::new(policy);
         let entry = air.as_ref().map(crate::fast_run::StageBProgram::entry);
-        match fast_gate
+        let today = match fast_gate
             .run_or_handoff(&fast_facts, entry.as_ref(), heap.alloc())
             .map_err(|err| CliError::Usage(err.summary()))?
         {
@@ -3036,6 +3089,9 @@ fn run_program_with(
                 return Ok(u8::try_from(trap_code).unwrap_or(1).max(1));
             }
             crate::fast_run::FastRunExecution::HandoffToNative { reason, had_side_effects } => {
+                let Some(today) = today else {
+                    return Err(CliError::Usage(windows_run::REQUIRES_NATIVE));
+                };
                 let _ = (reason, had_side_effects);
                 let patch_status = crate::fast_run::try_patch_dirty_code_records(
                     None,
@@ -3075,8 +3131,9 @@ fn run_program_with(
                     fast_metrics.interp_steps,
                     fast_metrics.last_handoff_reason,
                 );
+                today
             }
-        }
+        };
         drop(air);
         program::run(cx, root, launch, picked, program_unit, units, native.send, builder, closed_crates_digest, lent, today, &pgo_keys, overrides, &mut names, &mut ids, typed, procs, backing_heads, impl_shelf, &mut phases.code_records, &mut phases.top_compile, watch, heap, frame)
     })();
@@ -3129,16 +3186,55 @@ fn suite_closure<'a>(list: &blaze_world::crate_list::CrateList<'_>, test: usize,
     }
 }
 
-/// Parses both `panic` and `overflow-checks` for `profile` (`[profile.dev]` or
-/// `[profile.release]`) from root `Cargo.toml` text in a single `blaze_toml::Document::parse_in`
-/// pass (matching `blaze_manifest::layout::panic::panic_strategy` and
-/// `blaze_manifest::layout::profile::overflow_checks` identically; Rule 30).
-pub(crate) fn parse_profile_settings(
+pub(crate) type ProfileSettings = (blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks);
+
+/// Reuse settings validated before the graph. Targets that need no preflight
+/// still overlap the manifest read with native input loading.
+#[derive(Clone, Copy)]
+pub(crate) enum ProgramProfile<'a> {
+    Checked(ProfileSettings),
+    Manifest {
+        root: &'a str,
+        profile: blaze_manifest::layout::profile::BuiltinProfile,
+        target: crate::graph::TargetTriple,
+    },
+}
+
+impl<'a> ProgramProfile<'a> {
+    pub(crate) fn for_start(
+        standing: &Standing<'_, '_>,
+        profile: blaze_manifest::layout::profile::BuiltinProfile,
+        frame: &'a bstd::mem::Frame,
+    ) -> Self {
+        match standing.place.program_profile {
+            Some(settings) => Self::Checked(settings),
+            None => Self::Manifest { root: crate::units::active_root_manifest(frame), profile, target: standing.target },
+        }
+    }
+
+    pub(crate) fn read(self, cx: &Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, frame: &bstd::mem::Frame) -> Result<ProfileSettings, CliError> {
+        match self {
+            Self::Checked(settings) => Ok(settings),
+            Self::Manifest { root: manifest, profile, target } => profile_settings(cx, root, manifest, profile, Some(target), frame),
+        }
+    }
+}
+
+/// Windows ARM64 currently has stack unwind metadata but no language exception
+/// handler. Only an omitted panic setting may default to abort on this target.
+pub(crate) fn abort_only(target: crate::graph::TargetTriple) -> bool {
+    target == crate::graph::TargetTriple::Aarch64PcWindowsMsvc
+}
+
+/// Parse panic and overflow checks in one pass so we can distinguish an omitted
+/// setting from an explicit request to unwind before applying target defaults.
+fn parse_profile_settings(
     text: &str,
     root_manifest: &str,
     profile: blaze_manifest::layout::profile::BuiltinProfile,
+    target: Option<crate::graph::TargetTriple>,
     frame: &bstd::mem::Frame,
-) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
+) -> Result<ProfileSettings, CliError> {
     use blaze_manifest::layout::panic::{PanicError, ProfilePanic};
     use blaze_manifest::layout::{LayoutError, ManifestId, Span};
     use blaze_toml::{Document, Kind, Limits};
@@ -3154,6 +3250,7 @@ pub(crate) fn parse_profile_settings(
         end: u32::try_from(r.end).unwrap_or(u32::MAX),
     };
     let manifest = || blaze_own::String::from_str_in(root_manifest, alloc);
+    let default_panic = if target.is_some_and(abort_only) { ProfilePanic::Abort } else { ProfilePanic::Unwind };
     Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
         let default_overflow = if profile.default_overflow_checks() {
             blaze_ladder::run::OverflowChecks::On
@@ -3161,13 +3258,13 @@ pub(crate) fn parse_profile_settings(
             blaze_ladder::run::OverflowChecks::Off
         };
         let Some(profiles) = doc.root().get("profile") else {
-            return Ok((ProfilePanic::Unwind, default_overflow));
+            return Ok((default_panic, default_overflow));
         };
         if profiles.kind() != Kind::Table {
             return Err(refused(&LayoutError::Expected { at: span_of(profiles.span()), key: "profile", kind: "a table" }));
         }
         let Some(table) = profiles.get(name) else {
-            return Ok((ProfilePanic::Unwind, default_overflow));
+            return Ok((default_panic, default_overflow));
         };
         if table.kind() != Kind::Table {
             return Err(refused(&LayoutError::Expected { at: span_of(table.span()), key: "profile.<name>", kind: "a table" }));
@@ -3191,8 +3288,13 @@ pub(crate) fn parse_profile_settings(
             }
         }
         let panic = match table.get("panic") {
-            None => ProfilePanic::Unwind,
+            None => default_panic,
             Some(item) => match item.as_str() {
+                Some("unwind") if default_panic == ProfilePanic::Abort => {
+                    return Err(refused(&format_args!(
+                        "{root_manifest} [profile.{name}] requests panic = \"unwind\", which Blaze does not yet support on aarch64-pc-windows-msvc. Set panic = \"abort\" or omit the setting."
+                    )));
+                }
                 Some("unwind") => ProfilePanic::Unwind,
                 Some("abort") => ProfilePanic::Abort,
                 Some("immediate-abort") => {
@@ -3233,7 +3335,7 @@ fn parse_dev_profile_settings(
     text: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    parse_profile_settings(text, "Cargo.toml", blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+    parse_profile_settings(text, "Cargo.toml", blaze_manifest::layout::profile::BuiltinProfile::Dev, None, frame)
 }
 
 /// Reads both `panic` and `overflow-checks` for `profile` from `root_manifest` (captured from
@@ -3244,12 +3346,13 @@ pub(crate) fn profile_settings(
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     root_manifest: &str,
     profile: blaze_manifest::layout::profile::BuiltinProfile,
+    target: Option<crate::graph::TargetTriple>,
     frame: &bstd::mem::Frame,
-) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
+) -> Result<ProfileSettings, CliError> {
     let mut bytes = bstd::mem::Bytes::new_in(frame, "the root manifest");
     crate::sweep::read_checkout_file(cx, root, root_manifest, &mut bytes)?;
     let text = core::str::from_utf8(bytes.as_slice()).map_err(|_| CliError::Text { what: "the root manifest is not UTF-8" })?;
-    parse_profile_settings(text, root_manifest, profile, frame)
+    parse_profile_settings(text, root_manifest, profile, target, frame)
 }
 
 /// Reads both `[profile.dev]` `panic` and `overflow-checks` from `root_manifest` in a
@@ -3260,18 +3363,19 @@ fn dev_profile_settings(
     root_manifest: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Dev, frame)
+    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Dev, None, frame)
 }
 
 /// Reads both `[profile.release]` `panic` and `overflow-checks` from `root_manifest` in a
 /// single read and single TOML parse on `blaze build --aot-experimental`.
+#[cfg(test)]
 pub(crate) fn release_profile_settings(
     cx: &Cx,
     root: &bstd::fs::Dir<bstd::fs::ReadWrite>,
     root_manifest: &str,
     frame: &bstd::mem::Frame,
 ) -> Result<(blaze_manifest::layout::panic::ProfilePanic, blaze_ladder::run::OverflowChecks), CliError> {
-    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Release, frame)
+    profile_settings(cx, root, root_manifest, blaze_manifest::layout::profile::BuiltinProfile::Release, None, frame)
 }
 
 const TEST_INVENTORY_PTR_DOMAIN: &str = "blaze-cli test inventory delta ptr 1";
@@ -4259,6 +4363,14 @@ mod tests {
         refused_as_manifest("not valid toml = = =", &frame);
     }
 
+    fn dev_manifest(root: &str) -> super::ProgramProfile<'_> {
+        super::ProgramProfile::Manifest {
+            root,
+            profile: blaze_manifest::layout::profile::BuiltinProfile::Dev,
+            target: crate::graph::TargetTriple::Aarch64UnknownLinuxGnu,
+        }
+    }
+
     #[test]
     fn test_inventory_delta_cache_persists_across_store_reopen() {
         use blaze_cas::plain::Settings as StoreSettings;
@@ -4357,7 +4469,7 @@ mod tests {
 
         let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
         assert_eq!(
-            super::parse_profile_settings("[package]\nname = \"a\"\n", "Cargo.toml", BuiltinProfile::Release, &frame).expect("release defaults"),
+            super::parse_profile_settings("[package]\nname = \"a\"\n", "Cargo.toml", BuiltinProfile::Release, None, &frame).expect("release defaults"),
             (ProfilePanic::Unwind, OverflowChecks::Off)
         );
         assert_eq!(
@@ -4365,6 +4477,7 @@ mod tests {
                 "[profile.release]\npanic = \"abort\"\noverflow-checks = true\n",
                 "Cargo.toml",
                 BuiltinProfile::Release,
+                None,
                 &frame,
             )
             .expect("custom release"),
@@ -4373,16 +4486,48 @@ mod tests {
         // Dev settings in the same manifest must not affect `[profile.release]` and vice versa.
         let both = "[profile.dev]\npanic = \"abort\"\noverflow-checks = false\n[profile.release]\npanic = \"unwind\"\noverflow-checks = true\n";
         assert_eq!(
-            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Dev, &frame).expect("dev"),
+            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Dev, None, &frame).expect("dev"),
             (ProfilePanic::Abort, OverflowChecks::Off)
         );
         assert_eq!(
-            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Release, &frame).expect("release"),
+            super::parse_profile_settings(both, "Cargo.toml", BuiltinProfile::Release, None, &frame).expect("release"),
             (ProfilePanic::Unwind, OverflowChecks::On)
         );
-        match super::parse_profile_settings("[profile.release]\noverflow-checks = \"bad\"\n", "pkg/Cargo.toml", BuiltinProfile::Release, &frame) {
+        match super::parse_profile_settings("[profile.release]\noverflow-checks = \"bad\"\n", "pkg/Cargo.toml", BuiltinProfile::Release, None, &frame) {
             Err(crate::CliError::Program(_)) => {}
             other => panic!("expected CliError::Program for bad release overflow-checks, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn windows_arm64_defaults_to_abort_only_when_panic_is_omitted() {
+        use crate::graph::TargetTriple;
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_manifest::layout::panic::ProfilePanic;
+        use blaze_manifest::layout::profile::BuiltinProfile::{Dev, Release};
+
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other).expect("frame");
+        let windows = Some(TargetTriple::Aarch64PcWindowsMsvc);
+        let parse = |text: &str, profile, target| super::parse_profile_settings(text, "pkg/Cargo.toml", profile, target, &frame);
+        let dev_unwind = "[profile.dev]\npanic = 'unwind'\n[profile.release]\noverflow-checks = true\n";
+        let release_unwind = "[profile.dev]\npanic = 'abort'\noverflow-checks = false\n[profile.release]\npanic = 'unwind'\n";
+        assert_eq!(parse("", Dev, windows).expect("default dev"), (ProfilePanic::Abort, OverflowChecks::On));
+        assert_eq!(parse("[profile.dev]\n", Release, windows).expect("no release table"), (ProfilePanic::Abort, OverflowChecks::Off));
+        assert_eq!(parse(dev_unwind, Release, windows).expect("no panic key"), (ProfilePanic::Abort, OverflowChecks::On));
+        assert_eq!(parse(release_unwind, Dev, windows).expect("explicit abort"), (ProfilePanic::Abort, OverflowChecks::Off));
+        for (text, profile) in [(dev_unwind, Dev), (release_unwind, Release)] {
+            match parse(text, profile, windows) {
+                Err(crate::CliError::Program(error)) => {
+                    assert!(error.why.contains("pkg/Cargo.toml"));
+                    assert!(error.why.contains(profile.name()));
+                    assert!(error.why.contains("aarch64-pc-windows-msvc"));
+                    assert!(error.why.contains("panic = \"abort\""));
+                }
+                other => panic!("explicit unwind must fail before code generation, got {other:?}"),
+            }
+            let linux = Some(TargetTriple::Aarch64UnknownLinuxGnu);
+            assert_eq!(parse(text, profile, linux).expect("explicit unwind on Linux").0, ProfilePanic::Unwind);
+            assert_eq!(parse("", profile, linux).expect("default on Linux").0, ProfilePanic::Unwind);
         }
     }
 
@@ -4451,7 +4596,7 @@ mod tests {
                     Ok(super::prefetch_run_startup(
                         wcx,
                         root_ref,
-                        "Cargo.toml",
+                        dev_manifest("Cargo.toml"),
                         fs_ref,
                         None,
                         shape,
@@ -4468,7 +4613,7 @@ mod tests {
             let inline = super::prefetch_run_startup(
                 cx,
                 &root,
-                "Cargo.toml",
+                dev_manifest("Cargo.toml"),
                 &fs,
                 None,
                 shape,
@@ -4573,7 +4718,12 @@ mod tests {
         assert!(matches!(test_pref.grants_wire, Ok(None)));
         let remote = super::prefetch_test_startup(&cx, &root, true, root_manifest, &launch, &tools, heap, &frame);
         assert!(matches!(remote.grants_wire, Ok(Some(wire)) if wire.as_str() == "1:"));
-        let run_pref = super::prefetch_run_startup(&cx, &root, root_manifest, &fs, None, shape, None, heap, &frame);
+        let run_pref = super::prefetch_run_startup(&cx, &root, dev_manifest(root_manifest), &fs, None, shape, None, heap, &frame);
+        // A prechecked profile must survive prefetch without reopening the
+        // manifest, even when it differs from the profile now on disk.
+        let checked = super::ProgramProfile::Checked((ProfilePanic::Abort, OverflowChecks::On));
+        let prechecked = super::prefetch_run_startup(&cx, &root, checked, &fs, None, shape, None, heap, &frame);
+        assert!(matches!(prechecked.profile_settings, Ok((ProfilePanic::Abort, OverflowChecks::On))));
         let rel_pref = super::release_profile_settings(&cx, &root, root_manifest, &frame);
 
         let Ok(test_prof) = test_pref.profile_settings else {
