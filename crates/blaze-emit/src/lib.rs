@@ -128,7 +128,11 @@
 //!
 //! # Thread-locals
 //!
-//! `tls_addr` is the index form of crates/blaze-build/src/tls/index.rs (THREADS.md D2;
+//! On Windows ARM64, `tls_addr` reads the PE loader's TLS array through x18. The module
+//! index at [`RelocTo::TlsDesc`] selects this thread's module block. The descriptor's next
+//! word points to a table of byte offsets indexed by [`RelocTo::TlsIndex`]. No getter runs.
+//!
+//! On Unix, `tls_addr` is the index form of crates/blaze-build/src/tls/index.rs (THREADS.md D2;
 //! `pass/tls_index.rs`): a descriptor static `{key @0, root @8, count @16, cap @24, vars @32}`
 //! ([`RelocTo::TlsDesc`]), the thread-local's index as a literal word ([`RelocTo::TlsIndex`]),
 //! and a getter `fn(desc, index, root_at) -> copy` (C convention, [`RelocTo::TlsGetter`])
@@ -138,7 +142,6 @@
 //! there, and a key from `pthread_key_create` is its slot's index; the test
 //! `the_direct_tsd_read_equals_pthread_getspecific` fails if an OS changes that layout. On Linux
 //! ([`Os::Linux`]) the launcher's own thread-local at `tpidr_el0 + root`, which the getter keeps.
-//! Windows ARM64 refuses `tls_addr` until the runtime supplies its own thread-local layout.
 //!
 //! # The subset
 //!
@@ -540,7 +543,7 @@ impl Os {
     }
 }
 
-const WINDOWS_TLS: &str = "Windows ARM64 thread-local storage";
+const WINDOWS_TLS: &str = "Windows ARM64 static TLS requires the Reference emitter";
 const WINDOWS_EH: &str = "Windows ARM64 exception handling";
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,

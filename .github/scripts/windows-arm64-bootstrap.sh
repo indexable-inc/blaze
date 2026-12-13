@@ -43,14 +43,16 @@ check_closure aarch64-pc-windows-msvc
 check_closure aarch64-pc-windows-msvc --target aarch64-pc-windows-msvc
 check_closure aarch64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 
-# Exercise the full source-to-PE path without fetching a toolchain shelf.
+# Exercise the full source-to-PE path and loader-managed TLS without a toolchain shelf.
 fixture=crates/blaze-bootstrap/tests
-"$compiler" build --manifest-path "$fixture/freestanding/Cargo.toml" --no-sysroot --out-dir "$out"
-header=$("$bin/llvm-readobj.exe" --file-headers "$out/freestanding.exe")
-[[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]]
-status=0
-"$out/freestanding.exe" || status=$?
-[[ "$status" == 42 ]] || { echo "::error::freestanding.exe returned $status, expected 42" >&2; exit 1; }
+for name in freestanding windows-tls; do
+  "$compiler" build --manifest-path "$fixture/$name/Cargo.toml" --no-sysroot --out-dir "$out"
+  header=$("$bin/llvm-readobj.exe" --file-headers "$out/$name.exe")
+  [[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]]
+  status=0
+  "$out/$name.exe" || status=$?
+  [[ "$status" == 42 ]] || { echo "::error::$name.exe returned $status, expected 42" >&2; exit 1; }
+done
 
 if diagnostic=$("$compiler" build --manifest-path "$fixture/front/Cargo.toml" --no-sysroot 2>&1); then
   echo "::error::--no-sysroot accepted a crate that requires the toolchain" >&2

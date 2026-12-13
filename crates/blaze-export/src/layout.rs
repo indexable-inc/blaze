@@ -335,10 +335,9 @@ pub struct Laid<'a, 'r> {
     /// When `Some(at)`, the image offset inside `inits` reserved for `native_merge::merge_elf` to
     /// redirect native C `Region::Inits` relocations into the single ELF `DT_INIT_ARRAY`.
     pub native_inits_at: Option<u64>,
-    /// Whether the program has a Rust thread-local runtime (`TlsRuntime`): Linux emits `PT_TLS`
-    /// for the per-thread `ROOT` slot.
+    /// Whether the image includes a thread-local descriptor (runtime-managed or Windows static TLS).
     pub has_tls: bool,
-    /// Number of Rust thread-local statics (`Space::Tls`) laid out in `DESC.vars`.
+    /// Number of Rust thread-local statics (`Space::Tls`) in the variable table.
     pub tls_count: u32,
     /// Number of synthesized 16-byte AArch64 `> 128 MiB` range-extension veneers emitted in
     /// `__text` (`0` when `.text <= 128 MiB` or on x86-64).
@@ -772,12 +771,23 @@ fn find_data(data: &[Data<'_>], by_target: &[u32], target: Target) -> Option<usi
 /// Thread-local layout inputs when the program uses Rust thread-locals (`Space::Tls`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct TlsPlan {
-    /// The `Space::Static` symbol of the 40-byte `Desc` synthesized in writable data.
+    /// The `Space::Static` symbol of the runtime descriptor or the Windows TLS index and offset table pointer.
     pub descriptor: Symbol,
     /// Initial value of `DESC.root`: `0` on macOS (written by `tls_init` at startup as
     /// `key * 8`); `TLS_ROOT_OFFSET | ROOT_OWN` on Linux (`PT_TLS` static TLS slot).
     pub initial_root: u64,
 }
+
+/// PE32+ uses absolute VAs in the TLS directory. Keep their RVAs until
+/// emitting the same rebase fixups as ordinary pointers in the template.
+#[derive(Clone, Copy)]
+struct WindowsTls {
+    directory: u64,
+    start: u64,
+    end: u64,
+}
+
+const IMAGE_SCN_ALIGN_16BYTES: u32 = 0x0050_0000;
 
 /// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
 #[derive(Clone, Copy, Debug)]
@@ -896,6 +906,7 @@ pub(crate) struct ConstAndData<'r> {
     pub(crate) tls_indices_at: u64,
     pub(crate) tls_rows_at: u64,
     pub(crate) tls_desc: Option<(Symbol, u64)>,
+    windows_tls: Option<WindowsTls>,
     /// Sorted by `Symbol`: `(symbol, datum_index)` for every `Space::Tls` datum; its position is
     /// the thread-local's 0-based index in `DESC.vars` and `tls_indices_at`.
     pub(crate) tls_targets: CapVec<(Symbol, u32)>,
@@ -1171,6 +1182,8 @@ fn lay_out_const_and_data<'r>(
         }
     }
     let mut est_data = 0u64;
+    let mut template_len = 0u64;
+    let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     for &d in by_target.iter() {
         let idx = to_idx(d);
         if *layout_row(&is_init, idx, "initializer flag")? || *layout_row(&is_custom, idx, "custom section flag")? {
@@ -1290,7 +1303,7 @@ fn lay_out_const_and_data<'r>(
         }
         let datum = layout_row(data, idx, "datum")?;
         let in_const = match datum.target.space {
-            Space::Tls => !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
+            Space::Tls => !static_tls && !matches!(datum.place, DataPlace::Zeroed { .. }) && !datum.bytes.is_empty(),
             Space::Static | Space::Vtable => datum.place == DataPlace::ReadOnly,
             Space::Func | Space::Outside | Space::WeakOutside => false,
         };
@@ -1347,7 +1360,7 @@ fn lay_out_const_and_data<'r>(
             writable: false,
         });
     }
-    // Populate each TLS `VarRow` (32 bytes: size, align, init=0 rebased in `finish`, init_len).
+    // Windows uses an offset per index. Runtime-managed TLS uses a full VarRow per index.
     for (k, &(_, d)) in tls_targets.iter().enumerate() {
         let datum = layout_row(data, to_idx(d), "TLS row datum")?;
         let (size, init_len) = match datum.place {
@@ -1386,7 +1399,35 @@ fn lay_out_const_and_data<'r>(
             bytes.extend_from_slice(datum.bytes);
         }
     }
+    let mut windows_tls = None;
     let tls_desc = match tls_plan {
+        Some(t) if static_tls => {
+            pad_to(&mut bytes, data_at, 16);
+            let at = data_at + usize_to_u64(bytes.len());
+            // The loader writes a DWORD at the descriptor. The pointer at +8 addresses
+            // the offset table. IMAGE_TLS_DIRECTORY64 immediately follows both slots.
+            extend_zeros(&mut bytes, 16);
+            let directory = data_at + usize_to_u64(bytes.len());
+            // Three rebased pointers, null callbacks and zero SizeOfZeroFill.
+            extend_zeros(&mut bytes, 36);
+            bytes.extend_from_slice(&IMAGE_SCN_ALIGN_16BYTES.to_le_bytes());
+            pad_to(&mut bytes, data_at, 16);
+            let start = data_at + usize_to_u64(bytes.len());
+            let template = bytes.len();
+            extend_zeros(&mut bytes, usize::try_from(template_len)
+                .map_err(|_| ExportError::TooLarge { what: "Windows TLS template", len: template_len })?);
+            for &(_, d) in tls_targets.iter() {
+                let idx = to_idx(d);
+                let datum = &data[idx];
+                let offset = data_home[idx];
+                let pos = template + usize::try_from(offset)
+                    .map_err(|_| ExportError::TooLarge { what: "Windows TLS offset", len: offset })?;
+                bytes[pos..pos + datum.bytes.len()].copy_from_slice(datum.bytes);
+                data_home[idx] = start + offset;
+            }
+            windows_tls = Some(WindowsTls { directory, start, end: start + template_len });
+            Some((t.descriptor, at))
+        }
         Some(t) => {
             pad_to(&mut bytes, data_at, 8)?;
             let at = data_at + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
@@ -1458,6 +1499,7 @@ fn lay_out_const_and_data<'r>(
         tls_indices_at,
         tls_rows_at,
         tls_desc,
+        windows_tls,
         tls_targets: LinearGuard::dismiss(tls_targets),
         relro_at: LinearGuard::dismiss(relro_at),
         data_home: LinearGuard::dismiss(data_home),
@@ -1761,6 +1803,7 @@ impl<'r> ConstAndData<'r> {
             tls_indices_at,
             tls_rows_at,
             tls_desc,
+            windows_tls,
             tls_targets,
             relro_at,
             data_home,
@@ -1814,8 +1857,15 @@ impl<'r> ConstAndData<'r> {
                 fixups.push(Fixup { at, to: FixTo::Rebase { target } });
             }
         }
-        // Emit `DESC.vars` and each `VarRow.init` rebase.
-        if let Some((_, desc_at)) = tls_desc.filter(|_| !tls_targets.is_empty()) {
+        // PE32+ uses absolute VAs for StartAddressOfRawData, EndAddressOfRawData and AddressOfIndex.
+        if let (Some((_, desc_at)), Some(tls)) = (tls_desc, windows_tls) {
+            fixups.push(Fixup { at: desc_at + 8, to: FixTo::Rebase { target: tls_rows_at } });
+            fixups.push(Fixup { at: tls.directory, to: FixTo::Rebase { target: tls.start } });
+            fixups.push(Fixup { at: tls.directory + 8, to: FixTo::Rebase { target: tls.end } });
+            fixups.push(Fixup { at: tls.directory + 16, to: FixTo::Rebase { target: desc_at } });
+        } else if let Some((_, desc_at)) = tls_desc
+            && !tls_targets.is_empty()
+        {
             let desc_vars_off = u64::try_from(DESC_VARS).unwrap_or(0);
             fixups.push(Fixup { at: desc_at + desc_vars_off, to: FixTo::Rebase { target: tls_rows_at } });
             let row_init_off = u64::try_from(ROW_INIT).unwrap_or(0);
@@ -2829,6 +2879,7 @@ pub(crate) struct TextEmitPlan<'id> {
     tls_targets: CapVec<(Symbol, u32)>,
     tls_indices_at: u64,
     tls_desc: Option<(Symbol, u64)>,
+    windows_tls_directory_rva: Option<u64>,
     got_at: u64,
     text_at: u64,
     fns_text_len: usize,
@@ -2874,6 +2925,10 @@ impl<'id> TextEmitPlan<'id> {
 
     pub(crate) fn tls_indices_at(&self) -> u64 {
         self.tls_indices_at
+    }
+
+    pub(crate) fn windows_tls_directory_rva(&self) -> Option<u64> {
+        self.windows_tls_directory_rva
     }
 
     /// Returns the `.text` RVA of the direct-branch / IAT-jump stub for import `index`, if one was
@@ -3943,6 +3998,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             }
         }
     }
+    let windows_tls_directory_rva = regions.windows_tls.map(|tls| tls.directory);
     let (mut laid, relro_at, data_home, tls_targets, tls_indices_at, tls_desc, got_at) = LinearGuard::dismiss(regions).finish_with_indices(
         members,
         &indices,
@@ -3977,6 +4033,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         tls_targets,
         tls_indices_at,
         tls_desc,
+        windows_tls_directory_rva,
         got_at,
         text_at: plan.text_at,
         fns_text_len,
