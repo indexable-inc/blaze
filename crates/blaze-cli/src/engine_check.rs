@@ -5394,6 +5394,28 @@ pub(crate) fn stats_line<'f>(checked: &Checked, in_main_ns: u64, frame: &'f Fram
     )
 }
 
+// Host::exe returns the host spelling, including drive roots and UNC shares.
+fn executable_directory(exe: &str) -> Option<&str> {
+    std::path::Path::new(exe).parent()?.to_str().filter(|dir| !dir.is_empty())
+}
+
+#[cfg(test)]
+#[test]
+fn executable_directory_preserves_host_roots() {
+    assert_eq!(executable_directory("blaze"), None);
+    #[cfg(windows)]
+    {
+        assert_eq!(executable_directory(r"C:\blaze.exe"), Some(r"C:\"));
+        assert_eq!(executable_directory(r"C:\tools\bin\blaze.exe"), Some(r"C:\tools\bin"));
+        assert_eq!(executable_directory(r"\\server\tools\bin\blaze.exe"), Some(r"\\server\tools\bin"));
+    }
+    #[cfg(unix)]
+    {
+        assert_eq!(executable_directory("/blaze"), Some("/"));
+        assert_eq!(executable_directory(r"/bin\with\backslash/blaze"), Some(r"/bin\with\backslash"));
+    }
+}
+
 /// Where the command runs and what the fetches and scripts read, each given by the edge (rule
 /// 75; main.rs `request`'s first argument). Copied, never re-read: `--fix`'s two checks take one.
 #[derive(Clone, Copy)]
