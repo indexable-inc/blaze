@@ -45,8 +45,8 @@ use super::{
     Act, Bind, EagerOpenGate, EntryExit, Event, Handed, HostTableAt, JIT_ENTRY_STACK_BYTES,
     MOST_SLOTS, Memory as _, NATIVE_WAIT_MS, NativeError, NativeExpect, NativeMemory, NativeStart,
     Plant, Ready, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
-    call_entry_with, current_thread_stack_bytes, ensure_jit_rlimit_stack, load_eager_native,
-    load_lazy_native, now, open_native_for_boot_image, personality, should_use_large_entry_thread,
+    call_entry_with, ensure_jit_rlimit_stack, load_eager_native, load_lazy_native, now,
+    open_native_for_boot_image, personality,
 };
 
 /// Result of an in-process JIT execution run.
@@ -493,11 +493,6 @@ where
     };
 
     let _raised = ensure_jit_rlimit_stack();
-    let use_large_entry_thread = should_use_large_entry_thread(
-        &Handed::Unit,
-        current_thread_stack_bytes(),
-        false,
-    );
     crate::table::register_exit_quiesce();
 
     let eager_native = matches!(native, Some(NativeStart::Eager(_)));
@@ -557,6 +552,9 @@ where
             if let Some(loaded) = loaded
                 && let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)
             {
+                #[cfg(unix)]
+                adopted.defer_until_thread_exit();
+                #[cfg(not(unix))]
                 drop(adopted);
                 return Err(why);
             }
@@ -584,10 +582,19 @@ where
             match exit {
                 EntryExit::Returned(status) => {
                     shared_ref.flush_and_wait(Duration::from_millis(50));
+                    // Keep this dedicated guest entry thread registered as a `Mutator` across its
+                    // pthread TLS destructor rounds (including the indexed-TLS `ender` stub) while
+                    // `blaze-run-inproc-control` is still alive.
+                    #[cfg(unix)]
+                    adopted.defer_until_thread_exit();
+                    #[cfg(not(unix))]
                     drop(adopted);
                     Ok(EntryExit::Returned(status))
                 }
                 EntryExit::Unwound => {
+                    #[cfg(unix)]
+                    adopted.defer_until_thread_exit();
+                    #[cfg(not(unix))]
                     drop(adopted);
                     Ok(EntryExit::Unwound)
                 }
@@ -595,23 +602,22 @@ where
         };
 
         let entry_args = SendEntry { handed, argv };
-        let outcome = if use_large_entry_thread {
-            thread::scope(|entry_scope| {
-                let entry_thread = thread::Builder::new()
-                    .name("blaze-jit-inproc-main".to_owned())
-                    .stack_size(JIT_ENTRY_STACK_BYTES)
-                    .spawn_scoped(entry_scope, move || run_entry(entry_args));
-                match entry_thread {
-                    Ok(handle) => match handle.join() {
-                        Ok(res) => res,
-                        Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (panicked)" }),
-                    },
-                    Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (64 MiB stack)" }),
-                }
-            })
-        } else {
-            run_entry(entry_args)
-        };
+        // Always execute guest entry on its own dedicated 64 MiB scoped thread so guest TLS
+        // destructors (`__call_tls_dtors`, `pthread_key` indexed-TLS `ender` stub, and `ended`)
+        // run and finish on `entry_thread.join()` strictly BEFORE `shared.stop(); control.join()`.
+        let outcome = thread::scope(|entry_scope| {
+            let entry_thread = thread::Builder::new()
+                .name("blaze-jit-inproc-main".to_owned())
+                .stack_size(JIT_ENTRY_STACK_BYTES)
+                .spawn_scoped(entry_scope, move || run_entry(entry_args));
+            match entry_thread {
+                Ok(handle) => match handle.join() {
+                    Ok(res) => res,
+                    Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (panicked)" }),
+                },
+                Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (64 MiB stack)" }),
+            }
+        });
 
         shared.stop();
         if control.join().is_err() {

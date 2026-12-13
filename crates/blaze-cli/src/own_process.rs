@@ -5149,7 +5149,7 @@ mod in_process_jit {
     use blaze_ladder::run::special::EntryForm;
     use blaze_launch_rt::run_mode::{
         Dlsym, Folder, InProcessBridge, InProcessExit, InProcessHanded, InProcessRecv,
-        JIT_ENTRY_STACK_BYTES, LauncherOwn, NativeStart, RunModeError, STOPPED, run_in_process,
+        LauncherOwn, NativeStart, RunModeError, STOPPED, run_in_process,
     };
     use bstd::Deadline;
     use bstd::clock::Clock;
@@ -5230,7 +5230,6 @@ mod in_process_jit {
 
             let runner = std::thread::Builder::new()
                 .name("blaze-jit-inproc".to_owned())
-                .stack_size(JIT_ENTRY_STACK_BYTES)
                 .spawn(move || {
                     let folder = Folder::new(&store_bytes);
                     let boot_image: Option<(&[u8], Option<&[u8]>)> = boot_image_path

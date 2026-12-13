@@ -102,6 +102,43 @@ pub struct AdoptedMain {
     mutator: Option<Mutator>,
 }
 
+impl AdoptedMain {
+    /// Transfers this thread's [`Mutator`] and sampler registration onto `STATE.key`'s
+    /// `ROUNDS`-round pthread destructor ([`ended`]) so guest TLS destructors (including the
+    /// indexed-TLS `ender` stub) execute while this thread is still an active mutator.
+    /// Drops immediately if `STATE.key` is unset or `pthread_setspecific` fails.
+    #[cfg(unix)]
+    pub fn defer_until_thread_exit(mut self) {
+        let Some(me) = self.mutator.take() else { return };
+        let sampled = self.sampled.take();
+        let raw_key = STATE.key.load(Ordering::Acquire);
+        if raw_key == 0 {
+            if let Some(entered) = sampled {
+                crate::sample::register::leave(entered);
+            }
+            drop(me);
+            return;
+        }
+        let key = (raw_key - 1) as thread::pthread_key_t;
+        // alloc: one `Ending` for this thread's exit, freed by `ended` after `ROUNDS` rounds.
+        let ending = Box::into_raw(Box::new(Ending { me, rounds: 0, sampled }));
+        #[cfg(target_os = "macos")]
+        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
+        let armed = unsafe { thread::set_specific(key, ending.cast()) }.is_ok();
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: `adopt_parts` created `key` with `ended` as its destructor; `ending` is owned by this thread.
+        let armed = unsafe { thread::pthread_setspecific(key, ending.cast()) } == 0;
+        if !armed {
+            // SAFETY: `pthread_setspecific` failed, so `ended` will not run; reclaim `ending` now.
+            let Ending { me, rounds: _, sampled } = *unsafe { Box::from_raw(ending) };
+            if let Some(entered) = sampled {
+                crate::sample::register::leave(entered);
+            }
+            drop(me);
+        }
+    }
+}
+
 impl Drop for AdoptedMain {
     fn drop(&mut self) {
         #[cfg(unix)]
@@ -113,7 +150,11 @@ impl Drop for AdoptedMain {
 }
 
 #[cfg(unix)]
-fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
+fn ensure_thread_key() -> Result<thread::pthread_key_t, i32> {
+    let existing = STATE.key.load(Ordering::Acquire);
+    if existing != 0 {
+        return Ok((existing - 1) as thread::pthread_key_t);
+    }
     #[cfg(target_os = "macos")]
     let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
     #[cfg(not(target_os = "macos"))]
@@ -127,7 +168,22 @@ fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::r
         }
         key
     };
-    STATE.key.store(key as usize + 1, Ordering::Release);
+    match STATE.key.compare_exchange(0, key as usize + 1, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(key),
+        Err(winner) => {
+            #[cfg(target_os = "macos")]
+            let _ = thread::key_delete(key);
+            #[cfg(not(target_os = "macos"))]
+            // SAFETY: `key` was created above and never bound to any thread.
+            unsafe { thread::pthread_key_delete(key) };
+            Ok((winner - 1) as thread::pthread_key_t)
+        }
+    }
+}
+
+#[cfg(unix)]
+fn adopt_parts(shared: &Arc<Shared>) -> Result<(Mutator, Option<crate::sample::register::Entered>), i32> {
+    let _ = ensure_thread_key()?;
     // One count of the `Arc` is leaked: threads announce to it for the life of the process.
     STATE.shared.store(Arc::into_raw(Arc::clone(shared)).cast_mut(), Ordering::Release);
     let me = shared.birth().begin();

@@ -968,4 +968,88 @@ mod quiesce_tests {
         assert!(!shared.stop_and_wait(Duration::from_millis(5)));
         assert!(shared.is_stopping());
     }
+
+    /// Causal regression (Rule 23): when `run_in_process` finishes guest `main()` on its
+    /// dedicated entry thread and calls `AdoptedMain::defer_until_thread_exit()`, guest
+    /// `pthread_key` destructors (like the indexed-TLS `ender` stub) execute while the thread
+    /// still holds its live `Mutator` (`CURRENT != 0`), and `Told::Ended` is queued only after
+    /// `ROUNDS` destructor passes finish before `join()` returns.
+    #[cfg(all(unix, not(blaze_check)))]
+    #[test]
+    fn adopted_main_deferred_keeps_mutator_alive_across_pthread_dtors() {
+        use blaze_core::wait::Clock as _;
+        use blaze_sys::posix::thread;
+        use core::ffi::c_void;
+
+        struct DtorProbe {
+            seen_current: AtomicU64,
+            wait_ok: AtomicBool,
+            word: AtomicU64,
+        }
+
+        unsafe extern "C" fn guest_tls_dtor(raw: *mut c_void) {
+            // SAFETY: `raw` points to `DtorProbe` on the parent stack, outliving `thread::scope`.
+            let probe = unsafe { &*raw.cast::<DtorProbe>() };
+            probe.seen_current.store(CURRENT.get(), Ordering::Release);
+            let clock = blaze_core::wait::Monotonic::new();
+            let deadline = blaze_core::wait::Deadline::after(clock.now(), Duration::from_millis(20));
+            let ok = matches!(
+                crate::stub_wait::wait_word("deferred-mutator-dtor-wait", &probe.word, 0, deadline, &clock),
+                Ok(blaze_core::wait::Waited::Ready(()))
+            );
+            probe.wait_ok.store(ok, Ordering::Release);
+        }
+
+        let heap = blaze_own::testing::heap();
+        let shared = Arc::new(test_shared(heap.shared()));
+        let probe = DtorProbe {
+            seen_current: AtomicU64::new(0),
+            wait_ok: AtomicBool::new(false),
+            word: AtomicU64::new(1),
+        };
+        let probe_addr = core::ptr::from_ref(&probe) as usize;
+
+        #[cfg(target_os = "macos")]
+        let key = thread::key_create(Some(guest_tls_dtor)).expect("key_create");
+        #[cfg(not(target_os = "macos"))]
+        let key = {
+            let mut key: thread::pthread_key_t = 0;
+            // SAFETY: `key` is a live local; `guest_tls_dtor` is a static `extern "C"` fn.
+            assert_eq!(unsafe { thread::pthread_key_create(&mut key, Some(guest_tls_dtor)) }, 0);
+            key
+        };
+
+        std::thread::scope(|scope| {
+            let shared_ref = &shared;
+            let handle = scope.spawn(move || {
+                let adopted = crate::threads::adopt_scoped(shared_ref).expect("adopt_scoped");
+                #[cfg(target_os = "macos")]
+                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
+                unsafe { thread::set_specific(key, probe_addr as *const c_void) }.expect("set_specific");
+                #[cfg(not(target_os = "macos"))]
+                // SAFETY: `key` is live and `probe_addr` outlives `scope`.
+                assert_eq!(unsafe { thread::pthread_setspecific(key, probe_addr as *const c_void) }, 0);
+                adopted.defer_until_thread_exit();
+            });
+            handle.join().expect("entry thread joins cleanly");
+        });
+
+        #[cfg(target_os = "macos")]
+        let _ = thread::key_delete(key);
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: no thread holds a value under `key` after `join()`.
+        unsafe { thread::pthread_key_delete(key) };
+
+        let seen = probe.seen_current.load(Ordering::Acquire);
+        assert_ne!(seen, 0, "guest pthread destructor must run while Mutator is still active");
+        assert!(probe.wait_ok.load(Ordering::Acquire), "wait_word during pthread destructor must succeed");
+
+        let mut saw_ended = false;
+        while let Some(ev) = shared.next() {
+            if matches!(ev, Event::Thread(Told::Ended { thread }) if thread.0 == seen) {
+                saw_ended = true;
+            }
+        }
+        assert!(saw_ended, "deferred Mutator must queue Told::Ended before entry thread join returns");
+    }
 }
