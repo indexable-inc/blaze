@@ -210,6 +210,14 @@ jobs:
           output=$(target/windows-arm64.exe 'é x' '' '😀') || status=$?
           [[ "$status" == 8 ]] || { echo "::error::expected an 8-byte pointer, got $status" >&2; exit 1; }
           [[ "$output" == "hello from Windows ARM64" ]] || { echo "::error::unexpected output '$output'" >&2; exit 1; }
+      - name: Exercise Windows directory flushing, system randomness and Rust threads
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/bootstrap/stage1/blaze-bootstrap.exe build --sysroot target/sysroot \
+            --manifest-path crates/blaze-bootstrap/tests/windows-store/Cargo.toml --out-dir target
+          output=$(cd target && ./windows-store.exe)
+          [[ "$output" == "synced 42" ]] || { echo "::error::unexpected output '$output'" >&2; exit 1; }
 
   smoke-x86_64:
     needs: [build]
