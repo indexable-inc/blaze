@@ -129,7 +129,7 @@ files.each do |path|
     id = "#{File.basename(path)}/#{name}"
     x64 = %w[release.yaml/smoke-x86_64]
     runner = x64.include?(id) ? "ubuntu-26.04" : "ubuntu-26.04-arm"
-    runner = "windows-11-arm" if id == "release.yaml/windows-arm64-bootstrap"
+    runner = "windows-11-arm" if %w[release.yaml/windows-arm64-bootstrap release.yaml/smoke-windows-arm64].include?(id)
     check(job["runs-on"] == runner, "#{name}: expected #{runner}")
     minutes = job["timeout-minutes"]
     check(minutes.is_a?(Integer) && minutes.between?(1,360), "#{name}: invalid timeout")

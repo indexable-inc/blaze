@@ -83,6 +83,13 @@ jobs:
           save-store: "false"
       - name: Archive library and stage toolchain shelf
         run: bash .github/scripts/release-build.sh prepare
+      - name: Share the pinned sysroot with the Windows ARM64 bootstrap
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-arm64-sysroot
+          path: ${{ runner.temp }}/toolchain-shelf/
+          if-no-files-found: error
+          compression-level: 0
       - name: Build, verify, and archive release targets
         env:
           BLAZE_RELEASE: ${{ steps.meta.outputs.version }}
@@ -173,6 +180,35 @@ jobs:
             target/bootstrap/stage1/blaze-bootstrap.exe
             target/bootstrap/bootstrap_chain.bzhc01
           if-no-files-found: error
+
+  # Let the Linux release and Windows bootstrap builds run in parallel.
+  smoke-windows-arm64:
+    needs: [build, windows-arm64-bootstrap]
+    permissions:
+      contents: read
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-arm64-bootstrap
+          path: target/bootstrap
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-arm64-sysroot
+          path: target/sysroot
+      - name: Compile and run a Windows ARM64 program against the release sysroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          target/bootstrap/stage1/blaze-bootstrap.exe build --sysroot target/sysroot \
+            --manifest-path crates/blaze-bootstrap/tests/windows-arm64/Cargo.toml --out-dir target
+          status=0
+          target/windows-arm64.exe || status=$?
+          [[ "$status" == 8 ]] || { echo "::error::expected an 8-byte pointer, got $status" >&2; exit 1; }
 
   smoke-x86_64:
     needs: [build]

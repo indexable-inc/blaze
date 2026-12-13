@@ -1,0 +1,11 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "windows-arm64"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "windows-arm64"
+path = "main.rs"
