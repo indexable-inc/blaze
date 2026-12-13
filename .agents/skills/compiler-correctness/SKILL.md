@@ -328,6 +328,10 @@ bury partial compilation failures in footnotes, never treat a subset passing as 
 working, and never report benchmark timings from an incomplete check without explicitly naming the
 repo, exit status, unchecked item count, and root cause upfront.
 
+For bootstrap AIR/LIR `Select(NoImpl)` errors, read the trait and method lines below the
+failing body's name. `describe_selection_error` in `crates/blaze-bootstrap/src/front.rs`
+prints each indexed item's name and source location when available.
+
 ## failing-e2e-first (rule 102)
 
 **No Unit-Tested Islands & Red-to-Green Vertical E2E Gate (all domains — compiler passes, runtime

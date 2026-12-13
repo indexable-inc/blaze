@@ -31,8 +31,11 @@
 //! The bytes: a `Def` is its key's 32 bytes. Every other shape has a first 8 bytes of zero,
 //! which no crate's key prefix is ([`crate::crate_graph::GraphError::ReservedPrefix`] refuses one), then a
 //! tag at byte 8, a width or mutability at byte 9 and an arity at bytes 12..16, the rest zero.
+//! Integer width codes 0..=5 name the standard widths. Other widths set the high bit and
+//! store the bit count in the low seven bits. Each width has exactly one encoding.
 
 use core::fmt;
+use core::num::NonZeroU8;
 
 use blaze_id::{ContentId, ItemKey, Portable};
 
@@ -107,6 +110,10 @@ pub enum Shape {
     /// A pattern type (`pattern_type!(u32 is 1..)`): its impls are its own (core's pat.rs),
     /// whatever its base type is.
     Pat,
+    /// A signed integer of a nonstandard width in 1..=127.
+    IntBits(NonZeroU8),
+    /// An unsigned integer of a nonstandard width in 1..=127.
+    UintBits(NonZeroU8),
 }
 
 /// Why bytes or a key are not a [`SelfShape`].
@@ -135,6 +142,14 @@ impl core::error::Error for ShapeError {}
 const TAG: usize = 8;
 const SUB: usize = 9;
 const ARITY: usize = 12;
+const EXACT: u8 = 128;
+
+fn bit_width(bits: u8) -> Result<NonZeroU8, ShapeError> {
+    match NonZeroU8::new(bits) {
+        Some(width) if bits < EXACT && !matches!(bits, 8 | 16 | 32 | 64) => Ok(width),
+        _ => Err(ShapeError::Bytes { what: "invalid or noncanonical integer bit count" }),
+    }
+}
 
 const BOOL: u8 = 1;
 const CHAR: u8 = 2;
@@ -202,6 +217,8 @@ impl SelfShape {
             Shape::Char => SelfShape::plain(CHAR, 0, 0),
             Shape::Int(width) => SelfShape::plain(INT, width as u8, 0),
             Shape::Uint(width) => SelfShape::plain(UINT, width as u8, 0),
+            Shape::IntBits(w) => SelfShape::plain(INT, EXACT + bit_width(w.get())?.get(), 0),
+            Shape::UintBits(w) => SelfShape::plain(UINT, EXACT + bit_width(w.get())?.get(), 0),
             Shape::Float(width) => SelfShape::plain(FLOAT, width as u8, 0),
             Shape::Str => SelfShape::plain(STR, 0, 0),
             Shape::Array => SelfShape::plain(ARRAY, 0, 0),
@@ -305,6 +322,8 @@ fn decode(bytes: &[u8; 32]) -> Result<Shape, ShapeError> {
     match tag {
         BOOL => no_sub(Shape::Bool),
         CHAR => no_sub(Shape::Char),
+        INT if sub >= EXACT => no_arity(Shape::IntBits(bit_width(sub - EXACT)?)),
+        UINT if sub >= EXACT => no_arity(Shape::UintBits(bit_width(sub - EXACT)?)),
         INT => no_arity(Shape::Int(match sub {
             0 => IntWidth::Isize,
             1 => IntWidth::I8,
@@ -348,5 +367,42 @@ fn decode(bytes: &[u8; 32]) -> Result<Shape, ShapeError> {
         BLANKET => no_sub(Shape::Blanket),
         PAT => no_sub(Shape::Pat),
         _ => Err(ShapeError::Bytes { what: "a tag no shape writes" }),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn integer_shapes_have_one_encoding_per_width_and_sign() {
+    use IntWidth::{I8, I16, I32, I64, I128, Isize};
+    use UintWidth::{U8, U16, U32, U64, U128, Usize};
+
+    for tag in [3u8, 4] {
+        for code in 0..=u8::MAX {
+            let mut bytes = [0u8; 32];
+            bytes[8] = tag;
+            bytes[9] = code;
+            let decoded = SelfShape::from_bytes(bytes);
+            let expected = match code {
+                0..=5 if tag == 3 => Some(Shape::Int([Isize, I8, I16, I32, I64, I128][usize::from(code)])),
+                0..=5 => Some(Shape::Uint([Usize, U8, U16, U32, U64, U128][usize::from(code)])),
+                6..=128 | 136 | 144 | 160 | 192 => None,
+                _ => {
+                    let width = NonZeroU8::new(code - 128).expect("code above 128");
+                    Some(if tag == 3 { Shape::IntBits(width) } else { Shape::UintBits(width) })
+                }
+            };
+            assert_eq!(decoded.map(SelfShape::shape).ok(), expected);
+            if let Some(shape) = expected {
+                assert_eq!(SelfShape::new(shape).map(SelfShape::to_bytes), Ok(bytes));
+            }
+            bytes[12] = 1;
+            assert!(SelfShape::from_bytes(bytes).is_err());
+        }
+    }
+    for bits in 1..=u8::MAX {
+        let width = NonZeroU8::new(bits).expect("positive bit count");
+        let invalid = matches!(bits, 8 | 16 | 32 | 64 | 128..=255);
+        assert_eq!(SelfShape::new(Shape::IntBits(width)).is_err(), invalid);
+        assert_eq!(SelfShape::new(Shape::UintBits(width)).is_err(), invalid);
     }
 }

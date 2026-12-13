@@ -38,15 +38,16 @@ use blaze_scope::names::Written;
 use blaze_scope::resolve::{At, Names, SourceTexts};
 use blaze_scope::units::UnitCrates;
 use blaze_surface::{DefKind, ItemDetail, Namespace, PathKind, Rename, UseForm, Visibility};
+use blaze_tier::Named;
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape};
-use blaze_typeck::zir::{ArgAt, ConstTerm, PathNs, Refused, TypeckBody, Types, no_const_arg, to_typeck};
+use blaze_typeck::zir::{ArgAt, ConstTerm, PathNs, Refused, TypeckBody, Types, to_typeck};
 use blaze_typeck::{
     Adt, AdtKind, AliasDef, ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent,
     AssocTyDef, BodyView, ClosureFacts, ConstHolds, ConstParams, CtorKind, Def, ExprId, Fetch,
     Field, FnPtrHeader, FnSig, Hidden, ImplHeader, ImplPolarity, InferCtx, ItemKey, LangItem,
     List, Missing, Mutbl, Name, Needs, Outcome, PClause, PNode, PTy, PTys, PatId, PathAnswer,
     PathIdx, PathMiss, PathRes, PortableTys, Predicates, Question, ResolveError, ScopeId, Seal,
-    Shape, TraitDef, TypeAttrs, UsingParam, Variant, World, adt_drop_impl, check, holds,
+    Shape, TraitDef, TypeAttrs, UsingParam, Variant, World, adt_drop_impl, check_with_const_args, holds,
     normalize_projection, resolve_instance,
 };
 use blaze_zir::body::form::{
@@ -66,13 +67,14 @@ use blaze_zir::body::{
 };
 
 use crate::buckets::{ImplBuckets, LoweredImplHeader, LoweredTraitDef, shape_of_pty};
+use crate::cli::CheckItem;
 use crate::consteval::{
     CheckedBodyEntry, ConstStore, MAX_CONST_DEPTH, MAX_CONST_STEPS,
 };
 use crate::error::{BootstrapError, fmt_msg};
 use crate::lower::{
-    CORE_LANG_PATHS, IndexedItem, LowerContext, ParamScope, anon_const_key, code_id_of,
-    collect_generic_params, lang_item_attr_name, lower_const_expr_arg,
+    CORE_LANG_PATHS, ConstContext, IndexedItem, LowerContext, ParamScope, anon_const_key, code_id_of,
+    collect_generic_params, const_path, lang_item_attr_name,
     lower_fn_output, lower_fn_params, lower_generic_defaults, lower_predicates, lower_supertraits, lower_type_ref,
     parse_adt_attrs, parse_float_bits, parse_fn_abi, parse_fn_meta, parse_int_literal, parse_prim,
     parse_scalar_literal, parse_trait_flags, path_prefix, path_site, resolve_trait_path_key, to_tc_key,
@@ -125,15 +127,14 @@ pub struct CompiledProgram<'a> {
     pub functions: AVec<'a, CompiledFn<'a>>,
     pub statics: AVec<'a, CompiledStatic<'a>>,
     /// Maps each foreign `extern "C"` declaration item to its C symbol name.
-    pub extern_c_fns: Map<ItemKey, AString<'a>, FixedState, Alloc<'a>>,
-    /// Maps foreign static declarations to their C names and weak linkage.
-    pub extern_c_statics: Map<ItemKey, (&'a str, bool), FixedState, Alloc<'a>>,
+    pub extern_c_fns: Map<ItemKey, &'a str, FixedState, Alloc<'a>>,
     /// Maps every compiled (or trait-resolved) `InstanceKey` to its canonical `Symbol`.
     pub instance_symbols: Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
-    /// Maps every referenced `static` item to its canonical `Symbol`.
-    pub static_symbols: Map<ItemKey, Symbol, FixedState, Alloc<'a>>,
+    /// Both code and data references name the same local datum or foreign import.
+    pub static_symbols: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
     pub vtable_symbols: Map<VtableRef, Symbol, FixedState, Alloc<'a>>,
-    pub ground_tys: PortableTys<'a>,
+    /// Raw references in Built::refs retain the ground indices used during reachability.
+    pub(crate) instance_keys: Map<Instance, InstanceKey, FixedState, Alloc<'a>>,
     // Keep source anchors until the exporter resolves #[track_caller] position slots.
     locations: crate::scope::BodyLocations<'a>,
     names: &'a Names<'a>,
@@ -277,6 +278,7 @@ struct LoweredAdt<'a> {
 enum PendingHead {
     Constant(ItemKey),
     Dependency(ItemKey),
+    ConstParam(ItemKey, u32),
 }
 
 type PendingHeads<'a> = core::cell::RefCell<Map<ItemKey, PendingHead, FixedState, Alloc<'a>>>;
@@ -942,8 +944,13 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
         lookup_lang(self.core_lang_items, self.buckets, item)
     }
 
-    fn eval_const_u64(&self, item: ItemKey) -> Option<u64> {
-        self.const_store.scalar_u64.get(&item).copied()
+    fn defer_const_param(&self, item: ItemKey, index: u32) -> bool {
+        self.pending_signatures.borrow_mut().insert(self.owner, PendingHead::ConstParam(item, index));
+        true
+    }
+
+    fn eval_const_bits(&self, item: ItemKey) -> Option<u128> {
+        self.const_store.scalar_bits.get(&item).copied()
     }
 
     fn unit_variant(&self, item: ItemKey) -> Option<(ItemKey, u32)> {
@@ -987,8 +994,8 @@ impl<'n> LowerContext<'n> for HeadLowerCtx<'_, 'n> {
         Some((self.buckets.traits.get(&trait_)?.object_supers.as_slice(), None))
     }
 
-    fn declares_type(&self, trait_: ItemKey, name: Name) -> bool {
-        self.buckets.assoc_items.get(&(trait_, name)).is_some_and(|a| matches!(a.kind, AssocKind::Type))
+    fn assoc_type(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {
+        self.buckets.assoc_items.get(&(trait_, name)).filter(|a| matches!(a.kind, AssocKind::Type)).map(|a| a.item)
     }
 
     fn trait_is_auto(&self, trait_: ItemKey) -> bool {
@@ -1067,8 +1074,17 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
         self.lang_item_raw(item)
     }
 
-    fn eval_const_u64(&self, item: ItemKey) -> Option<u64> {
-        self.const_store.scalar_u64.get(&item).copied()
+    fn defer_const_param(&self, _: ItemKey, _: u32) -> bool {
+        // All declarations have been indexed by the time bodies are checked.
+        false
+    }
+
+    fn eval_const_bits(&self, item: ItemKey) -> Option<u128> {
+        self.const_store.scalar_bits.get(&item).copied()
+    }
+
+    fn body_types(&self) -> Option<PTys<'_>> {
+        Some(self.tys.view())
     }
 
     fn type_alias_body(&self, item: ItemKey) -> Option<(u32, PTy, Option<PTys<'_>>)> {
@@ -1085,8 +1101,8 @@ impl<'n> LowerContext<'n> for BootstrapWorld<'_, 'n> {
         Some((self.buckets.traits.get(&trait_)?.object_supers.as_slice(), Some(self.tys.view())))
     }
 
-    fn declares_type(&self, trait_: ItemKey, name: Name) -> bool {
-        self.buckets.assoc_items.get(&(trait_, name)).is_some_and(|a| matches!(a.kind, AssocKind::Type))
+    fn assoc_type(&self, trait_: ItemKey, name: Name) -> Option<ItemKey> {
+        self.buckets.assoc_items.get(&(trait_, name)).filter(|a| matches!(a.kind, AssocKind::Type)).map(|a| a.item)
     }
 
     fn trait_is_auto(&self, trait_: ItemKey) -> bool {
@@ -1222,7 +1238,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 // A declaration emitted by a macro inherits its caller's extern
                 // block. Follow the source outlines without serializing records.
                 let mut foreign_abi = None;
-                if matches!(detail, ItemDetail::Fn { .. } | ItemDetail::TypeAlias) {
+                if matches!(detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. } | ItemDetail::TypeAlias) {
                     let mut at = place.at;
                     let mut idx = place.item;
                     let malformed = || BootstrapError::Front(fmt_msg(
@@ -1754,7 +1770,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             (supertraits, preds)
         };
 
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         let generics = scope.total_count();
         if info.detail == ItemDetail::TraitAlias {
             self.buckets.trait_aliases.insert(tc_key, (generics, preds));
@@ -1883,7 +1899,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             }
                             {
                                 let mut m_scope = ParamScope::child_of(&scope, self.alloc);
-                                m_scope.length_owner = Some(m_tc);
+                                m_scope.signature_owner = Some(m_tc);
                                 let ctx = HeadLowerCtx {
                                     marks,
                                     names: self.names,
@@ -1930,7 +1946,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                 ) {
                                     default_ty = Some(dt);
                                 }
-                                self.defer_signature_length(m_tc, &m_scope)?;
+                                self.defer_signature_const(m_tc, &m_scope)?;
+                                self.const_params.insert(m_tc, m_scope.const_params);
                             }
                         }
                     }
@@ -2027,7 +2044,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             return Ok(None);
         }
         let mut scope = ParamScope::empty(self.alloc);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         let (defaults, ty) = if info.foreign_abi.is_some() {
             // The outline classifies `extern { type T; }` as an alias with no RHS.
             // Give both signature expansion and body lookup the same nominal
@@ -2089,7 +2106,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             (defaults, ty)
         };
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         let generics = scope.total_count();
         let mut opaques = AVec::with_capacity_in(scope.return_bounds.len(), self.alloc);
         for (opaque, bounds) in scope.return_bounds {
@@ -2114,7 +2131,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         marks: Option<TextMarks<'n>>,
     ) -> Result<ParamScope<'n>, BootstrapError<'n>> {
         let mut scope = ParamScope::empty(self.alloc);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         if matches!(info.detail, ItemDetail::Trait | ItemDetail::TraitAlias) {
             scope.push_trait_self(tc_key, &mut self.tys).map_err(|e| {
                 BootstrapError::Front(fmt_msg(format_args!("trait Self: {e:?}"), self.alloc))
@@ -2154,7 +2171,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
             self.pending_signatures.get_mut().insert(tc_key, PendingHead::Dependency(alias));
         }
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         // Alias arguments need their declared sort before ADT fields and
         // trait members are lowered. A bare name may denote a type or a const.
         if !scope.const_params.is_empty() {
@@ -2301,7 +2318,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let adt_args = self.tys.intern_list(&param_tys).map_err(bad)?;
         let adt_out = self.tys.intern(PNode::Adt(tc_key, adt_args)).map_err(bad)?;
         scope.self_ty = Some(adt_out);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
 
         {
             let ctx = HeadLowerCtx {
@@ -2494,7 +2511,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
 
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         // Defaults are constants over the ADT's parameters. Use the flat
         // field index across variants, including fields without a default.
         let mut field_defaults: AVec<'n, Option<ItemKey>> = AVec::new_in(self.alloc);
@@ -2611,7 +2628,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
 
         let mut scope = ParamScope::empty(self.alloc);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         let (self_ty, self_shape, trait_key, trait_args, preds) = {
             let ctx = HeadLowerCtx {
                 marks,
@@ -2675,8 +2692,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 full_args.push(self_ty);
                 crate::lower::collect_positional_generic_args(
                     &view,
-                    tr_seg,
+                    tr_seg.args,
                     Some(tr),
+                    0,
+                    None,
                     info.module,
                     &ctx,
                     &mut scope,
@@ -2726,7 +2745,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             (self_ty, self_shape, trait_key, trait_args, preds)
         };
 
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         let generics = scope.total_count();
         self.container_self_ty.insert(tc_key, self_ty);
         self.record_param_names(tc_key, &scope);
@@ -2749,7 +2768,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             && let Some(rhs_tid) = m_view.head_opt(head::TY)
                         {
                             let mut m_scope = ParamScope::child_of(&scope, self.alloc);
-                            m_scope.length_owner = Some(m_tc);
+                            m_scope.signature_owner = Some(m_tc);
                             let ctx = HeadLowerCtx {
                                 marks,
                                 names: self.names,
@@ -2787,7 +2806,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             ) {
                                 assoc_types.push((m_name, rhs_ty));
                             }
-                            self.defer_signature_length(m_tc, &m_scope)?;
+                            self.defer_signature_const(m_tc, &m_scope)?;
                         }
                     }
                     self.buckets.insert_assoc(
@@ -3001,7 +3020,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut preds = AVec::with_capacity_in(parent_preds.len(), self.alloc);
         preds.extend_from_slice(parent_preds);
 
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         let (declared_own, inputs, using_params, self_param, receiver, output) = {
             let ctx = HeadLowerCtx {
                 marks,
@@ -3062,7 +3081,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             (declared_own, inputs, using_params, self_param, receiver, output)
         };
 
-        self.defer_signature_length(tc_key, scope)?;
+        self.defer_signature_const(tc_key, scope)?;
         for (opaque, bounds) in scope.return_bounds.iter_mut() {
             // Replaying a method's container also visits siblings whose
             // checked bodies may already have supplied their hidden types.
@@ -3153,17 +3172,24 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         Ok(symbol)
     }
 
-    /// Replaying a head can expose another nested array. Never publish a
+    fn const_output(&mut self, owner: ItemKey, context: ConstContext) -> Result<PTy, BootstrapError<'n>> {
+        match context {
+            ConstContext::Argument(ty) => Ok(ty),
+            ConstContext::ArrayLength => self.tys.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(|why| {
+                BootstrapError::Front(fmt_msg(format_args!("array length type in {owner:?}: {why:?}"), self.alloc))
+            }),
+        }
+    }
+
+    /// Replaying a head can expose another nested constant. Never publish a
     /// provisional function signature to the type checker.
-    fn defer_signature_length(
+    fn defer_signature_const(
         &mut self,
         owner: ItemKey,
         scope: &ParamScope<'n>,
     ) -> Result<(), BootstrapError<'n>> {
-        if let Some((key, range, _)) = scope.pending_length {
-            let output = self.tys.intern(PNode::Uint(blaze_typeck::UintTy::Usize)).map_err(|why| {
-                BootstrapError::Front(fmt_msg(format_args!("array length type in {owner:?}: {why:?}"), self.alloc))
-            })?;
+        if let Some((key, range, _, output)) = scope.pending_expr {
+            let output = self.const_output(owner, output)?;
             self.register_anon_const(key, owner, AnonSource::Written(range.raw()), output, 0);
             self.pending_signatures.get_mut().insert(owner, PendingHead::Constant(key));
         } else if let Some(key) = scope.pending_bound {
@@ -3204,10 +3230,17 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         while let Some(pending) = self.pending_signatures.get_mut().get(&item).copied() {
             match pending {
                 PendingHead::Dependency(dep) => self.settle_signature(dep, ground, layouts, codes)?,
+                PendingHead::ConstParam(decl, index) => {
+                    if self.const_param_ty(decl, index).is_none() {
+                        return Err(BootstrapError::Front(fmt_msg(
+                            format_args!("missing const parameter {index} on {decl:?} in {item:?}"), self.alloc,
+                        )));
+                    }
+                }
                 PendingHead::Constant(key) => {
-                    if self.eval_const_u64(key).is_none() {
+                    if self.eval_const_bits(key).is_none() {
                         self.eval_const_settled(key, List::EMPTY, ground, layouts, codes)?;
-                        if self.eval_const_u64(key).is_none() {
+                        if self.eval_const_bits(key).is_none() {
                             return Err(BootstrapError::Front(fmt_msg(
                                 format_args!("non-scalar bound {key:?} in {item:?}"), self.alloc,
                             )));
@@ -3271,7 +3304,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         let mut preds = AVec::with_capacity_in(parent_preds.len(), self.alloc);
         preds.extend_from_slice(parent_preds);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         let value_ty = {
             let ctx = HeadLowerCtx {
                 marks,
@@ -3307,7 +3340,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc).ok();
             vty
         };
-        self.defer_signature_length(tc_key, scope)?;
+        self.defer_signature_const(tc_key, scope)?;
         let mut cp = AVec::with_capacity_in(scope.const_params.len(), self.alloc);
         cp.extend_from_slice(&scope.const_params);
         let mut attrs = TypeAttrs::default();
@@ -3361,8 +3394,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
         let symbol = match parse_fn_meta(&view, flags).symbol {
-            Some((attr, written)) if !has_body => self.symbol_value(tc_key, info, attr, written).map(Some),
-            _ => Ok(None),
+            Some((attr, written)) => self.symbol_value(tc_key, info, attr, written).map(Some),
+            None => Ok(None),
         };
         let mut thread_local = false;
         let mut extern_weak = false;
@@ -3383,7 +3416,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             }
         }
         let mut scope = ParamScope::empty(self.alloc);
-        scope.length_owner = Some(tc_key);
+        scope.signature_owner = Some(tc_key);
         let value_ty = {
             let ctx = HeadLowerCtx {
                 marks,
@@ -3416,9 +3449,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 None => self.tys.intern(PNode::Error).unwrap_or(PTy(0)),
             }
         };
-        self.defer_signature_length(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, &scope)?;
         let mut attrs = TypeAttrs::default();
-        attrs.0 |= TypeAttrs::CONST_BODY;
+        if has_body {
+            attrs.0 |= TypeAttrs::CONST_BODY;
+        }
         self.item_attrs.insert(tc_key, attrs);
         self.statics.insert(tc_key, StaticItem { thread_local, mutable, extern_weak });
         self.fn_sigs.insert(
@@ -3439,7 +3474,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 using_params: AVec::new_in(self.alloc),
                 explicit_empty_using: false,
                 has_body,
-                is_const: true,
+                is_const: has_body,
                 is_intrinsic: false,
                 is_nounwind: false,
                 is_track_caller: false,
@@ -3595,19 +3630,21 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 local_location: None,
             };
             self.enclosing_blocks.insert(key, (item, scope));
-            let lowered = if matches!(child.detail, ItemDetail::Static { .. }) {
+            if matches!(child.detail, ItemDetail::Static { .. }) {
                 self.lower_static_head(key, decl)?;
-                self.statics.contains_key(&key)
+                if !self.statics.contains_key(&key) {
+                    self.enclosing_blocks.remove(&key);
+                    continue;
+                }
             } else {
                 let mut params = ParamScope::empty(alloc);
-                self.lower_fn_head(key, decl, &mut params, &[])?.is_some()
-            };
-            if !lowered {
-                self.enclosing_blocks.remove(&key);
-                continue;
-            }
-            if attrs.lang == Some("panic_impl") {
-                self.panic_declarations.push(key);
+                if self.lower_fn_head(key, decl, &mut params, &[])?.is_none() {
+                    self.enclosing_blocks.remove(&key);
+                    continue;
+                }
+                if attrs.lang == Some("panic_impl") {
+                    self.panic_declarations.push(key);
+                }
             }
             self.items.insert(key, decl);
             self.block_values.insert((item, scope.0, Name::of(name)), key);
@@ -3887,6 +3924,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         Ok(scope)
     }
 
+    /// Only functions indexed before the body walk can be replayed independently.
+    /// Block-local functions carry their enclosing declaration's scope key.
+    fn is_checkable_function(&self, key: ItemKey) -> bool {
+        let Some(info) = self.items.get(&key) else { return false };
+        matches!(info.detail, ItemDetail::Fn { .. })
+            && to_tc_key(info.scope_key) == key
+            && self.fn_sigs.get(&key).is_some_and(|sig| sig.has_body)
+    }
+
     /// Lazily lowers and type-checks `item` once, caching its `CheckedBodyEntry`, closure facts,
     /// and opaque hidden types. Resolves demand-driven `Outcome::Need` (constants, closures,
     /// opaques) via a bounded settle loop.
@@ -3907,8 +3953,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             )));
         }
         self.active_checking.insert(item, ());
-        let res = self.ensure_body_checked_inner(item, ground, layouts, codes);
+        let mut res = self.ensure_body_checked_inner(item, ground, layouts, codes);
         self.active_checking.remove(&item);
+        if let Err(BootstrapError::Typeck(message)) = &mut res
+            && self.is_checkable_function(item)
+        {
+            write!(message, "\n  replay with --check-item {:032x}", item.0)
+                .expect("formatting into AString cannot fail");
+        }
         res
     }
 
@@ -4303,38 +4355,18 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.block_parents.insert(item, parents);
         }
         let mut body_tys = PortableTys::new_in(self.alloc);
-        let tc_body = loop {
-            let mut param_scope = self.build_param_scope_for(item, &mut body_tys)?;
-            param_scope.body_owner = Some(item);
-            param_scope.body_modules.extend_from_slice(&modules);
-            let zir_view = zir_body.view();
-            let mut adapter = BodyTypesAdapter {
-                owner: item,
-                module,
-                modules: &modules,
-                pending: None,
-                ctx: self,
-                scope: &mut param_scope,
-                alloc: self.alloc,
-            };
-            let result = to_typeck(&zir_view, item, &mut body_tys, &mut adapter, self.alloc);
-            // A bare const argument parses as a type. Its dependency comes
-            // from the type lowerer rather than the repeat-expression adapter.
-            if adapter.pending.is_none() {
-                if let Some((key, range, scope)) = adapter.scope.pending_length {
-                    adapter.pending = Some(PendingRepeat::Expression { key, range, scope });
-                } else if let Some(key) = adapter.scope.pending_bound {
-                    adapter.pending = Some(PendingRepeat::Item(key));
-                }
-            }
-            if let Some(pending) = adapter.pending {
+        // A converted body survives checks for missing facts, but a deferred
+        // constant invalidates it. Solver and checker state last one round.
+        let mut conversion_arena = blaze_own::HeapArena::new();
+        let mut infer_arena = blaze_own::HeapArena::new();
+        let mut pending: Option<PendingConst> = None;
+        let (tc_body, checked) = loop {
+            conversion_arena.reset();
+            if let Some(pending) = pending.take() {
                 let key = match pending {
-                    PendingRepeat::Item(key) => key,
-                    PendingRepeat::Expression { key, range, scope } => {
-                        let output = self.tys.intern(PNode::Uint(blaze_typeck::UintTy::Usize))
-                            .map_err(|why| BootstrapError::Front(fmt_msg(
-                                format_args!("array length type in `{display_name}`: {why:?}"), self.alloc,
-                            )))?;
+                    PendingConst::Item(key) => key,
+                    PendingConst::Expression { key, range, scope, output } => {
+                        let output = self.const_output(owner, output)?;
                         let inherited = match source {
                             Some(AnonSource::Expanded { marks, call, .. }) => Some((marks, call)),
                             _ => None,
@@ -4363,125 +4395,185 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         key
                     }
                 };
-                if self.eval_const_u64(key).is_some() {
+                if self.eval_const_bits(key).is_some() {
                     return Err(BootstrapError::Front(fmt_msg(
                         format_args!("already evaluated bound {key:?} requested again in `{display_name}`"), self.alloc,
                     )));
                 }
                 self.eval_const_settled(key, List::EMPTY, ground, layouts, codes)?;
-                if self.eval_const_u64(key).is_none() {
+                if self.eval_const_bits(key).is_none() {
                     return Err(BootstrapError::Front(fmt_msg(
                         format_args!("non-scalar bound {key:?} in `{display_name}`"), self.alloc,
                     )));
                 }
                 // Discard provisional error nodes and rebuild the scope on retry.
                 body_tys.clear();
+            }
+            let mut param_scope = self.build_param_scope_for(item, &mut body_tys)?;
+            param_scope.body_owner = Some(item);
+            param_scope.body_modules.extend_from_slice(&modules);
+            let zir_view = zir_body.view();
+            let mut adapter = BodyTypesAdapter {
+                owner: item,
+                module,
+                modules: &modules,
+                pending: None,
+                deferred: AVec::new_in(conversion_arena.alloc()),
+                ctx: self,
+                scope: &mut param_scope,
+                alloc: self.alloc,
+            };
+            let result = to_typeck(&zir_view, item, &mut body_tys, &mut adapter, conversion_arena.alloc());
+            // A bare const argument parses as a type. Its dependency comes
+            // from the type lowerer rather than the repeat-expression adapter.
+            if adapter.pending.is_none() {
+                if let Some((key, range, scope, output)) = adapter.scope.pending_expr {
+                    adapter.pending = Some(PendingConst::Expression { key, range, scope, output });
+                } else if let Some(key) = adapter.scope.pending_bound {
+                    adapter.pending = Some(PendingConst::Item(key));
+                }
+            }
+            if adapter.pending.is_some() {
+                pending = adapter.pending;
                 continue;
             }
-            break result.map_err(|why| {
+            let deferred = adapter.deferred;
+            let tc_body = result.map_err(|why| {
                 BootstrapError::Front(fmt_msg(
                     format_args!("ZIR -> typeck conversion failed for `{display_name}`: {why:?}"),
                     self.alloc,
                 ))
-            })?
-        };
+            })?;
 
-        let mut hints = Needs::new_in(self.alloc);
-        let checked = 'settle: {
-            for _round in 0..MAX_CHECK_ROUNDS {
-                {
-                    let zir_view = zir_body.view();
-                    self.set_active_body(item, &modules, &zir_view, &tc_body)?;
-                }
-                let body_view: BodyView<'_> = tc_body.view(body_tys.view());
-                let mut infer = InferCtx::analysis_in(self.alloc);
-                match check(&body_view, self, &mut infer, &hints, self.alloc).map_err(|err| {
-                    let mut message = fmt_msg(
-                        format_args!("typeck error in `{display_name}`: {err:?}"), self.alloc,
-                    );
-                    use blaze_typeck::{Cause, CheckError, Malformed, Recorded};
-                    let site = match &err {
-                        CheckError::UnknownInCleanBody { at: Recorded::ExprTy(expr) } =>
-                            tc_body.expr_ranges.get(expr.0 as usize),
-                        CheckError::Malformed(Malformed::ArrayLength { cause, .. }) => match cause {
-                            Cause::Expr(expr) | Cause::Clause { expr, .. } =>
-                                tc_body.expr_ranges.get(expr.0 as usize),
-                            Cause::Pat(pat) => tc_body.pat_ranges.get(pat.0 as usize),
-                            Cause::Written(range) => Some(range),
-                            Cause::Body => None,
-                        },
-                        _ => None,
-                    };
-                    match source_anchor(self.names, &self.locations, &self.items, owner) {
-                        Ok((file, offset, _)) => write!(&mut message, " in {} at byte {offset}", file.shown),
-                        Err(gap) => write!(&mut message, " source unavailable: {gap:?}"),
-                    }.expect("formatting into AString cannot fail");
-                    if let Some(site) = site
-                        && let Some(source) = text.get(site.start as usize..site.end as usize)
+            let mut hints = Needs::new_in(conversion_arena.alloc());
+            let checked = 'settle: {
+                for _round in 0..MAX_CHECK_ROUNDS {
+                    infer_arena.reset();
                     {
-                        write!(&mut message, " + {}..{} {source:?}", site.start, site.end)
-                            .expect("formatting into AString cannot fail");
+                        let zir_view = zir_body.view();
+                        self.set_active_body(item, &modules, &zir_view, &tc_body)?;
                     }
-                    if let CheckError::Malformed(Malformed::ArrayLength { array, length, .. }) = &err {
-                        self.describe_array_length(*array, *length, body_tys.view(), &mut message);
-                    }
-                    BootstrapError::Typeck(message)
-                })? {
-                    Outcome::Done(c) => break 'settle c,
-                    Outcome::Need(needs) => {
-                        let mut progressed = false;
-                        for &q in needs.missing.iter() {
-                            match q {
-                                Question::FnSig(key) => {
-                                    self.settle_signature(key, ground, layouts, codes)?;
-                                    progressed = true;
-                                }
-                                Question::Const(c) => {
-                                    if self
-                                        .eval_const_settled(c, List::EMPTY, ground, layouts, codes)
-                                        .is_ok()
-                                    {
+                    let body_view: BodyView<'_> = tc_body.view(body_tys.view());
+                    let mut infer = InferCtx::analysis_in(infer_arena.alloc());
+                    let request: core::cell::Cell<Option<PendingConst>> =
+                        core::cell::Cell::new(None);
+                    let resolve = |slot, output| {
+                        let arg = deferred.iter().find(|arg| arg.slot == Some(slot))?;
+                        request.set(Some(PendingConst::Expression {
+                            key: arg.key, range: arg.range, scope: arg.scope, output: ConstContext::Argument(output),
+                        }));
+                        Some(arg.key)
+                    };
+                    match check_with_const_args(&body_view, self, &mut infer, &hints, &resolve, infer_arena.alloc()).map_err(|err| {
+                        let mut message = fmt_msg(
+                            format_args!("typeck error in `{display_name}`: {err:?}"), self.alloc,
+                        );
+                        use blaze_typeck::{Cause, CheckError, Malformed, Recorded};
+                        let site = match &err {
+                            CheckError::UnknownInCleanBody { at: Recorded::ExprTy(expr) } =>
+                                tc_body.expr_ranges.get(expr.0 as usize),
+                            CheckError::Malformed(Malformed::ArrayLength { cause, .. }) => match cause {
+                                Cause::Expr(expr) | Cause::Clause { expr, .. } =>
+                                    tc_body.expr_ranges.get(expr.0 as usize),
+                                Cause::Pat(pat) => tc_body.pat_ranges.get(pat.0 as usize),
+                                Cause::Written(range) => Some(range),
+                                Cause::Body => None,
+                            },
+                            _ => None,
+                        };
+                        match source_anchor(self.names, &self.locations, &self.items, owner) {
+                            Ok((file, offset, _)) => write!(&mut message, " in {} at byte {offset}", file.shown),
+                            Err(gap) => write!(&mut message, " source unavailable: {gap:?}"),
+                        }.expect("formatting into AString cannot fail");
+                        if let Some(site) = site
+                            && let Some(source) = text.get(site.start as usize..site.end as usize)
+                        {
+                            write!(&mut message, " + {}..{} {source:?}", site.start, site.end)
+                                .expect("formatting into AString cannot fail");
+                        }
+                        if let CheckError::Malformed(Malformed::ArrayLength { array, length, .. }) = &err {
+                            self.describe_array_length(*array, *length, body_tys.view(), &mut message);
+                        }
+                        BootstrapError::Typeck(message)
+                    })? {
+                        Outcome::Done(c) => {
+                            if c.diags.is_empty() && !deferred.is_empty() {
+                                return Err(BootstrapError::Typeck(fmt_msg(
+                                    format_args!("unresolved const argument in `{display_name}` at {:?}", deferred[0].range),
+                                    self.alloc,
+                                )));
+                            }
+                            let kept = c.copy_in(self.alloc).map_err(|err| BootstrapError::Typeck(fmt_msg(
+                                format_args!("keeping checked types for `{display_name}`: {err:?}"), self.alloc,
+                            )))?;
+                            break 'settle Some(kept);
+                        }
+                        Outcome::Need(needs) => {
+                            if let Some(arg) = request.take() {
+                                pending = Some(arg);
+                                break 'settle None;
+                            }
+                            let mut progressed = false;
+                            for &q in needs.missing.iter() {
+                                match q {
+                                    Question::FnSig(key) => {
+                                        self.settle_signature(key, ground, layouts, codes)?;
                                         progressed = true;
                                     }
-                                }
-                                Question::Closure(owner, _) | Question::Coroutine(owner, _)
-                                    if owner != item && self.checked_bodies.get(&owner).is_none() =>
-                                {
-                                    self.ensure_body_checked(owner, ground, layouts, codes)?;
-                                    progressed = true;
-                                }
-                                Question::Opaque(op) => {
-                                    if let Some(&(owner, None)) = self.opaque_hidden.get(&op)
-                                        && owner != item
-                                        && self.checked_bodies.get(&owner).is_none()
+                                    Question::Const(c) => {
+                                        if self
+                                            .eval_const_settled(c, List::EMPTY, ground, layouts, codes)
+                                            .is_ok()
+                                        {
+                                            progressed = true;
+                                        }
+                                    }
+                                    Question::Closure(owner, _) | Question::Coroutine(owner, _)
+                                        if owner != item && self.checked_bodies.get(&owner).is_none() =>
                                     {
                                         self.ensure_body_checked(owner, ground, layouts, codes)?;
                                         progressed = true;
                                     }
+                                    Question::Opaque(op) => {
+                                        if let Some(&(owner, None)) = self.opaque_hidden.get(&op)
+                                            && owner != item
+                                            && self.checked_bodies.get(&owner).is_none()
+                                        {
+                                            self.ensure_body_checked(owner, ground, layouts, codes)?;
+                                            progressed = true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
                             }
+                            if !progressed {
+                                return Err(BootstrapError::Typeck(fmt_msg(
+                                    format_args!(
+                                        "typeck of `{display_name}` stopped on {} missing world fact(s) (first: {:?})",
+                                        needs.missing.len(),
+                                        needs.first
+                                    ),
+                                    self.alloc,
+                                )));
+                            }
+                            // Prefetch only reads the question list.
+                            hints.questions.clear();
+                            hints.questions.extend_from_slice(&needs.questions);
                         }
-                        if !progressed {
-                            return Err(BootstrapError::Typeck(fmt_msg(
-                                format_args!(
-                                    "typeck of `{display_name}` stopped on {} missing world fact(s) (first: {:?})",
-                                    needs.missing.len(),
-                                    needs.first
-                                ),
-                                self.alloc,
-                            )));
-                        }
-                        hints = needs;
                     }
                 }
+                return Err(BootstrapError::Typeck(fmt_msg(
+                    format_args!("typeck of `{display_name}` did not settle within {MAX_CHECK_ROUNDS} rounds"),
+                    self.alloc,
+                )));
+            };
+            if let Some(checked) = checked {
+                break (tc_body.copy_in(self.alloc), checked);
             }
-            return Err(BootstrapError::Typeck(fmt_msg(
-                format_args!("typeck of `{display_name}` did not settle within {MAX_CHECK_ROUNDS} rounds"),
-                self.alloc,
-            )));
         };
 
+        conversion_arena.reset();
+        infer_arena.reset();
         if let Some(first) = checked.diags.first() {
             // Expansion nodes share the call's range. Identify the inner expression
             // and decode both types in the checked record's own table.
@@ -4535,7 +4627,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     write!(&mut message, "\n  expression {i} {source:?} {node:?}")
                         .expect("formatting into AString cannot fail");
                     if matches!(node, PNode::Adt(..) | PNode::Ref(..) | PNode::Ptr(..)) {
-                        let mut work = AVec::new_in(self.alloc);
+                        let mut work = AVec::new_in(infer_arena.alloc());
                         work.push(ty);
                         for _ in 0..12 {
                             let Some(current) = work.pop() else { break };
@@ -4572,7 +4664,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
         // A caller can type-check against the bounds alone. Its ground layout
         // also needs each opaque's actual representation from its defining body.
-        let mut reveal = AVec::new_in(self.alloc);
+        let mut reveal = AVec::new_in(infer_arena.alloc());
         for &node in checked.types.view().nodes() {
             if let PNode::Opaque(key, _) = node
                 && let Some(&(definer, None)) = self.opaque_hidden.get(&key)
@@ -4627,7 +4719,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         layouts: &mut Layouts<Alloc<'n>>,
         codes: &mut Codes<Alloc<'n>>,
     ) -> Result<RecordKey, BootstrapError<'n>> {
-        let root_key = ConstStore::key_of(item, args, ground, self.alloc).ok_or_else(|| {
+        let mut step_arena = blaze_own::HeapArena::new();
+        let root_key = ConstStore::key_of(item, args, ground, step_arena.alloc()).ok_or_else(|| {
             BootstrapError::Front(fmt_msg(
                 format_args!("failed to compute const record key for {:032x}", item.0),
                 self.alloc,
@@ -4637,10 +4730,12 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             return Ok(root_key);
         }
 
+        // The dependency stack survives step resets. Only completed records live in self.alloc.
+        let settle_arena = blaze_own::HeapArena::new();
         let mut settle = Settle::new(
             Need { kind: NeedKind::Value, item, args },
             MAX_CONST_DEPTH,
-            self.alloc,
+            settle_arena.alloc(),
         );
 
         for _step in 0..MAX_CONST_STEPS {
@@ -4653,7 +4748,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     settle.done();
                 }
                 NeedKind::Value => {
-                    if let Some(k) = ConstStore::key_of(need.item, need.args, ground, self.alloc)
+                    step_arena.reset();
+                    let scratch = step_arena.alloc();
+                    if let Some(k) = ConstStore::key_of(need.item, need.args, ground, scratch)
                         && self.const_store.records.get(&k).is_some()
                     {
                         settle.done();
@@ -4661,7 +4758,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     }
                     let outcome = {
                         let cw = BootstrapConstWorld {
-                            world: self, alloc: self.alloc, body_root, facts: WorldLayoutFacts::new(self, self.alloc),
+                            world: self, body_root, facts: WorldLayoutFacts::new(self, scratch),
                         };
                         value_of(
                             &cw,
@@ -4771,8 +4868,11 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         }
     }
 
-    fn describe_drop_overlap(&self, error: &BuildError, message: &mut AString<'_>) {
-        if let BuildError::Select(ResolveError::Overlap { trait_, first, second }) = error
+    fn describe_selection_error(&self, error: &BuildError, message: &mut AString<'_>) {
+        if let BuildError::Select(ResolveError::NoImpl { trait_, item }) = error {
+            self.describe_item("trait", *trait_, message);
+            self.describe_item("method", *item, message);
+        } else if let BuildError::Select(ResolveError::Overlap { trait_, first, second }) = error
             && self.lang_item_raw(LangItem::Drop) == Some(*trait_)
             && let Some(header) = self.buckets.impls.get(first)
             && let Shape::Adt(adt) = header.self_shape
@@ -5053,7 +5153,7 @@ impl World for BootstrapWorld<'_, '_> {
     }
 
     fn const_value(&self, _seal: Seal, item: ItemKey) -> Fetch<Option<u64>> {
-        if let Some(&val) = self.const_store.scalar_u64.get(&item) {
+        if let Some(val) = self.eval_const_u64(item) {
             return Ok(Some(val));
         }
         if self.items.get(&item).is_some_and(|i| matches!(i.detail, ItemDetail::Const { .. }))
@@ -5176,18 +5276,20 @@ impl World for BootstrapWorld<'_, '_> {
         args: &[PTy],
         types: PTys<'_>,
     ) -> Fetch<ConstHolds> {
-        let mut scratch = PortableTys::new_in(self.alloc);
-        let mut copied = AVec::with_capacity_in(args.len(), self.alloc);
+        let arena = blaze_own::HeapArena::new();
+        let scratch = arena.alloc();
+        let mut local_tys = PortableTys::new_in(scratch);
+        let mut copied = AVec::with_capacity_in(args.len(), scratch);
         for &arg in args {
-            let Ok(c) = scratch.copy_from(types, arg, None) else {
+            let Ok(c) = local_tys.copy_from(types, arg, None) else {
                 return Ok(ConstHolds::Error);
             };
             copied.push(c);
         }
-        let Ok(list) = scratch.intern_list(&copied) else {
+        let Ok(list) = local_tys.intern_list(&copied) else {
             return Ok(ConstHolds::Error);
         };
-        let Some(key) = ConstStore::key_of(cond, list, &scratch, self.alloc) else {
+        let Some(key) = ConstStore::key_of(cond, list, &local_tys, scratch) else {
             return Ok(ConstHolds::Error);
         };
         match self.const_store.const_bools.get(&key) {
@@ -5210,9 +5312,17 @@ fn local_value_key(owner: ItemKey, local: form::LocalItem) -> ItemKey {
     anon_const_key(owner, 6, local.range.raw().start)
 }
 
-enum PendingRepeat {
+enum PendingConst {
     Item(ItemKey),
-    Expression { key: ItemKey, range: BodyRange, scope: Option<ScopeId> },
+    Expression { key: ItemKey, range: BodyRange, scope: Option<ScopeId>, output: ConstContext },
+}
+
+struct DeferredArg {
+    index: form::ConstIdx,
+    key: ItemKey,
+    range: BodyRange,
+    scope: Option<ScopeId>,
+    slot: Option<u32>,
 }
 
 /// Written-type adapter for `blaze_typeck::zir::to_typeck` over `LowerContext` + `ParamScope`.
@@ -5220,7 +5330,8 @@ struct BodyTypesAdapter<'w, 's, 'n> {
     owner: ItemKey,
     module: ScopeItemKey,
     modules: &'s [ScopeItemKey],
-    pending: Option<PendingRepeat>,
+    pending: Option<PendingConst>,
+    deferred: AVec<'s, DeferredArg>,
     ctx: &'w BootstrapWorld<'w, 'n>,
     scope: &'s mut ParamScope<'n>,
     alloc: Alloc<'n>,
@@ -5261,7 +5372,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         // by a block constant, whose initializer may itself require evaluation.
         let previous_bound = self.scope.pending_bound;
         let arg = self.ty(view, t, tys)?;
-        if matches!(tys.view().node(arg)?, PNode::Error | PNode::ConstValue { .. })
+        if matches!(tys.view().node(arg)?, PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_))
             && let form::TypeRef::Path(path) = view.ty(t)?
             && let Some(scope) = view.path(path)?.scope
             && let Some(key) = self.ctx.block_value(self.owner, scope, Name::of(blaze_scope::task::unraw(name)))
@@ -5269,15 +5380,15 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         {
             // The block item hides a module constant of the same name.
             self.scope.pending_bound = previous_bound;
-            let Some(bits) = self.ctx.eval_const_u64(key) else {
-                self.pending = Some(PendingRepeat::Item(key));
+            let Some(bits) = self.ctx.eval_const_bits(key) else {
+                self.pending = Some(PendingConst::Item(key));
                 return Err(Refused::Form {
                     what: "unevaluated local const argument",
                     range: view.site(view.type_range(t)?)?,
                 });
             };
             let ty = tys.copy_from(self.ctx.tys.view(), self.ctx.fn_sigs[&key].output, None)?;
-            return Ok(ConstTerm::Is(tys.intern(PNode::ConstValue { ty, bits: u128::from(bits) })?));
+            return Ok(ConstTerm::Is(tys.intern(PNode::ConstValue { ty, bits })?));
         }
         Ok(ConstTerm::Is(arg))
     }
@@ -5419,7 +5530,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
             if let Some(v) = self.ctx.eval_const_u64(key) {
                 return Ok(v);
             }
-            self.pending = Some(PendingRepeat::Item(key));
+            self.pending = Some(PendingConst::Item(key));
             return Err(Refused::Form { what: "unevaluated local array length", range: view.site(range)? });
         }
         if let form::Expr::Path(path) = view.expr(len)?
@@ -5432,7 +5543,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
                 return Ok(v);
             }
             if self.ctx.items.get(&key).is_some_and(|info| matches!(info.detail, ItemDetail::Const { .. })) {
-                self.pending = Some(PendingRepeat::Item(key));
+                self.pending = Some(PendingConst::Item(key));
                 return Err(Refused::Form { what: "unevaluated array length", range: view.site(range)? });
             }
         }
@@ -5459,7 +5570,7 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
                 enclosing
             }
         };
-        self.pending = Some(PendingRepeat::Expression { key, range, scope });
+        self.pending = Some(PendingConst::Expression { key, range, scope, output: ConstContext::ArrayLength });
         Err(Refused::Form { what: "unevaluated array repeat expression", range: view.site(range)? })
     }
 
@@ -5470,6 +5581,20 @@ impl Types for BodyTypesAdapter<'_, '_, '_> {
         tys: &mut PortableTys<'_>,
     ) -> Result<PTy, Refused> {
         self.const_arg_in(view, c, None, tys)
+    }
+
+    fn const_arg_slot(&mut self, c: form::ConstIdx, slot: u32) {
+        if let Some(arg) = self.deferred.iter_mut().find(|a| a.index == c && a.slot.is_none()) {
+            arg.slot = Some(slot);
+        }
+    }
+
+    fn copy_arg_slots(&mut self, old: List, new: List) {
+        for arg in self.deferred.iter_mut() {
+            if let Some(slot) = arg.slot && (old.start..old.start + old.len).contains(&slot) {
+                arg.slot = Some(new.start + (slot - old.start));
+            }
+        }
     }
 
     fn const_term_at(
@@ -5503,30 +5628,43 @@ impl BodyTypesAdapter<'_, '_, '_> {
         scope: Option<ScopeId>,
         tys: &mut PortableTys<'_>,
     ) -> Result<PTy, Refused> {
-        let lowered = lower_const_expr_arg(view, c, self.module, self.ctx, self.scope, tys, self.alloc)?;
-        if matches!(tys.view().node(lowered), Ok(PNode::Error)) {
-            // A braced expression can depend on another item. Demand its
-            // checked value exactly as for an array length. The type checker
-            // validates the argument kind and type against the callee.
-            let key = anon_const_key(self.owner, 10, c.0);
-            if let Some(value) = self.ctx.eval_const_u64(key) {
-                return Ok(tys.usize_value(value)?);
-            }
-            self.pending = Some(PendingRepeat::Expression { key, range: view.const_range(c)?, scope });
-            return Err(no_const_arg(view, c));
+        let key = anon_const_key(self.owner, 10, c.0);
+        if let Some(bits) = self.ctx.eval_const_bits(key) {
+            let ty = tys.copy_from(self.ctx.tys.view(), self.ctx.fn_sigs[&key].output, None)?;
+            return Ok(tys.intern(PNode::ConstValue { ty, bits })?);
         }
-        Ok(lowered)
+        // A forwarded parameter or enum variant already carries its identity.
+        // Integer folding here would commit to usize before method selection.
+        let range = view.const_range(c)?;
+        let raw = view.text_at(range)?.trim();
+        let inner = raw.strip_prefix('{').and_then(|s| s.strip_suffix('}')).map_or(raw, str::trim);
+        let name = Name::of(blaze_scope::task::unraw(inner));
+        if scope.and_then(|id| self.ctx.block_value(self.owner, id, name)).is_none() {
+            if let Some(param) = self.scope.lookup(name) && param.is_const {
+                return Ok(tys.intern(PNode::ConstParam(param.index))?);
+            }
+            if let Some(item) = const_path(view, range, inner, self.module, self.ctx, self.alloc)?
+                && let Some((adt, index)) = self.ctx.unit_variant(item)
+            {
+                return Ok(tys.variant_value(adt, index)?);
+            }
+        }
+        self.deferred.push(DeferredArg {
+            index: c, key, range, scope, slot: None,
+        });
+        Ok(tys.intern(PNode::Infer)?)
     }
 }
 
 /// Shared `LayoutFacts` implementation over `BootstrapWorld` (used by both `ConstWorld` and `Adts`).
-struct WorldLayoutFacts<'w, 'n> {
+struct WorldLayoutFacts<'w, 'n, 's> {
     world: &'w BootstrapWorld<'w, 'n>,
-    alloc: Alloc<'n>,
+    // Ground IDs and pending coroutine requests outlive the work used to resolve them.
+    scratch: Alloc<'s>,
     pending: core::cell::Cell<Option<coroutines::Request<'n>>>,
 }
 
-impl LayoutFacts for WorldLayoutFacts<'_, '_> {
+impl LayoutFacts for WorldLayoutFacts<'_, '_, '_> {
     fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_build::CoroutineFacts<'_>> {
         let entry = self.world.checked_bodies.get(&owner)?;
         let row = entry.coroutines.get(&ordinal)?;
@@ -5560,26 +5698,26 @@ impl LayoutFacts for WorldLayoutFacts<'_, '_> {
             let params = ground.intern_list(args).map_err(|_| BuildError::Malformed {
                 what: "cannot intern trait method arguments for opaque return",
             })?;
-            let target = resolve_instance(self.world, owner, params, ground, self.alloc)
+            let target = resolve_method(self.world, owner, params, ground, self.scratch)
                 .map_err(BuildError::Select)?;
             if target.item != owner {
                 let decl = self.world.fn_sig_view(owner).ok_or(BuildError::MissingRecord { item: owner })?;
                 let method = self.world.fn_sig_view(target.item)
                     .ok_or(BuildError::MissingRecord { item: target.item })?;
                 let place = blaze_build::instance::rpitit_place(
-                    decl.types, decl.output, method.types, method.output, opaque, self.alloc,
+                    decl.types, decl.output, method.types, method.output, opaque, self.scratch,
                 ).map_err(|what| BuildError::UnsupportedSig { what })?;
-                let mut impl_args = AVec::new_in(self.alloc);
+                let mut impl_args = AVec::new_in(self.scratch);
                 impl_args.extend_from_slice(ground.view().list(target.args).map_err(|_| BuildError::Malformed {
                     what: "impl arguments outside the ground type table",
                 })?);
-                return blaze_build::instance::ground(method.types, place, &impl_args, ground, self.alloc, self);
+                return blaze_build::instance::ground(method.types, place, &impl_args, ground, self.scratch, self);
             }
         }
         let entry = self.world.checked_bodies.get(&owner)
             .ok_or(BuildError::OpaqueOwnerUnchecked { opaque, owner })?;
         let ty = hidden.ok_or(BuildError::UnsupportedSig { what: "opaque return with no inferred hidden type" })?;
-        blaze_build::instance::ground(entry.checked.types.view(), ty, args, ground, self.alloc, self)
+        blaze_build::instance::ground(entry.checked.types.view(), ty, args, ground, self.scratch, self)
     }
 
     fn adt(&self, key: ItemKey) -> Option<Adt<'_>> {
@@ -5619,7 +5757,7 @@ impl LayoutFacts for WorldLayoutFacts<'_, '_> {
         args: &[PTy],
         ground: &mut PortableTys<'_>,
     ) -> Result<NormStep, BuildError> {
-        match normalize_projection(self.world, trait_, name, args, ground, self.alloc) {
+        match normalize_projection(self.world, trait_, name, args, ground, self.scratch) {
             Ok(Some(ty)) => Ok(NormStep::Reduced(ty)),
             Ok(None) | Err(_) => Err(BuildError::Projection { trait_, name }),
         }
@@ -5651,14 +5789,13 @@ fn const_block_item(owner: ItemKey, block: ExprId) -> ItemKey {
 }
 
 /// Offline `blaze-consteval::ConstWorld` adapter over `BootstrapWorld`.
-struct BootstrapConstWorld<'w, 'n> {
+struct BootstrapConstWorld<'w, 'n, 's> {
     world: &'w BootstrapWorld<'w, 'n>,
-    alloc: Alloc<'n>,
     body_root: Option<BodyConstRoot>,
-    facts: WorldLayoutFacts<'w, 'n>,
+    facts: WorldLayoutFacts<'w, 'n, 's>,
 }
 
-impl LayoutFacts for BootstrapConstWorld<'_, '_> {
+impl LayoutFacts for BootstrapConstWorld<'_, '_, '_> {
     fn coroutine(&self, owner: ItemKey, ordinal: u32) -> Option<blaze_build::CoroutineFacts<'_>> {
         self.facts.coroutine(owner, ordinal)
     }
@@ -5716,10 +5853,7 @@ impl LayoutFacts for BootstrapConstWorld<'_, '_> {
         args: &[PTy],
         ground: &mut PortableTys<'_>,
     ) -> Result<NormStep, BuildError> {
-        match normalize_projection(self.world, trait_, name, args, ground, self.alloc) {
-            Ok(Some(ty)) => Ok(NormStep::Reduced(ty)),
-            Ok(None) | Err(_) => Err(BuildError::Projection { trait_, name }),
-        }
+        self.facts.normalize(trait_, name, args, ground)
     }
 
     fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<BuildClosureFacts<'_>> {
@@ -5732,51 +5866,51 @@ impl LayoutFacts for BootstrapConstWorld<'_, '_> {
 
 // Both CTFE and the builder use blaze-build's type printer. Supply only the declaration
 // spellings that cannot be recovered from the hashes in the checked type table.
-impl blaze_build::type_name::TypeNames for BootstrapWorld<'_, '_> {
+impl blaze_build::type_name::TypeNames for WorldLayoutFacts<'_, '_, '_> {
     fn item_path(&self, item: ItemKey, out: &mut dyn FnMut(&str)) -> bool {
-        let mut path = AString::new_in(self.alloc);
-        let mut suffix = AVec::new_in(self.alloc);
+        let mut path = AString::new_in(self.scratch);
+        let mut suffix = AVec::new_in(self.scratch);
         let mut at = item;
-        for _ in 0..=self.items.len() {
-            if let Some(&(adt, index, _)) = self.variant_parents.get(&at) {
-                let Some(info) = self.items.get(&adt) else { return false };
-                let Some(v) = self.names.variants(info.scope_key).and_then(|vs| vs.get(index as usize)) else {
+        for _ in 0..=self.world.items.len() {
+            if let Some(&(adt, index, _)) = self.world.variant_parents.get(&at) {
+                let Some(info) = self.world.items.get(&adt) else { return false };
+                let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(index as usize)) else {
                     return false;
                 };
                 suffix.push(blaze_scope::task::unraw(v.name));
                 at = adt;
                 continue;
             }
-            let Some(&info) = self.items.get(&at) else { return false };
-            if let Some(header) = self.buckets.impls.get(&at) {
-                let Ok((zir, _)) = self.signature(info) else { return false };
+            let Some(&info) = self.world.items.get(&at) else { return false };
+            if let Some(header) = self.world.buckets.impls.get(&at) {
+                let Ok((zir, _)) = self.world.signature(info) else { return false };
                 let view = zir.view();
                 let Some(id) = view.head_opt(head::SELF_TY) else { return false };
                 let Ok(range) = view.type_range(TypeId(id)) else { return false };
                 let Ok(written) = view.text_at(range) else { return false };
-                let adt = match self.tys.view().node(header.self_ty) {
+                let adt = match self.world.tys.view().node(header.self_ty) {
                     Ok(PNode::Adt(key, _)) => Some(key),
                     _ => None,
                 };
                 let bracketed = header.trait_.is_some() || adt.is_none();
                 if bracketed { path.push_str("<"); }
                 if let Some(key) = adt {
-                    if !self.declared_path(key, &mut path) { return false; }
+                    if !self.world.declared_path(key, &mut path) { return false; }
                     if let Some(start) = written.find('<') { path.push_str(&written[start..]); }
                 } else {
                     path.push_str(written);
                 }
                 if let Some(trait_) = header.trait_ {
                     path.push_str(" as ");
-                    if !self.declared_path(trait_, &mut path) { return false; }
+                    if !self.world.declared_path(trait_, &mut path) { return false; }
                 }
                 if bracketed { path.push_str(">"); }
-            } else if let Some(owner) = info.container.or_else(|| self.enclosing_blocks.get(&at).map(|e| e.0)) {
+            } else if let Some(owner) = info.container.or_else(|| self.world.enclosing_blocks.get(&at).map(|e| e.0)) {
                 let Some(name) = info.name else { return false };
                 suffix.push(blaze_scope::task::unraw(name));
                 at = owner;
                 continue;
-            } else if !self.declared_path(at, &mut path) {
+            } else if !self.world.declared_path(at, &mut path) {
                 return false;
             }
             while let Some(name) = suffix.pop() {
@@ -5791,16 +5925,16 @@ impl blaze_build::type_name::TypeNames for BootstrapWorld<'_, '_> {
     }
 
     fn assoc_type_name(&self, trait_: ItemKey, name: Name, out: &mut dyn FnMut(&str)) -> bool {
-        let Some(member) = self.buckets.assoc_items.get(&(trait_, name)) else { return false };
+        let Some(member) = self.world.buckets.assoc_items.get(&(trait_, name)) else { return false };
         if !matches!(member.kind, AssocKind::Type) { return false; }
-        let Some(text) = self.items.get(&member.item).and_then(|i| i.name) else { return false };
+        let Some(text) = self.world.items.get(&member.item).and_then(|i| i.name) else { return false };
         out(blaze_scope::task::unraw(text));
         true
     }
 
     fn variant_name(&self, adt: ItemKey, variant: u32, out: &mut dyn FnMut(&str)) -> bool {
-        let Some(info) = self.items.get(&adt) else { return false };
-        let Some(v) = self.names.variants(info.scope_key).and_then(|vs| vs.get(variant as usize)) else {
+        let Some(info) = self.world.items.get(&adt) else { return false };
+        let Some(v) = self.world.names.variants(info.scope_key).and_then(|vs| vs.get(variant as usize)) else {
             return false;
         };
         out(blaze_scope::task::unraw(v.name));
@@ -5808,8 +5942,8 @@ impl blaze_build::type_name::TypeNames for BootstrapWorld<'_, '_> {
     }
 
     fn field_name(&self, adt: ItemKey, variant: u32, field: u32, out: &mut dyn FnMut(&str)) -> bool {
-        let Some(&info) = self.items.get(&adt) else { return false };
-        let Ok((zir, _)) = self.signature(info) else { return false };
+        let Some(&info) = self.world.items.get(&adt) else { return false };
+        let Ok((zir, _)) = self.world.signature(info) else { return false };
         let view = zir.view();
         let Ok(rows) = view.rows(view.list(head::FIELDS)) else { return false };
         let fields = match info.detail {
@@ -5847,15 +5981,20 @@ impl BootstrapWorld<'_, '_> {
     }
 }
 
-impl ConstWorld for BootstrapConstWorld<'_, '_> {
+impl ConstWorld for BootstrapConstWorld<'_, '_, '_> {
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
-        Some(self.world)
+        Some(&self.facts)
     }
 
     fn body(&self, item: ItemKey) -> Fetch<Option<Typed<'_>>> {
         let body_root = self.body_root.filter(|p| p.item == item);
         let owner = body_root.map_or(item, |p| p.owner);
         let Some(entry) = self.world.checked_bodies.get(&owner) else {
+            // A foreign address can be relocated, but its value is never
+            // available to consteval. Missing would request a body check.
+            if self.world.items.get(&owner).is_some_and(|info| info.foreign_abi.is_some()) {
+                return Ok(None);
+            }
             return Err(Missing);
         };
         let mut typed = Typed::new(
@@ -5913,7 +6052,7 @@ impl ConstWorld for BootstrapConstWorld<'_, '_> {
         if let Some(parent) = self.world.buckets.assoc_parents.get(&item)
             && self.world.buckets.traits.get(&parent.container).is_some()
         {
-            return match resolve_instance(self.world, item, args, ground, scratch) {
+            return match resolve_method(self.world, item, args, ground, scratch) {
                 Ok(resolved) => Some((resolved.item, resolved.args)),
                 Err(_) => None,
             };
@@ -5942,7 +6081,7 @@ impl ConstWorld for BootstrapConstWorld<'_, '_> {
         ty: PTy,
         ground: &mut PortableTys<'_>,
     ) -> Option<Result<Option<ItemKey>, BuildError>> {
-        Some(resolve_drop_impl(self.world, ty, ground, self.alloc))
+        Some(resolve_drop_impl(self.world, ty, ground, self.facts.scratch))
     }
 
     fn implements_trait(
@@ -5952,12 +6091,12 @@ impl ConstWorld for BootstrapConstWorld<'_, '_> {
         args: List,
         ground: &mut PortableTys<'_>,
     ) -> Option<Result<bool, BuildError>> {
-        let mut all = AVec::new_in(self.alloc);
+        let mut all = AVec::new_in(self.facts.scratch);
         all.push(concrete);
         if let Ok(rest) = ground.view().list(args) {
             all.extend_from_slice(rest);
         }
-        match holds(self.world, trait_, &all, ground, self.alloc) {
+        match holds(self.world, trait_, &all, ground, self.facts.scratch) {
             Ok(b) => Some(Ok(b)),
             Err(_) => Some(Ok(false)),
         }
@@ -6005,38 +6144,38 @@ fn resolve_drop_impl(
 }
 
 /// `LayoutFacts` + `Adts` adapter for `blaze_build::build` / `build_closure` / shims.
-struct BodyBuildAdts<'w, 'n, 'b, 'z> {
+struct BodyBuildAdts<'w, 'n, 'b, 'z, 's> {
     world: &'w BootstrapWorld<'w, 'n>,
-    facts: WorldLayoutFacts<'w, 'n>,
+    facts: WorldLayoutFacts<'w, 'n, 's>,
     owner: ItemKey,
     zir: Option<&'b ZirBodyView<'z>>,
     /// Pre-evaluated generic const records keyed by `(const_item, ground_args_slice)`.
-    pre_eval_consts: &'w Map<(ItemKey, AVec<'n, PTy>), RecordKey, FixedState, Alloc<'n>>,
-    alloc: Alloc<'n>,
+    pre_eval_consts: &'w Map<(ItemKey, AVec<'s, PTy>), RecordKey, FixedState, Alloc<'s>>,
+    scratch_bump: Bump<'s>,
 }
 
-impl BodyBuildAdts<'_, '_, '_, '_> {
+impl BodyBuildAdts<'_, '_, '_, '_, '_> {
     fn tracked_site(&self, item: ItemKey, site: Option<u32>) -> Result<CallerSite<'_>, SiteGap> {
         let (file, _, fixed) = source_anchor(self.world.names, &self.world.locations, &self.world.items, item)?;
         let info = self.world.items.get(&item).ok_or(SiteGap::NoRow { item })?;
         let path = self.world.sources.crate_env(info.krate)
-            .and_then(|env| env.shown_file(file.shown, self.alloc))
+            .and_then(|env| env.shown_file(file.shown, self.facts.scratch))
             .ok_or(SiteGap::NoAnchor { item })?;
         let offset = if fixed {
             0
         } else if let Some(offset) = site {
             offset
         } else {
-            signature_start(info.text, self.world.names.edition(info.krate), self.alloc)
+            signature_start(info.text, self.world.names.edition(info.krate), self.facts.scratch)
                 .ok_or(SiteGap::PastAttributes { item })?
         };
-        Ok(CallerSite { file: self.world.bump.alloc_str(path.as_str()), item, offset })
+        Ok(CallerSite { file: self.scratch_bump.alloc_str(path.as_str()), item, offset })
     }
 }
 
-impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
+impl Adts for BodyBuildAdts<'_, '_, '_, '_, '_> {
     fn type_names(&self) -> Option<&dyn blaze_build::type_name::TypeNames> {
-        Some(self.world)
+        Some(&self.facts)
     }
 
     fn object_trait(&self, key: ItemKey) -> Option<blaze_build::vtable::ObjectTrait<'_>> {
@@ -6076,18 +6215,18 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
         let zir = self.zir.filter(|_| owner == self.owner)?;
         let range = zir.expr_range(expr).ok()?;
         let raw = zir.text_at(range).ok()?;
-        literals::bytes(raw, self.world.bump)
+        literals::bytes(raw, self.scratch_bump)
     }
 
     fn str_pat(&self, owner: ItemKey, pat: PatId) -> Option<&[u8]> {
         let zir = self.zir.filter(|_| owner == self.owner)?;
         let raw = zir.text_at(zir.pat_range(pat).ok()?).ok()?;
-        literals::bytes(raw, self.world.bump)
+        literals::bytes(raw, self.scratch_bump)
     }
 
     fn format_template(&self, owner: ItemKey, expr: ExprId) -> Option<&[blaze_build::FmtPiece<'_>]> {
         let zir = self.zir.filter(|_| owner == self.owner)?;
-        literals::template(zir, expr, self.world.bump)
+        literals::template(zir, expr, self.scratch_bump)
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
@@ -6237,7 +6376,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
 
     fn const_record(&self, item: ItemKey, args: &[PTy]) -> Option<&dyn DataRead> {
         if args.is_empty() {
-            let ikey = instance_key(code_id_of(item), List::EMPTY, PTys::EMPTY, self.alloc).ok()?;
+            let ikey = instance_key(code_id_of(item), List::EMPTY, PTys::EMPTY, self.facts.scratch).ok()?;
             let rkey = RecordKey::of(ikey);
             return self
                 .world
@@ -6246,7 +6385,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
                 .get(&rkey)
                 .map(|r| &r.data as &dyn DataRead);
         }
-        let mut key_vec = AVec::with_capacity_in(args.len(), self.alloc);
+        let mut key_vec = AVec::with_capacity_in(args.len(), self.facts.scratch);
         key_vec.extend_from_slice(args);
         let rkey = self.pre_eval_consts.get(&(item, key_vec))?;
         self.world
@@ -6287,7 +6426,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
         ty: PTy,
         ground: &mut PortableTys<'_>,
     ) -> Result<Option<ItemKey>, BuildError> {
-        resolve_drop_impl(self.world, ty, ground, self.alloc)
+        resolve_drop_impl(self.world, ty, ground, self.facts.scratch)
     }
 
     fn track_caller(
@@ -6295,7 +6434,7 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
         instance: Instance,
         ground: &mut PortableTys<'_>,
     ) -> Result<Option<bool>, BuildError> {
-        let target = resolve_callee(self.world, instance, ground, self.alloc)?;
+        let target = resolve_callee(self.world, instance, ground, self.facts.scratch)?;
         Ok(self.item_track_caller(target.item))
     }
 
@@ -6328,18 +6467,19 @@ impl Adts for BodyBuildAdts<'_, '_, '_, '_> {
 
 /// Pre-evaluates all constants referenced by `owner`'s checked body at ground `inst_args` so
 /// `Adts::const_record` can answer without borrowing `ground_tys` during `blaze_build::build`.
-fn pre_evaluate_body_consts<'n>(
+fn pre_evaluate_body_consts<'n, 's>(
     world: &mut BootstrapWorld<'_, 'n>,
     owner: ItemKey,
     inst_args: &[PTy],
     ground: &mut PortableTys<'n>,
     layouts: &mut Layouts<Alloc<'n>>,
     codes: &mut Codes<Alloc<'n>>,
-    pre_eval: &mut Map<(ItemKey, AVec<'n, PTy>), RecordKey, FixedState, Alloc<'n>>,
+    pre_eval: &mut Map<(ItemKey, AVec<'s, PTy>), RecordKey, FixedState, Alloc<'s>>,
     alloc: Alloc<'n>,
+    scratch: Alloc<'s>,
 ) -> Result<(), BootstrapError<'n>> {
-    let mut todo: AVec<'n, (ItemKey, AVec<'n, PTy>)> = AVec::new_in(alloc);
-    let mut roots = AVec::new_in(alloc);
+    let mut todo: AVec<'s, (ItemKey, AVec<'s, PTy>)> = AVec::new_in(scratch);
+    let mut roots = AVec::new_in(scratch);
     if let Some(entry) = world.checked_bodies.get(&owner) {
         for (i, expr) in entry.tc_body.exprs.iter().enumerate() {
             if matches!(expr, blaze_typeck::Expr::ConstBlock { .. }) {
@@ -6366,7 +6506,7 @@ fn pre_evaluate_body_consts<'n>(
             roots.push(BodyConstRoot { item: promoted_item(owner, borrow), owner, root, skip_adjusts });
         }
         // Constants in patterns (including range endpoints) may never appear as expressions.
-        let mut paths: AVec<'n, (ItemKey, Option<List>)> = AVec::new_in(alloc);
+        let mut paths: AVec<'s, (ItemKey, Option<List>)> = AVec::new_in(scratch);
         let checked = &entry.checked;
         for (i, &def) in checked.expr_defs.column::<1>().iter().enumerate() {
             if let Def::Const(item) = def {
@@ -6394,14 +6534,14 @@ fn pre_evaluate_body_consts<'n>(
             paths.push((item, Some(args)));
         }
         for (c_item, raw_args) in paths {
-            let mut grounded_args = AVec::new_in(alloc);
+            let mut grounded_args = AVec::new_in(scratch);
             if let Some(raw_list) = raw_args {
                 let raw_slice = checked_tys.list(raw_list).map_err(|err| BootstrapError::Build(
                     fmt_msg(format_args!("constant arguments of {c_item:?}: {err:?}"), alloc),
                 ))?;
                 for &p in raw_slice {
-                    let facts = WorldLayoutFacts::new(world, alloc);
-                    let g = blaze_build::ground_own(checked_tys, p, inst_args, &body, ground, alloc, &facts).map_err(|err|
+                    let facts = WorldLayoutFacts::new(world, scratch);
+                    let g = blaze_build::ground_own(checked_tys, p, inst_args, &body, ground, scratch, &facts).map_err(|err|
                         BootstrapError::Build(fmt_msg(
                             format_args!("grounding argument {p:?} of {c_item:?}: {err:?}"), alloc,
                         )))?;
@@ -6421,7 +6561,7 @@ fn pre_evaluate_body_consts<'n>(
             if let Some(parent) = world.buckets.assoc_parents.get(&c_item)
                 && world.buckets.traits.get(&parent.container).is_some()
             {
-                let resolved = resolve_instance(world, c_item, args_list, ground, alloc)
+                let resolved = resolve_instance(world, c_item, args_list, ground, scratch)
                     .map_err(|err| BootstrapError::Build(fmt_msg(
                         format_args!("resolving associated constant {c_item:?}: {err:?}"), alloc,
                     )))?;
@@ -6441,7 +6581,7 @@ fn pre_evaluate_body_consts<'n>(
         for p in roots {
             let key = world.eval_root_settled(p.item, args, Some(p), ground, layouts, codes)?;
             if !inst_args.is_empty() {
-                let mut owned = AVec::with_capacity_in(inst_args.len(), alloc);
+                let mut owned = AVec::with_capacity_in(inst_args.len(), scratch);
                 owned.extend_from_slice(inst_args);
                 pre_eval.insert((p.item, owned), key);
             }
@@ -6647,7 +6787,7 @@ fn recursion_limit_counts_ancestors_not_siblings() {
     }
 }
 
-const REACH_PROGRESS_INTERVAL: usize = 65_536;
+const REACH_PROGRESS_INTERVAL: usize = 16_384;
 
 /// Sample the queue only on large walks. Counts include pending instances so
 /// a growing family is visible even before its bodies reach the cursor.
@@ -6655,6 +6795,7 @@ fn report_reachability<'a>(
     world: &BootstrapWorld<'_, '_>,
     queue: &[(InstanceKey, Instance)],
     processed: usize,
+    persistent: &blaze_own::HeapArena,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
 ) -> Result<(), BootstrapError<'a>> {
     let arena = blaze_own::HeapArena::new();
@@ -6669,8 +6810,9 @@ fn report_reachability<'a>(
         }
     }
     let mut line = fmt_msg(format_args!(
-        "blaze-bootstrap: {processed}/{} reachable instances, {} items, {} checked bodies, top",
+        "blaze-bootstrap: {processed}/{} reachable instances, {} items, {} checked bodies, bump_used_mb={} bump_held_mb={}, top",
         queue.len(), counts.len(), world.checked_bodies.len(),
+        persistent.used() >> 20, persistent.held() >> 20,
     ), alloc);
     for _ in 0..5 {
         let mut best = None;
@@ -6690,17 +6832,255 @@ fn report_reachability<'a>(
     progress(line.as_str())
 }
 
+/// Zero-based half-open lines. A deletion after line n is the empty interval
+/// (n, n), which intersects a function only strictly inside its boundaries.
+struct ChangedFile<'a> {
+    starts: AVec<'a, usize>,
+    edits: AVec<'a, (usize, usize)>,
+    bodies: AVec<'a, (usize, usize)>,
+    interiors: AVec<'a, (usize, usize)>,
+}
+
+impl<'a> ChangedFile<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            starts: AVec::new_in(alloc),
+            edits: AVec::new_in(alloc),
+            bodies: AVec::new_in(alloc),
+            interiors: AVec::new_in(alloc),
+        }
+    }
+
+    fn index(&mut self, text: &str) {
+        self.starts.push(0);
+        for (i, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                self.starts.push(i + 1);
+            }
+        }
+        // Prefix maxima allow overlapping and out-of-order hunks. A body
+        // intersects iff an edit starting before its end extends past its start.
+        self.edits.sort_unstable();
+        let mut end = 0usize;
+        for edit in self.edits.iter_mut() {
+            end = end.max(edit.1);
+            edit.1 = end;
+        }
+    }
+
+    fn intersects(&mut self, offset: usize, len: usize) -> bool {
+        let first = self.starts.partition_point(|&at| at <= offset) - 1;
+        let past = self.starts.partition_point(|&at| at < offset + len);
+        let after = self.edits.partition_point(|edit| edit.0 < past);
+        if after == 0 || self.edits[after - 1].1 <= first {
+            return false;
+        }
+        self.bodies.push((first, past));
+        if first + 1 < past {
+            self.interiors.push((first + 1, past));
+        }
+        true
+    }
+}
+
+/// Merge coverage so adjacent functions cover a multi-line hunk, while the
+/// gap between them still cannot vouch for a deleted function.
+fn merge_coverage(ranges: &mut AVec<'_, (usize, usize)>) {
+    ranges.sort_unstable();
+    let mut used = 0usize;
+    for i in 0..ranges.len() {
+        let (start, end) = ranges[i];
+        if used != 0 && ranges[used - 1].1 >= start {
+            ranges[used - 1].1 = ranges[used - 1].1.max(end);
+        } else {
+            ranges[used] = (start, end);
+            used += 1;
+        }
+    }
+    ranges.truncate(used);
+}
+
+fn changed_keys<'a>(
+    world: &BootstrapWorld<'_, 'a>,
+    selectors: &[CheckItem<'_>],
+    keys: &mut AVec<'a, ItemKey>,
+    progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
+) -> Result<usize, BootstrapError<'a>> {
+    let alloc = world.alloc;
+    let mut paths: Map<&str, usize, FixedState, Alloc<'a>> =
+        Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(selectors.len()) });
+    let mut files: AVec<'a, ChangedFile<'a>> = AVec::new_in(alloc);
+    for selector in selectors {
+        let CheckItem::Span { path, start, count } = selector else {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("cannot mix --check-item and --check-changes"), alloc)));
+        };
+        let path = path.as_str();
+        let index = match paths.get(path) {
+            Some(&index) => index,
+            None => {
+                let index = files.len();
+                paths.insert(path, index);
+                files.push(ChangedFile::new(alloc));
+                index
+            }
+        };
+        let first = if *count == 0 { *start as usize } else { *start as usize - 1 };
+        files[index].edits.push((first, first + *count as usize));
+    }
+    let mut active: AVec<'a, bool> = AVec::new_in(alloc);
+    for krate in world.names.crates() {
+        let mut changed = false;
+        for source in krate.files.iter() {
+            let Some(path) = source.path.strip_prefix("/workspace/") else { continue };
+            let Some(&index) = paths.get(path) else { continue };
+            changed = true;
+            if files[index].starts.is_empty() {
+                files[index].index(source.text);
+            }
+        }
+        active.push(changed);
+    }
+    for (&key, info) in world.items.iter() {
+        if !active[info.krate] || !world.is_checkable_function(key) {
+            continue;
+        }
+        // Expansion anchors name an invocation, not the generated body's text.
+        let Ok((file, offset, false)) = source_anchor(world.names, &world.locations, &world.items, key) else {
+            continue;
+        };
+        let Some(path) = file.path.strip_prefix("/workspace/") else { continue };
+        let Some(&index) = paths.get(path) else { continue };
+        if files[index].intersects(offset as usize, info.text.len()) {
+            keys.push(key);
+        }
+    }
+    // Each key is visited once, regardless of the number of intersecting hunks.
+    keys.sort_unstable();
+    for file in files.iter_mut() {
+        merge_coverage(&mut file.bodies);
+        merge_coverage(&mut file.interiors);
+    }
+    let mut gaps = 0usize;
+    for selector in selectors {
+        let CheckItem::Span { path, start, count } = selector else { continue };
+        let path = path.as_str();
+        let index = *paths.get(path).expect("indexed all manifest paths");
+        let file = &files[index];
+        let (ranges, first, end) = if *count == 0 {
+            (file.interiors.as_slice(), *start as usize, *start as usize + 1)
+        } else {
+            let first = *start as usize - 1;
+            (file.bodies.as_slice(), first, first + *count as usize)
+        };
+        let mut cursor = first;
+        let mut i = ranges.partition_point(|range| range.1 <= cursor);
+        while cursor < end {
+            let next = if i < ranges.len() { end.min(ranges[i].0) } else { end };
+            if cursor < next {
+                let line = if *count == 0 {
+                    fmt_msg(format_args!("blaze-bootstrap: uncovered {path}: deletion after line {start}\n"), alloc)
+                } else {
+                    fmt_msg(format_args!("blaze-bootstrap: uncovered {path}: lines {}..={next}\n", cursor + 1), alloc)
+                };
+                progress(line.as_str())?;
+                gaps += 1;
+            }
+            if next == end { break; }
+            cursor = ranges[i].1;
+            i += 1;
+        }
+    }
+    Ok(gaps)
+}
+
+#[cfg(test)]
+#[test]
+fn changed_lines_keep_deletions_inside_a_single_body() {
+    let arena = blaze_own::HeapArena::new();
+    let mut file = ChangedFile::new(arena.alloc());
+    file.edits.push((2, 2));
+    file.edits.push((0, 0));
+    file.index("a\nb\nc\nd\n");
+    assert!(!file.intersects(0, 3));
+    assert!(!file.intersects(4, 3));
+    assert!(file.intersects(2, 3));
+    let mut file = ChangedFile::new(arena.alloc());
+    file.edits.push((2, 3));
+    file.edits.push((0, 4));
+    file.index("a\nb\nc\nd\n");
+    assert!(file.intersects(6, 1));
+    assert!(file.intersects(0, 5));
+    merge_coverage(&mut file.bodies);
+    merge_coverage(&mut file.interiors);
+    assert_eq!(file.bodies.as_slice(), &[(0, 4)]);
+    assert_eq!(file.interiors.as_slice(), &[(1, 3)]);
+}
+
+/// Names are conveniences for probes. A key selects exactly one entry, even for
+/// associated functions with the same name in different impls.
+fn check_item_key<'a>(
+    world: &BootstrapWorld<'_, 'a>,
+    selector: &CheckItem<'_>,
+) -> Result<ItemKey, BootstrapError<'a>> {
+    let alloc = world.alloc;
+    let key = match selector {
+        CheckItem::Key(key) => *key,
+        CheckItem::Span { .. } => return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("cannot mix --check-item and --check-changes"), alloc,
+        ))),
+        CheckItem::Named { krate, name } => {
+            let (krate, name) = (krate.as_str(), name.as_str());
+            let mut matches = AVec::new_in(alloc);
+            for (&key, info) in world.items.iter() {
+                if info.name == Some(name) && world.is_checkable_function(key)
+                    && world.names.krate(info.krate).name == krate
+                {
+                    matches.push(key);
+                }
+            }
+            if matches.is_empty() {
+                return Err(BootstrapError::Cli(fmt_msg(
+                    format_args!("--check-item: no function `{krate}::{name}` with a body in this build"), alloc,
+                )));
+            }
+            if matches.len() > 1 {
+                matches.sort_unstable();
+                let mut message = fmt_msg(format_args!("--check-item: ambiguous function `{krate}::{name}`"), alloc);
+                for key in matches {
+                    write!(&mut message, "\n  --check-item {:032x}", key.0)
+                        .expect("formatting into AString cannot fail");
+                }
+                return Err(BootstrapError::Cli(message));
+            }
+            matches[0]
+        }
+    };
+    if !world.items.contains_key(&key) {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--check-item: unknown key {:032x}", key.0), alloc,
+        )));
+    }
+    if !world.is_checkable_function(key) {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--check-item: {:032x} is not a function with a body", key.0), alloc,
+        )));
+    }
+    Ok(key)
+}
+
 /// Compiles every function instance and static reachable from `bin_krate`'s `main` through
 /// ZIR -> typeck (`blaze-solve`) -> consteval (`blaze-consteval`) -> AIR -> verified LIR
-/// (`blaze-build`).
+/// (`blaze-build`). A successful body-only probe returns `None` before the instance walk.
 pub fn compile_reachable<'a>(
     names: &'a Names<'a>,
     crates: &'a UnitCrates<'a>,
     sources: &dyn SourceTexts<'a>,
     bin_krate: usize,
-    bump: Bump<'a>,
+    persistent: &'a blaze_own::HeapArena,
+    check_items: Option<&[CheckItem<'_>]>,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
-) -> Result<CompiledProgram<'a>, BootstrapError<'a>> {
+) -> Result<Option<CompiledProgram<'a>>, BootstrapError<'a>> {
+    let bump = persistent.bump();
     let alloc = bump.alloc();
     let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, bump)?;
     let (main_item, entry_kind) = world.find_main(bin_krate)?;
@@ -6737,6 +7117,35 @@ pub fn compile_reachable<'a>(
             .ok();
     }
 
+    if let Some(selectors) = check_items {
+        // Checking a body registers local items. Resolve all names against the initial index.
+        let mut keys: AVec<'a, ItemKey> = AVec::with_capacity_in(selectors.len(), alloc);
+        let gaps = if matches!(selectors.first(), Some(CheckItem::Span { .. })) {
+            changed_keys(&world, selectors, &mut keys, progress)?
+        } else {
+            for selector in selectors {
+                keys.push(check_item_key(&world, selector)?);
+            }
+            0
+        };
+        let matched = keys.len();
+        for key in keys {
+            world.ensure_body_checked(key, &mut ground_tys, &mut layouts, &mut codes)?;
+            let info = &world.items[&key];
+            let line = fmt_msg(format_args!(
+                "blaze-bootstrap: type-checked {}::{} [{:032x}] (body only, no executable)\n",
+                names.krate(info.krate).name, info.name.unwrap_or("<anonymous>"), key.0,
+            ), alloc);
+            progress(line.as_str())?;
+        }
+        if gaps != 0 {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!(
+                "--check-changes incomplete: {matched} function bodies checked, {gaps} uncovered ranges",
+            ), alloc)));
+        }
+        return Ok(None);
+    }
+
     let empty_args = ground_tys.intern_list(&[]).map_err(|e| {
         BootstrapError::Build(fmt_msg(format_args!("intern empty args: {e:?}"), alloc))
     })?;
@@ -6751,14 +7160,13 @@ pub fn compile_reachable<'a>(
     let mut statics = AVec::new_in(alloc);
     let mut tables = Tables::new(alloc);
     let mut static_records = AVec::new_in(alloc);
-    let mut static_cursor = 0usize;
     let mut built_cursor = 0usize;
     let mut extern_c_fns = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
-    let mut extern_c_statics = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     let mut instance_symbols = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
-    let mut static_symbols = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
-    let mut referenced_statics = AVec::new_in(alloc);
-    let mut seen_statics = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
+    let mut seen_statics = ReachedStatics {
+        names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+        definitions: AVec::new_in(alloc),
+    };
 
     let drop_in_place_fn = world.langs_by_name.get("drop_in_place").copied();
     let clone_fn = world
@@ -6774,57 +7182,35 @@ pub fn compile_reachable<'a>(
     let mut cursor = 0usize;
     loop {
         scratch_arena.reset();
-        let scratch = scratch_arena.alloc();
+        let scratch_bump = scratch_arena.bump();
+        let scratch = scratch_bump.alloc();
         // A method reached through a table may itself construct another object.
         // Walk each body and each static exactly once, including addresses in data.
         while built_cursor < functions.len() {
             for &table in functions[built_cursor].built.vtables.iter() {
-                tables.reach(table, &world, &mut ground_tys, alloc)?;
+                tables.reach(table, &world, &mut ground_tys, alloc, scratch)?;
             }
             built_cursor += 1;
         }
         if let Some(table) = tables.pending.pop() {
             let data = tables.materialize(table, &world, &mut ground_tys, &mut layouts,
-                &mut seen, &mut instance_symbols, &mut queue, alloc)?;
+                &mut seen, &mut instance_symbols, &mut queue, alloc, scratch)?;
             statics.push(data);
             continue;
         }
-        if cursor == queue.len() && static_cursor < referenced_statics.len() {
-            let item = referenced_statics[static_cursor];
-            static_cursor += 1;
-            if let Some(sig) = world.fn_sigs.get(&item)
-                && !sig.has_body
-            {
-                let info = world.items[&item];
-                let name = match &sig.symbol {
-                    Ok(symbol) => symbol.or(info.name).ok_or_else(|| BootstrapError::Front(fmt_msg(
-                        format_args!("foreign static {item:?} has no name"), alloc,
-                    )))?,
-                    Err(why) => return Err(BootstrapError::Front(AString::from_str_in(why.as_str(), alloc))),
-                };
-                let kind = world.statics[&item];
-                if kind.thread_local {
-                    return Err(BootstrapError::Build(fmt_msg(
-                        format_args!("foreign thread-local static `{name}` is not supported"), alloc,
-                    )));
-                }
-                extern_c_statics.insert(item, (name, kind.extern_weak));
-                continue;
-            }
+        if static_records.len() < seen_statics.definitions.len() {
             // Relocations in a static begin a new discovery path.
             seen.current = usize::MAX;
+            let (item, symbol) = seen_statics.definitions[static_records.len()];
             let key = world.eval_const_settled(item, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes)?;
-            static_records.push((item, key));
+            static_records.push((item, key, symbol));
             let record = &world.const_store.records[&key];
             for data in record.data.allocs.iter() {
                 for reloc in data.relocs.iter() {
                     match reloc.target {
                         DataTarget::Local(_) => {}
                         DataTarget::Static(key) => {
-                            if seen_statics.insert(key, ()).is_none() {
-                                static_symbols.insert(key, Symbol(code_id_of(key).0));
-                                referenced_statics.push(key);
-                            }
+                            seen_statics.reach(&world, key, alloc)?;
                         }
                         DataTarget::Fn(key) => {
                             let instance = world.const_store.fn_instances.get(&key).copied()
@@ -6840,7 +7226,7 @@ pub fn compile_reachable<'a>(
                                 .ok_or_else(|| BootstrapError::Build(fmt_msg(
                                     format_args!("missing static vtable relocation {key:?}"), alloc,
                                 )))?;
-                            tables.reach(table, &world, &mut ground_tys, alloc)?;
+                            tables.reach(table, &world, &mut ground_tys, alloc, scratch)?;
                         }
                     }
                 }
@@ -6848,7 +7234,7 @@ pub fn compile_reachable<'a>(
             continue;
         }
         if cursor >= REACH_PROGRESS_INTERVAL && (cursor == queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
-            report_reachability(&world, &queue, cursor, progress)?;
+            report_reachability(&world, &queue, cursor, persistent, progress)?;
         }
         if cursor == queue.len() {
             break;
@@ -6880,14 +7266,14 @@ pub fn compile_reachable<'a>(
                 BootstrapError::Build(fmt_msg(format_args!("no signature for outline owner {:?}", target.owner), alloc))
             })?;
             let zir = entry.zir.view();
-            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) });
+            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
             let adts = BodyBuildAdts {
                 world: &world,
-                facts: WorldLayoutFacts::new(&world, alloc),
+                facts: WorldLayoutFacts::new(&world, scratch),
                 owner: target.owner,
                 zir: Some(&zir),
                 pre_eval_consts: &pre_eval,
-                alloc,
+                scratch_bump,
             };
             let mut subst = Subst { args: &[], ground: &mut ground_tys, scratch };
             let built = blaze_build::build_mono_outline(
@@ -6897,13 +7283,13 @@ pub fn compile_reachable<'a>(
             )))?;
             Some(("monomorphic outline", built))
         } else {
-            build_table_helper(instance, &world, &mut ground_tys, alloc, scratch)?
+            build_table_helper(instance, &world, &mut ground_tys, alloc, scratch_bump)?
                 .map(|built| ("vtable shim", built))
         };
         if let Some((name, built)) = helper {
             enqueue_refs(
                 &world, &built, &mut ground_tys, &mut seen, &mut instance_symbols, &mut queue,
-                &mut seen_statics, &mut static_symbols, &mut referenced_statics, alloc,
+                &mut seen_statics, alloc,
             )?;
             functions.push(CompiledFn {
                 symbol: instance_symbols[&inst_key],
@@ -6924,7 +7310,7 @@ pub fn compile_reachable<'a>(
         // The linked drop-glue lang item is synthesized for each concrete type.
         if drop_in_place_fn == Some(instance.item) {
             world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
-            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4) });
+            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
             let built = {
                 let entry = &world.checked_bodies[&instance.item];
                 let bv = entry.body_view();
@@ -6937,11 +7323,11 @@ pub fn compile_reachable<'a>(
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
                 let adts = BodyBuildAdts {
                     world: &world,
-                    facts: WorldLayoutFacts::new(&world, alloc),
+                    facts: WorldLayoutFacts::new(&world, scratch),
                     owner: instance.item,
                     zir: None,
                     pre_eval_consts: &pre_eval,
-                    alloc,
+                    scratch_bump,
                 };
                 build_drop_glue(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch).map_err(
                     |err| {
@@ -6949,7 +7335,7 @@ pub fn compile_reachable<'a>(
                             format_args!("drop_in_place build failed: {err:?}"),
                             alloc,
                         );
-                        world.describe_drop_overlap(&err, &mut message);
+                        world.describe_selection_error(&err, &mut message);
                         BootstrapError::Build(message)
                     },
                 )?
@@ -6962,8 +7348,6 @@ pub fn compile_reachable<'a>(
                 &mut instance_symbols,
                 &mut queue,
                 &mut seen_statics,
-                &mut static_symbols,
-                &mut referenced_statics,
                 alloc,
             )?;
             let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
@@ -6985,7 +7369,7 @@ pub fn compile_reachable<'a>(
         {
             let callee_ty = args_buf[0];
             let tuple_ty = args_buf[1];
-            let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4) });
+            let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
             if let Some(cl) = closure_of(ground_tys.view(), callee_ty) {
                 world.ensure_body_checked(cl.owner, &mut ground_tys, &mut layouts, &mut codes)?;
                 let mut owner_args = AVec::new_in(scratch);
@@ -6994,7 +7378,7 @@ pub fn compile_reachable<'a>(
                 }
                 pre_evaluate_body_consts(
                     &mut world, cl.owner, &owner_args, &mut ground_tys, &mut layouts,
-                    &mut codes, &mut pre_eval, alloc,
+                    &mut codes, &mut pre_eval, alloc, scratch,
                 )?;
                 let built = loop {
                     let entry = &world.checked_bodies[&cl.owner];
@@ -7010,11 +7394,11 @@ pub fn compile_reachable<'a>(
                         Subst { args: &owner_args, ground: &mut ground_tys, scratch };
                     let adts = BodyBuildAdts {
                         world: &world,
-                        facts: WorldLayoutFacts::new(&world, alloc),
+                        facts: WorldLayoutFacts::new(&world, scratch),
                         owner: cl.owner,
                         zir: Some(&zir_view),
                         pre_eval_consts: &pre_eval,
-                        alloc,
+                        scratch_bump,
                     };
                     let result = build_closure(
                         &bv,
@@ -7045,8 +7429,6 @@ pub fn compile_reachable<'a>(
                     &mut instance_symbols,
                     &mut queue,
                     &mut seen_statics,
-                    &mut static_symbols,
-                    &mut referenced_statics,
                     alloc,
                 )?;
                 let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
@@ -7080,11 +7462,11 @@ pub fn compile_reachable<'a>(
                         Subst { args: &fn_args, ground: &mut ground_tys, scratch };
                     let adts = BodyBuildAdts {
                         world: &world,
-                        facts: WorldLayoutFacts::new(&world, alloc),
+                        facts: WorldLayoutFacts::new(&world, scratch),
                         owner: instance.item,
                         zir: None,
                         pre_eval_consts: &pre_eval,
-                        alloc,
+                        scratch_bump,
                     };
                     build_fn_shim(
                         callee_ty,
@@ -7110,8 +7492,6 @@ pub fn compile_reachable<'a>(
                     &mut instance_symbols,
                     &mut queue,
                     &mut seen_statics,
-                    &mut static_symbols,
-                    &mut referenced_statics,
                     alloc,
                 )?;
                 let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
@@ -7129,7 +7509,7 @@ pub fn compile_reachable<'a>(
 
         // 3. Special case: tuple struct or tuple enum variant constructor function.
         if let Some(&(_adt_key, variant_idx)) = world.ctor_fns.get(&instance.item) {
-            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4) });
+            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
             let built = {
                 let sig_view = world.fn_sig_view(instance.item).ok_or_else(|| {
                     BootstrapError::Front(fmt_msg(
@@ -7140,11 +7520,11 @@ pub fn compile_reachable<'a>(
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
                 let adts = BodyBuildAdts {
                     world: &world,
-                    facts: WorldLayoutFacts::new(&world, alloc),
+                    facts: WorldLayoutFacts::new(&world, scratch),
                     owner: instance.item,
                     zir: None,
                     pre_eval_consts: &pre_eval,
-                    alloc,
+                    scratch_bump,
                 };
                 build_ctor_fn(instance.item, variant_idx, &sig_view, &mut subst, &adts, scratch)
                     .map_err(|err| {
@@ -7176,18 +7556,18 @@ pub fn compile_reachable<'a>(
         {
             let is_copy = world
                 .lang_item_raw(LangItem::Copy)
-                .and_then(|copy_tr| holds(&world, copy_tr, &args_buf, &mut ground_tys, alloc).ok())
+                .and_then(|copy_tr| holds(&world, copy_tr, &args_buf, &mut ground_tys, scratch).ok())
                 .unwrap_or(false);
-            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4) });
+            let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
             let built = {
                 let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
                 let adts = BodyBuildAdts {
                     world: &world,
-                    facts: WorldLayoutFacts::new(&world, alloc),
+                    facts: WorldLayoutFacts::new(&world, scratch),
                     owner: instance.item,
                     zir: None,
                     pre_eval_consts: &pre_eval,
-                    alloc,
+                    scratch_bump,
                 };
                 build_builtin_clone(instance.item, is_copy, &mut subst, &adts, scratch).map_err(
                     |err| {
@@ -7206,8 +7586,6 @@ pub fn compile_reachable<'a>(
                 &mut instance_symbols,
                 &mut queue,
                 &mut seen_statics,
-                &mut static_symbols,
-                &mut referenced_statics,
                 alloc,
             )?;
             let sym = *instance_symbols.get(&inst_key).unwrap_or(&Symbol(inst_key.0.0));
@@ -7255,8 +7633,7 @@ pub fn compile_reachable<'a>(
         }
         // Foreign `extern "C"` declaration with no Rust body: bind as an external C symbol.
         if !fn_sig_owned.has_body {
-            let c_name = AString::from_str_in(explicit.unwrap_or(fn_name), alloc);
-            extern_c_fns.insert(instance.item, c_name);
+            extern_c_fns.insert(instance.item, explicit.unwrap_or(fn_name));
             continue;
         }
         let export_c_name = match explicit {
@@ -7269,7 +7646,7 @@ pub fn compile_reachable<'a>(
         world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
 
         // Pre-evaluate every constant referenced by this body at `args_buf`.
-        let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(16) });
+        let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(16) });
         pre_evaluate_body_consts(
             &mut world,
             instance.item,
@@ -7279,6 +7656,7 @@ pub fn compile_reachable<'a>(
             &mut codes,
             &mut pre_eval,
             alloc,
+            scratch,
         )?;
 
         let built = loop {
@@ -7294,11 +7672,11 @@ pub fn compile_reachable<'a>(
             let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
             let adts = BodyBuildAdts {
                 world: &world,
-                facts: WorldLayoutFacts::new(&world, alloc),
+                facts: WorldLayoutFacts::new(&world, scratch),
                 owner: instance.item,
                 zir: Some(&zir_view),
                 pre_eval_consts: &pre_eval,
-                alloc,
+                scratch_bump,
             };
             let result = build(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch);
             if result.is_err() && let Some(request) = adts.facts.pending.take() {
@@ -7348,7 +7726,7 @@ pub fn compile_reachable<'a>(
                     format_args!("AIR/LIR build failed for `{fn_name}`: {err:?}"),
                     alloc,
                 );
-                world.describe_drop_overlap(&err, &mut message);
+                world.describe_selection_error(&err, &mut message);
                 if let BuildError::MissingRecord { item } | BuildError::NoAdt { adt: item } = &err
                     && let Some(missing) = world.items.get(item)
                 {
@@ -7389,8 +7767,6 @@ pub fn compile_reachable<'a>(
             &mut instance_symbols,
             &mut queue,
             &mut seen_statics,
-            &mut static_symbols,
-            &mut referenced_statics,
             alloc,
         )?;
 
@@ -7410,14 +7786,13 @@ pub fn compile_reachable<'a>(
 
     // Emit every sub-allocation (`Local(n > 0)`) as its own `Space::Static` datum so pointers
     // inside `&str` / `&[T]` statics resolve to their real backing bytes.
-    for &(st_item, rkey) in static_records.iter() {
+    for &(st_item, rkey, root_symbol) in static_records.iter() {
         let Some(rec) = world.const_store.records.get(&rkey) else {
             return Err(BootstrapError::Front(fmt_msg(
                 format_args!("missing evaluated record for static {:032x}", st_item.0),
                 alloc,
             )));
         };
-        let root_symbol = static_symbols[&st_item];
         let root_space = if world.statics.get(&st_item).is_some_and(|s| s.thread_local) {
             Space::Tls
         } else {
@@ -7459,21 +7834,29 @@ pub fn compile_reachable<'a>(
                         )))?,
                     }),
                     DataTarget::Static(skey) => {
-                        if let Some(&(name, weak)) = extern_c_statics.get(&skey) {
+                        Some(match seen_statics.names[&skey] {
+                            Named::Symbol(symbol) => {
+                                let space = if world.statics[&skey].thread_local { Space::Tls } else { Space::Static };
+                                Target { space, symbol }
+                            }
+                            Named::C(name) | Named::WeakC(name) => {
+                                let symbol = Symbol::of_name(name);
+                                outside.push((symbol, name));
+                                let space = if world.statics[&skey].extern_weak { Space::WeakOutside } else { Space::Outside };
+                                Target { space, symbol }
+                            }
+                        })
+                    }
+                    DataTarget::Fn(fkey) => {
+                        let instance = world.const_store.fn_instances[&fkey];
+                        Some(if let Some(&name) = extern_c_fns.get(&instance.item) {
                             let symbol = Symbol::of_name(name);
                             outside.push((symbol, name));
-                            let space = if weak { Space::WeakOutside } else { Space::Outside };
-                            Some(Target { space, symbol })
+                            Target { space: Space::Outside, symbol }
                         } else {
-                            let space = if world.statics.get(&skey).is_some_and(|s| s.thread_local) {
-                                Space::Tls
-                            } else {
-                                Space::Static
-                            };
-                            Some(Target { space, symbol: static_symbols[&skey] })
-                        }
+                            Target { space: Space::Func, symbol: instance_symbols[&fkey] }
+                        })
                     }
-                    DataTarget::Fn(fkey) => Some(Target { space: Space::Func, symbol: instance_symbols[&fkey] }),
                     DataTarget::Vtable(key) => {
                         let table = world.const_store.vtable_refs[&key];
                         Some(Target { space: Space::Vtable, symbol: tables.symbols[&table] })
@@ -7494,7 +7877,7 @@ pub fn compile_reachable<'a>(
         }
     }
 
-    Ok(CompiledProgram {
+    Ok(Some(CompiledProgram {
         locations: world.locations,
         names,
         items: world.items,
@@ -7503,12 +7886,36 @@ pub fn compile_reachable<'a>(
         functions,
         statics,
         extern_c_fns,
-        extern_c_statics,
         instance_symbols,
-        static_symbols,
+        static_symbols: seen_statics.names,
         vtable_symbols: tables.symbols,
-        ground_tys,
-    })
+        instance_keys: seen.keys,
+    }))
+}
+
+/// Written impls and specialization ancestors take precedence. A builtin
+/// implementation has no impl header, but can inherit a provided method
+/// (e.g. a tuple inherits Clone::clone_from). Prove only the parent goal,
+/// keeping the method's own arguments on the inherited body.
+fn resolve_method(
+    world: &BootstrapWorld<'_, '_>,
+    item: ItemKey,
+    args: List,
+    ground: &mut PortableTys<'_>,
+    scratch: Alloc<'_>,
+) -> Result<blaze_typeck::Resolved, ResolveError> {
+    let result = resolve_instance(world, item, args, ground, scratch);
+    if let Err(ResolveError::NoImpl { trait_, .. }) = result
+        && let Some(sig) = world.fn_sigs.get(&item)
+        && sig.has_body
+    {
+        let all = ground.view().list(args)?;
+        let parent = all.get(..sig.parent_count as usize).ok_or(ResolveError::NotGround { item })?;
+        if holds(world, trait_, parent, ground, scratch)? {
+            return Ok(blaze_typeck::Resolved { item, args });
+        }
+    }
+    result
 }
 
 /// Use the same target for the caller's hidden location argument and the linked body.
@@ -7516,7 +7923,7 @@ fn resolve_callee(
     world: &BootstrapWorld<'_, '_>,
     callee: Instance,
     ground: &mut PortableTys<'_>,
-    alloc: Alloc<'_>,
+    scratch: Alloc<'_>,
 ) -> Result<Instance, BuildError> {
     if coroutines::part(world, callee, ground.view()).is_some() {
         return Ok(callee);
@@ -7558,7 +7965,7 @@ fn resolve_callee(
     let builtin_clone = (callable || matches!(node, PNode::Tuple(_)))
         && world.lang_item_raw(LangItem::Clone) == Some(parent.container)
         && parent.name == Name::of("clone");
-    match resolve_instance(world, callee.item, callee.args, ground, alloc) {
+    match resolve_method(world, callee.item, callee.args, ground, scratch) {
         Ok(r) => Ok(Instance { item: r.item, args: r.args }),
         // A virtual call uses the declaration's ABI. The builder synthesizes
         // clone for these types when there is no explicit implementation.
@@ -7566,6 +7973,54 @@ fn resolve_callee(
             Ok(callee)
         }
         Err(err) => Err(BuildError::Select(err)),
+    }
+}
+
+/// A foreign static names storage supplied by the loader. Only Rust definitions
+/// enter the initializer queue, whether reached from code or another datum.
+struct ReachedStatics<'a> {
+    names: Map<ItemKey, Named<'a>, FixedState, Alloc<'a>>,
+    definitions: AVec<'a, (ItemKey, Symbol)>,
+}
+
+impl<'a> ReachedStatics<'a> {
+    fn reach(
+        &mut self,
+        world: &BootstrapWorld<'_, 'a>,
+        item: ItemKey,
+        alloc: Alloc<'a>,
+    ) -> Result<(), BootstrapError<'a>> {
+        if self.names.get(&item).is_some() {
+            return Ok(());
+        }
+        let missing = || BootstrapError::Build(fmt_msg(format_args!("missing static declaration {item:?}"), alloc));
+        let info = world.items.get(&item).ok_or_else(missing)?;
+        let facts = world.statics.get(&item).ok_or_else(missing)?;
+        let target = if info.foreign_abi.is_some() {
+            if facts.thread_local {
+                return Err(BootstrapError::Build(fmt_msg(
+                    format_args!("foreign thread-local static {:?} is unsupported", info.name), alloc,
+                )));
+            }
+            let sig = world.fn_sigs.get(&item).ok_or_else(missing)?;
+            let name = match &sig.symbol {
+                Ok(Some(name)) => *name,
+                Ok(None) => info.name.ok_or_else(missing)?,
+                Err(why) => return Err(BootstrapError::Front(AString::from_str_in(why.as_str(), alloc))),
+            };
+            if facts.extern_weak { Named::WeakC(name) } else { Named::C(name) }
+        } else {
+            if facts.extern_weak {
+                return Err(BootstrapError::Build(fmt_msg(
+                    format_args!("extern_weak requires a foreign static: {:?}", info.name), alloc,
+                )));
+            }
+            let symbol = Symbol(code_id_of(item).0);
+            self.definitions.push((item, symbol));
+            Named::Symbol(symbol)
+        };
+        self.names.insert(item, target);
+        Ok(())
     }
 }
 
@@ -7579,9 +8034,7 @@ fn enqueue_refs<'a>(
     seen: &mut Reachability<'a>,
     instance_symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
     queue: &mut AVec<'a, (InstanceKey, Instance)>,
-    seen_statics: &mut Map<ItemKey, (), FixedState, Alloc<'a>>,
-    static_symbols: &mut Map<ItemKey, Symbol, FixedState, Alloc<'a>>,
-    referenced_statics: &mut AVec<'a, ItemKey>,
+    seen_statics: &mut ReachedStatics<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), BootstrapError<'a>> {
     for &callee in built.refs.iter() {
@@ -7589,12 +8042,7 @@ fn enqueue_refs<'a>(
     }
 
     for &st_item in built.statics.iter().chain(built.thread_locals.iter()) {
-        if seen_statics.get(&st_item).is_none() {
-            seen_statics.insert(st_item, ());
-            let sym = Symbol(code_id_of(st_item).0);
-            static_symbols.insert(st_item, sym);
-            referenced_statics.push(st_item);
-        }
+        seen_statics.reach(world, st_item, alloc)?;
     }
 
     Ok(())
@@ -7648,6 +8096,7 @@ impl<'a> Tables<'a> {
         world: &BootstrapWorld<'_, 'a>,
         ground: &mut PortableTys<'a>,
         alloc: Alloc<'a>,
+        scratch: Alloc<'_>,
     ) -> Result<Symbol, BootstrapError<'a>> {
         use blaze_build::vtable::{AUTO_ONLY_PRINCIPAL, WITNESS_LAYOUT_PRINCIPAL, poly_witness_key, vtable_key};
         if let Some(&symbol) = self.symbols.get(&table) {
@@ -7660,13 +8109,13 @@ impl<'a> Tables<'a> {
                 format_args!("no object trait for {table:?}"), alloc,
             )))?.shape
         };
-        let mut args = AVec::new_in(alloc);
+        let mut args = AVec::new_in(scratch);
         args.extend_from_slice(ground.view().list(table.args).map_err(|e| {
             BootstrapError::Build(fmt_msg(format_args!("vtable arguments: {e:?}"), alloc))
         })?);
         let key = match table.slot_mask {
-            Some(mask) => poly_witness_key(table.concrete, table.principal, &args, shape, mask, ground, alloc),
-            None => vtable_key(table.concrete, table.principal, &args, shape, ground, alloc),
+            Some(mask) => poly_witness_key(table.concrete, table.principal, &args, shape, mask, ground, scratch),
+            None => vtable_key(table.concrete, table.principal, &args, shape, ground, scratch),
         }.map_err(|e| BootstrapError::Build(fmt_msg(format_args!("vtable key: {e:?}"), alloc)))?;
         let symbol = Symbol(key.0.0);
         self.symbols.insert(table, symbol);
@@ -7684,12 +8133,13 @@ impl<'a> Tables<'a> {
         symbols: &mut Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
         queue: &mut AVec<'a, (InstanceKey, Instance)>,
         alloc: Alloc<'a>,
+        scratch: Alloc<'_>,
     ) -> Result<CompiledStatic<'a>, BootstrapError<'a>> {
         use blaze_build::vtable::{Shape as ObjectShape, Vtable, VtableTarget};
-        let facts = WorldLayoutFacts::new(world, alloc);
-        let shape = ObjectShape::of(table.principal, |key| world.object_trait(key), alloc)
+        let facts = WorldLayoutFacts::new(world, scratch);
+        let shape = ObjectShape::of(table.principal, |key| world.object_trait(key), scratch)
             .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("vtable shape: {e:?}"), alloc)))?;
-        let mut cx = blaze_build::layout::LayoutCx { ground, facts: &facts, scratch: alloc };
+        let mut cx = blaze_build::layout::LayoutCx { ground, facts: &facts, scratch };
         let id = layouts.of(table.concrete, &mut cx)
             .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("vtable layout: {e:?}"), alloc)))?;
         let layout = *layouts.get(id);
@@ -7705,24 +8155,24 @@ impl<'a> Tables<'a> {
                 format_args!("missing drop_in_place for {table:?}"), alloc,
             ))),
         };
-        let mut args = AVec::new_in(alloc);
+        let mut args = AVec::new_in(scratch);
         args.extend_from_slice(ground.view().list(table.args).map_err(|e| {
             BootstrapError::Build(fmt_msg(format_args!("vtable arguments: {e:?}"), alloc))
         })?);
         let witness = table.slot_mask.map(|mask| (mask, layout));
         let built = Vtable::build(&shape, table.concrete, &args, layout.size, layout.align_bytes(),
-            drop, witness, ground, &facts, alloc, alloc)
+            drop, witness, ground, &facts, scratch, scratch)
             .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("building {table:?}: {e:?}"), alloc)))?;
         let mut words = AVec::with_capacity_in(built.relocs.len(), alloc);
         for &(at, to) in built.relocs.iter() {
             let target = match to {
                 VtableTarget::Super(super_table) => Target {
                     space: Space::Vtable,
-                    symbol: self.reach(super_table, world, ground, alloc)?,
+                    symbol: self.reach(super_table, world, ground, alloc, scratch)?,
                 },
                 VtableTarget::Fn(f) | VtableTarget::ByValueShim(f) => {
                     let callee = if matches!(to, VtableTarget::ByValueShim(_)) {
-                        let resolved = resolve_callee(world, f, ground, alloc)
+                        let resolved = resolve_callee(world, f, ground, scratch)
                             .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("vtable method: {e:?}"), alloc)))?;
                         blaze_build::vtable_shim_instance(resolved, ground)
                             .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("vtable shim: {e:?}"), alloc)))?
@@ -7757,8 +8207,9 @@ fn build_table_helper<'a, 's>(
     world: &BootstrapWorld<'_, 'a>,
     ground: &mut PortableTys<'a>,
     alloc: Alloc<'a>,
-    scratch: Alloc<'s>,
+    scratch_bump: Bump<'s>,
 ) -> Result<Option<Built<Alloc<'s>>>, BootstrapError<'a>> {
+    let scratch = scratch_bump.alloc();
     if let Some(tag) = blaze_build::vtable::VwtEnumTag::of(instance, ground.view()) {
         return tag.build(scratch).map(Some).map_err(|e| BootstrapError::Build(fmt_msg(
             format_args!("witness enum tag: {e:?}"), alloc,
@@ -7791,14 +8242,14 @@ fn build_table_helper<'a, 's>(
             format_args!("no vtable method signature for {item:?}"), alloc,
         )))?),
     };
-    let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) });
+    let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
     let adts = BodyBuildAdts {
         world,
-        facts: WorldLayoutFacts::new(world, alloc),
+        facts: WorldLayoutFacts::new(world, scratch),
         owner: target.item,
         zir: None,
         pre_eval_consts: &pre_eval,
-        alloc,
+        scratch_bump,
     };
     let mut subst = Subst { args: &args, ground, scratch };
     blaze_build::build_vtable_shim(target, sig.as_ref(), &mut subst, &adts, scratch)

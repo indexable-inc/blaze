@@ -160,6 +160,77 @@ fn explicit_width(value: Width<COUNT>) -> Width<{ KEYS.len() + 1 }> {
     value
 }
 
+impl Token {
+    const fn level(self) -> i32 {
+        match self {
+            Self::Cached => 0,
+            Self::Dim => 1,
+            Self::Bright => 2,
+        }
+    }
+}
+
+fn level_for<T, const LEVEL: i32>(_: T) -> i32 {
+    LEVEL
+}
+
+struct Byte<const VALUE: u8>;
+
+const _1: u8 = 42;
+
+impl<const VALUE: u8> Byte<VALUE> {
+    fn enabled<const ON: bool>(self) -> u8 {
+        if ON { VALUE } else { 0 }
+    }
+}
+
+fn read_byte(byte: Byte<{ 40u8 + 2 }>) -> u8 {
+    byte.enabled::<{ 1 < 2 }>()
+}
+
+fn check_const_arguments<T>(value: T) {
+    // Match core::hint::prefetch_read's mixed type and const turbofish.
+    let level = level_for::<T, { Token::Bright.level() }>(value);
+    assert!(level == 2);
+    let byte: Byte<{ 6 * 7 }> = Byte::<{ 41 + 1 }>;
+    assert!(read_byte(byte) == 42u8);
+    let named: Byte<{ _1 }> = Byte::<42>;
+    assert!(read_byte(named) == 42u8);
+}
+
+struct FillProbe {
+    value: u8,
+    cloned: bool,
+}
+
+impl Clone for FillProbe {
+    fn clone(&self) -> Self {
+        Self { value: self.value, cloned: true }
+    }
+}
+
+fn check_slice_fill() {
+    let mut bytes = [1u8; 3];
+    bytes.fill(0u8);
+    assert!(bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0);
+
+    // Match the block-state reset in blaze-lir's value_info.
+    let mut next_spans = [(1u32, 2u32); 2];
+    next_spans.fill((0, 0));
+    assert!(next_spans[0].0 == 0 && next_spans[0].1 == 0);
+    assert!(next_spans[1].0 == 0 && next_spans[1].1 == 0);
+
+    // The default SpecFill clones into the prefix and moves the original
+    // into the last slot. A bitwise copy would leave both markers false.
+    let mut probes = [
+        FillProbe { value: 0, cloned: false },
+        FillProbe { value: 1, cloned: false },
+    ];
+    probes.fill(FillProbe { value: 42, cloned: false });
+    assert!(probes[0].value == 42 && probes[0].cloned);
+    assert!(probes[1].value == 42 && !probes[1].cloned);
+}
+
 fn find_ref<const N: usize>(flush: bool) -> Option<u32> {
     let mut found = [None; N];
     if flush {
@@ -241,10 +312,35 @@ fork!(fork6, fork5);
 fork!(fork7, fork6);
 fork!(fork8, fork7);
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn getpid() -> i32;
+    static mach_task_self_: u32;
+
+    // SAFETY: libSystem initializes this process's immutable task port before main.
+    #[link_name = "mach_task_self_"]
+    safe static TASK: u32;
+}
+
+#[cfg(target_os = "macos")]
+static BY_REF: &u32 = &TASK;
+
+#[cfg(target_os = "macos")]
+static GETPID: unsafe extern "C" fn() -> i32 = getpid;
+
 #[cfg(not(unix))]
 compile_error!("the Stage 1 smoke requires a Unix target");
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: libSystem initializes the task port before entering main.
+        assert!(unsafe { mach_task_self_ } != 0);
+        assert!(TASK != 0);
+        assert!(*BY_REF == TASK);
+        // SAFETY: getpid takes no arguments and has no caller preconditions.
+        assert!(unsafe { GETPID() } > 0);
+    }
     assert!(cfg!(unix));
     let _ = env!("CARGO_PKG_NAME");
     let _ = option_env!("CARGO_PKG_VERSION");
@@ -259,6 +355,8 @@ fn main() {
     assert!(ENTRIES[2] == 3);
     assert!(VALUES[3] == x);
     assert!(explicit_width(width()).last(ENTRIES) == 3);
+    check_const_arguments(0u8);
+    check_slice_fill();
     const LOCAL: &str = "abc";
     let local = Width::<{ LOCAL.len() }>;
     assert!(local.last(ENTRIES) == 3);

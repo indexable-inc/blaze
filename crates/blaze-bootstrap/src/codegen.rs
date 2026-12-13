@@ -1,7 +1,6 @@
 //! Native machine-code emission (`blaze-emit`), `bzcode10` sealing (`blaze-tier`), and
 //! standalone Mach-O/ELF linking + structural verification (`blaze-export`).
 
-use blaze_build::instance_key;
 use blaze_build::tls::index;
 use blaze_code::record::{Space, Symbol, Target, TrapSource};
 use blaze_emit::opt::emit_opt_record_with_profile;
@@ -19,7 +18,6 @@ use blaze_tier::{Named, Names, Outside};
 
 use crate::error::{BootstrapError, fmt_msg};
 use crate::front::{CompiledProgram, EntryKind};
-use crate::lower::code_id_of;
 use crate::target::TargetSpec;
 
 /// Linked native executable bytes and summary metadata.
@@ -30,26 +28,18 @@ pub struct LinkedBinary<'a> {
 }
 
 struct BootstrapNames<'a, 'b> {
-    callee_names: &'a [CalleeTarget<'a>],
-    static_names: &'a [Named<'a>],
+    callee_names: &'a [Named<'a>],
+    static_symbols: &'a [Named<'a>],
     vtable_symbols: &'a [Symbol],
     tls_symbols: &'a [Symbol],
     runtime: &'a BootstrapDeclares<'b>,
 }
 
-enum CalleeTarget<'a> {
-    Internal(Symbol),
-    ExternalC(&'a str),
-}
-
 impl Names for BootstrapNames<'_, '_> {
     fn name(&self, of: Outside) -> Option<Named<'_>> {
         match of {
-            Outside::Func(place) => match self.callee_names.get(place as usize)? {
-                CalleeTarget::Internal(sym) => Some(Named::Symbol(*sym)),
-                CalleeTarget::ExternalC(name) => Some(Named::C(name)),
-            },
-            Outside::Static(place) => self.static_names.get(place as usize).copied(),
+            Outside::Func(place) => self.callee_names.get(place as usize).copied(),
+            Outside::Static(place) => self.static_symbols.get(place as usize).copied(),
             Outside::Vtable(place) => self.vtable_symbols.get(place as usize).copied().map(Named::Symbol),
             Outside::Tls(place) => self.tls_symbols.get(place as usize).copied().map(Named::Symbol),
             Outside::TlsDesc => Some(Named::Symbol(self.runtime.descriptor)),
@@ -133,11 +123,11 @@ fn tls_record<'a>(
 ) -> Result<AVec<'a, u8>, BootstrapError<'a>> {
     let mut callees = AVec::with_capacity_in(imports.len(), alloc);
     for &name in imports {
-        callees.push(CalleeTarget::ExternalC(name));
+        callees.push(Named::C(name));
     }
     let names = BootstrapNames {
         callee_names: &callees,
-        static_names: &[],
+        static_symbols: &[],
         vtable_symbols: &[],
         tls_symbols: &[],
         runtime,
@@ -148,6 +138,8 @@ fn tls_record<'a>(
     Ok(bytes)
 }
 
+const EMIT_PROGRESS_INTERVAL: usize = 16_384;
+
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
 /// Mach-O/ELF executable via `blaze-export`, and structurally verifies the resulting image.
 pub fn emit_and_link<'a>(
@@ -155,6 +147,8 @@ pub fn emit_and_link<'a>(
     bin_name: &str,
     target: TargetSpec,
     alloc: Alloc<'a>,
+    trace: bool,
+    progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
@@ -180,46 +174,41 @@ pub fn emit_and_link<'a>(
     }
 
     // Only the final encoded bytes survive each function. Reuse the arena
-    // for key hashing, symbol tables, machine emission and record placement.
+    // for symbol tables, machine emission and record placement.
     let mut arena = HeapArena::new();
     for compiled in program.functions.iter() {
         arena.reset();
         let scratch = arena.alloc();
         let mut callee_targets = AVec::with_capacity_in(compiled.built.refs.len(), scratch);
         for &callee in compiled.built.refs.iter() {
-            if let Some(c_name) = program.extern_c_fns.get(&callee.item) {
-                callee_targets.push(CalleeTarget::ExternalC(c_name.as_str()));
+            if let Some(&c_name) = program.extern_c_fns.get(&callee.item) {
+                callee_targets.push(Named::C(c_name));
                 continue;
             }
-            let ckey = instance_key(
-                code_id_of(callee.item),
-                callee.args,
-                program.ground_tys.view(),
-                scratch,
-            )
-            .map_err(|err| {
+            let key = program.instance_keys.get(&callee).ok_or_else(|| {
                 BootstrapError::Emit(fmt_msg(
-                    format_args!("callee key lookup failed in `{}`: {err:?}", compiled.display_name.as_str()),
+                    format_args!("missing reachability key for {callee:?} in `{}`", compiled.display_name.as_str()),
                     alloc,
                 ))
             })?;
-            let sym = program
-                .instance_symbols
-                .get(&ckey)
-                .copied()
-                .unwrap_or(Symbol(ckey.0.0));
-            callee_targets.push(CalleeTarget::Internal(sym));
+            let sym = program.instance_symbols.get(key).copied().ok_or_else(|| {
+                BootstrapError::Emit(fmt_msg(
+                    format_args!("missing symbol for {callee:?} ({key:?}) in `{}`", compiled.display_name.as_str()),
+                    alloc,
+                ))
+            })?;
+            callee_targets.push(Named::Symbol(sym));
         }
 
-        let mut static_names = AVec::with_capacity_in(compiled.built.statics.len(), scratch);
+        let mut static_syms = AVec::with_capacity_in(compiled.built.statics.len(), scratch);
         for &st_item in compiled.built.statics.iter() {
-            let name = match program.extern_c_statics.get(&st_item) {
-                Some(&(name, false)) => Named::C(name),
-                Some(&(name, true)) => Named::WeakC(name),
-                None => Named::Symbol(program.static_symbols.get(&st_item).copied()
-                    .unwrap_or_else(|| Symbol(code_id_of(st_item).0))),
-            };
-            static_names.push(name);
+            let sym = program.static_symbols.get(&st_item).copied().ok_or_else(|| {
+                BootstrapError::Emit(fmt_msg(
+                    format_args!("missing static {st_item:?} in `{}`", compiled.display_name.as_str()),
+                    alloc,
+                ))
+            })?;
+            static_syms.push(sym);
         }
 
         let mut vtable_symbols = AVec::with_capacity_in(compiled.built.vtables.len(), scratch);
@@ -234,17 +223,17 @@ pub fn emit_and_link<'a>(
         }
         let mut tls_symbols = AVec::with_capacity_in(compiled.built.thread_locals.len(), scratch);
         for key in compiled.built.thread_locals.iter() {
-            let symbol = program.static_symbols.get(key).copied().ok_or_else(|| {
-                BootstrapError::Emit(fmt_msg(
+            let Some(&Named::Symbol(symbol)) = program.static_symbols.get(key) else {
+                return Err(BootstrapError::Emit(fmt_msg(
                     format_args!("missing thread-local {key:?} in `{}`", compiled.display_name.as_str()),
                     alloc,
-                ))
-            })?;
+                )));
+            };
             tls_symbols.push(symbol);
         }
         let names = BootstrapNames {
             callee_names: &callee_targets,
-            static_names: &static_names,
+            static_symbols: &static_syms,
             vtable_symbols: &vtable_symbols,
             tls_symbols: &tls_symbols,
             runtime: &runtime,
@@ -285,6 +274,14 @@ pub fn emit_and_link<'a>(
         if let Some(ref cname) = compiled.export_c_name {
             exports.push(CExport { name: cname.as_str().as_bytes(), symbol: compiled.symbol });
         }
+        // Count compiled functions only. Synthetic TLS records are appended below.
+        let encoded = encoded_records.len();
+        if trace && (encoded % EMIT_PROGRESS_INTERVAL == 0 || encoded == program.functions.len()) {
+            let line = fmt_msg(format_args!(
+                "blaze-bootstrap: {encoded}/{} compiled functions encoded\n", program.functions.len(),
+            ), scratch);
+            progress(line.as_str())?;
+        }
     }
 
     let tls = if has_tls {
@@ -309,6 +306,9 @@ pub fn emit_and_link<'a>(
     } else {
         None
     };
+    if trace {
+        progress("blaze-bootstrap: phase=validate-records\n")?;
+    }
     let mut record_fns: AVec<'_, RecordFunction<'_>> = AVec::with_capacity_in(fn_count, alloc);
     for (idx, bytes) in encoded_records.iter().enumerate() {
         let view = read(bytes.as_slice()).map_err(|err| {
@@ -360,6 +360,9 @@ pub fn emit_and_link<'a>(
     };
 
     let mut out_bytes = AVec::new_in(alloc);
+    if trace {
+        progress("blaze-bootstrap: phase=link\n")?;
+    }
     let exported = export_records(&program_in, target.platform(), &mut out_bytes, alloc)
         .map_err(|err| BootstrapError::Export(fmt_msg(format_args!("{err}"), alloc)))?;
 

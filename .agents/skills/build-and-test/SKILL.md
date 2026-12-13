@@ -296,6 +296,31 @@ case in one run (key every crate of std, check every item), then fix what it lis
 
 ## sharpen-your-tools (rule 88)
 
+For a Stage-0 regression, start with
+`make -j2 -C tools/mblaze test-stage0-case CASE=31_emit_c99_slices`.
+One fixture must exit zero with identical stdout at `-O0` and `-O1`. Run
+`stage1-front-smoke` and `gate-d` afterward to verify Stage 1 and the CLI build.
+
+For a Stage-1 Gate D type error, first run
+`make -j2 -C tools/mblaze stage1-check-item ITEM=core::prefetch_read` with the failing
+`crate::function` or 32-digit hex item key from the same CLI context. Batch related
+selectors in one comma-separated `ITEM` (`--check-item`). This resolves one graph,
+type-checks bodies in order and stops at the first error. For standard library and
+fixture functions, use the smaller workspace.
+
+```sh
+make -j2 -C tools/mblaze stage1-check-item ITEM='core::prefetch_read,helper::two,helper::check_projected_field' ITEM_CONTEXT=front-smoke
+```
+
+This skips dedicated borrow checking, specialization and linking. Verify executable
+output with the full gates afterward.
+Keep `STAGE1_OPT=0` for quick compiler rebuilds. For repeated probes on a fixed compiler,
+pass `STAGE1_OPT=1` each time. Reuse `OUT` to share the generated C. Make appends `-O1` to
+the `STAGE1_BIN` base path and keeps the debug compiler available.
+`stage1-check-item` and `gate-d` print the timestamped log path under `STAGE1_SMOKE_DIR`.
+Subtract successive `elapsed_s` values to time phases or batches and check the final `exit`.
+See [Stage-1 probes](../../../tools/mblaze/README.md#reproduce-a-stage-1-type-error).
+
 **Mandatory `.orc` Mathematical Execution Gate (`blaze run -q -p scripts --bin swarm` +
 `tools/orc/{priors,kpis,machines}.tab`):** Minimize long-horizon expected completion time across
 compiler dev, CI/releases, debugging, and agent orchestration — NEVER fake timeouts or duration

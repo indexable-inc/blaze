@@ -36,6 +36,11 @@ typedef struct MbLocalAlias {
     const struct MbLocalAlias *prev;
 } MbLocalAlias;
 
+typedef struct MbResultStorage {
+    MbStrBuf declarations;
+    uint32_t indent;
+} MbResultStorage;
+
 typedef struct MbEmitter {
     MbArena *arena;
     const MbResolvedProgram *prog;
@@ -44,6 +49,7 @@ typedef struct MbEmitter {
     bool error_display;
     const char *filename;
     MbStrBuf *out;
+    MbResultStorage *result_storage;
     FILE *err_out;
     uint32_t indent;
     uint32_t next_tmp;
@@ -158,11 +164,15 @@ static void em_error(MbEmitter *em, MbSpan sp, const char *msg) {
     }
 }
 
-static void em_indent(MbEmitter *em) {
+static void push_indent(MbStrBuf *out, uint32_t indent) {
     uint32_t i;
-    for (i = 0u; i < em->indent; i += 1u) {
-        mb_strbuf_push_cstr(em->out, "    ");
+    for (i = 0u; i < indent; i += 1u) {
+        mb_strbuf_push_cstr(out, "    ");
     }
+}
+
+static void em_indent(MbEmitter *em) {
+    push_indent(em->out, em->indent);
 }
 
 static MbStr em_fresh_tmp(MbEmitter *em, const char *prefix) {
@@ -3068,10 +3078,14 @@ static void emit_stmt(MbEmitter *em, const MbStmt *st) {
 static void emit_block_body(MbEmitter *em, const MbExpr *blk, MbStr assign_target, const MbType *target_ty) {
     const MbDropLocal *drop_base = em->drop_locals;
     const MbLocalAlias *saved_aliases = em->local_aliases;
+    MbResultStorage *outer = em->result_storage;
     size_t i;
+    /* Statements own their temporaries. Only the tail feeds the outer result. */
+    em->result_storage = NULL;
     for (i = 0u; i < blk->stmt_count; i += 1u) {
         emit_stmt(em, blk->stmts[i]);
     }
+    em->result_storage = outer;
     if (blk->tail != NULL) {
         MbStr tv = emit_expr_as(em, blk->tail,
             assign_target.len > 0u && !mb_type_is_unit(target_ty) ? target_ty : NULL);
@@ -4605,6 +4619,65 @@ static void emit_cmp_value(MbEmitter *em, const MbType *ty, MbStr a, MbStr b, Mb
     emit_cmp_element(em, NULL, ty, a, b, result, equality, span, depth);
 }
 
+/* Stable insertion sort retains its right key while shifting the prefix.
+ * Heap comparisons instead borrow both elements directly from the slice. */
+static void emit_sort_compare(MbEmitter *em, const MbExpr *e, const MbType *elt,
+                              MbStr callback, MbStr a, MbStr b, MbStr cached_b, MbStr cmp) {
+    iter_line(em, iter_format(em, "int %s = 0;", cmp.ptr));
+    if (e->rt_method == MB_RT_SLICE_SORT_BY) {
+        MbStr name = iter_fn(em, e->resolved_fn_idx);
+        iter_line(em, iter_format(em, "%s = %s(&%s, &%s, &%s);", cmp.ptr, name.ptr,
+                                  callback.ptr, a.ptr, b.ptr));
+    } else if (e->rt_method == MB_RT_SLICE_SORT_BY_KEY) {
+        const MbItem *fn = em->prog->fns[e->resolved_fn_idx];
+        MbStr left = em_fresh_tmp(em, "_mb_left_key");
+        MbStr right = cached_b.len != 0u ? cached_b : em_fresh_tmp(em, "_mb_right_key");
+        emit_slice_key_call(em, fn, left, callback, a);
+        if (cached_b.len == 0u) { emit_slice_key_call(em, fn, right, callback, b); }
+        emit_cmp_value(em, fn->ret_ty, left, right, cmp, false, e->span, 0u);
+        if (cached_b.len == 0u) { emit_drop_value(em, fn->ret_ty, iter_format(em, "&%s", right.ptr)); }
+        emit_drop_value(em, fn->ret_ty, iter_format(em, "&%s", left.ptr));
+    } else {
+        emit_cmp_value(em, elt, a, b, cmp, false, e->span, 0u);
+    }
+}
+
+/* Build a max heap from the last parent backwards, then move each maximum
+ * to the sorted suffix. Both phases share one sift and one typed comparison.
+ * root < end/2 bounds both child indices even for end == SIZE_MAX. */
+static void emit_slice_heapsort(MbEmitter *em, const MbExpr *e, const MbType *elt,
+                                MbStr items, MbStr len, MbStr callback) {
+    MbStr child = iter_format(em, "%s[_mb_child]", items.ptr);
+    MbStr best = iter_format(em, "%s[_mb_best]", items.ptr);
+    MbStr cmp = em_fresh_tmp(em, "_mb_cmp");
+    iter_line(em, iter_format(em, "for (size_t _mb_end = %s, _mb_start = _mb_end / 2u; _mb_end > 1u;) {", len.ptr));
+    em->indent += 1u;
+    iter_line(em, mb_str_from_cstr("size_t _mb_root = 0u;"));
+    iter_line(em, mb_str_from_cstr("if (_mb_start != 0u) { _mb_root = --_mb_start; } else {"));
+    em->indent += 1u;
+    iter_line(em, iter_format(em, "mb_mem_swap(&%s[0], &%s[--_mb_end], sizeof(*%s));",
+                              items.ptr, items.ptr, items.ptr));
+    em->indent -= 1u;
+    iter_line(em, mb_str_from_cstr("}"));
+    iter_line(em, mb_str_from_cstr("while (_mb_root < _mb_end / 2u) {"));
+    em->indent += 1u;
+    iter_line(em, mb_str_from_cstr("size_t _mb_best = _mb_root, _mb_left = 2u * _mb_root + 1u;"));
+    iter_line(em, mb_str_from_cstr("for (size_t _mb_child = _mb_left; _mb_child < _mb_end && _mb_child <= _mb_left + 1u; ++_mb_child) {"));
+    em->indent += 1u;
+    emit_sort_compare(em, e, elt, callback, child, best, mb_str_empty(), cmp);
+    iter_line(em, iter_format(em, "if (%s > 0) { _mb_best = _mb_child; }", cmp.ptr));
+    em->indent -= 1u;
+    iter_line(em, mb_str_from_cstr("}"));
+    iter_line(em, mb_str_from_cstr("if (_mb_best == _mb_root) { break; }"));
+    iter_line(em, iter_format(em, "mb_mem_swap(&%s[_mb_root], &%s, sizeof(*%s));",
+                              items.ptr, best.ptr, items.ptr));
+    iter_line(em, mb_str_from_cstr("_mb_root = _mb_best;"));
+    em->indent -= 1u;
+    iter_line(em, mb_str_from_cstr("}"));
+    em->indent -= 1u;
+    iter_line(em, mb_str_from_cstr("}"));
+}
+
 static MbStr emit_iter_consumer(MbEmitter *em, const MbExpr *e) {
     const MbExpr *plan = e->callee;
     MbStr method = e->name;
@@ -5424,7 +5497,7 @@ static bool needs_structural_cmp(const MbType *ty) {
            ty->kind == MB_TY_RAW_PTR || ty->kind == MB_TY_FN_PTR);
 }
 
-static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e);
+static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place);
 
 static void emit_ptr_write_bytes(MbEmitter *em, MbStr dst, const MbType *ptr, const MbExpr *value, const MbExpr *count) {
     MbStr val = emit_expr(em, value);
@@ -5539,6 +5612,27 @@ static void emit_assignment(MbEmitter *em, const MbExpr *lhs, MbStr rv, bool is_
 }
 
 
+/* A borrowed temporary in a branch result must live alongside the result,
+ * including through nested branches. Splice just its declaration ahead of
+ * this expression, leaving the initializer in the selected branch. */
+static MbStr emit_result_expr(MbEmitter *em, const MbExpr *e) {
+    MbResultStorage storage = { .indent = em->indent };
+    MbStrBuf *out = em->out;
+    size_t start = out->len;
+    em->result_storage = &storage;
+    MbStr value = emit_expr_inner(em, e, false);
+    em->result_storage = NULL;
+    size_t n = storage.declarations.len;
+    if (n != 0u) {
+        mb_strbuf_reserve(out, n);
+        memmove(out->data + start + n, out->data + start, out->len - start + 1u);
+        memcpy(out->data + start, storage.declarations.data, n);
+        out->len += n;
+        mb_strbuf_free(&storage.declarations);
+    }
+    return value;
+}
+
 static MbStr emit_expr(MbEmitter *em, const MbExpr *e) {
     const MbLocalAlias *saved_aliases = em->local_aliases;
     unsigned place_depth = em->place_depth;
@@ -5552,7 +5646,10 @@ static MbStr emit_expr(MbEmitter *em, const MbExpr *e) {
             for_label = em_push_label(em, e->label, true, mb_str_empty(), NULL);
         }
     }
-    MbStr result = emit_expr_inner(em, e);
+    bool owns_result = em->result_storage == NULL && e != NULL &&
+        (e->kind == MB_EXPR_MATCH || e->kind == MB_EXPR_IF || e->kind == MB_EXPR_BLOCK) &&
+        !mb_type_is_c_void(e->resolved_ty);
+    MbStr result = owns_result ? emit_result_expr(em, e) : emit_expr_inner(em, e, place_depth != 0u);
     if (for_label != NULL) {
         if (for_label->used_brk) {
             iter_line(em, iter_format(em, "_mb_brk_%u:;", (unsigned)for_label->id));
@@ -6222,7 +6319,7 @@ static MbStr emit_layout_value(MbEmitter *em, const MbType *element, MbStr count
         (int)count.len, count.ptr, tag.ptr, tag.ptr);
 }
 
-static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
+static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e, bool as_place) {
     MbStrBuf sb;
     MbStr res;
 
@@ -6856,7 +6953,10 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                         mb_strbuf_free(&sb);
                         return emit_coerce(em, opv, slice_expr_repr(e->lhs, &slice_repr), e->resolved_ty);
                     }
-                    if (!expr_is_c99_lvalue(e->lhs)) {
+                    /* Array literals already have addressable backing storage. */
+                    if (!expr_is_c99_lvalue(e->lhs) &&
+                        !(e->lhs->kind == MB_EXPR_ARRAY_LIT && e->lhs->resolved_ty != NULL &&
+                          e->lhs->resolved_ty->array_len != 0u)) {
                         MbStr tmp = em_fresh_tmp(em, "_mb_rv");
                         em_indent(em);
                         push_c_decl(em->out, e->lhs->resolved_ty, tmp);
@@ -15998,30 +16098,36 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 e->rt_method == MB_RT_SLICE_SORT_UNSTABLE) {
                 bool by = e->rt_method == MB_RT_SLICE_SORT_BY;
                 bool by_key = e->rt_method == MB_RT_SLICE_SORT_BY_KEY;
-                const MbType *lt = e->lhs->resolved_ty;
+                bool unstable = mb_str_eq_cstr(e->name, "sort_unstable") ||
+                                mb_str_eq_cstr(e->name, "sort_unstable_by") ||
+                                mb_str_eq_cstr(e->name, "sort_unstable_by_key");
+                MbType repr;
+                const MbType *lt = slice_expr_repr(e->lhs, &repr);
                 const MbType *base = lt != NULL && lt->kind == MB_TY_REF ? lt->inner : lt;
                 const MbType *elt = base != NULL ? base->inner : NULL;
                 bool is_arr = base != NULL && base->kind == MB_TY_ARRAY;
                 const MbItem *fn = (by || by_key) ? em->prog->fns[e->resolved_fn_idx] : NULL;
-                MbStr fval = fn != NULL ? emit_expr(em, e->args[0]) : mb_str_empty();
+                MbStr fval = mb_str_empty();
                 MbStr sl = em_fresh_tmp(em, "_mb_srt");
-                MbStr si = em_fresh_tmp(em, "_mb_si");
-                MbStr sj = em_fresh_tmp(em, "_mb_sj");
-                MbStr key = em_fresh_tmp(em, "_mb_sk");
-                MbStr cmp = em_fresh_tmp(em, "_mb_cmp");
                 MbStr items;
                 MbStr len;
-                MbStr at_i;
-                MbStr at_j;
-                MbStr prev;
-                MbStr sort_key = key;
+                if (elt == NULL) {
+                    em_error(em, e->span, "cannot lower sort with an unresolved element type");
+                    return mb_str_empty();
+                }
+                recv = emit_slice_value(em, recv, lt);
                 if (is_arr) {
-                    items = iter_format(em, "(%.*s)", (int)recv.len, recv.ptr);
+                    MbType ptr = { .kind = MB_TY_RAW_PTR, .inner = base->inner, .is_mut = true };
+                    iter_decl(em, &ptr, sl, mb_arena_strdup(em->arena, recv));
+                    items = sl;
                     len = iter_format(em, "((size_t)%lluu)", (unsigned long long)base->array_len);
                 } else {
-                    iter_decl(em, lt, sl, mb_arena_strdup(em->arena, recv));
+                    iter_decl(em, base, sl, mb_arena_strdup(em->arena, recv));
                     items = iter_format(em, "%s.ptr", sl.ptr);
                     len = iter_format(em, "%s.len", sl.ptr);
+                }
+                if (fn != NULL) {
+                    fval = emit_value_temp(em, e->args[0]->resolved_ty, emit_expr(em, e->args[0]));
                 }
                 const MbType *bytes = by || by_key ? NULL : sort_byte_key(em, elt);
                 if (bytes != NULL) {
@@ -16033,9 +16139,18 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                                               items.ptr, len.ptr, (unsigned long long)bytes->array_len));
                     return mb_str_empty();
                 }
-                at_i = iter_format(em, "%s[%s]", items.ptr, si.ptr);
-                at_j = iter_format(em, "%s[%s]", items.ptr, sj.ptr);
-                prev = iter_format(em, "%s[%s - 1u]", items.ptr, sj.ptr);
+                if (unstable) {
+                    emit_slice_heapsort(em, e, elt, items, len, fval);
+                    return mb_str_empty();
+                }
+                MbStr si = em_fresh_tmp(em, "_mb_si");
+                MbStr sj = em_fresh_tmp(em, "_mb_sj");
+                MbStr key = em_fresh_tmp(em, "_mb_sk");
+                MbStr cmp = em_fresh_tmp(em, "_mb_cmp");
+                MbStr sort_key = mb_str_empty();
+                MbStr at_i = iter_format(em, "%s[%s]", items.ptr, si.ptr);
+                MbStr at_j = iter_format(em, "%s[%s]", items.ptr, sj.ptr);
+                MbStr prev = iter_format(em, "%s[%s - 1u]", items.ptr, sj.ptr);
                 iter_line(em, iter_format(em, "for (size_t %s = 1u; %s < %s; %s += 1u) {",
                                           si.ptr, si.ptr, len.ptr, si.ptr));
                 em->indent += 1u;
@@ -16047,28 +16162,14 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 iter_line(em, iter_format(em, "size_t %s = %s;", sj.ptr, si.ptr));
                 iter_line(em, iter_format(em, "while (%s > 0u) {", sj.ptr));
                 em->indent += 1u;
-                iter_line(em, iter_format(em, "int %s = 0;", cmp.ptr));
-                if (by) {
-                    em_indent(em);
-                    mb_strbuf_push_str(em->out, iter_format(em, "%s = ", cmp.ptr));
-                    push_fn_c_name(em, em->out, fn);
-                    mb_strbuf_push_str(em->out, iter_format(em, "(&(%.*s), &%s, &%s);\n",
-                                                           (int)fval.len, fval.ptr, prev.ptr, key.ptr));
-                } else if (by_key) {
-                    MbStr prev_key = em_fresh_tmp(em, "_mb_skp");
-                    emit_slice_key_call(em, fn, prev_key, fval, prev);
-                    emit_cmp_value(em, fn->ret_ty, prev_key, sort_key, cmp, false, e->span, 0u);
-                } else if (elt != NULL) {
-                    emit_cmp_value(em, elt, prev, key, cmp, false, e->span, 0u);
-                } else {
-                    em_error(em, e->span, "cannot lower sort with an unresolved element type");
-                }
+                emit_sort_compare(em, e, elt, fval, prev, key, sort_key, cmp);
                 iter_line(em, iter_format(em, "if (%s <= 0) { break; }", cmp.ptr));
                 emit_element_copy(em, elt, at_j, prev, key, false);
                 iter_line(em, iter_format(em, "%s -= 1u;", sj.ptr));
                 em->indent -= 1u;
                 iter_line(em, mb_str_from_cstr("}"));
                 emit_element_copy(em, elt, at_j, key, key, false);
+                if (by_key) { emit_drop_value(em, fn->ret_ty, iter_format(em, "&%s", sort_key.ptr)); }
                 em->indent -= 1u;
                 iter_line(em, mb_str_from_cstr("}"));
                 return mb_str_empty();
@@ -20509,11 +20610,13 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
             }
             {
                 MbStr tmp = em_fresh_tmp(em, "_mb_arr");
-                em_indent(em);
-                push_c_decl(em->out, e->resolved_ty, tmp);
-                mb_strbuf_push_cstr(em->out, ";\n");
+                MbResultStorage *storage = as_place ? em->result_storage : NULL;
+                MbStrBuf *decl = storage != NULL ? &storage->declarations : em->out;
+                push_indent(decl, storage != NULL ? storage->indent : em->indent);
+                push_c_decl(decl, e->resolved_ty, tmp);
+                mb_strbuf_push_cstr(decl, ";\n");
                 if (e->is_array_repeat) {
-                    MbStr iv = emit_expr(em, e->lhs);
+                    MbStr iv = emit_value_temp(em, e->lhs->resolved_ty, emit_expr(em, e->lhs));
                     MbStr idx = em_fresh_tmp(em, "_mb_i");
                     bool elem_is_arr = (e->resolved_ty != NULL && e->resolved_ty->inner != NULL &&
                                         e->resolved_ty->inner->kind == MB_TY_ARRAY);

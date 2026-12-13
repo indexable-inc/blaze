@@ -671,6 +671,8 @@ exact-tree Rule-68 smoke), open and merge the PR, and clean up the worktree.
 
 ## 3-layer exploration, diagnosis, big-edit & pre-test review pyramid
 
+If `difft` panics on a non-UTF-8 environment variable, use `git diff --no-ext-diff -- <path>`.
+
 For heavy codebase exploration, bug diagnosis, big/mechanical code edits, and pre-test diff review:
 
 1. **Deterministic `blaze codemod` first (where syntax-driven):** run `blaze codemod` (or `astlog` / `ast-grep`) for mechanical token-pattern, path-rename, and AST rewrites.
