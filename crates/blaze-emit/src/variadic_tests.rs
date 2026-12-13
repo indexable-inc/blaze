@@ -194,10 +194,13 @@ fn windows_variadic_va_start_spans_saved_registers_and_stacked_arguments() {
         assert!(record.unwind_frame.is_none(), "a plain frame would give the wrong entry SP");
         let code: Vec<u32, Global> =
             record.code.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
-        assert_eq!(code[0], enc::stp_pre(FP, LR, SP, -80));
-        for (pair, offset) in [(0, 16), (2, 32), (4, 48), (6, 64)] {
-            assert!(code.contains(&enc::stp_off(pair, pair + 1, FP, offset)));
-        }
+        // The PE unwinder recognizes these six instructions in sequence because
+        // the portable frame word cannot express the 64-byte argument area.
+        assert_eq!(&code[..6], &[
+            enc::stp_pre(FP, LR, SP, -80), enc::add_imm(FP, SP, 0, false),
+            enc::stp_off(0, 1, FP, 16), enc::stp_off(2, 3, FP, 32),
+            enc::stp_off(4, 5, FP, 48), enc::stp_off(6, 7, FP, 64),
+        ]);
         let first = 16 + 8 * u32::try_from(count).expect("small argument count");
         assert!(code.contains(&enc::add_imm(X9, FP, first, false)));
         assert!(code.contains(&enc::ldp_post(FP, LR, SP, 80)));
