@@ -78,6 +78,7 @@ pub const DIR_EXPORT: usize = 0;
 pub const DIR_IMPORT: usize = 1;
 pub const DIR_EXCEPTION: usize = 3;
 pub const DIR_BASERELOC: usize = 5;
+pub const DIR_TLS: usize = 9;
 pub const DIR_IAT: usize = 12;
 pub const NUM_DATA_DIRECTORIES: usize = 16;
 const NUM_DATA_DIRECTORIES_U32: u32 = 16;
@@ -1874,6 +1875,52 @@ pub fn verify_pe32plus(file: &[u8]) -> Result<VerifiedPeFacts, PeVerifyError> {
         reloc_block_count,
         reloc_dir64_count,
     })
+}
+
+// The directory is located by RVA, but its pointers are absolute virtual addresses.
+fn tls_rva(va: u64, base: u64, what: &'static str) -> Result<u32, PeVerifyError> {
+    let delta = va.checked_sub(base).ok_or(PeVerifyError::Field { what, value: va })?;
+    u32::try_from(delta).map_err(|_| PeVerifyError::Field { what, value: va })
+}
+
+fn verify_tls(
+    file: &[u8],
+    secs: &[VerifiedSection],
+    dir: (u32, u32),
+    image_base: u64,
+) -> Result<(), PeVerifyError> {
+    let (rva, size) = dir;
+    if size == 0 {
+        return Ok(());
+    }
+    if size < 40 {
+        return Err(PeVerifyError::Bounds { what: "tls.directory", at: rva });
+    }
+    let at = rva_range_to_file_offset(secs, rva, size)
+        .ok_or(PeVerifyError::Bounds { what: "tls.directory", at: rva })?;
+    let start = read_u64(file, at, "tls.start")?;
+    let end = read_u64(file, at + 8, "tls.end")?;
+    if start != 0 || end != 0 {
+        let first = tls_rva(start, image_base, "tls.start")?;
+        let past = tls_rva(end, image_base, "tls.end")?;
+        if past < first || (past > first && rva_range_to_file_offset(secs, first, past - first).is_none()) {
+            return Err(PeVerifyError::Bounds { what: "tls.template", at: first });
+        }
+    }
+    let index = tls_rva(read_u64(file, at + 16, "tls.index")?, image_base, "tls.index")?;
+    let section = find_section_for_rva_range(secs, index, 4)
+        .ok_or(PeVerifyError::Bounds { what: "tls.index", at: index })?;
+    if section.characteristics & IMAGE_SCN_MEM_WRITE == 0 {
+        return Err(PeVerifyError::Field { what: "tls.read_only_index", value: u64::from(index) });
+    }
+    let callbacks = read_u64(file, at + 24, "tls.callbacks")?;
+    if callbacks != 0 {
+        let list = tls_rva(callbacks, image_base, "tls.callbacks")?;
+        if find_section_for_rva_range(secs, list, 8).is_none() {
+            return Err(PeVerifyError::Bounds { what: "tls.callbacks", at: list });
+        }
+    }
+    Ok(())
 }
 
 fn verify_imports(
@@ -3867,6 +3914,27 @@ mod tests {
             assert!(dll_facts.is_dll);
             assert!(dll_facts.export_count == 1);
             assert!(dll_facts.reloc_dir64_count == 2);
+            if platform == Platform::WindowsArm64 {
+                let locals = [Data {
+                    target: Target { space: Space::Tls, symbol: Symbol::of_name("thread_counter") },
+                    bytes: &[42, 0, 0, 0],
+                    align: 4,
+                    words: &[],
+                    outside: &[],
+                    place: DataPlace::Writable,
+                }];
+                let with_tls = RecordsProgramIn { data: &locals, ..prog };
+                let mut image = AVec::new_in(alloc);
+                ok(export_records(&with_tls, platform, &mut image, alloc), "export Windows TLS");
+                let verified = ok(verify_pe32plus(&image), "verify Windows TLS");
+                assert!(verified.reloc_dir64_count == 4);
+                let opt = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN;
+                let dir = opt + 112 + DIR_TLS * 8;
+                assert!(bytes::get32(&image, dir) != 0);
+                assert!(bytes::get32(&image, dir + 4) == 40);
+                bytes::set32(&mut image, dir + 4, 32);
+                assert!(matches!(verify_pe32plus(&image), Err(PeVerifyError::Bounds { what: "tls.directory", .. })));
+            }
         }
 
         drop(x64_rec_bytes);

@@ -310,6 +310,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 .ok_or(EmitError::Data { row, why: "an addend past what a word holds" })?;
             with alloc = form.unwind.alloc.handle() { form.words.push(WordRow { at: word, to, addend }); }
         }
+        // A PE ARM64 function range is measured in instruction words. A trailing
+        // inline data row may have any byte length. Pad after the row so all
+        // addresses and the instruction-only count in form.insts stay unchanged.
+        if self.isa.os == crate::Os::Windows {
+            self.pad_to(4);
+        }
         self.settle(0, 0, &form.data_at)
     }
 }
