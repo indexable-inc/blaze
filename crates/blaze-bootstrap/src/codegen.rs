@@ -31,7 +31,7 @@ pub struct LinkedBinary<'a> {
 
 struct BootstrapNames<'a, 'b> {
     callee_names: &'a [CalleeTarget<'a>],
-    static_symbols: &'a [Symbol],
+    static_names: &'a [Named<'a>],
     vtable_symbols: &'a [Symbol],
     tls_symbols: &'a [Symbol],
     runtime: &'a BootstrapDeclares<'b>,
@@ -49,9 +49,7 @@ impl Names for BootstrapNames<'_, '_> {
                 CalleeTarget::Internal(sym) => Some(Named::Symbol(*sym)),
                 CalleeTarget::ExternalC(name) => Some(Named::C(name)),
             },
-            Outside::Static(place) => {
-                self.static_symbols.get(place as usize).copied().map(Named::Symbol)
-            }
+            Outside::Static(place) => self.static_names.get(place as usize).copied(),
             Outside::Vtable(place) => self.vtable_symbols.get(place as usize).copied().map(Named::Symbol),
             Outside::Tls(place) => self.tls_symbols.get(place as usize).copied().map(Named::Symbol),
             Outside::TlsDesc => Some(Named::Symbol(self.runtime.descriptor)),
@@ -138,7 +136,7 @@ fn tls_record<'a>(
     }
     let names = BootstrapNames {
         callee_names: &callees,
-        static_symbols: &[],
+        static_names: &[],
         vtable_symbols: &[],
         tls_symbols: &[],
         runtime,
@@ -208,15 +206,16 @@ pub fn emit_and_link<'a>(
             callee_targets.push(CalleeTarget::Internal(sym));
         }
 
-        let mut static_syms: AVec<'a, Symbol> =
+        let mut static_names: AVec<'a, Named<'_>> =
             AVec::with_capacity_in(compiled.built.statics.len(), alloc);
         for &st_item in compiled.built.statics.iter() {
-            let sym = program
-                .static_symbols
-                .get(&st_item)
-                .copied()
-                .unwrap_or_else(|| Symbol(code_id_of(st_item).0));
-            static_syms.push(sym);
+            let name = match program.extern_c_statics.get(&st_item) {
+                Some(&(name, false)) => Named::C(name),
+                Some(&(name, true)) => Named::WeakC(name),
+                None => Named::Symbol(program.static_symbols.get(&st_item).copied()
+                    .unwrap_or_else(|| Symbol(code_id_of(st_item).0))),
+            };
+            static_names.push(name);
         }
 
         let mut vtable_symbols = AVec::with_capacity_in(compiled.built.vtables.len(), alloc);
@@ -241,7 +240,7 @@ pub fn emit_and_link<'a>(
         }
         let names = BootstrapNames {
             callee_names: &callee_targets,
-            static_symbols: &static_syms,
+            static_names: &static_names,
             vtable_symbols: &vtable_symbols,
             tls_symbols: &tls_symbols,
             runtime: &runtime,
@@ -328,7 +327,7 @@ pub fn emit_and_link<'a>(
             bytes: st.bytes.as_slice(),
             align: st.align,
             words: st.words.as_slice(),
-            outside: &[],
+            outside: st.outside.as_slice(),
             place,
         });
     }

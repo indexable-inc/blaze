@@ -113,6 +113,7 @@ pub struct CompiledStatic<'a> {
     pub align: u32,
     pub mutable: bool,
     pub words: AVec<'a, DataWord>,
+    pub outside: AVec<'a, (Symbol, &'a str)>,
 }
 
 /// Complete compiled program produced by the offline Stage-1 front end.
@@ -123,6 +124,8 @@ pub struct CompiledProgram<'a> {
     pub statics: AVec<'a, CompiledStatic<'a>>,
     /// Maps each foreign `extern "C"` declaration item to its C symbol name.
     pub extern_c_fns: Map<ItemKey, AString<'a>, FixedState, Alloc<'a>>,
+    /// Maps foreign static declarations to their C names and weak linkage.
+    pub extern_c_statics: Map<ItemKey, (&'a str, bool), FixedState, Alloc<'a>>,
     /// Maps every compiled (or trait-resolved) `InstanceKey` to its canonical `Symbol`.
     pub instance_symbols: Map<InstanceKey, Symbol, FixedState, Alloc<'a>>,
     /// Maps every referenced `static` item to its canonical `Symbol`.
@@ -3223,6 +3226,10 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let flags = view.head[head::FLAGS];
         let mutable = (flags & sig::MUT) != 0;
         let has_body = (flags & sig::HAS_BODY) != 0;
+        let symbol = match parse_fn_meta(&view, flags).symbol {
+            Some((attr, written)) if !has_body => self.symbol_value(tc_key, info, attr, written).map(Some),
+            _ => Ok(None),
+        };
         let mut thread_local = false;
         let mut extern_weak = false;
         if let Ok(rows) = view.rows(view.list(head::ATTRS)) {
@@ -3303,7 +3310,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 is_nounwind: false,
                 is_track_caller: false,
                 no_mangle: false,
-                symbol: Ok(None),
+                symbol,
                 fn_attrs: FnAttrs::default(),
             },
         );
@@ -3433,7 +3440,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let scope_key = self.item_owner(info)?;
         for (_, child) in outline.children(Some(block_idx)) {
             let attrs = blaze_scope::task::item_attrs(&c.cfg, &outline, child, block, alloc);
-            if !attrs.cfg_ok || !matches!(child.detail, ItemDetail::Fn { .. }) {
+            if !attrs.cfg_ok || !matches!(child.detail, ItemDetail::Fn { .. } | ItemDetail::Static { .. }) {
                 continue;
             }
             let spelling = child.text(block, child.name.ok_or_else(malformed)?);
@@ -3453,9 +3460,15 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 local_marks,
                 local_location: None,
             };
-            let mut params = ParamScope::empty(alloc);
             self.enclosing_blocks.insert(key, (item, scope));
-            if self.lower_fn_head(key, decl, &mut params, &[])?.is_none() {
+            let lowered = if matches!(child.detail, ItemDetail::Static { .. }) {
+                self.lower_static_head(key, decl)?;
+                self.statics.contains_key(&key)
+            } else {
+                let mut params = ParamScope::empty(alloc);
+                self.lower_fn_head(key, decl, &mut params, &[])?.is_some()
+            };
+            if !lowered {
                 self.enclosing_blocks.remove(&key);
                 continue;
             }
@@ -6289,8 +6302,10 @@ pub fn compile_reachable<'a>(
     let mut statics = AVec::new_in(alloc);
     let mut tables = Tables::new(alloc);
     let mut static_records = AVec::new_in(alloc);
+    let mut static_cursor = 0usize;
     let mut built_cursor = 0usize;
     let mut extern_c_fns = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
+    let mut extern_c_statics = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     let mut instance_symbols = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
     let mut static_symbols = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
     let mut referenced_statics = AVec::new_in(alloc);
@@ -6321,8 +6336,28 @@ pub fn compile_reachable<'a>(
             statics.push(data);
             continue;
         }
-        if cursor == queue.len() && static_records.len() < referenced_statics.len() {
-            let item = referenced_statics[static_records.len()];
+        if cursor == queue.len() && static_cursor < referenced_statics.len() {
+            let item = referenced_statics[static_cursor];
+            static_cursor += 1;
+            if let Some(sig) = world.fn_sigs.get(&item)
+                && !sig.has_body
+            {
+                let info = world.items[&item];
+                let name = match &sig.symbol {
+                    Ok(symbol) => symbol.or(info.name).ok_or_else(|| BootstrapError::Front(fmt_msg(
+                        format_args!("foreign static {item:?} has no name"), alloc,
+                    )))?,
+                    Err(why) => return Err(BootstrapError::Front(AString::from_str_in(why.as_str(), alloc))),
+                };
+                let kind = world.statics[&item];
+                if kind.thread_local {
+                    return Err(BootstrapError::Build(fmt_msg(
+                        format_args!("foreign thread-local static `{name}` is not supported"), alloc,
+                    )));
+                }
+                extern_c_statics.insert(item, (name, kind.extern_weak));
+                continue;
+            }
             let key = world.eval_const_settled(item, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes)?;
             static_records.push((item, key));
             let record = &world.const_store.records[&key];
@@ -6925,6 +6960,7 @@ pub fn compile_reachable<'a>(
                 && world.statics.get(&st_item).is_some_and(|s| s.mutable))
                 || data_alloc.mutable;
             let mut words = AVec::with_capacity_in(data_alloc.relocs.len(), alloc);
+            let mut outside = AVec::new_in(alloc);
             for reloc in data_alloc.relocs.iter() {
                 let addend = bytes
                     .get(reloc.offset as usize..reloc.offset as usize + 8)
@@ -6939,12 +6975,19 @@ pub fn compile_reachable<'a>(
                         )))?,
                     }),
                     DataTarget::Static(skey) => {
-                        let space = if world.statics.get(&skey).is_some_and(|s| s.thread_local) {
-                            Space::Tls
+                        if let Some(&(name, weak)) = extern_c_statics.get(&skey) {
+                            let symbol = Symbol::of_name(name);
+                            outside.push((symbol, name));
+                            let space = if weak { Space::WeakOutside } else { Space::Outside };
+                            Some(Target { space, symbol })
                         } else {
-                            Space::Static
-                        };
-                        Some(Target { space, symbol: static_symbols[&skey] })
+                            let space = if world.statics.get(&skey).is_some_and(|s| s.thread_local) {
+                                Space::Tls
+                            } else {
+                                Space::Static
+                            };
+                            Some(Target { space, symbol: static_symbols[&skey] })
+                        }
                     }
                     DataTarget::Fn(fkey) => Some(Target { space: Space::Func, symbol: instance_symbols[&fkey] }),
                     DataTarget::Vtable(key) => {
@@ -6962,6 +7005,7 @@ pub fn compile_reachable<'a>(
                 align,
                 mutable,
                 words,
+                outside,
             });
         }
     }
@@ -6975,6 +7019,7 @@ pub fn compile_reachable<'a>(
         functions,
         statics,
         extern_c_fns,
+        extern_c_statics,
         instance_symbols,
         static_symbols,
         vtable_symbols: tables.symbols,
@@ -7235,6 +7280,7 @@ impl<'a> Tables<'a> {
             align: 8,
             mutable: false,
             words,
+            outside: AVec::new_in(alloc),
         })
     }
 }

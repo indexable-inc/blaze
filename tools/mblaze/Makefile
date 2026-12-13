@@ -222,12 +222,13 @@ gate-d: stage1-blaze-bootstrap
 	cd ../.. && "$(abspath $(STAGE1_BIN))" build -p blaze-cli --bin blaze -o "$(abspath $(STAGE1_SMOKE_DIR))/stage2-blaze"
 endif
 
-STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
+STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-extern-static test-stage1-shim test-stage1-cli stage1-front-smoke
 .PHONY: test-stage1-println $(STAGE1_CHECKS)
 test-stage1-println: test-stage1-hello test-stage1-front
 
 test-stage1-hello: pkg = hello_println
 test-stage1-front stage1-front-smoke: pkg = front-smoke
+test-stage1-extern-static: pkg = extern-static
 test-stage1-shim: pkg = blaze-fact-shim
 test-stage1-cli: pkg = blaze-cli
 
@@ -251,6 +252,7 @@ $(STAGE1_CHECKS):
 	            printf '%s\n' 'version = 4' '' '[[package]]' 'name = "hello_println"' 'version = "0.1.0"' > "$$work/Cargo.lock"; \
 	        fi ;; \
 	    front-smoke) manifest=crates/blaze-bootstrap/tests/front/Cargo.toml ;; \
+	    extern-static) manifest=crates/blaze-bootstrap/tests/extern-static/Cargo.toml ;; \
 	    blaze-cli) name=blaze; dest="$$out/stage2"; set -- --bin blaze ;; \
 	esac; \
 	bin="$$work/$$name"; \
