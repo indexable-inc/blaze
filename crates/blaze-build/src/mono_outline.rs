@@ -727,6 +727,25 @@ pub(crate) fn visit_extended_temps(
                 expr = operand;
             }
             Expr::Tuple { elems } | Expr::Array { elems } => break elems,
+            // As in borrow checking's mark_extended, only the result expressions
+            // extend, never the condition, scrutinee or guards.
+            Expr::If { then, else_, .. } => {
+                if visit_extended_temps(body, checked, then, visit)? {
+                    return Some(true);
+                }
+                let Some(otherwise) = else_ else {
+                    return Some(false);
+                };
+                expr = otherwise;
+            }
+            Expr::Match { arms, .. } => {
+                for arm in body.arms.get(arms.range())? {
+                    if visit_extended_temps(body, checked, arm.body, visit)? {
+                        return Some(true);
+                    }
+                }
+                return Some(false);
+            }
             Expr::Call { callee, args } => {
                 if matches!(expr_def(checked, callee), Some(Def::Ctor { .. })) {
                     break args;
@@ -753,9 +772,7 @@ pub(crate) fn visit_extended_temps(
             | Expr::Local(_)
             | Expr::Path(_)
             | Expr::Block { tail: None, .. }
-            | Expr::If { .. }
             | Expr::Let { .. }
-            | Expr::Match { .. }
             | Expr::Loop { .. }
             | Expr::Break { .. }
             | Expr::Continue { .. }

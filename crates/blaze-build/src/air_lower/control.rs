@@ -108,24 +108,22 @@ using alloc: Alloc<'a> {
                 self.result(tail, dest, span)?;
             }
         }
-        let keep_tail = self.current.is_some()
-            && tail.is_some()
+        let keep_tail = tail.is_some()
             && suffix.is_none()
             && self.body.expr_edition(expr) != blaze_typeck::Edition::E2024
             && exit.is_none();
         if self.current.is_some() {
+            self.run_defers(defer_mark, span)?;
             if keep_tail {
-                self.run_defers(defer_mark, span)?;
                 self.drop_range(mark, before_tail, span)?;
                 self.remove_live_range(mark, before_tail);
             } else {
-                self.exit_scope(mark, defer_mark, span)?;
+                self.finish_initializer(mark, self.live.len(), span)?;
             }
             if let Some(exit) = exit {
                 self.emit(StmtKind::Goto(exit), span)?;
             }
-        }
-        if !keep_tail {
+        } else {
             self.live.truncate(mark);
         }
         self.defers.truncate(defer_mark);
@@ -187,18 +185,20 @@ using alloc: Alloc<'a> {
                 // A reference initializer extends storage through the let scope.
                 let mark = self.live.len();
                 let defers = self.defers.len();
+                let extended = self.extended_temps(init, false)?;
+                let outer = core::mem::replace(&mut self.active_extended, extended);
                 self.lower_into(init, place)?;
                 if self.current.is_some() {
-                    let extended = self.extended_temps(init, false)?;
-                    if extended.is_empty() {
+                    if self.active_extended.is_empty() {
                         self.exit_scope(mark, defers, self.span(init))?;
                         self.live.truncate(mark);
                         self.defers.truncate(defers);
                     } else {
                         self.live[mark - 1..].rotate_left(1);
-                        self.finish_initializer(mark - 1, self.live.len() - 1, &extended, span)?;
+                        self.finish_initializer(mark - 1, self.live.len() - 1, span)?;
                     }
                 }
+                self.active_extended = outer;
             }
             return self.bind(pat, place);
         }
@@ -214,6 +214,8 @@ using alloc: Alloc<'a> {
         }
         let mark = self.live.len();
         let defers = self.defers.len();
+        let extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
+        let outer = core::mem::replace(&mut self.active_extended, extended);
         let source = self.place_base(init)?;
         let after_init = self.live.len();
         let mut choice = Vec::new_in(self.backing);
@@ -247,8 +249,9 @@ using alloc: Alloc<'a> {
             self.emit(StmtKind::Unreachable, span)?;
             self.begin(matched)?;
         }
-        let extended = self.extended_temps(init, self.pattern_extends_temps(pat)?)?;
-        self.finish_initializer(mark, after_init, &extended, span)
+        self.finish_initializer(mark, after_init, span)?;
+        self.active_extended = outer;
+        Ok(())
     }
 
     fn pattern_extends_temps(&self, pat: PatId) -> Result<bool, BuildError> {
@@ -320,9 +323,9 @@ using alloc: Alloc<'a> {
         &mut self,
         start: usize,
         end: usize,
-        extended: &[ExprId],
         span: Span,
     ) -> Result<(), BuildError> {
+        let extended = &self.active_extended;
         if extended.is_empty() {
             self.drop_range(start, end, span)?;
             self.remove_live_range(start, end);
@@ -351,6 +354,22 @@ using alloc: Alloc<'a> {
         }
         self.drop_range(first_short, end, span)?;
         self.remove_live_range(first_short, end);
+        Ok(())
+    }
+
+    // A branch can lend a temporary to the enclosing let. Keep its storage live on
+    // the edge to the join, but don't schedule its cleanup in a sibling branch.
+    // Drop elaboration at scope exit tests which locals were initialized.
+    fn finish_branch(
+        &mut self,
+        mark: usize,
+        defers: usize,
+        joined: &mut Vec<super::Live, A>,
+        span: Span,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a> {
+        self.run_defers(defers, span)?;
+        self.finish_initializer(mark, self.live.len(), span)?;
+        joined.extend_from_slice(&self.live[mark..]);
         Ok(())
     }
 
@@ -446,9 +465,12 @@ using alloc: Alloc<'a> {
             self.condition(cond, fail, mark, defers)?;
             mark
         };
+        let mut joined = Vec::new_in(self.backing);
         self.lower_into(then, dest)?;
         if self.current.is_some() {
-            self.exit_scope(mark, defers, span)?;
+            self.finish_branch(keep, defers, &mut joined, span)?;
+            // A pre-2024 if-let scrutinee is still needed on the failure edge.
+            self.drop_range(mark, keep, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
         self.live.truncate(keep);
@@ -456,13 +478,14 @@ using alloc: Alloc<'a> {
         self.begin(fail)?;
         self.result(else_, dest, span)?;
         if self.current.is_some() {
-            self.exit_scope(mark, defers, span)?;
+            self.finish_branch(mark, defers, &mut joined, span)?;
             self.emit(StmtKind::Goto(join), span)?;
         }
         self.live.truncate(mark);
         self.defers.truncate(defers);
         if self.has_jump(join) {
             self.begin(join)?;
+            self.live.extend(joined);
         }
         Ok(())
     }
@@ -595,6 +618,7 @@ using alloc: Alloc<'a> {
             .get(start..start + arms.len as usize)
             .ok_or(malformed("AIR match arms"))?;
         let join = self.block(BlockKind::Normal)?;
+        let mut joined = Vec::new_in(self.backing);
         for arm in arms {
             let bindings = self.pattern_bindings(arm.pat, None)?;
             let mut choice = Vec::new_in(self.backing);
@@ -633,7 +657,7 @@ using alloc: Alloc<'a> {
                 }
                 self.lower_into(arm.body, dest)?;
                 if self.current.is_some() {
-                    self.exit_scope(mark, defers, span)?;
+                    self.finish_branch(mark, defers, &mut joined, span)?;
                     self.emit(StmtKind::Goto(join), span)?;
                 }
                 self.live.truncate(mark);
@@ -648,9 +672,14 @@ using alloc: Alloc<'a> {
         self.emit(StmtKind::Unreachable, span)?;
         if self.has_jump(join) {
             self.begin(join)?;
-            self.exit_scope(outer, outer_defers, span)?;
+            let after_scrutinee = self.live.len();
+            self.live.extend(joined);
+            self.run_defers(outer_defers, span)?;
+            self.drop_range(outer, after_scrutinee, span)?;
+            self.remove_live_range(outer, after_scrutinee);
+        } else {
+            self.live.truncate(outer);
         }
-        self.live.truncate(outer);
         self.defers.truncate(outer_defers);
         Ok(())
     }

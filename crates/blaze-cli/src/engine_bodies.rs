@@ -3991,9 +3991,12 @@ fn run_member_setup_stage2<'f, 'r, 'snap>(
             let narrow = NonZeroU32::new(u32::try_from(worker_count).unwrap_or(1)).unwrap_or(workers);
             scope.narrow_workers(narrow, Class::Foreground);
             let mut running = Vec::with_capacity_in(worker_count, g);
+            let checkout = crate::source_tree::CheckoutBinding::capture();
             for worker_out in worker_outs.iter_mut() {
                 let cursor = &cursor;
+                let worker_checkout = checkout.clone();
                 running.push(scope.may_overlap("engine members setup worker", 4 << 20, move |cx: &Cx| {
+                    let _checkout = worker_checkout.enter();
                     run_member_setup_worker(cx, ctx, jobs, work_order_slice, cursor, worker_out);
                     Ok::<(), Infallible>(())
                 }));
@@ -8305,9 +8308,12 @@ impl<'f> BodiesStage<'f> {
                 let scope = cx.scope();
                 scope.narrow_workers(handles.workers, Class::Foreground);
                 let mut running = Vec::with_capacity_in(worker_count, heap.alloc());
+                let checkout = crate::source_tree::CheckoutBinding::capture();
                 for (worker_id, worker_out) in worker_outs.iter_mut().enumerate() {
                     let shared = &shared;
+                    let worker_checkout = checkout.clone();
                     running.push(scope.may_overlap("engine bodies worker", BODIES_FRAME, move |cx: &Cx| {
+                        let _checkout = worker_checkout.enter();
                         run_worker_stealing(cx, shared, runs_slice, queues_slice, worker_id, clock, worker_out, alloc, at_phase);
                         Ok::<(), Infallible>(())
                     }));

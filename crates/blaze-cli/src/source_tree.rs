@@ -416,6 +416,61 @@ fn checkout_temporary(leaf: &str, expected: &[(String, bool)]) -> bool {
     })
 }
 
+/// Project links as ordinary files for both virtual reads and native inputs.
+/// Keep the original namespace immutable throughout resolution. In particular,
+/// a link inside an aliased directory is relative to its original parent.
+fn expand_pack_links(
+    files: &mut BTreeMap<String, Vec<u8>>,
+    links: &BTreeMap<String, String>,
+    executables: &mut BTreeSet<String>,
+    mut remaining: u64,
+) -> Result<(), String> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let limits = blaze_git_fetch::TreeLimits::SHIPPED;
+    let mut resolved = BTreeMap::new();
+    for path in links.keys() {
+        let prefix = dir_prefix(path);
+        if paths_under(files, &prefix).next().is_some() || paths_under(links, &prefix).next().is_some() {
+            return Err(format!("Git symlink also names a directory at {path}"));
+        }
+        let target = crate::remote_checkout::resolve_pack_link(path, links, files)?;
+        resolved.insert(path.clone(), target);
+    }
+    let mut pending: Vec<_> = resolved.iter().map(|(path, target)| (path.clone(), target.clone())).collect();
+    let mut aliases = BTreeMap::new();
+    while let Some((alias, target)) = pending.pop() {
+        if let Some(bytes) = files.get(&target) {
+            remaining = remaining.checked_sub(bytes.len() as u64)
+                .ok_or_else(|| format!("Git working tree exceeds byte limit at {alias}"))?;
+            if executables.contains(&target) {
+                executables.insert(alias.clone());
+            }
+            aliases.insert(alias, bytes.clone());
+            continue;
+        }
+        let prefix = dir_prefix(&target);
+        let mut children = paths_under(files, &prefix).chain(paths_under(&resolved, &prefix)).peekable();
+        if children.peek().is_none() {
+            return Err(format!("missing Git symlink target {target} at {alias}"));
+        }
+        for child in children {
+            let path = join_rel(&alias, &child[prefix.len()..]);
+            if path.len() > usize::from(limits.most_path)
+                || path.matches('/').count() > usize::from(limits.most_depth)
+                || files.len() + aliases.len() + pending.len() >= limits.most_files as usize
+            {
+                return Err(format!("Git symlink expansion exceeds tree limits at {alias}"));
+            }
+            let source = resolved.get(child).map_or(child, String::as_str);
+            pending.push((path, source.to_owned()));
+        }
+    }
+    files.append(&mut aliases);
+    Ok(())
+}
+
 impl SourceTree {
     /// Constructs a [`SourceTree`] directly from a [`BaseTree`] and overlay mode.
     fn from_base(
@@ -468,21 +523,16 @@ impl SourceTree {
                 return;
             }
             match (file.mode, file.object) {
-                (Mode::File | Mode::Exec, Some(object)) => {
+                (Mode::File | Mode::Exec | Mode::Symlink, Some(object)) => {
                     if file.mode == Mode::Exec {
                         executables.insert(file.path.to_owned());
                     }
-                    listed.push((file.path.to_owned(), object));
-                }
-                // The virtual tree has no link resolution. Never serve the target
-                // pathname as the file's contents or follow it on disk.
-                (Mode::Symlink, _) => {
-                    unsupported = Some(format!("Git PACK contains an unsupported symlink at {}", file.path));
+                    listed.push((file.path.to_owned(), object, file.mode));
                 }
                 (Mode::Submodule, _) => {
                     unsupported = Some(format!("Git PACK contains an unavailable submodule at {}", file.path));
                 }
-                (Mode::File | Mode::Exec, None) => {
+                (Mode::File | Mode::Exec | Mode::Symlink, None) => {
                     unsupported = Some(format!("Git PACK lacks the blob at {}", file.path));
                 }
             }
@@ -492,8 +542,12 @@ impl SourceTree {
         }
 
         let mut files = BTreeMap::new();
+        let mut links = BTreeMap::new();
         let mut remaining = limits.most_total;
-        for (path, object) in listed {
+        for (path, object, mode) in listed {
+            if mode == Mode::Symlink && object.size > u64::from(TreeLimits::SHIPPED.most_path) {
+                return Err(format!("Git symlink target too long at {path}"));
+            }
             remaining = remaining.checked_sub(object.size)
                 .ok_or_else(|| format!("Git working tree exceeds {} bytes", limits.most_total))?;
             let size = usize::try_from(object.size)
@@ -504,10 +558,18 @@ impl SourceTree {
             bytes.resize(size, 0);
             index.read(object, &mut bytes)
                 .map_err(|error| format!("could not read Git blob at {path}: {error:?}"))?;
-            if files.insert(path.clone(), bytes).is_some() {
+            if files.contains_key(&path) || links.contains_key(&path) {
                 return Err(format!("Git tree contains a duplicate path at {path}"));
             }
+            if mode == Mode::Symlink {
+                let target = String::from_utf8(bytes)
+                    .map_err(|_| format!("invalid UTF-8 in Git symlink at {path}"))?;
+                links.insert(path, target);
+            } else {
+                files.insert(path, bytes);
+            }
         }
+        expand_pack_links(&mut files, &links, &mut executables, remaining)?;
         let base = BaseTree::from_files(files);
         let mut tree = Self::from_base(base, false, heap);
         tree.remote_commit = Some(commit_oid);
@@ -721,6 +783,10 @@ impl SourceTree {
         self.overlay.read().expect("source overlay lock").overlay.stats
     }
 
+    fn read_overlay(&self) -> std::sync::RwLockReadGuard<'_, OverlayHolder> {
+        self.overlay.read().expect("virtual checkout overlay lock poisoned")
+    }
+
     fn lookup_visible_file<'a>(
         &self,
         guard: &'a OverlayHolder,
@@ -746,10 +812,7 @@ impl SourceTree {
             return Lookup::Miss;
         }
         let norm = normalize_rel(path);
-        let Ok(guard) = self.overlay.read() else {
-            self.stats.disk_fallbacks.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Miss;
-        };
+        let guard = self.read_overlay();
 
         // A local tree answers only files supplied explicitly by a caller.
         match self.lookup_visible_file(&guard, norm) {
@@ -774,10 +837,7 @@ impl SourceTree {
             return Ok(Lookup::Miss);
         }
         let norm = normalize_rel(path);
-        let Ok(guard) = self.overlay.read() else {
-            self.stats.disk_fallbacks.fetch_add(1, Ordering::Relaxed);
-            return Ok(Lookup::Miss);
-        };
+        let guard = self.read_overlay();
 
         Ok(match self.lookup_visible_file(&guard, norm) {
             Lookup::Hit(Some((bytes, _))) => {
@@ -799,10 +859,7 @@ impl SourceTree {
             return Lookup::Miss;
         }
         let norm_dir = normalize_rel(dir);
-        let Ok(guard) = self.overlay.read() else {
-            self.stats.disk_fallbacks.fetch_add(1, Ordering::Relaxed);
-            return Lookup::Miss;
-        };
+        let guard = self.read_overlay();
 
         if self.has_disk_backing {
             self.stats.disk_fallbacks.fetch_add(1, Ordering::Relaxed);
@@ -961,9 +1018,7 @@ impl SourceTree {
                 let root_marks = old_flags & sweep::ROOT_MARKS;
                 if root_marks != 0 {
                     // Need file bytes to compute `root_marks_gate_id`.
-                    let Ok(guard) = self.overlay.read() else {
-                        return Lookup::Miss;
-                    };
+                    let guard = self.read_overlay();
                     return match self.lookup_visible_file(&guard, normalize_rel(path)) {
                         Lookup::Hit(Some((bytes, meta))) => {
                             let id = crate::units::root_marks_gate_id(bytes);
@@ -1013,9 +1068,7 @@ impl SourceTree {
 
     fn lookup_file_digest(&self, path: &str) -> Lookup<Option<(Option<sweep::Stamp>, ContentId)>> {
         let norm = normalize_rel(path);
-        let Ok(guard) = self.overlay.read() else {
-            return Lookup::Miss;
-        };
+        let guard = self.read_overlay();
         match self.lookup_visible_file(&guard, norm) {
             Lookup::Hit(Some((bytes, meta))) => {
                 let stamp = meta
@@ -1062,6 +1115,25 @@ impl Drop for ActiveSourceTreeGuard {
 /// Clones the currently bound [`SourceTree`] on this thread, if any.
 pub(crate) fn active_source_tree() -> Option<Arc<SourceTree>> {
     ACTIVE_SOURCE_TREE.with(|cell| cell.borrow().clone())
+}
+
+/// Carry the caller's checkout view across a task boundary. Both bindings are
+/// thread-local, so a worker must install them even when it runs on a reused thread.
+#[derive(Clone)]
+pub(crate) struct CheckoutBinding {
+    tree: Option<Arc<SourceTree>>,
+    inputs: Option<Arc<crate::multi_target::Inputs>>,
+}
+
+impl CheckoutBinding {
+    pub(crate) fn capture() -> Self {
+        Self { tree: active_source_tree(), inputs: crate::multi_target::active() }
+    }
+
+    #[must_use = "keep the checkout bound until the worker finishes"]
+    pub(crate) fn enter(self) -> (ActiveSourceTreeGuard, crate::multi_target::Binding) {
+        (ActiveSourceTreeGuard::enter(self.tree), crate::multi_target::Binding::enter(self.inputs))
+    }
 }
 
 fn normalize_rel(path: &str) -> &str {
@@ -1169,6 +1241,32 @@ mod tests {
     use blaze_own::testing::heap as test_heap;
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::path::Path;
+
+    #[test]
+    fn remote_github_pack_worker_restores_previous_checkout() {
+        let heap = test_heap();
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let clock = io.need_clock().expect("clock");
+        let session = crate::multi_target::Session::new(2, heap, &clock);
+        let tree = Arc::new(SourceTree::new_virtual(heap));
+        let (checkout, inputs) = {
+            let _tree = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
+            let _target = session.enter_target(0);
+            (CheckoutBinding::capture(), crate::multi_target::active().expect("caller inputs"))
+        };
+
+        // Model a thread already bound to another checkout when it takes this job.
+        let previous = Arc::new(SourceTree::new_virtual(heap));
+        let _tree = ActiveSourceTreeGuard::enter(Some(Arc::clone(&previous)));
+        let _target = crate::multi_target::Binding::enter(None);
+        {
+            let _worker = checkout.enter();
+            assert!(Arc::ptr_eq(&active_source_tree().expect("worker tree"), &tree));
+            assert!(Arc::ptr_eq(&crate::multi_target::active().expect("worker inputs"), &inputs));
+        }
+        assert!(Arc::ptr_eq(&active_source_tree().expect("previous tree"), &previous));
+        assert!(crate::multi_target::active().is_none());
+    }
 
     #[test]
     fn live_edits_match_cold_lthash_with_constant_delta_work() {
@@ -1412,6 +1510,82 @@ mod tests {
     }
 
     #[test]
+    fn remote_github_pack_symlinks_enforce_limits() {
+        let mut files = BTreeMap::new();
+        files.insert(String::from("pkg/brew/f"), vec![42u8]);
+        let mut links = BTreeMap::new();
+        let mut exec = BTreeSet::new();
+        links.insert(String::from("HomebrewFormula"), String::from("pkg/brew"));
+        assert!(expand_pack_links(&mut files, &links, &mut exec, 0).is_err());
+        links.insert(String::from("pkg/brew/back"), String::from(".."));
+        assert!(expand_pack_links(&mut files, &links, &mut exec, 1000).is_err());
+        assert_eq!(files.len(), 1);
+
+        // Following back first leaves one component, so the second .. escapes.
+        links.insert(String::from("alias"), String::from("pkg/brew/back/../../pkg"));
+        let error = crate::remote_checkout::resolve_pack_link("alias", &links, &files).unwrap_err();
+        assert!(error.contains("escapes"), "{error}");
+    }
+
+    #[test]
+    fn remote_github_pack_symlinks() {
+        use blaze_git::ObjectKind;
+        use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
+        use blaze_git::storage::{MemStore, ObjectStore, Signature, TreeBuildEntry, encode_commit, encode_tree};
+        use blaze_own::AVec;
+
+        fn import(target: &str) -> Result<SourceTree, String> {
+            let heap = test_heap();
+            let alloc = heap.alloc();
+            let mut store = MemStore::new(alloc);
+            let formula = store.write_object(ObjectKind::Blob, b"formula bytes").expect("formula");
+            let file_link = store.write_object(ObjectKind::Blob, b"../formula.rb").expect("file link");
+            let dir_link = store.write_object(ObjectKind::Blob, target.as_bytes()).expect("directory link");
+            let mut scratch = AVec::new_in(alloc);
+            encode_tree(&[
+                TreeBuildEntry { mode: 0o120000, name: b"rg.rb", oid: file_link },
+            ], alloc, &mut scratch).expect("brew tree");
+            let brew = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store brew");
+            encode_tree(&[
+                TreeBuildEntry { mode: 0o040000, name: b"brew", oid: brew },
+                TreeBuildEntry { mode: 0o100755, name: b"formula.rb", oid: formula },
+            ], alloc, &mut scratch).expect("pkg tree");
+            let pkg = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store pkg");
+            encode_tree(&[
+                TreeBuildEntry { mode: 0o120000, name: b"HomebrewFormula", oid: dir_link },
+                TreeBuildEntry { mode: 0o040000, name: b"pkg", oid: pkg },
+            ], alloc, &mut scratch).expect("root tree");
+            let root = store.write_object(ObjectKind::Tree, scratch.as_slice()).expect("store root");
+            let author = Signature { name: "Blaze", email: "blaze@ix.dev", timestamp: 1_700_000_000, tz: "+0000" };
+            encode_commit(root, &[], author, author, "remote links", &mut scratch);
+            let commit = store.write_object(ObjectKind::Commit, scratch.as_slice()).expect("commit");
+            let oids = [commit, root, pkg, brew, formula, file_link, dir_link];
+            let mut pack = AVec::new_in(alloc);
+            write_pack_from_store(&store, &oids, PackWriteOpts::FAST, alloc, &mut pack).expect("write pack");
+            SourceTree::open_or_import_remote_pack(commit, pack.as_slice(), heap)
+        }
+
+        let tree = import("pkg/brew").expect("in-tree directory and file links");
+        assert!(!tree.has_disk_backing());
+        let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+        for path in ["pkg/brew/rg.rb", "HomebrewFormula/rg.rb"] {
+            let mut bytes = Bytes::new_in(cx.frame(), "linked formula");
+            assert!(matches!(tree.read_file(path, &mut bytes), Ok(Lookup::Hit(Some(_)))), "{path}");
+            assert_eq!(bytes.as_slice(), b"formula bytes");
+            assert!(tree.remote_executables.contains(path));
+        }
+        assert_eq!(tree.stats_snapshot().disk_fallbacks, 0);
+        for target in [
+            "/pkg/brew", "C:/pkg/brew", "pkg\\brew", "pkg/../../pkg/brew", "pkg/..",
+            "pkg/brew/rg.rb/..", "HomebrewFormula", "missing", "", "pkg/\0brew",
+        ] {
+            let error = import(target).err().expect("unsafe or cyclic link must fail");
+            assert!(error.contains("HomebrewFormula"), "{target}: {error}");
+        }
+    }
+
+    #[test]
     fn remote_github_pack_v2_serves_base_tree_with_zero_unpacked_files() {
         use blaze_git::ObjectKind;
         use blaze_git::pack_write::{PackWriteOpts, write_pack_from_store};
@@ -1421,7 +1595,20 @@ mod tests {
         let heap = test_heap();
         let alloc = heap.alloc();
         let mut store = MemStore::new(alloc);
-        let [(_, manifest), (_, lib), (_, helper)] = sample_workspace_files();
+        let [_, (_, lib), (_, helper)] = sample_workspace_files();
+        let manifest = br#"[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+[workspace.metadata.blaze]
+lints = "strict"
+[profile.dev]
+overflow-checks = false
+panic = "abort"
+[profile.release]
+overflow-checks = true
+panic = "abort"
+"#;
         let manifest = store.write_object(ObjectKind::Blob, manifest).expect("manifest blob");
         let lib = store.write_object(ObjectKind::Blob, lib).expect("lib blob");
         let helper = store.write_object(ObjectKind::Blob, helper).expect("helper blob");
@@ -1452,7 +1639,7 @@ mod tests {
         );
         assert_eq!(tree.base_file_count(), 3);
 
-        // Run `units::lay` + `sweep::read_checkout_file` against an EMPTY simulated Dir!
+        // The engine needs lint and profile facts even before layout projects any native inputs.
         let io = Io::simulated(SimWorld::new(1, Limits::USUAL));
         let root = io.need_fs().expect("fs").root();
         let clock = io.need_clock().expect("clock");
@@ -1462,6 +1649,14 @@ mod tests {
         let erased = blaze_own::Erased::new(frame);
 
         let _guard = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
+        use blaze_ladder::run::OverflowChecks;
+        use blaze_manifest::layout::panic::ProfilePanic;
+        assert_eq!(crate::lints::of_root(&cx, &root, frame).expect("PACK lints").step, blaze_lint::Step::Strict);
+        assert_eq!(crate::program::dev_overflow(&cx, &root, frame).expect("dev overflow"), OverflowChecks::Off);
+        assert_eq!(crate::program::release_overflow(&cx, &root, frame).expect("release overflow"), OverflowChecks::On);
+        assert_eq!(crate::program::dev_profile_panic(&cx, &root, frame).expect("dev panic"), ProfilePanic::Abort);
+        assert_eq!(crate::program::release_profile_panic(&cx, &root, frame).expect("release panic"), ProfilePanic::Abort);
+        assert!(root.stat(&cx, &Path::new("Cargo.toml").expect("manifest")).expect("stat").is_none());
         let mut rows = sweep::Rows::new_in(frame);
         let laid = crate::units::lay(
             &cx,

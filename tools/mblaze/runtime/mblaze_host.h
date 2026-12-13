@@ -214,6 +214,14 @@ static inline uint32_t mb_host_mkdir(MbStrSlice path) {
     return ok ? MB_OS_OK : (uint32_t)mb_std_last_os_err();
 }
 
+static inline uint32_t mb_host_remove_file(MbStrSlice path) {
+    char *name = mb_host_cstr(path);
+    if (name == NULL) { return MB_OS_ERR_INVALID; }
+    bool ok = mb_std_fs_remove_file(name);
+    free(name);
+    return ok ? MB_OS_OK : (uint32_t)mb_std_last_os_err();
+}
+
 static inline uint32_t mb_host_write(MbStrSlice path, MbSliceConst_u8 bytes) {
     char *name = mb_host_cstr(path);
     if (name == NULL) { return MB_OS_ERR_INVALID; }

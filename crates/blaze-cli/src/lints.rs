@@ -248,7 +248,7 @@ pub fn lints_of(manifest: &str) -> Result<Lints, StepError> {
 pub(crate) fn of_root(cx: &bstd::Cx, root: &bstd::fs::Dir<bstd::fs::ReadWrite>, frame: &bstd::mem::Frame) -> Result<Lints, crate::CliError> {
     let mut manifest = bstd::mem::Bytes::new_in(frame, "the root manifest, for its lint step");
     let root_manifest = crate::units::active_root_manifest(frame);
-    root.read_all(cx, &bstd::path::Path::new(root_manifest)?, &mut manifest)?;
+    crate::sweep::read_checkout_file(cx, root, root_manifest, &mut manifest)?;
     let text = core::str::from_utf8(manifest.as_slice()).map_err(|_| crate::CliError::Text { what: "the root `Cargo.toml` is not UTF-8" })?;
     Ok(lints_of(text)?)
 }

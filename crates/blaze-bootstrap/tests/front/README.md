@@ -24,6 +24,18 @@ All supported Stage 1 targets set `unix`, so the item-level
 pass. The body also expands package environment and source location macros
 and reads the adjacent manifest with `include_str!`.
 
+The smoke returns a static slice from a const array wrapper via `Deref`
+and a reference into a const table via `iter().find(...)`. The table
+mirrors `resolved_path_ty` with an unused enum variant containing `NonZeroU8`.
+It checks both values after two calls with large stack frames to catch
+receivers that AIR borrowed from temporaries in the returning functions.
+
+On AArch64 the smoke also checks that a `#[unsafe(naked)]` trampoline starts
+with its declared `br x1` instruction and forwards an argument to its target.
+This catches a compiler-generated frame before it can corrupt a return through
+the JIT resolver. Run `make -j2 -C tools/mblaze stage1-front-smoke` on Apple
+silicon to rebuild Stage 1 and exercise this path without building Stage 2.
+
 Both the workspace and member invocations should mark the `blaze` binary
 from `blaze-cli` with `*`. This checks workspace resolution only. Omit `--print-closure` to also
 exercise the pinned sysroot and compile that binary.

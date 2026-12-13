@@ -411,6 +411,70 @@ fn has_cached_pack(
     }
 }
 
+/// Resolve entirely in the verified tree. Expand each link before processing
+/// the remaining components, since a link can change the parent reached by `..`.
+pub(crate) fn resolve_pack_link(
+    path: &str,
+    links: &std::collections::BTreeMap<String, String>,
+    files: &std::collections::BTreeMap<String, Vec<u8>>,
+) -> Result<String, String> {
+    let max_path = usize::from(blaze_git_fetch::TreeLimits::SHIPPED.most_path);
+    let invalid = |why: &str| format!("Git PACK symlink at {path}: {why}");
+    let mut pending: Vec<_> = path.split('/').rev().collect();
+    let mut resolved = String::new();
+    let mut hops = 0;
+    while let Some(part) = pending.pop() {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                if resolved.is_empty() {
+                    return Err(invalid("target escapes the checkout root"));
+                }
+                resolved.truncate(resolved.rfind('/').unwrap_or(0));
+                continue;
+            }
+            _ => {}
+        }
+        if matches!(part.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z', b':', ..]) {
+            return Err(invalid("drive-qualified target"));
+        }
+        let parent = resolved.len();
+        if parent != 0 {
+            resolved.push('/');
+        }
+        resolved.push_str(part);
+        if resolved.len() > max_path {
+            return Err(invalid("target exceeds the path limit"));
+        }
+        if let Some(target) = links.get(&resolved) {
+            hops += 1;
+            if hops > 40 {
+                return Err(invalid("cycle or more than 40 symlink hops"));
+            }
+            if target.is_empty() || target.starts_with('/') || target.contains(['\\', '\0']) {
+                return Err(invalid("expected a nonempty relative Git path"));
+            }
+            if target.len() > max_path {
+                return Err(invalid("target exceeds the path limit"));
+            }
+            resolved.truncate(parent);
+            pending.extend(target.split('/').rev());
+        } else if !pending.is_empty() {
+            // Git records directories implicitly in these two leaf maps.
+            let prefix = format!("{resolved}/");
+            let dir = files.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix))
+                || links.range(prefix.clone()..).next().is_some_and(|(key, _)| key.starts_with(&prefix));
+            if !dir || files.contains_key(&resolved) {
+                return Err(invalid("target traverses a missing directory or file"));
+            }
+        }
+    }
+    if resolved.is_empty() {
+        return Err(invalid("target resolves to the checkout root"));
+    }
+    Ok(resolved)
+}
+
 /// Maps a previously verified PACK, or fetches a shallow PACK for `commit_oid` from
 /// `https://github.com/<owner>/<repo>.git/git-upload-pack` using [`blaze_git::wire::WireClient`]
 /// and decodes it into an in-memory [`crate::source_tree::SourceTree`] with
