@@ -107,6 +107,10 @@ pub enum Shape {
     /// A pattern type (`pattern_type!(u32 is 1..)`): its impls are its own (core's pat.rs),
     /// whatever its base type is.
     Pat,
+    /// An arbitrary-width signed integer (`i1`..`i127`, `core::num::arbitrary`).
+    IntBits(core::num::NonZeroU8),
+    /// An arbitrary-width unsigned integer (`u1`..`u127`, `core::num::arbitrary`).
+    UintBits(core::num::NonZeroU8),
 }
 
 /// Why bytes or a key are not a [`SelfShape`].
@@ -157,6 +161,8 @@ const UNSAFE_BINDER: u8 = 18;
 const PLACEHOLDER: u8 = 19;
 const BLANKET: u8 = 20;
 const PAT: u8 = 21;
+const INT_BITS: u8 = 22;
+const UINT_BITS: u8 = 23;
 
 /// The domain of [`SelfShape::stable_hash`].
 const HASH_DOMAIN: &str = "blaze-impls self shape 1";
@@ -219,6 +225,18 @@ impl SelfShape {
             Shape::Placeholder => SelfShape::PLACEHOLDER,
             Shape::Blanket => SelfShape::BLANKET,
             Shape::Pat => SelfShape::plain(PAT, 0, 0),
+            Shape::IntBits(w) => {
+                if w.get() > 127 {
+                    return Err(ShapeError::Bytes { what: "an arbitrary signed integer width outside 1..=127" });
+                }
+                SelfShape::plain(INT_BITS, w.get(), 0)
+            }
+            Shape::UintBits(w) => {
+                if w.get() > 127 {
+                    return Err(ShapeError::Bytes { what: "an arbitrary unsigned integer width outside 1..=127" });
+                }
+                SelfShape::plain(UINT_BITS, w.get(), 0)
+            }
         })
     }
 
@@ -347,6 +365,14 @@ fn decode(bytes: &[u8; 32]) -> Result<Shape, ShapeError> {
         PLACEHOLDER => no_sub(Shape::Placeholder),
         BLANKET => no_sub(Shape::Blanket),
         PAT => no_sub(Shape::Pat),
+        INT_BITS => match core::num::NonZeroU8::new(sub) {
+            Some(w) if w.get() <= 127 => no_arity(Shape::IntBits(w)),
+            _ => Err(bad_sub),
+        },
+        UINT_BITS => match core::num::NonZeroU8::new(sub) {
+            Some(w) if w.get() <= 127 => no_arity(Shape::UintBits(w)),
+            _ => Err(bad_sub),
+        },
         _ => Err(ShapeError::Bytes { what: "a tag no shape writes" }),
     }
 }

@@ -352,6 +352,8 @@ pub(super) enum TableOnlyShape {
     FnPtr(u32),
     Closure,
     DynMarker,
+    IntBits(core::num::NonZeroU8),
+    UintBits(core::num::NonZeroU8),
 }
 
 impl TableOnlyShape {
@@ -361,6 +363,8 @@ impl TableOnlyShape {
             TableOnlyShape::FnPtr(n) => blaze_surface::Shape::FnPtr(n),
             TableOnlyShape::Closure => blaze_surface::Shape::Closure,
             TableOnlyShape::DynMarker => blaze_surface::Shape::DynMarker,
+            TableOnlyShape::IntBits(w) => blaze_surface::Shape::IntBits(w),
+            TableOnlyShape::UintBits(w) => blaze_surface::Shape::UintBits(w),
         }
     }
 }
@@ -394,7 +398,7 @@ pub(super) enum ShapeHead {
     /// A concrete shape with an impl-table bucket but no items-record `Head` constructor.
     TableOnly(TableOnlyShape),
     /// A shape with no dedicated bucket in either index (`FnDef`, `Param`, `Opaque`, structural
-    /// `Record`/`Union`, `OutRef`, or arbitrary-width `Int(Bits(_))`/`Uint(Bits(_))`).
+    /// `Record`/`Union`, or `OutRef`).
     Placeholder,
 }
 
@@ -413,7 +417,7 @@ pub(super) fn classify_shape_head(shape: &Shape) -> ShapeHead {
             IntTy::I32 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I32)),
             IntTy::I64 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I64)),
             IntTy::I128 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I128)),
-            IntTy::Bits(_) => ShapeHead::Placeholder,
+            IntTy::Bits(w) => ShapeHead::TableOnly(TableOnlyShape::IntBits(w)),
         },
         Shape::Uint(u) => match u {
             UintTy::Usize => ShapeHead::Primitive(PrimShape::Uint(UintWidth::Usize)),
@@ -422,7 +426,7 @@ pub(super) fn classify_shape_head(shape: &Shape) -> ShapeHead {
             UintTy::U32 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U32)),
             UintTy::U64 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U64)),
             UintTy::U128 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U128)),
-            UintTy::Bits(_) => ShapeHead::Placeholder,
+            UintTy::Bits(w) => ShapeHead::TableOnly(TableOnlyShape::UintBits(w)),
         },
         Shape::Float(f) => ShapeHead::Primitive(PrimShape::Float(match f {
             FloatTy::F16 => FloatWidth::F16,
