@@ -2393,6 +2393,10 @@ fn default_windows_dll(raw: &str) -> &'static str {
     if raw == "GetUserProfileDirectoryW" {
         return "userenv.dll";
     }
+    if raw == "atexit" {
+        // The UCRT exports the callback registration entry under its CRT name.
+        return ("ucrtbase.dll", "_crt_atexit");
+    }
     if raw.starts_with("Reg")
         || raw.starts_with("Crypt")
         || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidW")

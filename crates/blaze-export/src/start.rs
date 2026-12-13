@@ -730,6 +730,26 @@ pub fn start_with_mode(
     platform: Platform,
     elf_mode: ElfLinkMode,
 ) -> Result<Start, ExportError> using alloc: Alloc<'_> {
+    start_with_exit(entry, tls, platform, elf_mode, WindowsExit::Process)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WindowsExit {
+    Process,
+    Crt,
+}
+
+pub(crate) fn start_with_exit(
+    entry: Entry,
+    tls: Option<TlsRuntime>,
+    platform: Platform,
+    elf_mode: ElfLinkMode,
+    windows_exit: WindowsExit,
+) -> Result<Start, ExportError> using alloc: Alloc<'_> {
+    let exit_name = match windows_exit {
+        WindowsExit::Process => "ExitProcess",
+        WindowsExit::Crt => "exit",
+    };
     if elf_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
         return Err(ExportError::StaticPieUnsupportedPlatform { platform });
     }
@@ -819,14 +839,14 @@ pub fn start_with_mode(
                 0x31, 0xD2, // xor edx, edx (argv = NULL)
                 0xE8, 0, 0, 0, 0, // call c_main (disp at 9)
                 0x89, 0xC1, // mov ecx, eax (uExitCode)
-                0xFF, 0x15, 0, 0, 0, 0, // call [rip + ExitProcess@IAT] (disp at 17)
+                0xFF, 0x15, 0, 0, 0, 0, // call [rip + exit routine@IAT] (disp at 17)
                 0x0F, 0x0B, // ud2
             ];
             let bytes = made_x64(
                 start_sym,
                 &code,
                 &[(9, RelocKind::Pc32, func(c_main), -4)],
-                Some((17, RelocKind::GotPc32, "ExitProcess", -4)),
+                Some((17, RelocKind::GotPc32, exit_name, -4)),
             )?;
             records.push((start_sym, bytes));
             start_sym
@@ -841,12 +861,12 @@ pub fn start_with_mode(
                 ADRP_X16,  // 16: c_main
                 LDR_X16,   // 20
                 BLR_X16,   // 24: w0 = exit status
-                ADRP_X16,  // 28: ExitProcess@IAT
+                ADRP_X16,  // 28: exit routine@IAT
                 LDR_X16,   // 32
                 BLR_X16,   // 36
                 BRK_0,     // 40: unreachable
             ];
-            let bytes = made_a64(start_sym, &code, &[(16, func(c_main))], Some((28, "ExitProcess")))?;
+            let bytes = made_a64(start_sym, &code, &[(16, func(c_main))], Some((28, exit_name)))?;
             records.push((start_sym, bytes));
             start_sym
         }

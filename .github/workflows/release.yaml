@@ -207,8 +207,9 @@ jobs:
           target/bootstrap/stage1/blaze-bootstrap.exe build --sysroot target/sysroot \
             --manifest-path crates/blaze-bootstrap/tests/windows-arm64/Cargo.toml --out-dir target
           status=0
-          target/windows-arm64.exe || status=$?
+          output=$(target/windows-arm64.exe) || status=$?
           [[ "$status" == 8 ]] || { echo "::error::expected an 8-byte pointer, got $status" >&2; exit 1; }
+          [[ "$output" == "hello from Windows ARM64" ]] || { echo "::error::unexpected output '$output'" >&2; exit 1; }
 
   smoke-x86_64:
     needs: [build]
