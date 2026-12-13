@@ -700,6 +700,9 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     let mut times = ExportLinkTimes::default();
     let capture_slots = capture_slots && !platform.is_windows();
     let incremental = if platform.is_windows() { IncrementalLayoutConfig::COMPACT } else { incremental };
+    if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
+        return Err(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind).into());
+    }
     if link_mode == ElfLinkMode::StaticPie && !platform.is_linux() {
         return Err(ExportError::StaticPieUnsupportedPlatform { platform }.into());
     }
@@ -1072,6 +1075,9 @@ pub(crate) fn export_records_dylib_inner<'a, R: ExportRunner>(
     runner: &R,
 ) -> Result<(Exported, ExportLinkTimes), ExportError> using alloc: Alloc<'a> {
     let mut times = ExportLinkTimes::default();
+    if platform == Platform::WindowsArm64 && program.panic == Panic::Unwind {
+        return Err(ExportError::PeEmit(pe::PeEmitError::UnsupportedArm64PanicUnwind));
+    }
     if install_name.is_empty() || install_name.as_bytes().contains(&0) {
         return Err(ExportError::InvalidExportName { what: "dylib install_name" });
     }
