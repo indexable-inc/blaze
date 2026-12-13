@@ -1661,6 +1661,11 @@ fn lower_const_expr_arg<'n>(
     if let Some(entry) = scope.lookup(Name::of(trimmed)).filter(|entry| entry.is_const) {
         return Ok(tys.intern(PNode::ConstParam(entry.index))?);
     }
+    // Local siblings may still be waiting for registration. Leave a bare name
+    // to the deferred expression instead of folding a shadowed module constant.
+    if scope.signature_block.is_some() && !trimmed.contains("::") {
+        return Ok(tys.intern(PNode::Error)?);
+    }
     if let Some(key) = const_path(view, range, trimmed, module, ctx, alloc)? {
         if let Some((adt, index)) = ctx.unit_variant(key) {
             return Ok(tys.variant_value(adt, index)?);

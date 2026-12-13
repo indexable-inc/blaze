@@ -4415,6 +4415,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut preds = Buffer::with_capacity_in(parent_preds.len(), self.alloc);
         preds.extend_from_slice(parent_preds);
         scope.signature_owner = Some(tc_key);
+        scope.signature_block = self.enclosing_blocks.get(&tc_key).copied();
         let value_ty = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
             collect_generic_params(&view, info.module, &ctx, scope, &mut self.tys, self.alloc)
@@ -4488,6 +4489,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let symbol = self.declaration_symbol(tc_key, info, &meta, has_body)?;
         let mut scope = ParamScope::empty(self.alloc);
         scope.signature_owner = Some(tc_key);
+        scope.signature_block = self.enclosing_blocks.get(&tc_key).copied();
         let value_ty = {
             let ctx = head_ctx!(self, marks, tc_key, self.declaration_imports(tc_key)?);
             match view.head_opt(head::TY) {
