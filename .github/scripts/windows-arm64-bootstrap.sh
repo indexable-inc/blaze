@@ -43,8 +43,15 @@ check_closure aarch64-pc-windows-msvc
 check_closure aarch64-pc-windows-msvc --target aarch64-pc-windows-msvc
 check_closure aarch64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 
-# Exercise the full source-to-PE path and loader-managed TLS without a toolchain shelf.
+# Resolve the CLI as well, including Windows-only edges in the workspace lockfile.
+"$compiler" build -p blaze-cli --bin blaze --print-closure > "$out/cli-closure.txt"
+grep -Eq 'target blaze-spawn .*blaze_sys=' "$out/cli-closure.txt"
+
+# Upstream body probes must work without the installed shelf, just like linking.
 fixture=crates/blaze-bootstrap/tests
+"$compiler" build --manifest-path "$fixture/freestanding/Cargo.toml" --no-sysroot --check-item freestanding::answer
+
+# Exercise the full source-to-PE path and loader-managed TLS without a toolchain shelf.
 for name in freestanding windows-tls; do
   "$compiler" build --manifest-path "$fixture/$name/Cargo.toml" --no-sysroot --out-dir "$out"
   header=$("$bin/llvm-readobj.exe" --file-headers "$out/$name.exe")
