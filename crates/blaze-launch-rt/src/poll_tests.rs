@@ -100,15 +100,14 @@ fn a_poll_fault_resumes_in_the_variant_with_the_loop_map() {
         let records = One { bytes: bytes.as_slice() };
         let mut stack = Stack { words: [0; WORDS] };
         // The fast frame: the caller's sp is LOW + 2048; its frame record at fp = sp - 16;
-        // the pair x19:x20 below it in the one frame form (`stp x20, x19`: x20 at fp - 16, x19
-        // at fp - 8); the fast sp 256 bytes lower.
+        // the pair x19:x20 below it in host order; the fast sp 256 bytes lower.
         let caller_sp = LOW + 2048;
         let fp = caller_sp - 16;
         let sp = fp - 256;
         stack.write(fp, 0xCA11_E2F9).expect("in the stack");
         stack.write(fp + 8, 0xCA11_E2A0).expect("in the stack");
-        stack.write(fp - 16, 0x2020).expect("in the stack");
-        stack.write(fp - 8, 0x1919).expect("in the stack");
+        stack.write(fp - 16, if cfg!(windows) { 0x1919 } else { 0x2020 }).expect("first slot");
+        stack.write(fp - 8, if cfg!(windows) { 0x2020 } else { 0x1919 }).expect("second slot");
         let mut regs = ThreadRegs { sp, pc: BASE + 12, ..ThreadRegs::default() };
         regs.x[29] = fp;
         regs.x[30] = 0xDEAD;

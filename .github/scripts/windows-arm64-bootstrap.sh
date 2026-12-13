@@ -59,7 +59,8 @@ for name in freestanding windows-tls; do
   if [[ "$name" == windows-tls ]]; then
     records=$("$bin/llvm-readobj.exe" --coff-imports --coff-tls-directory --unwind "$out/$name.exe")
     [[ "$records" == *"Name: bcryptprimitives.dll"*"Symbol: ProcessPrng"* ]]
-    [[ "$records" == *"AddressOfIndex: 0x"* && "$records" == *"stp x29, x30"* ]]
+    [[ "$records" == *"AddressOfIndex: 0x"* && "$records" == *"IMAGE_SCN_ALIGN_4096BYTES"* ]]
+    [[ "$records" == *"stp x29, x30"* ]]
   fi
   status=0
   "$out/$name.exe" || status=$?

@@ -543,7 +543,6 @@ impl Os {
     }
 }
 
-const WINDOWS_TLS: &str = "Windows ARM64 static TLS requires the Reference emitter";
 const WINDOWS_EH: &str = "Windows ARM64 exception handling";
 
 /// A routine of the system's C library or its compiler runtime the code calls (C convention,

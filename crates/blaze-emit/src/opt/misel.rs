@@ -1524,7 +1524,8 @@ fn emit_mfunc_ssa_a64_inner<'a>(
     // 7. Linear-time SSA register allocation (fast single-pass bitmask scan in fast/SFI mode;
     // remat, cold-exit split, coalescing, IPRA, X29 leaf, ParallelCopy in full opt mode).
     let mra_opts = MRaOpts {
-        allow_x29_leaf: opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
+        // A Windows leaf may need a frame chain after register allocation introduces spills.
+        allow_x29_leaf: opts.machine.os != Os::Windows && opts.sfi.is_none() && !sel.has_calls && !sel.uses_fp && !has_osr_loops && !sel.has_dyn_alloca,
         scratch_gpr_order: opts.scratch_gpr_order,
         block_weights: if fast_or_sfi { &[] } else { sel.block_weights.as_slice() },
         call_clobbers: mfunc_call_clobbers.as_slice(),
@@ -2610,9 +2611,6 @@ pub(crate) fn check_misel_subset(
                 }
             }
             Op::TlsAddr => {
-                if machine.os == Os::Windows {
-                    return Err(refuse(Some(inst), crate::WINDOWS_TLS));
-                }
                 if res_ty != Ty::PTR {
                     return Err(refuse(Some(inst), "non-ptr tls_addr"));
                 }
@@ -2624,6 +2622,9 @@ pub(crate) fn check_misel_subset(
                     return Err(refuse(Some(inst), "non-tls tls_addr"));
                 }
                 for outside in [Outside::TlsDesc, Outside::Tls(ref_rec.place), Outside::TlsGetter] {
+                    if machine.os == Os::Windows && matches!(outside, Outside::TlsGetter) {
+                        continue;
+                    }
                     if names.name(outside).is_none() {
                         return Err(TierError::NoName { tier: TIER, of: outside });
                     }
@@ -7014,7 +7015,35 @@ fn emit_atomic_copy(mfunc: &mut MFunc<'_>, dst: MReg, src: MReg, bits: u32) {
     }
 }
 
-/// Shared `Op::TlsAddr` indexed fast-path + `Outside::TlsGetter` slow-path lowering.
+/// The loader initializes every Windows thread's copy before running user code.
+/// Read its module base and add the symbol's byte offset without a getter call.
+fn emit_windows_tls_addr(mfunc: &mut MFunc<'_>, desc: VReg, idx_t: u32, result: VReg) {
+    let index = mfunc.alloc_vreg(VRegClass::Gpr64);
+    emit_got_load_addr_raw(mfunc, index, idx_t);
+    let array = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let module = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let offsets = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let base = mfunc.alloc_vreg(VRegClass::Gpr64);
+    let offset = mfunc.alloc_vreg(VRegClass::Gpr64);
+    for (dst, addr, size) in [
+        (array, AddrMode::BaseOff { base: MReg::p(PReg::X18), off: crate::pass::tls_index::TEB_TLS_ARRAY_OFFSET }, MemSize::X64),
+        (module, AddrMode::BaseOff { base: MReg::V(desc), off: 0 }, MemSize::W32),
+        (offsets, AddrMode::BaseOff { base: MReg::V(desc), off: 8 }, MemSize::X64),
+        (base, AddrMode::ScaledIdx { base: MReg::V(array), idx: MReg::V(module), shift: 3 }, MemSize::X64),
+        (offset, AddrMode::ScaledIdx { base: MReg::V(offsets), idx: MReg::V(index), shift: 3 }, MemSize::X64),
+    ] {
+        mfunc.push_inst(MOp::Ldr { dst: MReg::V(dst), addr, size, signed: false }, MInstFlags::MEM_READ);
+    }
+    mfunc.push_inst(
+        MOp::AddReg {
+            dst: MReg::V(result), rn: MReg::V(base), rm: MReg::V(offset),
+            shift: None, wide: true, sets_flags: false,
+        },
+        MInstFlags::NONE,
+    );
+}
+
+/// Shared `Op::TlsAddr` lowering for the optimizing and direct selectors.
 #[expect(
     clippy::too_many_arguments,
     reason = "flat stateless AArch64 TLS emitter shared by misel::Selector and DirectFastIselSink"
@@ -7042,6 +7071,11 @@ pub(super) fn emit_tls_addr_raw(
 
     let desc_v = mfunc.alloc_vreg(VRegClass::Gpr64);
     emit_got_load_addr_raw(mfunc, desc_v, desc_t);
+    if os == Os::Windows {
+        emit_windows_tls_addr(mfunc, desc_v, idx_t, res_v);
+        return Ok(());
+    }
+    let getter_t = targets.intern_outside(Outside::TlsGetter, Space::Func, false, names, inst)?;
 
     let root_raw = tls_load_word(mfunc, AddrMode::BaseOff { base: MReg::V(desc_v), off: blaze_code::tls::DESC_ROOT });
     let root_off = tls_mask_word(mfunc, root_raw, !blaze_code::tls::ROOT_OWN);
@@ -10681,7 +10715,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let res_v = self.alloc_res_vreg(inst, Ty::PTR);
         let cur_weight = self.cur_weight;
         let block_weights = &mut self.block_weights;
-        self.has_calls = true;
+        self.has_calls |= self.opts.machine.os != Os::Windows;
         self.live_cmp = None;
         emit_tls_addr_raw(
             &mut self.mfunc,
@@ -13500,6 +13534,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     incoming_stack_params: &[IncomingStackParam],
     alloc: Alloc<'a>,
 ) -> Result<FrameOut, TierError> {
+    let windows = func.os == Os::Windows;
     let needs_dynamic_align = most_slot_align > 16;
     let fp_anchored_sp = needs_dynamic_align || has_dyn_alloca;
     // 1. Collect registers to save/restore.
@@ -14778,6 +14813,40 @@ mod tests {
         assert!(matches!(walk.next_arg(Ty::I8), Some(AbiLoc::Stack { off: 0, size: MemSize::X64 })));
         assert!(matches!(walk.next_arg(Ty::I16), Some(AbiLoc::Stack { off: 8, size: MemSize::X64 })));
         assert!(matches!(walk.next_arg(Ty::F32), Some(AbiLoc::Fp(1))));
+    }
+
+    #[test]
+    fn windows_arm64_spilling_leaf_uses_the_pe_unwind_pair_order() {
+        let alloc = test_alloc();
+        let mut f = super::MFunc::new(super::MFuncOpts {
+            os: Os::Windows,
+            is_ssa: false,
+            ret_live_gprs: super::DEFAULT_RET_LIVE_GPRS,
+            alloc,
+        });
+        let block = f.new_block(false);
+        f.begin_block(block);
+        f.push_inst(super::MOp::Ret, super::MInstFlags::TERMINATOR);
+        f.end_block(block);
+        f.rebuild_cfg(alloc);
+        let ra = super::MRaOut {
+            clobbers: blaze_tier::CallClobbers::C_ABI_ARM64,
+            used_callee_saved_gprs: (1 << 19) | (1 << 28),
+            used_callee_saved_fps: 1 << 15,
+            spill_bytes: 32,
+            stats: Default::default(),
+        };
+        let frame = super::insert_prologue_epilogue(
+            &mut f, &ra, 0, 16, false, false, false, false, 0, 0, &[], alloc,
+        ).expect("Windows leaf frame");
+        assert_eq!(frame.unwind_frame, Some(blaze_code::unwind::Frame { x_pairs: 0x11, d_pairs: 8 }));
+        let encoded = super::mencode(&f, alloc).expect("Windows leaf encodes");
+        // Same sparse frame as blaze-export's windows_arm64_unwind_restores_sparse_integer_and_vector_pairs.
+        assert_eq!(encoded.words.as_slice(), &[
+            0xa9bf_7bfd, 0xa9bf_53f3, 0xa9bf_73fb, 0x6dbf_3fee, 0x9100_c3fd,
+            0xd100_83ff, 0x9100_83ff,
+            0x6cc1_3fee, 0xa8c1_73fb, 0xa8c1_53f3, 0xa8c1_7bfd, 0xd65f_03c0,
+        ]);
     }
 
     fn default_opts() -> MIseOpts<'static> {

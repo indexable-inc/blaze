@@ -11,6 +11,8 @@
 //!   `main` itself for `CMain`, else the same wrapper as macOS's.
 //! - Linux x86-64: the kernel and `ld-linux-x86-64.so.2` jump to `e_entry` with `[rsp] == argc`,
 //!   `rsp + 8 == argv`, and `rdx == rtld_fini` (glibc `sysdeps/x86_64/start.S` ABI).
+//! - Windows ARM64: parse the process command line as UTF-16 and pass UTF-8 arguments to
+//!   `CMain` and `LangStart`. The no-argument Rust entry skips command-line processing.
 //!
 //! The wrapper for `RustMain` calls `main` and returns 0; for `LangStart` it calls
 //! `lang_start(main, argc, argv, sigpipe)` and returns its value. `sigpipe` is 0, the library's
@@ -175,13 +177,13 @@ fn finish_start(symbol: Symbol, e: Emitted<'_>) -> Result<Vec<u8>, ExportError> 
     Ok(encoded(&sealed, alloc).into_vec())
 }
 
-/// AArch64 `bzcode10` start record from `insts`, GOT-pair sites `(at, target)`, and optional
-/// outside GOT-pair site `(at, name)`.
+/// AArch64 `bzcode10` start record from `insts`, GOT-pair sites `(at, target)`, and
+/// outside GOT-pair sites `(at, name)`.
 fn made_a64(
     symbol: Symbol,
     insts: &[u32],
     sites: &[(u32, Target)],
-    outside: Option<(u32, &str)>,
+    outside: &[(u32, &str)],
 ) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
     let mut e = Emitted::new_in(alloc);
     for &inst in insts {
@@ -250,7 +252,7 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
                 RET,                   // 68
             ];
             let sites = [(8, desc), (16, ender), (44, desc)];
-            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
+            made_a64(symbol, &code, &sites, &[(24, "pthread_key_create")])
         }
         Platform::LinuxArm64 => {
             let code = [
@@ -269,7 +271,7 @@ fn tls_init_record(symbol: Symbol, tls: TlsRuntime, platform: Platform) -> Resul
                 RET,                   // 48
             ];
             let sites = [(8, desc), (16, ender)];
-            made_a64(symbol, &code, &sites, Some((24, "pthread_key_create")))
+            made_a64(symbol, &code, &sites, &[(24, "pthread_key_create")])
         }
         Platform::LinuxX86_64 => {
             let code: [u8; 32] = [
@@ -328,12 +330,12 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 RET,             // 52
             ];
             let sites = [(16, func(init)), (36, func(main))];
-            made_a64(symbol, &code, &sites, None).map(Some)
+            made_a64(symbol, &code, &sites, &[]).map(Some)
         }
         (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code = [STP_FP_LR, MOV_FP_SP, ADRP_X16, LDR_X16, BLR_X16, MOV_W0_0, LDP_FP_LR, RET];
-            made_a64(symbol, &code, &[(8, func(main))], None).map(Some)
+            made_a64(symbol, &code, &[(8, func(main))], &[]).map(Some)
         }
         (Entry::RustMain { main }, Some(init)) => {
             let code = [
@@ -350,14 +352,14 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 RET,       // 40
             ];
             let sites = [(8, func(init)), (20, func(main))];
-            made_a64(symbol, &code, &sites, None).map(Some)
+            made_a64(symbol, &code, &sites, &[]).map(Some)
         }
         (Entry::LangStart { lang_start, main }, None) => {
             let code = [
                 STP_FP_LR, MOV_FP_SP, MOV_X2_X1, SXTW_X1_W0, ADRP_X0, LDR_X0, MOV_W3_0, ADRP_X16, LDR_X16, BLR_X16, LDP_FP_LR, RET,
             ];
             let sites = [(16, func(main)), (28, func(lang_start))];
-            made_a64(symbol, &code, &sites, None).map(Some)
+            made_a64(symbol, &code, &sites, &[]).map(Some)
         }
         (Entry::LangStart { lang_start, main }, Some(init)) => {
             let code = [
@@ -379,7 +381,7 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
                 RET,             // 60
             ];
             let sites = [(12, func(init)), (32, func(main)), (44, func(lang_start))];
-            made_a64(symbol, &code, &sites, None).map(Some)
+            made_a64(symbol, &code, &sites, &[]).map(Some)
         }
     }
 }
@@ -717,7 +719,93 @@ fn static_pie_start_x64(symbol: Symbol, c_main: Symbol) -> Result<Vec<u8>, Expor
     finish_start(symbol, e)
 }
 
-/// The `bzcode10` start records `entry` needs on `platform` (ARM64 macOS/Linux and x86-64 Linux),
+/// The Windows PE loader supplies no C argument vector. Use the wide APIs so the active
+/// ANSI code page cannot corrupt arguments. CommandLineToArgvW owns the temporary array.
+/// The UTF-8 vector must stay valid through process exit, including any atexit handlers.
+///
+/// CreateProcessW limits the command line to 32,767 UTF-16 units. Each produces at most
+/// three UTF-8 bytes plus one terminator. Reserve 128 KiB after the (argc + 1) pointers,
+/// tracking the remaining capacity on every conversion. A zero capacity would turn
+/// WideCharToMultiByte into a size query, so refuse it before calling.
+fn windows_arm64_start_with_args(
+    symbol: Symbol,
+    c_main: Symbol,
+    exit_name: &str,
+) -> Result<Vec<u8>, ExportError> using alloc: Alloc<'_> {
+    const X4: Reg = Reg::new(4);
+    const X5: Reg = Reg::new(5);
+    const X9: Reg = Reg::new(9);
+    const X11: Reg = Reg::new(11);
+    const TEXT_BYTES: u32 = a64::movz(X5, 2, 1); // mov x5, #0x20000
+    // Keep the canonical unwind frame and use only volatile registers. Stack pairs
+    // hold (argc, wide), (argv, byte cursor), and (argument index, remaining bytes).
+    let code = [
+        STP_FP_LR, MOV_FP_SP,                 //   0
+        0xD100_C3FF,                          //   8: sub sp, sp, #48
+        ADRP_X16, LDR_X16, BLR_X16,          //  12: GetCommandLineW()
+        a64::mov_sp(X1, Reg::SP),             //  24: x1 = &argc
+        ADRP_X16, LDR_X16, BLR_X16,          //  28: CommandLineToArgvW(cmd, &argc)
+        0xB400_06A0,                          //  40: cbz x0, fail
+        0xF900_07E0,                          //  44: str x0, [sp, #8]
+        0xB940_03E9,                          //  48: ldr w9, [sp]
+        0x9100_0529,                          //  52: add x9, x9, #1
+        TEXT_BYTES,                           //  56
+        0x8B09_0CA1,                          //  60: add x1, x5, x9, lsl #3
+        MOV_W0_0,                             //  64: LMEM_FIXED
+        ADRP_X16, LDR_X16, BLR_X16,          //  68: LocalAlloc(flags, bytes)
+        0xB400_0560,                          //  80: cbz x0, fail
+        0xB940_03E9,                          //  84: ldr w9, [sp]
+        0x8B09_0C04,                          //  88: add x4, x0, x9, lsl #3
+        0xF800_849F,                          //  92: str xzr, [x4], #8 (argv[argc] = NULL)
+        pair_instruction(a64::stp(X0, X4, Reg::SP, 16)), //  96
+        TEXT_BYTES,                                       // 100
+        pair_instruction(a64::stp(Reg::ZR, X5, Reg::SP, 32)), // 104
+        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32)), // 108: loop
+        0xB940_03EA,                          // 112: ldr w10, [sp]
+        0xEB0A_013F,                          // 116: cmp x9, x10
+        0x5400_02E2,                          // 120: b.hs done
+        0x3400_0405,                          // 124: cbz w5, fail
+        0xF940_07EB,                          // 128: ldr x11, [sp, #8]
+        0xF869_7962,                          // 132: ldr x2, [x11, x9, lsl #3] (wide[i])
+        pair_instruction(a64::ldp(X11, X4, Reg::SP, 16)), // 136
+        0xF829_7964,                          // 140: str x4, [x11, x9, lsl #3] (argv[i])
+        a64::movz_w(X0, 65001, 0),            // 144: CP_UTF8
+        a64::movz_w(X1, 128, 0),              // 148: WC_ERR_INVALID_CHARS
+        a64::movn_w(X3, 0, 0),                // 152: -1 includes the terminating NUL
+        a64::movz(Reg::new(6), 0, 0),         // 156: no default character
+        a64::movz(Reg::new(7), 0, 0),         // 160: no substitution indicator
+        ADRP_X16, LDR_X16, BLR_X16,          // 164: WideCharToMultiByte
+        0x3400_0260,                          // 176: cbz w0, fail
+        pair_instruction(a64::ldp(X9, X5, Reg::SP, 32)), // 180
+        0xF940_0FE4,                          // 184: ldr x4, [sp, #24]
+        0x8B20_4084,                          // 188: add x4, x4, w0, uxtw
+        0x4B00_00A5,                          // 192: sub w5, w5, w0
+        0x9100_0529,                          // 196: add x9, x9, #1
+        pair_instruction(a64::stp(X9, X5, Reg::SP, 32)), // 200
+        0xF900_0FE4,                          // 204: str x4, [sp, #24]
+        0x17FF_FFE7,                          // 208: b loop
+        0xF940_07E0,                          // 212: done: ldr x0, [sp, #8]
+        ADRP_X16, LDR_X16, BLR_X16,          // 216: LocalFree(wide)
+        0xB940_03E0,                          // 228: ldr w0, [sp] (argc)
+        0xF940_0BE1,                          // 232: ldr x1, [sp, #16] (argv)
+        ADRP_X16, LDR_X16, BLR_X16,          // 236: c_main(argc, argv)
+        0x1400_0002,                          // 248: b exit
+        a64::movz_w(X0, 87, 0),               // 252: fail: ERROR_INVALID_PARAMETER
+        ADRP_X16, LDR_X16, BLR_X16,          // 256: exit(status)
+        BRK_0,                                // 268: unreachable
+    ];
+    let imports = [
+        (12, "GetCommandLineW"),
+        (28, "shell32.dll!CommandLineToArgvW"),
+        (68, "LocalAlloc"),
+        (164, "WideCharToMultiByte"),
+        (216, "LocalFree"),
+        (256, exit_name),
+    ];
+    made_a64(symbol, &code, &[(236, func(c_main))], &imports)
+}
+
+/// The `bzcode10` start records `entry` needs on `platform`,
 /// defaulting to [`ElfLinkMode::DynamicGlibc`] on Linux.
 pub fn start(entry: Entry, tls: Option<TlsRuntime>, platform: Platform) -> Result<Start, ExportError> using alloc: Alloc<'_> {
     start_with_mode(entry, tls, platform, ElfLinkMode::DynamicGlibc)
@@ -790,7 +878,7 @@ pub(crate) fn start_with_exit(
                 MOV_X29_0, MOV_X30_0, MOV_X5_X0, LDR_X1_SP, ADD_X2_SP_8, MOV_X6_SP, ADRP_X0, LDR_X0, MOV_X3_0, MOV_X4_0, ADRP_X16,
                 LDR_X16, BLR_X16, BRK_0,
             ];
-            let bytes = made_a64(start_sym, &code, &[(24, func(c_main))], Some((40, "__libc_start_main")))?;
+            let bytes = made_a64(start_sym, &code, &[(24, func(c_main))], &[(40, "__libc_start_main")])?;
             records.push((start_sym, bytes));
             start_sym
         }
@@ -853,20 +941,15 @@ pub(crate) fn start_with_exit(
         }
         (Platform::WindowsArm64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_win_arm64");
-            let code = [
-                STP_FP_LR, // 0
-                MOV_FP_SP, // 4
-                MOV_W0_0,  // 8: argc = 0
-                MOV_X1_0,  // 12: argv = NULL
-                ADRP_X16,  // 16: c_main
-                LDR_X16,   // 20
-                BLR_X16,   // 24: w0 = exit status
-                ADRP_X16,  // 28: exit routine@IAT
-                LDR_X16,   // 32
-                BLR_X16,   // 36
-                BRK_0,     // 40: unreachable
-            ];
-            let bytes = made_a64(start_sym, &code, &[(16, func(c_main))], Some((28, exit_name)))?;
+            let bytes = if matches!(entry, Entry::RustMain { .. }) {
+                let code = [
+                    STP_FP_LR, MOV_FP_SP, MOV_W0_0, MOV_X1_0,
+                    ADRP_X16, LDR_X16, BLR_X16, ADRP_X16, LDR_X16, BLR_X16, BRK_0,
+                ];
+                made_a64(start_sym, &code, &[(16, func(c_main))], &[(28, exit_name)])?
+            } else {
+                windows_arm64_start_with_args(start_sym, c_main, exit_name)?
+            };
             records.push((start_sym, bytes));
             start_sym
         }

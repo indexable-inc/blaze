@@ -73,7 +73,7 @@ pub enum ExportError {
     TwoData { target: Target },
     /// A datum is given under a space that is not a static's, a vtable's, or a thread-local's.
     DataSpace { target: Target },
-    /// A datum's alignment is not a power of two of at most a page.
+    /// A datum's alignment is not a power of two or exceeds the target limit.
     DataAlign { target: Target, align: u32 },
     /// A datum's word is not 8-aligned or runs past its bytes.
     DataWordOutside { target: Target, at: u32 },
@@ -288,7 +288,7 @@ impl fmt::Display for ExportError {
             }
             ExportError::DataAlign { target, align } => write!(
                 f,
-                "export: {:?} {} asks for alignment {align}, not a power of two of at most a page",
+                "export: {:?} {} asks for unsupported alignment {align}, expected a power of two within the target limit",
                 target.space, target.symbol
             ),
             ExportError::DataWordOutside { target, at } => write!(
