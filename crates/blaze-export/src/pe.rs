@@ -2497,6 +2497,107 @@ fn verify_exports(
     Ok(num_funcs)
 }
 
+// File alignment can extend the raw section past its declared contents. An
+// unwind record, or the code it describes, must fit in both extents.
+fn arm64_region<'a>(file: &'a [u8], secs: &[VerifiedSection], rva: u32, flags: u32) -> Option<&'a [u8]> {
+    let sec = find_section_for_rva_range(secs, rva, 1)?;
+    if sec.characteristics & flags != flags {
+        return None;
+    }
+    let start = sec.pointer_to_raw_data.checked_add(rva - sec.virtual_address)?;
+    let end = sec.pointer_to_raw_data.checked_add(sec.virtual_size.min(sec.size_of_raw_data))?;
+    file.get(u32_to_usize(start)..u32_to_usize(end))
+}
+
+// Decode the frame recipes emitted by Arm64Unwind::write_xdata independently.
+// Return the instruction count and unpadded recipe for checking end_c fragments.
+fn verify_arm64_xdata<'a>(data: &'a [u8], previous: &[u8]) -> Option<(u32, &'a [u8])> {
+    let header = bytes::get32(data.get(..8)?, 0);
+    let words = header & 0x3_ffff;
+    if words == 0 || header & (7 << 18) != 0 { // version 0, no language handler
+        return None;
+    }
+    let single = header & (1 << 21) != 0;
+    let mut count = (header >> 22) & 31;
+    let mut code_words = header >> 27;
+    let mut at = 4;
+    if count == 0 && code_words == 0 {
+        let ext = bytes::get32(data, 4);
+        count = ext & 0xffff;
+        code_words = (ext >> 16) & 0xff;
+        if ext >> 24 != 0 || single || count <= 31 {
+            return None;
+        }
+        at = 8;
+    }
+    // With E=1, count is the byte index of the terminal epilogue.
+    let code_at = at + if single { 0 } else { u32_to_usize(count) * 4 };
+    let codes = data.get(code_at..code_at + u32_to_usize(code_words) * 4)?;
+    if codes == [0xe4, 0xe3, 0xe3, 0xe3] {
+        return (single && count == 0).then_some((words, &[]));
+    }
+
+    let chained = codes.first() == Some(&0xe5);
+    let frame = &codes[usize::from(chained)..];
+    let (fp_bytes, pair_bytes) = match *frame.first()? {
+        0xe1 => (1, 0), // set_fp
+        0xe2 => (2, usize::from(*frame.get(1)?)), // add_fp, two units of 8 per saved pair
+        _ => return None,
+    };
+    if fp_bytes == 2 && (pair_bytes == 0 || pair_bytes > 18 || pair_bytes % 2 != 0) {
+        return None;
+    }
+    // Each save_*p_x opcode restores a pair and adjusts SP by 16. The
+    // register pairs appear once each, in reverse order of the pushes.
+    let mut last = u16::MAX;
+    let pop = fp_bytes + pair_bytes;
+    for pair in frame.get(fp_bytes..pop)?.chunks_exact(2) {
+        let op = u16::from_be_bytes([pair[0], pair[1]]);
+        if op >= last || op & 0x7f != 1 || !matches!(op, 0xcc01..=0xce01 | 0xda01..=0xdb81) {
+            return None;
+        }
+        last = op;
+    }
+    let recipe = frame.get(..pop + 2)?;
+    let fp_lr = recipe[pop] == 0x81 || (pair_bytes == 0 && recipe[pop] == 0x89);
+    if !fp_lr || recipe[pop + 1] != 0xe4 {
+        return None;
+    }
+    let padding = &frame[recipe.len()..];
+    if padding.len() > 3 || padding.iter().any(|&byte| byte != 0xe3) || (chained && previous != recipe) {
+        return None;
+    }
+
+    // Only the FP reset can be skipped. Scope offsets count instructions,
+    // while start indices count bytes and must never split a two-byte code.
+    let restores = 2 + u32::try_from(pair_bytes / 2).ok()?;
+    let mut end = if chained { 0 } else { restores };
+    let first = u32::from(chained);
+    let after_fp = first + u32::try_from(fp_bytes).ok()?;
+    let epilogue_len = |index: u32| {
+        if index == first {
+            Some(restores + 1)
+        } else if index == after_fp {
+            Some(restores)
+        } else {
+            None
+        }
+    };
+    if single {
+        end += epilogue_len(count)?;
+    } else {
+        for scope in data[at..code_at].chunks_exact(4) {
+            let value = bytes::get32(scope, 0);
+            let start = value & 0x3_ffff;
+            if value & (15 << 18) != 0 || start < end {
+                return None;
+            }
+            end = start + epilogue_len(value >> 22)?;
+        }
+    }
+    (end <= words).then_some((words, recipe))
+}
+
 fn verify_exceptions(
     file: &[u8],
     secs: &[VerifiedSection],
@@ -2702,6 +2803,9 @@ fn default_windows_dll(raw: &str) -> &'static str {
     if raw.starts_with("BCrypt") {
         return "bcrypt.dll";
     }
+    if raw == "ProcessPrng" {
+        return ("bcryptprimitives.dll", raw);
+    }
     if raw.starts_with("WSA")
         || matches!(
             raw,
@@ -2720,6 +2824,7 @@ fn default_windows_dll(raw: &str) -> &'static str {
                 | "getsockopt"
                 | "getsockname"
                 | "getpeername"
+                | "GetHostNameW"
                 | "getaddrinfo"
                 | "freeaddrinfo"
                 | "ioctlsocket"
@@ -2738,7 +2843,8 @@ fn default_windows_dll(raw: &str) -> &'static str {
         // The UCRT exports the callback registration entry under its CRT name.
         return ("ucrtbase.dll", "_crt_atexit");
     }
-    if raw.starts_with("Reg")
+    // RegisterWait* and Register*Notification are not registry functions.
+    if (raw.starts_with("Reg") && !raw.starts_with("Register"))
         || raw.starts_with("Crypt")
         || matches!(raw, "OpenProcessToken" | "GetTokenInformation" | "LookupAccountSidW")
     {
@@ -4208,9 +4314,83 @@ mod tests {
             ok(Arm64Unwind::plan_frame(code, saves, 0x40, &mut rows, &mut scopes), "plan ARM64 frame");
             ok(build_unwind_tables(PeArch::Aarch64, 0x1000, 0x200000, &rows, &scopes, &mut pdata, &mut xdata),
                 "write ARM64 frame");
+            let mut verified = 0u32;
+            let mut previous: &[u8] = &[];
+            for entry in pdata.chunks_exact(8) {
+                assert_eq!(bytes::get32(entry, 0), 0x1040 + verified);
+                let offset = u32_to_usize(bytes::get32(entry, 4) - 0x200000);
+                let (words, recipe) = verify_arm64_xdata(&xdata[offset..], previous).expect("valid ARM64 xdata");
+                verified += words * 4;
+                previous = recipe;
+            }
+            assert_eq!(u32_to_usize(verified), code.len());
             check(&pdata, &xdata);
         }
         counting.assert_empty();
+    }
+
+    #[test]
+    fn windows_arm64_unwind_rejects_bad_function_and_record_bounds() {
+        let section = |rva, offset, size, flags| VerifiedSection {
+            virtual_address: rva, pointer_to_raw_data: offset, virtual_size: size,
+            size_of_raw_data: size, characteristics: flags,
+        };
+        let mut sections = [
+            section(0x1000, 32, 32, IMAGE_SCN_MEM_EXECUTE),
+            section(0x2000, 0, 16, IMAGE_SCN_MEM_READ),
+            section(0x3000, 16, 16, IMAGE_SCN_MEM_READ),
+        ];
+        let verify = |file: &[u8], secs: &[VerifiedSection]| {
+            verify_exceptions(file, secs, PeArch::Aarch64, (0x2000, 16))
+        };
+        let mut file = [0; 64];
+        for i in [0, 8] {
+            bytes::set32(&mut file, i, if i == 0 { 0x1000 } else { 0x1010 });
+            bytes::set32(&mut file, i + 4, if i == 0 { 0x3000 } else { 0x3008 });
+            bytes::set32(&mut file, i + 16, 0x0820_0004);
+            file[i + 20..i + 24].copy_from_slice(&[0xe4, 0xe3, 0xe3, 0xe3]);
+        }
+        assert_eq!(verify(&file, &sections), Ok(2));
+        for (off, value) in [
+            (0, 0x1001), (4, 0x3003), (4, 1), (8, 0x100c), (8, 0x2000),
+            (16, 0x0820_0000), (16, 0x0824_0004), (16, 0x0830_0004),
+            (16, 0x0860_0004), (16, 0x0800_0004), (24, 0x0820_0005),
+            (24, 0x1020_0004), (28, 0xe3e3_e3e3),
+        ] {
+            let mut bad = file;
+            bytes::set32(&mut bad, off, value);
+            assert!(matches!(verify(&bad, &sections), Err(PeVerifyError::InvalidException { .. })));
+        }
+        // File padding cannot supply a missing code byte or instruction.
+        for i in [0, 1, 2] {
+            sections[i].virtual_size -= 1;
+            assert!(verify(&file, &sections).is_err());
+            sections[i].virtual_size += 1;
+        }
+    }
+
+    #[test]
+    fn windows_arm64_unwind_rejects_bad_scope_and_opcode_boundaries() {
+        // Two epilogues share add_fp, save_regp_x, save_fplr_x, end.
+        let mut data = [0; 20];
+        bytes::set32(&mut data, 0, 0x1080_000a);
+        bytes::set32(&mut data, 4, 3);
+        bytes::set32(&mut data, 8, (2 << 22) | 7);
+        data[12..].copy_from_slice(&[0xe2, 2, 0xcc, 1, 0x81, 0xe4, 0xe3, 0xe3]);
+        assert!(verify_arm64_xdata(&data, &[]).is_some());
+        for len in 0..data.len() {
+            assert!(verify_arm64_xdata(&data[..len], &[]).is_none());
+        }
+        for scope in [2, 6, 7, (2 << 22) | 8, (1 << 22) | 7, (2 << 22) | (1 << 18) | 7] {
+            let mut bad = data;
+            bytes::set32(&mut bad, 8, scope);
+            assert!(verify_arm64_xdata(&bad, &[]).is_none());
+        }
+        for (at, byte) in [(12, 0xe5), (13, 4), (14, 0xff), (15, 2), (16, 0x89), (17, 0xe3), (19, 0)] {
+            let mut bad = data;
+            bad[at] = byte;
+            assert!(verify_arm64_xdata(&bad, &[]).is_none());
+        }
     }
 
     #[test]
@@ -4435,6 +4615,12 @@ mod tests {
             assert_eq!(bytes::get32(data, 8), (1 << 22) | 2);
             assert_eq!(bytes::get32(data, 8 + 31 * 4), (1 << 22) | 64);
             assert_eq!(data[136..], [0xe1, 0x81, 0xe4, 0xe3]);
+            let mut bad = [0; 140];
+            bad.copy_from_slice(data);
+            for extension in [32, (1 << 16) | 33, (2 << 16) | 32, 0x0101_0020] {
+                bytes::set32(&mut bad, 4, extension);
+                assert!(verify_arm64_xdata(&bad, &[]).is_none());
+            }
         });
     }
 
@@ -4458,6 +4644,8 @@ mod tests {
                 assert_eq!(bytes::get32(data, 0), 0x0803_fffe);
                 assert_eq!(bytes::get32(data, 8), 0x0860_0003);
                 assert_eq!(data[12..], [0xe5, 0xe1, 0x81, 0xe4]);
+                assert!(verify_arm64_xdata(&data[8..], &[]).is_none());
+                assert!(verify_arm64_xdata(&data[8..], &[0xe1, 0x89, 0xe4]).is_none());
             });
         }
         counting.assert_empty();
