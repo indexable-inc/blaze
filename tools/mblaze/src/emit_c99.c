@@ -3,6 +3,7 @@
 #include "const_eval.h"
 #include "diag.h"
 
+#include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8880,18 +8881,31 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 return out;
             }
             if (e->rt_method == MB_RT_INT_TRY_FROM) {
+                static const unsigned int_bits[MB_PRIM_NEVER + 1] = {
+                    [MB_PRIM_I8] = 8u, [MB_PRIM_U8] = 8u,
+                    [MB_PRIM_I16] = 16u, [MB_PRIM_U16] = 16u,
+                    [MB_PRIM_I32] = 32u, [MB_PRIM_U32] = 32u,
+                    [MB_PRIM_I64] = 64u, [MB_PRIM_U64] = 64u,
+                    [MB_PRIM_I128] = 128u, [MB_PRIM_U128] = 128u,
+                    [MB_PRIM_ISIZE] = (unsigned)sizeof(ptrdiff_t) * CHAR_BIT,
+                    [MB_PRIM_USIZE] = (unsigned)sizeof(size_t) * CHAR_BIT,
+                };
                 const MbItem *en = em->prog->enums[e->resolved_enum_idx];
                 MbPrimKind dst_pk = e->rt_extra_ty->prim;
                 MbPrimKind src_pk = (e->args[0]->resolved_ty != NULL && e->args[0]->resolved_ty->kind == MB_TY_PRIM)
                                         ? e->args[0]->resolved_ty->prim
                                         : MB_PRIM_U64;
+                const char *signed_limit = dst_pk == MB_PRIM_I8 ? "INT8" :
+                                           dst_pk == MB_PRIM_I16 ? "INT16" :
+                                           dst_pk == MB_PRIM_I32 ? "INT32" :
+                                           dst_pk == MB_PRIM_I64 ? "INT64" :
+                                           dst_pk == MB_PRIM_ISIZE ? "PTRDIFF" : NULL;
                 MbStr v = emit_expr(em, e->args[0]);
                 MbStr sv = em_fresh_tmp(em, "_mb_tfv");
                 MbStr out = em_fresh_tmp(em, "_mb_tfo");
                 uint64_t max_u = (dst_pk == MB_PRIM_U8) ? 255u :
                                  (dst_pk == MB_PRIM_U16) ? 65535u :
-                                 (dst_pk == MB_PRIM_U32) ? UINT64_C(4294967295) :
-                                 (dst_pk == MB_PRIM_I32) ? UINT64_C(2147483647) : UINT64_MAX;
+                                 (dst_pk == MB_PRIM_U32) ? UINT64_C(4294967295) : UINT64_MAX;
                 em_indent(em);
                 push_c_decl(em->out, e->args[0]->resolved_ty, sv);
                 mb_strbuf_push_cstr(em->out, " = ");
@@ -8900,16 +8914,27 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                 em_indent(em);
                 push_c_decl(em->out, e->resolved_ty, out);
                 mb_strbuf_push_cstr(em->out, " = (");
-                if (dst_pk == MB_PRIM_I32 && src_pk == MB_PRIM_I128) {
-                    mb_strbuf_push_str(em->out, iter_format(em,
-                        "mb_i128_cmp(%s, mb_i128_from_i64(INT32_MIN)) >= 0 && "
-                        "mb_i128_cmp(%s, mb_i128_from_i64(INT32_MAX)) <= 0", sv.ptr, sv.ptr));
-                } else if (dst_pk == MB_PRIM_I32 && mb_prim_is_signed(src_pk)) {
-                    if (src_pk == MB_PRIM_I64 || src_pk == MB_PRIM_ISIZE) {
-                        mb_strbuf_push_str(em->out, iter_format(em,
-                            "(int64_t)%s >= INT32_MIN && (int64_t)%s <= INT32_MAX", sv.ptr, sv.ptr));
-                    } else {
+                if (signed_limit != NULL) {
+                    bool signed_source = mb_prim_is_signed(src_pk);
+                    unsigned src_bits = int_bits[src_pk];
+                    unsigned dst_bits = int_bits[dst_pk];
+                    if (src_bits < dst_bits || (signed_source && src_bits == dst_bits)) {
                         mb_strbuf_push_cstr(em->out, "true");
+                    } else if (src_pk == MB_PRIM_I128) {
+                        mb_strbuf_push_str(em->out, iter_format(em,
+                            "mb_i128_cmp(%s, mb_i128_from_i64(%s_MIN)) >= 0 && "
+                            "mb_i128_cmp(%s, mb_i128_from_i64(%s_MAX)) <= 0",
+                            sv.ptr, signed_limit, sv.ptr, signed_limit));
+                    } else if (src_pk == MB_PRIM_U128) {
+                        mb_strbuf_push_str(em->out, iter_format(em,
+                            "%s.hi == 0u && %s.lo <= (uint64_t)%s_MAX", sv.ptr, sv.ptr, signed_limit));
+                    } else if (signed_source) {
+                        mb_strbuf_push_str(em->out, iter_format(em,
+                            "(int64_t)%s >= %s_MIN && (int64_t)%s <= %s_MAX",
+                            sv.ptr, signed_limit, sv.ptr, signed_limit));
+                    } else {
+                        mb_strbuf_push_str(em->out, iter_format(em,
+                            "(uint64_t)%s <= (uint64_t)%s_MAX", sv.ptr, signed_limit));
                     }
                 } else if (src_pk == MB_PRIM_I128 && mb_prim_is_unsigned(dst_pk)) {
                     mb_strbuf_push_str(em->out, sv);
@@ -8976,10 +9001,11 @@ static MbStr emit_expr_inner(MbEmitter *em, const MbExpr *e) {
                     mb_strbuf_push_char(em->out, '(');
                     mb_strbuf_push_cstr(em->out, prim_c_name(dst_pk));
                     mb_strbuf_push_char(em->out, ')');
-                    if (src_pk == MB_PRIM_I128 && dst_pk == MB_PRIM_I32) {
+                    if (src_pk == MB_PRIM_I128 && signed_limit != NULL) {
+                        const char *dst_name = prim_c_name(dst_pk);
                         mb_strbuf_push_str(em->out, iter_format(em,
-                            "((%s.hi < 0) ? (INT32_MIN + (int32_t)(%s.lo - (uint64_t)(int64_t)INT32_MIN)) : (int32_t)%s.lo)",
-                            sv.ptr, sv.ptr, sv.ptr));
+                            "((%s.hi < 0) ? (%s_MIN + (%s)(%s.lo - (uint64_t)(int64_t)%s_MIN)) : (%s)%s.lo)",
+                            sv.ptr, signed_limit, dst_name, sv.ptr, signed_limit, dst_name, sv.ptr));
                     } else if (src_pk == MB_PRIM_I128 || src_pk == MB_PRIM_U128) {
                         mb_strbuf_push_str(em->out, sv);
                         mb_strbuf_push_cstr(em->out, ".lo");
