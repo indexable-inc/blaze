@@ -1492,11 +1492,19 @@ impl<'a> DirectEncodeSink<'a> {
 
     fn emit_prologue(&mut self) {
         self.put(enc::stp_pre(FP, LR, SP, -16));
-        self.put(enc::add_imm(FP, SP, 0, false));
+        // Match misel's Windows .xdata frame: ascending pairs, then FP = SP + saves.
+        let windows = self.machine.os == Os::Windows;
+        if !windows {
+            self.put(enc::add_imm(FP, SP, 0, false));
+        }
         for k in 0..u32::from(self.saved_pairs) {
             let lo_reg = 19 + 2 * k;
             let hi_reg = lo_reg + 1;
-            self.put(enc::stp_pre(hi_reg, lo_reg, SP, -16));
+            let (first, second) = if windows { (lo_reg, hi_reg) } else { (hi_reg, lo_reg) };
+            self.put(enc::stp_pre(first, second, SP, -16));
+        }
+        if windows {
+            self.put(enc::add_imm(FP, SP, 16 * u32::from(self.saved_pairs), false));
         }
         self.frame_patch_at = self.here();
         self.put(enc::nop());
@@ -1511,7 +1519,8 @@ impl<'a> DirectEncodeSink<'a> {
             for k in (0..u32::from(self.saved_pairs)).rev() {
                 let lo_reg = 19 + 2 * k;
                 let hi_reg = lo_reg + 1;
-                self.put(enc::ldp_post(hi_reg, lo_reg, SP, 16));
+                let (first, second) = if self.machine.os == Os::Windows { (lo_reg, hi_reg) } else { (hi_reg, lo_reg) };
+                self.put(enc::ldp_post(first, second, SP, 16));
             }
         }
         self.put(enc::ldp_post(FP, LR, SP, 16));

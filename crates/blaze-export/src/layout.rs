@@ -777,7 +777,9 @@ struct WindowsTls {
     end: u64,
 }
 
-const IMAGE_SCN_ALIGN_16BYTES: u32 = 0x0050_0000;
+// IMAGE_TLS_DIRECTORY64.Characteristics uses IMAGE_SCN_ALIGN_1BYTES through
+// IMAGE_SCN_ALIGN_8192BYTES. The loader aligns each thread's copy independently.
+const WINDOWS_TLS_MAX_ALIGN: u32 = 8192;
 
 /// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
 #[derive(Clone, Copy, Debug)]
@@ -1173,6 +1175,7 @@ fn lay_out_const_and_data<'r>(
     }
     let mut est_data = 0u64;
     let mut template_len = 0u64;
+    let mut template_align = 16u32;
     let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     for &d in by_target.iter() {
         let idx = to_idx(d);
@@ -1400,8 +1403,9 @@ fn lay_out_const_and_data<'r>(
             let directory = data_at + usize_to_u64(bytes.len());
             // Three rebased pointers, null callbacks and zero SizeOfZeroFill.
             extend_zeros(&mut bytes, 36);
-            bytes.extend_from_slice(&IMAGE_SCN_ALIGN_16BYTES.to_le_bytes());
-            pad_to(&mut bytes, data_at, 16);
+            let characteristics = (template_align.trailing_zeros() + 1) << 20;
+            bytes.extend_from_slice(&characteristics.to_le_bytes());
+            pad_to(&mut bytes, data_at, u64::from(template_align));
             let start = data_at + usize_to_u64(bytes.len());
             let template = bytes.len();
             extend_zeros(&mut bytes, usize::try_from(template_len)
@@ -2065,7 +2069,12 @@ pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64)
                 return Err(ExportError::TwoData { target: d.target });
             }
         }
-        if !d.align.is_power_of_two() || u64::from(d.align) > page {
+        let max_align = if d.target.space == Space::Tls && platform == Platform::WindowsArm64 {
+            u64::from(WINDOWS_TLS_MAX_ALIGN)
+        } else {
+            page
+        };
+        if !d.align.is_power_of_two() || u64::from(d.align) > max_align {
             return Err(ExportError::DataAlign { target: d.target, align: d.align });
         }
         if matches!(d.place, DataPlace::Zeroed { .. }) && (!d.bytes.is_empty() || !d.words.is_empty()) {
@@ -3552,7 +3561,7 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
             return Err(ExportError::TwoRecords { symbol });
         }
     }
-    let by_target = LinearGuard::new(check_data(data, tls_plan.map(|t| t.descriptor), page)?, move |v| v.drop_with(alloc));
+    let by_target = LinearGuard::new(check_data(data, tls_plan.map(|t| t.descriptor), page, init_plan.platform)?, move |v| v.drop_with(alloc));
     let Some(entry_member) = find_member(members, &by_symbol, entry) else {
         return Err(ExportError::NoEntry { symbol: entry });
     };
@@ -6989,7 +6998,27 @@ mod bolt_tests {
         assert_eq!(laid.data[offset + 24], 42);
         with alloc = alloc { laid.free(); }
 
-        let invalid = [Data { align: 32, ..value }];
+        let aligned = [Data { align: 8192, ..value }, zero];
+        let laid = with alloc = alloc {
+            super::lay_out_with_tls_par(
+                &members, &aligned, entry, None, crate::pe::plan_for(), 0, tls, init,
+                false, &super::SequentialExportRunner, &mut super::ExportLinkTimes::default(),
+            ).unwrap()
+        };
+        let key = laid.data_home(Target { space: Space::Static, symbol: descriptor }).unwrap();
+        let dir = usize::try_from(key + 16 - laid.data_at).unwrap();
+        assert_eq!(&laid.data[dir + 36..dir + 40], &0x00e0_0000u32.to_le_bytes());
+        let start = match laid.fixups.iter().find(|f| f.at == key + 16).unwrap().to {
+            FixTo::Rebase { target } => target,
+            FixTo::Bind { .. } => panic!("expected a rebased template"),
+        };
+        assert_eq!(start % 8192, 0);
+        assert!(laid.fixups.iter().any(|f| f.at == start + 8192));
+        let offset = usize::try_from(start - laid.data_at).unwrap();
+        assert_eq!(laid.data[offset + 8192 + 8], 42);
+        with alloc = alloc { laid.free(); }
+
+        let invalid = [Data { align: 16384, ..value }];
         let result = with alloc = alloc {
             super::lay_out_with_tls_par(
                 &members, &invalid, entry, None, crate::pe::plan_for(), 0, tls, init,
@@ -6997,11 +7026,11 @@ mod bolt_tests {
             )
         };
         match result {
-            Err(super::ExportError::TooLarge { len: 32, .. }) => {}
+            Err(super::ExportError::DataAlign { align: 16384, .. }) => {}
             Err(error) => panic!("unexpected Windows TLS error {error}"),
             Ok(laid) => {
                 with alloc = alloc { laid.free(); }
-                panic!("accepted Windows TLS alignment greater than 16");
+                panic!("accepted Windows TLS alignment greater than 8192");
             }
         }
     }
