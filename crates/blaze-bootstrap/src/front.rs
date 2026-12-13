@@ -1354,6 +1354,7 @@ struct BootstrapWorld<'s, 'n> {
     names: &'n Names<'n>,
     alloc: Alloc<'n>,
     items: Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>,
+    raw_dylibs: Map<ItemKey, Result<&'n str, &'static str>, FixedState, Alloc<'n>>,
     fn_sigs: Map<ItemKey, LoweredFnSig<'n>, FixedState, Alloc<'n>>,
     has_bounded_fn_ptrs: bool,
     callback_phase: core::cell::Cell<callbacks::Phase>,
@@ -2270,6 +2271,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let alloc = bump.alloc();
         let sysroot = names.graph().sysroot();
         let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(4096) });
+        let mut raw_dylibs = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(64) });
         let mut langs_by_name = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) });
         let mut panic_langs = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
         let mut panic_declarations = Buffer::new_in(alloc);
@@ -2548,6 +2550,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             names,
             alloc,
             items,
+            raw_dylibs,
             fn_sigs: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(2048) }),
             has_bounded_fn_ptrs: false,
             callback_phase: core::cell::Cell::new(callbacks::Phase::Exact),
@@ -5023,7 +5026,8 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if !outline.errors().is_empty() || top.next().is_some() {
             return Err(malformed());
         }
-        if !blaze_scope::task::item_attrs(&c.cfg, &outline, parent, block, alloc).cfg_ok {
+        let block_attrs = blaze_scope::task::item_attrs(&c.cfg, &outline, parent, block, alloc);
+        if !block_attrs.cfg_ok {
             return Ok(());
         }
         let written = abi.map_or("", |range| parent.text(block, range));

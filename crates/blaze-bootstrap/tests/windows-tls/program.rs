@@ -8,6 +8,13 @@ static mut COUNT: u32 = 40;
 #[thread_local]
 static mut FLAG: u32 = 0;
 
+// Neither the DLL nor the exported name can be inferred from the Rust identifier.
+#[cfg_attr(windows, link(name = "bcryptprimitives", kind = "raw-dylib"))]
+unsafe extern "system" {
+    #[link_name = "ProcessPrng"]
+    fn fill(buffer: *mut u8, len: usize) -> i32;
+}
+
 unsafe extern "system" {
     fn CreateThread(
         attrs: usize,
@@ -40,6 +47,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     unsafe {
         // The odd-length inline literal also exercises PE unwind range alignment.
         COUNT = first(b"\x02ab" as *const u8);
+        let mut byte = 0u8;
+        if fill(&raw mut byte, 1) == 0 {
+            return 1;
+        }
         let thread = CreateThread(0, 0, worker, 0, 0, 0);
         let mut result = 0;
         WaitForSingleObject(thread, 30000);

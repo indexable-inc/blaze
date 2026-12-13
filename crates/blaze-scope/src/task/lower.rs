@@ -1115,7 +1115,9 @@ pub struct Attrs<'t, 'a> {
     /// `version(..)` was used in `cfg` / `cfg_attr` without `#![feature(cfg_version)]`.
     pub cfg_version_gated: bool,
     pub path: Option<&'t str>,
-    pub derives: GuardedVec<'a, &'t str>,
+    /// Active Windows raw-dylib argument list, or an ambiguous declaration.
+    pub raw_dylib: Option<Result<&'t str, &'static str>>,
+    pub derives: AVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
     pub macro_use: bool,
@@ -1272,7 +1274,8 @@ impl<'t, 'a> Attrs<'t, 'a> {
             lang: None,
             lang_call: None,
             path_call: None,
-            values: GuardedVec::new_in(alloc),
+            raw_dylib: None,
+            values: AVec::new_in(alloc),
             builtin: false,
             builtin_name: None,
             builtin_helpers: "",
