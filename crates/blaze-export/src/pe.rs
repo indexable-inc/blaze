@@ -6,7 +6,7 @@
 //! stored-allocator ADTs:
 //!
 //! - [`emit_pe32plus`] emits byte-deterministic PE32+ EXE and DLL images (`TimeDateStamp = 0`,
-//!   sorted exports, sorted `.pdata`/`.xdata` unwind stubs, sorted `.reloc` `DIR64` base
+//!   sorted exports, sorted `.pdata`/`.xdata` unwind records, sorted `.reloc` `DIR64` base
 //!   relocation blocks, full `.idata` IAT + ILT + Import Directory Table, `HIGH_ENTROPY_VA |
 //!   DYNAMIC_BASE | NX_COMPAT | TERMINAL_SERVER_AWARE`, and standard Windows PE checksum).
 //! - [`verify_pe32plus`] is a pure `#![no_std]`, zero-allocation structural validator checking
@@ -248,6 +248,93 @@ pub struct PeUnwindEntry {
     pub end_offset: u32,
     /// Prolog byte length (used for x86_64 `UNWIND_INFO.SizeOfProlog`).
     pub prolog_size: u8,
+}
+
+/// Keep the ARM64 unwind recipe paired with its range when sorting the exception directory.
+#[derive(Clone, Copy)]
+struct PlannedUnwind {
+    range: PeUnwindEntry,
+    arm64: Arm64Unwind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arm64Unwind {
+    /// Existing end-only encoding for raw ranges and unrecognized layouts.
+    EndOnly,
+    /// `mov sp, fp; ldp fp, lr, [sp], #16; ret`.
+    RestoreSp,
+    /// `ldp fp, lr, [sp], #16; ret`.
+    PopFrame,
+    /// The non-returning Windows entry point has no epilogue.
+    NoEpilogue,
+}
+
+impl Arm64Unwind {
+    fn for_member(member: &Member<'_>) -> Self {
+        let code = member.record.code();
+        if member.tier.is_none() {
+            // These records are constructed in start.rs without a generic unwind frame.
+            if member.symbol == crate::start::start_symbol("_start_win_arm64") {
+                return Self::for_frame(code, true);
+            }
+            if member.symbol == crate::start::start_symbol("wrapper") {
+                return Self::for_frame(code, false);
+            }
+        }
+        if member.record.unwind_frame() == Some(blaze_code::unwind::Frame::PLAIN) {
+            return Self::for_frame(code, false);
+        }
+        Self::EndOnly
+    }
+
+    fn for_frame(code: &[u8], entry: bool) -> Self {
+        use blaze_code::a64::{self, Reg};
+
+        if code.len() < 16 || code.len() % 4 != 0
+            || bytes::get32(code, 0) != a64::STP_FP_LR
+            || bytes::get32(code, 4) != a64::MOV_FP_SP
+        {
+            return Self::EndOnly;
+        }
+        let end = code.len();
+        if entry {
+            return if end == 44 && bytes::get32(code, end - 4) == a64::brk(0) {
+                Self::NoEpilogue
+            } else {
+                Self::EndOnly
+            };
+        }
+        // E=1 describes only a single terminal epilogue. Other exits need explicit scopes.
+        if bytes::get32(code, end - 8) != a64::LDP_FP_LR
+            || bytes::get32(code, end - 4) != a64::RET
+            || code[8..end - 8].chunks_exact(4).any(|word| {
+                matches!(bytes::get32(word, 0), a64::LDP_FP_LR | a64::RET)
+            })
+        {
+            return Self::EndOnly;
+        }
+        if bytes::get32(code, end - 12) == a64::mov_sp(Reg::SP, Reg::FP) {
+            Self::RestoreSp
+        } else {
+            Self::PopFrame
+        }
+    }
+
+    /// Microsoft ARM64 exception handling, unpacked .xdata. set_fp recovers SP from FP
+    /// regardless of local stack space. save_fplr_x restores FP/LR and advances SP by 16.
+    /// With E=1 the epilogue reuses the prologue codes starting at byte index 0 or 1.
+    fn xdata(self, words: u32) -> (u32, [u8; 4]) {
+        const SINGLE_EPILOGUE: u32 = 1 << 21;
+        const INDEX_ONE: u32 = 1 << 22;
+        const FRAME_CODES: [u8; 4] = [0xe1, 0x81, 0xe4, 0xe3]; // set_fp, save_fplr_x, end, nop
+        let header = words | (1 << 27); // one code word, no exception handler
+        match self {
+            Self::EndOnly => (header | SINGLE_EPILOGUE, [0xe4, 0xe3, 0xe3, 0xe3]),
+            Self::RestoreSp => (header | SINGLE_EPILOGUE, FRAME_CODES),
+            Self::PopFrame => (header | SINGLE_EPILOGUE | INDEX_ONE, FRAME_CODES),
+            Self::NoEpilogue => (header, FRAME_CODES),
+        }
+    }
 }
 
 /// One 64-bit ASLR base relocation (`IMAGE_REL_BASED_DIR64`) targeting an 8-byte VA slot.
@@ -596,7 +683,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
     }
 
     // Sort unwind entries deterministically by `begin_offset` and validate.
-    let mut sorted_unwind = LinearGuard::new(Vec::<PeUnwindEntry>::new(), move |v| v.drop_with(alloc));
+    let mut sorted_unwind = LinearGuard::new(Vec::<PlannedUnwind>::new(), move |v| v.drop_with(alloc));
     sorted_unwind
         .try_reserve(spec.unwind.len())
         .map_err(PeEmitError::Alloc)?;
@@ -610,7 +697,7 @@ fn plan_and_emit_pe32plus<'a, R: ExportRunner, S: EmitSink>(
         if spec.arch == PeArch::Aarch64 && (((u.begin_offset & 3) != 0) || ((u.end_offset & 3) != 0)) {
             return Err(PeEmitError::UnwindMisaligned);
         }
-        sorted_unwind.push(u);
+        sorted_unwind.push(PlannedUnwind { range: u, arm64: Arm64Unwind::EndOnly });
     }
     sorted_unwind.sort_unstable_by_key(|entry| entry.begin_offset);
     for (prev, next) in sorted_unwind.iter().zip(sorted_unwind.iter().skip(1)) {
@@ -1437,7 +1524,7 @@ fn build_unwind_tables(
     arch: PeArch,
     text_rva: u32,
     xdata_rva: u32,
-    sorted_unwind: &[PeUnwindEntry],
+    sorted_unwind: &[PlannedUnwind],
     pdata_out: &mut Vec<u8>,
     xdata_out: &mut Vec<u8>,
 ) -> Result<(), PeEmitError> using alloc: Alloc<'_> {
@@ -1479,16 +1566,14 @@ fn build_unwind_tables(
                 bytes::u32(pdata_out, stub_rva);
             }
             PeArch::Aarch64 => {
-                // 8-byte ARM64 .xdata record:
-                // Word 0: FunctionLength(18b in 4B units) | Vers=0(2b) | X=0(1b) | E=1(1b) | EpilogCount=0(5b) | CodeWords=1(5b)
+                // FunctionLength occupies 18 bits in units of four bytes.
                 let func_words = (u.end_offset - u.begin_offset) >> 2;
                 if func_words > 0x3_FFFF {
                     return Err(PeEmitError::UnwindOutOfBounds);
                 }
-                let header_word: u32 = func_words | (1u32 << 21) | (1u32 << 27);
+                let (header_word, codes) = arm64.xdata(func_words);
                 bytes::u32(xdata_out, header_word);
-                // Word 1: unwind code 0xE4 (end) + 0xE3 (nop) padding.
-                xdata_out.extend_from_slice(&[0xE4, 0xE3, 0xE3, 0xE3]);
+                xdata_out.extend_from_slice(&codes);
 
                 // 8-byte ARM64 RUNTIME_FUNCTION entry (UnwindData bits [1:0] == 0b00 => .xdata RVA).
                 bytes::u32(pdata_out, begin_rva);
@@ -2677,7 +2762,7 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
             .map_err(|cause| ExportError::PeEmit(PeEmitError::Alloc(cause)))?,
         move |v| v.drop_with(alloc),
     );
-    for p in laid.placed.iter() {
+    for (i, p) in laid.placed.iter().enumerate() {
         if p.folded || p.len == 0 {
             continue;
         }
@@ -2703,7 +2788,16 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
                 return Err(ExportError::PeEmit(PeEmitError::UnwindOutOfBounds));
             }
         }
-        unwind_entries.push(PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 });
+        let arm64 = if arch == PeArch::Aarch64 {
+            let member = laid.placed_member.get(i)
+                .and_then(|&idx| members.get(u32_to_usize(idx)))
+                .ok_or(ExportError::EhNoRecord { symbol: p.symbol })?;
+            Arm64Unwind::for_member(member)
+        } else {
+            Arm64Unwind::EndOnly
+        };
+        let range = PeUnwindEntry { begin_offset, end_offset, prolog_size: 0 };
+        unwind_entries.push(PlannedUnwind { range, arm64 });
     }
     unwind_entries.sort_unstable_by_key(|entry| entry.begin_offset);
     for (prev, next) in unwind_entries.iter().zip(unwind_entries.iter().skip(1)) {
@@ -3787,6 +3881,39 @@ mod tests {
         counting.assert_empty();
     }
 
+    fn arm64_framed_main() -> [u8; 24] {
+        use blaze_code::a64::{self, Reg};
+        let mut code = [0; 24];
+        bytes::set32(&mut code, 0, a64::STP_FP_LR);
+        bytes::set32(&mut code, 4, a64::MOV_FP_SP);
+        bytes::set32(&mut code, 8, 0x5280_0540); // mov w0, #42
+        bytes::set32(&mut code, 12, a64::mov_sp(Reg::SP, Reg::FP));
+        bytes::set32(&mut code, 16, a64::LDP_FP_LR);
+        bytes::set32(&mut code, 20, a64::RET);
+        code
+    }
+
+    #[test]
+    fn windows_arm64_unwind_matches_single_terminal_epilogues() {
+        use blaze_code::a64;
+
+        // Clang's .seh_set_fp / .seh_save_fplr_x 16 with a full .xdata record.
+        let mut code = arm64_framed_main();
+        let frame = [0xe1, 0x81, 0xe4, 0xe3];
+        assert_eq!(Arm64Unwind::for_frame(&code, false).xdata(6), (0x0820_0006, frame));
+        bytes::set32(&mut code, 12, a64::NOP);
+        assert_eq!(Arm64Unwind::for_frame(&code, false).xdata(6), (0x0860_0006, frame));
+
+        // Extra return site, noncanonical frame save, missing epilogue and truncated code.
+        for (off, op) in [(8, a64::RET), (8, a64::LDP_FP_LR), (0, a64::NOP), (16, a64::NOP), (20, a64::NOP)] {
+            let mut other = arm64_framed_main();
+            bytes::set32(&mut other, off, op);
+            assert_eq!(Arm64Unwind::for_frame(&other, false), Arm64Unwind::EndOnly);
+        }
+        assert_eq!(Arm64Unwind::for_frame(&code[..15], false), Arm64Unwind::EndOnly);
+        assert_eq!(Arm64Unwind::for_frame(&code, true), Arm64Unwind::EndOnly);
+    }
+
     #[test]
     fn export_records_windows_x86_64_and_arm64_end_to_end() {
         use blaze_code::record::{Space, Symbol, Target};
@@ -3800,7 +3927,7 @@ mod tests {
         let erased = Erased::new(&counting);
         let alloc = erased.handle();
 
-        // Build minimal x86-64 (`mov eax, 42; ret`) and ARM64 (`mov w0, #42; ret`) `bzcode10` records.
+        // Build a leaf x86-64 main and an ARM64 main with the standard FP/LR frame.
         let main_sym = Symbol::of_name("main");
         let ro_sym = Symbol::of_name("ro_ptr");
         let rw_sym = Symbol::of_name("rw_ptr");
@@ -3905,6 +4032,22 @@ mod tests {
             assert!(facts.import_symbol_count == 1);
             assert!(facts.unwind_count >= 2); // main + _start
             assert!(facts.reloc_dir64_count == 2); // ro_ptr + rw_ptr
+            if platform == Platform::WindowsArm64 {
+                let table = DOS_HEADER_AND_STUB_LEN + PE_SIG_LEN + COFF_HEADER_LEN + OPTIONAL_HEADER_LEN;
+                let section = (0..usize::from(facts.section_count))
+                    .map(|i| table + i * SECTION_HEADER_LEN)
+                    .find(|&at| &exe1[at..at + 8] == b".xdata\0\0")
+                    .expect("ARM64 unwind section");
+                let at = u32_to_usize(bytes::get32(&exe1, section + 20));
+                let len = u32_to_usize(bytes::get32(&exe1, section + 8));
+                let xdata = &exe1[at..at + len];
+                // main restores SP from FP. _start_win_arm64 has 11 words and never returns.
+                for header in [0x0820_0006, 0x0800_000b] {
+                    assert!(xdata.chunks_exact(8).any(|row| {
+                        bytes::get32(row, 0) == header && row[4..] == [0xe1, 0x81, 0xe4, 0xe3]
+                    }));
+                }
+            }
 
             let mut dll = LinearGuard::new(Vec::new(), move |v| v.drop_with(alloc));
             let (dll_sum, _) = with alloc = alloc {
