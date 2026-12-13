@@ -550,7 +550,7 @@ impl fmt::Display for WorldError<'_> {
                 write!(f, "std's build-script cfg is not known for `{triple}` (blaze-world toolchain.rs STD_SCRIPT_CFG: its build script is not run yet)")
             }
             WorldError::NoToolchainCrate { role } => write!(f, "the toolchain holds no `{role}` crate, which the graph needs"),
-            WorldError::ToolchainEdition { krate, written } => write!(f, "the toolchain crate `{krate}` has the edition `{written}`, no Rust edition"),
+            WorldError::ToolchainEdition { krate, written } => write!(f, "the toolchain crate `{krate}` has the edition `{written}`, neither a Rust edition nor a Blaze edition"),
             WorldError::ToolchainCycle { krate } => write!(f, "the toolchain crate `{krate}` is in a dependency cycle among the toolchain's crates"),
             WorldError::ToolchainDependencyNotKept { krate, dep } => {
                 write!(f, "the toolchain crate `{krate}` depends on `{dep}`, which is not a target-side library of the toolchain")

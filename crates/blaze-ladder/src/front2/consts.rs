@@ -1853,6 +1853,21 @@ impl<'n> Consts<'n> {
             let scope = lowered.scope(&spell);
             let checked = check_body(r, &lowered, &scope).map_err(|error| ConstFail::Check { item, error })?;
             first_diag(item, &checked)?;
+            // A macro-bearing head anonymous constant may carry the enclosing item's generic
+            // parameters into lowering/typeck so any expanded reference shadows same-named module
+            // items instead of silently reading them. If the expanded expression still references
+            // any generic parameter, refuse loudly; if the macro expanded it away (e.g. zerocopy's
+            // `#[repr(transparent)]` padding check -> `0`), evaluation proceeds cleanly.
+            if matches!(r.keys.origin(item), Some(super::keys::Origin::Member { kind: super::keys::MemberKind::Anon, .. }))
+                && r.store.fns.get(&item).is_some_and(|h| !h.params.is_empty())
+            {
+                let uses_param = checked.expr_defs.column::<1>().iter().any(|d| matches!(d, tc::Def::TyParam(_)))
+                    || checked.pat_defs.column::<1>().iter().any(|d| matches!(d, tc::Def::TyParam(_)))
+                    || checked.types.view().nodes().any(|n| matches!(n, tc::PNode::Param(_) | tc::PNode::ConstParam(_)));
+                if uses_param {
+                    return Err(ConstFail::Eval("a constant expression over a generic parameter".into()));
+                }
+            }
             let lits = LitTable::of(&view, &lowered.typeck, item, r.store.tys.alloc())?;
             (checked, lits)
         };

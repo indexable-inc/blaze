@@ -56,6 +56,25 @@ pub(crate) enum ProfileCliError {
     Input(&'static str),
 }
 
+#[derive(Clone, Copy)]
+enum Ignore {
+    DisplayFormatted,
+    FallbackToAppHash,
+    CleanupAfterFailure,
+    DiagnosticWriteAfterFailure,
+}
+
+impl bstd::error::Why for Ignore {
+    fn id(self) -> &'static str {
+        match self {
+            Self::DisplayFormatted => "display-formatted: CliError was formatted via Display into the caller's formatter",
+            Self::FallbackToAppHash => "fallback-to-app-hash: operand is not a numeric generation ID so pin parses it as an app hash",
+            Self::CleanupAfterFailure => "cleanup-after-failure: install failure is returned after logging the store cleanup failure",
+            Self::DiagnosticWriteAfterFailure => "diagnostic-write-after-failure: stderr refused the cleanup warning while returning the install failure",
+        }
+    }
+}
+
 impl fmt::Display for ProfileCliError {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -65,7 +84,12 @@ impl fmt::Display for ProfileCliError {
             Self::Home(error) => write!(out, "profile storage: {error}"),
             Self::Path(error) => write!(out, "profile path: {error}"),
             Self::Store(error) => write!(out, "profile CodeRecord store: {error}"),
-            Self::Transport(error) => fmt::Display::fmt(&crate::prebuilt_run::stream_error_to_cli(error), out),
+            Self::Transport(error) => {
+                let cli = crate::prebuilt_run::stream_error_to_cli(error);
+                let res = fmt::Display::fmt(&cli, out);
+                bstd::error::ignored(cli, Ignore::DisplayFormatted);
+                res
+            }
             Self::Input(error) => out.write_str(error),
         }
     }
@@ -239,11 +263,11 @@ pub(crate) fn bundle_records(
 ) -> Result<impl Iterator<Item = (ContentId, Tag, &[u8])>, ProfileCliError> {
     let index_len = usize::try_from(entry.record_count).ok()
         .and_then(|n| n.checked_mul(ENTRY))
-        .ok_or(ProfileCliError::Input("bundle index size overflow"))?;
+        .ok_or_else(|| ProfileCliError::Input("bundle index size overflow"))?;
     let end = raw.len().checked_sub(FOOTER)
-        .ok_or(ProfileCliError::Input("bundle segment missing footer"))?;
+        .ok_or_else(|| ProfileCliError::Input("bundle segment missing footer"))?;
     let start = end.checked_sub(index_len)
-        .ok_or(ProfileCliError::Input("bundle segment missing index"))?;
+        .ok_or_else(|| ProfileCliError::Input("bundle segment missing index"))?;
     Ok(raw[start..end].chunks_exact(ENTRY).map(move |row| {
         let record = Entry::decode(row).expect("verified BLPS index entry");
         let at = usize::try_from(record.at).expect("verified BLPS offset fits the slice");
@@ -483,7 +507,7 @@ pub(crate) fn install_bzex01_via_range_transport<'id, D: Driver>(
                     return Err(ProfileCliError::Input("invalid BZEX01 executable page"));
                 }
                 executable_len = executable_len.checked_add(payload.len() as u64)
-                    .ok_or(ProfileCliError::Input("BZEX01 executable length overflow"))?;
+                    .ok_or_else(|| ProfileCliError::Input("BZEX01 executable length overflow"))?;
             }
             pages.push(InstallPage::payload(payload, executable_index, heap));
         }
@@ -572,7 +596,7 @@ pub(crate) enum ProfileOutput {
 
 fn generation_id(raw: &str) -> Result<GenerationId, ProfileCliError> {
     raw.parse::<u64>().ok().and_then(GenerationId::new)
-        .ok_or(ProfileCliError::Input("expected a positive generation ID"))
+        .ok_or_else(|| ProfileCliError::Input("expected a positive generation ID"))
 }
 
 fn app_hash(raw: &str) -> Result<AppHash, ProfileCliError> {
@@ -621,11 +645,13 @@ pub(crate) fn execute_profile_command<'id>(
                         if unpin {
                             profile.unpin_directory(alloc, dir.as_str(), command)?;
                         } else {
-                            let hash = if let Ok(id) = generation_id(target) {
-                                profile.generations().get_generation(id).and_then(|g| g.lookup(command))
-                                    .ok_or(ProfileCliError::Input("generation does not bind the requested command"))?
-                            } else {
-                                app_hash(target)?
+                            let hash = match generation_id(target) {
+                                Ok(id) => profile.generations().get_generation(id).and_then(|g| g.lookup(command))
+                                    .ok_or_else(|| ProfileCliError::Input("generation does not bind the requested command"))?,
+                                Err(err) => {
+                                    bstd::error::ignored(err, Ignore::FallbackToAppHash);
+                                    app_hash(target)?
+                                }
                             };
                             profile.pin_directory(alloc, dir.as_str(), command, hash)?;
                         }
@@ -682,14 +708,14 @@ pub(crate) fn profile_cwd<'f>(
         return Ok(blaze_own::String::from_str_in("/", cx.frame()));
     }
     let cwd = std::env::current_dir().map_err(|_| CliError::Usage("cannot read the current directory"))?;
-    let cwd = cwd.to_str().ok_or(CliError::Usage("current directory is not UTF-8"))?;
+    let cwd = cwd.to_str().ok_or_else(|| CliError::Usage("current directory is not UTF-8"))?;
     Ok(blaze_own::String::from_str_in(cwd, cx.frame()))
 }
 
 fn local_file(cx: &Cx, fs: &Fs, raw: &str) -> Result<(Dir<ReadWrite>, Path), ProfileCliError> {
     if blaze_paths::strip_absolute_prefix(raw).is_some() {
         let (parent, leaf) = blaze_paths::split_parent(raw)
-            .ok_or(ProfileCliError::Input("file path has no parent directory"))?;
+            .ok_or_else(|| ProfileCliError::Input("file path has no parent directory"))?;
         let (grandparent, folder) = HomeRoot::BlazeHome(parent).split_for_fs()
             .map_err(ProfileCliError::Home)?;
         let dir = fs.home(cx, grandparent, &Path::new(folder)?)
@@ -704,7 +730,7 @@ pub(crate) fn read_local_range(
 ) -> Result<OwnedBytes, ProfileCliError> {
     let (dir, path) = local_file(cx, fs, path)?;
     let len = range.end.checked_sub(range.start).and_then(|len| usize::try_from(len).ok())
-        .ok_or(ProfileCliError::Input("invalid local file byte range"))?;
+        .ok_or_else(|| ProfileCliError::Input("invalid local file byte range"))?;
     let mut bytes = Bytes::new_in(cx.frame(), "profile bundle range");
     dir.read_range_confined(cx, &path, range.start, len, &mut bytes)?;
     Ok(Vec::from_slice_in(bytes.as_slice(), heap))
@@ -714,7 +740,7 @@ pub(crate) fn read_http_range(
     transport: &mut HttpStreamTransport<'_>, url: &str, range: Range<u64>, heap: StoreAlloc,
 ) -> Result<OwnedBytes, ProfileCliError> {
     let len = range.end.checked_sub(range.start).filter(|len| *len != 0)
-        .ok_or(ProfileCliError::Input("invalid HTTP byte range"))?;
+        .ok_or_else(|| ProfileCliError::Input("invalid HTTP byte range"))?;
     with_brand(|brand| {
         let alloc = BrandedAlloc::new(heap, brand);
         let mut bytes = LinearGuard::new(UnmanagedVec::new(), |bytes| bytes.free(&alloc));
@@ -740,14 +766,14 @@ pub(crate) fn try_resolve_installed_command(
         with_profile(cx, &profile_dir, &alloc, |profile| {
             let Some(found) = profile.resolve_command(&alloc, cwd, command)? else { return Ok(None) };
             let app = profile.registry().resolve_app(&found.app_hash)
-                .ok_or(ProfileCliError::Input("resolved profile app is missing"))?;
+                .ok_or_else(|| ProfileCliError::Input("resolved profile app is missing"))?;
             if app.target_triple != crate::prebuilt_run::host_target_triple() {
                 return Err(ProfileCliError::Input("installed app targets a different platform"));
             }
             let mut image = Vec::new_in(heap.alloc());
             for record in app.code_records {
                 let page = profile.registry().read_verified_page_by_hash(&record.record_hash)
-                    .ok_or(ProfileCliError::Input("installed app CodeRecord is missing"))?;
+                    .ok_or_else(|| ProfileCliError::Input("installed app CodeRecord is missing"))?;
                 if page.identity().target_chip == EXECUTABLE_CHIP {
                     image.extend_from_slice(page.bytes());
                 }
@@ -852,7 +878,7 @@ pub(crate) fn run_profile(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     with_cli_args(cx, args, out, |matches| {
-        let target = || matches.positional(0).ok_or(CliError::Usage("profile operation needs an operand"));
+        let target = || matches.positional(0).ok_or_else(|| CliError::Usage("profile operation needs an operand"));
         let action = match matches.command_path().last().copied() {
             Some("list") => ProfileAction::List,
             Some("switch") => ProfileAction::Switch(generation_id(target()?).map_err(|error| cli_error(error, heap))?),
@@ -893,7 +919,7 @@ pub(crate) fn run_install(
     heap: &'static Heap,
 ) -> Result<Status, CliError> {
     with_cli_args(cx, args, out, |matches| {
-        let target = matches.positional(0).ok_or(CliError::Usage("blaze install expects a target"))?;
+        let target = matches.positional(0).ok_or_else(|| CliError::Usage("blaze install expects a target"))?;
         let file = matches.opt("file");
         let url = matches.opt("url");
         if file.is_some() && url.is_some() {
@@ -950,7 +976,11 @@ pub(crate) fn run_install(
             Ok(report) => { cleanup?; report }
             Err(error) => {
                 if let Err(cleanup_error) = cleanup {
-                    err.line(cx, format_args!("install store cleanup failed: {cleanup_error}"))?;
+                    let told = err.line(cx, format_args!("install store cleanup failed: {cleanup_error}"));
+                    bstd::error::ignored(cleanup_error, Ignore::CleanupAfterFailure);
+                    if let Err(write_err) = told {
+                        bstd::error::ignored(write_err, Ignore::DiagnosticWriteAfterFailure);
+                    }
                 }
                 return Err(error);
             }

@@ -107,14 +107,13 @@ pub struct Toolchain<'w, B> {
     packs: AVec<'w, B>,
 }
 
-fn edition_of(written: &str) -> Option<Edition> {
-    Some(match written {
-        "2015" => Edition::E2015,
-        "2018" => Edition::E2018,
-        "2021" => Edition::E2021,
-        "2024" => Edition::E2024,
-        _ => return None,
-    })
+fn edition_of(e: edition::Edition) -> Edition {
+    match e {
+        edition::Edition::Edition2015 => Edition::E2015,
+        edition::Edition::Edition2018 => Edition::E2018,
+        edition::Edition::Edition2021 => Edition::E2021,
+        edition::Edition::Edition2024 => Edition::E2024,
+    }
 }
 
 /// Optional `std` features and dependencies exclusively enabling DWARF/Mach-O/ELF backtrace
@@ -216,11 +215,11 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             }
             let krate = view.krate(row.krate);
             let name = bump.alloc_str(krate.lib);
-            let edition = edition_of(krate.edition).ok_or(WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
-            // Its implicit is its own, from its row: its crate's edition (the prelude's
-            // `rust_20xx`), never one uniform Rust 2024; what it is given from the sysroot is
-            // its row's value and edges (`row.sysroot`, `row.deps()`).
+            // Its edition and implicit are its own, from its row (Rust 2015..2024 or a Blaze
+            // edition such as `blaze-2026.11` used by `bstd` / `blaze-ecs`); what it is given
+            // from the sysroot is its row's value and edges (`row.sysroot`, `row.deps()`).
             let own = PackageEdition::of_manifest(krate.edition).map_err(|_| WorldError::ToolchainEdition { krate: name, written: bump.alloc_str(krate.edition) })?;
+            let edition = edition_of(own.syntax);
             let own_implicit = implicit(own, if proc_macro { &blaze_unit_graph::UnitKind::ProcMacro } else { &blaze_unit_graph::UnitKind::Lib });
             let pack_idx = if load_packs {
                 let pack = blaze_toolchain::shelf::open_pack(shelf, id, &krate).map_err(WorldError::Toolchain)?;
@@ -454,5 +453,103 @@ mod std_script_cfg_tests {
         assert!(std_crate.cfg.contains(&("backtrace_in_libstd", None)));
         assert!(std_crate.cfg.contains(&("target_os", Some("windows"))));
         assert!(std_crate.cfg.contains(&("target_env", Some("msvc"))));
+    }
+
+    #[test]
+    fn toolchain_open_accepts_blaze_2026_11_edition_and_rejects_unknown_edition() {
+        struct MemShelf<'a>(&'a [(std::string::String, std::vec::Vec<u8>)]);
+        impl<'a> blaze_toolchain::Shelf for MemShelf<'a> {
+            type Error = &'static str;
+            type Bytes = &'a [u8];
+            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+                blaze_toolchain::shelf::ShelfAt::Elsewhere
+            }
+            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
+                Ok(self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.len() as u64))
+            }
+            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
+                self.0.iter().find(|(n, _)| n == name).map(|(_, b)| b.as_slice()).ok_or("missing")
+            }
+        }
+
+        let make_shelf = |ecs_edition: &'static str| {
+            let heap = blaze_own::testing::heap();
+            let alloc = heap.alloc();
+            let pack = crate::fixture::pack(&[("src/lib.rs", "#![no_core]\n")], alloc);
+            let pack_digest = blaze_toolchain::shelf::pack_digest(&pack).expect("pack footer");
+            let pack_hex = std::string::String::from(blaze_toolchain::Hex::of(&pack_digest).as_str());
+            let krate = |name: &'static str, edition: &'static str, role: blaze_toolchain::Role| blaze_toolchain::record::CrateIn {
+                name,
+                version: "0.0.0",
+                edition,
+                lib: name,
+                root: "src/lib.rs",
+                dir: "",
+                role,
+                pack_kind: 3,
+                pack_len: pack.len() as u64,
+                pack: pack_digest,
+            };
+            let crates = [
+                krate("core", "2024", blaze_toolchain::Role::Core),
+                krate("alloc", "2024", blaze_toolchain::Role::Alloc),
+                krate("std", "2024", blaze_toolchain::Role::Std),
+                krate("proc_macro", "2024", blaze_toolchain::Role::ProcMacro),
+                krate("blaze_ecs", ecs_edition, blaze_toolchain::Role::Library),
+                krate("bstd", "blaze-2026.11", blaze_toolchain::Role::Bstd),
+            ];
+            let lib = |krate: u32, deps: &'static [(&'static str, u32)]| blaze_toolchain::record::UnitIn {
+                krate,
+                kind: blaze_toolchain::UnitKind::Lib,
+                for_host: false,
+                root: "src/lib.rs",
+                features: &[],
+                deps,
+                sysroot: blaze_toolchain::ImplicitSysroot::Core,
+            };
+            let units = [
+                lib(0, &[]),
+                lib(1, &[("core", 0)]),
+                lib(2, &[("alloc", 1), ("core", 0)]),
+                lib(3, &[("core", 0), ("std", 2)]),
+                lib(4, &[("core", 0)]),
+                lib(5, &[("core", 0), ("blaze_ecs", 4)]),
+            ];
+            let cfg = [("target_os", Some("linux")), ("unix", None)];
+            let target = blaze_toolchain::record::TargetIn { triple: "aarch64-unknown-linux-gnu", units: &units, cfg: &cfg };
+            let manifest = blaze_toolchain::record::write(&crates, &[target], alloc).expect("manifest").to_vec();
+            let id = blaze_toolchain::ToolchainView::id_of_bytes(&manifest);
+            let mut files = std::vec::Vec::new();
+            files.push((std::string::String::from(blaze_toolchain::Hex::of(&id.0).as_str()), manifest));
+            files.push((pack_hex, pack));
+            (id, files)
+        };
+
+        let bump = blaze_own::testing::bump();
+        let (ok_id, ok_files) = make_shelf("blaze-2026.11");
+        let mut ok_shelf = MemShelf(&ok_files);
+        let tc = super::Toolchain::open(
+            &mut ok_shelf,
+            ok_id,
+            "aarch64-unknown-linux-gnu",
+            super::Needs { std: false, bstd: true, proc_macro: false, test: false },
+            bump,
+        )
+        .expect("blaze-2026.11 toolchain crate must open cleanly");
+        let ecs = tc.crates().iter().find(|c| c.name == "blaze_ecs").expect("blaze_ecs present");
+        assert_eq!(ecs.edition, blaze_surface::Edition::E2024);
+
+        let (bad_id, bad_files) = make_shelf("1999");
+        let mut bad_shelf = MemShelf(&bad_files);
+        let err = super::Toolchain::open(
+            &mut bad_shelf,
+            bad_id,
+            "aarch64-unknown-linux-gnu",
+            super::Needs { std: false, bstd: true, proc_macro: false, test: false },
+            bump,
+        )
+        .err()
+        .expect("unknown edition must be refused");
+        assert!(matches!(err, crate::WorldError::ToolchainEdition { krate: "blaze_ecs", written: "1999" }));
     }
 }

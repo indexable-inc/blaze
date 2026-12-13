@@ -36,7 +36,7 @@ use blaze_toolchain::{Role, ToolchainView, UnitKind as ToolchainKind, UnitRow};
 use blaze_unit_graph::{StdIs, Text, UnitGraph, UnitId, UnitKind, implicit};
 use edition::PackageEdition;
 
-use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, edition_text, joined_root, kind_name, numbered, toolchain_kind_name, unit_key};
+use super::{Origin, PROFILE, UnitCrate, UnitsError, edition_of, joined_root, kind_name, numbered, toolchain_kind_name, unit_key};
 
 /// The target a proc macro is built for (rule 10).
 pub const MACRO_TARGET: &str = "wasm32-wasip1";
@@ -325,13 +325,13 @@ fn side_toolchain<'a>(
             n += 1;
         }
     }
-    let rust = PackageEdition { syntax: edition::Edition::Edition2024, blaze: None };
     for (u, row) in all.iter().enumerate() {
         if at_of[u] == usize::MAX {
             continue;
         }
         let krate = view.krate(row.krate);
-        let edition = edition_text(krate.edition).ok_or(UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+        let own = PackageEdition::of_manifest(krate.edition).map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+        let edition = edition_of(own.syntax);
         let proc_macro_kind = row.kind == ToolchainKind::ProcMacro;
         let base = numbered(TOOLCHAIN_PREFIX, u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
@@ -375,7 +375,7 @@ fn side_toolchain<'a>(
             origin: Origin::Toolchain { unit: u as u32, krate: row.krate },
             key: side_key(CrateItemKey(ContentId::of("blaze toolchain unit", &key))),
             edition,
-            implicit: implicit(rust, if proc_macro_kind { &UnitKind::ProcMacro } else { &UnitKind::Lib }),
+            implicit: implicit(own, if proc_macro_kind { &UnitKind::ProcMacro } else { &UnitKind::Lib }),
             root,
             shown_from: base,
             seen: blaze_expand::seen::SeenRoot::Package,

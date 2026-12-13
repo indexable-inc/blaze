@@ -129,11 +129,12 @@ fn linux_power_source() -> PowerSource {
     #[blaze::noalloc]
     #[blaze::nopanic]
     fn probe<'a>(path: &CStr, buf: &'a mut [u8; 32]) -> Option<&'a [u8]> {
-        let fd =
-            openat(CWD, Path::new(path), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).ok()?;
+        let fd = openat(CWD, Path::new(path), OpenFlags::READ.with(OpenFlags::CLOSE_ON_EXEC), 0)
+            .ok()?;
         let result = read(fd.fd(), buf);
         let _ = close(fd);
-        Some(buf.get(..result.ok()?)?.trim_ascii())
+        let (bytes, _) = buf.split_at_checked(result.ok()?)?;
+        Some(bytes.trim_ascii())
     }
 
     let mut buffer = [0; 32];
@@ -155,7 +156,13 @@ fn linux_power_source() -> PowerSource {
     }
     for path in [c"/sys/class/power_supply/BAT0/status", c"/sys/class/power_supply/BAT1/status"] {
         match probe(path, &mut buffer) {
-            Some(status) if status.starts_with(b"Discharging") => return PowerSource::Battery,
+            Some(status)
+                if status
+                    .split_at_checked(b"Discharging".len())
+                    .is_some_and(|(head, _)| head == b"Discharging") =>
+            {
+                return PowerSource::Battery;
+            }
             Some(b"Charging" | b"Full") => return PowerSource::Ac,
             _ => {}
         }

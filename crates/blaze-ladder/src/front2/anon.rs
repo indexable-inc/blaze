@@ -276,6 +276,42 @@ pub struct Ask {
     head_owner: Option<HeadOwned>,
     /// Marks are relative to the expression, independent of its position in the enclosing text.
     marked: Option<Marked>,
+    /// Enclosing item's generic parameters carried into a macro-bearing head anonymous constant
+    /// whose unexpanded macro arguments mention a parameter name (e.g. zerocopy's
+    /// `cryptocorrosion_derive_traits!(@struct_padding_check #[repr(transparent)] ([W; 4]))`):
+    /// if the macro expands away the parameter (`0`), evaluation succeeds; if the expanded body
+    /// still references a parameter, it shadows any same-named module item and `consts.rs` refuses
+    /// it loudly as an expression over a generic parameter (sound, zero shadowing).
+    shadowed_params: Option<ShadowedParams>,
+}
+
+struct ShadowedParams {
+    member: Covariant<'static, CapString>,
+    params: Covariant<'static, CapVec<(Name, u32)>>,
+    consts: Covariant<'static, CapVec<(u32, tc::PTy)>>,
+}
+
+impl Clone for ShadowedParams {
+    fn clone(&self) -> Self {
+        let alloc = self.params.get().1;
+        with alloc = alloc {
+            ShadowedParams {
+                member: Covariant::new(CapString::from_str(self.member.as_str()), alloc),
+                params: Covariant::new(self.params.clone_in(), alloc),
+                consts: Covariant::new(self.consts.clone_in(), alloc),
+            }
+        }
+    }
+}
+
+impl core::fmt::Debug for ShadowedParams {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ShadowedParams")
+            .field("member", &self.member.as_str())
+            .field("params", &self.params.as_slice())
+            .field("consts", &self.consts.as_slice())
+            .finish()
+    }
 }
 
 struct Marked {
@@ -401,16 +437,25 @@ impl Named {
 /// as an expression over a parameter, indexable-inc/blaze#3043). A word in a literal, a
 /// lifetime, a comment and a number's digits and suffix (`1usize`) name nothing.
 pub fn named(edition: parser::Edition, text: &str, params: &[(Name, u32)]) -> Named {
-    let mut found = Named { self_ty: false, param: false };
-    for w in super::const_words::words(edition, text) {
+    let (outside, inside) = named_by_macro(edition, text, params);
+    Named { self_ty: outside.self_ty || inside.self_ty, param: outside.param || inside.param }
+}
+
+/// Like [`named`], separating occurrences outside macro-invocation token trees (first) from
+/// occurrences inside macro-invocation token trees (second).
+pub fn named_by_macro(edition: parser::Edition, text: &str, params: &[(Name, u32)]) -> (Named, Named) {
+    let mut outside = Named { self_ty: false, param: false };
+    let mut inside = Named { self_ty: false, param: false };
+    for (w, in_macro) in super::const_words::words_with_macro(edition, text) {
         let super::const_words::Word::Head(head) = w else { continue };
+        let target = if in_macro { &mut inside } else { &mut outside };
         if head == "Self" {
-            found.self_ty = true;
+            target.self_ty = true;
         } else if params.iter().any(|(n, _)| *n == Name::of(head)) {
-            found.param = true;
+            target.param = true;
         }
     }
-    found
+    (outside, inside)
 }
 
 /// The need key of the anonymous constant whose checker key is `key`: its first 16 bytes are
@@ -448,7 +493,7 @@ impl Ask {
         }
         let name = format!("{prim}: {text}").into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: None, body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: None, body: None, head_owner: None, marked: None, shadowed_params: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in block `scope` of the body `owner`
@@ -479,7 +524,7 @@ impl Ask {
         }
         .into_boxed_str();
         let need = body_need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: self_.map(|(t, _)| t), body: Some((owner, scope)), head_owner: None, marked: None, shadowed_params: None })
     }
 
     /// The anonymous constant `text` of type `ty` written in `module` where `Self` is the
@@ -504,7 +549,7 @@ impl Ask {
         }
         .into_boxed_str();
         let need = need_key(anon_const_key(checker_of(module), &name));
-        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: Some(self_ty), body: None, head_owner: None, marked: None })
+        Some(Ask { need, module, ty, edition, name, text: text.into(), self_ty: Some(self_ty), body: None, head_owner: None, marked: None, shadowed_params: None })
     }
 
     pub(super) fn in_head_item(
@@ -616,8 +661,39 @@ impl Ask {
         self
     }
 
+    pub(super) fn with_shadowed_params(
+        mut self,
+        params: &[(Name, u32)],
+        consts: &[(u32, tc::PTy)],
+        alloc: Alloc<'static>,
+    ) -> Self {
+        if params.is_empty() {
+            return self;
+        }
+        let mut hash = blaze_ids::Hasher::new("blaze-ladder shadowed params anonymous constant 1");
+        hash.part(self.member_name().as_bytes());
+        for &(name, idx) in params {
+            let is_const = consts.iter().any(|(c, _)| *c == idx);
+            hash.update(&name.0.to_le_bytes())
+                .update(&idx.to_le_bytes())
+                .update(&[u8::from(is_const)]);
+        }
+        with alloc = alloc {
+            let mut member = Covariant::new(CapString::new(), alloc);
+            format_into(&mut member, format_args!("shadowed {:x}", hash.finish()));
+            let key = anon_const_key(checker_of(self.module), member.as_str());
+            self.need = if self.body.is_some() { body_need_key(key) } else { need_key(key) };
+            let params_vec = Covariant::new(CapVec::from_slice(params), alloc);
+            let consts_vec = Covariant::new(CapVec::from_slice(consts), alloc);
+            self.shadowed_params = Some(ShadowedParams { member, params: params_vec, consts: consts_vec });
+        }
+        self
+    }
+
     fn member_name(&self) -> &str {
-        if let Some(m) = &self.marked {
+        if let Some(sp) = &self.shadowed_params {
+            sp.member.as_str()
+        } else if let Some(m) = &self.marked {
             m.member.as_str()
         } else if let Some(h) = &self.head_owner {
             h.member.as_str()
@@ -911,6 +987,12 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
         }
         let output = intern(&mut store.tys, a.ty).map_err(FileFail::Type)?;
         let header = tc::FnPtrHeader::RUST;
+        let mut shadowed_params = AVec::new_in(alloc);
+        let mut shadowed_consts = AVec::new_in(alloc);
+        if let Some(sp) = &a.shadowed_params {
+            shadowed_params.extend_from_slice(sp.params.as_slice());
+            shadowed_consts.extend_from_slice(sp.consts.as_slice());
+        }
         // An array length or a const argument's constant: no clause, no lifetime in scope.
         store.preds.insert(key, Preds::new_in(super::heads_regions::Scope::new_in(alloc)));
         store.fns.insert(
@@ -945,8 +1027,8 @@ pub fn file_asked<'n>(store: &mut Store<'n>, keys: &mut Keys) -> Result<Vec<LibK
                 param_regions: AVec::new_in(alloc),
                 has_body: true,
                 module: a.module,
-                params: AVec::new_in(alloc),
-                consts: AVec::new_in(alloc),
+                params: shadowed_params,
+                consts: shadowed_consts,
                 bounds: AVec::new_in(alloc),
                 // `Self` for an expression that names it ([`Ask::of_self`]): the ground type
                 // itself, with no trait (the expression is not a member of the impl).

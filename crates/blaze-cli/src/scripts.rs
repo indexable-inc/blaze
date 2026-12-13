@@ -2214,7 +2214,7 @@ pub(crate) fn job<'f: 'j, 'j>(
             Ok(at) => Ok::<_, CliError>(dep_files[at].1),
             Err(at) => {
                 let member = members.iter().find(|m| m.id == dep_pkg)
-                    .ok_or(CliError::Text { what: "no checkout directory for path build dependency" })?;
+                    .ok_or_else(|| CliError::Text { what: "no checkout directory for path build dependency" })?;
                 let held = crate::macro_files::package_files_digest_in_dir(&cx, &root.read_only(), member.dir, frame, &io_scratch)?;
                 io_scratch.reset();
                 dep_files.insert_shift(at, (dep_pkg, held));
@@ -2224,7 +2224,11 @@ pub(crate) fn job<'f: 'j, 'j>(
         frame,
     ) {
         Ok(opt) => opt.map(|hex| crate::work::held_str(hex.as_str(), jobs)),
-        Err(error) => return Ok(Prepared::Said { what: NOT_SET_UP, words: said(jobs, format_args!("{error}")), hole: true }),
+        Err(error) => {
+            let words = said(jobs, format_args!("{error}"));
+            bstd::error::ignored(error, Ignore::SaidInSetup);
+            return Ok(Prepared::Said { what: NOT_SET_UP, words, hole: true });
+        }
     };
     let deps_digest = match fold_script_dep_probes(
         &cx,

@@ -299,7 +299,7 @@ impl fmt::Display for UnitsError<'_> {
                 "crate `{krate}` ({kind}) depends on `{dep}`, a {dep_kind} unit (for host: {dep_for_host}) the workspace's crates do not keep"
             ),
             UnitsError::ToolchainEdition { krate, written } => {
-                write!(f, "the toolchain crate `{krate}` has the edition `{written}`, no Rust edition")
+                write!(f, "the toolchain crate `{krate}` has the edition `{written}`, neither a Rust edition nor a Blaze edition")
             }
             UnitsError::RootLeavesPackage { krate, root } => write!(f, "crate `{krate}`: its root `{root}` leaves its package's folder"),
             #[cfg(feature = "build-script")]
@@ -526,10 +526,11 @@ fn toolchain_crates<'a>(
             continue;
         }
         let krate = view.krate(row.krate);
-        let edition = edition_text(krate.edition).ok_or(UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
-        // Its implicit is its own: its crate's edition (the prelude's `rust_20xx`), not one
-        // uniform Rust 2024; what it is given from the sysroot is its row's edges.
+        // Its edition and implicit are its own (Rust 2015..2024 or a Blaze edition such as
+        // `blaze-2026.11` used by `bstd` / `blaze-ecs`); what it is given from the sysroot is
+        // its row's edges.
         let own = PackageEdition::of_manifest(krate.edition).map_err(|_| UnitsError::ToolchainEdition { krate: krate.lib, written: krate.edition })?;
+        let edition = edition_of(own.syntax);
         let proc_macro = row.kind == ToolchainKind::ProcMacro;
         let base = numbered("/toolchain/", u as u32, alloc);
         // A tree crate's pack paths start with its directory; a registry crate's do not.
@@ -662,16 +663,6 @@ pub fn edition_of(e: edition::Edition) -> Edition {
         edition::Edition::Edition2021 => Edition::E2021,
         edition::Edition::Edition2024 => Edition::E2024,
     }
-}
-
-fn edition_text(written: &str) -> Option<Edition> {
-    Some(match written {
-        "2015" => Edition::E2015,
-        "2018" => Edition::E2018,
-        "2021" => Edition::E2021,
-        "2024" => Edition::E2024,
-        _ => return None,
-    })
 }
 
 fn kind_name(kind: &UnitKind<'_>) -> &'static str {

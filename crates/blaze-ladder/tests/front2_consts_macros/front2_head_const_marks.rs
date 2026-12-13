@@ -163,3 +163,67 @@ fn a_macro_written_heads_constant_reads_by_its_tokens_marks() {
         }
     }
 }
+
+/// Regression for ppv-lite86@0.2.21 (`zerocopy::cryptocorrosion_derive_traits!` on generic
+/// `#[repr(transparent)] pub struct x4<W>(pub [W; 4]);`):
+/// 1. When a generic parameter (`W`) appears ONLY inside an unexpanded macro invocation in a
+///    head's const argument and the macro expands it away (`0`), the impl head freezes and
+///    checks cleanly.
+/// 2. Soundness controls: when the macro DOES expand to a shadowed const parameter (`N`) or
+///    type parameter (`W`), the generic parameter shadows any same-named module item (`const N = 99`,
+///    `struct W([u8; 7])`) and evaluation refuses the constant instead of silently reading the
+///    module item.
+#[test]
+fn macro_const_arg_in_generic_impl_expands_before_generic_param_check_without_shadowing() {
+    const GENERIC_TEXT: &str = r#"
+pub trait PaddingFree<T, const PADDING: usize> {}
+impl<T> PaddingFree<T, 0> for () {}
+pub trait IntoBytes {}
+pub trait Tag<const X: usize> {}
+
+macro_rules! padding_check {
+    (@struct_padding_check #[repr(transparent)] ($($field:ty),*)) => { 0usize };
+}
+macro_rules! pick {
+    ($e:expr) => { $e };
+}
+
+#[repr(transparent)]
+pub struct X4<W>(pub [W; 4]);
+
+impl<W> IntoBytes for X4<W>
+where
+    (): PaddingFree<Self, { padding_check!(@struct_padding_check #[repr(transparent)] ([W; 4])) }>,
+{}
+
+// Shadowing controls: same-named module items must NEVER be read through `pick!(N)` / `pick!(W)`.
+pub const N: usize = 99;
+pub struct W([u8; 7]);
+
+pub struct BadConst<const N: usize>;
+impl<const N: usize> Tag<{ pick!(N) }> for BadConst<N> {}
+
+pub struct BadTy<W>(pub W);
+impl<W> Tag<{ pick!(core::mem::size_of::<W>()) }> for BadTy<W> {}
+
+fn need_into_bytes<T: IntoBytes>() {}
+fn need_tag99<T: Tag<99>>() {}
+fn need_tag7<T: Tag<7>>() {}
+
+fn ok_generic_transparent() { need_into_bytes::<X4<u32>>() }
+fn bad_shadowed_const_param() { need_tag99::<BadConst<1>>() }
+fn bad_shadowed_ty_param() { need_tag7::<BadTy<u8>>() }
+fn main() {}
+"#;
+    let fns = ["ok_generic_transparent", "bad_shadowed_const_param", "bad_shadowed_ty_param"];
+    let got = check_fns(GENERIC_TEXT, &fns);
+    assert_eq!(got[0].1, "clean", "generic transparent impl with macro padding_check -> 0 must check clean: {got:?}");
+    assert_ne!(
+        got[1].1, "clean",
+        "pick!(N) must NOT silently resolve to module const N = 99: {got:?}"
+    );
+    assert_ne!(
+        got[2].1, "clean",
+        "pick!(size_of::<W>()) must NOT silently resolve to module struct W([u8; 7]): {got:?}"
+    );
+}

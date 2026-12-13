@@ -501,7 +501,8 @@ pub(crate) fn command(
                         if flags.prebuilt_policy == blaze_fetch::attested::PrebuiltPolicy::RequireAttestedPrebuilt {
                             return Err(CliError::Usage("--require-attested needs an attested prebuilt reference"));
                         }
-                        let home = crate::user_home(env)?.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+                        let home = crate::user_home(env)?
+                            .ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
                         return crate::prebuilt_run::launch_verified_executable(
                             cx, fs, env, host, home, &flags, executable.as_slice(), raw, cx.frame(),
                         );
@@ -566,8 +567,8 @@ pub(crate) fn command(
             if flags.offline && is_http_target(source) {
                 return Err(CliError::Usage("--offline needs a local .bzex01 file"));
             }
-            let env = env.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
-            let user_home = prebuilt_home.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let env = env.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let user_home = prebuilt_home.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
             let home = crate::store::Home::of(cx, fs, prebuilt_home_root)?;
             let boot = crate::store::boot_or_said(cx, host, err)?;
             let nonce = crate::store::nonce(rng);
@@ -615,7 +616,7 @@ pub(crate) fn command(
     let mut check_blocked = false;
     let lined = crate::run_line::watched_run(cx, err, clock, line, status_opts, |watch, bg, status_out| {
         if let Some(raw) = github {
-            let home = prebuilt_home.ok_or(CliError::Store(crate::store::StoreFailure::NoHome))?;
+            let home = prebuilt_home.ok_or_else(|| CliError::Store(crate::store::StoreFailure::NoHome))?;
             let git = crate::remote_checkout::GitRequest {
                 commit: None,
                 offline: flags.offline,

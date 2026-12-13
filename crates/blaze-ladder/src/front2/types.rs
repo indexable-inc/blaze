@@ -1299,9 +1299,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             segs.push(s);
         }
         let edition = super::const_words::module_edition(self.resolver.names, env.module);
-        if super::anon::named(edition, text, env.params).any() {
+        let (outside_macro, inside_macro) = super::anon::named_by_macro(edition, text, env.params);
+        if outside_macro.any() || inside_macro.self_ty {
             return Err(Why::Unsupported("a constant expression over a generic parameter", r));
         }
+        let carry_shadowed_params = inside_macro.param && !env.params.is_empty();
         // Each qualified leaf `<T as Trait>::NAME` is answered by selection first
         // ([`super::const_qpath`]) and the expression is evaluated with its value in its
         // place: a checked body's constant path holds no `Self` to select an impl by. A leaf
@@ -1388,6 +1390,11 @@ impl<'b, 'n, H: Heads, S: NamesSource<'n>> Builder<'b, H, S> {
             if let Some(rows) = carried_marks {
                 ask = ask.carry_marks(rows);
             }
+            if carry_shadowed_params {
+                ask = ask.with_shadowed_params(env.params, env.consts, alloc);
+            }
+        } else if carry_shadowed_params {
+            return Err(Why::Unsupported("a constant expression over a generic parameter", r));
         }
         if let Some(bits) = self.heads.const_bits(ask.need) {
             return Ok((bits, self.heads.const_ty(ask.need)));
