@@ -1923,9 +1923,9 @@ pub fn emit_and_link<'a>(
         base = end;
         if trace {
             let line = fmt_msg(format_args!(
-                "blaze-bootstrap: {end}/{} functions processed, {} records encoded\n",
-                program.functions.len(), encoded_records.len(),
-            ), alloc);
+                "blaze-bootstrap: {encoded}/{} compiled functions encoded, code_bytes={code_bytes} encoded_bytes={encoded_bytes}\n",
+                program.functions.len(),
+            ), scratch);
             progress(line.as_str())?;
         }
     }
