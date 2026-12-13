@@ -877,7 +877,10 @@ pub fn tls_records<'a>(
 
 const EMIT_PROGRESS_INTERVAL: usize = 16_384;
 
-type Encoded<'a> = Result<(Buffer<'a, u8>, Tier), BootstrapError<'a>>;
+// A caller location belongs to the source item and byte offset, regardless of type
+// arguments. Avoid rescanning the file prefix for each instance of a generic body.
+type SourcePositions<'a> = Map<(u128, u32), (u32, u32), FixedState, Alloc<'a>>;
+const POSITION_CACHE_LIMIT: usize = 32_768;
 
 /// One exclusive lane in a batch. The host joins every lane before returning.
 /// The shared declarations and all original bodies stay frozen for the batch.
