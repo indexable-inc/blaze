@@ -19,6 +19,7 @@ fn member(id: u32) -> Member<'static> {
 }
 
 const TRIPLE: &str = "aarch64-apple-darwin";
+const WINDOWS: &str = "aarch64-pc-windows-msvc";
 
 fn a() -> Alloc<'static> {
     Alloc::global()
@@ -71,6 +72,34 @@ fn toolchain_with_machine_deps(machine_deps: &'static [(&'static str, u32)]) -> 
     let targets = [TargetIn { triple: TRIPLE, units: &units, cfg: &cfg }];
     let Ok(bytes) = blaze_toolchain::record::write(&crates, &targets, a()) else { panic!("invalid toolchain fixture") };
     crate::guarded::guard(bytes, a()).0.as_slice().to_vec()
+}
+
+#[test]
+fn arm64_windows_sysroot_selects_raw_dylib_once_in_cfg_and_unit_key() {
+    let bytes = toolchain();
+    let view = ToolchainView::open(&bytes, ToolchainView::id_of_bytes(&bytes)).expect("fixture");
+    let mut crates = AVec::new_in(a());
+    let _ = super::toolchain_crates(view, WINDOWS, true, false, false, &mut crates, a()).expect("Windows sysroot");
+    const RAW: &str = "windows_raw_dylib";
+    for c in crates.iter() {
+        let expected: &[&str] = match c.name {
+            "std" => &["backtrace", RAW],
+            "windows_link" => &[RAW],
+            _ => &[],
+        };
+        assert_eq!(c.features.as_slice(), expected);
+        assert_eq!(c.cfg.iter().filter(|atom| **atom == ("feature", Some(RAW))).count(), usize::from(!expected.is_empty()));
+    }
+    let shim = crates.iter().find(|c| c.name == "windows_link").expect("shim");
+    let expected_key = super::toolchain_unit_hasher(&[6; 32], ToolchainKind::Lib, "2024", [RAW].into_iter()).finish();
+    assert_eq!(shim.key.0, expected_key);
+    let row = view.units(WINDOWS).expect("Windows units").nth(5).expect("shim row");
+    let mut krate = view.krate(row.krate);
+    for other in [TRIPLE, "x86_64-pc-windows-msvc", "wasm32-wasip1"] {
+        assert!(super::toolchain_features(other, &krate, &row).next().is_none());
+    }
+    krate.role = Role::Registry;
+    assert!(super::toolchain_features(WINDOWS, &krate, &row).next().is_none());
 }
 
 const LOCK: &str = r#"version = 4
