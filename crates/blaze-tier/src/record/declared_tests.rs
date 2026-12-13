@@ -54,12 +54,14 @@ impl Declares for Names {
 /// the same record.
 fn record(order: &[usize], alloc: Alloc<'static>) -> Emitted<'static> {
     let all = targets();
+    let mut seen = all.map(|_| false);
     let mut e = Emitted::new_in(alloc);
     e.code.extend_from_slice(&RET.to_le_bytes());
     e.relro.extend_from_slice(&[0; 48]);
     for (k, &i) in order.iter().enumerate() {
         e.targets.push(all[i]);
-        if !order[..k].contains(&i) {
+        if !seen[i] {
+            seen[i] = true;
             e.words.push(Word { at: u32::try_from(8 * i).unwrap(), target: u32::try_from(k).unwrap(), addend: 0 });
         }
     }

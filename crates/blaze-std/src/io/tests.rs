@@ -33,9 +33,7 @@ use std::{
 
 use core::sync::atomic::Ordering;
 
-#[cfg(target_os = "macos")]
-use blaze_core::Done;
-use blaze_core::{Effect, FileName, Tag, wait::Deadline};
+use blaze_core::{Done, Effect, FileName, Tag, wait::Deadline};
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Io, Limits, NativeWorld, Reach, fast::Time};
@@ -185,6 +183,27 @@ fn the_simulated_clock_moves_only_in_the_drivers_calls() {
     blaze_sim::check(Config::cases(256), |tape| clock_script(tape, false));
     blaze_sim::control(Config::cases(256), false, true, "moved the clock", clock_script);
     println!("simulated clock: unmoved by reads, submits and takes in 256 scripts; the planted real clock caught");
+}
+
+#[test]
+fn settle_at_the_deadline_collects_only_ready_completions() {
+    let io = Io::sim(7);
+    let now = io.now();
+    let until = Deadline::at(now);
+    let ready = io.submit(|tag| Effect::Timer { after: Duration::ZERO, tag });
+    assert!(matches!(io.settle(ready, until, "ready"), Ok(Done::Fired)));
+
+    let later = io.submit(|tag| Effect::Timer { after: Duration::from_secs(1), tag });
+    assert!(matches!(io.settle(later, until, "later"), Err(Stopped::Deadline { at, .. }) if at == now));
+    assert_eq!(io.now(), now);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn settle_collects_the_synchronous_rng_seed_without_waiting() {
+    let mut io = native(std::path::Path::new("."));
+    io.limits.abandon_wait = Duration::ZERO;
+    let _ = io.draw_seed();
 }
 
 #[test]

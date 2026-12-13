@@ -890,7 +890,7 @@ impl Rule {
             return module.version;
         }
         match self {
-            Rule::AmbientHeap | Rule::AmbientHasher => 2,
+            Rule::AmbientHeap | Rule::AmbientHasher | Rule::MaxComplexityAttr => 2,
             _ => 1,
         }
     }

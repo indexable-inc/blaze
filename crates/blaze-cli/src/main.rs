@@ -1182,7 +1182,7 @@ pub(crate) fn parse_flags_in<'a>(
         flags.view = Some(View::parse(word).ok_or_else(|| CliError::Usage("--view is person, agent or json"))?);
     }
     if let Some(word) = parsed.opt("color") {
-        flags.color = choice(word)?;
+        flags.color = color_choice(word).ok_or_else(|| CliError::Usage("--color is auto, always or never"))?;
     }
     if let Some((start, end)) = parsed.opt_span("fix") {
         // `bstd::cli::parse_in` receives `&argv[1..]` (omitting `argv[0]`), while `flags.fix`
@@ -1453,12 +1453,12 @@ pub(crate) fn acquire_swarm_workers(
     Ok(SwarmWorkerLease { workers: slots.count(), _slots: Some(slots) })
 }
 
-pub(crate) fn choice(word: &str) -> Result<Choice, CliError> {
+fn color_choice(word: &str) -> Option<Choice> {
     match word {
-        "auto" => Ok(Choice::Auto),
-        "always" => Ok(Choice::Always),
-        "never" => Ok(Choice::Never),
-        _ => Err(CliError::Usage("--color is auto, always or never")),
+        "auto" => Some(Choice::Auto),
+        "always" => Some(Choice::Always),
+        "never" => Some(Choice::Never),
+        _ => None,
     }
 }
 
@@ -1664,8 +1664,6 @@ enum Ignore {
     ErrorReturned,
     /// The command stopped cleanly due to `SIGINT`/`SIGTERM` and exits with `128 + signum`.
     Interrupted,
-    /// A `--color` flag failed to parse while formatting an already-captured command error.
-    ColorHintOnError,
 }
 
 impl bstd::error::Why for Ignore {
@@ -1675,7 +1673,6 @@ impl bstd::error::Why for Ignore {
             Ignore::SaidInRpc => "said-in-rpc: the error is written whole as a structured JSON-RPC error response and the command exits with its answer",
             Ignore::ErrorReturned => "error-returned: stderr refused the line naming the command's error; that error is returned to the exit path, which names it, and the refused write has nowhere else to be said",
             Ignore::Interrupted => "interrupted: the command stopped cleanly on SIGINT/SIGTERM, tore down terminal state, and exits with 128 + signal number",
-            Ignore::ColorHintOnError => "color-hint-on-error: while rendering an already-captured CLI error, an invalid `--color` hint falls back to auto color",
         }
     }
 }
@@ -1784,12 +1781,7 @@ fn write_program_error(
         bstd::cli::parse_in(&blaze_cli_spec::blaze_app::BLAZE_APP, argv.as_slice(), erased.handle())
     {
         view = parsed.opt("view").and_then(View::parse);
-        if let Some(word) = parsed.opt("color") {
-            match choice(word) {
-                Ok(selected) => color = selected,
-                Err(hint_err) => bstd::error::ignored(hint_err, Ignore::ColorHintOnError),
-            }
-        }
+        color = parsed.opt("color").and_then(color_choice).unwrap_or(Choice::Auto);
     }
     let words = bstd::mem::format_in!(frame, "{error}");
     write_run_diagnostic(cx, err, env, view, color, words.as_str())

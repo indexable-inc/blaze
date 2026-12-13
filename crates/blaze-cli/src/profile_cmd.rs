@@ -59,7 +59,6 @@ pub(crate) enum ProfileCliError {
 #[derive(Clone, Copy)]
 enum Ignore {
     DisplayFormatted,
-    FallbackToAppHash,
     CleanupAfterFailure,
     DiagnosticWriteAfterFailure,
 }
@@ -68,7 +67,6 @@ impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Self::DisplayFormatted => "display-formatted: CliError was formatted via Display into the caller's formatter",
-            Self::FallbackToAppHash => "fallback-to-app-hash: operand is not a numeric generation ID so pin parses it as an app hash",
             Self::CleanupAfterFailure => "cleanup-after-failure: install failure is returned after logging the store cleanup failure",
             Self::DiagnosticWriteAfterFailure => "diagnostic-write-after-failure: stderr refused the cleanup warning while returning the install failure",
         }
@@ -594,8 +592,12 @@ pub(crate) enum ProfileOutput {
     Gc(ReclaimReport),
 }
 
-fn generation_id(raw: &str) -> Result<GenerationId, ProfileCliError> {
+fn parse_generation_id(raw: &str) -> Option<GenerationId> {
     raw.parse::<u64>().ok().and_then(GenerationId::new)
+}
+
+fn generation_id(raw: &str) -> Result<GenerationId, ProfileCliError> {
+    parse_generation_id(raw)
         .ok_or_else(|| ProfileCliError::Input("expected a positive generation ID"))
 }
 
@@ -645,13 +647,11 @@ pub(crate) fn execute_profile_command<'id>(
                         if unpin {
                             profile.unpin_directory(alloc, dir.as_str(), command)?;
                         } else {
-                            let hash = match generation_id(target) {
-                                Ok(id) => profile.generations().get_generation(id).and_then(|g| g.lookup(command))
-                                    .ok_or_else(|| ProfileCliError::Input("generation does not bind the requested command"))?,
-                                Err(err) => {
-                                    bstd::error::ignored(err, Ignore::FallbackToAppHash);
-                                    app_hash(target)?
-                                }
+                            let hash = if let Some(id) = parse_generation_id(target) {
+                                profile.generations().get_generation(id).and_then(|g| g.lookup(command))
+                                    .ok_or_else(|| ProfileCliError::Input("generation does not bind the requested command"))?
+                            } else {
+                                app_hash(target)?
                             };
                             profile.pin_directory(alloc, dir.as_str(), command, hash)?;
                         }

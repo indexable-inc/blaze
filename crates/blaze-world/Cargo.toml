@@ -44,8 +44,6 @@ blaze-fetch.workspace = true
 blaze-lex.workspace = true
 # The toolchain's manifest and packs, through the caller's `Shelf`.
 blaze-toolchain.workspace = true
-# `PackageEdition`.
-edition.workspace = true
 # src/script.rs: `OutputsRef`, a build script's outputs record read in place (its cfgs join the
 # served unit's; the record itself is the expansion host's `OUT_DIR`).
 blaze-build-script.workspace = true
@@ -57,6 +55,8 @@ blaze-machine = { workspace = true, optional = true }
 blaze-proc-macro = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Test unit graphs construct package editions directly.
+edition.workspace = true
 blaze-own = { workspace = true, features = ["std", "testing"] }
 blaze-expand.workspace = true
 # examples/names.rs: every producer's id (D105).

@@ -9,7 +9,6 @@
 //! when those callers hand a blaze-own `Vec` in an allocator they name.
 
 use core::alloc::Allocator;
-use core::ops::DerefMut;
 
 /// A list the core appends to.
 pub trait Items<T> {
@@ -17,7 +16,8 @@ pub trait Items<T> {
 }
 
 /// Bytes the core appends to and patches in place: a growable `[u8]`.
-pub trait Bytes: DerefMut<Target = [u8]> {
+pub trait Bytes {
+    fn as_mut_slice(&mut self) -> &mut [u8];
     fn push(&mut self, byte: u8);
     fn extend_from_slice(&mut self, bytes: &[u8]);
     /// Shortens to `len` bytes; a longer `len` changes nothing.
@@ -34,6 +34,10 @@ impl<T, A: Allocator> Items<T> for blaze_own::Vec<T, A> {
 }
 
 impl<A: Allocator> Bytes for blaze_own::Vec<u8, A> {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        blaze_own::Vec::as_mut_slice(self)
+    }
+
     fn push(&mut self, byte: u8) {
         blaze_own::Vec::push(self, byte);
     }
@@ -66,6 +70,10 @@ impl<T, A: Allocator> Items<T> for AllocVec<T, A> {
 }
 
 impl<A: Allocator> Bytes for AllocVec<u8, A> {
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        AllocVec::as_mut_slice(self)
+    }
+
     fn push(&mut self, byte: u8) {
         AllocVec::push(self, byte);
     }

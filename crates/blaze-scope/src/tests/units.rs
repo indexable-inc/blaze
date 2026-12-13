@@ -231,7 +231,7 @@ fn a_member_proc_macro_resolves_its_dependencies_on_the_macro_side() {
         };
         let crates = [
             krate("core", Role::Core, 1),
-            krate("alloc", Role::Alloc, 2),
+            CrateIn { edition: "blaze-2026.11", ..krate("alloc", Role::Alloc, 2) },
             krate("std", Role::Std, 3),
             krate("proc_macro", Role::ProcMacro, 4),
             krate("bstd", Role::Bstd, 5),
@@ -271,6 +271,11 @@ fn a_member_proc_macro_resolves_its_dependencies_on_the_macro_side() {
     let crates = unit_crates(&g1, &lock, &members, view, TRIPLE, a()).expect("the crates");
     let names: Vec<&str> = crates.crates.iter().map(|c| c.name).collect();
     assert_eq!(names, ["core", "alloc", "std", "proc_macro", "app", "syn", "pm", "core", "alloc", "std", "proc_macro", "syn"]);
+    // The same toolchain library on both sides uses Rust 2024 syntax and the Blaze prelude.
+    for lib in [&crates.crates[1], &crates.crates[8]] {
+        assert_eq!(lib.edition, blaze_surface::Edition::E2024);
+        assert_eq!(lib.implicit.prelude.module(), "blaze_2026_11");
+    }
     assert!(crates.refused.is_empty(), "with the cut, nothing is refused");
     let (target_syn, pm, side_core, side_syn) = (&crates.crates[5], &crates.crates[6], &crates.crates[7], &crates.crates[11]);
     assert_eq!(side_syn.origin, Origin::Unit(UnitId(3)));

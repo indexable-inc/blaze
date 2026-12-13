@@ -320,6 +320,7 @@ pub fn place<A: Allocator, O: Bytes>(
     out.clear();
     out.extend_from_slice(record.bytes);
     out.resize(pool.len as usize, 0);
+    let bytes = out.as_mut_slice();
     // Entries occur in first-use order. Only the first fixup for each cell
     // initializes it, and every use reads its ordinal without a key search.
     let mut initialized = 0;
@@ -333,7 +334,7 @@ pub fn place<A: Allocator, O: Bytes>(
             if index == initialized {
                 let offset = entry.at as usize;
                 let mut put = |delta: usize, word: u64| {
-                    out[offset + delta..offset + delta + 8].copy_from_slice(&word.to_le_bytes());
+                    bytes[offset + delta..offset + delta + 8].copy_from_slice(&word.to_le_bytes());
                 };
                 match through {
                     Through::Direct => return Err(refuse(&fixup, "unexpected pool entry", entry.at)),
@@ -365,7 +366,7 @@ pub fn place<A: Allocator, O: Bytes>(
         } else {
             return Err(refuse(&fixup, "goes through a word and the pool has none", 0));
         };
-        let field = &mut out[fixup.at as usize..];
+        let field = &mut bytes[fixup.at as usize..];
         let value = target.wrapping_add(fixup.addend as u64);
         patch(record.arch, &fixup, field, value, at + u64::from(fixup.at))?;
     }
@@ -382,7 +383,7 @@ pub fn place_datum<O: Bytes>(
 ) -> Result<(), PlaceError> {
     out.clear();
     out.extend_from_slice(datum.bytes);
-    absolute(datum.fixups.iter(), bounds, data, out)
+    absolute(datum.fixups.iter(), bounds, data, out.as_mut_slice())
 }
 
 /// Clears `out` and fills it with the initial value of the static `record` is of: its bytes,
@@ -406,21 +407,21 @@ pub fn place_static<O: Bytes>(
     out.clear();
     out.extend_from_slice(record.bytes);
     out.resize(size, 0);
-    absolute(record.fixups.iter(), bounds, data, out)
+    absolute(record.fixups.iter(), bounds, data, out.as_mut_slice())
 }
 
-fn absolute<O: Bytes>(
+fn absolute(
     fixups: impl Iterator<Item = Fixup>,
     bounds: &[Bound],
     data: &[u64],
-    out: &mut O,
+    bytes: &mut [u8],
 ) -> Result<(), PlaceError> {
     for fixup in fixups {
         if fixup.kind != Kind::Abs64 || fixup.to == To::Own {
             return Err(refuse(&fixup, "in data, and not the absolute address of a place or a datum", 0));
         }
         let value = address(&fixup, fixup.to, 0, bounds, data)?.wrapping_add(fixup.addend as u64);
-        let Some(field) = out.get_mut(fixup.at as usize..fixup.at as usize + 8) else {
+        let Some(field) = bytes.get_mut(fixup.at as usize..fixup.at as usize + 8) else {
             return Err(refuse(&fixup, "past the end of the bytes", 0));
         };
         field.copy_from_slice(&value.to_le_bytes());

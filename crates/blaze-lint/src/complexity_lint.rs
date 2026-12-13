@@ -370,8 +370,18 @@ const SUPPRESS_INTERLEAVED: u8 = 1 << 0;
 const SUPPRESS_QUADRATIC: u8 = 1 << 1;
 const SUPPRESS_MAX_COMPLEXITY: u8 = 1 << 2;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner<'t> {
+    Free,
+    Module(&'t str),
+    Method(&'t str),
+    TraitImpl { ty: &'t str, trait_name: &'t str },
+    AnyMethod,
+}
+
 #[derive(Clone, Copy)]
-struct FnItem {
+struct FnItem<'t> {
+    owner: Owner<'t>,
     name_span: Span,
     sig_start: u32,
     body_open: u32,
@@ -381,9 +391,9 @@ struct FnItem {
 }
 
 #[derive(Clone, Copy)]
-struct CalleeEntry {
-    name_hash: u64,
-    name_span: Span,
+struct CalleeEntry<'t> {
+    name: &'t str,
+    owner: Owner<'t>,
     class: ComplexityClass,
 }
 
@@ -674,8 +684,8 @@ pub fn analyze_complexity_with(
 
     // Pass 1: discover all `fn` items, parse their `#[blaze::max_complexity(...)]` and
     // `#[expect(blaze::..., ...)]` attributes, and build the sorted callee complexity table.
-    let mut fns = Vec::<FnItem>::with_capacity(32);
-    let mut callees = Vec::<CalleeEntry>::with_capacity(16);
+    let mut fns = Vec::<FnItem<'_>>::with_capacity(32);
+    let mut callees = Vec::<CalleeEntry<'_>>::with_capacity(16);
     discover_functions(
         text,
         toks.as_slice(),
@@ -685,29 +695,10 @@ pub fn analyze_complexity_with(
         &mut out,
     );
 
+    // The first entry for each (name, owner) has the highest declared complexity.
     callees.sort_unstable_by(|a, b| {
-        a.name_hash
-            .cmp(&b.name_hash)
-            .then_with(|| text_slice(text, a.name_span).cmp(text_slice(text, b.name_span)))
-            .then_with(|| b.class.cmp(&a.class))
+        (a.name, a.owner).cmp(&(b.name, b.owner)).then_with(|| b.class.cmp(&a.class))
     });
-    // Deduplicate same-name callees keeping the highest declared complexity class.
-    let mut unique_callees = 0usize;
-    let mut ci = 0usize;
-    // Bounded: single linear compaction over sorted callees.
-    while ci < callees.len() {
-        let cur = callees[ci];
-        let same_as_prev = unique_callees > 0
-            && callees[unique_callees - 1].name_hash == cur.name_hash
-            && text_slice(text, callees[unique_callees - 1].name_span)
-                == text_slice(text, cur.name_span);
-        if !same_as_prev {
-            callees[unique_callees] = cur;
-            unique_callees += 1;
-        }
-        ci += 1;
-    }
-    callees.truncate(unique_callees);
 
     // Pass 2: analyze each function body independently in one linear pass.
     let mut fi = 0usize;
@@ -746,18 +737,91 @@ pub fn analyze_complexity_with(
 // Pass 1: function & attribute discovery
 // ---------------------------------------------------------------------------
 
-fn discover_functions(
-    text: &str,
+/// Track inline modules, trait defaults and the nominal type of each impl.
+fn block_owner<'t>(text: &'t str, toks: &[Tok], match_pos: &[u32], mut at: usize, end: usize) -> Owner<'t> {
+    if at < end && is_ident(text, toks[at], "pub") {
+        at += 1;
+        if at < end && toks[at].kind == TokenKind::OpenParen
+            && let Some(close) = match_delim(match_pos, at)
+        {
+            at = close + 1;
+        }
+    }
+    while at < end && matches!(tok_str(text, toks[at]), "unsafe" | "default") {
+        at += 1;
+    }
+    if at + 1 < end {
+        let name = tok_str(text, toks[at + 1]);
+        match tok_str(text, toks[at]) {
+            "mod" => return Owner::Module(name),
+            "trait" => return Owner::Method(name),
+            _ => {}
+        }
+    }
+    if at >= end || !is_ident(text, toks[at], "impl") {
+        return Owner::Free;
+    }
+    at += 1;
+    if at < end && toks[at].kind == TokenKind::Lt {
+        at = skip_angle_group(toks, at, end);
+    }
+    let mut i = at;
+    while i < end && !is_ident(text, toks[i], "where") {
+        if is_ident(text, toks[i], "for") {
+            if let Some(trait_name) = last_path_segment_at(text, toks, at, i)
+                && let Some(ty) = last_path_segment_at(text, toks, i + 1, end)
+            {
+                return Owner::TraitImpl { ty, trait_name };
+            }
+            at = i + 1;
+            break;
+        }
+        if toks[i].kind == TokenKind::Lt {
+            i = skip_angle_group(toks, i, end);
+        } else {
+            i += 1;
+        }
+    }
+    last_path_segment_at(text, toks, at, end).map_or(Owner::Free, Owner::Method)
+}
+
+fn discover_functions<'t>(
+    text: &'t str,
     toks: &[Tok],
     match_pos: &[u32],
-    fns: &mut Vec<FnItem>,
-    callees: &mut Vec<CalleeEntry>,
+    fns: &mut Vec<FnItem<'t>>,
+    callees: &mut Vec<CalleeEntry<'t>>,
     out: &mut Vec<ComplexityFinding>,
 ) using alloc: Alloc<'_> {
     let n = toks.len();
     let mut i = 0usize;
+    let mut owners = Vec::<Owner<'_>>::with_capacity(8);
+    let mut header = 0usize;
     // Bounded: advances `i` strictly over `toks`.
     while i < n {
+        match toks[i].kind {
+            TokenKind::OpenBrace => {
+                owners.push(block_owner(text, toks, match_pos, header, i));
+                header = i + 1;
+            }
+            TokenKind::CloseBrace => {
+                let _ = owners.pop();
+                header = i + 1;
+            }
+            TokenKind::Semi => header = i + 1,
+            TokenKind::Pound => {
+                let inner = i + 1 < n && toks[i + 1].kind == TokenKind::Bang;
+                let open = i + 1 + usize::from(inner);
+                if open < n && toks[open].kind == TokenKind::OpenBracket
+                    && let Some(close) = match_delim(match_pos, open)
+                {
+                    i = close + 1;
+                    header = i;
+                    continue;
+                }
+            }
+            _ => {}
+        }
         // Skip `macro_rules! name { ... }` blocks completely.
         if is_ident(text, toks[i], "macro_rules")
             && i + 3 < n
@@ -765,6 +829,7 @@ fn discover_functions(
         {
             if let Some(body_end) = match_delim(match_pos, i + 3) {
                 i = body_end + 1;
+                header = i;
                 continue;
             }
         }
@@ -808,6 +873,11 @@ fn discover_functions(
             if let Some(open_idx) = body_open
                 && let Some(close_idx) = match_delim(match_pos, open_idx)
             {
+                let block = owners.last().copied().unwrap_or(Owner::Free);
+                let owner = match block {
+                    Owner::TraitImpl { ty, .. } => Owner::Method(ty),
+                    other => other,
+                };
                 let (max_complexity, suppress_mask) =
                     scan_fn_outer_attrs(text, toks, match_pos, i, name_span, out);
                 if let (Ok(sig_start), Ok(bo), Ok(bc)) = (
@@ -816,6 +886,7 @@ fn discover_functions(
                     u32::try_from(close_idx),
                 ) {
                     fns.push(FnItem {
+                        owner,
                         name_span,
                         sig_start,
                         body_open: bo,
@@ -826,16 +897,30 @@ fn discover_functions(
                 }
                 if let Some(class) = max_complexity {
                     let name = text_slice(text, name_span);
-                    callees.push(CalleeEntry {
-                        name_hash: fnv1a_64(name.as_bytes()),
-                        name_span,
-                        class,
-                    });
+                    callees.push(CalleeEntry { name, owner, class });
+                    if block != owner {
+                        callees.push(CalleeEntry { name, owner: block, class });
+                    }
+                    // Index module imports and unknown receivers separately. Sorting
+                    // puts the most expensive method first for each dot-call name.
+                    let alias = match owner {
+                        Owner::Module(_) => Some(Owner::Free),
+                        // Only a receiver permits dot syntax. Exclude `self::Type`
+                        // paths in associated function signatures.
+                        Owner::Method(_) if (i + 2..open_idx).any(|k| {
+                            is_ident(text, toks[k], "self") && !is_double_colon(toks, k + 1)
+                        }) => Some(Owner::AnyMethod),
+                        Owner::Free | Owner::Method(_) | Owner::TraitImpl { .. } | Owner::AnyMethod => None,
+                    };
+                    if let Some(owner) = alias {
+                        callees.push(CalleeEntry { name, owner, class });
+                    }
                 }
             }
         }
         i += 1;
     }
+    owners.free();
 }
 
 /// Walks backward from `fn_idx` over visibility/qualifiers (`pub`, `pub(...)`, `const`, `async`,
@@ -975,8 +1060,8 @@ fn analyze_function(
     toks: &[Tok],
     match_pos: &[u32],
     proof_lines: &[u32],
-    callees: &[CalleeEntry],
-    item: FnItem,
+    callees: &[CalleeEntry<'_>],
+    item: FnItem<'_>,
     config: ComplexityConfig,
     out: &mut Vec<ComplexityFinding>,
 ) using alloc: Alloc<'_> {
@@ -1241,7 +1326,7 @@ fn analyze_function(
                         body_open,
                         effective_loop_depth,
                         declared,
-                        item.name_span,
+                        item,
                         out,
                     );
                 }
@@ -2383,7 +2468,7 @@ fn handle_method_call(
     body_open: usize,
     brace_depth: u32,
     non_const_loop_depth: u32,
-    item: FnItem,
+    item: FnItem<'_>,
     locals: &mut [LocalVar],
     in_any_loop: bool,
     loop_pushes: &mut Vec<LoopPush>,
@@ -2561,7 +2646,7 @@ fn finalize_loop_bump_pushes(
     frame: LoopFrame,
     locals: &[LocalVar],
     loop_pushes: &[LoopPush],
-    item: FnItem,
+    item: FnItem<'_>,
     out: &mut Vec<ComplexityFinding>,
 ) -> u64 using alloc: Alloc<'_> {
     if (item.suppress_mask & SUPPRESS_INTERLEAVED) != 0 {
@@ -2803,7 +2888,70 @@ fn preceding_iter_chain_dot(
 // Check 3 helper: callee complexity verification
 // ---------------------------------------------------------------------------
 
-fn lookup_callee_complexity(text: &str, callees: &[CalleeEntry], name: &str) -> Option<ComplexityClass> {
+enum CallOwner<'t> {
+    Exact(Owner<'t>),
+    Qualified(&'t str),
+}
+
+/// Resolve `Type::<T>`, `<Type<T>>` and `<T as Trait>` before `::method`.
+fn qualifier<'t>(
+    text: &'t str,
+    toks: &[Tok],
+    match_pos: &[u32],
+    mut at: usize,
+    body_open: usize,
+    caller: Owner<'t>,
+) -> Option<CallOwner<'t>> {
+    let path = |name: &'t str| match name {
+        "Self" => CallOwner::Exact(caller),
+        "self" | "super" | "crate" => CallOwner::Exact(Owner::Free),
+        _ => CallOwner::Qualified(name),
+    };
+    if toks[at].kind == TokenKind::Gt {
+        let end = at;
+        let mut trait_start = None;
+        let mut depth = 1usize;
+        // Strictly backwards within this statement, skipping matched groups.
+        while at > body_open && depth != 0 {
+            at -= 1;
+            match toks[at].kind {
+                TokenKind::Ident if depth == 1 && is_ident(text, toks[at], "as") => trait_start = Some(at + 1),
+                TokenKind::Gt if at > 0 && toks[at - 1].kind == TokenKind::Minus => {}
+                TokenKind::Gt => depth += 1,
+                TokenKind::Lt => depth -= 1,
+                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
+                    at = match_delim(match_pos, at)?;
+                }
+                TokenKind::Semi => return None,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        if at < 3 || !is_double_colon(toks, at - 2) {
+            if let Some(start) = trait_start {
+                let trait_name = last_path_segment_at(text, toks, start, end)?;
+                let ty = last_path_segment_at(text, toks, at + 1, start - 1);
+                return Some(match (ty, caller) {
+                    (Some("Self"), Owner::Method(ty)) | (Some(ty), _) => {
+                        CallOwner::Exact(Owner::TraitImpl { ty, trait_name })
+                    }
+                    (None, _) => CallOwner::Qualified(trait_name),
+                });
+            }
+            return last_path_segment_at(text, toks, at + 1, end).map(path);
+        }
+        at -= 3;
+    }
+    Some(path(tok_str(text, toks[at])))
+}
+
+fn lookup_callee_complexity(
+    callees: &[CalleeEntry<'_>],
+    name: &str,
+    owner: CallOwner<'_>,
+) -> Option<ComplexityClass> {
     // 1. Check built-in known `O(N)` full-store / maintenance operations first.
     let mut k = 0usize;
     // Bounded: fixed 6-entry constant table.
@@ -2813,20 +2961,21 @@ fn lookup_callee_complexity(text: &str, callees: &[CalleeEntry], name: &str) -> 
         }
         k += 1;
     }
-    // 2. Binary-search same-file `#[blaze::max_complexity(...)]` table in O(log F).
-    if callees.is_empty() {
-        return None;
-    }
-    let h = fnv1a_64(name.as_bytes());
-    let start = callees.partition_point(|e| e.name_hash < h);
-    let mut idx = start;
-    while idx < callees.len() && callees[idx].name_hash == h {
-        if text_slice(text, callees[idx].name_span) == name {
-            return Some(callees[idx].class);
+    // All keys, including the conservative maximum for unknown dot receivers,
+    // have a single lower bound. Free functions never match dot calls.
+    let exact = |owner| {
+        let key = (name, owner);
+        let idx = callees.partition_point(|e| (e.name, e.owner) < key);
+        let entry = callees.get(idx)?;
+        ((entry.name, entry.owner) == key).then_some(entry.class)
+    };
+    match owner {
+        CallOwner::Exact(key @ Owner::TraitImpl { trait_name, .. }) => {
+            exact(key).or_else(|| exact(Owner::Method(trait_name)))
         }
-        idx += 1;
+        CallOwner::Exact(owner) => exact(owner),
+        CallOwner::Qualified(path) => exact(Owner::Method(path)).or_else(|| exact(Owner::Module(path))),
     }
-    None
 }
 
 fn check_callee_complexity(
@@ -2834,12 +2983,12 @@ fn check_callee_complexity(
     toks: &[Tok],
     match_pos: &[u32],
     proof_lines: &[u32],
-    callees: &[CalleeEntry],
+    callees: &[CalleeEntry<'_>],
     ident_idx: usize,
     body_open: usize,
     effective_loop_depth: u32,
     declared: ComplexityClass,
-    fn_name: Span,
+    item: FnItem<'_>,
     out: &mut Vec<ComplexityFinding>,
 ) using alloc: Alloc<'_> {
     let tok = toks[ident_idx];
@@ -2868,7 +3017,21 @@ fn check_callee_complexity(
     }
     let Some(close_paren) = match_delim(match_pos, paren_idx) else { return };
 
-    let Some(callee_class) = lookup_callee_complexity(text, callees, name) else {
+    let fn_name = item.name_span;
+    let owner = if ident_idx >= 3 && is_double_colon(toks, ident_idx - 2) {
+        let Some(owner) = qualifier(text, toks, match_pos, ident_idx - 3, body_open, item.owner)
+        else { return };
+        owner
+    } else if ident_idx >= 2 && toks[ident_idx - 1].kind == TokenKind::Dot {
+        if is_ident(text, toks[ident_idx - 2], "self") {
+            CallOwner::Exact(item.owner)
+        } else {
+            CallOwner::Exact(Owner::AnyMethod)
+        }
+    } else {
+        CallOwner::Exact(Owner::Free)
+    };
+    let Some(callee_class) = lookup_callee_complexity(callees, name, owner) else {
         return;
     };
 
@@ -3205,6 +3368,130 @@ mod tests {
         assert_eq!(findings[1].kind, ComplexityLintKind::MaxComplexityCall);
         assert_eq!(text_slice(src, findings[1].fn_name), "boot_open_store");
         assert!(text_slice(src, findings[1].range).contains("scan_manifest"));
+    }
+
+    #[test]
+    fn max_complexity_distinguishes_impl_owners_and_recursion() {
+        let src = r#"
+            #![no_std]
+            impl Manifest {
+                #[blaze::max_complexity(O(N))]
+                fn encode(&self, rows: &[u32]) {
+                    for row in rows {
+                        LostMark::encode();
+                        Fast::encode();
+                        Manifest::encode(self, rows);
+                        Self::encode(self, rows);
+                        self.encode(rows);
+                    }
+                }
+            }
+            impl LostMark {
+                fn encode() {}
+            }
+            impl Fast {
+                #[blaze::max_complexity(O(1))]
+                fn encode() {}
+            }
+        "#;
+        let findings = run(src);
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        let calls = ["Manifest::", "Self::", "self."];
+        for (finding, call) in findings.iter().zip(calls) {
+            assert_eq!(finding.kind, ComplexityLintKind::MaxComplexityCall);
+            assert!(Span::new(0, finding.range.start).of(src).ends_with(call));
+        }
+    }
+
+    #[test]
+    fn max_complexity_resolves_modules_generic_types_and_trait_defaults() {
+        let src = r#"
+            pub(crate) mod helpers {
+                #[blaze::max_complexity(O(N))]
+                pub fn scan() {}
+            }
+            use helpers::scan;
+            impl<T> Store<T> {
+                #[blaze::max_complexity(O(N))]
+                fn read() {}
+            }
+            pub trait Walk {
+                #[blaze::max_complexity(O(N))]
+                fn walk(&self) {}
+                #[blaze::max_complexity(O(1))]
+                fn boot(&self) {
+                    helpers::scan();
+                    scan();
+                    Store::<Option<u8>>::read();
+                    <Store<u8>>::read();
+                    self.walk();
+                    Self::walk(self);
+                    <Self as Walk>::walk(self);
+                    Other::scan();
+                    Other::<u8>::read();
+                    Other::walk();
+                }
+            }
+        "#;
+        let findings = run(src);
+        let calls = ["scan()", "scan()", "read()", "read()", "walk()", "walk(self)", "walk(self)"];
+        assert_eq!(findings.len(), calls.len(), "{findings:?}");
+        for (finding, call) in findings.iter().zip(calls) {
+            assert_eq!(finding.kind, ComplexityLintKind::MaxComplexityCall);
+            assert_eq!(text_slice(src, finding.range), call);
+        }
+    }
+
+    #[test]
+    fn max_complexity_resolves_explicit_trait_impl_before_default() {
+        let src = r#"
+            trait Read {
+                #[blaze::max_complexity(O(1))]
+                fn read() {}
+            }
+            impl Read for A {
+                #[blaze::max_complexity(O(N))]
+                fn read() {}
+            }
+            impl Read for B {}
+            #[blaze::max_complexity(O(1))]
+            fn boot() {
+                <A as Read>::read();
+                <B as Read>::read();
+            }
+        "#;
+        let findings = run(src);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, ComplexityLintKind::MaxComplexityCall);
+        assert!(Span::new(0, findings[0].range.start).of(src).ends_with("<A as Read>::"));
+    }
+
+    #[test]
+    fn max_complexity_unknown_receiver_uses_method_maximum_only() {
+        let src = r#"
+            impl A {
+                #[blaze::max_complexity(O(N))]
+                fn scan(&self) {}
+            }
+            impl B {
+                #[blaze::max_complexity(O(N))]
+                fn scan(&self) {}
+                #[blaze::max_complexity(O(N))]
+                fn load(input: &self::A) {}
+            }
+            #[blaze::max_complexity(O(N))]
+            fn collect() {}
+            #[blaze::max_complexity(O(1))]
+            fn boot(a: &A) {
+                a.scan();
+                a.collect();
+                a.load();
+            }
+        "#;
+        let findings = run(src);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].kind, ComplexityLintKind::MaxComplexityCall);
+        assert_eq!(text_slice(src, findings[0].range), "scan()");
     }
 
     #[test]
