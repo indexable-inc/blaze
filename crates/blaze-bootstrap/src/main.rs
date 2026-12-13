@@ -16,7 +16,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use blaze_bootstrap::cli::{BuildArgs, CliAction, USAGE, parse_args};
+use blaze_bootstrap::cli::{BuildArgs, CliAction, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::compile_reachable;
@@ -60,8 +60,7 @@ fn main() -> ExitCode {
         }
         CliAction::Build(args) => {
             let arena = HeapArena::new();
-            let bump = arena.bump();
-            match run_build(&args, bump) {
+            match run_build(&args, &arena) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     drop(write_err(&format!("blaze-bootstrap: {err}\n")));
@@ -72,8 +71,20 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapError<'a>> {
+fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), BootstrapError<'a>> {
+    let bump = arena.bump();
     let alloc = bump.alloc();
+
+    let changes = if let Some(path) = args.check_changes.as_ref() {
+        let manifest = path.as_str();
+        let text = fs::read_to_string(Path::new(manifest)).map_err(|err| {
+            BootstrapError::Io(fmt_msg(format_args!("read --check-changes {manifest}: {err}"), alloc))
+        })?;
+        Some(parse_changes(manifest, text.as_str(), alloc)?)
+    } else {
+        None
+    };
+    let check_items = changes.as_deref().or(args.check_items.as_deref());
 
     let target = match args.target.as_ref() {
         Some(triple) => TargetSpec::parse(triple.as_str(), alloc)?,
@@ -99,7 +110,23 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         Some(selected.name.as_str())
     };
 
+    let package = match args.package.as_ref() {
+        Some(name) => Some(name.as_str()),
+        None => member,
+    };
+    // The Stage-0 Rust subset has no Instant. Mark phase boundaries for the
+    // host to timestamp, including the start of a phase that later fails.
+    let trace = check_items.is_some() || (package == Some("blaze-cli") && !args.print_closure);
+    let phase = |name: &str| -> Result<(), BootstrapError<'a>> {
+        if trace {
+            write_err(&format!("blaze-bootstrap: phase={name}\n"))
+                .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))?;
+        }
+        Ok(())
+    };
+
     // Stage 2: Offline `Cargo.lock` + unit graph (`blaze-unit-graph`).
+    phase("graph")?;
     let lock_path = workspace_root.join("Cargo.lock");
     let lock_raw = fs::read(&lock_path).map_err(|err| {
         BootstrapError::Lock(fmt_msg(
@@ -121,10 +148,6 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         ))
     })?;
 
-    let package = match args.package.as_ref() {
-        Some(name) => Some(name.as_str()),
-        None => member,
-    };
     let ask_val = build_ask(&ws, lock, package, alloc)?;
     let ask: &'a blaze_unit_graph::Ask<'a> = bump.alloc_val(ask_val);
     let target_desc: &'a blaze_unit_graph::TargetDesc<'a> = bump.alloc_val(target.target_desc(alloc));
@@ -189,6 +212,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     })?;
 
     // Stage 3: Offline sysroot toolchain shelf (`blaze-toolchain`) + `unit_crates`.
+    phase("packs")?;
     let sysroot_dir = resolve_sysroot_dir(args.sysroot.as_ref().map(AString::as_str), alloc)?;
     let mut shelf = DirShelf { root: sysroot_dir };
     let tc_id = PINNED;
@@ -294,6 +318,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     }
 
     // Stage 4: Offline name resolution + expansion (`blaze-scope`).
+    phase("resolve")?;
     let texts = OfflineTexts {
         places, envs, bump, unread: Cell::new(None),
     };
@@ -304,16 +329,28 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
 
     // Stage 5: Front-end ZIR -> typeck -> AIR -> verified LIR (`blaze-zir`, `blaze-typeck`, `blaze-build`).
-    let compiled = compile_reachable(names, crates, &texts, bin_krate, bump, &mut |line| {
+    phase(if changes.is_some() {
+        "check-changes"
+    } else if check_items.is_some() {
+        "check-item"
+    } else {
+        "reachable"
+    })?;
+    let mut progress = |line: &str| {
         write_err(line).map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))
-    });
+    };
+    let compiled = compile_reachable(names, crates, &texts, bin_krate, arena, check_items, &mut progress);
     texts.check_reads()?;
-    let compiled = compiled?;
+    let Some(compiled) = compiled? else {
+        return phase("done");
+    };
 
     // Stage 6: Native codegen + standalone Mach-O/ELF linking (`blaze-emit`, `blaze-tier`, `blaze-export`).
-    let linked = emit_and_link(&compiled, bin_name, target, alloc)?;
+    phase("emit")?;
+    let linked = emit_and_link(&compiled, bin_name, target, alloc, trace, &mut progress)?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
+    phase("write")?;
     let out_path = match args.out.as_ref() {
         Some(explicit) => PathBuf::from(explicit.as_str()),
         None => {
@@ -353,7 +390,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
         target.triple(),
     ))
     .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)))?;
-    Ok(())
+    phase("done")
 }
 
 fn resolve_manifest_root<'a>(

@@ -17,7 +17,7 @@
 //! column (blaze-expand `OriginColumn::write`). A function of the call's text and its expansion's
 //! tokens only: equal for any builder (rule 25).
 
-use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, input_places};
+use blaze_expand::origin_column::{ColumnError, InputShape, OriginColumn, OriginsRef, TextMark, input_places};
 use blaze_id::{ContentId, ItemKey};
 use blaze_own::{AVec, Alloc, Bump};
 use blaze_surface::{Edition, ItemIndex};
@@ -191,18 +191,30 @@ pub fn kept<'a>(
 /// order: blaze-scope resolve.rs `render_with`) and its `roots` (`(place, crate)`, sorted by
 /// place: the `crate` written for that crate's `$crate`, whose row carries
 /// [`crate::crate_roots::root_mark`]) and the expansion's origins, input indexes carried into
-/// the call's text as written by `input`.
+/// the call's text as written by `input`. The expansion's token stream and call key
+/// together determine its hygiene. Context indices are local to this stream.
 pub fn column_of<'a>(
     call: ItemKey,
     places: &[(u32, u32, u32)],
     roots: &[(u32, blaze_id::CrateItemKey)],
     origins: &[blaze_zir::Origin],
     input: blaze_expand::origin_column::InputIndex<'_>,
-    // Each placed token's projected text mark, using the keyword for a paired `$` + `crate`.
-    marks: &dyn Fn(usize) -> Option<blaze_expand::origin_column::TextMark>,
+    expansion: (&blaze_expand::TokenStream<'_>, ContentId),
     alloc: Alloc<'a>,
 ) -> Result<OriginColumn<'a>, OriginsError> {
     let mut column = OriginColumn::new_in(alloc);
+    let (stream, this) = expansion;
+    // Interned contexts repeat across template tokens. Hash the full chain once
+    // per context, before any place-specific crate-root substitution.
+    let mut inline: [Option<TextMark>; 4] = [None; 4];
+    let mut spill: AVec<'_, Option<TextMark>> = AVec::new_in(alloc);
+    let contexts = stream.contexts().len();
+    let marks: &mut [Option<TextMark>] = if contexts <= inline.len() {
+        &mut inline[..contexts]
+    } else {
+        spill.resize(contexts, None);
+        spill.as_mut_slice()
+    };
     let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
     let mut roots = roots.iter().peekable();
     for (place, &(start, end, token)) in places.iter().enumerate() {
@@ -210,7 +222,21 @@ pub fn column_of<'a>(
         let root = roots.next_if(|(at, _)| *at as usize == place).map(|(_, krate)| *krate);
         let origin = origins.get(token).and_then(|origin| origin.token_origin())
             .ok_or(OriginsError::Places { call, tokens: count(origins.len()), places: count(places.len()) })?;
-        let mark = marks(token).map(|mark| {
+        // Paired `$` + `crate` takes the context of the keyword.
+        let last = token + stream.dollar_crate_len(token).unwrap_or(1) - 1;
+        let ctx = stream.tokens().get(last)
+            .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?.ctx;
+        let mark = if let Some(index) = ctx.node() {
+            let slot = marks.get_mut(index as usize)
+                .ok_or(OriginsError::Places { call, tokens: count(stream.len()), places: count(places.len()) })?;
+            if slot.is_none() {
+                *slot = stream.text_mark_of(ctx, this);
+            }
+            *slot
+        } else {
+            None
+        };
+        let mark = mark.map(|mark| {
             root.map_or(mark, |krate| crate::crate_roots::root_mark(krate, mark.edition))
         });
         column
@@ -324,5 +350,51 @@ impl<'s> CallView<'s> {
         let name_end = FIXED + word(5) as usize;
         let macro_name = core::str::from_utf8(&bytes[FIXED..name_end]).map_err(|_| OriginsError::Head { what: "macro path (not UTF-8)", word: word(5) })?;
         Ok(CallView { text, item: ItemIndex(word(0)), input_start: word(1), input_len: word(2), shape, implicit, macro_name })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_contexts_match_direct_projection_before_and_after_dollar_crate() {
+    use blaze_expand::{Ctx, CtxNode, DefSite, Mark, MarkOf, Spacing, TokenOrigin, TokenStream, Transparency};
+    use blaze_expand::origin_column::InputIndex;
+    use blaze_id::CrateItemKey;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let call = ItemKey(ContentId([1; 32]));
+    let krate = CrateItemKey(ContentId([2; 32]));
+    let mark = Mark {
+        of: MarkOf::This, transparency: Transparency::SemiOpaque, edition: Edition::E2024,
+        site: DefSite { krate, module: None }, local_inner: false,
+    };
+    // Same innermost mark, different parent chains. Exercise both storage sizes.
+    for depth in [2, 5] {
+        let mut stream = TokenStream::new_in(alloc);
+        let root = Ctx::root(Edition::E2021);
+        let first = stream.context(CtxNode { parent: root, mark }).unwrap();
+        let mut nested = first;
+        for _ in 1..depth {
+            nested = stream.context(CtxNode { parent: nested, mark }).unwrap();
+        }
+        stream.ident("x", first).unwrap();
+        stream.ident("y", nested).unwrap();
+        stream.punct('$', Spacing::JointHidden, root).unwrap();
+        stream.ident("crate", first).unwrap();
+        stream.ident("z", first).unwrap();
+        stream.ident("a", root).unwrap();
+        let places = [(0, 1, 0), (2, 3, 1), (4, 9, 2), (10, 11, 4), (12, 13, 5)];
+        let origins = [blaze_zir::Origin::from_token_origin(TokenOrigin::Def(0)); 6];
+        for this in [ContentId([3; 32]), ContentId([4; 32])] {
+            let column = column_of(
+                call, &places, &[(2, krate)], &origins, InputIndex::AsWritten, (&stream, this), alloc,
+            ).unwrap();
+            let rows = column.rows();
+            assert_eq!(rows[0].mark, stream.text_mark_of(first, this));
+            assert_eq!(rows[1].mark, stream.text_mark_of(nested, this));
+            assert_ne!(rows[0].mark, rows[1].mark);
+            assert_eq!(rows[2].mark, Some(crate::crate_roots::root_mark(krate, Edition::E2024)));
+            assert_eq!(rows[3].mark, rows[0].mark);
+            assert_eq!(rows[4].mark, None);
+        }
     }
 }

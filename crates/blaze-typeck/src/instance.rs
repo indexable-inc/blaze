@@ -1191,7 +1191,7 @@ fn normalize_in<W: World>(
 /// `Sized`), where [`select_impl`] finds only written impls. The code builder's question at an
 /// instance (blaze-ladder `FrontEnd::holds`: a `Copy` tuple's builtin `clone` copies its bytes).
 /// A goal still ambiguous at ground arguments is no answer: `NotGround`, never a guessed `false`.
-pub fn holds<W: World>(world: &W, trait_: ItemKey, args: &[PTy], ground: &mut PortableTys<'_>, alloc: Alloc<'_>) -> Result<bool, ResolveError> {
+pub fn holds<W: World>(world: &W, trait_: ItemKey, args: &[PTy], ground: &PortableTys<'_>, alloc: Alloc<'_>) -> Result<bool, ResolveError> {
     let mut reads = Reads::new_in(world, alloc);
     let out = holds_in(&mut reads, trait_, args, ground, alloc);
     unholed(&reads, out)

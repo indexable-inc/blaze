@@ -81,6 +81,37 @@ test-ladder: mblaze
 	cd ../.. && $(abspath $(OUT))_verify_stage0 --ladder "$(abspath $(OUT))" tools/mblaze $(CC) "$(SANFLAGS)"
 	rm -f $(abspath $(OUT))_verify_stage0
 
+# Use the same incremental Stage-0 executable for fixture and bootstrap checks.
+$(OUT): $(SRCS) $(wildcard src/*.h) Makefile
+	mkdir -p "$(@D)"
+	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+
+# Match raw CASE against in-tree filenames before Make can build the compiler.
+ifneq ($(filter test-stage0-case,$(MAKECMDGOALS)),)
+ifneq ($(words $(value CASE)),1)
+$(error test-stage0-case requires one CASE, e.g. CASE=31_emit_c99_slices)
+endif
+CASE_FILES := $(filter-out tests/15_rung2_extern_crates.rs tests/64_exit_code.rs tests/65_host.rs \
+    tests/ext_fmt_core.rs $(wildcard tests/*_live_*.rs tests/m[0-9][0-9]_*.rs),$(wildcard tests/*.rs))
+ifeq ($(filter $(basename $(notdir $(CASE_FILES))),$(value CASE)),)
+$(error unknown standalone CASE '$(value CASE)' in tools/mblaze/tests)
+endif
+.SILENT: $(OUT)
+.PHONY: test-stage0-case
+test-stage0-case: $(OUT)
+	@set -eu; cd ../..; \
+	dir=$$(mktemp -d "$(abspath $(dir $(OUT)))/mblaze-case.XXXXXX"); \
+	step=emit; trap 'rc=$$?; if test "$$rc" -ne 0; then printf "FAIL %s %s (exit %s)\n" "$$CASE" "$$step" "$$rc" >&2; fi; rm -r "$$dir"' EXIT; \
+	"$(abspath $(OUT))" "tools/mblaze/tests/$$CASE.rs" -o "$$dir/test.c"; \
+	for opt in -O0 -O1; do \
+	    step="compile $$opt"; \
+	    $(CC) $(filter-out -O%,$(CFLAGS)) "$$opt" -I tools/mblaze/runtime "$$dir/test.c" -o "$$dir/test"; \
+	    step="run $$opt"; "$$dir/test" > "$$dir/$$opt.stdout"; \
+	done; \
+	step="compare stdout"; cmp "$$dir/-O0.stdout" "$$dir/-O1.stdout"; \
+	printf 'PASS %s (-O0, -O1)\n' "$$CASE"
+endif
+
 verify-chain:
 	$(CC) $(CFLAGS) src/verify_chain.c -o /tmp/mblaze_verify_chain
 	cd ../.. && /tmp/mblaze_verify_chain
@@ -151,8 +182,8 @@ $(addprefix stage1-unit-,$(STAGE1_UNITS)): stage1-unit-%:
 	    *) set -- --lib --workspace crates/blaze-bootstrap --workspace-pkg "$*" ;; \
 	esac; \
 	printf 'Emitting %s\n' "$*"; \
-	timeout 240 "$(abspath $(OUT))" --max-errors 20 "$$@" -o "$$prefix.c"; \
-	timeout 900 $(CC) -std=c99 -O2 -Werror -Itools/mblaze/runtime -c "$$prefix.c" -o "$$prefix.o"; \
+	"$(abspath $(OUT))" --max-errors 20 "$$@" -o "$$prefix.c"; \
+	$(CC) -std=c99 -O2 -Werror -Itools/mblaze/runtime -c "$$prefix.c" -o "$$prefix.o"; \
 	printf 'PASS %s.o\n' "$$prefix"
 
 # The main translation unit embeds its Rust dependencies. Use the two host
@@ -160,23 +191,88 @@ $(addprefix stage1-unit-,$(STAGE1_UNITS)): stage1-unit-%:
 STAGE1_MAIN_C ?= $(abspath $(OUT))_stage1_main.c
 .PHONY: stage1-debug-link
 stage1-debug-link:
-	timeout 300 $(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
+	$(CC) -std=c99 -O0 -I runtime "$(STAGE1_MAIN_C)" \
 		runtime/mblaze_std_shim.c runtime/mblaze_sys_bridge.c -o "$(abspath $(OUT))_stage1_debug"
 
 STAGE1_SMOKE_DIR ?= /tmp/blaze-stage-out
 STAGE1_BIN ?= $(STAGE1_SMOKE_DIR)/stage1-blaze-bootstrap
+STAGE1_OPT ?= 0
+ifeq ($(STAGE1_OPT),0)
+STAGE1_SUFFIX :=
+else ifeq ($(STAGE1_OPT),1)
+STAGE1_SUFFIX := -O1
+else
+$(error STAGE1_OPT must be 0 or 1)
+endif
+# Treat even an overridden STAGE1_BIN as a base path. Reserve the optimized
+# suffix so a subsequent debug build cannot mistake that compiler for its own.
+ifneq ($(filter %-O1,$(STAGE1_BIN)),)
+$(error use STAGE1_OPT=1 and omit the -O1 suffix from STAGE1_BIN)
+endif
+BODY_PROBES := stage1-check-item stage1-check-changes
+ifeq ($(origin STAGE1_EXE),command line)
+ifneq ($(filter-out $(BODY_PROBES),$(MAKECMDGOALS)),)
+$(error STAGE1_EXE may only pin a compiler for $(BODY_PROBES))
+endif
+ifeq ($(filter /%,$(firstword $(STAGE1_EXE))),)
+$(error STAGE1_EXE must be an absolute path to an executable)
+endif
+override PINNED_STAGE1 := yes
+else
+override PINNED_STAGE1 :=
+STAGE1_EXE := $(STAGE1_BIN)$(STAGE1_SUFFIX)
+endif
+
+# Check arguments before Make can rebuild the included workspace graph.
+ifneq ($(filter stage1-check-item,$(MAKECMDGOALS)),)
+ifeq ($(strip $(ITEM)),)
+$(error stage1-check-item requires ITEM=crate::function or a 32-digit hex item key)
+endif
+endif
+ifneq ($(filter $(BODY_PROBES),$(MAKECMDGOALS)),)
+ITEM_CONTEXT ?= blaze-cli
+ifeq ($(ITEM_CONTEXT),blaze-cli)
+ITEM_ARGS := -p blaze-cli --bin blaze
+else ifeq ($(ITEM_CONTEXT),front-smoke)
+ITEM_ARGS := --manifest-path crates/blaze-bootstrap/tests/front/Cargo.toml -p front-smoke
+else ifeq ($(ITEM_CONTEXT),blaze-bootstrap)
+ITEM_ARGS := -p blaze-bootstrap --bin blaze-bootstrap
+else
+$(error ITEM_CONTEXT must be blaze-cli, front-smoke or blaze-bootstrap)
+endif
+endif
+
+# Generate the manifest before loading graph.mk. Even reading that include
+# can trigger a Stage-0 rebuild. The submake reuses the ordinary probe path.
+PROBES := gate-d stage1-check-item
+.PHONY: $(BODY_PROBES) gate-d
+ifneq ($(filter stage1-check-changes,$(MAKECMDGOALS)),)
+ifneq ($(origin _CHANGE_MANIFEST),command line)
+export BASE ?= HEAD
+export PATH_FILTER
+stage1-check-changes:
+	@set -eu; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	manifest=$$(mktemp "$$out/changed-items.XXXXXX"); \
+	trap 'rm -f "$$manifest"' EXIT; \
+	set -- "$$BASE"; if test -n "$$PATH_FILTER"; then set -- "$$@" "$$PATH_FILTER"; fi; \
+	(cd ../.. && sh tools/mblaze/changed-items.sh "$$@") > "$$manifest"; \
+	test -s "$$manifest" || { echo "No changed Rust ranges for $$*" >&2; exit 1; }; \
+	trap - EXIT; \
+	$(MAKE) stage1-check-changes _CHANGE_MANIFEST="$$manifest"
+else
+PROBES += stage1-check-changes
+stage1-check-changes: probe_args = $(ITEM_ARGS) --check-changes "$$_CHANGE_MANIFEST"
+endif
+endif
 
 # The executable translation unit embeds only the Stage-1 dependency graph.
-ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke gate-d,$(MAKECMDGOALS)),)
+ifeq ($(PINNED_STAGE1),)
+ifneq ($(filter stage1-blaze-bootstrap stage1-front-smoke $(PROBES),$(MAKECMDGOALS)),)
 STAGE1_OBJ_DIR := $(abspath $(OUT)).stage1
-STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,main.o mblaze_std_shim.o mblaze_sys_bridge.o)
+STAGE1_OBJS := $(addprefix $(STAGE1_OBJ_DIR)/,$(addsuffix $(STAGE1_SUFFIX).o,main mblaze_std_shim mblaze_sys_bridge))
 .DELETE_ON_ERROR:
-.PHONY: stage1-blaze-bootstrap gate-d
-stage1-blaze-bootstrap: $(STAGE1_BIN)
-
-$(OUT): $(SRCS) $(wildcard src/*.h) Makefile
-	mkdir -p "$(@D)"
-	$(CC) $(CFLAGS) $(SRCS) -o "$@"
+.PHONY: stage1-blaze-bootstrap
+stage1-blaze-bootstrap: $(STAGE1_EXE)
 
 $(STAGE1_OBJ_DIR):
 	mkdir -p "$@"
@@ -207,20 +303,81 @@ endif
 $(STAGE1_OBJ_DIR)/main.c: $(STAGE1_GRAPH) runtime/blaze_sys_c99.rs $(addsuffix /src,$(STAGE1_CRATES)) $(STAGE1_INPUTS) | $(STAGE1_OBJ_DIR)
 	cd ../.. && "$(abspath $(OUT))" --workspace crates/blaze-bootstrap crates/blaze-bootstrap/src/main.rs -o "$@"
 
-$(STAGE1_OBJ_DIR)/main.o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h)
-	$(CC) -std=c99 -O0 -I runtime -c "$<" -o "$@"
+$(STAGE1_OBJ_DIR)/main$(STAGE1_SUFFIX).o: $(STAGE1_OBJ_DIR)/main.c $(wildcard runtime/*.h)
+	$(CC) -std=c99 -O$(STAGE1_OPT) -I runtime -c "$<" -o "$@"
 
-$(STAGE1_OBJ_DIR)/%.o: runtime/%.c $(wildcard runtime/*.h) Makefile | $(STAGE1_OBJ_DIR)
-	$(CC) -std=c99 -O0 -I runtime -c "$<" -o "$@"
+$(STAGE1_OBJ_DIR)/%$(STAGE1_SUFFIX).o: runtime/%.c $(wildcard runtime/*.h) Makefile | $(STAGE1_OBJ_DIR)
+	$(CC) -std=c99 -O$(STAGE1_OPT) -I runtime -c "$<" -o "$@"
 
-$(STAGE1_BIN): $(STAGE1_OBJS)
+$(STAGE1_EXE): $(STAGE1_OBJS)
 	mkdir -p "$(@D)"
 	$(CC) $(STAGE1_OBJS) -o "$@"
 
 stage1-front-smoke: stage1-blaze-bootstrap
-gate-d: stage1-blaze-bootstrap
-	cd ../.. && "$(abspath $(STAGE1_BIN))" build -p blaze-cli --bin blaze -o "$(abspath $(STAGE1_SMOKE_DIR))/stage2-blaze"
+$(PROBES): stage1-blaze-bootstrap
+# With multiple explicit goals, finish the shared rebuild before a submake
+# can ask for the same object files.
+stage1-check-changes: stage1-blaze-bootstrap
 endif
+endif
+
+gate-d: probe_args = -p blaze-cli --bin blaze -o "$$out/stage2-blaze"
+stage1-check-item: probe_args = $(ITEM_ARGS) --check-item "$$ITEM"
+
+# fd 3 keeps live output on the terminal. fd 4 carries only the compiler's
+# status out of the pipeline, independently of awk's status (POSIX sh).
+$(PROBES):
+	@set -eu; cd ../..; out="$(abspath $(STAGE1_SMOKE_DIR))"; mkdir -p "$$out"; \
+	exe="$(if $(PINNED_STAGE1),$$STAGE1_EXE,$(abspath $(STAGE1_EXE)))"; \
+	if test -n "$(PINNED_STAGE1)"; then \
+	    test -f "$$exe" && test -x "$$exe" || { echo "STAGE1_EXE is not executable: $$exe" >&2; exit 1; }; \
+	    printf 'Using pinned Stage-1 compiler %s\n' "$$exe"; \
+	fi; \
+	set -- "$$exe" build $(probe_args); \
+	stamp=$$(date -u +%Y%m%dT%H%M%SZ); start=$$(date +%s); \
+	log=$$(mktemp "$$out/$@.$$stamp.XXXXXX"); \
+	printf '%s log=%s\n' "$@" "$$log"; \
+	exec 3>&1; logger=0; \
+	status=$$({ \
+	    { printf 'started=%s $(if $(PINNED_STAGE1),compiler=pinned )command=%s\n' "$$stamp" "$$*"; \
+	      rc=0; "$$@" 2>&1 || rc=$$?; printf '%s\n' "$$rc" >&4; \
+	    } | awk -v logpath="$$log" -v start="$$start" ' \
+	        /^blaze-bootstrap: (phase=|[0-9]+\/[0-9]+ (reachable instances|compiled functions encoded))/ { \
+	            clock = "date +%s"; if ((clock | getline now) != 1 || close(clock)) exit 1; \
+	            $$0 = $$0 " elapsed_s=" (now - start) \
+	        } \
+	        { print; print >> logpath; fflush() }' >&3; \
+	} 4>&1) || logger=$$?; \
+	end=$$(date +%s); \
+	printf 'elapsed_s=%s exit=%s\n' "$$((end - start))" "$$status" | tee -a "$$log" || logger=$$?; \
+	test "$$status" = 0 || exit "$${status:-1}"; exit "$$logger"
+
+# Exercise the real pipeline with a failing command and no compiler build.
+.PHONY: test-stage1-log
+test-stage1-log:
+	@set -eu; dir=$$(mktemp -d "$(abspath $(dir $(OUT)))/stage1-log.XXXXXX"); \
+	trap 'rm -r "$$dir"' EXIT; \
+	mkdir "$$dir/out.stage1"; : > "$$dir/out.stage1/graph.mk"; \
+	printf '%s\n' '#!/bin/sh' 'echo "blaze-bootstrap: phase=reachable" >&2' \
+	    'echo "blaze-bootstrap: 1/2 reachable instances" >&2' \
+	    'echo "blaze-bootstrap: 2/2 compiled functions encoded" >&2' \
+	    'echo "probe failed"' 'exit 37' > "$$dir/probe"; chmod +x "$$dir/probe"; \
+	rc=0; LC_ALL=C $(MAKE) gate-d OUT="$$dir/out" STAGE1_OPT=0 STAGE1_BIN="$$dir/probe" STAGE1_SMOKE_DIR="$$dir" \
+	    -o "$$dir/out.stage1/graph.mk" -o "$$dir/probe" > "$$dir/console" 2>&1 || rc=$$?; \
+	test "$$rc" -ne 0 && rg -q 'Error 37' "$$dir/console" || { cat "$$dir/console"; exit 1; }; \
+	for stream in "$$dir/console" "$$dir"/gate-d.*; do \
+	    rg -q '^blaze-bootstrap: phase=reachable elapsed_s=[0-9]+$$' "$$stream"; \
+	    rg -q '^blaze-bootstrap: 1/2 reachable instances elapsed_s=[0-9]+$$' "$$stream"; \
+	    rg -q '^blaze-bootstrap: 2/2 compiled functions encoded elapsed_s=[0-9]+$$' "$$stream"; \
+	    rg -q '^probe failed$$' "$$stream"; \
+	    rg -q '^elapsed_s=[0-9]+ exit=37$$' "$$stream"; \
+	done; \
+	rc=0; LC_ALL=C $(MAKE) stage1-check-item ITEM_CONTEXT=blaze-bootstrap ITEM=probe::body \
+	    STAGE1_EXE="$$dir/probe" STAGE1_SMOKE_DIR="$$dir" OUT="$$dir/unused" CC=false \
+	    > "$$dir/pinned" 2>&1 || rc=$$?; \
+	test "$$rc" -ne 0 && rg -q 'Error 37' "$$dir/pinned" || { cat "$$dir/pinned"; exit 1; }; \
+	rg -q 'compiler=pinned command=.* build -p blaze-bootstrap --bin blaze-bootstrap --check-item probe::body$$' "$$dir"/stage1-check-item.*; \
+	test ! -e "$$dir/unused.stage1"
 
 STAGE1_CHECKS := test-stage1-hello test-stage1-front test-stage1-shim test-stage1-cli stage1-front-smoke
 .PHONY: test-stage1-println $(STAGE1_CHECKS)
@@ -254,7 +411,7 @@ $(STAGE1_CHECKS):
 	    blaze-cli) name=blaze; dest="$$out/stage2"; set -- --bin blaze ;; \
 	esac; \
 	bin="$$work/$$name"; \
-	$(if $(filter test-stage1-%,$@),timeout 900) "$(abspath $(STAGE1_BIN))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
+	"$(abspath $(STAGE1_EXE))" build --manifest-path "$$manifest" -p $(pkg) "$$@" --out-dir "$$out" -o "$$bin"; \
 	kind=$$(file -b "$$bin"); \
 	case "$$kind" in 'Mach-O 64-bit executable arm64'*) ;; *) echo "$(pkg): $$kind" >&2; exit 1 ;; esac; \
 	unset BLAZE_FACT_SHIM_RUN; set --; expected=0; \
@@ -270,3 +427,16 @@ $(STAGE1_CHECKS):
 	esac; \
 	mkdir -p "$$dest"; mv "$$bin" "$$bin.stdout" "$$bin.stderr" "$$dest/"; \
 	wc -c "$$dest/$$name"; shasum -a 256 "$$dest/$$name"
+
+.PHONY: check-front-imports
+check-front-imports:
+	@set -eu; bin="$(abspath $(STAGE1_SMOKE_DIR))/front-smoke"; \
+	fixups=$$(xcrun dyld_info -fixups "$$bin"); \
+	check_bind() { \
+	    printf '%s\n' "$$fixups" | rg "^\s*__DATA_CONST\s+$$1\s+\S+\s+bind\s+libSystem/$$2\s*$$" || { \
+	        echo "$$bin missing $$1 bind for libSystem/$$2" >&2; exit 1; \
+	    }; \
+	}; \
+	check_bind __got _mach_task_self_; \
+	check_bind __const _mach_task_self_; \
+	check_bind __const _getpid

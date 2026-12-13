@@ -183,6 +183,7 @@ dependencies = [
  "blaze-code",
  "blaze-consteval",
  "blaze-emit",
+ "blaze-expand",
  "blaze-export",
  "blaze-hash",
  "blaze-hex",
@@ -201,6 +202,7 @@ dependencies = [
  "blaze-unit-graph",
  "blaze-zir",
  "edition",
+ "parser",
 ]
 
 [[package]]

@@ -5522,11 +5522,9 @@ fn expand_one_par<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| {
-        let last = at + expansion.tokens.dollar_crate_len(at).unwrap_or(1) - 1;
-        expansion.text_mark_of(last, own_key.0)
-    };
-    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &slab.0.file.origin_map, input_index, &mark_of, alloc);
+    let origin_column = crate::expansion_origins::column_of(
+        call, &placed, &roots, &slab.0.file.origin_map, input_index, (&expansion.tokens, own_key.0), alloc,
+    );
     drop(slab);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
@@ -7481,11 +7479,9 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
-    let mark_of = |at: usize| {
-        let last = at + expansion.tokens.dollar_crate_len(at).unwrap_or(1) - 1;
-        expansion.text_mark_of(last, own_key.0)
-    };
-    let origin_column = crate::expansion_origins::column_of(call, &placed, &roots, &slab.0.file.origin_map, input_index, &mark_of, alloc);
+    let origin_column = crate::expansion_origins::column_of(
+        call, &placed, &roots, &slab.0.file.origin_map, input_index, (&expansion.tokens, own_key.0), alloc,
+    );
     drop(slab);
     let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
         &'a str,

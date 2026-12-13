@@ -220,6 +220,23 @@ pub fn check<'a, W: World, C: TypeCtx>(
     check_with(body, world, ty, hints, Plant::None, alloc)
 }
 
+/// Like [`check`], with anonymous constants awaiting resolution of their callee.
+/// For an inference slot in a const position, pass the body's type-list index
+/// and the declared type in the world's const parameter table. Returning a key
+/// suspends this check until the caller replaces the slot with its typed value.
+pub fn check_with_const_args<'a, W: World, C: TypeCtx>(
+    body: &BodyView<'_>,
+    world: &W,
+    ty: &mut C,
+    hints: &Needs<'_>,
+    deferred: &dyn Fn(u32, PTy) -> Option<ItemKey>,
+    alloc: Alloc<'a>,
+) -> Result<Outcome<'a>, CheckError> {
+    let mut reads = Reads::new_in(world, alloc);
+    reads.deferred_const = Some(deferred);
+    run(body, reads, ty, hints, Plant::None, stalled::Interior::Gap, alloc).map(|(o, _)| o)
+}
+
 /// `check` with a planted bug for the read-list control; `Plant::None` outside tests.
 pub(crate) fn check_with<'a, W: World, C: TypeCtx>(
     body: &BodyView<'_>,

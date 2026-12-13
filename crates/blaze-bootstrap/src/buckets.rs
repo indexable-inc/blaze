@@ -2,22 +2,19 @@
 //! Stage-1 `blaze-bootstrap`.
 //!
 //! Files every trait impl under `(trait, Shape)` plus blanket/any-int/any-float buckets and every
-//! inherent impl member under `(Shape, Name)`, using `blaze-impls` (`SelfShape`, `trait_mark`)
-//! for canonical shape classification and deterministic sorting.
+//! inherent impl member under `(Shape, Name)`. Trait fingerprints use `blaze_impls::trait_mark`.
 
 use blaze_build::vtable::{MethodDispatch, ObjectMethod, ObjectSuper, ObjectTrait};
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::{ContentId, Hasher};
 use blaze_id::ItemKey as ScopeItemKey;
-use blaze_impls::{
-    FloatWidth, IntWidth, Mutability, SelfShape, Shape as SurfaceShape, UintWidth, trait_mark,
-};
+use blaze_impls::trait_mark;
 use blaze_own::{AVec, Alloc};
 use blaze_typeck::dyn_compat::{MemberFacts, MemberShape, MemberVerdict, Receiver, member_verdict};
 use blaze_typeck::{
-    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, FloatTy,
-    ImplHeader, ImplPolarity, IntTy, ItemKey, LangItem, Mutbl, Name, PClause, PNode, PTy, PTys,
-    PortableTys, Shape, TraitDef, TraitDefaults, TraitFlags, TraitMembers, UintTy,
+    ArgsAfterSelf, AssocGenerics, AssocItem, AssocKind, AssocParent, AssocTyDef, ImplHeader,
+    ImplPolarity, ItemKey, LangItem, Name, PClause, PNode, PTy, PTys, PortableTys, Shape, TraitDef,
+    TraitDefaults, TraitFlags, TraitMembers,
 };
 
 /// Lowered trait definition owned by `ImplBuckets`.
@@ -411,74 +408,6 @@ pub fn shape_of_pty(tys: PTys<'_>, ty: PTy) -> Shape {
         | PNode::ExProj { .. }
         | PNode::ExAuto(_) => Shape::Param,
     }
-}
-
-/// Maps a `blaze_typeck::Shape` to its portable `blaze_impls::SelfShape` bytes (for record-format
-/// bucket compatibility with `blaze-impls`).
-pub fn surface_self_shape(
-    shape: Shape,
-    scope_key_of: impl Fn(ItemKey) -> Option<ScopeItemKey>,
-) -> SelfShape {
-    let surface = match shape {
-        Shape::Bool => SurfaceShape::Bool,
-        Shape::Char => SurfaceShape::Char,
-        Shape::Int(i) => match i {
-            IntTy::Isize => SurfaceShape::Int(IntWidth::Isize),
-            IntTy::I8 => SurfaceShape::Int(IntWidth::I8),
-            IntTy::I16 => SurfaceShape::Int(IntWidth::I16),
-            IntTy::I32 => SurfaceShape::Int(IntWidth::I32),
-            IntTy::I64 => SurfaceShape::Int(IntWidth::I64),
-            IntTy::I128 => SurfaceShape::Int(IntWidth::I128),
-            IntTy::Bits(_) => SurfaceShape::Blanket,
-        },
-        Shape::Uint(u) => match u {
-            UintTy::Usize => SurfaceShape::Uint(UintWidth::Usize),
-            UintTy::U8 => SurfaceShape::Uint(UintWidth::U8),
-            UintTy::U16 => SurfaceShape::Uint(UintWidth::U16),
-            UintTy::U32 => SurfaceShape::Uint(UintWidth::U32),
-            UintTy::U64 => SurfaceShape::Uint(UintWidth::U64),
-            UintTy::U128 => SurfaceShape::Uint(UintWidth::U128),
-            UintTy::Bits(_) => SurfaceShape::Blanket,
-        },
-        Shape::Float(f) => match f {
-            FloatTy::F16 => SurfaceShape::Float(FloatWidth::F16),
-            FloatTy::F32 => SurfaceShape::Float(FloatWidth::F32),
-            FloatTy::F64 => SurfaceShape::Float(FloatWidth::F64),
-            FloatTy::F128 => SurfaceShape::Float(FloatWidth::F128),
-        },
-        Shape::Str => SurfaceShape::Str,
-        Shape::Never => SurfaceShape::Never,
-        Shape::Tuple(n) => SurfaceShape::Tuple(n),
-        Shape::Ref(m) => SurfaceShape::Ref(match m {
-            Mutbl::Not => Mutability::Not,
-            Mutbl::Mut => Mutability::Mut,
-        }),
-        Shape::Ptr(m) => SurfaceShape::Ptr(match m {
-            Mutbl::Not => Mutability::Not,
-            Mutbl::Mut => Mutability::Mut,
-        }),
-        Shape::Array => SurfaceShape::Array,
-        Shape::Slice => SurfaceShape::Slice,
-        Shape::Pat => SurfaceShape::Pat,
-        Shape::FnPtr(n) => SurfaceShape::FnPtr(n),
-        Shape::Closure | Shape::FnDef(_) => SurfaceShape::Closure,
-        Shape::Adt(k) | Shape::Foreign(k) | Shape::Opaque(k) => match scope_key_of(k) {
-            Some(sk) => SurfaceShape::Def(sk),
-            None => SurfaceShape::Blanket,
-        },
-        Shape::Dynamic(Some(k)) => match scope_key_of(k) {
-            Some(sk) => SurfaceShape::Def(sk),
-            None => SurfaceShape::DynMarker,
-        },
-        Shape::Dynamic(None) => SurfaceShape::DynMarker,
-        Shape::Param
-        | Shape::OutRef
-        | Shape::Record(_, _)
-        | Shape::Union(_)
-        | Shape::AnyInt
-        | Shape::AnyFloat => SurfaceShape::Blanket,
-    };
-    SelfShape::new(surface).unwrap_or(SelfShape::BLANKET)
 }
 
 fn push_bucket<'a, K, V>(
