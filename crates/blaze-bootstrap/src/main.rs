@@ -8,6 +8,8 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+mod output;
+
 use core::cell::Cell;
 use core::fmt;
 use std::collections::BTreeMap;
@@ -371,13 +373,12 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena) -> Result<(), Boots
             ))
         })?;
     }
-    fs::write(&out_path, linked.bytes.as_slice()).map_err(|err| {
+    output::write_executable(&out_path, linked.bytes.as_slice()).map_err(|err| {
         BootstrapError::Io(fmt_msg(
             format_args!("write {}: {err}", out_path.display()),
             alloc,
         ))
     })?;
-    mark_executable(&out_path, alloc)?;
 
     write_out(&format!(
         "blaze-bootstrap: built `{bin_name}` -> {} ({} bytes, {} fns, {} crates [{} toolchain, {} workspace], target={})\n",
@@ -714,31 +715,6 @@ impl<'a> SourceTexts<'a> for OfflineTexts<'a> {
             }
         }
     }
-}
-
-#[cfg(unix)]
-fn mark_executable<'a>(path: &Path, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let mut perms = fs::metadata(path)
-        .map_err(|err| {
-            BootstrapError::Io(fmt_msg(
-                format_args!("metadata {}: {err}", path.display()),
-                alloc,
-            ))
-        })?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(path, perms).map_err(|err| {
-        BootstrapError::Io(fmt_msg(
-            format_args!("chmod 0755 {}: {err}", path.display()),
-            alloc,
-        ))
-    })
-}
-
-#[cfg(not(unix))]
-fn mark_executable<'a>(_path: &Path, _alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
-    Ok(())
 }
 
 fn write_out(text: &str) -> io::Result<()> {

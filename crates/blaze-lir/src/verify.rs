@@ -475,6 +475,10 @@ fn structure_tables(view: &View<'_>) -> Result {
         if rec.options & !options != 0 {
             return Err(row("asms", r, "an option of no known meaning"));
         }
+        // A naked tail jump would leave a compiler-generated frame on the caller's stack.
+        if rec.options & crate::func::AsmRec::NAKED != 0 && view.head.attrs & crate::func::FnAttrs::NAKED == 0 {
+            return Err(row("asms", r, "a `naked_asm!` block outside a naked function"));
+        }
         if core::str::from_utf8(view.asm_str(rec.clobbers_first, rec.clobbers_len)).is_err() {
             return Err(row("asms", r, "clobbers that are not UTF-8"));
         }

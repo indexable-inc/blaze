@@ -2538,6 +2538,7 @@ pub fn parse_fn_meta<'a>(
                 "rustc_do_not_const_check" => type_attrs.0 |= TypeAttrs::DO_NOT_CONST_CHECK,
                 "track_caller" => is_track_caller = true,
                 "cold" => fn_attrs.0 |= FnAttrs::COLD,
+                "naked" => fn_attrs.0 |= FnAttrs::NAKED,
                 "inline" => {
                     let inner = args_text.trim().trim_start_matches('(').trim_end_matches(')').trim();
                     let mode = match inner {

@@ -50,82 +50,72 @@ Optional:\n\
   --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 2 GiB)\n\
   -h, --help                  Show this usage text\n";
 
-/// One 16 KiB page-aligned backing block (`#[repr(C, align(16384))]`, zero `unsafe`).
-#[repr(C, align(16384))]
-#[derive(Clone, Copy)]
-pub struct PageBlock(pub [u8; PAGE_SIZE]);
-
-impl PageBlock {
-    const ZERO: Self = Self([0u8; PAGE_SIZE]);
-}
+const _: () = assert!(PAGE_SIZE.is_power_of_two());
 
 /// Verified canonical `BLPS` format-4 segment held in 16 KiB page-aligned memory blocks.
 pub struct PageAlignedSegment<A: Allocator> {
-    pages: OwnVec<PageBlock, A>,
-    len: usize,
+    storage: OwnVec<u8, A>,
+    prefix: usize,
 }
 
 impl<A: Allocator> PageAlignedSegment<A> {
     /// Copies canonical `BLPS` bytes into 16 KiB page-aligned blocks inside `alloc`.
     pub fn from_bytes_in(bytes: &[u8], alloc: A) -> Result<Self, AllocFailure> {
-        let page_count = bytes.len().div_ceil(PAGE_SIZE);
-        let mut pages = OwnVec::try_with_capacity_in(page_count, alloc)?;
-        for chunk in bytes.chunks(PAGE_SIZE) {
-            let mut block = PageBlock::ZERO;
-            block.0[..chunk.len()].copy_from_slice(chunk);
-            pages.try_push(block).map_err(|rej| rej.why)?;
+        if bytes.is_empty() {
+            return Ok(Self { storage: OwnVec::new_in(alloc), prefix: 0 });
         }
-        Ok(Self { pages, len: bytes.len() })
+        // Reserve the largest possible prefix up front so copying cannot move the
+        // allocation after we compute the first page boundary.
+        let capacity = bytes.len().checked_add(PAGE_SIZE - 1).ok_or(AllocFailure::CapacityOverflow {
+            what: "page-aligned BLPS segment", len: bytes.len(), additional: PAGE_SIZE - 1,
+        })?;
+        let mut storage = OwnVec::<u8, A>::try_with_capacity_in(capacity, alloc)?;
+        let prefix = storage.as_ptr().addr().wrapping_neg() & (PAGE_SIZE - 1);
+        storage.resize(prefix, 0);
+        storage.try_extend_from_slice(bytes)?;
+        Ok(Self { storage, prefix })
     }
 
     /// Exact canonical `BLPS` segment byte length.
     #[inline]
     pub fn len(&self) -> usize {
-        self.len
+        self.storage.len() - self.prefix
     }
 
     /// Returns `true` when the segment has zero bytes.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 
     /// Number of 16 KiB page blocks backing this segment.
     #[inline]
     pub fn page_count(&self) -> usize {
-        self.pages.len()
+        self.len().div_ceil(PAGE_SIZE)
     }
 
     /// Iterates over 16 KiB page-aligned `(file_offset, bytes)` slices whose concatenation is the
     /// exact canonical `BLPS` segment (`file_offset % PAGE_SIZE == 0`, `(bytes.as_ptr() as usize) % PAGE_SIZE == 0`).
     #[inline]
     pub fn chunks(&self) -> PageChunks<'_> {
-        PageChunks { pages: self.pages.as_slice(), page_index: 0, remaining: self.len }
+        PageChunks { pages: self.storage.as_slice()[self.prefix..].chunks(PAGE_SIZE), offset: 0 }
     }
 }
 
 /// Iterator over 16 KiB page-aligned slices of a [`PageAlignedSegment`].
 pub struct PageChunks<'a> {
-    pages: &'a [PageBlock],
-    page_index: usize,
-    remaining: usize,
+    pages: core::slice::Chunks<'a, u8>,
+    offset: u64,
 }
 
 impl<'a> Iterator for PageChunks<'a> {
     type Item = (u64, &'a [u8]);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-        let page = self.pages.get(self.page_index)?;
-        let take = self.remaining.min(PAGE_SIZE);
-        let offset = u64::try_from(self.page_index)
-            .ok()?
-            .checked_mul(u64::try_from(PAGE_SIZE).ok()?)?;
-        self.page_index = self.page_index.saturating_add(1);
-        self.remaining = self.remaining.saturating_sub(take);
-        Some((offset, &page.0[..take]))
+        let page = self.pages.next()?;
+        let offset = self.offset;
+        self.offset += page.len() as u64;
+        Some((offset, page))
     }
 }
 
@@ -1505,6 +1495,30 @@ mod tests {
                 .expect("pack_store_bundle");
         let sha256 = blaze_sha256::digest(bundle.as_slice());
         (seg1, seg2, bundle, summary, sha256)
+    }
+
+    #[test]
+    fn aligned_segment_preserves_empty_full_and_partial_pages() {
+        let alloc = SharedAlloc::global();
+        let mut input = OwnVec::with_capacity_in(2 * PAGE_SIZE + 1, alloc);
+        for i in 0..=2 * PAGE_SIZE {
+            input.push(u8::try_from(i % 251).expect("byte pattern"));
+        }
+        for len in [0, 1, PAGE_SIZE, 2 * PAGE_SIZE, 2 * PAGE_SIZE + 1] {
+            let bytes = &input.as_slice()[..len];
+            let segment = PageAlignedSegment::from_bytes_in(bytes, alloc).expect("aligned segment");
+            assert_eq!(segment.len(), len);
+            assert_eq!(segment.is_empty(), bytes.is_empty());
+            assert_eq!(segment.page_count(), bytes.chunks(PAGE_SIZE).len());
+            let mut chunks = segment.chunks();
+            for (i, expected) in bytes.chunks(PAGE_SIZE).enumerate() {
+                let (offset, chunk) = chunks.next().expect("missing page");
+                assert_eq!(offset, u64::try_from(i * PAGE_SIZE).expect("file offset"));
+                assert_eq!(chunk.as_ptr().addr() % PAGE_SIZE, 0);
+                assert_eq!(chunk, expected);
+            }
+            assert!(chunks.next().is_none());
+        }
     }
 
     #[test]

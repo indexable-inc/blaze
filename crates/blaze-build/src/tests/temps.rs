@@ -1,8 +1,63 @@
-//! Borrowed temporaries whose type needs drop (walk/temps.rs): dropped at the end of their
-//! temporary scope, in reverse order of creation; an extended one at its block's end, with a
-//! drop flag when made under a branch.
+//! Borrowed temporaries (walk/temps.rs) keep their storage until their temporary scope ends.
+//! Those needing drop are destroyed in reverse order, with a drop flag under a branch.
 
 use super::*;
+
+/// The shape of `holding_owning`'s buckets in blaze-typeck. Every array includes a parameter
+/// so none can be promoted. The LIR evaluator rejects a read after StorageDead even if the
+/// native stack allocator happens to leave the bytes intact.
+#[test]
+fn borrowed_array_survives_the_initializer_branch() {
+    let mut w = TestWorld::new();
+    w.func(MAIN.0, "main", &[I32], I32);
+    w.bounds_fn();
+    let mut b = BodyBuf::new();
+    let s = b.bind("s");
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.params.0.push(s);
+    }
+    // let buckets: &[i32] = match s {
+    //     0 => &[11, s],
+    //     _ => if s == 1 { &[22, s] } else { &[s] },
+    // };
+    // buckets[0]
+    let pair = |b: &mut BodyBuf, n| {
+        let first = b.int(n, None);
+        let second = b.local(s);
+        let array = b.array(&[first, second]);
+        b.e(Expr::Ref { mutbl: Mutbl::Not, operand: array })
+    };
+    let scrutinee = b.local(s);
+    let zero = b.pat_int(0);
+    let first = pair(&mut b, 11);
+    let wild = b.pat(Pat::Wild);
+    let value = b.local(s);
+    let cond = eq_int(&mut b, value, 1);
+    let second = pair(&mut b, 22);
+    let then = b.block(&[], Some(second));
+    let last = b.local(s);
+    let array = b.array(&[last]);
+    let third = b.e(Expr::Ref { mutbl: Mutbl::Not, operand: array });
+    let otherwise = b.block(&[], Some(third));
+    let branch = b.e(Expr::If { cond, then, else_: Some(otherwise) });
+    with alloc = blaze_own::testing::heap().alloc() {
+        b.arms.0.push(Arm { pat: zero, guard: None, body: first });
+        b.arms.0.push(Arm { pat: wild, guard: None, body: branch });
+    }
+    let init = b.e(Expr::Match { scrutinee, arms: List { start: 0, len: 2 } });
+    let elem = b.types.intern(I32).expect("element");
+    let slice = b.types.intern(PNode::Slice(elem)).expect("slice");
+    let ty = b.types.intern(PNode::Ref(Mutbl::Not, slice)).expect("slice reference");
+    let buckets = b.bind("buckets");
+    let base = b.local(buckets);
+    let index = b.int(0, None);
+    let read = b.index(base, index);
+    let root = b.block(&[Stmt::Let { pat: buckets, ty: Some(ty), init: Some(init), else_: None }], Some(read));
+    let built = build(&w, &b, root).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(one(&built, &[Val::Int(0)]), 11);
+    assert_eq!(one(&built, &[Val::Int(1)]), 22);
+    assert_eq!(one(&built, &[Val::Int(7)]), 7);
+}
 
 /// `peek(&G) -> i32` on the host: reads `x`.
 extern "C" fn host_peek(g: *const i32) -> i32 {

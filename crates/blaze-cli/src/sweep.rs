@@ -766,26 +766,27 @@ pub(crate) fn stat_checkout_entry(cx: &Cx, root: &Dir<ReadWrite>, path: &str) ->
     }
 }
 
+/// Only `Ok(None)` permits a disk read. Absence in a complete tree is authoritative.
+pub(crate) fn read_active_tree(root: &blaze_core::DirName, path: &str, into: &mut Bytes<'_>) -> Result<Option<usize>, Unread> {
+    use crate::source_tree::Lookup;
+    let Some(tree) = crate::source_tree::active_source_tree() else { return Ok(None) };
+    let error = |kind| Unread::Fs(bstd::fs::FsError {
+        op: bstd::fs::FsOp::Read,
+        path: root.clone(),
+        kind,
+    });
+    match tree.read_file(path, into).map_err(|why| error(FsKind::Stopped(why)))? {
+        Lookup::Hit(Some(n)) => Ok(Some(n)),
+        Lookup::Hit(None) => Err(error(FsKind::NotFound)),
+        Lookup::Miss => Ok(None),
+    }
+}
+
 /// Reads all bytes of a checkout-relative path or canonical above-checkout path
 /// (`"../../far/code.rs"`) into `into`.
 pub(crate) fn read_checkout_file(cx: &Cx, root: &Dir<ReadWrite>, path: &str, into: &mut Bytes<'_>) -> Result<usize, Unread> {
-    if let Some(tree) = crate::source_tree::active_source_tree() {
-        let read = tree.read_file(path, into).map_err(|why| Unread::Fs(bstd::fs::FsError {
-            op: bstd::fs::FsOp::Read,
-            path: root.name().clone(),
-            kind: FsKind::Stopped(why),
-        }))?;
-        match read {
-            crate::source_tree::Lookup::Hit(Some(n)) => return Ok(n),
-            crate::source_tree::Lookup::Hit(None) => {
-                return Err(Unread::Fs(bstd::fs::FsError {
-                    op: bstd::fs::FsOp::Read,
-                    path: root.name().clone(),
-                    kind: FsKind::NotFound,
-                }));
-            }
-            crate::source_tree::Lookup::Miss => {}
-        }
+    if let Some(n) = read_active_tree(root.name(), path, into)? {
+        return Ok(n);
     }
     let Some((up, tail)) = split_above(path) else {
         let file = Path::new(path)?;

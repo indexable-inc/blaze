@@ -567,8 +567,12 @@ pub(crate) fn preparse_world_outlines(
             scope.narrow_workers(workers, Class::Foreground);
             let helpers = par_workers.saturating_sub(1).min(work_slice.len().saturating_sub(1));
             let mut jobs = Vec::with_capacity_in(helpers, Global);
+            // A stolen checkout read must see the same virtual files as the caller.
+            let checkout = crate::source_tree::CheckoutBinding::capture();
             for _ in 0..helpers {
+                let worker_checkout = checkout.clone();
                 jobs.push(scope.may_overlap("names: wave-0 preparse outline", 1 << 20, move |worker_cx: &Cx| {
+                    let _checkout = worker_checkout.enter();
                     let mut scratch = Frame::new(Tag::Nameres).ok();
                     loop {
                         let idx = next_item_ref.fetch_add(1, Ordering::Relaxed);

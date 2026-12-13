@@ -70,6 +70,9 @@ cc -std=c99 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion \
 
 Run `make -j2 -C tools/mblaze test-host CC=clang OUT=/tmp/mblaze` against a built
 compiler to check native exit statuses, path operations, file reads and map lookups.
+The host fixture also calls the bootstrap executable writer on a hard link to its
+running image, checks for a fresh inode, and runs the replacement. Rebuild
+`mblaze` after editing its host prelude before running this check.
 Programs using the host prelude link `runtime/mblaze_std_shim.c`. The generated
 entry point forwards argv and unwraps `std::process::ExitCode` into the process status.
 
@@ -364,6 +367,10 @@ remain cached in `$OUT.stage1`. By default the probe runs the serial
 `/tmp/blaze-stage-out/stage1-blaze-bootstrap` and writes
 `/tmp/blaze-stage-out/stage2-blaze` on success. Use `test-stage1-cli` below
 to check the version banner under the real executable name.
+
+For Gate E runs with grants, use `make -C tools/mblaze -j2 gate-e-launcher`
+with the same `STAGE1_SMOKE_DIR` as Gate D. Stage-1 builds `blaze-launcher`
+beside `stage2-blaze`. This optional target leaves the Stage-2 CLI untouched.
 
 Stage-1 checks reachable bodies as it lowers them to AIR/LIR. For
 `Malformed(ArrayLength)`, inspect the reported declaration locations because

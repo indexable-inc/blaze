@@ -607,9 +607,7 @@ impl Driver {
         // Unbounded: the loop never waits to hand a request over; each is a peer's CONNECT,
         // bounded by the endpoint's own limits.
         let (incoming, requests) = chan::unbounded();
-        // Driver: the loop's thread is std's, and so is the name it takes.
-        std::thread::Builder::new()
-            .name(std::string::String::from("blaze-http h3"))
+        crate::driver_thread("blaze-http h3")
             .spawn(move || {
                 // No file effect is asked: the root is never read. Driver: blaze-core's native
                 // driver is made with a std path.

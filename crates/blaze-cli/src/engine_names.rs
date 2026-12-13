@@ -928,6 +928,7 @@ impl<'f> NamesStage<'f> {
             scope.narrow_workers(handles.workers.max(core::num::NonZeroU32::new(2).expect("two workers")), Class::Foreground);
             let width = handles.workers.get().min(scope.workers()) as usize;
             let mut running = Vec::with_capacity_in(tasks.len(), &own);
+            let checkout = crate::source_tree::CheckoutBinding::capture();
             // Store reads require the coordinator's exclusive handle. Queue each crate in
             // Graham/Hu Critical-Path + LPT priority order as soon as its last mapping is ready.
             let dispatch = (|| -> Result<(), CliError> {
@@ -1024,8 +1025,10 @@ impl<'f> NamesStage<'f> {
                         .filter(|&(_, out)| out != failed_out)
                         .map(|(k, _)| k);
                     let prev_snap = prev_scope_key.and_then(|_| phase_snap.as_ref().map(Share::share));
+                    let worker_checkout = checkout.clone();
                     running.push((i, scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx: &Cx| {
                         let _notice = notice;
+                        let _checkout = worker_checkout.enter();
                         let began = clock.now();
                         let shown = board.show(Stage::Names, label, 0, board.now(clock));
                         let result = work::unwinding(|| {
@@ -1990,8 +1993,10 @@ impl<'j, 'a: 'j> WaitingName<'j, 'a> {
         let output: &'j blaze_core::lock::Lock<Option<TimedName<'a>>> = frame.alloc(blaze_core::lock::Lock::new("engine.names.output", None));
         let notice = crate::engine_scripts::Notice { finished: done, waiter };
         let label = crate::engine_status::Label::of(job.crates[job.at].input.name);
+        let checkout = crate::source_tree::CheckoutBinding::capture();
         let handle = scope.may_overlap("crate scope", crate::names::SCOPE_FRAME, move |cx| {
             let _notice = notice;
+            let _checkout = checkout.enter();
             let start = crate::engine_times::ns(clock.now().since_start());
             let shown = board.show(Stage::Names, label, 0, board.now(clock));
             let failure = |why, words| WorkerAnswer {

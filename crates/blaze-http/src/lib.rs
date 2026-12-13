@@ -80,7 +80,8 @@
 //! The crate is `#![no_std]`; every core module (marked `#![blaze::sans_io]`) names core and
 //! blaze-own only. `std` is named, by path, in two kinds of module and nowhere else:
 //!
-//! - **The drivers**: [`driver`], [`mailbox`], [`proxy_env`] and `h3::driver`. They run on
+//! - **The drivers**: the shared thread builder here, [`driver`], [`mailbox`], [`proxy_env`]
+//!   and `h3::driver`. They run on
 //!   blaze-core's effects, whose payloads (`Effect`'s byte vectors, its threads and channels)
 //!   are std's until blaze-core's effects take a named allocator.
 //! - **The third-party boundary**: `tls` and [`roots`] (rustls: its `Arc`'d configs, its
@@ -124,3 +125,11 @@ pub use client::{
 pub use method::Method;
 pub use proxy::{Proxies, Proxy, ProxyError, ProxyKind, ProxyWhy, TunnelWhy, Var};
 pub use tls::{Tls, TlsError};
+
+/// Both drivers construct TLS state on their loop thread. On arm64 macOS, stage2's
+/// HTTP/1 client used 1.12 MiB + 774 KiB + 72 KiB in three nested frames alone.
+/// Reserve space for the caller and handshake scratch beyond the usual 2 MiB,
+/// once per driver regardless of how many requests it serves.
+fn driver_thread(name: &'static str) -> std::thread::Builder {
+    std::thread::Builder::new().name(std::string::String::from(name)).stack_size(8 << 20)
+}
