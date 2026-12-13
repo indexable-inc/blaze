@@ -4,7 +4,7 @@
 //! `-p blaze-cli`), [`expand_package_specs`] returns [`ExpandedPackages::Plain`] without reading
 //! `Cargo.toml` or `.git`. When any `-p` argument uses glob or query syntax (`blaze-*`,
 //! `deps(blaze-cli)`, `rdeps(changed()) - blaze-gui`), the workspace graph is loaded once via
-//! `bstd::fs::Dir` and git status is inspected via `blaze_build_script::git::answer` only when
+//! the virtual source tree or `bstd::fs::Dir` and git status is inspected via `blaze_build_script::git::answer` only when
 //! the selector includes `changed()`.
 
 use blaze_build_script::git::{self, FileKind, FileStat, GitFiles, LinkUnread, Question, Vcs};
@@ -17,6 +17,7 @@ use bstd::mem::{Bytes, Frame};
 use bstd::path::Path;
 
 use crate::CliError;
+use crate::source_tree::{Lookup, SourceTree};
 
 /// Maximum workspace member manifests scanned when building the package graph.
 pub(crate) const MAX_WORKSPACE_MEMBERS: usize = 512;
@@ -503,6 +504,7 @@ impl<'a> SelectorParser<'a> {
 fn expand_member_patterns(
     cx: &Cx,
     root: &Dir<ReadWrite>,
+    tree: Option<&SourceTree>,
     raw_members: &[AString<'static>],
     excludes: &[MemberPattern<'_>],
     alloc: Alloc<'static>,
@@ -512,13 +514,36 @@ fn expand_member_patterns(
     for raw in raw_members.iter() {
         let pattern = member_pattern(raw.as_str(), alloc)?;
         let explicit = !pattern.parts.iter().any(Pattern::has_metachars);
-        for dir in pattern.expand(cx, root, alloc)? {
+        for dir in pattern.expand(cx, root, tree, alloc)? {
             if explicit || !is_excluded(dir.as_str()) {
                 add_member_dir(&mut member_dirs, dir, explicit)?;
             }
         }
     }
     Ok(member_dirs)
+}
+
+/// PACK files are already in memory. Check their length before copying into the task frame.
+fn virtual_manifest<'a>(
+    tree: &SourceTree, path: &str, buf: &'a mut Bytes<'_>,
+) -> Result<Option<&'a str>, CliError> {
+    let unreadable = || CliError::UsageText(crate::format_usage_text(&format_args!(
+        "package selector: no readable workspace manifest at {path}"
+    )));
+    match tree.stat(path) {
+        Lookup::Hit(None) => return Ok(None),
+        Lookup::Hit(Some(meta)) if !meta.dir && meta.len <= MAX_MANIFEST_BYTES as u64 => {}
+        _ => return Err(unreadable()),
+    }
+    let Lookup::Hit(Some(len)) = tree.read_file(path, buf).map_err(|why| {
+        CliError::UsageText(crate::format_usage_text(&format_args!("package selector: reading {path}: {why}")))
+    })? else {
+        return Err(unreadable());
+    };
+    if len > MAX_MANIFEST_BYTES {
+        return Err(unreadable());
+    }
+    core::str::from_utf8(buf.as_slice()).map(Some).map_err(|_| unreadable())
 }
 
 /// Loads the workspace package graph from `Cargo.toml` and all member manifests under `root`.
@@ -528,14 +553,20 @@ fn load_workspace_graph(
     read_buf: &mut Bytes<'_>,
     alloc: Alloc<'static>,
 ) -> Result<WorkspaceGraph, CliError> {
-    let root_manifest = bstd::path!("Cargo.toml");
-    read_buf.clear();
-    root.read_range_confined(cx, &root_manifest, 0, MAX_MANIFEST_BYTES + 1, read_buf)?;
-    if read_buf.as_slice().len() > MAX_MANIFEST_BYTES {
-        return Err(CliError::Usage("package selector: root Cargo.toml exceeds the manifest size limit"));
-    }
-    let root_toml = core::str::from_utf8(read_buf.as_slice())
-        .map_err(|_| CliError::Usage("package selector: root Cargo.toml must contain valid UTF-8"))?;
+    let virtual_tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
+    let tree = virtual_tree.as_deref();
+    let root_toml = if let Some(tree) = tree {
+        virtual_manifest(tree, "Cargo.toml", read_buf)?
+            .ok_or(CliError::Usage("package selector: missing root Cargo.toml"))?
+    } else {
+        read_buf.clear();
+        root.read_range_confined(cx, &bstd::path!("Cargo.toml"), 0, MAX_MANIFEST_BYTES + 1, read_buf)?;
+        if read_buf.as_slice().len() > MAX_MANIFEST_BYTES {
+            return Err(CliError::Usage("package selector: root Cargo.toml exceeds the manifest size limit"));
+        }
+        core::str::from_utf8(read_buf.as_slice())
+            .map_err(|_| CliError::Usage("package selector: root Cargo.toml must contain valid UTF-8"))?
+    };
 
     let mut graph = WorkspaceGraph { packages: OwnVec::new_in(alloc) };
     let (has_workspace, raw_members, raw_excludes, inherited_paths) =
@@ -558,9 +589,9 @@ fn load_workspace_graph(
         }
         let is_excluded = |dir: &str| excludes.iter().any(|pattern| pattern.excludes(dir));
         let mut member_dirs =
-            expand_member_patterns(cx, root, raw_members.as_slice(), excludes.as_slice(), alloc)?;
+            expand_member_patterns(cx, root, tree, raw_members.as_slice(), excludes.as_slice(), alloc)?;
 
-        let mut loader = crate::source_io::WorkspaceSourceLoader::open(cx, root);
+        let mut loader = None;
         let mut total_manifest_bytes = 0usize;
         let max_total = MAX_MANIFEST_BYTES * MAX_WORKSPACE_MEMBERS;
         let mut scanned_dirs = 0;
@@ -588,33 +619,38 @@ fn load_workspace_graph(
             path_refs.extend(manifest_paths.iter().map(OwnString::as_str));
             let mut read = OwnVec::from_elem_in(false, pending.len(), alloc);
             let mut invalid = None;
-            loader.read_batch_utf8_lenient(
-                cx,
-                path_refs.as_slice(),
-                MAX_MANIFEST_BYTES,
-                max_total,
-                &mut total_manifest_bytes,
-                read_buf,
-                Ignore::ManifestScanIo,
-                |idx, toml| {
-                    read[idx] = true;
-                    if invalid.is_none() {
-                        let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
-                            graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths, alloc)
-                        });
-                        let new_err = match parsed {
-                            Ok(Ok(())) => None,
-                            Ok(Err(err)) => Some(err),
-                            Err(error) => Some(invalid_manifest(path_refs[idx], toml, &error)),
-                        };
-                        if let Some(err) = new_err
-                            && let Some(prev) = blaze_own::replace_linear(&mut invalid, Some(err))
-                        {
-                            bstd::error::ignored(prev, Ignore::ManifestScanIo);
-                        }
+            let mut on_file = |idx: usize, toml: &str| {
+                read[idx] = true;
+                if invalid.is_none() {
+                    let parsed = Document::with_parsed(toml, Limits::CARGO, alloc, |doc| {
+                        graph.add_package(pending[idx].dir.as_str(), doc.root(), &inherited_paths, alloc)
+                    });
+                    let new_err = match parsed {
+                        Ok(Ok(())) => None,
+                        Ok(Err(err)) => Some(err),
+                        Err(error) => Some(invalid_manifest(path_refs[idx], toml, &error)),
+                    };
+                    if let Some(err) = new_err
+                        && let Some(prev) = blaze_own::replace_linear(&mut invalid, Some(err))
+                    {
+                        bstd::error::ignored(prev, Ignore::ManifestScanIo);
                     }
-                },
-            );
+                }
+            };
+            if let Some(tree) = tree {
+                // At most MAX_WORKSPACE_MEMBERS distinct paths, each bounded above.
+                for (idx, path) in path_refs.iter().enumerate() {
+                    if let Some(toml) = virtual_manifest(tree, path, read_buf)? {
+                        on_file(idx, toml);
+                    }
+                }
+            } else {
+                let loader = loader.get_or_insert_with(|| crate::source_io::WorkspaceSourceLoader::open(cx, root));
+                loader.read_batch_utf8_lenient(
+                    cx, path_refs.as_slice(), MAX_MANIFEST_BYTES, max_total,
+                    &mut total_manifest_bytes, read_buf, Ignore::ManifestScanIo, on_file,
+                );
+            }
             if let Some(error) = invalid {
                 return Err(error);
             }
@@ -626,7 +662,7 @@ fn load_workspace_graph(
                     continue;
                 }
                 if !member.required
-                    && root.look(cx, &Path::new(path_refs[idx])?)?.look.kind == EntryKind::Gone
+                    && (tree.is_some() || root.look(cx, &Path::new(path_refs[idx])?)?.look.kind == EntryKind::Gone)
                 {
                     member.missing_manifest = true;
                     continue;
@@ -709,6 +745,7 @@ impl MemberPattern<'_> {
         &self,
         cx: &Cx,
         root: &Dir<ReadWrite>,
+        tree: Option<&SourceTree>,
         alloc: Alloc<'static>,
     ) -> Result<AVec<'static, AString<'static>>, CliError> {
         let mut dirs = OwnVec::new_in(alloc);
@@ -720,6 +757,26 @@ impl MemberPattern<'_> {
                     next.push(join_dir(dir, part.as_str()));
                     continue;
                 }
+                let mut add_dir = |name: &str| -> Result<(), CliError> {
+                    if part.matches(name) {
+                        if next.len() >= MAX_WORKSPACE_MEMBERS {
+                            return Err(member_limit());
+                        }
+                        next.push(join_dir(dir.clone_in(alloc), name));
+                    }
+                    Ok(())
+                };
+                if let Some(tree) = tree {
+                    let Lookup::Hit(entries) = tree.list_dir(dir.as_str()) else {
+                        return Err(CliError::Usage("package selector: virtual workspace listing unavailable"));
+                    };
+                    for (name, is_dir) in entries.into_iter().flatten() {
+                        if is_dir {
+                            add_dir(&name)?;
+                        }
+                    }
+                    continue;
+                }
                 let entries = if dir.is_empty() {
                     root.own_entries(cx)?
                 } else {
@@ -729,11 +786,8 @@ impl MemberPattern<'_> {
                     entries
                 };
                 for i in 0..entries.len() {
-                    if entries.kind(i) == EntryKind::Dir && part.matches(entries.name(i)) {
-                        if next.len() >= MAX_WORKSPACE_MEMBERS {
-                            return Err(member_limit());
-                        }
-                        next.push(join_dir(dir.clone_in(alloc), entries.name(i)));
+                    if entries.kind(i) == EntryKind::Dir {
+                        add_dir(entries.name(i))?;
                     }
                 }
             }
@@ -1220,6 +1274,31 @@ blaze-core-pkg = { path = "../core" }
             };
             assert!(text.as_str().contains("use blaze query"));
         }
+    }
+
+    #[test]
+    fn remote_github_pack_package_queries_use_virtual_manifests_and_globs() {
+        let io = Io::simulated(SimWorld::new(13, Limits::USUAL));
+        let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("cx");
+        let root = io.need_fs().expect("fs").root();
+        let heap = blaze_own::testing::heap();
+        let tree = std::sync::Arc::new(crate::source_tree::SourceTree::new_virtual(heap));
+        for (path, bytes) in [
+            ("Cargo.toml", SAMPLE_ROOT_CARGO),
+            ("crates/core/Cargo.toml", SAMPLE_CORE_CARGO),
+            ("crates/cli/Cargo.toml", SAMPLE_CLI_CARGO),
+            ("crates/extra/README", b"no manifest".as_slice()),
+        ] {
+            tree.apply_workspace_edit(path, bytes, None).expect("virtual file");
+        }
+        let _guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(tree.clone()));
+        let query = || expand_package_specs(&cx, &root, &["deps(blaze-cli-pkg)"], cx.frame(), heap.alloc());
+        assert_eq!(query().expect("virtual deps"), ExpandedPackages::Query {
+            packages: &["blaze-core-pkg"], total_members: 2,
+        });
+        tree.apply_workspace_edit("crates/extra/Cargo.toml", &[0xff], None).expect("invalid UTF-8");
+        bstd::test::assert_err(query());
+        assert_eq!(tree.stats_snapshot().disk_fallbacks, 0);
     }
 
     #[test]

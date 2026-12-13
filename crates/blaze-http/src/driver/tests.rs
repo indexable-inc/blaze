@@ -1,7 +1,8 @@
 //! [`Loop`] under blaze-core's deterministic simulation: a scripted HTTP/1.1 server on the
 //! same [`Sim`] (its own tags, past the loop's), simulated TCP between them, a name from the
 //! simulation's table, completions delayed and shuffled by the seed, and with faults on, failed
-//! listens, connects, resolves, sends and receives. No socket, thread or real clock.
+//! listens, connects, resolves, sends and receives. The TLS stack test alone runs on a real
+//! driver thread with the system clock and entropy, still without opening a socket.
 //!
 //! Everything the tests keep is blaze-own's, in the test heap
 //! (`blaze_own::testing::heap().shared()`, the clients' allocator too). `std` is named by path
@@ -61,6 +62,29 @@ fn at() -> SocketAddr {
 fn client() -> Client<'static> {
     let tls = crate::roots::with_roots(crate::roots::empty_roots()).unwrap();
     Client::new(Config::new(ConfigOpts { tls, user_agent: "blaze-test", timeout: TIMEOUT, alloc: a() }))
+}
+
+/// Exercise TLS construction on the driver's stack, independent of the test harness's stack.
+#[test]
+fn https_client_hello_fits_driver_stack() {
+    crate::driver_thread("blaze-http h1")
+        .spawn(|| {
+            let mut client = client();
+            client.request(RequestId(1), Request::get("https://example.test/", a())).unwrap();
+            let Some(crate::Io::Connect { conn, port: 443, .. }) = client.next_io() else {
+                panic!("expected an HTTPS connection");
+            };
+            client.complete(crate::Completion::Connected { conn });
+            let Some(crate::Io::Send { conn: on, bytes }) = client.next_io() else {
+                panic!("expected a TLS ClientHello");
+            };
+            assert_eq!(on, conn);
+            assert_eq!(bytes.first(), Some(&0x16), "TLS handshake record");
+            assert_eq!(bytes.get(5), Some(&1), "ClientHello after the five-byte record header");
+        })
+        .expect("start the HTTP driver thread")
+        .join()
+        .expect("construct and send the ClientHello");
 }
 
 /// What `it` displays as, in the test heap: a reason is matched by its words whether the

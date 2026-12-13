@@ -17,6 +17,20 @@ macro_rules! make_sum {
 
 make_sum!(sum);
 
+// Like the JIT resolver, tail-transfer to the target with the caller's SP and
+// return address intact. A generated frame would survive the jump.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+extern "C" fn forward(_value: usize, _target: extern "C" fn(usize) -> usize) -> usize {
+    // SAFETY: x0 already holds the target's argument and x1 holds its address.
+    core::arch::naked_asm!("br x1")
+}
+
+#[cfg(target_arch = "aarch64")]
+extern "C" fn increment(value: usize) -> usize {
+    value + 1
+}
+
 macro_rules! run_add_two {
     () => {{
         use helper::add_two;
@@ -29,6 +43,58 @@ macro_rules! run_add_two {
 
 fn via_import() -> i32 {
     run_add_two!()
+}
+
+struct Bytes([u8; 4]);
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8; 4];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+const BYTES: Bytes = Bytes([7, 11, 13, 17]);
+
+#[inline(never)]
+fn promoted_bytes() -> &'static [u8] {
+    BYTES.as_slice()
+}
+
+enum Primitive {
+    Bool,
+    Uint(u8),
+    Bits(core::num::NonZeroU8),
+}
+
+// Like PNode, the type contains NonZero even though the table never uses that variant.
+const PRIMITIVES: [(&str, Primitive); 2] = [("bool", Primitive::Bool), ("u32", Primitive::Uint(32))];
+
+#[inline(never)]
+fn promoted_primitive(name: &str) -> &'static Primitive {
+    let Some((_, node)) = PRIMITIVES.iter().find(|(p, _)| *p == name) else {
+        panic!("unknown primitive");
+    };
+    node
+}
+
+#[inline(never)]
+fn first_pair(a: &[u64], b: &[u64]) -> (u64, u64) {
+    (a[0], b[0])
+}
+
+// The arrays depend on n so they cannot be promoted. Make the frame large
+// enough for stack-slot coloring to reuse a prematurely released temporary.
+#[inline(never)]
+fn check_branch_borrows(n: u64) {
+    let a: &[u64] = match n {
+        0 => &[n; 256],
+        _ => &[n],
+    };
+    assert_eq!(first_pair(a, &[n + 7; 256]), (n, n + 7));
+    let b: &[u64] = if n == 0 { &[n; 256] } else { &[n] };
+    assert_eq!(first_pair(b, &[n + 7; 256]), (n, n + 7));
 }
 
 fn check_float_constants() {
@@ -322,6 +388,13 @@ static GETPID: unsafe extern "C" fn() -> i32 = getpid;
 compile_error!("the Stage 1 smoke requires a Unix target");
 
 fn main() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: Stage 1 links readable text with aligned AArch64 instructions.
+        // Check the first instruction before risking an unbalanced stack.
+        assert_eq!(unsafe { (forward as *const u32).read() }, 0xd61f0020u32); // br x1
+        assert_eq!(forward(41, increment), 42);
+    }
     #[cfg(target_os = "macos")]
     {
         // SAFETY: libSystem initializes the task port before entering main.
@@ -390,6 +463,13 @@ fn main() {
     }
     assert!(sum() == x);
     assert!(via_import() == x);
+    // Reuse the returning frames before reading either promoted value.
+    let bytes = promoted_bytes();
+    let primitive = promoted_primitive("u32");
+    check_branch_borrows(0);
+    check_branch_borrows(1);
+    assert_eq!(bytes, &[7, 11, 13, 17]);
+    assert!(matches!(*primitive, Primitive::Uint(32)));
     check_float_constants();
     let walker = Walker(0u8, false);
     assert!(walker.walk_ty(40, false) == 40);

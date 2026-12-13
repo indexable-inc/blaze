@@ -27,6 +27,8 @@ use std::ffi::CString;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
+mod entry_thread;
+
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_launch::wire::RecordId;
 use blaze_launch::wire::run::Symbol as WireSymbol;
@@ -45,8 +47,7 @@ use super::{
     Act, Bind, EagerOpenGate, EntryExit, Event, Handed, HostTableAt, JIT_ENTRY_STACK_BYTES,
     MOST_SLOTS, Memory as _, NATIVE_WAIT_MS, NativeError, NativeExpect, NativeMemory, NativeStart,
     Plant, Ready, RecordSource, RunMode, RunModeError, Stop, TICK_MS, WhyText, boot_image_rt,
-    call_entry_with, current_thread_stack_bytes, ensure_jit_rlimit_stack, load_eager_native,
-    load_lazy_native, now, open_native_for_boot_image, personality, should_use_large_entry_thread,
+    call_entry_with, load_eager_native, load_lazy_native, now, open_native_for_boot_image, personality,
 };
 
 /// Result of an in-process JIT execution run.
@@ -450,8 +451,8 @@ fn build_guest_args(guest_args: &[&str]) -> Result<(c_int, *const *const c_char)
 ///
 /// - Maps `NativeMemory` and optional warm `BZEX01` boot image directly via `CodePatchBatch`.
 /// - Runs `control_in_process` over [`InProcessBridge`] + lock-free [`ShmPromoteRing`].
-/// - Executes guest `entry` on a thread with >= 32 MiB stack (`JIT_ENTRY_STACK_BYTES = 64 MiB`),
-///   flushes final call counts directly to `bridge`, stops `control_in_process`, and returns
+/// - Executes guest `entry` on a dedicated 64 MiB thread and joins it through TLS destruction
+///   before flushing final call counts to `bridge` and stopping `control_in_process`. Returns
 ///   `Ok(status)` (or `Err(RunModeError::Unwound)` on uncaught guest panic).
 #[expect(clippy::too_many_arguments, reason = "in-process JIT runtime entry edge: each argument one handle or boot parameter")]
 pub fn run_in_process<S, B, F, O, T>(
@@ -492,12 +493,6 @@ where
         }
     };
 
-    let _raised = ensure_jit_rlimit_stack();
-    let use_large_entry_thread = should_use_large_entry_thread(
-        &Handed::Unit,
-        current_thread_stack_bytes(),
-        false,
-    );
     crate::table::register_exit_quiesce();
 
     let eager_native = matches!(native, Some(NativeStart::Eager(_)));
@@ -581,39 +576,12 @@ where
             drop(host_table);
             drop(host_owner);
 
-            match exit {
-                EntryExit::Returned(status) => {
-                    shared_ref.flush_and_wait(Duration::from_millis(50));
-                    drop(adopted);
-                    Ok(EntryExit::Returned(status))
-                }
-                EntryExit::Unwound => {
-                    drop(adopted);
-                    Ok(EntryExit::Unwound)
-                }
-            }
+            drop(adopted);
+            Ok(exit)
         };
 
         let entry_args = SendEntry { handed, argv };
-        let outcome = if use_large_entry_thread {
-            thread::scope(|entry_scope| {
-                let entry_thread = thread::Builder::new()
-                    .name("blaze-jit-inproc-main".to_owned())
-                    .stack_size(JIT_ENTRY_STACK_BYTES)
-                    .spawn_scoped(entry_scope, move || run_entry(entry_args));
-                match entry_thread {
-                    Ok(handle) => match handle.join() {
-                        Ok(res) => res,
-                        Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (panicked)" }),
-                    },
-                    Err(_) => Err(RunModeError::Thread { what: "in-process jit entry (64 MiB stack)" }),
-                }
-            })
-        } else {
-            run_entry(entry_args)
-        };
-
-        shared.stop();
+        let outcome = run_entry_and_stop(&shared, move || run_entry(entry_args));
         if control.join().is_err() {
             return Err(RunModeError::Thread {
                 what: "in-process control (panicked while stopping)",
@@ -624,6 +592,23 @@ where
             EntryExit::Unwound => Err(RunModeError::Unwound),
         }
     })
+}
+
+/// Even on a large caller stack, a guest TLS destructor can make a first call after
+/// entry returns. Explicitly join the OS thread (including TLS cleanup) while control
+/// still serves stubs. Stop it on every outcome, including failure to spawn.
+fn run_entry_and_stop(
+    shared: &Shared,
+    entry: impl FnOnce() -> Result<EntryExit, RunModeError> + Send,
+) -> Result<EntryExit, RunModeError> {
+    let outcome = entry_thread::run(JIT_ENTRY_STACK_BYTES, entry)
+        .map_err(|what| RunModeError::Thread { what })
+        .flatten();
+    if matches!(outcome, Ok(EntryExit::Returned(_))) {
+        shared.flush_and_wait(Duration::from_millis(50));
+    }
+    shared.stop();
+    outcome
 }
 
 struct ReadyGuard<'a> {
@@ -966,6 +951,70 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
 mod tests {
     use super::*;
     use crate::shm_jit_ring::PromoteKind;
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn in_process_serves_tls_first_call_before_stop() {
+        use blaze_core::wait::{Clock, Deadline, Monotonic};
+        use core::cell::OnceCell;
+        use core::num::NonZeroU32;
+
+        const BOUND: Duration = Duration::from_secs(2);
+        struct FirstCall {
+            shared: Arc<Shared>,
+            bound: Arc<AtomicBool>,
+        }
+        impl Drop for FirstCall {
+            fn drop(&mut self) {
+                let shared = &self.shared;
+                let clock = Monotonic::new();
+                let row = shared.waiters.claim(64, 0).expect("one free row");
+                shared.ring();
+                if shared.waiters.wait(row, Deadline::after(clock.now(), BOUND), &clock) == Ok(Answer::Bound) {
+                    shared.waiters.release(row);
+                    self.bound.store(true, Ordering::Release);
+                }
+            }
+        }
+        std::thread_local! {
+            static LAST_CALL: OnceCell<FirstCall> = const { OnceCell::new() };
+        }
+
+        crate::stub_wait::tests::direct();
+        let heap = blaze_own::testing::heap();
+        for exit in [EntryExit::Returned(7), EntryExit::Unwound] {
+            let waiters = crate::stub_wait::Waiters::reserve(NonZeroU32::new(2).expect("two rows")).expect("reserve");
+            let shared = Arc::new(Shared::new(0, 0, 0, 0, 0..0, waiters, heap.shared()));
+            let bound = Arc::new(AtomicBool::new(false));
+            thread::scope(|scope| {
+                let control = scope.spawn(|| {
+                    let Some(Queued::Need { slot: Slot(64), row, .. }) = shared.wait_timeout(BOUND) else {
+                        panic!("expected a TLS first call before shutdown");
+                    };
+                    assert!(!shared.is_stopping());
+                    shared.waiters.answer(row, Answer::Bound);
+                    if matches!(exit, EntryExit::Returned(_)) {
+                        assert!(matches!(shared.wait_timeout(BOUND), Some(Queued::Flush)));
+                        shared.mark_flushed();
+                    }
+                    assert!(matches!(shared.wait_timeout(BOUND), Some(Queued::Stop)));
+                });
+                // Match the CLI runner, whose stack was large enough to skip the old spawn.
+                let caller = thread::Builder::new()
+                    .stack_size(JIT_ENTRY_STACK_BYTES)
+                    .spawn_scoped(scope, || run_entry_and_stop(&shared, || {
+                        let call = FirstCall { shared: Arc::clone(&shared), bound: Arc::clone(&bound) };
+                        LAST_CALL.with(|cell| assert!(cell.set(call).is_ok()));
+                        Ok(exit)
+                    }))
+                    .expect("large caller");
+                let outcome = caller.join().expect("caller");
+                control.join().expect("control served the destructor");
+                assert!(bound.load(Ordering::Acquire), "destructor received its code");
+                assert_eq!(outcome.expect("entry"), exit);
+            });
+        }
+    }
 
     #[test]
     fn in_process_bridge_delivers_promote_ring_requests_with_zero_sockets() {

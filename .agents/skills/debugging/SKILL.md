@@ -247,6 +247,64 @@ Before trusting a measurement: the exit status is the command's own, not a pipe'
 the binary is the one you built; the tree is named (`measure-the-exact-tree`); a status of 3 or
 4 is an incomplete check, never a check's time.
 
+## Stage-1 consteval rejects a data record
+
+`a record that breaks blaze-build's data form` in `blaze-consteval/src/machine.rs` hides
+the specific `DataError`. Check `DataRead::check` in `crates/blaze-build/src/data.rs` for
+missing allocations, excess alignment, invalid relocation offsets or invalid local targets.
+For a single allocation without relocations, compare log₂ alignment with `MOST_ALIGN` (12).
+The launcher's former `PageBlock::ZERO` needed `repr(align(16384))` (14). Moving that value
+to a local still exceeds `MOST_SLOT_ALIGN` (12) in `blaze-emit/src/{pass.rs,opt/misel.rs}`.
+When only the bytes need page alignment, align a slice inside a preallocated heap buffer.
+
+## In-process JIT slot timeouts after output
+
+- On macOS, take a short `sample <pid> 1` after output. Guest cleanup can still compile code.
+  If `blaze-run-inproc-control` disappears while the process hangs, sample again immediately.
+  Look for a TLS destructor blocked in `table::resolve` and the parent joining the runner.
+- Slots follow symbol discovery order (`Numbering::number` in `crates/blaze-launch-rt/src/run_mode.rs`).
+  In LLDB, compare the slot passed to `memory.thunk(slot)` in `make_thread_locals`
+  (`run_mode/thread_locals.rs`) with `slot_id` in `table::resolve` **in the same run**.
+  A match identifies the pthread key's thread-local ender. Check the resolver backtrace.
+- A stub timeout exits the whole process (`stub_wait::Line::stop`). In
+  `crates/blaze-cli/src/own_process.rs`, `InProcessJitChild::wait` joins the runner before the
+  post-run writes of warm image metadata, the start list and slot index. Check that those
+  writes ran before treating a repeat as warm.
+
+## Darwin arm64: a reported SIGILL can follow a stack overflow
+
+Run `lldb -- <binary> <args...>` in the failing directory. At the first stop after `run`, use
+`thread backtrace all`, `register read`, `memory region $sp`, `memory region $fp` and
+``disassemble --start-address `$pc-32` --count 20 --bytes``. A probe (`str xzr, [sp]` after
+decrementing SP) hitting a `---` page immediately below the writable stack explains
+`EXC_BAD_ACCESS`. To see the resulting BSD signals, start a fresh LLDB session and enter:
+
+```text
+settings set platform.plugin.darwin.ignored-exceptions EXC_BAD_ACCESS
+process handle SIGBUS SIGSEGV -s false -p true -n true
+run
+```
+
+Check whether SIGBUS precedes SIGILL at the same PC. For a default Rust worker stack, test
+the diagnosis in a fresh session with `settings set target.env-vars RUST_MIN_STACK=8388608`,
+a breakpoint at the enclosing function (e.g. `b blaze_http::tls`), `run`, then `thread step-out`.
+
+## Darwin arm64 lock parent EINVAL
+
+In LLDB set `breakpoint set -n openat -c '$w2 == 0x21100100'` and `process launch`. Inspect the
+directory fd and flags with `register read w0 w2` and the path with `x/s $x1`.
+For this read-only directory open, probe the same fd and path before stepping.
+
+```text
+expr -l c -- int $a = (int)openat((int)$w0, (char *)$x1, 0x21100000)
+expr -l c -- int $b = (int)openat((int)$w0, (char *)$x1, 0x01100100)
+expr -l c -- $a >= 0 ? (int)close($a) : -1
+expr -l c -- $b >= 0 ? (int)close($b) : -1
+```
+
+Two zero results confirm each mask works alone. Darwin rejects `O_NOFOLLOW_ANY`
+combined with `O_NOFOLLOW`. Never replay a create or truncate call.
+
 ## The method
 
 1. **Reproduce.** Find the smallest run that shows it: one edit, one command, one checkout.

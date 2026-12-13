@@ -344,7 +344,12 @@ static inline bool mb_os_remove_file(const char *path, MbOsErr *err_out) {
         return false;
     }
     errno = 0;
+#if MBLAZE_OS_POSIX
+    /* Rust remove_file must never delete a directory, even an empty one. */
+    if (unlink(path) != 0) {
+#else
     if (remove(path) != 0) {
+#endif
         mb_os_set_err(err_out, mb_os_errno_to_err(errno));
         return false;
     }

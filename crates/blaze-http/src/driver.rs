@@ -907,7 +907,7 @@ impl Handle {
         let (ready_to, ready) = chan::bounded::<Result<Arc<Shared, SharedAlloc<'static>>, SpawnError>>(1);
         // `send`s to `ready_to` below that fail find the spawner gone: it stopped waiting
         // (`START_WAIT`) and returned its own error.
-        let thread = std::thread::Builder::new().name(std::string::String::from("blaze-http h1")).spawn(move || {
+        let thread = crate::driver_thread("blaze-http h1").spawn(move || {
             // No file effect is asked: the root is never read.
             let mut driver = match effects::native(std::path::Path::new("/"), 1) {
                 Ok(it) => it,

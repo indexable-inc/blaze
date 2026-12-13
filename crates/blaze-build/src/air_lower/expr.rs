@@ -111,6 +111,22 @@ using alloc: Alloc<'a> {
         }
     }
 
+    /// Project the original value through its promoted address. Only the pointer
+    /// gets a stack slot, so a borrow returned by Deref or Index stays valid.
+    fn promoted_place(
+        &mut self,
+        record_expr: ExprId,
+        base_expr: ExprId,
+        mutbl: Mutbl,
+    ) -> Result<PlaceId, BuildError> using alloc: Alloc<'a> {
+        let raw = self.check_type(self.raw_ty(base_expr)?)?;
+        let pointee = self.ground_types[raw.index()];
+        let reference = self.new_type(PNode::Ref(mutbl, pointee))?;
+        let address = self.constant(reference, ConstKind::Promoted(record_expr.0))?;
+        let address = self.to_place(address, base_expr)?;
+        self.project(address, Proj::Deref, raw)
+    }
+
     fn adjusted_operand(
         &mut self,
         expr: ExprId,
@@ -128,16 +144,19 @@ using alloc: Alloc<'a> {
             }
         }
         let place_kind = self.classify_place_expr(expr)?;
-        let promoted = adjusted.first().copied().filter(|(kind, _)| {
-            matches!(kind, AdjustKind::Borrow { raw: false, .. })
-                && place_kind != Some(PlaceKind::Static)
-                && self.checked.promoted.binary_search(&expr).is_ok()
-        });
-        let (current, adjusted) = if let Some((_, ty)) = promoted
-            && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. })
+        let promoted = place_kind != Some(PlaceKind::Static)
+            && self.checked.promoted.binary_search(&expr).is_ok()
+            && !matches!(self.expr(expr)?, Expr::Ref { .. } | Expr::Index { .. });
+        let (current, adjusted) = if promoted
+            && let Some((AdjustKind::Borrow { raw: false, .. }, ty)) = adjusted.first().copied()
         {
             let ty = self.check_type(ty)?;
             (self.constant(ty, ConstKind::Promoted(expr.0))?, &adjusted[1..])
+        } else if promoted
+            && matches!(adjusted.first(), Some((AdjustKind::Deref { overloaded: Some(Mutbl::Not) }, _)))
+        {
+            // The implicit borrow is promoted. Deref itself still runs at runtime.
+            (Operand::Copy(self.promoted_place(expr, expr, Mutbl::Not)?), adjusted)
         } else if matches!(
             adjusted.first(),
             Some((AdjustKind::Borrow { .. } | AdjustKind::Deref { .. }, _))
@@ -512,14 +531,9 @@ using alloc: Alloc<'a> {
                     && matches!(self.node(base_ty)?, PNode::Array(..) | PNode::Slice(_));
                 let base = if self.checked.promoted.binary_search(&expr).is_ok() {
                     // This record contains the original base. The index is evaluated at runtime.
-                    let raw = self.check_type(self.raw_ty(base_expr)?)?;
-                    let pointee = self.ground_types[raw.index()];
                     let mutbl =
                         if self.checked.index_is_mut(expr) { Mutbl::Mut } else { Mutbl::Not };
-                    let reference = self.new_type(PNode::Ref(mutbl, pointee))?;
-                    let address = self.constant(reference, ConstKind::Promoted(expr.0))?;
-                    let address = self.to_place(address, base_expr)?;
-                    let base = self.project(address, Proj::Deref, raw)?;
+                    let base = self.promoted_place(expr, base_expr, mutbl)?;
                     let adjusts = self.adjustments(base_expr);
                     if adjusts.is_empty() {
                         base

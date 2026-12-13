@@ -1340,9 +1340,11 @@ impl HeadsStage {
             let mut running = Vec::with_capacity_in(jobs.len(), g);
             for at in job_dispatch.into_iter() {
                 let Some(job) = jobs.get(at) else { continue };
+                let checkout = crate::source_tree::CheckoutBinding::capture();
                 running.push((
                     at,
                     scope.may_overlap("engine impl tables", HEADS_FRAME, move |cx: &Cx| {
+                        let _checkout = checkout.enter();
                         let began = clock.now();
                         let made = work::unwinding(|| tables_of(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, subjects, at_cells, heap, listings, snapshot, max_workers, Some(once), at_phase));
                         Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
@@ -1874,11 +1876,13 @@ fn tables_of<'p>(
             scope.narrow_workers(max_workers, Class::Foreground);
             let mut running = Vec::with_capacity_in(helper_count, frame);
             for _ in 0..helper_count {
+                let checkout = crate::source_tree::CheckoutBinding::capture();
                 running.push(scope.may_overlap("engine impl tables worker", HEADS_FRAME, move |cx: &Cx| {
                     let first = cursor_ref.fetch_add(1, Ordering::Relaxed);
                     if first >= ranges_slice.len() {
                         return Ok::<Result<Option<StolenImplChunks>, &'static str>, Infallible>(Ok(None));
                     }
+                    let _checkout = checkout.enter();
                     let g = heap.alloc();
                     let chunk_frame = cx.frame();
                     let chunk_crates = job.scope_crates(scope_records);
@@ -5489,9 +5493,11 @@ impl HeadsStage {
             let mut running = Vec::with_capacity_in(jobs.len(), frame);
             for at in setup_dispatch.into_iter() {
                 let Some(job) = jobs.get(at) else { continue };
+                let checkout = crate::source_tree::CheckoutBinding::capture();
                 running.push((
                     at,
                     scope.may_overlap("engine heads: a crate's setup", HEADS_FRAME, move |cx: &Cx| {
+                        let _checkout = checkout.enter();
                         let began = clock.now();
                         let made = work::unwinding(|| crate_setup(cx, root, fs, outlined, packs, corrected, procs, job, scope_records, subjects, view, heap, listings, snapshot, at_phase));
                         Ok::<_, Infallible>((made, clock.now().since(began).map_or(0, crate::engine_times::ns), crate::engine_times::ns(began.since_start())))
@@ -5507,9 +5513,11 @@ impl HeadsStage {
             let mut running_closed = Vec::with_capacity_in(closed_jobs.len(), frame);
             for at in closed_dispatch.into_iter() {
                 let Some((_, job)) = closed_jobs.get(at) else { continue };
+                let checkout = crate::source_tree::CheckoutBinding::capture();
                 running_closed.push((
                     at,
                     scope.may_overlap("engine impl tables (closed dep)", HEADS_FRAME, move |cx: &Cx| {
+                        let _checkout = checkout.enter();
                         let began = clock.now();
                         let made = if board.stopping().is_some() {
                             Ok(Err(NOT_BEGUN))
@@ -5720,7 +5728,9 @@ impl HeadsStage {
                 };
                 let mut running_workers = Vec::with_capacity_in(worker_count, frame);
                 for _ in 0..worker_count {
+                    let checkout = crate::source_tree::CheckoutBinding::capture();
                     running_workers.push(split_scope.may_overlap("engine heads", HEADS_FRAME, move |cx: &Cx| {
+                        let _checkout = checkout.enter();
                         Ok::<_, Infallible>(steal_head_splits(cx, worker_env, steal_cursor_ref))
                     }));
                 }

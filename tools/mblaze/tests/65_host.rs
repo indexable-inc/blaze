@@ -3,6 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "../../../crates/blaze-bootstrap/src/output.rs"]
+mod output;
+
 fn main() -> ExitCode {
     let cwd = std::env::current_dir().unwrap();
     let name = String::from("tools");
@@ -19,5 +22,12 @@ fn main() -> ExitCode {
     let p = Path::new("tools");
     if !fs::metadata(p).is_ok() || !fs::read_dir(root).is_ok() { return ExitCode::FAILURE; }
     if !tools.is_absolute() || bytes.len() != text.len() { return ExitCode::FAILURE; }
+    let dir = PathBuf::from(std::env::var("MB_HOST_TEST_DIR").unwrap());
+    // Replace a hard link to this running executable. The harness executes
+    // the new image and checks that the old inode is still intact.
+    let replacement = fs::read(dir.join("replacement")).unwrap();
+    output::write_executable(&dir.join("app"), &replacement).unwrap();
+    output::write_executable(&dir.join("fresh"), &replacement).unwrap();
+    if output::write_executable(&dir.join("empty"), b"invalid").is_ok() { return ExitCode::FAILURE; }
     ExitCode::SUCCESS
 }

@@ -157,16 +157,22 @@ test-abi-contract: mblaze
 .PHONY: test-host
 test-host:
 	@set -eu; cd ../..; \
+	work=$$(mktemp -d "$(abspath $(OUT))_host.XXXXXX"); \
+	trap 'rm -r "$$work"' EXIT; \
+	mkdir "$$work/empty"; \
 	for fixture in 64_exit_code 65_host; do \
-	    prefix="$(abspath $(OUT))_$$fixture"; \
-	    timeout 30 "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
-	    timeout 30 $(CC) $(CFLAGS) $(SANFLAGS) -I tools/mblaze/runtime "$$prefix.c" \
+	    prefix="$$work/$$fixture"; \
+	    "$(abspath $(OUT))" "tools/mblaze/tests/$$fixture.rs" -o "$$prefix.c"; \
+	    $(CC) $(CFLAGS) $(SANFLAGS) -I tools/mblaze/runtime "$$prefix.c" \
 	        tools/mblaze/runtime/mblaze_std_shim.c -o "$$prefix"; \
-	    expected=0; if test "$$fixture" = 64_exit_code; then expected=17; fi; \
-	    actual=0; timeout 30 "$$prefix" || actual=$$?; \
-	    test "$$actual" -eq "$$expected" || { echo "$$fixture exited $$actual, expected $$expected" >&2; exit 1; }; \
-	    rm -f "$$prefix.c" "$$prefix"; \
-	done
+	done; \
+	mv "$$work/64_exit_code" "$$work/replacement"; \
+	ln "$$work/65_host" "$$work/app"; \
+	MB_HOST_TEST_DIR="$$work" "$$work/65_host"; \
+	test -d "$$work/empty" && ! test "$$work/65_host" -ef "$$work/app" || exit 1; \
+	cmp "$$work/fresh" "$$work/replacement"; \
+	actual=0; "$$work/app" || actual=$$?; \
+	test "$$actual" -eq 17 || { echo "replacement exited $$actual, expected 17" >&2; exit 1; }
 
 # Reproduce a subset of the Stage-1 driver plan without rebuilding Stage 0.
 # Keep the workspace root fixed so dependency features match the full link.
@@ -244,8 +250,8 @@ endif
 
 # Generate the manifest before loading graph.mk. Even reading that include
 # can trigger a Stage-0 rebuild. The submake reuses the ordinary probe path.
-PROBES := gate-d stage1-check-item
-.PHONY: $(BODY_PROBES) gate-d
+PROBES := gate-d gate-e-launcher stage1-check-item
+.PHONY: $(BODY_PROBES) gate-d gate-e-launcher
 ifneq ($(filter stage1-check-changes,$(MAKECMDGOALS)),)
 ifneq ($(origin _CHANGE_MANIFEST),command line)
 export BASE ?= HEAD
@@ -322,6 +328,7 @@ endif
 endif
 
 gate-d: probe_args = -p blaze-cli --bin blaze -o "$$out/stage2-blaze"
+gate-e-launcher: probe_args = -p blaze-launcher --bin blaze-launcher -o "$$out/blaze-launcher"
 stage1-check-item: probe_args = $(ITEM_ARGS) --check-item "$$ITEM"
 
 # fd 3 keeps live output on the terminal. fd 4 carries only the compiler's
