@@ -1,4 +1,5 @@
 #![no_main]
+#![feature(temporary_niche_types)]
 
 unsafe extern "C" {
     fn atexit(callback: extern "C" fn()) -> i32;
@@ -11,7 +12,30 @@ extern "C" fn goodbye() {
 
 // The exit code also checks the target layout in the pinned sysroot.
 #[cfg(all(windows, target_arch = "aarch64", target_env = "msvc"))]
-pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
+pub extern "C" fn main(argc: i32, argv: *const *const u8) -> i32 {
+    // The Windows I/O driver reaches these pattern types through its handle types.
+    // Their excluded upper bound gives Option its discriminant without a tag.
+    use core::num::niche_types::{U32NotAllOnes, U64NotAllOnes};
+    if std::mem::size_of::<Option<U64NotAllOnes>>() != 8 || std::mem::size_of::<Option<U32NotAllOnes>>() != 4 {
+        return 3;
+    }
+    if argc < 1 || argv.is_null() || unsafe { (*argv).is_null() || !(*argv.add(argc as usize)).is_null() } {
+        return 4;
+    }
+    if argc != 1 {
+        if argc != 4 {
+            return 5;
+        }
+        // The PE entry converts Windows UTF-16 to null-terminated UTF-8 strings.
+        unsafe {
+            if std::ffi::CStr::from_ptr((*argv.add(1)).cast()).to_bytes() != "é x".as_bytes()
+                || *(*argv.add(2)) != 0
+                || std::ffi::CStr::from_ptr((*argv.add(3)).cast()).to_bytes() != "😀".as_bytes()
+            {
+                return 6;
+            }
+        }
+    }
     // The Windows standard library queries layouts in constant expressions.
     const WORDS: &[u16] = &[1, 2, 3];
     const BYTES: usize = std::mem::size_of_val(WORDS);

@@ -3520,8 +3520,14 @@ fn pat_end(text: &str) -> Option<PatEnd<'_>> {
     if digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return int_literal(digits).map(|(magnitude, _)| PatEnd::Int { neg, magnitude });
     }
-    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '$';
-    if !neg && !digits.is_empty() && digits.chars().all(path_char) {
+    // Expanded tokens may have spaces beside `::`. Keep the original text for
+    // resolution, but never accept separated identifiers as one segment.
+    let path_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    let path = digits.strip_prefix("::").unwrap_or(digits);
+    if !neg && path.split("::").all(|part| {
+        let part = part.trim();
+        !part.is_empty() && part.chars().all(path_char)
+    }) {
         return Some(PatEnd::Path(digits));
     }
     None
