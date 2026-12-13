@@ -776,8 +776,6 @@ fn checker_shape(shape: SelfShape) -> Result<Option<Shape>, ()> {
         S::DynMarker => Shape::Dynamic(None),
         S::Closure => Shape::Closure,
         S::Pat => Shape::Pat,
-        S::IntBits(w) => Shape::Int(IntTy::Bits(w)),
-        S::UintBits(w) => Shape::Uint(UintTy::Bits(w)),
         S::Coroutine | S::CoroutineWitness | S::UnsafeBinder | S::Placeholder => return Err(()),
     }))
 }
@@ -3649,25 +3647,5 @@ mod read_id_tests {
         assert_eq!(ImplShelf::decode_widen_limits(wrong_subject), None);
         let wrong_magic = PlacedCell { cell: ImplShelf::WIDEN_PROBE, ..encoded };
         assert_eq!(ImplShelf::decode_widen_limits(wrong_magic), None);
-    }
-
-    #[test]
-    fn arbitrary_width_int_shapes_round_trip_without_tables_error() {
-        let no_lib = |_: ItemKey| None;
-        for bits in [1u8, 7, 24, 56, 120, 127] {
-            let w = core::num::NonZeroU8::new(bits).expect("nonzero width");
-            for checker in [Shape::Int(IntTy::Bits(w)), Shape::Uint(UintTy::Bits(w))] {
-                let written = self_shape(checker, &no_lib).expect("arbitrary-width int shape must encode");
-                let bytes = written.to_bytes();
-                let decoded = SelfShape::from_bytes(bytes).expect("encoded arbitrary-width bytes must decode");
-                assert_eq!(decoded, written);
-                assert_eq!(checker_shape(decoded), Ok(Some(checker)));
-                assert!(row_answers(decoded, checker));
-                assert!(row_answers(decoded, Shape::AnyInt));
-            }
-        }
-        let invalid = core::num::NonZeroU8::new(128).expect("128");
-        assert!(SelfShape::new(surface::Shape::UintBits(invalid)).is_err());
-        assert!(SelfShape::new(surface::Shape::IntBits(invalid)).is_err());
     }
 }

@@ -359,8 +359,6 @@ pub(super) enum TableOnlyShape {
     FnPtr(u32),
     Closure,
     DynMarker,
-    IntBits(core::num::NonZeroU8),
-    UintBits(core::num::NonZeroU8),
 }
 
 impl TableOnlyShape {
@@ -372,8 +370,6 @@ impl TableOnlyShape {
             TableOnlyShape::FnPtr(n) => blaze_surface::Shape::FnPtr(n),
             TableOnlyShape::Closure => blaze_surface::Shape::Closure,
             TableOnlyShape::DynMarker => blaze_surface::Shape::DynMarker,
-            TableOnlyShape::IntBits(w) => blaze_surface::Shape::IntBits(w),
-            TableOnlyShape::UintBits(w) => blaze_surface::Shape::UintBits(w),
         }
     }
 }
