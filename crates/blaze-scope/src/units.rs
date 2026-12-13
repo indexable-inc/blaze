@@ -689,9 +689,9 @@ fn toolchain_crates<'a>(
                 deps.push((name, to));
             }
         }
-        let mut features = GuardedVec::new_in(alloc);
-        features.extend(row.features());
-        let mut cfg = GuardedVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
+        let mut features = AVec::new_in(alloc);
+        features.extend(toolchain_features(triple, &krate, row));
+        let mut cfg = AVec::with_capacity_in(cfg_base.len() + features.len() + 1, alloc);
         cfg.extend(cfg_base.iter().copied());
         cfg.extend(features.iter().map(|f| ("feature", Some(*f))));
         if krate.role == Role::Library && krate.lib == "test" && !row.for_host {
@@ -822,6 +822,24 @@ pub fn edition_of(e: edition::Edition) -> Edition {
         edition::Edition::Edition2021 => Edition::E2021,
         edition::Edition::Edition2024 => Edition::E2024,
     }
+}
+
+/// Features of a pinned toolchain unit, used for both cfg and the unit key.
+/// The ARM64 PE writer binds DLL imports directly. Select the sysroot's own
+/// raw-dylib bindings in std and its windows-link shim, even on shelves cut
+/// with the default import-library bindings. No new dependency is required.
+pub fn toolchain_features<'a>(
+    triple: &str,
+    krate: &blaze_toolchain::CrateRow<'_>,
+    row: &blaze_toolchain::UnitRow<'a>,
+) -> impl Iterator<Item = &'a str> + use<'a> {
+    const RAW: &str = "windows_raw_dylib";
+    let add_raw = triple == "aarch64-pc-windows-msvc"
+        && row.kind == ToolchainKind::Lib
+        && !row.for_host
+        && (krate.role == Role::Std || (krate.role == Role::Library && krate.lib == "windows_link" && krate.dir == "windows_link"))
+        && !row.features().any(|f| f == RAW);
+    row.features().chain(add_raw.then_some(RAW))
 }
 
 /// Common prefix for toolchain unit keys. A pack can serve multiple manifest rows.

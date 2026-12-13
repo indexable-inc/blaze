@@ -392,9 +392,9 @@ impl<'w, B: AsRef<[u8]>> Toolchain<'w, B> {
             };
             let root = join(&base, pack_root);
             let strip_bt = !std_backtrace && krate.role == Role::Std;
-            features.clear();
-            features.extend_from_iter(
-                row.features()
+            let mut features: BVec<'w, &'w str> = BVec::new_in(bump);
+            features.extend(
+                toolchain_features(triple, &krate, row)
                     .filter(|f| !strip_bt || !STD_BACKTRACE_FEATURES.contains(f))
                     .map(|f| &*bump.alloc_str(f)),
             );
@@ -605,13 +605,32 @@ mod tests {
 
     #[test]
     fn windows_toolchain_opens_std_with_script_cfg() {
-        const WIN_CFG: &[(&str, Option<&str>)] = &[
-            ("target_arch", Some("x86_64")),
-            ("target_env", Some("msvc")),
-            ("target_family", Some("windows")),
-            ("target_os", Some("windows")),
-            ("windows", None),
-        ];
+        struct MemShelf<'a, S, B>(&'a [(S, B)]);
+        impl<'a, S: AsRef<str>, B: AsRef<[u8]>> blaze_toolchain::Shelf for MemShelf<'a, S, B> {
+            type Error = &'static str;
+            type Bytes = &'a [u8];
+            fn at(&self) -> blaze_toolchain::shelf::ShelfAt {
+                blaze_toolchain::shelf::ShelfAt::Elsewhere
+            }
+            fn size(&mut self, name: &str) -> Result<Option<u64>, Self::Error> {
+                Ok(self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref().len() as u64))
+            }
+            fn read(&mut self, name: &str, _size: u64) -> Result<Self::Bytes, Self::Error> {
+                self.0.iter().find(|(n, _)| n.as_ref() == name).map(|(_, b)| b.as_ref()).ok_or("missing")
+            }
+        }
+
+        const fn windows_cfg(arch: &'static str) -> [(&'static str, Option<&'static str>); 5] {
+            [
+                ("target_arch", Some(arch)),
+                ("target_env", Some("msvc")),
+                ("target_family", Some("windows")),
+                ("target_os", Some("windows")),
+                ("windows", None),
+            ]
+        }
+        const X64: &[(&str, Option<&str>)] = &windows_cfg("x86_64");
+        const ARM64: &[(&str, Option<&str>)] = &windows_cfg("aarch64");
         let heap = blaze_own::testing::heap();
         let (id, files) = crate::fixture::shelf("x86_64-pc-windows-msvc", crate::fixture::STD, WIN_CFG, heap.alloc());
         let mut shelf = MemShelf(&files);
