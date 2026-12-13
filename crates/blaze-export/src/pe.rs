@@ -24,10 +24,72 @@ use crate::bytes;
 use crate::error::ExportError;
 use crate::input::Platform;
 use crate::layout::{FixTo, Laid, Member, Plan, TextEmitPlan};
+
+mod float_to_wide;
+mod wide_div;
+mod wide_to_float;
 use crate::par::{
     ContiguousSink, EmitError, EmitImage, EmitSink, ExportLinkTimes, ExportRunner, ImageSink,
     OffsetSink, SequentialExportRunner, SliceOutputSink, VecImageSink, usize_to_u64,
 };
+
+/// The emitter calls these compiler runtime functions by C name. They are
+/// statically linked on Windows and have no corresponding system DLL exports.
+/// Each leaf lives at the end of .text. An ordinary rebased GOT slot serves
+/// indirect calls and the existing branch stubs serve direct calls.
+pub(crate) struct WideRuntime {
+    pub(crate) code: Vec<u8>,
+    /// Import index and RVA in the same order as the deduplicated imports.
+    entries: Vec<(usize, u64)>,
+}
+
+impl WideRuntime {
+    pub(crate) fn plan(
+        platform: Platform,
+        imports: &[crate::layout::Import<'_>],
+        start: u64,
+    ) -> Self using alloc: Alloc<'_> {
+        let mut code = Vec::new();
+        let mut entries = Vec::new();
+        if platform == Platform::WindowsArm64 {
+            for (index, import) in imports.iter().enumerate() {
+                let at = start + usize_to_u64(code.len());
+                let mut emit = |word| bytes::u32(&mut code, word);
+                match import.name {
+                    "__udivti3" => wide_div::div_rem(false, false, &mut emit),
+                    "__umodti3" => wide_div::div_rem(false, true, &mut emit),
+                    "__divti3" => wide_div::div_rem(true, false, &mut emit),
+                    "__modti3" => wide_div::div_rem(true, true, &mut emit),
+                    "__floatuntisf" => wide_to_float::to_float(false, false, &mut emit),
+                    "__floatuntidf" => wide_to_float::to_float(false, true, &mut emit),
+                    "__floattisf" => wide_to_float::to_float(true, false, &mut emit),
+                    "__floattidf" => wide_to_float::to_float(true, true, &mut emit),
+                    "__fixunssfti" => float_to_wide::from_float(false, false, &mut emit),
+                    "__fixunsdfti" => float_to_wide::from_float(false, true, &mut emit),
+                    "__fixsfti" => float_to_wide::from_float(true, false, &mut emit),
+                    "__fixdfti" => float_to_wide::from_float(true, true, &mut emit),
+                    _ => continue,
+                }
+                entries.push((index, at));
+            }
+        }
+        Self { code, entries }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn address(&self, index: usize) -> Option<u64> {
+        self.entries.iter().find(|&&(k, _)| k == index).map(|&(_, at)| at)
+    }
+
+    #[blaze::consumes]
+    pub(crate) fn free(self) using alloc: Alloc<'_> {
+        self.entries.free();
+        self.code.free();
+    }
+}
 
 // ---- PE32+ Format Constants ----
 
@@ -2999,6 +3061,14 @@ fn write_laid_image_par_into_sink<R: ExportRunner, S: EmitSink>(
         move |v| v.drop_with(alloc),
     );
     let mut arm64_scopes = LinearGuard::new(Vec::<u32>::new(), move |v| v.drop_with(alloc));
+    for (i, &(_, start)) in text_plan.wide_runtime.entries.iter().enumerate() {
+        let end = text_plan.wide_runtime.entries.get(i + 1)
+            .map_or(laid.text_at + usize_to_u64(text_len_usize), |&(_, at)| at);
+        let offset = |rva: u64| u32::try_from(rva - laid.text_at)
+            .map_err(|_| ExportError::PeEmit(PeEmitError::ImageTooLarge));
+        let range = PeUnwindEntry { begin_offset: offset(start)?, end_offset: offset(end)?, prolog_size: 0 };
+        Arm64Unwind::plan_leaf(arch, range, &mut unwind_entries);
+    }
     for (i, p) in laid.placed.iter().enumerate() {
         if p.folded || p.len == 0 {
             continue;
