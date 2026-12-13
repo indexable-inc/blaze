@@ -1097,10 +1097,10 @@ fn holding_owning<'x, W: World>(
     // beside `impl ToString for str`, both hold at `str`).
     let mut holding: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
     let mut holding_args: Vec<crate::ty::TyList, Alloc<'_>> = Vec::new_in(cx.alloc());
-    let buckets: &[Shape] = match shape {
-        Some(s) => &[s, Shape::Param],
-        None => &[Shape::Param],
-    };
+    // Keep the backing array in this scope for the Stage 0 C iterator.
+    let concrete = [shape.unwrap_or(Shape::Param), Shape::Param];
+    let blanket = [Shape::Param];
+    let buckets: &[Shape] = if shape.is_some() { &concrete } else { &blanket };
     let mut candidates: Vec<ItemKey, Alloc<'_>> = Vec::new_in(cx.alloc());
     for &b in buckets {
         let bucket = reads.impls_of(trait_, b)?;

@@ -64,6 +64,16 @@ struct Guard {
     value: u32,
 }
 
+trait Value {
+    fn value(&self) -> u32;
+}
+
+impl Value for Guard {
+    fn value(&self) -> u32 {
+        self.value
+    }
+}
+
 const GUARD_IS_STRUCT: bool = match Type::of::<Guard>().kind {
     TypeKind::Struct => true,
     _ => false,
@@ -125,6 +135,7 @@ fn main() {
     let disabled = Table { row: None, enabled: false };
     assert!(EMPTY.enabled && table.enabled && !disabled.enabled);
     assert!(GUARD_IS_STRUCT);
+    assert!(<Guard as Value>::value(&Guard { value: 42 }) == 42);
     let mut guard = core::mem::ManuallyDrop::new(Guard { value: 41 });
     let value: &mut u32 = &mut guard.value;
     *value = 42;
