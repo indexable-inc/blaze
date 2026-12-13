@@ -56,6 +56,11 @@ for name in freestanding windows-tls; do
   "$compiler" build --manifest-path "$fixture/$name/Cargo.toml" --no-sysroot --out-dir "$out"
   header=$("$bin/llvm-readobj.exe" --file-headers "$out/$name.exe")
   [[ "$header" == *"Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)"* ]]
+  if [[ "$name" == windows-tls ]]; then
+    records=$("$bin/llvm-readobj.exe" --coff-imports --coff-tls-directory --unwind "$out/$name.exe")
+    [[ "$records" == *"Name: bcryptprimitives.dll"*"Symbol: ProcessPrng"* ]]
+    [[ "$records" == *"AddressOfIndex: 0x"* && "$records" == *"stp x29, x30"* ]]
+  fi
   status=0
   "$out/$name.exe" || status=$?
   [[ "$status" == 42 ]] || { echo "::error::$name.exe returned $status, expected 42" >&2; exit 1; }

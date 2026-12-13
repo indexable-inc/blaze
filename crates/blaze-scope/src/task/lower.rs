@@ -619,6 +619,18 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     }
                 }
                 "unsafe" => next = Some(args(content).trim()),
+                "link" if self.has("", "windows", None) => {
+                    // A raw-dylib belongs to its extern block. Preserve the active
+                    // declaration, including those selected through cfg_attr.
+                    let list = args(content);
+                    if SplitTop::new(list).any(|p| head(p) == "kind" && string_value(p) == Some("raw-dylib")) {
+                        attrs.raw_dylib = if attrs.raw_dylib.is_some() {
+                            Some(Err("multiple raw-dylib declarations on one extern block"))
+                        } else {
+                            Some(Ok(list))
+                        };
+                    }
+                }
                 // A quoted value now; a macro call (`path = concat!(..)`) kept for the walk
                 // and the lowering, which hold the edition (task/attr_value.rs).
                 "path" => (attrs.path, attrs.path_call) = attr_string(content),
@@ -1130,7 +1142,9 @@ pub struct Attrs<'t, 'a> {
     /// `version(..)` was used in `cfg` / `cfg_attr` without `#![feature(cfg_version)]`.
     pub cfg_version_gated: bool,
     pub path: Option<&'t str>,
-    pub derives: GuardedVec<'a, &'t str>,
+    /// Active Windows raw-dylib argument list, or an ambiguous declaration.
+    pub raw_dylib: Option<Result<&'t str, &'static str>>,
+    pub derives: AVec<'a, &'t str>,
     pub macro_export: bool,
     pub local_inner: bool,
     pub macro_use: bool,
@@ -1280,7 +1294,8 @@ impl<'a> Attrs<'_, 'a> {
             lang: None,
             lang_call: None,
             path_call: None,
-            values: GuardedVec::new_in(alloc),
+            raw_dylib: None,
+            values: AVec::new_in(alloc),
             builtin: false,
             builtin_name: None,
             builtin_helpers: "",
