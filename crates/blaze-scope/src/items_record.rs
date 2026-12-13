@@ -1036,8 +1036,8 @@ pub fn foreign_block<'t>(names: &CrateNames<'t>, at: At, idx: ItemIndex, item: I
 
 fn foreign_block_with<'t>(
     names: &CrateNames<'t>,
-    mut at: At,
-    mut idx: ItemIndex,
+    at: At,
+    idx: ItemIndex,
     item: ItemKey,
     cache: Option<&mut ForeignBlocks<'t, '_>>,
 ) -> Result<Option<ForeignBlock<'t>>, ItemsRecordError> {

@@ -2880,7 +2880,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             self.item_context(info),
             extensions,
             &mut self.crate_cfg(info.krate),
-            output,
+            self.alloc,
             scratch.alloc(),
         )
         .map_err(|need| {
