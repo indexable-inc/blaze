@@ -5,6 +5,21 @@ description: "How blaze tests and formally verifies its own code, the one home f
 
 # Testing blaze
 
+## Fast standalone checks while a package is being checked
+
+If `blaze test path.rs` reports a passing test but exits 125 with `is not a directory`
+from `run_package.rs`, give the same test a directory target. Use a fresh directory
+under this worktree's `.blaze/`, keep the normal shared store, and put the test and
+the exact production functions it exercises in `src/lib.rs`. The minimal manifest
+and command below work for dependency-free checks.
+
+```sh
+printf '[workspace]\n[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2024"\n' > "$probe/Cargo.toml"
+blaze test "$probe" --lib --workers 2 --all -- "$test_name"
+```
+
+Report this separately from the package test. It verifies only the included code.
+
 ## test-the-cause (rule 23)
 
 A causal claim (this change caused the regression, this lock causes the convoy, this index makes it

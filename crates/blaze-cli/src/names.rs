@@ -807,7 +807,9 @@ impl Reader {
         }
         let at = Path::new(path).ok()?;
         let mut bytes = Bytes::new_in(&self.frame, "the names step's files");
-        self.root.read_all(&self.cx, &at, &mut bytes).ok()?;
+        if crate::sweep::read_active_tree(self.root.name(), path, &mut bytes).ok()?.is_none() {
+            self.root.read_all(&self.cx, &at, &mut bytes).ok()?;
+        }
         // Held to the end of the command, in the names frame: the bytes and their header both
         // (the header was a box of the global heap until 2026-11-21).
         let held = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, &self.frame));
@@ -3050,6 +3052,28 @@ fn slot_of(path: String, probed: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod script_units_tests;
+
+#[test]
+fn names_reader_respects_virtual_files_and_absence() {
+    use crate::source_tree::{ActiveSourceTreeGuard, SourceTree};
+    use bstd::fs::{Content, Durable};
+    use bstd::io::{Io, Limits, SimWorld};
+    use std::sync::Arc;
+
+    let io = Io::simulated(SimWorld::new(73, Limits::USUAL));
+    let root = io.need_fs().expect("fs").root();
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("context");
+    let at = Path::new("lib.rs").expect("path");
+    root.publish(&cx, &at, Content::bytes(b"disk"), Durable::No).expect("disk file");
+    let reader = Reader { cx, root: root.read_only(), frame: Frame::new(bstd::mem::Tag::Nameres).expect("frame") };
+    assert_eq!(reader.read("lib.rs"), Some(b"disk".as_slice()));
+    let tree = Arc::new(SourceTree::new_virtual(blaze_own::testing::heap()));
+    let _guard = ActiveSourceTreeGuard::enter(Some(Arc::clone(&tree)));
+    assert_eq!(reader.read("lib.rs"), None);
+    tree.apply_workspace_edit("lib.rs", b"fn live() {}", None).expect("virtual file");
+    assert_eq!(reader.read("lib.rs"), Some(b"fn live() {}".as_slice()));
+    assert_eq!(reader.read("./lib.rs"), None);
+}
 
 #[cfg(test)]
 mod unresolved_tests {

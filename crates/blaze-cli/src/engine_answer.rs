@@ -4329,9 +4329,9 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     }
     let Some(Some(bases)) = read_bases(cx, store, frame)? else { return Ok(None) };
     let read = |name: &str, text: &mut bstd::mem::Bytes<'_>| -> Result<bool, CliError> {
-        match dir_root.read_all(cx, &bstd::path::Path::new(name)?, text) {
+        match crate::sweep::read_checkout_file(cx, dir_root, name, text) {
             Ok(_) => Ok(true),
-            Err(error) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => Ok(false),
+            Err(crate::work::Unread::Fs(error)) if matches!(error.kind, bstd::fs::FsKind::NotFound | bstd::fs::FsKind::IsADirectory) => Ok(false),
             Err(error) => Err(error.into()),
         }
     };
@@ -6017,6 +6017,19 @@ mod reach_shard_tests {
         let expected_index = blaze_cas::plain::beside_key(blaze_cas::Key(saved.pointer_key.0));
         let answer_bytes = held_root_bytes(&lent, wt_a_answer.as_str()).expect("read answer root").expect("answer root");
         assert_eq!(answer_bytes, expected_index.0.0.as_slice(), "empty row_keys reuses base_direct_index");
+
+        // A virtual checkout has no disk files. Exercise each base key independently
+        // so a read of the other key cannot mask a bypass of the source tree.
+        let empty = fs.open_dir(&cx, &bstd::path::Path::new("empty").expect("path")).expect("empty checkout");
+        for (path, bytes) in [("Cargo.lock", lock_bytes.as_slice()), ("Cargo.toml", manifest_bytes.as_slice())] {
+            let tree = std::sync::Arc::new(crate::source_tree::SourceTree::new_virtual(heap));
+            tree.apply_workspace_edit(path, bytes, None).expect("virtual workspace file");
+            let _guard = crate::source_tree::ActiveSourceTreeGuard::enter(Some(tree));
+            let base = open_base_for_tools(&cx, &mut store, &lent, &empty, &tools, None, true, alloc, frame)
+                .expect("open virtual base")
+                .expect("base found from virtual workspace file");
+            assert_eq!(base.aux, aux, "{path}");
+        }
 
         // Worktree B opens the workspace base from `BASES_ROOT` and recovers `BaseAux`.
         let loaded = open_base_for_tools(&cx, &mut store, &lent, &wt_b_dir, &tools, None, true, alloc, frame)

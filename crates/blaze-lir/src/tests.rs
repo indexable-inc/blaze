@@ -754,6 +754,24 @@ fn refused(func: &Func<TestHeap>) -> &'static str {
 }
 
 #[test]
+fn naked_asm_requires_a_naked_function() {
+    use crate::func::AsmRec;
+
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    b.set_attrs(FnAttrs(FnAttrs::NAKED));
+    let asm = b.asm_block(&[AsmPiece::Text("ret")], &[], AsmRec::NAKED | AsmRec::NORETURN, "");
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    b.asm(asm, Ty::NONE, &[]);
+    b.unreachable();
+    let mut func = b.finish_checked().expect("naked assembly in a naked function");
+    func.head.attrs &= !FnAttrs::NAKED;
+    assert_eq!(refused(&func), "a `naked_asm!` block outside a naked function");
+}
+
+#[test]
 fn a_use_its_value_does_not_dominate_is_refused() {
     let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
     let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I1)], &[Param::of(Ty::I64)]);

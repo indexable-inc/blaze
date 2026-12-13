@@ -745,7 +745,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     work.push((t, true));
                     active.push(t);
                     for f in adt.fields.iter() {
-                        let ft = self.lower(adt.types, f.ty, Lower::Args(args), Cause::Body)?;
+                        // Promotion inspects the field immediately. A deferred projection
+                        // (e.g. T::NonZeroInner) would still be an unbound inference variable.
+                        let ft = self.lower(adt.types, f.ty, Lower::NormalizedArgs(args), Cause::Body)?;
                         work.push((ft, false));
                     }
                 }

@@ -2723,13 +2723,21 @@ fn open_dir_beneath_no_symlink(
     })
 }
 
+/// Darwin rejects O_NOFOLLOW | O_NOFOLLOW_ANY with EINVAL. O_NOFOLLOW_ANY
+/// alone rejects symlinks in every component, including the final one.
+#[cfg(target_os = "macos")]
+fn locked_open_flags() -> blaze_sys::posix::io::OpenFlags {
+    use blaze_sys::posix::io::OpenFlags;
+    OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC
+}
+
 #[cfg(target_os = "macos")]
 fn open_dir_beneath_no_symlink(
     parent: blaze_sys::Fd,
     part: &str,
 ) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, mkdirat, openat};
-    let flags = OpenFlags::DIRECTORY | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC;
+    let flags = locked_open_flags() | OpenFlags::DIRECTORY;
     with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
         Ok(fd) => Ok(fd),
         Err(blaze_sys::Errno::NoEnt) => {
@@ -2763,12 +2771,7 @@ fn open_leaf_beneath_no_symlink(
     leaf: &str,
 ) -> Result<blaze_sys::posix::io::OwnedFd, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
-    let flags = OpenFlags::READ_WRITE
-        | OpenFlags::CREATE
-        | OpenFlags::NO_FOLLOW
-        | OpenFlags::NO_FOLLOW_ANY
-        | OpenFlags::CLOSE_ON_EXEC
-        | OpenFlags::NONBLOCK;
+    let flags = locked_open_flags() | OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| {
         openat(parent, cpath, flags, 0o600).map_err(|e| lock_err_errno(LockStep::OpenLockFile, e))
     })
@@ -2979,7 +2982,7 @@ fn open_existing_dir_beneath_no_symlink(
     part: &str,
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
-    let flags = OpenFlags::DIRECTORY | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC;
+    let flags = locked_open_flags() | OpenFlags::DIRECTORY;
     with_component_cstr(part, |cpath| match openat(parent, cpath, flags, 0) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
@@ -3009,7 +3012,7 @@ fn open_existing_file_beneath_no_symlink(
     leaf: &str,
 ) -> Result<Option<blaze_sys::posix::io::OwnedFd>, LockFault> {
     use blaze_sys::posix::io::{OpenFlags, openat};
-    let flags = OpenFlags::READ | OpenFlags::NO_FOLLOW | OpenFlags::NO_FOLLOW_ANY | OpenFlags::CLOSE_ON_EXEC | OpenFlags::NONBLOCK;
+    let flags = locked_open_flags() | OpenFlags::READ | OpenFlags::NONBLOCK;
     with_component_cstr(leaf, |cpath| match openat(parent, cpath, flags, 0) {
         Ok(fd) => Ok(Some(fd)),
         Err(blaze_sys::Errno::NoEnt) => Ok(None),
@@ -3050,12 +3053,7 @@ fn create_exclusive_file_beneath_no_symlink(
     leaf: &str,
 ) -> Result<blaze_sys::posix::io::OwnedFd, blaze_sys::Errno> {
     use blaze_sys::posix::io::{OpenFlags, openat};
-    let flags = OpenFlags::WRITE
-        | OpenFlags::CREATE
-        | OpenFlags::EXCLUSIVE
-        | OpenFlags::NO_FOLLOW
-        | OpenFlags::NO_FOLLOW_ANY
-        | OpenFlags::CLOSE_ON_EXEC;
+    let flags = locked_open_flags() | OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUSIVE;
     let bytes = leaf.as_bytes();
     if bytes.is_empty() || bytes.len() >= 256 || bytes.contains(&0) {
         return Err(blaze_sys::Errno::Inval);
@@ -3558,6 +3556,9 @@ mod owns {
     // one replaced by the other through a shared reference on first use.
     unsafe impl<T, F> Owns<Mutably> for LazyLock<T, F> {}
 }
+
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_open_tests;
 
 #[cfg(test)]
 mod tests {
