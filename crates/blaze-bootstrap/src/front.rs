@@ -763,8 +763,9 @@ struct BodyScopes<'s, 'n> {
     scope: Scoped<'n, 'n>,
     held: Option<crate::scope::OwnerScope<'n, 'n>>,
     krate: &'n blaze_scope::resolve::CrateNames<'n>,
-    hand: Option<BlockText<'n, &'s [Option<ScopeItemKey>]>>,
-    expanded: core::cell::RefCell<Buffer<'n, BlockText<'n>>>,
+    alloc: Alloc<'n>,
+    hand: Option<BlockText<'n>>,
+    expanded: core::cell::RefCell<AVec<'n, BlockText<'n>>>,
 }
 
 impl<'n> BodyScopes<'_, 'n> {
@@ -799,6 +800,33 @@ impl<'n> BodyScopes<'_, 'n> {
         (declared.text.get(a..)? == info.text.get(b..)?).then_some(found.key)
     }
 
+    fn new(world: &BootstrapWorld<'_, 'n>, owner: ItemKey, info: IndexedItem<'n>, expanded_const: bool) -> Self {
+        let scope = Scoped {
+            names: world.names,
+            module: info.module,
+            prepared: Some(world.prepared),
+        };
+        let krate = world.names.krate(info.krate);
+        let owner = if expanded_const { None } else { Self::block_owner(world, owner, info) };
+        let hand = if let Some(body) = owner.filter(|&body| {
+            krate.expansions.get(&blaze_scope::task::key_of(krate.key, body, "blocks", "", 0)).is_some()
+        }) {
+            let nested = blaze_zir::nested::scan(info.text, world.alloc);
+            let modules = blaze_scope::blocks::block_modules(
+                krate.key, body, &nested, world.alloc,
+            );
+            let head = blaze_scope::blocks::head_call_module(krate.key, body);
+            Some(BlockText { nested, modules, head: Some(head) })
+        } else {
+            None
+        };
+        Self {
+            scope, krate, hand,
+            alloc: world.alloc,
+            expanded: core::cell::RefCell::new(AVec::new_in(world.alloc)),
+        }
+    }
+
     fn module_at(&self, start: u32, end: u32) -> ScopeItemKey {
         self.hand.as_ref().and_then(|h| h.enclosing(start, end, 0)).unwrap_or(self.scope.module)
     }
@@ -811,7 +839,7 @@ impl<'n> BodyScopes<'_, 'n> {
         source: &str,
         at: CallAt,
     ) -> Result<(), &'static str> {
-        let alloc = self.scope.names.alloc();
+        let alloc = self.alloc;
         let call = match at {
             CallAt::Item { start } => self.hand.as_ref().and_then(|h| h.call_key(self.krate.key, start)),
             CallAt::Expansion { expansion, start } => expanded.get(crate::index(expansion))
@@ -848,8 +876,8 @@ impl<'n> BodyScopes<'_, 'n> {
         Ok(())
     }
 
-    fn modules(&self, view: &ZirBodyView<'_>) -> Result<Buffer<'n, ScopeItemKey>, &'static str> {
-        let mut modules: Buffer<'n, ScopeItemKey> = Buffer::new_in(self.scope.names.alloc());
+    fn modules(&self, view: &ZirBodyView<'_>) -> Result<AVec<'n, ScopeItemKey>, &'static str> {
+        let mut modules: AVec<'n, ScopeItemKey> = AVec::with_capacity_in(view.scopes.len(), self.alloc);
         for i in 0..view.scopes.len() {
             let id = ScopeId(u32::try_from(i).map_err(|_| "scope index exceeds u32")?);
             let own = match view.scope_origin(id).map_err(|_| "invalid scope origin")? {
@@ -962,7 +990,7 @@ struct ModuleValues<'w, 'n> {
 
 impl ValueNames for ModuleValues<'_, '_> {
     fn value_name(&mut self, name: &str) -> ValueName {
-        let alloc = self.names.alloc();
+        let alloc = self.scoped.alloc;
         let written = Written { kind: PathKind::Plain, segments: &[name] };
         let Ok(resolved) = self.names.path(self.module, Namespace::Values, written, alloc) else {
             return ValueName::Nothing;
@@ -989,7 +1017,7 @@ impl ValueNames for ModuleValues<'_, '_> {
             Some(modules)
         };
         let written = Written { kind: PathKind::Plain, segments: &[name] };
-        let alloc = self.names.alloc();
+        let alloc = self.scoped.alloc;
         for block in uses.chunk_by(|a, b| a.depth == b.depth) {
             let mut glob = None;
             let mut ambiguous = false;
@@ -1247,7 +1275,7 @@ impl<'n> BlockUses<'n> {
         if let Some(&leaves) = self.cache.get(&(range, site)) {
             return Some(leaves);
         }
-        let alloc = self.bump.alloc();
+        let alloc = *self.cache.allocator();
         let text: &'n str = self.bump.alloc_str(view.text_at(range).ok()?);
         let outline = blaze_zir::file_items::outline_item(text, self.krate.edition, alloc);
         let (_, item) = outline.children(None).next()?;
@@ -1352,6 +1380,8 @@ struct BootstrapWorld<'s, 'n> {
     sources: &'s dyn SourceTexts<'n>,
     prepared: &'n Prepares<'n>,
     names: &'n Names<'n>,
+    /// Owned tables and ZIR columns release their old storage on growth and on drop.
+    /// In particular, each signature's columns can go away once its head is lowered.
     alloc: Alloc<'n>,
     items: Map<ItemKey, IndexedItem<'n>, FixedState, Alloc<'n>>,
     raw_dylibs: Map<ItemKey, Result<&'n str, &'static str>, FixedState, Alloc<'n>>,
@@ -2250,6 +2280,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         sources: &'s dyn SourceTexts<'n>,
         extra_envs: &'s ExtraCrateEnvs<'n>,
         bump: Bump<'n>,
+        alloc: Alloc<'n>,
     ) -> Result<Self, BootstrapError<'n>> {
         let mut locations = crate::scope::BodyLocations::new(names);
         let (linked, code_crates) = linked_crates(
@@ -9673,6 +9704,7 @@ pub fn compile_reachable<'a>(
     extra_envs: &ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
+    reclaiming: Alloc<'a>,
     check_items: Option<&[CheckItem<'_>]>,
     heap: &'a blaze_own::Heap,
     runner: &impl BodyRunner,
@@ -10811,8 +10843,57 @@ fn walk<'a>(
                             }
                         }
                     }
-                    if let BuildError::MalformedField { adt, field, .. } = &err {
-                        world.describe_field(*adt, *field, &mut message);
+                }
+                if let BuildError::MalformedField { adt, field, .. } = &err {
+                    world.describe_field(*adt, *field, &mut message);
+                }
+                if matches!(err, BuildError::Malformed { .. } | BuildError::MalformedField { .. }
+                    | BuildError::AirStageB(_) | BuildError::AirLayout { .. })
+                {
+                    let krate = names.krate(info.krate);
+                    write!(&mut message, "\n  crate {} module {:?}", krate.name, krate.path_of(info.module))
+                        .expect("formatting into AString cannot fail");
+                    match source_anchor(names, &world.locations, &world.items, instance.item) {
+                        Ok((file, offset, _)) => write!(&mut message, " in {} at byte {offset}", file.shown),
+                        Err(gap) => write!(&mut message, " source unavailable: {gap:?}"),
+                    }.expect("formatting into AString cannot fail");
+                    if matches!(err, BuildError::AirStageB(_) | BuildError::AirLayout { .. }) {
+                        // The same generic body can be reached from many crates. Name
+                        // the concrete instantiation and the first path that reached it.
+                        let ground = subst.ground.view();
+                        if let BuildError::AirLayout { ground: Some(ty), .. } = &err {
+                            let mut types = AVec::new_in(alloc);
+                            types.push(*ty);
+                            let mut at = 0;
+                            while at < types.len() && at < 24 {
+                                let ty = types[at];
+                                at += 1;
+                                if types[..at - 1].contains(&ty) { continue; }
+                                let Ok(node) = ground.node(ty) else { continue };
+                                write!(&mut message, "\n  layout {ty:?} {node:?}").expect("formatting into AString cannot fail");
+                                if let PNode::Adt(item, _) = node {
+                                    world.describe_item("ADT", item, &mut message);
+                                }
+                                if ground.children_of(node, &mut types).is_err() { break; }
+                            }
+                        }
+                        let mut ancestor = seen.current;
+                        for _ in 0..8 {
+                            let Some(&(_, caller)) = queue.get(ancestor) else { break };
+                            world.describe_item("instance", caller.item, &mut message);
+                            if let Ok(args) = ground.list(caller.args) {
+                                for &ty in args.iter().take(12) {
+                                    write!(&mut message, " {ty:?}={:?}", ground.node(ty))
+                                        .expect("formatting into AString cannot fail");
+                                }
+                            }
+                            ancestor = seen.parents[ancestor];
+                        }
+                        describe_checked_types(entry, &sig_view, alloc, &mut message);
+                    }
+                    if matches!(err, BuildError::Malformed { .. }) {
+                        describe_checked_types(entry, &sig_view, alloc, &mut message);
+                        describe_adt_arities(&world, subst.ground.view(), &mut message);
                     }
                     if matches!(err, BuildError::Malformed { .. } | BuildError::MalformedField { .. }) {
                         let krate = names.krate(info.krate);
