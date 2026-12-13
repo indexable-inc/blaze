@@ -1103,6 +1103,34 @@ impl<'a> CrateNames<'a> {
         }
     }
 
+    /// The extern block declaring an item, including one emitted by a macro call in the block.
+    /// ABI and link attributes are properties of the same block.
+    pub(crate) fn foreign_block_site(&self, mut at: At, mut idx: ItemIndex) -> Result<Option<(At, ItemIndex)>, &'static str> {
+        // Bounded by expansion count + 1 so even a malformed cycle cannot loop forever (rule 18).
+        for _ in 0..=self.expansions.len() {
+            let (_, outline) = self.outline_at(at).ok_or("missing enclosing declaration outline")?;
+            let entry = usize::try_from(idx.0)
+                .ok()
+                .and_then(|i| outline.items().get(i))
+                .ok_or("missing enclosing declaration outline")?;
+            if let Some(parent) = entry.parent {
+                return Ok(matches!(outline.item(parent).detail, blaze_surface::ItemDetail::ExternBlock { .. }).then_some((at, parent)));
+            }
+            let At::Expansion(call) = at else {
+                return Ok(None);
+            };
+            let Some(place) = self.tables.calls.get(&call).and_then(|src| src.place) else {
+                return Ok(None);
+            };
+            let Some(parent_at) = place.text else {
+                return Ok(None);
+            };
+            at = parent_at;
+            idx = place.item;
+        }
+        Ok(None)
+    }
+
     /// The module path of `module` (`krate::a::b`), walked or made.
     pub fn path_of(&self, module: ItemKey) -> Option<&str> {
         if let Some(&i) = self.tree.by_key.get(&module) {
