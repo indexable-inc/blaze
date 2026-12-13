@@ -513,7 +513,7 @@ impl fmt::Display for ParentError {
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
-            ParentError::NoHome => write!(f, "{rule}: `HOME` is not set, and the records folder `{RECORDS}` is beneath it"),
+            ParentError::NoHome => write!(f, "{rule}: neither `BLAZE_HOME` nor `HOME` is set, and the records folder `{RECORDS}` is beneath it"),
             ParentError::Wire(why) => write!(f, "{rule}: the program's run wire: {why}"),
             ParentError::UndeclaredSlot { slot } => write!(f, "{rule}: the program asked for slot {slot}, which this parent never declared"),
             ParentError::Full => write!(f, "{rule}: the program asked for more than {MOST_SLOTS} functions"),

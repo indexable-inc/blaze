@@ -2462,17 +2462,13 @@ pub(crate) fn native_image_for_cached<'r>(
         match decoded.send {
             None => return Ok(crate::engine_native::ProgramImage { key: decoded.key, send: None }),
             Some((load_mode, words, items)) => {
-                if let Some(home) = standing.native.home {
+                if let Some(home_root) = standing.native.home_root {
                     let refused = |words: &str| crate::engine_native::NativeError::Send {
                         words: crate::work::held_str(words, standing.native.words),
                     };
                     let hex_buf = bstd::mem::format_in!(frame, "{}", MemoHex(&decoded.key.0.0));
-                    let records = bstd::path::Path::new(crate::run_parent::RECORDS)
-                        .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?;
-                    let dir = standing
-                        .native
-                        .fs
-                        .home(cx, home, &records)
+                    let dir = home_root
+                        .open_subpath(cx, &standing.native.fs, crate::run_parent::RECORDS, frame)
                         .map_err(|why| refused(bstd::mem::format_in!(frame, "the records folder: {why}").as_str()))?;
                     let file = bstd::path::Path::new(hex_buf.as_str())
                         .map_err(|why| refused(bstd::mem::format_in!(frame, "{why}").as_str()))?;

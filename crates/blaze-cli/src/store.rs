@@ -3228,4 +3228,72 @@ mod after_answer_commit_tests {
             Ok(_) => panic!("missing home variables must be refused"),
         }
     }
+
+    /// Causal regression for Wave 25B `$BLAZE_HOME` run/records unification (Rule 23, Rule 30):
+    /// `engine_native::send_of`, `engine_start::native_image_for_cached`, `build::bundle`,
+    /// `own_process::run_own`, and `test_drive` all resolve `run_parent::RECORDS` through
+    /// [`HomeRoot::open_subpath`] / [`HomeRoot::format_subpath`], so a native library record
+    /// published under `$BLAZE_HOME/run/records/` is found at the exact `BLAZE_LAUNCH_STORE`
+    /// path and NEVER leaks into `$HOME/.blaze/run/records/`.
+    #[test]
+    fn home_root_unifies_run_records_between_engine_native_and_own_process() {
+        let io = Io::simulated(SimWorld::new(98, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
+        let fs = io.need_fs().expect("fs");
+        let frame = cx.frame();
+        let heap = blaze_own::testing::heap();
+
+        let vars_bh = bstd::env::Vars::from_pairs_in(
+            &[("HOME", "/user-home"), ("BLAZE_HOME", "/isolated/smoke-home/")],
+            heap.shared(),
+        );
+        let env_bh = bstd::env::Env::from_vars(vars_bh);
+        let root_bh = HomeRoot::from_env(Some(&env_bh)).expect("from_env").expect("root");
+        assert!(root_bh == HomeRoot::BlazeHome("/isolated/smoke-home/"));
+
+        assert_eq!(
+            root_bh.format_subpath(crate::run_parent::RECORDS, frame).as_str(),
+            "/isolated/smoke-home/run/records"
+        );
+        assert_eq!(
+            root_bh.format_subpath(blaze_paths::home::EXTENTS, frame).as_str(),
+            "/isolated/smoke-home/store/extents"
+        );
+
+        let writer_dir = root_bh
+            .open_subpath(&cx, &fs, crate::run_parent::RECORDS, frame)
+            .expect("engine_native open_subpath");
+        let lib_name = Path::new("0123456789abcdef").expect("lib name");
+        writer_dir
+            .publish(&cx, &lib_name, bstd::fs::Content::bytes(b"native-elf-bytes"), bstd::fs::Durable::No)
+            .expect("publish native lib");
+
+        let reader_dir = root_bh
+            .open_subpath(&cx, &fs, crate::run_parent::RECORDS, frame)
+            .expect("own_process open_subpath");
+        assert!(reader_dir.stat(&cx, &lib_name).expect("stat reader").is_some());
+        assert!(
+            fs.root()
+                .stat(&cx, &Path::new("isolated/smoke-home/run/records/0123456789abcdef").expect("abs path"))
+                .expect("stat isolated")
+                .is_some(),
+            "native record must live directly under BLAZE_HOME/run/records"
+        );
+        assert!(
+            fs.root()
+                .stat(&cx, &Path::new("user-home/.blaze/run/records/0123456789abcdef").expect("home path"))
+                .expect("stat user home")
+                .is_none(),
+            "BLAZE_HOME must never leak native records into HOME/.blaze/run/records"
+        );
+
+        let vars_home = bstd::env::Vars::from_pairs_in(&[("HOME", "/user-home/")], heap.shared());
+        let env_home = bstd::env::Env::from_vars(vars_home);
+        let root_home = HomeRoot::from_env(Some(&env_home)).expect("from_env home").expect("root");
+        assert!(root_home == HomeRoot::UserHome("/user-home/"));
+        assert_eq!(
+            root_home.format_subpath(crate::run_parent::RECORDS, frame).as_str(),
+            "/user-home/.blaze/run/records"
+        );
+    }
 }

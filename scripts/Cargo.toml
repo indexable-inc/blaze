@@ -56,6 +56,8 @@ blaze-pins.workspace = true
 edition.workspace = true
 # Canonical `.blaze/` checkout and home paths (`smoke`, `homes`).
 blaze-paths.workspace = true
+# Verified pinned toolchain shelf manifest reading (`smoke`).
+blaze-toolchain.workspace = true
 
 [dev-dependencies]
 # Script tests: a test's root allocator (`blaze_own::testing::heap()`, D102).

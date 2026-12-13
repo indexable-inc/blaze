@@ -656,10 +656,14 @@ fn send_of<'w>(cx: &Cx, key: Key, payload: &[u8], crates: &[CrateIn<'_>], platfo
             items.push(item);
         }
     }
-    // The file the child opens, under the command's own home (a folder only its user writes).
-    let Some(home) = ask.home else { return Err(refused("HOME is not set, so the records folder has no place")) };
-    let records = bstd::path::Path::new(crate::run_parent::RECORDS).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?;
-    let dir = ask.fs.home(cx, home, &records).map_err(|why| refused(bstd::mem::format_in!(scratch, "the records folder: {why}").as_str()))?;
+    // The file the child opens, under the command's canonical home root (`$BLAZE_HOME/run/records`
+    // or `$HOME/.blaze/run/records`, matching `own_process.rs` and `test_drive.rs`).
+    let Some(home_root) = ask.home_root else {
+        return Err(refused("BLAZE_HOME and HOME are not set, so the records folder has no place"));
+    };
+    let dir = home_root
+        .open_subpath(cx, &ask.fs, crate::run_parent::RECORDS, scratch)
+        .map_err(|why| refused(bstd::mem::format_in!(scratch, "the records folder: {why}").as_str()))?;
     let hex = bstd::mem::format_in!(scratch, "{}", Hex(&key.0.0));
     let name = bstd::path::Path::new(hex.as_str()).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?;
     if dir.stat(cx, &name).map_err(|why| refused(bstd::mem::format_in!(scratch, "{why}").as_str()))?.is_none() {
