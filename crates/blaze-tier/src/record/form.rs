@@ -1356,6 +1356,7 @@ impl<'b> RecordView<'b> {
 
     /// The record back in memory, in `alloc`: what was sealed, so sealing it again encodes to
     /// these bytes.
+    #[expect(blaze::quadratic_loop_op, reason = "Record::position(i) is an O(1) indexed row accessor, not Iterator::position")]
     pub fn to_emitted<'a>(&self, alloc: Alloc<'a>) -> Emitted<'a> {
         let mut e = Emitted::new_in(alloc);
         e.is_x86_64 = self.is_x86_64();
@@ -1712,6 +1713,7 @@ impl Rows for RecordView<'_> {
 
 /// Every rule of the form (the module's documentation lists them), once, in one place: the seal
 /// runs it on the sorted record, [`read`] on the bytes.
+#[expect(blaze::quadratic_loop_op, reason = "Rows::position(i) is an O(1) indexed row accessor, not Iterator::position")]
 fn check(r: &impl Rows) -> Result<(), FormError> {
     let is_x64 = r.is_x86_64();
     let code = r.code_len();
@@ -1982,6 +1984,7 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
 /// Trap rows: by offset, one a `brk` (ARM64, 4B aligned) or `ud2` (x86-64, 2B unaligned), each
 /// inside the code, no site the form's word for none, no held register past `x30`, no subject
 /// discriminant kept past its count.
+#[expect(blaze::quadratic_loop_op, reason = "subject.discriminants is a fixed-size [u64; SUBJECT_SHOWN] (<= 4 entries)")]
 fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
     let min_trap_len = if is_x64 { 2u64 } else { u64::from(INST) };
     for i in 0..r.traps() {

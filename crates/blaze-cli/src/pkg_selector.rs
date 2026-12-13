@@ -556,8 +556,10 @@ fn load_workspace_graph(
     let virtual_tree = crate::source_tree::active_source_tree().filter(|tree| !tree.has_disk_backing());
     let tree = virtual_tree.as_deref();
     let root_toml = if let Some(tree) = tree {
-        virtual_manifest(tree, "Cargo.toml", read_buf)?
-            .ok_or(CliError::Usage("package selector: missing root Cargo.toml"))?
+        match virtual_manifest(tree, "Cargo.toml", read_buf)? {
+            Some(toml) => toml,
+            None => return Err(CliError::Usage("package selector: missing root Cargo.toml")),
+        }
     } else {
         read_buf.clear();
         root.read_range_confined(cx, &bstd::path!("Cargo.toml"), 0, MAX_MANIFEST_BYTES + 1, read_buf)?;

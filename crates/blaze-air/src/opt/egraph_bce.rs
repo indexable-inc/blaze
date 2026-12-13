@@ -966,6 +966,8 @@ fn slot_tag_write(view: View<'_>, inst: usize, tag: SlotTag) -> Option<Option<Va
     }
 }
 
+const MAX_TAG_PHIS: usize = 8;
+
 /// One full CFG scan per candidate, capped independently of function size.
 fn promote_enum_slot_tags<'a>(
     view: View<'_>,
@@ -978,7 +980,6 @@ fn promote_enum_slot_tags<'a>(
     }
     let slots = guard_vec(slot_tag_history(view, alloc), alloc);
     let n = view.blocks();
-    const MAX_TAG_PHIS: usize = 8;
     let mut nearest_merge = guard_vec(with alloc = alloc { Vec::from_elem(0u32, n) }, alloc);
     let mut phis = [(0u32, 0usize); MAX_TAG_PHIS];
     let mut phi_count = 0;

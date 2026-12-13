@@ -2036,11 +2036,22 @@ fn block_state_mut(states: &mut [BlockState], id: u32) -> Option<&mut BlockState
 /// bodies and struct literals from statement blocks when an `{` opens, and to track outer
 /// attributes (`#[cfg(..)]`) on comma-separated elements inside paren/bracket groups
 /// (`fn f(#[cfg(..)] _: [u8; m!()])`, `struct T(#[cfg(..)] [u8; m!()])`).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum WithHead {
+    #[default]
+    None,
+    /// Saw contextual `with` (or `with mut`): awaiting binding name.
+    Kw,
+    /// Saw `with [mut] <name>`: `=` promotes to `ctrl_head = true` for the `with` block.
+    Name,
+}
+
 #[derive(Clone, Copy, Default)]
 struct GroupHead {
     match_head: bool,
     ctrl_head: bool,
     in_if_let_pat: bool,
+    with_head: WithHead,
     arrow_head: bool,
     /// Outer attributes of the current comma-separated element in this paren/bracket group.
     elem_attrs: Option<Range>,
@@ -2417,14 +2428,18 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                             false
                         } else if top.ctrl_head {
                             top.ctrl_head = false;
+                            top.with_head = WithHead::None;
                             false
                         } else if top.arrow_head {
                             top.arrow_head = false;
+                            top.with_head = WithHead::None;
                             false
                         } else if top.match_head && !was_match_kw {
                             top.match_head = false;
+                            top.with_head = WithHead::None;
                             true
                         } else {
+                            top.with_head = WithHead::None;
                             was_struct_head
                         }
                     } else {
@@ -2572,6 +2587,21 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             }
             if let Some(top) = heads.last_mut() {
                 match (kind, word) {
+                    (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
+                    (TokenKind::Ident | TokenKind::RawIdent, _)
+                        if top.with_head == WithHead::Kw =>
+                    {
+                        top.with_head = WithHead::Name;
+                    }
+                    (TokenKind::Eq, _) if top.with_head == WithHead::Name => {
+                        top.with_head = WithHead::None;
+                        top.ctrl_head = true;
+                    }
+                    _ => {
+                        top.with_head = WithHead::None;
+                    }
+                }
+                match (kind, word) {
                     (TokenKind::Ident, Some("match")) if !was_dot && was_sep != 2 => {
                         top.match_head = true;
                         after_match_kw = true;
@@ -2580,6 +2610,9 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                         if !was_dot && was_sep != 2 =>
                     {
                         top.ctrl_head = true;
+                    }
+                    (TokenKind::Ident, Some("with")) if !was_dot && was_sep != 2 => {
+                        top.with_head = WithHead::Kw;
                     }
                     (TokenKind::Ident, Some("let")) if top.ctrl_head => {
                         top.in_if_let_pat = true;
@@ -2741,6 +2774,19 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
             || matches!(word, Some("move" | "async" | "return" | "yield" | "break"));
         if let Some(top) = heads.last_mut() {
             match (kind, word) {
+                (TokenKind::Ident, Some("mut")) if top.with_head == WithHead::Kw => {}
+                (TokenKind::Ident | TokenKind::RawIdent, _) if top.with_head == WithHead::Kw => {
+                    top.with_head = WithHead::Name;
+                }
+                (TokenKind::Eq, _) if top.with_head == WithHead::Name => {
+                    top.with_head = WithHead::None;
+                    top.ctrl_head = true;
+                }
+                _ => {
+                    top.with_head = WithHead::None;
+                }
+            }
+            match (kind, word) {
                 (TokenKind::Ident, Some("match")) if !was_dot && was_sep != 2 => {
                     top.match_head = true;
                     after_match_kw = true;
@@ -2749,6 +2795,9 @@ fn scan_one<'a>(text: &str, alloc: Alloc<'a>) -> Nested<'a> {
                     if !was_dot && was_sep != 2 =>
                 {
                     top.ctrl_head = true;
+                }
+                (TokenKind::Ident, Some("with")) if !was_dot && was_sep != 2 => {
+                    top.with_head = WithHead::Kw;
                 }
                 (TokenKind::Ident, Some("let")) if top.ctrl_head => {
                     top.in_if_let_pat = true;
@@ -4589,5 +4638,71 @@ mod tests {
         // Following un-gated arm must NOT inherit the previous arm's `#[cfg(..)]`.
         let live_call = call_by_name("live_call").expect("live_call call");
         assert_eq!(slice_of(live_call.attrs), "");
+    }
+
+    #[test]
+    fn with_block_scans_nested_items_and_preserves_struct_literal_with() {
+        let text = r#"fn demo(alloc: Alloc) {
+            let a = with alloc = alloc {
+                const INNER_A: usize = 1;
+                struct LocalS;
+                INNER_A
+            };
+            let b = guard(with mut alloc = alloc {
+                use core::mem::size_of;
+                size_of::<usize>()
+            }, alloc);
+            let with = S {
+                #[cfg(feature = "field_a")]
+                a: field_call!(),
+                b: plain_call!(),
+            };
+            let c = with {
+                #[cfg(feature = "field_c")]
+                a: with_lit_call!(),
+                b: after_with_lit!(),
+            };
+        }"#;
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let nested = super::scan(text, alloc);
+        assert_eq!(nested.end, super::NestedEnd::Whole);
+
+        let slice_of = |r: super::Range| {
+            let s = usize::try_from(r.start).unwrap_or(usize::MAX);
+            let e = usize::try_from(r.end).unwrap_or(usize::MAX);
+            text.get(s..e).unwrap_or("")
+        };
+        let items: std::vec::Vec<_> = nested
+            .items
+            .iter()
+            .map(|it| (it.kind, slice_of(it.range)))
+            .collect();
+        assert!(
+            items.iter().any(|(k, s)| *k == super::NestedKind::Const && s.contains("INNER_A")),
+            "const inside `with alloc = alloc {{ .. }}` must be scanned, got: {items:?}"
+        );
+        assert!(
+            items.iter().any(|(k, s)| *k == super::NestedKind::Struct && s.contains("LocalS")),
+            "struct inside `with alloc = alloc {{ .. }}` must be scanned, got: {items:?}"
+        );
+        assert!(
+            items.iter().any(|(k, s)| *k == super::NestedKind::Use && s.contains("size_of")),
+            "use inside `guard(with mut alloc = alloc {{ .. }}, alloc)` must be scanned, got: {items:?}"
+        );
+
+        let call_by_name = |name: &str| {
+            nested.calls.iter().copied().find(|c| slice_of(c.path) == name)
+        };
+        // Both `let with = S { .. }` and `with { .. }` must remain comma-entry struct literals so
+        // field `#[cfg(..)]` applies to its own field and does NOT bleed into the next field.
+        let field_call = call_by_name("field_call").expect("field_call");
+        assert_eq!(slice_of(field_call.attrs), "#[cfg(feature = \"field_a\")]");
+        let plain_call = call_by_name("plain_call").expect("plain_call");
+        assert_eq!(slice_of(plain_call.attrs), "");
+        let with_lit_call = call_by_name("with_lit_call").expect("with_lit_call");
+        assert_eq!(slice_of(with_lit_call.attrs), "#[cfg(feature = \"field_c\")]");
+        let after_with_lit = call_by_name("after_with_lit").expect("after_with_lit");
+        assert_eq!(slice_of(after_with_lit.attrs), "");
     }
 }

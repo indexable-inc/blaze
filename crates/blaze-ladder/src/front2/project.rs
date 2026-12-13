@@ -2454,26 +2454,24 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         with alloc = alloc { str_pats.push((*id, bytes.as_slice())); }
     }
 
-    use blaze_air::tys::{Callee, StmtKind};
-    use blaze_build::{BuildError, Subst};
     (|| {
-        let spell = Spelling::of(&lview).map_err(|_| BuildError::Malformed {
+        let spell = Spelling::of(&lview).map_err(|_| blaze_build::BuildError::Malformed {
             what: "an effect AIR body without its spelling",
         })?;
         let scope = body.scope(&spell);
-        let head = r.store.fns.get(&body.owner).ok_or(BuildError::MissingRecord { item: body.owner })?;
+        let head = r.store.fns.get(&body.owner).ok_or(blaze_build::BuildError::MissingRecord { item: body.owner })?;
         let sig = head.fn_sig(r.store.fn_output(body.owner).unwrap_or(head.output), r.store.tys.view());
         let body_tys = body.tys.view(&r.store.tys).map_err(EffectLowerError::TypeTable)?;
         let view = body.typeck.view(body_tys);
         let mut ground = blaze_typeck::PortableTys::new_in(output);
         let mut args = AVec::new_in(alloc);
-        let count = head.parent.checked_add(head.own).ok_or(BuildError::Malformed {
+        let count = head.parent.checked_add(head.own).ok_or(blaze_build::BuildError::Malformed {
             what: "the effect AIR generic count",
         })?;
         let mut closure_tys = blaze_typeck::PortableTys::new_in(alloc);
         let mut closures = AVec::with_capacity_in(done.closures.len(), alloc);
         for ordinal in 0..done.closures.len() {
-            let ordinal = u32::try_from(ordinal).map_err(|_| BuildError::Malformed {
+            let ordinal = u32::try_from(ordinal).map_err(|_| blaze_build::BuildError::Malformed {
                 what: "the effect AIR closure ordinal",
             })?;
             closures.push(blaze_build::layout::closure_facts(&view, done, ordinal, count, &mut closure_tys, alloc)?);
@@ -2485,34 +2483,34 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
             deref: deref_fns, index: index_fns, fn_traits: fn_trait_methods, drop,
         };
         let consts = super::by_origin::const_params_of(r.names, r.keys, r.store, body.owner)
-            .map_err(|_| BuildError::MissingRecord { item: body.owner })?;
+            .map_err(|_| blaze_build::BuildError::MissingRecord { item: body.owner })?;
         for param in 0..count {
             let node = if consts.binary_search_by_key(&param, |&(index, _)| index).is_ok() {
                 PNode::ConstParam(param)
             } else {
                 PNode::Param(param)
             };
-            args.push(ground.intern(node).map_err(|_| BuildError::Malformed {
+            args.push(ground.intern(node).map_err(|_| blaze_build::BuildError::Malformed {
                 what: "an effect AIR generic parameter",
             })?);
         }
-        let mut subst = Subst { args: &args, ground: &mut ground, scratch: alloc };
+        let mut subst = blaze_build::Subst { args: &args, ground: &mut ground, scratch: alloc };
         let air = match closure {
             None => blaze_build::lower_checked_to_air(&view, done, &sig, &mut subst, &facts, output),
             Some(expr) => {
                 let position = done.closures.column::<0>().iter().position(|&id| id == expr)
-                    .ok_or(BuildError::Malformed { what: "the effect AIR closure ordinal" })?;
+                    .ok_or(blaze_build::BuildError::Malformed { what: "the effect AIR closure ordinal" })?;
                 let (which, _, _) = closures[position];
                 blaze_build::lower_closure_to_air(&view, done, expr, which, &mut subst, &facts, output)
             }
         }?;
         let air = Covariant::new(air, output);
-        let verified = air.body.verify().map_err(BuildError::AirBody)?;
+        let verified = air.body.verify().map_err(blaze_build::BuildError::AirBody)?;
         let view = verified.view();
         let mut calls = AVec::new_in(output);
         for (&callee, target) in view.callees.iter().zip(&air.callees) {
             match (callee, target) {
-                (Callee::FnItem { args, .. } | Callee::Method { args, .. } | Callee::Intrinsic { args, .. }, blaze_build::CalleeTarget::Direct(instance)) => {
+                (blaze_air::tys::Callee::FnItem { args, .. } | blaze_air::tys::Callee::Method { args, .. } | blaze_air::tys::Callee::Intrinsic { args, .. }, blaze_build::CalleeTarget::Direct(instance)) => {
                     calls.push((args, instance.args));
                 }
                 _ => {}
@@ -2520,11 +2518,11 @@ fn lower_effect_ir_in<'n, 'a, S: NamesSource<'n>>(
         }
         let mut drops = AVec::new_in(output);
         for row in view.statements {
-            if let StmtKind::DropWith { place, ctx, .. } = row.kind {
+            if let blaze_air::tys::StmtKind::DropWith { place, ctx, .. } = row.kind {
                 let place = view.places[place.index()].ty;
                 let context = view.locals[ctx.index()].ty;
                 let args = ground.intern_list(&[air.ground_types[place.index()], air.ground_types[context.index()]])
-                    .map_err(|_| BuildError::Malformed { what: "effect AIR contextual drop arguments" })?;
+                    .map_err(|_| blaze_build::BuildError::Malformed { what: "effect AIR contextual drop arguments" })?;
                 drops.push(((place, context), args));
             }
         }
@@ -3274,26 +3272,25 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                 } else {
                     None
                 };
-                use EffectBodyRefusal::Unavailable;
                 let materialized: Result<EffectAir<'a>, EffectBodyRefusal> = match target {
-                    None => Err(Unavailable("no lowering target for callee owner")),
+                    None => Err(EffectBodyRefusal::Unavailable("no lowering target for callee owner")),
                     Some(t) => (|| {
-                        let mut callee_body = lower_made(r, prepared, t).map_err(|_| Unavailable("lower_made failed"))?;
+                        let mut callee_body = lower_made(r, prepared, t).map_err(|_| EffectBodyRefusal::Unavailable("lower_made failed"))?;
                         if !callee_body.typeck.inline_fors.is_empty() {
                             super::inline_for::expand_concrete_body(r, prepared, &mut callee_body)
-                                .map_err(|_| Unavailable("callee inline_for expansion failed"))?;
+                                .map_err(|_| EffectBodyRefusal::Unavailable("callee inline_for expansion failed"))?;
                         }
                         let callee_view = callee_body.lowered.view();
-                        let spell = Spelling::of(&callee_view).map_err(|_| Unavailable("spelling failed"))?;
+                        let spell = Spelling::of(&callee_view).map_err(|_| EffectBodyRefusal::Unavailable("spelling failed"))?;
                         let scope = callee_body.scope(&spell);
-                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(|_| Unavailable("callee check_body failed"))?;
+                        let callee_done = super::check::check_body(r, &callee_body, &scope).map_err(|_| EffectBodyRefusal::Unavailable("callee check_body failed"))?;
                         if !callee_done.diags.is_empty() {
-                            return Err(Unavailable("callee typeck produced diagnostics"));
+                            return Err(EffectBodyRefusal::Unavailable("callee typeck produced diagnostics"));
                         }
                         let closure_expr = match body_key {
                             EffectInst::Item { .. } => None,
                             EffectInst::Closure { ordinal, .. } => {
-                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or(Unavailable("closure ordinal out of range"))?)
+                                Some(*callee_done.closures.column::<0>().get(ordinal as usize).ok_or(EffectBodyRefusal::Unavailable("closure ordinal out of range"))?)
                             }
                         };
                         let ir = lower_effect_ir(r, &callee_body, &callee_done, closure_expr, alloc)
