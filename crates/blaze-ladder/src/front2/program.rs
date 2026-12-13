@@ -2088,6 +2088,18 @@ pub(super) fn item_at<'n, S: super::source::NamesSource<'n>>(names: S, lib: LibK
     }
 }
 
+/// Qualify only after resolving link_name, including macro-expanded aliases.
+fn foreign_symbol<'n, S: super::source::NamesSource<'n>>(
+    names: S, store: &Store<'n>, key: ItemKey, lib: LibKey, symbol: &str,
+) -> Result<Box<str>, Front2Refusal> {
+    let dll = super::links::raw_dylib(names, store, key, lib)
+        .map_err(|why| Front2Refusal::Attrs { function: symbol.into(), why: why.into() })?;
+    Ok(match dll {
+        Some(dll) => format!("{dll}!{symbol}").into_boxed_str(),
+        None => symbol.into(),
+    })
+}
+
 /// Static `k`'s C symbol when an `extern` block declares it, the ONE rule the eager program
 /// and the lazy one name a foreign static by (statics.rs `static_values`): a module-level
 /// block's by its names row's `extern_abi` ([`head_abi::placed_fn`]), a block in a body's by
@@ -2126,7 +2138,8 @@ pub(super) fn foreign_static_symbol<'n, S: super::source::NamesSource<'n>>(names
     let values_at = super::links::values_key(names, store, lib);
     let symbols = symbols_of(names, lib, values_at, text, row_path.text(), store.work_alloc()).map_err(said)?;
     let declared = super::panic_entry::local_name(store, k).map_err(|why| Box::<str>::from(why.form()))?;
-    Ok(Some(Box::from(symbols.link_name.as_deref().or(declared).unwrap_or(row_path.ident()))))
+    let name = symbols.link_name.as_deref().or(declared).unwrap_or(row_path.ident());
+    foreign_symbol(names, store, k, lib, name).map(Some).map_err(said)
 }
 
 /// Where `lib`'s text begins ([`item_at`]) and the abi of the `extern` block declaring it
