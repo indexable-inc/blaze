@@ -751,7 +751,8 @@ pub(super) fn emit_tls_specials_if_row_present<D: blaze_core::Driver>(
     frame: &Frame,
     heap: &'static blaze_own::Heap,
 ) -> Result<Option<(CodeKey, CodeKey)>, CliError> {
-    if (0..outcomes_len).any(|row| walk.kind(row) == RowKind::ThreadLocal) {
+    // ARM64 PE uses the loader's TLS directory. Only indexed TLS needs runtime records.
+    if builder.needs_indexed_tls() && (0..outcomes_len).any(|row| walk.kind(row) == RowKind::ThreadLocal) {
         Ok(Some(emit_tls_specials_into_codes(codes, builder, frame, heap)?))
     } else {
         Ok(None)
@@ -1477,7 +1478,7 @@ pub(super) fn assemble_export_rows<'p, 'n, D: blaze_core::Driver>(
             }
             Some(TlsRuntime { descriptor: tls_desc_sym, ender: tls_ender_sym })
         }
-        None if detected_tls => {
+        None if detected_tls && builder.needs_indexed_tls() => {
             // Fused parallel assemble discovered a function referencing TLS without any
             // `RowKind::ThreadLocal` row in `walk`: emit the two tiny TLS runtime specials now
             // into `lent` via a local `HomeCodeStore`, materialize them into `export_bump`, and

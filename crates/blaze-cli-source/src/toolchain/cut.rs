@@ -20,7 +20,7 @@ use blaze_manifest::lock::{Checksum, Lock, LockId, LockSource};
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
-use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
+use blaze_toolchain::side::{CANONICAL_RELEASE_TARGETS, SideTriple, TargetSide, cut_triples};
 use blaze_toolchain::{ToolchainId, ToolchainView};
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
@@ -28,15 +28,6 @@ use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, Target
 pub(super) const ANSWERS_PATH: &str = "pins/answers/rustc.json";
 /// Recorded Blaze-own target answers path relative to a Blaze repository root.
 pub(super) const OWN_TARGETS_PATH: &str = "pins/answers/own_targets.json";
-
-/// Canonical release targets matching `scripts-release/src/bin/toolchain_cut.rs`.
-const CANONICAL_RELEASE_TARGETS: &[&str] = &[
-    "aarch64-apple-darwin",
-    "aarch64-unknown-linux-gnu",
-    "x86_64-unknown-linux-gnu",
-    "x86_64-pc-windows-msvc",
-    "wasm64-blaze-wasip1",
-];
 
 /// Features asked of `sysroot` beyond its default (`panic-unwind`), matching `toolchain_cut`.
 const SYSROOT_FEATURES: &[&str] = &["backtrace"];

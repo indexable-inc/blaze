@@ -1063,10 +1063,11 @@ fn ensure_output_parent_dir_send(
             let dir_path = Path::new(dir).map_err(OutputIoWorkerError::OutputPath)?;
             let _ = fs.home(cx, parent, &dir_path).map_err(OutputIoWorkerError::OutputHome)?;
             if cx.is_simulated() {
-                let base = if parent == "/" {
+                let below = blaze_paths::strip_absolute_prefix(parent).expect("parsed absolute output parent");
+                let base = if below.is_empty() {
                     fs.root()
                 } else {
-                    let path = Path::new(parent.trim_start_matches('/')).map_err(OutputIoWorkerError::OutputPath)?;
+                    let path = Path::new(below).map_err(OutputIoWorkerError::OutputPath)?;
                     fs.home(cx, "/", &path).map_err(OutputIoWorkerError::OutputHome)?
                 };
                 match base.make_dir(cx, &dir_path, Durable::No) {
@@ -1074,6 +1075,13 @@ fn ensure_output_parent_dir_send(
                     Err(err) if err.kind == FsKind::Exists => {}
                     Err(err) => return Err(OutputIoWorkerError::WriteOutput(err)),
                 }
+            }
+            #[cfg(windows)]
+            if !cx.is_simulated() {
+                // Fs::home opens a capability for a directory that may not exist yet.
+                // The native executable writer creates its staging file directly in it.
+                std::fs::create_dir_all(std::path::Path::new(parent).join(dir))
+                    .map_err(|error| windows_output_error("create executable parent", error))?;
             }
             #[cfg(unix)]
             if !cx.is_simulated() {
@@ -1096,7 +1104,8 @@ fn output_location(
     path: &str,
     shared: SharedAlloc<'static>,
 ) -> Result<(Dir<ReadWrite>, Path), OutputIoWorkerError> {
-    let target = parse_output_target(path).map_err(|why| OutputIoWorkerError::BadOutputPath {
+    let mut normalized = String::new_in(shared);
+    let target = fs_output_target(cx, path, &mut normalized).map_err(|why| OutputIoWorkerError::BadOutputPath {
         path: String::from_str_in(path, shared),
         why,
     })?;
@@ -1183,23 +1192,26 @@ pub(super) fn parse_output_target(raw: &str) -> Result<OutputTarget<'_>, OutputP
     if raw.is_empty() {
         return Err(OutputPathIssue::Empty);
     }
-    if raw.ends_with('/') {
+    let below = blaze_paths::strip_absolute_prefix(raw);
+    let drive = below.is_some() && !raw.starts_with('/');
+    if raw.ends_with('/') || (drive && raw.ends_with('\\')) {
         return Err(OutputPathIssue::IsDirectory);
     }
-    if raw.starts_with('/') {
-        let Some((folder, file)) = raw.rsplit_once('/') else {
-            return Err(OutputPathIssue::NoSeparator);
-        };
+    if let Some(below) = below {
+        let root_len = raw.len() - below.len();
+        let (folder, file) = if drive { blaze_paths::split_parent(raw) } else { raw.rsplit_once('/') }
+            .ok_or(OutputPathIssue::NoSeparator)?;
         if file.is_empty() || file == "." || file == ".." {
             return Err(OutputPathIssue::InvalidFileName);
         }
-        if folder.is_empty() {
+        if folder.len() < root_len {
             return Err(OutputPathIssue::FilesystemRoot);
         }
-        let Some((parent, dir)) = folder.rsplit_once('/') else {
-            return Err(OutputPathIssue::InvalidDirectory);
-        };
-        let parent = if parent.is_empty() { "/" } else { parent };
+        let (parent, dir) = if drive { blaze_paths::split_parent(folder) } else { folder.rsplit_once('/') }
+            .ok_or(OutputPathIssue::InvalidDirectory)?;
+        // The last split consumes the root separator for /dir/file and D:\dir\file.
+        // Keep it: D: alone denotes the drive's current directory.
+        let parent = if parent.len() < root_len { &raw[..root_len] } else { parent };
         if dir.is_empty() || dir == "." || dir == ".." {
             return Err(OutputPathIssue::DottedDirectory);
         }
@@ -1216,10 +1228,39 @@ pub(super) fn parse_output_target(raw: &str) -> Result<OutputTarget<'_>, OutputP
     }
 }
 
+/// bstd paths below a root use forward slashes, including simulated home directories.
+fn fs_output_target<'a>(
+    cx: &Cx,
+    raw: &'a str,
+    normalized: &'a mut String<SharedAlloc<'static>>,
+) -> Result<OutputTarget<'a>, OutputPathIssue> {
+    let target = parse_output_target(raw)?;
+    let normalize = match target {
+        OutputTarget::Absolute { parent, .. } if !parent.starts_with('/') => {
+            // A native Unix writer would interpret the same drive path as a relative name.
+            if !cfg!(windows) && !cx.is_simulated() {
+                return Err(OutputPathIssue::InvalidDirectory);
+            }
+            cx.is_simulated() && parent.contains('\\')
+        }
+        OutputTarget::Absolute { .. } => false,
+        OutputTarget::Relative(_) => cfg!(windows) && raw.contains('\\') && !raw.starts_with('\\'),
+    };
+    if normalize {
+        for c in raw.chars() {
+            normalized.push(if c == '\\' { '/' } else { c });
+        }
+        parse_output_target(normalized.as_str())
+    } else {
+        Ok(target)
+    }
+}
+
 /// Ensures the parent directory of `output_path` exists before zero-copy cloning a JIT launcher
 /// directly into place.
 pub(super) fn ensure_output_parent_dir(cx: &Cx, fs: &Fs, output_path: &str, heap: &'static blaze_own::Heap) -> Result<(), CliError> {
-    let target = parse_output_target(output_path).map_err(|why| {
+    let mut normalized = String::new_in(heap.shared());
+    let target = fs_output_target(cx, output_path, &mut normalized).map_err(|why| {
         box_err(ExportCliError::BadOutputPath { path: owned_str(output_path, heap.alloc()), why }, heap)
     })?;
     ensure_output_parent_dir_send(cx, fs, target, heap.shared())
@@ -1252,22 +1293,10 @@ pub(super) fn read_existing_output_file<'f>(
     label: &'static str,
     heap: &'static blaze_own::Heap,
 ) -> Result<Option<bstd::mem::Bytes<'f>>, CliError> {
-    let target = parse_output_target(path_str).map_err(|why| {
-        box_err(ExportCliError::BadOutputPath { path: owned_str(path_str, heap.alloc()), why }, heap)
-    })?;
+    let (dir, path) = output_location(cx, fs, path_str, heap.shared())
+        .map_err(|err| err.into_cli_error(heap))?;
     let mut bytes = bstd::mem::Bytes::new_in(frame, label);
-    let read_res = match target {
-        OutputTarget::Relative(rel) => {
-            let path = Path::new(rel).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            fs.root().read_all(cx, &path, &mut bytes)
-        }
-        OutputTarget::Absolute { parent, dir, file } => {
-            let dir_path = Path::new(dir).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            let file_path = Path::new(file).map_err(|e| box_err(ExportCliError::OutputPath(e), heap))?;
-            let out_dir = fs.home(cx, parent, &dir_path).map_err(|e| box_err(ExportCliError::OutputHome(e), heap))?;
-            out_dir.read_all(cx, &file_path, &mut bytes)
-        }
-    };
+    let read_res = dir.read_all(cx, &path, &mut bytes);
     match read_res {
         Ok(_) => Ok(Some(bytes)),
         Err(err) if err.kind == FsKind::NotFound => Ok(None),

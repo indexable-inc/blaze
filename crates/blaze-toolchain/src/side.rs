@@ -28,6 +28,17 @@ use crate::record::{Role, ToolchainView};
 /// `wasm32-wasip1` modules (blaze-proc-macro `module.rs`, `script.rs`).
 pub const MACRO_TRIPLE: &str = "wasm32-wasip1";
 
+/// Target side of the pinned release shelf. The release cutter and the CLI's
+/// in-process workspace cut must request the same triples to produce the same id.
+pub const CANONICAL_RELEASE_TARGETS: &[&str] = &[
+    "aarch64-apple-darwin",
+    "aarch64-pc-windows-msvc",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "wasm64-blaze-wasip1",
+];
+
 mod sealed {
     pub trait Sealed {}
     impl Sealed for super::TargetSide {}

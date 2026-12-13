@@ -219,6 +219,11 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
+    /// Whether an exported executable needs the indexed TLS getter and ender.
+    pub fn needs_indexed_tls(&self) -> bool {
+        TlsAbi::for_machine(blaze_emit::opt::portable_machine(self.isa)) == TlsAbi::Indexed
+    }
+
     /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
     /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
@@ -525,6 +530,27 @@ impl Names for InstanceNames<'_> {
     /// [`Routed`] puts the two together for a tier behind the seam.
     fn routines(&self) -> blaze_tier::RoutinePlaces {
         blaze_tier::RoutinePlaces::NONE
+    }
+}
+
+/// Select the descriptor from the target of the code, independently of the build host.
+/// Untargeted JIT names continue to describe the launcher's indexed runtime.
+struct TargetNames<'a> {
+    names: &'a InstanceNames<'a>,
+    tls: TlsAbi,
+}
+
+impl Names for TargetNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::TlsDesc => Some(Named::Symbol(self.tls.descriptor())),
+            Outside::TlsGetter => self.tls.getter().map(Named::Symbol),
+            _ => self.names.name(of),
+        }
+    }
+
+    fn routines(&self) -> blaze_tier::RoutinePlaces {
+        self.names.routines()
     }
 }
 
@@ -2027,8 +2053,9 @@ impl<'s> RecordRun<'s> {
 #[cfg(test)]
 mod entry_tests {
     use super::{
-        DirectIselAttempt, EntryView, InstanceNames, emit_code_record_for_machine_with_profile_and_abi_tracked,
-        make_getter_entry, read_record, statics,
+        DirectIselAttempt, EntryView, InstanceNames, ItemKey, RecordView, Space, emit_code_record_for_machine,
+        emit_code_record_for_machine_with_profile_and_abi_tracked, export_machine, make_entry, make_getter_entry,
+        read_record, statics, tls_desc_symbol, tls_getter_symbol, tls_symbol,
     };
     use crate::front2::builtins_shim::Routines;
     use crate::tls_index::make_ender_entry;

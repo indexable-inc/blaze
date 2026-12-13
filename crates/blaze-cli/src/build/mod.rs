@@ -1,7 +1,6 @@
 //! `blaze build [dir] [-p pkg] [--bin name] [-o output_path] [--jit | --aot-experimental]`:
-//! builds either a fast slot-based JIT + persisted PGO launcher binary (default / `--jit`) or a
-//! standalone native AArch64 executable (`--aot-experimental`, Mach-O on macOS arm64 / ELF PIE on
-//! Linux arm64).
+//! builds a slot-based JIT + persisted PGO launcher binary or a standalone native executable.
+//! Cross-target and Windows ARM64 builds default to standalone export (`--emit=standalone`).
 //!
 //! Lifecycle & CAS-root map:
 //! ```text
@@ -101,7 +100,7 @@ use walk_cache::{
 const EXPORT_FRAME_RESERVE: usize = 16 << 30;
 
 /// A specified executable path, or a binary name under the requested output directory.
-/// Omitting both output flags keeps the existing single-target binary path.
+/// Derive the executable suffix from the target even when cross-compiling. Preserve explicit `-o`.
 pub(crate) fn output_path_in<'f>(
     flags: &crate::Flags<'_>,
     target: TargetTriple,
@@ -111,8 +110,18 @@ pub(crate) fn output_path_in<'f>(
     if let Some(path) = flags.output {
         return Some(frame.alloc_str(path));
     }
+    let suffix = if matches!(target.object_format(), crate::graph::ObjectFormat::CoffPe32Plus)
+        && !bin.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+    {
+        ".exe"
+    } else {
+        ""
+    };
+    let out_dir = flags.out_dir.map(|dir| {
+        if cfg!(windows) { dir.trim_end_matches(['/', '\\']) } else { dir.trim_end_matches('/') }
+    });
     if flags.multi_target_count() > 1 {
-        let dir = flags.out_dir.unwrap_or("target/blaze").trim_end_matches('/');
+        let dir = out_dir.unwrap_or("target/blaze");
         let triple = target.as_str();
         return Some(blaze_own::text::format(frame, core::format_args!("{dir}/{triple}/{bin}")).into_bump_str());
     }
@@ -139,6 +148,14 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
             "pass either --compile-all or --aot-experimental, not both (`--compile-all` eagerly compiles JIT code records without AOT linking)",
         ));
     }
+    if flags.compile_all
+        && (flags.target_triple()? == TargetTriple::Aarch64PcWindowsMsvc
+            || flags.targets().contains(&TargetTriple::Aarch64PcWindowsMsvc))
+    {
+        return Err(CliError::Usage(
+            "Windows ARM64 has no JIT launcher for `--compile-all` or `--emit=precompiled`; use `--emit=standalone`",
+        ));
+    }
     if flags.bundle.is_some() && flags.aot_experimental {
         return Err(CliError::Usage(
             "pass either --bundle=<hot|all> or --aot-experimental, not both",
@@ -155,24 +172,22 @@ fn check_export_flags(flags: &crate::Flags<'_>) -> Result<(), CliError> {
 
 /// Build output mode selected for `blaze build`:
 /// - default / `--jit` host build (primary): fast slot-based JIT + persisted PGO launcher binary (no whole-program walk/LTO/link).
-/// - `--aot-experimental` or cross-target `--target <TRIPLE>`: standalone AOT Mach-O/ELF export with LTO + persisted PGO.
+/// - `--emit=standalone`, cross-target, or Windows ARM64: native Mach-O/ELF/PE export with LTO + persisted PGO.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum BuildMode {
     JitOnCall,
     StandaloneAot,
 }
 
-/// Sans-IO build mode selector (Rule 14): defaults to slot-based JIT + persisted PGO (`--jit`)
-/// for host builds, selects standalone AOT for `--aot-experimental` or cross-target `--target`,
-/// refuses `--jit` on non-host targets loudly (Rule 3), refuses both flags together, and guides
-/// users who pass legacy `--release` alone.
+/// Windows ARM64 needs the PE loader for static TLS. Use standalone export for the
+/// default build and diagnose explicit launcher requests before starting compilation.
 fn select_build_mode(target: TargetTriple, jit: bool, aot_experimental: bool, release: bool) -> Result<BuildMode, CliError> {
     if jit && aot_experimental {
         return Err(CliError::Usage("pass either --jit or --aot-experimental, not both"));
     }
     if !jit && !aot_experimental && release {
         return Err(CliError::Usage(
-            "`--release` alone is deprecated on `blaze build`: default `blaze build` (or `--jit`) uses slot-based JIT + persisted PGO; pass `--aot-experimental` for experimental standalone AOT export",
+            "`--release` alone is deprecated on `blaze build`: pass `--emit=standalone` or `--aot-experimental` for standalone AOT export",
         ));
     }
     if jit && !target.is_host() {
@@ -180,7 +195,12 @@ fn select_build_mode(target: TargetTriple, jit: bool, aot_experimental: bool, re
             "`--jit` runs on the host launcher and cannot cross-compile; omit `--jit` or pass `--aot-experimental` with `--target <TRIPLE>`",
         ));
     }
-    if aot_experimental || !target.is_host() {
+    if jit && target == TargetTriple::Aarch64PcWindowsMsvc {
+        return Err(CliError::Usage(
+            "Windows ARM64 has no launcher for `--jit`; use `--emit=standalone`",
+        ));
+    }
+    if aot_experimental || !target.is_host() || target == TargetTriple::Aarch64PcWindowsMsvc {
         Ok(BuildMode::StandaloneAot)
     } else {
         Ok(BuildMode::JitOnCall)
@@ -265,6 +285,9 @@ pub(crate) fn command(
         .unwrap_or(crate::code_pool::FailurePolicy::KeepGoing);
     if !flags.quiet {
         crate::print_blaze_version_with_policy(cx, out, failure_policy)?;
+        if target == TargetTriple::Aarch64PcWindowsMsvc && target.is_host() && !flags.aot_experimental {
+            err.line(cx, "note: Windows ARM64 builds a standalone executable by default")?;
+        }
         if flags.emit.is_none()
             && (flags.aot_experimental
                 || flags.compile_all
