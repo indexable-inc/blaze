@@ -3323,6 +3323,118 @@ mod tests {
         ok(std::fs::remove_dir_all(root));
     }
 
+    #[test]
+    fn what_names_nothing_fails() {
+        let root = dir("nothing");
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let seen = run(
+            &mut driver,
+            vec![
+                Effect::Unwatch { tag: Tag(1) },
+                Effect::Unlisten { tag: Tag(2) },
+                Effect::Recv { conn: Conn(77), most: 8, into: b"kept".to_vec(), tag: Tag(3) },
+                Effect::Hangup { conn: Conn(77), tag: Tag(4) },
+                Effect::Connect { at: Address::Unix(name("nobody")), options: crate::sockopt::Tcp::DEFAULT, tag: Tag(5) },
+                Effect::Kill { tag: Tag(6) },
+            ],
+        );
+        assert_eq!(seen.keys().copied().collect::<Vec<_>>(), [1, 2, 3, 4, 5]);
+        assert!(matches!(&seen[&3], Done::Broken { buffer, .. } if buffer == b"kept"), "{seen:?}");
+        assert!(
+            seen.iter().all(|(tag, it)| *tag == 3 || matches!(it, Done::Failed(_))),
+            "{seen:?}"
+        );
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn timers_fire_in_their_order() {
+        let root = dir("timers");
+        let mut driver = Iocp::new(root.path(), 1).unwrap();
+        let mut effects: Vec<Effect> = (0..3)
+            .map(|n| Effect::Timer { after: Duration::from_millis(10 * (3 - n)), tag: Tag(n) })
+            .collect();
+        effects.push(Effect::Timer { after: Duration::ZERO, tag: Tag(3) });
+        let mut fired = Vec::new();
+        run_until_idle(&mut driver, &mut effects, |done, _| {
+            assert_eq!(done.done, Done::Fired);
+            fired.push(done.tag.0);
+        }).expect("the effects end");
+        assert_eq!(fired, [3, 2, 1, 0]);
+    }
+
+    #[test]
+    fn a_wait_ends_at_its_time() {
+        let root = dir("wait");
+        let mut driver = Iocp::new(root.path(), 1).unwrap();
+        driver.submit(&mut vec![Effect::Timer { after: Duration::from_secs(60), tag: Tag(1) }]);
+        let began = Instant::now();
+        let mut out = Vec::new();
+        let until = Deadline::after(driver.now(), Duration::from_millis(20));
+        assert_eq!(driver.poll(&mut out, until), 0);
+        let waited = began.elapsed();
+        assert!(
+            waited >= Duration::from_millis(19) && waited < Duration::from_secs(5),
+            "{waited:?}"
+        );
+        assert_eq!(driver.in_flight(), 1);
+    }
+
+    #[test]
+    fn a_mapping_is_the_file() {
+        let root = dir("map");
+        let mut driver = Iocp::new(&root, 2).unwrap();
+        let file = name("store/pack");
+        let seen = run(
+            &mut driver,
+            vec![Effect::Write { file: file.clone(), bytes: b"packed".to_vec(), tag: Tag(1) }],
+        );
+        assert_eq!(seen[&1], Done::Written);
+        let seen = run(
+            &mut driver,
+            vec![
+                Effect::Map { file, extent: crate::Extent::Whole, tag: Tag(2) },
+                Effect::Map { file: name("missing"), extent: crate::Extent::Whole, tag: Tag(3) },
+            ],
+        );
+        match &seen[&2] {
+            Done::Mapped(mapping) => assert_eq!(mapping.bytes(), b"packed"),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(seen[&3], Done::Failed(_)));
+        drop(seen);
+        drop(driver);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Exercise a cold store's barrier followed by its directory sync. A regular file
+    /// can be opened with backup semantics too, but cannot stand in for its directory.
+    #[test]
+    fn sync_dir_flushes_the_store_and_root_and_refuses_non_directories() {
+        let root = dir("sync-dir");
+        let mut driver = Iocp::new(&root, 1).unwrap();
+        let head = name("fresh/store/head");
+        let created = run(&mut driver, vec![
+            Effect::Write { file: head.clone(), bytes: b"first".to_vec(), tag: Tag(1) },
+        ]);
+        assert_eq!(created[&1], Done::Written);
+        let ordered = run(&mut driver, vec![Effect::Barrier { file: head.clone(), tag: Tag(2) }]);
+        assert_eq!(ordered[&2], Done::Ordered);
+        let synced = run(&mut driver, vec![
+            Effect::SyncDir { dir: name("fresh/store").into(), tag: Tag(3) },
+            Effect::SyncDir { dir: crate::DirName::Root, tag: Tag(4) },
+            Effect::SyncDir { dir: head.into(), tag: Tag(5) },
+            Effect::SyncDir { dir: name("absent").into(), tag: Tag(6) },
+        ]);
+        assert_eq!(synced[&3], Done::Synced);
+        assert_eq!(synced[&4], Done::Synced);
+        assert!(matches!(synced[&5], Done::Failed(_)));
+        assert!(matches!(synced[&6], Done::Failed(_)));
+        assert!(!root.join("absent").exists());
+        assert_eq!(std::fs::read(root.join("fresh/store/head")).unwrap(), b"first");
+    }
+
     /// The file effects, one after another, end as on the threads driver (a mode Windows keeps
     /// is asked for after the script, alone).
     #[test]
