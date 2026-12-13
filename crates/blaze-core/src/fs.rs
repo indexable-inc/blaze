@@ -14,6 +14,8 @@ mod private;
 
 pub(crate) use private::private;
 pub use private::{check_dir_private, check_home_dir_private};
+#[cfg(windows)]
+pub use private::check_secret_file;
 
 /// macOS's listing of a directory with its stamps, in one call per buffer of entries.
 #[cfg(target_os = "macos")]

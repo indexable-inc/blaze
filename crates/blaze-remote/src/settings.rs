@@ -687,7 +687,7 @@ impl<'a> Settings<'a> {
         };
         let configured = LinearGuard::new(form.namespaces, |v| v.drop_with(alloc));
         let cat = Place { dir: root, file: CREDENTIALS };
-        let creds: CredentialsForm<'a> = match read_whole(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
+        let creds: CredentialsForm<'a> = match read_secret(as_path(&joined(root, CREDENTIALS, alloc)), FILE_MOST, alloc) {
             Err(why) => return Err(SettingsError::File { at: cat, why }),
             Ok(None) => CredentialsForm::ABSENT,
             Ok(Some(file)) => {

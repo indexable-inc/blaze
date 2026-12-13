@@ -37,7 +37,7 @@ blaze-pqc = { workspace = true, optional = true }
 blaze-sha256 = { workspace = true, optional = true }
 # The HTTP driver: blaze-http's sans-IO client on its driver on blaze-core's effects.
 blaze-http = { workspace = true, optional = true }
-# blaze's one channel (`chan`), on which the HTTP driver hands back each ask's answer.
+# Windows credential-file access checks and the HTTP driver's answer channel.
 blaze-core = { workspace = true, optional = true }
 # The allocator as a value (`Alloc<'_>`) and the owning types the read path keeps its tables in.
 blaze-own.workspace = true
@@ -55,10 +55,10 @@ default = ["bucket", "compute"]
 # Task shipping is independent of the local cache reader.
 compute = ["dep:blaze-compute-quic"]
 # A bucket's drivers sign every request (SigV4) and a pusher signs what it pushes.
-bucket = ["dep:blaze-http", "dep:blaze-core", "blaze-http/h3", "sign"]
+bucket = ["dep:blaze-http", "blaze-http/h3", "sign"]
 # Code that holds a secret key: `Signer`, pushing (`push`, `cmd`, `settings`, `s3`), the
 # encoders of signed objects, and `read::publish` (pure Rust via `blaze-pqc` + `blaze-sha256`).
-sign = ["dep:blaze-pqc", "dep:blaze-sha256"]
+sign = ["dep:blaze-pqc", "dep:blaze-sha256", "dep:blaze-core"]
 
 [[example]]
 name = "seal_origin"
