@@ -485,8 +485,8 @@ fn defined_hidden<P: FrontEnd>(
 
 /// [`opaque_hidden`] of trait fn `owner`'s opaque `opaque` where the selection at the ground
 /// arguments chose impl fn `callee` (at `callee_args`, in `ground`: the impl's arguments, then
-/// the fn's own): the type at the opaque's place of the impl fn's return type (front2 rpitit.rs
-/// `place_in`, the walk the impl's associated-type row is read by), grounded there. An impl fn
+/// the fn's own): the type at the opaque's place of the impl fn's return type
+/// ([`blaze_build::instance::rpitit_place`]), grounded there. An impl fn
 /// that writes `impl Trait` or `async fn` gives its own opaque, revealed from its own body's
 /// record by the same grounding; one that writes a type gives it.
 #[expect(clippy::too_many_arguments, reason = "the reveal's question, the selected impl fn and the grounding's tables")]
@@ -517,7 +517,7 @@ fn opaque_at_impl<P: FrontEnd>(
         return Err(BuildError::MissingRecord { item: callee });
     }
     let (ts, is) = (program.sig(t), program.sig(j));
-    let value = super::rpitit::place_in(ts.types, ts.output, is.types, is.output, opaque, scratch).map_err(refused)?;
+    let value = blaze_build::instance::rpitit_place(ts.types, ts.output, is.types, is.output, opaque, scratch).map_err(refused)?;
     let mut at: Vec<PTy, Alloc<'_>> = Vec::new_in(scratch);
     at.extend_from_slice(ground.view().list(callee_args).map_err(|_| BuildError::Malformed { what: "a selected impl fn's arguments past the ground table" })?);
     blaze_build::ground(is.types, value, &at, ground, scratch, facts)

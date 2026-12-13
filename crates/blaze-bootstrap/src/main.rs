@@ -304,7 +304,9 @@ fn run_build<'a>(args: &BuildArgs<'_>, bump: Bump<'a>) -> Result<(), BootstrapEr
     let bin_krate = crate_index_of_unit(crates, selected_unit, alloc)?;
 
     // Stage 5: Front-end ZIR -> typeck -> AIR -> verified LIR (`blaze-zir`, `blaze-typeck`, `blaze-build`).
-    let compiled = compile_reachable(names, crates, &texts, bin_krate, bump);
+    let compiled = compile_reachable(names, crates, &texts, bin_krate, bump, &mut |line| {
+        write_err(line).map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))
+    });
     texts.check_reads()?;
     let compiled = compiled?;
 

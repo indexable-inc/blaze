@@ -180,15 +180,21 @@ impl<'a> ImplBuckets<'a> {
 
     /// Registers a lowered trait or inherent impl header and files it into its trait bucket.
     pub fn insert_impl(&mut self, key: ItemKey, header: LoweredImplHeader<'a>) {
-        if let Some(trait_) = header.trait_ {
-            let shape = header.self_shape;
+        // Settling a deferred constant replays the header after finalize().
+        // Refresh its types, but file each declaration only once.
+        let trait_ = header.trait_;
+        let shape = header.self_shape;
+        if let Some(old) = self.impls.insert(key, header) {
+            assert!(old.trait_ == trait_ && old.self_shape == shape, "impl bucket changed during signature replay");
+            return;
+        }
+        if let Some(trait_) = trait_ {
             if shape == Shape::Param {
-                push_unique_key(&mut self.trait_blankets, trait_, key, self.alloc);
+                push_bucket(&mut self.trait_blankets, trait_, key, self.alloc);
             } else {
-                push_unique_key(&mut self.trait_buckets, (trait_, shape), key, self.alloc);
+                push_bucket(&mut self.trait_buckets, (trait_, shape), key, self.alloc);
             }
         }
-        self.impls.insert(key, header);
     }
 
     /// Registers an associated item (`fn`, `const`, or `type`) of a trait or impl container.
@@ -205,12 +211,16 @@ impl<'a> ImplBuckets<'a> {
     ) {
         let assoc = AssocItem { container, item, kind };
         self.assoc_items.insert((container, name), assoc);
-        self.assoc_parents.insert(item, AssocParent { container, name, kind });
+        let parent = AssocParent { container, name, kind };
+        if let Some(old) = self.assoc_parents.insert(item, parent) {
+            assert!(old == parent, "associated item changed during signature replay");
+            return;
+        }
         if let Some(shape) = inherent_shape {
             if shape == Shape::Param {
-                push_unique_assoc(&mut self.inherent_blankets, name, assoc, self.alloc);
+                push_bucket(&mut self.inherent_blankets, name, assoc, self.alloc);
             } else {
-                push_unique_assoc(&mut self.inherent_buckets, (shape, name), assoc, self.alloc);
+                push_bucket(&mut self.inherent_buckets, (shape, name), assoc, self.alloc);
             }
         }
     }
@@ -243,7 +253,7 @@ impl<'a> ImplBuckets<'a> {
             }
         }
         for (bucket_key, imp) in int_additions.iter().copied() {
-            push_unique_key(&mut self.trait_buckets, bucket_key, imp, self.alloc);
+            push_bucket(&mut self.trait_buckets, bucket_key, imp, self.alloc);
         }
 
         // 2. Merge blanket impls into every concrete `(trait_, shape)` bucket and sort/dedup.
@@ -276,7 +286,7 @@ impl<'a> ImplBuckets<'a> {
             }
         }
         for (bucket_key, assoc) in inh_additions.iter().copied() {
-            push_unique_assoc(&mut self.inherent_buckets, bucket_key, assoc, self.alloc);
+            push_bucket(&mut self.inherent_buckets, bucket_key, assoc, self.alloc);
         }
 
         // 4. Merge blanket inherent items and sort/dedup deterministically.
@@ -471,27 +481,10 @@ pub fn surface_self_shape(
     SelfShape::new(surface).unwrap_or(SelfShape::BLANKET)
 }
 
-fn push_unique_key<'a, K>(
-    map: &mut Map<K, AVec<'a, ItemKey>, FixedState, Alloc<'a>>,
+fn push_bucket<'a, K, V>(
+    map: &mut Map<K, AVec<'a, V>, FixedState, Alloc<'a>>,
     key: K,
-    value: ItemKey,
-    alloc: Alloc<'a>,
-) where
-    K: Copy + Eq + core::hash::Hash,
-{
-    if let Some(list) = map.get_mut(&key) {
-        list.push(value);
-    } else {
-        let mut list = AVec::new_in(alloc);
-        list.push(value);
-        map.insert(key, list);
-    }
-}
-
-fn push_unique_assoc<'a, K>(
-    map: &mut Map<K, AVec<'a, AssocItem>, FixedState, Alloc<'a>>,
-    key: K,
-    value: AssocItem,
+    value: V,
     alloc: Alloc<'a>,
 ) where
     K: Copy + Eq + core::hash::Hash,

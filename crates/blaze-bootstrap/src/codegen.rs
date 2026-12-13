@@ -13,7 +13,7 @@ use blaze_export::{
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_ids::ContentId;
 use blaze_lir::Verified;
-use blaze_own::{AVec, Alloc};
+use blaze_own::{AVec, Alloc, HeapArena};
 use blaze_tier::record::{Declare, DeclaredKind, Declares, declare, encode, read};
 use blaze_tier::{Named, Names, Outside};
 
@@ -92,14 +92,15 @@ impl Declares for BootstrapDeclares<'_> {
     }
 }
 
-fn emit_record<'a>(
+fn emit_record<'s, 'a>(
     func: Verified<'_>,
     names: &BootstrapNames<'_, '_>,
     traps: &[TrapSource],
     display_name: &str,
     target: TargetSpec,
+    scratch: Alloc<'s>,
     alloc: Alloc<'a>,
-) -> Result<blaze_tier::record::Sealed<'a>, BootstrapError<'a>> {
+) -> Result<blaze_tier::record::Sealed<'s>, BootstrapError<'a>> {
     let (mut emitted, _, _) = emit_opt_record_with_profile(
         func,
         names,
@@ -107,7 +108,7 @@ fn emit_record<'a>(
         target.machine(),
         EmitProfile::Fast,
         traps,
-        alloc,
+        scratch,
     )
     .map_err(|err| BootstrapError::Emit(fmt_msg(
         format_args!("native emit failed for `{display_name}`: {err}"), alloc,
@@ -141,7 +142,7 @@ fn tls_record<'a>(
         tls_symbols: &[],
         runtime,
     };
-    let sealed = emit_record(func, &names, &[], display_name, target, alloc)?;
+    let sealed = emit_record(func, &names, &[], display_name, target, alloc, alloc)?;
     let mut bytes = AVec::new_in(alloc);
     encode(&sealed, &mut bytes);
     Ok(bytes)
@@ -178,9 +179,13 @@ pub fn emit_and_link<'a>(
         runtime.items.insert(data.symbol, (data.space, data.item.0));
     }
 
+    // Only the final encoded bytes survive each function. Reuse the arena
+    // for key hashing, symbol tables, machine emission and record placement.
+    let mut arena = HeapArena::new();
     for compiled in program.functions.iter() {
-        let mut callee_targets: AVec<'a, CalleeTarget<'_>> =
-            AVec::with_capacity_in(compiled.built.refs.len(), alloc);
+        arena.reset();
+        let scratch = arena.alloc();
+        let mut callee_targets = AVec::with_capacity_in(compiled.built.refs.len(), scratch);
         for &callee in compiled.built.refs.iter() {
             if let Some(c_name) = program.extern_c_fns.get(&callee.item) {
                 callee_targets.push(CalleeTarget::ExternalC(c_name.as_str()));
@@ -190,7 +195,7 @@ pub fn emit_and_link<'a>(
                 code_id_of(callee.item),
                 callee.args,
                 program.ground_tys.view(),
-                alloc,
+                scratch,
             )
             .map_err(|err| {
                 BootstrapError::Emit(fmt_msg(
@@ -206,8 +211,7 @@ pub fn emit_and_link<'a>(
             callee_targets.push(CalleeTarget::Internal(sym));
         }
 
-        let mut static_names: AVec<'a, Named<'_>> =
-            AVec::with_capacity_in(compiled.built.statics.len(), alloc);
+        let mut static_names = AVec::with_capacity_in(compiled.built.statics.len(), scratch);
         for &st_item in compiled.built.statics.iter() {
             let name = match program.extern_c_statics.get(&st_item) {
                 Some(&(name, false)) => Named::C(name),
@@ -218,7 +222,7 @@ pub fn emit_and_link<'a>(
             static_names.push(name);
         }
 
-        let mut vtable_symbols = AVec::with_capacity_in(compiled.built.vtables.len(), alloc);
+        let mut vtable_symbols = AVec::with_capacity_in(compiled.built.vtables.len(), scratch);
         for table in compiled.built.vtables.iter() {
             let symbol = program.vtable_symbols.get(table).copied().ok_or_else(|| {
                 BootstrapError::Emit(fmt_msg(
@@ -228,7 +232,7 @@ pub fn emit_and_link<'a>(
             })?;
             vtable_symbols.push(symbol);
         }
-        let mut tls_symbols = AVec::with_capacity_in(compiled.built.thread_locals.len(), alloc);
+        let mut tls_symbols = AVec::with_capacity_in(compiled.built.thread_locals.len(), scratch);
         for key in compiled.built.thread_locals.iter() {
             let symbol = program.static_symbols.get(key).copied().ok_or_else(|| {
                 BootstrapError::Emit(fmt_msg(
@@ -251,19 +255,20 @@ pub fn emit_and_link<'a>(
             &compiled.built.traps,
             compiled.display_name.as_str(),
             target,
+            scratch,
             alloc,
         )?;
-        let mut record_bytes = AVec::new_in(alloc);
+        let mut record_bytes = AVec::new_in(scratch);
         encode(&sealed, &mut record_bytes);
         // The standalone linker needs concrete `Location` fields. Resolve only after
         // sealing has checked the offsets and proved no slot overlaps a relocation.
         if !sealed.record().position_slots.is_empty() {
-            let mut placed = AVec::new_in(alloc);
+            let mut placed = AVec::new_in(scratch);
             let result = blaze_export::materialize_record_bytes(
                 record_bytes.as_slice(),
                 |item, site| program.source_position(item, site),
                 &mut placed,
-                alloc,
+                scratch,
             ).map_err(|err| {
                 BootstrapError::Record(fmt_msg(
                     format_args!("caller positions in `{}`: {err:?}", compiled.display_name.as_str()),
@@ -274,7 +279,7 @@ pub fn emit_and_link<'a>(
                 record_bytes = placed;
             }
         }
-        encoded_records.push(record_bytes);
+        encoded_records.push(AVec::from_slice_in(record_bytes.as_slice(), alloc));
         symbols.push(compiled.symbol);
         symbol_names.push((compiled.symbol, compiled.display_name.as_str()));
         if let Some(ref cname) = compiled.export_c_name {

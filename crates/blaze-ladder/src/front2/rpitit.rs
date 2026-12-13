@@ -40,15 +40,14 @@
 
 use blaze_own::{Alloc, Vec};
 use blaze_typeck::dyn_compat::MemberShape;
-use blaze_typeck::{AssocTyDef, ItemKey, List, Name, PClause, PNode, PTy, PTys, StableHasher};
+use blaze_typeck::{AssocTyDef, ItemKey, List, Name, PClause, PNode, PTy, PTys};
 
 use super::heads::{ImplHead, Store, TraitHead};
 
 /// One synthetic associated type: an opaque at a place of a trait fn's return type.
 #[derive(Clone, Copy, Debug)]
 pub struct Synthetic {
-    /// [`name_of`] the opaque: no written name hashes to it (a written one is `Name::of` its
-    /// text, in another hasher domain).
+    /// [`blaze_build::instance::rpitit_name`] hashes the opaque in a separate domain from written names.
     pub name: Name,
     /// The trait fn's opaque (its key, `keys::opaque_key`): the associated type's item, whose
     /// predicates are its bounds.
@@ -99,13 +98,6 @@ pub enum Need {
 /// The most type nodes one walk of a return type visits (rule 18): a signature's type is far
 /// smaller.
 const MOST_NODES: usize = 1 << 16;
-
-/// The synthetic associated type's name for the trait fn's opaque `opaque`.
-pub fn name_of(opaque: ItemKey) -> Name {
-    let mut h = StableHasher::new("blaze front2 rpitit: a required trait fn's impl Trait as an associated type");
-    h.u128(opaque.0);
-    Name(h.finish())
-}
 
 /// The key of the [`Twin`] of a provided trait fn's opaque `opaque`: as `keys::opaque_key`, the
 /// crate prefix kept (an opaque key's first eight bytes are its fn's), then 64 bits of a hash in
@@ -159,7 +151,7 @@ pub fn trait_rows<'s>(store: &'s Store<'_>, trait_: ItemKey, head: &TraitHead, a
     let alloc = store.tys.alloc();
     let view = store.tys.view();
     let mut rows: Vec<Synthetic, Alloc<'static>> = Vec::new_in(alloc);
-    let mut placed: Vec<(ItemKey, List), Alloc<'static>> = Vec::new_in(store.work_alloc());
+    let mut placed: Vec<(ItemKey, PTy, List), Alloc<'static>> = Vec::new_in(store.work_alloc());
     for m in head.members.iter() {
         if !may_return_opaque(m.shape) {
             continue;
@@ -173,9 +165,12 @@ pub fn trait_rows<'s>(store: &'s Store<'_>, trait_: ItemKey, head: &TraitHead, a
             return Err(Need::Fn(fk));
         };
         placed.clear();
-        opaques_placed(store, view, fk, fh.output, &mut placed).map_err(|why| Need::Refused(fk, why))?;
-        for &(o, args) in placed.iter() {
-            let name = name_of(o);
+        blaze_build::instance::rpitit_opaques(view, fh.output, &mut placed, store.work_alloc()).map_err(|why| Need::Refused(fk, why))?;
+        for &(o, _, args) in placed.iter() {
+            if store.opaques.get(&o).map(|&(owner, _)| owner) != Some(fk) {
+                continue;
+            }
+            let name = blaze_build::instance::rpitit_name(o);
             let alias = store
                 .tys
                 .intern_shared(PNode::Alias { trait_, name, args })
@@ -199,34 +194,6 @@ pub fn trait_rows<'s>(store: &'s Store<'_>, trait_: ItemKey, head: &TraitHead, a
         .insert_absent(trait_, TraitRows { assoc: all, rows })
         .ok_or(Need::Refused(trait_, "the heads store kept no row of the trait's synthetic associated types it filed"))?;
     Ok((!filed.rows.is_empty()).then_some(filed))
-}
-
-/// Each opaque fn `fk` made at a place of its return type `output`, once, in walk order, with
-/// its arguments: every node is walked but an opaque's (its arguments are its identity, and an
-/// `impl Trait` in its bounds is no place: the module doc's "Not yet").
-fn opaques_placed(store: &Store<'_>, view: PTys<'_>, fk: ItemKey, output: PTy, out: &mut Vec<(ItemKey, List), Alloc<'static>>) -> Result<(), &'static str> {
-    const PAST: &str = "its return type names a type past the heads' type table";
-    let mut work: Vec<PTy, Alloc<'static>> = Vec::new_in(store.work_alloc());
-    work.push(output);
-    let mut seen = 0usize;
-    while let Some(t) = work.pop() {
-        seen += 1;
-        if seen > MOST_NODES {
-            return Err("its return type has more type nodes than one walk visits (rule 18)");
-        }
-        let node = view.node(t).map_err(|_| PAST)?;
-        if let PNode::Opaque(k, args) = node {
-            if store.opaques.get(&k).map(|&(owner, _)| owner) == Some(fk) && !out.iter().any(|&(o, _)| o == k) {
-                out.push((k, args));
-            }
-            continue;
-        }
-        let at = work.len();
-        view.children_of(node, &mut work).map_err(|_| PAST)?;
-        // Children in declaration order: the walk takes the first child first.
-        work[at..].reverse();
-    }
-    Ok(())
 }
 
 /// The default of the provided trait fn `fk`'s opaque `o` (arguments `args`): `Opaque(twin,
@@ -324,7 +291,8 @@ pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, row
         };
         // Made by `trait_rows` before the row was.
         let Some(tf) = store.fns.get(&s.trait_fn) else { return Err(Need::Fn(s.trait_fn)) };
-        let value = at_place(store, view, tf.output, fh.output, s.opaque).map_err(|why| Need::Refused(f, why))?;
+        let value = blaze_build::instance::rpitit_place(view, tf.output, view, fh.output, s.opaque, store.work_alloc())
+            .map_err(|why| Need::Refused(f, why))?;
         all.push((s.name, value));
     }
     store
@@ -332,69 +300,6 @@ pub fn impl_assoc<'s>(store: &'s Store<'_>, impl_: ItemKey, head: &ImplHead, row
         .insert_absent(impl_, all)
         .map(|v| &v[..])
         .ok_or(Need::Refused(impl_, "the heads store kept no row of the impl's synthetic associated types it filed"))
-}
-
-/// The type of impl fn return type `imp` at the place opaque `o` stands in trait fn return type
-/// `tr`: both walked together, a node of the trait's descended into only where the impl's has
-/// the same constructor (`same_head`) and as many children.
-fn at_place(store: &Store<'_>, view: PTys<'_>, tr: PTy, imp: PTy, o: ItemKey) -> Result<PTy, &'static str> {
-    place_in(view, tr, view, imp, o, store.work_alloc())
-}
-
-/// [`at_place`] over two tables: the trait fn's return type `tr` in `tv`, the impl fn's `imp` in
-/// `iv`; the answer is a type of `iv`, over the impl fn's generics (the impl's, then the fn's
-/// own). The one walk of the place (rule 30): the heads' impl row ([`impl_assoc`]) and the code
-/// builder's reveal of a trait fn's opaque at the impl a call selects (front2 coroutines.rs
-/// `opaque_hidden`) read the same place. `alloc` holds the walk's columns.
-pub(crate) fn place_in(tv: PTys<'_>, tr: PTy, iv: PTys<'_>, imp: PTy, o: ItemKey, alloc: Alloc<'_>) -> Result<PTy, &'static str> {
-    const PAST: &str = "its return type or its trait fn's names a type past the heads' type table";
-    let mut work: Vec<(PTy, PTy), Alloc<'_>> = Vec::new_in(alloc);
-    let mut a: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    let mut b: Vec<PTy, Alloc<'_>> = Vec::new_in(alloc);
-    work.push((tr, imp));
-    let mut seen = 0usize;
-    while let Some((t, i)) = work.pop() {
-        seen += 1;
-        if seen > MOST_NODES {
-            return Err("its return type has more type nodes than one walk visits (rule 18)");
-        }
-        let (nt, ni) = (tv.node(t).map_err(|_| PAST)?, iv.node(i).map_err(|_| PAST)?);
-        match nt {
-            PNode::Opaque(k, _) if k == o => return Ok(i),
-            PNode::Opaque(..) => continue,
-            _ if !same_head(nt, ni) => continue,
-            _ => {}
-        }
-        a.clear();
-        b.clear();
-        tv.children_of(nt, &mut a).map_err(|_| PAST)?;
-        iv.children_of(ni, &mut b).map_err(|_| PAST)?;
-        if a.len() != b.len() {
-            continue;
-        }
-        for (&x, &y) in a.iter().zip(b.iter()) {
-            work.push((x, y));
-        }
-    }
-    Err("its return type is not its trait fn's around the place of the trait fn's `impl Trait` (another type is written there), so the value it gives that `impl Trait` is not read")
-}
-
-/// Whether two type nodes have one constructor (their children aside): the walk of
-/// [`at_place`] goes on below them.
-fn same_head(a: PNode, b: PNode) -> bool {
-    use PNode as N;
-    match (a, b) {
-        (N::Tuple(x), N::Tuple(y)) | (N::Union(x), N::Union(y)) | (N::Dynamic(x), N::Dynamic(y)) => x.len == y.len,
-        (N::Record(s1, x), N::Record(s2, y)) => s1 == s2 && x.len == y.len,
-        (N::Ref(m, _), N::Ref(n, _)) | (N::Ptr(m, _), N::Ptr(n, _)) => m == n,
-        (N::Array(..), N::Array(..)) | (N::Slice(_), N::Slice(_)) => true,
-        (N::Adt(k, _), N::Adt(j, _)) | (N::FnDef(k, _), N::FnDef(j, _)) | (N::ExTrait(k, _), N::ExTrait(j, _)) | (N::Foreign(k), N::Foreign(j)) => k == j,
-        (N::FnPtr(_, h), N::FnPtr(_, g)) => h == g,
-        (N::Alias { trait_: t, name: n, .. }, N::Alias { trait_: u, name: m, .. }) | (N::ExProj { trait_: t, name: n, .. }, N::ExProj { trait_: u, name: m, .. }) => {
-            t == u && n == m
-        }
-        _ => false,
-    }
 }
 
 /// The hidden type of opaque `opaque` when it is at a place of a trait fn's return type of a

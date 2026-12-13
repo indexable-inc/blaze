@@ -41,7 +41,8 @@ pub struct IndexedItem<'n> {
     pub krate: usize,
     pub module: ScopeItemKey,
     pub detail: ItemDetail,
-    /// A foreign function's ABI is written on its block, outside `text`.
+    /// The enclosing extern block supplies the ABI for functions and identifies
+    /// foreign types among declarations outlined as type aliases.
     pub foreign_abi: Option<Abi>,
     pub name: Option<&'n str>,
     pub text: &'n str,
@@ -211,6 +212,8 @@ pub trait LowerContext<'n> {
     fn names(&self) -> &'n Names<'n>;
     /// A body-local item takes precedence over a module value or parameter.
     fn local_value(&self, owner: ItemKey, block: ScopeId, name: Name) -> Option<ItemKey>;
+    /// Whether a nearer block declaration or import hides a type parameter.
+    fn block_shadows_type(&self, owner: ItemKey, scope: ScopeId, name: &str) -> bool;
     fn path(
         &self,
         block: Option<(ItemKey, ScopeId)>,
@@ -498,6 +501,65 @@ fn identity_args<'n>(
         args.push(tys.intern(node)?);
     }
     Ok(tys.intern_list(&args)?)
+}
+
+/// Reserve the slot before descending into bounds or the async output so nested
+/// opaques have distinct keys in declaration order.
+fn reserve_return_opaque<'n>(
+    owner: ItemKey,
+    scope: &mut ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<(usize, PTy), Refused> {
+    let slot = scope.return_bounds.len();
+    let mut hash = Hasher::new("blaze-bootstrap opaque return 1");
+    hash.update(&owner.0.to_le_bytes());
+    hash.update(&(slot as u64).to_le_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash.finish().0[..16]);
+    let key = ItemKey(u128::from_le_bytes(bytes));
+    let args = identity_args(scope, tys, alloc)?;
+    let opaque = tys.intern(PNode::Opaque(key, args))?;
+    scope.return_bounds.push((key, AVec::new_in(alloc)));
+    Ok((slot, opaque))
+}
+
+/// The call returns the outer opaque, including for a bodyless trait method.
+/// Only the coroutine body and the Future::Output projection see the written type.
+pub(crate) fn lower_fn_output<'n>(
+    view: &ZirBodyView<'_>,
+    owner: ItemKey,
+    module: ScopeItemKey,
+    ctx: &dyn LowerContext<'n>,
+    scope: &mut ParamScope<'n>,
+    tys: &mut PortableTys<'_>,
+    alloc: Alloc<'n>,
+) -> Result<PTy, Refused> {
+    let future = if view.head[head::FLAGS] & sig::ASYNC != 0 {
+        Some(reserve_return_opaque(owner, scope, tys, alloc)?)
+    } else {
+        None
+    };
+    scope.return_owner = Some(owner);
+    let written = match view.head_opt(head::TY) {
+        Some(tid) => lower_type_ref(view, TypeId(tid), module, ctx, scope, None, tys, alloc)
+            .unwrap_or_else(|_| tys.intern(PNode::Error).unwrap_or(PTy(0))),
+        None => tys.intern(PNode::Tuple(List::EMPTY))?,
+    };
+    scope.return_owner = None;
+    let Some((slot, opaque)) = future else { return Ok(written) };
+    let trait_ = ctx.lang_item(LangItem::Future).ok_or(Refused::Form {
+        what: "async fn without the Future lang item", range: Default::default(),
+    })?;
+    let sized = ctx.lang_item(LangItem::Sized).ok_or(Refused::Form {
+        what: "async fn without the Sized lang item", range: Default::default(),
+    })?;
+    let args = tys.intern_list(&[opaque])?;
+    let clauses = &mut scope.return_bounds[slot].1;
+    clauses.push(PClause::Trait { trait_, args });
+    clauses.push(PClause::Projection { trait_, args, name: Name::of("Output"), term: written });
+    clauses.push(PClause::Trait { trait_: sized, args });
+    Ok(opaque)
 }
 
 pub(crate) fn lower_assoc_bounds<'n>(
@@ -1441,16 +1503,7 @@ pub fn lower_type_ref<'n>(
                     range: view.site(view.type_range(tid)?)?,
                 });
             };
-            let slot = scope.return_bounds.len();
-            let mut hash = Hasher::new("blaze-bootstrap opaque return 1");
-            hash.update(&owner.0.to_le_bytes());
-            hash.update(&(slot as u64).to_le_bytes());
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&hash.finish().0[..16]);
-            let key = ItemKey(u128::from_le_bytes(bytes));
-            let args = identity_args(scope, tys, alloc)?;
-            let opaque = tys.intern(PNode::Opaque(key, args))?;
-            scope.return_bounds.push((key, AVec::new_in(alloc)));
+            let (slot, opaque) = reserve_return_opaque(owner, scope, tys, alloc)?;
             let mut clauses = AVec::new_in(alloc);
             lower_bound_list(view, opaque, bounds, module, ctx, scope, tys, &mut clauses, alloc)?;
             let sizing = written_size(view, bounds, module, ctx, alloc);
@@ -1838,9 +1891,21 @@ fn lower_path_type<'n>(
         decoded_segs.push(seg);
     }
 
+    // A block type hides the parameter both as a bare type and as a path head.
+    let head_param = if !pr.absolute && first_seg.kind == SegKind::Ident
+        && let Some(&head) = seg_texts.first()
+        && let Some(entry) = scope.lookup(Name::of(head))
+        && (entry.is_const || !scope.body_owner.zip(pr.scope)
+            .is_some_and(|(owner, block)| ctx.block_shadows_type(owner, block, head)))
+    {
+        Some(entry)
+    } else {
+        None
+    };
+
     // Resolve T::Assoc through the parameter's bounds before module lookup.
     if !pr.absolute && decoded_segs.len() == 2 && seg_texts.len() == 2
-        && let Some(param) = scope.lookup(Name::of(seg_texts[0]))
+        && let Some(param) = head_param
         && !param.is_const
     {
         let name = Name::of(seg_texts[1]);
@@ -1876,7 +1941,7 @@ fn lower_path_type<'n>(
         if let Some(prim) = parse_prim(name) {
             return Ok(tys.intern(pnode_of_prim(prim))?);
         }
-        if let Some(entry) = scope.lookup(Name::of(name)) {
+        if let Some(entry) = head_param {
             let node = if entry.is_const {
                 PNode::ConstParam(entry.index)
             } else {
@@ -2058,6 +2123,7 @@ pub fn lower_fn_params<'n>(
     view: &ZirBodyView<'_>,
     module: ScopeItemKey,
     ctx: &dyn LowerContext<'n>,
+    pin: Option<ItemKey>,
     scope: &mut ParamScope<'n>,
     predicates: &mut AVec<'n, PClause>,
     tys: &mut PortableTys<'_>,
@@ -2096,8 +2162,7 @@ pub fn lower_fn_params<'n>(
                         tys.intern(PNode::Ref(Mutbl::Mut, base_self))?
                     }
                     SelfKind::Typed => {
-                        receiver = Receiver::Other;
-                        match param.ty {
+                        let typed = match param.ty {
                             Some(tid) => lower_type_ref(
                                 view,
                                 tid,
@@ -2109,7 +2174,9 @@ pub fn lower_fn_params<'n>(
                                 alloc,
                             )?,
                             None => base_self,
-                        }
+                        };
+                        receiver = typed_receiver(tys.view(), typed, base_self, pin)?;
+                        typed
                     }
                     SelfKind::No => base_self,
                 };
@@ -2137,6 +2204,37 @@ pub fn lower_fn_params<'n>(
     }
 
     Ok((inputs, using_params, self_param, receiver))
+}
+
+/// A typed receiver still contributes a virtual slot when it borrows Self
+/// through Pin (notably Future::poll). Match resolved types so aliases work.
+fn typed_receiver(
+    tys: PTys<'_>,
+    mut ty: PTy,
+    self_ty: PTy,
+    pin: Option<ItemKey>,
+) -> Result<Receiver, Refused> {
+    if ty == self_ty {
+        return Ok(Receiver::Value);
+    }
+    let mut pinned = false;
+    loop {
+        match tys.node(ty)? {
+            PNode::Adt(item, args) if Some(item) == pin => {
+                let [inner] = tys.list(args)? else { return Ok(Receiver::Other) };
+                pinned = true;
+                ty = *inner;
+            }
+            PNode::Ref(mutbl, inner) if inner == self_ty => {
+                return Ok(match (pinned, mutbl) {
+                    (true, _) => Receiver::PinOfPointer,
+                    (false, Mutbl::Mut) => Receiver::RefMut,
+                    (false, Mutbl::Not) => Receiver::Ref,
+                });
+            }
+            _ => return Ok(Receiver::Other),
+        }
+    }
 }
 
 /// Builds `MemberFacts` for a trait method for `TraitMembers::Known` dyn-compatibility checks.
