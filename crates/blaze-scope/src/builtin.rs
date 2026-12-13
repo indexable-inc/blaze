@@ -52,11 +52,7 @@ pub fn builtin_type_in(name: &str, arbitrary_ints: bool) -> Option<Def> {
         return None;
     }
     if let Some((signed, bits)) = arbitrary_int(name) {
-        let mut bytes = [0u8; 32];
-        bytes[..8].copy_from_slice(&PREFIX);
-        bytes[8] = ARBITRARY_INT | u8::from(signed);
-        bytes[9] = bits;
-        return Some(Def { key: ItemKey(ContentId(bytes)), kind: DefKind::Other });
+        return arbitrary_int_type(signed, bits);
     }
     let sf_idx = SMALL_FLOAT_TYPES.binary_search(&name).ok()?;
     let mut bytes = [0u8; 32];
@@ -71,7 +67,20 @@ fn arbitrary_width(bits: u8) -> bool {
     (1..=127).contains(&bits) && !matches!(bits, 8 | 16 | 32 | 64)
 }
 
-/// `u<N>` or `i<N>` as (signed, N): N in decimal with no leading zero and an arbitrary width.
+/// The same builtin as [`builtin_type_in`] for an already resolved arbitrary-width integer.
+/// Standard widths have named keys and are not encoded here.
+pub fn arbitrary_int_type(signed: bool, bits: u8) -> Option<Def> {
+    if !arbitrary_width(bits) {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&PREFIX);
+    bytes[8] = ARBITRARY_INT | u8::from(signed);
+    bytes[9] = bits;
+    Some(Def { key: ItemKey(ContentId(bytes)), kind: DefKind::Other })
+}
+
+/// `u<N>` or `i<N>` as (signed, N): N in decimal with no leading zero.
 fn arbitrary_int(name: &str) -> Option<(bool, u8)> {
     let (signed, digits) = match name.as_bytes().split_first()? {
         (b'u', digits) => (false, digits),
@@ -86,7 +95,7 @@ fn arbitrary_int(name: &str) -> Option<(bool, u8)> {
         bits = bits * 10 + u16::from(d - b'0');
     }
     let bits = u8::try_from(bits).ok()?;
-    arbitrary_width(bits).then_some((signed, bits))
+    Some((signed, bits))
 }
 
 /// A builtin type, as the front end takes it from its key.
@@ -129,7 +138,7 @@ mod tests {
 
     use blaze_id::ItemKey;
 
-    use super::{BUILTIN_TYPES, Builtin, builtin_of, builtin_type, builtin_type_in};
+    use super::{BUILTIN_TYPES, Builtin, arbitrary_int_type, builtin_of, builtin_type, builtin_type_in};
     use crate::tests::{V, World, solve};
     use crate::{DefKind, Edition, Namespace};
 
@@ -141,6 +150,7 @@ mod tests {
     fn arbitrary_widths_are_builtin_types_by_one_spelling() {
         for (name, signed, bits) in [("i80", true, 80), ("u24", false, 24), ("u1", false, 1), ("i127", true, 127)] {
             let key = builtin_type_in(name, true).map(|d| d.key);
+            assert_eq!(key, arbitrary_int_type(signed, bits).map(|d| d.key));
             assert_eq!(key.and_then(builtin_of), Some(Builtin::Int { signed, bits }), "{name}");
             assert_eq!(builtin_type_in(name, false), None, "{name}");
         }
@@ -148,6 +158,10 @@ mod tests {
             assert_eq!(builtin_type_in(name, true), builtin_type(name), "{name}");
             let named = builtin_type(name).map(|d| d.key).and_then(builtin_of);
             assert_eq!(named, Some(Builtin::Named(name)), "{name}");
+        }
+        for bits in [0, 8, 16, 32, 64, 128, 255] {
+            assert_eq!(arbitrary_int_type(true, bits), None);
+            assert_eq!(arbitrary_int_type(false, bits), None);
         }
         for name in ["u0", "i200", "u08", "u24x", "u", "i", "x24", "u-1", "u256"] {
             assert_eq!(builtin_type_in(name, true), None, "{name}");

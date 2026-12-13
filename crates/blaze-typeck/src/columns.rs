@@ -356,6 +356,58 @@ macro_rules! columns_eq {
 pub(crate) use columns_eq;
 
 impl<'a> Checked<'a> {
+    /// Keep the completed record after releasing the checker's round arena.
+    /// The fork preserves the type and list indices used by every column.
+    pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> Result<Checked<'b>, crate::CheckError> {
+        Ok(Checked {
+            types: self.types.fork_in(alloc)?,
+            expr_ty: Vec::from_slice_in(&self.expr_ty, alloc),
+            pat_ty: Vec::from_slice_in(&self.pat_ty, alloc),
+            local_ty: Vec::from_slice_in(&self.local_ty, alloc),
+            adjusts: self.adjusts.clone_in(alloc),
+            callees: self.callees.clone_in(alloc),
+            expr_defs: self.expr_defs.clone_in(alloc),
+            const_args: self.const_args.clone_in(alloc),
+            pat_const_args: self.pat_const_args.clone_in(alloc),
+            pat_defs: self.pat_defs.clone_in(alloc),
+            union_pats: self.union_pats.clone_in(alloc),
+            fields: self.fields.clone_in(alloc),
+            captures: self.captures.clone_in(alloc),
+            capture_places: self.capture_places.clone_in(alloc),
+            capture_projs: self.capture_projs.clone_in(alloc),
+            closures: self.closures.clone_in(alloc),
+            diags: Vec::from_slice_in(&self.diags, alloc),
+            why: Vec::from_slice_in(&self.why, alloc),
+            reads: ReadList { rows: self.reads.rows.clone_in(alloc) },
+            needs: Needs {
+                questions: Vec::from_slice_in(&self.needs.questions, alloc),
+                missing: Vec::from_slice_in(&self.needs.missing, alloc),
+                first: self.needs.first,
+            },
+            suggests: crate::rules::suggest::Suggests {
+                holes: Vec::from_slice_in(&self.suggests.holes, alloc),
+                cands: Vec::from_slice_in(&self.suggests.cands, alloc),
+                steps: self.suggests.steps,
+            },
+            hidden: Vec::from_slice_in(&self.hidden, alloc),
+            promoted: Vec::from_slice_in(&self.promoted, alloc),
+            stalled: Vec::from_slice_in(&self.stalled, alloc),
+            coroutine_witnesses: Vec::from_slice_in(&self.coroutine_witnesses, alloc),
+            awaited: Vec::from_slice_in(&self.awaited, alloc),
+            selected: Vec::from_slice_in(&self.selected, alloc),
+            fru_fields: self.fru_fields.clone_in(alloc),
+            default_fields: self.default_fields.clone_in(alloc),
+            index_mut: Vec::from_slice_in(&self.index_mut, alloc),
+            bounds_elided: Vec::from_slice_in(&self.bounds_elided, alloc),
+            call_using_args: Vec::from_slice_in(&self.call_using_args, alloc),
+            local_region_owners: Vec::from_slice_in(&self.local_region_owners, alloc),
+            findings: Vec::from_slice_in(&self.findings, alloc),
+            undecided: Vec::from_slice_in(&self.undecided, alloc),
+            inferred_output: self.inferred_output,
+            suspends: self.suspends,
+        })
+    }
+
     /// The generic arguments the constant path at `e` is read at (a list of `types`), or `None`
     /// for a constant with no generics or an expression that names no constant.
     pub fn const_args_of(&self, e: ExprId) -> Option<List> {

@@ -25,9 +25,9 @@ impl<'a> Request<'a> {
     }
 }
 
-impl<'w, 'n> WorldLayoutFacts<'w, 'n> {
-    pub(super) fn new(world: &'w BootstrapWorld<'w, 'n>, alloc: Alloc<'n>) -> Self {
-        Self { world, alloc, pending: core::cell::Cell::new(None) }
+impl<'w, 'n, 's> WorldLayoutFacts<'w, 'n, 's> {
+    pub(super) fn new(world: &'w BootstrapWorld<'w, 'n>, scratch: Alloc<'s>) -> Self {
+        Self { world, scratch, pending: core::cell::Cell::new(None) }
     }
 
     // LayoutMissing carries only an item. Keep the ordinal and substitution
@@ -39,7 +39,8 @@ impl<'w, 'n> WorldLayoutFacts<'w, 'n> {
             .and_then(|e| e.coroutines.get(&ordinal))
             .and_then(|row| row.instances.get(args));
         split.ok_or_else(|| {
-            self.pending.set(Some(Request::new(owner, ordinal, args, self.alloc)));
+            // The request's arguments become the cached split's key.
+            self.pending.set(Some(Request::new(owner, ordinal, args, self.world.alloc)));
             LayoutMissing { item: owner }
         })
     }
@@ -69,15 +70,17 @@ impl<'n> BootstrapWorld<'_, 'n> {
             if row.instances.get(args.as_slice()).is_some() {
                 continue;
             }
-            let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
-            pre_evaluate_body_consts(self, owner, args, ground, layouts, codes, &mut pre_eval, alloc)?;
             arena.reset();
             let scratch = arena.alloc();
+            let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: None });
+            pre_evaluate_body_consts(
+                self, owner, args, ground, layouts, codes, &mut pre_eval, alloc, scratch,
+            )?;
             let entry = &self.checked_bodies[&owner];
             let zir = entry.zir.view();
             let adts = BodyBuildAdts {
-                world: self, facts: WorldLayoutFacts::new(self, alloc), owner,
-                zir: Some(&zir), pre_eval_consts: &pre_eval, alloc,
+                world: self, facts: WorldLayoutFacts::new(self, scratch), owner,
+                zir: Some(&zir), pre_eval_consts: &pre_eval, scratch_bump: arena.bump(),
             };
             let mut subst = Subst { args, ground, scratch };
             // No persisted layout contract in the offline build. Stage B assigns

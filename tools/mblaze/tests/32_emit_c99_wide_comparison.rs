@@ -18,7 +18,47 @@ fn wide(a: u128, b: u128) -> u128 {
     a.wrapping_mul(b)
 }
 
+fn check_slice_sort() {
+    let mut comparisons = 0usize;
+    let mut values = [0usize; 256];
+    for i in 0..256usize {
+        values[i] = i / 2;
+    }
+    values[..0].sort_unstable_by(|x, y| { comparisons += 1; y.cmp(x) });
+    values[..1].sort_unstable_by(|x, y| { comparisons += 1; y.cmp(x) });
+    assert!(comparisons == 0);
+    values[..].sort_unstable_by(|x, y| { comparisons += 1; y.cmp(x) });
+    for i in 0..256usize {
+        assert!(values[i] == (255 - i) / 2);
+    }
+    // Four comparisons per element per level leaves room for heapsort.
+    // Insertion sort takes 32,640 comparisons in this reverse order.
+    assert!(comparisons > 0 && comparisons <= 4 * 256 * 8);
+
+    let mask = 1usize;
+    values[..].sort_unstable_by_key(|x| *x ^ mask);
+    for i in 0..256usize {
+        assert!(values[i] == ((i / 2) ^ mask));
+    }
+    // Both stable entry points must preserve the input order within each key.
+    let mut rows = [(0usize, 0usize); 64];
+    for i in 0..64usize {
+        rows[i] = (i % 2, 63 - i);
+    }
+    rows[..].sort_by_key(|row| row.0 ^ mask);
+    for i in 0..32usize {
+        assert!(rows[i] == (1, 62 - 2 * i));
+        assert!(rows[i + 32] == (0, 63 - 2 * i));
+    }
+    rows[..].sort_by(|x, y| x.0.cmp(&y.0));
+    for i in 0..32usize {
+        assert!(rows[i] == (0, 63 - 2 * i));
+        assert!(rows[i + 32] == (1, 62 - 2 * i));
+    }
+}
+
 fn main() {
+    check_slice_sort();
     let high = 1u128 << 100u32;
     assert!(wide(high, 3) == (high + high + high));
     let mut bits = high | 5u128;

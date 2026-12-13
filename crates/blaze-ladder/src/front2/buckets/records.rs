@@ -762,6 +762,8 @@ fn checker_shape(shape: SelfShape) -> Result<Option<Shape>, ()> {
         S::Char => Shape::Char,
         S::Int(w) => Shape::Int(INTS[INT_WIDTHS.iter().position(|x| *x == w).ok_or(())?]),
         S::Uint(w) => Shape::Uint(UINTS[UINT_WIDTHS.iter().position(|x| *x == w).ok_or(())?]),
+        S::IntBits(w) => Shape::Int(IntTy::Bits(w)),
+        S::UintBits(w) => Shape::Uint(UintTy::Bits(w)),
         S::Float(w) => Shape::Float(FLOATS[FLOAT_WIDTHS.iter().position(|x| *x == w).ok_or(())?]),
         S::Str => Shape::Str,
         S::Array => Shape::Array,
@@ -820,6 +822,10 @@ pub(super) fn asked_shapes_with_lib(
         ShapeHead::AnyInt => {
             for prim in PrimShape::ALL_INTS {
                 put(prim.checker_shape())?;
+            }
+            for w in arbitrary_widths() {
+                put(Shape::Int(IntTy::Bits(w)))?;
+                put(Shape::Uint(UintTy::Bits(w)))?;
             }
         }
         ShapeHead::AnyFloat => {
@@ -3317,6 +3323,41 @@ impl BucketSource for TableSet<'_> {
 #[cfg(test)]
 mod read_id_tests {
     use super::*;
+
+    #[test]
+    fn arbitrary_integer_heads_match_exact_and_inferred_queries_in_both_indexes() {
+        use blaze_scope::items_record::buckets::Head;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let lib = |_: ItemKey| None;
+        let width = core::num::NonZeroU8::new(56).unwrap();
+        let signed = Shape::Int(IntTy::Bits(width));
+        let unsigned = Shape::Uint(UintTy::Bits(width));
+        for (name, shape, opposite, surface) in [
+            ("i56", signed, unsigned, surface::Shape::IntBits(width)),
+            ("u56", unsigned, signed, surface::Shape::UintBits(width)),
+        ] {
+            let row = SelfShape::new(surface).unwrap();
+            assert_eq!(self_shape(shape, &lib), Ok(row));
+            assert_eq!(checker_shape(row), Ok(Some(shape)));
+            assert!(row_answers(row, shape) && row_answers(row, Shape::AnyInt));
+            assert!(!row_answers(row, opposite));
+            assert_eq!(asked_shapes_with_lib(shape, &lib, alloc).unwrap().as_slice(), &[row]);
+            let head = Head::Named(blaze_scope::builtin_type_in(name, true).unwrap().key);
+            assert_eq!(asked::heads_of_with_lib(shape, &lib, alloc).unwrap().as_slice(), &[(head, shape)]);
+        }
+
+        let rows = asked_shapes_with_lib(Shape::AnyInt, &lib, alloc).unwrap();
+        let heads = asked::heads_of_with_lib(Shape::AnyInt, &lib, alloc).unwrap();
+        // Every width 1..=128, plus the pointer-sized type, for each sign.
+        assert_eq!(rows.len(), 2 * (128 + 1));
+        assert_eq!(heads.len(), rows.len());
+        for (i, &(head, shape)) in heads.iter().enumerate() {
+            assert!(!heads[..i].iter().any(|&(h, s)| h == head || s == shape));
+            assert_eq!(checker_shape(rows[i]), Ok(Some(shape)));
+            assert!(row_answers(rows[i], Shape::AnyInt));
+        }
+    }
 
     #[test]
     fn two_probe_keys_with_the_same_mark_require_two_read_ids() {

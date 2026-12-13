@@ -178,9 +178,15 @@ fn push_prim_head(
     }
 }
 
+fn int_bits_head(signed: bool, width: core::num::NonZeroU8) -> Result<(Head, Shape), ImplQuestionError> {
+    let shape = if signed { Shape::Int(IntTy::Bits(width)) } else { Shape::Uint(UintTy::Bits(width)) };
+    let def = blaze_scope::arbitrary_int_type(signed, width.get()).ok_or(ImplQuestionError::AskedShape { shape })?;
+    Ok((Head::Named(def.key), shape))
+}
+
 /// The heads the index files an impl at `shape` under, each with the shape such an impl has
 /// (`AnyInt` is every integer type's head), backed by the canonical [`classify_shape_head`]
-/// classification shared with `buckets/records.rs`. Empty for table-only and placeholder shapes
+/// classification shared with `buckets/records.rs`. Empty for non-integer table-only and placeholder shapes
 /// (an impl on one is unfiled or under "any"). Refused: a definition-headed type (`Adt`,
 /// `Foreign`, or principal `Dynamic(Some)`) whose library key `lib` does not give.
 pub(super) fn heads_of_with_lib(
@@ -194,6 +200,12 @@ pub(super) fn heads_of_with_lib(
         ShapeHead::AnyInt => {
             for prim in PrimShape::ALL_INTS {
                 push_prim_head(&mut out, prim, alloc);
+            }
+            with alloc = alloc {
+                for w in arbitrary_widths() {
+                    out.push(int_bits_head(true, w)?);
+                    out.push(int_bits_head(false, w)?);
+                }
             }
         }
         ShapeHead::AnyFloat => {
@@ -220,7 +232,10 @@ pub(super) fn heads_of_with_lib(
             })?;
             with alloc = alloc { out.push((Head::Named(lib), shape)); }
         }
-        ShapeHead::TableOnly(_) | ShapeHead::Placeholder => {}
+        ShapeHead::TableOnly(TableOnlyShape::IntBits(w)) => with alloc = alloc { out.push(int_bits_head(true, w)?); },
+        ShapeHead::TableOnly(TableOnlyShape::UintBits(w)) => with alloc = alloc { out.push(int_bits_head(false, w)?); },
+        ShapeHead::TableOnly(TableOnlyShape::Pat | TableOnlyShape::FnPtr(_) | TableOnlyShape::Closure | TableOnlyShape::DynMarker)
+        | ShapeHead::Placeholder => {}
     }
     Ok(out)
 }

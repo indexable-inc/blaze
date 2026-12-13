@@ -17,7 +17,7 @@ use blaze_typeck::{
     PNode, PTy, PTys, Pat, PatId, PortableTys, StableHasher, Stmt, StructBase,
 };
 
-use crate::instance::{each_child, type_id_hash};
+use crate::instance::{PtyMap, each_child, type_id_hash};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
@@ -57,23 +57,14 @@ const MONO_OUTLINE_DOMAIN_HI: &str = "blaze-build.mono-outline.key.v1.hi";
 const MAX_TYPE_NODES: usize = 1 << 16;
 
 /// Proves that the type has no reference to the instance's generic arguments.
-fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, owner: ItemKey, alloc: A) -> bool {
+fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, alloc: A) -> bool {
     let erased = blaze_own::Erased::new(alloc);
     let mut pending = Vec::new_in(erased.handle());
-    let mut visited = Vec::new_in(erased.handle());
-    visited.resize(tys.len(), false);
-    pending.push(ty);
-    let mut count = 0;
-    while let Some(ty) = pending.pop() {
-        let Some(seen) = visited.get_mut(ty.0 as usize) else {
-            return false;
-        };
-        if *seen {
-            continue;
-        }
-        *seen = true;
-        count += 1;
-        if count > MAX_TYPE_NODES {
+    // A signature can borrow the entire workspace type table. Track only the
+    // distinct nodes reached from this root, and allocate nothing for a leaf.
+    let mut visited: PtyMap<(), blaze_own::Alloc<'_>> = PtyMap::new_in(erased.handle());
+    loop {
+        if visited.len() == MAX_TYPE_NODES {
             return false;
         }
         let Ok(node) = tys.node(ty) else {
@@ -98,8 +89,18 @@ fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, owner: ItemKey, allo
         if each_child(tys, node, &mut pending).is_err() {
             return false;
         }
+        if pending.is_empty() {
+            return true;
+        }
+        visited.set(ty, ());
+        loop {
+            let Some(child) = pending.pop() else { return true };
+            if visited.get(child).is_none() {
+                ty = child;
+                break;
+            }
+        }
     }
-    true
 }
 
 /// One concrete live-in binding crossing from the generic entry thunk into an outlined helper.
@@ -1570,4 +1571,41 @@ fn hash_ast_region_key<A: Allocator + Copy>(
         }
     }
     Some(ItemKey(u128::from(lo.finish()) | (u128::from(hi.finish()) << 64)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A shared DAG with 41 nodes has more paths than MAX_TYPE_NODES. Only
+    /// distinct reachable nodes should consume the budget or scratch storage.
+    fn concrete_scratch(unrelated: u64) -> usize {
+        let heap = blaze_own::testing::heap();
+        let mut tys = PortableTys::new_in(heap.alloc());
+        for n in 0..unrelated {
+            tys.usize_value(n).expect("unrelated constant");
+        }
+        let owner = ItemKey(1);
+        let scratch = blaze_own::HeapArena::new();
+        let mut ty = tys.intern(PNode::Bool).expect("bool");
+        assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
+        assert_eq!(scratch.used(), 0);
+        for _ in 0..40 {
+            let pair = tys.intern_list(&[ty, ty]).expect("pair");
+            ty = tys.intern(PNode::Tuple(pair)).expect("tuple");
+        }
+        assert!(is_concrete(tys.view(), ty, owner, scratch.alloc()));
+        let bytes = scratch.used();
+        let param = tys.intern(PNode::Param(0)).expect("T");
+        let mixed = tys.intern_list(&[param, ty]).expect("mixed pair");
+        let generic = tys.intern(PNode::Tuple(mixed)).expect("(T, tuple)");
+        assert!(!is_concrete(tys.view(), generic, owner, scratch.alloc()));
+        assert!(!is_concrete(tys.view(), PTy(u32::MAX), owner, scratch.alloc()));
+        bytes
+    }
+
+    #[test]
+    fn concreteness_scratch_is_independent_of_the_signature_table() {
+        assert_eq!(concrete_scratch(0), concrete_scratch(4096));
+    }
 }

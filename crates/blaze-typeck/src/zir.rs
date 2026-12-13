@@ -180,6 +180,14 @@ pub trait Types {
         self.const_term(view, c, tys)
     }
 
+    /// The final index of `c` in [`TypeckBody::type_lists`]. A caller can defer
+    /// evaluation until the checker resolves the callee and its parameter type.
+    fn const_arg_slot(&mut self, _c: ConstIdx, _slot: u32) {}
+
+    /// [`Types::alias_args`] replaced a segment's arguments. A caller that
+    /// appends defaults can carry its deferred slots over to the new list.
+    fn copy_arg_slots(&mut self, _old: List, _new: List) {}
+
     /// The repeat length `len` of `[x; len]` as a const term (the Reference, "Array
     /// expressions": "the length operand must be either an inferred const or a constant
     /// expression of type `usize` (e.g. a literal or a constant item)", and a const parameter
@@ -684,6 +692,64 @@ pub struct InlineForSite {
 }
 
 impl<'a> TypeckBody<'a> {
+    /// Keep the converted columns after releasing the conversion arena.
+    /// Type indices still refer to the caller's portable type table.
+    pub fn copy_in<'b>(&self, alloc: Alloc<'b>) -> TypeckBody<'b> {
+        TypeckBody {
+            owner: self.owner,
+            edition: self.edition,
+            params: Vec::from_slice_in(&self.params, alloc),
+            root: self.root,
+            exprs: Vec::from_slice_in(&self.exprs, alloc),
+            expr_ranges: Vec::from_slice_in(&self.expr_ranges, alloc),
+            pats: Vec::from_slice_in(&self.pats, alloc),
+            pat_ranges: Vec::from_slice_in(&self.pat_ranges, alloc),
+            stmts: Vec::from_slice_in(&self.stmts, alloc),
+            expr_lists: Vec::from_slice_in(&self.expr_lists, alloc),
+            pat_lists: Vec::from_slice_in(&self.pat_lists, alloc),
+            stmt_lists: Vec::from_slice_in(&self.stmt_lists, alloc),
+            arms: Vec::from_slice_in(&self.arms, alloc),
+            field_inits: Vec::from_slice_in(&self.field_inits, alloc),
+            field_pats: Vec::from_slice_in(&self.field_pats, alloc),
+            paths: Vec::from_slice_in(&self.paths, alloc),
+            path_marks: Vec::from_slice_in(&self.path_marks, alloc),
+            path_ns: Vec::from_slice_in(&self.path_ns, alloc),
+            segments: Vec::from_slice_in(&self.segments, alloc),
+            segment_ranges: Vec::from_slice_in(&self.segment_ranges, alloc),
+            type_lists: Vec::from_slice_in(&self.type_lists, alloc),
+            type_list_ranges: Vec::from_slice_in(&self.type_list_ranges, alloc),
+            method_name_ranges: Vec::from_slice_in(&self.method_name_ranges, alloc),
+            opt_types: Vec::from_slice_in(&self.opt_types, alloc),
+            fmt_uses: Vec::from_slice_in(&self.fmt_uses, alloc),
+            asm_pieces: Vec::from_slice_in(&self.asm_pieces, alloc),
+            asm_operands: Vec::from_slice_in(&self.asm_operands, alloc),
+            asm_clobbers: Vec::from_slice_in(&self.asm_clobbers, alloc),
+            asm_text: blaze_own::AString::from_str_in(self.asm_text.as_str(), alloc),
+            call_arg_ints: Vec::from_slice_in(&self.call_arg_ints, alloc),
+            legacy_args: Vec::from_slice_in(&self.legacy_args, alloc),
+            unsafe_blocks: Vec::from_slice_in(&self.unsafe_blocks, alloc),
+            expr_editions: Vec::from_slice_in(&self.expr_editions, alloc),
+            pat_editions: Vec::from_slice_in(&self.pat_editions, alloc),
+            coroutine: self.coroutine,
+            super_lets: Vec::from_slice_in(&self.super_lets, alloc),
+            region_stmts: Vec::from_slice_in(&self.region_stmts, alloc),
+            with_stmts: Vec::from_slice_in(&self.with_stmts, alloc),
+            with_blocks: Vec::from_slice_in(&self.with_blocks, alloc),
+            pat_regions: Vec::from_slice_in(&self.pat_regions, alloc),
+            expr_regions: Vec::from_slice_in(&self.expr_regions, alloc),
+            const_gaps: Vec::from_slice_in(&self.const_gaps, alloc),
+            record_expr_schemas: Vec::from_slice_in(&self.record_expr_schemas, alloc),
+            closure_param_regions: Vec::from_slice_in(&self.closure_param_regions, alloc),
+            loop_marks: Vec::from_slice_in(&self.loop_marks, alloc),
+            for_indices_loops: Vec::from_slice_in(&self.for_indices_loops, alloc),
+            mut_method_bases: Vec::from_slice_in(&self.mut_method_bases, alloc),
+            inline_fors: Vec::from_slice_in(&self.inline_fors, alloc),
+            requires: Vec::from_slice_in(&self.requires, alloc),
+            ensures: Vec::from_slice_in(&self.ensures, alloc),
+            ensures_ret: self.ensures_ret,
+        }
+    }
+
     /// The body as blaze-typeck reads it, its types in `types` (the table [`to_typeck`] filled).
     pub fn view<'b>(&'b self, types: PTys<'b>) -> tc::BodyView<'b> {
         tc::BodyView {
@@ -1305,6 +1371,7 @@ impl Conv<'_, '_, '_, '_, '_> {
         let mut at = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<PTy>| with alloc = alloc { v.free() });
         // Where each argument in `at` is written (BodyView::type_list_ranges), index for index.
         let mut ranges = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<tc::Range>| with alloc = alloc { v.free() });
+        let mut has_const = false;
         for &n in rows {
             // The argument's place among the segment's type and const arguments: `at` holds
             // exactly those made before it.
@@ -1325,6 +1392,7 @@ impl Conv<'_, '_, '_, '_, '_> {
                 }
                 GenericArg::Lifetime(_) => {}
                 GenericArg::Const(c) => {
+                    has_const = true;
                     ranges.push(range(self.v.site(self.v.const_range(c)?)?));
                     at.push(self.const_arg(c, on, index)?);
                 }
@@ -1333,6 +1401,20 @@ impl Conv<'_, '_, '_, '_, '_> {
         }
         let start = len(self.out.type_lists.len());
         self.out.type_lists.extend_from_slice(&at);
+        // Nested types can append lists during conversion. Only now is the
+        // segment's start known. Count slots after erasing lifetimes.
+        if has_const {
+            let mut slot = start;
+            for &n in rows {
+                match GenericArg::decode(n)? {
+                    GenericArg::Lifetime(_) => continue,
+                    GenericArg::Const(c) => self.types.const_arg_slot(c, slot),
+                    GenericArg::Type(_) => {}
+                    _ => return self.refuse("an associated item constraint", r),
+                }
+                slot += 1;
+            }
+        }
         // Pad over lists pushed with no ranges (a type alias's expansion), then align.
         self.out.type_list_ranges.resize(start as usize, tc::Range::default());
         self.out.type_list_ranges.extend_from_slice(&ranges);
@@ -1475,7 +1557,9 @@ impl Conv<'_, '_, '_, '_, '_> {
                 let Some(seg) = segs.get_mut(lead + i as usize) else { return self.refuse("a type alias's segment past its path", r) };
                 let start = len(self.out.type_lists.len());
                 self.out.type_lists.extend_from_slice(&expanded);
-                seg.generic_args = List { start, len: len(expanded.len()) };
+                let new = List { start, len: len(expanded.len()) };
+                self.types.copy_arg_slots(seg.generic_args, new);
+                seg.generic_args = new;
                 seg.has_args = !expanded.is_empty();
             }
         }
