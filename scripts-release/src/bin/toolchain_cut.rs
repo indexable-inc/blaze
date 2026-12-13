@@ -48,7 +48,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_script::input::{self, Fields, Input, InputError};
 use blaze_toolchain::implied::{ImplicitSysroot, SysrootUnits, crate_facts, first_in_cycle, implied_edges};
 use blaze_toolchain::record::{self, CrateIn, Role, TargetIn, UnitIn, UnitKind};
-use blaze_toolchain::side::{SideTriple, TargetSide, cut_triples};
+use blaze_toolchain::side::{CANONICAL_RELEASE_TARGETS, SideTriple, TargetSide, cut_triples};
 use blaze_toolchain::ToolchainView;
 use blaze_unit_graph::{Ask, CfgAtom, Package, Pass, Resolution, Resolver, TargetDesc, UnitGraph, UnitKind as GraphKind};
 
@@ -1633,6 +1633,7 @@ mod tests {
         let alloc = erased.handle();
 
         for triple in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+            assert!(CANONICAL_RELEASE_TARGETS.contains(&triple), "release shelf missing `{triple}`");
             assert!(recorded_refs.contains(&triple), "recorded targets missing `{triple}`");
             let cut = cut_triples(&[SideTriple::target(triple)], Some(SideTriple::macros()), &recorded_refs, alloc)
                 .unwrap_or_else(|e| panic!("{triple}: cut_triples failed: {e}"));

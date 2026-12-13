@@ -55,7 +55,7 @@ use core::alloc::Allocator;
 use core::fmt;
 
 use blaze_code::record::{Space, Symbol as CodeSymbol};
-use blaze_emit::{Isa, Os};
+use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash, Set, SetOpts};
 use blaze_hex::Hex;
 use blaze_ids::producer::{CodeBuilder, ProducerId};
@@ -519,10 +519,7 @@ impl fmt::Display for ParentError {
             ParentError::Store { symbol, why } => write!(f, "{rule}: the code entry of symbol {}: {why}", Hex(symbol)),
             ParentError::NotStored { symbol } => write!(f, "{rule}: the record walk found symbol {} and the store holds no entry under its key", Hex(symbol)),
             ParentError::Entry { symbol, why } => write!(f, "{rule}: the code entry of symbol {} does not read: {why}", Hex(symbol)),
-            ParentError::OptStore(why) => write!(f, "{rule}: optimized record lookup failed: {why}"),
-            ParentError::BootGroups { what } => write!(f, "{rule}: boot image disagrees with the start list: {what}"),
-            ParentError::BootStatic(why) => write!(f, "{rule}: boot image static: {why}"),
-            ParentError::NoCodeTarget => write!(f, "{rule}: code records are made for arm64 and x86-64 Linux, and this machine is neither"),
+            ParentError::NoCodeTarget => write!(f, "{rule}: slot-based JIT execution is unsupported on this host"),
             ParentError::Path(why) => write!(f, "{rule}: a record's path: {why}"),
             ParentError::Fs(why) => write!(f, "{rule}: a code record's file: {why}"),
             ParentError::Home(why) => write!(f, "{rule}: the records folder `{RECORDS}`: {why}"),
@@ -550,23 +547,19 @@ impl From<WireError> for ParentError {
     }
 }
 
-/// The machine the records are made for: this one (the program runs on it).
+/// Slot-based JIT requires a launcher image for the host. A standalone PE's
+/// loader-managed TLS cannot be placed in a dynamically allocated code slot.
 pub(crate) fn isa() -> Result<Isa, ParentError> {
-    let arch = if cfg!(target_arch = "aarch64") {
-        blaze_emit::Arch::Arm64
-    } else if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
-        blaze_emit::Arch::X86_64
-    } else {
+    let Some(host) = crate::graph::TargetTriple::host() else {
         return Err(ParentError::NoCodeTarget);
     };
-    Ok(Isa {
-        arch,
-        lse: arch == blaze_emit::Arch::Arm64,
-        os: match cfg!(target_os = "macos") {
-            true => Os::MacOs,
-            false => Os::Linux,
-        },
-    })
+    if crate::native_image::platform_for(host).is_none() {
+        return Err(ParentError::NoCodeTarget);
+    }
+    match host.emit_isa() {
+        Some(isa) => Ok(isa),
+        None => Err(ParentError::NoCodeTarget),
+    }
 }
 
 /// What the program's records are made for, the code key's builder half. THE COMMAND'S PANIC

@@ -235,7 +235,7 @@ impl TargetTriple {
     }
 
     /// Code-emitter [`blaze_emit::Isa`] for this target when supported by the native emitter
-    /// (`None` for Windows MSVC targets until their COFF/Win64 emitter path is wired in `build/`).
+    /// (`None` for Windows x86-64 until its Win64 emitter path is wired in `build/`).
     pub(crate) const fn emit_isa(self) -> Option<blaze_emit::Isa> {
         match self {
             TargetTriple::Aarch64AppleDarwin => Some(blaze_emit::Isa {
@@ -253,7 +253,12 @@ impl TargetTriple {
                 lse: false,
                 os: blaze_emit::Os::Linux,
             }),
-            TargetTriple::Aarch64PcWindowsMsvc | TargetTriple::X86_64PcWindowsMsvc => None,
+            TargetTriple::Aarch64PcWindowsMsvc => Some(blaze_emit::Isa {
+                arch: blaze_emit::Arch::Arm64,
+                lse: false,
+                os: blaze_emit::Os::Windows,
+            }),
+            TargetTriple::X86_64PcWindowsMsvc => None,
         }
     }
 
@@ -1179,6 +1184,22 @@ mod tests {
         assert_eq!(made.release_handed(), freed, "the release frees the handed bytes");
         assert!(made.payload_bytes().is_err(), "a released payload is refused");
         assert_eq!(made.release_handed(), 0, "a second release frees nothing");
+    }
+
+    #[test]
+    fn windows_arm64_uses_the_portable_windows_emitter_on_every_host() {
+        use super::TargetTriple;
+        use blaze_emit::{Arch, Isa, Os};
+
+        let windows = Isa { arch: Arch::Arm64, lse: false, os: Os::Windows };
+        assert_eq!(TargetTriple::Aarch64PcWindowsMsvc.emit_isa(), Some(windows));
+        assert_eq!(TargetTriple::X86_64PcWindowsMsvc.emit_isa(), None);
+        if cfg!(windows) {
+            match bstd::test::expect_err(crate::run_parent::isa()) {
+                crate::run_parent::ParentError::NoCodeTarget => {}
+                other => panic!("expected a missing JIT target, got {other}"),
+            }
+        }
     }
 
     /// All 5 supported target triples round-trip through `TargetTriple::parse` / `resolve`,

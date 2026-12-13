@@ -808,7 +808,38 @@ pub fn vtable_symbol_of_parts(principal: ItemKey, trees: &[u8], scratch: Alloc<'
     }
 }
 
-/// The program's thread-local descriptor static: one a program.
+/// The indexed runtime uses one descriptor and one getter. The ARM64 PE loader
+/// fills the module index itself and has a different descriptor layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TlsAbi {
+    Indexed,
+    WindowsArm64,
+}
+
+impl TlsAbi {
+    pub(crate) fn for_machine(machine: blaze_tier::Machine) -> Self {
+        match (machine.arch, machine.os) {
+            (blaze_tier::Arch::Arm64, blaze_tier::Os::Windows) => Self::WindowsArm64,
+            _ => Self::Indexed,
+        }
+    }
+
+    pub(crate) fn descriptor(self) -> Symbol {
+        match self {
+            Self::Indexed => tls_desc_symbol(),
+            Self::WindowsArm64 => blaze_code::tls::windows_descriptor(),
+        }
+    }
+
+    pub(crate) fn getter(self) -> Option<Symbol> {
+        match self {
+            Self::Indexed => Some(tls_getter_symbol()),
+            Self::WindowsArm64 => None,
+        }
+    }
+}
+
+/// The indexed thread-local descriptor static: one a program.
 pub fn tls_desc_symbol() -> Symbol {
     Symbol(ContentId::of(TLS_DESC_DOMAIN, &[]).0)
 }

@@ -219,6 +219,11 @@ impl fmt::Display for NotEmitting {
 }
 
 impl Builder {
+    /// Whether an exported executable needs the indexed TLS getter and ender.
+    pub fn needs_indexed_tls(&self) -> bool {
+        TlsAbi::for_machine(blaze_emit::opt::portable_machine(self.isa)) == TlsAbi::Indexed
+    }
+
     /// The builder, refused when its tier is not one of the baseline/fast emitting tiers
     /// (`TierName::Fast` or `TierName::Reference`).
     pub fn emits(self) -> Result<Builder, NotEmitting> {
@@ -525,6 +530,27 @@ impl Names for InstanceNames<'_> {
     /// [`Routed`] puts the two together for a tier behind the seam.
     fn routines(&self) -> blaze_tier::RoutinePlaces {
         blaze_tier::RoutinePlaces::NONE
+    }
+}
+
+/// Select the descriptor from the target of the code, independently of the build host.
+/// Untargeted JIT names continue to describe the launcher's indexed runtime.
+struct TargetNames<'a> {
+    names: &'a InstanceNames<'a>,
+    tls: TlsAbi,
+}
+
+impl Names for TargetNames<'_> {
+    fn name(&self, of: Outside) -> Option<Named<'_>> {
+        match of {
+            Outside::TlsDesc => Some(Named::Symbol(self.tls.descriptor())),
+            Outside::TlsGetter => self.tls.getter().map(Named::Symbol),
+            _ => self.names.name(of),
+        }
+    }
+
+    fn routines(&self) -> blaze_tier::RoutinePlaces {
+        self.names.routines()
     }
 }
 
@@ -2024,8 +2050,9 @@ impl<'s> RecordRun<'s> {
 #[cfg(test)]
 mod entry_tests {
     use super::{
-        DirectIselAttempt, EntryView, InstanceNames, emit_code_record_for_machine_with_profile_and_abi_tracked,
-        make_getter_entry, read_record, statics,
+        DirectIselAttempt, EntryView, InstanceNames, ItemKey, RecordView, Space, emit_code_record_for_machine,
+        emit_code_record_for_machine_with_profile_and_abi_tracked, export_machine, make_entry, make_getter_entry,
+        read_record, statics, tls_desc_symbol, tls_getter_symbol, tls_symbol,
     };
     use crate::front2::builtins_shim::Routines;
     use crate::tls_index::make_ender_entry;
@@ -2055,6 +2082,44 @@ mod entry_tests {
         assert_eq!(indexed.name(Outside::Static(5)), None);
         let own = local_statics(&statics, &c_statics, alloc);
         assert_eq!(own.0.as_slice(), &[ItemKey(4), ItemKey(2)]);
+    }
+
+    #[test]
+    fn arm64_tls_targets_match_the_runtime_in_cached_and_export_records() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut builder = Builder::new_in(64, alloc);
+        let sig = builder.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+        builder.set_signature(sig);
+        let tls = builder.reference(blaze_lir::func::RefKind::Tls, 0);
+        let entry = builder.create_block(BlockKind::Normal);
+        builder.begin(entry);
+        let ptr = builder.tls_addr(tls);
+        builder.ret(&[ptr]);
+        let func = builder.finish_verified().expect("verified TLS address");
+        let item = ItemKey(1);
+        let names = InstanceNames { funcs: &[], statics: &[], c_statics: &[], vtables: &[], tls: &[item] };
+
+        for os in [Os::Windows, Os::Linux] {
+            let isa = Isa { arch: Arch::Arm64, os, lse: false };
+            let check = |view: &RecordView<'_>| {
+                let has = |space, symbol| (0..view.targets()).any(|i| {
+                    let target = view.target(i);
+                    target.space == space && target.symbol == symbol
+                });
+                assert!(has(Space::Tls, tls_symbol(item)));
+                assert_eq!(has(Space::Static, blaze_code::tls::windows_descriptor()), os == Os::Windows);
+                assert_eq!(has(Space::Static, tls_desc_symbol()), os != Os::Windows);
+                assert_eq!(has(Space::Func, tls_getter_symbol()), os != Os::Windows);
+            };
+            let entry = make_entry(
+                func.verified(), &names, Routines::NONE, &mut blaze_own::Vec::new_in(alloc), isa, alloc,
+            ).expect("cached TLS record");
+            check(&EntryView::read(entry.as_slice()).expect("decoded TLS entry").record);
+            let (code, _) = emit_code_record_for_machine(
+                func.verified(), &names, Routines::NONE, &[], export_machine(isa), alloc,
+            ).expect("export TLS record");
+            check(&read_record(&code).expect("decoded TLS export"));
+        }
     }
 
     #[test]
