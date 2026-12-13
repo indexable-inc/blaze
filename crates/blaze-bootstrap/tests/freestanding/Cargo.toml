@@ -8,4 +8,4 @@ edition = "2024"
 
 [[bin]]
 name = "freestanding"
-path = "main.rs"
+path = "program.rs"

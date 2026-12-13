@@ -1,5 +1,9 @@
 # Stage 1 front-end smoke
 
+The standalone fixtures use `program.rs` so the parent package does not
+discover `tests/<fixture>/main.rs` as an integration test without the
+fixture's own dependencies and target settings.
+
 From the repository root on a supported Unix host with a freshly linked Stage 1 on PATH and the pinned
 toolchain shelf installed, run
 
@@ -21,7 +25,7 @@ The macro calls a function resolved through `$crate`. A second function
 invokes the same macro via a `use` inside a macro-generated block.
 This fixture requires `unix` at both item and body level. The Windows ARM64
 release job uses it for dependency resolution and runs the adjacent
-[`freestanding` fixture](../freestanding/main.rs) for native code generation.
+[`freestanding` fixture](../freestanding/program.rs) for native code generation.
 The body also expands package environment and source location macros
 and reads the adjacent manifest with `include_str!`.
 
