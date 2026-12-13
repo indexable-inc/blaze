@@ -436,6 +436,7 @@ pub fn base(arch: Arch, os: Os) -> Features {
 /// Enables `list`, the form of `#[target_feature(enable = "..")]`: Rust names separated by
 /// `,` with nothing else around them; each brings what it implies, transitively. A name the
 /// table lacks, a name rustc keeps internal and an empty name are refused, each by name.
+#[expect(blaze::quadratic_loop_op, reason = "internal(arch) is a small static error-path slice scanned at most once before immediate Err return")]
 pub fn parse(arch: Arch, list: &str) -> Result<Features, FeatureError> {
     let rows = table(arch);
     let closed = closed(arch);
