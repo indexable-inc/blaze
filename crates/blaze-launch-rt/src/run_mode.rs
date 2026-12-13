@@ -3604,10 +3604,16 @@ impl<'a, B: Bind> NativeMemory<'a, B> {
     ) -> Result<NativeMemory<'a, B>, RunModeError> {
         let page = crate::sys::page().map_err(RunModeError::Sys)?;
         let layout = Layout::of(page)?;
+        // Reserve one dedicated data tail page inside the same virtual reservation for
+        // `blaze_poll_page` so PC-relative `adrp` (±4 GiB) / `pc32` (±2 GiB) from every placed
+        // instruction reaches it by construction regardless of ASLR or huge in-process arenas.
+        #[cfg(unix)]
+        let mut code = crate::sys::Code::map_with_data(layout.whole, page).map_err(RunModeError::Sys)?;
+        #[cfg(not(unix))]
         let mut code = crate::sys::Code::map(layout.whole).map_err(RunModeError::Sys)?;
         let base = code.base();
         #[cfg(unix)]
-        let _ = crate::poll::ensure_poll_page_near(base.saturating_add(layout.whole));
+        let _ = crate::poll::use_reserved_poll_page(code.data_base(), page);
         let shared = crate::table::Shared::new(
             MOST_SLOTS,
             base + layout.words,

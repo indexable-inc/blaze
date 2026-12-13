@@ -552,6 +552,9 @@ where
             if let Some(loaded) = loaded
                 && let Err(why) = crate::native_lib::run_inits_with(loaded, argc, entry_args.argv)
             {
+                #[cfg(unix)]
+                adopted.defer_until_thread_exit();
+                #[cfg(not(unix))]
                 drop(adopted);
                 return Err(why);
             }
@@ -576,6 +579,13 @@ where
             drop(host_table);
             drop(host_owner);
 
+            // Keep this dedicated guest entry thread registered as a `Mutator` across its
+            // pthread TLS destructor rounds (including the indexed-TLS `ender` stub) while
+            // `blaze-run-inproc-control` is still alive. PGO exit counters are flushed
+            // strictly AFTER `entry_thread::run` joins below.
+            #[cfg(unix)]
+            adopted.defer_until_thread_exit();
+            #[cfg(not(unix))]
             drop(adopted);
             Ok(exit)
         };
@@ -644,6 +654,14 @@ fn fail_in_process_control(
     ready: &mut ReadyGuard<'_>,
     why: String,
 ) {
+    if !waiting.is_empty() {
+        // `Answer::Lost` causes waiting guest stubs to call `stub_wait::stop_said()` (`_exit(101)`)
+        // immediately before the parent can print `bridge.take_runtime_error()`, so say `why` on
+        // stderr first (Rule 3: never silently exit 101 without naming the failure).
+        let mut line = crate::stub_wait::Line::new();
+        line.text("blaze: ").text(&why).text("\n");
+        line.say();
+    }
     bridge.record_runtime_error(why);
     ready.send(Err(RunModeError::Thread {
         what: "in-process control (stopped before entry became ready)",
@@ -1073,5 +1091,92 @@ mod tests {
         bridge.close_guest();
         assert!(!bridge.send_to_guest(b"after-close"));
         assert_eq!(bridge.recv_into(&mut inbox, Duration::from_millis(50)), InProcessRecv::Closed);
+    }
+
+    #[test]
+    fn in_process_bridge_repeated_parent_inbox_locks_and_runtime_error() {
+        let bridge = InProcessBridge::with_ring_config(ShmRingConfig {
+            req_capacity: 4,
+            done_capacity: 4,
+            slot_count: 16,
+        })
+        .expect("bridge");
+
+        assert!(!bridge.has_parent_readable());
+        assert!(!bridge.wait_parent_readable(Duration::ZERO));
+        assert!(!bridge.has_parent_readable());
+
+        bridge.send_to_parent(b"ping");
+        assert!(bridge.has_parent_readable());
+        assert!(bridge.wait_parent_readable(Duration::from_millis(10)));
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut inbox = OwnVec::new_in(alloc);
+        assert_eq!(bridge.recv_into(&mut inbox, Duration::from_millis(10)), InProcessRecv::Bytes(4));
+        assert_eq!(inbox.as_slice(), b"ping");
+        assert!(!bridge.has_parent_readable());
+
+        bridge.record_runtime_error("adrp out of reach".to_owned());
+        assert_eq!(bridge.take_runtime_error().as_deref(), Some("adrp out of reach"));
+        assert_eq!(bridge.take_runtime_error(), None);
+    }
+
+    #[cfg(not(blaze_check))]
+    #[test]
+    fn in_process_teardown_serves_need_before_flush_completes() {
+        use blaze_core::wait::{Clock as _, Deadline, Monotonic};
+
+        crate::stub_wait::tests::direct();
+
+        let shared = Arc::new(Shared::new(
+            16,
+            0,
+            0,
+            0,
+            0..0,
+            crate::stub_wait::Waiters::reserve(core::num::NonZeroU32::new(16).expect("non-zero"))
+                .expect("waiters"),
+            blaze_own::testing::heap().shared(),
+        ));
+        let control_shared = Arc::clone(&shared);
+        let control = thread::spawn(move || {
+            let mut saw_need_before_flush = false;
+            loop {
+                match control_shared.wait_timeout(Duration::from_millis(50)) {
+                    Some(Queued::Need { slot, row, .. }) => {
+                        assert_eq!(slot, blaze_launch::Slot(7));
+                        saw_need_before_flush = true;
+                        control_shared.waiters.answer(row, Answer::Bound);
+                    }
+                    Some(Queued::Flush) => {
+                        control_shared.mark_flushed();
+                        break;
+                    }
+                    Some(Queued::Stop) => break,
+                    _ => {}
+                }
+            }
+            saw_need_before_flush
+        });
+
+        let entry_shared = Arc::clone(&shared);
+        thread::scope(|scope| {
+            let entry = scope.spawn(move || {
+                // Simulate a guest TLS destructor (`ender`) firing a `Need` before thread exit.
+                let row = entry_shared.waiters.claim(7, 1).expect("claim waiter");
+                entry_shared.ring();
+                let clock = Monotonic::new();
+                let deadline = Deadline::after(clock.now(), Duration::from_secs(1));
+                let ans = entry_shared.waiters.wait(row, deadline, &clock).expect("bound answer");
+                entry_shared.waiters.release(row);
+                assert_eq!(ans, Answer::Bound);
+            });
+            entry.join().expect("entry join");
+        });
+
+        // Mirrors `run_in_process`: PGO counters flush strictly AFTER `entry_thread.join()`.
+        shared.flush_and_wait(Duration::from_millis(200));
+        shared.stop();
+        assert!(control.join().expect("control join"));
     }
 }

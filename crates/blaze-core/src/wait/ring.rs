@@ -677,12 +677,18 @@ thread_local! {
 }
 
 /// `f` on this thread's wait ring, made if it has none; let go after a cancel that failed.
+///
+/// Returns `None` ONLY when `RING`'s thread-local slot has already been destroyed (for example
+/// during glibc `__nptl_deallocate_tsd` pthread key destructors or `__run_exit_handlers`
+/// `atexit` callbacks after `__call_tls_dtors()`), so callers execute the equivalent zero-TLS
+/// direct kernel syscall (`super::direct::*`) instead of panicking with `AccessError` inside
+/// an `extern "C"` teardown frame.
 #[inline(never)]
 fn with_ring<T>(
     what: &'static str,
     f: impl FnOnce(&mut WaitRing) -> Result<T, WaitError>,
-) -> Result<T, WaitError> {
-    RING.with(|cell| {
+) -> Option<Result<T, WaitError>> {
+    RING.try_with(|cell| {
         let mut held = cell.try_borrow_mut().map_err(|_| {
             WaitError::io(
                 what,
@@ -699,6 +705,7 @@ fn with_ring<T>(
         }
         done
     })
+    .ok()
 }
 
 /// The futex of a [`super::Parker`] on Linux: a wait through this thread's ring, a wake
@@ -714,9 +721,12 @@ impl Futex for Futexes {
         deadline: Option<Deadline>,
         clock: &C,
     ) -> Result<Waited<()>, WaitError> {
-        with_ring(what, |ring| {
+        match with_ring(what, |ring| {
             ring.futex_wait(what, word.as_ptr(), FUTEX2_U32_PRIVATE, expected, deadline, clock)
-        })
+        }) {
+            Some(done) => done,
+            None => super::direct::Direct(&super::direct::Kernel).wait(what, word, expected, deadline, clock),
+        }
     }
 
     #[inline(never)]
@@ -744,9 +754,12 @@ pub(crate) fn wait_shared(
     clock: &impl Clock,
 ) -> Result<Waited<()>, WaitError> {
     let low = word.as_ptr().cast::<u32>().cast_const();
-    with_ring(what, |ring| {
+    match with_ring(what, |ring| {
         ring.futex_wait(what, low, FUTEX2_U32_SHARED, expected, Some(deadline), clock)
-    })
+    }) {
+        Some(done) => done,
+        None => super::direct::wait_shared(what, word, expected, deadline, clock),
+    }
 }
 
 /// This process's children on Linux: a reap is `wait4(WNOHANG)`, a wait for an exit is
@@ -778,7 +791,10 @@ impl Children for Kids {
         deadline: Option<Deadline>,
         clock: &C,
     ) -> Result<Waited<()>, WaitError> {
-        with_ring(what, |ring| ring.waitid(what, pid, keep, deadline, clock))
+        match with_ring(what, |ring| ring.waitid(what, pid, keep, deadline, clock)) {
+            Some(done) => done,
+            None => super::direct::Direct(&super::direct::Kernel).exited(what, pid, keep, deadline, clock),
+        }
     }
 }
 
@@ -790,7 +806,10 @@ pub(crate) fn poll(
     deadline: Option<Deadline>,
     clock: &impl Clock,
 ) -> Result<Waited<c_short>, WaitError> {
-    with_ring(what, |ring| ring.poll(what, fd, events, deadline, clock))
+    match with_ring(what, |ring| ring.poll(what, fd, events, deadline, clock)) {
+        Some(done) => done,
+        None => super::direct::poll(what, fd, events, deadline, clock),
+    }
 }
 
 /// Sleeps until `deadline` on `clock` on a ring timeout.
@@ -799,7 +818,10 @@ pub(crate) fn sleep_until(
     deadline: Deadline,
     clock: &impl Clock,
 ) -> Result<(), WaitError> {
-    with_ring(what, |ring| ring.sleep_until(what, deadline, clock))
+    match with_ring(what, |ring| ring.sleep_until(what, deadline, clock)) {
+        Some(done) => done,
+        None => super::direct::sleep_until(what, deadline, clock),
+    }
 }
 
 #[cfg(test)]
@@ -925,5 +947,133 @@ mod tests {
             )
             .expect("inline ring futex wait");
         assert_eq!(waited, Waited::Deadline);
+    }
+
+    /// Causal regression (Rule 23): on Linux glibc, thread teardown runs `__call_tls_dtors()`
+    /// (destroying Rust `thread_local!`s including `RING`) strictly BEFORE `__nptl_deallocate_tsd()`
+    /// runs `pthread_key_create` destructors (such as the JIT indexed-TLS `ender` stub). Any ring
+    /// wait called during that phase must observe `RING` destroyed and delegate to zero-TLS
+    /// `direct::*` syscalls instead of panicking with `AccessError` inside an `extern "C"` frame.
+    #[test]
+    fn ring_waits_survive_tls_destruction_via_direct_syscalls() {
+        use blaze_sys::posix::thread::{
+            pthread_key_create, pthread_key_delete, pthread_key_t, pthread_setspecific,
+        };
+        use core::ffi::c_void;
+
+        if !uring_available() {
+            return;
+        }
+
+        const BIT_TLS_DESTROYED: u32 = 1 << 0;
+        const BIT_SHARED_READY: u32 = 1 << 1;
+        const BIT_SHARED_DEADLINE: u32 = 1 << 2;
+        const BIT_FUTEX_DEADLINE: u32 = 1 << 3;
+        const BIT_SLEEP_OK: u32 = 1 << 4;
+        const EXPECTED_BITS: u32 =
+            BIT_TLS_DESTROYED | BIT_SHARED_READY | BIT_SHARED_DEADLINE | BIT_FUTEX_DEADLINE | BIT_SLEEP_OK;
+
+        struct TeardownState {
+            bits: core::sync::atomic::AtomicU32,
+            shared_ready: AtomicU64,
+            shared_zero: AtomicU64,
+            futex_zero: AtomicU32,
+        }
+
+        unsafe extern "C" fn on_pthread_exit(raw: *mut c_void) {
+            // SAFETY: `raw` points to the scoped `TeardownState` that outlives `thread::scope`.
+            let state = unsafe { &*raw.cast::<TeardownState>() };
+            let mut bits = 0u32;
+            if RING.try_with(|_| ()).is_err() {
+                bits |= BIT_TLS_DESTROYED;
+            }
+            let clock = Monotonic::new();
+            if matches!(
+                wait_shared(
+                    "tls-teardown-wait-shared-ready",
+                    &state.shared_ready,
+                    0,
+                    Deadline::after(clock.now(), Duration::from_millis(20)),
+                    &clock,
+                ),
+                Ok(Waited::Ready(()))
+            ) {
+                bits |= BIT_SHARED_READY;
+            }
+            if matches!(
+                wait_shared(
+                    "tls-teardown-wait-shared-deadline",
+                    &state.shared_zero,
+                    0,
+                    Deadline::after(clock.now(), Duration::from_millis(5)),
+                    &clock,
+                ),
+                Ok(Waited::Deadline)
+            ) {
+                bits |= BIT_SHARED_DEADLINE;
+            }
+            if matches!(
+                Futexes.wait(
+                    "tls-teardown-futex-deadline",
+                    &state.futex_zero,
+                    0,
+                    Some(Deadline::after(clock.now(), Duration::from_millis(5))),
+                    &clock,
+                ),
+                Ok(Waited::Deadline)
+            ) {
+                bits |= BIT_FUTEX_DEADLINE;
+            }
+            if sleep_until(
+                "tls-teardown-sleep",
+                Deadline::after(clock.now(), Duration::from_millis(2)),
+                &clock,
+            )
+            .is_ok()
+            {
+                bits |= BIT_SLEEP_OK;
+            }
+            state.bits.store(bits, Ordering::Release);
+        }
+
+        let mut key: pthread_key_t = 0;
+        // SAFETY: `key` is a live local; `on_pthread_exit` is a static `extern "C"` destructor.
+        let rc = unsafe { pthread_key_create(&mut key, Some(on_pthread_exit)) };
+        assert_eq!(rc, 0, "pthread_key_create failed: {rc}");
+
+        let state = TeardownState {
+            bits: core::sync::atomic::AtomicU32::new(0),
+            shared_ready: AtomicU64::new(1),
+            shared_zero: AtomicU64::new(0),
+            futex_zero: AtomicU32::new(0),
+        };
+        let state_addr = core::ptr::from_ref(&state) as usize;
+
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(move || {
+                // Force `RING` initialization on this thread so glibc destroys it during
+                // `__call_tls_dtors()` strictly before running `on_pthread_exit`.
+                let clock = Monotonic::new();
+                sleep_until(
+                    "init-ring-before-teardown",
+                    Deadline::after(clock.now(), Duration::from_millis(1)),
+                    &clock,
+                )
+                .expect("init ring before teardown");
+                // SAFETY: `key` is live and `state_addr` outlives `scope`.
+                let set_rc = unsafe { pthread_setspecific(key, state_addr as *const c_void) };
+                assert_eq!(set_rc, 0, "pthread_setspecific failed: {set_rc}");
+            });
+            handle.join().expect("thread exits cleanly without TLS AccessError abort");
+        });
+
+        // SAFETY: no thread holds a value under `key` once `scope` joined the worker thread.
+        unsafe { pthread_key_delete(key) };
+
+        let got = state.bits.load(Ordering::Acquire);
+        assert_eq!(
+            got, EXPECTED_BITS,
+            "ring waits during TLS destruction must observe destroyed RING and succeed via direct syscalls (got {got:#x}, expected {EXPECTED_BITS:#x})"
+        );
     }
 }
