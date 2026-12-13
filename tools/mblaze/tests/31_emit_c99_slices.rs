@@ -22,7 +22,37 @@ fn sizes() -> &'static [usize; 2] {
     &[8, 16]
 }
 
+fn counted(calls: &mut usize, value: usize) -> usize {
+    *calls += 1;
+    value
+}
+
+fn lane_total(input: Option<usize>, calls: &mut usize) -> usize {
+    let widths: &[usize] = match input {
+        Some(n) => {
+            if n > 8 {
+                &[counted(calls, n); 2]
+            } else {
+                &[n, counted(calls, 1)]
+            }
+        }
+        None => &[4],
+    };
+    let mut total = 0usize;
+    for &width in widths {
+        total += width;
+    }
+    total
+}
+
 fn main() {
+    let mut calls = 0usize;
+    assert_eq!(lane_total(Some(12), &mut calls), 24usize);
+    assert_eq!(calls, 1usize);
+    assert_eq!(lane_total(Some(3), &mut calls), 4usize);
+    assert_eq!(calls, 2usize);
+    assert_eq!(lane_total(None, &mut calls), 4usize);
+    assert_eq!(calls, 2usize);
     let first = lanes(true);
     let second = lanes(false);
     assert!(matches!(first[1], Lane::Wide));

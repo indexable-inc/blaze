@@ -344,10 +344,17 @@ impl PrimShape {
     }
 }
 
-/// Non-nominal concrete shapes that have a dedicated impl-table bucket (`blaze_surface::Shape`)
-/// but no items-record `Head` constructor (`asked.rs` answers them via `Head::Any` + unfiled).
+/// Extra integer widths shared by both indexes. The standard widths already have named heads.
+fn arbitrary_widths() -> impl Iterator<Item = core::num::NonZeroU8> {
+    (1..=127).filter(|&bits| IntTy::is_arbitrary_width(bits)).filter_map(core::num::NonZeroU8::new)
+}
+
+/// Non-nominal shapes with a dedicated impl-table bucket. Arbitrary integers also have
+/// items-record builtin keys; the other shapes use `Head::Any` and unfiled rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TableOnlyShape {
+    IntBits(core::num::NonZeroU8),
+    UintBits(core::num::NonZeroU8),
     Pat,
     FnPtr(u32),
     Closure,
@@ -357,6 +364,8 @@ pub(super) enum TableOnlyShape {
 impl TableOnlyShape {
     pub(super) const fn surface_shape(self) -> blaze_surface::Shape {
         match self {
+            TableOnlyShape::IntBits(w) => blaze_surface::Shape::IntBits(w),
+            TableOnlyShape::UintBits(w) => blaze_surface::Shape::UintBits(w),
             TableOnlyShape::Pat => blaze_surface::Shape::Pat,
             TableOnlyShape::FnPtr(n) => blaze_surface::Shape::FnPtr(n),
             TableOnlyShape::Closure => blaze_surface::Shape::Closure,
@@ -372,7 +381,7 @@ impl TableOnlyShape {
 pub(super) enum ShapeHead {
     /// A concrete fixed-width primitive (`bool`, `char`, `str`, `i*`, `u*`, `f*`).
     Primitive(PrimShape),
-    /// `{integer}`: expands to [`PrimShape::ALL_INTS`].
+    /// `{integer}`: expands to [`PrimShape::ALL_INTS`] and both signs of [`arbitrary_widths`].
     AnyInt,
     /// `{float}`: expands to [`PrimShape::ALL_FLOATS`].
     AnyFloat,
@@ -391,10 +400,10 @@ pub(super) enum ShapeHead {
     /// A definition-headed shape keyed by its item's library key: nominal ADTs (`Shape::Adt`),
     /// extern types (`Shape::Foreign`), and principal trait objects (`Shape::Dynamic(Some)`).
     Def(ItemKey),
-    /// A concrete shape with an impl-table bucket but no items-record `Head` constructor.
+    /// A concrete shape with an impl-table bucket outside the fixed primitive list.
     TableOnly(TableOnlyShape),
     /// A shape with no dedicated bucket in either index (`FnDef`, `Param`, `Opaque`, structural
-    /// `Record`/`Union`, `OutRef`, or arbitrary-width `Int(Bits(_))`/`Uint(Bits(_))`).
+    /// `Record`/`Union`, or `OutRef`).
     Placeholder,
 }
 
@@ -413,7 +422,7 @@ pub(super) fn classify_shape_head(shape: &Shape) -> ShapeHead {
             IntTy::I32 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I32)),
             IntTy::I64 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I64)),
             IntTy::I128 => ShapeHead::Primitive(PrimShape::Int(IntWidth::I128)),
-            IntTy::Bits(_) => ShapeHead::Placeholder,
+            IntTy::Bits(w) => ShapeHead::TableOnly(TableOnlyShape::IntBits(w)),
         },
         Shape::Uint(u) => match u {
             UintTy::Usize => ShapeHead::Primitive(PrimShape::Uint(UintWidth::Usize)),
@@ -422,7 +431,7 @@ pub(super) fn classify_shape_head(shape: &Shape) -> ShapeHead {
             UintTy::U32 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U32)),
             UintTy::U64 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U64)),
             UintTy::U128 => ShapeHead::Primitive(PrimShape::Uint(UintWidth::U128)),
-            UintTy::Bits(_) => ShapeHead::Placeholder,
+            UintTy::Bits(w) => ShapeHead::TableOnly(TableOnlyShape::UintBits(w)),
         },
         Shape::Float(f) => ShapeHead::Primitive(PrimShape::Float(match f {
             FloatTy::F16 => FloatWidth::F16,

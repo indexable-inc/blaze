@@ -1640,8 +1640,11 @@ fn steal_impl_chunks<'n>(
     let mut slot = first_slot;
     while let Some(&(start, end)) = chunk_ranges.get(slot) {
         if let Some(slice) = ordered_rows.get(start..end) {
-            let chunk = file_impl_rows_chunk(view, 0, slice, shared)
-                .map_err(|err| TableReadRefused(tables_error_reason("file_impl_rows_chunk", &err, g)))?;
+            let chunk = file_impl_rows_chunk(view, 0, slice, shared).map_err(|error| {
+                TableReadRefused(crate::engine_head_notes::leak(g, format_args!(
+                    "its impl tables were not written (`file_impl_rows_chunk`, rows {start}..{end}): {error}"
+                )))
+            })?;
             if let Some((_, why)) = opened.load.refused() {
                 return Err(TableReadRefused(why));
             }
@@ -1655,35 +1658,6 @@ fn steal_impl_chunks<'n>(
         return Err(TableReadRefused(why));
     }
     Ok((local_chunks, local_reads, local_heads))
-}
-
-/// Formats a [`blaze_ladder::front2::buckets::TablesError`] into a lossless head-refusal reason
-/// naming the failing entry point and underlying writer error (never discarding `TablesError`).
-fn tables_error_reason(
-    step: &'static str,
-    err: &blaze_ladder::front2::buckets::TablesError,
-    g: Alloc<'static>,
-) -> &'static str {
-    crate::engine_head_notes::leak(
-        g,
-        format_args!("its impl tables were not written (front2 buckets/records.rs `{step}`): {err}"),
-    )
-}
-
-/// Formats an [`blaze_ladder::front2::buckets::ImplTablesFailed`] into a lossless head-refusal
-/// reason naming the failing entry point and underlying writer/reads error.
-fn impl_tables_failed_reason(
-    step: &'static str,
-    err: &blaze_ladder::front2::buckets::ImplTablesFailed,
-    g: Alloc<'static>,
-) -> &'static str {
-    match err {
-        blaze_ladder::front2::buckets::ImplTablesFailed::Tables(t) => tables_error_reason(step, t, g),
-        blaze_ladder::front2::buckets::ImplTablesFailed::Reads(r) => crate::engine_head_notes::leak(
-            g,
-            format_args!("its impl tables were not written (front2 buckets/records.rs `{step}`): {r:?}"),
-        ),
-    }
 }
 
 /// Typed refusal returned by [`place_table_reads`].
@@ -1821,7 +1795,7 @@ fn tables_of<'p>(
         let recorder = Recorder::new(RecorderOpts { alloc: fa });
         let view = Tables::new(TablesOpts { records, impls: None, lang_crates: &[], reads: &recorder });
         let (written, row_idx) = ImplTables::delta(view, 0, &rows, prev_framed, changed_modules, g)
-            .map_err(|_| "its impl tables were not written (front2 buckets/records.rs `delta_impl_tables`: a row its writer refuses)")?;
+            .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`delta_impl_tables`): {error}")))?;
         if let Some((_, why)) = opened.load.refused() {
             return Err(why);
         }
@@ -1964,7 +1938,7 @@ fn tables_of<'p>(
             return Err(why);
         }
         let written = finish_impl_tables(crate_key, &chunks, g)
-            .map_err(|err| tables_error_reason("finish_impl_tables", &err, g))?;
+            .map_err(|error| crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`finish_impl_tables`): {error}")))?;
         let out = impl_tables_out(&written.records);
         let mut defines: SVec<'p, (Cell, ContentId)> = SVec::with_capacity_in(written.defines.len(), at_phase);
         defines.extend(written.defines.iter().map(|(cell, digest)| (Cell(*cell), *digest)));
@@ -1981,8 +1955,12 @@ fn tables_of<'p>(
         if let Some(why) = packs.refused() {
             return Err(why);
         }
-        if let Some(err) = done.failed {
-            return Err(impl_tables_failed_reason("impl_tables_task", &err, g));
+        if let Some(failed) = done.failed {
+            use blaze_ladder::front2::buckets::ImplTablesFailed;
+            return Err(match failed {
+                ImplTablesFailed::Tables(error) => crate::engine_head_notes::leak(g, format_args!("its impl tables were not written (`impl_tables_task`): {error}")),
+                ImplTablesFailed::Reads(error) => crate::engine_head_notes::leak(g, format_args!("its impl tables' reads were not recorded: {error}")),
+            });
         }
         if done.name != job.task.planned.name {
             return Err("its tables' crate key is not its task's (front2 buckets/records.rs `impl_tables_name`)");
@@ -7342,27 +7320,5 @@ mod nested {
         bstd::test::assert_eq!(stage.refused.len(), 1, "re-entered tasks must have stale refusals cleared");
         bstd::test::assert_eq!(stage.refused.first().map(|r| r.name), Some(sig_unrelated));
         assert!(stage.made.is_empty(), "re-entered task must have prior Made row cleared");
-    }
-
-    #[test]
-    fn tables_error_reason_preserves_underlying_tables_error_detail() {
-        let g = blaze_own::testing::heap().alloc();
-        let err = blaze_ladder::front2::buckets::TablesError::NoCrateKey { krate: 7 };
-        let msg = tables_error_reason("file_impl_rows_chunk", &err, g);
-        assert!(
-            msg.contains("file_impl_rows_chunk") && msg.contains("the crate 7 has no key in the source"),
-            "TablesError detail must be preserved verbatim, got: {msg}"
-        );
-        assert!(!msg.contains("a row its writer refuses"), "opaque placeholder must be gone: {msg}");
-
-        let impl_key = blaze_id::ItemKey(ContentId::of("test-impl-key", b"core-impl"));
-        let row_err = blaze_ladder::front2::buckets::ImplTablesFailed::Tables(
-            blaze_ladder::front2::buckets::TablesError::NoRow { impl_: impl_key },
-        );
-        let row_msg = impl_tables_failed_reason("impl_tables_task", &row_err, g);
-        assert!(
-            row_msg.contains("impl_tables_task") && row_msg.contains("was filed but is none of its crate's impl rows"),
-            "row TablesError detail must be preserved verbatim, got: {row_msg}"
-        );
     }
 }

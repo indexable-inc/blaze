@@ -1653,6 +1653,7 @@ pub(crate) enum HolePlant {
 /// The recorder: owns the world's borrow and the read list. The only caller of `World`.
 pub struct Reads<'w, 'a, W: World> {
     world: &'w W,
+    pub(crate) deferred_const: Option<&'w dyn Fn(u32, PTy) -> Option<ItemKey>>,
     entries: Vec<(Question, u64), Alloc<'a>>,
     /// The holes this run met, in the order met (`Hole`).
     holes: Vec<Hole, Alloc<'a>>,
@@ -2281,6 +2282,7 @@ impl<'w, 'a, W: World> Reads<'w, 'a, W> {
     fn made(world: &'w W, log: Option<AskRecorder<'w, 'a>>, tally: Option<Tallying<'w>>, alloc: Alloc<'a>) -> Reads<'w, 'a, W> {
         Reads {
             world,
+            deferred_const: None,
             entries: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
             #[cfg(test)]

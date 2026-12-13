@@ -16,7 +16,7 @@ use crate::DbspSolveStats;
 use crate::facts::{ImplHeader, ImplPolarity, ImplSet, Question, Read};
 use crate::guarded::{Guarded, guard};
 use crate::prefilter::{self, Columns, Fingerprint, WIDTH};
-use crate::term::{Def, FloatTy, IntTy, Shape, UintTy};
+use crate::term::{Def, FloatTy, Shape};
 
 pub use crate::share::DbspSolverState;
 
@@ -313,19 +313,30 @@ impl<'a> DropWith<Alloc<'a>> for Bucket {
 #[blaze::linear]
 struct TraitImpls<'storage> {
     rows: OrderMap<SelfHeadKey, Guarded<'storage, ZSet<ImplRow>>>,
+    // Exactly the occupied integer heads, including arbitrary bit widths.
+    int_heads: OrderSet<SelfHeadKey>,
     buckets: OrderMap<SelfHeadKey, Guarded<'storage, Bucket>>,
 }
 
 impl<'storage> TraitImpls<'storage> {
     const fn new() -> Self {
-        Self { rows: OrderMap::new(), buckets: OrderMap::new() }
+        Self { rows: OrderMap::new(), int_heads: OrderSet::new(), buckets: OrderMap::new() }
     }
 
     fn set_weight(&mut self, head: SelfHeadKey, row: ImplRow, weight: ZWeight) using alloc: Alloc<'storage> {
         let entries = insert_if_absent(&mut self.rows, head, ZSet::new);
+        let was_empty = entries.is_empty();
         entries.set_weight(row, weight);
-        if entries.is_empty() {
+        let empty = entries.is_empty();
+        if empty {
             let _ = self.rows.swap_remove(&head);
+        }
+        if empty != was_empty && head.numeric_family() == Some(SelfHeadKey(Shape::AnyInt)) {
+            if empty {
+                let _ = self.int_heads.swap_remove(&head);
+            } else {
+                let _ = self.int_heads.insert(head);
+            }
         }
     }
 
@@ -336,14 +347,12 @@ impl<'storage> TraitImpls<'storage> {
     }
 
     fn refresh(&mut self, head: SelfHeadKey, rows: &mut Vec<ImplRow>) using alloc: Alloc<'storage> {
-        const INTS: [IntTy; 6] = [IntTy::I8, IntTy::I16, IntTy::I32, IntTy::I64, IntTy::I128, IntTy::Isize];
-        const UINTS: [UintTy; 6] = [UintTy::U8, UintTy::U16, UintTy::U32, UintTy::U64, UintTy::U128, UintTy::Usize];
         const FLOATS: [FloatTy; 4] = [FloatTy::F16, FloatTy::F32, FloatTy::F64, FloatTy::F128];
         rows.clear();
         match head.0 {
             Shape::AnyInt => {
-                for shape in INTS.into_iter().map(Shape::Int).chain(UINTS.into_iter().map(Shape::Uint)) {
-                    self.append(SelfHeadKey(shape), rows);
+                for &integer in self.int_heads.iter() {
+                    self.append(integer, rows);
                 }
             }
             Shape::AnyFloat => {
@@ -371,8 +380,9 @@ impl<'storage> TraitImpls<'storage> {
 impl<'a> DropWith<Alloc<'a>> for TraitImpls<'_> {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        let Self { rows, buckets } = self;
+        let Self { rows, int_heads, buckets } = self;
         rows.drop_with(alloc);
+        int_heads.drop_with(alloc);
         buckets.drop_with(alloc);
     }
 }
@@ -652,5 +662,41 @@ impl<'a> DropWith<Alloc<'a>> for DbspImplIndex<'_> {
         readers.drop_with(alloc);
         trait_readers.drop_with(alloc);
         reads.drop_with(alloc);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn any_int_tracks_arbitrary_width_insertions_and_retractions() {
+    use crate::term::{IntTy, UintTy};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut index = guard(DbspImplIndex::new(), alloc);
+        let mut stats = DbspSolveStats::default();
+        let trait_id = Def(1);
+        let change = |impl_def, shape| ImplChange {
+            trait_id,
+            head: SelfHeadKey(shape),
+            row: ImplRow {
+                impl_def,
+                shape,
+                polarity: ImplPolarity::Positive,
+                header_digest: 0,
+                fingerprint: [0; WIDTH],
+            },
+            weight: 1,
+        };
+        let signed = change(Def(2), Shape::Int(IntTy::bits(1).unwrap()));
+        let unsigned = change(Def(3), Shape::Uint(UintTy::bits(127).unwrap()));
+        let blanket = change(Def(4), Shape::Blanket);
+        for (edits, expected) in [
+            (&[unsigned, signed, blanket][..], &[Def(2), Def(3), Def(4)][..]),
+            (&[ImplChange { weight: -1, ..signed }][..], &[Def(3), Def(4)][..]),
+            (&[ImplChange { weight: -1, ..unsigned }][..], &[Def(4)][..]),
+        ] {
+            let _invalid = guard(index.0.apply_impl_delta(edits, &mut stats).unwrap(), alloc);
+            assert_eq!(index.0.bucket_impls(trait_id, Shape::AnyInt).impls, expected);
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Sans-IO command-line argument parser for `blaze-bootstrap`.
 
-use blaze_own::{ABox, AString, Alloc};
+use blaze_own::{ABox, AString, AVec, Alloc};
+use blaze_typeck::ItemKey;
 
 use crate::error::{BootstrapError, fmt_msg};
 
@@ -20,6 +21,11 @@ OPTIONS:
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
   --print-closure                Print resolved crate graph in topological order and exit
+  --check-item <selector,...>    Type-check function bodies together without linking
+                                 Separate crate::function names or 32-digit hex keys with commas
+  --check-changes <manifest>     Type-check bodies touched by workspace-relative changes
+                                 Tab-separated path, new start (1-based), new count per row
+                                 Count 0 means deletion after start (0 before the first line)
   -h, --help                     Print this help text
 ";
 
@@ -28,6 +34,64 @@ OPTIONS:
 pub enum CliAction<'a> {
     Help,
     Build(ABox<'a, BuildArgs<'a>>),
+}
+
+/// Validate probe syntax before opening a workspace or the toolchain shelf.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckItem<'a> {
+    Key(ItemKey),
+    Named { krate: AString<'a>, name: AString<'a> },
+    Span { path: AString<'a>, start: u32, count: u32 },
+}
+
+/// Parse new-file line ranges before opening the workspace. Preserve manifest order.
+pub fn parse_changes<'a>(
+    manifest: &str,
+    text: &str,
+    alloc: Alloc<'a>,
+) -> Result<AVec<'a, CheckItem<'a>>, BootstrapError<'a>> {
+    let mut spans: AVec<'a, CheckItem<'a>> = AVec::new_in(alloc);
+    for row in text.lines() {
+        let line = spans.len() + 1;
+        let invalid = |why: &str| BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}:{line}: {why}"), alloc,
+        ));
+        let Some((path, fields)) = row.split_once('\t') else {
+            return Err(invalid("expected tab-separated path, start and count"));
+        };
+        let Some((start, count)) = fields.split_once('\t') else {
+            return Err(invalid("expected tab-separated path, start and count"));
+        };
+        if path.trim().is_empty() || path.contains('\\') || path.contains(':')
+            || path.contains('\0') || path.contains('\r')
+            || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(invalid("expected a normalized workspace-relative path"));
+        }
+        if start.starts_with('+') || count.starts_with('+') {
+            return Err(invalid("start and count must be unsigned decimal integers"));
+        }
+        let start = start.parse::<u32>().map_err(|_| invalid("expected a decimal u32 start"))?;
+        let count = count.parse::<u32>().map_err(|_| invalid("expected a decimal u32 count"))?;
+        if count != 0 && start == 0 {
+            return Err(invalid("start is one-based except for deletions"));
+        }
+        if start.checked_add(count.max(1)).is_none() {
+            return Err(invalid("line range overflows u32"));
+        }
+        spans.push(CheckItem::Span { path: AString::from_str_in(path, alloc), start, count });
+    }
+    if spans.is_empty() {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes {manifest}: empty changes manifest"), alloc,
+        )));
+    }
+    Ok(spans)
+}
+
+fn selector_part(part: &str) -> bool {
+    !part.is_empty() && !part.starts_with('-') && !part.contains(':')
+        && !part.chars().any(|ch| ch.is_whitespace())
 }
 
 /// Explicit arguments for `blaze-bootstrap build`.
@@ -41,6 +105,8 @@ pub struct BuildArgs<'a> {
     pub out_dir: Option<AString<'a>>,
     pub sysroot: Option<AString<'a>>,
     pub print_closure: bool,
+    pub check_items: Option<AVec<'a, CheckItem<'a>>>,
+    pub check_changes: Option<AString<'a>>,
 }
 
 impl<'a> BuildArgs<'a> {
@@ -54,6 +120,51 @@ impl<'a> BuildArgs<'a> {
             out_dir: None,
             sysroot: None,
             print_closure: false,
+            check_items: None,
+            check_changes: None,
+        }
+    }
+
+    fn set_check_item(&mut self, value: AString<'a>, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
+        if self.check_items.is_some() {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --check-item"), alloc)));
+        }
+        let mut selectors: AVec<'a, CheckItem<'a>> = AVec::new_in(alloc);
+        for selector in value.as_str().split(',') {
+            selectors.push(CheckItem::parse(selector, alloc)?);
+        }
+        self.check_items = Some(selectors);
+        Ok(())
+    }
+
+    fn set_check_changes(&mut self, path: AString<'a>, alloc: Alloc<'a>) -> Result<(), BootstrapError<'a>> {
+        if self.check_changes.is_some() {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("duplicate --check-changes"), alloc)));
+        }
+        if path.as_str().trim().is_empty() || path.as_str().starts_with('-') {
+            return Err(BootstrapError::Cli(fmt_msg(format_args!("--check-changes requires a manifest path"), alloc)));
+        }
+        self.check_changes = Some(path);
+        Ok(())
+    }
+}
+
+impl<'a> CheckItem<'a> {
+    fn parse(selector: &str, alloc: Alloc<'a>) -> Result<Self, BootstrapError<'a>> {
+        let malformed = || BootstrapError::Cli(fmt_msg(
+            format_args!("--check-item expects 32 hex digits or crate::function, got `{selector}`"), alloc,
+        ));
+        if let Some((krate, name)) = selector.split_once("::") {
+            if !selector_part(krate) || !selector_part(name) {
+                return Err(malformed());
+            }
+            Ok(CheckItem::Named {
+                krate: AString::from_str_in(krate, alloc),
+                name: AString::from_str_in(name, alloc),
+            })
+        } else {
+            let bytes = blaze_hex::decode_array::<16>(selector.as_bytes()).map_err(|_| malformed())?;
+            Ok(CheckItem::Key(ItemKey(u128::from_be_bytes(bytes))))
         }
     }
 }
@@ -85,6 +196,14 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
             "--print-closure" => {
                 parsed.print_closure = true;
                 i += 1;
+            }
+            "--check-item" => {
+                let val = take_value(rest, &mut i, arg, alloc)?;
+                parsed.set_check_item(val, alloc)?;
+            }
+            "--check-changes" => {
+                let val = take_value(rest, &mut i, arg, alloc)?;
+                parsed.set_check_changes(val, alloc)?;
             }
             "--manifest-path" => {
                 let val = take_value(rest, &mut i, "--manifest-path", alloc)?;
@@ -118,6 +237,8 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
                 if let Some((flag, val)) = other.split_once('=') {
                     let s = AString::from_str_in(val, alloc);
                     match flag {
+                        "--check-item" => parsed.set_check_item(s, alloc)?,
+                        "--check-changes" => parsed.set_check_changes(s, alloc)?,
                         "--manifest-path" => parsed.manifest_path = Some(s),
                         "--package" => parsed.package = Some(s),
                         "--bin" => parsed.bin = Some(s),
@@ -143,6 +264,20 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
         }
     }
 
+    if parsed.check_changes.is_some()
+        && (parsed.check_items.is_some() || parsed.print_closure || parsed.out.is_some())
+    {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--check-changes cannot be combined with --check-item, --print-closure or -o/--out"),
+            alloc,
+        )));
+    }
+    if parsed.check_items.is_some() && (parsed.print_closure || parsed.out.is_some()) {
+        return Err(BootstrapError::Cli(fmt_msg(
+            format_args!("--check-item cannot be combined with --print-closure or -o/--out"),
+            alloc,
+        )));
+    }
     Ok(CliAction::Build(ABox::new_in(parsed, alloc)))
 }
 
@@ -161,4 +296,150 @@ fn take_value<'a>(
     };
     *index += 2;
     Ok(AString::from_str_in(value, alloc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_changes_accepts_both_flag_forms_and_offline_records() {
+        let arena = blaze_own::HeapArena::new();
+        let cases: &[&[&str]] = &[
+            &["build", "--check-changes", "changes.tsv", "--out-dir", "records"],
+            &["build", "--check-changes=changes.tsv", "--out-dir=records"],
+        ];
+        for args in cases {
+            let CliAction::Build(parsed) = parse_args(args, arena.alloc()).unwrap() else {
+                panic!("expected build arguments")
+            };
+            assert_eq!(parsed.check_changes.as_ref().unwrap().as_str(), "changes.tsv");
+            assert_eq!(parsed.out_dir.as_ref().unwrap().as_str(), "records");
+            assert!(parsed.check_items.is_none());
+        }
+    }
+
+    #[test]
+    fn check_changes_rejects_missing_duplicate_or_conflicting_options() {
+        let arena = blaze_own::HeapArena::new();
+        let cases: &[&[&str]] = &[
+            &["build", "--check-changes"],
+            &["build", "--check-changes="],
+            &["build", "--check-changes", " "],
+            &["build", "--check-changes", "--print-closure"],
+            &["build", "--check-changes", "a", "--check-changes=b"],
+            &["build", "--check-changes=a", "--check-item=b::c"],
+            &["build", "--check-item=b::c", "--check-changes", "a"],
+            &["build", "--print-closure", "--check-changes=a"],
+            &["build", "--check-changes=a", "-o", "bin"],
+            &["build", "--out=bin", "--check-changes=a"],
+        ];
+        for args in cases {
+            assert!(matches!(parse_args(args, arena.alloc()), Err(BootstrapError::Cli(_))), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn check_changes_preserves_order_and_deletion_boundaries() {
+        let arena = blaze_own::HeapArena::new();
+        let alloc = arena.alloc();
+        let text = "src/a b.rs\t1\t2\r\nmain.rs\t0\t0\nmain.rs\t9\t0";
+        let spans = parse_changes("changes.tsv", text, alloc).unwrap();
+        assert_eq!(spans.as_slice(), &[
+            CheckItem::Span { path: AString::from_str_in("src/a b.rs", alloc), start: 1, count: 2 },
+            CheckItem::Span { path: AString::from_str_in("main.rs", alloc), start: 0, count: 0 },
+            CheckItem::Span { path: AString::from_str_in("main.rs", alloc), start: 9, count: 0 },
+        ]);
+    }
+
+    #[test]
+    fn check_changes_rejects_invalid_paths_rows_and_overflows() {
+        let arena = blaze_own::HeapArena::new();
+        for text in [
+            "", "\n", "a.rs", "a.rs\t1", "a.rs\t1\t2\t3", "\t1\t1", " \t1\t1",
+            "/a.rs\t1\t1", "./a.rs\t1\t1", "src/../a.rs\t1\t1", "src//a.rs\t1\t1",
+            "C:/a.rs\t1\t1", "src\\a.rs\t1\t1", "a\0.rs\t1\t1", "src/\t1\t1",
+            "a.rs\t0\t1", "a.rs\t-1\t0", "a.rs\t+1\t1", "a.rs\t1\t+1", "a.rs\t1\tx",
+            "a.rs\t4294967296\t0", "a.rs\t1\t4294967296", "a.rs\t4294967295\t0",
+            "a.rs\t4294967294\t2", "a.rs\t1\t1\n\n",
+        ] {
+            assert!(matches!(parse_changes("changes.tsv", text, arena.alloc()),
+                Err(BootstrapError::Cli(_))), "{text:?}");
+        }
+        let Err(BootstrapError::Cli(msg)) = parse_changes("changes.tsv", "a.rs\t1\t1\nbad", arena.alloc())
+            else { panic!("expected a malformed second row") };
+        assert!(msg.as_str().contains("changes.tsv:2:"));
+    }
+
+    #[test]
+    fn check_item_accepts_both_selector_forms_and_offline_records() {
+        let arena = blaze_own::HeapArena::new();
+        let alloc = arena.alloc();
+        let CliAction::Build(named) = parse_args(
+            &["build", "--check-item", "demo::work", "--out-dir", "records"], alloc,
+        ).unwrap() else { panic!("expected build arguments") };
+        let Some([CheckItem::Named { krate, name }]) = named.check_items.as_deref() else {
+            panic!("expected a named selector")
+        };
+        assert_eq!(krate.as_str(), "demo");
+        assert_eq!(name.as_str(), "work");
+        assert_eq!(named.out_dir.as_ref().unwrap().as_str(), "records");
+        let CliAction::Build(keyed) = parse_args(
+            &["build", "--check-item=0123456789ABCDEF0123456789abcdef"], alloc,
+        ).unwrap() else { panic!("expected build arguments") };
+        assert_eq!(keyed.check_items.as_deref().unwrap(), &[
+            CheckItem::Key(ItemKey(0x0123456789abcdef0123456789abcdef)),
+        ]);
+    }
+
+    #[test]
+    fn check_item_preserves_mixed_selector_order() {
+        let arena = blaze_own::HeapArena::new();
+        let alloc = arena.alloc();
+        let CliAction::Build(args) = parse_args(
+            &["build", "--check-item=demo::work,0123456789abcdef0123456789abcdef,helper::two"], alloc,
+        ).unwrap() else { panic!("expected build arguments") };
+        let Some([
+            CheckItem::Named { krate, name },
+            CheckItem::Key(key),
+            CheckItem::Named { krate: other, name: last },
+        ]) = args.check_items.as_deref() else { panic!("expected three selectors") };
+        assert_eq!((krate.as_str(), name.as_str()), ("demo", "work"));
+        assert_eq!(*key, ItemKey(0x0123456789abcdef0123456789abcdef));
+        assert_eq!((other.as_str(), last.as_str()), ("helper", "two"));
+    }
+
+    #[test]
+    fn check_item_rejects_invalid_selectors_before_workspace_setup() {
+        let arena = blaze_own::HeapArena::new();
+        for value in [
+            "demo", "demo::", "::work", "demo:::work", "demo::mod::work",
+            "--demo::work", "demo::-w", "demo::a b", "demo\t::work", "demo::work\n",
+            "0123456789abcdef0123456789abcde", "0123456789abcdef0123456789abcdef0",
+            "0123456789abcdef0123456789abcdeg",
+            ",demo::work", "demo::work,", "demo::work,,helper::two", "demo::work,invalid,helper::two",
+            "demo::work, helper::two",
+        ] {
+            assert!(matches!(parse_args(&["build", "--check-item", value], arena.alloc()),
+                Err(BootstrapError::Cli(_))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn check_item_rejects_missing_duplicate_or_conflicting_options() {
+        let arena = blaze_own::HeapArena::new();
+        let cases: &[&[&str]] = &[
+            &["build", "--check-item"],
+            &["build", "--check-item="],
+            &["build", "--check-item", "  "],
+            &["build", "--check-item", "--print-closure"],
+            &["build", "--check-item", "a::b", "--check-item=a::c"],
+            &["build", "--print-closure", "--check-item=a::b"],
+            &["build", "--check-item=a::b", "-o", "bin"],
+            &["build", "--out=bin", "--check-item", "a::b"],
+        ];
+        for args in cases {
+            assert!(matches!(parse_args(args, arena.alloc()), Err(BootstrapError::Cli(_))), "{args:?}");
+        }
+    }
 }
