@@ -762,8 +762,9 @@ pub enum Effect {
     /// that completed before this was asked for survives a crash once it completes. What a
     /// `_synced` remove, create or `sync_names` of bstd waits for; a file's bytes are
     /// [`Effect::Sync`]'s. Unix: `fsync` of the directory (Apple's: `F_FULLFSYNC`, through
-    /// `sync_all`). Windows has no such call yet and fails, naming that. A `dir` that is not
-    /// there fails. The root ([`DirName::Root`]) is synced as any directory. Completes with
+    /// `sync_all`). Windows uses `FlushFileBuffers` on a writable directory handle.
+    /// A missing directory or a filesystem that refuses the flush fails the effect.
+    /// The root ([`DirName::Root`]) is synced as any directory. Completes with
     /// [`Done::Synced`].
     SyncDir { dir: DirName, tag: Tag },
     /// The file cut to its first `len` bytes (made if missing); durable once a later sync
