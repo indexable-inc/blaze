@@ -48,6 +48,8 @@ pub struct Declared<'t> {
     pub text: &'t str,
     /// Where `text` is in the block's text.
     pub at: Range,
+    /// The enclosing block's active raw-dylib link list, before filename normalization.
+    pub raw_dylib: Option<Result<&'t str, &'static str>>,
     /// The `safe` qualifier is written ("implicitly unsafe unless the safe function qualifier
     /// is present").
     pub safe: bool,
@@ -64,6 +66,7 @@ pub struct LocalForeign<'n> {
     /// `extern` (the Reference, "External blocks", "ABI": "By default external blocks assume
     /// that the library they are calling uses the standard C ABI").
     pub abi: &'n str,
+    pub raw_dylib: Option<&'n str>,
     pub safe: bool,
     /// Whether the enclosing `extern` block carries `#[link(wasm_import_module = ...)]`.
     pub wasm_import: bool,
@@ -180,7 +183,13 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
             wasm_import |= wasm_import_attr(slice(block_text, a.range)?);
         }
     }
-    let mut out = Covariant::new(Vec::new(), alloc);
+    let raw_dylib = if super::links::windows_arm64(atoms) {
+        let target = blaze_scope::task::Cfg::from_atoms(atoms, alloc);
+        blaze_scope::task::item_attrs(&target, &outline, item, block, alloc).raw_dylib
+    } else {
+        None
+    };
+    let mut out = AVec::new_in(alloc);
     for (_, child) in outline.children(Some(at)) {
         // A form the reading refuses is refused only when the cfg keeps it ([cfg.attr.effect]:
         // a removed form is not there to refuse).
@@ -224,7 +233,7 @@ pub fn declared<'t, 'a>(block: &'t str, edition: Edition, cfg: &mut dyn Cfg, all
         let safe = quals.split_whitespace().any(|w| w == "safe");
         let name = slice(text, name)?;
         let name = name.strip_prefix("r#").unwrap_or(name);
-        with alloc = alloc { out.push(Declared { kind, name, text, at: child.range, safe, wasm_import }) };
+        out.push(Declared { kind, name, text, at: child.range, safe, wasm_import, raw_dylib });
     }
     Ok((abi, out))
 }

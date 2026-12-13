@@ -916,11 +916,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             let (_, want) = self.target_of(def)?;
             self.make_want(want, def, "row (an extern declaration's exported Rust fn)")?;
         }
+        let imported;
         let (kind, symbol) = if let Some(bound) = bound {
             bound
         } else if foreign.is_some() && !in_container {
-            let symbol = symbols.link_name.as_deref().or(declared_name).unwrap_or(row_path.ident());
-            (FnKind::Foreign, symbol)
+            let name = symbols.link_name.as_deref().or(declared_name).unwrap_or(row_path.ident());
+            imported = super::super::foreign_symbol(self.front.names, &self.store, key, lib, name).map_err(&refuse)?;
+            (FnKind::Foreign, imported.as_ref())
         } else {
             let kind = seam_rules::rust_row_kind(of_trait, has_body || symbols.intrinsic, &path).map_err(&refuse)?;
             (kind, "")
