@@ -5346,11 +5346,12 @@ fn run_dirty<'a, 'r, 'm, 'h, 'id: 'h, 'p, 's, 'n, D: blaze_core::Driver>(
     } else {
         None
     };
+    let temps_root = home_root.format_subpath(TEMPS, frame);
     let mut dirs = Vec::with_capacity_in(suites.len(), frame);
     for (index, suite) in suites.iter().enumerate() {
         if suite.is_some() {
             let dir = LazySuiteDir::new(&mine, index);
-            let temp = bstd::mem::format_in!(frame, "{home}/{TEMPS}/{}/{index}", command.as_str());
+            let temp = bstd::mem::format_in!(frame, "{}/{}/{index}", temps_root.as_str(), command.as_str());
             dirs.push(Some((dir, temp)));
         } else {
             dirs.push(None);
